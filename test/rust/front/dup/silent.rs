@@ -45,4 +45,5 @@ fn f1(a: &m::A) -> u8 { a.x } //~ E0616
 fn f2(a: Box<m::B>) -> u8 { a.0 } //~ E0616
 fn f3(a: std::rc::Rc<m::A>) -> u8 { a.x } //~ E0616
 fn f4(v: Vec<u8>) -> usize { v.len } //~ E0616
+fn f5() -> usize { std::mem::offset_of!(S, nope) } //~ E0609
 fn main() {}

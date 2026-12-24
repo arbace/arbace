@@ -556,10 +556,14 @@
 (def ^:dynamic *res* nil)   ; the body's type-check results by HIR id (tc/body-results)
 
 (defn- r-of [e] (get *res* (:hir-id e)))
+(declare note-untyped!)
 (defn- ty-of
-  "The type of the expression E (rust-silent-1224: one the type checker could not tell went on as a type of its own)"
+  "The type of the expression E (rust-silent-1224: one the type checker could not tell is noted, check-typed! refuses its body)"
   [e]
-  (let [t (:ty (r-of e))] (if (or (nil? t) (and *refuse-unresolved* (= [:unknown] t) (not= tc/*fault* "rf-unknown-type"))) (unsupported "an expression without a type" (:kind e)) t)))
+  (let [t (:ty (r-of e))]
+    (when (nil? t) (unsupported "an expression without a type" (:kind e)))
+    (when (and *refuse-unresolved* (= [:unknown] t)) (note-untyped! e))
+    t))
 
 (declare mirror-expr mirror-block mirror-block* lower-pattern closure-callee-adjs)
 (def ^:dynamic *as-cast-src* nil)   ; RF13b: [hir-id span] of a cast's operand (apply_adjustment's is_from_as_cast)
@@ -1484,6 +1488,7 @@
 (def ^:dynamic *b* nil)   ; atom: the builder (below)
 
 (defn- st [] @*b*)
+(defn- note-untyped! [e] (if *b* (swap! *b* update :untyped #(or % (:kind e))) (unsupported "an expression without a type" (:kind e))))
 (defn- upd! [f & args] (apply swap! *b* f args))
 
 ;; CFG (cfg.rs)
@@ -4348,6 +4353,12 @@
         (let [what (str (:code e) ": " (:words e) " --> " (span-at (at e)))]
           (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))})))))))
 
+(defn- check-typed!
+  "rust-silent-1224: within a run with no record, a body with an expression whose type nobody could tell is refused by name: after the
+  checks above, since most such bodies are wrong programs and those have rustc's code"
+  []
+  (when (and *refuse-unresolved* (:untyped (st)) (not= tc/*fault* "rf-unknown-type")) (unsupported "an expression without a type" (:untyped (st)))))
+
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a
   scope (the region tree's var_parent none: they live as long as the value)"
@@ -4391,6 +4402,7 @@
             ;; item 312: a static's initializer borrow-checked as a fn's body (main's rustc, data/rf312's m1); item 426: a
             ;; constant's too (data/rf312's m4: E0596 alone)
             (check-mutability! tx [])
+            (check-typed!)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4455,6 +4467,7 @@
             (check-unsafety! tx [] (if (unsafety/fault? "inline-const") :block (hir-safety-at d (:hir-id e))))   ; (queue 827: its owner's context at the const block)
             ;; item 426: an inline const's block borrow-checked as a constant's
             (check-mutability! tx [])
+            (check-typed!)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4551,6 +4564,7 @@
             (check-unsafety! thir-body params (if closure? (hir-safety-at root (:hir-id n)) (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe)))
             ;; item 312: the mutability of the places borrowed mutably or assigned (rustc's borrowck, E0596 and E0594)
             (check-mutability! thir-body params)
+            (check-typed!)
             (start-new-block!)
             (upd! update :source-scopes conj [nil nil])
             (let [call-site [(:hir-id body-expr) :call-site]
