@@ -2515,6 +2515,21 @@ operator, the conversions as if by assignment, conditions, initializers, declara
 gcc 15.2 refuses are refused in its words. test/c/refused/operand-types.c, builtin-arguments.c and declarations.c hold a line of
 each rule, both compilers' words.
 
+The Constraints paragraphs of C23 (N3220 6.4 to 6.10) were asked one by one of both (c-constraints-1224; 1,161 programs of a line).
+Refused since, in gcc's words, test/c/refused's jumps.c, linkage.c, names.c, alignments.c, initial-values.c and places.c: a case, a
+default, a break or a continue outside its statement and a switch into a variably modified name's scope; linkages and storage classes
+that contradict each other, a function defined twice; members, parameters and tags declared twice or of another kind, incomplete
+parameters and results, a declaration without a type; alignment specifiers; designators outside their arrays; constexpr's pointers
+and ranges; the address of a register object, a member of what is no lvalue; a static assertion that reads or calls and that no fold
+makes a constant (`never-constant?`: gcc takes `x || 1`, `x * 0 == 0`, `uc < 256`; the forms it does not say, `x + 1 == 2`, are not
+judged). Under `:permissive`, gcc's permerrors among them (no
+type, parameter names alone, `_Atomic int *` from `int *`) are none. The reader's recovered errors (`arbace.repr.c.convert/*soft-errors*`:
+two storage classes, `constexpr` or `auto` without an initializer or with a second declarator, 18 of the programs) are the dg
+route's alone: `ci run` does not ask for them and takes such a program. Left without a word, for no program was found that breaks
+them: `[*]` in a definition, `const void` as a parameter list, a variable length type in `_Generic`, `_Atomic (const T)`, a difference of
+pointers to arrays of no size, `{"ab", "c"}` for a character array, an asm operand's `=`, the arguments of `section`, `visibility`,
+`format` and `alias`.
+
 gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
 (`arbace.c.dg`) and the annotations' (`arbace.repr.c.annot/port-dump`) pass the file's `-pedantic-errors`, with the lexical
 notes. ci's run path (`arbace.c.run/check-read`: `bin/ci check`, `run`, the link's judges) passes neither, so no pedwarn is an

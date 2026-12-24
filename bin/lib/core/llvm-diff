@@ -6,7 +6,8 @@
 #   eval      the direct emission (arbace.kernel.llvm.emit) as a flat unit on the evaluator (flatrun UNIT)
 #   ci        the direct emission's node program on ci (flatrun --nodes)
 #   composed  the composed path's node program (llvmi's lowering, C's builder) on ci (flatrun --nodes)
-# Usage: bin/core-kernel llvm-diff [--family F,...] [--from S] [--count N] [--bundle B] [--roads R,...] [--no-plants] [--kept | --record]
+# Usage: bin/core-kernel llvm-diff [--family F,...] [--from S] [--count N] [--bundle B] [--roads R,...] [--no-plants] [--first-drawing] [--kept | --record]
+#          (--first-drawing: the seeds as drawn until gen-seeds-1224, SPEC.md §56.1, an earlier record's; --kept and --record always)
 #          the seeds S..S+N-1 (default 1, 20) of each family F (default all: arbace.kernel.llvmdiff's), B a module (default 10)
 #        The reference first. A bundle lli does not run (status not 0) has its seeds run a module each, and a seed lli does not run
 #        alone is dropped. lli's lines are joined to the generator's by SEED.STEP: a line the generator predicts that lli does not
@@ -15,7 +16,7 @@
 #        A road's refusal is only the product's own by name: llvmi's lowering's `refused (CLASS): lower: ...`, the emitter's
 #        direct/CLASS, the composed path's lowering by the emitter's note. Anything else a road does that is not lli's lines (ci's
 #        builder or checker refusing what the lowering wrote among them) is a fault, unless test/core/kernel/llvm-diff-known.tsv names
-#        its road, family and seed with a class (a known fault, in cure elsewhere: named, not cured twice), or its error output has
+#        its road, family and seed (first:SEED a seed of the first drawing) with a class (a known fault, in cure elsewhere: named, not cured twice), or its error output has
 #        llvmi's bare NullPointerException in the lowering by its line (`known_npe`, fault-classes-2-1223's class). A bundle a road
 #        does not answer equal on every seed (a refusal, a fault, a known fault) has its seeds run a module each on that road, so
 #        that one program hides no other. A known row is reported, not judged: a road passes only with no row that differs, an
@@ -45,7 +46,7 @@ cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
 flat=$root/.tmp/core-flat/flatrun known=$root/test/core/kernel/llvm-diff-known.tsv
-fams=all from=1 count=20 bundle=10 roads=llvmi,eval,ci,composed plants=1 kept=${LLVM_DIFF_KEPT:-$root/test/core/kernel/llvm-diff-kept.tsv} kmode=
+fams=all from=1 count=20 bundle=10 roads=llvmi,eval,ci,composed plants=1 drawing= kept=${LLVM_DIFF_KEPT:-$root/test/core/kernel/llvm-diff-kept.tsv} kmode=
 mutant=${LLVM_DIFF_MUTANT:-}
 while [ $# -gt 0 ]; do
   case $1 in
@@ -55,9 +56,10 @@ while [ $# -gt 0 ]; do
     --bundle) bundle=$2; shift 2 ;;
     --roads) roads=$2; shift 2 ;;
     --no-plants) plants=; shift ;;
-    --kept) kmode=check; shift ;;
-    --record) kmode=record; shift ;;
-    *) sed -n '9,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    --first-drawing) drawing=--first-drawing; shift ;;
+    --kept) kmode=check drawing=--first-drawing; shift ;;
+    --record) kmode=record drawing=--first-drawing; shift ;;
+    *) sed -n '9,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 done
 [[ $from =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ && $bundle =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel llvm-diff: --from, --count and --bundle are numbers" >&2; exit 2; }
@@ -71,7 +73,7 @@ case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
 [ -n "$w" ] || { echo "core-kernel llvm-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
 . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" llvm-diff || exit 1   # one run at a time in its work directory (workdir-lock-1224)
 rm -rf "${w:?}"; mkdir -p "$w"/{m,ref,out,log}
-ld_tool() { (cd "$root" && arbace_tool -m arbace.kernel.llvmdiff "$@") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2); }
+ld_tool() { (cd "$root" && arbace_tool -m arbace.kernel.llvmdiff $drawing "$@") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2); }
 quiet() { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$@"; }
 rc=0
 
@@ -79,6 +81,9 @@ rc=0
 lli=$("$root/bin/repr-llvm" llvm which 2> /dev/null | sed -n 's/^llvm: REPR_LLVM_BIN=\([^ ]*\) .*/\1/p')/lli
 [ -x "$lli" ] || { echo "core-kernel llvm-diff: no lli at the pin ($("$root/bin/repr-llvm" llvm which 2>&1 | tail -1))" >&2; exit 2; }
 
+# the generator's seeds apart, and the first drawing's not: its control
+ld_tool draws > "$w/log/draws" || rc=1
+grep '^   ok \|^   FAIL' "$w/log/draws" || { echo "   FAIL draws: the check said nothing"; rc=1; }
 ld_tool round "$w/m" "$fams" "$from" "$count" "$bundle" || { echo "core-kernel llvm-diff: the generator failed" >&2; exit 1; }
 : > "$w/m/split.tsv"; : > "$w/dropped.tsv"; : > "$w/unwritten.tsv"; : > "$w/modules.tsv"; : > "$w/refmap.tsv"
 # split FAMILY SEEDS OUT: each seed a module of its own (ID FAMILY.s.SEED), their lines appended to OUT; the splitter's failure, or a
@@ -131,6 +136,7 @@ while IFS=$'\t' read -r fam s; do echo "   FAIL $fam seed $s: not judged by lli"
 nseeds=$(awk -F'\t' '{ n += split($3, a, ",") } END { print n + 0 }' "$w/m/ids.tsv")
 say "$nseeds seeds in $(wc -l < "$w/m/ids.tsv") modules ($(wc -l < "$w/modules.tsv") run by lli), $(cat "$w"/ref/*.out | wc -l) lines of lli's, $(wc -l < "$w/dropped.tsv") seeds dropped (the generator's or lli's)"
 sed 's/^/   dropped /' "$w/dropped.tsv"
+. "$root/bin/lib/core/drop-floor.bash"; nd=$(cut -f2,3 "$w/dropped.tsv" | sort -u | wc -l); drop_floor llvm-diff "$nd" $((nseeds - nd)) || rc=1
 if [ -s "$w/unwritten.tsv" ]; then
   echo "   FAIL lli: $(wc -l < "$w/unwritten.tsv") lines the generator did not write"; sed 's/^/     /' "$w/unwritten.tsv" | head -5; rc=1
 fi
@@ -154,7 +160,7 @@ judge() {
       v=differs
       det=$(diff "$w/log/want" "$w/log/got" | grep -m2 '^[<>]' | tr '\n' ' ' | cut -c1-200)
       [ "$st" = 0 ] || det="status $st: $(quiet "$err" | grep -m1 . | cut -c1-160) | $det"
-      k=$(awk -F'\t' -v r="$road" -v f="$fam" -v s="$s" '!/^#/ && $1 == r && $2 == f && $3 == s { print $4; exit }' "$known" 2> /dev/null)
+      k=$(awk -F'\t' -v r="$road" -v f="$fam" -v s="${drawing:+first:}$s" '!/^#/ && $1 == r && $2 == f && $3 == s { print $4; exit }' "$known" 2> /dev/null)
       if [ -z "$k" ] && [ "$road" = llvmi ] && known_npe "$err"; then k="llvmi-npe (llvmi's bare NullPointerException in its lowering, fault-classes-2-1223)"; fi
       [ -z "$k" ] || { v=known det="$k | $det"; }
     fi
@@ -213,6 +219,8 @@ run_direct() {
 direct=
 for r in eval ci composed; do want_road $r && direct="$direct $r"; done
 if [ -n "$direct" ]; then
+  # musl's forms, which the emitter links (in a new checkout every seed was "the emitter: no row")
+  . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
   "$root/bin/lib/core/flat-build" --ensure > "$w/log/flat-build" 2>&1 || { cat "$w/log/flat-build" >&2; exit 1; }
   emit "$w/modules.tsv" "$w/d1"
   for r in $direct; do : > "$w/$r.split"; run_direct "$w/d1" "$w/modules.tsv" $r; done
