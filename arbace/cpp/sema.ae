@@ -10716,15 +10716,15 @@
       (and (abi/ptr? to) (abi/ptr? from))
       (let [ft (:to from) tt (:to to)]
         (cond
-          ;; (cpp-diff-1223, the code generator: a volatile pointee loses its qualifier by no conversion, [conv.qual]/3, and a pointer
+          ;; (cpp-diff-1223: a volatile pointee loses its qualifier by no conversion, [conv.qual]/3, and a pointer
           ;; to function is no pointer to object, so none to void*, [conv.ptr]/2: `f(+fp)` had taken f(const void *))
-          (and (not (checking?)) (:v (arr-cv ft)) (not (:v (arr-cv tt)))) nil
-          (and (not (checking?)) (abi/fn? ft) (abi/void? tt)) nil
+          (and (:v (arr-cv ft)) (not (:v (arr-cv tt)))) nil
+          (and (abi/fn? ft) (abi/void? tt)) nil
           (and (= (abi/unq ft) (abi/unq tt)) (or (:c tt) (not (:c ft)))) (if (= ft tt) 0 0)
           ;; (cpp-sema-ovl, the checker: [conv.fctptr]/1, a pointer to noexcept function to a pointer to the function type without
           ;; noexcept, an Exact Match, [over.ics.scs]/3; ics marks it :fnptr)
           (and (checking?) (abi/fn? ft) (:nx ft) (= (dissoc ft :nx) (dissoc tt :nx))) 0
-          (and (abi/void? tt) (or (:c tt) (not (:c (if (checking?) ft (arr-cv ft)))))) 2
+          (and (abi/void? tt) (or (:c tt) (not (:c (arr-cv ft))))) 2
           (and (class-id ft) (class-id tt) (abi/derived-from? (class-id ft) (class-id tt)) (or (:c tt) (not (:c ft)))) 2
           (qual-conv? ft tt) 0 ; (of several levels, of an array's elements: cpp-diff-1223)
           :else nil))
@@ -11291,12 +11291,12 @@
             derived (assoc :d2b [(class-id at) (class-id pt)])
             ;; (CX12, the checker: [over.ics.rank]/3.2.6 orders two such bindings by their cv-qualifiers' inclusion)
             true (assoc :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))) ; (the code generator's too: cpp-diff-1223)
-            (and (not (checking?)) (or (abi/ptr? (abi/unq pt)) (abi/mptr? (abi/unq pt)))) (assoc :qt (abi/unq pt)))
+            (or (abi/ptr? (abi/unq pt)) (abi/mptr? (abi/unq pt))) (assoc :qt (abi/unq pt)))
           ;; (cpp-rt-own: with the cv-qualifiers it binds, [over.ics.rank]/3.2.6: std::get<0>(std::move(p)) of a pair, get(pair&&)
           ;; before get(const pair&&), memory_resource.cc's, the latter taken before)
           (and (= :rref (:k p)) (not= :lv (:cat e)) (or same derived) cv-sup) (cond-> {:rank (if derived 2 0) :sub -1
                                                                                        :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))}
-                                                                                (and (not (checking?)) (or (abi/ptr? (abi/unq pt)) (abi/mptr? (abi/unq pt)))) (assoc :qt (abi/unq pt))
+                                                                                (or (abi/ptr? (abi/unq pt)) (abi/mptr? (abi/unq pt))) (assoc :qt (abi/unq pt))
                                                                                 derived (assoc :d2b [(class-id at) (class-id pt)]))
           ;; (cpp-s14: a class's conversion function binding the reference directly, [over.ics.ref]/1, [dcl.init.ref]/5.1.2)
           (and (not *no-user*) (class-id at) (not (or same derived)) (ref-conv-for (class-id at) p (:c at) (:cat e)))
@@ -11429,18 +11429,15 @@
               (when r (cond-> {:rank r :sub (if (and (abi/ptr? ft) (abi/ptr? tt)
                                                      (or (and (:c (:to tt)) (not (:c (:to ft)))) (and (:v (:to tt)) (not (:v (:to ft))))))
                                               1 0)}
-                        ;; (cpp-diff-1223, the code generator: the type converted to, better-ics?'s [over.ics.rank]/3.2.5; one of rank 0 that
-                        ;; is not the expression's is a qualification conversion at any level, or a function pointer conversion)
-                        (and (not (checking?)) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))) (assoc :qt tt)
-                        (and (not (checking?)) (= 0 (long r)) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt) (not (abi/fn? (:to tt)))))
+                        ;; (cpp-diff-1223: the type converted to, better-ics?'s [over.ics.rank]/3.2.5; one of rank 0 that is not the
+                        ;; expression's is a qualification conversion at any level; a function's is :fnptr's; the checker's too, one rule
+                        ;; for both: cpp-arrays-picks-1224)
+                        (and (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))) (assoc :qt tt)
+                        (and (= 0 (long r)) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt))) (not (abi/fn? (abi/unq (:to tt))))
                              (not (qual-type-conv? tt ft)))
                         (assoc :sub 1)
                         (and (not (checking?)) (abi/mptr? ft) (abi/mptr? tt) (:nx (:to ft)) (not (:nx (:to tt)))) (assoc :fnptr true)
-                        (and (not (checking?)) (abi/mptr? ft) (abi/mptr? tt) (not= (:cls ft) (:cls tt))) (assoc :mptr-d [(:cls ft) (:cls tt)])
-                        ;; (fault-classes-1223: a qualification conversion below the first level, ranked by its target, /3.2.5; the checker's)
-                        (and (checking?) (= 0 (long r)) (not= ft tt) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))
-                             (not (abi/fn? (abi/unq (:to tt)))))
-                        (assoc :sub 1 :qto (:to tt))
+                        (and (abi/mptr? ft) (abi/mptr? tt) (not= (:cls ft) (:cls tt))) (assoc :mptr-d [(:cls ft) (:cls tt)])
                         ;; (cpp-rt-own: what [over.ics.rank]/4 orders among conversions of one rank, better-ics?'s: a pointer's to bool,
                         ;; to cv void*, to a base class's pointer)
                         (and (or (abi/ptr? ft) (abi/mptr? ft)) (= :bool (abi/bn tt))) (assoc :ptr-bool true)
@@ -11532,26 +11529,22 @@
              ;; (cpp-sema-ovl: a binding to an array of unknown bound behind one to the bound's, [over.ics.rank]/3.2.5)
              (and (:unb b) (not (:unb a)) (= (:cvq a) (:cvq b))) true
              (and (:unb a) (not (:unb b)) (= (:cvq a) (:cvq b))) false
-             ;; (cpp-diff-1223, the code generator: an rvalue reference's binding of an rvalue before an lvalue reference's, /3.2.3, before
+             ;; (cpp-diff-1223: an rvalue reference's binding of an rvalue before an lvalue reference's, /3.2.3, before
              ;; the qualifiers are compared, /3.2.6)
-             (and (not (checking?)) (:refb a) (:refb b) (not= (neg? (long (or (:sub a) 0))) (neg? (long (or (:sub b) 0)))))
+             (and (:refb a) (:refb b) (not (:noref a)) (not (:noref b)) (not= (neg? (long (or (:sub a) 0))) (neg? (long (or (:sub b) 0)))))
              (neg? (long (or (:sub a) 0)))
-             ;; (cpp-diff-1223, the code generator: and two pointers by the qualifiers added, /3.2.5: f(const int *) before
-             ;; f(const volatile int *) for an int *)
+             ;; (cpp-diff-1223: and two pointers by the qualifiers added, /3.2.5: f(const int *) before
              ;; f(const volatile int *) for an int *, at any level and of members too; a reference's the type it binds, before the
              ;; qualifiers of the reference itself, /3.2.6, which orders references to one type alone: f(int *&&) before f(const int *&&))
              (and (:qt a) (:qt b) (similar-types? (:qt a) (:qt b)) (not (and (qual-type-conv? (:qt a) (:qt b)) (qual-type-conv? (:qt b) (:qt a)))))
              (qual-type-conv? (:qt a) (:qt b))
-             ;; (cpp-diff-1223, the code generator: a member's conversion to a nearer derived class before a farther's, /4.4)
+             ;; (cpp-diff-1223: a member's conversion to a nearer derived class before a farther's, /4.4)
              (and (:mptr-d a) (:mptr-d b) (= (first (:mptr-d a)) (first (:mptr-d b))) (not= (second (:mptr-d a)) (second (:mptr-d b))))
              (boolean (abi/derived-from? (second (:mptr-d b)) (second (:mptr-d a))))
-             ;; (the checker's: fault-classes-1223)
-             (and (:qto a) (:qto b) (not (:refb a)) (not (:refb b)))
-             (and (not= (:qto a) (:qto b)) (qual-conv? (:qto a) (:qto b)))
-             ;; (cpp-diff-1223, the code generator: two that add the same qualifiers go on to the conversion before the binding:
+             ;; (cpp-diff-1223: two that add the same qualifiers go on to the conversion before the binding:
              ;; f(T *const &) before f(const T *const &) for a T *; the review)
-             (and (:cvq a) (:cvq b) (or (checking?) (not= (:cvq a) (:cvq b))))
-             (let [x (:cvq a) y (:cvq b)] (and (not= x y) (every? y x)))
+             (and (:cvq a) (:cvq b) (not= (:cvq a) (:cvq b)))
+             (every? (:cvq b) (:cvq a))
              ;; (cpp-rt-own: a reference binding's :sub against another's alone; a pointer's qualification adjustment's against
              ;; a non-reference's)
              (not= (boolean (:refb a)) (boolean (:refb b))) false
