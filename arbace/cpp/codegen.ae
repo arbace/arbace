@@ -2594,7 +2594,7 @@
     (swap! *f* assoc :cleanups all)))
 (defn- pop-to! [^long depth] (unwind-to! depth) (swap! *f* update :cleanups #(subvec % 0 depth)))
 
-(declare emit-stmt emit-d0! emit-try! emit-if-branches! gotos-into! goto-scope!)
+(declare emit-stmt emit-d0! emit-try! emit-if-branches! gotos-into! flags-off! goto-scope!)
 
 (declare const-leaves leaves-constant array-constant)
 (def ^:private ^:dynamic *const-top* true) ; the complete object's constant (its vptrs written), not a base's
@@ -2678,6 +2678,13 @@
       (emit! (list 'store ['i64 n] ['ptr ve] :align 8))
       a)))
 
+(defn- constexpr-check!
+  "cpp-goto-1224: a constexpr variable whose initializer nothing folded, refused when it surely is no constant expression."
+  [v init]
+  (when (and (or (:constexpr v) (:cg-constexpr v)) init (not (:tls v))
+             (not (and (= :expr (:i init)) (#{:int :float :null} (:op (:e init))))))
+    (when-let [m (sema/constexpr-refusal v init)] (fail :constexpr m))))
+
 (defn- local-decl! [s]
   (if (:vla-n (sema/var* (:var s)))
     (swap! *f* assoc-in [:addr (:var s)] (vla-decl! (:var s) (:ty (sema/var* (:var s)))))
@@ -2698,6 +2705,7 @@
                 fl))]
     (swap! *f* assoc-in [:addr (:var s)] addr)
     (when-not (and (not nrvo) (const-local! (:var s) addr t (:init s)))
+      (constexpr-check! v (:init s))
       (let [ext (atom [])]
         (with-full (binding [*extend* ext *extended* (extended-set (:init s)) *static* nil] (emit-init addr t (:init s))))
         (doseq [c @ext] (push-cleanup! c))))
@@ -2813,6 +2821,7 @@
     (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
     (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
     (when-not (or cinit cexpr)
+      (constexpr-check! v init)
       ;; the guard ([stmt.dcl]/3, Itanium §3.3.2)
       (let [g (str "_ZGV" (subs nm 2))
             l1 (new-label "init.check") l2 (new-label "init") l3 (new-label "init.end")]
@@ -2970,6 +2979,8 @@
     (:case :default) (let [sw (last (filter :labels (:loops @*f*)))
                            [[_ l] & more] (deref (:labels sw))]
                        (reset! (:labels sw) (vec more))
+                       ;; (a declaration of the switch's body that the case passes)
+                       (flags-off! (drop (:depth sw) (:cleanups @*f*)))
                        (begin! l)
                        (emit-stmt (:body s)))
     :label (let [l (or (get-in @*f* [:user-labels (:name s)]) (let [l (new-label (str "lbl." (:name s)))] (swap! *f* assoc-in [:user-labels (:name s)] l) l))]
@@ -2982,7 +2993,7 @@
                 st (:cleanups @*f*) lst (get-in @*f* [:label-cleanups (:name s)])]
             (when (some-> *temps* deref seq) (fail :goto "goto out of a statement expression with temporaries to destroy"))
             (cond (nil? st) (br! l)
-                  lst (do (goto-scope! st lst) (unwind-to! (count lst)) (br! l))
+                  lst (do (unwind-to! (goto-scope! st lst)) (br! l))
                   (empty? st) (br! l)
                   :else (let [g (new-label "goto.cleanup")]
                           (swap! *f* update-in [:pending-gotos (:name s)] (fnil conj []) [g st])
@@ -2994,10 +3005,20 @@
 ;; `body!` emits the body in place of its statement: a constructor's or a destructor's function-try-block holds the initializers of
 ;; its bases and members, or their destruction, too ([except.pre]/4)
 (defn- goto-scope!
-  "A goto's cleanup stack `st` against its label's, `lst`, which it must begin with: no jump enters a scope with something to destroy."
+  "How many entries a goto's cleanup stack `st` and its label's, `lst`, have in common: what the goto leaves is destroyed down to there. The
+  label's others are objects whose destructor is not trivial and whose initialization is vacuous ([basic.life]/1 as CWG 2256 words it; g++.dg's
+  init/goto4.C, `goto L; A a; L: ;`), destroyed at their scope's end though the jump passed them: sema's jump-refusals refuses every other."
   [st lst]
-  (when-not (and (<= (count lst) (count st)) (every? true? (map = lst st)))
-    (fail :goto "goto into a scope with destructors to run")))
+  (let [n (count (take-while true? (map = lst st)))]
+    (when-not (every? #(and (:cls %) (or (:addr %) (:array %))) (drop n lst)) (fail :goto "goto into a scope with destructors to run"))
+    n))
+
+(defn- flags-off!
+  "Each flag of a returned object (local-decl!'s nfl) of the cleanups cs made false on entry to the function too: a jump into their scope may
+  pass the declaration's store"
+  [cs]
+  (doseq [c cs :when (:nrvo-flag c) :let [i (list 'store ['i1 false] ['ptr (:nrvo-flag c)] :align 1)]]
+    (swap! *f* update :entry-stores (fn [xs] (if (some #{i} xs) xs (conj (vec xs) i))))))
 
 (defn- gotos-into!
   "At the label `nm`, `l`: its cleanup stack kept for the gotos after it, and the blocks of the gotos before it written, each destroying what
@@ -3005,13 +3026,13 @@
   [nm l]
   (let [lst (vec (:cleanups @*f*)) ps (get-in @*f* [:pending-gotos nm])]
     (swap! *f* assoc-in [:label-cleanups nm] lst)
+    (flags-off! lst)
     (when (seq ps)
       (when-not (:term @*f*) (br! l))
       (doseq [[g st] ps]
-        (goto-scope! st lst)
         (close-block!) (start! g)
         (swap! *f* assoc :cleanups st)
-        (unwind-to! (count lst))
+        (unwind-to! (goto-scope! st lst))
         (swap! *f* assoc :cleanups lst)
         (br! l))
       (swap! *f* update :pending-gotos dissoc nm))))
@@ -4488,7 +4509,8 @@
                       (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
-              (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
+              (let [_ (constexpr-check! v (:ginit v))
+                    early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
                   ;; (cpp-loud-1224: [dcl.constinit]/2, as the checker; had been filled at the program's start)
                   (when (:constinit v) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
                   (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))

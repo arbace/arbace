@@ -29,6 +29,7 @@
 ;; {var value}, analysis-state's).
 (def hooks (atom {}))
 (declare cx-sure-incomplete-check!)
+(declare surely-not-constant check-jumps!)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; State
@@ -7989,7 +7990,7 @@
                              b (if sc 0 (ce-num (ev (:r e))))
                              u (and (abi/integral? (:ty e)) (not (abi/signed? (:ty e))))
                              _ (when (and (not sc) (#{"/" "%"} (:o e)) (zero? b))
-                                 (if (checking?) (ub! e "division by zero") (not-constant "division by zero")))
+                                 (surely-not-constant e "division by zero"))
                              r (if-some [w (when (and (not sc) (wide? (:ty e))) (wide-binop (:o e) a b))] w
                                (case (:o e) "+" (unchecked-add a b) "-" (unchecked-subtract a b) "*" (unchecked-multiply a b)
                                      "/" (if u (Long/divideUnsigned a b) (quot a b)) "%" (if u (Long/remainderUnsigned a b) (rem a b))
@@ -8188,7 +8189,7 @@
     (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/at (some-> *ce-pos* deref)
                                                         ;; (cpp-read-tail3: outside every call, the variable's own expression)
                                                         :cx/outside-calls (not *ce-in-call*)}))
-    (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true}))))
+    (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cg/sure true})))) ; (cpp-goto-1224)
 
 ;; (cpp-def, the checker: [expr.eq]/3, two functions' addresses compared by == or != -- each operand a function's name, its
 ;; function-to-pointer conversion -- equal when they are one function's: 1 or 0, else nil; cpp1y/constexpr-89074-3.C's
@@ -8212,6 +8213,11 @@
     l))
 
 (defn- not-constant [& msg] (when (System/getenv "CPP_NC_STACK") (.printStackTrace (Exception. ^String (apply str msg)))) (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true})))
+
+;; (cpp-goto-1224: an operation that surely makes the evaluation no constant expression, in the code generator too, :cg/sure:
+;; constexpr-refusal tells it from an evaluation the evaluator does not do)
+(defn- surely-not-constant [e & msg]
+  (if (checking?) (apply ub! e msg) (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cg/sure true}))))
 
 (defn- ce-ptr?
   "CP374 (a): whether the evaluator's value is a pointer: {::base B ::i I}, B the elements' values (a string literal's, a
@@ -8777,8 +8783,9 @@
                     (when (and (checking?) (= "/" (:o e)) (zero? b)) (ub! e "division by zero"))
                     (ce-wrap t (fp-arith t (:o e) a b)))
                   (let [a (ce-num a) b (ce-num b) u (not (abi/signed? t))]
-                    ;; (CX12, the checker: the operations whose result is undefined, ExprConstant's diagnostics)
-                    (when (and (checking?) (abi/integral? t) (#{"+" "-" "*" "/" "%" "<<" ">>"} (:o e)))
+                    ;; (CX12, the checker: the operations whose result is undefined, ExprConstant's diagnostics; the code generator's
+                    ;; where a constant is demanded: cpp-goto-1224)
+                    (when (and (or (checking?) *ce-manifest*) (abi/integral? t) (#{"+" "-" "*" "/" "%" "<<" ">>"} (:o e)))
                       (let [bits (* 8 (long (abi/size-of (abi/underlying (abi/unq t)))))
                             ;; (cpp-ce3: 2^(bits-1) exact, a BigInt: a long's (bit-shift-left 1 63) is Long/MIN_VALUE, which had made
                             ;; every 64-bit signed sum, difference and product, 5LL + 3LL, "outside the range")
@@ -8789,15 +8796,15 @@
                             out? (fn [r] (and hi (or (< r lo) (> r hi))))]
                         (case (:o e)
                           ("+" "-" "*") (let [r (case (:o e) "+" (+ (big a) (big b)) "-" (- (big a) (big b)) (* (big a) (big b)))]
-                                          (when (out? r) (ub! e "value " r " is outside the range of representable values")))
-                          ("/" "%") (when (and (not u) (= b -1) (= (big a) lo)) (ub! e "value " (- (big a)) " is outside the range of representable values"))
+                                          (when (out? r) (surely-not-constant e "value " r " is outside the range of representable values")))
+                          ("/" "%") (when (and (not u) (= b -1) (= (big a) lo)) (surely-not-constant e "value " (- (big a)) " is outside the range of representable values"))
                           ("<<" ">>") (cond
-                                        (neg? b) (ub! e "negative shift count " b)
-                                        (>= b bits) (ub! e "shift count " b " >= width of type (" bits " bits)")
-                                        (and (= "<<" (:o e)) (not u) (< (long *cxx-year*) 20) (neg? a)) (ub! e "left shift of negative value " a)
+                                        (neg? b) (surely-not-constant e "negative shift count " b)
+                                        (>= b bits) (surely-not-constant e "shift count " b " >= width of type (" bits " bits)")
+                                        (and (= "<<" (:o e)) (not u) (< (long *cxx-year*) 20) (neg? a)) (surely-not-constant e "left shift of negative value " a)
                                         (and (= "<<" (:o e)) (not u) (< (long *cxx-year*) 20)
                                              (> (* (big a) (reduce * 1N (repeat b 2N))) (dec (* 2 (inc (big hi))))))
-                                        (ub! e "signed left shift discards bits")
+                                        (surely-not-constant e "signed left shift discards bits")
                                         :else nil)
                           nil)))
                     ;; (cpp-ce3: 64-bit arithmetic exact, never Java's ArithmeticException: an unsigned type's modulo 2^64,
@@ -8811,8 +8818,8 @@
                                                               (not= (bigint r) (case (:o e) "+" (+ (bigint a) (bigint b)) "-" (- (bigint a) (bigint b)) (* (bigint a) (bigint b)))))
                                                      (not-constant "a signed overflow"))
                                                    r))
-                                 "/" (if (zero? b) (if (checking?) (ub! e "division by zero") (not-constant "division by zero")) (if u (Long/divideUnsigned a b) (quot a b)))
-                                 "%" (if (zero? b) (if (checking?) (ub! e "division by zero") (not-constant "division by zero")) (if u (Long/remainderUnsigned a b) (rem a b)))
+                                 "/" (if (zero? b) (surely-not-constant e "division by zero") (if u (Long/divideUnsigned a b) (quot a b)))
+                                 "%" (if (zero? b) (surely-not-constant e "division by zero") (if u (Long/remainderUnsigned a b) (rem a b)))
                                  "<<" (bit-shift-left a b) ">>" (if u (unsigned-bit-shift-right a b) (bit-shift-right a b))
                                  "&" (bit-and a b) "|" (bit-or a b) "^" (bit-xor a b)))))))
        :cmp (if-some [r (ce-fn-cmp e)] r (let [a (ev (:l e)) b (ev (:r e))
@@ -9209,6 +9216,10 @@
                                   ;; (cpp-headers-5-1224: the code generator's too, std::visit's table made by assignments)
                                   (cx-implicit-assign-constexpr? f)))
                          (:virtual e))
+                 ;; (cpp-goto-1224: a function the program wrote without constexpr; a C function may be a builtin that g++ folds)
+                 (when (and (not (checking?)) *ce-manifest* (not (:virtual e)) (:node f) (not (header-node? (:node f))) (not (:implicit f)) (not (:defaulted f))
+                            (not (:extern-c f)) (not (:tinst f)) (not (:cls f)) (not (linkage-c? (:scope f))))
+                   (surely-not-constant e "call to non-'constexpr' function '" (:name f) "'"))
                  (not-constant "a call of " (:name f)))
                ;; (h-cpp-read: a call from within the function's own definition, before its body is analyzed -- f3's
                ;; `enum E { a = f3 () };` -- is not a constant, GCC's "called in a constant expression before its definition is
@@ -9393,7 +9404,7 @@
        ;; coroutines/pr118903.C's `constexpr int x = co_await awaitable{};`)
        :co-await (if (checking?) (ub! e "'co_await' is not a constant expression") (not-constant "an await-expression"))
        ;; (h-cpp-consteval, the checker: [expr.const]/5.24, a throw-expression)
-       :throw (if (checking?) (ub! e "'<throw-expression>' is not a constant expression") (not-constant "a throw"))
+       :throw (surely-not-constant e "'<throw-expression>' is not a constant expression")
        ;; (cpp-ce2, the checker: a pointer to data member, {::mdata [class path]}: the path from its class's object to the member,
        ;; through base subobjects ([expr.unary.op]/3.1); .* and ->* apply it, ce-lv's :mfield)
        :mptr-data (if-let [fc (:cx-cls e)]
@@ -10091,6 +10102,8 @@
            (not-constant "the object of :str")
            (let [us (str-units e) t (abi/unq (:ty e)) n (long (or (:n t) (inc (count us)))) cs (mapv #(ce-wrap (:of t) %) us)]
              (ce-cell-loc (into cs (repeat (max 0 (- n (count cs))) 0)))))
+    ;; (cpp-goto-1224: `x > 2 ? throw 1 : x`, an lvalue)
+    :throw (surely-not-constant e "'<throw-expression>' is not a constant expression")
     (not-constant "the object of " (:op e))))
 
 (defn- ce-glvalue
@@ -10731,6 +10744,25 @@
                (not (number? v)) nil ; (a pointer into an object: no literal)
                :else {:op :int :v (long v) :ty t :cat :pr}))
        (catch arbace.lang.ExceptionInfo x (when-not (:codegen/not-constant (ex-data x)) (when-not (:codegen/refused (ex-data x)) (throw x))) nil))))
+
+(defn constexpr-refusal
+  "cpp-goto-1224, the code generator: why the initializer `i` of the constexpr variable `v`, which nothing folded, is surely no constant
+  expression ([dcl.constexpr]/6): the evaluation met a throw-expression or another operation of [expr.const]/5's
+  (surely-not-constant); nil when it did not, or the evaluator does not do it."
+  [v i]
+  (try (binding [*ce-manifest* true *ce-steps* (atom 0) *ce-wide* true]
+         ;; (a run-time variable's value, [expr.const]/5.9)
+         (when-let [w (when (= :expr (:i i))
+                        (loop [e (:e i)] (cond (and (= :load (:op e)) (= :var (:op (:e e)))) (var* (:id (:e e)))
+                                               (#{:conv :cast :to-bool} (:op e)) (recur (:e e)))))]
+           (when (and (#{:local :param} (:storage w)) (:name w) (map? (:ty w)) (not (abi/ref? (:ty w))) (not (:c (:ty w))) (not (:constexpr w)))
+             (surely-not-constant (:e i) "the value of '" (:name w) "' is not usable in a constant expression")))
+         (if (and (= :expr (:i i)) (abi/scalar? (abi/unq (:ty v)))) (ce-eval (:e i)) (ce-init (:ty v) i {}))
+         nil)
+       (catch arbace.lang.ExceptionInfo x
+         (when (System/getenv "CPP_CX_PROBE") (binding [*out* *err*] (println "CXP" (:name v) (ex-message x))))
+         (when (:cg/sure (ex-data x))
+           (str "constexpr variable '" (:name v) "' must be initialized by a constant expression (" (subs (str (ex-message x)) (count "not a constant: ")) ")")))))
 
 (defn ir-folds
   "cpp-silent-1224: the value the condition `c` has in the IR clang writes at -O0 when it does not fold as fold-mark's (a branch on a
@@ -20395,7 +20427,7 @@
         body-s (binding [*cutoff* (if (checking?) (long (or (:cx-lam-cutoff (abi/cls id)) Long/MAX_VALUE)) Long/MAX_VALUE)
                          ;; (cpp-loud-1224, the code generator: the body is potentially evaluated in an unevaluated operand too, [expr.context]/1:
                          ;; `sizeof([=] { return v; })` had captured nothing, 1 for 4)
-                         *unevaluated* (if (checking?) *unevaluated* false)] (stmt lctx body))
+                         *unevaluated* (if (checking?) *unevaluated* false)] (check-jumps! (stmt lctx body)))
         body-s (if (checking?) body-s (drop-constant-captures! lctx body-s))
         ret (:ret (:ty (fnd fid)))
         ret (if (= :auto (:k ret)) abi/void ret)
@@ -24177,7 +24209,7 @@
                (and (checking?) (abi/scalar? E) (not (re-find #":k :(auto|dep|tparam|tdep)" (pr-str E))))
                (throw (ex-info (str "codegen: cannot decompose non-array non-class type " (cx-tyname E)) {:codegen/refused :decomp :cx/node d}))
                :else (fail :decl "a structured binding of " (pr-str E)))]
-    (vec (cons {:s :decl :var eid :init init} more))))
+    (vec (cons (cond-> {:s :decl :var eid :init init} (checking?) (assoc :cx-seen true)) more))))
 
 (declare check-static-assert!)
 
@@ -24397,7 +24429,8 @@
                              (let [u (abi/unq (:ty (var* id)))] (when (or (abi/arr? u) (abi/class? u)) (upd-var! id assoc :ce-linit init))))
                            (when (and (checking?) (:constexpr d) (map? init) (abi/class? (abi/unq t)))
                              (upd-var! id assoc :cx-linit init))
-                           (cond-> {:s :decl :var id :init init} (and (checking?) (:range d)) (assoc :cx-at (:range d))))))
+                           (cond-> {:s :decl :var id :init init} (and (checking?) (:range d)) (assoc :cx-at (:range d)) (and (checking?) (:init d)) (assoc :cx-seen true)
+                             (= "extern" (:storageClass d)) (assoc :extern true)))))
            "CXXRecordDecl" (do (declare-class! (:scope ctx) d) {:s :null})
            ;; a block-scope function declaration (queue 445: the code generator's at its enclosing namespace, *block-fn*)
            "FunctionDecl" (do (binding [*block-fn* (not (checking?))] (declare-fn! (:scope ctx) d)) (cx-default-args! (:scope ctx) d) {:s :null})
@@ -24531,6 +24564,78 @@
                   (do (.put m lo hi) nil)))))
           spans)))
 
+;; cpp-goto-1224: jumps into the scope of an initialized variable ([stmt.dcl]/3), a try block or a handler ([except.pre]/2), a constexpr
+;; if's substatement ([stmt.if]/2) or a GNU statement expression. diag.ae's `jumps` judges them on the tree, where the class of
+;; `S s;` is not known; here on the analyzed statements, a template's specialization's too, and by the code generator, which had
+;; taken them: `goto L; S s; L: ;` destroyed an s never constructed.
+(defn- vacuous?
+  "Whether the declaration statement `d`'s initialization is vacuous ([basic.life]/1): none, or of a class (or an array of one) by a
+  trivial default constructor. Its destructor need not be trivial since CWG 2256 (g++'s rule; clang++ 23 refuses the jump), but that of
+  an array's elements must (both refuse `A b[2];`)."
+  [d]
+  (let [v (var* (:var d)) t (:ty v) a? (and (not (abi/ref? t)) (abi/arr? (abi/unq t))) b (when-not (abi/ref? t) (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))]
+    (or (:extern d) ; (the checker's: a declaration alone)
+        (and (some? b) (not (:vla-n v)) (= :none (:i (:init d)))
+             (not (and a? (abi/class? b) (not (trivial-dtor? (:id b))))))))) ; (:none a class's by a trivial constructor alone)
+
+(defn- jump-refusals
+  "Each jump of the function body `s` into a region it may not enter: [message label-statement seen?], the first region a label is in and
+  the jump is not; seen? when diag.ae's own rule gives it. In the code generator a goto's label that is not there, or twice, too."
+  [s]
+  (let [out (java.util.ArrayList.) labels (java.util.HashMap.) gotos (java.util.ArrayList.) ids (volatile! 0)
+        region (fn [what seen] {:id (vswap! ids inc) :what what :seen seen})
+        enters! (fn [lab lp gp what]
+                  (let [in (set (map :id gp)) es (remove #(in (:id %)) lp)]
+                    (when (seq es) (.add out [(str what (:what (first es))) lab (boolean (some :seen es))]))))]
+    (letfn [(ws [xs p sw] (reduce (fn [p x] (w x p sw)) p xs))
+            ;; (the protected regions after the statement: a flat block's and a declaration's go on)
+            (w [x p sw]
+              (cond
+                (or (vector? x) (seq? x)) (do (ws x p sw) p)
+                (not (map? x)) p
+                :else
+                (let [p0 p p (if-let [r (::region (meta x))] (conj p (region r true)) p)]
+                  (case (:s x)
+                    :block (let [q (ws (:items x) p sw)] (if (:flat x) q p0))
+                    ;; (the variable's scope begins before its initializer: a goto out of a statement expression there may pass it)
+                    :decl (let [q (if (vacuous? x) p (conj p (region (str "bypasses the initialization of '" (:name (var* (:var x))) "'") (:cx-seen x))))]
+                            (w (:init x) q sw)
+                            q)
+                    :label (do (if (and (not (checking?)) (.containsKey labels (:name x)))
+                                 (.add out [(str "duplicate label '" (:name x) "'") x false])
+                                 (.put labels (:name x) [x p]))
+                               (w (:body x) p sw))
+                    (:case :default) (do (when sw (enters! x p sw "jump to case label ")) (w (:body x) p sw))
+                    :goto (do (.add gotos [x p]) p)
+                    :switch (do (w (:e x) p sw) (w (:body x) p p) p)
+                    :try (do (w (:body x) (conj p (region "enters a try block" true)) sw)
+                             (doseq [h (:handlers x)] (w (:body h) (conj p (region "enters a handler" true)) sw))
+                             p)
+                    nil (do (if (= :stmt-expr (:op x))
+                              (let [q (conj p (region "enters a statement expression" true))] (w (:e x) (ws (:items x) q sw) sw))
+                              (doseq [[k y] x :when (and (coll? y) (not= k :ty))] (w y p sw)))
+                            p)
+                    (do (doseq [[_ y] x :when (coll? y)] (w y p sw)) p0)))))]
+      (w s [] nil))
+    (doseq [[g gp] gotos :let [[lab lp] (.get labels (:name g))]]
+      (cond lab (enters! lab lp gp (str "jump to label '" (:name g) "' "))
+            (not (checking?)) (.add out [(str "label '" (:name g) "' used but not defined") g false])))
+    (vec out)))
+
+(defn- check-jumps!
+  "The analyzed function body `s`, its jumps judged (jump-refusals)."
+  [s]
+  (when-let [rs (seq (jump-refusals s))]
+    (if (checking?)
+      (doseq [[m l seen] (vals (reduce (fn [m [_ l _ :as r]] (if (contains? m l) m (assoc m l r))) {} rs)) :when (and (not seen) (:cx-lab l))]
+        (*on-refusal* (ex-info (str "codegen: " m) {:codegen/refused :jump :cx/node {:range (:cx-lab l)}}) nil))
+      (fail :stmt (ffirst rs))))
+  s)
+
+(defn- into-region
+  "The statement `s` (a map) marked as a region a jump may not enter (jump-refusals)."
+  [what s] (if (map? s) (vary-meta s assoc ::region what) s))
+
 (defn- cond-of [ctx n]
   (to-bool (analyze ctx n)))
 
@@ -24589,7 +24694,7 @@
                   (enter! (:scope ic) (:name loopd) {:e :var :id lid})
                   [{:s :decl :var lid :init linit}]))]
     {:s :block :items [{:s :decl :var rid :init rinit} {:s :decl :var bid :init binit} {:s :decl :var eid :init einit}
-                       {:s :for :cond cnd :inc inc :body {:s :block :items (conj (vec decls) (stmt ic body))}}]}))
+                       {:s :for :cond cnd :inc inc :body {:s :block :items (conj (mapv #(dissoc % :cx-seen) decls) (stmt ic body))}}]}))
 
 (defn- constexpr-if-value
   "An if constexpr's condition's value ([stmt.if]/2: a contextually converted constant expression of type bool): an
@@ -24847,7 +24952,7 @@
                            (try (if (:isNegatedConsteval n) (br e) (br a))
                                 (catch arbace.lang.ExceptionInfo x
                                   (if (or (:codegen/refused (ex-data x)) (:codegen/not-constant (ex-data x))) :refused (throw x)))))]
-                 (if (and alt (map? rt)) (vary-meta rt assoc ::ce-alt alt) rt))
+                 (into-region "enters a 'consteval if' statement" (if (and alt (map? rt)) (vary-meta rt assoc ::ce-alt alt) rt)))
              (let [c (block-ctx ctx)
                    ks (vec (:inner n))
                    ;; clang's IfStmt: [init?] [condvar decl?] cond then else?, the flags say which
@@ -24891,9 +24996,10 @@
                                                                     (catch arbace.lang.ExceptionInfo e
                                                                       (when (and (:codegen/refused (ex-data e)) (not (:cx/reported (ex-data e))))
                                                                         (*on-refusal* e x)))))))]
-                                                   (if (not= 0 cv-if)
-                                                     (stmt (block-ctx c) (nth ks 1))
-                                                     (if (:hasElse n) (stmt (block-ctx c) (nth ks 2)) {:s :null})))]
+                                                   (into-region "enters a 'constexpr if' statement"
+                                                     (if (not= 0 cv-if)
+                                                       (stmt (block-ctx c) (nth ks 1))
+                                                       (if (:hasElse n) (stmt (block-ctx c) (nth ks 2)) {:s :null}))))]
                                                 ;; (cpp-sweep, the checker: a branch that is one statement, refused, reported and the if going on,
                                                 ;; as a compound statement's statements are: its other branch's errors kept, cpp2a/consteval11.C's
                                                 ;; `if (0) bar (9); else bar (10);`)
@@ -25016,7 +25122,7 @@
                            {:s :decl :var eid :init {:i :expr :e {:op :ptradd :o "+" :p (rv range-e) :n {:op :int :v (:n at) :ty abi/long* :cat :pr} :ty pt :cat :pr}}}
                            {:s :for :cond {:op :cmp :o "!=" :l (rv bvar) :r (rv evar) :ct pt :ty abi/bool* :cat :pr}
                             :inc {:op :incdec :o "++" :post false :e bvar :ty pt :cat :lv}
-                            :body {:s :block :items (conj (vec decls) (stmt ic body))}}]})))))
+                            :body {:s :block :items (conj (mapv #(dissoc % :cx-seen) decls) (stmt ic body))}}]})))))
     ;; (queue 393: [stmt.return.coroutine]: co_return; and co_return of a void operand promise.return_void(), co_return e
     ;; promise.return_value(e) -- a local of class type named alone moved, [class.copy.elision]/3 -- then the final suspend)
     "CoreturnStmt" (if (:coro ctx)
@@ -25093,9 +25199,10 @@
                      _ (cx-cce-type! (:scope ctx) v "a case label" (:cx-switch ctx))
                      _ (when hi (cx-cce-type! (:scope ctx) hi "a case label" (:cx-switch ctx)))]
                  (cond-> {:s :case :v (const-int (:scope ctx) v) :body (stmt ctx body)}
+                   (checking?) (assoc :cx-lab (:range n))
                    hi (assoc :hi (const-int (:scope ctx) hi))))
-    "DefaultStmt" {:s :default :body (stmt ctx (first (kids n)))}
-    "LabelStmt" {:s :label :name (:name n) :body (stmt ctx (first (kids n)))}
+    "DefaultStmt" (cond-> {:s :default :body (stmt ctx (first (kids n)))} (checking?) (assoc :cx-lab (:range n)))
+    "LabelStmt" (cond-> {:s :label :name (:name n) :body (stmt ctx (first (kids n)))} (checking?) (assoc :cx-lab (:range n)))
     "GotoStmt" (let [t (when-not (:label n) (node-text n)) [_ l] (re-find #"goto\s+([A-Za-z_][A-Za-z_0-9]*)" (or t ""))] {:s :goto :name (or (:label n) l)})
     ;; (cpp-read-tail, the checker: [dcl.attr.assume]/1-2, an assumption's expression, contextually converted to bool, kept on the
     ;; statement for the constant evaluation, ce-exec's: no run-time effect; one the slice cannot analyze left out)
@@ -25730,6 +25837,7 @@
                                        ;; no class type, an await-expression in a constant expression; else the plain analysis)
                                        (cx-coro-buildable? ctx fid pids f) (trace #(coroutine-body ctx fid pids (:body f)))
                                        :else (do (cx-coro-final-check! ctx fid pids f) (trace #(stmt ctx (:body f))))))
+            _ (when body (check-jumps! body))
             ;; (queue 499: a user-provided destructor destroying a subobject whose destructor is deleted, cx-user-dtor-subs!)
             _ (when body (cx-user-dtor-subs! f cls))
             ;; a constructor's or destructor's function-try-block: control reaching a handler's end rethrows the exception
