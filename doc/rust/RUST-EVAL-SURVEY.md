@@ -1044,10 +1044,18 @@ is left, reading and checking the C is half, printing the Go a fifth: both are e
 checkout's sources (30 reads: 18.9 CPU s by the seed's own compiled reader, 85.8 by the checkout's), so a new seed cures more than any
 cache of them would.
 
-**A unit whose text the link changes beyond its numbers** is not named in the trace, so the program translates it, whole (its functions
-call its static ones directly): the address of a weak function nothing defines is 0 there, and a call takes the width of the function
-the link chose (`?yN`), which the unit's translation, made before any link, cannot know. Both were faults of function bodies since
-RES34, latent; the first found by reading (adfca, 2026-12-24). Eight of ci-run's programs keep every unit prebuilt.
+**What the link decides in a unit's text beyond its numbers** is made in its translation (`*link-trace*`'s `:own`, `arbace.c.build/decided`):
+the address of a weak function nothing defines is 0, and a call takes the width of the function the link chose (`?yN`). A unit's Go was
+made before any link and had neither: a program whose own `open` returns `unsigned` -1 had it taken for a descriptor by musl's
+`opendir` (`test/c/run/lib-call-types.c`). The unit is translated once for each set of decisions, a package of its own in the cache,
+so programs that decide alike share it. That is Rust's case: std declares musl's functions with unsigned types, and of the 57 units a
+program that prints one line reaches, ten of the library's (about 3,400 of 10,900 functions, counted in std's IR) call one so; to leave
+them to the program would translate them again in every build. The value differs, not only its type (4294967295 against -1), so equal
+widths of other signedness are no equal text. C++'s compiled check translates whole programs and takes no prebuilt unit.
+The key is the decisions' content in the order of the unit's own numbers. A unit has a second package only when a program gives a
+function it calls other integer types, or leaves a weak one undefined that others define: over ci-run's 255 programs 373 units of musl
+make 374 packages, the one more the `opendir` above. The store `.tmp/ci-aot-lib` has its row in `test/gate/caches.edn` (RES41): the
+newest 16 of its directories, one a library and key, an older one removed when a day unused.
 
 **Generic instantiations: nothing to do on the library side.** At `-O0` rustc monomorphizes into the program's own codegen unit every
 instance the program needs that the upstream crates did not export; with share-generics (`-O0`'s default) it calls the instances

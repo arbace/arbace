@@ -3817,20 +3817,32 @@
     (is (= (set (for [[_ [i at]] evs :when (= i 1)] at)) (set (keys (:evs info)))) "the library's are translated with the unit")
     ;; no initializer without a place in the trace
     (is (= inits (set (filter inits (keys items)))))
-    ;; a library unit whose text the link changes beyond the numbers is the program's to translate, all of it: a weak function's
-    ;; address when nothing defines it (0; a static's initializer, a body), a call whose width the function taken decides
+    ;; what the link decides in a library unit's text beyond the numbers (:own): a weak function's address when nothing defines it
+    ;; (0; a static's initializer, a body), a call whose width the function taken decides. The unit's text under them (decided) is
+    ;; the program's, line by line
     (let [weak (fr "w.c" (str "extern int gone (void) __attribute__ ((weak)); int f0 (void) { static int (*const p) (void) = gone; return p != 0; }\n"
                               "int f1 (void) { return gone != 0; }\n"))
           call (fr "y.c" "int g1 (int); int f0 (int i) { return g1 (i); } int f1 (void) { return 1; }\n")
-          named (fn [lib text]
-                  (let [tr (atom nil)]
-                    (with-bindings {(b "*link-trace*") tr} ((b "link-text") [(fr "n.c" text) lib]))
-                    (count (filter (fn [[_ [i]]] (= 1 i)) (:items @tr)))))
+          unsig (fr "z.c" "unsigned g1 (unsigned); int f0 (int i) { static int k = 1; return g1 (g1 (i)) + k; } int f1 (void) { return 1; }\n")
+          own (fn [lib text]
+                (let [tr (atom nil) t (with-bindings {(b "*link-trace*") tr} ((b "link-text") [(fr "n.c" text) lib]))
+                      lines (vec (str/split-lines t)) {:keys [items fmaps smaps own]} @tr d (get own 1) u ((b "decided") lib d)]
+                  (doseq [[l [i kind j]] items :when (= 1 i)
+                          :let [x (case kind :f (:text (:item (nth (:fcands u) j))) :o (:text (:item (nth (:objs u) j)))
+                                    :i (second (nth (:ev (:item (nth ((if (= :f (first j)) :fcands :objs) u) (second j)))) (nth j 2))))]]
+                    (is (= (lines l) (str/replace x #"\?([fs])(\d+)" (fn [[_ k n]] (str (nth (nth (if (= k "f") fmaps smaps) 1) (Long/parseLong n))))))))
+                  d))
           m "int f0 (); int f1 (void); int main (void) { return f0 (1) + f1 (); }\n"]
-      (is (= 0 (named weak m)))
-      (is (= 3 (named weak (str m "int gone (void) { return 1; }\n"))))
-      (is (= 0 (named call (str m "short g1 (short i) { return i; }\n"))))
-      (is (= 2 (named call (str m "int g1 (int i) { return i; }\n")))))))
+      (is (= 1 (count (:weak (own weak m)))))
+      (is (nil? (own weak (str m "int gone (void) { return 1; }\n"))))
+      (is (= ["i16" "i32"] (sort (vals (:convs (own call (str m "short g1 (short i) { return i; }\n")))))))
+      (is (nil? (own call (str m "int g1 (int i) { return i; }\n"))))
+      (is (= {"i32" 2 "u32" 2} (frequencies (vals (:convs (own unsig (str m "int g1 (int i) { return i; }\n")))))))
+      ;; a package for each set of decisions, one for the programs that decide alike
+      (let [pkg (fn [lib text] ((requiring-resolve 'arbace.c.aotlib/unit-pkg) "z.c" (own lib (str m text))))
+            as-int "int g1 (int i) { return i; }\n"]
+        (is (= (pkg unsig as-int) (pkg unsig (str "int more (void) { return 2; }\n" as-int))))
+        (is (= 4 (count (set [(pkg call as-int) (pkg unsig as-int) (pkg unsig "short g1 (short i) { return i; }\n") (pkg weak "")]))))))))
 
 (deftest dead-code-link
   ;; queue 880 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link"): C's link counts a reference where gcc 15.2 -O0 keeps
