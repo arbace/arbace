@@ -3424,7 +3424,8 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   | a read, `a[P ()] = b[V ()]` | V P, then the read | the object's address, the place, the read: `a[P ()] = g` stores what P left in g |
   | an assignment or `++x`, `a[P ()] = g = V ()` | V, g stored, P, g read again | `x++`, a volatile or an _Atomic object's: all of the value first |
   | a comma, `a[P ()] = (V (), W ())` | V P W | its left parts, then as its last part alone |
-  | a structure's `?:` or compound literal | the place first | assigned part by part |
+  | a structure's `?:` or compound literal | the place first | assigned part by part; `?:` of a constant is the arm it chooses |
+  | a member of a structure's `?:` or of a statement expression of several statements, `a[P ()] = (c ? s : t).x` | all of the value, the place | gcc copies the structure chosen; `(V (), s).x` is a read of s |
   | anything else: an operation, `&&`, `?:`, a value converted, an _Atomic read or place, a statement expression of several statements | all of the value, the place | `a[P ()] = g + 1`, `l[P ()] = V ()` (l long) |
 
   A conversion changes nothing between types of one precision and signedness, one floating format, or two pointers (gcc's
@@ -3436,7 +3437,11 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   see each other, an effect on one side and an effect or a read of an object other than an unaddressed local on the other.
   **Named limits**: a local that a nested function changes and whose address nothing takes is a register to gcc, read when it
   is needed, so `a[x] = nest ()` stores to the element nest chose (ci takes the place first); a structure of variable size is
-  assigned the place first.
+  assigned the place first. Those the random assignments found (order-random-1224; test/core/diff/order.py leaves them out): **a
+  compound assignment through a pointer variable that its own place changes**, `gp[P ()] += 1`, where gcc reads gp twice and stores
+  into another object than it read, and ci into the one it read (C 6.5.17.3: the place is evaluated once, so gcc's is not
+  followed); and what gcc's fold makes of an operation before it orders it: `x | x` and `c ? x : x` are x (the second after c),
+  `f () % 1` is a 0 after f's call, a comparison that its operands' types decide is a constant.
 - **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
   expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
   operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
@@ -3473,6 +3478,11 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   | `g + 1 - (f (), 0)` | 101 | 2 |
   | `g * 2 - (f (), 0)` | 200 | 2 |
   | `__real__ (z - (f (), 1.0))` | 99 | 0 |
+
+  To gcc a comma, and so hoisted by the same rule and no more built, is also a compound assignment of a value with an effect
+  (`g + (a[1] += f ())` calls f, then reads g), an assignment of a constant that is converted (`h () < (sh[L ()] = 5)`: L first),
+  and an operation on any of them (`(f (), x) % 3`); and a comma on the left of a value with an effect, `(h (), g) | f ()`, is
+  `h (), g | f ()`, g read after f's call (order-random-1224).
 
   Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
   `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and

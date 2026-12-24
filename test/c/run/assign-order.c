@@ -293,6 +293,30 @@ static void t17(void) {
   R(a[1], a[P()] = Vi()(V2()) + 1);
   R(a[1], a[P()] = Vi()(g));
 }
+/* a member of an aggregate gcc copies before the place, a conditional's or a statement expression's; a constant condition is its arm */
+static void t18(void) {
+  R(a[1], a[P()] = (h - 1 ? T1 : T0).x);
+  R(a[1], a[P()] = (V() ? *Vsp() : Vs()).x);
+  R(a[1], a[P()] = (V() ? *gs : T1).y);
+  R(a[1], a[P()] = ({ V(); T0; }).x);
+  R(a[1], a[P()] = ({ T0; }).x);
+  R(a[1], a[P()] = (V(), h ? T0 : T1).x);
+  R(a[1], a[P()] = (h ? (V(), T0) : T1).x);
+  R(a[1], a[P()] = (h ? N[0] : N[1]).s.x);
+  R(a[1], a[P()] = (h ? gp : a)[1]);
+  R(a[1], a[P()] = (*(h ? gs : &T1)).x);
+  R(a[1], a[P()] = (T1 = T0).x);
+}
+static void t19(void) {
+  R(S[1].x, S[P()] = 1 ? T0 : T1);
+  R(T1.x * 100 + T0.x, *gs = 9 ? S[P()] : T0);
+  R(T1.x * 100 + T0.x, *gs = 1 ? mk(P()) : T0);
+  R(T1.x * 100 + T0.x, *gs = 0 ? T0 : mk(P()));
+  R(S[1].x, S[P()] = 1 ? (V(), T0) : T1);
+  R(a[1], a[P()] = (1 ? T0 : T1).x);
+  R(a[1], a[P()] = (0 ? T0 : T1).x);
+  R(a[1], a[P()] = (1 ? *gs : T1).x);
+}
 /* a local's: one whose address the program takes is what the place left in it, any other its own */
 static int Q(int *p) { strcat(tr, "Q"); *p = 7; return 1; }
 static int self(int d) {
@@ -315,6 +339,6 @@ static void locals(void) {
   R(a[1], t = (struct s){1, 1}, a[Q(&t.x)] = by(t) + 1);
 }
 int main(void) {
-  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); locals(); self(0);
+  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); locals(); self(0);
   return 0;
 }

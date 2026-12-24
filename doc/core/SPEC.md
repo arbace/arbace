@@ -35493,6 +35493,14 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   seeds that each found a fault, against `c-diff-kept.gcc` on ci, the evaluator and the native emitter, then a control a road that
   must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults). No Python and no compiler of C: a step of the
   gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
+- **Random assignments** (`test/core/diff/order.py`, `c-diff --family order`; order-random-1224): a program is 40 assignments, each a
+  function of its own on objects set afresh, whose place and value see each other's effects: calls that change what is read, in
+  callee, arguments, subscripts and conditions, inner assignments and `++`, compound ones, members of returned structures,
+  bit-fields, volatile objects. It prints the calls in the order they ran and every object. The order is gcc's choice (doc/c/SPEC.md
+  §13.3, whose named limits the generator leaves out), so the oracle is -O0 and -O2; the sanitizer's build orders otherwise and need
+  only end with 0. The unit of judgement is an assignment: one the two disagree on, or a road refuses by name, is left out and
+  counted, and a run lists each that differs with gcc's line and the road's. No part of `all`. Five programs are kept:
+  test/c/run/assign-random.c, on ci, cf2g, cgo and c2r, `store-mark` its planted fault.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once
