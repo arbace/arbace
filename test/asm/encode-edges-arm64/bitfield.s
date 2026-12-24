@@ -147,11 +147,11 @@ sbfiz	w0, w1, #1, #32	// refuse ours: refused
 sbfiz	w0, w1, #-1, #2	// refuse ours: refused
 sbfiz	w30, wzr, #3, #5	// ok ours: [0xfe,0x13,0x1d,0x13]
 sxtw	x0, w1	// ok ours: [0x20,0x7c,0x40,0x93]
-sxtw	x0, x1	// refuse ours: refused
+sxtw	x0, x1	// either ours: refused
 sxtb	x0, w1	// ok ours: [0x20,0x1c,0x40,0x93]
-sxtb	x0, x1	// refuse ours: refused
+sxtb	x0, x1	// either ours: refused
 sxth	x0, w1	// ok ours: [0x20,0x3c,0x40,0x93]
-sxth	x0, x1	// refuse ours: refused
+sxth	x0, x1	// either ours: refused
 sxtb	w0, w1	// ok ours: [0x20,0x1c,0x00,0x13]
 sxtb	w30, wzr	// ok ours: [0xfe,0x1f,0x00,0x13]
 sxth	w0, w1	// ok ours: [0x20,0x3c,0x00,0x13]

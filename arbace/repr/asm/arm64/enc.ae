@@ -90,7 +90,7 @@
     (let [[f & xs] e
           vs (map ev xs)]
       (case (str f)
-        "float" (Double/parseDouble (str (first xs)))
+        "float" (try (Double/parseDouble (str (first xs))) (catch NumberFormatException _ nil))   ; nil: a spelling no real (fp-spelling)
         "spec" nil
         (when (every? some? vs)
           (case (str f)
@@ -104,6 +104,7 @@
             "&" (reduce bit-and vs)
             "^" (reduce bit-xor vs)
             "~" (bit-not (long (first vs)))
+            "hex" (first vs)
             nil))))
     :else nil))
 
@@ -224,25 +225,26 @@
                imms (bit-or (bit-and (bit-not (dec (* 2 e))) 0x3f) (dec ones))]
            [n r (bit-and imms 0x3f)]))))))
 
-(def ^:dynamic *fp-int-mutant*
-  "The control of `fp-value` (arm64-encode-1224): true, an integer is a floating-point immediate again, its value as if decimal."
-  nil)
+(declare fp-imm8)
 
-(defn fp-value
-  "An FP immediate's value, a double, or nil. An integer is none (arm64-encode-1224): LLVM's tryParseFPImm reads `#0x10` as the
-  encoded imm8 (4.0) and `#16` as its value, and the form holds 16 for both (the reader keeps no radix), so an integer's word
-  would be one of the two meanings and silently not the other; a float (`(float \"16.0\")`) says which. Under *fp-int-mutant*
-  the integer's decimal reading, as before."
-  [v]
-  (cond (float? v) (double v)
-        (and *fp-int-mutant* (number? v)) (double v)))
+(defn fp-imm8-of
+  "An FP immediate's imm8 from its expression `e`, or nil, as LLVM's tryParseFPImm reads it: a float or a decimal integer is its
+  value (`fp-imm8`); (hex N WIDTH), the reader's `#0x..` of an FP operand (arbace.repr.asm.arm64.gnu's fp-spelling), is the
+  imm8 itself, 0 to 255, and none when negated or past 255 (LLVM: \"encoded floating point value out of range\")."
+  [e]
+  (let [hex? (fn [x] (and (seq? x) (= 'hex (first x))))]
+    (cond (hex? e) (let [n (second e)] (when (and (integer? n) (<= 0 n 255)) (long n)))
+          (and (seq? e) (some hex? (tree-seq seq? seq e))) nil
+          :else (let [v (ev e)] (when (number? v) (fp-imm8 (double v)))))))
 
-(defn fp-int-note
-  "The words a refusal of an FMOV with an integer immediate adds (`fp-value`), else nil."
+(defn fp-range-note
+  "The words a refusal of an FMOV adds when its immediate is a `#0x..` past the imm8's range (`fp-imm8-of`), else nil."
   [^String op ops]
-  (when (and (= "FMOV" op) (not *fp-int-mutant*)
-             (some #(and (seq? %) (= 'imm (first %)) (integer? (try (ev (second %)) (catch Exception _ nil)))) ops))
-    ": an integer is no floating-point immediate (LLVM reads #0x.. as the encoded imm8, a decimal as its value; the form keeps no radix): write the value as a float"))
+  (when (and (= "FMOV" op)
+             (some #(let [e (and (seq? %) (= 'imm (first %)) (second %))]
+                      (and (seq? e) (some (fn [x] (and (seq? x) (= 'hex (first x)))) (tree-seq seq? seq e)) (nil? (fp-imm8-of e))))
+                   ops))
+    ": encoded floating point value out of range"))
 
 (defn fp-imm8
   "VFPExpandImm inverted: the imm8 of a double, or nil."
@@ -606,9 +608,9 @@
        (fn [st [op & r]] (let [v (imm-val op)] (when (and (number? v) (zero? (Double/doubleToRawLongBits (double v)))) [st r]))))
      (when (#{"immediate_exp_3_pre_4_imm8" "immediate_exp_3_pre_4_a_b_c_d_e_f_g_h"} nm)
        (fn [st [op & r]]
-         (let [v (fp-value (imm-val op))]
-           (when v
-             (when-let [i (fp-imm8 v)]
+         (let [e (imm-expr op)]
+           (when-not (= e :none)
+             (when-let [i (fp-imm8-of e)]
                [(if (= nm "immediate_exp_3_pre_4_imm8") (put st 13 8 i) (-> st (put 16 3 (bit-shift-right i 5)) (put 5 5 (bit-and i 31)))) r])))))
      (when (= nm "immediate_8x8_a_b_c_d_e_f_g_h")
        (fn [st [op & r]]
@@ -827,7 +829,7 @@
       (when-let [u (and r (unpredictable (first (filter #(= (:syntax %) (:row r)) rows)) (:word r)))]
         (refuse :unpredictable u))
       (or r
-          (if @missing (refuse :arg-kind @missing) (refuse :operands (str "operands: " m (fp-int-note op ops))))))))
+          (if @missing (refuse :arg-kind @missing) (refuse :operands (str "operands: " m (fp-range-note op ops))))))))
 
 (defn encode
   "The word of an instruction form (MNEMONIC OPERAND ...) of arm64's GNU syntax (Apple's older NEON spelling too)."

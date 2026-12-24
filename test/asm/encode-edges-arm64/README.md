@@ -18,7 +18,7 @@ The generator and the judge on this side are test/asm/encode-edges-arm64.ae, run
 It does four things:
 
 - It holds each row to the architecture's verdict, written from the field widths and not from the encoder.
-- It runs a control: `enc/*fp-int-mutant*`, the integer FP immediate the cure refuses, must be caught.
+- It runs a control: under `gnu/*fp-radix-mutant*` (the reader with no FP spelling kept), the radix rows must be caught.
 - It has a64i check every word (words-check: a64i's decode of the word against its own lowering of the form).
 - It requires these files to be the run's, as SHA256SUMS lists them (`--record` writes them again).
 
@@ -69,37 +69,60 @@ The pack's shasum: `sha256sum -c SHA256SUMS` in this directory.
 |-------------|-------|--------------|---------------|------|--------|--------|
 | addsub-imm  | 212   | 108          | 104           | 88   | 72     | 52     |
 | addsub-reg  | 488   | 287          | 201           | 275  | 201    | 12     |
-| bitfield    | 160   | 95           | 65            | 95   | 63     | 2      |
+| bitfield    | 160   | 95           | 65            | 95   | 60     | 5      |
 | branch      | 116   | 73           | 43            | 73   | 43     | 0      |
 | condsel     | 161   | 148          | 13            | 148  | 13     | 0      |
 | dataproc    | 103   | 78           | 25            | 78   | 25     | 0      |
 | exclusive   | 85    | 61           | 24            | 49   | 16     | 20     |
-| fp          | 632   | 606          | 26            | 606  | 24     | 2      |
+| fp          | 632   | 607          | 25            | 605  | 23     | 4      |
 | ldst-imm    | 239   | 102          | 137           | 99   | 83     | 57     |
 | ldst-pair   | 56    | 37           | 19            | 37   | 18     | 1      |
 | ldst-reg    | 66    | 46           | 20            | 34   | 20     | 12     |
 | logical-imm | 7189  | 6665         | 524           | 6662 | 524    | 3      |
 | move-wide   | 66    | 39           | 27            | 39   | 27     | 0      |
-| radix       | 50    | 16           | 34            | 16   | 34     | 0      |
+| radix       | 92    | 60           | 32            | 60   | 31     | 1      |
 | shift-imm   | 64    | 48           | 16            | 48   | 16     | 0      |
 | system      | 21    | 18           | 3             | 18   | 3      | 0      |
-| all         | 9708  | 8427         | 1281          | 8365 | 1182   | 161    |
+| all         | 9750  | 8472         | 1278          | 8408 | 1175   | 167    |
 
-On this side, every `ok` row gets a word and every `refuse` row is refused. Of the 161 `either` rows, Arbace refuses 99 (the
-alias spellings it does not take) and gives a word for 62. a64i's check: 8427 of 8427 words equal.
+On this side, every `ok` row gets a word and every `refuse` row is refused. Of the 167 `either` rows, Arbace refuses 103 (the
+alias spellings it does not take) and gives a word for 64. a64i's check: 8472 of 8472 words equal.
 
-## The radix rows: what was cured
+Main's first run of judge.sh, with llvm-mc 23.1.5 over the 9,708 lines of the first pack, found no word that differs. It found
+these lines that the pack's verdict had wrong, and they are now `either`:
 
-The reader writes `fmov d0, #0x10` and `fmov d0, #16` as the same form, `(imm 16)`, because it keeps no radix. LLVM reads them
-differently (AArch64AsmParser's tryParseFPImm): `#0x10` is the encoded imm8 (4.0), and `#16` is the value 16.0. So any word for
-`(imm 16)` is right for one text and silently wrong for the other. Before the cure, enc gave 16.0's word (1e661000) for both,
-`fmov d0, #-0x10` encoded where LLVM refuses it, and FP16's `fmov h0` went the same way through lenc.
+- `fcmp d0, #0` and `fcmp s0, #0`, the zero the emitter writes. LLVM wants `#0.0` ("too few operands for instruction"); GNU as
+  takes `#0`.
+- `sxtb`, `sxth` and `sxtw x0, x1`. LLVM takes an X source; Arbace refuses it by name.
+- `fmov d0, #0`. LLVM takes it as `fmov d0, xzr`, and enc refuses it.
 
-Now an integer is not an FP immediate (enc/fp-value). The refusal says so by name: `operands: fmov: an integer is no
-floating-point immediate (… the form keeps no radix): write the value as a float`. A float such as `#16.0` is unchanged.
+The decimal `fmov` immediates were also against the first pack's verdict. They encode again, as the next section says.
 
-Zero is unaffected, because fcmp and fcmeq's `#0` stands for `#0.0`: the native emitter writes fcmp's zero as `(imm 0)`. The
-emitter writes no other FP immediate, so the cure reaches the asm crop's text path only.
+## The radix rows: an FP immediate's spelling
 
-The `radix` file holds these rows. Under the mutant, 23 of them encode again, and the run requires every one of the 23 to be
-caught.
+LLVM's AArch64AsmParser (tryParseFPImm) reads an FP immediate's token by its spelling:
+
+- `#0x10` is the encoded imm8 (4.0). `#0x100` and `#-0x10` are errors ("encoded floating point value out of range").
+- `#16` is the value 16.0. `#010` is 10.0, read as a real and not as octal. `#0b11` and `#0X10` are errors.
+
+The reader once kept only the integer, so the spelling was lost, and enc gave `#0x10` 16.0's word (1e661000) and `#010` 8.0's.
+Each was another word, with no error. The first commit refused every integer, decimals included.
+
+Now the reader keeps the spelling (arbace.repr.asm.arm64.gnu's fp-spelling), where an instruction of `fp-imm-mnemonics` writes a
+bare integer that is not decimal:
+
+- `#0x..` becomes `(hex N WIDTH)`, which enc and lenc take as the imm8 itself (enc/fp-imm8-of). Past 255 or negated, it is
+  refused by name: "operands: fmov: encoded floating point value out of range".
+- Any other spelling becomes `(float "010")`, the spelling read as a real. One that reads as none (`0b11`, `0X10`) is refused.
+- A decimal keeps its value, so `fmov d3, #3` encodes as before.
+
+The printer writes `#0x10` and `#010` back as they were written. Each radix row is read from its text, and its word must be the
+word of its float (`fmov d0, #0x10` must give `fmov d0, #4.0`'s).
+
+The control is `gnu/*fp-radix-mutant*`: the reader with no spelling kept, as before. Under it, the 54 rows marked "the
+control's" are read again, and each must give another word, or a word where LLVM has none. All 54 are caught.
+
+Two cases remain outside this table:
+
+- An expression such as `#0x10+1` is taken by its value; LLVM reads one token and refuses the rest.
+- A spelling LLVM reads as none is refused here with "operands: fmov", not with LLVM's own words.

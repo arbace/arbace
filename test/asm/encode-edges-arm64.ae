@@ -10,8 +10,9 @@
 ;;        OUT/words.tsv (0, the word and the form of each encoded row: a64i's words-check), OUT/pack/FAMILY.s (each row's text,
 ;;        `// VERDICT ours: [BYTES]` or `ours: refused`, for llvm-mc: test/asm/encode-edges-arm64/) and prints the counts; exit 1
 ;;        when a row the architecture refuses is encoded, or one it gives is refused, or when the control is not caught: the
-;;        radix rows (an integer as an FP immediate) encoded again under enc/*fp-int-mutant*, each must be.
-(require '[arbace.repr.asm.arm64.enc :as enc] '[arbace.repr.asm.arm64.lenc :as lenc] '[arbace.repr.asm.arm64.gnu :as gnu] '[arbace.string :as str])
+;;        radix rows (an FP immediate's spelling) read again under gnu/*fp-radix-mutant*, each must give another word or none.
+(require '[arbace.repr.asm :as asm] '[arbace.repr.asm.arm64.enc :as enc] '[arbace.repr.asm.arm64.lenc :as lenc] '[arbace.repr.asm.arm64.gnu :as gnu]
+         '[arbace.string :as str])
 
 (defn r [s] (list 'reg (symbol s)))
 (defn X [n] (r (case n 31 "xzr" (str "x" n))))
@@ -25,7 +26,13 @@
   (let [a (list 'float (str (Math/abs v)))] (imm (if (or (neg? v) (= (Double/doubleToRawLongBits v) Long/MIN_VALUE)) (list '- a) a))))
 
 (def rows (atom []))
-(defn row! [fam expect form & [note by]] (swap! rows conj [fam expect form note by]))
+(defn row!
+  "A row: its family, the architecture's verdict, the form, a note, its encoder (nil enc, :lenc), a form whose word it must give
+  (`as`) and the text it was read from (`src`, read again under the control)."
+  [fam expect form & [note by as src]] (swap! rows conj [fam expect form note by as src]))
+(def gnu-d {:arch :arm64 :syntax :gnu})
+(defn read1 [^String t] (first (asm/read-text (str t "\n") gnu-d)))
+(defn txt! "A row read from its text; `as`, a text too." [fam expect t & [note by as]] (row! fam expect (read1 t) note by (some-> as read1) t))
 (defn word-of "The form's word by enc (the emitter's) or, :lenc, by lenc (beyond Go's table: FP16, SVE)." [by form]
   (long (:word (if (= by :lenc) (lenc/encode form) (enc/encode form)))))
 
@@ -130,7 +137,8 @@
                         [0 0 :refuse] [(dec w) 2 :refuse] [w 1 :refuse] [1 w :refuse] [-1 2 :refuse]]]
       (row! f e (list op (R 0) (R 1) (imm lsb) (imm wd))))
     (row! f :ok (list op (R 30) (R 31) (imm 3) (imm 5))))
-  (doseq [[op e] [['sxtw :ok] ['sxtb :ok] ['sxth :ok]]] (row! f e (list op (X 0) (W 1))) (row! f :refuse (list op (X 0) (X 1))))
+  (doseq [[op e] [['sxtw :ok] ['sxtb :ok] ['sxth :ok]]] (row! f e (list op (X 0) (W 1)))
+    (row! f :either (list op (X 0) (X 1)) "LLVM takes an X source; refused by name here"))
   (doseq [op ['sxtb 'sxth 'uxtb 'uxth]] (row! f :ok (list op (W 0) (W 1))) (row! f :ok (list op (W 30) (W 31))))
   (doseq [op ['uxtb 'uxth]] (row! f :either (list op (X 0) (W 1)) "LLVM's alias of a 64-bit UXTB/H (ubfx)")))
 
@@ -225,7 +233,8 @@
   (doseq [op ['fneg 'fabs 'fsqrt 'fmov 'frintz 'frintm 'frintp 'frintn 'frinta 'frintx], [R] [[D] [S]]] (row! f :ok (list op (R 0) (R 31))))
   (doseq [[R] [[D] [S]]]
     (row! f :ok (list 'fcmp (R 0) (R 31))) (row! f :ok (list 'fcmpe (R 0) (R 1)))
-    (row! f :ok (list 'fcmp (R 0) (imm 0)) "the emitter's zero") (row! f :ok (list 'fcmp (R 0) (fimm 0.0)))
+    (row! f :either (list 'fcmp (R 0) (imm 0)) "the emitter's zero: LLVM wants #0.0 (too few operands for instruction), GNU as takes #0")
+    (row! f :ok (list 'fcmp (R 0) (fimm 0.0)))
     (row! f :refuse (list 'fcmp (R 0) (fimm 1.0))) (row! f :refuse (list 'fcmp (R 0) (imm 1))))
   (row! f :ok (list 'fcvt (S 0) (D 31))) (row! f :ok (list 'fcvt (D 31) (S 0))) (row! f :refuse (list 'fcvt (D 0) (D 1)))
   (doseq [op ['fcvtzs 'fcvtzu 'fcvtms 'fcvtps 'fcvtns 'fcvtas]]
@@ -237,18 +246,24 @@
   (doseq [v (fp-imms)] (row! f :ok (list 'fmov (D 0) (fimm v))) (row! f :ok (list 'fmov (S 31) (fimm v))))
   (doseq [[v e] [[0.0 :either] [32.0 :refuse] [0.0625 :refuse] [0.1 :refuse] [33.0 :refuse] [-0.0 :refuse] [1.03125 :refuse] [0.12 :refuse] [-32.0 :refuse]]]
     (row! f e (list 'fmov (D 0) (fimm v)) "none of VFPExpandImm's") (row! f e (list 'fmov (S 0) (fimm v)) "none of VFPExpandImm's"))
-  (row! f :refuse (list 'fmov (D 0) (imm 1)) "an integer: no FP immediate"))
+  (row! f :ok (list 'fmov (D 0) (imm 1)) "a decimal integer: its value" nil (list 'fmov (D 0) (fimm 1.0))))
 
-;; an integer as an FP immediate (arm64-encode-1224): LLVM reads #0x10 as the encoded imm8 (4.0) and #16 as 16.0; the form keeps
-;; no radix, so neither reading is the form's: refused (enc/fp-value). Zero stays: fcmp's and fcmeq's #0 for #0.0.
-(let [f "radix" V (fn [k] (list 'reg 'v0 k))]
-  (doseq [R [(D 0) (S 31) (V :2d) (V :4s) (V :2s)], v [1 16 31 -16 0 0x40]]
-    (row! f :refuse (list 'fmov R (imm v)) (when (#{1 16 31 -16} v) "the control's: a decimal reading encodable")))
-  (doseq [v [1 16 -16 0x40]] (row! f :refuse (list 'fmov (r "h0") (imm v)) (when (#{1 16 -16} v) "the control's: a decimal reading encodable") :lenc))
-  (doseq [R [(D 0) (V :2d) (V :4s)], v [4.0 16.0 -16.0 0.125]] (row! f :ok (list 'fmov R (fimm v))))
-  (doseq [v [4.0 0.125]] (row! f :ok (list 'fmov (r "h0") (fimm v)) nil :lenc))
-  (row! f :ok (list 'fcmp (D 0) (imm 0)) "the emitter's zero")
-  (row! f :ok (list 'fcmeq (V :4s) (list 'reg 'v1 :4s) (imm 0)) "#0 for #0.0" :lenc))
+;; an FP immediate's spelling (arm64-encode-1224): LLVM's tryParseFPImm reads `#0x..` as the encoded imm8 (fmov d0, #0x10 is
+;; 4.0), another integer's spelling as a real (#010 is 10.0, #0b11 and #0X10 none) and a decimal as its value (#16 is 16.0); the
+;; reader keeps the spelling (arbace.repr.asm.arm64.gnu's fp-spelling). Each row read from its text, its word its float's; under
+;; gnu/*fp-radix-mutant* (no spelling kept) each of the control's rows gives another word, or one where LLVM has none.
+(let [f "radix"]
+  (doseq [R ["d0" "s31" "v0.2d" "v0.4s" "v0.2s"]]
+    (doseq [[s v] [["1" 1.0] ["16" 16.0] ["31" 31.0] ["-16" -16.0]]] (txt! f :ok (str "fmov " R ", #" s) nil nil (str "fmov " R ", #" v)))
+    (doseq [[s v] [["0x10" 4.0] ["0x70" 1.0] ["0x40" 0.125] ["0x0" 2.0] ["0xff" -1.9375] ["010" 10.0] ["-010" -10.0]]]
+      (txt! f :ok (str "fmov " R ", #" s) "the control's: its spelling's" nil (str "fmov " R ", #" v)))
+    (doseq [s ["-0x10" "0b11" "0X10"]] (txt! f :refuse (str "fmov " R ", #" s) "the control's: LLVM has none"))
+    (doseq [s ["-0x0" "0x100" "64"]] (txt! f :refuse (str "fmov " R ", #" s))))
+  (doseq [[s v] [["0x10" 4.0] ["0x40" 0.125] ["010" 10.0]]] (txt! f :ok (str "fmov h0, #" s) "the control's: its spelling's" :lenc (str "fmov h0, #" v)))
+  (txt! f :ok "fmov h0, #16" nil :lenc "fmov h0, #16.0")
+  (txt! f :refuse "fmov h0, #-0x10" "the control's: LLVM has none" :lenc)
+  (txt! f :either "fmov d0, #0" "LLVM: fmov d0, xzr (#0 for #0.0); enc refuses it")
+  (txt! f :ok "fcmeq v0.4s, v1.4s, #0" "#0 for #0.0" :lenc))
 
 (let [f "system"]
   (doseq [[v e] [[0 :ok] [1 :ok] [65535 :ok] [65536 :refuse] [-1 :refuse]]] (row! f e (list 'svc (imm v))))
@@ -258,18 +273,20 @@
 ;; ---- encoded, judged, written ---------------------------------------------------------------------------------------------
 (let [out (first *command-line-args*)
       enc1 (fn [by form] (try {:word (word-of by form)} (catch Exception x {:refused (str/replace (str (.getMessage x)) #"\s+" " ")})))
-      res (vec (pmap (fn [[fam e form note by]]
-                       (let [r (enc1 by form)]
-                         (assoc r :fam fam :e e :form form :note note :by by :text (try (gnu/insn-text form) (catch Exception x (str "?" (pr-str form)))))))
+      res (vec (pmap (fn [[fam e form note by as src]]
+                       (let [r (enc1 by form) r (if (and as (:word r)) (assoc r :as-word (:word (enc1 by as)) :as as) r)]
+                         (assoc r :fam fam :e e :form form :note note :by by :src src :text (try (gnu/insn-text form) (catch Exception x (str "?" (pr-str form)))))))
                      @rows))
-      bad (fn [{:keys [e word refused]}] (cond (and (= e :refuse) word) "encoded what the architecture refuses"
+      bad (fn [{:keys [e word refused as as-word]}] (cond (and (= e :refuse) word) "encoded what the architecture refuses"
+                                                         (and as (not= word as-word)) (str "not the word of " (gnu/insn-text as))
                                                (and (= e :ok) refused) "refused what the architecture gives"))
       ours (fn [{:keys [word refused]}] (if word (format "%08x" word) (str "refused: " refused)))]
   (.mkdirs (java.io.File. (str out "/pack")))
   (spit (str out "/table.tsv")
         (str "family\texpected\tours\ttext\tform\tnote\n"
              (str/join (map (fn [x] (str (:fam x) "\t" (name (:e x)) "\t" (ours x) "\t" (str/replace (:text x) "\t" " ") "\t" (pr-str (:form x)) "\t" (or (:note x) "") "\n")) res))))
-  (spit (str out "/words.tsv") (str/join (map (fn [x] (str "0\t" (format "%08x" (:word x)) "\t" (pr-str (:form x)) "\n")) (filter :word res))))
+  ;; a row with `as` by its float's form (the same word, judged above): a64i's lowering takes a float, not (hex N WIDTH)
+  (spit (str out "/words.tsv") (str/join (map (fn [x] (str "0\t" (format "%08x" (:word x)) "\t" (pr-str (or (:as x) (:form x))) "\n")) (filter :word res))))
   (doseq [[fam xs] (group-by :fam res)]
     (spit (str out "/pack/" fam ".s")
           (str "// " fam ": the native emitter's arm64 forms at their edges (test/asm/encode-edges-arm64.ae); each line's text, the\n"
@@ -287,10 +304,13 @@
                        (count (filter #(= :ok (:e %)) xs)) (count (filter #(= :refuse (:e %)) xs)) (count (filter #(= :either (:e %)) xs)))))
     (doseq [[b x] bads] (println (str "BAD " (:fam x) ": " b ": " (:text x) " -> " (ours x))))
     (println (str "encode-edges: " (count res) " rows, " (count (filter :word res)) " encoded, " (count bads) " against the architecture"))
-    ;; the control: the radix rows the cure refuses, encoded under the mutant (an integer read as if decimal), must each be
-    (let [cs (filter #(and (= "radix" (:fam %)) (some-> ^String (:note %) (.startsWith "the control's"))) res)
-          caught (binding [enc/*fp-int-mutant* true] (doall (filter #(:word (enc1 (:by %) (:form %))) cs)))
+    ;; the control: the control's radix rows read again with no spelling kept (gnu/*fp-radix-mutant*, an integer as the integer),
+    ;; each must give another word than its float's, or one where the architecture refuses, or none where it gives one
+    (let [cs (filter #(some-> ^String (:note %) (.startsWith "the control's")) res)
+          caught (doall (filter (fn [x] (let [m (binding [gnu/*fp-radix-mutant* true] (read1 (:src x))) w (:word (enc1 (:by x) m))]
+                                          (if (= :refuse (:e x)) w (or (nil? w) (not= w (:as-word x))))))
+                                cs))
           ok? (and (seq cs) (= (count cs) (count caught)))]
-      (println (str (if ok? "   ok   " "   FAIL ") "control fp-int-mutant: " (count caught) " of " (count cs) " radix rows encoded under enc/*fp-int-mutant*"))
+      (println (str (if ok? "   ok   " "   FAIL ") "control fp-radix-mutant: " (count caught) " of " (count cs) " radix rows caught under gnu/*fp-radix-mutant*"))
       (shutdown-agents)
       (System/exit (if (or (seq bads) (not ok?)) 1 0)))))
