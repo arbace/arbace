@@ -9991,6 +9991,8 @@ core text, and so its judge, its compiled package, its result and its speed, are
   `["n" :then 2]`. A definition inserted between the two renames it.
 - A name the program gives more than once (psyntax calls every helper of a record type `g`; an OCaml `let` that shadows another) is told apart by the next definition whose
   name is its own: `["g" :for "point?"]`, `["g" :for "point?" 2]`. Counted through the program, as at first, a record type inserted renamed those of every later one.
+  The rule's cost: a name given once becomes `["x" :for NEXT]` when the program gives it a second time, wherever that is. OCaml's `let x = 2` added near the end renames the
+  first `x`, and moves the definitions that use it though nobody touched them. It costs reuse, never a wrong key.
 - The order of the effects is the order of the link's `:defs`. Two definitions swapped in the source move no named definition, only the link.
 
 **What a unit says, and what the link says instead.** A unit names nothing by its place in the program:
