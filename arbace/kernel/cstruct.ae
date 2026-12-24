@@ -309,7 +309,7 @@
   [nm operands attrs rt & [regions-fn]]
   (let [id (next-id!)
         regions (when regions-fn (vec (regions-fn)))
-        ty (cond (= rt :place) place-type (nil? rt) nil :else (rep rt))
+        ty (cond (= rt :place) place-type (nil? rt) nil :else (rep (chk/declared rt)))
         r (when ty (fresh))
         ts (mapv #(.get *types* %) operands)]
     (when r (.put *types* r ty))
@@ -325,12 +325,12 @@
 (defn- region [f]
   (region-of (fn [^ArrayList ops] (binding [*ops* ops] (f)))))
 
-(declare raise-e raise-s raise-def raise-items rv)
+(declare raise-e raise-s raise-def raise-items rv conv-to)
 
 (defn- vregion
-  "A region holding x's operations, its value yielded."
-  [x]
-  (region #(when-let [v (raise-e x)] (emit! 'scf.yield [(first (rv v))] nil nil))))
+  "A region holding x's operations, its value yielded; converted to t where t is a bit-field's own type (a branch of `c ? s.b : -1`)."
+  [x & [t]]
+  (region #(when-let [v (raise-e x)] (emit! 'scf.yield [(first (if (and t (chk/own-bits t)) (conv-to (rv v) t) (rv v)))] nil nil))))
 
 (defn- lit? [x] (and (not (symbol? x)) (some? (cprint/literal-text x))))
 
@@ -348,6 +348,27 @@
     :else (:t (res-of x))))
 
 (defn- form-type [x] (or (:t (res-of x)) (lit-type x)))
+
+;; A bit-field's own type (c2r-bits-1224): the checker's rule alone (chk/field-type) says it. The raising computes with it: the third of
+;; an expression raised is the value's own type, *raw* the checker's results as they are. A unit holds the declared type
+;; (:c.type, a value's representation) and beside it, where a type is a bit-field's own, [N SIGNED]: :own of a result (chk/declared-results),
+;; :c.own of an implicit conversion and of a fold's step, :c.op-own of a comparison's and a compound assignment's operation. An operation so
+;; marked gives a value of N bits: cgo and c2r compute it in the declared type and keep its low bits (own-of).
+(def ^:dynamic ^IdentityHashMap *raw* nil)
+(defn- raw-of [x] (when (or (seq? x) (symbol? x) (vector? x)) (.get *raw* x)))
+
+(defn- own-type
+  "The type of the form x's value: a bit-field's own where it is one. A _BitInt field's is its declared one (its promotion's)."
+  [x]
+  (let [r (raw-of x) t (:t r)]
+    (cond (nil? t) (form-type x)
+          (:bits r) (let [f (chk/value-type r)] (if (chk/own-bits f) f t))
+          (:bitfield (meta t)) (if (chk/own-bits t) t (chk/declared t))
+          :else t)))
+
+(defn- own-attr [a kk t] (if-let [o (and t (chk/own-bits t))] (assoc a kk o) a))
+(defn own-of "[N SIGNED] of the bit-field's own type an operation's value has, by its attributes; nil: its :c.type is its type." [a]
+  (or (:c.own a) (:own (:c.res a))))
 
 (defn- void? [t] (or (nil? t) (= :void (:k (chk/unq t)))))
 
@@ -393,35 +414,45 @@
   (if (= kind :place)
     (let [ut (chk/unq t)]
       (if (#{:array :fn} (:k ut))
-        (let [d (chk/decay ut)] [(emit! 'flat.decay [v] {:implicit true :c.type (enc d)} d) :value d])
-        [(emit! 'flat.load [v] {:implicit true :c.type (enc ut)} ut) :value ut]))
+        (let [d (chk/decay ut)] [(emit! 'flat.decay [v] {:implicit true :c.type (enc (chk/declared d))} d) :value d])
+        [(emit! 'flat.load [v] {:implicit true :c.type (enc (chk/declared ut))} ut) :value ut]))
     x))
 
+(defn- holds?
+  "Whether every value of type b is one of the bit-field's own type t: a conversion to it would change none."
+  [t b]
+  (let [[n s] (chk/own-bits t) b (chk/unq b)]
+    (and (chk/int-type? b) (let [[m sm] (chk/int-bits b)] (or (and (= m n) (= sm s)) (and (< (long m) (long n)) (or (= sm s) (not sm))))))))
+
 (defn- conv-to
-  "A value converted to t implicitly where its type differs (scalars and pointers)."
+  "A value converted to t implicitly where its type differs (scalars and pointers): where the declared types do, or t is a bit-field's own
+  that does not hold every value of the other."
   [[v _ tv :as x] t]
-  (if (or (nil? t) (nil? tv) (void? t) (same-type? tv t) (#{:struct :union :array :fn} (:k (chk/unq t))))
+  (if (or (nil? t) (nil? tv) (void? t) (#{:struct :union :array :fn} (:k (chk/unq t)))
+          (and (same-type? (chk/declared tv) (chk/declared t)) (or (nil? (chk/own-bits t)) (holds? t tv))))
     x
-    (let [ut (chk/unq t)] [(emit! 'num.conv [v] {:implicit true :c.type (enc ut)} ut) :value ut])))
+    (let [ut (chk/unq t)] [(emit! 'num.conv [v] (own-attr {:implicit true :c.type (enc (chk/declared ut))} :c.own ut) ut) :value ut])))
 
 (defn- value-of [x] (when-let [r (raise-e x)] (rv r)))
 
 (defn- arith? [t] (let [t (chk/unq t)] (or (chk/int-type? t) (chk/float-type? t) (chk/complex-type? t) (= :bool (:k t)))))
 
-(defn- promoted [x t] (chk/declared (chk/promote t (:bits (res-of x)))))
+(declare bits-type-fault?)
+(defn- promote
+  "The promoted type of a value of type t, a bit-field's own (own-type) of its width's (6.3.1.1: an unsigned int's of 5 bits is an int, which
+  its declared type does not tell: core-diff-1223, `x.u > -1` was compared as unsigned)."
+  [t]
+  (let [t (if bits-type-fault? (chk/declared (chk/unq t)) (chk/unq t)) p (chk/promote t)]
+    ;; (a field as wide as int is int, no bit-field's type)
+    (if (or (nil? p) (:bitfield p)) p (vary-meta p dissoc :bitfield))))
+(defn- promoted "The promoted type of the form x's value." [x] (promote (own-type x)))
 
-;; bits-type, the control of operand-of's width (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
+;; bits-type, the control of promote's width (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
 ;; c-small-types.c): a bit-field promoted as its type alone.
 (def ^:private bits-type-fault? (boolean (some #(= "bits-type" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
 (def ^:private switch-bits-fault? (boolean (some #(= "switch-bits" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"]))) ; a switch's alone (cgo-bit-values.c)
 
-(defn- operand-of
-  "Operand form x's value, a bit-field's width kept beside it: its promotion is the width's (6.3.1.1: an unsigned int's of 5 bits
-  is an int), which its type alone does not tell (core-diff-1223: `x.u > -1` was compared as unsigned)."
-  [x]
-  (let [v (value-of x) b (:bits (res-of x))] (if (and v b (not bits-type-fault?)) (with-meta v {:bits b}) v)))
-
-(defn- promote-of "The promoted type of operand v (operand-of's, or a step's)." [v] (chk/declared (chk/promote (chk/unq (nth v 2)) (:bits (meta v)))))
+(defn- promote-of "The promoted type of the raised value v." [v] (promote (nth v 2)))
 
 (def ^:private arith-heads '#{+ - * / % bit-and bit-or bit-xor})
 (def ^:private shift-heads '#{<< >>})
@@ -454,7 +485,7 @@
       (cmp-heads h)
       (let [ct (when (and (arith? ua) (arith? ub)) (chk/usual (promote-of a) (promote-of b)))
             a (if ct (conv-to a ct) a) b (if ct (conv-to b ct) b)]
-        [(emit! 'num.cmp [(first a) (first b)] (cond-> attrs ct (assoc :c.op-type (enc ct))) t) :value t])
+        [(emit! 'num.cmp [(first a) (first b)] (cond-> attrs ct (-> (assoc :c.op-type (enc (chk/declared ct))) (own-attr :c.op-own ct))) t) :value t])
       (shift-heads h)
       (let [a (conv-to a t) b (if (arith? ub) (conv-to b (promote-of b)) b)]
         [(emit! 'num.arith [(first a) (first b)] attrs t) :value t])
@@ -490,11 +521,11 @@
   [h xs]
   (boolean
     (and (>= (count xs) 2)
-         (let [a (first xs) b (second xs) ta (:t (res-of a)) tb (:t (res-of b))
-               ot #(chk/usual (promoted a ta) (promoted b tb))]
+         (let [a (first xs) b (second xs) ta (:t (raw-of a)) tb (:t (raw-of b))
+               ot #(chk/usual (promoted a) (promoted b))]
            (and ta tb
                 (or (and (name-form? a) (not (name-form? b)) (effects-form? b)
-                         (build/reads-after? h ta tb ot (build/hoisted-form? *res* b)))
+                         (build/reads-after? h ta tb ot (build/hoisted-form? *raw* b)))
                     (and (name-form? b) (not (name-form? a)) (effects-form? a)
                          (build/reads-before? h ta tb ot))))))))
 
@@ -502,17 +533,17 @@
   "(h x0 x1 ...): a left fold of binary steps, the inner ones (:c.fold) without a form of their own; x1 raised before x0 where
   gcc reads x0 last (reads-late?)."
   [f]
-  (let [h (first f) xs (rest f) r (res-of f) t (or (:t r) chk/t-int)
+  (let [h (first f) xs (rest f) t (or (own-type f) chk/t-int)
         late? (reads-late? h xs)
         vals (if (and late? *gcc-order*)
-               (let [b (operand-of (second xs)) a (operand-of (first xs))]
-                 (into [a b] (map operand-of (drop 2 xs))))
-               (mapv operand-of xs))
+               (let [b (value-of (second xs)) a (value-of (first xs))]
+                 (into [a b] (map value-of (drop 2 xs))))
+               (mapv value-of xs))
         n (count vals)]
     (loop [acc (first vals) i 1]
       (let [last? (= i (dec n))
             st (if last? t (step-type h acc (vals i)))
-            attrs (if last? (form-attrs f (range 1 (count f))) {:c.fold true :c.type (enc st)})
+            attrs (if last? (form-attrs f (range 1 (count f))) (own-attr {:c.fold true :c.type (enc (chk/declared st))} :c.own st))
             ;; :c.late: the step's right operand evaluated before its left one (reads-late?), which cgo and c2r follow
             attrs (cond-> attrs (and late? (= i 1) (not late-mark-fault?)) (assoc :c.late true))
             x (binary! h acc (vals i) st attrs)]
@@ -538,7 +569,7 @@
   place (a call's callee first, then its arguments, right to left). cgo and c2r follow the marks."
   [f pl-f place pt x ct t kids]
   (let [o (when (and *scope* (not store-mark-fault?))
-            (build/form-store-order *res* *scope* own? pl-f pt x))
+            (build/form-store-order *raw* *scope* own? pl-f pt x))
         b (:base o)
         hold (when (or (:held? o) (#{:call :again} (:how o)))
                (if (and (seq? b) ('#{real imag} (first b))) (second b) b))]
@@ -572,7 +603,7 @@
              (cond
                (and ft (:proto ft) (< i (count ps))) (conv-to v (nth ps i))
                (and t (#{:float} (:k (chk/unq t)))) (conv-to v chk/t-double)
-               (and t (arith? t) (not (chk/float-type? t)) (not (chk/complex-type? t))) (conv-to v (chk/promote t))
+               (and t (arith? t) (not (chk/float-type? t)) (not (chk/complex-type? t))) (conv-to v (promote t))
                :else v))))))
 
 (defn- init-els!
@@ -610,7 +641,7 @@
 
 (defn- raise-e*
   [f]
-  (let [r (res-of f) t (form-type f)]
+  (let [r (res-of f) t (own-type f)]
     (cond
       (lit? f)
       (if (string? f)
@@ -661,19 +692,21 @@
                   (when v [v :value t]))
           set! (if (= 3 n)
                  (let [pl-f (nth f 1)]
-                   (store! f pl-f #(first (place-of pl-f)) (build/stored-type (res-of pl-f)) (nth f 2) (form-type pl-f) t [1 2]))
+                   ;; (a bit-field's store keeps the low bits itself)
+                   (store! f pl-f #(first (place-of pl-f)) (build/stored-type (raw-of pl-f)) (nth f 2)
+                           (if (:bits (res-of pl-f)) (form-type pl-f) (own-type pl-f)) t [1 2]))
                  (let [p (place-of (nth f 1))]
-                   (let [x (operand-of (nth f 3))
+                   (let [x (value-of (nth f 3))
                          op (nth f 2)
                          pt (chk/unq (nth p 2)) xt (chk/unq (nth x 2))
-                         pp (promoted (nth f 1) pt)
+                         pp (promoted (nth f 1))
                          ot (cond (shift-heads op) pp
                                   (and (arith? pt) (arith? xt)) (chk/usual pp (promote-of x))
                                   :else pt)
                          x (if (and (arith? ot) (not (shift-heads op))) (conv-to x ot) x)
                          ;; the value read after the place's effects (`a[f ()] += g + 1`), or all of it before them
-                         o (when (and *scope* (not store-mark-fault?)) (build/form-update-order *res* *scope* own? (nth f 1) (nth f 3)))]
-                     [(emit! 'flat.update [(first p) (first x)] (cond-> (assoc (form-attrs f [1 3]) :c.op-type (enc ot))
+                         o (when (and *scope* (not store-mark-fault?)) (build/form-update-order *raw* *scope* own? (nth f 1) (nth f 3)))]
+                     [(emit! 'flat.update [(first p) (first x)] (cond-> (own-attr (assoc (form-attrs f [1 3]) :c.op-type (enc (chk/declared ot))) :c.op-own ot)
                                                                o (assoc :c.order o)) t) :value t])))
           aset (let [[_ a i x] f
                      ta (chk/decay (chk/unq (form-type a)))]
@@ -700,9 +733,10 @@
           ? (let [c (value-of (nth f 1))]
               (if (= 4 n)
                 (let [v (emit! 'scf.if [(first c)] (form-attrs f [1 2 3]) (when-not (void? t) t)
-                               #(vector (vregion (nth f 2)) (vregion (nth f 3))))]
+                               #(vector (vregion (nth f 2) t) (vregion (nth f 3) t)))]
                   (when v [v :value t]))
-                [(emit! 'scf.elvis [(first c)] (form-attrs f [1 2]) t #(vector (vregion (nth f 2)))) :value t]))
+                (let [c (if (and (chk/own-bits t) (arith? (nth c 2))) (conv-to c t) c)] ; (another value than 0 stays one)
+                  [(emit! 'scf.elvis [(first c)] (form-attrs f [1 2]) t #(vector (vregion (nth f 2) t))) :value t])))
           aget (let [a (value-of (nth f 1)) i (value-of (nth f 2))]
                  [(emit! 'place.index [(first a) (first i)] (form-attrs f [1 2]) :place) :place t])
           -> (let [x (value-of (nth f 1))] [(emit! 'place.arrow [(first x)] (form-attrs f [1]) :place) :place t])
@@ -721,7 +755,7 @@
           ;; build puts back. A pointer's name is called through it.
           c/call (if (direct-callee? (nth f 1))
                    (let [g (with-meta (apply list (rest f)) (meta f))
-                         as (args! (chk/unq (:t (res-of (nth f 1)))) (drop 2 f))
+                         as (args! (chk/unq (:t (raw-of (nth f 1)))) (drop 2 f))
                          v (emit! 'core.call (mapv first as) (assoc (merge (form-attrs g (range 1 (dec n))) (own-attrs r)) :c.call true)
                                   (when-not (void? t) t))]
                      (when v [v :value t]))
@@ -756,7 +790,7 @@
               (when v [v :value t]))
 
             (direct-callee? h)
-            (let [as (args! (chk/unq (:t (res-of h))) (rest f))
+            (let [as (args! (chk/unq (:t (raw-of h))) (rest f))
                   v (emit! 'core.call (mapv first as) (form-attrs f (range 1 n)) (when-not (void? t) t))]
               (when v [v :value t]))
 
@@ -808,7 +842,7 @@
         p (emit! 'place.local [] attrs :place (when (seq sizes) #(mapv vregion sizes)))]
     (when (and e (:id e)) (.put *env* (:id e) p))
     (when has-init
-      (emit! 'place.init [p (first (init-value (:t r) init))] {} nil))
+      (emit! 'place.init [p (first (init-value (:t (raw-of sym)) init))] {} nil))
     (when-let [c (:cleanup r)]
       (emit! 'scf.cleanup [] {} nil #(vector (region (fn [] (raise-e c))))))
     p))
@@ -822,12 +856,12 @@
       (= h 'c/var) (if top
                      (emit! 'unit.var [] (form-attrs f (if (> (count f) 2) [2] [])) nil
                             #(when (> (count f) 2)
-                               [(region (fn [] (when-let [x (init-value (:t (res-of (second f))) (nth f 2))]
+                               [(region (fn [] (when-let [x (init-value (:t (raw-of (second f))) (nth f 2))]
                                                  (emit! 'scf.yield [(first x)] nil nil))))]))
                      (local! (second f) (nth f 2 nil) (> (count f) 2) f))
       (= h 'c/defn) (let [[_ nm ps & body] f
-                          ft (:t (res-of ps))
-                          rt (or (:ret (chk/unq (or ft {}))) (:ret (chk/unq (or (:t (res-of nm)) {}))))
+                          ft (:t (raw-of ps))
+                          rt (or (:ret (chk/unq (or ft {}))) (:ret (chk/unq (or (:t (raw-of nm)) {}))))
                           outer (java.util.HashSet. (.keySet *env*))]
                       (emit! 'unit.defn [] (form-attrs f (range 3 (count f))) nil
                              #(vector (region (fn []
@@ -903,10 +937,11 @@
                       #(for [i (range 2 n)] (region (fn [] (raise-s (nth s i))))))
                nil)
           cond (do (cond! s 1) nil)
-          switch (let [c (operand-of (nth s 1))
-                       ;; (a field of at most 32 bits of a long is an int, or of 32 an unsigned int, and the cases are converted to it; cgo-layouts-1224)
-                       c (if (and (<= (long (:bits (meta c) 64)) 32) (= 8 (chk/size-of (chk/unq (nth c 2)))) (not switch-bits-fault?)) (conv-to c (promote-of c)) c)]
-                   (emit! 'scf.switch [(first c)] (form-attrs s (range 1 n)) nil #(vector (region (fn [] (raise-items (drop 2 s))))))
+          switch (let [c (value-of (nth s 1))
+                       ;; (a field of at most 32 bits of a long is an int, or of 32 an unsigned int, and the cases are converted to it; cgo-layouts-1224;
+                       ;; to a wider one's own type too)
+                       c (if (and (chk/own-bits (nth c 2)) (= 8 (chk/size-of (chk/declared (chk/unq (nth c 2))))) (not switch-bits-fault?)) (conv-to c (promote-of c)) c)]
+                   (emit! 'scf.switch [(first c)] (own-attr (form-attrs s (range 1 n)) :c.op-own (when-not switch-bits-fault? (promote-of c))) nil #(vector (region (fn [] (raise-items (drop 2 s))))))
                    nil)
           (while do-while) (do (emit! 'scf.for [] (form-attrs s (range 1 n)) nil
                                       #(vector (region (fn [])) (vregion (nth s 1)) (region (fn []))
@@ -992,7 +1027,7 @@
       (binding [*ops* top]
         (doseq [[i {:keys [unit read]}] (map-indexed vector tus)]
           (let [rd (:rd unit)]
-            (binding [*res* (chk/declared-results (:results unit)) *env* (HashMap.)
+            (binding [*res* (chk/declared-results (:results unit)) *raw* (:results unit) *env* (HashMap.)
                       chk/*cx* (merge {:ldouble-size 16} {:unsigned-char (:unsigned-char unit)})]
               (doseq [kk (unit-order rd) :let [u (get (:units rd) kk)]]
                 (tu-op i :header {:c.unit (enc kk) :c.unit-data (enc (dissoc u :forms))} (:forms u)
@@ -1035,14 +1070,19 @@
 (def ^:dynamic ^IdentityHashMap *form-ids* nil)
 (defn- made-by! [f op] (when (and *form-ids* (or (seq? f) (symbol? f) (vector? f))) (.put *form-ids* f (:id (k/op-opts op)))) f)
 
+(defn- own-back "A result of the unit as the checker's: its bit-field's own type again (:own)." [r]
+  (if-not (map? r) r
+    (let [r (if-let [o (:own r)] (-> r (dissoc :own) (assoc :t (chk/own-type (:t r) o))) r)]
+      (if (:own (:entry r)) (update r :entry own-back) r))))
+
 (defn- put-results!
   "A rebuilt form's own result and the results under its data."
   [f a]
   (when (or (contains? a :c.type) (contains? a :value) (contains? a :c.res))
-    (.put *rs* f (cond-> (undatum (or (:c.res a) {}))
-                   (contains? a :c.type) (assoc :t (undatum (:c.type a)))
-                   (contains? a :value) (assoc :v (undatum (:value a))))))
-  (doseq [[p r] (:c.sub a)] (.put *rs* (at-path f (undatum p)) (undatum r)))
+    (.put *rs* f (own-back (cond-> (undatum (or (:c.res a) {}))
+                             (contains? a :c.type) (assoc :t (undatum (:c.type a)))
+                             (contains? a :value) (assoc :v (undatum (:value a)))))))
+  (doseq [[p r] (:c.sub a)] (.put *rs* (at-path f (undatum p)) (own-back (undatum r))))
   f)
 
 (defn- part? [x] (and (map? x) (contains? x ::part)))
@@ -1303,7 +1343,7 @@
                                            (.add problems (str "type: " path ": a function's own name called through a pointer, not core.call"))))
                   num.conv (when (and (:implicit a) (seq operands))
                              (vswap! checks inc)
-                             (when (= (tkey (ot 0)) (tkey t))
+                             (when (and (= (tkey (ot 0)) (tkey t)) (nil? (:c.own a)))
                                (.add problems (str "type: " path ": an implicit conversion to its operand's own type"))))
                   nil)
                 (doseq [[ri r] (map-indexed vector (:regions o))
