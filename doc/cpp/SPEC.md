@@ -787,6 +787,17 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   and `/usr/lib/llvm23/lib/clang/23/include` for clang); in C, CS32 (a) puts the compiler's directory first. The host data
   records both lists (`test/cpp/host/search-gxx.txt`, `search-clang.txt`). Which compiler's list the preprocessor uses is
   the oracle's: clang's, since the AST is clang's (proposal CP23).
+- **A named divergence, clang's dialect: `<stdfloat>`** (cpp-concepts-table-1223, the header census; built as recommended,
+  not ruled by the user). The code generator's native parser reads with clang's predefined macros
+  (`cpp/target/host/predefined/clang/STD.h`, `cpp/target/clang.edn`), as the oracle's AST was made with them, and clang 23.1.5
+  defines none of [basic.extended.fp]'s `__STDCPP_FLOAT16_T__`, `__STDCPP_FLOAT32_T__`, `__STDCPP_FLOAT64_T__`,
+  `__STDCPP_FLOAT128_T__`, `__STDCPP_BFLOAT16_T__` (none in `predefined/clang/c++23.h` or `gnu++23.h`), which g++ 15.2 and
+  `cpp/target/dialect.edn` define from C++23 on (`predefined/gxx/c++23.h`). So libstdc++'s `<stdfloat>` declares no
+  `std::float32_t` for our route, and a program that tests the macros takes the other branch: the census's `stdfloat.use`
+  (C++23, `#if defined(__STDCPP_FLOAT32_T__) && defined(__STDCPP_FLOAT64_T__)`) generates with the string
+  `"no float32_t/float64_t\n"` alone, where g++ prints `1.500 2.250`, `5.250` and `1`; clang++ answers as we do. Class:
+  clang's dialect, the program's own verdict that of clang, not a fault of the route; `<stdfloat>` included alone
+  (`stdfloat.inc`) generates.
 - **compiler-rt's public headers** (decision 97 (a), the user 2026-12-21; queue 890). The target tree's clang resource directory,
   the list's last entry, holds compiler-rt's public headers beside clang's own, so that `<sanitizer/asan_interface.h>` is found
   as clang finds it with compiler-rt installed. They are made from the same pinned llvm-project-23.1.5 tarball, as
