@@ -1,0 +1,31 @@
+;; repr/rust: a Rust file (edition 2021) read by the native reader (its dump, --full's tokens), converted in mode :full, written as
+;; .ae text with its comments and read back, printed in the full layout; the forms mode :lines' conversion's, compared by their
+;; printing, the comments beside them left out (white space and comments are not the forms).
+(require '[arbace.repr.rust.native :as nat] '[arbace.repr.rust.convert :as cv] '[arbace.repr.rust.write :as wr]
+         '[arbace.repr.rust.print :as pr] '[arbace.repr.rust.full :as fu] '[arbace.string :as str])
+(def ^:private pin-k (into {} (for [l (str/split-lines (slurp (str (System/getenv "root") "/tools/rsdump/RUSTC_VERSION")))
+                                 :let [[k v] (str/split (str/trim l) #"\s+" 2)] :when v]
+                             [(keyword (if (= k "version") "rustc" k)) v])))
+(def ^:private tmp (str (System/getenv "TMPDIR") "/rpd-rs-" (System/nanoTime)))
+(.mkdirs (java.io.File. ^String tmp))
+(defn- conv [^String s full]
+  (let [p (str tmp "/x.rs") _ (spit p s)
+        dump (read-string (str "[" (str/join "\n" (map pr-str (nat/dump-forms p 2021 full (into {} (for [[k v] pin-k] [(if (= k :rustc) "version" (name k)) v])) false))) "]"))]
+    (when-let [e (some #(when (and (seq? %) (= 'rsdump/error (first %))) %) dump)] (throw (ex-info (str "dump " (pr-str (second e))) {})))
+    (cv/convert-file dump {:crate "main" :rel "x.rs" :src-lines (vec (str/split (:text (fu/source s)) #"\n" -1)) :pin pin-k :full full :src (fu/source s)})))
+(def adapter
+  {:full (fn [s] (let [{:keys [forms comments]} (conv s true)
+                       ftext (wr/with-comments (wr/forms-text forms) comments)]
+                   (:text (binding [pr/*warnings* (atom {})] (pr/print-full (wr/read-all ftext))))))
+   :forms (fn [s] (:forms (conv s false)))
+   :eq (fn [a b] (= (binding [*print-meta* false] (pr-str a)) (binding [*print-meta* false] (pr-str b))))
+   :probes {"empty" "" "comment-only" "// c\n" "comment-nonl" "// c" "bom" "\uFEFFfn main() {}\n" "crlf-only" "\r\n\r\n"
+            "nested" "/* a /* b */ c */ fn main() {}\n" "doc" "/// d\nfn main() {}\n" "doc-crlf" "/// d\r\nfn main() {}\r\n"
+            "unicode-id" "fn \u00e9t\u00e9() {}\n" "raw-ident" "fn r#match() {}\n" "raw-string" "fn main() { let _ = r##\"a\"#b\"##; }\n"
+            "byte-string" "fn main() { let _ = b\"\\x7f\"; let _ = br\"a\"; let _ = c\"z\"; }\n"
+            "num-sep" "fn main() { let _ = 1_000_000u64; let _ = 0x_FF; let _ = 1e1_0f64; }\n" "shebang" "#!/usr/bin/env run\nfn main() {}\n"
+            "string-crlf" "fn main() { let _ = \"a\r\nb\"; }\n" "lifetime" "fn f<'a>(x: &'a str) -> &'a str { x }\n"}})
+;; a literal's record keeps its line: left out, as the metadata's places
+(def adapter (assoc adapter :eq (fn [a b] (let [n #(meta-text (walk-m (fn [x] (cond (and (map? x) (keyword? (:value x)) (empty? (dissoc x :value :line :column))) (:value x) (and (map? x) (contains? x :value)) (dissoc x :line :column) :else x)) [:line :column :rs/brace :rs/paren :rs/paren-line :rs/close :arbace.repr.rust.convert/op] %))]
+                                            (= (n a) (n b))))))
+(def adapter (assoc adapter :ntext #(meta-text (walk-m (fn [x] (cond (and (map? x) (keyword? (:value x)) (empty? (dissoc x :value :line :column))) (:value x) (and (map? x) (contains? x :value)) (dissoc x :line :column) :else x)) [:line :column :rs/brace :rs/paren :rs/paren-line :rs/close :arbace.repr.rust.convert/op] %))))

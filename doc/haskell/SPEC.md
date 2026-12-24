@@ -279,7 +279,7 @@ run by its lines, a `{-# LINE #-}` pragma where the file changes.
 | `:cpp` | the preprocessing record, when the module was preprocessed (§2.8) |
 | `:hsc2hs` | the hsc2hs run of an `.hsc` module, whose output is the module (§8.5; as built, §10.9) |
 | `:unlit` | `true` for a literate module (`.lhs`), whose code GHC's `unlit` extracted (§8.5) |
-| `:hs/comments`, `:hs/space`, `:hs/tail`, `:hs/unicode` | in mode `:full` only: the text the tree does not hold (§7.2; as built, §10.6: metadata of the `hs/module` form, `:hs/unicode` folded into `:hs/text`) |
+| `:hs/comments`, `:hs/space`, `:hs/tail`, `:hs/bom`, `:hs/unicode` | in mode `:full` only: the text the tree does not hold (§7.2; as built, §10.6: metadata of the `hs/module` form, `:hs/unicode` folded into `:hs/text`) |
 
 ### 2.5 Export items
 
@@ -933,7 +933,8 @@ this mode:
   from the `hs/language` forms, as Go's printer takes doc comments from `:go/comments`);
   **`:hs/space`**, `[[line col "ws"] ...]`, the white space runs other than single spaces between
   tokens and newlines (tabs, form feeds, carriage returns, trailing spaces, more than the printer's
-  minimum); **`:hs/tail`**, the text after the last token when it is not one newline;
+  minimum); **`:hs/tail`**, the text after the last token when it is not one newline; **`:hs/bom`**, true when the file
+  begins with a byte order mark, which GHC skips (StringBuffer's skipBOM) and the positions do not count;
   **`:hs/unicode`**, `[[line col] ...]`, the tokens the source spelled in Unicode syntax.
 
 Columns are GHC's: counted in characters (code points) from 1, a tab advancing to the next tab
