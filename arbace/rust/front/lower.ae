@@ -138,25 +138,19 @@
                    (if (= 'TokenStream (head ts)) (second ts) ts)))))))
 
 (defn- repr-ints
-  "The N of each `NAME(N)` of a repr attribute A, in order, an integer literal as Rust writes it (rust-silent-1224: `align(0x10)` and
-  `align(1_6)` were read as no alignment at all)"
+  "Of each `NAME` and `NAME(N)` of a repr attribute A, in order, its N's text, nil for `NAME` alone; an integer literal as Rust writes it
+  (rust-silent-1224: `align(0x10)` and `align(1_6)` were read as no alignment at all)"
   [a nm]
-  (for [[_ n] (re-seq (re-pattern (str "\\(Ident \"" nm "\" No\\)[\\s\\S]*?:symbol \"([0-9][0-9A-Za-z_]*)\"")) (pr-str (attr-args a)))
-        :let [n (str/lower-case (str/replace n "_" ""))]]
-    (cond (= *fault* "rf-repr-decimal") (when (re-matches #"\d+" n) n)
-          (str/starts-with? n "0x") (str (BigInteger. (subs n 2) 16))
-          (str/starts-with? n "0o") (str (BigInteger. (subs n 2) 8))
-          (str/starts-with? n "0b") (str (BigInteger. (subs n 2) 2))
-          (re-matches #"\d+" n) n
-          :else (throw (ex-info (str "lower: repr(" nm "(" n "))") {:what "a repr's integer" :x n})))))
-
-(defn- packed-n
-  "K2 (G12): a repr attribute's `packed(N)`: N's text, or nil (`packed` alone); its literal read from the group's tokens, as
-  `align(N)`'s below"
-  [a]
-  (when (= 'Delimited (head (attr-args a)))
-    (when-let [[_ mid] (re-find #"\(Ident \"packed\" No\)([\s\S]*?):symbol \"[0-9]" (pr-str (attr-args a)))]
-      (when-not (str/includes? mid "(Ident ") (first (repr-ints a "packed"))))))
+  (vec (for [part (rest (str/split (pr-str (attr-args a)) (re-pattern (str "\\(Ident \"" nm "\" No\\)"))))
+             :let [own (first (str/split part #"\(Ident "))   ; (up to the next word)
+                   n (some-> (second (re-find #":symbol \"([0-9][0-9A-Za-z_]*)\"" own)) (str/replace "_" "") str/lower-case)]]
+         (cond (nil? n) nil
+               (= *fault* "rf-repr-decimal") (when (re-matches #"\d+" n) n)
+               (str/starts-with? n "0x") (str (BigInteger. (subs n 2) 16))
+               (str/starts-with? n "0o") (str (BigInteger. (subs n 2) 8))
+               (str/starts-with? n "0b") (str (BigInteger. (subs n 2) 2))
+               (re-matches #"\d+" n) n
+               :else (throw (ex-info (str "lower: repr(" nm "(" n "))") {:what "a repr's integer" :x n}))))))
 
 (defn- attr-eq-str [a]
   (let [args (attr-args a)]
@@ -204,8 +198,11 @@
                                                             ["ReprAlign"])
                                                           ;; K2 (G12): `packed(N)` with its N (ReprPacked's Align), which mono's
                                                           ;; layout of a local ADT reads; `packed` alone stays `ReprPacked`
-                                                          (and (= "packed" r) (packed-n a))
-                                                          ["ReprPacked" "(" "Align" "(" (packed-n a) " " "bytes" ")" ")"]
+                                                          ;; (rust-silent-2-1224: of several each its own, as the aligns)
+                                                          (= "packed" r)
+                                                          (if-let [n (when (= 'Delimited (head (attr-args a))) (nth (repr-ints a "packed") (count (filter #{"packed"} (take i w))) nil))]
+                                                            ["ReprPacked" "(" "Align" "(" n " " "bytes" ")" ")"]
+                                                            ["ReprPacked"])
                                                           (#{"i8" "i16" "i32" "i64" "i128" "isize"} r) ["ReprInt" "(" "SignedInt" "(" r ")" ")"]
                                                           :else [(str "Repr" (str/capitalize r))])))
                                           (range) w))

@@ -48,3 +48,96 @@ fn f3(a: std::rc::Rc<m::A>) -> u8 { a.x } //~ E0616
 fn f4(v: Vec<u8>) -> usize { v.len } //~ E0616
 fn f5() -> usize { std::mem::offset_of!(S, nope) } //~ E0609
 fn main() {}
+//# silent2-accepted
+// rf: bodies
+#![allow(warnings)]
+use std::error::Error; use std::fmt; use std::any::Any;
+#[repr(packed(2), packed(2))] struct A3(u8, u32); #[repr(align(536870912))] struct B5(u8); #[repr(C, packed(0x4))] union U { a: u8, b: u64 } #[repr(align(4), align(0x10))] struct Al(u8);
+#[derive(Debug)] struct Er(Option<Box<dyn Error + Send + Sync>>); impl fmt::Display for Er { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("e") } }
+impl Error for Er { fn source(&self) -> Option<&(dyn Error + 'static)> { self.0.as_ref().map(|b| &**b as &(dyn Error + 'static)) } }
+trait T { fn f(a: unsafe fn()); extern "C" fn g(); fn h(a: extern "C" fn(u8)); unsafe extern "C" fn i(); fn j() -> unsafe fn(u8); fn k(a: &dyn Fn(u8)); fn m<'a>(a: &'a u8, b: fn(&u8)); fn n(a: Box<dyn Any + Send>); extern "Rust" fn o(); fn p(a: extern "Rust" fn()); type C; fn q(a: Self::C); }
+impl T for u8 { fn f(a: unsafe fn()) {} extern "C" fn g() {} fn h(a: extern "C" fn(u8)) {} unsafe extern "C" fn i() {} fn j() -> unsafe fn(u8) { |_| {} } fn k(a: &dyn Fn(u8)) {} fn m(a: &u8, b: fn(&u8)) {} fn n(a: Box<dyn Any + Send>) {} fn o() {} fn p(a: fn()) {} type C = extern "C" fn(); fn q(a: extern "C" fn()) {} }
+struct Al2; unsafe impl std::alloc::GlobalAlloc for Al2 { unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 { std::ptr::null_mut() } unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {} }
+struct It(Box<dyn Iterator<Item = u8>>); impl Iterator for It { type Item = u8; fn next(&mut self) -> Option<u8> { self.0.next() } fn fold<B, F: FnMut(B, u8) -> B>(self, b: B, f: F) -> B { b } }
+trait Cm<T>: FnMut(T) -> T {} impl<T, F: FnMut(T) -> T> Cm<T> for F {} fn rm<T, F: Cm<T>>(mut f: F, t: T) -> T { f(t) } fn cm() -> i32 { let mut n = 0; rm(|x| { n += x; n }, 1) } fn cs(s: String) -> String { rm(move |x: String| x + &s, String::new()) }
+fn main() {}
+//# silent2-items
+// rf: lines
+#![allow(warnings)]
+#[repr(packed(2), packed(4))] struct A1(u8, u32); //~ E0634
+#[repr(packed)] #[repr(packed(2))] struct A2(u8, u32); //~ E0634
+#[repr(packed(2), packed(2))] struct A3(u8, u32);
+#[repr(packed(3))] struct B1(u8); //~ E0589
+#[repr(packed(0b11))] struct B2(u8); //~ E0589
+#[repr(packed(0))] struct B3(u8); //~ E0589
+#[repr(align(1073741824))] struct B4(u8); //~ E0589
+#[repr(align(536870912))] struct B5(u8);
+#[repr(align(0))] struct B6(u8); //~ E0589
+#[repr(packed(1073741824))] struct B7(u8); //~ E0589
+#[repr(align(0x3))] union B8 { a: u8 } //~ E0589
+#[repr(align(6))] enum B9 { X } //~ E0589
+trait T { fn f(a: unsafe fn()); extern "C" fn g(); fn h(a: extern "C" fn()); unsafe extern "C" fn i(); fn j() -> unsafe fn(u8); fn k(a: &dyn Fn(u8)); fn l(a: fn(u8)); fn m<'a>(a: &'a u8); }
+impl T for u8 {
+ fn f(a: fn()) {} //~ E0053
+ fn g() {} //~ E0053
+ fn h(a: fn()) {} //~ E0053
+ unsafe fn i() {} //~ E0053
+ fn j() -> fn(u8) { |_| {} } //~ E0053
+ fn k(a: &dyn FnMut(u8)) {} //~ E0053
+ fn l(a: fn(i8)) {} //~ E0053
+ fn m(a: &u8) {}
+}
+trait U { fn f(a: fn()); fn g(); }
+impl U for u8 {
+ fn f(a: unsafe fn()) {} //~ E0053
+ extern "C" fn g() {} //~ E0053
+}
+fn main() {}
+//# silent2-bodies
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Cb: Fn(i32) -> i32 {} impl<F: Fn(i32) -> i32> Cb for F {} fn rb<F: Cb>(f: F) -> i32 { f(1) }
+trait Cm: FnMut(i32) -> i32 {} impl<F: FnMut(i32) -> i32> Cm for F {} fn rm<F: Cm>(mut f: F) -> i32 { f(1) }
+trait Cs: FnMut() -> String {} impl<F: FnMut() -> String> Cs for F {} fn rs<F: Cs>(mut f: F) -> String { f() }
+fn e1() -> i32 { let mut n = 0; rb(|x| { n += x; n }) } //~ E0594
+fn e2() -> i32 { let mut v = vec![1]; rb(|x| { v.push(x); 1 }) } //~ E0596
+fn e3(s: String) -> String { rs(move || s) } //~ E0507
+fn e4(b: &dyn Cm) -> i32 { b(1) } //~ E0596
+fn main() {}
+//# silent2-objects
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::marker::PhantomData; use std::rc::Rc;
+trait Tr {} impl Tr for i32 {} struct P<T: ?Sized>(PhantomData<T>, T); struct Q<T: ?Sized>(T); struct NoC<T: ?Sized>(Box<T>); struct Two<T, U: ?Sized>(T, U);
+fn e1() { let b: Box<P<dyn Tr>> = Box::new(P(PhantomData, 1i32)); } //~ E0308
+fn e3(n: NoC<i32>) -> NoC<dyn Tr> { n } //~ E0308
+fn e4(n: Rc<Two<i32, i32>>) -> Rc<Two<u8, dyn Tr>> { n } //~ E0308
+fn e6(v: Vec<Box<i32>>) -> Vec<Box<dyn Tr>> { v } //~ E0308
+fn e7(c: *const i32) -> *mut dyn Tr { c } //~ E0308
+fn main() {}
+//# silent2-uncovered
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+use std::sync::atomic::Ordering; use std::io::ErrorKind;
+#[derive(Clone, Copy)] union U { a: u8, b: i8 } #[derive(PartialEq, Eq)] struct P(u8, u8); const Z: P = P(1, 2);
+fn f1(u: U) -> i32 { unsafe { match u { U { a: 1 } => 1, U { b: 2 } => 2 } } } //~ E0004
+fn f2(o: Ordering) -> i32 { match o { Ordering::Relaxed => 1, Ordering::SeqCst => 2, Ordering::Acquire => 3, Ordering::Release => 4, Ordering::AcqRel => 5 } } //~ E0004
+fn f3(k: ErrorKind) -> i32 { match k { ErrorKind::NotFound => 1 } } //~ E0004
+fn f4(x: f64) -> i32 { match x { 0.0..=1.0 => 1, 2.0 => 2 } } //~ E0004
+fn f5(p: P) -> i32 { match p { Z => 1 } } //~ E0004
+fn f6(u: (U, bool)) -> i32 { unsafe { match u { (U { a: 1 }, true) => 1, (_, false) => 2 } } } //~ E0004
+fn f7(s: &str) -> i32 { match s { "a" => 1, "b" => 2 } } //~ E0004
+fn main() {}
+//# silent2-covered
+// rf: bodies
+#![allow(warnings)]
+use std::sync::atomic::Ordering; use std::io::ErrorKind;
+#[derive(Clone, Copy)] union U { a: u8, b: i8 } #[derive(PartialEq, Eq)] struct P(u8, u8); const Z: P = P(1, 2);
+fn g1(u: U) -> i32 { unsafe { match u { U { a: 1 } => 1, U { b } => b as i32 } } } fn g2(u: U) -> u8 { unsafe { let U { a } = u; a } }
+fn g3(o: Ordering) -> i32 { match o { Ordering::Relaxed => 1, Ordering::SeqCst => 2, _ => 3 } } fn g4(k: ErrorKind) -> i32 { match k { ErrorKind::NotFound => 1, k if k == ErrorKind::Other => 2, _ => 3 } }
+fn g5(x: f64) -> i32 { match x { 0.0..=1.0 => 1, 2.0 => 2, _ => 3 } } fn g6(p: P) -> i32 { match p { Z => 1, P(a, _) => a as i32 } }
+fn g7(u: (U, bool)) -> i32 { unsafe { match u { (U { a: 1 }, true) => 1, (_, false) => 2, (U { b }, true) => b as i32 } } } fn g8(o: Option<ErrorKind>) -> i32 { match o { Some(ErrorKind::NotFound) => 1, Some(_) => 2, None => 3 } } fn g9(v: &[f64]) -> i32 { match v { [0.0..=1.0, ..] => 1, [] => 2, [_, ..] => 3 } }
+fn main() {}

@@ -293,6 +293,35 @@ mod own { pub const fn size_of<T>() -> usize { 3 } } const LS: usize = own::size
 fn mk_copy() -> impl Copy + Debug { 5u8 } fn show<T: Debug>(t: T) {} fn o1() { let a = mk_copy(); show(a); show(a); }
 pub trait Cb: Fn(&str) -> usize {} impl<F: Fn(&str) -> usize> Cb for F {} fn cbt<F: Cb>(f: F) -> usize { f("abc") } fn b1() -> usize { cbt(|s| s.len()) }
 }
+// rust-silent-2-1224: a Fn trait by the supertraits of an expectation and of an object's or an opaque type's bounds; const fns run
+mod supers {
+trait Cm<T>: FnMut(T) -> T {} impl<T, F: FnMut(T) -> T> Cm<T> for F {}
+trait Co: FnOnce() -> String {} impl<F: FnOnce() -> String> Co for F {}
+trait Cb: Fn(&str) -> usize {} impl<F: Fn(&str) -> usize + ?Sized> Cb for F {}
+trait Cx: Cb + Clone {} impl<F: Cb + Clone> Cx for F {}
+trait Two: FnMut(i32) -> i32 {} impl<F: FnMut(i32) -> i32> Two for F {}
+struct Dr(i32); impl Drop for Dr { fn drop(&mut self) {} }
+fn rm(mut f: impl Cm<i32>) -> i32 { f(1); f(2) } fn ro(f: impl Co) -> String { f() } fn rt<F: Two>(mut f: F) -> i32 { f(1) + f(2) } fn rx<F: Cx>(f: F) -> usize { f.clone()("a") + f("bc") }
+fn a1() -> i32 { let mut n = 0; rm(|x| { n += x; n }) + n } fn a2() -> i32 { rm(|x| x) } fn a3(d: Dr) -> i32 { rt(move |x| x + d.0) }
+fn a4() -> String { let s = String::new(); ro(|| s) } fn a5(s: String) -> String { ro(|| s.clone()) } fn a6(s: String) -> String { ro(move || String::from("a")) }
+fn a7(k: usize) -> usize { rx(|s| s.len() + k) } fn a8() -> i32 { let mut v = vec![1]; rt(|x| { v.push(x); v.len() as i32 }) }
+fn b1(f: &dyn Cb) -> usize { f("abc") } fn b2(f: Box<dyn Cb>) -> usize { f("abc") } fn b3(f: &mut dyn Cm<i32>) -> i32 { f(1) + f(2) } fn b4(mut f: Box<dyn Two>) -> i32 { f(1) } fn b5(f: Box<dyn Co>) -> String { f() }
+fn b6() -> usize { b1(&|s: &str| s.len()) + b2(Box::new(|s: &str| s.len())) } fn b7() -> usize { b1(&|s| s.len()) + b2(Box::new(|s| s.len())) }
+fn c1() -> impl Cb { |s: &str| s.len() } fn c2() -> usize { c1()("abc") } fn c3() -> impl Two { let mut n = 0; move |x| { n += x; n } } fn c4() -> i32 { let mut f = c3(); f(1); f(2) } fn c5() -> impl Cb + Clone { |s| s.len() } fn c6() -> usize { let f = c5(); f("a") + f.clone()("b") }
+fn c7(f: std::rc::Rc<dyn Cb>) -> usize { f("abc") } struct H { f: Box<dyn Cb>, g: Box<dyn Two> } fn c8(h: &mut H) -> i32 { (h.f)("a") as i32 + (h.g)(2) }
+const fn three(n: usize) -> usize { let mut i = 0; let mut s = 0u8 as usize; while i < n { i += 1; if i == 2 { continue; } s += i; } s }
+const fn fact(n: u32) -> u32 { if n == 0 { 1 } else { n * fact(n - 1) } }
+const fn lp(n: u64) -> usize { let mut k = n; let r = loop { if k > 100 { break k; } k *= 2; }; return r as usize; }
+const fn bits(mut x: u32) -> u8 { let mut n = 0; while x != 0 { n += (x & 1) as u8; x >>= 1; } n }
+const fn neg(a: i32) -> i32 { let b: bool = a < 0; if !b && a % 2 == 1 { -a } else { a << 1 } }
+const fn nest(n: usize) -> usize { let mut t = 0usize; let mut a = 0; 'o: loop { a += 1; let mut b = 0; while b < n { b += 1; if a * b > 6 { continue 'o; } if a > 4 { break 'o; } t += 1; } if a == n { break; } } t }
+struct G<const N: usize>; struct Sc<const I: i32>; struct Dn<const N: usize> { v: [u8; N] }
+impl<const N: usize> G<N> { fn n(&self) -> usize { N } }
+const K: usize = three(5); const F: u32 = fact(5);
+fn k1() -> [u8; K] { [0; K] } fn k2(g: G<{ three(4) }>) -> usize { g.n() } fn k3() -> [u8; fact(4) as usize] { [1; fact(4) as usize] } fn k4() -> [u8; lp(3)] { [2; lp(3)] }
+fn k5() -> [u8; bits(0xff0f) as usize] { [3; 12] } fn k6(s: Sc<{ neg(3) }>, t: Sc<{ neg(-2) }>) -> i32 { 1 } fn k7() -> [u8; F as usize] { [0; F as usize] } fn k8() -> Dn<{ nest(4) }> { Dn { v: [1; nest(4)] } }
+fn k9() -> usize { let x = [0u16; three(3)]; x.len() }
+}
 
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 fn main() {

@@ -9524,9 +9524,35 @@ Their judge: test/rust/front/dup/silent.rs, each line as the pinned rustc has it
 `MaybeUninit` never written, and the two are not told apart there. The 8 rounds of `solve-obligations!`: no program shows a ninth. A library's
 inline const that only asserts is not evaluated.
 
-Found by the branch's review, left: a value of `&dyn Cb`, `Box<dyn Cb>` or `impl Cb` called (`trait Cb: Fn(..)`), before without a type and
-now refused so by name; the closure's kind under `F: Cm`, `trait Cm: FnMut(..)`, is Fn's; two `packed` of different N (E0634), an N no power of
-two and an align past 2^29 (E0589), and E0053 of an `extern "C"` or of a parameter's `unsafe fn()` are not refused; E0275 has the gap's words.
+Found by the branch's review: cured in the next section (rust-silent-2-1224), but for E0275, which has the gap's words.
 
 DECISION (not ruled): where rustc has an error's code and the front meets the same program by another road, the front's words may be its
 own gap's (`an expression without a type`), not rustc's code.
+
+### As built: where the front went on without knowing, the rest (rust-silent-2-1224)
+
+What rust-silent-1224's review left, then the same question asked of what the front got since. The programs are in
+test/rust/front/dup/silent.rs (`silent2-*`), test/rust/diff/stdrows.rs (module `supers`) and test/core/k2/probes (b152 to b155).
+
+- **A Fn trait by a supertrait.** `trait Cm: FnMut(i32) -> i32`: a closure's kind and signature, and the call of a value of `&dyn Cm`,
+  `Box<dyn Cm>` or `impl Cm`, come from the bounds elaborated through their supertraits. Calls of such objects were refused before. The
+  kind taken as Fn's changed no right program's answer that we found, but it accepted wrong ones in silence: a captured counter assigned
+  under `Cb: Fn` (E0594), a captured Vec pushed to (E0596), a captured String moved out under `Cs: FnMut` (E0507). Faults rf-kind-own,
+  rf-object-supertrait.
+- **Const fns run.** `G<{ three(4) }>`, `[u8; lp(3)]`: collect's `ct-eval` runs the crate's own const fns over HIR (let, assignment, if,
+  loop, while, break and continue with labels, return, calls; integers and bools). An overflow, a division by zero, anything it does not
+  know and more than 200000 steps have no value, and the length or argument is refused by name as before. Fault rf-no-const-run.
+- **Items.** E0634, two `packed` of different N; E0589, every `packed` and `align` that is no power of two or past 2^29; E0053, a method's
+  own ABI, a fn pointer's safety and ABI and an object's trait in its signature.
+- **A trait object was any type** to the types check (`types/same?`): `fn f(v: Vec<Box<i32>>) -> Vec<Box<dyn Tr>> { v }` was accepted. Fault
+  rf-object-any (no control runs it yet).
+- **A match not decided counted as covered** (arbace.rust.front.exhaust): a union's pattern, a float's range, a std enum that is
+  #[non_exhaustive] with every variant named (std_hidden.ae had the list, nothing asked it) and a question longer than 100000 steps. A
+  value no arm takes then ran into MIR's unreachable. The first three are decided now, as rustc does; the rest is refused by name where no
+  arm takes every value by its look. Fault rf-cover-unknown.
+
+`size_of_val` of an array, static or local, stays refused ("a local instance not collected"): its body is core's, outside c2r's exported
+vocabulary (doc/core/SPEC.md, G1), as s14 and b66 have it; nothing in it is the static's.
+
+DECISION (not ruled): the evaluator of const fns works over HIR, apart from the MIR interpreter, and has no value where it is not sure.
+Alternatives: build the function's MIR and interpret it (rustc's way; the lengths are asked for before any body is built), or go on refusing.
