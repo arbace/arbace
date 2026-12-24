@@ -540,8 +540,27 @@ runtime_ours() { # CP240 (c), CODEGEN.md G5c: the C++ units whose name begins wi
   [ -s "$rt/ours.tsv" ] || [ -s "$rt/ours-c.tsv" ] || { echo "runtime-build: no unit begins with $g" >&2; exit 2; }
   . "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_sysroot || exit 1
   # (queue 411: CPP_GEN_GNU=1, each unit read at its GNU standard as the oracle compiled it, not the ISO one the programs' route reads)
+  # (runtime-gen-1224: MEASURED on three middling units, one process, amd64, load 40 to 50: 365 s of CPU and 3:11 at 1500 MiB, 185 s and 2:29
+  # at 4 GiB, the texts the same bytes: under the lower limit half the CPU was the collector's.) So by the memory the caller holds
+  # (GATE_STEP_MEM_GIB, else HEAVY_MEM_GIB): a process for each 3 GiB of it, four at most, at 2500 MiB each; no memory told: one, at
+  # GOMEMLIMIT, as before. CPPI_GEN_JOBS and CPPI_GEN_MEMLIMIT say otherwise. The processes take the units off one list
+  # (CPP_GEN_CLAIM: gen-batch makes OUT/claim before a unit, and leaves a unit claimed), so that a long unit holds up no other;
+  # tzdb.cc, five times as long as the next, first.
   if [ -s "$rt/ours.tsv" ]; then
-    CPP_GEN_GNU=1 GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.cpp.codegen gen-batch "$rt/ours.tsv" > "$rt/ours.log" 2>&1 || { tail -5 "$rt/ours.log" >&2; exit 1; }
+    local gm=${GATE_STEP_MEM_GIB:-${HEAVY_MEM_GIB:-}} gj=${CPPI_GEN_JOBS:-} gl=${CPPI_GEN_MEMLIMIT:-} i pids=() bad=""
+    [ "$gm" = all ] && gm=12
+    [ -n "$gj" ] || gj=$(awk -v m="${gm:-0}" 'BEGIN { n = int(m / 3); print (n < 1 ? 1 : n > 4 ? 4 : n) }')
+    [ -n "$gl" ] || gl=$(awk -v m="${gm:-0}" -v d="${GOMEMLIMIT:-1500MiB}" 'BEGIN { print (m >= 3 ? "2500MiB" : d) }')
+    awk '/\/tzdb\.cc\t/ { print; next } { r[++n] = $0 } END { for (i = 1; i <= n; i++) print r[i] }' "$rt/ours.tsv" > "$rt/ours.order"
+    for ((i = 1; i <= gj; i++)); do
+      ( CPP_GEN_GNU=1 CPP_GEN_CLAIM=1 GOMEMLIMIT=$gl arbace_tool -m arbace.cpp.codegen gen-batch "$rt/ours.order" > "$rt/ours.log.$i" 2>&1 ) & pids+=($!)
+    done
+    for ((i = 1; i <= gj; i++)); do wait "${pids[i-1]}" || { bad="$bad $i"; tail -5 "$rt/ours.log.$i" >&2; }; done
+    for ((i = 1; i <= gj; i++)); do cat "$rt/ours.log.$i"; rm -f "$rt/ours.log.$i"; done > "$rt/ours.log"
+    [ -z "$bad" ] || { echo "runtime-build: of $gj generators failed:$bad" >&2; exit 1; }
+    # (a unit with neither a text nor a refusal is no refusal: under auto it would take the pack's IR in silence)
+    while IFS=$'\t' read -r x a d f; do [ -f "$d/gen.ll" ] || [ -f "$d/gen.refused" ] || bad="$bad ${d#"$rt/units/"}"; done < "$rt/ours.tsv"
+    [ -z "$bad" ] || { echo "runtime-build: units no generator made or refused:$bad" >&2; exit 1; }
   fi
   while IFS=$'\t' read -r x a d f; do
     u=${d%/ours}; u=${u#"$rt/units/"}
@@ -723,7 +742,7 @@ runtime_ci() { # runtime_ci [OUT]: OUT/ci, the lowered runtime's units read by r
       echo "runtime-ci: reading $(wc -l < "$TMPDIR/cppi-ci-changed.$$") changed units of the lowered runtime into $out/ci" >&2
     else
       rm -rf "$out/ci"; mkdir -p "$out/ci"
-      echo "runtime-ci: reading the lowered runtime into $out/ci (about 3 minutes)" >&2
+      echo "runtime-ci: reading the lowered runtime into $out/ci (31 to 38 minutes on amd64, December 2026)" >&2
     fi
     mv "$TMPDIR/cppi-ci-list.$$" "$out/ci/list.tsv"; rm -f "$TMPDIR/cppi-ci-changed.$$"
     # CPPI_CI_CHUNK=N (cpp-route): the units read N at a time, a process each (read-lib keeps the units read.tsv says are read), so

@@ -56,4 +56,29 @@ for f in test/gate/steps.edn test/gate/crops/cpp.edn; do
   c=$(awk '/:name cpp-runtime :mem-gib/ { on = 1 } on && /:cmd / { print; exit }' "$src/$f")
   case $c in *'"bin/cppi runtime-ci"'*) ok "$f: cpp-runtime runs runtime-ci alone" ;; *) bad "$f: cpp-runtime's command is $c" ;; esac
 done
+# runtime-gen-1224: runtime_ours' generators, the processes by the memory held and each unit made once; one that dies, or a unit no one
+# made, fails the build by name (under auto it would take the pack's IR in silence). The generator a stand-in that claims as gen-batch does
+gens() { # gens NAME SETTING...: runtime_ours over five units in a fresh OUT, its processes a line each in OUT/procs, the units in OUT/made
+  local o=$d/gen-$1; shift; mkdir -p "$o/units" "$d/gcc/libstdc++-v3/libsupc++" "$d/gcc/libstdc++-v3/src/c++20"
+  : > "$d/gcc/libstdc++-v3/libsupc++/new_op.cc"; : > "$d/gcc/libstdc++-v3/src/c++20/tzdata.zi"; : > "$o/shims.txt"; : > "$o/procs"; : > "$o/made"
+  for u in a b c++20/tzdb x y; do printf '%s.cc\t%s.cc\tc++17\t\n' $u $u; mkdir -p "$o/units/$u.cc"; echo pack > "$o/units/$u.cc/x.ll"; done > "$o/units.tsv"
+  ( unset GATE_STEP_MEM_GIB HEAVY_MEM_GIB CPPI_GEN_JOBS CPPI_GEN_MEMLIMIT GOMEMLIMIT; [ $# = 0 ] || export "$@"
+    export rt=$o gcc_root=$d/gcc; root=$d/fake; mkdir -p "$root/bin/lib/repr-cpp"; : > "$root/bin/lib/repr-cpp/sysroot.bash"
+    cpp_sysroot() { :; }; c_lib_refused() { return 1; }; rt_route() { echo auto; }; rt_ours_glob() { echo all; }; rt_ours_match() { return 0; }
+    arbace_tool() { local x a o2 f; echo "$GOMEMLIMIT" >> "$rt/procs"; [ -z "${DIES:-}" ] || return 137
+      while IFS=$'\t' read -r x a o2 f; do ( set -C; : > "$o2/claim" ) 2> "$rt/claim.err" || continue; sleep 0.2
+        echo "$x" >> "$rt/made"; case $x in *"${LEAVES:-none}"*) ;; *) echo ours > "$o2/gen.ll" ;; esac; done < "${@: -1}"; }
+    eval "$(sed -n '/^runtime_ours() {/,/^}/p' "$src/bin/cppi")"; runtime_ours ) > "$o/log" 2>&1
+}
+for c in "none 1500MiB 1" "m2.5 1500MiB 1 GATE_STEP_MEM_GIB=2.5" "m11 2500MiB 3 GATE_STEP_MEM_GIB=11" "m12 2500MiB 4 HEAVY_MEM_GIB=12" "all 2500MiB 4 HEAVY_MEM_GIB=all" \
+         "said 3GiB 2 HEAVY_MEM_GIB=24 CPPI_GEN_JOBS=2 CPPI_GEN_MEMLIMIT=3GiB"; do
+  read -r n lim k more <<< "$c"; o=$d/gen-$n
+  # shellcheck disable=SC2086
+  if gens "$n" $more && [ "$(sort "$o/procs" | uniq -c | awk '{ print $2, $1 }')" = "$lim $k" ] && [ "$(sort -u "$o/made" | wc -l) $(wc -l < "$o/made")" = "5 5" ] \
+     && [ "$(cat "$o"/units/*/x.ll "$o"/units/*/*/x.ll | sort -u)" = ours ]; then ok "runtime_ours, ${more:-no memory told}: $k at $lim, each unit once"
+  else bad "runtime_ours, ${more:-no memory told}: $(tr '\n' ' ' < "$o/procs"); made $(tr '\n' ' ' < "$o/made"); $(tail -1 "$o/log")"; fi
+done
+head -1 "$d/gen-m12/ours.order" | grep tzdb > "$d/first" && ok "tzdb.cc first" || bad "the order: $(head -1 "$d/gen-m12/ours.order")"
+! gens dies HEAVY_MEM_GIB=12 DIES=1 && grep -q 'of 4 generators failed: 1 2 3 4' "$d/gen-dies/log" && ok "a generator that dies fails the build" || bad "a dying generator: $(tail -1 "$d/gen-dies/log")"
+! gens leaves HEAVY_MEM_GIB=12 LEAVES=x.cc && grep -q 'no generator made or refused: x.cc' "$d/gen-leaves/log" && ok "a unit left unmade fails the build by its name" || bad "an unmade unit: $(tail -1 "$d/gen-leaves/log")"
 [ "$fails" = 0 ] && echo "cpp-runtime-key-test: ok" || { echo "cpp-runtime-key-test: $fails failures"; exit 1; }
