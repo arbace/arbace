@@ -2779,6 +2779,7 @@
         ;; linkage, GVA_StrongODR downgraded to GVA_DiscardableODR); of any other function, internal: <ext/bitmap_allocator.h>'s
         ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
         lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)]
+    (when (and (:constinit v) (not (or cinit cexpr))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
     (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
     (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
     (when-not (or cinit cexpr)
@@ -4394,10 +4395,9 @@
                       (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
-              (let [cx (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))
-                    ;; (cpp-loud-1224: a constinit variable not folded here runs ahead too, [dcl.constinit]/2; one whose initializer is no constant the
-                    ;; checker refuses)
-                    early (or cx (and (:constinit v) (not (:linkonce v)) (not (:tls v))))]
+              (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
+                  ;; (cpp-loud-1224: [dcl.constinit]/2, as the checker; had been filled at the program's start)
+                  (when (:constinit v) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
                   (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
                   ;; (cpp-concepts-table-1223, built as recommended, not ruled by the user: a constexpr variable is constant-
                   ;; initialized, [basic.start.static]/2. One whose initializer is not folded here is refused by name when its
@@ -4409,7 +4409,7 @@
                   ;; reaches __builtin_is_constant_evaluated() or `if consteval` (reaches-consteval?), whose run-time answer is not
                   ;; the constant evaluation's. Review CT4: only its store runs early, :init-early; its destructor is registered at
                   ;; its declaration's place, [:dtor id], so it is destroyed in the reverse order of the unit's other objects)
-                  (when (and cx (or (:linkonce v) (:explicit-inst v) (reaches-consteval? (:ginit v))))
+                  (when (and early (or (:linkonce v) (:explicit-inst v) (reaches-consteval? (:ginit v))))
                     (fail :constexpr "a constexpr variable's initializer not folded (" (:name v) ")"))
                   (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (first (zero-constant t s))) (if (abi/ref? t) 'null (second (zero-constant t s))) (concat link [:align a])))
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its

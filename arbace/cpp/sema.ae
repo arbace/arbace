@@ -3668,6 +3668,31 @@
 ;; member named implicitly through it, appears in no default argument (overload/defarg5.C's local `void foo(int=i);` in a
 ;; constructor). A member function's default arguments, in its class's complete-class context, are left to their calls.)
 (declare init-for analyze)
+(defn- own-defaults "The default arguments a function's declaration `n` gives, a node or nil a parameter." [n]
+  (mapv (fn [p] (first (remove #(str/ends-with? (str (:kind %)) "Attr") (kids p)))) (vec (param-nodes n))))
+
+(defn- merge-defaults
+  "cpp-loud-1224: the default arguments of a function whose earlier declarations of the scope gave `old` and whose declaration `n` gives `new`
+  ([dcl.fct.default]/4). For the code generator, in the main file: one given twice, or a parameter without one after a parameter with one, is an error."
+  [n old new]
+  (let [all (mapv (fn [i] (or (nth new i nil) (nth old i nil))) (range (max (count old) (count new))))]
+    (when (and (not (checking?)) (nil? *instantiating*) (not (header-node? n)))
+      (when (some some? (map (fn [a b] (and a b (not (identical? a b)))) old new))
+        (throw (ex-info (str "codegen: a default argument of '" (:name n) "' given again") {:codegen/refused :redecl :cx/node n})))
+      (when (and (some some? new) (some nil? (drop-while nil? all)) (not-any? :isParameterPack (param-nodes n)))
+        (throw (ex-info (str "codegen: default argument missing for a parameter of '" (:name n) "'") {:codegen/refused :redecl :cx/node n}))))
+    all))
+
+(defn- block-defaults
+  "cpp-loud-1224, the code generator: the default arguments of the function `id`'s block-scope declaration `n` in `scope`, with those of its earlier
+  declarations there: a block's declaration has a set of its own ([dcl.fct.default]/4), an outer scope's neither inherited nor changed; each in its scope."
+  [n scope id nm]
+  (merge-defaults n (reduce (fn [a e] (merge-defaults n a (:defaults e))) [] (filter #(and (= id (:id %)) (:defaults %)) (.get ^java.util.HashMap (:names scope) (ucn-name nm))))
+                  (mapv #(when % (vary-meta % assoc :cx/scope scope)) (own-defaults n))))
+
+(def ^:dynamic *block-defaults* "cpp-loud-1224: {FN-ID DEFAULTS} of the functions the call being analyzed names by a block's declaration, or nil." nil)
+(defn- defaults-of "The default arguments a call of `f` has." [f] (or (get *block-defaults* (:id f)) (:defaults f)))
+
 (defn- cx-default-args!
   [scope n & [member?]]
   (when (and (checking?) *on-refusal* (nil? *instantiating*) (not (:friend n)) (not (header-node? n))
@@ -4144,15 +4169,16 @@
         ;; (queue 602, the checker: a namespace's own declaration of a function a friend declaration alone declared makes it
         ;; visible to ordinary lookup, [namespace.memdef]/3: one a friend definition declared too, or template.ae's friend!'s
         ;; :cx-friend-decl)
-        _ (when (and (checking?) old (= :ns (:kind scope)) (= scope home) (:friend-cls (fnd old)))
+        ;; (cpp-loud-1224: the code generator too: `struct S { friend int g(int) {...} }; int g(int);`, then g(1), was "unknown name g")
+        _ (when (and old (= :ns (:kind scope)) (if (checking?) (= scope home) (identical? (:names scope) (:names home))) (:friend-cls (fnd old)))
             (upd-fn! old dissoc :friend-cls :cx-friend-decl)
             (let [^java.util.HashMap m (:names home) k (ucn-name nm)]
               (when-let [es (.get m k)] (.put m k (mapv #(if (= old (:id %)) (dissoc % :friend-cls) %) es)))))
         _ (when (and old (or bns hidden))
-            (enter! (if bns scope home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm)) {:e :fn :id old :pos (:pos f)}))
+            (enter! (if bns scope home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm)) (cond-> {:e :fn :id old :pos (:pos f)} bns (assoc :defaults (block-defaults n scope old nm)))))
         id (or old (next-id))
         pinfo (cond-> {:param-names (mapv :name pn)
-                       :defaults (mapv (fn [p] (first (remove #(str/ends-with? (str (:kind %)) "Attr") (kids p)))) pn)}
+                       :defaults (own-defaults n)}
                 ;; (cpp-rt-own4, the code generator: each parameter's top-level const, which the function's type leaves out,
                 ;; [dcl.fct]/5, and its variable keeps: analyze-fn!)
                 ;; (cpp-indep3: the checker's too, [dcl.fct]/5's "the type of the parameter" in its body keeping its const: an
@@ -4161,6 +4187,12 @@
                 ;; (cpp-sema-rest3, the checker: its top-level volatile too, [dcl.fct]/5: expr/cond9.C's `volatile A a` copied by
                 ;; A's implicit copy constructor, whose const A& binds no volatile lvalue, [dcl.init.ref]/5)
                 (checking?) (assoc :param-volatile (mapv #(boolean (:_volatile %)) pn)))
+        ;; (cpp-loud-1224: the default arguments of a function's declarations in one scope are one set, [dcl.fct.default]/4: `int g(int x, int y = 5);
+        ;; int g(int x = 4, int y);`, then g(), had had the later declaration's alone; a block's declaration has its own, block-defaults)
+        pinfo (if bns (assoc pinfo :defaults []) (assoc pinfo :defaults (merge-defaults n (when old (:defaults (fnd old))) (:defaults pinfo))))
+        ;; (and a friend declaration that gives one is the function's only declaration, [dcl.fct.default]/4: template.ae's friend!)
+        _ (when (and old (:friend-default (fnd old)) (not (header-node? n)))
+            (throw (ex-info (str "codegen: friend declaration of '" (:name n) "' specifies default arguments and isn't the only declaration") {:codegen/refused :redecl :cx/node n})))
         ;; (cpp-1123, the checker: a function definition's parameter or return type an abstract class, [class.abstract]/3)
         _ (when (and (checking?) body (not (header-node? n)) (not (:explicitlyDeleted n)))
             (doseq [[pt pnode] (map vector (:ps ty) pn) :when (map? pt)]
@@ -4289,7 +4321,7 @@
                                          (let [g (fnd (:id e))]
                                            (and (same-sig? g f) (= (:tid *instantiating*) (:tid (:tinst g)))))))
                                (.get ^java.util.HashMap (:names home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm)))))
-            (enter! (if bns scope home) (if less? (less-key f) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm))) {:e :fn :id id :pos (:pos f)}))
+            (enter! (if bns scope home) (if less? (less-key f) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm))) (cond-> {:e :fn :id id :pos (:pos f)} bns (assoc :defaults (block-defaults n scope id nm)))))
           (when (and cid (= k :method)) (cx-udecl-hide! home f n))
           (when bns (enter! home (block-fn-key nm) {:e :fn :id id :pos (:pos f)}))
           (when (and (= k :ctor) (not less?)) (abi/update-cls! cid update :ctors (fnil conj []) id))
@@ -12296,7 +12328,7 @@
                            ;; argument matched against its first parameter, the rest against the arguments, declare-fn!)
                            xo (when (and obj (:xobj-static f) (seq (:ps (:ty f)))) (ics obj (first (:ps (:ty f)))))
                            ps (if (and obj (:xobj-static f)) (vec (rest (:ps (:ty f)))) (:ps (:ty f)))
-                           nreq (- (count ps) (count (filter some? (take-last (count ps) (concat (repeat (count ps) nil) (:defaults f))))))
+                           nreq (- (count ps) (count (filter some? (take-last (count ps) (concat (repeat (count ps) nil) (defaults-of f))))))
                            n (count args)]
                      :when (and (>= n nreq) (or (<= n (count ps)) (:va (:ty f))) (trailing-ok? f) (or (not (and obj (:xobj-static f))) xo))
                      :let [convs (map-indexed (fn [i a] (cond (< i (count ps)) (ics a (nth ps i))
@@ -12679,7 +12711,7 @@
                                    (ellipsis-init a ctx)))
                        args)
           (for [i (range (count args) (count ps))]
-            (let [d (nth (:defaults f) i nil)]
+            (let [d (nth (defaults-of f) i nil)]
               (when-not d (fail :call "missing argument"))
               ;; (cpp-tzdb: a template's specialization's in the scope binding its parameters, its :def-scope, whose parent is
               ;; the class's: filesystem::path's `string(const _Allocator& __a = _Allocator())`, defined outside the class)
@@ -15326,6 +15358,8 @@
                     (cond-> {:op :fnset :fns (mapv :id (filter #(= :fn (:e %)) es)) :tmpls (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) es))
                              :name (get-in n [:referencedDecl :name]) :ty {:k :overload} :cat :lv :implicit-this true}
                       (naming-class ctx n) (assoc :cx-qcls (naming-class ctx n))
+                      (some #(and (= :fn (:e %)) (:defaults %)) es)
+                      (assoc :block-defaults (into {} (keep #(when (:defaults %) [(:id %) (:defaults %)])) es))
                       ;; (cpp-sema-misc, the checker: a qualified name's naming class, for cx-conversion-access!'s overload set
                       ;; converted to a pointer to function outside a member function: overload/defarg3.C's `= C::f`)
                       (and (judging?) (naming-class ctx n) (seq (:qualifier n))) (assoc :cx-qualified true :cx-nc (naming-class ctx n) :cx-using (cx-using-map es))
@@ -17405,7 +17439,7 @@
 
 (declare cast-expr)
 
-(defn analyze-call [ctx callee args]
+(defn- analyze-call* [ctx callee args]
   (case (:op callee)
     ;; (cpp-rt-own4: an explicit destructor call of a class not complete where analyzed, member-expr's :late-dtor; the
     ;; destructor found when the call is written)
@@ -17622,6 +17656,9 @@
        ;; generator: a class had crashed it, "value: nil", and a float had not been promoted to double)
        :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (init-for (nth (:ps ft) i) a ctx :copy) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
        :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})))
+
+(defn analyze-call [ctx callee args]
+  (binding [*block-defaults* (:block-defaults callee)] (analyze-call* ctx callee args)))
 
 (declare operator-call)
 

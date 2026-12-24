@@ -36438,6 +36438,11 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   int &r = m;` had read through null. A base part of a temporary too (`static-reference-bases.cpp`), and one with a destructor, whose value
   is there from the start and whose destructor is registered where the variable stands, as g++ does; clang++ 23 fills it at the start (`static-reference-destructors.cpp`). The base part of a
   temporary with virtual bases is filled at the start, as in g++, and a function's static bound to another static of a function where it stands, behind its guard. A template argument reads a constexpr object through such a reference, `il<sr.z>` (`reference-arguments.cpp`), a scalar not.
+- **Default arguments** ([dcl.fct.default]/4). The declarations of a function in one scope give one set, a member's definition outside its class included
+  (`default-argument-declarations.cpp`): the later declaration's had replaced the earlier's. A block's declaration has a set of its own; it had changed the
+  namespace's for the rest of the unit, `int b() { int g(int, int = 7); ... }`, a wrong value with no message (`default-argument-scopes.cpp`). One given twice in
+  a scope, a parameter without one after one with, and a friend declaration with one that is no definition or not the only declaration are refused.
+  A constructor made the default one so is taken, as by g++; clang++ refuses it. A constinit variable whose initializer is not constant is refused too.
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
   argument in parentheses in the texts that its readers evaluate. After `so.z`, `sp->z`, `ar[1]`, `'x'`, `true` too, and in `il<(int)a < 9>` (cpp-loud-1224,
   `less-than-operands.cpp`).
@@ -36667,8 +36672,8 @@ initializer reaches `__builtin_is_constant_evaluated()` or `if consteval`, in it
 answer at run time is not the constant evaluation's (review CT3, row constexpr-consteval-refused). Limits: a unit's own
 `__attribute__((constructor(N)))` or init_priority at 100 or under, both reserved to the implementation, may still run
 before such a variable is initialized; a call through a pointer or a virtual call is not followed in looking for
-`if consteval`; and a constinit variable whose initializer is not folded is initialized at run time in its place in the
-order, not first.
+`if consteval`. (A constinit variable whose initializer is not folded was initialized at run time in its place in the order; since
+cpp-loud-1224 it is refused by name, §51.)
 
 **Two more of the review's findings** (cpp-concepts-table-1223, review CT1 and CT2; built as recommended, not ruled by the
 user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code

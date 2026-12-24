@@ -7646,7 +7646,13 @@
   (let [k (first (kids n))
         ns (loop [s scope] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))
         ;; the class's names visible from the body, the namespace's path for mangling
-        fs (new-scope :tparams scope :path (:path ns) :cls nil :internal (:internal ns))]
+        fs (new-scope :tparams scope :path (:path ns) :cls nil :internal (:internal ns))
+        ;; (cpp-loud-1224, the code generator: a friend declaration that gives a default argument is a definition and the function's only
+        ;; declaration, [dcl.fct.default]/4; one after it is declare-fn!'s, by :friend-default)
+        dflt? (and (not (sema/checking?)) (nil? *instance*) (= "FunctionDecl" (:kind k)) (not (#'sema/header-node? k)) (some some? (#'sema/own-defaults k)))
+        alone! (fn [ok] (when-not ok (throw (ex-info (str "codegen: friend declaration of '" (:name k) "' specifies default arguments and isn't the only declaration")
+                                                     {:codegen/refused :redecl :cx/node k}))))]
+    (when dflt? (alone! (sema/body-of k)))
     (case (:kind k)
       "FunctionDecl"
       ;; (a defaulted comparison too, friend auto operator<=>(D, D) = default: G5)
@@ -7735,6 +7741,7 @@
         (let [f (sema/fnd fid)
               old (some (fn [e] (when (and (= :fn (:e e)) (#'sema/same-sig? (sema/fnd (:id e)) f)) (:id e))) (.get ^java.util.HashMap (:names ns) (:name k)))
               id (or old fid)]
+          (when dflt? (alone! (nil? old)) (upd-fn! id assoc :friend-default true))
           ;; (cpp-sema-types, the checker: [temp.inst]/3 with [basic.def.odr]/1, a friend function defined in a class template is
           ;; defined by each specialization instantiated: a function another specialization (or a namespace-scope definition)
           ;; defined already is redefined, GCC's "redefinition of 'void foo()'", at the friend's definition; template/friend47.C)
