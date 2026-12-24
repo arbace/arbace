@@ -35393,6 +35393,13 @@ operand not substituted when the first decides ([temp.constr.op]/3-4). In `A || 
 fails is false and the other decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++ has it; in the checker each operand is
 judged with its own explanation, told when both fail (cpp-diff-3-1223).
 
+**An empty virtual base ends a member's tail by its own size** (cpp-layout-left-1224). A [[no_unique_address]] member's class lends the
+next member its tail; where that class's empty virtual base could not stand at 0 and was placed past the data, g++ 15.2 counts it to its
+offset plus its own non-virtual size (GCC's `end_of_class`, `eoc_nv_or_dsize`): no byte for an empty class of no base, one for an empty
+class over an empty base. g4's C59, two bytes short, came down to one such base of C37 (C27 over E3). clang++ 23 differs for exactly this
+shape and counts no empty base there, so an object of such a class cannot cross between the two compilers' objects; ours is g++'s, the
+crop's judge (test/cpp/selftest/static-asserts/vbase-tail.cpp, the queue's 8bf20127de).
+
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
 elsewhere an ill-formed program is still taken; **CPD-3** the kept check runs a recorded module, the front end taking longer to load
