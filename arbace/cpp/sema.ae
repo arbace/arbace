@@ -23303,15 +23303,18 @@
   (loop [cid cid d nil]
     (let [c (abi/cls-peek cid)]
       (cond (or (nil? c) (:targs c) (:tmpl c)) nil
-            (:cls (:outer c)) (recur (:cls (:outer c)) d)
-            (:done-at c) (inc (long (:done-at c)))))))
+            :else (let [d (if (:done-at c) (max (long (or d 0)) (inc (long (:done-at c)))) d)] ; (a nested class may be defined after its class)
+                    (if (:cls (:outer c)) (recur (:cls (:outer c)) d) d))))))
 
 (defn- fn-point
   "cpp-late-init-1224: the point of evaluation of the function `f`'s body: where it is written, or, inside a class (a friend's too), after the class; none
   for a template's instance or an implicit member; a closure's is the one it is analyzed at."
   [f]
-  (let [b (:_b (:body f)) cid (or (:cls f) (:friend-cls f) (some #(when (= :class (:kind %)) (:cls %)) [(:def-scope f) (:scope f)])) c (when cid (abi/cls-peek cid))]
+  (let [b (:_b (:body f)) cid (or (:cls f) (:friend-cls f) (some (fn [s] (loop [s s] (case (:kind s) :class (:cls s) :tparams (recur (:parent s)) nil))) ; (a friend's, whose first declaration was outside)
+                                                           [(:def-scope f) (:scope f)])) c (when cid (abi/cls-peek cid))]
     (cond (:lambda c) abi/*point*
+          ;; (one the evaluation or a deduced return type needs is instantiated where it is asked, [temp.inst]/5)
+          (and (:tinst f) (or (:constexpr f) (has-auto? (or (:ret (:ty f)) {})))) abi/*point*
           (or (nil? b) (:tinst f) (:targs c)) nil
           (nil? c) b
           :else (let [k (class-context-point cid)] (if k (max (long b) (long k)) (when-not (loop [c c] (when c (or (:targs c) (recur (some-> (:cls (:outer c)) abi/cls-peek)))))
@@ -24632,7 +24635,7 @@
       (fail :type "auto deduced from a copy-list-initialization (std::initializer_list<E>)"))
     (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom [])) *asker-fn* (when-not (checking?) {})
               ;; (cpp-late-init-1224: at the declaration's own place, a static member's in the class too; a template's: none)
-              abi/*point* (when-not (or (checking?) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)) (or (:_b init) (:pos v)))]
+              abi/*point* (when-not (or (checking?) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)) (:_b init))]
       (let [i (cond
                 (nil? init) (init-for (:ty v) nil ctx :value)
                 :else (decl-init ctx vid (assoc (or (:node v) {}) :init (:init-style v) :inner [init] :kind "VarDecl")))
