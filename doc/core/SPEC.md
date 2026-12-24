@@ -36285,11 +36285,14 @@ i32, i64, f32 and f64 parameters alone, v128 only as locals: 3072). A cut max-si
 a candidate, 56 kept of 69, cut:13/69; a073's M1 on 310f780b17) leaves more than M − T out and fails, a false rise but a loud
 one; no generated call makes it, and nf_selftest holds it a rise. One line a key and one bound a line (a073's M2): a key's
 second line, or a line's second bound, is refused by name ("two lines for ...", "two bounds (16, 64) for ..."), never read by
-its first. nf_allow's observed line writes the run's cuts as
-`(cut past M − N)` when every cut gives one value, else each as it came (a line no record can hold). nf_selftest's rows: 141/205
+its first; the lines are counted by the awk that matches them, so the empty form ("", none: the templates cover the family) is
+one line (a656's F1 on fcf2a3b95f). nf_allow's observed line writes the run's cuts as
+`(cut past M − N)` when every cut gives one value, else each as it came (a line no record can hold); a run with no cut keeps the
+record's bound (a kinds line never falls; a656's F2: it was dropped). nf_selftest's rows: 141/205
 and 160/224 held; 1/9, 204/205, 14/30 and 5/70 not cuts past 64; a record with the bare kind `core.call-indirect(cut)` holds
 no cut (each failing first with the kind held by its name); B2 and B3 refused by name (each failing first, read by its first
-bound), and S1 a rise. The control of a run (`wasm_floor_cut`, in wasm-flat `--controls`,
+bound), S1 a rise, the empty form held for a run of no step and a step not recorded, a run with no cut keeping the bound
+(each of a656's failing first at fcf2a3b95f). The control of a run (`wasm_floor_cut`, in wasm-flat `--controls`,
 or alone `bin/core-kernel wasm-flat --floor-cut`): wasm-diff-kept.wast emitted with the emitter's own `icall-max8` (the bound
 8) and run natively, must fail by "not a cut past 64" (`cut:3/11`; its floor line alone is judged, not its verdicts). The record's arm64 line was renewed `--rise`
 by name from ref 0..49's flat route (25 a script: 99 and 106 candidates). At the cure (2026-12-24, by date -u 02:59 to 03:03): the
