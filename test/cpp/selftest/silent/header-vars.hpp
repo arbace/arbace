@@ -1,0 +1,3 @@
+// cpp-inline-vars-1224: a header of the program's own: its variables run used or not, in the order of their definitions
+inline int say(int x) { printf("say %d\n", x); return x; } struct G { int k; G(int i) : k(i) { printf("make %d\n", i); } ~G() { printf("drop %d\n", k); } };
+static G a{1}; int b = say(2); inline G c{3}; struct S { static int d; static inline int e = say(5); }; int S::d = say(4); template <class T> struct T1 { static inline G g{6}; }; template <> struct T1<int> { static inline G g{7}; }; static const int f = say(8); thread_local int tl = say(9); inline G arr[2] = {{10}, {11}}; static const G &ref = G(12); inline int quiet = 13;
