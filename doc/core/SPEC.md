@@ -1263,7 +1263,7 @@ program without the mark has its text, its keys and its speed as before. With it
   FENV_ACCESS on or off (`float f = 0.1;`): the link does it in the text of a program that asks (`quiet-consts`, arbace/c/build.ae).
   A value out of the integer's range stays an operation, as gcc leaves it; so do musl's, whose own build has -frounding-math.
 - a road whose arithmetic keeps no flag refuses the program by name: cgo's Go, and c2r's Rust, whose unit is refused where it names one
-  of the four functions. A program compiled ahead of time (`--aot`) by either route has crt's operations and its musl translated with it, not the
+  of the four functions. A program compiled ahead of time (`--aot`) has crt's operations and its musl translated with it, not the
   prebuilt library; a module of LLVM IR that names one is marked by the same link (`test/core/kernel/llvm-fp-flags.ll`).
 
 `bin/core-kernel fp-flags` judges it: every operation, conversion and comparison over an edge list's pairs and random operands
@@ -1329,13 +1329,10 @@ prebuilt library units (RES34's; FL9). Once the records hold, the bodies are fre
   the summary counts the classed and the unclassed, and only an unclassed difference fails. `--record` writes
   test/core/kernel/flat-results.edn, each differing program with its class (the corpus run of 2026-12-16: compcert/almabench.c,
   `:speed`).
-- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core` compiled
-  against cf2g's forms of `c-sample.nodes`, the forms and the Go text byte for byte; three controls, each must give other forms:
+- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core`, and
+  `c-sample.nodes` through the raising, compiled into the recorded `c-sample.prog.go` (§12.12), byte for byte; three controls, each must give another text:
   `macro-changed` (the bodies' macro `norm` takes `i32` as `u32`), `body-changed` (`adds`'s body a subtraction), `unit-changed`
   (the unit's text alone: `twice`'s constant 2 made 3).
-- **`bin/core-kernel flat-compile [--only LIST] [--corpus C,...]`**: C's run corpora's programs built and raised as `flat`'s
-  (`arbace.kernel.flat units`), each unit compiled against cf2g's forms of its node program
-  (`arbace.kernel.flatc compare`): `.tmp/core-kernel/flat-compile/compile.tsv`, a row a program; no program is built or run.
 
 ### 12.7 As built: results and bounds (2026-12-16, branch core-cr3-1216)
 
@@ -1436,6 +1433,8 @@ program whose forms differ is a fault of the compiler or of a body, fixed or cla
 (`flatc-unit`, `flatc-node`) the same.
 
 ### 12.10 The C crop's AOT from the unit: the flat route (2026-12-22, branch c-flat-aot-1222)
+
+Retired by §12.12: the switch, the counts, the comparing verbs and `arbace.kernel.flataot` are gone, and this section is their record.
 
 FL11 (a)'s second half: "then the C crop's AOT compiles from the unit". The route is built beside cf2g and switched; cf2g stays the
 default. The corpus record FL11 waits for was made once, on 2026-12-16, before atomics, `volatile` and the later `_Complex`: 2,279 of 2,280
@@ -1660,6 +1659,43 @@ against counts made by hand); `llvm-sample`'s llvm-volatile.ll; `c2r-sample`'s c
 plain printing refused by them, and a packed member's printed as an aligned one's (`volatile-aligned`); the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
 opt-level 1 reads it once and the wait never ends; by its bytes, a bit-field is torn at opt-level 2) and `atomic-object` (refused by name).
 A text with volatile accesses is judged there at both levels.
+
+### 12.12 cf2g's expression cases retired (2026-12-22, branch c-flat-aot-retire-1222; lands after §12.10's corpus record)
+
+What §12.10 says of the route, its switch, its counts and its comparing verbs is history from here: there is one way, cf2g's name on it.
+`arbace.c.cf2g` keeps what is about a package: the reader, `translate` (the data text, the loader's calls, `Main`, the libraries'
+`Bind`), `translate-unit`, `compile-list`, the judge. Its functions are `arbace.kernel.flatc/compile-functions`'. `flatc/compile-unit` gives
+its operations to the same `translate`, so the package around them is written once. Every caller of cf2g (`bin/ci`, `bin/cppi`, `bin/rsi`,
+`bin/llvmi`, `bin/pyi-clib`, `bin/jsi`, `arbace.kernel.cgo`) calls what it called.
+
+**The sample's oracle** is now two texts, cf2g's own of `c-sample.nodes` (`test/core/kernel/c-sample.prog.go`) and of the same with its
+function make named signal, whose loops count (`c-sample-signal.prog.go`), made at 641cb9230b by `bin/ci aot --route cf2g`, where cf2g
+compiled C's expressions itself. A sample made again needs its texts made again, by the compiler it then judges: read the difference first. The
+corpora's judge is `check --aot`'s: each program's run against gcc's.
+
+**The keys.** What cf2g makes is now made by four files of the kernel too: `bin/lib/crops/cf2g-kernel.txt` lists them once. The keys that
+hold cf2g's sources read it: a library's Go (`arbace.c.aotlib`), `bin/pyi-clib`'s `aot` and `exe`, `bin/pyi`'s compiled runtime and
+`ppref`; the gate's group `:cf2g-kernel` is the same list, in C's, Python's and the mlir-runner's inputs. `flat-compile-sample` holds the
+list to the kernel's namespaces the compiler loads, and `test/gate/cf2g-kernel-test.bash` the gate's group and the scripts to the list.
+Control, by hand: `adds` made a subtraction in `kernel/flat.ae` gives `bin/pyi-clib aot bzip2` another key and another program, and restored
+the first ones again; before the list the key stayed and the old program was kept. `cppi`, `rsi`, `llvmi`, `jsi`, `cgo` and `bound-build` keep
+no Go of cf2g's under a key of their own.
+
+**The two faults of cf2g's own expression cases** §12.10 names (a call in a statement expression taken for one every turn makes; a
+condition's label defined twice) went with them: ci-run's loop-call-stmt.c is their row.
+
+**Checked by hand on this branch**: `flat-compile-sample` 8 judged, 0 failed; before the merge with main, the Go of `test/core/exe/sig.nodes`, of compcert's aes and
+fft (but for the library's directory name) and of the 54 musl units prebuilt for those two, against cf2g's before the retirement: each byte
+for byte.
+
+Decisions, not ruled:
+
+- **FL15. How an executable's cf2g finds the kernel.** cf2g is embedded, the kernel is not (CR1). (a) Resolved when first used, from
+  the checkout (built; `arbace.c.repl` does so for the attach layer): the kernel is evaluated, so the AOT's own translation takes about three
+  times cf2g's (§12.10); (b) embed the kernel's three namespaces: compiled, and in every executable's key; (c) leave cf2g out of the
+  executables too: one rule for both, cf2g then evaluated as well. Recommended: (a) to land, then (b) if the compiled tier's time shows it.
+- **FL16. The oracle after the retirement.** (a) The sample's recorded text and `check --aot`'s runs (built); (b) a digest of each corpus
+  program's Go recorded before the retirement (stronger, and moved by every intended change of a body). Recommended: (a).
 
 ### 12.19 What a flat unit may say: one check of names (engine-silent-1224, 2026-12-24), as built
 
@@ -30845,7 +30881,7 @@ These are the runs owed once at a final head on the main host, as main lists the
 9. `haskell --run`: testsuite-core 20 min, one program at 9.7 GB (732). No record in the tree.
 10. `js --test262|--quickjs|--arbace-own|--bun|--all`: jsi's read corpora. Time not established.
 11. `scheme [--corpus ...]`: si's dumps judged. No record in the tree; check --compiled about 15 min (mc-scheme-1222).
-12. `flat-compile`: no record and no whole run yet.
+12. `flat-compile`: retired with the comparison it made (§12.12); the corpora's judge is `bin/ci check --aot`.
 13. `native [--cstruct] [--stack-move]`: no list in the tree. LIST8 takes 144 s (cr12-merge-1222); the whole run is not
     established (over 20 min of emission, cr12-entry-1222).
 14. `mlir-flat run LIST [ci|native]`: about 3 h by proportion (mlir-core-1222).
@@ -30975,7 +31011,7 @@ llvm-native's census, llvm-rust) and N9 (haskell, scheme).
   report, returning whether it failed. Controls: `named` and `named-judged` (named-unjudged's answers), `named-main` (the
   run -main makes, of `LDXRX+nosuchkind+STXRX`, must fail by that name on its last line: the names dropped from its verdict
   fail it).
-- **C's plan** (bin/core-kernel's c_list, which flat, flat-compile, flat-aot, cstruct, native, cgo, c2r and the corpus driver
+- **C's plan** (bin/core-kernel's c_list, which flat, cstruct, native, cgo, c2r and the corpus driver
   share): an id the --only list gives that is no program of the plan fails by name, one gcc did not build said so, and an
   empty plan judges nothing and fails (c_only_whole). The corpora's lists stay whole (`REPR_C_ONLY=`, review 188's L2). Rows:
   N1. The corpus driver (cgo's, c2r's) holds `--only` after its `--sample`: a named program the sample leaves out fails by
