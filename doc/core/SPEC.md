@@ -7716,6 +7716,9 @@ of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing
     user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` kept such a
     statement from the barriers, and the shim held the function; since cgo-alias-1224 the input is a statement beside the asm
     (ci's `lower-inputs`), plain Rust, and `barrier-asm?`'s rule is for what that lowering leaves.
+    A volatile read a cast spells (`"r" (*(volatile int *) p)`) is such a statement too, a `read_volatile`. Named limit: the read of an
+    object declared volatile, named as the operand (`"r" (g)`), is not made by c2r, where gcc and ci make it (the lowering stands before
+    the checker and knows no types); cgo leaves such a function to ci's machine (CR4b-Q17).
 
 ### 15.20 K3-S7: the files the boot runs through (k3-path-1222)
 
