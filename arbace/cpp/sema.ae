@@ -861,7 +861,9 @@
               ;; clang's dtdefpT <name>: <bits/refwrap.h>'s _Mem_fn_base<_MemObjPtr, false>::operator()'s
               ;; decltype(std::__invoke(_M_pm, ...)), fs_ops' and exp ops' _Mem_fn_base<long stat::*>, had been sr-less 5_M_pm)
               (= :field (:e e)) (member n nil)
-              ;; (a variable not a parameter: clang's L <mangled> E, not written)
+              ;; (a variable not a parameter: clang's L <mangled> E, a namespace-scope or static member's alone -- cpp-null-const-1224:
+              ;; `-> decltype(p == N, 1)` of a constexpr N, refused before; a local's still not written)
+              (and v (#{:global :member-static} (:storage v))) {:x :var :v v}
               v {:x :fail :what (str "variable " nm)}
               ;; a function's or template's name, or nothing found: an unresolved name (the call's ADL)
               :else {:x :name :n nm :targs (targs n)}))))
@@ -10074,7 +10076,24 @@
            (not (and (>= (long *cxx-year*) 11) (#{:char :wchar :char8 :char16 :char32} (abi/bn (:ty e)))))
            ;; (cpp-requires-ptr-1224, the checker: nor a constant variable's value read, `p == N` of `constexpr int N = 0`,
            ;; rv's fold, :folded-var -- an integer literal alone since CWG 903)
-           (not (and (checking?) (>= (long *cxx-year*) 11) (:folded-var e))))))
+           ;; (cpp-null-const-1224: and the code generator's too -- a requirement `requires (T p) { p == N; }` had been satisfied in
+           ;; generated code, a constant variable's zero taken for a null pointer -- and a non-type template parameter's value)
+           (not (and (>= (long *cxx-year*) 11) (:folded-var e))))
+      ;; (cpp-null-const-1224: before C++11 any integral constant expression of value zero, [conv.ptr]/1 of C++03: `1 - 1`, a
+      ;; constant variable read, `f(zero)` of `static const int zero = 0` taking f(int *) beside f(...), as g++ -std=c++98 does)
+      (and (< (long *cxx-year*) 11) (not= :int (:op e)) (map? (:ty e)) (abi/integral? (abi/unq (:ty e))) (not (abi/enum? (abi/unq (:ty e))))
+           (let [c (try (ce-try (rv e)) (catch arbace.lang.ExceptionInfo _ nil))]
+             (boolean (and (= :int (:op c)) (zero? (long (:v c)))))))))
+
+(defn- targ-zero?
+  "cpp-null-const-1224: whether `e` is a non-type template parameter's value zero of an integer type (no bool, character or
+  enumeration): no null pointer constant since C++11 (null-constant?), yet converted to a pointer as g++ 15.2 converts it, when
+  nothing better is viable -- `int *q = M;`, `return M;`, `g(M)` of a g(int *) alone, of u<0> -- and ranked behind the ellipsis
+  ([over.ics.ellipsis]), so f(M) beside f(...) takes f(...) as g++ does; a comparison `p == M` stays refused. clang++ 23 refuses
+  every such conversion."
+  [e]
+  (boolean (and (>= (long *cxx-year*) 11) (:targ e) (= :int (:op e)) (zero? (long (:v e))) (abi/integral? (:ty e)) (not (abi/enum? (:ty e)))
+                (not (#{:bool :char :wchar :char8 :char16 :char32} (abi/bn (:ty e)))))))
 
 (defn- class-id [t] (when (abi/class? (abi/unq t)) (:id (abi/unq t))))
 
@@ -10407,7 +10426,7 @@
         (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (a pointer to an arithmetic type)")
         ;; ([conv.ptr]/1: a null pointer constant is an integer literal of value zero, or a prvalue of std::nullptr_t; an
         ;; integral constant expression of value zero before C++11, CWG 903 -- a folded constant counts as one here)
-        (and (abi/ptr? to) (or (abi/arith? from) (abi/enum? from)) (not (null-constant? e)) (cx-sure-scalar? to))
+        (and (abi/ptr? to) (or (abi/arith? from) (abi/enum? from)) (not (null-constant? e)) (not (targ-zero? e)) (cx-sure-scalar? to))
         (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (an integer to a pointer)")
         ;; (cpp-diag-b, 2026-11-22: [conv.array]/1 with [lex.string]/? : since C++11 a string literal, an array of const char,
         ;; converts to no char*; GCC's pedwarn "ISO C++ forbids converting a string constant to 'char*'", an error under
@@ -10663,8 +10682,8 @@
       (and (abi/integral? from) (abi/floating? to)) (cast-node e :int->fp to)
       (and (abi/floating? from) (abi/integral? to)) (cast-node e :fp->int to)
       (and (abi/floating? from) (abi/floating? to)) (do (when-not explicit? (fp-rank-pedwarn! e from to)) (cast-node e :fp to))
-      (and (abi/ptr? to) (null-constant? e)) (null-value e to)
-      (and (abi/mptr? to) (null-constant? e)) (null-value e to)
+      (and (abi/ptr? to) (or (null-constant? e) (targ-zero? e))) (null-value e to)
+      (and (abi/mptr? to) (or (null-constant? e) (targ-zero? e))) (null-value e to)
       ;; (queue 492: [conv.ptr]/1, a null pointer constant of integral type converts to std::nullptr_t,
       ;; `decltype(nullptr) n = 0;`)
       (and (= :nullptr (abi/bn to)) (abi/integral? from) (null-constant? e)) {:op :null :ty to :cat :pr}
@@ -10819,7 +10838,7 @@
   "Whether the program asks here if an expression is well-formed, and the code generator answers (*in-requirement*)." []
   (and *in-requirement* (not (checking?))))
 
-;; Implicit conversion sequences: {:rank 0 exact, 1 promotion, 2 conversion, 3 user-defined, 4 ellipsis, :sub n}
+;; Implicit conversion sequences: {:rank 0 exact, 1 promotion, 2 conversion, 3 user-defined, 4 ellipsis, 5 a template parameter's zero to a pointer (targ-zero?), :sub n}
 
 (declare ctor-candidates resolve-overload analyze-implicit!)
 
@@ -10998,7 +11017,8 @@
           sc? #(or (abi/arith? %) (abi/enum? %) (abi/ptr? %) (abi/mptr? %) (= :nullptr (abi/bn %)))]
       (when (and (sc? ft) (sc? tt) (not= ft tt)
                  (or (not (std-rank e ft tt)) (and (abi/mptr? ft) (abi/mptr? tt) (not (mptr-related? ft tt))))
-                 (not (and (= :nullptr (abi/bn tt)) (null-constant? e))))
+                 (not (and (= :nullptr (abi/bn tt)) (null-constant? e)))
+                 (not (and (or (abi/ptr? tt) (abi/mptr? tt)) (targ-zero? e))))
         (fail :conversion "no implicit conversion in a requirement")))))
 
 (defn- strip-cv "A type without cv-qualifiers at any level of its pointers, members and arrays." [t]
@@ -11598,7 +11618,9 @@
       ;; (cpp-tmpl-b, the checker: &C::f's static member of the parameter's function type, [over.over]/1, an exact match; :cx-statics)
       (and (= :mptr-fnset (:op e)) (seq (:cx-statics e)) (abi/ptr? (abi/unq pt)) (abi/fn? (abi/unq (:to (abi/unq pt)))))
       (when (some #(= (:ty (fnd %)) (abi/unq (:to (abi/unq pt)))) (:cx-statics e)) {:rank 0})
-      :else (let [r (std-rank e (:ty (rv e)) pt)
+      :else (let [r (or (std-rank e (:ty (rv e)) pt)
+                        ;; (cpp-null-const-1224: a template parameter's zero to a pointer, behind the ellipsis: targ-zero?)
+                        (when (and (or (abi/ptr? (abi/unq pt)) (abi/mptr? (abi/unq pt))) (targ-zero? (rv e))) 5))
                   ft (abi/unq (:ty (rv e))) tt (abi/unq pt)]
               ;; [over.ics.rank]/3.2.6: a pointer's qualification adjustment ranks behind the identity
               ;; (cpp-rt-own: and behind the same conversion without it, /3.2.5: char* to void* before char* to const void*,
@@ -14514,7 +14536,10 @@
                         (let [nc (or (naming-class ctx n) (:cls (:scope ctx)) (some-> (:fn-id ctx) fnd :cls))]
                           (cx-access! ctx (:ucls e) (get-in n [:referencedDecl :name]) (:uaccess e) nc nil)))
                       ;; (cpp-diff-3-1223: a non-type parameter of a floating type, its value)
-                      {:op (if (and (abi/floating? (abi/unq (:ty e))) (not (checking?))) :float :int) :v (:val e) :ty (:ty e) :cat :pr})
+                      ;; (cpp-null-const-1224: a non-type template parameter's value, :targ, no integer literal: no null pointer
+                      ;; constant from C++11, CWG 903, null-constant?'s :folded-var; `f(M)` of M = 0 takes f(...) beside f(int *))
+                      (cond-> {:op (if (and (abi/floating? (abi/unq (:ty e))) (not (checking?))) :float :int) :v (:val e) :ty (:ty e) :cat :pr}
+                        (:targ e) (assoc :folded-var true :targ true)))
       ;; a pointer or reference non-type template parameter bound to a function or a variable (CODEGEN.md G3)
       :declconst (let [[k id] (:decl e) t (:ty e)]
                    (cond
@@ -18605,7 +18630,7 @@
                       (when (or (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (nil? cp))
                                 (some (fn [[x y]] (and (= :nullptr (abi/bn (abi/unq (:ty x)))) (abi/scalar? (abi/unq (:ty y))) (not (p? y)) (not (nl? y)))) [[a b] [b a]])
                                 (and (abi/mptr? (abi/unq (:ty a))) (abi/mptr? (abi/unq (:ty b))) (not (mptr-related? (:ty a) (:ty b))))
-                                (and (p? a) (abi/scalar? (abi/unq (:ty b))) (not (p? b)) (not (nl? b))) (and (p? b) (abi/scalar? (abi/unq (:ty a))) (not (p? a)) (not (nl? a))))
+                                (and (p? a) (abi/scalar? (abi/unq (:ty b))) (not (p? b)) (not (nl? b)) (not (targ-zero? b))) (and (p? b) (abi/scalar? (abi/unq (:ty a))) (not (p? a)) (not (nl? a)) (not (targ-zero? a))))
                         (fail :conversion "operands of ?: with no common type"))))
                 _ (doseq [[x y] [[a b] [b a]] :when (and (abi/enum? (abi/unq (:ty x))) (:scoped (abi/enm (:id (abi/unq (:ty x))))))]
                     (requirement-enum! (:ty x) (:ty y)))
@@ -21627,6 +21652,9 @@
            ;; a structured binding declaration: e's declaration and the tuple-like bindings' variables
            ;; (CP331 (a): the checker checks the rules of [dcl.struct.bind]/4 (cpp-props3's), then models the declaration as
            ;; the code generator does, so the bindings' uses are analyzed too; cpp-route had refused it after the rules)
+           ;; (cpp-null-const-1224: a linkage specification stands at namespace scope alone, [dcl.link]: `extern "C" int cz;` in a
+           ;; function, which the checker had taken without a word; GCC's "expected unqualified-id before string constant")
+           "LinkageSpecDecl" (fail :decl "a linkage specification at block scope")
            "DecompositionDecl" (do (when (checking?) (cx-decomposition! ctx d))
                                    (decomposition! ctx d nil))
            "VarDecl" (let [_ (when (checking?)
