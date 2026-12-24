@@ -361,5 +361,20 @@ must pass "flat-diff plant: refused by the loader, the road without it not" "" f
 must fail "flat-diff plant: refused by the loader as in the road without it" "also refused in native-loop" fdl '2\tf\trefused-load\tregister: x27 is read\n' native-loop+p
 must fail "flat-diff road: its image refused by the loader" "the image refused by the loader" fdl '2\tf\trefused-load\tregister: x27 is read\n' native-loop
 
+# ---- a list that comes out empty is no pass (checks-left-1224): bin/ci selfcheck-controls and call-types, over a planted
+# tree's table and a stub of bin/ci
+mkdir -p "$r/test/c/run" "$r/test/c/call-types"
+printf '#!/bin/bash\nexit 1\n' > "$r/bin/ci"; chmod +x "$r/bin/ci"
+printf '/* ci-run verdict: exit 0. */\nint x = 1;\n' > "$r/test/c/run/a.c"
+printf 'a.c\tx = 1\tx = 2\n' > "$r/test/c/selfcheck-mutants.tsv"
+sc() { "$r/bin/lib/ci/selfcheck-controls" "$@"; }
+must pass "selfcheck-controls: a mutant that differs" "" sc a.c
+must fail "selfcheck-controls: a path where the table has bare names" "no mutant judged" sc test/c/run/a.c
+must fail "selfcheck-controls: a name of none beside one it has" "FAIL selfcheck-controls b.c" sc a.c b.c
+printf '# no row\n' > "$r/test/c/selfcheck-mutants.tsv"
+must fail "selfcheck-controls: a table of no mutant" "no mutant judged" sc
+printf '# name\tstd\tfiles\n' > "$r/test/c/call-types/rows.tsv"
+must fail "call-types: a table of no row" "no row in" "$r/bin/lib/ci/call-types"
+
 echo "judge-audit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo FAILED)"
 exit $fail
