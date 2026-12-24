@@ -763,6 +763,10 @@
 ;; with every argument bound that is a substitution failure ([temp.deduct.general]/8), which a partial specialization's match
 ;; reads as no match (libstdc++'s __shared_ptr::__has_esft_base<_Yp, __void_t<__esft_base_t<_Yp>>>, whose __void_t drops it)
 (def ^:dynamic *decltype-failed* nil)
+;; (cpp-diff-6-1224, the code generator: true while a default argument of a function template's parameter, or that parameter's type, is
+;; substituted, and a constraint, the deduction's immediate context, [temp.deduct.general]/8: an array of no elements there a substitution
+;; failure)
+(def ^:dynamic *sig-default* nil)
 ;; (cpp-concepts-table-1223, the code generator: [flag instantiating] of the decltype whose operand is being analyzed, decltype-of's:
 ;; a decltype met in that operand's own analysis -- not inside a template's instantiation it starts, *instantiating* the same --
 ;; fails it)
@@ -1733,7 +1737,8 @@
                 ;; (and a zero one while a signature is substituted, review CT1: [temp.deduct.general]/11's "a size that is zero
                 ;; or negative" -- `char (*)[sizeof(T) - 4]` of an int; *decltype-failed*, instantiate-fn*'s sig-failed, bound
                 ;; then and nil in a body; GNU's zero-length array elsewhere)
-                (when (and (number? n) (zero? (long n)) (not (checking?)) *decltype-failed* *instantiating*)
+                (when (and (number? n) (zero? (long n)) (not (checking?)) (or *sig-default* (and *decltype-failed* *instantiating*)
+                                                                                (and *in-requirement* (some #(= :tparams (:kind %)) (take-while some? (iterate :parent scope))))))
                   (throw (ex-info "codegen: zero-size array (a signature substituted)" {:codegen/refused :subst :cx/sure-drop true})))
                 ;; (cpp-sema-inst (5), the checker: [dcl.array]/1's bound greater than zero, a bound no literal that a main-file class
                 ;; template's specialization's member makes zero -- `A<char[A<B>::i]>` in a typedef, a template argument's type -- under
@@ -3306,7 +3311,7 @@
                                                  false)))
                                         (sat a))]
                                (if (= "&&" (:opcode n)) (and va (sat b)) (or va (sat b))))
-                             :else (let [_ (some-> *atoms-evaluated* (swap! inc)) f (atom false) v (binding [*decltype-failed* f] (const-int scope n))]
+                             :else (let [_ (some-> *atoms-evaluated* (swap! inc)) f (atom false) v (binding [*decltype-failed* f *sig-default* (not (checking?))] (const-int scope n))]
                                      (and (not @f) (not= 0 (long v)))))))
                    rc))
                 (finally (when a (reset! a saved))))))
@@ -4696,7 +4701,10 @@
         ;; @_cpp_trigraph_map_d; an internal _ZL19_cpp_trigraph_map_d before)
         (when-let [pv (when (and old (= st :global) (not (:cls home))) (var* old))]
           (when (and (:extern pv) (not (:internal pv)) (not (:internal-l pv)))
-            (swap! *vars* update id assoc :linkage (:linkage pv) :internal false :internal-l false)))
+            (swap! *vars* update id assoc :linkage (:linkage pv) :internal false :internal-l false))
+          ;; (cpp-diff-6-1224, the code generator: `extern const int c;` and then `const int c = 4;`, one variable, whose value a constant
+          ;; expression reads: the first one's entry names the second, var-def)
+          (when (and (not (checking?)) init (:extern pv) (:c (:ty pv)) (not (:init pv))) (upd-var! old assoc :redef id)))
         ;; (fault-classes-1223: its alignment, or its earlier declaration's)
         (when-let [a (or (var-attr-align home n) (when old (:align (var* old))))] (swap! *vars* update id assoc :align a))
         (enter! home (:name n) {:e :var :id id :pos (:pos v)})
@@ -7184,6 +7192,23 @@
 
 (declare ce-sure! not-constant)
 
+(defn var-def
+  "The variable `v`, or the later declaration of it that has its initializer."
+  [v]
+  (if-let [d (:redef v)] (var* d) v))
+
+;; (cpp-diff-6-1224, the code generator: a non-type template argument, a converted constant expression, [temp.arg.nontype]/2: a constant fold is
+;; none, so a const double's value, `(int)cd`, is not usable there, nor a volatile's, [expr.const]/4-5; the initializer of a const int is folded,
+;; `const int n = (int)cd`, as g++ takes n, -pedantic-errors too, where clang++ and [expr.const]/4 do not)
+(def ^:dynamic *ce-strict* false)
+
+(defn ce-usable?
+  "Whether the variable `v` with an initializer may be read by a constant expression, where *ce-strict* asks: [expr.const]/4."
+  [v]
+  (or (not *ce-strict*) (checking?)
+      (and (not (:v (:ty v)))
+           (or (:constexpr v) (:cg-constexpr v) (abi/ref? (:ty v)) (abi/integral? (abi/unq (:ty v))) (abi/enum? (abi/unq (:ty v)))))))
+
 (defn- var-const-int
   "A const integral variable's value, its initializer's constant (const-int in its definition's scope), kept on the variable
   once found: a variable's initializer is the same expression at every use, and a class template's static member whose
@@ -7191,6 +7216,7 @@
   again for each path, exponentially (the dg read's one file that never ended). A failure is not kept."
   [id]
   (let [v (var* id)]
+    (when-not (ce-usable? v) (not-constant "a variable not usable in constant expressions"))
     (if (contains? v :cint)
       (if *ce-wide* (:cint v) (narrow-out (:cint v)))
       (let [_ (when (contains? *vci-active* id)
@@ -7207,7 +7233,7 @@
             ;; Error<int>::value's `T::value` read by `operator U() requires Error<T>::value`)
             inst-member? (and (checking?) *on-refusal* (= :member-static (:storage v)) (map? (:init v)) (not (header-node? (:init v)))
                               (some-> (:cx-cls v) abi/cls :targs seq))
-            c (binding [*ce-wide* true *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)
+            c (binding [*ce-wide* true *ce-strict* false *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)
                        ;; (cpp-diff-4-1224: no function is asking, but in a function's own variable)
                        *asker-fn* (when-not (or (checking?) (= :block (:kind (:def-scope v)))) {})]
                 (if-not inst-member?
@@ -7278,7 +7304,7 @@
             (ev [e]
               (case (if (fp-op? e) :fp (:op e))
                 ;; (a const floating variable with an initializer read, as :load below reads one; the checker keeps [expr.const]/4's rule)
-                :fp (if (checking?) (ce-eval e) (binding [*ce-fold* true] (ce-eval e)))
+                :fp (if (or (checking?) *ce-strict*) (ce-eval e) (binding [*ce-fold* true] (ce-eval e)))
                 :int (if (:ice e) 1 (if (and (:ty e) (wide? (:ty e))) (ce-wrap (:ty e) (:v e)) (:v e)))
                 ;; G5c: the value converted to the cast's type ([conv.integral]/3: modulo 2^N for an unsigned one), so that
                 ;; libstdc++'s __numeric_traits_integer<unsigned>::__is_signed, (_Value)(-1) < 0, is false
@@ -7323,7 +7349,7 @@
                 :not (if (zero? (ce-num (ev (:e e)))) 1 0)
                 :land (if (and (not (zero? (ce-num (ev (:l e))))) (not (zero? (ce-num (ev (:r e)))))) 1 0)
                 :lor (if (or (not (zero? (ce-num (ev (:l e))))) (not (zero? (ce-num (ev (:r e)))))) 1 0)
-                :load (let [v (var* (:id (:e e)))] (if (and (:c (:ty v)) (:init v)) (var-const-int (:id (:e e))) (ce-eval e)))
+                :load (let [v (var-def (var* (:id (:e e))))] (if (and (:c (:ty v)) (:init v)) (var-const-int (:id v)) (ce-eval e)))
                 (ce-eval e)))]
       (let [ev (if (and vt (abi/integral? (abi/unq vt)))
                  (fn [e] (let [v (ev e)] (if (number? v) (ce-wrap vt (from-src (:ty e) vt v)) v)))
@@ -8279,7 +8305,7 @@
                  (and (#{:assign :cassign} (:op x)) (not (abi/class? (abi/unq (:ty x)))))
                  (ev x)
                  :else
-                 (let [v (when (= :var (:op x)) (var* (:id x)))
+                 (let [v (when (= :var (:op x)) (some-> (var* (:id x)) var-def))
                        ;; (cpp-extfloat: a namespace-scope or static data member's constexpr, which its entry keeps as :cx-constexpr
                        ;; alone, the checker's: `constexpr float fx = 5.0f; static_assert (fx == 5.0f);` had been "not usable",
                        ;; cpp23/ext-floating3.C)
@@ -8290,7 +8316,7 @@
                      (if (checking?)
                        (ce-sure! "the value of '" (:name v) "' is not usable in a constant expression (used in its own initializer)")
                        (not-constant "a variable in its own initializer")))
-                   (if (and v (:c (:ty v)) init (or (abi/integral? (:ty v)) (:constexpr v) (and *ce-fold* (abi/floating? (:ty v)))
+                   (if (and v (:c (:ty v)) init (ce-usable? v) (or (abi/integral? (:ty v)) (:constexpr v) (and *ce-fold* (abi/floating? (:ty v)))
                                                ;; (cpp-diff-5-1224, the code generator: a constexpr pointer or floating variable of namespace or class scope)
                                                (and (:cg-constexpr v) *ce-manifest* (not *ce-gaddr*) (not (checking?)))))
                      ;; (its initializer manifestly constant-evaluated: the variable is usable in constant expressions, CP378 (a))
