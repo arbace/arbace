@@ -1607,8 +1607,11 @@ A bit-field stored through a volatile pointer (`p->b = 5`) has its place bound f
 **A packed struct's member** may stand under its type's alignment, and read_volatile of a misaligned pointer is undefined (rustc's debug
 build stops, 134). Where a packed struct on the way to the place leaves it less than its type needs (`:cap` in c2r's place), the access goes
 through `c2r_rt::Unaligned<T>`, a `#[repr(C, packed)]` struct of the one field: `read_volatile(&raw const p.v as *const Unaligned<i32>).0`, once
-and in order. **A named limit:** its alignment is 1, so the machine may make the access in parts; Rust has no stable unaligned volatile
-access. A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
+and in order. **A named limit:** its alignment is 1, so Rust does not promise one access of the machine; it has no stable unaligned volatile
+access. The pinned rustc makes one on x86-64, by the mnemonic gcc has (limits-five-1224): the oracle tier's `c2r-objects-judge volatile-packed`
+reads both assemblies, five functions of one access and one, its control, that reads by bytes. For arm64 LLVM 23 gives one `ldr` too; for
+riscv64 gcc's own code reads by bytes, as rustc's.
+A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
 (`int *q = &p.v; *q`, READ_ONCE(p.v)'s cast) is neither refused nor split, volatile or plain: its type says it is aligned. C leaves the
 pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). **A gap, older than this:** a pointer to a type GNU's `aligned`
 lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C, and c2r prints it as an aligned one's access, plain or volatile.
@@ -33433,6 +33436,25 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   read. The judge's clone is marked `(fence "threads")`, which ci takes as a fence and the native executable refuses by name ("a thread of machine code:
   its store-conditional needs a compare-and-swap here, which the native executable has not"; a probe, an arm64 unit with a clone and the hints, by `arbace.kernel.native.exe build UNIT OUT --isa arm64`, 2026-12-23).
   A lowered program reaches no native executable yet besides: its traps (`core.trap`) are outside the templates too.
+- **What x86's order would cost on arm64** (measured on the arm64 host, 2026-12-24, 15:41 to 16:10 UTC; no committed check repeats it, the files are in
+  the mac queue's data/arm64-order-1224/for-main/). The native road refuses threaded machine code, so the same flat accesses were measured through C's volatile, by a scratch
+  edit of arm64.ae's `access-window!`. In 25,000,000 rounds a test, plain `ldr` and `str` gave outcomes x86 forbids: 20 of message passing, 2,332 of it with the data's
+  line read first, 2,536 of independent reads of independent writes; none of load buffering or 2+2W. Store buffering, which x86 allows: 16,849 of 5,000,000. With
+  `ldapr` and `stlr`, with `ldar` and `stlr`, or with `dmb ishld` after a load and `dmb ishst` before a store there was none of the forbidden ones; store buffering stays with the first and
+  the third and goes with the second, which is stronger than x86. Time as a ratio to plain, the best of 5, in that order:
+
+  | | `ldapr`, `stlr` | `ldar`, `stlr` | `dmb` |
+  |---|---|---|---|
+  | nine random programs | 1.018 | 1.020 | 1.136 |
+  | n-body | 1.065 | 1.065 | 1.034 |
+  | fft | 1.014 | 1.014 | 1.009 |
+  | matmul | 1.017 | 1.010 | 1.012 |
+  | sieve | 1.029 | 1.029 | 1.005 |
+  | spectral norm | 1.000 | 1.000 | 1.000 |
+
+  These are a floor: lowered code has every access of its stack as a plain load or store too. The rule for the day such code runs natively on arm64 with
+  threads: every plain flat load and store as `ldapr` and `stlr` where the processor has LRCPC, else with the two `dmb`; floats with `dmb`; no exemption for
+  an address from rsp without an analysis of what escapes; locked instructions and `mfence` as now; `lfence`, `sfence` and `movnt` nothing. Not built.
 - **Rows**: rv64i's `linux-clone` and `thread-atomic` pass (they trapped as calls not passed on). `mach-riscv64-threads`, `mach-arm64-threads` and
   `mach-amd64-threads` each make a thread as `pthread_create` does. The child checks its thread pointer and stack, then waits for the parent by a loop of
   no system call, at most 100,000,000 times. The parent yields by `sched_yield` and then lets it go. Both count to 30,000 through a call of their own and
@@ -33835,7 +33857,9 @@ integers, the floating-point instructions of SSE2 that compilers write with MXCS
   `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers of 32 bits (§46.3) and `cmpxchg16b`; `shld` and `bt` by a register
   of 16 bits; `maskmovdqu`; `mov` with an absolute address of 64 bits; an address from EIP; a call through `notrack`.
 - **Of several threads the table says less than the processor does**: a plain load or store is a plain one (CRS23-A7-B5), without x86's order and
-  without a refusal, so code that relies on that order is given a weaker meaning.
+  without a refusal here. No road shows it today: the evaluator and an image run one thread at a time, each change of thread through a channel of
+  Go's, and the native executable, where threads run side by side, refuses a unit with machine code's clone by name (§44.11). That refusal is
+  what holds the order: who lifts it owes acquire loads and release stores, or a refusal of its own (limits-five-1224, by reading).
 
 ### 46.2 What the form needed
 
@@ -34005,7 +34029,7 @@ of the top; a switch and a jump to a place held in memory with a number on the s
 | CRS23-A7-B1 | a flag the manual calls undefined has no value | the value this processor gives | two processors differ, and a compiler that reads one is wrong; x86i and the judge mask the same |
 | CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register as it was, AMD's manual | undefined, as Intel's Volume 2 has it and this table had it at first | musl's `qsort` reads the register after a `bsf` that may be of 0 (`pntz`), and was refused; the processor and x86i keep it |
 | CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
-| CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
+| CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table, but by §44.11's one thread at a time and the executable's refusal |
 | CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
 | CRS23-A7-X1 | **TOP is a cell**, the registers an array of cells indexed by it | known when the unit is made (b), or both (c) | it refuses nothing, `fnstsw` and `fnsave` read it as it is, and it is what the judge can compare; (b) may come as a pass over the same rows |
 | CRS23-A7-X2 | a register is a `u128` cell, `f80` a float type of 128 bits | two cells of 64 and 16 bits; a cell type of 80 | every word, view and check of 128 bits serves as it is; the narrower rule, that no width is taken for another, holds it apart from 64 |
@@ -36612,6 +36636,9 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   what an earlier initializer read (`static-member-pointers.cpp`).
 - **An expansion over parameters before the pack**, `u<tp<pr<A, T>...>>` of `template <class A, class... T> struct tp`, matches; and `template <T... V>` of a class template's
   `T...` has one parameter for each element (`pack-over-parameters.cpp`; of a function template too, which g++ 15.2 refuses to call and clang++ takes).
+- **An array member of a const or volatile object** (cpp-member-array-const-1224) has const or volatile elements, [basic.type.qualifier]/3 with [expr.ref]/7: `ov(s.a[0])` of a
+  const s chose ov(int &) before ov(const int &), the array alone being const; `T (&)[N]`, `for (auto &x : a)` in a const member function, `(s.*pa)[0]` and arrays of
+  arrays too. A mutable member's are not const. A member of a volatile object, by a base or a pointer to member too, is volatile to overload resolution (`member-array-const.cpp`).
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
   argument in parentheses in the texts that its readers evaluate.
 - **A lambda in an expansion** captures the pack's element, the whole pack that an expansion of its own names, or both (`lambda-whole-pack.cpp`; g++ 15.2 has an internal error on `[a...]` there).
@@ -36635,6 +36662,30 @@ template of an `auto` parameter) is written by its name alone; clang 23 adds the
 that a class defined after the variable counts as complete in it. `struct B; constexpr int k = a((B *)0); struct B { int i; };` with an `a` that
 asks `sizeof(T)` in a default template argument gives the answer of a complete B (1 for g++'s 2); the member is refused by name. To analyze
 each at its declaration changes the order of instantiation in every module.
+
+**A header's declaration that is lost** (cpp-headers-8-1224; `header-shapes.cpp`, `hdr-unordered.cpp`, silent/dropped-overload). A header's
+declaration that the parser declines or the analysis refuses is dropped, so that a program that does not ask for it goes through. The list of the
+dropped ones, with their reasons, is now asked: a refusal of an unknown type, name or member, or of a call with no viable function, says that a
+declaration of the name was dropped and why; a member of a class template whose definition was declined is refused where it is wanted (it had
+been an undefined reference at the link). And the silent case: a call decided among the candidates left, while a dropped one of the name in the
+same class or namespace takes that many arguments, refuses the program by name, if the declaration is still dropped at the analysis's end. In a
+requirement or a substitution a refusal would be an answer, so the choice is recorded there and refused after. The rule covers a call's choice alone;
+LIMITS.md lists the uses it does not see (a template, an enumeration's operator, an overrider, a conversion, a hidden name, a member asked for by a requirement). Built as recommended, not
+ruled by the user. No program of the census of headers and no sample tried meets it. Four causes of drops in `<unordered_map>` are cured: a name of three parts in a
+constant expression (`A::B::v`, split at its first `::`), a member of a partial specialization defined outside it, a friend class template named
+with its namespace, a condition that is a type and a braced list (`if constexpr (typename A::is_always_equal{})`, [expr.type.conv]).
+
+**A cast to a reference of an unrelated type** (cpp-ref-cast-1224; `ref-cast.cpp`, `hdr-invoke.cpp`, silent/ref-cast-ambiguous): static_cast binds the
+reference as `T r(a);` does ([expr.static.cast]/4), by a conversion function, an explicit one too, or to a temporary of the converted value, and
+its result has the reference's const. It had been taken for reinterpret_cast: `static_cast<M &>(r)` of a class with `operator M &()` read r's own
+bytes, so std::invoke of a member on std::ref(x) wrote into the wrapper, and `static_cast<const long &>(i)` of an int read eight. A C-style or
+functional cast is tried as static_cast first; one that binds nothing is reinterpret_cast's still, `(int &)f` of a float. An ambiguous one is refused.
+
+**A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
+enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
+
+**An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
+first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.
 
 **Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `requirements-answered-3.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
 function template of a friend function's name, or in a local class; too many initializers for `new T[n]{...}`, and its bound's conversion; a prvalue cast to
@@ -36666,6 +36717,27 @@ outside a requirement what g++ builds is built (the sample new-undeletable). g++
 - `requires(X *p) { delete p; }` where X's destructor is virtual and its operator delete private ([class.free]: the access is checked statically);
 - `requires(void *p) { delete p; }` ([expr.delete]/1: a pointer to an object type);
 - a concept that names a private member, asked for first inside the member's class or by its friend: a concept's answer is one ([temp.constr.atomic]/3).
+
+**An implicit copy or move calls its members' own** (cpp-implicit-copies-1224). The implicit move constructor is trivial when the bases' and the
+members' moves are ([class.copy.ctor]/11). It had taken the copy constructor's triviality, and a class that declares a move constructor and no copy
+counts as copied by its bytes there, its copy deleted only in the checker: the members of such a class were moved by their bytes, their constructor
+never called, and an owning pointer was freed twice. (`std::unique_ptr` deletes its copy by name and was right.) A constant evaluation's implicit
+copy, move or assignment runs the members' own constructors and assignments (ce-memberwise), where it had taken the object's value; the code
+generator evaluates an implicit assignment too, refused before. `is_trivially_copyable` asks all four copy and move members and the destructor
+(trivially-copyable?), `is_trivially_constructible` and `is_trivially_assignable` the member the argument takes (nontrivial-member?): the copy
+constructor had answered for all of them, so std::vector moved such elements by memmove. Where g++ 15.2 and clang++ 23 differ, a class whose copy
+is defaulted and so deleted by a member, `struct { U u; CP(const CP &) = default; }`, is trivially copyable as clang++ has it. In the checker a member
+array of more than 256 elements whose class is not copied trivially is no constant. Rows: silent/implicit-move and silent/implicit-copy-constant.
+
+**A cast to a reference binds as a declaration does** (cpp-implicit-copies-1224; [expr.static.cast]/4, [expr.cast]/4). A static_cast or
+a C-style cast to a const lvalue or an rvalue reference, `(const unsigned &)i` of an int i, binds what `const unsigned &r(i);` binds: a
+temporary of the converted value for another scalar type or a class with a converting constructor, what a conversion function returns
+for a class that has one (cast-ref-operand). It had been the operand's own bytes: a later change of i showed, and `(const long &)i` read
+past it. The temporary lives as long as the reference it initializes, in constant evaluation too. The operand itself, as before: the
+same type but for qualifiers, a base or a derived class, a reference that is not const, and in a C-style cast whatever no declaration
+converts (an explicit constructor, an int as an enumeration, a pointer to another type). Row: silent/cast-ref-temporary (g++ 15.2's
+output, clang++ 23's too). Not judged: the checker takes a static_cast to a reference that no declaration makes,
+`static_cast<unsigned &>(i)`, which both compilers refuse.
 
 **A friend is an entity** (cpp-friends-1224), the same for the checker and the code generator, which had matched a friend function by its name alone
 (`n::is` counted as the befriended `::is`) and a friend class by its name. A friend function is known by its scope, the namespace or the class whose
@@ -36795,8 +36867,7 @@ exception that g++ and clang++ share: a class's field cast to a reference to its
 base, is the field itself (`const Q &r = static_cast<const Q &>(s.q);` binds it), while a cast to an lvalue reference to its base
 binds as a declaration does. A C-style cast of a class takes static_cast's rule (g++'s `(const Q &)s.d` a temporary, `(Q &)s.d`
 refused); `reinterpret_cast` takes the field, as g++ does, and so does a C-style cast of a scalar to a reference to its own
-type; to another scalar type, `(const unsigned &)s.d.i`, g++ makes a temporary of the converted value, where ours still binds
-the field (a99929's c05.cpp, its cure on cpp-implicit-copies-1224). A `?:` operand converted to its own class more qualified is
+type; to another scalar type it binds a temporary (above, cpp-implicit-copies-1224). A `?:` operand converted to its own class more qualified is
 bound directly (`y ? static_cast<const M &>(a.m) : a.m`, both compilers), while two packed lvalues of one type make a packed
 one. It also covers the
 range-based for's `auto &&__range`, a by-reference init-capture, and the parameter of `std::move`, `forward`, `as_const` and
@@ -36810,6 +36881,24 @@ values; main's bound the field in silence) or refuses them (-copy, -copy-local).
 refuses ("a member less aligned than its type", silent/packed-ref-temp.refused, g++'s run in its header). `decltype(take(s.i))`
 is taken still, the operand's binding not judged. diag.ae's earlier walk stays for the class copies sema does not make
 (ext/packed8.C, other/crash-4.C); a line both report counts once.
+
+**An implicit copy is judged alike by the checker and the code generator** (cpp-implicit-copies-1224; built as recommended, not ruled
+by the user). [class.copy.ctor]/14 copies each member as a declaration initializes it, so an implicit member that would bind a packed
+field to a constructor's parameter is marked in both modes (packed-bind's :packed-bad). The checker reports it at the class, once, where
+the member is used, as g++ does (cx-packed-bad!); it had called the copy deleted, at each use. Neither an unused one nor one a trait or a
+requirement asks about (`*cx-requirement*`, bound by template.ae's works?) is an error. A class whose members copy from `X(X &)` alone has
+the implicit copy `C(C &)`: unused it is no error, from a const object it is refused, and it runs each member's own constructor. Rows:
+checker-right/packed-copy-unused with wrong/packed-copy-used, -copy-of-member and copy-nonconst-from-const; silent/implicit-copy-nonconst.
+
+**A copy that is there but not to be used** (cpp-implicit-copies-2-1224; built as recommended, not ruled by the user; the code generator). An
+implicit copy or move of a class with a member or base whose own is deleted, private or, for a member, protected is deleted
+([class.copy.ctor]/10). So such a class whose move is trivial is passed in registers, as clang++ and g++ pass it: it had gone by address, and
+an object file of theirs read other values. `__is_constructible(P, const P &)` of a private defaulted copy is false, a requirement's `T(t);`
+too, and also when only the temporary's destructor is private or deleted ([class.temporary]/4). `__is_trivially_constructible(T, T &)` is
+false where a constructor template is the better match. A class with a deleted destructor that is not virtual is trivially copyable, as for
+both compilers, though [class.prop]/1 asks for one not deleted. Rows silent/abi-deleted-copy, implicit-access, requirement-temporary,
+deleted-destructor-traits, private-destructor. A requirement asks for the destructor of a by-value parameter too (`g(t)`), and a member
+or base whose destructor is private but defaulted leaves a class trivial, though its default constructor is deleted, as for both compilers.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
@@ -38408,6 +38497,11 @@ Renewed at native-wasm-arm64-1224 (arm64, 2026-12-24), on native-windows-1223's 
 (72,999 lines, 9.1 s; arbace/kernel/asm/run.ae moved since, and some of the lowering's constants with it), its image 91 units native and none refused, the
 floor `91 native, 83 entered; 313 steps (core.call 108, core.call-indirect 6, core.return(ret) 4, flat.atomic-load 3, flat.atomic-store 3, flat.copy 5, flat.load 101, flat.store 83)`,
 held by two runs; the emptied table raises it to 54,310 steps, the image without bin by num.int alone (5,182; 5,495 steps).
+amd64's lines (mach-spin-floor-1224, amd64, 2026-12-24): `spin-leaf.amd64`, lowered whole in the same way and its image by
+`arbace.kernel.native emit UNIT IMAGE --isa amd64`, gives `88 native, 78 entered; 348 steps (core.call 102, core.call-indirect 6, core.return(ret) 4, flat.atomic-rmw 4, flat.copy 5, flat.load 122, flat.store 105)`;
+zlib-example's two cases (6,687 and 6,669 steps) and minigzip's twelve (244 to 12,142) have theirs too, each held by a second run with its controls. The images are made
+without `--regs`: with `--regs loop` spin-leaf's floor is another, 132 steps, and the control without bin fails. spin-load and
+spin-lock have no line: of the three the smallest alone is held, as on arm64. Built as recommended, not ruled by the user.
 A case that is not equal has no floor line: its row says "no floor (the case not equal: a floor is held on an equal case alone)".
 The floor's controls run on the first case equal natively, its floor held; when none is, the run says "control skipped: no case
 equal natively (the floor's controls)" (a300's NF5; the run already fails by its rows). A first record is appended by renew

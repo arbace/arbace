@@ -1181,11 +1181,21 @@ checker's r31-array-bounds.C). `template <class T> int M<T>::b[][2] = {1, 2, 3, 
 Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
-The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
-of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
+The reverse, `A{1}` of an array type, counts as ill-formed and is not.
 Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivially_copyable` is 0 for a class whose copy constructor
-is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1); `__is_constructible(T)` is 1 for a class with a
-deleted destructor, and `__is_constructible(int[2], int)`, C++20's parenthesized aggregate, is 0.
+is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1).
+
+**A class's shape and deleted members (cpp-small-1224; `test/cpp/selftest/silent/`, against g++ 15.2, the code generator's).**
+`__is_trivial`, `__is_pod` and `__has_trivial_constructor` ask the default constructor itself, not whether it had been analyzed yet, and the
+first two that it is not deleted; `__is_standard_layout` is [class.prop]/3's: members of one access in one class of the hierarchy, no
+reference, no base repeated or of the first member's type. clang++ 23 differs for an array or a union as the first member (g++ is
+followed). Braces are not elided in parentheses, `AB(1, 2, 3)`; an array takes a parenthesized list (`int a[2](1, 2)`, `new`, a
+mem-initializer) and is constructible from one; a list longer than its array is refused. A class that inherits constructors is no aggregate
+(C++17), and a base object neither constructs nor converts to it. A call of an implicit or defaulted member that is defined as deleted is
+refused, an inherited constructor's too (it had been written with an empty body); a deleted virtual function's slot is
+`__cxa_deleted_virtual`. A parenthesized list takes braced ones, `A a({1}, 2)`, and gives an array its bound, `int a[](1, 2)`,
+`char s[]("abc")` (`paren-nested`). It extends no temporary, the braced lists within it neither: `RR q(D0{5}, 6);` ends `D0{5}` with the
+statement, where `RR q{D0{5}, 6};` keeps it as long as q ([class.temporary]/6; `paren-references`: ours had kept both).
 
 **Alignments and pragmas.** `#pragma pack` is g++'s: a mark in the token stream where the directive or its `_Pragma` stands, in any file and in a macro's
 replacement or argument, so its state goes through a header and out of it. A class takes the limit in force at its `}`, a template's instances
@@ -1288,8 +1298,12 @@ specialization, GNU's noreturn, the standard one and a plain function alike, as 
 through `bar<g>` and `&bar<g>`. template.ae's noret-check! refuses always where the argument is a function's name, plain or
 with & (main's review of fd51800e90; it had taken GNU's spelling; clang++ 23 takes that one and refuses the others;
 `test/cpp/selftest/noreturn/`). Still taken where g++ refuses: `S<(g)>`, a cast of the function, `S<0>`, a constexpr pointer to it
-and a default argument that is one. A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first
-declaration must say it) is not given.
+and a default argument that is one.
+The first declaration is the one of the same scope, parameter types and
+qualifiers, a member defined out of its class judged by the class's: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
+declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1) is given (cpp-small-1224). A function template first declared without it, and
+a member's explicit specialization, are refused too, as clang++ and the standard have it; g++ 15.2 takes both. Not seen: a first
+declaration by a friend declaration or a typedef, or with a parameter type spelled otherwise (`const int`, `int[3]`).
 
 **An alignment's expression (cpp-alignas-1224).** The argument of alignas and of GNU's aligned is read by its text (a number, a type, the
 names and operators the text's evaluator knows) and, where that fails, by the expression, which the parser keeps on the attribute's node
@@ -1446,6 +1460,10 @@ checker:* a template argument that narrows to bool (`Z<2>`, `Z<1.0>`) or to an e
 template argument, a floating value its integral type does not hold (`(E)2.5`). *Refused, valid:* an enumerator's value of class type (`enum A : bool { h = C() }`).
 Rows: `silent/enum-bool-consts.cpp`, `enum-bool/e03-fixed.C`. An array designator whose index is no integer literal (`int d[4] = {[k] = 3}`, GNU's) had put its element
 where it is written; the code generator refuses it by name (`silent/array-desig-index.cpp`).
+
+**`-ftrapv`: a named limit** (limits-five-1224; C's is doc/c/SPEC.md §13.2). The option table takes it for C++ too and the code generator reads it nowhere, so signed
+overflow wraps without a word, where g++'s program aborts (134). `bin/cppi check`'s list of options kept (`cppi_opts`) leaves it out for both routes; `bin/cppi run` gives it to
+clang, whose IR has the checks and stops at a trap, not an abort.
 
 ## 16. Coverage
 
