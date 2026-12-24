@@ -3748,8 +3748,9 @@ bit for bit. What stays apart:
   label's name used twice; an input's matching constraint that is not an output's; an array in a block whose size is a comma's (no
   constant expression: a VLA, so an extern one has linkage); and aligned on a parameter.
 - The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c (each checking itself), ci-refused/words.c, and
-  c.judge-test's words-link-run, words-refused-run and words-section-weak-run. Each fails under its mutant `CI_WORDS_MUTANT` (`align`,
-  `sections`, `sectorder`, `sectdecl`, `sectweak`, `mode`, `retaddr`, `objsize`, `osflex`, `osrow`, `linksyms`, `linkid`, `refusals`).
+  c.judge-test's words-link-run, words-refused-run, words-section-weak-run and words-fragment-unit (the fragment unit's key lists,
+  arbace.kernel.llvm's). Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `sectorder`, `sectdecl`, `sectweak`, `mode`,
+  `retaddr`, `objsize`, `osflex`, `osrow`, `linksyms`, `linkid`, `refusals`, `llvmkeys`).
 
 ## 15. Coverage
 
