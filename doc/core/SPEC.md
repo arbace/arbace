@@ -36437,7 +36437,16 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   constexpr pointer or another such reference names (`static-references.cpp`), or a temporary with a constant value, static too (`static-reference-temporaries.cpp`): `extern int &r; int e = r;
   int &r = m;` had read through null. A base part of a temporary too (`static-reference-bases.cpp`), and one with a destructor, whose value
   is there from the start and whose destructor is registered where the variable stands, as g++ does; clang++ 23 fills it at the start (`static-reference-destructors.cpp`). The base part of a
-  temporary with virtual bases is filled at the start, as in g++, and a function's static bound to another static of a function where it stands, behind its guard. A template argument reads a constexpr object through such a reference, `il<sr.z>` (`reference-arguments.cpp`), a scalar not.
+  temporary with virtual bases is filled at the start, as in g++. A thread-local variable's address is no constant; one that names a template's or an inline variable
+  has it written, and a block's static names another's (`static-constant-names.cpp`). A template argument reads a constexpr object through such a reference, `il<sr.z>` (`reference-arguments.cpp`), a scalar not.
+- **What a constant's evaluation leaves out** (cpp-loud-1224): a temporary in it is destroyed, so one whose destructor is not constexpr makes it none: `int e = D(5).k;`
+  had never called ~D(). An object of a dynamic class whose constexpr constructor has parameters or a body is a constant, its vptrs too: `extern const C c1; int e = c1.c;
+  const C c1(10);` had read 0 (`static-temporaries-destroyed.cpp`). A reference compared by address with an object it may be bound to is not known to the evaluator, `&r == &m`
+  had been 0; `decltype(auto) v = (x);` is a reference (`reference-address-compare.cpp`). A reference binds an object of a similar type directly, `const int *const &c = pi;`
+  (`reference-similar-types.cpp`).
+- **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
+  where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
+  read 0. An inline variable or a header's that nothing names is initialized too, `inline int in = f();`, which had been left out (`template-statics-ready.cpp`).
 - **Default arguments** ([dcl.fct.default]/4). The declarations of a function in one scope give one set, a member's definition outside its class included
   (`default-argument-declarations.cpp`): the later declaration's had replaced the earlier's. A block's declaration has a set of its own; it had changed the
   namespace's for the rest of the unit, `int b() { int g(int, int = 7); ... }`, a wrong value with no message (`default-argument-scopes.cpp`). One given twice in
@@ -36463,7 +36472,8 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 - **An inherited constructor** (cpp-loud-1224) is deleted where another base or a member has no default constructor, [class.inhctor.init]/1 with [class.default.ctor]/2, and hidden by
   a constructor of the same parameters of each class on its way, not of the last alone (`inherited-constructor-rules.cpp`).
 - **A member of a member template's partial specialization** is defined outside its class by the arguments it writes (`partial-specialization-members.cpp`); an inline static member without
-  an initializer is defined and default-initialized (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`); a class
+  an initializer is defined and default-initialized (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`), and
+  the C that the IR is lowered to gives an argument on the stack its alignment and keeps one of 16 bytes or less there (`va-arg-overaligned.cpp`); a class
   with a reference member has a deleted assignment operator, a reference to a function's too (`function-references.cpp`).
 
 Limits, each refused by name: a virtual call in a demanded constant; a member template of such a partial specialization defined outside; a template argument of class type that

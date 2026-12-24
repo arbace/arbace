@@ -8056,7 +8056,8 @@
                     (case (:op e)
                       :var (when-not (contains? env (:id e))
                              (let [v (var* (:id e))]
-                               (when (and (#{:global :member-static} (:storage v)) (not (:tls v)) (not (abi/ref? (:ty v))))
+                               (when (and (or (#{:global :member-static} (:storage v)) (and (= :static-local (:storage v)) (:fn-of v))) ; (cpp-loud-1224: a block's static)
+                                          (not (:tls v)) (not (abi/ref? (:ty v))))
                                  {::gaddr (:id e) ::off 0})))
                       :field (when-let [g (walk (:obj e))]
                                (let [cid (some-> (:ty (:obj e)) abi/unq :id) c (when cid (abi/cls cid))
@@ -8238,7 +8239,10 @@
   ([e] (binding [*ce-steps* (atom 0) *ce-heap* (or *ce-heap* (atom {})) *ce-moved* (or *ce-moved* (atom {})) *ce-const* (or *ce-const* (atom #{})) *ce-pos* (or *ce-pos* (atom nil)) *ce-dead* (or *ce-dead* (atom #{})) *ce-temps* (or *ce-temps* (atom []))
                  *ce-unknown* (or *ce-unknown* (atom {}))]
         (let [top (and (or (checking?) *ce-manifest*) (nil? *ce-heap-top*))
-              w *ce-wide* v (binding [*ce-wide* true *ce-heap-top* (or *ce-heap-top* true)] (ce-eval e {}))]
+              w *ce-wide* v (binding [*ce-wide* true *ce-heap-top* (or *ce-heap-top* true)]
+                              ;; (cpp-loud-1224, the code generator: its temporaries' destructors run or make it no constant: `int e = D(5).k;`
+                              ;; had never called ~D(), which prints)
+                              (if (checking?) (ce-eval e {}) (ce-full-expr (ce-eval e {}))))]
           (when top (ce-heap-end! v))
           (if (or (ce-ptr? v) (map? v)) (not-constant (if (ce-ptr? v) "a pointer's value" "an object's value")) (if w v (narrow-out v))))))
   ([e env]
@@ -8430,6 +8434,8 @@
                   a (ce-res a) b (ce-res b)
                   _ (when (and (checking?) (#{"==" "!="} (:o e)) (or (and (map? a) (::weak a) (= 0 b)) (and (map? b) (::weak b) (= 0 a))))
                       (ub! e "the address of '" (or (and (map? a) (::weak a)) (::weak b)) "' may be null (a weak symbol): not a constant expression"))
+                  _ (when (and (ce-loc? a) (ce-loc? b) (or (::uobj a) (::uobj b)) (not (and (identical? (::cell a) (::cell b)) (= (::path a) (::path b)))))
+                      (not-constant "the address of an unknown object compared"))
                   [a b] (cond (and (ce-loc? a) (ce-loc? b) (#{"==" "!="} (:o e)))
                               (do ;; (cpp-sweep: [expr.eq]/3.1 as below, two local arrays' elements by their cells)
                                   (when (and (checking?) (not (identical? (::cell a) (::cell b))))
@@ -8580,7 +8586,8 @@
                  ;; *ce-unknown*'s: the code generator's alone)
                  (and (= :var (:op x)) (:raw x) (abi/ref? (:ty x)) (not (checking?)) (>= (long *cxx-year*) 23)
                       (#{:local :param :global :static-local :member-static} (:storage (var* (:id x)))))
-                 (ce-unknown-loc [:ref (:id x)])
+                 ;; (cpp-loud-1224: ::uobj, it may be any object: `&r == &m` of `int &r = m;` had been 0)
+                 (assoc (ce-unknown-loc [:ref (:id x)]) ::uobj true)
                  ;; (cpp-def, the checker: P2280R4, which GCC applies as a defect report from C++11, a function parameter of reference
                  ;; type outside its call's evaluation refers to an unknown object: its member functions called that read nothing,
                  ;; its object read surely no constant (ce-get's ::uref), a virtual call on it too; cpp2a/constexpr-ref1.C's swam,
@@ -10204,7 +10211,8 @@
   (let [ga (atom false)]
   (try (binding [*ce-steps* (atom 0) *ce-const* (or *ce-const* (atom #{})) *ce-pos* (or *ce-pos* (atom nil)) *ce-dead* (or *ce-dead* (atom #{}))
                  *ce-temps* (or *ce-temps* (atom [])) *ce-manifest* *ce-object-manifest* *ce-gaddr* ga *ce-unknown* (or *ce-unknown* (atom {}))]
-         (let [v (ce-init t i {})] (when (map? v) v)))
+         ;; (cpp-loud-1224: its temporaries destroyed: `const D &r = D(1).k ? D(2) : D(3);` had never run ~D(1), which prints)
+         (let [v (ce-full-expr (ce-init t i {}))] (when (map? v) v)))
        (catch arbace.lang.ExceptionInfo x (when-not (or (:codegen/not-constant (ex-data x)) (:codegen/refused (ex-data x))) (throw x)) nil)
        (catch RuntimeException x (if @ga nil (throw x))))))
 
@@ -14725,6 +14733,10 @@
             ;; (cpp-arrays-picks-1224, the code generator: ics' P0388 binding, `int (&r)[] = a;` of an `int a[3]`)
             same (or same (and (>= (long *cxx-year*) 20) (abi/arr? pt) (nil? (:n pt)) (abi/arr? at) (some? (:n at))
                                (= (arr-unq (:of at)) (arr-unq (:of pt)))))
+            ;; (cpp-loud-1224, the code generator: similar types, reference-related since CWG 2352, bound directly when a pointer to the one converts to
+            ;; a pointer to the other, [dcl.init.ref]/4: `const int *const &c = pi;` of an `int *pi` had bound a copy)
+            same (or same (and (not (checking?)) (lv? e) (map? at) (or (abi/ptr? (abi/unq at)) (abi/mptr? (abi/unq at)) (abi/arr? at))
+                               (not (abi/fn? (abi/unq pt))) (boolean (qual-conv? at pt))))
             same (or same (and (checking?) (abi/arr? (abi/unq at)) (abi/arr? (abi/unq pt)) (not= (arr-unq at) (arr-unq pt))
                                (some? (cx-qual-levels at)) (some? (cx-qual-levels pt))
                                (nil? (cx-array-qual-bad? (abi/ptr at) (abi/ptr pt)))))
@@ -22302,6 +22314,8 @@
             ;; (cpp-silent-1224: GNU's cleanup(f) on an automatic variable, f called with its address when its scope is left -- the
             ;; code generator's cleanup, as clang's CodeGenFunction::EmitAutoVarCleanups; before, the checker's alone and no call made)
             (and (not (checking?)) (= :local storage) (cleanup-attr-node n)) (assoc :cleanup-fn (cleanup-fn-of ctx n))
+            ;; (cpp-loud-1224, the code generator: static-local!'s refusal, [dcl.constinit]/2)
+            (and (not (checking?)) (= :static-local st) (or (:_constinit n) (some #(= "ConstInitAttr" (:kind %)) (:inner n)))) (assoc :constinit true)
             (and (checking?) (not (:constexpr n)) (or (:_constinit n) (some #(= "ConstInitAttr" (:kind %)) (:inner n)))) (assoc :cx-constinit true :cx-range (:range n)))
         ;; a constant local's initializer, for constant expressions (an array bound, a template argument)
         v (if (and (:c ty) (abi/integral? (abi/unq ty)) (init-kid n)) (assoc v :init (init-kid n) :def-scope (:scope ctx)) v)
@@ -22362,10 +22376,20 @@
   ([over.over]/1-2: a reference to function's initializer selects it, [dcl.type.auto.deduct]/4 deducing auto& and auto&& from it,
   `auto& a = g;`, an init-capture `[&w = g]`); any other node as it is."
   [e]
-  (if-let [f (when (and (checking?) (= :fnset (:op e)) (empty? (:tmpls e)) (not (:obj e)) (= 1 (count (distinct (:fns e)))))
-               (let [f (first (:fns e)) g (fnd f)] (when (and g (not (and (:cls g) (not (:static g))))) f)))]
+  (if-let [f (or (when (and (checking?) (= :fnset (:op e)) (empty? (:tmpls e)) (not (:obj e)) (= 1 (count (distinct (:fns e)))))
+                   (let [f (first (:fns e)) g (fnd f)] (when (and g (not (and (:cls g) (not (:static g))))) f)))
+                 (when (and (not (checking?)) (= :fnset (:op e)) (empty? (:fns e)) (not (:obj e))) ; (cpp-loud-1224: `auto &r = tf<short>;`)
+                   (when-let [h (:single-spec @hooks)] (h e))))]
     {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}
     e))
+
+(defn- ref-field-type
+  "cpp-loud-1224 (the code generator): the reference type of the member that the expression `x` of the node `e` names, `decltype(auto) r = s.m;` of
+  an `int &m`, or nil."
+  [e x]
+  (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (= :deref (:op x)) (= :load (get-in x [:e :op])))
+    (let [f (get-in x [:e :e])]
+      (when (and (= :field (:op f)) (:raw f)) (:ty (nth (:fields (abi/cls (:cls f))) (:i f)))))))
 
 (defn- decltype-auto-of
   "cpp-read-tail3 (the checker): the type decltype(auto) deduces from the initializer node `e`, analyzed as `x` ([dcl.type.auto.deduct]/5:
@@ -22382,6 +22406,7 @@
           (and (= "DeclRefExpr" (:kind e)) (= :deref (:op x)) (= :load (get-in x [:e :op]))
                (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw]))
           (:ty (var* (get-in x [:e :e :id])))
+          (ref-field-type e x) (ref-field-type e x)
           (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (:ty x)
           (= :lv (:cat x)) (abi/lref (:ty x))
           (= :xv (:cat x)) (abi/rref (:ty x))
@@ -22543,7 +22568,7 @@
         t0 t
         _ (when (and (checking?) pre (= :init-list (:op pre)) (= :auto (:k t)) (not il)) (cx-il-deduce-mixed! pre))
         t (cond il il
-                (and pre (checking?) (= :auto (:k t)) (:decltype t) (not (#{"call" "list"} (:init n))))
+                (and pre (= :auto (:k t)) (:decltype t) (not (#{"call" "list"} (:init n)))) ; (cpp-loud-1224: the generator's too, `decltype(auto) r = (x);`)
                 (let [d (decltype-auto-of init pre)] (placeholder-check! (:scope ctx) t d "initializer" n) d)
                 pre (deduce-auto t pre (:scope ctx) "initializer" n) :else t)
         _ (upd-var! id assoc :ty t)
@@ -23389,6 +23414,7 @@
                                                                  (and (= "DeclRefExpr" (:kind e)) (= :deref (:op x)) (= :load (get-in x [:e :op]))
                                                                       (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw]))
                                                                  (:ty (var* (get-in x [:e :e :id])))
+                                                                 (ref-field-type e x) (ref-field-type e x)
                                                                  (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (:ty x)
                                                                  (= :lv (:cat x)) (abi/lref (:ty x))
                                                                  (= :xv (:cat x)) (abi/rref (:ty x))
