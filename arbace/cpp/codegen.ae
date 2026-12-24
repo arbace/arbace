@@ -4227,13 +4227,16 @@
                                     (with-null-slots (:ty fd) [] (+ off (long (nth (:fields l) i))))))
                       vl (when (and *const-top* (abi/dynamic? cid))
                            (for [{c :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [c o])]))
-                      ;; (cpp-diff-6-1224: its bit-fields' bytes, one without an initializer zero: `struct B { int x = 1; int bf : 3 = 2; }; B gb;`
+                      ;; (cpp-diff-6-1224: its bit-fields' bytes, `struct B { int x = 1; int bf : 3 = 2; }; B gb;`
                       ;; had been filled at the program's start, after what an earlier initializer read, [basic.start.static]/2)
                       bfs (filter #(pos? (long (:bits %))) (filter :bits (:fields (abi/cls cid))))
                       bs (if (or (empty? bfs) (and (:union (abi/cls cid)) (not-any? #(:bits (nth (:fields (abi/cls cid)) (:field %))) (:fields ti)))) []
-                           (let [bv (into {} (for [fi (:fields ti) :let [fd (nth (:fields (abi/cls cid)) (:field fi))] :when (:bits fd)]
+                           (let [bv (into {} (for [fi (:fields ti) :let [fd (nth (:fields (abi/cls cid)) (:field fi))] :when (and (:bits fd) (not= :none (:i (:init fi))))]
                                                [(:field fi) (when-let [ls (const-leaves (:ty fd) (:init fi) 0)] (if (seq ls) (nth (first ls) 2) 0))]))]
-                             (when-not (:union (abi/cls cid)) (bit-leaves l bfs #(get bv (:i %) (when-not (contains? bv (:i %)) 0)) off))))]
+                             ;; (a named one left out has no value, the object no constant initializer, [expr.const]/2 (g++'s `B()` too, zeroed
+                             ;; first), unless the constructor sets nothing)
+                             (when-not (:union (abi/cls cid))
+                               (bit-leaves l bfs #(get bv (:i %) (when (and (every? (fn [fi] (= :none (:i (:init fi)))) (:fields ti)) (empty? (:bases ti))) 0)) off))))]
                   (when (and bs (every? some? bl) (every? some? fl))
                     (vec (concat (apply concat bl) (apply concat fl) bs vl)))))
               ;; (cpp-rt-own: else a constexpr constructor's object by the evaluator, its body's assignments too, when the object
