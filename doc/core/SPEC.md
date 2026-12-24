@@ -20913,7 +20913,7 @@ bridge member suid serial enum defaults annotations synthetic republish enum-val
 first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`;
 `klass:world-default` on p738 (WorldDefault$Dm's getOrDefault: a default its world superclass AbstractMap only inherits kept
 before its own interface Di's bridge, as before java-klass-default-1224; HotSpot's defaultMethods.cpp takes a superclass's
-default slots as empty again); and `klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
+default slots as empty again; `mixed`, §49.15, which decides the same keys, off too); and `klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
 lambda of an interface with two erased descriptors, and a form between two `defclass`es. The list is held to the maker's
 `ctl?` calls both ways, with the three `jvm-eval` runs (`klass:pkg-private conflict forname`, its controls map's), each of its
 own to a result (§37.6; `java-klass --controls-list-only` alone).
@@ -35708,6 +35708,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-field-handle` | a field's handle not resolved as a field before the metafactory, as before (§49.15, H5) | silent-link | `SlF1=java.lang.LinkageError` |
 | `klass:world-first` | javaklass: an interface's default in place of a world superclass's method, as before (§49.15) | silent-link | `SlL1=42` |
 | `klass:conflict-via` | javaklass: the defaults' walk through the class's direct interfaces alone (§49.15) | silent-link | `SlQ16=Ia.dm` |
+| `klass:mixed` | javaklass: an interface of the JDK's not weighed beside the program's, the program's default answered (§49.15) | silent-mixed | `0 ZmS` |
+| `klass:world-abstract` | javaklass: an abstract method of a JDK superclass hides no interface's default, as before (§49.15) | silent-mixed | `21 9` |
 | `klass:reabstract` | javaklass: no AbstractMethodError of an interface that makes a default abstract again (§49.15) | silent-link | `SlQ62=Iq.dq` |
 | `klass:abstract-super` | javaklass: a superclass's abstract method gives way to an interface's default (§49.15) | silent-link | `SlH5=Ia.dm` |
 | `jvm-get-method` | Class.getMethod of a program class the host's alone: of two unrelated defaults the last (§49.15) | silent-link | `SlR4=public default java.lang.String SlIb.dm()` |
@@ -36663,7 +36665,23 @@ name the rest. The resolution's parts, each asked by every instruction and handl
   GetMethod replaces on an equal return type too; window-getmethod-1224 cures jrt). Control `jvm-get-method`.
 - javaklass's `vtable!` (JVMS 5.4.6, the superclass chain first): a world superclass's method that is not abstract keeps its
   slot from an interface's default, not only from an abstract method (aa590's find on jvm-link-loader-1224: `class L extends
-  ArrayList implements I`, I's default size(), answered the default). Control `klass:world-first`.
+  ArrayList implements I`, I's default size(), answered the default). Control `klass:world-first`. An abstract one keeps it too
+  (AbstractCollection's size: AbstractMethodError, where the default ran; world-conflict-1224). Control `klass:world-abstract`.
+- *A world interface's default beside a program's* (world-conflict-1224), no class of the chain declaring the method, on classes compiled
+  apart: `class K extends AbstractList implements S`, S given a default stream() after K was compiled. The program's default ran without
+  a word on every road. HotSpot weighs all interfaces alike: "Conflicting default methods: java/util/Collection.stream S.stream", and
+  "Method K.KEY is abstract" where the program's interface declares the JDK's default again without a body.
+  - `arbace.classes.env/mixed-defaults` decides it once for the interpreter (`mixed!`) and javaklass (`mixed`, noted with `conflicts!`),
+    from the class objects and the JDK's reflection; only a key that both a program's and a world's interface declare is asked, so a
+    class without both pays one look at its interfaces. The loader has its own (`arbace.lang.Bytecode/mixedMethod`, `worldHides`).
+  - The error is a method of the class's table, so a call from the JDK's code (Collections.unmodifiableCollection's stream) and
+    Method.invoke meet it as a plain call does. The names are in the order the class declares its interfaces, which getInterfaces
+    of a class made at run time does not give (the program's first).
+  - b2j's overpass names HotSpot's text for the re-abstracted default (`link/world-default?`).
+  - An interface of the program's that inherits both defaults has the error for `I.super.m()` alone (`default-conflicts` on the core, which
+    takes the world's classes by reflection beside the class files'); a class that implements it and declares the method is not touched.
+  - Program silent-mixed (test/core/kernel/jvm_eval/sil-mixed.ae, class Zmx, 25 rows): java 26's lines on the core and b2j; the loader's
+    by a copy of it evaluated from the checkout, on the executable owed at a build. Control `klass:mixed`.
 - `lambda!`'s order (H4): the classes before the handle (the site's type, the interface method's, the handle's owner), then the
   handle's own linkage, then the handle's descriptor's, the dynamic type's and the rest; an absent class in the third argument no
   longer hides the handle's NoSuchMethodError. Control `jvm-site-order` (and `jvm-site-handle`, jvm-resources-1224's name of the
@@ -36693,7 +36711,6 @@ name the rest. The resolution's parts, each asked by every instruction and handl
     AbstractMethodError and of the IncompatibleClassChangeError is the overpass's own, `SlCq.dq:-1` and `SlCd.dm:-1`, since
     classFileParser.cpp marks a method hidden only for @Hidden. On the core every throw's frames are the host's.
   - *The verifier's invokespecial of an interface that is no direct superinterface* (Q68: VerifyError; the core answers).
-  - *A world interface's default beside a program's*: not asked by `default-conflicts`.
 
 ### 49.16 The class verifier (core-verify-1224)
 
