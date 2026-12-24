@@ -661,6 +661,43 @@
         (when-not (and (not (.-iface k)) (world-hides? (.worldSuper k) key))
           (select-default k key true)))))
 
+(defn super-owner
+  "Where super.m() finds method key that no interpreted class above has (JVMS 5.4.3.3, 6.5), k the interpreted superclass the lookup
+  starts from (nil: the caller's superclass is c) and c its nearest superclass of the world: the class to give the host's superCall.
+  c, but where c has key of an interface or not at all (Object): the most specific interface of the world above k that declares it (ConcurrentMap's
+  getOrDefault, not the Map's that AbstractMap inherits, where k implements ConcurrentMap); [ERROR-CLASS TEXT], HotSpot's, where that is
+  an abstract declaration or there are several (classes compiled apart)."
+  [^arbace.lang.Compiler$CF$Klass k ^Class c ^String key]
+  (let [i (.indexOf key "(") nm (subs key 0 i) desc (subs key i)
+        rm (when k (find-method c nm desc))]
+    (if (or (nil? k) (and rm (not (.isInterface (.getDeclaringClass rm)))))
+      c
+      (let [walk (fn walk [seen ^Class x]
+                   (if (or (nil? x) (some #{x} seen))
+                     seen
+                     (reduce walk (walk (conj seen x) (.getSuperclass x)) (.getInterfaces x))))
+            method (fn [^Class x] (when-let [m (find-method x nm desc)] (when (identical? x (.getDeclaringClass m)) m)))
+            ds (filterv (fn [^Class x] (and (.isInterface x) (method x))) (walk [] (.-cls k)))
+            top (remove (fn [^Class x] (some (fn [^Class d] (and (not (identical? d x)) (.isAssignableFrom x d))) ds)) ds)
+            body? (fn [x] (not (java.lang.reflect.Modifier/isAbstract (.getModifiers ^java.lang.reflect.Method (method x)))))
+            defaults (filter body? top)
+            slashed (fn [^Class x] (.replace (.getName x) \. \/))]
+        (cond (next defaults) [IncompatibleClassChangeError (str "Conflicting default methods:" (apply str (map #(str " " (slashed %) "." nm) ds)))]
+              (seq defaults) (if (.isAssignableFrom ^Class (first defaults) c) c (first defaults))
+              (some body? ds) [AbstractMethodError (str "Method " (.-iname k) "." key " is abstract")]
+              :else c)))))
+
+(defn- super-call-node
+  "The node of super.m() of the world, k and c as super-owner's: the host's superCall, or the error it says thrown once the
+  arguments are computed."
+  [^arbace.lang.Compiler$CF$Klass k ^Class c key ret this-node args ptypes]
+  (let [o (super-owner k c key)]
+    (if (vector? o)
+      (arbace.lang.Compiler$CF$Do. (char ret) args
+                                   (arbace.lang.Compiler$CF$Throw. (arbace.lang.Compiler$CF$NewR. (.getConstructor ^Class (o 0) (into-array Class [String]))
+                                                                                                  (nodes [(konst "Ljava/lang/String;" (o 1))]) (char-array [\L]))))
+      (arbace.lang.Compiler$CF$SuperCall. (char ret) o key this-node args ptypes))))
+
 (defn- private-method
   "The Meth of interpreted class k's private instance method key, or nil: a private method is
   not virtual (javac's invokevirtual of a nestmate's private method, JVMS 5.4.6), so a call of it
@@ -700,7 +737,7 @@
           :else
           ;; a method of the nearest superclass of the world (super.m())
           (let [c (loop [k k] (if k (if (.-sup k) (recur (.-sup k)) (.-superClass k)) (internal->class owner)))]
-            (arbace.lang.Compiler$CF$SuperCall. (char (tc ty)) c key tn (arg-nodes ctx args desc) (ptypes desc)))))
+            (super-call-node k c key (tc ty) tn (arg-nodes ctx args desc) (ptypes desc)))))
 
       :else
       (let [tt (a/value-type (:type target))
@@ -1314,7 +1351,7 @@
                      ;; a method of the nearest superclass of the world (javac's bridge of an
                      ;; inherited public method, LinkedHashSet's reversed(): JC4b)
                      (if-let [c (and (nil? tk) (.worldSuper k))]
-                       (arbace.lang.Compiler$CF$SuperCall. (char (tc tr)) c key this-node (nodes args) (char-array (map tc tps)))
+                       (super-call-node (.-sup k) c key (tc tr) this-node (nodes args) (char-array (map tc tps)))
                        (fail (str "No bridge target " key))))
                    (arbace.lang.Compiler$CF$CallV. (char (tc tr)) key (real-method (:owner target) (:name m) (:desc target))
                                        this-node (nodes args) (char-array (map tc tps))))]

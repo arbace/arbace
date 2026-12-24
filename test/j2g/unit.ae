@@ -2908,6 +2908,38 @@
            (let [old '(go/method CloneShallow [t] (panic (jrt/CloneNotSupported t)))]
              (not (has old '(set! (.-Self c) (addr c))))))))
 
+;; world-default-1224: a class made at run time over di.Abs, which inherits M's default get, and an interface Abs lacks that overrides
+;; it (AbstractMap and ConcurrentMap): DynSub_Abs asks the object's interfaces, the most specific first (JVMS 5.4.6), where the
+;; class declares no such method; it ran M's.
+(defn test-dynsub-iface []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/dyniface" :tree true}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        ifaces ["di/Again" "di/Cm" "di/M"]
+        keys* (into (vec dyn/object-slots) (for [n ["bare" "get" "mine" "need" "only" "redo"]] [n "()I"]))
+        fs (w/with-world world
+             (binding [m/*w* mw env/*declared* (:classes e)
+                       code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+               (try (doall (#'dyn/sub-forms "di/Abs" ifaces keys*)) (catch Throwable t [(str "threw: " t)]))))
+        method (fn [n] (first (filter #(and (seq? %) (= 'go/method (first %)) (= (symbol (str (str/capitalize n) "__I")) (second %))) fs)))
+        text (fn [n] (pr-str (method n)))
+        at (fn [n x] (str/index-of (text n) x))]
+    (check "dynsub-iface: the fixture analyzes" (and (empty? (:failed world)) (not (string? (first fs)))) (pr-str (:failed world) (take 3 fs)))
+    (check "dynsub-iface: get, M's default inherited: Cm's of a class that implements Cm, then M's; Again, which inherits M's, not asked (a class of both ran M's)"
+           (and (at "get" "Cm_J_Get__I") (at "get" "M_J_Get__I") (not (at "get" "Again_J_class")) (< (at "get" "Cm_J_Get__I") (at "get" "di_M_J_Get__I")))
+           (text "get"))
+    (check "dynsub-iface: redo, declared again without a body by Again: SelectDefault says (AbstractMethodError)"
+           (at "redo" "SelectDefault") (text "redo"))
+    (check "dynsub-iface: need, which M leaves abstract: Cm's default" (at "need" "Cm_J_Need__I") (text "need"))
+    (check "dynsub-iface: control: mine is Abs's own, no interface asked"
+           (and (at "mine" "Impl_Mine__I") (not (at "mine" "DynImplements"))) (text "mine"))
+    (check "dynsub-iface: control: only, which no other interface declares, is M's without a question"
+           (and (at "only" "M_J_Only__I") (not (at "only" "DynImplements"))) (text "only"))
+    (check "dynsub-iface: control: bare, which none has a body of, is an AbstractMethodError"
+           (and (at "bare" "dynAbstract") (not (at "bare" "DynImplements"))) (text "bare"))))
+
 ;; fault-classes-1223: two double literals of a checked `+` had been left to Go, which adds untyped constants exactly (0.3), and a `+` or
 ;; `*` of three operands had lost the third, in the Go forms and in the evaluator
 (defn test-const-arith []
@@ -4662,6 +4694,7 @@
   (test-properties)
   (test-super-default)
   (test-dynsub-abstract)
+  (test-dynsub-iface)
   (test-arch-collisions)
   (test-derived-name-collisions)
   (test-cut-world)

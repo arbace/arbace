@@ -155,7 +155,7 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 |---|---|---|---|---|
 | `StackOverflowError` | other: Go's program ends, no catch runs | §24.29 | none (not compared) | batch 12-22 |
 | a serializable lambda that captures | refused `serializable-lambda` | §24 | bin/core-kernel java-diff | batch 12-22 |
-| a method declared again without a body over an older default; two unrelated defaults of one name | **unchecked**: the default runs; the JVM throws | none | none | asked |
+| a program interface declares a JDK interface's default again without a body, or has one of its own beside it, and the class does not declare the method (classes compiled apart: javac refuses the source) | **unchecked**, interpreted and on the core: a default runs, or an error with another text; the JVM throws. Among the program's interfaces, among the JDK's and in compiled classes: as the JVM (§24.13, §49.15) | §24.13 | none | asked |
 | `1L >>> 3L` as a constant | other: folded, as the specification says and javac does not | §24.29 | bin/core-kernel java-diff | built (CR9b-68) |
 
 ## 7. Class files (JVM)
@@ -183,8 +183,6 @@ The evaluator, the core, c2j and the emitter agree with each other on each of th
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
 | a Character for a number, or a `^long`/`^double` parameter given another type | other: converted; the JVM throws ClassCastException | §33.15 | known.edn `char-as-number`, `parameter-checked` | user 12-22: match the JVM, after the goal |
-| `set!` of an immutable field of a record or a deftype | other: the field changes; the JVM throws IllegalAccessError | §33 | none | asked |
-| a deftype that leaves out a method its interface declares again | other: the older default runs | §33 | none | asked |
 | a primitive hint on a fn of more than 4 arguments; a `try` in a primitive `loop` | other: taken; the JVM refuses both | §33.15 | known.edn `prims-over-4`, `jvm-try-branch` | built |
 | the evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other | §33.16 | known.edn (four ids) | asked (to tell) |
 | a method of a primitive signature the evaluator cannot set, of a deftype, a reify or a protocol | refused by name | §24, §33 | test/core/cljemit.edn | batch 12-22 |
