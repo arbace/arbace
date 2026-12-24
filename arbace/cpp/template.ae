@@ -849,10 +849,15 @@
          (every? #(trivially-default? (:cls %)) (:bases c))))))
 
 (defn- default-usable?
-  "Whether the class `id` has a default constructor that is not deleted ([class.prop]/2: a trivial class's)."
+  "Whether the class `id` has a default constructor that is not deleted ([class.prop]/2: a trivial class's), or only for a subobject's
+  destructor it may not call: such a class is trivial for g++ and clang++ (cpp-implicit-copies-2-1224)."
   [id]
   (or (sema/checking?)
-      (boolean (some #(let [f (sema/fnd %)] (and (<= (count (:ps (:ty f))) (count (filter some? (:defaults f)))) (not (#'sema/gone? f)))) (:ctors (abi/cls id))))))
+      (boolean (some #(let [f (sema/fnd %)]
+                      (and (<= (count (:ps (:ty f))) (count (filter some? (:defaults f))))
+                           (or (not (#'sema/gone? f))
+                               (and (not (and (map? (:node f)) (:explicitlyDeleted (:node f)))) (not (#'sema/defined-deleted? f id true))))))
+                    (:ctors (abi/cls id))))))
 
 (defn- standard-layout?
   "[class.prop]/3 (cpp-small-1224: only a class without virtual functions and bases had been asked)."
@@ -948,6 +953,13 @@
           (let [u (abi/unq (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))]
             (cond (not (abi/class? u)) true
                   (empty? as) (trivially-default? (:id u))
+                  ;; (cpp-implicit-copies-2-1224: a constructor template the better match, `template <class T> Tm(T &&)` for a Tm &, is no
+                  ;; trivial one)
+                  (and (= 1 (count as)) (seq (:ctor-tmpls (abi/cls (:id u))))
+                       (let [i (try (sema/init-for u [(declval-node (first as))] {:scope scope :statics (atom [])} :direct) (catch arbace.lang.ExceptionInfo _ nil))
+                             f (when (= :ctor (:i i)) (sema/fnd (:fn i)))]
+                         (and f (not (:implicit f)) (not (:defaulted f)))))
+                  false
                   (and (= 1 (count as)) (same-or-derived? (first as) (:id u)))
                   ;; (cpp-implicit-copies-1224: a move by the move constructor, an lvalue's or a const's by the copy's; and the destructor's)
                   (and (sema/trivial-dtor? (:id u))
@@ -967,7 +979,7 @@
    ;; (queue 584: the GCC manual's "Type Traits": true for a trivial type or a reference, else a class with a trivial destructor
    ;; or an array of one; false for cv void and a function type, cpp2a/concepts-traits1.C's f7<void>())
    "__has_trivial_destructor" (fn [_ [a]] (and (not (abi/void? (abi/unq a))) (not (abi/fn? (abi/unq a)))
-                                               (trivial-class? (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) sema/trivial-dtor?)))
+                                               (trivial-class? (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) sema/trivial-or-gone-dtor?)))
    ;; (cpp-tzdb: GNU's, a trivial default constructor, clang's HasTrivialDefaultConstructor: <bits/stl_tempbuf.h>'s
    ;; __uninitialized_construct_buf_dispatch<__has_trivial_constructor(_Tp)>, tzdb.cc's ranges::stable_sort)
    "__has_trivial_constructor" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]

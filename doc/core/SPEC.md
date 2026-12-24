@@ -36887,6 +36887,16 @@ requirement asks about (`*cx-requirement*`, bound by template.ae's works?) is an
 the implicit copy `C(C &)`: unused it is no error, from a const object it is refused, and it runs each member's own constructor. Rows:
 checker-right/packed-copy-unused with wrong/packed-copy-used, -copy-of-member and copy-nonconst-from-const; silent/implicit-copy-nonconst.
 
+**A copy that is there but not to be used** (cpp-implicit-copies-2-1224; built as recommended, not ruled by the user; the code generator). An
+implicit copy or move of a class with a member or base whose own is deleted, private or, for a member, protected is deleted
+([class.copy.ctor]/10). So such a class whose move is trivial is passed in registers, as clang++ and g++ pass it: it had gone by address, and
+an object file of theirs read other values. `__is_constructible(P, const P &)` of a private defaulted copy is false, a requirement's `T(t);`
+too, and also when only the temporary's destructor is private or deleted ([class.temporary]/4). `__is_trivially_constructible(T, T &)` is
+false where a constructor template is the better match. A class with a deleted destructor that is not virtual is trivially copyable, as for
+both compilers, though [class.prop]/1 asks for one not deleted. Rows silent/abi-deleted-copy, implicit-access, requirement-temporary,
+deleted-destructor-traits, private-destructor. A requirement asks for the destructor of a by-value parameter too (`g(t)`), and a member
+or base whose destructor is private but defaulted leaves a class trivial, though its default constructor is deleted, as for both compilers.
+
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
 rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an
