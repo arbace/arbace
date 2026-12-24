@@ -28468,6 +28468,18 @@ before. amd64's displacements are 32 bits and had no limit.
   both ISAs. The review's F4 found a C function that reaches it: native-far.c's `tern`, a double conditional over far slots.
   The check is gone. arm64's copy-f! now copies through an integer temporary with fmem on both sides, and amd64's disp32 has no
   limit. Both ISAs emit and run tern in off.
+- A native call's float argument (llvm-far-args-1224, a656's reading in unwind-arm64-1224). The caller writes a double into the
+  callee's float slots, which come after its integer ones, at x27 + 8 (record-words + NI + slot). A callee of more than 4095
+  integer slots puts that past 32760 bytes. The pilot never calls such a frame natively: native.ae's callee-frame sends a frame
+  past 32760 bytes through Go. An executable's road skips that test (`(or *exe* ...)`), and arm64's encoder refused the store,
+  so no executable was made. Past the reach x16 now takes the slot's address from x27, as fmem's from x17. Rows:
+  test/core/kernel/llvm-far-args.ll, a callee `double wide(i64, double)` with 4200 values live at once, is a fixture of the
+  pilot (bin/core-kernel llvm-native) and, linked, test/core/exe/llvm-far-args.nodes, a program of native-exe-sample on both
+  ISAs. Its control, `native-exe build --mutant farg-near`, writes the bare immediate again, and the encoder must refuse it.
+  The same reading found every other far frame operand closed: an integer argument and the hidden result's address (based!),
+  the C frame's arguments (add-imm!, wfar!), the callee's reads (fmem, slot-ld!), va_arg's area, the spills (spill-forms,
+  ld-off!), the wide area (area!), and the C stack's pointer, which is computed in registers. amd64's frame operands are all
+  disp32 (amd64.ae's M, refused by name outside 32 bits).
 
 **The rows** (the review's F1-F4, F6).
 - `native-sample --only temps`: native-temps.c also uses the and/or's value after it: ar (arithmetic with values live around
@@ -36201,7 +36213,7 @@ offset from the first element's, for every such index: whether one can reach the
 
 - **The generator** (`test/core/diff/gen_crt.py`; ours): a seed is 10 to 40 calls over a small state that it tracks (eight descriptors, a few names in the program's own directory,
   four mappings, signal actions and masks, children, threads), wrong arguments on purpose, each call's result, errno's name and bytes printed, never an address, a time, an id or an
-  inode's number. Families: files, paths, fds, pipes, maps, signals, procs, threads, mix (seed S is family S modulo 9); `absent`, by its name alone, draws the calls that crt has not. `--check N`: no
+  inode's number. Families: files, paths, fds, pipes, maps, signals, procs, threads, mix (seed S is family S modulo 9); by their names alone `ranges` (`fallocate`, `copy_file_range`, `close_range`: crt-files-1224), so that the others' programs stay what they were, and `absent`, the calls that crt has not. `--check N`: no
   two seeds share six steps in a row.
 - **What it never does**, since gcc's program runs as root on the host: a path with `..` or from `/`, a call that changes a mode or an owner, makes a device or mounts, a signal to another
   process, a `close`, `dup2` or `fcntl` of 0 to 2, a size between 1 MiB and what no file can have, a wait that nothing ends. `test/core/diff/crt_lawful.py` holds the text to lists of what may stand in it, calls, names, paths and

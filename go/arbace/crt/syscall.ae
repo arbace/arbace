@@ -8,6 +8,7 @@
     ^{:line 8} [fs "io/fs"]
     ^{:line 9} [os "os"]
     ^{:line 10} [filepath "path/filepath"]
+    [sort "sort"]
     [strings "strings"]
     [sync "sync"]
     [atomic "sync/atomic"]
@@ -135,6 +136,8 @@ thread stopped): its bytes, the count done and the error, done closed at its end
     ^{:tag (func [^int sig] [bool]) :doc "HostSignal (queue 594), when set, takes a signal the program raises on itself (kill, tkill, tgkill) whose action\nis SIG_DFL and not ignored by default, before the default action: the host's own signals (pyi's C world, whose\nprocess's signals are Python's); it returns true if it took the signal.\n"} HostSignal
 
     ^{:line 90 :tag uint64 :doc "FS is the value arch_prctl(ARCH_SET_FS) stored (the thread pointer).\n"} FS
+
+    ^{:tag bool :doc "locked is whether the program ever asked for a record lock (setLk): a close then tells the host (release).\n"} locked
 
     ^{:tag bool :doc "HostFds (queue 547, oi's C API) makes close, lseek, dup, dup2 and dup3 act on the host process's descriptors for the\nstandard streams and any descriptor the program's table does not hold (hostDispatch).\n"} HostFds
     ^{:line 92 :tag (map int (* sysFd))} fds
@@ -314,7 +317,13 @@ no descriptor has then closed.
       (return (- eBADF)))
 
     (delete (.-fds s) fd)
-    (.drop (.-of e))))
+    (let [r (.drop (.-of e))]
+      ;; the close of any descriptor of a file ends the process's record locks on it (fcntl(2)): of one that shares the host's
+      ;; with another of the program's, the host sees no close, so it is given one (crt-lock-close-1224). A vfork child's closes, its
+      ;; file actions' and its table's at its end, are another process's: they end no lock of the parent's
+      (when (and (.-locked s) (not (.-inChild s)) (> (.-refs (.-of e)) 0) (!= (.-f (.-of e)) nil))
+        (hostEndLocks (.-f (.-of e))))
+      r)))
 
 
 (go/method drop "drop takes a reference from the description, its host file closed with the last: 0 or the close's -errno. A call that waits holds
@@ -1211,6 +1220,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                   (return (- eINTR)))))
 
             (return 0))))
+      (case [285] ; fallocate (crt-files-1224)
+        (return (.fallocate s (fdArg a1) (conv int (conv int32 a2)) (conv int64 a3) (conv int64 a4))))
+      (case [326] ; copy_file_range (crt-files-1224)
+        (return (.copyRange s (fdArg a1) a2 (fdArg a3) a4 a5 (conv uint32 a6))))
+      (case [436] ; close_range (crt-files-1224)
+        (return (.closeRange s (conv uint32 a1) (conv uint32 a2) (conv uint32 a3))))
       (case [318] ; getrandom: GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE, the last two not together
         (when (or (!= (bit-and-not (conv uint32 a3) 7) 0) (== (bit-and a3 6) 6))
           (return (- eINVAL)))
@@ -1788,6 +1803,87 @@ row bounds a read's peak memory by its ru_maxrss.
       (when [(values dev ino size ok) (hostIdent fi)] ok
         (.Shrunk (.-M s) dev ino size)))))
 
+(go/method placedFile "placedFile is the host file of a description for a call on its places: a standard stream's too, what the program wrote to it flushed
+first; nil for a stream in memory.
+" ^{:tag (* os/File)} [^{:tag (* Sys)} s ^{:tag (* sysFile)} of]
+  (when [(values f ok) (assert flusher (.-wr of))] ok
+    (.Flush f))
+  (.hostFile s of))
+
+(go/method fallocate "fallocate is fallocate(2) (crt-files-1224): the host's own on the description's host file, whose judgement of the mode, the range, the kind of
+file and the limits, in Linux's order, is the program's, and whose file system says which modes it has. A shared mapping of the file is the
+host's (hostMapFile) and sees a hole punched at once; one of the pages past the end of a file made shorter is told (shrunk). A stream in memory
+is a pipe to the program: Linux's checks in vfs_fallocate's order, then ESPIPE.
+" ^int64 [^{:tag (* Sys)} s ^int fd ^int mode ^int64 off ^int64 n]
+  (let [of (.getIO s fd)]
+    (when (== of nil)
+      (return (- eBADF)))
+    (let [f (.placedFile s of)]
+      (when (!= f nil)
+        (let [r (errOrZero (hostFallocate f mode off n))]
+          (.shrunk s f r)
+          (return r))))
+    (when (or (< off 0) (<= n 0))
+      (return (- eINVAL)))
+    (switch mode
+      (case [0 1 3 8 0x10 0x11 0x20 0x40 0x41 0x80]) ; FALLOC_FL_KEEP_SIZE beside PUNCH_HOLE, which needs it, ZERO_RANGE and UNSHARE_RANGE; COLLAPSE_RANGE, INSERT_RANGE, WRITE_ZEROES
+      (default
+        (return (- eOPNOTSUPP))))
+    (when (not (.opened of false))
+      (return (- eBADF)))
+    (- eSPIPE)))
+
+(go/method copyRange "copyRange is copy_file_range(2) (crt-files-1224), its flags none but 0: the host's own between the two host files, from the place at offIn (or
+offOut) when that is not null, which then moves by the count and the description's own place does not. A stream in memory is no regular
+file: EISDIR when the other is a directory, else EINVAL.
+" ^int64 [^{:tag (* Sys)} s ^int in ^uint64 offIn ^int out ^uint64 offOut ^uint64 n ^uint32 flags]
+  (let [from (.getIO s in)
+        to (.getIO s out)
+        ^{:tag (array 2 int64)} at (zero (array 2 int64))]
+    (when (or (== from nil) (== to nil))
+      (return (- eBADF)))
+    (when (!= offIn 0)
+      (aset at 0 (conv int64 (.Load64 (.-M s) offIn))))
+    (when (!= offOut 0)
+      (aset at 1 (conv int64 (.Load64 (.-M s) offOut))))
+    (when (!= flags 0)
+      (return (- eINVAL)))
+    (let [f (.placedFile s from)
+          g (.placedFile s to)]
+      (when (or (== f nil) (== g nil))
+        (when (or (.-dir from) (.-dir to))
+          (return (- eISDIR)))
+        (return (- eINVAL)))
+      (let [(values k err) (hostCopyRange f g (addr at) (!= offIn 0) (!= offOut 0) n)]
+        (when (!= err nil)
+          (return (eno err)))
+        ;; the places are stored after the copy: one that cannot be is EFAULT, the bytes copied and the other place stored (Linux's)
+        (when (> k 0)
+          (when (!= offOut 0)
+            (defer (.Store64 (.-M s) offOut (conv uint64 (+ (aget at 1) k)))))
+          (when (!= offIn 0)
+            (.Store64 (.-M s) offIn (conv uint64 (+ (aget at 0) k)))))
+        (return k)))))
+
+(go/method closeRange "closeRange is close_range(2) (crt-files-1224): each of the program's descriptors from first to last closed, a close's own error not told, or
+with CLOSE_RANGE_CLOEXEC marked close-on-exec. CLOSE_RANGE_UNSHARE changes nothing where one thread has the table; beside other threads it asks
+for a table of the thread's own, which crt has not: ENOSYS, by name. Under HostFds the host's other descriptors are not the program's, and stay.
+" ^int64 [^{:tag (* Sys)} s ^uint32 first ^uint32 last ^uint32 flags]
+  (when (or (!= (bit-and-not flags 6) 0) (> first last))
+    (return (- eINVAL)))
+  (when (and (!= (bit-and flags 2) 0) (not (.-inChild s)) (!= (.-Sched s) nil) (> (.-live (.-Sched s)) 1))
+    (return (- eNOSYS)))
+  (let [^{:tag (slice int)} fds nil]
+    (range [fd e (.-fds s)]
+      (when (and (!= e nil) (>= fd 0) (>= (conv uint64 fd) (conv uint64 first)) (<= (conv uint64 fd) (conv uint64 last)))
+        (set! fds (append fds fd))))
+    (sort/Ints fds) ; in their order: what a close shows (a pipe's end, a lock) comes as Linux's
+    (range [_ fd fds]
+      (if (!= (bit-and flags 4) 0)
+        (set! (.-cloexec (aget (.-fds s) fd)) true)
+        (.release s fd))))
+  0)
+
 (go/method iovecs "iovecs is import_iovec's look at the cnt struct iovecs at iov before any byte moves: 0, or -errno, and whether any asks for a byte. A length below 0
 EINVAL, a range no program has EFAULT (one iovec's length cut to MAX_RW_COUNT first: import_ubuf).\n" [^{:tag (* Sys)} s ^uint64 iov ^uint64 cnt] :results [^bool some ^int64 e]
   (let [^uint64 all 0]
@@ -2288,8 +2384,10 @@ seekdir's); at 0 the directory is read again (rewinddir: a file made or removed 
 (go/method setLk "setLk is F_SETLK, F_SETLKW when wait, on the description's host file. A wait is the host's own, which knows a deadlock between
 processes (EDEADLK), while nothing of the program can run or be told meanwhile; else (opIO: other threads, an interval timer, a child's
 SIGCHLD) the lock is tried again as flock's is, the others running, a signal ending the wait, -ERESTARTSYS (crt-silent-1224: the host's
-wait held the baton, so no thread ran and no alarm came). Named limit: that wait tells no deadlock.
-" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk ^bool wait]
+wait held the baton, so no thread ran and no alarm came). Named limit: that wait tells no deadlock. fd is the call's descriptor: one that
+another thread closed or gave another file while the call waited gets no lock, EBADF (Linux's fcntl_setlk).
+" ^int64 [^{:tag (* Sys)} s ^int fd ^{:tag (* sysFile)} of ^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk ^bool wait]
+  (set! (.-locked s) true)
   (when (or (not wait) (not (.opIO s)))
     (when [err (hostSetLk f lk wait)] (!= err nil)
       (return (eno err)))
@@ -2299,6 +2397,11 @@ wait held the baton, so no thread ran and no alarm came). Named limit: that wait
   (while true
     (let [err (hostSetLk f lk false)]
       (when (== err nil)
+        (when [e (aget (.-fds s) fd)] (and (or (== e nil) (!= (.-of e) of)) (!= (aget lk 0) 2)) ; F_UNLCK
+          (let [un (deref lk)]
+            (aset un 0 2)
+            (hostSetLk f (addr un) false))
+          (return (- eBADF)))
         (return 0))
       (when (and (!= (errnoOf err) eAGAIN) (!= (errnoOf err) 13)) ; EACCES
         (return (eno err)))
@@ -2373,7 +2476,7 @@ wait held the baton, so no thread ran and no alarm came). Named limit: that wait
               (aset lk 1 (conv int64 (conv int16 (.Load16 m (+ arg 2)))))
               (aset lk 2 (conv int64 (.Load64 m (+ arg 8))))
               (aset lk 3 (conv int64 (.Load64 m (+ arg 16))))
-              (return (.setLk s (.-of e) f (addr lk) (== cmd 7))))))
+              (return (.setLk s fd (.-of e) f (addr lk) (== cmd 7))))))
 
         (return 0)))
 
