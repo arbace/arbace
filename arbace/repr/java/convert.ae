@@ -950,7 +950,26 @@
   [m mtype n varargs-elem]
   (map first (arg-targets* m mtype n varargs-elem)))
 
-(defn- arg-node [x] (res/arg-node (or (:stub-t x) (:t x)) (:vals x)))
+(defn- literal-values
+  "The values of form `f` when it is an integer literal, or a ?: whose branches all are (an if, cond or if-instance), else nil."
+  [f]
+  (cond
+    (integer? f) [(long f)]
+    (instance? arbace.repr.java.forms.Raw f) (when-let [v (read-long (:text f))] [(long v)])
+    (seq? f) (let [h (str (first f))
+                   bs (cond (#{"if" "if-not" "if-instance"} h) (when (= 4 (count f)) (drop 2 f))
+                            (= "cond" h) (when (= :else (last (butlast f))) (take-nth 2 (drop 2 f))))
+                   vs (map literal-values bs)]
+               (when (and (seq vs) (every? some? vs)) (vec (apply concat vs))))
+    :else nil))
+
+(defn- arg-node
+  "The stub of argument `x`. A long's literal is a literal to the compiler like an int's, which it narrows where no overload
+  takes it as a long: m(1L, 1) of m(int, int) and m(long, int) is written (m 1 1), so it needs its pin (java-layout-1224)."
+  [x]
+  (let [t (or (:stub-t x) (:t x))
+        vs (when (and (m/type? t) (prim? t) (= "LONG" (tag-name t))) (literal-values (:f x)))]
+    (if vs (res/arg-node :lit-int vs) (res/arg-node t (:vals x)))))
 
 (defn call-args
   "Convert argument trees to [forms types nodes] for method `m`: the nodes are the arguments

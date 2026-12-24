@@ -46,7 +46,7 @@
          postfix-text fallback-expr static-qualifier? boxing-call? non-wrapper-ref? unbox-branches cond-text expr-form? if-instance-text
          intersection-fn-cast ex binding-mods pattern-text indent block simple-statement? value-stmt
          java-label fresh-label assigned? default-value? da-flow assigning-chain? definitely-assigned? tag-only-without-init?
-         int-literalish? untagged-jtype local-type-text lambda-use? decl-line tail-jump? uses-of fold-increment
+         literal-cond? untagged-jtype local-type-text lambda-use? decl-line tail-jump? uses-of fold-increment
          body-lines stmts rebinding? cond-leaves assigns-only-init? assign-chain-lines let-decls let-lines
          single-statement? if-else-lines has-postfix-temp? calls? hoistable-temp? if-lines if-instance-lines push-loop
          break-to break-lines continue-lines try-lines resources-text pinned-cands ctor-call-lines letclass-lines
@@ -1220,11 +1220,22 @@
 
 (defn- int-lit [x long?] (e (if (neg? x) P-UNARY P-PRIMARY) (int-literal x long?)))
 
+(defn- map-branches
+  "The ?: form `x` (if, if-not, if-instance, cond with an :else) with `f` of each branch, or nil: no such form."
+  [f x]
+  (when (seq? x)
+    (cond
+      (and (#{"if" "if-not" "if-instance"} (str (head x))) (= 4 (count x)))
+      (with-meta (list (nth x 0) (nth x 1) (f (nth x 2)) (f (nth x 3))) (meta x))
+      (and (is? x 'cond) (odd? (count x)) (< 3 (count x)) (= :else (nth x (- (count x) 2))))
+      (with-meta (apply list (first x) (mapcat (fn [[c v]] [c (f v)]) (partition 2 (rest x)))) (meta x)))))
+
 (defn- literal-cond?
   "Is `x` an integer literal, or a ?: whose branches all are?"
   [x]
   (or (integer? x)
-      (and (is? x 'if) (= 4 (count x)) (literal-cond? (nth x 2)) (literal-cond? (nth x 3)))))
+      (let [ok (volatile! true)]
+        (and (some? (map-branches (fn [b] (when-not (literal-cond? b) (vreset! ok false)) b) x)) @ok))))
 
 (defn- long-literals
   "literal-cond? form `x` with each literal a long to Java, 1L: bare it is an int, another box or another overload
@@ -1232,7 +1243,7 @@
   [x]
   (if (integer? x)
     (with-meta (list 'long x) {::long-literal true})
-    (with-meta (list 'if (nth x 1) (long-literals (nth x 2)) (long-literals (nth x 3))) (meta x))))
+    (map-branches long-literals x)))
 
 (defn- unboxed-value
   "The value of boxing call `x`, (W/valueOf v), as Java boxes it bare: a Long's literals are longs."
@@ -1604,9 +1615,9 @@
                                               ;; overload the pin records (sb.insert(0, 1L) pinned ^[int long]; written 1,
                                               ;; javac takes insert(int, int): t04669, t04675); a long parameter's widened
                                               ;; int constant is the same constant to javac
-                                              (and (integer? a) (:pinned (first cands)) (= 1 (count cands))
+                                              (and (literal-cond? a) (:pinned (first cands)) (= 1 (count cands))
                                                    (= "long" (param-at (first cands) i)))
-                                              (int-literal a true)
+                                              (long-literal-text env a P-ASSIGN)
                                               ;; a pinned call's reference argument of another type than its
                                               ;; parameter (v((Object) "s") pinned ^[Object]): the source's
                                               ;; widening cast, which chose the overload and the converter
@@ -2574,16 +2585,15 @@
 
 (defn- static-qualifier?
   "In (do a (C/m ...)) or (do a C/f), is `a` the expression Java reaches C's static member `m` through, a.m(...)? Not a
-  primitive's or an array's, nor another class's: that is two statements, a; C.m(...);, and a.m(...) would be refused or be
-  a's class's own m (java-layout-1224)."
+  primitive's or an array's, nor another class's, its superclass's neither (the converter names a's own class): that is two
+  statements, a; C.m(...);, and a.m(...) would be refused or be a's class's own m (java-layout-1224)."
   [env a m]
   (let [t (type-of env a)
         c (class-binary (:scope env) (symbol (namespace m)))]
     (cond
       (nil? t) true
       (or (prim-names t) (str/ends-with? t "[]")) false
-      (or (nil? c) (= t c) (nil? (decl-of t))) true
-      :else (boolean (some #{c} (supertypes t))))))
+      :else (or (nil? c) (= t c)))))
 
 (defn- expr-form?
   "Can form `x` be written as a Java expression?"
@@ -3093,9 +3103,12 @@
           (let [[a b] args
                 ;; a comparison's float promotion is the converter's (float-compare-operand), not a double's cast to float
                 ;; and only one side's: the other operand must be a float yet (l < (float) 16777217, java-layout-1224)
-                promoted? (fn [y] (and (is? y 'unchecked-float)
-                                       (or (integer? (second y)) (#{"int" "short" "byte" "char" "long"} (type-of env (second y))))))
-                [a b] (cond (promoted? a) [(second a) b] (promoted? b) [a (second b)] :else [a b])
+                ;; ((float) 16777217 < d of a double d is the source's cast)
+                promoted? (fn [y other]
+                            (and (is? y 'unchecked-float)
+                                 (or (integer? (second y)) (#{"int" "short" "byte" "char" "long"} (type-of env (second y))))
+                                 (contains? #{"float" "java.lang.Float"} (type-of env other))))
+                [a b] (cond (promoted? a b) [(second a) b] (promoted? b a) [a (second b)] :else [a b])
                 p (if (#{"==" "=" "identical?"} hn) P-EQ P-REL)]
             (e p (str (ref-operand-text env hn a p) " " (cmpops hn) " " (ref-operand-text env hn b (inc p)))))
           (= hn "nil?") (e P-EQ (str (ex-text env (first args) P-EQ) " == null"))
@@ -3534,16 +3547,6 @@
         (and (= t "double") (= 0.0 init))
         (and (= t "float") (= '(float 0.0) init)))))
 
-(defn- int-literalish?
-  "Is form `x` an integer literal or a conditional of them (an int to Java, a long untagged)?"
-  [x]
-  (cond
-    (integer? x) true
-    (seq? x) (case (str (head x))
-               "if" (and (int-literalish? (nth x 2)) (int-literalish? (nth x 3 nil)))
-               false)
-    :else false))
-
 (defn- object-method-jtype
   "The return type of a call of one of Object's methods that no override can change, whatever its
   receiver: equals (boolean) and hashCode (int), primitive, and toString (String, a final class); nil
@@ -3562,7 +3565,7 @@
   literal, else the initializer's type; nil when the printer cannot tell."
   [env init]
   (cond
-    (int-literalish? init) "long"
+    (literal-cond? init) "long"
     (is? init 'cast) (when-not (is? (second init) '&) (erase (:scope env) (second init)))
     ;; a switch expression of references: Object's (the converter tags a conditional's or a
     ;; switch's local with its type unless Object, long, double or boolean), where var would take
@@ -4826,7 +4829,10 @@
                           ;; temporary named after the place, x-2): the source's { return x++; },
                           ;; which an expression body (x -> x++, old-2) would not give back
                           (not (and (is? b 'let) (= :before (first (expand-temps env' b))))))
-                     (ex-text env' b P-ASSIGN)
+                     ;; the literal of a Supplier<Long>'s () -> 1L, which the form's ^Long [] says
+                     (if (and (= "java.lang.Long" (:ret-jt env')) (literal-cond? b))
+                       (long-literal-text env' b P-ASSIGN)
+                       (ex-text env' b P-ASSIGN))
                      :else (str/join "\n" (block "" (body-lines env' body (if void? :stmt :return)))))]
         (e P-ASSIGN (str (fi-cast-text env fi) ptext " -> " body-t))))))
 
