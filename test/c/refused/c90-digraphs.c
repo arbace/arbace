@@ -5,4 +5,4 @@
 #define T(x) S(x)
 #define J(a, b) T(a%:%:b)
 char s[sizeof J(x, y) == 7 ? 1 : -1]; /* "x%:%:y", no paste */
-%:define X 1 /* { dg-error "" } */
+%:define X 1 /* { dg-error "expected identifier or '\\(' before '%' token|unexpected '%'" } */
