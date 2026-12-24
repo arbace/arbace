@@ -27484,7 +27484,8 @@ drew.
 fault of those kinds would have passed them too. `bin/core-kernel passes-shapes` draws the shapes those passes act on.
 
 - **The generator.** `bin/lib/core/passes-gen SEED N OUT.c` writes a C program from a seed, defined by construction:
-  - it draws from a 64-bit LCG in the generating shell, not `$RANDOM`, which bash reseeds in each subshell;
+  - it draws from a 64-bit LCG in the generating shell, not `$RANDOM`, which bash reseeds in each subshell; its first state is the
+    seed mixed since gen-seeds-1224, and the kept lines are of the drawing before (§56.1);
   - main calls N functions with `k = argc` (1, but known only at run time);
   - each function is one of seven shapes:
     - `phi`: constants through an if-else's two assignments, then narrowed;
@@ -28026,7 +28027,8 @@ in error, and it must fail: async-error.mlir's CHECK lines reject it, and so do 
 ### 35.14 Three routes on random modules (mlir-diff-1223)
 
 `arbace.kernel.mlirdiff` writes random modules of MLIR's standard dialects. Each is typed by construction and seeded: a seed
-gives one module's text, byte for byte. `bin/core-kernel mlir-flat diff FAMILY SEED N [B]` runs them over three routes:
+gives one module's text, byte for byte (since gen-seeds-1224 a second drawing; the lists' seeds are of the first, §56.1).
+`bin/core-kernel mlir-flat diff FAMILY SEED N [B]` runs them over three routes:
 1. mliri runs each module, and its output becomes the module's CHECK lines;
 2. the evaluator runs the module, held to those lines;
 3. the native image runs it, held to the evaluator's output and status.
@@ -35323,7 +35325,7 @@ CR8's boundary (§20, §36) was held by hand-written programs (cross, duo, trio,
 `bin/core-kernel bound-diff` (bin/lib/core/bound-diff) adds random programs: the generator `arbace.kernel.bounddiff` draws them and
 is their reference, as wasm-diff's generator is for WebAssembly's modules. Scheme, OCaml, JavaScript and Python hand values to
 each other; C is the flat world beside them, as in quartet. Haskell's sides come as `.hs` files, dumped by the oracle tier's GHC
-(bin/lib/core/bound-hs-stg) before they can join (§53.7).
+(bin/lib/core/bound-hs-stg) before they can join (§53.7). The seeds below are of the first drawing (§56.1).
 
 ### 53.1 A program
 
@@ -36120,7 +36122,8 @@ memory of mixed types. LLVM 23.1.5's lli at its pin (`bin/repr-llvm llvm which`)
 Decisions, built as recommended, not ruled by the user: **LD-1** the reference is lli 23.1.5 on arm64; the rows that hold only on
 amd64 (x86_fp80 under x87's own rules) go to the queue a round at a time; **LD-2** the generator predicts and lli confirms, a
 disagreement the generator's; **LD-3** the kept outcomes are the default round's seeds, so a change of the generator, which changes
-the programs behind them, is recorded again with it (`--record`); **LD-4** the run is no step of any tier.
+the programs behind them, is recorded again with it (`--record`; the seeds' second drawing left it as it is, §56.1); **LD-4** the run is
+no step of any tier.
 
 ### 56.1 The seeds of the random generators, and what their judges count (gen-seeds-1224)
 
@@ -36145,8 +36148,10 @@ read, and its draws printed. Five were at fault and are cured:
   another seed's; at no place is a fourth of the draws the neighbour's plus one number; no draw of two, four or eight has a short
   period. Its control is the first drawing, which must be found at fault, by the kinds named. It runs in `bound-diff --kept`,
   `mlir-flat diff-check`, `passes-shapes --self-check` and at the start of each `llvm-diff`.
-- **Values nothing read.** A local of Java's programs in three was computed and never read (243 of 815 over the seeds 1 to 20), and in C's
-  two or three a program (1,106 over 420): a road that got it wrong passed. Now C's are given to the checksum where they are declared,
+- **Values nothing read.** A local of Java's programs in three was computed and never read (243 of 815, 20 programs), and in C's
+  two or three a program (1,106 in 400): a road that got it wrong passed. Proof on Java: one unread local's value made one more in
+  each of 99 programs; 18 of them ran the line, and none printed a difference. With the sum 16 of 18 do (the two left are
+  doubles). Now C's are given to the checksum where they are declared,
   and Java's are taken into a sum each test prints (`seen N`), with the lines and the trace that the caps cut.
 - **The floor on what is dropped.** A program its own reference refuses, or on which the references disagree, is judged on no road. More
   than one in ten dropped fails the run (`bin/lib/core/drop-floor.bash`: c-diff, cpp-diff, java-diff, llvm-diff; rust-diff's judge

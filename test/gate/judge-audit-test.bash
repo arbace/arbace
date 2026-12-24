@@ -236,13 +236,16 @@ must fail "c2r-refs --mutants: none raised" "no mutant raised" muts
 
 # ---- c-diff: a file the generator failed on or gcc's builds never agree on; mlir-flat diff: a file mliri's prepare dropped;
 # c2r-objects: a host nm that names nothing
-cdiff() { # FILE-WITH-AN-ANSWER...: of the two asked for, a and b
-  local cw=$t/cd none= lost=0 i; rm -rf "$cw"; mkdir -p "$cw/want" "$cw/log" "$cw/c"; printf 'a\nb\n' > "$cw/ids"; : > "$cw/differs.tsv"; : > "$cw/dropped.tsv"; echo a > "$cw/list.tsv"
+cdiff() { # FILE-WITH-AN-ANSWER...: of the two asked for, a and b; CD_LOST programs dropped as the generator's
+  local root=$here cw=$t/cd none= lost=0 i; rm -rf "$cw"; mkdir -p "$cw/want" "$cw/log" "$cw/c"; printf 'a\nb\n' > "$cw/ids"; : > "$cw/differs.tsv"; seq "${CD_LOST:-0}" > "$cw/dropped.tsv"; echo a > "$cw/list.tsv"; progs() { echo 9; }
   for i in "$@"; do echo 1 > "$cw/want/$i.out"; done; say() { echo "$*"; }
   eval "$(sed -n '/^sed .*dropped\.tsv"$/,/^\[ -s "\$cw\/list.tsv" \]/p' "$L/c-diff")"; eval "$(tail -1 "$L/c-diff")"
 }
+env_cdiff() { local CD_LOST=$1; shift; cdiff "$@"; }
 must pass "c-diff: gcc's answer of each file" "" cdiff a b
 must fail "c-diff: a file with no answer of gcc's" "FAIL reference b" cdiff a
+must pass "c-diff: one program in ten dropped as the generator's" "" env_cdiff 1 a b
+must fail "c-diff: two in eleven dropped as the generator's" "FAIL c-diff" env_cdiff 2 a b
 mdiff() { # FILES-GENERATED FILES-RUN: mlir-flat diff's text after its stubs
   local d=$t/md work=$t root=$t fam=x seed=1 n=1 st=0 t0=0 f rc; rm -rf "$d"; mkdir -p "$d/gen" "$d/mliri"; for f in $1; do : > "$d/gen/$f.mlir"; done; for f in $2; do echo "$f"; done | tee "$d/mliri/runs.tsv" > "$d/list"
   eval "$(awk '/^    done < "\$d\/mliri\/runs.tsv"$/ { on = 1; next } on { if (/MLIR_FLAT_WORK=/) print "    echo \"   ok  \" > \"$d/flat.log\""; else print } on && /^    exit \$st/ { exit }' "$L/mlir-flat" | sed 's/ ;;$//')"
