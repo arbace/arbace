@@ -154,16 +154,18 @@
 
 (defn read-tu
   "The C file `path` (relative to `base`) read and checked for ci: {:read the reader's rd, :unit the checked unit (check-read's,
-  with :no-builtin), :status}, or {:status :read-error|:read-refused|:check-error :message}."
+  with run/unit-options': :no-builtin, :common), :status}, or {:status :read-error|:read-refused|:check-error :message}. The
+  options read as ci's read-unit reads them, each family's last spelling (file-config's :args), and refused where its run refuses
+  them (run/run-refusal: -fexec-charset=), so c2r and cgo take them as ci (c-options-1224)."
   [h opts ^String base ^String path]
   (let [fc (host/file-config opts "gnu23")
-        rd (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true]
-             (rc/read-c (host/config h fc base) fc path false))]
+        rd (or (run/run-refusal fc)
+               (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true]
+                 (rc/read-c (host/config h fc base) fc path false)))]
     (cond
       (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
       (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
-      :else (let [u (run/check-read h fc rd)
-                  u (assoc u :no-builtin (boolean (some #(or (= % "-fno-builtin") (= % "-ffreestanding")) opts)))
+      :else (let [u (merge (run/check-read h fc rd) (run/unit-options fc))
                   u (update u :errors (fn [es] (vec (remove #(re-find #"implicit declaration of function" %) es))))]
               (if (seq (:errors u))
                 {:status :check-error :message (str/join "; " (take 3 (:errors u)))}
@@ -519,14 +521,14 @@
   read after a right operand of an effect (arbace.c.build/reads-after?, `g + f ()`; for every operator a right operand that
   begins with an evaluation of its own, `g - (f (), 0)`, build/hoisted-form?), or a right variable read before a left operand
   of an effect (build/reads-before?, `gd () + z`, `gd () - z`). Its right operand raised first, the step marked :c.late, which cgo and c2r follow."
-  [h xs]
+  [f h xs]
   (boolean
     (and (>= (count xs) 2)
          (let [a (first xs) b (second xs) ta (:t (raw-of a)) tb (:t (raw-of b))
                ot #(chk/usual (promoted a) (promoted b))]
            (and ta tb
-                (or (and (name-form? a) (not (name-form? b)) (effects-form? b)
-                         (build/reads-after? h ta tb ot (build/hoisted-form? *raw* b)))
+                (or (and (build/variable-form? *raw* a) (not (name-form? b)) (effects-form? b)
+                         (build/reads-after? h ta tb ot (build/hoisted-form? *raw* b) (build/order-facts *raw* f)))
                     (and (name-form? b) (not (name-form? a)) (effects-form? a)
                          (build/reads-before? h ta tb ot))))))))
 
@@ -535,7 +537,7 @@
   gcc reads x0 last (reads-late?)."
   [f]
   (let [h (first f) xs (rest f) t (or (own-type f) chk/t-int)
-        late? (reads-late? h xs)
+        late? (reads-late? f h xs)
         vals (if (and late? *gcc-order*)
                (let [b (value-of (second xs)) a (value-of (first xs))]
                  (into [a b] (map value-of (drop 2 xs))))
@@ -1040,7 +1042,11 @@
                                         :c.ns (enc (:ns rd)) :c.file (enc (:file-form rd))}
                                  cds (assoc :c.cdtors (enc (vec cds)))
                                  ;; -ftrapv (ftrapv-1224), there alone when the unit asks for it
-                                 (:trapv unit) (assoc :c.trapv true)))
+                                 (:trapv unit) (assoc :c.trapv true)
+                                 ;; c-options-1224: -fcommon and -fgnu89-inline or -fno-gnu89-inline (run/unit-options, check-read), there
+                                 ;; alone when the unit has them, so a unit without them raises as before
+                                 (:common unit) (assoc :c.common true)
+                                 (some? (:gnu89-inline unit)) (assoc :c.gnu89-inline (:gnu89-inline unit))))
                      (:forms rd) (:forms read)))))
         ;; the records, each a type.layout (SPEC.md §11.2): their contents may name more records, so until none is new
         (loop [i 0]
@@ -1238,7 +1244,9 @@
                           :read {:forms (read-body main)
                                  :units (into {} (for [h heads] [(undatum (:c.unit (attrs-of h))) {:forms (read-body h)}]))}
                           :results *rs* :std (:c.std a) :unsigned-char (:c.unsigned-char a) :no-builtin (:c.no-builtin a)}
-                   (:c.trapv a) (assoc :trapv true)))))))))
+                   (:c.trapv a) (assoc :trapv true)
+                   (:c.common a) (assoc :common true)
+                   (contains? a :c.gnu89-inline) (assoc :gnu89-inline (:c.gnu89-inline a))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judges (SPEC.md §11.5)

@@ -66,8 +66,10 @@ cppi_instr='^(-finstrument-functions.*|-fprofile-arcs|-ftest-coverage|--coverage
 # refuses and the lists dropped in silence (24 programs of g++.dg's and one of libstdc++'s were compiled and judged without them):
 # kept in ARGS, refused by name (bin/lib/cppi/route.bash). Left out still, their programs being the same without them: the PIC and
 # -pthread macros, -fcf-protection, -fstack-protector, -fno-builtin-malloc and -free, -fopenmp-simd, -fno-weak, -fcheck-new's
-# opposite, --param, the libraries (-l), -Werror, and -fno-implicit-constexpr and -fvtable-verify=none, the defaults
-cppi_mean='^(-funsigned-char|-fno-signed-char|-fshort-wchar|-fshort-enums|-fpack-struct(=.*)?|-mms-bitfields|-mlong-double-(64|128)|-m32|-mx32|-m16|-mfpmath=.*387.*|-mfpmath=both|-mno-sse2?|-msoft-float|-mpc(32|64)|-ffast-math|-Ofast|-ffinite-math-only|-fno-signed-zeros|-fno-trapping-math|-fassociative-math|-freciprocal-math|-funsafe-math-optimizations|-fno-math-errno|-fcx-limited-range|-fcx-fortran-rules|-fsingle-precision-constant|-frounding-math|-fsignaling-nans|-fpermitted-flt-eval-methods=.*|-ftrapv|-fmerge-all-constants|-ftrivial-auto-var-init=(zero|pattern)|-fexec-charset=.*|-fwide-exec-charset=.*|-finput-charset=.*|-fopenmp|-fopenacc|-fgnu-tm|-fcontracts|-fcontract-.*|-fcheck-new|-fnon-call-exceptions|-fnothrow-opt|-fno-enforce-eh-specs|-fimplicit-constexpr|-fms-extensions|-include|-imacros)$'
+# opposite, --param, the libraries (-l), -Werror, and -fno-implicit-constexpr and -fvtable-verify=none, the defaults.
+# c-options-1224 (main's ruling 3, built as main ruled, not ruled by the user): -ffreestanding (g++ 15.2's __STDC_HOSTED__ 0, kept
+# 0 by a later -fhosted) and -fno-builtin (a program's own printf or abs), dropped in silence before, kept and refused by name too
+cppi_mean='^(-funsigned-char|-fno-signed-char|-fshort-wchar|-fshort-enums|-fpack-struct(=.*)?|-mms-bitfields|-mlong-double-(64|128)|-m32|-mx32|-m16|-mfpmath=.*387.*|-mfpmath=both|-mno-sse2?|-msoft-float|-mpc(32|64)|-ffast-math|-Ofast|-ffinite-math-only|-fno-signed-zeros|-fno-trapping-math|-fassociative-math|-freciprocal-math|-funsafe-math-optimizations|-fno-math-errno|-fcx-limited-range|-fcx-fortran-rules|-fsingle-precision-constant|-frounding-math|-fsignaling-nans|-fpermitted-flt-eval-methods=.*|-ftrapv|-fmerge-all-constants|-ftrivial-auto-var-init=(zero|pattern)|-fexec-charset=.*|-fwide-exec-charset=.*|-finput-charset=.*|-fopenmp|-fopenacc|-fgnu-tm|-fcontracts|-fcontract-.*|-fcheck-new|-fnon-call-exceptions|-fnothrow-opt|-fno-enforce-eh-specs|-fimplicit-constexpr|-fms-extensions|-ffreestanding|-fno-builtin|-include|-imacros)$'
 # the reader's CP2: whether the program PATH's own text, its comments and literals left out (bin/lib/cppi/code.awk), matches ERE
 cppi_code_names() { # cppi_code_names PATH ERE
   [ "$(awk -f "$root/bin/lib/cppi/code.awk" "$1" | grep -c -E "$2")" != 0 ]
@@ -82,7 +84,7 @@ cppi_last_o() { # cppi_last_o OPTION...: the last -O's index (-Ofast counts when
   local o i=0 k=-1; for o; do case $o in -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) k=$i ;; esac; i=$((i + 1)); done; echo $k
 }
 cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
-  local p=${1:-} y o out="" lasto="" i=0 at=-1 n rfe=-1 seo=-1 v arg=0 fep tv=-1 wv=-1
+  local p=${1:-} y o out="" lasto="" i=0 at=-1 n rfe=-1 seo=-1 v arg=0 fep tv=-1 wv=-1 fb=-1
   y=$(cppi_std_year "${2:-}")
   case ${2:-gnu} in gnu*) fep=fast ;; *) fep=standard ;; esac # (c-family/c-opts.cc: flag_excess_precision's default)
   local -a toks
@@ -96,6 +98,9 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
       # last one wins), the code generator checking the program's signed arithmetic (arbace.cpp.codegen/trapv!); -fwrapv is ours
       -ftrapv) tv=$i ;;
       -fwrapv|-fno-strict-overflow) wv=$i ;;
+      # c-options-1224 (a1385's reading): -fno-builtin dropped when a later -fbuiltin undoes it (gcc's one flag_no_builtin, the
+      # last given wins; g++ has no -fhosted)
+      -fbuiltin) fb=$i ;;
     esac
     i=$((i + 1))
   done
@@ -112,6 +117,7 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
   for o in ${toks[@]+"${toks[@]}"}; do
     if [ $arg = 1 ]; then arg=0; out+="$o " # (-include's or -imacros' file)
     elif [ "$o" = -ftrapv ]; then [ $i = $tv ] && [ $tv -gt $wv ] && out+="$o "
+    elif [ "$o" = -fno-builtin ] && [ $i -lt $fb ]; then :
     elif [[ $o =~ $cppi_mean ]]; then
       if [ "$o" != -Ofast ] || [ $i -ge "$(cppi_last_o "${toks[@]}")" ]; then out+="$o "; fi
       case $o in -include|-imacros) arg=1 ;; esac
