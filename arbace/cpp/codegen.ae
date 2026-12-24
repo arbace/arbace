@@ -778,17 +778,26 @@
   ;; for it, none run while unwinding)
   (vec (remove :stackrestore (concat (:cleanups @*f*) (when *extend* @*extend*) (when *temps* @*temps*)))))
 
+(defn- live-cleanups
+  "The cleanup entries `cs` (innermost first) without those an exception never runs: the ones between the call and the
+  std::terminate of a function that does not let it out, no try and no specification between ([except.terminate]/2 leaves it
+  open; g++ and clang 23 run none: clang's one terminate pad, a bare catch of everything). A try between keeps the ones
+  inside it, as clang's does: they are run before its handlers are asked (eh-search-1224)."
+  [cs]
+  (let [out (drop-while #(not (or (:try %) (:filter %) (:terminate %))) cs)]
+    (if (:terminate (first out)) out cs)))
+
 (defn- pad-plan
   "[clauses cleanup? filter?] of a landing pad for the cleanup stack `state` (clauses: type_info symbols, nil for catch-all;
   filter?: a `throw()` function's empty filter ends the list, clang's EmitLandingPad's hasFilter)."
   [state]
-  (loop [cs (rseq state) clauses [] cleanup false]
+  (loop [cs (live-cleanups (rseq state)) clauses [] cleanup false]
     (if-let [c (first cs)]
       (cond
         (:try c) (let [hs (:handlers c)
                        all (some #(nil? (:ti %)) hs)
                        cl (into clauses (map :ti (if all (concat (take-while :ti hs) [nil]) hs)))]
-                   (if all [cl cleanup] (recur (rest cs) cl cleanup)))
+                   (if all [cl cleanup] (recur (live-cleanups (rest cs)) cl cleanup)))
         (:terminate c) [(conj clauses nil) cleanup]
         (:filter c) [clauses cleanup true]
         :else (recur (rest cs) clauses true))
@@ -912,7 +921,7 @@
 (defn- eh-walk!
   "The landing pad's code from the cleanup entries `cs` (innermost first)."
   [cs es ss]
-  (if-let [c (first cs)]
+  (if-let [[c :as cs] (seq (live-cleanups cs))]
     (cond
       (:try c)
       ((fn hs! [[h & more]]
@@ -953,7 +962,8 @@
   "The label of the landing pad for the cleanup stack `state` (written out of line once per state), or nil when no
   handler or cleanup is active."
   [state]
-  (let [[clauses cleanup flt] (pad-plan state)]
+  (let [state (vec (reverse (live-cleanups (rseq state))))
+        [clauses cleanup flt] (pad-plan state)]
     (when (or (seq clauses) cleanup flt)
       (or (get-in @*f* [:pads state])
           (let [l (new-label "lpad")

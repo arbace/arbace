@@ -4833,8 +4833,8 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 
 - `native-callback-throw` (doc/llvm/LOWER.md §8), the class of an exception thrown through a frame of the C library: a comparator of qsort's that throws (caught, after all its comparisons), `call_once`'s
   function, a program's own `pthread_key_create` destructor. g++'s programs end in `std::terminate`.
-- `uncaught-cleanups` (the same): since eh-search-1224 a C++ exception nothing catches ends the program at the throw (§34.9, P127); a `noexcept` function's own objects are still destroyed first, as in
-  clang's program (g++'s destroys none of them). Rust's panics have no search.
+- `uncaught-cleanups` (the same): since eh-search-1224 a C++ exception nothing catches ends the program at the throw (§34.9, P127); a `noexcept` function's objects inside a `try` that does not take it are
+  destroyed first, as in clang's program (g++'s destroys none of the function's own). Rust's panics have no search.
   A Rust panic out of an `extern "C"` function: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop. What
   rustc 1.99.1's own program does depends on its caller's table: a `nounwind` call that no entry of the call-site table covers ends the search
   (`failed to initiate panic, error 3`), and nothing is dropped. Status 134 always:

@@ -151,9 +151,11 @@ personality (Rust's), or of none that links no C++ runtime, is as it was. Held b
 cases at clang's -O0 and -O2: rethrows, nested tries, a throw from a handler and from a destructor, inlined callees, coroutines, a
 thread, `atexit`, `longjmp`) and `llvm-rt-search-spec.cpp` (exception specifications), each against g++'s own lines.
 
-What differs from g++'s program still: a `noexcept` function's own automatic objects are destroyed before `std::terminate`, as in clang's
-program, whose IR runs the cleanup and then the `catch` (g++'s has no cleanup there; the class `uncaught-cleanups` when one
-prints); a program links C++'s runtime or Rust's, so no exception crosses from one's frames to the other's; native code that calls lowered code (musl's `qsort`, `pthread_once`, an
+What differs from g++'s program still: in a `noexcept` function, the objects made inside a `try` none of whose handlers takes the
+exception are destroyed before `std::terminate`, as in clang's program (`try { D d; t (); } catch (char) { }`); g++'s destroys none of the
+function's own. The function's other objects neither compiler's program destroys, nor ours (our own generator's did until eh-search-1224:
+arbace.cpp.codegen's `live-cleanups`, test/cpp/codegen/noexcept-dead.cpp). The class is `uncaught-cleanups` when such a destructor
+prints. A program links C++'s runtime or Rust's, so no exception crosses from one's frames to the other's; native code that calls lowered code (musl's `qsort`, `pthread_once`, an
 `atexit` handler) does not test the flag, so an exception thrown through a native frame returns into it as if nothing were
 thrown (the class `native-callback-throw`; the C library is native until C5's musl as C forms). Two native frames are
 not such frames. Musl's thread start (CP120 (b)): the lowering renames the lowered code's `pthread_create` to the layer's
@@ -177,7 +179,7 @@ Every file of `bin/cppi lower-check` that does not pass is in a class of `test/c
 
 | class | what |
 |---|---|
-| `uncaught-cleanups` | a `noexcept` function's own cleanups that print run before `std::terminate`, as in clang's program (§8) |
+| `uncaught-cleanups` | a `noexcept` function's own cleanups that print, inside a `try` whose handlers do not take the exception, run before `std::terminate`, as in clang's program (§8) |
 | `native-callback-throw` | an exception thrown through a native frame of the C library (§8) |
 | a refusal's class (`inline-asm`, `vector`, `intrinsic`, `coroutine`, `datalayout`, `metadata`, `callbr`, `windows-eh`, ...) | the lowering refuses the construct |
 
