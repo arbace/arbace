@@ -444,7 +444,11 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
   (the collection's second text replaced the first, which alone held it), so an edit of its body alone kept the unit; and an entry's
   class constant was restored as the store's own marker when two classes had the name, which the check, comparing entries, did not see.
 - **Known costs in precision** (kept sound): a unit whose code holds a line of elsewhere (a macro's fn from its own file; a
-  top-level vector, map or set, whose own line is another form's; a form given a line of 0 or less, whose lines stay absolute) is emitted again when the two move apart.
+  top-level vector, map or set, whose own line is another form's; a form given a line of 0 or less, whose lines stay absolute) is emitted again when the two move apart. `for` is such a form:
+  its `longCast` has no line. One line inserted at the head of four of Arbace's sources emits 100 of their 1,495 units again, all of them with a `for`.
+- **A fn's captured values** are its class's fields in the order they are bound (`arbace.c2j.emit/closed-over`: the index in the method, then the name),
+  not in that of the analyzer's map. A binding hashes by its name, and a gensym's name holds an id: an edit above a fn moved its fields (`held-twelve`;
+  42 of the 847 units of three sources, by an edit that moves no line).
 - **Numbers** (arbace.walk's and c2j's own closure by `--host-compile-check`, stage 0, one run each, one after another, 2026-12-22;
   34 sources, 2,797 units, 3,882 classes; the three trees equal, 144 files): the units 29.3 s without a store, 28.7 s cold (the keys 2.6 s,
   the entries written 2.3 s, within them), **6.0 s warm** (the keys 2.9 s, the entries read 1.4 s); c2j's whole run (`the emission` of the log) 53.4, 50.1

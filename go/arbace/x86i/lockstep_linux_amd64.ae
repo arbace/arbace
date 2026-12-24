@@ -197,6 +197,9 @@
         (case [(and (== sn 62) (== (aget a 0) (conv uint64 (.-Pid (.-t l)))))] ; kill of the native's pid (getpid's answer copied): the process itself
           (let [(values r _) (.Syscall (.-k l) 62 0 (aget a 1) 0 0 0 0)]
             (return r true)))
+        (case [(and (== sn 200) (== (aget a 0) (conv uint64 (.-Pid (.-t l)))))] ; tkill of the native's thread (gettid's answer copied): crt's (emu-top-1224)
+          (let [(values r _) (.Syscall (.-k l) 200 (conv uint64 (.Tid (.-Sys (.-k l)))) (aget a 1) 0 0 0 0)]
+            (return r true)))
         (case [(and (== sn 9) (>= (conv int64 nret) 0) (not (.-stepping l)))] ; mmap at the native's address
           (let [(values r _) (.Syscall (.-k l) 9 nret (aget a 1) (aget a 2) (bit-or (aget a 3) 0x10) (aget a 4) (aget a 5))]
             (return r true)))
@@ -349,6 +352,8 @@
                     (set! (.-SysHook c) (.sysHook l n nret))
                     (let [r (.Step c)]
                       (set! (.-SysHook c) nil)
+                      (when (and (== r stopSignal) (== (.-Reason c) "signal"))
+                        (return (.killed l)))
                       (when (!= r stepOK)
                         (return (.fail l "system call %d: x86i stopped (%d) where the native went on" n r)))
 
@@ -565,6 +570,8 @@
                   (continue))
                 (case [(== ns emu/StopSignal)]
                   (return (.stepFail l rip "the native raised signal %d (si_code %d, address %#x); x86i went on" (.-Sig t) (.-SigCode t) (.-SigAddr t))))
+                (case [(and (== xs stopSignal) isSys (== (.-Reason c) "signal"))]
+                  (return (.killed l)))
                 (case [(== xs stopSignal)]
                   (return (.stepFail l rip "x86i raised signal %d (%s); the native went on" (.-Signal c) (.-Reason c))))
                 (case [(== ns emu/StopExit)]
@@ -965,6 +972,20 @@
 
 
 
+
+
+(go/method killed "killed is the end by a signal that a system call let through, its action the default (a kill's own, or one it unblocked): x86i ended in the
+call; the native stops with that signal before its next instruction, and ends by it (emu-top-1224).\n" [^{:tag (* lockstep)} l] :results [(* LockstepResult) error]
+  (let [t (.-t l)
+        c (.-c l)
+        (values ns err) (.Resume t 0)]
+    (when (!= err nil)
+      (return nil err))
+    (when (or (!= ns emu/StopSignal) (!= (.-Sig t) (.-Signal c)))
+      (return (.fail l "x86i ended by signal %d at %#x; the native stopped (%d) with signal %d" (.-Signal c) (.-RIP c) ns (.-Sig t))))
+    (when [(values _ err) (.Resume t (.-Sig t))] (!= err nil)
+      (return nil err))
+    (.finish l)))
 
 
 ^{:go/end 1048} (go/method deliver "deliver delivers the signal raised (or the one pending) to its handler in both: the native first (single-stepped into\nthe handler: its frame tells the host's fpstate size, which x86i's frame then takes), then x86i; the registers, the frame\n(the restorer, the ucontext, the mcontext, the mask, the siginfo) compared byte for byte, the fpstate's MXCSR and XMM\ncompared and the rest of it (the host's XSAVE components x86i does not model) copied from the native.\n" [^{:tag (* lockstep)} l ^uint64 rip] :results [(* LockstepResult) error]

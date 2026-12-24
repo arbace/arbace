@@ -571,9 +571,45 @@
 
     (field ^:public ^:final ^Expr val)
 
+    ;; the class of the code this set! is in, and a deftype's method's name (else nil): checkFinal's text
+    (field ^:final ^String owner)
+    (field ^:final ^String inMethod)
+
+    ;; checkFinal's answer, kept: 0 not asked yet, 1 the target's field is final, 2 it is not
+    (field ^int finality)
+
     (constructor ^:public [this ^AssignableExpr target ^Expr val]
+      (let [m (.deref METHOD)]
+        (set! (.-owner this) (when (some? m) (.-name (.-objx (cast ObjMethod m)))))
+        (set! (.-inMethod this) (when (instance? NewInstanceMethod m) (.-name (cast NewInstanceMethod m)))))
       (set! (.-target this) target)
       (set! (.-val this) val))
+
+    ;; the store of v into field f of class c as the JVM links it (HotSpot's LinkResolver::resolve_field): of a final field
+    ;; an IllegalAccessError, whichever method stores into it, once v is converted to the field's type. (A top-level def's
+    ;; init is evaluated by evalAssign instead, by reflection, as the JVM's compiler evaluates it: IllegalAccessException)
+    (method ^:public checkFinal ^void [this ^Field f ^Class c v ^boolean unchecked]
+      (when (== finality 0) (set! finality (if (AssignExpr/isFinal f c) 1 2)))
+      (when (== finality 1)
+        (Compiler$Evaluator/typedArgs (new Class/1 [(.getType f)]) (new Object/1 [v]) unchecked)
+        (throw (IllegalAccessError.
+                 (java-str "Update to " (if (Modifier/isStatic (.getModifiers f)) "static" "non-static") " final field "
+                           (.getName c) "." (.getName f) " attempted from a different "
+                           (if (and (some? inMethod) (.equals (.getName c) owner))
+                               (java-str "method (" inMethod ") than the initializer method <init> ")
+                               (java-str "class (" owner ") than the field's declaring class")))))))
+
+    ;; is field f, of class c, final? A deftype's or a record's field is when reflection finds it in the class (its mutable
+    ;; ones are not public); f may be its stub's, whose fields all are public
+    (method ^:static isFinal ^boolean [^Field f ^Class c]
+      (if (or (Modifier/isStatic (.getModifiers f))
+              (not (or (.isAssignableFrom IType c) (.isAssignableFrom IRecord c))))
+          (Modifier/isFinal (.getModifiers f))
+          (let [fs (.getFields c)]
+            (loop [^int i 0]
+              (if (< i (alength fs))
+                  (if (.equals (.getName (aget fs i)) (.getName f)) true (recur (unchecked-inc-int i)))
+                  false)))))
 
     (method ^:public eval [this] (.evalAssign target val))
 
@@ -616,18 +652,25 @@
           (let [ife (cast InstanceFieldExpr target)
                 t (.evalIn (.-target ife) f)
                 tc (.-targetClass ife)]
-            (if (and (some? tc) (some? (.-field ife))
-                     (not (identical? (Compiler$Evaluator/destub tc) tc)))
-                ;; a field of the type being defined, in its methods ((set! (.x this) v)):
-                ;; the object's field, mutable fields being private to reflection
-                (let [v (.evalIn val f)]
-                  (Compiler$Evaluator/checkCast (Compiler$Evaluator/destub tc) t)
-                  (when (nil? t) (throw (NullPointerException.)))
-                  (Compiler$Dyn/setField t (Compiler$Evaluator/fieldIndex tc (.-fieldName ife)) v)
-                  v)
+            (if (and (some? tc) (some? (.-field ife)))
+                (let [c (Compiler$Evaluator/destub tc)]
+                  (Compiler$Evaluator/checkCast c t)
+                  (let [v (.evalIn val f)]
+                    (.checkFinal this (.-field ife) c v (Compiler$Evaluator/unchecked f))
+                    (if (identical? c tc)
+                        (Reflector/setInstanceField t (.-fieldName ife) v)
+                        ;; a field of the type being defined, in its methods ((set! (.x this) v)):
+                        ;; the object's field, mutable fields being private to reflection
+                        (do
+                          (when (nil? t) (throw (NullPointerException.)))
+                          (Compiler$Dyn/setField t (Compiler$Evaluator/fieldIndex tc (.-fieldName ife)) v)
+                          v))))
                 (Reflector/setInstanceField t (.-fieldName ife) (.evalIn val f))))
         (instance? StaticFieldExpr target)
-          (.assignIn (cast StaticFieldExpr target) f (.evalIn val f))
+          (let [sfe (cast StaticFieldExpr target)
+                v (.evalIn val f)]
+            (.checkFinal this (.-field sfe) (.getDeclaringClass (.-field sfe)) v (Compiler$Evaluator/unchecked f))
+            (.assignIn sfe f v))
         :else (.evalAssign target val))))
 
   (defclass ^:public ^:static VarExpr
@@ -1490,6 +1533,22 @@
                (.canEmitPrimitive (cast MaybePrimitiveExpr e)))
       (let [c (.getJavaClass e)] (when (Util/isPrimitive c) (return c))))
     nil)
+
+  ;; a fn's or a method's body returned as the primitive class ret (ObjMethod.emitBody): a body of another primitive class is
+  ;; refused but for an int as a long, a float as a double, and a long as an int, a double as a float, which are cast
+  ;; (a body that is a recur alone can be emitted as a primitive and has none: refused, by the class Recur)
+  (method ^:static checkReturn ^void [^Class ret ^Expr body]
+    (let [c (when (and (some? ret) (.isPrimitive ret) (not (identical? ret Void/TYPE))) (arbace.lang.Compiler/maybePrimitiveType body))]
+      (when-not (or (if (nil? c)
+                      (not (and (and (some? ret) (and (.isPrimitive ret) (not (identical? ret Void/TYPE))))
+                                (and (instance? MaybePrimitiveExpr body) (.canEmitPrimitive (cast MaybePrimitiveExpr body)))))
+                      (identical? c ret))
+                    (and (identical? ret Long/TYPE) (identical? c Integer/TYPE))
+                    (and (identical? ret Double/TYPE) (identical? c Float/TYPE))
+                    (and (identical? ret Integer/TYPE) (identical? c Long/TYPE))
+                    (and (identical? ret Float/TYPE) (identical? c Double/TYPE)))
+        (throw (IllegalArgumentException.
+                 (java-str "Mismatched primitive return, expected: " ret ", had: " (.getJavaClass body)))))))
 
   (defclass ^:public ^:static FISupport
     ;; the functional interfaces made at run time (gen-interface with ^FunctionalInterface), and
@@ -4026,6 +4085,7 @@
                             (recur (unchecked-inc-int i)))
                         nil)))
                 (set! (.-body method) (.parse (Compiler$BodyExpr$Parser.) C/RETURN body))
+                (arbace.lang.Compiler/checkReturn (.-retClass method) (.-body method))
                 method)))
           (finally (Var/popThreadBindings)))))
 
@@ -6092,6 +6152,7 @@
                       (set! (.-parms method) parms)
                       (set! (.-argLocals method) argLocals)
                       (set! (.-body method) (.parse (Compiler$BodyExpr$Parser.) C/RETURN body))
+                      (arbace.lang.Compiler/checkReturn (.-retClass method) (.-body method))
                       method))))
               (finally (Var/popThreadBindings)))))))
 
@@ -7235,6 +7296,9 @@
       ;; whether superCall has an implementation of method key of c, asked before a call of it: an exception of the
       ;; implementation's own (AbstractList.removeRange's UnsupportedOperationException) is the call's, never its absence
       (method ^:public superHas ^boolean [this ^Class c ^String key] false)
+      ;; the class that declares method key where class c of the world leaves it abstract and protected (RecursiveAction's
+      ;; compute), or null: resolution finds such a method, which superHas does not answer for and reflection does not list
+      (method ^:public superAbstract ^Class [this ^Class c ^String key] nil)
       ;; a protected instance field of o's nearest superclass of the world (or of its
       ;; superclasses), read, or written with v when set (JC4b)
       (method ^:public superField [this o ^String name ^boolean set v]
@@ -10237,6 +10301,8 @@
 
       (method ^:public superHas ^boolean [this ^Class c ^String key] (CFGo/superHas c key))
 
+      (method ^:public superAbstract ^Class [this ^Class c ^String key] (CFGo/superAbstract c key))
+
       (method ^:public superField [this o ^String name ^boolean set v]
         (when (nil? o) (throw (NullPointerException.)))
         (let [k (.klassOf this o)
@@ -10298,6 +10364,7 @@
     (method ^:public ^:static ^:native superCtor ^void [o ^Class c ^String desc ^Object/1 args])
     (method ^:public ^:static ^:native superCall [o ^Class c ^String key ^Object/1 args])
     (method ^:public ^:static ^:native superHas ^boolean [^Class c ^String key])
+    (method ^:public ^:static ^:native superAbstract ^Class [^Class c ^String key])
     (method ^:public ^:static ^:native superField [o ^Class c ^String name ^boolean set v])
     ;; a member class's enclosing class and simple name
     (method ^:public ^:static ^:native setOuter ^void [^Class c ^Class outer ^String simple])
@@ -11379,6 +11446,12 @@
         (instance? Integer v) (Integer/valueOf (.intValue (cast Integer v)))
         (instance? Character v) (Character/valueOf (.charValue (cast Character v)))
         (or (instance? IRecord v) (instance? IType v)) v
+        ;; (its metadata rebuilt as any constant's: a sorted map there is no longer sorted)
+        (instance? Symbol v)
+          (let [m (.meta (cast Symbol v))]
+            (if (> (RT/count m) 0)
+                (.withMeta (cast Symbol v) (cast IPersistentMap (Evaluator/constant (arbace.lang.Compiler/elideMeta m))))
+                v))
         (not (or (instance? IPersistentMap v) (instance? IPersistentVector v)
                  (instance? PersistentHashSet v) (instance? ISeq v) (instance? IPersistentList v)))
           v
@@ -13316,8 +13389,8 @@
                 (>= j 0) (CodeAssign. 2 lb v nil -1 nil)
                 :else (CodeAssign. 3 lb v nil (.-idx lb) nil)))
           (instance? InstanceFieldExpr target)
-            (CodeAssign. 4 target v (.compile this (.-target (cast InstanceFieldExpr target))) -1 nil)
-          (instance? StaticFieldExpr target) (CodeAssign. 5 target v nil -1 nil)
+            (CodeAssign. 4 target v (.compile this (.-target (cast InstanceFieldExpr target))) -1 ae)
+          (instance? StaticFieldExpr target) (CodeAssign. 5 target v nil -1 ae)
           ;; another assignable expression: its evalAssign of the value expression
           :else (CodeAssign. 6 target v nil -1 (.-val ae))))))
 
@@ -13925,7 +13998,7 @@
   (defclass ^:public ^:static CodeAssign
     :extends Code
     ;; set!: kind 0 a var, 1 a deftype's field (j), 2 a closed-over local of a fn (an error), 3 a
-    ;; slot or prims local (j), 4 an instance field, 5 a static field, 6 evalAssign
+    ;; slot or prims local (j), 4 an instance field, 5 a static field (ve the AssignExpr of both), 6 evalAssign (ve the value)
     (field ^:public ^:final ^int kind)
     (field ^:public ^:final target)
     (field ^:public ^:final ^Code v)
@@ -13952,14 +14025,18 @@
                 tc (.-targetClass ife)]
             ;; the store on the field's own line, after the value (InstanceFieldExpr.emitAssign's
             ;; mark: RPS53)
-            (if (and (some? tc) (some? (.-field ife))
-                     (not (identical? (Evaluator/destub tc) tc)))
-                (let [x (.run v f)]
-                  (Evaluator/at f (.-line ife) nil)
-                  (Evaluator/checkCast (Evaluator/destub tc) o)
-                  (when (nil? o) (throw (NullPointerException.)))
-                  (Dyn/setField o (Evaluator/fieldIndex tc (.-fieldName ife)) x)
-                  x)
+            (if (and (some? tc) (some? (.-field ife)))
+                (let [c (Evaluator/destub tc)]
+                  (Evaluator/checkCast c o)
+                  (let [x (.run v f)]
+                    (Evaluator/at f (.-line ife) nil)
+                    (.checkFinal (cast AssignExpr ve) (.-field ife) c x (Evaluator/unchecked f))
+                    (if (identical? c tc)
+                        (Reflector/setInstanceField o (.-fieldName ife) x)
+                        (do
+                          (when (nil? o) (throw (NullPointerException.)))
+                          (Dyn/setField o (Evaluator/fieldIndex tc (.-fieldName ife)) x)
+                          x))))
                 (let [x (.run v f)]
                   (Evaluator/at f (.-line ife) nil)
                   (Reflector/setInstanceField o (.-fieldName ife) x))))
@@ -13967,6 +14044,7 @@
           (let [sfe (cast StaticFieldExpr target)
                 x (.run v f)]
             (Evaluator/at f (.-line sfe) nil)
+            (.checkFinal (cast AssignExpr ve) (.-field sfe) (.getDeclaringClass (.-field sfe)) x (Evaluator/unchecked f))
             (Reflector/setStaticField (.-c sfe) (.-fieldName sfe) x))
         :else (.evalAssign (cast AssignableExpr target) ve))))
 

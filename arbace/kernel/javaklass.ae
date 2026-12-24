@@ -287,6 +287,41 @@
   ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key]
   (loop [c k] (when c (or (.get (.-methods c) key) (recur (.-sup c))))))
 
+;; an abstract method selected (jvm-core-link-1224): HotSpot's text (linkResolver.cpp's throw_abstract_method_error) in place of
+;; Compiler$CF$Meth's OWNER.KEY
+(defn abstract?
+  "Whether m has no body (the control klass:abstract-text: not asked, the short text as before)."
+  [^Compiler$CF$Meth m]
+  (and (has? (.-flags m) ABSTRACT) (not (ctl? "abstract-text"))))
+
+(defn abstract-text
+  "AbstractMethodError's message for a call on o that selects the abstract m: the receiver's class, the method resolved (of crop
+  class k, its own, a superclass's, else a superinterface's; k nil: the world's rm), and m where it is a class's other than the
+  one resolved."
+  ^String [o ^Compiler$CF$Klass k ^java.lang.reflect.Method rm ^Compiler$CF$Meth m]
+  (let [key (.key m)
+        dotted (fn [^String n] (.replace n "/" "."))
+        ext (fn ext [^String d]
+              (if (str/starts-with? d "[") (str (ext (subs d 1)) "[]")
+                  (or ({"I" "int" "J" "long" "F" "float" "D" "double" "Z" "boolean" "C" "char" "B" "byte" "S" "short" "V" "void"} d)
+                      (dotted (subs d 1 (dec (count d)))))))
+        [ps r] (desc-types (.-desc m))
+        text (fn [flags owner] (str "'" (when (has? flags ABSTRACT) "abstract ") (ext r) " " owner (.-name m) "(" (str/join ", " (map ext ps)) ")'"))
+        rk (when k (or (resolved k key)
+                       (loop [todo (vec (mapcat #(seq (.-ifaces ^Compiler$CF$Klass %)) (take-while some? (iterate #(.-sup ^Compiler$CF$Klass %) k))))]
+                         (when-let [[^Compiler$CF$Klass i & more] (seq todo)]
+                           (or (.get (.-methods i) key) (recur (into (vec more) (.-ifaces i))))))))
+        ^Compiler$CF$Meth rk rk
+        [flags kind holder] (cond rk [(.-flags rk) (cond (.-iface (.-k rk)) "interface " (has? (.-flags (.-k rk)) ABSTRACT) "abstract class " :else "class ")
+                                      (dotted (.-iname (.-k rk)))]
+                                  rm (let [c (.getDeclaringClass rm) f (.getModifiers c)]
+                                       [(.getModifiers rm) (cond (.isInterface c) "interface " (has? f ABSTRACT) "abstract class " :else "class ") (.getName c)])
+                                  :else [(.-flags m) (if (.-iface (.-k m)) "interface " "abstract class ") (dotted (.-iname (.-k m)))])]
+    (str "Receiver class " (.getName (class o)) " does not define or inherit an implementation of the resolved method " (text flags "")
+         " of " kind holder "."
+         (when-not (or (identical? rk m) (.-iface (.-k m)))
+           (str " Selected method is " (text (.-flags m) (str (dotted (.-iname (.-k m))) ".")) ".")))))
+
 ;; JVMS 5.4.6 (A10's review, a MEDIUM): a class whose maximally-specific superinterface methods of a key hold more than one
 ;; default, none of its own or a superclass's, has no method to select: IncompatibleClassChangeError at the call (classes
 ;; compiled apart; javac refuses such a class). {Klass {KEY MESSAGE}}, the keys of all in conflict-keys.

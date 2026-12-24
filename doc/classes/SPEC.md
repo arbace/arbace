@@ -624,6 +624,18 @@ attribute, written like an element value (§4.4).
 permitted subclasses are those declared in the same top-level Java form or source file.
 `^:non-sealed` is accepted and has no trace in the class file.
 
+A class whose direct superclass or superinterface is sealed and does not permit it is refused when it is defined, as the
+JVM refuses to derive it at load (JVMS 5.3.5): `java.lang.IncompatibleClassChangeError` with java 26's words,
+"Failed listed permitted subclass check: class C is not a permitted subclass of S" (the superclass first, then the
+interfaces from the last), on the interpreter and on the core
+(`arbace.classes.interp/check-sealed!`, js-java-words-1224); j2g refuses it as an error of its run
+(`arbace.j2g.checks/sealed-violations`). javac refuses such a source, so the forms come only from a read that assumes
+compiling code (`read --no-javac`, JFS127 (a)) or from classes read apart. The permitted classes are the permits
+clause's, else those inferred in the sealed class's own compilation; j2g looks at a permits clause alone (its world does
+not record a compilation unit), and neither looks at a sealed class of jrt's, nor at the JVM's other
+check, a class that is not public in another package than the sealed one that names it. Class files are asked by the loader
+(`arbace.lang.Bytecode/permittedBy`), b2j by the same, and the core (doc/core/SPEC.md §49.12) alone: `check-sealed!` is not on their roads.
+
 ### 4.14 Modules and packages
 
 ```clojure
@@ -963,6 +975,10 @@ where Arbace converts exactly as javac does, and are explicit elsewhere.
   the constant, as in javac (it does not initialize the field's class). For classes loaded
   from class files the compiler reads their `ConstantValue` attributes, which reflection cannot
   see.
+  The constant is the one of the forms defined when the reading class is analyzed: Arbace compiles from sources, so a
+  class whose constant changes is read again and every class that reads it sees the new value. The JVM keeps the value a
+  class file was compiled with (JLS 13.4.9) until that class is compiled again (js-java-words-1224: ConstLib recompiled
+  alone, java 26 prints the old values, the interpreter the new; Arbace is not binary compatible with Java, CLAUDE.md).
 - **Arrays.** `(.clone a)` on an array type is the public array `clone()` returning the array
   type, as in Java (JLS 10.7): the compiler calls `clone()` on the array class and follows it
   with a `checkcast` to the array type, as javac does. `getClass()` has its usual erased type

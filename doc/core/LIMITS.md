@@ -199,6 +199,9 @@ known.edn is test/core/clojure/cdiff/known.edn, 15 rows of 9 ids; the ninth, `li
 | OCaml | effects on the evaluator run on oi's machine unless `CORE_OCAML_FIBERS` is set; a continuation never resumed | other: its fiber is never freed | §23.13 | bin/core-kernel ocaml-o24-sample | batch 12-22 |
 | OCaml, compiled | a unit not given as a file; a capture in a shape the target has no rule for | refused by name | §32.12 | test/core/kernel/managed-refused.edn | built |
 | Haskell | 128 of base's 241 modules have no recorded interface (`Text.Read`, `Data.Bool`, ...) | refused: "no interface for Text.Read" | none | none | asked |
+| Haskell | a tuple (or another pattern) whose components are mutually recursive functions, bound in a `let`: `let (m, k) = (\n -> .. k .., \n -> .. m ..) in m 5` | stops: "jump to pat_6 with 0 arguments, 1 expected" | none | none | built |
+| Haskell | `(p, q) = (\x -> x + 1, show)` under NoMonomorphismRestriction (GHC-39999); `(z +, z)`, a section without its parentheses (GHC-95880); `h x = c ([x], 3 :: Int)` without a signature, with instances `C [a]` and the overlapping `C [Int]` (GHC-43085) | **unchecked**: taken where GHC refuses them | none | none | built |
+| Haskell | a class method used where only a type variable's kind says the class's variable: `fromSing :: Sing (a :: k) -> Demote k` at `Sing 'True` | refused: "unsolved" | none | none | built |
 | Haskell | a weak or blocked thread's cycle | other: its memory stays | §36.26 | none | batch 12-22 |
 | Scheme, compiled | a side of the boundary that names `eval` | refused by name | §36.22 | bin/core-kernel bound-sample | batch 12-22 |
 | Scheme | the order of an application's operands | other than Chez: left to right, one order on every road | §32.60 | bin/core-kernel managed-diff | built (MD-1) |
@@ -252,6 +255,8 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |
 | LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
+| composed | the constrained intrinsics, `llvm.experimental.constrained.*` under `strictfp` (a rounding mode or an exception behaviour stated); none in the 5,218 pinned IR modules | refused `intrinsic` ("lower: llvm.experimental.constrained.fadd.f64"); lli runs them (a round.downward fadd gives its answer, exit 0) | §56 | none | built |
+| composed | `musttail`, which LangRef guarantees a tail call (30 files of the pinned IR modules) | other: lowered to a plain C call, so a deep recursion ends in a named fault, "cirun: fault: stack overflow", where lli runs 10^7 calls in constant stack (exit 0) | §56 | none | asked (to tell) |
 | direct | `callbr`, x86_fp80 vectors and subnormals, some vector constants and integers over 64 bits | refused by class; take the composed road | §13.9, §59 | none | built |
 | LLVM, both | the checks of LLVM's Verifier that ours does not make: debug info, the summary index, metadata and attributes no road reads | **unchecked**: taken, as no road lowers them; the reachable ones cured (llvm-verify-main-1224) | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
 | LLVM, both | `!llvm.loop`'s `llvm.loop.estimated_trip_count` of the wrong form (Verifier.cpp:1000-1004) | **unchecked**: taken, no road reads the loop's metadata | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |

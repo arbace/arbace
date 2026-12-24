@@ -473,7 +473,7 @@
 (def ^:private c2j-tests
   (delay (do (require 'arbace.c2j.emit)
              {:dup-str @(ns-resolve 'arbace.c2j.emit 'dup-str) :meta-line @(ns-resolve 'arbace.c2j.emit 'meta-line)
-              :var-prims @(ns-resolve 'arbace.c2j.emit 'var-prims)
+              :var-prims @(ns-resolve 'arbace.c2j.emit 'var-prims) :final-set-error @(ns-resolve 'arbace.c2j.emit 'final-set-error)
               :runtime @(ns-resolve 'arbace.c2j.emit 'runtime-class?)
               :registered @(ns-resolve 'arbace.c2j.emit 'registered?) :lacks @(ns-resolve 'arbace.c2j.emit 'jrt-lacks?)})))
 
@@ -810,10 +810,24 @@
 (defn- lower-assign
   "set! (c2j's emit-assign): of a var, its Var.set; of a host field not final, the target cast to the field's class before
   the value's code runs, the value as the field's type, then obj.set {:member :desc} (:static true for a class's), the
-  value the set!'s; a final one by Reflector's setters, as c2j sets it (CR9-30)."
+  value the set!'s; of a final one, the JVM's IllegalAccessError in the store's place, as c2j throws it (final-set-error)."
   [env n]
   (let [tn (node (:target n)) val (:val n)
-        final? (fn [^java.lang.reflect.Field f] (java.lang.reflect.Modifier/isFinal (.getModifiers f)))]
+        [owner mname] (:owner env)
+        refused (fn [f] ((:final-set-error @c2j-tests) f (or owner (str *ns* "$eval")) mname))
+        ;; the value as the field's type, cast to it when it is a class's
+        value (fn [^java.lang.reflect.Field f]
+                (let [[vo vv] (typed-arg env val (.getType f))]
+                  (if (and (not (terminated? vv)) (cast-param? (.getType f)))
+                    (let [[co cv] (op1 'obj.cast [vv] {:class (.getName (.getType f))})] [(into (vec vo) co) cv])
+                    [(vec vo) vv])))
+        ;; ops, then the field's value, then the error thrown
+        refuse! (fn [ops f msg]
+                  (let [[vo vv] (value f)]
+                    (if (terminated? vv) [(into (vec ops) vo) none nil]
+                      (let [[mo m] (const msg)
+                            [eo e] (op1 'obj.new [m] {:class "java.lang.IllegalAccessError" :member "java.lang.IllegalAccessError/<init>" :desc "(Ljava/lang/String;)V"})]
+                        [(-> (vec ops) (into vo) (into mo) (into eo) (conj (mk-op [] 'dc.abort [e] :attrs {:tag "jvm"}))) none nil]))))]
     (case (:op tn)
       ;; a deftype's mutable field, in its methods
       "local" (let [{:keys [v field desc prim mutable]} (local-of env (:b tn))]
@@ -830,16 +844,17 @@
                               [(into oc o) r nil]))))
       "instance-field"
       (let [^java.lang.reflect.Field f (:field tn)]
-        (if (and f (public? (.getDeclaringClass f)) (not (final? f)))
+        (if (and f (public? (.getDeclaringClass f)))
           (let [[to tv] (box (lower env (:target tn)))]
             (if (terminated? tv) [to none nil]
-              (let [[co ct] (op1 'obj.cast [tv] {:class (.getName (.getDeclaringClass f))})
-                    [vo vv vp] (typed-arg env val (.getType f))]
-                (if (terminated? vv) [(-> to (into co) (into vo)) none nil]
-                  (let [[cv cvv] (if (cast-param? (.getType f)) (op1 'obj.cast [vv] {:class (.getName (.getType f))}) [[] vv])
-                        so (mk-op [] 'obj.set [ct cvv] :attrs {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f))})
-                        [bo bv] (box [[] cvv (when (.isPrimitive (.getType f)) (.getType f))])]
-                    [(-> to (into co) (into vo) (into cv) (conj so) (into bo)) bv nil])))))
+              (let [[co ct] (op1 'obj.cast [tv] {:class (.getName (.getDeclaringClass f))})]
+                (if-let [msg (refused f)]
+                  (refuse! (into (vec to) co) f msg)
+                  (let [[vo cvv] (value f)]
+                    (if (terminated? cvv) [(-> to (into co) (into vo)) none nil]
+                      (let [so (mk-op [] 'obj.set [ct cvv] :attrs {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f))})
+                            [bo bv] (box [[] cvv (when (.isPrimitive (.getType f)) (.getType f))])]
+                        [(-> to (into co) (into vo) (conj so) (into bo)) bv nil])))))))
           (let [[to tv] (box (lower env (:target tn)))
                 [os s] (const (str (:fieldName tn)))]
             (if (terminated? tv) [to none nil]
@@ -850,11 +865,8 @@
       "static-field"
       (let [^java.lang.reflect.Field f (:field tn)]
         (when-not f (refuse "lower: set! of a static field by reflection"))
-        (if (final? f)
-          (let [[oc c] (const (.getDeclaringClass f)) [os s] (const (.getName f))]
-            (then (box (lower env val))
-                  (fn [v] (let [[o r] (static-call "arbace.lang.Reflector/setStaticField" "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Object;)Ljava/lang/Object;" [c s v])]
-                            [(-> oc (into os) (into o)) r nil]))))
+        (if-let [msg (refused f)]
+          (refuse! [] f msg)
           (let [[vo vv] (typed-arg env val (.getType f))]
             (if (terminated? vv) [vo none nil]
               (let [so (mk-op [] 'obj.set [vv] :attrs {:member (member (.getDeclaringClass f) (.getName f)) :desc (desc-of (.getType f)) :static true})
@@ -1118,7 +1130,7 @@
       (terminated? v) l
       (not (#{Long/TYPE Double/TYPE} ret)) (box l)
       (= p ret) (box l)
-      (and (= ret Long/TYPE) (= p Integer/TYPE)) (box (conv l p ret))
+      (or (and (= ret Long/TYPE) (= p Integer/TYPE)) (and (= ret Double/TYPE) (= p Float/TYPE))) (box (conv l p ret))
       ;; a reference returned as ^long or ^double: its Number's longValue (doubleValue), as c2j's ret-body unboxes it (ASM's
       ;; unbox: a cast to Number, nil passing, then the call), not RT's checked casts (CR9-63)
       (nil? p) (box (then l (fn [v] (let [[co cv] (op1 'obj.cast [v] {:class "java.lang.Number"})
@@ -1222,7 +1234,7 @@
 
 (defn- lower-fn [env n]
   (let [[co env] (once-cells env n)
-        ms (mapv #(lower-method env n %) (:methods n))
+        ms (mapv #(lower-method (assoc env :owner [(str (:name n)) nil]) n %) (:methods n))
         self (some #(nth % 2) ms)
         ;; :self true: every clause's first block argument is the closure
         ms (if self
@@ -1264,15 +1276,15 @@
       :else (box l))))
 
 (defn- obj-method
-  "A reify's or a deftype's method (its node) as [[NAME DESCRIPTOR LINE] REGION]: the region's arguments the receiver and the
+  "A reify's or a deftype's method (its node, of class cname) as [[NAME DESCRIPTOR LINE] REGION]: the region's arguments the receiver and the
   parameters, of the descriptor's types; env-of, the environment of its body given the receiver's value."
-  [env-of mn]
+  [cname env-of mn]
   (let [m (node mn) ps (vec (:argLocals m)) cs (mapv #(:c (node (:init (node %)))) ps) ^Class ret (:retClass m)
         this-v (fresh) args (mapv #(named (fresh) %) ps)
         self (first (for [lb (keys (:locals m)) :let [b (node lb)] :when (and (= 0 (:idx b)) (not (:isArg b)))] lb))
         attempt (fn [looped]
                   (let [rec (atom false) largs (when looped (mapv #(named (fresh) %) ps))
-                        env (cond-> (assoc (env-of this-v) :loop ps :method-recur rec) self (bind self {:v this-v :prim nil}))
+                        env (cond-> (assoc (env-of this-v) :loop ps :method-recur rec :owner [cname (str (:name m))]) self (bind self {:v this-v :prim nil}))
                         ;; the control shadow (*control*): a recur's turn reads the entry arguments, not the turn's
                         env (reduce (fn [e [lb a]] (bind e lb {:v a :prim (:bindingPrim (node lb))})) env
                                     (map vector ps (if (= "shadow" *control*) args (or largs args))))
@@ -1290,7 +1302,7 @@
   "A reify: obj.object, an object of a class made for it, a region a method; its captures what the regions use from around it, as a
   closure's."
   [env n]
-  (let [[co env] (once-cells env n) ms (mapv #(obj-method (constantly env) %) (:methods n)) r (fresh)]
+  (let [[co env] (once-cells env n) ms (mapv #(obj-method (str (:name n)) (constantly env) %) (:methods n)) r (fresh)]
     (live! r (:self n))
     [(conj (vec co) (mk-op [r] 'obj.object [] :regions (mapv second ms)
                            :attrs (cond-> {:class (str (:name n)) :interfaces (interface-names n) :methods (mapv first ms) :line (or (:line n) 0)}
@@ -1307,7 +1319,7 @@
                                       (bind e lb {:v this-v :field (str cname "/" (:name (node lb))) :desc (desc-of c) :prim (when (.isPrimitive c) c)
                                                   :mutable (let [m (meta (:sym (node lb)))] (boolean (or (:volatile-mutable m) (:unsynchronized-mutable m))))})))
                          {:locals {} :unchecked (boolean *unchecked-math*)} fields))
-        ms (mapv #(obj-method env-of %) (:methods n))
+        ms (mapv #(obj-method cname env-of %) (:methods n))
         load-ns (when (get (:opts n) :load-ns)
                   (let [tag (second (:src n))
                         nm (if (and (symbol? tag) (namespace tag)) (namespace tag)

@@ -648,14 +648,18 @@
   [f]
   (has? (:flags f) ACC_VOLATILE))
 
+(declare ^:private world-hides? ^:private select-default)
+
 (defn method-of
-  "The Meth of interpreted class k declaring or inheriting method key (non-virtual lookup:
-  its own, then its superclasses', then its interfaces' defaults and statics)."
+  "The Meth of interpreted class k declaring or inheriting method key (non-virtual lookup, JVMS 5.4.3.3): its own, its
+  superclasses'; then, unless its nearest superclass of the world has a method of its own (world-hides?: nil, the caller asks the
+  world), the one its superinterfaces select (select-default, the vtable's own: the most specific default, an abstract one, or a
+  method that throws a conflict's error); nil when none has it. A superinterface's static or private method is not inherited."
   ^arbace.lang.Compiler$CF$Meth [^arbace.lang.Compiler$CF$Klass k key]
   (when k
-    (or (.declared k key)
-        (method-of (.-sup k) key)
-        (some #(method-of % key) (seq (.-ifaces k))))))
+    (or (loop [^arbace.lang.Compiler$CF$Klass c k] (when c (or (.declared c key) (recur (.-sup c)))))
+        (when-not (and (not (.-iface k)) (world-hides? (.worldSuper k) key))
+          (select-default k key true)))))
 
 (defn- private-method
   "The Meth of interpreted class k's private instance method key, or nil: a private method is
@@ -1135,6 +1139,61 @@
         rm (when (and c (not (identical? c Object)) (pos? i)) (find-method c (subs key 0 i) (subs key i)))]
     (boolean (and rm (java.lang.reflect.Modifier/isPublic (.getModifiers rm)) (not (.isInterface (.getDeclaringClass rm)))))))
 
+(declare finish! receiver-ctx slot! nodes konst)
+
+(defn- throwing
+  "A method of k like m (its key, parameters and return) that throws an error of class c with message msg, for calls alone (flag bit 30,
+  no JVM's: no entry of reflection's table, dispatch-only)."
+  [^arbace.lang.Compiler$CF$Klass k ^arbace.lang.Compiler$CF$Meth m ^Class c msg]
+  (let [mt (arbace.lang.Compiler$CF$Meth. k (.-name m) (.-desc m) (int 0x40000001))]
+    (set! (.-ret mt) (.-ret m))
+    (set! (.-ptypes mt) (.-ptypes m))
+    (set! (.-builder mt)
+          (fn [mt] (let [[ps r] (t/parse-method-desc (.-desc m)) ctx (receiver-ctx (.-iname k) r) slots (vec (for [p ps] (slot! ctx p)))]
+                     (set! (.-pslots mt) (int-array slots))
+                     (finish! ctx mt (arbace.lang.Compiler$CF$Throw. (arbace.lang.Compiler$CF$NewR. (.getConstructor c (into-array Class [String]))
+                                                                            (nodes [(konst "Ljava/lang/String;" msg)]) (char-array [\L])))))))
+    mt))
+
+(defn- iface-methods
+  "The methods of key that x and its supertypes' interfaces declare, neither static nor private, in HotSpot's order: the interface, its
+  superclass's, its interfaces'. Interfaces of the world are not weighed."
+  [^arbace.lang.Compiler$CF$Klass x ^String key acc]
+  (let [m (when (.-iface x) (.declared x key))
+        acc (if (and m (not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))) (not (some #(identical? m %) acc))) (conj acc m) acc)
+        acc (if-let [sk (.-sup x)] (iface-methods sk key acc) acc)]
+    (reduce (fn [acc i] (iface-methods i key acc)) acc (.-ifaces x))))
+
+(defn- a-default?
+  "Does an interface of the program's above class or interface k declare a default? HotSpot then processes the defaults of k, and each
+  method they leave abstract throws \"Method K.KEY is abstract\" (defaultMethods.cpp's create_defaults_and_exceptions)."
+  [^arbace.lang.Compiler$CF$Klass k]
+  (or (and (.-iface k) (some (fn [^arbace.lang.Compiler$CF$Meth m] (not (has? (.-flags m) (bit-or ACC_ABSTRACT ACC_STATIC ACC_PRIVATE)))) (vals (.-methods k))))
+      (some a-default? (.-ifaces k))
+      (when-let [sk (.-sup k)] (a-default? sk))))
+
+(defn- select-default
+  "Class or interface k's method of key among its superinterfaces' (JVMS 5.4.6 step 2, b): of the maximally specific ones, abstract ones
+  among them, the one that is not abstract; none, an abstract one, or in a concrete class (super-call? in an abstract one too, whose
+  vtable keeps the declaration) a method that throws the AbstractMethodError; of several a method that throws
+  IncompatibleClassChangeError, HotSpot's text (classfile/defaultMethods.cpp). arbace.lang.Bytecode's defaultMethod for a class file's class,
+  arbace.j2g.model's impl-of for a compiled one, jrt's SelectDefault for one made at run time over the world's interfaces."
+  [^arbace.lang.Compiler$CF$Klass k key & [super-call?]]
+  (let [ms (iface-methods k key [])
+        top (remove (fn [^arbace.lang.Compiler$CF$Meth m]
+                      (some (fn [^arbace.lang.Compiler$CF$Meth o] (and (not (identical? (.-k o) (.-k m))) (.isSubclassOf (.-k o) (.-k m)))) ms))
+                    ms)
+        concrete (remove (fn [^arbace.lang.Compiler$CF$Meth m] (has? (.-flags m) ACC_ABSTRACT)) top)]
+    (cond (next concrete)
+          (throwing k (first top) IncompatibleClassChangeError
+                    (str "Conflicting default methods:" (apply str (map (fn [^arbace.lang.Compiler$CF$Meth m] (str " " (.-iname (.-k m)) "." (.-name m))) ms))))
+          (seq concrete) (first concrete)
+          ;; a concrete class's: the JVM's own method of the class (an interface or an abstract class keeps the declaration)
+          (and (seq top) (not (.-iface k)) (or super-call? (not (has? (.-flags k) ACC_ABSTRACT))) (a-default? k))
+          (let [^arbace.lang.Compiler$CF$Meth m (first top)]
+            (throwing k m AbstractMethodError (str "Method " (.-iname k) "." (.key m) " is abstract")))
+          :else (first top))))
+
 (defn- vtable!
   "The virtual methods of k: its superclass's, its interfaces' defaults (when nothing else
   gives them), then its own non-static, non-private methods. An interface's abstract method
@@ -1144,13 +1203,19 @@
   a default method that such a superclass's method hides (world-hides?)."
   [^arbace.lang.Compiler$CF$Klass k]
   (let [vt (.-vtable k)
-        wc (when-not (.-iface k) (or (.worldSuper k) Object))]
+        wc (when-not (.-iface k) (or (.worldSuper k) Object))
+        ;; the keys several interfaces give a method of, one of them a default or an earlier conflict: weighed together (select-default)
+        again (java.util.LinkedHashSet.)
+        weigh? (fn [^arbace.lang.Compiler$CF$Meth m] (or (not (has? (.-flags m) ACC_ABSTRACT)) (has? (.-flags m) 0x40000000)))]
     (when-let [sk (.-sup k)] (.putAll vt (.-vtable sk)))
     (doseq [^arbace.lang.Compiler$CF$Klass i (.-ifaces k)
             [key ^arbace.lang.Compiler$CF$Meth m] (.-vtable i)]
       (let [^arbace.lang.Compiler$CF$Meth old (.get vt key)]
+        (when (and old (not (identical? old m)) (or (.-iface (.-k old)) (has? (.-flags old) 0x40000000)) (or (weigh? old) (weigh? m)))
+          (.add again key))
         (when (and (or (nil? old)
-                       (has? (.-flags old) ACC_ABSTRACT)
+                       ;; (an interface's: a class's own abstract method hides the interfaces', JVMS 5.4.6 step 2, a)
+                       (and (.-iface (.-k old)) (has? (.-flags old) ACC_ABSTRACT))
                        ;; an interface's default inherited through the superclass that a more
                        ;; specific interface of this class overrides (JLS 8.4.8, 9.4.1.3: B extends A
                        ;; implements I2, A implements I1, I2 extends I1: I2.m; JC4b)
@@ -1159,9 +1224,17 @@
                             (.isSubclassOf (.-k m) (.-k old))))
                    (not (and (nil? old) (if (has? (.-flags m) ACC_ABSTRACT) (world-implements? wc key) (world-hides? wc key)))))
           (.put vt key m))))
+    (doseq [key again] (.put vt key (select-default k key)))
     (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (.-methods k)]
       (when-not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))
-        (.put vt key m)))))
+        (.put vt key m)))
+    ;; what a concrete class leaves to an interface's declaration without a body, perhaps over a default of the interface's own, or a
+    ;; superclass's error has: the error names each class
+    (when-not (or (.-iface k) (has? (.-flags k) ACC_ABSTRACT))
+      (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (vec vt)
+              :when (or (and (.-iface (.-k m)) (has? (.-flags m) ACC_ABSTRACT))
+                        (and (has? (.-flags m) 0x40000000) (not (identical? (.-k m) k))))]
+        (.put vt key (select-default k key))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; method bodies
@@ -1438,6 +1511,15 @@
                                                     (arbace.lang.Compiler$CF$Local. \L (int (:self ctx))))
                                                   body)
                             body)))
+
+        ;; a call that selects a method without a body (an interface's or a class's, which a concrete class does not implement)
+        (has? (:flags m) ACC_ABSTRACT)
+        (let [ctx (receiver-ctx n (:ret m))
+              slots (vec (for [p (first (t/parse-method-desc (:desc m)))] (slot! ctx p)))]
+          (set! (.-pslots mt) (int-array slots))
+          (finish! ctx mt (arbace.lang.Compiler$CF$Throw. (arbace.lang.Compiler$CF$NewR. (.getConstructor AbstractMethodError (into-array Class [String]))
+                                                                 (nodes [(konst "Ljava/lang/String;" (str (str/replace n "/" ".") "." (:name m) (:desc m)))])
+                                                                 (char-array [\L])))))
 
         :else
         (fail (str "Method " (:name m) (:desc m) " of " n " has no body"))))))
@@ -1874,7 +1956,7 @@
                (not (some #(and (= "serialVersionUID" (:name %)) (has? (:flags %) ACC_STATIC)) (:fields d))))
       (.setSerialUID (host) k (long (suid/default-suid n))))))
 
-(defn permitted
+(defn- permits-of
   "JBS54 (a) (doc/go/JAVA-BASE-SURVEY.md): the permitted subclasses of class n of the compilation (internal names; order
   its classes in definition order) when it is sealed, as javac's PermittedSubclasses attribute names them, else nil: a
   class its forms declare sealed, its permits clause's classes (the forms' :permits), or with none its direct subtypes
@@ -1886,6 +1968,38 @@
         bodies (when (= :enum (:kind d)) (seq (filter #(and (:enum-body (a/decl %)) (direct? %)) order)))]
     (when (or (:sealed (:meta d)) bodies)
       (vec (or (seq (:permits d)) bodies (filter direct? order))))))
+
+(defn permitted
+  "permits-of, as define! publishes it; the core's install! has it answer nil on a host without JBS54's permits (stage 0)."
+  [n order]
+  (permits-of n order))
+
+(def ^:dynamic *check-sealed*
+  "False where the forms' maker has asked the class files already (b2j, whose :permits leave out what is not there)."
+  true)
+
+(defn check-sealed!
+  "js-java-words-1224: refuses a class of the compilation (order) whose direct superclass or superinterface is sealed and
+  does not permit it, as the JVM refuses to derive such a class at load (JVMS 5.3.5: IncompatibleClassChangeError, java 26's
+  words, instanceKlass.cpp's has_as_permitted_subclass; the superclass first, then the interfaces from the last): javac rejects the source, so such forms come from a read that assumes compiling code (nread, JFS127 (a)) or from
+  classes read apart. The sealed class's permitted subclasses: permitted's when it is of the compilation, its permits clause
+  when it is a sibling declaration, or those recorded when the interpreter defined it (env/defined's :permitted); a sealed
+  class the interpreter did not define (jrt's, a translated one) is not looked at, nor whether a class that is not public has the
+  package of the sealed one that names it (the JVM's other refusal; javac refuses the clause)."
+  [order]
+  (let [own (set order)]
+    (doseq [n (when *check-sealed* order)
+            :let [d (a/decl n)]
+            s (cons (:super d) (reverse (:interfaces d)))
+            :when s
+            :let [sd (a/decl s)
+                  ps (cond (own s) (permits-of s order)
+                           sd (seq (:permits sd))
+                           :else (:permitted (get @env/defined s)))]
+            :when (and ps (not (some #{n} ps)))]
+      (throw (IncompatibleClassChangeError.
+               (str "Failed listed permitted subclass check: class " (str/replace n "/" ".") " is not a permitted subclass of "
+                    (str/replace s "/" ".")))))))
 
 (defn define!
   "Compiles Java forms (each the rest of a defclass form) in namespace ns as one compilation,
@@ -1901,6 +2015,7 @@
       (let [names (analyze-forms ns forms siblings)
             order (vec (remove #(or (:declared-only (a/decl %)) (:switch-holder (a/decl %))) @(:order a/*unit*)))
             sorted (#'a/supertypes-first order)
+            _ (check-sealed! order)
             ks (into {} (for [n order] [n (make-klass n)]))]
         (binding [*klasses* ks]
           (doseq [n sorted] (layout! (ks n) n))
@@ -1960,7 +2075,7 @@
           (doseq [n order
                   :let [^arbace.lang.Compiler$CF$Klass k (ks n)]]
             (when (.-cls k)
-              (swap! env/defined assoc n (assoc (a/decl n) :class (.-cls k) :loader nil))))
+              (swap! env/defined assoc n (assoc (a/decl n) :class (.-cls k) :loader nil :permitted (permits-of n order)))))
           (swap! registry merge ks)
           ;; the classes of earlier forms of the do whose members' types name these (SA90 (b))
           (doseq [n order] (republish! n ks))

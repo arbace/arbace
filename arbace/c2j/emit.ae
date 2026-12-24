@@ -714,6 +714,19 @@
     (doseq [x xs] (.put m x true))
     m))
 
+(defn closed-over
+  "The locals (LocalBindings) that fn, reify or deftype n (its node) closes over, in the order of its class's fields, its
+  constructor's parameters and its instances' arguments: a deftype's fields as declared; else by their index in the method
+  that binds them, then by name, a number in it a number. Never the map's order: a LocalBinding hashes by its name, and a gensym's
+  holds the count of what was read and analyzed before, so an edit above a fn would move its text and its unit's key."
+  [n]
+  (let [lbs (keys (:closes n))]
+    (if (or (:isDeftype n) (nil? (next lbs)))
+      lbs
+      (sort-by (fn [lb] (let [b (node lb) ^String s (str (:name b))]
+                          [(long (:idx b)) (.replaceAll s "[0-9]+" "") (bigint (str "0" (.replaceAll s "[^0-9]+" ""))) s]))
+               lbs))))
+
 (defn- closed? [ctx lb]
   (when-let [^IdentityHashMap s (:closed ctx)]
     (.containsKey s lb)))
@@ -1657,34 +1670,54 @@
               (when (:initProvided n) [(list '.bindRoot v init)])
               [v]))))
 
+(defn final-set-error
+  "The message of the IllegalAccessError the JVM throws at the store of a set! of field f, final, by the code of class OWNER (of its
+  method MNAME, a deftype's; HotSpot's LinkResolver::resolve_field), or nil: f is not final. A deftype's or a record's fields that
+  reflection finds are its immutable ones, final whatever the evaluator that made the class says; of the class being defined, its
+  stub's field, the class's own decides."
+  [^java.lang.reflect.Field f owner mname]
+  (when f
+    (let [c (arbace.lang.Compiler$Evaluator/destub (.getDeclaringClass f)) mods (.getModifiers f) static? (java.lang.reflect.Modifier/isStatic mods)]
+      (when (if (and (not static?) (or (.isAssignableFrom IType c) (.isAssignableFrom IRecord c)))
+              (some (fn [^java.lang.reflect.Field g] (= (.getName g) (.getName f))) (.getFields c))
+              (java.lang.reflect.Modifier/isFinal mods))
+        (str "Update to " (if static? "static" "non-static") " final field " (.getName c) "." (.getName f) " attempted from a different "
+             (if (and mname (= owner (.getName c)))
+               (str "method (" mname ") than the initializer method <init> ")
+               (str "class (" owner ") than the field's declaring class")))))))
+
 (defn- emit-assign [ctx n]
   (let [t (:target n)
         tn (node t)
-        val (:val n)]
+        val (:val n)
+        refused (fn [f target]
+                  (when-let [m (final-set-error f (or (:name (:objx ctx)) (str *ns* "$eval")) (:method-name ctx))]
+                    (let [^java.lang.reflect.Field f f v (typed-args ctx [(.getType f)] [val])]
+                      (concat (list 'do) (when target [target]) v
+                              [(list 'throw (list (with-meta 'java.lang.IllegalAccessError. {:param-tags '[java.lang.String]}) m))]))))]
     (case (:op tn)
       "var" (list '.set (const-field ctx (:var tn) 'arbace.lang.Var) (emit ctx val))
       "local" (let [lb (:b tn) b (node lb)]
                 (if (closed? ctx lb)
                   (list 'set! (field-read ctx lb b) (if (:bindingPrim b) (emit-unboxed ctx val) (emit ctx val)))
                   (fail "set! of a local that is no field")))
-      ;; a final field: set by reflection, which refuses it as the evaluator does (the JVM's
-      ;; putstatic or putfield of a final field throws; Java forms would assign it: REAP3)
+      ;; a final field: IllegalAccessError, as the JVM's putfield and putstatic throw it once the target is cast to the field's class
+      ;; and the value converted to its type (Java forms would assign it: REAP3; Reflector's setters, before, threw the reflection's
+      ;; IllegalAccessException, which a catch of the error misses, and set a deftype's field the evaluator had not made final)
       ;; the store on the field's own line (InstanceFieldExpr.emitAssign marks it after the
       ;; value: RPS42)
       "instance-field" (let [^java.lang.reflect.Field f (:field tn)]
                          (line-meta
-                           (if (and (field-ok? ctx f) (not (java.lang.reflect.Modifier/isFinal (.getModifiers f))))
-                             (list 'set! (list (symbol (str ".-" (.getName f)))
-                                               (list 'cast (type-sym (.getDeclaringClass f)) (emit ctx (:target tn))))
-                                   (first (typed-args ctx [(.getType f)] [val])))
+                           (if (field-ok? ctx f)
+                             (let [o (list 'cast (type-sym (.getDeclaringClass f)) (emit ctx (:target tn)))]
+                               (or (refused f o)
+                                   (list 'set! (list (symbol (str ".-" (.getName f))) o) (first (typed-args ctx [(.getType f)] [val])))))
                              (list 'arbace.lang.Reflector/setInstanceField (emit ctx (:target tn)) (:fieldName tn)
                                    (emit ctx val)))
                            tn))
       "static-field" (let [^java.lang.reflect.Field f (:field tn)]
                        (line-meta
-                         (if (java.lang.reflect.Modifier/isFinal (.getModifiers f))
-                           (list (with-meta 'arbace.lang.Reflector/setStaticField {:param-tags '[java.lang.Class java.lang.String java.lang.Object]})
-                                 (constant ctx (.getDeclaringClass f)) (.getName f) (emit ctx val))
+                         (or (refused f nil)
                            (list 'set! (symbol (str (type-sym (.getDeclaringClass f))) (.getName f))
                                  (first (typed-args ctx [(.getType f)] [val]))))
                          tn))
@@ -1742,7 +1775,7 @@
   code (SA141), which fn-wrap makes the fn."
   [ctx ox nil-locals]
   (let [cname (emit-fn-class! ctx ox)
-        args (for [lb (keys (:closes ox))]
+        args (for [lb (closed-over ox)]
                (if (.containsKey ^IdentityHashMap nil-locals lb)
                  nil
                  (let [b (node lb)]
@@ -1792,7 +1825,7 @@
         sets (for [[bi bs] (map vector bis bsyms)
                    :let [ox (node (:init bi))
                          cname (emit-fn-class! ctx ox)]
-                   lb (keys (:closes ox))
+                   lb (closed-over ox)
                    :when (.containsKey ^IdentityHashMap lbs lb)]
                (list 'set! (list (field-sym (node lb)) bs) (local-sym (node lb))))]
     (list 'let (vec (concat
@@ -2220,7 +2253,8 @@
   (let [rec (atom false)
         locals (vec (concat (:reqParms mn) (when (:restParm mn) [(:restParm mn)])
                             (when-not (:reqParms mn) (:argLocals mn))))
-        ctx' (assoc ctx :method-recur rec :method-locals locals :loop-locals locals)
+        ctx' (assoc ctx :method-recur rec :method-locals locals :loop-locals locals
+                    :method-name (when (= "new-instance-method" (:op mn)) (:name mn)))
         ;; ^long and ^double parameters of a fn that is not primitive: converted on entry, as
         ;; the evaluator's invokeFn does (number-cast)
         fn-method? (= "fn-method" (:op mn))
@@ -2336,7 +2370,7 @@
       (swap! (:classes ctx) assoc cname ::pending)
       (when-let [^java.util.ArrayList l (:class-log ctx)] (.add l cname))
       (let [cls (pool ctx cname)
-            fields (vec (keys (:closes ox)))
+            fields (vec (closed-over ox))
             ;; its methods' this is this, also when the deftype is in a fn's code (self there);
             ;; this__ when a field is named this (a record's field, Clojure's suite: REAP3)
             this (if (some #(= "this" (:name (node %))) fields) 'this__ 'this)
@@ -2437,9 +2471,9 @@
       (when-let [^java.util.ArrayList l (:class-log ctx)] (.add l cname))
       (let [cls (pool ctx (top-name cname))
             fn? (= "fn" (:op ox))
-            ctx' (assoc (dissoc ctx :spec-locals) :cls cls :objx ox :once (:onceOnly ox) :closed (identity-set (keys (:closes ox)))
+            ctx' (assoc (dissoc ctx :spec-locals) :cls cls :objx ox :once (:onceOnly ox) :closed (identity-set (closed-over ox))
                         :self-sym (if fn? 'self 'this))
-            closes (keys (:closes ox))
+            closes (closed-over ox)
             ;; a reify's metadata is its object's (__meta); a fn's is its Compiler$AOTFn's
             meta? (and (not fn?) (boolean (:supportsMeta ox)))
             fields (for [lb closes :let [b (node lb)]]
