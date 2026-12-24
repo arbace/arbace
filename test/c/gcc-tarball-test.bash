@@ -4,7 +4,7 @@
 # pin's URL into that place and its failure reported, nothing left there, a part or a download of the wrong digest (C13;
 # gcc-tarball, a fetching verb); a check (gcc-options --check) never
 # fetches: it fails by the pin's name. curl is a stub that fails loudly and records its call: no network.
-# Needs the tarball at the pin's place (the main checkout's .tmp/c1/gcc/, as bin/cppi's). By hand: wired to no gate step.
+# Needs the tarball at the pin's place (the main checkout's .tmp/c1/gcc/, as bin/cppi's). Run by test/gate/elsewhere-test.bash (the gate-tests step).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"

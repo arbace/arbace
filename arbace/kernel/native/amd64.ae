@@ -2230,8 +2230,9 @@
       (gen-move! {:r 'rdx :own false} {:r s :own true} {:c size}))))
 
 (defn- scalar-arg!
-  "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off, as arm64's: a NaN as a float the slow
-  path's; emit --scalar-half and --smem-fcvt controls."
+  "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off, as arm64's: a double rounded to a float
+  by f32-conv! (a NaN by crt's F64ToF32's bits; before native-calls-1223 an image's NaN was the slow path); emit --scalar-half
+  and --smem-fcvt (cvtsd2ss for a NaN too) controls."
   [a off {:keys [w f]} t3]
   (let [w2 (if (and (:scalar-half *abi-mutants*) (> w 1)) (quot w 2) w)]
     (ins! (list 'leaq (R 'rdx) (M t3 off)))
@@ -2240,11 +2241,10 @@
         (let [d (falloc!)]
           (fslot! :ld d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
           (if (= 4 w)
-            (if *exe* (do (f32-conv! false d d) (ins! (list 'movss (M hp 0) (XM d))))
-            (do (ins! (list 'ucomisd (XM d) (XM d)))
-                (when-not (:smem-fcvt *abi-mutants*) (jcc! "p" (slow-label!)))
-                (ins! (list 'cvtsd2ss (XM d) (XM d)))
-                (ins! (list 'movss (M hp 0) (XM d)))))
+            (do (if (and (not *exe*) (:smem-fcvt *abi-mutants*))
+                  (ins! (list 'cvtsd2ss (XM d) (XM d)))
+                  (f32-conv! false d d))
+                (ins! (list 'movss (M hp 0) (XM d))))
             (ins! (list 'movsd (M hp 0) (XM d))))
           (frelease! d))
         (do (slot-ld! 'rax (slot-of a))
@@ -2598,13 +2598,15 @@
                           (second (filter (fn [[i _]] (> i fn-start)) idx)))
                   k (modrm-index (:bytes p))]
               [(assoc (vec ls) j (unparse-i (update-in p [:bytes k] bit-xor 0x08))) j])
-      ;; the first register add of a body (the prologue's, the resume offset's, excepted: its jump is a fixed template)
+      ;; the first register add of a body (the prologue's, the resume offset's, excepted: its jump is a fixed template) made a
+      ;; sub; a function without one (its adds are leas): its first register xor made an or
       :semantic (let [[j p] (or (first (filter (fn [[_ p]] (and (.startsWith ^String (:text p) "ADD64rr ")
                                                                 (not= (:text p) "ADD64rr RCX RCX RDX")))
                                                idx))
-                                (refuse "native" nil "no ADD64rr"))
+                                (first (filter (fn [[_ p]] (.startsWith ^String (:text p) "XOR64rr ")) idx))
+                                (refuse "native" nil "no ADD64rr and no XOR64rr"))
                       form (read-string (:form p))
-                      f2 (apply list 'subq (rest form))
+                      f2 (apply list ('{addq subq xorq orq} (first form)) (rest form))
                       e (encode f2)]
                   (when-not (= (count (:bytes e)) (count (:bytes p))) (refuse "native" nil "a semantic change of another length"))
                   [(assoc (vec ls) j (unparse-i (assoc p :bytes (:bytes e) :form (pr-str f2) :text (mi-text (:inst e) (:mi e))))) j])

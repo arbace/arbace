@@ -10,6 +10,7 @@
 # the tools' host is a stub that says it ran. And java-klass, java-emit, bound-sample and managed-sample --controls-list-only
 # (core-lists-1223) each its list against its source and its planted control, status 0, no tool run. Seconds, no executable.
 # Usage: test/gate/core-kernel-help-test.bash [SCRIPT]   (default the checkout's bin/core-kernel)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}

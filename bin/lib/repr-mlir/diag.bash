@@ -32,7 +32,7 @@ case $diag_verb in
     while [ $# -gt 0 ]; do
       case $1 in
         --record) diag_record=1; shift ;;
-        --only) diag_only=${2:-}; shift 2 ;;
+        --only) diag_only=${2:-}; [ -n "$diag_only" ] || { echo "repr-mlir diag check: --only names nothing" >&2; exit 2; }; shift 2 ;;
         --verify) diag_verify=1; shift ;;
         --no-ods) diag_ods=no-ods; shift ;;
         -*) echo "repr-mlir diag check: unknown option $1" >&2; exit 2 ;;
@@ -62,7 +62,9 @@ case $diag_verb in
     done
     awk -F'\t' -v want=" ${diag_ids[*]} " 'index(want, " " $6 " ")' "$work/all.tsv" > "$work/run.tsv"
     if [ -n "$diag_only" ]; then
-      awk -F'\t' 'NR == FNR { want[$1] = 1; next } want[$1]' "$diag_only" "$work/run.tsv" > "$work/list.tsv"
+      . "$root/bin/lib/core/named.bash" || exit 2
+      named_held "repr-mlir diag check --only" "$diag_only" <(cut -f1 "$work/run.tsv") || exit 1   # (judges-named-1223)
+      awk -F'\t' 'NR == FNR { want[$1] = 1; next } want[$1]' <(named_lines "$diag_only") "$work/run.tsv" > "$work/list.tsv"
     else
       cp "$work/run.tsv" "$work/list.tsv"
     fi

@@ -1140,107 +1140,27 @@
   expression where that is a literal or a negated one, {:scalar [BITS SIZE]} by const evaluation of its body; nil else"
   nil)
 
-(def ^:dynamic *pattern-literal* false)   ; a pattern's string is a type system constant (a valtree): its allocation is none of the body's text
-(declare pat-expr-const)
-(defn- literal-pattern
-  "The pattern of the literal expression X (negated too) of type TY; M the metadata of a constant's node"
-  [x ty m]
-  (let [lit (when (= :lit (:kind x)) (:lit x)) pt (if (= :ref (first ty)) (nth ty 3) ty)]
-    (if (and lit (#{:slice :array} (first pt)) (#{"ByteStr" "ByteStrRaw"} (str (:lit-kind lit))))
-      ;; queue 600g (slice 21g): const_to_pat's valtree_to_pat of a byte string (`b".." =>` on a `&[u8]` or a
-      ;; `&[u8; N]`): a dereference of a slice (array) pattern of the bytes' constants, matched by its length
-      ;; and each byte, not a comparison (std::path's Components::parse_single_component, `b"." | b".." | b""`)
-      (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))
-            et (second pt)
-            elts (mapv (fn [b] {:k :constant :ty et :value (int-const (bit-and (long b) 0xff) et)}) bs)]
-        ;; (the pattern's type the slice itself when match ergonomics dereferenced the scrutinee, :pat-adj)
-        (cond->> (if (= :array (first pt))
-                   {:k :array :ty pt :len (count elts) :prefix elts :slice nil :suffix []}
-                   {:k :slice :ty pt :prefix elts :slice nil :suffix []})
-          (= :ref (first ty)) (hash-map :k :deref :ty ty :sub)))
-      (let [c (binding [*pattern-literal* (not= tc/*fault* "rf-pattern-alloc")] (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty)))]
-        ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
-        (if (= :ref (first ty))
-          {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
-          ;; (queue 875: the literal's own type beside, as metadata: the types check compares it, the node is as it was)
-          (with-meta {:k :constant :ty ty :value c} m))))))
+(defn- const-named
+  "*pattern-const*'s value V at the type T: {:lit EXPR :named CONSTANT}, the constant a scalar's alone; or nil"
+  [v t]
+  (cond (:lit v) {:lit (:lit v) :named (when (#{:int :uint :float :char :bool} (first t)) (scalar-lit (:lit v) t))}
+        (:scalar v) (let [[bits size] (:scalar v) k [:const "" t (list 'scalar bits size)]]
+                      (case (first t)
+                        (:int :uint) {:named (int-const (const-num k) t)}
+                        :bool {:named (bool-const (= 1 bits))}
+                        :char {:named (char-const bits t)}
+                        :float {:named (assoc k 1 (str "const " (const-num k) (second t)))}
+                        nil))))
 
-(defn- const-tree
-  "rust-front-diff-3-1223: const_to_pat's pattern of the constant whose expression is X, of type TY, where X is made of literals,
-  constructors, tuples, arrays, references, integers' arithmetic and other constants of the crate; nil for anything else (a call): refused
-  by the caller"
-  [x ty depth]
-  (let [x (loop [x x] (if (#{:paren :group} (:kind x)) (recur (:expr x)) x))
-        all (fn [f xs] (let [ps (mapv f xs)] (when (every? some? ps) ps)))
-        path (when (= :path (:kind x)) (:path x))
-        rd (when path (try (c/res-def path) (catch Throwable _ nil)))
-        ctor (fn [p] (try (ctor-info p) (catch Throwable _ nil)))
-        adt (fn [[adt vi vid] sub-of]   ; (SUB-OF I NAME TYPE) each field's pattern
-              (when (= :adt (first ty))
-                (when-let [subs (all (fn [[i [nm t]]] (when-let [s (sub-of i nm t)] [i s])) (map-indexed vector (tc/variant-fields vid (nth ty 2))))]
-                  (if (tc/enum? adt)
-                    {:k :variant :ty ty :adt adt :variant vi :vid vid :subpatterns subs}
-                    {:k :leaf :ty ty :subpatterns subs}))))]
-    (when (and (map? x) (< depth 16))
-      (cond
-        (or (= :lit (:kind x)) (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x))))) (literal-pattern x ty nil)
-        (and path (#{:local :ext} (first rd)) (str/starts-with? (str (nth rd 2)) "Const"))
-        (if (= :local (first rd))
-          (const-tree (:expr (:node (c/def-of (second rd)))) ty (inc depth))
-          (let [v (:value (get (:consts c/*si*) (second rd)))]
-            (when (and (integer? v) (#{:int :uint} (first ty))) {:k :constant :ty ty :value (int-const v ty)})))
-        path (when-let [ci (ctor path)] (adt ci (fn [_ _ _] nil)))
-        (= :call (:kind x))
-        (when-let [ci (when (= :path (:kind (:func x))) (ctor (:path (:func x))))]
-          (adt ci (fn [i _ t] (when-let [a (nth (:args x) i nil)] (const-tree a t (inc depth))))))
-        (and (= :struct (:kind x)) (nil? (:base x)))
-        (when-let [ci (ctor (:path x))]
-          (adt ci (fn [_ nm t] (when-let [f (some #(when (= (str nm) (str (:ident %))) %) (:fields x))] (const-tree (:expr f) t (inc depth))))))
-        (and (= :tup (:kind x)) (= :tuple (first ty)))
-        (when-let [ps (all (fn [[y t]] (const-tree y t (inc depth))) (map vector (:exprs x) (second ty)))]
-          {:k :leaf :ty ty :subpatterns (vec (map-indexed vector ps))})
-        (and (= :array (:kind x)) (#{:array :slice} (first ty)))
-        (when-let [ps (all #(const-tree % (second ty) (inc depth)) (:exprs x))]
-          (cond-> {:k (first ty) :ty ty :prefix ps :slice nil :suffix []} (= :array (first ty)) (assoc :len (count ps))))
-        (and (= :addr-of (:kind x)) (= :ref (first ty)))
-        (when-let [p (const-tree (:expr x) (nth ty 3) (inc depth))] {:k :deref :ty ty :sub p})
-        ;; (the pattern's own reference, taken off as match ergonomics' :pat-adj)
-        (and (= :addr-of (:kind x)) (zero? depth)) (const-tree (:expr x) ty 1)
-        (#{:int :uint} (first ty)) (when-let [v (c/const-int-value x (second ty))] {:k :constant :ty ty :value (int-const v ty)})
-        :else nil))))
-
-(defn- prim-const
-  "A primitive's associated constant by its printed path D (`core::num::<impl u8>::MAX`), of type T"
-  [d t]
-  (if-let [[_ p nm] (or (re-matches #"core::num::<impl ([iu](?:8|16|32|64|128|size))>::(MIN|MAX|BITS)" d)
-                        (re-matches #"(?:core|std)::(?:legacy_int_modules::)?([iu](?:8|16|32|64|128|size))::(MIN|MAX)" d))]
-    (let [n (int-bits p) s? (str/starts-with? p "i")]
-      (int-const (case nm "BITS" n "MIN" (if s? (- (pow2 (dec n))) 0) "MAX" (dec (pow2 (if s? (dec n) n)))) t))
-    (when (re-matches #"(core|std)::char::methods::<impl char>::MAX" d) (char-const 0x10FFFF t))))
+(declare path-const const-pattern)
 
 (defn- named-const-of
-  "The constant expression X (a path) of a pattern names, of type T, as {:lit EXPR}, {:named CONSTANT} or {:pat PATTERN}, or {:def D} for
-  one of the program's with no value: the pattern is then refused"
+  "The constant expression X (a path) of a pattern names, of type T, as {:lit EXPR} or {:named CONSTANT}; nil with no *pattern-const* or
+  no value of it (const-pattern's then)"
   [x t]
-  (do
-    (let [rd (when (= :path (:kind x)) (try (c/res-def (:path x)) (catch Throwable _ nil)))
-          [d args] (or (:named-const (r-of x)) (when (and (= :local (first rd)) (str/starts-with? (str (nth rd 2)) "Const")) [(second rd) []])
-                       (when (= :ext (first rd)) [(second rd) []]))
-          v (when (and d *pattern-const*) (*pattern-const* d args))
-          t0 t t (if (= :ref (first t)) (nth t 3) t)
-          ;; (a trait's own constant is an implementation's to give: only *pattern-const* finds that)
-          tree (delay (cond (string? d) (when-let [v (prim-const (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d args)) t)] {:k :constant :value v})
-                            (and (number? d) (not= "Trait" (:kind (c/def-of (:parent (c/def-of d)))))) (const-tree (:expr (:node (c/def-of d))) t0 0)))]
-      (cond (:lit v) {:lit (:lit v) :named (when (#{:int :uint :float :char :bool} (first t)) (scalar-lit (:lit v) t))}
-            (:scalar v) (let [[bits size] (:scalar v) k [:const "" t (list 'scalar bits size)]]
-                          (case (first t)
-                            (:int :uint) {:named (int-const (const-num k) t)}
-                            :bool {:named (bool-const (= 1 bits))}
-                            :char {:named (char-const bits t)}
-                            :float {:named (assoc k 1 (str "const " (const-num k) (second t)))}
-                            nil))
-            @tree (if (= :constant (:k @tree)) {:named (:value @tree)} {:pat @tree})
-            (number? d) {:def d}))))
+  (when *pattern-const*
+    (let [[d args] (path-const x)]
+      (when (number? d) (const-named (*pattern-const* d args) (if (= :ref (first t)) (nth t 3) t))))))
 
 (defn- pat-expr-const
   "lower_pat_expr's constant: a literal (negated), or a type's MIN or MAX"
@@ -1248,30 +1168,12 @@
   (case (:kind x)
     :lit (lit-const (:lit x) false t)
     :unary (if (and (= "-" (:op x)) (= :lit (:kind (:expr x)))) (lit-const (:lit (:expr x)) true t) (unsupported "a pattern expression" (:op x)))
+    ;; a path to a constant (`..MAX_ONE_B`, `u8::MAX`, `S::MIN..=0`): the value of the one it names, whatever its name
     (:path :type-relative :qpath)
-    (let [nm (str (or (:ident (:seg x)) (:ident (peek (:segs (:path x))))))
-          nc (named-const-of x t) nv (delay (:named nc))
-          own (when (not= tc/*fault* "rf-own-max") nc)   ; (a constant of the program's named MAX is not the type's)
-          [mn mx] (case (first t)
-                    :int (let [n (int-bits (second t))] [(- (pow2 (dec n))) (dec (pow2 (dec n)))])
-                    :uint [0 (dec (pow2 (int-bits (second t))))]
-                    nil)]
-      (cond (:named own) (:named own)
-            (:def own) (unsupported "a pattern path constant" nm)
-            (and mn (= "MIN" nm)) (int-const mn t)
-            (and mx (= "MAX" nm)) (int-const mx t)
-            (and (= :char (first t)) (= "MAX" nm)) (char-const 0x10FFFF t)
-            ;; RF20: a path to an integer constant (`..MAX_ONE_B`): const evaluation of its expression of literals, the
-            ;; crate's own or (another file's crate-private one) the native interface's value
-            @nv @nv
-            :else (let [rd (when (= :path (:kind x)) (try (c/res-def (:path x)) (catch Throwable _ nil)))
-                        v (when (#{:int :uint} (first t))
-                            (case (first rd)
-                              :local (when (str/starts-with? (str (nth rd 2)) "Const")
-                                       (c/const-def-value (c/def-of (second rd))))
-                              :ext (:value (get (:consts c/*si*) (second rd)))
-                              nil))]
-                    (if (some? v) (int-const v t) (unsupported "a pattern path constant" nm)))))
+    (or (when (= tc/*fault* "rf-own-max") (when (= "MAX" (str (or (:ident (:seg x)) (:ident (peek (:segs (:path x))))))) (int-const (dec (pow2 (dec (int-bits (second t))))) t)))
+        (:named (named-const-of x t))
+        (let [[d args] (or (path-const x) (unsupported "a pattern path constant" :path)) c (const-pattern d args t)]
+          (if (= :constant (:k c)) (:value c) (unsupported "a pattern path constant" (:k c)))))
     (unsupported "a pattern expression" (:kind x))))
 
 (defn- rest-pat? [p] (= :rest (:kind p)))
@@ -1306,6 +1208,125 @@
       (walk (first alts) #(when (= :binding (:k %)) (swap! vars assoc (:name %) (:var %))))
       (into [(first alts)] (map rename (rest alts))))))
 
+;; (rust-front-diff-3-1223: its allocation is none of the body's text)
+(def ^:dynamic *pattern-literal* "Whether a constant being written is a pattern's: a string there is a type system constant (a valtree)" false)
+
+(defn- literal-pattern
+  "A literal X as a pattern of type TY (lower_lit, const_to_pat)"
+  [x ty]
+  (let [lit (when (= :lit (:kind x)) (:lit x)) pt (if (= :ref (first ty)) (nth ty 3) ty)]
+                 (if (and lit (#{:slice :array} (first pt)) (#{"ByteStr" "ByteStrRaw"} (str (:lit-kind lit))))
+                   ;; queue 600g (slice 21g): const_to_pat's valtree_to_pat of a byte string (`b".." =>` on a `&[u8]` or a
+                   ;; `&[u8; N]`): a dereference of a slice (array) pattern of the bytes' constants, matched by its length
+                   ;; and each byte, not a comparison (std::path's Components::parse_single_component, `b"." | b".." | b""`)
+                   (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))
+                         et (second pt)
+                         elts (mapv (fn [b] {:k :constant :ty et :value (int-const (bit-and (long b) 0xff) et)}) bs)]
+                     ;; (the pattern's type the slice itself when match ergonomics dereferenced the scrutinee, :pat-adj)
+                     (cond->> (if (= :array (first pt))
+                                {:k :array :ty pt :len (count elts) :prefix elts :slice nil :suffix []}
+                                {:k :slice :ty pt :prefix elts :slice nil :suffix []})
+                       (= :ref (first ty)) (hash-map :k :deref :ty ty :sub)))
+                   (let [c (binding [*pattern-literal* (not= tc/*fault* "rf-pattern-alloc")] (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty)))]
+                     ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
+                     (if (= :ref (first ty))
+                       {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
+                       ;; (queue 875: the literal's own type beside, as metadata: the types check compares it, the node is as it was)
+                       (with-meta {:k :constant :ty ty :value c} {:lit-tys [(:ty (r-of x))]}))))))
+
+(declare const-pattern const-num)
+
+(defn- expr-ctor "The constructor a value path or a struct's expression names, ctor-info's" [x]
+  (if (= :struct (:kind x)) (ctor-info (:path x)) (some-> (ctor-path x) ctor-info)))
+
+(defn- path-const
+  "The constant a value path expression X names, [DEF ARGS], or nil"
+  [x]
+  (or (:named-const (r-of x))
+      (let [rd (when (= :path (:kind x)) (try (c/res-def (:path x)) (catch Throwable _ nil)))]
+        (when (and (#{:local :ext} (first rd)) (str/starts-with? (str (nth rd 2 nil)) "Const")) [(second rd) []]))))
+
+(defn- const-expr-pattern
+  "const_to_pat over a constant's initializer X (its results in *res*) at the type T: its value written as a pattern, where X is of
+  literals, integer arithmetic, constructors, tuples, arrays, references and other constants; another is refused by name"
+  [x t]
+  (let [field-ty (fn [vid i] (tc/erase-ty (c/subst (second (nth (tc/all-fields-of-variant vid) i)) (vec (nth t 2)))))
+        ctor (when (#{:path :type-relative :qpath :struct} (:kind x)) (expr-ctor x))
+        ctor-pat (fn [[adt vi vid] fs] (if (tc/enum? adt) {:k :variant :ty t :adt adt :variant vi :vid vid :subpatterns fs} {:k :leaf :ty t :subpatterns fs}))
+        num? (fn [ty] (#{:int :uint} (first ty)))
+        ;; the value of an integer, character or boolean expression, a signed one signed
+        value-of (fn [e] (let [c (const-expr-pattern e (ty-of e))] (if (= :constant (:k c)) (const-num (:value c)) (unsupported "a pattern path constant" (:k c)))))
+        in-range? (fn [v] (let [b (int-bits (second t))] (if (= :int (first t)) (<= (- (pow2 (dec b))) v (dec (pow2 (dec b)))) (<= 0 v (dec (pow2 b))))))
+        wrap (fn [v] (let [b (int-bits (second t)) m (mod v (pow2 b))] (if (and (= :int (first t)) (>= m (pow2 (dec b)))) (- m (pow2 b)) m)))
+        int-pat (fn [v] (if (and v (in-range? v)) {:k :constant :ty t :value (int-const v t)} (unsupported "a pattern path constant" :overflow)))]
+    (cond
+      (#{:paren :group :drop-temps} (:kind x)) (const-expr-pattern (:expr x) t)
+      (and (= :block (:kind x)) (empty? (:stmts (:block x))) (:expr (:block x))) (const-expr-pattern (:expr (:block x)) t)
+      (= :lit (:kind x)) (literal-pattern x t)
+      (and (= :unary (:kind x)) (= "-" (:op x)) (= :lit (:kind (:expr x)))) {:k :constant :ty t :value (lit-const (:lit (:expr x)) true t)}
+      ;; integer arithmetic as rustc's evaluation has it: `<<`'s and `!`'s high bits gone, any other overflow its error
+      (and (= :binary (:kind x)) (num? t))
+      (let [a (value-of (:lhs x)) b (value-of (:rhs x)) sh? (< -1 b (int-bits (second t))) bit (fn [f] (wrap (bigint (f (biginteger a) (biginteger b)))))]
+        (int-pat (case (:op x)
+                   "+" (+ a b) "-" (- a b) "*" (* a b) "/" (when-not (zero? b) (quot a b)) "%" (when-not (zero? b) (rem a b))
+                   "<<" (when sh? (wrap (bigint (.shiftLeft (biginteger a) (int b))))) ">>" (when sh? (bigint (.shiftRight (biginteger a) (int b))))
+                   "&" (bit #(.and ^java.math.BigInteger %1 ^java.math.BigInteger %2)) "|" (bit #(.or ^java.math.BigInteger %1 ^java.math.BigInteger %2))
+                   "^" (bit #(.xor ^java.math.BigInteger %1 ^java.math.BigInteger %2)) nil)))
+      (and (= :unary (:kind x)) (= "-" (:op x)) (= :int (first t))) (int-pat (- (value-of (:expr x))))
+      (and (= :unary (:kind x)) (= "!" (:op x)) (num? t)) (int-pat (wrap (- -1 (value-of (:expr x)))))
+      (and (= :addr-of (:kind x)) (not (:raw x)) (= :ref (first t))) {:k :deref :ty t :sub (const-expr-pattern (:expr x) (nth t 3))}
+      (and (= :tup (:kind x)) (= :tuple (first t))) {:k :leaf :ty t :subpatterns (vec (map-indexed (fn [i [v vt]] [i (const-expr-pattern v vt)]) (map vector (:exprs x) (second t))))}
+      (and (= :array (:kind x)) (#{:array :slice} (first t)))
+      (let [ps (mapv #(const-expr-pattern % (second t)) (:exprs x))]
+        (if (= :array (first t)) {:k :array :ty t :len (count ps) :prefix ps :slice nil :suffix []} {:k :slice :ty t :prefix ps :slice nil :suffix []}))
+      (and ctor (= :const (nth ctor 3)) (not= :struct (:kind x))) (ctor-pat ctor [])
+      (and ctor (= :struct (:kind x)) (nil? (:base x)))
+      (ctor-pat ctor (vec (sort-by first (for [f (:fields x) :let [i (field-index (nth ctor 2) (:ident f))]]
+                                           [i (const-expr-pattern (:expr f) (field-ty (nth ctor 2) i))]))))
+      (and (= :call (:kind x)) (= :fn (nth (when (#{:path :type-relative :qpath} (:kind (:func x))) (expr-ctor (:func x))) 3 nil)))
+      (let [c (expr-ctor (:func x))] (ctor-pat c (vec (map-indexed (fn [i v] [i (const-expr-pattern v (field-ty (nth c 2) i))]) (:args x)))))
+      ;; a cast to an integer: of a unit variant its discriminant, of an integer, a character or a boolean its value, truncated
+      (and (= :cast (:kind x)) (#{:int :uint} (first t)))
+      (let [src (:expr x) st (ty-of src) [adt vi _ k] (when (#{:path :type-relative :qpath} (:kind src)) (expr-ctor src))]
+        (cond (and (number? adt) (= :const k)) {:k :constant :ty t :value (int-const (nth (tc/discriminant-values adt) vi) t)}
+              (#{:int :uint :char :bool} (first st))
+              (int-pat (wrap (bigint (value-of src))))
+              :else (unsupported "a pattern path constant" :cast)))
+      (path-const x) (let [[d args] (path-const x)] (const-pattern d args t))
+      ;; what collect's evaluation of a length takes besides (`size_of::<u32>()`, an `if` of a literal)
+      (and (num? t) (#{:call :if :method} (:kind x))) (let [v (c/const-int-value* x)] (if v (int-pat v) (unsupported "a pattern path constant" (:kind x))))
+      :else (unsupported "a pattern path constant" (:kind x)))))
+
+(def ^:private ^:dynamic *const-pats* "The constants being written as patterns, outermost first" [])
+
+(defn- const-pattern
+  "const_to_pat: the constant D (the crate's, or std's by its path) at ARGS, of the type T, as a pattern; a trait's the impl's"
+  [d args t]
+  (let [[d args] (or (when (seq args)
+                       (let [tr (if (number? d) (let [p (c/def-of (:parent (c/def-of d)))] (when (= "Trait" (:kind p)) (:id p))) (let [p (c/path-parent d)] (when (get (:traits c/*si*) p) p)))]
+                         (when tr (let [r (try (tc/with-solver (if (number? d) (c/def-of d) (first (c/defs))) #(tc/resolve-assoc-fn tr d (vec args))) (catch Throwable _ nil))]
+                                    (if (:def r) [(:def r) (:args r)] (unsupported "a pattern path constant" :trait-item))))))
+                     [d args])
+        nm (if (number? d) (second (:data (c/def-of d))) (c/path-name d))
+        std-value (when (string? d) (:value (get (:consts c/*si*) d)))
+        prim? (and (string? d) (re-find #"^core::(num|(legacy_int_modules::)?[iu](8|16|32|64|128|size))::" d))
+        bits (when (#{:int :uint} (first t)) (int-bits (second t)))]
+    (cond (and *pattern-const* (number? d) (#{:int :uint :float :char :bool} (first t)) (:named (const-named (*pattern-const* d args) t)))
+          {:k :constant :ty t :value (:named (const-named (*pattern-const* d args) t))}
+          (and (integer? std-value) bits) {:k :constant :ty t :value (int-const std-value t)}
+          (and prim? bits (= "MIN" nm)) {:k :constant :ty t :value (int-const (if (= :int (first t)) (- (pow2 (dec bits))) 0) t)}
+          (and prim? bits (= "MAX" nm)) {:k :constant :ty t :value (int-const (dec (pow2 (if (= :int (first t)) (dec bits) bits))) t)}
+          ;; (`u32::BITS =>`: a u32 whatever the type it belongs to)
+          (and (= "BITS" nm) (string? d) bits (re-find #"^core::num::" d))
+          (let [[_ p] (re-find #"<impl ([iu](?:8|16|32|64|128|size))>" (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d (vec args))))]
+            {:k :constant :ty t :value (int-const (if p (int-bits p) (unsupported "a pattern path constant" d)) t)})
+          (and (string? d) (= :char (first t)) (= "MAX" nm)) {:k :constant :ty t :value (char-const 0x10FFFF t)}
+          (or (string? d) (> (count *const-pats*) 32) (some #{[d args]} *const-pats*)) (unsupported "a pattern path constant" (str (if (string? d) d nm)))
+          :else (let [df (c/def-of d) x (:expr (:node df))]
+                  (when-not x (unsupported "a pattern path constant" nm))
+                  (binding [*const-pats* (conj *const-pats* [d args]) *res* (tc/body-results df)]
+                    (c/in-def d (const-expr-pattern x t)))))))
+
 (defn lower-pattern [p]
   (let [r (r-of p)
         nc (when (and (= :path (:kind p)) (:value p)) (named-const-of (:value p) (:ty r)))
@@ -1317,7 +1338,7 @@
           :binding (let [[by-ref m] (or (:mode r) [:no false])]
                      {:k :binding :ty (if (#{:not :mut} by-ref) (nth ty 3) ty) :var-ty ty :name (:name p) :var (binding-key p) :by-ref by-ref :mutbl m :span (:span p)
                       :sub (some-> (:sub p) lower-pattern) :primary true})
-          :lit (literal-pattern (:expr p) ty (when-not nc {:lit-tys [(:ty (r-of (:expr p)))]}))
+          :lit (cond-> (literal-pattern (:expr p) ty) nc (vary-meta dissoc :lit-tys))
           :range (let [lo (if (:lo p) (pat-expr-const (:lo p) ty) :neg-inf)
                        hi (if (:hi p) (pat-expr-const (:hi p) ty) :pos-inf)
                        end (if (:incl p) :incl :excl)]
@@ -1333,11 +1354,14 @@
             ;; evaluation gives its expression of literals
             {:k :constant :ty ty :value (int-const v ty)}
           (if-let [v (:named nc)] {:k :constant :ty ty :value v}
+          (if-let [c (when-let [[d args] (some-> (:value p) path-const)]
+                       (try (const-pattern d args ty) (catch Throwable e (when-not (:const-fields r) (throw e)))))]
+            c
           (if-let [cf (:const-fields r)]
             ;; queue 600b: a newtype struct's constant (`constants::DW_UT_compile =>`): const_to_pat's leaf of its field's constant
             {:k :leaf :ty ty :subpatterns (mapv (fn [[i v fty]] [i {:k :constant :ty fty :value (int-const v fty)}]) cf)}
-          (if-let [t (:pat nc)] t
-          (let [[adt vi vid] (or (ctor-info (:path p)) (unsupported "a pattern path" (:path p)))
+          ;; (a variant by a qualified path, `<u8 as Has>::E::V`: its expression's)
+          (let [[adt vi vid] (or (when-let [v (some-> (:value p) r-of :variant)] (ctor-info {:ctor v})) (ctor-info (:path p)) (unsupported "a pattern path" (:path p)))
                 subs (case (:kind p)
                        :tuple-struct (tuple-subpats (:pats p) (count (tc/all-fields-of-variant vid)))
                        :struct (mapv (fn [f] [(field-index vid (:ident f)) (lower-pattern (:pat f))]) (:fields p))

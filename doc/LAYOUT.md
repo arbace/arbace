@@ -742,7 +742,8 @@ Direction:
   diffcheck, suite-go, oracle-go, goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential,
   programs, generated, jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md,
   caches-table, arm64-host, repr-go-carry, core-control, core-scheme-sample, core-wasm-sample, core-ocaml-sample, core-go-sample,
-  core-python-sample, core-js-sample): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
+  core-python-sample, core-js-sample, core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-flat-sample,
+  core-flat-compile-sample, core-kernel-llvm-sample, core-units-managed, gate-tests-light): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
   namespaces, Go forms, scripts, records, fragment) runs in it only when those paths, its declaration or its environment changed since
   its latest pass, else it is deferred to the night's gate (the plan's and the summary's `night`, "deferred: no change to the crop's
   paths"; no run, no failure, no pass; a step that runs wakes a deferred one it needs; `--rerun` and `GATE_CROP_DEFER=0` defer
@@ -797,11 +798,11 @@ Direction:
   seven nights, the subset every night), on the
   night that starts on Saturday `bin/gate --weekly` (since GD3 `--full` with the `:phase :weekly` steps and parts: the jdk corpora
   of repr/java's front and nojavac checks, cpp-roundtrip's libstdcxx-testsuite-every-40, rsi-aot's samples, javac-platform-rebuild, javac-ctsym-rebuild,
-  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-typer-repros, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the native emitters' templates judged whole core-native-template-meaning-whole (doc/core/SPEC.md §48; its sample is the full gate's), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check, jvm-aot, jvmi-aot-b2j and jvm-source-weekly (JV9; the nine modules, the user 2026-12-12), JavaScript's jsi-ucd (JS12), the core's core-kernel-flat (C's run corpora on CR3's evaluator, doc/core/SPEC.md §37, recommended), the fixpoint and programs-full, these two also
+  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-typer-repros, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), the native emitters' templates judged whole core-native-template-meaning-whole (doc/core/SPEC.md §48; its sample is the full gate's), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check, jvm-aot, jvmi-aot-b2j and jvm-source-weekly (JV9; the nine modules, the user 2026-12-12), JavaScript's jsi-ucd (JS12), the core's core-kernel-flat (C's run corpora on CR3's evaluator, doc/core/SPEC.md §37, recommended), the tests no tier ran before 12-23, each its own step: c2j-tests, core-resume, goi-retry, java-runner, mliri-aot-cache, c-musl-lock and repr-go-controls (doc/GATE-SURVEY.md; the user 2026-12-23), the fixpoint and programs-full, these two also
   on a night whose changes touch their `:also-changed` files; the parked `:clean-only` parts the clean run's alone); since GD3
   every key holds the epoch `test/gate/epoch` in place of the runner's and planner's text, and an audited step's arbace/ files are
   its load closure, `test/gate/loads.edn` (`bin/gate --loads-update`); `gate-tests`
-  is a `--full` step, CLAUDE.md's own test the essential `claude-md`; each C level's steps key its own records (`:c-records-*`).
+  is a `--full` step but for its quick tests of the core's and the crops' judges, the essential `gate-tests-light` (gate-light-1223), CLAUDE.md's own test the essential `claude-md`; each C level's steps key its own records (`:c-records-*`).
   Since GD4 ("As built: GD4") the gate owns the disk and the memory: before each step a free-disk floor (`GATE_DISK_FLOOR`, 25 GiB,
   plus its `:disk-gib`), below it the cheap prune, a wait shared by the run, then the step `deferred` (retried at the end; a run left
   with one is INCOMPLETE, exit 3), "No space left on device" in a step's log or outputs a failure; each step admitted by the larger of

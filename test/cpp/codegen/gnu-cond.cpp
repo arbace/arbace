@@ -5,7 +5,7 @@
 static int calls;
 static int next() { return ++calls; }
 static int zero() { ++calls; return 0; }
-struct X { int v; X(int v) : v(v) { calls += 10; } operator bool() const { return v != 0; } };
+struct X { int v; explicit X(int v) : v(v) { calls += 10; } operator bool() const { return v != 0; } };
 int main() {
   int a = next() ?: 5;
   int b = zero() ?: 7;
