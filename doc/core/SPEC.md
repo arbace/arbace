@@ -36640,6 +36640,14 @@ refuses ("a member less aligned than its type", silent/packed-ref-temp.refused, 
 is taken still, the operand's binding not judged. diag.ae's earlier walk stays for the class copies sema does not make
 (ext/packed8.C, other/crash-4.C); a line both report counts once.
 
+**An implicit copy is judged alike by the checker and the code generator** (cpp-implicit-copies-1224; built as recommended, not ruled
+by the user). [class.copy.ctor]/14 copies each member as a declaration initializes it, so an implicit member that would bind a packed
+field to a constructor's parameter is marked in both modes (packed-bind's :packed-bad). The checker reports it at the class, once, where
+the member is used, as g++ does (cx-packed-bad!); it had called the copy deleted, at each use. Neither an unused one nor one a trait or a
+requirement asks about (`*cx-requirement*`, bound by template.ae's works?) is an error. A class whose members copy from `X(X &)` alone has
+the implicit copy `C(C &)`: unused it is no error, from a const object it is refused, and it runs each member's own constructor. Rows:
+checker-right/packed-copy-unused with wrong/packed-copy-used, -copy-of-member and copy-nonconst-from-const; silent/implicit-copy-nonconst.
+
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
 rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an

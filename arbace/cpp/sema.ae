@@ -12237,7 +12237,7 @@
       (doseq [{:keys [msg node]} (:cx-cmp-explain f) :when (and node (not (header-node? node)))]
         (*on-refusal* (ex-info (str "codegen: " msg) {:codegen/refused :nomatch :cx/node node}) node)))))
 
-(declare cx-deleted-implicit!)
+(declare cx-deleted-implicit! cx-packed-bad!)
 
 (defn resolve-overload
   "The best viable function of `cands` (fn ids) for the arguments `args` (typed expressions; `obj` the implicit object
@@ -12393,6 +12393,7 @@
                            ;; (fault-classes-1223: the code generator's, where the program asks whether a call is well-formed)
                            (when (and (asks?) (gone? f))
                              (fail :overload "call to a deleted function " (:name f)))
+                           (cx-packed-bad! f)
                            (when (and (checking?) (:deleted-sure f)
                                       (or (= 1 (count viable)) (every? #(zero? (long (:rank %))) (second (first best)))))
                              (cx-deleted-implicit! f)
@@ -13528,6 +13529,23 @@
 ;; deleted ([class.default.ctor]/2, [class.copy.ctor]/10, [class.copy.assign]/7, [class.dtor]/7), at its first use: GCC
 ;; reports the subobject's deleted call again at the class, where it implicitly defines the member ("use of deleted
 ;; function" on the class's line, besides the use's); once a member)
+(defn- cx-packed-bad!
+  "cpp-implicit-copies-1224, the checker: the implicit or defaulted member `f`, chosen by a use, copies a packed field of a class not
+  copied trivially (:packed-bad, packed-bind's), itself or through a base's or a member's own member (:packed-via): refused once, at
+  the class whose field it is, as g++ refuses its definition where it is first required, and the code generator where it is wanted.
+  In an implicit member's own definition the use is that member's; an unevaluated one is none."
+  [f]
+  (when (and (checking?) *on-refusal* (not *unevaluated*) (not *cx-requirement*) (or (:packed-bad f) (:packed-via f)))
+    (if *cx-in-implicit*
+      (when (and (integer? *cx-in-implicit*) (not= *cx-in-implicit* (:id f)))
+        (upd-fn! *cx-in-implicit* update :packed-via (fnil conj #{}) (:id f)))
+      (when-not (:packed-reported f)
+        (upd-fn! (:id f) assoc :packed-reported true)
+        (when-let [m (:packed-bad f)]
+          (when-let [cn (or (when (and (:defaulted f) (not (:implicit f))) (:node f)) (:cx-node (abi/cls (:cls f))))]
+            (*on-refusal* (ex-info (str "codegen: " m) {:codegen/refused :init :cx/node cn}) cn)))
+        (run! #(cx-packed-bad! (fnd %)) (:packed-via f))))))
+
 (defn- cx-deleted-implicit!
   [f]
   (when (and (checking?) *on-refusal* (not *cx-in-implicit*) (or (:implicit f) (:defaulted f)) (:cx-sub-deleted f) (not (:cx-class-reported f)))
@@ -14464,16 +14482,19 @@
                ;; = a.n;`, convert_like's "cannot bind packed field" too, a destructor no matter; in the code generator too, whose
                ;; double copy had been silent (main's f-p7.cpp's `B b2 = b;` of `packed, aligned(4)`: `9 8`). An implicit or defaulted
                ;; member's definition, analyzed whether or not it is called (attrs.cpp's `struct D3 { char c; P p
-               ;; __attribute__((packed)); }`, a99929's g5.cpp's A), copies it, and is marked :packed-bad: the code generator refuses
-               ;; it where it is wanted, its want-fn!)
+               ;; __attribute__((packed)); }`, a99929's g5.cpp's A), copies it, and is marked :packed-bad in both modes: the code
+               ;; generator refuses it where it is wanted, its want-fn!; the checker at its class where it is used, cx-packed-bad!)
                (let [ec (array-elem-class pt) g (some-> (:fn-id ctx) fnd)]
                  (or (nil? ec) (packed-copy-trivial? ec)
                      (when (or (:implicit g) (:defaulted g))
-                       (when-not (checking?)
-                         (upd-fn! (:fn-id ctx) assoc :packed-bad
-                                  (str "cannot bind packed field to '" (gcc-type-str t) "' (" (:name (abi/cls (:cls g))) "'s implicit member)")))
+                       (upd-fn! (:fn-id ctx) assoc :packed-bad
+                                (str "cannot bind packed field to '" (gcc-type-str t) "' (" (:name (abi/cls (:cls g))) "'s implicit member)"))
                        true))))
-        {:i :bind-temp :init (packed-temp-init ctx pt e) :ty (abi/unq pt)}
+        ;; (the checker makes no temporary of a class not copied trivially: its copy's parameter would bind the field again, and the
+        ;; refusal of that took the whole member for deleted)
+        (if (and (checking?) (:packed-bad (some-> (:fn-id ctx) fnd)) (not (packed-copy-trivial? (or (array-elem-class pt) -1))))
+          {:i :bind :e e}
+          {:i :bind-temp :init (packed-temp-init ctx pt e) :ty (abi/unq pt)})
         (fail :init "cannot bind packed field to '" (gcc-type-str t) "'")))))
 
 (defn- cx-conversion-access!
@@ -24383,7 +24404,7 @@
     (let [f (fnd fid)]
       (when (and f (= :ctor (:kind f)) (empty? (:ps (:ty f))) (:cls f) (:tmpl (abi/cls (:cls f))))
         (cx-nsdmi-check! (:cls f)))))
-  (binding [*cx-in-implicit* true] (analyze-implicit*! fid))
+  (binding [*cx-in-implicit* fid] (analyze-implicit*! fid))
   (cx-addr-escalation! fid))
 
 (defn- immediate-address
