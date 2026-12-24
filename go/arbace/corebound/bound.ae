@@ -41,7 +41,9 @@ and the top bit set for a borrow.\n" uint64)
 
 (go/method Borrow "Borrow is whether the handle is a borrow.\n" ^bool [^Handle h] (!= (bit-and (conv uint64 h) borrowBit) 0))
 
-(go/func genOf ^uint32 [^Handle h] (bit-and (conv uint32 (>> (conv uint64 h) 32)) 0x7fffffff))
+(go/func genOf ^uint32 [^Handle h] (bit-and (conv uint32 (>> (conv uint64 h) 32)) lastGen))
+
+(go/const ^{:doc "lastGen is a cell's last generation, 31 bits of ones.\n"} lastGen 0x7fffffff)
 
 (go/type cell "cell is a cell of the table: its resource, kind, generation and liveness, what it holds (a managed world's object, or
 a flat resource's address and size), and for an own handle the calls in flight it is lent to (lends: a drop the trap while any).\n"
@@ -98,7 +100,7 @@ facts record, the two runs of a program compared on it.\n"
       (do (set! i (conv uint32 (len (.-cells b))))
           (set! (.-cells b) (append (.-cells b) (lit cell)))))
     (let [c (addr (aget (.-cells b) i))]
-      (set! (.-gen c) (bit-and (+ (.-gen c) 1) 0x7fffffff))
+      (set! (.-gen c) (+ (.-gen c) 1))
       (set! (.-res c) res)
       (set! (.-kind c) kind)
       (set! (.-live c) true)
@@ -188,6 +190,12 @@ flight (the component model's resource.drop; a drop while lent would free what t
       (when (> (.-lends c) 0)
         (trap op "own handle %d (%s) dropped while lent to a call in flight" i res)))))
 
+(go/method release "release gives the freed cell i to the next handle; one whose generations are all used is left: the first
+would come again, and a handle kept from then be taken for the cell's new one (sizes-1224).\n"
+  [^{:tag (* Boundary)} b ^uint32 i]
+  (when (!= (.-gen (addr (aget (.-cells b) i))) lastGen)
+    (set! (.-free b) (append (.-free b) i))))
+
 (go/method Drop "Drop frees the own handle h (bound.handle :drop): its resource's drop run; a second drop, a borrow's, or one while
 the handle is lent to a call in flight is the trap (Droppable).\n"
   [^{:tag (* Boundary)} b ^string op ^Handle h ^string res]
@@ -199,7 +207,7 @@ the handle is lent to a call in flight is the trap (Droppable).\n"
           o (.-obj c)]
       (set! (.-live c) false)
       (set! (.-obj c) nil)
-      (set! (.-free b) (append (.-free b) i))
+      (.release b i)
       (when (!= d nil)
         (d a o)))))
 
@@ -210,7 +218,7 @@ object stays its home's).\n"
     (when (and (.-live c) (== (.-gen c) (genOf h)))
       (set! (.-live c) false)
       (set! (.-obj c) nil)
-      (set! (.-free b) (append (.-free b) (.Index h))))))
+      (.release b (.Index h)))))
 
 (go/method Enter "Enter opens a call: the borrows it lends and the undos it registers are released when it returns (Leave).\n"
   [^{:tag (* Boundary)} b]
@@ -226,7 +234,7 @@ object stays its home's).\n"
       (let [c (addr (aget (.-cells b) (.Index h)))]
         (set! (.-live c) false)
         (set! (.-obj c) nil)
-        (set! (.-free b) (append (.-free b) (.Index h)))))
+        (.release b (.Index h))))
     (for [i (- (len (.-undo f)) 1)] (>= i 0) (dec! i)
       ((aget (.-undo f) i)))))
 
