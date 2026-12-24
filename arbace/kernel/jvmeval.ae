@@ -1609,8 +1609,8 @@
 (defn- end-run!
   "The run begun as r ends: the non-daemon threads it started still alive waited for, as the JVM waits for them before it exits
   (a80665d's N1 on d9f76c876f: pLeak's thread refused after its entry returned), within thread-wait-ms; then its token retired,
-  and each thread it started still alive, daemons too, kept as its (thread-owners). The run's refusal's line (refusal-slot),
-  else a line naming a thread still alive past the bound (the run's failure), else nil."
+  the entry's thread's cleared, and each thread it started still alive, daemons too, kept as its (thread-owners). The run's
+  refusal's line (refusal-slot), else a line naming a thread still alive past the bound (the run's failure), else nil."
   [{:keys [before ^objects tok]}]
   (let [started (when before (remove (fn [^Thread t] (or (contains? before t) (.isDaemon t) (= t (Thread/currentThread))))
                                      (live-threads)))
@@ -1619,6 +1619,9 @@
         slot (locking run-lock
                (.set ^java.util.concurrent.atomic.AtomicReference run-current nil)
                (.get ^java.util.concurrent.atomic.AtomicReference refusal-slot))]
+    ;; the entry's thread no longer the run's: a refusal it meets between runs is late, of no run's (a80665d's note 2 on 937bb04793:
+    ;; the token was kept, the refusal blamed on the program before)
+    (.remove ^InheritableThreadLocal run-token)
     (when before
       (doseq [^Thread t (live-threads) :when (not (or (contains? before t) (= t (Thread/currentThread)) (.containsKey ^java.util.Map thread-owners t)))]
         (.put ^java.util.Map thread-owners t (aget tok 0))))
@@ -1641,9 +1644,10 @@
           deadline (+ (System/currentTimeMillis) route-wait-ms)]
       (doall (filter (fn [^Thread t] (.join t (max 1 (- deadline (System/currentTimeMillis)))) (.isAlive t)) started)))))
 
-(defn- refused-run
+(defn refused-run
   "f's value, f the run of program p's entry (a thunk), within begin-run! and end-run!: the run's refusal's line instead when it
-  met one (\"core.jvm-eval: core-refused: KIND: MSG\"), f's value or what it threw disregarded; what f threw rethrown when none."
+  met one (\"core.jvm-eval: core-refused: KIND: MSG\"), f's value or what it threw disregarded; what f threw rethrown when none.
+  Public: class-diff's core-value runs its programs so (arbace.kernel.classdiff-judge)."
   [p f]
   (let [r (begin-run! p)
         [v t] (try [(f) nil] (catch Throwable t [nil t]))]

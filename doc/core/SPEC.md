@@ -35785,6 +35785,9 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
             (`late-refusals`), with the run under way when it was met, if any. The test of the token and the setting of
             the slot, and `end-run!`'s retiring of the token and its reading of the slot, hold one lock (`run-lock`;
             a80665d's race on 3decc5c5b5, read, not observed).
+          - `end-run!` clears the entry's thread's token, so a refusal it meets between runs is late and of no run's,
+            "(none)" (a80665d's note 2 on 937bb04793: the token was kept and the refusal blamed on the program before; a
+            probe's refusal after a4-bools's run, and its mutant, the token kept, "a4-bools").
           - The run route prints each late refusal after its programs: "late-refusal PROGRAM during RUN: LINE", PROGRAM the
             run whose token the thread carried (the run that started it), or "(none)", and RUN the run under way, the
             " during RUN" left out when none was.
@@ -35800,12 +35803,15 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
           - The run route waits, after its last program and before it reads `late-refusals`, for the threads its programs
             started, daemons too, within 1 s (`route-wait`, `route-wait-ms`). a80665d's P2 on 3decc5c5b5: the route read
             them at once, and a refusal after the last program was dropped.
-          - Each thread still alive past the wait is named with the run that started it: "left-over thread PROGRAM: NAME".
+          - Each thread still alive past the wait is named with its run: "left-over thread PROGRAM: NAME".
             PROGRAM is the run at whose end the thread was first seen alive (`thread-owners`, kept by `end-run!`), or
             "(none)". Its later refusals go unread, so the judge fails it by that name, unless the program records one
             (`:leaves`): a non-pass of the refused class, stale when no thread is left over. a80665d's G1 on d578b9eee3:
             a thread that refused past the wait passed, the left-over thread a note alone. A thread one run's leftover
-            starts during a later run is that later run's.
+            starts during a later run is that later run's (a80665d's note 1 on 937bb04793, a known edge: hidden under that
+            run's `:leaves` if it records one, else failed under its name, not the starter's; no row has it, silent-leaves the
+            only `:leaves` program and the last). Owning a thread by its starter's token would close it, but the host gives no
+            way to read another thread's InheritableThreadLocal, nor the child at `childValue`.
           - Programs silent-leak, silent-after, silent-async and silent-after-2 run Yvz's pLeak, pAfter, pAsync and pAfter
             in that order in one process. pLeak is refused under its own name (`:refused`) and pAfter gives "after" both
             times.
@@ -36282,7 +36288,10 @@ eleven, 14 in all, and the intervals' own control follows it (`undone`, §55.2).
 of A10's (test/core/kernel/class-diff-planted.edn) runs on its kept program alone, a process each (`ARBACE_CORE_CONTROL` is read
 as the namespaces load), and each row listed must be a fault and none a crash; every family of the kept file has one; and the
 check without a control must fail. Found by round 1's exploration, seeds 0 to 11 of each family under each control that touches
-it:
+it. A row may name a refusal in place of the rows: the program refused whole by that name (invoke and const, run-not-found:
+since main's ef40019b06 what the core does not find at run time is a refusal, and class-diff's core-value runs each program in
+jvm-eval's `refused-run`, the refusal the whole program's, `!!refused run-KIND`; before, rows 0 and 1 were faulty, the marker
+leaving the program as `!java.lang.UnsupportedOperationException`; jvm-silent-3-1224):
 
 | family | control | what it breaks |
 |---|---|---|
