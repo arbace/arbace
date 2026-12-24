@@ -2752,3 +2752,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** at the landing head 40461d6179: can land. It ran 17 programs of its own against rustc. **Silent faults it found, as wrong before this branch, open for the next round:** one generic function at two arguments typed as the first; an array of functions as an argument of a generic call; calling a `Box<F>` of a function pointer calls the box.
 - **Run at that head:** std-rows; eight programs on the running road, seven with rustc's output and one refused by name; mir-diff's seeds 16 to 43, 416 of 418 bodies equal (two differ in an unwind edge, cause not known); two compile checks. **Not run:** `bin/rust-front essential`; an audited run of the five hand-edited rows of test/gate/loads.edn.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:16 UTC: C++: a constraint's atoms answer one by one, as the standard has it (cpp-iter-concepts-1223)
+
+- **Silent before:** a `decltype` that failed inside a constraint made the function around it not viable, or the whole constraint false, where only its own atom is ([temp.constr.atomic]/3): `requires (T::v > 0) || (sizeof(T) == 4)` was false for `int`, true in g++. Found by the census of libstdc++'s headers (iterator concepts).
+- **Now** the code generator judges each atom with its own substitution, and `&&` and `||` stop at the operand that decides. The checker still counts a failed first operand for the whole constraint: the other half, on cpp-diff-3-1223, which waited for this.
+- **Rows:** iterator-concepts, constraint-own-answer, constraint-atoms (samples of codegen-gen beside g++), and a selftest that counts the atoms evaluated, since no output shows a needless evaluation. C++'s essential subset gains the generator's five light samples (cpp-essential, 30 s with the others on arm64).
+- **Read by non-authors** (two, both on the Mac): the first round found three faults, two cured here, the third (CIC3) open for a later branch; the cures hold on about 20 probes of their own; the last commit holds, with two mutants of the reader's own caught (`&&` that evaluates both, a counter that never counts)
+- **Run at 2b505f45ad, on arm64:** the selftest with its two mutants, both caught; the gate's plan and its two table tests; the compile check of 68 sources, 0 failed. codegen-gen whole ran at a22d5a5575: 204 of 204. **Not run:** the C++ runtime's build with it (its key moves; three more C++ branches move it too), anything on amd64.
+- Built as recommended, not ruled by the user.
