@@ -48,6 +48,22 @@
                        (differs (expanded f nm std) (toks (rc/print-cpp (:file-form r) (mapv strip (:forms r)))))))
                    (catch Throwable x (str "crash: " x)))]
       (check (nil? msg) nm msg)))
+  ;; c-pp-context-1224: the spellings themselves, which no round trip holds (a print without them has the same tokens): the last form of each
+  ;; text, its metadata printed. An expansion that ends in the middle of the syntax around it, one of a macro named in its own expansion, and a
+  ;; name a directive keeps from its `(`
+  (let [f (str (System/getenv "TMPDIR") "/macro-expanded-" (System/nanoTime) ".cpp")]
+    (doseq [[nm src want] [["comma" "#define A(x) x,\nint a[] = { A(1)\n2 };\n" "(cpp/brace ^{:cpp/nosep true} (cpp/macro \"A(1)\" 1) 2)"]
+                           ["parens-comma" "#define A(x) (x),\nint a[] = { A(1)\n2 };\n" "(cpp/macro \"A(1)\" 1)"]
+                           ["argument" "void f (int, int);\n#define A(x) x,\nvoid g () { f (A(1) 2); }\n" "(cpp/macro \"A(1)\" 1)"]
+                           ["itself" "int x;\n#define x x\nint g () { return x + 1; }\n" ":cpp/macro \"x + 1\""]
+                           ["statement" "void f (int);\n#define S(a) f (a);\nvoid g () { S (1) }\n" ":cpp/macro \"S (1)\""]
+                           ["name-directive" "int W (int);\n#define W(x) x\nint a = W\n#if 1\n(4);\n#endif\n" "(^{:c/paren true} W 4)"]
+                           ["macro-name-directive" "int W (int);\n#define W(x) x\n#define G W\nint a = G\n#if 1\n(4);\n#endif\n" ":cpp/macro \"(G)\\n\\n(4)\""]]]
+      (spit f src)
+      (let [got (try (binding [*print-meta* true *print-namespace-maps* false] (pr-str (:forms (rc/read-cpp-native f "row.cpp" "gnu++20" []))))
+                     (catch Throwable x (str "crash: " x)))]
+        (check (str/includes? got want) (str "spelling " nm) (when-not (str/includes? got want) got))))
+    (.delete (java.io.File. f)))
   ;; the judge itself: a lost qualifier, template argument list or spelling left in place is a difference
   (check (some? (differs (toks "x = q::g;") (toks "x = g;"))) "control" "a lost qualifier is seen")
   (check (some? (differs (toks "x = y<int>();") (toks "x = y();"))) "control" "lost template arguments are seen")

@@ -2323,7 +2323,9 @@ reads the resource.
   it. A name met while its macro is off stays a name for good; one made by `##` is a new one. So `f(2)(9)` of `#define f(a) a*g` and
   `#define g(a) f(a)` is `2*9*g`, and the idioms that repeat a macro (`__VA_OPT__` with a deferred name, `EVAL (REPEAT ...)`) are
   replaced. The look for a function-like macro's `(` passes new-lines, but no directive and no end of an included file: the name before
-  one is no invocation. The same reader reads C++'s sources (arbace.repr.cpp).
+  one is no invocation. Such a callee is printed parenthesized, as CS82 (b)'s: `(W)(4)`, and `(G)(4)`, `(H (1))(4)` where another
+  macro's invocation gave the name, for the print has the directive elsewhere or not at all. The same reader reads C++'s sources
+  (arbace.repr.cpp), and its converter writes `W` so too, `G` where the text loses a conditional line.
 
 ### 9.5 Errors
 

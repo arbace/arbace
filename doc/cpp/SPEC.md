@@ -894,7 +894,8 @@ for `__LINE__`): the printer writes the text; the nodes of one invocation after 
 whole: a name in it is read from the parser's tokens of the expansion, its qualifier and template arguments with it, as outside a macro
 (`E(q::g)` is `q/g`, `E(y<int>())` `((<> y int))`; after-tag 231: they were `g` and `(y)`, which the print, writing the invocation, hid), and
 an expression in it that has no form is the text of those tokens (`(cpp/text "b.A::v")` in `E(b.A::v())`), never the invocation's; the
-check: test/cpp/selftest/macro-expanded.sh, the forms less their spellings print the tokens the parser read. A value that cannot carry metadata (a number, `nullptr`
+check: test/cpp/selftest/macro-expanded.sh, the forms less their spellings print the tokens the parser read, and that spellings stand where an
+expansion ends inside the syntax around it (no round trip holds a lost one). A value that cannot carry metadata (a number, `nullptr`
 as `nil`, a boolean: `INT_MAX`, `NULL`, `SIGSEGV`) is wrapped, `(cpp/macro "INT_MAX" 2147483647)`: the printer writes the text (an operand of
 precedence 0), the forms keep the value (CP73 (c)); the wrapper is only for expressions. A value the macro's body parenthesises
 (`#define P (2)`) keeps its parentheses in the wrapper's `:c/aparen`, as any form's parent keeps its operands' (review 495's F2:

@@ -51,6 +51,8 @@ enum { FOR_EACH (NAME, a, b, c, d, e) n_last };
 #define W V
 int k (int x) { return x + 100; }
 #define k(x) ((x) + 1)
+#define K1 k
+#define K2(x) k
 
 int
 main (void)
@@ -76,5 +78,12 @@ main (void)
       4
 #endif
       ) != 5) return 3;
+  /* nor where the name comes from another macro */
+  int s = K1
+#undef UNUSED
+  (4), t = K2 (1)
+#line 80
+  (4);
+  if (s != 104 || t != 104 || K1 (4) != 5 || K2 (1) (4) != 5) return 4;
   return 0;
 }

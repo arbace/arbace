@@ -276,10 +276,26 @@
     (+ (long n) (count-nl s (inc (long end)) b))
     (inc (count-nl s 0 b))))
 
-(declare tparam-kinds tok-at tok-off tk)
+(declare tparam-kinds tok-at tok-off tok-mac? tk word?)
 
 (def ^:dynamic *all-directives* "the main file's active directives by offset, a sorted map (active-directives)" (sorted-map))
 (def ^:dynamic *conditionals* "the main file's conditional directives by offset, a sorted map (directive-lines)" (sorted-map))
+
+(defn- fn-macro-at?
+  "c-pp-context-1224: whether `name` is a function-like macro of the main file at offset `before`: its last #define or #undef there."
+  [^String s ^String name ^long before]
+  (let [m (re-matcher (re-pattern (str "(?m)^[ \\t]*#[ \\t]*(define|undef)[ \\t]+" (java.util.regex.Pattern/quote name) "(?![A-Za-z0-9_$])(\\()?"))
+                      (subs s 0 (int before)))]
+    (loop [r false] (if (.find m) (recur (and (= "define" (.group m 1)) (some? (.group m 2)))) r))))
+
+(defn- kept-name?
+  "c-pp-context-1224: whether token `i` is a function-like macro's name kept from the `(` after it by a directive (`W`, `#if 1`, `(4)` on
+  three lines): the preprocessor's look for the `(` ends there, so the name is a function's. Written without the directive it is
+  parenthesized, as repr/c's (CS82 (b))."
+  [^long i]
+  (and (word? (tk i)) (= "(" (tk (inc i))) (not (tok-mac? (inc i)))
+       (let [b (tok-off i) e (tok-off (inc i))]
+         (and (< b e) (some? (re-find #"\n[ \t]*#" (subs *src* (int b) (int e)))) (fn-macro-at? *src* (tk i) b)))))
 
 (defn- text-cut
   "The text from `b` to `e`, counted under `why`; one that holds an #if without its #endif, or the reverse, is cut, as the print has no
@@ -295,10 +311,16 @@
                                                       :else d))) 0 cs)))]
     (when *texts* (swap! *texts* update (if whole? (keyword why) (keyword (str kind "/conditional-cut"))) (fnil inc 0)))
     (if whole? (text-at b e)
-      (let [cuts (concat [[b b]] (map (fn [c] [(:off c) (:end c)]) cs) [[e e]])]
+      (let [cuts (concat [[b b]] (map (fn [c] [(:off c) (:end c)]) cs) [[e e]])
+            ;; the name before a cut line whose `(` stands after it, with its invocation: `(G)` (kept-name?)
+            closed (fn [^long x ^long y]
+                     (let [i (dec (tok-at y)) o (if (tk i) (tok-off i) -1)]
+                       (if (and (<= x o) (< o y) (< y e) (kept-name? i))
+                         (let [t ^String (text-at o y) n (count (str/trimr t))] (str (text-at x o) "(" (subs t 0 n) ")" (subs t n)))
+                         (text-at x y))))]
         (str/join "" (for [[[_ x] [y _]] (partition 2 1 cuts) :let [x (long x) y (long y)]
                            :when (and (< x y) (or (let [i (tok-at x)] (and (tk i) (< (tok-off i) y))) (seq (subseq *all-directives* >= x < y))))]
-                       (text-at x y)))))))
+                       (closed x y)))))))
 
 (def ^:dynamic *text-ends* "the end of each kept text, by the text itself (an IdentityHashMap)" nil)
 (defn- note-end! [f e] (when-let [^java.util.IdentityHashMap m *text-ends*] (.put m f e)) f)
@@ -1383,7 +1405,11 @@
                      (= (get-in sf [:range :end :offset]) (get-in (first (kids sf)) [:range :end :offset])))
               ;; an implicit conversion through a conversion function: the object as written
               (ex (first (kids sf)))
-              (callee-form (binding [*call-end* (when-not (macro-node? n) (second (rng n)))] (ex f)) (exs (args-of as)))))
+              (callee-form (let [x (binding [*call-end* (when-not (macro-node? n) (second (rng n)))] (ex f)) [b] (when (symbol? x) (rng f))]
+                             (if (and b (= (kind f) (kind sf)) (= (long b) (tok-off (tok-at b))) (kept-name? (tok-at b)))
+                               (vary-meta x assoc :c/paren true)
+                               x))
+                           (exs (args-of as)))))
           "CXXOperatorCallExpr"
           (let [op (operator-of n)
                 as (vec (args-of (rest (kids n))))
