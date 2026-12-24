@@ -11846,6 +11846,8 @@
       (boolean (and best (or (not (checking?)) (<= (long best) 1)) (>= (count tied) 2) (empty? (conv-specs id t))
                     (= 1 (count (distinct (map #(nth % 2) tied)))))))))
 
+(def ^:private ^:dynamic *ref-explicit* "cpp-ref-cast-1224: whether ref-conv-for takes explicit conversion functions, a cast's, [over.match.ref]/1.1." false)
+
 (defn- ref-conv-for
   "cpp-s14: the conversion function of class `id` whose result the reference type `t` binds to directly ([dcl.init.ref]
   /5.1.2 for an lvalue reference: an lvalue of a type `t` is reference-compatible with; /5.3.2 for an rvalue reference:
@@ -11858,7 +11860,7 @@
         tmpl (set (conv-specs id t))
         cands (for [fid (distinct (concat (conv-fns id) (conv-specs id t)))
                     :let [f (fnd fid) r (:ret (:ty f)) rt (:to r)]
-                    :when (and (not (:explicit f)) (or (not obj-c) (:cq f) (:cq (:ty f)))
+                    :when (and (or *ref-explicit* (not (:explicit f))) (or (not obj-c) (:cq f) (:cq (:ty f)))
                                (cx-refq-viable? f obj-cat)
                                (= (if (= :ref (:k t)) :ref :rref) (:k r)))
                     :let [same (= (arr-unq rt) (arr-unq pt))
@@ -16309,6 +16311,31 @@
                                {:op :reinterpret-lv :e e :ty pt :cat (if (= :rref (:k t)) :xv :lv)})))
     (abi/class? (abi/unq t)) {:op :temp-obj :init (init-for t [e] ctx :direct) :ty (abi/unq t) :cat :pr}
     :else (convert-scalar (rv e) t true)))
+
+(defn- ref-cast
+  "cpp-ref-cast-1224, the code generator: a cast, no reinterpret_cast, of `a` to the reference type `t` of an unrelated type:
+  static_cast binds the reference as `T r(a);` does, [expr.static.cast]/4, by a conversion function or to a temporary of the converted
+  value. It had been reinterpret_cast's: `static_cast<M &>(r)` of a class with `operator M &()` read r's own bytes, and
+  `static_cast<const long &>(i)` of an int eight bytes. A C-style or functional cast that binds nothing is reinterpret_cast's still,
+  [expr.cast]/4.4, `(int &)f` of a float; nil for a type the reference takes directly."
+  [ctx kind t a]
+  (when (and (not (checking?)) (abi/ref? t) (map? a) (or (map? (:ty a)) (= :fnset (:op a))) (#{"CXXStaticCastExpr" "CStyleCastExpr" "CXXFunctionalCastExpr"} kind))
+    (let [pt (:to t) a (if (and (= :rref (:k t)) (lv? a) (cx-bitfield-lv? a)) (rv a) a) ; (a bit-field: a temporary of its value)
+          fc (some-> (:ty a) class-id) tc (class-id pt) fu (some-> (:ty a) abi/non-ref abi/unq) tu (abi/unq pt)]
+      (when-not (or (and (abi/fn? tu) (not= :fnset (:op a)))
+                    (and fc tc (or (= fc tc) (abi/derived-from? fc tc) (abi/derived-from? tc fc)))
+                    (and (= (strip-cv fu) (strip-cv tu)) (not= :pr (:cat a)) (not (cx-bitfield-lv? a))))
+        (let [ex? (boolean (and fc (binding [*ref-explicit* true] (ref-conv-for fc t (:c (:ty a)) (gen-cat a)))))
+              i (try (binding [*ref-explicit* ex?] (init-for t [a] ctx :direct))
+                     (catch arbace.lang.ExceptionInfo e
+                       (when (or (= "CXXStaticCastExpr" kind) (re-find #"ambiguous" (str (.getMessage e)))) (throw e))))
+              ;; (the result is the reference's: its const, and an lvalue or an xvalue, [expr.static.cast]/1)
+              res #(cond-> % (not (abi/fn? tu)) (assoc :ty pt :cat (if (= :rref (:k t)) :xv :lv)))]
+          (case (:i i)
+            :bind (res (:e i))
+            :bind-temp (res {:op :temp :init (:init i) :ty (:ty i) :cat :xv})
+            nil nil
+            (fail :conversion "a cast to a reference bound by " (:i i))))))))
 
 (defn- scalar-list-cast
   "T{items...} of a non-class type `t` ([expr.type.conv]/2, [dcl.init.list]/3.10-3.11): no item, the value-initialized
@@ -21602,7 +21629,7 @@
                                             ;; member-specification, no complete-class context: [class.mem.general]/7)
                                             (and (:cx-sassert-member ctx) (:cls ctx) (contains? (set (cx-enclosing-classes (:cls ctx))) fc))))))
                           {:op :cast :ck :noop :e (rv a) :ty (abi/unq t) :cat :pr :cx-reinterpret true}
-                          (or rk (cast-expr ctx t a true))))]
+                          (or rk (ref-cast ctx (:kind n) t a) (cast-expr ctx t a true))))]
                 ;; (h-cpp-consteval, the checker: a reinterpret_cast's own conversion, marked for the constant evaluation)
                 (cond
                   (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (#{:cast :reinterpret-lv} (:op r))

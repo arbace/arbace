@@ -20,6 +20,7 @@
 # cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
 # cpp-this-param-1224: this-param-qualified and -override, an explicit object parameter where none may be, refused by name.
 # cpp-this-param-1224: param-dtor, a by-value parameter's destructor where the argument is a braced list, its class from a header.
+# cpp-ref-cast-1224: ref-cast-ambiguous, a C-style cast to a reference that two conversion functions bind, refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

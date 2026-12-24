@@ -36462,10 +36462,17 @@ dropped ones, with their reasons, is now asked: a refusal of an unknown type, na
 declaration of the name was dropped and why; a member of a class template whose definition was declined is refused where it is wanted (it had
 been an undefined reference at the link). And the silent case: a call decided among the candidates left, while a dropped one of the name in the
 same class or namespace takes that many arguments, refuses the program by name, if the declaration is still dropped at the analysis's end. In a
-requirement or a substitution a refusal would be an answer, so the choice is recorded there and refused after. Built as recommended, not
+requirement or a substitution a refusal would be an answer, so the choice is recorded there and refused after. The rule covers a call's choice alone;
+LIMITS.md lists the uses it does not see (a template, an enumeration's operator, an overrider, a conversion, a hidden name, a member asked for by a requirement). Built as recommended, not
 ruled by the user. No program of the census of headers and no sample tried meets it. Four causes of drops in `<unordered_map>` are cured: a name of three parts in a
 constant expression (`A::B::v`, split at its first `::`), a member of a partial specialization defined outside it, a friend class template named
 with its namespace, a condition that is a type and a braced list (`if constexpr (typename A::is_always_equal{})`, [expr.type.conv]).
+
+**A cast to a reference of an unrelated type** (cpp-ref-cast-1224; `ref-cast.cpp`, `hdr-invoke.cpp`, silent/ref-cast-ambiguous): static_cast binds the
+reference as `T r(a);` does ([expr.static.cast]/4), by a conversion function, an explicit one too, or to a temporary of the converted value, and
+its result has the reference's const. It had been taken for reinterpret_cast: `static_cast<M &>(r)` of a class with `operator M &()` read r's own
+bytes, so std::invoke of a member on std::ref(x) wrote into the wrapper, and `static_cast<const long &>(i)` of an int read eight. A C-style or
+functional cast is tried as static_cast first; one that binds nothing is reinterpret_cast's still, `(int &)f` of a float. An ambiguous one is refused.
 
 **A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
 enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
