@@ -362,8 +362,19 @@
 
 (defn- params-of [^java.lang.reflect.Executable m] (mapv class-desc (.getParameterTypes m)))
 
-(defn- world-method? [^Class c ^String name ps]
-  (let [ok (fn [ms] (some #(and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %))) ms))]
+(defn- world-method?
+  "Whether world class c has method name of descriptor desc by reflection, its result too (JVMS 5.4.3.3; jvm-resources-1224:
+  Math.abs(int) as a long's was called). A result wider than the method's found, but Object, is
+  taken: the JDK's bridge for a method overridden, which jrt's reflection does not list, or no method, not known here."
+  [^Class c ^String name ^String desc]
+  (let [[ps ret] (t/method-desc desc)
+        rc (when (str/starts-with? ret "L") (world-class (subs ret 1 (dec (count ret)))))
+        ret? (fn [^Class r]
+               (or (= ret (class-desc r))
+                   (and (class? rc) (not= rc Object) (.isAssignableFrom ^Class rc r))))
+        ok (fn [ms] (some #(and (= name (.getName ^java.lang.reflect.Method %)) (= ps (params-of %))
+                                (ret? (.getReturnType ^java.lang.reflect.Method %)))
+                          ms))]
     (boolean
       (or (ok (try (.getMethods c) (catch Throwable _ nil)))
           (loop [^Class x c]
@@ -371,10 +382,10 @@
           (when (.isInterface c) (ok (.getMethods Object)))))))
 
 (defn- env-has?
-  "Whether world class n (internal name) or a class above it declares member name (params ps) as the forms' analyzer sees
+  "Whether world class n (internal name) or a class above it declares member name (a method's or constructor's of descriptor desc) as the forms' analyzer sees
   the world (arbace.classes.env's class infos: the protected members jrt's reflection leaves out, Observable.setChanged,
   ByteArrayOutputStream.buf), which the lifted call or access then names."
-  [kind ^String n ^String name ps]
+  [kind ^String n ^String name ^String desc]
   (loop [todo [n] seen #{}]
     (if-let [x (peek todo)]
       (if (contains? seen x)
@@ -383,7 +394,7 @@
               hit (case kind
                     :field (some #(= name (:name %)) (:fields i))
                     (:method :ctor) (some #(and (= (if (= kind :ctor) "<init>" name) (:name %))
-                                               (= ps (first (t/method-desc (:desc %)))))
+                                               (= desc (:desc %)))
                                           (:methods i)))]
           (cond
             hit true
@@ -413,8 +424,8 @@
                     (= :none w) true
                     (class? w)
                     (case kind
-                      :method (or (world-method? w name ps) (env-has? :method n name ps))
-                      :ctor (or (boolean (some #(= ps (params-of %)) (.getDeclaredConstructors ^Class w))) (env-has? :ctor n name ps))
+                      :method (or (world-method? w name desc) (env-has? :method n name desc))
+                      :ctor (or (boolean (some #(= ps (params-of %)) (.getDeclaredConstructors ^Class w))) (env-has? :ctor n name desc))
                       :field (boolean (or (try (.getField ^Class w name) (catch Throwable _ nil))
                                           (loop [^Class x w]
                                             (when x (or (try (.getDeclaredField x name) (catch Throwable _ nil))
