@@ -511,15 +511,9 @@ struct S<'a>(&'a i32); trait T { type A; } impl T for i32 { type A = S; } fn mai
 // rf: lines
 #![allow(warnings)]
 struct S<'a>(&'a i32); async fn f(s: S) {} fn main() { } //~ E0726
-//# lt-x-e0726-async-trait
+//# lt-ok-async-trait
 // rf: bodies
 // rf: lines
-#![allow(warnings)]
-struct S<'a>(&'a i32); trait T { async fn f(s: S); } fn main() { } //~ E0726
-//# fault-rf-header-lifetimes-async-trait
-// rf: bodies
-// rf: lines
-// rf: fault rf-header-lifetimes
 #![allow(warnings)]
 struct S<'a>(&'a i32); trait T { async fn f(s: S); } fn main() { }
 //# lt-ok-async-written
@@ -527,3 +521,36 @@ struct S<'a>(&'a i32); trait T { async fn f(s: S); } fn main() { }
 // rf: lines
 #![allow(warnings)]
 struct S<'a>(&'a i32); trait T { async fn f(s: S<'_>); async fn g<'a>(s: S<'a>, t: &'a i32); } fn main() { }
+//# lt-x-e0726-async-trait-body
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a u8); trait T { async fn f(s: S) {} } fn main() { } //~ E0726
+//# lt-x-e0726-async-inherent
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a u8); struct Q; impl Q { async fn f(s: S) {} } fn main() { } //~ E0726
+//# lt-x-e0726-async-trait-impl
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a u8); struct Q; trait T { async fn f(s: S<'_>); } impl T for Q { async fn f(s: S) {} } fn main() { } //~ E0726
+//# lt-x-e0726-async-option
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a u8); async fn f(s: Option<S>) {} fn main() { } //~ E0726
+//# lt-ok-async-return
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a u8); async fn f(s: &u8) -> S { S(s) } fn main() { }
+//# lt-ok-async-closure
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a u8); fn main() { let c = async |s: S| {}; }
+//# fault-rf-header-lifetimes-async
+// rf: lines
+// rf: fault rf-header-lifetimes
+#![allow(warnings)]
+struct S<'a>(&'a u8); async fn f(s: S) {} fn main() { }
