@@ -6,8 +6,8 @@
   header there). Its two writers: j2g for the classes it translates (ClassInfo.Annots, j2g's
   out/class-registration), the interpreter for the classes it makes (Compiler$CF$Host.annotations,
   arbace.classes.interp). Each annotation is resolved alone (arbace.classes.analyze/*lenient*):
-  one whose type or values the world cannot resolve is left out, as AnnotationParser skips an
-  annotation of a type it cannot load."
+  one that names a class outside the world is written as a gap (!NAME MISSING), which jrt's answers refuse by name
+  where the annotation would show (java-reflect-1224). Any other error is one: it is not caught."
   (:require [arbace.string :as str]
             [arbace.classes.types :as t]
             [arbace.classes.analyze :as a]))
@@ -65,20 +65,19 @@
 
 (defn- visible
   "The RUNTIME-visible annotations of an analyzed list (a delay), each encoded, in the source's
-  order; an annotation that does not encode is left out. The source's order is the list's
+  order; one that names a class outside the world as a gap, !NAME MISSING. The source's order is the list's
   reversed: repr/java writes one ^{A ...} a declaration annotation, and the reader assocs each
   outer ^ map onto the inner one's (LispReader's MetaReader), so the last written comes first."
   [anns]
-  (keep #(when (:visible %) (try (enc-annotation %) (catch Exception _ nil)))
-        (reverse (binding [a/*lenient* true]
-                   (try (force anns) (catch Exception _ nil))))))
+  (keep #(when (:visible %)
+           (if-let [g (:gap %)] (str "!" (:name g) " " (:missing g)) (enc-annotation %)))
+        (reverse (binding [a/*lenient* true] (force anns)))))
 
 (defn- safe-ctor-desc
   "The descriptor of constructor mm of class n with its implicit parameters (the class file's,
-  which jrt's Constructor has: an inner class's outer instance, an enum's name and ordinal), else
-  its own."
+  which jrt's Constructor has: an inner class's outer instance, an enum's name and ordinal)."
   [n mm]
-  (try (a/ctor-real-desc n mm) (catch Exception _ (:desc mm))))
+  (a/ctor-real-desc n mm))
 
 (defn- ctor-lead
   "JCS351 (a): the count of constructor mm's leading implicit parameters (the outer instance, a superclass's outer
@@ -208,7 +207,7 @@
         :when (or (#{:method :ctor} (:kind mm)) (:mparams mm))
         :let [ctor (= :ctor (:kind mm))
               desc (if ctor (safe-ctor-desc n mm) (:desc mm))
-              [names? ps] (try (method-parameters n d mm) (catch Exception _ nil))]
+              [names? ps] (method-parameters n d mm)]
         :when (and ps (= (count ps) (count (first (t/parse-method-desc desc)))))]
     (apply str "W " (if ctor (str "C " (bin desc)) (str "M " (:name mm) " " (bin desc))) " " (count ps)
            (for [[nm f] ps] (str " " (if (and names? nm) (enc-string nm) "-") " " f)))))
@@ -239,7 +238,7 @@
   [n d]
   (boolean
     (when (= :interface (:kind d))
-      (let [anns (binding [a/*lenient* true] (try (force (:annotations d)) (catch Exception _ nil)))]
+      (let [anns (binding [a/*lenient* true] (force (:annotations d)))]
         (if-let [an (first (filter #(= "Ljavax/management/MXBean;" (:type %)) anns))]
           (let [v (get (:values an) "value")]
             (if (contains? v :const) (boolean (:val (:const v))) true))
@@ -358,25 +357,23 @@
 (defn type-annotations-bytes
   "The RuntimeVisibleTypeAnnotations attribute's info (num_annotations, then each type_annotation) of the analyzed
   type annotations anns (a delay of [{:type :visible :values :ref :path}]), its constants in pool, as hex; nil when
-  none is RUNTIME-visible or one does not encode (an annotation the world cannot resolve is left out, as
-  analyze's *lenient* leaves it out of the declaration annotations)."
+  none is RUNTIME-visible. An annotation that names a class outside the world is left out: the records are a class
+  file's own bytes, which have no place for a gap."
   [pool anns]
   ;; in the source's order, as javac writes them: the list's reversed (each location's annotations come from one
   ;; metadata map, whose order is the source's reversed, as visible's; the order across locations does not matter,
   ;; TypeAnnotationParser filters by location; queue 477: getAnnotations of a type use gave @A2 @A1 for @A1 @A2)
-  (let [vs (reverse (filter :visible (binding [a/*lenient* true] (try (force anns) (catch Exception _ nil)))))]
+  (let [vs (reverse (filter #(and (:visible %) (not (:gap %))) (binding [a/*lenient* true] (force anns))))]
     (when (seq vs)
-      (try
-        (let [out (java.io.ByteArrayOutputStream.)]
-          (u2 out (count vs))
-          (doseq [an vs]
-            (target-info out (:ref an))
-            (type-path out (or (:path an) ""))
-            (type-ann-body out pool an))
-          (let [bs (.toByteArray out) sb (StringBuilder.)]
-            (doseq [b bs] (.append sb (subs (Integer/toHexString (+ 0x100 (bit-and (long b) 0xFF))) 1)))
-            (.toString sb)))
-        (catch Exception _ nil)))))
+      (let [out (java.io.ByteArrayOutputStream.)]
+        (u2 out (count vs))
+        (doseq [an vs]
+          (target-info out (:ref an))
+          (type-path out (or (:path an) ""))
+          (type-ann-body out pool an))
+        (let [bs (.toByteArray out) sb (StringBuilder.)]
+          (doseq [b bs] (.append sb (subs (Integer/toHexString (+ 0x100 (bit-and (long b) 0xFF))) 1)))
+          (.toString sb))))))
 
 (defn type-annotation-lines
   "JCS271 (b): the Y records (a class's, its methods', constructors' and fields' RuntimeVisibleTypeAnnotations, as
@@ -416,19 +413,17 @@
   (when-let [d (a/decl n)]
     (binding [a/*lenient* true]
       (let [lines (concat
-                    (try (doall (attribute-lines n d members)) (catch Exception _ nil))
+                    (doall (attribute-lines n d members))
                     (when (and throws (not members))
-                      (try (doall (throws-lines n d)) (catch Exception _ nil)))
+                      (doall (throws-lines n d)))
                     (when (and signatures (not members))
-                      (try (doall (signature-lines n d)) (catch Exception _ nil)))
-                    (try (doall (type-annotation-lines n d members)) (catch Exception _ nil))
+                      (doall (signature-lines n d)))
+                    (doall (type-annotation-lines n d members))
                     (for [x (visible (:annotations d))] (str "T " x))
                     (when (= :annotation (:kind d))
                       (for [mm (:methods d)
-                            :when (and (= :method (:kind mm)) (:has-default mm))
-                            :let [v (try (enc-value (a/element-default mm)) (catch Exception _ nil))]
-                            :when v]
-                        (str "D " (:name mm) " " v)))
+                            :when (and (= :method (:kind mm)) (:has-default mm))]
+                        (str "D " (:name mm) " " (enc-value (a/element-default mm)))))
                     (when members
                       (concat
                         (for [mm (:methods d)
@@ -446,7 +441,7 @@
                                     ;; JCS351 (a): a constructor's by javac's descriptor, its indices after the
                                     ;; leading implicit parameters (the JDK's getParameterAnnotations)
                                     desc (if ctor (safe-ctor-desc n mm) (:desc mm))
-                                    lead (if ctor (try (ctor-lead n mm) (catch Exception _ 0)) 0)]
+                                    lead (if ctor (ctor-lead n mm) 0)]
                               [i pa] (map-indexed vector (:param-annotations mm))
                               x (visible pa)]
                           (str "P " (if ctor "<init>" (:name mm)) " " (bin desc) " " (+ lead i) " " x))

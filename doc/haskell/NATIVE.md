@@ -224,6 +224,14 @@ pragmas of the module's text, unlit's for a literate one), and the native reader
   base unit) and its package database (`package.conf.d/*.conf`: names, versions, ids, dependencies,
   include directories), so the dump's configuration has the helper's keys `:ghc-unit`, `:target`,
   `:os`, `:arch` for every module, and `:cpp` is the native reader's own record of its run.
+  `-optP` is a hasArg flag, its option attached (`-optP-C`) or the next argument (`-optP -C`;
+  `driver/opt-p-args`). Of its options the native CPP takes `-D` and `-U` as defines, `-C` (`:comments`:
+  a text line's comments kept, their newlines moving the output's line on) and `-ffreestanding`
+  (`:freestanding`: `__STDC_HOSTED__` 0, no `stdc-predef.h` preinclude); another is refused by name,
+  `{:class :cpp-option}` (`driver/cpp-options`; hs-attach-14-1224, GHC's testsuite's driver/T3389.hs). A `-D`
+  or `-U` with no name takes the next option as its name, as gcc's driver does (`-optP-D -optPX` is `-DX`), one at
+  the end refused in gcc's words ("argument to '-D' is missing"); a bare `-optP` at the end is refused in GHC's,
+  "missing argument for flag: -optP" (read-print-diff-3-1224; both had been empty).
 
   One choice is canonical where GHC's is not knowable: GHC writes the `MIN_VERSION` header's blocks,
   and closes the preload units from the `-package` flags, in the order of its unit map's keys, the
@@ -337,7 +345,10 @@ level's `roundtrip --text` path). The helper's dump --full has, besides mode `:l
 - `(hsdump/tokens ...)`, GHC's lexer's tokens of the module's file (lexTokenStream: the raw token
   stream, comments as tokens, `{-# LINE #-}` pragmas not applied; the native lexer's `tokens`), the
   layout's zero-width ones left out, a comment's marked `:c`; a literate module's text that unlit
-  leaves out as comments (`literate-tokens`, the helper's literateTokens);
+  leaves out as comments (`literate-tokens`, the helper's literateTokens), also inside a token GHC read
+  across those lines (a block comment, a string gap over bird tracks), which mode :full's converter drops
+  (`full/uncovered`, hs-attach-14-1224: the token's text holds them; the dump stays the helper's), for a
+  literate module's dump alone (`:unlit`; read-print-diff-3-1224: another's overlap a lexer's fault, refused loudly);
 - for a module with `{-# LINE #-}` pragmas of its own (an `.hsc` module's hsc2hs output, alex's
   and happy's output), physOf's places (R6, HR25: `phys-of`): GHC's positions, which the pragmas put
   in the `.hsc` (or the `.x`) where an expanded construct makes more lines than it had, remapped to

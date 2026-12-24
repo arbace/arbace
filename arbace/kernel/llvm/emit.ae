@@ -289,6 +289,9 @@
         :underflow (no :float "the " (name t) " constant " text " (it underflows a " (name t) ")")
         (Double/doubleToRawLongBits (double v))))
     (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text) (Double/doubleToRawLongBits (Double/parseDouble text))
+    ;; a C99 hex literal (LLLexer's HexFPLiteral, read since a656's item 8 on llvm-verify-1224), rounded once at the type
+    (and (#{'float 'double} t) (re-matches #"[-+]?0x[0-9A-Fa-f]+\.[0-9A-Fa-f]*[pP][-+]?[0-9]+" text))
+    (Double/doubleToRawLongBits (if (= t 'float) (double (Float/parseFloat text)) (Double/parseDouble text)))
     :else (no :float "the constant " text)))
 
 (defn- f80-hex
@@ -1229,7 +1232,8 @@
 ;; :layout-any (another data layout taken whatever the module observes); llvm-direct-real-1223's, on llvm-real.ll: :vlane-first (each
 ;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
 ;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll; llvm-direct-cures-1223's :fpclass-quiets (a float stored for
-;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll; x87-inf-1224's
+;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll; llvm-silent-1224's
+;; :sext-held (a variadic argument marked signext passed as held, zero-extended), on llvm-sext-va.ll; x87-inf-1224's
 ;; :wide-native-as-is (a classification native given an x86_fp80 called as before, reading its double), on llvm-fp80-classify.ll
 (def ^:dynamic *eh-mutant* nil)
 
@@ -1327,6 +1331,14 @@
                 (for [[i v1] lanes :when (not (zero-sym? v1))]
                   (list 'x (lane-enode et (lane-at (list 'fp off) i ls) (opnd v1 et))))))
      off]))
+
+(defn- lane-of
+  "A shuffle mask's lane i (of the mask m): its integer, an undefined one (undef, poison: any lane, LangRef's) 0; else refused by
+  name (llvm-silent-1224, W6: any other was taken as lane 0, a hex integer's `(int \"u0x1\")` among them)."
+  [i m]
+  (cond (integer? i) (long i)
+        (zero-sym? i) 0
+        :else (no :vector "a shuffle mask's lane " (pr-str i) " in " (pr-str m))))
 
 (defn- vec-src
   "A vector operand v of type t: [STATEMENTS ADDRESS] (a constant's place filled once by the statements)."
@@ -1430,8 +1442,8 @@
                           [pa an] (vec-src a t) [pb bn] (vec-src b t)
                           ;; an undefined lane (poison, undef) taken as lane 0, as the lowering's shuffle-indices
                           ix (cond (zero-sym? m) (repeat k 0)
-                                   (and (seq? m) (= 'vector (first m))) (map (fn [[_ i]] (if (integer? i) (long i) 0)) (rest m))
-                                   (and (seq? m) (= 'splat (first m))) (repeat k (let [i (peek (second m))] (if (integer? i) (long i) 0)))
+                                   (and (seq? m) (= 'vector (first m))) (map (fn [[_ i]] (lane-of i m)) (rest m))
+                                   (and (seq? m) (= 'splat (first m))) (repeat k (lane-of (peek (second m)) m))
                                    :else (no :vector "a shuffle mask " (pr-str m)))]
                       (vec (concat pa pb (for [[j i] (map-indexed vector ix)]
                                            (put et j (if (< (long i) n) (get t an i) (get t bn (- (long i) n))))))))
@@ -1518,6 +1530,8 @@
          (or (and (global-ref? callee) (contains? setjmp-names (gname callee)))
              (and (symbol? callee) (contains? (:sj-regs @*fn*) callee))))))
 
+(declare inst-opts)
+
 (def ^:private wide-natives
   ;; x87-inf-1224: the classification natives of ci's table (go/arbace/ci/builtins.ae), each reading its operands as doubles (an
   ;; Arg's F), and the indices of the operands each classifies (C's builder's native-classifiers)
@@ -1566,6 +1580,8 @@
         wn (when (and gn (contains? wide-natives gn) (not= rt 'void)) (wide-native-call gn args rt))]
     (when (and (seq? callee) (= 'asm (first callee)))
       (if (and (= "" (second callee)) (= rt 'void)) nil (no :asm "inline assembly")))
+    ;; llvm-silent-1224 (R2): an operand bundle that changes what the call does (clang.arc.attachedcall, ptrauth, preallocated, ...)
+    (when-let [b (lower/unknown-bundle (:bundles (inst-opts x)))] (no :bundle "the operand bundle " (pr-str b)))
     (cond
       (and (seq? callee) (= 'asm (first callee))) []
       (and gn (str/starts-with? gn "llvm."))
@@ -1591,6 +1607,17 @@
                      :else (let [r (fold callee 'ptr)]
                              (if (= :fn (first r)) (list 'fnref (fn-ref (second r))) (no :call "a call of " (pr-str callee)))))
             as (mapv arg-node args)
+            ;; llvm-silent-1224 (W5): a variadic argument of fewer than 32 bits marked signext sign-extended, as the attribute
+            ;; asks the caller (LangRef's "Parameter Attributes"; x86-64's ABI: to 32 bits) and the lowering's does; held
+            ;; zero-extended, a printf's %d of i8 signext -1 had read 255
+            fixed (when (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2))) (count (remove #{'&} (nth ty 2))))
+            as (if (and fixed (not= *eh-mutant* :sext-held))
+                 (vec (map-indexed (fn [i an] (let [a (nth args i) w (int-bits (first a))]
+                                                (if (and (>= (long i) (long fixed)) w (< (long w) 32) (some #{:signext} a) (= 'ai (first an)))
+                                                  (list 'ai (sx w (second an)))
+                                                  an)))
+                                   as))
+                 as)
             ;; a va_list passed to libc's v* functions is its address, ci's va_list being x86-64's struct since after-tag 276, as the
             ;; lowering has it (native-runtime-1222: this gave its overflow_arg_area until then, right for the va_list ci had
             ;; before; the mutant :vlist-area still does)
@@ -2109,63 +2136,37 @@
   "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands} and, when it has any, :cdtors, the builder's shape. Refuses with
   {:direct/class CLASS}."
   [forms]
-  (let [;; a target extension type as its layout type (queue 867, the lowering's small-tails for ci: target-types-out)
+  (let [;; each hex integer literal, which repr/llvm keeps as `(int "u0x..")`, as its value, as the lowering takes it
+        ;; (llvm-silent-1224, W6 and R3: refused as an unknown constant, a switch's case a throw, a shuffle mask's lane 0)
+        forms (mapv @#'lower/hex-ints forms)
+        ;; a target extension type as its layout type (queue 867, the lowering's small-tails for ci: target-types-out)
         forms (if (some #(and (seq? %) (= 'target (first %)) (string? (second %))) (tree-seq coll? seq forms))
                 (try (mapv @#'lower/target-types-out forms)
                      (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :type (.getMessage e)) (throw e))))
                 forms)
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
-        dl (some #(when (= (first %) 'llvm/datalayout) (second %)) forms)
+        ;; the last `target datalayout`, as LLParser keeps it (llvm-silent-1224, W3)
+        dl (last (keep #(when (= (first %) 'llvm/datalayout) (second %)) forms))
         ;; another data layout: refused unless the module observes nothing the two lay out otherwise (queue 867, the lowering's
         ;; layout-neutral? for ci, small-tails)
-        _ (when (and dl (not= dl expected-layout) (not= *eh-mutant* :layout-any)
-                     (not (try (@#'lower/layout-neutral? forms types dl)
-                               (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) false (throw e))))))
-            (no :datalayout "the data layout " dl))
-        ;; llvm-direct-real-1223 (a300's D2, a reader's D2a-d and AS1): an address space's pointer size and index width
-        ;; (pN:SIZE:ABI[:PREF[:IDX]], p and p0 address space 0's, IDX the size when absent; the last spec of an address space wins,
-        ;; as LLVM's; one with none takes address space 0's, 64 without), read from the data layout whatever it is, clang's own
-        ;; included (x86-64's p270 and p271, __ptr32's 32-bit pointers). Refused by name: an address space other than 0 that the
-        ;; module names, in a pointer type or an `:addrspace` attribute (a global's, a function's, a call's), whose pointers are not
-        ;; 64 bits wide (ci's every pointer is; address space 0's size is layout-neutral?'s, above), and an address space whose
-        ;; index width is not 64 that a getelementptr's base or
-        ;; a ptrtoaddr's operand is in (LLVM computes the gep's offset at that width, truncated and sign-extended, and
-        ;; ptrtoaddr's result that wide; ci at 64)
+        ;; (its review's N1: the refusal names its reason, layout-differs', an address space's 32-bit pointers in the words of the
+        ;; check below; F2: a missing one of another triple, missing-layout's)
+        _ (when (and dl (not= dl expected-layout) (not= *eh-mutant* :layout-any))
+            (when-let [why (try (lower/layout-differs forms types dl)
+                                (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (.getMessage e) (throw e))))]
+              (no :datalayout why " (the data layout " dl ")")))
         _ (when (not= *eh-mutant* :layout-any)
-            (let [specs (reduce (fn [m s]
-                                  (if-let [[_ as size _ _ _ idx] (re-matches #"p([0-9]*):([0-9]+):([0-9]+)(:([0-9]+))?(?::([0-9]+))?" s)]
-                                    (assoc m (if (= "" as) 0 (Long/parseLong as))
-                                           [(Long/parseLong size) (Long/parseLong (or idx size))])
-                                    m))
-                                {} (if dl (str/split dl #"-") []))
-                  spec (fn [as] (get specs as (get specs 0 [64 64])))
-                  ;; the address spaces a form names: its pointer types' (ptr is 0's, (ptr N) N's) and its attributes'
-                  ;; (`:addrspace N`, a global's, a function's, a call's: ad027's note 1)
-                  spaces (fn spaces [x] (cond (= 'ptr x) #{0}
-                                              (and (seq? x) (= 'ptr (first x)) (integer? (second x))) #{(long (second x))}
-                                              (coll? x) (reduce into (into #{} (keep (fn [[k v]] (when (and (= :addrspace k) (integer? v)) (long v))))
-                                                                           (partition 2 1 x))
-                                                        (map spaces x))
-                                              :else #{}))
-                  ptr-type? (fn [t] (let [e (if (and (seq? t) (= 'vector (first t))) (last t) t)]
-                                      (or (= 'ptr e) (and (seq? e) (= 'ptr (first e))))))
-                  ;; a gep's base (its first operand [TYPE VALUE] of a pointer type: the source element type is no operand,
-                  ;; D2d) and a ptrtoaddr's operand
-                  indexed (reduce into (sorted-set)
-                                  (for [x (tree-seq coll? seq forms) :when (seq? x)]
-                                    (case (first x)
-                                      getelementptr (if-let [b (first (filter #(and (vector? %) (= 2 (count %)) (ptr-type? (first %))) (rest x)))]
-                                                      (spaces (first b)) #{})
-                                      ptrtoaddr (spaces (second x))
-                                      #{})))
-                  wide (first (filter #(and (not= 0 (long %)) (not= 64 (long (first (spec %))))) (sort (spaces forms))))
-                  narrow (first (filter #(not= 64 (long (second (spec %)))) indexed))]
-              (cond
-                wide (no :datalayout "a pointer of " (first (spec wide)) " bits in address space " wide " (the data layout " dl ")")
-                narrow (no :datalayout "a pointer's index width of " (second (spec narrow)) " bits"
-                           (when-not (zero? (long narrow)) (str " in address space " narrow)) " (the data layout " dl ")"))))
+            (when-let [why (lower/missing-layout forms dl)] (no :datalayout why)))
+        ;; llvm-direct-real-1223 (a300's D2, a reader's D2a-d and AS1): an address space whose pointers are not 64 bits wide, one the
+        ;; layout does not resolve, or a gep's or ptrtoaddr's whose index width is not 64, refused by name (lower's space-differs,
+        ;; both roads' since llvm-composed-layout-1224)
+        _ (when (not= *eh-mutant* :layout-any)
+            (when-let [why (lower/space-differs forms dl)] (no :datalayout why)))
         _ (when (some #(= (first %) 'llvm/module-asm) forms) (or-absent :module "" #(no :asm "module asm") (fn [_ _])))
-        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
+        _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))
+        ;; llvm-silent-1224 (R1): prefix data (bytes before a function's entry, LangRef's "Prefix Data") and prologue data (code run
+        ;; at its entry), which both roads dropped: refused by name
+        _ (when-let [f (lower/prefix-or-prologue forms)] (no :prefix "the prefix or prologue data of " (gname (second f))))]
     (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
       (let [unw (boolean (or *unwind-all* (unwinds? forms)))
             globals (into {}
@@ -2548,15 +2549,27 @@
   WORK/composed/ID.nodes). The direct side runs first and its program is let go before the composed side's is linked. ctx's
   :mutant binds *eh-mutant* (the controls')."
   [ctx ^String id ^String path]
-  (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))
-        eh (boolean (unwinds? forms))
-        fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
-                (catch arbace.lang.ExceptionInfo e
-                  (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
-    (if (:refused fr)
-      [:refused (:refused fr) nil 0]
-      (let [[v why n back] (direct-side ctx id fr eh)]
-        [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
+  ;; llvm-verify-1224: the module read through LLVM's checks (arbace.llvm.run/read-module): one LLVM refuses is refused by name,
+  ;; verify and LLVM's words, and the composed side's lowering does not check it again; a crash of the checks is the verifier's
+  ;; fault, never LLVM's refusal: the status :verifier-crash, apart (as :throw is)
+  (let [forms (try ((requiring-resolve 'arbace.llvm.run/read-module) path)
+                   (catch arbace.lang.ExceptionInfo e
+                     (case (:llvm/refused (ex-data e))
+                       :verify {:status :refused :why (str "verify: " (.getMessage e))}
+                       :verify-crash {:status :verifier-crash :why (.getMessage e)}
+                       (throw e))))]
+    (if (map? forms)
+      [(:status forms) (:why forms) nil 0]
+      (let [eh (boolean (unwinds? forms))
+            fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
+                    (catch arbace.lang.ExceptionInfo e
+                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
+        (if (:refused fr)
+          [:refused (:refused fr) nil 0]
+          (let [[v why n back] (direct-side ctx id fr eh)]
+            [v why (with-bindings {(requiring-resolve 'arbace.llvm.run/*verify*) false}
+                     (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))))
+             n]))))))
 
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its

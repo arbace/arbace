@@ -53,7 +53,7 @@ pwrite and put back (the program's threads run one at a time).
 
       (return n werr))))
 
-(go/const ^{:doc "hostLazy is whether hostAlloc's memory costs nothing until it is touched.\n"} hostLazy true)
+(go/const ^{:val true :doc "hostLazy is whether hostAlloc's memory costs nothing until it is touched.\n"} hostLazy true)
 
 (go/func hostAlloc "hostAlloc is size zero bytes of the host's demand-zero memory (Reserve, queue 311): an anonymous private MAP_NORESERVE\nmapping, whose pages the host allocates at their first touch; nil when the host refuses it.\n" ^{:tag (slice byte)} [^uint64 size]
   (let [(values b err) (syscall/Mmap -1 0 (conv int size) (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON syscall/MAP_NORESERVE))]
@@ -121,6 +121,11 @@ one; F_SETLKW waits).
     (when wait
       (set! cmd syscall/F_SETLKW))
     (syscall/FcntlFlock (conv uintptr (hostFd f)) cmd (addr fl))))
+
+(go/func hostEndLocks "hostEndLocks ends the process's record locks on f's file, as the close of any descriptor of it does: one more of the host's, closed.
+" [^{:tag (* os/File)} f]
+  (when [(values fd err) (syscall/Dup (hostFd f))] (== err nil)
+    (syscall/Close fd)))
 
 (go/func hostGetLk "hostGetLk is fcntl's F_GETLK on f's host description (queue 550): lk struct flock's l_type, l_whence, l_start, l_len
 and l_pid in and out, as Linux answers it: F_UNLCK when no other process holds a conflicting lock (the program's own never conflict),
@@ -297,6 +302,7 @@ set-id and sticky ones too, less the host process's umask, which is the program'
       (set! gf bit-or syscall/O_SYNC))
     (case [(!= (bit-and flags oDsync) 0)]
       (set! gf bit-or syscall/O_DSYNC)))
+  (set! gf bit-or (bit-and flags oTmpfile)) ; its own bit one on every machine, O_DIRECTORY above
   (os/OpenFile path gf (fileMode mode)))
 
 (go/func hostOpenFifo "hostOpenFifo opens a FIFO, never waiting for its other end (Sys.openFifo): O_NONBLOCK on the host's open, where a writer without
@@ -554,3 +560,106 @@ no room for a copy.
       (when (!= (bit-and h large) 0)
         (set! fl bit-or oLargefile)))
     fl))
+
+(go/func hostPresent "hostPresent is whether the page b of a file's mapping is the file's still, not one past its end (MADV_POPULATE_READ: EFAULT where a load would
+be a SIGBUS). Another error says nothing of the file's end (a kernel without it, no memory): the page is taken as there, and an access that
+faults all the same is Go's own fault, aloud.\n" ^bool [^{:tag (slice byte)} b]
+  (let [(values _ _ e) (syscall/Syscall syscall/SYS_MADVISE (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) (conv uintptr (len b)) 22)]
+    (!= e syscall/EFAULT)))
+
+(go/func hostMsync "hostMsync is the host's msync(MS_SYNC) of the file's mapping b.\n" ^error [^{:tag (slice byte)} b]
+  (let [(values _ _ e) (syscall/Syscall syscall/SYS_MSYNC (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) (conv uintptr (len b)) 4)]
+    (when (!= e 0)
+      (return e))
+    nil))
+
+(go/func hostGrow "hostGrow is a mapping of size bytes that goes on from where b, whole pages of a file's mapping, begins in the file, with b's pages (a private
+one's own copies too), which leave b; b stays mapped (its bytes the file's again), for hostFree. Two mremaps: the pages to a mapping of
+their own (MREMAP_DONTUNMAP), and that one made longer.
+" [^{:tag (slice byte)} b ^uint64 size] :results [(slice byte) error]
+  (let [n (conv uintptr (len b))
+        (values t _ e) (syscall/Syscall6 syscall/SYS_MREMAP (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) n n 5 0 0)] ; MAYMOVE, DONTUNMAP
+    (when (!= e 0)
+      (return nil e))
+    (let [(values r _ ^:assign e) (syscall/Syscall6 syscall/SYS_MREMAP t n (conv uintptr size) 1 0 0)]
+      (when (!= e 0)
+        (syscall/Syscall syscall/SYS_MUNMAP t n 0)
+        (return nil e))
+      (return (unsafe/Slice (deref (conv (* (* byte)) (conv unsafe/Pointer (addr r)))) (conv int size)) nil))))
+
+(go/func hostIdent "hostIdent is the regular file fi's device, inode and size (ok false: it is none).\n" [^os/FileInfo fi] :results [^uint64 dev ^uint64 ino ^uint64 size ^bool ok]
+  (let [(values st is) (assert (* syscall/Stat_t) (.Sys fi))]
+    (when (or (not is) (not (.IsRegular (.Mode fi))))
+      (return 0 0 0 false))
+    (return (conv uint64 (.-Dev st)) (.-Ino st) (conv uint64 (.-Size st)) true)))
+
+(go/func hostPlaced "hostPlaced is the host's preadv2 (read) or pwritev2 of b at off (-1: the description's own place) with the RWF_ flags.\n"
+  [^{:tag (* os/File)} f ^bool read ^{:tag (slice byte)} b ^int64 off ^int flags] :results [int error]
+  (let [iov (make (slice uintptr) 2)
+        ^uintptr n 287] ; asm-generic's numbers
+    (when (== runtime/GOARCH "amd64")
+      (set! n 328))
+    (when read
+      (dec! n))
+    (when (> (len b) 0)
+      (aset iov 0 (conv uintptr (conv unsafe/Pointer (addr (aget b 0))))))
+    (aset iov 1 (conv uintptr (len b)))
+    (while true
+      (let [(values r _ e) (syscall/Syscall6 n (conv uintptr (hostFd f)) (conv uintptr (conv unsafe/Pointer (addr (aget iov 0)))) 1 (conv uintptr off) 0 (conv uintptr flags))]
+        (runtime/KeepAlive b)
+        (when (== e syscall/EINTR)
+          (continue))
+        (when (!= e 0)
+          (return 0 e))
+        (return (conv int r) nil)))
+    (return 0 nil)))
+
+(go/func hostFallocate "hostFallocate is the host's fallocate of f.\n" ^error [^{:tag (* os/File)} f ^int mode ^int64 off ^int64 n]
+  (while true
+    (let [err (syscall/Fallocate (hostFd f) (conv uint32 mode) off n)]
+      (when (!= err syscall/EINTR)
+        (return err))))
+  nil)
+
+(go/func hostCopyRange "hostCopyRange is the host's copy_file_range of n bytes from f to g, from at's places where own says so, else from the descriptions' own.\n"
+  [^{:tag (* os/File)} f ^{:tag (* os/File)} g ^{:tag (* (array 2 int64))} at ^bool ownIn ^bool ownOut ^uint64 n] :results [int64 error]
+  (let [^uintptr nr 285 ; asm-generic's numbers
+        pos (deref at)
+        ^unsafe/Pointer in nil
+        ^unsafe/Pointer out nil]
+    (when (== runtime/GOARCH "amd64")
+      (set! nr 326))
+    (when ownIn
+      (set! in (conv unsafe/Pointer (addr (aget pos 0)))))
+    (when ownOut
+      (set! out (conv unsafe/Pointer (addr (aget pos 1)))))
+    (while true
+      (let [(values r _ e) (syscall/Syscall6 nr (conv uintptr (hostFd f)) (conv uintptr in) (conv uintptr (hostFd g)) (conv uintptr out) (conv uintptr n) 0)]
+        (when (== e syscall/EINTR)
+          (continue))
+        (when (!= e 0)
+          (return 0 e))
+        (return (conv int64 r) nil)))
+    (return 0 nil)))
+
+(go/func hostRename "hostRename is the host's renameat2 with flags.\n" ^error [^string from ^string to ^int flags]
+  (let [(values a err) (syscall/BytePtrFromString from)]
+    (when (!= err nil)
+      (return err))
+    (let [(values b ^:assign err) (syscall/BytePtrFromString to)]
+      (when (!= err nil)
+        (return err))
+      (let [^uintptr n 276
+            at -100]
+        (when (== runtime/GOARCH "amd64")
+          (set! n 316))
+        (let [(values _ _ e) (syscall/Syscall6 n (conv uintptr at) (conv uintptr (conv unsafe/Pointer a)) (conv uintptr at) (conv uintptr (conv unsafe/Pointer b)) (conv uintptr flags) 0)]
+          (when (!= e 0)
+            (return e))
+          nil)))))
+
+(go/func hostNofile "hostNofile is the host process's RLIMIT_NOFILE, soft and hard. Go's runtime has raised the soft one to the hard one by then, so the two are one.\n" [] :results [uint64 uint64]
+  (let [^{:tag syscall/Rlimit} rl (zero syscall/Rlimit)]
+    (when (!= (syscall/Getrlimit syscall/RLIMIT_NOFILE (addr rl)) nil)
+      (return 1024 4096))
+    (return (.-Cur rl) (.-Max rl))))

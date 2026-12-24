@@ -22,6 +22,7 @@
 ;; The dump's shapes
 
 (defn- head [x] (when (seq? x) (first x)))
+(defn- rest-form? "A struct expression's `..` with nothing after it: StructRest::Rest, with its span" [r] (or (= 'Rest r) (= 'Rest (head r))))
 (defn- fv [x k]
   (when (seq? x)
     (loop [s (rest x)]
@@ -59,47 +60,40 @@
 (def ^:dynamic *std-lts* {})        ; std's types: def path -> number of lifetime parameters (RFP10: the helper's --std-names data)
 (def ^:dynamic *anon-index* nil)    ; RF13c: a fn's anonymous constants (AST AnonConst forms) -> their `{constant#N}` disambiguator
 
+(declare anon-consts-index-of)
+
 (defn- anon-consts-index
   "RF13c: the DefCollector's AnonConst and InlineConst definitions under a fn item, in its walk order (generics, the
   signature, the body; an array length, a repeat count, a const block, a braced const argument), each its parent's
   `{constant#N}`: identity map from the AST form to N. A closure's, a nested item's and an anonymous constant's own
   contents have other parents."
-  [f]
-  ;; RF13e: an anonymous constant's own anonymous constants are its children (`f::{constant#0}::{constant#0}`: offset_of!'s
-  ;; inline const in an inline const), each mapped to its path of disambiguators from the fn
-  (let [m (java.util.IdentityHashMap.)]
-    (letfn [(w [x pre n]
-              (cond (seq? x)
-                    (case (first x)
-                      AnonConst (let [path (conj pre (swap! n inc))]
-                                  (.put m x path)
-                                  (let [n2 (atom -1)] (doseq [y (rest x)] (w y path n2))))
-                      Item nil
-                      (if (and (= 'Expr (first x)) (= 'Closure (head (fv x :kind))))
-                        nil
-                        (doseq [y (rest x)] (w y pre n))))
-                    (vector? x) (doseq [y x] (w y pre n))
-                    :else nil))]
-      (let [n (atom -1)] (w (fv f :generics) [] n) (w (fv f :sig) [] n) (w (fv f :body) [] n)))
-    m))
+  [f] (anon-consts-index-of [(fv f :generics) (fv f :sig) (fv f :body)]))
 
 (defn- anon-consts-index-of
-  "queue 542: anon-consts-index over the forms XS of an item that is not a fn (a const's generics, type and value; a static's)"
+  "queue 542: anon-consts-index over the forms XS of an item that is not a fn (a const's generics, type and value; a static's).
+  RF13e: an anonymous constant's own anonymous constants are its children (`f::{constant#0}::{constant#0}`: offset_of!'s
+  inline const in an inline const), each mapped to its path of disambiguators from the item.
+  rust-numbering-1224: a macro call's output after the text around it, each output in the order expanded (expand's of-fragment);
+  a closure's own from the closure"
   [xs]
   (let [m (java.util.IdentityHashMap.)]
-    (letfn [(w [x pre n]
-              (cond (seq? x)
-                    (case (first x)
-                      AnonConst (let [path (conj pre (swap! n inc))]
-                                  (.put m x path)
-                                  (let [n2 (atom -1)] (doseq [y (rest x)] (w y path n2))))
-                      Item nil
-                      (if (and (= 'Expr (first x)) (= 'Closure (head (fv x :kind))))
-                        nil
-                        (doseq [y (rest x)] (w y pre n))))
-                    (vector? x) (doseq [y x] (w y pre n))
-                    :else nil))]
-      (let [n (atom -1)] (doseq [x xs] (w x [] n))))
+    (letfn [(under [xs]   ; the constants of XS and none within another, in the order made; a closure's are numbered on the way, from 0
+              (let [acc (java.util.ArrayList.)]
+                (letfn [(w [x frag]
+                          (cond (seq? x) (let [frag (long (or (:rf-fragment (meta x)) frag))]
+                                           (cond (= 'AnonConst (first x)) (.add acc [frag x])
+                                                 (= 'Item (first x)) nil
+                                                 (and (= 'Expr (first x)) (= 'Closure (head (fv x :kind)))) (number (rest x) [])
+                                                 :else (doseq [y (rest x)] (w y frag))))
+                                (vector? x) (doseq [y x] (w y frag))
+                                :else nil))]
+                  (doseq [x xs] (w x 0)))
+                (map second (sort-by first (vec acc)))))
+            (number [xs pre]
+              (doseq [[i x] (map-indexed vector (under xs))]
+                (.put m x (conj pre i))
+                (number (rest x) (conj pre i))))]
+      (number xs []))
     m))
 
 (defn- next-id [] (when *owner* [(first @*owner*) (second (swap! *owner* update 1 inc))]))
@@ -138,25 +132,19 @@
                    (if (= 'TokenStream (head ts)) (second ts) ts)))))))
 
 (defn- repr-ints
-  "The N of each `NAME(N)` of a repr attribute A, in order, an integer literal as Rust writes it (rust-silent-1224: `align(0x10)` and
-  `align(1_6)` were read as no alignment at all)"
+  "Of each `NAME` and `NAME(N)` of a repr attribute A, in order, its N's text, nil for `NAME` alone; an integer literal as Rust writes it
+  (rust-silent-1224: `align(0x10)` and `align(1_6)` were read as no alignment at all)"
   [a nm]
-  (for [[_ n] (re-seq (re-pattern (str "\\(Ident \"" nm "\" No\\)[\\s\\S]*?:symbol \"([0-9][0-9A-Za-z_]*)\"")) (pr-str (attr-args a)))
-        :let [n (str/lower-case (str/replace n "_" ""))]]
-    (cond (= *fault* "rf-repr-decimal") (when (re-matches #"\d+" n) n)
-          (str/starts-with? n "0x") (str (BigInteger. (subs n 2) 16))
-          (str/starts-with? n "0o") (str (BigInteger. (subs n 2) 8))
-          (str/starts-with? n "0b") (str (BigInteger. (subs n 2) 2))
-          (re-matches #"\d+" n) n
-          :else (throw (ex-info (str "lower: repr(" nm "(" n "))") {:what "a repr's integer" :x n})))))
-
-(defn- packed-n
-  "K2 (G12): a repr attribute's `packed(N)`: N's text, or nil (`packed` alone); its literal read from the group's tokens, as
-  `align(N)`'s below"
-  [a]
-  (when (= 'Delimited (head (attr-args a)))
-    (when-let [[_ mid] (re-find #"\(Ident \"packed\" No\)([\s\S]*?):symbol \"[0-9]" (pr-str (attr-args a)))]
-      (when-not (str/includes? mid "(Ident ") (first (repr-ints a "packed"))))))
+  (vec (for [part (rest (str/split (pr-str (attr-args a)) (re-pattern (str "\\(Ident \"" nm "\" No\\)"))))
+             :let [own (first (str/split part #"\(Ident "))   ; (up to the next word)
+                   n (some-> (second (re-find #":symbol \"([0-9][0-9A-Za-z_]*)\"" own)) (str/replace "_" "") str/lower-case)]]
+         (cond (nil? n) nil
+               (= *fault* "rf-repr-decimal") (when (re-matches #"\d+" n) n)
+               (str/starts-with? n "0x") (str (BigInteger. (subs n 2) 16))
+               (str/starts-with? n "0o") (str (BigInteger. (subs n 2) 8))
+               (str/starts-with? n "0b") (str (BigInteger. (subs n 2) 2))
+               (re-matches #"\d+" n) n
+               :else (throw (ex-info (str "lower: repr(" nm "(" n "))") {:what "a repr's integer" :x n}))))))
 
 (defn- attr-eq-str [a]
   (let [args (attr-args a)]
@@ -204,8 +192,11 @@
                                                             ["ReprAlign"])
                                                           ;; K2 (G12): `packed(N)` with its N (ReprPacked's Align), which mono's
                                                           ;; layout of a local ADT reads; `packed` alone stays `ReprPacked`
-                                                          (and (= "packed" r) (packed-n a))
-                                                          ["ReprPacked" "(" "Align" "(" (packed-n a) " " "bytes" ")" ")"]
+                                                          ;; (rust-silent-2-1224: of several each its own, as the aligns)
+                                                          (= "packed" r)
+                                                          (if-let [n (when (= 'Delimited (head (attr-args a))) (nth (repr-ints a "packed") (count (filter #{"packed"} (take i w))) nil))]
+                                                            ["ReprPacked" "(" "Align" "(" n " " "bytes" ")" ")"]
+                                                            ["ReprPacked"])
                                                           (#{"i8" "i16" "i32" "i64" "i128" "isize"} r) ["ReprInt" "(" "SignedInt" "(" r ")" ")"]
                                                           :else [(str "Repr" (str/capitalize r))])))
                                           (range) w))
@@ -269,6 +260,8 @@
 
 (defn- res-at [span] (get *res* span))
 (def ^:dynamic *trait-scopes* "resolve's traits in scope by form (its *trait-scopes*), or nil" nil)
+;; (rust-front-diff-4-1224: what an expansion's path names, by its form, resolve's note-res!)
+(defn- form-res [p] (when *trait-scopes* (.get ^java.util.IdentityHashMap *trait-scopes* (fv p :segments))))
 (defn- scope-at [form] (when *trait-scopes* (.get ^java.util.IdentityHashMap *trait-scopes* form)))
 
 ;; a path the expansion generated (a derive's) has no resolution: written out from std's crate, its text is the definition's path
@@ -292,7 +285,10 @@
 
 (defn- lower-path [p]
   (let [segs (fv p :segments)]
-    {:span (span-of p) :scope (scope-at p) :res (res-at (span-of p)) :segs (let [r (or (res-at (span-of p)) (written-std-res segs (or (mark-crate p) "core"))) n (count segs)] (vec (map-indexed (fn [i s] (lower-seg s (when (= i (dec n)) r))) segs)))
+    {:span (span-of p) :scope (scope-at p)
+     ;; (an expansion's: what its place in the text says of its first segments is each expansion's that has the place; :scope's :base is its own)
+     :expn (let [s (fv p :span)] (and (seq? s) (= "<expansion>" (second s)) (not= *fault* "rf-format-forms")))
+     :res (or (form-res p) (res-at (span-of p))) :segs (let [r (or (or (form-res p) (res-at (span-of p))) (written-std-res segs (or (mark-crate p) "core"))) n (count segs)] (vec (map-indexed (fn [i s] (lower-seg s (when (= i (dec n)) r))) segs)))
      ;; a path of std's macros: its file names the crate $crate stands for
      :file (let [s (fv p :span)] (when (and (seq? s) (= 'span (first s))) (second s)))
      :krate (let [k (mark-crate p)] (when (string? k) k))}))
@@ -411,15 +407,17 @@
           Paren (dissoc (lower-ty (second k)) :hir-id)
           TraitObject {:kind :dyn :bounds (mapv lower-bound (second k)) :syntax (nth k 2 nil)}
           ImplTrait {:kind :impl :bounds (mapv lower-bound (second k))}
-          FnPtr (let [f (second k) d (fv f :decl)]
+          FnPtr (let [f (second k) d (fv f :decl) dots? (fn [i] (= 'CVarArgs (fv (fv i :ty) :kind)))]
                   {:kind :fnptr :safety (fv f :safety) :ext (fv f :ext)
                    :abi (let [x (fv f :ext)]
                           (cond (= 'Implicit (head x)) "C"
                                 (= 'Explicit (head x)) (fv (second x) :symbol_unescaped)
                                 (= 'Implicit x) "C"
                                 :else nil))
-                   :inputs (mapv #(lower-ty (fv % :ty)) (fv d :inputs))
-                   :arg-names (mapv #(let [p (fv % :pat)] (when (= 'Ident (head (fv p :kind))) (id-name (nth (fv p :kind) 2)))) (fv d :inputs))
+                   ;; (rust-silent-4-1224: a C-variadic pointer's `...` is none of its inputs; it was one of an unknown type)
+                   :inputs (mapv #(lower-ty (fv % :ty)) (remove dots? (fv d :inputs)))
+                   :arg-names (mapv #(let [p (fv % :pat)] (when (= 'Ident (head (fv p :kind))) (id-name (nth (fv p :kind) 2)))) (remove dots? (fv d :inputs)))
+                   :c-variadic (boolean (some dots? (fv d :inputs)))
                    :output (let [o (fv d :output)] (when (= 'Ty (head o)) (lower-ty (second o))))})
           {:kind :err}))))))
 
@@ -594,11 +592,13 @@
       Assign (let [lhs-ast (second k)
                    kind-of (fn [a] (let [ak (fv a :kind)] (if (seq? ak) (first ak) ak)))
                    path-callee? (fn [a] (= 'Path (kind-of (second (fv a :kind)))))
-                   tup? (fn [a] (or (#{'Tup 'Array 'Struct} (kind-of a)) (and (= 'Call (kind-of a)) (path-callee? a))))]
+                   ;; (rust-silent-4-1224: `_ = z`, and any of them within parentheses, is_ordinary)
+                   tup? (fn tup? [a] (or (#{'Tup 'Array 'Struct 'Underscore} (kind-of a)) (and (= 'Call (kind-of a)) (path-callee? a))
+                                         (and (= 'Paren (kind-of a)) (tup? (second (fv a :kind))))))]
                (if (tup? lhs-ast)
                  (let [asg (atom []) n (atom 0)]
                    (letfn [(pat-of* [a asp]
-                             (let [nm (str "lhs" (let [i @n] (swap! n inc) (when (pos? i) (str "%" i))))]
+                             (let [nm (str "lhs%" (let [i @n] (swap! n inc) i))]
                                (swap! asg conj (semi (e {:kind :assign :lhs (lower-expr a)
                                                          :rhs (e {:kind :path :path {:segs [{:ident nm}]} :span asp}) :span asp})))
                                (bind-pat nm false asp)))
@@ -615,7 +615,7 @@
                                                (node {:node :pat :kind :struct :path (lower-path (fv st :path)) :span asp
                                                       :fields (mapv (fn [f] {:ident (id-name (fv f :ident)) :pat (pat-of (fv f :expr)) :shorthand false
                                                                              :span (span-of f)}) (fv st :fields))
-                                                      :rest (= 'Rest (fv st :rest))}))
+                                                      :rest (rest-form? (fv st :rest))}))
                                       Range (let [[_ lo hi] ak]
                                               (if (and (nil? (some-val lo)) (nil? (some-val hi)))
                                                 (node {:node :pat :kind :rest :span asp})
@@ -682,9 +682,10 @@
                 (ex {:kind :drop-temps :expr outer}))
       Match (let [[_ s arms] k]
               (ex {:kind :match :expr (lower-expr s)
-                   :arms (mapv (fn [a] (node {:node :arm :pat (lower-pat (fv a :pat))
-                                              :guard (some-> (some-val (fv a :guard)) (#(if (= 'Guard (head %)) (fv % :cond) %)) lower-expr)
-                                              :body (lower-expr (some-val (fv a :body))) :attrs (lower-attrs (fv a :attrs)) :span (span-of a)}))
+                   :arms (mapv (fn [a]
+                                 (in-fragment a (node {:node :arm :pat (lower-pat (fv a :pat))
+                                                       :guard (some-> (some-val (fv a :guard)) (#(if (= 'Guard (head %)) (fv % :cond) %)) lower-expr)
+                                                       :body (lower-expr (some-val (fv a :body))) :attrs (lower-attrs (fv a :attrs)) :span (span-of a)})))
                                arms)}))
       ;; queue 600 coroutines (closure.rs's lower_expr_closure, closure_movability_for_fn): a closure with `#[coroutine]` is a
       ;; coroutine (hir::ClosureKind::Coroutine(Coroutine(movability))), `static ||` its movability; its body lowered with the
@@ -692,11 +693,13 @@
       Closure (let [c (second k) d (fv c :fn_decl)
                     co (when (some #(= "Coroutine" (:parsed %)) attrs)
                          {:kind :coroutine :movability (if (= 'Static (let [m (fv c :movability)] (if (seq? m) (first m) m))) :static :movable)})]
-                (ex (cond-> {:kind :closure :capture (if (= 'Ref (fv c :capture_clause)) nil :move)
+                (ex (if (and (some-val (fv c :coroutine_kind)) (not= *fault* "rf-async-plain"))
+                      {:kind :err :ast 'AsyncClosure}
+                     (cond-> {:kind :closure :capture (if (= 'Ref (fv c :capture_clause)) nil :move)
                              :params (binding [*sig* true] (lower-fn-decl-params d))
                              :output (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o)))))
                              :body (binding [*coroutine-kind* co] (lower-expr (fv c :body)))}
-                      co (assoc :coroutine co))))
+                      co (assoc :coroutine co)))))
       ;; queue 600 coroutines: lower_expr_yield, `yield` without a value yields `()` (expr_unit at the yield's span)
       Yield (let [y (second k)
                   v (if (= 'Prefix (head y)) (some-val (second y)) (second y))]
@@ -738,7 +741,7 @@
                     :fields (mapv (fn [f] {:ident (id-name (fv f :ident)) :expr (lower-expr (fv f :expr)) :shorthand (fv f :is_shorthand)
                                            :span (span-of f)}) (fv s :fields))
                     :base (when (= 'Base (head rest)) (lower-expr (second rest)))
-                    :rest-default (= rest 'Rest)}))
+                    :rest-default (rest-form? rest)}))
       Ret (ex {:kind :ret :expr (some-> (some-val (second k)) lower-expr)})
       Break (let [[_ l v] k] (ex {:kind :break :label (label-name l) :expr (some-> (some-val v) lower-expr)}))
       Continue (ex {:kind :continue :label (label-name (second k))})
@@ -1024,7 +1027,7 @@
 
 (defn- lower-fn [f]
   (binding [*anon-index* (anon-consts-index f)]
-  (let [sig (fv f :sig) d (fv sig :decl) h (fv sig :header)
+  (let [sig (fv f :sig) d (fv sig :decl) h (fv sig :header) co (when (not= *fault* "rf-async-plain") (some-val (fv h :coroutine_kind)))
         params (binding [*sig* true] (lower-fn-decl-params d))
         ;; impl Trait in argument position (at any depth, an associated item constraint's too): a synthetic type parameter
         ;; each, named by the type's text, the inner ones first (lowered before the bounds that hold them), the type its path
@@ -1044,7 +1047,10 @@
         g (update g :params into (for [b synth] {:synthetic b :kind :type :bounds b}))]
     {:ident (id-name (fv f :ident))
      :generics g
-     :header {:constness (if (= 'No (fv h :constness)) nil :const)
+     ;; (rust-silent-2-1224: `async`, `gen` and `async gen` were dropped, and a call ran the body at once; typeck's refuse-async! refuses
+     ;; the body and every use, by :async)
+     :header {:async (when co (case (head co) Gen "gen" AsyncGen "async gen" "async"))
+              :constness (if (= 'No (fv h :constness)) nil :const)
               :safety (let [s (fv h :safety)] (when (and (seq? s) (= 'Unsafe (first s))) :unsafe))
               :abi (let [x (fv h :ext)]
                      (cond (= 'Implicit (head x)) "C"
@@ -1053,10 +1059,18 @@
                            :else nil))}
      :self (implicit-self (fv d :inputs))
      :params params
-     :output (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o)))))
+     ;; (rust-takes-1224: its call's type is none of ours, not the written one, which could be refused first, `u8: Future` in
+     ;; `poll_it(f())`, E0277 for a right program)
+     :output (if co
+               (node {:node :ty :kind :coroutine :what (str (str/lower-case (str (head co))) " fn's coroutine")})
+               (let [o (fv d :output)] (when (= 'Ty (head o)) (binding [*sig* true] (lower-ty (second o))))))
      ;; K2 (G6): C-variadic (a definition's too: its `...` the last of :params, marked :c-variadic)
      :variadic (boolean (some :c-variadic params))
-     :body (some-> (some-val (fv f :body)) lower-block)})))
+     :body (when-let [b (some-val (fv f :body))]
+             (if co
+               (assoc (lower-block (list 'Block :stmts [] :rules 'Default :span (fv b :span)))
+                      :expr (node {:node :expr :kind :err :ast (symbol (str (head co) "Fn")) :span (span-of b)}))
+               (lower-block b)))})))
 
 (defn- use-items [tree prefix sp attrs vis & [file]]
   ;; one item per leaf of a use tree (lower_use_tree), and a ListStem for a nested tree
@@ -1091,7 +1105,8 @@
 (defn- lower-assoc-item [it]
   (with-owner
     (let [k (fv it :kind) sp (span-of it) attrs (lower-attrs (fv it :attrs))
-          base (cond-> {:node :assoc :span sp :attrs attrs :vis (vis-of it) :hir-id (next-id)} (vis-path it) (assoc :vis-path (vis-path it)))]
+          base (cond-> {:node :assoc :span sp :attrs attrs :vis (vis-of it) :hir-id (next-id)} (vis-path it) (assoc :vis-path (vis-path it))
+                 (:rf-fragment (meta it)) (assoc :expansion (:rf-fragment (meta it))))]
       (case (head k)
         Fn (merge base {:kind :fn} (lower-fn (second k)))
         ;; queue 600c: an associated constant's inline consts indexed as a const item's (const_error!'s `const { &..SimpleMessage
@@ -1118,7 +1133,9 @@
       (with-owner
         (let [base (cond-> {:node :item :span sp :attrs attrs :vis vis :hir-id (next-id)}
                      (vis-path it) (assoc :vis-path (vis-path it))
-                     (fv it :rf-order) (assoc :order (fv it :rf-order)))]
+                     (fv it :rf-order) (assoc :order (fv it :rf-order))
+                     ;; (rust-numbering-1224: the fragment it is of, for the def collector, as an expression's)
+                     (:rf-fragment (meta it)) (assoc :expansion (:rf-fragment (meta it))))]
           [(case (head k)
              ExternCrate (merge base {:kind :extern-crate :orig (some-val (second k)) :ident (id-name (nth k 2))})
              Fn (merge base {:kind :fn} (lower-fn (second k)))

@@ -5,9 +5,12 @@
 #                                                             UNIT a unit's text (.core) or a node program (.nodes)
 #        bin/core-kernel native-exe census UNIT ID            what the program reaches that has no template, a row an operation
 #        bin/core-kernel native-exe census-list FILE          the same for FILE's rows ID UNIT
-#        bin/core-kernel native-exe-sample                    test/core/exe's programs and three of the pilot's fixtures built and run
+#        bin/core-kernel native-exe-sample [--arm64-native]   test/core/exe's programs and three of the pilot's fixtures built and run
 #                                                             against their outputs, the faults, the limits, the refusals, the
 #                                                             controls and mutants
+#                                                             (--arm64-native, an arm64 host's alone: the six programs a64i cannot
+#                                                             run, sig, thr, atom, stacks, volsig and volov, run by this processor;
+#                                                             .tmp/core-kernel/native-exe-arm64/; skips-1224)
 # The sample writes .tmp/core-kernel/native-exe/. Environment: GOMEMLIMIT (default 3GiB).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -28,8 +31,17 @@ case $host in
   Linux/aarch64) ARBACE_EXE_ARM64=${ARBACE_EXE_ARM64:-env} ;;
   *) echo "core-kernel native-exe-sample: the executables are linux/amd64's and linux/arm64's; this host is $host" >&2; exit 2 ;;
 esac
+# --arm64-native (skips-1224): the six programs a64i cannot run, by an arm64 processor, and nothing else (the gate's step on :arm64)
+six=
+case ${2:-} in
+  '') ;;
+  --arm64-native) six=1
+    [ "$host" = Linux/aarch64 ] || { echo "core-kernel native-exe-sample --arm64-native: an arm64 host's; this host is $host" >&2; exit 2; } ;;
+  *) echo "core-kernel native-exe-sample [--arm64-native]" >&2; exit 2 ;;
+esac
 
-w=$root/.tmp/core-kernel/native-exe d=$root/test/core n=0 bad=0
+w=$root/.tmp/core-kernel/native-exe${six:+-arm64} d=$root/test/core n=0 bad=0
+. "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" native-exe-sample || exit 1   # one run at a time in its work directory (workdir-lock-1224)
 rm -rf "${w:?}"; mkdir -p "$w"
 row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
 # exe_run EXE OUT ARG...: the status (a signal's as the shell's 128 + N), the output in OUT; no core file, no standard input
@@ -76,6 +88,7 @@ exe/atomlv.nodes exe/atomlv.out 0
 exe/atomloop.nodes exe/atomloop.out 42 --regs loop
 exe/volsig.nodes exe/volsig.out 42 --regs loop
 exe/volov.nodes exe/volov.out 42 --regs loop
+exe/llvm-far-args.nodes exe/llvm-far-args.out 0
 ROWS
 # volsig.c after the core's passes: what a handler writes, a loop still reads (doc/core/SPEC.md §12.11); the control volatile-merge,
 # the passes before the mark, shares the first wait's read with the one before it, and the wait never ends
@@ -149,7 +162,7 @@ ROWS
 
 # refused LABEL TEXT UNIT FLAG...: no executable, and TEXT in the reason
 refused() {
-  local l=$1 t=$2 u=$3 f; shift 3; case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
+  local l=$1 t=$2 u=$3 f; shift 3; case $u in /*) f=$u ;; *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
   rm -f "$w/no"; exe_tool build "$f" "$w/no" "$@" > "$w/no.log"
   if [ -e "$w/no" ]; then row bad "$l: an executable was written"
   elif grep -qF "$t" "$w/no.log"; then row ok "$l: $(grep -F -m1 "$t" "$w/no.log" | cut -c1-160)"
@@ -158,6 +171,11 @@ refused() {
 refused "a call without a prototype, its argument of another type" "refused main: core.call: a call of kr" kernel/native-wframes
 refused "a thread's cancellation" "refused pthread_cancel: a thread's cancellation" exe/cancel.nodes
 refused "an atomic object of 16 bytes" "refused main: flat.fence: an access to an atomic object the machine reads or writes by no one instruction" exe/atomwide.nodes
+# what a unit may not say (SPEC.md §12.19; engine-silent-1224: the first was compiled as f64, the second's alias was address 0)
+sed 's/flat.load \[%30\] :attrs {:ty "f64"}/flat.load [%30] :attrs {:ty "f80"}/' "$d/kernel/c-sample.core" > "$w/type.core"
+sed -e 's/:next-id 355/:next-id 356/' -e '/\\"counter/s/:ro 0/:ro 2/' -e '7i (op [] flat.static-alias [] :attrs {:of 2 :offset 0 :static 5} :id 355)' "$d/kernel/c-sample.core" > "$w/tls-alias.core"
+refused "a type of no name" ':ty "f80" is no float' "$w/type.core"
+refused "an alias of a thread-local object" "static 5: an alias of static 2, which is thread-local" "$w/tls-alias.core"
 refused "control: a handler's jump off by one" "the jump at its function's address lands at 1 bytes past its entry" exe/sig.nodes --mutant stub-skew
 refused "control: a native out of the table" "refused __syscall3: the native __syscall3 has no template" exe/ops --without __syscall3
 refused "control: a relocation off by one" "lands at 1 bytes past the entry of init.0" exe/ops --mutant rel-skew
@@ -208,13 +226,39 @@ exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant at
 if [ "$st" != timeout ] && [ "$st" -lt 42 ]; then row ok "mutant atom-clobber: caught, its sums wrong (status $st)"; else row bad "mutant atom-clobber: status $st"; fi
 fi
 
+# a_cas's failure (atomics-order-1224, BACKEND-PILOT §31): musl's x86-64 a_cas is lock cmpxchg, a full barrier whether or not it
+# stores, so arm64's natives end a failure with dmb ish as musl's own aarch64 a_cas does. The row reads the natives' items as
+# emitted (exe's natives verb): the instruction first reached from the b.ne of each must be dmb ish; the mutant cas-nobarrier's must not
+if [ -z "$six" ]; then
+# cas_barrier FILE NAME: NAME's first instruction at its b.ne's label, or "none" (no b.ne, no instruction there)
+cas_barrier() {
+  awk -F'\t' -v nm="$2" '$1 == nm { k++; t[k] = $2; a[k] = $3; f[k] = $4 }
+    END { for (i = 1; i <= k; i++) if (t[i] == "br" && f[i] ~ /^\(b\.ne /) l = a[i]
+          for (i = 1; i <= k; i++) if (t[i] == "label" && a[i] == l) { for (j = i + 1; j <= k; j++) if (t[j] == "ins") { print a[j]; exit } }
+          print "none" }' "$1"
+}
+for m in - cas-nobarrier; do
+  o=$w/cas-natives${m#-}.txt
+  # shellcheck disable=SC2046
+  exe_tool natives a_cas,a_cas_p - --isa arm64 $([ "$m" = - ] || echo --mutant "$m") > "$o"
+  for nm in a_cas a_cas_p; do
+    got=$(cas_barrier "$o" "$nm")
+    if [ "$m" = - ]; then
+      if [ "$got" = "(dmb ish)" ]; then row ok "arm64 $nm: a failure ends with dmb ish"; else row bad "arm64 $nm: a failure's first instruction ${got}, not (dmb ish)"; fi
+    elif [ "$got" != "(dmb ish)" ] && [ "$got" != none ]; then row ok "arm64 mutant $m: caught, $nm's failure at ${got}"
+    else row bad "arm64 mutant $m: $nm's failure at ${got}"; fi
+  done
+done
+fi
+
 # arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
 # one part, floats, whose NaNs are arm64's own. ARBACE_EXE_ARM64: another way to run them (on an arm64 host: env; qemu-aarch64),
 # which runs sig, thr, atom and stacks too: under a64i no timer interrupts a read, it has no fork with a memory of its own, and atom's
 # millions of turns take it minutes
 a64=${ARBACE_EXE_ARM64:-$root/bin/a64i run}
 while read -r u o want arg fl; do
-  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes|*/volsig.nodes|*/volov.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;; esac
+  case $u in */sig.nodes|*/thr.nodes|*/atom.nodes|*/stacks.nodes|*/volsig.nodes|*/volov.nodes) [ -n "${ARBACE_EXE_ARM64:-}" ] || { echo "arm64 $u: not run under a64i (ARBACE_EXE_ARM64)"; continue; } ;;
+    *) [ -z "$six" ] || continue ;; esac
   b=$w/$(basename "${u%.nodes}").a64; case $u in *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
   # shellcheck disable=SC2086
   if ! exe_tool build "$f" "$b" --isa arm64 $fl > "$b.log"; then row bad "arm64 $u: no executable: $(tail -1 "$b.log")"; continue; fi
@@ -253,10 +297,21 @@ exe/atomlv.nodes exe/atomlv.out 0 -
 exe/atomloop.nodes exe/atomloop.out 42 - --regs loop
 exe/volsig.nodes exe/volsig.out 42 - --regs loop
 exe/volov.nodes exe/volov.out 42 - --regs loop
+exe/llvm-far-args.nodes exe/llvm-far-args.out 0 -
 ROWS
 b=$w/atom-clobber.a64; exe_tool build "$d/exe/atomloop.nodes" "$b" --isa arm64 --regs loop --mutant atom-clobber > "$b.log"
 # shellcheck disable=SC2086
 st=$(exe_end $a64 "$b")
 if [ -e "$b" ] && [ "$st" = timeout ]; then row ok "arm64 mutant atom-clobber: caught, its loop never ends (timeout)"; else row bad "arm64 mutant atom-clobber: status $st"; fi
-echo "core.kernel native-exe-sample: $n rows, $bad failed ($w)"
+# llvm-far-args-1224: test/core/exe/llvm-far-args.nodes is test/core/kernel/llvm-far-args.ll as bin/core-kernel llvm-native links it
+# (its work's nodes/fixture:llvm-far-args.nodes), a callee's double written past 32760 bytes into its float slots (its row above);
+# the control farg-near, that store's bare immediate again, must be refused by arm64's encoder, no executable made
+if [ -z "$six" ]; then
+  b=$w/farg-near.a64; exe_tool build "$d/exe/llvm-far-args.nodes" "$b" --isa arm64 --mutant farg-near > "$b.log"
+  if [ ! -e "$b" ] && grep -q 'refused cx\$main: native: the encoder refused (str (reg d16) (mem (reg x27) (imm 336112)))' "$b.log"
+  then row ok "arm64 mutant farg-near: refused by the encoder, no executable"; else row bad "arm64 mutant farg-near: $(tail -1 "$b.log")"; fi
+fi
+# --arm64-native: the six programs and the mutant, seven rows, or the selection is not the six (an empty one fails by name)
+[ -z "$six" ] || [ "$n" = 7 ] || row bad "--arm64-native: $n rows, not the six programs' and the mutant's 7"
+echo "core.kernel native-exe-sample${six:+ --arm64-native}: $n rows, $bad failed ($w)"
 [ "$bad" = 0 ]

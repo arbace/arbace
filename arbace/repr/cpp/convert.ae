@@ -1166,9 +1166,33 @@
   "A text with its comments as white space of their length (offsets in it are the text's), outside
   literals (an escaped character in a literal skipped): lambda-form's text, whose captures and the text between them and the
   body it reads (read-print-diff-1224, L5: `[] /**/ (int k) /**/ { ... }` is a lambda, as without the comments). A `'` inside a
-  number is a digit separator (`1'000`), no literal's start, and a raw string runs to its delimiter (`R\"(\")\"`, raw-end)."
-  ^String [^String t]
-  (let [n (.length t) b (StringBuilder.)]
+  number is a digit separator (`1'000`), no literal's start, and a raw string runs to its delimiter (`R\"(\")\"`, raw-end).
+  A literal not closed on its line ends at the line's end, as the lexer ends it (`#warning it's`; read-print-diff-3-1224,
+  a656's reading). `headers`: module-lines', an import's header-name (`import <a;b>`, `import <a/*b>`) masked, x's of its
+  length, outside comments and literals, so that neither its ; nor a /* in it is read (read-print-diff-3-1224: masked in the
+  text before, `import a; /* import < */ // >` masked the */ and the comment ran on); since read-print-diff-4-1224 a \"...\"
+  header-name too, block comments and splices before it white space, a splice elsewhere in that mode white space, and a line
+  comment run on past a splice before LF or CRLF."
+  (^String [^String t] (decomment t false))
+  (^String [^String t headers]
+  (let [n (.length t) b (StringBuilder.)
+        id-char? (fn [c] (or (Character/isLetterOrDigit (char c)) (= c \_)))
+        splice (fn ^long [^long i] (cond (.startsWith t "\\\n" (int i)) 2 (.startsWith t "\\\r\n" (int i)) 3 :else 0))
+        header-at (fn [^long i]
+                    ;; after an `import` at i (a word of its own): [its header-name's opener, the closer] or nil, the white
+                    ;; space before the opener spaces, tabs, block comments (read-print-diff-4-1224, gap 1: `import /* c */
+                    ;; <a;b>;`) and splices (gap 3: `import \` + `<good>;`); its name <...> or "..." (gap 2: `import "a;b";`)
+                    (when (and headers (.startsWith t "import" (int i)) (or (zero? i) (not (id-char? (.charAt t (int (dec i)))))))
+                      (let [j (loop [j (+ i 6)]
+                                (cond (>= j n) j
+                                      (#{\space \tab} (.charAt t (int j))) (recur (inc j))
+                                      (and (.startsWith t "/*" (int j)) (pos? (.indexOf t "*/" (int (+ j 2))))) (recur (+ (.indexOf t "*/" (int (+ j 2))) 2))
+                                      (pos? (long (splice j))) (recur (+ j (long (splice j))))
+                                      :else j))
+                            cl (when (< j n) (case (.charAt t (int j)) \< \> \" \" nil))]
+                        (when cl
+                          (let [z (loop [z (inc j)] (cond (>= z n) nil (= \newline (.charAt t (int z))) nil (= cl (.charAt t (int z))) z :else (recur (inc z))))]
+                            (when z [j z]))))))]
     (loop [i 0 q nil]
       (if (>= i n)
         (str b)
@@ -1177,6 +1201,7 @@
             q (do (.append b c)
                   (cond (and (= c \\) c2) (do (.append b c2) (recur (+ i 2) q))
                         (= c (char q)) (recur (inc i) nil)
+                        (= c \newline) (recur (inc i) nil)
                         :else (recur (inc i) q)))
             (= c \") (if-let [e (raw-end t i)]
                        (do (.append b (subs t i (int e))) (recur (long e) nil))
@@ -1184,8 +1209,21 @@
             (and (= c \') (digit-separator? t i)) (do (.append b c) (recur (inc i) nil))
             (= c \') (do (.append b c) (recur (inc i) c))
             (and (= c \/) (= c2 \*)) (let [e (.indexOf t "*/" (int (+ i 2))) e (if (neg? e) n (+ e 2))] (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
-            (and (= c \/) (= c2 \/)) (let [e (.indexOf t "\n" (int i)) e (if (neg? e) n e)] (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
-            :else (do (.append b c) (recur (inc i) nil))))))))
+            ;; (read-print-diff-4-1224, gap 4: a line comment runs on past a splice, before LF or CRLF, as GCC's phase 2 has it)
+            (and (= c \/) (= c2 \/)) (let [e (loop [e (.indexOf t "\n" (int i))]
+                                               (cond (neg? e) n
+                                                     (or (= \\ (.charAt t (int (dec e)))) (and (= \return (.charAt t (int (dec e)))) (= \\ (.charAt t (int (- e 2))))))
+                                                     (recur (.indexOf t "\n" (int (inc e))))
+                                                     :else e))]
+                                       (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
+            ;; `import`, the white space before the opener as spaces, the opener, x's, the closer
+            (header-at i) (let [[o z] (header-at i)]
+                            (.append b "import") (dotimes [_ (- (long o) (+ i 6))] (.append b \space))
+                            (.append b (.charAt t (int o))) (dotimes [_ (- (long z) (inc (long o)))] (.append b \x)) (.append b (.charAt t (int z)))
+                            (recur (inc (long z)) nil))
+            ;; (gap 3: a splice is no line's end)
+            (and headers (pos? (long (splice i)))) (do (dotimes [_ (splice i)] (.append b \space)) (recur (+ i (long (splice i))) nil))
+            :else (do (.append b c) (recur (inc i) nil)))))))))
 
 (defn- conv-instance
   "queue 771: an explicit instantiation's text read whole as a type that is a conversion function's name, (operator conv (fn PS
@@ -2182,7 +2220,10 @@
 (defn fn-form [n]
   (if (typedef-fn? n)
   ;; queue 872: `F f;` with F a function type stays that (it was `void f()`, the parameters lost)
-  (list 'c/var (addm (or (decl-name n) (gap :fn "a name")) (merge {:tag (written-type n)} (spec-meta n) (when (contains? (prefix-words n) "virtual") {:virtual true}) (attrs-of n))))
+  (list* 'c/var (addm (or (decl-name n) (gap :fn "a name")) (merge {:tag (written-type n)} (spec-meta n) (when (contains? (prefix-words n) "virtual") {:virtual true}) (attrs-of n)))
+        ;; `virtual F p = 0;`: the pure-specifier, which the parser's node holds as :pure since cpp-decltype-function-1224 (291e6037b7);
+        ;; without it the head's print lost `= 0` and the whole declaration was kept as text (forms/fn-typedef.cpp)
+        (when (:pure n) '(0)))
   (let [k (kind n)
         ft (type-of (qt n))
         _ (when-not (and (seq? ft) (= (first ft) 'fn)) (gap :fn "a function type"))
@@ -2746,7 +2787,8 @@
           (= h 'cpp/friend) (if (and (seq? (second f)) ('#{cpp/template c/var c/declare c/defn cpp/ctor cpp/dtor cpp/struct cpp/class cpp/union} (first (second f))))
                               (when-let [d (head-of (second f))] (list 'cpp/friend d))
                               f)
-          (= h 'c/var) (with-meta (list 'c/var (vary-meta (second f) dissoc :c/bits)) m)
+          ;; a virtual one is a function's through a typedef (fn-form): its `= 0` belongs to its head
+          (= h 'c/var) (with-meta (list* 'c/var (vary-meta (second f) dissoc :c/bits) (when (:virtual (meta (second f))) (nnext f))) m)
           (= h 'c/declare) f
           (= h 'c/defn) (if (#{'(cpp/defaulted) '(cpp/deleted)} (nth f 3 nil)) f (with-meta (list 'c/declare (second f) (nth f 2)) m))
           (= h 'cpp/ctor) (if (#{'(cpp/defaulted) '(cpp/deleted)} (nth f 3 nil)) f (with-meta (list 'cpp/ctor (second f) (nth f 2)) (assoc m :cpp/declare true)))
@@ -3032,6 +3074,12 @@
     (cond
       (none? n) []
       (implicit? n) []
+      ;; (read-print-diff-3-1224, a656's reading: the tokens the parser declined inside a module line, `import <a;b>;`'s
+      ;; `import <a;` and `b>`, are the line's: its form, (cpp/import "<a;b>"), stands for them, as for an ImportDecl's)
+      (and (= k "NativeDecline")
+           (when-let [[b e] (rng n)]
+             (some #(and (:module %) (<= (long (:off %)) (long b)) (<= (long e) (long (:end %)))) *directives*)))
+      []
       (contains? n :TemplateInstantiationPattern) []
       (and (macro-node? n) (not *in-macro*) (not (#{"NamespaceDecl" "LinkageSpecDecl"} k)))
       (macro-form (with-header n) "macro" true #(decl-forms n ctx outer?))
@@ -3523,7 +3571,12 @@
   between the items as the directives are. One the forms do not spell is a text form."
   [^String s]
   ;; a line whose ; a macro writes (`module :private SEMI`, pmp-6.C) is matched to its end and kept as a text form
-  (let [m (re-matcher #"(?m)^[ \t]*((export(?:[ \t]|/\*[^\n]*?\*/)+)?(module|import)\b[^;\n{}]*;|(export[ \t]+)?(?:module|import)[ \t]+[:A-Za-z_<\"][^;\n{}()=,/]*?(?=[ \t]*(?://[^\n]*)?$))" s)
+  (let [;; (read-print-diff-1224: the lines found in the text with its comments as white space (decomment, header-names kept from it:
+        ;; `import <a/*b>;`, which our preprocessor refuses, "comment not terminated"), so a comment
+        ;; holding `;` -- `module /* ; */ foo;` -- does not end the line; each line's text is the file's; read-print-diff-3-1224: the
+        ;; header-names masked by decomment itself, in import lines outside comments and literals, a body's comment over lines blanked)
+        dm (decomment s true)
+        m (re-matcher #"(?m)^[ \t]*((export(?:[ \t]|/\*[^\n]*?\*/)+)?(module|import)\b[^;\n{}]*;|(export[ \t]+)?(?:module|import)[ \t]+[:A-Za-z_<\"][^;\n{}()=,/]*?(?=[ \t]*(?://[^\n]*)?$))" dm)
         cmts (let [v (java.util.ArrayList.)]
                (loop [i 0]
                  (when (< i (.length s))
@@ -3547,11 +3600,12 @@
         continued? (fn [o] (let [i (.lastIndexOf s "\n" (int (dec (long o))))] (and (pos? i) (= \\ (.charAt s (dec i))))))]
     (loop [out []]
       (if (.find m)
-        (let [b (.start m 1) e (.end m 1) t (.group m 1)
+        (let [b (.start m 1) e (.end m 1) t (subs s b e)
               ex (boolean (.group m 2))
-              ;; a block comment on the line is white space (read-print-diff-1224, L5: `export /* c */ module /* c */ a;`)
+              ;; a block comment on the line is white space (read-print-diff-1224, L5: `export /* c */ module /* c */ a;`), a
+              ;; splice nothing (read-print-diff-4-1224, gap 3: `import \` + `<good>;` is `import <good>;`)
               body (str/trim (str/replace (subs t (+ (if ex (.length (.group m 2)) 0) (count (.group m 3))) (dec (count t)))
-                                          #"\"[^\"]*\"|<[^>]*>|/\*.*?\*/" #(if (str/starts-with? % "/*") " " %)))
+                                          #"(?s)\"[^\"]*\"|<[^>]*>|/\*.*?\*/|\\\r?\n" #(cond (str/starts-with? % "/*") " " (str/starts-with? % "\\") "" :else %)))
               id #"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*"
               f (if (= (.group m 3) "module")
                   (cond
@@ -3568,7 +3622,8 @@
               f (cond (nil? f) (list 'cpp/text (utf8 t))
                       ex (vary-meta f assoc :export true)
                       :else f)]
-          (recur (if (or (in-cmt? b) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
+          ;; (a line that begins inside a block comment, `export /* c` + `d */ import baz;`, is none, as before the comments were blanked)
+          (recur (if (or (in-cmt? b) (let [ls (inc (.lastIndexOf s "\n" (int (dec b))))] (some (fn [[cb ce]] (and (< (long cb) ls) (< ls (long ce)))) cmts)) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
         out))))
 
 (def ^:dynamic *pragma-ops*

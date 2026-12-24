@@ -5,7 +5,7 @@
 #                                 | --kept | --pack DIR [--family F,...] [--from S] [--count N]
 #          the seeds S..S+N-1 (default 0, 20) of each family F (default all: arbace.kernel.flatdiff families), each by the roads R (default
 #          ci,eval,go,native-off,native-block,native-loop): ci (flatrun --nodes, the oracle), eval (the evaluator, flatrun UNIT), go (flatc's
-#          Go: arbace.kernel.flataot's translation, built by Go's toolchain into one executable a family), native-off, native-block,
+#          Go: cf2g's translation (its functions arbace.kernel.flatc's), built by Go's toolchain into one executable a family), native-off, native-block,
 #          native-loop (the native emitter for this host's instruction set, its register allocator off, by block, by loop; flatrun --native).
 #          A road ROAD+NAME is ROAD with a planted fault, which the run must catch (a fault of that road, its status or output, never a
 #          timeout; for a native road also a function the loader's check refused, flatrun's report's refused-load): eval+add-sub, eval+if-swap, eval+label-skip (flatrun --mutate), go+NAME and native-*+NAME (arbace.kernel.flatdiff plants)
@@ -19,6 +19,8 @@
 #        A fault: a road's status or output other than ci's, or its stderr's fault line when it has one; ci's status other than the
 #        generator's, ci's stderr flatrun's own error; a row missing; a road that threw (an emission's error, a translation's error);
 #        Go's build failed. A translation flatc refuses by name is counted by its class, a fault only where --kept pins it otherwise.
+#        A native road holds its floor (SPEC.md §58): the random run's to its family's kinds line, ["random flat-diff FAMILY" :ISA ...]
+#        (fd_random_floor, with its control: an image of an emptied template set caught), --kept's seeds each to its own (fd_floor).
 # Writes ${CORE_KERNEL_WORK:-.tmp/core-kernel}/flat-diff/FAMILY: g/ (the seeds), ROAD.tsv (ROAD ID STATUS SHA BYTES FAULT), faults.tsv
 # (ROAD ID WHY), refused.tsv (ROAD CLASS N), steps.tsv (the native roads' operations left to the evaluator); images and Go removed once
 # judged unless --keep. FD_TIMEOUT: a run's seconds (default 20; --kept's 5, its programs a few milliseconds each).
@@ -267,6 +269,40 @@ fd_verdict() {
   return $bad
 }
 
+# fd_random_floor W FAMILY ROADS: the random run's floor (arm64-random-1224, built as recommended, not ruled by the user): each native
+# road without a plant, its runs' reports summed (nf_count), held to the family's kinds line `["random flat-diff FAMILY" :ISA ...]`
+# (nf_allow: a kind not recorded, a function not native, none entered, each a fault); a family with no record says the line it would
+# record in W/native-floor.observed (the roads' kinds together), read before it is recorded (native-floor renew). Then its control
+# where native-loop ran: the family's first seed's image of an emptied template set, ci's output, its floor caught by a kind not recorded
+fd_random_floor() {
+  local w=$1 f=$2 rs=$3 r p l v bad=0 reps all=() id core ref s
+  for r in ${rs//,/ }; do
+    case $r in *+*|ci|eval|go) continue ;; esac
+    reps=(); for p in "$w/$r"/*.report; do [ -s "$p" ] && reps+=("$p"); done
+    [ ${#reps[@]} -gt 0 ] || { echo "   FAIL floor $f $r: no report of any run"; bad=1; continue; }
+    all+=("${reps[@]}")
+    if ! l=$(nf_count "${reps[@]}"); then echo "   FAIL floor $f $r: $l"; bad=1
+    elif v=$(nf_allow "flat-diff $f" "$l" "$w/native-floor.observed"); then echo "   ok   floor $f $r: $l: $v"
+    else echo "   FAIL floor $f $r: $l: $v"; bad=1; fi
+  done
+  if [ ${#all[@]} -gt 0 ] && [[ $(nf_allow "flat-diff $f" "$(nf_count "${all[@]}")") == "no record"* ]]; then
+    nf_observed "flat-diff $f" "$(nf_count "${all[@]}")" >> "$w/native-floor.observed"
+  fi
+  case ",$rs," in *,native-loop,*) ;; *) return $bad ;; esac
+  id=$(awk -F'\t' 'NR == FNR { if ($2 == "ok") ok[$1] = 1; next } ($1 in ok) { print $1; exit }' "$w/native-loop/emit.tsv" "$w/raised.tsv")
+  [ -n "$id" ] || { echo "   FAIL floor control $f: no seed emitted by native-loop"; return 1; }
+  core=$(awk -F'\t' -v i="$id" '$1 == i { print $3 }' "$w/raised.tsv") ref=$(awk -F'\t' -v i="$id" '$2 == i { print $3 " " $4 }' "$w/ci.tsv")
+  mkdir -p "$w/floor-empty"
+  arbace_tool -m arbace.kernel.native emit "$core" "$w/floor-empty/$id.img" --isa "$isa" --regs loop --without "$(nf_all_kinds)" > "$w/floor-empty/emit.log" 2>&1 < /dev/null ||
+    { echo "   FAIL floor control $f empty $id: no image: $(tail -1 "$w/floor-empty/emit.log")"; return 1; }
+  s=$(fd_one floor-empty "$id" "$flat_exe" --native "$w/floor-empty/$id.img" --native-report "$w/floor-empty/$id.report" "$core" | cut -f3,4 | tr '\t' ' ')
+  l=$(nf_count "$w/floor-empty/$id.report"); v=$(nf_allow "flat-diff $f" "$l")
+  if [ "$s" != "$ref" ]; then echo "   FAIL floor control $f empty $id: the run's status and output $s, ci's $ref"; bad=1
+  elif [[ $v == "a kind not recorded"* ]]; then echo "   ok   floor control $f empty $id: ci's output, the floor caught: ${v:0:160}"
+  else echo "   FAIL floor control $f empty $id: ci's output, the floor not caught: $l: $v"; bad=1; fi
+  return $bad
+}
+
 # fd_family FAMILY: generated, made, run, judged
 fd_family() {
   local f=$1 w=$base/$1 t0 rc
@@ -280,6 +316,7 @@ fd_family() {
   fd_roads "$w" "$roads"
   fd_judge "$w" "$roads"; fd_steps "$w"
   fd_verdict "$w" "$roads" "$f $from..$((from + count - 1))"; rc=$?
+  fd_random_floor "$w" "$f" "$roads" || rc=1
   echo "   ($(( $(date +%s) - t0 )) s)"
   [ -n "$keep" ] || rm -rf "$w"/native-*/*.img "$w"/go*/
   return $rc

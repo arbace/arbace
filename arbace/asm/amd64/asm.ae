@@ -96,23 +96,38 @@
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; expressions: constants folded, else symbolic
 
+(defn literal
+  "An integer literal as its 64 bits (MCExpr's int64_t). One past 64 bits is AsmLexer's BigNum, refused as AsmParser refuses it
+  (sizes-1224: its low 64 bits were taken); the error under both of the assembler's names, the statement's and the object's."
+  [e]
+  (if (instance? Long e)
+    e
+    (let [b (biginteger e)]
+      (when (> (.bitLength (.abs b)) 64)
+        (let [msg "literal value out of range for directive"] (throw (ex-info msg {:asm/error msg :obj/error msg}))))
+      (.longValue b))))
+
+;; MCExpr's `>>`: AShr when true (MCAsmInfo::UseLogicalShr false, COFF's), else LShr, every other target's; and the Intel
+;; operands' own calculator (InfixCalculator's IC_RSHIFT, an int64_t's)
+(def ^:dynamic *ashr* false)
+
 (defn const-value
   "The integer value of the expression `e` with the constant symbols `syms`, or nil when it is symbolic."
   [e syms]
   (cond
     (instance? Long e) e
-    (integer? e) (.longValue (biginteger e))
+    (integer? e) (literal e)
     (symbol? e) (when-let [v (get syms (name e))] (const-value v syms))
     (seq? e)
     (let [[op a b] e]
       (if (= 2 (count e))
         (when-let [x (const-value a syms)]
-          (case op - (- x) + x bnot (bit-not x) lnot (if (zero? x) 1 0) nil))
+          (case op - (unchecked-negate (long x)) + x bnot (bit-not x) lnot (if (zero? x) 1 0) nil))
         (let [x (const-value a syms) y (const-value b syms)]
           (when (and x y (#{'+ '- '* '/ '% '<< '>> '| '& 'xor 'ornot '== '!= '< '<= '> '>= '&& '||} op))
             (case op
-              + (+ x y) - (- x y) * (* x y) / (when-not (zero? y) (quot x y)) % (when-not (zero? y) (rem x y))
-              << (bit-shift-left x y) >> (bit-shift-right x y) | (bit-or x y) & (bit-and x y) xor (bit-xor x y)
+              + (unchecked-add (long x) (long y)) - (unchecked-subtract (long x) (long y)) * (unchecked-multiply (long x) (long y)) / (when-not (zero? y) (quot x y)) % (when-not (zero? y) (rem x y))
+              << (bit-shift-left x y) >> (if *ashr* (bit-shift-right x y) (unsigned-bit-shift-right x y)) | (bit-or x y) & (bit-and x y) xor (bit-xor x y)
               ornot (bit-or x (bit-not y))
               == (if (= x y) -1 0) != (if (= x y) 0 -1) < (if (< x y) -1 0) <= (if (<= x y) -1 0)
               > (if (> x y) -1 0) >= (if (>= x y) -1 0) && (if (and (not (zero? x)) (not (zero? y))) 1 0)
@@ -178,11 +193,11 @@
   [e syms]
   (let [ls (distinct (symbol-leaves e syms))]
     (cond
-      (empty? ls) (or (const-value e syms) e)
+      (empty? ls) (or (binding [*ashr* true] (const-value e syms)) e)
       (> (count ls) 1) (fail "cannot use more than one symbol in memory operand")
       :else (let [sym (first ls)
                   zero (fn z [x] (cond (= x sym) 0 (seq? x) (if (#{'sym 'at 'local} (first x)) x (apply list (first x) (map z (rest x)))) :else x))
-                  v (const-value (zero e) syms)]
+                  v (binding [*ashr* true] (const-value (zero e) syms))]
               (cond (nil? v) e (zero? (long v)) sym (neg? (long v)) (list '- sym (- (long v))) :else (list '+ sym v))))))
 
 (defn- intel-mem

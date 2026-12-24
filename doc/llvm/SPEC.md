@@ -78,7 +78,10 @@ A typed operand `T v` is the vector `[T v]`; a call argument or a parameter with
 **Attributes**: a bare word is a keyword (`:nounwind`, `:noundef`); `align 8` is `(:align 8)`; `word(ARGS)` is
 `(:word TYPE)` for the type-taking ones (`byval`, `sret`, `byref`, `inalloca`, `preallocated`, `elementtype`) and
 `(:word "ARGS")` (the text) for the others (`dereferenceable(8)`, `memory(argmem: readwrite)`, `denormal_fpenv(dynamic,
-float: preservesign)`); `word=N` is `(:word= N)`; a string attribute `"k"="v"` is `["k" "v"]`, `"k"` is `["k"]`, also on
+float: preservesign)`), its tokens joined as LLVM prints them (no space after `(`, `<` or `[` nor before `)`, `>`, `]`, `,` or `:`, none around `|`, none after `,` in `allocsize` and `vscale_range`, one space
+else), so a tab, a line comment or extra spaces between the parens give the same form, as in `inrange(-16, 24)`,
+`thread_local(initialexec)` and a calling convention's argument (llvm-read-layout-1224; mode :full keeps the text's own
+layout); `word=N` is `(:word= N)`; a string attribute `"k"="v"` is `["k" "v"]`, `"k"` is `["k"]`, also on
 a parameter, an argument or a return value. A call site's function attributes are its group numbers and its inline
 attributes, `:attrs [5 :nounwind ["k" "v"]]` (clang writes groups only).
 
@@ -344,10 +347,11 @@ canonical print does not write:
 What LLVM lets a text write in several ways and the forms already distinguish stays in the forms: numbered and named
 values, an instruction written without `%N =` and a block without a label (LLParser numbers both: the form has no `=`,
 the block's label is nil), hex and decimal floats (`(fp "0x400921FB54442D18")`, `(fp "1.5")`), `u0x`/`s0x` integers,
-attribute groups and inline attributes, `align` written or not. A kept text carries the hash of the item's canonical print:
+attribute groups and inline attributes, `align` written or not. A kept text carries the mark of the item's canonical print
+(`arbace.repr.kept`: the print itself, or a long one's SHA-256):
 when the form has changed since (an edited `.ae`), the item prints canonically; a form whose item count changed prints
 canonically whole, its first gap kept. A layer is `{:items [E ...] :end S}`, an `E` per top-level form, nil when all its
-items are canonical, else an entry per item: nil, the gap alone (a string), or `[GAP TEXT HASH]`; `:end` the text after
+items are canonical, else an entry per item: nil, the gap alone (a string), or `[GAP TEXT MARK]`; `:end` the text after
 the last item. The printer is built from the same items (`form-items`, `module-gap`), so the canonical text is the layer's
 empty case: the plain print of the 278 modules below is byte for byte what it was.
 
@@ -757,3 +761,9 @@ crop's paths change. 871-LL1 and LL2 below are the crop's part of (a)-(f).
 - **871-LL2:** a recorded non-pass holds to its status.
 
 The planted cases are in `test/judges/llvm.bash`.
+
+### 6.4 The verifier's census (llvm-verify-1224)
+
+[VERIFY-CENSUS.md](VERIFY-CENSUS.md) holds every check of LLVM 23.1.5's Verifier, parser and lexer (1,741 sites) with its
+verdict against ours: ours, cured, shadowed by a parser check, loud by the lowering, syntax, in memory, a named group out of
+scope, or left for llvm-verify-2. A missing check is cured when a road would go on and run the module.

@@ -3079,9 +3079,9 @@ Report 047 (the VM's re-review of 044's fixes) closed M1 to M4 and found P1 to P
 - Not run: the other mats files, `bin/si r7rs`, `corpora *`, `check --aot`, the gate. The cosmetic items of 047 (dead `when (.-In p)` in `portPosition`, the strong hashtable of `open-output-string` ports) are left.
 - Seen, not fixed: the message of an invalid position prints a literal `~(out of range~)` (the format string of the `ioCondition` call).
 
-### Proposals (SC223 onward; none decided)
+### Proposals (SC223 onward; SC223 decided, 2026-12-24)
 
-- **SC223 Unwinding on an uncaught raise.** Chez runs the `dynamic-wind` after thunks when the default handler reports an uncaught raise; si's `Report` recovers the panic with `M.W` not unwound (Chibi does not unwind either). Options: (a) as built, tests use `guard`; (b) `Report` runs the wind list's after thunks before printing, as Chez; (c) (b) only for the program driver. *Recommended: (a)* until a program relies on it; then (b), small.
+- **SC223 Unwinding on an uncaught raise.** Chez runs the `dynamic-wind` after thunks when the default handler reports an uncaught raise; si's `Report` recovers the panic with `M.W` not unwound (Chibi does not unwind either). Options: (a) as built, tests use `guard`; (b) `Report` runs the wind list's after thunks before printing, as Chez; (c) (b) only for the program driver. *Recommended: (a)* until a program relies on it; then (b), small. **Ruled (b) by the user, 2026-12-24 at about 16:05 UTC (match Chez); built on scheme-params-1224.**
   **Decided (the user, 2026-11-01): (a).**
 - **SC224 A record with one key.** A per-file `mats --record` leaves mixed keys in `check-mats-linux-amd64.edn`. Options: (a) as built, the next whole run (on a host with the memory) unifies; (b) `--record` of a partial run keeps the old key for untouched files and the judge reports the keys it finds; (c) a lower-memory whole run (SC213 (b)) so the whole record is routine. *Recommended: (c)*, which also settles SC213.
   **Decided (the user, 2026-11-01): (c).**

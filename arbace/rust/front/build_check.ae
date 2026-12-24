@@ -120,6 +120,11 @@
   path a promoted constant is written with"
   (= "1" (System/getenv "BUILD_VIRTUAL")))
 
+(def ^:dynamic *std-tables*
+  "rust-numbering-1224: an atom where std's macros, names and generics read for one program are kept for the next (dup-check's many small ones);
+  nil: read for each, and free after it" nil)
+(defn- std-table [f std-file] (if-let [a *std-tables*] (or (get @a f) (let [v (@f std-file)] (swap! a assoc f v) v)) (@f std-file)))
+
 (defn with-program
   "The pipeline over one program (the native reader, expansion, resolution, lowering), then F called within
   collect/with-crate with the source's overflow-checks flag"
@@ -137,22 +142,22 @@
         ;; (queue 600 H5: file!() the root file's name as rustc was given it, *file-name*)
         ev (fn [s] (resolve (symbol "arbace.rust.front.expand" s)))
         virtual (when *virtual-spans* (atom nil))
-        in-virtual (fn [g] (if virtual (with-bindings {(ev "*virtual*") virtual (ev "*own-virtual*") true (ev "*fault*") tc/*fault*} (g)) (g)))
+        in-virtual (fn [g] (if virtual (with-bindings {(ev "*virtual*") virtual (ev "*own-virtual*") true (ev "*fault*") tc/*fault*} (g)) (with-bindings {(ev "*fault*") tc/*fault*} (g))))
         crate (with-bindings {(resolve 'arbace.rust.front.expand/*mark-crates*) mc (resolve 'arbace.rust.front.expand/*sites*) sites
                               (resolve 'arbace.rust.front.expand/*file-name*) *file-name*}
-                (in-virtual #((resolve 'arbace.rust.front.expand/expand-file) src-file ed ((resolve 'arbace.rust.front.expand/load-std-macros) std-file))))
+                (in-virtual #((resolve 'arbace.rust.front.expand/expand-file) src-file ed (std-table (resolve 'arbace.rust.front.expand/load-std-macros) std-file))))
         src (if virtual (in-virtual #((ev "virtual-text"))) src)
         origin (when virtual (fn [sp] (in-virtual #((ev "virtual-origin") sp))))
         cause (when virtual (fn [sp] (when (= 4 (count sp)) (or (in-virtual #((ev "virtual-cause") sp)) (let [o (origin sp)] (when (= 4 (count o)) o))))))
         dups (atom []) scopes (java.util.IdentityHashMap.)
-        res (with-bindings {(resolve 'arbace.rust.front.resolve/*mark-crates*) @mc}
-              (doall ((resolve 'arbace.rust.front.resolve/resolve-crate) crate ((resolve 'arbace.rust.front.resolve/load-std-names) std-file)
+        res (with-bindings {(resolve 'arbace.rust.front.resolve/*mark-crates*) @mc (resolve 'arbace.rust.front.resolve/*fault*) tc/*fault*}
+              (doall ((resolve 'arbace.rust.front.resolve/resolve-crate) crate (std-table (resolve 'arbace.rust.front.resolve/load-std-names) std-file)
                       {:source src :edition ed :dups dups :trait-scopes scopes :decl-marks ((resolve 'arbace.rust.front.resolve/decl-marks-of) @mc)})))
         ;; rust-dup-1222 (doc/core/SPEC.md §15.5): a name given twice where rustc refuses it (E0428 and its kin), the program refused
         rorigin (resolve 'arbace.rust.front.resolve/*origin*)
         _ (with-bindings {rorigin origin} (refuse! ((resolve 'arbace.rust.front.resolve/dup-list) dups) (or *file-name* src-file)))
         res-map (into {} (for [[_ s rs] res] [s rs]))
-        hir (binding [lower/*fault* tc/*fault*] (lower/lower-crate crate res-map {:trait-scopes scopes :file src-file :mark-crates @mc :std-generics (lower/load-std-generics std-file)}))
+        hir (binding [lower/*fault* tc/*fault*] (lower/lower-crate crate res-map {:trait-scopes scopes :file src-file :mark-crates @mc :std-generics (std-table #'lower/load-std-generics std-file)}))
         oc (if (contains? *program-opts* :overflow-checks) (boolean (:overflow-checks *program-opts*)) (boolean (re-find #"(?m)^// rf: overflow-checks" src)))]
     (binding [collect/*expansion-span?* (when virtual (fn [sp] (and (= 4 (count sp)) (some? (in-virtual #((ev "virtual-cause") sp))))))
               tc/*root-file* (or *file-name* src-file) build/*root-file* (or *file-name* src-file) build/*expn-sites* @sites
@@ -241,13 +246,20 @@
   false)
 
 (defn- held!
-  "A built body B as the borrow checker's moves leave it: refused by its first error (borrowck/check), in a run with no record alone"
+  "A built body B as the borrow checker's moves leave it: refused by its first error (borrowck/check), in a run with no record alone.
+  rust-silent-4-1224: the check's body is mir_built's, whose LintAndRemoveUninhabited took the return edge of a call that gives `!`
+  (`(match o { Some(g) => g, None => never() }) / 3`: no value came to the division over it, `use of moved value`)"
   [b]
-  (when-let [e (when (and b build/*refuse-unresolved*) (tc/with-solver (if (map? (:def b)) (:def b) (collect/def-of (:def b))) #(borrowck/check b)))]
+  (when-let [e (when (and b build/*refuse-unresolved*)
+                 (tc/with-solver (if (map? (:def b)) (:def b) (collect/def-of (:def b)))
+                   #(borrowck/check (if (= tc/*fault* "rf-return-edge") b (passes/lint-and-remove-uninhabited b (:local-tys b))))))]
     (throw (ex-info e {:what e :refused (keyword (str/lower-case (subs e 0 5)))})))
   b)
 
 (def ^:dynamic *only* "A predicate of a body's name: the functions, closures and constants build-program builds alone; nil, all" nil)
+
+(def ^:dynamic *rounds* "Functions of BUILD, build-program's own work, each called within the program's bindings (a planted fault's, *only*'s), their
+  values in a vector build-program's: one program read, its bodies built again; nil, once" nil)
 
 (defn build-program
   "The pipeline over one program, then each function body built: [[name body-or-nil error-or-nil] ...]; with THEN, (THEN
@@ -260,8 +272,8 @@
       (binding [build/*unsafety-unit* n
                 build/*allocs* (atom {:next 1 :ids {}}) *macro-ranges* [] build/*after-finish* (when-not (= pass "built") after-pass) passes/*opaque-cache* (atom {})
                 passes/*panic-abort* (let [src (slurp (source-file n))] (boolean (and (re-find #"(?m)^#!\[no_std\]" src) (not (re-find #"eh_personality" src)))))]
-      (let [rc (atom {})]
-        (let [const? (fn [d] (let [k (str (:kind d))] (and (or (str/starts-with? k "Const") (str/starts-with? k "Static") (str/starts-with? k "AssocConst"))
+      (let [build (fn []
+        (let [rc (atom {}) const? (fn [d] (let [k (str (:kind d))] (and (or (str/starts-with? k "Const") (str/starts-with? k "Static") (str/starts-with? k "AssocConst"))
                                                              (:expr (:node d)))))
               _ (set! *macro-ranges* (macro-ranges (slurp (source-file n))))
               _ (when *before-bodies* (*before-bodies*))
@@ -298,14 +310,16 @@
               ;; queue 542: a const or static item's inline consts (thread_local!'s `NOISY::{constant#0}`, the closure coerced to
               ;; LocalKey's fn pointer), each construct_const'd under its item (an InlineConst: its parent's typeck results)
               inl-c (vec (for [d (when-not *no-bodies* (collect/defs)) :when (or (const? d)
-                                                                                  (and *fn-inline-consts* (#{"Fn" "AssocFn"} (:kind d)) (:body (:node d))))
+                                                                                  (and *fn-inline-consts* (#{"Fn" "AssocFn" "Closure"} (:kind d)) (:body (:node d))))
                                ic (try (build/inline-consts d) (catch Throwable _ nil))]
                            (let [nm (str (build/mir-name d) (build/inline-const-suffix ic))]
                              (try [nm (held! (build/build-inline-const d ic {:overflow-checks oc :edition ed :root-cache rc})) nil]
                                   (catch Throwable e
                                     (when (System/getenv "BUILD_TRACE") (.printStackTrace e))
                                     [nm nil (str (or (:what (ex-data e)) e)) (pr-str (:x (ex-data e)))])))))]
-          (binding [build/*unsafety-unit* nil] (then (into (into (into bodies anon) anon-c) inl-c))))))))))
+          (into (into (into bodies anon) anon-c) inl-c)))
+            got (if *rounds* (mapv #(% build) *rounds*) (build))]
+        (binding [build/*unsafety-unit* nil] (then got))))))))
 
 (defn- judge-row [nm w0 g0 err detail]
   (let [no-spans (fn [t] (if (and t *virtual-spans*) (-> t (str/replace #"\{closure@[^{}]*\}" "{closure}") (str/replace #"const [^\n]*::promoted\[(\d+)\]" "const promoted[$1]")) t)) w (no-spans w0) g (no-spans g0)]

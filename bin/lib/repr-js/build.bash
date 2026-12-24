@@ -21,7 +21,7 @@ jsi_key() {
        -not -path "go/arbace/js/page/wasm*" -not -path "go/arbace/jsi/shim*" \
        -not -path "go/arbace/js/bun*" -not -path "go/arbace/jsi/bun*" \
        -not -path "go/arbace/js/whatwg*" | LC_ALL=C sort | xargs sha256sum)
-    head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
+    (. "$root/bin/lib/repr-go-host.bash" && repr_go_printer_key); head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
 # one build at a time under .tmp/repr-js/jsi/jsi.lock, the key read again once the lock is ours (queue 723: two unlocked builds,
@@ -81,7 +81,7 @@ jsi_wasm_link() {
 jsi_wasm_build() {
   [ -z "${JSI_WASM:-}" ] || return 0
   local key
-  jsi_build
+  jsi_build || return 1
   key=$(jsi_key)
   if [ -f "$jsi_dir/jsi.wasm" ] && [ "$(cat "$jsi_dir/jsi.wasm.key" 2>/dev/null)" = "$key" ]; then return 0; fi
   # under its own lock (queue 723: two links wrote the same jsi.wasm.new), the key read again once the lock is ours

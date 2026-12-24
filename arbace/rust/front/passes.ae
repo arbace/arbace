@@ -69,26 +69,16 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; LintAndRemoveUninhabited: a call whose destination's type is uninhabited returns nowhere
 
-(defn- uninhabited?
-  "Ty::is_inhabited_from's negation for the types the slice meets: `!`, a tuple or a nonempty array of one, an enum with
-  no inhabited variant (UNINHABITED-ADT? answers for an ADT)"
-  [t uninhabited-adt?]
-  (case (first t)
-    :never true
-    :tuple (boolean (some #(uninhabited? % uninhabited-adt?) (second t)))
-    :adt (boolean (uninhabited-adt? t))
-    false))
-
 (defn lint-and-remove-uninhabited
   "LintAndRemoveUninhabited: each call into a local of an uninhabited type loses its return target (LOCAL-TYS the
-  locals' types)"
-  [body local-tys uninhabited-adt?]
+  locals' types), as the module of the body sees them"
+  [body local-tys]
   (update body :blocks
           (fn [bs]
             (mapv (fn [b]
-                    (let [t (:term b)]
+                    (let [t (:term b) d (:def body) id (if (map? d) (:id d) d) none? (fn [ty] (if (number? id) (c/in-def id (tc/uninhabited? ty)) (tc/uninhabited? ty)))]
                       (if (and (seq? t) (= "call" (name (first t))) (nth t 4)
-                               (let [[_ l & proj] (nth t 3)] (and (empty? proj) (uninhabited? (nth local-tys l) uninhabited-adt?))))
+                               (let [[_ l & proj] (nth t 3)] (and (empty? proj) (none? (nth local-tys l)))))
                         (assoc b :term (apply list (assoc (vec t) 4 nil)))
                         b)))
                   bs))))
@@ -184,8 +174,8 @@
 
 (defn mir-built-passes
   "mir_built's passes after the `built` dump that change a body: LintAndRemoveUninhabited, then SimplifyCfg-initial"
-  [body local-tys uninhabited-adt?]
-  (-> body (lint-and-remove-uninhabited local-tys uninhabited-adt?) simplify-cfg))
+  [body local-tys]
+  (-> body (lint-and-remove-uninhabited local-tys) simplify-cfg))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Forms: places, operands, types (the typeck type of a type form is its metadata's :tc, build/ty-form)
@@ -1203,6 +1193,14 @@
                         ;; closure argument is an opaque type, lost their call location, vectors' locs 2798/2801)
                         (with-meta (apply list 'const (build/fn-const-text t2) (build/ty-form t2) (drop 3 x)) (meta x)))
                       x))
+                  ;; (rust-front-diff-4-1224: a place's field and a cast by their types too, `(_5.0: &u8)` of `println!("{:?}", f())`, f's result an
+                  ;; `impl Debug`)
+                  (and (seq? x) (= 'ty (first x)) (:tc (meta x)) (has-opaque? (:tc (meta x))) (not= tc/*fault* "rf-opaque-field"))
+                  (build/ty-form (reveal (:tc (meta x))))
+                  ;; (an aggregate's name with its arguments, `Hd::<impl Debug>(..)` of `Hd(f(), 1)`)
+                  (and (seq? x) (= 'adt (first x)) (:agg (meta x)) (has-opaque? (second (:agg (meta x)))) (not= tc/*fault* "rf-opaque-field"))
+                  (let [[vid args] (:agg (meta x)) args (reveal args)]
+                    (with-meta (apply list 'adt (build/agg-name vid args) (map walk (drop 2 x))) (assoc (meta x) :agg [vid args])))
                   (seq? x) (with-meta (apply list (map walk x)) (meta x))
                   (vector? x) (with-meta (mapv walk x) (meta x))
                   (map? x) (with-meta (into {} (for [[a b] x] [a (walk b)])) (meta x))
@@ -1269,7 +1267,7 @@
   "Each pass's -Zdump-mir name and its function; a promoted body starts at ImpossibleClauses. Passes that change nothing
   in the corpus's bodies are identities here (ImpossibleClauses: no impossible predicates; Subtyper: no subtyping projections;
   StateTransform: below, a coroutine's)"
-  [["LintAndRemoveUninhabited" (fn [b] (lint-and-remove-uninhabited b (:local-tys b) build/uninhabited-adt?))]
+  [["LintAndRemoveUninhabited" (fn [b] (lint-and-remove-uninhabited b (:local-tys b)))]
    ["SimplifyCfg-initial" simplify-cfg]
    ["PromoteTemps" promote-temps]
    ["SimplifyCfg-promote-consts" simplify-cfg]

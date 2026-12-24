@@ -5111,3 +5111,77 @@ this run (`libcheck record`, the same headers). ghc-internal's own pass took 19 
 - **54-3 roles**. (a) Only the module's `type role` annotations for Coercible's improvement; (b) infer roles as GHC does and read
   them from the interfaces (the own interfaces write `representational` everywhere). *Recommended and taken (round 54): (a)* for
   now; (b) when a module needs an imported nominal role.
+
+## A module with errors makes no program (managed-left-1224, 2026-12-24)
+
+**What was wrong.** `import Text.Read (readMaybe)` over the pack haskell-ifaces: the pack has no interface of `Text.Read`. The renamer counted
+"no interface for Text.Read" among its errors, and nothing printed them; the elaborator put a hole for the unknown name, `tostg` wrote the
+hole as the literal 0 with a line on stderr, and `front build` wrote the module's STG beside its line `typecheck-errors`. `bin/hsi check` runs
+only what the line calls ok, after a scan of the imports; `managed-diff` ran the file: "applying int64(0) to 1 arguments".
+
+**What is right now** (`front.ae`, `tostg.ae`):
+- an error of the renamer stops the module: `rename no interface for Text.Read`, a name not in scope, a name of two modules (the renamer went
+  on with the first, and the line said ok). Not a typed hole, an expression's variable `_x`, which the elaborator reports or defers; an
+  export or a record's label of such a name is an error as any other;
+- so that this refuses no sound module, a name the module itself declares is looked up in the module (`rename.ae`, `*binder*`): its
+  definitions, signatures, fixities, pragmas, roles and fields may be named as an import's (GHC's `lookupTopBndrRn`, `lookupSigOccRn`), an
+  instance's signatures and pragmas name the class's methods, a record's labels the constructor's fields under `DisambiguateRecordFields`, an
+  update's labels fields alone (`lookupRecFieldOcc`, `lookupFieldGREs`). Before, `lookup x = x` counted an ambiguity that nobody read;
+- a module with errors of the elaborator gives its line `typecheck-errors` and no STG;
+- a literal, an expression or an alternative without a rule in `tostg` (`tostg/holes`) stops the module: `stg ... literal not handled: x`.
+  `lib-stg` and `lib-check`, which judge binding by binding, go on as before;
+- `managed-diff` takes a program only when its line says ok.
+
+**Rows**: `bin/core-kernel managed-diff host haskell` (nine modules refused, two sound ones taken), `managed-diff judge-test` (`front-ok`,
+`front-errors`), `test/haskell/eval/front/OwnNames.hs` (run-check; its answer is GHC 9.14.1's). By hand: 53 small modules, 42 of them a
+reader's, given to GHC 9.14.1 (`-fno-code -XGHC2021`) and to the front end: the two agree but for those under "Left".
+
+**Left**: 128 of base's 241 modules have no interface in the pack (`Data.Bool`, `Data.Tuple`, `Data.Void`, ...), which only GHC can record;
+a program that imports one is refused. Refused, by name, though GHC takes them: `f :: _a -> _` under NamedWildCards and
+PartialTypeSignatures, and a value of a field's name under NoFieldSelectors (`ambiguous occurrence`). Taken though GHC refuses them: a method defined in an
+instance where it is not visible, or by a qualified name; an import of a class of which the module exports only a method; an export of a constructor alone,
+of a `T(x)` whose x is not in scope or not T's, of two entities of one name; and, declared twice, a field in two instances of one data family, a `type data`
+constructor, a type signature, a fixity, an associated type's default.
+
+**Names GHC refuses** (silent-left-1224): these were taken in silence, the last definition or none winning. Now refused, each a row of
+`managed-diff host haskell` beside its right neighbours: an import of a name the module does not export, or of a constructor without its type (GHC-61689,
+GHC-10237, GHC-35373; in a `hiding` list only a warning, as GHC's); an export of a module that is not imported, or is under another name (GHC-90973); a
+name the module declares twice, fields of two types among them but for DuplicateRecordFields and NoFieldSelectors (GHC-29916, GHC-85524);
+a variable bound twice by one match's or one statement's patterns, puns and wildcards among them, by two statements of a parallel
+comprehension's branches (GHC-81232), by two statements of one `rec` or `mdo`, or by one `let`, `where` or instance (GHC-10498); a definition in an instance that is no
+method of its class (GHC-54721).
+
+**Extensions taken and not followed** (haskell-words-1224; rows `test/haskell/eval/front/`, their answers GHC 9.14.1's, and `managed-diff host haskell`'s r84 to
+r87). RebindableSyntax: a literal, its pattern, n+k, a minus and an `if` stand for the `fromInteger`, `fromRational`, `fromString`, `negate`, `(==)`, `(>=)`, `(-)`
+and `ifThenElse` in scope, as `do`'s operators did; one not in scope is an error (GHC-76037), and a conversion that is the standard one keeps the short cuts
+(`ol_rebindable`). NoMonomorphismRestriction: a binding without arguments or signature is general, a pattern's
+variables too; a banged pattern whose group takes dictionaries is not forced, as GHC's. Not refused: a pattern binding whose one variable's constraint
+another variable leaves ambiguous, `(p, q) = (\x -> x + 1, show)` (GHC-39999). Strict implies StrictData. A `-0.0` lexed as one literal is
+`negate 0.0` (it was negated twice). OverloadedLists under RebindableSyntax is refused by name (it gave plain lists). OverloadedStrings: a literal's type
+left open defaults to `String` after `Integer` and `Double`, unless a `default` declaration names the types (haskell-ostr-1224; r88 to r90, `StringDefaults`).
+
+**A wanted that a binding's givens solve in part** (haskell-join-1224; row `GivenParts`): `k :: Show a => a -> String; k a = show (a, 1)` was refused, the whole
+`Show (a, ?t)` deferred to where `Show a` is not given. It is reduced by its instance now, as GHC does, and only `Show ?t` is deferred (`split-by-givens!`);
+a wanted of which no part needs a given is deferred whole, as before.
+
+**Type applications take the binders as written** (haskell-join-1224; row `TypeArguments`): `h :: forall a b. (Show b, Read b) => String -> String` applied `@Int
+@Double` gave Int to `b`, since `a` occurs in no type (`h "2"` printed 2, GHC 2.0), in silence; `forall k (a :: k).` lost its `k`, and `forall {a} b.` took an
+argument for `a`. A signature's type carries what its explicit forall says of each binder (`sig-type`'s `:spec`); the elaborator and the kind check (haskell-kinds-2-1224)
+read it. An imported name's type has no such mark: a binder it does not use is skipped there, as before.
+
+**Right programs the new checks refused** (haskell-join-1224). lib-check on ghc-internal at 6fd71b32b9 found six modules worse than their record: Data.Type.Ord,
+Data.Dynamic, Data.Typeable, Data.Typeable.Internal, Generics, TypeError; small right programs beside GHC found more of the same kind. Rows: DataFamilyKinds,
+FamilyKinds, InstanceKinds, InstanceSigs, KindFixes, KindOfIndex, SameFieldForall; r94 is a conflict that stays refused.
+
+- *Kinds are arguments, and unwritten.* `Compare (a :: Natural) b` and `Compare (a :: Symbol) b` were a conflict, two such instances of a class one too. Two equations
+  of a family are compared when its declaration shows that no kind can vary, else only when every argument's kind is known in both and equal (`check-fam-insts!`, once
+  the module's kinds are inferred). The choice looks at the kinds written on a variable too, for a family's equation, an instance and a functional dependency
+  (`kinds-fit`): before the checks, the first equation was taken for any kind, in silence. Where the kinds are not known and the equations differ in them, the
+  application is stuck.
+- *A GADT match without a signature* is judged only in a binding that has none, and not where the index is a kind: there a meta can stay open because the elaborator
+  does not know a kind.
+- *Ambiguity*: a variable's kind is fixed with it (`fromSing :: Sing (a :: k) -> DemoteRep k`); a type with an `Unsatisfiable` constraint is not judged.
+- Bound names do not count when two types are compared (one field in two constructors, an instance signature); an instance signature's type families are reduced.
+- `type family Res :: k` and `data W :: k -> Type`: the result kind's variables are in scope, and the kind check reads a data declaration's result kind.
+
+lib-check has closures for ghc-internal alone: these checks have met no other package's modules.

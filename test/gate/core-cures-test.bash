@@ -46,7 +46,10 @@ t=$(mktemp -d "$TMPDIR/core-cures-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 root=$here; . "$here/bin/lib/tools.bash"
 n=0 fail=0
 ok() { n=$((n + 1)); echo "ok   $1"; }
-no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
+no() { n=$((n + 1)); fail=1; echo "FAIL $1"; planted_missing_all; }
+# (fail-open-4-1224) a made-up checkout that misses a file says so under the FAIL it makes
+. "$here/test/gate/planted.bash"
+planted_missing_all() { local d; for d in "$t"/*/bin; do [ ! -d "$d" ] || planted_missing "${d%/bin}" "$t" || :; done; }
 fn() { sed -n "/^$1() {/,/^}/p" "$2"; }  # a shell function's text, to be run alone
 
 # ---- P1: core-kernel-flat
@@ -287,7 +290,7 @@ done
 # so the evaluator made of the new text stood under the old text's key: the edit taken back, --ensure kept a program of no source here.
 # A made-up root: repr-go and go are stubs, the first writing a source while it prints
 fb=$t/fb; mkdir -p "$fb/bin/lib/core" "$fb/go/arbace" "$fb/arbace/repr/go" "$fb/tools/flatrun" "$fb/goroot/bin" "$fb/.tmp/tmp"
-cp "$here/bin/lib/core/flat-build" "$fb/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$fb/bin/lib/"
+cp "$here/bin/lib/core/flat-build" "$fb/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$here/bin/lib/atomic-build.bash" "$fb/bin/lib/"
 echo v > "$fb/VERSION"; : > "$fb/bin/lib/repr-go-host.bash"; : > "$fb/arbace/repr/go.ae"; echo m > "$fb/tools/flatrun/main.go"; echo v > "$fb/goroot/VERSION"
 for p in $(sed -n 's/^pkgs="\(.*\)"$/\1/p' "$here/bin/lib/core/flat-build"); do mkdir "$fb/go/arbace/$p"; echo "old $p" > "$fb/go/arbace/$p.ae"; done
 printf '#!/bin/bash\n%s\n' '[ ! -e "$FB/edit" ] || [ "${5##*/}" != ci.ae ] || echo "new ci" > "$FB/go/arbace/ci.ae"; cp "$5" "$6/p.go"' > "$fb/bin/repr-go"
@@ -314,7 +317,7 @@ plant() { # DIR SCRIPT...: a made-up checkout DIR: its tool a stub that writes i
   # checkout's, flat-build a stub that passes, llvmi's modules two (m.a, m.b); SCRIPT... (bin/lib/core's) copied in
   local d=$1 s; shift
   mkdir -p "$d/bin/lib/core" "$d/bin/lib/repr-c" "$d/bin/lib/crops" "$d/test/oracle-records"; echo v > "$d/VERSION"
-  cp "$here/bin/lib/root-guard.bash" "$d/bin/lib/"; local l
+  cp "$here/bin/lib/root-guard.bash" "$here/bin/lib/atomic-build.bash" "$d/bin/lib/"; local l
   for l in named.bash native-floor workdir-lock.bash; do [ ! -f "$here/bin/lib/core/$l" ] || cp "$here/bin/lib/core/$l" "$d/bin/lib/core/"; done
   : > "$d/bin/lib/tmpdir.bash"; : > "$d/bin/lib/budget-run.bash"
   echo 'arbace_tool() { echo "$*" >> "$root/tool.calls"; return 1; }' > "$d/bin/lib/tools.bash"

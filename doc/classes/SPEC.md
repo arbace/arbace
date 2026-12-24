@@ -561,7 +561,9 @@ default with `(.m Iface/super ...)`.
 ```
 
 - `(constants ...)` is the first member. Each constant is a name, or a list with constructor
-  arguments and optionally a body. A body makes an anonymous subclass `E$1` as in Java.
+  arguments and optionally a body. A body makes an anonymous subclass `E$1` as in Java, one that
+  declares nothing too: Java's `H(1) { }` is `(H [1] (do))`, whose `getClass()` is not
+  `getDeclaringClass()` (java-refs-1224).
   Annotations go on the name, param-tags pinning the constructor on the argument vector:
   `(NAME ^[int] [x])`.
 - The compiler derives what javac derives: the `public static final` constant fields, the
@@ -758,6 +760,9 @@ Methods are never in scope by name. Java's `m(x)` is `(.m this x)` for an instan
   one is never widened. The initializer must convert to the tag's type by an implicit conversion
   (§5.5).
 - A mutable local without tag has its initializer's static type, like Java's `var`.
+  So has any untagged local: the converter tags one whose value would show another type than its declaration's, also an
+  `Object` one (`Object u = c ? "a" : "b"`, `Object u; if (c) u = 1L; else u = 2L;`, `for (Object u : strings)`), which a call's
+  overloads tell apart (java-layout-2-1224).
 - **Reference tags** on bindings are Clojure's hints made verifiable: when the initializer's
   static type is assignable to the tag, the tag is the local's type; otherwise the binding is a
   `checkcast` to it, not an error. The one exception is the verifier's own (JVMS 4.10.1.2,
@@ -816,7 +821,8 @@ Operands must be primitives (or their wrappers, unboxed); `int` operands are wid
   operands count as numbers in these operators and in comparisons (today a `ClassCastException`).
 - The comparisons keep their Clojure meaning, which on primitives is Java's, NaN included,
   with one exception: Clojure compares an `int` or `long` with a `float` as `double`, Java as
-  `float`. The converter makes that promotion explicit: `(< (unchecked-float i) f)`.
+  `float`. The converter makes that promotion explicit: `(< (unchecked-float i) f)`, and of a box's value too,
+  `(== (unchecked-float (.longValue L)) f)` (java-layout-2-1224; `(== L f)` compares as `double`).
 - `unchecked-divide` and `unchecked-remainder` on `long` are `ldiv` and `lrem` (Clojure's `/` on
   longs makes ratios); on `double` they are `ddiv` and `drem` (Clojure's `rem` on doubles is not
   IEEE remainder).
@@ -936,7 +942,9 @@ where Arbace converts exactly as javac does, and are explicit elsewhere.
   Integer literals are `long`, so Clojure's literals still choose `long` overloads first
   (`(.append sb 5)` is `append(long)`) and narrow only when no method applies otherwise. Where
   this choice differs from javac's, the converter pins the method with Clojure 1.12 param-tags:
-  `(^[Object] String/valueOf x)`, `(^[int] StringBuilder/.append sb c)`. Param-tags filter the
+  `(^[Object] String/valueOf x)`, `(^[int] StringBuilder/.append sb c)`. A literal of Java's
+  `long` is such a literal too: of `m(int, int)` and `m(long, int)`, `(C/m 1 1)` calls the first,
+  and Java's `m(1L, 1)` is `(^[long int] C/m 1 1)`. Param-tags filter the
   candidates by their erased parameter types (`_` matches any). Constructor calls take them on
   the head (`(^[int] Foo. x)`, `(^[int] super. x)`, `(^[int] this. x)`, §4.7), on the argument
   vector of `anon` (§4.8) and of enum constants (§4.10).
@@ -1088,9 +1096,9 @@ The bindings are in scope in `then` only. `if (!(o instanceof String s)) return;
 **An else branch emitted once** (JV5, 2026-12-09). repr/java converts `x instanceof T t && c` as nested
 tests, the else branch at each test that fails: `if (x instanceof T t && c) A else B` is
 `(if-instance [^T t x] (if c A B) B)`. When such ifs nest in each other's else branches the copies
-multiply, so an if statement whose else branch would add more than 20,000 characters of Java text
-(the branch's text, its own repetitions counted, times its copies less one; measured on the source
-positions, so both of repr/java's fronts decide alike) emits it once, after a label the then branch
+multiply, so an if statement whose else branch would add more than 12,000 characters of Java tokens
+(the branch's, its own repetitions counted, times its copies less one; white space and comments are not
+counted, so a file's layout changes no form, and both of repr/java's fronts decide alike) emits it once, after a label the then branch
 leaves:
 
 ```clojure
@@ -1200,6 +1208,15 @@ constant operands folded into the recipe. Constant operands only give a constant
   members across packages and the like).
 - Clojure's `fn` is unchanged, including Clojure 1.12's conversion of a `fn` passed where a
   functional interface is expected. That makes an `IFn`, not a Java lambda.
+- **The array of a variable arity.** A reference to a method of variable arity makes the array of its
+  parameter's erased element. When Java infers another element for a generic one (`<T> T[] arr(T... ts)` as a
+  function to `String[]`), or the reference writes it (`C::<CharSequence>arr`), the method symbol names it:
+  `(method-ref F2 ^String/1 [String String] ^{:varargs String} C/arr)`. Without it `arr` answers an `Object[]`,
+  whose cast throws (java-refs-1224).
+- **Wrappers.** An argument whose instantiated type is a wrapper is unboxed, then widened to the method's
+  parameter (`Integer` to a `long`). A result of a type that is no wrapper (a generic `T`, erased) given as a
+  number is cast to `Number`, as `LambdaMetafactory` does it: a `Character` there throws ClassCastException
+  (`Map<String, Character>`'s `m::get` as a `ToIntFunction`).
 
 ### 5.13 Clojure inside class bodies
 
@@ -1225,6 +1242,30 @@ whose operands are not primitives (or their wrappers) is its function's `:inline
 (`Numbers.add(Object, Object)`, `RT.intCast(Object)`), or a call of its var; any value can be
 called as a function (`IFn.invoke`). A `fn` in a class body is an anonymous class; with
 primitive signatures a local class implementing the `IFn$...` interfaces.
+
+### 5.14 The shape of a form
+
+What a place of a Java form does not take is refused by name, never read past (c2j-silent-1224, 2026-12-24; before it the forms
+below compiled to something else). The tables are `arbace.classes.parse`'s, the one place for all of them:
+
+- `modifiers`: each place's modifiers (a top-level, member or local class, a field, a class's or an interface's field and method, a
+  constructor, an enum constant, a record component, a parameter, a local), and `exclusive`, of which a declaration has at most
+  one. A word of another place (`(constructor ^:synchronized [this])`) and an unknown one (`^:synchronised`) are refused; other
+  metadata is `notes`' (the reader's, the front end's own), an annotation, or a tool's key with a namespace. A local's metadata is
+  the program's but for Java's words. A top-level class may have a member's `^:static`, `^:private` and `^:protected`: b2j keeps
+  a nested class whose name reads back as no member's (`Main$1`) a top-level form. The classes made of Clojure's `fn`, `reify` and `deftype` carry the program's metadata and
+  are not asked. `:varargs` is no modifier: a rest parameter is written `&` (§4.6).
+- `options`: a class's, method's, constructor's and pattern case's options, each at most once; one written after the parameters is refused too.
+- `operands`: how many operands `return`, `throw`, `break`, `quote`, `set!`, `java-assert`, `if-instance`, `class-literal*`,
+  `aget`, `aset`, `alength` and a field take. In Clojure code (§5.13) a wrong count for the last three array functions is the
+  function's to answer, at run time, as Clojure has it.
+- A `try`'s clauses follow its body, `finally` last and once.
+- `distinct!`: a switch's label, a class's field (by name) and method or constructor (by name and descriptor) are given once.
+
+Two more are the analyzer's, being questions of the classes around the form: a final field is assigned in its class's
+constructors and instance initializers alone, a final static one in the static initializer, neither in a lambda (the JVM's
+IllegalAccessError; `^:jvm/writes-finals`, b2j's word on a class file from before version 53, whose methods may all do it, lets them), and a method does not override a
+final one (JLS 8.4.3.3). Tests: `test/j2g/unit/shape.edn` (`bin/j2g-unit`'s test-shape), a planted form a fault.
 
 ## 6. What the compiler derives
 

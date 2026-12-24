@@ -11,6 +11,7 @@ the same executable, the same rules for status and output. Its namespaces are cr
 - `arbace/jvm/b2j/klass.ae`: the class (flags, fields, constant values, methods, records) and the nests.
 - `arbace/jvm/b2j/code.ae`: the method body (the blocks, the kinds' dataflow, each instruction, invokedynamic and dynamic
   constants).
+- `arbace/jvm/b2j/link.ae`: what the resolution of a class, a member or a method handle fails with (§7).
 - `arbace/jvm/b2j/types.ae`: descriptors, names, the kinds, the refusal.
 - `arbace/jvm/b2j/attrs.ae`: the attributes reflection reads (Signature, InnerClasses, EnclosingMethod, Record, Exceptions,
   MethodParameters, the RUNTIME annotations, annotation defaults), as the data jrt decodes for an interpreted class.
@@ -174,7 +175,7 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
   `values()`), as the loader does for an enum class file.
 - **Names.** A field or method named a Java keyword or a name the forms give a meaning (`this`, `super`, `const`, `default`,
   ...: `types/reserved`) is renamed `NAME$b2j`, declaration and references alike; a method named `lambda$...` is renamed
-  `b2j$lambda$...` (the forms' own lambdas take javac's names). Reflection sees the new names.
+  `b2j$lambda$...` (the forms' own lambdas take javac's names). Reflection sees a field's new name; a method's own (§7).
 - **Synthetic methods** are lifted without `ACC_SYNTHETIC`: the forms' method lookup leaves synthetic methods out (a source
   cannot name them, env's member-methods), and a lifted body calls javac's (`lambda$`, `access$`, `$values`). Reflection's
   `isSynthetic` is false for them. Fields and classes keep the flag.
@@ -202,7 +203,7 @@ forms; any other bootstrap is refused (`:indy`, `:condy`).
 |---|---|
 | `StringConcatFactory.makeConcatWithConstants`, `makeConcat` | `(java-str ...)`, the recipe's constants as text, each argument by its descriptor |
 | `LambdaMetafactory.metafactory`, `altMetafactory` | `(let [c0 captured ...] (lambda FI ^R [^P p0 ...] call))`, the implementation called by its kind (static, virtual, interface, special, `new`; a special one of another class than the site's, `WrongMethodTypeException` at the call, `Rt/special`: the handle's receiver is the site's class, jvm-left-1223), LambdaMetafactory's conversions (boxing, unboxing, widening, casts); altMetafactory's marker interfaces and `Serializable` as an intersection type |
-| `ObjectMethods.bootstrap` | `toString`, `hashCode`, `equals` written out (ObjectMethods' rules: `Simple[a=1, b=2]`, `31 * h + hash`, `Float.compare`/`Double.compare`, `Objects.equals`) |
+| `ObjectMethods.bootstrap` | `toString`, `hashCode`, `equals` written out (ObjectMethods' rules: `Simple[a=1, b=2]`, `31 * h + hash`, `Float.compare`/`Double.compare`; `equals` true of the same object, else by each component, the last first, a null equal to a null alone and another's `equals` called, on itself too: java-records-1224) |
 | `SwitchBootstraps.typeSwitch`, `enumSwitch` | `arbace.jvm.b2j.Rt/typeSwitch`, `enumSwitch` (the loader's switchIndex; a primitive class label by JEP 455's exactness) |
 | `arbace/lang/KeywordInvokeSite.bootstrap` (the frozen jar) | `(RT/get x (RT/keyword ns name))` |
 | `arbace/lang/ReflectorCallSite.bootstrap` (the frozen jar) | `Reflector`'s call of the site's kind, as the loader's reflectorSite |
@@ -266,20 +267,75 @@ a class is lifted and defined when the loader is first asked for it (JVMS 5.3), 
   does not embed). So `arbace.pprint` counts 17 of its 17 fns from the class files, where `bin/jvmi`'s rule (the executable's
   `RT.load`) gave 0.
 
-## 7. What the world lacks
+## 7. What does not link
 
 The JVM resolves a class or a member when the instruction that names it first runs (JVMS 5.4.3); the forms' analyzer when the
 class is defined. b2j lifts each site whose class or member neither the classes lifted with it (`code/*peers*`: the class
-path's, through the loader) nor the world has to the JVM's error, thrown where the instruction runs:
+path's, through the loader) nor the world has, or whose resolution fails for another reason, to the JVM's error, thrown where
+the instruction runs:
 
-- **Members** (`has-member?`): a method, constructor or field none of the class, its supertypes and the world declares
-  (reflection's, then env's class infos, which hold the protected members jrt's reflection leaves out:
-  `Observable.setChanged`, `ByteArrayOutputStream.buf`) is `(Rt/link "NoSuchMethodError" msg)` or `"NoSuchFieldError"`, the
-  JVM's message; its operands are still evaluated first, its result a zero never reached.
+- **One resolution** (`arbace.jvm.b2j.link`; jvm-b2j-link-1224) for the instructions and the method handles, a function of data
+  over a class's view (`code/look`: a lifted class's symbolic form, or a world class by reflection, then env's class infos, which
+  hold the protected members jrt's reflection leaves out: `Observable.setChanged`, `ByteArrayOutputStream.buf`), in the order
+  and with the texts of jdk26u's `linkResolver.cpp`, as the loader's `resolveMethod` and `resolveField` have it (BytecodeCode.ae,
+  over the classes it defined; the two share the rules, not the code, their data being different): the class's access
+  (`class-fault`), `new` of an interface or an abstract class, an interface where a class is wanted and the reverse, the
+  constant's tag, the member, its access (the nest's for a private one; a protected one by the reference's class), static or
+  not, a final field's store, `invokespecial`'s direct superinterface and the abstract method it selects. The fault is
+  `(Rt/link KIND MSG)` at the instruction: its operands are still evaluated first, its result a zero never reached. A message
+  that names the class's loader or module takes them as it is thrown. Of `new`, the constructor's call after it is dropped.
+- **LambdaMetafactory's refusals** (`metafactory-fault`): a field's handle, a static method that a class out of reach declares, and
+  a receiver that is no subtype of the handle's class are its `LambdaConversionException` in a `BootstrapMethodError`. The
+  rest of its validation is not made.
+- **The methods a class's interfaces do not decide** (`link/overpasses`, `klass/overpass`; JVMS 5.4.6): a class whose interfaces have
+  two defaults of a method, neither more specific, or make a default abstract again, gains the method HotSpot gives it, which
+  throws `IncompatibleClassChangeError` or `AbstractMethodError`; where a superclass has such a method and the class's interfaces
+  decide one, the class gains a call of that default, by the direct superinterface that has it, its own or inherited; and a class that leaves a method abstract without being so, one that throws
+  the `AbstractMethodError` naming it. The world's interfaces are not weighed.
+- **The method a call runs** (`link/method-names`, `link/narrowed`; JVMS 5.4.5, 5.4.6). The forms choose by name and descriptor;
+  the JVM overrides a package-private method in its package alone, and lets `invokeinterface` run a public method alone. So a line of
+  overriding methods that starts with a package-private one is `NAME$b2j$N` in the forms, and each call takes the name of the
+  line it resolves to; the line of a public or protected method keeps the plain name, which the interfaces' callers have
+  (`q.Box extends p.Base implements Sized`: `Base.size()` package-private, `Box.size()` public). No class can tell whether one below it
+  needs this, so `b2j run`, which lifts on demand, does it for every such method but a final class's; `lift -o`, which has every
+  class, only where a class has the method beside another package's package-private one (`link/lines`). A method of two lines
+  gains a method of the other's name that calls it; a class whose interface gives a method of a renamed line gains one under the
+  plain name: that call again, or, the method not public, the `IllegalAccessError`. Refused by name (`:selection`): an interface's
+  method that the class has protected (javac refuses such a class).
+- **Reflection and stack traces** (`b2j.ae`'s `hide-gained!`): the methods a class gained (these, and invokespecial's helpers of §4)
+  are for dispatch alone, as an inherited default is in the interpreter; a method under another name in the forms, `b2j$lambda$...` and
+  `NAME$b2j` too, has its class file's name, and the interpreter's own list of lambda methods is left out, the class file's being
+  there. Not java 26's: `Method.invoke` of a package-private method on an object of another package's subclass that has one of the
+  name runs the subclass's, the host choosing by name. In the forms `lift -o` writes, such a
+  method has `^:jvm/gained` or `^{:jvm/name NAME}` on its name, which j2g's member table reads (`arbace.j2g.out/member-tables`):
+  the one left out, the other by its own name. Open there: a stack trace has the forms' name of a renamed method, and a method
+  reference is listed as the forms' lambda.
+- **Evidence**: the fixtures `link-errors` (45 rows), `link-site` (36), `package-lines` and `inherited-default`,
+  java 26's output, and seven mutants (§10), each a rule switched off; of the 243 rows of
+  jvm-link-loader-1224's table 235 are java 26's (98 of 222 before; of the others 48 were the forms' compile errors, 15 refused by name, 61 answered or another error). The
+  forms of commons-codec, commons-io and junit (827 classes) are the same as before but for source positions (`lift -o`). **Not java 26's**:
+  Q68's `VerifyError`, of another text; a member the world has but reflection does not list (F27, Q53: missing, not out of reach);
+  handles of kind 7 whose message names another class (X8, Xb, C14); an array's method by a handle (A26, A27), refused.
 - **Classes** (`missing-class`): `new`, `checkcast`, `instanceof`, `anewarray`, `multianewarray`, `ldc` of a class and the
   owner of a field or method instruction naming a class neither the class path nor the world has: `NoClassDefFoundError`
   naming it (HotSpot's internal name, `Rt/link`); `checkcast` and `instanceof` of null resolve nothing (HotSpot's interpreter
-  tests null first). A handler's catch type that is missing throws the error when the handler is chosen.
+  tests null first). A handler's catch type that is missing throws the error when the handler is chosen. The error's cause is
+  the `ClassNotFoundException` of the class (an array's its element's).
+- **A call site's method type** (`site-fault`; jvm-lookup-1224). An `invokedynamic`'s descriptor, the types
+  LambdaMetafactory's static arguments name, and the descriptor of a signature-polymorphic call (MethodHandle's invoke and
+  invokeExact, VarHandle's access modes) are resolved at the instruction (JVMS 5.4.3.5, 5.4.3.6): a missing class of them is
+  the same `NoClassDefFoundError`, a call site's kept (`Rt/indy`) and thrown again without its cause, as java 26 has it. The
+  fixture `absent-types`; before, the lambda linked and the call was made, `Object` in the class's place.
+- **What a call site first fails with** (`site-fault`; jvm-resources-1224). LambdaMetafactory's static arguments are resolved
+  in java 26's order: the site's type, the interface method's type, the handle (`handle-error`), then its method's types and the
+  instantiated type, and what the metafactory itself refuses. A later execution throws another error of the class and message,
+  without the cause. Fixture `site-order`, controls `b2j-site-order` and `b2j-record-getter` (ObjectMethods' getter that is an
+  accessor's handle is called).
+- **A method is found by its whole descriptor** (`world-method`; jvm-resources-1224), the result's type too, a lifted class's
+  and the world's. A world method's result wider than its own, but `Object`, is taken: the JDK's bridge, which jrt's reflection
+  does not list, or no method, not known here. Where there is no bridge the method found is called and its value given, in
+  silence: `String.trim()` named as a `CharSequence`'s answers the string, where java 26 throws `NoSuchMethodError`. javac makes no
+  such reference; a class compiled against another library's result can. Fixture `world-result`.
 - **Descriptors.** A missing class in a field's, a method's or a local's type is never named: its variables and members are
   typed `Object` (`types/*absent?*`), and a missing class is dropped from `throws` and `permits` (reflection's
   `getPermittedSubclasses` omits a class it cannot load, as HotSpot's).
@@ -302,6 +358,8 @@ A refusal is `{:refused KIND :class C :method M :why S}`; a class is lifted whol
 | `:verify` | b2j's own dataflow finds what the verifier rejects (the operand stack past max_stack, jsr in a class with frames); the lazy loader's `verify!` throws the JVM's `VerifyError` first |
 | `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one; `ConstantBootstraps.invoke` of a field's handle or with a handle among its arguments |
 | `:sealed` | a sealed class on an executable whose runtime cannot record it (stage 0 since before JBS54): its `Class.isSealed` would answer false. At the definition alone: `bin/b2j lift`'s forms are sealed on every host |
+| `:defaults` | the default a class's interfaces decide where its superclass's do not is had by no direct superinterface (§7; none known) |
+| `:selection` | an interface's method that the class has protected (§7) |
 | `:invokespecial` | `invokespecial` of a method on another receiver than `this` that the class neither declares private nor inherits (§4) |
 | `:ctor` | a constructor's prologue the forms cannot hold (§3) |
 | `:uninit` | an uninitialized object used other than by its `<init>`, `putfield` before the call and copies |
@@ -364,7 +422,8 @@ the JVMS rejects passes when b2j's run throws the rejection or refuses `verify`;
 is REFUSED, classed, not a failure; where the lifted forms keep less than the class file and the spec allows their run, the
 fixture's `:b2j-differs` states it and b2j's run is judged against it when it misses the plain expectation, a run that meets
 the plain one passing with a request to drop the key: line-numbers, §11). The negative controls: each case's lifted run judged against the next case's loader run
-must fail. Every class is also lifted twice in the one process, the two texts equal: a name taken from the runtime's counter
+must fail. So must the mutants (`units.ae`'s `mutants`): a fixture's run with one of §7's rules switched off by
+`ARBACE_CORE_CONTROL`, judged against the fixture's expectation, which must also show the wrong answer the mutant names. Every class is also lifted twice in the one process, the two texts equal: a name taken from the runtime's counter
 (an unknown invokedynamic's `mt` and `cs`, until det-order-1224) would move with whatever was lifted before.
 It runs first in the gate's step `jvmi-b2j` (`--full`).
 
@@ -377,6 +436,7 @@ It runs first in the gate's step `jvmi-b2j` (`--full`).
 | condy | ConstantBootstraps' nullConstant, primitiveClass, enumConstant, getStaticFinal; ldc of array classes; condy-invoke and condy-unknown: ConstantBootstraps.invoke (queue 641) |
 | ctors | a prologue that branches before `super(...)`, a field stored before it, `this(...)`, a `new` whose arguments branch |
 | exit | `System.exit` with a pending finally |
+| finals | final fields, one of them static, assigned in an ordinary method by a class file of version 50 (the JVM allows it before 53): `^:jvm/writes-finals` on the class, without which the forms' analysis refuses it (doc/classes/SPEC.md §5.14) |
 | finally | javac 1.5's try shapes, nested handlers, rethrow, return through finally, synchronized blocks entered and left by exceptions |
 | jsr | jsr/ret: javac 1.4's finally from the normal path, a catch and the catch-all, two call sites with values beneath |
 | link | members the world lacks: NoSuchMethodError, NoSuchFieldError at the instruction |

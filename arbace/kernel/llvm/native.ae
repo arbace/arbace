@@ -9,7 +9,7 @@
   program and the small std of the fixtures); a MUTANT (units) is a control of arbace.kernel.native emit's by its keyword
   (bits-smear), the module's own functions emitted with it into nodes/ID.MUTANT.img, every other function the evaluator's; or
   emit:NAME[+NAME...], the module's direct emission with those of emit/*rust-mutants*, its unit nodes/ID.mutant.core; or
-  link:swap=A=B, link:no-ctors, link:eh=MUTANT (*link-mutant*), its unit and image nodes/ID.swap.core and .img (no-ctors, eh).
+  link:swap=A=B, link:no-ctors, link:eh=MUTANT, link:c-name-1 (*link-mutant*), its unit and image nodes/ID.swap.core and .img (no-ctors, eh).
 
   -main units ROOT WORK LIST THREADS ISA [KIND=UNITS,...]
         KIND cxx or rust, UNITS the runtime's units of IR (UNIT PATH a line): a module that names it is linked with it.
@@ -24,6 +24,7 @@
         ISA ID own|lib FUNCTION VERDICT OPERATIONS WHY, VERDICT native, refused, step (an operation that is always its evaluator
         step), call (a call with no native path, WHY its construct: arbace.kernel.native.census) or cut"
   (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as c]
             [arbace.kernel.llvm.emit :as emit]
             [arbace.kernel.llvm.rtlib :as rtlib]
             [arbace.kernel.native :as n]
@@ -54,7 +55,8 @@
 (def ^:dynamic *link-mutant*
   "The controls' links: {:swap [A B]}, the modules' references to the runtime's function A to its B in place; {:no-ctors true}, the
   runtime's constructors left out; {:eh MUTANT}, the modules emitted with emit/*eh-mutant* (a landing pad's cleanup dropped, a call's
-  flag not tested)."
+  flag not tested); {:c-name-1 true}, the absent functions asked by c-name of one argument, as before its two flags (the stub
+  runtime's control, bin/lib/core/llvm-native-controls: it must throw)."
   nil)
 
 (defn- mutated
@@ -104,8 +106,10 @@
                                               (/ (- t1 t0) 1e9) (/ (- (System/nanoTime) t1) 1e9) (count text) (count defd)))))
     {:nodes text :units units
      :undefined (nothing-defines pr) :open (vec (remove pr (nothing-defines asked)))
+     ;; (an absent function is the runtime's own, defined there, so c-name's flags true and false: its two flags came at
+     ;; c2ecc70205, llvm-composed-1223, and this call of one argument threw for every program a runtime with absent functions links)
      :absent (vec (for [u units [kind nm :as a] (get (:absent rt) u)
-                        :when (and (= :function kind) (or (contains? defd nm) (contains? defd (first (c-name nm)))))]
+                        :when (and (= :function kind) (or (contains? defd nm) (contains? defd (first (if (:c-name-1 *link-mutant*) (c-name nm) (c-name nm true false))))))]
                     a))}))
 
 (defn module-link
@@ -174,8 +178,17 @@
     (when (System/getenv "RTLIB_TRACE") (binding [*out* *err*] (println (format "rtlib:   %s %.1f s" what (/ (- (System/nanoTime) t0) 1e9)))))
     v))
 
+(declare units-row*)
 (defn- units-row
-  "One module of the run's road: its files written; [ID STATUS REASON NATIVE REFUSED STEPS]."
+  "One module of the run's road: its files written; [ID STATUS REASON NATIVE REFUSED STEPS]. A mutant regs=MODE is none: the module's
+  images emitted with that --regs (a fixture's ;regs line, unwind-loops-1224)."
+  [ctx work id paths mutants rts]
+  (let [ms (when-not (str/blank? mutants) (str/split mutants #","))
+        mode (some #(when (str/starts-with? % "regs=") (n/regs-of (subs % 5))) ms)]
+    (binding [n/*regs-mode* (or mode n/*regs-mode*)]
+      (units-row* ctx work id paths (str/join "," (remove #(str/starts-with? % "regs=") ms)) rts))))
+
+(defn- units-row*
   [ctx work id paths mutants rts]
   (let [{:keys [refused nodes left own rt absent open]} (module-link ctx paths false rts)
         cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) (if rt 64000000 2000000)))]
@@ -186,19 +199,19 @@
       (> (count nodes) cap) [id "heavy" (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES") 0 0 0]
       :else
       (let [f (str work "/nodes/" id) text (timed "raised" #(flat-text nodes id))
-            _ (when (and rt (> (count nodes) 4000000)) (rtlib/release @(get rts rt))) unit (timed "read" #(k/read-unit text))
+            _ (when (and rt (> (count nodes) 4000000)) (rtlib/release @(get rts rt))) unit (timed "read" #(c/read-flat text))
             [img st] (timed "emitted" #(n/emit-unit unit)) _ (when (:store st) (timed (str (:store st) ",") (constantly nil)))]
         (doseq [m (when-not (str/blank? mutants) (str/split mutants #","))]
           (let [names (into {} (for [x (:forms unit) :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(n/lng (:fn a)) (str (:sym_name a))]))]
             (cond
               (str/starts-with? m "link:")
               (let [[what a b] (str/split (subs m 5) #"=")
-                    {:keys [refused nodes left]} (binding [*link-mutant* (case what "swap" {:swap [a b]} "no-ctors" {:no-ctors true} "eh" {:eh (keyword a)})]
+                    {:keys [refused nodes left]} (binding [*link-mutant* (case what "swap" {:swap [a b]} "no-ctors" {:no-ctors true} "eh" {:eh (keyword a)} "c-name-1" {:c-name-1 true})]
                                                    (module-link ctx paths false rts))]
                 (when (or refused (seq left)) (throw (ex-info (str "the control " m ": " (or refused (left-class left))) {})))
                 (let [t (flat-text nodes id)]
                   (spit (str f "." what ".core") t)
-                  (spit (str f "." what ".img") (first (n/emit-unit (k/read-unit t))))))
+                  (spit (str f "." what ".img") (first (n/emit-unit (c/read-flat t))))))
               (str/starts-with? m "emit:")
               (binding [emit/*rust-mutants* (set (map keyword (str/split (subs m 5) #"\+")))]
                 (spit (str f ".mutant.core") (flat-text (:nodes (module-link ctx paths false rts)) id)))
@@ -216,7 +229,8 @@
 (defn- unit-forms
   "A linked program's flat unit: its forms and its functions' names by index."
   [nodes id]
-  (let [forms (:forms (k/read-unit (flat-text nodes id)))]
+  (let [{:keys [forms problems]} (c/read-flat (flat-text nodes id))]
+    (when (seq problems) (n/refuse "native" nil "the unit: " (first problems)))
     [forms (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(n/lng (:fn a)) (str (:sym_name a))]))]))
 
 (defn- census-rows

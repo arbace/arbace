@@ -9524,9 +9524,240 @@ Their judge: test/rust/front/dup/silent.rs, each line as the pinned rustc has it
 `MaybeUninit` never written, and the two are not told apart there. The 8 rounds of `solve-obligations!`: no program shows a ninth. A library's
 inline const that only asserts is not evaluated.
 
-Found by the branch's review, left: a value of `&dyn Cb`, `Box<dyn Cb>` or `impl Cb` called (`trait Cb: Fn(..)`), before without a type and
-now refused so by name; the closure's kind under `F: Cm`, `trait Cm: FnMut(..)`, is Fn's; two `packed` of different N (E0634), an N no power of
-two and an align past 2^29 (E0589), and E0053 of an `extern "C"` or of a parameter's `unsafe fn()` are not refused; E0275 has the gap's words.
+Found by the branch's review: cured in the next section (rust-silent-2-1224), but for E0275, which has the gap's words.
 
 DECISION (not ruled): where rustc has an error's code and the front meets the same program by another road, the front's words may be its
 own gap's (`an expression without a type`), not rustc's code.
+
+### As built: where the front went on without knowing, the rest (rust-silent-2-1224)
+
+What rust-silent-1224's review left, then the same question asked of what the front got since. The programs are in
+test/rust/front/dup/silent.rs (`silent2-*`), test/rust/diff/stdrows.rs (module `supers`) and test/core/k2/probes (b152 to b158).
+
+- **A Fn trait by a supertrait.** `trait Cm: FnMut(i32) -> i32`: a closure's kind and signature, and the call of a value of `&dyn Cm`,
+  `Box<dyn Cm>` or `impl Cm`, come from the bounds elaborated through their supertraits. Calls of such objects were refused before. The
+  kind taken as Fn's changed no right program's answer that we found, but it accepted wrong ones in silence: a captured counter assigned
+  under `Cb: Fn` (E0594), a captured Vec pushed to (E0596), a captured String moved out under `Cs: FnMut` (E0507). Faults rf-kind-own,
+  rf-object-supertrait.
+- **Const fns run.** `G<{ three(4) }>`, `[u8; lp(3)]`: collect's `ct-eval` runs the crate's own const fns over HIR (let, assignment, if,
+  loop, while, break and continue with labels, return, calls; integers and bools). An overflow, a division by zero, anything it does not
+  know and more than 200000 steps have no value, and the length or argument is refused by name as before. Fault rf-no-const-run.
+- **Items.** E0634, two `packed` of different N; E0589, every `packed` and `align` that is no power of two or past 2^29; E0053, a method's
+  own ABI, a fn pointer's safety and ABI and an object's trait in its signature.
+- **Types that were any type** to the types check (`types/same?`): a trait object, a closure, a function item, and two types of which one
+  is another crate's, as two paths may be one re-exported: `fn f(s: String) -> Vec<u8> { s }` was accepted. Two paths std's interface has
+  are two types now. With it: constant arguments that differ, the literals within a pattern (`Some("a")` of an Option<i32>), a variant's
+  pattern of another type, a tuple pattern's count, a library struct's fields, casts of an enum with fields and of a reference to an
+  integer. Probes t40 and t41 (the check is on under c2r's judge alone, RF_CHECK_TYPES). Of forty small programs rustc refuses, one kind
+  of error each, the front accepted 22; now one, and it refuses four in other words than rustc's (below). Fault rf-types-any.
+- **An `impl Trait` function's value was not asked for the trait**: `fn f() -> impl Display { P(1) }`. The bounds are judged at the body's end,
+  with a call's: Self, a defaulted parameter's too (`impl Add<Output = i64>`), is the hidden type, and an `impl` within a bound
+  (`impl Iterator<Item = impl Display>`) a type of its own with its own bounds. `impl Fn() -> impl Display` is E0562. Fault rf-opaque-any.
+  The reader's 48 programs found the first form refusing 12 right ones, bounds taken as written; they are in `silent2-impl-right`.
+- **A break's value was compared with nothing**: `loop { if c { break 1 } break "a" }`; probe t26 had shown it since the loops' typing
+  changed. Its loop's or labeled block's type is asked now (rf-types-any too). `i32 + f64` is E0277 again, as t19 has it.
+- **A string's literal took references off** in a pattern (`match b { "ab" => .. }` of a `&&str`, E0308).
+- **`async` was dropped**: an `async fn`'s call and an async closure's ran the body at once, so `let _f = count(&mut n);` counted, where
+  rustc's program does not: a right program's wrong answer. The body and each use are refused by name; futures are not built. Fault
+  rf-async-plain. (rust-merged-1224: rust-takes-1224's
+  rule, a call's type that is none of the front's, joined to it: `f()` where a Future is needed is refused by the function's name, not as
+  E0277 `u8: Future`; probe b151.)
+- **A match not decided counted as covered** (arbace.rust.front.exhaust): a union's pattern, a float's range, a std enum that is
+  #[non_exhaustive] with every variant named (std_hidden.ae had the list, nothing asked it) and a question longer than 100000 steps. A
+  value no arm takes then ran into MIR's unreachable. The first three are decided now, as rustc does; the rest is refused by name where no
+  arm takes every value by its look. Fault rf-cover-unknown.
+
+`size_of_val` of an array, static or local, stays refused ("a local instance not collected"): its body is core's, outside c2r's exported
+vocabulary (doc/core/SPEC.md, G1), as s14 and b66 have it; nothing in it is the static's.
+
+Left: a parameter where its own associated type is wanted (`fn f<A: T>(a: A) -> A::O { a }`) is accepted. Refused, but in other words than
+rustc's: an index of a wrong type (E0277, ours "an overloaded index without its autoref"), an array pattern of another length (E0527, ours
+E0005). Refused though right: a function item cast to an integer (`f
+as usize`), not built. A binding after `..` in a tuple's pattern has the type of an earlier field; rust-takes-1224 has the cure. A clause
+the solver has not decided in 20000 steps still counts as one that may hold. Right programs that unsize a struct by its tail or an
+`Rc<RefCell<..>>` were built with a wrong type before; the types check refuses them (E0308) until rust-front-diff-4-1224 builds them.
+
+DECISION (not ruled): the evaluator of const fns works over HIR, apart from the MIR interpreter, and has no value where it is not sure.
+Alternatives: build the function's MIR and interpret it (rustc's way; the lengths are asked for before any body is built), or go on refusing.
+
+### As built: coercions and closures whose clauses were not asked (rust-silent-3-1224)
+
+What the reader of rust-silent-2-1224 found left, and the neighbours of each in its rule. The programs are in
+test/rust/front/dup/silent.rs (`silent3-*`: 122 that rustc refuses, 4 files of right ones), the probes b180 to b186 and t42 to t45.
+
+- **An unsizing did not compare the elements**: `let y: &[u8] = x;` with `x: &[i32; 2]` was taken, and read other bytes. coerce! noted
+  the adjustment before it knew whether the types are one, and the types check then saw the type wanted. Behind a Box, an Rc, a Pin, a
+  raw pointer, in a struct's tail and in a cast alike. With it: a `&` as a `&mut` slice or object, `dyn Iterator<Item = i32>` as one of
+  u8, an object's associated types and auto traits (`dyn As<O = i32>`, `dyn Fn() + Send`). Faults rf-unsize-elements, rf-unsize-mut,
+  rf-object-projection, rf-object-autos.
+- **A function of another number of arguments met any Fn bound** where it was no call's own argument:
+  `fn f() -> impl Fn(i32) -> i32 { || 1 }`, `Box<dyn Fn(i32) -> i32>`. E0593 by the number, E0631 by a type. Fault rf-fn-count.
+- **A function pointer's ABI and safety were left out**: an `extern "C" fn` or an `unsafe fn` as a `fn`, by a value, a cast and a Fn
+  bound. A safe pointer as an unsafe one is a coercion of its own, `UnsafeFnPointer`, which was not built. Fault rf-fn-quals.
+- **A closure met every bound but its signature's**: Copy, Clone, Send, Sync, and Fn of one that writes or moves out, as typeck does not
+  know the captures. The clauses that name a closure are kept and judged when the captures are known, field by field (build's
+  root-analysis): `cp(move || s.n)` of a struct with a String stays right. E0525 by the kind. Fault rf-closure-needs.
+- **A trait's `-> impl Display` answered by a method that gives another type**, `fn o() -> P { P }`: the type asked for the trait's
+  bounds. Fault rf-output-any.
+- **A labeled block that ends without a value** whose breaks give one, E0308. Fault rf-block-end.
+- Refused though right, on main too: a closure called once that is not `move` and writes through a `&mut` it borrows,
+  `thread::scope(|s| { s.spawn(|| v.push(1)); })` (E0596): a closure's environment is a mutable local.
+- An `async` or `gen` block is refused by that name ("an expression Gen" before).
+
+Left: `'static` asked of a closure's captures (E0597, E0373) is not judged. A clause that fails within a blanket impl is told by its own
+bound: `|| 1` for an `impl Cb`, `impl<F: Fn(i32) -> i32> Cb for F`, is E0277 here, E0593 in rustc. A function item cast to an integer or
+to a raw pointer (`f as usize`, `f as *const ()`) is not built, refused by name. A trait whose own bound needs
+`Self: Sized` (`trait Su: Da {}` with `trait Da<A = Self>`, E0277) is accepted: declarations are not asked whether they are well formed.
+
+typeck's select-cache keeps an ambiguous answer. No program shows it stale: its key is the trait reference with every variable known so
+far put in, so a variable fixed in between asks anew, and it lives for one body. A strict and a non-strict question share a key; each
+hit answered again and compared (dup-check's 863 programs, std-rows' 836 bodies) gave the same answer every time.
+
+### As built: auto traits an object gains, types without a value, pointers with `...` (rust-silent-4-1224)
+
+What the reader of rust-silent-3-1224 found left, a program of c2r's random C that was refused, and their neighbours. The programs are in
+test/rust/front/dup/silent.rs (`silent4-*`: 100 that rustc refuses, 7 files of right ones), the probes b187 to b191 and t46 to t49.
+
+- **An object gained an auto trait by being given**: `fn f(b: Box<dyn Debug>) -> Box<dyn Debug + Send> { b }`, behind `&`, Rc, Arc, a raw
+  pointer and nested. Two objects were one type by their principals alone. E0308; one that loses an auto trait is a coercion and stays
+  right. Fault rf-object-gains.
+- **An object did not have the auto trait its supertrait gives**: `trait S: N + Send` (and `where Self: Send`), a `&dyn S` as a
+  `&(dyn N + Send)`, was refused. Fault rf-super-autos.
+- **A cast between raw pointers to unsized types** was not asked: `*const dyn A` as `*const dyn B` (E0606), one that adds an auto trait
+  (E0804), a thin pointer as a fat one (E0607).
+- **A function pointer with `...`** lost it: too few arguments, another type, an f32, a call outside `unsafe` were taken, and codegen
+  called through it as if it took what this call gives. It is part of the type now, and the call is made at that type
+  (b187).
+- **`let _ = z` in a closure** captured z, as did `match z { _ => .. }`: `drop(z)` after it was E0382. A place that is only named is no
+  capture. `_ = z` was not lowered at all. The MIR is rustc's, byte for byte, for 22 bodies of these shapes. Fault rf-upvar-mentioned.
+- **An integer literal became an i32 too early**: in `if n < 2 { 1 } else { n * s(n - 1) }`, where s's result is not known yet, the
+  operator was given up; now `u32: Mul<?>` waits with its output, as an operand that is a variable did. Fault rf-operand-open.
+- **A method or an associated type with other lifetime parameters than the trait's**, E0195: the early-bound ones of a method (those in a
+  bound or not in an input), all of a type. A late-bound one more is right. Fault rf-lifetimes.
+- **`(match o { Some(g) => g(5), None => never() }) % 3` was E0382**: rustc's borrow check reads the body after LintAndRemoveUninhabited has
+  taken the return edge of a call that gives `!`; ours read it before. Fault rf-return-edge.
+- **Whether a type has a value** was answered in three places, each in part. One answer now (typeck's `uninhabited?`): a struct, a tuple,
+  an array of a length but 0 with such a field, an enum with only such variants, and a private field says nothing where it is not seen:
+  `match p {}` of a `struct P(Void)` from another module was taken, and is E0004. Fault rf-uninhabited-shallow.
+
+Two functions of a `loop`'s breaks or of a closure's returns, left as taken by rust-front-diff-1223, are refused (E0308): rows only.
+
+DECISION (not ruled): `uninhabited?` gives up at eight levels of nesting and says that the type has a value, and it does not know a
+library's `#[non_exhaustive]` types.
+
+Left: `n * f()` with n a u8, where f's result proves to be a u32 later, is E0308 here and E0277 in rustc. A const item whose body fills
+an array in a loop with calls of a const fn, and a static's array length by another constant's `len()`, are refused by name on the running
+road (found by rust-run-takes-1224, with rustc's record; not looked into).
+
+### As built: well-formed declarations, and the types of a body (rust-silent-5-1224)
+
+`trait Su: Da {}` with `trait Da<A = Self>` was taken; rustc asks Self to be Sized there (E0277). A table of its neighbours, by the pinned
+rustc, showed that the front asked a type's own clauses in fields and signatures alone, and only of the crate's own types. The programs are
+in test/rust/front/dup/silent.rs (`silent5-*`: 209 lines that rustc refuses, 4 files of right ones), the probes b192 to b199x and t50 to t52.
+
+- **What a type written in a declaration asks** (WfPredicates, typeck's `wf-needs`): an ADT's clauses, Sized of a slice's, an array's and a
+  tuple's elements, the trait of an associated type; now in a bound, an impl's header, a supertrait, an associated type's bound, default and
+  value, a const and a static, a parameter's default, and a clause that names no parameter (`where N: Copy`). E0277, fault rf-wf-bounds. A
+  clause that names a lifetime bound around it is not asked, as rustc's is not: `impl Fn(&Q<N>)` is right, `impl Fn(Q<N>)` is not.
+- **A type of no known size** as a parameter or an output of a function with a body, a field but a struct's last, a static, a constant.
+  Fault rf-wf-sized. A struct whose last field has none has none either (`Path`, `RefCell<str>`): the solver took each struct as Sized.
+- **A library's types** were not asked at all, as std's interface leaves out what they say of their parameters. tools/rshidden writes it now,
+  from rustc's metadata, into std_hidden.ae: the parameters that need not be Sized (62 types), a bound by a trait without arguments (146),
+  and the parameter whose size is the type's (28).
+- **The types of a body**: each expression's and pattern's type and its functions' arguments, by the same rules; a name bound by value and a
+  closure's parameters and output are Sized; `*p;` of a `&str` is E0161; `Vec::<str>::new()` is E0599. Faults rf-wf-bodies, rf-wf-locals.
+- **A const argument, or default, of another type** (`C<true>` of a usize): E0308; another parameter's, an error without a code. Fault
+  rf-const-arg.
+
+- **An associated function or constant that the crate's own type has nowhere** (`S::nope()`, `E::Nope`, `<S>::nope()`): it ended in an exception, and
+  is E0599. Fault rf-no-such-item (t52).
+
+Right programs that were refused, found by the table, by the reader of rust-silent-4-1224 and by std's own sources:
+
+- `S { a, .. } = v` (E0027): the `..` of a destructuring assignment was not read. `S { a: 1, .. }` as a value is E0797, not E0063.
+- `|| { let _ = z[1]; }` of an array had no place for z. An array's or a slice's own index reads its length, so it borrows it. Fault
+  rf-index-borrow.
+- `f as usize`, `puts as *const u8`: a function item is made a function pointer first. Fault rf-item-cast. To a bool E0054, to a char E0604,
+  as every scalar.
+- `impl Fn(&dyn NotAnObjects)`: E0038 is not asked there either.
+- `struct D<K, I: Iterator<Item = K>>(I)`: K is constrained by I (E0392 before).
+- `<T as Pointee>::Metadata` of a `T: ?Sized`: each type has the builtin traits. An impl that specializes another may leave its items out.
+
+The MIR of 41 of the 42 bodies of `silent5-bodies-right` is rustc's, byte for byte; the last differs in how `swap::<u8>`'s late-bound
+lifetimes are written.
+
+Two more that stopped by name. `thread_local! { static T: .. = const { .. } }` in a function: its inline consts were sought in the items declared
+in its body too, whose own they are (fault rf-inner-items). A program that is not std-linked and names a variadic function (printf): the
+stub that build-run makes of its declaration (t50).
+
+**The judge of right programs** is std's own sources through `items/errors`, module by module, with the whole interface for what a module does
+not see. Judged on 2026-12-24: alloc's 84 modules (6119 definitions; only its string module again after the cures), std's 230 with hashbrown and unwind
+(10131 definitions). NOT judged as of that date: core's own sources, and libc. Of the new rules one was wrong there (`Pointee`), and is cured. What stays is no rule of this round: features not
+switched on, impls and private items that only std itself may write or name, and libc's names, which the run left out for their time (a type
+that names one is asked nothing). A dev run; no check runs it. The 456 modules of rust-run-takes-1224's right programs (many of them the
+same in several files): none refused by a rule of this round. Five stop by name for older reasons and are not judged: async (three), `f32::INFINITY`
+as a pattern, a method call without its callee.
+
+**Their time** has to grow with the crate, not with its square. The item checks open several solvers for each definition, and each solver looked
+through all definitions twice, for the uses in blocks and for the traits in scope; core::num showed it. Both are made once a crate now
+(`block-uses`, `*scope-traits*` in items/errors). One macro over six types, 750 definitions, the item checks: 16.9 s before, 5.6 s after, main's 5.55 s;
+no check watches it.
+
+DECISIONS (not ruled):
+- std_hidden.ae holds a library type's bounds by a trait without arguments alone; a clause with arguments or on a projection is not told of.
+- A method of a library whose own bounds the written type fails is E0599 only for an inherent impl's function by its path (`Vec::<str>::new()`).
+- Where rustc gives a line two codes (E0161 and E0507 of `*p;`, E0277 and E0599 of `Vec::<str>::new()`), one is given.
+
+Left:
+- Two programs of captures that do not live as long as `'static` are still taken; they are the lifetime checks' (rust-regions-1224):
+  `let s = String::from("a"); let r = &s; std::thread::spawn(move || r.len());` (E0597) and `std::thread::spawn(|| s.len());` (E0373).
+- An associated function that a library's or a built-in type or a parameter has nowhere (`Vec::<u8>::nope()`, `T::nope()`; rustc's E0599) is refused by
+  name, without the code: the interface may lack it, as it lacks alloc's `io::Error::new`, a right program that is refused so too (t51).
+- A blanket impl's clause that fails is told by the impl's bound, not by the clause.
+
+### As built: the numbers of definitions (rust-numbering-1224)
+
+A definition's path has a number wherever the name alone does not tell it: `{impl#3}`, `{closure#1}`, `{constant#0}`, a second `struct S` of one function,
+`main::S#1`. A symbol's `s_`, `s0_`.. says it. Ours was the place in the text, with a cure for derives that read the item's source lines; an item a
+macro makes was numbered in the call's place. A wrong number is an undefined symbol or a local instance not found: a refusal or a failed
+link, no wrong answer met.
+
+**rustc's rule**, as `-Zunpretty=hir-tree` of the pinned 1.99.1 shows it on fifteen programs (every definition with its DefId, its path and its span; nothing is
+built). The files named are where rustc has each part; its compiler's sources are not in our pins, the rule is measured, not read:
+1. The key is the parent with the path's part (DefPathData: a name among the types, a name among the values, an impl, a closure, an anonymous
+   constant..), its number the count of the definitions of that key made before (`Definitions::create_def`).
+2. Definitions are made fragment by fragment (`fully_expand_fragment`, rustc_expand). The file's text is the first: its definitions in the text's order, with
+   all its modules', functions' and closures' within, but what is an *invocation* is left out: a macro's call in any place (item, statement,
+   expression, pattern, type, associated item) and an item, statement or match arm under an attribute that is a macro's.
+3. Then each invocation in the text's order: its output is a fragment, made whole; what is left out in it comes before the next one (depth
+   first).
+4. `#[derive(..)]` is such an attribute, `#[rustfmt::skip]` too; `#[allow]`, `#[repr]`, `#[inline]` are not. The item is of the *last* one's
+   fragment. A derive's traits follow it, a fragment each, before the calls within the item: under `#[derive(Debug)] #[derive(Clone)] struct A;`
+   the impl of Debug, then A, then the impl of Clone. A trait may make two impls (Clone with Copy: TrivialClone's first; PartialEq:
+   StructuralPartialEq's first), both numbered.
+5. So a hand-written `impl T for A {}` comes before A's derived impls and before any impl a macro makes, wherever each stands; of two `struct S` in two
+   blocks the one without a derive is `S`; a closure in `vec![..]`'s argument comes after every closure of the text around it.
+6. `{constant#n}` counts inline consts, array lengths, repeat counts, braced const arguments and discriminants alike, each its innermost item's,
+   closure's or constant's child.
+
+**Ours.** expand.ae numbers each fragment as it expands it (`of-fragment`, `item-fragments`) and tells it on the form (metadata), lower.ae hands it on
+(`:expansion`) and numbers the anonymous constants by it (`anon-consts-index-of`, a closure's own now too), collect.ae gives each definition its
+fragment and numbers all of them by fragment, then text (`number-defs!`); mono.ae's DefIndexes are the same order. mono's reading
+of source lines (`derive-item?`) is gone. The crates of std (core-check, `:rf-order`) keep their own numbering of impls, which holds what a program does
+not need: a macro known only once another call is expanded is put off after all others.
+
+With it: an inline const in a closure was no expression (`|x| x + const { 6 }`, `offset_of!` in a closure), refused; it is built now. One
+that needs a generic function's parameter stops the run by name ("no body for f::{closure#0}::<u8>"), in a run with no record in the function itself too. And a struct's last field
+of a `?Sized` type is Sized where its declaration's bounds make it so by a supertrait (`T: ?Sized + Clone`), so its fields' order is rustc's.
+And a record names a type in a method's block by its DefId's path (`{impl#0}::go::Y#2`), which mono compared with the printed one (`S::go::Y{2}`): "no
+layout" for the second of two such types; `raw-path` writes rustc's.
+
+The judge: `bin/rust-front dup-check`, test/rust/front/dup/programs-named.rs, each program's `//@ ` lines rustc's names in rustc's order
+(`--rustc` asks it again), and its control, three planted faults (rf-derive-order, rf-macro-items, rf-no-fragments), each with other names, and a
+fourth (rf-raw-path), by which a method's type is not found by its path; probes b192
+and b193 (faults rf-closure-consts, rf-sized-alone).
+
+Left: a length, a count and a discriminant are no definitions of ours, so an item within one (`[0; { const fn z() -> usize { 4 } z() }]`) is
+its function's child; it is evaluated and never linked. An inline const within one is not built. typeck's facts and MIR's texts number the lengths and counts
+of a body apart from its inline consts (`body-const-order`, build-check's `anon-consts`).
+`#[default]` on a variant is an invocation too: it moves DefIndexes, no path. `#[test]`, `#[global_allocator]` and `#[derive]` on what is no item are not measured.

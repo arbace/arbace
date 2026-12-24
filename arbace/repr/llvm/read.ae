@@ -28,15 +28,24 @@
         "|!([-a-zA-Z$._0-9\\\\]+)"                              ; 13 a metadata name
         "|#([0-9]+)"                                            ; 14 an attribute group
         "|([-a-zA-Z$._0-9]+):(?![:=])"                          ; 15 a label (and a field's key: line: 3)
-        "|(0x[KLMHR]?[0-9A-Fa-f]+|f0x[0-9A-Fa-f]+|[-+](?:inf|qnan|snan|nan)(?:\\(0x[0-9A-Fa-f]+\\))?)" ; 16 a floating constant by its bits or a special value
+        "|(0x[KLMHR]?[0-9A-Fa-f]+(?![0-9A-Fa-f.])|f0x[0-9A-Fa-f]+|[-+](?:inf|qnan|snan|nan)(?:\\(0x[0-9A-Fa-f]+\\))?)" ; 16 a floating constant by its bits or a special value
         "|([su]0x[0-9A-Fa-f]+)"                                 ; 17 a hexadecimal integer
-        "|([-+]?[0-9]+\\.[0-9]*(?:[eE][-+]?[0-9]+)?)"           ; 18 a decimal floating constant
+        "|([-+]?[0-9]+\\.[0-9]*(?:[eE][-+]?[0-9]+)?|[-+]?0x[0-9A-Fa-f]+\\.[0-9A-Fa-f]*[pP][-+]?[0-9]*)" ; 18 a decimal floating constant, or C99's hex one (LLLexer.cpp:1133-1135, LexFloatStr)
         "|(-?[0-9]+)"                                           ; 19 an integer
         "|([a-zA-Z_][a-zA-Z0-9_.]*)"                            ; 20 a word
         "|(\\.\\.\\.)"                                          ; 21
         "|([=,*()\\[\\]{}<>|!:])")))                            ; 22 punctuation
 
-(declare unescape)
+(declare unescape note!)
+
+(defn- big-number!
+  "llvm-verify-main-1224: LexUIntID's and the numeric label's check (LLLexer.cpp:384-386, 1221-1224): a value, label or attribute
+  group number of 2^32 or more is LexError's \"invalid value number (too large)\". opt wraps it where the parse goes on (%4294967298 taken
+  as %2): ours refuses it always, in LLVM's words, past 64 bits atoull's (LLLexer.cpp:57-66) (main's rule, 2026-12-24: a refusal by name,
+  never a third value; doc/core/LIMITS.md)."
+  [^String s ^long i0]
+  (when (and (re-matches #"[0-9]+" s) (>= (count s) 10) (>= (bigint s) 4294967296))
+    (note! i0 (if (>= (bigint s) 18446744073709551616) "constant bigger than 64 bits detected" "invalid value number (too large)") :parser/value-number)))
 
 ;; The tokens, lexed as the parse asks for them (after-tag 158, queue 853): the lexer held every token of the text before
 ;; the parse began, about 400 B a token, so a module tens of MB deep ran out of memory before the nesting bound saw it (a
@@ -105,11 +114,11 @@
                         (.group m 7) (add :cstr (.group m 7) i0 e)
                         (.group m 8) (add :qlabel (.group m 8) i0 e)
                         (.group m 9) (add :str (.group m 9) i0 e)
-                        (.group m 10) (add (if (= (.group m 10) "%") :lname :gname) (.group m 11) i0 e)
+                        (.group m 10) (do (big-number! (.group m 11) i0) (add (if (= (.group m 10) "%") :lname :gname) (.group m 11) i0 e))
                         (.group m 12) (add :comdat (.group m 12) i0 e)
                         (.group m 13) (add :meta (.group m 13) i0 e)
-                        (.group m 14) (add :attrgrp (.group m 14) i0 e)
-                        (.group m 15) (add :label (.group m 15) i0 e)
+                        (.group m 14) (do (big-number! (.group m 14) i0) (add :attrgrp (.group m 14) i0 e))
+                        (.group m 15) (do (big-number! (.group m 15) i0) (add :label (.group m 15) i0 e))
                         (.group m 16) (add :hexfp (.group m 16) i0 e)
                         (.group m 17) (add :hexint (.group m 17) i0 e)
                         (.group m 18) (add :float (.group m 18) i0 e)
@@ -187,6 +196,37 @@
 (def ^:dynamic *dl* nil)        ; D1120-3: a volatile, the data layout string read so far (LLParser reads M's data layout as it goes)
 (def ^:dynamic *pending* nil)   ; when bound (a volatile), an LLParser error inside a function body ends the reading there
 (def ^:dynamic ^"[J" *top* nil)
+;; llvm-verify-1224: LLParser's errors the forms cannot show (a constant expression's second operand's type, the order of a
+;; named type's uses and definitions), noted where the reader meets them and never refused here: each [OFFSET MESSAGE RULE], the
+;; forms' metadata :llvm/notes; arbace.repr.llvm.verify raises the first as LLParser's error
+(def ^:dynamic ^java.util.ArrayList *notes* nil)
+(def ^:dynamic ^java.util.HashMap *tydefs* nil)   ; a named type's state: [:fwd OFFSET] used before its definition, :defined
+(def ^:dynamic *defining* nil)                    ; a volatile [NAME seen?]: the named type whose alias body is being read
+(def ^:dynamic *off*
+  "The rules a control turns off (REPR_LLVM_VERIFY_OFF, a comma-separated list of rule keywords without the colon,
+  parser/fence): each one's check left out, its mutant (llvm-verify-1224); a test binds it."
+  (set (map #(keyword (str/replace % #"^:" "")) (remove empty? (str/split (or (System/getenv "REPR_LLVM_VERIFY_OFF") "") #",")))))
+(defn off? "Whether the control turns the rule off." [rule] (contains? *off* rule))
+(defn- note! [off msg rule & data] (when (and *notes* (not (off? rule))) (.add *notes* (into [(long off) msg rule] data))))
+(defn- uint32!
+  "llvm-verify-a656-1224 (S2): LLParser::parseUInt32's refusal (LLParser.cpp:1971-1976, census row 1976), in one place: the integer
+  token D from the cursor (0 when not given) at 2^32 or above noted in its words under the caller's own RULE: addrspace(N) (2062), cc N
+  (2432), riscv_vls_cc(N) (2397), alignstack(N) (3130), alignstack=N (1643), allocsize(N,M) (3013, 3019), vscale_range(N,M) (3042,
+  3046), an aggregate's indexes (parseIndexList, 3164), a target type's integer parameters (3900), a debug info flag's integer (5484,
+  5524), a use-list order's indexes (9481) and a metadata node's number !N (1005, 1070). The summary's fields are not read."
+  ([rule] (uint32! rule 0))
+  ([rule ^long d]
+   (when (and (or (= (kind d) :int) (and (= (kind d) :meta) (re-matches #"[0-9]+" (text d)))) (>= (bigint (text d)) 4294967296))
+     (note! (start-at d) "expected 32-bit integer (too large)" rule))))
+(defn- with-notes
+  "The forms with the notes of their reading (the types used and never defined among them) as metadata, when there are any."
+  [out]
+  (when *tydefs*
+    (doseq [[n s] (sort-by (fn [[_ s]] (if (vector? s) (second s) 0)) *tydefs*) :when (vector? s)]
+      (note! (second s) (if (re-matches #"[0-9]+" (str n)) (str "use of undefined type '%" n "'") (str "use of undefined type named '" n "'")) :parser/undefined-type)))
+  (if (and *notes* (pos? (.size *notes*)))
+    (with-meta out {:llvm/notes (vec (sort-by first *notes*))})
+    out))
 
 (defn- item! [^long s] (when *items* (let [i (tok! -1)] (.add *items* [s (long (aget ^ints (buf 3) i))]))) nil)
 
@@ -207,9 +247,10 @@
   "LLParser's error at the offset `off` (the cursor's token by default): its message in LLVM's words, the reader's
   refusal (verify prints it as opt does: arbace.repr.llvm.verify/verify-file)."
   ([msg] (llerr msg (tok-start)))
-  ([msg off]
+  ([msg off] (llerr msg off nil))
+  ([msg off rule]
    (bad-token!)
-   (throw (ex-info (str "llvm: line " (line-of off) ": " msg) {:llvm/refused :llparser :llvm/message msg :llvm/offset off}))))
+   (throw (ex-info (str "llvm: line " (line-of off) ": " msg) (cond-> {:llvm/refused :llparser :llvm/message msg :llvm/offset off} rule (assoc :llvm/rule rule))))))
 
 (defn- bad-token!
   "At a character LLLexer refuses (the :bad token): its error. `/*` without `*/` is LLLexer's unterminated comment."
@@ -267,6 +308,10 @@
 (defn- take-int! [] (if (= (kind) :int) (let [w (text)] (adv!) (bigint w)) (refuse "expected an integer")))
 (defn- as-num [x] (if (<= -9223372036854775808 x 9223372036854775807) (long x) x))
 (defn- take-num! [] (as-num (take-int!)))
+(defn- count-u64!
+  "llvm-verify-main-1224: parseArrayVectorType's element count, an integer of at most 64 bits (LLParser.cpp:3832-3834, its words)."
+  []
+  (when (and (= (kind) :int) (>= (bigint (text)) 18446744073709551616)) (note! (tok-start) "expected number in address space" :parser/count-64)))
 
 (defn- comma-list
   "`f`'s items separated by commas (at least one)."
@@ -328,6 +373,21 @@
 
 (declare parse-type)
 
+(defn- type-use!
+  "A named type's use at the offset `o`: a use before its definition noted (LLParser's forward reference), and one inside the
+  alias body of the type being defined (a recursion)."
+  [^String s o]
+  (when *tydefs*
+    (when (and *defining* (= s (first @*defining*))) (vswap! *defining* assoc 1 true))
+    (when-not (.containsKey *tydefs* s) (.put *tydefs* s [:fwd o]))))
+
+(defn- elem-type
+  "A struct's element type: void is not one (LLParser's parseType without AllowVoid)."
+  []
+  (let [o (tok-start) t (parse-type)]
+    (when (= t 'void) (note! o "void type only allowed for function results" :parser/void-type))
+    t))
+
 (defn- dl-named-as?
   "Whether a data layout string names an address space `nm` (DataLayout::getNamedAddressSpace, llvm-project 23.1.5
   llvm/lib/IR/DataLayout.cpp:828-835: a pointer spec p<N>(<name>), parseAddrSpaceAndName 272-294)."
@@ -341,7 +401,9 @@
   []
   (expect! "addrspace") (expect! "(")
   (when-not (#{:str :int} (kind)) (llerr "expected integer or string constant"))
-  (when (and (= (kind) :int) (>= (bigint (text)) 16777216)) (llerr "invalid address space, must be a 24-bit integer"))
+  ;; llvm-verify-main-1224: parseUInt32 first (LLParser.cpp:1971-1976; opt 23.1.5 on 2^32+1)
+  (uint32! :parser/addrspace-32)
+  (when (and (= (kind) :int) (<= 16777216 (bigint (text)) 4294967295)) (llerr "invalid address space, must be a 24-bit integer"))
   (let [off (tok-start)
         n (if (= (kind) :str) (take-str!) (take-num!))]
     (when (and (string? n) *dl* (not (#{"A" "G" "P"} n)) (not (dl-named-as? @*dl* n)))
@@ -362,7 +424,7 @@
               (= w "target") (let [_ (expect! "(") nm (take-str!)
                                    args (loop [out [] seen-int false]
                                           (if (accept! ",")
-                                            (cond (= (kind) :int) (recur (conj out (take-num!)) true)
+                                            (cond (= (kind) :int) (do (uint32! :parser/target-param-32) (recur (conj out (take-num!)) true))
                                                   seen-int (llerr "expected uint32 param")
                                                   :else (recur (conj out (parse-type)) false))
                                             out))]
@@ -379,9 +441,9 @@
                                    (llerr "target extension type amdgpu.stridemark should have no type parameters and at most one integer parameter")))
                                (apply list 'target nm args))
               :else (symbol w)))
-    :lname (let [n (local-name (text))] (adv!) n)
+    :lname (let [s (text) o (tok-start) n (local-name s)] (adv!) (type-use! s o) n)
     :punct (case (text)
-             "[" (do (adv!) (let [n (take-num!)] (expect! "x")
+             "[" (do (adv!) (count-u64!) (let [n (take-num!)] (expect! "x")
                               (let [t0 (tok-start) t (parse-type)]
                                 ;; ArrayType::isValidElementType
                                 (when (or ('#{void label metadata token x86_amx} t) (and (seq? t) (= 'fn (first t))))
@@ -390,16 +452,16 @@
              "{" (do (adv!)
                      (if (accept! "}")
                        (list 'struct)
-                       (let [ts (comma-list parse-type)]
+                       (let [ts (comma-list elem-type)]
                          (expect! "}") (apply list 'struct ts))))
              "<" (do (adv!)
                      (if (punct? "{")
                        (do (adv!)
                            (if (accept! "}")
                              (do (expect! ">") (list 'packed))
-                             (let [ts (comma-list parse-type)]
+                             (let [ts (comma-list elem-type)]
                                (expect! "}") (expect! ">") (apply list 'packed ts))))
-                       (let [sc (accept! "vscale") _ (when sc (expect! "x")) n (take-num!)]
+                       (let [sc (accept! "vscale") _ (when sc (expect! "x")) no (tok-start) _ (count-u64!) n (take-num!) _ (when (zero? (long n)) (note! no "zero element vector is illegal" :parser/zero-vector))]
                          (expect! "x")
                          (let [t0 (tok-start) t (parse-type)]
                            ;; VectorType::isValidElementType: integers, bytes, floating point, pointers
@@ -458,18 +520,30 @@
     })
 
 (defn- raw-parens
-  "The text between ( and its ), the cursor after the )."
-  ^String []
-  (expect! "(")
-  (let [s0 (tok-start)]
-    (loop [depth 1]
-      (cond
-        (= (kind) :eof) (refuse "unbalanced (")
-        (punct? "(") (do (adv!) (recur (inc depth)))
-        (punct? ")") (if (= depth 1)
-                       (let [e (tok-start)] (adv!) (subs (.src *t*) (int s0) (int e)))
-                       (do (adv!) (recur (dec depth))))
-        :else (do (adv!) (recur depth))))))
+  "The tokens between ( and its ), the cursor after the ): their source texts joined as LLVM's printer spaces them, so the form
+  holds no layout of the text's own (llvm-read-layout-1224, a51b's L1: the text between the parens had been kept, a tab or a
+  line comment inside giving another form; mode :full keeps the text's layout byte for byte as before). No space after `(`,
+  `<` or `[`, nor before `)`, `>`, `]`, `,` or `:`, none around `|` (denormal_fpenv's `dynamic|preservesign`), one space else;
+  `tight?`: none after `,` either, allocsize's and vscale_range's `(0,1)` as Attribute::getAsString writes them."
+  (^String [] (raw-parens false))
+  (^String [tight?]
+   (expect! "(")
+   (let [sb (StringBuilder.)
+         put! (fn [] (let [i (tok! 0) s (.src *t*) a (aget ^ints (buf 2) i) e (aget ^ints (buf 3) i)
+                           w (subs s (int a) (int e)) n (.length sb)]
+                       (when (and (pos? n) (not (#{\( \< \[ \|} (.charAt sb (dec n))))
+                                  (not (and tight? (= \, (.charAt sb (dec n)))))
+                                  (not (#{")" ">" "]" "," ":" "|"} w)))
+                         (.append sb " "))
+                       (.append sb w)))]
+     (loop [depth 1]
+       (cond
+         (= (kind) :eof) (refuse "unbalanced (")
+         (punct? "(") (do (put!) (adv!) (recur (inc depth)))
+         (punct? ")") (if (= depth 1)
+                        (do (adv!) (str sb))
+                        (do (put!) (adv!) (recur (dec depth))))
+         :else (do (put!) (adv!) (recur depth)))))))
 
 (defn- check-captures!
   "LLParser::parseCapturesAttr's errors over the tokens after `captures` (LL6), the cursor left where it was: `(`, components
@@ -582,12 +656,18 @@
               (= w "memory") (do (check-memory!) (list kw (raw-parens)))
               (punct? "(") (if (type-attrs w)
                              (do (adv!) (when-not (type-start?) (llerr "expected type")) (let [t (parse-type)] (expect! ")") (list kw t)))
-                             (list kw (raw-parens)))
+                             (do (case w
+                                   "alignstack" (uint32! :parser/alignstack-32 1)
+                                   ;; parseAllocSizeArguments and parseVScaleRangeArguments: the first, and the second after the comma
+                                   "allocsize" (do (uint32! :parser/allocsize-32 1) (when (punct-at? 2 ",") (uint32! :parser/allocsize-32 3)))
+                                   "vscale_range" (do (uint32! :parser/vscale-32 1) (when (punct-at? 2 ",") (uint32! :parser/vscale-32 3)))
+                                   nil)
+                                 (list kw (raw-parens (contains? #{"allocsize" "vscale_range"} w)))))
               (type-attrs w) (llerr "expected '('")
               (#{"captures" "initializes" "denormal_fpenv" "memory" "range" "nofpclass" "allockind" "allocsize" "vscale_range"} w) (llerr "expected '('")
               (and (= w "align") (= (kind) :int)) (list kw (take-num!))
               (and params? (= w "dereferenceable") (= (kind) :int)) (list kw (take-num!))
-              (punct? "=") (do (adv!) (list (keyword (str w "=")) (take-num!)))
+              (punct? "=") (do (adv!) (when (= w "alignstack") (uint32! :parser/alignstack-32)) (list (keyword (str w "=")) (take-num!)))
               :else kw))
     (refuse "expected an attribute")))
 
@@ -675,7 +755,7 @@
   (when (#{"extractvalue" "insertvalue" "udiv" "sdiv" "urem" "srem" "fadd" "fsub" "fmul" "fdiv" "frem" "and" "or" "lshr" "ashr"
            "shl" "mul" "fneg" "select" "zext" "sext" "fptrunc" "fpext" "uitofp" "sitofp" "fptoui" "fptosi" "icmp" "fcmp"} (text))
     (llerr (str (text) " constexprs are no longer supported")))
-  (let [w (take-word!)]
+  (let [wo (tok-start) w (take-word!)]
     (cond
       (= w "getelementptr")
       (let [flags (loop [out (parse-flags)]
@@ -686,7 +766,18 @@
       (cast-ops w) (let [fl (parse-flags)]
                      (expect! "(") (let [[t v] (parse-typed)] (expect! "to") (let [t2 (parse-type)] (expect! ")") (apply list (symbol w) (concat fl [t v t2])))))
       (bin-ops w) (let [fl (parse-flags)]
-                    (expect! "(") (let [[t a] (parse-typed)] (expect! ",") (let [[_ b] (parse-typed)] (expect! ")") (apply list (symbol w) (concat fl [t a b])))))
+                    (expect! "(") (let [[t a] (parse-typed)] (expect! ",")
+                      (let [[t2 b] (parse-typed)] (expect! ")")
+                        ;; llvm-verify-1224: parseValID's binary constant expression (LLParser.cpp:4711-4716), noted: the forms keep one type.
+                        ;; LLParser compares the types resolved; a type named here may be defined later in the text, so the note carries the
+                        ;; types and the verifier resolves them (arbace.repr.llvm.verify/note-error; a656 on 366fd17e6a, item 5)
+                        (let [int-ish (fn [t] (or (and (symbol? t) (re-matches #"i[0-9]+" (name t))) (and (seq? t) (#{'vector 'vscale} (first t)) (symbol? (nth t 2)) (re-matches #"i[0-9]+" (name (nth t 2))))))
+                              named? (fn [t] (some #(and (symbol? %) (str/starts-with? (name %) "%")) (tree-seq coll? seq (if (coll? t) t [t]))))]
+                          (cond (and (not= t t2) (not (or (named? t) (named? t2)))) (note! wo "operands of constexpr must have same type" :parser/constexpr-types)
+                                (not= t t2) (note! wo "operands of constexpr must have same type" :parser/constexpr-types t t2)
+                                (and (not (int-ish t)) (not (named? t))) (note! wo "constexpr requires integer or integer vector operands" :parser/constexpr-int)
+                                (not (int-ish t)) (note! wo "constexpr requires integer or integer vector operands" :parser/constexpr-int t)))
+                        (apply list (symbol w) (concat fl [t a b])))))
       (#{"extractelement" "insertelement" "shufflevector"} w)
       (do (expect! "(") (let [xs (comma-list parse-typed)] (expect! ")") (apply list (symbol w) xs)))
       (= w "blockaddress") (do (expect! "(") (let [f (parse-value nil)] (expect! ",") (let [b (parse-value nil)] (expect! ")") (list 'blockaddress f b))))
@@ -730,10 +821,18 @@
             (parse-const-expr))
     (refuse "expected a value"))))
 
+
 (defn parse-typed
-  "T v as [T v]."
+  "T v as [T v]. llvm-verify-main-1224: a named type not defined yet is LLParser's opaque placeholder here, so a cast whose
+  type is another is \"constant expression type mismatch\" against it (LLParser.cpp:6942-6946; opt 23.1.5 on
+  verify-constexpr-type-alias-forward), noted."
   []
-  (let [t (parse-type)] [t (parse-value t)]))
+  (let [t (parse-type) vo (tok-start) v (parse-value t)]
+    (when (and *tydefs* (symbol? t) (str/starts-with? (name t) "%") (seq? v) (symbol? (first v)) (cast-ops (name (first v))))
+      (let [st (.get *tydefs* (subs (name t) 1)) ct (last v)]
+        (when (and (vector? st) (symbol? ct) (not= ct t))
+          (note! vo (str "constant expression type mismatch: got type '" ct "' but expected '" t " = type opaque'") :parser/constexpr-forward))))
+    [t v]))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Metadata
@@ -746,7 +845,7 @@
   []
   (nested
   (case (kind)
-    :meta (let [s (symbol (str "!" (text)))] (adv!) s)
+    :meta (let [s (symbol (str "!" (text)))] (uint32! :parser/md-number-32) (adv!) s)
     :mstr (let [s (unescape (text))] (adv!) (list '! s))
     :mspec (parse-di-node)
     :punct (if (and (= (text) "!") (not (punct-at? 1 "{"))) (do (adv!) (llerr "expected '{' here"))
@@ -905,7 +1004,7 @@
   "One atom of a DIFlagField or DISPFlagField: an unsigned integer or a flag the table names."
   [^String t]
   (let [sp? (= t "DISPFlagField") pre (if sp? "DISPFlag" "DIFlag")]
-    (cond (and (= (kind) :int) (not (str/starts-with? (text) "-"))) nil
+    (cond (and (= (kind) :int) (not (str/starts-with? (text) "-"))) (uint32! :parser/di-flag-32)
           (and (= (kind) :word) (str/starts-with? (text) pre) (or sp? (not (str/starts-with? (text) "DISPFlag"))))
           (when-not (contains? (di-names pre) (text))
             (llerr (str (if sp? "invalid subprogram debug info flag '" "invalid debug info flag '") (text) "'")))
@@ -1016,7 +1115,9 @@
 
 (defn- parse-bundles []
   (when (punct? "[")
-    (adv!)
+    (let [bo (tok-start)] (adv!)
+      ;; llvm-verify-1224: parseOptionalOperandBundles' empty set (LLParser.cpp:3589)
+      (when (and (punct? "]") (not (off? :parser/bundle-empty))) (llerr "operand bundle set must not be empty" bo :parser/bundle-empty)))
     (let [bs (loop [out []]
                (let [tag (unescape (text)) _ (adv!) _ (expect! "(")
                      vs (if (accept! ")") [] (let [xs (comma-list parse-typed)] (expect! ")") xs))
@@ -1033,8 +1134,8 @@
   (when (and (= (kind) :word) (re-matches cconv-re (text)))
     (let [w (take-word!)]
       (cond
-        (= w "cc") (str "cc " (take-int!))
-        (punct? "(") (str w "(" (raw-parens) ")")
+        (= w "cc") (do (uint32! :parser/cc-32) (str "cc " (take-int!)))
+        (punct? "(") (do (when (= w "riscv_vls_cc") (uint32! :parser/riscv-vls-32 1)) (str w "(" (raw-parens) ")"))
         :else w))))
 
 (defn- parse-call-like
@@ -1058,7 +1159,10 @@
 (defn- parse-syncscope []
   (when (word? "syncscope") (adv!) (expect! "(") (let [s (unescape (text))] (adv!) (expect! ")") s)))
 
-(defn- parse-ordering [] (if (and (= (kind) :word) (orderings (text))) (keyword (take-word!)) (refuse "expected an ordering")))
+(defn- parse-ordering []
+  ;; llvm-verify-1224: parseOrdering's words (LLParser.cpp:3103)
+  (if (and (= (kind) :word) (orderings (text))) (keyword (take-word!))
+      (if (off? :parser/atomic-ordering) (refuse "expected an ordering") (llerr "Expected ordering on atomic instruction" (tok-start) :parser/atomic-ordering))))
 
 (defn- parse-label
   "`label %bb`: the label's form."
@@ -1161,10 +1265,10 @@
       (= op "extractvalue") (let [a (parse-typed)
                                   _ (when-not (punct? ",") (llerr "expected ',' as start of index list"))
                                   _ (when (= (kind 1) :meta) (adv!) (llerr "expected index"))
-                                  is (loop [out []] (if (and (punct? ",") (= (kind 1) :int)) (do (adv!) (recur (conj out (take-num!)))) out))]
+                                  is (loop [out []] (if (and (punct? ",") (= (kind 1) :int)) (do (adv!) (uint32! :parser/index-32) (recur (conj out (take-num!)))) out))]
                               (apply list 'extractvalue a is))
       (= op "insertvalue") (let [a (parse-typed) _ (expect! ",") v (parse-typed)
-                                 is (loop [out []] (if (and (punct? ",") (= (kind 1) :int)) (do (adv!) (recur (conj out (take-num!)))) out))]
+                                 is (loop [out []] (if (and (punct? ",") (= (kind 1) :int)) (do (adv!) (uint32! :parser/index-32) (recur (conj out (take-num!)))) out))]
                              (apply list 'insertvalue a v is))
       (= op "extractelement") (let [a (parse-typed) _ (expect! ",") i (parse-typed)] (list 'extractelement a i))
       (= op "insertelement") (let [a (parse-typed) _ (expect! ",") e (parse-typed) _ (expect! ",") i (parse-typed)] (list 'insertelement a e i))
@@ -1208,7 +1312,7 @@
   "A use-list order's { i, j, ... }."
   []
   (expect! "{")
-  (let [xs (comma-list take-num!)] (expect! "}") xs))
+  (let [xs (comma-list #(do (uint32! :parser/uselistorder-32) (take-num!)))] (expect! "}") xs))
 
 (defn- parse-uselistorder
   "uselistorder T v, { i, ... }: [[T v] [i ...]]."
@@ -1435,11 +1539,23 @@
                            (if props (list 'llvm/module-asm (take-str!) :props props) (list 'llvm/module-asm (take-str!)))))
             "uselistorder" (apply list 'llvm/uselistorder (parse-uselistorder))
             (llerr "expected top-level entity"))
-    :lname (let [n (local-name (text))] (adv!) (expect! "=") (expect! "type")
-             (if (word? "opaque") (do (adv!) (list 'llvm/type n 'opaque)) (list 'llvm/type n (parse-type))))
+    :lname (let [s (text) o (tok-start) n (local-name s) _ (adv!) _ (expect! "=") _ (expect! "type")
+                 st (when *tydefs* (.get *tydefs* s))]
+             ;; llvm-verify-1224: parseStructDefinition's and parseNamedType's errors (LLParser.cpp:3720-3750, 760-778), noted
+             (when (= st :defined) (note! o "redefinition of type" :parser/type-redefinition))
+             (if (word? "opaque")
+               (do (adv!) (when *tydefs* (.put *tydefs* s :defined)) (list 'llvm/type n 'opaque))
+               (let [struct? (or (punct? "{") (and (punct? "<") (punct-at? 1 "{")))
+                     _ (when (and (not struct?) (vector? st)) (note! o "forward references to non-struct type" :parser/type-forward))
+                     _ (when (and struct? *tydefs*) (.put *tydefs* s :defined))
+                     d (volatile! [s false])
+                     t (binding [*defining* (when-not struct? d)] (parse-type))]
+                 (when (and (not struct?) (second @d) (not (vector? st))) (note! o "non-struct types may not be recursive" :parser/type-recursive))
+                 (when *tydefs* (.put *tydefs* s :defined))
+                 (list 'llvm/type n t))))
     :gname (let [n (global-name (text))] (adv!) (when-not (punct? "=") (llerr "expected '=' in global variable")) (adv!) (parse-global n))
     :comdat (let [n (text)] (adv!) (expect! "=") (expect! "comdat") (list 'llvm/comdat n (keyword (take-word!))))
-    :meta (let [n (symbol (str "!" (text)))] (adv!) (expect! "=")
+    :meta (let [n (symbol (str "!" (text)))] (uint32! :parser/md-number-32) (adv!) (expect! "=")
             (if (re-matches #"![0-9]+" (str n))
               (let [d (accept! "distinct") _ (when (word? "metadata") (llerr "unexpected type in metadata definition")) v (parse-md-value)]
                 (with-opts ['llvm/meta n v] [[:distinct d]]))
@@ -1478,9 +1594,9 @@
 (defn read-tokens
   "read-module on the tokens `t` (`lex`'s), lexed as the parse asks for them: `tokens-lexed` tells how far."
   [^Toks t]
-  (binding [*t* t]
+  (binding [*t* t *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.)]
     (loop [out []]
-      (if (= (kind) :eof) out (recur (conj out (parse-top)))))))
+      (if (= (kind) :eof) (with-notes out) (recur (conj out (parse-top)))))))
 
 (defn read-module
   "The LLVM forms of an IR text: a vector of top-level forms in the text's order."
@@ -1494,18 +1610,18 @@
   ;; partial?: [forms spans error], an LLParser error (llerr) ending the reading with the forms read before it (a function
   ;; cut at the failing instruction), so that the checks of what LLParser parsed before the error can run first
   (binding [*t* (lex src) *items* (java.util.ArrayList.) *top* (long-array 1) *pending* (when partial? (volatile! nil)) *past-header* (volatile! false)
-            *dl* (volatile! "")]
+            *dl* (volatile! "") *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.)]
     (loop [out [] spans []]
       (if (= (kind) :eof)
-        [out spans nil]
+        [(with-notes out) spans nil]
         (let [s (tok-start) n (.size *items*)
               _ (aset ^"[J" *top* 0 (long s))
               f (try (parse-top)
                      (catch arbace.lang.ExceptionInfo e
                        (if (and partial? (:llvm/offset (ex-data e))) (do (vreset! *pending* e) ::stop) (throw e))))]
           (cond
-            (= f ::stop) [out spans @*pending*]
+            (= f ::stop) [(binding [*tydefs* nil] (with-notes out)) spans @*pending*]
             :else
             (do (when (= (.size *items*) n) (item! s))
                 (let [out (conj out f) spans (conj spans (vec (.subList *items* n (.size *items*))))]
-                  (if @*pending* [out spans @*pending*] (recur out spans)))))))))))
+                  (if @*pending* [(binding [*tydefs* nil] (with-notes out)) spans @*pending*] (recur out spans)))))))))))

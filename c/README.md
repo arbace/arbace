@@ -13,9 +13,9 @@ target"; doc/CROPS-SCORE.md, the independence of the C crop). Before it, the rea
   `stdalign.h`, `stdnoreturn.h`, `iso646.h`, `stdint.h` (musl's, then C23's widths), `stdatomic.h`, `stdbit.h`,
   `stdckdint.h`, `varargs.h` (an error); `omp.h` (the OpenMP 5.2 API's runtime routines, declarations only: Arbace's C has
   no OpenMP); the x86 intrinsics headers `mmintrin.h`, `xmmintrin.h`, `emmintrin.h`, `pmmintrin.h`, `tmmintrin.h`,
-  `smmintrin.h`, `immintrin.h`, `x86intrin.h` and `mm_malloc.h` (Intel's names and signatures as the Intel Intrinsics
-  Guide gives them, declared only: Arbace's C has no SIMD, doc/c/SPEC.md §14, so a call does not link; the subset the
-  corpora use, the rest left out). Arbace's own, under the EPL-1.0 (LICENSE.md).
+  `smmintrin.h`, `nmmintrin.h`, `immintrin.h`, `x86intrin.h` and `mm_malloc.h` (Intel's names and signatures as the Intel
+  Intrinsics Guide gives them, their bodies C over GNU vector types written from its descriptions, doc/c/SPEC.md §14; the subset
+  the corpora use, the rest left out). Arbace's own, under the EPL-1.0 (LICENSE.md).
 - musl 1.2.6's headers, installed at `/usr/include`: its release tarball (test/c/corpora.edn's `:musl-1.2.6`, pinned by
   SHA-256, MIT) as `make install-headers` lays them out (`include/`, `arch/generic/bits` with `arch/x86_64/bits` over it,
   the generated `bits/alltypes.h` and `bits/syscall.h`), not Alpine's musl-dev (which patches `libintl.h` and
@@ -32,7 +32,8 @@ target"; doc/CROPS-SCORE.md, the independence of the C crop). Before it, the rea
   again once the header is there. `bin/repr-c libraries` lists them (exit 1 when one is nowhere).
 - `target/`: the target description, in the layout `arbace.repr.c.host/load-host` reads (gcc's `test/c/host/` has the
   same): `abi.edn` (the ABI's types, the floating formats, the dialect's identification), `dialect.edn` (the GNU dialect's
-  attributes, builtins and features as `__has_` answers them), `probes.tsv` (the names the corpora probe), and what
+  attributes, builtins and features as `__has_` answers them), `probes.tsv` (the names the corpora probe and all
+  gcc 15.2 answers, names and numbers alone; its header says how they were taken), and what
   `test/c/target.ae` makes of them, `predefined/STD.h` for the 13 standards and `has.tsv` (`bin/repr-c target gen`,
   `verify`); `search.txt` and `host.edn` by hand. The predefined macros are computed: the limits from the sizes, the
   floating characteristics by C23's formulas over each format (exact binary values rounded to 36 digits, nearest-even),

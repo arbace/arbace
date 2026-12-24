@@ -505,9 +505,11 @@ small leftovers B". The printer's rules added, each making the printed Java read
 
 - *A constant widened to float or double*: `(float 1.445825238E9)`, `(float -1.0)`, `(double 1163089569715148800)` are an
   int or long constant the converter widened (`float f = -1`, `v = 1445825238`), and print as the integer's own literal
-  (`1445825238`, `-1`, `1163089569715148800L`); a float literal's digits (`(float 1.2345679E8)` is `Float.toString`'s
+  (`1445825238`, `-1`), but an integer inside prints with its cast, `(double) 1163089569715148800L` (java-layout-1224:
+  the form is also a cast's, and bare it is a long in `"" + x`, `l / x` or `(int) x`); a float literal's digits (`(float 1.2345679E8)` is `Float.toString`'s
   of a float) stay `1.2345679E8f`. `(unchecked-double 77)` is a cast, `(double) 77`. A comparison's `(unchecked-float x)`
-  loses its cast only for an int or long `x` (the converter's promotion), not for a double (`TestFMA`).
+  loses its cast only for an int or long `x` beside a float (the converter's promotion), not for a double (`TestFMA`), nor beside a
+  double (`d == (float) 16777217`), and on one side only (`l < (float) 16777217`).
 - *A negated integer literal*: javac's parser folds `-1` after the sign only for a decimal literal; the converter's
   `(unchecked-negate-int 0x1)` (a hex, octal or binary literal, or `-(1)`) prints `-(1)`, which is not folded.
 - *A `&&` chain with a pattern* (Guards, RPS86 (b)): the converter expands `a && x instanceof P && c` into nested tests
@@ -529,3 +531,41 @@ small leftovers B". The printer's rules added, each making the printed Java read
 What is left of the 47 is by design or the converter's (the survey's classes `:print-shapes`, `:print-erasure`,
 `:print-forms`): the converter's shapes of one Java construct and its temporaries' names, Java's type arguments, and a
 constant's widening in a compound assignment or a box (RPS85).
+
+## What chooses an overload (java-layout-2-1224)
+
+Printed Java must choose the method the forms name, wherever its text has a choice. The rule: a long constant keeps its `L`
+in every argument whose text can choose (`args-text`), and so does what a call's shape hid from it before:
+
+- `this(...)`, `super(...)`, `o.super(...)`, `o.new C(...)`, an enum constant's and an anonymous class's arguments know their
+  candidates and their pin as a call does: `this(1L, 1)` of `A(long, int)` beside `A(int, int)`.
+- A candidate of variable arity takes the array the forms hold as well as its elements: `s(1L, new String[]{"a"})` of
+  `s(long, String...)` beside `s(int, String...)`.
+- A constant widened to a `float` or `double` parameter, printed by its own digits, is `16777217L` or `-1L` where another
+  type's parameter could take it (`widened-long-text`): the value is the same, and an `int` parameter no longer is.
+- A lambda for an overloaded call (`:overloaded`) returns its long constants with their `L`, `g(() -> 1L)` of
+  `g(LongSupplier)` beside `g(IntSupplier)`; and one that returns nothing keeps the block of an expression with a value,
+  `c(() -> { n++; })` of `c(Runnable)` beside `c(Callable)`, since `() -> n++` is a value's lambda too.
+- A pinned call's string, class or conditional of them has its cast, `m((Object) (c ? "a" : "b"))`.
+
+- A pin's parameter that is a type variable's erasure takes no cast (`:ctvar-ps`, as a method's call): `super((CharSequence) "x", 1)`
+  of a `G<T extends CharSequence>` would leave G(T, int) for G(Object, long). `pin-cands` and `ctor-call-cands` hold the rule for every
+  constructor's call.
+- A local class's declaration is beside the corpus's while its block is printed, so `new Loc(1L)`, `this(1L)` and `super(1L)` find its
+  overloads, and its fields their types.
+
+## A pattern variable Java brings into scope by flow (java-refs-1224)
+
+Java lets a pattern's variable live after the statement that tests it (JLS 6.3.2): `if (!(o instanceof String s)) return;`, and
+after a loop left only when the test failed. The forms bind a variable around what uses it, so the reader says such a test again
+where the variable begins. That is right only for a test that has no effect and reads nothing that can change. For any other (a call, a field)
+the reader keeps the value tested last in a local of its own, a holder (`held-N`), set where the test is made; the printer knows the
+shape and writes the source's test back, with no holder in the text. FxFlowScope has a step for each place 6.3 names, and
+test/repr/java/layout.bash prints it anew and reads the same forms.
+
+What else the printer writes since: an enum constant's or an anonymous class's empty body (` { }`), `var` for the
+local of a generic constructor that a typed for-each walks, and the cast that chooses among overloads of variable arity
+(`(Object) "a"` before `m(Object...)` and `m(String...)`).
+
+**Open.** A cast of a reference to a functional interface as a call's receiver,
+`((BinaryOperator<String>) String::concat).apply("a", "b")`, is printed with the raw interface, which javac refuses.

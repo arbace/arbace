@@ -36,18 +36,19 @@
 (defn load-host
   "The target description under `dir` (c/target, Arbace's; test/c/host, gcc's recorded answers; ARBACE_C_HOST over
   both): {:search [...] :predefined {std text} :has {[op
-  name] value} :epoch n}."
+  name] value} :has-not {[op name] standards} (has.tsv's fourth column: those that answer 0) :epoch n}. The table holds every
+  name gcc answers with something other than 0 (c/target/probes.tsv), so a name it lacks is 0."
   [^String dir]
   ;; Arbace's target (c/README.md): ARBACE_C_HOST names the description every reader reads, Arbace's c/target or gcc's
   ;; recorded test/c/host (bin/lib/repr-c/sysroot.bash's c_target_host), over the directory a caller names
   (let [dir (let [e (System/getenv "ARBACE_C_HOST")] (if (and e (not= e "")) e dir))
-        edn (read-string (slurp (str dir "/host.edn")))]
+        edn (read-string (slurp (str dir "/host.edn")))
+        rows (mapv #(str/split % #"\t") (slurp-lines (str dir "/has.tsv")))]
     {:search (vec (slurp-lines (str dir "/search.txt")))
      :predefined (into {} (for [s stds :let [f (java.io.File. (str dir "/predefined/" s ".h"))] :when (.exists f)]
                             [s (slurp f)]))
-     :has (into {} (for [l (slurp-lines (str dir "/has.tsv"))
-                         :let [[op nm v] (str/split l #"\t")]]
-                     [[op nm] (Long/parseLong v)]))
+     :has (into {} (for [[op nm v] rows] [[op nm] (Long/parseLong v)]))
+     :has-not (into {} (for [[op nm _ z] rows :when z] [[op nm] (set (map keyword (str/split z #",")))]))
      :epoch (:epoch edn)
      :edn edn}))
 
@@ -207,6 +208,13 @@
                :arith (str "an arithmetic other than ci's (SSE's precision, FLT_EVAL_METHOD 0), " o))))
          unmodelled-options)))
 
+(defn config-refusal
+  "Why a file of the configuration `fc` (file-config's) is not read, by its refused options, in the allow-list's words, or nil."
+  [fc]
+  (when-let [u (seq (:unsupported fc))]
+    (str "option " (str/join " " u) ": not modelled ("
+         (str/join "; " (distinct (or (seq (map second (:refusals fc))) (map unmodelled-option u)))) ")")))
+
 (defn list-args
   "The ARGS column of a run list (arbace.repr.c.ppcheck's gcc.list, bin/ci check's and check-aot's list.tsv): `fc`'s :args,
   from which the run route (arbace.c.run's nodes-list, arbace.c.cf2g's compile-list: list-opts) configures the file's read
@@ -237,15 +245,19 @@
 ;; The allow-list (c-options-1223, D2, D3, D5; built as recommended, not ruled by the user)
 
 (defn- edn-data
-  "The data file `f` (a path of the checkout's), read: from the working directory (the tools run at the checkout's root),
-  else from each ARBACE_PATH entry's checkout (the entry itself, or its parent for the test/ entry); nil when absent and not
-  `required`."
+  "The data file `f` (a path of the checkout's), read: from ARBACE_ATTACH_TABLES' checkout alone when it is set (an attached server's client
+  names the checkout its key was made of; another's tables would answer under that key), else
+  from the working directory (the tools run at the checkout's root), else from each ARBACE_PATH entry's checkout (the entry
+  itself, or its parent for the test/ entry); nil when absent and not `required`."
   [^String f required]
-  (let [dirs (cons "." (mapcat (fn [^String d] [d (str d "/..")])
-                               (remove str/blank? (str/split (or (System/getenv "ARBACE_PATH") "") #":"))))
+  (let [root (System/getenv "ARBACE_ATTACH_TABLES")
+        dirs (if-not (str/blank? root)
+               [root]
+               (cons "." (mapcat (fn [^String d] [d (str d "/..")])
+                                 (remove str/blank? (str/split (or (System/getenv "ARBACE_PATH") "") #":")))))
         file (first (filter #(.exists ^java.io.File %) (map #(java.io.File. (str % "/" f)) dirs)))]
     (cond file (read-string (slurp file))
-          required (throw (ex-info (str f ": missing (the checkout's data; the working directory or ARBACE_PATH names it)")
+          required (throw (ex-info (str f ": missing (the checkout's data; " (if (str/blank? root) "the working directory or ARBACE_PATH names it" (str "ARBACE_ATTACH_TABLES names " root)) ")")
                                    {:file f})))))
 
 (def gcc-options
@@ -341,6 +353,7 @@
    ["-fbuiltin" :modelled #{:c :cpp} "the default, builtins on"]
    [#"-f(no-)?common" :modelled #{:c} "tentative definitions common ones or not (arbace.c.run's :common, crops-silent-2-1223)"]
    [#"-fexec-charset=.+" :modelled #{:c} "the read judges no character constant (:exec-charset); the run route refuses it"]
+   ["-nostdinc" :modelled #{:c} "no standard directory searched, stdc-predef.h's macros not defined (:nostdinc, c-reads-1224)"]
    ;; c-options-cpp-1223 (main's rulings 4 and 6, built as recommended, not ruled by the user): C++'s options the run lists met
    ;; (bin/lib/cppi/lists.bash's cppi_opts gives the refused ones, the run route refuses them by name: bin/lib/cppi/route.bash)
    [#"-fabi-version=(0|2\d|[3-9]\d|\d{3,})" [:taken :T-V] #{:cpp}
@@ -359,6 +372,11 @@
     "an optimization's licence over an enum's values: a UB-free program is the same (clang's -O0 IR is, queue 439)"]
    [#"-f(no-)?threadsafe-statics" [:taken :T-O] #{:cpp}
     "the guards of local statics' initialisation: a single-threaded program sees nothing (the run route refuses -fno-threadsafe-statics in a program that starts threads)"]
+   ;; options-silent-1224: two of gcc's Optimization class that change what a C++ program does (the class's row below had taken them)
+   ["-fnon-call-exceptions" [:refused :meaning] #{:cpp}
+    "a trapping instruction may throw (a signal handler's throw is caught in the function it interrupts), which our route does not model"]
+   ["-fnothrow-opt" [:refused :meaning] #{:cpp}
+    "a throw() read as noexcept: std::terminate and not the unexpected handler (invoke.texi), which our route does not model"]
    [#"-fconcepts-diagnostics-depth=\d+" [:taken :T-W] #{:cpp} "the depth of a constraint failure's notes: the dg judge compares error lines only"]
    ;; the reader's CP3: the run route's rules (bin/lib/cppi/lists.bash's cppi_opts, bin/lib/cppi/route.bash): the spelling that is
    ;; the program's standard's default taken, another refused (:std-default; g++ 15.2's gnu++17 when no standard is given)
@@ -562,7 +580,8 @@
                                              (cond
                                                (contains? (:error md) o)
                                                {:verdict :refused :rule :gcc :why (refusal-words :gcc o (get (:error md) o))}
-                                               ;; the largest alignment (a bare `aligned`'s) ci lays out by is 16 (arbace.c.check)
+                                               ;; the largest alignment, _Alignof's of a wide vector, is ci's 16 (a bare `aligned` is 16 whatever the
+                                               ;; option, gcc 15.2); a judge of the diagnostics alone reads it (judge-config)
                                                big {:verdict :refused :rule :align
                                                     :why (refusal-words :align o (str "__BIGGEST_ALIGNMENT__ " big))}
                                                (and e (= lang :cpp))
@@ -659,6 +678,28 @@
   (when-let [{:keys [define undef]} (get (:macros @gcc-macros) o)]
     (concat (map #(str "#undef " %) (sort (remove alpine-macros undef)))
             (map (fn [[n v]] (str "#undef " n "\n#define " n " " v)) (sort-by key (remove (comp alpine-macros key) define))))))
+
+(defn- run-only?
+  "Whether the refused option `o` changes only what a run computes or calls, no diagnostic of the read (judge-config): the calls
+  of -finstrument-functions, or an ISA option whose macros gcc-macros records (:align)."
+  [^String o]
+  (or (some? (re-matches #"-finstrument-functions(-once|-exclude-.*)?" o)) (= :align (:rule (option-verdict o)))))
+
+(defn judge-config
+  "The configuration `fc` (file-config's) for a judge of a compile's diagnostics alone (arbace.c.dg's compile tests): the refused
+  options that only a run would notice (:run-only) taken, an ISA option's macros and largest alignment given to the read. Every other
+  reader keeps their refusal (c-reads-1224, built as recommended, not ruled by the user; -frounding-math is none of them: gcc then
+  refuses an inexact constant)."
+  [fc]
+  (if-let [ro (seq (:run-only fc))]
+    (let [ro? (set ro) bigs (keep #(some-> (get-in @gcc-macros [:macros % :define "__BIGGEST_ALIGNMENT__"]) Long/parseLong) ro)]
+      (cond-> (-> fc
+                  (update :unsupported #(vec (remove ro? %)))
+                  (update :refusals #(vec (remove (comp ro? first) %)))
+                  (assoc :run-only [])
+                  (update :pre #(str (str/join (map (fn [l] (str l "\n")) (mapcat macro-lines ro))) %)))
+        (seq bigs) (assoc :biggest-align (reduce max bigs))))
+    fc))
 
 (defn file-config
   "A file's configuration from `opts` (a compiler's options) and `default-std`: {:std :pre :inc :embed-dirs :args
@@ -776,11 +817,16 @@
         refused (cond-> (:refused s) gnu-no-asm (conj ["-fno-asm" (refusal-words :lang "-fno-asm" nil)]))
         args (cond-> (:args s) gnu-no-asm (conj "-fno-asm"))
         incs (:incs s) embed (:embed s)]
-    {:std std :pre (str/join (map #(str % "\n") (concat (:macros s) (:pre s)))) :inc incs :embed-dirs embed
+    {:std std :pre (str/join (map #(str % "\n") (concat (when (some #{"-nostdinc"} final)
+                                                          (map #(str "#undef " %) ["_STDC_PREDEF_H" "__STDC_IEC_559__" "__STDC_ISO_10646__"]))
+                                                        (:macros s) (:pre s)))) :inc incs :embed-dirs embed
      :args args
      ;; c-options-1223: the options refused (the read refuses the file), the spellings and with their words
      :unsupported (mapv first refused)
      :refusals refused
+     ;; those of them a judge of the diagnostics alone may take (judge-config); two ISA options' macros do not add up (F4)
+     :run-only (vec (filter #(and (run-only? %) (not (and isa-pair? (isa? %)))) (map first refused)))
+     :nostdinc (boolean (some #{"-nostdinc"} final))
      ;; modelled by the read, refused by the run route: the execution character set (no character constant judged)
      :run-unsupported (vec (filter #(.startsWith ^String % "-fexec-charset=") final))
      ;; CS231: -isystem DIR (or -isystemDIR): searched after -I, and a system directory (gcc ignores -isystem=DIR, a sysroot's)
@@ -819,11 +865,21 @@
 (defn raw-strings? "Whether a file read with `fc` has raw string literals." [fc] (contains? raw-string-stds (:std fc)))
 
 (defn lex-mask
-  "The lexer's argument (arbace.repr.c.lex/scanner's) for a file read with `fc`: whether phase 1 replaces trigraphs, or,
-  in a GNU mode that reads raw strings (CS325 (a)), the mask of bit 0 (trigraphs) and F-RAW (8, arbace.repr.c.lex's)."
+  "The lexer's argument (arbace.repr.c.lex/scanner's) for a file read with `fc`, a mask: bit 0, whether phase 1 replaces trigraphs;
+  F-RAW (8) in a GNU mode that reads raw strings (CS325 (a)); and F-CSTD (4096) with the features of `fc`'s standard as libcpp's
+  lang_defaults gives them: u, U and u8 strings (4; C11 and the GNU modes from gnu99), digit separators (32) and u8 character constants
+  (64; both C23), and what strict C89 and C94 lack (8192), C89, C94 and gnu89 (65536) and strict C89 (131072). They were C23's whatever the standard, `u8'a'` one token in C11."
   [fc]
-  (let [tri (boolean (or (:trigraphs fc) (trigraph-stds (:std fc))))]
-    (if (raw-strings? fc) (bit-or (if tri 1 0) 8) tri)))
+  (let [std (:std fc)
+        c23 (contains? #{"c23" "c2y" "gnu23" "gnu2y"} std)]
+    (bit-or 4096
+            (if (or (:trigraphs fc) (trigraph-stds std)) 1 0)
+            (if (raw-strings? fc) 8 0)
+            (if (contains? #{"c89" "c94" "gnu89" "c99"} std) 0 4)
+            (if c23 96 0)
+            (if (contains? #{"c89" "c94"} std) 8192 0)
+            (if (contains? #{"c89" "c94" "gnu89"} std) 65536 0)
+            (if (= "c89" std) 131072 0))))
 
 (defn- norm-dir
   "A directory name cleaned for comparison (./sys, sys/ and sys are one)."
@@ -831,9 +887,9 @@
   (let [n (str (.normalize (java.nio.file.Paths/get d (make-array String 0))))] (if (= n "") "." n)))
 
 (defn sys-dirs
-  "The system directories of a file read with `fc`, in gcc's order: -isystem, the host's list, -idirafter."
+  "The system directories of a file read with `fc`, in gcc's order: -isystem, the host's list (none under -nostdinc), -idirafter."
   [host fc]
-  (vec (concat (:isystem fc) (:search host) (:idirafter fc))))
+  (vec (concat (:isystem fc) (when-not (:nostdinc fc) (:search host)) (:idirafter fc))))
 
 (defn config
   "The preprocessor's configuration (arbace.repr.c.pp) for a file of configuration `fc` (file-config's)
@@ -849,6 +905,7 @@
    :sys (vec (distinct (sys-dirs host fc)))
    :std (keyword (:std fc))
    :has (:has host)
+   :has-not (:has-not host)
    :embed-dirs (:embed-dirs fc)
    :pedantic (:pedantic fc)
    :preprocessed (:preprocessed fc)
