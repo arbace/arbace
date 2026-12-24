@@ -222,6 +222,19 @@
           (seq defaults) [:conflict (str "Conflicting default methods:" (apply str (map (fn [[h]] (str " " h "." name)) ms)))]
           :else [:abstract (first (first top))])))
 
+(defn- a-default?
+  "Whether an interface of the program's above class n declares a default: HotSpot then processes the defaults of n, and each
+  method they leave abstract is \"Method N.KEY is abstract\" (defaultMethods.cpp's create_defaults_and_exceptions)."
+  [look n]
+  (loop [todo [n] seen #{}]
+    (when-let [x (peek todo)]
+      (let [v (when-not (seen x) (look x))]
+        (cond (or (nil? v) (world? v)) (recur (pop todo) (conj seen x))
+              (and (:itf v) (some (fn [[nm _ f]] (not (or (has? f 0x040A) (= nm "<clinit>")))) (:methods v))) true
+              :else (recur (into (pop todo) (remove nil? (cons (:super v) (:interfaces v)))) (conj seen x)))))))
+
+(defn- abstract-text [n nm d] ["AbstractMethodError" (str "Method " (dotted n) "." nm d " is abstract")])
+
 (defn- by-class
   "The nearest of class n and its superclasses that has an instance method name desc not private: [HOLDER FLAGS], or nil."
   [look n name desc]
@@ -353,6 +366,11 @@
                                (run! in (:interfaces v)))))
                          n)
                         @out))
+            ;; the interfaces of n's superclasses up to one that is not abstract, when each class above n is known
+            above (fn [n]
+                    (when (loop [c (:super (look n))] (let [x (when c (look c))] (cond (nil? c) true (nil? x) false (world? x) true :else (recur (:super x)))))
+                      (mapcat :interfaces (take-while #(and % (not (world? %)) (has? (:access %) 0x0400))
+                                                      (rest (iterate #(some-> (:super %) look) (look n)))))))
             weigh (fn weigh [n nm d]
                     ;; an overpass of n's, or of the nearest superclass with interfaces that give the method
                     (let [v (look n)]
@@ -362,7 +380,7 @@
                                 [k x :as r] (default-method look n nm d)]
                             (cond (= k :conflict) ["IncompatibleClassChangeError" x]
                                   (and (= k :abstract) (some (fn [[_ f]] (not (has? f 0x0400))) ms))
-                                  ["AbstractMethodError" (str "Method " (dotted n) "." nm d " is abstract")]
+                                  (abstract-text n nm d)
                                   :else r))
                           (when (:super v) (weigh (:super v) nm d))))))]
         (concat
@@ -374,10 +392,16 @@
                   :when (and (has? hf 0x0400) (:methods (look h)) (= hf f))]
               [(first (method-names look h nm d)) d (bit-and (long f) 0x0085) (lacking h nm d)]))
           (for [[nm d f] (vals (reduce (fn [m [nm d f]] (if (m [nm d]) m (assoc m [nm d] [nm d f]))) (array-map)
-                                           (mapcat keys-of (:interfaces v))))
+                                           (mapcat keys-of (concat (:interfaces v)
+                                                                   ;; what its superclasses, abstract, left to it (jvm-core-link-1224:
+                                                                   ;; the class had no such method, and the forms none to call)
+                                                                   (when (and concrete? (not (ctl? "b2j-above")))
+                                                                     (above n))))))
                     :when (nil? (by-class look n nm d))
                     :let [w (weigh n nm d)
-                          w (if (and concrete? (= :abstract (first w))) (lacking (second w) nm d) w)
+                          w (cond (not (and concrete? (#{:abstract "AbstractMethodError"} (first w)))) w
+                                  (or (string? (first w)) (a-default? look n)) (abstract-text n nm d)
+                                  :else (lacking (second w) nm d))
                           up (when (:super v) (weigh (:super v) nm d))]
                     :when (or (string? (first w)) (and (= :one (first w)) (string? (first up))))]
                 [nm d (bit-and (long f) 0x0085) w]))))))
@@ -427,6 +451,9 @@
                       [sh sf] s
                       [k x] (when (nil? s) (default-method look (if up? (:super (look me)) owner) name desc))]
                   (cond (= k :conflict) ["IncompatibleClassChangeError" x]
+                        ;; none of a class's: the defaults' error of the superclass, or the interface's method by its name
+                        (and (= k :abstract) up? (not (ctl? "b2j-above")))
+                        (if (a-default? look (:super (look me))) (abstract-text (:super (look me)) name desc) ["AbstractMethodError" (method-text x name desc)])
                         (or (= k :abstract) (and s sf (has? sf 0x0400) (not (world? (look sh)))))
                         ["AbstractMethodError" (method-text owner name desc)]))))))))))
 
