@@ -99,8 +99,8 @@
   for ([class.access]/2); nil the namespace's, a type trait's."
   nil)
 (def ^:dynamic *asker-fn*
-  "cpp-diff-3-1223, the code generator: the function template whose signature is substituted, {:name}, for the friends that name it; {} the
-  arguments of a partial specialization or a trait, no function; nil not known."
+  "cpp-diff-3-1223, the code generator: the function template whose signature is substituted, {:name}, for the friends that name it;
+  {:ctmpl :same?} the arguments of a partial specialization, *cx-subst*'s; {} a trait, no function; nil not known."
   nil)
 (defn distinct-explain
   "cpp-checker-share-1224 (the checker): the explanations {:msg :node ...} of a refused call, each once, by the words and the node's place. Never
@@ -176,15 +176,31 @@
   "cpp-tpl2: whether a type or expression formed now is a function template's signature being substituted (the checker)."
   [] (boolean (and *cx-subst* (checking?))))
 (declare cx-type-friend?)
+;; (cpp-checker-five-1224: *cx-subst* is the function template's name, or for a partial specialization's arguments substituted to match it,
+;; [temp.spec.partial.match]/2 with [temp.deduct.general]/8, {:ctmpl :same?}: the class template's id and the predicate of its arguments. One
+;; variable, so that the innermost substitution alone asks: a friend function whose signature those arguments substitute has its access)
+(declare cx-context cx-member-ok? cx-access-ok? cx-enclosing-classes class-lookup)
 (defn- cx-subst-friend?
-  "cpp-tpl2: whether a friend declaration of class `cid` may grant the template being substituted (*cx-subst*, its name) a member
-  with access `acc`: a friend class, a friend function of its name, or cx-type-friend?'s gate when the name is not known."
-  [cid acc]
-  (let [c (abi/cls cid)]
-    (if (string? *cx-subst*)
-      (boolean (or (:friend-classes c) (seq (:friend-class-names c)) (contains? (:friend-fn-ids c) *cx-subst*)
-                   (and (= :protected acc) (some (fn [d] (and (:has-friends d) (abi/derived-from? (:id d) cid))) (vals @abi/*classes*)))))
-      (cx-type-friend? cid acc))))
+  "cpp-tpl2: whether a member with access `acc` of class `cid` may be named in `scope` by the template being substituted (*cx-subst*): a
+  function template by a friend function of its name, and as a class's member by that class's access and friends ([class.friend]/2: a friend
+  class grants its members alone); a class template by cx-access-ok?'s judgment; cx-type-friend?'s gate when the template is not known."
+  [scope cid acc & [nm]] ; (`nm`: a member type's name, whose class may be a base of cid)
+  (let [s *cx-subst*]
+    (cond
+      (map? s) (let [cx (cx-context {:scope scope})
+                     dc (or (when (and nm (seq (:bases (abi/cls cid)))) (some (fn [[c x]] (when (= :type (:e x)) c)) (class-lookup cid nm))) cid)]
+                 (or (nil? cx) (not (false? (cx-access-ok? cx dc acc cid nil)))))
+      (string? s) (let [t (when (= s (:name *cx-sig-fn*)) (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'tmpl) (apply [(:tid *cx-sig-fn*)])))
+                        k (loop [s (:scope t)] (cond (nil? s) nil (= :tparams (:kind s)) (recur (:parent s)) :else (:cls s)))
+                        rs (when k (cx-enclosing-classes k))]
+                    (boolean (or (and k (nil? rs)) (cx-member-ok? {:records (or rs #{})} cid acc nil)
+                                 (some (fn [c] (or (contains? (:friend-fn-ids c) s) (and (nil? t) (or (:friend-classes c) (seq (:friend-class-names c))))))
+                                       (cons (abi/cls cid) (when (= :protected acc) (filter #(and (:has-friends %) (abi/derived-from? (:id %) cid)) (vals @abi/*classes*))))))))
+      :else (cx-type-friend? cid acc))))
+(defn- cx-subst-judged?
+  "Whether the access of a member named in `scope` is judged here: in a substitution, a function template's that is no class's member, or a
+  partial specialization's."
+  [scope] (and (cx-subst?) (or (map? *cx-subst*) (nil? (:cls scope)))))
 (defn cx-subst-fail!
   "cpp-tpl2, the checker: a construct a substitution of template arguments forms that is ill-formed by itself ([temp.deduct.general]/8:
   an invalid type or expression in the immediate context is a substitution failure): the template surely drops out of the call's
@@ -2179,8 +2195,8 @@
                           ;; checking is done as part of the substitution process) with [class.access]/1-2: a substitution
                           ;; failure, cx-subst-fail!; a class that declares a friend not judged, cx-type-friend?)
                           cid (:id (abi/unq t))
-                          acc (when (and e (cx-subst?) (nil? (:cls scope))) (:access e))
-                          _ (when (and (#{:private :protected} acc) (not (cx-subst-friend? cid acc)))
+                          acc (when (and e (cx-subst-judged? scope)) (:access e))
+                          _ (when (and (#{:private :protected} acc) (not (cx-subst-friend? scope cid acc (name p))))
                               (cx-subst-fail! "'" (name p) "' is a " (name acc) " member of '" (:name (abi/cls cid)) "' within this context"))
                           _ (asked-type-access! scope cid (name p) e)]
                       (recur (or (:ty e)
@@ -2753,9 +2769,9 @@
                                (resolve-type (or s scope) p)))]
          ;; (cpp-tpl2, the checker: a substituted signature's qualified name of a member type its template, no class's member,
          ;; may not access, resolve-type-form's cpp/scope rule)
-         (when-let [acc (when (and (empty? more) s (:cls s) (cx-subst?) (nil? (:cls scope)))
+         (when-let [acc (when (and (empty? more) s (:cls s) (cx-subst-judged? scope))
                           (some #(when (= :type (:e %)) (:access %)) es))]
-           (when (and (#{:private :protected} acc) (not (cx-subst-friend? (:cls s) acc)))
+           (when (and (#{:private :protected} acc) (not (cx-subst-friend? scope (:cls s) acc p)))
              (cx-subst-fail! "'" p "' is a " (name acc) " member of '" (:name (abi/cls (:cls s))) "' within this context")))
          (if (empty? more)
            (if (str/includes? p "<")
@@ -3085,7 +3101,7 @@
 ;; cpp-read-tail4 (the checker): a type resolved where it is only named, no complete type needed ([temp.inst]/2: a typedef's or
 ;; alias's type), so a class template's specialization it names is not instantiated yet (template.ae's cx-lazy-instance!)
 (def ^:dynamic *cx-lazy-name* false)
-(def ^:dynamic *lazy-typedef* "cpp-diff-3-1223 (the code generator): true while a class's member typedef's type is resolved (template.ae's instantiate-class*)." false)
+(def ^:dynamic *lazy-typedef* "cpp-diff-3-1223 (the code generator): true while a class's member typedef's type is resolved (template.ae's instantiate-class*), :friend a friend class's." false)
 
 (defn- cx-member-recover!
   "Queue 526 (the checker): runs `f`, the declaration of the member node `k` of the class `id` (its scope `cs`); a recoverable
@@ -5851,7 +5867,11 @@
                     ;; (cpp-last-i: a specialization's typedef or alias under instantiation, cx-member-in-progress)
                     *cx-members-in-progress* (if (and (checking?) (#{"TypedefDecl" "TypeAliasDecl"} (:kind k)) (string? (:name k)) (:targs (abi/cls-peek id)))
                                                (conj *cx-members-in-progress* [id (:name k)])
-                                               *cx-members-in-progress*)]
+                                               *cx-members-in-progress*)
+                    ;; (cpp-checker-five-1224: a friend class names its type and needs no definition, [temp.inst]/2: `friend struct tx<B>;` in B
+                    ;; had chosen tx<B>'s partial specialization with B not complete)
+                    *cx-lazy-name* (if (and (checking?) (= "FriendDecl" (:kind k)) (get-in k [:type :qualType])) (not (System/getenv "CPP_NO_LAZY")) *cx-lazy-name*)
+                    *lazy-typedef* (if (and (not (checking?)) (= "FriendDecl" (:kind k)) (get-in k [:type :qualType])) :friend *lazy-typedef*)]
           (cx-member-recover! cs id k (fn []
           (when (and (checking?) (#{"FieldDecl" "TypedefDecl" "TypeAliasDecl"} (:kind k)))
            (binding [*cx-lazy-name* (and (not= "FieldDecl" (:kind k)) (not (System/getenv "CPP_NO_LAZY")))]
@@ -6125,7 +6145,7 @@
                           (let [nm (str/trim (str/replace (str/replace (str qt) #"<.*$" "") #"^\s*(?:class|struct|union)\s+" ""))
                                 t (try (resolve-type cs (str/replace (str qt) #"^\s*(?:class|struct|union)\s+" "")) (catch arbace.lang.ExceptionInfo _ nil))
                                 u (when (map? t) (abi/unq t))]
-                            (abi/update-cls! id (fn [c] (if (and u (abi/class? u) (not (cx-dependent-type? u)) (= nm (:name (abi/cls (:id u)))))
+                            (abi/update-cls! id (fn [c] (if (and u (abi/class? u) (not (cx-dependent-type? u)) (= nm (:name (abi/cls-peek (:id u)))))
                                                           (update-in c [:cx-fcls-ids nm] (fnil conj #{}) (:id u))
                                                           (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
                     ;; (cpp-sema-misc: [class.friend]/2, a friend class named by a qualified name of a class template's
@@ -6141,7 +6161,7 @@
                           (let [nm (-> qt (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim)
                                 t (try (resolve-type cs (str/replace qt #"^\s*(?:class|struct|union)\s+" "")) (catch arbace.lang.ExceptionInfo _ nil))
                                 u (when (map? t) (abi/unq t))]
-                            (abi/update-cls! id (fn [c] (if (and u (abi/class? u) (= nm (:name (abi/cls (:id u)))))
+                            (abi/update-cls! id (fn [c] (if (and u (abi/class? u) (= nm (:name (abi/cls-peek (:id u)))))
                                                           (update-in c [:cx-fcls-ids nm] (fnil conj #{}) (:id u))
                                                           (update c :cx-fcls-unres (fnil conj #{}) nm))))))))
                     ;; (cpp-sema-misc: [class.friend]/2 with [temp.friend]/1, a friend class template named by a qualified name,
@@ -11451,6 +11471,10 @@
         ;; function to a pointer to the noexcept function type, cpp1z/noexcept-type1.C, a pointer to member function likewise,
         ;; noexcept-type23.C's `F2 f12 = F1();`)
         (and (or (and (abi/ptr? to) (abi/ptr? from)) (and (abi/mptr? to) (abi/mptr? from))) (not (null-constant? e))
+             ;; (cpp-checker-right-2-1224: nor an overloaded function's address holding templates, no template-id, as the rule above: its
+             ;; set's member of the target's type chosen below, `int (*p)(int) noexcept = s;` of `template <class T> int s(T) noexcept` and
+             ;; `int s(long)`; a non-template set's refusal kept here, and a template-id's, its one specialization)
+             (not (and (= :fnaddr (:op e)) (:set e) (seq (:tmpls (:set e))) (nil? (:targs-text (:set e)))))
              (abi/fn? (abi/unq (:to from))) (abi/fn? (abi/unq (:to to))) (:nx (:to to)) (not (:nx (:to from))))
         (fail :conversion "cannot convert " (cx-tyname from) " to " (cx-tyname to) " implicitly (a function pointer conversion adds no noexcept)")
         ;; (and a pointer to such a pointer: below the first level the types are similar only when the function types are the
@@ -13769,8 +13793,14 @@
       (:lambda ctx) (when-let [e (:encl (:lambda ctx))] (cx-context e))
       (and f (:tinst f)) (cx-tinst-context f)
       f (if-let [cid (:cls f)] (when-let [rs (cx-enclosing-classes cid)] {:records rs :fn f}) {:records #{} :fn f})
-      :else (if-let [cid (or (:cx-member-of ctx) (:cls (:scope ctx)))] (when-let [rs (cx-enclosing-classes cid)] {:records rs})
-                     (or (when (checking?) (cx-sig-context (:scope ctx))) {:records #{}})))))
+      :else (let [cx (if-let [cid (or (:cx-member-of ctx) (:cls (:scope ctx)))] (when-let [rs (cx-enclosing-classes cid)] {:records rs})
+                              ;; (cpp-checker-five-1224: a member template's signature substituted, its class's, `decltype(t.d)` of a friend class)
+                              (if-let [cid (when (and (checking?) *cx-sig-fn* (string? *cx-subst*))
+                                             (loop [s (:scope ctx)] (cond (nil? s) nil (= :ns (:kind s)) nil (:cls s) (:cls s) :else (recur (:parent s)))))]
+                                (when-let [rs (cx-enclosing-classes cid)] {:records rs :fn *cx-sig-fn*})
+                              (or (when (checking?) (cx-sig-context (:scope ctx))) {:records #{}})))]
+              ;; (cpp-checker-five-1224: a partial specialization's arguments, the class template's too, for its friends: befriends?)
+              (if (and cx (nil? (:fn cx)) (map? *cx-subst*)) (merge cx *cx-subst*) cx)))))
 
 (defn- cx-ns-by-path
   "Queue 502: the namespace scope of the path `p` ([:ns NAME] and [:anon] steps from the global scope), or nil."
@@ -13786,10 +13816,10 @@
   enclosing namespace's path), `r` a member of a namespace, and for each such scope neither that namespace (or one
   nested in it, an inline namespace's member found there) nor a class or template of that name the namespace's own names
   hold being `r`'s."
-  [cl r]
-  (let [nm (:name (abi/cls r))
+  [cl r & [t]] ; (`t`: a class template's record in place of the class, cpp-checker-five-1224)
+  (let [rc (if t {:name (:name t) :outer (:scope t) :tmpl (:id t)} (abi/cls r))
+        nm (:name rc)
         ss (get (:friend-class-nss cl) nm)
-        rc (abi/cls r)
         rs (loop [s (:outer rc)] (if (and s (= :tparams (:kind s))) (recur (:parent s)) s))]
     (boolean
       (and (seq ss) (not-any? #{:any} ss) rs (= :ns (:kind rs))
@@ -13805,7 +13835,7 @@
                                           (range (inc (count sp)) (inc (count rp)))))
                              (let [s (cx-ns-by-path sp)]
                                (or (nil? s)
-                                   (some (fn [e] (or (and (= :type (:e e)) (= r (class-id (:ty e))))
+                                   (some (fn [e] (or (and r (= :type (:e e)) (= r (class-id (:ty e))))
                                                      (and (= :tmpl (:e e)) (:tmpl rc) (= (:id e) (:tmpl rc)))))
                                          (.get ^java.util.HashMap (:names s) nm))))))
                        ss))))))
@@ -13913,6 +13943,20 @@
                        (= (:targs e) (mapv #(if (map? %) (abi/unq %) %) (:args ti)))))
         true))))
 
+(defn- befriends-template?
+  "cpp-checker-five-1224: befriends?'s judgment of the class template :ctmpl of `cx`, whose specialization of the arguments
+  :same? knows has a partial specialization's arguments substituted: the class template a friend, or that specialization."
+  [cl {:keys [ctmpl same?]}]
+  (let [t (some-> (find-ns 'arbace.cpp.template) (ns-resolve 'tmpl) (apply [ctmpl])) nm (:name t)
+        its? (fn [id] (let [c (abi/cls-peek id)] (and (= ctmpl (:tmpl c)) (same? (:targs c)))))
+        ids (get (:cx-fcls-ids cl) nm) ts (get (:cx-fcls-tmpls cl) nm)]
+    (or (nil? t)
+        (some its? (:cx-fcls-exact cl))
+        (and (:friend-classes cl)
+             (or (contains? (:friend-class-names cl) "")
+                 (and (contains? (:friend-class-names cl) nm) (not (cx-friend-ns-miss? cl nil t))
+                      (or (contains? (:cx-fcls-unres cl) nm) (and (empty? ids) (empty? ts)) (some its? ids) (contains? ts ctmpl))))))))
+
 (defn befriends?
   "cpp-friends-1224 (GetFriendKind, for the checker and the code generator alike): whether class `c` befriends the context `cx` --
   its function by the identities of the friend functions of its name (friend-fn-names?: scope, template or not, signature or
@@ -13936,7 +13980,8 @@
                                             (and (not (contains? (:cx-fcls-ids cl) nm)) (not (contains? (:cx-fcls-tmpls cl) nm)))
                                             (contains? (get (:cx-fcls-ids cl) nm) %)
                                             (contains? (get (:cx-fcls-tmpls cl) nm) (:tmpl (abi/cls %))))))
-                                (:records cx))))))))
+                                (:records cx))))
+                 (and (:ctmpl cx) (befriends-template? cl cx))))))
 
 (defn- cx-member-ok?
   "HasAccess ([class.access]/2, [class.protected]): a member of class `nc` with access `a` (as a member of nc) named in
@@ -14203,7 +14248,10 @@
              :else (if-let [c (loop [s (:scope ctx)] (cond (nil? s) nil (:cls s) (:cls s) :else (recur (:parent s))))]
                      (when-let [rs (cx-enclosing-classes c)] {:records rs})
                      {:records #{}}))]
-    (cond-> cx (and cx (nil? (:fn cx)) (:name *asker-fn*)) (assoc :fn *asker-fn*))))
+    (cond-> cx
+      (and cx (nil? (:fn cx)) (:name *asker-fn*)) (assoc :fn *asker-fn*)
+      ;; (cpp-checker-five-1224: a partial specialization's arguments, the class template for its friends)
+      (and cx (nil? (:fn cx)) (:ctmpl *asker-fn*)) (merge *asker-fn*))))
 
 (defn- asker-refused?
   "Whether a member of class `dc` with access `a`, named through `nc`, is surely inaccessible to `cx`; not where a friend function may be
@@ -18587,7 +18635,14 @@
                      (when-let [nc (try (class-id (:ty (first (filter #(= :type (:e %)) (lookup-qualified (:scope ctx) (:cx-qparts callee))))))
                                         (catch arbace.lang.ExceptionInfo _ nil))]
                        (when (and (not= nc (:cls f)) (abi/derived-from? nc (:cls f)) (= 1 (count (cx-paths nc (:cls f)))))
-                         (cx-access! ctx (:cls f) (:name f) (:access f) nc nil))))
+                         (cx-access! ctx (:cls f) (:name f) (:access f) nc nil))
+                       ;; (cpp-checker-right-2-1224: and named through its own class in a substitution outside a class, a function
+                       ;; template's signature or a partial specialization's arguments, [temp.deduct.general]/8, as resolve-type-form's
+                       ;; member type: `decltype(T::s())` of a private s had been well-formed there, pick(A{}, 0) the template's and
+                       ;; calls<A> the partial's; a friend that may grant it judged as for a type, cx-subst-friend?)
+                       (when (and (= nc (:cls f)) (cx-subst-judged? (:scope ctx)) (#{:private :protected} (:access f))
+                                  (not (cx-subst-friend? (:scope ctx) (:cls f) (:access f))))
+                         (cx-subst-fail! "'" (:name f) "' is a " (name (:access f)) " member of '" (:name (abi/cls (:cls f))) "' within this context"))))
                  _ (when (and (:cx-qualified callee) (not (:member-access callee)) (not (checking?)) (:cls f)) ; (T::sf() outside a class)
                      (if-let [[uc ua] (get (:cx-using callee) fid)]
                        (cx-access! ctx uc (:name f) ua (:cx-nc callee) nil)
@@ -22065,7 +22120,8 @@
                ;; [over.over]: a pointer to member of the one specialization the written arguments identify -- its template the most
                ;; specialized, the constraints satisfied, fnaddr-explicit-specs' -- or, without them, the set kept for the target
                ;; type's deduction ([temp.deduct.funcaddr]); cpp2a/concepts-fn1.C's `&S2::ok<int>`, `&S3::fn<X>`)
-               :tmpl (if (not (checking?))
+               ;; (cpp-checker-five-1224: and in the checker a set whose template comes before its function)
+               :tmpl (if (or (not (checking?)) (some #(= :fn (:e %)) es))
                        (let [x (analyze ctx k)] (when (= :fnset (:op x)) (member-set x)))
                      (when (and (checking?) (every? #(and (= :tmpl (:e %)) (= :fn (:tk %))) es))
                        (let [x (try (analyze ctx k) (catch arbace.lang.ExceptionInfo _ nil))]
@@ -23256,7 +23312,7 @@
                                     (let [acc (:access (fnd (first ids)))]
                                       (when (#{:private :protected} acc)
                                         (if (cx-subst?)
-                                          (when (and (nil? (:cls (:scope ctx))) (not (cx-subst-friend? cid acc)))
+                                          (when (and (cx-subst-judged? (:scope ctx)) (not (cx-subst-friend? (:scope ctx) cid acc)))
                                             (fail :access "'" dn "' is a " (name acc) " member of '" (:name (abi/cls cid)) "'"))
                                           (check-access! ctx cid dn acc))))))))
                           d (delete-dealloc et arr (boolean (:isGlobal n)))
@@ -25649,7 +25705,8 @@
                                                  (or (last (for [[k g] (:path c) :when (and (= :local k) (not= "operator()" (:name g)))] {:name (:name g)})) {})
                                                  {:name (:name f)})))
             abi/*point* (when-not (checking?) (fn-point (fnd fid)))]
-  (if (or *cx-requirement* *in-requirement* *cx-partial-asked*) (binding [*cx-requirement* false *in-requirement* false *cx-partial-asked* false] (analyze-fn!* fid)) (analyze-fn!* fid)))))
+  (if (or *cx-requirement* *in-requirement* *cx-partial-asked* (map? *cx-subst*))
+    (binding [*cx-requirement* false *in-requirement* false *cx-partial-asked* false *cx-subst* (if (map? *cx-subst*) false *cx-subst*)] (analyze-fn!* fid)) (analyze-fn!* fid)))))
 
 (defn- analyze-fn!*
   [fid]
