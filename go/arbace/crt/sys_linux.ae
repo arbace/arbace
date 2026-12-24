@@ -444,3 +444,56 @@ and true; false where the host gives no answer. A poll the host interrupted (EIN
         (return cerr))
 
       res)))
+
+(go/func hostWritable "hostWritable makes the file's mapping b (hostMapFile) writable, private or shared: the host's answer.\n" ^error [^{:tag (slice byte)} b]
+  (syscall/Mprotect b (bit-or syscall/PROT_READ syscall/PROT_WRITE)))
+
+(go/func hostMove "hostMove moves the pages of src, whole pages of hostAlloc's mapping, to dst, as many of another's, and leaves zeros at src, which stays mapped
+(MREMAP_DONTUNMAP): pages never touched cost nothing. false where the host does not (older than 5.7, larger pages): copy them.
+" ^bool [^{:tag (slice byte)} dst ^{:tag (slice byte)} src]
+  (when (== (len src) 0)
+    (return true))
+  (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_MREMAP (conv uintptr (conv unsafe/Pointer (addr (aget src 0)))) (conv uintptr (len src)) (conv uintptr (len src))
+                                         7 (conv uintptr (conv unsafe/Pointer (addr (aget dst 0)))) 0)] ; MAYMOVE, FIXED, DONTUNMAP
+    (== e 0)))
+
+(go/func hostAccess "hostAccess is the host's faccessat2 of f's own descriptor (AT_EMPTY_PATH), the mode mode.\n" ^error [^{:tag (* os/File)} f ^uint32 mode]
+  (let [^{:tag (array 1 byte)} none (zero (array 1 byte))
+        (values _ _ e) (syscall/Syscall6 439 (conv uintptr (hostFd f)) (conv uintptr (conv unsafe/Pointer (addr (aget none 0)))) (conv uintptr mode) 0x1000 0 0)]
+    (when (!= e 0)
+      (return e))
+    nil))
+
+(go/func hostRoom "hostRoom is whether the host would map size bytes with the protection prot and the program's MAP_NORESERVE among flags (its overcommit's
+answer): mapped, never touched, and unmapped.\n" ^bool [^uint64 size ^uint64 prot ^uint64 flags]
+  (let [fl (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON)]
+    (when (!= (bit-and flags 0x4000) 0)
+      (set! fl bit-or syscall/MAP_NORESERVE))
+    (let [(values b err) (syscall/Mmap -1 0 (conv int size) (conv int prot) fl)]
+      (when (!= err nil)
+        (return false))
+      (syscall/Munmap b)
+      (return true))))
+
+(go/func hostRes "hostRes is the host's clock_getres of the clock id, in nanoseconds (1 where it has none).\n" ^int64 [^int id]
+  (let [ts (addr (lit syscall/Timespec))]
+    (when [(values _ _ e) (syscall/Syscall syscall/SYS_CLOCK_GETRES (conv uintptr id) (conv uintptr (conv unsafe/Pointer ts)) 0)] (!= e 0)
+      (return 1))
+    (+ (* (conv int64 (.-Sec ts)) 1000000000) (conv int64 (.-Nsec ts)))))
+
+(go/func hostSync "hostSync is the host's sync(2).\n" []
+  (syscall/Sync))
+
+(go/func hostSysinfo "hostSysinfo is the host's struct sysinfo, its 112 bytes (every 64-bit Linux's).\n" [] :results [(slice byte) error]
+  (let [b (make (slice byte) 128)]
+    (when [(values _ _ e) (syscall/Syscall syscall/SYS_SYSINFO (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) 0 0)] (!= e 0)
+      (return nil e))
+    (return (subslice b _ 112) nil)))
+
+(go/func hostFutimens "hostFutimens is the host's utimensat of f's own descriptor (futimens): t as sysUtimens's.\n" ^error [^{:tag (* os/File)} f ^{:tag (array 4 int64)} t ^bool have]
+  (let [^{:tag unsafe/Pointer} p nil]
+    (when have
+      (set! p (conv unsafe/Pointer (addr (aget t 0)))))
+    (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr (hostFd f)) 0 (conv uintptr p) 0 0 0)] (!= e 0)
+      (return e))
+    nil))
