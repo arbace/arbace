@@ -146,7 +146,7 @@ go_tool() {
       mkdir -p "$g/ref/$(dirname "${rp#./}")"
     done < "$d/ref"
   fi
-  for side in "${sides[@]}"; do cp -a "$g/r0" "$g/$side"; mkdir -p "$g/$side/.out"; done
+  for side in "${sides[@]}"; do cp -a "$g/r0" "$g/$side" || return 1; mkdir -p "$g/$side/.out"; done
   [ -n "$rec" ] && { cp "$d/want/tools.sha256" "$g/keep.sha256"; rm -rf "$d/want"; mkdir -p "$d/want"; cp "$g/keep.sha256" "$d/want/tools.sha256"; }
   while read -r id files args; do
     case $id in ''|'#'*) continue ;; esac
