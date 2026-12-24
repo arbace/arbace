@@ -616,6 +616,20 @@
 
 (defn- op-kind [op] (let [nm (str (k/op-name op))] (if (= "num.int" nm) [nm (keyword (name-of (:op (attrs op))))] [nm])))
 
+(defn- start-ops
+  "The operations no source wrote, by their ids: the program's start clears the floating exceptions that its folded initialisers raise (arbace.c.build),
+  a unit.init whose one call is feclearexcept's; and those of its regions."
+  [{:keys [^HashMap ops]}]
+  (let [fns (into {} (for [[o] (vals ops) :when (= 'core.func (k/op-name o))] [(:fn (attrs o)) (:sym_name (attrs o))]))]
+    (set (for [[o] (vals ops) :when (and (= 'unit.init (k/op-name o))
+                                         (= ["feclearexcept"] (for [[_ x] (k/all-ops [o]) :when (= 'core.call (k/op-name x))] (fns (:fn (attrs x))))))
+               [_ x] (k/all-ops [o])]
+           (id-of x)))))
+
+(defn- unanswered "The operations without an origin or a class but for the start's (start-ops)." [{:keys [^HashMap ops] :as u}]
+  (let [start (start-ops u) shell '#{core.func core.code flat.static flat.data unit.init unit.entry unit.fp-flags}]
+    (vec (sort (for [[id [o]] ops :when (and (= :none (:kind (origin u id))) (not (start id)) (not (shell (k/op-name o))))] id)))))
+
 (defn- fault-row
   "The rows of one fault of a program's executable: run, its core file held to it, the operation it stopped at, and the control, its table moved."
   [row {:keys [u name mode exe pcs arg fname line gcc? dir runner]}]
@@ -666,7 +680,7 @@
             line-of (fn [d] (fn [id] (let [o (origin u id)] (when-let [l (:line o)] (+ (long l) (long (d (:in o) l)))))))
             table (fn [d] (into {} (for [[f ls] (lines-by-address pcs (line-of d))] [f (vec (remove #{(first (no-gcc-code [name f]))} ls))])))
             mine (table (constantly 0)) ps (line-problems mine (own (constantly 0)) fns)]
-        (row (empty? (dissoc ks :form :within :function :yield)) (str "every operation has its origin or its class: " (pr-str (into (sorted-map) ks))))
+        (row (and (empty? (dissoc ks :form :within :function :yield :none)) (empty? (unanswered u))) (str "every operation has its origin or its class: " (pr-str (into (sorted-map) ks))))
         (row (every? (set (keys mine)) (keys fns)) "every function of gcc's has its code")
         (if (= "prov-sample" name)
           (println "   apart: its functions' lines are not compared with gcc's, which are the operators' in an expression over several lines (SPEC.md §38.2)")
@@ -680,7 +694,7 @@
       (pass f p true nil)
       (row (= (slurp p) (slurp (str work "/plain.core"))) "the unit passed with a log is the one passed without")
       (let [u (load-unit p) ks (kinds u) recs (:log u) pcs (exe p)]
-        (row (empty? (dissoc ks :form :within :function :yield :made)) (str "passed, every operation chained to its origin or its class: " (pr-str (into (sorted-map) ks))))
+        (row (and (empty? (dissoc ks :form :within :function :yield :made :none)) (empty? (unanswered u))) (str "passed, every operation chained to its origin or its class: " (pr-str (into (sorted-map) ks))))
         (let [ps (keep-indexed (fn [i r] (when (= 'pass (first r)) i)) recs)
               missed (remove (fn [i] (log-problems (concat (take i recs) (drop (inc (long i)) recs)))) ps)]
           (row (and (seq ps) (empty? missed)) (str "control: the log with a version missing, each of " (count ps) " caught") (pr-str (vec missed))))
@@ -822,9 +836,10 @@
                         (last (where-lines u (id-of o)))))
         want "  from scheme-sample.sps:18:57, the place of the operation"]
     (.mkdirs (java.io.File. work))
-    (let [u (load-unit (str kd "scheme-sample.core")) rows (places u) [ps ns] (source-problems rows sources macros)
-          d (read-dump (slurp (str kd "scheme-sample.dump")))
+    ;; the units as the lowerings make them now; that they are the committed ones is scheme-sample's and haskell-sample's to say
+    (let [d (read-dump (slurp (str kd "scheme-sample.dump")))
           text (fn [d] (k/print-unit (lower d "scheme-sample")))
+          u (unit-of "scheme-sample" (text d)) rows (places u) [ps ns] (source-problems rows sources macros)
           shift (fn [d] (update d :units (fn [us] (mapv (fn [x] (let [es (:places x) at (vec (keep-indexed (fn [i e] (when-not (and (vector? e) (string? (first e))) i)) es)) vs (mapv (vec es) at)]
                                                                  (assoc x :places (reduce (fn [a [i v]] (assoc a i v)) (vec es) (map vector at (cons (peek vs) vs)))))) us))))]
       (row (and (seq rows) (zero? (long (:none (counts rows) 0)))) (str "scheme-sample.core: every one of " (count rows) " operations answers with a place " (pr-str (into (sorted-map-by #(compare (str %1) (str %2))) (counts rows))))
@@ -835,14 +850,18 @@
       ;; an operand has the place of the call it is of, which stands beside it and not around it
       (let [[o] (first (filter (fn [[o]] (= "\"n=\"" (:datum (attrs o)))) rows)) t (when o (last (where-lines u (id-of o))))]
         (row (= "  from within scheme-sample.sps:9:65" t) (str "scheme-sample.core: the operand \"n=\":" t) "expected within scheme-sample.sps:9:65"))
+      ;; a letrec's cells have its variables' names, the a and b of the fault's among them
+      (let [cells (for [[o] rows :when (and (= 'place.cell (k/op-name o)) (:unassigned (attrs o)))] (:loc (k/op-opts o))) nms (set (map second cells))]
+        (row (and (seq cells) (every? #(and (seq? %) (= 'binding-loc (first %))) cells) (contains? nms "a") (contains? nms "b"))
+             (str "scheme-sample.core: a letrec's " (count cells) " cells each by its variable's name") (pr-str (vec (take 3 cells)))))
       ;; the controls
       (let [c (unit-of "shifted" (text (shift d))) [cs _] (source-problems (places c) sources macros)]
         (row (and (seq cs) (not (str/starts-with? (fault c) want))) (str "control: each place its neighbour's: " (count cs) " contradicted, the first " (first cs)) "not seen"))
       (let [c (unit-of "none" (text (update d :units (fn [us] (mapv #(dissoc % :files :places) us)))))]
         (row (and (= [:none] (keys (counts (places c)))) (str/includes? (fault c) "no origin kept")) "control: a dump without places: no origin kept" (pr-str (counts (places c))))))
-    (let [u (load-unit (str kd "haskell_sample.core")) rows (places u)
-          fs (vec (k/read-forms (slurp (str kd "haskell_sample.stg.ae"))))
+    (let [fs (vec (k/read-forms (slurp (str kd "haskell_sample.stg.ae"))))
           text (fn [fs] (k/print-unit (lower-hs fs "haskell_sample")))
+          u (unit-of "haskell_sample" (text fs)) rows (places u)
           ;; read from the structure alone: the outermost name an operation answers by is its top-level binding's, a let's own operation's the
           ;; innermost its binder's
           top (fn [u] (into {} (for [[o anc _ _] (places u) :when (= 'unit.global-set (k/op-name o))] [(first (nth o 3)) (:name (attrs o))])))
@@ -860,7 +879,12 @@
            (str "haskell_sample.core: every one of " (count rows) " operations answers with a place " (pr-str (into (sorted-map-by #(compare (str %1) (str %2))) (counts rows)))) (:none (counts rows)) " with none")
       (row (empty? (off u)) "haskell_sample.core: an operation's binding is the one it stands in" (first (off u)))
       (row (and inside (str/includes? inside "Sample.hs:41:7")) (str "a body under a source tick:" inside) "expected Sample.hs:41:7")
-      (let [t (str/replace-first (slurp (str kd "haskell_sample.core")) #"\(binding-loc \"[^\"]*\"\)" "(binding-loc \"another\")") c (unit-of "another" t)]
+      ;; a constructor's own ticks
+      (let [i (first (keep-indexed (fn [i f] (when (and (= 'bind (first f)) (= 'rcon (first (nth f 2)))) i)) fs))
+            c (unit-of "ticked-con" (text (update fs i (fn [[b nm rhs]] (list b nm (concat rhs [['(src "Sample.hs" 7 3 7 9 "c")]]))))))
+            o (first (filter #(contains? (attrs %) :ticks) (map first (places c)))) t (when o (last (where-lines c (id-of o))))]
+        (row (and t (str/includes? t "Sample.hs:7:3")) (str "a constructor under a source tick:" t) "expected Sample.hs:7:3"))
+      (let [t (str/replace-first (text fs) #"\(binding-loc \"[^\"]*\"\)" "(binding-loc \"another\")") c (unit-of "another" t)]
         (row (seq (off c)) (str "control: a binding's name changed: " (first (off c))) "not seen")))
     (println (str "core.kernel prov places: " @n " judged, " @bad " failed"))
     @bad))

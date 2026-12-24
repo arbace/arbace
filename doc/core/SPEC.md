@@ -31260,7 +31260,8 @@ Four programs, built by way of the structured dialect, passed with a log and com
 pass-sample.c, and prov-sample.c, its own. test/core/kernel/prov-lines.edn holds gcc 15.2.0's line table (`-g -O0`) and addr2line's answer for each
 fault's pc, recorded by hand (`prov record`, the oracle tier's pin). 86 rows, 0 failed:
 
-- every operation has an origin or a class, before the passes and, chained over the log, after them;
+- every operation has an origin or a class, before the passes and, chained over the log, after them. One command no source wrote is allowed by name: the program's start
+  clears the floating exceptions that folded initialisers raise (a unit.init whose one call is feclearexcept's: ops.c's);
 - each of the first three programs' 40 functions' lines, in the order of their first code address, are gcc's in gcc's order. Two differences are allowed, each
   checked: gcc's last line, the closing brace; and `va_end`'s operand (c-sample's line 13), named, which has code here and none in gcc. This is so for these programs, not for
   any: prov-sample's expressions stand over several lines and are not compared (§38.2's limit);
@@ -31278,10 +31279,11 @@ operations (10, and prov-sample's 4 with `--regs loop`; ops n not judged, as abo
 ways: 18 instructions told apart by whether they change x20, every way dropped, the division function's alone dropped, a core file beside an amd64 table. It runs the
 executables as they are on arm64 Linux and under qemu-aarch64 on amd64. 40 rows, 0 failed (under qemu; PROCESSOR).
 
-`bin/core-kernel prov places` judges Scheme's and Haskell's places (any host): each of scheme-sample.core's 383 operations has one; at each place its source has a
-list, headed by the primitive's name where the operation calls one; the read of a letrec's variable before its init, the sample's own fault, is at its lambda's
-line 18; an operand is within its call; each of haskell_sample.core's 320 operations answers by the binding it stands in, and one under a source tick by the tick.
-Controls: every place its neighbour's, a dump without places, a binding's name changed.
+`bin/core-kernel prov places` judges Scheme's and Haskell's places (any host), on the units as the lowerings make them from the samples' dump and STG: each of
+the Scheme sample's 383 operations has one; at each place its source has a list, headed by the primitive's name where the operation calls one; the read of a
+letrec's variable before its init, the sample's own fault, is at its lambda's line 18; an operand is within its call; a letrec's cells have its variables' names;
+each of the Haskell sample's 320 operations answers by the binding it stands in, and a body or a constructor under a source tick by the tick. Controls: every
+place its neighbour's, a dump without places, a binding's name changed. 12 rows, 0 failed.
 
 Not judged: images' tables beyond their bytes.
 
