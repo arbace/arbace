@@ -410,20 +410,24 @@
   "boxed-args of a call's arguments xs, a box that is not a local's or a static method's primitive value marked :clojure.boxed
   (*facts*): c2j's prim-arg gives an unboxed entry those two alone as they are, any other value boxed and converted (CLJE-18). ps, the classes of
   the called fn's parameters by its var's arglist (c2j's var-prims) or nil: a value not of its primitive parameter's type is converted
-  before the next argument's code, by this unit's *unchecked-math*, as the JVM's call site converts it (CLJE-19)."
+  before the next argument's code, by this unit's *unchecked-math*, as the JVM's call site converts it (CLJE-19), the converted value's
+  box marked :clojure.converted (*facts*). [OPS VALUES GIVEN], GIVEN the values before their conversion."
   [env xs ps]
-  (if-not (or *facts* ps) (boxed-args env xs)
-    (loop [xs (seq xs) ps (seq ps) ops [] vs []]
+  (if-not (or *facts* ps) (let [[ops vs] (boxed-args env xs)] [ops vs vs])
+    (loop [xs (seq xs) ps (seq ps) ops [] vs [] gs []]
       (if xs
         (let [[_ _ pc :as l] (lower env (first xs)) q (first ps) conv? (and q (not= q Object) (not= q pc) (not (terminated? (second l))))
-              l (if conv? (unbox-arg (box l) q (:unchecked env)) l) p (when-not conv? pc)
-              [o v] (box l) d (peek (vec o))]
-          (if (terminated? v) [(into ops o) none]
+              given (when conv? (box l)) l (if conv? (unbox-arg given q (:unchecked env)) l) p (when-not conv? pc)
+              [o v] (box l) d (peek (vec o)) mark (fn [k] (conj (pop (vec o)) (with-attr d k true)))]
+          (if (terminated? v) [(into ops o) none none]
             (recur (next xs) (next ps)
-                   (into ops (if (and *facts* (not conv?) d (= [v] (nth d 1)) (= 'obj.call (k/op-name d)) (not (and p (#{"local" "static-method"} (:op (node (first xs)))))))
-                               (conj (pop (vec o)) (with-attr d :clojure.boxed true)) o))
-                   (conj vs v))))
-        [ops vs]))))
+                   (into ops (cond (not *facts*) o
+                                   conv? (mark :clojure.converted)
+                                   (and d (= [v] (nth d 1)) (= 'obj.call (k/op-name d)) (not (and p (#{"local" "static-method"} (:op (node (first xs)))))))
+                                   (mark :clojure.boxed)
+                                   :else o))
+                   (conj vs v) (conj gs (if conv? (second given) v)))))
+        [ops vs gs]))))
 
 (defn- by-other-names
   "The attributes of a call of the arguments xs, their values vs: :clojure.renamed, which of them are a parameter of the method by
@@ -1044,12 +1048,12 @@
       "invoke" (let [[fo fv] (cond-> (box (lower env (:fexpr n))) (not= "var" (:op (node (:fexpr n)))) held)]
                  (if (terminated? fv) [fo none nil]
                    (let [f (node (:fexpr n))
-                         [ao vs] (call-args env (:args n) (when (and (= "var" (:op f)) (not (:isProtocol n))) ((:var-prims @c2j-tests) (:var f) (count (:args n)))))
+                         [ao vs gs] (call-args env (:args n) (when (and (= "var" (:op f)) (not (:isProtocol n))) ((:var-prims @c2j-tests) (:var f) (count (:args n)))))
                          ;; the fn cast to IFn before the arguments' code runs, as compiled code casts it (nil passes)
                          [fo fv] (if (empty? ao) [fo fv]
                                    (let [[o r] (op1 'obj.cast [fv] {:class "arbace.lang.IFn"})] [(into fo o) r]))]
                      (if (terminated? vs) [(into fo ao) none nil]
-                       (let [[o r] (op1 'core.call-indirect (into [fv] vs) (merge (proto-args env n ao) (by-other-names env (:args n) vs)))] [(-> fo (into ao) (into o)) r nil])))))
+                       (let [[o r] (op1 'core.call-indirect (into [fv] vs) (merge (proto-args env n ao) (by-other-names env (:args n) gs)))] [(-> fo (into ao) (into o)) r nil])))))
       "keyword-invoke" (let [[ok kv] (const (:k (node (:kw n))))]
                          (then (box (lower env (:target n)))
                                (fn [t] (let [[o r] (op1 'obj.call [kv t] {:member "arbace.lang.Keyword/invoke" :desc "(Ljava/lang/Object;)Ljava/lang/Object;"

@@ -26596,7 +26596,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.proto [MEMBER DESC]` | a call the analysis found a protocol fn's: the interface's method. A var called before its protocol is defined has none |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
-| `:clojure.renamed`, `:clojure.boxed`, `:clojure.within`, `:clojure.prims` | names, boxes, places and types c2j reads that no value tells (CLJE-18) |
+| `:clojure.renamed`, `:clojure.boxed`, `:clojure.converted`, `:clojure.within`, `:clojure.prims` | names, boxes, places and types c2j reads that no value tells (CLJE-18) |
 
 With the facts two operations also exist, a region a method:
 
@@ -26861,12 +26861,14 @@ numbers and the logs its store reads. For a source `*unit-code*` takes, the code
   leave; the `ns` form that opens arbace/core.ae.
 
 The judge (§33.3) now runs both sides with sites and with the form's real line, and compares the var, the arguments, the guard and
-the conversion of each site, the kinds of a def's constants and the base of every constant and class. Four controls more:
+the conversion of each site, the kinds of a def's constants and the base of every constant and class. Six controls more (two of them window-1224's):
 
 | control | the unit made wrong | found as |
 |---|---|---|
 | `link-lost` | a called root read for more than the call | `new: call ...Var/getRawRoot \| cast arbace.lang.IFn` |
-| `argument-boxed` | a long for a primitive fn boxed where it is made | `link: nothing \| static ...RT/longCast` |
+| `argument-boxed` | a long for a primitive fn boxed where it is made | `new: link \| cast java.lang.Number` |
+| `argument-conversion-other` | a primitive fn's argument converted unchecked | `static ...RT/longCast: "longCast" \| "uncheckedLongCast"` |
+| `argument-conversion-unsaid` | a call's own conversion of its argument taken for the source's | `new: {1 [true]} \| nothing` |
 | `conversion-other` | a primitive fn's value converted unchecked | `link: :unbox \| :unbox-unchecked` |
 | `line-as-number` | the line of metadata made by code a plain number | `static ...RT/map: const \| const` |
 
@@ -27069,6 +27071,12 @@ whose arglist of that arity has a ^long or ^double parameter converts each such 
 `*unchecked-math*` (the JVM's `.invokePrim`), linked or not (`arbace.c2j.emit/var-prims`; the lowering's `call-args`; the evaluator's
 `InvokeExpr.converted`). Where the caller is not known (`apply`, a higher-order fn, a fn in a local) the callee's entry converts by its own unit's. So a link
 needs no flag of the callee's, and its key and facts are as they were.
+
+What the call converts is `:clojure.converted` in the unit (window-1224): the box of a value the call itself unboxed, `(i32? (quot x 3))` with a ^long
+parameter. c2j decides by the argument as the source gives it whether the caller gets a worker (`invokeSpec`), and the emitter reads through this
+conversion to that argument; before, such a caller lost its worker and its code differed from c2j's, its answers not (`matint/seq-of`, and `prim-of-op`
+of cr9.sample). The conversion itself is the JVM's on both sides: the frozen compiler on HotSpot 26 writes `checkcast Number`, `RT.longCast(Object)`,
+`invokePrim` at the call, and gives a long expression as it is.
 
 **What proves the evaluator's side.** No stage 0 was built with it. Its source, arbace/lang/Compiler.ae with arbace/lang/go/'s halves, was run as a class of
 another name on the interpreter of the Java forms, its natives stage 0's, and gave the JVM's row for each of the 49 programs, the ten that stage 0's own
