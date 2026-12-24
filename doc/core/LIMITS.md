@@ -150,7 +150,6 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 |---|---|---|---|---|
 | `StackOverflowError` | other: Go's program ends, no catch runs | §24.29 | none (not compared) | batch 12-22 |
 | a serializable lambda that captures | refused `serializable-lambda` | §24 | bin/core-kernel java-diff | batch 12-22 |
-| a reference to a method of variable arity; `try` with resources in a shape with no catch around it | refused `method-ref`, `normal-finally` | none | none | built |
 | a method declared again without a body over an older default; two unrelated defaults of one name | **unchecked**: the default runs; the JVM throws | none | none | asked |
 | `1L >>> 3L` as a constant | other: folded, as the specification says and javac does not | §24.29 | bin/core-kernel java-diff | built (CR9b-68) |
 
@@ -309,7 +308,10 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
   "#embed in an initializer (CS75)", `__builtin_clear_padding` "of a type with over N bytes of padding", "offsetof of a variably modified type";
 - c2r: "the kernel profile has no heap" (only in K3-BRIEF.md), "a va_list stored in gcc's order", "a pointer to a variadic function";
 - executables: "read-only data beyond 64 MiB";
-- Java: "a variable arity method reference", "a closing with no catch around its body";
+- Java: "a variable arity method reference" and "a closing with no catch around its body": checks of the lowering's own shape, which no
+  source program reaches (java-refs-1224). The analyzer makes a lambda of every reference of variable arity, and its `try` with
+  resources always has a catch of Throwable around the body. Held by FxVarRef, FxWithRes and the control `variable-arity` of
+  `bin/j2g-check order-interp`;
 - MLIR: "a memref of memrefs", "an encoding of more than 16 levels" and about 40 more, each under a class the SPEC has;
 - OCaml's typer and Haskell's missing interfaces: the two rows marked asked in §9 stand in no SPEC.
 
