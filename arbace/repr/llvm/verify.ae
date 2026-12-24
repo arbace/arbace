@@ -1811,7 +1811,7 @@
   (let [undef (sort (remove #(str/starts-with? % "llvm.") (keys *gfwd*)))
         named (remove numbered? undef)
         nums (sort (map #(Long/parseLong %) (filter numbered? undef)))]
-    (when (seq named) (verr :parser/undefined-global (str "use of undefined value '@" (key-name (first named)) "'") {:at [:mod-find (str "@" (if (= (first named) "") "\"\"" (first named)))]}))
+    (when (seq named) (verr :parser/undefined-global (str "use of undefined value '@" (key-name (first named)) "'") {:at (if (= (first named) "") [:empty-use] [:mod-find (str "@" (first named))])}))
     (when (seq nums) (verr :parser/undefined-global (str "use of undefined value '@" (first nums) "'") {:at [:mod-find (str "@" (first nums))]})))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -5232,6 +5232,17 @@
             i (first (keep-indexed (fn [i t] (when (and (= "," (:t t)) (= :meta (:k (nth toks (inc i) nil)))) i)) toks))]
         (if i (long (:s (nth toks i)))
             (let [m (re-matcher #"(?:[ \t\r\n]+|;[^\n]*)*" src)] (.region m (int (second item)) (count src)) (.lookingAt m) (.end m))))
+      ;; (llvm-module-asm-1224: the first `@""` that is no definition's name: a quoted empty alias defines none, use-global)
+      (= hint [:empty-use])
+      (or (some (fn [[f sp]]
+                  (when (seq sp)
+                    (let [ts (diag/tokens src (first (first sp)) (second (peek sp)))
+                          hits (filter #(= "@\"\"" (:t %)) ts)
+                          own? (and (#{'llvm/global 'llvm/alias 'llvm/ifunc 'llvm/define 'llvm/declare} (first f))
+                                    (= "@\"\"" (some #(when (str/starts-with? (str (:t %)) "@") (:t %)) ts)))]
+                      (:s (first (if own? (rest hits) hits))))))
+                (map vector forms spans))
+          0)
       (and (vector? hint) (= (first hint) :mod-find)) (+ (diag/offset-of src 0 (count src) [:find (second hint)]) (long (or (nth hint 2 nil) 0)))
       (and (vector? hint) (= (first hint) :fn-find) whole) (diag/offset-of src (first whole) (second whole) [:find (second hint)])
       item (diag/offset-of src (first item) (second item) hint)
