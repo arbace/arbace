@@ -1167,7 +1167,7 @@ unprototyped function get the default argument promotions, derived.
 |---|---|
 | `(T)e`, `(void)e` | `(conv T e)`, `(conv void e)` |
 | `sizeof e`, `sizeof(T)` | `(sizeof e)`, `(sizeof-type T)` |
-| `alignof(T)`, `_Alignof(T)`, GNU's `__alignof__(e)` | `(alignof-type T)`, `(alignof e)` |
+| `alignof(T)`, `_Alignof(T)`, GNU's `__alignof__(e)` | `(alignof-type T)`, `(alignof e)`; GNU's `__alignof__(T)` is `(alignof-type T)` with `:c/gnu` metadata: C's is at most 16 but where the program aligned T, GNU's the type's own (c-reads-1224) |
 | `_Generic(e, int: a, char *: b, default: c)` | `(generic e [int a] [(* char) b] [:default c])` |
 | `_Generic(int, ...)` (a type operand, C2y; gcc 15 accepts it with a pedantic diagnostic) | `(generic ^:c/type int ...)`: the operand is a type form |
 | `(T){1, 2}`, `(static T){...}` (C23 6.5.3.6) | `(compound-lit T 1 2)`, `^:static (compound-lit T ...)` (storage classes on the form) |
@@ -2963,7 +2963,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     `-fcf-protection`, `-march=` and `-mtune=`, and the x86 ISA options (a builtin ci lacks is refused by name when called).
     While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken; one gcc
     refuses (`-mtune=i686` on x86-64) is refused with gcc's words; one that changes `__BIGGEST_ALIGNMENT__` (`-mavx`'s 32,
-    `-mavx512f`'s 64) is refused as a layout, since a bare `aligned` is ci's 16. The file is main's run of
+    `-mavx512f`'s 64) is refused, since `_Alignof` of a wide vector follows it (a bare `aligned` is 16 whatever the option). The file is main's run of
     bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
     Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
     ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
@@ -2982,9 +2982,14 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
     are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
     character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
-    `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
+    `-include`, `-imacros`, `-undef`, `-x`, an input character set other than UTF-8); options handed
     to another tool (`-Wl,`, `-Xlinker`, ...); the build host's processor (`-march=native`); a standard gcc's C has not
     (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
+  A judge of a compile's diagnostics alone (the dg route's compile and preprocess tests) reads with `judge-config`: the refused
+  options only a run would notice are taken there, `-finstrument-functions*` and an ISA option that raises the largest alignment
+  (its macros and `:biggest-align` given to the read); every other reader refuses them still (c-reads-1224, built as recommended, not
+  ruled by the user). `-frounding-math` stays refused there too: gcc then takes no inexact constant. `-nostdinc` is modelled:
+  no standard directory, none of stdc-predef.h's macros.
   The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
   is neither), each spelling of an accumulating one counts (`-D`, `-Werror=`); a Separate option takes its next word (`-isystem
   DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s code generator

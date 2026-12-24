@@ -288,6 +288,23 @@
     :vector (long (:n t))
     (long (or (size-of t) 1))))
 
+(defn- user-aligned?
+  "Whether an attribute gave type t its alignment, its own, a member's or a member's type's (gcc's TYPE_USER_ALIGN)."
+  [t]
+  (case (:k t)
+    :array (or (some? (:talign t)) (user-aligned? (:of t)))
+    (:struct :union) (let [^HashMap r (:rec t)]
+                       (boolean (or (:talign t) (.get r :min-align) (some #(or (:align %) (user-aligned? (:t %))) (.get r :members)))))
+    (some? (:talign t))))
+
+(defn- min-align-of
+  "What C's _Alignof(T) and _Alignas(T) give, where __alignof__(T) is align-of's: at most the target's largest alignment (gcc's
+  min_align_of_type; 16, or an ISA option's, :biggest-align), but where the program aligned T itself (c-reads-1224: a vector of 32
+  bytes gives 16 and 32)."
+  [t]
+  (let [a (long (align-of t)) big (long (or (cx :biggest-align) 16))]
+    (if (or (<= a big) (user-aligned? t)) a big)))
+
 (defn- rec-of [t] (:rec t))
 
 (defn tstr
@@ -4647,7 +4664,7 @@
                       (emit! (res t-ulong :v (or (:malign r) oal (if dal (max (long dal) (long (align-of (:t r)))) (align-of (:t r)))))))
             alignof-type (let [t (parse-type (first args))]
                            (when (incomplete-type? t) (err! "invalid application of 'alignof' to incomplete type"))
-                           (emit! (res t-ulong :v (align-of t))))
+                           (emit! (res t-ulong :v (if (:c/gnu (meta f)) (align-of t) (min-align-of t)))))
             generic (emit! (generic-select f))
             compound-lit (let [[tf & els] args
                                cx? (:constexpr (meta f))
@@ -6123,16 +6140,17 @@
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.)
    :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :asm-names (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :unsigned-bitfields (:unsigned-bitfields opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
-   :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
+   :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)
+   :biggest-align (:biggest-align opts)})
 
 (defn check-unit
   "Checks a read (arbace.repr.c/read-c's {:forms :units}) at the standard `std` (a keyword), the
   builtins' forms `builtins` declared first: {:errors [...] :items [[line [annotation...]] ...]} (the
   items when `annotate`)."
-  [rd std builtins & {:keys [annotate ldouble-size unsigned-char unsigned-bitfields results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile]}]
+  [rd std builtins & {:keys [annotate ldouble-size unsigned-char unsigned-bitfields results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile biggest-align]}]
   (let [rd (update rd :forms scope-labels) ; a block's own labels by name (ci's check-read did it: the same forms again)
         c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :unsigned-bitfields unsigned-bitfields :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
-                                      :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results})
+                                      :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results :biggest-align biggest-align})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
                  :line-map (:line-map rd) :file-name (second (:file-form rd))
                  :results (when results (IdentityHashMap.)))
