@@ -568,7 +568,7 @@
   "Bytecode/error's kinds."
   {"java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchFieldError" 6 "java.lang.IllegalAccessError" 7
    "java.lang.BootstrapMethodError" 10 "java.lang.ClassFormatError" 0 "java.lang.NoClassDefFoundError" 1 "java.lang.VerifyError" 4
-   "java.lang.UnsupportedClassVersionError" 12})
+   "java.lang.UnsupportedClassVersionError" 12 "java.lang.ClassCircularityError" 11})
 
 (defn host-error
   "The class name the host's Bytecode/error makes for error class cn (dotted): its own, or a superclass standing in for it."
@@ -602,15 +602,17 @@
 (defn host-readings
   "What the host this runs on makes otherwise than the JVM, each asked of it once: [[NAME FROM TO] ...], FROM in an expected
   result read as TO. An error class Bytecode/error makes as its superclass (host-error: stage 0's NoSuchFieldError as
-  IncompatibleClassChangeError, BootstrapMethodError as LinkageError), and no sealed class on a host without permits
-  (javaklass's permits?: the reflection program's Rq), and a member class's isSynthetic of its own flags rather than
-  getModifiers' (host-inner-synthetic: class-attrs' known row). Empty on a host that does all as the JVM does, and under a
-  seed other than host-seed-pin (the metadata's :note says so): a result equal only when read so is host-seed, never equal."
+  IncompatibleClassChangeError, BootstrapMethodError and ClassCircularityError as LinkageError), and no sealed class on a
+  host without permits (javaklass's permits?: the reflection program's Rq), and a member class's isSynthetic of its own flags
+  rather than getModifiers' (host-inner-synthetic: class-attrs' known row). Empty on a host that does all as the JVM does, and
+  under a seed other than host-seed-pin (the metadata's :note says so): a result equal only when read so is host-seed, never
+  equal."
   [root]
   (let [pin (first (str/split (str/trim (slurp (str root "/seed/arbace-seed-go.tar.xz.sha256"))) #"\s+"))]
     (if (not= pin host-seed-pin)
       (with-meta [] {:note (str "no reading under the seed " (subs pin 0 (min 12 (count pin))) ", the readings' " (subs host-seed-pin 0 12))})
-      (cond-> (vec (for [c ["java.lang.NoSuchFieldError" "java.lang.BootstrapMethodError"] :let [s (host-error c)] :when (not= s c)]
+      (cond-> (vec (for [c ["java.lang.NoSuchFieldError" "java.lang.BootstrapMethodError" "java.lang.ClassCircularityError"]
+                         :let [s (host-error c)] :when (not= s c)]
                      [(str (last (str/split c #"\.")) " as " (last (str/split s #"\."))) c s]))
         (not @jk/permits?) (conj ["no sealed class (no permits)" "interface Rq,true," "interface Rq,false,"])
         ;; class-attrs' known row until jrt-init-cause-1223's rebuild (a51b's F2 (b))
@@ -746,11 +748,16 @@
   resolution loads, systemDictionary.cpp's resolve_or_fail). The control jvm-load-link: none but the format, as before
   jvm-silent-1224; the control jvm-super-absent: an absent superclass or superinterface not checked, as before
   jvm-silent-3-1224 (a80665d's J6: the whole program failed); the control jvm-format-order: the format first, as at
-  e4a24344ec (HotSpot's NoClassDefFoundError: Expr for the mutants of Add, queue 3613239bf8). Not checked: a superclass or
+  e4a24344ec (HotSpot's NoClassDefFoundError: Expr for the mutants of Add, queue 3613239bf8). Since jvm-load-checks-1224 a
+  superclass or superinterface c may not access and a circularity are checked (jvm-super-access, jvm-circularity). Not checked:
   superinterface c may not access, a sealed one's permits (refused elsewhere), a circularity. The class's linking's errors
   after its loading's: link-error."
   ([c] (load-error c #{}))
   ([c seen]
+   ;; c met again on its own chain of superclasses and superinterfaces: ClassCircularityError naming it (systemDictionary.cpp's
+   ;; resolve_super_or_fail, the placeholder's class name); the control jvm-circularity: nil, as before jvm-load-checks-1224
+   (if (and (seen c) (get *hier* c) (not (ctl? "jvm-circularity")))
+     ["java.lang.ClassCircularityError" (.replace ^String c "." "/")]
    (when-let [{:keys [super interfaces mflags format-error]} (when-not (seen c) (get *hier* c))]
      (let [seen (conj seen c)
            icce (fn [& s] ["java.lang.IncompatibleClassChangeError" (apply str s)])
@@ -772,6 +779,19 @@
                  (when sh (load-error super seen))
                  (when (:iface sh) (icce "class " c " has interface " super " as super class"))
                  (when (and sh (pos? (bit-and (long (:access sh)) 0x0010))) (icce "class " c " cannot inherit from final class " super))
+                 ;; check_super_class_access, then check_super_interface_access (the interfaces from the last): a superclass or
+                 ;; superinterface of the program neither public nor of c's package, IllegalAccessError (classFileParser.cpp
+                 ;; :4088, :4140); the control jvm-super-access: none, as before jvm-load-checks-1224
+                 (when-not (ctl? "jvm-super-access")
+                   (let [hidden? (fn [s] (when-let [h (get *hier* s)]
+                                           (and (zero? (bit-and (long (:access h)) 0x0001)) (not= (package-of s) (package-of c)))))]
+                     (or (when (hidden? super)
+                           ["java.lang.IllegalAccessError" (str "class " c " cannot access its "
+                                                                (when (pos? (bit-and (long (:access sh)) 0x0400)) "abstract ")
+                                                                "superclass " super (module-text c super))])
+                         (some (fn [i] (when (hidden? i)
+                                         ["java.lang.IllegalAccessError" (str "class " c " cannot access its superinterface " i (module-text c i))]))
+                               (reverse interfaces)))))
                  (some (fn [[k f]]
                          (when-not (or (pos? (bit-and (long f) 0x000A)) (str/starts-with? k "<init>"))
                            (loop [s super]
@@ -782,7 +802,7 @@
                                    (let [i (.indexOf ^String k "(")]
                                      (icce "class " c " overrides final method " s "." (subs k 0 i) (subs k i)))
                                    (recur ss)))))))
-                       (sort-by key mflags)))))))))
+                       (sort-by key mflags))))))))))
 
 (defn- link-error
   "The error linking program class c (dotted) throws (JVMS 5.4; HotSpot's InstanceKlass::link_class_impl), [ERROR-CLASS MESSAGE],
@@ -2059,11 +2079,20 @@
 
 (defn- object-method!
   "ObjectMethods.bootstrap's toString, hashCode or equals of a record (java/lang/runtime/ObjectMethods.java's rules): its
-  components by their getters (field handles)."
-  [nm bargs vs]
+  components by their getters (field handles). Its own refusals first (jvm-load-checks-1224): a name it has not, and a site's
+  type not the one its name wants (equals (R,Object)boolean, hashCode (R)int, toString (R)String), each the bootstrap's
+  IllegalArgumentException (the name; \"Bad method type: \" and the type) in a BootstrapMethodError at the site's first
+  execution and every later one; the control jvm-om-type: neither checked, the name refused by name as before."
+  [nm ^String desc bargs vs]
   (let [[[_ rc] [_ names] & getters] bargs
+        rcs rc
         rc (cname rc)
         names (if (= "" names) [] (str/split names #";"))
+        want ({"equals" (str "(L" rcs ";Ljava/lang/Object;)Z") "hashCode" (str "(L" rcs ";)I") "toString" (str "(L" rcs ";)Ljava/lang/String;")} nm)
+        own-fail (when-not (ctl? "jvm-om-type")
+                   (cond (nil? want) nm
+                         (not= desc want) (let [[ps r] (parse-desc desc)]
+                                            (str "Bad method type: (" (str/join "," (map simple-type ps)) ")" (simple-type r)))))
         ;; a getter a field's (kind 1) or a method's of the record: an instance one of type ()T (kinds 5, 7, 9) or a static
         ;; one of type (R)T (kind 6), its value the handle's (ObjectMethods uses the getters as handles of type (R)T); another
         ;; kind refused by name. The control jvm-record-getter: a method's getter read as the field of its name
@@ -2092,6 +2121,10 @@
                  ;; the value in its box, as obj.get gives a field's
                  :static (call [o] m md :static)
                  (call [o] m md how)))]
+    (if own-fail
+      (do (rt-call "jvm-indy-arg-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                        (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst own-fail)])
+          (null))
     (case nm
       ;; toString's names and getters not paired (jdk26u's ObjectMethods.java:546, "Name list and accessor list do not match"):
       ;; the bootstrap's IllegalArgumentException in a BootstrapMethodError at the site's first execution, never the components
@@ -2119,23 +2152,32 @@
                              (emit 'num.int [(emit 'num.int [acc (iconst 31)] :attrs {:op "mul" :ty "i32" :overflow "wrap"}) h]
                                    :attrs {:op "add" :ty "i32" :overflow "wrap"})))
                          (iconst 0) fields)
-      "equals" (let [[o x] vs]
-                 (and-all (into [#(emit 'num.cmp [(emit 'obj.eq [x (null)]) (emit 'core.const [] :attrs {:datum "false"})] :attrs {:op "eq" :ty "i1"})
-                                 #(emit 'obj.eq [(call [o] "java.lang.Object/getClass" "()Ljava/lang/Class;" :virtual)
-                                                 (call [x] "java.lang.Object/getClass" "()Ljava/lang/Class;" :virtual)])]
-                                (map (fn [[_ d :as f]]
-                                       (fn []
-                                         (let [a (read o f) b (read (emit 'obj.cast [x] :attrs {:class rc}) f)]
-                                           (case d
-                                             "F" (emit 'num.cmp [(call [a b] "java.lang.Float/compare" "(FF)I" :static) (iconst 0)] :attrs {:op "eq" :ty "i32"})
-                                             "D" (if (ctl? "jvm-record-double")
-                                                   (emit 'num.cmp [a b] :attrs {:op "eq" :ty "f64"})
-                                                   (emit 'num.cmp [(call [a b] "java.lang.Double/compare" "(DD)I" :static) (iconst 0)] :attrs {:op "eq" :ty "i32"}))
-                                             (if (hash-desc d)
-                                               (emit 'num.cmp [(from-box a d) (from-box b d)] :attrs {:op "eq" :ty (if (= d "J") "i64" "i32")})
-                                               (call [a b] "java.util.Objects/equals" "(Ljava/lang/Object;Ljava/lang/Object;)Z" :static))))))
-                                     fields))))
-      (refuse :indy "ObjectMethods' " nm))))
+      ;; makeEquals' guards: the same object true, calling no getter; another of the record class (isInstance: a subclass's
+      ;; instance too, null not) by each component, the last getter's first (the guards nest from the first outward); else
+      ;; false. The control jvm-om-equals: as before jvm-load-checks-1224, null false, the classes equal, the first getter's first
+      "equals" (let [[o x] vs
+                     old? (ctl? "jvm-om-equals")
+                     tests (map (fn [[_ d :as f]]
+                                  (fn []
+                                    (let [a (read o f) b (read (emit 'obj.cast [x] :attrs {:class rc}) f)]
+                                      (case d
+                                        "F" (emit 'num.cmp [(call [a b] "java.lang.Float/compare" "(FF)I" :static) (iconst 0)] :attrs {:op "eq" :ty "i32"})
+                                        "D" (if (ctl? "jvm-record-double")
+                                              (emit 'num.cmp [a b] :attrs {:op "eq" :ty "f64"})
+                                              (emit 'num.cmp [(call [a b] "java.lang.Double/compare" "(DD)I" :static) (iconst 0)] :attrs {:op "eq" :ty "i32"}))
+                                        (if (hash-desc d)
+                                          (emit 'num.cmp [(from-box a d) (from-box b d)] :attrs {:op "eq" :ty (if (= d "J") "i64" "i32")})
+                                          (call [a b] "java.util.Objects/equals" "(Ljava/lang/Object;Ljava/lang/Object;)Z" :static))))))
+                                fields)]
+                 (if old?
+                   (and-all (into [#(emit 'num.cmp [(emit 'obj.eq [x (null)]) (emit 'core.const [] :attrs {:datum "false"})] :attrs {:op "eq" :ty "i1"})
+                                   #(emit 'obj.eq [(call [o] "java.lang.Object/getClass" "()Ljava/lang/Class;" :virtual)
+                                                   (call [x] "java.lang.Object/getClass" "()Ljava/lang/Class;" :virtual)])]
+                                  tests))
+                   (if! (emit 'obj.eq [o x])
+                        #(term 'scf.yield [(iconst 1)])
+                        #(term 'scf.yield [(and-all (into [(fn [] (emit 'obj.is [x] :attrs {:class rc}))] (reverse tests)))]))))
+      (refuse :indy "ObjectMethods' " nm)))))
 
 (defn- int-label
   "typeSwitch's int label x against object o: a Number by its intValue, a Character by its char, another no match (jdk26u
@@ -2271,7 +2313,7 @@
                   :bridges (mapv (fn [[h d]] (when-not (= h :mtype) (refuse :indy "a bridge " (pr-str h))) d) bridges)}))
       "java/lang/runtime/ObjectMethods.bootstrap"
       (do (count! "jvm.call-site ObjectMethods" :lowered)
-          (object-method! (:name a) bargs vs))
+          (object-method! (:name a) (:desc a) bargs vs))
       "java/lang/runtime/SwitchBootstraps.typeSwitch"
       (do (count! "jvm.call-site typeSwitch" :lowered)
           (type-switch! bargs vs))
@@ -2886,6 +2928,7 @@
    "silent-formats" {:fixture "sil-formats.ae" :entry ["Zv" "run" [] []]}
    ;; jvm-silent-3-1224: a80665d's second review's rows (J3, J4, J4b, J5, J6): what each instruction loads, links, decodes
    "silent-loads" {:fixture "sil-loads.ae" :entry ["Zy" "run" [] []]}
+   "silent-load" {:fixture "sil-load.ae" :entry ["Zk" "run" [] []]}
    ;; K4's refusals (a refusal at run time ends the program: :refused, its kind) and noField (NoSuchFieldError, host-seed)
    "silent-refuse" {:fixture "sil-refuse.ae" :entry ["Yrf" "run" [] []] :refused "class"}
    "silent-nofield" {:fixture "sil-nofield.ae" :entry ["Ynf" "run" [] []]}
@@ -3113,11 +3156,18 @@
                                        (when (or old? (> (count insn) 3))
                                          [pc "Third and fourth operand bytes of invokedynamic must be zero" op
                                           "invokedynamic bytecode is not supported in this class file version"])
+                                       ;; a lookupswitch's keys not strictly ascending, a key twice too (verifier.cpp's
+                                       ;; verify_switch; check_code.c's "Unsorted lookup switch"); the control jvm-lookupswitch:
+                                       ;; left to the lowering, which refuses it by name (as before jvm-load-checks-1224)
+                                       lookupswitch
+                                       (when (and (not (ctl? "jvm-lookupswitch")) (not (apply < (map first c))) (seq c))
+                                         [pc "Bad lookupswitch instruction" op "Unsorted lookup switch"])
                                        nil))
                                    (rest ins))]
                     (cond
                       old? ["java.lang.VerifyError" (str "(class: " n ", method: " (utf name) " signature: " (utf desc) ") " old)]
-                      (some #(and (seq? %) (= (quote StackMapTable) (first %))) (rest as))
+                      (when-let [[_ _ & frames] (some #(when (and (seq? %) (= (quote StackMapTable) (first %))) %) (rest as))]
+                        (not (every? #(= :same (first %)) frames)))
                       [:refuse (str "core.jvm-eval refused class: " n "'s VerifyError (" why ") with a StackMapTable's details")]
                       :else
                       ["java.lang.VerifyError"
@@ -3126,7 +3176,13 @@
                             (hex-dump (#'full/encode-code (vec (rest ins))) "    ")
                             (when-let [hs (seq (rest hs))]
                               (apply str "  Exception Handler Table:\n"
-                                     (map (fn [[s e h]] (str "    bci [" s ", " e "] => handler: " h "\n")) hs))))])))))
+                                     (map (fn [[s e h]] (str "    bci [" s ", " e "] => handler: " h "\n")) hs)))
+                            ;; its frames as ErrorContext::stackmap_details prints them, each same_frame at its offset (the
+                            ;; first's its delta, a later one's the last's plus its delta plus one); another kind refused above
+                            (when-let [[_ _ & frames] (some #(when (and (seq? %) (= (quote StackMapTable) (first %))) %) (rest as))]
+                              (apply str "  Stackmap Table:\n"
+                                     (map (fn [o] (str "    same_frame(@" o ")\n"))
+                                          (rest (reductions (fn [at [_ d]] (if (neg? (long at)) (long d) (+ (long at) (long d) 1))) -1 frames))))))])))))
             (sect 'methods)))))
 
 (defn- link-stub
@@ -3637,7 +3693,12 @@
    ;; a80665d's fourth look (K4 on 71561f07f7): a refusal at run time taken by the program's handlers, as before
    "jvm-refusal-caught" ["silent-refuse" "refU=caught-uoe"]
    "jvm-init-holder" ["silent-loads" "inhStatic=java.lang.NoClassDefFoundError: Nope"]
-   "jvm-reflect-link" ["silent-loads" "declMethods=2"]})
+   "jvm-reflect-link" ["silent-loads" "declMethods=2"]
+   "jvm-om-type" ["silent-load" "core-refused: method: ObjectMethods' compareTo"]
+   "jvm-om-equals" ["silent-load" "omEqualsSub=false"]
+   "jvm-lookupswitch" ["silent-load" "whose cases [5 1] are not ascending"]
+   "jvm-super-access" ["silent-load" "superAccess=sa"]
+   "jvm-circularity" ["silent-load" "interface conversion: interface {} is nil, not *jrt.Class"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected

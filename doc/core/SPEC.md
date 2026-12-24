@@ -35335,6 +35335,11 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-concat-count` | makeConcatWithConstants' constants not counted at link (§52.7, D2) | bootstrap-meanings | `x5,x5,` |
 | `jvm-condy-shape` | ConstantBootstraps' bootstrap matched by owner and name alone, its descriptor and arity unchecked (§52.7, ad027) | bootstrap-shapes-ldc | `p1=long,` |
 | `jvm-condy-protected` | getStaticFinal's protected access from a subclass in another package dropped (§52.7, ad027's s1) | bootstrap-access | `s1=java.lang.IllegalAccessError:member is protected` |
+| `jvm-om-type` | ObjectMethods' site type unchecked and an unknown name refused by name, as before jvm-load-checks-1224 (§49.12) | silent-load | `core-refused: method: ObjectMethods' compareTo` |
+| `jvm-om-equals` | ObjectMethods' equals by getClass equality, the first getter first, no same-object test (§49.12) | silent-load | `omEqualsSub=false` |
+| `jvm-lookupswitch` | a lookupswitch's unsorted keys left to the lowering, which refuses them by name (§49.12) | silent-load | `whose cases [5 1] are not ascending` |
+| `jvm-super-access` | a superclass or superinterface c may not access loaded (§49.12) | silent-load | `superAccess=sa` |
+| `jvm-circularity` | a circular hierarchy not checked at load, the run failing whole (§49.12) | silent-load | `interface conversion: interface {} is nil, not *jrt.Class` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -35703,7 +35708,7 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   the shorter list): jdk26u's ObjectMethods.java:546 throws IllegalArgumentException ("Name list and accessor list do not
   match"), so a BootstrapMethodError at the site's first execution and the kept error at every later one
   (`jvm-indy-arg-fail`). The core printed `Zo[a=0]`. On stage 0 the error is its LinkageError (host-seed, the reading the other
-  BootstrapMethodErrors have). Row objectMethodsNames; control `jvm-record-names`. Not cured, by reading: the `Bad method type`
+  BootstrapMethodErrors have). Row objectMethodsNames; control `jvm-record-names`. Cured since (§49.12): the `Bad method type`
   checks of each name's descriptor, and equals, which tests getClass equality where ObjectMethods tests `isInstance`, after a
   same-object shortcut that calls no getter.
 - **an instruction of a class absent at the lowering** (checkcast, instanceof, new, anewarray, a field's or a method's owner:
@@ -35996,7 +36001,42 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   pm on a ga/P, java 26's VerifyError "(class: gb/Sub, method: go signature: ()Ljava/lang/String;) Bad access to protected
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
   of the method's stack (arbace.repr.jvm.infer's, with the program's hierarchy for its join) at each such instruction; not
-  small, left for its own slice. Also a lookupswitch's unsorted keys (the verifier's "Bad lookupswitch instruction").
+  small, left for its own slice. (A lookupswitch's unsorted keys, named here before, are cured: §49.12.)
+
+### 49.12 The checks at a class's load and at ObjectMethods' bootstrap (jvm-load-checks-1224)
+
+The program `silent-load` (test/core/kernel/jvm_eval/sil-load.ae, class Zk) holds 26 rows. Its expected lines are HotSpot's: main
+ran the packs hotspot-load and hotspot-load-b on 12-24, under -Xverify:all, under -Xint and compiled, and all three gave the same
+lines. On stage 0 the row is host-seed, because stage 0 reads BootstrapMethodError and ClassCircularityError as LinkageError
+(`host-readings`).
+
+- **A lookupswitch's keys** that are not strictly ascending, or that repeat a key, now give the verifier's VerifyError at the
+  class's linking (`invoke-operand-error`'s lookupswitch case). Before version 50 the words are the old verifier's ("Unsorted
+  lookup switch", with no details). From version 50 they are "Bad lookupswitch instruction" with the Exception Details. A
+  StackMapTable whose frames are all same_frame is printed too, as `ErrorContext::stackmap_details` prints it. A table holding
+  any other kind of frame is still refused by name. Rows lsw*. Control `jvm-lookupswitch`: the lowering refuses the switch by
+  name, as before.
+- **ObjectMethods.bootstrap's own checks** (`object-method!`): a name other than equals, hashCode and toString, or a site whose
+  type is not the one its name wants, gives the bootstrap's IllegalArgumentException (the name, or "Bad method type: " and the
+  type) inside a BootstrapMethodError at the site, through `jvm-indy-arg-fail`. The type wanted is (R,Object)boolean,
+  (R)int or (R)String. Rows om*BadType, omUnknownName. Control `jvm-om-type`.
+- **ObjectMethods' equals** follows makeEquals' guards: the same object is true and calls no getter; another instance of the
+  record class (`isInstance`, which a subclass's instance passes and null does not) is compared component by component, the
+  last getter first, because the guards nest from the first outward; anything else is false. hashCode and toString call the
+  first getter first, as before. Rows omEqualsSub, omEqualsSame, omEqualsNull, omHashBoom and the om*Order rows. Control
+  `jvm-om-equals`: getClass equality, the first getter first, as before.
+- **At the load** (`load-error`, after the final-superclass check, in classFileParser.cpp's order of check_super_class_access
+  and check_super_interface_access): a superclass of the program that is neither public nor of the class's package gives
+  IllegalAccessError "class C cannot access its [abstract ]superclass S", plus the module text. A superinterface like it gives
+  "... cannot access its superinterface I", the interfaces checked from the last. Rows superAccess*, ifaceAccess. Control
+  `jvm-super-access`.
+- **A circular hierarchy**: a class met again on its own chain of superclasses and superinterfaces gives ClassCircularityError
+  naming the class met again (rows superCircular*, ifaceCircular, superSelf). Bytecode/error's kind 11 is the class. Before
+  this, the lowering's hierarchy walk failed the whole run with a Go nil conversion. Control `jvm-circularity`.
+- superIsIface and implementsClass are HotSpot's lines, which the core already gave.
+- b2j's route, a judge, walked a circular superclass chain without end (`world-check`). It now refuses the class by name
+  ("its superclass chain is circular at C"); its line for silent-load is its own failure, like the JVM crop runner's
+  NoClassDefFoundError: Crb.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
