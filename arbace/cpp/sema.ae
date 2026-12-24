@@ -11599,7 +11599,14 @@
                       (and (= 1 (:r x) (:r y)) (not= (:cls x) (:cls y)) (abi/derived-from? (:cls y) (:cls x)))
                       (and (= (:r x) (:r y)) (= (:cls x) (:cls y))
                            (or (and (not (:tmpl x)) (:tmpl y))
-                               (and (= (:tmpl x) (:tmpl y)) (not (oc? obj-c)) (not (:cq x)) (:cq y))))))
+                               (and (= (:tmpl x) (:tmpl y))
+                                    ;; (cpp-headers-6-1224, the code generator, a58e's reading: the implicit object parameter's whole binding,
+                                    ;; conv-obj-rank's, its volatile and its value category too: `r(ff)` of r(const int &) for an F of
+                                    ;; `operator int &() const volatile` beside `operator const int &() const` the second's, [over.ics.rank]/3.2.6;
+                                    ;; before, an ambiguous conversion)
+                                    (if (checking?)
+                                      (and (not (oc? obj-c)) (not (:cq x)) (:cq y))
+                                      (< (long (conv-obj-rank (fnd (:fid x)) obj-c obj-cat)) (long (conv-obj-rank (fnd (:fid y)) obj-c obj-cat)))))))))
         best (filter (fn [x] (every? #(or (= % x) (better? x %)) cands)) cands)]
     (cond (empty? cands) nil
           (= 1 (count best)) (:fid (first best))
@@ -15268,7 +15275,15 @@
   narrowed to it); another operand unchanged."
   [ctx e]
   (if (abi/class? (abi/unq (:ty e)))
-    (let [fs (filter #(not (:explicit (fnd %))) (conv-fns (class-id (:ty e))))]
+    (let [fs (filter #(not (:explicit (fnd %))) (conv-fns (class-id (:ty e))))
+          ;; (cpp-headers-6-1224, the code generator, a58e's reading: several, those whose implicit object parameter binds the
+          ;; object, its const, volatile and value category ([over.match.funcs]/4-5, [over.built]'s candidates through them): `*vj`
+          ;; of a volatile J with `operator int *() const volatile` beside `operator const int *() const` the first's; before, "a class
+          ;; operand with 2 conversion functions")
+          fs (if (or (checking?) (< (count fs) 2)) fs
+                 (let [q (obj-q (abi/non-ref (:ty e))) cat (gen-cat e)
+                       bind (filter #(let [f (fnd %)] (and (or (not (oc? q)) (:cq f) (:cq (:ty f))) (or (not (ov? q)) (:vq f)) (cx-refq-viable? f cat))) fs)]
+                   (if (seq bind) bind fs)))]
       (case (count fs)
         1 (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false)
         0 e ; contextually converted later (&&, ||) or refused there
@@ -18086,7 +18101,9 @@
      :cookie (boolean (and nexpr (not placement) (let [bt (loop [x (abi/unq et)] (if (abi/arr? x) (recur (abi/unq (:of x))) x)) c (class-id bt)]
                                    (or (and c (not (trivial-dtor? c)))
                                        (:size (delete-dealloc et true (boolean (:isGlobal n))))))))
-     :ty t :et et :n (when nexpr (convert-scalar (rv (analyze ctx nexpr)) abi/ulong* false))
+     ;; (cpp-headers-6-1224, a58e's reading: a class bound by its conversion function, [expr.new]/8's implicit conversion to size_t,
+     ;; class->scalar's choice: `new int[va]` of a volatile A; before, "conversion from" the class to unsigned long)
+     :ty t :et et :n (when nexpr (convert-scalar (rv (class->scalar ctx (analyze ctx nexpr))) abi/ulong* false))
      :init (if nexpr
              (cond (nil? initn) (init-for et nil ctx :default)
                    ;; (cpp-diff-5-1224, the code generator: an array of characters from a string literal, `new char[8]("abc")` or in
@@ -19492,13 +19509,17 @@
   never better than a member's implicit object parameter, so it is the best or the two are ambiguous, clang++'s answer for l1's
   m(3), while g++ 15.2 takes the member, as ours does.)"
   [ctx callee args]
-  (let [cid (class-id (:ty callee)) c (some-> cid abi/cls) q (obj-q (abi/unq (:ty callee)))]
+  ;; (the object's own qualifiers read, not dropped first: a const object's surrogates are its const conversion functions'
+  ;; alone, `const C cc; cc(1)` of `operator F1()` beside `operator F2() const` F2's, a58e's reading of cpp-headers-6)
+  (let [cid (class-id (:ty callee)) c (some-> cid abi/cls) q (obj-q (abi/non-ref (:ty callee)))]
     (when (and c (:complete c) (not-any? #(#{:pack-exp :init-list} (:op %)) args))
       (let [fty (fn [g] (let [r (:ret (:ty g)) u (abi/unq (abi/non-ref r))]
                           (cond (and (abi/ref? r) (abi/fn? u)) u
                                 (and (abi/ptr? u) (abi/fn? (abi/unq (:to u)))) (abi/unq (:to u)))))
             sur (for [f (distinct (conv-fns cid)) :let [g (fnd f) F (fty g)]
-                      :when (and F (not (:explicit g)) (or (not (oc? q)) (:cq g) (:cq (:ty g))) (or (not (ov? q)) (:vq g)))]
+                      ;; (a ref-qualifier's too, cx-refq-viable?: `operator F1() &` and `operator F1() &&` told apart by the object's value
+                      ;; category, p-a4's Lv; before, an ambiguous call, a58e's reading)
+                      :when (and F (not (:explicit g)) (or (not (oc? q)) (:cq g) (:cq (:ty g))) (or (not (ov? q)) (:vq g)) (cx-refq-viable? g (gen-cat callee)))]
                   [f F])
             viable (for [[f F] sur :let [ps (:ps F)]
                          :when (and (>= (count args) (count ps)) (or (<= (count args) (count ps)) (:va F)))

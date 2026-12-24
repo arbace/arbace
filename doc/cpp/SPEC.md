@@ -1337,6 +1337,26 @@ as before; (g) the parenthesized and braced init-capture packs (`...u(e)`, `...u
 nested lambda that names an init-capture pack, "an init-capture pack named in a nested lambda" (a plain init-capture named there
 crashes the code generator, a path this branch leaves as it was). Built as recommended, not ruled by the user.
 
+**a58e's reading of cpp-headers-6-1224.** Two silent faults in what had been refused before, cured with a row each
+(`hdr6-array-temp-dtor`, `hdr6-surrogate-const`), and the loud refusals the reading named, cured in the code generator, the checker
+unchanged, each row a58e's program or its lines, its output g++ 15.2's and clang++ 23's, alike (main's runs, 2026-12-24): (h) an
+array temporary from a braced list has its elements destroyed, last to first, where its lifetime ends ([class.temporary]/4 and /6):
+bound to a parameter `T (&&)[N]` or `const T (&)[N]` at the end of the full-expression, lifetime-extended by a reference variable at
+its scope's end (by a static one at exit), in a conditional's arm under its flag, and on the exception path once complete (a later
+element's constructor that throws destroys those before it, as before); before, never destroyed, so `std::to_array({std::string(...),
+...})` leaked; (i) a surrogate call function's implicit object parameter takes the object's own const and volatile (they had been
+dropped before they were read: `const C cc; cc(1)` called a non-const conversion's function) and its value category, a ref-qualified
+`operator F() &` an lvalue's and `operator F() &&` a prvalue's (before, ambiguous); (j) a braced list deduces `T (&&)[N]` when T was
+given explicitly, its elements converted to it, `f<long>({1, 2})` ([temp.arg.explicit]/7), and a nested list both bounds of
+`T (&&)[N][M]` (before, "no viable function"); (k) a class operand of a built-in operator with several conversion functions takes
+those whose implicit object parameter binds the object, `*vj` of a volatile J (before, "a class operand with 2 conversion
+functions"); (l) a reference bound to a conversion function's result ranks the implicit object parameters' whole binding, volatile
+too, [over.ics.rank]/3.2.6 (before, an ambiguous conversion); (m) an array new's bound of class type converts by its conversion
+function to size_t, [expr.new]/8 (before, "conversion from" the class). Limits, by name: an array's braced functional cast,
+`A{Cc(), Cc()}` of `using A = Cc[2]`, is refused, "a braced functional cast of a scalar type with 2 elements", as before; the
+exception path of (h) is read in the IR, the silent rows' runtime stubbing exceptions (its program, main's run of
+hdr6-array-temp-throw, gives 3002, 3001 and 3002 by both compilers). Built as recommended, not ruled by the user.
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of
