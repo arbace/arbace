@@ -715,11 +715,6 @@ trait Tr<'a> {} trait U {} trait Y { type B: Tr; } fn main() { } //~ E0106
 // rf: lines
 #![allow(warnings)]
 trait Tr<'a> {} trait U {} fn f(y: impl Tr) {} fn main() { } //~ E0658
-//# lt-ok-bounds-written
-// rf: bodies
-// rf: lines
-#![allow(warnings)]
-trait Tr<'a> {} trait U {} fn f<'b, T: Tr<'b> + for<'a> Tr<'a>>(t: T) where Box<dyn Tr<'b>>: U, T: Tr<'static> {} fn g(x: impl Fn(&u8), y: impl Tr<'static>) {} trait Z: for<'a> Tr<'a> {} trait Y { type B: Tr<'static>; } fn main() { }
 //# fault-rf-bound-lifetimes-param
 // rf: bodies
 // rf: lines
@@ -749,3 +744,350 @@ trait Tr<'a> {} fn f() -> impl Tr { struct Q; impl Tr<'_> for Q {} Q } fn main()
 // rf: lines
 #![allow(warnings)]
 trait Tr<'a> {} struct Q; impl<'a> Tr<'a> for Q {} fn f(x: &u8) -> impl Tr { Q } fn main() { }
+//# lt-x-e0106-struct-bound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} struct S<T: Tr>(T); fn main() { } //~ E0106
+//# lt-x-e0106-impl-bound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} impl<T: Tr> U for T {} fn main() { } //~ E0106
+//# lt-x-e0106-trait-param-bound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} trait Z<T: Tr> {} fn main() { } //~ E0106
+//# lt-x-e0106-trait-where-self
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} trait Z where Self: Tr {} fn main() { } //~ E0106
+//# lt-x-e0658-impl-arg-bodiless
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} trait Z { fn f(y: impl Tr); } fn main() { } //~ E0658
+//# lt-ok-bounds-written-b
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn f<'b, T: Tr<'b>>(t: T) where Box<dyn Tr<'b>>: U {} fn g(x: impl Fn(&u8), y: impl Tr<'static>) {} trait Z: for<'a> Tr<'a> {} trait Y { type B: Tr<'static>; } fn main() { }
+//# lt-ok-bounds-written-for
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn f<T: for<'a> Tr<'a>>(t: T) {} fn main() { }
+//# lt-x-e0106-fn-sugar-object
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn g(h: &dyn Fn(&dyn Tr) -> &u8) {} fn main() { } //~ E0106
+//# lt-x-e0106-fnptr-object
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn g(h: fn(&dyn Tr) -> &u8) {} fn main() { } //~ E0106
+//# lt-x-e0106-fn-sugar-two
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn g(h: &dyn Fn(&u8, &u8) -> &u8) {} fn main() { } //~ E0106
+//# lt-x-e0106-fnptr-two
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn g(h: fn(&u8, &u8) -> &u8) {} fn main() { } //~ E0106
+//# lt-ok-fn-sugar-object-one
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn g(h: &dyn Fn(Box<dyn Tr>) -> &u8, k: fn(Box<dyn Tr>) -> &u8) {} fn main() { }
+//# lt-ok-bounds-written-items
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} struct S<T: Tr<'static>>(T); impl<'b, T: Tr<'b>> U for T {} trait Z<T: for<'a> Tr<'a>> {} trait Y where Self: Tr<'static> {} fn main() { }
+//# lt-ok-binder-elision
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} struct S<'a>(&'a u8); type T = fn(&mut Vec<u8>) -> &u8; fn g(a: &dyn Fn(&u8) -> &u8, b: fn(&u8, u32) -> &u8, c: Box<dyn for<'a> Fn(&'a u8, &u8) -> &'a u8>, d: fn() -> u8, e: fn(&u8, &u8), f: fn(S) -> u8, h: fn(&str) -> &str, k: fn(S) -> &u8) {} fn h<F: Fn(&u8) -> &u8>(f: F) {} fn main() { }
+//# fault-rf-binder-elision
+// rf: bodies
+// rf: lines
+// rf: fault rf-binder-elision
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} fn g(h: fn(&u8, &u8) -> &u8) {} fn main() { }
+//# fault-rf-bound-lifetimes-struct
+// rf: bodies
+// rf: lines
+// rf: fault rf-bound-lifetimes
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} struct S<T: Tr>(T); fn main() { }
+//# a29f-q-alias
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+type A<T: Tr> = T; //~ E0106
+//# a29f-q-assocarg
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a<T: Iterator<Item = Foo>>(t: T) {} //~ E0106
+//# a29f-q-assocobj
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a<T: Iterator<Item = Box<dyn Tr>>>(t: T) {} //~ E0106
+//# a29f-q-assoctype
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+impl Hh for u8 { type A = Box<dyn Tr>; } trait Hh { type A: ?Sized; } //~ E0106
+//# a29f-q-both
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a<T: Tr>(t: T, x: impl Tr) {} //~ E0106 E0658
+//# a29f-q-closurebody
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a() { fn b<T: Tr>(t: T) {} let c = |x: Box<dyn Tr>| x; } //~ E0106
+//# a29f-q-constparam
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a(x: &impl Tr, y: &u8) {} //~ E0658
+//# a29f-q-enum
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+enum E<T: Tq<u8>> { A(T) } //~ E0106
+//# a29f-q-gat
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+trait X { type A<T: Tr>; } //~ E0106
+//# a29f-q-gatwhere
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+trait X { type A<T> where T: Tr; } //~ E0106
+//# a29f-q-impl
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+impl<T: Tr> No for T {} //~ E0106
+//# a29f-q-implanon
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a(x: impl Tr<'_>) {} //~ E0658
+//# a29f-q-implbox
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a(x: Box<dyn No>, y: Vec<impl Tr>) {} //~ E0658
+//# a29f-q-impldyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+impl<T: Wa<dyn Tr>> No for T {} //~ E0106
+//# a29f-q-implitem
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a(x: impl Iterator<Item = Foo>) {} //~ E0658
+//# a29f-q-implmethod
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+struct Z; impl Z { fn m<T: Tr>(&self, t: T, x: Foo) {} } //~ E0106
+//# a29f-q-implref
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a(x: impl Iterator<Item = &u8>) {} //~ E0658
+//# a29f-q-implwhere
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+impl<T> No for T where T: Tr {} //~ E0106
+//# a29f-q-implwheredyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+impl<T> No for T where Box<dyn Tr>: Wa<T> {} //~ E0106
+//# a29f-q-opaquebound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a(x: &u8) -> impl Iterator<Item = Foo> { None.into_iter() }
+//# a29f-q-retsugar
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a() -> impl Fn(u8) -> Foo { panic!() } //~ E0106
+//# a29f-q-right
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a<T: Fn(Box<dyn Tr>)>(t: T) {} fn b<T: Fn(&dyn Tr, Foo) -> u8>(t: T) {} fn c<T>(t: T) where T: Wa<fn(Box<dyn Tr>)>, for<'x> T: Tr<'x> {} fn d(x: impl Fn(Box<dyn Tr>)) {} fn e(x: impl Fn(&u8, u8) -> &u8) {}
+trait S1<'a>: Tr<'a> { type A: Tr<'static>; type B<'x>: Tr<'x>; type C: Fn(Foo); } trait S2: for<'x> Tr<'x> {} fn f(x: impl for<'x> Tr<'x>, y: impl Tr<'static>, z: &dyn Tr, w: &impl No) {}
+fn g<T: Wa<dyn No>>(t: T) {} fn h<T: Wa<dyn for<'x> Tr<'x>>>(t: T) {} struct G<'a, T: Tr<'a>>(&'a T); impl<'a, T: Tr<'a>> G<'a, T> { fn m(&self) {} } fn i(x: Vec<Box<dyn Fn(Foo) -> &u8>>) {}
+async fn j(x: impl Tr<'_>) {} fn k(x: &u8) -> impl Fn(Box<dyn Tr>) { |x: Box<dyn Tr>| () }
+trait Q { fn m(&self, x: &dyn Tr, y: Box<dyn Tr>) where Self: Sized; } fn l(x: Box<dyn Tr>) -> impl Tr { 1u8 } impl<'a> Tr<'a> for u8 {}
+fn n(x: &mut dyn FnMut(Foo), y: impl Into<Option<fn(Foo)>>) {}
+//# a29f-q-static
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+const F: fn(Box<dyn Tr>) -> &u8 = |x| &1;
+//# a29f-q-struct
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+struct A<T: Tr>(T); //~ E0106
+//# a29f-q-sugarfoo
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a<T: Fn(u8) -> Foo>(t: T) {} //~ E0106
+//# a29f-q-sugarobj
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a<T: Fn(u8) -> Box<dyn Tr>>(t: T) {} //~ E0106
+//# a29f-q-swhere
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+struct A<T>(T) where T: Tr; //~ E0106
+//# a29f-q-traitparam
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+trait X<T: Tr> {} //~ E0106
+//# a29f-q-traitwhere
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+trait X<T> where T: Tr {} //~ E0106
+//# a29f-q-trdecl
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+trait X { fn e(x: impl Tr); } //~ E0658
+//# a29f-q-trself
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+trait X { fn m(&self) where Self: Tr; } //~ E0106
+//# a29f-q-two
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a<T: Tr, U: Tq<u8>>(t: T, u: U) {} //~ E0106 E0106
+//# a29f-q-wherefn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8);
+fn main() {}
+fn a<T>(t: T) where for<'x> &'x T: Tr {} //~ E0106
+//# a29f-lt5
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { }
+struct Foo<'a>(&'a u8); impl<'a> Tr<'a> for u8 {} impl<'a> Tq<'a, u8> for u8 {}
+fn a(x: &dyn Tr) {}
+fn b(x: Box<dyn Tr>) {}
+fn c(x: &u8) -> Box<dyn Tr> { Box::new(1u8) }
+fn d(x: &u8) -> Box<dyn Tq<u8>> { Box::new(1u8) }
+fn f(x: &u8) -> impl Tr { 1u8 }
+fn g(f: fn(&dyn Tr) -> u8, h: &dyn Fn(&dyn Tr) -> u8) {}
+const C: Option<&dyn Tr> = None; static S: Option<&(dyn Tq<u8> + Sync)> = None;
+struct St { f: fn(&dyn Tr), g: Box<dyn Fn(Box<dyn Tr>)>, h: Box<dyn for<'x> Tr<'x>>, i: Box<dyn Tr<'static>>, j: Box<dyn No> }
+struct Sl<'a> { f: Box<dyn Tr<'a>>, g: &'a dyn No, h: Box<dyn Tq<'a, u8> + 'a> }
+type A = Box<dyn for<'x> Tq<'x, u8>>; type B = fn(Box<dyn Tr>) -> u8;
+impl St { fn m(&self) -> &dyn Tr { &1u8 } fn n(&self, o: &dyn Tr) -> Box<dyn Tr + '_> { Box::new(1u8) } }
+trait Hs { type A; fn q(x: Box<dyn Tr>); fn r(&self) -> Box<dyn Tr>; }
+impl Hs for u8 { type A = fn(Box<dyn Tr>); fn q(x: Box<dyn Tr>) {} fn r(&self) -> Box<dyn Tr> { Box::new(1u8) } }
+fn h<T: for<'x> Tr<'x>>(t: T) where Box<T>: No { let z: Option<Box<dyn Tr>> = None; let w: &dyn Tr = &1u8; let c = |x: &dyn Tr| (); }
+async fn i(x: Box<dyn Tr<'_>>, y: impl Tr<'_>, z: Box<dyn No>, w: &dyn Fn(Box<dyn Tr>)) {}
+macro_rules! mk { ($n:ident, $t:ident) => { fn $n(x: &dyn $t, y: &u8) -> u8 { *y } } } mk!(mm, Tr);
+fn main() {}
+//# a29f-lt6
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} }
+fn g(h: &dyn Fn(&dyn Tr) -> &u8) {} //~ E0106
+fn k(h: fn(Box<dyn Tr>) -> &u8) {}
+fn main() {}
