@@ -906,6 +906,7 @@
         {:x :fail :what (str "a " (:kind n))}))))
 
 (declare sure-failure?)
+(def ^:dynamic *sassert-judging* "cpp-static-assert-1224, the code generator: true while a static_assert's condition is evaluated, whose requirements' failures sure-failure? judges as the checker's." false)
 
 ;; cpp-def2: true while a constrained placeholder's type-constraint forms its arguments (template.ae's :type-constraint hook): an
 ;; operand of a decltype among them that surely fails is the constraint's substitution failure, not a dependent type.
@@ -3022,7 +3023,7 @@
   (when (= :fn (:kind f))
     (some (fn [e] (when (same-sig? (fnd (:id e)) f) (:id e))) (.get ^java.util.HashMap (:names scope) (block-fn-key (:name f))))))
 
-(declare analyze rv ce-try cx-cce-type! cx-odr-called!)
+(declare ^:dynamic *ce-manifest* ce-eval analyze rv ce-try cx-cce-type! cx-odr-called!)
 
 (declare sure-failure? cx-nx-needed!)
 
@@ -3112,6 +3113,13 @@
                                  (when (and *nx-strict* (not (checking?)))
                                    (fail :noexcept "noexcept operand with an implicit call not resolved (" e "): " (ex-message ex)))
                                  nil))
+                        ;; (cpp-static-assert-1224, the code generator: surely no constant, `noexcept(n)` of an int n, which had been noexcept(false))
+                        _ (when (and (nil? v) (not (checking?)) (not *instantiating*) (map? x) (not (header-node? x))
+                                     (not (loop [s scope k 0] (when (and s (< k 64)) (or (= :tparams (:kind s)) (recur (:parent s) (inc k)))))))
+                            (try (binding [*ce-manifest* true] (ce-eval (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} x)))))
+                                 (catch arbace.lang.ExceptionInfo ex
+                                   (when (:cg/sure (ex-data ex))
+                                     (fail :constexpr "a noexcept-specifier's operand is no constant expression (" (str/replace (str (ex-message ex)) #"^not a constant: " "") ")")))))
                         ;; (cpp-def3: the operand a const or constexpr static data member's or variable's value with no initializer,
                         ;; not usable in constant expressions, [expr.const]/4: noexcept36.C's `noexcept (T::qq)`)
                         _ (when (and a (nil? v) (= :load (:op a)) (= :var (:op (:e a))))
@@ -3224,7 +3232,7 @@
   (let [m (str (ex-message e))]
     (boolean (and (or ;; (fault-classes-1223: asked-type!'s, and operands of void or of no object type)
                       (re-find #"^codegen: (not well-formed: |void value not ignored as it ought to be|no size for :void|cannot delete a function|invalid cast from type .*: casts away qualifiers|conversion from \{.*\} to \{:k :fn,)" m)
-                      (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor)" m))
+                      (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor|invalid use of incomplete type)" m))
                       (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|(assignment|increment|decrement) of read-only (location|variable|member|parameter)|invalid array assignment|wrong type argument to (in|de)crement \(a pointer to member\)|ISO C\+\+ forbids comparison between pointer and integer|cannot convert between distinct pointer types implicitly|pointer to a function used in arithmetic|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|invalid operands of types '[^']*' and '[^']*' to binary 'operator|cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|too few arguments to function '__builtin_speculation_safe_value'|operand type '[^']*' is incompatible with argument 1 of '__builtin_speculation_safe_value')" m))
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
@@ -3245,7 +3253,7 @@
   `t + u + v` of nullptr); never over a type
   the slice left dependent or undeduced."
   [e]
-  (and (checking?) (own-error? e)))
+  (and (or (checking?) *sassert-judging*) (own-error? e)))
 
 (declare const-int analyze)
 
@@ -4906,6 +4914,10 @@
                                       (or (init-kid n) (not (checking?))))
                                  (assoc v :pending-def true :linkonce true :internal-l false)
                                  :else v))
+        ;; (cpp-static-assert-1224: one of the main file's own, not a template's, whose constexpr initializer is judged though nothing uses it)
+        (when (and (not (checking?)) (:constexpr n) (init-kid n) (:pending-def (var* id)) (not (header-node? n)) (not *instantiating*)
+                   (not (and (:cls home) (or (:tmpl (abi/cls (:cls home))) (:targs (abi/cls (:cls home)))))))
+          (upd-var! id assoc :cg-judged true))
         (when (and (:name n) (= (:name n) (System/getenv "CPP_LOOKUP_TRACE"))) (binding [*out* *err*] (println "declare" (:name n) (:path home) (System/identityHashCode (:names home)) (:pos v))))
         ;; (cpp-rt-own: a redeclaration of a namespace-scope variable declared `extern` before keeps its linkage and language
         ;; linkage, [basic.link]/? and [dcl.link]/6: libcpp's init.cc `constexpr _cpp_trigraph_map_s _cpp_trigraph_map_d;` of
@@ -5436,7 +5448,7 @@
       (abi/update-cls! id assoc :mname (str (abi/source-name nm) (apply str (map #(str "B" (count %) %) tags))) :abi-tags tags))
     (when (:completeDefinition n)
       (when nm (.put ^java.util.HashMap (:names cs) nm [{:e :type :ty t :pos -1}])) ; the injected-class-name
-      (when (and (checking?) (:_b n)) (abi/update-cls! id assoc :cx-def-b (long (:_b n))))
+      (when (and (:_b n) (or (checking?) (not (header-node? n)))) (abi/update-cls! id assoc :cx-def-b (long (:_b n))))
       (abi/update-cls! id assoc :complete true :defining true
                        :bases (vec (for [[bi bs] (map-indexed vector (:bases n))
                                          ;; (cpp-s4: a pack expansion among the bases, [temp.variadic]/5's base-specifier-list:
@@ -6652,7 +6664,8 @@
                         (enter! scope nm (cond-> (assoc e :pos (long (or (:_b n) 0)))
                                            (and (checking?) (:cls scope)) (assoc :ucls (:cls scope) :uaccess (or *member-access* :public))))))
     ;; (CX12, the checker: a namespace-scope static_assert of the main file checked in the analysis' order)
-    "StaticAssertDecl" (when (and (checking?) (not (header-node? n)))
+    ;; (cpp-static-assert-1224: and the code generator's, a header's too, gen-static-assert!)
+    "StaticAssertDecl" (when (or (not (checking?)) (not (header-node? n)))
                          (cond
                            (= :ns (:kind scope)) (swap! *order* conj [:sassert {:node n :scope scope}])
                            ;; (cpp-indep: a member-declaration's static_assert, [class.mem.general]/1 with [dcl.pre]/10, of a class
@@ -6661,7 +6674,7 @@
                            ;; specialization's: cpp0x/static_assert1.C's `class X`, static_assert2.C's accept_evens<1>)
                            (and (= :class (:kind scope)) (:cls scope)
                                 (let [c (abi/cls (:cls scope))]
-                                  (and c (not (:header c))
+                                  (and c (or (not (:header c)) (not (checking?)))
                                        ;; (a specialization's scope binds its parameters; any other class under a template's
                                        ;; parameters is a pattern's)
                                        (or (:tmpl c)
@@ -7527,7 +7540,35 @@
         (upd-var! id assoc :cint c)
         (if *ce-wide* c (narrow-out c))))))
 
-(declare analyze rv)
+(declare analyze rv surely-not-constant)
+
+(defn- ce-undefined-op!
+  "The arithmetic operation `e` on the integers `a` and `b` whose result is undefined, [expr.pre]/4, [expr.mul]/4, [expr.shift]/1: surely no
+  constant expression. The one rule of ce-eval and const-int (cpp-static-assert-1224: `enum { e = 2147483647 + 1 }` had wrapped)."
+  [e a b]
+  (let [t (:ty e) u (not (and (abi/integral? t) (abi/signed? t)))]
+    (when (and (abi/integral? t) (#{"+" "-" "*" "/" "%" "<<" ">>"} (:o e)))
+      (let [bits (* 8 (long (abi/size-of (abi/underlying (abi/unq t)))))
+          ;; (cpp-ce3: 2^(bits-1) exact, a BigInt: a long's (bit-shift-left 1 63) is Long/MIN_VALUE, which had made
+          ;; every 64-bit signed sum, difference and product, 5LL + 3LL, "outside the range")
+          half (bigint (.shiftLeft java.math.BigInteger/ONE (int (dec bits))))
+          lo (if u 0 (- half))
+          hi (if u nil (dec half))
+          big (fn [x] (bigint x))
+          out? (fn [r] (and hi (or (< r lo) (> r hi))))]
+      (case (:o e)
+        ("+" "-" "*") (let [r (case (:o e) "+" (+ (big a) (big b)) "-" (- (big a) (big b)) (* (big a) (big b)))]
+                        (when (out? r) (surely-not-constant e "value " r " is outside the range of representable values")))
+        ("/" "%") (when (and (not u) (= b -1) (= (big a) lo)) (surely-not-constant e "value " (- (big a)) " is outside the range of representable values"))
+        ("<<" ">>") (cond
+                      (neg? b) (surely-not-constant e "negative shift count " b)
+                      (>= b bits) (surely-not-constant e "shift count " b " >= width of type (" bits " bits)")
+                      (and (= "<<" (:o e)) (not u) (< (long *cxx-year*) 20) (neg? a)) (surely-not-constant e "left shift of negative value " a)
+                      (and (= "<<" (:o e)) (not u) (< (long *cxx-year*) 20)
+                           (> (* (big a) (reduce * 1N (repeat b 2N))) (dec (* 2 (inc (big hi))))))
+                      (surely-not-constant e "signed left shift discards bits")
+                      :else nil)
+        nil)))))
 
 (defn- cx-cce-type!
   "Queue 518 (the checker): a converted constant expression of integral type ([expr.const]/12: integral promotions and
@@ -7589,9 +7630,11 @@
                 ;; libstdc++'s __numeric_traits_integer<unsigned>::__is_signed, (_Value)(-1) < 0, is false
                 :cast (let [v (ev (:e e))] (if (abi/integral? (:ty e)) (ce-wrap (:ty e) (from-src (:ty (:e e)) (:ty e) v)) (fail :const "constant cast")))
                 ;; (CP325 (a): 64-bit arithmetic wraps, as the unsigned types' modulo 2^N does; a signed overflow is the
-                ;; program's error, which this evaluation does not judge -- parse/enum4.C's 9223372036854775807ULL * 2 + 1 had
+                ;; program's error, ce-undefined-op!'s in the code generator, the checker's in ce-eval -- parse/enum4.C's 9223372036854775807ULL * 2 + 1 had
                 ;; thrown Java's ArithmeticException, a crash of the analysis)
                 :unop (let [v (ev (:e e))]
+                        ;; (cpp-static-assert-1224: -INT_MIN undefined too, as 0 - INT_MIN is)
+                        (when (and (= "-" (:o e)) (not (checking?)) (abi/integral? (:ty e)) (abi/signed? (:ty e))) (ce-undefined-op! (assoc e :o "-") 0 (ce-num v)))
                         (if (and (#{"-" "~"} (:o e)) (wide? (:ty e)))
                           (ce-wrap (:ty e) (if (= "-" (:o e)) (- (bigint v)) (- -1 (bigint v))))
                           ;; (fault-classes-1223: held as its type holds it, `-1u` 4294967295 and never -1: `-7u / 2`, `(long)~0u`)
@@ -7604,6 +7647,8 @@
                              u (and (abi/integral? (:ty e)) (not (abi/signed? (:ty e))))
                              _ (when (and (not sc) (#{"/" "%"} (:o e)) (zero? b))
                                  (surely-not-constant e "division by zero"))
+                             ;; (the checker reports it where ce-eval meets it)
+                             _ (when (and (not sc) (not (checking?))) (ce-undefined-op! e a b))
                              r (if-some [w (when (and (not sc) (wide? (:ty e))) (wide-binop (:o e) a b))] w
                                (case (:o e) "+" (unchecked-add a b) "-" (unchecked-subtract a b) "*" (unchecked-multiply a b)
                                      "/" (if u (Long/divideUnsigned a b) (quot a b)) "%" (if u (Long/remainderUnsigned a b) (rem a b))
@@ -8220,8 +8265,10 @@
   "CX12 (the checker): an operation of the constexpr variable's initializer itself that [expr.const]/5 makes not a core
   constant expression whatever the values: sure, at the variable."
   [& msg]
-  (when (and (checking?) (not *ce-in-call*) (not *ce-fold*))
-    (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/top (some-> *ce-pos* deref)}))))
+  (when (and (or (checking?) *ce-manifest*) (not *ce-in-call*) (not *ce-fold*))
+    (throw (ex-info (apply str "not a constant: " msg)
+                    (if (checking?) {:codegen/not-constant true :cx/sure true :cx/top (some-> *ce-pos* deref)}
+                        {:codegen/not-constant true :cg/sure true}))))) ; (cpp-static-assert-1224: where a constant is demanded)
 
 (declare ce-ref-target ce-discard ce-loop-limit! ce-undefined? ce-lv ce-const-object ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
 
@@ -8319,7 +8366,7 @@
                                                       ;; integer type cannot represent -- an infinity, a NaN among them -- converts
                                                       ;; undefined, no constant: GCC's "overflow in constant expression", ubsan/pr63956.C's
                                                       ;; fn11(__builtin_inf ()))
-                                                      (when (and (checking?) (= :fp->int (:ck e)) (number? v) (abi/integral? t))
+                                                      (when (and (or (checking?) *ce-manifest*) (= :fp->int (:ck e)) (number? v) (abi/integral? t))
                                                         (let [d (double v)
                                                               bits (* 8 (long (abi/size-of (abi/underlying (abi/unq t)))))
                                                               u (not (abi/signed? t))
@@ -8327,7 +8374,7 @@
                                                               lo (if u 0N (- (bigint half))) hi (if u (dec (* 2 (bigint half))) (dec (bigint half)))]
                                                           (when (or (Double/isNaN d) (Double/isInfinite d)
                                                                     (let [r (bigint (.toBigInteger (java.math.BigDecimal. d)))] (or (< r lo) (> r hi))))
-                                                            (ub! e "overflow in constant expression"))))
+                                                            (surely-not-constant e "overflow in constant expression"))))
                                                       (ce-wrap t (if (and (= :fp->int (:ck e))) (fp->long v) (from-src (:ty (:e e)) t v)))))
                  :to-bool (if (or (ce-ptr? v) (ce-loc? v) (ce-gaddr? v) (and (map? v) (contains? v ::fnp)))
                             (if (and (checking?) (map? v) (::weak v))
@@ -8370,14 +8417,13 @@
                             "-" (cond (float? v) (- (double v))
                                       (wide? t) (- (bigint v))
                                       (and (= Long/MIN_VALUE (long v)) (abi/integral? t) (abi/signed? t))
-                                      (if (checking?) (ub! e "value 9223372036854775808 is outside the range of representable values")
-                                          (not-constant "a signed overflow"))
+                                      (surely-not-constant e "value 9223372036854775808 is outside the range of representable values")
                                       ;; (cpp-sema-const, the checker: [expr.pre]/4 for a narrower signed type too, -INT_MIN's
                                       ;; 2147483648: cpp0x/constexpr-overflow.C's abs_s)
-                                      (and (checking?) (integer? v) (abi/integral? t) (abi/signed? t)
+                                      (and (or (checking?) *ce-manifest*) (integer? v) (abi/integral? t) (abi/signed? t)
                                            (< (long (abi/size-of (abi/underlying (abi/unq t)))) 8)
                                            (= (long v) (- (bit-shift-left 1 (dec (* 8 (long (abi/size-of (abi/underlying (abi/unq t))))))))))
-                                      (ub! e "value " (- (long v)) " is outside the range of representable values")
+                                      (surely-not-constant e "value " (- (long v)) " is outside the range of representable values")
                                       :else (unchecked-negate (long v)))
                             "+" v "~" (if (wide? t) (- -1 (bigint v)) (bit-not (long v))))))
        :not (if (zero? (ce-num (ev (:e e)))) 1 0)
@@ -8386,33 +8432,12 @@
                   (let [a (double a) b (double b)]
                     ;; (cpp-def, the checker: [expr.mul]/4, a division by zero is undefined for floating operands too, no
                     ;; constant expression: GCC's "... is not a constant expression", ubsan/pr63956.C's fn4)
-                    (when (and (checking?) (= "/" (:o e)) (zero? b)) (ub! e "division by zero"))
+                    (when (and (or (checking?) *ce-manifest*) (= "/" (:o e)) (zero? b)) (surely-not-constant e "division by zero"))
                     (ce-wrap t (fp-arith t (:o e) a b)))
                   (let [a (ce-num a) b (ce-num b) u (not (abi/signed? t))]
                     ;; (CX12, the checker: the operations whose result is undefined, ExprConstant's diagnostics; the code generator's
                     ;; where a constant is demanded: cpp-goto-1224)
-                    (when (and (or (checking?) *ce-manifest*) (abi/integral? t) (#{"+" "-" "*" "/" "%" "<<" ">>"} (:o e)))
-                      (let [bits (* 8 (long (abi/size-of (abi/underlying (abi/unq t)))))
-                            ;; (cpp-ce3: 2^(bits-1) exact, a BigInt: a long's (bit-shift-left 1 63) is Long/MIN_VALUE, which had made
-                            ;; every 64-bit signed sum, difference and product, 5LL + 3LL, "outside the range")
-                            half (bigint (.shiftLeft java.math.BigInteger/ONE (int (dec bits))))
-                            lo (if u 0 (- half))
-                            hi (if u nil (dec half))
-                            big (fn [x] (bigint x))
-                            out? (fn [r] (and hi (or (< r lo) (> r hi))))]
-                        (case (:o e)
-                          ("+" "-" "*") (let [r (case (:o e) "+" (+ (big a) (big b)) "-" (- (big a) (big b)) (* (big a) (big b)))]
-                                          (when (out? r) (surely-not-constant e "value " r " is outside the range of representable values")))
-                          ("/" "%") (when (and (not u) (= b -1) (= (big a) lo)) (surely-not-constant e "value " (- (big a)) " is outside the range of representable values"))
-                          ("<<" ">>") (cond
-                                        (neg? b) (surely-not-constant e "negative shift count " b)
-                                        (>= b bits) (surely-not-constant e "shift count " b " >= width of type (" bits " bits)")
-                                        (and (= "<<" (:o e)) (not u) (< (long *cxx-year*) 20) (neg? a)) (surely-not-constant e "left shift of negative value " a)
-                                        (and (= "<<" (:o e)) (not u) (< (long *cxx-year*) 20)
-                                             (> (* (big a) (reduce * 1N (repeat b 2N))) (dec (* 2 (inc (big hi))))))
-                                        (surely-not-constant e "signed left shift discards bits")
-                                        :else nil)
-                          nil)))
+                    (when (or (checking?) *ce-manifest*) (ce-undefined-op! e a b))
                     ;; (cpp-ce3: 64-bit arithmetic exact, never Java's ArithmeticException: an unsigned type's modulo 2^64,
                     ;; [basic.fundamental]/2, ce-wrap's; a signed one past its range the checker's error above, else no constant)
                     (ce-wrap t (if-some [w (when (wide? t) (wide-binop (:o e) a b))] w (case (:o e)
@@ -8550,7 +8575,7 @@
                                 (if (< -1 i (count ax)) (nth ax i) (ce-sure! "array subscript value '" i "' is outside the bounds of array")))
                  ;; (CP374 (a): an element read through a pointer, `__s[0]`, `*__p`)
                  (= :deref (:op x)) (let [p (ev (:e x))]
-                                      (when (and (number? p) (zero? (double p)) (checking?)) (ce-sure! "dereferencing a null pointer"))
+                                      (when (and (number? p) (zero? (double p)) (or (checking?) *ce-manifest*)) (ce-sure! "dereferencing a null pointer"))
                                       (when-not (or (ce-ptr? p) (ce-loc? p)) (not-constant "a load through a pointer"))
                                       (if (ce-loc? p)
                                         (ce-get p)
@@ -8649,8 +8674,8 @@
                                     (#{:global :local :static-local :member-static :param} (:storage v)) (:name v))
                            ;; (cpp-sweep, the checker: inside an evaluated call too, at the read: a constexpr function's static
                            ;; local, cpp23/constexpr-nonlit5.C's `return v;`)
-                           (when (and (checking?) *ce-in-call* (#{:static-local :global :member-static} (:storage v)))
-                             (ub! x "the value of '" (:name v) "' is not usable in a constant expression"))
+                           (when (and (or (checking?) *ce-manifest*) *ce-in-call* (#{:static-local :global :member-static} (:storage v)))
+                             (surely-not-constant x "the value of '" (:name v) "' is not usable in a constant expression"))
                            (ce-top-sure! "the value of '" (:name v) "' is not usable in a constant expression"))
                          (when (and v (not (:constexpr v)) (:c (:ty v)) (abi/floating? (:ty v)) (= :global (:storage v)) (:name v))
                            (ce-top-sure! "the value of '" (:name v) "' is not usable in a constant expression"))
@@ -8748,7 +8773,7 @@
                ;; file's classes, inline or not: GCC without -fimplicit-constexpr, [dcl.constexpr]/1)
                (when (ce-not-constexpr? f)
                  (if *ce-in-call*
-                   (ub! e "call to non-'constexpr' function '" (:name f) "'")
+                   (surely-not-constant e "call to non-'constexpr' function '" (:name f) "'")
                    (ce-top-sure! "call to non-constexpr function '" (:name f) "'")))
                ;; (cpp-sweep, the checker: C++11's [dcl.constexpr]/8 under -pedantic-errors, a constexpr non-static member function
                ;; of a class surely not literal is no constexpr function: GCC's "call to non-'constexpr' function" at the call, and
@@ -9245,7 +9270,7 @@
   [e cid l]
   (let [c (abi/cls cid) d (some-> (:dtor c) fnd)]
     (when (and d (not (:implicit d)) (not (:defaulted d)))
-      (when (ce-not-constexpr? d) (ub! e "call to non-'constexpr' function '" (:name d) "'"))
+      (when (ce-not-constexpr? d) (surely-not-constant e "call to non-'constexpr' function '" (:name d) "'"))
       (when-not (or (:constexpr d) (:consteval d)) (not-constant "a call of the destructor " (:name d)))
       (when-not (:tbody d)
         (when (:body d) (binding [*ce-manifest* false *ce-analyzing* (conj *ce-analyzing* (:id d))] (analyze-fn! (:id d)))))
@@ -9646,7 +9671,7 @@
     :deref (let [p (ce-eval (:e e) env)]
              (cond (ce-loc? p) (ce-res p)
                    ;; (h-cpp-consteval: [expr.unary.op]/1, [expr.const]/5: an indirection through a null pointer)
-                   (and (number? p) (zero? (double p)) (checking?)) (ce-sure! "dereferencing a null pointer")
+                   (and (number? p) (zero? (double p)) (or (checking?) *ce-manifest*)) (ce-sure! "dereferencing a null pointer")
                    ;; (an element of a local array in its cell; of a string literal, its characters, in a cell of their own:
                    ;; a reference bound to one, char_traits' eq(const char_type&, const char_type&))
                    (ce-ptr? p) (let [b (::base p)]
@@ -9909,7 +9934,7 @@
             ;; cpp0x/constexpr-ice21.C)
             (and (checking?) f (#{:ctor :dtor} (:kind f)) (:constexpr f) (:cls f) (:node f) (not (header-node? (:node f)))
                  (not (:implicit f)) (not (:defaulted f)) (not (:tinst f)) (some :virtual (:bases (abi/cls (:cls f)))))
-           (and (checking?) f
+           (and (or (checking?) *ce-manifest*) f
                 (not (:constexpr f)) (not (:consteval f)) (not (:implicit f)) (not (:defaulted f)) (or (not (:tinst f)) (:cx-explicit-spec f))
                 (not (and (:cls f) (some-> (abi/cls (:cls f)) :lambda)))
                 (:node f)
@@ -10310,11 +10335,18 @@
                                                (#{:conv :cast :to-bool} (:op e)) (recur (:e e)))))]
            (when (and (#{:local :param} (:storage w)) (:name w) (map? (:ty w)) (not (abi/ref? (:ty w))) (not (:c (:ty w))) (not (:constexpr w)))
              (surely-not-constant (:e i) "the value of '" (:name w) "' is not usable in a constant expression")))
+         ;; (cpp-static-assert-1224: a type surely not literal, [dcl.constexpr]/6; the address of an automatic object no permitted
+         ;; result, [expr.const]/13)
+         (when-let [m (when-not (abi/ref? (:ty v)) (cx-non-literal (:ty v)))] (surely-not-constant i m))
+         (let [auto (fn [x] (when (and (= :var (:op x)) (not (abi/ref? (:ty (var* (:id x))))) (#{:local :param} (:storage (var* (:id x))))) (var* (:id x))))]
+           (when-let [w (cond (abi/ref? (:ty v)) (when (= :bind (:i i)) (auto (:e i)))
+                              (abi/ptr? (abi/unq (:ty v))) (loop [e (:e i)] (cond (= :addr (:op e)) (auto (:e e)) (= :decay (:op e)) (auto (:e e)) (= :cast (:op e)) (recur (:e e)))))]
+             (surely-not-constant i "'" (:name w) "' is an automatic variable, its address no constant")))
          (if (and (= :expr (:i i)) (abi/scalar? (abi/unq (:ty v)))) (ce-eval (:e i)) (ce-init (:ty v) i {}))
          nil)
        (catch arbace.lang.ExceptionInfo x
          (when (System/getenv "CPP_CX_PROBE") (binding [*out* *err*] (println "CXP" (:name v) (ex-message x))))
-         (when (:cg/sure (ex-data x))
+         (when (or (:cg/sure (ex-data x)) (:cx/sure (ex-data x)))
            (str "constexpr variable '" (:name v) "' must be initialized by a constant expression (" (subs (str (ex-message x)) (count "not a constant: ")) ")")))))
 
 (defn ir-folds
@@ -22766,7 +22798,7 @@
                :else (fail :decl "a structured binding of " (pr-str E)))]
     (vec (cons (cond-> {:s :decl :var eid :init init} (checking?) (assoc :cx-seen true)) more))))
 
-(declare check-static-assert!)
+(declare check-static-assert! gen-static-assert!)
 
 (defn- cx-decomposition!
   "The rest of CP313 (a), the checker: [dcl.struct.bind]/4 for a structured binding declaration `d` whose initializer is
@@ -23020,7 +23052,8 @@
            ;; (queue 497, the checker: in a function template's specialization for arguments with no dependent part too,
            ;; [temp.inst]/11 with [dcl.pre]/10, its failure alone judged -- a sure false value; any other refusal there the
            ;; slice's, dropped)
-           "StaticAssertDecl" (do (if-let [ti (some-> (:fn-id ctx) fnd :tinst)]
+           "StaticAssertDecl" (do (if-not (checking?) (gen-static-assert! ctx d)
+                                  (if-let [ti (some-> (:fn-id ctx) fnd :tinst)]
                                     (when (and (checking?)
                                                (not-any? #(and (map? %) (#{:tparam :tparam-v :ttp :dep :tdep :texpr :auto :pack-exp} (:k %)))
                                                          (tree-seq coll? seq (:args ti)))
@@ -23051,7 +23084,7 @@
                                                (when (and (= "codegen: static assertion failed" (.getMessage x))
                                                           (or one-line (not (identical? d (:cx/node (ex-data x))))))
                                                  (throw x))))))
-                                    (check-static-assert! ctx d))
+                                    (check-static-assert! ctx d)))
                                   {:s :null})
            (fail :decl "local declaration " (:kind d)))))))
 
@@ -25446,6 +25479,80 @@
   (fault-classes-1223: a false one had been accepted without a word)."
   nil)
 
+(def ^:dynamic *sasserts*
+  "cpp-static-assert-1224, the code generator's caller's atom {:held N :open [[FILE LINE WHY TEXT] ...] :late [[CLASS MESSAGE ENTRY] ...]}, or
+  nil: how many static_asserts were found true, those left undecided, each with the reason, and the false ones of a class template's
+  specialization, judged at the end (late-sasserts!)."
+  nil)
+
+(defn late-sasserts!
+  "The false static_asserts of class templates' specializations, once the unit is generated: refused where the class's definition was needed,
+  its size asked (:sized), or that of a class with such a member or base, or a member function of it called (`fns`, the functions
+  written). The slice instantiates a specialization where it is named, [temp.inst]/2 only where its definition is needed (`Never<int> *p;` is
+  right): another one is left undecided."
+  [fns]
+  (doseq [[cid m entry] (:late (some-> *sasserts* deref))
+          :let [called (set (keep #(:cls (fnd %)) (filter integer? fns)))
+                holds (fn [c id] (or (some #(= id (:cls %)) (:bases c))
+                                     (some #(= id (:id (loop [t (abi/unq (:ty %))] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))) (remove :static (:fields c)))))
+                needed? (fn needed? [id seen]
+                          (or (:sized (abi/cls id)) (:explicit-inst-def (abi/cls id)) (contains? called id)
+                              (some (fn [[k c]] (and (not (seen k)) (holds c id) (or (not (:tmpl c)) (needed? k (conj seen k))))) @abi/*classes*)))]]
+    (if (needed? cid #{cid}) (fail :sassert m)
+        (swap! *sasserts* update :open (fnil conj []) (assoc entry 2 "false, in a specialization that may be only named")))))
+
+(defn- dependent-instance?
+  "Whether the function or class whose body is analyzed is a template's specialization whose arguments still name a template's parameter
+  (`-> decltype(f<T>(0))` of an auto f, called in the signature of a template of T): no specialization to judge, [temp.res.general]/6."
+  [ctx]
+  (letfn [(dep? [x] (cond (map? x) (or (#{:tparam :tparam-v :tspec :tdep :texpr :pack-exp} (:k x)) (some dep? (vals x)))
+                          (sequential? x) (some dep? x)
+                          :else false))]
+    (let [f (some-> (:fn-id ctx) fnd)]
+      (boolean (or (some dep? (:args (:tinst f)))
+                   (some (fn [cid] (some dep? (:targs (abi/cls cid)))) (remove nil? [(:cls ctx) (:cls f)])))))))
+
+(defn- gen-static-assert!
+  "cpp-static-assert-1224, the code generator: a static_assert-declaration ([dcl.pre]/10) the analysis reaches, of a function's body, of a
+  namespace or of a class, a template's in its specialization alone (CWG 2518, as g++ 15.2 in every standard). Its condition, contextually
+  converted to bool, is evaluated: false is refused, \"static assertion failed\" with its message, and so is one surely no constant
+  expression (surely-not-constant, a throw-expression reached). One the analysis or the evaluator does not do, or whose constraint is
+  judged with a doubt, is no refusal, since the program may be right: it is counted in *sasserts*. No static_assert had been read."
+  [ctx n]
+  (when-let [c (when-not (dependent-instance? ctx) (first (kids n)))]
+    (let [d (atom false) at (some-> *at* deref)
+          entry (fn [why] (let [l (loc-of (get-in n [:range :begin])) o (:offset l)]
+                            [(or (:file l) *main-name*)
+                             (or (:line l) (when (and o (not (header-node? n)) *src* (<= (long o) (count *src*))) (inc (count (filter #(= \newline %) (subs *src* 0 o))))))
+                             why (node-text n)]))
+          open! (fn [why] (when *sasserts* (swap! *sasserts* update :open (fnil conj []) (entry why))) nil)
+          why (fn [^Throwable x] (str (or (.getMessage x) (class x))))
+          msg (fn [] (when-let [m (second (kids n))] (when (= "StringLiteral" (:kind m)) (node-text m))))
+          v (try (let [e (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d *sassert-judging* true
+                                   abi/*complete-at* (let [f (some-> (:fn-id ctx) fnd)]
+                                                        (long (or (when-not (header-node? n)
+                                                                    (or *cx-sassert-at*
+                                                                        (when (and f (not (:tinst f)) (not (:tmpl (abi/cls (:cls f)))) (not (:lambda ctx))) (:_b n))))
+                                                                  Long/MAX_VALUE)))] (to-bool (rv (analyze (assoc ctx :statics (atom [])) c))))]
+                   (binding [*ce-manifest* true *ce-steps* (atom 0) *ce-wide* true *constraint-doubt* d *sassert-judging* true] (ce-eval e)))
+                 (catch arbace.lang.ExceptionInfo x
+                   (if (or (:cg/sure (ex-data x)) (:cx/sure (ex-data x)))
+                     (fail :sassert "non-constant condition for static assertion (" (str/replace (why x) #"^not a constant: " "") ")")
+                     (open! (why x))))
+                 (catch RuntimeException x (open! (why x))))
+          v (if (boolean? v) (if v 1 0) v)]
+      (when *at* (reset! *at* at))
+      (cond (nil? v) nil
+            (not (number? v)) (open! "its value is no number")
+            (not (zero? (long v))) (when *sasserts* (swap! *sasserts* update :held (fnil inc 0)))
+            @d (open! "a constraint of its condition is judged with a doubt")
+            :else (let [m (str "static assertion failed" (when-let [m (msg)] (str ": " m))) cid (:cls ctx)]
+                    (when *at* (reset! *at* n))
+                    (if (and *sasserts* cid (:tmpl (abi/cls cid)))
+                      (do (abi/update-cls! cid assoc :late-sassert true)
+                          (swap! *sasserts* update :late (fnil conj []) [cid m (entry nil)]) nil)
+                      (fail :sassert m)))))))
+
 (defn check-static-assert!
   "CX12 (the checker): a static_assert-declaration ([dcl.pre]/10): its condition analyzed (a refusal of the analysis
   is reported as its own error) and, when it evaluates with no doubt to false, \"static assertion failed\" at the
@@ -25609,7 +25716,7 @@
         ;; a scalar initialized by a constant expression: constant initialization ([basic.start.static])
         ;; (CP378 (a): a constexpr variable's or a const integral one's initializer manifestly constant-evaluated)
         (if (and (= :expr (:i i)) (abi/scalar? (abi/unq (:ty v))) (or (not (#{:int :float :null} (:op (:e i)))) (:ice (:e i))))
-          (if-let [c (binding [*ce-fold* true] (ce-try (:e i) (boolean (or (:constexpr v) (and (:c (:ty v)) (abi/integral? (:ty v)))))))] (assoc i :e c) i)
+          (if-let [c (binding [*ce-fold* true] (ce-try (:e i) (boolean (or (:constexpr v) (:cg-constexpr v) (and (:c (:ty v)) (abi/integral? (:ty v)))))))] (assoc i :e c) i)
           i))))))
 
 (def prelude-typeinfo
@@ -26162,7 +26269,10 @@ protected:
                                                   (and (:member id) (not= "codegen: static assertion failed" (.getMessage e))
                                                        (not (re-find #"'reinterpret_cast' is not a constant expression" (str (.getMessage e))))) nil
                                                   :else (h e (some-> *at* deref)))))
-                                     nil)
+                                     (when-not (checking?)
+                                       (binding [*cx-sassert-at* (when-not (:member id) (:_b (:node id)))]
+                                         (gen-static-assert! (cond-> {:scope (:scope id) :statics (atom [])} (:member id) (assoc :cls (:cls (:scope id))))
+                                                             (:node id)))))
                           :var (let [v (var* id)]
                                  ;; (CP321 (a), the checker: a static data member's in-class initializer, analyzed in its class's
                                  ;; scope as the definition's would be ([class.static.data]/3-4, [dcl.init]); a class template's
@@ -26189,7 +26299,11 @@ protected:
                                             (if (or (:codegen/refused (ex-data e))
                                                     (and *cx-dropped* (cx-recoverable? e) (:cx-decl v) (not (header-node? (:cx-decl v)))))
                                               (do (upd-var! id assoc :ginit {:i :none}) (h e (some-> *at* deref))) (throw e))))
-                                     (upd-var! id assoc :ginit (global-init id)))))))]
+                                     (do (upd-var! id assoc :ginit (global-init id))
+                                         ;; (cpp-static-assert-1224: a constexpr variable's, whether or not it is emitted)
+                                         (let [v (var* id)]
+                                           (when (and (not (checking?)) (or (:constexpr v) (:cg-constexpr v)) (not (:tls v)))
+                                             (when-let [m (constexpr-refusal v (:ginit v))] (fail :constexpr m))))))))))]
            (loop [i 0]
              (let [order @*order*]
                (if (and (< i (count order)) (not (some-> *fatal* deref)))
@@ -26197,6 +26311,11 @@ protected:
                  (when-let [more (seq (when-not (some-> *fatal* deref) (when-let [h (:pending @hooks)] (h))))]
                    (doseq [x more] (when-not (some-> *fatal* deref) (entry! x)))
                    (recur i)))))
+           ;; (cpp-static-assert-1224, the code generator: the constexpr inline variables and static data members nothing used,
+           ;; [dcl.constexpr]/6: judged here, after every definition, and left unwritten)
+           (when-not (checking?)
+             (doseq [[id v] (sort-by key @*vars*) :when (and (:cg-judged v) (not (:ginit v)))]
+               (when-let [m (constexpr-refusal v (global-init id))] (fail :constexpr m))))
            ;; (cpp-read-tail3, the checker: the main file's non-template classes' default member initializers, cx-nsdmi-check!)
            (when (and (checking?) *on-refusal* (not (some-> *fatal* deref)))
              (doseq [[cid c] (sort-by key @abi/*classes*)

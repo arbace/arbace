@@ -36444,6 +36444,17 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   const C c1(10);` had read 0 (`static-temporaries-destroyed.cpp`). A reference compared by address with an object it may be bound to is not known to the evaluator, `&r == &m`
   had been 0; `decltype(auto) v = (x);` is a reference (`reference-address-compare.cpp`). A reference binds an object of a similar type directly, `const int *const &c = pi;`
   (`reference-similar-types.cpp`).
+- **The generator judges what must be a constant expression** (cpp-static-assert-1224; built as recommended, not ruled by the user). It had
+  never evaluated a static_assert, and it had folded or run at the start what no constant expression is: `constexpr int a = 2147483647 + 1;`
+  was the wrapped sum. Now a static_assert, a constexpr variable, an array bound, a case label, an enumerator, a bit-field's width, a
+  template argument and a noexcept operand are judged by one evaluator ([expr.const]/4, /13; [dcl.constexpr]/6). It refuses by name what is
+  surely false or surely no constant: an undefined operation, a local's value or address, a constructor or destructor that is not
+  constexpr. An unused inline variable, a header's too, is judged at the unit's end. A static_assert in a template is judged in each
+  specialization that is used, a class's when its definition is needed ([temp.inst]/2); `static_assert(false)` in a template never
+  instantiated is taken in every -std=, as g++ 15.2 takes it (CWG 2518).
+  What the evaluator cannot tell is no refusal: OUT/sasserts.tsv has the number found true and a line, with the reason, for each one left
+  undecided. Known undecided: a specialization whose failing assertion only its static member's use reaches (`Never<int>::v`), and a concept
+  asked of a class that is completed later. Rows: silent/static-assert*, silent/constant-*.
 - **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
   where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
   read 0. An inline variable or a header's that nothing names is initialized too, `inline int in = f();`, which had been left out (`template-statics-ready.cpp`).

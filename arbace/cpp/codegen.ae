@@ -320,7 +320,7 @@
   "The place of field `i` of class `cid` in the object at `base`: its address, or a bit-field's marker."
   [base cid i]
   (let [f (or (get (:fields (abi/cls cid)) i) (fail :codegen "no field " i " of " (:name (abi/cls cid))))
-        l (abi/layout cid)
+        l (do (abi/needed! cid) (abi/layout cid))
         uoff (long (or (get (:fields l) i) (fail :codegen "no laid-out field " i " of " (:name (abi/cls cid)) " (" (count (:fields l)) " laid out)")))]
     (if (:bits f)
       {:bf (offset! base uoff) :shift (- (long (nth (:bitoffs l) i)) (* 8 uoff)) :w (:bits f) :ty (:ty f)}
@@ -2649,7 +2649,8 @@
       a)))
 
 (defn- constexpr-check!
-  "cpp-goto-1224: a constexpr variable whose initializer nothing folded, refused when it surely is no constant expression."
+  "cpp-goto-1224: a constexpr variable's initializer, refused when it surely is no constant expression; one the folds below take too
+  (cpp-static-assert-1224: `constexpr int a = 2147483647 + 1;` had been the wrapped sum)."
   [v init]
   (when (and (or (:constexpr v) (:cg-constexpr v)) init (not (:tls v))
              (not (and (= :expr (:i init)) (#{:int :float :null} (:op (:e init))))))
@@ -2674,8 +2675,8 @@
                 (swap! *f* assoc :nrvo-flag fl)
                 fl))]
     (swap! *f* assoc-in [:addr (:var s)] addr)
+    (constexpr-check! v (:init s))
     (when-not (and (not nrvo) (const-local! (:var s) addr t (:init s)))
-      (constexpr-check! v (:init s))
       (let [ext (atom [])]
         (with-full (binding [*extend* ext *extended* (extended-set (:init s)) *static* nil] (emit-init addr t (:init s))))
         (doseq [c @ext] (push-cleanup! c))))
@@ -2790,8 +2791,8 @@
     (when (and (:constinit v) (not (or cinit cexpr))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
     (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
     (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
+    (constexpr-check! v init)
     (when-not (or cinit cexpr)
-      (constexpr-check! v init)
       ;; the guard ([stmt.dcl]/3, Itanium §3.3.2)
       (let [g (str "_ZGV" (subs nm 2))
             l1 (new-label "init.check") l2 (new-label "init") l3 (new-label "init.end")]
@@ -4451,8 +4452,7 @@
                       (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
-              (let [_ (constexpr-check! v (:ginit v))
-                    early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
+              (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
                   ;; (cpp-loud-1224: [dcl.constinit]/2, as the checker; had been filled at the program's start)
                   (when (:constinit v) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
                   (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
@@ -4726,6 +4726,7 @@
                      (gsym (if (= :static-local (:storage v)) (abi/mangle-local-static (sema/fnd (:fn-of v)) (:name v) (long (:disc v 0))) (abi/mangle-var v)))))]
       (when (seq tls)
         (swap! *top* update :forms (fn [fs] (mapv #(if (and (seq? %) (= 'llvm/global (first %)) (tls (second %))) (apply list (concat % [:thread-local true])) %) fs)))))
+    (sema/late-sasserts! (map first (:wanted @*top*)))
     ;; clang's -O0 pipeline: the always-inline functions inlined and erased (LLVM's AlwaysInliner, P16 (a))
     (swap! *top* update :forms inl/always-inline)
     (vec (concat [(list 'llvm/source-filename file)
@@ -4783,7 +4784,8 @@
           src (llvm/latin1 path)
           prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
       ;; (cpp-span-assign-1224: under the analysis's state, sema's analysis-state)
-      (with-bindings (:state prog) (gen-module prog (.getName (java.io.File. path))))))))
+      (with-bindings (:state prog)
+        (gen-module prog (.getName (java.io.File. path))))))))
 
 (defn- write-drops
   "CP364 (a): OUT/drops.tsv, the header declarations the analysis dropped (G4) by cause, the largest first: COUNT, the
@@ -4799,9 +4801,20 @@
                          (str (count ds) "\t" (name c) "\t" m "\t"
                               (str/join " " (take 3 (distinct (for [[_ k n] (sort-by #(str (nth % 2)) ds)] (str k ":" (or n "-")))))) "\n"))))))))
 
+(defn- write-sasserts
+  "cpp-static-assert-1224: OUT/sasserts.tsv, the number of static_asserts found true, and a line for each left undecided: its file and
+  line, the reason, its text; nothing when there was none."
+  [^String path {:keys [held open]}]
+  (let [f (java.io.File. path) flat #(let [t (str/replace (str %) #"\s+" " ")] (subs t 0 (min 200 (count t))))]
+    (if (and (nil? held) (empty? open))
+      (when (.exists f) (.delete f))
+      (spit f (apply str "held\t" (or held 0) "\n"
+                     (for [[file line why text] open] (str "open\t" file ":" (or line "-") "\t" (flat why) "\t" (flat text) "\n")))))))
+
 (defn gen-one
   "Writes OUT/forms.ae (the LLVM forms), OUT/gen.ll (their IR text) and OUT/gen.c (lowered by arbace.cpp.lower), or
-  OUT/gen.refused (the class and the message), and OUT/drops.tsv (the header declarations dropped, CP364 (a)); the class or nil."
+  OUT/gen.refused (the class and the message), and OUT/drops.tsv (the header declarations dropped, CP364 (a)) and
+  OUT/sasserts.tsv (the static_asserts, write-sasserts); the class or nil."
   [^String path ^String std ^String out & [args]]
   (.mkdirs (java.io.File. out))
   ;; (CPP_GEN_WHERE=1: a refusal's last analyzed node's place on stderr, sema's *at* bound for it)
@@ -4810,7 +4823,9 @@
   ;; by their text into OUT/explicit.tsv, nothing when none)
   (binding [sema/*at* (when (System/getenv "CPP_GEN_WHERE") (atom nil))
             sema/*header-drops* (atom {})
-            sema/*explicit-unknown* (atom {})]
+            sema/*explicit-unknown* (atom {})
+            ;; (cpp-static-assert-1224: the static_asserts found true and those left undecided, into OUT/sasserts.tsv)
+            sema/*sasserts* (atom {})]
   (try
    (try
     (let [forms (gen-file path std (or args []))]
@@ -4821,13 +4836,14 @@
           (do (spit (str out "/gen.refused") (str "lower-" (name (:refused r)) "\t" (str/replace (str (:message r)) #"[\t\n]" " ") "\n")) (:refused r))
           (do (llvm/spit-latin1 (str out "/gen.c") (:c r)) nil))))
     (catch Throwable e
-      (let [c (or (:codegen/refused (ex-data e)) :crash)]
+      (let [c (or (:codegen/refused (ex-data e)) (when (:codegen/not-constant (ex-data e)) :constexpr) :crash)]
         (spit (str out "/gen.refused") (str (name c) "\t" (str/replace (str (.getMessage e)) #"[\t\n]" " ") "\n"))
         (when (= c :crash) (binding [*out* *err*] (println path) (.printStackTrace e)))
         (when-let [a sema/*at*] (binding [*out* *err*] (println "refused at" (pr-str (:range @a)) (:kind @a))
                                                      (when (= "2" (System/getenv "CPP_GEN_WHERE")) (.printStackTrace e))))
         c)))
    (finally (write-drops (str out "/drops.tsv") @sema/*header-drops*)
+            (write-sasserts (str out "/sasserts.tsv") @sema/*sasserts*)
             (let [f (java.io.File. (str out "/explicit.tsv")) u @sema/*explicit-unknown*]
               (if (empty? u)
                 (when (.exists f) (.delete f))
