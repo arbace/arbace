@@ -7955,6 +7955,16 @@
       (and (not (:v (:ty v)))
            (or (:constexpr v) (:cg-constexpr v) (abi/ref? (:ty v)) (abi/integral? (abi/unq (:ty v))) (abi/enum? (abi/unq (:ty v)))))))
 
+(defn- init-point
+  "cpp-late-init-1224, the code generator: the point of evaluation of the initializer of the variable `v`, not a block's, written in the scope
+  `sc`: its own place; a template's, none."
+  [v sc]
+  (let [init (:init v)]
+    (when-not (or (checking?) (not (map? init)) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
+                  ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
+                  (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
+      (:_b init))))
+
 (defn- var-const-int
   "A const integral variable's value, its initializer's constant (const-int in its definition's scope), kept on the variable
   once found: a variable's initializer is the same expression at every use, and a class template's static member whose
@@ -7981,7 +7991,11 @@
                               (some-> (:cx-cls v) abi/cls :targs seq))
             c (binding [*ce-wide* true *ce-strict* false *vci-active* (conj *vci-active* id) *cx-subst* (if inst-member? false *cx-subst*)
                        ;; (cpp-diff-4-1224: no function is asking, but in a function's own variable)
-                       *asker-fn* (when-not (or (checking?) (= :block (:kind (:def-scope v)))) {})]
+                       *asker-fn* (when-not (or (checking?) (= :block (:kind (:def-scope v)))) {})
+                       ;; (cpp-loud-1224: at the variable's own place, whoever asks first, as global-init: `constexpr int kc = f((K *)0);`,
+                       ;; read in a function after K's definition before it was initialized, had been f's answer for the complete K)
+                       abi/*point* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) abi/*point*
+                                       (init-point v (or (:def-scope v) (:scope v))))]
                 (if-not inst-member?
                   (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
                   (try (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
@@ -27216,10 +27230,7 @@
       (fail :type "auto deduced from a copy-list-initialization (std::initializer_list<E>)"))
     (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom [])) *asker-fn* (when-not (checking?) {})
               ;; (cpp-late-init-1224: at the declaration's own place, a static member's in the class too; a template's: none)
-              abi/*point* (when-not (or (checking?) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
-                                            ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
-                                            (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
-                             (:_b init))]
+              abi/*point* (init-point v sc)]
       (let [i (cond
                 (nil? init) (init-for (:ty v) nil ctx :value)
                 :else (decl-init ctx vid (assoc (or (:node v) {}) :init (:init-style v) :inner [init] :kind "VarDecl")))
