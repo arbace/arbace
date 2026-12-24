@@ -2368,12 +2368,16 @@
       (boolean (some #(re-find #"(^|\s)--?no-implicit-module(\s|$)" %) cmd)))))
 (defn runs-of
   "FILE's runs (arbace.mlir.mliri/plan-runs) with their forms (the math passes a run names applied, as mliri's driver has them):
-  [{:id :run :forms}], or {:unread WHY}."
+  [{:id :run :forms}], or {:unread WHY :verify REFUSED-BY-THE-VERIFIER :threw THE-VERIFIER-THREW} (that one a THROW, never a
+  refusal: arbace.mlir.verify-road/failure)."
   [^String corpus ^String file ^String path]
   (let [text ((requiring-resolve 'arbace.repr.mlir/slurp-latin1) path)
-        r (try ((requiring-resolve 'arbace.repr.mlir/read-section) text) (catch arbace.lang.ExceptionInfo e {:error (.getMessage e)}))]
+        ;; read and verified as mlir-opt parses it (arbace.mlir.verify-road): the verifier's first error, class verify
+        r (try ((requiring-resolve 'arbace.mlir.verify-road/read-verified) :mlirflat path text #((requiring-resolve 'arbace.repr.mlir/read-section) text) :forms (fn [e] {:error e}))
+               ;; the verifier's own throw a class of its own, a THROW of the run, never a refusal
+               (catch arbace.lang.ExceptionInfo e (if ((requiring-resolve 'arbace.mlir.verify-road/threw?) e) {:threw (.getMessage e)} {:error (.getMessage e)})))]
     (if-not (:forms r)
-      {:unread (str (or (:msg (:error r)) (:error r)))}
+      {:unread (str (or (:threw r) (:msg (:error r)) (:error r))) :verify (boolean (:verify (:error r))) :threw (boolean (:threw r))}
       (let [forms (memoize (fn [ms] ((requiring-resolve 'arbace.repr.mlir.asmprinter/resolve-aliases) (if (seq ms) ((requiring-resolve 'arbace.mlir.mliri/run-math-passes) (:forms r) ms) (:forms r)))))]
         (mapv (fn [run] {:id (str file "#" (:line run)) :corpus corpus :file file :path path
                           ;; a check file %t is the test's own copy (cp %s %t)
@@ -2396,10 +2400,8 @@
     (cond (:asserts run) "asserts: a test of the JIT's debug output (REQUIRES: asserts), which only LLVM's build with assertions prints"
           (= "lli" (:result run))
           (let [xs (x86)]
-            (if (some #(str/starts-with? % "x86.amx.") xs)
-              (str "amx: x86's AMX tiles (" (str/join ", " xs) "), which mliri does not run either")
-              (str "lli-x86: lli's module (mlir-translate --mlir-to-llvmir | lli --entry-function) and x86's own operations"
-                   (when (seq xs) (str " (" (str/join ", " xs) ")")) ", neither lowered")))
+            (str "lli-x86: lli's module (mlir-translate --mlir-to-llvmir | lli --entry-function) and x86's own operations"
+                 (when (seq xs) (str " (" (str/join ", " xs) ")")) ", neither lowered"))
           (sequential? (:math run)) nil
           (re-find #"enable-avx2" (str (:refused (:math run)))) (str "cpu-approx: " (:refused (:math run)))
           (:refused (:math run)) (str "run: " (:refused (:math run))))))
@@ -2411,13 +2413,14 @@
   (let [[corpus file path cls] (str/split line #"\t") [_ f ln] (re-matches #"(.*?)(?:#([0-9]+))?" file) rs (runs-of corpus f (str/replace path #"#[0-9]+$" ""))
         rs (if (and ln (not (:unread rs))) (filterv #(= (str f "#" ln) (:id %)) rs) rs)]
     (mapv #(assoc % :expect (not-empty cls))
-          (cond (:unread rs) [{:id file :corpus corpus :unread (:unread rs)}]
+          (cond (:unread rs) [{:id file :corpus corpus :unread (:unread rs) :verify (:verify rs) :threw (:threw rs)}]
                 (empty? rs) [{:id file :corpus corpus :none true}]
                 (= corpus "synth") (mapv #(assoc % :id file) (take 1 rs)) :else rs))))
 (defn- clean ^String [x] (str/replace (str x) #"\s+" " "))
 (defn- lowered [r]
   (cond (:none r) {:throw "the list's line names no run"}
-        (:unread r) {:refused (str "unread: " (:unread r))}
+        (:threw r) {:throw (:unread r)}
+        (:unread r) {:refused (str (if (:verify r) "verify: " "unread: ") (:unread r))}
         (run-refusal r) {:refused (run-refusal r)}
         :else (try (lower-run r) (catch Throwable e {:throw (str (.getName (class e)) ": " (.getMessage e))}))))
 

@@ -1,0 +1,1 @@
+template<class T> concept Big = sizeof(T) > 2; template<class T> struct E { int f(); }; template<Big T> struct E<T> { int f(); }; template<class T> int E<T>::f() { return 1; } template<Big U> int E<U>::f() { return 0; } int main() { return E<int>().f(); }
