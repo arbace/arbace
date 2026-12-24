@@ -11574,6 +11574,32 @@
           (= 1 (count best)) (:fid (first best))
           :else :ambiguous)))
 
+(defn unfinished?
+  "Whether the types `x` names, a class among them however deep, are not finished yet (abi's :finished)."
+  [x]
+  (boolean (some #(and (map? %) (= :class (:k %)) (not (:finished (abi/cls (:id %))))) (tree-seq coll? seq x))))
+
+(defn memo-table
+  "A program's table of judgements for `remembered`; none with CPP_NO_MEMO set (a control: each judgement asked anew at every use, a
+  program's forms the same with and without; an answer kept too early makes them differ)."
+  []
+  (when-not (System/getenv "CPP_NO_MEMO") (atom {})))
+
+(defn remembered
+  "cpp-atom-memo-1224: the judgement (f), kept in the atom `m` under the key `k` when it is final. One about a class not finished
+  yet (`about`, or looked at on the way, abi's *unstable*) may change with the class's definition: it is given, and asked again next time;
+  the judgement that asked for it is not kept either. A no taken before `struct B`'s definition had stayed the answer after it."
+  [m k about f]
+  (let [v (if m (get @m k ::none) ::none)]
+    (if (not= ::none v) v
+      (let [u (atom false)]
+        ;; (a judgement that throws tells the one that asked as well)
+        (try (let [r (binding [abi/*unstable* u] (f))]
+               (when (unfinished? about) (reset! u true))
+               (when (and m (not @u)) (swap! m assoc k r))
+               r)
+             (finally (when @u (some-> abi/*unstable* (reset! true)))))))))
+
 (def ^:dynamic *no-user* false) ; inside a user-defined conversion: standard conversions only ([over.best.ics]/4)
 (def ^:dynamic *conv-tmpl-cache* nil) ; atom {[class arg-type cat value op] bool}: a converting constructor template converts
 
@@ -11584,12 +11610,9 @@
   specializations among them) for the elements as arguments; a refusal other than \"no viable function\" leaves it
   viable, as before. Memoized per class and the elements' types and categories."
   [id items]
-  (let [k [:list-ctor id (mapv (juxt :ty :cat :op) items)]
-        m *conv-tmpl-cache*
-        v (if m (get @m k ::none) ::none)]
-    (if (not= ::none v)
-      v
-      (let [r (cond
+  (remembered *conv-tmpl-cache* [:list-ctor id (mapv (juxt :ty :cat :op #(when (= :int (:op %)) (:v %))) items)] [{:k :class :id id} (mapv :ty items)]
+    (fn []
+              (cond
                 ;; (cpp-diff-1223, the code generator: a class of its own constructors with no default one takes no empty list but by an
                 ;; initializer-list constructor, below, [dcl.init.list]/3.5 with [over.match.list])
                 (and (empty? items)
@@ -11601,9 +11624,7 @@
                 (let [cands (concat (ctor-candidates id) (when-let [h (:ctor-candidates @hooks)] (h id items)))]
                   (try (resolve-overload cands items nil) true
                        (catch arbace.lang.ExceptionInfo e
-                         (not (re-find #"^codegen: no viable function" (str (ex-message e))))))))]
-        (when m (swap! m assoc k r))
-        r))))
+                         (not (re-find #"^codegen: no viable function" (str (ex-message e)))))))))))
 
 (defn- unspelled-fn [t] (when (map? t) (dissoc t :written :qual)))
 
@@ -11863,13 +11884,8 @@
                             (when-not (= :init-list (:op e))
                               ;; (by the class and the argument's type, category and, for a null pointer constant, value: a
                               ;; program asks the same conversion many times, and each asks deduction and instantiation)
-                              (let [k [(:id pt) (:ty e) (:cat e) (when (= :int (:op e)) (:v e)) (:op e)]
-                                    c *conv-tmpl-cache*]
-                                (if-some [v (when c (get @c k))]
-                                  v
-                                  (let [v (boolean (some converts? (binding [*no-user* true] (h (:id pt) [e]))))]
-                                    (when c (swap! c assoc k v))
-                                    v))))))
+                              (remembered *conv-tmpl-cache* [(:id pt) (:ty e) (:cat e) (when (= :int (:op e)) (:v e)) (:op e)] [pt (:ty e)]
+                                (fn [] (boolean (some converts? (binding [*no-user* true] (h (:id pt) [e])))))))))
                   ;; (queue 518, the checker: two converting constructors neither of whose argument conversions is better,
                   ;; an ambiguous conversion sequence, [over.best.ics]/10: a user-defined one indistinguishable from any other,
                   ;; whose use by the function chosen is ill-formed (resolve-overload*'s :amb): overload/ambig3.C's f(3l) for
@@ -15304,6 +15320,14 @@
 
 (defn- incomplete-type? "Whether `t` is a class declared and not defined yet, or an array of unknown bound." [t]
   (let [t (abi/unq t)] (boolean (or (and (abi/arr? t) (nil? (:n t)) (not (:vla t))) (cx-incomplete-cls t)))))
+
+(defn sized
+  "cpp-atom-memo-1224, the code generator: the type `t` a sizeof or alignof (`what`) asks about, [expr.sizeof]/1, [expr.alignof]/1: an
+  incomplete class's is ill-formed, a substitution's failure. It had answered 1, as `sizeof(T) > 0` does of a class never defined."
+  [t what]
+  (when (and (not (checking?)) (map? t) (incomplete-type? (loop [t t] (if (and (abi/arr? t) (or (:n t) (= "alignof" what))) (recur (:of t)) t))))
+    (fail :incomplete "invalid application of " what " to an incomplete type"))
+  t)
 
 (defn- gen-operands!
   "The operands of types `lt` and `rt` a built-in binary operator takes ([expr.mul] to [expr.or]), or a refusal; `compound`: E1 op= E2's."
@@ -20892,9 +20916,8 @@
                   :else (:ty x))
           ;; (cpp-diff-1223, the code generator: [expr.sizeof]/1, in a requirement, a decltype or a trait)
           _ (when (and *in-requirement* (not (checking?)) (map? t))
-              (when (incomplete-type? (abi/non-ref t)) (fail :incomplete "invalid application of " (:name n) " to an incomplete type"))
               (when (and (map? x) (cx-bitfield-lv? x)) (fail :sizeof-operand "invalid application of " (:name n) " to a bit-field")))
-          t (abi/non-ref t)
+          t (sized (abi/non-ref t) (if (= "sizeof" (:name n)) "sizeof" "alignof"))
           _ (late-refusal! t)
           ;; (cpp-sema-inst: such a specialization named now makes an incomplete instance marked :cx-sure-incomplete, incomplete-
           ;; instance!, judged as its refusal was, in a function template's body too)
@@ -24956,7 +24979,7 @@ protected:
             *on-refusal* (if dropped (fn [e n] (when-not (cx-poisoned? e n) (h0 e n))) h0)
             *src* src *fns* (atom {}) *vars* (atom {}) *ids* (atom 0) *order* (atom [])
             abi/*classes* (atom {}) abi/*enums* (atom {}) abi/*ns-tags* (atom {}) *proot* proot *root* root *header-cache* (atom {}) *last-anon* (atom nil) *lambda-counts* (atom {})
-            *conv-tmpl-cache* (atom {}) *cx-udir-pos* (when (checking?) (java.util.IdentityHashMap.))
+            *conv-tmpl-cache* (memo-table) *cx-udir-pos* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-ns* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-names* (when (checking?) (cx-hdr-names nodes))
             *cx-all-names* (when (checking?) (cx-all-names nodes))
