@@ -1751,8 +1751,11 @@ by the user): the lowering's refusal names lower's class keyword (`the composed 
 C's its read or check status (`the composed path: C check-error: ...`), and a coarse row such as `the composed path's link:
 builtin` no longer accepts every builtin ci lacks. Where the text holds a name the lowering or the C build makes up, which an
 unrelated change moves, the judge compares it as N (`stable-text`): LLVM's unnamed values, blocks, globals and metadata (`%12`,
-`@3`, `!7`), a name LLVM made unique by a number (`%add12`, `@.str.3`) and a position in the lowered C (`ID.c:120:7`); the
-program's own names (`cx$main`, a builtin's) stay as they are.
+`@3`, `!7`), the digits that end a name LLVM made unique by a number (`%add12`, `%tmp.12`, `@.str.3`; never a run of digits
+inside a name) and a position in the lowered C (`ID.c:120:7`). Names whose digits mean something stay whole (ad027's glance at
+8fc3dda744, built as recommended, not ruled by the user): LLVM's intrinsics (`@llvm.powi.f64.i32`, `@llvm.ctpop.i32`), named
+types (`%struct.S1`, `%union.`, `%class.`) and the program's own names without a sigil (`cx$main`, a builtin's). What no rule
+tells apart: a source's own name that ends in digits (`%x1`) is cut as LLVM's uniquing (`%add12`) is, so `%x1` and `%x2` match.
 
 ### 13.7 The questions for the user (ruled as recommended, (a) each: the user, 2026-12-16)
 
