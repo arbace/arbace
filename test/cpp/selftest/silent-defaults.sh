@@ -27,6 +27,7 @@
 # could link to is silent here, the program's own calls naming it alike.
 # cpp-loud-1224: NAME.ci-refused, a program generated whose lowered C, right through gcc, ci's build refuses naming that text (abi-int128-va).
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
+# cpp-checker-five-1224: partial-friends, a friend class template's partial specializations, whose arguments name private members.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
