@@ -610,7 +610,8 @@
               ;; HF10-P41 (a): its kind, for Typeable's kind arguments
               (when (and *tc-kinds* (some? (nth t 5 nil))) (swap! *tc-kinds* assoc tn (nth t 5)))
               (when (and *tycons* (contains? '#{data newtype} (nth t 3)))
-                (swap! *tycons* assoc tn {:flavour (nth t 3) :cons (mapv strs (nth t 4))})
+                (swap! *tycons* assoc tn {:flavour (nth t 3) :cons (mapv strs (nth t 4))
+                                          :roles (some->> (:roles info) (mapv name))})
                 (doseq [[i c] (map-indexed vector (nth t 4))]
                   (swap! *cons* update (strs c) assoc :tycon tn :tag (inc i))))
               (when-let [[tvs rhs] (:synonym info)]
@@ -814,6 +815,159 @@
         (newtype-rep b) (coercible-improve! a (newtype-rep b) (inc depth))
         :else nil))))
 
+;;; ------------------------------------------------------------------------------------------
+;;; Roles and Coercible (haskell-wrong-2-1224: every wanted Coercible was trusted, so coerce between any two types was taken)
+
+(declare free-tvs)
+
+(def ^:dynamic *datacons* nil) ; the data constructors in scope (the renamer's :datacons)
+(def ^:dynamic *own-tycons* nil) ; atom: the module's data and newtype names (roles!)
+(def ^:dynamic *coercible-all* nil) ; atom [[a b]...]: every wanted Coercible of the module, judged at its end
+
+(def ^:private role-rank {"phantom" 0 "representational" 1 "nominal" 2})
+
+(defn- role-of
+  "The roles of a type constructor's parameters where known, else nil"
+  [tn]
+  (:roles (get @*tycons* tn)))
+
+(defn- infer-roles
+  "GHC.Tc.TyCl.Utils' inferRoles over the module's own data and newtype declarations tns (none of GADT syntax): from phantom
+  (or the annotation) up, to a fixpoint. Under a constructor whose roles are not known nothing is raised: a role is never
+  stronger here than GHC's"
+  [tns annots]
+  (let [env (atom (into {} (for [tn tns]
+                             [tn (mapv (fn [i] (let [a (nth (get annots tn) i nil)] (if (role-rank a) a "phantom")))
+                                       (range (count (:tvs (get @*tycons* tn)))))])))
+        changed (atom true)
+        roles (fn [tn] (or (get @env tn) (role-of tn)))]
+    (letfn [(mark [tn pos v role]
+              (when-let [i (get pos v)]
+                (when (and (not (role-rank (nth (get annots tn) i nil)))
+                           (< (role-rank (nth (get @env tn) i)) (role-rank role)))
+                  (swap! env assoc-in [tn i] role)
+                  (reset! changed true))))
+            (nominal [tn pos t]
+              (doseq [v (free-tvs t)] (mark tn pos v "nominal")))
+            (walk [tn pos t]
+              (let [t (expand t)]
+                (case (first t)
+                  :tv (mark tn pos (second t) "representational")
+                  :app (do (walk tn pos (nth t 1)) (nominal tn pos (nth t 2)))
+                  :forall (walk tn (apply dissoc pos (nth t 1)) (nth t 3))
+                  :tc (let [c (second t) as (nth t 2)]
+                        (cond
+                          (= c fun-tc) (doseq [a as] (walk tn pos a))
+                          (or (some-> *families* deref (get c)) (some-> *classes* deref (get c))) (doseq [a as] (nominal tn pos a))
+                          :else (let [rs (roles c)]
+                                  (doseq [[i a] (map-indexed vector as)]
+                                    (case (nth rs i nil)
+                                      "representational" (walk tn pos a)
+                                      "nominal" (nominal tn pos a)
+                                      nil)))))
+                  nil)))]
+      (while @changed
+        (reset! changed false)
+        (doseq [tn tns
+                c (:cons (get @*tycons* tn))
+                :let [ct (get @*genv* c)]
+                :when (= :forall (first ct))]
+          (let [[_ _ ctx body] ct
+                [args res] (loop [t body as []]
+                             (if (and (= :tc (first t)) (= fun-tc (second t)))
+                               (recur (second (nth t 2)) (conj as (first (nth t 2))))
+                               [as t]))
+                pos (into {} (for [[i r] (map-indexed vector (nth res 2)) :when (= :tv (first r))] [(second r) i]))]
+            (doseq [a args] (walk tn pos a))
+            (doseq [[_ ts] ctx t ts] (nominal tn pos t))))))
+    @env))
+
+(defn- roles!
+  "The own declarations' roles into *tycons*, their annotations checked against what is inferred (checkValidRoles)"
+  [tycl annots]
+  (let [decls (for [t tycl
+                    :when (= 'DataDecl (con t))
+                    :let [cs (arg (arg t 5) 5)
+                          conlist (case (con cs) DataTypeCons (arg cs 2) NewTypeCon [(arg cs 1)] [])]
+                    :when (not-any? #(= 'ConDeclGADT (con (lval %))) conlist)]
+                (nm (arg t 2)))
+        _ (some-> *own-tycons* (reset! (set decls)))
+        bare (infer-roles decls {})
+        full (infer-roles decls annots)]
+    (doseq [[tn rs] annots
+            :let [inferred (get bare tn)]
+            :when inferred]
+      (when (some (fn [[a i]] (and (role-rank a) (< (role-rank a) (role-rank i)))) (map vector rs inferred))
+        (error! "role mismatch on a type parameter of ‘" (occ tn) "’: the annotation is weaker than its use")))
+    (doseq [[tn rs] full] (swap! *tycons* assoc-in [tn :roles] rs))))
+
+(defn- newtype-open
+  "A newtype's representation at these arguments when its constructor is in scope; :hidden when it is not; :unknown when it
+  cannot be computed; nil for no newtype"
+  [t]
+  (let [ti (get @*tycons* (second t))]
+    (when (= 'newtype (:flavour ti))
+      (if (and *datacons* (not (contains? *datacons* (first (:cons ti)))))
+        :hidden
+        (or (newtype-rep t) :unknown)))))
+
+(defn- apart?
+  "Surely not equal (the nominal equality)"
+  [a b]
+  (let [a (expand (zonk a)) b (expand (zonk b))]
+    (and (= :tc (first a) (first b))
+         (let [known (fn [c] (and (get @*tycons* c) (not (some-> *families* deref (get c)))))]
+           (if (= (second a) (second b))
+             (and (known (second a)) (boolean (some true? (map apart? (nth a 2) (nth b 2)))))
+             (and (known (second a)) (known (second b))))))))
+
+(defn- judge-coercible
+  "Is a representationally equal to b: :no only when surely not (GHC.Tc.Solver.Equality's decomposition by roles and its
+  unwrapping of the newtypes in scope), :ok, or :unknown (a variable, a family, a constructor whose roles are not known)"
+  [a b depth]
+  (let [a (expand (zonk a)) b (expand (zonk b))
+        best (fn [xs] (cond (some #{:ok} xs) :ok (some #{:unknown} xs) :unknown :else :no))
+        fam? (fn [t] (some-> *families* deref (get (second t))))]
+    (cond
+      (= a b) :ok
+      (> depth 20) :unknown
+      (not (and (= :tc (first a)) (= :tc (first b)))) :unknown
+      ;; a family's application to the module's own types that no equation reduces stays itself
+      (or (fam? a) (fam? b))
+      (let [stuck? (fn [t] (and (fam? t)
+                                (let [xs (tree-seq vector? seq (vec (nth t 2)))]
+                                  (and (not-any? (fn [x] (and (vector? x) (#{:tv :mv} (first x)))) xs)
+                                       (some (fn [x] (and (vector? x) (= :tc (first x)) (contains? @*own-tycons* (second x)))) xs)))))]
+        (if (and (not= (fam? a) (fam? b)) (or (stuck? a) (stuck? b))) :no :unknown))
+      :else
+      (let [c (second a) d (second b)
+            same (when (and (= c d) (= (count (nth a 2)) (count (nth b 2))))
+                   (let [rs (if (= c fun-tc) ["representational" "representational"] (role-of c))
+                         xs (for [[i x y] (map vector (range) (nth a 2) (nth b 2))]
+                              (case (nth rs i nil)
+                                "phantom" :ok
+                                "representational" (judge-coercible x y (inc depth))
+                                "nominal" (if (apart? x y) :no (if (= (expand (zonk x)) (expand (zonk y))) :ok :unknown))
+                                (if (= (expand (zonk x)) (expand (zonk y))) :ok :unknown)))]
+                     (cond (some #{:no} xs) :no (some #{:unknown} xs) :unknown :else :ok)))
+            ua (newtype-open a) ub (newtype-open b)
+            opened (cond-> []
+                     (vector? ua) (conj (judge-coercible ua b (inc depth)))
+                     (vector? ub) (conj (judge-coercible a ub (inc depth)))
+                     (or (= :unknown ua) (= :unknown ub)) (conj :unknown))]
+        (cond
+          (or same (seq opened)) (best (cond-> opened same (conj same)))
+          (or (nil? (get @*tycons* c)) (nil? (get @*tycons* d))) :unknown
+          (= c d) :unknown
+          :else :no)))))
+
+(defn- judge-coercibles! []
+  (doseq [[a b] (distinct @*coercible-all*)]
+    (when (= :no (judge-coercible a b 0))
+      (let [shows (fn shows [t] (let [t (expand (zonk t))]
+                                  (if (= :tc (first t)) (str/join " " (cons (occ (second t)) (map shows (nth t 2)))) "_")))]
+        (error! "couldn't match the representation of ‘" (shows a) "’ with that of ‘" (shows b) "’ (Coercible)")))))
+
 (def ^:dynamic *coercibles* nil) ; atom [[a b]...]: the module's wanted Coercible a b (round 54)
 
 (defn- improve-coercibles!
@@ -863,7 +1017,7 @@
     (do (unify (last (butlast (second pred))) (last (second pred))) (list 'co))
     ;; (round 54: its pair kept for the improvement once the arguments' types are known, improve-coercibles!)
     ;; (its evidence the class Coercible's MkCoercible, not (~)'s Eq#: (co :coercible), tostg's)
-    (coercible-pred? pred) (let [ts (second pred)] (when (and *coercibles* (>= (count ts) 2)) (swap! *coercibles* conj [(last (butlast ts)) (last ts)])) (list 'co :coercible))
+    (coercible-pred? pred) (let [ts (second pred)] (when (and *coercibles* (>= (count ts) 2)) (swap! *coercibles* conj [(last (butlast ts)) (last ts)]) (some-> *coercible-all* (swap! conj [(last (butlast ts)) (last ts)]))) (list 'co :coercible))
     ;; an implicit parameter a let ?x = e binds (the innermost): its type unified, its dictionary the evidence
     (and (= cls-ip (first pred)) (seq *ip-givens*) (= :lit (first (prune (first (second pred)))))
          (some #(= (second (prune (first (second pred)))) (first %)) *ip-givens*))
@@ -7319,6 +7473,9 @@
               *defer-holes* holes? *holes* (atom []) *gres* (:gres (second tree))
               ;; round 54: the module's role annotations (type role T nominal ...), for Coercible's improvement
               *coercibles* (atom [])
+              *coercible-all* (atom [])
+              *own-tycons* (atom #{})
+              *datacons* (:datacons (second tree))
               ;; the top-level INLINE pragmas active in the -O0 Simplifier's phase (FinalPhase: AlwaysActive, ActiveAfter n)
               *inline-prags* (into {} (for [s sigs :let [sv (lval s)] :when (= 'InlineSig (con sv))
                                             :let [ip (arg sv 3) n (nm (arg sv 2))]
@@ -7353,6 +7510,7 @@
                 (doseq [fd @fds] (fam-decl! fd))
                 (doseq [tfi @tfis] (tyfam-inst! tfi)))
             _ (phase :data-class (doseq [t tycl] (case (con t) DataDecl (data-decl! m t) ClassDecl (class-decl! m t) nil)))
+            _ (roles! tycl @*roles*)
             ;; data family instances (TypeFamilies' data instance, top-level or associated): a data declaration of a
             ;; representation tycon whose constructors build the family applied to the instance's patterns
             _ (let [dfis (atom [])]
@@ -7515,6 +7673,7 @@
             ;; the deferred family equalities retried, as GHC's solver iterates to a fixed point; one still stuck is
             ;; left (trusted)
             _ (retry-implications! true)
+            _ (judge-coercibles!)
             ;; haskell-wrong-2-1224: a GADT pattern whose index nothing made known, so an unsigned binding, which GHC refuses
             ;; (the meta is untouchable under the pattern's given, GHC-25897); it was unified with the constructor's index
             ;; (still a meta, or a variable generalisation made of one, "tN")
