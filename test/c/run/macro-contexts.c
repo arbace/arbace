@@ -54,6 +54,14 @@ int k (int x) { return x + 100; }
 #define K1 k
 #define K2(x) k
 
+struct S { int (*k) (int); int n; };
+static int (fd) (int x) { return x + 200; }
+#define fd(x) (x)
+static int fe
+#undef EMPTY
+  (int);
+#define EMPTY()
+
 int
 main (void)
 {
@@ -85,5 +93,18 @@ main (void)
 #line 80
   (4);
   if (s != 104 || t != 104 || K1 (4) != 5 || K2 (1) (4) != 5) return 4;
+  /* a member's name, a declared function's */
+  struct S m = { k }, *p = &m;
+  int u = m.k
+#define UNUSED
+  (4), v = p->k
+#undef UNUSED
+  (4);
+  if (u != 104 || v != 104 || (fd) (4) != 204 || fe (4) != 304) return 5;
   return 0;
 }
+
+#define fe(x) (x)
+static int fe
+#define UNUSED
+  (int x) { return x + 300; }

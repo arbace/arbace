@@ -2336,7 +2336,10 @@ reads the resource.
   one is no invocation. Such a callee is printed parenthesized, as CS82 (b)'s: `(W)(4)`, and `(G)(4)`, `(H (1))(4)` where another
   macro's invocation gave the name, for the print has the directive elsewhere or not at all. The same reader reads C++'s sources
   (arbace.repr.cpp), and its converter writes `W` so too, `G` where the text loses a conditional line. The
-  preprocessor says which names these are (its `:kept`), wherever the macro was defined; a name painted in a header's macro too.
+  preprocessor says which names these are (its `:kept`), wherever the macro was defined; a name painted in a header's macro too. A
+  callee whose last name is one is parenthesized whole, `(a.op)(4)`, `(p->op)(4)`, C++'s `(n::f)(4)`; so is a function's name where it is
+  declared, `int (W)(int x)` (`^:c/paren-name` on the name). Where the forms have no place for it (an attribute's name, a keyword that is
+  a macro), C's read is refused by name (class `:kept-macro-name`), and C++'s declaration or statement is its text, `(T)` in it.
 
 ### 9.5 Errors
 

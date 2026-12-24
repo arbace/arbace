@@ -288,6 +288,28 @@
   [^long i]
   (boolean (and (seq (:kept *toks*)) (= "(" (tk (inc i))) (contains? (:kept *toks*) [(tok-off i) (tk i)]))))
 
+(def ^:dynamic *in-macro* "true while a macro node's own AST is converted (CP41 (b)): its nodes are not macro texts again" false)
+(def ^:dynamic *kept-done* "the kept names (kept-name?) a form or a kept text writes so that no macro takes them, a HashSet of [offset name]; nil: none in the file" nil)
+
+(defn- kept-done! [k] (when-let [^java.util.HashSet s *kept-done*] (.add s k)))
+
+(defn- kept-callee!
+  "Whether the last name of the callee `f` is one (kept-name?): the whole callee is parenthesized then, `(a.op)(4)`, `(n::f)(4)`."
+  [f]
+  (when *kept-done*
+    (when-let [[_ e] (rng f)]
+      (let [i (dec (long (tok-at e)))]
+        (when (and (>= i 0) (tk i) (kept-name? i)) (kept-done! [(tok-off i) (tk i)]) true)))))
+
+(defn- kept-open!
+  "A gap when a kept name in `b` to `e` stands in no form that says so (a class's `T`, `#if 1`, `(7)`; a declarator's, an attribute's): its
+  text says it."
+  [b e]
+  (when (and *kept-done* b e (not *in-macro*))
+    (doseq [[o _ :as k] (:kept *toks*)
+            :when (and (<= (long b) (long o)) (< (long o) (long e)) (not (.contains ^java.util.HashSet *kept-done* k)) (kept-name? (tok-at o)))]
+      (gap :kept-name "a macro's name left a name by a directive"))))
+
 (defn- text-cut
   "The text from `b` to `e`, counted under `why`; one that holds an #if without its #endif, or the reverse, is cut, as the print has no
   conditional: without its conditional lines and the groups not taken, the parts between them that have a token the parser read or an active
@@ -300,6 +322,7 @@
                                                       (zero? d) -1 ; an #else or #endif of one before
                                                       (= "endif" (:verb c)) (dec d)
                                                       :else d))) 0 cs)))]
+    (when *kept-done* (doseq [[o _ :as k] (:kept *toks*) :when (and (<= b (long o)) (< (long o) e))] (kept-done! k)))
     (when *texts* (swap! *texts* update (if whole? (keyword why) (keyword (str kind "/conditional-cut"))) (fnil inc 0)))
     (if whole? (text-at b e)
       (let [cuts (concat [[b b]] (map (fn [c] [(:off c) (:end c)]) cs) [[e e]])
@@ -426,7 +449,6 @@
   [n]
   (boolean (some #(= "<scratch space>" (get-in % [:range :begin :spellingLoc :file])) (tree-seq #(seq (:inner %)) :inner n))))
 
-(def ^:dynamic *in-macro* "true while a macro node's own AST is converted (CP41 (b)): its nodes are not macro texts again" false)
 
 (declare mk macro-form*)
 
@@ -1399,10 +1421,8 @@
                      (= (get-in sf [:range :end :offset]) (get-in (first (kids sf)) [:range :end :offset])))
               ;; an implicit conversion through a conversion function: the object as written
               (ex (first (kids sf)))
-              (callee-form (let [x (binding [*call-end* (when-not (macro-node? n) (second (rng n)))] (ex f)) [b] (when (symbol? x) (rng f))]
-                             (if (and b (= (kind f) (kind sf)) (= (long b) (tok-off (tok-at b))) (kept-name? (tok-at b)))
-                               (vary-meta x assoc :c/paren true)
-                               x))
+              (callee-form (let [x (binding [*call-end* (when-not (macro-node? n) (second (rng n)))] (ex f))]
+                             (if (and (kept-callee! f) (instance? arbace.lang.IObj x)) (vary-meta x assoc :c/paren true) x))
                            (exs (args-of as)))))
           "CXXOperatorCallExpr"
           (let [op (operator-of n)
@@ -1688,7 +1708,7 @@
                       (apply list 'cpp/catch pv (compound-forms body)))))])
         "DeclStmt" (gap :decl "a declaration as a statement")
         (if (or (.endsWith k "Expr") (.endsWith k "Operator") (.endsWith k "Literal") (contains? transparent k))
-          [(expr-stmt (ex n))]
+          (let [x (ex n) [b e] (rng n)] (kept-open! b e) [(expr-stmt x)])
           [(text-form n k true)])))
       (catch arbace.lang.ExceptionInfo e
         (when (and *texts* (:cpp/gap (ex-data e))) (reset! *texts* t0)) ; the texts inside it are in its own
@@ -3009,6 +3029,7 @@
   "The forms `fs` of the declaration `n`, when its head says the same in the source and in the print (the accounting rule); else a gap."
   [n covered fs d0]
   (let [r (head-accounted n covered fs)]
+    (when (and *kept-done* (not (#{"NamespaceDecl" "LinkageSpecDecl" "ExportDecl"} (kind n)))) (let [b (decl-begin n) e (decl-end n)] (when (and b e) (kept-open! (tok-off b) (inc (tok-off (dec (long e))))))))
     (when-not (or covered *in-macro* (#{"NamespaceDecl" "LinkageSpecDecl" "ExportDecl"} (kind n))) (attrs-accounted n r d0))
     r))
 
@@ -3761,6 +3782,7 @@
                                      :let [m (re-find #"^#\s*line\s+(\d[\d']*)" (:text d))] :when m]
                                  [(:end d) (Long/parseLong (str/replace (second m) "'" ""))]))]
       (binding [*text-ends* (java.util.IdentityHashMap.)
+                *kept-done* (when (seq (:kept *toks*)) (java.util.HashSet.))
                 *head-scans* (HashMap.)
                 *module-lines* (filter :module *directives*)
                 *all-directives* (into (sorted-map) (map (juxt :off identity) (remove :module *directives*)))
