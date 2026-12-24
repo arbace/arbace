@@ -3833,12 +3833,14 @@
         ;; sequence, a user-defined one among them, [over.best.ics]; resolve-overload*, analyze-call, method-call); a lambda's with
         ;; a lambda-capture of a type neither the closure, a class derived from it nor a reference to such, the substitution's
         ;; failure ([expr.prim.lambda.closure]/5), cx-xobj-lambda-check!)
-        xobj-stat (when (and (checking?) cid (:isExplicitObjectParameter (first pn)))
+        ;; (cpp-loud-1224, the code generator: kept so too, every one but a defaulted function's, whose parameter is the implicit one's
+        ;; twin: by value, deduced (`this auto &&self`) and named in a body had been refused, a lambda's "no operator()")
+        xobj-stat (when (and cid (:isExplicitObjectParameter (first pn)) (or (checking?) (not (:explicitlyDefaulted n))))
                     (let [o (first (:ps ty))]
                       (cx-xobj-lambda-check! cid o)
                       ;; (cpp-sema-rest3: and a reference to a class named in the body, `int get_ratio(this const t1& x) { return
                       ;; x.m_ratio; }`, the class's members then all declared: torture/accessor-fixits-9-xobj.C's `ptr_1->ratio`)
-                      (when (or (not (and (abi/ref? o) (abi/class? (abi/unq (:to o)))))
+                      (when (or (not (checking?)) (not (and (abi/ref? o) (abi/class? (abi/unq (:to o)))))
                                 (and (:name (first pn)) body (map? o) (not (re-find #":k :(tparam|auto|dep|tdep|texpr|pack-exp)" (pr-str o)))))
                         o)))
         xobj (when (and cid (:isExplicitObjectParameter (first pn)) (not xobj-stat))
@@ -14686,7 +14688,7 @@
                  (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
-                  (field-node (var-node sid) (:cls (:lambda ctx)) (:i e))
+                  (field-node (let [o (var-node sid) c (:cls (:lambda ctx))] (if (or (checking?) (= c (class-id (:ty o)))) o (to-base-lv o c))) (:cls (:lambda ctx)) (:i e))
                   (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e))))
       :field (let [tc (some-> (:fn-id ctx) fnd :cls)]
                ;; (cpp-rind, the checker: [expr.prim.id.general]/3 (C++23 /4), a non-static data member named outside an
@@ -16868,10 +16870,15 @@
                                   (not (header-node? (some-> *at* deref))))
                          (fail :call "cannot call member function '" (:name (first ts)) "' without object (an explicit object member function)"))))
                  ;; the function templates' specializations their deduction from the arguments declares
-                 tcands (when-let [h (:call-candidates @hooks)] (h ctx callee args))
+                 ;; (cpp-loud-1224, the code generator: an unqualified call in a member function gives a template with an explicit object
+                 ;; parameter `*this` to deduce from, [over.call.func]/3)
+                 tcands (when-let [h (:call-candidates @hooks)]
+                          (h (if (and (not (checking?)) (:implicit-this callee) (not (:obj callee)) (:this-type ctx) (seq (:tmpls callee)))
+                               (assoc ctx :xobj-obj (fn [] (deref-node (this-expr ctx)))) ctx)
+                             callee args))
                  ms (mapv fnd (concat (:fns callee) tcands))
                  obj (:obj callee)
-                 any-method (some #(and (:cls %) (not (:static %))) ms)
+                 any-method (some #(and (:cls %) (or (not (:static %)) (and (not (checking?)) (:xobj-static %)))) ms)
                  obj (or obj (when (and (:implicit-this callee) any-method (:this-type ctx)) (cx-via (deref-node (this-expr ctx)) (:cx-qcls callee))))
                  ;; (cpp-s8: a hidden friend only by ADL, friend-visible?)
                  ;; (queue 367-2 (a), the code generator: a specialization of one of the call's templates is its candidate through
@@ -18132,8 +18139,35 @@
           (and (= c \,) (zero? d)) (recur (inc i) d (inc i) (conj out (str/trim (subs s start i))))
           :else (recur (inc i) d start out))))))
 
-(defn- capture-intro [^String text]
-  (let [b (.indexOf text "[")]
+(defn- blank-literals
+  "cpp-loud-1224, the code generator: `s` with its comments and its string and character literals blanked, its length kept."
+  [^String s]
+  (str/replace s #"(?s)/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\])*\"|(?<![0-9A-Fa-f])'(?:\\.|[^'\\])*'" (fn [m] (str/replace m #"[^\n]" " "))))
+
+(defn- split-captures
+  "The captures of a lambda's introducer `s`, its text without the brackets: split-top's; for the code generator (cpp-loud-1224) by a scan
+  that takes `->`, `<=`, `<<` and `>=` for no brackets, nor a `<` inside parentheses or with no `>` after it: `[x = w(this->a), y = 2]` had
+  been one capture, y refused."
+  [^String s]
+  (if (checking?) (split-top s)
+    (let [n (count s)
+          part (fn [out a b] (let [p (str/trim (subs s a b))] (if (seq p) (conj out p) out)))]
+      (loop [i 0 d 0 angle 0 start 0 out []]
+        (if (>= i n) (part out start n)
+          (let [c (.charAt s i) c2 (when (< (inc i) n) (.charAt s (inc i)))]
+            (cond
+              (or (and (= c \-) (= c2 \>)) (and (= c \<) (#{\< \=} c2)) (and (= c \>) (= c2 \=))) (recur (+ i 2) d angle start out)
+              (#{\( \[ \{} c) (recur (inc i) (inc d) angle start out)
+              (#{\) \] \}} c) (recur (inc i) (dec d) angle start out)
+              (pos? d) (recur (inc i) d angle start out)
+              (and (= c \<) (str/index-of s ">" i)) (recur (inc i) d (inc angle) start out)
+              (and (= c \>) (pos? angle)) (recur (inc i) d (dec angle) start out)
+              (and (= c \,) (zero? angle)) (recur (inc i) d angle (inc i) (part out start i))
+              :else (recur (inc i) d angle start out))))))))
+
+(defn- capture-intro [^String text0]
+  (let [text (if (checking?) text0 (blank-literals text0))
+        b (.indexOf text "[")]
     (loop [i (inc b) d 1]
       (let [c (.charAt text i)]
         (cond (= c \[) (recur (inc i) (inc d))
@@ -18148,14 +18182,17 @@
         lid (:cls lam)
         caps (:caps lam)
         encl (:encl lam)
-        obj (deref-node {:op :this :ty (:this-type ctx) :cat :pr})]
+        ;; (cpp-loud-1224, the code generator: through the explicit object parameter where there is one, entity-expr's :capfield)
+        obj (if (and (not (checking?)) (:xobj-self ctx) (nil? (:this-type ctx)))
+              (let [o (var-node (:xobj-self ctx))] (if (= lid (class-id (:ty o))) o (to-base-lv o lid)))
+              (deref-node {:op :this :ty (:this-type ctx) :cat :pr}))]
     (if-let [i (get @caps k)]
       (let [f (nth (:fields (abi/cls lid)) i)] (cond (not= :this k) (field-node obj lid i)
                                                                ;; (cpp-diff-1223, the code generator: `[*this]`, the member is the object's
                                                                ;; copy, [expr.prim.lambda.capture]/10, and `this` its address, /13)
                                                                (:star f) (let [e (field-node obj lid i)] {:op :addr :e e :ty (abi/ptr (:ty e)) :cat :pr})
                                                                :else (rv (field-node obj lid i))))
-      (let [_ (when (some-> (:sealed lam) deref)
+      (let [_ (when (and (some-> (:sealed lam) deref) (or (checking?) (get (:explicit lam) k) (:default lam))) ; (else a constant, below)
                 ;; (CP290 (a): a generic lambda's closure object is made where the lambda is; a capture its call operator's
                 ;; specialization finds that the definition's scan did not is refused, not added to an object already built)
                 (fail :lambda "a capture of a generic lambda its definition did not name: " (if (= :this k) "this" (:name (var* k)))))
@@ -18223,7 +18260,7 @@
             (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname (:name v))))
             (swap! caps assoc k i)
             (swap! (:inits lam) conj [i (cond
-                                          (= :ref mode) {:i :bind :e src}
+                                          (= :ref mode) (cond-> {:i :bind :e src} (not (checking?)) (assoc :captures true))
                                           ;; (cpp-sema-rest3, the checker: an array captured by copy, its closure member's elements
                                           ;; each direct-initialized from the array's corresponding element, [expr.prim.lambda.capture]/15:
                                           ;; an element of class type by its constructor chosen for an lvalue of the element type, its
@@ -18239,7 +18276,8 @@
                                           ;; (cpp-diff-1223: the code generator's: the same paragraph)
                                           (and (abi/arr? (abi/unq ft)) (abi/arr? (abi/unq (:ty src)))) (let [ec (array-elem-class ft)]
                                             (if (and ec (not (trivial-copy? ec))) (array-copy-init encl ft src :direct) {:i :copy-bytes :e src}))
-                                          :else (init-for ft src encl :copy))])
+                                          (or (checking?) (map? k) (not (abi/scalar? (abi/unq ft)))) (init-for ft src encl :copy)
+                                          :else (assoc (init-for ft src encl :copy) :captures true))])
             (field-node obj lid i))))))))
 
 (declare cx-fnset-lv)
@@ -18294,7 +18332,9 @@
 ;; parenthesized initializer, `ts (args...)`, and an init-capture pack, `...args = e`; a braced one is left to the slice.
 (defn- cx-init-capture-item [it]
   (if-not (checking?)
-    (when-let [[_ amp nm] (re-matches #"(?s)(&?)\s*\.\.\.\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)] {:amp amp :nm nm :pack true :form :eq})
+    (or (when-let [[_ amp nm] (re-matches #"(?s)(&?)\s*\.\.\.\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)] {:amp amp :nm nm :pack true :form :eq})
+        ;; (cpp-loud-1224, the code generator: `x(e)` and `x{e}`, refused as captures of x(e) before)
+        (when-let [[_ amp dots nm] (re-matches #"(?s)(&?)\s*(\.\.\.)?\s*([A-Za-z_][A-Za-z_0-9]*)\s*[({].*" it)] {:amp amp :nm nm :pack (some? dots) :form :direct}))
     (or (when-let [[_ amp nm] (re-matches #"(?s)(&?)\s*\.\.\.\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)] {:amp amp :nm nm :pack true :form :eq})
         (when-let [[_ amp dots nm inner] (re-matches #"(?s)(&?)\s*(\.\.\.)?\s*([A-Za-z_][A-Za-z_0-9]*)\s*\((.*)\)\s*" it)]
           {:amp amp :nm nm :pack (some? dots) :form :paren :inner inner})
@@ -18310,7 +18350,9 @@
   [lctx fs ic node]
   (let [{:keys [amp nm pack form inner]} ic
         encl (:encl (:lambda lctx))]
-    (cond (not (checking?)) (init-capture-pack! lctx fs amp nm node)
+    (cond (not (checking?))
+          (let [node (if (and (= "InitListExpr" (:kind node)) (= 1 (count (kids node)))) (first (kids node)) node)]
+            (if pack (init-capture-pack! lctx fs amp nm node) (init-capture! lctx fs amp nm node nil (if (= :eq form) :copy :direct))))
           (or (= :brace form) (nil? node) (and (= :paren form) (str/blank? inner)))
           (fail :lambda "capture of " nm)
           pack
@@ -18363,6 +18405,21 @@
                            k (gen-capture-keys scope nm)]
                        [k (if byref :ref :copy)]))))
 
+(defn- lambda-specs
+  "cpp-loud-1224, the code generator: [the specifiers, the trailing return type or nil] of a lambda's `head`, its text before the body: what
+  follows the introducer, comments and everything in parentheses, brackets and braces blanked, up to the `->` outside them. The whole
+  head had been searched: `[g = w(this->a)](int q) mutable -> int` had taken the init-capture's `->` for the return type's."
+  [^String head]
+  (let [h (blank-literals head)
+        n (count h) sb (StringBuilder.)
+        end (loop [i 0 d 0 intro false]
+              (if (>= i n) nil
+                (let [c (.charAt h i) up (contains? #{\( \[ \{} c) down (contains? #{\) \] \}} c) d2 (cond up (inc d) down (dec d) :else d)]
+                  (cond (and (= c \-) (zero? d) intro (< (inc i) n) (= \> (.charAt h (inc i)))) i
+                        :else (do (.append sb (if (or (not intro) (and (pos? d) (pos? d2))) \space c))
+                                  (recur (inc i) d2 (or intro (and down (zero? d2)))))))))]
+    [(str sb) (when end (not-empty (str/trim (subs h (+ (long end) 2)))))]))
+
 (defn- lambda-nx?
   "Review CT2: whether a lambda's head (its text before the body) declares the call operator noexcept, by the
   lambda-declarator's noexcept-specifier alone ([expr.prim.lambda.general]/1): read after the parameter clause's own
@@ -18404,6 +18461,81 @@
         rest (when e (let [r (subs h e) a (some-> (re-find #"(?s)^(.*?)(?:->|\brequires\b)" r) second)] (or a r)))]
     (boolean (when (and rest (re-find #"\bnoexcept\b" rest)) (binding [*nx-strict* ::own] (noexcept-of scope rest))))))
 
+(defn- capture-constant
+  "The node of the constant that the variable `v` captured by a lambda is, when naming it for its value is no odr-use ([basic.def.odr]/5 with
+  [expr.const]/4): of an integral or enumeration type const with a constant initializer, a constexpr one of another scalar type; else nil."
+  [encl v]
+  (let [t (:ty v) u (when (map? t) (abi/unq t))]
+    (when (and u (:c t) (not (:v t)) (not (abi/ref? t)) (:init-node v))
+      (try (if (abi/class? u)
+             ;; (a constexpr object, for a member of it named for its value, `c.v`)
+             (when (:constexpr v) (when-let [o (ce-object t (init-for u (analyze encl (:init-node v)) encl :copy))] {:object o}))
+             (when (or (abi/integral? u) (abi/enum? u) (:constexpr v))
+             (let [i (init-for u (analyze encl (:init-node v)) encl :copy)
+                   x (when (= :expr (:i i)) (:e i))]
+               (cond (nil? x) nil
+                     (abi/ptr? u) (when (= [:null] (static-address x)) {:op :null :ty u :cat :pr})
+                     (or (abi/arith? u) (abi/enum? u)) (some-> (ce-try x true) (assoc :ty u))))))
+           (catch arbace.lang.ExceptionInfo _ nil)))))
+
+(defn- drop-constant-captures!
+  "cpp-loud-1224, the code generator: the body `tb` of the lambda of `lctx` with the constants a capture-default had captured that are named
+  for their values alone put in their places, and their closure members taken out: they are not odr-used, so not captured
+  ([expr.prim.lambda.capture]/7-8): `const int k = 3; sizeof([=] { return k; })` is 1, it had been 4. A discarded `k;` too."
+  [lctx tb]
+  (let [lam (:lambda lctx) lid (:cls lam) caps @(:caps lam)
+        consts (into {} (for [[k i] caps :when (and (integer? k) (not (contains? (:explicit lam) k)))
+                              :let [c (capture-constant (:encl lam) (var* k))] :when c] [i c]))]
+    ;; (a static local's initializer is kept elsewhere: left as it was)
+    (if (or (empty? consts) (seq @(:statics lctx))) tb
+      (let [fld (fn [e] (when (and (map? e) (= :field (:op e)) (= lid (:cls e)) (contains? consts (:i e))) (:i e)))
+            cap (fn [e] (when (map? e)
+                          (or (fld e) (when (and (= :deref (:op e)) (= :load (:op (:e e))) (:raw (:e (:e e)))) (fld (:e (:e e)))))))
+            whole (fn [e] (let [i (cap e)] (when (and i (not (:object (get consts i)))) i)))
+            ;; [the captured object's index, its member's constant] of a data member of a constant object
+            member (fn [e] (when (and (map? e) (= :field (:op e)) (not (:raw e)) (cap (:obj e)) (not (abi/ref? (:ty e))))
+                             (let [o (:object (get consts (cap (:obj e)))) x (when o (ce-field-value o (:i e))) t (abi/unq (:ty e))]
+                               (when (and (number? x) (or (abi/arith? t) (abi/enum? t)))
+                                 [(cap (:obj e)) (if (abi/floating? t) {:op :float :v (double x) :ty t :cat :pr} {:op :int :v (long x) :ty t :cat :pr})]))))
+            skip #{:ty :scope :node :set :tset}
+            bad (java.util.HashSet.)]
+        (letfn [(look [x] (cond (cap x) (.add bad (cap x))
+                                ;; (what a lambda in the body captures by name is odr-used here, [expr.prim.lambda.capture]/8)
+                                (and (map? x) (:captures x)) (look (if (= :load (:op (:e x))) (:e (:e x)) (:e x)))
+                                (and (map? x) (= :load (:op x)) (not (:raw (:e x)))) (value (:e x))
+                                (and (map? x) (= :expr (:s x))) (value (:e x))
+                                (map? x) (doseq [[k v] x :when (not (skip k))] (look v))
+                                (sequential? x) (doseq [y x] (look y))))
+                (value [e] (cond (or (whole e) (member e)) nil
+                                 (and (map? e) (= :cond (:op e)) (= :lv (:cat e))) (do (look (:c e)) (value (:then e)) (value (:else e)))
+                                 (and (map? e) (= :comma (:op e)) (= :lv (:cat e))) (do (look (:l e)) (value (:r e)))
+                                 :else (look e)))]
+          (look tb))
+        (let [gone (set (remove #(.contains bad %) (keys consts)))
+              new-i (fn [i] (- (long i) (count (filter #(< (long %) (long i)) gone))))]
+          (if (empty? gone) tb
+            (letfn [(has? [e] (cond (cap e) (contains? gone (cap e))
+                                    (member e) (contains? gone (first (member e)))
+                                    (and (map? e) (= :cond (:op e)) (= :lv (:cat e))) (or (has? (:then e)) (has? (:else e)))
+                                    (and (map? e) (= :comma (:op e)) (= :lv (:cat e))) (has? (:r e))))
+                    (load-of [e] (cond (not (has? e)) {:op :load :e (put e) :ty (abi/unq (:ty e)) :cat :pr}
+                                       (cap e) (get consts (cap e))
+                                       (member e) (second (member e))
+                                       (= :cond (:op e)) (assoc e :c (put (:c e)) :then (load-of (:then e)) :else (load-of (:else e)) :ty (abi/unq (:ty e)) :cat :pr)
+                                       :else (assoc e :l (put (:l e)) :r (load-of (:r e)) :ty (abi/unq (:ty e)) :cat :pr)))
+                    (put [x] (cond (and (map? x) (= :load (:op x)) (not (:raw (:e x))) (has? (:e x))) (load-of (:e x))
+                                   (and (map? x) (= :expr (:s x)) (has? (:e x))) (assoc x :e (load-of (:e x)))
+                                   (map? x) (let [y (reduce-kv (fn [m k v] (if (or (skip k) (not (coll? v))) m (assoc m k (put v)))) x x)]
+                                              (if (and (= :field (:op y)) (= lid (:cls y))) (update y :i new-i) y))
+                                   (vector? x) (with-meta (mapv put x) (meta x))
+                                   (sequential? x) (with-meta (apply list (map put x)) (meta x))
+                                   :else x))]
+              (let [r (put tb) keep? #(not (contains? gone %))]
+                (abi/update-cls! lid update :fields (fn [fs] (vec (for [f fs :when (keep? (:i f))] (update f :i new-i)))))
+                (swap! (:caps lam) #(into {} (for [[k i] % :when (keep? i)] [k (new-i i)])))
+                (swap! (:inits lam) #(vec (for [[i x] % :when (keep? i)] [(new-i i) x])))
+                r))))))))
+
 (defn- lambda-expr [ctx n]
   (if (:_glam (first (kids n)))
     (generic-lambda-expr ctx n)
@@ -18415,13 +18547,16 @@
         text (or (some-> (:_head n) (str/replace #"\*\s+this\b" "*this")) (node-text n))
         intro (capture-intro text)
         head (if (:_head n) text (subs text 0 (max 0 (- (long (get-in body [:range :begin :offset])) (long (get-in n [:range :begin :offset]))))))
-        mutable (boolean (re-find #"\)\s*mutable\b" head))
+        [specs trail] (when-not (checking?) (lambda-specs head))
+        mutable (boolean (if (checking?) (re-find #"\)\s*mutable\b" head) (re-find #"\bmutable\b" specs)))
+        ;; (cpp-loud-1224, the code generator: a static call operator, [expr.prim.lambda.closure]/5 of C++23, has no object)
+        static? (boolean (and specs (re-find #"\bstatic\b" specs)))
         pn (param-nodes md)
         _ (when (some #(re-find #"\bauto\b" (get-in % [:type :qualType] "")) pn) (fail :generic-lambda "a generic lambda"))
         ps (mapv #(resolve-type (:scope ctx) (get-in % [:type :qualType])) pn)
         qt (get-in md [:type :qualType])
         ret (if (re-find #"^auto\s*\(" qt)
-              (if-let [[_ r] (re-find #"->\s*(.+?)\s*$" head)] (resolve-type (:scope ctx) r) {:k :auto})
+              (if-let [[_ r] (if (checking?) (re-find #"->\s*(.+?)\s*$" head) (when trail [nil trail]))] (resolve-type (:scope ctx) r) {:k :auto})
               (:ret (resolve-type (:scope ctx) qt)))
         encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
         inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
@@ -18457,10 +18592,11 @@
                                                       (and (checking?) (>= (long *cxx-year*) 17)
                                                            (re-find #"\)[^(){}\[\]]*\bnoexcept\b(?!\s*\()|\)[^(){}\[\]]*\bnoexcept\s*\(\s*true\s*\)" (str/replace head #"/\*.*?\*/|//[^\n]*" "")))
                                                       (assoc :nx true))
-                                                :cq (not mutable) :param-names (mapv :name pn)}
+                                                :cq (not (or mutable static?)) :param-names (mapv :name pn)}
+                                               (when static? {:static true})
                                                ;; (cpp-p2564, the checker: the call operator's default arguments, as a function's,
                                                ;; [expr.prim.lambda.closure]/3: consteval-prop1.C's `[] (int u = undef ()) {...}()`)
-                                               (when (and (checking?) (some #(seq (kids %)) pn))
+                                               (when (some #(seq (kids %)) pn) ; (cpp-loud-1224, the code generator's too: "no operator()")
                                                  {:defaults (mapv (fn [p] (first (remove #(str/ends-with? (str (:kind %)) "Attr") (kids p)))) pn)})))
         ;; (cpp-sema-misc, the checker: [expr.prim.lambda.closure]/3 with [over.match.viable]/3, a non-generic lambda's trailing
         ;; requires-clause in a template's instance, surely not satisfied: the call operator is no viable function, and no
@@ -18476,7 +18612,7 @@
         _ (when unsat (abi/update-cls! id assoc :cx-unsat-callop true))
         _ (swap! *order* conj [:fn fid])
         ;; the captures written
-        items (if (str/blank? intro) [] (split-top intro))
+        items (if (str/blank? intro) [] (split-captures intro))
         default (some #(case % "=" :copy "&" :ref nil) items)
         ;; (cpp-sema-rest5, the checker: the capture-default, the simple captures and the mutability kept in the lambda's scope,
         ;; for decltype((x)) of an entity it would capture by copy, cx-decltype-closure-type)
@@ -18492,7 +18628,7 @@
                                ps))
         ;; (review N2a: the lambda-declarator's noexcept judged with its parameters in scope, noexcept(noexcept(sq(x))))
         _ (upd-fn! fid assoc :lambda-nx (lambda-nx? fs head))
-        lctx {:scope fs :fn-id fid :this-type (abi/ptr (cond-> t (not mutable) (assoc :c true))) :statics (atom []) :lambda lam}
+        lctx {:scope fs :fn-id fid :this-type (when-not static? (abi/ptr (cond-> t (not mutable) (assoc :c true)))) :statics (atom []) :lambda lam}
         explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "=")) :when (not (cx-init-capture-item it))
                                 :let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]]
                             (cond (= nm "this")
@@ -18530,6 +18666,7 @@
                          ;; (cpp-loud-1224, the code generator: the body is potentially evaluated in an unevaluated operand too, [expr.context]/1:
                          ;; `sizeof([=] { return v; })` had captured nothing, 1 for 4)
                          *unevaluated* (if (checking?) *unevaluated* false)] (stmt lctx body))
+        body-s (if (checking?) body-s (drop-constant-captures! lctx body-s))
         ret (:ret (:ty (fnd fid)))
         ret (if (= :auto (:k ret)) abi/void ret)
         _ (upd-fn! fid #(-> % (assoc-in [:ty :ret] ret) (assoc :params pids :tbody body-s :nrvo (nrvo-var body-s) :statics @(:statics lctx))))
@@ -18617,6 +18754,58 @@
              :when (and (map? x) (#{"VarDecl" "ParmVarDecl" "BindingDecl" "DecompositionDecl"} (:kind x)) (:name x))]
          (:name x))))
 
+(defn- free-names
+  "cpp-loud-1224, the code generator: the names a generic lambda's `body` uses from outside itself, in the order written, and :this:
+  glam-names less the body's own, scope by scope. A name declared anywhere in the body had been the body's everywhere (`[=](auto z) { int r
+  = g; { int g = 1; } }` did not capture g, and its specialization was refused), and the captures written in a nested lambda's
+  introducer (`[&g](int q) {...}`), which are uses of the enclosing scope's names, had not been seen."
+  [body params]
+  (let [out (java.util.ArrayList.) seen (java.util.HashSet.)
+        use! (fn [env x] (when (and (not (contains? env x)) (.add seen x)) (.add out x)))
+        scoped #{"CompoundStmt" "ForStmt" "CXXForRangeStmt" "IfStmt" "WhileStmt" "SwitchStmt" "CXXCatchStmt"}]
+    (letfn [(kids* [env x] (reduce walk env (node-children x)))
+            (lambda [env x]
+              (let [ks (kids x) rd (first ks) body (last ks)
+                    text (or (some-> (:_head x) (str/replace #"\*\s+this\b" "*this")) (node-text x))
+                    items (let [i (capture-intro text)] (if (str/blank? i) [] (split-captures i)))
+                    own (keep (fn [it] (second (re-matches #"(?s)&?\s*(?:\.\.\.)?\s*([A-Za-z_]\w*)\s*[={(].*" it))) items)
+                    md (first (filter #(= "CXXMethodDecl" (:kind %)) (kids rd)))]
+                (doseq [it items :when (not (#{"&" "="} it))]
+                  (cond (re-matches #"\*?\s*this" it) (use! env :this)
+                        :else (when-let [[_ nm] (re-matches #"&?\s*([A-Za-z_]\w*)\s*(?:\.\.\.)?" it)] (use! env nm))))
+                (reduce walk env (butlast (rest ks)))
+                (walk (into (into env own) (keep :name (concat (:params (:_glam rd)) (when md (param-nodes md))))) body)
+                env))
+            (uneval [env x] (cond (and (map? x) (= "LambdaExpr" (:kind x))) (lambda env x)
+                                  (map? x) (doseq [k (node-children x)] (uneval env k))
+                                  (sequential? x) (doseq [k x] (uneval env k)))
+              env)
+            (walk [env x]
+              (if-not (map? x)
+                (if (sequential? x) (reduce walk env x) env)
+                (let [k (:kind x)]
+                  (cond
+                    (#{"UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "RequiresExpr"} k) (uneval env (node-children x))
+                    (= "SizeOfPackExpr" k) env
+                    (= "LambdaExpr" k) (lambda env x)
+                    ;; (a local class's members name no automatic variable of the enclosing function, [class.local]/1, and their `this` is theirs)
+                    (= "CXXRecordDecl" k) env
+                    (= "CXXThisExpr" k) (do (use! env :this) env)
+                    (= "DeclRefExpr" k)
+                    (do (let [nm (get-in x [:referencedDecl :name])]
+                          (when (and (not (:qualifier x)) (not (:globalQualifier x)) (string? nm) (seq nm)) (use! env nm)))
+                        (kids* env x) env)
+                    ;; (a declared name is in scope in its own initializer, [basic.scope.pdecl]/1)
+                    (#{"VarDecl" "ParmVarDecl" "BindingDecl" "DecompositionDecl" "EnumConstantDecl" "FunctionDecl"} k)
+                    (let [env (into (if (:name x) (conj env (:name x)) env)
+                                    (when (= "DecompositionDecl" k) (keep #(when (= "BindingDecl" (:kind %)) (:name %)) (:inner x))))]
+                      (when (not= "FunctionDecl" k) (kids* env x))
+                      env)
+                    (scoped k) (do (kids* env x) env)
+                    :else (kids* env x)))))]
+      (walk (set params) body))
+    (vec out)))
+
 (defn- placeholder-concept
   "cpp-shared-ptr-1223, [dcl.spec.auto]/1: the type-constraint written before a parameter's `auto`, with its template arguments, in
   brackets that nest (`n::Pr<n::pair<int, int>> auto x`, whose call operator had dropped out), or nil."
@@ -18652,7 +18841,9 @@
         text (or (some-> (:_head n) (str/replace #"\*\s+this\b" "*this")) (node-text n))
         intro (capture-intro text)
         head (if (:_head n) text (subs text 0 (max 0 (- (long (get-in body [:range :begin :offset])) (long (get-in n [:range :begin :offset]))))))
-        mutable (boolean (re-find #"\)\s*mutable\b" head))
+        [specs trail] (when-not (checking?) (lambda-specs head))
+        mutable (boolean (if (checking?) (re-find #"\)\s*mutable\b" head) (re-find #"\bmutable\b" specs)))
+        static? (boolean (and specs (re-find #"\bstatic\b" specs)))
         ;; the invented template parameters ([dcl.fct]/22: one for each placeholder of a parameter's type)
         explicit-tps (vec (:tparams glam))
         inv (atom 0)
@@ -18678,7 +18869,7 @@
                                    (:_invtc p) (assoc :_tc (vec (str/split (str/trim (str/replace (:_invtc p) #"<.*$" "")) #"::"))
                                                       :_tcargs (str/includes? (:_invtc p) "<") :_tctext (:_invtc p)))))
         trm (re-matcher #"->\s*(.+?)\s*$" head)
-        tr (when (.find trm) (.group trm 1))
+        tr (if (checking?) (when (.find trm) (.group trm 1)) trail)
         ;; (cpp-headers-2-1224: without the requires-clause after it, `-> int requires true`, "int requires true" no type and the call
         ;; operator dropped out: its keyword the first outside brackets)
         tr (if (and tr (:trc glam))
@@ -18692,9 +18883,10 @@
         ;; cx-explain-node: cpp1y/lambda-generic-ice5.C's `Void<(decltype(of_type_X)::foo(f), 0)>`)
         tr-loc (when (and tr (checking?) (get-in n [:range :begin :offset]))
                  {:offset (+ (long (get-in n [:range :begin :offset])) (.start trm 1)) :file (get-in n [:range :begin :file])})
-        qt (str (or tr "auto") " (" (str/join ", " (map #(get-in % [:type :qualType]) pn)) ")" (when-not mutable " const"))
+        qt (str (or tr "auto") " (" (str/join ", " (map #(get-in % [:type :qualType]) pn)) ")" (when-not (or mutable static?) " const"))
         pattern (cond-> {:kind "CXXMethodDecl" :name "operator()" :type {:qualType qt} :inline true
                          :inner (conj (vec (map #(dissoc % :_inv :_invpack :_invtc) pn)) body) :_b (:_b n)}
+                  static? (assoc :storageClass "static")
                   ;; (cpp-tpl2, the checker: its trailing requires-clause, the parser's :_glam :trc; cpp-shared-ptr-1223: the code
                   ;; generator's too, which had dropped both clauses without a word)
                   (:trc glam) (assoc :trailingRequiresClause (:trc glam))
@@ -18726,7 +18918,7 @@
         k (long (or (get @*lambda-counts* ckey) 0))
         _ (swap! *lambda-counts* assoc ckey (inc k))
         _ (when ul? (abi/update-cls! id assoc :mname (str "Ul" (abi/mangle-params sps) "E" (if (zero? k) "" (dec k)) "_") :ul [sps k]))
-        items (if (str/blank? intro) [] (split-top intro))
+        items (if (str/blank? intro) [] (split-captures intro))
         default (some #(case % "=" :copy "&" :ref nil) items)
         fs (new-scope :fn (:scope ctx))
         lam {:cls id :caps (atom {}) :inits (atom []) :default default :encl ctx :explicit {} :sealed (atom false)}
@@ -18765,10 +18957,10 @@
                 (capture-field lctx (if (#{"this" "*this"} nm) :this (:id (first (filter #(= :var (:e %)) (lookup (:scope ctx) nm)))))))))))
         ;; the implicit captures of a capture-default: what the body names, in order
         _ (when default
-            (let [own (into (glam-declared body) (keep :name pn))
+            (let [own (if (checking?) (into (glam-declared body) (keep :name pn)) #{})
                   caps-by-name (set (keys (:names fs)))
                   [inside outside] (when-not (checking?) (expansion-names body))]
-              (doseq [x (glam-names body)]
+              (doseq [x (if (checking?) (glam-names body) (free-names body (keep :name pn)))]
                 (if (= :this x)
                   (when (:this-type ctx) (capture-field lctx :this))
                   (when-not (or (own x) (caps-by-name x))
@@ -23308,7 +23500,7 @@
         ctx (cond-> {:scope fs :fn-id fid :this-type this-t :statics (atom []) :saw-return (atom false)} glam (assoc :lambda glam)
               ;; (cpp-sema-rest5, the checker: a lambda's call operator with an explicit object parameter, its captures named
               ;; through that parameter, [expr.prim.lambda.capture]/11 with [over.call.func]/? (P0847R7): entity-expr's :capfield)
-              (and (checking?) glam (:xobj-static f) (first pids)) (assoc :xobj-self (first pids)))]
+              (and glam (:xobj-static f) (first pids)) (assoc :xobj-self (first pids)))]
     (binding [*cutoff* (cond glam (long (:glam-cutoff (abi/cls cls))) cls (if (checking?) (long (or (:cx-lam-cutoff (abi/cls cls)) Long/MAX_VALUE)) Long/MAX_VALUE) :else (max (long cut) (long (or (:_b (:body f)) 0))))
               *src* (or (:src f) *src*)]
       (let [trace (fn [g] (if (System/getenv "CPP_HDR_TRACE")
