@@ -62,6 +62,12 @@ cppi_extract() {
 # c-options-cpp-1223 (main's third rulings, built as recommended, not ruled by the user): C's table's instrumentation row besides the
 # sanitizers (arbace.repr.c.host/option-rules, :instr: calls the program does not make, files it does not write), refused by name
 cppi_instr='^(-finstrument-functions.*|-fprofile-arcs|-ftest-coverage|--coverage|-coverage|-fprofile-generate.*|-fcondition-coverage|-fpath-coverage|-pg|-p|-mfentry.*|-mrecord-mcount|-mnop-mcount|-minstrument-return=.*|-mrecord-return)$'
+# options-silent-1224: the options that change a program's meaning, that C's table (arbace.repr.c.host/option-rules, its :cpp column)
+# refuses and the lists dropped in silence (24 programs of g++.dg's and one of libstdc++'s were compiled and judged without them):
+# kept in ARGS, refused by name (bin/lib/cppi/route.bash). Left out still, their programs being the same without them: the PIC and
+# -pthread macros, -fcf-protection, -fstack-protector, -fno-builtin-malloc and -free, -fopenmp-simd, -fno-weak, -fcheck-new's
+# opposite, --param, the libraries (-l), -Werror, and -fno-implicit-constexpr and -fvtable-verify=none, the defaults
+cppi_mean='^(-funsigned-char|-fno-signed-char|-fshort-wchar|-fshort-enums|-fpack-struct(=.*)?|-mms-bitfields|-mlong-double-(64|128)|-m32|-mx32|-m16|-mfpmath=.*387.*|-mfpmath=both|-mno-sse2?|-msoft-float|-mpc(32|64)|-ffast-math|-Ofast|-ffinite-math-only|-fno-signed-zeros|-fno-trapping-math|-fassociative-math|-freciprocal-math|-funsafe-math-optimizations|-fno-math-errno|-fcx-limited-range|-fcx-fortran-rules|-fsingle-precision-constant|-frounding-math|-fsignaling-nans|-fpermitted-flt-eval-methods=.*|-ftrapv|-fmerge-all-constants|-ftrivial-auto-var-init=(zero|pattern)|-fexec-charset=.*|-fwide-exec-charset=.*|-finput-charset=.*|-fopenmp|-fopenacc|-fgnu-tm|-fcontracts|-fcontract-.*|-fcheck-new|-fnon-call-exceptions|-fnothrow-opt|-fno-enforce-eh-specs|-fimplicit-constexpr|-fms-extensions|-include|-imacros)$'
 # the reader's CP2: whether the program PATH's own text, its comments and literals left out (bin/lib/cppi/code.awk), matches ERE
 cppi_code_names() { # cppi_code_names PATH ERE
   [ "$(awk -f "$root/bin/lib/cppi/code.awk" "$1" | grep -c -E "$2")" != 0 ]
@@ -72,9 +78,13 @@ cppi_std_year() { # cppi_std_year STD: its year, C++17's when it names none
     *23|*2b) echo 2023 ;; *26|*2c) echo 2026 ;; *) echo 2017 ;;
   esac
 }
+cppi_last_o() { # cppi_last_o OPTION...: the last -O's index (-Ofast counts when no other -O follows it), -1 when there is none
+  local o i=0 k=-1; for o; do case $o in -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) k=$i ;; esac; i=$((i + 1)); done; echo $k
+}
 cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
-  local p=${1:-} y o out="" lasto="" i=0 at=-1 n rfe=-1 seo=-1 v
+  local p=${1:-} y o out="" lasto="" i=0 at=-1 n rfe=-1 seo=-1 v arg=0 fep
   y=$(cppi_std_year "${2:-}")
+  case ${2:-gnu} in gnu*) fep=fast ;; *) fep=standard ;; esac # (c-family/c-opts.cc: flag_excess_precision's default)
   local -a toks
   read -r -d '' -a toks || true
   for o in ${toks[@]+"${toks[@]}"}; do
@@ -96,7 +106,13 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
   fi
   i=0
   for o in ${toks[@]+"${toks[@]}"}; do
-    if [[ $o =~ ^-(D.*|U.*|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)|faligned-new=[0-9]+)$ ]] \
+    if [ $arg = 1 ]; then arg=0; out+="$o " # (-include's or -imacros' file)
+    elif [[ $o =~ $cppi_mean ]]; then
+      if [ "$o" != -Ofast ] || [ $i -ge "$(cppi_last_o "${toks[@]}")" ]; then out+="$o "; fi
+      case $o in -include|-imacros) arg=1 ;; esac
+    elif [ "$o" = -fconcepts ]; then [ "$y" -ge 2020 ] || out+="$o "
+    elif [[ $o =~ ^-fexcess-precision=(.*)$ ]]; then [ "${BASH_REMATCH[1]}" = $fep ] || out+="$o "
+    elif [[ $o =~ ^-(D.*|U.*|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)|faligned-new=[0-9]+)$ ]] \
        || [[ $o =~ ^-f(no-)?sanitize ]] || [[ $o =~ $cppi_instr ]] || [ "$o" = -fpermissive ] || [ "$o" = -funsigned-bitfields ] || [ "$o" = -fno-signed-bitfields ] \
        || [ $i = $at ] || [ $i = $rfe ] || [ $i = $seo ]; then out+="$o "
     elif [[ $o =~ ^-fabi-version=([0-9]+)$ ]]; then n=$((10#${BASH_REMATCH[1]})); [ $n = 0 ] || [ $n -ge 20 ] || out+="$o "
