@@ -10056,6 +10056,19 @@
       (fail :bit-cast "'__builtin_bit_cast' source size '" ssz "' not equal to destination type size '" sz "'"))
     (cond-> {:op :bit-cast :e (if (abi/class? (abi/unq st)) e (rv e)) :ty (abi/unq t) :cat :pr} bad-var (assoc :bad true))))
 
+(declare rv)
+
+(defn- folds-read?
+  "cpp-span-assign-1224 (the code generator): whether the lvalue `e` read is a constant variable's value, or a conditional's or a comma's that
+  may name one ([basic.def.odr]/3, the potential results)."
+  [e]
+  (and (lv? e)
+       (case (:op e)
+         :var (= :int (:op (rv e)))
+         :cond (or (folds-read? (:then e)) (folds-read? (:else e)))
+         :comma (folds-read? (:r e))
+         false)))
+
 (defn rv
   "The prvalue of a glvalue of non-class type (lvalue-to-rvalue), an array's decay, a function's."
   [e]
@@ -10093,9 +10106,14 @@
       ;; (cpp-diff-1223, the code generator: of two bit-fields, or one and an object: each loaded in its arm)
       (and (= :cond (:op e)) (not (checking?)) (#{:lv :xv} (:cat e)) (cx-bitfield-lv? e))
       (assoc e :then (rv (:then e)) :else (rv (:else e)) :ty (abi/unq t) :cat :pr)
+      ;; (cpp-span-assign-1224, the code generator: a constant variable that the whole conditional may name is no odr-use when it is read,
+      ;; [basic.def.odr]/4 with /3.3: `c ? k : S::m` had wanted S::m's definition, a link error where there is none, and defined
+      ;; string_view::npos where clang does not, floating_to_chars.cc)
+      (and (= :cond (:op e)) (not (checking?)) (lv? e) (not (abi/class? t)) (some #(folds-read? (% e)) [:then :else]))
+      (assoc e :then (rv (:then e)) :else (rv (:else e)) :ty (abi/unq t) :cat :pr)
       ;; o.k of a constant static member: o evaluated, k folded (not an odr-use)
-      (and (= :comma (:op e)) (= :var (:op (:r e))) (lv? e) (not (abi/class? t)))
-      (let [r (rv (:r e))] (if (= :int (:op r)) {:op :comma :l (:l e) :r r :ty (:ty r) :cat :pr} {:op :load :e e :ty (abi/unq t) :cat :pr}))
+      (and (= :comma (:op e)) (or (= :var (:op (:r e))) (and (not (checking?)) (folds-read? (:r e)))) (lv? e) (not (abi/class? t)))
+      (let [r (rv (:r e))] (if (or (= :int (:op r)) (not= :var (:op (:r e)))) {:op :comma :l (:l e) :r r :ty (:ty r) :cat :pr} {:op :load :e e :ty (abi/unq t) :cat :pr}))
       ;; (cpp-tzdb, the code generator: a constexpr pointer variable whose initializer is a string literal's address, read in
       ;; place, the literal's, as clang folds the read of a constexpr variable: <bits/chrono_io.h>'s __formatter_chrono<char>'s
       ;; `static constexpr const _CharT* _S_chars = _GLIBCXX_WIDEN(...)`, which clang never writes nor guards)
