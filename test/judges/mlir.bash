@@ -61,4 +61,7 @@ judge "rule 2: text samples, an unanchored --only holds its own corpus's recorde
 # memo-sweep-1224: a form edited in mode :full prints as edited, also where the old print's 32-bit hash is the new one's (its mutant)
 ARBACE_PATH=$here/test:$apath "$exe" -m mlir.kept-test > "$scratch/kept.out" 2>&1; rc=$?; grep '^FAIL' "$scratch/kept.out"
 judge "mode :full: an edited form is not printed as its kept text (mlir.kept-test)" "$rc"
+# memo-sweep-1224: the traits ODS derives are the asked registry's, in either order (its mutant)
+ARBACE_PATH=$here/test:$apath "$exe" -m mlir.registry-memo-test > "$scratch/regmemo.out" 2>&1; rc=$?; grep '^FAIL' "$scratch/regmemo.out"
+judge "an op's derived traits are those of the registry asked before (mlir.registry-memo-test)" "$rc"
 judges_end
