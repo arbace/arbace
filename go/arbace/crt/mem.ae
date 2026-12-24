@@ -9,6 +9,7 @@
     ^{:line 9} [binary "encoding/binary"]
     ^{:line 10} [math "math"]
     [runtime "runtime"]
+    [os "os"]
     ^{:line 11} [sort "sort"]])
 
 
@@ -58,7 +59,8 @@
     ^{:line 43 :tag int} Sig
     ^{:line 44 :tag uint64} Addr
     ^{:line 45 :tag string} Msg
-    ^{:tag int :doc "Code is the fault's si_code when not the signal's first (0: SEGV_MAPERR, FPE_INTDIV): SEGV_ACCERR, a page's\nprotection refusing the access (leftovers row 53)\n"} Code))
+    ^{:tag int :doc "Code is the fault's si_code when not the signal's first (0: SEGV_MAPERR, FPE_INTDIV): SEGV_ACCERR, a page's\nprotection refusing the access (leftovers row 53)\n"} Code
+    ^{:tag bool :doc "Own is whether the program's own access or division raised it, not what the runner does not run: such a fault ends a vfork child alone\n(vforkChild; crt-wait-2-1224).\n"} Own))
 
 
 ^{:go/end 48} (go/method Error ^string [^{:tag (* Fault)} f] (.-Msg f))
@@ -105,7 +107,8 @@
     ^{:line 89 :tag uint64} mapNext
     ^{:line 90 :tag (* Slab)} RO ; read-only static data (string literals, const objects)
     ^{:line 91 :tag uint64} roNext
-    ^{:tag uint64 :doc "Gen counts the changes of the slabs' extent and protection (Map, Reserve, MapFile, Unmap, Protect, Brk, Rodata, Seal, Unseal: every place that changes one): an emulator's cache of\nthe permissions (emu's TLB) is emptied when it moves (emu-protect-1223).\n"} Gen
+    ^{:tag (* hostMem) :doc "near is the host's reservation Mmap takes its mappings from, side by side (native-windows-1223); live counts one more\nwhile it is the one in use\n"} near
+    ^{:tag uint64 :doc "Gen counts the changes of the slabs' extent and protection (Map, Reserve, MapFile, Unmap, Protect, Brk, Rodata, Seal, Unseal, mapNear, Join: every place that changes one): an emulator's cache of\nthe permissions (emu's TLB) is emptied when it moves (emu-protect-1223).\n"} Gen
     ^{:tag bool :doc "Kernel is the running thread's: true while it is in a system call (Syscall), so that a fault on a system call's\nargument is the call's EFAULT and never a SIGSEGV of the program's handler; each thread has its own, swapped at the\nbaton's pass as its FS is (sched.go: Task.kernel; the c-left-rows review's row 21, main's condition 1).\n"} Kernel))
 
 
@@ -191,7 +194,7 @@
         (when (== (len ps) 1) ; one slab's after a handler mapped it (span's rerun)
           (return (aget ps 0)))
         ;; two writable slabs: a caller that was to prove one, crt's own limit, ends the run at the seam
-        (panic (addr (lit Fault :Sig SIGSEGV :Addr (+ a (conv uint64 (len (aget ps 0)))) :Msg "segmentation fault")))))
+        (panic (addr (lit Fault :Sig SIGSEGV :Addr (+ a (conv uint64 (len (aget ps 0)))) :Msg "segmentation fault" :Own true)))))
 
     d))
 
@@ -245,7 +248,7 @@
   segvAccerr)
 
 (go/method segvCode "segvCode is segv with the fault's si_code code (Fault.Code).\n" [^{:tag (* Mem)} m ^uint64 a ^int code]
-  (let [f (addr (lit Fault :Sig SIGSEGV :Addr a :Msg "segmentation fault" :Code code))]
+  (let [f (addr (lit Fault :Sig SIGSEGV :Addr a :Msg "segmentation fault" :Code code :Own true))]
     (when (or (.-Kernel m) (== SyncHook nil) (not (SyncHook f)))
       (panic f))))
 
@@ -437,7 +440,7 @@
     a))
 
 
-(go/method release "release gives the host the bytes [lo, hi) of s's host mapping that the guest no longer maps (Unmap): its whole host pages\nthere zeroed and freed (hostZero), the mapping itself returned when nothing of it is mapped.\n" [^{:tag (* Slab)} s ^uint64 lo ^uint64 hi]
+(go/method release "release gives the host the bytes [lo, hi) of s's host mapping that the guest no longer maps (Unmap): its whole host pages\nthere zeroed and freed (hostZero), the mapping itself returned when nothing of it is mapped.\n" [^{:tag (* Mem)} m ^{:tag (* Slab)} s ^uint64 lo ^uint64 hi]
   (let [h (.-host s)]
     (when (or (== h nil) (>= lo hi))
       (return))
@@ -448,7 +451,14 @@
       (set! (.-B h) nil)
       (return))
 
-    (hostZero (.-B h) (- lo (.-Base h)) (- hi (.-Base h)))))
+    ;; the bytes about the host's whole pages too: Mmap may give these addresses again (gap)
+    (let [b (subslice (.-B h) (- lo (.-Base h)) (- hi (.-Base h)))
+          (values l e) (hostZero (.-B h) (- lo (.-Base h)) (- hi (.-Base h)))]
+      (when (== h (.-near m))
+        (if (== l e)
+          (clear b)
+          (do (clear (subslice b _ (- l (- lo (.-Base h)))))
+              (clear (subslice b (- e (- lo (.-Base h)))))))))))
 
 
 (go/method Zero "Zero makes the n bytes at a (mapped, in one slab) zeros, the host's whole pages among them freed where the host backs them\n(madvise's MADV_DONTNEED, queue 311).\n" [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
@@ -529,7 +539,7 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
       (when (> (.End s) end)
         (set! out (append out (addr (lit Slab :Base end :B (subslice (.-B s) (- end (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s) :shared (.-shared s))))))
 
-      (.release s (max base (.-Base s)) (min end (.End s)))
+      (.release m s (max base (.-Base s)) (min end (.End s)))
 
       (when (== s (.-heap m))
         (set! (.-heap m) nil)))
@@ -591,6 +601,71 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
 ^{:go/end 263} (go/func pageUp ^uint64 [^uint64 n] (bit-and-not (- (+ n PageSize) 1) (- PageSize 1)))
 
 
+(go/const ^{:tag uint64 :val 268435456 :doc "nearSize is the size of a reservation Mmap takes mappings from; one of a quarter of it or more is mapped by itself.\n"} nearSize (<< 256 20))
+
+(go/var ^{:tag bool :doc "MmapApart, set by CI_MMAP_APART=1, maps as before native-windows-1223: each anonymous mapping by itself, a page nothing is\nmapped in after it, so that an access past one's end is a fault even where Linux's next mapping would take it.\n"} MmapApart (== (os/Getenv "CI_MMAP_APART") "1"))
+
+(go/method gap "gap is the lowest free address in the reservation h, below the next one never used, with size bytes free after it, or 0: a\nmapping fills a hole an unmapping left, as Linux's does, or the holes would keep the live mappings apart.\n" ^uint64 [^{:tag (* Mem)} m ^{:tag (* hostMem)} h ^uint64 size]
+  (let [at (.-Base h)
+        ;; no hole reaches past the reservation: a large mapping's may lie beyond its end, or across it
+        end (min (.-mapNext m) (+ (.-Base h) nearSize))]
+    (range [_ s (subslice (.-slabs m) (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (> (.End (aget (.-slabs m) i)) at))))]
+      (when (>= (.-Base s) end)
+        (break))
+      (when (and (> (.-Base s) at) (>= (- (.-Base s) at) size))
+        (return at))
+      (set! at (.End s)))
+    (when (and (< at end) (>= (- end at) size))
+      (return at))
+    (return 0)))
+
+(go/method mapNear "mapNear maps size bytes in the reservation the last mappings came from, in a hole or at a, the next address never used, or in\na new reservation at a; it is the mapping's address, 0 for none: a large one, a host without demand-zero memory, MmapApart.\nIts pages are zeros: the host's fresh ones, or given back (release).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 a ^uint64 size]
+  (when (or MmapApart (not hostLazy) (== size 0) (>= size (/ nearSize 4)))
+    (return 0))
+  (let [h (.-near m)
+        ^uint64 at 0]
+    (when (!= h nil)
+      (set! at (.gap m h size)))
+    (when (== at 0)
+      (set! at a)
+      (when (or (== h nil) (> (- (+ a size) (.-Base h)) nearSize))
+        (let [b (hostAlloc nearSize)]
+          (when (== b nil)
+            (return 0))
+          (when (!= h nil)
+            (dec! (.-live h))
+            (when (== (.-live h) 0)
+              (hostFree (.-B h))
+              (set! (.-B h) nil)))
+          (set! h (addr (lit hostMem :Base a :B b :live 1)))
+          (set! (.-near m) h)))
+      (set! (.-mapNext m) (+ a size)))
+    (let [o (- at (.-Base h))]
+      (set! (.-live h) + size)
+      (.insert m (addr (lit Slab :Base at :B (subslice (.-B h) o (+ o size) (+ o size)) :Name "mmap" :host h)))
+      (set! (values (.-last m) (.-prev m)) (values nil nil))
+      (inc! (.-Gen m))
+      (return at))))
+
+(go/method Join "Join makes one slab of neighbours in and beside [lo, hi) that Mmap mapped side by side and that agree in protection, as\nLinux merges its VMAs; shared ones stay apart, each an object of its own there (mremap across two is EFAULT) (native-windows-1223): musl's malloc maps each group by itself, and a program's live\nobjects lay in some ninety slabs. The first one's Slab stays, longer. Asked when a mapping has its protection (mmap, mprotect,\nmremap).\n" [^{:tag (* Mem)} m ^uint64 lo ^uint64 hi]
+  (let [i (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (>= (.End (aget (.-slabs m) i)) lo)))
+        n 0]
+    (while (and (< (+ i 1) (len (.-slabs m))) (<= (.-Base (aget (.-slabs m) (+ i 1))) hi))
+      (let [p (aget (.-slabs m) i)
+            q (aget (.-slabs m) (+ i 1))
+            h (.-host p)]
+        (if (or (== h nil) (!= h (.-host q)) (.-file h) (!= (.End p) (.-Base q)) (!= (.-Name p) "mmap") (!= (.-Name q) "mmap")
+                (!= (.-RO p) (.-RO q)) (!= (.-NA p) (.-NA q)) (!= (.-X p) (.-X q)) (.-shared p) (.-shared q))
+          (inc! i)
+          (let [b (- (.-Base p) (.-Base h))
+                e (- (.End q) (.-Base h))]
+            (set! (.-B p) (subslice (.-B h) b e e))
+            (set! (.-slabs m) (append (subslice (.-slabs m) _ (+ i 1)) (spread (subslice (.-slabs m) (+ i 2)))))
+            (inc! n)))))
+    (when (> n 0)
+      (set! (values (.-last m) (.-prev m)) (values nil nil))
+      (inc! (.-Gen m)))))
+
 ^{:go/end 279} (go/method Mmap "Mmap maps size zero bytes at a free address (anonymous mmap), page-aligned.\n" ^uint64 [^{:tag (* Mem)} m ^uint64 hint ^uint64 size]
   (set! size (pageUp size))
   (when (and (!= hint 0) (== (% hint PageSize) 0) (not (.overlaps m hint size)))
@@ -601,7 +676,10 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
     (while (.overlaps m a size)
       (set! a + PageSize))
 
-    (set! (.-mapNext m) (+ a size PageSize)) ; a guard page between mappings
+    (when [near (.mapNear m a size)] (!= near 0)
+      (return near))
+
+    (set! (.-mapNext m) (+ a size PageSize)) ; a page between this mapping and the next
     (.Map m a size false "mmap")
     ^{:line 278} a))
 
