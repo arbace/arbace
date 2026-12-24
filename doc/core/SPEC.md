@@ -2897,7 +2897,8 @@ the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
 - **The escape rule (an object's fate).** An object's place (`place.local`, `place.param`, a static's `place.ref`) is followed
   through `place.ref`, `place.member` and `num.part` to its uses. It is a Go value when every use is `flat.load`, `flat.store`,
   `flat.update` or `place.init`, or a `flat.decay` whose every use is a `place.index` on it (an array indexed). Any other use lets
-  its address out: `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
+  its address out: a structure holding an array read or assigned as a value whose part is taken (`(V (), e).v[1]`: the element is read
+  after an assignment's place, and a Go variable has no address to hold; `array-part?`); `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
   `core.va-arg` or a builtin (a `va_list`), a region's yield.
 - **M, machine** (cf2g's function), when the function holds any of: `core.form` (unraised; since queue 863, CR4b-Q28, not a
   `__label__` declaration, whose labels are a cause, `:local-label`, only when a nested function jumps to one or two blocks label
