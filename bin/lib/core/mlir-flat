@@ -189,8 +189,20 @@ case ${1:-} in
       while read -r b; do
         cmp -s "$d/runs/$b.out" "$d/runs/$b.native.out" && cmp -s "$d/runs/$b.code" "$d/runs/$b.native.code" || { echo "   BAD native $b: not the evaluator's output and status"; st=1; }
         [ "$(head -1 "$d/runs/$b.report" 2>&1 | cut -f3)" = sealed ] && ! grep -q '	refused-load	' "$d/runs/$b.report" || { echo "   BAD native $b: its image not loaded by its seal, or a function refused by the loader's check"; st=1; }
+        # every function native (native-refused-count-1224): one the emitter or the loader refused runs whole on the evaluator, the
+        # output the same, and only this tells it (a random program states none)
+        l=$(nf_stated "$d/runs/$b.report" "") || { echo "   BAD native $b: $l"; st=1; }
         echo "   native $b: $(awk -F'\t' '$3 == "sealed" {next} {n[$3]++; c++} $2 == "main" {m = ", main " $3} END {for (k in n) printf "%d %s, ", n[k], k; printf "of %d functions%s", c, m}' "$d/runs/$b.report")"
       done < "$d/ids"
+      # its control (native-refused-count-1224): the first program's image again with its main refused (emit --refuse), run: the
+      # evaluator's output and status, and the hold above names main
+      b=$(head -1 "$d/ids")
+      if [ -n "$b" ] && (cd "$root" && arbace_tool -m arbace.kernel.native emit "$d/runs/$b.core" "$d/runs/$b.refuse.img" --isa $isa --refuse main) > "$d/runs/$b.refuse.log" 2>&1; then
+        (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$d/runs/$b.refuse.img" --native-report "$d/runs/$b.refuse.report" "$d/runs/$b.core" < /dev/null > "$d/runs/$b.refuse.out" 2> "$d/runs/$b.refuse.err"); c=$?
+        if [ "$c" = "$(cat "$d/runs/$b.code")" ] && cmp -s "$d/runs/$b.out" "$d/runs/$b.refuse.out" && ! l=$(nf_stated "$d/runs/$b.refuse.report" ""); then echo "   ok   control native $b, main refused: the evaluator's output, the hold says: $l"
+        else echo "   BAD control native $b, main refused: status $c, the hold: ${l:-held}"; st=1; fi
+        rm -f "$d/runs/$b.refuse.img"
+      else echo "   BAD control native: main not refused: $(tail -1 "$d/runs/$b.refuse.log" 2>&1)"; st=1; fi
     fi
     exit $st ;;
   emit)

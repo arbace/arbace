@@ -1,0 +1,1 @@
+template <bool B> int g(int x) noexcept(B) { return x; } int (*p)(int) = &g<false>; int (*q)(int) = &g<true>; template <class T> int h(T) noexcept(noexcept(T())) { return 1; } int (*r)(int) noexcept = &h<int>; int main() { return 0; }

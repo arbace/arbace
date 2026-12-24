@@ -1,0 +1,1 @@
+template <class T> struct A { template <class U> struct M { int g(); }; template <class U> struct M<U *> { int q; int g(); }; }; template <class P> template <class Q> int A<P>::M<Q>::g() { return 1; } template <class P> template <class Q> int A<P>::M<Q *>::g() { return q; } int main() { A<int>::M<int *> m{4}; return m.g() + A<int>::M<int>().g() - 5; }

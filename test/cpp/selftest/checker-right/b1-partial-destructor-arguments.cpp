@@ -1,0 +1,1 @@
+template<class T> struct hs; template<class T> struct cv { }; template<class A> struct hs<cv<A>> { int k; ~hs(); }; template<class A> hs<cv<A>>::~hs() { k = 0; } int main() { hs<cv<int>> h; return 0; }
