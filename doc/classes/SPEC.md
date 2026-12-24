@@ -758,6 +758,9 @@ Methods are never in scope by name. Java's `m(x)` is `(.m this x)` for an instan
   one is never widened. The initializer must convert to the tag's type by an implicit conversion
   (§5.5).
 - A mutable local without tag has its initializer's static type, like Java's `var`.
+  So has any untagged local: the converter tags one whose value would show another type than its declaration's, also an
+  `Object` one (`Object u = c ? "a" : "b"`, `Object u; if (c) u = 1L; else u = 2L;`, `for (Object u : strings)`), which a call's
+  overloads tell apart (java-layout-2-1224).
 - **Reference tags** on bindings are Clojure's hints made verifiable: when the initializer's
   static type is assignable to the tag, the tag is the local's type; otherwise the binding is a
   `checkcast` to it, not an error. The one exception is the verifier's own (JVMS 4.10.1.2,
@@ -816,7 +819,8 @@ Operands must be primitives (or their wrappers, unboxed); `int` operands are wid
   operands count as numbers in these operators and in comparisons (today a `ClassCastException`).
 - The comparisons keep their Clojure meaning, which on primitives is Java's, NaN included,
   with one exception: Clojure compares an `int` or `long` with a `float` as `double`, Java as
-  `float`. The converter makes that promotion explicit: `(< (unchecked-float i) f)`.
+  `float`. The converter makes that promotion explicit: `(< (unchecked-float i) f)`, and of a box's value too,
+  `(== (unchecked-float (.longValue L)) f)` (java-layout-2-1224; `(== L f)` compares as `double`).
 - `unchecked-divide` and `unchecked-remainder` on `long` are `ldiv` and `lrem` (Clojure's `/` on
   longs makes ratios); on `double` they are `ddiv` and `drem` (Clojure's `rem` on doubles is not
   IEEE remainder).

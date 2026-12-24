@@ -5,10 +5,12 @@
 (defn- norm [fs] (walk-m (fn [x] (if (and (seq? x) (symbol? (first x)) (#{"directive" "text" "pragma"} (name (first x)))) (with-meta (apply list (map #(if (string? %) (dnorm %) %) x)) (meta x)) x)) [:line :column :c/text :c/head :cpp/line] fs))
 (def ^:private tmp (str (System/getenv "TMPDIR") "/rpd-cpp-" (System/nanoTime)))
 (.mkdirs (java.io.File. ^String tmp))
+;; the reader's options, none but a pair's own (read-print-diff-5-1224: -fmodules-ts; the driver's :with-opts)
+(def ^:dynamic *opts* [])
 (defn- rd [^String s full]
   (let [p (str tmp "/x.cpp")]
     (spit p s)
-    (let [r (rp/read-cpp-native p "x.cpp" "c++23" [] full)]
+    (let [r (rp/read-cpp-native p "x.cpp" "c++23" *opts* full)]
       (cond (:refused r) (throw (ex-info (str "refused " (name (:refused r)) ": " (:message r)) {}))
             (seq (get-in r [:native :pp-errors])) (throw (ex-info (str "pp " (pr-str (first (get-in r [:native :pp-errors])))) {}))
             :else r))))
@@ -31,3 +33,52 @@
 ;; a module or import line whose comment holds a ; (read-print-diff-1224): its forms those of the line without the comment
 (def adapter (assoc adapter :pairs {"module-semi" ["module /* ; */ foo;\nimport <vector> /* ; */;\nint x = 1;\n" "module foo;\nimport <vector>;\nint x = 1;\n"]
                                     "export-semi" ["export /* ; */ module /* ; */ foo;\nexport /* ; */ import /* ; */ bar;\nint x = 1;\n" "export module foo;\nexport import bar;\nint x = 1;\n"]}))
+;; read-print-diff-3-1224 (a656's reading of read-print-diff, a-d), each pair failing before its cure: an import's header-name
+;; masked in import lines alone, outside comments (a: a comment holding `import < */ // >` hid the module lines after it); a
+;; literal not closed on its line ends there (b: `#warning it's` hid them); a body's block comment over lines (c); and the
+;; tokens the parser declined inside `import <a;b>;` the module line's (d: they were two text forms)
+(def adapter (update adapter :pairs merge
+                     {"header-in-comment" ["module;\n/* import < */ // >\nexport module m;\nmodule :private;\nint x = 1;\n" "module;\nexport module m;\nmodule :private;\nint x = 1;\n"]
+                      "quote-open" ["#warning it's\nmodule /* ; */ foo;\nint x = 1;\n" "#warning it's\nmodule foo;\nint x = 1;\n"]
+                      "comment-lines" ["import a /*\n*/ ;\nint x = 1;\n" "import a;\nint x = 1;\n"]
+                      "header-semi" ["import <a;b> /* ; */;\nint x = 1;\n" "import <a;b>;\nint x = 1;\n"]}))
+;; read-print-diff-4-1224 (a80665d's review of read-print-diff-3, its five gaps), each pair failing before its cure: a quoted
+;; header-name holding a ; (gap 2: `b";` was in no form; no text reads into its form, so the pair's are written by :ntext); a
+;; comment before the header-name (gap 1); a splice inside an import line (gap 3); a splice before CRLF after `//`, the next line
+;; the comment's (gap 4); header-names the lexer takes for a literal or a comment (gap 5: the rest of the file one text)
+(def adapter (update adapter :pairs merge
+                     {"header-quoted" ["import \"a;b\";\nint x = 1;\n" {:ntext "[(cpp/import \"\\\"a;b\\\"\") (c/var ^int x 1)]"}]
+                      "header-comment" ["import /* c */ <a;b>;\nint x = 1;\n" "import <a;b>;\nint x = 1;\n"]
+                      "import-splice" ["import \\\n<good>;\nint x = 1;\n" "import <good>;\nint x = 1;\n"]
+                      "crlf-splice-comment" ["int y; // note \\\r\nimport <bad>;\r\nint x = 1;\r\n" "int y;\r\nint x = 1;\r\n"]
+                      "header-apostrophe" ["import <it's>;\nint x = 1;\n" {:ntext "[(cpp/import \"<it's>\") (c/var ^int x 1)]"}]
+                      "header-slashes" ["import <a//b>;\nint x = 1;\n" {:ntext "[(cpp/import \"<a//b>\") (c/var ^int x 1)]"} ["-fmodules-ts"]]}))
+;; read-print-diff-5-1224 (a806's reading of read-print-diff-4-1224, its four findings), each pair failing before its cure; a pair
+;; with ["-fmodules-ts"] is read with that option (the driver's :with-opts), as g++ 15.2 -fmodules-ts -E was asked it:
+;; 1. a backslash, white space and a new-line splice the lines in every place phase 2 is done (arbace.repr.c.lex's splice-at: the
+;;    lexer, the converter's directive and module lines): g++ 15.2 -E and clang++ 23 -E, clang with -Wbackslash-newline-escape, give
+;;    no `int z = 1;` after `int y; // note \ ` (bs-space-comment). Before, it was a declaration of its own, and the directive
+;;    `#define A 1 \ ` ended at its line.
+;; 2. a splice inside an import line, in the keyword or in the header-name, as g++ -fmodules-ts -E reads `import <a\` + `;b>;` and
+;;    `im\` + `port <a;b>;` (both "a;b: No such file or directory"): module-lines reads phase 2's text.
+;; 3. decomment follows F-MODULES: without -fmodules-ts no header-name is read after `import` (libcpp's lexer, ours), so
+;;    `import <a/*b>;` then `int x = 1; // */` is `import <a` and one comment (g++ -std=c++23 -fsyntax-only: `'import' does not name
+;;    a type`); with it the header-name `a/*b` and `int x = 1;`. read-print-diff-4's header-slashes, `import <a//b>;`, read so
+;;    without the flag before, is the flag's now, and header-slashes-plain the line comment without it.
+;; 4. an `import` midline is no import line (p6, -fmodules-ts: `x = import < sizeof "> /*";` then `import <good>;`, the last an
+;;    import, g++'s "good: No such file or directory"); before, the masked `<...>` let the string's /* open a comment to the file's end.
+(def adapter (assoc adapter :with-opts (fn [o th] (binding [*opts* (vec o)] (th)))))
+(def adapter (update adapter :pairs merge
+                     {"bs-space-comment" ["int y; // note \\ \nint z = 1;\nint x = 1;\n" "int y;\nint x = 1;\n"]
+                      "bs-space-crlf" ["int y; // note \\ \r\nint z = 1;\r\nint x = 1;\r\n" "int y;\r\nint x = 1;\r\n"]
+                      "bs-space-tab" ["int y; // note \\\t\f\u000b \nint z = 1;\nint x = 1;\n" "int y;\nint x = 1;\n"]
+                      "bs-space-define" ["#define A 1 \\ \n+ 2\nint y = A;\n" "#define A 1 \\\n+ 2\nint y = A;\n"]
+                      "bs-space-literal" ["const char *s = \"a\\ \nb\";\n" "const char *s = \"ab\";\n"]
+                      "bs-space-import" ["int y; // note \\ \nimport <bad>;\nimport <good>;\nint x = 1;\n" "int y;\nimport <good>;\nint x = 1;\n"]
+                      "splice-header" ["import <a\\\n;b>;\nint x = 1;\n" "import <a;b>;\nint x = 1;\n" ["-fmodules-ts"]]
+                      "splice-keyword" ["im\\\nport <a;b>;\nint x = 1;\n" "import <a;b>;\nint x = 1;\n" ["-fmodules-ts"]]
+                      "splice-quoted" ["import \"a\\\n;b\";\nint x = 1;\n" {:ntext "[(cpp/import \"\\\"a;b\\\"\") (c/var ^int x 1)]"} ["-fmodules-ts"]]
+                      "opener-closed-later" ["import <a/*b>;\nint x = 1; // */\n" {:ntext "[(cpp/text \"import <a\")]"}]
+                      "opener-closed-later-modules" ["import <a/*b>;\nint x = 1; // */\n" {:ntext "[(cpp/import \"<a/*b>\") (c/var ^int x 1)]"} ["-fmodules-ts"]]
+                      "header-slashes-plain" ["import <a//b>;\nint x = 1;\n" {:ntext "[(cpp/text \"import <a\") (c/var ^int x 1)]"}]
+                      "import-midline" ["int import = 1;\nbool b = import < sizeof \"> /*\";\nimport <good>;\nint x = 1; /* */\n" {:ntext "[(c/var ^int import 1) (c/var ^bool b (< import (sizeof \"> /*\"))) (cpp/import \"<good>\") (c/var ^int x 1)]"} ["-fmodules-ts"]]}))

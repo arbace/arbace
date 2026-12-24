@@ -7,6 +7,7 @@ in comments), commas. A directive line of C and C++, and a module or import line
 control changes the first digit of a decimal number, and its forms must differ. The probes, ad/LANG.ae's :probes, are small
 texts that a crop's corpus lacks, and are printed back alone. The pairs, ad/LANG.ae's :pairs, are a text and the same program
 written plainly: the text is printed back, and its forms must be the plain one's (C++'s module lines with a `;` in a comment).
+Where no text the reader takes reads into the right forms, the plain one is a map {:ntext S}, and the forms' :ntext must be S.
 
 The control is there to show that the forms comparison sees a change. Every file of the sample must have one. A file with no
 digit to change gets its own row, "ERR no digit to change: the control is vacuous". The driver never skips a control.
@@ -20,7 +21,7 @@ The files.
   {:full :forms :eq :probes :prep}.
 - gen.ae, cli/LANG.bash and cmp-forms.ae: the crops read through their command lines (python haskell).
 - rows/: the rows written for the cures.
-- known.tsv: every row as recorded, with the checkout's root as ROOT. bin/read-print-diff --record writes it. At this commit: 300 rows of
+- known.tsv: every row as recorded, with the checkout's root as ROOT. bin/read-print-diff --record writes it. At this commit: 304 rows of
   10 languages (no record of a wider run is kept).
 
 What the forms comparison leaves out, by design: places (:line, :column, the layout keys of Rust and C), C's and C++'s directive,
@@ -61,3 +62,69 @@ The cures and their rows. Each row failed before its cure and passes after it.
   in the text with its comments blanked (decomment, header-names kept out of it), so the comment's `;` no longer ends the line. Row:
   cpp module-semi.cpp. Before the cure it read as `(cpp/text "module /* ;")` and `(cpp/text "foo;")`.
 - S-A: a vacuous control is a failing row, never skipped (above).
+- read-print-diff-3-1224 (a656's reading of this sample at ac14043bf7), C++'s module lines, each a pair that failed before its cure
+  (pair:NAME; each cure reverted alone fails its own pair and no other):
+  - header-in-comment: an import's header-name is masked in import lines alone, outside comments and literals (decomment's own
+    `headers`). Before, the mask ran on the raw text, so `/* import < */ // >` masked the `*/` and the comment ran on. On
+    `module; ... export module m; module :private;` the two lines after it read as one text.
+  - quote-open: a literal not closed on its line ends at the line's end, as module-lines' own ranges end it. Before, `#warning it's`
+    hid the comments after it, and `module /* ; */ foo;` read as `(cpp/text "module /* ;")`.
+  - comment-lines: a block comment over lines in a module line's body is blanked (`(?s)`). Before, `import a /* ⏎ */ ;` read as its text.
+  - header-semi: the tokens the parser declined inside `import <a;b>;` are the module line's, `(cpp/import "<a;b>")`. Before, they
+    read as two text forms, "import <a;" and "b>;".
+  The example of module-lines' comment, `import <a/*b>;`, is not in the sample. Our preprocessor refuses it ("comment not
+  terminated"), and so it is no pair.
+- read-print-diff-3-1224, e: gen.ae refuses an adapter's :pairs by name. The command lines' crops do not read pairs, so a pair would
+  have passed in silence. Its control, bin/read-print-diff's gen_control, runs before python or haskell: a stand-in adapter with
+  :pairs (under .tmp) must be refused by that name.
+- read-print-diff-4-1224 (a80665d's review of read-print-diff-3, its five gaps), C++'s import lines, each a pair that failed at
+  7b50889a27 (each cure reverted alone fails its own pair or pairs and no other):
+  - header-quoted (gap 2): decomment masks a `"..."` header-name too. Before, `import "a;b";` read as `(cpp/text "import \"a;")`,
+    and `b";` was in no form. No text reads into `(cpp/import "\"a;b\"")` on its own, so the pair's plain side is {:ntext S}.
+  - header-comment (gap 1): block comments between `import` and its header-name are white space. Before, `import /* c */ <a;b>;`
+    read as two text forms.
+  - import-splice (gap 3): a splice is no line's end in module-lines (decomment's headers mode blanks it, the body drops it).
+    Before, `import \` + `<good>;` read as its text. On the way `#define X \` + CRLF + `import <bad>;` no longer gives an import.
+  - crlf-splice-comment (gap 4): a line comment runs on past a splice before LF or CRLF. Before, with CRLF, the line after
+    `int y; // note \` read as `(cpp/import "<bad>")`.
+  - header-apostrophe and header-slashes (gap 5): the parser's `<` header-name ends at its line's first `>` in the text (parse.ae's
+    header-name!). Before, `import <it's>;` and `import <a//b>;`, whose `>` the lexer took into a literal or a comment, ran to the
+    file's next `>`, and the rest of the file was one text.
+  `import <a/*b>;` is right with -fmodules-ts, `(cpp/import "<a/*b>")`, as g++ 15.2 -fmodules-ts -E lexes it (main, 2026-12-24: "a/*b:
+  No such file or directory"). The adapter reads with no options, and without the flag our lexer reads no header-name after
+  `import`, as libcpp does (arbace.repr.cpp.host's feature-mask, F-MODULES), so `/*` opens a comment and the preprocessor refuses
+  the file ("comment not terminated"). That is the flag's rule, not a gap, and so it is no pair. (`import <it's>;` reads the same with the flag and without.)
+- read-print-diff-5-1224 (a806's reading of read-print-diff-4-1224, its four findings), each a pair or pairs that failed at
+  1b5a0bb28d. Where g++ 15.2 and clang++ 23 were both asked (-E), they agree. A pair may name the reader's options, NAME [TEXT
+  PLAIN OPTS], which the driver passes through the adapter's :with-opts. C++'s pairs with ["-fmodules-ts"] are read as g++ was
+  asked them.
+  1. One splice rule for phase 2, arbace.repr.c.lex's splice-at: a backslash, spaces, tabs, form feeds or vertical tabs, then
+     LF or CRLF. The lexer joins the lines there, and so do the converter's directive lines, literals, line comments and module
+     lines. g++ and clang++ (-Wbackslash-newline-escape) give no `int z = 1;` after `int y; // note \ ` (bs-space-comment,
+     bs-space-crlf, bs-space-tab, bs-space-define, bs-space-literal, bs-space-import). GCC also counts a NUL as that white
+     space; clang does not, and neither do we. C reads with the same lexer, so C has the same rule and two pairs of its own
+     (bs-space-comment, bs-space-define). new-file's own `\ ` at the end of a file without a last new-line is still a stray
+     backslash, and so is a file's own last `\ ` and new-line.
+  2. module-lines reads phase 2's text, with its offsets mapped back to the file's and a text form's text taken from the file.
+     A splice in the keyword or in the header-name joins the line, as g++ -fmodules-ts -E reads `im\` + `port <a;b>;` and
+     `import <a\` + `;b>;` ("a;b: No such file or directory"): splice-keyword, splice-header, splice-quoted.
+     read-print-diff-4's splice cases in decomment and in the module line's body are gone, since there are no splices left
+     there. module-lines read in the file's text again fails import-splice as well.
+  3. decomment follows F-MODULES. Without -fmodules-ts (convert/*modules* false, from the native reader's :modules) a
+     header-name holding /* or // is none, so the comment is the lexer's. `import <a/*b>;` then `int x = 1; // */` reads as
+     `import <a` and one comment, as g++ -std=c++23 -fsyntax-only reads it ("'import' does not name a type"):
+     opener-closed-later. With the flag it is the header-name a/*b and `int x = 1;` (opener-closed-later-modules, which held
+     at 1b5a0bb28d too). read-print-diff-4's header-slashes, `import <a//b>;` read so without the flag, now carries the flag,
+     and header-slashes-plain is the line comment without it. The clang dump's read says nothing (nil): its header-names are
+     masked as with the flag.
+  4. An `import` is an import line only at its line's beginning, after an `export` at most. With -fmodules-ts,
+     `bool b = import < sizeof "> /*";` then `import <good>;` gives the second line as an import, as g++ does ("good: No such
+     file or directory"): import-midline. Before, the masked `<...>` let the string's `/*` open a comment that ran to the
+     file's end.
+  The cures reverted one at a time:
+  - the lexer's white space: the six bs-space pairs fail;
+  - splice-at's and splice-ends?'s white space: bs-space-define and bs-space-import fail;
+  - module-lines in the file's text: splice-header, splice-keyword, splice-quoted and import-splice fail;
+  - the flag's rule: opener-closed-later and header-slashes-plain fail;
+  - the line's beginning: import-midline fails.
+  Each fails no other pair.

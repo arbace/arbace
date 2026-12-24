@@ -70,29 +70,90 @@
       (when (contains? u :info)
         (.append sb (str " :info " (:info u) "\n :visit [")) (lines (:visit u)) (.append sb "]\n"))
       (when (contains? u :late) (.append sb (str " :late " (q (:late u)) "\n")))
-      (.append sb " :forms [") (lines (:forms u)) (.append sb "]}\n"))
+      (.append sb " :forms [") (lines (:forms u)) (.append sb "]")
+      (when (contains? u :places)
+        (.append sb (str "\n :files [" (str/join " " (map q (:files u))) "]\n :places ["
+                         (str/join "\n" (map (fn [e] (if (vector? e) (str "[" (str/join " " (map #(if (string? %) (q %) %) e)) "]") e)) (:places u))) "]")))
+      (.append sb "}\n"))
     (.append sb "]}\n")
     (.toString sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the places (CRS13 (b); §19.6 "The places"): the dumper's table, an entry for each application and lambda ([FILE LINE COL], FILE an index of
+;; :files, or 0: psyntax built it of no list of a source) and each letrec (its names), in the forms' order, :forms then :visit
+
+(defn- annotate
+  "A dumped unit whose forms carry their entries of :places as metadata {:place E}, a place's file by its name."
+  [{:keys [files places] :as u}]
+  (let [es (volatile! (seq places)) n (count files)
+        nxt (fn [ok what] (let [e (first @es)]
+                            (when-not (and @es (ok e)) (refuse "places: " (if @es (k/pr-data e) "no entry") " for " what))
+                            (vswap! es next) e))
+        place? (fn [e] (or (= 0 e) (and (vector? e) (= 3 (count e)) (every? integer? e) (< -1 (long (e 0)) n) (pos? (long (e 1))) (pos? (long (e 2))))))
+        w (fn w [x]
+            (case (first x)
+              app (let [e (nxt place? "an application")]
+                    (with-meta (apply list 'app (mapv w (rest x))) {:place (if (vector? e) (assoc e 0 (nth files (e 0))) e)}))
+              lam (let [e (nxt place? "a lambda")]
+                    (with-meta (apply list 'lam (mapv (fn [[r r? b]] (list r r? (w b))) (rest x))) {:place (if (vector? e) (assoc e 0 (nth files (e 0))) e)}))
+              letrec (let [[_ k inits body] x e (nxt #(and (vector? %) (every? string? %) (= k (count %))) (str "a letrec of " k))
+                           is (apply list (mapv w inits))]
+                       (with-meta (list 'letrec k is (w body)) {:place e}))
+              (if seq or) (apply list (first x) (mapv w (rest x)))
+              setl (let [[_ d i v] x] (list 'setl d i (w v)))
+              setg (let [[_ g v] x] (list 'setg g (w v)))
+              x))
+        u2 (assoc u :forms (mapv w (:forms u)))
+        u2 (if (contains? u :visit) (assoc u2 :visit (mapv w (:visit u))) u2)]
+    (when @es (refuse "places: " (count @es) " entries more than the unit's forms"))
+    u2))
+
+(defn- collect
+  "The :files and :places of annotated forms, as the dumper writes them: a file's index by its first use."
+  [forms]
+  (let [files (volatile! []) out (volatile! [])
+        ix (fn [f] (let [i (.indexOf ^java.util.List @files f)] (if (neg? i) (do (vswap! files conj f) (dec (count @files))) i)))
+        note (fn [x] (let [e (:place (meta x))] (vswap! out conj (cond (nil? e) 0 (and (vector? e) (= 'app (first x))) (assoc e 0 (ix (e 0)))
+                                                                       (and (vector? e) (= 'lam (first x))) (assoc e 0 (ix (e 0))) :else e))))
+        w (fn w [x]
+            (case (first x)
+              app (do (note x) (run! w (rest x)))
+              lam (do (note x) (doseq [[_ _ b] (rest x)] (w b)))
+              letrec (let [[_ _ inits body] x] (note x) (run! w inits) (w body))
+              (if seq or) (run! w (rest x))
+              (setl setg) (w (last x))
+              nil))]
+    (run! w forms)
+    {:files @files :places @out}))
+
+(defn- loc-of "The :loc of the form x's operation: its place in the source, nil when it has none." [x]
+  (let [e (:place (meta x))] (when (and (vector? e) (not= 'letrec (first x))) (apply list 'file-loc e))))
+
+(defn- binding-loc [nm] (list 'binding-loc nm))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the lowering (§19.6's table)
 
 (def ^:dynamic *n* nil)
 (def ^:dynamic *shots* :multi)
+(def ^:dynamic *here*
+  "The place an operation with none of its own answers by, the form's it is made for: the application's its operands are of ((within-loc FILE LINE
+  COL)), else the binding's ((binding-loc NAME)); nil in a region, whose operation has one." nil)
 
 (def ^:private any-t '(type-alias "any"))
 (def any-alias (list 'type-alias-def "any" '(dialect-type "obj" "any" {})))
 
 (defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
 
-(defn- mk-op [results nm operands & {:keys [regions attrs]}]
+(defn- mk-op [results nm operands & {:keys [regions attrs loc]}]
   (apply list (concat ['op (vec results) nm (vec operands)]
                       (when (seq regions) [:regions (vec regions)])
-                      (when (seq attrs) [:attrs attrs]))))
+                      (when (seq attrs) [:attrs attrs])
+                      (when-let [l (or loc *here*)] [:loc l]))))
 
 (defn- mk-region [args ops] (list 'region (apply list (concat ['block nil (mapv (fn [a] [a any-t]) args)] ops))))
 
-(defn- yield-region [[ops v]] (mk-region [] (conj (vec ops) (mk-op [] 'scf.yield [v]))))
+(defn- yield-region [[ops v] & [loc]] (binding [*here* nil] (mk-region [] (conj (vec ops) (mk-op [] 'scf.yield [v] :loc loc)))))
 
 (defn- assigned
   "The indices of the frame D frames above x's that a setl within x assigns."
@@ -121,55 +182,69 @@
 
 (declare lower)
 
+(defn- lower-in "x lowered at the start of a region." [ctx env x tail?] (binding [*here* nil] (lower ctx env x tail?)))
+
 (defn- lower-all [ctx env xs] (mapv #(lower ctx env % false) xs))
 
-(defn- call-region [v] (let [y (fresh)] (mk-region [] [(mk-op [y] 'core.call-indirect [v]) (mk-op [] 'scf.yield [y])])))
+(defn- call-region [v] (binding [*here* nil] (let [y (fresh)] (mk-region [] [(mk-op [y] 'core.call-indirect [v]) (mk-op [] 'scf.yield [y])]))))
 
-(defn- lower-app [ctx env x tail?]
+(declare lower-app*)
+
+(defn- lower-app
+  "An application: its operands' operations within its place."
+  [ctx env x tail?]
+  (if-let [l (loc-of x)]
+    (binding [*here* (apply list 'within-loc (rest l))] (lower-app* ctx env x tail?))
+    (lower-app* ctx env x tail?)))
+
+(defn- lower-app* [ctx env x tail?]
   (let [[_ f & as] x
-        n (count as)]
+        n (count as)
+        loc (loc-of x)]
     (cond
       ;; call/cc: a multi-shot capture to the program's prompt; the continuation's Scheme procedure an abort that resumes it
       (and (or (prim? f 'pc "call/cc") (prim? f 'pc "call-with-current-continuation")) (= 1 n))
       (let [[of vf] (lower ctx env (first as) false)
             kk (fresh) vs (fresh) xx (fresh) c (fresh) y (fresh) r (fresh)
-            abort (mk-op [] 'dc.abort [] :regions [(mk-region [] [(mk-op [xx] 'dc.resume [kk vs] :attrs {:spread true}) (mk-op [] 'scf.yield [xx])])]
-                         :attrs {:tag "scheme"})
-            clo (mk-op [c] 'obj.closure [] :regions [(mk-region [vs] [abort])] :attrs {:clauses [[0 true]] :continuation true})]
+            inner (fn [f] (binding [*here* nil] (f)))
+            abort (inner (fn [] (mk-op [] 'dc.abort [] :regions [(mk-region [] [(mk-op [xx] 'dc.resume [kk vs] :attrs {:spread true}) (mk-op [] 'scf.yield [xx])])]
+                         :attrs {:tag "scheme"})))
+            clo (inner (fn [] (mk-op [c] 'obj.closure [] :regions [(mk-region [vs] [abort])] :attrs {:clauses [[0 true]] :continuation true})))]
         [(conj of (mk-op [r] 'dc.capture []
-                         :regions [(mk-region [kk] [clo (mk-op [y] 'core.call-indirect [vf c]) (mk-op [] 'scf.yield [y])])]
-                         :attrs {:prim (second f) :shots *shots* :tag "scheme"}))
+                         :regions [(inner (fn [] (mk-region [kk] [clo (mk-op [y] 'core.call-indirect [vf c]) (mk-op [] 'scf.yield [y])])))]
+                         :attrs {:prim (second f) :shots *shots* :tag "scheme"} :loc loc))
          r])
       ;; dynamic-wind: its three thunks the wind's three regions
       (and (prim? f 'pc "dynamic-wind") (= 3 n))
       (let [ls (lower-all ctx env as) r (fresh)]
-        [(conj (vec (mapcat first ls)) (mk-op [r] 'dc.wind [] :regions (mapv (comp call-region second) ls) :attrs {:prim "dynamic-wind"}))
+        [(conj (vec (mapcat first ls)) (mk-op [r] 'dc.wind [] :regions (mapv (comp call-region second) ls) :attrs {:prim "dynamic-wind"} :loc loc))
          r])
       ;; make-promise (delay's procedure): a thunk; a literal thunk's body inlined into its region
       (and (prim? f 'pp "make-promise") (= 1 n))
       (let [a (first as) pa (vec (cons "pp" (rest f)))]
         (if (and (seq? a) (= 'lam (first a)) (= 2 (count a)) (let [[req rest?] (second a)] (and (= 0 req) (false? rest?))))
-          (let [lb (lower ctx (cons [] env) (nth (second a) 2) true) r (fresh)]
-            [[(mk-op [r] 'lazy.thunk [] :regions [(yield-region lb)] :attrs {:inline true :prim pa})] r])
+          (let [lb (lower-in ctx (cons [] env) (nth (second a) 2) true) r (fresh)]
+            [[(mk-op [r] 'lazy.thunk [] :regions [(yield-region lb (loc-of a))] :attrs {:inline true :prim pa} :loc loc)] r])
           (let [[oa va] (lower ctx env a false) r (fresh)]
-            [(conj oa (mk-op [r] 'lazy.thunk [] :regions [(call-region va)] :attrs {:prim pa})) r])))
+            [(conj oa (mk-op [r] 'lazy.thunk [] :regions [(call-region va)] :attrs {:prim pa} :loc loc)) r])))
       ;; force
       (and (prim? f 'pc "force") (= 1 n))
       (let [[oa va] (lower ctx env (first as) false) r (fresh)]
-        [(conj oa (mk-op [r] 'lazy.force [va] :attrs {:non-thunk :identity})) r])
+        [(conj oa (mk-op [r] 'lazy.force [va] :attrs {:non-thunk :identity} :loc loc)) r])
       :else
       (let [ls (lower-all ctx env (cons f as)) r (fresh)]
-        [(conj (vec (mapcat first ls)) (mk-op [r] 'core.call-indirect (mapv second ls) :attrs (when tail? {:tail true}))) r]))))
+        [(conj (vec (mapcat first ls)) (mk-op [r] 'core.call-indirect (mapv second ls) :attrs (when tail? {:tail true}) :loc loc)) r]))))
 
 (defn- lower-clause [ctx env [req rest? body]]
-  (let [n (+ req (if rest? 1 0))
+  (binding [*here* nil]
+   (let [n (+ req (if rest? 1 0))
         ps (vec (repeatedly n fresh))
         asg (assigned body 0)
         cells (into (sorted-map) (for [i (sort asg)] [i (fresh)]))
         frame (vec (for [i (range n)] (if-let [c (cells i)] {:v c :cell true} {:v (ps i)})))
         cops (vec (for [[i c] cells] (mk-op [c] 'place.cell [(ps i)] :attrs {:param i})))
         [ob vb] (lower ctx (cons frame env) body true)]
-    (mk-region ps (concat cops ob [(mk-op [] 'core.return [vb])]))))
+    (mk-region ps (concat cops ob [(mk-op [] 'core.return [vb])])))))
 
 (defn lower
   "One of si's resolved forms lowered in ENV (the frames, innermost first: each a vector of {:v NAME :cell B}): [OPS VALUE],
@@ -188,12 +263,12 @@
     (g gp) (let [r (fresh)] [[(mk-op [r] 'unit.global-get [] :attrs (glob-attrs x))] r])
     (pp pc pm pv pl) (let [r (fresh)] [[(mk-op [r] 'core.fn-ref [] :attrs {:prim (vec (cons (str (first x)) (rest x)))})] r])
     u (let [r (fresh)] [[(mk-op [r] 'core.undef [])] r])
-    if (let [[_ t c a] x [ot vt] (lower ctx env t false) rc (yield-region (lower ctx env c tail?)) ra (yield-region (lower ctx env a tail?)) r (fresh)]
+    if (let [[_ t c a] x [ot vt] (lower ctx env t false) rc (yield-region (lower-in ctx env c tail?)) ra (yield-region (lower-in ctx env a tail?)) r (fresh)]
          [(conj ot (mk-op [r] 'scf.if [vt] :regions [rc ra] :attrs {:truth :scheme})) r])
     seq (let [xs (vec (rest x)) n (count xs)
-              rs (vec (map-indexed (fn [i e] (yield-region (lower ctx env e (and tail? (= i (dec n)))))) xs)) r (fresh)]
+              rs (vec (map-indexed (fn [i e] (yield-region (lower-in ctx env e (and tail? (= i (dec n)))))) xs)) r (fresh)]
           [[(mk-op [r] 'scf.seq [] :regions rs)] r])
-    or (let [[_ a b] x [oa va] (lower ctx env a false) rb (yield-region (lower ctx env b tail?)) r (fresh)]
+    or (let [[_ a b] x [oa va] (lower ctx env a false) rb (yield-region (lower-in ctx env b tail?)) r (fresh)]
          [(conj oa (mk-op [r] 'scf.elvis [va] :regions [rb] :attrs {:truth :scheme})) r])
     setl (let [[_ d i v] x e (frame-var env d i) [ov vv] (lower ctx env v false) r (fresh)]
            (when-not (:cell e) (refuse "lower: (setl " d " " i ") assigns a variable that is no cell"))
@@ -201,36 +276,41 @@
     setg (let [[_ g v] x [ov vv] (lower ctx env v false) r (fresh)]
            [(conj ov (mk-op [r] 'unit.global-set [vv] :attrs (glob-attrs g))) r])
     lam (let [rs (mapv #(lower-clause ctx env %) (rest x)) r (fresh)]
-          [[(mk-op [r] 'obj.closure [] :regions rs :attrs {:clauses (mapv (fn [[req rest? _]] [req rest?]) (rest x))})] r])
-    letrec (let [[_ n inits body] x
+          [[(mk-op [r] 'obj.closure [] :regions rs :attrs {:clauses (mapv (fn [[req rest? _]] [req rest?]) (rest x))} :loc (loc-of x))] r])
+    letrec (let [outer *here*
+                 [_ n inits body] x
                  _ (when-not (= n (count inits)) (refuse "lower: (letrec " n ") with " (count inits) " inits"))
                  cs (vec (repeatedly n fresh))
                  env2 (cons (mapv (fn [c] {:v c :cell true}) cs) env)
-                 cops (mapv (fn [c] (mk-op [c] 'place.cell [] :attrs {:unassigned true})) cs)
-                 iops (vec (mapcat (fn [i init] (let [[o v] (lower ctx env2 init false) s (fresh)]
-                                                  (conj o (mk-op [s] 'place.cell-set [(cs i) v] :attrs {:init i}))))
+                 nms (or (:place (meta x)) (vec (repeat n nil)))
+                 cops (mapv (fn [c nm] (mk-op [c] 'place.cell [] :attrs {:unassigned true} :loc (when nm (binding-loc nm)))) cs nms)
+                 iops (vec (mapcat (fn [i init] (binding [*here* (when-let [nm (nth nms i)] (binding-loc nm))]
+                                                  (let [[o v] (lower ctx env2 init false) s (fresh)]
+                                                    (conj (vec o) (mk-op [s] 'place.cell-set [(cs i) v] :attrs {:init i})))))
                                    (range n) inits))
-                 [ob vb] (lower ctx env2 body tail?)
+                 [ob vb] (lower-in ctx env2 body tail?)
                  r (fresh)]
-             [[(mk-op [r] 'scf.scope [] :regions [(mk-region [] (concat cops iops ob [(mk-op [] 'scf.yield [vb])]))] :attrs {:letrec n})] r])
+             [[(mk-op [r] 'scf.scope [] :regions [(mk-region [] (concat cops iops ob [(binding [*here* nil] (mk-op [] 'scf.yield [vb]))]))] :attrs {:letrec n} :loc outer)] r])
     app (lower-app ctx env x tail?)
     (refuse "lower: no core form " (k/pr-data (first x)))))
 
 (defn- lower-unit [u]
-  (let [ctx {:consts (:consts u)}
+  (let [u (if (contains? u :places) (annotate u) u)
+        ctx {:consts (:consts u)}
         rs (mapv #(yield-region (lower ctx () % false)) (concat (:forms u) (:visit u)))
         at (cond-> {:kind (:kind u) :name (:name u) :consts (:consts u) :forms (count (:forms u))}
              (contains? u :refused) (assoc :refused (:refused u))
              (contains? u :info) (assoc :info (:info u) :visit (count (:visit u)))
              (contains? u :late) (assoc :late (:late u)))]
-    (mk-op [] 'unit.scheme [] :regions rs :attrs at)))
+    (mk-op [] 'unit.scheme [] :regions rs :attrs at :loc (when (contains? u :places) (apply list 'unit-loc (take 1 (:files u)))))))
 
 (defn lower-dump
   "A dump lowered into one unit (CR7-S3): {:header H :forms [...]}, ids in creation order (k/assign-ids)."
   ([dump id] (lower-dump dump id :multi))
   ([dump id shots]
    (binding [*n* (volatile! -1) *shots* shots]
-     (let [forms (vec (concat [any-alias (mk-op [] 'unit.scheme-dump [] :attrs {:r7rs (:r7rs dump) :exp-sign (:exp-sign dump)})]
+     (let [forms (vec (concat [any-alias (mk-op [] 'unit.scheme-dump [] :attrs {:r7rs (:r7rs dump) :exp-sign (:exp-sign dump)}
+                                                :loc (when-let [p (last (filter :places (:units dump)))] (apply list 'unit-loc (take 1 (:files p)))))]
                               (mapv lower-unit (:units dump))))
            [fs nid] (k/assign-ids forms 1)]
        {:header {:next-id nid :source {:crop :scheme :dump id}} :forms (vec fs)}))))
@@ -242,6 +322,8 @@
 (defn- regions [o] (or (:regions (k/op-opts o)) []))
 (defn- operands [o] (nth o 3))
 (defn- results [o] (nth o 1))
+(defn- loc-in "The :loc of o when it is a HEAD's." [o head] (let [l (:loc (k/op-opts o))] (when (and (seq? l) (= head (first l))) l)))
+(defn- placed "The form x with the place its operation o has (0: none of its own)." [o x] (with-meta x {:place (if-let [l (loc-in o 'file-loc)] (vec (rest l)) 0)}))
 (defn- r-block [r] (second r))
 (defn- defs-of [ops] (into {} (for [o ops r (results o)] [r o])))
 
@@ -291,22 +373,23 @@
       scf.elvis (list 'or (lv (first ins)) (lift-block env defs (r-block (rs 0))))
       place.cell-set (let [[d i] (var-of env (first ins) nm)] (list 'setl d i (lv (second ins))))
       unit.global-set (list 'setg (if (contains? at :uid) (list 'gp (:name at) (:uid at)) (list 'g (:name at))) (lv (first ins)))
-      obj.closure (apply list 'lam (map #(lift-clause env defs %1 %2) (:clauses at) rs))
+      obj.closure (placed o (apply list 'lam (map #(lift-clause env defs %1 %2) (:clauses at) rs)))
       scf.scope (let [b (r-block (rs 0)) ops (k/block-ops b) n (:letrec at)
                       env2 (cons (mapv #(first (results %)) (take n ops)) env)
                       defs2 (merge defs (defs-of ops))
                       inits (sort-by #(:init (attrs %)) (filter #(and (= 'place.cell-set (k/op-name %)) (contains? (attrs %) :init)) ops))]
-                  (list 'letrec n (apply list (map #(lift-val env2 defs2 (second (operands %))) inits))
-                        (lift-val env2 defs2 (first (operands (last ops))))))
-      core.call-indirect (apply list 'app (map lv ins))
+                  (with-meta (list 'letrec n (apply list (map #(lift-val env2 defs2 (second (operands %))) inits))
+                                   (lift-val env2 defs2 (first (operands (last ops)))))
+                             {:place (mapv #(second (loc-in % 'binding-loc)) (take n ops))}))
+      core.call-indirect (placed o (apply list 'app (map lv ins)))
       dc.capture (let [call (second (k/block-ops (r-block (rs 0))))]
-                   (list 'app (list 'pc (:prim at)) (lv (first (operands call)))))
-      dc.wind (apply list 'app '(pc "dynamic-wind") (map #(lv (region-call defs %)) rs))
+                   (placed o (list 'app (list 'pc (:prim at)) (lv (first (operands call))))))
+      dc.wind (placed o (apply list 'app '(pc "dynamic-wind") (map #(lv (region-call defs %)) rs)))
       lazy.thunk (let [p (apply list (symbol (first (:prim at))) (rest (:prim at)))]
                    (if (:inline at)
-                     (list 'app p (list 'lam (list 0 false (lift-block (cons [] env) defs (r-block (rs 0))))))
-                     (list 'app p (lv (region-call defs (rs 0))))))
-      lazy.force (list 'app '(pc "force") (lv (first ins)))
+                     (placed o (list 'app p (placed (last (k/block-ops (r-block (rs 0)))) (list 'lam (list 0 false (lift-block (cons [] env) defs (r-block (rs 0))))))))
+                     (placed o (list 'app p (lv (region-call defs (rs 0)))))))
+      lazy.force (placed o (list 'app '(pc "force") (lv (first ins))))
       (refuse "lift: no form for " nm))))
 
 (defn lift-unit
@@ -322,7 +405,8 @@
                        true (assoc :consts (:consts at))
                        (contains? at :info) (assoc :info (:info at) :visit (subvec vs nf))
                        (contains? at :late) (assoc :late (:late at))
-                       true (assoc :forms (subvec vs 0 nf))))))}))
+                       true (assoc :forms (subvec vs 0 nf))
+                       (loc-in o 'unit-loc) (merge (collect vs))))))}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judge (§19.6)
