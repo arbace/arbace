@@ -506,11 +506,13 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [5] ; fstat
         (return (.fstat s (fdArg a1) a2)))
       (case [262] ; newfstatat
-        (let [p (.CString m a2)]
-          ;; AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT, AT_EMPTY_PATH and statx's AT_STATX_SYNC_TYPE, which change nothing here but the first and
-          ;; the third; any other EINVAL
-          (when (!= (bit-and-not (conv uint32 a4) 0x7900) 0)
-            (return (- eINVAL)))
+        ;; AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT, AT_EMPTY_PATH and statx's AT_STATX_SYNC_TYPE, which change nothing here but the first and
+        ;; the third; any other EINVAL, before the name is read
+        (when (!= (bit-and-not (conv uint32 a4) 0x7900) 0)
+          (return (- eINVAL)))
+        (let [p ""]
+          (when (or (!= a2 0) (== (bit-and a4 0x1000) 0)) ; AT_EMPTY_PATH takes no name at all as the empty one (Linux 6.11)
+            (set! p (.CString m a2)))
           (when (and (== p "") (!= (bit-and a4 0x1000) 0))
             (when (== (fdArg a1) sysAtFDCWD)
               (return (.statPath s sysAtFDCWD (.-cwd s) a3 true)))
@@ -576,13 +578,16 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (!= (bit-and a3 (bit-not (conv uint64 0xf))) 0)
             (return (- eINVAL)))
 
-          (when (!= (bit-and a3 2) 0)
-            (when [err (.writable m a1 n)] (!= err nil)
-              (return (eno err))))
-          (let [done (.Protect m a1 n (bit-and a3 7))]
-            (.Join m a1 (+ a1 done))
-            (when (< done n)
-              (return (- eNOMEM)))))
+          (let [upto n
+                ^error err nil]
+            (when (!= (bit-and a3 2) 0)
+              (set! (values upto err) (.writable m a1 n)))
+            (let [done (.Protect m a1 upto (bit-and a3 7))]
+              (.Join m a1 (+ a1 done))
+              (when (!= err nil)
+                (return (eno err)))
+              (when (< done n)
+                (return (- eNOMEM))))))
 
         (return 0))
       (case [11] ; munmap
@@ -2153,7 +2158,7 @@ seekdir's); at 0 the directory is read again (rewinddir: a file made or removed 
         (return (eno err))))
 
     ^{:go/breaks [4]} (let [cx (!= (bit-and flags oCloexec) 0)
-        ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags (bit-or syscall/O_RDONLY (bit-and flags (bit-or oNonblock oDirect))))) 0 cx)
+        ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags (bit-or syscall/O_RDONLY (bit-and flags oNonblock)))) 0 cx)
         ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags (bit-or syscall/O_WRONLY (bit-and flags (bit-or oNonblock oDirect))))) 0 cx)
         ^{:line 776} b (make (slice byte) 8)]
       (when (< wfd 0) ; RLIMIT_NOFILE leaves no room for both
@@ -2547,7 +2552,8 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
       (let [b (.mapLarge (.-M s) addr size)]
         (when (== b nil)
           (return (- eNOMEM)))
-        (set! (.-shared b) (== (bit-and flags 1) 1)))
+        (set! (.-shared b) (== (bit-and flags 1) 1))
+        (set! (.-nores b) (!= (bit-and flags 0x4000) 0)))
       (.protect s addr size prot)
       (return (conv int64 addr)))
 
@@ -2560,7 +2566,9 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
           (when (or (== a 0) (== (.mapLarge (.-M s) a size) nil))
             (return (- eNOMEM))))
         (set! a (.Mmap (.-M s) addr size)))
-      (set! (.-shared (.find (.-M s) a 1)) (== (bit-and flags 1) 1)) ; MAP_SHARED, MAP_SHARED_VALIDATE (madvise)
+      (let [b (.find (.-M s) a 1)]
+        (set! (.-shared b) (== (bit-and flags 1) 1)) ; MAP_SHARED, MAP_SHARED_VALIDATE (madvise)
+        (set! (.-nores b) (!= (bit-and flags 0x4000) 0)))
       (.protect s a size prot)
       (.Join (.-M s) a (+ a size))
       (conv int64 a))))
@@ -2719,23 +2727,39 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
 
         (set! p (.End b))))
 
-    (let [a (.Mmap m 0 newsz)
-          ^uint64 prot 3
-          g (.find m (conv uint64 a) 1)]
-      (set! (.-shared g) (.-shared f)) ; madvise's MADV_DONTNEED answers for the bytes as for the old ones (advise)
-      (set! p old)
-      (while (< p e)
-        (let [b (.Slab m p)
-              q (min (.End b) e)]
-          (.Put m (+ a (- p old)) (subslice (.-B b) (- p (.-Base b)) (- q (.-Base b))))
-          (set! p q)))
-
-      (.Unmap m old oldsz)
+    (let [^uint64 prot 3
+          ^uint64 a 0
+          large (>= newsz (<< 1 30))]
       (cond
         (.-NA f) (set! prot 0)
         (.-RO f) (set! prot 1))
       (when (and (.-X f) (not (.-NA f)))
         (set! prot bit-or 4))
+      (if (not large)
+        (set! a (.Mmap m 0 newsz))
+        ;; as mmap from 1 GiB on: the host asked about the growth (Linux accounts what is added), ENOMEM with the old bytes kept
+        ;; (crt-silent-2-1224: realloc past the host's memory was Go's end)
+        (let [^uint64 fl 0]
+          (when (.-nores f)
+            (set! fl 0x4000))
+          (when (hostRoom (- newsz oldsz) (bit-and prot 7) fl)
+            (set! a (.PlaceLarge m 0 newsz)))
+          (when (or (== a 0) (== (.mapLarge m a newsz) nil))
+            (return (- eNOMEM)))))
+      (let [g (.find m a 1)]
+        (set! (.-shared g) (.-shared f)) ; madvise's MADV_DONTNEED answers for the bytes as for the old ones (advise)
+        (set! (.-nores g) (.-nores f))
+        (set! p old)
+        (while (< p e)
+          (let [b (.Slab m p)
+                q (min (.End b) e)
+                src (subslice (.-B b) (- p (.-Base b)) (- q (.-Base b)))]
+            ;; the host moves its own pages: a copy would touch every page of a mapping that is mostly holes
+            (when (not (and large (!= (.-host b) nil) (hostMove (subslice (.-B g) (- p old) (- q old)) src)))
+              (.Put m (+ a (- p old)) src))
+            (set! p q))))
+
+      (.Unmap m old oldsz)
       (when (!= prot 3)
         (.Protect m a newsz prot))
 
@@ -2867,6 +2891,17 @@ the flags were not read).
 " ^int64 [^{:tag (* Sys)} s ^int dirfd ^uint64 a ^uint32 mode ^int flags]
   (when (or (!= (bit-and-not mode 7) 0) (!= (bit-and-not flags (bit-or 0x200 atSymlinkNofollow atEmptyPath)) 0))
     (return (- eINVAL)))
+  (when (and (!= (bit-and flags atEmptyPath) 0) (!= dirfd sysAtFDCWD) (== (.CString (.-M s) a) "")) ; the description's own file: a pipe has no
+    (let [of (.get s dirfd)]                                                                         ; name, a file removed none any more
+      (when (== of nil)
+        (return (- eBADF)))
+      (when (not (.-opath of))
+        (when [f (.hostFile s of)] (!= f nil)
+          (return (errOrZero (hostAccess f mode))))
+        (when (== (.-path of) "") ; crt's own (an eventfd, an epoll): an anonymous inode, 0600
+          (when (!= (bit-and mode 1) 0)
+            (return (- 13))) ; EACCES
+          (return 0)))))
   (let [(values p link e) (.atPath s dirfd a flags)]
     (when (!= e 0)
       (return e))

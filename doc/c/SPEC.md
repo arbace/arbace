@@ -2853,14 +2853,17 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `clone` of a vfork child with a flag that would share or tell more (`CLONE_FILES`, `CLONE_FS`, `CLONE_PARENT_SETTID`, no `SIGCHLD`), and of a
   thread that would not share the descriptors, the directory and the actions, or with a flag not known, ends the program by name (it went on without: built as recommended, not ruled).
 - **Options that were read past** (crt-silent-2-1224, silent-options-run; each answered as if it were not there): a flag `fstatat`, `faccessat2`, `dup3`, `pipe2`,
-  `getrandom` or `faccessat2`'s mode does not know is `EINVAL`; `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` of `faccessat2` are done, `pipe2`'s `O_DIRECT` the host's. A
+  `getrandom` or `faccessat2`'s mode does not know is `EINVAL`; `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` of `faccessat2` are done, `pipe2`'s `O_DIRECT` the host's, the
+  write end's alone; `faccessat2` with an empty name asks of the open file itself, a pipe or a file removed too, and `fstatat` takes no name as the empty one. A
   descriptor not open for a read or a write is `EBADF` whatever the count, a `pread` or `pwrite` place below 0 `EINVAL`. `mmap` checks as do_mmap: no kind `EINVAL`, no room in the address space
   `ENOMEM`, `MAP_FIXED_NOREPLACE` over a mapping `EEXIST`, `MAP_32BIT` below 2 GiB, `MAP_SHARED_VALIDATE` with a flag not known `EOPNOTSUPP`; from 1 GiB on the host is asked
-  whether it would map as much (its overcommit; `ENOMEM`, where Go ended the run) and the mapping lies below the others. `MAP_DROPPABLE` is `EINVAL`, a named limit. `munmap` past the
+  whether it would map as much (its overcommit; `ENOMEM`, where Go ended the run) and the mapping lies below the others; `mremap` to such a size (`realloc`'s) asks about the growth, keeps the old bytes at a refusal and has the host move its pages, so holes
+  stay holes. `MAP_DROPPABLE` is `EINVAL`, a named limit. `munmap` past the
   address space is `EINVAL`. `mprotect` with `PROT_WRITE` of a file's mapping made without asks the host: `EACCES` for a shared one of a descriptor not open for
-  writing, else the page is writable (a store there ended the run by Go's own fault). `fsync` and `fdatasync` give the host's answer, a pipe's `EINVAL`, and `EINVAL` for a stream in memory.
+  writing, else the page is writable (a store there ended the run by Go's own fault); the mappings before one refused, or before a hole, are changed, as Linux does. `fsync` and `fdatasync` give the host's answer, a pipe's `EINVAL`, and `EINVAL` for a stream in memory.
   `SS_AUTODISARM` takes the alternate stack from the thread for the handler's time; after a `longjmp` out of such a handler it is armed again, where Linux leaves it off: a named limit.
-  `sigaction` keeps the flags Linux knows alone and no `SIGKILL` or `SIGSTOP` in its mask. `futex` checks the word's place, the counts and `FUTEX_CLOCK_REALTIME`. `clock_getres` is the host's,
+  `sigaction` keeps the flags Linux knows alone and no `SIGKILL` or `SIGSTOP` in its mask. `futex` checks the word's place, a requeue's counts and `FUTEX_CLOCK_REALTIME`; a wake whose count is 0 or below wakes one,
+  as futex_wake counts, but a requeue's 0 none. `clock_getres` is the host's,
   the program's own processor clocks by number (`clock_getcpuclockid`) are its clocks, `sync` and `sysinfo` the host's.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one

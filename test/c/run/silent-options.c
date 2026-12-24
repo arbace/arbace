@@ -6,6 +6,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,13 +33,15 @@ static void flags(void) {
   NO(EINVAL, fstatat(AT_FDCWD, F, &st, 1)), CK(!fstatat(AT_FDCWD, F, &st, AT_NO_AUTOMOUNT));
   NO(EINVAL, S(SYS_faccessat2, AT_FDCWD, F, 0, 1)), NO(EINVAL, S(SYS_faccessat2, AT_FDCWD, F, 8, 0));
   NO(ENOENT, S(SYS_faccessat2, AT_FDCWD, L, 0, 0)), CK(!S(SYS_faccessat2, AT_FDCWD, L, R_OK | W_OK, AT_SYMLINK_NOFOLLOW));
+  CK(!S(SYS_newfstatat, fd, 0L, &st, AT_EMPTY_PATH) && st.st_size == 4096), NO(EINVAL, S(SYS_newfstatat, fd, 0L, &st, 1)), NO(EFAULT, S(SYS_newfstatat, fd, 0L, &st, 0));
   CK(!S(SYS_faccessat2, fd, "", R_OK, AT_EMPTY_PATH)), NO(ENOENT, S(SYS_faccessat2, fd, "", R_OK, 0)), CK(!S(SYS_faccessat2, AT_FDCWD, F, R_OK, AT_EACCESS));
   NO(EINVAL, S(SYS_dup3, fd, 50, 1)), NO(EINVAL, S(SYS_dup3, 99, 99, 0)), NO(EBADF, fcntl(50, F_GETFD)), CK(dup3(fd, 50, O_CLOEXEC) == 50), close(50);
   NO(EINVAL, S(SYS_pipe2, p, 1)), CK(p[0] == -7);
   NO(EINVAL, S(SYS_getrandom, b, 4, 8)), NO(EINVAL, S(SYS_getrandom, b, 4, 6)), CK(S(SYS_getrandom, b, 4, 1) == 4);
   NO(EINVAL, open(".", O_TMPFILE | O_RDONLY));
   /* a pipe, whose packets are kept apart under O_DIRECT */
-  CK(!pipe2(p, O_DIRECT)), CK(fcntl(p[1], F_GETFL) == (O_WRONLY | O_DIRECT)), CK(write(p[1], "ab", 2) == 2 && write(p[1], "c", 1) == 1 && read(p[0], b, 9) == 2);
+  CK(!pipe2(p, O_DIRECT)), CK(fcntl(p[1], F_GETFL) == (O_WRONLY | O_DIRECT)), CK(fcntl(p[0], F_GETFL) == O_RDONLY), CK(write(p[1], "ab", 2) == 2 && write(p[1], "c", 1) == 1 && read(p[0], b, 9) == 2);
+  CK(!S(SYS_faccessat2, p[0], "", R_OK, AT_EMPTY_PATH)), NO(EACCES, S(SYS_faccessat2, p[0], "", X_OK, AT_EMPTY_PATH)), CK(!S(SYS_faccessat2, 0, "", R_OK, AT_EMPTY_PATH));
   NO(EBADF, S(SYS_read, p[1], b, 0)), NO(EBADF, S(SYS_write, p[0], b, 0)), NO(ESPIPE, S(SYS_pwrite64, p[0], b, 1, 0L));
   NO(EINVAL, fsync(p[0])), NO(EINVAL, fdatasync(p[1])), CK(!futimens(p[0], 0));
   NO(EINVAL, S(SYS_pread64, fd, b, 1, -1L)), NO(EINVAL, S(SYS_pwrite64, 99, b, 1, -1L)), CK(!fsync(fd));
@@ -58,7 +61,15 @@ static void maps(void) {
   NO(EOPNOTSUPP, mmap(0, 4096, 1, MAP_SHARED_VALIDATE | 0x200000, fd, 0)), CK(mmap(0, 4096, 1, MAP_SHARED_VALIDATE, fd, 0) != MAP_FAILED);
   NO(ENOMEM, mmap(0, 1UL << 47, 3, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0)), NO(ENOMEM, mmap(0, -4096UL, 3, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
   CK(!malloc(1UL << 46)), p = mmap(0, 1UL << 40, 3, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0), CK(p != MAP_FAILED), p[1UL << 39] = 7, CK(!munmap(p, 1UL << 40));
-  /* a file's mapping, read-only, then made writable */
+  /* grown past what there is: refused, the bytes kept; a mapping that is mostly holes grown, no page of the holes made */
+  p = malloc(1 << 20), strcpy(p, "kept"), errno = 0, CK(!realloc(p, 1UL << 46) && errno == ENOMEM && !strcmp(p, "kept")), free(p);
+  p = mmap(0, 4096, 3, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0), *p = 'k', NO(ENOMEM, mremap(p, 4096, 1UL << 46, MREMAP_MAYMOVE)), CK(*p == 'k'), munmap(p, 4096);
+  p = mmap(0, 1UL << 40, 3, MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE, -1, 0), p[5] = 7, p[(1UL << 40) - 1] = 8, p = mremap(p, 1UL << 40, 1UL << 41, MREMAP_MAYMOVE);
+  CK(p != MAP_FAILED && p[5] == 7 && p[(1UL << 40) - 1] == 8 && !p[1UL << 40]), p[(1UL << 41) - 1] = 9, CK(!munmap(p, 1UL << 41));
+  p = malloc(1 << 20), memset(p, 'm', 1 << 20), p = realloc(p, 3UL << 29), CK(p && p[0] == 'm' && p[(1 << 20) - 1] == 'm'), p[(3UL << 29) - 1] = 1, free(p);
+  /* a file's mapping, read-only, then made writable: what lies before one that is refused is changed */
+  p = mmap(0, 12288, PROT_READ, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0), CK(mmap(p + 4096, 4096, PROT_READ, MAP_SHARED | MAP_FIXED, ro, 0) == p + 4096);
+  NO(EACCES, mprotect(p, 12288, 3)), *p = 1, munmap(p, 4096), NO(ENOMEM, mprotect(p, 12288, 3)), munmap(p, 12288);
   p = mmap(0, 4096, PROT_READ, MAP_SHARED, ro, 0), CK(p != MAP_FAILED), NO(EACCES, mprotect(p, 4096, 3)), munmap(p, 4096);
   p = mmap(0, 4096, PROT_READ, MAP_PRIVATE, ro, 0), CK(!mprotect(p, 4096, 3)), p[1] = 'P', CK(p[1] == 'P' && pread(fd, b, 2, 0) == 2 && b[1] == '1'), munmap(p, 4096);
   p = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0), CK(!mprotect(p, 4096, 3)), p[1] = 'S', CK(pread(ro, b, 2, 0) == 2 && b[1] == 'S'), munmap(p, 4096);
@@ -83,7 +94,15 @@ static void signals(void) {
   CK(r[3] == ~(1UL << (SIGKILL - 1) | 1UL << (SIGSTOP - 1)));
 }
 
+static int word;
+static void *waits(void *a) { return S(SYS_futex, &word, 0, 0, 0, 0, 0), a; }
 static void futexes(void) {
+  /* a count of 0 or below wakes one, but a requeue's */
+  pthread_t t[4];
+  for (int i = 0; i < 4; i++) CK(!pthread_create(t + i, 0, waits, 0));
+  usleep(200000), CK(S(SYS_futex, &word, 3, 0, 0, &bad, 0) == 0), CK(S(SYS_futex, &word, 1, 0, 0, 0, 0) == 1), CK(S(SYS_futex, &word, 10, -3, 0, 0, 1) == 1);
+  CK(S(SYS_futex, &bad, 5, 0, 0, &word, 0) == 1), CK(S(SYS_futex, &word, 5, 0, 0, &in, 0x01001000) == 1), CK(!S(SYS_futex, &word, 1, 9, 0, 0, 0));
+  for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
   int f[3] = {1, 0, 0};
   NO(EINVAL, S(SYS_futex, f, 10, 1, 0, 0, 0)), NO(EINVAL, S(SYS_futex, (char *)f + 1, 1, 1, 0, 0, 0)), NO(EINVAL, S(SYS_futex, f, 3, -1, 1, f + 1, 0));
   NO(ENOSYS, S(SYS_futex, f, 1 | 256, 1, 0, 0, 0)), NO(EFAULT, S(SYS_futex, 0, 1, 1, 0, 0, 0)), CK(!S(SYS_futex, f, 1, 1, 0, 0, 0));
