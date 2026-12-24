@@ -4153,3 +4153,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by adfca8627129a6923:** five programs, 489 lines equal to gcc 15.2 on ci, native and cgo, three of them on eval and aot, two on c2r (it refuses the others by name); 59 one-line cases of the checker, gcc's verdict but in three that are older or pedantic; yes. **Left:** the native images' count drops a program whose report is missing without a word; the control `threw` plants the text of a throw, not a throw.
 - C++'s same fault is cpp-enum-bool-1224's. c2r's idiom counts (test/core/kernel/c2r-idiom.edn) are renewed after the last C landing.
 - **With it, c-composite-2-1224 (6c8b8c8ba6):** an old-style definition's parameters are held to the prototype before it one by one, each as written or promoted (c-composite's reading had found a mixed one refused); twelve declarations fail on gcc's lines and no others; one row in test/c/refused/composite-c17.c. Read by the coordinator. The two branches' two questions of an enumeration over bool are one now, `bool-type?`.
+
+## 2026-12-24 14:27 UTC: C++: an enumeration over bool converts as a bool; casts and operators of enumerations refused (cpp-enum-bool-1224)
+
+- **What:** `(E)2`, `(E)256` of `enum E : bool` are true at run time as in constants (the standard and clang++; g++ 15.2 keeps the low bit). A pointer or nullptr cast to an enumeration, `e |= x` and `++e` without the program's operator, and an enumerator 2 over bool are refused; the checker had taken each in silence.
+- **Alternative:** g++'s low bit; not taken, the standard says otherwise and our own constants did. Built as recommended, not ruled.
+- **Read by a99929d97b3e0e0e0:** seven programs and about 45 lines through the checker beside both compilers: at run time every value is clang++'s; yes. **Left for cpp-enum-bool-2, silent, main's too:** a constant that is a template argument, an array bound or an enumerator's value is not converted; `enum A : bool { h = 1.0 }` is taken.
+- **Rows:** test/cpp/selftest/enum-bool/ (three files, a control among them), silent/enum-bool.
