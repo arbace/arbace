@@ -35532,13 +35532,26 @@ bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `
 that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
 `int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
 literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's. Said accessible though not: an enumerator through a private base, a private
-`operator new`, a private destructor in a delete-expression, and a private member of a class with a friend function, asked for by a concept or a variable template.
+`decltype((f))` of a function f is a pointer's type, not a reference's.
 
-Silent in any program, for the next branch: an expansion inside another of the same pack, `il<(N + il<N...>::s)...>`, whose inner `N...` is taken
-for the one element; `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a partial
-specialization for `R(X...) noexcept`, taken for `int(int)` too; and a constrained member function beside an unconstrained one declared after it, which
-is then called.
+Silent in any program, for the next branch: `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a
+partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, or in a default
+argument, which does not judge who asks (the first two say yes to any private member, the last no to the class's own).
+
+**Members that differ in their requires-clauses alone** (cpp-diff-4-1224) are functions of their own: a call takes the more constrained
+([over.match.best.general]/2.6), its name the one clang 23 gives, and a definition outside the class is the member's whose clause it repeats; one whose
+clause is not satisfied defines nothing. Before, the two were one function, whose body was the last one's.
+
+**Who asks for an access** is known: a concept or a variable's initializer, a variable template's among them, is no class's friend and no member, whoever
+names it. A new- or delete-expression asked for in a requirement judges the functions it takes too. The text decides where g++ 15.2 answers otherwise;
+outside a requirement what g++ builds is built (the sample new-undeletable). g++ 15.2 says yes, and Arbace and clang++ 23 no, to:
+
+- `requires { new X; }` where X's operator delete is private or deleted ([expr.new]/24: access control for the deallocation function too);
+- `requires { new X[2]; }` where X's operator delete[] is private, or its destructor is private, protected or deleted (the same paragraph: the destructor is
+  potentially invoked);
+- `requires(X *p) { delete p; }` where X's destructor is virtual and its operator delete private ([class.free]: the access is checked statically);
+- `requires(void *p) { delete p; }` ([expr.delete]/1: a pointer to an object type);
+- a concept that names a private member, asked for first inside the member's class: a concept's answer is one ([temp.constr.atomic]/3).
 
 **One rule where g++ and clang++ differ.** `f({b})` with b an object of an aggregate B that has `operator int`, for `f(B)` beside
 `f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++
