@@ -240,10 +240,24 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; constants
 
+(declare fp-bits*)
+
 (defn- fp-bits
   "A floating constant's double bits (a float's value as a double, as ci holds it)."
   ^long [^String text t]
   (when-not (#{'float 'double} t) (no :wide "a constant of type " t))
+  (let [b (fp-bits* text t) x (Double/longBitsToDouble b)]
+    ;; a float's constant is a double a float holds exactly, as LLVM's parser requires: a NaN's low 29 bits 0 (crt's F32ToF64's
+    ;; image), any other value the same after a float; another refused by name, never held wider than a float (ad027's note 2)
+    (when (and (= t 'float)
+               (if (Double/isNaN x)
+                 (not (zero? (bit-and b 0x1fffffff)))
+                 (not= x (double (.floatValue (Double/valueOf x))))))
+      (no :float "the float constant " text " (a double a float cannot hold)"))
+    b))
+
+(defn- fp-bits*
+  ^long [^String text t]
   (cond
     (re-matches #"[-+]?inf" text) (Double/doubleToRawLongBits (if (str/starts-with? text "-") Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY))
     (re-matches #"[-+]?(qnan|nan)" text) (bit-or (Double/doubleToRawLongBits Double/NaN) (if (str/starts-with? text "-") Long/MIN_VALUE 0))
@@ -2044,8 +2058,9 @@
         ;; (pN:SIZE:ABI[:PREF[:IDX]], p and p0 address space 0's, IDX the size when absent; the last spec of an address space wins,
         ;; as LLVM's; one with none takes address space 0's, 64 without), read from the data layout whatever it is, clang's own
         ;; included (x86-64's p270 and p271, __ptr32's 32-bit pointers). Refused by name: an address space other than 0 that the
-        ;; module names anywhere, its types included, whose pointers are not 64 bits wide (ci's every pointer is; address space
-        ;; 0's size is layout-neutral?'s, above), and an address space whose index width is not 64 that a getelementptr's base or
+        ;; module names, in a pointer type or an `:addrspace` attribute (a global's, a function's, a call's), whose pointers are not
+        ;; 64 bits wide (ci's every pointer is; address space 0's size is layout-neutral?'s, above), and an address space whose
+        ;; index width is not 64 that a getelementptr's base or
         ;; a ptrtoaddr's operand is in (LLVM computes the gep's offset at that width, truncated and sign-extended, and
         ;; ptrtoaddr's result that wide; ci at 64)
         _ (when (not= *eh-mutant* :layout-any)
@@ -2056,10 +2071,13 @@
                                     m))
                                 {} (if dl (str/split dl #"-") []))
                   spec (fn [as] (get specs as (get specs 0 [64 64])))
-                  ;; the address spaces a form's pointer types name: ptr is 0's, (ptr N) N's
+                  ;; the address spaces a form names: its pointer types' (ptr is 0's, (ptr N) N's) and its attributes'
+                  ;; (`:addrspace N`, a global's, a function's, a call's: ad027's note 1)
                   spaces (fn spaces [x] (cond (= 'ptr x) #{0}
                                               (and (seq? x) (= 'ptr (first x)) (integer? (second x))) #{(long (second x))}
-                                              (coll? x) (reduce into #{} (map spaces x))
+                                              (coll? x) (reduce into (into #{} (keep (fn [[k v]] (when (and (= :addrspace k) (integer? v)) (long v))))
+                                                                           (partition 2 1 x))
+                                                        (map spaces x))
                                               :else #{}))
                   ptr-type? (fn [t] (let [e (if (and (seq? t) (= 'vector (first t))) (last t) t)]
                                       (or (= 'ptr e) (and (seq? e) (= 'ptr (first e))))))

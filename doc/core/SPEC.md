@@ -36194,11 +36194,15 @@ are built as recommended, not ruled by the user.
   that line. And the checks ran only on a layout other than the expected one, while clang's own x86-64 layout gives address
   spaces 270 and 271 32-bit pointers (`p270:32:32-p271:32:32`, __ptr32's), whose index is 32 bits wide too: a getelementptr
   on `ptr addrspace(270)` gives `a1 5` in llubi, a load of one reads 4 bytes (AS1), and the emission sized every pointer 8
-  bytes and computed at 64. Now an address space other than 0 that the module names anywhere, its types included, whose
+  bytes and computed at 64. Now an address space other than 0 that the module names, in a pointer type or an `:addrspace` attribute (a global's, a function's, a call's), whose
   pointers are not 64 bits wide is refused under any layout, the expected one included, direct/datalayout ("a pointer of 32
   bits in address space 270"): `llvm-as270-gep.ll` and `llvm-as270-load.ll`, required refused, layout-any emitting them
   (address space 272, `p272:64:64`, stays emitted; address space 0's size is layout-neutral?'s). Built as recommended, not
   ruled by the user.
+  An address space named by an attribute alone, a global's `addrspace(270)`, a function's `define … addrspace(270)` or a call's
+  `call addrspace(270)` (ad027's reading): every use of such a value is typed `ptr addrspace(270)` and was refused already, so
+  nothing ran wrong; the check reads the forms' `:addrspace N` too now, and `llvm-as270-attr.ll` (all three, valid to llvm-as
+  23.1.5) is required refused, layout-any emitting it.
 - **A float's signaling NaN, E2** (from §13.13's known limits, which said ci's widened float quieted it and is.fpclass answered
   quiet): false since op-fcv-1223, and the sentence is corrected. llubi 23.1.5 and the emission, on ci and the evaluator, agree on
   a float sNaN by bitcast from i32 0x7fa00000, by a load, as a constant argument, through a function's argument, fneg, fabs,
@@ -36217,6 +36221,13 @@ are built as recommended, not ruled by the user.
   its bits (`snan 7fa00000`), was `(float)__builtin_nans("0x4000000000000")` at the base, now `__builtin_nansf("0x200000")`.
   The bar's image read a float's bits through the host's conversion, which quiets a signaling NaN, and could not read a NaN's
   negation (C's builder does not fold it): it reads both now, so llvm-misc.ll and llvm-fp-spell.ll pass the bar byte for byte.
+  A float constant a float cannot hold (ad027's reading) is refused by name on both roads, direct/float and the composed path's
+  lowering float-format, where fp-lit had cut it silently: `float 0x7FF4000000000001` (a NaN's low 29 bits not 0; LLVM 23's
+  parser refuses it, "floating point constant invalid for type", and a finite double no float holds as well), and
+  `float +nan(0x400000)`, a payload of 23 bits, which the direct road refused already and fp-lit handed to `__builtin_nanf`.
+  LLVM 23's parser takes that one and cuts the payload to the float's 22 bits (llvm-dis prints `+qnan`; `+snan(0x0)` becomes
+  `+snan(0x200000)`), a cut neither road follows: refused, named. `llvm-fp-float-hex.ll` and `llvm-fp-float-spell.ll`, each
+  required refused by both (the composed one by arbace.llvm.run's lower-list).
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.

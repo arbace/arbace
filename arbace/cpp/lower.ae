@@ -375,8 +375,13 @@
                        ;; LLVM 23's NaN with a payload, `+nan(0x1)` (the payload less the quiet bit; rust-front's codegen
                        ;; writes it, fp-form): the builtin with the payload's text, as the hex spelling's below (K2's G4; ci's
                        ;; __builtin_nan drops the payload today, a NaN all the same)
+                       ;; A payload wider than the type's fraction less the quiet bit, or a signaling one of 0, is refused by name
+                       ;; (as LLVM's parser and the direct road's fp-bits do), never handed to the builtin to cut (ad027's note 2)
                        (and (re-matches #"s?nan\(0x[0-9A-Fa-f]+\)" k) (#{"float" "double"} tn))
-                       (let [[_ s p] (re-matches #"(s?)nan\((0x[0-9A-Fa-f]+)\)" k)]
+                       (let [[_ s p] (re-matches #"(s?)nan\((0x[0-9A-Fa-f]+)\)" k)
+                             pl (BigInteger. ^String (subs p 2) 16)]
+                         (when (or (> (.bitLength pl) (if (= tn "float") 22 51)) (and (= s "s") (zero? (.signum pl))))
+                           (refuse :float-format "the NaN " text " (a payload a " tn " cannot hold)"))
                          (list (symbol (str "__builtin_nan" s sfx)) p))
                        :else (refuse :float-format "the NaN " text))]
         (if neg (list '- body) body))
@@ -401,6 +406,13 @@
             ad (Math/abs d)
             ct ({"float" 'float "double" 'double "x86_fp80" 'long-double} tn)
             _ (when-not ct (refuse :float-type "the type " tn))
+            ;; a float's constant is a double a float holds exactly (LLVM's parser refuses another): a NaN's low 29 bits 0, any
+            ;; other value the same after a float; refused by name, never cut to the float (ad027's note 2)
+            _ (when (and (= ct 'float)
+                         (if (Double/isNaN d)
+                           (not (zero? (bit-and (Double/doubleToRawLongBits d) 0x1fffffff)))
+                           (not= d (double (.floatValue (Double/valueOf d))))))
+                (refuse :float-format "the float constant " text " (a double a float cannot hold)"))
             body (cond
                    ;; a NaN by its payload (a constant expression, also in static initializers); a float's by its own builtin,
                    ;; its payload the float's (llvm-direct-cures-1223: a double's converted to float had quieted a signaling one)
