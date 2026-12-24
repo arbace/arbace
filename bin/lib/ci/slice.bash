@@ -1,6 +1,7 @@
 # ci_slice K/N LIST OUT: OUT, the programs of LIST a run of slice K/N takes (the essential gate's :spread, bin/lib/slice.bash): every
 # program that is not ci-run's, ci-run's of the slice, and the :run controls' subjects and references (test/c/controls.edn), so that
 # each slice judges every control. Sourced by bin/lib/ci/check and check-aot, after $root is set. The slice is printed.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
 . "$root/bin/lib/slice.bash" || return 1
 ci_slice() {
   local t=$3.t
