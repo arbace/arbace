@@ -21,11 +21,11 @@ ok() { n=$((n + 1)); echo "ok   $*"; }
 no() { n=$((n + 1)); bad=$((bad + 1)); echo "FAIL $*"; }
 
 # 1: traced, the child is "not run"
-strace -f -qq -o "$t/tr1" -e trace=none "$child" > "$t/out1" 2>&1; st=$?
+strace -f -qq --seccomp-bpf -o "$t/tr1" -e trace=none "$child" > "$t/out1" 2>&1; st=$?
 if [ $st = 77 ]; then ok "traced: status 77, not run"; else no "traced: status $st (want 77): $(tail -2 "$t/out1")"; fi
 
 # 2: untraced (assumed, under the trace that reads it): the files it opens for reading
-AUDITED_TEST_ASSUME_UNTRACED=1 strace -f -qq -y -s 4096 -o "$t/tr2" -e trace=openat,open "$child" > "$t/out2" 2>&1
+AUDITED_TEST_ASSUME_UNTRACED=1 strace -f -qq -y -s 4096 --seccomp-bpf -o "$t/tr2" -e trace=openat,open "$child" > "$t/out2" 2>&1
 [ -s "$t/tr2" ] || no "the trace is empty"
 grep -v ' = -1 ' "$t/tr2" | grep -E 'open(at)?\(' | grep -E ', O_RDONLY' | sed -n 's/^[^"]*"\([^"]*\)".*/\1/p' \
   | awk -v r="$root" '{ print (substr($0, 1, 1) == "/" ? $0 : r "/" $0) }' | sort -u > "$t/opened"
