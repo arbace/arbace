@@ -22,7 +22,7 @@
 set -uo pipefail
 # the controls' mutant is set only by the control loop below, for its own runs (820's review, L2): an exported one never reaches
 # the corpus's emission or the fixtures'
-unset DIRECT_EH_MUTANT DIRECT_BAR_KNOWN
+unset DIRECT_EH_MUTANT DIRECT_BAR_KNOWN DIRECT_BAR_WHOLE
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
@@ -49,7 +49,9 @@ else cat "$lw/mods/modules.tsv"; fi > "$lw/modules.tsv"
 # a named run fails each module it did not judge, by its name (judges-named-1223, bin/lib/core/named.bash)
 [ -z "$only" ] || named_unjudged "core.kernel llvm-direct" "$only" <(cut -f1 "$lw/modules.tsv") || exit 1
 t0=$(date +%s)
-(cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$lw" "$lw/modules.tsv" "$th") || rc=1
+# a whole run (no --only) holds the bar's list's rows of its corpora whole: one it did not reach is stale (bar-verdicts)
+whole=; [ -n "$only" ] || whole=$(sed 's/\([^,]*\)/\1./g' <<< "$corpora")
+(cd "$root" && DIRECT_BAR_WHOLE=$whole arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$lw" "$lw/modules.tsv" "$th") || rc=1
 t1=$(date +%s)
 
 # llvm_run1 ID BUDGET EXE MODE... : bin/core-kernel's run of one program as bin/llvmi's run1 does it (LLVM_FILE the program,
@@ -152,7 +154,7 @@ fx867="$fx867 llvm-setjmp-via"
 # emitted and run on ci and the evaluator
 fx867="$fx867 llvm-dl-index64"
 for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867 $fxend llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-fp128-const; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
-(cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
+(cd "$root" && DIRECT_BAR_WHOLE=llvm- arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
 fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output and error output each judged
   local f=$1 side=$2 st key rec; shift 2
   local o=$fx/$f.$side want=$fx/$f.want
@@ -240,24 +242,48 @@ for m in no-flag-test:llvm-eh-catch,llvm-eh-nested drop-cleanup:llvm-eh-cleanup,
     done
   done
 done
-# the bar's verdict (judges-named-3-1223): a module whose bar is not byte for byte fails the verb unless
-# test/core/kernel/llvm-direct-bar.tsv records it with its count (DIRECT_BAR_KNOWN names another file, these controls' own), and a
-# recorded module now byte for byte fails it too, its row stale. Three controls on llvm-wide.ll: the bar-weak mutant (the direct
-# fragment's first function's :weak inverted for the bar alone) unrecorded must fail the verb, BAR by name; the same recorded with its
-# count must pass, BAR (known); no mutant with a row recorded must fail, STALE BAR
-bx=$lw/bar-controls; mkdir -p "$bx"; printf 'llvm-wide\t%s\n' "$root/test/core/kernel/llvm-wide.ll" > "$bx/list.tsv"
-printf '# the control'"'"'s\nllvm-wide\t1\tthe control\n' > "$bx/known.tsv"; : > "$bx/none.tsv"
-bar_control() { # NAME WANT(fail|pass) WORDS MUTANT KNOWN
-  local d=$bx/$1 st; mkdir -p "$d"
-  (cd "$root" && DIRECT_EH_MUTANT=$4 DIRECT_BAR_KNOWN=$5 arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$d" "$bx/list.tsv" 1) > "$d/direct.log" 2>&1; st=$?
-  if [ "$(awk -F'\t' '$1 == "llvm-wide" { print $2 }' "$d/direct.tsv" 2>/dev/null)" != pass ]; then echo "   FAIL the bar's control $1: llvm-wide.ll not emitted ($(grep -v warning "$d/direct.log" | tail -1))"; rc=1
-  elif ! grep -q "^   $3" "$d/direct.log"; then echo "   FAIL the bar's control $1: no line \"$3\" ($(grep -v warning "$d/direct.log" | grep '^   ' | head -1))"; rc=1
-  elif [ "$2" = fail ] && [ $st = 0 ]; then echo "   FAIL the bar's control $1: the verb passed ($(grep "^   $3" "$d/direct.log" | head -1 | cut -c1-120))"; rc=1
-  elif [ "$2" = pass ] && [ $st != 0 ]; then echo "   FAIL the bar's control $1: the verb failed, status $st"; rc=1
-  else echo "   ok   the bar's control $1: $([ "$2" = fail ] && echo "the verb fails" || echo "the verb passes") ($(grep "^   $3" "$d/direct.log" | head -1 | cut -c4-120))"; fi
+# the bar's verdict (judges-named-3-1223, arbace.kernel.llvm.emit's bar-verdicts, built as recommended, not ruled by the user): a
+# mismatch fails the verb unless test/core/kernel/llvm-direct-bar.tsv records it with its count and its first problem's class, a
+# module refused on the composed path unless it is recorded refused with its class, a recorded module with neither now is stale,
+# and so is a recorded module of a corpus run whole that the run did not reach (DIRECT_BAR_WHOLE); the list is checked before any
+# emission. The controls, on llvm-wide.ll (DIRECT_BAR_KNOWN each one's own list; bar-weak inverts the direct fragment's first
+# function's :weak for the bar alone, bar-weak-2 its first two) and on llvm-composed-link.ll (its composed link refused by design)
+bx=$lw/bar-controls; mkdir -p "$bx"
+wide=$root/test/core/kernel/llvm-wide.ll clink=$root/test/core/kernel/llvm-composed-link.ll
+bar_control() { # NAME WANT(fail|pass|refuse) WORDS MUTANT KNOWN-ROWS LIST-ROWS [WHOLE]: KNOWN-ROWS and LIST-ROWS printf's text
+  local d=$bx/$1 st; rm -rf "$d"; mkdir -p "$d"
+  printf "$5" > "$d/known.tsv"; printf "$6" > "$d/list.tsv"
+  (cd "$root" && DIRECT_EH_MUTANT=$4 DIRECT_BAR_KNOWN=$d/known.tsv DIRECT_BAR_WHOLE=${7:-} arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$d" "$d/list.tsv" 1) > "$d/direct.log" 2>&1; st=$?
+  if [ "$2" = refuse ]; then
+    if [ $st != 0 ] && [ ! -f "$d/direct.tsv" ] && grep -qF "$3" "$d/direct.log"; then echo "   ok   the bar's control $1: refused before the emission ($(grep -F "$3" "$d/direct.log" | head -1 | sed 's|.*/||' | cut -c1-120))"
+    else echo "   FAIL the bar's control $1: not refused before the emission (status $st$( [ -f "$d/direct.tsv" ] && echo ", direct.tsv written"))"; rc=1; fi
+    return
+  fi
+  if [ "$(awk -F'\t' '$2 != "pass"' "$d/direct.tsv" 2>/dev/null | wc -l)" != 0 ] || [ ! -s "$d/direct.tsv" ]; then echo "   FAIL the bar's control $1: a module not emitted ($(grep -v warning "$d/direct.log" | tail -1 | cut -c1-120))"; rc=1
+  elif ! grep -qF "$3" "$d/direct.log"; then echo "   FAIL the bar's control $1: no line \"$3\" ($(grep -v warning "$d/direct.log" | grep '^   ' | head -1 | cut -c1-120))"; rc=1
+  elif [ "$2" = fail ] && [ $st = 0 ]; then echo "   FAIL the bar's control $1: the verb passed ($(grep -F "$3" "$d/direct.log" | head -1 | cut -c1-120))"; rc=1
+  elif [ "$2" = pass ] && [ $st != 0 ]; then echo "   FAIL the bar's control $1: the verb failed, status $st ($(grep '^   [A-Z]' "$d/direct.log" | head -1 | cut -c1-120))"; rc=1
+  else echo "   ok   the bar's control $1: $([ "$2" = fail ] && echo "the verb fails" || echo "the verb passes") ($(grep -F "$3" "$d/direct.log" | head -1 | cut -c4-130))"; fi
 }
-bar_control unrecorded fail "BAR llvm-wide: " bar-weak "$bx/none.tsv"
-bar_control recorded pass "BAR (known, llvm-direct-bar.tsv) llvm-wide: 1: " bar-weak "$bx/known.tsv"
-bar_control stale fail "STALE BAR llvm-wide: " "" "$bx/known.tsv"
+W="llvm-wide\t$wide\n" SUM='function "sum"'
+bar_control unrecorded fail "BAR llvm-wide: 1: " bar-weak "" "$W"
+bar_control recorded pass "BAR (known, llvm-direct-bar.tsv) llvm-wide: 1: " bar-weak "llvm-wide\t1\t$SUM\n" "$W"
+bar_control recorded-more fail "BAR llvm-wide: 1 (recorded 2): " bar-weak "llvm-wide\t2\t$SUM\n" "$W"
+bar_control recorded-fewer fail "BAR llvm-wide: 2 (recorded 1): " bar-weak-2 "llvm-wide\t1\t$SUM\n" "$W"
+bar_control another-class fail "(recorded class" bar-weak 'llvm-wide\t1\tobject "x"\n' "$W"
+bar_control stale fail "STALE BAR llvm-wide: no mismatch now" "" "llvm-wide\t1\t$SUM\n" "$W"
+bar_control stale-refused fail "STALE REFUSED llvm-wide: the composed path takes it now" "" "llvm-wide\trefused\tthe composed path: lower\n" "$W"
+bar_control whole-unreached fail "STALE BAR c-O0.missing: no module of this whole run" "" "c-O0.missing\t1\t$SUM\n" "c-O0.wide\t$wide\n" "c-O0."
+bar_control only-unreached pass "core.kernel llvm-direct: 1 modules" "" "c-O0.missing\t1\t$SUM\n" "c-O0.wide\t$wide\n"
+bar_control no-count refuse "known.tsv:1: N \"\" is neither a count nor refused" "" "llvm-wide\t\t$SUM\n" "$W"
+bar_control trailing-space refuse "known.tsv:1: a field with spaces at its ends" "" "llvm-wide\t1 \t$SUM\n" "$W"
+bar_control duplicate refuse "known.tsv:2: a second row of llvm-wide" "" "llvm-wide\t1\t$SUM\nllvm-wide\t2\t$SUM\n" "$W"
+if [ -f "$clink" ]; then
+  C="llvm-composed-link\t$clink\n" CL="the composed path's link: builtin"
+  bar_control refused-unrecorded fail "REFUSED llvm-composed-link: no bar compared there" "" "" "$C"
+  bar_control refused-recorded pass "REFUSED (known, llvm-direct-bar.tsv) llvm-composed-link: " "" "llvm-composed-link\trefused\t$CL\n" "$C"
+  bar_control refused-another-class fail "(recorded class \"the composed path: lower\")" "" "llvm-composed-link\trefused\tthe composed path: lower\n" "$C"
+  bar_control refused-beside-a-mismatch fail "BAR llvm-wide: 1: " bar-weak "llvm-composed-link\trefused\t$CL\n" "$C$W"
+else echo "   (the bar's refusal controls: no llvm-composed-link.ll in this tree)"; fi
 echo "core.kernel llvm-direct: emission and the composed path $((t1 - t0)) s, the runs and the fixtures $(( $(date +%s) - t1 )) s"
 exit $rc

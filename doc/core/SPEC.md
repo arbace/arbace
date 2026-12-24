@@ -1705,6 +1705,18 @@ The bar (Q6):
 A construct the emitter does not take refuses the module with a class (`:direct/CLASS`), counted; the module stays on the
 composed path.
 
+The bar's verdict (judges-named-3-1223, built as recommended, not ruled by the user; main may object): until then a module whose
+bar was not byte for byte printed `BAR ID` and the verb passed. Now (`arbace.kernel.llvm.emit`'s `bar-list` and `bar-verdicts`)
+a mismatch fails the verb unless `test/core/kernel/llvm-direct-bar.tsv` records the module with its count and its first problem's
+class (`BAR ID: N (recorded M): ...`, `(recorded class ...)` when not); a refusal on the composed path (its lowering, its C or its
+link: no bar compared there) is no mismatch, a class of its own, and fails unless recorded refused with its class (`REFUSED ID`),
+so that a module whose bar was compared before cannot leave it unseen; a recorded module with neither now is `STALE`, and so is a
+recorded module of a corpus a run takes whole that the run did not reach (`DIRECT_BAR_WHOLE`: llvm-direct's corpora when run
+without `--only`, its fixtures always); the list is read and checked before any emission (a row with no count or class, a field
+with spaces at its ends, a second row of one module and kind: refused by its line). bin/lib/core/llvm-direct's controls hold each
+rule (the mutants `bar-weak` and `bar-weak-2` invert the direct fragment's first function's, or first two functions', `:weak` for
+the bar alone).
+
 ### 13.7 The questions for the user (ruled as recommended, (a) each: the user, 2026-12-16)
 
 - **CR5-Q1. The target dialect.** (a) the flat dialect (the plan's row: LLVM's instructions are its machine; the composed

@@ -2401,8 +2401,10 @@
         [bp] (cond (nil? cf) [[(str "the composed path: " (or (:message lc) (:message tu)))]]
                    ;; the bar's control (judges-named-3-1223, DIRECT_EH_MUTANT=bar-weak): the direct fragment's first function's
                    ;; :weak inverted for the bar alone, which must then fail the verb unless llvm-direct-bar.tsv records it
-                   back (bar (if (= (:mutant ctx) :bar-weak)
-                               (update back :fcands (fn [cs] (vec (map-indexed (fn [i c] (if (zero? i) (update c :weak not) c)) cs))))
+                   back (bar (case (:mutant ctx)
+                               ;; (bar-weak-2: the first two, for a count above the one recorded)
+                               (:bar-weak :bar-weak-2)
+                               (update back :fcands (fn [cs] (vec (map-indexed (fn [i c] (if (< i (if (= (:mutant ctx) :bar-weak-2) 2 1)) (update c :weak not) c)) cs))))
                                back)
                              cf layer-keys)
                    :else [nil])
@@ -2537,15 +2539,71 @@
                 (.write w (str prog "\t" m "\t" (second (nth forms i)) "\t" (tsv-esc o) "\t" (- (System/currentTimeMillis) t1) "\n")))))))
       (.flush w))))
 
-(defn bar-known
-  "test/core/kernel/llvm-direct-bar.tsv's rows (judges-named-3-1223): ID TAB N TAB WHY, the modules whose bar is known not byte
-  for byte, each with its problems' count; # comments (DIRECT_BAR_KNOWN names another file: the controls'). A map ID -> N."
+(declare bar-list-file)
+
+(defn bar-list
+  "test/core/kernel/llvm-direct-bar.tsv (judges-named-3-1223; DIRECT_BAR_KNOWN names another file: the controls'), read and checked
+  before any emission: a row ID TAB N TAB CLASS [TAB NOTE] records a module whose bar is known not byte for byte (N its problems
+  but the composed path's refusals, CLASS the first one's leading text), a row ID TAB refused TAB CLASS [TAB NOTE] one refused on
+  the composed path (CLASS its refusal's leading text); # comments. A map [ID :bar] -> {:n :class}, [ID :refused] -> {:class}; a
+  malformed row (no N, N not a number as written, a field with spaces at its ends, no CLASS) or a duplicate throws by its line."
   [^String root]
-  (let [f (if-let [k (not-empty (System/getenv "DIRECT_BAR_KNOWN"))] (java.io.File. ^String k) (java.io.File. root "test/core/kernel/llvm-direct-bar.tsv"))]
+  (bar-list-file (or (not-empty (System/getenv "DIRECT_BAR_KNOWN")) (str root "/test/core/kernel/llvm-direct-bar.tsv"))))
+
+(defn bar-list-file
+  "bar-list's reading of file nm."
+  [^String nm]
+  (let [f (java.io.File. nm)
+        bad (fn [i why] (throw (ex-info (str nm ":" (inc i) ": " why) {})))]
     (if-not (.isFile f) {}
-      (into {} (for [l (str/split-lines (slurp f)) :when (and (not (str/blank? l)) (not (str/starts-with? l "#")))
-                     :let [[id n] (str/split l #"\t")]]
-                 [id (Long/parseLong n)])))))
+      (reduce (fn [m [i ^String l]]
+                (if (or (str/blank? l) (str/starts-with? l "#")) m
+                  (let [[id n cl] (str/split l #"\t" -1)
+                        k [id (if (= n "refused") :refused :bar)]]
+                    (cond (or (nil? cl) (str/blank? cl)) (bad i "no CLASS (ID TAB N TAB CLASS, or ID TAB refused TAB CLASS)")
+                          (some #(not= % (str/trim %)) [id n cl]) (bad i "a field with spaces at its ends")
+                          (str/blank? id) (bad i "no ID")
+                          (not (or (= n "refused") (re-matches #"[1-9][0-9]*" n))) (bad i (str "N " (pr-str n) " is neither a count nor refused"))
+                          (contains? m k) (bad i (str "a second row of " id (when (= :refused (second k)) " refused")))
+                          :else (assoc m k (cond-> {:class cl :line (inc i)} (not= n "refused") (assoc :n (Long/parseLong n))))))))
+              {} (map-indexed vector (str/split-lines (slurp f)))))))
+
+(defn composed-refusal?
+  "Whether a bar's problem p is the composed path's refusal (its lowering, its C, its link: the composed path's own), no
+  mismatch: the bar was not compared there (llvm-direct-cures' composed link, judges-named-3-1223's A1-5)."
+  [^String p]
+  (or (str/starts-with? p "the composed path: ") (str/starts-with? p "the composed path's link: ")))
+
+(defn bar-verdicts
+  "Each module's bar held to the list known (bar-list): [LINE BAD?] a line. A mismatch (its problems but the composed path's
+  refusals) passes when recorded with its count and its first problem's class; a refusal on the composed path when recorded
+  refused with its class; a recorded module of the run with no such problem is stale. whole, the corpora this run takes whole
+  (ID prefixes as written, c-O0. or llvm-, DIRECT_BAR_WHOLE, comma-separated): a recorded module of theirs the run did not reach
+  is stale too; a run of a list (--only) sets none."
+  [known rows whole]
+  (let [ran (set (map first rows))]
+    (concat
+     (for [[id _ _ bp] rows
+           :let [mis (remove composed-refusal? bp) refs (filter composed-refusal? bp)
+                 kb (get known [id :bar]) kr (get known [id :refused])]
+           v [(cond (seq mis)
+                    (let [ok (and kb (= (:n kb) (count mis)) (str/starts-with? (first mis) (:class kb)))]
+                      [(str "   BAR " (when ok "(known, llvm-direct-bar.tsv) ") id ": " (count mis)
+                            (when (and kb (not= (:n kb) (count mis))) (str " (recorded " (:n kb) ")")) ": " (first mis)
+                            (when (and kb (not (str/starts-with? (first mis) (:class kb)))) (str " (recorded class " (pr-str (:class kb)) ")")))
+                       (not ok)])
+                    kb [(str "   STALE BAR " id ": " (if (nil? bp) "no bar compared" "no mismatch now") ": llvm-direct-bar.tsv's row " (:line kb) " to remove") true])
+              (cond (seq refs)
+                    (let [ok (and kr (str/starts-with? (first refs) (:class kr)))]
+                      [(str "   REFUSED " (when ok "(known, llvm-direct-bar.tsv) ") id ": no bar compared there, " (first refs)
+                            (cond (nil? kr) " (not recorded: its bar was compared before)" (not ok) (str " (recorded class " (pr-str (:class kr)) ")")))
+                       (not ok)])
+                    kr [(str "   STALE REFUSED " id ": " (if (nil? bp) "no bar compared" "the composed path takes it now") ": llvm-direct-bar.tsv's row " (:line kr) " to remove") true])]
+           :when v]
+       v)
+     (for [[[id kind] r] (sort-by (comp :line val) known)
+           :when (and (not (ran id)) (some #(str/starts-with? id %) whole))]
+       [(str "   STALE " (if (= kind :bar) "BAR " "REFUSED ") id ": no module of this whole run: llvm-direct-bar.tsv's row " (:line r) " to remove") true]))))
 
 (defn -main [& args]
   (case (first args)
@@ -2553,35 +2611,39 @@
     ;; lowered runtime)
     "direct" (let [[_ root work list threads rtlib] args
                    lines (vec (remove str/blank? (str/split-lines (slurp list))))
+                   ;; the bar's list, read and checked before the emission (A1-3)
+                   known (try (bar-list root)
+                              (catch arbace.lang.ExceptionInfo e
+                                (println (str "core.kernel llvm-direct: FAIL the bar's list: " (.getMessage e) " (nothing emitted)"))
+                                (System/exit 2)))
+                   whole (remove str/blank? (str/split (or (System/getenv "DIRECT_BAR_WHOLE") "") #","))
                    t0 (System/currentTimeMillis)
                    rows (direct root work lines (Long/parseLong threads) (not-empty rtlib))
-                   bar-known (bar-known root)
-                   bar-bad (filter (fn [[id _ _ bp]] (or (and (seq bp) (not= (count bp) (get bar-known id)))
-                                                         (and (contains? bar-known id) (empty? bp))))
-                                   rows)]
+                   verdicts (bar-verdicts known rows whole)]
                (spit (str work "/direct.tsv")
-                     (apply str (for [[id v why bp n ms] rows]
+                     (apply str (for [[id v why bp n ms] rows
+                                      :let [mis (remove composed-refusal? bp) refs (filter composed-refusal? bp)]]
                                   (str id "\t" (name v) "\t" (tsv-esc why) "\t"
-                                       (cond (nil? bp) "" (empty? bp) "ok" :else (tsv-esc (str (count bp) ": " (str/join " | " bp))))
+                                       (cond (nil? bp) "" (empty? bp) "ok"
+                                             :else (tsv-esc (str/join " | " (concat (when (seq mis) [(str (count mis) ": " (str/join " | " mis))])
+                                                                                    (when (seq refs) [(str "no bar compared, refused on the composed path: " (str/join " | " refs))])))))
                                        "\t" n "\t" ms "\n"))))
                (doseq [[id v why] rows :when (#{:fail :throw :heavy :unit} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
-               ;; the bar (judges-named-3-1223): a module whose bar is not byte for byte fails the verb unless
-               ;; test/core/kernel/llvm-direct-bar.tsv records it (ID, its problems' count, the first's class), the same count; a
-               ;; recorded module of this run now byte for byte or emitted no more is named, its row to remove, and fails too
-               (doseq [[id v _ bp] rows :when (seq bp)]
-                 (println (str "   BAR " (if (= (count bp) (get bar-known id)) "(known, llvm-direct-bar.tsv) " "") id ": " (count bp) ": " (first bp))))
-               (doseq [[id _ _ bp] rows :when (and (contains? bar-known id) (empty? bp))]
-                 (println (str "   STALE BAR " id ": " (if (nil? bp) "no bar compared" "its bar byte for byte") ": llvm-direct-bar.tsv's row to remove")))
+               ;; the bar (judges-named-3-1223): a mismatch fails the verb unless test/core/kernel/llvm-direct-bar.tsv records it, a
+               ;; refusal on the composed path unless it is recorded refused, a recorded module with neither now is stale (bar-verdicts)
+               (doseq [[l _] verdicts] (println l))
                (println (str "core.kernel llvm-direct: " (count rows) " modules, "
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
-                             "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, " (count (filter #(seq (nth % 3)) rows)) " not; "
+                             "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, "
+                             (count (filter #(seq (remove composed-refusal? (nth % 3))) rows)) " not, "
+                             (count (filter #(some composed-refusal? (nth % 3)) rows)) " refused on the composed path; "
                              (reduce + 0 (map #(nth % 4) rows)) " operations; " (quot (- (System/currentTimeMillis) t0) 1000) " s"))
                ;; link-unresolved.edn's stale rows (833's review, L1): named, and failing the verb (837's review, L2)
                (doseq [[id nm] (sort (:stale (meta rows)))]
                  (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: link-unresolved.edn's row to remove")))
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
-               (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows))) (seq bar-bad)) 1 0)))
+               (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows))) (some second verdicts)) 1 0)))
     ;; census LIST OUT (llvm-direct-real-1223, §59): LIST's modules emitted whole and function by function, OUT a line each
     "census" (let [[_ list out] args] (census list out) (System/exit 0))
     (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB] | census LIST OUT") (System/exit 2))))
