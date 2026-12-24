@@ -3734,13 +3734,16 @@ bit for bit. What stays apart:
   a return address: ci keeps none. A level above 0 is refused by name.
 - `__builtin_object_size` and `__builtin_dynamic_object_size` of an object's address (`&x`, `&x.m`, `&a[2]`, an array that decays) are folded
   as gcc folds an ADDR_EXPR at -O0. Types 0 and 2 give the bytes to the end of the declared object, types 1 and 3 the bytes to the end of
-  the closest subobject. A pointer's object stays unknown.
+  the closest subobject. An object whose flexible array member its initializer gives bytes counts them (a file-scope object of another unit,
+  or a static local, stays unknown). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
+  string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). A pointer's
+  object stays unknown: ci follows -O0, where gcc -O2 may know it.
 - The checker refuses, in gcc's words, a mode on a pointer (other than its own), on a function or on an array; an asm operand's or goto
   label's name used twice; an input's matching constraint that is not an output's; an array in a block whose size is a comma's (no
   constant expression: a VLA, so an extern one has linkage); and aligned on a parameter.
 - The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c (each checking itself), ci-refused/words.c, and
   c.judge-test's words-link-run and words-refused-run. Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `mode`,
-  `retaddr`, `objsize`, `linksyms`, `linkid`, `refusals`).
+  `retaddr`, `objsize`, `osflex`, `osrow`, `linksyms`, `linkid`, `refusals`).
 
 ## 15. Coverage
 

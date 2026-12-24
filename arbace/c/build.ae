@@ -3479,41 +3479,96 @@
      :ord (list 'wcmp "eq" w n n)
      :big (list 'or (list 'wcmp "ge" w n lo) (list 'wcmp "le" w n (list 'wneg w lo)))}))
 
-(declare ident-entry int-value)
+(declare ident-entry int-value file-objects flex-extra tentative-or-def? os-pointer)
+
+(defn- os-flex?
+  "Whether type t ends in a flexible array member (its last member's, a union's any)."
+  [t]
+  (let [t (under t)]
+    (case (:k t)
+      :array (nil? (:n t))
+      (:struct :union) (let [ms (.get ^HashMap (:rec t) :members)]
+                         (boolean (some #(os-flex? (:t %)) (if (= :union (:k t)) ms (take-last 1 ms)))))
+      false)))
+
+(defn- os-object
+  "c-words-1224: the bytes of the declared object e (nil when unknown): its type's, and for one whose type ends in a flexible array
+  member the bytes its definition's initializer adds (GNU's; the unit's own definition, adfca's s6: `g = {1, ..., \"flex\"}`), unknown
+  when the unit does not define it; an automatic one's or a parameter's its type's. CI_WORDS_MUTANT=osflex: its type's always."
+  [e]
+  (let [t (:t e)]
+    (when-let [n (try (long (size-of t)) (catch Exception _ nil))]
+      (if (or (not (os-flex? t)) (= "osflex" (System/getenv "CI_WORDS_MUTANT")))
+        n
+        (if-not (:file-scope e)
+          (when-not (:static (:m e)) n) ; an automatic object's or a parameter's bytes are its type's; a static local's unknown
+          (when-let [[f] (first (filter (fn [[f e2]] (and (= (:name e2) (:name e)) (tentative-or-def? f e2))) (file-objects (:forms *u*))))]
+            (+ n (long (if (> (count f) 2) (flex-extra t (nth f 2)) 0)))))))))
 
 (defn- os-place
-  "c-words-1224: [WHOLE SUB] the bytes from the lvalue f's address to the end of its declared object and of its closest subobject
-  (gcc -O0's addr_object_size of an ADDR_EXPR, tree-object-size.cc: a declared object, a member of one, an element of one at a
-  constant index); nil for any other (a pointer's object, an unknown size)."
+  "c-words-1224: the bytes from the lvalue f's address to the end of its declared object and of its closest subobject, gcc -O0's
+  addr_object_size of an ADDR_EXPR (tree-object-size.cc): {:w BYTES :s BYTES :param BOOL}, :s nil when the closest subobject's end is
+  unknown; nil for any place but a declared object, a member of one (its own bytes; a flexible array member's the rest of the object)
+  and an element of an array at a constant index (the closest subobject the array the element is of: `&m[1][2]` of `int m[3][4]`
+  the row's, adfca's s6). A parameter's object (:param) is known only as a minimum (gcc's types 2 and 3). A negative index is 0.
+  CI_WORDS_MUTANT=osrow: an element's closest subobject the array's own one's."
   [f]
   (let [r (when (or (seq? f) (symbol? f)) (ex-res f))]
     (cond
+      (string? f) (let [n (inc (count (.getBytes ^String f "UTF-8")))] {:w n :s n})
       (ident-entry f) (let [e (ident-entry f)]
                         (when (= :obj (:kind e))
-                          (when-let [n (try (long (size-of (:t e))) (catch Exception _ nil))] [n n])))
+                          (when-let [n (os-object e)]
+                            {:w n :s n :param (boolean (when *f* (some #(= (:id %) (:id e)) (vals (:param-names @*f*)))))})))
       (and (seq? f) (symbol? (first f)) (str/starts-with? (name (first f)) ".-") (:member r))
-      (when-let [[w] (os-place (second f))]
-        (let [{:keys [off t]} (:member r)]
-          (when-let [n (try (long (size-of t)) (catch Exception _ nil))] [(- (long w) (long off)) n])))
+      (when-let [{:keys [w] :as p} (os-place (second f))]
+        (let [{:keys [off t]} (:member r) rest (- (long w) (long off))
+              n (if (os-flex? t) rest (try (long (size-of t)) (catch Exception _ nil)))]
+          (when n (assoc p :w rest :s n))))
       (and (seq? f) (= 'aget (first f)) (= 3 (count f)))
-      (let [[_ a i] f ta (unq (:t (ex-res a))) k (int-value i)]
+      (let [[_ a i] f k (int-value i)
+            ta (if (string? a) {:k :array :of {:k :char} :n (inc (count (.getBytes ^String a "UTF-8")))} (unq (:t (ex-res a))))]
         (when (and (= :array (:k ta)) k)
-          (when-let [[w s] (os-place a)]
-            (let [es (long (size-of (:of ta)))] [(- (long w) (* es (long k))) (- (long s) (* es (long k)))]))))
+          (when-let [{:keys [w s] :as p} (os-place a)]
+            (if (neg? (long k))
+              (assoc p :w 0 :s 0)
+              (let [es (long (size-of (:of ta))) d (* es (long k))
+                    own (if (and (:n ta) (not= "osrow" (System/getenv "CI_WORDS_MUTANT"))) (long (size-of ta)) s)]
+                (assoc p :w (- (long w) d) :s (when own (- (long own) d))))))))
+      (and (seq? f) (symbol? (first f)) (= "deref" (name (first f))) (= 2 (count f)))
+      (os-pointer (second f))
+      :else nil)))
+
+(defn- os-pointer
+  "c-words-1224: os-place's answer for the pointer value a, when gcc -O0 knows its object: the address of a place os-place knows
+  (`&x.m`, `&a[2]`, `&*p`), an array that decays, a string literal (its bytes), a pointer conversion of one, and one of these plus or
+  minus a constant (its closest subobject then unknown: gcc's `loc + 3` is 13 -1 13 0)."
+  [a]
+  (let [arr? (fn [x] (= :array (:k (unq (:t (ex-res x))))))]
+    (cond
+      (string? a) (let [n (inc (count (.getBytes ^String a "UTF-8")))] {:w n :s n})
+      (and (seq? a) (= 'addr (first a)) (= 2 (count a))) (os-place (second a))
+      (and (seq? a) (= 'conv (first a)) (= 3 (count a)) (= :ptr (:k (unq (:t (ex-res a)))))) (os-pointer (nth a 2))
+      (and (seq? a) (#{'+ '-} (first a)) (= 3 (count a)) (int-value (nth a 2))
+           (#{:ptr :array} (:k (unq (:t (ex-res (second a)))))))
+      (let [x (second a) tx (unq (:t (ex-res x)))
+            es (long (max 1 (long (try (size-of (:of tx (:to tx))) (catch Exception _ 1)))))
+            d (* es (long (int-value (nth a 2)))) d (if (= '- (first a)) (- d) d)]
+        (when-let [p (os-pointer x)]
+          (if (neg? d) (assoc p :w 0 :s nil) (assoc p :w (- (long (:w p)) d) :s nil))))
+      (and (or (seq? a) (symbol? a)) (arr? a)) (os-place a)
       :else nil)))
 
 (defn- object-size
-  "c-words-1224: gcc -O0's __builtin_object_size (and __builtin_dynamic_object_size) of argument a with type ty, when a is the address
-  of a place os-place knows (`&x.m`, `&a[2]`, an array that decays: an ADDR_EXPR, which gcc folds at -O0): its remaining bytes, of the whole object for
-  types 0 and 2, of the closest subobject for 1 and 3 (0 past the end); nil else (the unknown: -1 or 0). CI_WORDS_MUTANT=objsize: nil."
+  "c-words-1224: gcc -O0's __builtin_object_size (and __builtin_dynamic_object_size) of argument a with type ty, when os-pointer knows
+  a's object: its remaining bytes, of the whole object for types 0 and 2, of the closest subobject for 1 and 3 (0 past the end); nil
+  else (the unknown: -1 for types 0 and 1, 0 for 2 and 3). A parameter's object only for types 2 and 3. CI_WORDS_MUTANT=objsize: nil."
   [a ty]
   (when-not (= "objsize" (System/getenv "CI_WORDS_MUTANT"))
-    (let [arr? (fn [x] (= :array (:k (unq (:t (ex-res x))))))
-          p (cond (and (seq? a) (= 'addr (first a)) (= 2 (count a))) (os-place (second a))
-                  (and (or (seq? a) (symbol? a)) (arr? a)) (os-place a)
-                  :else nil)]
-      (when (and p (#{0 1 2 3} ty))
-        (max 0 (long (if (#{0 2} ty) (first p) (second p))))))))
+    (when-let [{:keys [w s param]} (when (#{0 1 2 3} ty) (os-pointer a))]
+      (let [v (if (#{0 2} ty) w s)]
+        (when (and v (not (and param (#{0 1} ty))))
+          (max 0 (long v)))))))
 
 (defn- builtin-call
   "A call of a builtin by name, or nil when it is an ordinary call."
