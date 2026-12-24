@@ -3201,3 +3201,63 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **arm64's wrong-word control** of va_start's area is pinned at the offset the renewed units have (32, before 16); the control itself is unchanged. amd64's heads are opcodes and none is va_start's; only an amd64 run proves it.
 - **CR12-P52's alias:** the link resolves native-entry's alias since c-static-order-1223, so its row and its control could no longer differ. That row expects the function's own name now; the alias's trace and its control stand on a fixture written by hand (native-alias.nodes, nine lines), since kept units still hold `fnalias`.
 - **Checked on arm64:** native-sample whole before the last commit, 572 judged, the alias pair alone failed, all 38 record rows passed; `native-sample --only entry` after it, 16 judged, 0 failed. **Not run on amd64**, nor native-exe-sample and passes-sample: the final proofs'. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:24 UTC: crt-spawn-1224: a ci program has the descriptors it was started with, and what it writes is written
+
+- Two silent faults of the runners (cirun, AotMain, flatrun, cinterp), found by crt-silent-1224's rows, not in crt's system calls.
+- The buffer was the runner's: 64 KiB after the program's own write(2), given to the host at its end alone. A parent reading a pipe from a living child got nothing, and two programs that ask and answer waited for good. There is none now; what musl's stdio holds back it holds back as under gcc.
+- A program had no descriptor above 2: a child's write to 9 was EBADF, its bytes lost. It has those its runner was given and that are not close-on-exec, by number, place and flags; on the host they are close-on-exec, so a child gets what the program leaves open and no more.
+- A third, met by the row: 0, 1 and 2 were character devices of size 0 without places, whatever they were, so fstat, lseek, pread and mmap of a redirected file were wrong. They are host files now; the runner's own 0 and 1 become /dev/null, so a program's close of its stdout is the end for the reader.
+- The standard output and error are copies of the runner's descriptors: Go ends a process at an EPIPE of 1 or 2 whatever its SIGPIPE.
+- Met on the way: a program under bin/ci then saw the harness's own locks (musl's forms lock, open for writing); `ci_close` closes them before a program starts.
+- Row: descriptors-kept.c, failing first; its mutant differs; gcc 15.2 passes it. A non-author compared 32 descriptors in ten starts with gcc: equal but for the limits.
+- Named limits: the signals ignored or blocked at the start (`trap '' PIPE`) are not the program's, nor its child's (built and taken out: a harness under `nohup` would change a row's answers); a program that closes 2 does not end that pipe; an inherited O_PATH descriptor stays a child's though the program closed it; the REPL's C program has the standard three alone; a runner started with 0, 1 or 2 closed shows /dev/null.
+- Run at 79d2f2dc17: 103 ci-run rows at both levels, all pass; 24 machine programs of riscv64, 0 failed; cinterp-check at 2837cec7fd. After it ci_close and SPEC alone, and main merged in.
+- Did not run: the whole of ci-run, a build of Arbace's own, the seed's embedded ci (it has the buffer until the next seed), TamaGo's configurations.
+- **To know:** a ci program sees what its runner was given, so a harness that keeps a lock open for writing hands it on: ci's own close theirs; bin/lib/core's, Rust's and C++'s were read, and nothing that breaks was found. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:30 UTC: A long switch's literals, and a wait nobody can end (managed-silent-2-1224)
+
+- **Read for defaults taken in silence:** JavaScript, Haskell, Scheme, Python and OCaml, by their lowerings and one program of corner cases each. The crop's own machine, the core's evaluator and the compiled program gave the same output on every line; no silent fault found in the five lowerings. Python equals CPython 3.14.10 on every line.
+- **Java:** `f(switch (k) { case 1 -> 1; default -> 2L; })` chose f(int), since the form of `2L` is that of `2`. The reader (repr/java) writes the literals of a switch expression of type long as `(long n)` now, `+2L` too (the review's), and the printer prints them `1L`. Row: FxDiffFound's tLongSwitch, against Java 26's answer. By reading, none of the JDK's 2,070 switch forms changes.
+- **wai:** `memory.atomic.wait32/64` without a timeout answered 2 (timed out) at once, though no other thread can wake it: a trap by name now, "endless wait with no other thread", as the core's lowering since mach-silent-1224. `bin/wai own` and its control, run by `bin/wai essential`.
+- **Left:** `f(k == 1 ? 1 : 2L)` printed anew is `1 : 2`; a finite wait answers 2 without the time passing (WAI.md).
+- **Checked:** `order-interp core` 362 of 363, the one that fails fails on main too; the compile check of two sources, 0 failed. **Not run:** java-check, repr-java's round trip, j2g-edge: the final proofs' rows 1.1, 2.5 and 4.18. Read by a non-author. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:30 UTC: The gate's own tests and plan: work done many times over is done once (gate-tests-time-1224)
+
+- **Measured on a loaded host:** gate-tests-test ran the whole suite of the gate's tests four times, three of them only to show that gate-reads-test refuses a bad trace; audited-test-test traced every call of a whole plan; and a `--full` plan asked each rotated part's digest seven times, 180 of its 250 to 320 seconds.
+- **Cured:** the planner asks each digest once (254 s to 144 s on the same load), plan.tsv, plan/ and rotation/ byte for byte the same; the three fake traces run no suite (0.4 s together): the one without `-f` runs a directory of one test, the same verdict, and its comment says that it would be refused with `-f` too; audited-test-test's strace stops on its own calls alone (`--seccomp-bpf`: 2 min 20 s, 14 min before).
+- **Why now:** the tests grew from 59 to 111 and the steps from 315 to 454 this week.
+- **Checked:** plan-logic, plan-store, rotation (73 rows), rotation-controls, audited-test-test and the three fakes. **Not run whole:** gate-tests-test, whose run through a symlink is still one whole suite. Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:35 UTC: The floating exceptions of a program that asks for them (fp-flags-1224)
+
+- Before, `1.0 / 3` left `fetestexcept(FE_INEXACT)` 0 on every road but the executable's, in silence. Now the link marks a program that names `fetestexcept`, `fegetexceptflag`, `fegetenv` or `feholdexcept` (`(fpflags)`), and its float and double operations raise what x86-64's raise on ci, the evaluator, the passes, the image, the executable, `--aot` by both routes and LLVM IR; musl's too.
+- An image takes the processor's flags, by one stub at its entry; the others compute them (go/arbace/crt/fpflags.ae).
+- A thread's flags are its own; a signal handler starts from none, and the interrupted code has its own back.
+- A constant's conversion or comparison raises nothing, as gcc 15.2 folds it, FENV_ACCESS on or off.
+- A program that never asks keeps its text and its image byte for byte on both processors, and its speed (arm64: 3e7 turns in 0.92 s against 0.91 s).
+- Refused by name: cgo's Go and c2r's Rust, whose own arithmetic keeps no flag.
+- arm64 finds tininess before rounding: an image or an executable raises FE_UNDERFLOW too where a result rounds up to the least normal number, three digests of 92 (d2f, d*, f*; test/core/fpflags/ops.arm64). Other limits: doc/core/SPEC.md §12.
+- Judge: `bin/core-kernel fp-flags`, a weekly step, against gcc's lines: 30 of 30 on amd64 (1508 s under load) and arm64 (529 s) at 045087575a; after the last merge its main rows on amd64. Both mach-flat tables, the native sample's yield group: 0 failed.
+- Alternatives left: flags kept by every program (a cost for those that never ask); a clear and a read at each exit of an image.
+- **Read by non-authors:** crt, ci and the evaluator on amd64 (found the flags leaking across handlers and threads; its patch is in), the images on arm64, the two last commits by the main session. **Not run:** the weekly step whole on the landed tree, cgo-sample, c2r-sample, native-exe-sample, flat-sample, the native sample's spin and known groups: the final proofs'. A library call of a constant, `sqrt(2.0)`, still raises where gcc folds it: named in the SPEC. Built as recommended, not ruled by the user.
+- The dialect `unit` is at version 21 (`unit.fp-flags`); the landing's check found it unraised.
+
+## 2026-12-24 06:35 UTC: The lifting of machine code read for silent defaults: 14 found, 14 cured (mach-silent-1224)
+
+- **Silently wrong on main, a wrong value:** on amd64 an address of EIZ alone, and BT, BTS, BTR, BTC of a register in memory under 67, were not cut to 32 bits; on arm64 UQSUB and UQXTN of 16-bit elements left QC as it was, which MRS FPSR reads; ADD and SUB of an immediate with a reserved shift were taken for a shift by 24 or 36.
+- **Taken for an instruction:** 66 beside REX.W on MOVHLPS, MOVLHPS, MOVNTI, LDMXCSR, STMXCSR and the three fences (this processor: SIGILL; llvm-mc takes them), and a REX before REX2.
+- **ELF and relocations:** x32, ILP32 and rv32 objects were read as 64-bit ones and SHT_REL's addends as 0: refused by name now, by the linker and the lifting. arm64's MOVW_UABS_G0 to G2 and TLSLE_LDST* were cut without a word; a weak symbol nobody defines was address 0 relative to the place, and is ld.lld's answer now.
+- **The kernel's boundary:** a system call's number is 32 bits on amd64 and arm64, rt_sigaction's signal an int; a static-pie, a file with PT_INTERP, an ELF32 or another machine's is refused by name.
+- **WebAssembly:** memory.atomic.wait with an equal value and a timeout below 0 answered 2, timed out; it traps, "endless wait with no other thread". wai's is managed-silent's.
+- **Also:** a meaning table's key that nothing reads was dropped; it is refused.
+- **Compared, no difference but those above:** 26,639 riscv64 words and 68,318 arm64 words beside llvm-mc 23.1.5; 13,488 random amd64 strings beside this processor (AMD EPYC 7763) in registers, flags, xmm, memory and PC.
+- **Read by a non-author:** 85 link forms beside ld.lld and 3,332 BT cases beside this processor. It found my SHT_REL refusal too wide (clang's objects with a profile) and ADRP of a hidden weak symbol wrong by my cure; both cured, with MOVW_PREL of a weak symbol, wrong on main too.
+- **New, by hand:** `bin/core-kernel asm-words`, random amd64 instructions beside this processor, a planted wrong meaning as its control (Python and the host's gcc).
+- **Rows:** 58 in asm-sample, 38 of the first 51 fail on main 14f023bbbb; two programs (mach-amd64-number-high, mach-arm64-number-high) with a mutant each for the number and the signal; six commands and the mutant wait-ends in wasm-flat-atomics.wast.
+- **Judged by a manual's text alone:** QC, REX before REX2, TLSLE_LDST*'s range (our own words: ld.lld 23 has no such type).
+- **Not run:** anything on an arm64 processor; asm-flat-amd64, the two meaning judges and wasm-flat --controls whole; the link corpora.
+- **Left for the final proofs:** the lifted amd64 and arm64 programs and the flat route's WebAssembly units lowered again; arm64's native-floor line of wasm-flat-atomics.wast, the old one until renewed there.
+- **The gate:** core-asm-sample's inputs lacked asm/arm64/table.edn, which it reads: added (a declaration alone). Read by the main session after the last cures; built as recommended, not ruled by the user.

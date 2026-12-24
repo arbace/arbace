@@ -6810,12 +6810,93 @@
           (run! place (sort late)))
         @order))))
 
+;; fp-flags-1224: the program that asks for the floating exceptions of float and double
+(def flag-askers "The functions of <fenv.h> that let a program see a flag." #{"fetestexcept" "fegetexceptflag" "fegetenv" "feholdexcept"})
+(def ^:private libm-askers
+  "musl 1.2.6's functions that name one of flag-askers for a purpose of their own and leave the flags as the operation has them."
+  #{"fma" "fmaf" "fmal" "nearbyint" "nearbyintf" "nearbyintl" "lrint" "lrintf" "lrintl" "llrint" "llrintf" "llrintl"
+    "fegetexceptflag" "feholdexcept" "feupdateenv"})
+
+(defn- asks-flags?
+  "Whether the program asks for the floating exceptions: a function or an object of cands ({:k KEY :own BOOL :refs [[:f KEY] ...]}, the
+  link's chosen ones) names one of flag-askers, by a call or by its address, and is not musl's own (libm-askers: a definition of
+  the program's of such a name counts where the link knows the program's own fragments, own-known)."
+  [cands own-known]
+  (boolean (some (fn [{:keys [k own refs]}]
+                   (and (or (and own-known own) (not (contains? libm-askers k)))
+                        (some (fn [[kd r]] (and (= :f kd) (contains? flag-askers r))) refs)))
+                 cands)))
+
+(defn- half-of "The double x rounded to binary16, to nearest, ties to even." [^double x]
+  (let [a (Math/abs x)]
+    (cond (or (= 0.0 a) (Double/isInfinite a)) x
+          (>= a 65520.0) (Math/copySign Double/POSITIVE_INFINITY x)
+          :else (let [u (Math/scalb 1.0 (int (- (max -14 (Math/getExponent a)) 10)))] (Math/copySign (* (Math/rint (/ a u)) u) x)))))
+
+(defn- quiet-const
+  "The constant the node n, an operation of constants, is where gcc's front end folds it without its flag, in a program that asks for
+  the floating exceptions (gcc 15.2 without -frounding-math, FENV_ACCESS on or off): a conversion to a floating format whatever it
+  raises, a comparison (a quiet NaN's too), a conversion to an integer that holds the value. Else nil: an operation of a signaling
+  NaN's, a value out of the integer's range, which gcc leaves to the processor."
+  [[h a b c :as n]]
+  (let [dbl (fn [x] (when (= 'f (first x)) (Double/longBitsToDouble (long (second x)))))
+        snan? (fn [x] (and (Double/isNaN (dbl x)) (not (bit-test (long (second x)) 51))))
+        f (fn [v] (list 'f (fbits v)))
+        single (fn [^Number v] (.doubleValue (Float/valueOf (.floatValue v))))
+        int-in (fn [ty v]      ; the exact value v truncated, where the integer type ty holds it
+                 (when-let [[_ u w] (re-matches #"([iu])(8|16|32|64)" ty)]
+                   (let [w (Long/parseLong w) i (.toBigInteger (bigdec v)) lim (.shiftLeft java.math.BigInteger/ONE (int (if (= u "u") w (dec w))))]
+                     (when (and (neg? (.compareTo i lim)) (not (neg? (.compareTo i (if (= u "u") java.math.BigInteger/ZERO (.negate lim))))))
+                       (list 'i (.longValue i))))))]
+    (case h
+      (r32 r16) (when-let [x (dbl a)] (when-not (Double/isNaN x) (f (if (= h 'r32) (single x) (half-of x)))))
+      i2f (when (= 'i (first c))
+            (let [v (long (second c))
+                  v (if (and (#{"u64" "p"} a) (neg? v)) (.add (biginteger v) (.shiftLeft java.math.BigInteger/ONE 64)) (biginteger v))]
+              (f (if (= 0 b) (.doubleValue ^java.math.BigInteger v) (single v)))))
+      w2f (when-let [v (and (#{0 1} b) (= 'w (first c)) (#{"q80" "q128"} a) (const-float c))]
+            (when (and (instance? java.math.BigDecimal v) (not (zero? (.signum ^java.math.BigDecimal v))))
+              (f (if (= 0 b) (.doubleValue ^java.math.BigDecimal v) (single v)))))
+      w2i (when-let [v (and (= 'w (first c)) (= "q80" b) (const-float c))] (when (instance? java.math.BigDecimal v) (int-in a v)))
+      f2i (when-let [x (dbl b)] (when-not (or (Double/isNaN x) (Double/isInfinite x)) (int-in a x)))
+      fcmp (let [x (dbl b) y (dbl c)]
+             (when (and x y (not (snan? b)) (not (snan? c)))
+               (let [x (double x) y (double y)]
+                 (list 'i (if (case a "eq" (== x y) "ne" (not (== x y)) "lt" (< x y) "le" (<= x y) "gt" (> x y) "ge" (>= x y)) 1 0)))))
+      nil)))
+
+(def ^:private const-ops
+  "An operation of constants alone, in a command's text, one that quiet-const may fold."
+  #"\((?:(?:r32|r16) \(f -?\d+\)|i2f \"\w+\" [01] \(i -?\d+\)|w2f \"\w+\" [01] \(w \"\w+\" \"\w+\"\)|w2i \"\w+\" \"\w+\" \(w \"\w+\" \"\w+\"\)|f2i \"\w+\" \(f -?\d+\)|fcmp \"\w+\" \(f -?\d+\) \(f -?\d+\))\)")
+
+(defn- quiet-consts
+  "The text of a command of the program's own (a code's, an init's) with each operation quiet-const folds its constant, to the
+  end. musl's stay: its own build has -frounding-math. PASSES, an ArrayList, is given for each pass over the text the places
+  (list-places') of the lists it took out, for origins-without: a constant keeps its operation's origin."
+  [^String text & [^ArrayList passes]]
+  (if-not (re-find #"^\((?:code|init) " text)
+    text
+    (loop [t text]
+      (let [m (re-matcher const-ops t) sb (StringBuilder.) gone (ArrayList.)
+            at (loop [at 0]
+                 (if-not (.find m)
+                   at
+                   (let [x (.group m) c (quiet-const (read-string x))]
+                     (.append sb (subs t at (.start m)))
+                     (.append sb (if c (pr-str c) x))
+                     (when c (doseq [k (range 1 (count x)) :when (= \( (.charAt ^String x (int k)))] (.add gone (+ (.start m) (long k)))))
+                     (recur (long (.end m))))))]
+        (if (.isEmpty gone)
+          t
+          (do (when passes (.add passes (ArrayList. ^java.util.Collection (list-places t gone))))
+              (recur (str sb (subs t at)))))))))
+
 (defn- init-flags
-  "The command that clears the floating exceptions the initializers' calls raised, nil where none calls or the program has no function
-  that reads them: gcc's constants raise none. `inits` the commands."
-  [inits]
+  "The command that clears the floating exceptions the initializers raised, nil where none calls (or, in a program that asks for them,
+  asks, where there is none) or the program has no function that reads them: gcc's constants raise none. `inits` the commands."
+  [inits asks]
   (let [^HashMap fs (:fns *p*) has #(or (.containsKey fs %) (.containsKey ^HashMap (:chosen *p*) %))]
-    (when (and (some init-calls? inits) (some has ["fetestexcept" "fegetenv"]) (not (.containsKey ^HashMap (:chosen *p*) "feclearexcept")))
+    (when (and (if asks (seq inits) (some init-calls? inits)) (some has ["fetestexcept" "fegetenv"]) (not (.containsKey ^HashMap (:chosen *p*) "feclearexcept")))
       (init-cmd nil [(list 'ei (list 'call (list 'fnref (fn-id "feclearexcept" "feclearexcept")) ['(ai (i 63))]))]))))
 
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
@@ -6879,6 +6960,11 @@
           less (fn [tables ^ArrayList d]
                  (if (or *origins-whole* (nil? d) (.isEmpty d)) tables
                    (vec (map-indexed (fn [j t] (when t (origins-without t (keep (fn [[l x]] (when (= l j) x)) d)))) tables))))
+          quieted (volatile! nil)      ; quiet-consts' passes over the text quiet returned last
+          quiet (fn [text own]         ; a command's text, the program's own in a program that asks for the floating exceptions quiet-consts'
+                  (let [ps (when *link-from* (ArrayList.))]
+                    (vreset! quieted ps)
+                    (if own (quiet-consts text ps) text)))
           item-dropped (volatile! nil) ; the lists subst took out of the text replay returned last
           kept! (fn [c] (when (:kept c) [(fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c))]))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
@@ -6915,6 +7001,7 @@
           defs (java.util.LinkedHashMap.) ; the objects in the link's order (link-objects): their statics numbered by it
           linked (ArrayList.)         ; the functions' and the aliases' candidates, for link-twice!
           ^HashMap chosen (:chosen *p*)
+          asks (volatile! false)      ; the program asks for the floating exceptions
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
           tr-inits (ArrayList.)       ; [index-in-inits frag :o j]
           kept (when (seq prune) (reached frags prune roots rk))
@@ -6934,6 +7021,14 @@
         (.putAll defs (link-objects os chosen mine)))
       (link-weak-gone! chosen defs weak)
       (link-aliases! mine chosen defs (fn [c] (when-let [te (:te c)] [(rk (:u c) (:k te)) (:name te)])))
+      ;; fp-flags-1224: the mark, before any other command
+      (when (and (some (fn [fr] (some #(contains? flag-askers (first %)) (:fns fr))) frags)
+                 (asks-flags? (concat (for [[k c] defs :when (:item c)] {:k k :own (:own c) :refs (item-refs frags rk (:u c) (:item c))})
+                                      (for [[k c] chosen :when (and (:item c) (not (:alias c)))]
+                                        {:k k :own (:own c) :refs (item-refs frags rk (:u c) (:item c))}))
+                              own))
+        (vreset! asks true)
+        (emit! '(fpflags)))
       ;; the objects allocated first, then their initializers; common ones as large and as aligned as the largest
       (doseq [[k c] defs]
         (when-let [x (some :ex (or (:commons c) [c]))] (throw-ex x))
@@ -6942,9 +7037,9 @@
       (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] (init-order defs)]
         (when (:init c)
-          (let [text (replay (:u c) (:item c) c)]
+          (let [text (quiet (replay (:u c) (:item c) c) (and @asks (:own c)))]
             (when (and *link-trace* (not (:kept c))) (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
-            (init-from! (first (less (:from (:item c)) @item-dropped)))
+            (init-from! (first (reduce less (less (:from (:item c)) @item-dropped) @quieted)))
             (.add inits text))))
       (doseq [[k c] chosen]
         (let [i (:u c)]
@@ -6960,18 +7055,18 @@
                   (.add aliases (list 'alias a b 0)))))
             (let [[id] (kept! c)
                   item (if id (update (:item c) :text #(when % (str/replace-first % #"^\((code|mcode|native) \?f\d+" (fn [[_ h]] (str "(" h " " id))))) (:item c))
-                  text (replay i item)
+                  text (quiet (replay i item) (and @asks (:own c)))
                   ;; a function's nested functions' commands (CS321 (a)) on lines of their own after its code: each an entry
                   ;; of out, so that the trace's line numbers stay the program's (cf2g's prebuilt items are by line)
                   [text & extra] (str/split text #"\n")]
               ;; the line is the code's own, after the commands its replay emitted
               (when (and *link-trace* (not id)) (.put tr-items (.size out) [i :f (:j c)]))
-              (when *link-from* (doseq [[j t] (map-indexed vector (less (:from (:item c)) @item-dropped))] (.put lines-from (+ (.size out) (long j)) t)))
+              (when *link-from* (doseq [[j t] (map-indexed vector (reduce less (less (:from (:item c)) @item-dropped) @quieted))] (.put lines-from (+ (.size out) (long j)) t)))
               (.add out text)
               (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
       (doseq [a aliases] (emit! a))
-      (let [clear (init-flags inits) order (init-schedule inits out aliases)
+      (let [clear (init-flags inits @asks) order (init-schedule inits out aliases)
             base (.size out) at (zipmap order (range))]
         (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long (at k))) [i kind j]))
         (doseq [[k t] inits-from] (.put lines-from (+ base (long (at k))) t))
@@ -7035,6 +7130,8 @@
           own-unit? (fn [u] (or (nil? own) (boolean (own (:idx u)))))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
           mine (HashMap.)
+          asks (volatile! false)     ; the program asks for the floating exceptions (link-text's)
+          ours (java.util.IdentityHashMap.)   ; the commands of the program's own units, for quiet-consts
           taken (volatile! -1)       ; the candidates' places in the link's order (:j, link-aliases!'s; link-text's are per fragment)
           take! (fn [c]
                   (let [c (assoc c :j (vswap! taken inc))]
@@ -7120,7 +7217,9 @@
                     stores (binding [*static-init* true *f* fs *direct-refs* rs *anon* (anon-item [:obj k] (:name e))]
                              (build-init-stores t (list 'g idx) (nth f 2) false))]
                 (.add dcands {:k k :obj true :refs (vec rs)})
-                (.add ^ArrayList (:inits *p*) (init-cmd fs stores)))))))
+                (let [cmd (init-cmd fs stores)]
+                  (when (:own d) (.put ours cmd true))
+                  (.add ^ArrayList (:inits *p*) cmd)))))))
 ;; the functions: static ones always, an external one's strong definition over a weak one
       (do
         (doseq [[k {:keys [f alias e asm] :as c}] chosen :let [u (units (:u c))]]
@@ -7140,14 +7239,20 @@
                     _ (when (:kept c) (fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c)))
                     cmd (binding [*direct-refs* rs *u* (cond-> u (:kept c) (assoc :kept {(:name e) (:k c)}))] (build-fn f))]
                 (.add dcands {:k k :refs (vec rs) :inline (boolean (:inline c))})
-                (emit! cmd)
-                (doseq [x (:ci/extra (meta cmd))] (emit! x)))))))
+                (doseq [x (cons cmd (:ci/extra (meta cmd)))]
+                  (when (:own c) (.put ours x true))
+                  (emit! x)))))))
         ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (link-text's the same)
         (unimplemented-builtin (vec dcands) #(.containsKey chosen %)))
+      (when (asks-flags? (for [{:keys [k obj] :as c} dcands] (assoc c :own (:own (.get ^java.util.Map (if obj defs chosen) k)))) own)
+        (vreset! asks true)
+        (doseq [^ArrayList l [(:out *p*) (:inits *p*)] i (range (.size l)) :let [x (.get l (int i))] :when (.containsKey ours x)]
+          (let [t (pr-str x) q (quiet-consts t)] (when-not (= t q) (.set l (int i) (with-meta (read-string q) (meta x))))))
+        (.add ^ArrayList (:out *p*) 0 '(fpflags)))
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
-      (let [^ArrayList inits (:inits *p*) clear (init-flags inits)]
+      (let [^ArrayList inits (:inits *p*) clear (init-flags inits @asks)]
         (doseq [k (init-schedule inits (:out *p*) (:aliases *p*))] (emit! (.get inits (int k))))
         (when clear (emit! clear)))
       (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
