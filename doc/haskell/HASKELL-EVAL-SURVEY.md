@@ -1187,7 +1187,7 @@ host was shared with other agents throughout: the times below vary by about 10 %
 - **The image** (HES32 (a), `image.ae`; `hsi image --out DIR --lib DIR...`, made by `bin/hsi run` and `bin/hsi check`
   when stale, `HSI_IMAGE`, default `.tmp/hsi/image`, `none` for none): each library module compiled once into hsi's
   code trees and written as bytes, `IMAGE/UNIT/MODULE.img`: the dump's size and modification time (stale when either
-  differs), a string table, the module's data declarations, string literals and top-level bindings, then each
+  differs; its SHA-256 since memo-sweep-2-1224, HES50), a string table, the module's data declarations, string literals and top-level bindings, then each
   closure's compiled body (join points numbered, literals by value, string literals and labels by bytes and name,
   a closure GHC's forms leave uncompilable as its error), decoded when the closure is first entered. The bytes hold no
   pointers: the collector does not scan them. 957 modules in 0.6 s on 8 jobs, 22 MB (the forms 80 MB).
@@ -1283,6 +1283,8 @@ host was shared with other agents throughout: the times below vary by about 10 %
 
 - **HES50 The image's freshness.** (a) the dump's size and modification time (as built: a stat a module); (b) the dump's
   SHA-256 (a read and a hash a module each run). *Recommended: (a)*: the dumps are made by `bin/hsi dumps` only.
+  memo-sweep-2-1224 builds (b), no ruling on HES50 being on record here: since ORS12 the dumps come from packs whose files all
+  have the modification time 0, so (a) told by the size alone. All 1320 modules read and hashed: 0.16 s.
 - **HES51 Frames of slots.** (a) a per-thread arena given back at frame pops, a tail call reusing its caller's frame (as
   built); (b) Go's heap for every frame (simpler; nfib about 7 % slower). *Recommended: (a)*.
 - **HES52 When hsi collects.** (a) at `performGC` and at a deadlock only (as built: deterministic; a program that waits
