@@ -9,7 +9,9 @@ translation that Q4 followed (the survey of Q2, kept as written). The survey is 
 `mlir-translate -mlir-to-llvmir` for the llvm dialect. Every port is from llvm-project at llvmorg-23.1.5, the pin
 (`.tmp/mlir/src/llvm-project-23.1.5.src/`). The translation works in three steps:
 
-1. A section's forms, as arbace.repr.mlir reads them, become an LLVM module as data (`arbace.mlir.llvm`, `arbace.mlir.llvm.ir`).
+1. A section's forms, as arbace.repr.mlir reads them, become an LLVM module as data (`arbace.mlir.llvm`, `arbace.mlir.llvm.ir`);
+   since mlir-verify-road-1224 the forms are verified first, as mlir-translate verifies after its parse (Translation.cpp:150): a
+   module the verifier refuses is the chunk's error (doc/mlir/VERIFY.md, "The roads"; `REPR_MLIR_VERIFY_OFF=translate`).
 2. The module becomes repr/llvm's forms plus a `:full` layer whose gaps are AsmWriter's (`arbace.mlir.llvm.writer`).
 3. repr/llvm's `print-full` prints the text.
 

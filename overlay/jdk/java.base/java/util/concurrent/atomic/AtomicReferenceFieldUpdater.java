@@ -39,9 +39,9 @@
  * src/java.base/share/classes/java/util/concurrent/atomic/AtomicReferenceFieldUpdater.java) with its implementation's
  * Unsafe field offset replaced by the reflected Field and Unsafe's operations by
  * jdk.internal.jrt.FieldUpdaters' (the Go build has no field offsets: a class's fields are Go
- * struct fields, read and written by name), and no caller class (Reflection.getCallerClass is not
- * jrt's: FieldUpdaters.ensureMemberAccess decides without it, a protected field's receivers are
- * not narrowed). Copyright (c) Oracle and/or its affiliates, under the GNU General Public License
+ * struct fields, read and written by name), and its caller's class (Reflection.getCallerClass) by
+ * jdk.internal.jrt.Invokers.programCaller, null for a caller that is not the program's code
+ * (FieldUpdaters.ensureMemberAccess decides without it). Copyright (c) Oracle and/or its affiliates, under the GNU General Public License
  * version 2 with the Classpath Exception, as the notice above says (LICENSE.md).
  */
 package java.util.concurrent.atomic;
@@ -49,6 +49,7 @@ package java.util.concurrent.atomic;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import jdk.internal.jrt.FieldUpdaters;
+import jdk.internal.jrt.Invokers;
 import java.util.function.BinaryOperator;
 import java.util.function.UnaryOperator;
 
@@ -136,7 +137,7 @@ public abstract class AtomicReferenceFieldUpdater<T,V> {
                                                                     Class<W> vclass,
                                                                     String fieldName) {
         return new AtomicReferenceFieldUpdaterImpl<U,W>
-            (tclass, vclass, fieldName, null);
+            (tclass, vclass, fieldName, Invokers.programCaller());
     }
 
     /**
@@ -353,7 +354,7 @@ public abstract class AtomicReferenceFieldUpdater<T,V> {
             try {
                 field = tclass.getDeclaredField(fieldName);
                 modifiers = field.getModifiers();
-                FieldUpdaters.ensureMemberAccess(tclass, modifiers);
+                FieldUpdaters.ensureMemberAccess(caller, tclass, modifiers);
                 fieldClass = field.getType();
             } catch (Exception ex) {
                 throw new RuntimeException(ex);
