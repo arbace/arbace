@@ -29,9 +29,15 @@
 ;; (Float.floatToRawIntBits, Double.doubleToRawLongBits, signed), "TEXT" a String (\" \\ and
 ;; \uXXXX for every code unit outside printable ASCII), cDESC a Class (cI, cV, c[I,
 ;; cLjava.lang.String;), eDESCNAME an enum constant (eLjava.lang.annotation.ElementType;TYPE), an
-;; ANN (nested) or [DESC N followed by N VALUEs (an array of component DESC). A record whose
-;; annotation names a class the closed world does not have is skipped, as AnnotationParser skips
-;; an annotation of a type it cannot load.
+;; ANN (nested) or [DESC N followed by N VALUEs (an array of component DESC). In place of a record's
+;; ANN the encoder writes !NAME MISSING for one it could not: the annotation type's name and the
+;; class it did not find.
+;;
+;; A record that names a class the closed world does not have makes no annotation, and leaves a gap
+;; (annGap) where it stood. The JVM has the class, so an answer that would be short without a word is
+;; refused by name (gapError; java-reflect-1224): every list of a place with a gap, a lookup of the very type
+;; the gap is of (its class linked, a class its elements name not), getAnnotationsByType where the gap is of
+;; the type's container, and an element whose default is a gap. A lookup of another type answers.
 (in-ns 'go.arbace.jrt)
 
 (go/file "annotation.go"
@@ -155,6 +161,7 @@ array cloned. j2g's annotation types call it (unboxing a primitive).\n"
   ^any [^{:tag (* AnnotationObj)} a ^string name]
   (let [i (.index a name)]
     (when (< i 0)
+      (defaultGap (.-typ a) name)
       (panic (incompleteAnnotation (.-typ a) name)))
     ;; an ExceptionProxy's exception (AnnotationInvocationHandler.invoke; AnnotationParser's mismatches of a class defined
     ;; from bytes, java-bytecode-1122)
@@ -228,6 +235,7 @@ its member values; another implementation's members by its methods).\n"
       (return true)))
   (when (not (.IsInstance_O__Z (.-typ a) o))
     (return false))
+  (.whole a)
   (let [b (annotationObjOf o)
         us (!= b nil)]
     (range [_ m (memberMethods (.-typ a))]
@@ -318,6 +326,7 @@ its member values; another implementation's members by its methods).\n"
 (go/method HashCode__I
   "HashCode__I is hashCodeImpl: the sum of (127 * name.hashCode()) ^ the value's hash.\n"
   ^int32 [^{:tag (* AnnotationObj)} a]
+  (.whole a)
   (let [r (conv int32 0)]
     (range [i n (.-names a)]
       (set! r (+ r (bit-xor (* 127 (.HashCode__I (Intern n))) (memberValueHashCode (aget (.-vals a) i))))))
@@ -349,6 +358,7 @@ its member values; another implementation's members by its methods).\n"
   "ToString__String is toStringImpl: @, the type's canonical name, its members in parentheses
 (a lone value member without its name).\n"
   ^{:tag (* String)} [^{:tag (* AnnotationObj)} a]
+  (.whole a)
   (let [b (lit strings/Builder)
         cn (.GetCanonicalName__String (.-typ a))
         lone (== (len (.-names a)) 1)]
@@ -593,7 +603,12 @@ a bucket's in insertion order.\n"
 ;; the recorded data
 
 (go/type annDefaults "annDefaults: an annotation type's element defaults, in declaration order.\n"
-  (struct ^{:tag (slice string)} names ^{:tag (map string any)} vals))
+  (struct ^{:tag (slice string)} names ^{:tag (map string any)} vals ^{:tag (map string annGap)} gaps))
+
+(go/type annGap
+  "annGap: an annotation (or an element's default) that is recorded and could not be made: its type's name and the
+class missing from the closed world.\n"
+  (struct ^string typ ^string miss))
 
 (go/type annTarget "annTarget: one element's annotations, in order.\n"
   (struct ^{:tag (slice any)} anns))
@@ -604,6 +619,7 @@ C desc, F name), its parameters' by key (P name desc) and index.\n"
   (struct ^{:tag (slice any)} class
           ^{:tag (map string (slice any))} members
           ^{:tag (map string (slice (slice any)))} params
+          ^{:tag (map string (slice annGap)) :doc "the records that made no annotation, by key (T the class's)\n"} gaps
           ^{:tag (func [string] [any]) :doc "a class defined from bytes: its annotations by key, parsed on demand (SetAnnotationSource)\n"} src
           ^{:tag sync/Map :doc "src's answers by key\n"} srcCache))
 
@@ -635,14 +651,79 @@ AnnotationParser over the class file's own constant pool).\n"
   "memberAnnotations: the declared annotations of c's member key (M NAME DESC, C DESC, F NAME).\n"
   ^{:tag (slice any)} [^{:tag (* Class)} c ^string key]
   (let [d (annotations c)]
-    (when (!= (.-src d) nil)
+    (when (== key "T")
+      (return (.-class d)))
+    ;; (a record component's, A NAME, a class defined from bytes does not give)
+    (when (and (!= (.-src d) nil) (!= (aget key 0) \A))
       (return (refSlice (.sourced d key))))
     (aget (.-members d) key)))
+
+(go/func gapError
+  "gapError refuses question (a method of java.lang.reflect.AnnotatedElement or Method) about c's member key: the
+annotation g stood for was not made.\n"
+  ^Throwable_I [^string question ^{:tag (* Class)} c ^string key ^annGap g]
+  (let [where (.-Name (.-info c))
+        what (+ "annotation @" (.-typ g))]
+    (when (!= key "T") (set! where (+ where ", " (subslice key 2))))
+    (when (== (.-typ g) "-") (set! what "element's default"))
+    (Thrown (UnsupportedOperationException_New_String
+              (Str (+ question " of " where ": its " what " was not made, class " (.-miss g) " is not in this executable"))))))
+
+(go/func declaredAll
+  "declaredAll: the annotations of c's member key (T: the class's own), for question; refused where one was not made.\n"
+  ^{:tag (slice any)} [^{:tag (* Class)} c ^string key ^string question]
+  (range [_ g (aget (.-gaps (annotations c)) key)]
+    (panic (gapError question c key g)))
+  (memberAnnotations c key))
+
+(go/func declaredOne
+  "declaredOne: the annotation of type typ of c's member key, nil when there is none; refused where one of that type
+was not made.\n"
+  ^Annotation [^{:tag (* Class)} c ^string key ^{:tag (* Class)} typ]
+  (range [_ g (aget (.-gaps (annotations c)) key)]
+    (when (== (.-typ g) (.-Name (.-info typ)))
+      (panic (gapError "getAnnotation" c key g))))
+  (findAnnotation (memberAnnotations c key) typ))
+
+(go/func declaredByType
+  "declaredByType: the annotations of type typ of c's member key, a container's too; refused where one of that type, or
+of its container's (linked or not), was not made.\n"
+  ^{:tag (slice any)} [^{:tag (* Class)} c ^string key ^{:tag (* Class)} typ]
+  (let [gaps (aget (.-gaps (annotations c)) key)]
+    (when (> (len gaps) 0)
+      (let [container ""]
+        (when [k (containerType typ)] (!= k nil)
+          (set! container (.-Name (.-info k))))
+        (range [_ g (aget (.-gaps (annotations typ)) "T")]
+          (when (== (.-typ g) "java.lang.annotation.Repeatable")
+            (set! container (.-miss g))
+            ;; Repeatable itself is missing: any gap may be the container
+            (when (== container (.-typ g)) (set! container (.-typ (aget gaps 0))))))
+        (range [_ g gaps]
+          (when (or (== (.-typ g) (.-Name (.-info typ))) (== (.-typ g) container))
+            (panic (gapError "getAnnotationsByType" c key g))))))
+    (directlyAndIndirectlyPresent (memberAnnotations c key) typ)))
+
+(go/func defaultGap
+  "defaultGap refuses to read element name of annotation type typ where its default was not made.\n"
+  [^{:tag (* Class)} typ ^string name]
+  (when [(values g ok) (aget (.-gaps (annotationDefaults typ)) name)] ok
+    (panic (gapError "getDefaultValue" typ (+ "D " name) g))))
+
+(go/method whole
+  "whole refuses where an element of a has no value because its default was not made: equals, hashCode and toString go
+over every element.\n"
+  [^{:tag (* AnnotationObj)} a]
+  (range [name _ (.-gaps (annotationDefaults (.-typ a)))]
+    (when (< (.index a name) 0)
+      (defaultGap (.-typ a) name))))
 
 (go/func paramAnnotations
   "paramAnnotations: the declared annotations of c's method key's parameters (P NAME DESC).\n"
   ^{:tag (slice (slice any))} [^{:tag (* Class)} c ^string key]
   (let [d (annotations c)]
+    (range [_ g (aget (.-gaps d) key)]
+      (panic (gapError "getParameterAnnotations" c key g)))
     (when (!= (.-src d) nil)
       (let [^{:tag (slice (slice any))} out nil]
         (range [_ x (refSlice (.sourced d key))]
@@ -667,15 +748,16 @@ makes: arbace.classes.interp), forgetting what was decoded from its earlier data
   (let [info (.-info typ)
         (values v ok) (.Load (classCaches info) "annDefaults")]
     (when ok (return (assert (* annDefaults) v)))
-    (let [d (addr (lit annDefaults :vals (make (map string any))))]
+    (let [d (addr (lit annDefaults :vals (make (map string any)) :gaps (make (map string annGap))))]
       (range [_ line (strings/Split (.-Annots info) "\n")]
         (when (strings/HasPrefix line "D ")
           (let [p (addr (lit annParser :s line :i 2))
                 name (.word p)
                 (values val ok) (.value p)]
-            (when ok
-              (set! (.-names d) (append (.-names d) name))
-              (aset (.-vals d) name val)))))
+            (if ok
+              (do (set! (.-names d) (append (.-names d) name))
+                  (aset (.-vals d) name val))
+              (aset (.-gaps d) name (lit annGap :typ "-" :miss (.-miss p)))))))
       (let [(values w _) (.LoadOrStore (classCaches info) "annDefaults" d)]
         (assert (* annDefaults) w)))))
 
@@ -683,7 +765,10 @@ makes: arbace.classes.interp), forgetting what was decoded from its earlier data
   (let [info (.-info c)
         (values v ok) (.Load (classCaches info) "annData")]
     (when ok (return (assert (* annData) v)))
-    (let [d (addr (lit annData :members (make (map string (slice any))) :params (make (map string (slice (slice any))))))]
+    (let [d (addr (lit annData :members (make (map string (slice any))) :params (make (map string (slice (slice any))))
+                       :gaps (make (map string (slice annGap)))))
+        gap (fn [^string k ^{:tag (* annParser)} p]
+              (aset (.-gaps d) k (append (aget (.-gaps d) k) (lit annGap :typ (.-typ p) :miss (.-miss p)))))]
       (when (!= (.-Annots info) "")
         (range [_ line (strings/Split (.-Annots info) "\n")]
           (when (> (len line) 2)
@@ -691,32 +776,33 @@ makes: arbace.classes.interp), forgetting what was decoded from its earlier data
               (switch (aget line 0)
                 (case [\T]
                   (let [(values a ok) (.annotation p)]
-                    (when ok (set! (.-class d) (append (.-class d) a)))))
+                    (if ok (set! (.-class d) (append (.-class d) a)) (gap "T" p))))
                 (case [\M]
                   (let [k (+ "M " (.word p) " " (.word p))
                         (values a ok) (.annotation p)]
-                    (when ok (aset (.-members d) k (append (aget (.-members d) k) a)))))
+                    (if ok (aset (.-members d) k (append (aget (.-members d) k) a)) (gap k p))))
                 (case [\C]
                   (let [k (+ "C " (.word p))
                         (values a ok) (.annotation p)]
-                    (when ok (aset (.-members d) k (append (aget (.-members d) k) a)))))
+                    (if ok (aset (.-members d) k (append (aget (.-members d) k) a)) (gap k p))))
                 (case [\A]
                   (let [k (+ "A " (.word p))
                         (values a ok) (.annotation p)]
-                    (when ok (aset (.-members d) k (append (aget (.-members d) k) a)))))
+                    (if ok (aset (.-members d) k (append (aget (.-members d) k) a)) (gap k p))))
                 (case [\F]
                   (let [k (+ "F " (.word p))
                         (values a ok) (.annotation p)]
-                    (when ok (aset (.-members d) k (append (aget (.-members d) k) a)))))
+                    (if ok (aset (.-members d) k (append (aget (.-members d) k) a)) (gap k p))))
                 (case [\P]
                   (let [k (+ "P " (.word p) " " (.word p))
                         (values i _) (strconv/Atoi (.word p))
                         (values a ok) (.annotation p)]
-                    (when ok
+                    (if ok
                       (let [ps (aget (.-params d) k)]
                         (while (<= (len ps) i) (set! ps (append ps nil)))
                         (aset ps i (append (aget ps i) a))
-                        (aset (.-params d) k ps))))))))))
+                        (aset (.-params d) k ps))
+                      (gap k p)))))))))
       ;; a class defined from bytes: its annotations from its source (SetAnnotationSource)
       (let [(values sv ok) (.Load (classCaches info) "annSrc")]
         (when ok
@@ -725,8 +811,21 @@ makes: arbace.classes.interp), forgetting what was decoded from its earlier data
       (let [(values w _) (.LoadOrStore (classCaches info) "annData" d)]
         (assert (* annData) w)))))
 
-(go/type annParser "annParser reads one record of the data from position i.\n"
-  (struct ^string s ^int i))
+(go/type annParser
+  "annParser reads one record of the data from position i. After a record that made nothing: miss, the first class
+found missing, and typ, the name of the annotation it was of.\n"
+  (struct ^string s ^int i ^string typ ^string miss))
+
+(go/func descName "descName: the binary name of descriptor d's class, an array's element's.\n" ^string [^string d]
+  (strings/TrimSuffix (strings/TrimPrefix (strings/TrimLeft d "[") "L") ";"))
+
+(go/method class
+  "class: descClassOrNil, a missing class kept in miss.\n"
+  ^{:tag (* Class)} [^{:tag (* annParser)} p ^string d]
+  (let [c (descClassOrNil d)]
+    (when (and (== c nil) (== (.-miss p) ""))
+      (set! (.-miss p) (descName d)))
+    c))
 
 (go/method word "word: the next token (up to a space or the end).\n" ^string [^{:tag (* annParser)} p]
   (let [j (strings/IndexByte (subslice (.-s p) (.-i p)) \space)]
@@ -743,9 +842,14 @@ makes: arbace.classes.interp), forgetting what was decoded from its earlier data
 class it names is not in the closed world.\n"
   [^{:tag (* annParser)} p] :results [^any a ^bool ok]
   (let [w (.word p)]
+    (when (and (> (len w) 0) (== (aget w 0) \!))
+      (set! (.-typ p) (subslice w 1))
+      (when [m (.word p)] (== (.-miss p) "")
+        (set! (.-miss p) m))
+      (return nil false))
     (when (or (== (len w) 0) (!= (aget w 0) \@))
       (return nil false))
-    (let [typ (descClassOrNil (subslice w 1))
+    (let [typ (.class p (subslice w 1))
           (values n _) (strconv/Atoi (.word p))
           names (make (slice string) 0 n)
           vals (make (slice any) 0 n)
@@ -757,6 +861,7 @@ class it names is not in the closed world.\n"
           (set! names (append names name))
           (set! vals (append vals v))))
       (when (not good)
+        (set! (.-typ p) (descName (subslice w 1)))
         (return nil false))
       (let [(values ns vs) (withDefaults typ names vals)]
         (return (newAnnotation typ ns vs) true)))))
@@ -776,7 +881,7 @@ class it names is not in the closed world.\n"
       (case [\"] (return (.stringValue p) true))
       (case [\@] (return (.annotation p)))
       (case [\[]
-        (let [comp (descClassOrNil (subslice (.word p) 1))
+        (let [comp (.class p (subslice (.word p) 1))
               (values n _) (strconv/Atoi (.word p))
               good (!= comp nil)
               ^{:tag (slice any)} xs nil]
@@ -798,14 +903,18 @@ class it names is not in the closed world.\n"
       (case [\F] (let [(values x _) (strconv/ParseInt rest 10 32)] (return (Float_ValueOf_F__Float (math/Float32frombits (conv uint32 (conv int32 x)))) true)))
       (case [\D] (let [(values x _) (strconv/ParseInt rest 10 64)] (return (Double_ValueOf_D__Double (math/Float64frombits (conv uint64 x))) true)))
       (case [\c]
-        (let [c (descClassOrNil rest)]
+        (let [c (.class p rest)]
           (return c (!= c nil))))
       (case [\e]
         (let [i (strings/IndexByte rest \;)]
           (when (< i 0) (return nil false))
-          (let [c (descClassOrNil (subslice rest 0 (+ i 1)))]
-            (when (or (== c nil) (== (.-Enum (.-info c)) nil)) (return nil false))
-            (return (enumConstant c (subslice rest (+ i 1)))))))))
+          (let [c (.class p (subslice rest 0 (+ i 1)))]
+            (when (and (!= c nil) (!= (.-Enum (.-info c)) nil))
+              (when [(values e ok) (enumConstant c (subslice rest (+ i 1)))] ok
+                (return e true)))
+            (when (== (.-miss p) "")
+              (set! (.-miss p) (+ (descName (subslice rest 0 (+ i 1))) "." (subslice rest (+ i 1)))))
+            (return nil false))))))
   (return nil false))
 
 (go/func enumConstant "enumConstant: the constant of enum c named name; false when there is none.\n"
@@ -869,7 +978,19 @@ class it names is not in the closed world.\n"
   (range [_ a (.-class (annotations typ))]
     (when (== (.-Name (.-info (AnnotationTypeOf a))) "java.lang.annotation.Inherited")
       (return true)))
+  (range [_ g (aget (.-gaps (annotations typ)) "T")]
+    (when (== (.-typ g) "java.lang.annotation.Inherited")
+      (return true)))
   false)
+
+(go/func inheritedGap
+  "inheritedGap refuses question about c where a superclass has an annotation that was not made and may be inherited
+(jdk.internal's own annotation types are not: none is @Inherited, jdk26u).\n"
+  [^{:tag (* Class)} c ^string question]
+  (for [s (.-Super (.-info c))] (!= s nil) (set! s (.-Super (.-info s)))
+    (range [_ g (aget (.-gaps (annotations s)) "T")]
+      (when (not (strings/HasPrefix (.-typ g) "jdk.internal."))
+        (panic (gapError question s "T" g))))))
 
 (go/func classAnnotations
   "classAnnotations: Class.annotationData's annotations: the superclass's inherited ones, then
@@ -962,7 +1083,11 @@ not jrt.annotationBased\" before); else the ClassCastException of a.annBase.\n"
 (go/method Is_AnnotatedElement [^{:tag (* Class)} c])
 (go/method GetAnnotation_Class__Annotation "GetAnnotation_Class__Annotation is Class.getAnnotation.\n"
   ^Annotation [^{:tag (* Class)} c ^{:tag (* Class)} a]
-  (findAnnotation (classAnnotations c) (NN a)))
+  (let [x (declaredOne c "T" (NN a))]
+    (when (and (== x nil) (isInherited a))
+      (for [s (.-Super (.-info c))] (and (== x nil) (!= s nil)) (set! s (.-Super (.-info s)))
+        (set! x (declaredOne s "T" a))))
+    x))
 (go/method IsAnnotationPresent_Class__Z
   "IsAnnotationPresent_Class__Z is Class.isAnnotationPresent. FunctionalInterface is also
 present on every interface whose ClassInfo has FromFn (Compiler.FISupport's question, answered
@@ -971,22 +1096,24 @@ so before annotations were recorded).\n"
   (when (!= (.GetAnnotation_Class__Annotation c a) nil) (return true))
   (and (== (.-Name (.-info a)) "java.lang.FunctionalInterface") (!= (.-FromFn (.-info c)) nil)))
 (go/method GetAnnotations__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Class)} c]
+  (declaredAll c "T" "getAnnotations")
+  (inheritedGap c "getAnnotations")
   (annotationArray Annotation_class (classAnnotations c)))
 (go/method GetDeclaredAnnotations__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Class)} c]
-  (annotationArray Annotation_class (.-class (annotations c))))
+  (annotationArray Annotation_class (declaredAll c "T" "getDeclaredAnnotations")))
 (go/method GetDeclaredAnnotation_Class__Annotation ^Annotation [^{:tag (* Class)} c ^{:tag (* Class)} a]
-  (findAnnotation (.-class (annotations c)) (NN a)))
+  (declaredOne c "T" (NN a)))
 (go/method GetDeclaredAnnotationsByType_Class__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Class)} c ^{:tag (* Class)} a]
-  (annotationArray (NN a) (directlyAndIndirectlyPresent (.-class (annotations c)) a)))
+  (annotationArray (NN a) (declaredByType c "T" a)))
 (go/method GetAnnotationsByType_Class__Annotation1
   "GetAnnotationsByType_Class__Annotation1 is AnnotationSupport.getAssociatedAnnotations: the
 declared ones, else for an @Inherited type the nearest superclass's.\n"
   ^{:tag (* RefArray)} [^{:tag (* Class)} c ^{:tag (* Class)} a]
-  (let [r (directlyAndIndirectlyPresent (.-class (annotations c)) (NN a))]
+  (let [r (declaredByType c "T" (NN a))]
     (when (isInherited a)
       (let [s (.-Super (.-info c))]
         (while (and (== (len r) 0) (!= s nil))
-          (set! r (directlyAndIndirectlyPresent (.-class (annotations s)) a))
+          (set! r (declaredByType s "T" a))
           (set! s (.-Super (.-info s))))))
     (annotationArray a r)))
 
@@ -1005,21 +1132,15 @@ declared ones, else for an @Inherited type the nearest superclass's.\n"
   ^string [^{:tag (* Class)} c]
   (strings/ReplaceAll (descriptorOf c) "/" "."))
 
-(go/method declaredAnnotationList ^{:tag (slice any)} [^{:tag (* Method)} m]
-  (memberAnnotations (.-clazz m) (.sigKey m)))
-(go/method declaredAnnotationList ^{:tag (slice any)} [^{:tag (* Constructor)} k]
-  (memberAnnotations (.-clazz k) (.sigKey k)))
-(go/method declaredAnnotationList ^{:tag (slice any)} [^{:tag (* Field)} f]
-  (memberAnnotations (.-clazz f) (+ "F " (.-Name (.-info f)))))
 
 (go/method Is_AnnotatedElement [^{:tag (* AccessibleObject)} a])
 
 (go/method GetAnnotation_Class__Annotation ^Annotation [^{:tag (* Method)} m ^{:tag (* Class)} a]
-  (findAnnotation (.declaredAnnotationList m) (NN a)))
+  (declaredOne (.-clazz m) (.sigKey m) (NN a)))
 (go/method GetAnnotation_Class__Annotation ^Annotation [^{:tag (* Constructor)} k ^{:tag (* Class)} a]
-  (findAnnotation (.declaredAnnotationList k) (NN a)))
+  (declaredOne (.-clazz k) (.sigKey k) (NN a)))
 (go/method GetAnnotation_Class__Annotation ^Annotation [^{:tag (* Field)} f ^{:tag (* Class)} a]
-  (findAnnotation (.declaredAnnotationList f) (NN a)))
+  (declaredOne (.-clazz f) (+ "F " (.-Name (.-info f))) (NN a)))
 (go/method GetDeclaredAnnotation_Class__Annotation ^Annotation [^{:tag (* Method)} m ^{:tag (* Class)} a]
   (.GetAnnotation_Class__Annotation m a))
 (go/method GetDeclaredAnnotation_Class__Annotation ^Annotation [^{:tag (* Constructor)} k ^{:tag (* Class)} a]
@@ -1033,20 +1154,20 @@ declared ones, else for an @Inherited type the nearest superclass's.\n"
 (go/method IsAnnotationPresent_Class__Z ^bool [^{:tag (* Field)} f ^{:tag (* Class)} a]
   (!= (.GetAnnotation_Class__Annotation f a) nil))
 (go/method GetDeclaredAnnotations__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Method)} m]
-  (annotationArray Annotation_class (.declaredAnnotationList m)))
+  (annotationArray Annotation_class (declaredAll (.-clazz m) (.sigKey m) "getDeclaredAnnotations")))
 (go/method GetDeclaredAnnotations__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Constructor)} k]
-  (annotationArray Annotation_class (.declaredAnnotationList k)))
+  (annotationArray Annotation_class (declaredAll (.-clazz k) (.sigKey k) "getDeclaredAnnotations")))
 (go/method GetDeclaredAnnotations__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Field)} f]
-  (annotationArray Annotation_class (.declaredAnnotationList f)))
+  (annotationArray Annotation_class (declaredAll (.-clazz f) (+ "F " (.-Name (.-info f))) "getDeclaredAnnotations")))
 (go/method GetAnnotations__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Method)} m] (.GetDeclaredAnnotations__Annotation1 m))
 (go/method GetAnnotations__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Constructor)} k] (.GetDeclaredAnnotations__Annotation1 k))
 (go/method GetAnnotations__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Field)} f] (.GetDeclaredAnnotations__Annotation1 f))
 (go/method GetAnnotationsByType_Class__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Method)} m ^{:tag (* Class)} a]
-  (annotationArray (NN a) (directlyAndIndirectlyPresent (.declaredAnnotationList m) a)))
+  (annotationArray (NN a) (declaredByType (.-clazz m) (.sigKey m) a)))
 (go/method GetAnnotationsByType_Class__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Constructor)} k ^{:tag (* Class)} a]
-  (annotationArray (NN a) (directlyAndIndirectlyPresent (.declaredAnnotationList k) a)))
+  (annotationArray (NN a) (declaredByType (.-clazz k) (.sigKey k) a)))
 (go/method GetAnnotationsByType_Class__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Field)} f ^{:tag (* Class)} a]
-  (annotationArray (NN a) (directlyAndIndirectlyPresent (.declaredAnnotationList f) a)))
+  (annotationArray (NN a) (declaredByType (.-clazz f) (+ "F " (.-Name (.-info f))) a)))
 (go/method GetDeclaredAnnotationsByType_Class__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Method)} m ^{:tag (* Class)} a]
   (.GetAnnotationsByType_Class__Annotation1 m a))
 (go/method GetDeclaredAnnotationsByType_Class__Annotation1 ^{:tag (* RefArray)} [^{:tag (* Constructor)} k ^{:tag (* Class)} a]
@@ -1086,7 +1207,9 @@ declared ones, else for an @Inherited type the nearest superclass's.\n"
     (when ok
       (return ((assert (func [string] [any]) sv) (+ "D " (.descKey m))))))
   (let [(values v ok) (aget (.-vals (annotationDefaults (.-clazz m))) (.-Name (.-info m)))]
-    (when (not ok) (return nil))
+    (when (not ok)
+      (defaultGap (.-clazz m) (.-Name (.-info m)))
+      (return nil))
     (cloneMember v)))
 
 ;; ---------------------------------------------------------------------------------------
@@ -1113,6 +1236,7 @@ reads them, until both are read).\n"
 ;; and annotation object as its constructor makes them (the map kept until the type comes: the stream sets the fields by
 ;; name, memberValues first); its readObject's checks of the members' types against the type's not made
 (go/func annotationHandlerMemberValues ^any [^{:tag (* AnnotationObj)} a]
+  (.whole a)
   (let [m (serialNewObject "java.util.LinkedHashMap" nil nil)]
     (range [i n (.-names a)]
       (serialCall m "java.util.Map" "put" (lit (slice (* Class)) Object_class Object_class)

@@ -36,7 +36,7 @@ func main() {
 			env = true
 		case "--signals":
 			sigs = true
-		default:
+		case "--quiet-faults":
 			quiet = true
 		}
 		args = args[1:]
@@ -62,6 +62,7 @@ func main() {
 	// that wrote a pipe and waited for the answer waited for good)
 	sys := crt.NewSys(m, os.Stdin, os.Stdout, os.Stderr)
 	sys.Inherit()
+	sys.StartWith()
 	p := ci.NewProg(sys)
 	if env {
 		p.Env = os.Environ()

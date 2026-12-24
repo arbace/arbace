@@ -1,0 +1,173 @@
+;; read-print-diff's variants: a text written again with white space, comments and line ends where its language allows them.
+;; Loaded by driver.ae, gen.ae and cmp-forms.ae (bin/read-print-diff): `variants` (a map VARIANT -> text, the variants LANG allows),
+;; `control` (the text with the first digit of a decimal number changed: other forms), `meta-text` and `walk-m` (forms compared).
+(require '[arbace.string :as str])
+
+;; a language's lexical facts: line comment, block comments (open close nests?), string quotes, whether ' starts a char
+;; literal, where a comment may stand (:free anywhere between tokens; :eol only at a line's end), the comment texts
+(def langs
+  {"c"       {:line "//" :block ["/*" "*/" false] :quotes [\"] :chr true :at :free :splice true :bom true :ext "c"}
+   "cpp"     {:raw-cpp true :line "//" :block ["/*" "*/" false] :quotes [\"] :chr true :at :free :splice true :bom true :ext "cpp" :modules true}
+   "go"      {:line "//" :block ["/*" "*/" false] :quotes [\" \`] :chr true :at :free :nl-semi true :bom true :ext "go"}
+   "java"    {:line "//" :block ["/*" "*/" false] :quotes [\"] :chr true :at :free :ext "java"}
+   "js"      {:shebang true :line "//" :block ["/*" "*/" false] :quotes [\" \`] :chr-quote true :at :free :nl-semi true :bom true :ext "js"}
+   "rust"    {:shebang true :raw-rust true :line "//" :block ["/*" "*/" true] :quotes [\"] :chr true :at :free :bom true :ext "rs"}
+   "ocaml"   {:line nil :block ["(*" "*)" true] :quotes [\"] :chr true :at :free :ext "ml"}
+   "haskell" {:line "--" :block ["{-" "-}" true] :quotes [\"] :chr true :at :eol :bom true :ext "hs"}
+   "python"  {:line "#" :block nil :quotes [\" \'] :py true :at :eol :bom true :ext "py"}
+   "scheme"  {:line ";" :block ["#|" "|#" true] :quotes [\" \|] :scm true :at :free :ext "sps" :bom true}
+   "clojure" {:line ";" :block nil :quotes [\"] :clj true :at :free :comma true :ext "clj"}
+   "llvm"    {:line ";" :block nil :quotes [\"] :at :free :ext "ll"}
+   "mlir"    {:line "//" :block nil :quotes [\"] :at :free :ext "mlir"}
+   "asm"     {:line "#" :block ["/*" "*/" false] :quotes [\"] :chr false :at :eol :ext "s"}
+   ;; arm64 GNU (ELF): `//` comments (`#` an immediate's, a comment only first on a line)
+   "asm-a64" {:hash-start true :line "//" :block ["/*" "*/" false] :quotes [\"] :chr false :at :eol :ext "s"}})
+
+;; scan TEXT: a vector of [kind start end] runs, kind :code, :ws (spaces and tabs between code on one line), :nl, :lit (a string,
+;; a char, a comment: never touched)
+(defn scan [^String s L]
+  (let [n (count s)
+        [bo bc nest] (:block L)
+        lc (:line L)
+        at? (fn [i ^String p] (and p (<= (+ i (count p)) n) (= p (subs s i (+ i (count p))))))
+        out (transient [])]
+    (loop [i 0 kind nil start 0]
+      (letfn [(emit [k a b] (when (< a b) (conj! out [k a b])))]
+        (if (>= i n)
+          (do (when kind (emit kind start n)) (persistent! out))
+          (let [c (.charAt s i)]
+            (cond
+              ;; a first line #! (not Rust's #![): a shebang, held whole (after a BOM too)
+              (and (:shebang L) (or (= i 0) (and (= i 1) (= \uFEFF (.charAt s 0)))) (at? i "#!") (not (at? i "#![")))
+              (let [j (or (str/index-of s "\n" i) n)] (when kind (emit kind start i)) (emit :lit i j) (recur j nil j))
+              ;; a line comment: to its line's end
+              (at? i lc)
+              (let [j (or (str/index-of s "\n" i) n)] (when kind (emit kind start i)) (emit :lit i j) (recur j nil j))
+              ;; a block comment, nested where the language nests them
+              (at? i bo)
+              (let [j (loop [j (+ i (count bo)) d 1]
+                        (cond (>= j n) n
+                              (and nest (at? j bo)) (recur (+ j (count bo)) (inc d))
+                              (at? j bc) (if (= d 1) (+ j (count bc)) (recur (+ j (count bc)) (dec d)))
+                              :else (recur (inc j) d)))]
+                (when kind (emit kind start i)) (emit :lit i j) (recur j nil j))
+              ;; Python's triple quotes and prefixed strings
+              (and (:py L) (or (at? i "\"\"\"") (at? i "'''")))
+              (let [q (subs s i (+ i 3)) j (loop [j (+ i 3)] (cond (>= j n) n (= \\ (.charAt s j)) (recur (+ j 2)) (at? j q) (+ j 3) :else (recur (inc j))))]
+                (when kind (emit kind start i)) (emit :lit i j) (recur j nil j))
+              ;; C++'s raw string R"d(...)d" (u8R, uR, UR, LR too) and Rust's r"..." and r#"..."# (br, cr): held whole
+              (and (= c \") (pos? i) (:raw-cpp L) (= \R (.charAt s (dec i))))
+              (let [o (str/index-of s "(" i) d (subs s (inc i) (or o (inc i))) e (when o (str/index-of s (str ")" d "\"") o))
+                    j (if e (+ e (count d) 2) n)]
+                (when kind (emit kind start i)) (emit :lit i j) (recur j nil j))
+              (and (:raw-rust L) (or (= c \#) (= c \")) (pos? i) (= \r (.charAt s (dec i)))
+                   (let [k (loop [k i] (if (and (< k n) (= \# (.charAt s k))) (recur (inc k)) k))] (and (< k n) (= \" (.charAt s k)))))
+              (let [k (loop [k i] (if (= \# (.charAt s k)) (recur (inc k)) k)) h (- k i) e (str/index-of s (apply str "\"" (repeat h "#")) (inc k))
+                    j (if e (+ e 1 h) n)]
+                (when kind (emit kind start i)) (emit :lit i j) (recur j nil j))
+              ;; a string (Go's and JS's backquotes have no escapes in Go; JS's template literal is held whole)
+              (some #{c} (:quotes L))
+              (let [raw (and (= c \`) (= (:ext L) "go"))
+                    j (loop [j (inc i)] (cond (>= j n) n
+                                              (and (not raw) (= \\ (.charAt s j))) (recur (+ j 2))
+                                              (= c (.charAt s j)) (inc j)
+                                              (and (= c \") (= \newline (.charAt s j)) (not (:py L)) (not (:scm L)) (not (:clj L)) (not raw)) (inc j)
+                                              :else (recur (inc j))))]
+                (when kind (emit kind start i)) (emit :lit i j) (recur j nil j))
+              ;; a char literal: 'x' or '\...' only (a lifetime, a type variable or a prime is code)
+              (and (= c \') (or (:chr L) (:chr-quote L)))
+              (let [j (cond (:chr-quote L) (loop [j (inc i)] (cond (>= j n) n (= \\ (.charAt s j)) (recur (+ j 2)) (= \' (.charAt s j)) (inc j) (= \newline (.charAt s j)) j :else (recur (inc j))))
+                            (and (< (+ i 2) n) (not= \\ (.charAt s (inc i))) (= \' (.charAt s (+ i 2)))) (+ i 3)
+                            (and (< (+ i 1) n) (= \\ (.charAt s (inc i))))
+                            (let [k (str/index-of s "'" (+ i 2))] (if (and k (< (- k i) 12)) (inc k) nil))
+                            :else nil)]
+                (if j
+                  (do (when kind (emit kind start i)) (emit :lit i j) (recur j nil j))
+                  (if (= kind :code) (recur (inc i) kind start) (do (when kind (emit kind start i)) (recur (inc i) :code i)))))
+              ;; Scheme's #\x and Clojure's \x characters
+              (and (:scm L) (at? i "#\\")) (do (when kind (emit kind start i)) (emit :lit i (min n (+ i 3))) (recur (min n (+ i 3)) nil (min n (+ i 3))))
+              (and (:clj L) (= c \\)) (do (when kind (emit kind start i)) (emit :lit i (min n (+ i 2))) (recur (min n (+ i 2)) nil (min n (+ i 2))))
+              (= c \newline) (do (when kind (emit kind start i)) (emit :nl i (inc i)) (recur (inc i) nil (inc i)))
+              (or (= c \space) (= c \tab))
+              (if (= kind :ws) (recur (inc i) kind start) (do (when kind (emit kind start i)) (recur (inc i) :ws i)))
+              :else (if (= kind :code) (recur (inc i) kind start) (do (when kind (emit kind start i)) (recur (inc i) :code i))))))))))
+
+;; a :ws run counts as a gap between tokens when code stands on both its sides (not a line's indentation, not its end)
+(defn gaps [runs]
+  (let [v (vec runs)]
+    (set (for [k (range 1 (dec (count v)))
+               :let [[kd] (v k) [pk] (v (dec k)) [nk] (v (inc k))]
+               :when (and (= kd :ws) (#{:code :lit} pk) (#{:code :lit} nk))]
+           k))))
+
+(defn rebuild [^String s runs f]
+  (let [sb (StringBuilder.)]
+    (doseq [[k [kd a b]] (map-indexed vector runs)] (.append sb ^String (f k kd (subs s a b))))
+    (str sb)))
+
+(defn line-end-ok? [^String s runs k]
+  ;; the line before newline run K does not end in a backslash (a splice, a continuation) nor in a comment (what is written
+  ;; after it is the comment's: a doc comment's text)
+  (let [[_ a] (nth runs k) [pk pa] (when (pos? k) (nth runs (dec k)))]
+    (not (or (and (pos? a) (= \\ (.charAt s (dec a))))
+             (and (= pk :lit) (let [t (subs s pa a)] (or (re-find #"^(//|--|#|;)" t) (re-find #"(\*/|-}|\|#|\*\))$" t))))))))
+
+;; C's and C++'s directive lines (# first on a line, through its splices): a gap there takes no line comment (a newline would end
+;; the directive)
+(defn pp-runs [^String s runs L]
+  (loop [k 0 bol true in false out #{}]
+    (if (>= k (count runs)) out
+        (let [[kd a b] (nth runs k)
+              start (and bol (= kd :code) (or (= \# (.charAt s a)) (and (:modules L) (re-find #"^(?:export\s+)?(?:module|import)\b" (subs s a (min (count s) (+ a 40))))))) ; C++'s module and import lines are line-bound, as directives
+              in (or in start)
+              out (if in (conj out k) out)]
+          (cond (= kd :nl) (recur (inc k) true (and in (pos? a) (= \\ (.charAt s (dec a)))) out)
+                (= kd :ws) (recur (inc k) bol in out)
+                :else (recur (inc k) false in out))))))
+
+(defn variants [lang ^String s]
+  (let [L (langs lang) runs (scan s L) g (gaps runs) pp (if (:splice L) (pp-runs s runs L) #{})
+        cmt (cond (:block L) (str (first (:block L)) " c " (second (:block L))) :else nil)
+        eol (cond (:line L) (str " " (:line L) " c") (:block L) (str " " cmt) :else nil)
+        free (= (:at L) :free)
+        nl-ok (and free (not (:nl-semi L)) (not (#{"asm" "asm-a64"} lang)))
+        v (cond-> {}
+            true (assoc "crlf" (str/replace s "\n" "\r\n"))
+            (str/ends-with? s "\n") (assoc "nonl" (str/replace s #"\n+$" ""))
+            (:bom L) (assoc "bom" (str "\uFEFF" s))
+            true (assoc "trailws" (rebuild s runs (fn [k kd t] (if (and (= kd :nl) (line-end-ok? s runs k)) (str " \t" t) t))))
+            true (assoc "blank" (rebuild s runs (fn [k kd t] (if (and (= kd :nl) (line-end-ok? s runs k)) "\n\n" t))))
+            (and free (not= lang "python")) (assoc "tabs" (rebuild s runs (fn [k kd t] (if (g k) "\t" t))))
+            (and free cmt) (assoc "comments" (rebuild s runs (fn [k kd t] (if (g k) (str " " cmt " ") t))))
+            (and free (:block L) (nth (:block L) 2)) (assoc "nested" (rebuild s runs (fn [k kd t] (if (g k) (let [[o c] (:block L)] (str " " o " a " o " b " c " c " c " ")) t))))
+            (and nl-ok (:line L)) (assoc "linecomments" (rebuild s runs (fn [k kd t] (if (g k) (if (or (pp k) (and (:splice L) (let [[_ na] (nth runs (inc k))] (= \# (.charAt s na))))) (str " " cmt " ") (str " " (:line L) " c\n")) t))))
+            eol (assoc "eolcomments" (rebuild s runs (fn [k kd t] (if (and (= kd :nl) (line-end-ok? s runs k)) (str eol t) t))))
+            eol (assoc "unicode" (rebuild s runs (fn [k kd t] (if (and (= kd :nl) (line-end-ok? s runs k)) (str (if (:line L) (str eol " é 中 \uD83D\uDE00") (str " " (first (:block L)) " c é 中 \uD83D\uDE00 " (second (:block L)))) t) t))))
+            (:comma L) (assoc "commas" (rebuild s runs (fn [k kd t] (if (g k) " , " t)))))]
+    v))
+
+;; the control: one digit of the code changed (the forms must differ: the judge's own negative control)
+(defn control [lang ^String s]
+  (let [runs (scan s (langs lang))
+        ;; a line that # begins is a comment where :hash-start (arm64 GNU)
+        hashed? (fn [i] (and (:hash-start (langs lang)) (let [b (inc (or (str/last-index-of s "\n" i) -1))] (re-find #"^[ \t]*#" (subs s b (min (count s) (+ b 64)))))))
+        hit (first (for [[kd a b] runs :when (= kd :code) i (range a b)
+                    :let [c (.charAt s i) p (when (> i a) (.charAt s (dec i))) q (when (< (inc i) b) (.charAt s (inc i)))]
+                    :when (and (Character/isDigit c) (not (hashed? i)) (not (and p (or (Character/isLetterOrDigit p) (#{\_ \. \# \$ \@ \%} p))))
+                               (not (and q (or (Character/isLetter q) (= q \.)))))] i))]
+    (when hit (str (subs s 0 hit) (if (= \9 (.charAt s hit)) "8" (str (char (inc (int (.charAt s hit)))))) (subs s (inc hit))))))
+
+;; forms compared with their metadata (a C type, a declaration's storage), its places dropped: walk keeps each level's metadata
+(defn- with-m [y m] (if (or (seq m) (meta y)) (try (with-meta y (not-empty m)) (catch Throwable _ y)) y))
+(defn walk-m
+  "x with f applied after each level (postwalk), metadata kept and walked; the keys in drop taken out of every map of metadata"
+  [f drop x]
+  (let [w #(walk-m f drop %)
+        m (when-let [m (meta x)] (into {} (for [[k v] (apply dissoc m drop)] [k (w v)])))
+        y (cond (seq? x) (apply list (map w x))
+                (vector? x) (mapv w x)
+                (map? x) (into (if (sorted? x) (sorted-map) {}) (map (fn [[k v]] [(w k) (w v)]) x))
+                (set? x) (into #{} (map w x))
+                :else x)]
+    (f (with-m y m))))
+(defn meta-text [x] (binding [*print-meta* true] (pr-str x)))

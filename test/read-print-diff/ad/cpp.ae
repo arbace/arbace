@@ -1,0 +1,33 @@
+;; repr/cpp: a C++ file read by the native parser (no oracle; c++23, no options) in mode :full and printed back; the forms mode
+;; :lines', compared by their printing with the directives' texts without their layout (as C's). ISO-8859-1 as the reader takes it.
+(require '[arbace.repr.cpp :as rp] '[arbace.walk :as walk] '[arbace.string :as str])
+(defn- dnorm [^String t] (-> t (str/replace #"/\*.*?\*/" " ") (str/replace #"//.*" "") (str/replace #"[\s]+" " ") str/trim))
+(defn- norm [fs] (walk-m (fn [x] (if (and (seq? x) (symbol? (first x)) (#{"directive" "text" "pragma"} (name (first x)))) (with-meta (apply list (map #(if (string? %) (dnorm %) %) x)) (meta x)) x)) [:line :column :c/text :c/head :cpp/line] fs))
+(def ^:private tmp (str (System/getenv "TMPDIR") "/rpd-cpp-" (System/nanoTime)))
+(.mkdirs (java.io.File. ^String tmp))
+(defn- rd [^String s full]
+  (let [p (str tmp "/x.cpp")]
+    (spit p s)
+    (let [r (rp/read-cpp-native p "x.cpp" "c++23" [] full)]
+      (cond (:refused r) (throw (ex-info (str "refused " (name (:refused r)) ": " (:message r)) {}))
+            (seq (get-in r [:native :pp-errors])) (throw (ex-info (str "pp " (pr-str (first (get-in r [:native :pp-errors])))) {}))
+            :else r))))
+(def adapter
+  {:full (fn [s] (let [[ff forms] (rp/read-unit-text (rp/unit-text (rd s true)))]
+                   (String. (.getBytes ^String (rp/print-cpp ff forms) "ISO-8859-1") "UTF-8")))
+   :forms (fn [s] (:forms (rd s false)))
+   :eq (fn [a b] (= (meta-text (norm a)) (meta-text (norm b))))
+   :probes {"empty" "" "comment-only" "// c\n" "comment-nonl" "// c" "bom" "\uFEFFint x;\n" "splice" "in\\\nt x;\n"
+            "unicode-id" "int \u00e9t\u00e9 = 1;\n" "num-sep" "int x = 1'000'000;\n" "num" "auto d = 0x1.8p3; auto l = 0b101uLL;\n"
+            "raw-string" "const char *r = R\"x(a)\"b)x\";\n" "raw-string-nl" "const char *r = R\"(a\nb)\";\n"
+            "raw-string-splice" "const char *r = R\"(a\\\nb)\";\n" "digraphs" "int a<:2:> = <%1,2%>;\n"
+            "udl" "unsigned long long operator\"\"_k(unsigned long long v) { return v; }\nauto k = 3_k;\n"
+            "nested-comment" "/* a /* b */ int x;\n"}})
+(def adapter (assoc adapter :ntext (fn [a] (meta-text (norm a)))))
+;; :cpp/macro (the text of a line a macro expands in) without its layout, as a directive's
+(def ^:private norm0 norm)
+(defn- norm [fs] (walk-m (fn [x] (if (and (meta x) (string? (:cpp/macro (meta x)))) (vary-meta x update :cpp/macro dnorm) x)) [] (norm0 fs)))
+(def adapter (assoc adapter :eq (fn [a b] (= (meta-text (norm a)) (meta-text (norm b)))) :ntext (fn [a] (meta-text (norm a)))))
+;; a module or import line whose comment holds a ; (read-print-diff-1224): its forms those of the line without the comment
+(def adapter (assoc adapter :pairs {"module-semi" ["module /* ; */ foo;\nimport <vector> /* ; */;\nint x = 1;\n" "module foo;\nimport <vector>;\nint x = 1;\n"]
+                                    "export-semi" ["export /* ; */ module /* ; */ foo;\nexport /* ; */ import /* ; */ bar;\nint x = 1;\n" "export module foo;\nexport import bar;\nint x = 1;\n"]}))
