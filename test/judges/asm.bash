@@ -56,4 +56,7 @@ judge "rule 3: x86i's prog/b recorded :cpu-differs fails now as :timeout" "$([ "
 judge "control: x86i's run as recorded" "$([ "$(cmpj "$xj" asm.x86i-judge '[["prog/a" :pass ""] ["prog/b" :cpu-differs ""]] [["prog/a" :pass ""] ["prog/b" :cpu-differs ""]]')" = 0 ]; echo $?)"
 judge "rule 3: a64i's prog/b recorded :cpu-differs fails now as :timeout" "$([ "$(cmpj "$aj" asm.a64i-judge '[["prog/a" :pass ""] ["prog/b" :timeout ""]] [["prog/a" :pass ""] ["prog/b" :cpu-differs ""]] true')" != 0 ]; echo $?)"
 judge "control: a64i's run as recorded" "$([ "$(cmpj "$aj" asm.a64i-judge '[["prog/a" :pass ""] ["prog/b" :cpu-differs ""]] [["prog/a" :pass ""] ["prog/b" :cpu-differs ""]] true')" = 0 ]; echo $?)"
+# memo-sweep-1224: a form edited in mode :full prints as edited, also where the old print's 32-bit hash is the new one's (its mutant)
+ARBACE_PATH=$here/test:$apath "$exe" -m asm.kept-test > "$scratch/kept.out" 2>&1; rc=$?; grep '^FAIL' "$scratch/kept.out"
+judge "mode :full: an edited form is not printed as its kept text (asm.kept-test)" "$rc"
 judges_end

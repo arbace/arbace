@@ -1,15 +1,14 @@
 /* ci-run verdict: exit 0. __has_builtin agrees with ci's builder (queue 854's fix round): a program that tests
-   __has_builtin (NAME) before calling NAME takes the call where ci answers 1 and the fallback where it answers 0, and
-   ci never answers 1 for a builtin its builder refuses (the program would be refused). ci's answers are gcc 15.2's
+   __has_builtin (NAME) before calling NAME takes the call where ci answers 1 and the fallback where it answers 0. ci's answers are gcc 15.2's
    (c/target/has.tsv, which bin/repr-c target oracle found equal to gcc's; gcc's names_builtin_p, gcc/c/c-decl.cc: 1 for
    every builtin function gcc declares), so the builder builds the builtins gcc answers 1 for:
    __builtin_extract_return_addr and __builtin_frob_return_addr (the address unchanged on x86-64), __builtin_ia32_pause
    (no effect on the program's state), __builtin_LINE (the call's line), __builtin__Exit (musl's _Exit);
    __builtin_complex (unguarded: gcc's keyword, which __has_builtin answers 0 for); __builtin_return too (the value
-   __builtin_apply's block holds: builtin-return.c). The names ci refuses answer 0 and take the fallback: one gcc has no builtin of
-   (__builtin_frobnicate), and a builtin ci has no implementation of (__builtin___memcpy_chk: musl has no __memcpy_chk), which
-   gcc answers 1 for (has.tsv holds only the names the corpora probe, 0 for the rest) and expands itself: the fallback computes
-   what the builtin does, so gcc's output is ci's. Not here: __builtin_roundeven, whose call gcc can't link on musl
+   __builtin_apply's block holds: builtin-return.c). A name gcc has no builtin of
+   (__builtin_frobnicate) answers 0 and takes the fallback. Since c-front-silent-1224 ci answers 1 wherever gcc does, for a builtin its
+   builder refuses too: the program is then refused by name, where it took the fallback in silence; __builtin___memcpy_chk, which gcc
+   expands, is built (memory-checked.c). Not here: __builtin_roundeven, whose call gcc can't link on musl
    (has-builtin-nolink.c), and
    __builtin_has_attribute (gcc answers 1; its operand is an attribute, ci does not evaluate it: refused). gcc 15.2's
    run is owed to the oracle tier (bin/ci record-ref --corpus ci-run --only has-builtin-agrees.c). The program checks
@@ -58,8 +57,7 @@ main (void)
   flag ("LINE answers 0", 0, 1);
 #endif
 
-  /* the names ci refuses answer 0 and take the fallback, which computes what the builtin would (gcc answers 1 for
-     __builtin___memcpy_chk and takes it: the same output); a 1 from ci would have its builder refuse the program */
+  /* a name gcc has no builtin of answers 0; __builtin___memcpy_chk answers 1, as gcc's */
 #if __has_builtin (__builtin_frobnicate)
   flag ("frobnicate", __builtin_frobnicate (1), -1);
 #else

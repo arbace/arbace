@@ -197,36 +197,37 @@
 (defn- unscope [^String nm] (let [i (.indexOf nm "::")] (if (neg? i) [nil nm] [(subs nm 0 i) (subs nm (+ i 2))])))
 (defn- bare [^String n] (if (and (> (count n) 4) (str/starts-with? n "__") (str/ends-with? n "__")) (subs n 2 (- (count n) 2)) n))
 
+(def ^:private group-of
+  "A dialect's groups [STANDARDS NAMES] by name: {name standards}."
+  (memoize (fn [groups] (into {} (for [[stds ns] groups n ns] [n stds])))))
+
 (defn answer
-  "The dialect's answer to `op(nm)` (c/target/dialect.edn's rules)."
+  "The dialect's answer to `op(nm)` (c/target/dialect.edn's rules): [value standards], the standards those whose answer is 0 instead."
   [dl ^String op ^String nm]
   (let [std (set (:c23-attributes dl)) gnu (set (:gnu-attributes dl)) clang (set (:clang-attributes dl))
         sv (:c23-attribute-version dl)
         [scope n] (unscope nm) n (bare n) scope (when scope (bare scope))
-        attr (fn [cpp?]
-               (cond (nil? scope) (cond (and (gnu n) (std n)) sv (gnu n) 1 :else 0)
-                     (= scope "gnu") (if (gnu n) 1 0)
-                     (and cpp? (= scope "clang")) (if (clang n) 1 0)
-                     :else 0))]
-    (case op
-      "__has_c_attribute" (cond (nil? scope) (if (std n) sv 0)
-                                (= scope "gnu") (if (gnu n) 1 0)
-                                (= scope "clang") (if (clang n) 1 0)
-                                :else 0)
-      "__has_attribute" (attr false)
-      "__has_cpp_attribute" (attr true)
-      "__has_builtin" (let [lib (set (:library-builtins dl))]
-                        (if (or ((set (:builtins dl)) nm) (lib nm)
-                                (and (str/starts-with? nm "__builtin_") (lib (subs nm 10))))
-                          1 0))
-      "__has_feature" (if ((set (:features dl)) nm) 1 0)
-      "__has_extension" (if (or ((set (:features dl)) nm) ((set (:extensions dl)) nm)) 1 0)
-      0)))
+        attr (fn [plain] (cond (nil? scope) (cond (std n) sv (gnu n) plain :else 0)
+                               (= scope "gnu") (if (gnu n) 1 0)
+                               (= scope "clang") (if (clang n) 1 0)
+                               :else 0))
+        in (fn [groups n] (if-let [z ((group-of groups) n)] [1 z] nil))]
+    (or (case op
+          "__has_c_attribute" [(attr 0) #{}]
+          ("__has_attribute" "__has_cpp_attribute") [(attr 1) #{}]
+          "__has_builtin" (or (in (:builtins dl) nm) (in (:library-builtins dl) nm)
+                              (when (and (str/starts-with? nm "__builtin_") ((group-of (:library-builtins dl)) (subs nm 10))) [1 #{}]))
+          "__has_feature" (in (:features dl) nm)
+          "__has_extension" (when ((set (:extensions dl)) nm) [1 #{}])
+          nil)
+        [0 #{}])))
 
 (defn has-tsv [dl ^String probes]
   (let [ps (for [l (str/split-lines (slurp probes)) :when (and (not (str/blank? l)) (not (str/starts-with? l "#")))]
              (vec (take 2 (str/split l #"\t"))))]
-    (str (str/join "\n" (sort (distinct (for [[op nm] ps] (str op "\t" nm "\t" (answer dl op nm)))))) "\n")))
+    (str (str/join "\n" (sort (distinct (for [[op nm] ps :let [[v z] (answer dl op nm)]]
+                                          (str op "\t" nm "\t" v (when (seq z) (str "\t" (str/join "," (sort z)))))))))
+         "\n")))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; commands
