@@ -66,7 +66,13 @@ static const char *const want[] = {
   "s.y << 99                    other   size 16  0", "s.y * 2                      other   size 16  12",
   "(U)(s.y - 10 >> 90)          ullong  size 8  3ff", "s.y + s.x                    other   size 16  1",
   "s.y + (unsigned __int128)1   u128    size 16  a", "s.u33 * s.y                  other   size 16  2d", "4 4", "4 4", "3 4", "1 9", "4 8", "4 9",
-  "4 7", "2 8", "2 9", "2 7", "2 8", "2 9", "1",
+  "4 7", "2 8", "2 9", "2 7", "2 8", "2 9", "1", "-(0, s.u20)                  int     size 4  fffffffffffffff7",
+  "~(0, s.u20)                  int     size 4  fffffffffffffff6", "(0, s.u20) << 18             int     size 4  240000",
+  "(0, s.u20) - (0, s.u20) - 1  int     size 4  ffffffffffffffff", "+(0, s.u20)                  int     size 4  9",
+  "-(s.u20 = 7)                 int     size 4  fffffffffffffff9", "~({ s.u20; })                int     size 4  fffffffffffffff8",
+  "s.b - (unsigned _BitInt(40))3 other   size 8  ffffffffff", "(unsigned _BitInt(40))3 - s.b other   size 8  1",
+  "_Generic(s.b + (unsigned _BitInt(40))1, unsigned _BitInt(40): 1, default: 0) int     size 4  0",
+  "_Generic((unsigned _BitInt(40))1 + s.b, unsigned _BitInt(40): 1, default: 0) int     size 4  0",
 };
 static int line, bad;
 static void out(const char *f, ...) { char b[300]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
@@ -78,7 +84,7 @@ struct s { U b:40; S i:40; unsigned long l:40; U w:64; U u33:33; U u20:20; unsig
 #define P(x) out("%-28s %-7s size %d  %llx", #x, G(x), (int)sizeof(typeof(x)), (U)(x))
 #define Q(x) out("%-28s %-7s %llx", #x, G(x), (U)(x))
 int va(int n, ...) { va_list a; va_start(a, n); U u = va_arg(a, U); int k = va_arg(a, int); va_end(a); out("va %llx %d", u, k); return 0; }
-long lf(long x) { return x; } double df(double x) { return x; } 
+long lf(long x) { return x; } double df(double x) { return x; }
 static int f(struct s *p, int n) { p->b = 2; switch (p->b - n) { case -1: return 1; case -9 ... -5: return 2; case 0: return 3; default: return 4; } }
 static int g(struct s *p, int n) { p->b = 2; if (n > 3) goto in;
   switch (p->b - n) { case -1: for (;;) { n--; if (n < 0) return 10 + n; case 5: in: n -= 2; } default: return 4; } }
@@ -91,12 +97,14 @@ int main(void) { struct s s = {2, -5, 3, 4, 5, 6, 7, -8, 9, A, 1}; struct s *p =
  typeof(s.b + 0) t = -1; P(t); P(t + 1); P(t - 1); P(t + 1u); P(t + 1l); typeof(t) *tp = &t; P(*tp + 1); *tp += 2; P(t); t = -1; t++; P(t); t--; P(t); typeof(t) ar[2] = {-1, 2}; P(ar[0] + 1); P(sizeof ar); P(_Alignof(typeof(t)));
  __auto_type z = s.b - 3; P(z); P(z + 5); auto y = s.b; P(y); P(y - 3); const auto cz = s.b - 3; P(cz + 5);
  P(__builtin_choose_expr(1, s.b - 3, 0)); P(_Generic(s.b - 3, default: s.b - 3) + 5); P(s.b == -1); P((s.b = -1) == -1); s.b = 2; P(s.b - 3 == -1); P(s.b - 3 > 0xffffffffffull); P(s.b - 3 == 0xffffffffffull); P(s.i - 6 < s.b); P(s.i < 1u);
- va(0, s.b - 3, 7); va(0, s.b - 3, 8); out("pf %llx %lx", s.b - 3, s.l - 4); P(lf(s.b - 3)); out("%g %g", df(s.b - 3), (float)(s.b - 3) + 1.5); P((int)(s.b - 3)); P((S)(s.b - 3)); P((_Bool)(s.b - 2)); P((unsigned _BitInt(39))(s.b - 3)); P((U)(char)(s.b - 3)); 
- U big = 1; big += s.b - 3; P(big); int si = 1; si += s.b - 3; P(si); si = 1; si *= s.b - 3; P(si); double dd = 1; dd += s.b - 3; out("%g", dd); s.i = s.b - 3; Q(s.i); s.b = s.i - 1; Q(s.b); 
+ va(0, s.b - 3, 7); va(0, s.b - 3, 8); out("pf %llx %lx", s.b - 3, s.l - 4); P(lf(s.b - 3)); out("%g %g", df(s.b - 3), (float)(s.b - 3) + 1.5); P((int)(s.b - 3)); P((S)(s.b - 3)); P((_Bool)(s.b - 2)); P((unsigned _BitInt(39))(s.b - 3)); P((U)(char)(s.b - 3));
+ U big = 1; big += s.b - 3; P(big); int si = 1; si += s.b - 3; P(si); si = 1; si *= s.b - 3; P(si); double dd = 1; dd += s.b - 3; out("%g", dd); s.i = s.b - 3; Q(s.i); s.b = s.i - 1; Q(s.b);
  U r; P(__builtin_add_overflow(s.b, 5, &r)); P(r); P(__builtin_add_overflow_p(s.b, 1, (U)0)); P(__builtin_popcountll(s.b - s.b - 1)); P(__builtin_clzll(s.b)); P(__builtin_clzg(s.b)); P(__builtin_clzg(s.b + 0)); P(__builtin_popcountg(s.b + 0)); P(__builtin_types_compatible_p(typeof(s.b + 0), U)); P(__builtin_types_compatible_p(typeof(s.b + 0), typeof(s.b + 1))); P(__builtin_types_compatible_p(typeof(s.b + 0), typeof(s.l + 1)));
- U arr[4] = {10, 11, 12, 13}; s.b = 2; P(arr[s.b]); P(*(arr + s.b)); P(*(arr + 3 - (s.b - 1))); P(arr[s.b - 3 + 2]); P((long)((char *)0 + (s.b - 3))); P((long)(void *)(s.b - 3)); 
+ U arr[4] = {10, 11, 12, 13}; s.b = 2; P(arr[s.b]); P(*(arr + s.b)); P(*(arr + 3 - (s.b - 1))); P(arr[s.b - 3 + 2]); P((long)((char *)0 + (s.b - 3))); P((long)(void *)(s.b - 3));
  switch (s.b - 3) { case -1: out("case -1"); break; default: out("default"); } switch (s.b) { case 0x10000000002ull: out("wrapped 2"); break; case 3: out("3"); break; default: out("default"); }
  for (typeof(s.b + 0) k = -2, n = 0; k + 1 != 0 && n < 5; k++, n++) P(k); while (s.b - 2) out("no"); if (s.b - 3 + 1) out("yes"); P(s.b - 3 && 1);
  P(s.x << 1); P(s.x * s.x); P(s.y << 99); P(s.y * 2); P((U)(s.y - 10 >> 90)); P(s.y + s.x); P(s.y + (unsigned __int128)1); P(s.u33 * s.y);
  for (int n = 0; n < 12; n++) out("%d %d", f(&s, n), g(&s, n)); s.i = -5; out("%d", h(&s));
+ s.u20 = 9; P(-(0, s.u20)); P(~(0, s.u20)); P((0, s.u20) << 18); P((0, s.u20) - (0, s.u20) - 1); P(+(0, s.u20)); P(-(s.u20 = 7)); P(~({ s.u20; }));
+ P(s.b - (unsigned _BitInt(40))3); P((unsigned _BitInt(40))3 - s.b); P(_Generic(s.b + (unsigned _BitInt(40))1, unsigned _BitInt(40): 1, default: 0)); P(_Generic((unsigned _BitInt(40))1 + s.b, unsigned _BitInt(40): 1, default: 0));
  return bad ? 1 : 0; }
