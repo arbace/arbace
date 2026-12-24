@@ -1169,6 +1169,11 @@ default arguments (`member-qualifiers.cpp`); members that differ by `&`, `&&`, c
 template deep, and an explicit specialization `template <> template <> int A<char>::M<char>::g()`. A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
 typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`). The call of an object takes the operators
 of its class only, and an operator's unqualified lookup ignores member functions (`operator-lookup.cpp`).
+A judgement kept for the next question -- a concept's satisfaction, a partial specialization's constraints, a conversion through a
+constructor or conversion template -- is final: one about a class not finished yet is given and asked again, and a template's own signature
+that does not analyze is no failure of whoever asks first (`asked-early.cpp`, `hdr-iterator-concepts.cpp` and its questions reversed).
+`CPP_NO_MEMO=1` keeps none, the control: the forms are the same with and without. `sizeof` and `alignof` of a class not defined yet are
+ill-formed, a substitution's failure.
 An array declared without a bound has the one its completing declaration, its definition outside the class template or its explicit
 specialization gives, a pack's elements and elided braces counted, and `sizeof` of one never completed is refused (`array-bounds.cpp`; the
 checker's r31-array-bounds.C). `template <class T> int M<T>::b[][2] = {1, 2, 3, 4}` has 16 bytes, clang++'s answer and the standard's; g++
@@ -1199,6 +1204,16 @@ table pointer. A primary base brings its own alignment, not a pointer's. A base 
 (clang++ steps by the lowered one). A class is no POD, its tail reused by a derived class, when it declares a constructor, gives a member an initializer, has a [[no_unique_address]]
 member, or provides a destructor or a copy assignment (one defaulted where it is declared does not count). A [[no_unique_address]] member with virtual bases takes their bytes too.
 An empty class of alignas(8) has 8 bytes. A member's own packed on a type made of a template's argument, no pointer, is ignored.
+
+**The generator's own constants are read under the analysis's state** (cpp-span-assign-1224; test/cpp/selftest/silent/const-again.cpp). A branch's or a switch's constant
+in the IR, and a static object's initializer, are folded while the code is written; a const variable is read there by its initializer analyzed again, in its own scope.
+That initializer may name a template's specialization, make a closure or call a builtin, `const bool b = X<T>::n == 4 && x > 2; if (b)`: the program's :state holds the
+templates and the counters for it. Without them such a unit was a crash, libstdc++'s floating_to_chars.cc among them.
+
+**Three picks of cpp-span-assign-1224.** `n > cap` whose operands have no operator of their own is the built-in operator, never `(n <=> cap) > 0`: where a built-in <=> applies
+so does the operator itself, which is no rewritten candidate ([over.match.best]/2.8). A member's object binds a reference ([over.match.funcs]/4): its const makes it worse than
+another reference without it, not than a parameter by value; where no function is best by the standard, the one g++ takes with its warning is taken (clang++ refuses). A constant
+variable that a conditional or a comma may name is no odr-use when the whole is read ([basic.def.odr]/4): `c ? k : S::m` needs no definition of S::m.
 
 **Refusals and limits of cpp-silent-1224.** A class of `ms_struct` layout with bit-fields is refused by name (before, laid out by the
 Itanium rules: ms-struct.cpp's 4 bytes, g++'s and clang's 12); without bit-fields it is taken, laid out by the Itanium rules.
@@ -1266,12 +1281,23 @@ unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 
 such a function ends its block with `unreachable`, as clang's EmitCall writes it, and ends a constant switch's case. A virtual call
 does not, whichever the spelling, since its overrider may return: g++ 15.2 prints `40` and `43` for
 `struct B { [[noreturn]] virtual void f(); }; struct C : B { void f() override { p(40); } };` called through a `B &` (clang++
-23 does too for `[[noreturn]]`, and dies after 40 for GNU's attribute; `silent/dead-case-virtual-*`). The checker stays blind to the
-standard spelling (sema's noreturn-node? keeps the old pattern under the checker), and that gives g++'s verdict by accident: g++
-refuses a `[[noreturn]]` function as the argument of a parameter typed as a pointer to a non-returning function (a typedef declared
-with GNU's noreturn, template/pr34938-1.C's), and template.ae's noret-check! would take it once it saw the attribute
-(`test/cpp/selftest/noreturn/`). A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
-declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first declaration must say it) is not given.
+23 does too for `[[noreturn]]`, and dies after 40 for GNU's attribute; `silent/dead-case-virtual-*`). The checker keeps its old
+pattern, blind to the standard spelling, and it no longer matters there: g++ 15.2 refuses every function as the argument of a
+parameter typed as a pointer to a non-returning function (a typedef declared with GNU's noreturn, template/pr34938-1.C's): a
+specialization, GNU's noreturn, the standard one and a plain function alike, as `S<g>` of `template <fptr> struct S` and
+through `bar<g>` and `&bar<g>`. template.ae's noret-check! refuses always where the argument is a function's name, plain or
+with & (main's review of fd51800e90; it had taken GNU's spelling; clang++ 23 takes that one and refuses the others;
+`test/cpp/selftest/noreturn/`). Still taken where g++ refuses: `S<(g)>`, a cast of the function, `S<0>`, a constexpr pointer to it
+and a default argument that is one. A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first
+declaration must say it) is not given.
+
+**An alignment's expression (cpp-alignas-1224).** The argument of alignas and of GNU's aligned is read by its text (a number, a type, the
+names and operators the text's evaluator knows) and, where that fails, by the expression, which the parser keeps on the attribute's node
+(`:_ae`): `alignas(sizeof 0)`, `alignas(sizeof x.l * 2)`, `alignas(8 * sizeof T())` in a template (`test/cpp/selftest/alignas/`,
+`silent/alignas-expr`). The text's evaluator reads sizeof's operand in parentheses only, so the checker had dropped the member
+(`cpp2a/bit-cast12.C`: "too many initializers") and the code generator refused it. An argument that surely is no constant (`alignas(x)` of a
+variable, a call of a function that is not constexpr, a floating literal) is refused, "requested alignment is not an integer constant"; the
+declaration had been dropped in silence.
 
 **Function types by another road (cpp-decltype-function-1224).** A declarator whose type is a function type by another road than a
 function declarator of its own declares a function ([dcl.fct]/16), as g++ and clang++ make it: `decltype(f) g;` of a function f
@@ -1302,6 +1328,12 @@ which g++ and clang++ take, main's run); a header's such declaration is not take
 so dropped as a header's refused declaration is; an explicit specialization's member so declared (`template<> decltype(nf)
 S<int>::g;`, what `template<> int S<int>::g(int);` declares, which we take; g++ and clang++ take both, main's run) is taken for a static
 data member's and refused, "no static member g"; the checker is unchanged. Built as recommended, not ruled by the user.
+
+**Enumerations over bool** (cpp-enum-bool-1224). A value cast to `enum E : bool` is first converted to bool ([expr.static.cast]/10, CWG 2338): `(E)2` and
+`(E)256` are true, as clang++ 23.1.5 has them. g++ 15.2 keeps the low bit, and the code generator had done so too, while its constant evaluation said 1. A floating
+value is truncated, as in both compilers: `(E)0.5` is false, and from 2 on no constant. The checker refuses for every enumeration what both compilers refuse and it
+took in silence: a cast from a pointer or `nullptr`, `op=` and `++` or `--` without an operator of the program's; and `enum E : bool { A = 2 }`. Rows:
+`test/cpp/selftest/silent/enum-bool.cpp`, `test/cpp/selftest/enum-bool/` (by `enum-bool-diag.sh`).
 
 ## 16. Coverage
 
