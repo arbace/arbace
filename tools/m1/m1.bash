@@ -3,10 +3,10 @@
 # the source's bytes, the crop's own lowered representation's, the core's as text and as .aeb, and the operations by dialect
 # (test/core/m1.ae, namespace core.m1). A measurement: nothing here is a check or a gate step.
 #
-#   test/core/m1.bash list CROP      CROP's essential corpus as core.m1's list, .tmp/m1/CROP.list (making its inputs where the
+#   tools/m1/m1.bash list CROP      CROP's essential corpus as core.m1's list, .tmp/m1/CROP.list (making its inputs where the
 #                                    crop's tools make them: Scheme's dumps, OCaml's Lambda, C's node programs, Java's units)
-#   test/core/m1.bash measure CROP   the list measured, .tmp/m1/CROP.tsv (log .tmp/m1/CROP.log)
-#   test/core/m1.bash table [CROP...] the tables (markdown) of the measured crops
+#   tools/m1/m1.bash measure CROP   the list measured, .tmp/m1/CROP.tsv (log .tmp/m1/CROP.log)
+#   tools/m1/m1.bash table [CROP...] the tables (markdown) of the measured crops
 #
 # The crops and their essential corpora:
 #   c        test/c/essential-check.txt, built and raised as bin/core-kernel flat does (arbace.kernel.flat units): the source,

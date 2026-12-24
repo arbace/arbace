@@ -9459,7 +9459,7 @@ with it); round trips stay exact.
 ### 16.15 M1's questions ruled: CR6-Q1 (b), CR6-Q2 (a), CR6-Q3 (b) (queue 783, branch cr6-q1q3-783-1218 from 097134648, this host: arm64, stage 0, light runs)
 
 The questions are doc/core/M1-QUESTIONS.md's (queue 769a, branch `mac/core-m1q-769-1218` at d9fb599cf, not on this
-branch's base; M1's measurement, queue 750, is `test/core/m1.bash` with `test/core/m1.ae`: `test/core/m1.bash list CROP`, then `measure CROP`, then `table CROP...`,
+branch's base; M1's measurement, queue 750, is `tools/m1/m1.bash` with `test/core/m1.ae`: `tools/m1/m1.bash list CROP`, then `measure CROP`, then `table CROP...`,
 .tmp/m1/ its output). **The user ruled them on 2026-12-18: CR6-Q1 (b),
 CR6-Q2 (a), CR6-Q3 (b).**
 
@@ -9482,7 +9482,7 @@ committed texts held deeper lines and are reprinted, their lines' text after the
 35,742), `c-sample-units.core` (48; 38,086 now 37,002), `haskell_sample.core` (42; 46,676 now 46,446) and
 `test/core/bound/mixed.core` (48; 37,974 now 36,846). The other fourteen committed `.core` texts print the same bytes.
 
-**The proof** (scratch, not committed: the lists of M1's corpora as `test/core/m1.bash list` makes them; each program lowered as M1 lowers it, C's raised flat unit read from its `.core`). Each program's unit
+**The proof** (scratch, not committed: the lists of M1's corpora as `tools/m1/m1.bash list` makes them; each program lowered as M1 lowers it, C's raised flat unit read from its `.core`). Each program's unit
 printed whole by the printer and read back; split (C: `arbace.kernel.units`, else `arbace.kernel.munits`); each unit printed and
 read back; the read-back units encoded to the program's `.aeb`. Run once with the printer before the cap and once after, the
 same code otherwise:
