@@ -1939,6 +1939,21 @@
           (throw (ex-info (str "codegen: narrowing conversion of '" (str/trim t) "' to the template parameter's type in a converted constant expression")
                           {:codegen/refused :narrowing :cx/sure-drop true})))))))
 
+;; cpp-narrow-targs-1224 (the checker): [temp.arg.nontype]/1, a non-type argument is a converted constant expression of its parameter's type: sema's
+;; cce-fault, by the expression the parser kept (a main file's). One that names a template's parameter narrows to bool in silence in g++ 15.2
+;; (`template<int n> struct R { Z<n> z; }; R<2> r;`; clang++ refuses it), so it isn't told.
+(declare arg-node)
+(defn- cx-cce-node! [scope n text pt & [at]]
+  (when (and (sema/checking?) (map? n) (map? pt) (or (abi/integral? pt) (abi/enum? (abi/unq pt))))
+    (try (sema/cce-check! scope n pt "a template argument" {:throw true :values? true :at at})
+         (catch arbace.lang.ExceptionInfo x
+           (when-not (and (= :narrowing (:codegen/refused (ex-data x))) (= :bool (abi/bn (abi/unq pt)))
+                          (some (fn [w] (some #(and (= :tparams (:kind %)) (.get ^java.util.HashMap (:names %) w)) (take-while some? (iterate :parent scope))))
+                                (distinct (re-seq #"[A-Za-z_]\w*" (str text)))))
+             (throw x))))))
+(defn- cx-cce-arg! [scope f pt]
+  (when-not (and (boolean? f) (map? pt) (= :bool (abi/bn (abi/unq pt)))) (let [[n at] (or (sema/cx-text-node (str "ntt:" (pr-str f))) [(arg-node f)])] (cx-cce-node! scope n (pr-str f) pt at))))
+
 (declare template-arg-of)
 (defn- cx-transparent-alias
   "cpp-tpl2 (the checker): an alias template whose type is its target template's specialization by the alias's own parameters
@@ -3063,6 +3078,8 @@
         (binding [*noret-param* (when-let [q (and (sema/checking?) (string? (:qt p)) (re-matches #"\s*([A-Za-z_]\w*)\s*" (:qt p)))]
                                   (when (some :gnu-noreturn (try (sema/lookup (or pscope scope) (second q)) (catch arbace.lang.ExceptionInfo _ nil)))
                                     (second q)))]
+          (when (and (sema/checking?) (integer? f) (abi/ptr? pt)) ; (cpp-narrow-targs-1224: `IP<0>`, whatever decl-arg takes the number for)
+            (throw (ex-info "codegen: could not convert an expression of type int to a pointer in a converted constant expression" {:codegen/refused :conversion :cx/sure-drop true})))
           (if (or (sema/checking?) (not (abi/ptr? pt)) (dependent? pt))
             (decl-arg scope pt f)
             ;; (cpp-diff-3-1223: an array, its element's or a member's address, and a constant pointer otherwise written, by its value)
@@ -3079,6 +3096,7 @@
             (cx-class-object-arg scope f pt)
             (cx-member-pointer-arg scope f pt)
             (do (cx-value-arg-text! f pt)
+                (cx-cce-arg! scope f pt)
                 (value-arg (if-some [c (cx-class-targ scope f pt)] c (const-arg scope f)) (:name p) pt)))))))
 
 (defn- node-arg
@@ -3086,6 +3104,7 @@
   [scope p n]
   (cond
     (get-in n [:type :qualType]) (sema/resolve-type scope (get-in n [:type :qualType]))
+    (and (sema/checking?) (cx-cce-node! scope (or (first (kids n)) (:_x n)) "" (param-type scope p))) nil
     (contains? n :value) (value-arg (let [v (:value n)] (if (boolean? v) (if v 1 0) (long v))) (:name p) (param-type scope p))
     ;; (cpp-last-e: the parser's elements of a pack, :_elems, `template<> struct mv<int>` of `template<class... T>`, [temp.expl.spec]/1)
     (:isPack n) {:pack (mapv #(node-arg scope (dissoc p :pack) %) (or (:_elems n) (filter (fn [k] (= "TemplateArgument" (:kind k))) (kids n))))}
@@ -3203,6 +3222,7 @@
                     :else
                     (value-arg (binding [sema/*cutoff* Long/MAX_VALUE]
                                  (cx-placeholder-default-check! s p d t)
+                                 (when (map? d) (cx-cce-node! s d (#'sema/node-text d) (param-type ts p)))
                                  ;; (cpp-tpl2, the checker: an integer literal default of a pointer parameter, decl-arg's rule)
                                  (when (and (sema/checking?) (map? d) (= "IntegerLiteral" (:kind d)) (abi/ptr? (abi/unq (param-type ts p))))
                                    (throw (ex-info "codegen: could not convert an expression of type int to a pointer in a converted constant expression"
@@ -9203,6 +9223,11 @@
               (when-let [vid (some #(when (= nm (:name (sema/var* %))) %) (:statics (abi/cls cid)))]
                 (upd-var! vid assoc :explicit-inst-req true)
                 (when-not (:defined (sema/var* vid)) (upd-var! vid assoc :pending-def true))))))
+        ;; (cpp-narrow-targs-1224, the checker: a class's, `template struct P<2>;`, its arguments)
+        (when (and (sema/checking?) (not (:_extern n)) (not (sema/header-node? n)))
+          (when-let [[_ t] (re-matches #"(?s)\s*(?:class|struct|union)\s+(.*?)\s*" (str (:_text n)))]
+            (try (sema/resolve-type scope t)
+                 (catch arbace.lang.ExceptionInfo x (when (str/includes? (str (ex-message x)) " in a converted constant expression") (throw (ex-info (ex-message x) (assoc (ex-data x) :cx/node n))))))))
         (cx-explicit-var-type! scope n)
         ;; (cpp-sema-tmpl, the checker: [temp.explicit]/? , an explicit instantiation of a variable template's specialization,
         ;; `template int v2a<int>;`, instantiates it: its placeholder deduced and checked, var-template-inst's; cpp2a/concepts-var-templ2.C)
