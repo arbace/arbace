@@ -409,6 +409,20 @@ static void t27(void) {
   R(a[1], a[P()] = 0 ? (V(), g) : (V2(), ({ int k = g; k + 1; })));
   R(a[1], a[P()] = ({ (V(), T0); }).x);
 }
+/* the arm of a condition whose text does not show the constant it is */
+static void t28(void) {
+  R(a[1], a[P()] = !0 ? (V(), g) : (V2(), g));
+  R(a[1], a[P()] = (3 && 2 > 1) ? (V(), g) : (V2(), h));
+  R(a[1], a[P()] = by((0 || !1) ? (V(), T0) : (V2(), T1)));
+  R(a[1], a[P()] = (!1 ? T1 : (V(), T0)).x);
+  R(a[1], a[P()] = !1 ?: (V(), g));
+}
+/* the arm left out reads a local */
+static void t29(void) {
+  int k = V();
+  R(a[1], a[P()] = 1 ? (V(), g) : k);
+  R(a[1], a[P()] = (3 && 2 > 1) ? ({ a[2] = 0; a[P()] = (V(), g); 5; }) : k);
+}
 /* a local's: one whose address the program takes is what the place left in it, any other its own */
 static int Q(int *p) { strcat(tr, "Q"); *p = 7; return 1; }
 static int self(int d) {
@@ -432,6 +446,6 @@ static void locals(void) {
   R(a[1], t = (struct s){1, 1}, a[Q(&t.x)] = by(t) + 1);
 }
 int main(void) {
-  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); t26(); t27(); locals(); self(0);
+  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); t26(); t27(); t28(); t29(); locals(); self(0);
   return 0;
 }

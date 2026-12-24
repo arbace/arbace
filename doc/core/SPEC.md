@@ -36303,7 +36303,8 @@ random programs ask what nobody did. The core gives one answer or the roads diff
 - **Random assignments** (`test/core/diff/order.py`, `c-diff --family order`; order-random-1224): a program is 40 assignments, each a
   function of its own on objects set afresh, whose place and value see each other's effects: calls that change what is read, in
   callee, arguments, subscripts and conditions, inner assignments and `++`, compound ones, members of returned structures,
-  bit-fields, volatile objects. It prints the calls in the order they ran and every object. The order is gcc's choice (doc/c/SPEC.md
+  bit-fields, volatile objects; seeds over 1000 add parts of nested structures and arrays, and arms that a constant condition or
+  `_Generic` chooses. It prints the calls in the order they ran and every object. The order is gcc's choice (doc/c/SPEC.md
   §13.3, whose named limits the generator leaves out), so the oracle is -O0 and -O2; the sanitizer's build orders otherwise and need
   only end with 0. The unit of judgement is an assignment: one the two disagree on, or a road refuses by name, is left out and
   counted, and a run lists each that differs with gcc's line and the road's. No part of `all`. Five programs are kept:

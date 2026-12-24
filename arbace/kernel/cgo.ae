@@ -1416,6 +1416,16 @@
         (swap! *f* update :folds (fnil inc 0))
         [k]))))
 
+(defn- checked-const
+  "The condition c, of no statement or effect, as the constant the checker found it to be (`!0`, which Go's text leaves an operation: op-value's
+  ::checked), else c. A constant condition whose arm is not chosen here (const-branch) is told by :open-if:
+  an assignment that evaluates its place among its value's parts may not take it (flat.store's :late). Fault open-if (test/c/run/assign-order.c): neither."
+  [c]
+  (let [k (::checked c)]
+    (if (and (number? k) (not (go-const? c)) (empty? (:s c)) (not (effects? c)) (not (fault? "open-if"))) (let [z (if (zero? (double k)) 0 1)] {:e z :c z :g 'int32 :s []}) c)))
+(defn- open-if! "A condition c the checker says is constant, no arm of it chosen." [c]
+  (when (or (go-const? c) (::checked c)) (swap! *f* assoc :open-if true)))
+
 (def ^:private folding-ops
   "The operations whose value the builder takes from the checker's constant when it has one (build.ae's ex: every form with a
   value but an assignment, a comma or a call)."
@@ -2192,7 +2202,9 @@
                    (throw (ex-info (str (.getMessage e) " (" (op-nm op) ")") {:cgo/machine true :op true}))
                    (throw e))))
         ct (:c.type (attrs op))
-        v (if *used* (settled v) v)]
+        v (if *used* (settled v) v)
+        ck (cs/undatum (:value (attrs op)))
+        v (if (map? v) (if (number? ck) (assoc v ::checked ck) (dissoc v ::checked)) v)]
     (cond-> v
       ;; a real operand made complex: num.conv's alone, for the operator that takes it
       (and (map? v) (::real v) (not= 'num.conv (op-nm op))) (dissoc ::real)
@@ -2601,6 +2613,8 @@
                          ;; first; :late, its statements first, then the place, then its expression, whose operation
                          ;; (:c.hold) has its operands bound in them
                          order (:c.order a)
+                         ;; the value's parts are the arm's a constant condition chooses: with none chosen all of it would come first
+                         _ (when (and (= :late order) (:open-if @*f*) (not (fault? "open-if"))) (machine! "a constant condition's arm beside a place of an effect"))
                          late? (or (= :value order) (fault? "place-late"))
                          hold? (:c.hold a)
                          ;; (a comma's last part held by nothing, an aggregate's conditional or literal: only the parts before it come
@@ -2714,11 +2728,12 @@
                    {:e t :g :bool :reads #{t}
                     :s (into (vec (:s b)) (for [rv rvs] (list 'when (if andp t (list 'not t)) (apply list 'do (nest (conj (vec (:s rv)) (list 'set! t (cnd rv))))))))})))))
       scf.if
-      (if-let [[k] (const-branch (first vs) (first (regions op)) (second (regions op)))]
+      (if-let [[k] (const-branch (checked-const (first vs)) (first (regions op)) (second (regions op)))]
         (let [[a] (value-region k)] (conv a (value-g ct)))
       (let [c (first vs) [r1 r2] (regions op) g (value-g ct)
             [a1] (value-region r1) [a2] (value-region r2)
             a1 (conv a1 g) a2 (conv a2 g)
+            _ (open-if! c)
             t (with-meta (tmp!) {::tmp true})]
         (merge (merge-flags [c a1 a2])
                {:e t :g g :reads #{t}
@@ -2727,13 +2742,13 @@
                        (conj (list 'if (cnd c) (apply list 'do (nest (conj (vec (:s a1)) (list 'set! t (:e (rounded a1))))))
                                    (apply list 'do (nest (conj (vec (:s a2)) (list 'set! t (:e (rounded a2)))))))))})))
       scf.elvis
-      (let [g (gtype ct) x (bind (conv (first vs) g)) r (first (regions op)) t (:e x)]
+      (let [g (gtype ct) x (bind (conv (checked-const (first vs)) g)) r (first (regions op)) t (:e x)]
         (if (or (contains? x :c) (:cc x))
           ;; a constant tested: itself, or the other
           (let [z (if (every? #(and (contains? % :c) (zero? (double (:c %)))) (or (:cc x) [x])) 0 1)
                 [k] (or (const-branch {:e z :c z :s []} [] r) (machine! "an elvis of a constant beside a local's read"))]
             (if (= z 1) x (let [[b] (value-region k) b (conv b g)] (assoc b :s (into (vec (:s x)) (:s b))))))
-        (let [[b] (value-region r) b (conv b g)]
+        (let [[b] (value-region r) b (conv b g) _ (open-if! (first vs))]
         (merge (merge-flags [x b])
                {:e t :g g :reads #{t}
                 :s (conj (vec (:s x)) (list 'when (if (or (int-g? g) (float-g? g)) (list '== t (if (float-g? g) 0.0 0)) (list 'not (cnd x))) (apply list 'do (nest (conj (vec (:s b)) (list 'set! t (:e b)))))))}))))
@@ -3604,6 +3619,7 @@
                      [(vec ops) uses])
         env0 (:cenv @*f*) ; the names in scope (a VLA's size names one): the block's own end with it
         scr0 (:scratch @*f*) ; the statement around's, kept
+        oif0 (:open-if @*f*)
         mark0 (:vla-mark @*f*)
         ;; the function's outermost block: its body, and each let scope that goes on with it (stmt-of's :enter-let)
         [out0 enter?] ((juxt :outermost :enter-let) @*f*)
@@ -3645,7 +3661,7 @@
           r (let [v (op-value op vs)] (doseq [s (unused-stmts v)] (.add out s)))
           :else (doseq [s (stmt-of op vs vals)] (.add out s)))
         ;; a C statement ended (no value waits for its use): what crossed into ci in it is copied or read
-        (when (zero? (.size vals)) (swap! *f* assoc :scratch scr0))))
+        (when (zero? (.size vals)) (swap! *f* assoc :scratch scr0 :open-if oif0))))
     (let [m (:vla-mark @*f*)]
       ;; its last value (a statement expression's, CR4b-Q36 (a)) taken before the room is given back. Fault
       ;; (test/core/kernel/cgo-frame-room.c): vla-value, computed after
