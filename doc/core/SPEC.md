@@ -555,13 +555,13 @@ Rejected, with the reasons:
 
 ### 10.3 The operations (test/core/flat.edn)
 
-65 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
+66 operations in 9 dialects of the ruled vocabulary (test/core/candidates.edn; `core.nop` and `scf.yield` realise none). Their
 `:kinds` are the node kinds of ci's loader each comes from, and the kinds cover the loader's universe (the inventory's `:nodes`
 level, test/core/inventory/c.edn) exactly:
 
 | family | operations |
 |---|---|
-| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `mach.framed` (framed), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init); `flat.data` writes its static (`[[:write :default :op]]`) |
+| commands (place, `:effects :unknown`, `:definition`) | `core.func` (fn native), `core.code` (code, its parameters pi pf pm pw), `mach.fetch` (mcode), `mach.framed` (framed), `flat.static`, `flat.static-alias`, `flat.static-at`, `unit.fn-alias`, `unit.entry` (entry start), `unit.init` (init), `unit.fp-flags` (fpflags: the program asks for the floating exceptions, first of all, §12); `flat.data` writes its static (`[[:write :default :op]]`) |
 | value, no effect | `core.const` (i f w), `core.fn-ref` (fa), `core.label-addr`, `flat.global` (g), `flat.frame` (fp), `flat.offset` (adds), `flat.ptr-diff`, `num.int` (bin wbin wsh neg bnot wneg wnot), `num.float` (fbin fneg), `num.conv` (cv f2i i2f r32 r16 w2i w2f i2w w2w f2w), `num.cmp` (cmp wcmp fcmp), `num.not` (lnot), `num.truth` (ftest wtest), `core.va-addr`, `core.va-pack-len`, `core.nop` |
 | place, unknown: control | `core.return` (ret and its reti retf retw retm), `cf.label` (lab), `cf.br` (jmp), `cf.indirect-br` (igoto), `core.trap` (trap) |
 | value, recursive | `scf.scope` (do x), `scf.if` (if fif wif when), `scf.and`, `scf.or`, `scf.elvis`, `scf.seq` (seq fseq wseq ei ef ew), `scf.stmt-expr` (sx fsx), `scf.loop`, `scf.switch` (sw), `scf.yield` |
@@ -1218,17 +1218,56 @@ The comparison's flag (op-fcv-1223) costs an executable no instruction, one for 
 `fcmp`; `__builtin_isless` and its kin, which raise none for a quiet NaN, compare each operand with itself first. The passes
 take a float's comparison and a conversion between floating formats as values that raise a flag (`:fenv`, as an addition), so
 none is shared across a call that may clear or read them (five programs of floating arithmetic, mandelbrot, nbody,
-spectral-norm, fasta and almabench: the same text after the passes as without). Ci, the evaluator, the images and the printed Go
-and Rust stay without the comparisons' flags: no node of a unit says that the program reads them, so each `<` that is false
-would look for a NaN, two comparisons more, in every program. A cure without that cost needs the builder to know, over the whole
-program, that `fetestexcept` or its kin is reached, and a kind of its own for the comparison then.
+spectral-norm, fasta and almabench: the same text after the passes as without). The table's evaluator column is that of a program
+that asks for no flag, or whose node program was made before fp-flags-1224 (`limits.nodes`).
+
+*A program that asks for the floating exceptions* (fp-flags-1224; built as recommended, not ruled by the user). Before, `1.0 / 3`
+left `fetestexcept(FE_INEXACT)` 0 on every road but the executable's, in silence. The link knows the whole program: where a
+function or an object of it names `fetestexcept`, `fegetexceptflag`, `fegetenv` or `feholdexcept`, by a call or by its address,
+the node program's first command is `(fpflags)`, the unit's first operation `unit.fp-flags`. musl's own `fma`, `lrint`,
+`nearbyint` and their kin, which read a flag and leave the flags as the operation has them, do not make a program one that asks. A
+program without the mark has its text, its keys and its speed as before. With it:
+
+- ci and the evaluator take crt's `XAdd` and its kin (`go/arbace/crt/fpflags.ae`) for `fbin`, `fcmp`, `ftest`, `r32`, `r16`, `i2f` and
+  `f2i`, and `XSqrt` for `sqrt`: the plain operation's value, and x86-64's SSE's flags to nearest, tininess detected after
+  rounding. An operation is inexact when its residual is not 0 (a sum's by Fast2Sum, a product's, a quotient's and a root's by one
+  fused multiply-add). A `long double`'s conversion to an integer raises FE_INEXACT too (`X87FixFlags`), and to an unsigned 64-bit
+  one the flag of gcc's subtraction of 2^63. In flat.ae a body says both readings, `(flagged PLAIN ASKED)`: the evaluator's table asks the unit
+  (`$flags`), the passes and `flatc` bind the unit's (`*fp-flags*`), the native templates keep the plain one, for the processor raises.
+- the passes fold no such operation and drop none: each carries `:fenv`.
+- an image's code is entered through a stub that clears MXCSR or FPSR, calls it and leaves the word in the context before Go runs
+  again; `enter` (go/arbace/coreflat/native.ae) ors it into crt's `FFlags` before the exit's step, so a step or a call of
+  `fetestexcept` sees what the code before it raised. `<` `<=` `>` `>=` are `comisd` and `fcmpe` there, as the executables'.
+- musl's functions are the program's own on these roads (translated with it), so `sin(1.0)`, `strtod("0.1")` and
+  `printf("%.1f", 0.25)` leave gcc's flags.
+
+- a thread's flags are its own, as its MXCSR is on Linux: a new thread starts from its creator's, a signal handler from none, and the
+  interrupted code has its own back at the handler's return.
+- a constant's conversion or comparison in the program's own code is its value, as gcc's front end folds it without a flag, the pragma
+  FENV_ACCESS on or off (`float f = 0.1;`): the link does it in the text of a program that asks (`quiet-consts`, arbace/c/build.ae).
+  A value out of the integer's range stays an operation, as gcc leaves it; so do musl's, whose own build has -frounding-math.
+- a road whose arithmetic keeps no flag refuses the program by name: cgo's Go, and c2r's Rust, whose unit is refused where it names one
+  of the four functions. A program compiled ahead of time (`--aot`) by either route has crt's operations and its musl translated with it, not the
+  prebuilt library; a module of LLVM IR that names one is marked by the same link (`test/core/kernel/llvm-fp-flags.ll`).
+
+`bin/core-kernel fp-flags` judges it: every operation, conversion and comparison over an edge list's pairs and random operands
+(`test/core/fpflags/ops.c`, 92 digests) and 52 lines of musl's functions (`lib.c`), gcc 15.2's answers at -O0 -frounding-math, the same
+at -O2 -frounding-math -ftrapping-math; `consts.c` and `own.c`, gcc's at -O0. Named limits: a call of a function of the library
+gcc folds with its constant operand (`sqrt(2.0)`, `sin(1.0)`) is made, and raises what the function raises; arm64's processor detects
+tininess before rounding, so an image or an executable there raises FE_UNDERFLOW too for a result that rounds up to the least normal
+number (`test/core/fpflags/ops.arm64`); an
+image's copy of a `float` that is a signaling NaN raises FE_INVALID, as an executable's; a `float` of 2^87 or more converted to an
+unsigned 64-bit integer (undefined in C) raises FE_INVALID as gcc's, without the FE_INEXACT of the float subtraction gcc's code makes;
+a signaling NaN of `long double` tested for truth raises nothing, where x87's `fucomip` raises FE_INVALID; `double` and `float`
+converted to a 128-bit integer raise FE_INEXACT for a fraction dropped alone, where libgcc's `__fixdfti` raises it for exact values
+such as 1.0 too (C allows both).
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
 rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
 optimization level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N
 not 8, 16, 32 or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the
-evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`), where
-ci does: they are Go's own operators, which leave crt's flags alone; the values are ci's.
+evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`): they are Go's own
+operators, which leave crt's flags alone, so a program that asks for the flags is refused there; the values are ci's.
 
 *A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
 their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,

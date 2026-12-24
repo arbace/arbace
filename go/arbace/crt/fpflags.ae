@@ -1,0 +1,159 @@
+;; The floating exceptions of float and double (fp-flags-1224; doc/c/SPEC.md §13): the operations of wide.ae with every flag
+;; the processor raises, for a program that asks for them (the node program's (fpflags), ci's Prog.FpFlags): x86-64's SSE to
+;; nearest, tininess detected after rounding. A value is always the plain operation's; the flags go into FFlags. An operation is
+;; inexact when its residual, the exact result less the rounded one, is not 0: Fast2Sum's of a sum, one fused multiply-add's of
+;; a product, a quotient and a square root, taken of the operands' fractions where the residual itself could underflow.
+(in-ns 'go.arbace.crt) (go/file "fpflags.go" :imports [
+    [math "math"]
+    [bits "math/bits"]])
+
+(go/const ^{:doc "fpLow is the least magnitude whose residual, some 2^-106 of it, a double still holds.\n"} fpLow 1.0261342003245941e-289)
+
+(go/func finite "finite reports whether x is neither an infinity nor a NaN.\n" ^bool [^float64 x] (== (conv float64 (- x x)) 0))
+
+(go/func fpBounds "fpBounds raises an inexact result's flags: r the rounded value of p*2^e, p rounded to 53 bits (inexact when inex says so)\nwith no bound on its exponent. Tiny: p*2^e below the smallest normal; then r is exact only when it is p*2^e.\n" [^float64 p ^int e ^float64 r ^bool inex]
+  (let [(values fp ep) (math/Frexp p)
+        (values fr er) (math/Frexp r)
+        tiny (< (+ ep e) -1021)]
+    (when (and tiny (or (!= fp fr) (!= (+ ep e) er)))
+      (set! inex true))
+    (when inex
+      (set! FFlags bit-or 32)
+      (when tiny
+        (set! FFlags bit-or 16)))))
+
+(go/func sumErr "sumErr is x+y less r, the double nearest it (Fast2Sum, the operand of larger magnitude first; r finite).\n" ^float64 [^float64 x ^float64 y ^float64 r]
+  (when (< (math/Abs x) (math/Abs y))
+    (set! (values x y) (values y x)))
+  (return (conv float64 (- y (conv float64 (- r x))))))
+
+(go/func XAdd "XAdd is FAdd with its flags. A sum below the smallest normal is exact: no underflow.\n" ^float64 [^float64 x ^float64 y]
+  (let [r (FAdd x y)]
+    (cond
+      (finite r) (when (!= (sumErr x y r) 0) (set! FFlags bit-or 32))
+      (and (finite x) (finite y)) (set! FFlags bit-or 40))
+    (return r)))
+
+(go/func XSub "XSub is FSub with its flags.\n" ^float64 [^float64 x ^float64 y]
+  (let [r (FSub x y)]
+    (cond
+      (finite r) (when (!= (sumErr x (- y) r) 0) (set! FFlags bit-or 32))
+      (and (finite x) (finite y)) (set! FFlags bit-or 40))
+    (return r)))
+
+(go/func XMul "XMul is FMul with its flags.\n" ^float64 [^float64 x ^float64 y]
+  (let [r (FMul x y)]
+    (cond
+      (not (finite r)) (when (and (finite x) (finite y)) (set! FFlags bit-or 40))
+      (or (== x 0) (== y 0)) (return r)
+      (>= (math/Abs r) fpLow) (when (!= (math/FMA x y (- r)) 0) (set! FFlags bit-or 32))
+      :else (let [(values fx ex) (math/Frexp x)
+                  (values fy ey) (math/Frexp y)
+                  p (conv float64 (* fx fy))]
+              (fpBounds p (+ ex ey) r (!= (math/FMA fx fy (- p)) 0))))
+    (return r)))
+
+(go/func XDiv "XDiv is FDiv with its flags.\n" ^float64 [^float64 x ^float64 y]
+  (let [r (FDiv x y)]
+    (cond
+      (or (!= r r) (not (finite x)) (not (finite y))) (return r)
+      (== y 0) (set! FFlags bit-or 4)
+      (not (finite r)) (set! FFlags bit-or 40)
+      (== x 0) (return r)
+      (and (>= (math/Abs r) fpLow) (>= (math/Abs x) fpLow)) (when (!= (math/FMA r y (- x)) 0) (set! FFlags bit-or 32))
+      :else (let [(values fx ex) (math/Frexp x)
+                  (values fy ey) (math/Frexp y)
+                  q (conv float64 (/ fx fy))]
+              (fpBounds q (- ex ey) r (!= (math/FMA q fy (- fx)) 0))))
+    (return r)))
+
+(go/func XSqrt "XSqrt is the square root with its flags; never tiny.\n" ^float64 [^float64 x]
+  (let [r (math/Sqrt x)]
+    (cond
+      (!= x x) (when (snan64 x) (set! FFlags bit-or 1))
+      (< x 0) (set! FFlags bit-or 1)
+      (or (== x 0) (not (finite x))) (return r)
+      :else (let [(values fx ex) (math/Frexp x)]
+              (when (!= (bit-and ex 1) 0)
+                (set! fx (conv float64 (* fx 2))))
+              (let [p (math/Sqrt fx)]
+                (when (!= (math/FMA p p (- fx)) 0)
+                  (set! FFlags bit-or 32)))))
+    (return r)))
+
+(go/func round32 "round32 is d, a float operation's result in double (inexact when inex says so), rounded to float with the flags of the\ntwo roundings as one: a double has bits enough (2*24+2) that the second gives the exact result's own rounding.\n" ^float64 [^float64 d ^bool inex]
+  (let [r (F32ToF64 (F64ToF32 d))]
+    (when (not (finite d))
+      (return r))
+    (when (not (finite r))
+      (set! FFlags bit-or 40)
+      (return r))
+    (when (or inex (!= r d))
+      (set! FFlags bit-or 32)
+      ;; tiny: rounded to 24 bits with no bound on the exponent (the double times 2^100) below the smallest normal, 2^-126
+      (when (and (< (math/Abs d) 2.350988701644575e-38) (< (math/Abs (conv float64 (conv float32 (conv float64 (* d 1.2676506002282294e30))))) 1.4901161193847656e-8))
+        (set! FFlags bit-or 16)))
+    (return r)))
+
+(go/func XAdd32 "XAdd32 is XAdd of floats.\n" ^float64 [^float64 x ^float64 y]
+  (let [d (FAdd x y)]
+    (return (round32 d (and (finite d) (!= (sumErr x y d) 0))))))
+
+(go/func XSub32 "XSub32 is XSub of floats.\n" ^float64 [^float64 x ^float64 y]
+  (let [d (FSub x y)]
+    (return (round32 d (and (finite d) (!= (sumErr x (- y) d) 0))))))
+
+(go/func XMul32 "XMul32 is XMul of floats, whose product a double holds.\n" ^float64 [^float64 x ^float64 y] (return (round32 (FMul x y) false)))
+
+(go/func XDiv32 "XDiv32 is XDiv of floats.\n" ^float64 [^float64 x ^float64 y]
+  (let [d (FDiv x y)]
+    (when (and (== y 0) (finite x) (!= x 0))
+      (set! FFlags bit-or 4))
+    (return (round32 d (and (finite d) (finite y) (!= (math/FMA d y (- x)) 0))))))
+
+(go/func XConv32 "XConv32 is FConv32 with its flags.\n" ^float64 [^float64 x]
+  (when (!= x x)
+    (return (FConv32 x)))
+  (return (round32 x false)))
+
+(go/func XConv16 "XConv16 is FConv16 with its flags (libgcc's __truncdfhf2, tininess after rounding).\n" ^float64 [^float64 x]
+  (let [r (FConv16 x)]
+    (cond
+      (not (finite x)) (return r)
+      (not (finite r)) (set! FFlags bit-or 40)
+      (!= r x) (do
+                 (set! FFlags bit-or 32)
+                 (when (and (< (math/Abs x) 0.0001220703125) (< (math/Abs (F16ToF64 (F64ToF16 (conv float64 (* x 1024))))) 0.0625))
+                   (set! FFlags bit-or 16))))
+    (return r)))
+
+(go/func xint "xint raises an integer's conversion's flag: its magnitude m has more significant bits than p.\n" [^uint64 m ^int p]
+  (when (> (- (bits/Len64 m) (bits/TrailingZeros64 m)) p)
+    (set! FFlags bit-or 32)))
+
+(go/func mag "mag is an integer's magnitude.\n" ^uint64 [^int64 v]
+  (when (< v 0)
+    (return (- (conv uint64 v))))
+  (return (conv uint64 v)))
+
+(go/func XI64 "XI64 is a signed integer as a double, with its flag.\n" ^float64 [^int64 v] (xint (mag v) 53) (return (conv float64 v)))
+(go/func XU64 "XU64 is an unsigned integer as a double, with its flag.\n" ^float64 [^uint64 v] (xint v 53) (return (conv float64 v)))
+(go/func XI64F32 "XI64F32 is a signed integer as a float, with its flag.\n" ^float64 [^int64 v] (xint (mag v) 24) (return (conv float64 (conv float32 v))))
+(go/func XU64F32 "XU64F32 is an unsigned integer as a float, with its flag.\n" ^float64 [^uint64 v] (xint v 24) (return (conv float64 (conv float32 v))))
+
+(go/func ordered "ordered raises FE_INVALID for a NaN operand of < <= > >= (comisd).\n" [^float64 x ^float64 y]
+  (when (or (!= x x) (!= y y))
+    (set! FFlags bit-or 1)))
+
+(go/func quiet "quiet raises FE_INVALID for a signaling NaN operand of == and != (ucomisd).\n" [^float64 x ^float64 y]
+  (when (or (snan64 x) (snan64 y))
+    (set! FFlags bit-or 1)))
+
+(go/func XEq "XEq is x == y with its flag.\n" ^bool [^float64 x ^float64 y] (quiet x y) (return (== x y)))
+(go/func XNe "XNe is x != y with its flag.\n" ^bool [^float64 x ^float64 y] (quiet x y) (return (!= x y)))
+(go/func XLt "XLt is x < y with its flag.\n" ^bool [^float64 x ^float64 y] (ordered x y) (return (< x y)))
+(go/func XLe "XLe is x <= y with its flag.\n" ^bool [^float64 x ^float64 y] (ordered x y) (return (<= x y)))
+(go/func XGt "XGt is x > y with its flag.\n" ^bool [^float64 x ^float64 y] (ordered x y) (return (> x y)))
+(go/func XGe "XGe is x >= y with its flag.\n" ^bool [^float64 x ^float64 y] (ordered x y) (return (>= x y)))
+
+(go/func WFrac "WFrac reports whether a finite value of a software format has a nonzero fraction.\n" ^bool [^WType t ^Wide w] (return (qfrac t w)))
