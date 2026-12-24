@@ -294,7 +294,10 @@ The frame is doc/asm/SPEC.md's: `(asm/unit {:arch :riscv64 :syntax :gnu})` (and 
 - **Directives**: GNU's generic set as the other crops have it, with RISC-V's `.option {push, pop, rvc, norvc, relax, norelax, pic,
   nopic, arch, exact, noexact}`, `.attribute`, `.insn` (raw encodings by format: `insn.s`, `insn_c.s`), `.variant_cc`, `.reloc`.
 - **The ISA string** is the reader's state: the file's (`-mattr`, `-march`, `.attribute arch`), changed by `.option arch` within
-  push/pop scopes. The acceptance of an instruction is a function of the state.
+  push/pop scopes. The acceptance of an instruction is a function of the state. `.option arch, -c` after `+c` takes `c` away but
+  leaves `zca`, which `c` implied, so `addi a0, a0, 1` is still emitted as c.addi (the mapping symbol `$xrv64i2p1_zca1p0`): llvm-mc's
+  answer, which ours keeps. gas 16.2 refuses the line ("deprecated - extension `c' in .option arch `-c'"), main's oracle run of
+  2026-12-24 (dropped-words-2-1224). No cure. Built as main ruled, not ruled by the user.
 
 ### 4.2 The reader's acceptance and its messages
 
