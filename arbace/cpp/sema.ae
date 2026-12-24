@@ -11301,8 +11301,9 @@
 (defn- defined-deleted?
   "fault-classes-1223, the code generator: whether the implicit or defaulted special member `f` of class `id` is defined as deleted
   ([class.default.ctor]/2, [class.copy.ctor]/10, [class.copy.assign]/7, [class.dtor]/7, [expr.prim.lambda.closure]/16). A
-  subobject's member that an ambiguity takes away is not judged."
-  [f id]
+  subobject's member that an ambiguity takes away is not judged. With `dtor-ok?` a subobject's destructor that is there and only not
+  accessible takes nothing away: a class is trivial with it for g++ and clang++ both (template.ae's default-usable?)."
+  [f id & [dtor-ok?]]
   (let [c (abi/cls id)
         ;; (cpp-small-1224: an inheriting constructor initializes the subobjects as a default one, but the base it inherits from and
         ;; the virtual ones its :inh-vb constructs, [class.inhctor.init]/1)
@@ -11331,7 +11332,7 @@
         no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?))) (every? dead? ms))))
         no-default? (fn [k] (let [cs (filter #(<= (count (:ps (:ty %))) (count (filter some? (:defaults %)))) (ctors k))]
                               (if (seq cs) (every? dead? cs) (and (seq (ctors k)) (empty? (:ctor-tmpls (abi/cls k))) (empty? (:inherits-ctors (abi/cls k)))))))
-        sub-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (boolean (some-> (dtor k) dead?)))
+        sub-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (boolean (when-let [d (dtor k)] (if dtor-ok? (gone? d) (dead? d)))))
                              (case kind :default (no-default? k) :copy (no-copy? k true) :move (no-move? k true)
                                    :assign (no-copy? k false) :massign (no-move? k false) false)))
         ;; a variant member whose own special member is not trivial ([class.copy.ctor]/10.3 and the others')
@@ -12815,6 +12816,15 @@
                            (and (abi/integral? t) (not= t (promote-type t))) (convert-scalar a (promote-type t) false)
                            :else a)}))))
 
+(defn- asked-dtor!
+  "cpp-implicit-copies-2-1224, the code generator: an object of type `t`, when a class, that an expression which the program only asks about
+  makes and destroys, a temporary or a by-value parameter: its destructor deleted or not accessible, a refusal, the answer \"no\"."
+  [ctx t]
+  (when (asks?)
+    (when-let [d (when (and (map? t) (abi/class? (abi/unq t))) (some-> (:dtor (abi/cls (:id (abi/unq t)))) fnd))]
+      (when (gone? d) (fail :overload "call to a deleted function " (:name d)))
+      (when-not (:implicit d) (binding [*asker* ctx] (cx-access! ctx (:cls d) (:name d) (:access d) nil nil))))))
+
 (defn- call-args
   "The parameters' initializers for a call of `f` with the typed arguments `args` (default arguments analyzed in the
   function's scope)."
@@ -12839,6 +12849,7 @@
                                        ;; of abstract type 'A'", at the call; other/abstract8.C's `g(a)`, which an ambiguity of `a` had
                                        ;; answered before)
                                        (when (checking?) (when-let [at (some-> *at* deref)] (cx-abstract! (nth ps i) at "parameter")))
+                                       (asked-dtor! ctx (nth ps i))
                                        (binding [*cx-copy-list* (or *cx-copy-list* (and (judging?) (= :init-list (:op a))))] (init-for (nth ps i) a ctx :copy)))
                                    (ellipsis-init a ctx)))
                        args)
@@ -17642,7 +17653,7 @@
                   _ (when (and *in-requirement* (not (checking?)) (if (:va ft) (< (count args) (count (:ps ft))) (not= (count args) (count (:ps ft)))))
                       (fail :nomatch "a call through a pointer to member of " (count args) " arguments"))]
               {:op :mcall :obj (:obj callee) :m (:m callee) :fty ft
-               :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (init-for (nth (:ps ft) i) a ctx :copy) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
+               :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (do (asked-dtor! ctx (nth (:ps ft) i)) (init-for (nth (:ps ft) i) a ctx :copy)) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
                :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})
     :fnset (let [;; (cpp-sema-rest, the checker: an explicit object member function named with no object -- no class member
                  ;; access and no implicit (*this) of the class or a class derived from it, [class.mfct.non.static]/2 (C++23
@@ -17841,7 +17852,7 @@
       {:op :icall :callee p :fty ft
        ;; (cpp-abi-2-1224, a7ac's review: an argument through the ellipsis as call-args passes it, ellipsis-init, for the code
        ;; generator: a class had crashed it, "value: nil", and a float had not been promoted to double)
-       :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (init-for (nth (:ps ft) i) a ctx :copy) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
+       :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (do (asked-dtor! ctx (nth (:ps ft) i)) (init-for (nth (:ps ft) i) a ctx :copy)) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
        :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})))
 
 (declare operator-call)
@@ -20781,13 +20792,9 @@
                                                                    false (throw e))))
                                         "NestedRequirement" (constraint-satisfied? (:scope c) (first (:inner r)))
                                         (let [x (binding [*cx-requirement* (checking?) *in-requirement* true *asker* c] (analyze c (first (:inner r))))
-                                              ;; (cpp-implicit-copies-2-1224, the code generator: a class prvalue is a temporary, destroyed at the
-                                              ;; expression's end, [class.temporary]/4: `T(t);` of a private ~T is no valid expression)
-                                              _ (when-let [d (when (and (not (checking?)) (map? x) (= :pr (:cat x)) (map? (:ty x)) (abi/class? (abi/unq (:ty x))))
-                                                               (some-> (:dtor (abi/cls (class-id (:ty x)))) fnd))]
-                                                  (when (gone? d) (fail :overload "call to a deleted function " (:name d)))
-                                                  (when-not (:implicit d)
-                                                    (binding [*in-requirement* true *asker* c] (cx-access! c (:cls d) (:name d) (:access d) nil nil))))]
+                                              ;; (cpp-implicit-copies-2-1224: a class prvalue is a temporary, destroyed at the expression's
+                                              ;; end, [class.temporary]/4: `T(t);` of a private ~T is no valid expression)
+                                              _ (when (and (map? x) (= :pr (:cat x))) (binding [*in-requirement* true] (asked-dtor! c (:ty x))))]
                                           (cond
                                             ;; (CX12, CP281 (a): a compound requirement's return-type-requirement,
                                             ;; [expr.prim.req.compound]/1.3: the type-constraint's immediately-declared

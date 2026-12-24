@@ -36870,7 +36870,8 @@ an object file of theirs read other values. `__is_constructible(P, const P &)` o
 too, and also when only the temporary's destructor is private or deleted ([class.temporary]/4). `__is_trivially_constructible(T, T &)` is
 false where a constructor template is the better match. A class with a deleted destructor that is not virtual is trivially copyable, as for
 both compilers, though [class.prop]/1 asks for one not deleted. Rows silent/abi-deleted-copy, implicit-access, requirement-temporary,
-deleted-destructor-traits.
+deleted-destructor-traits, private-destructor. A requirement asks for the destructor of a by-value parameter too (`g(t)`), and a member
+or base whose destructor is private but defaulted leaves a class trivial, though its default constructor is deleted, as for both compilers.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
