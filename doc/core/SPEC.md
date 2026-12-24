@@ -15108,6 +15108,19 @@ invoked fn before its arguments (46 of arbace.walk/walk).
 - (a) **`core.const {:datum "42" :type "java.lang.Integer"}`**: Clojure's reader reads `42` as a Long, so the box is named.
 - (b) A `num.conv` of a long constant.
 - *Recommended: (a).* One operation, the value c2j embeds.
+- **Inside a constant** (clj-constants-1224). A box the reader gives as another was a Long, a Double or, a java.util list, a vector on the
+  evaluators, in silence: `[#=(int 1)]`'s text `[1]` is = to it and prints the same. A constant's text is now kept only when it
+  reads back with every class in it, at each place and in metadata (`alike?`); else the constant is built by operations, as one holding a
+  pattern or a record is, each such element a `core.const` with its `:type`, a BigInteger or a java.util list from c2j's own text of
+  it (refused before when it was the whole constant). No new form: the readers of a unit and `.aeb` do not change, nor a text that was right:
+  of 59 namespaces (test/core/cljemit.edn's, 2026-12-24) three units moved, cr9.forms, cr9.records and arbace.core, whose definlines' `:inline-arities`
+  hold the Integers `count` gives.
+  A constant so built is made anew at each evaluation by the evaluators, so `identical?` of it from two calls is false there and true in a
+  build. That costs: a map of 2,000 entries with an Integer in each takes about 34 ms an evaluation on the core's evaluator (200 calls 6,794 ms, against
+  3 ms with Longs, which are one `core.const`). A list so built is a list (`PersistentList/create` of `Arrays/asList`, as c2j writes it; until
+  clj-constants-1224 `RT/arrayToList`'s, a Cons: `list?` false, `pop` thrown, for one holding a pattern too), an empty one `()` given its metadata,
+  and only a def's own `:line` and `:column` are the analyzer's: those of a map within its metadata are the program's. **Left**: `:line` and `:column`, the reader's Integers in a quoted list's metadata and a def's, are longs on the evaluators
+  (`line-a-long` in §33.15): munits moves lines in the text, where they are numbers.
 
 **DECISION CR9-22: the pilot's route.**
 - (a) **Retired:** coremanaged takes no `unit.clojure`, the `core.fn-ref {:prim ["jvm" ...]}` stopgap, its `JVMStatics`,
@@ -24675,7 +24688,7 @@ a crop's machine; the crop's fragment holds none of them):
 | core-go-run-sample | `bin/core-kernel go-run-sample` | :stage0; seed/goroot-test.sha256 | 2 GiB (1.35) | 103 s |
 | core-python-run-sample | `bin/core-kernel python-run-sample` | :stage0 :go; test/python/corpora.edn | 1.5 GiB (0.76) | 264 s |
 | core-haskell-run-sample | `bin/core-kernel haskell-run-sample` | :stage0 :go; eval-corpora.edn and the STG and native-inputs packs' pins | 2 GiB (1.26) | 133 s |
-| core-run-judging | `test/core/kernel/run-judging-test.bash` | none | 1 GiB (0.01) | 1 s |
+| core-run-judging | `test/core/kernel/run-judging-test.bash`, in the essential step gate-tests-light since gate-light-1223 | none | 1 GiB (0.01) | 1 s |
 
 Measured on this host under strace (bin/gate --audit's tracing, test/gate/audit.awk's reducer), the builds kept (their keys'
 hashing read what a build reads); each trace judged by gate.audit against the step's declared inputs: no undeclared read.
@@ -26590,8 +26603,8 @@ cannot read (a name bound nowhere) is a difference.
 What the judge cannot see: a fault of the lowering's that c2j shares, and anything N1 to N8 take away wrongly. The controls test
 the second in part. By name:
 
-- an Integer, Short, Byte or Float **inside** a constant (`[#=(int 1)]`): the unit's text gives it back as a Long or a Double, so the judge
-  takes the two for one. A build compiles the objects, not the text; the calls of §33.12 test it (`nested`);
+- a `:line` or a `:column` in a constant: an Integer from the reader, a long in the unit's text (CLJE-16), and one to the judge. Every other
+  Integer, Short, Byte, Float and BigInteger inside a constant or its metadata is told from a Long or a Double (§21.4, CR9-21);
 - a reference local's class, when it is wrong and not Object: j2g's or Go's to refuse;
 - whether two boxes are one object (`identical?` of a long's box), for a box is a value here.
 
@@ -26973,10 +26986,10 @@ c2j's run as a refusal, and hid the emitter's throw below.
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 42, by the JVM's 42 recorded rows (`--record`), 10 of them written by hand from what was found, 32 of the generator's small
-ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and ten mutants of the roads
-(`cdiff.mutants`), four of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
+**The kept programs**: 43, by the JVM's 43 recorded rows (`--record`), 11 of them written by hand from what was found, 32 of the generator's small
+ones, none of them refused on any road (there a refusal is a fault); then the judge's controls, six on each road, and twelve mutants of the roads
+(`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
+road, each held there to its whole line, k8 one on the core's; the other 39 are equal. Two processes one after the other, 2 min 26 s on the
 loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
@@ -26990,6 +27003,10 @@ loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
 4. *A reify in a loop analyzed twice* (k6; c2j and emit). A recur that gives a primitive local another type has the loop's body analyzed again; the first
    analysis's reify is in the unit's events and in no code, and c2j emitted it as a deftype, its `create` calling a constructor it has not: a compile
    error of the whole build. A reify's event is none of a deftype now.
+
+5. *A box inside a constant* (k8, clj-constants-1224; core): an Integer, Short, Byte, Float or BigInteger was what the reader makes of its text
+   (§21.4, CR9-21), also as a map's key or value, in a set, a record or metadata; a constant holding a BigInteger beyond a long was refused.
+6. *A Float constant that is an infinity* (k8; emit): the emitter read `:datum "-Infinity"` by `float`, which refuses it; by Float's own parse now.
 
 The generator asks no `identical?` of numbers: a box is a value here (§33.3), and the core's evaluator gives one where the JVM makes two.
 
@@ -27005,6 +27022,7 @@ and h4) is main's at 14da86f34d, byte for byte: 1,862,696 bytes.
 - `parameter-checked` (every road): a ^long or ^double parameter under `*unchecked-math*` is converted by the checked cast; the JVM truncates.
 - `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
   test/c2j/prim_fns.ae's f5).
+- `line-a-long` (core; k8 alone): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
 - `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
 
 `char-as-number` and `parameter-checked` are cured in c2j, the core and the evaluator together on the branch clj-long-1223, after the goal and before the next seed, since c2j's text
@@ -30238,7 +30256,7 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 | core-js-sample | `js-sample` (jsi built at its key) | :essential | MEASURED: 3 s (782-review); jsi's build ESTIMATED at about 40 s and 1 GB cold (792-cr10-attach-js) | 1 GB cold | 1.5 |
 | core-js | `js --essential` | :full | MEASURED: 19-20 s (782-review), 30 s (782-core-js-s1) | not measured | 2 |
 | core-wasm | `wasm`, the whole testsuite | :full | ESTIMATED about 50 s, from --step 3's 16 s (701) | 1.08 GB at --step 3 (701) | 2 |
-| core-cstruct-units-sample | `cstruct-sample --units` | :full | MEASURED: 8 s (679-cr6-encoding-unit-keys) | not measured | 2 |
+| core-cstruct-units-sample | `cstruct-sample --units` | :essential (§37.8) | MEASURED: 8 s (679-cr6-encoding-unit-keys); 21 s on arm64 under load (§37.8) | 1.24 GiB (§37.8) | 2 |
 | core-passes-sample | `passes-sample` | :full | MEASURED: about 2.5 min (core-passes-1222); about 6 min at load (core-passes2-1222) | under a 4 GiB cap, peak not measured | 4 |
 | core-native-sample | `native-sample`, the host's ISA | :full | MEASURED: 4.5 min on arm64 (891b-cr12-limit), 5 min (cr12-next-1221) | not measured | 3 |
 | core-native-decode | `native-sample --isa OTHER --decode-only` | :full | MEASURED: amd64's images on the VM in 94 s (745-amd64-review-fixes), arm64's in 72 s (756-arm64-templates); 756 s and 566 s on a loaded host (cr12-merge-1222) | not measured | 3 |
@@ -30533,6 +30551,41 @@ added after the second review (F10 to F13) fail at 89fcfba32c (the branch with m
 third reading's rows (F14: go's round trip --only of no name and of a blank, go --run --only of an empty name) fail at
 f3111176a2; its two rows of a noted line, llvm-cpp's and llvm-native's run, pass there (llvm-cpp always took a line's first
 word), and llvm-native's fails at e76bcbbb44, where its note was read as an expectation.
+
+### 37.8 The seven light core checks in the essential gate (the user, 2026-12-22 21:31 UTC)
+
+Ruled: core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-flat-sample, core-flat-compile-sample,
+core-kernel-llvm-sample and core-units-managed are :essential (gate-left-1222). CLAUDE.md's list of the essential gate's core and
+doc/LAYOUT.md's copy name them; claude-md holds both to test/gate/steps.edn.
+
+**DECISION CS6 (the coordinator's, 2026-12-24, after the measurement below): three chains beside core-samples'.** core-light-kernel
+(core-kernel), core-light-llvm (core-kernel-llvm-sample, core-units-managed) and core-light (core-kernel-cstruct-sample,
+core-flat-sample, core-flat-compile-sample, core-cstruct-units-sample); the memory lane admits each step by its :mem-gib. First built as one
+chain, which was 1110 s here and not the 7 minutes it was approved by. core-cstruct-units-sample needs core-kernel-cstruct-sample, and
+the planner requires an essential step's essential need in its own chain. The full steps that need one of the seven
+(core-kernel-cstruct, -musl, core-kernel-cgo-sample, core-kernel-c2r-sample, core-kernel-llvm and its chain, core-kernel-flat)
+keep their chains; core-kernel-cgo-sample's and core-kernel-c2r-sample's `:start-after core-kernel-cstruct-sample` are dropped, as
+core-js's and core-wasm's were with CS1: the essential phase ends before the full one starts.
+
+| step | command | time on arm64 | peak | :mem-gib |
+|---|---|---|---|---|
+| core-kernel | `bin/repr-mlir corpus src && bin/core-kernel all` | MEASURED: 272 s (98 s recorded before) | 2.96 GiB | 3.5 (2.5 before) |
+| core-kernel-cstruct-sample | `cstruct-sample` | MEASURED: 24 s | 1.15 GiB | 2 |
+| core-cstruct-units-sample | `cstruct-sample --units` | MEASURED: 21 s | 1.24 GiB | 2 |
+| core-flat-sample | `flat-sample` (tools/flatrun's build kept) | MEASURED: 47 s | 1.02 GiB | 3.5 |
+| core-flat-compile-sample | `flat-compile-sample` | MEASURED: 4.3 s | 0.76 GiB | 1.5 |
+| core-kernel-llvm-sample | `llvm-sample` | MEASURED (the VM, 2026-12-16): 26 s | 1.8 GB | 3.5 (2 before) |
+| core-units-managed | `units managed` | MEASURED (the VM, 2026-12-18): 14 s | about 3.5 GiB | 4 |
+
+The five measured on the VM (arm64, stage 0) on 2026-12-22, 21:37:27-21:43:35 UTC, one after another under heavy-lock and
+`taskset -c 0-3`, at a load of about 15 on 4 cores; peaks are GNU time's largest process. llvm-sample was not run here: it holds
+musl's forms (ci_musl_hold), whose preparation may fetch. A cold tools/flatrun build adds to flat-sample's time (not measured).
+
+All seven again on amd64 (the host, 2026-12-23, c78e02b6ad), one after another under heavy-lock, GOMAXPROCS 4, at a load of 31 to 39
+on 64 cores, each with status 0: core-kernel 408 s, core-kernel-cstruct-sample 69 s, core-cstruct-units-sample 82 s, core-flat-sample 157 s,
+core-flat-compile-sample 6 s, core-kernel-llvm-sample 318 s, core-units-managed 70 s: 1110 s. By chain: 408, 388 and 314 s, which
+assumes that the three do not slow each other: NOT ESTABLISHED (they have not run at once), nor has a quiet host been measured. The three whose
+largest process reached 2.7 GiB (core-kernel, core-kernel-llvm-sample, core-flat-sample) declare 3.5 GiB, 1.1 times that rounded up.
 
 ## 38. Provenance across the stages (core-prov-1222)
 

@@ -6,6 +6,7 @@
 # test/asm/controls-a64i-go.txt), or its status (test/asm/rv64i/linux_programs.bash's list); any other end fails it. The control
 # loops of bin/lib/rv64i/go-check.bash, test/asm/rv64i-go/check.bash, bin/repr-asm (a64i go-check) and linux_programs.bash, as
 # written, run on planted controls, wants and a stub emulator; and the data: every injected control states an outcome.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
