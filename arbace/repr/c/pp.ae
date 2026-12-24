@@ -920,37 +920,43 @@
 
 (defn- parse-macro-args
   "cpp.parseMacroArgs: the arguments to the closing parenthesis, the new-lines dropped, each trimmed:
-  [args rparen ok]."
+  [args rparen ok]. Arbace: a new-line is a blank between its neighbours (libcpp's PREV_WHITE; cc's port had nothing left of it),
+  and an argument's metadata says whether a blank stood at its start and at its end (:before, :after), for the variable ones'
+  commas (var-args). A blank is a token here; a token's own separator (.-sep) may be its macro's replacement list's."
   [^Cpp c ts]
-  (let [args (ArrayList.)]
+  (let [args (ArrayList.)
+        add! (fn [arg]
+               (.add args (with-meta (trim arg) {:before (boolean (and (seq arg) (blank? (first arg))))
+                                                 :after (boolean (and (seq arg) (blank? (peek arg))))})))]
     (loop [arg [] level 0]
       (let [^Tok t (ts-shift ts)
             k (.-ch t)]
         (cond
-          (= k \,) (if (zero? level) (do (.add args arg) (recur [] level)) (recur (conj arg t) level))
+          (= k \,) (if (zero? level) (do (add! arg) (recur [] level)) (recur (conj arg t) level))
           (= k \() (recur (conj arg t) (inc level))
           (= k \)) (if (zero? level)
-                     (do (.add args arg)
-                         (let [as (mapv trim args)
+                     (do (add! arg)
+                         (let [as (vec args)
                                as (if (and (= 1 (count as)) (empty? (as 0))) [] as)]
                            [as t true]))
                      (recur (conj arg t) (dec level)))
-          (= k \newline) (recur arg level)
+          (= k \newline) (recur (if (and (seq arg) (blank? (peek arg))) arg (conj arg sp-tok)) level)
           ;; an unterminated invocation: cc panics (todo), and so does the port, its stream kept to there
           (= k :eof) (throw (ex-info "unterminated argument list invoking macro" {:panic true}))
           :else (recur (conj arg t) level))))))
 
 (defn- var-args
-  "cpp.varArgs: the variable arguments joined by commas."
+  "cpp.varArgs: the variable arguments joined by commas. Arbace: a blank before a comma and one after it stay, as gcc's (libcpp keeps
+  the tokens with their PREV_WHITE flags): `#__VA_ARGS__` of `a , b,c` is \"a , b,c\" (cc's and ours was \"a, b,c\", c-front-silent-1224)."
   [^Tok t aps]
   (let [comma (Tok. \, "," "" nil 0 nil nil)]
     (loop [i 0 aps (seq aps) r []]
       (if aps
         (let [v (first aps)
-              r (if (zero? i) r
-                    (let [r (conj r comma)]
-                      (if (and (seq v) (has-sep? (first v))) (conj r sp-tok) r)))]
-          (recur (inc i) (next aps) (into r v)))
+              {:keys [before after]} (meta v)
+              r (if (zero? i) r (cond-> (conj r comma) before (conj sp-tok)))
+              r (into r v)]
+          (recur (inc i) (next aps) (if (and after (next aps) (not (and before (empty? v) (pos? i)))) (conj r sp-tok) r)))
         r))))
 
 (defn- ap-select
@@ -963,6 +969,14 @@
       ;; cc: AP[i:] out of range, a panic (the port's stream stops there too)
       (throw (ex-info "slice bounds out of range" {:panic true}))
       (var-args t (subvec aps i))))))
+
+(defn- args-missing?
+  "Whether the variable arguments are left out and not only empty, for GNU's `, ## args`, which then drops its comma: libcpp's
+  collect_args (gcc-15.2.0's libcpp/macro.cc:1424-1437), fewer arguments than parameters, or the one parameter's none outside a -std=cN."
+  [^Cpp c m aps]
+  (let [v (long (:var m)) std (:std (.-cfg c))]
+    (and (<= (count aps) v)
+         (or (pos? v) (nil? std) (str/starts-with? (name std) "gnu")))))
 
 (defn- arg-empty?
   "Whether the argument `k` has no tokens (cc: i >= len(AP) || len(AP[i]) == 0)."
@@ -1149,10 +1163,11 @@
                           (>= k 0)
                           (if (arg-empty? m aps k)
                             [(+ i skip 1)
-                             (if (and (= (.-src t2) "__VA_ARGS__") (seq os) (= (ch (peek os)) \,)) (pop os) os)]
+                             (if (and (= k (long (:var m))) (seq os) (= (ch (peek os)) \,) (args-missing? c m aps)) (pop os) os)]
                             [(+ i skip 1)
-                             (if (and (= (.-src t2) "__VA_ARGS__") space-deleted (seq os) (= (ch (peek os)) \,))
-                               (into os (ap-select m t2 aps k))
+                             ;; GNU's `, ## args`: no paste, the arguments with the blank written before them
+                             (if (and (= k (long (:var m))) (seq os) (= (ch (peek os)) \,))
+                               (into (if (:before (meta (aps k))) (conj os sp-tok) os) (ap-select m t2 aps k))
                                (glue c os (ap-select m t2 aps k)))])
                           :else [(+ i skip 1) (glue c os [t2])]))
                       (= (.-ch t) :IDENTIFIER)
