@@ -209,6 +209,9 @@
 (def ^:private ^:const ELLS 22)    ; queue 843: the count of `...` tokens before each index (an int array, made once)
 (def ^:private ^:const DEPTH 23)   ; queue 843: the nesting levels open (nest!), a Long
 
+;; cpp-diff-6-1224: the template arguments whose text holds a `<` that is an operator after a name, first token -> last (a HashMap): tok-text
+;; writes them in parentheses, so that the text's readers, which know no names, take the `<` as the operator, [temp.names]/3
+(def ^:private ^:const LTARGS 24)
 
 (defn- stv [^P p k] (aget ^objects (.-st p) (int k)))
 
@@ -567,11 +570,15 @@
   "The tokens' texts from b to e (included), a space between: a printed name's or expression's text, its integer
   literals and builtin types' words as clang's StmtPrinter writes them."
   ^String [^P p ^long b ^long e]
-  (let [sb (StringBuilder.)]
+  (let [sb (StringBuilder.) ^HashMap lts (stv p LTARGS)
+        ;; (the closing parentheses after each token, of the arguments LTARGS names within b..e)
+        closes (when-not (.isEmpty lts)
+                 (reduce (fn [m i] (if-let [x (.get lts i)] (if (<= (long x) e) (update m x (fnil inc 0)) m) m)) {} (range b (inc e))))]
     (loop [i b]
       (when (<= i e)
         (let [^T t (tok-at p i)]
           (when (> i b) (when-not (and (t= (tok-at p (dec i)) ">") (.-glue (tok-at p (dec i)))) (.append sb " ")))
+          (when closes (when-let [x (.get lts i)] (when (<= (long x) e) (.append sb "( "))))
           (if (and (identical? :kw (.-k t)) (contains? builtin-type-words (.-s t)))
             (let [j (loop [j i] (if (and (<= (inc j) e) (let [^T n (tok-at p (inc j))] (and (identical? :kw (.-k n)) (contains? builtin-type-words (.-s n))))) (recur (inc j)) j))]
               (.append sb (builtin-name (mapv #(.-s ^T (tok-at p %)) (range i (inc j)))))
@@ -579,6 +586,7 @@
             (do (.append sb (if (and (identical? :num (.-k t)) (lit/int-literal (.-s t)))
                               (let [[v ty] (lit/int-literal (.-s t))] (lit/int-print v ty))
                               (.-s t)))
+                (when closes (dotimes [_ (long (get closes i 0))] (.append sb " )")))
                 (recur (inc i)))))))
     (str sb)))
 
@@ -695,6 +703,28 @@
 (defn- type-ent? [e] (= :type (:k e)))
 (defn- concept-ent? [e] (= :concept (:k e)))
 
+(defn- less-op?
+  "cpp-diff-6-1224: whether the `<` at token `j`, after a name, is the operator, [temp.names]/3: true when lookup finds the name and it is no
+  template, a member of a dependent type without `template` before it too; nil when that is not known."
+  [^P p ^long j]
+  (let [^T n (tok-at p (dec j)) nm (.-s n) known? (fn [e] (and e (not (tmpl-ent? e)) (not (type-ent? e)) (not= :fn (:k e)) (not= :ns (:k e))))]
+    (when (identical? :id (.-k n))
+      (let [^T q (tok-at p (- j 2))]
+        (cond
+          (or (t= q ".") (t= q "->") (t= q "template") (t= q "operator")) nil
+          (t= q "::")
+          (let [names (loop [i (- j 3) out ()]
+                        (let [^T t (tok-at p i)]
+                          (cond (not (identical? :id (.-k t))) nil
+                                (t= (tok-at p (dec i)) "::") (recur (- i 2) (cons (.-s t) out))
+                                :else (cons (.-s t) out))))]
+            (when-let [e0 (when names (lookup (scope p) (first names)))]
+              (if (:tparam e0)
+                true
+                (when-let [e (reduce (fn [e x] (when e (find-member e x))) e0 (rest names))]
+                  (when (known? (find-member e nm)) true)))))
+          :else (when (known? (lookup (scope p) nm)) true))))))
+
 (defn- angle-close
   "The index of the > that closes the < at token `i` (the ones in parentheses, brackets and braces not counted), or nil
   when the list does not close before a ; or an unbalanced closer: whether `<` can open a template argument list."
@@ -718,6 +748,9 @@
         ;; (only a name does): <type_traits>' `__bool_constant<_Tp(-1) < _Tp(0)>`, whose class was declined)
         (t= t "<") (let [^T pv (tok-at p (dec j))]
                      (if (or (identical? :num (.-k pv))
+                             (less-op? p j)
+                             ;; (cpp-diff-6-1224: nor after a template argument list's >, `T::template w<N> < 9`)
+                             (and (t= pv ">") (not (t= (tok-at p (- j 2)) "operator")) (not (t= (tok-at p (- j 3)) "operator")))
                              (and (t= pv ")") (not (and (t= (tok-at p (- j 2)) "(") (t= (tok-at p (- j 3)) "operator")))))
                        (recur (inc j) d pd bd)
                        (recur (inc j) (inc d) pd bd)))
@@ -1093,6 +1126,15 @@
                   (is-type-id? p :targ) {:k :type :t (binding [*tdef-ctx* "in template arguments"] (parse-type-id p :targ))}
                   :else {:k :expr :x (parse-cond-expr p)})
               a (assoc a :b b :e (last-ix p))
+              _ (when (= :expr (:k a))
+                  (when (loop [j (inc b) pd 0]
+                          (when (<= j (long (:e a)))
+                            (let [t (tok-at p j)]
+                              (cond (or (t= t "(") (t= t "[") (t= t "{")) (recur (inc j) (inc pd))
+                                    (or (t= t ")") (t= t "]") (t= t "}")) (recur (inc j) (dec pd))
+                                    (and (zero? pd) (t= t "<") (or (t= (tok-at p (dec j)) ">") (less-op? p j))) true
+                                    :else (recur (inc j) pd)))))
+                    (.put ^HashMap (stv p LTARGS) b (:e a))))
               ;; (cpp-last-i: a main file's non-type argument with a braced-init-list, `A<F<X>{}()>`, kept by its text for the checker,
               ;; which evaluates it by sema where the text evaluator cannot (arbace.cpp.template's eval-text, "targ:"))
               _ (when (and *full-headers* (= :expr (:k a)) (map? (:x a)) (not (skim? p)) (main-tok? p b)
@@ -10678,10 +10720,10 @@
   ([toks main src year gnu] (parse-unit toks main src year gnu nil))
   ([^objects toks ^String main ^String src ^long year gnu cache-parts]
   (let [root (sc/new-scope :ns nil {:k :ns :name ""})
-        p (P. toks (alength toks) (long-array 1) (object-array 24) main src year gnu)]
+        p (P. toks (alength toks) (long-array 1) (object-array 25) main src year gnu)]
     (st! p LOCS (object-array (alength toks))) (st! p LOCI (HashMap.))
     (st! p SCOPE root) (st! p ROOT root) (st! p SKIM false) (st! p MTMPL (HashSet.)) (st! p DECLINES 0) (st! p GTOP true)
-    (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))
+    (st! p UNNAMED 0) (st! p REASONS (HashMap.)) (st! p CLS nil) (st! p THDR nil) (st! p PATTRS (ArrayList.)) (st! p USES (ArrayList.)) (st! p DECLTYPES (HashMap.)) (st! p LTARGS (HashMap.)) (st! p DIAGS (ArrayList.)) (st! p GATTRS (HashMap.)) (st! p SPECS (java.util.IdentityHashMap.)) (st! p VOIDS (java.util.HashSet.))
     (doseq [nm builtin-types] (sc/declare! root {:k :type :name nm}))
     (lexical-diags! p)
     ;; clang's builtin templates (BuiltinTemplateDecl: __type_pack_element<N, T...>, __make_integer_seq<Seq, T, N>), names in
