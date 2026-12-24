@@ -504,6 +504,10 @@
     (let [h (host/load-host host-dir)
           out (second (drop-while #(not= % "-o") args))
           args (loop [as (seq args) acc []] (cond (nil? as) acc (= "-o" (first as)) (recur (nnext as) acc) :else (recur (next as) (conj acc (first as)))))
+          ;; c-words-1224: --link-id=ID links the program under that id (arbace.c.runtime/*link-id*: an unresolved function or
+          ;; object refused by name, as gcc's link refuses it); bin/ci run's, bin/ci nodes stays unbound (837's review, H1)
+          link-id (some #(when (str/starts-with? % "--link-id=") (subs % 10)) args)
+          args (remove #(str/starts-with? % "--link-id=") args)
           opts (vec (map #(if (str/starts-with? % "--std=") (str "-std=" (subs % 6)) %) (filter #(.startsWith ^String % "-") args)))
           files (remove #(.startsWith ^String % "-") args)
           us (mapv #(read-unit h opts "." %) files)
@@ -512,7 +516,9 @@
         (do (binding [*out* *err*] (println (str (name (:status bad)) ": " (:message bad)))) (System/exit 1))
         (let [r (binding [*musl* (when-not (System/getenv "CI_NO_MUSL")
                                    ((requiring-resolve 'arbace.c.runtime/library) h (System/getProperty "user.dir")))]
-                  (nodes us))]
+                  (with-bindings (if (and link-id (not= "linkid" (System/getenv "CI_WORDS_MUTANT")))
+                                   {(requiring-resolve 'arbace.c.runtime/*link-id*) link-id} {})
+                    (nodes us)))]
           (if (= :ok (:status r))
             (do (spit out (:text r)) (System/exit 0))
             (do (binding [*out* *err*] (println (str "refused (" (name (:class r)) "): " (:message r)))) (System/exit 1))))))

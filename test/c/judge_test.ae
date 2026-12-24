@@ -397,6 +397,62 @@
 (deftest struct-conditional-run
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/struct-conditional-run.c"))))
 
+;; c-words-1224 (adfca's programs, gcc 15.2's answers): words ci took and dropped without a word, each program run by bin/ci run (the
+;; builder, the link, tools/cirun) and checking itself, then under its mutant (CI_WORDS_MUTANT), which must fail it: the link's
+;; symbols (link-syms.c: etext, end, __executable_start, ... at 0), an object nothing defines refused by name under bin/ci run's own
+;; link id (nowhere.c; its mutant: the link unbound, the run faults at 0)
+
+(defn- words-run
+  "bin/ci run FILE under CI_WORDS_MUTANT=M (nil: none) and the environment env's: [status output] (stdout and stderr, the tools'
+  warnings dropped)."
+  [m f & [env]]
+  (let [pb (ProcessBuilder. ^java.util.List ["bash" "-c" (str "bin/ci run " f " 2>&1; echo status $?")])
+        _ (when m (.put (.environment pb) "CI_WORDS_MUTANT" m))
+        _ (doseq [[k v] env] (.put (.environment pb) ^String k ^String v))
+        _ (.directory pb (java.io.File. ^String (System/getProperty "user.dir")))
+        o (let [p (.start pb) o (slurp (.getInputStream p))] (.waitFor p) o)
+        ls (remove #(re-find #"^(Reflection warning|Auto-boxing|.*recur arg for primitive)" %) (str/split-lines o))]
+    [(last ls) (str/join "\n" (butlast ls))]))
+
+(deftest words-refused-run
+  ;; c-words-1224: what ci cannot place refused by name, never taken in silence: a section of read-only and writable objects (gcc's
+  ;; section type conflict), a thread-local object in a section, __builtin_return_address of a level above 0; under
+  ;; CI_WORDS_MUTANT=sections the first two link (their bounds then refused as undefined), under retaddr the third runs
+  (doseq [[f want m] [["section-conflict.c" "refused (checker): w causes a section type conflict (section mixed)" "sections"]
+                      ["section-tls.c" "refused (by-design): a thread-local object in section tl (SPEC §14)" "sections"]
+                      ["return-address-1.c" "refused (by-design): main: __builtin_return_address (1): no caller's frame" "retaddr"]]]
+    (let [[st out] (words-run nil (str "test/c/judge/words/" f))]
+      (is (= "status 1" st) f)
+      (is (str/includes? out want) out))
+    (let [[_ out] (words-run m (str "test/c/judge/words/" f))]
+      (is (not (str/includes? out want)) (str f " under " m)))))
+
+(deftest words-link-run
+  (is (= "status 0" (first (words-run nil "test/c/judge/words/link-syms.c"))))
+  (is (not= "status 0" (first (words-run "linksyms" "test/c/judge/words/link-syms.c"))) "mutant linksyms")
+  (let [[st out] (words-run nil "test/c/judge/words/nowhere.c")]
+    (is (= "status 1" st))
+    (is (str/includes? out "refused (link-unresolved): the link: 1 object that neither the program nor musl defines (nowhere)") out))
+  (let [[st out] (words-run "linkid" "test/c/judge/words/nowhere.c")]
+    (is (not (str/includes? out "(nowhere)")) "mutant linkid")))
+
+(deftest words-section-weak-run
+  ;; c-words-1224 (adfca's s9a and s9b): a weak definition in a section another unit overrides keeps its bytes in its file's
+  ;; section, each file's objects in its place, on both links; under CI_WORDS_MUTANT=sectweak the section is ci's 4 objects again
+  (let [fs "test/c/judge/words/section-weak-a.c test/c/judge/words/section-weak-b.c"]
+    (is (= "status 0" (first (words-run nil fs))))
+    (is (= "status 0" (first (words-run nil fs {"CI_PREBUILT" "0"}))) "direct")
+    (is (not= "status 0" (first (words-run "sectweak" fs))) "mutant sectweak")))
+
+(deftest words-fragment-unit
+  ;; c-words-1224: a fragment whose candidates carry :section (an object's, a function's) and :align (a function's) through its
+  ;; fragment unit byte for byte (arbace.kernel.llvm's key lists; at 2314e441bb they refused the unit); its mutant, the lists
+  ;; without them (CI_WORDS_MUTANT=llvmkeys), is the process's environment's
+  (let [ls ["run/sections\t.\tgnu23\t\ttest/c/run/sections.c" "run/fn-aligned\t.\tgnu23\t\ttest/c/run/fn-aligned.c"
+            "words/section-weak-a\t.\tgnu23\t\ttest/c/judge/words/section-weak-a.c"]
+        rs ((requiring-resolve 'arbace.kernel.llvm/fragments) (System/getProperty "user.dir") ls 1)]
+    (doseq [[id v why] rs] (is (= :pass v) (str id ": " why)))))
+
 ;; queue 838 (after-tag 59): C23 6.7.7.3p2's constraint, as gcc 15.2's c-decl.cc diagnoses it: a variably modified object,
 ;; typedef or member at file scope, a block-scope extern one, a block-scope static or thread-local object of variable size,
 ;; each refused by the checker on its line (the 2898b8cb8 checker refused none: the builder's "incomplete" or nothing);
