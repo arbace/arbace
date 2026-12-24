@@ -165,11 +165,19 @@ mutants of `test/jvm/bytecode-jvms-verdicts.edn`'s `:hotspot-differs`; branch `j
   queue 660's C2, the own format corpus's `handler-empty` and `handler-past-end`, 10 cases, stated VerifyError since);
 - every failure the verifier throws is now a `VerifyError`, so a version 50 class fails over to inference on each of them
   (4.10.1: "in all cases where verification by type checking fails"; queue 660's C3);
-- a handler of a range that holds an `<init>` is held to the frame before it (4.10.1.4, 4.10.1.9), not to the one after it too as
-  HotSpot's (verifier.cpp:1818; doc/core/SPEC.md §49.14's rows): a class that initializes the object again in such a handler is taken;
-- a constructor's putfield before super() is taken when its reference names the class (4.10.1.9), where HotSpot wants the field declared
-  in it (verifier.cpp:2377): one a superclass declares, named so, is stored;
 - the switches' padding bytes are not checked (6.5 gives them no value; HotSpot refuses nonzero ones before version 51).
+But two such checks are HotSpot's (the user's decision of 2026-12-24, about 16:05 UTC, relayed by the coordinator: refused as java 26
+does; JVS13 (a) keeps the points above and the 39 mutants):
+- a handler of a range that holds an `<init>` is held to the frame after it as well as to the one before it, this still
+  uninitialized in the one after a constructor's own (verifier.cpp:1818 and 2478, check_code.c's merge_into_successors; 4.10.1.4 and
+  4.10.1.9 have the one before alone);
+- a constructor's putfield before super() is of a field the class declares (verifier.cpp:2377, check_code.c:2173; 4.9.2's prose, where
+  4.10.1.9 asks that the reference name the class).
+The Go build's JDK is not whole. Where its copy of a class has cut the superclass, the verifier's table has java 26's (`CUTS`,
+`tools/jdkcuts`); a question that a lacking class of the JDK's packages leaves open is taken for a yes, and verifyMethod gives the
+first such (the core says and counts it; the loader goes on without a word: the class's code meets the lacking class when it runs).
+An array: Object's clone may be called on it, and by type checking it goes for Cloneable and Serializable alone among interfaces
+(by inference for each, as check_code.c). The rows: doc/core/SPEC.md §49.14, `silent-verify-init` and `silent-verify-jdk`.
 
 ## 6. Stages
 

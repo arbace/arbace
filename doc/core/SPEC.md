@@ -35413,6 +35413,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-om-equals` | ObjectMethods' equals by getClass equality, the first getter first, no same-object test (§49.12) | silent-load | `omEqualsSub=false` |
 | `jvm-lookupswitch` | a lookupswitch's unsorted keys left to the lowering, which refuses them by name (§49.12) | silent-load | `whose cases [5 1] are not ascending` |
 | `jvm-verify` | no class verified by the loader's verifier, as before core-verify-1224 (§49.14) | silent-verify-types | `returnObject=x` |
+| `jvm-verify-init` | the same, a handler over super() run (§49.14) | silent-verify-init | `ctorAgain52=caught` |
+| `jvm-verify-gap` | a question the host's JDK does not answer is the class's error (§49.14) | silent-verify-jdk | `saxUp52=java.lang.VerifyError` |
 | `jvm-super-access` | a superclass or superinterface c may not access loaded (§49.12) | silent-load | `superAccess=sa` |
 | `jvm-circularity` | a circular hierarchy not checked at load, the run failing whole (§49.12) | silent-load | `interface conversion: interface {} is nil, not *jrt.Class` |
 | `jvm-om-component` | ObjectMethods' equals of a reference component by Objects.equals, as before (§49.12, aa590's F2) | silent-load | `omComponentSelf=true` |
@@ -36294,14 +36296,31 @@ rest ran. `String f(Object o)` returning o printed 7 where HotSpot and the loade
   subroutines, handlers, the classes asked for, where the error shows), `silent-verify-types` (the 19 of them that gave a value or
   another exception before) and `silent-verify-jump` (2 rows); HotSpot's lines, java 26. Control `jvm-verify`: no class verified
   (`returnObject=x`). The controls that drop a check the verifier makes too (`unverified-controls`) run without it.
-- **HotSpot beyond the JVMS** (`silent-verify-init`): HotSpot holds a handler to the frame after an `<init>` in its range as well as
-  to the one before it (verifier.cpp:1818, check_code.c's merge_into_successors), so it refuses a constructor that calls super()
-  again in the handler, or a new's object initialized again there. The loader's verifier has 4.10.1.9's frame, the one before, and
-  takes them. And before super() HotSpot lets a constructor store only a field its own class declares (verifier.cpp:2377,
-  find_local_field); the loader's verifier takes any field whose reference names the class (4.10.1.9's putfield), one a superclass
-  declares too, though the prose of 4.9.2 speaks of fields declared in the class. By JVS13 (a), the user's ruling, the verifier
-  follows the JVMS: both named, not cured. class-diff knows such rows by their classes (`init-handler`, `init-putfield`):
-  Cduninit_82's row 2, and 57 rows of round 2's uninit list (59 of its 207 events; class-diff-2-known.edn). The other 148 throw.
+- **HotSpot beyond the JVMS, refused as java 26 does** (`silent-verify-init`; the user's decision of 2026-12-24, about 16:05 UTC;
+  JVS13 (a) keeps the rest, doc/classes/BYTECODE-SURVEY.md §5). HotSpot holds a handler to the frame after an `<init>` in its range
+  as well as to the one before it (verifier.cpp:1818, 2478, check_code.c's merge_into_successors); 4.10.1.4 and 4.10.1.9 have the
+  one before alone. So a handler over a constructor's own `super()` or `this()` is never type safe from version 50 on, and in an
+  older class file the constructor may not return from it; and a new's object cannot be initialized again there. And before
+  super() a constructor stores only a field its own class declares (verifier.cpp:2377, find_local_field; 4.9.2's prose), where
+  4.10.1.9's putfield asks only that the reference name the class. The core and the loader took both until then: 57 rows of
+  class-diff's round 2 (59 of its 207 events, 48 the handler's and 11 the putfield's), known rows no longer.
+  Control `jvm-verify-init`: no class verified (`ctorAgain52=caught`).
+- **The host's gaps are no class's error** (`silent-verify-jdk`; abf570's reading, on Ghidra's jars). The Go build's JDK has 7,797
+  of java 26's 27,546 classes, and of 55 of them a copy with another superclass (JComponent's is Object). A cut superclass is the
+  verifier's own table's (`CUTS`; `tools/jdkcuts` derives and compares it), so such a question has java 26's answer, a VerifyError
+  too. A class of the JDK's packages that the host lacks answers nothing: the question is taken for a yes and the rest verified; an
+  error whatever the answer stays the class's, and without one the class is not verified (a line on stderr, counted as refused).
+  The same of a program's class that needs one the host lacks. A lacking class outside the JDK's packages is
+  NoClassDefFoundError's, as HotSpot's. Control `jvm-verify-gap`: a gap the class's error (`saxUp52=java.lang.VerifyError`).
+- **Arrays** (the same rows): Object's clone may be called on an array (4.10.1.8; old compilers do); from version 50 on an array
+  goes for an interface only when that is Cloneable or Serializable (4.10.1.2), an invokeinterface's receiver too; an interface
+  may not call Object's protected clone on an Object. The loader had each otherwise.
+- **An older executable's verifier.** An executable built before this branch (stage 0 until the next seed) holds the older
+  verifier: `host-verifier` asks whether verifyMethod gives a String, and if not loads the checkout's
+  arbace/lang/BytecodeVerifier.ae under another name, interpreted (1 s a process; 0.5 to 16 ms a class). b2j's and the JVM crop's
+  routes have it at their build.
+- **Beside java 26 on Ghidra's jars** (8 of the reader's 10 groups, 12,663 classes, stage 0, 2026-12-24): 48 refused, each for a
+  class absent from the group's jars, java 26 failing on each too; no VerifyError on either side (before: 202 refused in the 10).
 - Not HotSpot's: the messages, which are the loader's; a StackMapTable that does not decode, VerifyError by the JVMS (JVS13 (a)). A
   class the host cannot define is not verified: a line on stderr, and the count line's `verifier` as refused.
 - The rows found a fault in the loader, cured: `Bytecode/link` linked the superclass and not the superinterfaces (JVMS 5.4;
@@ -36979,7 +36998,7 @@ unchecked: `x5,x5,`). After the cures only the programs they touch were run agai
 lines are the first run's, the lowering of their statements unchanged (as CF-8).
 
 **The verifier** (until core-verify-1224, §49.14: the loader's verifier now runs, the mask is gone, and an event that is not
-HotSpot's VerifyError is a fault, but of the classes `init-handler` and `init-putfield`; the counts below are the round's own. Main's ruling: what the core does with a class the verifier refuses is a choice; a named limit, counted, no
+HotSpot's VerifyError is a fault; the counts below are the round's own. Main's ruling: what the core does with a class the verifier refuses is a choice; a named limit, counted, no
 verifier built): a program holding refused classes (`$NVk`) has HotSpot's VerifyError events masked, counted by name (the
 generator's fault when the VerifyErrors are not exactly the refused classes' first uses). The masked events' values on the core
 are not stable from run to run (an uninitialized object's identity hash, Cduninit_82 rows 1 and 2), which is why they are masked
