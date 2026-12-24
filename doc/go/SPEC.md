@@ -329,6 +329,7 @@ packages of the module import each other by those paths, as in any module
 | `:goexperiment` | `""` | `GOEXPERIMENT` |
 | `:cgo` | `false` | `CGO_ENABLED`, `false` in every pinned configuration (§9.4) |
 | `:compiler` | `"gc"` | always gc |
+| `:godebug` | `["panicnil=1"]` | a main package's, when its `go.mod` has `godebug` lines: them (go-words-1224) |
 
 The helper gives go list's file lists apart (`:s-files`, `:h-files`, `:syso-files`, and the
 cgo-only lists, empty with cgo off, so in every configuration: amendment, accepted
@@ -1225,7 +1226,8 @@ Every `//go:` directive (and every other `//name:` directive go/ast recognizes, 
    as a `//go:` line (amendment, accepted 2026-10-08).
 
 Directives before the package clause are in `go/file` (§4.3): `//go:build` and `// +build` in
-`:build`, the others (`//go:debug`) in `:directives`. Directives between the package clause and
+`:build`, the others (`//go:debug`) in `:directives`. A `//go:build` after the package clause is refused, in gc's words
+(`misplaced compiler directive`; go-words-1224). Directives between the package clause and
 the end of the imports are elements of `:imports` (§4.3). Directives inside function bodies
 are not attached to anything gc reads; they are kept as statement-level `(go/directive "...")`
 forms in the statement list where they stand, `//line` included (§10.3). A `//line` comment
