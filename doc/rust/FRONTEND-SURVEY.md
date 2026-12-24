@@ -9590,8 +9590,8 @@ test/rust/front/dup/silent.rs (`silent3-*`: 122 that rustc refuses, 4 files of r
   raw pointer, in a struct's tail and in a cast alike. With it: a `&` as a `&mut` slice or object, `dyn Iterator<Item = i32>` as one of
   u8, an object's associated types and auto traits (`dyn As<O = i32>`, `dyn Fn() + Send`). Faults rf-unsize-elements, rf-unsize-mut,
   rf-object-projection, rf-object-autos.
-- **A function of another number of arguments met any Fn bound** where it was no call's own argument: `fn f() -> impl Fn(i32) -> i32 { || 1 }`,
-  `Box<dyn Fn(i32) -> i32>`. E0593 by the number, E0631 by a type. Fault rf-fn-count.
+- **A function of another number of arguments met any Fn bound** where it was no call's own argument:
+  `fn f() -> impl Fn(i32) -> i32 { || 1 }`, `Box<dyn Fn(i32) -> i32>`. E0593 by the number, E0631 by a type. Fault rf-fn-count.
 - **A function pointer's ABI and safety were left out**: an `extern "C" fn` or an `unsafe fn` as a `fn`, by a value, a cast and a Fn
   bound. A safe pointer as an unsafe one is a coercion of its own, `UnsafeFnPointer`, which was not built. Fault rf-fn-quals.
 - **A closure met every bound but its signature's**: Copy, Clone, Send, Sync, and Fn of one that writes or moves out, as typeck does not
@@ -9606,4 +9606,9 @@ test/rust/front/dup/silent.rs (`silent3-*`: 122 that rustc refuses, 4 files of r
 
 Left: `'static` asked of a closure's captures (E0597, E0373) is not judged. A clause that fails within a blanket impl is told by its own
 bound: `|| 1` for an `impl Cb`, `impl<F: Fn(i32) -> i32> Cb for F`, is E0277 here, E0593 in rustc. A function item cast to an integer or
-to a raw pointer (`f as usize`, `f as *const ()`) is not built, refused by name.
+to a raw pointer (`f as usize`, `f as *const ()`) is not built, refused by name. A trait whose own bound needs
+`Self: Sized` (`trait Su: Da {}` with `trait Da<A = Self>`, E0277) is accepted: declarations are not asked whether they are well formed.
+
+typeck's select-cache keeps an ambiguous answer. No program shows it stale: its key is the trait reference with every variable known so
+far put in, so a variable fixed in between asks anew, and it lives for one body. A strict and a non-strict question share a key; each
+hit answered again and compared (dup-check's 863 programs, std-rows' 836 bodies) gave the same answer every time.
