@@ -242,13 +242,18 @@ haskell_compiled() {
     haskell_left compiled "$1" "$o/entered.mc" "$o/installed"
   else not_built compiled "$1" "$w/exe/$1.log"; fi
 }
+# haskell_front ID: the program's STG, which the front end's own line must call ok: a file left beside an error is no program
+haskell_front() {
+  local x; x=$(grep -m1 "^$1 " "$w/front.log")
+  if [[ $x == "$1 ok "* ]] && [ -s "$w/front/stg/$1/Main.stg.ae" ]; then mkdir -p "$w/core/$1"; mv "$w/front/stg/$1" "$w/core/$1/stg"
+  else rm -rf "$w/core/$1"; fault own "$1" "no STG: ${x:-no line of the front end}"; fi
+}
 run_haskell() {
   local i fs=()
   while read -r i; do fs+=("$w/src/$i.hs@$i"); rm -rf "$w/core/$i"; done < "$1"
   (export GOMEMLIMIT=2500MiB; tool arbace.repr.haskell.front build --flags -XGHC2021 --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/front" "${fs[@]}") > "$w/front.log"
   while read -r i; do
-    if [ -s "$w/front/stg/$i/Main.stg.ae" ]; then mkdir -p "$w/core/$i"; mv "$w/front/stg/$i" "$w/core/$i/stg"
-    else fault own "$i" "no STG: $(grep -m1 "^$i " "$w/front.log")"; fi
+    haskell_front "$i"
   done < "$1"
   ! want own || each haskell_own < "$1"
   if want eval; then
@@ -317,7 +322,7 @@ audit() {
 whole() { ! grep $'\trefused\t\|\tleft\t' "$w/rows.tsv"; }
 judge_test() {
   local c n bad=0 lang=judge roads=own,eval,compiled w=$root/.tmp/core-managed-diff/judge r
-  for c in sound one-refused status crash tool-failed not-run cut-short caught-line stray all-refused compiled-ran compiled-none evaluated-none left; do
+  for c in sound one-refused status crash tool-failed not-run cut-short caught-line stray all-refused compiled-ran compiled-none evaluated-none front-ok front-errors left; do
     rm -rf "${w:?}"; mkdir -p "$w"/{src,out/own,out/eval,out/compiled}; : > "$w/rows.tsv"; : > "$w/again"
     printf 'a\nb\n' > "$w/ids"; echo "1 2" > "$w/src/a.seeds"; echo 3 > "$w/src/b.seeds"; printf '1\n2\n3\n' > "$w/seeds"
     for r in own eval compiled; do
@@ -338,15 +343,18 @@ judge_test() {
       compiled-*) mkdir -p "$w/core"; echo 5 > "$w/core/a.emitted"; n=0; [ $c = compiled-ran ] || n=5
         echo "jsi aot: interp-static $n interp-dynamic 0 unit " > "$w/out/compiled/a.err"; js_left compiled a ;;
       evaluated-none) printf 'main:Main f\nmain:Main g\n' > "$w/entered"; : > "$w/evaluated"; haskell_left eval a "$w/entered" "$w/evaluated" ;;
+      # STG written beside the front end's errors: a run of it is no run of the program
+      front-*) mkdir -p "$w/front/stg/b"; echo '(stg/module {})' > "$w/front/stg/b/Main.stg.ae"
+        if [ $c = front-ok ]; then echo 'b ok  (9ds)'; else echo 'b typecheck-errors 1: "unrenamed variable: x" (9ds)'; fi > "$w/front.log"; haskell_front b ;;
       # a part left to the interpreter, the output all the same (native-floor-1223): the audit's exit holds the count at 0
       left) left eval b "2 functions on the crop's interpreter" ;;
     esac
     judge "$w/ids" "$w/out/own" > "$w/judge.log"; n=0; audit "$w/seeds" > "$w/audit.log" || n=1
     # one-refused passes a run over random programs, and check and host (whole) not
     case $c in sound) whole > /dev/null || n=1 ;; one-refused) ! whole > /dev/null || n=1 ;; esac
-    case $c in sound|one-refused|compiled-ran) [ $n = 0 ] ;; *) [ $n = 1 ] ;; esac || { bad=1; echo "   FAIL the judge on $c: $(tr '\n' ' ' < "$w/audit.log")"; }
+    case $c in sound|one-refused|compiled-ran|front-ok) [ $n = 0 ] ;; *) [ $n = 1 ] ;; esac || { bad=1; echo "   FAIL the judge on $c: $(tr '\n' ' ' < "$w/audit.log")"; }
   done
-  [ $bad = 0 ] && echo "   ok   the judge: sound outputs pass, one file refused too; a status, a crash, a tool that failed, a road not run, an output cut short, a caught line, a stray line, a road all refused, a road that ran none of the program's functions and a part left to the interpreter fail"
+  [ $bad = 0 ] && echo "   ok   the judge: sound outputs pass, one file refused too; a status, a crash, a tool that failed, a road not run, an output cut short, a caught line, a stray line, a road all refused, a road that ran none of the program's functions, STG beside the front end's errors and a part left to the interpreter fail"
 }
 
 start() { w=${MANAGED_DIFF_WORK:-$root/.tmp/core-managed-diff}/$1; rm -rf "${w:?}"; mkdir -p "$w"/{src,out,core,exe}; : > "$w/rows.tsv"; "prep_$1"; }
@@ -462,11 +470,28 @@ if [ "$check" = host ]; then
       mkdir -p "$w/ref"
       ARBACE_PATH=$root GOMEMLIMIT=1500MiB "$(arbace_host_exe)" "${gen%/*}/ocaml_refused.ae" "$hostd/ocaml.refused" "$oi/stdlib-native-build" "$w/ref" 2>&1 || bad=1
     fi
-    if [ "$lang" = haskell ]; then # a module GHC refuses is refused by the front end, not made an empty module (Haskell2010 has no 1_000)
-      mkdir -p "$w/ref"; printf 'module Main where\nmain :: IO ()\nmain = print (1_000 :: Int)\n' > "$w/ref/r.hs"
-      x=$(tool arbace.repr.haskell.front build --flags -XHaskell2010 --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/ref/o" "$w/ref/r.hs@r")
-      if [[ $x == *"r read "*"Illegal underscores in integer literals"* ]]; then echo "   ok a module with a literal its language lacks is refused by the front end"
-      else echo "   FAIL the front end took a module with a literal its language lacks: $x"; bad=1; fi
+    if [ "$lang" = haskell ]; then # no program is made of a module GHC refuses (Haskell2010 has no 1_000; a name bound nowhere, once the literal 0;
+      # a name of two modules, an own one among them; an export or a record's label that is no typed hole; a type error), nor of one that
+      # imports a module without a recorded interface; sound ones are taken, one that declares names of Prelude's too (all kinds: OwnNames.hs)
+      mkdir -p "$w/ref"; n=0; m=()
+      hs_ref() { n=$((n + 1)); m+=("$w/ref/r$n.hs@r$n"); printf '%s\n%b\n' "${3:-module Main where}" "$2" > "$w/ref/r$n.hs"; echo "$1" > "$w/ref/r$n.want"; }
+      hs_ref 'r1 read .*Illegal underscores in integer literals' 'main :: IO ()\nmain = print (1_000 :: Int)'
+      hs_ref 'r2 rename not in scope: var nosuch' 'main :: IO ()\nmain = print (1 + nosuch :: Int)'
+      hs_ref 'r3 rename no interface for Text.Read' 'import Text.Read (readMaybe)\nmain :: IO ()\nmain = print (readMaybe "12" :: Maybe Int)'
+      hs_ref 'r4 rename ambiguous occurrence filter ' 'import Data.Map\nmain :: IO ()\nmain = print (length (filter even [1, 2 :: Int]))'
+      hs_ref 'r5 typecheck-errors [1-9]' 'main :: IO ()\nmain = print (not 1.5e0 && (True :: Int))'
+      hs_ref 'r6 rename ambiguous occurrence lookup ' 'lookup = 3 :: Int\nmain :: IO ()\nmain = print lookup'
+      hs_ref 'r7 rename not in scope: var _nosuch' 'main :: IO ()\nmain = print (1 :: Int)' 'module Main (main, _nosuch) where'
+      hs_ref 'r8 rename not in scope: var _b' 'data T = T { a :: Int }\nmain :: IO ()\nmain = case T { a = 1, _b = 2 } of T n -> print n'
+      hs_ref 'r9 typecheck-errors 1: "unrenamed variable: [^ ]* var .._hole' 'main :: IO ()\nmain = print (1 + _hole :: Int)'
+      hs_ref 'r10 ok ' 'lookup :: Int -> Int\nlookup x = x\nmain :: IO ()\nmain = print (Main.lookup 3)'
+      hs_ref 'r11 ok ' 'main :: IO ()\nmain = print (1 :: Int)'
+      rm -rf "$w/ref/o"; tool arbace.repr.haskell.front build --flags -XHaskell2010 --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/ref/o" "${m[@]}" > "$w/ref/log"
+      for i in $(seq "$n"); do
+        x=$(grep "^r$i " "$w/ref/log"); grep -q '^r[0-9]* ok ' "$w/ref/r$i.want" && k=1 || k=0; [ -f "$w/ref/o/stg/r$i/Main.stg.ae" ] && f=1 || f=0
+        if [[ $x =~ ^$(cat "$w/ref/r$i.want") ]] && [ $k = $f ]; then echo "   ok   the front end: $(cut -c1-110 <<< "$x"), $([ $f = 1 ] && echo a program || echo no program) made"
+        else echo "   FAIL the front end on r$i: $x, a program made: $f"; bad=1; fi
+      done
     fi
     echo "   $lang: $(($(date +%s) - t0)) s"
   done

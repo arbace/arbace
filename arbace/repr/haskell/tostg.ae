@@ -246,6 +246,14 @@
   (apply str (mapcat (fn [b] (let [b (bit-and (int b) 255)] (if (zero? b) [(char 0xC0) (char 0x80)] [(char b)])))
                      (.getBytes s "UTF-8"))))
 
+;; what module-stg met and has no rule for, in words: the forms hold a 0 or a default alternative there, so they are no program
+;; (front.ae refuses the module; lib-check, which judges binding by binding, goes on)
+(def holes (atom []))
+(defn- hole! [what x]
+  (let [m (str what " not handled: " x)]
+    (swap! holes conj m)
+    (binding [*out* *err*] (println (str "tostg: " m)))))
+
 (defn lit-form
   "A Core literal's text as an STG literal and its PrimRep"
   [t]
@@ -273,7 +281,7 @@
     (= t "__NULL") [(list 'nulladdr) :addr]
     ;; HF10-P5 (a): a foreign import's label (dsFLabel's MachLabel), "&label:SYMBOL:fun|data"
     (str/starts-with? t "&label:") (let [[_ sym k] (re-matches #"(?s)&label:(.*):(fun|data)" t)] [(list 'label sym (keyword k)) :addr])
-    :else (do (binding [*out* *err*] (println "tostg: literal not handled:" t)) [(list 'int 0) :int])))
+    :else (do (hole! "literal" t) [(list 'int 0) :int])))
 
 (defn- hexify
   "The float literals' bits as 0x numbers (the reader takes 0x integers)"
@@ -1476,7 +1484,7 @@
                                 (and (= :default c) void?) (list 'alt (unboxed-name 0) [] (expr body))
                                 (= :default c) (list 'alt :default [] (expr body))
                                 (head? c 'lit) (list 'alt (first (lit-form (second c))) [] (expr body))
-                                (not (vector? c)) (do (binding [*out* *err*] (println "tostg: alternative not handled:" (pr-str c)))
+                                (not (vector? c)) (do (hole! "alternative" (pr-str c))
                                                       (list 'alt :default [] (expr body)))
                                 (unboxed-con? c)
                                 (let [comps (or (expr-comps s) (mapv local-reps xs))
@@ -1516,7 +1524,7 @@
              ;; the scrutinee's lets floated out of the case (CorePrep's cpeBody floats)
              ;; and its case floats (a strict context: StrictContextFloatable, Note [BindInfo and FloatInfo])
              (float-scrut (expr s) (fn [se] (list 'case se [bn brep] at salts))))))
-      (do (binding [*out* *err*] (println "tostg: expression not handled:" (pr-str (first e)))) (list 'int 0)))))
+      (do (hole! "expression" (pr-str (first e))) (list 'int 0)))))
 
 (defn- sat-con?
   "A data constructor of fields as an argument (atom-of saturates it into a closure)"
@@ -1761,6 +1769,7 @@
 (defn module-stg
   "The desugared program as STG forms (a vector of top-level forms, the header first)"
   [r units file]
+  (reset! holes [])
   (binding [*r* r *units* units *names* (atom {}) *n* (atom 0) *reps* (atom {}) *joins* (atom #{}) *lreps* (atom {}) *multi* (atom {}) *mcomps* (atom {}) *njoins* (atom #{})]
     (let [simpl? (not= "0" (System/getenv "REPR_HASKELL_SIMPL"))
           r (update r :core drop-proof-matches)
