@@ -9989,6 +9989,8 @@ core text, and so its judge, its compiled package, its result and its speed, are
 - An OCaml submodule or functor is one binding, so one unit. A file that is one functor (`Stdlib__Map`) stays whole.
 - An expression between two definitions (Scheme's `(display ...)`, OCaml's `let () =`) is a unit named after the last named definition before it: `["n" :then]`,
   `["n" :then 2]`. A definition inserted between the two renames it.
+- A name the program gives more than once (psyntax calls every helper of a record type `g`; an OCaml `let` that shadows another) is told apart by the next definition whose
+  name is its own: `["g" :for "point?"]`, `["g" :for "point?" 2]`. Counted through the program, as at first, a record type inserted renamed those of every later one.
 - The order of the effects is the order of the link's `:defs`. Two definitions swapped in the source move no named definition, only the link.
 
 **What a unit says, and what the link says instead.** A unit names nothing by its place in the program:
@@ -10030,8 +10032,9 @@ driver with `--places`, and `arbace.repr.ocaml.typer lambda --simplify`, whose d
 | Scheme: `show`'s body | 19 | `show` | |
 | Scheme: `extra` defined after `n` | 19 | the shell (its count of cells) | `extra` and the two expressions now after it; the same two after `n` |
 | Scheme: `k` and `n` in the other order | 19 | none | the two expressions, now after `k`; the same two after `n` |
-| Scheme (`scheme-texts`): a number in a string, in a quoted symbol, and in a string that reads as a gensym | 19 | `price`, `mark`, `label` | |
-| Scheme (`scheme-texts`): `q` calls `h`, which `p` alone called; `d`'s constant is now `c`'s too | 19 | `q`, `d` | |
+| Scheme (`scheme-texts`): a number in a string, in a quoted symbol, and in a string that reads as a gensym | 21 | `price`, `mark`, `label` | |
+| Scheme (`scheme-texts`): `q` calls `h`, which `p` alone called; `d`'s constant is now `c`'s too, `first`'s one of `both`'s | 21 | `q`, `d`, `first` | |
+| Scheme (`scheme-texts`): a record type defined after `first` (every later gensym's number another) | 21 | the shell | its 4 procedures and 3 helpers |
 | OCaml: `twice`'s body | 20 | `twice` | |
 | OCaml: `odd`'s body | 20 | `even` (the `let rec` of both) | |
 | OCaml: `extra` defined before `twice` | 20 | the shell (its size), the exports' block | `extra` |
@@ -10047,7 +10050,7 @@ The link moves in each but the texts'. A blank line inserted moves the link alon
 
 The 11 have one definition or none to part (`Map`, `Set` and the `Labels` modules among them); none was left whole for another reason. The crops' whole corpora (§16.14's 39 and 94) were not judged again.
 
-**Controls** (`units managed`, 64 rows, one of them that neither sample is left whole): a join that gives another program, a value crossing two definitions, a cell without a name
+**Controls** (`units managed`, 65 rows, one of them that neither sample is left whole): a join that gives another program, a value crossing two definitions, a cell without a name
 (each program judged as one unit, named in its link and on stderr with its reason); the fronts' numbers left in the units (16 units move for 2 in OCaml, 5 for 1 in Scheme); a program one unit (the edit
 moves the program); two definitions swapped, or their names swapped, in the link; a stamp, a constant's place or a value's number changed; a definition left out.
 
@@ -10057,13 +10060,13 @@ compiling the whole unit costs (stage 0, one process, GOMAXPROCS 2, the second o
 
 | unit | definitions | operations | compiled whole | cut | definitions keyed | cut and keyed |
 |---|---:|---:|---:|---:|---:|---:|
-| srfi-1's test program | 208 | 20,768 | 2,863 | 5,916 | 585 | 6,501 |
-| `(chezscheme)` of oneshot's gen | 374 | 10,393 | 1,811 | 3,217 | 345 | 3,562 |
-| `(si format)` | 88 | 8,152 | 1,192 | 2,369 | 225 | 2,594 |
-| `(srfi :1 lists)` | 110 | 5,311 | 971 | 1,641 | 147 | 1,788 |
-| `CamlinternalFormat` | 76 | 8,968 | 1,834 | 1,784 | 242 | 2,026 |
-| `Stdlib__Format` | 232 | 3,806 | 930 | 807 | 134 | 941 |
-| `Stdlib__List` | 75 | 2,935 | 451 | 681 | 75 | 756 |
+| srfi-1's test program | 208 | 20,768 | 2,766 | 5,089 | 527 | 5,616 |
+| `(chezscheme)` of oneshot's gen | 374 | 10,393 | 1,433 | 2,760 | 475 | 3,235 |
+| `(si format)` | 88 | 8,152 | 1,097 | 2,145 | 326 | 2,471 |
+| `(srfi :1 lists)` | 110 | 5,311 | 834 | 1,360 | 158 | 1,518 |
+| `CamlinternalFormat` | 76 | 8,968 | 1,375 | 1,369 | 348 | 1,717 |
+| `Stdlib__Format` | 232 | 3,806 | 655 | 674 | 153 | 827 |
+| `Stdlib__List` | 75 | 2,935 | 408 | 521 | 71 | 592 |
 
 `cut` was not made fast. Were it free, keying and reading the entries back would still leave at most about 2 s to save of srfi-1's program, whose text alone takes 5 s to read; and
 Go compiles a package whole whichever definition moved (its time was not measured here). A definition compiled alone would also have to lose what the compiler knows across
