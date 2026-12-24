@@ -4160,3 +4160,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Alternative:** g++'s low bit; not taken, the standard says otherwise and our own constants did. Built as recommended, not ruled.
 - **Read by a99929d97b3e0e0e0:** seven programs and about 45 lines through the checker beside both compilers: at run time every value is clang++'s; yes. **Left for cpp-enum-bool-2, silent, main's too:** a constant that is a template argument, an array bound or an enumerator's value is not converted; `enum A : bool { h = 1.0 }` is taken.
 - **Rows:** test/cpp/selftest/enum-bool/ (three files, a control among them), silent/enum-bool.
+
+## 2026-12-24 14:32 UTC: arm64's encoder at its edges, held to llvm-mc's words (arm64-encode-1224)
+
+- **What:** test/asm/encode-edges-arm64.ae, 9,750 rows: the forms the native emitter writes (153 shapes by its images' census) at the ends of their ranges: all 5,334 and 1,302 logical immediates and 524 that have none, all 256 floating-point ones, shifts, bitfields, loads and stores scaled, unscaled and in pairs, branches at their reach. 8,472 have a word, the rest a refusal; none is against the architecture, and a64i's own lowering gives the same 8,472 words. `bin/repr-asm --arch arm64 encode-edges` (6 s) is the last command of asm-arm64-essential.
+- **llvm-mc 23.1.5 over every line,** alone, by the pack's judge.sh: 0 words differ in 9,750. `fcmp d0, #0`, the zero the emitter writes, LLVM refuses (it wants `#0.0`): the two lines have the verdict `either` and the judge names them.
+- **A silent wrong word, in the asm crop's text alone** (the emitter writes no such immediate): the reader kept no spelling, so `fmov d0, #0x10`, LLVM's encoded imm8 (4.0), got 16.0's word, and `#010`, LLVM's 10.0, got 8.0's. gnu.ae marks an FP operand's `#0x..` as `(hex N WIDTH)` and another spelling as its float; the printer writes them back as written; past 255 or negated is refused by name. 54 rows failed before; the control is the reader without the marking.
+- **Alternative:** every integer refused as an FP immediate (the first commit): loud, but `fmov d3, #3` is right code.
+- **Built as recommended, not ruled:** the `either` rows. **Read by the coordinator** at both commits, the judge's last line added at the landing. **Left, each an acceptance or a refusal:** `#0x10+1` is taken by its value, where LLVM reads one token.
