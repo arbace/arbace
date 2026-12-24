@@ -239,6 +239,8 @@
 #                                         its own object's Rust crate, with its C shim and its functions' causes
 #        bin/core-kernel c2r-objects-judge [ID...]
 #                                         the oracle tier's judge of that shape over test/core/kernel/object-*.c
+#        bin/core-kernel c2r-list         test/core/kernel/c2r-list.txt with cgo-sample.txt: the programs of c2r-sample and c2r-idiom,
+#                                         checked against the tree and c2r-idiom.edn, nothing run
 #        bin/core-kernel c2r-idiom [--record [--accept ID]...] [--only LIST] [--jobs N]
 #                                         K2-Q10 (a)'s check-time part (SPEC.md §15.6.1-§15.6.5; bin/lib/core/c2r-idiom, its
 #                                         header): the fixtures test/core/k2/idiom/ (counts by hand, mutants), then c2r's own
@@ -374,7 +376,7 @@
 #                                         and arbace.reflect with their loaded sources, six edits each moving the units named
 #                                         alone; all: every embedded namespace but arbace.core in 8 shards (about 40 minutes)
 #        bin/core-kernel attach [check | lists DIR [ID...] | corpus CROP SPEC MODE [STEP] [--owed] | key CROP | program CROP DIR |
-#                                build CROP | path CROP | embedded]
+#                                build CROP | path CROP | embedded | standin [CROP...]]
 #                                         CR10 (doc/core/SPEC.md §17, arbace.attach): a crop's reader attached as a server
 #                                         process over a pipe. check (the default, seconds): the samples read in process and
 #                                         attached, the same values; C's REPL through the attachment; the controls (a killed
@@ -392,7 +394,10 @@
 #                                         there); path CROP: the stored program at the checkout's key, for ARBACE_ATTACH_C, _MLIR,
 #                                         _SCHEME, _ASM, _WASM, _LLVM, _JVM, _CPP, _PYTHON, _HASKELL, _OCAML, _GO, _RUST, _JAVA, _JS. embedded: CR10-A28's control
 #                                         (SPEC.md §17.12, queue 807), the embedded namespaces (embedded_nss) loaded as the base
-#                                         build's host_compile loads them, none of arbace_crop_paths among them (2 min). The
+#                                         build's host_compile loads them, none of arbace_crop_paths among them (2 min).
+#                                         standin: every crop's program directory made and its server run by the tools' host
+#                                         from the program's own files alone (SPEC.md §17.13; bin/lib/attach/standin.bash;
+#                                         about 8 min), what a compiled program would lack. The
 #                                         crops: c, mlir, scheme, asm, wasm, llvm, jvm, cpp, python, haskell, ocaml, go, rust, java, js
 #                                         (queues 740, 760, 786, 787, 788, 789, 790, 791, 792: SPEC.md §17.11; Clojure is
 #                                         read in the REPL's own process by design, every verb refusing it by name: queue 793,
@@ -853,6 +858,23 @@ run_mlir() {
   arbace_tool -m arbace.kernel.mlir mlir "$root" "$work/mlir.tsv" "$@" "$work/core-tier.tsv" "$work/core-conversion.tsv" "$work/samples.tsv"
 }
 
+# c2r_list sample|idiom: the programs c2r-sample and c2r-idiom take when no --only names others: test/core/kernel/c2r-list.txt's fixtures
+# (its `idiom PATH` lines idiom's alone) and cgo-sample.txt's programs
+c2r_list() {
+  awk -v w="$1" '/^#/ || !NF { next } $1 == "idiom" { if (w == "idiom") { sub(/^idiom /, ""); print }; next } { print }' "$root/test/core/kernel/c2r-list.txt" "$root/test/core/kernel/cgo-sample.txt"
+}
+
+# c2r_list_check: the list against the tree and the record, nothing run: a line of no file or named twice, a c2r-*.c of the directory no line
+# names, and a program recorded in c2r-idiom.edn that no whole run takes (a recorded row nothing judges) fail by name: 1
+c2r_list_check() {
+  local k=$root/test/core/kernel bad
+  bad=$( { c2r_list idiom | sort | uniq -d | sed 's/^/named twice: /'
+    sed '/^#/d;s/^idiom //' "$k/c2r-list.txt" | while IFS= read -r f; do [ -f "$root/$f" ] || echo "no such file: $f"; done
+    for f in "$k"/c2r-*.c; do case $f in *.main.c) ;; *) echo "${f#"$root"/}" ;; esac; done | sort | comm -23 - <(c2r_list idiom | sort) | sed 's/^/in no line: /'
+    grep -o '^  "[^"]*[/][^"]*" {' "$k/c2r-idiom.edn" | cut -d'"' -f2 | sort | comm -23 - <(c2r_list idiom | sort) | sed 's/^/recorded in c2r-idiom.edn, taken by no whole run: /'; } )
+  [ -z "$bad" ] || { sed 's/^/   FAIL c2r-list.txt: /' <<< "$bad"; return 1; }
+}
+
 # run_c [--record] [--only LIST] [--corpus C,...]: C's run corpora's programs, as bin/lib/ci/check enumerates them (its list.tsv:
 # the corpora's gcc.list by arbace.repr.c.ppcheck lists, less the programs gcc did not build), each built and judged by
 # arbace.kernel.c in one process; ci's environment as bin/ci sets it (the target's sysroot, the asm table, musl's forms held)
@@ -995,7 +1017,9 @@ flat_row() {
 # changed, must give another run than ci's
 run_flat_sample() {
   local rc=0 n=0 bad=0 ci core r k st dir=$root/test/core/kernel t u w ci2 co2
-  local fnames=$work/flat-names m says; rm -rf "$fnames"
+  local fnames=$work/flat-names m says
+  . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$fnames" core-kernel || return 1   # one run at a time in it
+  rm -rf "$fnames"
   arbace_tool -p "$root/test" -m arbace.kernel.flat check "$root" "$fnames" || rc=1
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   # what a unit may not say (test/core/kernel/flat-names.edn, SPEC.md §12.19): the evaluator's loader refuses each edited unit by the
@@ -3347,7 +3371,9 @@ case ${1:-} in
                   . "$root/bin/lib/attach/program.bash"; attach_path "$2" ;;
             embedded) [ $# = 1 ] || { echo "core-kernel attach embedded" >&2; exit 2; }
                       . "$root/bin/lib/attach/program.bash"; attach_embedded ;;
-            *) echo "core-kernel attach: [check | lists DIR [ID...] | corpus CROP SPEC MODE [STEP] [--owed] | key CROP | program CROP DIR | build CROP | path CROP | embedded]" >&2; exit 2 ;;
+            standin) shift
+                      "$root/bin/lib/attach/standin.bash" "$@" ;;
+            *) echo "core-kernel attach: [check | lists DIR [ID...] | corpus CROP SPEC MODE [STEP] [--owed] | key CROP | program CROP DIR | build CROP | path CROP | embedded | standin [CROP...]]" >&2; exit 2 ;;
           esac ;;
   units) shift
          case ${1:-sample} in
@@ -3505,6 +3531,7 @@ case ${1:-} in
   c2r-sample) shift; . "$root/bin/lib/core/c2r"; run_c2r_sample "$@" ;;
   c2r-controls) . "$root/bin/lib/core/c2r"; run_c2r_controls ;;
   c2r) shift; . "$root/bin/lib/core/c2r"; run_c2r "$@" ;;
+  c2r-list) c2r_list idiom; c2r_list_check ;;
   c2r-idiom) shift; . "$root/bin/lib/core/c2r-idiom"; run_c2r_idiom "$@" ;;
   c2r-rustc) shift; . "$root/bin/lib/core/c2r-rustc"; run_c2r_rustc "$@" ;;
   c2r-tools) shift; . "$root/bin/lib/core/c2r-tools"; run_c2r_tools "$@" ;;
@@ -3516,5 +3543,5 @@ case ${1:-} in
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
   *) [ -n "${1:-}" ] || set -- given
-     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-diff, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, java-diff, clojure-emit, clojure-diff, flat-sample, flat, passes, passes-sample, passes-diff, passes-shapes, native-sample, native-template-meaning, native, native-exe, native-exe-sample, native-floor, fp-flags, flat-compile-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-direct-census, llvm-composed, llvm-native, llvm-sample, asm-sample, asm-words, asm-flat-sample, asm-flat, asm-flat-amd64, asm-flat-arm64, asm-flat-diff, flat-diff, asm-flat-real, asm-fp-sample, asm-amd64-meaning, asm-arm64-meaning, asm-libc-arm64, asm, jvm-sample, jvm, jvm-eval, class-diff, jvm-jar, wasm-sample, wasm, wasm-run-sample, wasm-flat, wasm-diff, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-diff, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c-diff, cpp-diff, crt-diff, c-real, llvm-diff, c2r-refs, c2r-sample, c2r-controls, c2r, c2r-idiom, c2r-tools, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, go-diff, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
+     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-diff, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, java-diff, clojure-emit, clojure-diff, flat-sample, flat, passes, passes-sample, passes-diff, passes-shapes, native-sample, native-template-meaning, native, native-exe, native-exe-sample, native-floor, fp-flags, flat-compile-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-direct-census, llvm-composed, llvm-native, llvm-sample, asm-sample, asm-words, asm-flat-sample, asm-flat, asm-flat-amd64, asm-flat-arm64, asm-flat-diff, flat-diff, asm-flat-real, asm-fp-sample, asm-amd64-meaning, asm-arm64-meaning, asm-libc-arm64, asm, jvm-sample, jvm, jvm-eval, class-diff, jvm-jar, wasm-sample, wasm, wasm-run-sample, wasm-flat, wasm-diff, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-diff, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c-diff, cpp-diff, crt-diff, c-real, llvm-diff, c2r-refs, c2r-sample, c2r-controls, c2r, c2r-idiom, c2r-list, c2r-tools, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, go-diff, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
 esac

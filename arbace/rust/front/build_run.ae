@@ -19,6 +19,11 @@
 (defn- read-forms [s] (let [r (java.io.PushbackReader. (java.io.StringReader. s))]
                         (loop [acc []] (let [x (read {:eof ::eof} r)] (if (= x ::eof) acc (recur (conj acc x)))))))
 
+(defn- read-record
+  "The forms of a program's record F, the types its blocks declare under one name told apart (mir/blocks-told)"
+  [f]
+  (let [text (slurp f)] (if (= tc/*fault* "rf-record-blocks") (read-forms text) (mir/blocks-told text (read-forms text)))))
+
 (defn- write-forms
   "RF19: FORMS printed one a line into the file F as they are written (the module's text never whole in memory: collections'
   as one string was its run's peak)"
@@ -61,9 +66,10 @@
   (let [fsym (atom {}) callee (atom {}) tys (atom {})]
     (doseq [b bodies]
       (walk (fn [x]
-              (when (and (seq? x) (= 'const (first x)) (some #{:fn-symbol} x))
+              ;; (rust-unsize-run-1224: but for a function at a block's type: rustc's text of it is the first block's type's too)
+              (when (and (seq? x) (= 'const (first x)) (some #{:fn-symbol} x) (not (mir/told? (nth x 2 nil))))
                 (swap! fsym assoc (second x) (second (drop-while #(not= :fn-symbol %) x))))
-              (when (and (seq? x) (= 'call (first x)) (> (count x) 6))
+              (when (and (seq? x) (= 'call (first x)) (> (count x) 6) (not (mir/told? (nth (second x) 2 nil))))
                 (swap! callee assoc (second (second x)) [(nth x 6) (nth x 7)]))
               (when (and (seq? x) (= 'ty (first x)) (string? (second x)))
                 (swap! tys assoc (second x) x))
@@ -1455,7 +1461,9 @@
                            ;; (queue 600e, slice 27e: a Box of a trait object too: Hook::into_box's `Hook::Custom(hook) => hook`,
                            ;; Box<dyn Fn> to Box<dyn Fn + ..>, had taken the vtable of its other arm's Box<fn item> cast; queue 600 H6: from a trait
                            ;; object only an upcast's slot, else the metadata kept)
-                           src-dyn? (boolean (re-find #"^((&(mut )?|\*(const|mut) )dyn |((std|alloc)::boxed::)?Box<dyn )" (str src)))
+                           ;; (rust-unsize-run-1224: by the types where they are at hand, `Rc<RefCell<dyn Tr>>`'s)
+                           so (when-let [u (:unsizing facts)] (:object? (u (when src (:tc (meta (:ty (nth (:locals ours) (second pl) nil))))) (:tc (meta (nth x 3))))))
+                           src-dyn? (if (some? so) so (boolean (re-find #"^((&(mut )?|\*(const|mut) )dyn |((std|alloc)::boxed::)?Box<dyn )" (str src))))
                            nv (if src-dyn? (take-vt! tgt src true) (take-vt! tgt src))]
                        (cond
                          ;; queue 600 H6: an upcast between trait objects (mono's supertrait-vtable-slot): the source vtable's
@@ -1489,6 +1497,14 @@
                                (concat x [:vtable id]))
                            (throw (ex-info (str "no vtable for a cast to " tgt ": " (second nv)) {})))))
                      x))
+        ;; rust-unsize-run-1224: a pointer struct of more than its pointer: its other fields' places (codegen copies them); an array's length by the types
+        fix-coerced (fn [x]
+                      (if (and (seq? x) (= 'cast (first x)) (str/starts-with? (str (second x)) "PointerCoercion(Unsize") (:unsizing facts))
+                        (let [op (nth x 2) pl (when (and (seq? op) (#{'copy 'move} (first op))) (second op))
+                              st (when (and (seq? pl) (= 2 (count pl))) (:tc (meta (:ty (nth (:locals ours) (second pl) nil))))) tt (:tc (meta (nth x 3)))
+                              {cf :coerced len :len} ((:unsizing facts) st tt)]
+                          (cond-> x cf (concat [:coerced cf]) len (concat [:array-len len])))
+                        x))
         unwind (fn [u] (if abort? '(unreachable) u))
         loc (list 'loc "?" 0 0)
         fix-ty (fn [x] (if (and (seq? x) (= 'ty (first x)) (:tys facts)) (get (:tys facts) (second x) x) x))
@@ -1597,7 +1613,7 @@
                  t))
         keep-stmt? (fn [s] (not (or (#{'fake-read 'place-mention} (first s))
                                     (and (= 'raw (first s)) (str/starts-with? (str (second s)) "AscribeUserType")))))]
-    (let [b (walk (comp fix-closure-ptr fix-cast fix-uneval fix-static fix-const fix-ty)
+    (let [b (walk (comp fix-closure-ptr fix-cast fix-coerced fix-uneval fix-static fix-const fix-ty)
           (merge (if (:header facts) ((:header facts) rec) (select-keys rec [:def :def-id :phase :instance :symbol :name :kind :track-caller :spread-arg]))
                  ;; K2 (G6): a C-variadic definition's mark (build's), for codegen's va_start and va_end
                  (when (:c-variadic ours) {:c-variadic true})
@@ -1663,7 +1679,7 @@
 
 (defn pack-main [front-dir record out n & flags]
   (let [abort? (some #{"--panic-abort"} flags)
-        forms (read-forms (slurp record))
+        forms (read-record record)
         rec-bodies (for [f forms :when (= 'mir/body (first f))] (second f))
         facts (assoc (record-facts rec-bodies)
                      :statics (into {} (for [f forms :when (= 'mir/static (first f)) :let [m (second f)]]
@@ -4949,7 +4965,7 @@
   (let [_ (mem-mark (str n " native-run"))
         ;; RF19: the record's forms as the batch read them for the judge (one copy: a second read of collections' 35 MB
         ;; record was 477 MiB of a 2.2 GiB peak), else read from the file
-        forms (if (string? record) (read-forms (slurp record)) record)
+        forms (if (string? record) (read-record record) record)
         _ (mem-mark (str n " record read"))
         rec-bodies (for [f forms :when (= 'mir/body (first f))] (second f))
         rfacts (record-facts rec-bodies)
@@ -5785,6 +5801,7 @@
                         :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
                         ;; RF16: a type's layout, mono's (a promoted `size_of::<T>()`)
                         :layout-of (fn [tyf] (mono/type-layout-form n tyf))
+                        :unsizing (fn [st tt] (mono/unsizing-in n st tt))
                         ;; RF17: a local constant (`const LIMIT: usize = 4`) evaluated as codegen's eval_mir_constant evaluates it:
                         ;; its built body (construct_const's) interpreted by eval-promoted, a scalar's bytes its (scalar BITS SIZE)
                         ;; (queue 600e, board 600e-6: lib-const, local-const and then a library constant by its :nc path)
@@ -6153,10 +6170,10 @@
       (binding [*loc-file* rel *std-linked* (boolean (:std opts)) bc/*file-name* rel mono/*unknown-refused* (boolean (:std opts))
                 *fault* (rf-fault n) tc/*fault* (rf-fault n) c/*fault* (rf-fault n) c/*any-self* (= "rf-self-const" (rf-fault n))]
       (let [dir (str work "/" n)
-            own (read-forms (slurp (rec-file n)))
+            own (read-record (rec-file n))
             _ (mem-mark (str n " batch: record read"))
             other (cond (= n ca) cb (= n cb) ca)
-            judge (cond-> [[n own]] other (conj [other (read-forms (slurp (rec-file other)))]))
+            judge (cond-> [[n own]] other (conj [other (read-record (rec-file other))]))
             r (try (native-run crates front-dir own n abort? judge)
                    (catch Throwable e (when (System/getenv "RF11_TRACE") (.printStackTrace e))
                      ;; K2 (G8): a program rustc refuses (a free constant's evaluation failing, E0080) refused by its words
@@ -6515,6 +6532,7 @@
                   :assert-loc (fn [t] (if-let [cl (:call-loc (meta t))] (list 'loc (loc-file (first cl)) (second cl) (nth cl 2)) (list 'loc "?" 0 0)))
                   :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
                   :layout-of (fn [tyf] (in-lib #(mono/type-layout-form n tyf)))
+                  :unsizing (fn [st tt] (in-lib #(mono/unsizing-in n st tt)))
                   :closure-fnptr (fn [tyf] (try (in-lib #(mono/closure-once-symbol n tyf)) (catch Throwable _ nil)))
                   ;; queue 600c (slice 26c): a function item's reified pointer's symbol, for CTFE's ReifyFnPointer
                   :fn-ptr-symbol (fn [ft] (in-lib #(mono/fn-ptr-symbol n ft)))

@@ -3301,6 +3301,16 @@ What the native path does with the languages' runtimes:
 
 - **§13.10's exceptions** need nothing of their own: the pending flag is a thread-local word tested after a call, so with
   CR12-P55 a call that may unwind costs a native load and a branch. The fixtures `llvm-eh-*` run natively, throws included.
+  **No machine unwinding** (unwind-arm64-1224): a throw is a flag and ordinary returns, so no native road emits DWARF CFI,
+  compact unwind or tables of its own (arbace/kernel/native/arm64.ae, exe.ae and exe_arm64.ae name none), and no frame is
+  searched for saved registers. Values cross a call in their slots; the allocator's registers are stored before a native call
+  and loaded after it (§30.3), and LLVM's units have no `scf.loop` for a loop's mapping. d8 to d15, callee-saved under
+  AAPCS64, are never used: the float temporaries are d16 to d23 and the allocator's d24 to d31. A native call's record keeps
+  the caller's x20, x21 and C stack pointer, and its return restores them whether the flag is set or not, so a caller's
+  dynamic allocation and arrays past 4 and 32 KiB hold after a landing. The fixtures `llvm-eh-frames` (§13.10's ABI of its own)
+  and `llvm-rt-cxx-frames` (Arbace's own C++ front end's IR, linked with C++'s lowered runtime; under `--runtime`) cover this:
+  integers and doubles live across the throwing calls, a destructor run by the unwinding, three frames deep. On arm64 both
+  agree with the evaluator, with `--regs` off and loop, and as static executables.
 - **C++'s lowered runtime and Rust's lowered std** are linked programs of their own, hours to build and not on this host. A
   module naming them is refused by that name (`unresolved: C++'s lowered runtime (9: _ZdaPv ...)`); its own functions are
   counted by the census all the same. Not established: any run linked with them.
@@ -4237,7 +4247,7 @@ The weak compare and exchange is the strong one. The loader's image (`--native`)
 - `test/core/exe/atomloop.c`: atomic operations inside loops with the register allocator (§30), built with `--regs loop`. An atomic operation takes no
   register the allocator maps: r8 on x86-64, x5 and x6 on arm64. The mutant `atom-clobber` takes r15, x3 and x4: x86-64's ends with wrong
   sums (a status under 42), arm64's never ends, a timeout by `timeout -v`'s own line, not by the status 124.
-- Mutants, rows of `native-exe-sample`: `atom-nolock` (the counters), `atom-store` (a plain `seq_cst` store: both threads read 0),
+- Mutants, rows of `native-exe-sample`: `atom-nolock` (the counters), `atom-store` (a plain `seq_cst` store: both threads read 0), `cas-nobarrier` (§31.6),
   `atom-nofence` (the same with fences).
 - `test/core/kernel/atomic-sample.c` and the passes' mutant `atomic-weak`; `test/core/kernel/llvm-atomics.ll` for LLVM IR.
 
@@ -4275,6 +4285,100 @@ in the executable built before (gcc right in all):
 >
 > **CS-atomics-4. `--no-atomics`.** (a) Gone, an unknown option refused (as built); (b) kept as a word for speed. Recommended: (a): a
 > program without atomics has no atomic instruction to save.
+
+### 31.6 The memory model on arm64 (atomics-order-1224), as built
+
+Each operation's arm64 instruction against the mapping LLVM and GCC give Armv8.0 (with LSE, their `…al` instructions): equal, stronger, or weaker (a
+fault). The flat operations become instructions in `atomic-op!` (`arbace/kernel/native/exe_arm64.ae`), which reads the order of a fence and of
+`sync` alone; before each atomic operation every register goes to its slot (`spill-all!`), and no pass moves an access across one (§31.1).
+
+| operation, order | the mapping | ours | |
+|---|---|---|---|
+| load `relaxed` | `ldr` | `ldar` | stronger |
+| load `consume`, `acquire`, `seq_cst` | `ldar` (`ldapr` with RCpc) | `ldar` | equal: `consume` is `acquire` (C's builder passes it, the emitter reads no order; C++'s codegen maps it as clang does) |
+| store `relaxed` | `str` | `stlr` | stronger |
+| store `release`, `seq_cst` | `stlr` | `stlr` | equal |
+| read-modify-write `relaxed`, `acquire`, `release` | `ldxr`/`stxr`, `ldaxr`/`stxr`, `ldxr`/`stlxr` | `ldaxr`/`stlxr` | stronger |
+| read-modify-write `acq_rel`, `seq_cst` | `ldaxr`/`stlxr` | the same | equal |
+| compare and exchange, strong, any orders | `ldaxr`; `cmp`; `b.ne`; `stlxr`; `cbnz` | the same | equal (the failure order: `ldaxr`) |
+| compare and exchange, weak | may fail spuriously | the strong loop | stronger |
+| fence `acquire` | `dmb ishld` | `dmb ish` | stronger |
+| fence `release`, `acq_rel`, `seq_cst` | `dmb ish` | `dmb ish` | equal |
+| fence `relaxed`; `atomic_signal_fence` | none; none, a compiler barrier | none; none, no access moved across it | equal |
+| `__sync_*` operations | `ldxr`/`stlxr`, `dmb ish` | `ldaxr`/`stlxr`, `dmb ish` | stronger |
+| `__sync_synchronize`; `__sync_lock_test_and_set`; `__sync_lock_release` | `dmb ish`; `ldaxr`/`stxr`; `stlr` | `dmb ish`; `ldaxr`/`stlxr`; `stlr` | equal; stronger; equal |
+| volatile | `ldr`, `str` | the same | equal |
+
+**musl's primitives.** The unit's musl is x86-64's, whose `a_*` are inline assembly; arm64's natives give them, judged against musl 1.2.6's
+own `arch/aarch64/atomic_arch.h`. `a_swap`, `a_fetch_add`, `a_and`, `a_or`, `a_inc`, `a_dec`: its `ldaxr`/`stlxr` loop, equal. `a_store`:
+`dmb ish`; `stlr`; `dmb ish`, stronger than its `str` between. `a_barrier`: `dmb ish`, equal. **`a_cas` and `a_cas_p` were weaker**: a
+failure left by `b.ne` with no barrier, where musl's aarch64 `a_cas` gives `a_barrier()` and x86-64's `lock cmpxchg` is a full barrier
+whether or not it stores. A failure now ends with `dmb ish` (`cas!`); the row is `native-exe-sample`'s, over the natives' items as emitted
+(`arbace.kernel.native.exe natives a_cas,a_cas_p - --isa arm64`): the instruction at the `b.ne`'s label must be `dmb ish`, failing at the old
+`cas!` (`sxtw`, `str`) and at the mutant `cas-nobarrier`. No litmus reaches it: musl's callers do not expose the window.
+
+**The roads.**
+
+- amd64 (`exe.ae`'s `atomic!`): `mov`; `xchg` for a `seq_cst` or `sync` store, else `mov`; `lock xadd`, `xchg`, a `lock cmpxchg` loop;
+  `mfence` for a `seq_cst` or `sync` fence. Equal under TSO.
+- The loader's images (`--native`, `arm64.ae`): the same instructions, every fence `dmb ish`; one thread, a failed `stlxr` the evaluator's step.
+- ci and cf2g run C threads as goroutines (`go/arbace/ci/thread.ae`'s `__clone`), under crt's baton (`go/arbace/crt/sched.ae`): a channel a
+  thread, one runs at a time, passed at a wait or a preemption point. Each handoff is a channel's send and receive, Go's happens-before, so
+  their plain atomic accesses are sequentially consistent. No road but the native executable runs C threads at once.
+- wasmflat, Go on the core: one thread.
+- LLVM's (`arbace/kernel/llvm/emit.ae`): `monotonic` and `unordered` become `relaxed`, a `singlethread` fence `signal`; the same nodes after.
+- Go never reaches the emitter: goi runs goroutines on the host and calls gc's compiled `sync/atomic`. gc (TamaGo's go1.27.1): `Load` is
+  `LDAR`, `Store` `STLR`, both inlined and in `internal/runtime/atomic/atomic_arm64.s`; `Add`, `Swap`, `CompareAndSwap` are `LDADDAL`,
+  `SWPAL`, `CASAL` when `ARM64.HasATOMICS`, else an `LDAXR`/`STLXR` loop with no `DMB`. Equal for Go's memory model.
+- Java through j2g and jrt: a volatile field is a Go atomic type (`arbace/j2g/code.ae`), equal (the JMM's volatile is sequentially
+  consistent); VarHandle's plain, opaque, acquire and release modes are `sync/atomic`'s, stronger. Its fences (`VhFence`,
+  `go/arbace/jrt/varhandle.ae`) are an atomic `Add` of 0: with LSE `LDADDAL`, a full barrier; without it gc's loop, whose `LDAXR` lets a
+  later load pass an earlier store (the Arm ARM's barrier-ordered-before has no edge from a store before a load-acquire), **weaker**
+  on an Armv8.0 processor. The cure, an atomic store then an atomic load (`STLR` then `LDAR`, ordered by RCsc; `XCHG` then `MOV` on amd64),
+  is vh-fence-1224's (§31.7), apart: an edit of jrt moves every build's key.
+
+**Litmus tests on the processor** (2026-12-24, 11:51 to 11:55 UTC; an Apple arm64 host, 8 cores, LSE and RCpc; under the big lock). The
+program is `.tmp/litmus/litmus.c` of the branch's worktree, built by ci's nodes and the native executable (`--isa arm64`): two or four
+threads meet before and after each round (`seq_cst` stores and loads of their own lines), thread 0 counts. 10^6 rounds each, the weak
+outcome's count:
+
+| test | allowed by C11 | forbidden by C11 |
+|---|---|---|
+| SB | volatile 4963 (the control), relaxed 0, release/acquire 0 | `seq_cst` 0, volatile and a `seq_cst` fence 0, `__sync_synchronize` 0, a `seq_cst` fetch_add of 0 as the load 0, a failing `seq_cst` compare and exchange as the load 0 |
+| MP | volatile 2, volatile with the data read before 75 (the controls), relaxed 0 | data and a release/acquire flag 0, release and acquire fences 0, a consume flag 0; the same with the data read before 0 |
+| LB | volatile 0, relaxed 0 | acquire loads, release stores 0 |
+| IRIW | volatile 32 (its readers' loads reordered: the control), acquire 0 | `seq_cst` 0 |
+| 2+2W | volatile 0, relaxed 0, release 0 | `seq_cst` 0 |
+
+LB's and 2+2W's controls show nothing on this processor; a relaxed access is `ldar` or `stlr`, so the allowed outcomes are not expected there.
+
+After the `a_cas` cure (12:05 UTC), the same program: every forbidden outcome 0, the controls SB 3063, MP 0 and 14, IRIW 132.
+The program and its logs are not yet rows. Go (`.tmp/litmus/golit`), SB and MP with plain
+accesses (the control), `sync/atomic`, and a fence of each shape between plain accesses, built by gc (10^6 rounds) and run by goi on
+stage 0 (10^5), each with LSE and with `GODEBUG=cpu.atomics=off` (gc's loop):
+
+| | SB plain | SB atomic | SB `Add` fence | SB `Store`+`Load` fence | MP plain | MP `Add` | MP `Store`+`Load` |
+|---|---|---|---|---|---|---|---|
+| gc, LSE | 699365 | 0 | 0 | 0 | 2915 | 0 | 0 |
+| gc, the loop | 650440 | 0 | 0 | 0 | 5496 | 0 | 0 |
+| goi, LSE | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| goi, the loop | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+The window of the `Add` fence without LSE does not show on this processor in 10^6 rounds; the cure stands on the Arm ARM's text. goi's
+controls show nothing: its interpreter's own work between two accesses of the program orders them.
+
+Not run: Java through j2g (a whole build; its accesses are the Go atomic types and `VhFence` above), ci, cirun, cf2g and the loader's images
+(one thread at a time), goi-aot (gc's code again), C++ through LLVM's direct emission (its atomics are the same nodes).
+
+### 31.7 Decisions (none ruled)
+
+> **AOR-1. `a_cas`'s failure.** (a) `dmb ish`, as musl's aarch64 (as built, main's review); (b) none, as before. Built as recommended,
+> not ruled by the user.
+>
+> **AOR-2. jrt's VarHandle fences without LSE.** (a) `fence.Store(0); fence.Load()`, every fence (main's review; on vh-fence-1224,
+> in the window before the last builds); (b) as now. The plan: `VhFence` in `go/arbace/jrt/varhandle.ae` becomes an atomic store then
+> an atomic load of its word, acquireFence and releaseFence the same; a row of gc's listing (`STLRW` then `LDARW`, `XCHGL` then `MOVL`) and
+> golit's MP and SB with that shape. Not ruled.
 
 ## 32. The allocator's code made shorter, and two spare windows (cr12-regs2-1222), as built
 

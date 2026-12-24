@@ -1,0 +1,115 @@
+;; repr/haskell's reader faults that CR10's attachment met (hs-attach-14-1224: test/haskell/attach-limits.edn's :reader-bug rows,
+;; after-tag 45), each cause a row:
+;; 1. a literate module's dump in mode :full: the text unlit leaves out is added as comments (a bird track, a prose line), also
+;;    inside a token GHC's lexer read across those lines, so that two entries overlap and the white space between them was a
+;;    reversed range ("Range [A, B) out of bounds"): a block comment over bird tracks and prose (attach14/Comment.lhs; nofib's
+;;    real/lift, veritas, bspt, circsim, ray) and a string gap over bird tracks (attach14/Gap.lhs; real/hpg, mkhprog). Each read in
+;;    mode :full in process (arbace.attach.haskell/read-local), a value, not misread, printed back byte for byte;
+;; 2. -optP, a hasArg flag, with its option the next argument (T3389.hs's `-optP -C -optP -ffreestanding`): the option was an
+;;    empty string, read as a define (an index out of bounds, "Range [0, 2)"); another option than -C and -ffreestanding was read
+;;    as a define too, now refused by name;
+;; 3. -C: the text's comments kept by the C preprocessor, their newlines in the output's lines (T3389.hs: a Haskell comment line
+;;    that holds /*, its */ two lines on, the line between them kept); without -C (the control) the comment goes, and that line;
+;; 4. -ffreestanding: __STDC_HOSTED__ is 0 and the preinclude (stdc-predef.h) is not read, as gcc does; hosted (the control) 1, read.
+;; 5. (read-print-diff-3-1224) a non-literate dump whose entries overlap refused loudly; full/uncovered for a literate one alone.
+;; 6. (read-print-diff-3-1224) -optP-D with no name takes the next argument (gcc), one at the end refused; a bare -optP refused.
+;; Writes nothing. Usage, from the checkout: arbace test/haskell/attach14_test.ae (bin/repr-haskell test's case 11); status 1 when
+;; a check fails.
+(require '[arbace.attach.haskell :as ah]
+         '[arbace.repr.haskell.driver :as drv]
+         '[arbace.repr.haskell.cpp :as cpp]
+         '[arbace.string :as str]
+         '[arbace.repr.haskell :as rh]
+         '[arbace.repr.haskell.native :as nv]
+         '[arbace.repr.haskell.write :as wr]
+         '[arbace.repr.haskell.print :as pr])
+
+(def fails (atom 0))
+
+(defn- check [ok? what]
+  (if ok? (println "ok:" what) (do (swap! fails inc) (println "FAIL:" what))))
+
+;; 1. the literate rows
+(doseq [f ["test/haskell/attach14/Comment.lhs" "test/haskell/attach14/Gap.lhs"]]
+  (let [p (.getAbsolutePath (java.io.File. ^String f))
+        r (try (ah/read-local {:path p :full true}) (catch Throwable e {:thrown (.getMessage e)}))
+        text (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))) "UTF-8")]
+    (check (and (:forms r) (not (:misread r)) (= text (ah/print-local r)))
+           (str f " read in mode :full and printed back byte for byte" (when (:thrown r) (str " (thrown: " (:thrown r) ")"))))))
+
+;; 2. -optP's option
+(check (= ["-C" "-ffreestanding" "-DX=1" "-Y"] (drv/opt-p-args ["-optP" "-C" "-XCPP" "-optP-ffreestanding" "-DX=1" "-optP-Y"]))
+       "-optP's option attached or the next argument, -D as written")
+(check (= {:defines ["-DX=1"] :comments true :freestanding true} (drv/cpp-options ["-C" "-ffreestanding" "-DX=1"]))
+       "-C and -ffreestanding taken as options, not as defines")
+(let [m (try (drv/cpp-options ["-P"]) nil (catch Throwable e [(.getMessage e) (:class (ex-data e))]))]
+  (check (= m ["repr-haskell: -optP -P: a C preprocessor option the native preprocessing does not model" :cpp-option])
+         (str "another -optP option refused by name: " (pr-str m))))
+
+(defn- pp [text opts]
+  (let [out (:text (cpp/preprocess "<t>" (assoc opts :virtual (merge {"<t>" text} (:virtual opts)))))]
+    ;; the text's own lines: after the marker of line 1 of <t>
+    (subs out (+ (.indexOf ^String out "# 1 \"<t>\"\n") (count "# 1 \"<t>\"\n")))))
+
+;; 3. -C
+(let [text (str "main = putStrLn [A,\n"
+                "-- a comment line that holds /usr/local/*\n"
+                "                 'b',\n"
+                "-- and */ ends it\n"
+                "                 'c']\n")
+      opts {:defines [["-D" "A='a'"]]}
+      kept (pp text (assoc opts :comments true))
+      gone (pp text opts)]
+  (check (= kept (str/replace text "[A," "['a',")) (str "-C keeps the comment and its lines: " (pr-str kept)))
+  (check (and (not (str/includes? gone "'b'")) (= (count (str/split-lines kept)) (count (str/split-lines gone))))
+         (str "without -C the comment goes, the line count kept by blank lines (the control): " (pr-str gone))))
+
+;; 4. -ffreestanding
+(let [text "#ifdef PREINCLUDED\npre\n#endif\n#if __STDC_HOSTED__\nhosted\n#else\nfree\n#endif\n"
+      v {"stdc-predef.h" "#define PREINCLUDED 1\n"}
+      free (pp text {:freestanding true :virtual v})
+      hosted (pp text {:virtual v})]
+  (check (and (str/includes? free "free") (not (str/includes? free "hosted")) (not (str/includes? free "pre")))
+         (str "-ffreestanding: __STDC_HOSTED__ 0, no preinclude: " (pr-str free)))
+  (check (and (str/includes? hosted "hosted") (str/includes? hosted "pre"))
+         (str "hosted (the control): __STDC_HOSTED__ 1, the preinclude read: " (pr-str hosted))))
+
+
+;; 5. (read-print-diff-3-1224, a656's reading of hs-attach-14) full/uncovered drops an entry that begins inside an earlier one's
+;;    span for a literate module's dump alone: a non-literate module's dump whose entries overlap (a lexer's fault, planted here: a
+;;    comment inside the string token of attach14/Plain.hs) is refused loudly, not read with the comment's text as white space;
+;;    the same dump marked literate (:unlit, the control) drops it and prints the module back, and the dump as read (the control)
+;;    reads and prints back byte for byte
+(let [dir (.getAbsolutePath (java.io.File. "test/haskell/attach14"))
+      text (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. dir "Plain.hs"))) "UTF-8")
+      dump (vec (read-string (str "[" (:text (binding [cpp/*cwd* dir] (nv/dump-text nil [] "Plain.hs" :full true))) "]")))
+      edit (fn [sym g] (mapv #(if (and (seq? %) (= sym (first %))) (list sym (g (second %))) %) dump))
+      planted (fn [d] (mapv #(if (and (seq? %) (= 'hsdump/tokens (first %)))
+                               (list 'hsdump/tokens (vec (sort-by (fn [[l c]] [l c]) (conj (second %) [4 20 4 25 :c])))) %) d))
+      printed (fn [d] (let [forms (:forms (rh/convert-dump d "Plain.hs"))]
+                        (:text (pr/print-module (vec (wr/read-all (wr/forms-text forms)))))))
+      outcome (fn [d] (try [:read (printed d)] (catch Throwable e [:thrown (.getMessage e)])))
+      [k0 t0] (outcome dump)
+      [k1 t1] (outcome (planted dump))
+      lit (planted (mapv #(if (and (seq? %) (= 'hsdump/config (first %))) (list 'hsdump/config (assoc (second %) :unlit true)) %) dump))
+      [k2 t2] (outcome lit)]
+  (check (and (= k0 :read) (= t0 text)) (str "Plain.hs's dump read in mode :full and printed back byte for byte (the control)" (when (= k0 :thrown) (str ": " t0))))
+  (check (= k1 :thrown) (str "a non-literate dump with an overlap planted is refused loudly: " (pr-str [k1 (some-> t1 (subs 0 (min 120 (count t1))))])))
+  (check (and (= k2 :read) (= t2 text)) (str "the same dump marked literate drops the overlap and prints the module back (the control)" (when (= k2 :thrown) (str ": " t2)))))
+
+
+;; 6. (read-print-diff-3-1224, a656's reading of hs-attach-14) a -D or -U with no name takes the next argument, as gcc's driver
+;;    does, and one at the end is refused in gcc's words; a bare -optP at the end is refused in GHC's words (both had been empty)
+(let [thrown (fn [f] (try (f) nil (catch Throwable e [(.getMessage e) (:class (ex-data e))])))
+      value (fn [f] (try (f) (catch Throwable e [:thrown (.getMessage e)])))]
+  (check (= {:defines ["-DX"] :comments true :freestanding false} (value #(drv/cpp-options (drv/opt-p-args ["-optP-D" "-optPX" "-optP-C"]))))
+         "-optP-D -optPX is -DX, the next argument the name, as gcc takes it")
+  (check (= {:defines ["-DY=2" "-UZ"] :comments false :freestanding false} (value #(drv/cpp-options ["-D" "Y=2" "-U" "Z"])))
+         "-D and -U with their names the next arguments")
+  (let [m (thrown #(drv/cpp-options ["-C" "-D"]))]
+    (check (= m ["repr-haskell: -optP -D: argument to '-D' is missing" :cpp-option]) (str "a -D at the end refused in gcc's words: " (pr-str m))))
+  (let [m (thrown #(drv/opt-p-args ["-optP-C" "-optP"]))]
+    (check (= m ["repr-haskell: missing argument for flag: -optP" :cpp-option]) (str "a bare -optP at the end refused in GHC's words: " (pr-str m)))))
+
+(println (if (zero? @fails) "attach14: every check passes" (str "attach14: " @fails " checks fail")))
+(when (pos? @fails) (System/exit 1))

@@ -15,8 +15,9 @@ number. Ours, no code of another's.
 import random
 import sys
 
-FAMILIES = ["files", "paths", "fds", "pipes", "maps", "signals", "procs", "threads", "mix"]
-APART = ["absent"]  # calls crt has not (epoll, eventfd, socketpair, fallocate, ...): apart, since what follows an ENOSYS says little
+FAMILIES = ["files", "paths", "fds", "pipes", "maps", "signals", "procs", "threads", "mix", "ranges"]
+ROUND = FAMILIES[:9]  # a seed's families without a name, and mix's: ranges came later, by its name alone, so that their programs are what they were
+APART = ["absent"]  # calls crt has not (epoll, eventfd, socketpair): apart, since what follows an ENOSYS says little
 
 PRELUDE = r'''/* made by test/core/diff/gen_crt.py */
 #define _GNU_SOURCE
@@ -284,7 +285,7 @@ static void eintr(int fl) {
   sigprocmask(SIG_SETMASK, &old, 0), sigaction(SIGALRM, &o, 0), close(p[0]), close(p[1]);
 }
 /* close_range by its number (musl has no function of it), never of 0 to 2 */
-static int closes(unsigned a, unsigned b) { return a < 3 ? -1 : syscall(SYS_close_range, a, b, 0); }
+static int closes(unsigned a, unsigned b, unsigned f) { return a < 3 ? -1 : syscall(SYS_close_range, a, b, f); }
 /* a wait under a mask of its own: what is ready first, then the signals it lets come */
 static void waits(const char *w, int fd, int ev, unsigned long b, int kind) {
   sigset_t s = set(b);
@@ -463,9 +464,6 @@ class Gen:
             self.open.discard(int(f[2]))
         return "T(close(%s));" % f
 
-    def s_closerange(self):
-        return self.s_close()
-
     def s_dup(self):
         k, a = self.slot(), self.fd()
         self.open.add(k)
@@ -643,13 +641,27 @@ class Gen:
         return self.of("T(waitpid(-1, 0, WNOHANG));", "T(waitpid(-1, 0, 0));", "T(waitpid(1, 0, WNOHANG));", "T(waitid(P_PID, 1, 0, WEXITED | WNOHANG));", "T(waitid(P_ALL, 0, 0, 0));")
 
     def s_absent(self):
-        k, a = self.slot(), self.fd()
-        c = self.r.randrange(6)
-        if c in (0, 1, 2):
-            self.open.add(k)
-        return ["T(f[%d] = epoll_create1(0));" % k, "T(f[%d] = eventfd(3, EFD_NONBLOCK));" % k, "{ int p[2] = {-1, -1}; T(socketpair(AF_UNIX, SOCK_STREAM, 0, p)); f[%d] = p[0]; if (p[1] >= 0) T(write(p[1], \"xy\", 2)); }" % k,
-                "T(fallocate(%s, %s, %s, %s));" % (a, self.of("0", "FALLOC_FL_KEEP_SIZE", "999"), self.of("0", "100", "-1"), self.of("10", "5000", "0", "-1")), "{ off_t o = 0; T(copy_file_range(%s, &o, %s, 0, 10, 0)); }" % (a, self.fd()),
-                "T(closes(70, 80));"][c]
+        k = self.slot()
+        c = self.r.randrange(3)
+        self.open.add(k)
+        return ["T(f[%d] = epoll_create1(0));" % k, "T(f[%d] = eventfd(3, EFD_NONBLOCK));" % k, "{ int p[2] = {-1, -1}; T(socketpair(AF_UNIX, SOCK_STREAM, 0, p)); f[%d] = p[0]; if (p[1] >= 0) T(write(p[1], \"xy\", 2)); }" % k][c]
+
+    def s_fallocate(self):
+        # ZERO_RANGE 0x10, COLLAPSE_RANGE 8, INSERT_RANGE 0x20 and UNSHARE_RANGE 0x40, which musl has no names for
+        mode = self.of("0", "0", "0", "FALLOC_FL_KEEP_SIZE", "FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE", "FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE",
+                       "0x10", "0x11", "8", "0x20", "0x40", "FALLOC_FL_PUNCH_HOLE", "9", "999", "-1")
+        n = self.of("4096", "8192", "0", "-1") if self.p(0.4) else self.size()
+        return "T(fallocate(%s, %s, %s, %s));" % (self.fd(), mode, self.of("0", "4096", self.off()), n)
+
+    def s_copyrange(self):
+        i, o = self.of("0", "&i", "&i"), self.of("0", "&o", "&o")
+        call = "T(copy_file_range(%s, %s, %s, %s, %s, %s))" % (self.fd(), i, self.fd(), o, self.size(), "1" if self.p(0.06) else "0")
+        return "{ off_t i = %s, o = %s; %s; out(\"  %%ld %%ld\", i, o); }" % (self.off(0.08), self.off(0.08), call)
+
+    def s_closerange(self):
+        a = self.r.randrange(3, 60)
+        b = self.of("~0U", str(a - 1), str(a), str(a + self.r.randrange(1, 12)), str(a + self.r.randrange(1, 60)))
+        return "T(closes(%d, %s, %s));" % (a, b, self.of("0", "0", "2", "4", "4", "6", "1", "8"))
 
     MIXES = {
         "files": "open*5 close*2 read*6 write*7 lseek*4 trunc*3 stat*2 fcntl*2 dup lock",
@@ -660,15 +672,16 @@ class Gen:
         "signals": "sigact*6 raise*7 mask*5 sigwait*3 waits*3 altstack*2 timer*2 pipe read",
         "procs": "spawn*6 open*3 pipe*2 write*2 read*2 fcntl dup sigact mask wait close",
         "threads": "thread*5 sigact*2 mask pipe write read open spawn",
+        "ranges": "open*6 write*5 fallocate*5 copyrange*7 closerange*2 read*3 lseek*2 trunc*2 stat*2 fcntl dup pipe map mem*2",
         "absent": "absent*4 open*2 write read poll*2 pipe close",
     }
 
     def make(self):
         fam = self.family
-        text = " ".join(self.MIXES[x] for x in FAMILIES if x != "mix") if fam == "mix" else self.MIXES[fam]
+        text = " ".join(self.MIXES[x] for x in ROUND if x != "mix") if fam == "mix" else self.MIXES[fam]
         kinds = [k for w in text.split() for k in [w.split("*")[0]] * int((w.split("*") + ["1"])[1])]
         n = self.r.randrange(10, 41)
-        first = {"files": ["open"], "paths": ["path"], "fds": ["open"], "pipes": ["pipe"], "maps": ["open", "write", "map"], "procs": ["open", "write"], "absent": ["absent"]}.get(fam, [])
+        first = {"files": ["open"], "paths": ["path"], "fds": ["open"], "pipes": ["pipe"], "maps": ["open", "write", "map"], "procs": ["open", "write"], "absent": ["absent"], "ranges": ["open", "write", "open"]}.get(fam, [])
         for i in range(n):
             self.steps.append(getattr(self, "s_" + (first[i] if i < len(first) else self.r.choice(kinds)))())
         return "static void p%d(void) {\n%s}\n" % (self.seed, "".join("  stepno = %d; %s\n" % (i + 1, s) for i, s in enumerate(self.steps)))
@@ -711,7 +724,7 @@ def main():
             seeds.append(int(x))
     text = PRELUDE
     for s in seeds:
-        f = FAMILIES[s % len(FAMILIES)] if fam == "all" else fam
+        f = ROUND[s % len(ROUND)] if fam == "all" else fam
         text += "/* seed %d, family %s */\n%s" % (s, f, Gen(f, s).make())
     text += MAIN % (seeds[0], "".join("  case %d: p%d(); break;\n" % (s, s) for s in seeds))
     with open(path, "w") if path else sys.stdout as o:

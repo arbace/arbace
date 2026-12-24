@@ -211,6 +211,58 @@ names are kept, clang's IR the oracle.
   not passed; a MEMORY class `byval` (as is one for which the six integer or eight SSE registers no longer suffice); a
   non-trivial class by the address of the caller's copy, its result by `sret`. Checked by hand against clang-compiled
   callers (`sysvabi.cpp`'s functions compiled by our route, its `main` by clang, linked: the same output).
+  Since cpp-abi-2-1224 the classification has more parts, built as recommended, not ruled by the user:
+  - A long double marks X87 and X87UP, and a __float128 SSE and SSEUP, each in its two eightbytes.
+  - The post merger is clang's postMerge. X87UP not preceded by X87 is MEMORY, so `union { long double a; int b; }` goes
+    by `byval` and `sret`. X87 with X87UP is MEMORY as an argument and an x86_fp80 in %st0 as a result
+    (`struct { long double v; }`). SSE with SSEUP is one fp128 in %xmm0 (`struct { __float128 v; }`). SSEUP elsewhere is
+    SSE. X87 or X87UP merged with any class but INTEGER is MEMORY too, so
+    `union { long double a; struct { int i; float f; double d; } p; }` is MEMORY, where it had been an INTEGER and an SSE
+    register.
+  - The post merger also runs at each nested class and array (abi/classify-sub!), as clang's classify post-merges each
+    field's record: `union { union { long double a; int b; } u; long p[2]; }` is MEMORY, where it had been {i64, i64}
+    (a7ac's review of b91a39bce2; the row `sysvabi-nested-post-merge`, through an array and a base too).
+  - An eightbyte of padding alone takes no register, the rule cpp-silent-1224 has too. A second one is dropped
+    (`struct { alignas(16) int v; }` is an i32). A first one leaves the second passed alone at offset 8, and padding alone
+    is ignored.
+  - A GNU complex value passes as a class of its two parts would (abi/classify-complex):
+    - `_Complex float` is one SSE eightbyte, and `_Complex double` two, returned as `{ double, double }`.
+    - `_Complex long double`, COMPLEX_X87, is `byval` (aligned 16) as an argument and `{ x86_fp80, x86_fp80 }` in %st0
+      and %st1 as a result.
+    - `_Complex __float128` as a result is refused by name. Before, a complex value passed as an array of bytes.
+    - Through a call's ellipsis too: a complex argument is classified as a fixed parameter of its type, the second plan of
+      emit-call! (row `sysvabi-va-complex`; a32a's review, x/va: `f(1, c, 3, 4.0)` had passed [16 x i8]).
+  - A call through a pointer to function or to member passes its ellipsis' arguments as a direct call does
+    (sema/ellipsis-init): a trivially copyable class by value, a float promoted to double (row `sysvabi-icall-ellipsis`;
+    the class had crashed the code generator, "value: nil").
+  - Scalars count against the registers by their class: __float128, _Float16 and __bf16 take an SSE register, and long
+    double none. Before, each of them took an integer register.
+  - The foreign check is the pack cpp-abi-2-1224: nine callee/caller pairs linked with clang++'s and g++'s objects, both
+    directions, run on the amd64 host. Its answer is queue b663ebfe93:
+    - ours beside either compiler's object, in both directions, was right in all 36 pairings;
+    - so were clang's and g++'s own pairs, which check the expected output;
+    - at main 025556cb80, 17 of the 18 pairings beside clang's object differed, 5 of them by a segfault.
+
+    Each of the nine rows `sysvabi-complex-float`, `-complex-double`, `-complex-long-double`, `-union-long-double`,
+    `-float128-struct`, `-long-double-struct`, `-empty-high-eightbyte`, `-register-counts` and `-register-counts-ld` is one
+    of the pack's pairs in one file, the callee followed by the caller. Its forms digest is the row.
+    The tenth row, `sysvabi-union-long-double-sse`, is the one pair of the second pack cpp-abi-2b-1224, and it holds the merge
+    rule's mutant. Main's answer: the six columns of ours and the foreign objects ok, and the two base columns differing
+    (base.a+clang.b printed `f 255120336 0 512 6`, and clang.a+base.b segfaulted).
+  - va_arg of these types stays refused by name, and is left for a later pack. Every `_Complex` gives "va_arg of" the type
+    (`_Complex float` too, which had read the integer save area: row `sysvabi-va-arg-complex-float`), and
+    the classes aligned to 16 give "va_arg of an over-aligned class". Under ci, the lowered C reads its overflow area in slots
+    of 8 (arbace/c/lower.ae), as csil found for `struct { __int128 }`.
+  - Only SysV x86-64 is classified. The target is x86_64-alpine-linux-musl on every host, and AAPCS64 is not modelled.
+  - Where clang++ and g++ differ, ours follows g++ (a7ac's review of b91a39bce2), so "as clang does" does not hold there:
+    - unnamed bit-fields are INTEGER, where clang ignores them;
+    - `union { __float128 a; double p[2]; }` goes in two SSE registers.
+
+    A class of unnamed bit-fields alone stays neither compiler's: once the integer registers run out ours differs from both,
+    and it has no row.
+  - A class with a flexible array member (`struct { int n; int d[]; }`, nested too) is MEMORY, as g++ and clang++ have it, and
+    one with `int d[0]` in registers (row `sysvabi-flexible-array`: ours had both in registers). gcc's C differs from g++ here:
+    it passes the flexible one in registers, and so does the Rust printed from C (test/core/kernel/object-flexible.c).
 - **Constant evaluation** (`ExprConstant.cpp` as the model): constexpr functions with parameters, locals, conditions,
   loops and assignments evaluated where clang folds them -- globals' initializers (constant initialization), constexpr
   and const integral locals, enumerators, case labels; called at run time elsewhere. Globals of classes whose implicit
@@ -1328,7 +1380,7 @@ The user's acceptance of 2026-11-09 (CP325-CP337 and P23, each as recommended). 
 
 | what | asked by | as built |
 |---|---|---|
-| inheriting constructors ([namespace.udecl]/3, [class.inhctor.init]; CP330 (a)) | std::unique_ptr's `__uniq_ptr_data` (`using __uniq_ptr_impl<_Tp, _Dp>::__uniq_ptr_impl;`), runtime/hello.cpp | `ctor-init` takes the named bases' constructors as candidates for the code generator too (but copy, move and parameterless ones, [over.match.funcs]/8-9, and one with the parameter types of the class's own, [namespace.udecl]/15); the chosen one gives the class's inheriting constructor (`inheriting-ctor!`, made once per base constructor, no member of `:ctors`): the base constructor's parameters and default arguments, its definition (`analyze-implicit!`'s `:inh-from`) the base subobject initialized by the base constructor with the parameters forwarded (an lvalue reference's an lvalue, else an xvalue: static_cast<T&&>(p)) and the other subobjects as an implicit default constructor initializes them (`ctor-inits`' `:pre-inits`); mangled `CI1`/`CI2` and the base's name (Itanium §5.1.4.3's <ctor-dtor-name>, `abi/unqualified-name`). A virtual base's constructors are not inherited by this slice (refused as before) |
+| inheriting constructors ([namespace.udecl]/3, [class.inhctor.init]; CP330 (a)) | std::unique_ptr's `__uniq_ptr_data` (`using __uniq_ptr_impl<_Tp, _Dp>::__uniq_ptr_impl;`), runtime/hello.cpp | `ctor-init` takes the named bases' constructors as candidates for the code generator too (but copy, move and parameterless ones, [over.match.funcs]/8-9, and one with the parameter types of the class's own, [namespace.udecl]/15); the chosen one gives the class's inheriting constructor (`inheriting-ctor!`, made once per base constructor, no member of `:ctors`): the base constructor's parameters and default arguments, its definition (`analyze-implicit!`'s `:inh-from`) the base subobject initialized by the base constructor with the parameters forwarded (an lvalue reference's an lvalue, else an xvalue: static_cast<T&&>(p); a class by value the same object, no copy or move, since cpp-inherit-virtual-1224) and the other subobjects as an implicit default constructor initializes them (`ctor-inits`' `:pre-inits`); mangled `CI1`/`CI2` and the base's name (Itanium §5.1.4.3's <ctor-dtor-name>, `abi/unqualified-name`). A virtual base's constructors are inherited since cpp-inherit-virtual-1224 (`:inh-vb`, doc/cpp/SPEC.md): the complete object's CI1 constructs the virtual base with the arguments, the base-object CI2 takes none but the VTT (`drops-args?`); a variadic one so inherited is refused by name |
 | `__type_pack_element<N, T...>`, `__make_integer_seq<Seq, T, N>` (clang's BuiltinTemplateDecl; CP332 (a)) | <bits/utility.h>'s `_Nth_type` and `_Build_index_tuple` when `__has_builtin` answers 1 (cpp/target's clang half): every `std::get<I>(tuple)`, `tuple_element` | the native parser declares both names as templates in the global scope (the alias `using type = __type_pack_element<_Np, _Types...>;` had been declined, so `_Nth_type` had no member `type`); `template-id` resolves them: the Nth type of the pack, Seq<T, 0, ..., N-1>, dependent in a signature |
 | a pack parameter's own type as a template argument | `tuple<typename __decay_and_strip<_Elements>::__type...>` (make_tuple's return type): an alias template's argument in a pack expansion's pattern | `{:k :tparam :pack true}` is a type, not a pack of arguments (`arg-entity`, the deduction's `match-args` case, the mangling's `template-arg` read `:pack` as an argument pack) |
 | a mem-initializer and a functional cast whose one argument is a pack expansion ([temp.variadic]/5, [expr.type.conv]/2) | tuple's `_Inherited(std::forward<_UTypes>(__u)...)`, make_tuple's `__result_type(std::forward<_Elements>(__args)...)` | the expansion's arguments, as many as the pack has |
