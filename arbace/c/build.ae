@@ -173,7 +173,8 @@
 (defn- new-prog []
   {:out (ArrayList.)          ; the commands
    :fns (HashMap.)            ; key -> id (a global function by name, a static one by [unit name])
-   :fn-names (ArrayList.)     ; id -> name
+   :fn-names (ArrayList.)     ; id -> name (nil: a gap an aligned function's id leaves, fn-id)
+   :fn-align (HashMap.)       ; key -> a function's declared alignment over 16 (c-words-1224: its id a multiple of N/16)
    :statics (HashMap.)        ; key -> idx
    :nstatic (atom (long (:ns *numbers* 0)))
    :strings (HashMap.)        ; [elt-size hex] -> idx
@@ -281,6 +282,19 @@
         (recur k2 n2 (inc i))
         [k n]))))
 
+(def ^:dynamic *align-off*
+  "c-words-1224's mutant (CI_WORDS_MUTANT=align): a function's alignment leaves its id as it was."
+  (= "align" (System/getenv "CI_WORDS_MUTANT")))
+
+(defn- fn-align!
+  "A chosen function's declared alignment (the checker's :dalign) put in *p*'s :fn-align when over 16 bytes; past Text's 4 MiB refused
+  by name (no id gives it)."
+  [k a]
+  (when (and a (> (long a) 16))
+    (when (> (long a) 0x400000)
+      (throw (ex-info (str "ci: unsupported: a function aligned to " a " bytes (at most 4194304 here)") {:unsupported true})))
+    (.put ^HashMap (:fn-align *p*) k a)))
+
 (defn fn-id
   "The function of the key (a name, or [unit name] for a static one): its id, declared when new. At the link, an alias's key is
   its target's function (fn-target)."
@@ -295,8 +309,14 @@
         _ (when *direct-refs* (.add ^ArrayList *direct-refs* [:f key]))
         [key nm] (fn-target key nm)]
     (or (.get fs key)
-        (let [id (or (when *numbers* ((:f *numbers*) key)) (+ (long (:nf *numbers* 0)) (.size ^ArrayList (:fn-names *p*))))]
-          (.add ^ArrayList (:fn-names *p*) nm)
+        (let [^ArrayList names (:fn-names *p*)
+              ;; c-words-1224: a function aligned to N over 16 bytes takes an id that is a multiple of N/16 (its address crt.Text
+              ;; + 16 * id, Text 4 MiB aligned), the ids before it gaps; gcc's aligned(N) on a function (DECL_ALIGN)
+              _ (when-let [a (when-not (or *numbers* *align-off*) (.get ^HashMap (:fn-align *p*) key))]
+                  (let [step (quot (long a) 16)]
+                    (while (pos? (rem (+ (long (:nf *numbers* 0)) (.size names)) step)) (.add names nil))))
+              id (or (when *numbers* ((:f *numbers*) key)) (+ (long (:nf *numbers* 0)) (.size names)))]
+          (.add names nm)
           (.put fs key id)
           (emit! (list 'fn id nm))
           id)))))
@@ -7012,6 +7032,7 @@
                                 {:k (global-key e) :weak (weak-entry? e) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
                               (let [k (body-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
                                 (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) (fn-sig (:t e)))}
+                                  (> (long (or (:dalign e) 0)) 16) (assoc :align (:dalign e))
                                   (or (contains? inl (global-key e)) (contains? lazy k)) (assoc :inline true)
                                   un (assoc :unreached (vec un))
                                   true (assoc :item item)))))))
@@ -7347,6 +7368,7 @@
           (when own (.add linked c))
           (when (link-takes? (.get mine [i k]) c) (.put mine [i k] c))
           (when (link-takes? (.get chosen k) c) (.put chosen k c))))
+      (doseq [[k c] chosen] (fn-align! k (:align c)))
       ;; the objects: each symbol's definition
       (let [os (vec (for [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
                       (cond-> (assoc c :k (rk i (:k c)) :u i :j j :obj true :own (or (nil? own) (boolean (own i))) :spare (spare i)) (:cx c) (assoc :cx [i j]))))]
@@ -7510,6 +7532,7 @@
             (let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))
                   k (if e (global-key e) (:name af))]
               (take! {:k k :u (:idx u) :own (own-unit? u) :spare (spare (:idx u)) :asm af :weak (:weak af) :e e})))))
+      (doseq [[k c] chosen :when (and (:f c) (not (:alias c)))] (fn-align! k (:dalign (:e c))))
       ;; the objects: each symbol's definition
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
