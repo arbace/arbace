@@ -2211,6 +2211,18 @@
       (and (next vs) (#{'core.call 'core.call-indirect} (op-nm op)) (some #(and (agg-named (:g %)) (or (::again %) (::place %))) vs)) (held-first op))
     vs))
 
+(defn- struct-late?
+  "Whether an object's aggregate value stands right of a call's operand that writes: gcc evaluates the arguments right to left and reads
+  a structure at the call, after them all (c-volatile-struct-1224; build.ae's volatile-late?, the builder passing any other by its
+  address). Fault struct-turn (test/c/run/volatile-struct.c): read in its own turn."
+  [op vs]
+  (and (#{'core.call 'core.call-indirect} (op-nm op)) (not (fault? "struct-turn"))
+       (loop [xs (seq vs) w? false]
+         (when xs
+           (let [v (first xs)]
+             (if (and w? (agg-named (:g v)) (not (:agg-size v)) (or (::again v) (::place v))) true
+               (recur (next xs) (or w? (boolean (or (:call? v) (:memw? v) (seq (:writes v))))))))))))
+
 (defn- held-value
   "The value v of the operation op marked :c.hold: where op is no call made at the store (a builtin computed), place or assignment,
   bound, all of it before the place."
@@ -2226,7 +2238,7 @@
   [op vs]
   (let [late (boolean (and (:c.late (attrs op)) ('#{num.arith num.cmp} (op-nm op)) (= 2 (count vs))))
         v (try (binding [*late* late]
-                 (let [vs (if late (late-first vs) (if (:c.hold (attrs op)) (held-operands op vs) vs))]
+                 (let [vs (if late (late-first vs) (if (or (:c.hold (attrs op)) (struct-late? op vs)) (held-operands op vs) vs))]
                    (cond->> (or (nan-builtin op vs) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))
                      (:c.hold (attrs op)) (held-value op))))
                (catch arbace.lang.ExceptionInfo e
