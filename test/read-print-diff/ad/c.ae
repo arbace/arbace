@@ -1,0 +1,32 @@
+;; repr/c: a C file read (its headers from the sysroot c_sysroot makes) in mode :full and printed back; the forms: mode :lines'
+;; (the main unit's, its header units left out), compared by their printing without metadata. The reader takes the file's
+;; bytes as ISO-8859-1: the text printed back is turned to bytes so and read as UTF-8, as the file was written.
+(require '[arbace.repr.c :as rc] '[arbace.repr.c.host :as host] '[arbace.walk :as walk] '[arbace.string :as str])
+;; a directive's text and an inactive region's line (c/directive "...") hold the line as written: compared without its comments,
+;; its line ends and its white space's widths
+(defn- dnorm [^String t] (-> t (str/replace #"/\*.*?\*/" " ") (str/replace #"//.*" "") (str/replace #"[\s\u00e9\u4e2d\x{1F600}]+" " ") str/trim))
+(defn- norm [fs] (walk-m (fn [x] (if (and (seq? x) (symbol? (first x)) (#{"directive" "text" "pragma"} (name (first x)))) (with-meta (apply list (map #(if (string? %) (dnorm %) %) x)) (meta x)) x)) [:line :column :c/text :c/head :cpp/line] fs))
+(def ^:private h (host/load-host (str (System/getenv "root") "/test/c/host")))
+(def ^:private fc (host/file-config [] "gnu23"))
+(def ^:private cfg (host/config h fc "."))
+(def ^:private tmp (str (System/getenv "TMPDIR") "/rpd-c-" (System/nanoTime)))
+(.mkdirs (java.io.File. ^String tmp))
+(defn- rd [^String s full]
+  (let [p (str tmp "/x.c")]
+    (spit p s)
+    (let [r (rc/read-c cfg fc p full)]
+      (cond (:error r) (throw (ex-info (str "error: " (first (:error r))) {}))
+            (:refused r) (throw (ex-info (str "refused " (name (:refused r)) ": " (:message r)) {}))
+            :else r))))
+(def adapter
+  {:full (fn [s] (let [r (rd s true) t (get (rc/unit-texts r (str tmp "/x.c")) (str tmp "/x.c.ae"))
+                       [ff forms] (rc/read-unit-text t)]
+                   (String. (.getBytes ^String (rc/print-c ff forms) "ISO-8859-1") "UTF-8")))
+   :forms (fn [s] (:forms (rd s false)))
+   :eq (fn [a b] (= (meta-text (norm a)) (meta-text (norm b))))
+   :probes {"empty" "" "comment-only" "/* c */\n" "line-comment-nonl" "// c" "bom" "\uFEFFint x;\n" "splice" "in\\\nt x;\n"
+            "splice-comment" "// a \\\n b\nint x;\n" "crlf-splice" "int\\\r\nx;\n" "unicode-id" "int \u00e9t\u00e9 = 1;\n"
+            "ucn-id" "int \\u00e9 = 1;\n" "num-sep" "int x = 1'000'000;\n" "num" "double d = 0x1.8p3; long l = 0b101uLL;\n"
+            "string-crlf" "char *s = \"a\\\r\nb\";\n" "digraphs" "int a<:2:> = <%1,2%>;\n"
+            "raw-string" "const char *r = R\"x(a)\"b)x\";\n" "directive-only" "#define X 1\n" "nested-comment" "/* a /* b */ int x;\n"}})
+(def adapter (assoc adapter :ntext (fn [a] (meta-text (norm a)))))
