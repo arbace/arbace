@@ -4870,6 +4870,26 @@ cppi's own lists, llvmi's AOT, arm64.
 > `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
 > both runtimes made again. Not ruled.
 
+### 34.10 An absent function asked by its C name (arm64-random-1224)
+
+`runtime-link` keeps of a runtime's absent functions (§34.5: the emission refused them, each body names itself and aborts)
+those the linked program defines, by the name or by its C name, `emit/c-name`. c-name's two flags came at c2ecc70205
+(llvm-composed-1223) and this call kept one argument: it threw ArityException for every program linked with a runtime that has
+an absent function, which is every Rust program (std's symbolizer is left out on purpose, §34.2), and no check saw it: the
+`--runtime` list runs by hand alone, and the sample's modules link no runtime. On arm64 the Rust pack's 20 programs (main's,
+`llvm-native --runtime --from`) all threw so before the cure, `(c-name nm true false)`: an absent function is the runtime's own.
+
+The sample (`bin/core-kernel llvm-native`, core-kernel-llvm-native's step) now holds that road with a runtime of its own,
+`test/core/kernel/llvm-rt-stub-lib.ll`, one unit linked as C++'s kind (its names Itanium's): `_Z8stub_onev`, which
+`llvm-rt-stub.ll`'s main calls, and `_Z8stub_badDv2_d`, refused by the emission (direct/vector: llvm.fmuladd.v2f64), absent and
+not reached. The program returns 7, natively and on the evaluator; its own emission, beside the list's, about 30 s with the
+library at its key. Its control, the link mutant `link:c-name-1` (`*link-mutant*`'s `{:c-name-1 true}`), makes the call of one
+argument again and must throw ArityException; a stub whose absent function the link did not ask would leave it silent.
+
+`rust-std:eval/unwind` and the rest of `llvm-native-runtime.txt` stay out of every step: no step of any tier emits Rust's
+runtime natively (none runs `llvm-native --runtime`; rsi-check's roads are ci's), so they are left to the run by hand, the Rust
+pack's (`llvm-native --runtime --from DIR`) and the list's. Built as recommended, not ruled by the user.
+
 ## 35. An image that loads in the time of its bytes (native-load-1223), as built
 
 §34.4 ended with a program that runs for milliseconds and loads for a second: the image is a text of 6 to 490 MB, read, parsed and checked at each start.
