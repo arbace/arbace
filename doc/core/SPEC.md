@@ -35733,9 +35733,10 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 (`native`). `own-host`, our IR compiled by the pinned clang, is no road of the core: it judges the front end alone, cheaply.
 
 - **The generator** (`test/core/diff/gen_cpp.py`; ours): a seed is a program whose behaviour the standard defines and specifies, its
-  events (each constructor, destructor, chosen overload and value) folded into a checksum a line. Fifteen families: life (objects,
+  events (each constructor, destructor, chosen overload and value) folded into a checksum a line. Sixteen families: life (objects,
   temporaries, guaranteed elision), eh, virt, mptr, tmpl, ovl, conv, cexpr (one computation as a constant and at run time), lambda,
-  bind, inits, order (C++17's), ops, statics, mix. `gaps` in it names what the front end refuses by name, made in few programs.
+  bind, inits, order (C++17's), ops, statics, mix, closure (lambdas two to four deep with every
+  capture form, stored, copied, returned and called later). `gaps` in it names what the front end refuses by name, made in few programs.
 - **The oracle**: g++ 15.2.0 at -O0, -O2 and under `-fsanitize=undefined`, and clang at -O0, must agree and end with 0; else the program
   is dropped and counted. Each refusal is by the program, not by the file it was bundled in.
 - **The wide run, by hand** (`bin/core-kernel cpp-diff`): judged as §50's, with its two controls. `--prepare` does the light half (g++'s
@@ -35803,12 +35804,27 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   argument in parentheses in the texts that its readers evaluate.
 - **A lambda in an expansion** captures the pack's element, the whole pack that an expansion of its own names, or both (`lambda-whole-pack.cpp`; g++ 15.2 has an internal error on `[a...]` there).
   A non-member `operator co_await` is found and named, `aw` (`co-await-operator.cpp`).
+- **What a closure captures** (cpp-loud-1224), [expr.prim.lambda.capture]: an init-capture that a nested lambda names is captured by it, where the inner closure's own field had been
+  read (`nested-init-captures.cpp`: 99 for 95, silently); a constant that a lambda with a capture-default names for its value alone is not captured, [basic.def.odr]/5
+  (`constant-captures.cpp`: `sizeof([=] { return k; })` had been 4 for 1, silently); a nested lambda captures through a generic one what its body names, minus what that body declares
+  (`lambda-declarators.cpp`); `[...u = t]` and `[&...u = t]` have a member for each element (`init-capture-packs.cpp`); a lambda in an unevaluated operand has a type and captures as usual.
+- **An explicit object parameter** (`explicit-object-parameters.cpp`), `this auto self`, `this S s`, `this S &&s`: the function has no `this`, the object is its first argument, converted
+  or copied as any is, in members, operators and lambdas; a lambda's captures are reached through it, by value from the copy.
+- **A call of an object that converts to a pointer to function** takes that function's surrogate, [over.call.object]/2, ranked beside its operator() (`surrogate-calls.cpp`).
+- **A goto out of scopes with destructors** runs them, innermost first, and a goto back over a declaration too, [stmt.jump]/2 (`goto-out-of-scopes.cpp`).
+- **A demanded constant may allocate and destroy**, [expr.const]/5: `new`, `delete`, arrays of them, the destructors of locals, parameters, temporaries and members in their order
+  (`constant-new.cpp`); what is not freed, or freed by the wrong form, is no constant.
+- **A member of a member template's partial specialization** is defined outside its class by the arguments it writes (`partial-specialization-members.cpp`); an inline static member without
+  an initializer is defined and default-initialized (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`); a class
+  with a reference member has a deleted assignment operator, a reference to a function's too (`function-references.cpp`).
 
-Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a goto out of a scope with destructors; a template argument of class type that
-holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+Limits, each refused by name: a virtual call in a demanded constant; a member template of such a partial specialization defined outside; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
+
+One difference in a closure's size: `[=] { (void)k; }` of a constant k captures it (4, as clang++; g++ and [basic.def.odr]/5 say 1).
 
 Two questions on a placeholder that the compilers answer differently, and the text that decides. `template <int X> struct A<X>` of
 `template <auto X> struct A` does not take `A<'c'>`: the argument's type is the one its expression gives, char ([temp.arg.nontype]/1), and a deduction

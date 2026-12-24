@@ -1195,6 +1195,10 @@
         ;; ([dcl.type.decltype]/1.3, [over.over]/1's set of one: `decltype(f)`, <refwrap.h>'s users); several, ill-formed)
         (and (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x)) (= 1 (count (distinct (:fns x)))))
         (:ty (fnd (first (:fns x))))
+        ;; (cpp-loud-1224, the code generator: and a template-id naming one specialization, [temp.arg.explicit]/4: `decltype(k<int>) k2;`)
+        (and (not (checking?)) (= :fnset (:op x)) (not (:obj x)) (empty? (:fns x)) (= 1 (count (:tmpls x))) (:targs-text x) (not= "ParenExpr" (:kind n))
+             ((:single-spec @hooks) x))
+        (:ty (fnd ((:single-spec @hooks) x)))
         ;; (cpp-noexcept-type-1224, the code generator: and `&C::f` of one member function, its pointer to member's type, mptr-fn-node's
         ;; ([dcl.type.decltype]/1.5, [over.over]/1's set of one): `Mem<decltype(&S::f)>` had been of an overload set's type, no partial
         ;; specialization over `R (C::*)(A...) noexcept(NX)` matched)
@@ -18154,7 +18158,7 @@
           part (fn [out a b] (let [p (str/trim (subs s a b))] (if (seq p) (conj out p) out)))]
       (loop [i 0 d 0 angle 0 start 0 out []]
         (if (>= i n) (part out start n)
-          (let [c (.charAt s i) c2 (when (< (inc i) n) (.charAt s (inc i)))]
+          (let [c (.charAt s i) c2 (if (< (inc i) n) (.charAt s (inc i)) \space)]
             (cond
               (or (and (= c \-) (= c2 \>)) (and (= c \<) (#{\< \=} c2)) (and (= c \>) (= c2 \=))) (recur (+ i 2) d angle start out)
               (#{\( \[ \{} c) (recur (inc i) (inc d) angle start out)
@@ -18166,7 +18170,7 @@
               :else (recur (inc i) d angle start out))))))))
 
 (defn- capture-intro [^String text0]
-  (let [text (if (checking?) text0 (blank-literals text0))
+  (let [^String text (if (checking?) text0 (blank-literals text0))
         b (.indexOf text "[")]
     (loop [i (inc b) d 1]
       (let [c (.charAt text i)]
@@ -18185,13 +18189,19 @@
         ;; (cpp-loud-1224, the code generator: through the explicit object parameter where there is one, entity-expr's :capfield)
         obj (if (and (not (checking?)) (:xobj-self ctx) (nil? (:this-type ctx)))
               (let [o (var-node (:xobj-self ctx))] (if (= lid (class-id (:ty o))) o (to-base-lv o lid)))
-              (deref-node {:op :this :ty (:this-type ctx) :cat :pr}))]
+              ;; (a static call operator has no object, and captures nothing: a constant named in it, below)
+              (when (or (checking?) (:this-type ctx)) (deref-node {:op :this :ty (:this-type ctx) :cat :pr})))]
     (if-let [i (get @caps k)]
       (let [f (nth (:fields (abi/cls lid)) i)] (cond (not= :this k) (field-node obj lid i)
                                                                ;; (cpp-diff-1223, the code generator: `[*this]`, the member is the object's
                                                                ;; copy, [expr.prim.lambda.capture]/10, and `this` its address, /13)
                                                                (:star f) (let [e (field-node obj lid i)] {:op :addr :e e :ty (abi/ptr (:ty e)) :cat :pr})
                                                                :else (rv (field-node obj lid i))))
+      (if-let [c (when (and (not (checking?)) (integer? k) (:default lam) (not (get (:explicit lam) k)) (:lambda encl) (:c (:ty (var* k))))
+                   ;; (cpp-loud-1224, the code generator: a constant that the enclosing lambda, without a capture-default, names for its value
+                   ;; has no object there to capture: `[] { return [&](auto x) { return k + x; }(1); }` had been refused, an lvalue of 3)
+                   (let [e (entity-expr encl [{:e :var :id k}] nil)] (when (= :int (:op e)) e)))]
+      c
       (let [_ (when (and (some-> (:sealed lam) deref) (or (checking?) (get (:explicit lam) k) (:default lam))) ; (else a constant, below)
                 ;; (CP290 (a): a generic lambda's closure object is made where the lambda is; a capture its call operator's
                 ;; specialization finds that the definition's scan did not is refused, not added to an object already built)
@@ -18278,7 +18288,7 @@
                                             (if (and ec (not (trivial-copy? ec))) (array-copy-init encl ft src :direct) {:i :copy-bytes :e src}))
                                           (or (checking?) (map? k) (not (abi/scalar? (abi/unq ft)))) (init-for ft src encl :copy)
                                           :else (assoc (init-for ft src encl :copy) :captures true))])
-            (field-node obj lid i))))))))
+            (field-node obj lid i)))))))))
 
 (declare cx-fnset-lv)
 ;; (cpp-tmpl-a, the checker) [dcl.type.auto.deduct]/4 with [temp.deduct.call]/6 and [over.over]/1: an init-capture by copy,
@@ -18410,7 +18420,7 @@
   follows the introducer, comments and everything in parentheses, brackets and braces blanked, up to the `->` outside them. The whole
   head had been searched: `[g = w(this->a)](int q) mutable -> int` had taken the init-capture's `->` for the return type's."
   [^String head]
-  (let [h (blank-literals head)
+  (let [^String h (blank-literals head)
         n (count h) sb (StringBuilder.)
         end (loop [i 0 d 0 intro false]
               (if (>= i n) nil
@@ -23895,6 +23905,10 @@
                                                                      {:i :copy-bytes :e (field-node src cls (:i fl))}))
                                                                  (init-for t [(field-node src cls (:i fl))] ctx :direct)))}))})))))
     (when (and (= :method (:kind f)) (= "=" (:op f)))
+      ;; (cpp-loud-1224, the code generator: a reference member's, deleted, [class.copy.assign]/7.3: `struct S { int (&f)(int); };` had been
+      ;; refused as a whole, its operator= converting a function)
+      (when (and (not (checking?)) (some #(and (not (:static %)) (abi/ref? (:ty %))) (:fields (abi/cls cls))))
+        (fail :overload "a defaulted assignment operator of a class with a reference member (deleted)"))
       ;; (a defaulted move assignment's source an xvalue in the code generator's mode too, its members moved:
       ;; explicit-obj-default2.C, cpp-s3)
       (let [src {:op :deref :e {:op :load :e {:op :var :id (first pids) :ty (first (:ps (:ty f))) :cat :lv :raw true} :ty (abi/ptr (:to (first (:ps (:ty f))))) :cat :pr} :ty (:to (first (:ps (:ty f)))) :cat (if (and (or (checking?) (:defaulted f) (:cx-move f)) (= :rref (:k (first (:ps (:ty f)))))) :xv :lv)}

@@ -1130,8 +1130,8 @@ class Gen:
         that = None
         if mem and this:
             k = self.ri(0, 9)
-            # (clang 23 copies the object twice for a [*this] of a const object nested in a lambda that captures this: not written)
-            if k < 4 and not tracked and (this != "safe" or all(v["mut"] for v in mem)):
+            # (clang 23 copies the object twice for a [*this] nested in a lambda that captures this, g++ and [expr.prim.lambda.capture]/10 once: not written)
+            if k < 4 and not tracked and this != "safe":
                 items.append("*this")
                 tracked += 1
                 that = "copy"
