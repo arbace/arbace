@@ -16,6 +16,13 @@
 #                   executable's (GOGC 200 unless set: GOGC=400 saves about 13% of the CPU
 #                   time, not of the wall time, for a third more memory; doc/STANDALONE-NOTES.md).
 #   repr_go_run NS ARG...   the same, as a command of the shell (not replacing it)
+#   repr_go_printer_key     what the Go printed from forms depends on beside the forms (memo-sweep-2-1224): the SHA-256 of
+#                   repr/go's sources and the build's in the checkout (arbace/repr/go.ae, arbace/repr/go/, arbace/build/:
+#                   all that arbace.repr.go.print and arbace.build.go load of the checkout, test/gate/printer-key-test.bash),
+#                   and of this script. A driver built from printed forms has it in its key: without it a
+#                   driver printed by an older printer was kept, and judged as today's. Not in it: the executable that
+#                   evaluates the printer, and bin/repr-go and bin/build-go, which only pass their arguments on to it.
+#                   A key function sources this script itself, in its subshell: a run that asks no such key does not read it
 
 # repr_go_host_exe: prints the path of the copy of the Go executable to run (made or refreshed)
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
@@ -37,6 +44,11 @@ repr_go_host_exe() {
     fi
   ) 9> "$dir/lock" || return 1
   echo "$dir/arbace"
+}
+
+repr_go_printer_key() {
+  (cd "$root" && find arbace/repr/go.ae arbace/repr/go arbace/build bin/lib/repr-go-host.bash -type f | LC_ALL=C sort |
+     xargs -d '\n' sha256sum) | sha256sum | cut -c1-64
 }
 
 repr_go_run() {
