@@ -36255,8 +36255,9 @@ when its class is finished, and a special member's or a destructor's own specifi
 taken for true, and `throw`, `dynamic_cast` to a reference, `typeid(*p)` of a polymorphic class, `delete` and the destructors of an
 expression's temporaries count. A subobject's constructor counts without its default arguments, as in g++ and clang++, though [except.spec]/7.2 has
 them. Those destructors are accessible to who asks, or the requirement is false. The object expression before a static member or an enumerator is
-evaluated (`static-member-object.cpp`): `mk().s(1)` had never called `mk`. A constraint's
-types resolved for a function's name alone fail no requirement (`constraint-alias-decltype.cpp`): `std::permutable<int *>` had been false. A defaulted `<=>` asks each subobject
+evaluated (`static-member-object.cpp`): `mk().s(1)` had never called `mk`. What is
+resolved with a template's parameters unbound, a constraint's types for a function's name or a base to see whether it is dependent, fails no
+requirement (`constraint-alias-decltype.cpp`, `dependent-base-decltype.cpp`): `std::permutable<int *>` had been false. A defaulted `<=>` asks each subobject
 once (`spaceship-once.cpp`). A built-in relational operator goes before a rewritten `<=>`
 ([over.match.best.general]/2.8).
 
