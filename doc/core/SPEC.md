@@ -17437,7 +17437,8 @@ Wasm runs them. A row that one route answers otherwise is a fault.
 - **NaNs.** A float whose bits become visible is canonicalized first: a store, a reinterpret, copysign's sign, `run`'s results,
   and in simd every f32x4 or f64x2 result, lane by lane. The NaN payloads Wasm leaves open are then no difference.
 - **Families** (`-main families`). A feature's weight is 0 outside its families, so adding a family changes no other family's
-  text (checked byte for byte when around was added).
+  text (checked byte for byte when around was added, and when ref and bulk were: round 1's eleven families, seeds 0..39 each, one
+  digest before and after).
 
 | family | what it adds |
 |---|---|
@@ -17447,11 +17448,13 @@ Wasm runs them. A row that one route answers otherwise is a fault.
 | all | num with the memory and tail calls |
 | gc | ctl with structs (packed fields, mutable or not), arrays, i31, `ref.test`, `ref.cast`, `ref.eq`, `ref.is_null`, `br_on_null`, `array.fill`, `array.copy`; references in locals and in a global, never a parameter or a result |
 | exn | ctl with tags, `throw` (a block's end, or under an `if`), and a `try_table` whose handler folds what it caught into `$g0`; `catch_ref`'s exception thrown again (`throw_ref`) or not; `catch_all` |
-| mix | all of the above but flow, grow, simd and around |
+| mix | all of the above but flow, grow, simd, around, ref and bulk |
 | flow | mem with `block`, `if` and `loop` taking a parameter; a loop's branch back gives its parameter again; `br_table` reaches a loop's label with values |
 | grow | mem with `(memory 0..1 1..3)`; `memory.grow` by 0, 1, 2, 3, -1, 65536 or any value, as an expression and into `$g0`; addresses within 8 bytes of the end of each page the memory may have, so a store of 1 to 16 bytes crosses it, and `state` after the trap shows whether any byte was written |
 | simd | all's memory and floats with v128: constants (a `v128.const` one time in four, else splat and replace_lane), lanes, every v128 load and store (lanes, splat, zero, extend), the shapes' unary and binary operations, shifts, bitselect, shuffle, swizzle, select |
 | around | mem with a mutable global or the memory read, then a call to an earlier function (which may write it), the read's value what the expression gives |
+| ref | exn with the tables of references (wasm-diff-2-1224): `(table $r N M funcref)` with an active and a passive segment of leaf functions, `(table $x N M externref)`; `table.get`, `table.set` and `table.fill` (in bounds, at the end, past it, with length 0 at the end and past it), `table.size`, `table.grow` (by 0, 1, 2, past the maximum for -1, any), `table.copy` overlapping and between tables, `table.init` (after `elem.drop` too), `call_indirect` through `$r`, `ref.func` of a function declared only in an `elem declare` segment, `ref.is_null`, `ref.null` both ways; under exn's `try_table`, `catch_all_ref` (never in exn); `state` gives both sizes and the null mask of the first 32 entries of each |
+| bulk | mem with bulk memory (wasm-diff-2-1224): passive data segments, `memory.fill` and `memory.copy` in bounds, at the bound, with length 0 exactly at the end (no trap) and past it (a trap), `memory.copy` overlapping both ways at the active segment (where the bytes are not zeros), `memory.init` around the segment's length, `data.drop` and `memory.init` after it (a trap unless the length is 0 at 0) |
 
 **The routes** (`bin/core-kernel wasm-diff`, bin/lib/core/wasm-diff).
 1. Each module is first a probe: its commands assert nothing, and wai's light driver shows what each one gives (its values,
@@ -36185,7 +36188,19 @@ record allows.
 A kinds hold sees neither counts nor entries, by design (a random program's numbers are its own): a kind's steps a thousand times
 over hold. And a list's scripts are summed and judged as the one family `wasm`, whatever families drew them: the eleven families
 share one kinds line, and a kind any family leaves is allowed for all (a300's NF3). A family the templates cover wholly is
-written by hand, `["random FAMILY" :ISA ""]`: renew writes the kept lines alone.
+written by hand, `["random FAMILY" :ISA ""]`; a family's kinds line renew writes from wasm-flat's observed line (below).
+The call's cut exits are one kind (wasm-diff-2-1224, built as recommended, not ruled by the user): nf_kinds reads
+`core.call-indirect(cut:LEFT-OUT/ALL)` as `core.call-indirect(cut)`, its steps summed, while the line printed keeps the numbers,
+so a reader sees how many candidates were cut. The numbers are the harness's, not a family's: a flat script of fifty
+wasm-diff modules puts every function its tables hold into one call_indirect's candidates, past the emitter's max-tcands
+(native.ae), and the call takes its named exit to the evaluator, no wrong answer. ref 0..299 cut six counts (134/198 to
+160/224, 141/205 among them) and bulk 0..299 six others (109/173 to 125/189), each script its own. A kept unit's line holds the
+kind's steps like any other kind's (more cut steps a rise); a random family's line holds the kind alone. wasm-flat writes the
+family's line as its run would renew it (`W/native-floor.observed`, the record's kinds and the run's in name order: a kinds
+line never falls), and `bin/core-kernel native-floor renew --rise FILE "random wasm"` takes it, by name, a kind the record
+lacks being a rise (`renew` without `--rise` refuses it). nf_selftest's rows: a cut kind with other numbers held (a kept line
+and a family's), its steps risen a rise, flat.load beside it still a kind not recorded, the family's line refused but by
+`--rise` (the first three failing first with the numbers kept in the kind).
 The fixtures held are those of the list (W/fixture.txt), each by its report: a fixture no unit was made of is "no report", and
 the count held is checked against the record's `wasm-flat` lines ("9 fixtures held, the record's 9"; failing first, a fixture
 dropped from the units: the old loop held 8 and passed, a300's NF6). The floor's controls run on wasm-flat-diff.wast alone.
