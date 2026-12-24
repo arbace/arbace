@@ -202,7 +202,7 @@ forms; any other bootstrap is refused (`:indy`, `:condy`).
 |---|---|
 | `StringConcatFactory.makeConcatWithConstants`, `makeConcat` | `(java-str ...)`, the recipe's constants as text, each argument by its descriptor |
 | `LambdaMetafactory.metafactory`, `altMetafactory` | `(let [c0 captured ...] (lambda FI ^R [^P p0 ...] call))`, the implementation called by its kind (static, virtual, interface, special, `new`; a special one of another class than the site's, `WrongMethodTypeException` at the call, `Rt/special`: the handle's receiver is the site's class, jvm-left-1223), LambdaMetafactory's conversions (boxing, unboxing, widening, casts); altMetafactory's marker interfaces and `Serializable` as an intersection type |
-| `ObjectMethods.bootstrap` | `toString`, `hashCode`, `equals` written out (ObjectMethods' rules: `Simple[a=1, b=2]`, `31 * h + hash`, `Float.compare`/`Double.compare`, `Objects.equals`) |
+| `ObjectMethods.bootstrap` | `toString`, `hashCode`, `equals` written out (ObjectMethods' rules: `Simple[a=1, b=2]`, `31 * h + hash`, `Float.compare`/`Double.compare`; `equals` true of the same object, else by each component, the last first, a null equal to a null alone and another's `equals` called, on itself too: java-records-1224) |
 | `SwitchBootstraps.typeSwitch`, `enumSwitch` | `arbace.jvm.b2j.Rt/typeSwitch`, `enumSwitch` (the loader's switchIndex; a primitive class label by JEP 455's exactness) |
 | `arbace/lang/KeywordInvokeSite.bootstrap` (the frozen jar) | `(RT/get x (RT/keyword ns name))` |
 | `arbace/lang/ReflectorCallSite.bootstrap` (the frozen jar) | `Reflector`'s call of the site's kind, as the loader's reflectorSite |
