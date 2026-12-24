@@ -6,17 +6,23 @@
 #   ;regs  MODE                  its images emitted with --regs MODE (llvm-native: the module's; wasm-flat: the script's program)
 #   ;mapped  ISA FN REG...       on ISA, the native row of the function FN in the image's table (IMAGE.tsv) names each REG among
 #                                the registers its mappings hold (arbace.kernel.native's ", mapped REG ..."); a fixture with a ;regs
-#                                line and no ;mapped line for the ISA run fails, so another processor's run says what it lacks
+#                                line and no ;mapped line for the ISA run fails, so another processor's run says what it lacks, and
+#                                a ;mapped line that names no register is the fixture's error
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1
 
 regs_mode() { sed -n 's/^;;\{0,1\}regs  \([a-z]*\)$/\1/p' "$1" | head -1; } # SRC: its ;regs line's mode, or nothing
 
-# regs_premise SRC TSV ISA: prints one line, "FN mapped REG ..." or what is missing; 0 when every ;mapped line of ISA holds
+# regs_premise SRC TSV ISA: prints one line, "FN mapped REG ..." or what is missing; 0 when every ;mapped line of ISA holds, 1 when
+# a register it names is not mapped, 2 when there is nothing to judge (no ;mapped line for ISA, a line without registers, no table):
+# a control that wants the premise refused takes 1 alone
 regs_premise() {
   local src=$1 tsv=$2 isa=$3 lines got fn want r miss= said=
-  lines=$(sed -n "s/^;;\{0,1\}mapped  $isa \(.*\)$/\1/p" "$src")
-  [ -n "$lines" ] || { echo "no ;mapped line for $isa in ${src##*/}"; return 1; }
-  [ -s "$tsv" ] || { echo "no image table $tsv"; return 1; }
+  lines=$(sed -n "s/^;;\{0,1\}mapped  $isa\( \(.*\)\)\{0,1\}$/\2/p" "$src")
+  [ -n "$(grep -E "^;;?mapped  $isa( |$)" "$src")" ] || { echo "no ;mapped line for $isa in ${src##*/}"; return 2; }
+  while read -r fn want; do
+    [ -n "$want" ] || { echo "a ;mapped line for $isa in ${src##*/} that names no register: '${fn}'"; return 2; }
+  done <<< "$lines"
+  [ -s "$tsv" ] || { echo "no image table $tsv"; return 2; }
   while read -r fn want; do
     got=$(awk -F'\t' -v f="$fn" '$2 == f && $3 == "native" { s = $4; sub(/.*, mapped /, "", s); if (s == $4) s = ""; print s; exit }' "$tsv")
     for r in $want; do case " $got " in *" $r "*) ;; *) miss="$miss $fn:$r" ;; esac; done

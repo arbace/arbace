@@ -9,6 +9,8 @@
 # images of an emptied template set and of one without bin.
 # flat_steps PATTERN CENSUS: the steps of the operations that match, of a census that is there
 flat_steps() { [ -s "$2" ] && awk -F'\t' -v p="$1" '$4 ~ p { s += $5 } END { print s + 0 }' "$2"; }
+# refused_load REPORT: its functions the loader's check refused (a missing report: none)
+refused_load() { if [ -f "$1" ]; then awk -F'\t' '$3 == "refused-load"' "$1" | wc -l; else echo 0; fi; }
 run_wasm_flat_controls() {
   local w=$1 t=$root/test/core/kernel isa=arm64 m want got rc=0 d n s side i
   [ "$(uname -m)" = x86_64 ] && isa=amd64
@@ -19,17 +21,40 @@ run_wasm_flat_controls() {
   if [ "$n" = 0 ]; then echo "   ok   every function native"; else echo "   FAIL $n functions not native"; rc=1; fi
   flat_side "$w" eval; flat_tool judge "$w" eval - || rc=1
   flat_side "$w" native; flat_tool judge "$w" native - || rc=1
-  # a script's premise of registers mapped (bin/lib/core/regs-premise, unwind-loops-1224): its image's loop registers, then the same
-  # unit emitted with the mapping's lists cut to one register each (--regs-narrow), which the premise must refuse
-  local src slug r
+  # a script's premise of registers mapped (bin/lib/core/regs-premise, unwind-loops-1224): its image's loop registers; then the same
+  # unit emitted with the mapping's lists cut to one register each (--regs-narrow), which the premise must refuse (its 1: its 2, no
+  # ;;mapped line for the processor or one without registers, fails the control); and emitted with --regs-no-load (no load after a
+  # call), its image still mapping what the script names, which the native side must not take: a row failed, or a function
+  # refused by the loader's check (--regs-no-store is no control: it leaves out the stores before a step, a poll's yield and a
+  # return, and the values read after the call need none of them; the store before a native call has no mutant of its own)
+  local src slug r st c d k
   while IFS=$'\t' read -r _ src; do
     m=$(regs_mode "$src"); [ -n "$m" ] || continue
     slug=${src##*/} n=premise
-    if r=$(regs_premise "$src" "$w/$slug.img.tsv" "$isa"); then echo "   ok   $n $slug: $r"; else echo "   FAIL $n $slug: $r"; rc=1; fi
-    if ! arbace_tool -m arbace.kernel.native emit "$w/$slug.core" "$w/$slug.narrow.img" --isa "$isa" --regs "$m" --regs-narrow > "$w/$slug.narrow.log" 2>&1 < /dev/null; then
-      echo "   FAIL control $slug narrowed: not emitted: $(tail -1 "$w/$slug.narrow.log")"; rc=1
-    elif r=$(regs_premise "$src" "$w/$slug.narrow.img.tsv" "$isa"); then echo "   FAIL control $slug narrowed: its premise held: $r"; rc=1
-    else echo "   ok   control $slug narrowed: its premise refused ($r)"; fi
+    # and, as llvm-native's row asks (its "functions refused by the loader's check"), none of its functions refused by the loader
+    k=$(refused_load "$w/native/$slug.report")
+    if r=$(regs_premise "$src" "$w/$slug.img.tsv" "$isa") && [ "$k" = 0 ]; then echo "   ok   $n $slug: $r"
+    else echo "   FAIL $n $slug: $r; $k functions refused by the loader's check"; rc=1; fi
+    for c in narrow no-load; do
+      d=$w/regs-$c; mkdir -p "$d"
+      if ! arbace_tool -m arbace.kernel.native emit "$w/$slug.core" "$d/$slug.img" --isa "$isa" --regs "$m" "--regs-$c" > "$d/$slug.log" 2>&1 < /dev/null; then
+        echo "   FAIL control $slug $c: not emitted: $(tail -1 "$d/$slug.log")"; rc=1; continue
+      fi
+      r=$(regs_premise "$src" "$d/$slug.img.tsv" "$isa"); st=$?
+      if [ "$c" = narrow ]; then
+        case $st in 1) echo "   ok   control $slug narrow: its premise refused ($r)" ;;
+          0) echo "   FAIL control $slug narrow: its premise held: $r"; rc=1 ;;
+          *) echo "   FAIL control $slug narrow: nothing to refuse: $r"; rc=1 ;; esac
+        continue
+      fi
+      [ "$st" = 0 ] || { echo "   FAIL control $slug $c: its image does not map what the script names: $r"; rc=1; continue; }
+      awk -F'\t' -v s="$slug" '$1 == s' "$w/units.tsv" > "$d/units.tsv"; cp "$w/$slug.core" "$w/$slug.cmds" "$d/"
+      flat_side "$d" native; flat_tool judge "$d" native - > "$d/judge.log" 2>&1 || true
+      got=0; [ ! -f "$d/native/rows.edn" ] || got=$(grep -c ' :fail ' "$d/native/rows.edn")
+      k=$(refused_load "$d/native/$slug.report")
+      if [ "$got" -gt 0 ] || [ "$k" -gt 0 ]; then echo "   ok   control $slug $c: $got rows fail natively, $k functions refused by the loader's check"
+      else echo "   FAIL control $slug $c: no row fails natively, no function refused ($r)"; rc=1; fi
+    done
   done < "$w/own.list"
   wasm_floor "$w" "$isa" || rc=1
   wasm_floor_cut "$w/floor-cut" "$isa" || rc=1

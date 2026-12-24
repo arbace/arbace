@@ -5,9 +5,32 @@
 ;; image maps (;;mapped: the row's premise, bin/lib/core/regs-premise; a run on another processor fails until its line is written).
 ;;regs  loop
 ;;mapped  arm64 w1$f1 x15 x4 x3 d24 d25 d26 d27 d28
+;;mapped  arm64 w1$f0 x15 x4 x3 d24 d25 d26 d27 d28
 (module $M
   (tag $o (param i32))
-  (func $maythrow (param i32) (if (i32.and (local.get 0) (i32.const 1)) (then (throw $o (local.get 0)))))
+  (global $sinki (mut i64) (i64.const 0))
+  (global $sinkf (mut f64) (f64.const 0))
+  ;; i odd throws i; before it, a loop of its own works three i64 and five f64 locals, held in the registers the caller's are
+  ;; (its own ;;mapped line): every one is overwritten before the throw, so the caller's values come back only by its stores
+  ;; before the call and its loads after it (--regs-no-load, no load after the call: the control the row must fail)
+  (func $maythrow (param i32)
+    (local $k i64) (local $a i64) (local $b i64) (local $g f64) (local $h f64) (local $u f64) (local $x f64) (local $y f64)
+    (local.set $a (i64.const 3)) (local.set $b (i64.const 5))
+    (local.set $g (f64.const 0.5)) (local.set $h (f64.const 1.5)) (local.set $u (f64.const 2.5))
+    (local.set $x (f64.const 3.5)) (local.set $y (f64.const 4.5))
+    (loop $work
+      (local.set $a (i64.add (i64.add (local.get $a) (local.get $b)) (i64.extend_i32_s (local.get 0))))
+      (local.set $b (i64.xor (local.get $b) (local.get $k)))
+      (local.set $g (f64.add (local.get $g) (local.get $h)))
+      (local.set $h (f64.mul (local.get $h) (f64.const 0.5)))
+      (local.set $u (f64.add (local.get $u) (f64.convert_i32_s (local.get 0))))
+      (local.set $x (f64.sub (local.get $x) (local.get $g)))
+      (local.set $y (f64.add (local.get $y) (local.get $x)))
+      (local.set $k (i64.add (local.get $k) (i64.const 1)))
+      (br_if $work (i64.lt_s (local.get $k) (i64.const 37))))
+    (global.set $sinki (i64.add (local.get $a) (local.get $b)))
+    (global.set $sinkf (f64.add (f64.add (local.get $u) (local.get $x)) (f64.add (local.get $h) (local.get $y))))
+    (if (i32.and (local.get 0) (i32.const 1)) (then (throw $o (local.get 0)))))
   (func (export "run") (result i64 f64 i64 f64)
     (local $i i32) (local $j i64) (local $s i64) (local $f f64) (local $acc i64) (local $dacc f64) (local $v i32)
     (loop $outer

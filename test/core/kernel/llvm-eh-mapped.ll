@@ -1,10 +1,14 @@
 ; unwind-loops-1224: a throw inside a loop whose values the allocator holds in registers (doc/core/BACKEND-PILOT.md §30.2, a whole
 ; body's mapping: LLVM's loops are jumps, regs/plan's :body). An inner loop of no call works an i64 and a double hard, so they and
 ; the outer loop's are mapped; the outer loop invokes a callee that throws on odd i, and the landing pad reads every one of them,
-; changes one and goes round again. Emitted with --regs loop (;regs), and held to the registers its image maps (;mapped: the row's premise,
-; bin/lib/core/regs-premise; a run on another processor fails until that processor's line is written).
+; changes one and goes round again. The callee works integers and doubles in a loop of its own before it throws, held in the
+; registers the caller's are (its own ;mapped line: its mapping covers the caller's), so the caller's values come back only by the
+; stores before the call and the loads after it (--regs-no-load, no load after the call: the control the row must fail). Emitted
+; with --regs loop (;regs), and held to the registers its image maps (;mapped: the row's premise, bin/lib/core/regs-premise; a run
+; on another processor fails until that processor's line is written).
 ;regs  loop
 ;mapped  arm64 cx$main x15 x4 x3 d24 d25 d26 d27
+;mapped  arm64 maythrow x15 x4 x3 d24 d25 d26 d27
 ;   normal 0 s 499500 f 1.7299 acc 499500 dacc 1.7299
 ;   caught 1 s 500500 f 2.7299 acc 1000001 dacc 4.4597
 ;   normal 2 s 501500 f 3.7299 acc 1501501 dacc 8.1896
@@ -65,8 +69,41 @@ define void @_ZSt9terminatev() nounwind {
   unreachable
 }
 
-; i odd throws i, else returns 1; a frame of its own that clobbers what registers it likes
+; i odd throws i, else returns 1; before either it works a loop of its own, three integers and four doubles, which the
+; allocator holds in the registers it gave main's (its own ;mapped line): every one of them is overwritten before the throw, so
+; main's values come back only by its stores before the invoke and its loads after it (--regs-no-load: the control the row must
+; fail; the store before a call has no mutant: --regs-no-store leaves out the stores before a step, a poll's yield and a return alone)
+@sink.i = internal global i64 0
+@sink.f = internal global double 0.0
 define i64 @maythrow(i32 %i) {
+entry:
+  %ei = sext i32 %i to i64
+  %fi = sitofp i32 %i to double
+  br label %work
+work:
+  %k = phi i64 [ 0, %entry ], [ %k1, %work ]
+  %a = phi i64 [ 3, %entry ], [ %a1, %work ]
+  %b = phi i64 [ 5, %entry ], [ %b1, %work ]
+  %g = phi double [ 0.5, %entry ], [ %g1, %work ]
+  %h = phi double [ 1.5, %entry ], [ %h1, %work ]
+  %u = phi double [ 2.5, %entry ], [ %u1, %work ]
+  %w = phi double [ 3.5, %entry ], [ %w1, %work ]
+  %ab = add i64 %a, %b
+  %a1 = add i64 %ab, %ei
+  %b1 = xor i64 %b, %k
+  %g1 = fadd double %g, %h
+  %h1 = fmul double %h, 0.5
+  %u1 = fadd double %u, %fi
+  %w1 = fsub double %w, %g1
+  %k1 = add i64 %k, 1
+  %more = icmp slt i64 %k1, 37
+  br i1 %more, label %work, label %decide
+decide:
+  %ib = add i64 %a1, %b1
+  store i64 %ib, ptr @sink.i
+  %fu = fadd double %u1, %w1
+  %fh = fadd double %fu, %h1
+  store double %fh, ptr @sink.f
   %odd = and i32 %i, 1
   %t = icmp ne i32 %odd, 0
   br i1 %t, label %throw, label %ret
@@ -105,25 +142,38 @@ inner:
   %more = icmp slt i64 %j1, 1000
   br i1 %more, label %inner, label %after
 after:
-  %f2 = fadd double %f1, %fi
-  %accs = add i64 %acc, %s1
-  %dacs = fadd double %dacc, %f2
+  ; the inner loop's own values (j, s, f: the ones its mapping holds) live across the invoke, read after it on both ways: they
+  ; come back by the loads after the call alone (--regs-no-load), the callee having overwritten their registers
   %r = invoke i64 @maythrow(i32 %i) to label %ok unwind label %lpad
 ok:
-  %c0 = call i32 (ptr, ...) @printf(ptr @.normal, i32 %i, i64 %s1, double %f2, i64 %accs, double %dacs)
+  %sjo = add i64 %s, %j
+  %s1o = add i64 %sjo, %ext
+  %fho = fmul double %f, 0.998
+  %f1o = fadd double %fho, 0.004
+  %f2o = fadd double %f1o, %fi
+  %accso = add i64 %acc, %s1o
+  %dacso = fadd double %dacc, %f2o
+  %c0 = call i32 (ptr, ...) @printf(ptr @.normal, i32 %i, i64 %s1o, double %f2o, i64 %accso, double %dacso)
   br label %cont
 lpad:
   %p = landingpad { ptr, i32 } catch ptr @ti.A
   %x = extractvalue { ptr, i32 } %p, 0
   %obj = call ptr @__cxa_begin_catch(ptr %x)
   %v = load i32, ptr %obj
-  %acci = add i64 %accs, 1
-  %c1 = call i32 (ptr, ...) @printf(ptr @.caught, i32 %v, i64 %s1, double %f2, i64 %acci, double %dacs)
+  %sjl = add i64 %s, %j
+  %s1l = add i64 %sjl, %ext
+  %fhl = fmul double %f, 0.998
+  %f1l = fadd double %fhl, 0.004
+  %f2l = fadd double %f1l, %fi
+  %accsl = add i64 %acc, %s1l
+  %dacsl = fadd double %dacc, %f2l
+  %acci = add i64 %accsl, 1
+  %c1 = call i32 (ptr, ...) @printf(ptr @.caught, i32 %v, i64 %s1l, double %f2l, i64 %acci, double %dacsl)
   call void @__cxa_end_catch()
   br label %cont
 cont:
-  %acc2 = phi i64 [ %accs, %ok ], [ %acci, %lpad ]
-  %dacc2 = phi double [ %dacs, %ok ], [ %dacs, %lpad ]
+  %acc2 = phi i64 [ %accso, %ok ], [ %acci, %lpad ]
+  %dacc2 = phi double [ %dacso, %ok ], [ %dacsl, %lpad ]
   %i1 = add i32 %i, 1
   %done = icmp sge i32 %i1, 4
   br i1 %done, label %out, label %outer
