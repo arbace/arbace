@@ -35470,6 +35470,14 @@ operand not substituted when the first decides ([temp.constr.op]/3-4). In `A || 
 fails is false and the other decides, `requires (T::v > 0) || (sizeof(T) == 4)` satisfied for `int` as g++ has it; in the checker each operand is
 judged with its own explanation, told when both fail (cpp-diff-3-1223).
 
+**An integer literal alone is a null pointer constant** (cpp-null-const-1224). Since C++11 ([conv.ptr]/1, CWG 903) a constant
+variable's zero, `constexpr int N = 0`, and a non-type template parameter's of any type are plain values, in the code generator
+as in the checker: `f(N)` and `f(M)` of `f(int *)` beside `f(...)` take `f(...)`, and `requires (T p) { p == N; }` is unsatisfied
+for `int *`, where the generated code had taken `f(int *)` for `t<0>()` and found the requirement satisfied, without a word.
+`int *q = M;` in `u<0>` is refused as clang++ 23 refuses it; g++ 15.2 takes that initializer (yet calls `f(...)` for `f(M)`), the
+standard's answer ours. A namespace-scope or static member variable in a dependent decltype is mangled `L <mangled-name> E`
+(`-> decltype(p + N, 1)`: `L_ZL1NE`, g++'s and clang++'s names alike), refused before.
+
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
 rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an
