@@ -33820,6 +33820,11 @@ coordinator's proposal, built as recommended, not ruled by the user): what count
   both). exit is one, though musl's src/thread/__unmapself.c calls it with none (passing what the register holds). Found where spin-lock.arm64's __clone
   child exits after `blr x1` with X1 undefined. Fixtures `mach-{arm64,amd64}-undef-exit.s` (runs), `-undef-write.s` (refused, "reads X2" / "reads RDX"); mutants
   `:arity-none` (all six, as before), `:arity-short` (write's count one too small).
+  What a call takes besides its arguments is not cut with them (mach-fs-clone-1224): amd64's FS and GS stand after the six in the hook's :reads, for `arch_prctl` may
+  set them and `clone`'s child reads them. Cut, they were live no more before musl's `__clone`, which gave the state a slot it had never loaded: the parent's thread
+  pointer became 0, and `spin-leaf.amd64` faulted in `__lockfile`, on the evaluator and natively. arm64 and riscv64 have none such: `TPIDR_EL0`, tp, and DF, MXCSR and
+  FPCR are in neither the hook's :reads nor its :writes, so they stay live across the call. `mach-amd64-threads-segs` asks the kernel for both bases after the call;
+  `:arity-cuts-all` (the cut as it was) ends with 7, the parent's FS another.
 - **exit and exit_group do not come back** (undef-any-1223): run.ae's `ends`, beside the arities, by x86-64's numbers (60, 231). Where the number is known in its block,
   nothing follows the call (flat's :noreturn: no successor, nothing wanted after it), and a trap by name stands after it in the lowered code, `a system call that does not
   come back (exit, exit_group) came back`, should the judge's call return: nothing falls into the next function. spin-lock.arm64's __clone child ends so; before, its exit
