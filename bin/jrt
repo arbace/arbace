@@ -190,6 +190,8 @@ overlay_pkgs="runtime reflect"
 overlay_key() {
   local exe
   exe=${REPR_GO_EXE:-$(. "$root/bin/lib/host.bash" && arbace_host_exe)} || return 1
+  local odd; odd=$(find overlay/go arbace/repr/go ! -type f ! -type d -print -quit)
+  [ -z "$odd" ] || { echo "jrt overlay: $odd is neither a file nor a directory: in no key" >&2; return 1; }
   {
     echo "packages $overlay_pkgs layout gofmt goroot $goroot"
     echo "goroot-version $(sha256sum < "$goroot/VERSION" | cut -c1-64)"
@@ -200,14 +202,26 @@ overlay_key() {
   } | sha256sum | cut -c1-64
 }
 
-# make_overlay: the patched runtime and reflect printed from overlay/go (when missing or when overlay.key
-# differs from overlay_key) and the overlay file naming them; prints the overlay file's path
+# overlay_files DIR: sha256sum's lines of every file of the printed overlay DIR but its key, and what is there that is neither a file
+# nor a directory (a print makes none: such an overlay is printed again)
+overlay_files() {
+  (cd "$1" && { find . ! -type f ! -type d -printf 'odd %p %l\n'; find . -type f ! -name 'overlay.key*' | LC_ALL=C sort | xargs -d '\n' sha256sum; })
+}
+
+# make_overlay: the patched runtime and reflect printed from overlay/go (when missing, when overlay.key's first line
+# differs from overlay_key, or when the files are not those its other lines name: until seed-audit-1223 a printed file
+# edited or cut under its key went into every executable) and the overlay file naming them; prints the overlay file's path
 make_overlay() {
   local dir=$work/overlay
   local json=$dir/overlay.json
   local key
   key=$(overlay_key) || return 1
-  if [ ! -f "$json" ] || [ "$(cat "$dir/overlay.key" 2>/dev/null)" != "$key" ]; then
+  local kept=
+  if [ -f "$json" ] && [ -f "$dir/overlay.key" ] && [ "$(head -1 "$dir/overlay.key")" = "$key" ]; then
+    if [ "$(tail -n +2 "$dir/overlay.key")" = "$(overlay_files "$dir")" ]; then kept=1
+    else echo "== the printed overlay $dir is not what was printed there: printed again" >&2; fi
+  fi
+  if [ -z "$kept" ]; then
     echo "== the patched runtime and reflect (overlay/go/runtime.ae, reflect.ae)" >&2
     rm -rf "$dir"; mkdir -p "$dir"
     local pkg
@@ -229,7 +243,7 @@ make_overlay() {
     } > "$json.new"
     mv "$json.new" "$json"
     # the key last, through a temporary name: an interrupted print is redone
-    echo "$key" > "$dir/overlay.key.new" && mv "$dir/overlay.key.new" "$dir/overlay.key"
+    { echo "$key" && overlay_files "$dir"; } > "$dir/overlay.key.new" && mv "$dir/overlay.key.new" "$dir/overlay.key"
   fi
   echo "$json"
 }
@@ -257,7 +271,8 @@ goenv() {
   local arch=$1
   local level
   case $arch in amd64) level=GOAMD64=v1 ;; arm64) level=GOARM64=v8.0 ;; esac
-  echo GOROOT="$goroot" GOENV=off GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off \
+  # (the caller's other GO* variables taken away: bin/lib/seed-go.bash's seed_go_env_clear)
+  echo $(. "$root/bin/lib/seed-go.bash" && seed_go_env_clear) GOROOT="$goroot" GOENV=off GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off \
     CGO_ENABLED=0 GOEXPERIMENT= GOOS=linux GOARCH="$arch" "$level"
 }
 
