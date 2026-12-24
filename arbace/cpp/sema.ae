@@ -229,6 +229,36 @@
   [f]
   (select-keys f [:id :name :kind :cls :ty :cq :op :static :linkage :internal-l :internal :path :tinst :inline]))
 
+;; cpp-closure-names-1224, the code generator: the home of the closures an initializer writes, ctx's :closure-home: {:key :path :ul? :inline?}.
+;; Such an initializer is analyzed at each use -- a default argument at each call, a default member initializer in each constructor -- and
+;; each analysis had made a closure of its own, a static in its body one for each; and it was named $_N, or by the function that used it,
+;; where g++ and clang++ have one entity over files (Itanium §5.1.8). A function body's context has no home: a closure's in a closure is its own.
+(defn- in-class-node? [cid n]
+  (let [e (:done-at (abi/cls-peek cid))] (or (nil? e) (nil? (:_b n)) (<= (long (:_b n)) (long e)))))
+
+(defn- default-arg-home
+  "The home of the default argument `d` of the `i`th parameter of the function `f`: named by the parameter when written in a class."
+  [f i d]
+  (when-not (checking?)
+    (let [k [:darg (:id f) i] cid (or (:cls f) (:friend-cls f)) in? (and cid (:id f) (in-class-node? cid d))]
+      (if in?
+        {:key k :ul? true :inline? (not (:internal f)) :path [[:local (fn-ident f) (- (count (:ps (:ty f))) (long i) 1)]]}
+        {:key k :ul? false :inline? false :path (vec (:path (:scope f)))}))))
+
+(defn- member-init-home
+  "The home of the default member initializer of the field `fl` of the class `cid`."
+  [cid fl]
+  (when-not (checking?)
+    (let [sc (:scope (abi/cls cid))]
+      {:key [:member cid (:i fl)] :ul? true :inline? (not (:internal sc)) :path (conj (vec (:path sc)) [:of {:name (:name fl)}])})))
+
+(defn- variable-home
+  "The home of the initializer of the variable `v`, an inline one or a variable template's specialization, of external linkage; else nil."
+  [v]
+  (when (and (not (checking?)) (or (:cg-inline v) (:tinst v)) (not (:internal v)) (not (:internal-l v)))
+    {:key [:var (:id v)] :ul? true :inline? true
+     :path (conj (vec (:path v)) [:of (if-let [t (:tinst v)] {:name (:name v) :tid (:tid t) :args (:args t)} {:name (:name v)})])}))
+
 (def ^:private ^:dynamic *local-tags* "Function's id and name -> the places of its local classes and enumerations of the name, in order." nil)
 
 (defn- local-tag-disc
@@ -582,7 +612,10 @@
   ([id ^String nm] (class-lookup id nm false))
   ([id ^String nm unqualified?]
    (let [c (abi/cls id)
-         own (seq (.get ^java.util.HashMap (:names (:scope c)) (ucn-name nm)))]
+         own (seq (.get ^java.util.HashMap (:names (:scope c)) (ucn-name nm)))
+         ;; (cpp-closure-names-1224: a static member's initializer in the class sees the members declared before it, [basic.scope.class]:
+         ;; `static int f(long); static inline int b = f(1); static int f(int);` had called f(int))
+         own (if (and own (abi/being-defined? c)) (seq (filter #(< (long (or (:pos %) -1)) (long abi/*point*)) own)) own)]
      (if own
        (mapv (fn [e] [id e]) own)
        ;; (cpp-tzdb: a base whose type is no class, a pattern's dependent base without a class id, holds no member: the
@@ -4996,6 +5029,7 @@
                :internal (boolean (or (:internal home) (and (not= st :member-static) (= "static" (:storageClass n)))
                                       (and (= st :global) cq (not= "extern" (:storageClass n)) (not (:inline n)))))
                :def-scope scope
+               :cg-inline (boolean (or (:inline n) (and (:cls home) (:constexpr n))))
                :ctad-init (:ctad-init cv) :ctad-error (:ctad-error cv)
                :init-priority (let [x (gnu-attr-arg scope n "init_priority")] (when (number? x) x))
                ;; thread_local, _Thread_local, __thread ([basic.stc.thread]; G5c: libsupc++'s eh_globals.cc)
@@ -13242,7 +13276,7 @@
                                            (try (analyze (cond-> (assoc ctx :scope (default-arg-scope f ps i (or (:cx/scope (meta d)) (if (and (:tinst f) (:def-scope f) (not (checking?))) (:def-scope f) (:scope f)))))
                                                                  ;; (cpp-friends-1224, the code generator: a requirement in a default argument is asked
                                                                  ;; for the function it belongs to, [class.access]/8, not for the caller: asker-context)
-                                                                 (and (not (checking?)) (:id f)) (assoc :cx-default-of (:id f)))
+                                                                 (and (not (checking?)) (:id f)) (assoc :cx-default-of (:id f) :closure-home (default-arg-home f i d)))
                                                         d)
                                                 (catch arbace.lang.ExceptionInfo x
                                                   (let [xd (ex-data x)]
@@ -15534,7 +15568,7 @@
                                                                                  (:cx-at src) (assoc :cx/node {:range (:cx-at src)}))))))]
                                                 ;; (its `this` the aggregate being initialized, [class.mem.general]/11; clang's
                                                 ;; CXXDefaultInitExprScope: :agg-this, the code generator binds it to the object)
-                                                (some-> (init-for (:ty s) (binding [*cutoff* Long/MAX_VALUE *cx-no-imm* true] (nsdmi-guard (:id tu) (:field s) #(analyze {:scope (:scope c) :cls (:id tu) :this-type (abi/ptr tu)} d))) ctx :copy)
+                                                (some-> (init-for (:ty s) (binding [*cutoff* Long/MAX_VALUE *cx-no-imm* true] (nsdmi-guard (:id tu) (:field s) #(analyze {:scope (:scope c) :cls (:id tu) :this-type (abi/ptr tu) :closure-home (member-init-home (:id tu) (:field s))} d))) ctx :copy)
                                                         (assoc :agg-this true)
                                                         ;; (cpp-ce3: the initializer's own range, ce-dmi-at)
                                                         (cond-> (and (checking?) (map? d) (:range d)) (assoc :dmi-range (:range d))))
@@ -19506,6 +19540,20 @@
 (declare array-copy-init array-elem-class)
 (def ^:dynamic *lambda-counts* nil) ; atom {[enclosing-fid kind-key] n}
 
+(def ^:private ^:dynamic *home-closures* "cpp-closure-names-1224: an atom, [a closure's home's :key, its place] -> its lambda-expression as analyzed." nil)
+
+(defn- with-home
+  "The lambda-expression `n` as `f` analyzes it, once for its place in the context's home."
+  [ctx n f]
+  (if-let [h (:closure-home ctx)]
+    (let [k [(:key h) (:_b n) (get-in n [:range :begin :offset])]]
+      (or (get @*home-closures* k)
+          (let [counts @*lambda-counts*
+                x (try (f) (catch arbace.lang.ExceptionInfo e (reset! *lambda-counts* counts) (throw e)))]
+            (swap! *home-closures* assoc k x)
+            x)))
+    (f)))
+
 (defn- split-top
   "The comma-separated parts of `s` at bracket depth 0."
   [^String s]
@@ -19832,19 +19880,20 @@
         ret (if (re-find #"^auto\s*\(" qt)
               (if-let [[_ r] (re-find #"->\s*(.+?)\s*$" head)] (resolve-type (:scope ctx) r) {:k :auto})
               (:ret (resolve-type (:scope ctx) qt)))
-        encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
-        inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
+        home (:closure-home ctx)
+        encl-f (when (and (:fn-id ctx) (not home)) (fnd (:fn-id ctx)))
+        inline? (if home (:inline? home) (boolean (and encl-f (:inline encl-f) (not (:internal encl-f)))))
         ;; clang names a closure Ul...E_ in an inline function's body and in a closure's, $_N elsewhere
-        ul? (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f))))))
-        ckey [(:fn-id ctx) (if ul? (abi/mangle-params ps) :dollar)]
+        ul? (if home (:ul? home) (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f)))))))
+        ckey [(if (and home ul?) (:key home) (when-not home (:fn-id ctx))) (if ul? (abi/mangle-params ps) :dollar)]
         k (long (or (get @*lambda-counts* ckey) 0))
         _ (swap! *lambda-counts* assoc ckey (inc k))
         mname (when ul? (str "Ul" (abi/mangle-params ps) "E" (if (zero? k) "" (dec k)) "_"))
-        path (if encl-f [[:local (if (checking?) encl-f (fn-ident encl-f))]] (vec (:path (:scope ctx))))
+        path (cond home (:path home) encl-f [[:local (if (checking?) encl-f (fn-ident encl-f))]] :else (vec (:path (:scope ctx))))
         id (next-id)
         cs (new-scope :class (:scope ctx) :cls id :path (conj path [:cls id]))
         t {:k :class :id id}
-        _ (swap! abi/*classes* assoc id (cond-> {:id id :name nil :mname mname :dollar-key (when-not ul? [:fn (:fn-id ctx)]) :path path :scope cs :fields [] :bases [] :outer (:scope ctx) :lambda true}
+        _ (swap! abi/*classes* assoc id (cond-> {:id id :name nil :mname mname :dollar-key (when-not ul? [:fn (when-not home (:fn-id ctx))]) :path path :scope cs :fields [] :bases [] :outer (:scope ctx) :lambda true}
                                           ;; (cpp-p2564: the lambda-expression's place, cx-main-fn?)
                                           (and (checking?) (:range n)) (assoc :cx-lambda-node {:range (:range n)})
                                           ;; (cpp-last-d, the checker: in a non-member function template's specialization, or in a lambda
@@ -20110,15 +20159,16 @@
                   tr-loc (assoc :_tr-loc tr-loc)
                   ;; (review CT2: the lambda-declarator's noexcept, each specialization's :lambda-nx)
                   (re-find #"\bnoexcept\b" head) (assoc :_lambda-head head))
-        encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
-        inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
-        ul? (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f))))))
-        path (if encl-f [[:local (if (checking?) encl-f (fn-ident encl-f))]] (vec (:path (:scope ctx))))
+        home (:closure-home ctx)
+        encl-f (when (and (:fn-id ctx) (not home)) (fnd (:fn-id ctx)))
+        inline? (if home (:inline? home) (boolean (and encl-f (:inline encl-f) (not (:internal encl-f)))))
+        ul? (if home (:ul? home) (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f)))))))
+        path (cond home (:path home) encl-f [[:local (if (checking?) encl-f (fn-ident encl-f))]] :else (vec (:path (:scope ctx))))
         id (next-id)
         ;; (its specializations of internal linkage outside an inline function, as the non-generic operator is)
         cs (new-scope :class (:scope ctx) :cls id :path (conj path [:cls id]) :internal (not inline?))
         t {:k :class :id id}
-        _ (swap! abi/*classes* assoc id (cond-> {:id id :name nil :mname nil :dollar-key (when-not ul? [:fn (:fn-id ctx)]) :path path :scope cs :fields [] :bases [] :outer (:scope ctx) :lambda true}
+        _ (swap! abi/*classes* assoc id (cond-> {:id id :name nil :mname nil :dollar-key (when-not ul? [:fn (when-not home (:fn-id ctx))]) :path path :scope cs :fields [] :bases [] :outer (:scope ctx) :lambda true}
                                           (and (checking?) (:range n)) (assoc :cx-lambda-node {:range (:range n)})
                                           ;; (cpp-read-tail3: a lambda-capture written, cx-xobj-lambda-check!)
                                           (and (checking?) (not (str/blank? intro))) (assoc :cx-has-capture true)))
@@ -20131,7 +20181,7 @@
         _ (when-not tid (fail :generic-lambda "the call operator template not declared"))
         ;; clang names a closure Ul<the parameters, the template's own>E_ in an inline function's body
         sps (when ul? (:ps ((requiring-resolve 'arbace.cpp.template/sym-sig) ((requiring-resolve 'arbace.cpp.template/tmpl) tid))))
-        ckey [(:fn-id ctx) (if ul? (abi/mangle-params sps) :dollar)]
+        ckey [(if (and home ul?) (:key home) (when-not home (:fn-id ctx))) (if ul? (abi/mangle-params sps) :dollar)]
         k (long (or (get @*lambda-counts* ckey) 0))
         _ (swap! *lambda-counts* assoc ckey (inc k))
         _ (when ul? (abi/update-cls! id assoc :mname (str "Ul" (abi/mangle-params sps) "E" (if (zero? k) "" (dec k)) "_") :ul [sps k]))
@@ -22765,7 +22815,7 @@
                    (fail :lambda-uneval "lambda-expression in unevaluated context only available with '-std=c++20'")
                    ;; (cpp-headers-8-1224, the code generator: a lambda's body is no part of the unevaluated operand it is written in,
                    ;; [expr.context]/1's note, so its closure captures: `sizeof([=] { return x; })` had been 1)
-                   (if (checking?) (lambda-expr ctx n) (binding [*unevaluated* false] (lambda-expr ctx n))))
+                   (if (checking?) (lambda-expr ctx n) (binding [*unevaluated* false] (with-home ctx n #(lambda-expr ctx n)))))
     "CXXTypeidExpr"
     (let [ti (let [es (lookup-qualified *root* ["std" "type_info"] true)] (:ty (type-entity es)))
           _ (when-not ti (fail :rtti "typeid without std::type_info"))
@@ -24829,7 +24879,7 @@
                                           ;; declaration, an implicit one's class), [expr.const]/16-18: prop6's SS::SS(), X() = default)
                                           (init-for (:ty fl) (let [own (and (cx-p2564?) (cx-main-fn? f) (not (header-node? dn)))
                                                                    at (when own (or (some-> (if (and (:defaulted f) (not (:implicit f))) (:node f) (or (when-not (:implicit f) (:node f)) (:cx-node c))) :range)))
-                                                                   d (binding [*cx-no-imm* (not own) *cx-at-override* (if own (or *cx-at-override* at) *cx-at-override*)] (nsdmi-guard cid fl #(analyze ctx dn)))] (if (= :init-list (:op d)) d d)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
+                                                                   d (binding [*cx-no-imm* (not own) *cx-at-override* (if own (or *cx-at-override* at) *cx-at-override*)] (nsdmi-guard cid fl #(analyze (cond-> ctx (not (checking?)) (assoc :closure-home (member-init-home cid fl))) dn)))] (if (= :init-list (:op d)) d d)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
                                         (catch arbace.lang.ExceptionInfo e
                                           (if (and (checking?) *on-refusal* (map? dn) (:range dn)
                                                    (or (:cx/conv-explicit (ex-data e)) (re-find #"from initializer list would use explicit constructor" (str (.getMessage e)))
@@ -26413,7 +26463,7 @@
         ;; (CX12, the checker: a namespace-scope variable's own initializer, a context no friend declaration names --
         ;; friendship is granted to functions and classes, [class.friend]/1-2 -- nor a derived class's member)
         ;; (queue 463: a static data member's definition, `int A::x = ...;`, its initializer in A's context, [class.static.data]/3)
-        ctx (cond-> {:scope sc :statics (atom [])}
+        ctx (cond-> {:scope sc :statics (atom []) :closure-home (variable-home v)}
               (and (checking?) (:cx-cls v)) (assoc :cx-member-of (:cx-cls v))
               (and (checking?) (= :ns (:kind sc)) (not (:cx-cls v))) (assoc :cx-global true))
         init (:init v)]
@@ -26787,7 +26837,7 @@ protected:
   variables and classes are the generator's own copies (gen-module)."
   []
   (merge {#'*src* *src* #'*ids* *ids* #'*order* *order* #'*proot* *proot* #'*root* *root* #'*header-cache* *header-cache*
-          #'*last-anon* *last-anon* #'*lambda-counts* *lambda-counts* #'*local-tags* *local-tags* #'*conv-tmpl-cache* *conv-tmpl-cache*}
+          #'*last-anon* *last-anon* #'*lambda-counts* *lambda-counts* #'*local-tags* *local-tags* #'*home-closures* *home-closures* #'*conv-tmpl-cache* *conv-tmpl-cache*}
          (when-let [h (:state @hooks)] (h))))
 
 (defn analyze-program
@@ -26802,7 +26852,7 @@ protected:
   (binding [*cx-dropped* dropped
             *on-refusal* (if dropped (fn [e n] (when-not (cx-poisoned? e n) (h0 e n))) h0)
             *src* src *fns* (atom {}) *vars* (atom {}) *ids* (atom 0) *order* (atom [])
-            abi/*classes* (atom {}) abi/*enums* (atom {}) abi/*ns-tags* (atom {}) *proot* proot *root* root *header-cache* (atom {}) *last-anon* (atom nil) *local-tags* (when-not (checking?) (atom {})) *lambda-counts* (atom {})
+            abi/*classes* (atom {}) abi/*enums* (atom {}) abi/*ns-tags* (atom {}) *proot* proot *root* root *header-cache* (atom {}) *last-anon* (atom nil) *home-closures* (atom {}) *local-tags* (when-not (checking?) (atom {})) *lambda-counts* (atom {})
             *conv-tmpl-cache* (memo-table) *cx-udir-pos* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-ns* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-names* (when (checking?) (cx-hdr-names nodes))

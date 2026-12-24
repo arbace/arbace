@@ -36691,6 +36691,12 @@ template of an `auto` parameter) is written by its name alone; clang 23 adds the
 second of a name in one function has Itanium's discriminator, `_ZZ1fvEN1Q1gE_0v`. Without them `struct Q` of two closures or two blocks was one name,
 and the linker kept one's functions. An unnamed one that a typedef names is numbered by that name, as g++ does; clang 23 numbers it among the unnamed.
 
+**A closure in an initializer** (cpp-closure-names-1224; `closure-homes.cpp`, `closure-names.cpp`): a default argument is analyzed at each call and a default
+member initializer in each constructor, and each analysis had made a closure of its own, so that a static in its body began again. Such an initializer has a home,
+the context's `:closure-home`, and a lambda-expression in it is analyzed once for its place there. A default argument written in a class is named by its parameter,
+`_ZZN1S1mEiEd_NKUlvE_clEv`, a default member initializer by its member and an inline variable by itself, `_ZNK2v5MUlvE_clEv`: one entity over files. Elsewhere a
+closure stays the file's own, `$_N`. A variable template's keeps the ABI's M after the arguments, as clang writes it.
+
 **The point of evaluation** (cpp-late-init-1224; `point-of-evaluation.cpp`). Bodies and initializers are analyzed after the file's declarations, so
 they had seen every class of the file as complete: `struct B; int k = a((B *)0); struct B { int i; };` with an `a` that asks `sizeof(T)` in a
 default template argument gave 1 for 2. The order stays; the analysis carries the position it is at, abi's `*point*`, and a class whose definition
@@ -36699,7 +36705,7 @@ complete-class context's (a member's body, a friend's, a default member initiali
 through functions and closures; a class local to a function or a closure has the point its declaration is analyzed at, for its members' bodies, default member
 initializers and default arguments alike (`point-of-evaluation-5.cpp`); a template's instance has none, but a constexpr or `auto` function's, which is instantiated where it is asked and
 keeps that position. A class only declared at the place has no layout there, refused as incomplete; one whose definition is under way there, at a
-static member's initializer in it, is incomplete too, but has its bases and members (`point-of-evaluation-6.cpp`). **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
+static member's initializer in it, is incomplete too, but has its bases and the members declared before it (`point-of-evaluation-6.cpp`, `members-before.cpp`). **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
 instantiation, not at the definition: `template <class T> int g() { return a((B *)0); }` before B's definition gives 1 for 2.
 
 **A header's declaration that is lost** (cpp-headers-8-1224; `header-shapes.cpp`, `hdr-unordered.cpp`, silent/dropped-overload). A header's
