@@ -103,8 +103,13 @@
         (return (conv int64 a1) nil)))
     (case [9] ; mmap(addr, len, prot, flags, fd, off)
       (let [size (pageUp a2)]
-        (when (or (== size 0) (!= (bit-and a1 pageMask) 0))
-          (return (- eINVAL) nil))
+        ;; its length and a fixed place, crt's MapRoom over the machine's own end (emu-top-1224: one past it was mapped, and
+        ;; MAP_FIXED_NOREPLACE over a mapping put it elsewhere); a hint inside a page is the page's
+        (when (== (bit-and a4 0x100010) 0)
+          (set! a1 bit-and-not pageMask))
+        (when (!= (bit-and a4 0x20) 0)
+          (when [e (.MapRoom (.-Sys k) a1 a2 a4)] (!= e 0)
+            (return e nil)))
 
         (when (== (bit-and a4 0x20) 0) ; not MAP_ANONYMOUS: a file's mapping (AR22)
           (let [(values r ex) (.fileMap k a1 size a3 a4 a5 a6)]
@@ -120,7 +125,7 @@
           (.markAnon k r size (== (bit-and a4 3) 1))
           (return (conv int64 r) nil))))
     (case [11] ; munmap: a shared file mapping's pages written back first (AR23)
-      (when (or (!= (bit-and a1 pageMask) 0) (== a2 0))
+      (when (or (!= (bit-and a1 pageMask) 0) (== a2 0) (> a1 (.TaskSize (.-M (.-AS k)))) (> a2 (- (.TaskSize (.-M (.-AS k))) a1)))
         (return (- eINVAL) nil))
 
       (.markAnon k a1 (pageUp a2) false)
@@ -167,7 +172,7 @@
 
 
 
-^{:go/end 178} (go/method MapAnon "MapAnon maps size bytes (page-aligned) of zeros with prot (mmap's) as mmap does under flags: at addr with MAP_FIXED, else\nat addr when it is free and below the stack's area (StackLow), else where Linux's top-down search puts it (topDown; a private\nmapping of a multiple of 2 MiB with no hint 2 MiB-aligned, thpTopDown); the address.\n" ^uint64 [^{:tag (* Kernel)} k ^uint64 addr ^uint64 size ^uint64 prot ^uint64 flags] (cond (!= (bit-and flags 0x10) 0) (do ; MAP_FIXED: what it replaces unmapped as munmap does (AR23)
+^{:go/end 178} (go/method MapAnon "MapAnon maps size bytes (page-aligned) of zeros with prot (mmap's) as mmap does under flags: at addr with MAP_FIXED, else\nat addr when it is free and below the stack's area (StackLow), else where Linux's top-down search puts it (topDown; a private\nmapping of a multiple of 2 MiB with no hint 2 MiB-aligned, thpTopDown); the address.\n" ^uint64 [^{:tag (* Kernel)} k ^uint64 addr ^uint64 size ^uint64 prot ^uint64 flags] (cond (!= (bit-and flags 0x100010) 0) (do ; MAP_FIXED (NOREPLACE: nothing there, MapRoom): what it replaces unmapped as munmap does (AR23)
       (.release k addr size)
       (.Unmap (.-AS k) addr size))
     (and (== addr 0) (== (bit-and flags 3) 2) (== (bit-and size (- pmdSize 1)) 0)) ; queue 302: private, no hint, PMD-sized
@@ -244,6 +249,9 @@
 
           (when (< r 0)
             (return (- eNODEV) nil))))
+
+      (when [e (.MapRoom (.-Sys k) addr size flags)] (!= e 0)
+        (return e nil))
 
       ;; the pages mapped writable while the file's bytes are read in (the kernel's own fill), then given prot (crt's Protect)
       (let [a (.MapAnon k addr size 3 flags)]
@@ -551,7 +559,11 @@
 
 
 
-^{:go/end 552} (go/method spanned "spanned is a call whose buffer (args[bi], args[ci] bytes) adjacent mappings may hold (AR21, queue 292: Go's heap grows by\nadjacent mmaps, and crt's call sees one slab): read, write, pread64, pwrite64 and getrandom made a mapping's part at a time, the\noffset (args[oi], when oi >= 0) moved on, until a part is short, an error (the bytes done so far, else the error) or the end.\n" [^{:tag (* Kernel)} k ^uint64 n ^{:tag (array 6 uint64)} args ^int bi ^int ci ^int oi] :results [^int64 ret ^{:tag (* Exited)} exit] (let [^int64 total 0
+^{:go/end 552} (go/method spanned "spanned is a call whose buffer (args[bi], args[ci] bytes) adjacent mappings may hold (AR21, queue 292: Go's heap grows by\nadjacent mmaps, and crt's call sees one slab): read, write, pread64, pwrite64 and getrandom made a mapping's part at a time, the\noffset (args[oi], when oi >= 0) moved on, until a part is short, an error (the bytes done so far, else the error) or the end.\n" [^{:tag (* Kernel)} k ^uint64 n ^{:tag (array 6 uint64)} args ^int bi ^int ci ^int oi] :results [^int64 ret ^{:tag (* Exited)} exit] 
+  ;; a buffer that is none of the program's is refused whole, no part of it moved (emu-top-1224: a write past the address space's end was short)
+  (when (not (.UserRange (.-M (.-AS k)) (aget args bi) (aget args ci)))
+    (return (.passthru k n (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4) (aget args 5))))
+  (let [^int64 total 0
       ^{:line 530} rem (aget args ci)] (while true
 
       (let [part (.within k (aget args bi) rem)

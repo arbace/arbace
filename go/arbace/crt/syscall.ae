@@ -361,12 +361,13 @@ its host descriptor's number to another file.
   (return 0 syscall/EBADF))
 
 
-;; no user address space is larger than 2^48 bytes (arm64's and riscv64's sv48's), and crt places nothing above x86-64's 2^47
-(go/func userRange "userRange is whether a count n of bytes at a can be the program's: not one that wraps, nor larger than any address space
+(go/method UserRange "UserRange is whether a count n of bytes at a can be the program's: not one that wraps, nor larger than any address space
 (access_ok, looked at before the count is cut to MAX_RW_COUNT: crt-silent-1224: write(fd, b, -1) wrote all that was mapped after b), nor one
-that ends past the program's address space, 0 bytes too (crt-diff-1224: write(fd, (void *)-4096, 0) was 0).
-" ^bool [^uint64 a ^uint64 n]
-  (and (<= n userTop) (>= (+ a n) a) (<= (+ a n) userTop)))
+that ends past the program's address space, 0 bytes too (crt-diff-1224: write(fd, (void *)-4096, 0) was 0). The end is the
+machine's own (TaskSize): held to x86-64's, an arm64 program's stack was no buffer of its own (emu-top-1224).
+" ^bool [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (let [top (.TaskSize m)]
+    (and (<= n top) (<= a (- top n)))))
 
 (go/method unplaced "unplaced is whether the description has no places to read or write at (a pipe, a terminal, a stream in memory; /dev/zero has).\n" ^bool [^{:tag (* sysFile)} of]
   (when (== (.-f of) nil)
@@ -491,7 +492,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (or (== of nil) (not (.opened of true)))
             (return (- eBADF)))
 
-          (when (not (userRange a2 a3))
+          (when (not (.UserRange m a2 a3))
             (return (- eFAULT)))
 
           (return (.readInto s of a2 (clampCount a3)))))
@@ -500,7 +501,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (or (== of nil) (not (.opened of false)))
             (return (- eBADF)))
 
-          (when (not (userRange a2 a3))
+          (when (not (.UserRange m a2 a3))
             (return (- eFAULT)))
 
           (let [n (clampCount a3)
@@ -608,7 +609,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
         (return 0))
       (case [11] ; munmap
-        (when (or (!= (% a1 PageSize) 0) (== a2 0) (> a1 (- userTop PageSize)) (> a2 (- userTop PageSize a1))) ; past the address space nothing is unmapped
+        (when (or (!= (% a1 PageSize) 0) (== a2 0) (> a1 (.TaskSize m)) (> a2 (- (.TaskSize m) a1))) ; past the address space nothing is unmapped
           (return (- eINVAL)))
 
         (.Unmap m a1 (pageUp a2))
@@ -667,7 +668,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (not (.opened of true))
             (return (- eBADF)))
 
-          (when (not (userRange a2 a3))
+          (when (not (.UserRange m a2 a3))
             (return (- eFAULT)))
 
           (when (.-dir of)
@@ -695,7 +696,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (not (.opened of false))
             (return (- eBADF)))
 
-          (when (not (userRange a2 a3))
+          (when (not (.UserRange m a2 a3))
             (return (- eFAULT)))
 
           (let [(values b ok) (.outOf s a2 (clampCount a3))]
@@ -1229,7 +1230,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [318] ; getrandom: GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE, the last two not together
         (when (or (!= (bit-and-not (conv uint32 a3) 7) 0) (== (bit-and a3 6) 6))
           (return (- eINVAL)))
-        (when (not (userRange a1 a2)) ; (0 bytes too)
+        (when (not (.UserRange m a1 a2)) ; (0 bytes too)
           (return (- eFAULT)))
 
         (return (.fillTo s a1 (clampCount a2)
@@ -1897,7 +1898,7 @@ EINVAL, a range no program has EFAULT (one iovec's length cut to MAX_RW_COUNT fi
         (when (== cnt 1)
           (set! n (clampCount n)))
         (set! all bit-or n)
-        (when (not (userRange (.Load64 (.-M s) (+ iov (* 16 i))) n))
+        (when (not (.UserRange (.-M s) (.Load64 (.-M s) (+ iov (* 16 i))) n))
           (return false (- eFAULT)))))
     (return (!= all 0) 0)))
 
@@ -2756,7 +2757,7 @@ not). n past RLIMIT_NOFILE is EINVAL.
   (when (== (bit-and flags 0x20) 0) ; not MAP_ANONYMOUS: a file's mapping (queue 550)
     (return (.mmapFile s addr length prot flags fd off)))
 
-  (when [e (.mapRoom s addr length flags)] (!= e 0)
+  (when [e (.MapRoom s addr length flags)] (!= e 0)
     (return e))
 
   (when (and (!= (bit-and flags 0xf) 1) (!= (bit-and flags 0xf) 2)) ; MAP_SHARED or MAP_PRIVATE (MAP_DROPPABLE is not built)
@@ -2798,15 +2799,15 @@ not). n past RLIMIT_NOFILE is EINVAL.
     (.Protect (.-M s) a size prot)))
 
 
-(go/method mapRoom "mapRoom is do_mmap's answer to a length and a fixed place before the kind is looked at: EINVAL for 0, ENOMEM past the address space,
+(go/method MapRoom "MapRoom is do_mmap's answer to a length and a fixed place before the kind is looked at: EINVAL for 0, ENOMEM past the address space,
 EINVAL inside a page, EEXIST for MAP_FIXED_NOREPLACE where something is mapped; 0 else.
 " ^int64 [^{:tag (* Sys)} s ^uint64 addr ^uint64 length ^uint64 flags]
   (when (== length 0)
     (return (- eINVAL)))
-  (when (> length (- userTop PageSize)) ; TASK_SIZE
+  (when (> length (.TaskSize (.-M s)))
     (return (- eNOMEM)))
   (when (!= (bit-and flags 0x100010) 0)
-    (when (> addr (- userTop PageSize (pageUp length)))
+    (when (> addr (- (.TaskSize (.-M s)) (pageUp length)))
       (return (- eNOMEM)))
     (when (!= (% addr PageSize) 0)
       (return (- eINVAL)))
@@ -2832,7 +2833,7 @@ shared mapping of a descriptor open for reading and writing.
           write (!= (bit-and prot 2) 0)
           fixed (!= (bit-and flags 0x100010) 0)
           size (pageUp length)]
-      (when [e (.mapRoom s addr length flags)] (!= e 0)
+      (when [e (.MapRoom s addr length flags)] (!= e 0)
         (return e))
 
       (when (or (== (bit-and flags 0xf) 0) (> (bit-and flags 0xf) 3))
@@ -2912,7 +2913,6 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
     (.advise (.-M s) a (+ a (pageUp length)) drop)))
 
 
-(go/const ^{:tag uint64 :val 140737488355328 :doc "userTop is the end of x86-64's user address space (47 bits, Linux's TASK_SIZE rounded up).\n"} userTop 0x800000000000)
 
 
 ^{:go/end 897} (go/method mremap ^int64 [^{:tag (* Sys)} s ^uint64 old ^uint64 oldsz ^uint64 newsz ^int flags]
@@ -2921,10 +2921,11 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
 
   (set! (values oldsz newsz) (values (pageUp oldsz) (pageUp newsz)))
   ;; the lengths' edges, as Linux's raw mremap answers them (main's mremap-raw.c, Linux 7.3.9): a length that rounds to 0 (an old
-  ;; one of 0: only a shared mapping's, which crt has not) or past the user address space (x86-64's 47 bits), EINVAL, nothing
+  ;; one of 0: only a shared mapping's, which crt has not) or past the user address space, EINVAL, nothing
   ;; unmapped (the review of 2dc6514e3e: old + oldsz wrapped)
-  (when (or (== newsz 0) (== oldsz 0) (> newsz (- userTop PageSize)) (> oldsz (- userTop PageSize)) (> (+ old oldsz) (- userTop PageSize)))
-    (return (- eINVAL)))
+  (let [top (.TaskSize (.-M s))]
+    (when (or (== newsz 0) (== oldsz 0) (> newsz top) (> oldsz top) (> (+ old oldsz) top))
+      (return (- eINVAL))))
 
   (when (<= newsz oldsz)
     (when (< newsz oldsz)
