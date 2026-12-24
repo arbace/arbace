@@ -35120,8 +35120,9 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   the objects, or refused the whole program ("a class extending Lsi is not in the Go build"). Rows finalSuper, finalOverride,
   ifaceSuper, classIface; control `jvm-load-link` (the program's refusal: the control masks the other three rows). finalOverride's
   row calls `Lob.m`, not HotSpot's run's `Loa.m` on an Lob, whose verification loaded Lob and failed the runner (the JVMS lets a
-  verifier load early; the lowering loads at the instruction): its line by reading until asked again. Not checked: a superclass
-  or interface the class may not access, a circularity.
+  verifier load early; the lowering loads at the instruction): its line, asked again, java 26's (queue 442f8ef0b6:
+  every line of silent-defaults the expected one). Not checked: a superclass or interface the class may
+  not access, a circularity.
 - **the judges' own two** (program `silent-runner`, sil-runner.ae: silent-defaults' rows cvBool to objectMethodsNames alone, on
   classes Rn and Ro). The JVM crop's runner read a boolean's ConstantValue 2 as true (arbace/lang/Bytecode.ae's `constantAs`)
   and indexed toString's names by its getters (arbace/lang/BytecodeCode.ae's `resolveIndy`, an ArrayIndexOutOfBoundsException);
@@ -35147,9 +35148,11 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   `[LNope;` (`constant-name`; `rt-class` names an array descriptor's whole, its cause the element's ClassNotFoundException).
   Rows multiNope, anewArrNope, arrCastNope, arrLdcNope (program `silent-review`, HotSpot's lines, queue fefe28a5d7); control
   `jvm-array-name`.
-  The judges' own lines of `silent-review`, not cured: b2j names the four arrays by their element alone (`Nope`); the JVM
-  crop's runner links Wc when it defines the program's classes, so the program fails whole ("error: NoClassDefFoundError:
-  Nope"), where HotSpot fails at each call.
+  b2j named the four arrays by their element alone (arbace/jvm/b2j/code.ae's `ncdfe-name`); it now names an array whose
+  element is the missing class whole, the loader's other class kept where the element's supertype is the one missing.
+  `silent-review` is judged on b2j's route (`:b2j`); control `b2j-array-name`. The JVM crop's runner's line, not cured: it
+  links Wc when it defines the program's classes, so the program fails whole ("error: NoClassDefFoundError: Nope"), where
+  HotSpot fails at each call.
 - **the format checks at the load** (program `silent-formats`, sil-formats.ae): `load-classes!` ran no format check, so a class
   file a loader refuses was lowered as it came: flags 0x411 gave InstantiationError, a String ConstantValue on an int field
   failed the whole program (javaklass's ClassCastException), a method declared twice ran its last. Each class file now passes
