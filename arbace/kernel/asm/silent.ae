@@ -77,7 +77,13 @@
    ["arm64-tprel-nc" "an _nc one takes its 12 bits" :asm-arm64 (str tls "\t.globl\t_start\n_start:\tldr\tx0, [x1, #:tprel_lo12_nc:tv]\n") [0xf9400820]]
    ["arm64-weak" "a weak symbol nobody defines, relative to the place: bl and b to the next instruction, adr and adrp the place, as ld.lld links them; prel32 and prel64 0" :asm-arm64
     "\t.weak\twk\n\t.globl\t_start\n_start:\tbl\twk\n\tb\twk\n\tcbz\tx0, wk\n\ttbz\tx0, #1, wk\n\tadr\tx1, wk\n\tadrp\tx1, wk\n\t.word\twk-.\n\t.xword\twk-.\n"
-    [0x94000001 0x14000001 0xb4000020 0x36080020 0x10000001 0x90000001 0 0 0]]])
+    [0x94000001 0x14000001 0xb4000020 0x36080020 0x10000001 0x90000001 0 0 0]]
+   ["arm64-weak-addend" "with addends: bl wk+4, adrp of wk + 0x5010 the place's page and 5, adr wk+3; as ld.lld" :asm-arm64
+    "\t.weak\twk\n\t.globl\t_start\n_start:\tbl\twk+4\n\tadrp\tx1, wk+0x5010\n\tadr\tx1, wk+3\n" [0x94000002 0xb0000021 0x70000001]]
+   ["arm64-weak-prel-g" "movz #:prel_g0: and its fellows count from the next instruction, as ld.lld; g0 was out of range, the others' value wrong" :asm-arm64
+    "\t.weak\twk\n\t.globl\t_start\n_start:\tmovz\tx0, #:prel_g0:wk\n\tmovk\tx0, #:prel_g0_nc:wk+4\n\tmovk\tx0, #:prel_g1:wk\n" [0xd2800080 0xf2800100 0xf2a00000]]
+   ["arm64-weak-hidden" "a hidden one's adrp is address 0's page (then :lo12: makes it null), its adr the place; the first adrp back from the place's page" :asm-arm64
+    "\t.weak\twk\n\t.hidden\twk\n\t.globl\t_start\n_start:\tadr\tx1, wk\n\tadrp\tx1, wk\n" (fn [[a b :as ws]] (and (= 0x10000001 a) (not= 0x90000001 b)))]])
 
 (defn- assembled ^bytes [isa src]
   (let [f (java.io.File/createTempFile "silent" ".s")]
@@ -86,11 +92,18 @@
            (or (:bytes r) (throw (ex-info (str "assemble: " (or (:error r) (:what r))) {}))))
          (finally (.delete f)))))
 
-(defn- edited "The bytes B with EDITS, [[PLACE BYTE] ...], or :rel, the object's first SHT_RELA section said to be SHT_REL." ^bytes [^bytes b edits]
-  (let [b (aclone b) w (.order (java.nio.ByteBuffer/wrap b) java.nio.ByteOrder/LITTLE_ENDIAN)]
-    (if (= edits :rel)
-      (let [at (first (for [i (range (.getShort w 60)) :let [h (int (+ (.getLong w 40) (* 64 (long i))))] :when (= elf/SHT_RELA (.getInt w (+ h 4)))] h))]
-        (.putInt w (int (+ (long at) 4)) elf/SHT_REL))
+(defn- edited
+  "The bytes B with EDITS, [[PLACE BYTE] ...]; or :rel, the object's first SHT_RELA section said to be SHT_REL; or :profile, that, its section said
+  to be SHT_LLVM_CALL_GRAPH_PROFILE and its one relocation R_*_NONE."
+  ^bytes [^bytes b edits]
+  (let [b (aclone b) w (.order (java.nio.ByteBuffer/wrap b) java.nio.ByteOrder/LITTLE_ENDIAN) head (fn [i] (int (+ (.getLong w 40) (* 64 (long i)))))]
+    (if (keyword? edits)
+      (let [at (long (first (for [i (range (.getShort w 60)) :let [h (long (head i))] :when (= elf/SHT_RELA (.getInt w (int (+ h 4))))] h)))]
+        (.putInt w (int (+ at 4)) elf/SHT_REL)
+        (when (= edits :profile)
+          (.putInt w (int (+ (long (head (.getInt w (int (+ at 44))))) 4)) (unchecked-int elf/SHT_LLVM_CALL_GRAPH_PROFILE))
+          (.putLong w (int (+ at 32)) 16) (.putLong w (int (+ at 56)) 16)
+          (.putInt w (int (+ (.getLong w (int (+ at 24))) 8)) 0)))
       (doseq [[at x] edits] (aset-byte b at (byte x))))
     b))
 
@@ -108,7 +121,11 @@
    ["riscv64-rv32" "with RISC-V's (rv32's c.jal is rv64's c.addiw)" :asm-riscv64 "\t.globl\t_start\n_start:\tret\n" nil "ELF32"]
    ["amd64-rel" "SHT_REL, the addend in the bytes: it was 0" :asm-amd64 "\t.globl\t_start\n_start:\t.quad\t_start+16\n" :rel "SHT_REL"]
    ["arm64-rel" "AArch64's" :asm-arm64 "\t.globl\t_start\n_start:\t.xword\t_start+16\n" :rel "SHT_REL"]
-   ["riscv64-rel" "RISC-V's" :asm-riscv64 "\t.globl\t_start\n_start:\t.dword\t_start+16\n" :rel "SHT_REL"]])
+   ["riscv64-rel" "RISC-V's" :asm-riscv64 "\t.globl\t_start\n_start:\t.dword\t_start+16\n" :rel "SHT_REL"]
+   ["amd64-profile" "but LLVM's .llvm.call-graph-profile, whose SHT_REL has no addend: clang's object with a profile is taken" :asm-amd64
+    "\t.globl\t_start\n_start:\tretq\n\t.section\t.llvm.call-graph-profile,\"e\",@progbits\n\t.quad\t_start\n" :profile nil]
+   ["arm64-profile" "and arm64's" :asm-arm64
+    "\t.globl\t_start\n_start:\tret\n\t.section\t.llvm.call-graph-profile,\"e\",@progbits\n\t.xword\t_start\n" :profile nil]])
 
 (defn- elf32 "An ELF32 object of the machine of B with no section but the null one." ^bytes [^bytes b]
   (let [o (byte-array 96) w (.order (java.nio.ByteBuffer/wrap o) java.nio.ByteOrder/LITTLE_ENDIAN)]
@@ -138,10 +155,10 @@
            (for [[n what crop h want] bytes-rows] [n (str what ", " h) (same want (named crop h))])
            (for [[n what crop h state want] value-rows] [n (str what ", " h) (same want (ran tables crop h state want))])
            (for [[n what crop src want] link-rows :let [isa (asm/isa-of crop) r (linked isa (assembled isa src) (assembled isa defs))]]
-             [n what (if (string? want) (part want (said r)) (if (:bytes r) (same want (vec (take (count want) (words (:bytes r))))) (str (said r))))])
+             [n what (if (string? want) (part want (said r)) (cond (nil? (:bytes r)) (str (said r)) (fn? want) (let [ws (words (:bytes r))] (when-not (want ws) (pr-str ws))) :else (same want (vec (take (count want) (words (:bytes r)))))))])
            (for [[n what crop src edits want] object-rows
                  :let [isa (asm/isa-of crop) b (assembled isa src) b (if edits (edited b edits) (elf32 b)) r (linked isa b)]
                  [road got] [["linked" (said r)] ["lifted" (refusal #(do (asm/sections (elf/read-object b)) nil))]]]
-             [(str n "-" road) what (part want got)])
+             [(str n "-" road) what (if want (part want got) got)])
            (for [[n what edits want] exe-rows :let [got (refusal #(run/commands :asm-amd64 (edited @exe edits) @table))]]
              [n what (if want (part want got) (when-not (map? got) (str got)))])))))

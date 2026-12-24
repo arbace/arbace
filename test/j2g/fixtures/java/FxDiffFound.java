@@ -25,6 +25,25 @@ public class FxDiffFound {
     return "" + (true ? 65 : vc) + (false ? vc : 66) + (true ? b : 'a') + (true ? 65 : 100000) + o.getClass().getSimpleName();
   }
 
+  static String over(Object o) { return "O"; }
+  static String over(Integer o) { return "I"; }
+  static String over(String o) { return "S"; }
+  static final boolean YES = true;
+  /** true ? 1 : "s" is no Integer: its type is both branches' (JLS 15.25.3), which chooses the overload. */
+  public static String tConstantConditionReference() {
+    final boolean no = false; var v = true ? "a" : new StringBuilder("b");
+    return over(true ? 1 : "s") + over(YES ? "a" : new Object()) + over(no ? 1 : (Object) "x") + over(true ? "a" : null) + over(!YES ? 2 : Integer.valueOf(3)) + v.length();
+  }
+
+  /** A branch not taken that breaks out: the statement's label has no break of its. */
+  public static String tDeadBreak() {
+    StringBuilder b = new StringBuilder(); char c = 'x';
+    out: { b.append("in "); if (YES) b.append("on "); else break out; }
+    while (b.length() < 9) if (YES) b.append(c); else break;
+    top: while (b.length() < 14) { b.append('.'); while (b.length() % 3 > 0) if (YES) b.append(c); else break top; }
+    return b.toString();
+  }
+
   /** A floating constant narrows by int, which saturates. */
   public static String tNarrowedConstants() {
     return (int) 1e10 + " " + (byte) 1e10 + " " + (short) -1e10f + " " + (int) (char) 1e10 + " " + (int) Double.NaN + " " + (long) (1.0 / 0) + " " + (long) (-1f / 0);
@@ -89,6 +108,23 @@ public class FxDiffFound {
   }
 
   enum Never { A, B }
+  static String of(int i) { return "i" + i; }
+  static String of(long i) { return "l" + i; }
+  static long g = 7;
+  /** A switch expression is a long when one of its values is, a literal, one in a branch not taken or one that leaves by a break too. */
+  public static String tLongSwitch() {
+    String s = "";
+    for (int k = 1; k < 3; k++) {
+      s += of(switch (k) { case 1 -> 1; default -> 2L; }) + of(switch (k) { case 1 -> 1; default -> 2; });
+      s += of(switch (k) { case 1 -> { if (YES) yield 1; else yield g; } default -> 3; });
+      s += of(switch (k) { case 1 -> { if (s.length() > 90) { s += "!"; yield g; } yield 1; } default -> -3; });
+      var v = switch (k) { case 1 -> 2147483647; default -> 2L; };
+      s += of(switch (k) { case 1 -> 1; default -> +2L; });
+      s += v + 1;
+    }
+    return s;
+  }
+
   /** A switch of null over an enum no constant of which is ever made: a NullPointerException, as over any other. */
   public static String tNeverMade() {
     Never e = null; int j = 0;
