@@ -2219,7 +2219,10 @@ extendable classes and their superclasses, which jrt's member tables, public mem
 list): the analysis enters them into the classes' infos (`arbace.classes.go/protected-members`), the
 interpreter calls such a method through `Host.superCall` on the object's nearest superclass of the
 world (`CF$CallV`'s fallback) and reads and writes such a field through `Host.superField`
-(`CF$SuperField`).
+(`CF$SuperField`). Whether that superclass has the method is asked before the call, by the native
+`superHas` (`dynCfSupers_C`'s entry; jvm-super-unsupported-1224): `superCall`'s own
+UnsupportedOperationException for a key it lacks cannot be told from the method's
+(`AbstractList.removeRange` of a list without `remove`), so no caller may take it for an absence.
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
 
