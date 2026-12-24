@@ -2621,6 +2621,8 @@
                    (when-not (:g p) (machine! "an aggregate stored whole"))
                    (let [;; a bit-field assigned as a value: the field read back, as it holds it. Fault bit-value: the value assigned
                          bit? (and (:bits p) *used* (not (:c.hold a)))
+                         ;; a volatile structure assigned as a value is not read again: what was assigned. Fault volatile-again
+                         vol? (and *used* (agg-named (:g p)) (contains? (chk/quals (or (:ct p) {})) :volatile) (not (fault? "volatile-again")))
                          v (rounded (conv v (:g p)))
                          ;; gcc 15.2 and ci: the place, then the value (`arr[ix] = fi ()`, `*p = fp ()`, `q->a[1] = fq ()`
                          ;; take ix, p and q before the call; c-order-core-1222's review, gcc's answers in its for-main):
@@ -2650,15 +2652,15 @@
                          pl (place-with p (rest es))
                          go-var (= :local (:place p))
                          s (into v0 s)
-                         out (if (and *used* (not go-var) (not hold?) (not bit?)) (bind {:e (first es) :g (:g p) :s []}) nil)
+                         out (if (and *used* (not go-var) (not hold?) (not bit?)) (bind {:e (first es) :g (:g p) :s []}) (when vol? (bind {:e (first es) :g (:g p) :s []})))
                          s (into (vec s) (:s out))
                          s (conj s (place-write pl (if out (:e out) (first es))))
                          out (if bit? (bind (if (fault? "bit-value") {:e (first es) :g (:g p) :s []} (assoc (place-read pl) :s []))) out)
                          s (if bit? (into s (:s out)) s)]
                      ;; an assignment assigned: its object read again, after the place it is assigned to
-                     (if (and hold? *used*) (assoc (place-read pl) :s s :memw? true :writes (into (set (:writes v)) (keep identity [(place-name p)])))
+                     (if (and hold? *used* (not vol?)) (assoc (place-read pl) :s s :memw? true :writes (into (set (:writes v)) (keep identity [(place-name p)])))
                      (merge (merge-flags (cons v pvs))
-                            {:s s :e (if (and go-var (not bit?)) (:name p) (:e out)) ::again (when (and *used* (agg-named (:g p))) pl) :call? false :g (:g p) :mem? (= :mem (:place p))
+                            {:s s :e (if (and go-var (not bit?) (not vol?)) (:name p) (:e out)) ::again (when (and *used* (not vol?) (agg-named (:g p))) pl) :call? false :g (:g p) :mem? (= :mem (:place p))
                              :writes (into (set (:writes v)) (keep identity [(place-name p)]))
                              :memw? (or (:memw? v) (= :mem (:place p))) :gread? (rereads? p)
                              :reads (into (set (:reads v)) (keep identity [(place-name p)]))}))))))))

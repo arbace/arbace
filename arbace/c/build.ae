@@ -1084,10 +1084,11 @@
   (and (seq *outer*) (or (symbol? e) (and (seq? e) (= 'c/id (first e))))
        (let [t (:t (ex-res e))] (and t (not-any? #{:volatile :atomic} (chk/quals t))))))
 
+(declare volatile-stored)
 (defn- effect
   "A node as an effect."
   [{:keys [k n]}]
-  (case k :i (list 'ei n) :f (list 'ef n) :w (list 'ew n) :m (list 'ei n) :v n))
+  (case k :i (list 'ei n) :f (list 'ef n) :w (list 'ew n) :m (list 'ei (or (volatile-stored n) n)) :v n))
 
 (declare ex place frame-temp names-volatile? volatile-copy)
 
@@ -1470,6 +1471,9 @@
   [e]
   (let [r (ex-res e)] (boolean (and r (:lv r) (:t r) (not (:bits r)) (whole-volatile? (:t r))))))
 
+(defn- volatile-left? "Whether what the commas of e leave is an lvalue of a whole volatile object (names-volatile?)." [e]
+  (if (and (seq? e) (= 'comma (first e))) (recur (last e)) (names-volatile? e)))
+
 (defn- volatile-copy
   "A whole volatile object at a read to a temporary: [EFFECT ADDRESS]."
   [a t]
@@ -1486,6 +1490,25 @@
           shaped? (fn [f k] (and (seq? f) (= k (first f)) (seq? (second f))))]
       (when (and (shaped? e 'ei) (shaped? (second e) 'vol) (= 'copy (first (second (second e)))))
         (let [[_ [_ [_ tmp a]]] e] (when (identical? tmp x) a))))))
+
+(defn- volatile-assign
+  "The store of the whole volatile object at a, of what stands at x (from?: a volatile object's own address, read once), and its value: a
+  temporary of what was assigned, for the object is not read again (gcc's gimple: `t = x; v = t; f (t)`)."
+  [a t x from?]
+  (let [n (size-of t) s (new-slot! :i) tmp (frame-temp t) c (list 'copy tmp x n)]
+    (list 'seq [(list 'ei (list 'is s a)) (list 'ei (if from? (list 'vol c) c)) (list 'ei (list 'vol (list 'copy (list 'il s) tmp n)))] tmp)))
+
+(defn- volatile-stored
+  "volatile-assign's store alone, one copy, when n is that and nothing takes its value; else nil."
+  [n]
+  (when (and (seq? n) (= 'seq (first n)) (= 3 (count (nth n 1))))
+    (let [[_ [e1 e2 e3] x] n
+          eff (fn [e] (when (and (seq? e) (= 'ei (first e)) (seq? (second e))) (second e)))
+          bare (fn [c] (if (= 'vol (first c)) (second c) c))
+          [i c st] (map eff [e1 e2 e3])]
+      (when (and i c st (= 'is (first i)) (= 'vol (first st)) (seq? (second st)) (= 'copy (first (second st))) (seq? (bare c)) (= 'copy (first (bare c)))
+                 (identical? x (second (bare c))) (identical? x (nth (second st) 2)) (= (list 'il (second i)) (second (second st))))
+        (list 'vol (list 'copy (nth i 2) (nth (bare c) 2) (nth (bare c) 3)))))))
 
 (defn- place-load [{:keys [mode k a t bits bitoff unit] :as pl}]
   (cond
@@ -1519,7 +1542,9 @@
   (cond
     ;; a whole volatile object read to be stored at once: one copy
     (and (= :mem mode) (not bits) (not vsize) (not (atomic-place? pl)) (= :m (kind t)) (copied-from (:n v)))
-    {:k :m :t t :n (list 'vol (list 'copy a (copied-from (:n v)) (size-of t)))}
+    {:k :m :t t :n (if (whole-volatile? t) (volatile-assign a t (copied-from (:n v)) true) (list 'vol (list 'copy a (copied-from (:n v)) (size-of t))))}
+    (and (= :mem mode) (not bits) (not vsize) (not (atomic-place? pl)) (whole-volatile? t))
+    {:k :m :t t :n (volatile-assign a t (:n v) false)}
     (and (volatile-place? pl) (not (atomic-place? pl)) (not vsize))
     (assoc (update (place-store (update pl :t #(update % :q disj :volatile)) v) :n #(list 'vol %)) :t t)
     :else
@@ -1865,7 +1890,7 @@
                 bp (place base)
                 mm (:member r)
                 mm (if (:voff mm) (dyn-member mm (rtt-of base)) mm)]
-            (member-place bp mm t))
+            (member-place bp mm (if (and (seq? base) (= 'comma (first base)) (contains? (chk/quals (:t bp)) :volatile)) (chk/qual t :volatile) t)))
           (= h 'compound-lit) (compound-lit-place f)
           ;; GNU's __real__ and __imag__ as lvalues (h-c-run): a complex object's parts, the real part first (C23 6.2.5)
           (#{'real 'imag} h)
@@ -1883,6 +1908,9 @@
           ;; _Generic's chosen association, an lvalue when it is one (row 19 of the 12-22 leftovers: gcc's 3)
           (= h 'generic) (place (second (generic-chosen f)))
           (= h '?) {:mode :mem :t t :a (:n (ex f))} ; GNU's lvalue conditional of aggregates
+          ;; a part of what a comma leaves of a volatile object, `(f (), v).x`: an access to the part, at the object's own place
+          (and (= h 'comma) (volatile-left? f))
+          (let [pl (place (last f))] (assoc pl :a (list 'seq (mapv for-effect (butlast args)) (:a pl))))
           (= h 'comma) {:mode :mem :t t :a (:n (ex f))}
           (and (= h 'set!) (= :m (kind t))) {:mode :mem :t t :a (:n (ex f))}
           (= :m (kind t)) {:mode :mem :t t :a (:n (ex f))} ; a call's aggregate result, a statement expression's
@@ -2519,6 +2547,18 @@
   [x]
   (if (= :m (:k x)) (let [tmp (frame-temp (:t x))] [[(list 'ei (list 'copy tmp (:n x) (size-of (:t x))))] (assoc x :n tmp)]) (held x)))
 
+(defn- held-late
+  "held, of an aggregate a call reads itself: a volatile object's copy (volatile-copy's) stays the call's, its address held alone, after
+  what a comma puts before it."
+  [x]
+  (let [n (:n x)]
+    (if-let [a (copied-from n)]
+      (let [[_ [[_ [_ [_ tmp _ size]]]]] n s (temp-i)]
+        [[(list 'ei (list 'is s a))] (assoc x :n (list 'seq [(list 'ei (list 'vol (list 'copy tmp (list 'il s) size)))] tmp))])
+      (if (and (seq? n) (= 'seq (first n)) (not (volatile-stored n)) (seq? (nth n 2)) (= 'seq (first (nth n 2))))
+        (let [[es x] (held-late (assoc x :n (nth n 2)))] [(into (vec (nth n 1)) es) x])
+        (held x)))))
+
 (defn- held-address "[effects place]: pl with its address in a slot." [pl]
   (if (= :mem (:mode pl)) (let [s (temp-i)] [[(list 'ei (list 'is s (:a pl)))] (assoc pl :a (list 'il s))]) [nil pl]))
 
@@ -2889,7 +2929,9 @@
                   (case (kind t)
                     ;; queue 178: a structure or union valued conditional (6.5.16) too: the node of the arm chosen, an
                     ;; aggregate's address (ex-as's :i marking made conv refuse "a conversion from struct pt to struct pt")
-                    (:v :m) (if-node cv (conv (ex a) t) (conv (ex b) t) t)
+                    (:v :m) (let [k (when (= :m (kind t)) (:v (or (lit-res c) (ex-res c))))]
+                              ;; (one of a constant is the arm it chooses: a call reads that object itself, held-late)
+                              (if (and (number? k) (not (effects? c))) (conv (ex (if (zero? k) b a)) t) (if-node cv (conv (ex a) t) (conv (ex b) t) t)))
                     (if-node cv (conv (ex-as a :i) t) (conv (ex-as b :i) t) t)))
                 (let [[a b] args
                       x (ex a)]
@@ -3011,10 +3053,11 @@
             (if (str/starts-with? (name h) ".-")
               (let [base (first args)
                     rb (res-of base)
-                    bx (if (names-volatile? base) {:n (:a (place base))} (ex-as base :i))
+                    left? (volatile-left? base)
+                    bx (if left? {:n (:a (place base))} (ex-as base :i))
                     mm (:member r)
                     mm (if (:voff mm) (dyn-member mm (rtt-of base)) mm)
-                    pl (member-place {:mode :mem :a (:n bx)} mm t)
+                    pl (member-place {:mode :mem :a (:n bx)} mm (if (and left? (seq? base) (= 'comma (first base))) (chk/qual t :volatile) t))
                     x (place-load pl)]
                 (if (= :array (:k (unq t))) (assoc x :k :i :t (chk/decay (unq t))) x))
               (call-node f h args r))))))
@@ -3148,7 +3191,7 @@
         x (conv x t)
         _ (when (and early (= :m (:k x)) (var-size? (:t x))) (refuse :vla "an argument of variable size beside a place of an effect"))
         ;; (an aggregate's address alone: gcc reads one passed by value at the call)
-        x (if early (let [[es x] ((if (or (complex? (:t x)) (and (= :m (:k x)) (copied-aggregate? a))) held-value held) x)] (vreset! early es) x) x)]
+        x (if early (let [[es x] ((cond (or (complex? (:t x)) (and (= :m (:k x)) (copied-aggregate? a))) held-value (= :m (:k x)) held-late :else held) x)] (vreset! early es) x) x)]
     (case (if (and (= :m (:k x)) (var-size? (:t x))) :vm (:k x))
       ;; a structure of variable size: passed by reference to a copy, as gcc passes every type of variable size
       ;; (calls.cc's pass_by_reference; va_arg reads the pointer, CS106)
