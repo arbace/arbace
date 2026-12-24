@@ -3741,6 +3741,26 @@ bit for bit. What stays apart:
 - The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c (each checking itself), ci-refused/words.c, and
   c.judge-test's words-link-run and words-refused-run. Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `mode`,
   `retaddr`, `objsize`, `linksyms`, `linkid`, `refusals`).
+- The other roads, run (c-words-roads-1224; built as main ruled, not ruled by the user). The core's evaluator and native code
+  (`bin/core-kernel flat` and `native`) raise ci's node program, linked under the program's id, so they carry every word of the
+  link and the builder: fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c and link-syms.c give gcc -O0's
+  answers on both, and nowhere.c, section-conflict.c, section-tls.c and return-address-1.c are refused by name when the unit is
+  built. c2r prints from the checker's forms, not from the node program, and four words were silently wrong there; each is now
+  refused by name (arbace.kernel.c2r, each fixture of test/core/kernel pinned by its `c2r-expect:` lines):
+  - aligned(N) over 16 on a function: no attribute of stable Rust aligns a function, so it is refused `c2r-symbol`
+    (c2r-fn-aligned.c; translate-fn).
+  - `__builtin_object_size` of an object's address: c2r printed the unknown where ci folds, so it is not yet. c2r does not fold
+    it itself while ci's fold is still settling (c2r-object-size.c; builtin-value, os-object?, os-folded!). c2r-constant-p.c
+    now asks a pointer's object, which is the unknown on every road.
+  - An object nothing defines: c2r's link of the C was unbound, so `nowhere` sat at 0 on both sides, a hollow both-fault. The C
+    is now linked under the program's id, and the link's refusal is a `c2r-symbol` row (c2r-link-nowhere.c; -main's sample).
+  - `__start_SEC` and `__stop_SEC`: the judge's route lowers the crate's IR to C without its globals' sections
+    (arbace.cpp.lower), so the bounds bound nothing (a copy of sections.c without weak bounds printed 55). Refused
+    `c2r-symbol` (c2r-section-bounds.c; weak-ref!).
+  - enum-mode.c and link-syms.c are translated and their runs equal ci's: the mode is the checker's type, and the linker's
+    symbols are placed in the route's link too (link-syms.c judged through a copy that takes no address of main, since c2r's
+    `(char *) main` is the types judge's E0308). return-address.c is refused `c2r-frame` and sections.c `c2r-symbol`, as
+    before.
 
 ## 15. Coverage
 
