@@ -25,6 +25,7 @@
 # cpp-headers-7-1224: hdr7-fold-* (folds in a dependent decltype of a function template's signature) with NAME.names, the mangled names
 # of the program's definitions but main's, sorted, as g++ 15.2 and clang++ 23 name them (alike, main's runs): a name no other unit
 # could link to is silent here, the program's own calls naming it alike.
+# cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

@@ -1502,6 +1502,13 @@ argument in a template never instantiated (`template <class T> struct A { Z<2.5>
 name a constant of class type as a template argument, an array's bound or a case label (`Z<C{}>`, "not a constant"). Rows: `test/cpp/selftest/narrow-targs/`
 (`t01-refused.C`, the 153 lines both compilers refuse, `t02-taken.C`, by `narrow-targs-diag.sh`) and `silent/class-constants.cpp`.
 
+**An explicit specialization's identity** (cpp-spec-key-1224), [temp.over.link], [temp.expl.spec]. It is its template with its arguments (sema's `*specializing*`), not its type: it
+redeclares neither another specialization nor an ordinary function of its type, in either route, and name lookup finds the template, never it. Declared by a qualified name,
+`template <> int S::n<bool>() {...}` had taken the place of `S::n<int>`, in silence, and stood among the class's ordinary members, which `s.n(1)` preferred. The template is the one with
+its cv- and ref-qualifiers (`int c() const;` beside `int c();`); a constructor's, a conversion function's and a namespace's by a qualified name (`template <> int N::f<int>()`) are
+taken by the code generator too, refused or misread before; an argument's type may name the parameters before it (`template <class T, T V>`). The same one defined twice is refused by the
+checker ("redefinition"); the code generator, as elsewhere, does not look for it. Rows: `silent/spec-keys.cpp`, which the checker takes too, and `narrow-targs/t03-spec-twice.C`.
+
 **`-ftrapv`: a named limit** (limits-five-1224; C's is doc/c/SPEC.md §13.2). The option table takes it for C++ too and the code generator reads it nowhere, so signed
 overflow wraps without a word, where g++'s program aborts (134). `bin/cppi check`'s list of options kept (`cppi_opts`) leaves it out for both routes; `bin/cppi run` gives it to
 clang, whose IR has the checks and stops at a trap, not an abort.
