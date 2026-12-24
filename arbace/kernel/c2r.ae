@@ -199,7 +199,7 @@
   (try (f) (catch arbace.lang.ExceptionInfo e
              (if (:cgo/machine (ex-data e)) (machine! cause (.getMessage e)) (throw e)))))
 
-(def ^:dynamic *p* nil)   ; the program's: :recs {N rec} :uchar :defined #{C name} :rname {C name sym} :externs (atom {name type})
+(def ^:dynamic *p* nil)   ; the program's: :recs {N rec} :uchar :trapv :defined #{C name} :rname {C name sym} :externs (atom {name type})
 (def ^:dynamic *f* nil)   ; the function's (an atom): :names {place-value sym} :mut #{place-value} :n :labels :used #{label} :unsafe
 (def ^:dynamic *uses* nil) ; value -> number of uses (HashMap), over the function
 (def ^:dynamic *cons* nil) ; value -> [[consumer-op-name operand-position] ...], over the function
@@ -242,7 +242,7 @@
 (defn- cplx-t? "A complex type's Rust type ({:cplx PART :name S}, cplx-type!: 818-D2)." [t] (and (map? t) (contains? t :cplx)))
 (defn- f80-t? "long double's Rust type (818-D1): x87's 80 bits in a u128, c2r_rt's f80_* its arithmetic." [t] (= 'f80 t))
 
-(declare conv-ptr conv-vec str-ptr null-form in-unsafe rust-name bare part-name own-name ext-name lit-form to-int binary negate conv fresh! str-type zero-form has-ptr?)
+(declare conv-ptr conv-vec str-ptr null-form in-unsafe rust-name bare part-name own-name ext-name lit-form to-int binary negate trapv-binary trapv-negate conv fresh! str-type zero-form has-ptr?)
 (defn- ptr-t? [t] (and (map? t) (contains? t :ptr)))
 (defn- fnp-t? [t] (and (map? t) (contains? t :fnp)))
 (defn- struct-t? [t] (and (map? t) (contains? t :struct)))
@@ -1248,7 +1248,8 @@
   its imaginary part 0 (818-D2's rule before item 481)."
   [h x y r]
   (let [P (:cplx r)
-        bn (fn [o p q] (binary o p q P))]
+        ;; (-ftrapv: an integer part's + - * checked, trapv-binary; gcc's lowered parts are, main's g++ run of ftrapv-1224)
+        bn (fn [o p q] (if (int-t? P) (trapv-binary o p q P nil) (binary o p q P)))]
     (if (or (int-t? P) (fault? "cx-real-complex"))
       (cplx-bound [(conv x r) (conv y r)]
         (fn [A B C D]
@@ -1298,7 +1299,8 @@
   [h x r]
   (case h
     + x
-    (cplx-bound [x] (fn [A B] (cplx-lit r (if (= h '-) (negate A (:cplx r)) A) (negate B (:cplx r)))))))
+    (let [ng (fn [v P] (if (and (:trapv *p*) (int-t? P)) (trapv-negate v P nil) (negate v P)))] ; (-ftrapv, ftrapv-1224)
+      (cplx-bound [x] (fn [A B] (cplx-lit r (if (= h '-) (ng A (:cplx r)) A) (ng B (:cplx r))))))))
 
 (defn- cplx-cmp
   "== or != of two complex values at Rust type r: both parts equal (ci's part-eq: a NaN part unequal)."
@@ -1594,6 +1596,28 @@
     (float-t? t) {:e (list '- (:e v)) :t t :fx (:fx v)}
     (= :method *wrap*) {:e (list '.wrapping_neg (typed-lit v)) :t t :fx (:fx v)}
     :else {:e (list 'as (list '- (:e (conv v (widen t '+)))) t) :t t :fx (:fx v)}))
+
+;; -ftrapv (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main; SPEC §15.3): the program's own + - * and unary - of a
+;; signed int, long, long long or __int128 (Rust's i32, i64, i128), ++, -- and the compound assignments, through c2r_rt's
+;; addv_T, subv_T, mulv_T and negv_T, abort where gcc's code aborts (libgcc's __addvsi3 and its kin); a constant's fold, an
+;; atomic's arithmetic and a bit-field's own type wrap as before
+(defn- trapv-binary
+  "binary h over x and y at t, as -ftrapv's (the program's *p* :trapv) where op's operation is one gcc checks."
+  [h x y t op]
+  (let [a (when (and (:trapv *p*) (#{'+ '- '*} h) (#{'i32 'i64 'i128} t) (nil? (when op (own-op op)))) (to-int x t))
+        b (when a (to-int y t))]
+    (if (and a (not (and (some? (:c a)) (some? (:c b)))))
+      {:e (list (rt! (str ({'+ "addv" '- "subv" '* "mulv"} h) "_" t)) (:e a) (:e b)) :t t :fx (fx a b)}
+      (binary h x y t))))
+
+(defn- trapv-negate
+  "negate x (an integer at t), as -ftrapv's where gcc checks it (trapv-binary)."
+  [x t op]
+  (let [v (to-int x t)]
+    (if (and (:trapv *p*) (#{'i32 'i64 'i128} t) (nil? (when op (own-op op))) (not (some? (:c v))))
+      {:e (list (rt! (str "negv_" t)) (:e v)) :t t :fx (:fx v)}
+      (negate v t))))
+
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; GNU vectors (§15.3; ci's builder's CS320 (a), arbace.c.build's vec-binary, vec-unary, vec-shuffle): each operator a helper
@@ -2830,7 +2854,9 @@
                     v (if v (if (#{'<< '>>} oh) v (conv v ot)) one)]
                 ;; (at a bit-field's own type / and % alone show it, and a _Bool's test: the store keeps the low bits of any other)
                 (let [w (own-op op :c.op-own)
-                      n (binary oh (nbit-wrap (conv cur ot) ot (when (#{'/ '%} oh) w)) v ot)]
+                      n (if w
+                          (binary oh (nbit-wrap (conv cur ot) ot (when (#{'/ '%} oh) w)) v ot)
+                          (trapv-binary oh (conv cur ot) v ot op))]
                   ;; (an object of a bit-field's own type, `typeof (s.b + 0) x`: its low bits)
                   (nbit-wrap (conv (if bool? (nbit-wrap n ot w) n) rt bool?) rt (when-not (:bit p) (own-op op))))))]
     (if-not used
@@ -3855,14 +3881,14 @@
                           ;; C2R_FAULT nan-static: the run time's)
                           (let [v (cs/undatum (:value a))] (and (float-t? t) (float? v) (Double/isNaN (double v)) (not (fault? "nan-static"))))
                           (lit (cs/undatum (:value a)) t)
-                          :else (nbit-wrap (binary h x y t) t (when-not (#{'% '>>} h) (own-op op)))))
+                          :else (nbit-wrap (trapv-binary h x y t op) t (when-not (#{'% '>>} h) (own-op op)))))
       "num.unary" (let [[x] args h (un (:c.head a)) t (scalar-t (:c.type a))]
                     (if (cplx-t? t)
                       (cplx-unary h (conv x t) t)
                     (case (if (vec-t? t) [:vec h] h)
                       ([:vec -] [:vec bit-not]) (vec-unary h (vec-operand x t))
                       [:vec +] (vec-operand x t)
-                      - (nbit-wrap (negate (to-int x t) t) t (own-op op))
+                      - (nbit-wrap (trapv-negate x t op) t (own-op op))
                       + x
                       bit-not (nbit-wrap (if (some? (:c x)) (lit (wrap-n (.not (biginteger (:c x))) t) t) {:e (list '! (:e (to-int x t))) :t t :fx (:fx x)}) t (own-op op))
                       (machine! :operator (str "unary " h)))))
@@ -6291,6 +6317,13 @@
 (defn- rt-helper
   "c2r_rt's helper H's item (§15.1: where C as ci runs it and Rust differ)."
   [^String h]
+  (if-let [[_ op t] (re-matches #"(addv|subv|mulv|negv)_(i32|i64|i128)" h)]
+    ;; -ftrapv's (trapv-binary): abort where the result does not fit, as libgcc's __addvsi3 and its kin
+    (let [t (symbol t) m (symbol ({"addv" "add" "subv" "sub" "mulv" "mul" "negv" "neg"} op))
+          chk (symbol (str ".checked_" m)) wr (symbol (str ".wrapping_" m))]
+      (if (= op "negv")
+        (list 'pub 'fn (symbol h) ['a t] '-> t (list 'if (list '.is_none (list chk 'a)) '(unsafe (abort))) (list wr 'a))
+        (list 'pub 'fn (symbol h) ['a t 'b t] '-> t (list 'if (list '.is_none (list chk 'a 'b)) '(unsafe (abort))) (list wr 'a 'b))))
   (let [[_ op t] (re-matches #"(sdiv|srem|udiv|urem|f2i)_(\w+)" h)
         t (symbol t)
         [bits] (int-info t)
@@ -6321,7 +6354,7 @@
         "f2i"
         (let [lim (Math/pow 2.0 (double (dec (long bits))))]
           (list 'pub 'fn (symbol h) ['x 'f64] '-> t
-                (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t)))))))))
+                (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t))))))))))
 
 (defn- trap
   "Where C ends the program (a trap, a division by zero in the kernel's profile): a panic, the crate's handler's; in an object
@@ -6777,6 +6810,8 @@
   :reached [names] :unsafe N :raw N}."
   [unit id uchar & [no-builtin shape link]]
   (let [{:keys [recs fns vars tus tdnames]} (units-of unit)
+        ;; -ftrapv (ftrapv-1224): a TU the unit raised with it (cstruct's :c.trapv on its unit.tu)
+        trapv (boolean (some #(:c.trapv (attrs %)) tus))
         c (facts/census unit)
         facts (:functions c)
         crung (into {} (for [f facts] [(:name f) f]))
@@ -7160,7 +7195,7 @@
                                                                     (and (contains? ga "weak") (not (contains? ga "alias"))
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
-                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
+                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :trapv trapv :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
                    :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)

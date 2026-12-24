@@ -3131,7 +3131,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     `-Oz`, `__NO_INLINE__` kept under `-fno-inline`), the char and bit-field signedness, `-trigraphs`, `-fpreprocessed`,
     `-pedantic`, `-Wpedantic`, `-pedantic-errors`, `-fpermissive`, `-Wno-implicit-int`, the `-Wno-` of the C23 and C2y
     compatibility pedwarns, `-fno-builtin` (and `-fbuiltin`), `-fwrapv`, `-fwrapv-pointer`, `-fno-strict-overflow` (ci's own
-    rule), `-ftrapv` (a named limit, §13.2: the reference is given it too), and `-fexec-charset=` (the read judges no character constant; a run refuses it);
+    rule), `-ftrapv` (§13.2: the abort gcc's code makes, ftrapv-1224; the reference is given it too), and `-fexec-charset=` (the read judges no character constant; a run refuses it);
   - *modelled by gcc's macros* (D5): an option whose whole effect on what ci computes is a set of predefined macros, plus
     effects ci already has (no builtins, inlining off), given its macros by gcc's own `-dM -E` difference
     (test/c/gcc-macros.edn): `-ffreestanding`, `-fpic` and its kin, `-pthread`, `-fexceptions`, `-fstack-protector*`,
@@ -3477,10 +3477,25 @@ to its target as the call's own id does (fn-target), so both texts agree. An ali
   `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
   `call-ptr2.ll` (the limit's probe, equal to lli). Each `.out` is lli 23.1.5's on the module without its target lines.
 
-**A named limit: `-ftrapv`** (crops-silent-2-1223's review; a limit rather than a refusal as built as recommended, not ruled by the
-user): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's
-wraps, as without it (the overflow is undefined, 6.5p5). The read takes the option rather than refuse it, since a kept pass gives
-it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on the abort runs on.
+**`-ftrapv`** (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main; before it a named limit, crops-silent-2-1223's
+review): gcc's code ends the program by `abort` (status 134, no message: libgcc's `__addvsi3` and its kin) where a signed `int`,
+`long`, `long long` or `__int128` `+`, `-`, `*` or unary `-` overflows, `++`, `--` and the compound assignments included, at the
+operation's type after promotion (`unsigned short * unsigned short` is `int`'s); a later `-fwrapv` or `-fno-strict-overflow` turns
+it off (the last one wins, host.ae's `last-spellings`). ci does the same on every road: the builder (arbace/c/build.ae's `trapv?`,
+`trapv-node`) computes such an operation's exact result in a wider type (`long` for an `int`, `__int128` for a `long`, a `_BitInt`
+for an `__int128`) and calls `abort` by its symbol before the value where it does not fit, which the musl closure then links
+(arbace/c/runtime.ae), so ci, eval, the native executable and cf2g's AOT run it from the nodes; c2r prints c2r_rt's `addv_T`,
+`subv_T`, `mulv_T` and `negv_T` (`checked_*`, abort where it is None); cgo leaves such a function to its machine tier (cf2g's).
+A GNU complex integer's parts are checked as gcc checks them (`__complex__ int` `+`, `-`, `*`, unary `-`, `+=` and `++`, and `~`'s
+imaginary part, which it negates). An enumerator or a `_Bool` promoted to `int` is `int`'s. Untouched, as gcc's: `/` and `%`
+(SIGFPE, status 136, with or without), shifts, pointer arithmetic, the overflow builtins, an atomic's arithmetic, a narrower type's
+conversion back (`signed char` `+`, `short +=`, `short ++`), unsigned arithmetic (`int += 1u` among it), a constant expression (gcc
+folds it, wrapped) and a static object's initializer. gcc 15.2's answers to the branch's rows (main's runs, at -O0 and -O2;
+test/c/ftrapv/rows.tsv names each row's source, and `~`'s imaginary part is the rule's, not measured): at `-O2` gcc folds a known
+value and does not trap (`int a = INT_MAX; a + 1` aborts at `-O0` alone); ci follows `-O0`, the judge's level. `bin/ci ftrapv`
+runs the rows (bin/lib/ci/ftrapv). Not checked yet, no answer measured: a GNU vector's lanes and `abs`. Without the option no node,
+form or text changes. Until the merge with c-pp-context-1224, arbace/repr/c/host.ae's row of `-ftrapv`
+still calls it a named limit: that row is stale.
 
 ### 13.3 Unspecified behaviour
 
