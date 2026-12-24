@@ -1,51 +1,143 @@
 #!/bin/bash
-# ftrapv-1224's C++ rows (the user's decision of 16:05 UTC, relayed by main; doc/c/SPEC.md §13.2; the cure round's, after a1385's
-# reading): test/cpp/ftrapv/rows.tsv's programs by our route alone, as bin/ci ftrapv runs C's. Each row's program generated with
+# ftrapv-1224's C++ rows (the user's decision of 16:05 UTC, relayed by main; doc/c/SPEC.md §13.2; the cure rounds' of a1385's
+# readings): test/cpp/ftrapv/rows.tsv's programs by our route alone, as bin/ci ftrapv runs C's. Each row's program generated with
 # its options by arbace.cpp.codegen's gen-batch (one process for all, at gnu++17: its IR, never clang's, whose -ftrapv code ends
 # otherwise), lowered, read and built with the lowered C++ runtime (bin/cppi runtime-ci) and musl by arbace.cpp.run's nodes-list,
-# run by tools/cirun (bin/lib/cppi/runprog.bash's limits, 30 s), its status and output held to the row's (g++ 15.2's at -O0). A
-# program the generator refuses is a failing row ("refused: CLASS"). Prints a line a row and a total; status 1 when any row
-# differs, 2 when it cannot run.
-#   bin/cppi ftrapv [--list]
-#   --list   the plan alone: a line a row (ID, the options, the program, the status and output wanted), nothing generated or run
-#   FTRAPV_ONLY=NAME,...: those programs' rows alone. FTRAPV_THREADS (default 2): nodes-list's threads.
-#   CPPI_RUNTIME (default .tmp/cppi/runtime): the built runtime (bin/cppi runtime-build); without its rt.c and units.tsv the run is
-#   refused before anything is made (status 2), never built here (runtime-ci would build it, for hours on a host without it).
-# Writes only under TMPDIR.
+# run by tools/cirun (bin/lib/cppi/runprog.bash's limits, 30 s), then judged: its status and output held to the row's (g++ 15.2's
+# at -O0). test/cpp/ftrapv/refused.tsv (NAME CLASS MESSAGE) names the programs the generator refuses: such a program's row passes as
+# "pass ID (refused)" only when its gen.refused's first line is CLASS and MESSAGE; a listed program that is generated fails ("no
+# longer refused") and is held to its row; an unlisted refusal fails. Prints a line a row and a total; status 1 when any row
+# fails, 2 when it cannot run or a file does not read (a refused.tsv name with no row among them).
+#   bin/cppi ftrapv [--list | --judge DIR | --controls]
+#   --list      the plan alone: a line a row (ID, the options, the program, the status and output wanted), nothing made or run
+#   --judge DIR the judge alone over DIR, a run's work directory as the run leaves it (DIR/files/ID/gen.refused, the generator's
+#               refusal; DIR/run/ID.st and ID.out, the run's status and output; DIR/nodes/nodes.tsv, the build's rows): nothing run
+#   --controls  the judge's controls on stub work directories (no runtime): the rows of add-int (its n row's empty options among
+#               them), cx-add and cx-inc judged as they pass, then planted faults each of which must fail: a wrong output, a
+#               refusal's wrong message, a listed program that is generated, an unlisted refusal, and (status 2) a listed name
+#               with no row
+#   FTRAPV_ONLY=NAME,...: those programs' rows alone. FTRAPV_THREADS (default 2): nodes-list's threads. FTRAPV_REFUSED: another
+#   refused.tsv (the controls'). CPPI_RUNTIME (default .tmp/cppi/runtime): the built runtime (bin/cppi runtime-build); without its
+#   rt.c and units.tsv a run is refused before anything is made (status 2), never built here.
+# The plan's and refused.tsv's fields are read through \037 (route.bash's way): a tab is white space to read, and an n row's empty
+# options field would collapse. Writes only under TMPDIR.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 d=$root/test/cpp/ftrapv
-list=
+mode=run jd=
 case ${1:-} in
-  --list) list=1 ;;
+  --list) mode=list ;;
+  --judge) mode=judge; jd=${2:-}; [ -d "$jd" ] || { echo "cppi ftrapv: --judge DIR: no directory ${jd:-}" >&2; exit 2; } ;;
+  --controls) mode=controls ;;
   '') ;;
-  *) echo "cppi ftrapv: [--list]" >&2; exit 2 ;;
+  *) echo "cppi ftrapv: [--list | --judge DIR | --controls]" >&2; exit 2 ;;
 esac
-only=",${FTRAPV_ONLY:-},"
 opts_of() { case $1 in t) echo "-ftrapv" ;; wt) echo "-fwrapv -ftrapv" ;; tw) echo "-ftrapv -fwrapv" ;; n) echo "" ;; *) return 1 ;; esac; }
-# rows NAME K STATUS OUTPUT SOURCE (# a comment), the ones FTRAPV_ONLY names; a row whose options or program are unknown fails the
-# reading: rows FILE > PLAN (ID PATH OPTIONS STATUS OUTPUT SOURCE)
-rows() {
-  local name k st out src o n=0
-  while IFS=$'\t' read -r name k st out src; do
+us() { tr '\t' '\037' < "$1"; }
+# plan ROWS ONLY > PLAN (ID PATH OPTIONS STATUS OUTPUT SOURCE, tab-separated): the rows ONLY (,NAME,...,; ",," all) names; a row
+# whose options, program or fields are missing fails the reading
+plan() {
+  local name k st out src o n=0 only=$2
+  while IFS=$'\037' read -r name k st out src; do
     case $name in ''|'#'*) continue ;; esac
     [ "$only" = ",," ] || case $only in *",$name,"*) ;; *) continue ;; esac
     o=$(opts_of "$k") || { echo "cppi ftrapv: row $name: options $k unknown" >&2; return 1; }
     [ -f "$d/$name.cpp" ] || { echo "cppi ftrapv: row $name: no $d/$name.cpp" >&2; return 1; }
     [ -n "$st" ] && [ -n "$src" ] || { echo "cppi ftrapv: row $name.$k: a field missing" >&2; return 1; }
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name.$k" "$d/$name.cpp" "$o" "$st" "$out" "$src"; n=$((n + 1))
-  done < "$1"
+  done < <(us "$1")
   [ "$n" -gt 0 ] || { echo "cppi ftrapv: no row in $1${FTRAPV_ONLY:+ for $FTRAPV_ONLY}" >&2; return 1; }
+}
+# refused ROWS REFUSED > LIST (NAME CLASS MESSAGE): every name a program of ROWS (all of them, whatever FTRAPV_ONLY), each once
+refused() {
+  local name cls msg; local -A seen=()
+  while IFS=$'\037' read -r name cls msg; do
+    case $name in ''|'#'*) continue ;; esac
+    [ -n "$cls" ] && [ -n "$msg" ] || { echo "cppi ftrapv: $2: $name: CLASS or MESSAGE missing" >&2; return 1; }
+    awk -F'\t' -v n="$name" '$1 == n { f = 1 } END { exit !f }' "$1" || { echo "cppi ftrapv: $2: $name has no row in $1" >&2; return 1; }
+    [ -z "${seen[$name]:-}" ] || { echo "cppi ftrapv: $2: $name twice" >&2; return 1; }
+    seen[$name]=1
+    printf '%s\t%s\t%s\n' "$name" "$cls" "$msg"
+  done < <(us "$2")
+}
+# judge PLAN REFUSED-LIST DIR: a line a row, the total; 0 when every row passes
+judge() {
+  local id p o st out src name want line gst got n=0 bad=0 pre
+  while IFS=$'\037' read -r id p o st out src; do
+    n=$((n + 1)); name=${id%.*}; pre=
+    want=$(awk -F'\t' -v n="$name" '$1 == n { print $2 "\t" $3 }' "$2")
+    line=; [ -f "$3/files/$id/gen.refused" ] && line=$(head -1 "$3/files/$id/gen.refused")
+    if [ -n "$want" ] && [ -n "$line" ]; then
+      if [ "$line" = "$want" ]; then echo "pass $id (refused)"
+      else bad=$((bad + 1)); echo "FAIL $id: refused as [$line], refused.tsv says [$want]"; fi
+      continue
+    fi
+    [ -n "$want" ] && pre="no longer refused, take it out of refused.tsv; "
+    if [ -n "$line" ]; then gst=refused; got=$line
+    elif [ -f "$3/run/$id.st" ]; then gst=$(cat "$3/run/$id.st"); got=$(tr '\n' '|' < "$3/run/$id.out"); got=${got%|}
+    else gst=build; got=$(awk -F'\t' -v i="$id" '$1 == i { print $2 ": " $4 }' "$3/nodes/nodes.tsv" 2>&1)
+    fi
+    if [ -z "$pre" ] && [ "$gst" = "$st" ] && [ "$got" = "$out" ]; then echo "pass $id"
+    else bad=$((bad + 1)); echo "FAIL $id: ${pre}got $gst $(printf '%s' "$got" | cut -c1-160), want $st $out ($src)"; fi
+  done < <(us "$1")
+  echo "cppi ftrapv: $((n - bad)) of $n rows hold"
+  [ "$bad" = 0 ]
 }
 work=$(mktemp -d "${TMPDIR:-/tmp}/cppi-ftrapv.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-rows "$d/rows.tsv" > "$work/plan" || exit 2
-if [ -n "$list" ]; then
-  awk -F'\t' '{ p = $2; sub(/.*\//, "", p); print $1 "\t" ($3 == "" ? "-" : $3) "\t" p "\t" $4 "\t" $5 "\t" $6 }' "$work/plan"
-  echo "cppi ftrapv: $(wc -l < "$work/plan") rows"
+rf=${FTRAPV_REFUSED:-$d/refused.tsv}
+
+if [ "$mode" = controls ]; then
+  # a stub work directory: add-int's four rows run as g++'s answers have them, cx-add's and cx-inc's refused with refused.tsv's lines
+  s=$work/stub; mkdir -p "$s/run" "$s/nodes"; : > "$s/nodes/nodes.tsv"
+  plan "$d/rows.tsv" ",add-int,cx-add,cx-inc," > "$work/plan" || exit 2
+  refused "$d/rows.tsv" "$d/refused.tsv" > "$work/refused" || exit 2
+  stub() { # the stub's files for PLAN's rows (STATUS OUTPUT as the row wants)
+    rm -rf "$s/files" "$s/run"; mkdir -p "$s/files" "$s/run"
+    local id p o st out src name want
+    while IFS=$'\037' read -r id p o st out src; do
+      name=${id%.*}; mkdir -p "$s/files/$id"
+      want=$(awk -F'\t' -v n="$name" '$1 == n { print $2 "\t" $3 }' "$work/refused")
+      if [ -n "$want" ]; then printf '%s\n' "$want" > "$s/files/$id/gen.refused"
+      else echo "$st" > "$s/run/$id.st"; printf '%s' "$out" | tr '|' '\n' > "$s/run/$id.out"; [ -z "$out" ] || echo >> "$s/run/$id.out"; fi
+    done < <(us "$work/plan")
+  }
+  fail=0
+  ctl() { # REFUSED-LIST NAME WANT: the judge's status over the stub as it stands with REFUSED-LIST, against WANT
+    local st; judge "$work/plan" "$1" "$s" > "$work/ctl.out"; st=$?
+    if [ "$st" = "$3" ]; then echo "ok   control $2: status $st$( [ "$st" = 0 ] || echo ", $(grep -m1 '^FAIL' "$work/ctl.out" | cut -c1-140)")"
+    else fail=1; echo "FAIL control $2: status $st, want $3"; sed -n 1,20p "$work/ctl.out"; fi
+  }
+  stub; ctl "$work/refused" "as-is (12 rows: add-int's n row with empty options, cx-add and cx-inc refused)" 0
+  grep -q 'pass add-int.n$' "$work/ctl.out" && [ "$(grep -c '(refused)$' "$work/ctl.out")" = 8 ] || { fail=1; echo "FAIL control as-is: add-int.n or the 8 refused rows not passed"; }
+  # a wrong output
+  echo 'before' > "$s/run/add-int.n.out"; ctl "$work/refused" "wrong-output (add-int.n's output cut)" 1; stub
+  # a refusal's wrong message
+  sed 's/^\(cx-add\t[^\t]*\t\).*/\1codegen: some other message/' "$work/refused" > "$work/refused.msg"; ctl "$work/refused.msg" "wrong-message (cx-add's)" 1
+  # a listed program that is generated
+  { cat "$work/refused"; printf 'add-int\ttype\tcodegen: arithmetic on nothing\n'; } > "$work/refused.gen"; ctl "$work/refused.gen" "listed-generated (add-int)" 1
+  grep -q 'no longer refused' "$work/ctl.out" || { fail=1; echo "FAIL control listed-generated: no 'no longer refused' line"; }
+  # an unlisted refusal
+  grep -v '^cx-inc' "$work/refused" > "$work/refused.unl"; ctl "$work/refused.unl" "unlisted-refusal (cx-inc)" 1
+  # a listed name with no row: the reading's status 2
+  { cat "$d/refused.tsv"; printf 'no-such\ttype\tcodegen: x\n'; } > "$work/refused.orphan"
+  refused "$d/rows.tsv" "$work/refused.orphan" > "$work/orphan.out" 2> "$work/orphan.err"; ost=$?
+  if [ "$ost" != 0 ] && grep -q 'no-such has no row' "$work/orphan.err"; then echo "ok   control orphan (no-such): the reading refused: $(head -1 "$work/orphan.err")"
+  else fail=1; echo "FAIL control orphan: the reading's status $ost"; fi
+  [ "$fail" = 0 ] && echo "cppi ftrapv: controls ok" || echo "cppi ftrapv: controls FAILED"
+  exit "$fail"
+fi
+
+plan "$d/rows.tsv" ",${FTRAPV_ONLY:-}," > "$work/plan" || exit 2
+refused "$d/rows.tsv" "$rf" > "$work/refused" || exit 2
+if [ "$mode" = list ]; then
+  us "$work/plan" | while IFS=$'\037' read -r id p o st out src; do printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "${o:--}" "${p##*/}" "$st" "$out" "$src"; done
+  echo "cppi ftrapv: $(wc -l < "$work/plan") rows, $(wc -l < "$work/refused") programs refused.tsv lists"
   exit 0
 fi
+if [ "$mode" = judge ]; then judge "$work/plan" "$work/refused" "$jd"; exit $?; fi
+
 rt=${CPPI_RUNTIME:-$root/.tmp/cppi/runtime}
 if [ ! -f "$rt/rt.c" ] || [ ! -f "$rt/units.tsv" ]; then
   echo "cppi ftrapv: refused: no built C++ runtime in $rt (bin/cppi runtime-build first, or CPPI_RUNTIME)" >&2
@@ -59,30 +151,20 @@ cirun=${CIRUN:-$root/.tmp/ci/cirun}
 rtlib=$("$root/bin/cppi" runtime-ci "$rt") || exit 2
 . "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_sysroot || exit 2
 # the IR, our route's: gen-batch's PATH STD OUT ARGS
-mkdir -p "$work/files" "$work/nodes"
-awk -F'\t' -v w="$work/files" '{ print $2 "\tgnu++17\t" w "/" $1 "\t" $3 }' "$work/plan" > "$work/gen.tsv"
-cut -f1 "$work/plan" | while IFS= read -r i; do mkdir -p "$work/files/$i"; done
+mkdir -p "$work/files" "$work/nodes" "$work/run"
+us "$work/plan" | while IFS=$'\037' read -r id p o st out src; do mkdir -p "$work/files/$id"; printf '%s\tgnu++17\t%s\t%s\n' "$p" "$work/files/$id" "$o"; done > "$work/gen.tsv"
 GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.cpp.codegen gen-batch "$work/gen.tsv" > "$work/gen.log" 2>&1 \
   || { tail -5 "$work/gen.log" >&2; exit 2; }
 # built: nodes-list's ID IR EXTRA-LIB, a refused program's IR "-"
-awk -F'\t' -v w="$work/files" '{ f = w "/" $1 "/gen.ll"; r = w "/" $1 "/gen.refused"
-  print $1 "\t" (((getline l < f) > 0 && (getline l < r) <= 0) ? f : "-") "\t"; close(f); close(r) }' "$work/plan" > "$work/build.tsv"
+cut -f1 "$work/plan" | while IFS= read -r id; do
+  f=$work/files/$id/gen.ll
+  if [ -s "$f" ] && [ ! -f "$work/files/$id/gen.refused" ]; then printf '%s\t%s\t\n' "$id" "$f"; else printf '%s\t-\t\n' "$id"; fi
+done > "$work/build.tsv"
 GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.cpp.run nodes-list "$work/nodes" "$work/build.tsv" "$rtlib" "${FTRAPV_THREADS:-2}" \
   > "$work/nodes.log" 2>&1 || { tail -5 "$work/nodes.log" >&2; exit 2; }
 : > "$work/empty-stdin"
-n=0 bad=0
-while IFS=$'\t' read -r id p o st out src; do
-  n=$((n + 1))
-  if [ -f "$work/nodes/$id.nodes" ]; then
-    (cd "$work" && cppi_run_prog 30 30 "$work/$id.st" "$cirun" "$work/nodes/$id.nodes" < "$work/empty-stdin" > "$work/$id.out" 2> "$work/$id.err")
-    gst=$(cat "$work/$id.st"); got=$(tr '\n' '|' < "$work/$id.out"); got=${got%|}
-  elif [ -f "$work/files/$id/gen.refused" ]; then
-    gst=refused; got=$(head -1 "$work/files/$id/gen.refused")
-  else
-    gst=build; got=$(awk -F'\t' -v i="$id" '$1 == i { print $2 ": " $4 }' "$work/nodes/nodes.tsv")
-  fi
-  if [ "$gst" = "$st" ] && [ "$got" = "$out" ]; then echo "pass $id"
-  else bad=$((bad + 1)); echo "FAIL $id: got $gst $(printf '%s' "$got" | cut -c1-160), want $st $out ($src)"; fi
-done < "$work/plan"
-echo "cppi ftrapv: $((n - bad)) of $n rows hold"
-[ "$bad" = 0 ]
+cut -f1 "$work/plan" | while IFS= read -r id; do
+  [ -f "$work/nodes/$id.nodes" ] || continue
+  (cd "$work" && cppi_run_prog 30 30 "$work/run/$id.st" "$cirun" "$work/nodes/$id.nodes" < "$work/empty-stdin" > "$work/run/$id.out" 2> "$work/run/$id.err")
+done
+judge "$work/plan" "$work/refused" "$work"
