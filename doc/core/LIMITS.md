@@ -22,7 +22,7 @@ from the evaluator), *executable* (a program of its own on Linux, amd64 or arm64
 Go from C), *c2r* (Rust from C), *LLVM direct* and *composed* (IR to the flat dialect, or to C), *compiled* (managed languages to Go).
 An image leaves what it has no code for to the evaluator, so it has no limit of its own that changes an answer.
 
-## 1. The twelve to know first
+## 1. The eleven to know first
 
 All but the depth are **unchecked** or **other**: no message will tell you.
 
@@ -30,12 +30,10 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 |---|---|---|
 | Rust programs that rustc refuses are taken: no lifetime check, no "type annotations needed" | Rust | §4 |
 | OCaml programs that ocamlc refuses are taken: a type in a signature is not compared with the structure's | OCaml | §9 |
-| A destructor runs before a panic out of an `extern "C"` function ends the program | Rust | §4 |
 | Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
-| Signed overflow wraps under `-ftrapv` | C | §2 |
+| Signed overflow wraps under `-ftrapv` | C, C++ | §2, §3 |
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
 | Two threads on one structure are not made safe | C to Rust | §2 |
-| Plain loads and stores of lifted x86 code lose x86's order between threads | machine code | §14 |
 | A `char` is taken for a number, and a `^long` parameter converts what the JVM refuses | Clojure | §8 |
 | The class verifier does not run: a class HotSpot refuses is run | class files | §7 |
 | Recursion ends earlier: 262,144 frames of C, 10,000 nestings of a class file's methods, 10,000 calls in flight between languages | all | §2, §7, §16 |
@@ -91,7 +89,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | c2r | an alias of an object, a weak object, `.preinit_array`, `.ctors` | refused `c2r-symbol`, "not yet" | §15.15, §15.22 | test/core/kernel/c2r-ctor-refusals.c | user 12-21, built |
 | c2r | two threads on one structure | **unchecked**: Rust's rules for shared memory are not met | §15.27 | none | user 12-23 |
 | c2r | an object of thread storage (`_Thread_local`) | refused: "the object of thread storage" | §15.27 | test/core/kernel/c2r-tls-refusals.c | built |
-| c2r | a volatile member of a packed structure, misaligned | **unchecked**: read and written in parts | §12.11 | test/core/kernel/c2r-volatile.c | asked |
+| c2r | a volatile member of a packed structure, misaligned | right as measured, not promised: one access by the pinned rustc on x86-64, as gcc's; Rust gives no promise of it | §12.11 | test/core/kernel/object-volatile-packed.c (the oracle tier) | asked |
 | c2r | an address printed; the last bit of `cbrt`, the sign of `fmin(0, -0)` | other: Rust's own | §15.4 | class `c2r-address` | batch 12-22 |
 
 **The kernel's C** (c2r objects): as above, and the kernel profile has no heap, so `alloca` and variable length arrays are refused
@@ -111,6 +109,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
 | an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
 | an exception thrown out of a `noexcept` function | other: the function's own objects are destroyed before `std::terminate`, as in clang's program; g++'s destroys only those of the frames below it | doc/llvm/LOWER.md §8 | class `uncaught-cleanups` | built |
+| `-ftrapv` | **unchecked**: our generator takes it and overflow wraps; `cppi check` leaves it out for both routes; `cppi run` gives it to clang, whose IR traps | doc/cpp/SPEC.md §15 | none | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
 | a variable's initializer at namespace scope that asks about a class defined after it: `struct B; constexpr int k = a((B *)0); struct B { int i; };`, `a` asking `sizeof(T)` | **unchecked**: B counts as complete (1 for g++'s 2); a static data member's is refused | §51 | none | built |
 | `if constexpr` with a new-expression; a goto out of a scope with destructors; init-capture packs (`[...u = t]`); an object called through its conversion to a pointer to function; template arguments of a class that holds a union or a pointer to a function | refused by name | §51 | none | built |
@@ -132,7 +131,7 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 |---|---|---|---|---|
 | lifetimes and borrows across regions: E0499, E0502, E0505, E0506, E0515, E0597 and ten more | **unchecked**: runs, and may read freed memory. A right program is not affected | §15.5 | test/rust/front/dup/refused-class.rs (what is refused) | asked |
 | types nothing tells (E0282, E0283), some imports, unused constants, the lints that deny | **unchecked**: taken | §15.5 | the same | asked |
-| a panic out of an `extern "C"` function | other: drops run first; status 134 in both | pilot §34.8 | class `uncaught-cleanups` | asked |
+| a panic out of an `extern "C"` function | the drops run, then 134, as rustc's program at opt-level 3; unoptimized, rustc's drops nothing in some callers (other) | pilot §34.8 | class `uncaught-cleanups` | asked |
 | inline assembly, SIMD intrinsics, `f16` and `f128`, C-variadic definitions | refused by name | doc/rust/EVAL.md | test/rust/divergences-lower.edn | batch 12-22 |
 | `RUST_BACKTRACE=1` | other: the heading and no frames | pilot §34 | none | built |
 | weak functions of its own that nothing defines | refused by its name | pilot §34.8 | none | built |
@@ -264,7 +263,7 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 | a native executable of a program with threads or signals | refused by name | §44.11 | none | user 12-23 (outside) |
 | amd64: SSE3 and later, AVX; x87's `fsin`, `fpatan`, `fyl2x`, `f2xm1`, `fbld`; MXCSR's DAZ and FTZ | stops, or refused, by the instruction's name | §46.1, §46.4, §46.5 | test/core/mach/amd64.edn | x87: user 12-23 (outside); the rest built |
 | arm64: `FPCR` beyond rounding (FZ, the trap enables), half precision, FEAT_CSSC, FEAT_LSE128 | stops, or refused, by name | §47.4, §47.13 | test/core/mach/arm64.edn | built |
-| threads: a plain load or store | **unchecked**: without x86's order between threads | §46.5 | none | asked (CRS23-A7-B5) |
+| threads: a plain load or store | carries no x86 order; nothing shows it, as one thread runs at a time on the evaluator and in an image, and an executable refuses the program by name. Plain accesses side by side on arm64 do show it (measured 2026-12-24) | §44.11, §46.1 | the executable's refusal | asked (CRS23-A7-B5) |
 | a value the manual leaves undefined that the program reads (`OF` after a shift, a register after a system call) | stops: "is read, and has no defined value" | §46.8 | test/core/kernel/mach-amd64-undef-asks.s and kin | built |
 | `fork`, a clone of the process, `clone3`; a system call outside the list | stops: "a clone of the process: ci runs one", "a system call this judge does not pass on" | §44.7, §44.11 | test/core/kernel/mach-arm64-clonenum.s | built |
 | a signal at a fault (a handler of SIGSEGV) | stops: a handler runs at the end of a system call only | §44.10 | test/core/kernel/mach-amd64-sigdefer.s | built |
@@ -330,5 +329,5 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
 - §44.10 against §44.9 and §44.11, on threads: corrected, above.
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
-- The journal's batch confirmations against five rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
-  uncaught exception, x86's order): the batch covers them by its words, and no one put them to the user singly. Open.
+- The journal's batch confirmations against four rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile,
+  x86's order): the batch covers them by its words, and no one put them to the user singly. Open.

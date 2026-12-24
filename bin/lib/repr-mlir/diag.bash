@@ -4,7 +4,10 @@
 #   bin/repr-mlir diag test      test/mlir/diag_unit.ae: arbace.mlir.diag's unit cases (the directives' placement, the matching
 #                                rules, MLIR's messages and places), MLIR's own tests of -verify-diagnostics judged by their CHECK
 #                                lines, a section's diagnostics judged as another's (must fail), and arbace.mlir.verify's cases
-#                                (test/mlir/verify_unit.ae: small sections and MLIR's diagnostics for them)
+#                                (test/mlir/verify_unit.ae: small sections and MLIR's diagnostics for them); then the roads'
+#                                verification (test/mlir/verify_road_check.ae: test/mlir/verify-road/'s modules through mliri,
+#                                mlirflat, the translation and mlir-runner, each refused at its read as mlir-opt refuses it; the
+#                                controls REPR_MLIR_VERIFY_OFF, all roads and each, and REPR_MLIR_VERIFY_PASSES)
 #   bin/repr-mlir diag check [--record] [--only LIST] [--verify] [--no-ods] [expects] [valid]   the core tier's sections: expects (the
 #                                default), those with an expected-* line; valid, those of kinds pass, parse-print and execution with
 #                                none. Each read as the read level reads it (the dialects' ports loaded), its reader error and
@@ -25,8 +28,9 @@ diag_verb=${1:-}
 export REPR_MLIR_SRC=$src
 case $diag_verb in
   test)
-    arbace_tool -e "(do (load-file \"$root/test/mlir/diag_unit.ae\") (load-file \"$root/test/mlir/verify_unit.ae\") nil)" \
-      -e "(mlir.diag-unit/main)" ;;
+    # from the checkout's root: test/mlir/verify_road_check.ae's modules (test/mlir/verify-road/) are paths in it
+    (cd "$root" && arbace_tool -e "(do (load-file \"$root/test/mlir/diag_unit.ae\") (load-file \"$root/test/mlir/verify_unit.ae\") (load-file \"$root/test/mlir/verify_road_check.ae\") nil)" \
+      -e "(mlir.diag-unit/main)" -e "(mlir.verify-road-check/main)") ;;
   check)
     diag_record= diag_only= diag_verify= diag_ods= diag_ids=()
     while [ $# -gt 0 ]; do

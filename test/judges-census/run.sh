@@ -9,4 +9,5 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root" || exit 1
 mkdir -p .tmp/judges-census
 [ "${1:-}" = cppn.ae ] && { mkdir -p .tmp/judges-census/cppn/work; printf 'int f(int x) { return x + 1; }\nint g;\n' > .tmp/judges-census/cppn/a.cc; }
-arbace_tool "test/judges-census/${1:?script}"
+# (-p test: reap.main reads the rule of test/c/selfref.ae)
+arbace_tool -p "$root/test" "test/judges-census/${1:?script}"

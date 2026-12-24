@@ -5793,7 +5793,9 @@ item is now held by a program of ci-run that checks itself.
 | `bin/crops-score --record`, `--judge --strict` | C's completeness 0.9598 to 0.9599 (meant 0.9961, independence 0.9970 unchanged); 13 crops, 0 problems |
 
 `bin/reap`'s C eval source checks the record's cases against gcc's reference runs; the three programs have none, so the source names
-them in `:ref-runs-extra` (`test/reap/cells.edn`, read by `test/reap/main.ae`'s `case-problems`).
+them in `:ref-runs-extra` (`test/reap/cells.edn`, read by `test/reap/main.ae`'s `case-problems`). (Since 2026-12-24, reap-c-verdicts-1224:
+no list; `:self-checks` reads the programs' own first lines by the judge's rule, `c.selfref/self-check-status`, and reports a program
+of `test/c/run` with neither that line nor a gcc run.)
 
 ### Rekeys
 
@@ -6292,8 +6294,8 @@ exact Linux model, which no program of the corpora needs yet; (c) abort as a nat
 
 **The test.** `test/c/run/thread-abort.c`: main starts a thread that prints and calls abort; a return from the join or from abort
 fails. Its first line "ci-run verdict: exit 134." states its own status: CS328 (a), taken overnight (round 52), `test/c/selfref.ae`'s
-ci-run rule reads "exit N" (was "exit 0" alone), the output not compared; `test/reap/cells.edn`'s `:ref-runs-extra` names it (no
-gcc run needed); `test/c/corpora.edn`'s ci-run count 23. Two negative controls (`test/c/controls.edn`):
+ci-run rule reads "exit N" (was "exit 0" alone), the output not compared; `test/reap/cells.edn`'s `:ref-runs-extra` named it (no
+gcc run needed; read from its first line since 2026-12-24); `test/c/corpora.edn`'s ci-run count 23. Two negative controls (`test/c/controls.edn`):
 `_control/thread-abort-vs-self-check` (its 134 against atomic-gcc's exit 0) and `_control/ptr-sub-unsigned-vs-thread-abort`
 (ptr-sub-unsigned's status 3 against its 134); both differ.
 

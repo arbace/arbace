@@ -172,13 +172,19 @@ must pass "wasm-flat --native: a function entered" "held" entered '1\tf\tnative\
 must fail "wasm-flat --native: none entered" "no function entered" entered '1\tf\tnative\t10 words, 1 exits; 0 entries, 0 steps (); 0 yields; 0 nested\n'
 must fail "wasm-flat --native: a kind left that no record allows" "a kind not recorded: num.int" entered '1\tf\tnative\t10 words, 1 exits; 3 entries, 2 steps (num.int 2); 0 yields; 0 nested\n'
 must fail "wasm-flat --native: a function the loader refused" "not native: refused-load 1" entered '1\tf\tnative\t10 words, 1 exits; 3 entries, 0 steps (); 0 yields; 0 nested\n2\tg\trefused-load\tx\n'
-mw() { # UNIT-VERDICT
+mw() { # UNIT-VERDICT [VERDICT-OF-A-SECOND-UNIT]
   local out=$t/mw root=$t; rm -rf "$out"; mkdir -p "$out/run/src"; printf 'u\t1\t%s\n' "$1" > "$out/run/src/u.unit"; echo 0 > "$out/run/bad"
+  # (mw_left reads the modules' names by the two lists: native-refused-count-1224)
+  printf 'u\t1\tu.core\n' > "$out/run/emit.list"; printf 'x/a.wasm\tu.core\n' > "$out/run/units.list"
+  [ -z "${2:-}" ] || { printf 'v\t1\t%s\n' "$2" > "$out/run/src/v.unit"; printf 'v\t1\tv.core\n' >> "$out/run/emit.list"; printf 'x/b.wasm\tv.core\n' >> "$out/run/units.list"; }
+  eval "$(body "$L/managed-wasm" mw_left)"; eval "$(body "$L/managed-wasm" mw_left_none)"
   mw_run() { :; }; set -- run
   eval "case run in $(sed -n '/^  run) only=/,/;;$/p' "$L/managed-wasm") esac"
 }
 must pass "managed-wasm run: a unit compiled" "" mw ok
 must fail "managed-wasm run: every unit refused" "no unit compiled" mw 'managedc: x'
+must pass "managed-wasm run: two units compiled" "" mw ok ok
+must fail "managed-wasm run: one of two units refused" "a unit left to the evaluator: b.wasm: managedc: x" mw ok 'managedc: x'
 
 # ---- core-kernel: an empty units run, no unit native
 ck=$src/bin/core-kernel
