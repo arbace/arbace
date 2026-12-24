@@ -1245,14 +1245,20 @@ type": `T m;` of `A<int(int)>`, a member typedef's `F m;` of `W<int(int)>`, a bl
 `T m;` of `O<int(int)>::I`, a local class's of `f<int(int)>()`, a variable template's `T vt;` of `vt<int(int)>`. The address of a
 function template's specialization is taken, by a template-id that names one (`&g<false>`, `&h<int>`, `auto t = &h<long>;`,
 [temp.arg.explicit]/4) or deduced from the target type (`int (*s)(int) = &h;`, [over.over]/2); before, "codegen: lvalue" and "call
-of a non-function". `typeid(&S::m)` was cured before, by cpp-headers-3-1224's member pointers' type_info. The rows:
+of a non-function". `typeid(&S::m)` was cured before, by cpp-headers-3-1224's member pointers' type_info. A qualified declarator
+of such a type redeclares its namespace's function (`decltype(nf) N::g;`, `F N::h;`, then defined), as g++ and clang++ take it
+(main's run); a class's member so declared out of its class is no definition and is refused, "out-of-line declaration of a member
+must be a definition" (`decltype(nf) S::g;`), as both refuse it ("must be a definition"). A declaration without an initializer
+whose type is no function's is left to the variable's path as before, a placeholder for a deduced class type among them (`D d;`;
+resolved first as a function's type, it had been "unknown type D" before the follow-up). The rows:
 `test/cpp/selftest/silent/fn-type-*.cpp` and `fn-tmpl-addr.cpp`. Limits, by name: inside a template's specialization (a class
 template's or a member class of one, a function template's or a local class in one, an explicit specialization too), a member's or
 a block's declaration whose function type comes by decltype or by a member typedef the parser does not see through is refused so
-even when it does not depend on a template parameter, which is well-formed (`template<class T> struct S { decltype(nf) h; };`); a
-header's such declaration is not taken as a function either, refused by the same name, so dropped as a header's refused declaration
-is; a qualified declarator by decltype (`decltype(nf) N::g;`, no definition, ill-formed by [dcl.meaning.general]) is a variable's
-declaration, refused by that name; the checker is unchanged. Built as recommended, not ruled by the user.
+even when it does not depend on a template parameter, which is well-formed (`template<class T> struct S { decltype(nf) h; };`,
+which g++ and clang++ take, main's run); a header's such declaration is not taken as a function either, refused by the same name,
+so dropped as a header's refused declaration is; an explicit specialization's member so declared (`template<> decltype(nf)
+S<int>::g;`, what `template<> int S<int>::g(int);` declares, which we take; not yet run on main's compilers) is taken for a static
+data member's and refused, "no static member g"; the checker is unchanged. Built as recommended, not ruled by the user.
 
 ## 16. Coverage
 

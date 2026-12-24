@@ -4513,25 +4513,45 @@
   is that function's declaration, [dcl.fct]/16 (C++23): the node as FunctionDecl, or CXXMethodDecl in a class, which clang makes
   of it; nil otherwise. Before, `decltype(pf) u1;` had been a variable of one byte, called as a function. One that acquires its
   function type through a type dependent on a template parameter is ill-formed, [temp.spec.general]/8 (`T m;` of A<int(int)>):
-  refused by name in a class template's specialization, `inst` true (declare-var!'s guard has the rest). The main file's
-  declarations alone, unqualified (a qualified one's type is resolved in its qualifier's scope: declare-var!'s), whose type is
-  spelled with no declarator of a pointer, reference or array. Its type resolved as the declaration's own path resolves it
-  (declare-var!, declare-class!'s member loop, the block's), an error of that resolution its error: not swallowed, which had
-  left a class template's specialization half declared, cached, and used without its member's refusal."
+  refused by name in a class template's specialization, `inst` true (declare-var!'s guard has the rest). A qualified one
+  redeclares a namespace's function (`decltype(nf) N::g;`, g++ 15.2 and clang++ 23 take it, main's run), and a class's member
+  is refused, an out-of-line member declaration that is no definition (both refuse it, \"must be a definition\"); its type
+  resolved in the scope declare-var! resolves it in. The main file's declarations alone, whose type is spelled with no
+  declarator of a pointer, reference or array. Its type resolved as the declaration's own path resolves it (declare-var!,
+  declare-class!'s member loop, the block's), an error of that resolution its error: not swallowed, which had left a class
+  template's specialization half declared, cached, and used without its member's refusal."
   [scope n inst]
   (when (and (not (checking?)) (#{"VarDecl" "FieldDecl"} (:kind n)) (string? (:name n)) (seq (:name n)) (not (:isBitfield n))
              (nil? (init-kid n)) (not (header-node? n))
-             (not (re-find #"[*&\]]\s*$" (str (get-in n [:type :qualType]))))
-             (empty? (or (qualifier-before n) (qualifier-tid-before n) (expanded-qualifier n))))
-    (let [t (resolve-type scope (get-in n [:type :qualType]))]
-      (when (and (map? t) (abi/fn? (abi/unq t)))
-        (when inst
-          (fail :decl (if (= "FieldDecl" (:kind n)) "field '" "variable '") (:name n) "' declared with the function type '"
-                (gcc-type-str t) "' in a template's specialization (ill-formed when the type comes through a template"
-                " argument, [temp.spec.general]/8; one that does not, refused here too)"))
-        (-> n
-            (assoc :kind (if (= :class (:kind scope)) "CXXMethodDecl" "FunctionDecl"))
-            (dissoc :init :_args :_ctad :_vla :constexpr :tls :_constinit :mutable :hasInClassInitializer))))))
+             (not (re-find #"[*&\]]\s*$" (str (get-in n [:type :qualType])))))
+    (let [q (or (qualifier-before n) (qualifier-tid-before n) (expanded-qualifier n))
+          ;; (as declare-var!'s home: the qualifier's namespace or class, and the scope its type is resolved in)
+          e (when (seq q) (first (filter #(#{:ns :type} (:e %)) (lookup-qualified scope q))))
+          home (cond (empty? q) scope
+                     (= :ns (:e e)) (:scope e)
+                     (and e (abi/class? (:ty e))) (:scope (abi/cls-of (:ty e))))]
+      (when home
+        ;; (a placeholder for a deduced class type, `D d;` of D<int = ...>, that does not resolve is declare-var!'s, ctad-var:
+        ;; resolved here alone it had been "unknown type D"; asked only of a type that does not resolve, its error else rethrown,
+        ;; since ctad-template's own resolution of a qualifier swallows an instance's member error, `O<int(int)>::I i;` then
+        ;; "no default constructor for I")
+        (let [t (try (resolve-type (if (and (seq q) (not (identical? scope home))
+                                            (not (loop [s (:parent scope)] (cond (nil? s) false (identical? (:names s) (:names home)) true :else (recur (:parent s))))))
+                                     home scope)
+                                   (get-in n [:type :qualType]))
+                     (catch arbace.lang.ExceptionInfo x
+                       (if (and (empty? q) (ctad-template scope (or (:_ctad n) (get-in n [:type :qualType])))) nil (throw x))))]
+          (when (and (map? t) (abi/fn? (abi/unq t)))
+            (when inst
+              (fail :decl (if (= "FieldDecl" (:kind n)) "field '" "variable '") (:name n) "' declared with the function type '"
+                    (gcc-type-str t) "' in a template's specialization (ill-formed when the type comes through a template"
+                    " argument, [temp.spec.general]/8; one that does not, refused here too)"))
+            (when (and (seq q) (= :class (:kind home)))
+              (fail :decl "out-of-line declaration of a member must be a definition ('" (str/join "::" (conj (vec q) (:name n)))
+                    "', declared by its function type '" (gcc-type-str t) "')"))
+            (-> n
+                (assoc :kind (if (= :class (:kind scope)) "CXXMethodDecl" "FunctionDecl"))
+                (dissoc :init :_args :_ctad :_vla :constexpr :tls :_constinit :mutable :hasInClassInitializer))))))))
 
 (defn- declare-var!
   [scope n storage]
@@ -4571,10 +4591,10 @@
         ;; (cpp-decltype-function-1224, the code generator: no variable has a function type -- a declaration that has one by a road
         ;; of its own type is the function's, fn-road-node, before; one that reaches here, a variable template's specialization `T vt;`
         ;; of vt<int(int)>, acquired it through a template argument, ill-formed by [temp.spec.general]/8: refused by name, where it
-        ;; had been a variable of one byte; or a qualified declarator's or a header's, which fn-road-node leaves, refused so too)
+        ;; had been a variable of one byte; or a header's, which fn-road-node leaves, refused so too)
         _ (when (and (not (checking?)) (map? ty) (abi/fn? (abi/unq ty)))
             (fail :decl "variable '" (:name n) "' declared with the function type '" (gcc-type-str ty) "'"
-                  " (ill-formed through a template argument, [temp.spec.general]/8; a qualified or a header's declarator of such a"
+                  " (ill-formed through a template argument, [temp.spec.general]/8; a header's declarator of such a"
                   " type the code generator does not take as the function's)"))
         ^java.util.HashMap m (:names home)
         old (some #(when (= :var (:e %)) (:id %)) (.get m (:name n)))
