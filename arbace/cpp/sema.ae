@@ -88,6 +88,16 @@
   "cpp-diff-3-1223, the code generator: the function template whose signature is substituted, {:name}, for the friends that name it; {} the
   arguments of a partial specialization or a trait, no function; nil not known."
   nil)
+(defn distinct-explain
+  "cpp-checker-share-1224 (the checker): the explanations {:msg :node ...} of a refused call, each once, by the words and the node's place. Never
+  by the node itself: a template parameter's default argument holds its entities, a scope among them that holds itself, whose hash
+  code ends in a stack overflow no catch stops (<memory>'s traits: test/cpp/codegen/hdr-memory.cpp)."
+  [xs]
+  (first (reduce (fn [[out seen] {:keys [msg node] :as x}]
+                   (let [b (get-in node [:range :begin])
+                         k [(str msg) (:kind node) (:file b) (or (:offset b) (get-in b [:expansionLoc :offset])) (get-in node [:loc :offset])]]
+                     (if (contains? seen k) [out seen] [(conj out x) (conj seen k)])))
+                 [[] #{}] xs)))
 (def ^:dynamic *cx-sig-fn*
   "cpp-checker-share-1224 (the checker): the function template whose signature is substituted, {:name :tid}, *asker-fn*'s of the code
   generator, for cx-context's friend."
@@ -3797,7 +3807,7 @@
         (when (and (checking?) (= "CXXConstructorDecl" (:kind n)) (:cls scope))
           (abi/update-cls! (:cls scope) assoc :cx-ctor-dropped true))
         ;; (cpp-diff-4-1224: its requires-clause kept, so that its definition outside the class defines no other, attach-one!)
-        (when (and (not (checking?)) (= :class (:kind scope)))
+        (when (= :class (:kind scope))
           (abi/update-cls! (:cls scope) update :dropped-trc (fnil conj #{}) [(:name n) (trc-text rc)]))
         nil)
   (let [q (when (#{"CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "FunctionDecl" "CXXConversionDecl"} (:kind n))
@@ -11492,6 +11502,14 @@
         ;; specializations deduction makes, [temp.deduct.conv]), so `template <> A::operator D&();` converts A to B& by no
         ;; deduction (cpp0x/fntmpdefarg2a.C: f(A()) takes f(long), f2(A()) has no conversion to const B&))
         own (if (checking?) (remove #(let [f (fnd %)] (and (:cx-espec f) (:tinst f))) own) own)
+        ;; (cpp-checker-share-1224, the checker, whose class keeps both: of two that differ in their requires-clauses alone the more
+        ;; constrained, [over.match.best]/2.6, which the code generator keeps alone, demote-member!: `operator int() requires Big<T>;
+        ;; operator int();` had been ambiguous)
+        own (if (and (checking?) (next own) (some #(:trc (fnd %)) own))
+              (let [mc? (requiring-resolve 'arbace.cpp.template/member-more-constrained?) rc #(:trailingRequiresClause (:node %))
+                    same? (fn [f g] (and (= (:name f) (:name g)) (= (boolean (or (:cq f) (:cq (:ty f)))) (boolean (or (:cq g) (:cq (:ty g))))) (= (:refq f) (:refq g))))]
+                (remove (fn [x] (let [f (fnd x)] (some #(let [g (fnd %)] (and (not= x %) (same? f g) (mc? (:scope c) (rc g) (rc f)))) own))) own))
+              own)
         names (set (map #(:name (fnd %)) own))]
     (concat own (remove #(names (:name (fnd %))) (mapcat #(conv-fns (:cls %)) (:bases c))))))
 
@@ -12412,7 +12430,7 @@
           ;; error, each at its construct, as GCC's explanations; arbace.repr.cpp.diag's handler)
           (seq explain)
           (throw (ex-info (str "codegen: no viable function among " (+ (count (distinct cands)) (long (or sure-drops 0))) " for " n0 " arguments")
-                          {:codegen/refused :overload :cx/explain (vec (distinct explain))}))
+                          {:codegen/refused :overload :cx/explain (distinct-explain explain)}))
           :else
           (fail :overload "no viable function among " (+ (count (distinct cands)) (long (or sure-drops 0))) " for " n0 " arguments: " (pr-str (map :ty (second (first cs)))))))
       :else (fail :overload "ambiguous call (" (count viable) " viable)" (when (System/getenv "CPP_HDR_TRACE") (str ": " (pr-str (map (fn [[f]] [(:name (fnd f)) (:ps (:ty (fnd f))) (loc-of (get-in (:node (fnd f)) [:range :begin]))]) viable))))))))
@@ -17764,7 +17782,7 @@
         (and (= o "()") (checking?) (seq mtmpls) (empty? (second (method-set-of lc nm)))
              (let [{:keys [sure-drops unsure-drops]} (meta mspecs)] (and sure-drops (pos? (long sure-drops)) (zero? (long (or unsure-drops 0))))))
         (throw (ex-info (str "codegen: no viable function among " (:sure-drops (meta mspecs)) " for " (count more) " arguments")
-                        (cond-> {:codegen/refused :overload} (seq (:explain (meta mspecs))) (assoc :cx/explain (vec (distinct (:explain (meta mspecs))))))))
+                        (cond-> {:codegen/refused :overload} (seq (:explain (meta mspecs))) (assoc :cx/explain (distinct-explain (:explain (meta mspecs)))))))
         ;; (queue 584, the checker: an operator whose only candidates were operator templates, member or found by lookup, each
         ;; dropped surely -- its deduction failed or its constraints are not satisfied, [temp.deduct]/8, [over.match.viable]/3 --
         ;; with class operands that have no conversion function, so no built-in candidate applies, [over.match.oper]/3.3 with
@@ -17780,7 +17798,7 @@
         (throw (ex-info (str "codegen: no match for '" nm "' (no viable operator template, operand types "
                              (pr-str (mapv #(select-keys (abi/unq (abi/non-ref (:ty %))) [:k :n :id]) args)) ")")
                         (cond-> {:codegen/refused :nomatch}
-                          (seq (mapcat #(:explain (meta %)) [mspecs tspecs])) (assoc :cx/explain (vec (distinct (mapcat #(:explain (meta %)) [mspecs tspecs])))))))
+                          (seq (mapcat #(:explain (meta %)) [mspecs tspecs])) (assoc :cx/explain (distinct-explain (mapcat #(:explain (meta %)) [mspecs tspecs]))))))
         ;; (cpp-read-tail3, the checker: x == y with no candidate, its reversed ones, cx-eq-reversed!; the clause never taken)
         (and (checking?) (= o "==") (= 2 (count args)) (>= (long *cxx-year*) 20) (some class-operand? args)
              (do (cx-eq-reversed! ctx args true) false))
@@ -19229,7 +19247,7 @@
         _ (when default
             (let [own (into (glam-declared body) (keep :name pn))
                   caps-by-name (set (keys (:names fs)))
-                  [inside outside] (when-not (checking?) (expansion-names body))]
+                  [inside outside] (expansion-names body)] ; (cpp-checker-share-1224: the checker too, whose lambda had captured no pack: void)
               (doseq [x (glam-names body)]
                 (if (= :this x)
                   (when (:this-type ctx) (capture-field lctx :this))
@@ -19237,7 +19255,7 @@
                     (when-let [e (let [w (when (contains? inside x) (pack-in-elements (:scope ctx) x))]
                                    (when w (doseq [k (:ids w)] (capture-field lctx k)))
                                    (when-not (and w (not (contains? outside x))) (first (lookup (:scope ctx) x))))]
-                      (when (and (not (checking?)) (= :varpack (:e e))) (doseq [k (:ids e)] (capture-field lctx k)))
+                      (when (= :varpack (:e e)) (doseq [k (:ids e)] (capture-field lctx k)))
                       (when (and (= :binding (:e e)) (#{:local :param} (:sto e))) (capture-field lctx e)) ; (cpp-checker-share-1224: the checker too)
                       (when (= :var (:e e))
                         (let [v (var* (:id e))]
@@ -24997,7 +25015,7 @@
             (when (and (map? m) (:kind m) (not= "StringLiteral" (:kind m)))
               (cx-constexpr-string! ctx m n (and (number? v) (zero? (long v)) (not @d)))))
           (when (and (number? v) (zero? (long v)) (not @d))
-            (throw (ex-info "codegen: static assertion failed" (cond-> {:codegen/refused :sassert :cx/node (or (sassert-false-conjunct ctx c) n)} (and (seq @ex) (>= (long *concepts-diag-depth*) 2)) (assoc :cx/explain (vec (distinct @ex))))))))))))
+            (throw (ex-info "codegen: static assertion failed" (cond-> {:codegen/refused :sassert :cx/node (or (sassert-false-conjunct ctx c) n)} (and (seq @ex) (>= (long *concepts-diag-depth*) 2)) (assoc :cx/explain (distinct-explain @ex)))))))))))
 
 (defn- cx-static-member-init?
   "CP321 (a): whether the checker analyzes the static data member `v`'s in-class initializer: a member of a class of the

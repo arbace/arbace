@@ -1,0 +1,1 @@
+template <class... T> struct O { template <T... V> struct I; }; template <class... T> template <T... V> struct O<T...>::I { static constexpr int s = (0 + ... + (int)V); }; int main() { return O<int, char>::I<3, 97>::s; }

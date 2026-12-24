@@ -238,9 +238,9 @@
 
 (defn- member-tparams
   "The parameters of the member template `n` declared in `scope`, an expansion of an enclosing template's pack among them expanded
-  (cx-expand-pexp; the checker's as written, its class templates' own rule)."
+  (cx-expand-pexp; cpp-checker-share-1224: the checker's too, `template <class... T> template <T... V> struct O<T...>::I { }`)."
   [scope n]
-  (if (sema/checking?) (tparams n) (cx-expand-pexp scope (tparams n))))
+  (cx-expand-pexp scope (tparams n)))
 
 (defn- arg-entity
   "The entity a parameter's name stands for when bound to the argument `a`: a type, a value (an enumerator's
@@ -2408,7 +2408,7 @@
               (when (and (false? ok) (not @d))
                 (throw (ex-info "codegen: placeholder constraints not satisfied"
                                 (cond-> {:codegen/refused :template :cx/sure-drop true :cx/constraint-false true}
-                                  (seq @ex) (assoc :cx/explain (vec (distinct @ex))))))))))
+                                  (seq @ex) (assoc :cx/explain (sema/distinct-explain @ex)))))))))
         ;; (cpp-read-tail: not for a parameter of the variable's own class type, C++20's class-type template parameter copy-initialized
         ;; from it, which is no conversion: `B<ca>` of `template<A>` and `constexpr A ca{3};` had been "no viable conversion")
         (when (and (map? (:ty v)) (abi/class? (abi/unq (:ty v)))
@@ -3288,11 +3288,11 @@
 (defn- packs-named
   "The packs among the entities the names `nms` denote in `scope`: [[name entity] ...]. Inside an expansion a pack's name is bound to
   one element (elementwise's scope), and an expansion there, `N...` of `(N + il<N...>::s)...`, is the whole pack's again
-  (cpp-diff-4-1224, the code generator)."
+  (cpp-diff-4-1224; cpp-checker-share-1224 the checker too)."
   [scope nms]
   (distinct (for [nm nms
                   :let [e (first (sema/lookup scope nm))
-                        e (if (or (nil? e) (#{:pack :varpack} (:e e)) (sema/checking?)) e
+                        e (if (or (nil? e) (#{:pack :varpack} (:e e))) e
                             (loop [s scope]
                               (cond (nil? s) e
                                     (.get ^java.util.HashMap (:names s) nm) (if (:elements s) (recur (:parent s)) (if (identical? s scope) e (first (sema/lookup s nm))))
@@ -3331,7 +3331,7 @@
   "The :expand-pack hook: a PackExpansionExpr's pattern analyzed once per element of the packs its text names."
   [ctx n]
   (let [pat (first (kids n))
-        names (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (cond-> (or (node-text pat) "") (not (sema/checking?)) sema/outer-pattern)))
+        names (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (sema/outer-pattern (or (node-text pat) ""))))
         packs (packs-named (:scope ctx) names)]
     (when (empty? packs) (fail :pack "a pack expansion without a pack"))
     (mapv #(sema/analyze (assoc ctx :scope %) pat) (elementwise (:scope ctx) packs))))
@@ -3557,13 +3557,15 @@
   `tid`: its type is the parameter's ([temp.deduct.type]/20), or deduces the parameters that one names (/13); a placeholder takes any
   that satisfies its type-constraint."
   [b tid p a]
-  (let [ty (when (and (map? a) (= :tparam-v (:k p)) (not (sema/checking?)) (not (:bound a)))
+  (let [ty (when (and (map? a) (= :tparam-v (:k p)) (not (:bound a)))
              (if (= :tparam-v (:k a)) (nttp-type (:tid a) (:i a)) (:ty a)))
         pt (when (map? ty) (nttp-type tid (:i p)))
         ;; (a pointer to member's class and type and a function's parameters too; not a nested-name-specifier's, [temp.deduct.type]/5)
         names-it? (fn [t] (let [ms (filter map? (tree-seq coll? #(if (map? %) (vals %) (seq %)) t))]
                             (and (some #(tparam-of? % tid) ms) (not-any? #(#{:tdep :texpr} (:k %)) ms))))]
     (cond (nil? pt) true
+          ;; (cpp-checker-share-1224: the checker, which judges a type that differs above, /13 alone: `template <class T, T V> int f(A<V>)`)
+          (and (sema/checking?) (not (and (names-it? pt) (not (dependent? ty))))) true
           (placeholder? pt) (and (or (= :auto (:k pt)) (= (:k pt) (:k ty)))
                                  (or (dependent? ty) (try (constrained! (:scope (tmpl tid)) pt ty) true (catch arbace.lang.ExceptionInfo _ false))))
           (names-it? pt) (deduce-by-type-match b tid (abi/unq pt) (abi/unq ty) #{} :none)
@@ -5434,7 +5436,7 @@
         (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "'")
                         (cond-> {:codegen/refused :template :cx/sure-drop true}
                           ;; (cpp-tpl2: the atoms' errors, GCC's explanations, arbace.repr.cpp.diag's handler)
-                          (seq @ex) (assoc :cx/explain (vec (distinct @ex))))))))))
+                          (seq @ex) (assoc :cx/explain (sema/distinct-explain @ex)))))))))
 
 (defn- chain-members!
   "cpp-small (G1), the checker: `f` (a class's instantiation) called, the member functions it gives a definition to analyze
@@ -6326,13 +6328,12 @@
                                                  (= (mapv abi/unq (:ps (:ty f))) (mapv abi/unq (:ps ty))))
                                         id)))
                            (concat (:methods c) (when-not (sema/checking?) (sema/member-less-ids c))))
-                ;; (cpp-diff-4-1224, the code generator: [temp.mem.func]/1 with [temp.over.link], of several members that differ in their
+                ;; (cpp-diff-4-1224, cpp-checker-share-1224 the checker too: [temp.mem.func]/1 with [temp.over.link], of several members that differ in their
                 ;; trailing requires-clauses the one with the definition's, its header's names read as the template's; one not
                 ;; declared, its clause not satisfied, is defined nowhere: the unconstrained one had been given its body)
-                trc (when-not (sema/checking?)
-                      (when-let [x (:trailingRequiresClause n)]
-                        (let [as (zipmap (:pnames o) (map :name params))]
-                          (str/replace (sema/trc-text x) #"(?<![\w:.])[A-Za-z_]\w*" #(or (get as %) %)))))
+                trc (when-let [x (:trailingRequiresClause n)]
+                      (let [as (zipmap (:pnames o) (map :name params))]
+                        (str/replace (sema/trc-text x) #"(?<![\w:.])[A-Za-z_]\w*" #(or (get as %) %))))
                 gone? (boolean (and trc (not-any? #(= trc (:trc (sema/fnd %))) fids)
                                     (or (contains? (:dropped-trc c) [(:name n) trc])
                                         ;; (written otherwise than in the class, `requires n::C<T>` of `requires C<T>`: not satisfied either)
@@ -6340,8 +6341,7 @@
                                              (try (binding [sema/*cutoff* Long/MAX_VALUE] (not (sema/constraint-satisfied? s (:trailingRequiresClause n))))
                                                   (catch arbace.lang.ExceptionInfo _ false))))))
                 fid (when-not gone?
-                      (if (sema/checking?) (first fids)
-                        (or (some #(when (= trc (:trc (sema/fnd %))) %) fids) (some #(when (= (nil? trc) (nil? (:trc (sema/fnd %)))) %) fids) (first fids))))
+                      (or (some #(when (= trc (:trc (sema/fnd %))) %) fids) (some #(when (= (nil? trc) (nil? (:trc (sema/fnd %)))) %) fids) (first fids)))
                 pn (filter #(= "ParmVarDecl" (:kind %)) (kids n))]
             ;; (cpp-s15: none in an instance whose definition did not finish -- a header's, dropped for a retry while a class it
             ;; names was incomplete: <bits/basic_ios.h>'s basic_ios<char> under `extern template class basic_ios<char>;` before
@@ -6860,7 +6860,7 @@
                     (throw (ex-info (str "codegen: " what " not satisfied for " (:name t))
                                     (cond-> {:codegen/refused :template :cx/constraint-false (and (sema/checking?) (not @d))}
                                       ;; (cpp-tpl2: the atoms' sure errors, call-candidates' explanations)
-                                      (and (sema/checking?) (not @d) (seq @ex)) (assoc :cx/explain (vec (distinct @ex)))))))
+                                      (and (sema/checking?) (not @d) (seq @ex)) (assoc :cx/explain (sema/distinct-explain @ex))))))
             ;; (the type-constraints first: [temp.constr.decl]/3.1 puts them before the requires-clause in the conjunction,
             ;; which is checked in order and stops at the first not satisfied, [temp.constr.op]/2; libstdc++'s C++23 tuple's
             ;; `template<__eligible_tuple_like<tuple> _UTuple> requires (__constructible_from_tuple_like<_UTuple>())`, whose
