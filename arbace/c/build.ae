@@ -6826,13 +6826,25 @@
 
 (defn- quiet-consts
   "The text of a command of the program's own (a code's, an init's) with each operation quiet-const folds its constant, to the
-  end. musl's stay: its own build has -frounding-math."
-  [^String text]
+  end. musl's stay: its own build has -frounding-math. PASSES, an ArrayList, is given for each pass over the text the places
+  (list-places') of the lists it took out, for origins-without: a constant keeps its operation's origin."
+  [^String text & [^ArrayList passes]]
   (if-not (re-find #"^\((?:code|init) " text)
     text
     (loop [t text]
-      (let [t2 (str/replace t const-ops (fn [m] (if-let [c (quiet-const (read-string m))] (pr-str c) m)))]
-        (if (= t t2) t (recur t2))))))
+      (let [m (re-matcher const-ops t) sb (StringBuilder.) gone (ArrayList.)
+            at (loop [at 0]
+                 (if-not (.find m)
+                   at
+                   (let [x (.group m) c (quiet-const (read-string x))]
+                     (.append sb (subs t at (.start m)))
+                     (.append sb (if c (pr-str c) x))
+                     (when c (doseq [k (range 1 (count x)) :when (= \( (.charAt ^String x (int k)))] (.add gone (+ (.start m) (long k)))))
+                     (recur (long (.end m))))))]
+        (if (.isEmpty gone)
+          t
+          (do (when passes (.add passes (ArrayList. ^java.util.Collection (list-places t gone))))
+              (recur (str sb (subs t at)))))))))
 
 (defn- init-flags
   "The command that clears the floating exceptions the initializers raised, nil where none calls (or, in a program that asks for them,
@@ -6903,6 +6915,11 @@
           less (fn [tables ^ArrayList d]
                  (if (or *origins-whole* (nil? d) (.isEmpty d)) tables
                    (vec (map-indexed (fn [j t] (when t (origins-without t (keep (fn [[l x]] (when (= l j) x)) d)))) tables))))
+          quieted (volatile! nil)      ; quiet-consts' passes over the text quiet returned last
+          quiet (fn [text own]         ; a command's text, the program's own in a program that asks for the floating exceptions quiet-consts'
+                  (let [ps (when *link-from* (ArrayList.))]
+                    (vreset! quieted ps)
+                    (if own (quiet-consts text ps) text)))
           item-dropped (volatile! nil) ; the lists subst took out of the text replay returned last
           kept! (fn [c] (when (:kept c) [(fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c))]))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
@@ -6975,9 +6992,9 @@
       (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] (init-order defs)]
         (when (:init c)
-          (let [text (cond-> (replay (:u c) (:item c) c) (and @asks (:own c)) quiet-consts)]
+          (let [text (quiet (replay (:u c) (:item c) c) (and @asks (:own c)))]
             (when (and *link-trace* (not (:kept c))) (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
-            (init-from! (first (less (:from (:item c)) @item-dropped)))
+            (init-from! (first (reduce less (less (:from (:item c)) @item-dropped) @quieted)))
             (.add inits text))))
       (doseq [[k c] chosen]
         (let [i (:u c)]
@@ -6993,15 +7010,15 @@
                   (.add aliases (list 'alias a b 0)))))
             (let [[id] (kept! c)
                   item (if id (update (:item c) :text #(when % (str/replace-first % #"^\((code|mcode|native) \?f\d+" (fn [[_ h]] (str "(" h " " id))))) (:item c))
-                  text (cond-> (replay i item) (and @asks (:own c)) quiet-consts)
+                  text (quiet (replay i item) (and @asks (:own c)))
                   ;; a function's nested functions' commands (CS321 (a)) on lines of their own after its code: each an entry
                   ;; of out, so that the trace's line numbers stay the program's (cf2g's prebuilt items are by line)
                   [text & extra] (str/split text #"\n")]
               ;; the line is the code's own, after the commands its replay emitted
               (when (and *link-trace* (not id)) (.put tr-items (.size out) [i :f (:j c)]))
-              (when *link-from* (doseq [[j t] (map-indexed vector (less (:from (:item c)) @item-dropped))] (.put lines-from (+ (.size out) (long j)) t)))
+              (when *link-from* (doseq [[j t] (map-indexed vector (reduce less (less (:from (:item c)) @item-dropped) @quieted))] (.put lines-from (+ (.size out) (long j)) t)))
               (.add out text)
-              (doseq [x extra] (.add out (cond-> x (and @asks (:own c)) quiet-consts)))))))
+              (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
       (doseq [a aliases] (emit! a))
       (let [clear (init-flags inits @asks) order (init-schedule inits out aliases)
