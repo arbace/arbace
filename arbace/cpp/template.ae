@@ -734,8 +734,8 @@
         :else {:op :declval :ty t :cat :xv}))
 
 ;; (fault-classes-1223: in the code generator judged as a requirement's expression: `__is_constructible(D, double)` of a deleted D(double)
-;; had been true)
-(defn- works? [f] (try (binding [sema/*in-requirement* (not (sema/checking?)) sema/*asker* nil sema/*asker-fn* {}] (f)) true (catch arbace.lang.ExceptionInfo _ false)))
+;; had been true; cpp-checker-shared-1224: and in the checker as one, *cx-requirement*: a deleted or an abstract answer is "no", and no error)
+(defn- works? [f] (try (binding [sema/*in-requirement* (not (sema/checking?)) sema/*cx-requirement* (sema/checking?) sema/*asker* nil sema/*asker-fn* {}] (f)) true (catch arbace.lang.ExceptionInfo _ false)))
 
 (defn- complete-class? [t] (and (abi/class? (abi/unq t)) (seq (:fields (abi/cls (:id (abi/unq t))))) true))
 
@@ -816,6 +816,9 @@
 (defn- trivial-class? [t pred]
   (let [u (abi/unq t)]
     (if (abi/class? u) (boolean (pred (:id u))) true)))
+
+(defn- same-or-derived? [t id]
+  (let [u (abi/unq (abi/non-ref t))] (and (abi/class? u) (or (= id (:id u)) (boolean (abi/derived-from? (:id u) id))))))
 
 (defn- trivially-default? [id]
   (let [c (abi/cls id)]
@@ -901,12 +904,19 @@
           (let [u (abi/unq (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))]
             (cond (not (abi/class? u)) true
                   (empty? as) (trivially-default? (:id u))
-                  (and (= 1 (count as)) (= u (abi/unq (abi/non-ref (first as))))) (sema/trivial-copy? (:id u))
+                  (and (= 1 (count as)) (same-or-derived? (first as) (:id u)))
+                  ;; (cpp-implicit-copies-1224: a move by the move constructor, an lvalue's or a const's by the copy's; and the destructor's)
+                  (and (sema/trivial-dtor? (:id u))
+                       (not (sema/nontrivial-member? (if (or (= :ref (:k (first as))) (:c (abi/non-ref (first as)))) :copy :move) (:id u))))
                   :else false))))
    "__is_assignable" (fn [scope [t u]] (trait-assignable? scope t u))
    "__is_nothrow_assignable" (fn [scope [t u]] (trait-nothrow-assignable? scope t u))
    "__is_trivially_assignable" (fn [scope [t u]] (and (trait-assignable? scope t u)
-                                                      (let [c (abi/unq (abi/non-ref t))] (or (not (abi/class? c)) (sema/trivial-copy? (:id c))))))
+                                                      (let [c (abi/unq (abi/non-ref t)) a (abi/non-ref u)]
+                                                        ;; (cpp-implicit-copies-1224: by the assignment it takes, not the copy constructor)
+                                                        (or (not (abi/class? c))
+                                                            (and (same-or-derived? a (:id c))
+                                                                 (not (sema/nontrivial-member? (if (or (= :ref (:k u)) (:c a)) :assign :massign) (:id c))))))))
    "__is_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a)))
    "__is_nothrow_destructible" (fn [_ [a]] (and (not (or (abi/void? (abi/unq a)) (abi/fn? a) (and (abi/arr? a) (nil? (:n a))))) (dtor-usable? a) (dtor-quiet? a)))
    "__is_trivially_destructible" (fn [_ [a]] (and (not (abi/void? (abi/unq a))) (trivial-class? (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) sema/trivial-dtor?)))
@@ -919,16 +929,16 @@
    "__has_trivial_constructor" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
                                              (or (abi/scalar? u) (and (abi/class? u) (boolean (trivially-default? (:id u)))))))
    "__is_trivially_copyable" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
-                                           (or (abi/scalar? u) (and (abi/class? u) (sema/trivial-copy? (:id u)) (sema/trivial-dtor? (:id u))))))
+                                           (or (abi/scalar? u) (and (abi/class? u) (sema/trivially-copyable? (:id u))))))
    "__is_trivial" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
-                                (or (abi/scalar? u) (and (abi/class? u) (sema/trivial-copy? (:id u)) (sema/trivial-dtor? (:id u)) (trivially-default? (:id u))))))
+                                (or (abi/scalar? u) (and (abi/class? u) (sema/trivially-copyable? (:id u)) (trivially-default? (:id u))))))
    "__is_standard_layout" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
                                         (or (abi/scalar? u) (and (abi/class? u) (not (abi/dynamic? (:id u)))))))
    ;; (cpp-rt-own2: a POD class is trivial, [class.prop]/9, so its default constructor too, as __is_trivial's: memory_resource.cc's
    ;; __pool_resource::_BigBlock, whose base big_block has a default member initializer, is no POD, std::__rotate's
    ;; `if (__is_pod(_ValueType) && __k == 1)` folded false as clang folds it, its move_backward and advance never emitted)
    "__is_pod" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
-                            (or (abi/scalar? u) (and (abi/class? u) (not (abi/dynamic? (:id u))) (sema/trivial-copy? (:id u)) (sema/trivial-dtor? (:id u))
+                            (or (abi/scalar? u) (and (abi/class? u) (not (abi/dynamic? (:id u))) (sema/trivially-copyable? (:id u))
                                                      (trivially-default? (:id u))))))
    "__is_literal_type" (fn [_ [a]] (let [u (abi/unq a)] (or (abi/scalar? u) (abi/ref? a) (abi/void? u) (and (abi/class? u) (sema/trivial-dtor? (:id u))))))
    "__has_unique_object_representations" (fn [_ [a]] (let [u (abi/unq a)] (or (contains? abi/int-ranks (abi/bn u)) (abi/ptr? u) (abi/enum? u))))

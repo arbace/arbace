@@ -36667,6 +36667,27 @@ outside a requirement what g++ builds is built (the sample new-undeletable). g++
 - `requires(void *p) { delete p; }` ([expr.delete]/1: a pointer to an object type);
 - a concept that names a private member, asked for first inside the member's class or by its friend: a concept's answer is one ([temp.constr.atomic]/3).
 
+**An implicit copy or move calls its members' own** (cpp-implicit-copies-1224). The implicit move constructor is trivial when the bases' and the
+members' moves are ([class.copy.ctor]/11). It had taken the copy constructor's triviality, and a class that declares a move constructor and no copy
+counts as copied by its bytes there, its copy deleted only in the checker: the members of such a class were moved by their bytes, their constructor
+never called, and an owning pointer was freed twice. (`std::unique_ptr` deletes its copy by name and was right.) A constant evaluation's implicit
+copy, move or assignment runs the members' own constructors and assignments (ce-memberwise), where it had taken the object's value; the code
+generator evaluates an implicit assignment too, refused before. `is_trivially_copyable` asks all four copy and move members and the destructor
+(trivially-copyable?), `is_trivially_constructible` and `is_trivially_assignable` the member the argument takes (nontrivial-member?): the copy
+constructor had answered for all of them, so std::vector moved such elements by memmove. Where g++ 15.2 and clang++ 23 differ, a class whose copy
+is defaulted and so deleted by a member, `struct { U u; CP(const CP &) = default; }`, is trivially copyable as clang++ has it. In the checker a member
+array of more than 256 elements whose class is not copied trivially is no constant. Rows: silent/implicit-move and silent/implicit-copy-constant.
+
+**A cast to a reference binds as a declaration does** (cpp-implicit-copies-1224; [expr.static.cast]/4, [expr.cast]/4). A static_cast or
+a C-style cast to a const lvalue or an rvalue reference, `(const unsigned &)i` of an int i, binds what `const unsigned &r(i);` binds: a
+temporary of the converted value for another scalar type or a class with a converting constructor, what a conversion function returns
+for a class that has one (cast-ref-operand). It had been the operand's own bytes: a later change of i showed, and `(const long &)i` read
+past it. The temporary lives as long as the reference it initializes, in constant evaluation too. The operand itself, as before: the
+same type but for qualifiers, a base or a derived class, a reference that is not const, and in a C-style cast whatever no declaration
+converts (an explicit constructor, an int as an enumeration, a pointer to another type). Row: silent/cast-ref-temporary (g++ 15.2's
+output, clang++ 23's too). Not judged: the checker takes a static_cast to a reference that no declaration makes,
+`static_cast<unsigned &>(i)`, which both compilers refuse.
+
 **A friend is an entity** (cpp-friends-1224), the same for the checker and the code generator, which had matched a friend function by its name alone
 (`n::is` counted as the befriended `::is`) and a friend class by its name. A friend function is known by its scope, the namespace or the class whose
 member it names, by being a template or not, by its parameter types, or for a template its function type with the template parameters by
@@ -36795,8 +36816,7 @@ exception that g++ and clang++ share: a class's field cast to a reference to its
 base, is the field itself (`const Q &r = static_cast<const Q &>(s.q);` binds it), while a cast to an lvalue reference to its base
 binds as a declaration does. A C-style cast of a class takes static_cast's rule (g++'s `(const Q &)s.d` a temporary, `(Q &)s.d`
 refused); `reinterpret_cast` takes the field, as g++ does, and so does a C-style cast of a scalar to a reference to its own
-type; to another scalar type, `(const unsigned &)s.d.i`, g++ makes a temporary of the converted value, where ours still binds
-the field (a99929's c05.cpp, its cure on cpp-implicit-copies-1224). A `?:` operand converted to its own class more qualified is
+type; to another scalar type it binds a temporary (above, cpp-implicit-copies-1224). A `?:` operand converted to its own class more qualified is
 bound directly (`y ? static_cast<const M &>(a.m) : a.m`, both compilers), while two packed lvalues of one type make a packed
 one. It also covers the
 range-based for's `auto &&__range`, a by-reference init-capture, and the parameter of `std::move`, `forward`, `as_const` and
@@ -36810,6 +36830,14 @@ values; main's bound the field in silence) or refuses them (-copy, -copy-local).
 refuses ("a member less aligned than its type", silent/packed-ref-temp.refused, g++'s run in its header). `decltype(take(s.i))`
 is taken still, the operand's binding not judged. diag.ae's earlier walk stays for the class copies sema does not make
 (ext/packed8.C, other/crash-4.C); a line both report counts once.
+
+**An implicit copy is judged alike by the checker and the code generator** (cpp-implicit-copies-1224; built as recommended, not ruled
+by the user). [class.copy.ctor]/14 copies each member as a declaration initializes it, so an implicit member that would bind a packed
+field to a constructor's parameter is marked in both modes (packed-bind's :packed-bad). The checker reports it at the class, once, where
+the member is used, as g++ does (cx-packed-bad!); it had called the copy deleted, at each use. Neither an unused one nor one a trait or a
+requirement asks about (`*cx-requirement*`, bound by template.ae's works?) is an error. A class whose members copy from `X(X &)` alone has
+the implicit copy `C(C &)`: unused it is no error, from a const object it is refused, and it runs each member's own constructor. Rows:
+checker-right/packed-copy-unused with wrong/packed-copy-used, -copy-of-member and copy-nonconst-from-const; silent/implicit-copy-nonconst.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
