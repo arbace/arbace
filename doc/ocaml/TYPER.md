@@ -1155,4 +1155,8 @@ Named limits; none of these was seen to crash or to print a wrong value:
   of many matches (typing-warnings' fragile_matching, over the 40 s given here as it was before);
 - **right programs refused**: an abbreviation that is its own argument without a constructor between (typing-misc's occur_check: a hole of
   OCaml's by its own comment); a dependent function whose module argument is omitted (typing-modular-explicits' general);
+  a type recursive through a functor's parameter that the argument makes the identity (`module F (X : sig type 'a t end) = struct type t =
+  [ `A of t X.t ] end  module M = F (struct type 'a t = 'a end)`: the typer's limit, named; older than this section);
+- printed otherwise than `ocamlc -i`, the verdicts right: the variable of a polytype in a type declaration (`'_`), the `!` of a private row's
+  parameter, and `[> `A ] -> int` for `M.t -> int` of a match on a private row's tag;
 - a record of floats or a constructor marked `[@@unboxed]` is a block all the same: only `Obj.tag` and `Obj.size` see it.
