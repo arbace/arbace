@@ -139,12 +139,17 @@
     (when-not (contains? (:slots @*top*) skey)
       (swap! *top* (fn [t] (-> t (assoc-in [:slots skey] (count (:forms t))) (update :forms conj [::slot skey])))))))
 
-(defn- fn-align-addr!
-  "cpp-words-2-1224 (ab0c's review): the address of a function GNU's aligned(N) aligns, taken as a value: refused by name, the core's
-  run (ci) placing no function at N -- its address a multiple of N in g++'s program, not in ours -- where a call alone is right."
-  [fid]
-  (when-let [a (:fn-align (sema/fnd fid))]
-    (fail :attr "the address of '" (:name (sema/fnd fid)) "', a function GNU's aligned(" a ") aligns (the core's run places no function at it)")))
+(defn- fn-align-cast!
+  "cpp-words-2-1224 (ab0c's j3): GNU's aligned(N) on a function is seen only when a function's address becomes an integer or an
+  object pointer, which the core's run (ci) places at no N: such a conversion of a function pointer, `from` to `to`, refused by
+  name in a unit that aligns a function; its address given to qsort, kept in a pointer and called, compiled (the IR's `align N`
+  and gcc's attribute right, ci's run the same values)."
+  [from to]
+  (let [fnp? #(and (abi/ptr? %) (abi/fn? (abi/unq (:to %))))]
+    (when (and (fnp? from) (not (fnp? to)) (not (abi/void? to)) (not= 'i1 (abi/llvm-type to true)))
+      (when-let [f (some (fn [[_ f]] (when (:fn-align f) f)) (sort-by key @sema/*fns*))]
+        (fail :attr "a function pointer converted to " (if (abi/ptr? to) "an object pointer" "an integer") " in a unit that aligns '"
+              (:name f) "' by GNU's aligned(" (:fn-align f) ") (the core's run places no function at it)")))))
 
 (defn- declare! [^String nm ret ps & {:keys [va nounwind pattrs weak]}]
   (when-not (contains? (:declared @*top*) nm)
@@ -1536,6 +1541,8 @@
 
 (defn- cast! [e]
   (let [from (abi/unq (:ty (:e e))) to (abi/unq (:ty e))]
+    ;; (cpp-words-2-1224, ab0c's j3)
+    (fn-align-cast! from to)
     (case (:ck e)
       ;; (cpp-headers-7-1224: an array prvalue discarded, `(void)AS{S(3), S(4)}`, materialized, its elements destroyed at the
       ;; full-expression's end)
@@ -2079,7 +2086,7 @@
     :cast (cast! e)
     :decay (emit-lv (:e e))
     ;; (cpp-s14: a function glvalue's decay, a reference to function's value: the reference's own address)
-    :fnaddr (if (:fn e) (do (fn-align-addr! (:fn e)) (want-fn! (:fn e))) (emit-lv (:e e)))
+    :fnaddr (if (:fn e) (want-fn! (:fn e)) (emit-lv (:e e)))
     :addr (emit-lv (:e e))
     :this (or (when (identical? (first *this-val*) *f*) (second *this-val*)) (val! (list 'load 'ptr ['ptr (:this-slot @*f*)] :align 8)))
     :unop (let [v (emit-rv (:e e)) t (:ty e)]
@@ -4226,8 +4233,8 @@
                                                                       ;; the lowering had refused as unknown globals)
                                                                       (or (global-addr-const (:id (:e e)) 0)
                                                                           (let [nm (static-name v)] (declare-extern-var! v nm) (gsym nm)))))))
-                                    :fnaddr (do (fn-align-addr! (:fn e)) (want-fn! (:fn e)))
-                                    :cast (case (:ck e)
+                                    :fnaddr (want-fn! (:fn e))
+                                    :cast (case (do (fn-align-cast! (abi/unq (:ty (:e e))) (abi/unq (:ty e))) (:ck e))  ; (cpp-words-2-1224, ab0c's j3)
                                             (:int :noop) (when-let [x (cv (:e e))] (if (number? x)
                                                                                      (let [bits (* 8 (abi/size-of tu))]
                                                                                        ;; (cpp-s14: the mask only below 64 bits: 1 << 63 less one overflowed, an int to
@@ -4418,8 +4425,8 @@
   (sema's :int marked :ice) or `if consteval` (a statement with its constant evaluation's branch, ::ce-alt), in itself or in
   the bodies of the functions it calls, by their ids (:fn): a constexpr variable's answer there would be the run time's, not
   the constant evaluation's [basic.start.static]/2 gives it. With `own-only` (cpp-words-2-1224), the bodies of the program's
-  own functions alone, a header's (the library's, whose two answers compute one value: char_traits' length, std::sort's
-  constant-evaluated path) not followed."
+  own functions alone, its own headers' too (ab0c's j5), a system header's (sema's system-header-node?: the library's, whose two
+  answers compute one value: char_traits' length, std::sort's constant-evaluated path) not followed."
   ([x] (reaches-consteval? x false))
   ([x own-only]
   (let [seen (atom #{})]
@@ -4431,7 +4438,7 @@
                                (when (and (integer? f) (not (@seen f)))
                                  (swap! seen conj f)
                                  (let [d (sema/fnd f)]
-                                   (when-not (and own-only (sema/header-node? (:node d)))
+                                   (when-not (and own-only (sema/system-header-node? (:node d)))
                                      (or (walk (:tbody d)) (walk (:tinits d)))))))
                              (some walk (vals x)))
                 (or (vector? x) (seq? x) (set? x)) (some walk x)
