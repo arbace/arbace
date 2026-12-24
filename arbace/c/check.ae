@@ -194,12 +194,25 @@
 (defn qual [t q] (if (= :array (:k t)) (assoc t :of (qual (:of t) q)) (update t :q (fnil conj #{}) q)))
 (defn quals [t] (if (= :array (:k t)) (quals (:of t)) (or (:q t) #{})))
 
+(defn- typeof-unq
+  "typeof_unqual's type: without its qualifiers and _Atomic, an array without its elements' but for their _Atomic (gcc's bugs 112841, 117781)."
+  [t]
+  (if (= :array (:k t))
+    (assoc t :of (let [e (:of t)] (cond (= :array (:k e)) (typeof-unq e) (contains? (quals e) :atomic) (qual (unq e) :atomic) :else (unq e))))
+    (unq t)))
+
 (defn- char-signed? [] (not (cx :unsigned-char)))
 
 (defn enum-under
   "An enumerated type's compatible integer type."
   [t]
   (let [^HashMap r (:rec t)] (or (.get r :under) t-uint)))
+
+(defn bool-type?
+  "Whether t is _Bool or an enumeration whose underlying type it is (C23's `enum E : bool`, enum-bool-1224): a value enters either as
+  v != 0, and is not cut to a width."
+  [t]
+  (let [t (unq t)] (or (= :bool (:k t)) (and (= :enum (:k t)) (some? (:rec t)) (= :bool (:k (unq (enum-under t))))))))
 
 (defn int-type? [t] (let [k (:k t)] (or (contains? int-info k) (= k :bitint) (= k :enum))))
 (defn float-type? [t] (contains? float-rank (:k t)))
@@ -230,7 +243,7 @@
   "An integer value converted to the integer type `t` (two's complement, modulo its width)."
   [v t]
   (when (some? v)
-    (if (= :bool (:k (unq t)))
+    (if (bool-type? t)
       (if (zero? v) 0 1)
       (let [[bits signed] (int-bits t)
             b (biginteger v)
@@ -371,18 +384,19 @@
 
 (defn- mcompat?
   "Compatibility of two struct members' types (C23 6.2.7 with GNU's variable and zero-length arrays): tagless records by
-  their members, variable-length arrays by their elements, [] as [0]."
-  [a b]
-  (let [a (if (:q a) a a) ka (:k a) kb (:k b)]
+  their members where the member is an anonymous one (`anon`; gcc's tagged_types_tu_compatible_p: two types without a tag are
+  otherwise two), variable-length arrays by their elements, [] as [0]."
+  [a b anon]
+  (let [ka (:k a) kb (:k b)]
     (cond
-      (and (#{:struct :union} ka) (= ka kb) (nil? (.get ^HashMap (:rec a) :tag)) (nil? (.get ^HashMap (:rec b) :tag))
+      (and anon (#{:struct :union} ka) (= ka kb) (nil? (.get ^HashMap (:rec a) :tag)) (nil? (.get ^HashMap (:rec b) :tag))
            (.get ^HashMap (:rec a) :complete) (.get ^HashMap (:rec b) :complete))
       (let [ma (.get ^HashMap (:rec a) :members) mb (.get ^HashMap (:rec b) :members)]
         (and (= (count ma) (count mb))
-             (every? true? (map (fn [x y] (and (= (:name x) (:name y)) (= (:bits x) (:bits y)) (mcompat? (:t x) (:t y)))) ma mb))))
+             (every? true? (map (fn [x y] (and (= (:name x) (:name y)) (= (:bits x) (:bits y)) (mcompat? (:t x) (:t y) (nil? (:name x))))) ma mb))))
       (and (= :ptr ka) (= :ptr kb)) (compatible? a b)
       (and (= :array ka) (= :array kb))
-      (and (= (quals a) (quals b)) (mcompat? (:of a) (:of b))
+      (and (= (quals a) (quals b)) (mcompat? (:of a) (:of b) false)
            (or (:vla a) (:vla b) (= (or (:n a) 0) (or (:n b) 0))))
       :else (compatible? a b))))
 
@@ -400,6 +414,30 @@
               (boolean (some (fn [m] (let [mt (:t m)] (compatible? (if (= :array (:k mt)) mt (unq mt)) o)))
                              (.get r :members)))))))
 
+(declare compatible?)
+
+(defn- promoted "The unqualified type `p` after the default argument promotions, as gcc's check of an old-style parameter makes them." [p]
+  (let [p (unq p)] (case (:k p) (:bool :char :schar :uchar :short :ushort) t-int :float t-double p)))
+
+(defn- atomic-as? [p q] (= (contains? (quals p) :atomic) (contains? (quals q) :atomic)))
+
+(defn- self-promoting?
+  "Whether the prototype `t` agrees with a declarator without one (C17 6.7.6.3p15; gcc's self_promoting_args_p): no ellipsis, and no
+  parameter the default argument promotions change; and with the parameters of `old`, an old-style definition's, promoted."
+  [t old]
+  (and (not (:variadic t))
+       (not-any? #(#{:float :bool :char :schar :uchar :short :ushort} (:k (unq %))) (:params t))
+       (or (empty? (:params old))
+           (and (= (count (:params t)) (count (:params old))) (not-any? #(contains? (quals %) :atomic) (concat (:params t) (:params old)))
+                (every? true? (map #(compatible? (unq %1) (promoted %2)) (:params t) (:params old)))))))
+
+(defn- old-style-as?
+  "Whether the old-style definition `d` has the parameters of the prototype `t` that stands before it, each as it is written or promoted
+  (GNU's `int f (float, int); int f (x, y) float x; char y; {}`)."
+  [t d]
+  (and (seq (:params d)) (= (count (:params t)) (count (:params d)))
+       (every? true? (map #(and (atomic-as? %1 %2) (or (compatible? (unq %1) (unq %2)) (compatible? (unq %1) (promoted %2)))) (:params t) (:params d)))))
+
 (defn compatible?
   "Type compatibility (6.2.7), qualifiers compared."
   [a b]
@@ -414,14 +452,18 @@
         :ptr (compatible? (:to a) (:to b))
         :array (and (compatible? (:of a) (:of b)) (or (nil? (:n a)) (nil? (:n b)) (:vla a) (:vla b) (= (:n a) (:n b))))
         :fn (and (compatible? (unq (:ret a)) (unq (:ret b)))
-                 (or (not (:proto a)) (not (:proto b))
-                     (and (= (count (:params a)) (count (:params b))) (= (boolean (:variadic a)) (boolean (:variadic b)))
-                          (every? true? (map (fn [p q] (let [p (unq p) q (unq q)]
-                                                                         (or (compatible? p q) (union-param-match? p q) (union-param-match? q p))))
+                 (or (and (not (:proto a)) (not (:proto b)))
+                     (and (not (:proto a)) (self-promoting? b a))
+                     (and (not (:proto b)) (or (self-promoting? a b) (old-style-as? a b)))
+                     (and (:proto a) (:proto b) (= (count (:params a)) (count (:params b))) (= (boolean (:variadic a)) (boolean (:variadic b)))
+                          (every? true? (map (fn [p q] (let [at (= (contains? (quals p) :atomic) (contains? (quals q) :atomic)) p (unq p) q (unq q)]
+                                                                         (and at (or (compatible? p q) (union-param-match? p q) (union-param-match? q p)))))
                                              (:params a) (:params b))))))
         (:struct :union :enum) (let [^HashMap ra (:rec a) ^HashMap rb (:rec b)]
                                  (or (identical? ra rb)
                                      (and (= (.get ra :tag) (.get rb :tag)) (some? (.get ra :tag))
+                                          ;; before C23 two declared in one unit are two types (gcc's comptypes_internal, flag_isoc23)
+                                          (or (c23?) (identical? (.get ra :scope) (.get rb :scope)))
                                           (if (and (.get ra :complete) (.get rb :complete))
                                             ;; C23 (6.2.7): the same members, of compatible types (self-references cut off);
                                             ;; enumerations: the same constants and values, and a fixed underlying type the same (CS152)
@@ -434,7 +476,7 @@
                                                  (or (> (long *compat-depth*) 2)
                                                      (binding [*compat-depth* (inc (long *compat-depth*))]
                                                        (every? true? (map (fn [x y] (and (= (:bits x) (:bits y)) (= (boolean (:mpacked x)) (boolean (:mpacked y))) (= (:align x) (:align y))
-                                                                     (mcompat? (:t x) (:t y))))
+                                                                     (mcompat? (:t x) (:t y) (nil? (:name x)))))
                                                                           (.get ra :members) (.get rb :members))))))
                                             (identical? (.get ra :scope) (.get rb :scope))))))
         :bitint (and (= (:n a) (:n b)) (= (boolean (:u a)) (boolean (:u b))) (= (some? (:bitfield a)) (some? (:bitfield b))))
@@ -442,6 +484,102 @@
         ;; one vector type for each element type and count (gcc makes `char`'s and `signed char`'s two; c-front-silent-1224)
         :vector (and (= (:n a) (:n b)) (compatible? (unq (:of a)) (unq (:of b))))
         true))))
+
+;; ---------------------------------------------------------------------------------------------
+;; The composite type (6.2.7; c-composite-1224): gcc's composite_type_internal
+
+(declare vla-struct?)
+
+(defn- sized-by-first?
+  "Whether the composite of two arrays has the first one's size (gcc's use1): it has one, and the other none (or [0]'s, GNU's) or a
+  variable one, or its own is constant."
+  [a b]
+  (boolean (and (or (:n a) (:vla a))
+                (or (:vla b) (= 0 (or (:n b) 0)) (not (:vla a))))))
+
+(defn- union-param
+  "Of two parameters' unqualified types, of which one is a union with a member of the other's type, that other one (gcc's
+  composite_type_internal: `wait (union wait *)` preferred to the transparent union of it); else nil."
+  [p q]
+  (let [memb? (fn [u o] (and (= :union (:k u)) (not (and (= :union (:k o)) (identical? (:rec u) (:rec o))))
+                             (some #(compatible? (if (= :array (:k (:t %))) (:t %) (unq (:t %))) o) (.get ^HashMap (:rec u) :members))))]
+    (cond (memb? p q) q (memb? q p) p)))
+
+(defn- vm-first?
+  "Of two compatible structures of which a member is variably modified, whether the first stands for their composite: the builder has
+  such a structure's layout by its own definition (CS106), so none is made. The variably modified one when only one is, except one of a
+  member of variable size beside one of a constant size (gnu23-tag-composite-3 and -5)."
+  [a b]
+  (not (or (and (vm-type? b) (not (vm-type? a)))
+           (and (vla-struct? a) (not (vla-struct? b)) (not (vm-type? b))))))
+
+(defn- adds?
+  "Whether the composite of the compatible types `a` and `b` says more than `a`: a size, parameters, an enumeration where a has its
+  integer type. `seen`, the pairs of structures already asked, those that refer to themselves too."
+  [a b ^IdentityHashMap seen]
+  (let [ka (:k a) kb (:k b)]
+    (boolean
+      (cond
+        (identical? a b) false
+        (not= ka kb) (= :enum kb)
+        :else
+        (case ka
+          :ptr (adds? (:to a) (:to b) seen)
+          :array (or (and (not (sized-by-first? a b)) (some? (or (:n b) (:vla b)))) (adds? (:of a) (:of b) seen))
+          :fn (or (adds? (:ret a) (:ret b) seen)
+                  (and (:proto b) (not (:proto a)))
+                  (and (:proto a) (:proto b)
+                       (some true? (map (fn [p q] (let [p (unq p) q (unq q)]
+                                                    (if-let [x (union-param p q)] (not (identical? x p)) (adds? p q seen))))
+                                        (:params a) (:params b)))))
+          (:struct :union)
+          (let [^HashMap ra (:rec a) ^HashMap rb (:rec b)]
+            (cond
+              (or (identical? ra rb) (some #(identical? rb %) (.get seen ra))) false
+              (not (and (.get ra :complete) (.get rb :complete))) false
+              (or (vm-type? a) (vm-type? b)) (not (vm-first? a b))
+              :else (do (.put seen ra (cons rb (.get seen ra)))
+                        (some true? (map (fn [x y] (adds? (:t x) (:t y) seen)) (.get ra :members) (.get rb :members))))))
+          false)))))
+
+(defn- merge-types
+  "The composite of the compatible types `a` and `b`, of a's qualifiers: `a` itself where b adds nothing to it, else `b` where a adds
+  nothing to that. `made`, the structures under construction and theirs, [a's b's its own], which a member's pointer back finds."
+  [a b made]
+  (cond
+    (not (adds? a b (IdentityHashMap.))) a
+    (and (not (adds? b a (IdentityHashMap.))) (= (quals a) (quals b))) b
+    :else
+    (case (:k a)
+      :ptr (assoc a :to (merge-types (:to a) (:to b) made))
+      :array (assoc (if (or (sized-by-first? a b) (not (or (:n b) (:vla b)))) a b) :of (merge-types (:of a) (:of b) made))
+      :fn (let [ret (merge-types (:ret a) (:ret b) made)]
+            (cond (not (:proto b)) (assoc a :ret ret)
+                  (not (:proto a)) (assoc b :ret ret)
+                  :else (assoc a :ret ret
+                               :params (mapv (fn [p q] (let [u (unq p) v (unq q)]
+                                                         (or (union-param u v) (if (adds? u v (IdentityHashMap.)) (merge-types u v made) p))))
+                                             (:params a) (:params b)))))
+      (:struct :union)
+      (let [^HashMap ra (:rec a) ^HashMap rb (:rec b)
+            own (some (fn [[x y n]] (when (and (identical? x ra) (identical? y rb)) n)) made)]
+        (cond
+          own (assoc a :rec own)
+          (or (vm-type? a) (vm-type? b)) (reduce qual (unq b) (quals a))
+          ;; its layout is a's: a member's composite has the member's size and alignment
+          :else (let [n (HashMap. ra) made (cons [ra rb n] made)]
+                  (.put n :members (mapv (fn [x y] (assoc x :t (merge-types (:t x) (:t y) made))) (.get ra :members) (.get rb :members)))
+                  (assoc a :rec n))))
+      ;; an enumeration's integer type and it
+      (reduce qual (unq b) (quals a)))))
+
+(defn- composite
+  "The composite of a redeclaration's type `new` with the earlier one's (6.2.7), with gcc's -Wpedantic pedwarn of a union parameter
+  that stands for a member's type."
+  [old new]
+  (when (and (= :fn (:k old)) (= :fn (:k new)) (:proto old) (:proto new) (some true? (map #(some? (union-param (unq %1) (unq %2))) (:params old) (:params new))))
+    (pedwarn! "function types not truly compatible in ISO C"))
+  (merge-types new old nil))
 
 ;; conversions (6.3)
 
@@ -1392,14 +1530,15 @@
   \"underspecified 'X' referenced in its initializer\" for a use of it there, whatever an outer scope declares."
   nil)
 
-(def ^:private ^:dynamic *tag-alone* "Whether a declaration of a structure's or union's tag alone is checked." false)
+(def ^:private ^:dynamic *tag-alone* "Whether a declaration of a structure's or union's tag alone, without a storage class (gcc: \"does not redeclare tag\"), is checked." false)
 
 (defn- tag-ref
   "The tag `kind tag` referenced, declared in the current scope when not visible (or when `here`)."
   [kind ^String tag here]
-  (let [found (if here (.get ^HashMap (:tags (top-scope)) tag) (lookup-tag tag))]
-    ;; 6.7.3.4p3: a tag names one kind of type; a declaration of the tag alone (`union A;`, *tag-alone*) declares its own in an inner block
-    (when (and found (not= kind (.get ^HashMap found :kind)) (or (not *tag-alone*) (identical? found (block-tag tag nil)))
+  (let [found (cond here (.get ^HashMap (:tags (top-scope)) tag) *tag-alone* (block-tag tag nil) :else (lookup-tag tag))]
+    ;; 6.7.3.4p3: a tag names one kind of type; a declaration of the tag alone (`union A;`, *tag-alone*) declares its own in an
+    ;; inner block (c-composite-1224: `struct A;` gave the outer A, so the block's pointers to it had the outer one's size)
+    (when (and found (not= kind (.get ^HashMap found :kind))
                (not (and (= :enum kind) (identical? found (.get ^HashMap (:tags (top-scope)) tag))))) ; (check-enum's own)
       (err! (str "'" tag "' defined as wrong kind of tag")))
     (if (and found (= kind (.get ^HashMap found :kind)))
@@ -1835,9 +1974,9 @@
         bit-int (do (feat! :cc-bitint) {:k :bitint :n (bitint-width a false)})
         unsigned-bit-int (do (feat! :cc-bitint) {:k :bitint :n (bitint-width a true) :u true})
         typeof (let [r (unevaluated (comp vm-type? unq :t) (ex a))] (when (bit-field? r) (err! "'typeof' applied to a bit-field")) (or (:t r) t-invalid))
-        typeof-unqual (let [r (unevaluated (comp vm-type? unq :t) (ex a))] (when (bit-field? r) (err! "'typeof_unqual' applied to a bit-field")) (unq (or (:t r) t-invalid)))
+        typeof-unqual (let [r (unevaluated (comp vm-type? unq :t) (ex a))] (when (bit-field? r) (err! "'typeof_unqual' applied to a bit-field")) (typeof-unq (or (:t r) t-invalid)))
         typeof-type (parse-type a)
-        typeof-unqual-type (unq (parse-type a))
+        typeof-unqual-type (typeof-unq (parse-type a))
         c/id (parse-type (symbol a))
         (do (err! (str "unknown type form " (pr-str h))) t-invalid)))
     :else t-invalid))
@@ -2021,7 +2160,7 @@
     (when (and body *tag-context*) (err! (str "'" (name kind) " " (or tag "<anonymous>") "' defined in " *tag-context*)))
     (if (nil? body)
       {:k kind :rec (if tag (tag-ref kind tag false) (new-rec kind nil))}
-      (let [^HashMap here (when tag (.get ^HashMap (:tags (top-scope)) tag))
+      (let [^HashMap here (when tag (block-tag tag nil)) ; a tag declared before a statement of the block too
             ;; C23 (6.7.3.3): a complete tag defined again in its scope is the same type when the contents are the
             ;; same; the body is then read against the existing type (its own tag names it), else gcc's error
             nested (and here (= kind (.get here :kind)) (or (.get here :defining) (.get here :redefining)))
@@ -2580,7 +2719,7 @@
   hold): gcc does not fold it outside a static initializer."
   [x t]
   (let [t (unq t)]
-    (boolean (and (int-type? t) (not= :bool (:k t)) (or (instance? Double x) (instance? java.math.BigDecimal x))
+    (boolean (and (int-type? t) (not (bool-type? t)) (or (instance? Double x) (instance? java.math.BigDecimal x))
                   (nil? (fix-val x t false))))))
 
 (defn- conv-val
@@ -2595,7 +2734,7 @@
                               (cond
                                 ;; 6.3.1.2: to bool, 0 when the value compares equal to 0, else 1 (a NaN and an infinity
                                 ;; too); never truncated first ((bool)0.5 is 1, queue 173)
-                                (= :bool (:k t)) (if (instance? Double v) (if (zero? (double v)) 0 1) (if (zero? (.signum ^java.math.BigDecimal v)) 0 1))
+                                (bool-type? t) (if (instance? Double v) (if (zero? (double v)) 0 1) (if (zero? (.signum ^java.math.BigDecimal v)) 0 1))
                                 ;; queue 814 (review 814's H1): gcc's folding, saturated in a static initializer, else none
                                 ;; out of range (until then: wrapped modulo 2^w, which neither gcc's fold nor its run gives)
                                 :else (fix-val v t)))
@@ -2619,7 +2758,7 @@
     (cond
       (and ld (int-type? ut)) (do (feat! :cc-float-fold)
                                   ;; queue 814 (ported at the merge): out of range, gcc's folding (fix-val)
-                                  [(if (= :bool k) (if (zero? (.signum ld)) 0 1) (fix-val ld ut)) nil])
+                                  [(if (bool-type? ut) (if (zero? (.signum ld)) 0 1) (fix-val ld ut)) nil])
       (and ld (binary-formats k)) [(let [d (double (round-big ld k))] (if (and (zero? d) (res-neg? r)) -0.0 d)) nil]
       (wide-formats k) (let [e (wide-exact r k)]
                          [(if e (exact-double e (res-neg? r)) (conv-val (:v r) t)) e])
@@ -3371,7 +3510,7 @@
       ;; C23 6.5.15: a nullptr_t operand pairs with a pointer or another nullptr_t only (a null pointer constant does not help)
       (and (not= :nullptr (:k ta)) (not= :nullptr (:k tb)) (arith-type? ta) (arith-type? tb))
       (usual (promote ta (:bits ra)) (promote tb (:bits rb)))
-      (and (record-type? ta) (compatible? ta tb)) ta
+      (and (record-type? ta) (compatible? ta tb)) (merge-types ta tb nil)
       (and (or (= :nullptr (:k ta)) (= :nullptr (:k tb))) (not (and (= :nullptr (:k ta)) (= :nullptr (:k tb))))
            (not (ptr-type? ta)) (not (ptr-type? tb)) (not (#{:invalid :void} (:k ta))) (not (#{:invalid :void} (:k tb))))
       (do (err! "type mismatch in conditional expression") ta)
@@ -3395,20 +3534,13 @@
             ua (unq-elem ea) ub (unq-elem eb)]
         (cond
           (or (= :invalid (:k ua)) (= :invalid (:k ub))) ta
-          (void-type? ua) (ptr (cond-> t-void (seq q) (assoc :q q)))
-          (void-type? ub) (ptr (cond-> t-void (seq q) (assoc :q q)))
+          ;; _Atomic void is no void here (gcc.dg/c11-atomic-3.c)
+          (and (void-type? ua) (not (:atomic (quals ea)))) (ptr (cond-> t-void (seq q) (assoc :q q)))
+          (and (void-type? ub) (not (:atomic (quals eb)))) (ptr (cond-> t-void (seq q) (assoc :q q)))
           ;; 6.5.15 p6: pointers to qualified or unqualified versions of compatible types give a pointer to the composite
           ;; type with the qualifiers of both (CS141); else gcc's "pointer type mismatch"
-          ;; C23 6.2.7's composite of two compatible structures or unions, as far as ci models it: the variably modified
-          ;; one when only one is (gcc's composite_type_internal takes each member's composite: char (*)[] and char
-          ;; (*)[n] give char (*)[n]; gnu23-tag-composite-3, CS106)
-          (or (compatible? ua ub) (compatible-ptr-targets? ua ub))
-          ;; and a member of constant size over one of variable size (char [2] and char [n] give char [2]: gnu23-tag-composite-5)
-          (ptr (reduce qual (if (and (record-type? ua) (record-type? ub) (not (identical? (:rec ua) (:rec ub)))
-                                     (or (and (vm-type? ub) (not (vm-type? ua)))
-                                         (and (vla-struct? ua) (not (vla-struct? ub)) (not (vm-type? ub)))))
-                              ub ua)
-                       q))
+          (and (= (contains? (quals ea) :atomic) (contains? (quals eb) :atomic)) (or (compatible? ua ub) (compatible-ptr-targets? ua ub)))
+          (ptr (reduce qual (if (compatible? ua ub) (merge-types ua ub nil) ua) q))
           :else (do (when (int-conv-error?) (err! "pointer type mismatch in conditional expression")) (ptr (reduce qual ua q)))))
       ;; an integer that is no null pointer constant: gcc 14+'s -Wint-conversion permerror, the pointer's type kept
       (or (ptr-type? ta) (ptr-type? tb))
@@ -4825,8 +4957,8 @@
                        (and (record-type? dt) (record-type? st) (compatible? dt st))
                        @transparent?))
               :else (or (and (ptr-type? dt) (or (float-type? st) (complex-type? st)))
-                        ;; (an enumeration takes no pointer in any mode; an integer's is a permerror, ptr-conv!)
-                        (and (ptr-type? st) (or (float-type? dt) (complex-type? dt) (and (= :enum kd) (not (:builtin-call rs)))))))]
+                        ;; (an enumeration takes no pointer in any mode, but for one over bool; an integer's is a permerror, ptr-conv!)
+                        (and (ptr-type? st) (or (float-type? dt) (complex-type? dt) (and (= :enum kd) (not (bool-type? dt)) (not (:builtin-call rs)))))))]
     (cond
       (= :void no?) "void value not ignored as it ought to be"
       (not no?) nil
@@ -5025,7 +5157,7 @@
                            (and (contains? int-info ks) (not= :bool ks))
                            (when-not (= (size t) (size st)) (str "cannot convert a value of type '" (tstr st) "' to vector type '" (tstr t) "' which has different size"))
                            :else "cannot convert value to a vector")
-      (= :bool kt) (cond (record-type? st) (str "used " (name ks) " type value where scalar is required")
+      (bool-type? t) (cond (record-type? st) (str "used " (name ks) " type value where scalar is required")
                          (= :vector ks) "used vector type where scalar is required")
       (ptr-type? t) (when-not (or (int-type? st) (ptr-type? st) (= :nullptr ks)) "cannot convert to a pointer type")
       (int-type? t) (cond (record-type? st) "aggregate value used where an integer was expected"
@@ -5050,12 +5182,14 @@
   "Item 382's fix-up (decision 86, gcc 15.2's answer data/885b b28; the dg rows c23-constexpr-1.c, gnu23-constexpr-1.c): the
   element of the initializer `els` (an init form's elements, a compound literal's) of a struct or union of type t that
   initializes its member mn, the last one that does: [form member-type], [nil member-type] for a struct's member no element
-  initializes (zero); nil when unknown (a nested designator, an array's, brace elision, a union's other member)."
-  [t els ^String mn]
+  initializes (zero); nil when unknown (a nested designator, an array's, brace elision, a union's other member). An element of
+  the member's own structure type (`rs`, the elements' results) gives all of it."
+  [t els ^String mn ^IdentityHashMap rs]
   (let [ut (unq t)
         ms (when (and (#{:struct :union} (:k ut)) (:rec ut)) (vec (.get ^HashMap (:rec ut) :members)))
         k (when ms (first (keep-indexed (fn [j m] (when (= mn (:name m)) j)) ms)))
-        agg? (fn [m] (#{:struct :union :array} (:k (unq (:t m)))))]
+        agg? (fn [m] (#{:struct :union :array} (:k (unq (:t m)))))
+        whole? (fn [m e] (let [r (some-> rs (.get e))] (and r (record-type? (unq (:t r))) (compatible? (unq (:t r)) (unq (:t m))))))]
     (when k
       (loop [els (seq els) i 0 found ::none]
         (if els
@@ -5064,7 +5198,7 @@
             (keyword? e) (recur (next els) (or (first (keep-indexed (fn [j m] (when (= (name e) (:name m)) j)) ms)) (count ms)) found)
             (and (seq? e) ('#{at c/embed} (first e))) nil
             :else (let [m (nth ms i nil)]
-                    (when (and m (or (not (agg? m)) (and (seq? e) ('#{init compound-lit} (first e)))))
+                    (when (and m (or (not (agg? m)) (and (seq? e) ('#{init compound-lit} (first e))) (whole? m e)))
                       (recur (next els) (if (= :union (:k ut)) (count ms) (inc i)) (if (= i k) e found))))))
           (cond (not= found ::none) [found (:t (nth ms k))]
                 (= :struct (:k ut)) [nil (:t (nth ms k))]
@@ -5078,12 +5212,14 @@
     (symbol? x) (let [e (lookup (name x))]
                   (when (and e (= :obj (:kind e)) (:constexpr (:m e)) (:cinit e)) [(:cinit e) (:t e) (:cres e)]))
     (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-") (= 2 (count x)))
-    (when-let [[i t rs] (cx-init (second x))]
+    (when-let [[i t rs] (let [[i _ ^IdentityHashMap rs :as f] (cx-init (second x))
+                              en (when (symbol? i) (:entry (some-> rs (.get i))))]
+                          (if (symbol? i) (when (and (:constexpr (:m en)) (:cinit en)) [(:cinit en) (:t en) (:cres en)]) f))]
       (let [mn (subs (name (first x)) 2)]
         (cond
           (nil? i) (when-let [mm (member (unq t) mn)] (when (= :struct (:k (unq t))) [nil (:t mm) rs]))
-          (and (seq? i) (= 'init (first i))) (when-let [[e mt] (cx-element t (rest i) mn)] [e mt rs])
-          (and (seq? i) (= 'compound-lit (first i))) (when-let [[e mt] (cx-element t (drop 2 i) mn)] [e mt rs])
+          (and (seq? i) (= 'init (first i))) (when-let [[e mt] (cx-element t (rest i) mn rs)] [e mt rs])
+          (and (seq? i) (= 'compound-lit (first i))) (when-let [[e mt] (cx-element t (drop 2 i) mn rs)] [e mt rs])
           :else nil)))
     :else nil))
 
@@ -5092,7 +5228,7 @@
   constant's member is one), nil when unknown: its element's (0 for one no element initializes), converted to t."
   [x t]
   (let [ut (unq t)]
-    (when (and (int-type? ut) (not= :bool (:k ut)))
+    (when (and (int-type? ut) (not (bool-type? ut)))
       (when-let [[e _ ^IdentityHashMap rs] (cx-init x)]
         (let [v (cond (nil? e) 0
                       (or (number? e) (char? e)) (:v (lit-type e))
@@ -5355,7 +5491,7 @@
                                                       els (when (seq? i) (case (first i) init (rest i) compound-lit (drop 2 i) nil))]
                                                   (if (nil? els)
                                                     :any
-                                                    (if-let [[e mt] (cx-element t els mn)]
+                                                    (if-let [[e mt] (cx-element t els mn nil)]
                                                       (when (some? e) {:ini e :t mt :rs (:rs rd)})
                                                       (when-not (= :union (:k ut)) :any))))
                                       :else nil))))]
@@ -5518,7 +5654,7 @@
           (cond (= :void (:k t)) nil
                 (= :num (:k x)) (assoc num :v (if (some? (:v r)) (:v r) (when (number? (:v x)) (first (conv-res (assoc (res-of b) :v (:v x)) t)))))
                 (ptr-type? t) x
-                (= :bool (:k t)) (when-not (:weak (:at x)) (assoc num :v 1))
+                (bool-type? t) (when-not (:weak (:at x)) (assoc num :v 1))
                 (int-type? t) (when (= 64 (long (first (int-bits t)))) x)
                 :else nil)))
       (or (some? (:v r)) (:ld r) (:dec r)) (assoc num :v (:v r))
@@ -5615,7 +5751,7 @@
               (cond
                 (and (seq? e) (= 'init (first e))) (doseq [x (rest e)] (leaf x nil false))
                 (or (keyword? e) (and (seq? e) (#{'at 'c/embed} (first e))) (number? e) (char? e)
-                    (and (string? e) (not= :bool (:k (unq (or dt (.get ^IdentityHashMap @walked e) t-int)))))) nil
+                    (and (string? e) (not (bool-type? (or dt (.get ^IdentityHashMap @walked e) t-int))))) nil
                 ;; a compound literal's value is its list's (one of static storage was asked itself)
                 (and (seq? e) (= 'compound-lit (first e)) (or (not= :array (:k (unq (:t (res-of e))))) (and top (= :array (:k (unq t))))))
                 (when-not (or (file-scope?) (:static (meta e))) (binding [*fold-arg* true] (doseq [x (drop 2 e)] (leaf x nil false)))) ; gcc folds no const object there
@@ -5624,13 +5760,13 @@
                   (cond
                     (nil? c) (no! e "initializer element is not constant")
                     ;; whether an address is null: an object's or a function's own is not, a part's, a string's or a weak symbol's is not asked
-                    (and (= :at (:k c)) (= :bool (:k (unq (or dt (.get ^IdentityHashMap @walked e) t-long)))))
+                    (and (= :at (:k c)) (bool-type? (or dt (.get ^IdentityHashMap @walked e) t-long)))
                     (when (or (:part (:at c)) (:str (:at c)) (:weak (:at c)) (int-type? (unq (:t (res-of e)))))
                       (no! e "initializer element is not computable at load time"))
                     ;; an address as an integer, to a narrower one
                     (and (= :at (:k c)) (int-type? (unq (:t (res-of e)))))
                     (let [dt (unq (or dt (.get ^IdentityHashMap @walked e) t-long))]
-                      (when-not (or (ptr-type? dt) (#{:struct :union :array} (:k dt)) (and (int-type? dt) (not= :bool (:k dt)) (= 64 (long (first (int-bits dt))))))
+                      (when-not (or (ptr-type? dt) (#{:struct :union :array} (:k dt)) (and (int-type? dt) (not (bool-type? dt)) (= 64 (long (first (int-bits dt))))))
                         (no! e "initializer element is not computable at load time")))))))]
       (leaf init (when-not (and (seq? init) (= 'init (first init))) t) true)
       (not @bad))))
@@ -5795,7 +5931,7 @@
                          ut (unq t)
                          ;; queue 838's fix round (H1, ported at task 892's merge): an address constant cast to an
                          ;; integer type, its value
-                         v (if (and (nil? v) (int-type? ut) (not= :bool (:k ut))) (some-> (pv-of r) (conv-val t)) v)
+                         v (if (and (nil? v) (int-type? ut) (not (bool-type? ut))) (some-> (pv-of r) (conv-val t)) v)
                          cv (when (= :complex (:k ut))
                               (cond (:cv r) (complex-pcv (first (:cv r)) (second (:cv r)) (:of ut))
                                     (and (some? (:v r)) (not= :complex (:k (unq (:t r))))) (complex-cv r (lit-type 0) (:of ut))))]
@@ -6029,28 +6165,6 @@
     (if-let [n (init-count (:of t) init)] (vary-meta (assoc t :n (long n)) assoc :c/counted true) t)
     t))
 
-(defn- composite
-  "The composite of a redeclaration's type with the earlier one's (6.2.7): arrays' sizes, prototypes."
-  [old new]
-  (cond
-    (and (= :array (:k old)) (= :array (:k new))) (if (and (nil? (:n new)) (:n old)) (assoc new :n (:n old)) new)
-    (and (= :fn (:k old)) (= :fn (:k new)) (not (:proto new)) (:proto old)) old
-    ;; gcc's composite_type: a union parameter one of whose members is the other's type gives the other's type
-    ;; (`wait (union wait *)` preferred), with -Wpedantic's pedwarn
-    (and (= :fn (:k old)) (= :fn (:k new)) (:proto old) (:proto new) (= (count (:params old)) (count (:params new)))
-         (compatible? old new))
-    (let [mv (fn [t] (if (= :array (:k t)) t (unq t)))
-          pick (fn [p q] ; p old's, q new's
-                 (let [up (unq p) uq (unq q)
-                       memb? (fn [u o] (and (= :union (:k u)) (not (identical? (:rec u) (:rec o)))
-                                            (some #(compatible? (mv (:t %)) o) (.get ^HashMap (:rec u) :members))))]
-                   (cond
-                     (memb? up uq) (do (pedwarn! "function types not truly compatible in ISO C") q)
-                     (memb? uq up) (do (pedwarn! "function types not truly compatible in ISO C") p)
-                     :else q)))]
-      (assoc new :params (mapv pick (:params old) (:params new))))
-    :else new))
-
 (def ^:private spec-modifiers #{"long" "short" "signed" "__signed" "__signed__" "unsigned" "_Complex" "__complex" "__complex__" "_Sat"})
 
 (defn- bad-specs-msg
@@ -6081,6 +6195,11 @@
         (cond (and (:static m) (= :x pl)) (err! (str "static declaration of '" n "' follows non-static declaration"))
               (and (= :obj kind) (not (:static m)) (not (:extern m)) (= :i pl)) (err! (str "non-static declaration of '" n "' follows static declaration")))
         (and (= :obj kind) (:extern m) (= :n pl)) (err! (str "extern declaration of '" n "' follows declaration with no linkage"))))))
+
+(defn- constexpr-as-const
+  "The type `t` of a declaration with the specifiers `m`: const when they say constexpr (6.7.2p13), which the entry's own type leaves out."
+  [m t]
+  (if (:constexpr m) (qual t :const) t))
 
 (defn- declare-object!
   "A declared object or function: entered in its scope, its d annotation written."
@@ -6119,23 +6238,35 @@
             (feat! :cc-redeclared)
             (when-let [^java.util.Set fs (:feats prev)] (.add fs :cc-redeclared)))
         ;; a block-scope extern redeclares the file scope's identifier (6.2.2)
+        linked (and (not (file-scope?)) (not param) (or (:extern m) (and (= :fn kind) (not (:auto m)) (not (:static m)) (not (:c/nested m)))))
         prev* (or (when (and prev (#{:obj :fn} (:kind prev))) prev)
-                  (when (and (:extern m) (not (file-scope?)))
+                  (when linked
                     (let [^ArrayList sc (cx :scopes) p (.get ^HashMap (:ord (.get sc 1)) n)]
                       (when (and p (#{:obj :fn} (:kind p))) p))))
         tyof? (fn [mm] (or (:c/auto-type mm) (:auto mm)
                            (some #{'typeof 'typeof-type 'typeof-unqual 'typeof-unqual-type} (tree-seq coll? seq (:tag mm)))))
         _ (when (and prev* (not param) (not dk) (not (tyof? m)) (not (tyof? (:m prev*)))
-                     (not (compatible? (if (:constexpr (:m prev*)) (qual (:t prev*) :const) (:t prev*)) (if (:constexpr m) (qual t :const) t)))
+                     (not (compatible? (constexpr-as-const (:m prev*) (:t prev*)) (constexpr-as-const m t)))
                      (not= :invalid (:k (:t prev*))) (not= :invalid (:k t)))
             (err! (str "conflicting types for '" n "'")))
         _ (when-not (or param dk) (linkage! n m kind (or prev* (when (and (:extern m) (not (file-scope?))) (block-entry n)))))
-        t (if (and prev (#{:obj :fn} (:kind prev))) (composite (:t prev) t) t)
+        ;; the type of the identifier over all its declarations of external linkage, those of blocks that have ended too (gcc's u.type of
+        ;; the external scope's binding), which each later one is held to (c-composite-1224): (cx :ext-types), {name [kind type]}. An
+        ;; array's without the size its initializer alone counted, as it is declared
+        _ (when (and (or linked (and (file-scope?) (not param))) (= :x lk) (not dk) (not= :invalid (:k t)))
+            (let [^HashMap et (cx :ext-types) [k x] (.get et n) t (constexpr-as-const m (if (:c/counted (meta t)) (dissoc t :n) t))]
+              (cond (or (nil? k) (not= k kind)) (.put et n [kind t])
+                    (compatible? x t) (.put et n [kind (merge-types t x nil)])
+                    ;; said above already of the visible one, unless that one agrees
+                    (or (nil? prev*) (compatible? (constexpr-as-const (:m prev*) (:t prev*)) t)) (err! (str "conflicting types for '" n "'")))))
+        ;; a declaration a block has ended is not visible after it (6.2.7p4): its type gives nothing here
+        t (if (and prev (#{:obj :fn} (:kind prev)) (not (:block-only prev))) (composite (:t prev) t) t)
         ;; a block's `extern int a[];` where a declaration of a with a linkage is visible has the composite type too (6.2.7p4): its
-        ;; size was unknown and `sizeof a` refused (c-constraints-1224)
-        t (or (when (and (= :obj kind) (not prev) (:extern m) (not (file-scope?)) (= :array (:k (unq t))))
+        ;; size was unknown and `sizeof a` refused (c-constraints-1224); any type's since c-composite-1224
+        t (or (when (and linked (not prev))
                 (let [v (lookup n)]
-                  (when (and v (= :obj (:kind v)) (#{:x :i} (:linkage v)) (compatible? (:t v) t)) (composite (:t v) t))))
+                  (when (and v (= kind (:kind v)) (#{:x :i} (:linkage v)) (not (:implicit v)) (not (:block-only v)) (compatible? (constexpr-as-const (:m v) (:t v)) t))
+                    (composite (constexpr-as-const (:m v) (:t v)) t))))
               t)
         ;; the declaration's own alignment (gcc's DECL_ALIGN: the aligned attributes and alignment specifiers of every
         ;; declaration of the identifier, merged by duplicate_decls), which __alignof__ of the name reads (c_alignof_expr's
@@ -6157,6 +6288,10 @@
                   (Object.)))
         e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
            :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :oalign oal :nfn nfn}
+        ;; `extern const int v;` after `constexpr int v = 1;`, in its scope or a block's, leaves it a constexpr object (c23-constexpr-1.c)
+        cxp (or prev (when linked (lookup n)))
+        e (if (and cxp (not param) (= :obj kind (:kind cxp)) (:constexpr (:m cxp)) (not (:constexpr m)))
+            (merge e (select-keys cxp [:v :ld :cinit :cres]) {:m (assoc m :constexpr true)}) e)
         e (if param (assoc e :param true) e)]
     (attr-args! m)
     (when (and fn? (not param)) (note-fn-decl! (or nfn n) m))
@@ -6182,7 +6317,7 @@
     (when (and (:extern m) (not (file-scope?)))
       ;; a block-scope extern: the file scope's identifier too
       (let [^ArrayList s (cx :scopes)]
-        (when-not (.get ^HashMap (:ord (.get s 1)) n) (file-declare! n e))))
+        (when-not (.get ^HashMap (:ord (.get s 1)) n) (file-declare! n (assoc e :block-only true)))))
     e))
 
 (defn- inline-static!
@@ -6348,7 +6483,10 @@
       ;; 814's second review, M1: an out-of-range floating constant converted to an integer type ((int)1e10, (unsigned)-1.0) is
       ;; no integer constant expression: gcc judges int_const_expr on the initializer before it folds it (gcc/c/c-typeck.cc:
       ;; 8891-8893), then check_constexpr_init refuses it (9172-9173)
-      (and r (:fixov r) (int-type? ut) (not= :bool (:k ut)))
+      (and r (:fixov r) (int-type? ut) (not (bool-type? ut)))
+      (err! "'constexpr' integer initializer is not an integer constant expression")
+      ;; a bool takes a pointer's value, a constexpr one none, nullptr and (void *) 0 among them
+      (and (bool-type? ut) r (not (string? e)) (#{:ptr :nullptr} (:k (decay (unq (:t r))))))
       (err! "'constexpr' integer initializer is not an integer constant expression")
       (and (int-type? ut) (not (#{:bool :enum} (:k ut))))
       (cond
@@ -6358,7 +6496,7 @@
         (err! "'constexpr' integer initializer is not an integer constant expression")
         (and r (integer? (:v r)) (int-type? (unq (:t r))) (not (int-fits? (:v r) ut)))
         (err! "'constexpr' initializer not representable in type of object"))
-      (and (= :bool (:k ut)) r (integer? (:v r)) (int-type? (unq (:t r))) (not (#{0 1} (:v r))))
+      (and (bool-type? ut) r (integer? (:v r)) (int-type? (unq (:t r))) (not (#{0 1} (:v r))))
       (err! "'constexpr' initializer not representable in type of object")
       (float-type? ut)
       (when (and r (complex-type? (unq (:t r)))) (err! "'constexpr' initializer for a real type is of complex type")))))
@@ -6861,7 +6999,11 @@
                 ;; item 382's fix-up (decision 86, gcc 15.2's answer data/885b b28): a constexpr struct's or union's initializer
                 ;; and its elements' results, for its members' values (cx-member-value)
                 _ (when (and (:constexpr m) (#{:struct :union} (:k (unq t))) (seq? init) (= 'init (first init)))
-                    (record! nm (declare! n (assoc (or (lookup n) e) :cinit init :cres rs))))]
+                    (record! nm (declare! n (assoc (or (lookup n) e) :cinit init :cres rs))))
+                ;; `constexpr struct s b = a;`: a's
+                _ (when (and (:constexpr m) (record-type? (unq t)) (symbol? init))
+                    (when-let [en (:entry r)]
+                      (when (:cinit en) (record! nm (declare! n (merge (or (lookup n) e) (select-keys en [:cinit :cres])))))))]
             (when (and (:constexpr m) r (some? (:v r)))
               ;; queue 836: a wide constexpr object keeps its exact value (:ld), its uses folded at it
               (record! nm (declare! n (let [[v ld] (conv-res r t)] (assoc e :v v :ld ld)))))
@@ -7159,7 +7301,7 @@
                            ;; c-tails: gcc's shadow_tag_warned, constexpr in an empty declaration, and its tag an underspecified one's
                            (when (:constexpr (meta f)) (err! "'constexpr' in empty declaration"))
                            (binding [*tag-context* (if (:constexpr (meta f)) "underspecified object declaration" *tag-context*)
-                                     *tag-alone* (not-any? vector? args)]
+                                     *tag-alone* (and (not-any? vector? args) (not-any? (or (meta f) {}) [:extern :static :register :auto :thread_local :c/alignas]))]
                              (check-struct (vary-meta (apply list (symbol (name h)) args) merge (meta f)) (keyword (name h)))))
       c/enum (let [[_ & args] f]
                (empty-decl-specs! (meta f) (and (:c/underlying (meta f)) (not-any? vector? args)))
@@ -7506,7 +7648,7 @@
 
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
-   :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.) :tentative (ArrayList.)
+   :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :ext-types (HashMap.) :obj-defined (HashSet.) :tentative (ArrayList.)
    :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-hard (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :asm-names (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :unsigned-bitfields (:unsigned-bitfields opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)

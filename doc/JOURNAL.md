@@ -4105,3 +4105,66 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Alternatives:** natives in the runtime (each road its own copy; refused), gcc's headers vendored (GPL with the exception, and builtins ci lacks; refused).
 - **Built as recommended, not ruled:** `_mm_rcp_ps`, `_mm_rsqrt_ps`, `_mm256_rsqrt_ps` stay a refusal at the link, each processor's own table being their answer; no `-msse4.2` or `-mavx` is asked for where gcc asks; an aligned load of a misaligned address is done, where the processor faults. A program has no rounding but to nearest (doc/c/SPEC.md §12.2), so `_mm_setcsr` isn't built.
 - **Not run:** cgo, c2r and the native emitter on the fixtures; the C++ crop reads gcc's own headers.
+
+## 2026-12-24 13:49 UTC: C++: a reference to a packed field, bound and refused as g++ does it (cpp-packed-ref-1224)
+
+- **What was silent:** a reference bound to a packed field of an aligned type took the field's own place, or a copy, without the rule g++ has: "cannot bind packed field", a temporary for a const reference to a value, the field itself for a class that is packed. An earlier rule of the checker's diag walk refused 16 right lines and missed 23 (a32a3ed09cf94c3da's reading): it is redone in sema, where every reference binds.
+- **How:** abi's `packed-field?` and `packed-type?` say which members are packed in g++'s sense (DECL_PACKED; nothing of `#pragma pack`); sema's `packed-lv?` carries it outward as GCC's clk_packed (a member, a base, an array's element, an arm of `?:`, a comma's right side; not through a pointer, nor through a cast's result); `packed-bind` binds one as convert_like does, in the checker and in the code generator.
+- **The code generator** refuses a copy of a packed field whose class isn't copied trivially (it had been copied twice, in silence), also in an implicit member where that member is wanted; an implicit move, and an array member's copy or move, bind the field directly (g++'s move(src.m) and build_vec_init).
+- **Where the compilers differ,** g++ 15.2 is followed, but for the temporary's extension through a cast ([class.temporary]/6, clang++ 23); SPEC §51 says so.
+- **Rows:** test/cpp/selftest/packed/r1.C to r7.C (each line g++ refuses marked, with a control) and eleven rows packed-ref-* of the silent runner, by both compilers' outputs; mutants of the two last rules each fail their row.
+- **Read by** a32a3ed09cf94c3da once and by a99929d97b3e0e0e0 five times, the last at 0db24d7dd1: yes. **Left, all loud:** a packed member whose class has only `X(X&)`, in a class never copied, is refused where g++ takes it; a packed anonymous union, a packed reference and a bit-field with its own packing are refused by name; the checker doesn't yet refuse the implicit copy of a packed member that isn't copied trivially (the generator does). `(const unsigned &)i` of an int, a temporary by g++ and the field by ours, is cpp-implicit-copies-1224's.
+- **At the landing:** the samples of the code generator were not made again on the merged tree; the Mac makes them all once behind this landing.
+
+## 2026-12-24 13:54 UTC: Go's initialization order: three annotations main lacked (land-io)
+
+- **What:** `bin/goi init-order`, the first command of goi-check, named four faults on main: arbace/crt's `:init-order` lacked MmapApart (go/arbace/crt/mem.ae) and arbace/oi's lacked atom0 (go/arbace/oi/ext_array.ae), on both architectures; and crt's constant hostLazy had no `:val`, so a program goi interprets with crt stopped at "Go check errors in package arbace/crt". Found by a99929d97b3e0e0e0 while running Python programs.
+- **Cure:** the two names at their files' places in Go's order, `:val` true on Linux and false elsewhere. The compiled executables were never wrong: gc orders by itself.
+- **Checks:** `bin/goi init-order` 0 faults over 67 packages, its control reported. Not run: goi-check whole.
+- **Why it came through:** the landings' light checks don't run init-order (16 s); from now on they do when go/arbace changed.
+
+## 2026-12-24 14:00 UTC: C's composite types as gcc 15.2 forms them (c-composite-1224)
+
+- **What:** 103 small files asked of both compilers, 69 for the type formed (by _Generic, sizeof, typeof) and 34 for refusals: ci gave another type than gcc in 45 of the 69, most without a word. The composite of two pointers, of functions' parameters and results and of two structures of one tag was one of the two as it stood; now `merge-types` (arbace/c/check.ae) forms it through pointers, arrays, functions, structures and unions, for a redeclaration, `?:`, and a block's extern.
+- **Silent faults cured on the way:** `struct b;` in a block meant the outer `struct b`, so the block's pointers had the outer one's size; before C23 two structures of one tag in one unit were one type; `typeof_unqual` of an array kept its elements' qualifiers.
+- **Two of gcc's C23 rows, recorded as passes, that failed on main** outside the essential list: c23-enum-6.c (an enumeration whose underlying type is bool takes a pointer) and c23-constexpr-1.c (a constexpr structure copied or used as an element lost its members' values). c23-tag-composite-1.c, the essential list's red row, passes: 112 of 112.
+- **Alternative not taken:** only the two member cases the red row needs; the other forms were wrong in the same way, and silent.
+- **Read by a1dc4b29c3f73cd8e** (about 210 declarations beside gcc, gnu23 and gnu17): programs refused that gcc takes, cured at 98484807c3; yes. **Left, both loud or rare:** a definition in the old style whose parameters match its prototype partly as written and partly promoted is refused; `static int a[]; void f (void) { extern int a[3]; }` is taken where gcc refuses.
+- **Checks:** 650 of the record's dg files in eleven slices, ci-run whole (254 pass, 2 in their classes), test/c/run/composite.c by ci and AOT. Not run: the binary-constants files.
+
+## 2026-12-24 14:12 UTC: C++: an alignment by any constant expression (cpp-alignas-1224)
+
+- **What:** `alignas(sizeof 0) int b;` was refused: the checker dropped the member, so `{ 1, 2 }` had "too many initializers" (g++.dg's cpp2a/bit-cast12.C, recorded a pass, red on main), and the code generator refused by name. The argument was read by its text alone, whose evaluator takes sizeof's operand in parentheses only. The parser keeps the argument's expression on the attribute's node now, and both evaluate it where the text does not do. An argument that surely is no constant (`alignas(x)` of a variable) is refused; it too had dropped the declaration, in silence.
+- **Where from:** fault-classes-1223 (1227ece190) made the alignment evaluated, and with it what the evaluator cannot read a refusal.
+- **Alternative:** teach the text's evaluator sizeof without parentheses: one more form of many (`sizeof x.l`, `sizeof -1`, `sizeof T()`); the expression has them all.
+- **Checks:** test/cpp/selftest/alignas/ (five files, a control among them) and silent/alignas-expr, as both compilers; of g++.dg's 44 files with an alignment and a dg-error 40 pass, the other four fail as recorded; 205 others answer as on main. Read by the coordinator.
+
+## 2026-12-24 14:17 UTC: Python: `python -S` sets sys.flags.no_site (python-nosite-1224)
+
+- **What:** bin/pyi took `-S` and dropped it, so sys.flags.no_site was 0 where CPython 3.14.10 says 1. PYI_START_FLAGS carries it to go/arbace/py/sys.ae now. pyi imports site for no program, so the flag is all that changes. Found by silent-left-1224's sweep of options taken and not read.
+- **Read by the coordinator.** It moves the Python runtime's key. **Not run:** test_cmd_line and test_site, whose rows are owed to the next lib-test run. **Left:** PYI_START_FLAGS is lost where bin/pyi runs the interpreted runtime beside an older executable's compiled copy, which reads and unsets it first; a build of the checkout ends it.
+
+## 2026-12-24 14:24 UTC: C: an enumeration over bool converts as a _Bool; c-diff counts the slower tiers (enum-bool-1224)
+
+- **What:** C23's `enum E : bool` was cut to its byte by cgo and c2r at every place (2 stayed 2, 256 was 0); ci folded a constant's cast to its low bit, and the checker refused a pointer's value. One question now, `chk/bool-type?`, and over the datum `cfacts/bool-c?`. Rows ci-run/enum-bool.c, ci-refused/enum-bool.c, cgo-enum-bool.c; the fault `enum-byte`.
+- **nullptr:** cgo left each function that names it to cf2g ("a literal nil"); it is 0 of its type now. Found by the count below.
+- **c-diff:** cgo's functions left to cf2g and the native images' left to the evaluator are counted beside the rows, and a function on which cgo's raiser threw is a fault: c-constraints-1224's metadata on members had moved every struct function there, unseen (c-member-line-1224).
+- **Alternative:** the enum's type replaced by its underlying one in the raisers' types; refused, since names and refusals of enumerations read the type.
+- **Read by adfca8627129a6923:** five programs, 489 lines equal to gcc 15.2 on ci, native and cgo, three of them on eval and aot, two on c2r (it refuses the others by name); 59 one-line cases of the checker, gcc's verdict but in three that are older or pedantic; yes. **Left:** the native images' count drops a program whose report is missing without a word; the control `threw` plants the text of a throw, not a throw.
+- C++'s same fault is cpp-enum-bool-1224's. c2r's idiom counts (test/core/kernel/c2r-idiom.edn) are renewed after the last C landing.
+- **With it, c-composite-2-1224 (6c8b8c8ba6):** an old-style definition's parameters are held to the prototype before it one by one, each as written or promoted (c-composite's reading had found a mixed one refused); twelve declarations fail on gcc's lines and no others; one row in test/c/refused/composite-c17.c. Read by the coordinator. The two branches' two questions of an enumeration over bool are one now, `bool-type?`.
+
+## 2026-12-24 14:27 UTC: C++: an enumeration over bool converts as a bool; casts and operators of enumerations refused (cpp-enum-bool-1224)
+
+- **What:** `(E)2`, `(E)256` of `enum E : bool` are true at run time as in constants (the standard and clang++; g++ 15.2 keeps the low bit). A pointer or nullptr cast to an enumeration, `e |= x` and `++e` without the program's operator, and an enumerator 2 over bool are refused; the checker had taken each in silence.
+- **Alternative:** g++'s low bit; not taken, the standard says otherwise and our own constants did. Built as recommended, not ruled.
+- **Read by a99929d97b3e0e0e0:** seven programs and about 45 lines through the checker beside both compilers: at run time every value is clang++'s; yes. **Left for cpp-enum-bool-2, silent, main's too:** a constant that is a template argument, an array bound or an enumerator's value is not converted; `enum A : bool { h = 1.0 }` is taken.
+- **Rows:** test/cpp/selftest/enum-bool/ (three files, a control among them), silent/enum-bool.
+
+## 2026-12-24 14:32 UTC: arm64's encoder at its edges, held to llvm-mc's words (arm64-encode-1224)
+
+- **What:** test/asm/encode-edges-arm64.ae, 9,750 rows: the forms the native emitter writes (153 shapes by its images' census) at the ends of their ranges: all 5,334 and 1,302 logical immediates and 524 that have none, all 256 floating-point ones, shifts, bitfields, loads and stores scaled, unscaled and in pairs, branches at their reach. 8,472 have a word, the rest a refusal; none is against the architecture, and a64i's own lowering gives the same 8,472 words. `bin/repr-asm --arch arm64 encode-edges` (6 s) is the last command of asm-arm64-essential.
+- **llvm-mc 23.1.5 over every line,** alone, by the pack's judge.sh: 0 words differ in 9,750. `fcmp d0, #0`, the zero the emitter writes, LLVM refuses (it wants `#0.0`): the two lines have the verdict `either` and the judge names them.
+- **A silent wrong word, in the asm crop's text alone** (the emitter writes no such immediate): the reader kept no spelling, so `fmov d0, #0x10`, LLVM's encoded imm8 (4.0), got 16.0's word, and `#010`, LLVM's 10.0, got 8.0's. gnu.ae marks an FP operand's `#0x..` as `(hex N WIDTH)` and another spelling as its float; the printer writes them back as written; past 255 or negated is refused by name. 54 rows failed before; the control is the reader without the marking.
+- **Alternative:** every integer refused as an FP immediate (the first commit): loud, but `fmov d3, #3` is right code.
+- **Built as recommended, not ruled:** the `either` rows. **Read by the coordinator** at both commits, the judge's last line added at the landing. **Left, each an acceptance or a refusal:** `#0x10+1` is taken by its value, where LLVM reads one token.
