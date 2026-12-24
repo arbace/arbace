@@ -1682,6 +1682,9 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   lower-asm leaves (one with no output, `volatile` or not) evaluates its inputs that have a side effect (`effects?`: a call, an
   assignment, an increment, a volatile read, ...), in order, as gcc's gimplify_asm_expr does (queue 885, after-tag 295: r17's
   `__asm__ ("" :: "r" (f ()))` calls f, gcc 15.2 and clang 23 give 5, ci gave 0; test/c/judge/asm-inputs/, `c.judge-test/asm-input-operands`).
+  Since cgo-alias-1224 an input with an effect the reader's forms show (a call, an assignment, an increment) is a C statement beside the
+  asm (`lower-inputs`), so that the raising, cgo and c2r evaluate it too: cgo printed nothing for it (test/c/run/asm-inputs.c: 1 20 5, cgo 0 0 4);
+  `"m" (*p++)` is its address; a statement expression or a compound literal stays asm-refs!'s, and cgo leaves the function to ci's machine.
   An `asm goto` is out of eval (§14), refused as before. **Ruled by the user (2026-12-21, on the non-author review's F1:
   "inputs as gcc, outputs refused")**: an input's side effect is evaluated, in order, as gcc does (this line's rule above,
   which stays), and an output's side effect outside lower-asm's grammar is refused. The second lands with the merge of K2,
