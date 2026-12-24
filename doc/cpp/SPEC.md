@@ -1181,11 +1181,21 @@ checker's r31-array-bounds.C). `template <class T> int M<T>::b[][2] = {1, 2, 3, 
 Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
-The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
-of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
+The reverse, `A{1}` of an array type, counts as ill-formed and is not.
 Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivially_copyable` is 0 for a class whose copy constructor
-is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1); `__is_constructible(T)` is 1 for a class with a
-deleted destructor, and `__is_constructible(int[2], int)`, C++20's parenthesized aggregate, is 0.
+is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1).
+
+**A class's shape and deleted members (cpp-small-1224; `test/cpp/selftest/silent/`, against g++ 15.2, the code generator's).**
+`__is_trivial`, `__is_pod` and `__has_trivial_constructor` ask the default constructor itself, not whether it had been analyzed yet, and the
+first two that it is not deleted; `__is_standard_layout` is [class.prop]/3's: members of one access in one class of the hierarchy, no
+reference, no base repeated or of the first member's type. clang++ 23 differs for an array or a union as the first member (g++ is
+followed). Braces are not elided in parentheses, `AB(1, 2, 3)`; an array takes a parenthesized list (`int a[2](1, 2)`, `new`, a
+mem-initializer) and is constructible from one; a list longer than its array is refused. A class that inherits constructors is no aggregate
+(C++17), and a base object neither constructs nor converts to it. A call of an implicit or defaulted member that is defined as deleted is
+refused, an inherited constructor's too (it had been written with an empty body); a deleted virtual function's slot is
+`__cxa_deleted_virtual`. A parenthesized list takes braced ones, `A a({1}, 2)`, and gives an array its bound, `int a[](1, 2)`,
+`char s[]("abc")` (`paren-nested`). It extends no temporary, the braced lists within it neither: `RR q(D0{5}, 6);` ends `D0{5}` with the
+statement, where `RR q{D0{5}, 6};` keeps it as long as q ([class.temporary]/6; `paren-references`: ours had kept both).
 
 **Alignments and pragmas.** `#pragma pack` is g++'s: a mark in the token stream where the directive or its `_Pragma` stands, in any file and in a macro's
 replacement or argument, so its state goes through a header and out of it. A class takes the limit in force at its `}`, a template's instances
@@ -1288,8 +1298,12 @@ specialization, GNU's noreturn, the standard one and a plain function alike, as 
 through `bar<g>` and `&bar<g>`. template.ae's noret-check! refuses always where the argument is a function's name, plain or
 with & (main's review of fd51800e90; it had taken GNU's spelling; clang++ 23 takes that one and refuses the others;
 `test/cpp/selftest/noreturn/`). Still taken where g++ refuses: `S<(g)>`, a cast of the function, `S<0>`, a constexpr pointer to it
-and a default argument that is one. A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first
-declaration must say it) is not given.
+and a default argument that is one.
+The first declaration is the one of the same scope, parameter types and
+qualifiers, a member defined out of its class judged by the class's: g++'s error for `[[noreturn]] void S::m() {}` whose in-class
+declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1) is given (cpp-small-1224). A function template first declared without it, and
+a member's explicit specialization, are refused too, as clang++ and the standard have it; g++ 15.2 takes both. Not seen: a first
+declaration by a friend declaration or a typedef, or with a parameter type spelled otherwise (`const int`, `int[3]`).
 
 **An alignment's expression (cpp-alignas-1224).** The argument of alignas and of GNU's aligned is read by its text (a number, a type, the
 names and operators the text's evaluator knows) and, where that fails, by the expression, which the parser keeps on the attribute's node
@@ -1325,15 +1339,77 @@ template's or a member class of one, a function template's or a local class in o
 a block's declaration whose function type comes by decltype or by a member typedef the parser does not see through is refused so
 even when it does not depend on a template parameter, which is well-formed (`template<class T> struct S { decltype(nf) h; };`,
 which g++ and clang++ take, main's run); a header's such declaration is not taken as a function either, refused by the same name,
-so dropped as a header's refused declaration is; an explicit specialization's member so declared (`template<> decltype(nf)
-S<int>::g;`, what `template<> int S<int>::g(int);` declares, which we take; g++ and clang++ take both, main's run) is taken for a static
-data member's and refused, "no static member g"; the checker is unchanged. Built as recommended, not ruled by the user.
+so dropped as a header's refused declaration is; the checker is unchanged. An explicit specialization's member so declared
+(`template<> decltype(nf) S<int>::g;`, what `template<> int S<int>::g(int);` declares; g++ and clang++ take both, main's run), refused
+before as a static data member's, "no static member g", is the member function's since cpp-headers-6-1224 (below). Built as
+recommended, not ruled by the user.
+
+**What the standard headers ask (cpp-headers-6-1224).** Main's census of real programs' headers (a58e's programs r01a, r02a, r02b,
+r04a and r06a, and l1 and l2 of the limits census) found six loud refusals, and cpp-decltype-function-1224 named a seventh, (e).
+Each is cured in the code generator, the checker unchanged, each with its row in `test/cpp/selftest/silent/` (`hdr6-*.cpp`,
+`fn-type-espec-member.cpp`) whose output is g++ 15.2's and clang++ 23's, alike (main's runs): (a) `T (&&)[N]` and `const T (&)[N]`
+deduce T and N from a braced list ([temp.deduct.call]/1, template.ae's P'[N] clause, the checker's before), so
+`std::to_array({3, 1, 2})` and `f({3, 1, 2})` are called (before, "no viable function among 0 for 1 arguments"); (b) the aggregate
+deduction candidate of a class whose last element is a base pack expansion, `template<class... T> struct ov : T... { using
+T::operator()...; }` deduced from lambdas, std::visit's overload set ([over.match.class.deduct]/1.5 and /1.8 with P2082R1: the
+trailing pack takes all the remaining items; before, "no viable constructor or deduction guide"); (c) a conversion function's
+implicit object parameter takes the object's volatile as it takes its const ([over.match.funcs]/4, [over.ics.rank]/3.2.6), so
+<atomic>'s `operator int() const` is chosen before `operator int() const volatile` for an object that is not volatile, and the
+volatile one alone for a volatile object (before, an ambiguous conversion); (d) <cmath>'s `__builtin_NAME` of double, float (f) and
+long double (l) calls the C library's NAME, as clang calls them under -fmath-errno, for acos to tgamma, atan2 to remainder, fma,
+ldexp, scalbn, scalbln, ilogb, lrint, lround, llrint, llround, modf, remquo and nexttoward (before, "unknown name
+__builtin_sqrt"); (e) the explicit specialization above; (f) an object called through its conversion to a pointer or a reference
+to function, or a reference to a pointer to function: the surrogate call functions ([over.call.object]/2-3), the one the
+arguments' conversions make best called through the conversion's result (before, "no operator()"); (g) init-capture packs,
+`[...u = e]` and `[&...u = e]` ([expr.prim.lambda.capture]/17): an init-capture for each element of the expansion, and the name a
+pack of those members, which the body's expansions, folds and sizeof... take (before, "a variable the lambda does not capture").
+Limits, by name: (b) not when an element before the pack is an array or an aggregate ("a guide not deduced by the slice"), an item
+is a braced list ("no viable constructor or deduction guide") or designated, or the pack is not the last element, as before; (d)
+not the type-generic builtins (isnormal), GCC's powi, nor the _Float128 and _Float16 forms of <cmath>'s other overloads ("unknown
+name", as before); (f) an operator() that is viable is called as before, though a surrogate call function whose arguments convert
+better makes the two ambiguous ([over.match.best]: the surrogate's object converts by a conversion function, never better than
+the member's): clang++ 23 refuses l1's `m(3)` of `operator F()` beside `operator()(long)` as ambiguous, where g++ 15.2 and ours call
+the member; a conversion function template gives no surrogate, and a braced or pack-expanded argument is refused, "no operator()",
+as before; (g) the parenthesized and braced init-capture packs (`...u(e)`, `...u{e}`) are refused, "capture of ...u(e)", and a
+nested lambda that names an init-capture pack, "an init-capture pack named in a nested lambda" (a plain init-capture named there
+crashes the code generator, a path this branch leaves as it was). Built as recommended, not ruled by the user.
+
+**a58e's reading of cpp-headers-6-1224.** Two silent faults in what had been refused before, cured with a row each
+(`hdr6-array-temp-dtor`, `hdr6-surrogate-const`), and the loud refusals the reading named, cured in the code generator, the checker
+unchanged, each row a58e's program or its lines, its output g++ 15.2's and clang++ 23's, alike (main's runs, 2026-12-24): (h) an
+array temporary from a braced list has its elements destroyed, last to first, where its lifetime ends ([class.temporary]/4 and /6):
+bound to a parameter `T (&&)[N]` or `const T (&)[N]` at the end of the full-expression, lifetime-extended by a reference variable at
+its scope's end (by a static one at exit), in a conditional's arm under its flag, and on the exception path once complete (a later
+element's constructor that throws destroys those before it, as before); before, never destroyed, so `std::to_array({std::string(...),
+...})` leaked; (i) a surrogate call function's implicit object parameter takes the object's own const and volatile (they had been
+dropped before they were read: `const C cc; cc(1)` called a non-const conversion's function) and its value category, a ref-qualified
+`operator F() &` an lvalue's and `operator F() &&` a prvalue's (before, ambiguous); (j) a braced list deduces `T (&&)[N]` when T was
+given explicitly, its elements converted to it, `f<long>({1, 2})` ([temp.arg.explicit]/7), and a nested list both bounds of
+`T (&&)[N][M]` (before, "no viable function"); (k) a class operand of a built-in operator with several conversion functions takes
+those whose implicit object parameter binds the object, `*vj` of a volatile J (before, "a class operand with 2 conversion
+functions"); (l) a reference bound to a conversion function's result ranks the implicit object parameters' whole binding, volatile
+too, [over.ics.rank]/3.2.6 (before, an ambiguous conversion); (m) an array new's bound of class type converts by its conversion
+function to size_t, [expr.new]/8 (before, "conversion from" the class). Limits, by name: an array's braced functional cast,
+`A{Cc(), Cc()}` of `using A = Cc[2]`, is refused, "a braced functional cast of a scalar type with 2 elements", as before; the
+exception path of (h) is read in the IR, the silent rows' runtime stubbing exceptions (its program, main's run of
+hdr6-array-temp-throw, gives 3002, 3001 and 3002 by both compilers). Built as recommended, not ruled by the user.
 
 **Enumerations over bool** (cpp-enum-bool-1224). A value cast to `enum E : bool` is first converted to bool ([expr.static.cast]/10, CWG 2338): `(E)2` and
 `(E)256` are true, as clang++ 23.1.5 has them. g++ 15.2 keeps the low bit, and the code generator had done so too, while its constant evaluation said 1. A floating
 value is truncated, as in both compilers: `(E)0.5` is false, and from 2 on no constant. The checker refuses for every enumeration what both compilers refuse and it
 took in silence: a cast from a pointer or `nullptr`, `op=` and `++` or `--` without an operator of the program's; and `enum E : bool { A = 2 }`. Rows:
 `test/cpp/selftest/silent/enum-bool.cpp`, `test/cpp/selftest/enum-bool/` (by `enum-bool-diag.sh`).
+Constants read from the text (cpp-enum-bool-2-1224): a template argument, an array bound, an alignment, a bit-field's width and an enumerator's value convert so too:
+`Q<(E)4>` is `Q<T1>`, `int a[(E)3 + 1]` has two elements (four before). An enumerator's value where the underlying type is fixed, or a scoped enumeration's int, is a
+converted constant expression of it: the checker refuses a floating one (`enum A : bool { h = 1.0 }`) and `nullptr`, as both compilers do. *Not yet, taken by the
+checker:* a template argument that narrows to bool (`Z<2>`, `Z<1.0>`) or to an enumeration (`Z<1>`), an array bound of floating type (`int a[1.0]`) and, in a
+template argument, a floating value its integral type does not hold (`(E)2.5`). *Refused, valid:* an enumerator's value of class type (`enum A : bool { h = C() }`).
+Rows: `silent/enum-bool-consts.cpp`, `enum-bool/e03-fixed.C`. An array designator whose index is no integer literal (`int d[4] = {[k] = 3}`, GNU's) had put its element
+where it is written; the code generator refuses it by name (`silent/array-desig-index.cpp`).
+
+**`-ftrapv`: a named limit** (limits-five-1224; C's is doc/c/SPEC.md §13.2). The option table takes it for C++ too and the code generator reads it nowhere, so signed
+overflow wraps without a word, where g++'s program aborts (134). `bin/cppi check`'s list of options kept (`cppi_opts`) leaves it out for both routes; `bin/cppi run` gives it to
+clang, whose IR has the checks and stops at a trap, not an abort.
 
 ## 16. Coverage
 

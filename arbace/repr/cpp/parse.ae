@@ -2328,7 +2328,9 @@
       ;; (cpp-sema-rest5: an array index that is no literal kept for the checker, :_didx, sema's cx-desig-index!)
       (let [didx (vec (for [d ds0 :when d e d :let [[k v _ ix] e] :when (and (= k :i) (nil? v) (map? ix))] ix))]
         (cond-> (or un (if (and *desig-arg* (not placeable)) (assoc x :inner inner) (assoc (dissoc x :_desigs) :inner inner)))
-          (seq didx) (assoc :_didx didx)))))))
+          (seq didx) (assoc :_didx didx)
+          ;; (cpp-enum-bool-2-1224: an array's elements left where they are written, an index no literal among them: the code generator refuses)
+          (and arr (not placeable) (some (fn [d] (some (fn [[k v]] (and (= k :i) (nil? v))) d)) ds0)) (assoc :_dlost true)))))))
 
 (defn- paren-init
   "A direct-initialization's single parenthesized argument `x` for an object of type `t`: a braced list for a class is
@@ -8205,6 +8207,15 @@
                   fty (if (and (= :f (:t fty)) (#{"delete" "delete[]"} (:op lp)) (not (:noexcept (:m fs))) (not (:throw (:m fs))))
                         (assoc fty :q (str (:q fty) " noexcept")) fty)
                   fe (when nm (lookup (scope p) nm))
+                  ;; (cpp-small-1224: the function's earlier declarations are those of its own scope with its parameter types and its
+                  ;; qualifiers, a member's defined out of its class the class's; another overload's or an outer scope's had been taken)
+                  qcls (when (and fs nn (not (:friend ds)) (= ctx :top) (= 2 (count (:parts qn))) (:class (:q qn))) (:scope (:q qn)))
+                  fkey [(mapv qt (:types fs)) (str/replace (or (re-find #"^\s*(?:(?:const|volatile)\b\s*)*&{0,2}" (str (:q fs))) "") #"\s+" "")]
+                  earlier (when (and (or nm qcls) (not guide))
+                            (let [ds0 (some-> (if qcls (.get ^java.util.HashMap (sc/names-of qcls) nn)
+                                                (.get ^java.util.HashMap (sc/names-of (sc/decl-scope (scope p))) nm))
+                                              :fds)]
+                              (filter #(and (= fkey (:key %)) (or qcls (= (boolean tmpl) (:tmpl %)))) ds0)))
                   gnu (set (keep #(some-> (:_gnu %) (str/replace #"^__|__$" "")) (concat (:attrs ds) (:attrs d) (:attrs (:m fs)) as1 as2)))
                   nothrow (or (gnu "nothrow") (:nothrow fe))
                   noreturn (or (gnu "noreturn") (:noreturn fe))
@@ -8214,8 +8225,8 @@
                   ;; :stdnr, not its type's)
                   stdnr (some #(and (= "NativeAttr" (:kind %)) (nil? (:_gnu %)) (:_b %) (= "noreturn" (ts (tok-at p (long (:_b %))))))
                               (concat (:attrs ds) (:attrs d) (:attrs (:m fs)) as1 as2))
-                  _ (when (and stdnr (= :fn (:k fe)) (not (:noreturn fe)) (not (:stdnr fe)) (= (:ptys fe) (:types fs)) (not (:friend ds)))
-                      (soft-diag! p ni (str "function '" nm "' declared '[[noreturn]]' but its first declaration was not")))
+                  _ (when (and stdnr (seq earlier) (not-any? :nr earlier) (not (:friend ds)) (not (skim? p)))
+                      (soft-diag! p ni (str "function '" (or nm (name-str p qn)) "' declared '[[noreturn]]' but its first declaration was not")))
                   cc (first (filter gnu ["fastcall" "stdcall" "thiscall" "vectorcall" "regcall" "ms_abi" "preserve_most" "preserve_all"]))
                   fty (if (and (= :f (:t fty)) (or nothrow noreturn cc))
                         (assoc fty :q (str (:q fty) (when nothrow " __attribute__((nothrow))") (when noreturn " __attribute__((noreturn))")
@@ -8272,7 +8283,7 @@
                               (= "static" (:storage ds)) (assoc :static true)
                               nothrow (assoc :nothrow true)
                               noreturn (assoc :noreturn true)
-                              (or stdnr (:stdnr fe)) (assoc :stdnr true)))
+                              true (assoc :fds [{:key fkey :tmpl (boolean tmpl) :nr (boolean (or stdnr (gnu "noreturn")))}])))
                 (when (and tmpl (= ctx :member)) (.add ^HashSet (stv p MTMPL) nm)))
               ;; (queue 601: a member operator function declared in its class's scope by its operator-function-id, so a
               ;; using-declarator naming it finds it, [namespace.udecl]/1: `using B0::operator();` of a B0 that declares one,
@@ -9638,6 +9649,8 @@
                                               (if (= :var (:k t))
                                                 (str "'" (if (:ty t) (str (qt (:ty t)) " ") "") (name-str p qn) "' conflicts with a previous declaration")
                                                 (str "'using " (name-str p qn) "' conflicts with a previous declaration"))))))
+                          _ (when (and (> (count (:parts qn)) 1) (:s lp) (= (:s lp) (:s (nth (:parts qn) (- (count (:parts qn)) 2)))) (= :class (sc/kind-of (sc/decl-scope (scope p)))))
+                              (some-> ^java.util.HashMap (sema/info (:ent (class-ctx p))) (.put :inherits-ctors true)))
                           _ (when-let [nm (:s lp)]
                               (declare! p (cond-> (or (when-let [t (:ent qn)] (dissoc (assoc t :name nm) :udecl)) (if tn {:k :type :name nm} {:k :fn :name nm}))
                                             ;; (round 54, sixth pass: a class's using-declarator, for the rule above)
