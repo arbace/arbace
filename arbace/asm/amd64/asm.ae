@@ -1188,7 +1188,7 @@
 (defn- prefix-allowed!
   "The written prefixes `pfx` (lock, rep, repe, repz, repne, repnz, notrack) on the matched instruction `opc`, refused in gas's words
   where the instruction takes none: lock only on a lockable instruction whose destination is memory (xchg's either operand), and
-  not with `{evex}` (`force`), whose encoding has no place for it; the rep family on a string or I/O instruction (the matched
+  not with `{evex}` (`force`), whose encoding has no place for it (llvm-mc drops it); the rep family on a string or I/O instruction (the matched
   one's form, not the mnemonic: `rep movsd %xmm0, %xmm1` is SSE's), on ret, nop with no operand (pause's bytes), bsf and bsr
   (tzcnt's and lzcnt's), rep, repe and repz on montmul and xsha1, repne on a branch (BND's); notrack only on an indirect call or
   jmp."
@@ -1202,11 +1202,13 @@
         reps (filter #{"rep" "repe" "repz" "repne" "repnz"} pfx)]
     (when (and (pfx "lock") (not (and (lockable base) mem-dst?)))
       (fail "expecting lockable instruction after `lock'"))
-    ;; (abf570's reading, 2026-12-24: `{evex} lock addl` had dropped the lock in silence; gas refuses it, its words not sent, so
-    ;; these are ours)
+    ;; (abf570's reading, 2026-12-24: `{evex} lock addl` had dropped the lock in silence, as llvm-mc drops it; gas refuses it in
+    ;; its usual words. repne and repnz before montmul or xsha1, whose encoding carries f3: "same type of prefix used twice")
     (when (and (pfx "lock") (= :evex force))
-      (fail "a lock prefix cannot be encoded with {evex}"))
+      (fail "expecting lockable instruction after `lock'"))
     (doseq [r reps]
+      (when (and (#{"repne" "repnz"} r) (#{"montmul" "xsha1"} base))
+        (fail "same type of prefix used twice"))
       (when-not (or (and (re-matches #"(movs|cmps|scas|lods|stos|ins|outs)[bwdq]" base) (re-matches #"RawFrm(DstSrc|Dst|Src)" form))
                     (= base "ret") (#{"bsf" "bsr"} base) (and (= base "nop") (= form "RawFrm"))
                     (and (#{"rep" "repe" "repz"} r) (#{"montmul" "xsha1"} base))

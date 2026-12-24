@@ -1,6 +1,6 @@
 # dropped-words-2-1224, abf570's reading of 2026-12-24 beside gas 2.45.1: the rep family before nop with no operand (pause's
 # bytes), bsf and bsr (tzcnt's, lzcnt's), and rep, repe and repz before montmul and xsha1, taken in both syntaxes; before a nop
-# with an operand, SSE's movsd and cmpsd, and repne before montmul, refused; lock with {evex} refused (our words, gas's not sent).
+# with an operand, SSE's movsd and cmpsd, repne before montmul (a prefix twice) and lock with {evex} refused, in gas's words.
 	.text
 	rep nop
 	repe nop
