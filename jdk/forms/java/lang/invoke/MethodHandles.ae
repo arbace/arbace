@@ -41,7 +41,9 @@
                                                      ^Object/1 args]
           (.invokeFrom (cast MethodHandle (Objects/requireNonNull mh)) site args)))))
 
-  (method ^:public ^:static lookup ^Lookup [] Lookup/PUBLIC_LOOKUP)
+  (method ^:public ^:static lookup ^Lookup []
+    (let [^{:tag (Class ?)} caller (jdk.internal.jrt.Invokers/programCaller)]
+      (if (nil? caller) Lookup/PUBLIC_LOOKUP (Lookup. caller))))
 
   (method ^:public ^:static publicLookup ^Lookup [] Lookup/PUBLIC_LOOKUP)
 
@@ -375,7 +377,22 @@
                                    m
                                    MethodHandleNatives$Constants/REF_invokeStatic)))
         (.checkAccess this MethodHandleNatives$Constants/REF_invokeStatic refc m)
-        (Lookup/direct type MethodHandleNatives$Constants/REF_invokeStatic m)))
+        (if (Lookup/isLookup m)
+            (.boundLookup this type)
+            (Lookup/direct type MethodHandleNatives$Constants/REF_invokeStatic m))))
+
+    (method ^:private ^:static isLookup ^boolean [^Method m]
+      (and (and (identical? (.getDeclaringClass m) MethodHandles) (.equals (.getName m) "lookup"))
+           (== (.getParameterCount m) 0)))
+
+    (method ^:private boundLookup :throws [IllegalAccessException] ^MethodHandle [this
+                                                                                  ^MethodType type]
+      (when (== (bit-and-int (.lookupModes this) ORIGINAL) 0)
+        (throw (IllegalAccessException.
+                 "Attempt to lookup caller-sensitive method using restricted lookup object")))
+      (let [^{:tag (Class ?)} caller lookupClass]
+        (MethodHandleImpl/adapter type
+                                  (lambda MethodHandleImpl$Body [^Object/1 args] (Lookup. caller)))))
 
     (method ^:private ^:static direct ^MethodHandle [^MethodType type ^byte kind ^Method m]
       (let [^MethodHandle mh (DirectMethodHandle.
@@ -795,7 +812,7 @@
         (when-not (.isAccessible m) (.checkSymbolicClass this refc) (.checkAccess this kind refc m))
         (let [type (Lookup/memberType m)]
           (if (== kind MethodHandleNatives$Constants/REF_invokeStatic)
-              (Lookup/direct type kind m)
+              (if (Lookup/isLookup m) (.boundLookup this type) (Lookup/direct type kind m))
               (let [mh (DirectMethodHandle. (.insertParameterTypes type 0 (new Class/1 [refc]))
                                             kind
                                             refc

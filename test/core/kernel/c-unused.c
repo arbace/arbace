@@ -2,7 +2,7 @@
    side, a cast to void, a statement of its own, sizeof, dead code or a write of its own names; a function a shape. Go refuses a variable
    declared and not used: cgo had asked the C which objects are read, and what is read may leave no trace in the Go
    (`char h = d; int t = (h, 5);`); and it printed a member of a call's struct as a statement (`mk(d).a;`), which Go refuses too. The
-   runs must equal ci's and gcc 15.2's. cgo's faults unread and member-stmt make each wrong again. Arbace's own, EPL-1.0. */
+   runs must equal ci's and gcc 15.2's. cgo's faults unread and member-stmt make each wrong again. Dead code that stays in the Go: test/c/run/unused-dead.c. Arbace's own, EPL-1.0. */
 #include <stdio.h>
 #include <string.h>
 struct S { int a; long b[3]; }; union U { int i; char c[4]; }; int gi = 3; int g(void) { gi++; return gi; } static int id(int x) { return x; }
@@ -84,11 +84,8 @@ static int f_generic_only(int d, int up, struct S us) { int h = d, k = 2; printf
 static int f_offs_only(int d, int up, struct S us) { struct S h; printf("%d\n", (int)__builtin_offsetof(typeof(h), b)); return 0; }
 static int f_types_comp(int d, int up, struct S us) { int h = d; printf("%d\n", __builtin_types_compatible_p(typeof(h), int)); return 0; }
 static int f_dead_return(int d, int up, struct S us) { printf("%d\n", d); return 1; int h = d; h++; printf("no %d\n", h); return 0; }
-static int f_dead_return2(int d, int up, struct S us) { int h = d; printf("%d\n", d); return 1; printf("no %d\n", h); return 0; }
 static int f_dead_goto(int d, int up, struct S us) { int h = d; printf("%d\n", d); goto e; h = 2; printf("%d\n", h); e: return 3; return 0; }
 static int f_dead_goto2(int d, int up, struct S us) { int h = d; goto e; { int k = h; printf("%d\n", k); } e: printf("%d\n", d); return 0; }
-static int f_dead_break(int d, int up, struct S us) { int h = d; for (;;) { break; h++; printf("%d\n", h); } printf("%d\n", d); return 0; }
-static int f_dead_cont(int d, int up, struct S us) { int h = d; for (int i = 0; i < 2; i++) { printf("%d\n", i); continue; h++; } return 0; }
 static int f_dead_if0(int d, int up, struct S us) { int h = d; if (0) printf("%d\n", h); printf("%d\n", d); return 0; }
 static int f_dead_if1(int d, int up, struct S us) { int h = d; if (1) printf("%d\n", d); else printf("%d\n", h); return 0; }
 static int f_dead_while0(int d, int up, struct S us) { int h = d; while (0) printf("%d\n", h); do { printf("%d\n", d); } while (0); return 0; }
@@ -98,7 +95,6 @@ static int f_dead_tern(int d, int up, struct S us) { int h = d, k = 2; printf("%
 static int f_dead_switch2(int d, int up, struct S us) { int h = d; switch (2) { case 1: printf("%d\n", h); break; case 2: printf("b\n"); } return 0; }
 static int f_dead_unreach(int d, int up, struct S us) { int h = d; if (d > 100) { __builtin_unreachable(); h++; } printf("%d\n", d); return 0; }
 static int f_dead_ret_label(int d, int up, struct S us) { printf("%d\n", d); return 1; int h; l: h = 2; printf("%d\n", h); goto l; return 0; }
-static int f_inf_loop(int d, int up, struct S us) { int h = d; for (;;) { printf("%d\n", d); return 2; } h++; return h; return 0; }
 static int f_label_unused(int d, int up, struct S us) { printf("%d\n", d); l: ; m: return 1; return 0; }
 static int f_label_dead(int d, int up, struct S us) { printf("%d\n", d); if (0) goto l; return 2; l: printf("no\n"); return 0; }
 static int f_label_addr(int d, int up, struct S us) { void *h = &&l; printf("%d\n", d); l: ; return 0; }
@@ -207,11 +203,8 @@ int main(void) {
   printf("offs_only\n"); printf("r %d\n", f_offs_only(3, 4, (struct S){1}));
   printf("types_comp\n"); printf("r %d\n", f_types_comp(3, 4, (struct S){1}));
   printf("dead_return\n"); printf("r %d\n", f_dead_return(3, 4, (struct S){1}));
-  printf("dead_return2\n"); printf("r %d\n", f_dead_return2(3, 4, (struct S){1}));
   printf("dead_goto\n"); printf("r %d\n", f_dead_goto(3, 4, (struct S){1}));
   printf("dead_goto2\n"); printf("r %d\n", f_dead_goto2(3, 4, (struct S){1}));
-  printf("dead_break\n"); printf("r %d\n", f_dead_break(3, 4, (struct S){1}));
-  printf("dead_cont\n"); printf("r %d\n", f_dead_cont(3, 4, (struct S){1}));
   printf("dead_if0\n"); printf("r %d\n", f_dead_if0(3, 4, (struct S){1}));
   printf("dead_if1\n"); printf("r %d\n", f_dead_if1(3, 4, (struct S){1}));
   printf("dead_while0\n"); printf("r %d\n", f_dead_while0(3, 4, (struct S){1}));
@@ -221,7 +214,6 @@ int main(void) {
   printf("dead_switch2\n"); printf("r %d\n", f_dead_switch2(3, 4, (struct S){1}));
   printf("dead_unreach\n"); printf("r %d\n", f_dead_unreach(3, 4, (struct S){1}));
   printf("dead_ret_label\n"); printf("r %d\n", f_dead_ret_label(3, 4, (struct S){1}));
-  printf("inf_loop\n"); printf("r %d\n", f_inf_loop(3, 4, (struct S){1}));
   printf("label_unused\n"); printf("r %d\n", f_label_unused(3, 4, (struct S){1}));
   printf("label_dead\n"); printf("r %d\n", f_label_dead(3, 4, (struct S){1}));
   printf("label_addr\n"); printf("r %d\n", f_label_addr(3, 4, (struct S){1}));

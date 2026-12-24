@@ -305,7 +305,7 @@ public class URLClassLoader extends ClassLoader implements Closeable {
     /** ClassLoader.getResource: the parent's (or the class path's), else findResource. */
     public URL getResource(String name) {
         ClassLoader parent = getParent();
-        URL url = parent == null ? null : ClassPathResources.getResource(parent, name);
+        URL url = parent == null ? null : parent.getResource(name);
         if (url == null)
             url = findResource(name);
         return url;
@@ -316,7 +316,7 @@ public class URLClassLoader extends ClassLoader implements Closeable {
         List<URL> all = new ArrayList<>();
         ClassLoader parent = getParent();
         if (parent != null)
-            all.addAll(Collections.list(ClassPathResources.getResources(parent, name)));
+            all.addAll(Collections.list(parent.getResources(name)));
         all.addAll(Collections.list(findResources(name)));
         return Collections.enumeration(all);
     }

@@ -7,7 +7,9 @@ wrote it, with no lowering pipeline. This page is the as-built record of its fou
 
 - **repr/mlir hands the module over as its generic print.** `arbace.mlir.mliri` (`arbace/mlir/mliri.ae`, on the tools' host)
   reads a test file with `arbace.repr.mlir/read-section` and prints its forms with `arbace.repr.mlir.print/section-text`; that text
-  is all the driver sees. A file repr/mlir does not read is not run (its row is `:unread`, the reader's stop its reason).
+  is all the driver sees. A file repr/mlir does not read is not run (its row is `:unread`, the reader's stop its reason); since
+  mlir-verify-road-1224 neither is one the verifier refuses, as mlir-opt verifies on parse (its row `:unread`, the error with
+  `:verify true`; doc/mlir/VERIFY.md, "The roads"; `REPR_MLIR_VERIFY_OFF=mliri` the control).
 - **The light driver** is Go forms: the package `go/arbace/mliri` (`mliri.ae` and `mliri/`: the parser, the printer, the engine,
   the ops, the runtime utilities) and the command `test/mlir/mliri-driver/go/arbace/mliridriver` (`print FILE`, `run [OPTIONS]
   FILE`). It is built as wai's and x86i's are: the two packages and `go/arbace/libm` printed by `bin/build-go --print-only` into a
