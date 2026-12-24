@@ -1221,7 +1221,15 @@ Open, for a later branch (main's word, a32a3ed's reviews of 9679b7ae7f and 4ed9b
 only, as it is mostly used, its dead call still written, so that the link fails loudly with it undefined where both compilers link
 (the rows define it); and `switch ((unsigned)x) { case -1: case 4294967295u: ; }` is not seen as a duplicate case value, clang refusing
 the IR then, so the program fails loudly. A constructor inherited through a virtual base, `struct V2 : virtual B2 { using B2::B2; }`,
-is refused, a limit (on main too). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
+is taken since cpp-inherit-virtual-1224 ([class.inhctor.init]/1 as CWG 2504 words it): the complete object's inheriting constructor,
+CI1, constructs the virtual base by the inherited constructor with the arguments, and the base-object one, CI2, takes no argument
+but the VTT (clang's CodeGenTypes::inheritingCtorHasParams; the mangled name keeps the parameters, `_ZN2V2CI22B2Ei`), so that a class
+derived from V2 constructs B2 itself: by B2(args) again when it inherits V2's constructors (`struct D : V2 { using V2::V2; }`, D's
+CI1 calling V2's CI2), by B2's default constructor or its own mem-initializer when its constructor calls V2's inherited one as a
+base's (`E(int x) : V2(x)`: x dropped, passed beyond CI2's parameters as clang writes the call); test/cpp/selftest/silent/inherit-virtual
+(main's probe, g++ 15.2's and clang++ 23's output and clang's definitions) and test/cpp/codegen/inherit-virtual, -2. A variadic
+constructor so inherited, which clang's CodeGen does not compile, is refused by name ("a variadic constructor of B2 inherited
+through a virtual base", inherit-virtual-va). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
 (`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
 "duplicate case value" or, the first label in source order that meets an earlier one a GNU range, "duplicate (or overlapping) case
 value". `__builtin_add_overflow` and its

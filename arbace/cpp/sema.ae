@@ -13191,11 +13191,19 @@
   subobject initialized by `bfid` with the parameters forwarded and the other subobjects default-initialized (as an
   implicit default constructor's, their default member initializers), analyze-implicit!'s :inh-from. Mangled as Itanium
   §5.1.4.3's inheriting constructor (CI1/CI2 and the base's name, abi/unqualified-name), as clang emits it at -O0. It is no
-  member of the class's :ctors: the base constructor stays the candidate overload resolution sees."
+  member of the class's :ctors: the base constructor stays the candidate overload resolution sees.
+  cpp-inherit-virtual-1224: inherited through a virtual base, the first on the way to the class whose constructor it is
+  ([class.inhctor.init]/1, CWG 2504), :inh-vb {:base V :fn g}: V constructed by `g`, V's constructor or V's inheriting one,
+  with the arguments, by the complete object's constructor (CI1), as clang's; the base-object one (CI2) takes no arguments
+  (clang's CodeGenTypes::inheritingCtorHasParams, Itanium's mangling the same) and a base between calls its own CI2 without
+  them. A variadic constructor so inherited is refused by name: clang's CodeGen does not compile it."
   [id bfid]
   (or (get-in (abi/cls id) [:inheriting bfid])
       (let [b (fnd bfid)
             c (abi/cls id)
+            vb (if (some #(and (= (:cls b) (:cls %)) (:virtual %)) (:bases c)) {:base (:cls b) :fn bfid} (:inh-vb b))
+            _ (when (and vb (:va (:ty b)) (not (checking?)))
+                (fail :virtual "a variadic constructor of " (:name (abi/cls (:cls b))) " inherited through a virtual base (clang does not compile it)"))
             fid (next-id)
             f (merge {:id fid :name (:name c) :kind :ctor :cls id :ty (:ty b) :implicit :ctor :inline true
                       :path (conj (vec (:path c)) [:cls id]) :scope (:scope c) :def-scope (:scope c) :linkage :cpp
@@ -13204,6 +13212,7 @@
                       ;; (cpp-s4: mangled by the class whose constructor it inherits in the end, Itanium §5.1.4.3, as
                       ;; clang names _Move_assign_base's `CI2 _Variant_storage`, which calls _Copy_assign_base's of the same)
                       :inh-name (or (:inh-name b) (:cls b))}
+                     (when vb {:inh-vb vb})
                      (when (:tinst b) {:tinst (:tinst b)})
                      ;; (cpp-rt-own3: an internal class's inheriting constructor internal, as implicit-fn!'s members: format.cc's
                      ;; __uniq_ptr_data<(anonymous)::__encoding, ...>'s CI2 __uniq_ptr_impl, written linkonce_odr before)
@@ -13338,12 +13347,13 @@
         ;; (cpp-s4: inherited transitively, a base's constructors that it inherits itself, [namespace.udecl]/3 and
         ;; [class.inhctor.init]/1: variant's _Move_assign_base, _Copy_assign_base, _Move_ctor_base and _Copy_ctor_base each
         ;; `using _Base::_Base;` down to _Variant_storage's)
+        ;; (cpp-inherit-virtual-1224: and through a virtual base, the code generator's too, inheriting-ctor!'s :inh-vb)
         inh-of (fn inh-of [cid seen]
                  (when (and (seq (:inherits-ctors (abi/cls cid))) (not (contains? seen cid)))
                    (let [nms (:inherits-ctors (abi/cls cid))]
                      (vec (for [b (:bases (abi/cls cid))
                                 :let [bc (:cls b)]
-                                :when (and (contains? nms (:name (abi/cls bc))) (or (checking?) (not (:virtual b))))
+                                :when (contains? nms (:name (abi/cls bc)))
                                 fid (concat (concat (ctor-candidates bc) (when-let [h (:ctor-candidates @hooks)] (h bc args)))
                                             (when-not (checking?)
                                               (inh-of bc (conj seen cid))))
@@ -22616,7 +22626,9 @@
        ;; the virtual bases, which the complete object's constructor initializes ([class.base.init]/7)
        :vbases (vec (for [v (abi/vbases-init cid)]
                       (let [t {:k :class :id v}]
-                        {:base v :init (if (contains? given [:base v]) (init-of t (get given [:base v])) (base-default-init t ctx f))})))
+                        {:base v :init (cond (contains? (:pre-inits f) v) (get (:pre-inits f) v)
+                                             (contains? given [:base v]) (init-of t (get given [:base v]))
+                                             :else (base-default-init t ctx f))})))
        :fields (vec (for [fl (:fields c)]
                       (let [x (get given [:field (:name fl)])]
                         {:field (:i fl) :at (get at-of [:field (:name fl)])
@@ -23199,9 +23211,16 @@
     (if-let [bfid (:inh-from f)]
       (let [b (fnd bfid)
             args (mapv (fn [pid] (let [n (var-node pid)] (if (= :ref (:k (:ty (var* pid)))) n (assoc n :cat :xv)))) pids)
-            bi {:i :ctor :fn bfid :args (call-args b args ctx)}]
+            bi {:i :ctor :fn bfid :args (call-args b args ctx)}
+            ;; (cpp-inherit-virtual-1224: through a virtual base V, :inh-vb, V by its constructor with the arguments, the
+            ;; complete object's (ctor-inits' :vbases), and a base between by its inheriting constructor's CI2, no argument)
+            vb (:inh-vb f)
+            pre (cond (nil? vb) {(:inh-base f) bi}
+                      (= (:base vb) (:inh-base f)) {(:inh-base f) bi}
+                      :else {(:base vb) {:i :ctor :fn (:fn vb) :args (call-args (fnd (:fn vb)) args ctx)}
+                             (:inh-base f) {:i :ctor :fn bfid :args []}})]
         (binding [*cutoff* Long/MAX_VALUE]
-          (upd-fn! fid assoc :tinits (ctor-inits ctx (assoc f :inits [] :pre-inits {(:inh-base f) bi})))))
+          (upd-fn! fid assoc :tinits (ctor-inits ctx (assoc f :inits [] :pre-inits pre)))))
     (do
     ;; (queue 499: a subobject's deleted or inaccessible destructor, cx-sub-dtor!)
     (cx-sub-dtor! f cls)
