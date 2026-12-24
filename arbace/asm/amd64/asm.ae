@@ -1187,9 +1187,12 @@
 
 (defn- prefix-allowed!
   "The written prefixes `pfx` (lock, rep, repe, repz, repne, repnz, notrack) on the matched instruction `opc`, refused in gas's words
-  where the instruction takes none: lock only on a lockable instruction whose destination is memory (xchg's either operand), the
-  rep family only on a string or I/O instruction (and ret, repne on a branch, BND's), notrack only on an indirect call or jmp."
-  [opc pfx]
+  where the instruction takes none: lock only on a lockable instruction whose destination is memory (xchg's either operand), and
+  not with `{evex}` (`force`), whose encoding has no place for it; the rep family on a string or I/O instruction (the matched
+  one's form, not the mnemonic: `rep movsd %xmm0, %xmm1` is SSE's), on ret, nop with no operand (pause's bytes), bsf and bsr
+  (tzcnt's and lzcnt's), rep, repe and repz on montmul and xsha1, repne on a branch (BND's); notrack only on an indirect call or
+  jmp."
+  [opc pfx force]
   (let [info (get (:insns *t*) opc)
         p (:print-intel info)
         base (str/trim (str (first (str/split (str (if (vector? p) (first p) p)) #"\s"))))
@@ -1199,8 +1202,14 @@
         reps (filter #{"rep" "repe" "repz" "repne" "repnz"} pfx)]
     (when (and (pfx "lock") (not (and (lockable base) mem-dst?)))
       (fail "expecting lockable instruction after `lock'"))
+    ;; (abf570's reading, 2026-12-24: `{evex} lock addl` had dropped the lock in silence; gas refuses it, its words not sent, so
+    ;; these are ours)
+    (when (and (pfx "lock") (= :evex force))
+      (fail "a lock prefix cannot be encoded with {evex}"))
     (doseq [r reps]
-      (when-not (or (re-matches #"(movs|cmps|scas|lods|stos|ins|outs)[bwdq]" base) (= base "ret")
+      (when-not (or (and (re-matches #"(movs|cmps|scas|lods|stos|ins|outs)[bwdq]" base) (re-matches #"RawFrm(DstSrc|Dst|Src)" form))
+                    (= base "ret") (#{"bsf" "bsr"} base) (and (= base "nop") (= form "RawFrm"))
+                    (and (#{"rep" "repe" "repz"} r) (#{"montmul" "xsha1"} base))
                     (and (#{"repne" "repnz"} r) (or (#{"call" "jmp" "ret"} base) (re-matches #"j[a-z]+" base))))
         (fail (str "invalid instruction `" base "' after `" r "'"))))
     (when (and (pfx "notrack") (not (and (#{"call" "jmp"} base) (re-matches #"MRM[24][rm]" form))))
@@ -1294,7 +1303,7 @@
                            (or (= "EncEVEX" (:enc info)) (#{:rex :rex2} (:force opts)) (contains? (set (:flags info)) :w)
                                (some #(or (low-byte-ext? %) (x86-64-ext? %)) regs)))
                   (fail (str "can't encode '" (str/lower-case h) "' in an instruction requiring EVEX/REX2/REX prefix"))))
-            _ (prefix-allowed! (nth e 2) pfx)
+            _ (prefix-allowed! (nth e 2) pfx (:force opts))
             [inst mi ccmp] (process (nth e 2) mi flags)
             flags (if ccmp (disj flags :use-evex) flags)]
         (cond-> (assoc (encode inst mi mode flags) :mi mi :pflags flags)
