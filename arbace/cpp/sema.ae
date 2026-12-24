@@ -196,6 +196,26 @@
           :path (:path parent [])}
          more))
 
+(defn- fn-ident
+  "What names the function `f` in a local entity's path, [:local f]: its record without its scopes and body, which refer to one another."
+  [f]
+  (select-keys f [:id :name :kind :cls :ty :cq :op :static :linkage :internal-l :internal :path :tinst :inline]))
+
+(def ^:private ^:dynamic *local-tags* "Function's id and name -> the places of its local classes and enumerations of the name, in order." nil)
+
+(defn- local-tag-path
+  "cpp-list-elision-1224, the code generator: the path of the class or enumeration `nm` declared by the node `n` in `scope`: in a function that
+  has one of the name already, `[:local f d]` with the discriminator d of Itanium §5.1.6. `struct Q` of two blocks had been one name, and the
+  linker had kept one's functions."
+  [scope nm n]
+  (let [path (vec (:path scope)) [k g] (first path)]
+    (if-not (and *local-tags* nm (= 1 (count path)) (= :local k) (:id g) (:_b n))
+      path
+      (let [key [(:id g) nm] b (:_b n)
+            v (get (swap! *local-tags* update key (fn [v] (let [v (or v [])] (if (some #(= b %) v) v (conj v b))))) key)
+            d (.indexOf ^java.util.List v b)]
+        (if (pos? d) [[:local g d]] path)))))
+
 (defn ucn-name
   "A name with its universal character names as their characters ([lex.charset]/2, [lex.name]: `\\u00C1`, `\\u00c1` and
   `\\U000000C1` one identifier, as clang's IdentifierInfo holds it); a name without a backslash itself (cpp-route: g++.dg's
@@ -2816,7 +2836,7 @@
           (enter! parent nm {:e :ns :scope s :pos -1}))
         s))))
 
-(declare declare-node! special-members! finish-class! local-in-fn class-context-point)
+(declare declare-node! special-members! finish-class! class-context-point)
 (declare ^:dynamic *nsdmi-active*)
 
 (def ^:dynamic *cx-member-node*
@@ -4959,7 +4979,8 @@
         _ (when-let [a (when-not (checking?) (attr-align scope n))]
             (when (> (long a) (long (try (abi/align-of under) (catch arbace.lang.ExceptionInfo _ a))))
               (fail :align "an enumeration with an alignment of its own (" (or (:name n) "unnamed") ")")))
-        es (or (when old-id (:scope (abi/enm old-id))) (new-scope :enum scope :path (conj (:path scope) [:enum id])))
+        lpath (local-tag-path scope nm n)
+        es (or (when old-id (:scope (abi/enm old-id))) (new-scope :enum scope :path (conj lpath [:enum id])))
         t {:k :enum :id id}
         ;; (queue 492, the checker: a member enumeration's access, its own or an earlier declaration's in the class: an opaque
         ;; `enum D : int;` under private:, defined by `enum C::D : int { y };` at namespace scope)
@@ -4969,7 +4990,7 @@
     ;; (cpp-def2, the checker: an enumeration's definition seen, its enumerator list; an opaque-enum-declaration alone declares
     ;; none, [dcl.enum]/3, name-expr's qualified lookup below)
     (when (and (checking?) old-id (:_body n)) (swap! abi/*enums* assoc-in [old-id :body] true))
-    (when-not old-id (swap! abi/*enums* assoc id (cond-> {:id id :name nm :path (:path scope) :under under :scope es :scoped scoped}
+    (when-not old-id (swap! abi/*enums* assoc id (cond-> {:id id :name nm :path lpath :under under :scope es :scoped scoped}
                                                   (and (checking?) (:_body n)) (assoc :body true)
                                                   ;; (cpp-rind: a fixed underlying type, [conv.prom]/4's and DR 1601's)
                                                   (get-in n [:fixedUnderlyingType :qualType]) (assoc :fixed true))))
@@ -5378,10 +5399,11 @@
                                             (let [lf (second (first (:path s)))] (and (map? lf) (not (or (:inline lf) (:tinst lf))))))
                                        true
                                        :else (recur (:parent s))))
-        cs (or (when-not reused (:scope (abi/cls id))) (new-scope :class scope :cls id :path (conj (:path scope) [:cls id]) :internal internal))
+        lpath (local-tag-path scope nm n)
+        cs (or (when-not reused (:scope (abi/cls id))) (new-scope :class scope :cls id :path (conj lpath [:cls id]) :internal internal))
         t {:k :class :id id}]
     (when-not old
-      (swap! abi/*classes* assoc id {:id id :name nm :path (:path scope) :scope cs :fields [] :bases [] :outer scope
+      (swap! abi/*classes* assoc id {:id id :name nm :path lpath :scope cs :fields [] :bases [] :outer scope
                                      :union (= "union" (:tagUsed n)) :header (header-node? n)
                                      ;; (queue 497, the checker: GNU's unavailable attribute on the class)
                                      :unavailable (and (checking?) (unavailable-node? n))})
@@ -5894,7 +5916,9 @@
                (when x (*on-refusal* x n)))
              (throw e)))
       ;; (cpp-late-init-1224: where the definition ends, its last member's last position; a local class's is within its function's body)
-      (when (and (not (checking?)) (:_b n) (not (local-in-fn id)))
+      (when (and (not (checking?)) (:_b n)
+                 ;; (by its scopes: a closure at namespace scope has no function in its path)
+                 (not (loop [s (or (:outer (abi/cls-peek id)) (:parent (:scope (abi/cls-peek id))))] (and s (or (#{:fn :block} (:kind s)) (recur (:parent s)))))))
         (abi/update-cls! id assoc :done-at (reduce max (long (:_b n)) (keep :_b (tree-seq map? :inner (last (filter map? (:inner n))))))))
       ;; (cpp-sema-rest, the checker: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, its
       ;; operand's names looked up once the class is complete -- the class's own members among them -- and, the class no
@@ -7233,7 +7257,7 @@
              :else (some #(when (cx-dtor-not-constexpr % (conj seen id)) (str "subobject of class '" (:name (abi/cls %)) "' has a non-'constexpr' destructor"))
                          (class-like-members id)))))))
 
-(declare analyze-implicit!)
+(declare analyze-implicit! own-copies? ce-implicit-assign!)
 
 (defn- cx-implicit-assign-constexpr?
   "cpp-def3 (the checker): whether the implicit or defaulted (no body) copy or move assignment operator `f` is constexpr by
@@ -8828,6 +8852,8 @@
                                   :else (not-constant "a member call without its object")))
                      rt (:ret (:ty f))]
                  (if (and this (= "=" (:op f)) (or (:defaulted f) (:implicit f)) (not (:body f)) (= 1 (count (:args e))))
+                   (if (and (not (checking?)) (own-copies? (:cls f)))
+                   (ce-implicit-assign! f (:args e) env this)
                    ;; (a defaulted or implicit copy or move assignment: the object's value, memberwise, [class.copy.assign]/12;
                    ;; the result the object)
                    (let [v (ce-init (first (:ps (:ty f))) (first (:args e)) env)]
@@ -8835,7 +8861,7 @@
                      ;; cpp1y/constexpr-lifetime7.C's `x = T()` after `x.~T()`)
                      (when (checking?) (ce-check-const! e this))
                      (ce-put! this (if (ce-loc? v) (ce-get v) v))
-                     this)
+                     this))
                    (let [env2 (cond-> (assoc (ce-args-env f (:args e) env) ::ret rt ::fn (:id f)) this (assoc ::this this))
                          p0 (some-> *ce-pos* deref)
                          pce-bad (and (checking?) (cx-pce-bad? (:id f)))
@@ -9159,6 +9185,7 @@
                                       (ce-full-expr (ce-init (::ret env) (:init s) env)))]
                   :else [:ret 0])
     :expr (do (ce-full-expr (ce-eval (:e s) env)) [:normal])
+    :copy-bytes (do (ce-put! (ce-lv (:dst s) env) (ce-get (ce-lv (:src s) env))) [:normal]) ; (an implicit assignment's array)
     :if (if (zero? (ce-num (ce-eval (:cond s) env))) (if (:else s) (ce-exec (:else s) env) [:normal]) (ce-exec (:then s) env))
     ;; (cpp-ce3, the checker: a loop's iterations bounded by GCC's -fconstexpr-loop-limit, [implimits]: past it GCC's error at the loop)
     :while (loop [k 0] (if (zero? (ce-num (ce-eval (:cond s) env))) [:normal]
@@ -9917,6 +9944,36 @@
                 (not (and (:cls f) (some-> (abi/cls (:cls f)) :lambda)))
                 (:node f) (not (header-node? (:node f))) (not (str/starts-with? (str (:name f)) "__")))))
 
+(defn- own-copies?
+  "cpp-late-init-1224, the code generator: whether a base or a member, at any depth, of the class `cid` has a copy or move constructor or
+  assignment of its own, so that an implicit one of `cid` is no copy of the value."
+  [cid]
+  (let [c (abi/cls cid)]
+    (some (fn [id] (let [m (abi/cls id)]
+                     (or (some #(let [f (fnd %)] (and f (not (:implicit f)) (not (:defaulted f)) (or (copy-ctor? f id) (move-ctor? f id) (copy-assign? f id) (move-assign? f id))))
+                               (concat (:ctors m) (:methods m)))
+                         (own-copies? id))))
+          (concat (map :cls (:bases c))
+                  (keep #(when-not (:static %) (class-id (loop [t (:ty %)] (if (abi/arr? (abi/unq t)) (recur (:of (abi/unq t))) t)))) (:fields c))))))
+
+(defn- implicit-def!
+  "The implicit or defaulted member `fid` with its definition (:tinits, :tassign), analyzed once."
+  [fid]
+  (let [f (fnd fid)]
+    (when-not (or (:analyzed f) (:params f))
+      (upd-fn! fid assoc :analyzed true)
+      (binding [*ce-manifest* false] (analyze-implicit! fid)))
+    (fnd fid)))
+
+(defn- ce-implicit-assign!
+  "An implicit assignment whose subobjects have operators of their own, member by member, [class.copy.assign]/12: with their values
+  copied `y = move(x)` had left x as it was, and an operator= that does more than copy had not run."
+  [f args env this]
+  (let [f (implicit-def! (:id f))]
+    (when-not (:tassign f) (not-constant "a call of " (:name f)))
+    (ce-exec {:s :block :items (vec (:tassign f))} (assoc (ce-args-env f args env) ::this this ::fn (:id f)))
+    this))
+
 (defn- ce-construct
   "The value of an object of class `cid` its constexpr constructor `fid` makes from the initializers `args`: its
   mem-initializers (the bases', then the members', [class.base.init]/13), then its body with `this`; `start` the object
@@ -9954,8 +10011,12 @@
       (if-let [at *ce-mi-at*] (ub! {:cx-at at} "'" (:name f) "' used before its definition") (ce-sure! "'" (:name f) "' used before its definition")))
     (when (seq (abi/vbases-init cid)) (not-constant "a class with virtual bases"))
     (when-not (:tbody f) (when (:body f) (binding [*ce-manifest* false] (analyze-fn! fid))))
+    (when (and (not (checking?)) (or (:defaulted f) (:implicit f)) (not (:body f)) (or (copy-ctor? f cid) (move-ctor? f cid)) (own-copies? cid))
+      (implicit-def! fid))
     (if (and (or (:defaulted f) (:implicit f)) (not (:body f)) (= 1 (count args))
-             (or (copy-ctor? f cid) (move-ctor? f cid)))
+             (or (copy-ctor? f cid) (move-ctor? f cid))
+             ;; (cpp-late-init-1224: with a subobject's own constructor member by member, below: Mv(const Mv &) had not run)
+             (or (checking?) (not (own-copies? cid))))
     ;; (a defaulted or implicit copy or move constructor: the object's value, memberwise, [class.copy.ctor]/14)
     (let [v (ce-init (first (:ps (:ty f))) (first args) env)]
       (if (ce-loc? v) (ce-get v) (not-constant "a copy of a value")))
@@ -10055,6 +10116,7 @@
               (not-constant "a default member initializer's this")
               (let [x (:e i)] (if (or cls? (and (nil? t) (abi/class? (abi/unq (:ty x))))) (ce-glvalue x env) (let [v (ce-eval x env)] (if t (ce-store t v) v)))))
       :bind (ce-lv (:e i) env)
+      :copy-bytes (ce-get (ce-lv (:e i) env)) ; (an implicit copy's array)
       ;; (cpp-ce2, the checker: the temporary a full-expression's, [class.temporary]/4 -- a reference variable's declaration takes it
       ;; out, ce-exec's lifetime extension; a return statement's dies at its end, [class.temporary]/6.11)
       :bind-temp (let [l (ce-cell-loc (ce-init (:ty i) (:init i) env))
@@ -12738,7 +12800,7 @@
                                             (reset! *at* call-at)
                                             (throw x))
                                         (throw x))))))
-                     #(init-for (nth ps i) (binding [*cutoff* Long/MAX_VALUE abi/*point* (cond (or (checking?) (:tinst f) (:lambda (some-> (:cls f) abi/cls-peek))) abi/*point* (:cls f) (class-context-point (:cls f)) :else (:_b d))
+                     #(init-for (nth ps i) (binding [*cutoff* Long/MAX_VALUE abi/*point* (cond (or (checking?) (:tinst f) (:lambda (some-> (:cls f) abi/cls-peek))) abi/*point* (:cls f) (let [k (class-context-point (:cls f))] (when-not (= ::instance k) k)) :else (:_b d))
                                                         *cx-no-imm* (if own *cx-no-imm* true) *cx-at-override* (if own at *cx-at-override*)]
                                            ;; (cpp-def, the checker: an error of the default argument's own expression is GCC's at the
                                            ;; default argument, in the declaration, not at the call that uses it ([dcl.fct.default]/5:
@@ -12952,6 +13014,15 @@
 ;; base); a use the slice does not model -- a template's specialization, a closure's or a local class's member, a member
 ;; named through two paths -- is not judged.
 
+(defn- past-closures
+  "The function the function `g` is in when it is a closure's operator(), {:cls C} of a closure in the class C, {} of one in a namespace; else `g`."
+  [g]
+  (let [l (some-> (:cls g) abi/cls)]
+    (if-not (:lambda l) g
+      (let [p (rseq (vec (:path l)))]
+        (if-let [g (some (fn [[k g]] (when (= :local k) g)) p)] (recur g)
+                (if-let [c (some (fn [[k c]] (when (= :cls k) c)) p)] {:cls c} {}))))))
+
 (defn- cx-enclosing-classes
   "The class `cid` and the classes it is nested in ([class.access.nest]: a nested class is a member, with its enclosing
   classes' access), or nil for a closure or a local class (not judged)."
@@ -12965,7 +13036,7 @@
                 (and (= :class (:kind s)) (:cls s)) (recur (:cls s) out)
                 ;; (cpp-requires-1224, the code generator: [class.local]/1, a local class has the access of the function it is in: that
                 ;; function's class and its enclosing ones)
-                (not (checking?)) (let [g (some (fn [[k g]] (when (= :local k) g)) (rseq (vec (:path cl))))]
+                (not (checking?)) (let [g (some (fn [[k g]] (when (= :local k) g)) (rseq (vec (:path cl)))) g (when g (past-closures g))]
                                     (when g (if (:cls g) (recur (:cls g) out) out)))
                 :else nil))))))
 
@@ -12976,7 +13047,8 @@
     (let [cl (abi/cls c) s (loop [s (:outer cl)] (if (and s (= :tparams (:kind s))) (recur (:parent s)) s))]
       (when (and cl (not (:lambda cl)))
         (if (and s (= :class (:kind s)) (:cls s)) (recur (:cls s))
-            (some (fn [[k g]] (when (= :local k) g)) (rseq (vec (:path cl)))))))))
+            (when-let [g (some (fn [[k g]] (when (= :local k) g)) (rseq (vec (:path cl))))]
+              (let [g (past-closures g)] (when (:id g) g))))))))
 
 (defn- cx-tinst-context
   "Queue 502 (the checker; 499-3 (a)): EffectiveContext of the body of a function template's specialization `f`
@@ -14426,7 +14498,7 @@
         ;; (reported here, once, the refusal unwinding the analyses that asked it)
         (when (and (checking?) *on-refusal* (:node fl)) (*on-refusal* e (:node fl)))
         (throw (ex-info (.getMessage ^Throwable e) (assoc (ex-data e) :cx/reported true))))
-      (let [d (binding [*nsdmi-active* (conj *nsdmi-active* k) abi/*point* (when-not (checking?) (class-context-point cid))] (f))]
+      (let [d (binding [*nsdmi-active* (conj *nsdmi-active* k) abi/*point* (when-not (checking?) (let [k (class-context-point cid)] (when-not (= ::instance k) k)))] (f))]
         ;; (cpp-def3, the checker: a class template's specialization whose default member initializer makes an object of that
         ;; class by its implicit or defaulted default constructor -- `int i = (A<0>(), 0);`, `B* p = new B<N>;` -- needs its own
         ;; instantiation again, [temp.inst]/? with [class.base.init]/9: GCC's "recursive instantiation of default member
@@ -19056,7 +19128,7 @@
         k (long (or (get @*lambda-counts* ckey) 0))
         _ (swap! *lambda-counts* assoc ckey (inc k))
         mname (when ul? (str "Ul" (abi/mangle-params ps) "E" (if (zero? k) "" (dec k)) "_"))
-        path (if encl-f [[:local encl-f]] (vec (:path (:scope ctx))))
+        path (if encl-f [[:local (if (checking?) encl-f (fn-ident encl-f))]] (vec (:path (:scope ctx))))
         id (next-id)
         cs (new-scope :class (:scope ctx) :cls id :path (conj path [:cls id]))
         t {:k :class :id id}
@@ -19106,7 +19178,10 @@
         default (some #(case % "=" :copy "&" :ref nil) items)
         ;; (cpp-sema-rest5, the checker: the capture-default, the simple captures and the mutability kept in the lambda's scope,
         ;; for decltype((x)) of an entity it would capture by copy, cx-decltype-closure-type)
-        fs (cond-> (new-scope :fn (:scope ctx)) (checking?) (assoc :cx-lam {:default default :mutable mutable :items items}))
+        fs (cond-> (new-scope :fn (:scope ctx)) (checking?) (assoc :cx-lam {:default default :mutable mutable :items items})
+                   ;; (cpp-list-elision-1224, the code generator: a class declared in the closure's body is local to its operator(), as in
+                   ;; analyze-fn!: `struct Z` of two closures had one name, Z::g or main::Z::g, and the linker kept one's functions)
+                   (not (checking?)) (assoc :path [[:local (fn-ident (fnd fid))]]))
         lam {:cls id :caps (atom {}) :inits (atom []) :default default :encl ctx :explicit {}}
         pids (vec (map-indexed (fn [i pt] (let [pid (next-id) nm (:name (nth pn i))]
                                             (swap! *vars* assoc pid {:id pid :name nm :storage :param :fn fid
@@ -19322,7 +19397,7 @@
         encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
         inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
         ul? (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f))))))
-        path (if encl-f [[:local encl-f]] (vec (:path (:scope ctx))))
+        path (if encl-f [[:local (if (checking?) encl-f (fn-ident encl-f))]] (vec (:path (:scope ctx))))
         id (next-id)
         ;; (its specializations of internal linkage outside an inline function, as the non-generic operator is)
         cs (new-scope :class (:scope ctx) :cls id :path (conj path [:cls id]) :internal (not inline?))
@@ -24090,28 +24165,33 @@
 (declare analyze-fn!*)
 
 (defn- class-context-point
-  "cpp-late-init-1224: the point of evaluation in a complete-class context of the class `cid` ([class.mem.general]/7): after the outermost
-  class around it; nil for a template's instance and a local class."
+  "cpp-late-init-1224: the point of evaluation in a complete-class context of the class `cid` ([class.mem.general]/7): after the last of
+  the classes around it, through functions and closures too (a local class of a member function), one defined outside its class among
+  them; nil when none has a place, a local class's; ::instance in a template's instance."
   [cid]
-  (loop [cid cid d nil]
-    (let [c (abi/cls-peek cid)]
-      (cond (or (nil? c) (:targs c) (:tmpl c)) nil
-            :else (let [d (if (:done-at c) (max (long (or d 0)) (inc (long (:done-at c)))) d)] ; (a nested class may be defined after its class)
-                    (if (:cls (:outer c)) (recur (:cls (:outer c)) d) d))))))
+  (loop [cid cid s nil d nil]
+    (let [c (when cid (abi/cls-peek cid))]
+      (cond (and (nil? c) (nil? s)) d
+            (nil? c) (if (= :class (:kind s)) (if (:cls s) (recur (:cls s) nil d) (recur nil (:parent s) d)) (recur nil (:parent s) d))
+            (or (:targs c) (:tmpl c)) ::instance
+            :else (recur nil (or (:outer c) (:parent (:scope c))) (if (:done-at c) (max (long (or d 0)) (inc (long (:done-at c)))) d))))))
 
 (defn- fn-point
   "cpp-late-init-1224: the point of evaluation of the function `f`'s body: where it is written, or, inside a class (a friend's too), after the class; none
   for a template's instance or an implicit member; a closure's is the one it is analyzed at."
   [f]
-  (let [b (:_b (:body f)) cid (or (:cls f) (:friend-cls f) (some (fn [s] (loop [s s] (case (:kind s) :class (:cls s) :tparams (recur (:parent s)) nil))) ; (a friend's, whose first declaration was outside)
-                                                           [(:def-scope f) (:scope f)])) c (when cid (abi/cls-peek cid))]
+  (let [b (:_b (:body f))
+        cid (or (:cls f) (:friend-cls f)
+                ;; (a friend's, whose first declaration was outside)
+                (some (fn [s] (loop [s s] (case (:kind s) :class (:cls s) :tparams (recur (:parent s)) nil))) [(:def-scope f) (:scope f)]))
+        c (when cid (abi/cls-peek cid)) g (when (and cid (not (:lambda c))) (some-> (local-in-fn cid) fnd))]
     (cond (:lambda c) abi/*point*
           ;; (one the evaluation or a deduced return type needs is instantiated where it is asked, [temp.inst]/5)
           (and (:tinst f) (or (:constexpr f) (has-auto? (or (:ret (:ty f)) {})))) abi/*point*
-          (or (nil? b) (:tinst f) (:targs c)) nil
+          (or (nil? b) (:tinst f)) nil
           (nil? c) b
-          :else (let [k (class-context-point cid)] (if k (max (long b) (long k)) (when-not (loop [c c] (when c (or (:targs c) (recur (some-> (:cls (:outer c)) abi/cls-peek)))))
-                                                                                      b))))))
+          (:tinst g) (fn-point g) ; (a local class's member in a specialization's body)
+          :else (let [k (class-context-point cid)] (cond (= ::instance k) nil k (max (long b) (long k)) :else b)))))
 
 (defn analyze-fn!
   "Analyzes a function's body (and a constructor's mem-initializers) into :tbody."
@@ -24154,7 +24234,7 @@
         fs (new-scope :fn (or home-ns (:def-scope f) (:scope f)) :internal (boolean (:internal f)))
         ;; a class or enumeration declared in the body is local to the function: its names mangle as Z <encoding> E ...
         ;; (abi's [:local f] path, as G2's closures have it)
-        fs (assoc fs :path [[:local (select-keys f [:id :name :kind :cls :ty :cq :op :static :linkage :internal-l :internal :path :tinst :inline])]])
+        fs (assoc fs :path [[:local (fn-ident f)]])
         ;; a member's body sees the class's members: its scope is the class's for lookups
         fs (if (and cls (not (:keep-def-scope f))) (assoc fs :parent (:scope (abi/cls cls))) fs)
         pids (vec (map-indexed (fn [i t]
@@ -25820,7 +25900,7 @@ protected:
   variables and classes are the generator's own copies (gen-module)."
   []
   (merge {#'*src* *src* #'*ids* *ids* #'*order* *order* #'*proot* *proot* #'*root* *root* #'*header-cache* *header-cache*
-          #'*last-anon* *last-anon* #'*lambda-counts* *lambda-counts* #'*conv-tmpl-cache* *conv-tmpl-cache*}
+          #'*last-anon* *last-anon* #'*lambda-counts* *lambda-counts* #'*local-tags* *local-tags* #'*conv-tmpl-cache* *conv-tmpl-cache*}
          (when-let [h (:state @hooks)] (h))))
 
 (defn analyze-program
@@ -25835,7 +25915,7 @@ protected:
   (binding [*cx-dropped* dropped
             *on-refusal* (if dropped (fn [e n] (when-not (cx-poisoned? e n) (h0 e n))) h0)
             *src* src *fns* (atom {}) *vars* (atom {}) *ids* (atom 0) *order* (atom [])
-            abi/*classes* (atom {}) abi/*enums* (atom {}) abi/*ns-tags* (atom {}) *proot* proot *root* root *header-cache* (atom {}) *last-anon* (atom nil) *lambda-counts* (atom {})
+            abi/*classes* (atom {}) abi/*enums* (atom {}) abi/*ns-tags* (atom {}) *proot* proot *root* root *header-cache* (atom {}) *last-anon* (atom nil) *local-tags* (when-not (checking?) (atom {})) *lambda-counts* (atom {})
             *conv-tmpl-cache* (memo-table) *cx-udir-pos* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-ns* (when (checking?) (java.util.IdentityHashMap.))
             *cx-hdr-names* (when (checking?) (cx-hdr-names nodes))

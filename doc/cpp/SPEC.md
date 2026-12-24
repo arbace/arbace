@@ -1170,7 +1170,8 @@ template deep, and an explicit specialization `template <> template <> int A<cha
 typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`). The call of an object takes the operators
 of its class only, and an operator's unqualified lookup ignores member functions (`operator-lookup.cpp`).
 A constant object's initializer is evaluated with class objects assigned by their implicit operator= and with functions' addresses, so
-that a table of functions made by a constexpr function is a constant, std::visit's among them (`constexpr-function-table.cpp`, `hdr-visit.cpp`).
+that a table of functions made by a constexpr function is a constant, std::visit's among them (`constexpr-function-table.cpp`, `hdr-visit.cpp`). An implicit copy or move of
+a class whose subobjects have operators of their own runs them (`constexpr-implicit-copies.cpp`).
 A judgement kept for the next question -- a concept's satisfaction, a partial specialization's constraints, a conversion through a
 constructor or conversion template -- is final: one about a class not finished yet is given and asked again, and a template's own signature
 that does not analyze is no failure of whoever asks first (`asked-early.cpp`, `hdr-iterator-concepts.cpp` and its questions reversed).
