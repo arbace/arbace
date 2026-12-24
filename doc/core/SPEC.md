@@ -34637,8 +34637,7 @@ bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `
 that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
 `int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
 literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
-`decltype((f))` of a function f is a pointer's type, not a reference's. Silent in any program: `S(a,__VA_ARGS__)` of the arguments
-`1, 2`, where S writes `#__VA_ARGS__`, keeps the space the source has before the 2, which g++ drops.
+`decltype((f))` of a function f is a pointer's type, not a reference's.
 
 **One rule where g++ and clang++ differ.** `f({b})` with b an object of an aggregate B that has `operator int`, for `f(B)` beside
 `f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++
