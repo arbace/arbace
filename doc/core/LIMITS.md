@@ -30,7 +30,6 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 |---|---|---|
 | Rust programs that rustc refuses are taken: no lifetime check, no "type annotations needed" | Rust | §4 |
 | OCaml programs that ocamlc refuses are taken: a type in a signature is not compared with the structure's | OCaml | §9 |
-| A destructor runs before an uncaught exception ends the program | C++ | §3 |
 | Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
 | Signed overflow wraps under `-ftrapv` | C, C++ | §2, §3 |
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
@@ -109,7 +108,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class template's specialization's alignment where the class is needed complete | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
 | the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
 | an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
-| an exception nothing catches, or only handlers of another type | other: the cleanups run, then the program ends with 134; g++ runs none. Through a `noexcept` function both run those below it | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
+| an exception thrown out of a `noexcept` function | other: the function's objects made inside a `try` that does not take the exception are destroyed before `std::terminate`, as in clang's program; g++'s destroys only those of the functions below it | doc/llvm/LOWER.md §8 | class `uncaught-cleanups` | built |
 | `-ftrapv` | **unchecked**: our generator takes it and overflow wraps; `cppi check` leaves it out for both routes; `cppi run` gives it to clang, whose IR traps | doc/cpp/SPEC.md §15 | none | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
 | a virtual call in a demanded constant; a member template of a member template's partial specialization, defined outside; template arguments of a class that holds a union or a pointer to a function; a template argument that reads a scalar through a reference, `il<cr>` of `const int &cr = ci;` | refused by name | §51 | none | built |
@@ -373,5 +372,5 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
 - §44.10 against §44.9 and §44.11, on threads: corrected, above.
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
-- The journal's batch confirmations against five rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
-  uncaught exception, x86's order): the batch covers them by its words, and no one put them to the user singly. Open.
+- The journal's batch confirmations against four rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile,
+  x86's order): the batch covers them by its words, and no one put them to the user singly. Open.

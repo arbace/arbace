@@ -979,6 +979,166 @@
                            {:name (str "cx$" (if dtor "fini" "init") "$" i "$" j) :dtor dtor :prio prio :fn s})))))
                  (filter #(= (first %) 'llvm/global) forms)))))
 
+;; ---------------------------------------------------------------------------------------------
+;; The search phase (eh-search-1224, the user's decision of 2026-12-24; doc/llvm/LOWER.md §8)
+
+(def ^:dynamic *cxx-link*
+  "Whether the module is linked with C++'s layer though no function of it has C++'s personality: a setjmp of it restores the list of
+  scopes (eh-scopes) too." nil)
+
+;; the functions ci's setjmp statement names (go/arbace/ci/natives.ae's; C's builder's setjmp-names), for both roads: called directly, by an
+;; invoke, or through a load of a file-scope object initialized with one (`static int (*sj)(jmp_buf) = setjmp;`)
+(def setjmp-names #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp"})
+
+(defn- global-name "A global reference's name, or nil." [v]
+  (when (or (and (symbol? v) (= "g" (namespace v))) (and (seq? v) (= 'g (first v)))) (gname-str v)))
+
+(defn setjmp-globals
+  "The names of FORMS' globals whose initializer is a function of setjmp-names (C's builder's setjmp-aliases)."
+  [forms]
+  (set (for [f forms :when (= 'llvm/global (first f))
+             :let [init (first (drop 3 f)) init (if (vector? init) (peek init) init)]
+             :when (contains? setjmp-names (global-name init))]
+         (gname-str (second f)))))
+
+(defn setjmp-regs
+  "The locals of BLOCKS loaded from a global of GLOBALS (setjmp-globals'): a call through one is a setjmp's."
+  [globals blocks]
+  (if (empty? globals)
+    #{}
+    (set (for [b blocks x (nnext b)
+               :when (and (seq? x) (= '= (first x)))
+               :let [[_ r i] x]
+               :when (and (seq? i) (= 'load (first i)) (contains? globals (global-name (peek (or (first (filter vector? (rest i))) [nil])))))]
+           r))))
+
+(defn setjmp-callee?
+  "Whether a call of CALLEE is a setjmp's: one of setjmp-names, or a local of REGS (setjmp-regs')."
+  [regs callee]
+  (boolean (or (contains? setjmp-names (global-name callee)) (and (symbol? callee) (contains? regs callee)))))
+
+(defn- landing-clauses
+  "A landingpad's clauses as the entries of its table: [1 TYPE] a catch (null: every exception), [2 null] a filter and after it
+  [3 TYPE] each of its types. A cleanup alone has none."
+  [inst]
+  (vec (mapcat (fn [c]
+                 (when-not (= :cleanup c)
+                   (case (first c)
+                     catch [[1 (nth c 2)]]
+                     filter (let [fv (nth c 2)]
+                              (cons [2 'null] (cond (= 'zeroinitializer fv) nil
+                                                    (and (seq? fv) (= 'array (first fv))) (for [[_ ti] (rest fv)] [3 ti])
+                                                    :else (refuse :unwind "a landing pad's filter " (pr-str fv)))))
+                     (refuse :unwind "a landing pad's clause " (pr-str c)))))
+               (drop 2 inst))))
+
+(defn- inst-of [x] (if (= '= (first x)) (nth x 2) x))
+(defn- option [xs k] (second (drop-while #(not= k %) xs)))
+(defn- call-callee [i] (when (#{'call 'invoke 'callbr} (first i)) (second (second (split-flags (rest i))))))
+
+(defn- block-targets
+  "The labels a block's last instruction may go to, or nil when it is none of those named here."
+  [i]
+  (case (first i)
+    (ret unreachable resume) []
+    br (let [xs (take-while #(not (keyword? %)) (rest i))] (if (= 1 (count xs)) xs (drop 2 xs)))
+    switch (cons (nth i 3) (map peek (nth i 4)))
+    invoke [(option i :to) (option i :unwind)]
+    nil))
+
+(defn- active-at-start
+  "By block, the clauses active at its start: a table's entries, [] for none, or :unknown where its predecessors differ. WANT gives those
+  an instruction asks, AFTER those it leaves (or nil: as they were); START the
+  entry's: [], or :unknown where the function writes none there."
+  [blocks after start]
+  (let [index (zipmap (map second blocks) (range)) n (count blocks)
+        succ (mapv #(block-targets (inst-of (last %))) blocks)
+        end (fn [b s] (reduce (fn [s x] (or (after x) s)) s (nnext b)))]
+    (if-not (every? (fn [ts] (and ts (every? index ts))) succ)
+      (vec (repeat n :unknown))
+      (loop [st (assoc (vec (repeat n nil)) 0 start) todo [0]]
+        (if-let [k (first todo)]
+          (let [e (end (nth blocks k) (st k))
+                [st more] (reduce (fn [[st more] t]
+                                    (let [j (index t) old (st j) new (cond (nil? old) e (= old e) old :else :unknown)]
+                                      (if (= old new) [st more] [(assoc st j new) (conj more j)])))
+                                  [st []] (nth succ k))]
+            (recur st (into (subvec todo 1) more)))
+          (mapv #(or % :unknown) st))))))
+
+(defn eh-scopes
+  "A module's FORMS with the scopes the search phase walks. A function of C++'s personality that has a landing pad with a catch or a
+  filter keeps a scope in its frame, %cx$scope: the scope below it and the table of the clauses active, or null. It is linked at the head
+  of the thread's list cx$top at entry and unlinked before each return; the returns the two roads write themselves, while the flag is
+  set, unlink it by the function's option :cx/above. A call that may unwind has its landing pad's table active, written where the
+  block's predecessors do not leave it so. After a setjmp the list is as the function had it: a longjmp leaves the frames above
+  linked. The layer's _Unwind_RaiseException (arbace/cpp/rt/eh.c.ae) walks the list before it raises the flag. A module of
+  another personality or of none is as it was (*cxx-link*). Asked by both roads, the lowering to C and arbace.kernel.llvm.emit."
+  [forms]
+  (let [defs (filter #(= 'llvm/define (first %)) forms)
+        body (fn [f] (option (drop 4 f) :body))
+        insts (fn [f] (mapcat #(map inst-of (nnext %)) (body f)))
+        cxx? (fn [f] (some #(= 'g/__gxx_personality_v0 %) (tree-seq coll? seq (option (drop 4 f) :personality))))
+        sj-globals (setjmp-globals forms)]
+    (if-not (and (or *cxx-link* (some cxx? defs)) (not= "eh-no-scopes" *fault*))
+      forms
+      (let [groups (into {} (for [f forms :when (= 'llvm/attributes (first f))] [(second f) (nth f 2)]))
+            nounwind? (fn [as] (some #(= :nounwind %) (mapcat #(if (integer? %) (get groups %) [%]) as)))
+            quiet (set (for [f forms :when (and (#{'llvm/declare 'llvm/define} (first f)) (nounwind? (option (drop 4 f) :attrs)))] (second f)))
+            intrinsic? (fn [i] (let [g (call-callee i)] (and (symbol? g) (str/starts-with? (name g) "llvm."))))
+            may? (fn [i] (when-let [g (call-callee i)]
+                           (not (or (nounwind? (option i :attrs)) (quiet g) (and (seq? g) (= 'asm (first g)))
+                                    (intrinsic? i)))))
+            tables (atom []) used (atom false)
+            table (fn [cl] (let [k (.indexOf ^java.util.List @tables cl)]
+                             (symbol "g" (str "cx$clauses." (if (neg? k) (do (swap! tables conj cl) (dec (count @tables))) k)))))
+            head '[ptr g/cx$top]
+            scoped (fn [f]
+                     (let [blocks (body f) pads (into {} (for [b blocks x (nnext b) :let [i (inst-of x)] :when (= 'landingpad (first i))] [(second b) (landing-clauses i)]))
+                           regs (setjmp-regs sj-globals blocks)
+                           setjmp? (fn [i] (when-let [g (call-callee i)] (setjmp-callee? regs g)))
+                           own (and (cxx? f) (some seq (vals pads))) sj (some setjmp? (insts f))]
+                       (if-not (or own sj)
+                         f
+                         (let [_ (reset! used true)
+                               want (fn [i] (when (may? i) (or (get pads (option i :unwind)) [])))
+                               after (fn [x] (let [i (inst-of x)] (if (setjmp? i) :unknown (want i))))
+                               ;; the entry's first call asks its own table: none is written before it
+                               asks? (when-let [c (first (remove intrinsic? (filter call-callee (map inst-of (nnext (first blocks))))))] (may? c))
+                               starts (when own (active-at-start blocks after (if asks? :unknown [])))
+                               active (fn [cl] [(list 'store ['ptr (if (empty? cl) 'null (table cl))] '[ptr %cx$at] :align 8)])
+                               ;; the head's address asked once a function: on Go's road a thread-local's is a call
+                               top '[ptr %cx$top]
+                               leave [(list 'store '[ptr %cx$above] top :align 8)]
+                               relink [(list 'store ['ptr (if own '%cx$scope '%cx$above)] top :align 8)]
+                               ;; the normal edge of an invoke of setjmp
+                               rejoin (set (for [i (insts f) :when (and (setjmp? i) (= 'invoke (first i)))] (option i :to)))
+                               enter (concat (when own '[(= %cx$scope (alloca (struct ptr ptr) :align 8)) (= %cx$at (getelementptr :inbounds i8 [ptr %cx$scope] [i64 8]))])
+                                             [(list '= '%cx$top (list 'getelementptr 'i8 head '[i64 0])) (list '= '%cx$above (list 'load 'ptr top :align 8))]
+                                             (when own (concat ['(store [ptr %cx$above] [ptr %cx$scope] :align 8)] (when-not asks? (active [])) relink)))
+                               block (fn [k b]
+                                       (let [s (volatile! (get starts k)) tail (some #(= :musttail (option (inst-of %) :tail)) (nnext b)) [phis is] (split-with #(= 'phi (first (inst-of %))) (nnext b))
+                                             one (fn [x]
+                                                   (let [i (inst-of x) w (when own (want i))
+                                                         pre (when (and w (not= w @s) (not (and (= "eh-stale" *fault*) (= [] w)))) (active w))]
+                                                     (when own (when-let [a (after x)] (vreset! s a)))
+                                                     (concat pre
+                                                             (when (and own (or (and (= 'ret (first i)) (not tail)) (= :musttail (option i :tail)))) leave)
+                                                             [x]
+                                                             (when (and (setjmp? i) (not= 'invoke (first i)) (not= "eh-setjmp" *fault*)) relink))))]
+                                         (apply list 'block (second b)
+                                                (concat (when (zero? k) enter) phis (when (rejoin (second b)) relink) (mapcat one is)))))]
+                           (apply list (concat (take 4 f)
+                                               (mapcat (fn [[k v]] [k (if (= :body k) (vec (map-indexed block v)) v)]) (partition 2 (drop 4 f)))
+                                               (when (and own (not= "eh-linked" *fault*)) [:cx/above '%cx$above])))))))
+            forms (mapv #(if (= 'llvm/define (first %)) (scoped %) %) forms)
+            entry '(struct i64 ptr)]
+        (into (cond-> forms @used (conj '(llvm/global g/cx$top ptr :linkage :external :thread-local true :align 8)))
+              (for [[k cl] (map-indexed vector @tables)]
+                (list 'llvm/global (symbol "g" (str "cx$clauses." k)) (list 'array (inc (count cl)) entry)
+                      (apply list 'array (concat (for [[kind ti] cl] [entry (list 'struct ['i64 kind] ['ptr ti])]) [[entry 'zeroinitializer]]))
+                      :linkage :internal :constant true :align 8)))))))
+
 (defn cinit
   "A global's initializer as a C initializer."
   [v t]
@@ -1087,7 +1247,11 @@
              (and decl (has-attr? (group-attrs (:attrs decl)) :nounwind))
              (and s (str/starts-with? s "llvm."))))))
 
-(defn- dummy-return [] (if (:void (deref *fn*)) '(return) '(return cx$z)))
+(defn- dummy-return
+  "The return of a function while the flag is set: its scope (eh-scopes) unlinked, a zero returned."
+  []
+  (let [r (if (:void (deref *fn*)) '(return) '(return cx$z))]
+    (if-let [a (:above @*fn*)] (list 'do (list 'set! (:c (get *globals* "cx$top")) (value a 'ptr)) r) r)))
 
 (defn- typeid [ti]
   (let [k (if (= ti 'null) :all (gname-str ti))]
@@ -1882,7 +2046,7 @@
                               :let [v (when (vector? arg) (peek arg))]
                               :when (and (symbol? v) (str/starts-with? (name v) "%"))]
                           (local-sym v))))
-        state (atom {:void (= rt 'void) :name (gname-str (second f)) :dyn dyn :va-areas va-areas :allocas [] :phis {} :block nil :entry-block true
+        state (atom {:void (= rt 'void) :name (gname-str (second f)) :dyn dyn :above (:cx/above o) :va-areas va-areas :allocas [] :phis {} :block nil :entry-block true
                      :last-param (some-> (last (remove :byval params)) :c (vary-meta (constantly nil)))})
         _ (doseq [b blocks]
             (let [[_ l & is] b]
@@ -2255,7 +2419,7 @@
   [forms ^String c-name]
   (let [forms (mapv hex-ints forms)
         forms (if *ci* (mapv target-types-out forms) forms)
-        forms (module-asm-symbols forms)
+        forms (eh-scopes (module-asm-symbols forms))
         ;; llvm-silent-1224 (R1): a function's prefix data (bytes before its entry, LangRef's "Prefix Data", read at the
         ;; function's address less their size) and prologue data (code run at its entry) have no C: refused by name, where both
         ;; were dropped
@@ -2430,7 +2594,7 @@
   [verb & args]
   (case verb
     "lower" (let [[f & more] args o (apply hash-map more)
-                  r (lower-file f (.getName (java.io.File. (str (or (get o "-o") (str/replace f #"\.ll$" ".c"))))))]
+                  r (binding [*cxx-link* true] (lower-file f (.getName (java.io.File. (str (or (get o "-o") (str/replace f #"\.ll$" ".c")))))))]
               (if (:refused r)
                 (do (binding [*out* *err*] (println (str f ": refused (" (name (:refused r)) "): " (:message r)))) (System/exit 3))
                 (do (when-let [fo (get o "--forms")] (spit fo (:ae r)))
@@ -2445,7 +2609,7 @@
                                              (fn [] (let [forms (try (llvm/read-ll ll) (catch Throwable e nil))
                                                           [_ rt d] (llvm/roundtrip-one (str dir "/forms.ae") (or forms ll) (str dir "/print.ll"))
                                                           _ (spit (str dir "/rt.status") (str rt "\t" d "\n"))
-                                                          r (lower-file (or forms ll) (str n ".c"))]
+                                                          r (binding [*cxx-link* true] (lower-file (or forms ll) (str n ".c")))]
                                                       (if (:refused r)
                                                         (spit (str dir "/lower.refused") (str (name (:refused r)) "\t" (str/replace (str (:message r)) #"[\t\n]" " ") "\n"))
                                                         (do (spit (str dir "/lowered.c.ae") (:ae r)) (llvm/spit-latin1 (str dir "/lowered.c") (:c r))))
