@@ -2826,11 +2826,17 @@
 (declare gcc-type-str)
 (declare lambda-nx?)
 (def ^:dynamic *nx-strict*
-  "Review N2a: true while a lambda-declarator's noexcept-specifier is judged (lambda-nx?): an operand noexcept-of cannot analyze is
-  refused, not false, and a call through a pointer to function counts potentially-throwing. Review N2d: for the operand's own
-  expression alone -- analyze-fn!, where every body's analysis starts (a generic lambda's or a function template's
-  specialization, a class template's member, a constexpr call's), rebinds it false, its result kept past the operand:
-  `[g]() noexcept(noexcept(g(1)))` had analyzed g<int>'s `noexcept(fp())` as strict."
+  "Review N2a: set while a lambda-declarator's noexcept-specifier is judged (lambda-nx?): an operand noexcept-of cannot analyze is
+  refused by name, not false, and a call through a pointer to function counts potentially-throwing. Reviews N2d and N2e: for
+  the operand's own expression alone. lambda-nx? binds ::own; noexcept-of's own call keeps it, any nested one (another
+  declaration's specifier met while the operand is analyzed: a specialization's, a member's) binds false; while the operand
+  is analyzed it is the operand's root node, and noexcept(e)'s walker is strict only for a CXXNoexceptExpr node of that
+  tree (identical?). So no result cached past the operand is computed strict: a concept's satisfaction
+  (template.ae's concept-satisfied? memo), a function template's or a generic lambda's specialization and its body
+  (instantiate-fn's memo, analyze-fn!, which rebinds it false besides), a class template's members and static inline
+  members, a variable template's and a constexpr variable's value (:cx-ice-val), the overload and alias-template memos and
+  a requires-expression's result -- their nodes are none of the operand's. `[]() noexcept(NX<int> || !NX<int>)` had cached
+  NX<int> false, `[g]() noexcept(noexcept(g(1)))` g<int>'s `noexcept(fp())`."
   false)
 
 (defn- noexcept-of
@@ -2838,6 +2844,9 @@
   true ([except.spec]/2; G4: the headers' noexcept(__and_<...>::value), evaluated in `scope`, not noexcept when it
   cannot be)."
   [scope ^String qt]
+  ;; (review N2e: strict for a lambda-declarator's own call alone, ::own, any nested one -- another declaration's specifier
+  ;; met while the operand is analyzed -- not)
+  (binding [*nx-strict* (if (identical? ::own *nx-strict*) ::own false)]
   (let [qt (or qt "")
         m (re-matcher #"\bnoexcept\b" qt)
         ;; (review N3: the function's own noexcept-specifier, at parenthesis depth 0 -- a parameter's `void (*)() noexcept`
@@ -2886,7 +2895,8 @@
                                                  (not (abi/ref? (:ty (var* (:id (:e %)))))))
                                            (tree-seq coll? (fn [c] (if (map? c) (vals c) (seq c))) a)))
                             (nx! (ex-info "codegen: use of parameter outside function body in a noexcept-specifier" {:codegen/refused :constexpr :cx/node x})))
-                        v (try (ce-try (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} x))))
+                        ;; (review N2e: the operand's own nodes strict, *nx-strict* its root while it is analyzed)
+                        v (try (ce-try (rv (binding [*cutoff* Long/MAX_VALUE *nx-strict* (when *nx-strict* x)] (analyze {:scope scope} x))))
                                (catch arbace.lang.ExceptionInfo ex
                                  ;; (review N2a: a lambda-declarator's operand not analyzed -- a name of its own parameters, out of the
                                  ;; enclosing scope's sight -- refused by name in the code generator, never a guessed false)
@@ -2936,11 +2946,11 @@
                   ;; (review N2, N2a: a noexcept operator the native parser kept no node of -- since N2a a lambda-declarator's is
                   ;; kept, analyzed above with its implicit calls -- is refused by name in the code generator, never a guessed
                   ;; false; the checker's false as before)
-                  (and (re-find #"^noexcept\s*\(" e) (not (checking?)))
+                  (and *nx-strict* (re-find #"^noexcept\s*\(" e) (not (checking?)))
                   (fail :noexcept "noexcept operand with an implicit call not resolved (noexcept(" e "))")
                   :else (let [v (try (when-let [h (:trait-text @hooks)] (binding [*cutoff* Long/MAX_VALUE] (h scope e)))
                                      (catch arbace.lang.ExceptionInfo _ nil))]
-                          (and (number? v) (not (zero? (double v))))))))))))
+                          (and (number? v) (not (zero? (double v)))))))))))))
 
 (defn cx-noexcept-sure
   "cpp-last-e (the checker): the exception specification a function type's spelling `qt` gives, as a sure value: true
@@ -17642,7 +17652,7 @@
                 :else k)
         ;; (review N1: up to a trailing return type or a trailing requires-clause, both after the noexcept-specifier)
         rest (when e (let [r (subs h e) a (some-> (re-find #"(?s)^(.*?)(?:->|\brequires\b)" r) second)] (or a r)))]
-    (boolean (when (and rest (re-find #"\bnoexcept\b" rest)) (binding [*nx-strict* true] (noexcept-of scope rest))))))
+    (boolean (when (and rest (re-find #"\bnoexcept\b" rest)) (binding [*nx-strict* ::own] (noexcept-of scope rest))))))
 
 (defn- lambda-expr [ctx n]
   (if (:_glam (first (kids n)))
@@ -18948,12 +18958,14 @@
                                                                   (reset! thr true))
                                                                 ;; (review N2a and N2c, the code generator: a call through a pointer or a
                                                                 ;; reference to function, in a lambda-declarator's noexcept operand alone
-                                                                ;; (*nx-strict*), potentially-throwing, the lambda not noexcept as at this
+                                                                ;; (*nx-strict*: a CXXNoexceptExpr node of the operand's own tree, N2e),
+                                                                ;; potentially-throwing, the lambda not noexcept as at this
                                                                 ;; branch's parent; plain noexcept(e) keeps the parent's non-throwing. The code
                                                                 ;; generator's function types carry no noexcept, so neither is the standard's
                                                                 ;; answer for both `void (*gp)()` and `void (*fp)() noexcept`: noexcept in the
                                                                 ;; type's value is cpp-noexcept-type-1224's, SPEC 51)
-                                                                (when (and (= :icall (:op x)) *nx-strict* (not (checking?)) (not (:nx (:fty x))))
+                                                                (when (and (= :icall (:op x)) (map? *nx-strict*) (not (checking?)) (not (:nx (:fty x)))
+                                                                           (some #(identical? n %) (tree-seq coll? seq *nx-strict*)))
                                                                   (reset! thr true))
                                                                 (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
                                                                   (reset! thr true))

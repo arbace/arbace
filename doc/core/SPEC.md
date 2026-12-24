@@ -35230,8 +35230,10 @@ implicitly declared operator new of a new-expression, which the code generator h
 now (`noexcept(h(new int))`, functions' and lambdas' alike). An operand that cannot be analyzed is refused by name
 ("noexcept operand with an implicit call not resolved"), never a guessed false. Rows lambda-noexcept-clauses (g++'s 1 0 0
 1 0 0 0 0 | 1 0 0), noexcept-implicit-calls (0 0 0 0 1 1 1 1 | 0 0 0 0 1 1 1), noexcept-spec-places (0 0 1 | 0 1 | 0),
-lambda-noexcept-member (1 0 | 1 0) and lambda-noexcept-body (1 1 | 1 1: a body analyzed while the operand is, a generic
-lambda's specialization made for `noexcept(g(1))` and called after, is no part of it, review N2d). Open, a call through
+lambda-noexcept-member (1 0 | 1 0), lambda-noexcept-body (1 1 | 1 1: a body analyzed while the operand is, a generic
+lambda's specialization made for `noexcept(g(1))` and called after, is no part of it, review N2d) and
+lambda-noexcept-concept (1 1 | 1: nor a concept's satisfaction cached then, N2e; the strictness is the operand's own
+nodes', `*nx-strict*`'s docstring names the caches it cannot reach). Open, a call through
 a pointer or a reference to a function (reviews N2b and N2c; built as recommended, not ruled by the user): the code
 generator's function types carry no noexcept, so plain noexcept(e) counts every such call non-throwing, as at this
 branch's parent (`noexcept(gp())` of `void (*gp)()` 1 where
