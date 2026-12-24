@@ -5404,6 +5404,9 @@
                                      :union (= "union" (:tagUsed n)) :header (header-node? n)
                                      ;; (queue 497, the checker: GNU's unavailable attribute on the class)
                                      :unavailable (and (checking?) (unavailable-node? n))})
+      ;; (cpp-late-init-1224: a class local to a function or a closure: its members' point is that of its declaration, class-context-point's)
+      (when (and (not (checking?)) (loop [s scope] (and s (or (#{:fn :block} (:kind s)) (recur (:parent s))))))
+        (abi/update-cls! id assoc :at-point abi/*point*))
       (when nm (enter! scope nm (cond-> {:e :type :ty t :pos (long (or (:_b n) 0))}
                                   ;; (queue 492, the checker: a member class's access, as a member typedef's, check-type-access!)
                                   (and (= :class (:kind scope)) *member-access*) (assoc :access *member-access*)))))
@@ -10008,7 +10011,9 @@
       (if-let [at *ce-mi-at*] (ub! {:cx-at at} "'" (:name f) "' used before its definition") (ce-sure! "'" (:name f) "' used before its definition")))
     (when (seq (abi/vbases-init cid)) (not-constant "a class with virtual bases"))
     (when-not (:tbody f) (when (:body f) (binding [*ce-manifest* false] (analyze-fn! fid))))
-    (when (and (not (checking?)) (or (:defaulted f) (:implicit f)) (not (:body f)) (or (copy-ctor? f cid) (move-ctor? f cid)) (own-copies? cid))
+    ;; (cpp-late-init-1224: an implicit default constructor too, defined only at the unit's end: `int v = [] { struct T { int t = 5; }; return
+    ;; T().t; }();` was the zeroed object's 0)
+    (when (and (not (checking?)) (or (:defaulted f) (:implicit f)) (not (:body f)) (or (not (or (copy-ctor? f cid) (move-ctor? f cid))) (own-copies? cid)))
       (implicit-def! fid))
     (if (and (or (:defaulted f) (:implicit f)) (not (:body f)) (= 1 (count args))
              (or (copy-ctor? f cid) (move-ctor? f cid))
@@ -24164,12 +24169,13 @@
 (defn- class-context-point
   "cpp-late-init-1224: the point of evaluation in a complete-class context of the class `cid` ([class.mem.general]/7): after the last of
   the classes around it, through functions and closures too (a local class of a member function), one defined outside its class among
-  them; nil when none has a place, a local class's; ::instance in a template's instance."
+  them; a class local to a function has the point its declaration was analyzed at, :at-point; ::instance, all complete, in a template's instance."
   [cid]
   (loop [cid cid s nil d nil]
     (let [c (when cid (abi/cls-peek cid))]
       (cond (and (nil? c) (nil? s)) d
             (nil? c) (if (= :class (:kind s)) (if (:cls s) (recur (:cls s) nil d) (recur nil (:parent s) d)) (recur nil (:parent s) d))
+            (contains? c :at-point) (if-let [p (:at-point c)] (max (long p) (long (or d 0))) ::instance)
             (or (:targs c) (:tmpl c)) ::instance
             :else (recur nil (or (:outer c) (:parent (:scope c))) (if (:done-at c) (max (long (or d 0)) (inc (long (:done-at c)))) d))))))
 
@@ -24181,13 +24187,12 @@
         cid (or (:cls f) (:friend-cls f)
                 ;; (a friend's, whose first declaration was outside)
                 (some (fn [s] (loop [s s] (case (:kind s) :class (:cls s) :tparams (recur (:parent s)) nil))) [(:def-scope f) (:scope f)]))
-        c (when cid (abi/cls-peek cid)) g (when (and cid (not (:lambda c))) (some-> (local-in-fn cid) fnd))]
+        c (when cid (abi/cls-peek cid))]
     (cond (:lambda c) abi/*point*
           ;; (one the evaluation or a deduced return type needs is instantiated where it is asked, [temp.inst]/5)
           (and (:tinst f) (or (:constexpr f) (has-auto? (or (:ret (:ty f)) {})))) abi/*point*
           (or (nil? b) (:tinst f)) nil
           (nil? c) b
-          (:tinst g) (fn-point g) ; (a local class's member in a specialization's body)
           :else (let [k (class-context-point cid)] (cond (= ::instance k) nil k (max (long b) (long k)) :else b)))))
 
 (defn analyze-fn!
