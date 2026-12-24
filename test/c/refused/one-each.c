@@ -185,3 +185,32 @@ extern inline __attribute__((gnu_inline)) int q5(void) { return 1; } extern inli
 static inline int q7(void) { return 1; } static int q7(void) { return 2; } /* { dg-error "redefinition of .q7." } */
 extern inline int q8(void); inline int q8(void) { return 1; } int q8(void) { return 1; } /* { dg-error "redefinition of .q8." } */
 int q10(void); extern inline __attribute__((gnu_inline)) int q10(void) { return 1; } int q10(void) { return 2; }
+void r1(void) { int a[*]; } /* { dg-error "..... not allowed in other than function prototype scope" } */
+void r2(void) { int (*a)[*]; } /* { dg-error "..... not allowed in other than function prototype scope" } */
+void r3(void) { typedef int t[*]; } /* { dg-error "..... not allowed in other than function prototype scope" } */
+int r4(int, int (*)[*]); int r5(int (*(*)[*])[2], int[*][*]); int r6(int n, int (*a)[sizeof(int (*)[*])]);
+enum { s1 = _Generic(1, int: (1, 2), default: 3) }; /* { dg-error "enumerator value for .s1. is not an integer constant" } */
+enum { s2 = _Generic(1, int: 3, default: (1, 2)), s3 = __builtin_choose_expr(0, (1, 2), 3) };
+enum { s4 = __builtin_choose_expr(1, (1, 2), 3) }; /* { dg-error "enumerator value for .s4. is not an integer constant" } */
+enum { s5 = sizeof(int[(1, 2)]) }; /* { dg-error "enumerator value for .s5. is not an integer constant" } */
+_Alignas((1, 8)) int s6; /* { dg-error "requested alignment is not an integer constant" } */
+int s7[4] = { [(1, 2)] = 3 }; /* { dg-error "nonconstant array index in initializer" } */
+void s8(void) { static int c[(1, 2)]; } /* { dg-error "storage size of .c. isn.t constant" } */
+void s9(int i) { static int x; switch (i) { case -(long)&x:; } } /* { dg-error "case label does not reduce to an integer constant" } */
+static_assert((void *)0); /* { dg-error "expression in static assertion is not an integer" } */
+int t1 __attribute__((alias("gi"))); /* { dg-error ".t1. defined both normally and as .alias. attribute" } */
+void t2(int z __attribute__((section(".q")))); /* { dg-error "section attribute not allowed for .z." } */
+void t3(void) { extern int w __attribute__((section(".q"))); } /* { dg-error "section attribute cannot be specified for local variables" } */
+void t4(int x) { asm("" :: "[zz]"(x)); } /* { dg-error "undefined named operand .zz." } */
+void t5(int x) { asm("" : [a] "=r"(x) : [a] "0"(x)); } /* { dg-error "duplicate .asm. operand name .a." } */
+void t6(int x) { asm("" : [zz] "=r"(x) : "[zz]"(x)); }
+int t7(register void); /* { dg-error ".void. as only parameter may not be qualified" } */
+extern inline __attribute__((gnu_inline)) int t8(void); inline int t8(void); /* { dg-error ".gnu_inline. attribute present on .t8." } */
+extern inline __attribute__((gnu_inline)) int t9(void); int t9(void);
+char u1[2][2][3] = { "a", "b", "c" }; struct { char q[2][2][3]; int z; } u2 = { "a", "b", "c", "d", 3 };
+struct { const struct { int deep; }; int o; } u3 = { .deep = 1 }; int u4(void) { return u3.deep; }
+int u5(void) { return sizeof(int[*]); } /* { dg-error "..... not allowed in other than function prototype scope" } */
+void u6(int g(int, int[*]), int (*h)(int (*)[*])); void u7(int g(int, int[*])) { typedef int t(int[*]); extern t w7; }
+int u8(void) { return sizeof(int (*)[*]); } /* { dg-error "..... not allowed in other than function prototype scope" } */
+struct u9 { const long; const struct { int y; }; volatile union { int a; float b; }; char c; const enum { v9 }; }; int v1(struct u9 *m) { m->a = 1; return m->y + v9; }
+int v2(struct u9 *m) { return m->y = 1; } /* { dg-error "assignment of (member .y. in )?read-only" } */
