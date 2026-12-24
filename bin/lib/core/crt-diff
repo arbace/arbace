@@ -7,9 +7,13 @@
 #   aot      ci's --aot: cf2g's Go of the node program, built
 # Usage: bin/core-kernel crt-diff [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N]
 #        bin/core-kernel crt-diff --again [--roads R,...]    the last run's programs, gcc's lines and units over the roads once more (crt changed, no program)
-#        bin/core-kernel crt-diff --controls    the judge's own mutants: an answer changed, a road that stops, a road that refuses all
+#        bin/core-kernel crt-diff --controls    the judge's own mutants: an answer changed, a road that stops, a road that refuses all, O_APPEND turned over
 #        the seeds LO..HI (default 1-45), N to a C file (default 15), over the roads (default ci), J programs at a time (default 2);
 #        native and aot, whose builds take minutes a file, judge the first --dear M files alone (default 1)
+#        CRTDIFF_C_FROM=DIR: the C files ID.c (gen_crt.py's, ID as this script names them) from DIR, written on another host, for a host that runs
+#        no Python (arm64's VM); each must hold its id's seeds in order, and is held to the rules below as ever; --controls then take seeds 1-15.
+# On arm64 gcc's program prints aarch64's numbers of F_GETFL's flags and ours x86-64's (crt models x86-64's on every host): both sides are judged
+# through abi_view, the flags by name, so that the ABI makes no difference and a wrong flag still does.
 # A program is gcc's as root on this host, so: the text is held to gen_crt.py's rules before it is compiled (paths, calls); it runs in a directory
 # of its own made for it, which it asks for (.crt-diff), with no descriptor of the harness's but 0 to 2, limits and a timeout.
 # gcc's program runs twice, in two directories: where the two differ the program is the generator's fault, dropped and counted, more than one in
@@ -43,9 +47,10 @@ while [ $# -gt 0 ]; do
 done
 if [ "$fams" = controls ]; then
   bad=0; mkdir -p "$root/.tmp/core-kernel"; log=$root/.tmp/core-kernel/crt-diff-controls.log
-  for c in none answer stop refuse; do
-    CRTDIFF_FAULT=$c CORE_KERNEL_WORK=$root/.tmp/core-kernel/crt-diff-controls "$0" --seeds 1-3 > "$log" 2>&1; st=$?
-    case $c in none) w=0 m='no run differs' ;; answer) w=1 m='DIFFERS ci' ;; stop) w=1 m='DIFFERS ci.*status' ;; refuse) w=1 m='FAIL ci: no program judged' ;; esac
+  cs=1-3 cf=all; [ -z "${CRTDIFF_C_FROM:-}" ] || cs=1-15 cf=maps   # another host's files come in bundles of 15; maps's have grow and map lines
+  for c in none answer stop refuse append below; do
+    CRTDIFF_FAULT=$c CORE_KERNEL_WORK=$root/.tmp/core-kernel/crt-diff-controls "$0" --family "$cf" --seeds "$cs" > "$log" 2>&1; st=$?
+    case $c in none) w=0 m='no run differs' ;; answer) w=1 m='DIFFERS ci' ;; stop) w=1 m='DIFFERS ci.*status' ;; refuse) w=1 m='FAIL ci: no program judged' ;; append) w=1 m='DIFFERS ci .*O_APPEND' ;; below) w=1 m='DIFFERS ci .*grow(' ;; esac
     if [ $st = $w ] && grep -q "$m" "$log"; then echo "   ok   control judge $c"
     else echo "   FAIL control judge $c: status $st, $(tail -1 "$log")"; bad=1; fi
   done
@@ -55,11 +60,17 @@ fi
 [[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ && $jobs =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel crt-diff: --seeds LO-HI, --bundle N and --jobs N are numbers" >&2; exit 2; }
 case $cw in *..*) cw= ;; "$root"/.tmp/?*) ;; *) cw= ;; esac
 [ -n "$cw" ] || { echo "core-kernel crt-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+[ -z "${CRTDIFF_C_FROM:-}" ] || [ -d "$CRTDIFF_C_FROM" ] || { echo "core-kernel crt-diff: CRTDIFF_C_FROM names no directory: $CRTDIFF_C_FROM" >&2; exit 2; }
 t0=$(date +%s)
 say() { echo "core.kernel crt-diff: $* ($(( $(date +%s) - t0 )) s)"; }
 want_road() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
 if [ -n "$again" ]; then [ -s "$cw/judged" ] && [ -s "$cw/units.tsv" ] || { echo "core-kernel crt-diff: --again: no run in $cw" >&2; exit 2; }; else rm -rf "${cw:?}"; fi
-mkdir -p "$cw"/{c,exe,want,out,log,run,nodes}
+mkdir -p "$cw"/{c,exe,want,out,log,run,nodes,view}
+# gcc's program's numbers, this host's (abi_view); aarch64's musl has no MAP_32BIT, an x86-64 flag the generator draws: x86-64's 0x40, which
+# aarch64's kernel takes as no flag (a mapping's unknown bits are ignored, and no line prints an address); under MAP_SHARED_VALIDATE it would
+# refuse it (EOPNOTSUPP), a pair seeds 1-200 never draw
+case $(uname -m) in aarch64|arm64) want_abi=aarch64 gcc_abi=-DMAP_32BIT=0x40 ;; *) want_abi=x86-64 gcc_abi= ;; esac
+case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac   # the native road's images, this host's code (c-diff-kept's choice)
 . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
 [ -x "$ARBACE_GCC" ] || { echo "core-kernel crt-diff: no gcc at its pin (bin/repr-c gcc take)" >&2; exit 2; }
 
@@ -92,9 +103,16 @@ for f in ${fams//,/ }; do for ((s = ${seeds%-*}; s <= ${seeds#*-}; s += bundle))
 : > "$cw/progs"; : > "$cw/dropped"; : > "$cw/list.tsv"
 while read -r id; do
   s=${id##*.}
-  if ! python3 -I "$gen" --family "${id%.*}" --out "$cw/c/$id.c" "${s//_/-}" 2> "$cw/log/$id.gen"; then echo "   FAIL $id: the generator: $(tail -1 "$cw/log/$id.gen")"; lost=$((lost + 1)); continue; fi
+  if [ -n "${CRTDIFF_C_FROM:-}" ]; then
+    # another host's generator's file (this host runs no Python): its seeds must be the id's, one program each, in order
+    if [ ! -f "$CRTDIFF_C_FROM/$id.c" ]; then echo "   FAIL $id: no $id.c in CRTDIFF_C_FROM ($CRTDIFF_C_FROM)"; lost=$((lost + 1)); continue; fi
+    lo=${s%_*} hi=${s#*_} fam=${id%.*} fs=(files paths fds pipes maps signals procs threads mix)   # gen_crt.py's FAMILIES: "all" takes a seed's by its number
+    if [ "$(sed -n 's|^/\* seed \([0-9]*\), family \([a-z]*\) \*/$|\1 \2|p' "$CRTDIFF_C_FROM/$id.c")" != "$(for ((x = lo; x <= hi; x++)); do if [ "$fam" = all ]; then echo "$x ${fs[x % 9]}"; else echo "$x $fam"; fi; done)" ]; then
+      echo "   FAIL $id: $CRTDIFF_C_FROM/$id.c holds other seeds than $fam's $lo to $hi"; lost=$((lost + 1)); continue; fi
+    cp "$CRTDIFF_C_FROM/$id.c" "$cw/c/$id.c"
+  elif ! python3 -I "$gen" --family "${id%.*}" --out "$cw/c/$id.c" "${s//_/-}" 2> "$cw/log/$id.gen"; then echo "   FAIL $id: the generator: $(tail -1 "$cw/log/$id.gen")"; lost=$((lost + 1)); continue; fi
   if ! lawful "$cw/c/$id.c"; then echo "   FAIL $id: the text breaks the generator's own rules: not compiled, not run"; lost=$((lost + 1)); continue; fi
-  if ! "$ARBACE_GCC" -static -std=gnu23 -w -O0 "$cw/c/$id.c" -o "$cw/exe/$id" 2> "$cw/log/$id.gcc"; then echo "   FAIL $id: gcc: $(grep -m1 error "$cw/log/$id.gcc")"; lost=$((lost + 1)); continue; fi
+  if ! "$ARBACE_GCC" -static -std=gnu23 -w -O0 $gcc_abi "$cw/c/$id.c" -o "$cw/exe/$id" 2> "$cw/log/$id.gcc"; then echo "   FAIL $id: gcc: $(grep -m1 error "$cw/log/$id.gcc")"; lost=$((lost + 1)); continue; fi
   printf '%s\t%s\tgnu23\t\t%s\n' "$id" "$cw/c" "$id.c" >> "$cw/list.tsv"
   sed -n "s|^/\* seed \([0-9]*\), family \([a-z]*\) \*/|$id \1 \2|p" "$cw/c/$id.c" >> "$cw/progs"
 done < "$cw/ids"
@@ -119,7 +137,7 @@ if [ $((drops * 10)) -gt $((drops + kept)) ]; then echo "   FAIL crt-diff: $drop
 head -n "$dear" "$cw/list.tsv" > "$cw/dear.tsv"
 if want_road native; then
   awk -F'\t' 'FNR == NR { d[$1]; next } $2 == "ok" && $1 in d { print $1 }' "$cw/dear.tsv" "$cw/units.tsv" > "$cw/ok"; rm -f "$cw"/nodes/*.img
-  arbace_tool -p "$root/test" -m arbace.kernel.native emit-list "$cw/nodes" "$cw/ok" --isa amd64 --regs off > "$cw/log/native" 2>&1 < /dev/null
+  arbace_tool -p "$root/test" -m arbace.kernel.native emit-list "$cw/nodes" "$cw/ok" --isa $isa --regs off > "$cw/log/native" 2>&1 < /dev/null
 fi
 if want_road aot; then
   g=$cw/aot; rm -rf "${g:?}"; mkdir -p "$g/mod/progs" "$g/s"
@@ -133,13 +151,32 @@ if want_road aot; then
   done < "$g/s/cgo.tsv"
 fi
 
+# abi_view ABI: the lines that print a descriptor's F_GETFL (T(fcntl(FD, F_GETFL)) and the last step's "fN FD FD_FLAGS OCTAL") with the flags
+# by name, read in ABI's numbers (x86-64 or aarch64): the program's own machine's. Ours on every road are x86-64's (crt models x86-64's
+# numbers, go/arbace/crt/syscall.ae's oDirectory and queue 309, hostGetfl the host's translated); gcc's are the host's. The four that differ,
+# O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE, are named on both sides and the rest by the same names, a bit no name holds left
+# as octal, so that the access mode, O_APPEND or any other flag still differs. Nothing else is read.
+abi_view() {
+  awk -v abi="$1" 'BEGIN {
+      split("O_APPEND 02000 O_NONBLOCK 04000 O_DSYNC 010000 O_ASYNC 020000 O_NOATIME 01000000 O_CLOEXEC 02000000 __O_SYNC 04000000 O_PATH 010000000 __O_TMPFILE 020000000", c, " ")
+      if (abi == "aarch64") split("O_DIRECTORY 040000 O_NOFOLLOW 0100000 O_DIRECT 0200000 O_LARGEFILE 0400000", a, " ")
+      else split("O_DIRECTORY 0200000 O_NOFOLLOW 0400000 O_DIRECT 040000 O_LARGEFILE 0100000", a, " ")
+      n = 0; for (i = 1; i in a; i += 2) { nm[++n] = a[i]; bit[n] = oct(a[i + 1]) } for (i = 1; i in c; i += 2) { nm[++n] = c[i]; bit[n] = oct(c[i + 1]) } }
+    function oct(s,   v, i) { v = 0; for (i = 1; i <= length(s); i++) v = v * 8 + substr(s, i, 1); return v }
+    function names(v,   s, i, b) { s = (v % 4 == 0 ? "O_RDONLY" : v % 4 == 1 ? "O_WRONLY" : v % 4 == 2 ? "O_RDWR" : "O_ACCMODE"); v -= v % 4
+      for (i = 1; i <= n; i++) { b = bit[i]; if (int(v / b) % 2) { s = s "|" nm[i]; v -= b } } return v ? s sprintf("|0%o", v) : s }
+    /^[0-9]+\.[0-9]+ fcntl\([^ ]*, F_GETFL\) = [0-9]+$/ { $NF = names($NF + 0) }
+    $1 ~ /^[0-9]+\.99$/ && $2 ~ /^f[0-7]$/ && NF == 5 && $5 ~ /^[0-7]+$/ && length($5) <= 11 { $5 = names(oct($5)) }
+    { print }'
+}
 # judge ROAD ID SEED FAMILY: a row
 judge() {
-  local r=$1 id=$2 s=$3 f=$4 w o v=equal d= l n
-  w=$cw/want/$id.$s o=$cw/out/$r/$id.$s
+  local r=$1 id=$2 s=$3 f=$4 w o e v=equal d= l n
+  w=$cw/view/$r.$id.$s.want o=$cw/view/$r.$id.$s.out
+  abi_view "$want_abi" < "$cw/want/$id.$s" > "$w"; abi_view x86-64 < "$cw/out/$r/$id.$s" > "$o"; e=$cw/out/$r/$id.$s.err
   if ! cmp -s "$w" "$o"; then
     v=differs l=$(diff "$w" "$o" | sed -n '/^[<>] /{p;q}'); n=$(diff "$w" "$o" | sed -n '1s/[^0-9].*//p')
-    d="$(sed -n "${n}p" "$w") | $(sed -n "${n}p" "$o")$(grep -m1 . "$o.err" | cut -c1-140 | sed 's/^/ | /')"
+    d="$(sed -n "${n}p" "$w") | $(sed -n "${n}p" "$o")$(grep -m1 . "$e" | cut -c1-140 | sed 's/^/ | /')"
     k=$(LINE=$d BEFORE=$(head -n "$((n - 1))" "$w") awk -F'\t' '/^#/ || NF != 4 { next } ENVIRON["LINE"] ~ $1 && ENVIRON["BEFORE"] ~ $4 { print $2; exit }' "$known")
     [ -z "$k" ] || v=known d="$k: $d"
   fi
@@ -163,6 +200,16 @@ for r in ${roads//,/ }; do
   case ${CRTDIFF_FAULT:-} in
     answer) read -r o _ < "$cw/log/runs.$r"; sed -i '2s/$/0/' "$o" ;;
     stop) read -r o _ < "$cw/log/runs.$r"; sed -i '5,$d' "$o"; echo "status 124" >> "$o" ;;
+    below) # a mapping's growth answered otherwise below 2^47: the class user-space-top must leave it a difference
+      o=$(cut -d' ' -f1 "$cw/log/runs.$r" | xargs -r grep -lE '^[0-9]+\.[0-9]+ grow\(' | head -1)
+      [ -n "$o" ] || echo "   FAIL control below: no line of grow in our outputs to change"
+      [ -z "$o" ] || awk '!x && /^[0-9]+\.[0-9]+ grow\(/ && !/1UL << 47/ { $0 = $0 "0"; x = 1 } { print }' "$o" > "$o.m" && mv "$o.m" "$o" ;;
+    append) # O_APPEND turned over in our first line of F_GETFL: abi_view must leave it a difference
+      o=$(cut -d' ' -f1 "$cw/log/runs.$r" | xargs -r grep -lE '^[0-9]+\.[0-9]+ fcntl\([^ ]*, F_GETFL\) = [0-9]+$|^[0-9]+\.99 f[0-7] -?[0-9]+ -?[0-9]+ [0-7]+$' | head -1)
+      [ -n "$o" ] || echo "   FAIL control append: no line of F_GETFL in our outputs to change"
+      [ -z "$o" ] || awk 'function oct(s, v, i) { v = 0; for (i = 1; i <= length(s); i++) v = v * 8 + substr(s, i, 1); return v }
+        !x && /^[0-9]+\.[0-9]+ fcntl\([^ ]*, F_GETFL\) = [0-9]+$/ { v = $NF + 0; $NF = int(v / 1024) % 2 ? v - 1024 : v + 1024; x = 1 }
+        !x && /^[0-9]+\.99 f[0-7] -?[0-9]+ -?[0-9]+ [0-7]+$/ { v = oct($5); $5 = sprintf("%o", int(v / 1024) % 2 ? v - 1024 : v + 1024); x = 1 } { print }' "$o" > "$o.m" && mv "$o.m" "$o" ;;
   esac
   while read -r id s f; do [ ! -f "$cw/out/$r/$id.$s" ] || judge "$r" "$id" "$s" "$f"; done < "$cw/log/judged.$r" >> "$cw/rows.tsv"
   while read -r id s f; do awk -F'\t' -v r="$r" -v s="$s" -v f="$f" '$1 == r && $2 == s && $3 == f { x = 1 } END { exit !x }' "$cw/rows.tsv" || printf '%s\t%s\t%s\tdiffers\tfault: no row\n' "$r" "$s" "$f" >> "$cw/rows.tsv"; done < "$cw/log/judged.$r"
