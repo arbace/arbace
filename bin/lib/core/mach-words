@@ -1,0 +1,24 @@
+#!/bin/bash
+# Random amd64 instructions, one at a time, this processor beside the meaning table (doc/core/SPEC.md §46.10; mach-silent-1224): registers, flags,
+# MXCSR's exceptions, vector registers, memory and where it goes on, from one state. By hand alone: it needs Python and the host's gcc.
+# Usage: bin/core-kernel asm-words [COUNT [SEED]]   3000 strings of seed 1; then the control, the same strings with a wrong meaning put in the table
+#        (a write of 8 bits that clears the rest of its register), which must be found. Its files in .tmp/core-kernel/words.
+# The parts, for another processor: test/core/diff/words-amd64.c (one instruction run between two signals), words-amd64.ae (the same state through
+# the table), words-amd64.py (the strings, the runs, the comparison). The strings are ours; what they may not hold is said at its gen.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd); cd "$root" || exit 1
+. "$root/bin/lib/tmpdir.bash"
+[ "$(uname -m)" = x86_64 ] || { echo "core-kernel asm-words: the processor is one side, and this host's is no amd64" >&2; exit 2; }
+. "$root/bin/lib/tools.bash"
+w=$root/.tmp/core-kernel/words d=$root/test/core/diff py="python3 $root/test/core/diff/words-amd64.py" t=$root/test/core/mach/amd64.edn
+rm -rf "$w"; mkdir -p "$w"
+gcc -O1 -w -static -o "$w/proc" "$d/words-amd64.c" || exit 1
+$py gen "${1:-3000}" "${2:-1}" > "$w/strings" || exit 1
+ours() { arbace_tool "$d/words-amd64.ae" "$t" "$w/strings" "${@:2}" > "$w/$1" 2> "$w/$1.err" || { tail -5 "$w/$1.err"; echo "core-kernel asm-words: the table's side failed" >&2; exit 1; }; }
+ours ours; $py run "$w/proc" "$w/ours" "$w/words" "$w/cpu" "$w/kept" || exit 1
+rc=0; $py compare "$w/kept" "$w/cpu" || rc=1
+ours planted 'AL [RAX 0 8 :keep]' 'AL [RAX 0 8 :zero]'; $py run "$w/proc" "$w/planted" "$w/words2" "$w/cpu2" "$w/kept2" > "$w/run2.log" || exit 1
+if $py compare "$w/kept2" "$w/cpu2" > "$w/planted.log"; then echo "   FAIL control: AL's write that clears RAX is not found"; rc=1
+elif grep -q '^   FAIL differs .* RAX: ' "$w/planted.log"; then echo "   ok   control: AL's write that clears RAX is found, $(grep -c '^   FAIL' "$w/planted.log") kinds"
+else echo "   FAIL control: found, but not at RAX"; rc=1; fi
+exit $rc
