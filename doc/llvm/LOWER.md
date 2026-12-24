@@ -137,6 +137,10 @@ pass for both roads (the lowering to C and `arbace.kernel.llvm.emit`):
 - after a `setjmp` (`setjmp-names`, called directly, by an `invoke` or through a file-scope pointer to one) the list is as the
   function had it: a `longjmp` leaves the frames above it linked. C that calls `setjmp` and comes in through C's own front end has
   no such line; no road links one with C++'s runtime.
+- the list's address is asked once a function. In compiled Go it is the thread's block plus an offset (`ci.TLSAt`; before, a closure
+  and a map a time, which `cx$pending` paid after every call too). Measured on a loaded host (ns an iteration, a call; a `try` round
+  the loop; a `try` in the function called): gcc -O2 the same with and without; Go 112, 106, 182 without the scopes, 107, 113, 257
+  with them, and 135, 137, 240 before both. So a call of a function that catches costs Go some 75 ns, its scope's stores.
 
 `_Unwind_RaiseException`, `_Unwind_Resume_or_Rethrow` and `__cxa_call_unexpected`'s own throw walk the list with
 `cx$catches`'s question (`cx$handled`); with no taker they return, as libgcc's do, and libsupc++ terminates at the throw. A

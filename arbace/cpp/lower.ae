@@ -1031,14 +1031,15 @@
 
 (defn- active-at-start
   "By block, the clauses active at its start: a table's entries, [] for none, or :unknown where its predecessors differ. WANT gives those
-  an instruction asks, AFTER those it leaves (or nil: as they were)."
-  [blocks after]
+  an instruction asks, AFTER those it leaves (or nil: as they were); START the
+  entry's: [], or :unknown where the function writes none there."
+  [blocks after start]
   (let [index (zipmap (map second blocks) (range)) n (count blocks)
         succ (mapv #(block-targets (inst-of (last %))) blocks)
         end (fn [b s] (reduce (fn [s x] (or (after x) s)) s (nnext b)))]
     (if-not (every? (fn [ts] (and ts (every? index ts))) succ)
       (vec (repeat n :unknown))
-      (loop [st (assoc (vec (repeat n nil)) 0 []) todo [0]]
+      (loop [st (assoc (vec (repeat n nil)) 0 start) todo [0]]
         (if-let [k (first todo)]
           (let [e (end (nth blocks k) (st k))
                 [st more] (reduce (fn [[st more] t]
@@ -1067,9 +1068,10 @@
       (let [groups (into {} (for [f forms :when (= 'llvm/attributes (first f))] [(second f) (nth f 2)]))
             nounwind? (fn [as] (some #(= :nounwind %) (mapcat #(if (integer? %) (get groups %) [%]) as)))
             quiet (set (for [f forms :when (and (#{'llvm/declare 'llvm/define} (first f)) (nounwind? (option (drop 4 f) :attrs)))] (second f)))
+            intrinsic? (fn [i] (let [g (call-callee i)] (and (symbol? g) (str/starts-with? (name g) "llvm."))))
             may? (fn [i] (when-let [g (call-callee i)]
                            (not (or (nounwind? (option i :attrs)) (quiet g) (and (seq? g) (= 'asm (first g)))
-                                    (and (symbol? g) (str/starts-with? (name g) "llvm."))))))
+                                    (intrinsic? i)))))
             tables (atom []) used (atom false)
             table (fn [cl] (let [k (.indexOf ^java.util.List @tables cl)]
                              (symbol "g" (str "cx$clauses." (if (neg? k) (do (swap! tables conj cl) (dec (count @tables))) k)))))
@@ -1084,15 +1086,19 @@
                          (let [_ (reset! used true)
                                want (fn [i] (when (may? i) (or (get pads (option i :unwind)) [])))
                                after (fn [x] (let [i (inst-of x)] (if (setjmp? i) :unknown (want i))))
-                               starts (when own (active-at-start blocks after))
+                               ;; the entry's first call asks its own table: none is written before it
+                               asks? (when-let [c (first (remove intrinsic? (filter call-callee (map inst-of (nnext (first blocks))))))] (may? c))
+                               starts (when own (active-at-start blocks after (if asks? :unknown [])))
                                active (fn [cl] [(list 'store ['ptr (if (empty? cl) 'null (table cl))] '[ptr %cx$at] :align 8)])
-                               leave [(list 'store '[ptr %cx$above] head :align 8)]
-                               relink [(list 'store ['ptr (if own '%cx$scope '%cx$above)] head :align 8)]
+                               ;; the head's address asked once a function: on Go's road a thread-local's is a call
+                               top '[ptr %cx$top]
+                               leave [(list 'store '[ptr %cx$above] top :align 8)]
+                               relink [(list 'store ['ptr (if own '%cx$scope '%cx$above)] top :align 8)]
                                ;; the normal edge of an invoke of setjmp
                                rejoin (set (for [i (insts f) :when (and (setjmp? i) (= 'invoke (first i)))] (option i :to)))
                                enter (concat (when own '[(= %cx$scope (alloca (struct ptr ptr) :align 8)) (= %cx$at (getelementptr :inbounds i8 [ptr %cx$scope] [i64 8]))])
-                                             [(list '= '%cx$above (list 'load 'ptr head :align 8))]
-                                             (when own (concat ['(store [ptr %cx$above] [ptr %cx$scope] :align 8)] (active []) relink)))
+                                             [(list '= '%cx$top (list 'getelementptr 'i8 head '[i64 0])) (list '= '%cx$above (list 'load 'ptr top :align 8))]
+                                             (when own (concat ['(store [ptr %cx$above] [ptr %cx$scope] :align 8)] (when-not asks? (active [])) relink)))
                                block (fn [k b]
                                        (let [s (volatile! (get starts k)) tail (some #(= :musttail (option (inst-of %) :tail)) (nnext b)) [phis is] (split-with #(= 'phi (first (inst-of %))) (nnext b))
                                              one (fn [x]
