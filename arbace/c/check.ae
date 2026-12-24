@@ -3635,6 +3635,94 @@
   [r]
   (field-type (:t r) (:bits r)))
 
+;; gcc's shortening of integer operations, for C's operand order (c-order-narrow-1224; the user's ruling of 2026-12-22, 21:31 UTC: C's
+;; operands follow gcc's order). convert.cc's convert_to_integer computes an operation whose value is converted to a narrower type in that
+;; type, before fold_binary orders its operands: of `int i = g + fl ()` the sum is an int's, g a variable of the sum's own type, read after
+;; the call. The checker marks each operation such a conversion reaches, under narrow-key, by its form; arbace.c.build/reads-after?, the one
+;; rule ci's builder and the core's raising ask, reads the marks (order-facts). The table is gcc 15.2's, by its runs (doc/c/SPEC.md §13.3).
+
+(def narrow-key
+  "The key of a check's :results that holds, by an operation's form, [CASTS ASSIGNED]: the widths of the casts that compute it narrower,
+  each narrower than the one before, and the width of the conversion as by assignment that does, or nil."
+  :arbace.c.check/narrow)
+
+(defn order-class
+  "[bits signed] of an integer type, a bool's [1 false], nil of a _BitInt (whose operations gcc orders by rules not measured here)."
+  [t]
+  (when t (let [t (unq t)] (cond (or (not (int-type? t)) (= :bitint (:k t))) nil (bool-type? t) [1 false] :else (int-bits t)))))
+
+(defn unwidened
+  "The form f under its conversions that change no value's bits (gcc's get_unwidened and STRIP_NOPS), and the type its value has there:
+  [FORM TYPE], a conversion of the same width giving its type. result: a form's result."
+  [result f]
+  (loop [f f t (some-> (result f) value-type)]
+    (let [x (when (and (seq? f) (= 'conv (first f))) (nth f 2 nil)) tx (when x (some-> (result x) value-type))
+          a (order-class t) b (order-class tx)]
+      (cond
+        (nil? x) [f t]
+        (and a b (< (long (first b)) (long (first a)))) (recur x tx)
+        (or (and a b (= (first a) (first b))) (and t tx (ptr-type? (unq t)) (ptr-type? (unq tx)))) (recur x t)
+        :else [f t]))))
+
+(defn- narrow!
+  "Marks the operations whose value the conversion to an integer type of p bits reaches from the form f of a wider one: through + - & | ^
+  and their unary kinds, a shift to the left by a constant where the type is unsigned (u?; under + and - gcc makes it so), a factor that
+  is a product, an unsigned value's remainder by a power of 2, a ?:'s arms, a comma's last operand, another conversion, and, as by
+  assignment (assign?), a statement expression of one expression. A cast reaches no unsigned ?:'s arm."
+  [^IdentityHashMap rs f p u? assign?]
+  (when (and (seq? f) (symbol? (first f)))
+    (let [r (.get rs f) t (when r (value-type r)) c (order-class t)
+          h (first f) xs (rest f)
+          down (fn [x u?] (narrow! rs x p u? assign?))
+          const (fn [x] (if (integer? x) x (when-let [q (when (or (seq? x) (symbol? x)) (.get rs x))] (when (integer? (:v q)) (:v q)))))]
+      (when (and c (nil? (:v r)))
+        (case h
+          (+ - * bit-and bit-or bit-xor)
+          (if (= 1 (count xs))
+            (down (first xs) true)
+            (let [^IdentityHashMap m (or (.get rs narrow-key) (let [m (IdentityHashMap.)] (.put rs narrow-key m) m))
+                  [casts a] (or (.get m f) [[] nil])]
+              (.put m f (if assign? [casts p] [(if (and (seq casts) (<= (long (peek casts)) (long p))) casts (conj casts p)) a]))
+              (doseq [x xs]
+                (if (= h '*)
+                  (when (and (seq? x) (= '* (first x))) (down x u?))
+                  (down x (or u? (boolean ('#{+ -} h))))))))
+          bit-not (down (first xs) true)
+          << (when (and (const (second xs)) (or u? (and (seq? (first xs)) (= '* (first (first xs)))))) (down (first xs) u?))
+          >> (when (= 0 (const (second xs))) (down (first xs) u?))
+          % (when-let [k (when-not (second c) (const (second xs)))]
+              (when (and (pos? k) (zero? (.and (biginteger k) (biginteger (dec k))))) (down (first xs) u?)))
+          ? (when (and (= 3 (count xs)) (or assign? (second c))) (down (second xs) u?) (down (nth xs 2) u?))
+          comma (down (last xs) u?)
+          conv (down (second xs) u?)
+          stmt-expr (when (and assign? (= 1 (count xs)) (seq? (first xs)) (not ('#{let def} (first (first xs))))) (down (first xs) u?))
+          nil)))))
+
+(defn- narrow-to!
+  "The conversion of the form f to the type t, a cast or as by assignment (assign?), to a bit-field of the width bits (gcc's type of it,
+  the machine's next): the operations it computes narrower are marked (narrow!)."
+  [f t bits assign?]
+  (when-let [^IdentityHashMap rs (cx :results)]
+    (let [r (when (seq? f) (.get rs f)) from (when r (order-class (value-type r))) to (order-class t)]
+      (when (and from to (not (bool-type? t)))
+        (let [p (long (if (integer? bits) (or (first (filter #(<= (long bits) (long %)) [8 16 32 64])) (first to)) (first to)))]
+          (when (< p (long (first from))) (narrow! rs f p (not (second to)) assign?)))))))
+
+(defn- narrow-mask!
+  "`(x + f ()) & M`, both operands widened from one type that M fits: gcc computes the sum in that type (match.pd)."
+  [f]
+  (when-let [^IdentityHashMap rs (cx :results)]
+    (let [[a b & more] (rest f) result #(when (or (seq? %) (symbol? %)) (.get rs %))
+          one (fn [x k]
+                (when (and (seq? x) ('#{+ -} (first x)) (= 3 (count x)))
+                  (when-let [k (if (integer? k) k (:v (result k)))]
+                    (let [[[_ t1] [_ t2]] (map #(unwidened result %) (rest x)) c1 (some-> t1 order-class) c (order-class (some-> (result x) value-type))]
+                      (when (and (integer? k) c c1 (< 1 (long (first c1))) (= c1 (some-> t2 order-class)) (< (long (first c1)) (long (first c)))
+                                 (<= 0 k) (<= (.bitLength (biginteger k)) (- (long (first c1)) (if (second c1) 1 0))))
+                        (let [^IdentityHashMap m (or (.get rs narrow-key) (let [m (IdentityHashMap.)] (.put rs narrow-key m) m))]
+                          (.put m x [[(first c1)] nil])))))))]
+      (when-not more (one a b) (one b a)))))
+
 (defn- pv-of
   "The address constant a result stands for: an address-of's (:pv), a decayed array's (:at), a pointer constant's
   integer value ((T *) K); nil else."
@@ -3921,6 +4009,7 @@
     (when (and ft (:proto ft) (not (:builtin rf)))
       (doseq [[i pt] (map-indexed vector (:params ft))]
         (when-let [ra (nth ras i nil)] (ptr-conv! pt ra (str "passing argument " (inc i))))))
+    (when (and ft (:proto ft)) (doseq [[a pt] (map vector args (:params ft))] (narrow-to! a pt nil true)))
     ;; c-tails: a builtin's result marked (:builtin-call): the checker types the builtins it does not know as int, whose conversions to
     ;; a pointer gcc (which knows them) does not diagnose (torture-execute's builtins/mempcpy-chk.c, __builtin___mempcpy_chk)
     (let [b (or (:builtin rf) (when (and known fname (str/starts-with? fname "__builtin_")) fname))
@@ -5114,12 +5203,15 @@
                                        init (wide? e)
                                        nil)))
                            (rest x)))]
-    (when (and (any (fn [e] (when-let [r (.get rs e)] (or (not (arith-type? (unq (:t r)))) (not (only-arith? t))))) init)
+    (when (and (any (fn [e] (when-let [r (.get rs e)] (or (not (arith-type? (unq (:t r)))) (not (only-arith? t))
+                                                          (and (seq? e) (nil? (:v r)) (int-type? (unq (:t r))))))) ; (an operation computed narrower)
+                    init)
                (not (wide? init)))
-      (doseq [[op _ dt v] (try (first (init-walk t init {:vtype (fn [x] (:t (.get rs x))) :ival (fn [x] (or (iv x) (throw (ex-info "not constant" {:c/iw true})))) :flex (atom 0)}))
+      (doseq [[op _ dt v bm] (try (first (init-walk t init {:vtype (fn [x] (:t (.get rs x))) :ival (fn [x] (or (iv x) (throw (ex-info "not constant" {:c/iw true})))) :flex (atom 0)}))
                                (catch arbace.lang.ExceptionInfo e (when-not (:c/iw (ex-data e)) (throw e))))
               :when (#{:store :bits} op)
               :let [r (.get rs v)] :when r]
+        (narrow-to! v dt (:bits bm) true)
         (binding [*line* (or (:line (meta v)) *line*)] (ptr-conv! dt r "initialization"))))))
 
 (defn- const-member?
@@ -5860,7 +5952,7 @@
               (loop [acc (ex (first args)) xs (next args)]
                 (if xs
                   (recur (let [b (ex (first xs))] (emit! (eff-of (binary h acc b) acc b))) (next xs))
-                  acc)))
+                  (do (when (= h 'bit-and) (narrow-mask! f)) acc))))
             (% << >> < <= > >=) (let [a (ex (first args)) b (ex (second args))] (emit! (eff-of (binary h a b) a b)))
             ;; item 359's round A, family 7 (decision 86, gcc 15.2's answer data/885z f6g, 7): `x == NaN` (`!=`) of an operand x
             ;; of a real floating or integer type with no side effect (operand-effects :none) and a NaN constant, either order,
@@ -5921,6 +6013,7 @@
                      (assign-target! l)
                      (assign-check l r)
                      (ptr-conv! (:t l) r "assignment")
+                     (narrow-to! (second args) (:t l) (:bits l) true)
                      ;; cc gives an assignment the value it stores when that is an integer constant (:av: written, never folded)
                      (emit! (res (value-type l) :bits (:bits l) :av (let [v (or (:v r) (:av r))] (when (integer? v) (conv-val v (:t l)))))))
                    (let [l (ex (first args)) r (ex (nth args 2))]
@@ -5938,7 +6031,8 @@
                        rv (ex v)
                        _ (assign-target! e)
                        _ (assign-check e rv)
-                       _ (ptr-conv! (:t e) rv "assignment")]
+                       _ (ptr-conv! (:t e) rv "assignment")
+                       _ (narrow-to! v (:t e) nil true)]
                    (emit! (res (unq (:t e)) :av (let [v (or (:v rv) (:av rv))] (when (integer? v) (conv-val v (:t e)))))))
             (inc! dec! pre-inc! pre-dec!) (let [r (ex (first args))]
                                             (when (complex-type? (unq (:t r))) (pedwarn-c2y! "ISO C does not support '++' and '--' on complex types before C2Y"))
@@ -5961,7 +6055,8 @@
                            (err! (str "conversion of " (tstr (decay (unq (:t r)))) " to nullptr_t")))
                        _ (when (and (= :nullptr (:k (decay (unq (:t r))))) (not (#{:ptr :nullptr :bool :invalid :void} (if (= :enum (:k (unq t))) (:k (enum-under (unq t))) (:k (unq t))))))
                            (err! (str "conversion of nullptr_t to " (tstr (unq t)))))
-                       _ (when-not (= :nullptr (:k (decay (unq (:t r))))) (when-let [m (cast-fault r t)] (err! m)))]
+                       _ (when-not (= :nullptr (:k (decay (unq (:t r))))) (when-let [m (cast-fault r t)] (err! m)))
+                       _ (narrow-to! e t nil false)]
                    ;; CS235 (a): a long double keeps its exact value through a cast to long double (a double's or an integer's is exact);
                    ;; review 110's finding 2: through a cast to any wide kind, rounded to its format ((long double)0.1F128 is 0.1L);
                    ;; queue 836: a cast from one with an exact value converts that value, rounded once (`conv-res`)
@@ -6993,6 +7088,7 @@
                             *static-init* (boolean (or (file-scope?) (:static m) (:thread_local m) (:constexpr m)))]
                     (if (and (seq? init) (= 'init (first init))) (do (check-init init) (list-conv! t init rs) nil) (ex init)))
                 _ (when r (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
+                _ (when r (narrow-to! init t nil true))
                 ;; c-silent-4-1223: an array is initialized by a list or a string, an object of static storage by an array compound literal
                 ;; too (`char a[4] = str;` was given str's address for its bytes)
                 _ (when (and r (= :array (:k (unq t))) (not (:str r)))
@@ -7572,7 +7668,7 @@
           return (let [rt (cx :fn-ret) void? (= :void (:k (unq (or rt t-void))))]
                    (if (seq args)
                      (let [r (ex (first args))]
-                       (when rt (ptr-conv! rt r "return"))
+                       (when rt (ptr-conv! rt r "return") (narrow-to! (first args) rt nil true))
                        (when (and rt void? (int-conv-error?) (not (:untyped r)) (not (#{:void :invalid} (:k (unq (:t r))))))
                          (err! "'return' with a value, in function returning void")))
                      (when (and rt (not void?) (not= :invalid (:k (unq rt))) (int-conv-error?))

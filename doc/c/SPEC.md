@@ -3550,12 +3550,9 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   | `gl * 2 * fl ()` | 600 | 6 |
   | `-g + f ()` | -97 | 2 |
   | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
-  | `int i = g + fl ()` (g an int, fl a long; `*`, `&`, `\|`, `^` too) | 103 | 4 |
-  | `short s = sh + f ()` (sh a short, f an int) | 103 | 4 |
+  | `-(g - f ())` (`f () - g`) | -97 | 2 |
 
-  The last two (order-random-1224's seed 1189): an operation whose result is narrowed to the variable's own width is computed in
-  that width (convert.cc), so the variable is no longer converted and is read last. Without the narrowing, `long l = g + fl ()`,
-  both read g first; `g - fl ()` too, narrowed or not.
+  Not among them since c-order-narrow-1224: an operation computed in a narrower type (below).
 
   The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
   pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
@@ -3583,6 +3580,33 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
   the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
   `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3, `(gu & 6u) & fu ()` 0).
+- **An operation gcc computes in a narrower type is ordered in that type** (c-order-narrow-1224, of the same ruling;
+  order-random-1224's seed 1189). `int i = g + fl ()`, g an int and fl a long's: convert.cc computes the sum as an int's, so g
+  has the sum's own type and is read last (103); `long l = g + fl ()` reads g first (4). The checker marks the operations a
+  conversion to a narrower integer type reaches (check.ae's `narrow!`), and `reads-after?`, the one rule ci's builder and the
+  core's raising ask, reads the marks (`order-facts`, `narrow-late?`); cgo and c2r follow the raised order. The operations are
+  `+ * & | ^`; `-`, `/`, `%`, `<<` and `>>` read a left variable first in every type. The variable counts by its width under
+  conversions that change none of its bits: `(long) g` and `(unsigned) g` are g, `(short) g` is a value of its own, read first.
+  Measured beside gcc 15.2 at -O0 and -O2, alike: 24,206 forms (an operator, a variable's type, a function's, a target's), and
+  random forms up to four conversions and operations deep; order-narrow.c has a row of each kind.
+
+  | the variable is read last where its width is | |
+  |---|---|
+  | the operation's own | `gl + fl ()` whatever takes it but a cast to a narrower type |
+  | the width of the assignment, initializer, argument or return that narrows it | `int i = g + fl ()`, `short s = sh + f ()`; a bit-field counts as the machine's type that holds it (`unsigned n : 12` is 16 wide); not `short s = g + fl ()` |
+  | the width of a cast that narrows it, each by itself | `(int) (g + fl ())` 103, `(int) (gl + fl ())` 4, `(short) (int) (g + fl ())` 103, `(short) (g + f ())` 4 |
+  | that of both operands' one type, for `&`, `\|`, `^` | `sh & fs ()`, whatever takes it; not `sh & fuc ()` |
+  | not less than the right one's, both narrower than the comparison and of one sign | `sh == fs ()`, `sh < fsc ()`; not `sh == fuc ()` |
+  | that of both operands' one type, under a mask that fits it | `(uc + fuc ()) & 63` |
+
+  The conversion reaches the operation through `+ - & | ^ ~`, a sign, a product's factor that is a product, `<<` by a constant
+  into an unsigned type (into a signed one under a sum or a sign, or of a product), `>> 0`, `%` of an unsigned value by a power
+  of 2, a `?:`'s arms (a cast: of a signed one), a comma's last operand, wider conversions, and, but for a cast, a statement
+  expression of one expression. Not through `*`'s other factors, `/`, `>>`, another `<<`, `c ?: x`, a float, a bool, a compound assignment
+  (`i += g + fl ()` reads g first) or a statement expression of several statements.
+  **Named limits**: _BitInt operations are ordered by the type's size alone, as before; and a few chains of three or more
+  steps that gcc folds first (4 of 1,600 random forms two and three steps deep: `(signed char) (((vc * fi ()) << 1) * i)`, `(short) (l - (z,
+  L * fc ()))`, where gcc reads the variable last and ci first, `(unsigned) (((g + fl ()) ^ 3) << 1)` the other way). "Not ruled": C leaves the order open.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their

@@ -811,10 +811,31 @@
                                      (part-store ft (list 'adds tmp '(i 1) es) i)]))
               tmp)}))
 
+(defn variable-form?
+  "Whether the operand form f names a variable, also under conversions that change no value's bits (chk/unwidened: a cast to a type of the
+  variable's width or a wider integer type, a pointer's to a pointer), which gcc's order looks through. res: the results of f's unit."
+  [res f]
+  (let [name? (fn [f] (or (symbol? f) (and (seq? f) (= 'c/id (first f)))))]
+    (or (name? f) (and (seq? f) (= 'conv (first f)) (name? (first (chk/unwidened (fn [x] (when (or (seq? x) (symbol? x)) (.get ^IdentityHashMap res x))) f)))))))
+
+;; narrow-marks, the control of the checker's marks (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
+;; ci-run/order-narrow.c; CI_FAULT plants it in ci): an operation computed in a narrower type ordered as if it was not.
+(def ^:private narrow-marks-fault? (boolean (some #(= "narrow-marks" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+
+(defn order-facts
+  "What gcc's order asks of the first operation of the form f, (h a b ...), beside its operands' types (reads-after?): :a and :b, the
+  operands' integer classes under their widening conversions (chk/unwidened, chk/order-class), and :casts and :assigned, the narrower
+  widths it is computed in (the checker's marks, chk/narrow-key)."
+  [res f]
+  (let [^IdentityHashMap res res [_ a b] f
+        cls (fn [x] (chk/order-class (second (chk/unwidened (fn [x] (when (or (seq? x) (symbol? x)) (.get res x))) x))))
+        [casts assigned] (when-let [^IdentityHashMap m (when-not narrow-marks-fault? (.get res chk/narrow-key))] (.get m f))]
+    {:a (cls a) :b (cls b) :casts casts :assigned assigned}))
+
 (defn- variable-marked
   "The node x of the operand form f, marked :decl when f names a variable: reads-late? asks it."
   [f x]
-  (cond-> x (or (symbol? f) (and (seq? f) (= 'c/id (first f)))) (assoc :decl true)))
+  (cond-> x (variable-form? (:results *u*) f) (assoc :decl true)))
 
 (declare reads-after? reads-before? hoisted-form?)
 
@@ -2052,11 +2073,25 @@
   [h x y rx ry]
   (boolean
     (and (:decl x) (:fx y) (not (or (complex? (:t x)) (complex? (:t y))))
-         (reads-after? h (:t x) (:t y) #(chk/usual (promoted rx) (promoted ry)) (:hoist y)))))
+         (reads-after? h (:t x) (:t y) #(chk/usual (promoted rx) (promoted ry)) (:hoist y) (:order x)))))
 
 (def ^:private hoist-ops
   ;; the binary operators fold_binary takes (tcc_binary, tcc_comparison) as C's forms name them
   '#{+ - * / % << >> bit-and bit-or bit-xor == != < <= > >=})
+
+(defn- narrow-late?
+  "reads-after?'s rule of two integer operands, by order-facts: whether the variable, w bits wide under its widening conversions, is
+  read last. A comparison: w is the operation's width p, or both operands are narrower, of one signedness, the right one no wider
+  (c-common.cc's shorten_compare). An operation: w is the width gcc computes it in: that of both operands' one narrower type for & | ^
+  (shorten_binary_op), else p, each cast's to a narrower one after it, as each is folded; or the narrower width of the conversion as by
+  assignment, made of the operation already folded at its own."
+  [h p {[w sa] :a [wb sb :as b] :b :keys [casts assigned]}]
+  (if ('#{== != < <= > >=} h)
+    (or (= w p) (boolean (and b (= sa sb) (< (long w) (long p)) (<= (long wb) (long w)))))
+    (let [p (if (and ('#{bit-and bit-or bit-xor} h) (= w wb) (= sa sb) (< 1 (long w) (long p))) (long w) (long p))
+          casts (filter #(< (long %) p) casts)
+          q (long (or (last casts) p))]
+      (boolean (or (= w q) (some #(= w %) casts) (and assigned (< (long assigned) q) (= w assigned)))))))
 
 (defn reads-after?
   "C's operand order (the user's ruling of 2026-12-22, 21:31 UTC: in ci, cgo and c2r, C's operands follow gcc's order),
@@ -2077,9 +2112,12 @@
   (), 0)` 100 (gcc 15.2's answers, c-order-core-1222's review and its cure round), whatever the operator, the types and the mode
   (scalars; pointers compared by the swap's rule, which reads them after too; a pointer's arithmetic, which gcc hoists as well,
   POINTER_PLUS_EXPR being tcc_binary, is no operation the core's printers mark: doc/c/SPEC.md §13.3's limit). The
-  other order, the right operand read first: reads-before?."
-  ([h ta tb ot] (reads-after? h ta tb ot false))
-  ([h ta tb ot hoist?]
+  other order, the right operand read first: reads-before?.
+  facts (order-facts, c-order-narrow-1224): integer operations are computed in a narrower type where their value is converted to one
+  (narrow-late?), and the variable is asked by its width under its widening conversions: `int i = g + fl ()` reads g last."
+  ([h ta tb ot] (reads-after? h ta tb ot false nil))
+  ([h ta tb ot hoist?] (reads-after? h ta tb ot hoist? nil))
+  ([h ta tb ot hoist? facts]
   (let [tx (chk/decay (unq ta)) ty (chk/decay (unq tb))
         ot* (fn [] (if (fn? ot) (ot) ot))]
     (boolean
@@ -2096,7 +2134,9 @@
                       (if (or (ptr? tx) (ptr? ty))
                         (and (ptr? tx) (ptr? ty) (not= h '+))
                         (let [k (kind tx) ot (ot*)]
-                          (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot))))))))))))))
+                          (if (and (:a facts) (chk/order-class ot))
+                           (narrow-late? h (long (first (chk/order-class ot))) facts)
+                           (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot)))))))))))))))
 
 (defn reads-before?
   "The other half of C's operand order (reads-after?): whether the right operand of h, a variable of type tb, is read before
@@ -2806,13 +2846,13 @@
                         (case (:k x) :f {:k :f :t pt :n (list 'fneg (:n x))} (ex-neg x))))
                   (refuse :forms "unary " h))))
               :else
-              (loop [acc (effect-marked (first args) (variable-marked (first args) (with-rtt (first args) (ex (first args))))) racc (res-of (first args)) xs (next args)]
+              (loop [acc (assoc (effect-marked (first args) (variable-marked (first args) (with-rtt (first args) (ex (first args))))) :order (order-facts (:results *u*) f)) racc (res-of (first args)) xs (next args)]
                 (if xs
                   (let [y (variable-marked (first xs) (effect-marked (first xs) (with-rtt (first xs) (ex (first xs))))) ry (res-of (first xs))
                         z (binary h acc y racc ry t)]
                     (recur z {:t (:t z)} (next xs)))
                   acc)))
-            (== != < <= > >=) (binary h (variable-marked (first args) (ex (first args))) (effect-marked (second args) (ex (second args)))
+            (== != < <= > >=) (binary h (assoc (variable-marked (first args) (ex (first args))) :order (order-facts (:results *u*) f)) (effect-marked (second args) (ex (second args)))
                                       (res-of (first args)) (res-of (second args)) t)
             and (reduce (fn [acc y] {:k :i :t chk/t-int :n (list 'and (:n acc) (truth (ex y)))})
                         {:k :i :t chk/t-int :n (list 'cv "b" (truth (ex (first args))))} (rest args))
