@@ -1514,6 +1514,7 @@
 ;; cpp-sema-rest4: true while a block-scope variable's declared type is resolved (local-var!): its bound may be GNU's VLA's,
 ;; a member's value through this in a member function
 (def ^:dynamic *cx-local-decl* false)
+(def ^:dynamic *packed-copy* "cpp-packed-ref-1224: true while the temporary a packed field binds is copied from it (packed-bind)" false)
 
 (declare asked-type-access! asked-base! asked-bases! cx-access! judging?)
 
@@ -13639,6 +13640,34 @@
              :cond (or (cx-bitfield-lv? (:then e)) (cx-bitfield-lv? (:else e)))
              false)))
 
+(defn- packed-lv?
+  "cpp-packed-ref-1224: whether the lvalue `e` is a packed field's in g++'s sense (cp/tree.cc's lvalue_kind, clk_packed): a member
+  access whose field is packed (abi's packed-field?), or a member, a base subobject, an array element, a ?: arm, a comma's right
+  operand or a prefix ++ or -- of one; no indirection through a pointer or a reference member, no assignment's result, no cast's
+  (g++ 15.2 on main's r1.C and r2.C, the queue's 6ae1a43b83: `return s.i = 3;`, `(int &)s.i` taken, a packed class's base's member no packed field)."
+  [e]
+  (boolean (case (:op e)
+             :field (or (and (integer? (:i e)) (:cls e) (abi/packed-field? (:cls e) (:i e))) (packed-lv? (:obj e)))
+             :base-lv (packed-lv? (:e e))
+             :deref (let [p (:e e)] (and (= :ptradd (:op p)) (= :decay (:op (:p p))) (packed-lv? (:e (:p p)))))
+             :cond (or (packed-lv? (:then e)) (packed-lv? (:else e)))
+             :comma (packed-lv? (:r e))
+             :incdec (and (not (:post e)) (packed-lv? (:e e)))
+             false)))
+
+(defn- packed-bind
+  "cpp-packed-ref-1224: a reference of type `t` bound to the lvalue or xvalue `e` of a packed field, [dcl.init.ref]/5 as g++ 15.2
+  makes it (cp/call.cc's reference_binding, need_temporary_p, and convert_like's ck_ref_bind): a reference to a packed class binds it
+  directly (nil: the caller's direct binding); a const non-volatile lvalue reference or an rvalue reference binds a temporary of its
+  value, in the code generator too (`const int &r = s.i; s.i = 10;` reads the old value, ptemp.cpp's run; clang++ 23 binds the field);
+  any other is GCC's `cannot bind packed field 'E' to 'T&'`."
+  [t e ctx]
+  (let [pt (:to t)]
+    (when-not (abi/packed-type? pt)
+      (if (or (= :rref (:k t)) (and (:c (arr-cv pt)) (not (:v (arr-cv pt)))))
+        {:i :bind-temp :init (binding [*packed-copy* true] (init-for (abi/unq pt) e ctx :copy)) :ty (abi/unq pt)}
+        (fail :init "cannot bind packed field to '" (gcc-type-str t) "'")))))
+
 (defn- cx-conversion-access!
   "cpp-sema-types (the checker): the access an implicit conversion of `src` (its prvalue `e`) to the scalar type `tu` needs
   where it is made, in the analysis context `ctx` (an initialization's, an assignment's right operand)."
@@ -13806,6 +13835,11 @@
           (if-let [f (fn-matching e (abi/unq pt))]
             {:i :bind :e {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}}
             (fail :init "no function of the set matches the reference"))
+          ;; (cpp-packed-ref-1224: a packed field, packed-lv?, bound directly only by a reference to a packed class; another
+          ;; reference refused or bound to a temporary of its value, as g++ 15.2 makes it, in both modes: packed-bind)
+          (and (or same derived) (lv? e) (not *packed-copy*) (not (and (= :rref (:k t)) (= :lv (:cat e))))
+               (packed-lv? e) (not (abi/packed-type? pt)))
+          (packed-bind t e ctx)
           ;; (cpp-diff-3-1223, the code generator: a bit-field is bound directly by no reference, [dcl.init.ref]/5: a temporary of its value)
           (and (not (checking?)) same (lv? e) (cx-bitfield-lv? e))
           (do (when (or (and (= :ref (:k t)) (or (not (:c pt)) (:v pt))) (and (= :rref (:k t)) (= :lv (:cat e)))) (fail :init "cannot bind a bit-field to this reference"))
@@ -17890,6 +17924,10 @@
                   (and (#{:pr :xv} (:cat e)) (map? (:ty e)) (not (abi/fn? (abi/unq (:ty e)))) (not (abi/arr? (abi/unq (:ty e)))))
                   (fail :init "a non-const reference to a temporary (an init-capture by reference of an rvalue)")))
         _ (when (and (checking?) (not byref) (map? e) (not (header-node? node))) (cx-init-capture-fnset! e))
+        ;; (cpp-packed-ref-1224: `&r = s.i` declares `auto &r = s.i;`, which binds no packed field: GCC's "cannot bind packed
+        ;; field", main's r1.C's `[&, &r = s.i, q]`)
+        _ (when (and byref (map? e) (lv? e) (map? (:ty e)) (packed-lv? e) (not (abi/packed-type? (:ty e))))
+            (fail :init "cannot bind packed field to '" (gcc-type-str (abi/lref (:ty e))) "' (an init-capture by reference)"))
         ft (if byref (abi/lref (:ty e)) (deduce-auto {:k :auto} e))
         i (count (:fields (abi/cls lid)))]
     (abi/update-cls! lid update :fields conj (cond-> {:name nil :ty ft :access :private :i i :capture true} (checking?) (assoc :cx-capname nm)))
@@ -20172,6 +20210,16 @@
                     _ (cx-named-cast! (:kind n) t a)
                     _ (requirement-cast! (:kind n) t a)
                     _ (when (= "CXXStaticCastExpr" (:kind n)) (asked-bases! (:ty a) t))
+                    ;; (cpp-packed-ref-1224: static_cast to a reference type binds it as a declaration would, [expr.static.cast]/4,
+                    ;; so a packed field's lvalue only to a const one: `static_cast<int &>(s.i)` is GCC's "cannot bind packed field";
+                    ;; a C-style cast and reinterpret_cast take it, as g++ does; to a const or an rvalue reference the cast's
+                    ;; operand is a temporary of its value, g++'s copy: ptemp.cpp's `static_cast<int &&>(s.i)` reads the old value)
+                    a (if (and (= "CXXStaticCastExpr" (:kind n)) (map? t) (abi/ref? t) (map? a) (lv? a) (map? (:ty a)) (packed-lv? a)
+                               (not (abi/packed-type? (:to t))))
+                        (if (or (= :rref (:k t)) (and (:c (arr-cv (:to t))) (not (:v (arr-cv (:to t))))))
+                          (materialize (rv a))
+                          (fail :init "cannot bind packed field to '" (gcc-type-str t) "' (a static_cast)"))
+                        a)
                     ;; (cpp-read-tail3: a cast of a class object to an enumeration, cx-class-to-enum!)
                     _ (when (and (checking?) (#{"CXXFunctionalCastExpr" "CStyleCastExpr" "CXXStaticCastExpr"} (:kind n)) (map? (:ty a))
                                  (not (abi/ref? t)) (abi/enum? (abi/unq t)))
@@ -22063,6 +22111,10 @@
                       (materialize (or (std-init-list t range-e c) (fail :range-for "a braced range"))))
                     range-e)
           at (:ty range-e)
+          ;; (cpp-packed-ref-1224: `auto &&__range = e;` of [stmt.ranged]/1 binds a packed field as no reference may, GCC's "cannot
+          ;; bind packed field 's.S::a' to 'int (&)[2]'": main's r1.C's `for (int x : s.a)`)
+          _ (when (and (lv? range-e) (map? at) (packed-lv? range-e) (not (abi/packed-type? at)))
+              (fail :init "cannot bind packed field to '" (gcc-type-str (abi/lref (abi/non-ref at))) "' (a range-based for's range)"))
           ;; (cpp-sema-rest (2), the checker: [stmt.ranged]/1, a range of an array of unknown bound or of incomplete element type
           ;; is ill-formed, and a class range's begin and end are looked up in its complete class ([class.member.lookup]): GCC's
           ;; "range-based 'for' expression of type 'int []' has incomplete type", at the range; cpp0x/range-for16.C)

@@ -35622,6 +35622,21 @@ class over an empty base. g4's C59, two bytes short, came down to one such base 
 shape and counts no empty base there, so an object of such a class cannot cross between the two compilers' objects; ours is g++'s, the
 crop's judge (test/cpp/selftest/static-asserts/vbase-tail.cpp, the queue's 8bf20127de).
 
+**A packed field binds a reference only as g++ binds it** (cpp-packed-ref-1224). A packed field in g++'s sense (DECL_PACKED) is a
+member packed by its own attribute, or by its class's when the class packs its type, whose type is aligned to more than a byte. No
+bit-field and no reference is one, and `#pragma pack` makes none (abi's packed-field?). An lvalue is packed when it is such a
+member, or a member, base subobject, array element, `?:` arm, comma's right operand or prefix `++`/`--` of one (sema's
+packed-lv?, GCC's clk_packed). It is not packed past an indirection through a pointer or a reference member, an assignment's
+result, or a cast's. Where every reference binds (init-for), a reference to a packed class binds it directly. A const
+non-volatile lvalue reference or an rvalue reference binds a temporary of its value (g++'s need_temporary_p: `const int &r = s.i;
+s.i = 10;` reads the old value). Any other is GCC's "cannot bind packed field". The same rule covers `static_cast` to a reference,
+the range-based for's `auto &&__range` and a by-reference init-capture. A C-style cast and `reinterpret_cast` take the field, as
+g++ does. clang++ 23 binds every packed field directly and refuses none. Ours is g++'s, the crop's judge: main's r1.C and r2.C,
+52 lines refused and the rest taken, as rows (test/cpp/selftest/packed/, packed-diag.sh). The code generator still refuses a
+packed layout itself ("a member less aligned than its type"), so the temporaries are the checker's until that is lifted
+(silent/packed-ref-temp.refused, g++'s run in its header). diag.ae's earlier walk stays for the class copies sema does not make
+(ext/packed8.C, other/crash-4.C); a line both report counts once.
+
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
 rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an
