@@ -656,6 +656,11 @@ makes the final forms. A source whose `:answers` is a HashMap is checked so
   jobs (their raw forms checked on demand, in dependency order); a corpus's own packages, a
   directory test's, test variants (`p [p.test]`, an external test's import of p) are sessions
   delegating to it (`arbace.repr.go.annotate/load-sessions`).
+- **Instances.** An instance of a generic type is held by a type, not by a table of the process: by the one made last among the
+  generic type and the named types and type parameters of its arguments (`types/instance-holder`), so a dropped session's types can
+  be collected, and an instance of a library's generic type with a program's own type goes with the program though the library's
+  session stays. A session kept for many programs relies on it (`arbace.kernel.cgo/go-session`: one a root, its sources as they were
+  at its first use). Not covered: an alias of a basic type (`types/kw-aliases`), which is held for ever with its package.
 
 ## 4. The builder and the nodes
 
