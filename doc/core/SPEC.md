@@ -674,7 +674,8 @@ from the printed text, lowered, and run by stage 0's ci (`arbace.c.repl run-node
 identical, the same exit status and stdout's SHA-256, which are gcc's recorded ones (`test/c/ref-gcc15.edn`).
 
 **The record** `test/core/kernel/c-results.edn` is written by the first whole run, `bin/core-kernel c --record`, at the merged
-head (the step `core-kernel-c`, the full tier, heavy); until then the run reports it MISSING and fails.
+head (the step `core-kernel-c`, the full tier, heavy); until then the run reports it MISSING and fails. **It has never been made**
+(2026-12-24): no whole run of the step stands behind this stage, only the sample and the eight programs above. It is owed in the final proofs.
 
 **Bounds** (doc/core/PLAN.md §1, rule 4), on the host beside other work:
 
@@ -9697,6 +9698,21 @@ sample may print another.
 - `bin/core-kernel units programs` over C's corpora with musl (judge-program, a minute or more a program);
 - CR6-Q-D8 to CR6-Q-D14 for the user.
 
+### 16.16.1 M3, the program as a graph: what was measured (2026-12-24)
+
+PLAN.md §3's M3 asked for Arbace's own namespaces, or one jdk26u module's Java forms, imported as a graph, and four numbers. No run was made under
+that name. doc/DEFINITION-HASH-SURVEY.md (§2.4 to §2.6) took the namespaces and measured part of it:
+
+| M3 asked | measured | not measured |
+|---|---|---|
+| the import's time, the read's time | 246 sources, 15.8 MB, 15,899 top-level forms read in 25 s, 0.87 GB resident; 201,289 edges between them | the import and the edges timed apart |
+| the memory a node | | the graph is of top-level forms, not of nodes, and its memory was not taken |
+| the units one commit changes, by each key | over 50 commits, the median: 118 by content, 71 by name with lines in the key, **4** by name without them, of 15,899 | exact edges after macroexpansion (the survey's are syntactic); another history than ten days of j2g's work |
+| a jdk26u module | | nothing |
+
+What CRS21 needed from M3, which of the two keys to use, is the third row, and DHS1 to DHS14 are ruled on it. The memory a node matters to CRS21's
+later half, sharing in memory: whoever builds that measures it first.
+
 ### 16.17 c2j's units through the encoder (queue 806, branch cr6-c2j-units-806-1218 from d616e2668, this host: arm64, stage 0, `taskset -c 0-3`)
 
 The definition-hash survey (`doc/DEFINITION-HASH-SURVEY.md` on `definition-hash-survey-1218`, ruled by the user 2026-12-18:
@@ -16895,7 +16911,8 @@ under every NaN rule. The rule for a NaN that arithmetic gives is **one definiti
 **Imports.** A function, global, table or memory exported by a module of the same script, or by the layer's `spectest`, is that
 module's symbol, resolved by the lowering, a function's by its signature and a global's by its type too; any other import is refused
 (`import`). Limits and mutability are not compared (assert_unlinkable's subject, refused as `link`). Host functions through
-§20's boundary dialect are a later slice's (CR11-W31).
+§20's boundary dialect wait for a program that imports one (CR11-W31); the link of the flat Wasm program with the managed side is
+outside the core plan (the user; doc/JOURNAL.md, the entry of 2026-12-24 01:06 UTC).
 
 **Refused by name** (`(ex-info ... {:wasmflat/class CLASS})`, the module never lowered in part): `simd`, `gc` (struct, array,
 i31, casts, recursion groups, subtyping; a reference to a module's own function type is taken, but not in a signature that is
@@ -37313,11 +37330,11 @@ Every function is native. What the steps are, read from the census (`flatrun --n
   each), the call's exit by plain-call-op!'s rule; a callee with code is called natively (0 entries, its exits "nested"). In
   complex/add-f32, `fmt_fp`'s 338 call ci's builtin `__ci_fmt_fp`, but `printF32`'s 73 call `neg_nan32`, a function of the unit
   with native code, entered from Go each time: a direct call between two native functions taken as a step (the call's plan, f32's,
-  likely). A gap of the templates, named here and not cured.
+  likely). A gap of the templates, cured since (§60.2).
 - core.call-indirect: calls between two functions of the unit, both native, through a pointer that matched none of the call's
   candidates: `__libc_start_main` to `libc_start_main_stage2` and that one to `main`, `__fwritex` through `f->write`
-  (`__stdout_write`), and in the C++ program two virtual calls of `va2::run` and one of `mp1::run`. A second gap, named and not
-  cured: a call through a pointer between native functions can be a step.
+  (`__stdout_write`), and in the C++ program two virtual calls of `va2::run` and one of `mp1::run`. A second gap, since
+  explained and left (§60.3): a call through a pointer is a step at its target's first entry alone, and native after it.
 - core.return(ret): the returns of the frames Go entered.
 - complex/add-f32's `main`, the list's main of more than 4095 float slots: flat.load 224, flat.store 149 and num.float 73, its far
   float slots' accesses left to the evaluator (the review's F2), kinds of the template set as steps by design.
