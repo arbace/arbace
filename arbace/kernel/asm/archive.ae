@@ -1,0 +1,126 @@
+(ns arbace.kernel.asm.archive
+  "A library's round trip on the core, member by member, held to its record (libc-arm64-roundtrip-1224; doc/core/SPEC.md §47.5.2):
+  every ELF member of an ar archive (arbace.asm.ar) read into its code sections, each lowered to a unit of the machine dialect,
+  printed, read again, lifted and encoded again, and compared with the member's own sections (arbace.kernel.asm/judge, as `bin/core-kernel
+  asm judge` does); then each member against the record's row: its SHA-256, its code sections, instructions and relocations. An archive
+  with no member, a member with no code section, a member the record does not name or a row the archive lacks fail by name, as does any
+  total that differs from the record's `# total` line.
+
+  The record (TSV): `MEMBER<tab>SHA256<tab>SECTIONS<tab>INSTRUCTIONS<tab>RELOCATIONS` a member, in the archive's order, and one line
+  `# total members M sections S instructions I relocations R undecoded U`. The controls, judged in the same process: the archive's
+  member CONTROL with one byte changed must fail by that member's name alone; an archive of no member must fail as one; the member with SHF_EXECINSTR cleared, a member of no code section, by its name."
+  (:require [arbace.kernel.asm :as asm]
+            [arbace.kernel.control :as ctl]
+            [arbace.kernel.enc :as enc]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.ar :as ar]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- elf? [^bytes b] (and (>= (alength b) 4) (= 0x7f (aget b 0)) (= "ELF" (String. b 1 3 "ISO-8859-1"))))
+
+(defn members
+  "An archive's ELF members, [[NAME BYTES] ...] in its order; a name the archive gives twice is NAME#2, NAME#3, ... from its second."
+  [^bytes a]
+  (let [seen (atom {})]
+    (vec (for [[nm bs] (ar/members a) :when (elf? bs)]
+           (let [k (get (swap! seen update nm (fnil inc 0)) nm)] [(if (= 1 k) nm (str nm "#" k)) bs])))))
+
+(defn judge-member
+  "One member's row: {:name :sha :sections :instructions :relocations :undecoded :fails [TEXT ...]}, every code section judged by
+  arbace.kernel.asm/judge; a member with no code section fails by its name."
+  [ds crop arch label nm ^bytes bs]
+  (let [ss (try (asm/sections (elf/read-object bs)) (catch Throwable e e))
+        where (str label "(" nm ")")]
+    (if (instance? Throwable ss)
+      {:name nm :sha (enc/hex (enc/sha256 bs)) :sections 0 :instructions 0 :relocations 0 :undecoded 0
+       :fails [(str where ": not read: " (.getMessage ^Throwable ss))]}
+      (let [rs (for [s ss] [s (try (asm/judge ds crop [s] arch) (catch Throwable e [:fail :crash (str e) 0 0]))])]
+        {:name nm :sha (enc/hex (enc/sha256 bs)) :sections (count ss)
+         :instructions (reduce + (map #(nth (second %) 3) rs))
+         :relocations (reduce + (map #(count (:relocs (first %))) rs))
+         :undecoded (reduce + (map #(nth (second %) 4) rs))
+         :fails (vec (concat (when (empty? ss) [(str where ": no code section")])
+                             (for [[s [r c why]] rs :when (not= :pass r)] (str where " " (:name s) ": " (name r) " (" (name c) "): " why))))}))))
+
+(defn row-text [{:keys [name sha sections instructions relocations]}] (str name "\t" sha "\t" sections "\t" instructions "\t" relocations))
+
+(defn totals [rows]
+  {:members (count rows) :sections (reduce + (map :sections rows)) :instructions (reduce + (map :instructions rows))
+   :relocations (reduce + (map :relocations rows)) :undecoded (reduce + (map :undecoded rows))})
+
+(defn total-text [t] (str "# total members " (:members t) " sections " (:sections t) " instructions " (:instructions t)
+                          " relocations " (:relocations t) " undecoded " (:undecoded t)))
+
+(defn read-record
+  "The record's rows, {NAME TEXT}, their order, and its totals ({:members ...}, nil when the line is missing)."
+  [^String f]
+  (let [ls (str/split-lines (slurp f))
+        rows (for [l ls :when (and (not (str/blank? l)) (not (str/starts-with? l "#")))] [(first (str/split l #"\t")) l])
+        t (some #(when-let [m (re-matches #"# total members (\d+) sections (\d+) instructions (\d+) relocations (\d+) undecoded (\d+)" %)]
+                   (zipmap [:members :sections :instructions :relocations :undecoded] (map parse-long (rest m))))
+                ls)]
+    {:rows (into {} rows) :order (mapv first rows) :total t}))
+
+(defn against
+  "The failures of ROWS (judge-member's) against the record REC, each naming what fails: LABEL the archive's."
+  [label rows rec]
+  (let [have (set (map :name rows))]
+    (vec (concat
+           (when (empty? rows) [(str label ": no member")])
+           (mapcat :fails rows)
+           (for [r rows :let [w (get (:rows rec) (:name r))] :when (not= w (row-text r))]
+             (if w (str label "(" (:name r) "): " (row-text r) ", not the record's " w)
+                 (str label "(" (:name r) "): in no row of the record")))
+           (for [n (:order rec) :when (not (have n))] (str label "(" n "): the record's row, no member of the archive"))
+           (when-not (= (:order rec) (mapv :name rows)) (when (= (set (:order rec)) have) [(str label ": the members are in another order than the record's")]))
+           (let [t (totals rows)]
+             (cond (nil? (:total rec)) [(str label ": the record has no # total line")]
+                   (not= t (:total rec)) [(str label ": " (total-text t) ", not the record's " (total-text (:total rec)))]))))))
+
+(defn -main
+  "judge CROP ARCHIVE RECORD OUT CONTROL [ARCH]: the archive's members judged and held to RECORD, OUT/rows.tsv the rows as measured
+  (OUT/record.tsv the record they make, for a record made by hand), the controls after; status 1 when anything fails."
+  [& args]
+  (let [[verb crop archive record out control arch] args]
+    (when-not (and (= "judge" verb) control)
+      (println "usage: arbace.kernel.asm.archive judge CROP ARCHIVE RECORD OUT CONTROL [ARCH]") (System/exit 2))
+    (let [crop (keyword crop) ds (ctl/defs ".")
+          a (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String archive)))
+          label (.getName (java.io.File. ^String archive))
+          ms (members a)
+          rows (mapv (fn [[nm bs]] (judge-member ds crop arch label nm bs)) ms)
+          rec (read-record record)
+          fails (against label rows rec)
+          t (totals rows)
+          _ (.mkdirs (java.io.File. ^String out))
+          _ (spit (str out "/record.tsv") (str (total-text t) "\n" (str/join "\n" (map row-text rows)) "\n"))
+          _ (doseq [f fails] (println (str "   FAIL " f)))
+          _ (println (str "core.asm archive: " label ", " (:members t) " members, " (:sections t) " code sections, " (:instructions t)
+                          " instructions, " (:relocations t) " relocations, " (:undecoded t) " bytes undecoded; " (count fails) " failing"))
+          ;; the controls: CONTROL's member with the byte at 64 (past the ELF header, its first section's in GNU as's layout) flipped,
+          ;; judged alone against its row, must fail naming it and nothing else; an archive of no member must fail as one
+          hit (first (filter #(= control (first %)) ms))
+          c1 (when hit
+               (let [bs (aclone ^bytes (second hit))
+                     _ (aset-byte bs 64 (unchecked-byte (bit-xor 0xff (long (aget bs 64)))))
+                     r (judge-member ds crop arch label control bs)
+                     fs (vec (concat (:fails r) (let [w (get (:rows rec) control)] (when (not= w (row-text r)) [(str label "(" control "): not the record's row")]))))]
+                 (and (seq fs) (every? #(str/includes? % (str label "(" control ")")) fs))))
+          e (against "empty.a" (mapv (fn [[nm bs]] (judge-member ds crop arch "empty.a" nm bs)) (members (.getBytes "!<arch>\n" "ISO-8859-1"))) {:rows {} :order [] :total (totals [])})
+          c2 (= ["empty.a: no member"] e)
+          ;; CONTROL's member with SHF_EXECINSTR cleared in every section header (ELF64, little-endian: e_shoff at 0x28, e_shentsize
+          ;; at 0x3a, e_shnum at 0x3c, sh_flags 8 bytes into a header): a member of no code section, which must fail by its name
+          c3 (when hit
+               (let [bs (aclone ^bytes (second hit))
+                     le (fn [o k] (reduce (fn [acc i] (bit-or acc (bit-shift-left (bit-and 0xff (long (aget bs (+ o i)))) (* 8 i)))) 0 (range k)))
+                     sh (le 0x28 8) sz (le 0x3a 2) n (le 0x3c 2)]
+                 (doseq [i (range n) :let [f (+ sh (* i sz) 8)]] (aset-byte bs f (unchecked-byte (bit-and (long (aget bs f)) (bit-not 4)))))
+                 (:fails (judge-member ds crop arch label control bs))))
+          cs [["member-byte" (boolean c1) (if hit (str label "(" control ") with its byte at 64 changed fails by its name alone") (str "no member " control))]
+              ["empty" c2 (str "an archive of no member fails as one: " (pr-str e))]
+              ["no-code" (= [(str label "(" control "): no code section")] c3) (str "a member of no code section fails by its name: " (pr-str c3))]]]
+      (doseq [[n ok d] cs] (println (str "   " (if ok "ok  " "FAIL") " control " n ": " d)))
+      (println (str "core.asm archive controls: " (count cs) " judged, " (count (remove second cs)) " failed"))
+      (System/exit (if (and (empty? fails) (every? second cs)) 0 1)))))
