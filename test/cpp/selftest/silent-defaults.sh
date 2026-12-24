@@ -19,6 +19,7 @@
 # (options-silent-1224: std-alloc-*, the allocation functions a standard has).
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
+# cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
@@ -59,7 +60,13 @@ for n in $names; do
     else bad "$n: the inheriting constructors' calls differ from clang's: $(diff <(calls_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.calls" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
-  "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
+  two=()
+  if [ -f "$d/unit2/$n.cpp" ]; then
+    arbace_tool -m arbace.cpp.codegen gen "$d/unit2/$n.cpp" "$w/gen2" --std "$std" > "$w/gen2.log" 2>&1
+    [ -f "$w/gen2/gen.c" ] || { bad "$n: no lowered C of its second unit ($(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen2.log" | tail -2 | tr '\n' ' '))"; continue; }
+    two=("$w/gen2/gen.c")
+  fi
+  "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" ${two[@]+"${two[@]}"} "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
   if [ "$st" = 0 ] && cmp -s "$w/out" "$d/$n.out"; then ok "$n: status 0, the references' output"
   else bad "$n: status $st, $(diff "$w/out" "$d/$n.out" | grep '^[<>]' | head -4 | tr '\n' ' ') $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/err" | tail -1)"; fi
 done

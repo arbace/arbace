@@ -4829,7 +4829,11 @@
                   (upd-var! old assoc :explicit-inst true))))
           ;; (cpp-rt-own: and among the definitions emit-globals writes, a static data member of a template's instance not
           ;; there before: locale_facets.cc's `template<> const char* __timepunct_cache<char>::_S_timezones[14] = {...};`)
-          (when (and init (not (some #{[:var old]} @*order*))) (swap! *order* conj [:var old]))
+          ;; (cpp-inline-vars-1224: the code generator's order is the definitions', [basic.start.dynamic]/3: `int S::b = f(1); int S::a = f(2);`
+          ;; had run as the class declares them; an inline (constexpr) member's was in its class)
+          (if (or (checking?) (:linkonce (var* old)))
+            (when (and init (not (some #{[:var old]} @*order*))) (swap! *order* conj [:var old]))
+            (swap! *order* (fn [o] (conj (filterv #(not= [:var old] %) o) [:var old]))))
           ;; (cpp-s7: a static data member's out-of-line definition in a header is an ordinary definition, not linkonce:
           ;; before CP369 every such member was internal and so never linkonce here; now external, thread_local11.h's
           ;; `thread_local S T::u3` would have been taken for a template's member, thread_local12e.C refused)
@@ -25620,12 +25624,17 @@
              (throw e)))
          (finally (when *at* (reset! *at* at0))))))
 
+(def ^:dynamic *dynamic-init?*
+  "cpp-inline-vars-1224: (fn [var init]) of the code generator, whether the initializer is not written as constants, so runs."
+  nil)
+
 (defn global-init
   "A namespace-scope variable's initializer."
   [vid]
-  (if-let [i (and (checking?) (:cx-inst-init (var* vid)))]
+  (if-let [i (if (checking?) (:cx-inst-init (var* vid)) (:early-ginit (var* vid)))]
     ;; (cpp-int3-1129: a class template's specialization's static data member of placeholder type, its initializer instantiated
     ;; with the class, declare-var!'s [temp.inst]/3 rule: that result, not a second instantiation)
+    ;; (cpp-inline-vars-1224, the code generator: the one analyzed to tell whether the unused variable is defined, template/must-define)
     i
   (let [v (var* vid)
         sc (or (:def-scope v) (:scope v))

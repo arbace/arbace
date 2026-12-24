@@ -4286,6 +4286,22 @@
                 :else false))]
       (boolean (walk x)))))
 
+(def ^:private pure-ref-ops
+  #{:var :addr :decay :deref :field :base-lv :derived-lv :cast :int :float :null :str :fnaddr :ptradd :static})
+
+(defn- dynamic-init?
+  "cpp-inline-vars-1224, sema's *dynamic-init?*: whether the variable's initializer runs, no constants written for it. What const-leaves
+  asks for (functions, strings) is dropped: the variable may stay out. A reference's runs when it is more than the name of an object."
+  [v init]
+  (if (abi/ref? (:ty v))
+    (letfn [(pure? [x] (cond (map? x) (and (if (:op x) (contains? pure-ref-ops (:op x)) (contains? #{nil :expr} (:i x)))
+                                           (every? (fn [[k y]] (or (not (or (map? y) (sequential? y))) (#{:ty :scope :node} k) (pure? y))) x))
+                             (sequential? x) (every? pure? x)
+                             :else true))]
+      (not (pure? init)))
+    (binding [*top* (atom {:forms [] :declared #{} :strings {} :wanted #{} :queue [] :vtables #{}})]
+      (nil? (const-leaves (:ty v) init 0)))))
+
 (defn- emit-globals!
   "Each defined namespace-scope variable: a constant initializer, or zero and a dynamic initialization in
   _GLOBAL__sub_I_FILE (llvm.global_ctors)."
@@ -4316,7 +4332,7 @@
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
               (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
-                  (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
+                  (when (and (:tls v) (:linkonce v) (or (:tinst v) (:of-cls v) (some-> (:cx-cls v) abi/cls :targs))) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
                   ;; (cpp-concepts-table-1223, built as recommended, not ruled by the user: a constexpr variable is constant-
                   ;; initialized, [basic.start.static]/2. One whose initializer is not folded here is refused by name when its
                   ;; dynamic initialization would be unordered or partially ordered, [basic.start.dynamic]/1 -- a template's
@@ -4355,7 +4371,8 @@
             (let [v (sema/var* id) t (:ty v) addr (gsym (abi/mangle-var v))
                   ;; a template's static member (linkonce_odr, defined in each unit that uses it): initialized once,
                   ;; behind its guard variable _ZGV..., as clang writes it (CODEGEN.md G3)
-                  guard (when (and (= k :init) (:linkonce v))
+                  ;; (cpp-inline-vars-1224: and one initialized by constants with a destructor, [:dtor id])
+                  guard (when (and (#{:init :dtor} k) (:linkonce v))
                           ;; (cpp-concepts-table-1223: a namespace-scope variable of the global namespace, its name unmangled,
                           ;; `inline int g = f();`: _ZGV1g, clang's, where the guard's name had been cut out of `g` -- a crash)
                           (let [m (abi/mangle-var v) g (if (str/starts-with? m "_Z") (str "_ZGV" (subs m 2)) (str "_ZGV" (count m) m))]
@@ -4370,8 +4387,9 @@
                            (emit! (list 'store ['i8 1] ['ptr (gsym guard)] :align 8))
                            l2))]
               (when (#{:init :init-early} k) (static-init! (abi/mangle-var v) t (:ginit v) (if (:linkonce v) :linkonce_odr :internal)))
-              (when done (begin! done))
-              (when-not (= k :init-early) (some-> (static-cleanup t addr) at-exit!)))))
+              ;; (cpp-inline-vars-1224: the destructor registered behind the guard too: each unit that had the variable destroyed it again)
+              (when-not (= k :init-early) (some-> (static-cleanup t addr) at-exit!))
+              (when done (begin! done)))))
           (emit! '(ret void))
           (close-block!))
         (let [s @state blocks (:blocks s) entry (first blocks)
@@ -4396,7 +4414,18 @@
              (begin! l1)
              (emit! (list 'store ['i8 1] ['ptr (gsym "__tls_guard")] :align 1))
              (doseq [[id nm] tv]
-               (let [v (sema/var* id)] (static-init! nm (:ty v) (:ginit v) :internal true)))
+               ;; (cpp-inline-vars-1224: an inline one is every unit's that has it, each with its __tls_init: once a thread, behind its own
+               ;; thread-local guard, as clang)
+               (let [v (sema/var* id)
+                     done (when (:linkonce v)
+                            (let [g (str "_ZGV" (if (str/starts-with? nm "_Z") (subs nm 2) (str (count nm) nm))) l1 (new-label "init") l2 (new-label "init.done")]
+                              (add-top! (list 'llvm/global (gsym g) 'i64 0 :linkage :linkonce_odr :thread-local true :align 8))
+                              (condbr! (val! (list 'icmp :eq 'i8 (val! (list 'load 'i8 ['ptr (gsym g)] :align 8)) 0)) l1 l2)
+                              (begin! l1)
+                              (emit! (list 'store ['i8 1] ['ptr (gsym g)] :align 8))
+                              l2))]
+                 (static-init! nm (:ty v) (:ginit v) (if (:linkonce v) :linkonce_odr :internal) true)
+                 (when done (begin! done))))
              (begin! l2))
            (emit! '(ret void))
            (close-block!))
@@ -4411,7 +4440,8 @@
        ;; `static thread_local int x = f();` each keep their own, neither a duplicate _ZTHL1x nor one merged _ZTWL1x)
        (doseq [[id nm] tv]
          (add-top! (apply list 'llvm/alias (gsym (str "_ZTH" (subs (tls-wrapper-name nm) 4))) '(fn void []) ['ptr (gsym "__tls_init")]
-                          (when (tls-internal? (sema/var* id)) [:linkage :internal]))))
+                          (cond (tls-internal? (sema/var* id)) [:linkage :internal]
+                                (:linkonce (sema/var* id)) [:linkage :linkonce_odr]))))
        (declare! "llvm.threadlocal.address.p0" 'ptr '[ptr])
        (doseq [[id nm] tv]
          (let [w (tls-wrapper-name nm)]
@@ -4631,7 +4661,7 @@
               (when-not (and (= verb "weak") (= more "") (defines? (:nodes u) nm))
                 (fail :pragma "#pragma " t)))
           src (llvm/latin1 path)
-          prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
+          prog (binding [sema/*decltypes* (:decltypes u) sema/*dynamic-init?* dynamic-init?] (sema/analyze-program (:nodes u) (:root u) src))]
       ;; (cpp-span-assign-1224: under the analysis's state, sema's analysis-state)
       (with-bindings (:state prog) (gen-module prog (.getName (java.io.File. path))))))))
 

@@ -36848,6 +36848,18 @@ before such a variable is initialized; a call through a pointer or a virtual cal
 `if consteval`; and a constinit variable whose initializer is not folded is initialized at run time in its place in the
 order, not first.
 
+**A variable nobody names is made when it does something** (cpp-inline-vars-1224; `inline-vars-run.cpp`, silent/header-vars, silent/two-units-vars). An inline
+variable, a static data member declared inline, and a variable a header defines were defined only when a function that is generated names them, so a
+registration, `static inline Reg r{"name"};`, did not run, without a word. They are defined too, as clang's ASTContext::DeclMustBeEmitted has it, when
+the destructor is not trivial, when the initializer is not written as constants, and when it is a header's definition of external linkage that is not inline.
+A constexpr variable and a template's instance or a member of one stay out until used ([temp.inst]/3); an explicit specialization, of a variable template
+too, is a definition of its own. The initializer is analyzed once, and one we refuse refuses the program. A thread-local variable runs with the first use
+of any of its unit whose initialization runs, inline ones too, each once a thread behind a thread-local guard; it is defined when the unit has such another.
+Three faults beside it are cured. A static data member was initialized where its class declares it, not where it is defined ([basic.start.dynamic]/3):
+`int S::b = f(1); int S::a = f(2);` ran in the class's order. The destructor of an inline variable or of a template's static member was registered by
+every unit that has it, outside the guard, so it ran once a unit. And an explicit specialization of a variable template ran only when named. The order is
+g++'s, the declarations'; clang runs the inline variables ahead of the ordered ones, which [basic.start.dynamic] allows.
+
 **Two more of the review's findings** (cpp-concepts-table-1223, review CT1 and CT2; built as recommended, not ruled by the
 user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code
 generator too, [temp.deduct.general]/11's "a size that is zero or negative" (`char (*)[sizeof(T) - 4]` of an int, row
