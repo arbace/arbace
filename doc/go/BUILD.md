@@ -229,7 +229,8 @@ An entry holds each printed file's SHA-256, and the SHA-256 of that list (`names
 begins with the SHA-256 of the rest. They are compared whenever an entry or an index is taken, and a
 damaged one is not: `build-go: the print cache's ... is damaged` on stderr, and the package is printed
 (or collected) again. Until 2026-12-23 a damaged file went into the module in silence, and G2 and G3 of
-the fixpoint, which share the cache, would have shared it. (`bin/build-go print-cache-test`.)
+the fixpoint, which share the cache, would have shared it. (`bin/build-go print-cache-test`. No gate
+step runs it, about 90 s on stage 0: run it after a change to the print cache.)
 
 Checked (2026-10-08) with the experiment's overlay of `.tmp/j2g-exp/gls/` (J2G-SPEC §13.3): a
 program of Go forms pulling `runtime.arbace_getLocal` with `//go:linkname` fails to link

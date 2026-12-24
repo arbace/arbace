@@ -171,7 +171,7 @@ case ${1:-} in --gate|--gate-build|--fixpoint)
   . "$root/bin/lib/written-env.bash"
   written_env "arbace-go: $1" "ARBACE_GOROOT ARBACE_SEED_* SEED_BUILD_LOCKED ARBACE_HOST_EXE ARBACE_GATE_EXES ARBACE_GATE_CACHE ARBACE_FIRST_BUILD ARBACE_VERSION
     ARBACE_COVER_CACHE ARBACE_GOCACHE_* GATE_CACHES_* ARBACE_GO_BUILD_PROCS ARBACE_GO_BUILD_TIMES ARBACE_PRINT_GOMEMLIMIT ARBACE_COMPILE_GOMEMLIMIT
-    J2G_GOMEMLIMIT J2G_LOCK J2G_JOBS J2G_WINDOW J2G_STREAM J2G_MEM REPR_GO_JOBS" "$written_env_build_switches" "$root/bin/arbace-go" "$@" ;;
+    J2G_GOMEMLIMIT J2G_LOCK J2G_JOBS J2G_WINDOW J2G_STREAM J2G_MEM REPR_GO_JOBS ARBACE_NARROWSPILL_PROCS" "$written_env_build_switches" "$root/bin/arbace-go" "$@" ;;
 esac
 . "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
 discard=$TMPDIR/arbace-go.discard # stderr of probes whose failures are expected (a file, not the null device)
@@ -1559,6 +1559,10 @@ gate_key() {
     cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION") | sha256sum | cut -c1-64
 }
 
+# gate_build_key: gate_key as the gate's build is kept under it, a switch set in the key (a build under a switch is no
+# gate's); what gate_build looks for and gate_miss compares with after the build
+gate_build_key() { arbace_switched "$(gate_key)" program; }
+
 # gate_rest_key: what the executables are built from beside the program j2g makes of Arbace's sources
 # (doc/GATE-SURVEY.md, GT5, GTS4 (b)): gate_key's files less those that reach the executables only as
 # the program's Go forms (arbace/, go/, jdk/, overlay/jdk/, the fixtures' forms: j2g's input), so the
@@ -1630,7 +1634,7 @@ gate_build() {
   local cache key t0 cached= b out
   t0=$(date +%s)
   gate_sources_plain && gate_seed_own || return 1
-  key=$(arbace_switched "$(gate_key)" program) # a build under a switch is no gate's
+  key=$(gate_build_key)
   cache=$(arbace_gate_cache "$root" "$key") || return 1
   # a spelling with trailing slashes names the same directory (KEY20/.tmp.PID would be inside the one replaced);
   # a . or .. as the last name does not name a directory to replace
@@ -1685,7 +1689,7 @@ gate_miss() {
   echo "arbace-go: building the executables (key ${key:0:12})"
   arches=amd64 build 2>&1 || return 1
   arches=amd64 build_tests 2>&1 || return 1
-  key1=$(gate_key)
+  key1=$(gate_build_key)
   [ "$key1" = "$key" ] || { echo "arbace-go: --gate-build: its inputs changed during the build (key ${key:0:12}, now ${key1:0:12}): not kept" >&2; return 1; }
   out=$cache.tmp.$$
   rm -rf "${out:?}"
@@ -1735,7 +1739,7 @@ cover_build() {
   local gkey ckey gc cache t0 out
   . "$root/bin/lib/cover.bash"
   t0=$(date +%s)
-  gkey=$(arbace_switched "$(gate_key)" program); ckey=$(cover_key "$gkey")
+  gkey=$(gate_build_key); ckey=$(cover_key "$gkey")
   cache=$(cover_cache "$root" "$gkey") || return 1
   if [ "$(cat "$cache/key" 2>"$discard")" = "$ckey" ] && exes_kept "$cache" "$ckey" arbace arbace-tests >&2; then
     echo "arbace-go: the cover build (key ${ckey:0:12}): $cache"; return 0
@@ -1827,7 +1831,7 @@ fixpoint() {
     # G1 given (GT3, GTS10 (a)): the gate's cached build (--gate-build: amd64/arbace and j2g's
     # program amd64/j2g), a build by the host from the sources gate_key hashes, when it is the
     # checkout's; else built here as without --g1
-    if [ -f "$g1/amd64/j2g/report.edn" ] && gate_kept "$g1" "$(arbace_switched "$(gate_key)" program)"; then
+    if [ -f "$g1/amd64/j2g/report.edn" ] && gate_kept "$g1" "$(gate_build_key)"; then
       echo "== G1: the gate's build, $g1 (key $(cut -c1-12 "$g1/key"))" >&2
     else
       echo "== G1: $g1 is not the checkout's gate build (bin/arbace-go --gate-build): G1 built here" >&2
@@ -1942,7 +1946,7 @@ case ${1:-} in
   --gate-build) shift; if [ "${1:-}" = --cover ]; then shift; cover_build "$@"; else gate_build "$@"; fi ;;
   --fixpoint) if [ "${2:-}" = --g1 ]; then dir_locked fixpoint "${3:?--fixpoint --g1 DIR}"; else dir_locked fixpoint; fi ;;
   --gate-key) gate_key ;;
-  --cover-key) cover_key "$(gate_key)" ;;
+  --cover-key) cover_key "$(gate_build_key)" ;;
   --gate-rest-key) gate_rest_key ;;
   # (goi's table first, as build makes it: the key hashes it)
   --first-key)

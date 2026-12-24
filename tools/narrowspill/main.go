@@ -40,14 +40,14 @@
 // Shape sign cannot be told from a right program that widens, without sign, an unsigned value made from a narrower
 // signed one and spilled (uint64(uint32(x)) of an int16 x): gc drops that extension too, after the reload, and the
 // code is the same; only the source tells which was meant. In random programs full of conversions one sign hit in 46
-// was a wrong answer. The other two have such twins in narrow variables kept in memory (a field of a variable, say, of
-// which only the variable's address is computed): rare in optimized code, common with -N, for which the scan is not
-// meant. So a hit is to be read, not trusted, and the scan is no proof that a program is right. A spill slot passes for
-// a variable, and a shuffle there is missed, when it begins where a variable ends whose end address is computed, and when
-// a local of size zero has its offset (gc pads such a local only after one that holds pointers) and its address is
-// computed. The summary counts the shuffles passed as variables, and -v lists them, so that they can be read. It does
-// not follow an indirect call or a jump table; how many demands ended there, or in a result whose function no direct
-// call names, is in the summary (unfollowed). That is why shape sign is printed and never fails.
+// was a wrong answer. That is why shape sign is printed and never fails. The other two have such twins in narrow
+// variables kept in memory (a field of a variable, say, of which only the variable's address is computed): rare in
+// optimized code, common with -N, for which the scan is not meant. So a hit is to be read, not trusted, and the scan is
+// no proof that a program is right. A spill slot passes for a variable, and a shuffle there is missed, when it begins
+// where a variable ends whose end address is computed, and when a local of size zero has its offset (gc pads such a
+// local only after one that holds pointers) and its address is computed. The summary counts the shuffles passed as
+// variables, and -v lists them, so that they can be read. It does not follow an indirect call or a jump table; how many
+// demands ended there, or in a result whose function no direct call names, is in the summary (unfollowed).
 //
 // riscv64 is not covered: the tool reads amd64 and arm64 alone, and refuses another machine's executable (status 2). gc
 // has a fault of this class there too, P4, read in its rules and in the assembly it prints, never run:
