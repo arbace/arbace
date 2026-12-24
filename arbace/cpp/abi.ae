@@ -1443,9 +1443,11 @@
 ;; X86_64ABIInfo::classify, its Lo/Hi eightbytes, merge and postMerge; written from the psABI's text, clang's output
 ;; the oracle: CODEGEN.md's P3)
 
+;; (cpp-abi-2-1224: X87UP and SSEUP too, the second eightbyte of a long double and of a __float128 (§3.2.3's classification of
+;; the types: X87 with X87UP, SSE with SSEUP); X87UP merged with another class MEMORY as X87's is, SSEUP with SSE SSE, rule (f))
 (defn- merge-class [a b]
   (cond (= a b) a (= a :none) b (= b :none) a (or (= a :memory) (= b :memory)) :memory
-        (or (= a :integer) (= b :integer)) :integer (or (= a :x87) (= b :x87)) :memory :else :sse))
+        (or (= a :integer) (= b :integer)) :integer (or (#{:x87 :x87up} a) (#{:x87 :x87up} b)) :memory :else :sse))
 
 (defn- scalar-class [t]
   (let [t (unq t)]
@@ -1486,22 +1488,62 @@
       ;; (a GNU vector member: the psABI's __m64/__m128 classes are not modelled, n-cpp-eval)
       (= :vec (:k t)) (fail :type "a GNU vector type passed by value in a class")
       :else
-      (let [e (quot off 8)] (mark! acc e (scalar-class t) (- (+ off (size-of t)) (* 8 e)))))))
+      ;; (cpp-abi-2-1224: a long double X87 and X87UP, a __float128 SSE and SSEUP, its two eightbytes; before, the first alone,
+      ;; `union { long double a; int b; }` had been INTEGER with an empty second eightbyte, passed in registers)
+      (let [e (quot off 8)]
+        (case (fp-format (bn t))
+          :x87 (do (mark! acc e :x87 8) (mark! acc (inc e) :x87up 8))
+          :quad (do (mark! acc e :sse 8) (mark! acc (inc e) :sseup 8))
+          (mark! acc e (scalar-class t) (- (+ off (size-of t)) (* 8 e))))))))
+
+(defn- eightbytes
+  "The eightbytes' parts of an object of `sz` bytes whose classes are `lo` and `hi` (ends `e0`, `e1`), after §3.2.3's post
+  merger (clang's X86_64ABIInfo::postMerge): :memory, or [[class bytes] ...]. `ret?`: as a return value, where X87 with X87UP
+  is returned in %st0, [:x87 16] (cpp-abi-2-1224)."
+  [sz lo hi e0 e1 ret?]
+  (let [n (if (> (long sz) 8) 2 1)]
+    (cond
+      (or (= lo :memory) (= hi :memory)) :memory
+      ;; (cpp-abi-2-1224: X87UP not preceded by X87, the whole argument in memory, rule (b): `union { long double a; int b; }`)
+      (and (= hi :x87up) (not= lo :x87)) :memory
+      ;; (an X87 class -- `struct { long double v; }` -- in memory as an argument, in %st0 as a result: §3.2.3's returning, clang's
+      ;; classifyReturnType; before, by sret)
+      (and (= lo :x87) (= hi :x87up)) (if ret? [[:x87 16]] :memory)
+      (or (#{:x87 :x87up} lo) (#{:x87 :x87up} hi)) :memory
+      ;; (cpp-abi-2-1224: SSE with SSEUP, one vector register: `struct { __float128 v; }`, an fp128 in %xmm0; before, two
+      ;; eightbytes, a double and a float)
+      (and (= lo :sse) (= hi :sseup)) [[:sseup 16]]
+      :else
+      ;; (SSEUP not preceded by SSE is SSE, rule (d); and a second eightbyte of no class takes no register, as clang's
+      ;; classifyArgumentType's NoClass high part: `struct { alignas(16) int v; }` an i32 alone, before beside a float)
+      (let [hi (if (= hi :sseup) :sse hi) n (if (and (= n 2) (= hi :none)) 1 n)]
+        (vec (for [e (range n) :let [c (nth [lo hi] e) c (if (= c :none) :sse c)]]
+               [c (max 1 (long (nth [e0 e1] e)))]))))))
 
 (defn classify-class
-  "How a class of trivially copyable type passes by value: :ignore (an empty class), :memory, or the eightbytes'
-  [[:integer|:sse bytes] ...]."
-  [id]
-  (let [sz (size-of {:k :class :id id})]
+  "How a class of trivially copyable type passes by value (`ret?`: is returned): :ignore (an empty class), :memory, or the
+  eightbytes' [[:integer|:sse|:sseup|:x87 bytes] ...]."
+  ([id] (classify-class id false))
+  ([id ret?]
+   (let [sz (size-of {:k :class :id id})]
+     (cond
+       (and (empty-class? id) (= 1 sz)) :ignore
+       (> sz 16) :memory
+       :else
+       (let [acc (atom [:none :none 0 0])]
+         (classify-into! acc {:k :class :id id} 0)
+         (let [[lo hi e0 e1] @acc] (eightbytes sz lo hi e0 e1 ret?)))))))
+
+(defn classify-complex
+  "cpp-abi-2-1224: how a GNU complex value of type `t` passes (`ret?`: is returned) by the SysV psABI (§3.2.3): its parts as a
+  class of two members of its element type has them -- _Complex float one SSE eightbyte, _Complex double two -- but
+  _Complex long double, COMPLEX_X87, in memory as an argument and in %st0 and %st1 as a result, [[:x87 16] [:x87 16]]; one
+  of more than 16 bytes (_Complex __float128) in memory. Before, an array of bytes, its parts in integer registers."
+  [t ret?]
+  (let [t (unq t) sz (size-of t)]
     (cond
-      (and (empty-class? id) (= 1 sz)) :ignore
+      (= :x87 (fp-format (bn (unq (:of t))))) (if ret? [[:x87 16] [:x87 16]] :memory)
       (> sz 16) :memory
-      :else
-      (let [acc (atom [:none :none 0 0])]
-        (classify-into! acc {:k :class :id id} 0)
-        (let [[lo hi e0 e1] @acc
-              n (if (> sz 8) 2 1)]
-          (if (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87))
-            :memory
-            (vec (for [e (range n) :let [c (nth [lo hi] e) c (if (= c :none) :sse c)]]
-                   [c (max 1 (long (nth [e0 e1] e)))]))))))))
+      :else (let [acc (atom [:none :none 0 0])]
+              (classify-into! acc t 0)
+              (let [[lo hi e0 e1] @acc] (eightbytes sz lo hi e0 e1 ret?))))))
