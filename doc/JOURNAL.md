@@ -3155,3 +3155,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** seven rows, r19 to r25, g++ 15.2's and clang++ 23's answers; the concepts selftest at the merged head, 27 cases, 0 not behaving. The 42 files of g++.dg that the last cure can reach, by --only: no verdict and no line moved.
 - **Read** by two who did not write it, the last two commits by the main session. **Not run:** g++.dg whole, the codegen record (the cures are the checker's alone, but for ?: of member pointers).
 - **Open, asked of the next branch:** whether generated code takes `f(N)` for f(int *) where g++ and clang++ take the other overload.
+
+## 2026-12-24 05:42 UTC: A second set of random Clojure programs, and a judge whose known differences cover one line each (clj-diff-2-1224)
+
+- Sixteen new families (`bin/core-kernel clojure-diff --more LO HI`; doc/core/SPEC.md §33.16), 16 more kept programs, 60 in all. Judged by the frozen JVM: 280 seeds on four roads and 1,000 on the evaluator, no fault left but the last digit of `Math/cbrt`, HotSpot's own, drawn no more.
+- The first set's seeds were one stream moved along by one, so its counts said little; mixed now, with a control. A program that loads on no road is unloaded, not equal; more than one in ten fails the run, with a control that fails by that bound and passes without it.
+- The review found four known differences wider than their fault. Each covers its own line now: char-as-number's and parameter-checked's lines whole, by program and road; return-mismatch-taken's whole text by hash; a general one only if the rest of the line is the same. 25 made-up rows hold it. It showed one program (s1396) passed under the wrong error; a new seed with a Character as a number is a fault until its line is read.
+- Found: the boxes in constants and an empty collection's metadata (cured apart); in stage 0's evaluator record-create-converted, return-mismatch-taken and symbol-metadata-live, cured with a new seed only.
