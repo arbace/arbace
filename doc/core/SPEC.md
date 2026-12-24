@@ -1043,6 +1043,7 @@ options stay below as they were put.
   - a shift's operands, each promoted;
   - a comparison's operands, by the usual conversions;
   - a compound assignment's value, to `:c.op-type`;
+  - any of these to a bit-field's own type that does not hold each of the value's (`:c.own`, §15.28), the declared types alike or not;
   - an assignment's, an initializer's and a return's value, to the place's, the object's and the function's type;
   - a call's arguments, to the prototype's parameter types, or by the default argument promotions.
   A condition's comparison with zero is not raised yet. A fold's inner steps take their types from `chk/usual` and
@@ -3353,11 +3354,8 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
 - **VLAs** are `make([]T, n)`. In the outermost block of a function with no label before them, they lower the C stack as ci's
   VlaAlloc does (`vlaDown`, 6704a02e4). Machine: a VLA in a nested block beside ci frames, a VLA of wide values, a size over an
   unsigned name.
-- **gcc's N-bit bit-fields** are plain under a usage check (converted, stored, passed, returned, tested, an operand beside a
-  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine (cgo's rule; c2r
-  computes them, §15.28). The value of an assignment to such a field is asked the same, and a switch on one is machine
-  (cgo-bit-values.c, cgo-layouts-1224). A switch on a field of at most 32 bits of a `long` is on the `int` or `unsigned int` gcc
-  makes of it, from cstruct on, so in c2r too.
+- **gcc's N-bit bit-fields** are computed at the width the unit tells (§15.28), as c2r does; one of a 128-bit type is machine. A switch
+  on a field of at most 32 bits of a `long` is on the `int` or `unsigned int` gcc makes of it, from cstruct on, so in c2r too.
 - **Statement expressions** become their statements, then their last value. A jump out of one, or a label in one, is machine.
 - **effect-region** (e9e47827a) is the one helper for a value not wanted: a comma's parts before its last, every part of a void
   comma, and a void cast's expression. Its yield counts as no use.
@@ -3384,7 +3382,7 @@ must be refused by its judge, and the unchanged package and the unfaulted fixtur
 | plain-finding | a self-assignment in `twice` and `args = args` in the first own machine function | a finding in a plain function (Q12 (b)) |
 | admit | cstruct-cases.c's `walk` admitted at P2 by force | the census: P1, address-taken |
 | and-or-last, do-while-twice, call-args, static-crt (CGO_FAULT) | the raiser's fault, alone, into cgo-ops-control.c | the run against ci's |
-| nbit-stored, switch-bits (CGO_FAULT) | an assignment to a field over 32 bits not asked for its uses; a switch on a field of 32 bits or fewer of a long at 64 bits, into cgo-bit-values.c | the run against ci's |
+| nbit-wide, switch-bits (CGO_FAULT) | a field over 32 bits computed at 64; a switch on a field of 32 bits or fewer of a long at 64 bits, into cgo-bit-values.c | the run against ci's |
 | and-or-volatile (CGO_FAULT, `:text`) | `x && x` of a volatile Go value read once, into cgo-bit-values.c | its Go text not the unfaulted fixture's |
 | and-or-twice (CGO_FAULT, `:vet`) | C's `x && x` printed twice, into cgo-bit-values.c | a finding in a plain function, its run ci's |
 | ptr-step (CGO_FAULT) | into cgo-ops-update.c | the run against ci's |
@@ -5649,7 +5647,7 @@ Rust; what it holds, by its sections:
 | the unit's shape | `attrs`, `regions`, `results`, `operands` (cgo's `op-res`, `op-args`), `oname` (a string), `op-nm` (a symbol), `un`, `result-type`, `ptr-result?`, `walk`, `uses`, `producers`, `region-ops`, `ops-of`, `evaluated-ops-of`, `own-ops-of` |
 | types | `wide?`, `rec-of`, `has-union?`, `aggregate?`, `volatile-in?` |
 | the ladder | `place-fate`, `fate-cause`, `callee`, `pure-builtin?`, `local-objects`, `ptr-param-shape`, `c-blocks`, `goto-into-block?`, `jump-out-of-stmt-expr?`, `asm-volatile-ops`, `function-facts`, `census` |
-| sizes and layouts | `recs-of`, `defns-of`, `defn-info`, `vm-type?`, `ctype`, `dyn-type?`, `csize`, `calign`, `obj-align`, `scalar?`, `subs-of`, `sub-index`, `nbit-field?`, `bit-unit` (a member's unit as [BYTES SIGNED?]), `nbit-uses!` |
+| sizes and layouts | `recs-of`, `defns-of`, `defn-info`, `vm-type?`, `ctype`, `dyn-type?`, `csize`, `calign`, `obj-align`, `scalar?`, `subs-of`, `sub-index`, `nbit-field?`, `bit-unit` (a member's unit as [BYTES SIGNED?]) |
 | constants | `wrap-bits` (at a width and signedness; cgo's `wrap-int` names Go's type), `fold-int`, `fold-float`, `f32`, `imaginary-value`, `lit-value` |
 | initializers | `init-node` and `init-leaves` (a list as a tree over its type, then its leaves), `init-dropped`, `init-els`, `str-units` |
 | order of evaluation | `effects?`, `ordered`, `all-ordered`, `bound-args` (each given the raiser's own binding), `evaluated-walk` |
@@ -5669,7 +5667,7 @@ ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the co
 
 **Step 3 as built (cfacts-3-1223, 2026-12-23).** c2r requires arbace.kernel.cfacts alone, neither cgo nor its census; the names those
 two kept for it are gone. From cfacts c2r now has: `attrs`, `regions`, `results`, `operands`, `oname`, `un`, `walk`, `local-labels?`,
-`census`, `nbit-uses!`, `label-of`, `producers`; `uses` (its two maps, the consumers' names and the counts, are made of it);
+`census`, `label-of`, `producers`; `uses` (its two maps, the consumers' names and the counts, are made of it);
 `region-ops`, what is no operation left out; `rec-key` and `rec-of`; `wrap-bits`; `fold-int` for the ring's operators; `lit-number`
 (new: a literal form's number, `(lit TYPE FORM)`'s too) and `lit-value`; and the filling of an initializer list, `init-els`,
 `init-node` and `subs-of`, its tree then read by member's name (`parts-of`). It binds `*ctx*` beside its `*p*`: the records, plain char's
@@ -8393,17 +8391,16 @@ places in one program; control fn-bare.
 
 **Arithmetic on bit-fields wider than int.** gcc gives a field over 32 bits, of a 64-bit type (or an enumeration of one), a type of
 its own width. An operation of it and a narrower operand, or of two such, is computed at the greater width, unsigned if either of
-two alike is; beside a 64-bit operand it is a 64-bit one of C's usual rule. The unit types the field as declared, so c2r derives the
-other type (`arbace.kernel.cfacts/nbit-types`: of each value and each operation, through nested operations, `?:`, commas, statement
-expressions and assignments' values) and prints `+ - * & | ^ ~ <<` and unary `-` reduced to it, `/ % >>` and comparisons on operands
-so reduced and in its signedness, and a `switch`'s case constants converted to it. nbit-check!, which left these programs not yet, is
-gone (cgo keeps `nbit-uses!`). Refused by name: such a field under `?:`'s short form, and one beside an operand of no type told; one
-of a 128-bit type stays not yet. bitfld-3 and bitfld-5 give gcc's answers. Fixture c2r-nbit.c, control nbit-wide.
-
-**The nested rows.** ci's builder typed a field itself so, not the result of an operation on one, nor a switch's constants, until
-c-silent-4-1223 gave the checker the field's own type. The rows where the two differed are test/core/kernel/c2r-nbit-nested.c, in the
-sample since, with gcc's output beside it (c2r-nbit-nested.out). **Still wrong, in silence:** a variable of the type itself,
-`typeof(s.b + 0) t`, is of the declared type in c2r and cgo, whose unit holds the declared types alone (c2r-nbit-typeof.c, in no list).
+two alike is; beside a 64-bit operand it is a 64-bit one of C's usual rule. **The rule stands in the checker alone** (`field-type`, and
+`usual` and `promote` over it; c2r-bits-1224). A unit's types are the declared ones, a value's representation, and beside one that is a
+field's own it holds `[N SIGNED]`: `:own` in a form's result (`declared-results`), `:c.own` on an implicit conversion and a fold's step,
+`:c.op-own` on a comparison, a compound assignment and a switch, whose constants are converted to it. cstruct converts by the own
+types, so an arm of `?:`, an argument or a shift's operand of another width is a conversion of the unit. c2r and cgo compute in the
+declared type and keep the low N bits of a value so marked (`own-op`); `/ % >>` and comparisons need nothing more, their operands
+converted. An object of such a type, `typeof(s.b + 0) t`, is marked as well, and a store, an update and an initializer keep its N bits.
+An array of the type and a member of it are not yet, by name (c2r-nbit-array.c), and a field of a 128-bit type. Fixtures c2r-nbit.c,
+c2r-nbit-nested.c (gcc's output beside it) and c2r-nbit-typeof.c in both samples; control nbit-wide in both. cfacts' derivation of the
+types from the unit (nbit-types) and cgo's refusal of most uses (nbit-uses!) are gone.
 
 **The printer.** `(a ^ b as u64) < c` was printed without its parentheses, which rustc reads as the start of generic arguments: found
 in a generated program (`c-diff --family fnptr`, seeds 3004 to 3010). repr/rust's printer, as rustc_ast_pretty, looked at a cast that is
@@ -11143,8 +11140,10 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
       those lines: a block comment opened on a code line and closed lines on (real/lift, veritas, bspt, circsim, ray), a string
       gap over bird tracks (real/hpg, mkhprog). The two entries overlapped, and `space-of` took the white space between them
       as a reversed range. `arbace.repr.haskell.full/uncovered` drops an entry that begins inside an earlier one's span (the
-      token's text holds it already); the dump stays the helper's. Rows: test/haskell/attach14/Comment.lhs and Gap.lhs, read
-      in mode `:full` and printed back byte for byte. The 12 modules print back byte for byte too.
+      token's text holds it already), of a literate module's dump alone since read-print-diff-3-1224 (a656's reading: another's
+      overlap is a lexer's fault, refused loudly; attach14/Plain.hs with an overlap planted); the dump stays the helper's.
+      Rows: test/haskell/attach14/Comment.lhs and Gap.lhs, read in mode `:full` and printed back byte for byte. The 12
+      modules print back byte for byte too.
     - *T3389.hs.* Its `{-# OPTIONS_GHC -optP -C -optP -ffreestanding #-}`. Three causes: `-optP` is a hasArg flag, its option
       attached or the next argument (`driver/opt-p-args`; the empty option was read as a define: "Range [0, 2)"); every
       option -optP gave was read as a define (`driver/cpp-options`: -D and -U the defines, `-C` and `-ffreestanding` options,
@@ -11153,6 +11152,8 @@ refused, where b136791a0's judge took it for the same). Its `.ae` writer
       `stdc-predef.h` preinclude, as gcc includes it when hosted only). Without `-C` the comment holding `/usr/local/*` and
       the `'b',` line under it were lost. GHC's own preprocessing of T3389.hs is asked of main (built as recommended, not
       ruled by the user: gcc's `-traditional -C` taken to keep a comment byte for byte).
+      Since read-print-diff-3-1224 a `-D` or `-U` with no name takes the next option as its name, as gcc's driver does, one
+      at the end refused in gcc's words, and a bare `-optP` at the end in GHC's ("missing argument for flag: -optP").
     - The 13 rows are gone and the bounds lowered (test/core/attach-thrown.edn: nofib 15, the testsuite 618). The attachment
       on the 14 (`list:` of their items, mode both, `--owed`): 13 the same both ways, parsing001.hs a known limit.
     - *parsing001.hs stays.* Queue 847's nesting bound had already made its stack overflow a refusal by name ("haskell: the
@@ -14565,7 +14566,7 @@ boundary's own, and every adapter has them.
   (a managed world's value) or its flat address and size, and a generation. A **handle** is one 64-bit word, the cell's index in
   the low 32 bits, its generation in the next 31 and its kind in the top bit (1: a borrow) (CR8-B4): a freed cell's next handle
   has another generation, so a handle kept past its release is told from the cell's later handle, and a stale handle's message
-  says whether it was an `own` or a `borrow` one. The table is a root of Go's heap: an object a flat world holds by
+  says whether it was an `own` or a `borrow` one; a cell whose 2^31 - 1 generations are used is not used again (sizes-1224). The table is a root of Go's heap: an object a flat world holds by
   handle stays alive until the handle is released.
 - **`own`** handles are made by `bound.handle :new` (a flat resource's `:new` function called, or a managed object entered) and
   freed by `bound.handle :drop` (its `:drop` function called): exactly once. **A second drop is a defined trap**: `OP: own
