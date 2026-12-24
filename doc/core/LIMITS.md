@@ -249,7 +249,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | `!llvm.loop`'s `llvm.loop.estimated_trip_count` of the wrong form (Verifier.cpp:1000-1004) | **unchecked**: taken, no road reads the loop's metadata | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
 | LLVM, both | an `!alias.scope` or `!noalias` list of the wrong form (visitAliasScopeMetadata, visitAliasScopeListMetadata) | **unchecked**: taken, no road reads the scopes | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
 | LLVM, both | an `!alloc_token` of the wrong form (visitAllocTokenMetadata) | **unchecked**: taken, no road reads it | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
-| LLVM, both | a value, label or attribute group number of 2^32 or more; a plain `0x` literal past 64 bits, `0xK` past 20 digits, `0xL` or `0xM` past 32 | refused in the lexer's words, where opt sometimes takes them with a value of its own (a number wrapped, digits dropped) | llvm/SPEC §6.4 | test/llvm/probes/verify/value-number-*.ll, fp-hex-past-64.ll | built (main's rule 12-24) |
+| LLVM, both | a value, label or attribute group number of 2^32 or more; a plain `0x` literal past 64 bits, `0xK` past 20 digits, `0xL` or `0xM` past 32 | refused in the lexer's words, where opt sometimes takes them with a value of its own (a number wrapped, digits dropped): the eight probes verify-value-number-wrap, -label, -branch, -global, verify-attrgrp-number, verify-fp-hex-past-64, verify-fp80-hex-past-20 and verify-fp128-hex-past-32, each with its `; opt: valid` line (bin/repr-llvm probes-oracle) | llvm/SPEC §6.4 | test/llvm/probes/verify/ | built (main's ruling 12-24: ours stays a refusal) |
 
 ## 14. Machine code (amd64, arm64, riscv64)
 
