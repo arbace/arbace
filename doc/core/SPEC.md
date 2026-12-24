@@ -37005,6 +37005,8 @@ deduced as any argument; `&C::f` is a pointer to function; the name has `H` in p
 class's copy or move assignment, a conversion function is chosen by its object parameter's constness and category, and a lambda's captures
 are reached through the parameter, as the closure's subobject when it is a derived class. A defaulted comparison or assignment stays as one
 with the implicit object. Beside it: an `int operator<=>`'s result is compared with 0 by the built-in operator.
+An entity local to a function carries that function's qualifiers and `H` in its name, and a closure that its own operator() takes is a substitution
+there (silent/local-names, -2, NAME.names).
 
 **An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
 first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.

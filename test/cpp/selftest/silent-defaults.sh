@@ -22,6 +22,7 @@
 # cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
 # cpp-this-param-1224: this-param-qualified and -override, an explicit object parameter where none may be, refused by name.
 # cpp-this-param-1224: param-dtor, a by-value parameter's destructor where the argument is a braced list, its class from a header.
+# cpp-this-param-1224: local-names and -2, names of entities local to qualified functions, NAME.names as g++ 15.2 and clang++ 23 write them.
 # cpp-ref-cast-1224: ref-cast-ambiguous, a C-style cast to a reference that two conversion functions bind, refused by name.
 # cpp-ref-cast-2-1224: ref-cast-unbound, a static_cast to a reference that only an explicit constructor could make a temporary for, refused.
 # cpp-headers-7-1224: hdr7-fold-* (folds in a dependent decltype of a function template's signature) with NAME.names, the mangled names
