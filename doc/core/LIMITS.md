@@ -106,7 +106,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class with bit-fields of 2^60 bytes or more is refused by the code generator alone | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
+| a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class template's specialization's alignment where the class is needed complete | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
+| the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
+| an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
 | an exception nothing catches | other: the cleanups run, then the program ends with 134; g++ runs none | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
 | requirements that answer yes though ill-formed: a private member that a function template of a friend function's name asks for, `new T[2]{1, 2, 3}`, `(D &)1` with an ambiguous base | **unchecked** inside a requirement; refused outside | §51 | none | built |
@@ -263,6 +265,9 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 | a function or a loop of more than 1 MiB of arm64 code (`b.cond`, `cbz`: 262,143 instructions; `tbz`: 8,191) | refused by name: no branch is lengthened; an image leaves the function to the evaluator, an executable is not built | §44 | none | built |
 | an object of 65,280 sections or more (ELF, COFF), of 255 or more (Mach-O, as llvm-mc) | refused by name | §44 | bin/repr-asm limits | built |
 | an assembler's literal past 64 bits, a data directive's value past its width, `.p2align` past 31, an octal escape past 255 | refused, as llvm-mc | §44 | bin/repr-asm limits | built |
+| COFF's `.comm` aligned to more than 32 bytes, or of 2^32 bytes or more | refused by name (llvm-mc stops at the first and cuts the second) | §44 | bin/repr-asm limits | built |
+| Mach-O's `.comm` of a negative alignment; `.build_version` numbers past 65535, 255 and 255 | refused by name (llvm-mc takes the first) | §44 | bin/repr-asm limits | built |
+| DWARF: a `.loc` column past 65,535, a line past 2^32 | written whole, where llvm-mc cuts it | §44 | none | built |
 
 ## 15. The passes
 

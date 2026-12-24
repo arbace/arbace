@@ -24,3 +24,11 @@ static_assert(U'\x1ffffffff' == 4294967295u);
 static_assert(u"\x12345"[0] == 0x2345);
 static_assert("\x1ff"[0] == -1);
 static_assert(L"\xffffffff"[0] == -1);
+// a class template's specialization that is only named is not laid out ([temp.inst]/2): its alignment and size are judged where it is needed complete
+template <int N> struct alignas(N) named { char c; };
+named<24> *named_p;
+void named_f(named<24> &);
+extern named<24> named_x;
+template <int N> struct vast { char a[9223372036854775807]; char b[N]; };
+vast<1> *vast_p;
+static_assert(sizeof(named<32>) == 32);

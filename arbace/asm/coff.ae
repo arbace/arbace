@@ -153,14 +153,21 @@
                 (.add ^java.util.ArrayList (:coff-relocs ctx) [off k e @(:pos ctx) (:index @(o/cur-sec ctx))]))
       ;; .comm NAME, SIZE[, LOG2]: external, common (MCAsmInfoCOFF: the alignment in powers of two); .lcomm NAME, SIZE[, BYTES]
       ;; in .bss
-      "comm" (let [[s size al] args n (o/sym-name s) sym (o/symbol! ctx n)]
+      ;; (WinCOFFStreamer::emitCommonSymbol for MSVC: the symbol's value is its size, no less than its alignment, which is how the linker
+      ;; learns that one; it was dropped, sizes-1224. A value of 32 bits: LLVM cuts a larger size)
+      "comm" (let [[s size al] args n (o/sym-name s) sym (o/symbol! ctx n) size (long (cv size)) al (if al (long (cv al)) 0)]
+               (when (neg? size) (o/fail "size must be non-negative"))
+               (when-not (<= 0 al 5) (o/fail "alignment is limited to 32-bytes"))
+               (when (> size 0xffffffff) (o/fail "a common symbol's size is a COFF symbol's value, of 32 bits"))
                (o/register! ctx n)
-               (swap! sym assoc :bind elf/STB_GLOBAL :common [(long (cv size)) (if al (bit-shift-left 1 (long (cv al))) 0)]))
-      "lcomm" (let [[s size al] args n (o/sym-name s) c (o/cur-sec ctx) p @(:prev ctx)]
+               (swap! sym assoc :bind elf/STB_GLOBAL :common [(max size (bit-shift-left 1 al)) (bit-shift-left 1 al)]))
+      "lcomm" (let [[s size al] args n (o/sym-name s) c (o/cur-sec ctx) p @(:prev ctx) size (long (cv size)) al (if al (long (cv al)) 1)]
+                (when (neg? size) (o/fail "size must be non-negative"))
+                (when-not (and (pos? al) (zero? (bit-and al (dec al)))) (o/fail "alignment must be a power of 2"))
                 (section! ctx ".bss" bss-chars)
-                (o/align! ctx (long (if al (cv al) 1)) 0 1 nil false)
+                (o/align! ctx al 0 1 nil false)
                 (o/label! ctx n)
-                (o/fill! ctx (cv size) 1 0)
+                (o/fill! ctx size 1 0)
                 (vreset! (:cur ctx) c) (vreset! (:prev ctx) p))
       ;; .file NAME: a file symbol (createFileSymbols)
       "file" (if (and (= 1 (count args)) (string? (first args)))

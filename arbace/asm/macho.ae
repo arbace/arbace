@@ -271,10 +271,16 @@
   "parseVersion's MAJOR, MINOR[, UPDATE] and an sdk_version: [MAJOR MINOR UPDATE SDK]."
   [ctx args]
   (let [cv (fn [e] (long (or (o/const-value (o/resolve-expr ctx e) @(:syms ctx)) (o/unsupported :directive (str "version " (pr-str e))))))
+        ;; (`10, 0 sdk_version 10, 1`: the words between two commas are one argument, [0 sdk_version 10])
+        args (mapcat #(if (and (vector? %) (some #{'sdk_version} %)) % [%]) args)
         nums (vec (take-while #(not (and (symbol? %) (= "sdk_version" (name %)))) args))
-        sdk (drop (inc (count nums)) args)]
-    [(cv (nth nums 0)) (cv (nth nums 1 0)) (if (> (count nums) 2) (cv (nth nums 2)) 0)
-     (when (seq sdk) (mapv cv sdk))]))
+        sdk (drop (inc (count nums)) args)
+        ;; (parseMajorMinorVersionComponent: 16 bits, 8 and 8, a larger one cut before sizes-1224)
+        part (fn [what e lo hi] (let [n (cv e)] (when-not (<= (long lo) n (long hi)) (o/fail (str "invalid " what " version number"))) n))
+        ver (fn [what v] (vec (map #(part (str what " " %1) %2 %3 %4) ["major" "minor" "update"] v [1 0 0] [65535 255 255])))
+        [mj mn up] (ver "OS" nums)]
+    [(or mj (o/fail "invalid OS major version number")) (or mn 0) (or up 0)
+     (when (seq sdk) (ver "SDK" sdk))]))
 
 (def ^:private platforms
   {"macos" 1 "ios" 2 "tvos" 3 "watchos" 4 "bridgeos" 5 "macCatalyst" 6 "iossimulator" 7 "tvossimulator" 8
@@ -297,6 +303,9 @@
   "DarwinAsmParser's directives and the generic ones Mach-O reads otherwise, :unhandled for the rest."
   [ctx ^String h args]
   (let [cv (fn [e] (let [e (o/resolve-expr ctx e)] (or (o/const-value e @(:syms ctx)) (o/unsupported :expression (str "." h " " (pr-str e))))))
+        ;; (a size and an alignment's power of two: DarwinAsmParser's checks, sizes-1224)
+        size-of (fn [e] (let [n (long (cv e))] (when (neg? n) (o/fail "size must be non-negative")) n))
+        pow2 (fn [e] (let [n (if e (long (cv e)) 0)] (when-not (<= 0 n 31) (o/fail "invalid alignment, a power of two from 0 to 31")) (bit-shift-left 1 n)))
         attr! (fn [f] (doseq [a args] (let [n (o/sym-name a)] (o/register! ctx n) (f (o/symbol! ctx n)))))]
     (if-let [[seg sect taa al stub] (section-directives h)]
       (do (section! ctx seg sect taa (or stub 0))
@@ -312,18 +321,19 @@
                          sec (section! ctx (o/expr-text seg) (o/expr-text sect) S_ZEROFILL 0)]
                      ;; (the section made, the previous one current again)
                      (when-let [p @(:prev ctx)] (o/switch! ctx p))
-                     (when s (zerofill! ctx sec (o/sym-name s) (long (cv size)) (bit-shift-left 1 (long (if al (cv al) 0))))))
+                     (when s (zerofill! ctx sec (o/sym-name s) (size-of size) (pow2 al))))
         "tbss" (let [[s size al] args cur (o/cur-sec ctx) prev @(:prev ctx)
                      sec (section! ctx "__DATA" "__thread_bss" S_THREAD_LOCAL_ZEROFILL 0)]
                  (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev)
-                 (zerofill! ctx sec (o/sym-name s) (long (cv size)) (bit-shift-left 1 (long (if al (cv al) 0)))))
-        "comm" (let [[s size al] args n (o/sym-name s) sym (o/symbol! ctx n)]
+                 (zerofill! ctx sec (o/sym-name s) (size-of size) (pow2 al)))
+        ;; (n_desc has four bits for the alignment: encoded-flags refuses more)
+        "comm" (let [[s size al] args n (o/sym-name s) sym (o/symbol! ctx n) size (size-of size) a (if al (pow2 al) 0)]
                  (o/register! ctx n)
-                 (swap! sym assoc :bind elf/STB_GLOBAL :common [(long (cv size)) (if al (bit-shift-left 1 (long (cv al))) 0)]))
+                 (swap! sym assoc :bind elf/STB_GLOBAL :common [size a]))
         "lcomm" (let [[s size al] args cur (o/cur-sec ctx) prev @(:prev ctx)
                       sec (section! ctx "__DATA" "__bss" S_ZEROFILL 0)]
                   (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev)
-                  (zerofill! ctx sec (o/sym-name s) (long (cv size)) (bit-shift-left 1 (long (if al (cv al) 0)))))
+                  (zerofill! ctx sec (o/sym-name s) (size-of size) (pow2 al)))
         "subsections_via_symbols" (vreset! (:macho-subsections ctx) true)
         ("macosx_version_min" "ios_version_min" "tvos_version_min" "watchos_version_min")
         (let [[mj mn up sdk] (version-of ctx args)]

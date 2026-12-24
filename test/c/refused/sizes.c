@@ -34,3 +34,8 @@ typedef char k[4294967296];
 typedef k kk[4294967296]; /* { dg-error "size of array 'kk' exceeds maximum object size '9223372036854775807'" } */
 unsigned long s0 = sizeof (char[18446744073709551615u]); /* { dg-error "size of unnamed array is too large" } */
 unsigned long s1 = sizeof (int[4611686018427387904]); /* { dg-error "exceeds maximum object size '9223372036854775807'" } */
+
+/* a bit-field at and past byte 2^60, whose place in bits is past 2^63 */
+struct bits { char a[1152921504606846976]; int b : 3; };
+_Static_assert (sizeof (struct bits) == 1152921504606846980);
+struct bitspast { char a[9223372036854775804]; int b : 3; }; /* { dg-error "type 'struct bitspast' is too large" } */
