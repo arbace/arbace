@@ -331,6 +331,13 @@
     (symbol (str "%" s))
     (list '% s)))
 
+(defn- module-asm-lines
+  "llvm-module-asm-1224: the strings of a `module asm`, each ended by a new line (LLParser::parseModuleAsm), as the lines AssemblyWriter
+  prints (AsmWriter.cpp:3148-3159)."
+  [strs]
+  (loop [^String s (apply str (map #(str % "\n") strs)) out []]
+    (let [i (.indexOf s "\n") out (conj out (subs s 0 i)) r (subs s (inc i))] (if (= r "") out (recur r out)))))
+
 (defn global-name
   "A global's form: g/NAME, (g N) for a numbered one, (g \"NAME\") for any other."
   [^String s]
@@ -1549,19 +1556,25 @@
                                                                        :else (recur (conj out (parse-attr false)))))]
                                            (list 'llvm/attributes n as))))
             "module" (do (adv!) (expect! "asm")
+                         ;; llvm-module-asm-1224: one string or more, and the two properties of Module::GlobalAsmProperties, a repeated one's
+                         ;; last value taken, an empty one none, in getAsStrings' order (Module.cpp:981-999): clang writes both, and a
+                         ;; string a line; every module of a file with file-scope asm had been refused
                          (let [props (when (accept! "(")
-                                       (loop [out []]
+                                       (loop [out {}]
                                          (when-not (= (kind) :label) (llerr "expected property name followed by ':'"))
                                          (let [k0 (tok-start) k (text)]
                                            (adv!)
                                            ;; D1120-3: the value is parseStringConstant's (llvm-project 23.1.5 llvm/lib/AsmParser/LLParser.cpp:666, 1958-1963)
                                            (when-not (= (kind) :str) (llerr "expected string constant"))
                                            (let [v (take-str!)]
-                                             (when-not (#{"target_features"} k) (llerr "unknown property name" k0))
-                                             (cond (accept! ")") (conj out [k v])
-                                                   (accept! ",") (recur (conj out [k v]))
-                                                   :else (llerr "expected ',' or ')'"))))))]
-                           (if props (list 'llvm/module-asm (take-str!) :props props) (list 'llvm/module-asm (take-str!)))))
+                                             (when-not (#{"target_features" "target_cpu"} k) (llerr "unknown property name" k0))
+                                             (cond (accept! ")") (assoc out k v)
+                                                   (accept! ",") (recur (assoc out k v))
+                                                   :else (llerr "expected ',' or ')'"))))))
+                               props (vec (for [k ["target_features" "target_cpu"] :let [v (get props k "")] :when (not= v "")] [k v]))
+                               _ (when-not (= (kind) :str) (llerr "expected string constant"))
+                               strs (loop [out [(take-str!)]] (if (= (kind) :str) (recur (conj out (take-str!))) out))]
+                           (apply list 'llvm/module-asm (concat (module-asm-lines strs) (when (seq props) [:props props])))))
             "uselistorder" (apply list 'llvm/uselistorder (parse-uselistorder))
             (llerr "expected top-level entity"))
     :lname (let [s (text) o (tok-start) n (local-name s) _ (adv!) _ (expect! "=") _ (expect! "type")

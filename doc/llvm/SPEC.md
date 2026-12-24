@@ -143,9 +143,12 @@ Top level: `(llvm/source-filename "x.cpp")`, `(llvm/datalayout "...")`, `(llvm/t
 ...)`, `(llvm/declare NAME RET [PARAMS] :attrs [3] ...)`, `(llvm/define NAME RET [PARAMS] :linkage :linkonce_odr :comdat
 true :personality [ptr g/__gxx_personality_v0] :attrs [0] :body [(block LABEL inst...) ...])` (the entry block's
 label `nil` when the text does not write it), `(llvm/attributes 0 [...])`, `(llvm/meta !5 MD :distinct true)`,
-`(llvm/named-meta !llvm.ident [!5])`, `(llvm/module-asm "...")`. A parameter is `[T attr... %name]` (`[T attr...]`
+`(llvm/named-meta !llvm.ident [!5])`, `(llvm/module-asm "LINE" ... :props [["target_features" "..."] ["target_cpu" "..."]])`. A parameter is `[T attr... %name]` (`[T attr...]`
 unnamed in a declare), `&` for `...`. Besides:
 
+- `module asm` (llvm-module-asm-1224; LLParser.cpp:642-686, AsmWriter.cpp:3132-3159): a line a string, as opt prints them (a new line
+  inside a string ends a line), then the properties that have a value, in opt's order; a repeated one's last value counts. clang 23.1.5
+  writes both properties for every file with file-scope asm. Two statements stay two forms, where opt joins those of equal properties.
 - A global's properties (`, section "s"`, `, partition "p"`, `, comdat`, `, align N`, `, code_model "large"`, the
   sanitizer words `, no_sanitize_address` ... as `:no_sanitize_address true`) are options in the text's order, then
   `:attrs` (its groups and inline attributes, printed after its metadata as LLParser requires) and `:md` (its
