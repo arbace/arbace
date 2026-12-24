@@ -1,6 +1,6 @@
 /* ci-run verdict: exit 0. A call that waits keeps the open file it began with (Linux's fget): another thread closes its descriptor and opens
    another file on the number. A flock then takes the first file's lock, not the second's, a read the first pipe's bytes, a write goes on
-   to its end. Before crt-wait-1224 ci's flock tried the host's number again, whoever's it had become. Checks itself. */
+   to its end. Its buffer is looked at after the wait: unmapped meanwhile, EFAULT. Before crt-wait-1224 ci's flock tried the host's number again, whoever's it had become. Checks itself. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #define BIG (1 << 20)
 static int bad, fd;
@@ -24,6 +25,13 @@ static void *reads(void *a) {
 }
 static void *writes(void *a) {
   long r = write(fd, big, BIG);
+  return (void *)(r < 0 ? -errno : r);
+}
+static char *page[2];
+static volatile int first = -1;
+static void *pair(void *a) {
+  long i = (long)a, r = read(fd, page[i], 1);
+  if (first < 0) first = i;
   return (void *)(r < 0 ? -errno : r);
 }
 static void begin(pthread_t *t, void *(*f)(void *), int in) {
@@ -51,6 +59,20 @@ int main(void) {
   fd = p[1], begin(&t, writes, second);
   while ((r = read(p[0], buf, sizeof buf)) > 0) n += r;
   pthread_join(t, &v), is("write", (long)v, BIG), is("all read, then the end", n, BIG), is("nothing in the second file", lseek(fd, 0, SEEK_END), 0);
+
+  pthread_t two[2];
+  void *w[2];
+  if (pipe(p)) return 2;
+  fd = p[0];
+  for (long i = 0; i < 2; i++) {
+    page[i] = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pthread_create(&two[i], 0, pair, (void *)i);
+  }
+  usleep(50000), write(p[1], "a", 1);
+  while (first < 0) usleep(1000);
+  usleep(20000), munmap(page[!first], 4096), write(p[1], "b", 1);
+  pthread_join(two[0], &w[0]), pthread_join(two[1], &w[1]);
+  is("one of two readers", (long)w[first], 1), is("the other, its buffer gone", (long)w[!first], -EFAULT);
   unlink(x), unlink(y);
   return bad;
 }

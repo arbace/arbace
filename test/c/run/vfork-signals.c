@@ -1,6 +1,6 @@
 /* ci-run verdict: exit 0. A vfork child signals the thread that waits for it, by kill, tgkill and sigqueue: the action, the mask and the
    queue are the parent's, whatever the child has set, the sender is the child, and the signal is taken at the child's end; one the child
-   sends itself is its own. Before crt-wait-1224 the child had its parent's process id, and such a signal was the child's own: its SIG_IGN
+   sends itself is its own, and one another thread of the parent sends it while it runs. Before crt-wait-1224 the child had its parent's process id, and such a signal was the child's own: its SIG_IGN
    dropped it, its SIG_DFL ended the program. Checks itself, alone and beside a second thread. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -69,11 +69,40 @@ static void *waits(void *a) {
   while (!stop) usleep(1000);
   return 0;
 }
+static volatile int kid, last;
+static int sleeps(void *a) {
+  action(0);
+  kid = getpid();
+  for (int i = 0; i < 40 && !ran; i++) usleep(5000);
+  _exit(ran == 1 && from == me && code == last ? 5 : 1);
+}
+static void *sends(void *a) {
+  int s = (long)a;
+  while (!kid) usleep(1000);
+  usleep(20000);
+  is("a signal to the running child", s, s < 0 ? syscall(SYS_tgkill, kid, kid, S) : kill(kid, s), 0);
+  return 0;
+}
+static void sent(int s) {
+  int st = 0, r;
+  pthread_t t;
+  kid = ran = 0, last = s < 0 ? SI_TKILL : SI_USER;
+  signal(S, SIG_IGN), pthread_create(&t, 0, sends, (void *)(long)s);
+  r = clone(sleeps, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, 0);
+  pthread_join(t, 0), is("its id", s, kid, r), is("waited for", s, waitpid(r, &st, 0), r);
+  if (s == S || s < 0) is("the child's handler", s, WIFEXITED(st) ? WEXITSTATUS(st) : -1, 5);
+  else is("ended by it", s, WIFSIGNALED(st) ? WTERMSIG(st) : -1, s);
+}
+static int ends(void *a) { signal(SIGTERM, SIG_DFL), kill(getpid(), SIGTERM), _exit(1); }
 
 int main(void) {
+  int st = 0;
   pthread_t t;
   me = getpid(), tid = syscall(SYS_gettid);
   all();
   pthread_create(&t, 0, waits, 0), all(), stop = 1, pthread_join(t, 0);
+  sent(S), sent(-1), sent(SIGTERM), sent(SIGKILL);
+  st = 0, waitpid(clone(ends, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, 0), &st, 0);
+  is("the child ends itself", 0, WIFSIGNALED(st) ? WTERMSIG(st) : -1, SIGTERM);
   return bad;
 }

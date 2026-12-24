@@ -27,7 +27,8 @@ exit was the child's). The running thread's is the one in place in Sys, exchange
     ^uint32 umask
     ^{:tag (* process)} up
     ^{:tag (* forkState)} by
-    ^{:tag int :doc "pid is a named vfork child's own (NameChild); 0: sysPid, the program's.\n"} pid))
+    ^{:tag int :doc "pid is a named vfork child's own (NameChild); 0: sysPid, the program's.\n"} pid
+    ^{:tag (* Task) :doc "on is the thread a named vfork child runs on.\n"} on))
 
 (go/type forkState
   "forkState is what a vfork child's thread keeps of the thread that made it, which waits: its process, signal mask, own pending
@@ -156,10 +157,21 @@ or of another): a signal for it is kept there until the child's end.
   (.-pid p))
 
 (go/method NameChild "NameChild gives the vfork child just begun an id of its own, its thread's too (ci's; crt-wait-1224: it had its parent's, so a
-signal it sent its parent was its own). It is what ChildExited gives; an execve's is the host process's, another number: a named limit.
+signal it sent its parent was its own), found by it while it runs (running). It is what ChildExited gives; an execve's is the host
+process's, another number: a named limit.
 " [^{:tag (* Sys)} s]
+  (let [c (.-proc s)]
+    (set! (values (.-pid c) (.-on c)) (values (.fakePid s) (.curTask s)))
+    (when (== (.-running s) nil)
+      (set! (.-running s) (make (map int (* process)))))
+    (aset (.-running s) (.-pid c) c)))
+
+(go/const "fakePids is Linux's largest pid_max (PID_MAX_LIMIT): a vfork child's id is above it, no host process's.\n"
+  [^{:val 4194304} fakePids 4194304])
+
+(go/method fakePid "fakePid is the next id of a vfork child.\n" ^int [^{:tag (* Sys)} s]
   (inc! (.-nextFake s))
-  (set! (.-pid (.-proc s)) (+ 900000 (.-nextFake s))))
+  (+ fakePids (.-nextFake s)))
 
 (go/method above "above is the process of the id pid that the vfork child running is a child of, or its parent is; nil for none.
 " ^{:tag (* process)} [^{:tag (* Sys)} s ^int pid]
@@ -174,12 +186,25 @@ signal it sent its parent was its own). It is what ChildExited gives; an execve'
 child its sender. The thread that waits there takes the signal at the child's end (waiting).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* process)} q ^{:tag (func [] [int64])} send]
   (let [own (.-proc s)]
-    (set! (.-below s) own)
+    (set! (values (.-below s) (.-sentBy s)) (values own (pidOf own)))
     (.enter s q)
     (defer ((fn []
               (.enter s own)
-              (set! (.-below s) nil))))
+              (set! (values (.-below s) (.-sentBy s)) (values nil 0)))))
     (return (send))))
+
+(go/method down "down is sig sent to the running vfork child c by a thread of another process, its parent's as a rule, which runs on beside it: c's one
+thread takes it, by c's actions and mask, SIGKILL too (it ends the child alone: ChildKilled). A stop is not built: ENOSYS.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* process)} c ^int sig ^int32 code ^{:tag (* (array 4 uint64))} info]
+  (when (== sig sigSTOP)
+    (return (- eNOSYS)))
+  (let [own (.-proc s)]
+    (set! (.-sentBy s) (pidOf own))
+    (.enter s c)
+    (defer ((fn []
+              (.enter s own)
+              (set! (.-sentBy s) 0))))
+    (return (.signalTask s (.-on c) sig code info))))
 
 (go/method threadOf "threadOf is the thread of the id tid that a signal is sent to, the process it is a thread of, and whether there is one: a named vfork child's
 own thread has its process's id, and any other id is a thread's above it.
@@ -191,8 +216,9 @@ own thread has its process's id, and any other id is a thread's above it.
       (when (or (== (.-pid p) tid) (and (== (.-pid p) 0) (.IsThread s tid)))
         (when (!= (.-pid p) 0)
           (return (.curTask s) p true))
-        (return (.taskOf s tid) p true)))
-    (return nil nil false))
+        (return (.taskOf s tid) p true))))
+  (when [c (aget (.-running s) tid)] (!= c nil)
+    (return (.-on c) c true))
   (return (.taskOf s tid) (.-proc s) (.IsThread s tid)))
 
 (go/method sendThread "sendThread is tkill's, tgkill's and rt_tgsigqueueinfo's: sig for the thread tid, of the process tgid (0: any), with the si_code code and the
@@ -203,6 +229,9 @@ siginfo info (nil: sender's); -ESRCH for none.
       (return (- eSRCH)))
     (when (== q (.-proc s))
       (return (.signalTask s t sig code info)))
+    (when (== (aget (.-running s) tid) q)
+      (when (!= (.-on q) (.curTask s))
+        (return (.down s q sig code info))))
     (return (.upward s q (fn ^int64 [] (.signalTask s t sig code info))))))
 
 (go/method ForkBegin "ForkBegin enters a vfork child, on the calling thread: a process of its own, given copies (each description's
@@ -235,6 +264,7 @@ and the calling thread's own state back.
       (set! fds (append fds fd)))
     (range [_ fd fds]
       (.release s fd)))
+  (delete (.-running s) (.-pid (.-proc s)))
   (.enter s (.-of st))
   (when [t (.curTask s)] (!= t nil)
     (set! (values (.-fork t) (.-proc t)) (values (.-up st) (.-of st))))
@@ -243,11 +273,22 @@ and the calling thread's own state back.
   (let [(values own codes oents) (.ownQ s nil)]
     (set! (values @own @codes @oents) (values (.-own st) (.-codes st) (.-ownents st)))))
 
+(go/method Whole "Whole is whether an Exit that unwinds a vfork child is the whole program's end: another thread's, or a signal's that ended a process
+above it.
+" ^bool [^{:tag (* Sys)} s]
+  (or (.-whole s) (and (!= (.-Sched s) nil) (!= (.-Over (.-Sched s)) nil))))
+
+(go/method ChildKilled "ChildKilled records a vfork child that the signal sig ended before its exec, as ChildExited (CLD_KILLED; no core is written).\n" ^int [^{:tag (* Sys)} s ^int sig]
+  (let [pid (.ChildExited s 0)
+        c (aget (.-procs s) pid)]
+    (set! (values (.-status c) (.-code c)) (values sig 2))
+    (aset (.-info c) 1 (conv uint64 sig))
+    (return pid)))
+
 (go/method ChildExited "ChildExited records a vfork child that exited before its exec: a pid wait4 answers with code.\n" ^int [^{:tag (* Sys)} s ^int code]
   (let [pid (.Pid s)]
     (when (== pid sysPid)
-      (inc! (.-nextFake s))
-      (set! pid (+ 900000 (.-nextFake s))))
+      (set! pid (.fakePid s)))
     (let [c (addr (lit childProc :done true :status (<< (bit-and code 0xff) 8) :pid pid :end (make (chan bool)) :code 1 ; CLD_EXITED
                        :info (lit (array 4 uint64) (conv uint64 pid) (conv uint64 (bit-and code 0xff)))))]
       (.child s pid c)
@@ -488,6 +529,8 @@ child is taken only once its end is noted (childEnded), so that no SIGCHLD is lo
           (.Unlock (.-endMu s))))))))
 
 (go/method killChild "killChild is kill(2) of a child process; false when pid is none of them.\n" [^{:tag (* Sys)} s ^int pid ^int sig] :results [int64 bool]
+  (when [c (aget (.-running s) pid)] (and (!= c nil) (!= (.-on c) (.curTask s)))
+    (return (.down s c sig 0 nil) true))
   (let [c (aget (.-procs s) pid)]
     (when (or (== c nil) (== (.-p c) nil))
       (return 0 false))

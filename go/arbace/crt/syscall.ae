@@ -200,6 +200,9 @@ chldInfo is the pending SIGCHLD's SigInfo.
     ^{:tag (chan bool) :doc "reaped is closed when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (under endMu).\n"} reaped
     ^{:tag int} nextFake
     ^{:tag (* process) :doc "below is the vfork child whose signal to a process above it is being sent (upward; nil: none).\n"} below
+    ^{:tag int :doc "sentBy is the id of the process that sends the signal now sent into another (upward, down; 0: the one in place).\n"} sentBy
+    ^{:tag (map int (* process)) :doc "running is the named vfork children that run, by id.\n"} running
+    ^{:tag bool :doc "whole is whether a signal's default action ends the program, not a vfork child (deliver).\n"} whole
     ^{:tag (array 16 (array 2 uint64)) :doc "rlims is the resource limits, each its soft and its hard one (prlimit).\n"} rlims
     ^{:line 99 :tag time/Time} start))
 
@@ -749,6 +752,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               pid (conv int (conv int32 a1))]
           (when (and (or (>= code 0) (== code -6)) (!= pid (.Pid s)))
             (return (- ePERM)))
+
+          (when [c (aget (.-running s) pid)] (and (!= c nil) (!= (.-on c) (.curTask s)))
+            (return (.down s c (conv int (conv int32 a2)) code (addr info))))
 
           (when [(values _ kid) (aget (.-procs s) pid)] kid
             (return (- eNOSYS)))
@@ -1509,10 +1515,16 @@ awaitIO), as Linux's pipe_read waits before it copies, at most readTurn bytes a 
   (when (.opIO s)
     (inc! (.-refs of))
     (defer (.drop of))
-    (when (== (.-pend of) nil) ; at most readTurn bytes a read, the rest kept for the next (the re-check's bigthread: the count's)
-      (set! (.-pend of) (.startIO s of true (make (slice byte) (min n readTurn)))))
-    (when (not (.awaitIO s (.-pend of) true))
-      (return (- ERestartSys))))
+    ;; the op waited for is another reader's when it began to wait first, and gone when that one took it all: then wait on, here, where no
+    ;; bytes of the program's are held yet (takeRead's wait held the buffer's, which another thread may unmap meanwhile: crt-wait-1224)
+    (while true
+      (when (== (.-pend of) nil) ; at most readTurn bytes a read, the rest kept for the next (the re-check's bigthread: the count's)
+        (set! (.-pend of) (.startIO s of true (make (slice byte) (min n readTurn)))))
+      (let [op (.-pend of)]
+        (when (not (.awaitIO s op true))
+          (return (- ERestartSys)))
+        (when (== (.-pend of) op)
+          (return 0)))))
   0)
 
 (go/func doneOp "doneOp is an ioOp already done: a read's k bytes of b and its error, for the next read to take (takeRead).\n" ^{:tag (* ioOp)} [^{:tag (slice byte)} b ^int k ^error err]
@@ -3442,13 +3454,13 @@ SIGPIPE's (pipe_write's send_sig), and info its bytes from 16 on (rt_tgsigqueuei
     (when (!= t nil)
       (set! mask (.maskOf s t)))
     (when (and (!= (bit-and mask bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
-      (.enqueue s own codes ents ent (!= info nil))
+      (.enqueue s own codes ents ent (or (!= info nil) (!= (.-sentBy s) 0)))
       (return 0))
 
     ;; any action but SIGKILL's and SIGSTOP's: a default one ends the program from the target too, and a signal the target waits
     ;; for in sigwait is taken there (Linux's complete_signal spares one in real_blocked)
-    (when (and (!= t (.curTask s)) (!= (.-Handler s) nil) (!= sig SIGKILL) (!= sig sigSTOP))
-      (.enqueue s own codes ents ent (!= info nil))
+    (when (and (!= t (.curTask s)) (!= (.-Handler s) nil) (or (.-inChild s) (and (!= sig SIGKILL) (!= sig sigSTOP)))) ; SIGKILL down: the child's own end
+      (.enqueue s own codes ents ent (or (!= info nil) (!= (.-sentBy s) 0)))
       (.Interrupt s t)
       (return 0))
 
@@ -3478,9 +3490,9 @@ SIGPIPE's (pipe_write's send_sig), and info its bytes from 16 on (rt_tgsigqueuei
 
 ^{:go/end 1016} (go/func ignoredByDefault ^bool [^int sig] (or (== sig SIGCHLD) (== sig sigCONT) (== sig sigURG) (== sig sigWINCH)))
 
-(go/method senderPid "senderPid is the sender's id of a signal sent now: the running process's, or the child's below the one in place (upward).\n" ^int [^{:tag (* Sys)} s]
-  (when (!= (.-below s) nil)
-    (return (pidOf (.-below s))))
+(go/method senderPid "senderPid is the sender's id of a signal sent now: the running process's, or sentBy, that of the one that sends into another.\n" ^int [^{:tag (* Sys)} s]
+  (when (!= (.-sentBy s) 0)
+    (return (.-sentBy s)))
   (.Pid s))
 
 (go/method sender "sender is the siginfo of sig with the si_code code from byte 16 on: the program's own pid for SI_USER and SI_TKILL (only
@@ -3549,6 +3561,8 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
       (case [(and (== h 0) (!= (.-HostSignal s) nil) ((.-HostSignal s) sig))]
         (return)))
 
+    (when (not (.-inChild s))
+      (set! (.-whole s) true))
     (panic (addr (lit Exit :Code (+ 128 sig) :Signal sig)))))
 
 
