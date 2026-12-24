@@ -143,4 +143,23 @@ k2|package a._.b|package a._.b;\nclass K {\n}\n
 k3|class _|class _ {\n}\n
 k4|class _|class K {\n  interface _ {\n  }\n}\n
 NAMES
+# memo-sweep-1224: a class path's file rewritten between two runs of one process is read again; within a run the class keeps its symbol
+judges_overlay arbace/repr/java/decls.ae
+mkdir -p "$scratch/classpath"
+cat > "$scratch/classpath.ae" <<'X'
+(require '[arbace.repr.java.decls :as d] '[arbace.repr.jvm :as jvm])
+(let [dir (first *command-line-args*)
+      put (fn [super] (java.nio.file.Files/write (.toPath (java.io.File. (str dir "/A.class")))
+                        ^bytes (jvm/assemble (list 'jvm/class {:minor 0 :major 52 :access 0x0021 :this "A" :super super :interfaces []}))
+                        (make-array java.nio.file.OpenOption 0)))
+      run (fn [] (d/registry {:class-dirs [dir]}))
+      super-of (fn [reg] (:flat (:c (d/supertype (d/ctype (d/class-named reg "A"))))))
+      r1 (do (put "java/lang/Object") (run)) a (super-of r1)
+      _ (put "java/lang/Thread")]
+  (println a (super-of r1) (super-of (run)))
+  (flush) (System/exit 0))
+X
+ae "$scratch/classpath.ae" "$scratch/classpath" > "$scratch/classpath.out" 2>&1
+judge "a class path's class rewritten between two runs answers as it was" \
+  "$([ "$(tail -1 "$scratch/classpath.out")" = "java.lang.Object java.lang.Object java.lang.Thread" ]; echo $?)"
 judges_end

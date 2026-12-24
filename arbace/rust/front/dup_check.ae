@@ -80,11 +80,39 @@
            ok)
          (finally (.delete other)))))
 
+;; rust-takes-1224: a macro whose body writes a format macro's argument, once and in two blocks with an item of its name each
+(def ^:private format-program
+  "macro_rules! mh { () => { println!(\"{}\", h()) } } macro_rules! mf { () => { println!(\"{}\", f()) } }
+fn main() { { fn h() -> i32 { 1 } mh!(); } { fn h() -> u8 { 2 } h(); }
+  { fn f() -> i32 { 1 } mf!(); } { fn f() -> u8 { 2 } mf!(); } }
+")
+
+(defn- formats-told?
+  "The control of what such a path names where no virtual file has a place for it, as here (build-check's and std-rows' programs have one):
+  by its place in the text (resolve's own-place) and, of two expansions, by its form (by-form?); each left out, its paths are not told"
+  [macros names generics]
+  (let [f (java.io.File/createTempFile "format" ".rs")
+        said (fn [fault]
+               (binding [resolve/*fault* fault lower/*fault* fault]
+                 (let [mc (atom {}) scopes (java.util.IdentityHashMap.)
+                       crate (binding [expand/*mark-crates* mc] (expand/expand-file (str f) 2024 macros))
+                       res (doall (binding [resolve/*mark-crates* @mc] (resolve/resolve-crate crate names {:source format-program :edition 2024 :trait-scopes scopes})))
+                       hir (lower/lower-crate crate (into {} (for [[_ s rs] res] [s rs])) {:file (str f) :mark-crates @mc :std-generics generics :trait-scopes scopes})]
+                   ;; (the calls' paths in the text's order, the plain `h()` left out: the line and column of what each names)
+                   (vec (for [x (tree-seq coll? seq hir) :when (and (map? x) (vector? (:span x)) (= 1 (first (:span x))) (#{"h" "f"} (str (:ident (peek (vec (:segs x)))))))]
+                          (let [d (first (:res x))] (when (seq? d) (vec (take 2 (nth d 2))))))))))]
+    (try (spit f format-program)
+         (let [got (mapv said [nil "rf-format-forms" "rf-format-names"]) ok (= got [[[2 18] [3 8] [3 39]] [[2 18] nil nil] [nil nil nil]])]
+           (println (str "   " (if ok "ok  " "FAIL") " a format macro's argument in a macro's body, by its place and by its form: " (pr-str got)))
+           ok)
+         (finally (.delete f)))))
+
 (defn -main [std-file & args]
   (let [pin (pin-told? std-file)
         [out files] (if (= "--print" (first args)) [(second args) (nnext args)] [nil args])
         macros (expand/load-std-macros std-file) names (resolve/load-std-names std-file)
         iface {:std (collect/load-std std-file) :si (collect/load-std-iface (str (.getParent (java.io.File. ^String std-file)) "/std-iface.edn")) :generics (lower/load-std-generics std-file)}
+        formats (formats-told? macros names (:generics iface))
         base (fn [f] (.getName (java.io.File. ^String f)))
         rs (doall (for [f files]
                     (let [r (try (if (re-find #"(?m)^// rf: bodies$" (slurp f)) (body-errors f std-file) (dups f macros names iface)) (catch Throwable e (str e)))
@@ -104,4 +132,4 @@
     (when out
       (spit out (str/join "" (for [[f _ got] rs d got] (str (base f) " " (str/join ":" (:at d)) " " (:code d) " " (:words d) "\n")))))
     (println (str "dup-check: " (count (filter second rs)) " of " (count rs) " files as annotated"))
-    (System/exit (if (and pin (every? second rs)) 0 1))))
+    (System/exit (if (and pin formats (every? second rs)) 0 1))))

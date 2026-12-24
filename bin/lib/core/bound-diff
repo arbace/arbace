@@ -11,6 +11,7 @@
 #
 # Usage: bin/core-kernel bound-diff [--families F,...] [--seeds A-B] [--count N] [--roads R,...] [--work DIR] [--plant P]
 #                                   [--batch N] [--jobs J] [--keep] [--hs DIR]
+#                                   [--first-drawing]
 #        bin/core-kernel bound-diff --kept [--record]
 #   --families  scalars,strings,aggregates,errors,callbacks,handles,depth (the default: all)
 #   --seeds     A-B, one or A,B,... (default 1)  --count  chains a program (default 24; depth's at most 3)
@@ -20,6 +21,7 @@
 #               coreworlds' print), unchanged-hop (the generator's): the set must report a fault
 #   --batch N   programs a build (default 40)   --jobs J  the steps run at once (default 3)
 #   --hs DIR    the Haskell programs (§53.7) over their dumps DIR/PROG/PROG-hs (the roads core and composed)
+#   --first-drawing  the seeds as drawn until gen-seeds-1224 (§56.1), an earlier record's; --kept and --hs are always of it
 #   --keep      the programs' bulky files kept (texts, dumps, units); by default deleted once judged, the rows and chains kept
 #   --kept      the kept check, no build and no run (below); --kept --record makes its fixtures by runs (the kept set clean on both
 #               roads, each plant caught by some program of it)
@@ -35,7 +37,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/core/named.bash" || exit 1
 fams=scalars,strings,aggregates,errors,callbacks,handles,depth seeds=1 count=24 roads=core,composed work=$root/.tmp/bound-diff/run plant=""
-batch=40 jobs=3 keep="" kept="" hsdir="" libs="" all_fams=$fams
+batch=40 jobs=3 keep="" kept="" hsdir="" libs="" drawing="" all_fams=$fams
 while [ $# -gt 0 ]; do
   case $1 in
     --families) fams=$2; shift 2 ;;
@@ -47,6 +49,7 @@ while [ $# -gt 0 ]; do
     --batch) batch=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
     --keep) keep=1; shift ;;
+    --first-drawing) drawing=--first-drawing; shift ;;
     --hs) hsdir=$(cd "$2" && pwd) || exit 2; shift 2 ;;
     --kept) kept=check; shift ;;
     --record) [ "$kept" = check ] || { echo "bound-diff: --record goes after --kept" >&2; exit 2; }; kept=record; shift ;;
@@ -68,6 +71,8 @@ if [[ $seeds == *,* ]]; then seedlist=${seeds//,/ }; else lo=${seeds%-*} hi=${se
 [ -n "${fams//,/}" ] || { echo "bound-diff: --families '$fams' names no family" >&2; exit 2; }
 for f in ${fams//,/ }; do [[ ,$all_fams, == *",$f,"* ]] || { echo "bound-diff: --families names $f, no family of $all_fams" >&2; exit 2; }; done
 [ "$kept" != record ] || work=$root/.tmp/bound-diff/kept-record
+# the kept programs, and the Haskell programs whose dumps GHC made, are the first drawing's (gen-seeds-1224, §56.1)
+[ -z "$kept$hsdir" ] || drawing=--first-drawing
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 if [ "$kept" = check ]; then out=""
 elif [ -n "${BOUND_DIFF_CORE:-}" ]; then out=$BOUND_DIFF_CORE
@@ -104,8 +109,11 @@ kept_specs() { awk '$1 !~ /^#/ && NF == 3 {print $1 ":" $2 ":" $3}' "$fx/kept.ts
 kept_check() {
   local w=$root/.tmp/bound-diff/kept bad=0 p f s c r v m n pl ctl=() specs
   rm -rf "$w"; mkdir -p "$w/controls"
+  # the generator's seeds apart, and the first drawing's not: its control (§56.1)
+  tool arbace.kernel.bounddiff draws > "$w/draws" || bad=1
+  grep '^   ok \|^   FAIL' "$w/draws" || { echo "   FAIL kept draws: the check said nothing"; bad=1; }
   specs=$(kept_specs)
-  tool arbace.kernel.bounddiff gen-list "$root" ".tmp/bound-diff/kept" $specs $(hs_specs) > "$w/gen.log"
+  tool arbace.kernel.bounddiff $drawing gen-list "$root" ".tmp/bound-diff/kept" $specs $(hs_specs) > "$w/gen.log"
   if (cd "$w" && sha256sum -c --quiet "$fx/kept.sha256") > "$w/sha.log" 2>&1; then
     echo "   ok   kept: the generator's $(grep -c '' "$fx/kept.sha256") files as recorded"
   else echo "   FAIL kept: the generator's files differ from test/core/bound/bdiff/kept.sha256: $(grep -v ': OK$' "$w/sha.log" | sed -n 1,2p | tr '\n' ' ')"; bad=1; fi
@@ -301,7 +309,7 @@ do_batch() { # SPEC...: FAMILY:SEED:COUNT, a program each, built and run as one 
   local spec f s c p progs="" i=0 n shares=() glue="" t rows v tag
   for spec in "$@"; do IFS=: read -r f s c a <<< "$spec"; p=${f:0:2}${a:+h}$s; progs+=" $p"; rm -rf "${work:?}/$p"; done
   tag=${progs# }; tag=${tag%% *}
-  BOUND_DIFF_PLANT=$plant tool arbace.kernel.bounddiff gen-list "$root" "$rel" "$@" > "$work/gen-$tag.log"
+  BOUND_DIFF_PLANT=$plant tool arbace.kernel.bounddiff $drawing gen-list "$root" "$rel" "$@" > "$work/gen-$tag.log"
   sed -n 's/^bounddiff: //p' "$work/gen-$tag.log"
   # --hs: each Haskell program's dumps (the pinned GHC's, made where it may run: §53.7), held to the sources they were dumped from
   if [ -n "$hsdir" ]; then
@@ -422,7 +430,7 @@ if [ "$kept" = record ]; then
     done
   done
   w=$root/.tmp/bound-diff/kept; rm -rf "$w"; mkdir -p "$w"
-  tool arbace.kernel.bounddiff gen-list "$root" ".tmp/bound-diff/kept" $specs $(hs_specs) > "$w/gen.log"
+  tool arbace.kernel.bounddiff $drawing gen-list "$root" ".tmp/bound-diff/kept" $specs $(hs_specs) > "$w/gen.log"
   (cd "$w" && find . -mindepth 2 -type f \( -name '*.scm' -o -name '*.ml' -o -name '*.js' -o -name '*.py' -o -name '*.expect' -o -name '*.chains' -o -name '*.refusals' -o -name '*.refused' \) \
      | sed 's|^\./||' | LC_ALL=C sort | xargs sha256sum) > "$fx/kept.sha256"
   echo "bound-diff --kept --record: $(grep -c '' "$fx/kept.sha256") files' digests, $(ls "$fx"/*.out | wc -l) rows' files in test/core/bound/bdiff"

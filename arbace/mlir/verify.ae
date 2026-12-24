@@ -232,15 +232,27 @@
                   c))]
     (= "::mlir::TokenType" (:cpp-type (asm/constraint inner)))))
 
-(def ^:private derived-traits
-  "The traits OpDefinitionsGen adds to an op's class beyond its record's (OpDefinitionsGen.cpp:4167-4178): TokenConsumerTrait
-  when an operand is statically a token, TokenProducerTrait when a result is (`test.token.produce`'s `Token` result)."
+(def ^:dynamic *fault*
+  "The knob of test/mlir/registry_memo_test.ae's mutant: \"by-name\", derived-traits kept by the op's name alone, as before."
+  nil)
+
+(def ^:private derived-in
+  "derived-traits', kept by the op's name and what asm/op-def and asm/constraint answer by: the tool's name and asm/*stock*."
   (memoize
-   (fn [^String n]
+   (fn [^String n _tool _stock]
      (when-let [d (asm/op-def n)]
        (cond-> []
          (some static-token? (:operands d)) (conj {:name (str T "TokenConsumerTrait")})
          (some static-token? (:results d)) (conj {:name (str T "TokenProducerTrait")}))))))
+
+(defn- derived-traits
+  "The traits OpDefinitionsGen adds to an op's class beyond its record's (OpDefinitionsGen.cpp:4167-4178): TokenConsumerTrait
+  when an operand is statically a token, TokenProducerTrait when a result is (`test.token.produce`'s `Token` result). Kept by
+  the registry too (derived-in): by the name alone, what the first registry asked said was every later one's (memo-sweep-1224)."
+  [n]
+  (if (= "by-name" *fault*)
+    (derived-in n ::any nil)
+    (derived-in n (:name asm/*tool*) (boolean asm/*stock*))))
 
 (defn- trait-list [^String n]
   (concat (or (:traits (asm/op-def n)) (:traits (dynamic-ops n))) (derived-traits n)))
@@ -487,7 +499,8 @@
   ^String [a]
   (if (and (seq? a) (= 'int (first a)))
     (str (second a))
-    (try (pr/attr-str ((requiring-resolve 'arbace.repr.mlir.asmprinter/norm-attr) a)) (catch Exception _ (attr-str a)))))
+    (let [norm (requiring-resolve 'arbace.repr.mlir.asmprinter/norm-attr)] ; outside the try: a program without it throws
+      (try (pr/attr-str (norm a)) (catch Exception _ (attr-str a))))))
 
 (defn- mlir-printed-form
   "The type form `t` with each SPIR-V type's body replaced by the one MLIR prints (arbace.mlir.spirv-types' printType),
@@ -508,8 +521,9 @@
   SPIR-V's types by their dialect's printer (mlir-printed-form); an unregistered dialect's opaque type keeps its body as written,
   as OpaqueType holds it (queue 633 M7)."
   ^String [t]
-  (try (pr/type-str ((requiring-resolve 'arbace.repr.mlir.asmprinter/norm-type) (mlir-printed-form t)))
-       (catch Exception _ (type-str t))))
+  (let [norm (requiring-resolve 'arbace.repr.mlir.asmprinter/norm-type)] ; outside the try: a program without it throws
+    (try (pr/type-str (norm (mlir-printed-form t)))
+         (catch Exception _ (type-str t)))))
 
 (defn- resolve-use!
   "OperationParser::resolveSSAUse of the use `u` (a symbol with its position) with the type `t`: its value, a forward

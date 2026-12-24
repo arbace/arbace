@@ -936,7 +936,9 @@ where Arbace converts exactly as javac does, and are explicit elsewhere.
   Integer literals are `long`, so Clojure's literals still choose `long` overloads first
   (`(.append sb 5)` is `append(long)`) and narrow only when no method applies otherwise. Where
   this choice differs from javac's, the converter pins the method with Clojure 1.12 param-tags:
-  `(^[Object] String/valueOf x)`, `(^[int] StringBuilder/.append sb c)`. Param-tags filter the
+  `(^[Object] String/valueOf x)`, `(^[int] StringBuilder/.append sb c)`. A literal of Java's
+  `long` is such a literal too: of `m(int, int)` and `m(long, int)`, `(C/m 1 1)` calls the first,
+  and Java's `m(1L, 1)` is `(^[long int] C/m 1 1)`. Param-tags filter the
   candidates by their erased parameter types (`_` matches any). Constructor calls take them on
   the head (`(^[int] Foo. x)`, `(^[int] super. x)`, `(^[int] this. x)`, §4.7), on the argument
   vector of `anon` (§4.8) and of enum constants (§4.10).
@@ -1088,9 +1090,9 @@ The bindings are in scope in `then` only. `if (!(o instanceof String s)) return;
 **An else branch emitted once** (JV5, 2026-12-09). repr/java converts `x instanceof T t && c` as nested
 tests, the else branch at each test that fails: `if (x instanceof T t && c) A else B` is
 `(if-instance [^T t x] (if c A B) B)`. When such ifs nest in each other's else branches the copies
-multiply, so an if statement whose else branch would add more than 20,000 characters of Java text
-(the branch's text, its own repetitions counted, times its copies less one; measured on the source
-positions, so both of repr/java's fronts decide alike) emits it once, after a label the then branch
+multiply, so an if statement whose else branch would add more than 12,000 characters of Java tokens
+(the branch's, its own repetitions counted, times its copies less one; white space and comments are not
+counted, so a file's layout changes no form, and both of repr/java's fronts decide alike) emits it once, after a label the then branch
 leaves:
 
 ```clojure
