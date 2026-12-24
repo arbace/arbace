@@ -17543,7 +17543,8 @@ and after every change) and its kept seeds' (kept-check).
   (`wd_alike`): `run` with values, with no result, trapped alike (`assert_trap`: the message judged, nothing after the trap
   run), uncaught alike (`assert_exception`), the `state` commands (values always) and modules with no command; and each
   route's refusals by class ("refused alike"). A run of 50 modules or more fails below 20 `run` commands in 100 with values
-  (`WD_VALUE_FLOOR`): seeds 0..299 give, per family, run commands with values / trapped / uncaught:
+  (`WD_VALUE_FLOOR`; the floor built as recommended, not ruled by the user, for the three reasons after the table): seeds 0..299
+  give, per family, run commands with values / trapped / uncaught:
 
 | family | with values | trapped | uncaught |
 |---|---|---|---|
@@ -17565,6 +17566,11 @@ and after every change) and its kept seeds' (kept-check).
   (36: grow's accesses across a page's end and gc's casts trap by design) and the lowest script of 50 seeds (25, mix 200..249),
   so a family as drawn passes; below a fifth, four runs in five trapped or threw alike. A run of fewer modules is counted, not
   judged. Its control: ctl 0..49 with `WD_VALUE_FLOOR=90` fails (80 in 100).
+- **The runs** (the retuned text, ref and bulk 0..299, 50 a script, every route; ended 2026-12-24 02:07 UTC): no fault, nothing
+  refused. ref: eval 24 s, managed 101 s (300 units compiled, 2391 rows, every one the evaluator's), flat 280 s (2091 verdicts
+  equal, evaluated and native; the floor held, its cut exits §58.3's). bulk: eval 15 s, managed 55 s (300 compiled, 2388
+  rows), flat 194 s (2088 equal). Before the retune both had run so as well (2207 and 2121 flat verdicts), the flat route failing
+  only the floor's cut kind until it was renewed (§58.3). The planted faults: §22.21's kept check below.
 
 **The kept check**, as mlir-diff's (§35.14): the fewest seeds that catch each fault found and one planted fault per route,
 each route's seed and plant in its own step's lists, so nothing runs twice. One fault the families found was a route's wrong
@@ -17586,8 +17592,8 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     own family's seed (a plant whose rows are all another seed's says nothing of its family's code): mem 2's units with an
     `i32.add` made a `sub` (mem 2's memory checksum steps its address by an add); bulk 38's `memory.copy` with its destination
     and source swapped (its overlapping copy over bytes that are not zeros); ref 44's `table.set` into the table of externref
-    (state's null mask of the table of funcref). Since wasm-diff-2-1224 (9 s on arm64, 2026-12-24 01:38 UTC: 6 rows, 3 of them
-    mem's; 3, all bulk's; 4, all ref's, with bulk 32 and ref 25 before the retune below).
+    (state's null mask of the table of funcref). Since wasm-diff-2-1224 (18 s on arm64, ended 2026-12-24 02:07 UTC: 6 rows, 3 of them
+    mem's; 3, all bulk's; 3, all ref's; 9 s at 01:38 with bulk 32 and ref 25, before the retune below).
 - **core-wasm-flat's step**: wasm-flat-diff.wast (around 10: a global read below a call that writes it) is a fixture of
   `bin/core-kernel wasm-flat --controls`: evaluated and native, every function native, every row passing. wasmflat's
   `keep-reads` must fail its rows 3, 5 and 7 evaluated (with reenter's 11 to 13), and natively: `native:keep-reads`, a line
@@ -36241,7 +36247,8 @@ The call's cut exits are one kind (wasm-diff-2-1224, built as recommended, not r
 so a reader sees how many candidates were cut. The numbers are the harness's, not a family's: a flat script of fifty
 wasm-diff modules puts every function its tables hold into one call_indirect's candidates, past the emitter's max-tcands
 (native.ae), and the call takes its named exit to the evaluator, no wrong answer. ref 0..299 cut six counts (134/198 to
-160/224, 141/205 among them) and bulk 0..299 six others (109/173 to 125/189), each script its own. A kept unit's line holds the
+160/224, 141/205 among them) and bulk 0..299 six others (109/173 to 125/189), each script its own, as first drawn (after the
+retune of §22.21's round 2, ref 198 to 222 candidates, bulk 172 to 190, the line held without another renewal). A kept unit's line holds the
 kind's steps like any other kind's (more cut steps a rise); a random family's line holds the kind alone (renewed --rise by
 name from bulk 0..299's observed line, ref's the same; ref and bulk 0..299 then held on the flat route). wasm-flat writes the
 family's line as its run would renew it (`W/native-floor.observed`, the record's kinds and the run's in name order: a kinds
