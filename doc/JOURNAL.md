@@ -3371,3 +3371,19 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Open:** 128 of base's 241 modules have no recorded interface, and only GHC can record them: a question for the user.
 - **OCaml:** `[||] == [||]` was false where ocamlc 5.5.0 says true. Every empty array is Atom(0) now, in oi (and so in the core) and in the crop's Java runtime, where three primitives were checked by hand and no program was run.
 - **Checked:** managed-diff's host rows and judge-test, `bin/oi test`, the compile check (972 classes, 0 failed). Owed to the final proofs: run-check with its new row OwnNames.hs (its answer GHC's), `bin/hsi check --front native`, OCaml's corpora on both levels. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:37 UTC: An assignment's place and value in gcc's order, on every road (c-assign-order-1224, c2r-assign-order-1224)
+
+- **Why:** C leaves open whether an assignment's place or its value comes first; the user's ruling is gcc's order. ci took the place first, cgo too, and Rust evaluates the right side first and a place's index after it, so `a[f ()] = g` and `a[f ()] += g` stored another value than gcc's program, silently.
+- **The rule, measured** on some 350 forms with gcc 15.2, -O0 and -O2 alike: all of the value first, then the place, but a call's own turn is after the place (its callee and arguments, right to left, before it), and so is a plain read's, an inner assignment's object is read again, a comma's last part counts, and a compound assignment of a value without an effect reads it after the place (doc/c/SPEC.md §13.3, with the named limits).
+- **One rule, asked by all:** ci's builder decides (arbace/c/build.ae); the raised unit carries it as `:c.order` and `:c.hold`; cgo and c2r follow the marks, and refuse by name what they can't hold.
+- **Found on the way:** a bit-field assigned to another place had its declared type, not its width's; cgo dropped the effects in an unused compound literal's nested list.
+- **Checked:** ci-run/assign-order.c, assign-order-types.c and place-order.c equal gcc's lines on ci, compiled, by cgo and (assign-order.c, place-order.c) by c2r; 18 mutants of the rule caught; 10 of musl's 1,329 sources change their unit. Read by the author of the other half; c2r's half by the main session. Whole ci-run, cgo's and c2r's samples whole and arm64 are owed to the final proofs. Built as recommended under the user's ruling.
+
+## 2026-12-24 07:37 UTC: The C printers' silent defaults (c2r-silent-1224)
+
+- **What was read:** cgo.ae, c2r.ae and their parts of cstruct.ae and cfacts.ae, for every default taken in silence; each suspicion a small C program on ci, cgo and c2r against gcc 15.2 (reports/c2r-silent-1224.md, outside git).
+- **Cured, wrong before without a word:** cgo dropped the effect of a value in a void `?:`; cgo and c2r wrote four bytes for `__atomic_clear` of an int; ci, the checker's fold and cgo ignored a bit-field's width in `__builtin_OP_overflow_p`; ci and cgo dropped `__builtin_assume_aligned`'s offset; `__builtin_classify_type` was wrong for a _Bool, vectors and the newer floating types on all three. c2r alone: a for's step and a do-while's test stood in the body's scope; a hoisted declaration hid an outer object; `__builtin_expect` kept its argument's type; a u8 string's elements were signed.
+- **Refused by name now:** an empty case range, a _Bool or an enum as an overflow builtin's result (as gcc).
+- **Decided, not ruled by the user:** `__atomic_test_and_set` of a byte neither 0 nor 1 answers 1, where gcc gives the byte: its manual defines set and clear alone.
+- **Rows:** ci-run builtin-operands, ci-refused overflow-result, c-void-cond, c2r-scopes, c2r-operand-types; four cgo faults and eight c2r faults as controls, each run alone on its fixture, not the whole control runs.

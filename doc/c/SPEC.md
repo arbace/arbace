@@ -3413,6 +3413,30 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   z` keep the source's order; operand-order.c); an assignment takes
   its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
   updates arr[2]; place-order.c).
+- **An assignment's order is gcc's** (c-assign-order-1224, of the same ruling; build.ae's `store-order`, asked by ci's `assign` and by
+  the core's raising, so that cgo and c2r follow it). gcc 15.2's gimplify.cc (`gimplify_modify_expr`) takes the right side first,
+  down to what a single statement still holds, then the place, then the statement. Measured with 340 forms at -O0 and -O2,
+  alike: `arr[ix] = fi () + 1`, where fi sets ix, stores to the element fi chose. With P the place's call and V, W the value's:
+
+  | the value, under conversions that change nothing | the order | |
+  |---|---|---|
+  | a call, `a[P ()] = h (V ())` | V P h | its callee, its arguments right to left, the place, the call; an aggregate argument is read at the call |
+  | a read, `a[P ()] = b[V ()]` | V P, then the read | the object's address, the place, the read: `a[P ()] = g` stores what P left in g |
+  | an assignment or `++x`, `a[P ()] = g = V ()` | V, g stored, P, g read again | `x++`, a volatile or an _Atomic object's: all of the value first |
+  | a comma, `a[P ()] = (V (), W ())` | V P W | its left parts, then as its last part alone |
+  | a structure's `?:` or compound literal | the place first | assigned part by part |
+  | anything else: an operation, `&&`, `?:`, a value converted, an _Atomic read or place, a statement expression of several statements | all of the value, the place | `a[P ()] = g + 1`, `l[P ()] = V ()` (l long) |
+
+  A conversion changes nothing between types of one precision and signedness, one floating format, or two pointers (gcc's
+  useless_type_conversion_p; `l[P ()] = Vll ()`; not `(char)` of an int, nor int to long; a bit-field's type is its width's),
+  and with it go the operations gcc's fold drops: `x + 0`, `x * 1`, `x / 1`, `x | 0`, `x << 0`, `+x`, `- -x`, `1 ? x : y`,
+  `d * 1.0`, `d - 0.0` (not `d + 0.0`), a scalar compound literal, a statement expression of one expression. **A compound
+  assignment** takes a value of an effect first, and one of none after the place's effects (`a[P ()] += g + 1` adds P's g).
+  Rows: assign-order.c, assign-order-types.c (gcc's lines). The node program differs only where the place and the value can
+  see each other, an effect on one side and an effect or a read of an object other than an unaddressed local on the other.
+  **Named limits**: a local that a nested function changes and whose address nothing takes is a register to gcc, read when it
+  is needed, so `a[x] = nest ()` stores to the element nest chose (ci takes the place first); a structure of variable size is
+  assigned the place first.
 - **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
   expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
   operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
