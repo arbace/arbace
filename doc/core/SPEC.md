@@ -35424,6 +35424,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-thread-owner` | a thread owned by the run at whose end it is first seen alive, not its starter's (§49.12, item 6) | silent-starter | `left over: ["silent-starter-next"]` |
 | `jvm-decl-class-ifaces` | a class's handle's declaring class looked for in its interfaces too, as on 7245ae051c (§49.12, aa590's G2) | silent-lambda | `invokeVirtual java.util.Collection.stream` |
 | `jvm-site-again` | a lambda site's absent class asked again at every execution, its cause each time (§49.12, G5) | silent-lambda | `absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException` |
+| `jvm-k7-named` | kind 7's class the declaring one from the reference, the caller's own whenever the reference names it (§49.13) | silent-kind7 | `Kh=G1.m` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -36221,6 +36222,28 @@ because stage 0 reads BootstrapMethodError and ClassCircularityError as LinkageE
     getInterfaces shows; the core's order and duplicates are its own;
   - a handle on a method that does not exist refuses the program by name; java 26 gives NoSuchMethodError at the site
     ("'java.lang.String C.gone()'", its cause null).
+
+### 49.13 Kind 7's selected class (jvm-kind7-1224)
+
+A LambdaMetafactory site of kind 7 (REF_invokeSpecial) is called by the metafactory's class through invokespecial, so the
+method it reaches is the one invokespecial selects from the caller (JVMS 6.5, 5.4.3.3), whatever class the reference names.
+The lowering asked whether the reference named the caller, and named the method's declaring class from the reference
+(`declaring-of`). Main's k7 programs (19 sites over a small hierarchy, java 26's lines) found six differences, one silent:
+Kh named itself and only inherited m, which java 26 refuses (WrongMethodTypeException "(Kh)String but found (G1)String") and
+the core called ("G1.m").
+
+- `special-target`: for a class reference, the lookup starts at the caller when the reference names it, else at the caller's
+  direct superclass. It takes the first class up from there that declares the method, else the most specific default
+  method of those classes' superinterfaces, one that no subinterface's default overrides. An interface's reference is
+  `declaring-of`'s, its superinterfaces; an array's too.
+- The caller's own method is called as invokespecial (Kg). Another class's gives WrongMethodTypeException at the call, its
+  "found" type that class's: K3's G3 for a reference naming G1, Kc's A2 for A's abstract am, K6's I and K7's J for a default
+  through a class, Ke's Collection for ArrayList.stream, Kh's G1.
+- Program silent-kind7 (test/core/kernel/jvm_eval/sil-kind7.ae, class Zq7, 19 rows K1 to Kj): main's programs renamed (Main$X
+  as Q7X, Kn as Q7Kn), each line as the row prints it. On stage 0 it is host-seed, for Kj's BootstrapMethodError. Control
+  `jvm-k7-named`: the declaring class from the reference, the caller's own whenever the reference names it, as before (K3,
+  K6, K7, Kc, Ke differ, and Kh answers G1.m).
+- Built as aa590 proposed (on jvm-load-checks-1224's reading), not ruled by the user.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
