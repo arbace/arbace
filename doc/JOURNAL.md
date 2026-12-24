@@ -3504,3 +3504,17 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Listed, not cured: isSealed on stage 0 (the new seed); a new Throwable's first stack frame is the evaluator's; the executable's own classes list only what is linked; an enum lists the bridge compareTo(Object); `this$0` is listed where javac leaves an unused one out; type annotations' gaps and those of a class defined from bytes.
 - Open: link ValueBased, AOTSafeClassInitializer and Contended into executables, so that the 54 classes answer as Java does instead of refusing.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 08:55 UTC: The common machinery's silent defaults: one check of names; an alias of a thread-local object (engine-silent-1224)
+
+- **Looked for by reading:** the passes, encoders, native compiler and executables, evaluator, MLIR's lowering and the machine-code front, for each place that goes on with a default when it meets something it does not know.
+- **Wrong in a C program, in silence:** `extern _Thread_local int b __attribute__((alias("a")))` was the main thread's object for every thread under the evaluator, and address 0 in a native executable (SIGSEGV). Both of C's links now give the alias its target's own index; the answers are gcc 15.2's (test/c/run/tls-alias.c, interpreted, compiled and as an executable).
+- **Wrong in a unit no front of ours writes:** an unknown type, operator, order, key or label was read as another (a load of "f80" as a double, a rotate as a shift, a jump to no label as a return).
+- **One check** refuses each by its name where a flat unit is read, from one set of tables in arbace.kernel.c, which the evaluator's loader has generated from it. The engines' own defaults stay and no unknown name reaches them (doc/core/SPEC.md §12.19). A new operation or attribute is added to the tables first, or every engine refuses it; fp-flags-1224's `unit.fp-flags` was the first.
+- **Its cost:** 1.8 s for a unit of 3.0 MB, beside 3.6 s to read it and about 40 s to build its executable; about 0.02 s in the evaluator.
+- **False refusals:** none in 610 kept units (489 MB); one found by the reader aa3f, a `_Float16` parameter in memory, cured and held by param-mem.c. No unit of Lua, zlib or a kernel module is kept.
+- **From the same reading, refused by name now:** a jump that no loop, switch or label takes, an unknown mark of a call's argument, an alias before its target.
+- **Not seen by it:** a wide value converted as from another wide type than its own. Nothing wrong found in MLIR's lowering or the machine-code front.
+- **Two red rows of main cured:** atomlv.c's recorded nodes; flat-diff's eval+add-sub, whose write of a count below 0 is EFAULT since crt-silent-1224 (eval+if-swap stands in its place).
+- Left: a refusal in each engine (nothing would hold them together). Built as recommended, not ruled by the user (FN1, FN2 in §12.19).
+- Five of llvm-native's 42 modules ran once more on the branch's last head: equal, 1,168 steps. Read twice by aa3f11870a8686f54 (yes); its last commit, 1e6d05c11e, by the main session. Owed to the final proofs: cgo-sample, native-exe's arm64 rows with tls-alias, asm-scope on three processors.
