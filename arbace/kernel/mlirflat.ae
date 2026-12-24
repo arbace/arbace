@@ -27,7 +27,8 @@
 
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
-  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread, :mulsi-hi-from-lo." nil)
+  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread, :mulsi-hi-from-lo,
+  :memory-space, :const-store." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -200,9 +201,19 @@
 (defn- keepf! [e] (rd (slot! :f e)))
 (defn- mem-of "The memref's parts." [v] (second (:p v)))
 
+(defn- memspace!
+  "A memref type's memory space: an integer, or refused by name, as MLIR's lowering to LLVM fails on it (TypeConverter.cpp:
+  498-506: no address space for it), in mliri's words (go/arbace/mliri/words.ae, checkType; mlir-words-1224)."
+  [t]
+  (when (head? 'memref t)
+    (let [sp (last (drop 3 t))]
+      (when (and sp (not= *mutant* :memory-space) (not (or (head? 'strided sp) (head? 'affine-map sp) (head? 'attr-alias sp) (head? 'int sp) (integer? sp))))
+        (no "memory-space" "a memref in the memory space " (pr-str sp) ", not an integer")))))
+
 (defn- strides-of
   "A ranked memref type's [OFFSET STRIDES], a dynamic one '?."
   [t]
+  (memspace! t)
   (let [shape (vec (second t)) lay (when (head? 'memref t) (nth t 3 nil))
         ident (loop [d (dec (count shape)) s 1 out ()]
                 (if (neg? d) (vec out)
@@ -601,6 +612,13 @@
 (defn- store-val! [t a v] (if (= :v (kind t)) (copy! a (adr v) (vbytes t)) (wr-elem! t a (node v))))
 (defn- memref-val "A ranked memref value of type t: its parts, the type's constants kept." [t al ap off szs sts]
   {:t t :p [:m {:al (slot! :i al) :ap (slot! :i ap) :off (slot! :i off) :sz (mapv #(slot! :i %) szs) :st (mapv #(slot! :i %) sts)}]})
+(defn- writable!
+  "The memref value m a store writes: refused by name when it is a constant memref.global's, a store mlirflat sees (writing to one
+  is undefined, MemRefOps.td:1170-1173, 1202-1204; the lowered program's global is an LLVM constant in read-only memory), in
+  mliri's words (go/arbace/mliri/words.ae, where the store at run time faults as SIGSEGV does; mlir-words-1224). m itself."
+  [m]
+  (when-let [g (when-not (= *mutant* :const-store) (:const-global m))] (no "global" "a store to the constant global @" g))
+  m)
 (defn- ident-strides "The identity layout's strides of the sizes (nodes)." [szs]
   (loop [r (reverse szs) s '(i 1) out ()] (if (empty? r) (vec out) (recur (rest r) (let [n (imul s (first r))] (if (or (const? n) (empty? (rest r))) n (keep! n))) (cons s out)))))
 (defn- check-bits [t] (when (and (not (i128? (elem t))) (= :v (kind (elem t)))) (let [et (velem (elem t)) w (int-w et)] (when (and w (not (#{8 16 32 64} w))) (no "memref.elem" "a memref of vectors of " et)))))
@@ -1144,7 +1162,7 @@
   (let [v (val-of (first (:args o)))] (effect! (list 'ecall (list 'fnref (lib-ref "free")) [(ai (if (= :u (kind (:t v))) (list 'ld "p" (rd (nth (:p v) 2))) (rd (:al (mem-of v)))))]))))
 (defn- held-elems [idx] (mapv #(if (const? %) % (keep! %)) idx))
 (defop [memref.load tensor.extract] [o] (let [[m & ix] (:args o) v (val-of m)] (check-bits (:t v)) (def-results! o [(load-val! (first (:outs o)) (eaddr v (nodes-of ix)))])))
-(defop memref.store [o] (let [[x m & ix] (:args o) v (val-of m)] (check-bits (:t v)) (store-val! (elem (:t v)) (eaddr v (nodes-of ix)) (val-of x))))
+(defop memref.store [o] (let [[x m & ix] (:args o) v (writable! (val-of m))] (check-bits (:t v)) (store-val! (elem (:t v)) (eaddr v (nodes-of ix)) (val-of x))))
 (defop [memref.cast tensor.cast] [o]
   (let [v (val-of (first (:args o))) t (first (:outs o))]
     (def-results! o [(cond (= :u (kind t)) (to-unranked! v t) (= :u (kind (:t v))) (read-desc! t (rd (nth (:p v) 2))) :else (do (strides-of t) (assoc v :t t)))])))
@@ -1201,19 +1219,19 @@
 (defn- copy-memref! [s d]
   (let [a (if (= :u (kind (:t s))) (read-desc! (:t d) (rd (nth (:p s) 2))) s) b (if (= :u (kind (:t d))) (read-desc! (:t s) (rd (nth (:p d) 2))) d) t (elem (:t a))]
     (nest! (mapv rd (:sz (mem-of a))) (fn [ix] (let [x (eaddr a ix) y (eaddr b ix)] (if (= :v (kind t)) (copy! y x (esize t)) (wr-elem! t y (rd-elem t x))))))))
-(defop memref.copy [o] (apply copy-memref! (vals-of (take 2 (:args o)))))
+(defop memref.copy [o] (let [[s d] (vals-of (take 2 (:args o)))] (copy-memref! s (writable! d))))
 (defop memref.realloc [o]
   (let [[s & ds] (:args o) v (val-of s) t (first (:outs o)) r (alloc! o t (nodes-of ds) true) a (keep! (rd (first (:sz (mem-of v))))) b (rd (first (:sz (mem-of r)))) et (elem t)]
     (loop! (list 'if (lt? "i64" a b) a b) (fn [ix] (store-val! et (eaddr r [ix]) (load-val! et (eaddr v [ix])))))
     (effect! (list 'ecall (list 'fnref (lib-ref "free")) [(ai (rd (:al (mem-of v))))]))
     (def-results! o [r])))
 (defop memref.atomic_rmw [o]
-  (let [[x m & ix] (:args o) v (val-of m) t (first (:outs o)) k (rmw-kinds (int-attr (attr o :kind))) a (keep! (eaddr v (nodes-of ix))) old (load-val! t a) y (node (val-of x))]
+  (let [[x m & ix] (:args o) v (writable! (val-of m)) t (first (:outs o)) k (rmw-kinds (int-attr (attr o :kind))) a (keep! (eaddr v (nodes-of ix))) old (load-val! t a) y (node (val-of x))]
     (wr-elem! t a (if (= k "assign") y ((binops (symbol (str "arith." k))) t (node old) y)))
     (def-results! o [old])))
 (defop memref.get_global [o]
   (let [nm (sym-of (attr o :name)) info (sym-info nm) t (first (:outs o)) g (list 'g (obj-ph [:self nm] (:size info) (:align info))) szs (mapv i (second t))]
-    (def-results! o [(memref-val t g g '(i 0) szs (ident-strides szs))])))
+    (def-results! o [(cond-> (memref-val t g g '(i 0) szs (ident-strides szs)) (:constant info) (assoc :const-global nm))])))
 (defop [memref.global func.func llvm.func builtin.module] [o] (no "module" "a nested " (:name o)))
 
 ;; ---- tensors: immutable buffers, a new one for each result that is not a view of its operand's elements in their order
@@ -1623,7 +1641,7 @@
     (if (= t (elem (:t m))) (result1! o (load-val! t (eaddr m base)))
         (let [r (new-val t)] (same-elem! m t) (nest-shape! rs (fn [ix] (copy-elem! (velem t) (lane-addr r (lin ix rs)) (vec-mem-addr m base ix)))) (result1! o r)))))
 (defop vector.store [o]
-  (let [[x m & ix] (:args o) x (val-of x) m (val-of m) t (:t x) base (held-elems (nodes-of ix)) rs (vshape t)]
+  (let [[x m & ix] (:args o) x (val-of x) m (writable! (val-of m)) t (:t x) base (held-elems (nodes-of ix)) rs (vshape t)]
     (if (= t (elem (:t m))) (store-val! t (eaddr m base) x)
         (do (same-elem! m t) (nest-shape! rs (fn [ix] (if (i128? (velem t)) (copy-elem! (velem t) (vec-mem-addr m base ix) (lane-addr x (lin ix rs)))
                                                           (wr-elem! (velem t) (vec-mem-addr m base ix) (lane x (lin ix rs))))))))))
@@ -1631,7 +1649,7 @@
   (let [[m & more] (:args o) m (val-of m) t (first (:outs o)) base (held-elems (nodes-of (drop-last 2 more))) [mk pt] (vals-of (take-last 2 more)) r (copied pt)]
     (same-elem! m t) (loop! (i (lanes-of t)) (fn [ix] (when! (lane mk ix) #(set-lane! r ix (rd-elem (velem t) (vec-mem-addr m base [ix])))))) (result1! o r)))
 (defop vector.maskedstore [o]
-  (let [[m & more] (:args o) m (val-of m) base (held-elems (nodes-of (drop-last 2 more))) [mk x] (vals-of (take-last 2 more)) t (:t x)]
+  (let [[m & more] (:args o) m (writable! (val-of m)) base (held-elems (nodes-of (drop-last 2 more))) [mk x] (vals-of (take-last 2 more)) t (:t x)]
     (same-elem! m t) (loop! (i (lanes-of t)) (fn [ix] (when! (lane mk ix) #(wr-elem! (velem t) (vec-mem-addr m base [ix]) (lane x ix)))))))
 ;; arm_sme's and arm_sve's operations the programs hold themselves (mliri's go/arbace/mliri/ops_sme.ae and ops_sve.ae)
 (defop arm_sme.streaming_vl [o]
@@ -1688,7 +1706,7 @@
     (transfer! o (val-of m) (nodes-of ix) mk t (fn [k a in] (if! in #(wr-elem! et (lane-addr r k) (rd-elem et (a))) #(set-lane! r k (node p)))) (fn [k] (set-lane! r k (node p))))
     (result1! o r)))
 (defop vector.transfer_write [o]
-  (let [[[x] [m] ix [mk]] (segs o) x (val-of x) et (velem (:t x)) mk (or (take-mask!) (when mk (val-of mk))) m (val-of m) m (if (head? 'tensor (:t m)) (fresh! m) m)]
+  (let [[[x] [m] ix [mk]] (segs o) x (val-of x) et (velem (:t x)) mk (or (take-mask!) (when mk (val-of mk))) m (writable! (val-of m)) m (if (head? 'tensor (:t m)) (fresh! m) m)]
     (when (seq (:res o)) (def-results! o [m]))
     (transfer! o m (nodes-of ix) mk (:t x) (fn [k a in] (when! in #(wr-elem! et (a) (lane x k)))) (fn [_] nil))))
 (defop vector.mask [o]
@@ -2079,9 +2097,9 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the module
 
-(defn- symbols "The module's symbols: {NAME {:kind :fn :body BOOL :ciface BOOL} | {:kind :var :size BYTES :type T}}." [ops]
+(defn- symbols "The module's symbols: {NAME {:kind :fn :body BOOL :ciface BOOL} | {:kind :var :size BYTES :type T :constant BOOL}}." [ops]
   (into {} (for [op ops :let [n (str (nth op 2)) o (opts-of op) nm (str (:sym_name (:props o)))] :when (#{"func.func" "llvm.func" "memref.global"} n)]
-             [nm (if (= n "memref.global") {:kind :var :type (:type (:props o)) :value (:initial_value (:props o)) :align (max 64 (long (if-let [a (:alignment (:props o))] (int-attr a) 0)))}
+             [nm (if (= n "memref.global") {:kind :var :type (:type (:props o)) :value (:initial_value (:props o)) :constant (some? (:constant (:props o))) :align (max 64 (long (if-let [a (:alignment (:props o))] (int-attr a) 0)))}
                      {:kind :fn :body (boolean (some #(seq (blocks-of %)) (:regions o))) :llvm (= n "llvm.func")
                       :ciface (or (contains? (:attrs o) :llvm.emit_c_interface) (contains? (:props o) :llvm.emit_c_interface))})])))
 

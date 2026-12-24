@@ -1545,3 +1545,70 @@ The coordinator's answers of 2026-12-09: refusing by name is right, folding sile
   coordinator's word); X86/math-polynomial-approx-avx2.mlir#1 then runs its pass.
 - The IR level runs in the nightly gate step `mlir-units` (`test/gate/crops/mlir.edn`, controls `test/mlir/math-passes.edn`).
 
+
+## 19. The words it read and dropped (mlir-words-1224)
+
+Built as main ruled, not ruled by the user. A census of the attributes, properties and options mliri read and then dropped in
+silence (the page of mlir-words-1224, ranked by how often a program meets them) found six that change what a program prints. Each
+is now taken as MLIR's lowering to LLVM takes it at llvmorg-23.1.5, or refused by name, in the words arbace.kernel.mlirflat
+refuses it with, so that the census classes the two roads' refusals together. The code is `go/arbace/mliri/words.ae`.
+
+- **arith's rounding modes** (`roundingmode` on addf, subf, mulf, divf, ArithOps.td:96-127; truncf's, ArithOps.td:1563-1595). They
+  were dropped: every op rounded to nearest. ArithToLLVM lowers an op with a mode to `llvm.intr.experimental.constrained.*` in
+  that mode (ArithToLLVM.cpp:92-110, 158-162, 193-197, 204-210; arith-to-llvm.mlir:388-440). `floatBinRounded` computes the exact
+  result (math/big) and rounds it to the type in the mode: `downward`, `upward`, `toward_zero`, `to_nearest_away`;
+  `to_nearest_even` or no mode is the IEEE operation. A result that is exactly zero takes the mode's sign (downward gives -0).
+  `roundingMode` reads the mode by keyword or by its case number (the generic print writes `roundingmode = 2 : i32`;
+  ArithBase.td:180-195's cases 0-4) and refuses another. truncf read the number as its keyword and so ignored it; it now reads it
+  the same way.
+- **math.log1p and math.expm1**. They were the C library's. MLIR's `-convert-math-to-llvm` (in `-convert-to-llvm` and
+  `-test-lower-to-llvm`) makes them `log(1 + x)` and `exp(x) - 1`, each step rounded to the type (MathToLLVM.cpp:201-264, 266-329,
+  approximate-log1p's default true, Passes.td:846; math-to-llvm.mlir:55-75, 130-160), and that is what mlir-runner prints. The C
+  library's would be the better number: in f32, log1p(1e-10) is 1e-10, where the lowering gives 0. complex.log1p and complex.expm1
+  (ComplexToStandard.cpp:406, 518-519, 781-782) follow the same rule. A RUN line whose pipeline has `-convert-math-to-libm` keeps
+  the C library's (MathToLibm.cpp:188-199): `pipeline-passes` gives it the driver option `--math-to-libm` (Options.MathToLibm).
+  test/mlir/mliri-own/complex.mlir is such a line.
+- **dlti's index width** (`dlti.dl_spec` on the module, ConvertToLLVMPass.cpp:176-178, func-to-llvm-datalayout.mlir:10-17). An
+  index of other than 64 bits is refused, `attr: builtin.module's attribute dlti.dl_spec, an index of N bits`. MLIR runs such a
+  module with a narrower index, which mliri does not model. Before, it ran with 64 bits: 2^31 - 1 + 1 printed 2147483648 where
+  MLIR prints -2147483648.
+- **a layout that is not strided** (`affine_map<(d0, d1) -> (d1, d0)>` on a memref; TypeConverter.cpp:488-493,
+  BuiltinAttributeInterfaces.cpp:114-117, 161-200). It is refused, `layout: a memref of the layout MAP`, as mlirflat refuses it;
+  MLIR's lowering fails on it. A map that strides (identity, or one result without floordiv, ceildiv or mod) still runs.
+- **a memory space that is not an integer** (`#gpu.address_space<workgroup>`; TypeConverter.cpp:498-506). It is refused,
+  `memory-space: a memref in the memory space S, not an integer`; MLIR's lowering has no address space for it.
+- **a store to a constant memref.global** (MemRefOps.td:1170-1173, 1202-1204). It is undefined, and in the lowered program the
+  global is an LLVM constant in read-only memory. The store now faults, `global: a store to the constant global @NAME`, with
+  SIGSEGV's status 139. It used to succeed. The check is at the buffer, so a subview or cast of the global faults too:
+  `Buffer.Set` and vector's store, maskedstore, transfer_write and scatter. mlirflat refuses the store where it sees it, on the
+  get_global's own value.
+
+The refusals of the module (the dlti, layout and memory-space checks) run once the AOT program is attached, before the entry
+(`wordsChecked`). So a refused module fails alike at eval and at AOT.
+
+### 19.1 Results
+
+- mliri's own tests, test/mlir/mliri-own/: words.mlir has three runs. The first prints the values. The other two store to a
+  constant global, one by memref.store and one by vector.store. words-layout.mlir, words-memspace.mlir and words-dlti.mlir
+  are refused, one each (`not mlir-runner ... 2>&1`). The seven runs pass at eval and at AOT; their rows are recorded.
+  At the base 24090a23af each fails. The base driver prints the values rounded to nearest (truncf too: 1065353216 for
+  upward) and log1p and expm1 as 1e-10. Both stores end 0, and the three modules run (1, 1, 2147483648).
+- Their mutants (`MLIRI_MUTANT`, `wordsMutant`), run by hand:
+  - `rounding-nearest` gives #14 the base's values;
+  - `constant-writable` ends #15 and #16 with 0;
+  - `words-unchecked` runs the three refused modules.
+
+  The control `words-log1p-libm` (test/mlir/controls-eval.edn, `--math-to-libm`) fails #14 at eval and at AOT, as it must.
+- The files whose rows could move were run by `bin/repr-mlir eval --only` and `--aot --only`: complex.mlir, enums.mlir,
+  fma.mlir, Complex/CPU/correctness.mlir, SparseTensor/CPU/sparse_complex_ops.mlir and Standard/CPU/test_subview.mlir (a
+  constant global that is never stored). All 15 runs pass, as recorded. complex.mlir passes because its pipeline has
+  `-convert-math-to-libm`: before `--math-to-libm` was added, its row failed. A grep over mliri-files.txt and runner-files.txt
+  finds no file that uses a rounding mode, dlti, a memory space that is not an integer, or a store to a constant global.
+
+### 19.2 Left
+
+- mlirflat still computes math.log1p and math.expm1 as the C library's, whatever the pipeline. Main's ruling put this row on mliri
+  alone. No list runs it on both roads today.
+- mlirflat refuses a store to a constant global only on the get_global's own value. A store through a subview, cast or call of it
+  lowers, and at run time it writes the evaluator's copy.
+- Pipeline options are not modelled: `approximate-log1p=false` and convert-to-llvm's `index-bitwidth`.

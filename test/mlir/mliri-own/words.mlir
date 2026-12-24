@@ -1,0 +1,85 @@
+// mliri's own test (mlir-words-1224; doc/mlir/MLIRI.md §19, "The words it read and dropped"): what the lowering to LLVM
+// takes from an attribute mliri once read and dropped in silence. The CHECK lines are computed by hand (Arbace's own,
+// LICENSE.md):
+//   arith's rounding modes (ArithOps.td:96-127; ArithToLLVM.cpp:92-110, 158-162, 193-197: llvm.intr.experimental.constrained.*
+//   in that mode), f32's bits printed: 1.0000001 (1 + 2^-23) + 1.0 is 2 + 2^-23, upward 0x40000001, downward 0x40000000
+//   (canonicalize.mlir:2986-3002 folds the same); 1.0000001 - (-1.0) the same; (1 + 2^-23)^2 = 1 + 2^-22 + 2^-46, upward
+//   0x3F800003, toward_zero 0x3F800002; 1 / 3 downward 0x3EAAAAAA, upward 0x3EAAAAAB; 1 + 2^-24, a tie, to_nearest_even
+//   0x3F800000 and to_nearest_away 0x3F800001; in f64, 1 + 2^-60 upward 0x3FF0000000000001, downward 0x3FF0000000000000;
+//   arith.truncf of 1 + 2^-30 (f64) to f32 upward 0x3F800001, to nearest 0x3F800000 (ArithToLLVM.cpp:204-210);
+//   math.log1p and math.expm1 as MathToLLVM lowers them (MathToLLVM.cpp:266-329 log(1 + x), approximate-log1p's default
+//   true, Passes.td:846; 201-264 exp(x) - 1; math-to-llvm.mlir:55-75, 130-160), each step rounded to f32: 1 + 1e-10 is 1, so
+//   both are 0 (the C library's log1p and expm1 would give the better 1e-10); a store to a constant memref.global, undefined
+//   (MemRefOps.td:1170-1173, 1202-1204) and in the lowered program a write to read-only memory, faults.
+// RUN: mlir-opt %s -convert-to-llvm | mlir-runner -e main -entry-point-result=void -shared-libs=%mlir_c_runner_utils | FileCheck %s
+// RUN: mlir-opt %s -convert-to-llvm | not mlir-runner -e store_const -entry-point-result=void -shared-libs=%mlir_c_runner_utils 2>&1 | FileCheck %s --check-prefix=STORE
+// RUN: mlir-opt %s -convert-to-llvm | not mlir-runner -e vstore_const -entry-point-result=void -shared-libs=%mlir_c_runner_utils 2>&1 | FileCheck %s --check-prefix=VSTORE
+
+memref.global "private" constant @c : memref<2xf32> = dense<[1.0, 2.0]>
+
+func.func @main() {
+  %a = arith.constant 1.0000001 : f32
+  %one = arith.constant 1.0 : f32
+  %mone = arith.constant -1.0 : f32
+  %three = arith.constant 3.0 : f32
+  %tie = arith.constant 5.9604644775390625e-08 : f32
+  %0 = arith.addf %a, %one upward : f32
+  %1 = arith.addf %a, %one downward : f32
+  %2 = arith.subf %a, %mone upward : f32
+  %3 = arith.subf %a, %mone downward : f32
+  %4 = arith.mulf %a, %a upward : f32
+  %5 = arith.mulf %a, %a toward_zero : f32
+  %6 = arith.divf %one, %three downward : f32
+  %7 = arith.divf %one, %three upward : f32
+  %8 = arith.addf %one, %tie to_nearest_even : f32
+  %9 = arith.addf %one, %tie to_nearest_away : f32
+  %r = vector.from_elements %0, %1, %2, %3, %4, %5, %6, %7, %8, %9 : vector<10xf32>
+  %ri = arith.bitcast %r : vector<10xf32> to vector<10xi32>
+  // CHECK: ( 1073741825, 1073741824, 1073741825, 1073741824, 1065353219, 1065353218, 1051372202, 1051372203, 1065353216, 1065353217 )
+  vector.print %ri : vector<10xi32>
+  %d1 = arith.constant 1.0 : f64
+  %ds = arith.constant 8.673617379884035e-19 : f64
+  %du = arith.addf %d1, %ds upward : f64
+  %dd = arith.addf %d1, %ds downward : f64
+  %dui = arith.bitcast %du : f64 to i64
+  %ddi = arith.bitcast %dd : f64 to i64
+  // CHECK-NEXT: 4607182418800017409
+  vector.print %dui : i64
+  // CHECK-NEXT: 4607182418800017408
+  vector.print %ddi : i64
+  %x = arith.constant 1.0000000009313226 : f64
+  %tu = arith.truncf %x upward : f64 to f32
+  %tn = arith.truncf %x : f64 to f32
+  %tui = arith.bitcast %tu : f32 to i32
+  %tni = arith.bitcast %tn : f32 to i32
+  // CHECK-NEXT: 1065353217
+  vector.print %tui : i32
+  // CHECK-NEXT: 1065353216
+  vector.print %tni : i32
+  %e = arith.constant 1.0e-10 : f32
+  %l = math.log1p %e : f32
+  %m = math.expm1 %e : f32
+  // CHECK-NEXT: {{^}}0{{$}}
+  vector.print %l : f32
+  // CHECK-NEXT: {{^}}0{{$}}
+  vector.print %m : f32
+  return
+}
+
+func.func @store_const() {
+  %g = memref.get_global @c : memref<2xf32>
+  %c0 = arith.constant 0 : index
+  %f = arith.constant 5.0 : f32
+  // STORE: mliri: global: a store to the constant global @c
+  memref.store %f, %g[%c0] : memref<2xf32>
+  return
+}
+
+func.func @vstore_const() {
+  %g = memref.get_global @c : memref<2xf32>
+  %c0 = arith.constant 0 : index
+  %v = arith.constant dense<[5.0, 6.0]> : vector<2xf32>
+  // VSTORE: mliri: global: a store to the constant global @c
+  vector.store %v, %g[%c0] : memref<2xf32>, vector<2xf32>
+  return
+}
