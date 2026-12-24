@@ -175,7 +175,7 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
   `values()`), as the loader does for an enum class file.
 - **Names.** A field or method named a Java keyword or a name the forms give a meaning (`this`, `super`, `const`, `default`,
   ...: `types/reserved`) is renamed `NAME$b2j`, declaration and references alike; a method named `lambda$...` is renamed
-  `b2j$lambda$...` (the forms' own lambdas take javac's names). Reflection sees the new names.
+  `b2j$lambda$...` (the forms' own lambdas take javac's names). Reflection sees a field's new name; a method's own (§7).
 - **Synthetic methods** are lifted without `ACC_SYNTHETIC`: the forms' method lookup leaves synthetic methods out (a source
   cannot name them, env's member-methods), and a lifted body calls javac's (`lambda$`, `access$`, `$values`). Reflection's
   `isSynthetic` is false for them. Fields and classes keep the flag.
@@ -293,20 +293,26 @@ the instruction runs:
   decide one, the class gains a call of that default, by the direct superinterface that has it, its own or inherited; and a class that leaves a method abstract without being so, one that throws
   the `AbstractMethodError` naming it. The world's interfaces are not weighed.
 - **The method a call runs** (`link/method-names`, `link/narrowed`; JVMS 5.4.5, 5.4.6). The forms choose by name and descriptor;
-  the JVM overrides a package-private method in its package alone, and lets `invokeinterface` run a public method alone. A method
-  whose line of overriding methods starts below another package's package-private one of the name, or with one not public that an
-  interface of the class gives, is `NAME$b2j$N` in the forms, and each call takes the name of the line it resolves to; a
-  method of two lines gains a method of the other's name that calls it, and a class whose interface gives the method one
-  under the plain name: that call again, or the `IllegalAccessError`. Refused by name (`:selection`): an interface's method where
-  another package's package-private one above has the plain name.
-- **Reflection** (`b2j.ae`'s `hide-gained!`): the methods a class gained (these, and invokespecial's helpers of §4) are for
-  dispatch alone, as an inherited default is in the interpreter, and a method of another name is listed and called under its
-  own. That is the interpreter's half: the forms `lift -o` writes hold them as methods, and a program j2g compiles from them
-  lists them (open: j2g's member table has no mark for a method that reflection leaves out).
+  the JVM overrides a package-private method in its package alone, and lets `invokeinterface` run a public method alone. So a line of
+  overriding methods that starts with a package-private one is `NAME$b2j$N` in the forms, and each call takes the name of the
+  line it resolves to; the line of a public or protected method keeps the plain name, which the interfaces' callers have
+  (`q.Box extends p.Base implements Sized`: `Base.size()` package-private, `Box.size()` public). No class can tell whether one below it
+  needs this, so `b2j run`, which lifts on demand, does it for every such method but a final class's; `lift -o`, which has every
+  class, only where a class has the method beside another package's package-private one (`link/lines`). A method of two lines
+  gains a method of the other's name that calls it; a class whose interface gives a method of a renamed line gains one under the
+  plain name: that call again, or, the method not public, the `IllegalAccessError`. Refused by name (`:selection`): an interface's
+  method that the class has protected (javac refuses such a class).
+- **Reflection and stack traces** (`b2j.ae`'s `hide-gained!`): the methods a class gained (these, and invokespecial's helpers of §4)
+  are for dispatch alone, as an inherited default is in the interpreter; a method under another name in the forms, `b2j$lambda$...` and
+  `NAME$b2j` too, has its class file's name, and the interpreter's own list of lambda methods is left out, the class file's being
+  there. Not java 26's: `Method.invoke` of a package-private method on an object of another package's subclass that has one of the
+  name runs the subclass's, the host choosing by name. This is the interpreter's half: the forms `lift -o` writes hold these
+  methods as methods, and a program j2g compiles from them lists them and has the forms' names (open: j2g's member table has no
+  mark for a method that reflection leaves out, nor for its name).
 - **Evidence**: the fixtures `link-errors` (45 rows), `link-site` (36), `package-lines` and `inherited-default`,
   java 26's output, and seven mutants (§10), each a rule switched off; of the 243 rows of
   jvm-link-loader-1224's table 235 are java 26's (98 of 222 before; of the others 48 were the forms' compile errors, 15 refused by name, 61 answered or another error). The
-  forms of commons-codec, commons-io and junit (827 classes) are the same as before but for source positions. **Not java 26's**:
+  forms of commons-codec, commons-io and junit (827 classes) are the same as before but for source positions (`lift -o`). **Not java 26's**:
   Q68's `VerifyError`, of another text; a member the world has but reflection does not list (F27, Q53: missing, not out of reach);
   handles of kind 7 whose message names another class (X8, Xb, C14); an array's method by a handle (A26, A27), refused.
 - **Classes** (`missing-class`): `new`, `checkcast`, `instanceof`, `anewarray`, `multianewarray`, `ldc` of a class and the
@@ -352,7 +358,7 @@ A refusal is `{:refused KIND :class C :method M :why S}`; a class is lifted whol
 | `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one; `ConstantBootstraps.invoke` of a field's handle or with a handle among its arguments |
 | `:sealed` | a sealed class on an executable whose runtime cannot record it (stage 0 since before JBS54): its `Class.isSealed` would answer false. At the definition alone: `bin/b2j lift`'s forms are sealed on every host |
 | `:defaults` | the default a class's interfaces decide where its superclass's do not is had by no direct superinterface (§7; none known) |
-| `:selection` | an interface's method where a package-private method of another package's superclass has its name (§7) |
+| `:selection` | an interface's method that the class has protected (§7) |
 | `:invokespecial` | `invokespecial` of a method on another receiver than `this` that the class neither declares private nor inherits (§4) |
 | `:ctor` | a constructor's prologue the forms cannot hold (§3) |
 | `:uninit` | an uninitialized object used other than by its `<init>`, `putfield` before the call and copies |

@@ -251,11 +251,28 @@
 
 (defn- open? [f] (has? f 5))
 
+(def ^:dynamic *lines*
+  "The methods [NAME DESC] some class has beside a package-private one of a superclass of another package, when every class of
+  the program is known (b2j lift -o: lines); nil when a class may come later (b2j run): any may be one."
+  nil)
+
+(defn lines
+  "*lines* of the classes cs, {CLASS [SUPER [[NAME DESC FLAGS] ...]]}."
+  [cs]
+  (let [open (into {} (for [[c [_ ms]] cs] [c (set (for [[nm d f] ms :when (not (has? f 0x000F))] [nm d]))]))]
+    (set (for [[c [super ms]] cs
+               [nm d f] ms
+               :when (not (or (has? f 0x000A) (= nm "<init>") (= nm "<clinit>")))
+               :when (some #(and (not= (package c) (package %)) (contains? (open %) [nm d])) (take-while cs (iterate #(first (cs %)) super)))]
+           [nm d]))))
+
 (defn method-names
   "The names in the forms of lifted class h's own method name desc: name alone, or, for each line of overriding methods it is
   of (JVMS 5.4.5), name or NAME$b2j$N, N the place of the line's first class among those above h that have the method, from the
-  top: a line not the topmost, or one that starts with a method not public that an interface of its class gives. The method has
-  the first name; the others are of lines it overrides too."
+  top: a line that starts with a package-private method, but in a final class or where *lines* has none (a class below, of another package, may have a
+  method of the name that does not override it and is an interface's; no class above it can tell), or with one not public that
+  an interface of its class gives. The line of a public or protected method, one at most, keeps the name, as the interfaces'
+  callers have it. The method has the first name, the plain one if it is of that line; the others are of lines it overrides too."
   [look h name desc]
   (let [own (when-let [m (:method (look h))] (m name desc))]
     (if (or (nil? own) (ctl? "b2j-lines") (has? own 0x000A) (:itf (look h)) (= name "<init>") (= name "<clinit>"))
@@ -265,7 +282,7 @@
                    (if (:method v)
                      (let [f ((:method v) name desc)] (recur (:super v) (if (and f (not (has? f 0x000A))) (cons [n f] out) out)))
                      (vec out))))]
-        (if (every? (fn [[_ f]] (has? f 1)) ds)
+        (if (every? (fn [[_ f]] (has? f 5)) (if (some (fn [[c f]] (and (not (has? f 1)) (interface-gives? look c name desc))) (take 1 ds)) [[nil 0]] ds))
           [name]
           (let [;; the classes above ds i whose method its overrides: directly, or through one it overrides
                 over (reduce (fn [over i]
@@ -277,13 +294,17 @@
                                                   #{} (range (dec i) -1 -1))))
                              [] (range (count ds)))
                 lines (reduce (fn [ls i] (conj ls (if (empty? (over i)) #{i} (reduce into #{} (map ls (over i)))))) [] (range (count ds)))]
-            (vec (for [r (sort (peek lines)) :let [[c f] (ds r)]]
-                   (if (or (pos? r) (and (not (has? f 1)) (interface-gives? look c name desc))) (str name "$b2j$" r) name)))))))))
+            (vec (sort-by #(not= name %)
+                          (for [r (sort (peek lines)) :let [[c f] (ds r)]]
+                            (if (or (and (not (has? f 5)) (not (has? (:access (look c)) 0x0010)) (or (nil? *lines*) (*lines* [name desc])))
+                                    (and (not (has? f 1)) (interface-gives? look c name desc)))
+                              (str name "$b2j$" r)
+                              name))))))))))
 
 (defn- narrowed
   "The methods class n gains for its methods' other names (method-names), and for those of its interfaces that the forms have under
   another name or that are not public: [NAME DESC FLAGS WHAT], WHAT [:forward NAME], the IllegalAccessError of a call through
-  the interface, or [:refused], the plain name being another line's."
+  the interface, or [:refused], one not public of a protected method's line, which has the plain name."
   [look n]
   (let [ms (loop [c n out []]
              (let [v (when c (look c))]
@@ -296,15 +317,14 @@
             other more]
         [other d (bit-and (long f) 0x0085) [:forward to] nm])
       (for [[nm d] ms
-            :let [[h f] (by-class look n nm d)
-                  [to :as names] (method-names look h nm d)]
+            :let [[h f] (by-class look n nm d)]
+            ;; an abstract one runs nothing; one of a superclass that has the interface too gained it there, but for the error,
+            ;; which names this class
+            :when (and h (not (has? f 0x0400)) (or (= h n) (not (has? f 1)) (not (interface-gives? look (:super (look n)) nm d))))
+            :let [[to :as names] (method-names look h nm d)]
             :when (and (or (not (has? f 1)) (not (some #{nm} names))) (interface-gives? look n nm d))]
         [nm d (bit-or 1 (bit-and (long f) 0x0080))
-         (cond (or (some #{nm} names) (has? f 0x0400)
-                   (some (fn [c] (let [v (look c) g (when (:method v) ((:method v) nm d))]
-                                   (and g (not (has? g 0x000A)) (some #{nm} (method-names look c nm d)))))
-                         (take-while some? (iterate #(:super (look %)) n))))
-               [:refused]
+         (cond (some #{nm} names) [:refused]
                (has? f 1) [:forward to]
                :else ["IllegalAccessError" (method-text n nm d)])]))))
 
@@ -352,7 +372,7 @@
                                              (take-while #(and % (:methods (look %))) (iterate #(:super (look %)) (:super v)))))
                   :let [[h hf] (by-class look n nm d)]
                   :when (and (has? hf 0x0400) (:methods (look h)) (= hf f))]
-              [nm d (bit-and (long f) 0x0085) (lacking h nm d)]))
+              [(first (method-names look h nm d)) d (bit-and (long f) 0x0085) (lacking h nm d)]))
           (for [[nm d f] (vals (reduce (fn [m [nm d f]] (if (m [nm d]) m (assoc m [nm d] [nm d f]))) (array-map)
                                            (mapcat keys-of (:interfaces v))))
                     :when (nil? (by-class look n nm d))
