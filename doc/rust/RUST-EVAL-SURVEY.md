@@ -1034,6 +1034,16 @@ definition, a program's strong definition over a library's weak one, as the C li
 key is the unit's alone, so the callee is always that item: a direct Go call). An item cf2g refuses stays out of the package (listed in
 the unit's manifest) and is translated with the program, as before.
 
+**An item's own initializers** (c-aot-steps-1224, 2026-12-24; `aot-version` 3). The initializer of a static of a function's block is an
+event of the function's item, not an object's; the trace did not name it, so each program translated and printed it again: the least C
+program carried eleven copies of `a_ctz_32`'s 32-byte table, 0.7 s of its 2.4 s. The trace names it (`{LINE [FRAG :i [:f|:o J E]]}`,
+event E of item J), the unit's package holds it (`EfJ_E`, `EoJ_E`; the manifest's `:evs`) and `program-pre` takes it. One whose call
+width the link decides (`?yN`) stays the program's. Held by `c.judge-test/linked-block-statics`.
+Measured on 20 of ci-run's programs, both ways in one process: 127.3 s to 107.5 s (16%) of translation, reading included. Of what
+is left, reading and checking the C is half, printing the Go a fifth: both are evaluated on a stage 0 whose seed is older than the
+checkout's sources (30 reads: 18.9 CPU s by the seed's own compiled reader, 85.8 by the checkout's), so a new seed cures more than any
+cache of them would.
+
 **Generic instantiations: nothing to do on the library side.** At `-O0` rustc monomorphizes into the program's own codegen unit every
 instance the program needs that the upstream crates did not export; with share-generics (`-O0`'s default) it calls the instances
 upstream already has, by their symbols (§7.1, P1). So an instance is either in std's units (prebuilt, linked by symbol like any
