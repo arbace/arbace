@@ -245,11 +245,18 @@ must pass "c-diff: gcc's answer of each file" "" cdiff a b
 must fail "c-diff: a file with no answer of gcc's" "FAIL reference b" cdiff a
 mdiff() { # FILES-GENERATED FILES-RUN: mlir-flat diff's text after its stubs
   local d=$t/md work=$t root=$t fam=x seed=1 n=1 st=0 t0=0 f rc; rm -rf "$d"; mkdir -p "$d/gen" "$d/mliri"; for f in $1; do : > "$d/gen/$f.mlir"; done; for f in $2; do echo "$f"; done | tee "$d/mliri/runs.tsv" > "$d/list"
+  diff_floor() { :; }   # (the floor its own rows: mfloor below)
   eval "$(awk '/^    done < "\$d\/mliri\/runs.tsv"$/ { on = 1; next } on { if (/MLIR_FLAT_WORK=/) print "    echo \"   ok  \" > \"$d/flat.log\""; else print } on && /^    exit \$st/ { exit }' "$L/mlir-flat" | sed 's/ ;;$//')"
 }
 must pass "mlir-flat diff: each file run by mliri" "" mdiff "a b" "a b"
 must fail "mlir-flat diff: a file mliri's prepare dropped" "2 files generated, 1 run" mdiff "a b" "a"
 must fail "mlir-flat diff: no file" "0 files generated" mdiff "" ""
+mfloor() { # REPORTS: mlir-flat diff's floor over a run of those native reports (arm64-random-1224)
+  local d=$t/mf root=$here exe=false; rm -rf "$d"; mkdir -p "$d/flat/run/runs"; [ -z "$1" ] || printf "%b" "$1" > "$d/flat/run/runs/a.report"
+  . "$here/bin/lib/core/native-floor"; eval "$(body "$L/mlir-flat" diff_floor)"; diff_floor "$d" x
+}
+must fail "mlir-flat diff: a run with no native report" "floor: no report of any native run" mfloor ""
+must fail "mlir-flat diff: a family with no record" "no record for \"random mlir-flat diff x\"" mfloor "1\tmain\tnative\t9 words, 1 exits; 1 entries, 1 steps (core.call 1); 0 yields; 0 nested\n"
 objs() { # NM: the symbols' comparison with nm a stub printing NM
   local o=$t w=; nmout=$1; nm() { printf "$nmout"; }; eval "$(grep '^c2r_object_globals()' "$L/c2r-objects")"; eval "$(grep '^c2r_weak_bodies()' "$L/c2r-objects")"
   eval "cmpr() { $(sed -n '/^  ld -r -o "\$o\/unit.o"/,/the symbols differ/p' "$L/c2r-objects" | sed 1d); return 0; }"; cmpr
