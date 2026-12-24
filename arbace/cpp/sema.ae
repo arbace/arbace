@@ -2856,8 +2856,12 @@
   cannot be)."
   [scope ^String qt]
   (let [qt (or qt "")
-        m (re-matcher #"\bnoexcept\b" qt)]
-    (if-not (.find m)
+        m (re-matcher #"\bnoexcept\b" qt)
+        ;; (review N3: the function's own noexcept-specifier, at parenthesis depth 0 -- a parameter's `void (*)() noexcept`
+        ;; is none: a generic lambda's pattern `auto (void (*)() noexcept, T) const` had made its specializations noexcept)
+        depth0? (fn [p] (zero? (long (reduce (fn [d c] (case c \( (inc (long d)) \) (dec (long d)) d)) 0 (subs qt 0 p)))))
+        found (loop [] (if (.find m) (if (depth0? (.start m)) true (recur)) false))]
+    (if-not found
       ;; throw(): noexcept(true) since C++17 ([except.spec]/1, clang's EST_DynamicNone)
       (boolean (re-find #"\bthrow\s*\(\s*\)" qt))
       (let [i (.end m)
@@ -2938,6 +2942,17 @@
                                       (not= :bool (:n (abi/unq (:ty a)))) (map? x) (not (header-node? x)) *on-refusal*)]
                       (h (ex-info (str "codegen: narrowing conversion of '" (:v v) "' to 'bool' in a noexcept-specifier") {:codegen/refused :narrowing :cx/node x}) x))
                     (boolean (and v (= :int (:op v)) (not (zero? (long (:v v)))))))
+                  ;; (review N2: a noexcept operator the native parser kept no node of -- a lambda-declarator's
+                  ;; `noexcept(noexcept(tn()))` -- by the same rule, [expr.unary.noexcept]/2, for a call of a named function whose
+                  ;; arguments call nothing: true when every function of the name is non-throwing, false when none is; a name with
+                  ;; both, or another operand, stays false as before)
+                  (re-matches #"(?s)noexcept\s*\(\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*\(([^()]*)\)\s*\)" e)
+                  (let [[_ nm] (re-matches #"(?s)noexcept\s*\(\s*([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*)\s*\(([^()]*)\)\s*\)" e)
+                        parts (mapv str/trim (str/split nm #"::"))
+                        es (try (if (= 1 (count parts)) (lookup scope (first parts)) (lookup-qualified scope parts))
+                                (catch arbace.lang.ExceptionInfo _ nil))
+                        fs (keep #(when (= :fn (:e %)) (fnd (:id %))) es)]
+                    (boolean (and (seq fs) (= (count fs) (count es)) (every? :noexcept fs))))
                   :else (let [v (try (when-let [h (:trait-text @hooks)] (binding [*cutoff* Long/MAX_VALUE] (h scope e)))
                                      (catch arbace.lang.ExceptionInfo _ nil))]
                           (and (number? v) (not (zero? (double v))))))))))))
@@ -17610,10 +17625,23 @@
         j (when i (close i \[ \]))
         k (when j (ws (inc j)))
         k (if (and k (< k n) (= \< (.charAt h k))) (some-> (close k \< \>) inc ws) k)
+        ;; (review N3: a requires-clause between the template parameters and the parameter clause, [expr.prim.lambda.general]/1,
+        ;; skipped: its primary expressions, a parenthesized one or a name with its template arguments, joined by && and ||)
+        k (if (and k (re-find #"^requires\b" (subs h k)))
+            (loop [p (ws (+ k 8))]
+              (let [q (cond (>= p n) p
+                            (= \( (.charAt h p)) (or (some-> (close p \( \)) inc) n)
+                            :else (let [t (loop [t p] (if (and (< t n) (let [c (.charAt h t)] (or (Character/isLetterOrDigit c) (#{\_ \:} c)))) (recur (inc t)) t))
+                                        u (ws t)]
+                                    (if (and (< u n) (= \< (.charAt h u))) (or (some-> (close u \< \>) inc) n) (max t (inc p)))))
+                    r (ws q)]
+                (if (and (< (inc r) n) (#{"&&" "||"} (subs h r (+ r 2)))) (recur (ws (+ r 2))) r)))
+            k)
         e (cond (nil? k) nil
                 (and (< k n) (= \( (.charAt h k))) (some-> (close k \( \)) inc)
                 :else k)
-        rest (when e (let [r (subs h e) a (str/index-of r "->")] (if a (subs r 0 a) r)))]
+        ;; (review N1: up to a trailing return type or a trailing requires-clause, both after the noexcept-specifier)
+        rest (when e (let [r (subs h e) a (some-> (re-find #"(?s)^(.*?)(?:->|\brequires\b)" r) second)] (or a r)))]
     (boolean (when (and rest (re-find #"\bnoexcept\b" rest)) (noexcept-of scope rest)))))
 
 (defn- lambda-expr [ctx n]

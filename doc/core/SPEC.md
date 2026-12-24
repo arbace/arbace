@@ -35126,6 +35126,20 @@ user). The code generator takes a constexpr variable of a type that is not a lit
 substituted (`template <class T> auto ar(T) { char c[sizeof(T) - 4]; ... }`), crashes the code generator, "PersistentArrayMap
 cannot be cast to Number" at abi/size-align from sema's analyze-node, at this branch's parent as here; g++ gives 7.
 
+**A lambda's noexcept-specifier among its clauses** (cpp-concepts-table-1223, reviews N1-N3; built as recommended, not
+ruled by the user). `lambda-nx?` reads the specifier up to a trailing return type or a trailing requires-clause, which
+both follow it (`[](auto x) requires (noexcept(true))` and `requires Yes<noexcept(true)>` are not noexcept), and skips a
+requires-clause between the template parameters and the parameter clause (`[]<class T> requires true (...)`). A function
+type's own noexcept-specifier is the one at parenthesis depth 0 (`noexcept-of`): a parameter's `void (*)() noexcept` had
+made a generic lambda's specializations noexcept, through its pattern's spelling. And `noexcept(noexcept(f(args)))`, an
+operand the native parser kept no node of, is judged by [expr.unary.noexcept]'s rule for a call of a named function whose
+arguments call nothing: true when every function of the name is non-throwing, false when none is. Row
+lambda-noexcept-clauses, g++'s 1 0 0 1 0 0 0 0 | 1 0 0. Limits, refused at this branch's parent alike: an operand with
+`->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument that
+calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a requires-clause,
+`[](auto x) -> int requires (...)`, refused "no operator()"; and a nested noexcept operator of another shape, or of a
+name with both kinds of overloads, is false as before.
+
 **A requires-expression in a template argument is a limit** (cpp-concepts-table-1223; built as recommended, not ruled by
 the user). `typename enable_if<requires { requires NL<T>; }, int>::type = 0` leaves the template viable whatever `NL<T>`:
 in the code generator template.ae's text evaluator of a non-type template argument gives "not a constant: requires", and
