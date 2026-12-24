@@ -1291,8 +1291,8 @@ declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1) is given (cpp-small-12
 a member's explicit specialization, are refused too, as clang++ and the standard have it; g++ 15.2 takes both. Not seen: a first
 declaration by a friend declaration or a typedef, or with a parameter type spelled otherwise (`const int`, `int[3]`).
 
-**The checker's own checks and right programs (cpp-checker-own-1224; `test/cpp/selftest/checker-own/`, o01 the right programs, o02 their
-wrong neighbours, against g++ 15.2 and clang++).** A member defined outside a partial specialization ([temp.spec.partial.member]/1) is
+**The checker's own checks and right programs (cpp-checker-own-1224; `test/cpp/selftest/checker-right/`, the rows b1- to b8-, and their
+wrong neighbours in its `wrong/`, against g++ 15.2 and clang++).** A member defined outside a partial specialization ([temp.spec.partial.member]/1) is
 that specialization's: the parser keeps each partial specialization by its arguments, their parameters by position, and its head's
 constraints, and finds it again by the member's qualifier, so the member's body, its parameters and its redefinitions are judged in the
 right class. A member of a partial specialization of a member template, `A<P>::M<Q *>::g`, is generated too
