@@ -300,7 +300,9 @@
 #                                                    (test/asm/decode-classes-arm64.edn) decoded to its record and operands and
 #                                                    encoded back to the same word, every class with a word, and the negative
 #                                                    controls (a register, a width, an immediate, a fixed bit, a tie, a class
-#                                                    left out) each failing by name; --record writes the fixture again
+#                                                    left out) each failing by name; the narrowing shifts against llvm-mc's and
+#                                                    gas's words (test/asm/narrow-shifts-arm64.edn) and every value of the immediates
+#                                                    whose LLVM class decodes by a method of its own, against it; --record writes the fixture again
 #   bin/repr-asm --arch arm64 decode HEX...          each 32-bit word (hexadecimal) decoded to its record and operands
 #   bin/repr-asm --arch riscv64 print-check [--record]
 #                                                    RVS107 (a) (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the print level"):
@@ -1864,6 +1866,10 @@ WRAP
     host=$(arbace_host_exe) || exit 1
     st=0
     arbace_tool -m arbace.asm.arm64.decode-check check "$fx" || st=1
+    # the narrowing shifts against llvm-mc's and gas's words, and the sweep of the immediates LLVM's decoder computes, each with its
+    # control (mach-arm64-sat-1224; about 20 s)
+    arbace_tool -m arbace.asm.arm64.decode-check narrow "$root/test/asm/narrow-shifts-arm64.edn" || st=1
+    arbace_tool -m arbace.asm.arm64.decode-check sweep || st=1
     a64i_ensure || { echo "repr-asm: a64i's light build failed" >&2; exit 1; }
     arbace_tool -m arbace.asm.arm64.decode-check words "$fx" "$work/classes.tsv" || st=1
     "$a64i_exe" words-check "$work/classes.tsv" > "$work/classes.out" || st=1
@@ -1877,7 +1883,10 @@ WRAP
       "$a64i_exe" words-check "$work/stage0.tsv" > "$work/stage0.out" || st=1
       awk '!/^(NOFORM|words-check)/ && n++ < 20' "$work/stage0.out"; tail -1 "$work/stage0.out"
     else
-      echo "decode-check corpus: the tools' host $host is no arm64 executable: its code is not judged here"
+      # (skips-1224: what is left unjudged, counted: the words corpus would judge at the arm64 host's step, by its sections, PROGBITS
+      # and executable, read by the ELF reader alone, not decoded)
+      left=$(arbace_tool -e "(require 'arbace.asm.elf) (let [ns (for [s (:sections (arbace.asm.elf/read-file \"$host\")) :when (and (= 1 (long (:type s))) (pos? (bit-and 4 (long (:flags s)))) (:data s))] (quot (alength ^bytes (:data s)) 4)) k ${ARM64_DECODE_STEP:-997}] (println (count ns) \"code sections,\" (reduce + ns) \"words,\" (reduce + (map #(quot (+ (long %) (dec k)) k) ns)) \"of them at every\" k))") || st=1
+      echo "decode-check corpus: the tools' host $host is no arm64 executable: its code is not judged here (${left:-no count}, not judged)"
     fi
     # the judge's control: the sample's words, each one's form set against the next word's, must differ
     awk -F'\t' 'NR>1 && p != "" && $3 !~ /^[~!?]/ && p !~ /^[~!?]/ && $3 != p && n++ < 200 {print $1 "\t" $2 "\t" p} {p=$3}' "$sample" > "$work/control.tsv"
@@ -2284,6 +2293,7 @@ WRAP
     # (PTRACE_TRACEME: EPERM), so the lockstep (`x86i trace`, sys and step modes, its loader judge), the ptrace controls and the
     # CPU's run of a `# cpu: cpuid` program (`x86i cpu`) cannot run: WORK/traced says so, the judge leaves those rows and controls
     # unjudged (the recorded ones stand) and judges a cpuid program's x86i run by its verdict alone
+    # (skips-1224, by design: the rows left under a tracer stand as recorded, and the run says so by name; the untraced gates judge them)
     traced=; [ "$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)" = 0 ] || traced=1
     if [ -n "$traced" ]; then
       echo "repr-asm x86i-check: under a tracer (TracerPid $(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)): the lockstep, its controls and the cpuid programs' CPU runs not run (ptrace refused)"

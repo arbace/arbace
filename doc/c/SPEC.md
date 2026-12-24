@@ -332,7 +332,8 @@ through a chain of aliases (`fn-target`), wherever an id is taken: a call, an ad
 the constructors' arrays, `main`. The alias has no function of its own and the text no `fnalias` (before, it had its own id,
 so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
 `(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
-(`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
+(`alias IDX TARGET 0`), and a thread-local object's alias has its target's own index, no `alias` line (doc/core/SPEC.md §12.19;
+test/c/run/tls-alias.c). Rows in test/c/judge/884-run/ (`alias-*`).
 
 **One symbol, several files** (c-real-1223; gcc 15.2's and ld's answers at -O0 and -O2, test/c/judge/link-symbols.edn). The link
 takes one definition of a symbol, by one rule for objects, functions and aliases (`link-takes?`): a strong one over a common one,
@@ -2946,9 +2947,9 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 | `(bit-int N)` | 1 for N ≤ 8, 2 ≤ 16, 4 ≤ 32, 8 ≤ 64, else 8·⌈N/64⌉ | as its size up to 8, else 8 | the psABI's: two's complement, the unused high bits of the last unit unspecified on store (gcc 15.2 measured: `_BitInt(129)` is 24 bytes, align 8; `BITINT_MAXWIDTH` 65535) |
 | `float`, `double` | 4, 8 | 4, 8 | IEEE 754 binary32, binary64 |
 | `long-double` | 16 | 16 | x87's 80-bit extended, as the reference's (§12.5) |
-| `_Float128` | 16 | 16 | IEEE binary128 (out of eval, §14) |
+| `_Float128` | 16 | 16 | IEEE binary128 (in software, §14) |
 | `(complex T)` | 2·T | T's | real then imaginary |
-| `_Decimal32/64/128` | 4, 8, 16 | 4, 8, 16 | BID encoding (out of eval, §14) |
+| `_Decimal32/64/128` | 4, 8, 16 | 4, 8, 16 | BID encoding (in software, §14) |
 | pointers | 8 | 8 | the address |
 | `wchar_t`, `char16_t`, `char32_t` | 4, 2, 4 | 4, 2, 4 | `int`, `unsigned short`, `unsigned` |
 | `size_t`, `ptrdiff_t`, `intptr_t` | 8 | 8 | `unsigned long`, `long`, `long` |
@@ -3191,6 +3192,10 @@ functions' too. A compound literal, a VLA and `__builtin_alloca_with_align`'s bl
 An aggregate above 16 bytes stands 8-aligned as a parameter, whatever its type (SysV's stack slot). Not aligned above 16, and seen only
 by an address: the temporary of a call's result (`&f ().a[0]`) and va_arg's storage. C++: a class the IR passes `byval` with an
 alignment above 8 is copied at entry to an object of that alignment (`arbace.cpp.lower`), its C type being a structure of bytes.
+A named limit (main's word, 2026-12-24): such a byval passed to a variadic function is a structure of bytes, aligned to 8 at most
+(`arbace.cpp.lower`'s byval argument), and `va_arg`'s overflow slots round to 8, never 16 (its `va_arg` under ci), so the IR's read of a class
+aligned to 16 from the overflow area, right natively, would take the wrong slot here: C++'s va_arg of one is refused by name, "va_arg of
+an over-aligned class" (`test/cpp/selftest/silent/abi-int128-va.cpp`).
 
 ### 12.4 Values crossing into Arbace
 
@@ -3413,6 +3418,30 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   z` keep the source's order; operand-order.c); an assignment takes
   its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
   updates arr[2]; place-order.c).
+- **An assignment's order is gcc's** (c-assign-order-1224, of the same ruling; build.ae's `store-order`, asked by ci's `assign` and by
+  the core's raising, so that cgo and c2r follow it). gcc 15.2's gimplify.cc (`gimplify_modify_expr`) takes the right side first,
+  down to what a single statement still holds, then the place, then the statement. Measured with 340 forms at -O0 and -O2,
+  alike: `arr[ix] = fi () + 1`, where fi sets ix, stores to the element fi chose. With P the place's call and V, W the value's:
+
+  | the value, under conversions that change nothing | the order | |
+  |---|---|---|
+  | a call, `a[P ()] = h (V ())` | V P h | its callee, its arguments right to left, the place, the call; an aggregate argument is read at the call |
+  | a read, `a[P ()] = b[V ()]` | V P, then the read | the object's address, the place, the read: `a[P ()] = g` stores what P left in g |
+  | an assignment or `++x`, `a[P ()] = g = V ()` | V, g stored, P, g read again | `x++`, a volatile or an _Atomic object's: all of the value first |
+  | a comma, `a[P ()] = (V (), W ())` | V P W | its left parts, then as its last part alone |
+  | a structure's `?:` or compound literal | the place first | assigned part by part |
+  | anything else: an operation, `&&`, `?:`, a value converted, an _Atomic read or place, a statement expression of several statements | all of the value, the place | `a[P ()] = g + 1`, `l[P ()] = V ()` (l long) |
+
+  A conversion changes nothing between types of one precision and signedness, one floating format, or two pointers (gcc's
+  useless_type_conversion_p; `l[P ()] = Vll ()`; not `(char)` of an int, nor int to long; a bit-field's type is its width's),
+  and with it go the operations gcc's fold drops: `x + 0`, `x * 1`, `x / 1`, `x | 0`, `x << 0`, `+x`, `- -x`, `1 ? x : y`,
+  `d * 1.0`, `d - 0.0` (not `d + 0.0`), a scalar compound literal, a statement expression of one expression. **A compound
+  assignment** takes a value of an effect first, and one of none after the place's effects (`a[P ()] += g + 1` adds P's g).
+  Rows: assign-order.c, assign-order-types.c (gcc's lines). The node program differs only where the place and the value can
+  see each other, an effect on one side and an effect or a read of an object other than an unaddressed local on the other.
+  **Named limits**: a local that a nested function changes and whose address nothing takes is a register to gcc, read when it
+  is needed, so `a[x] = nest ()` stores to the element nest chose (ci takes the place first); a structure of variable size is
+  assigned the place first.
 - **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
   expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
   operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
@@ -3482,7 +3511,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, two blocks' functions of one name each their own (c-left-3-1223: the last one's ran for both), a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
 | ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's; `__real__` of a real object is that object, a place too (c-left-3-1223; test/c/run/real-of-real.c) |
 | a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
-| inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
+| inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them); what they do not take is refused by name, "(not built)": a variadic function or one without a prototype, an unnamed parameter, a `_Float16`, aggregate, wide or long double argument or result |
 | ~~GNU vector types (`vector_size`, `__builtin_shufflevector`, `__builtin_convertvector`)~~ | in since 2026-11-17 (CS320 (a), the user; doc/C23-SURVEY.md, "As built: GNU vector types"): lanes in memory, element-wise operators, comparisons, subscripts, broadcast, the shuffles, `convertvector`, SSE2's `cmp*pd` and `movmskp[ds]`; the `_mm_*` functions of Arbace's headers still declared only |
 | `__int128` beyond `+ - * / % << >> & \| ^ ~`, comparisons and conversions | the survey's CS3 (a): `__int128` arithmetic is in, its library (`printf` has none) and atomics out |
 | ~~`_Decimal32/64/128` arithmetic and conversions~~ | in since queue 522 (CR3 (a), the user's decision of 2026-11-22): BID in software (crt's WType Dec), musl's `printf` still prints none |

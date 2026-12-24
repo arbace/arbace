@@ -261,10 +261,37 @@
             u (.unscaledValue bd)]
         (if (pos? sc) [u (.pow BigInteger/TEN sc)] [(.multiply u (.pow BigInteger/TEN (int (- sc)))) BigInteger/ONE])))))
 
+(defn- clamp-body
+  "A floating literal's text (no suffix, no separators) with a place past every type's range read as one just past it, the same
+  infinity or zero in every type (__float128's largest place 2^16384, near 1.19e4932, its least denormal 2^-16494, near 6.5e-4966),
+  and a zero mantissa as 0 whatever its exponent; the place from the mantissa's first nonzero digit and the exponent, read whole
+  (a BigInteger: `1e3000000000`, past int's range, had thrown in BigDecimal's reading), so that exact-value builds no power of ten
+  or two past the range. (cpp-silent-1224, a9a3's F1 and its follow-up: 1e1000000000L had overflowed a BigInteger, 0x1p100000000L
+  built 2^100000000 exactly.)"
+  ^String [^String body]
+  (let [hex? (re-find #"^0[xX]" body)
+        [_ ip fp e] (if hex?
+                      (re-matches #"0[xX]([0-9a-fA-F]*)\.?([0-9a-fA-F]*)[pP]([+-]?[0-9]+)" body)
+                      (re-matches #"([0-9]*)\.?([0-9]*)(?:[eE]([+-]?[0-9]+))?" body))
+        ds (str ip fp)
+        k (count (take-while #(= \0 %) ds))]
+    (if (= k (count ds))
+      (if hex? "0x0p0" "0.0")
+      (let [ex (BigInteger. (str/replace (or e "0") "+" ""))
+            ;; the place of the first nonzero digit: a hexadecimal digit's 4 bits, a decimal's power of ten
+            pl (.add ex (BigInteger/valueOf (if hex? (* 4 (- (count ip) k)) (- (count ip) k 1))))
+            [hi lo] (if hex? [16500 -16600] [5100 -5100])]
+        (cond (pos? (.compareTo pl (BigInteger/valueOf hi))) (if hex? "0x1p16500" "1e5100")
+              (neg? (.compareTo pl (BigInteger/valueOf lo))) (if hex? "0x1p-16600" "1e-5100")
+              :else body)))))
+
 (defn- round-to
   "The rational n/d (positive) rounded to `prec` significant bits, ties to even: [significand exponent], the value
-  significand * 2^exponent."
-  [^BigInteger n ^BigInteger d ^long prec]
+  significand * 2^exponent. (a32a3ed's review, e2/n4: below the normal range the least bit's weight is 2^`min-e` and the significand
+  has fewer bits, IEEE's and the x87's denormals, as APFloat rounds them; `0x1.8p-16445L` is a tie between the two least long
+  doubles, 2^-16444 by even, where 64 bits had kept it whole and the decimal printed of it had rounded the other way)"
+  ([n d prec] (round-to n d prec nil))
+  ([^BigInteger n ^BigInteger d ^long prec min-e]
   (if (zero? (.signum n))
     [BigInteger/ZERO 0]
     (let [;; e such that 2^(prec-1) <= n/d * 2^-e < 2^prec
@@ -276,13 +303,14 @@
                 (cond (>= (.bitLength m) (inc prec)) (recur (inc e))
                       (< (.bitLength m) prec) (recur (dec e))
                       :else e)))
+          e (if (and min-e (< e (long min-e))) (long min-e) e)
           [^BigInteger a ^BigInteger b] (q e)
           qr (.divideAndRemainder a b)
           ^BigInteger m (aget qr 0)
           ^BigInteger r (aget qr 1)
           c (.compareTo (.shiftLeft r 1) b)
           m (if (or (pos? c) (and (zero? c) (.testBit m 0))) (.add m BigInteger/ONE) m)]
-      (if (> (.bitLength m) prec) [(.shiftRight m 1) (inc e)] [m e]))))
+      (if (> (.bitLength m) prec) [(.shiftRight m 1) (inc e)] [m e])))))
 
 (defn- adjust-to-precision
   "APFloat's AdjustToPrecision: the digits (most significant first) cut to `fp` significant ones, rounding half up:
@@ -361,7 +389,9 @@
                   "f128" "_Float128" "f32x" "_Float32x" "f64x" "_Float64x" "q" "__float128" "w" "long double" nil)
                 (case sf "" "double" "f" "float" "l" "long double" "f16" "_Float16" "bf16" "__bf16" "f128" "__float128" "q" "__float128" "w" "long double" nil))]
         (when t
-          (let [[n d] (exact-value body)]
+          (let [;; (cpp-silent-1224: a place past every type's range clamped, clamp-body)
+                body (clamp-body body)
+                [n d] (exact-value body)]
             (case t
               ("double" "_Float64" "_Float32x")
               [(let [v (.doubleValue (BigDecimal. ^BigInteger n))
@@ -370,6 +400,6 @@
                t]
               "float" (let [[m e] (round-float n d)] [(apfloat-string m e 24) "float"])
               "_Float32" (let [[m e] (round-float n d)] [(apfloat-string m e 24) t])
-              ("_Float64x") (let [[m e] (round-to n d 64)] [(apfloat-string m e 64) t])
-              "long double" (let [[m e] (round-to n d 64)] [(apfloat-string m e 64) "long double"])
-              (let [[m e] (round-to n d 113)] [(apfloat-string m e 113) t]))))))))
+              ("_Float64x") (let [[m e] (round-to n d 64 -16445)] [(apfloat-string m e 64) t])
+              "long double" (let [[m e] (round-to n d 64 -16445)] [(apfloat-string m e 64) "long double"])
+              (let [[m e] (round-to n d 113 -16494)] [(apfloat-string m e 113) t]))))))))
