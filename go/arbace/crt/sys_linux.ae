@@ -3,6 +3,7 @@
 (in-ns 'go.arbace.crt) (go/file "sys_linux.go" :build ["//go:build linux"] :imports [
     [binary "encoding/binary"]
     [os "os"]
+    [runtime "runtime"]
     [strconv "strconv"]
     [strings "strings"]
     [syscall "syscall"]
@@ -51,6 +52,8 @@ pwrite and put back (the program's threads run one at a time).
         (set! n 0))
 
       (return n werr))))
+
+(go/const ^{:doc "hostLazy is whether hostAlloc's memory costs nothing until it is touched.\n"} hostLazy true)
 
 (go/func hostAlloc "hostAlloc is size zero bytes of the host's demand-zero memory (Reserve, queue 311): an anonymous private MAP_NORESERVE\nmapping, whose pages the host allocates at their first touch; nil when the host refuses it.\n" ^{:tag (slice byte)} [^uint64 size]
   (let [(values b err) (syscall/Mmap -1 0 (conv int size) (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON syscall/MAP_NORESERVE))]
@@ -287,12 +290,44 @@ review of b291726ef9, F6). Set when the program's flag changes (fcntl's F_SETFL,
 set-id and sticky ones too, less the host process's umask, which is the program's (hostUmask, hostSetUmask).
 " [^string path ^int gf ^int flags ^uint32 mode ^uint32 _] :results [(* os/File) error]
   (set! gf bit-or (hostFlags flags))
+  (when (!= (bit-and flags oDirectory) 0) ; F_GETFL's of a program that inherits it (hostGetfl)
+    (set! gf bit-or syscall/O_DIRECTORY))
   (switch
     (case [(== (bit-and flags oSync) oSync)]
       (set! gf bit-or syscall/O_SYNC))
     (case [(!= (bit-and flags oDsync) 0)]
       (set! gf bit-or syscall/O_DSYNC)))
   (os/OpenFile path gf (fileMode mode)))
+
+(go/func hostOpenFifo "hostOpenFifo opens a FIFO, never waiting for its other end (Sys.openFifo): O_NONBLOCK on the host's open, where a writer without
+a reader is ENXIO.
+" [^string path ^int gf ^int flags] :results [(* os/File) error]
+  (hostOpen path (bit-or gf syscall/O_NONBLOCK) flags 0 0))
+
+(go/func hostFifoHold "hostFifoHold is a path that names the FIFO at path itself, whatever becomes of that name (an O_PATH descriptor's in /proc; path where
+the host has none), and what ends it.
+" [^string path] :results [string (func [])]
+  (let [(values fd err) (syscall/Open path (bit-or 0x200000 syscall/O_CLOEXEC) 0)] ; O_PATH
+    (when (!= err nil)
+      (return path (fn [])))
+    (let [held (+ "/proc/self/fd/" (strconv/Itoa fd))]
+      (when [(values _ err) (os/Stat held)] (!= err nil)
+        (syscall/Close fd)
+        (return path (fn [])))
+      (return held (fn [] (syscall/Close fd))))))
+
+(go/func hostFifoWriter "hostFifoWriter is whether a writer has opened the FIFO since f, its reader, was (fifo_open's w_counter, which Linux shows to
+a reader opened with O_NONBLOCK): poll's POLLIN, or POLLHUP, which such a reader has only once a writer came and went; else a read's EAGAIN,
+which is 0 with no writer: a byte that comes between the two is b.
+" [^{:tag (* os/File)} f] :results [^bool came ^{:tag (slice byte)} b]
+  (when [(values ev ok) (hostPoll f 1)] (or (not ok) (!= ev 0))
+    (return true nil))
+  (let [b1 (make (slice byte) 1)
+        (values n err) (hostTryIO f true b1)]
+    (return (or (> n 0) (!= err nil)) (subslice b1 _ n))))
+
+(go/func hostMknod "hostMknod is the host's mknod of a file that is no device.\n" ^error [^string path ^uint32 mode]
+  (syscall/Mknod path mode 0))
 
 (go/func hostUmask "hostUmask is the host process's umask, which the program begins with as any process with its caller's: /proc's word for it, since
 umask(2) tells it only by changing it; without /proc (or before Linux 4.7), by umask(2) twice.
@@ -385,11 +420,13 @@ and true; false where the host gives no answer. A poll the host interrupted (EIN
     (when [err (syscall/Getrusage who ru)] (!= err nil)
       (return nil err))
 
+    (return (rusageWords ru) nil)))
+
+(go/func rusageWords "rusageWords is ru as struct rusage's 18 words.\n" ^{:tag (slice int64)} [^{:tag (* syscall/Rusage)} ru]
     (return (lit (slice int64) (conv int64 (.-Sec (.-Utime ru))) (conv int64 (.-Usec (.-Utime ru)))
               (conv int64 (.-Sec (.-Stime ru))) (conv int64 (.-Usec (.-Stime ru)))
               (.-Maxrss ru) (.-Ixrss ru) (.-Idrss ru) (.-Isrss ru) (.-Minflt ru) (.-Majflt ru) (.-Nswap ru)
-              (.-Inblock ru) (.-Oublock ru) (.-Msgsnd ru) (.-Msgrcv ru) (.-Nsignals ru) (.-Nvcsw ru) (.-Nivcsw ru))
-            nil)))
+              (.-Inblock ru) (.-Oublock ru) (.-Msgsnd ru) (.-Msgrcv ru) (.-Nsignals ru) (.-Nvcsw ru) (.-Nivcsw ru))))
 
 (go/func hostClock "hostClock is the host's clock id (clock_gettime), its errno when it has none.\n" [^int id] :results [^int64 sec ^int64 nsec ^error err]
   (let [ts (addr (lit syscall/Timespec))]
@@ -410,3 +447,110 @@ and true; false where the host gives no answer. A poll the host interrupted (EIN
         (return cerr))
 
       res)))
+
+(go/func hostWritable "hostWritable makes the file's mapping b (hostMapFile) writable, private or shared: the host's answer.\n" ^error [^{:tag (slice byte)} b]
+  (syscall/Mprotect b (bit-or syscall/PROT_READ syscall/PROT_WRITE)))
+
+(go/func hostMove "hostMove moves the pages of src, whole pages of hostAlloc's mapping, to dst, as many of another's, and leaves zeros at src, which stays mapped
+(MREMAP_DONTUNMAP): pages never touched cost nothing. false where the host does not (older than 5.7, larger pages): copy them.
+" ^bool [^{:tag (slice byte)} dst ^{:tag (slice byte)} src]
+  (when (== (len src) 0)
+    (return true))
+  (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_MREMAP (conv uintptr (conv unsafe/Pointer (addr (aget src 0)))) (conv uintptr (len src)) (conv uintptr (len src))
+                                         7 (conv uintptr (conv unsafe/Pointer (addr (aget dst 0)))) 0)] ; MAYMOVE, FIXED, DONTUNMAP
+    (== e 0)))
+
+(go/func hostAccess "hostAccess is the host's faccessat2 of f's own descriptor (AT_EMPTY_PATH), the mode mode.\n" ^error [^{:tag (* os/File)} f ^uint32 mode]
+  (let [^{:tag (array 1 byte)} none (zero (array 1 byte))
+        (values _ _ e) (syscall/Syscall6 439 (conv uintptr (hostFd f)) (conv uintptr (conv unsafe/Pointer (addr (aget none 0)))) (conv uintptr mode) 0x1000 0 0)]
+    (when (!= e 0)
+      (return e))
+    nil))
+
+(go/func hostRoom "hostRoom is whether the host would map size bytes with the protection prot and the program's MAP_NORESERVE among flags (its overcommit's
+answer): mapped, never touched, and unmapped.\n" ^bool [^uint64 size ^uint64 prot ^uint64 flags]
+  (let [fl (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON)]
+    (when (!= (bit-and flags 0x4000) 0)
+      (set! fl bit-or syscall/MAP_NORESERVE))
+    (let [(values b err) (syscall/Mmap -1 0 (conv int size) (conv int prot) fl)]
+      (when (!= err nil)
+        (return false))
+      (syscall/Munmap b)
+      (return true))))
+
+(go/func hostRes "hostRes is the host's clock_getres of the clock id, in nanoseconds (1 where it has none).\n" ^int64 [^int id]
+  (let [ts (addr (lit syscall/Timespec))]
+    (when [(values _ _ e) (syscall/Syscall syscall/SYS_CLOCK_GETRES (conv uintptr id) (conv uintptr (conv unsafe/Pointer ts)) 0)] (!= e 0)
+      (return 1))
+    (+ (* (conv int64 (.-Sec ts)) 1000000000) (conv int64 (.-Nsec ts)))))
+
+(go/func hostSync "hostSync is the host's sync(2).\n" []
+  (syscall/Sync))
+
+(go/func hostSysinfo "hostSysinfo is the host's struct sysinfo, its 112 bytes (every 64-bit Linux's).\n" [] :results [(slice byte) error]
+  (let [b (make (slice byte) 128)]
+    (when [(values _ _ e) (syscall/Syscall syscall/SYS_SYSINFO (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) 0 0)] (!= e 0)
+      (return nil e))
+    (return (subslice b _ 112) nil)))
+
+(go/func hostFutimens "hostFutimens is the host's utimensat of f's own descriptor (futimens): t as sysUtimens's.\n" ^error [^{:tag (* os/File)} f ^{:tag (array 4 int64)} t ^bool have]
+  (let [^{:tag unsafe/Pointer} p nil]
+    (when have
+      (set! p (conv unsafe/Pointer (addr (aget t 0)))))
+    (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr (hostFd f)) 0 (conv uintptr p) 0 0 0)] (!= e 0)
+      (return e))
+    nil))
+
+(go/func StdFile "StdFile is the runner's standard stream n for a program: a descriptor of its own of the same description, since Go ends the process at an EPIPE
+of its descriptors 1 and 2, whatever the program does with SIGPIPE. f itself when there is no room.\n" ^{:tag (* os/File)} [^{:tag (* os/File)} f]
+  (let [(values fd _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr (hostFd f)) syscall/F_DUPFD_CLOEXEC 3)]
+    (when (!= e 0)
+      (return f))
+    (os/NewFile fd (.Name f))))
+
+(go/func hostStd "hostStd is the runner's standard descriptor n for the program, a copy (StdFile); the runner's own 0 and 1 are /dev/null from then on, so that the
+program's close of its is the last (a pipe's reader sees the end, a writer EPIPE). 2 stays, for what the runner says of a fault. nil when there is
+no room for a copy.
+" ^{:tag (* os/File)} [^int n]
+  (let [own (aget (lit (array 3 (* os/File)) os/Stdin os/Stdout os/Stderr) n)
+        f (StdFile own)]
+    (when (== f own)
+      (return nil))
+    (when (< n 2)
+      (when [(values z err) (os/OpenFile os/DevNull os/O_RDWR 0)] (== err nil)
+        (syscall/Dup3 (hostFd z) n 0)
+        (syscall/CloseOnExec n)
+        (.Close z)))
+    f))
+
+(go/func hostInherited "hostInherited is the host descriptors above 2 the runner was started with: those not close-on-exec, which every one of Go's own is.\n" ^{:tag (slice int)} []
+  (let [^{:tag (slice int)} out nil
+        (values es err) (os/ReadDir "/proc/self/fd")
+        look (fn [^int n]
+               (let [(values fl _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr n) syscall/F_GETFD 0)]
+                 (when (and (== e 0) (== (bit-and fl syscall/FD_CLOEXEC) 0))
+                   (set! out (append out n)))))]
+    (if (== err nil)
+      (range [_ e es]
+        (when [(values n err) (strconv/Atoi (.Name e))] (and (== err nil) (> n 2))
+          (look n)))
+      (for [n 3] (< n 65536) (inc! n) ; no /proc
+        (look n)))
+    (return out)))
+
+(go/func hostGetfl "hostGetfl is F_GETFL of the host's descriptor n, x86-64's numbers: the access mode and the flags the program may see.\n" ^int [^int n]
+  (let [(values r _ e) (syscall/Syscall syscall/SYS_FCNTL (conv uintptr n) syscall/F_GETFL 0)
+        h (conv int r)
+        fl (bit-and h (bit-or 3 oAppend oNonblock 04010000 oNoatime oPath))]
+    (when (!= e 0)
+      (return 0))
+    (when (!= (bit-and h syscall/O_DIRECT) 0)
+      (set! fl bit-or oDirect))
+    (when (!= (bit-and h syscall/O_DIRECTORY) 0)
+      (set! fl bit-or oDirectory))
+    (let [large 0100000]
+      (when (== runtime/GOARCH "arm64")
+        (set! large 0400000))
+      (when (!= (bit-and h large) 0)
+        (set! fl bit-or oLargefile)))
+    fl))

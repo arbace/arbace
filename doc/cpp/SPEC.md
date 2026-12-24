@@ -787,6 +787,17 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   and `/usr/lib/llvm23/lib/clang/23/include` for clang); in C, CS32 (a) puts the compiler's directory first. The host data
   records both lists (`test/cpp/host/search-gxx.txt`, `search-clang.txt`). Which compiler's list the preprocessor uses is
   the oracle's: clang's, since the AST is clang's (proposal CP23).
+- **A named divergence, clang's dialect: `<stdfloat>`** (cpp-concepts-table-1223, the header census; built as recommended,
+  not ruled by the user). The code generator's native parser reads with clang's predefined macros
+  (`cpp/target/host/predefined/clang/STD.h`, `cpp/target/clang.edn`), as the oracle's AST was made with them, and clang 23.1.5
+  defines none of [basic.extended.fp]'s `__STDCPP_FLOAT16_T__`, `__STDCPP_FLOAT32_T__`, `__STDCPP_FLOAT64_T__`,
+  `__STDCPP_FLOAT128_T__`, `__STDCPP_BFLOAT16_T__` (none in `predefined/clang/c++23.h` or `gnu++23.h`), which g++ 15.2 and
+  `cpp/target/dialect.edn` define from C++23 on (`predefined/gxx/c++23.h`). So libstdc++'s `<stdfloat>` declares no
+  `std::float32_t` for our route, and a program that tests the macros takes the other branch: the census's `stdfloat.use`
+  (C++23, `#if defined(__STDCPP_FLOAT32_T__) && defined(__STDCPP_FLOAT64_T__)`) generates with the string
+  `"no float32_t/float64_t\n"` alone, where g++ prints `1.500 2.250`, `5.250` and `1`; clang++ answers as we do. Class:
+  clang's dialect, the program's own verdict that of clang, not a fault of the route; `<stdfloat>` included alone
+  (`stdfloat.inc`) generates.
 - **compiler-rt's public headers** (decision 97 (a), the user 2026-12-21; queue 890). The target tree's clang resource directory,
   the list's last entry, holds compiler-rt's public headers beside clang's own, so that `<sanitizer/asan_interface.h>` is found
   as clang finds it with compiler-rt installed. They are made from the same pinned llvm-project-23.1.5 tarball, as
@@ -1140,16 +1151,45 @@ wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven 
 
 What only names a reference or a pointer to a class makes no object of it, and is judged so (`test/cpp/codegen/named-types.cpp`).
 
+Of the standard headers, `<memory>`, `<any>` and `<map>` are compared whole with g++ (`hdr-memory.cpp`, `hdr-any-map.cpp`). Open, refused
+by name: `std::variant<int, std::string> v = "abc"` ("no viable function among 0") and `std::visit` (an `if constexpr` condition not
+evaluated); of `<tuple>`, compared in pieces, a program of `std::make_tuple`, `std::tuple_cat` and `std::apply` ("packs of different
+lengths in one expansion"). Not yet compared: `<optional>`, run only in one program with `<variant>`, and `<functional>` and `<chrono>`, whose programs
+had not been generated after 500 s on a loaded host.
+
+A member template defined outside its class is the declaration with its template parameters, constraints and signature, and a definition
+that fits none or several is refused by name (`member-template-definitions.cpp`, `template-definitions.cpp`); of two conversion function
+templates the more specialized one converts (`conversion-templates.cpp`); a constrained pack holds each argument to its concept,
+in templates and lambdas (`lambda-constraint.cpp`). A declaration's default arguments and `explicit(...)` are judged in its own
+parameters' names, whatever the definition calls them (`declaration-names.cpp`). A member outside a partial specialization is found by its
+qualifier after preprocessing; one that names no specialization declared before is refused, never the primary template's
+(`partial-outside.cpp`). A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
+Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
+constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
+
 The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
 of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
 Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivially_copyable` is 0 for a class whose copy constructor
 is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1); `__is_constructible(T)` is 1 for a class with a
 deleted destructor, and `__is_constructible(int[2], int)`, C++20's parenthesized aggregate, is 0.
 
-**Alignments.** A `#pragma pack` written in a header is not seen, in the header or after it (`pack(push, 1)` in one header and
-`pack(pop)` in another: 8 bytes for g++'s 5); one written in the main file holds in the headers it includes. A member less aligned than its
-type, by packed, `#pragma pack` or a typedef's lower `aligned`, is refused by name, as is an enumeration with an alignment of its own;
-`__attribute__((packed))` is refused so even where every member lies at a multiple of its alignment.
+**Alignments and pragmas.** `#pragma pack` is g++'s: a mark in the token stream where the directive or its `_Pragma` stands, in any file and in a macro's
+replacement or argument, so its state goes through a header and out of it. A class takes the limit in force at its `}`, a template's instances
+their definition's, and a base, a virtual base and the table pointer are lowered as a member is, an empty base not (cpp-pack-1223: a header's pack
+was dropped, a base's never applied; `test/cpp/selftest/static-asserts/packs.cpp`). A member, a base or a table pointer less aligned than its
+type, by packed, `#pragma pack` or a typedef's lower `aligned`, is refused by name by the code generator, as is an enumeration with an alignment of its own;
+`__attribute__((packed))` is refused so even where every member lies at a multiple of its alignment. Of the other pragmas, of any file
+(`test/cpp/selftest/pragmas/`): `redefine_extname` is refused by name, and `weak` of an alias or of a name the file does not define; `GCC error` is an error and a name
+`GCC poison` took is one where it is read after; `push_macro`, `pop_macro`, `once` and `#line` do what they do in g++; `GCC visibility`, `GCC diagnostic`,
+`#ident` and `scalar_storage_order` (which g++ has for C alone) change nothing in a program's meaning. A limit, in silence: `GCC target` defines no macro here (g++: `__AVX2__`
+after `target("avx2")`).
+
+**Class layouts are g++'s** where Itanium's text leaves a choice (cpp-pack-1223; test/cpp/selftest/static-asserts/attrs.cpp, 439 of g++ 15.2's numbers). `__attribute__((packed))`
+on a class packs its table pointer and every member that is POD for the layout or packed itself, no base; one member it cannot pack (a reference, another class) takes it from the
+table pointer. A primary base brings its own alignment, not a pointer's. A base or a member moved past an empty object of its type steps by its own alignment, not the lowered one
+(clang++ steps by the lowered one). A class is no POD, its tail reused by a derived class, when it declares a constructor, gives a member an initializer, has a [[no_unique_address]]
+member, or provides a destructor or a copy assignment (one defaulted where it is declared does not count). A [[no_unique_address]] member with virtual bases takes their bytes too.
+An empty class of alignas(8) has 8 bytes. A member's own packed on a type made of a template's argument, no pointer, is ignored.
 
 ## 16. Coverage
 

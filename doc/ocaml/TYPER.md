@@ -1017,7 +1017,8 @@ its rows in `test/ocaml/typer-repros/` (c42 to c47, and thirteen programs of `re
 - **A recursive alias in a declaration** (`type t = < m : 'a > as 'a`) was typed; the printing of its signature had no end.
   `Out_type.mark_loops` is applied to a declaration's types too.
 
-Named limits, each a wrong program accepted that `ocamlc` refuses, found beside these and not ported:
+Named limits, each a wrong program accepted that `ocamlc` refuses, found beside these and not ported (section 35 cures the last
+three, but for a declaration's constraints against its specification's):
 
 - an equation's type that leaves its case (`This instance of int is ambiguous`): `update_level`'s `get_scope` of a node;
 - `(module M) = m` where m's package type has variables (`The type of this packed module contains variables`, typemod.ml);
@@ -1050,4 +1051,90 @@ Rows: `typer-repros/c48_self_parameter`, `c49_tyvar_names`, `refused/self_parame
 Named limits: a type is accepted but printed with one expansion more or less than `ocamlc -i` (`('a it as 'a) it` for `'a it as 'a`,
 `< k : 'a > as 'a` for `'a jt as 'a`); a recursive class type with a constrained parameter (`class type ['a] node = object constraint
 'a = < key : int; .. > method next : 'a node option ... end`) is still refused, or has no end, when an object is coerced to it, or a
-`['self]` class names it, as before.
+`['self]` class names it, as before (cured: section 35).
+
+## 35. As built: the rules of classes (2026-12-23, branch `oi-class-1223`)
+
+OCaml's own tests of classes and objects (`testsuite/tests/typing-objects`, `typing-objects-bugs`), cut into 133 programs with the
+verdict of `ocamlc` 5.5.0 on each: 7 right ones were refused, two of them by a stack overflow, and 19 wrong ones accepted. Now 131 agree;
+the two others are named below. From typing/typeclass.ml, ctype.ml, typedecl.ml, typemod.ml, value_rec_check.ml:
+
+- **A class typed as `class_declaration` does** (typeclass.ae): the class's type, then its checks, in OCaml's order: the variables unbound in
+  it (`closed_class`: `Some type variables are unbound in this type`), those that cannot be generalized (`Non_generalizable_class`,
+  `lower_contravariant`), types of `[< A of t & u]` that do not agree (`collapse_conj_params`), the methods left virtual, the
+  class against its class type (`Includeclass`, `match_class_types`: `more_general` on the instance of the class type), an override of
+  nothing (`!`), and a use of the class in a `let` before its body (`check_recursive_class_bindings`).
+- **Self** (`class_structure`, `Env`'s `Val_unbound_self`, `Val_unbound_ancestor`, `Val_unbound_instance_variable`): self may not leave its
+  class nor be closed; its name, `super` and the instance variables are refused in the initial expression of another instance variable.
+- **A value of a recursive definition** (`Value_rec_check`, whole: valuerec.ae): the modes of use, Ignore to Dereference, of each name;
+  `let rec x = x + 1` and `class a = let x = new a in ...` are refused, which were accepted and lowered.
+- **Coercion** (`build_subtype`, `find_cltype_for_path`): the loops, the visited types and the levels of ctype.ml, so a class type with a
+  constrained parameter, its own name in its methods, is a target (a16 to a18 of section 34). In a scope of its own (a GADT case) one
+  unification shares its expansions (`fresh-memo`): it had no end where a class type names itself below another name.
+- **A method's polymorphic type** (`check_univars`, `instance_poly_fixed`, `fixed_type`): the body may not be less general, nor extend
+  the row that a universal variable closes. Two such types are unified over copies of generic nodes, so a universal variable is met by any
+  variable bound to a type that holds it; their universal variables are paired as they meet, a side each, whatever their order and number
+  (`unify_univar`: `< m : 'a 'b. 'a -> 'b -> 'a >` is `< m : 'a 'b. 'b -> 'a -> 'b >`).
+  A variant row that names one of them is universal too, without a name (typetexp's `row_context`: `'x. [< `Foo of 'x ] -> 'x`).
+  A name given inside to a type that holds one is the annotation's alone, an error when the definition has the name (`occur_univar`). A coercion goes under such types (`subtype`'s Tpoly cases), and takes a polymorphic method as a
+  monomorphic one by an instance of it.
+- **What is expansive** (`is_nonexpansive`, its cases one for one): a raise or an assertion is its argument (`{ f = lazy (raise Not_found) }`,
+  PR#4862; `{ f = assert false }`), an exception declared makes the expression expansive, one renamed does not. A polymorphic field's
+  pattern in a `let` of an expansive value: only the variables it shares with the value are lowered (`let { f; n } = g ()`).
+- **Type declarations** (`check_well_founded`, `check_regularity`, `closed_type_decl`): cyclic, irregular and unclosed ones.
+- **Names** (`Signature_names`): a type, a class, a module or a module type twice in a structure or a signature; an included one is hidden.
+- **`let module`** (`update_level`'s scope): a type of a local module does not leave it: `The type constructor L.t would escape its scope`;
+  a row's or an object's name of that module is forgotten, not refused.
+- Typing several programs in one process (`sigs`, what the round trip's types level runs), a program found the declarations of the one before
+  under identifiers stamped alike, and was refused, or had no end: `reset-modules!` now forgets them, and `reset-stamps!` the levels and the
+  weak variables' numbers. A stack overflow is answered by name (`Limit of the typer: ...`).
+- **An instance of the #-type for each coercion** (`hash-type-of`, found by the branch's review): the row of a class's #-type was one node
+  for the declaration and all its uses, bound by the first coercion to it: `(self :> s)`, `s` a class type naming itself, was refused, and
+  `#s` closed for the rest of the program.
+- **A polymorphic record field** (`type_label_exp`, `check_univars`): declared a polytype, its value may not be less general (`{ f = fun y ->
+  if true then x else y }` was accepted for `f : 'a. 'a -> 'a`: unsound), each use an instance, `let { f } = r` a general `f`; printed with
+  its quantifier, its variables named as OCaml names them.
+
+Rows: `test/ocaml/typer-repros/classes.txt`, small programs of our own, and `classes.tsv`, for each the verdict and the words of `ocamlc`
+and the typer's words where they differ; `run.bash` compares both. OCaml's 133 programs are not copied here: `objects.tsv` names them and
+`objects.bash` cuts them from the pinned tarball and compares the verdicts.
+
+A cycle's text starts at the type its check starts from. A definition's types are checked in the order `Btype`'s iterator reaches them (the
+parameters, the manifest, the kind, a type before what stands under it: `types.ae`'s `nodes`); until det-order-1224 the order was an identity
+map's, and the text another from one run to the next. The rows `cycle_*` hold it: of 12 runs of each on the old code 7, 10 and 10 gave
+other words than `ocamlc`'s first type. (In `cycle_constructor` `ocamlc` goes one expansion further round the cycle.)
+
+Named limits:
+
+- **unsound, a wrong program typed without a word that could crash compiled; open:**
+  - the inclusion of type declarations (Includecore.type_declarations) is not checked: `module M : sig type t = int val x : t end = struct type
+    t = string let x = "s" end`, and any difference of fields, constructors or parameters; nor is a declaration that re-exports another held to it (`type d = { x : int }
+    type e = d = { x : string }`, then a `d` taken as an `e`; `type u = t = B | A` over `A | B`; typing-misc's records.ml, phrases 017, another
+    arity, 020, `mutable` added, 023, `[@@unboxed]` added);
+  - a private row (`type t = private < x : int; .. >`, `private [> `A ]`) is unified through its manifest, where OCaml has an abstract row
+    `t#row`: a method or a tag that the type does not have is taken (`M.v#z`), and `(x : t) = (y : u)` is accepted (abstract_rows.000);
+  - variance: an annotation (`type +'a t = { mutable x : 'a }`, a class's, a signature's) is never checked, and a record or variant without a
+    mutable field is taken covariant whatever its fields' types, so a weak variable is generalized (`type 'a r = { c : 'a list ref }`, `let x = g ()
+    in x.c := [ 1 ]; x.c := [ "s" ]`);
+  - an existential type leaves its match: `type p = P : 'a -> p  let bad p = match p with P x -> x`, also by a `let`, an inline record's field or a
+    record's (its abstract type has no scope: a case is to be typed at a level of its own);
+- wrong programs accepted that were not seen to crash (the phrases of OCaml's typing-misc tests by number, counted from 001): a `'a.` annotation
+  whose variable the definition binds to a closed or a larger row (`let f : 'a. ([> `A ] as 'a) -> [ `A ] = fun x -> x`, error_messages.ml 006 to
+  009: `f `B` is then refused); a universal variable that leaves its scope in a comparison (`< a : 'a; b : 'a. 'a >` against
+  `< a : 'a; b : 'a >`, 003); a function not yet known applied with `?x:` and then with `~x:` (labels.ml 006,
+  007; the Lambda not looked at); a private record or constructor built (`type u = private { u : int }  let v = { u = 3 }`, records.ml 003); a polymorphic parameter taken as a monomorphic one, for its definition and its arguments alike (`let p : ('a. 'a -> 'a) -> int =
+  fun id -> id 3`, `p (fun x -> x + 1)`); a private abbreviation used as its manifest without a coercion (`private int` as an `int`,
+  `type t = private < x : int >  let f (x : t) = x#x`); a method whose whole type is a variable against `'a. 'a` (`(object method m = x end : < m :
+  'a. 'a >)`: the variable is bound to the polytype, and its uses are then refused); two equal polymorphic methods over an abbreviation with a constraint, which OCaml itself calls a known problem
+  (typing-poly/pr9603); a class's parameter that only its class type's own arguments name
+  (`class type ['a] s = object method t : 'a s end  class ['a] l = object (self) method t = (self :> 'a s) end`: OCaml, which unifies the two `s`
+  expanded, finds `'b s` with `'b` unbound);
+- right programs refused: a recursive module that names a class type or a class of its own group (`B.t` in A's class type, `new M.c` in M: "Unbound
+  type constructor"); two class types or rows that expand without end in different steps (`class type ['a] t = object method m : 'a t t end`, coerced;
+  a GADT's match on `(< m : 'a > as 'a)` against `(< m : < m : 'b > > as 'b)`), the typer's limit; from OCaml's typing-poly tests, a class whose
+  self has the type `#c`, `c`'s method polymorphic (`class d = object (_ : #c) method id x = x end`), a function's parameter of a polymorphic type
+  (`fun id -> id 3, id "three"` at `('a. 'a -> 'a) -> int * string`), and a match on a
+  tag its row does not have, which OCaml only warns of;
+- pr7284_bad is refused for a warning made an error by an attribute, not by the typer;
+- the printed signature names some types by another of their names than `ocamlc -i`, and prints a type an `include` hid (six rows of
+  `classes.tsv`).

@@ -13,7 +13,9 @@
 ;;   their run, :b2j-differs {:stdout ... :why ...} states it (its :status and :stderr-first-line when they differ too), which
 ;;   b2j's run is judged against when it misses the plain expectation (jv-loader-1220: line-numbers, a frame's line unavailable
 ;;   to the lifted forms; a run that meets the plain one passes, asking to drop the key);
-;; - the negative controls: each case's lifted run judged against the next case's loader run (where the two differ) must fail.
+;; - the negative controls: each case's lifted run judged against the next case's loader run (where the two differ) must fail;
+;; - every class lifted twice, in one process: the two texts equal (det-order-1224: an invokedynamic's two locals were named by the
+;;   runtime's counter, so the text moved with what had been lifted before).
 ;;
 ;;   EXE test/jvm/b2j/units.ae make DIR                 the cases and fixtures assembled into DIR/cases/NAME, DIR/fixtures/NAME
 ;;   EXE test/jvm/b2j/units.ae check DIR [NAME...]      run and judged; a line a case, the summary; exit 1 on a failure
@@ -24,6 +26,7 @@
 (ns jvm.b2j-units
   (:require [arbace.repr.jvm :as jvm]
             [arbace.repr.jvm.full :as full]
+            [arbace.jvm.b2j :as b2j]
             [arbace.string :as str]))
 
 (def case-dir "test/jvm/b2j/cases")
@@ -159,6 +162,14 @@
                 [:pass (str "b2j differs: " (:why d))]
                 (if (= :fail k2) [:fail (str w2 " (against :b2j-differs)")] v2))))))
 
+(defn- lifted-text "Class file f's lifted form as text, its metadata too." [f]
+  (binding [*print-meta* true *print-length* nil *print-level* nil] (pr-str (b2j/lift-class (jvm/slurp-bytes (str f))))))
+
+(defn- two-texts "The class files under DIR/KIND/NAME of names whose two lifts differ in their texts." [dir kind names]
+  (for [nm names ^java.io.File f (sort (file-seq (java.io.File. (str dir "/" kind "/" nm)))) :when (str/ends-with? (.getName f) ".class")
+        :when (not= (lifted-text f) (lifted-text f))]
+    (str nm "/" (.getName f))))
+
 (defn check [dir & only]
   (let [only (set only)
         pick (fn [ns] (if (seq only) (filter only ns) ns))
@@ -186,6 +197,7 @@
         fix-fails (filter #(= :fail (first (second %))) fix-vs)
         refused (filter #(= :refused (first (second %))) fix-vs)
         pending (filter #(= :pending (first (second %))) fix-vs)
+        moved (vec (concat (two-texts dir "cases" cases) (two-texts dir "fixtures" fixtures)))
         secs (fn [nm w] (format "%.2f" (double (:seconds (rc nm w)))))]
     (doseq [[nm why] case-vs]
       (println (if why "FAIL" "pass") "case" nm (str "(loader " (format "%.2f" (double (:seconds (runs [:case nm :loader])))) " s, b2j " (secs nm :b2j) " s)")
@@ -197,11 +209,12 @@
     (doseq [[nm [k why]] fix-vs]
       (println (case k :pass "pass" :refused "REFUSED" :pending "PENDING" :fail "FAIL") "fixture" nm (if why (str "- " why) "")))
     (doseq [[a b] bad-controls] (println "FAIL control:" a "lifted, judged against" b "'s loader run, passes"))
+    (println (if (seq moved) (str "FAIL lifted twice, two texts: " (str/join ", " moved)) "pass every class lifted twice: one text"))
     (println (str (- (count case-vs) (count case-fails)) " of " (count case-vs) " cases pass both ways; "
                   (- (count fix-vs) (count fix-fails) (count refused) (count pending)) " of " (count fix-vs) " fixtures pass, " (count pending) " pending, "
                   (count refused) " refused (classed), " (count fix-fails) " fail; "
                   (- (count controls) (count bad-controls)) " of " (count controls) " controls fail as they must"))
-    (System/exit (if (or (seq case-fails) (seq fix-fails) (seq bad-controls) (and (seq cases) (empty? controls) (> (count cases) 1))) 1 0))))
+    (System/exit (if (or (seq case-fails) (seq fix-fails) (seq bad-controls) (seq moved) (and (seq cases) (empty? controls) (> (count cases) 1))) 1 0))))
 
 (let [[verb dir & more] *command-line-args*]
   (case verb

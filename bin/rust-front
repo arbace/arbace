@@ -166,7 +166,8 @@
 #                          rust-refuse-1223's: an ambiguous name (E0659), a static not Sync (E0277), a binding an alternative lacks
 #                          (E0408), a lifetime that shadows one (E0496), an impl's item its trait lacks (E0407, E0437, E0438); a file's
 #                          expansion, resolution and, if these refuse nothing, collection, against its `//~ CODE` annotations (default test/rust/front/dup/*.rs; a file
-#                          with none must be accepted), seconds; --rustc (the oracle tier, by hand): rustc 1.99.1's errors of these codes
+#                          with none must be accepted; a `// rf: bodies` line: the bodies built and checked too, rust-refuse-2-1223, `codeless`
+#                          rustc's error without a code; `// rf: lines`: with --rustc by line and code alone), seconds; --rustc (the oracle tier, by hand): rustc 1.99.1's errors of these codes
 #                          too, their lines, columns and words equal to the front's
 #   bin/rust-front rust-diff [--bare | --shrink FILE.rs] [--seeds LO-HI] [--families F,...] [--per N] [--roads R,...]
 #                          rust-diff-1223: random Rust programs of one right answer against the pinned rustc (by hand; bin/lib/repr-rust/rust-diff):
@@ -359,6 +360,15 @@ capture_oracles() {
 front_files() {
   if [ $# -gt 0 ]; then echo "$@"; else ls "$root"/test/rust/synthetic/*.rs "$root"/test/rust/sample/*.rs "$root"/test/rust/eval/*.rs "$root"/test/rust/front/*.rs; fi
 }
+# rf_named VERB DIR SUFFIX NAME... (checks-left-1224): a *-check verb's programs are each held by DIR (NAME and SUFFIX), and
+# there is one: a run of no program, or of a name DIR does not hold, is no pass
+rf_named() {
+  local verb=$1 dir=$2 suf=$3 n st=0; shift 3
+  [ $# -gt 0 ] || { echo "   FAIL $verb: no program in $dir: nothing to judge" >&2; return 1; }
+  for n; do [ -e "$dir/$n$suf" ] || { echo "   FAIL $verb $n: named, and $dir holds no $n$suf" >&2; st=1; }; done
+  return $st
+}
+
 case ${1:-} in
   dup-check)
     # rust-dup-1222: the names given twice, against the files' annotations; --rustc: against rustc's own errors too
@@ -374,7 +384,7 @@ case ${1:-} in
         awk -v d="$d/split" '/^\/\/# / { f = d "/" $2 ".rs"; next } f { print > f }' "$f"
       else fs+=("$(realpath "$f")"); fi
     done
-    (cd "$root" && arbace_tool -m arbace.rust.front.dup-check "$std/std-names.edn" --print "$d/ours.txt" "${fs[@]}") > "$d/check.raw" 2>&1; st=$?
+    (cd "$root" && RF_SRC_DIR=$d/split RF_CHECK_TYPES=1 arbace_tool -m arbace.rust.front.dup-check "$std/std-names.edn" --print "$d/ours.txt" "${fs[@]}") > "$d/check.raw" 2>&1; st=$?
     grep -v -E '^Reflection warning|recur arg|^Auto-boxing' "$d/check.raw"
     [ "$st" = 0 ] || exit 1
     if [ "$orc" = 1 ]; then
@@ -386,6 +396,14 @@ case ${1:-} in
         pf=""; grep -q '^#!\[no_std\]' "$f" && pf="-C panic=abort"
         (ulimit -v 8000000; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
         if [ -s "$d/$n.rustc.json" ] && ! grep -q "//~" "$f"; then echo "   FAIL dup $n: rustc refuses it: $(head -c 300 "$d/$n.rustc.json")"; exit 1; fi
+        # (rust-refuse-2-1223: a `// rf: lines` program, one error a line: rustc's lines and codes against the annotations, its words its own)
+        if grep -q '^// rf: lines$' "$f"; then
+          diff <(awk '{ l = $0; while (match(l, /\/\/~ [A-Za-z0-9]+/)) { print FNR " " substr(l, RSTART + 4, RLENGTH - 4); l = substr(l, RSTART + RLENGTH) } }' "$f" | sort) \
+               <(sed -n -E 's/.*"rendered":"error(\[(E[0-9]+)\])?: (([^\\]|\\[^n])*)\\n +--> [^ ]*:([0-9]+):[0-9]+\\n.*/\5 \2/p' "$d/$n.rustc.json" | sed 's/ $/ codeless/' | sort) > "$d/diff.txt" ||
+            { echo "   FAIL dup $n: the annotations (<) against rustc's (>)"; cat "$d/diff.txt"; exit 1; }
+          echo "dup-check: $n: rustc's $(grep -c '//~' "$f") lines and codes as annotated"
+          sed -i "/^$n /d" "$d/ours.txt"; continue
+        fi
         # rustc's resolutions of the `//= ` lines, when the helper is built (bin/repr-rust)
         if grep -q '^//= ' "$f" && [ -x "$helper" ]; then
           (ulimit -v 8000000; "$helper" rustc --resolve "$d/$n.res" -- --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf -o "$d/$n.rmeta" "$f") > "$d/$n.rsdump.log" 2>&1
@@ -407,7 +425,9 @@ case ${1:-} in
     if [ ${#names[@]} -eq 0 ]; then
       names=($(cd "$work/front" && ls *.res.edn | sed 's/\.res\.edn$//'))
     fi
-    cd "$root" && arbace_tool -m arbace.rust.front.resolve-check "$work/front" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+    rf_named resolve-check "$work/front" .res.edn "${names[@]}" || exit 1
+    cd "$root" && arbace_tool -m arbace.rust.front.resolve-check "$work/front" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   hir-check)
     # RF6: arbace.rust.front.lower and arbace.rust.front.hir-pretty against rustc's -Zunpretty=hir (front-oracles first)
     shift
@@ -417,7 +437,9 @@ case ${1:-} in
     if [ ${#names[@]} -eq 0 ]; then
       names=($(cd "$work/front" && ls *.hir.txt | sed 's/\.hir\.txt$//'))
     fi
-    cd "$root" && arbace_tool -m arbace.rust.front.hir-check "$work/front" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+    rf_named hir-check "$work/front" .hir.txt "${names[@]}" || exit 1
+    cd "$root" && arbace_tool -m arbace.rust.front.hir-check "$work/front" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   collect-check)
     # RF7: arbace.rust.front.collect over arbace.rust.front.lower's HIR against the helper's --iface (front-oracles first)
     shift
@@ -429,7 +451,9 @@ case ${1:-} in
     if [ ${#names[@]} -eq 0 ]; then
       names=($(cd "$dir" && ls *.iface.edn | sed 's/\.iface\.edn$//'))
     fi
-    cd "$root" && arbace_tool -m arbace.rust.front.collect-check "$dir" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+    rf_named collect-check "$dir" .iface.edn "${names[@]}" || exit 1
+    cd "$root" && arbace_tool -m arbace.rust.front.collect-check "$dir" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   typeck-check)
     # RF9: arbace.rust.front.typeck over RF7's collection against the helper's --typeck (front-oracles first)
     shift
@@ -442,7 +466,9 @@ case ${1:-} in
     if [ ${#names[@]} -eq 0 ]; then
       names=($(cd "$dir" && ls *.tc.edn | sed 's/\.tc\.edn$//'))
     fi
-    cd "$root" && arbace_tool -m arbace.rust.front.typeck-check "$dir" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+    rf_named typeck-check "$dir" .tc.edn "${names[@]}" || exit 1
+    cd "$root" && arbace_tool -m arbace.rust.front.typeck-check "$dir" "${ours[@]}" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   crates)
     # RF7 on ordinary crates: each crate directory's src/lib.rs (its Cargo.toml's edition, no features) through the helper's
     # --expanded, --resolve and --iface into .tmp/rust-front/crates/NAME.*, NAME.src naming the root file; then collect-check
@@ -590,7 +616,9 @@ case ${1:-} in
     fi
     names=("$@")
     if [ ${#names[@]} -eq 0 ]; then names=($(cd "$bd" && ls -d */ | tr -d /)); fi
-    cd "$root" && arbace_tool -m arbace.rust.front.build-check "$fd" "$bd" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+    rf_named build-check "$bd" / "${names[@]}" || exit 1
+    cd "$root" && arbace_tool -m arbace.rust.front.build-check "$fd" "$bd" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   front-oracles) shift; front_oracles $(front_files "$@") ;;
   capture-oracles) shift; capture_oracles $(front_files "$@") ;;
   capture-check)
@@ -599,7 +627,9 @@ case ${1:-} in
     if [ "${1:-}" = --records ]; then shift; fd=$(records_front) || exit 1; fi
     names=("$@")
     if [ ${#names[@]} -eq 0 ]; then names=($(cd "$fd" && ls *.cap.edn | sed 's/\.cap\.edn$//')); fi
-    cd "$root" && arbace_tool -m arbace.rust.front.capture-check "$fd" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+    rf_named capture-check "$fd" .cap.edn "${names[@]}" || exit 1
+    cd "$root" && arbace_tool -m arbace.rust.front.capture-check "$fd" "${names[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   mono-check)
     # RFP23 (c): arbace.rust.front.mono's native facts (items, symbols, callees and their locations, function constants', statics'
     # and lang items' symbols, layouts) against the pack rust-front-mono's record, entry by entry (MONO_VERBOSE=1: each
@@ -1041,7 +1071,8 @@ case ${1:-} in
     libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
     rf_libsrc_take || { echo "std-rows: no $libsrc (bin/repr-rust src-take)"; exit 1; }
     built=()
-    if [ "${1:-}" = --record ]; then build_oracles "$root/test/rust/diff/stdrows.rs" || exit 1; built=("$work/built"); fi
+    if [ "${1:-}" = --record ]; then build_oracles "$root/test/rust/diff/stdrows.rs" || exit 1; built=("$work/built")
+      if grep -q '^error' "$work/built/stdrows.log" 2>/dev/null; then echo "std-rows: rustc refuses stdrows.rs, nothing recorded ($work/built/stdrows.log)"; exit 1; fi; fi
     cd "$root" && BUILD_PASS=SimplifyCfg-pre-optimizations RF_SRC_DIR=$root/test/rust/diff RF_MONO_LIB=$libsrc GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.std-rows "$fd" "$root/test/rust/diff/stdrows.mir" "${built[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$' ;;
   mir-diff)
     # rust-front-diff-1223: random std programs (test/rust/diff/gen.py), each body of ours, built as build-run builds it, against rustc's MIR
@@ -1165,7 +1196,9 @@ case ${1:-} in
   expand-check)
     shift
     [ -s "$work/front/std-names.edn" ] || front_oracles
-    cd "$root" && arbace_tool -m arbace.rust.front.expand-check "$work/front" "$work/front/std-names.edn" $(front_files "$@") 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' ;;
+    for f in "$@"; do [ -f "$f" ] || { echo "   FAIL expand-check $f: no such file" >&2; exit 1; }; done
+    cd "$root" && arbace_tool -m arbace.rust.front.expand-check "$work/front" "$work/front/std-names.edn" $(front_files "$@") 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   corpus)
     files=$(ls "$root"/test/rust/synthetic/*.rs "$root"/test/rust/sample/*.rs "$root"/test/rust/eval/*.rs)
     oracles $files
@@ -1186,6 +1219,7 @@ case ${1:-} in
     if [ ${#names[@]} -eq 0 ]; then
       names=($(cd "$work/oracles" && ls *.mir.txt | sed 's/\.mir\.txt$//'))
     fi
+    rf_named mir-check "$work/oracles" .mir.txt "${names[@]}" || exit 1
     cd "$root" && arbace_tool -m arbace.rust.front.mir-check "$work/oracles" "${names[@]}" ;;
   run)
     # RF3, bin/rsi run --front mir: a program through the helper's mono items (rustc's collector, for now), arbace.rust.back.codegen's

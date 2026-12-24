@@ -32,7 +32,9 @@
 (go/type jmpTarget (struct
     ^{:line 33 :tag (* Frame)} fr
     ^{:line 34 :tag Ctl} code
-    ^{:line 35 :tag uint64} sp))
+    ^{:line 35 :tag uint64} sp
+    ^{:tag uint64 :doc "mask is the signal mask sigsetjmp saved, when it was asked to (saved).\n"} mask
+    ^{:tag bool} saved))
 
 
 (go/type longjmpPanic (struct
@@ -125,6 +127,22 @@
         (ai 0)))))
 
 
+(go/func sigsetjmp "sigsetjmp is setjmp, the signal mask saved too when its second argument is not 0, and put back when a longjmp or siglongjmp
+returns here, before it does, the signals that unblocks delivered (musl's sigsetjmp_tail; crt-fifo-1223: the mask stayed the handler's, so a
+second timeout's signal never came).
+" ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} args]
+  (let [again (.-sjResume (.-Top t))
+        r (setjmp t args)
+        j (aget (.-jmps (.-P t)) (.Load64 (.-M t) (conv uint64 (.-I (aget args 0)))))
+        s (.-Sys (.-P t))]
+    (when (and (!= j nil) (> (len args) 1))
+      (if again
+        (when (.-saved j)
+          (.SetMask s (.-mask j)))
+        (set! (values (.-mask j) (.-saved j)) (values (.Mask s) (!= (conv int32 (.-I (aget args 1))) 0)))))
+    (return r)))
+
+
 ^{:go/end 135} (go/func longjmp ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} args]
   (let [tok (.Load64 (.-M t) (conv uint64 (.-I (aget args 0))))
       ^{:line 129} v (bit-and (.-I (aget args 1)) 0xffffffff)]
@@ -163,8 +181,11 @@
 
 
 ^{:go/end 176} (go/func init []
-  (range [_ n (lit (slice string) "setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp" "__builtin_setjmp")]
+  (range [_ n (lit (slice string) "setjmp" "_setjmp" "__builtin_setjmp")]
     (aset Natives n setjmp))
+
+  (range [_ n (lit (slice string) "sigsetjmp" "__sigsetjmp")]
+    (aset Natives n sigsetjmp))
 
   (aset Natives "__arbace_goto_mark" gotoMark)
 
@@ -192,10 +213,13 @@
     (aset Natives "__restore_rt" ^{:go/end 166} (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a] (ai 0)))
     (aset Natives "_init" ^{:go/end 167} (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a] (ai 0)))
     (aset Natives "_fini" ^{:go/end 168} (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a] (ai 0)))
-    (aset Natives "sqrt" (f1 math/Sqrt))
+    (aset Natives "sqrt" (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a]
+        (when (.-FpFlags (.-P t))
+          (return (lit Arg :K \f :F (crt/XSqrt (.-F (aget a 0))))))
+        (return (lit Arg :K \f :F (math/Sqrt (.-F (aget a 0)))))))
     (aset Natives "fabs" (f1 math/Abs))
     (aset Natives "__builtin_trap" ^{:go/end 173} (fn ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a]
-        (panic (addr (lit crt/Fault :Sig crt/SIGILL :Msg "__builtin_trap")))))
+        (panic (addr (lit crt/Fault :Sig crt/SIGILL :Msg "__builtin_trap" :Own true)))))
 
     (aset Natives "__builtin_unreachable" (aget Natives "__builtin_trap"))
     ;; <fenv.h> (queue 522): musl's generic src/fenv/fenv.c replaced (arbace.c.musl's native-replaced) by the software
@@ -371,6 +395,9 @@
             (let [estr (append (lit (slice byte) (conv byte (+ t 15)) sign) (spread es))]
               (while true
                 (let [x (conv int y)]
+                  ;; the digit's conversion of a long double to int
+                  (when (!= (conv float64 x) y)
+                    (set! inexact true))
                   (set! s (append s (bit-or (aget xd x) (conv byte (bit-and t 32)))))
                   (set! y (conv float64 (* 16 (- y (conv float64 x)))))
                   (when (and (== (len s) 1) (or (!= y 0) (> p 0) (!= (bit-and fl 8) 0)))

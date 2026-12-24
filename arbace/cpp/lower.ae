@@ -359,6 +359,51 @@
                   v (if (< (.scale v) 0) (.setScale v 0) v)]
               (if neg (list '- (list 'lit 'long-double v)) (list 'lit 'long-double v))))))
 
+(defn dec-scale
+  "A decimal constant's text (LLVM's [-+]?D+(.D*)?([eE][-+]?D+)?): nil when every digit of its significand is 0, else the power of
+  ten of its first digit that is not, a BigInteger read from the text alone (x87-inf-1224: BigDecimal throws \"Exponent
+  overflow\" on an exponent outside an int, `float 1.0e-2147483649`, which LLVM 23 refuses as underflowed)."
+  [^String text]
+  (let [[_ ip fp ex] (re-matches #"[-+]?([0-9]+)(?:\.([0-9]*))?(?:[eE]([-+]?[0-9]+))?" text)
+        _ (when-not ip (throw (ex-info (str "dec-scale: not a decimal constant: " text) {})))
+        ds (str ip fp)
+        i (loop [i 0] (cond (= i (count ds)) nil (= \0 (.charAt ^String ds (int i))) (recur (inc i)) :else i))]
+    (when i
+      (.add (if ex (BigInteger. ^String (if (str/starts-with? ex "+") (subs ex 1) ex)) BigInteger/ZERO)
+            (BigInteger/valueOf (- (count ip) 1 (long i)))))))
+
+(defn decimal-value
+  "A float's or a double's decimal constant converted at its type t ('float or 'double), rounded once, as LLVM 23's parser converts
+  it: its double, or :overflow (an infinity) or :underflow (0 of a significand that is not), each of which LLVM refuses
+  (\"floating-point constant overflowed type\", \"underflowed type\"). A power of ten past 400 either way decides alone, never
+  parsed (dec-scale; x87-inf-1224); a significand of zeros is 0 whatever its exponent, as LLVM's."
+  [^String text t]
+  (let [s (dec-scale text)]
+    (cond (nil? s) (if (str/starts-with? text "-") -0.0 0.0)
+          (pos? (.compareTo ^BigInteger s (BigInteger/valueOf 400))) :overflow
+          (neg? (.compareTo ^BigInteger s (BigInteger/valueOf -400))) :underflow
+          :else (let [d (if (= t 'float) (double (Float/parseFloat text)) (Double/parseDouble text))]
+                  (cond (Double/isInfinite d) :overflow (zero? d) :underflow :else d)))))
+
+(def ^:private fp80-limits
+  ;; [the least magnitude that rounds to an infinity, the greatest that rounds to 0] of x87's extended format, exact: its
+  ;; largest value (2^64 - 1) * 2^16320 and half its unit (2^65 - 1) * 2^16319, a tie rounding up (to even, past the largest);
+  ;; half the least subnormal 2^-16446, a tie rounding to 0 (to even)
+  (delay (let [two (BigInteger/valueOf 2)]
+           [(.multiply (java.math.BigDecimal. (.subtract (.shiftLeft BigInteger/ONE 65) BigInteger/ONE)) (java.math.BigDecimal. (.pow two 16319)))
+            (.divide java.math.BigDecimal/ONE (java.math.BigDecimal. (.pow two 16446)))])))
+
+(defn fp80-range
+  "a9a3's X1 on x87-inf-1224: whether the magnitude a (a BigDecimal, at least 0) of an x86_fp80 decimal constant rounds to an
+  infinity (:overflow) or to 0 from a value that is not (:underflow), as LLVM 23 refuses it (\"overflowed type\", \"underflowed
+  type\"): decided by the value after rounding, not by its power of ten alone (1.2e4932 and 1.0e-4951 have the powers of finite
+  ones); nil otherwise."
+  [^java.math.BigDecimal a]
+  (let [[^java.math.BigDecimal hi ^java.math.BigDecimal lo] @fp80-limits]
+    (cond (zero? (.signum a)) nil
+          (>= (.compareTo a hi) 0) :overflow
+          (<= (.compareTo a lo) 0) :underflow)))
+
 (defn fp-lit
   "A floating constant's C expression (`text`: LLVM's spelling)."
   [^String text t]
@@ -375,8 +420,13 @@
                        ;; LLVM 23's NaN with a payload, `+nan(0x1)` (the payload less the quiet bit; rust-front's codegen
                        ;; writes it, fp-form): the builtin with the payload's text, as the hex spelling's below (K2's G4; ci's
                        ;; __builtin_nan drops the payload today, a NaN all the same)
+                       ;; A payload wider than the type's fraction less the quiet bit, or a signaling one of 0, is refused by name
+                       ;; (as LLVM's parser and the direct road's fp-bits do), never handed to the builtin to cut (ad027's note 2)
                        (and (re-matches #"s?nan\(0x[0-9A-Fa-f]+\)" k) (#{"float" "double"} tn))
-                       (let [[_ s p] (re-matches #"(s?)nan\((0x[0-9A-Fa-f]+)\)" k)]
+                       (let [[_ s p] (re-matches #"(s?)nan\((0x[0-9A-Fa-f]+)\)" k)
+                             pl (BigInteger. ^String (subs p 2) 16)]
+                         (when (or (> (.bitLength pl) (if (= tn "float") 22 51)) (and (= s "s") (zero? (.signum pl))))
+                           (refuse :float-format "the NaN " text " (a payload a " tn " cannot hold)"))
                          (list (symbol (str "__builtin_nan" s sfx)) p))
                        :else (refuse :float-format "the NaN " text))]
         (if neg (list '- body) body))
@@ -390,27 +440,62 @@
       ;; a decimal x86_fp80 constant (clang writes one whose shortest decimal is exact): the decimal as gcc's long double
       ;; literal, not through a double (1e-4000 has no double)
       (and (= tn "x86_fp80") (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
-      (let [v (java.math.BigDecimal. text)]
+      (let [s (dec-scale text)
+            ;; x87-inf-1224: a power of ten no x86_fp80 reaches (its largest 1.19e4932, its least subnormal 3.65e-4951) refused by
+            ;; name, as LLVM refuses it, before BigDecimal (which throws on an exponent outside an int)
+            _ (when (and s (pos? (.compareTo ^BigInteger s (BigInteger/valueOf 4932))))
+                (refuse :float-format "the x86_fp80 constant " text " (it overflows an x86_fp80)"))
+            _ (when (and s (neg? (.compareTo ^BigInteger s (BigInteger/valueOf -4951))))
+                (refuse :float-format "the x86_fp80 constant " text " (it underflows an x86_fp80)"))
+            v (if s (java.math.BigDecimal. text) java.math.BigDecimal/ZERO)
+            ;; a9a3's X1: inside those powers, by the value after rounding (fp80-range); the powers above are BigDecimal's guard
+            _ (case (fp80-range (.abs v))
+                :overflow (refuse :float-format "the x86_fp80 constant " text " (it overflows an x86_fp80)")
+                :underflow (refuse :float-format "the x86_fp80 constant " text " (it underflows an x86_fp80)")
+                nil)]
         (cond (zero? (.signum v)) (if (str/starts-with? text "-") '(- (lit long-double 0.0)) '(lit long-double 0.0))
               (neg? (.signum v)) (list '- (list 'lit 'long-double (.abs v)))
               :else (list 'lit 'long-double v)))
       (re-matches #"0x[KLMHR].*" text) (refuse :float-format "the constant " text)
       :else
-      (let [d (if (str/starts-with? text "0x") (Double/longBitsToDouble (.longValue (BigInteger. (subs text 2) 16))) (Double/parseDouble text))
-            neg (or (< d 0.0) (and (= d 0.0) (neg? (Math/copySign 1.0 d))))
-            ad (Math/abs d)
+      (let [hex? (str/starts-with? text "0x")
             ct ({"float" 'float "double" 'double "x86_fp80" 'long-double} tn)
             _ (when-not ct (refuse :float-type "the type " tn))
+            ;; a float's decimal is rounded once to the nearest float, as LLVM 23's parser converts it at the type ("permit
+            ;; inexact literals"; clang writes 0.8f as 8.000000e-01), never through a double; one that overflows to an infinity
+            ;; or underflows to 0 is refused by name, as LLVM refuses it (a80665d's F1)
+            ;; x87-inf-1224: a double's too, and an exponent of any size (decimal-value)
+            d (cond hex? (Double/longBitsToDouble (.longValue (BigInteger. (subs text 2) 16)))
+                    (and (#{'float 'double} ct) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
+                    (let [v (decimal-value text ct)]
+                      (case v
+                        :overflow (refuse :float-format "the " tn " constant " text " (it overflows a " tn ")")
+                        :underflow (refuse :float-format "the " tn " constant " text " (it underflows a " tn ")")
+                        v))
+                    :else (Double/parseDouble text))
+            neg (or (< d 0.0) (and (= d 0.0) (neg? (Math/copySign 1.0 d))))
+            ad (Math/abs d)
+            ;; a float's constant by a double's 16 hex digits is a double a float holds exactly (LLVM's lexer refuses another,
+            ;; inexact): a NaN's low 29 bits 0, any other value the same after a float; refused by name, never cut to the float
+            ;; (ad027's note 2)
+            _ (when (and (= ct 'float) hex?
+                         (if (Double/isNaN d)
+                           (not (zero? (bit-and (Double/doubleToRawLongBits d) 0x1fffffff)))
+                           (not= d (double (.floatValue (Double/valueOf d))))))
+                (refuse :float-format "the float constant " text " (a double a float cannot hold)"))
             body (cond
-                   ;; a NaN by its payload (a constant expression, also in static initializers)
+                   ;; a NaN by its payload (a constant expression, also in static initializers); a float's by its own builtin,
+                   ;; its payload the float's (llvm-direct-cures-1223: a double's converted to float had quieted a signaling one)
                    (Double/isNaN d) (let [bits (Double/doubleToRawLongBits d)
-                                          payload (bit-and bits 0x7ffffffffffff)
+                                          f? (= ct 'float)
+                                          payload (if f? (bit-and (unsigned-bit-shift-right bits 29) 0x3fffff) (bit-and bits 0x7ffffffffffff))
                                           quiet (bit-test bits 51)]
-                                      (list (if quiet '__builtin_nan '__builtin_nans) (str "0x" (Long/toHexString payload))))
+                                      (list (symbol (str (if quiet "__builtin_nan" "__builtin_nans") (when f? "f")))
+                                            (str "0x" (Long/toHexString payload))))
                    (Double/isInfinite ad) '(__builtin_inf)
                    (= ct 'double) ad
                    :else (list 'lit ct ad))
-            body (if (and (Double/isNaN d) (not= ct 'double)) (list 'conv ct body) body)]
+            body (if (and (Double/isNaN d) (not= ct 'double) (not= ct 'float)) (list 'conv ct body) body)]
         (if (or (and neg (not (Double/isNaN d))) (and (Double/isNaN d) (neg? (Double/doubleToRawLongBits d)))) (list '- body) body)))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1268,6 +1353,20 @@
         (vec (map-indexed (fn [i k] (list 'set! (lane res i) (if (< k n) (lane ea k) (lane eb (- k n))))) ks)))
       :else nil)))
 
+(def ^:private harmless-bundles
+  "The operand bundles that change nothing a run of ci observes (llvm-silent-1224, R2; LangRef's \"Operand Bundles\"): deopt
+  (the state a deoptimization would read), funclet (Windows' pads, refused elsewhere), the assume bundles (align, nonnull,
+  dereferenceable, separate_storage, cold, ignore, noundef: facts, UB when false) and convergencectrl. Not kcfi:
+  the indirect call's check of its callee's !kcfi_type, which traps on a mismatch (llc's compare and ud2), a check neither
+  road makes, so a mismatched call ran; refused with the others (its review's F1)."
+  #{"deopt" "funclet" "align" "nonnull" "dereferenceable" "separate_storage" "cold" "ignore" "noundef" "convergencectrl"})
+
+(defn unknown-bundle
+  "The tag of a call's first operand bundle (its :bundles, [[TAG ARG...] ...]) that is not harmless, or nil (llvm-silent-1224,
+  R2: clang.arc.attachedcall, ptrauth, preallocated, gc-live and every other were dropped by both roads)."
+  [bundles]
+  (some (fn [b] (let [t (first b)] (when-not (harmless-bundles t) t))) bundles))
+
 (defn- call-stmts
   "A call's or an invoke's statements."
   [x res]
@@ -1278,6 +1377,7 @@
         empty-asm (and (seq? callee) (= (first callee) 'asm) (= "" (second callee)) (= rt 'void))
         ;; an empty template with no outputs is a compiler barrier (`asm volatile("" : : "rm"(x))`): nothing at -O0
         _ (when (and (seq? callee) (= (first callee) 'asm) (not empty-asm)) (refuse :inline-asm "inline assembly"))
+        _ (when-let [b (unknown-bundle (:bundles o))] (refuse :bundle "the operand bundle " (pr-str b)))  ; llvm-silent-1224, R2
         _ (when-let [c (and gname (get refused-externals gname))] (refuse c "calls " gname))
         cres (when (and res (not= rt 'void)) res)]
     (cond
@@ -1317,6 +1417,15 @@
                  (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))]
                    (set (keep-indexed (fn [i a] (when (and (< i fixed) (= 'i32 (first a)) (not (param-attr a :byval))) i)) args))))
             arg-exprs (if (seq sx) (vec (map-indexed (fn [i e] (if (sx i) (list 'conv 'int e) e)) arg-exprs)) arg-exprs)
+            ;; llvm-silent-1224 (W5): a variadic argument of fewer than 32 bits marked signext goes out sign-extended, as the
+            ;; attribute asks the caller (LangRef's "Parameter Attributes", x86-64's ABI: to 32 bits), an int; held unsigned, a
+            ;; printf's %d of i8 signext -1 had read 255
+            arg-exprs (if variadic
+                        (let [fixed (count (remove #{'&} (nth ty 2)))]
+                          (vec (map-indexed (fn [i e] (let [a (nth args i) w (int-bits (first a))]
+                                                        (if (and (>= i fixed) w (< (long w) 32) (some #{:signext} a)) (list 'conv 'int (sval e w)) e)))
+                                            arg-exprs)))
+                        arg-exprs)
             fexpr (if direct
                     (:c info)
                     (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))
@@ -1824,19 +1933,38 @@
 
 (defn- dl-parse
   "The ABI alignments (bits) of a data layout string's specifications over LLVM's defaults: {:i {width align} :f {...} :v {...}
-  :ptr [size align]}."
+  :ptr [size align]}; and (llvm-silent-1224, its W1-W4 and R4) :big (E, big-endian), :a (an aggregate's ABI alignment, a:N),
+  :as {N size} (each pN's pointer size, the last of an address space winning, as LLVM's), :named {\"A\" N \"G\" N \"P\" N} (the
+  alloca's, the globals' and the program's address spaces, 0 when absent) and :other (each specification read here that is
+  none of these nor one that changes no layout ci observes: e, m:, S, n, F, ni:)."
   [^String s]
   (let [num (fn [x] (when x (Long/parseLong (re-find #"[0-9]+" x))))]
     (reduce (fn [m tok]
               (let [[k & ns] (str/split tok #":")]
                 (cond
-                  (#{"p" "p0"} k) (assoc m :ptr [(num (first ns)) (num (second ns))])
+                  (= "" tok) m
+                  (#{"p" "p0"} k) (-> m (assoc :ptr [(num (first ns)) (num (second ns))]) (assoc-in [:as 0] (num (first ns))))
+                  (re-matches #"p[0-9]+" k) (assoc-in m [:as (num k)] (num (first ns)))
                   (re-matches #"i[0-9]+" k) (assoc-in m [:i (num k)] (num (first ns)))
                   (re-matches #"f[0-9]+" k) (assoc-in m [:f (num k)] (num (first ns)))
                   (re-matches #"v[0-9]+" k) (assoc-in m [:v (num k)] (num (first ns)))
-                  :else m)))
-            {:i {8 8 16 16 32 32 64 32} :f {16 16 32 32 64 64 128 128} :v {} :ptr [64 64]}
+                  (= "E" tok) (assoc m :big true)
+                  (= "e" tok) (dissoc m :big)
+                  (re-matches #"a[0-9]*" k) (assoc m :a (or (num (first ns)) 0))
+                  (re-matches #"[AGP][0-9]+" tok) (assoc-in m [:named (subs tok 0 1)] (num tok))
+                  (or (#{"m" "ni"} k) (re-matches #"S[0-9]+|n[0-9:]+|F[in][0-9]+" tok)) m
+                  :else (update m :other (fnil conj []) tok))))
+            {:i {8 8 16 16 32 32 64 32} :f {16 16 32 32 64 64 128 128} :v {} :ptr [64 64] :named {"A" 0 "G" 0 "P" 0}}
             (str/split s #"-"))))
+
+(defn dl-space
+  "The address space a pointer type's or an `:addrspace`'s X names under the data layout string dl (llvm-silent-1224, W4): N
+  itself, or a symbolic one (repr/llvm keeps addrspace(\"A\") as the string) as LLParser resolves it, A, G or P by the layout
+  (0 when it names none); nil for another name."
+  [^String dl x]
+  (cond (integer? x) (long x)
+        (string? x) (get (:named (dl-parse (or dl ""))) x)
+        :else nil))
 
 (defn- dl-layout
   "[alloc-size align member-layouts] of type t under the parsed data layout dl (bytes); member-layouts [[offset layout] ...]
@@ -1868,36 +1996,122 @@
               [off al ms] (reduce (fn [[off al ms] ft]
                                     (let [[s a :as l] (dl-layout dl types ft) a (if packed 1 a) o (alloc off a)]
                                       [(+ o s) (max al a) (conj ms [o l])]))
-                                  [0 1 []] (rest t))]
+                                  [0 1 []] (rest t))
+              ;; a non-packed struct aligned at least as a:N asks (llvm-silent-1224, W2; DataLayout::getAlignment: a packed one 1)
+              al (if packed al (max (long al) (long (bytes (or (:a dl) 0)))))]
           [(alloc off al) al ms])
         :else (refuse :datalayout "the layout of " (pr-str t))))))
 
-(defn- layout-neutral?
-  "Whether the module's forms observe nothing in which data layout dl lays out otherwise than x86-64's (see above)."
+(defn layout-differs
+  "Why the module's forms observe something data layout dl lays out otherwise than x86-64's (see above), a phrase, or nil when
+  they observe nothing (llvm-silent-1224, W1, W4 and R4; its review's N1, each refusal naming its reason): a big-endian layout
+  (E: every value's bytes in memory in the other order), a specification dl-parse does not take (:other), an address space
+  other than 0 the module names (a pointer type's, an `:addrspace`'s, symbolic ones resolved by the layout) whose pointers are
+  not 64 bits (the direct road's words, \"a pointer of N bits in address space N\") or that the layout does not name, a pointer
+  of another size held in memory or converted, a type laid out otherwise (its size, alignment or members' offsets: an integer
+  width's alignment, a:N, ...) and a getelementptr's stride of another size."
   [forms types ^String dl]
   (let [mine (dl-parse dl) ours (dl-parse expected-layout)
-        same? (fn [t] (= (dl-layout mine types t) (dl-layout ours types t)))
-        same-size? (fn [t] (= (first (dl-layout mine types t)) (first (dl-layout ours types t))))
+        lay (fn [t] [(dl-layout mine types t) (dl-layout ours types t)])
         ptr-differs (not= (first (:ptr mine)) (first (:ptr ours)))
-        aggs (atom #{}) strides (atom #{}) ptr-mem (atom false)
+        aggs (atom #{}) strides (atom #{}) ptr-mem (atom false) spaces (atom #{})
         ptr? (fn [t] (or (= t 'ptr) (and (seq? t) (= (first t) 'ptr))))
         walk (fn walk [x]
                (when (seq? x)
                  (let [h (first x)]
                    (cond
+                     (and (= h 'ptr) (some? (second x))) (swap! spaces conj (second x))
                      (and ('#{array vector} h) (integer? (second x))) (swap! aggs conj x)
                      (and ('#{struct packed} h) (seq (rest x)) (not-any? vector? (rest x))) (swap! aggs conj x)
                      (= h 'getelementptr) (let [[_ [st]] (split-flags (rest x))] (swap! strides conj st))
                      ('#{ptrtoint ptrtoaddr inttoptr} h) (reset! ptr-mem true)
                      (and (= h 'load) (ptr? (second x))) (reset! ptr-mem true)
                      (and (= h 'store) (vector? (second x)) (ptr? (first (second x)))) (reset! ptr-mem true))))
+               (when (sequential? x)
+                 (doseq [[k v] (partition 2 1 x) :when (and (= :addrspace k) (some? v))] (swap! spaces conj v)))
                (cond (seq? x) (doseq [y x] (walk y))
                      (vector? x) (doseq [y x] (walk y))
-                     (map? x) (doseq [y (vals x)] (walk y))))]
+                     (map? x) (do (when-let [v (:addrspace x)] (swap! spaces conj v)) (doseq [y (vals x)] (walk y)))))
+        space-why (fn [x] (let [n (dl-space dl x)]
+                            (cond (nil? n) (str "the address space " (pr-str x) ", which the data layout does not name")
+                                  (zero? (long n)) nil
+                                  :else (let [w (long (get (:as mine) n (get (:as mine) 0 64)))]
+                                          (when (not= 64 w) (str "a pointer of " w " bits in address space " n))))))
+        type-why (fn [t] (let [[[s a m] [s2 a2 m2]] (lay t)]
+                           (cond (not= [s a] [s2 a2]) (str "the type " (pr-str t) " of " s " bytes aligned to " a
+                                                           " (x86-64's " s2 " aligned to " a2 ")")
+                                 (not= m m2) (str "the type " (pr-str t) "'s members at other offsets"))))
+        stride-why (fn [t] (let [[[s] [s2]] (lay t)] (when (not= s s2) (str "a getelementptr's stride of " s " bytes over " (pr-str t) " (x86-64's " s2 ")"))))]
     (doseq [f forms] (walk f))
-    (and (not (and ptr-differs @ptr-mem))
-         (every? same? (concat (keys types) @aggs))
-         (every? same-size? @strides))))
+    (cond (:big mine) "big-endian (E)"
+          (seq (:other mine)) (str "the specification " (first (:other mine)) ", not read")
+          :else (or (some space-why (sort-by str @spaces))
+                    (when (and ptr-differs @ptr-mem) (str "a pointer of " (first (:ptr mine)) " bits held in memory or converted"))
+                    (some type-why (concat (sort-by str (keys types)) (sort-by pr-str @aggs)))
+                    (some stride-why (sort-by pr-str @strides))))))
+
+(defn space-differs
+  "Why the module's address spaces are not ci's, a phrase with the data layout dl after it, or nil (llvm-direct-real-1223, a300's
+  D2, a reader's D2a-d and AS1; one function for both roads since llvm-composed-layout-1224, where the composed one took them):
+  an address space's pointer size and index width (pN:SIZE:ABI[:PREF[:IDX]], p and p0 address space 0's, IDX the size when
+  absent; the last spec of an address space wins, as LLVM's; one with none takes address space 0's, 64 without), read from the
+  data layout whatever it is, clang's own included (x86-64's p270 and p271, __ptr32's 32-bit pointers). Not ci's: an address
+  space other than 0 that the module names, in a pointer type or an `:addrspace` attribute (a global's, a function's, a
+  call's), whose pointers are not 64 bits wide (ci's every pointer is; address space 0's size is layout-differs'), one named
+  symbolically (addrspace(\"A\"), repr/llvm's string) that the layout's A, G or P does not resolve, and an address space whose
+  index width is not 64 that a getelementptr's base or a ptrtoaddr's operand is in (LLVM computes the gep's offset at that
+  width, truncated and sign-extended, and ptrtoaddr's result that wide; ci at 64)."
+  [forms dl]
+  (let [specs (reduce (fn [m s]
+                        (if-let [[_ as size _ _ _ idx] (re-matches #"p([0-9]*):([0-9]+):([0-9]+)(:([0-9]+))?(?::([0-9]+))?" s)]
+                          (assoc m (if (= "" as) 0 (Long/parseLong as))
+                                 [(Long/parseLong size) (Long/parseLong (or idx size))])
+                          m))
+                      {} (if dl (str/split dl #"-") []))
+        spec (fn [as] (get specs as (get specs 0 [64 64])))
+        unknown (volatile! nil)
+        sp (fn [v] (or (dl-space dl v) (do (vswap! unknown #(or % v)) 0)))
+        spaces (fn spaces [x] (cond (= 'ptr x) #{0}
+                                    (and (seq? x) (= 'ptr (first x)) (or (integer? (second x)) (string? (second x)))) #{(sp (second x))}
+                                    (coll? x) (reduce into (into #{} (keep (fn [[k v]] (when (and (= :addrspace k) (or (integer? v) (string? v))) (sp v))))
+                                                                 (partition 2 1 x))
+                                              (map spaces x))
+                                    :else #{}))
+        ptr-type? (fn [t] (let [e (if (and (seq? t) (= 'vector (first t))) (last t) t)]
+                            (or (= 'ptr e) (and (seq? e) (= 'ptr (first e))))))
+        ;; a gep's base (its first operand [TYPE VALUE] of a pointer type: the source element type is no operand, D2d) and a
+        ;; ptrtoaddr's operand
+        indexed (reduce into (sorted-set)
+                        (for [x (tree-seq coll? seq forms) :when (seq? x)]
+                          (case (first x)
+                            getelementptr (if-let [b (first (filter #(and (vector? %) (= 2 (count %)) (ptr-type? (first %))) (rest x)))]
+                                            (spaces (first b)) #{})
+                            ptrtoaddr (spaces (second x))
+                            #{})))
+        all (spaces forms)
+        wide (first (filter #(and (not= 0 (long %)) (not= 64 (long (first (spec %))))) (sort all)))
+        narrow (first (filter #(not= 64 (long (second (spec %)))) indexed))
+        in (if dl (str " (the data layout " dl ")") " (no data layout)")]
+    (cond
+      @unknown (str "the address space " (pr-str @unknown) in)
+      wide (str "a pointer of " (first (spec wide)) " bits in address space " wide in)
+      narrow (str "a pointer's index width of " (second (spec narrow)) " bits"
+                  (when-not (zero? (long narrow)) (str " in address space " narrow)) in))))
+
+(defn- layout-neutral?
+  "Whether the module's forms observe nothing in which data layout dl lays out otherwise than x86-64's (layout-differs)."
+  [forms types ^String dl]
+  (nil? (layout-differs forms types dl)))
+
+(defn missing-layout
+  "llvm-silent-1224's review, F2 (main's rule after the pinned lli): a module with no `target datalayout` runs by the host's,
+  x86-64's, as lli's JIT runs it (LangRef's default, i64:32, differs) when it names no triple or an x86_64 one; one of another
+  triple without its layout: why it is refused, else nil."
+  [forms dl]
+  (when-not dl
+    (when-let [tr (some #(when (= (first %) 'llvm/triple) (second %)) forms)]
+      (when-not (re-matches #"x86_64-.*" (str tr))
+        (str "no data layout for the triple " tr " (x86-64's taken only for x86_64's)")))))
 
 (defn- module-asm-symbols
   "queue 831 (K3-S5): a module's `module asm` lines when each is a symbol directive an assembler applies to the module's own
@@ -1951,6 +2165,13 @@
               (for [[a b] (sort sets)]
                 (apply list 'llvm/alias (symbol "g" a) '(fn) ['ptr (symbol "g" b)] (when (= :weak (bind a)) [:linkage :weak])))))))))
 
+(defn prefix-or-prologue
+  "The first define or declare of the forms with prefix or prologue data (:prefix, :prologue), or nil (llvm-silent-1224, R1)."
+  [forms]
+  (first (filter #(and (seq? %) ('#{llvm/define llvm/declare} (first %))
+                       (let [o (apply hash-map (drop-while (complement keyword?) (drop 4 %)))] (or (:prefix o) (:prologue o))))
+                 forms)))
+
 (defn- hex-int
   "An integer literal in hex as LLVM's lexer takes it (LLLexer: `u0x` and `s0x`): the digits' value v, its width the bits it
   needs (APInt's active bits), so s0x of any v but 0 is v - 2^width (s0x7F is -1, s0x80 -128, s0x00FF -1); the value is then
@@ -1974,12 +2195,24 @@
   (let [forms (mapv hex-ints forms)
         forms (if *ci* (mapv target-types-out forms) forms)
         forms (module-asm-symbols forms)
+        ;; llvm-silent-1224 (R1): a function's prefix data (bytes before its entry, LangRef's "Prefix Data", read at the
+        ;; function's address less their size) and prologue data (code run at its entry) have no C: refused by name, where both
+        ;; were dropped
+        _ (when-let [f (prefix-or-prologue forms)] (refuse :prefix "the prefix or prologue data of " (gname-str (second f))))
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
         groups (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))
-        dl (some #(when (= (first %) 'llvm/datalayout) (second %)) forms)
+        ;; the last `target datalayout`, as LLParser keeps it (llvm-silent-1224, W3)
+        dl (last (keep #(when (= (first %) 'llvm/datalayout) (second %)) forms))
         ;; another data layout: refused, but for ci a module that observes nothing the two layouts lay out otherwise (small-tails)
-        _ (when (and dl (not= dl expected-layout) (not (and *ci* (layout-neutral? forms types dl))))
-            (refuse :datalayout "the data layout " dl))
+        ;; (its review's N1: the refusal names its reason, layout-differs'; F2: a missing one of another triple, missing-layout's)
+        _ (when (and dl (not= dl expected-layout))
+            (if *ci*
+              (when-let [why (layout-differs forms types dl)] (refuse :datalayout why " (the data layout " dl ")"))
+              (refuse :datalayout "the data layout " dl)))
+        _ (when-let [why (missing-layout forms dl)] (refuse :datalayout why))
+        ;; (llvm-composed-layout-1224: an address space's pointer size or index width, whatever the layout, clang's own included,
+        ;; as the direct road asks it; the lowering had taken them, ci computing at 64 bits)
+        _ (when-let [why (space-differs forms dl)] (refuse :datalayout why))
         ;; another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's
         ;; 24 bytes (gp_offset 48, fp_offset 176, the overflow area, the save area; above), which no type shows, so a module of another
         ;; triple that starts, copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads

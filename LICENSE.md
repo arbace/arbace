@@ -295,7 +295,7 @@ notices. Ports are by hand and keep the notices; they are under the license of t
   translmod.ml's bytecode structure, debuginfo.ml's Scoped_location), `simplif.ae`, `tmc.ae`, `typemod.ae` (typemod.ml,
   includemod.ml, mtype.ml's nondep_supertype), `translmod.ae`, `format.ae` (stdlib/format.ml's engine), `printtyp.ae` (oprint.ml's
   printers), `typeclass.ae`, `translclass.ae` (translobj.ml, translclass.ml), `valuerec.ae` (value_rec_check.ml's
-  classify_expression, value_rec_compiler.ml). `arbace/repr/ocaml/typer.ae` (the driver and the judge) and `bin/lib/oi/typer.bash`
+  classification and judgments, value_rec_compiler.ml). `arbace/repr/ocaml/typer.ae` (the driver and the judge) and `bin/lib/oi/typer.bash`
   are Arbace's own; test/ocaml/typer/'s samples are Arbace's own, their `.out` files outputs of the host's OCaml 5.5.0 toplevel,
   the dumps of `test/ocaml/typer/oracle/` outputs of tools/ocdump on the host's compiler-libs.
 - `jdk/ocaml/` (OCaml's runtime as Java forms, package `ocaml.rt`) and `arbace/o2j.ae` (Lambda to Java forms): the values,
@@ -873,6 +873,7 @@ carry the notice where they port code):
   - `arbace/rust/front/mutability.ae` (items 312 and 424): `rustc_borrowck/src/{lib,borrowck_errors}.rs`,
     `rustc_borrowck/src/diagnostics/{mutability_errors,mod,conflict_errors}.rs`,
     `rustc_mir_build/src/builder/{expr/as_operand,matches/mod}.rs`.
+  - `arbace/rust/front/borrowck.ae` (rust-refuse-2-1223): `rustc_borrowck/src/lib.rs`, `rustc_mir_dataflow/src/move_paths/builder.rs`.
   - `arbace/rust/front/build.ae`, `arbace/rust/front/build_run.ae`, `arbace/rust/front/passes.ae`,
     `arbace/rust/front/capture_check.ae` and the helper's `--captures`: `rustc_hir_analysis/src/check/region.rs`,
     `rustc_middle/src/middle/region.rs`, `rustc_mir_build/src/{thir/cx,thir/pattern,builder}/`,

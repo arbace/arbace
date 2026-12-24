@@ -31,7 +31,8 @@
     (build-body DEF OPTS)    within collect/with-crate: a body map of MIR forms (:name :kind :args :ret :locals :scopes
                              :debug :blocks); OPTS {:overflow-checks bool :edition N}"
   (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.mir :as mir] [arbace.string :as str]
-            [arbace.rust.front.types :as types] [arbace.rust.front.unsafety :as unsafety] [arbace.rust.front.mutability :as mutability]))
+            [arbace.rust.front.types :as types] [arbace.rust.front.unsafety :as unsafety] [arbace.rust.front.mutability :as mutability]
+            [arbace.rust.front.exhaust :as exhaust] [arbace.rust.front.body-check :as body-check]))
 
 (set! *warn-on-reflection* true)
 
@@ -61,7 +62,7 @@
 (declare char-text lit-const int-const finish* byte-unesc)
 (def ^:dynamic *guard-vars* #{})   ; the bindings of the enclosing guards (guard_context): their places through their references
 
-(declare span-text ctor-info ctor-path field-span-of-ty)
+(declare span-text ctor-info ctor-path type-variant field-span-of-ty refuse-own! unqualified! check-fields! ^:dynamic *unsafety-unit*)
 
 (defn- unsupported [what & [x]] (throw (ex-info (str "build: unsupported " what) {:what what :x x})))
 
@@ -555,7 +556,14 @@
 (def ^:dynamic *res* nil)   ; the body's type-check results by HIR id (tc/body-results)
 
 (defn- r-of [e] (get *res* (:hir-id e)))
-(defn- ty-of [e] (or (:ty (r-of e)) (unsupported "an expression without a type" (:kind e))))
+(declare note-untyped!)
+(defn- ty-of
+  "The type of the expression E (rust-silent-1224: one the type checker could not tell is noted, check-typed! refuses its body)"
+  [e]
+  (let [t (:ty (r-of e))]
+    (when (nil? t) (unsupported "an expression without a type" (:kind e)))
+    (when (and *refuse-unresolved* (= [:unknown] t)) (note-untyped! e))
+    t))
 
 (declare mirror-expr mirror-block mirror-block* lower-pattern closure-callee-adjs)
 (def ^:dynamic *as-cast-src* nil)   ; RF13b: [hir-id span] of a cast's operand (apply_adjustment's is_from_as_cast)
@@ -673,6 +681,8 @@
           (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e))
           (and (= :adt (first ty)) (ctor-info path))
           (let [[adt vi vid _] (ctor-info path)] (mk e :adt ty :adt adt :variant vi :vid vid :fields []))
+          (and (= :adt (first ty)) (type-variant e))
+          (let [[adt vi vid _] (type-variant e)] (mk e :adt ty :adt adt :variant vi :vid vid :fields []))
           ;; RF13d: a const parameter used as a value (ExprKind::ConstParam): the constant `const N` (Const::Ty of the param)
           (and (= :param (first rd)) (= :const (:kind (second rd))))
           (mk e :const-param ty :name (:name (second rd)) :index (:index (second rd)))
@@ -741,6 +751,11 @@
 (defn- overloaded-operator
   "overloaded_operator: the operator's trait method called on the operands (as mirrored, their autorefs applied)"
   [e ty [tr m] targs args]
+  ;; (no impl gives it: E0369's kin; a type of the crate or a parameter's alone, a derive's too)
+  (when (and *refuse-unresolved* *unsafety-unit* (some #(or (#{:param :float :bool :char :ref} (first %)) (and (= :adt (first %)) (number? (second %)))) targs)
+             (not (tc/clause-may-hold? [tr (vec targs)])))
+    (refuse-own! [{:code (cond (re-find #"Assign$" tr) "E0368" (= 1 (count targs)) "E0600" :else "E0369") :span (:span e)
+                   :words (str "no `" m "` of " (str/join " and " (map #(str "`" (c/print-ty %) "`") targs)))}]))
   (mk e :call ty :fun {:k :zst-literal :ty [:fndef (str tr "::" m) targs] :span (:span e) :tsi (:hir-id e)}
       :args args :from-hir false :fn-span (:span e)))
 
@@ -948,8 +963,11 @@
       :repeat (if (= :array (first ty)) (mk e :repeat ty :value (mirror-expr (:expr e)) :count (nth ty 2)) (unsupported "a repeat of" ty))
       :array (mk e :array ty :fields (mapv mirror-expr (:exprs e)))
       :call (let [f (:func e)]
-              (if-let [[adt vi vid kind] (let [k (some-> (ctor-path f) ctor-info)] (when (= :fn (nth k 3 nil)) k))]
-                (mk e :adt ty :adt adt :variant vi :vid vid :fields (vec (map-indexed (fn [i a] [i (mirror-expr a)]) (:args e))))
+              (if-let [[adt vi vid kind] (let [k (or (some-> (ctor-path f) ctor-info) (type-variant f))] (when (= :fn (nth k 3 nil)) k))]
+                (let [n (count (tc/all-fields-of-variant vid))]
+                  (when (and *refuse-unresolved* *unsafety-unit* (not= n (count (:args e))))
+                    (refuse-own! [{:code "E0061" :span (:span e) :words (str "`" (tc/variant-name vid) "` takes " n " arguments but " (count (:args e)) " were supplied")}]))
+                  (mk e :adt ty :adt adt :variant vi :vid vid :fields (vec (map-indexed (fn [i a] [i (mirror-expr a)]) (:args e)))))
                 (if-let [[k self-ty targs] (:fn-call (r-of e))]
                   ;; an overloaded call: the Fn trait's method over the callee and the arguments' tuple
                   (let [k (if (= :closure k)
@@ -959,7 +977,9 @@
                         m (case k "core::ops::function::Fn" "call" "core::ops::function::FnMut" "call_mut" "core::ops::function::FnOnce" "call_once")
                         adj-ty (fn [a] (let [x (r-of a)] (reduce (fn [_ [_ t]] t) (:ty x) (:adj x))))
                         tt [:tuple (mapv adj-ty (:args e))]
-                        fty [:fndef (str k "::" m) [self-ty tt]]]
+                        fty [:fndef (str k "::" m) [self-ty tt]] ins (when (and (= :closure (first self-ty)) (map? (nth self-ty 2 nil))) (:inputs (nth self-ty 2)))]
+                    (when (and *refuse-unresolved* *unsafety-unit* ins (not= (count ins) (count (:args e))))
+                      (refuse-own! [{:code "E0057" :span (:span e) :words (str "this closure takes " (count ins) " arguments but " (count (:args e)) " were supplied")}]))
                     (mk e :call ty :fun {:k :zst-literal :ty fty :span (:span e) :tsi (:hir-id e)}
                         :args [(if (= :closure (first (:fn-call (r-of e))))
                                  (mirror-expr f (closure-callee-adjs f self-ty (get *closure-kinds* (second self-ty) :fn)))
@@ -976,7 +996,9 @@
                     ;; the caller location of a #[track_caller] method
                     :fn-span (let [is (method-ident-span e) sp (:span e)]
                                (if (and (vector? is) (vector? sp)) [(is 0) (is 1) (sp 2) (sp 3)] sp))))
-      :struct (let [[adt vi vid] (or (ctor-info (:path e)) (unsupported "a struct expression" (:path e)))]
+      :struct (let [_ (unqualified! e)
+                    [adt vi vid] (or (ctor-info (:path e)) (unsupported "a struct expression" (:path e)))]
+                (check-fields! e vid)
                 (mk e :adt ty :adt adt :variant vi :vid vid :base (some-> (:base e) mirror-expr) :user-ty (:user-ty (r-of e))
                     :fields (mapv (fn [f] [(field-index vid (:ident f)) (mirror-expr (:expr f))]) (:fields e))))
       :block (if (:label e)
@@ -996,7 +1018,7 @@
       ;; queue 600 coroutines: ExprKind::Yield
       :yield (mk e :yield ty :value (mirror-expr (:expr e)))
       :let (let [x (mirror-expr (:init e)) pat (lower-pattern (:pat e))] (bind-names! pat) (mk e :let ty :expr x :pat pat))
-      :match (mk e :match ty :scrutinee (mirror-expr (:expr e))
+      :match (mk e :match ty :source (:source e) :scrutinee (mirror-expr (:expr e))
                  :arms (mapv (fn [a] (binding [*names* *names*]
                                        (let [pat (lower-pattern (:pat a))]
                                          (bind-names! pat)
@@ -1140,17 +1162,22 @@
   expression where that is a literal or a negated one, {:scalar [BITS SIZE]} by const evaluation of its body; nil else"
   nil)
 
+(declare const-num bool-const)
+
+(defn scalar-named "The scalar [BITS SIZE] as a constant of the type T; nil for another type's" [[bits size] t]
+  (let [k [:const "" t (list 'scalar bits size)]]
+    (case (first t)
+      (:int :uint) (int-const (const-num k) t)
+      :bool (bool-const (= 1 bits))
+      :char (char-const bits t)
+      :float (assoc k 1 (str "const " (const-num k) (second t)))
+      nil)))
+
 (defn- const-named
   "*pattern-const*'s value V at the type T: {:lit EXPR :named CONSTANT}, the constant a scalar's alone; or nil"
   [v t]
   (cond (:lit v) {:lit (:lit v) :named (when (#{:int :uint :float :char :bool} (first t)) (scalar-lit (:lit v) t))}
-        (:scalar v) (let [[bits size] (:scalar v) k [:const "" t (list 'scalar bits size)]]
-                      (case (first t)
-                        (:int :uint) {:named (int-const (const-num k) t)}
-                        :bool {:named (bool-const (= 1 bits))}
-                        :char {:named (char-const bits t)}
-                        :float {:named (assoc k 1 (str "const " (const-num k) (second t)))}
-                        nil))))
+        (:scalar v) (when-let [k (scalar-named (:scalar v) t)] {:named k})))
 
 (declare path-const const-pattern)
 
@@ -1170,7 +1197,8 @@
     :unary (if (and (= "-" (:op x)) (= :lit (:kind (:expr x)))) (lit-const (:lit (:expr x)) true t) (unsupported "a pattern expression" (:op x)))
     ;; a path to a constant (`..MAX_ONE_B`, `u8::MAX`, `S::MIN..=0`): the value of the one it names, whatever its name
     (:path :type-relative :qpath)
-    (or (:named (named-const-of x t))
+    (or (when (= tc/*fault* "rf-own-max") (when (= "MAX" (str (or (:ident (:seg x)) (:ident (peek (:segs (:path x))))))) (int-const (dec (pow2 (dec (int-bits (second t))))) t)))
+        (:named (named-const-of x t))
         (let [[d args] (or (path-const x) (unsupported "a pattern path constant" :path)) c (const-pattern d args t)]
           (if (= :constant (:k c)) (:value c) (unsupported "a pattern path constant" (:k c)))))
     (unsupported "a pattern expression" (:kind x))))
@@ -1207,6 +1235,9 @@
       (walk (first alts) #(when (= :binding (:k %)) (swap! vars assoc (:name %) (:var %))))
       (into [(first alts)] (map rename (rest alts))))))
 
+;; (rust-front-diff-3-1223: its allocation is none of the body's text)
+(def ^:dynamic *pattern-literal* "Whether a constant being written is a pattern's: a string there is a type system constant (a valtree)" false)
+
 (defn- literal-pattern
   "A literal X as a pattern of type TY (lower_lit, const_to_pat)"
   [x ty]
@@ -1223,7 +1254,7 @@
                                 {:k :array :ty pt :len (count elts) :prefix elts :slice nil :suffix []}
                                 {:k :slice :ty pt :prefix elts :slice nil :suffix []})
                        (= :ref (first ty)) (hash-map :k :deref :ty ty :sub)))
-                   (let [c (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty))]
+                   (let [c (binding [*pattern-literal* (not= tc/*fault* "rf-pattern-alloc")] (pat-expr-const x (if (= :ref (first ty)) (nth ty 3) ty)))]
                      ;; const_to_pat: a `&str` constant a dereference of a `str` one (the comparison's operand the reference)
                      (if (= :ref (first ty))
                        {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
@@ -1232,15 +1263,25 @@
 
 (declare const-pattern const-num)
 
-(defn- expr-ctor "The constructor a value path or a struct's expression names, ctor-info's" [x]
-  (if (= :struct (:kind x)) (ctor-info (:path x)) (some-> (ctor-path x) ctor-info)))
-
 (defn- path-const
   "The constant a value path expression X names, [DEF ARGS], or nil"
   [x]
   (or (:named-const (r-of x))
       (let [rd (when (= :path (:kind x)) (try (c/res-def (:path x)) (catch Throwable _ nil)))]
         (when (and (#{:local :ext} (first rd)) (str/starts-with? (str (nth rd 2 nil)) "Const")) [(second rd) []]))))
+
+(defn- type-variant
+  "rust-refuse-2-1223: ctor-info's of the variant a path expression X names by its type (`Self::C`, which no resolution says), by typeck's"
+  [x]
+  (when (and (= :path (:kind x)) (next (:segs (:path x))) (nil? (path-const x)))
+    (let [t (:ty (r-of x)) nm (:ident (peek (vec (:segs (:path x)))))]
+      (cond (and (= :fndef (first t)) (number? (second t))) (let [d (c/def-of (second t)) v (:variant d)] (when v [(:adt d) (tc/variant-index v) v :fn]))
+            (and (= :adt (first t)) (tc/enum? (second t)))
+            (when-let [v (some #(when (= nm (tc/variant-name %)) %) (map #(if (map? %) (or (:path %) (:id %)) %) (tc/variants-any (second t))))]
+              [(second t) (tc/variant-index v) v (keyword (tc/variant-ctor-kind v))])))))
+
+(defn- expr-ctor "The constructor a value path or a struct's expression names, ctor-info's" [x]
+  (if (= :struct (:kind x)) (ctor-info (:path x)) (or (some-> (ctor-path x) ctor-info) (type-variant x))))
 
 (defn- const-expr-pattern
   "const_to_pat over a constant's initializer X (its results in *res*) at the type T: its value written as a pattern, where X is of
@@ -1312,12 +1353,73 @@
           (and (integer? std-value) bits) {:k :constant :ty t :value (int-const std-value t)}
           (and prim? bits (= "MIN" nm)) {:k :constant :ty t :value (int-const (if (= :int (first t)) (- (pow2 (dec bits))) 0) t)}
           (and prim? bits (= "MAX" nm)) {:k :constant :ty t :value (int-const (dec (pow2 (if (= :int (first t)) (dec bits) bits))) t)}
+          ;; (`u32::BITS =>`: a u32 whatever the type it belongs to)
+          (and (= "BITS" nm) (string? d) bits (re-find #"^core::num::" d))
+          (let [[_ p] (re-find #"<impl ([iu](?:8|16|32|64|128|size))>" (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d (vec args))))]
+            {:k :constant :ty t :value (int-const (if p (int-bits p) (unsupported "a pattern path constant" d)) t)})
           (and (string? d) (= :char (first t)) (= "MAX" nm)) {:k :constant :ty t :value (char-const 0x10FFFF t)}
           (or (string? d) (> (count *const-pats*) 32) (some #{[d args]} *const-pats*)) (unsupported "a pattern path constant" (str (if (string? d) d nm)))
           :else (let [df (c/def-of d) x (:expr (:node df))]
                   (when-not x (unsupported "a pattern path constant" nm))
-                  (binding [*const-pats* (conj *const-pats* [d args]) *res* (tc/body-results df)]
-                    (c/in-def d (const-expr-pattern x t)))))))
+                  (try (binding [*const-pats* (conj *const-pats* [d args]) *res* (tc/body-results df)]
+                         (c/in-def d (const-expr-pattern x t)))
+                       ;; (an expression it does not write, a const fn's call: by the constant's evaluation)
+                       (catch arbace.lang.ExceptionInfo e
+                         (or (when (and *pattern-const* (= "a pattern path constant" (:what (ex-data e)))) (:pattern (*pattern-const* d args))) (throw e))))))))
+
+
+
+(defn- derives-eq? "Whether the ADT D of the crate derives PartialEq (StructuralPartialEq)" [d]
+  (boolean (some (fn [x] (and (= "Impl { of_trait: true }" (str (:kind x))) (some #(= "AutomaticallyDerived" (:parsed %)) (:attrs (:node x)))
+                              (let [[self [tr]] (try (c/impl-header (:id x)) (catch Exception _ nil))] (and (= tr "core::cmp::PartialEq") (= :adt (first self)) (= d (second self))))))
+                 (c/defs))))
+
+(defn- structural!
+  "const_to_pat's refusals of a constant's pattern P: a type of the crate in it that does not derive PartialEq, a NaN (rustc gives them no code)"
+  [p x]
+  (when (and *refuse-unresolved* *unsafety-unit* (not (tc/has-feature?)))
+    (let [say (fn [& ws] (refuse-own! [{:code "error" :span (:span x) :words (apply str ws)}]))]
+      ((fn walk [p]
+         (cond (map? p) (let [t (:ty p)]
+                          (when (and (#{:leaf :variant} (:k p)) (= :adt (first t)) (number? (second t)) (not (derives-eq? (second t))))
+                            (say "constant of non-structural type `" (c/print-ty t) "` in a pattern"))
+                          (when (and (= :constant (:k p)) (= :float (first t)) (let [v (const-num (:value p))] (and (number? v) (Double/isNaN (double v))))) (say "cannot use NaN in patterns"))
+                          (doseq [k [:subpatterns :sub :prefix :suffix]] (walk (get p k))))
+               (sequential? p) (doseq [q p] (walk q))))
+       p)))
+  p)
+
+(defn- check-fields!
+  "A struct expression E's fields against the variant VID's: E0062 one twice, E0063 one missing, E0784 a union's not one"
+  [e vid]
+  (when (and *refuse-unresolved* *unsafety-unit*)
+    (let [ns (mapv #(str (:ident %)) (:fields e)) all (mapv #(str (first %)) (tc/all-fields-of-variant vid)) d (when (number? vid) (c/def-of vid))
+          say (fn [code & ws] (refuse-own! [{:code code :span (:span e) :words (apply str ws)}])) gone (remove (set ns) all)]
+      (cond (not= (count ns) (count (distinct ns))) (say "E0062" "field `" (first (keep (fn [[n k]] (when (> (long k) 1) n)) (frequencies ns))) "` specified more than once")
+            (= "Union" (:kind d)) (when (not= 1 (count ns)) (say "E0784" "union expressions should have exactly one field"))
+            (and (nil? (:base e)) (nil? (:rest-default e)) (seq gone) (not (some (fn [n] (re-matches #"\d+" n)) all))) (say "E0063" "missing field `" (first gone) "` in the initializer of `" (tc/variant-name vid) "`")))))
+
+(defn- unqualified!
+  "E0658: a qualified path (`<T as Tr>::V`) before the fields of the pattern or the struct expression X"
+  [x]
+  (when (and (:qualified x) *refuse-unresolved* *unsafety-unit* (not (tc/has-feature? "more_qualified_paths")))
+    (refuse-own! [{:code "E0658" :span (:span x) :words "usage of qualified paths in this context is experimental"}])))
+
+(defn- check-shape!
+  "The pattern P, a struct's or a variant's (VID), against its fields and the value's type: E0023, E0025, E0026, E0027, E0308, E0532"
+  [p vid]
+  (when (and *refuse-unresolved* *unsafety-unit*)
+    (let [fs (map (comp str first) (tc/all-fields-of-variant vid)) nm (tc/variant-name vid) say (fn [code & ws] (refuse-own! [{:code code :span (:span p) :words (apply str ws)}])) t (:ty (r-of p))]
+      (when (contains? #{:int :uint :float :bool :char :str :tuple :array :slice :ptr} (first t)) (say "E0308" "mismatched types: the pattern `" nm "` of a value of type `" (c/print-ty t) "`"))
+      (when (and (= :path (:kind p)) (= :fn (keyword (tc/variant-ctor-kind vid)))) (say "E0532" "expected a constant, found the tuple variant `" nm "`"))
+      (case (:kind p)
+        :tuple-struct (let [n (count (remove rest-pat? (:pats p))) open (some rest-pat? (:pats p))]
+                        (when (if open (> n (count fs)) (not= n (count fs))) (say "E0023" "this pattern has " n " fields, but `" nm "` has " (count fs))))
+        :struct (let [given (map (comp str :ident) (:fields p)) union? (and (number? vid) (= "Union" (:kind (c/def-of vid))))]
+                  (when-let [f (first (remove (set fs) given))] (say "E0026" "`" nm "` does not have a field named `" f "`"))
+                  (when-let [f (some (fn [[f k]] (when (> (long k) 1) f)) (frequencies given))] (say "E0025" "field `" f "` bound multiple times in the pattern"))
+                  (when-let [f (when-not (or (:rest p) union?) (first (remove (set given) fs)))] (say "E0027" "pattern does not mention field `" f "` of `" nm "`")))
+        nil))))
 
 (defn lower-pattern [p]
   (let [r (r-of p)
@@ -1331,7 +1433,9 @@
                      {:k :binding :ty (if (#{:not :mut} by-ref) (nth ty 3) ty) :var-ty ty :name (:name p) :var (binding-key p) :by-ref by-ref :mutbl m :span (:span p)
                       :sub (some-> (:sub p) lower-pattern) :primary true})
           :lit (cond-> (literal-pattern (:expr p) ty) nc (vary-meta dissoc :lit-tys))
-          :range (let [lo (if (:lo p) (pat-expr-const (:lo p) ty) :neg-inf)
+          :range (let [_ (when (and *refuse-unresolved* *unsafety-unit* (#{:bool :str :ref :adt :tuple :array :slice} (first ty)))
+                           (refuse-own! [{:code "E0029" :span (:span p) :words "only `char` and numeric types are allowed in range patterns"}]))
+                       lo (if (:lo p) (pat-expr-const (:lo p) ty) :neg-inf)
                        hi (if (:hi p) (pat-expr-const (:hi p) ty) :pos-inf)
                        end (if (:incl p) :incl :excl)]
                    ;; lower_pattern_range: `a..=a` the constant a
@@ -1345,15 +1449,17 @@
             ;; RF13e: a path to the crate's integer constant (`UNUSED =>`): const_to_pat's constant, its value as const
             ;; evaluation gives its expression of literals
             {:k :constant :ty ty :value (int-const v ty)}
-          (if-let [v (:named nc)] {:k :constant :ty ty :value v}
+          (if-let [v (:named nc)] (structural! {:k :constant :ty ty :value v} p)
           (if-let [c (when-let [[d args] (some-> (:value p) path-const)]
                        (try (const-pattern d args ty) (catch Throwable e (when-not (:const-fields r) (throw e)))))]
-            c
+            (structural! c p)
           (if-let [cf (:const-fields r)]
             ;; queue 600b: a newtype struct's constant (`constants::DW_UT_compile =>`): const_to_pat's leaf of its field's constant
-            {:k :leaf :ty ty :subpatterns (mapv (fn [[i v fty]] [i {:k :constant :ty fty :value (int-const v fty)}]) cf)}
+            (structural! {:k :leaf :ty ty :subpatterns (mapv (fn [[i v fty]] [i {:k :constant :ty fty :value (int-const v fty)}]) cf)} p)
           ;; (a variant by a qualified path, `<u8 as Has>::E::V`: its expression's)
-          (let [[adt vi vid] (or (when-let [v (some-> (:value p) r-of :variant)] (ctor-info {:ctor v})) (ctor-info (:path p)) (unsupported "a pattern path" (:path p)))
+          (let [_ (unqualified! p)
+                [adt vi vid] (or (when-let [v (some-> (:value p) r-of :variant)] (ctor-info {:ctor v})) (ctor-info (:path p)) (unsupported "a pattern path" (:path p)))
+                _ (check-shape! p vid)
                 subs (case (:kind p)
                        :tuple-struct (tuple-subpats (:pats p) (count (tc/all-fields-of-variant vid)))
                        :struct (mapv (fn [f] [(field-index vid (:ident f)) (lower-pattern (:pat f))]) (:fields p))
@@ -1382,6 +1488,7 @@
 (def ^:dynamic *b* nil)   ; atom: the builder (below)
 
 (defn- st [] @*b*)
+(defn- note-untyped! [e] (if *b* (swap! *b* update :untyped #(or % (:kind e))) (unsupported "an expression without a type" (:kind e))))
 (defn- upd! [f & args] (apply swap! *b* f args))
 
 ;; CFG (cfg.rs)
@@ -1499,7 +1606,7 @@
   (case (subs s 1 2)
     "n" "\n" "r" "\r" "t" "\t" "0" "\u0000" "'" "'" "\"" "\"" "\\" "\\"
     "x" (str (char (Integer/parseInt (subs s 2 4) 16)))
-    "u" (String. (Character/toChars (Integer/parseInt (subs s 3 (dec (count s))) 16)))
+    "u" (String. (Character/toChars (Integer/parseInt (str/replace (subs s 3 (dec (count s))) "_" "") 16)))
     s))
 
 (defn round-bits
@@ -1640,9 +1747,13 @@
                 \0 (recur (+ i 2) (conj acc 0)) \\ (recur (+ i 2) (conj acc 92)) \' (recur (+ i 2) (conj acc 39))
                 \" (recur (+ i 2) (conj acc 34))
                 \x (recur (+ i 4) (conj acc (Integer/parseInt (subs sym (+ i 2) (+ i 4)) 16)))
+                ;; (rust-silent-1224: `\u{..}` and a character by its code point, a C string's: its bytes are UTF-8)
+                \u (if (= tc/*fault* "rf-c-units") (recur (+ i 2) (conj acc 117)) (let [j (.indexOf sym "}" (int i))]
+                     (recur (inc j) (into acc (map #(bit-and (long %) 0xff) (.getBytes ^String (unesc-char (subs sym i (inc j))) "UTF-8"))))))
                 \newline (recur (loop [j (+ i 2)] (if (and (< j (count sym)) (Character/isWhitespace (.charAt sym j))) (recur (inc j)) j)) acc)
                 (recur (+ i 2) (conj acc (int d)))))
-            (recur (inc i) (into acc (map #(bit-and (long %) 0xff) (.getBytes (str c) "UTF-8"))))))))))
+            (let [n (if (and (not= tc/*fault* "rf-c-units") (Character/isHighSurrogate c) (< (inc i) (count sym))) 2 1)]
+              (recur (+ i n) (into acc (map #(bit-and (long %) 0xff) (.getBytes (subs sym i (+ i n)) "UTF-8")))))))))))
 
 (def ^:dynamic *allocs* nil)   ; atom {:next N :ids {bytes id}}: the session's allocations (allocate_bytes_dedup), per program
 
@@ -1653,7 +1764,7 @@
     (let [k (vec bytes)
           id (or (get-in @*allocs* [:ids k])
                  (let [i (:next @*allocs*)] (swap! *allocs* #(-> % (assoc-in [:ids k] i) (update :next inc))) i))]
-      (upd! update :allocs-used (fnil conj #{}) id)
+      (upd! update (if *pattern-literal* :allocs-pattern :allocs-used) (fnil conj #{}) id)
       id)))
 
 (declare static-bytes)
@@ -1803,16 +1914,16 @@
                  c (long (if (str/starts-with? sym "\\") (.codePointAt ^String (unesc-char sym) 0) (.codePointAt sym 0)))]
              (int-const c t))
     ("Str" "StrRaw") (let [v (or (:value lit) (if (= "Str" (str (:lit-kind lit))) (str-unescape (str (:symbol lit))) (str (:symbol lit))))]
-                       [:const (str "const " (str-debug v)) t (list 'raw-str (intern-alloc! (map #(bit-and (long %) 0xff) (.getBytes ^String v "UTF-8"))))])
+                       [:const (str "const " (str-debug v)) t (list* 'raw-str (intern-alloc! (map #(bit-and (long %) 0xff) (.getBytes ^String v "UTF-8"))) (when *pattern-literal* '(pattern)))])
     ("ByteStr" "ByteStrRaw")
     (let [bs (or (:bytes lit) (byte-unesc (str (:symbol lit)) (= "ByteStrRaw" (str (:lit-kind lit)))))]
       [:const (str "const b\"" (apply str (map escape-ascii bs)) "\"") t (list 'raw-bytes (intern-alloc! bs))])
     ;; queue 542 (C6): a C string literal (`c"/dev/null"`): &CStr's fat pointer to its bytes with the NUL, its length counting
-    ;; the NUL (rustc's lit_to_const: CStr's bytes_with_nul), printed `c"..."`
+    ;; the NUL (rustc's lit_to_const: CStr's bytes_with_nul), printed as the slice it is (1.99.1 has no text for it)
     ("CStr" "CStrRaw")
     (let [raw? (= "CStrRaw" (str (:lit-kind lit)))
-          bs (vec (concat (or (:bytes lit) (byte-unesc (str (:symbol lit)) raw?)) [0]))]
-      [:const (str "const c\"" (apply str (map escape-ascii (butlast bs))) "\"") t (list 'raw-str (intern-alloc! bs))])
+          bs (vec (concat (or (:bytes lit) (byte-unesc (str (:symbol lit)) raw?)) [0])) id (intern-alloc! bs)]
+      [:const (str "const Slice { alloc_id: alloc" id ", meta: " (count bs) " }: " (binding [c/*erased-regions* true] (c/print-ty t))) t (list 'raw-str id)])
     (unsupported "a literal" (:lit-kind lit))))
 
 (defn fn-const-text
@@ -3457,8 +3568,9 @@
       (truncate! pl kind i)
       [pl kind])))
 
-(defn- packed? [t] (and (= :adt (first t)) (number? (second t))
-                        (some (fn [a] (some #(and (string? %) (= "packed" %)) (:toks a))) (:attrs (:node (c/def-of (second t)))))))
+(defn- packed?
+  "A type whose repr is packed (rust-silent-1224: the word looked for was never written, a closure captured `&p.1`, unaligned, for `&p`)"
+  [t] (and (= :adt (first t)) (number? (second t)) (not= tc/*fault* "rf-packed-capture") (some? (tc/repr-pack (second t)))))
 
 (defn- restrict-repr-packed [pl kind]
   (if-let [i (first (keep-indexed (fn [i [k _]] (when (and (= :field (first k)) (packed? (ty-before pl i))) i)) (:proj pl)))]
@@ -3913,8 +4025,8 @@
                        (and (map? (:node d)) (= :const (get-in (:node d) [:header :constness]))) :const-fn
                        :else nil)
      ;; the allocations' texts and their pointers (a body's are its constants' allocations, transitively)
-     :alloc-texts (when *allocs* (into {} (for [id (:allocs-used s)] [id (alloc-text-of id)])))
-     :alloc-deps (when *allocs* (into {} (for [id (:allocs-used s)] [id (vec (keep :ptr (filter map? (let [b (get-in @*allocs* [:static-bytes id])] (when (sequential? b) b)))))])))
+     :alloc-texts (when *allocs* (into {} (for [id (into (set (:allocs-used s)) (:allocs-pattern s))] [id (alloc-text-of id)])))
+     :alloc-deps (when *allocs* (into {} (for [id (into (set (:allocs-used s)) (:allocs-pattern s))] [id (vec (keep :ptr (filter map? (let [b (get-in @*allocs* [:static-bytes id])] (when (sequential? b) b)))))])))
      ;; queue 828 (after-tag 52): each static allocation's static by its def path (def_path_str, `tu::tu_x`), the text naming an
      ;; evaluated one by its name alone: build-run finds the static by it (two modules' statics of one name, c2r's STR_0)
      :alloc-statics (when *allocs* (let [used (set (:allocs-used s))]
@@ -4203,6 +4315,22 @@
           (let [what (str (:code m) ": " (:words m) " --> " (span-at (:span m)))]
             (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code m)))}))))))))
 
+(defn- refuse-own!
+  "Within a run with no record, the first of the errors ES, {:code :words :span}, of one of the program's own bodies refuses the body"
+  [es]
+  (when-let [e (first es)]
+    (let [what (str (:code e) ": " (:words e) " --> " (span-at (:span e)))]
+      (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))})))))
+
+(defn- check-body!
+  "rust-refuse-2-1223 (doc/core/SPEC.md §15.5): the first expression of THIR that rustc refuses for what it is (arbace.rust.front.body-check;
+  CONST? the body is evaluated at compile time), then the first `match`, `let`, `for` or parameter whose patterns do not cover their value
+  (arbace.rust.front.exhaust: E0004, E0005)"
+  [thir params const?]
+  (when (and *refuse-unresolved* *unsafety-unit*)
+    (refuse-own! (body-check/check thir params const? *closure-kinds*))
+    (refuse-own! (exhaust/check thir params const-num))))
+
 (defn- check-mutability!
   "Item 312 (doc/core/SPEC.md §15.5, E0596 and E0594; item 424, E0381): within a run with no record, THIR (a function's, a closure's, a
   static's, a constant's or an inline const's body (item 426), with its PARAMS' patterns) of one of the program's own
@@ -4224,6 +4352,12 @@
       (when-let [e (first (sort-by k es))]
         (let [what (str (:code e) ": " (:words e) " --> " (span-at (at e)))]
           (throw (ex-info what {:what what :refused (keyword (str/lower-case (:code e)))})))))))
+
+(defn- check-typed!
+  "rust-silent-1224: within a run with no record, a body with an expression whose type nobody could tell is refused by name: after the
+  checks above, since most such bodies are wrong programs and those have rustc's code"
+  []
+  (when (and *refuse-unresolved* (:untyped (st)) (not= tc/*fault* "rf-unknown-type")) (unsupported "an expression without a type" (:untyped (st)))))
 
 (defn build-const
   "construct_const: a constant's or a static's body (its initializer into the return place), its temporaries without a
@@ -4263,10 +4397,12 @@
                                                                                (= kind :const)))})]
           (let [tx (mirror-expr x)]
             (check-types! tx t)
+            (check-body! tx [] true)
             (when-not (unsafety/fault? "const-init") (check-unsafety! tx [] :safe))   ; (queue 827: a const's or static's initializer, no fn signature: safe)
             ;; item 312: a static's initializer borrow-checked as a fn's body (main's rustc, data/rf312's m1); item 426: a
             ;; constant's too (data/rf312's m4: E0596 alone)
             (check-mutability! tx [])
+            (check-typed!)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4327,9 +4463,11 @@
                              :scopes [] :breakables [] :if-then nil :unwind (drop-tree) :var-indices {} :unit-temp nil
                              :block-context [] :check-overflow true})]   ; (an inline const is BodyOwnerKind::Const: overflow checked)
           (let [tx (mirror-expr x)]
+            (check-body! tx [] true)
             (check-unsafety! tx [] (if (unsafety/fault? "inline-const") :block (hir-safety-at d (:hir-id e))))   ; (queue 827: its owner's context at the const block)
             ;; item 426: an inline const's block borrow-checked as a constant's
             (check-mutability! tx [])
+            (check-typed!)
             (start-new-block!)
             (let [bb (blk (expr-into-dest (place 0) 0 tx))]
               (terminate! bb '(return))
@@ -4422,9 +4560,11 @@
                 thir-body (if closure? (mirror-expr body-expr) (mirror-expr (assoc-in body-expr [:block :hir-id] (:hir-id (:body n)))))]
             ;; queue 827: the unsafety check, a fn in its signature's context, a closure in its owner's at the closure
             (check-types! thir-body (when-not co ret))
+            (check-body! thir-body params (and (not closure?) (= :const (get-in n [:header :constness]))))
             (check-unsafety! thir-body params (if closure? (hir-safety-at root (:hir-id n)) (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe)))
             ;; item 312: the mutability of the places borrowed mutably or assigned (rustc's borrowck, E0596 and E0594)
             (check-mutability! thir-body params)
+            (check-typed!)
             (start-new-block!)
             (upd! update :source-scopes conj [nil nil])
             (let [call-site [(:hir-id body-expr) :call-site]
@@ -4478,6 +4618,8 @@
             ;; fields: rustc's upvar_tys), which mono's layout of the closure type and its drop glue read
             (cond-> (finish d name :fn (count params) ret)
               closure? (assoc :upvar-tys (mapv :ty (:captures info)))
+              ;; (rust-refuse-2-1223: each capture's mutability and whether by reference, borrowck/not-mutable's, no part of the body)
+              closure? (vary-meta assoc :upvar-mut (mapv (fn [ci] {:mut (:mut ci) :by-ref (not= :by-value (:cap ci))}) (:captures info)))
               ;; queue 464 (462-3 (a) 1): the typeck root's closures by their type's text (their HIR id, kind and upvars'
               ;; types), which core-check's export writes a closure type's data from
               (seq closures) (assoc :root-closures (into {} (for [[hid ci] closures :when (= :closure (first (:ty ci)))]

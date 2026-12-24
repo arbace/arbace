@@ -11,7 +11,10 @@
 ;; the choices planted wrong, each with the body that shows it
 (def ^:private faults {"rf-crate-by-span" "main" "rf-no-fragments" "numbers::{closure#0}" "rf-written-impls-alone" "pair"
                        "rf-locals-by-name" "hygiene" "rf-first-function" "either" "rf-no-parens" "assertions" "rf-spaces-everywhere" "texts"
-                       "rf-path-node" "paths::c7" "rf-variant-always" "<impl at stdrows.rs:38:56: 38:60>::hash"})
+                       "rf-path-node" "paths::c7" "rf-box-called" "boxes::a7" "rf-own-max" "pats::a1" "rf-unsize-literal" "lits::d4" "rf-ret-region" "lits::d8" "rf-assign-fix" "items::a8::{closure#0}" "rf-fn-behind" "calls::t6" "rf-fn-any" "calls::t20" "rf-break-region" "calls::a6" "rf-pattern-alloc" "calls::sp_a" "rf-break-first" "breaks::b1" "rf-one-definition" "breaks::one_definition" "rf-first-element" "breaks::elements" "rf-variant-always" "<impl at stdrows.rs:38:56: 38:60>::hash"
+                       ;; rust-silent-1224's
+                       "rf-signed-switch" "quiet::e1" "rf-packed-drops" "quiet::p2" "rf-packed-capture" "quiet::r1" "rf-derive-packed" "quiet::<impl*>::fmt"
+                       "rf-private-fields" "quiet::h1" "rf-depth-8" "quiet::d1" "rf-digit-byte" "quiet::c3" "rf-any-size-of" "quiet::c5" "rf-c-units" "quiet::c1" "rf-fn-supertrait" "quiet::cbt"})
 
 (defn- normal [t] (-> t (str/replace #"impl at [^> ]*/stdrows\.rs" "impl at stdrows.rs") (str/replace #"\{closure@[^{}]*\}" "{closure}") (str/replace #"const [^\n]*::promoted\[(\d+)\]" "const promoted[$1]") str/trimr))
 
@@ -30,17 +33,21 @@
 (defn -main [front-dir mir & [built]]
   (if built
     (let [rows (#'bc/oracle-bodies (File. (str built "/stdrows")) pass)]
-      (spit mir (apply str (for [[k t] (sort rows)] (str "// MIR for `" (normal k) "`\n" (normal t) "\n\n"))))
+      (spit mir (apply str ;; (an array length's own body is not the front's to build here: `an anonymous constant`)
+                           (for [[k t] (sort rows) :when (not (re-find #"^quiet::c\d::\{constant#" (normal k)))] (str "// MIR for `" (normal k) "`\n" (normal t) "\n\n"))))
       (println (str "std-rows: " (count rows) " bodies written")))
-    (let [want (read-rows mir) bad (wrong want (ours front-dir))]
+    ;; (STD_ROWS_FAULTS=F,..: those faults alone, by hand)
+    (let [want (read-rows mir) bad (wrong want (ours front-dir)) planted (if-let [o (System/getenv "STD_ROWS_FAULTS")] (select-keys faults (str/split o #",")) faults)]
       (doseq [[k w g] bad]
         (println "FAIL" k)
         (if (str/includes? g "\n") (println "  " (pr-str (#'bc/first-diff (#'bc/alloc-ids-normal w) (#'bc/alloc-ids-normal g)))) (println "  " g)))
-      (let [quiet (vec (for [[f row] (sort faults)
-                             :let [g (get (binding [tc/*fault* f c/*fault* f] (ours front-dir row)) row)]
+      (let [quiet (vec (for [[f row] (sort planted)
+                             :let [;; (a derive's impl by its place in the file: `*` for it)
+                                   row (if (str/includes? row "*") (let [[a b] (str/split row #"\*")] (first (filter #(and (str/starts-with? % a) (str/ends-with? % b)) (sort (keys want))))) row)
+                                   g (get (binding [tc/*fault* f c/*fault* f] (ours front-dir row)) row)]
                              :when (or (nil? g) (nil? (get want row)) (empty? (wrong {row (get want row)} {row g})))]
                          f))]
         (doseq [f quiet] (println "FAIL the fault" f "is not seen"))
         (println (str "std-rows: " (if (or (zero? (count want)) (seq bad) (seq quiet)) "FAILED" "passed") ": " (- (count want) (count bad)) " of " (count want)
-                      " bodies rustc's, " (- (count faults) (count quiet)) " of " (count faults) " planted faults seen"))
+                      " bodies rustc's, " (- (count planted) (count quiet)) " of " (count planted) " planted faults seen"))
         (System/exit (if (or (zero? (count want)) (seq bad) (seq quiet)) 1 0))))))

@@ -35,7 +35,13 @@
 (def scope-windows
   "Identifiers' scopes (Ident.create_scoped): [first-stamp last-stamp-or-nil scope] of each local structure item of an
   expression (`let module`, a local open), the identifiers stamped in it scoped there" (atom []))
-(defn reset-stamps! [] (reset! stamp 1000) (reset! abbrev-memo {}) (reset! self-memo {}) (reset! scope-windows []))
+(declare current-level nongen-level fresh-depth fresh-memo unifying weak-counter weak-names)
+(defn reset-stamps!
+  "The state of the typing of one program, as at the process's start (`sigs` types many)"
+  []
+  (reset! stamp 1000) (reset! abbrev-memo {}) (reset! self-memo {}) (reset! scope-windows [])
+  (reset! current-level 0) (reset! nongen-level nil) (reset! fresh-depth 0) (reset! fresh-memo nil) (reset! unifying nil)
+  (reset! weak-counter 0) (reset! weak-names {}))
 (def unit-stamp-base "The stamps of the identifiers of the stdlib's interfaces, apart from a program's" 100000000)
 (def unit-stamp (atom unit-stamp-base))
 (defmacro with-unit-stamps
@@ -81,7 +87,15 @@
 (defn newvar ([] (newty [:Tvar nil])) ([name] (newty [:Tvar name])))
 (defn newgenvar [] (newgenty [:Tvar nil]))
 
-(defn repr [t] (let [d (:desc @t)] (if (= :Tlink (d 0)) (recur (d 1)) t)))
+(defn- absent-kind? [k] (let [v @k] (cond (= :absent v) true (or (nil? v) (keyword? v)) false :else (recur v))))
+(defn repr
+  "Types.repr: the links followed, and an absent field (a hidden private method, an inherited class's dummy method) passed over"
+  [t]
+  (let [d (:desc @t)]
+    (case (d 0)
+      :Tlink (recur (d 1))
+      :Tfield (if (absent-kind? (d 2)) (recur (d 4)) t)
+      t)))
 (defn desc [t] (:desc @(repr t)))
 (defn level [t] (:level @(repr t)))
 (def ^:dynamic *trail* "Btype's snapshots: an atom of [cell old-value] while a unification may be backtracked" nil)
@@ -177,10 +191,11 @@
   (or (some (fn [[l f]] (when (= l tag) f)) (row-fields row)) rf-absent))
 
 (defn fixed-explanation
-  "Btype.fixed_explanation: the row's fixed explanation, or a reified row (its more a constructor)"
+  "Btype.fixed_explanation: the row's fixed explanation, or a reified row (its more a constructor), or a universal one (OCaml writes
+  that one in the row, Btype.make_fixed_univars; here its more says it)"
   [row]
   (or (row-fixed row)
-      (let [m (desc (row-more row))] (when (= :Tconstr (m 0)) [:Reified (m 1)]))))
+      (let [m (desc (row-more row))] (case (m 0) :Tconstr [:Reified (m 1)] :Tunivar [:Univar (row-more row)] nil))))
 (defn static-row
   "Btype.static_row: closed, and no field undecided"
   [row]
@@ -285,10 +300,23 @@
 
 (defn begin-def [] (swap! current-level inc))
 (defn end-def [] (swap! current-level dec))
+(def nongen-level
+  "Ctype.nongen_level: the level a non-generalizable variable is lowered to, or nil for the current one; a class's definition raises
+  the current level alone (begin_class_def), so that a weak variable of its `let` or of an instance variable stays outside of it"
+  (atom nil))
+(defn with-raised-nongen-level "Ctype.with_raised_nongen_level: f called with the nongen level the current one" [f]
+  (let [n @nongen-level] (reset! nongen-level nil) (try (f) (finally (reset! nongen-level n)))))
 (defmacro with-local-level
   "Ctype.with_local_level: body at a fresh level"
   [& body]
-  `(do (begin-def) (try (do ~@body) (finally (end-def)))))
+  `(do (begin-def) (try (with-raised-nongen-level (fn [] ~@body)) (finally (end-def)))))
+(defmacro with-local-level-for-class
+  "Ctype.with_local_level_for_class: body at a fresh level, the nongen level as it was"
+  [& body]
+  `(let [n# @nongen-level]
+     (reset! nongen-level (or n# @current-level))
+     (begin-def)
+     (try (do ~@body) (finally (end-def) (reset! nongen-level n#)))))
 
 (defn children [d]
   (case (d 0)
@@ -443,11 +471,44 @@
 
 (defn instance [t] (copy-with t (atom {})))
 (declare subst)
+(defn instance-univars
+  "Ctype.copy_sep: the body t of a polytype with its universal variables univs replaced by ts; only the nodes that have one of them
+  below them, not bound by a polytype on the way, are copied and the others shared, so that the type of an object with a polymorphic
+  method that names the object's own type (`method m : 'a. 'a -> 's -> 'a`) is not copied without end. fixed (instance_poly_fixed): a
+  row whose variable is one of them stays fixed, no tag added or taken away"
+  [univs ts t & [fixed]]
+  (let [m (atom (zipmap (map repr univs) ts)) parents (java.util.IdentityHashMap.) need (java.util.IdentityHashMap.)
+        binds? (fn [d] (and (= :Tpoly (d 0)) (some #(contains? @m (repr %)) (d 2))))]
+    (letfn [(visit [p t] (let [t (repr t)]
+                           (if-let [ps (.get parents t)]
+                             (when p (swap! ps conj p))
+                             (let [d (desc t)]
+                               (.put parents t (atom (if p [p] [])))
+                               (when-not (binds? d) (run! #(visit t %) (children d)))))))
+            (mark [t] (when-not (.containsKey need t) (.put need t true) (run! mark @(.get parents t))))
+            (go [t] (let [t (repr t)]
+                      (or (get @m t)
+                          (if-not (.containsKey need t)
+                            t
+                            (let [n (newty [:Tvar nil])]
+                              (swap! m assoc t n)
+                              (let [d (desc t) d' (map-desc go d) u (when (and fixed (= :Tvariant (d 0))) (row-more (d 1)))]
+                                (swap! n assoc :desc
+                                       (if (and u (contains? @m u) (= :Tunivar ((desc u) 0)))
+                                         [:Tvariant (assoc (d' 1) :fixed [:Univar u]
+                                                           :fields (mapv (fn [[l f]] [l (if (= :RFeither (f 0)) [(f 0) (assoc (f 1) :matched true)] f)])
+                                                                         (:fields (d' 1))))]
+                                         d')))
+                              n)))))]
+      (visit nil t)
+      (doseq [u (vec (keys @m)) :when (.containsKey parents u)] (mark u))
+      (go t))))
+
 (defn instance-poly
   "Ctype.instance_poly: a polytype's body with its universal variables fresh variables"
   [t]
   (let [t (repr t) d (desc t)]
-    (if (= :Tpoly (d 0)) (subst (d 2) (vec (repeatedly (count (d 2)) #(newvar))) (d 1)) t)))
+    (if (= :Tpoly (d 0)) (instance-univars (d 2) (vec (repeatedly (count (d 2)) #(newvar))) (d 1)) t)))
 (defn instance-list [ts] (let [m (atom {})] (mapv #(copy-with % m) ts)))
 
 (defn subst
@@ -551,6 +612,12 @@
   such a type never met itself again. A backtracked attempt restores it"
   (atom {}))
 
+(def ^:private fresh-memo
+  "The expansions that are not memorized for longer (in a fresh scope) made since the outermost unification
+  under way began, by [path args]: a class type's own name below itself is that type again within one unification, which had no end
+  otherwise (OCaml's abbreviations memorized in the nodes the expansion copies); nil outside of one"
+  (atom nil))
+
 (defn- expand-head-with
   "Ctype.try_expand_head, its step an abbreviation's expansion by (expand decl args level), nil when it cannot be expanded: the type
   with its head abbreviations expanded; Ctype's memorized abbreviations (a path applied to the same argument nodes expands to one
@@ -565,12 +632,20 @@
                   ;; (queue 546) a declaration with constrained parameters expands afresh: its expansion unifies, so a memorized one
                   ;; would carry another context's bindings (a GADT branch's local equations)
                   e (if (or (:local-abstract decl) (pos? @fresh-depth) (not (every? #(= :Tvar ((desc (repr %)) 0)) (:params decl))))
-                      (if (self-applied? decl (d 2))
+                      (if (or (:local-abstract decl) (pos? @fresh-depth))
+                        (let [k [(d 1) (mapv repr (d 2))] [e0 d0] (when-not (:local-abstract decl) (get @fresh-memo k))]
+                          (if (and e0 (identical? d0 decl) (not (seen (repr e0))) (not (identical? (repr e0) t)))
+                            e0
+                            (let [e (fresh)] (when (and e @fresh-memo) (swap! fresh-memo assoc k [e decl])) e)))
                         (let [k [(d 1) (mapv repr (d 2))] [e0 d0] (get @self-memo k)]
                           (if (and e0 (identical? d0 decl) (not (seen (repr e0))) (not (identical? (repr e0) t)))
                             e0
-                            (let [e (fresh)] (when e (log-change! self-memo) (swap! self-memo assoc k [e decl])) e)))
-                        (fresh))
+                            (let [e (fresh)]
+                              (when e
+                                (log-change! self-memo)
+                                ;; under the arguments as they are now too: the constraints' unification may have linked them
+                                (swap! self-memo assoc k [e decl] [(d 1) (mapv repr (d 2))] [e decl]))
+                              e))))
                       (let [k [(d 1) (mapv repr (d 2))]
                             [e0 d0] (get @abbrev-memo k)
                             e (when (and e0 (identical? d0 decl)) e0)]
@@ -709,9 +784,10 @@
 
 (defn update-level
   "Ctype.update_level: the levels of t's nodes lowered to lv; an abbreviation whose path is scoped deeper than lv
-  replaced by its expansion (linked to it), as a local module's type leaving its scope is; a locally abstract type (its
-  identifier's :scope) that no equation expands there escapes (Escape {kind = Constructor}: a unification error). An abbreviation
-  with such a type among its arguments is expanded, for one its expansion does not mention (update_level's second pass)"
+  replaced by its expansion (linked to it), as a local module's type leaving its scope is; a type that has none there, a local
+  module's own or a locally abstract one, escapes (Escape {kind = Constructor}: a unification error). An abbreviation
+  with such a type among its arguments is expanded, for one its expansion does not mention (update_level's second pass). The self type
+  of a class being typed does not leave it (its dummy method's :scope; Escape {kind = Self})"
   [lv t]
   (let [t (repr t)]
     (when (> (level t) lv)
@@ -723,7 +799,10 @@
             e (when (and sc (< lv sc)) (expansion))]
         (cond
           e (do (link! t e) (update-level lv e))
-          (and (:scope id) (< lv sc)) (escape-error (d 1))
+          (and (= :Tfield (d 0)) (= "*dummy method*" (d 1)) (< lv (:scope @(repr (d 3)) lv)))
+          (throw (ex-info "Unify" {:unify :escape-self}))
+          (and (= :Tunivar (d 0)) (< lv (:scope @t lv))) (throw (ex-info "Unify" {:unify :escape-univar}))
+          (and sc (< lv sc)) (escape-error (d 1))
           (and con? (seq (d 2)))
           ;; its level first, as set_level (): `'a it as 'a` is among its own arguments
           (let [lt (level t)]
@@ -731,9 +810,15 @@
                  (run! #(update-level lv %) (d 2))
                  (catch arbace.lang.ExceptionInfo x
                    (set-level! t lt)
-                   (if-let [e (when (= :escape (:unify (ex-data x))) (expansion))]
+                   (if-let [e (when (#{:escape :escape-self :escape-univar} (:unify (ex-data x))) (expansion))]
                      (do (link! t e) (update-level lv e))
                      (throw x)))))
+          ;; the name of a row or of an object, scoped deeper, dropped
+          (let [[np] (case (d 0) :Tvariant (row-name (d 1)) :Tobject (d 2) nil) i (when np (path-head np)) s (when i (or (:scope i) (ident-scope i)))]
+            (and s (< lv s)))
+          (do (log-change! t)
+              (swap! t assoc :desc (if (= :Tvariant (d 0)) [:Tvariant (set-row-name (d 1) nil)] [:Tobject (d 1) nil]))
+              (update-level lv t))
           :else (do (set-level! t lv)
                     (run! #(update-level lv %) (children d))))))))
 
@@ -781,6 +866,30 @@
 
 (declare unify unify-row unify-fields associate-fields build-fields)
 
+(defn- enter-poly
+  "Ctype.enter_poly: the bodies of two polytypes (d1 or d2 no polytype: one without universal variables), each side's universal variables
+  fresh ones of the pair's own (:binder), which unify-univar pairs as they meet, whatever their order and number, and that no variable of the
+  two types may be bound to (occur_univar). The copies are generic: a variable bound to one has it lowered to its level, so a universal
+  variable is met there, and an abbreviation in them expands at that level, its constrained parameters bound to them (typing-poly-bugs/pr5673)"
+  [t1 d1 t2 d2]
+  (let [binder (Object.) saved @current-level
+        side (fn [k t d]
+               (if (= :Tpoly (d 0))
+                 (instance-univars (d 2) (mapv (fn [_] (let [u (newty2 generic-level [:Tunivar nil])] (swap! u assoc :scope generic-level :binder [binder k]) u)) (d 2)) (d 1))
+                 t))]
+    (try (reset! current-level generic-level)
+         [(side 1 t1 d1) (side 2 t2 d2)]
+         (finally (reset! current-level saved)))))
+
+(defn- unify-univar
+  "Ctype.unify_univar over enter-poly's copies: two universal variables of one binder, a side each, neither paired yet, are one from now on
+  (linked); any other two are distinct"
+  [u1 u2]
+  (let [[b1 k1] (:binder @u1) [b2 k2] (:binder @u2)]
+    (when-not (and b1 (identical? b1 b2) (not= k1 k2)) (unify-error u1 u2))
+    (log-change! u2) (swap! u2 assoc :binder nil)
+    (link! u1 u2)))
+
 (defn- unify-list [l1 l2]
   (when-not (= (count l1) (count l2)) (unify-error nil nil))
   (dorun (map unify l1 l2)))
@@ -801,7 +910,13 @@
 
 (def ^:private unifying "The pairs of one abbreviation or datatype's types whose arguments are being unified" (atom nil))
 
+(declare unify*)
 (defn unify [t1 t2]
+  (if (and (pos? @fresh-depth) (nil? @fresh-memo))
+    (do (reset! fresh-memo {}) (try (unify* t1 t2) (finally (reset! fresh-memo nil))))
+    (unify* t1 t2)))
+
+(defn- unify* [t1 t2]
   (let [t1 (repr t1) t2 (repr t2)]
     (when-not (identical? t1 t2)
       (let [d1 (desc t1) d2 (desc t2)]
@@ -814,6 +929,8 @@
           (unify (expand-head-unif t1) t2)
           (= :Tvar (d1 0)) (do (occur t1 t2) (update-level (level t1) t2) (link! t1 t2))
           (= :Tvar (d2 0)) (do (occur t2 t1) (update-level (level t2) t1) (link! t2 t1))
+          (or (= :Tpoly (d1 0)) (= :Tpoly (d2 0))) (let [[b1 b2] (enter-poly t1 d1 t2 d2)] (unify b1 b2))
+          (= :Tunivar (d1 0) (d2 0)) (unify-univar t1 t2)
           (and (= :Tconstr (d1 0) (d2 0)) (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1))))
                (phantom-abbrev? (d1 1)))
           ;; Ctype.unify2: the heads expanded, so an abbreviation's parameters its expansion drops stay apart
@@ -907,10 +1024,6 @@
                                           (when-not (try-unify (go)) (unify-error t1 t2))
                                           (go)))
           (= :Tfield (d1 0) (d2 0)) (unify-fields t1 t2)
-          ;; Ctype.unify's polytypes: their universal variables paired (as fresh variables shared by both bodies)
-          (and (= :Tpoly (d1 0) (d2 0)) (= (count (d1 2)) (count (d2 2))))
-          (let [vs (vec (repeatedly (count (d1 2)) newvar))]
-            (unify (subst (d1 2) vs (d1 1)) (subst (d2 2) vs (d2 1))))
           (= :Tobject (d1 0) (d2 0)) (let [saved @t1]
                                        (link! t1 t2)
                                        (try (unify-fields (d1 1) (d2 1))
@@ -926,8 +1039,7 @@
               (and (= :private (field-kind-repr k)) (not= f "*dummy method*"))
               (do (link-kind! k (atom :absent))
                   (if (= :Tnil (d2 0)) (unify rem t2) (unify (newgenty [:Tnil]) rem)))
-              ;; an absent field (a hidden dummy method) is no field
-              (= :absent (field-kind-repr k)) (if (= :Tnil (d2 0)) (unify rem t2) (unify (newgenty [:Tnil]) rem))
+              (= f "*dummy method*") (throw (ex-info "Unify" {:unify :closed-self}))
               :else (unify-error t1 t2)))
           (= :Tnil (d1 0) (d2 0)) nil
           :else (unify-error t1 t2))))))
@@ -1087,89 +1199,107 @@
   [t]
   (let [d (desc t) decl (*find-type* (d 1))] (try-expand-decl decl (d 2) (level t))))
 
+(defn- deep-occur? [t ts] (some #(deep-occur t %) ts))
+
+(defn- hash-type-of
+  "Ctype.find_cltype_for_path, instantiated: the #-type of the class of path p at args, [node fields [path args]], nil when p is none's
+  or when the node occurs in its own arguments (PR#4505)"
+  [p args]
+  (when-let [{hp :params hm :manifest} (:hash (*find-type* p))]
+    (when-let [ty (repr (or (let [ts (instance-list (conj (vec hp) hm))] ; an instance: the row of #c is each use's own, as Ctype.subst copies it
+                                 (try-expand-decl {:params (vec (butlast ts)) :manifest (last ts)} args @current-level))
+                               (newvar)))]
+      (let [[k fields [q tl]] (desc ty)]
+        (when (and (= :Tobject k) (= p q) (not (deep-occur? ty tl))) [ty fields [p tl]])))))
+
 (defn- build-subtype
-  "Ctype.build_subtype without objects: [supertype change], change 0 Unchanged, 1 Equiv, 2 Changed"
-  [visited posi level t]
+  "Ctype.build_subtype: [supertype change], change 0 Unchanged, 1 Equiv, 2 Changed; visited the object, variant and abbreviation nodes on
+  the way, loops [variable type] pairs (a class type's own type below itself), level the expansions and enlargements left"
+  [visited loops posi level t]
   (let [t (repr t) d (desc t)
         pred-expand (fn [n] (if (and (even? n) (pos? n)) (dec n) n))
-        pred-enlarge (fn [n] (if (odd? n) (dec n) n))]
+        pred-enlarge (fn [n] (if (odd? n) (dec n) n))
+        ;; filter_visited: from the last object or variant on
+        filter-visited (fn [v] (drop-while #(not (#{:Tobject :Tvariant} ((desc %) 0))) v))
+        seen? (some #(identical? t %) visited)]
     (case (d 0)
-      :Tarrow (if (visited t)
+      :Tvar (if-let [t' (when posi (some (fn [[v t']] (when (identical? t (repr v)) t')) loops))] [t' 1] [t 0])
+      :Tarrow (if seen?
                 [t 0]
-                (let [v (conj visited t)
-                      [t1 c1] (build-subtype v (not posi) level (d 2))
-                      [t2 c2] (build-subtype v posi level (d 3))
+                (let [v (cons t visited)
+                      [t1 c1] (build-subtype v loops (not posi) level (d 2))
+                      [t2 c2] (build-subtype v loops posi level (d 3))
                       c (max c1 c2)]
                   (if (pos? c) [(newty [:Tarrow (d 1) t1 t2]) c] [t 0])))
-      :Ttuple (if (visited t)
+      :Ttuple (if seen?
                 [t 0]
-                (let [v (conj visited t)
-                      rs (mapv (fn [[_ x]] (build-subtype v posi level x)) (d 1))
+                (let [v (cons t visited)
+                      rs (mapv (fn [[_ x]] (build-subtype v loops posi level x)) (d 1))
                       c (reduce max 0 (map second rs))]
                   (if (pos? c) [(newty [:Ttuple (mapv (fn [[l _] [x _]] [l x]) (d 1) rs)]) c] [t 0])))
-      :Tconstr (let [decl (*find-type* (d 1))]
-                 (cond
-                   ;; a class's abbreviation: its #-type, named when its methods are unchanged
-                   (and (pos? level) posi decl (:hash decl)
-                        (let [e (desc (expand-head t))] (and (= :Tobject (e 0)) (not (opened-object (e 1))))))
-                   (let [{hp :params hm :manifest} (:hash decl)
-                         ty (repr (subst hp (d 2) hm))
-                         [_ ty1 [p tl1]] (desc ty)]
-                     (swap! ty assoc :desc [:Tvar nil])
-                     (let [[ty1' c] (build-subtype #{t} posi (pred-enlarge (pred-expand level)) ty1)
-                           nm (when-not (> c 1) [p tl1])
-                           t'' (newty [:Tobject ty1' nm])]
-                       (swap! ty assoc :desc [:Tlink t])
-                       [t'' 2]))
-                   (and (pos? level) decl (:manifest decl) (expand-abbrev-once t))
-                   (let [[t' c] (build-subtype visited posi (pred-expand level) (expand-abbrev-once t))]
-                     (if (pos? c) [t' c] [t 0]))
-                   (or (visited t) (nil? decl)) [t 0]
-                   :else
-                   (let [v (conj visited t)
-                         rs (mapv (fn [var a] (if (= var :co) (build-subtype v posi level a) [a 0]))
-                                  (or (:variance decl) (repeat :inv)) (d 2))
-                         c (reduce max 0 (map second rs))]
-                     (if (pos? c) [(newty [:Tconstr (d 1) (mapv first rs)]) c] [t 0]))))
+      :Tconstr
+      (let [decl (*find-type* (d 1))
+            t' (when (and (pos? level) decl (:manifest decl)) (some-> (expand-abbrev-once t) repr))]
+        (cond
+          t'
+          (let [level' (pred-expand level)
+                [ty ty1 [p tl1]] (when (and posi (= :Tobject ((desc t') 0)) (not (opened-object t'))) (hash-type-of (d 1) (d 2)))]
+            (if ty
+              ;; the class's #-type, its own node a variable meanwhile that stands for the type being built, then t
+              (let [t'' (newvar)]
+                (swap! ty assoc :desc [:Tvar nil])
+                (let [[ty1' c] (build-subtype [t'] (cons [ty t''] loops) posi (pred-enlarge level') ty1)
+                      nm (when-not (or (> c 1) (deep-occur ty ty1')) [p tl1])]
+                  (swap! t'' assoc :desc [:Tobject ty1' nm])
+                  (unify ty t)
+                  [t'' 2]))
+              (let [[t'' c] (build-subtype visited loops posi level' t')] (if (pos? c) [t'' c] [t 0]))))
+          (or seen? (nil? decl)) [t 0]
+          :else
+          (let [v (cons t visited)
+                rs (mapv (fn [var a] (if (= var :co) (build-subtype v loops posi level a) [a 0]))
+                         (or (:variance decl) (repeat :inv)) (d 2))
+                c (reduce max 0 (map second rs))]
+            (if (pos? c) [(newty [:Tconstr (d 1) (mapv first rs)]) c] [t 0]))))
       :Tvariant (let [row (d 1)]
-                  (if (or (visited t) (not (static-row row)))
+                  (if (or seen? (not (static-row row)))
                     [t 0]
                     (let [level' (pred-enlarge level)
-                          v (if (< level' level) #{t} (conj visited t))
+                          v (cons t (if (< level' level) nil (filter-visited visited)))
                           fs (mapv (fn [[l f :as orig]]
                                      (let [fv (field-view f)]
                                        (if-let [x (fv 1)]
-                                         (let [[x' c] (build-subtype v posi level' x)]
+                                         (let [[x' c] (build-subtype v loops posi level' x)]
                                            [[l (if (and posi (pos? level)) (rf-either-of x') (rf-present x'))] c])
                                          (if posi [[l (rf-either-of nil)] 0] [orig 0]))))
-                                   (filter-row-fields false (row-fields row)))
-                          c (reduce max 0 (map second fs))]
+                                   (filter-row-fields false (row-fields row)))]
                       ;; the row's name: OCaml's is lost (on its levels' update below the type's scope)
                       [(newty [:Tvariant (create-row (mapv first fs) (newvar) posi nil nil)]) 2])))
-      :Tobject (if (or (visited t) (opened-object (d 1)))
+      :Tobject (if (or seen? (opened-object (d 1)))
                  [t 0]
                  (let [level' (pred-enlarge level)
-                       v (if (< level' level) #{t} (conj visited t))
-                       [f' c] (build-subtype v posi level' (d 1))]
+                       v (cons t (if (< level' level) nil (filter-visited visited)))
+                       [f' c] (build-subtype v loops posi level' (d 1))]
                    (if (pos? c) [(newty [:Tobject f' nil]) c] [t 0])))
-      :Tfield (let [[t1 c1] (build-subtype visited posi level (d 3))
-                    [t2 c2] (build-subtype visited posi level (d 4))
+      :Tfield (let [[t1 c1] (build-subtype visited loops posi level (d 3))
+                    [t2 c2] (build-subtype visited loops posi level (d 4))
                     c (max c1 c2)]
                 (if (pos? c) [(newty [:Tfield (d 1) (field-public) t1 t2]) c] [t 0]))
       :Tnil (if posi [(newvar) 2] [t 0])
+      :Tpoly (let [[t1 c] (build-subtype visited loops posi level (d 1))] (if (pos? c) [(newty [:Tpoly t1 (d 2)]) c] [t 0]))
       [t 0])))
 
 (defn enlarge-type
   "Ctype.enlarge_type: the supertypes of t made flexible (two expansions)"
   [t]
-  (first (build-subtype #{} true 4 t)))
+  (first (build-subtype nil nil true 4 t)))
 
 (defn- subtype-error [] (throw (ex-info "Subtype" {:subtype true})))
 
 (declare unify)
 
 (defn subtype
-  "Ctype.subtype without objects, functors and universal variables: the constraints making t1 a subtype of t2, as a
+  "Ctype.subtype without functors: the constraints making t1 a subtype of t2, as a
   function that enforces them (unifications); throws {:subtype true} when t1 cannot be a subtype of t2"
   [t1 t2]
   (let [seen (atom #{})]
@@ -1185,6 +1315,8 @@
                                                  (not (identical? t (repr (expand-head t))))))
                           same-path? (fn [] (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1)))))]
                       (cond
+                        ;; a polymorphic method taken as a monomorphic one: an instance of it
+                        (and (= :Tpoly (d1 0)) (not= :Tpoly (d2 0))) (sub (instance-poly t1) t2 cs)
                         (or (= :Tvar (d1 0)) (= :Tvar (d2 0))) (conj cs [t1 t2])
                         (and (= :Tarrow (d1 0) (d2 0))
                              (or (= (d1 1) (d2 1)) (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
@@ -1211,6 +1343,7 @@
                         (if (and (tvar? (object-row (d1 1))) (tvar? (object-row (d2 1))))
                           (conj cs [t1 t2])
                           (sub-fields (d1 1) (d2 1) cs))
+                        (= :Tpoly (d2 0)) (let [[b1 b2] (enter-poly t1 d1 t2 d2)] (sub b1 b2 cs))
                         :else (conj cs [t1 t2])))))))
             (sub-fields [ty1 ty2 cs]
               ;; Ctype.subtype_fields
@@ -1245,6 +1378,20 @@
                                   (and (= :Rpresent (v1 0) (v2 0)) (not= (nil? (v1 1)) (nil? (v2 1)))) (subtype-error)
                                   :else nil))))
                           cs pairs)
+                  (and (= :Tunivar (m1 0) (m2 0)) (= (boolean (:closed r1row)) (boolean (:closed r2row))) (empty? r1)
+                       (empty? (if (:closed r1row) (filter-row-fields false r2) r2)))
+                  (reduce (fn [cs [_ f1 f2]]
+                            (if (nil? cs)
+                              cs
+                              (let [v1 (field-view f1) v2 (field-view f2) k (v1 0)]
+                                (cond
+                                  (not= k (v2 0)) nil
+                                  (= :Rabsent k) cs
+                                  (= :Rpresent k) (cond (and (v1 1) (v2 1)) (sub (v1 1) (v2 1) cs) (or (v1 1) (v2 1)) nil :else cs)
+                                  (and (v1 1) (v2 1) (empty? (v1 2)) (empty? (v2 2))) cs
+                                  (and (not (v1 1)) (not (v2 1)) (= 1 (count (v1 2)) (count (v2 2)))) (sub (first (v1 2)) (first (v2 2)) cs)
+                                  :else nil))))
+                          (sub (:more r1row) (:more r2row) cs) pairs)
                   :else nil)))]
       (let [cs (sub t1 t2 [])]
         (fn [] (doseq [[a b] cs]
@@ -1260,6 +1407,102 @@
                         (swap! seen conj t)
                         (or (tvar? t) (some go (children (desc t)))))))]
       (boolean (go t)))))
+
+(defn free-univar
+  "Ctype.occur_univar: a universal variable of t that no polytype of t about it binds, or nil"
+  [t]
+  (let [seen (java.util.IdentityHashMap.)]                        ; node -> the variables bound at every way to it so far
+    (letfn [(go [bound t]
+              (let [t (repr t) before (.get seen t)
+                    bound (if before (into #{} (filter bound) before) bound)]
+                (when-not (= before bound)
+                  (.put seen t bound)
+                  (let [d (desc t)]
+                    (case (d 0)
+                      :Tunivar (when-not (contains? bound t) t)
+                      :Tpoly (go (into bound (map repr) (d 2)) (d 1))
+                      (some #(go bound %) (children d)))))))]
+      (go #{} t))))
+
+(defn variables
+  "The variables of t, a row's too"
+  [t]
+  (let [seen (java.util.IdentityHashMap.) r (atom [])]
+    (letfn [(go [t] (let [t (repr t)]
+                      (when-not (.containsKey seen t)
+                        (.put seen t true)
+                        (if (tvar? t) (swap! r conj t) (run! go (children (desc t)))))))]
+      (go t))
+    @r))
+
+(defn- path-equiv [p1 p2] (or (= p1 p2) (= (*normalize-type-path* p1) (*normalize-type-path* p2))))
+
+(defn mark-types*
+  "Every node of ts put into seen, an IdentityHashMap"
+  [^java.util.IdentityHashMap seen ts]
+  (letfn [(go [t] (let [t (repr t)] (when-not (.containsKey seen t) (.put seen t true) (run! go (children (desc t))))))]
+    (run! go ts))
+  seen)
+(defn mark-types "Btype's marks: every node of ts, for free-variable" [ts] (mark-types* (java.util.IdentityHashMap.) ts))
+
+(defn nodes
+  "Every node of ts once, in the order Btype's iterator reaches them: a node before what stands under it"
+  [ts]
+  (let [seen (java.util.IdentityHashMap.) r (volatile! (transient []))]
+    (letfn [(go [t] (let [t (repr t)] (when-not (.containsKey seen t) (.put seen t true) (vswap! r conj! t) (run! go (children (desc t))))))]
+      (run! go ts))
+    (persistent! @r)))
+
+(defn equal-types?
+  "Ctype.is_equal without renaming, no abbreviation expanded: ts and us the same types with the same variables"
+  [ts us]
+  (let [seen (atom #{})]
+    (letfn [(eq [t u]
+              (let [t (repr t) u (repr u)]
+                (or (identical? t u) (contains? @seen [t u])
+                    (let [d (desc t) e (desc u)]
+                      (swap! seen conj [t u])
+                      (and (= (d 0) (e 0)) (not= :Tvar (d 0))
+                           (case (d 0)
+                             :Tconstr (path-equiv (d 1) (e 1))
+                             :Tarrow (= (d 1) (e 1))
+                             :Tfield (= (d 1) (e 1))
+                             :Tvariant (= (sort (map first (row-fields (d 1)))) (sort (map first (row-fields (e 1)))))
+                             true)
+                           (let [a (children d) b (children e)] (and (= (count a) (count b)) (every? true? (map eq a b)))))))))]
+      (and (= (count ts) (count us)) (every? true? (map eq ts us))))))
+
+(defn free-variable
+  "Ctype.closed_type: a variable of t that is not marked in seen, nil when there is none (an object's name and a static row's more not
+  counted); t's nodes are marked"
+  [seen t]
+  (letfn [(go [t] (let [t (repr t)]
+                    (when-not (.containsKey seen t)
+                      (.put seen t true)
+                      (let [d (desc t)]
+                        (case (d 0)
+                          :Tvar t
+                          :Tobject (go (d 1))
+                          :Tvariant (let [cs (row-children (dissoc (d 1) :name))] (some go (if (static-row (d 1)) (butlast cs) cs)))
+                          (some go (children d)))))))]
+    (go t)))
+
+(defn nongen-variables
+  "Ctype.add_nongen_vars_in_schema in the empty environment: the variables of ts that are not generic (a method's that is not public and a
+  static row's more not counted)"
+  [ts]
+  (let [seen (java.util.IdentityHashMap.) r (atom [])]
+    (letfn [(go [t] (let [t (repr t)]
+                      (when-not (.containsKey seen t)
+                        (.put seen t true)
+                        (let [d (desc t)]
+                          (case (d 0)
+                            :Tvar (when (not= generic-level (level t)) (swap! r conj t))
+                            :Tfield (do (when (= :public (field-kind-repr (d 2))) (go (d 3))) (go (d 4)))
+                            :Tvariant (let [cs (row-children (d 1))] (run! go (if (static-row (d 1)) (butlast cs) cs)))
+                            (run! go (children d)))))))]
+      (run! go ts))
+    @r))
 
 (defn generalizable?
   "Ctype.generalizable: some node of t above level lv"
@@ -1285,7 +1528,7 @@
   that the relaxed value restriction generalizes only the covariant ones; a declaration's :variance gives its
   parameters' (:co or :inv; an abstract type's are invariant)"
   [t]
-  (let [lv @current-level
+  (let [lv (or @nongen-level @current-level)
         visited (atom #{})]
     (letfn [(go [co t]
               (let [t (repr t) d (desc t)]
@@ -1381,7 +1624,7 @@
 (def ^:private weak-counter (atom 0))
 (def ^:private weak-names (atom {}))
 
-(defn- letter-of-int [i] (str (char (+ 97 (mod i 26))) (let [n (quot i 26)] (if (zero? n) "" n))))
+(defn letter-of-int [i] (str (char (+ 97 (mod i 26))) (let [n (quot i 26)] (if (zero? n) "" n))))
 
 (defn nameable-row
   "Out_type.nameable_row: a row printed by its name"
@@ -1484,7 +1727,7 @@
               (and (tvar? v) (not= generic-level (level v)))
               (let [n (or (get @weak-names v) (let [n (str "'_weak" (swap! weak-counter inc))] (swap! weak-names assoc v n) n))]
                 (recur (rest vs) (assoc m v n) used))
-              nm (let [n (if (used nm) (first (remove used (map #(str nm %) (iterate inc 1)))) nm)]
+              nm (let [n (if (used nm) (first (remove used (map #(str nm %) (range)))) nm)]
                    (recur (rest vs) (assoc m v (str "'" n)) (conj used n)))
               :else (let [n (loop [] (let [n (letter-of-int @counter)] (swap! counter inc) (if (or (named n) (used n)) (recur) n)))]
                       (recur (rest vs) (assoc m v (str "'" n)) (conj used n))))))))))
@@ -1511,7 +1754,7 @@
   (let [t (repr t) d (desc t)
         paren (fn [p s] (if (> prec p) (str "(" s ")") s))]
     (case (d 0)
-      :Tvar (get names t "'_")
+      (:Tvar :Tunivar) (get names t "'_")
       :Tarrow (let [l (d 1)
                     lab (case (l 0) :Nolabel "" :Labelled (str (l 1) ":") :Optional (str "?" (l 1) ":"))
                     arg (if (is-optional l)
@@ -1539,6 +1782,7 @@
                      fs (filter (fn [[_ k _]] (= :public (field-kind-repr k))) fs)
                      open (not= :Tnil ((desc r) 0))]
                  (str "< " (str/join "; " (concat (map (fn [[n _ x]] (str n " : " (type-text names x 0))) fs) (when open [".."]))) " >"))
+      :Tpoly (str (str/join " " (map #(names (repr %) "_") (d 2))) ". " (type-text names (d 1) 0))
       "?")))
 
 (defn type-scheme-text
@@ -1564,7 +1808,6 @@
 (defn- mcomp-incompatible [] (throw (ex-info "Incompatible" {:unify :incompatible})))
 
 
-(defn- path-equiv [p1 p2] (or (= p1 p2) (= (*normalize-type-path* p1) (*normalize-type-path* p2))))
 
 (declare mcomp* mcomp)
 
@@ -1731,7 +1974,7 @@
                   (= :Tpoly k1 k2)
                   (if (= (count (d1 2)) (count (d2 2)))
                     (let [vs (vec (repeatedly (count (d1 2)) newvar))]
-                      (mcomp* pairs (subst (d1 2) vs (d1 1)) (subst (d2 2) vs (d2 1))))
+                      (mcomp* pairs (instance-univars (d1 2) vs (d1 1)) (instance-univars (d2 2) vs (d2 1))))
                     (mcomp-incompatible))
                   (= :Tunivar k1 k2) nil
                   :else (mcomp-incompatible))))))))))
