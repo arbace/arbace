@@ -64,7 +64,8 @@ max_locals cannot hold this and the parameters is not a format error (JVMS 4.7.3
 verifier refuses it (§5; JVS13 (a), where HotSpot's parser throws a ClassFormatError, "Arguments can't fit into locals"). The attributes
 read: Code (max_stack, max_locals, code, exception table, StackMapTable, LineNumberTable), Exceptions, ConstantValue,
 InnerClasses, EnclosingMethod, Signature, SourceFile, BootstrapMethods, MethodParameters, RuntimeVisibleAnnotations,
-RuntimeVisibleParameterAnnotations, AnnotationDefault, Record, NestHost, NestMembers, PermittedSubclasses; the rest
+RuntimeVisibleParameterAnnotations, AnnotationDefault, Record (of a component its Signature and
+RuntimeVisibleAnnotations), NestHost, NestMembers, PermittedSubclasses; the rest
 are skipped as JVMS 4.7.1 allows.
 
 Defining (JVMS 5.3.5): the name must match (`NoClassDefFoundError` "... (wrong name: ...)"), a class of the loader's

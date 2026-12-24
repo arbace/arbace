@@ -36006,7 +36006,8 @@ isAnnotationPresent, getParameterAnnotations, Method.getDefaultValue, @Inherited
 hashCode, IncompleteAnnotationException) are unchanged; what is new is the data of a class file the core lowers.
 
 - **Row 9, the core** (`arbace.kernel.jvmeval`'s `annotation-lines`, under reflect-data's lines): a class file's
-  RuntimeVisibleAnnotations of the class, its methods, constructors and fields (T, M, C, F), RuntimeVisibleParameterAnnotations
+  RuntimeVisibleAnnotations of the class, its methods, constructors, fields and record components (T, M, C, F, A; A and the
+  components themselves, R, since jvm-record-annotations-1224: b2j's fixture `record-annotations`), RuntimeVisibleParameterAnnotations
   (P), AnnotationDefault (D) and RuntimeVisibleTypeAnnotations outside Code (Y, their constants N) are built, b2j's encoding
   written again (the core loads no crop namespace; a supertype's and a throws clause's index, which arbace.kernel.jvm's unit
   writes as the class's name, is the name's index again among the class's interfaces and the method's Exceptions). Element values of every kind: the primitives, String, Class (a primitive's,
