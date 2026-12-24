@@ -10267,7 +10267,11 @@
                            (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
                              (and (not (checking?)) (seq (:tmpls e)) (not (:obj e))) (assoc :set e))
                            e)
-      (= :mptr-fnset (:op e)) (if (and (= 1 (count (:fns e))) (not (:open e))) (mptr-fn-node (first (:fns e))) e)
+      (= :mptr-fnset (:op e)) (if (and (= 1 (count (:fns e))) (not (:open e)))
+                                ;; (cpp-loud-1224, the code generator: a template-id's set kept, :mset, for a parameter pack the target's type
+                                ;; completes, [temp.arg.explicit]/9: `int (S::*p)(int, int) = &S::m<int>;` of `int m(T...)`)
+                                (cond-> (mptr-fn-node (first (:fns e))) (and (not (checking?)) (:targs-text (:tset e))) (assoc :mset e))
+                                e)
       (abi/arr? t) {:op :decay :e e :ty (abi/ptr (:of t)) :cat :pr}
       ;; a function lvalue: its address; *p of a function pointer p: p itself
       ;; (cpp-s14: a call's :fn is the function called, not the one its reference result designates)
@@ -10949,6 +10953,7 @@
                 (when-let [h (:fnaddr-sure-none? @hooks)]
                   (when (h ts (abi/unq (:to mt)))
                     (fail :overload "no matches converting function '" (or (:name ts) "") "' to the pointer's function type"))))))
+        e (if (and (:mset e) (abi/mptr? (abi/unq t)) (not= (:to (:ty e)) (:to (abi/unq t)))) (or (mptr-matching (:mset e) (abi/unq t)) e) e)
         e (if (= :mptr-fnset (:op e))
             (let [mt (abi/unq t)
                   ;; (cpp-sema-inst (5): a member template's set, its specializations of the target's function type,
@@ -18288,9 +18293,9 @@
           :else (recur (inc i) d start out))))))
 
 (defn- blank-literals
-  "cpp-loud-1224, the code generator: `s` with its comments and its string and character literals blanked, its length kept."
+  "cpp-loud-1224, the code generator: `s` with its comments and its string and character literals blanked, its length and the literals' quotes kept."
   [^String s]
-  (str/replace s #"(?s)/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\])*\"|(?<![0-9A-Fa-f])'(?:\\.|[^'\\])*'" (fn [m] (str/replace m #"[^\n]" " "))))
+  (str/replace s #"(?s)/\*.*?\*/|//[^\n]*|\"(?:\\.|[^\"\\])*\"|(?<![0-9A-Fa-f])'(?:\\.|[^'\\])*'" (fn [m] (if (str/starts-with? m "/") (str/replace m #"[^\n]" " ") (str/replace m #"[^\n\"']" " ")))))
 
 (defn- split-captures
   "The captures of a lambda's introducer `s`, its text without the brackets: split-top's; for the code generator (cpp-loud-1224) by a scan
@@ -18299,16 +18304,25 @@
   [^String s]
   (if (checking?) (split-top s)
     (let [n (count s)
-          part (fn [out a b] (let [p (str/trim (subs s a b))] (if (seq p) (conj out p) out)))]
+          part (fn [out a b] (let [p (str/trim (subs s a b))] (if (seq p) (conj out p) out)))
+          ;; (a `<` that may open template arguments: after an identifier, a `>` after it outside parentheses)
+          opens? (fn [i] (and (re-find #"(?<![\w.])[A-Za-z_]\w*\s*$" (subs s 0 i))
+                              (loop [j (inc (long i)) d 0]
+                                (when (< j n)
+                                  (let [c (.charAt s j)]
+                                    (cond (#{\( \[ \{} c) (recur (inc j) (inc d))
+                                          (#{\) \] \}} c) (when (pos? d) (recur (inc j) (dec d)))
+                                          (and (= c \>) (zero? d) (not= \- (.charAt s (dec j)))) true
+                                          :else (recur (inc j) d)))))))]
       (loop [i 0 d 0 angle 0 start 0 out []]
         (if (>= i n) (part out start n)
-          (let [c (.charAt s i) c2 (if (< (inc i) n) (.charAt s (inc i)) \space)]
+          (let [c (.charAt s i) c2 (char (if (< (inc i) n) (.charAt s (inc i)) \space))]
             (cond
               (or (and (= c \-) (= c2 \>)) (and (= c \<) (#{\< \=} c2)) (and (= c \>) (= c2 \=))) (recur (+ i 2) d angle start out)
               (#{\( \[ \{} c) (recur (inc i) (inc d) angle start out)
               (#{\) \] \}} c) (recur (inc i) (dec d) angle start out)
               (pos? d) (recur (inc i) d angle start out)
-              (and (= c \<) (str/index-of s ">" i)) (recur (inc i) d (inc angle) start out)
+              (and (= c \<) (opens? i)) (recur (inc i) d (inc angle) start out)
               (and (= c \>) (pos? angle)) (recur (inc i) d (dec angle) start out)
               (and (= c \,) (zero? angle)) (recur (inc i) d angle (inc i) (part out start i))
               :else (recur (inc i) d angle start out))))))))

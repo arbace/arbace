@@ -4416,13 +4416,20 @@
                                   ;; whose C the target type void(*)(void*) does not name)
                                   ex (cond (:targs-forms e) (resolve-args (:targs-scope e) t (:targs-forms e) false)
                                            (:targs-text e) (explicit-args t (:targs-text e) (:targs-scope e)))
-                                  b (atom (into {} (map-indexed vector ex)))]
+                                  ;; (cpp-loud-1224: a function parameter pack deduced against the target's remaining parameters, the pack's
+                                  ;; explicit arguments extended, [temp.arg.explicit]/9: `int (*p)(int, char) = &vp<int>;`)
+                                  packs? (some #(= :pack-exp (:k %)) (:ps sig))
+                                  ex-pack (when packs? (into {} (keep-indexed (fn [i a] (when (and (:pack (nth (:params t) i nil)) (:pack a)) [i (:pack a)])) ex)))
+                                  b (atom (reduce dissoc (into {} (map-indexed vector ex)) (keys ex-pack)))]
                               ;; (cpp-sema-misc, the checker: [temp.deduct.funcaddr]/2, a placeholder in the return type a non-deduced
                               ;; context, the return type determined by the specialization's instantiation)
-                              (when (and (= (count (:ps sig)) (count (:ps ft)))
+                              (when (if packs?
+                                      (and (deduce-by-type-match b tid (:ret sig) (:ret ft) #{} :none) (match-args b tid (:ps sig) (:ps ft))
+                                           (every? (fn [[i xs]] (= xs (vec (take (count xs) (:pack (get @b i)))))) ex-pack))
+                                      (and (= (count (:ps sig)) (count (:ps ft)))
                                          (let [aret? (and (sema/checking?) (= :auto (:k (abi/unq (:ret sig)))))]
                                            (every? true? (map (fn [P A] (deduce-by-type-match b tid P A #{} :none))
-                                                              (if aret? (:ps sig) (cons (:ret sig) (:ps sig))) (if aret? (:ps ft) (cons (:ret ft) (:ps ft)))))))
+                                                              (if aret? (:ps sig) (cons (:ret sig) (:ps sig))) (if aret? (:ps ft) (cons (:ret ft) (:ps ft))))))))
                                 (when-let [a (finish-deduction t @b)]
                                   (let [fid (instantiate-fn tid a)]
                                     ;; (cpp-sema-misc, the checker: [over.over]/2 with [dcl.spec.auto.general]/11, a specialization of
