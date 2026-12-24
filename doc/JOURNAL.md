@@ -4138,3 +4138,8 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Where from:** fault-classes-1223 (1227ece190) made the alignment evaluated, and with it what the evaluator cannot read a refusal.
 - **Alternative:** teach the text's evaluator sizeof without parentheses: one more form of many (`sizeof x.l`, `sizeof -1`, `sizeof T()`); the expression has them all.
 - **Checks:** test/cpp/selftest/alignas/ (five files, a control among them) and silent/alignas-expr, as both compilers; of g++.dg's 44 files with an alignment and a dg-error 40 pass, the other four fail as recorded; 205 others answer as on main. Read by the coordinator.
+
+## 2026-12-24 14:17 UTC: Python: `python -S` sets sys.flags.no_site (python-nosite-1224)
+
+- **What:** bin/pyi took `-S` and dropped it, so sys.flags.no_site was 0 where CPython 3.14.10 says 1. PYI_START_FLAGS carries it to go/arbace/py/sys.ae now. pyi imports site for no program, so the flag is all that changes. Found by silent-left-1224's sweep of options taken and not read.
+- **Read by the coordinator.** It moves the Python runtime's key. **Not run:** test_cmd_line and test_site, whose rows are owed to the next lib-test run. **Left:** PYI_START_FLAGS is lost where bin/pyi runs the interpreted runtime beside an older executable's compiled copy, which reads and unsets it first; a build of the checkout ends it.
