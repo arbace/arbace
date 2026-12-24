@@ -3215,3 +3215,18 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Run at 79d2f2dc17: 103 ci-run rows at both levels, all pass; 24 machine programs of riscv64, 0 failed; cinterp-check at 2837cec7fd. After it ci_close and SPEC alone, and main merged in.
 - Did not run: the whole of ci-run, a build of Arbace's own, the seed's embedded ci (it has the buffer until the next seed), TamaGo's configurations.
 - **To know:** a ci program sees what its runner was given, so a harness that keeps a lock open for writing hands it on: ci's own close theirs; bin/lib/core's, Rust's and C++'s were read, and nothing that breaks was found. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:30 UTC: A long switch's literals, and a wait nobody can end (managed-silent-2-1224)
+
+- **Read for defaults taken in silence:** JavaScript, Haskell, Scheme, Python and OCaml, by their lowerings and one program of corner cases each. The crop's own machine, the core's evaluator and the compiled program gave the same output on every line; no silent fault found in the five lowerings. Python equals CPython 3.14.10 on every line.
+- **Java:** `f(switch (k) { case 1 -> 1; default -> 2L; })` chose f(int), since the form of `2L` is that of `2`. The reader (repr/java) writes the literals of a switch expression of type long as `(long n)` now, `+2L` too (the review's), and the printer prints them `1L`. Row: FxDiffFound's tLongSwitch, against Java 26's answer. By reading, none of the JDK's 2,070 switch forms changes.
+- **wai:** `memory.atomic.wait32/64` without a timeout answered 2 (timed out) at once, though no other thread can wake it: a trap by name now, "endless wait with no other thread", as the core's lowering since mach-silent-1224. `bin/wai own` and its control, run by `bin/wai essential`.
+- **Left:** `f(k == 1 ? 1 : 2L)` printed anew is `1 : 2`; a finite wait answers 2 without the time passing (WAI.md).
+- **Checked:** `order-interp core` 362 of 363, the one that fails fails on main too; the compile check of two sources, 0 failed. **Not run:** java-check, repr-java's round trip, j2g-edge: the final proofs' rows 1.1, 2.5 and 4.18. Read by a non-author. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:30 UTC: The gate's own tests and plan: work done many times over is done once (gate-tests-time-1224)
+
+- **Measured on a loaded host:** gate-tests-test ran the whole suite of the gate's tests four times, three of them only to show that gate-reads-test refuses a bad trace; audited-test-test traced every call of a whole plan; and a `--full` plan asked each rotated part's digest seven times, 180 of its 250 to 320 seconds.
+- **Cured:** the planner asks each digest once (254 s to 144 s on the same load), plan.tsv, plan/ and rotation/ byte for byte the same; the three fake traces run no suite (0.4 s together): the one without `-f` runs a directory of one test, the same verdict, and its comment says that it would be refused with `-f` too; audited-test-test's strace stops on its own calls alone (`--seccomp-bpf`: 2 min 20 s, 14 min before).
+- **Why now:** the tests grew from 59 to 111 and the steps from 315 to 454 this week.
+- **Checked:** plan-logic, plan-store, rotation (73 rows), rotation-controls, audited-test-test and the three fakes. **Not run whole:** gate-tests-test, whose run through a symlink is still one whole suite. Read by the main session. Built as recommended, not ruled by the user.
