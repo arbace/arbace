@@ -1657,7 +1657,8 @@ name gave two answers and no word. No front of ours writes such a name; a unit w
 **The rule.** What a unit says that the dialect's tables do not know is refused by its name where the unit is read, once, before any engine
 sees an operation. The tables are `arbace.kernel.c`'s, beside `kinds`:
 
-- `name-sets`, the names an attribute may have (the integer, float and wide types, the operators, the memory orders, a fence's own, the flags);
+- `name-sets`, the names an attribute may have (the integer and float types; the wide ones, sN and uN to 8,388,608 bits, LLVM's own bound; the
+  operators, the memory orders, a fence's own, the flags);
 - `kind-names`, by node kind which attribute takes which set;
 - `special-shapes`, of each operation raised by hand its attributes (each whole combination), its regions' number and its names;
 - `commands`, those of them that stand at the unit's top and there alone; `op-keys`, the keys any operation may have.
@@ -1686,7 +1687,7 @@ refused by name by ci's loader and by `arbace.kernel.native.exe`, which also ref
 in Clojure, one of 3.9 MB and 2,511 forms in 4.6 s and 2.2 s, against about 40 s for its executable; in the evaluator the smaller one's
 load went from 0.03-0.05 s of user time to 0.05-0.07 s.
 
-**The checks.** `test/core/kernel/flat-names.edn`: 19 edits of c-sample.core, each refused by the name it says by both the Clojure check and
+**The checks.** `test/core/kernel/flat-names.edn`: 20 edits of c-sample.core, each refused by the name it says by both the Clojure check and
 the evaluator (`core-kernel flat-sample`); seven of them run again with the fault put back in the evaluator (`any-name`, `any-shape`, `any-label`),
 where the unit is taken. `flat-sample` fails when the tables and their Go text part. `native-exe-sample` holds two refusals of
 the executable's; `test/c/run/tls-alias.c` two threads that write
