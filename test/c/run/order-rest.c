@@ -180,6 +180,21 @@ static void r120(void) {
   { reset(); unsigned char v = (gsh + (((gsc - gsc)) * ful ())); printf("128 %lld %s\n", (long long)v, tr); }
   { reset(); gsc *= (((gsh * ((2 * (fi ())))) + gsc) + 1); printf("129 %lld %s\n", (long long)gsc, tr); }
 }
+static void r130(void) {
+  { reset(); auc[1] += (((fu (), 2) | (gsc ? ful () : 7)) + ((5 + qus ()) < -(1))); printf("130 %lld %s\n", (long long)auc[1], tr); }
+  { reset(); long long v = (guc = (-((gi - fl ())) ^ ~((B.f + gu)))); printf("131 %lld %lld %s\n", v, (long long)guc, tr); }
+  { reset(); long long v = (gul = (((unsigned short) (3 ? gsh : fuc ())) ^ ((unsigned short) (fu () - 3)))); printf("132 %lld %lld %s\n", v, (long long)gul, tr); }
+  { reset(); int v = (-((fi () ? 7 : gl)) + ((fu (), aul[1]) ^ (*pus <= fu ()))); printf("133 %lld %s\n", (long long)v, tr); }
+  { reset(); long long v = (gu = (((fb () == fb ()) | ((unsigned char) 3)) ^ ((qi () - qi ()) - (fsh (), gb)))); printf("134 %lld %lld %s\n", v, (long long)gu, tr); }
+  { reset(); int v = ((fl (), -(ql ())) * ((ful () << (qb () & 3)) - (quc (), gl))); printf("135 %lld %s\n", (long long)v, tr); }
+  { reset(); long long v = (int) (((gi + fl ()) ^ 3) << 1); printf("136 %lld %s\n", v, tr); }
+  { reset(); long long v = ((fu () | 3) & 1) + gu; printf("137 %lld %s\n", v, tr); }
+  { reset(); long long v = ((fuc () | 255) + gi) - (fsh (), 1); printf("138 %lld %s\n", v, tr); }
+  { reset(); long long v = (-gu * -(fu () + 0u)) + gu; printf("139 %lld %s\n", v, tr); }
+  { reset(); long long v = -(fu ()) * -gu; printf("140 %lld %s\n", v, tr); }
+  { reset(); long long v = gi & -(fi () == 5); printf("141 %lld %s\n", v, tr); }
+  { reset(); long long v = gi - (gi & fi ()); printf("142 %lld %s\n", v, tr); }
+}
 int main(void) {
   r0();
   r20();
@@ -188,5 +203,6 @@ int main(void) {
   r80();
   r100();
   r120();
+  r130();
   return 0;
 }

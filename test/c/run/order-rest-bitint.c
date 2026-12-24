@@ -103,9 +103,16 @@ static void r40(void) {
   { reset(); long long v = (gsh = ((fv4 () & *psh) - (fi (), fb4 ()))); printf("48 %lld %lld %s\n", v, (long long)gsh, tr); }
   { reset(); _BitInt(40) v = ((fl (), (gi - gb)) - ((fb4 (), fv1 ()) - ((long) fuc ()))); printf("49 %lld %s\n", (long long)v, tr); }
 }
+static void r50(void) {
+  { reset(); long long v = (gv4 = (((fuc () - fv4 ()) & -(gb)) - ((fb1 () - 5) + -(fb1 ())))); printf("50 %lld %lld %s\n", v, (long long)gv4, tr); }
+  { reset(); gi &= (((qb1 (), fv4 ()) - (qb1 () - 7)) ^ ~(((_BitInt(40)) gb4))); printf("51 %lld %s\n", (long long)gi, tr); }
+  { reset(); unsigned char v = ((-(1) - (fv1 () ? 2 : fu ())) + ((fv1 () + fb4 ()) - (ql (), B.f))); printf("52 %lld %s\n", (long long)v, tr); }
+  { reset(); gb4 += (~((B.m ? fi () : gv4)) + (fb1 (), (B.s == fv1 ()))); printf("53 %lld %s\n", (long long)gb4, tr); }
+}
 int main(void) {
   r0();
   r20();
   r40();
+  r50();
   return 0;
 }

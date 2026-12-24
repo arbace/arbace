@@ -120,6 +120,8 @@
       (= :comma (x 0)) [:comma t (x 2) (convert t (x 3))]
       (and (b? x compares) (not= t t-bool)) (assoc x 2 t)
       (= t t-bool) (fold2 '!= t x (konst 0 u))
+      ;; a shift by a constant is cut at its left operand
+      (and cut? (b? x '#{<<}) (k? (x 4)) (< -1 (long (.longValue (biginteger ((x 4) 2)))) (bits t))) (fold2 '<< t (convert t (x 3)) (x 4))
       ;; a product alone is cut inside
       (and cut? (b? x '#{*})) (let [tx [(bits t) true]] (convert t (fold2 '* tx (convert tx (x 3)) (convert tx (x 4)))))
       (and (u? x 'bit-not) (= (bits t) (bits u)) (= :x ((x 3) 0))) (fold1 'bit-not t (convert t (x 3)))
@@ -163,6 +165,8 @@
     (cond
       (k? a) (konst (if neg? (.negate (biginteger (a 2))) (.not (biginteger (a 2)))) t)
       (= :comma (a 0)) [:comma t (a 2) (fold1 op t (a 3))]
+      ;; into a conditional's arms
+      (= :q (m 0)) [:q t (m 2) (m 3) (fold1 op t (c (m 4))) (fold1 op t (c (m 5)))]
       (u? m op) (c x)
       neg? (cond
              (and (= o '-) (= t (type-of m))) (fold2 '- t y x)
@@ -192,6 +196,25 @@
   "[I J] for the operands of the operations a and b, the I-th and the J-th one value, or nil."
   [a b]
   (first (for [i [3 4] j [3 4] :when (same? (a i) (b j))] [i j])))
+
+(defn- may-be-set
+  "The bits that the value of the tree n can have set, as an unsigned number."
+  ^java.math.BigInteger [n]
+  (let [t (type-of n) mask (fn [t] (.subtract (.shiftLeft java.math.BigInteger/ONE (int (bits t))) java.math.BigInteger/ONE)) all (mask t)]
+    (case (n 0)
+      :k (.and (biginteger (n 2)) all)
+      :x (let [m (n 2) s (type-of m) v (may-be-set m)] (if (and (< (bits s) (bits t)) (not (unsigned? s)) (.testBit v (dec (int (bits s))))) all (.and v all)))
+      :b (cond (b? n compares) java.math.BigInteger/ONE
+               (= 'bit-and (n 1)) (.and (may-be-set (n 3)) (may-be-set (n 4)))
+               ('#{bit-or bit-xor} (n 1)) (.or (may-be-set (n 3)) (may-be-set (n 4)))
+               :else all)
+      all)))
+
+(defn- minus-bit
+  "b where the tree n is -b, signed, or one widened, b a value of one bit; or nil."
+  [n]
+  (cond (and (= :x (n 0)) (< (bits (type-of (n 2))) (bits (n 1)))) (recur (n 2))
+        (and (u? n '-) (not (unsigned? (type-of n))) (= java.math.BigInteger/ONE (may-be-set (n 3)))) (n 3)))
 
 (defn- fits-type
   "The one narrower type the operands of the sum n were widened from, where the mask k fits it; or nil."
@@ -237,7 +260,7 @@
             (and (= ab '[- -]) (same? (A 3) (B 3))) (fold2 '- t (c (B 4)) (c (A 4)))
             (and (= ab '[+ -]) (same? (A 3) (B 3))) (fold2 '+ t (c (A 4)) (c (B 4)))
             (and (= ab '[+ -]) (same? (A 4) (B 3))) (fold2 '+ t (c (A 3)) (c (B 4)))
-            (and (b? B '#{bit-and}) (or (same? A (B 3)) (same? A (B 4)))) (let [i (if (same? A (B 3)) 3 4)] (fold2 'bit-and t (merged (c a) (c (B i))) (fold1 'bit-not t (rest-of B i))))
+            (and (b? B '#{bit-and}) (or (same? A (B 3)) (same? A (B 4)))) (let [i (if (same? A (B 3)) 3 4)] (fold2 'bit-and t (fold1 'bit-not t (rest-of B i)) (merged (c a) (c (B i)))))
             (and (u? A 'bit-not) (u? B 'bit-not)) (fold2 '- t (c (B 3)) (c (A 3)))
             (all-ones? A) (fold1 'bit-not t (c b))
             (kval? A 0) (fold1 '- t (c b))
@@ -246,9 +269,9 @@
           (kval? B 1) (c a)
           (kval? B 0) (if (fx? a) [:comma t a (konst 0 t)] (konst 0 t))
           (and k (= (wrap k t) (wrap -1 t))) (fold1 '- t (c a))
-          (and (u? A '-) (u? B '-)) (fold2 '* t (c (A 3)) (c (B 3)))
-          (and (u? A '-) (easily-negated? b)) (fold2 '* t (c (A 3)) (negated b))
-          (and (u? B '-) (easily-negated? a)) (fold2 '* t (negated a) (c (B 3)))
+          ;; not of two effects
+          (and (u? A '-) (u? B '-) (not (and (fx? a) (fx? b)))) (fold2 '* t (c (A 3)) (c (B 3)))
+          (and (u? A '-) k (easily-negated? b)) (fold2 '* t (c (A 3)) (negated b))
           ;; a constant factor goes out
           (and (b? A '#{*}) (k? (A 4))) (if k (fold2 '* t (c (A 3)) (konst (.multiply k (biginteger ((A 4) 2))) t)) (fold2 '* t (fold2 '* t (c (A 3)) (c b)) (konst ((A 4) 2) t)))
           (and (b? B '#{*}) (k? (B 4))) (fold2 '* t (if (= :b ((bare b) 0)) (fold2 '* t (c (B 3)) (c a)) (fold2 '* t (c a) (c (B 3)))) (konst ((B 4) 2) t)))
@@ -258,25 +281,35 @@
                 (same? A B) (if (k? A) (c a) (merged (c a) (c b)))
                 (if (= op 'bit-or) (kval? B 0) (all-ones? B)) (c a)
                 (if (= op 'bit-or) (all-ones? B) (kval? B 0)) (if (fx? a) [:comma t a (konst (B 2) t)] (konst (B 2) t))
+                ;; what the bits x can have decide
+                (and k (= op 'bit-or) (zero? (.signum (.andNot (may-be-set a) (wrap k (assoc t 1 true)))))) (if (fx? a) [:comma t a (konst k t)] (konst k t))
+                (and k (= op 'bit-and) (zero? (.signum (.and (may-be-set a) k)))) (if (fx? a) [:comma t a (konst 0 t)] (konst 0 t))
+                (and k (= op 'bit-and) (zero? (.signum (.andNot (may-be-set a) k)))) (c a)
+                (and k (= op 'bit-and) (b? A '#{bit-or}) (k? (A 4)) (zero? (.signum (.andNot k (biginteger ((A 4) 2)))))) (if (fx? a) [:comma t a (konst k t)] (konst k t))
                 ;; (x + y) & 63 is computed in x's and y's own type where the mask fits it
                 (and k (= op 'bit-and) (b? A '#{+ -}) (fits-type A k))
                 (let [o (other (fits-type A k) true)] (fold2 op t (convert t (fold2 (A 1) o (convert o (unwidened (A 3))) (convert o (unwidened (A 4))))) b))
                 (and k (b? A #{op}) (k? (A 4))) (fold2 op t (c (A 3)) (konst (value-of op ((A 4) 2) k) t))
                 (and (u? A 'bit-not) (u? B 'bit-not)) (fold1 'bit-not t (fold2 q t (c (A 3)) (c (B 3))))
+                ;; x & -b is b * x, b 0 or 1, not of two effects
+                (and (= op 'bit-and) (not k) (not (and (fx? a) (fx? b))) (or (minus-bit B) (minus-bit A)))
+                (let [z (minus-bit B)] (fold2 '* t (c (or z (minus-bit A))) (c (if z a b))))
                 i (fold2 q t (merged (c (A i)) (c (B j))) (fold2 op t (rest-of A i) (rest-of B j)))
                 (and (over A B q) (not (fx? A))) (c b)
                 (over A B op) (c a)
                 (and (over B A q) (not (fx? B))) (c a)
                 (over B A op) (c b)))
+      ;; (x ^ 3) << 1 is (x << 1) ^ 6
+      << (when (and k (b? A '#{bit-and bit-or bit-xor}) (k? (A 4))) (fold2 (A 1) t (fold2 '<< t (c (A 3)) b) (konst (value-of '<< ((A 4) 2) k) t)))
       bit-xor (let [part-of (fn [x y] (when (b? x '#{bit-and bit-or}) (cond (same? (x 3) y) 3 (same? (x 4) y) 4)))
-                    x (bare a) y (bare b) [i j] (when (and (b? A '#{bit-and bit-xor}) (b? B #{(A 1)})) (shared A B))]
+                    [i j] (when (and (b? A '#{bit-and bit-xor}) (b? B #{(A 1)})) (shared A B))]
           (cond
             (same? A B) (konst 0 t)
             (kval? B 0) (c a)
             (all-ones? B) (fold1 'bit-not t (c a))
-            (and (u? x 'bit-not) (u? y 'bit-not)) (fold2 'bit-xor t (c (x 3)) (c (y 3)))
-            (u? x 'bit-not) (if k (fold2 'bit-xor t (c (x 3)) (konst (.not ^java.math.BigInteger k) t)) (fold1 'bit-not t (fold2 'bit-xor t (c (x 3)) (c b))))
-            (u? y 'bit-not) (fold1 'bit-not t (fold2 'bit-xor t (c (y 3)) (c a)))
+            (and (u? A 'bit-not) (u? B 'bit-not)) (fold2 'bit-xor t (c (A 3)) (c (B 3)))
+            (u? A 'bit-not) (if k (fold2 'bit-xor t (c (A 3)) (konst (.not ^java.math.BigInteger k) t)) (fold1 'bit-not t (fold2 'bit-xor t (c (A 3)) (c b))))
+            (u? B 'bit-not) (fold1 'bit-not t (fold2 'bit-xor t (c (B 3)) (c a)))
             (and k (b? A '#{bit-xor}) (k? (A 4))) (fold2 'bit-xor t (c (A 3)) (konst (value-of 'bit-xor ((A 4) 2) k) t))
             (and (b? A '#{bit-xor}) (same? (A 3) B)) (c (A 4))
             (and (b? A '#{bit-xor}) (same? (A 4) B)) (c (A 3))
@@ -293,6 +326,9 @@
           (cond
             (and (u? x 'bit-not) (u? y 'bit-not)) (fold2 op t (y 3) (x 3))
             (and (u? x '-) (u? y '-) (or eq? (not (unsigned? u)))) (fold2 op t (y 3) (x 3))
+            ;; a constant the other's narrower type has not: decided
+            (and (k? y) (= :x (x 0)) (not= (biginteger (y 2)) (biginteger (wrap (y 2) (type-of (x 2))))))
+            (let [v (biginteger (y 2)) neg? (neg? (.signum v)) r (konst (case op != 1 == 0 (< <=) (if neg? 0 1) (if neg? 1 0)) t)] (if (fx? a) [:comma t a r] r))
             (and (b? x '#{+ -}) (k? (x 4)) (k? y) (or eq? (not (unsigned? u))))
             (fold2 op t (x 3) (konst (value-of (if (= '+ (x 1)) '- '+) (y 2) ((x 4) 2)) u))))))))
 
@@ -371,7 +407,10 @@
       :else
       (or (rewritten op t a b)
           (cond (= :comma (A 0)) [:comma t (A 2) (fold2 op t (convert (type-of a) (A 3)) b)]
-                (= :comma (B 0)) [:comma t (B 2) (fold2 op t a (convert (type-of b) (B 3)))])
+                (= :comma (B 0)) [:comma t (B 2) (fold2 op t a (convert (type-of b) (B 3)))]
+                ;; an operation with a constant goes into a conditional's arms
+                (and (= :q (A 0)) (k? B)) [:q t (A 2) (A 3) (fold2 op t (convert (type-of a) (A 4)) b) (fold2 op t (convert (type-of a) (A 5)) b)]
+                (and (= :q (B 0)) (k? A)) [:q t (B 2) (B 3) (fold2 op t a (convert (type-of b) (B 4))) (fold2 op t a (convert (type-of b) (B 5)))])
           (when ('#{+ -} op) (factored op t A B))
           (when ('#{+ - * bit-and bit-or bit-xor} op) (regrouped op t A B))
           [:b op t a b]))))
@@ -408,7 +447,12 @@
   (if (= op '<<)
     (let [p (promoted a)] [:b op (type-of p) p (promoted b)])
     (let [a (promoted a) b (promoted b) p (common (type-of a) (type-of b)) cmp? (contains? compares op) w (bits p)
-          narrow (fn [n] (let [m (unwidened n) t (type-of m)] [m t (if (< (bits t) (bits (type-of n))) (unsigned? t) (unsigned? (type-of n)))]))
+          ;; the value under its widening conversions, its type and the signedness it is widened by
+          narrow (fn [n] (loop [n n u nil]
+                           (let [t (type-of n) m (when (= :x (n 0)) (n 2)) d (when m (- (bits t) (bits (type-of m)))) um (when m (unsigned? (type-of m)))]
+                             (cond (and d (pos? d) (or (nil? u) (= u um))) (recur m um)
+                                   (and d (zero? d)) (recur m (if (nil? u) (unsigned? t) u))
+                                   :else [n t (if (nil? u) (unsigned? t) u)]))))
           [x tx ux] (narrow a) [y ty uy] (narrow b)
           fit (fn [k n tn un] (when (and (k? k) (not (k? n)) (< 1 (bits tn) w) (or un (not (unsigned? tn))) (= (wrap (k 2) [(bits tn) un]) (biginteger (k 2)))) [(bits tn) un]))
           r (cond (not (or cmp? ('#{bit-and bit-or bit-xor} op))) p
@@ -416,7 +460,7 @@
                   (let [m (max (bits tx) (bits ty))] (if (and (< m w) (or cmp? (= (bits tx) (bits ty))) (or (< 1 m) cmp? (= op 'bit-xor))) [m ux] p))
                   cmp? p
                   :else (or (fit x y ty uy) (fit y x tx ux) p))
-          [a b] (if (= r p) [(as r a) (as r b)] [(as r (unwidened a)) (as r (unwidened b))])]
+          [a b] (if (= r p) [(as r a) (as r b)] [(as r x) (as r y)])]
       (if cmp? [:b op t-int a b] (as p [:b op r a b])))))
 
 (defn conditional "The conditional id of the condition c and the arms a and b." [id c a b]
