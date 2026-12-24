@@ -36442,7 +36442,9 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 - **What a constant's evaluation leaves out** (cpp-loud-1224): a temporary in it is destroyed, so one whose destructor is not constexpr makes it none: `int e = D(5).k;`
   had never called ~D(), nor `(D(1), 2)`, nor `f(1)` of a constexpr `f(const D &)`. A class prvalue left of a comma is a temporary, a call's too, `(f(), 3)`, which had been refused. An object of a dynamic class whose constexpr constructor has parameters or a body is a constant, its vptrs too: `extern const C c1; int e = c1.c;
   const C c1(10);` had read 0 (`static-temporaries-destroyed.cpp`). A reference compared by address with an object it may be bound to is not known to the evaluator, `&r == &m`
-  had been 0; `decltype(auto) v = (x);` is a reference, and `v = cs.k;` of a const cs has the member's declared type, `v = x;` in a closure that captures x that of x (`reference-address-compare.cpp`). A reference binds an object of a similar type directly, `const int *const &c = pi;`
+  had been 0; `decltype(auto) v = (x);` is a reference, and `v = cs.k;` of a const cs has the member's declared type, `v = x;` in a closure that captures x that of x, a
+  structured binding's the referenced type, [dcl.struct.bind]/5 and /7 (`reference-address-compare.cpp`): `auto [k, v] = pair<int, int>(1, 2); decltype(k)` had been int &. In a
+  closure that captures one by reference g++ 15.2 has int & for a tuple-like int, and int for a member int &; the text and clang++ not, nor we. A reference binds an object of a similar type directly, `const int *const &c = pi;`
   (`reference-similar-types.cpp`).
 - **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
   where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
