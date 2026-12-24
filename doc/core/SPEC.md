@@ -36138,7 +36138,7 @@ read, and its draws printed. Five were at fault and are cured:
 | bound-diff (`arbace.kernel.bounddiff`) | a 31-bit LCG without its low four bits | a draw of two repeats after 32, of four after 64; a seed's K-th draw is its neighbour's plus one number; every family draws one stream |
 | mlir-diff (`arbace.kernel.mlirdiff`) | the seed mixed, the family not in it | every family draws one stream |
 | passes-shapes (`bin/lib/core/passes-gen`) | a 64-bit LCG from a line of the seed | a seed's K-th draw is its neighbour's plus one number |
-| java-diff, c-diff and mach-diff (`gen.py`) | right | their seeds are apart; but values were computed that nothing read (below) |
+| java-diff, c-diff, mach-diff and cpp-diff | right | their seeds are apart; but values were computed that nothing read (below) |
 
 - **Two drawings.** `arbace.kernel.draw` holds the draws of the first three: splitmix64, its first state the generator's name, the
   family and the seed, mixed. Kept programs stay as they are: a seed's first drawing is what the generator drew until 2026-12-24, and
@@ -36154,12 +36154,13 @@ read, and its draws printed. Five were at fault and are cured:
   99 programs; 18 of them ran the line, and none printed a difference. With the sum 16 of 18 do (the two left are doubles). Now C's
   are given to the checksum where they are named once, or at their block's end when their last mention is a write (287 of 8,596
   scalars in 800 programs), and Java's are taken into a sum each test prints (`seen N`), with the lines and the trace that the caps
-  cut.
+  cut. C++'s numbers named once are told too (113 in 280 programs), but for `cexpr`'s, whose functions are constexpr.
 - **The floor on what is dropped.** A program its own reference refuses, or on which the references disagree, is judged on no road.
   More than one in ten dropped fails the run (`bin/lib/core/drop-floor.bash`: c-diff, cpp-diff, java-diff, llvm-diff; rust-diff's
   judge has the same); its controls are c-diff's and cpp-diff's `drop`, the rust judge's own and judge-audit-test's; a program of
   go-diff's that Go refuses fails the run by itself. A refusal of a road stays counted by name, with one floor: a road that judged
-  none fails.
+  none fails. The floor's first find: cpp-diff's family `inits` lost 7 of its first 20 programs, each one that made an aggregate with
+  bases: the generator gave it inherited constructors, with which it is none. Cured in the generator.
 
 ## 57. Real programs as LLVM IR over the core's roads (llvm-real-1223)
 
