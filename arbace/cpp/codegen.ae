@@ -688,10 +688,10 @@
     (let [k (long @(:n *static*)) [s a] (abi/size-align ty)
           nm (str "_ZGR" (let [n (str (:name *static*))] (if (str/starts-with? n "_Z") (subs n 2) (str (count n) n)))
                   (when (pos? k) (str/upper-case (Long/toString (dec k) 36))) "_")]
-      (when (:tls *static*) (fail :tls "a temporary a thread-local variable extends"))
       (swap! (:n *static*) inc)
-      (add-top! (list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (first (zero-constant ty s)))
-                      (if (abi/scalar? (abi/unq ty)) (zero-mem ty) (second (zero-constant ty s))) :linkage (:linkage *static*) :align a))
+      (add-top! (apply list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (first (zero-constant ty s)))
+                       (if (abi/scalar? (abi/unq ty)) (zero-mem ty) (second (zero-constant ty s))) :linkage (:linkage *static*) :align a
+                       (when (:tls *static*) [:thread-local true]))) ; (cpp-thread-local-1224)
       (gsym nm))))
 
 (declare emit-rv emit-lv emit-into emit-init call-dtor! eh-typeinfo! dealloc-call!)
@@ -752,7 +752,7 @@
   registered in the arm (cpp-cond-temporary-1224)."
   [c]
   (cond (zero? (long *cond*)) (swap! *extend* conj c)
-        *static* (at-exit! c)
+        *static* (at-exit! c (:tls *static*))
         :else (swap! *extend* conj (flagged! c))))
 
 (defn- push-temp-cleanup!
@@ -2760,12 +2760,13 @@
     (gsym nm)))
 
 (defn- at-exit!
-  "Has __cxa_atexit destroy the cleanup `c`'s object of static storage duration, [basic.start.term]/1."
-  [c]
-  (declare! "__cxa_atexit" 'i32 '[ptr ptr ptr])
+  "Has __cxa_atexit destroy the cleanup `c`'s object of static storage duration, [basic.start.term]/1; __cxa_thread_atexit a thread-local
+  one's, `tls`, at its thread's end (cpp-thread-local-1224)."
+  [c & [tls]]
+  (declare! (if tls "__cxa_thread_atexit" "__cxa_atexit") 'i32 '[ptr ptr ptr])
   (swap! *top* assoc :dso true)
   (let [[f a] (if (:array c) [(array-dtor! (:array c) (:n c) (:cls c)) 'null] [(want-fn! (:dtor (abi/cls (:cls c))) 1) (:addr c)])]
-    (val! (list 'call 'i32 (gsym "__cxa_atexit") [['ptr f] ['ptr a] ['ptr (gsym "__dso_handle")]]))))
+    (val! (list 'call 'i32 (gsym (if tls "__cxa_thread_atexit" "__cxa_atexit")) [['ptr f] ['ptr a] ['ptr (gsym "__dso_handle")]]))))
 
 (defn- static-cleanup
   "The cleanup of the variable of type `t` at `addr`, a class's or an array's of classes (cpp-diff-1223: static arrays were never
@@ -2783,7 +2784,7 @@
   (let [ext (atom [])]
     (with-full (binding [*extend* ext *extended* (extended-set init) *static* {:name nm :n (atom 0) :linkage linkage :tls tls}]
                  (emit-init (gsym nm) t init)))
-    (run! at-exit! @ext)))
+    (run! #(at-exit! % tls) @ext)))
 
 (defn- ref-constant
   "cpp-loud-1224: the constant that the reference `nm` of static storage duration is initialized with, or nil: the address of a static object, a
@@ -2842,9 +2843,20 @@
         ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
         lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)]
     (when (and (:constinit v) (not (or zinit cexpr (and (not (abi/ref? t)) (const-leaves t init 0))))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
-    (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
     (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
-    (when-not (or cinit cexpr)
+    ;; (cpp-thread-local-1224: a thread's own object, its guard the thread's too and no lock, set after the initialization, so that one that
+    ;; throws runs again, [stmt.dcl]/3; destroyed at the thread's end)
+    (when (and (:tls v) (not (or cinit cexpr)))
+      (constexpr-check! v init)
+      (let [g (str "_ZGV" (subs nm 2)) l1 (new-label "init") l2 (new-label "init.end") al (if (= lk :internal) 1 8)]
+        (add-top! (list 'llvm/global (gsym g) (if (= lk :internal) 'i8 'i64) 0 :linkage lk :thread-local true :align al))
+        (condbr! (val! (list 'icmp :eq 'i8 (val! (list 'load 'i8 ['ptr (gsym g)] :align al)) 0)) l1 l2)
+        (begin! l1)
+        (static-init! nm t init lk true)
+        (some-> (static-cleanup t (gsym nm)) (at-exit! true))
+        (emit! (list 'store ['i8 1] ['ptr (gsym g)] :align al))
+        (begin! l2)))
+    (when-not (or cinit cexpr (:tls v))
       (constexpr-check! v init)
       ;; the guard ([stmt.dcl]/3, Itanium §3.3.2)
       (let [g (str "_ZGV" (subs nm 2))
@@ -4529,8 +4541,10 @@
                     bt (abi/unq t)]
                 ;; a constant object with a destructor: registered with __cxa_atexit by the global constructor
                 (if (static-cleanup t (gsym nm))
-                  (do (when (:tls v) (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
-                      (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
+                  (do (when (and (:tls v) (:constinit v)) (fail :tls "a constinit thread-local variable with a destructor (" (:name v) ")"))
+                      (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))
+                      ;; (cpp-thread-local-1224: its destructor registered by __tls_init)
+                      (if (:tls v) (swap! *top* update :tls-dyn (fnil conj []) [id nm :dtor]) (swap! dyn conj [:dtor id])))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
               (let [_ (constexpr-check! v (:ginit v))
@@ -4554,9 +4568,7 @@
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
                   ;; wrapper _ZTW (clang's ItaniumCXXABI::EmitThreadLocalInitFuncs), not by the global constructor
                   (if (:tls v)
-                    (do (when (static-cleanup t (gsym nm))
-                          (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
-                        (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
+                    (do (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
                     (if early (swap! dyn conj [:init-early id :early] [:dtor id]) (swap! dyn conj [:init id]))))))))))
     (let [late (:late-extern @*top*)]
       (swap! *top* dissoc :late-extern)
@@ -4626,7 +4638,7 @@
              (condbr! c l1 l2)
              (begin! l1)
              (emit! (list 'store ['i8 1] ['ptr (gsym "__tls_guard")] :align 1))
-             (doseq [[id nm] tv]
+             (doseq [[id nm how] tv]
                ;; (cpp-inline-vars-1224: an inline one is every unit's that has it, each with its __tls_init: once a thread, behind its own
                ;; thread-local guard, as clang)
                (let [v (sema/var* id)
@@ -4637,7 +4649,8 @@
                               (begin! l1)
                               (emit! (list 'store ['i8 1] ['ptr (gsym g)] :align 8))
                               l2))]
-                 (static-init! nm (:ty v) (:ginit v) (if (:linkonce v) :linkonce_odr :internal) true)
+                 (when-not (= how :dtor) (static-init! nm (:ty v) (:ginit v) (if (:linkonce v) :linkonce_odr :internal) true))
+                 (some-> (static-cleanup (:ty v) (gsym nm)) (at-exit! true))
                  (when done (begin! done))))
              (begin! l2))
            (emit! '(ret void))
