@@ -1075,7 +1075,8 @@ the two others are named below. From typing/typeclass.ml, ctype.ml, typedecl.ml,
   the row that a universal variable closes. Two such types are unified over copies of generic nodes, so a universal variable is met by any
   variable bound to a type that holds it; their universal variables are paired as they meet, a side each, whatever their order and number
   (`unify_univar`: `< m : 'a 'b. 'a -> 'b -> 'a >` is `< m : 'a 'b. 'b -> 'a -> 'b >`).
-  A variant row that names one of them is universal too, without a name (typetexp's `row_context`: `'x. [< `Foo of 'x ] -> 'x`). A coercion goes under such types (`subtype`'s Tpoly cases), and takes a polymorphic method as a
+  A variant row that names one of them is universal too, without a name (typetexp's `row_context`: `'x. [< `Foo of 'x ] -> 'x`).
+  A name given inside to a type that holds one is the annotation's alone, an error when the definition has the name (`occur_univar`). A coercion goes under such types (`subtype`'s Tpoly cases), and takes a polymorphic method as a
   monomorphic one by an instance of it.
 - **What is expansive** (`is_nonexpansive`, its cases one for one): a raise or an assertion is its argument (`{ f = lazy (raise Not_found) }`,
   PR#4862; `{ f = assert false }`), an exception declared makes the expression expansive, one renamed does not. A polymorphic field's
