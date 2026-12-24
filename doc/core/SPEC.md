@@ -7926,6 +7926,7 @@ that the judges refuse.
      (`:section-bounds`; link-section-1224), wherever the section's objects are. The price is loud: a weak probe of a section
      that nobody has, and an object of that name that another module defines, are refused too. This text said that the link
      refuses such a program, which was wrong: ci's link gave each bound an empty object, and a walk found nothing.
+     rust-front's road without std, which gives a function that nothing defines a body that aborts, leaves a bound undefined.
    - In the cpp crop's and Rust's IR on this host (the oracle packs' cpp-ir-samples and cpp-ir-gxx-dg-run, rsi's, llvm/test's
      ExecutionEngine), no global stands in any of these sections, so no lowered text of theirs changes.
 5. *The judge's driver* (bin/lib/core/c2r's driver.c) defines the exit-time handlers under the names the lowering gives them
