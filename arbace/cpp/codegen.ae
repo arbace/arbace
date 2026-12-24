@@ -4169,6 +4169,17 @@
                  (when (:va-tag @*top*) [(list 'llvm/type va-tag '(struct i32 i32 ptr ptr))])
                  (:forms @*top*))))))
 
+(defn- defines?
+  "Whether the declarations `ns` (a file's, or a namespace's or linkage specification's) define the function or variable of name `nm`."
+  [ns nm]
+  (boolean (some (fn [n]
+                   (case (:kind n)
+                     ("LinkageSpecDecl" "NamespaceDecl") (defines? (:inner n) nm)
+                     "FunctionDecl" (and (= nm (:name n)) (some #(= "CompoundStmt" (:kind %)) (:inner n)))
+                     "VarDecl" (and (= nm (:name n)) (or (:init n) (not= "extern" (:storageClass n))))
+                     false))
+                 ns)))
+
 (defn gen-file
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
@@ -4198,8 +4209,13 @@
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)
           _ (when-let [e (first (:pp-errors u))] (fail :pp "the preprocessor: " (str/replace (str (or (:message e) e)) #"\s+" " ")))
+          ;; (cpp-pack-1223: a pragma that gives a symbol another name, or one the program does not define a meaning at the link: the
+          ;; first called the old name in silence, the second was the linker's error)
+          _ (doseq [t (:link-pragmas u) :let [[_ verb nm more] (re-find #"^(\w+)\s*(\S*)\s*(.*)$" t)]]
+              (when-not (and (= verb "weak") (= more "") (defines? (:nodes u) nm))
+                (fail :pragma "#pragma " t)))
           src (llvm/latin1 path)
-          prog (binding [sema/*decltypes* (:decltypes u) sema/*packs* (some-> (:packs u) sema/pack-states)] (sema/analyze-program (:nodes u) (:root u) src))]
+          prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
       (gen-module prog (.getName (java.io.File. path)))))))
 
 (defn- write-drops
