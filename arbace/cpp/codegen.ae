@@ -340,13 +340,55 @@
   [t]
   (let [t (abi/unq t)] (and (abi/class? t) (abi/empty-class? (:id t)))))
 
-(defn- memset! [dst ^long n]
+(defn- memset! [dst ^long n & [b]]
   (declare! "llvm.memset.p0.i64" 'void '[ptr i8 i64 i1])
-  (emit! (list 'call 'void (gsym "llvm.memset.p0.i64") [['ptr dst] ['i8 0] ['i64 n] ['i1 false]])))
+  (emit! (list 'call 'void (gsym "llvm.memset.p0.i64") [['ptr dst] ['i8 (or b 0)] ['i64 n] ['i1 false]])))
 
 (defn- elem-type [t] (let [t (abi/unq t)] (if (or (abi/scalar? t) (abi/ref? t)) (abi/llvm-type t) (list 'array (abi/size-of t) 'i8))))
 
 (defn- zero-of [t] (let [l (abi/llvm-type t true)] (cond (abi/mfn-ptr? (abi/unq t)) 'zeroinitializer (abi/mptr? (abi/unq t)) -1 (= l 'ptr) 'null (#{'float 'double 'x86_fp80} l) (list 'fp "0.000000e+00") (= l 'i1) false :else 0)))
+
+;; (cpp-diff-5-1224: a zero-initialized object ([dcl.init.general]/6) that holds pointers to data members: each one null, -1 and not
+;; zero, Itanium 2.3. `S s;` at namespace scope, `S s = {1};`, `new S()`, `DP a[3] = {0}`: `s.d == 0` had been false, without a word)
+(defn- null-slots
+  "The offsets of the pointers to data members in a zero-initialized object of type `t`; a union's first member's."
+  [t]
+  (let [u (abi/unq t)]
+    (cond
+      (abi/mptr? u) (if (abi/mfn-ptr? u) [] [0])
+      (abi/arr? u) (let [in (null-slots (:of u)) es (long (abi/size-of (:of u)))]
+                     (if (empty? in) [] (vec (for [i (range (long (or (:n u) 0))) o in] (+ (* (long i) es) (long o))))))
+      (abi/class? u) (let [c (abi/cls (:id u)) l (abi/layout (:id u))
+                           at (fn [off t] (when off (map #(+ (long off) (long %)) (null-slots t))))]
+                       (vec (distinct (concat (mapcat (fn [o b] (at o {:k :class :id (:cls b)})) (:bases l) (:bases c))
+                                              (mapcat (fn [[v o]] (at o {:k :class :id v})) (:vbases l))
+                                              (mapcat (fn [o fd] (when-not (or (:bits fd) (abi/ref? (:ty fd))) (at o (:ty fd))))
+                                                      (:fields l) (if (:union c) (take 1 (:fields c)) (:fields c)))))))
+      :else [])))
+
+(defn- with-null-slots
+  "The constant leaves `leaves` of an object of type `t` at `off`, and null for each pointer to data member they leave out."
+  [t leaves ^long off]
+  (let [zs (null-slots t)]
+    (if (empty? zs) leaves
+      (let [os (set (map first leaves))]
+        (vec (concat leaves (for [z zs :let [o (+ off (long z))] :when (not-any? os (range o (+ o 8)))] [o 'i64 -1])))))))
+
+(declare zero-constant add-top! gsym)
+
+(defn- zero-object!
+  "Zero-initializes the object of type `t` at `dst`."
+  [dst t]
+  (let [zs (null-slots t) n (long (abi/size-of t))]
+    (cond (empty? zs) (memset! dst n)
+          (= n (* 8 (count zs))) (memset! dst n -1)
+          (> (count zs) 16) (let [nm (loop [i 0] (let [n (str "__null." i)] (if (contains? (:const-locals @*top*) n) (recur (inc i)) n))) ; (copied from a constant)
+                                  [ct cv] (zero-constant t n)]
+                              (swap! *top* update :const-locals (fnil conj #{}) nm)
+                              (add-top! (list 'llvm/global (gsym nm) ct cv :linkage :private :unnamed-addr :unnamed_addr :constant true :align (abi/align-of t)))
+                              (memcpy! dst (gsym nm) n))
+          :else (do (memset! dst n)
+                    (doseq [z zs] (emit! (list 'store ['i64 -1] ['ptr (offset! dst (long z))] :align 8)))))))
 
 (defn- zero-mem "A scalar's zero as memory holds it (bool an i8 0)." [t] (let [z (zero-of t)] (if (false? z) 0 z)))
 
@@ -604,6 +646,14 @@
 
 (declare slot! add-top! gsym)
 
+(declare array-constant leaves-constant)
+
+(defn- zero-constant
+  "[type value] of a zero-initialized static object of type `t`, no scalar, of `s` bytes (null-slots)."
+  [t s]
+  (let [ls (if (abi/ref? t) [] (with-null-slots t [] 0))]
+    (if (empty? ls) [(list 'array s 'i8) 'zeroinitializer] (or (array-constant t ls s) (leaves-constant ls s)))))
+
 (defn- extended-slot!
   "The storage of the temporary the map `x` makes: a static object's for a static variable's."
   [x ty]
@@ -614,8 +664,8 @@
                   (when (pos? k) (str/upper-case (Long/toString (dec k) 36))) "_")]
       (when (:tls *static*) (fail :tls "a temporary a thread-local variable extends"))
       (swap! (:n *static*) inc)
-      (add-top! (list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (list 'array s 'i8))
-                      (if (abi/scalar? (abi/unq ty)) (zero-mem ty) 'zeroinitializer) :linkage (:linkage *static*) :align a))
+      (add-top! (list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (first (zero-constant ty s)))
+                      (if (abi/scalar? (abi/unq ty)) (zero-mem ty) (second (zero-constant ty s))) :linkage (:linkage *static*) :align a))
       (gsym nm))))
 
 (declare emit-rv emit-lv emit-into emit-init call-dtor! eh-typeinfo! dealloc-call!)
@@ -2414,8 +2464,8 @@
   (let [tu (abi/unq t)]
     (case (:i init)
       :none nil
-      :zero (cond (abi/scalar? tu) (store! tu (zero-of tu) addr) (empty-rec? tu) nil :else (memset! addr (abi/size-of tu)))
-      :zero-then (do (when-not (empty-rec? tu) (memset! addr (abi/size-of tu))) (emit-init addr t (:then init)))
+      :zero (cond (abi/scalar? tu) (store! tu (zero-of tu) addr) (empty-rec? tu) nil :else (zero-object! addr tu))
+      :zero-then (do (when-not (empty-rec? tu) (zero-object! addr tu)) (emit-init addr t (:then init)))
       :expr (if (abi/class? tu) (emit-into (:e init) addr) (store! tu (emit-rv (:e init)) addr))
       :ctor (call! (:fn init) addr (:args init) nil false)
       (:copy :copy-bytes) (let [src (emit-lv (:e init))] (when-not (empty-rec? tu) (memcpy! addr src (abi/size-of tu))))
@@ -2448,7 +2498,7 @@
                     (let [fill (:fill init)]
                       (cond
                         (#{:none} (:i fill)) nil
-                        (= :zero (:i fill)) (memset! (offset! addr (* (count (:items init)) sz)) (* (- n (count (:items init))) sz))
+                        (= :zero (:i fill)) (zero-object! (offset! addr (* (count (:items init)) sz)) (assoc tu :n (- n (count (:items init)))))
                         :else (doseq [i (range (count (:items init)) n)] (item! i fill)))))
                   (partial-done! part)))
               (let [cid (:id tu) c (abi/cls cid) l (abi/layout cid)
@@ -2651,7 +2701,7 @@
         t (:ty v)
         [s _] (abi/size-align t) a (abi/var-align v)
         init (:sinit v)
-        cinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) 'zeroinitializer))
+        cinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s))))
         cexpr (when (and (= :expr (:i init)) (abi/scalar? (abi/unq t))) (let [e (:e init)] (when (#{:int :float :null} (:op e)) (emit-rv e))))
         ;; (cpp-s14: another constant initializer -- an array's or a class's elements constants, `static unsigned short
         ;; t[256] = {};` -- is constant initialization ([basic.start.static]/2, [stmt.dcl]/3: no guard), its leaves
@@ -2665,14 +2715,14 @@
                            (empty? leaves) [nil 'zeroinitializer]
                            :else (or (array-constant t leaves s) (leaves-constant leaves s)))
         cexpr (or cexpr lval)
-        ltype (or ltype (if (abi/scalar? (abi/unq t)) (abi/llvm-type t) (list 'array s 'i8)))
+        ltype (or ltype (if (abi/scalar? (abi/unq t)) (abi/llvm-type t) (first (zero-constant t s))))
         ;; queue 392: a static local of an inline function (or a template's specialization) with external linkage is one
         ;; object for the program, linkonce_odr with its guard (clang's GetGVALinkageForVariable: the enclosing function's
         ;; linkage, GVA_StrongODR downgraded to GVA_DiscardableODR); of any other function, internal: <ext/bitmap_allocator.h>'s
         ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
         lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)]
     (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
-    (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) 'zeroinitializer)) :linkage lk :align a))
+    (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
     (when-not (or cinit cexpr)
       ;; the guard ([stmt.dcl]/3, Itanium §3.3.2)
       (let [g (str "_ZGV" (subs nm 2))
@@ -3904,6 +3954,7 @@
       (abi/ptr? u) (if (sema/ce-null? v)
                      [[off 'ptr 'null]]
                      (when-let [[id o] (sema/ce-global-addr v)] (when-let [c (global-addr-const id (long o))] [[off 'ptr c]])))
+      (abi/mptr? u) (when (sema/ce-null? v) (with-null-slots u [] off))
       (and (abi/class? u) (:union (abi/cls (:id u))))
       (when (and (map? v) (not (abi/dynamic? (:id u))))
         (if-let [k (sema/ce-union-member v)]
@@ -3950,7 +4001,7 @@
   [t init ^long off]
   (let [tu (abi/unq t)]
     (case (:i init)
-      (:none :zero) []
+      (:none :zero) (with-null-slots t [] off)
       :expr (let [e (:e init)]
               (if-not (abi/scalar? tu)
                 ;; (cpp-rt-own2: a class object initialized by a prvalue a constant expression gives, by the evaluator, as clang's
@@ -3963,7 +4014,11 @@
                                   (case (:op e)
                                     :int (:v e)
                                     :float (fp-const (:ty e) (:v e) (:lit e))
-                                    :null 'null
+                                    ;; (cpp-diff-5-1224: a pointer to member's is -1, or two zeros, Itanium 2.3: `int K::*p = 0;` refused by the linker's reader)
+                                    :null (if (abi/mptr? (abi/unq (:ty e))) (zero-of (:ty e)) 'null)
+                                    ;; (a member's address, its offset, [basic.start.static]/2: `int K::*p = &K::n;` had been null until the
+                                    ;; program's dynamic initialization)
+                                    :mptr-data (:off e)
                                     :decay (when (= :str (:op (:e e))) (gsym (str-global (:e e))))
                                     :addr (when (= :var (:op (:e e))) (let [v (sema/var* (:id (:e e)))]
                                                                     (when (#{:global :member-static} (:storage v))
@@ -4013,7 +4068,8 @@
                                           (when-not (or (:internal v) (:tls v))
                                             (if (zero? (long o)) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 o]))))))))))
                       v (if (and (= :bool (abi/bn tu)) (boolean? v)) (if v 1 0) v)]
-                  (when (some? v) [[off lt v]]))))
+                  ;; (a null pointer to member function is zeros, no leaf)
+                  (cond (nil? v) nil (= 'zeroinitializer v) [] :else [[off lt v]]))))
       :list (if (abi/arr? tu)
               (let [et (:of tu) sz (abi/size-of et)
                     ls (map-indexed (fn [i it] (const-leaves et it (+ off (* i sz)))) (:items init))
@@ -4026,7 +4082,7 @@
                            (let [l0 (const-leaves et fill 0)]
                              (when l0 (for [i (range k n)] (mapv (fn [[o lt v]] [(+ off (* i sz) (long o)) lt v]) l0)))))]
                   (when (and (every? some? ls) (or (nil? fill) (#{:none :zero} (:i fill)) fl))
-                    (vec (concat (apply concat ls) (apply concat fl))))))
+                    (vec (concat (apply concat ls) (or (when-not fl (when (> n k) (with-null-slots (assoc tu :n (- n k)) [] (+ off (* k sz))))) (apply concat fl)))))))
               (let [cid (:id tu) l (abi/layout cid) c (abi/cls cid)
                     subs (concat (map-indexed (fn [i b] [(nth (:bases l) i) {:k :class :id (:cls b)}]) (:bases c))
                                  (map (fn [i] [(nth (:fields l) i) (:ty (nth (:fields c) i))]) (or (:fields-used init) (range (count (:fields c))))))
@@ -4042,7 +4098,7 @@
                   (vec (map-indexed (fn [i u] [(+ off (* i w)) lt u]) (take n (concat us (repeat 0))))))
                 (let [s (:s (:e init)) n (long (or (:n init) (inc (count s))))]
                   (vec (map-indexed (fn [i ch] [(+ off i) 'i8 (long (int ch))]) (subs (str s (apply str (repeat n (char 0)))) 0 n)))))
-      :zero-then (const-leaves t (:then init) off)
+      :zero-then (when-let [ls (const-leaves t (:then init) off)] (with-null-slots t ls off))
       ;; a GNU vector's lanes (n-cpp-eval): each a constant, those not written zero
       :vec (let [et (:of tu) es (abi/size-of et)
                  ls (map-indexed (fn [i x] (const-leaves et {:i :expr :e x} (+ off (* i es)))) (:items init))]
@@ -4063,6 +4119,10 @@
                       fl (binding [*const-top* true] (mapv (fn [fi] (let [fd (nth (:fields (abi/cls cid)) (:field fi))]
                                          (when-not (:bits fd) (const-leaves (:ty fd) (:init fi) (+ off (long (nth (:fields l) (:field fi))))))))
                               (:fields ti)))
+                      ;; (a field without an initializer, zero-initialized in a static object, [basic.start.static]/2)
+                      fl (into fl (for [[i fd] (map-indexed vector (:fields (abi/cls cid)))
+                                        :when (not (or (:bits fd) (abi/ref? (:ty fd)) (:union (abi/cls cid)) (some #(= i (:field %)) (:fields ti))))]
+                                    (with-null-slots (:ty fd) [] (+ off (long (nth (:fields l) i))))))
                       vl (when (and *const-top* (abi/dynamic? cid))
                            (for [{c :cls o :off} (vptr-list cid)] [(+ off (long o)) 'ptr (address-point [cid cid 0] [c o])]))]
                   (when (and (every? some? bl) (every? some? fl))
@@ -4179,7 +4239,7 @@
                   ;; its declaration's place, [:dtor id], so it is destroyed in the reverse order of the unit's other objects)
                   (when (and early (or (:linkonce v) (:explicit-inst v) (reaches-consteval? (:ginit v))))
                     (fail :constexpr "a constexpr variable's initializer not folded (" (:name v) ")"))
-                  (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (list 'array s 'i8)) (if (abi/ref? t) 'null 'zeroinitializer) (concat link [:align a])))
+                  (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (first (zero-constant t s))) (if (abi/ref? t) 'null (second (zero-constant t s))) (concat link [:align a])))
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
                   ;; wrapper _ZTW (clang's ItaniumCXXABI::EmitThreadLocalInitFuncs), not by the global constructor
                   (if (:tls v)
