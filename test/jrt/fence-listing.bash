@@ -8,15 +8,16 @@
 #     amd64 XCHGL then MOVL, both as its own function (taken as a value, ff) and inlined into its caller (main); never LDADDAL, LDAXR, STLXR or
 #     LOCK XADD, whose loop without LSE lets a later load pass an earlier store;
 #   - the mutant add (fullFence's body the old `(.Add fence 0)`) fails the listing's rows.
-# Usage: test/jrt/fence-listing.bash. Writes .tmp/jrt-fence-listing/. Light: two small builds for each architecture, one print.
+# Usage: test/jrt/fence-listing.bash. Works in a directory of its own under $TMPDIR (mktemp -d), Go's build cache inside it,
+# removed at the end, kept and named when a row fails. Light: two small builds for each architecture, one print.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 cd "$root" || exit 1
 goroot=${ARBACE_GOROOT:-}
 [ -n "$goroot" ] && [ -x "$goroot/bin/go" ] || { echo "fence-listing: ARBACE_GOROOT names no Go toolchain (TamaGo's)" >&2; exit 2; }
-w=$root/.tmp/jrt-fence-listing n=0 bad=0
-rm -rf "${w:?}"; mkdir -p "$w"
+w=$(mktemp -d "$TMPDIR/fence-listing.XXXXXX") || exit 1; n=0 bad=0
+trap 'if [ "$bad" = 0 ]; then rm -rf "${w:?}"; else echo "fence-listing: kept $w" >&2; fi' EXIT
 row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
 
 u=go/arbace/jrt/unsafe.ae v=go/arbace/jrt/varhandle.ae
