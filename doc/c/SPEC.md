@@ -688,7 +688,10 @@ too; the declaration's own `aligned` replaces a typedef's or raises a member's; 
 structure's or a union's `}` C23's spelling aligns a variant of the type alone (`struct { char a; } [[gnu::aligned(8)]]` has size 1 and alignment 8, its tag 1),
 and `[[gnu::packed]]` is ignored (c-silent-3-1223, test/c/run/attributes-after-body.c; both were taken as GNU's). After a pointer's star it
 is the pointer type's, `int *[[gnu::aligned(16)]] p` (it was dropped), beside GNU's after the same star the greater of the two (c-silent-4-1223,
-test/c/run/attribute-variants.c). A
+test/c/run/attribute-variants.c). Of several `aligned` among the specifiers of a typedef or a type name the last of the first place that has
+one counts, a run of attributes being one place, C23's before GNU's in it, the declarator's after them (convert.ae's :c/place; the last
+of all, before c-silent-4-1223); in a type name none beside an enumeration's `packed`, which on one of an underlying type changes
+nothing (test/c/run/aligned-places.c). A
 union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
 that an `aligned` precedes (`aligned(8), packed`) is dropped, as in gcc, which warns; before the `aligned` it packs. A type name may begin with an attribute wherever
 one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. ci also accepts two programs gcc refuses: an array element

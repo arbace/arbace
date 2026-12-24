@@ -1227,9 +1227,18 @@
 
 (defn- enum-packed?
   "Whether the enumeration's definition `f` with the attributes `post` after it is packed: one that an `aligned` precedes, `aligned(8), packed`,
-  gcc 15.2 drops, so the first of the two decides."
+  gcc 15.2 drops, so the first of the two decides. One of an underlying type is not: its `packed` changes nothing (c-silent-4-1223: C23's
+  `aligned` beside it was dropped)."
   [f post]
-  (= "packed" (some #(#{"packed" "aligned"} (first %)) (concat (attrs-of (meta f) :c/attrs) (attr-items (gnu-post (:c/type-attrs (meta f)))) (attr-items post)))))
+  (and (not (:c/underlying (meta f)))
+       (= "packed" (some #(#{"packed" "aligned"} (first %)) (concat (attrs-of (meta f) :c/attrs) (attr-items (gnu-post (:c/type-attrs (meta f)))) (attr-items post))))))
+
+(defn- first-aligned
+  "The alignment of a typedef's or a type name's specifiers by their attributes `as` (:c/decl-attrs): the last `aligned` of the first
+  place that has one (convert.ae's :c/place, C23's before GNU's in one; gcc 15.2), or nil. The last of all counted before c-silent-4-1223."
+  [as]
+  (some (fn [as] (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attr-items (vec as)))))
+        (vals (into (sorted-map) (group-by #(+ (* 2 (long (or (:c/place (meta %)) 0))) (if (and (seq? %) (= '__attribute__ (first %))) 1 0)) as)))))
 
 (defn- decl-post
   "The binding of *enum-post* for a declaration's base type form `tf` and the metadata `m` of a declarator."
@@ -1493,7 +1502,7 @@
   [t sp]
   ;; :c/decl-attrs has all of them, :c/type-attrs the ones after the type again
   (if-let [as (seq (or (:c/decl-attrs sp) (:c/type-attrs sp)))]
-    (paren-typed t [as])
+    (let [u (paren-typed t [as]) al (first-aligned as)] (if al (assoc u :talign al) u))
     t))
 
 (defn- fn-result
@@ -1531,7 +1540,11 @@
         ;; beside C23's after the same star the greater of the two (gcc 15.2; c-silent-4-1223)
         t (if star (let [u (paren-typed t [star]) al (:talign t)] (if (and al (< (long (:talign u al)) (long al))) (assoc u :talign al) u)) t)
         t (if pas (paren-typed t pas) t)]
-    (if (and sp (not (identical? f *param-type*))) (name-typed t (less-post sp f)) t)))
+    ;; c-silent-4-1223: beside an enumeration's packed that packs none counts in a type name (gcc: they conflict)
+    (if (and sp (not (identical? f *param-type*))
+             (not (and (enum-def-form? (spec-base f)) (enum-packed? (spec-base f) (gnu-post (:c/type-attrs sp))))))
+      (name-typed t (less-post sp f))
+      t)))
 
 (defn- parse-type*
   "A type form's type; struct, union and enum definitions in it defined where they stand,
@@ -6097,8 +6110,10 @@
         n (ident nm)
         m (assoc (meta nm) :tag tf)
         t (vectorize (binding [*decl-name* n] (with-post tf m (parse-type tf))) m)
-        ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
-        t (if-let [al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of (less-post m tf) :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs)))]
+        ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20), the specifiers' before the declarator's and
+        ;; of theirs the first place's (c-silent-4-1223)
+        t (if-let [al (let [m (less-post m tf) lst (fn [& ks] (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (apply attrs-of m ks))))]
+                        (or (first-aligned (:c/decl-attrs m)) (lst :c/attrs :c/after-attrs :c/list-attrs)))]
             (assoc t :talign al) t)
         ;; transparent_union on a typedef: a transparent copy of a complete union (c-attribs.cc)
         t (if (and (= :union (:k t)) (some #(= "transparent_union" (first %)) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs))
