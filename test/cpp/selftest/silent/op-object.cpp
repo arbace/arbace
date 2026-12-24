@@ -10,5 +10,8 @@ struct Q { int v; int operator+(const Q &) const { return 1; } };
 int operator+(Q &, const Q &) { return 2; }
 struct N { int v; int operator+(const N &) const { return 1; } };
 int operator+(const N &, const N &) { return 2; }
+struct K { int v; int operator+(long) { return 1; } int operator-(long) const & { return 1; } }; // no ref-qualifier: K&& is no better than the object
+template<class T> int operator+(K &&, T) { return 2; }
+int operator-(K &&, long) { return 2; }
 S s{1}, t{2}; const S cs{1}; R r{1}; Q q{1}; const Q cq{1}; N n{1};
-int main() { printf("%d%d%d %d%d %d%d %d%d %d\n", s + t, cs + t, S{3} + t, s == t, cs == t, r + r, R{1} + r, q + q, cq + q, n + n); }
+int main() { printf("%d%d%d %d%d %d%d %d%d %d %d%d\n", s + t, cs + t, S{3} + t, s == t, cs == t, r + r, R{1} + r, q + q, cq + q, n + n, K{1} + 1L, K{1} - 1L); }
