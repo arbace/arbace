@@ -40,6 +40,8 @@ static const char *const want[] = {
   "375: 3", "376: 1 2 3 4 0", "377: 1 0 0 0 1", "378: 1 2 0 0 1", "379: 1 2 0 0 1", "380: 1 2 0 0 1", "381: 2 0 0 0 1", "382: 1 0 0 0 1", "383: 1",
   "384: 5", "385: 1 1", "386: 1 2", "387: 48", "388: 16", "389: 16", "390: 16", "391: 2 97 98", "392: 4 97 98",
   "393: 1 3 1 1 1 1 0 0 2",
+  "394: 25 4 50 5 1 1 1 7 33 50 50 1 25 1 1 0 1 1 16 16 50 3 2 1 20 1 1 1 4 1 0 1 1 0.25 0 2 3",
+  "395: 1 0",
 };
 static int line, bad;
 static void out(const char *f, ...) { char b[300]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
@@ -643,4 +645,16 @@ int main(void) {
  out("392: %d %d %d", (int)sizeof x392, x392[0], x392[1]);
  { static int a = &"Foobar"[1] - &"Foobar"[0], b = "Foobar" + 3 - "Foobar", c = &L"ab"[1] - &L"ab"[0], d = "ab" == "ab", e = "ab" != "cd", f = "ab" < "ab" + 1,
    g = u8"ab" - (const unsigned char *)"ab", h = "ab" "c" - "abc", i = __func__ + 2 - __func__; out("393: %d %d %d %d %d %d %d %d %d", a, b, c, d, e, f, g, h, i); }
+ { struct S { int a; int v[2]; long w : 40; }; static const struct S cs = {4, {5, 6}, 9}; static int gi = 3; static const int ca[2] = {8, 2}; static int arr[4];
+   static int a1 = 100 / cs.a; static int a2 = 100 % cs.v[1]; static int a3 = 100 / ca[1]; static int a4 = cs.a ? 5 : gi;
+   static int a5 = __builtin_popcount(7) || 1; static int a6 = "abc"[1] || 0; static int a7 = "abc"[1] || 1; static int a8 = __builtin_strlen("abc") ? 7 : f(1);
+   static int a9 = 100 / __builtin_strlen("abc"); static int b1 = 100 / (int)__builtin_fabs(-2.0); static int b2 = 100 / (&arr[3] - &arr[1]); static int b3 = (int)__builtin_sqrt(16.0) % 3;
+   static int b4 = 100 / (int)(sizeof(arr) / sizeof(arr[0])); static int b5 = 1.5 || __builtin_inf(); static int b6 = __builtin_inf() && 1.5; static int b7 = (__builtin_clz(8) - 28) && sizeof(int);
+   static int b8 = &gi && 1; static int b9 = ((char *)&((struct S *)0)->v - (char *)0) || 1; static int c1 = 64 / __builtin_offsetof(struct S, v); static int c2 = 64 / ((unsigned long)&((struct S *)0)->v);
+   static int c3 = 100 / (int)2.5; static int c4 = 2.5 ? 3 : gi; static int c5 = (double)cs.a / 2; static int c6 = 100 / (int)'a';
+   static int c7 = 100 / (__builtin_ffs(8) + 1); static int c9 = 3 && &gi && &arr[1] && "abc"; static int d1 = __builtin_nan("") || 0; static int d2 = !__builtin_strlen("");
+   static int d3 = __builtin_strlen("") ? gi : 4; static int d4 = 7 / (3 > 2 ? cs.a : 1); static int d5 = 7 / cs.w; static int d6 = (cs.a == 4) ? 1 : f(2);
+   static int d7 = (cs.a == 4 && ca[0] == 8) || f(2); static double d8 = 1.0 / cs.a; static double d9 = 1.0 / __builtin_inf(); static int e1[2] = { [0] = 10 / cs.a, 7 / ca[1] };
+   out("394: %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %g %g %d %d", a1, a2, a3, a4, a5, a6, a7, a8, a9, b1, b2, b3, b4, b5, b6, b7, b8, b9, c1, c2, c3, c4, c5, c6, c7, c9, d1, d2, d3, d4, d5, d6, d7, d8, d9, e1[0], e1[1]); }
+ { static int x395 = __builtin_strlen("abc") || f(1), y395 = __builtin_popcount(0) && f(1); out("395: %d %d", x395, y395); }
  return bad ? 1 : 0; }
