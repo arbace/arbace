@@ -35434,8 +35434,9 @@ that captures. False though valid: `?:` of an object that converts to a pointer 
 literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
 `decltype((f))` of a function f is a pointer's type, not a reference's.
 
-Silent in any program, for the next branch: `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; and a
-partial specialization for `R(X...) noexcept`, taken for `int(int)` too.
+Silent in any program, for the next branch: `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a
+partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, or in a default
+argument, which does not judge who asks (the first two say yes to any private member, the last no to the class's own).
 
 **Members that differ in their requires-clauses alone** (cpp-diff-4-1224) are functions of their own: a call takes the more constrained
 ([over.match.best.general]/2.6), its name the one clang 23 gives, and a definition outside the class is the member's whose clause it repeats; one whose
