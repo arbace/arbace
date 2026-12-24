@@ -1264,7 +1264,7 @@ program without the mark has its text, its keys and its speed as before. With it
   FENV_ACCESS on or off (`float f = 0.1;`): the link does it in the text of a program that asks (`quiet-consts`, arbace/c/build.ae).
   A value out of the integer's range stays an operation, as gcc leaves it; so do musl's, whose own build has -frounding-math.
 - a road whose arithmetic keeps no flag refuses the program by name: cgo's Go, and c2r's Rust, whose unit is refused where it names one
-  of the four functions. A program compiled ahead of time (`--aot`) by either route has crt's operations and its musl translated with it, not the
+  of the four functions. A program compiled ahead of time (`--aot`) has crt's operations and its musl translated with it, not the
   prebuilt library; a module of LLVM IR that names one is marked by the same link (`test/core/kernel/llvm-fp-flags.ll`).
 
 `bin/core-kernel fp-flags` judges it: every operation, conversion and comparison over an edge list's pairs and random operands
@@ -1330,13 +1330,10 @@ prebuilt library units (RES34's; FL9). Once the records hold, the bodies are fre
   the summary counts the classed and the unclassed, and only an unclassed difference fails. `--record` writes
   test/core/kernel/flat-results.edn, each differing program with its class (the corpus run of 2026-12-16: compcert/almabench.c,
   `:speed`).
-- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core` compiled
-  against cf2g's forms of `c-sample.nodes`, the forms and the Go text byte for byte; three controls, each must give other forms:
+- **`bin/core-kernel flat-compile-sample`** (seconds; the full tier's `core-flat-compile-sample`): `c-sample.core`, and
+  `c-sample.nodes` through the raising, compiled into the recorded `c-sample.prog.go` (§12.12), byte for byte; three controls, each must give another text:
   `macro-changed` (the bodies' macro `norm` takes `i32` as `u32`), `body-changed` (`adds`'s body a subtraction), `unit-changed`
   (the unit's text alone: `twice`'s constant 2 made 3).
-- **`bin/core-kernel flat-compile [--only LIST] [--corpus C,...]`**: C's run corpora's programs built and raised as `flat`'s
-  (`arbace.kernel.flat units`), each unit compiled against cf2g's forms of its node program
-  (`arbace.kernel.flatc compare`): `.tmp/core-kernel/flat-compile/compile.tsv`, a row a program; no program is built or run.
 
 ### 12.7 As built: results and bounds (2026-12-16, branch core-cr3-1216)
 
@@ -1437,6 +1434,8 @@ program whose forms differ is a fault of the compiler or of a body, fixed or cla
 (`flatc-unit`, `flatc-node`) the same.
 
 ### 12.10 The C crop's AOT from the unit: the flat route (2026-12-22, branch c-flat-aot-1222)
+
+Retired by §12.12: the switch, the counts, the comparing verbs and `arbace.kernel.flataot` are gone, and this section is their record.
 
 FL11 (a)'s second half: "then the C crop's AOT compiles from the unit". The route is built beside cf2g and switched; cf2g stays the
 default. The corpus record FL11 waits for was made once, on 2026-12-16, before atomics, `volatile` and the later `_Complex`: 2,279 of 2,280
@@ -1661,6 +1660,43 @@ against counts made by hand); `llvm-sample`'s llvm-volatile.ll; `c2r-sample`'s c
 plain printing refused by them, and a packed member's printed as an aligned one's (`volatile-aligned`); the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
 opt-level 1 reads it once and the wait never ends; by its bytes, a bit-field is torn at opt-level 2) and `atomic-object` (refused by name).
 A text with volatile accesses is judged there at both levels.
+
+### 12.12 cf2g's expression cases retired (2026-12-22, branch c-flat-aot-retire-1222; lands after §12.10's corpus record)
+
+What §12.10 says of the route, its switch, its counts and its comparing verbs is history from here: there is one way, cf2g's name on it.
+`arbace.c.cf2g` keeps what is about a package: the reader, `translate` (the data text, the loader's calls, `Main`, the libraries'
+`Bind`), `translate-unit`, `compile-list`, the judge. Its functions are `arbace.kernel.flatc/compile-functions`'. `flatc/compile-unit` gives
+its operations to the same `translate`, so the package around them is written once. Every caller of cf2g (`bin/ci`, `bin/cppi`, `bin/rsi`,
+`bin/llvmi`, `bin/pyi-clib`, `bin/jsi`, `arbace.kernel.cgo`) calls what it called.
+
+**The sample's oracle** is now two texts, cf2g's own of `c-sample.nodes` (`test/core/kernel/c-sample.prog.go`) and of the same with its
+function make named signal, whose loops count (`c-sample-signal.prog.go`), made at 641cb9230b by `bin/ci aot --route cf2g`, where cf2g
+compiled C's expressions itself. A sample made again needs its texts made again, by the compiler it then judges: read the difference first. The
+corpora's judge is `check --aot`'s: each program's run against gcc's.
+
+**The keys.** What cf2g makes is now made by four files of the kernel too: `bin/lib/crops/cf2g-kernel.txt` lists them once. The keys that
+hold cf2g's sources read it: a library's Go (`arbace.c.aotlib`), `bin/pyi-clib`'s `aot` and `exe`, `bin/pyi`'s compiled runtime and
+`ppref`; the gate's group `:cf2g-kernel` is the same list, in C's, Python's and the mlir-runner's inputs. `flat-compile-sample` holds the
+list to the kernel's namespaces the compiler loads, and `test/gate/cf2g-kernel-test.bash` the gate's group and the scripts to the list.
+Control, by hand: `adds` made a subtraction in `kernel/flat.ae` gives `bin/pyi-clib aot bzip2` another key and another program, and restored
+the first ones again; before the list the key stayed and the old program was kept. `cppi`, `rsi`, `llvmi`, `jsi`, `cgo` and `bound-build` keep
+no Go of cf2g's under a key of their own.
+
+**The two faults of cf2g's own expression cases** §12.10 names (a call in a statement expression taken for one every turn makes; a
+condition's label defined twice) went with them: ci-run's loop-call-stmt.c is their row.
+
+**Checked by hand on this branch**: `flat-compile-sample` 8 judged, 0 failed; before the merge with main, the Go of `test/core/exe/sig.nodes`, of compcert's aes and
+fft (but for the library's directory name) and of the 54 musl units prebuilt for those two, against cf2g's before the retirement: each byte
+for byte.
+
+Decisions, not ruled:
+
+- **FL15. How an executable's cf2g finds the kernel.** cf2g is embedded, the kernel is not (CR1). (a) Resolved when first used, from
+  the checkout (built; `arbace.c.repl` does so for the attach layer): the kernel is evaluated, so the AOT's own translation takes about three
+  times cf2g's (§12.10); (b) embed the kernel's three namespaces: compiled, and in every executable's key; (c) leave cf2g out of the
+  executables too: one rule for both, cf2g then evaluated as well. Recommended: (a) to land, then (b) if the compiled tier's time shows it.
+- **FL16. The oracle after the retirement.** (a) The sample's recorded text and `check --aot`'s runs (built); (b) a digest of each corpus
+  program's Go recorded before the retirement (stronger, and moved by every intended change of a body). Recommended: (a).
 
 ### 12.19 What a flat unit may say: one check of names (engine-silent-1224, 2026-12-24), as built
 
@@ -21178,7 +21214,8 @@ class `FxDiffFound` is refused; without the steps of the finally five steps diff
 **The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
 interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 18 steps and 24
 classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
-world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
+world has not). They are kept, not made again: the generator has changed since (§56.1), and their first lines name the seeds they
+were drawn from then. `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
 `ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.
 A ninth, `live-type`, gives the analyzer back the live branch's type (managed-silent-1224). `order-interp refused` (the same): a method, a field or a class that a step does not find at its first run was an exception
 that a `catch (RuntimeException e)` or a finally that returns took for the program's own; the evaluator in Clojure now says it as every
@@ -21196,6 +21233,7 @@ these. A whole j2g run was not made.
 | core | 201-500 | 299 | 297 | 2 whose recursion ended with the stack: the generator's fault, its programs dropped since |
 | core | 501-580 | 78 | 78 | |
 | interp, stage 0 | 1-200 | 199 | 177 | 13 differ and 9 threw: by their output the null checks and the static initialization that main has cured since stage 0, whose class nodes have no `permits` either; not established until a build of the checkout |
+| core, the programs with the sum (§56.1) | 1-100 | 100 | 99 | seed 91: *core recursion depth* (CR9b-44, §24.13, t04614's class). Constructors that make one another, 500 calls deep before the program's own limit, end in the evaluator's StackOverflowError, which the program catches; only the sum shows it. With the limit at 400 or 460 it is equal. The generator is left as it is, and the run counts the program as a fault |
 | class | 1-21 | 20 | 20 | 1 refused by name |
 | class | 22-51 | 28 | 28 | 2 refused by the same name |
 | j2g, `--small` | 1-60 | 59 | 59 | the build failed first: the import cycle |
@@ -27802,7 +27840,8 @@ empty list. For each route it prints a row with the operations, the milliseconds
   - What is compared: status, stdout, the fault line and stderr, each equal everywhere (a51b's R2). stderr is compared by its digest,
     taken after cutting each fault line's trace at its address.
   - `inline-untraced`'s rows are compared with the fault line cut after its address (` at 0x... in`, anchored there: a51b's N3), so
-    without the inlined functions' names in the trace (§34.9 L2).
+    without the inlined functions' names in the trace (§34.9 L2), and without stderr's size, which counts those names
+    (gen-seeds-1224: until then every text with a fault in an inlined leaf was a difference; fifteen of the first two new seeds').
 - **The judge** follows wasm-diff's rules. Each of these is a fault:
   - a refusal, a tool that crashes, or a route with no row;
   - a reference that isn't status 0 (unless `--traps`), or doesn't end as its WANT (LIST's fourth column: STATUS:OUTPUT, or
@@ -27931,7 +27970,8 @@ drew.
 fault of those kinds would have passed them too. `bin/core-kernel passes-shapes` draws the shapes those passes act on.
 
 - **The generator.** `bin/lib/core/passes-gen SEED N OUT.c` writes a C program from a seed, defined by construction:
-  - it draws from a 64-bit LCG in the generating shell, not `$RANDOM`, which bash reseeds in each subshell;
+  - it draws from a 64-bit LCG in the generating shell, not `$RANDOM`, which bash reseeds in each subshell; its first state is the
+    seed mixed since gen-seeds-1224, and the kept lines are of the drawing before (§56.1);
   - main calls N functions with `k = argc` (1, but known only at run time);
   - each function is one of seven shapes:
     - `phi`: constants through an if-else's two assignments, then narrowed;
@@ -28473,7 +28513,8 @@ in error, and it must fail: async-error.mlir's CHECK lines reject it, and so do 
 ### 35.14 Three routes on random modules (mlir-diff-1223)
 
 `arbace.kernel.mlirdiff` writes random modules of MLIR's standard dialects. Each is typed by construction and seeded: a seed
-gives one module's text, byte for byte. `bin/core-kernel mlir-flat diff FAMILY SEED N [B]` runs them over three routes:
+gives one module's text, byte for byte (since gen-seeds-1224 a second drawing; the lists' seeds are of the first, §56.1).
+`bin/core-kernel mlir-flat diff FAMILY SEED N [B]` runs them over three routes:
 1. mliri runs each module, and its output becomes the module's CHECK lines;
 2. the evaluator runs the module, held to those lines;
 3. the native image runs it, held to the evaluator's output and status.
@@ -30862,7 +30903,7 @@ These are the runs owed once at a final head on the main host, as main lists the
 9. `haskell --run`: testsuite-core 20 min, one program at 9.7 GB (732). No record in the tree.
 10. `js --test262|--quickjs|--arbace-own|--bun|--all`: jsi's read corpora. Time not established.
 11. `scheme [--corpus ...]`: si's dumps judged. No record in the tree; check --compiled about 15 min (mc-scheme-1222).
-12. `flat-compile`: no record and no whole run yet.
+12. `flat-compile`: retired with the comparison it made (§12.12); the corpora's judge is `bin/ci check --aot`.
 13. `native [--cstruct] [--stack-move]`: no list in the tree. LIST8 takes 144 s (cr12-merge-1222); the whole run is not
     established (over 20 min of emission, cr12-entry-1222).
 14. `mlir-flat run LIST [ci|native]`: about 3 h by proportion (mlir-core-1222).
@@ -30992,7 +31033,7 @@ llvm-native's census, llvm-rust) and N9 (haskell, scheme).
   report, returning whether it failed. Controls: `named` and `named-judged` (named-unjudged's answers), `named-main` (the
   run -main makes, of `LDXRX+nosuchkind+STXRX`, must fail by that name on its last line: the names dropped from its verdict
   fail it).
-- **C's plan** (bin/core-kernel's c_list, which flat, flat-compile, flat-aot, cstruct, native, cgo, c2r and the corpus driver
+- **C's plan** (bin/core-kernel's c_list, which flat, cstruct, native, cgo, c2r and the corpus driver
   share): an id the --only list gives that is no program of the plan fails by name, one gcc did not build said so, and an
   empty plan judges nothing and fails (c_only_whole). The corpora's lists stay whole (`REPR_C_ONLY=`, review 188's L2). Rows:
   N1. The corpus driver (cgo's, c2r's) holds `--only` after its `--sample`: a named program the sample leaves out fails by
@@ -36384,7 +36425,7 @@ CR8's boundary (§20, §36) was held by hand-written programs (cross, duo, trio,
 `bin/core-kernel bound-diff` (bin/lib/core/bound-diff) adds random programs: the generator `arbace.kernel.bounddiff` draws them and
 is their reference, as wasm-diff's generator is for WebAssembly's modules. Scheme, OCaml, JavaScript and Python hand values to
 each other; C is the flat world beside them, as in quartet. Haskell's sides come as `.hs` files, dumped by the oracle tier's GHC
-(bin/lib/core/bound-hs-stg) before they can join (§53.7).
+(bin/lib/core/bound-hs-stg) before they can join (§53.7). The seeds below are of the first drawing (§56.1).
 
 ### 53.1 A program
 
@@ -37186,7 +37227,44 @@ memory of mixed types. LLVM 23.1.5's lli at its pin (`bin/repr-llvm llvm which`)
 Decisions, built as recommended, not ruled by the user: **LD-1** the reference is lli 23.1.5 on arm64; the rows that hold only on
 amd64 (x86_fp80 under x87's own rules) go to the queue a round at a time; **LD-2** the generator predicts and lli confirms, a
 disagreement the generator's; **LD-3** the kept outcomes are the default round's seeds, so a change of the generator, which changes
-the programs behind them, is recorded again with it (`--record`); **LD-4** the run is no step of any tier.
+the programs behind them, is recorded again with it (`--record`; the seeds' second drawing left it as it is, §56.1); **LD-4** the run is
+no step of any tier.
+
+### 56.1 The seeds of the random generators, and what their judges count (gen-seeds-1224)
+
+A round of N seeds says as much as N programs only if the seeds are apart. Clojure's generator (test/core/clojure/cdiff/gen.ae) was
+found with a first state of seed times splitmix64's step: seed S+1 drew seed S's numbers one place on. Every other generator was
+read, and its draws printed. Four were at fault in their seeds, and four more in what they print; all are cured:
+
+| generator | its first drawing | proof |
+|---|---|---|
+| llvm-diff (`arbace.kernel.llvmdiff`) | the seed times the step, then an xor with the family's hash | of the seeds 1 to 400, 264 of int, 61 of vector, 49 of fcmp and 29 of float share a run of draws with an earlier one |
+| bound-diff (`arbace.kernel.bounddiff`) | a 31-bit LCG without its low four bits | a draw of two repeats after 32, of four after 64; a seed's K-th draw is its neighbour's plus one number; every family draws one stream |
+| mlir-diff (`arbace.kernel.mlirdiff`) | the seed mixed, the family not in it | every family draws one stream |
+| passes-shapes (`bin/lib/core/passes-gen`) | a 64-bit LCG from a line of the seed | a seed's K-th draw is its neighbour's plus one number |
+| java-diff, c-diff, mach-diff and cpp-diff | right | their seeds are apart; but values were computed that nothing read (below) |
+
+- **Two drawings.** `arbace.kernel.draw` holds the draws of the first three: splitmix64, its first state the generator's name, the
+  family and the seed, mixed. Kept programs stay as they are: a seed's first drawing is what the generator drew until 2026-12-24, and
+  the kept checks, their records and Haskell's dumps are of it. `--first-drawing` asks for it (`bound-diff`, `llvm-diff`; `mlir-flat
+  diff` by MLIR_FLAT_DRAWING, `passes-gen` by PASSES_GEN_FIRST=1); every other run draws the second. A text of the second drawing says
+  so in its first line. A known fault of llvm-diff-known.tsv names a seed of the first as `first:SEED`.
+- **The check** (`arbace.kernel.draw/check`, each generator's verb `draws`): of 60 seeds of every family, no six draws in a row are
+  another seed's; at no place is a fourth of the draws the neighbour's plus one number; no draw of two, four or eight has a short
+  period. Its control is the first drawing, which must be found at fault, by the kinds named. It runs in `bound-diff --kept`,
+  `mlir-flat diff-check`, `passes-shapes --self-check` and at the start of each `llvm-diff`.
+- **Values nothing read.** A local of Java's programs in three was computed and never read (243 of 815, 20 programs), and in C's two
+  or three a program (1,106 in 400): a road that got it wrong passed. Proof on Java: one unread local's value made one more in each of
+  99 programs; 18 of them ran the line, and none printed a difference. With the sum 16 of 18 do (the two left are doubles). Now C's
+  are given to the checksum where they are named once, or at their block's end when their last mention is a write (287 of 8,596
+  scalars in 800 programs), and Java's are taken into a sum each test prints (`seen N`), with the lines and the trace that the caps
+  cut. C++'s numbers named once are told too (113 in 280 programs), but for `cexpr`'s, whose functions are constexpr.
+- **The floor on what is dropped.** A program its own reference refuses, or on which the references disagree, is judged on no road.
+  More than one in ten dropped fails the run (`bin/lib/core/drop-floor.bash`: c-diff, cpp-diff, java-diff, llvm-diff; rust-diff's
+  judge has the same); its controls are c-diff's and cpp-diff's `drop`, the rust judge's own and judge-audit-test's; a program of
+  go-diff's that Go refuses fails the run by itself. A refusal of a road stays counted by name, with one floor: a road that judged
+  none fails. The floor's first find: cpp-diff's family `inits` lost 7 of its first 20 programs, each one that made an aggregate with
+  bases: the generator gave it inherited constructors, with which it is none. Cured in the generator.
 
 ## 57. Real programs as LLVM IR over the core's roads (llvm-real-1223)
 

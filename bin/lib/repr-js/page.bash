@@ -85,17 +85,17 @@ page_build() {
   # naming that key, which are neither in the manifest nor in the page's record (page_files)
   local engine=
   if page_engine "$dir"; then
-    jsi_wasm_build
+    jsi_wasm_build || return 1
     engine=$work/engine-src; mkdir -p "$engine"
-    cp "$root/js/web/boot.js" "$root/js/web/loader.js" "$engine/"
-    cp "$(jscorp_goroot)/lib/wasm/wasm_exec.js" "$engine/"
+    cp "$root/js/web/boot.js" "$root/js/web/loader.js" "$engine/" || return 1
+    cp "$(jscorp_goroot)/lib/wasm/wasm_exec.js" "$engine/" || return 1
   fi
   GOMEMLIMIT=${REPR_JS_GOMEMLIMIT:-1200MiB} \
     arbace_tool -m arbace.repr.js.page build "$dir" "$list" "$work/out" "$work" "$panel" "$work/dump/panel.dump" \
       ${engine:+"$engine"} || return 1
   if [ -n "$engine" ]; then
     local wasm key; wasm=$(readlink -f "$(jsi_wasm)"); key=$(jsi_key)
-    cp "$wasm" "$work/out/engine/jsi.wasm"
+    cp "$wasm" "$work/out/engine/jsi.wasm" || return 1
     { echo ";; the page's engine (bin/js page, doc/js/SPEC.md §16.2, §16.4; JS8.3): jsi.wasm, Arbace's JavaScript engine for js/wasm,"
       echo ";; named by jsi's key, which the loader passes to jsi.wasm (it refuses another). Neither this file nor jsi.wasm is in"
       echo ";; the manifest or the page's record (expected.sha256). Read with the Clojure reader."
