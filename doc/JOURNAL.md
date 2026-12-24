@@ -3681,3 +3681,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Held by** test/gate/fail-open-errexit-test.bash (light, planted commands, no toolchain): 10 checks, all fail on the tree before.
 - **Not run:** no real build, record or gate with the changed scripts. **Not swept:** a bare call that returns 1 in the middle of such a function, pipelines without pipefail, the scripts of test/ themselves.
 - oracle.bash is an input of many steps, so they run again at the next gate.
+
+## 2026-12-24 10:06 UTC: A C++ program or runtime unit that our generator no longer makes fails by name (cpp-inputs-held-1224)
+
+- **The fault:** a C++ program whose IR our own generator refuses runs on the pack's IR (route auto), so its verdict stays a pass and a loss of our route went unseen (runtime/library.cpp was one). And bin/cppi's runtime-ci called runtime_build at the left of `||`, where bash drops errexit: a failed judge went on to write the key and ended with 0. The runtime's judge had failed so since 641cb9230b (six units at the names' level) without a word.
+- **The cure:** arbace.cpp.check holds each program and unit to the inputs record (test/cpp/eval-, aot- and runtime/inputs-linux-amd64.edn): recorded as our own IR and made of the pack's now is a failure that names our route's refusal. Under CPPI_ROUTE=clang nothing is held, and it says so. The commands that record say each loss. runtime-ci runs runtime-build as a process of its own, and each of its steps ends it.
+- **Held by** test/gate/fail-open-cppi-test.bash: 29 checks, among them four planted failing steps on both ways of calling; the compile check of arbace.cpp.check.
+- **Known on main:** the runtime's unit c++23/print.cc is refused by our generator ("no viable function operator= of class span"), so cpp-runtime fails by name with this branch until its cure lands (cpp-span-assign-1224, begun). The other units of the names' level are being compared.
+- **Not run:** a real build of the C++ runtime with it.
+- Read by adb464 (the first version whole, one point of the second) and by the main session (whole). Built as recommended, not ruled by the user.
