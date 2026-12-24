@@ -5,6 +5,7 @@
 # and rust-read-essential's regex never selected its crossed control's pair (core/src/bool.rs against borrow.rs), so the control
 # was left in every run; the step's regex now names them. Planted corpora and the real corpus file, only-check on stage 0.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}

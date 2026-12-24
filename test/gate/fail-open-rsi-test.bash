@@ -5,6 +5,7 @@
 # died on every unit was taken, and kept at its key. rsi_cb_left_check, run before the key is written: a unit left out must have
 # its refusal and module asm in its IR (global_asm!: probestack's, the one the reader does not take, doc/rust/EVAL.md §9);
 # any other fails by name. Planted units in a made-up OUT, no lowering run.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

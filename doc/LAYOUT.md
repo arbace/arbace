@@ -742,7 +742,8 @@ Direction:
   diffcheck, suite-go, oracle-go, goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential,
   programs, generated, jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md,
   caches-table, arm64-host, repr-go-carry, core-control, core-scheme-sample, core-wasm-sample, core-ocaml-sample, core-go-sample,
-  core-python-sample, core-js-sample): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
+  core-python-sample, core-js-sample, core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-flat-sample,
+  core-flat-compile-sample, core-kernel-llvm-sample, core-units-managed, gate-tests-light): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
   namespaces, Go forms, scripts, records, fragment) runs in it only when those paths, its declaration or its environment changed since
   its latest pass, else it is deferred to the night's gate (the plan's and the summary's `night`, "deferred: no change to the crop's
   paths"; no run, no failure, no pass; a step that runs wakes a deferred one it needs; `--rerun` and `GATE_CROP_DEFER=0` defer
@@ -801,7 +802,7 @@ Direction:
   on a night whose changes touch their `:also-changed` files; the parked `:clean-only` parts the clean run's alone); since GD3
   every key holds the epoch `test/gate/epoch` in place of the runner's and planner's text, and an audited step's arbace/ files are
   its load closure, `test/gate/loads.edn` (`bin/gate --loads-update`); `gate-tests`
-  is a `--full` step, CLAUDE.md's own test the essential `claude-md`; each C level's steps key its own records (`:c-records-*`).
+  is a `--full` step but for its quick tests of the core's and the crops' judges, the essential `gate-tests-light` (gate-light-1223), CLAUDE.md's own test the essential `claude-md`; each C level's steps key its own records (`:c-records-*`).
   Since GD4 ("As built: GD4") the gate owns the disk and the memory: before each step a free-disk floor (`GATE_DISK_FLOOR`, 25 GiB,
   plus its `:disk-gib`), below it the cheap prune, a wait shared by the run, then the step `deferred` (retried at the end; a run left
   with one is INCOMPLETE, exit 3), "No space left on device" in a step's log or outputs a failure; each step admitted by the larger of

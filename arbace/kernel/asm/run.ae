@@ -40,6 +40,8 @@
                           93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9
                           ;; ioctl, as arm64's below; unlinkat, openat (its flags are x86-64's: both have the generic ones), readv: musl's files (mach-real-riscv64)
                           29 16, 35 263, 56 257, 65 19
+                          ;; mknodat, musl's mkfifo and mknod (crt-wait-1224)
+                          33 259
                           ;; mremap (realloc of a large block), fcntl, clock_gettime; getuid geteuid getgid getegid (c-silent-2-1223)
                           216 25, 25 72, 113 228, 174 102, 175 107, 176 104, 177 108}}
                        :state (vec (for [i (range 1 32)] (str "x" i))))
@@ -57,6 +59,8 @@
                         ;; unlinkat, openat, readv: musl's files; mremap, fcntl, clock_gettime: riscv64's, the same generic numbers (mach-real-clang-1223:
                         ;; clang's -Os zlib example, whose gzopen opens its file)
                         35 263, 56 257, 65 19, 216 25, 25 72, 113 228
+                        ;; mknodat, musl's mkfifo and mknod (crt-wait-1224)
+                        33 259
                         ;; getuid geteuid getgid getegid (c-silent-2-1223)
                         174 102, 175 107, 176 104, 177 108}}
                      :state (into (vec (for [i (range 31)] (str "x" i)))
@@ -123,6 +127,8 @@
    ;; riscv64's of files, and mremap (mach-real-riscv64), by the same prototypes: openat 4 (dfd, filename, flags, mode), unlinkat 3 (dfd, pathname, flag), mremap 5
    ;; (addr, old_len, new_len, flags, new_addr; musl gives it five)
    257 4, 263 3, 25 5,
+   ;; mknodat (dfd, filename, mode, dev; crt-wait-1224)
+   259 4,
    ;; getuid, getgid, geteuid, getegid, by the same prototypes (c-silent-2-1223)
    102 0, 104 0, 107 0, 108 0,
    ;; sigaltstack (§44.14): both
@@ -571,13 +577,20 @@
                        (when-not (= flat/*mutant* :signal-unread)
                          (for [[c b m] '[[FRM 5 7] [NV 4 1] [DZ 3 1] [OF 2 1] [UF 1 1] [NX 0 1]]] (st (cell c) (bits-of (u32 (plus uc 688)) b m)))))}))))
 
+(defn- counted
+  "The commands as a vector, (framed) given the count of the program's functions: the program is this one alone (ci's RunMain and units/link
+  hold it, so that no C function runs by the rules of a machine program's signals)."
+  [cs]
+  (let [cs (vec cs) n (count (filter #(and (seq? %) (contains? '#{fn native mcode} (first %))) cs))]
+    (mapv #(if (= '(framed) %) (list 'framed (if (= flat/*mutant* :framed-others) (dec n) n)) %) cs)))
+
 (defn- signal-code
   "The functions of a program that installs a signal's handler (§44.10), commands of ci: mach$signal (number T), the handler crt calls for every one of the
   program's, which keeps the signal and its siginfo for the system call's end (a fault's, where the lowered code keeps no context, traps by name);
   mach$deliver (D), which runs the last one kept, its argument, on Linux's frame, reads the context back after it and takes it off; and what
   mach$ecall adds: rt_sigaction with the handler crt is told mach$signal, rt_sigreturn refused, the signals kept during the call delivered after
   its result, the last kept first (a stack: a handler's own calls deliver theirs alone). A signal kept is a frame set up: crt, told so by
-  mach$signal's name (ci), blocks what the frame blocks from then on, resets the action under SA_RESETHAND and goes on with what
+  the command (framed), blocks what the frame blocks from then on, resets the action under SA_RESETHAND and goes on with what
   is pending then, as the kernel's get_signal does (mach-signals-1223). SIG is the static of the table: at 0 whether a
   system call runs, 16 the stack's end, 24 and 56 rt_sigaction's structs as crt takes them, at 96 the program's handler, flags,
   restorer and mask of each signal, at 88 the flags of the old action rt_sigaction gives back (at 2144 till
@@ -918,9 +931,9 @@
   "The calls passed on that write nothing into the program's memory, by x86-64's numbers: write, open, close, lseek, munmap, writev, getpid,
   exit, kill, rmdir, unlink, gettid, set_tid_address, exit_group, sched_yield, futex, tkill, tgkill, set_robust_list, rt_sigqueueinfo,
   rt_tgsigqueueinfo;
-  openat, unlinkat; getuid, getgid, geteuid, getegid; mprotect and brk, memory of crt's own; rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
+  openat, unlinkat, mknodat; getuid, getgid, geteuid, getegid; mprotect and brk, memory of crt's own; rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
   (clone is `written`'s, its ptid; its ctid, cleared at a thread's end, a limit of §46.9.)"
-  #{1 2 3 8 11 20 39 60 62 84 87 102 104 107 108 186 218 231 24 202 200 234 273 129 297 10 12 15 57 58 257 263})
+  #{1 2 3 8 11 20 39 60 62 84 87 102 104 107 108 186 218 231 24 202 200 234 273 129 297 10 12 15 57 58 257 259 263})
 
 (defn- calls-written
   "CROP's calls passed on (machines', threads' and signals' :calls) and those the judge answers itself (arch_prctl, :prctl; sigaltstack, :alt), each written's or
@@ -996,12 +1009,13 @@
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            ;; streamed (flat/*streamed*), :codes stands where the functions' code commands go, :codes of the result makes them
-           (vec (sort-by (fn [c] (if (keyword? c) [2 0] (let [[h n] c] (case h (static data) [0 n] fn [1 n] [2 0])))) (concat
+           (counted (sort-by (fn [c] (if (keyword? c) [2 0] (let [[h n] c] (case h (static data) [0 n] fn [1 n] [2 0])))) (concat
                  (:commands p)
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
                  (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
                  (when signals [(list 'static sig (if (:alt-stack p) 5472 5440) 16 0) (list 'fn t-fn (if (= flat/*mutant* :signal-not-framed) "mach$ran" "mach$signal")) (list 'fn d-fn "mach$deliver")])
+                 (when (and signals (not (#{:signal-not-framed :signal-unframed} flat/*mutant*))) [(list 'framed)])
                  ;; with threads, what of the signals is a thread's own (§44.11): ci's thread-local
                  (when (and signals threads?) [(list 'static sigt (if (:alt-stack p) 5472 5440) 16 2)])
                  (:functions sc)

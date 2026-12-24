@@ -170,6 +170,12 @@ for m in out-read out-restore; do
   if cmp -s "$T/src/gate-run.bash" "$T/src/mutant.bash"; then bad "mutant $m changes nothing"
   else x=$(outcase "$T/src/mutant.bash"); [ "$x" != "$r" ] && ok "mutant $m caught ($x)" || bad "mutant $m survives"; fi
 done
+logcase() {  # logcase LIB: pass_reads with LIB: the log whole, changed, gone
+  local c r=; for c in :  "echo x >> $S/store/o1/$K.log" "rm $S/store/o1/$K.log"; do outrun "$1" "$c; pass_reads $O.edn o1 $K"; r="$r$? "; done; echo "$r"; }
+r=$(logcase "$T/src/gate-run.bash")
+[ "$r" = "0 1 1 " ] && ok "a pass's log: whole read; changed or gone: no pass" || bad "a pass's log: statuses $r (want 0 1 1)"
+sed 's/return 1   # MUTANT:log-read/return 0   # /' "$T/src/gate-run.bash" > "$T/src/mutant.bash"
+x=$(logcase "$T/src/mutant.bash"); [ "$x" = "0 1 0 " ] && ok "mutant log-read caught ($x)" || bad "mutant log-read: $x (want 0 1 0)"
 P2=$T/pub2; rm -rf "$P2"; mkdir -p "$P2/to"
 outrun "$T/src/gate-run.bash" "cp -a $S/store $P2/from; echo x > $P2/from/o1/$K.out/v; . $T/src/publish.bash; publish_passes $P2/from $P2/to; [ ! -e $P2/to/o1/$K.edn ] && echo none
   rm -rf $P2/from; cp -a $S/store $P2/from; publish_passes $P2/from $P2/to; pass_reads $P2/to/o1/$K.edn o1 $K && echo whole"

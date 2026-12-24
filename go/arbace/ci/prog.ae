@@ -131,7 +131,8 @@
     ^{:tag int} budget
     ^{:line 119 :tag (* Frame)} Top
     ^{:line 120 :tag int} Depth
-    ^{:tag (slice (* Frame)) :doc "free holds the compiled functions' frames for reuse (Enter, Leave).\n"} free))
+    ^{:tag (slice (* Frame)) :doc "free holds the compiled functions' frames for reuse (Enter, Leave).\n"} free
+    ^{:tag any :doc "Windows is the native code's memory windows of the thread, kept from one entry to the next (coreflat's memWindows)\n"} Windows))
 
 
 
@@ -152,6 +153,7 @@
 
 
 (go/type Prog "Prog is a C program: its memory, its system calls, its functions by index, the natives by name.\n" (struct
+    ^{:tag int :doc "framedFns is how many functions (framed) says the whole program has.\n"} framedFns
     ^{:line 131 :tag (* crt/Mem)} M
     ^{:line 132 :tag (* crt/Sys)} Sys
     ^{:line 133 :tag (slice (* Func))} Funcs
@@ -249,10 +251,7 @@
       (set! f (addr (lit Func :ID id :Name name)))
       (aset (.-Funcs p) id f)
       (when (!= name "")
-        (aset (.-ByName p) name f))
-      ;; a machine program's: its handlers only note the signal (crt's Sys.Framed; mach-signals-1223)
-      (when (== name "mach$signal")
-        (set! (.-Framed (.-Sys p)) true)))
+        (aset (.-ByName p) name f)))
 
 
     ^{:line 167} f))
@@ -323,7 +322,7 @@
     (when [f (.nested p a)] (!= f nil)
       (return f)))
 
-  (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Addr a :Msg (fmt/Sprintf "call of a non-function at %#x" a)))))
+  (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Addr a :Own true :Msg (fmt/Sprintf "call of a non-function at %#x" a)))))
 
 
 
@@ -500,7 +499,24 @@
 
 
 
+(go/method unframed "unframed is why a program is refused as a machine program's, or empty: one lowered before its command (framed) was\n(the signals' rules would be C's, silently), and one linked with functions of others, whose handlers would run by the\nmachine program's rules.\n" ^string [^{:tag (* Prog)} p]
+  (when (not (.-Framed (.-Sys p)))
+    (when (and (!= (aget (.-ByName p) "mach$signal") nil) (!= (aget (.-ByName p) "mach$deliver") nil))
+      (return "refused: a machine program's signal handler (mach$signal, mach$deliver) with no (framed), made before mach 7: lower it again"))
+    (return ""))
+  (let [n 0]
+    (range [_ f (.-Funcs p)]
+      (when (!= f nil)
+        (inc! n)))
+    (when (!= n (.-framedFns p))
+      (return (fmt/Sprintf "refused: (framed) says the whole program has %d functions, and it has %d: a machine program is linked with no other" (.-framedFns p) n))))
+  (return ""))
+
+
+
 ^{:go/end 371} (go/method RunMain "RunMain runs the program with the command line argv: through musl's __libc_start_main (start)\nwhen given, which initializes the libc and calls exit(main(argc, argv, envp)), else main\ndirectly. The initial stack holds argv's strings and pointers, the environment Env (empty unless set) and the\nauxiliary vector (AT_PAGESZ, AT_RANDOM), as Linux's.\n" [^{:tag (* Prog)} p ^{:tag (* Func)} start ^{:tag (* Func)} main ^{:tag (slice string)} argv] :results [int error]
+  (when [why (.unframed p)] (!= why "")
+    (return 70 (fmt/Errorf "%s" why)))
   (let [m (.-M p)
       ^{:line 351 :tag (slice uint64)} ptrs (zero (slice uint64))
       ^{:tag (slice uint64)} envs (zero (slice uint64))]
@@ -516,8 +532,22 @@
         (set! envs (append envs at))))
 
     (let [rnd (.Static m 16 16)
-        ^{:line 359} vec (append (append (append (append (lit (slice uint64)) (spread ptrs)) 0) (spread envs)) 0 6 crt/PageSize 25 rnd 0 0)
-        ^{:line 360} av (.Static m (conv uint64 (* 8 (len vec))) 16)]
+        ^{:line 359} vec (append (append (append (append (lit (slice uint64)) (spread ptrs)) 0) (spread envs)) 0)
+        ;; one program header, PT_GNU_STACK's (the stack not executable): the image has no other, and Linux's AT_PHNUM is never 0
+        ph (.Static m 56 8)
+        ids (lit (slice uint64) (conv uint64 (os/Getuid)) (conv uint64 (os/Geteuid)) (conv uint64 (os/Getgid)) (conv uint64 (os/Getegid)))
+        ^uint64 secure 0]
+      (.Store32 m ph 0x6474e551)
+      (.Store32 m (+ ph 4) 6)
+      (when (or (!= (aget ids 0) (aget ids 1)) (!= (aget ids 2) (aget ids 3)))
+        (set! secure 1))
+      ;; the auxiliary vector (include/uapi/linux/auxvec.h): AT_PHDR, PHENT, PHNUM, PAGESZ, UID, EUID, GID, EGID, SECURE, RANDOM
+      ;; and EXECFN (the name run, argv[0] here)
+      (set! vec (append vec 3 ph 4 56 5 1 6 crt/PageSize 11 (aget ids 0) 12 (aget ids 1) 13 (aget ids 2) 14 (aget ids 3) 23 secure 25 rnd))
+      (when (> (len ptrs) 0)
+        (set! vec (append vec 31 (aget ptrs 0))))
+      (set! vec (append vec 0 0))
+      (let [av (.Static m (conv uint64 (* 8 (len vec))) 16)]
       (range [i v vec]
         (.Store64 m (+ av (conv uint64 (* 8 i))) v))
 
@@ -527,7 +557,7 @@
           (return (.Run p start (lit (slice Arg) (lit _ :K \i :I (conv int64 (.Addr main))) argc argvA (lit _ :K \i) (lit _ :K \i) (lit _ :K \i)))))
 
         (let [envp (lit Arg :K \i :I (conv int64 (+ av (conv uint64 (* 8 (+ (len argv) 1))))))]
-          (.Run p main (lit (slice Arg) argc argvA envp)))))))
+          (.Run p main (lit (slice Arg) argc argvA envp))))))))
 
 
 

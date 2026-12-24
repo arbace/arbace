@@ -4,7 +4,8 @@
 ;;;; srfi-39.html of https://github.com/scheme-requests-for-implementation/srfi-39 at commit
 ;;;; 840e8d7e8b3bc4fbbc0cf8c78ce52dde42211702; the repository has no other reference source), taken from the page as
 ;;;; printed (HTML tags removed, entities decoded) and wrapped as an R6RS library; nothing else is changed but
-;;;; set-car!/set-cdr! coming from (rnrs mutable-pairs).
+;;;; set-car!/set-cdr! coming from (rnrs mutable-pairs), and (scheme-ports-1223) dynamic-bind swapping every parameter in
+;;;; and out as Chez's parameterize does, through its one-argument call (a made one's converter at every swap).
 ;;;; Copyright (C) Marc Feeley 2002. All Rights Reserved.
 ;;;; Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 ;;;; documentation files (the "Software"), to deal in the Software without restriction, including without limitation
@@ -40,21 +41,18 @@
                    (list expr2 ...)
                    (lambda () body ...)))))
 
+;; scheme-ports-1223: every parameter is swapped in and out as Chez's parameterize does, on entry and on exit alike, re-entries by
+;; a continuation included: every value read first, then every binding set in its order (a parameter this library made through its
+;; converter, at every swap), then the values read kept for the next swap; a swap that raises leaves the bindings before it in place
+;; and undoes nothing (ports-q3.chez PT1 and PT2, ports-q4.chez A to D, ports-q5.chez R1 to R3)
 (define dynamic-bind
   (lambda (parameters values body)
-    (let* ((old-local
-            (dynamic-env-local-get))
-           (new-cells
-            (map (lambda (parameter value)
-                   (cons parameter (parameter value #f)))
-                 parameters
-                 values))
-           (new-local
-            (append new-cells old-local)))
-      (dynamic-wind
-        (lambda () (dynamic-env-local-set! new-local))
-        body
-        (lambda () (dynamic-env-local-set! old-local))))))
+    (let ((swap
+           (lambda ()
+             (let ((ts (map (lambda (parameter) (parameter)) parameters)))
+               (for-each (lambda (parameter value) (parameter value)) parameters values)
+               (set! values ts)))))
+      (dynamic-wind swap body swap))))
 
 (define dynamic-lookup
   (lambda (parameter global-cell)
