@@ -3436,3 +3436,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Silent still, main too:** sizeof of `T A<T>::m[][2] = {{1, 2}, {3, 4}}` is 0 for 16 (the reader's j6); cured on cpp-arrays-picks-1224, not landed yet.
 - **Not known:** a program with std::bind had no result after 500 s and 3.4 GB; one with std::function was stopped unfinished after a few minutes, with a 3 GiB and with a 9 GiB limit for the collector. Next. <optional>, <variant> and <chrono> are not compared.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 08:23 UTC: C++'s code generator and literals go on no more where they do not know (cpp-silent-1224)
+
+- **Looked for by reading** arbace.cpp's code generator, layout and literals for places that answer without knowing, then judged with g++ 15.2 and clang++ 23.1 on the amd64 host. Wrong without a word before, right or refused by name now; doc/cpp/SPEC.md §15 has each.
+- **Calls across objects:** `struct { __int128 v; }` lost its upper half even between two functions of ours; `struct { Empty c; double d; }` was refused; a member function pointer that meets one free integer register goes to memory whole, as clang's. Checked by linking our objects with clang++'s: 96 links of those shapes in registers and on the stack and 13 through function pointers, thunks, lambdas, templates and va_arg, none wrong. Of 58 random programs 166 values still differ (213 before, none new): `_Complex` and `__float128` (cpp-abi-2-1224), lines after a crash, and classes where g++ and clang++ disagree themselves.
+- **GNU's error attribute:** a call in a part no execution reaches is taken as g++ and clang++ take it (a branch on a constant, a constant switch's other cases); one in a dead part that a goto or a case enters is refused as by both.
+- **Literals:** a long double below the normal range is rounded once, ties to even. Overlapping case ranges are refused in g++'s words and at its place.
+- **Read twice by a non-author,** who found five right programs refused and three faults left, all cured; its last word: land after one cure more, which the main session read.
+- **Judged:** the whole silent selftest (37 rows, each failing without its cure or a control), the samples each cure touches, the compile check of the changed namespaces. Not run: C++'s whole samples, runtime and records (owed to the final proofs).
+- **Open, named in the SPEC:** an error function declared only (the dead call is still written: the link fails, loudly); va_arg of a class aligned to 16 refused by name, since ci's variadic slots round to 8; the unsigned duplicate case; a constructor inherited through a virtual base, refused.
+- Built as recommended, not ruled by the user.
