@@ -1,20 +1,26 @@
 ;; bin/core-kernel clojure-diff's two processes (doc/core/SPEC.md §33.15). CDIFF_DIR, CDIFF_NAMES (or CDIFF_SEEDS "LO HI", the programs
 ;; written first), CDIFF_ROADS, CDIFF_PHASE:
+;; CDIFF_SET: s, cdiff.gen's programs, or t, cdiff.gen2's (CDIFF_FAMILY: of one family alone).
 ;;   write   the Java forms of roads c2j and emit: c2j reads the units a load records, so the tools' namespaces are evaluated (ARBACE_NO_AOT)
 ;;   run     the programs run on every road, judged by CDIFF_REF (jvm: the reference's rows; or a road), the mutants of mutants.ae when
 ;;           CDIFF_MUTANTS is set
 (ns cdiff.main
-  (:require [cdiff.gen :as g] [cdiff.roads :as r] [cdiff.judge :as j] [cdiff.mutants :as m] [arbace.java.io :as io] [arbace.string :as str]))
+  (:require [cdiff.gen :as g] [cdiff.gen2 :as g2] [cdiff.roads :as r] [cdiff.judge :as j] [cdiff.mutants :as m] [arbace.java.io :as io] [arbace.string :as str]))
 (defn- env [k] (not-empty (System/getenv k)))
+(defn- seeds "The generator's seeds are apart, and the check tells the seeding that was not: the faults." []
+  (let [good (g/seeds-apart? g/seed!) bad (g/seeds-apart? g/seed-by-step!)]
+    (when-not good (println "   FAIL the seeds: one seed's numbers in another's"))
+    (println (if bad "   FAIL control seeds-by-step: passed" "   control seeds-by-step: caught"))
+    (+ (if good 0 1) (if bad 1 0))))
 (defn -main [& _]
   (let [dir (env "CDIFF_DIR") write? (= "write" (env "CDIFF_PHASE")) roads (mapv keyword (str/split (env "CDIFF_ROADS") #","))
         [lo hi] (when-let [s (env "CDIFF_SEEDS")] (map #(Long/parseLong %) (str/split s #" ")))
-        names (if lo (mapv #(str "s" %) (range lo hi)) (str/split (env "CDIFF_NAMES") #" "))
+        names (if lo (mapv #(str (or (env "CDIFF_SET") "s") %) (range lo hi)) (str/split (env "CDIFF_NAMES") #" "))
         java (filterv #{:c2j :emit} roads) t0 (System/currentTimeMillis)
         known (read-string (slurp (io/resource "cdiff/known.edn")))]
     (when (and lo (env "CDIFF_WRITE"))
       (.mkdirs (io/file dir "src/cdiff"))
-      (doseq [n names] (spit (io/file dir "src/cdiff" (str n ".ae")) (g/text (g/program (Long/parseLong (subs n 1))))))
+      (doseq [n names] (spit (io/file dir "src/cdiff" (str n ".ae")) (g/text ((if (= \t (first n)) g2/program g/program) (Long/parseLong (subs n 1))))))
       (spit (io/file dir "counts.edn") (pr-str (into (sorted-map) @g/counts))))
     (if write?
       (do (r/eval! dir names)
@@ -28,7 +34,7 @@
             on (if (= ref :eval) (remove #{:eval} roads) roads)
             [ok bad] (binding [j/*kept* (some? (env "CDIFF_MUTANTS"))]
                        (let [ok (j/judge (j/files dir) ref on names known)]
-                         [ok (when (and ok j/*kept*) (+ (j/controls (j/files dir) ref on names known) (m/run dir ref names known roads)))]))]
+                         [ok (when (and ok j/*kept*) (+ (seeds) (j/controls (j/files dir) ref on names known) (m/run dir ref names known roads)))]))]
         (println "cdiff:" (count names) "programs on" (count roads) "roads," (quot (- (System/currentTimeMillis) t0) 1000) "s; ms by road" (into (sorted-map) @r/spent))
         (flush) (shutdown-agents)
         (System/exit (if (and ok (zero? (or bad 0))) 0 1))))))

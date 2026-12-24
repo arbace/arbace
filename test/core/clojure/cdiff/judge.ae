@@ -1,7 +1,7 @@
 ;; The judge of cdiff's roads (doc/core/SPEC.md §33.15). A road's file DIR/out/ROAD/NAME is one of
 ;;   the program's lines    compared with the reference's, whole; an exception the program throws is one of its lines
 ;;   refused CLASS MESSAGE  what the product refuses by a name of its own: counted by class, never a fault
-;;   unloaded               a program the executable's evaluator does not load, which gives this road nothing to run: counted
+;;   unloaded               (and a generated program of one load error on both sides) a program the executable's evaluator does not load, which gives this road nothing to run: counted
 ;;   threw MESSAGE          the road itself threw: a fault
 ;; A file that is not there or is empty is a fault, a road that judged no program a fault, a line too few a fault. A difference KNOWN names
 ;; is counted under its name: neither a fault nor a program judged equal.
@@ -26,7 +26,7 @@
       (str/starts-with? got "refused ") [:refused (second (str/split (str/trim-newline got) #" " 3))]
       (str/starts-with? got "threw ") [:fault (str/trim-newline got)]
       (= got "unloaded\n") [:unloaded]
-      (= got ref) [:equal]
+      (= got ref) (if (and (str/starts-with? ref "load !") (not *kept*)) [:unloaded] [:equal]) ; one load error and nothing else: no answer judged
       :else
       (let [a (str/split-lines ref) b (str/split-lines got) n (max (count a) (count b))
             ds (for [i (range n) :let [x (nth a i "(no line)") y (nth b i "(no line)")] :when (not= x y)] [x y])
@@ -35,6 +35,8 @@
             ds (if (str/starts-with? ref "load ") (take 1 ds) ds)
             un (first (remove id ds))]
         (if un [:fault (str (count ds) " lines, first\n      " (first un) "\n      " (second un))] [:known (vec (distinct (map id ds)))])))))
+
+(defn too-many-unloaded? "Of n programs, more than one in ten not loaded: the generator's fault, for they judge nothing." [unloaded n] (> (* 10 unloaded) n))
 
 (defn judge
   "Every program of names on every road by the reference road ref: a line a fault, a line a road; true when there is no fault and each road
@@ -51,6 +53,9 @@
         (println "cdiff:" (name road) "by" (str (name ref) ":") (count names) "programs," judged "judged," (c :equal) "equal,"
                  (c :known) "known" (str (classes :known) ",") (c :refused) "refused" (str (classes :refused) ",") (c :unloaded) "unloaded," (c :fault) "faults")
         (when (zero? judged) (println "FAIL" (name road) "judged no program"))
+        (when (too-many-unloaded? (c :unloaded) (count names))
+          (println "FAIL" (name road) (c :unloaded) "programs of" (count names) "not loaded, more than one in ten: the first," (first (first (by :unloaded))))
+          (vreset! ok false))
         (when (or (seq (by :fault)) (zero? judged)) (vreset! ok false))))
     @ok))
 
@@ -70,10 +75,11 @@
 
 (defn controls "The judge's own mutants over rows it passed: each must fail. The number not caught." [read* ref roads names known]
   (count (doall (for [road roads
-                      [id f] (concat [["crashed" (crashed read* road (last names))] ["silent" (silent read* road)] ["missing" (missing read* road (first names))]]
+                      [id f] (concat [["crashed" (crashed read* road (last names))] ["silent" (silent read* road)] ["missing" (missing read* road (first names))]
+                                      ["unloaded" (fn [_ _] "load !java.lang.Exception \"a mutant's\"\n")]]
                                      (for [n names :when (= :known (first (verdict road (read* ref n) (read* road n) (of-program known n))))]
                                        [(str "known-other-" n) (other read* ref road n)]))
-                      :let [passed (volatile! nil) out (with-out-str (vreset! passed (judge f ref roads names known)))
+                      :let [passed (volatile! nil) out (with-out-str (vreset! passed (binding [*kept* (and *kept* (not= id "unloaded"))] (judge f ref roads names known))))
                             caught (and (not @passed) (str/includes? out (str "FAIL " (name road))))]
                       :when (do (println (str (if caught "   control " "   FAIL control ") "judge-" id " " (name road) (if caught ": caught" ": passed"))) (not caught))]
                   id))))
