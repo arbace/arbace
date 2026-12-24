@@ -2546,15 +2546,23 @@
   WORK/composed/ID.nodes). The direct side runs first and its program is let go before the composed side's is linked. ctx's
   :mutant binds *eh-mutant* (the controls')."
   [ctx ^String id ^String path]
-  (let [forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path))
-        eh (boolean (unwinds? forms))
-        fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
-                (catch arbace.lang.ExceptionInfo e
-                  (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
-    (if (:refused fr)
-      [:refused (:refused fr) nil 0]
-      (let [[v why n back] (direct-side ctx id fr eh)]
-        [v why (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))) n]))))
+  ;; llvm-verify-1224: the module read through LLVM's checks (arbace.llvm.run/read-module): one LLVM refuses is refused by name,
+  ;; verify/CLASS and LLVM's words, and the composed side's lowering does not check it again
+  (let [forms (try ((requiring-resolve 'arbace.llvm.run/read-module) path)
+                   (catch arbace.lang.ExceptionInfo e
+                     (if (#{:verify :verify-crash} (:llvm/refused (ex-data e))) {:verify-refused (str (name (:llvm/refused (ex-data e))) ": " (.getMessage e))} (throw e))))]
+    (if (map? forms)
+      [:refused (:verify-refused forms) nil 0]
+      (let [eh (boolean (unwinds? forms))
+            fr (try (binding [*eh-mutant* (:mutant ctx)] (emit-module forms))
+                    (catch arbace.lang.ExceptionInfo e
+                      (if-let [c (:direct/class (ex-data e))] {:refused (str "direct/" (name c) ": " (.getMessage e))} (throw e))))]
+        (if (:refused fr)
+          [:refused (:refused fr) nil 0]
+          (let [[v why n back] (direct-side ctx id fr eh)]
+            [v why (with-bindings {(requiring-resolve 'arbace.llvm.run/*verify*) false}
+                     (composed-side ctx id path back eh (and (= v :pass) (not (:rt-libs ctx)))))
+             n]))))))
 
 (defn context
   "The runs' shared context (run-module's ctx): C's host, musl's library, the layer's C text, its fragment and its keys, its
