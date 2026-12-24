@@ -344,7 +344,13 @@
           (= (peek-byte s 1) 10)
           (do (st! s JOINED 1) (st! s OFF (+ (st s OFF) 2)) (add-line (.-f s) (st s OFF)))
           (and (= (peek-byte s 1) 13) (= (peek-byte s 2) 10))
-          (do (st! s JOINED 1) (st! s OFF (+ (st s OFF) 3)) (add-line (.-f s) (st s OFF)))))
+          (do (st! s JOINED 1) (st! s OFF (+ (st s OFF) 3)) (add-line (.-f s) (st s OFF)))
+          ;; blanks between the backslash and the line's end: a splice with libcpp's warning (_cpp_clean_line; c-pp-dg-1224)
+          (contains? #{32 9 12 11} (peek-byte s 1))
+          (let [k (loop [k 2] (if (contains? #{32 9 12 11} (peek-byte s k)) (recur (inc k)) k))
+                k (long (if (and (= (peek-byte s k) 13) (= (peek-byte s (inc (long k))) 10)) (inc (long k)) k))]
+            (when (= (peek-byte s k) 10)
+              (st! s JOINED 1) (st! s OFF (+ (st s OFF) k 1)) (add-line (.-f s) (st s OFF))))))
       ;; Arbace (CS50 (a)): ??/ is a backslash in phase 1, so ??/ before a new-line is a splice
       (when (and (= (st s TRIGRAPHS) 1) (= (peek-byte s 0) 63) (= (peek-byte s 1) 63) (= (peek-byte s 2) 47))
         (cond
@@ -387,6 +393,8 @@
   [^long c]
   (if (< c 0x10000) (char c) c))
 
+(defn- unspliced ^String [^String t] (.replaceAll t "\\\\[ \\t\\f\\x0B]*\\r?\\n" ""))
+
 (defn new-token
   "scanner.newToken: the token from the separator's start and the source's to the offset, line
   splices taken out of both texts."
@@ -399,16 +407,16 @@
       (not (zero? (st s TRI))) ; Arbace (CS50 (a)): phase 1's trigraphs, then the splices
       (do (st! s JOINED 0) (st! s TRI 0)
           (tok ch
-               (-> (replace-trigraphs text) (.replace "\\\n" "") (.replace "\\\r\n" ""))
-               (-> (replace-trigraphs stext) (.replace "\\\n" "") (.replace "\\\r\n" ""))
+               (unspliced (replace-trigraphs text))
+               (unspliced (replace-trigraphs stext))
                (.-f s) src))
       (zero? (st s JOINED))
       (tok ch text stext (.-f s) src)
       :else
       (do (st! s JOINED 0)
           (tok ch
-               (-> text (.replace "\\\n" "") (.replace "\\\r\n" ""))
-               (-> stext (.replace "\\\n" "") (.replace "\\\r\n" ""))
+               (unspliced text)
+               (unspliced stext)
                (.-f s) src)))))
 
 (defn- err [^Scanner s msg] ((.-eh s) msg))
@@ -693,6 +701,13 @@
   (let [n (ucn-length s)]
     (if (and (pos? n) (not (cxx? s)) (not (c-ident-char? (ucn-value s n) start))) 0 n)))
 
+(defn- ident-ucn!
+  "The error of a universal character name in a C identifier that spells a character of the basic set, `\\u0041` (6.4.3p2; libcpp's
+  _cpp_valid_ucn), which the identifier keeps; it was taken without a word (c-pp-dg-1224)."
+  [^Scanner s ^long n]
+  (when (and (not (cxx? s)) (> n 2) (< (ucn-value s n) 0x80) (not= (ucn-value s n) 36))
+    (err s (str (pos-str s (st s OFF)) ": universal character " (apply str (map #(char (peek-byte s %)) (range n))) " is not valid in an identifier"))))
+
 (defn- ppnumber
   "scanner.ppnumber (A.1.9), with digit separators as libcpp's lex_number takes them (CS326 (a); go-whim's rule was
   a `'` only before an identifier character)."
@@ -717,19 +732,20 @@
             (new-token s :PPNUMBER)))
         (= c 39) (new-token s :PPNUMBER)
         (if (cxx? s)
-          (and (< c 0x80) (or (digit? c) (letter? c) (= c 95)))
-          ;; Arbace (queue 496): C23's identifier-continue (6.4.8), its UTF-8 as its universal character names
-          (and (not= c 36) (c-ident-char? c false)))
+          (and (< c 0x80) (or (digit? c) (letter? c) (= c 95) (= c 36)))
+          ;; Arbace (queue 496): C23's identifier-continue (6.4.8), its UTF-8 as its universal character names; a `$` too, as
+          ;; libcpp's lex_number asks forms_identifier_p (c-pp-dg-1224)
+          (c-ident-char? c false))
         (do (shift s) (recur false))
         ;; cpp-read: an extended character, as libcpp's lex_number takes one (forms_identifier_p)
         (and (cxx? s) (>= c 0x80) (cpp-utf8 s)) (do (cpp-ext! s false) (recur false))
         ;; Arbace (CS50 (a)): a universal character name is an identifier-nondigit of a pp-number too
-        (and (= c 92) (pos? (ident-ucn s false))) (do (skip-ucn s (ucn-length s)) (recur false))
+        (and (= c 92) (pos? (ident-ucn s false))) (do (ident-ucn! s (ucn-length s)) (skip-ucn s (ucn-length s)) (recur false))
         :else (new-token s :PPNUMBER)))))
 
 (defn- identifier ^Tok [^Scanner s]
   (let [n (ucn-length s)]
-    (cond (pos? n) (skip-ucn s n)
+    (cond (pos? n) (do (ident-ucn! s n) (skip-ucn s n))
           (and (cxx? s) (>= (rune s) 0x80)) (cpp-ext! s true)
           :else (shift s)))
   (loop []
@@ -744,7 +760,7 @@
         ;; set (cpp-ext!); before, clang's raw lexer's rule (a letter, a mark, a letter number, a connector), the others a
         ;; token each, which the token check's own reference does not follow (cpp23/Winvalid-utf8-11.C)
         (and (cxx? s) (>= c 0x80) (cpp-utf8 s)) (do (cpp-ext! s false) (recur))
-        (= c 92) (let [n (ident-ucn s false)] (if (pos? n) (do (skip-ucn s n) (recur)) (new-token s :IDENTIFIER)))
+        (= c 92) (let [n (ident-ucn s false)] (if (pos? n) (do (ident-ucn! s n) (skip-ucn s n) (recur)) (new-token s :IDENTIFIER)))
         :else (new-token s :IDENTIFIER)))))
 
 (defn- stray-ucn

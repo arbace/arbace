@@ -750,7 +750,8 @@
                         (= (ch x) \)) (recur (inc i) (dec level))
                         :else (recur (inc i) level)))))]
           (cond
-            (and eval (= s "defined")) (recur (parse-defined c ts))
+            ;; (in an argument no operator, as libcpp's: its operand is expanded there, and read by the text the call becomes)
+            (and eval (not= :arg eval) (= s "defined")) (recur (parse-defined c ts))
             ;; c-rows: -traditional-cpp has no __has_embed (gcc's error; then an identifier, 0, as traditional C reads it)
             (and eval (= s "__has_embed") (:traditional (.-cfg c)) (not (user-macro? c s)))
             (do (eh c (str (pos-str t) ": '__has_embed' not supported in traditional C"))
@@ -795,7 +796,8 @@
             (= (.-ch t) :PRAGMA-MARK) (do (when outer (push-operator! c [:control (pragma-line c t s) :operator])) (.add w t) (recur ts))
             ;; (in a directive an identifier as any other, gcc.dg/cpp/_Pragma1.c: its control line pushed over the #if's own entry had the
             ;; #if evaluated for ever)
-            (and (= s "_Pragma") (not eval) (not (user-macro? c s))) (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
+            ;; (in an argument an identifier: executed where the call's text has it, as often as it has it, and # spells it)
+            (and (= s "_Pragma") outer (not eval) (not (user-macro? c s))) (do (let [p (parse-pragma c ts outer eval)] (when (instance? Tok p) (.add w p))) (recur ts))
             (and hs (contains? hs s)) (when (= (ret) ::more) (recur ts))
             :else
             (let [m (macro c t s)]
@@ -1156,7 +1158,7 @@
   (let [^HashMap expanded (:expanded m)]
     (or (.get expanded k)
         (let [w (ArrayList.)]
-          (expand c false eval (toks (ap-select m t aps k)) w)
+          (expand c false (when eval :arg) (toks (ap-select m t aps k)) w)
           (let [v (vec w)] (.put expanded k v) v)))))
 
 (declare va-present?)
@@ -1805,8 +1807,12 @@
 (defn- eval-if
   "cpp.eval: a #if's tokens expanded and evaluated: Long, UVal or nil."
   [^Cpp c s0]
-  (let [w (ArrayList.)]
+  (let [w (ArrayList.)
+        ^ArrayList errs (.-errs c) n (.size errs)]
     (expand c false true (toks (tokens->cpp s0 false (macros-of c))) w)
+    ;; an operator's error at a token no file has: the directive's place
+    (doseq [i (range n (.size errs)) :let [^String e (.get errs i)] :when (.startsWith e "-: ")]
+      (.set errs i (str (pos-str (first s0)) (subs e 1))))
     ;; Arbace (CX2): C++'s alternative tokens are the operators in a #if
     (when (:cxx (.-cfg c))
       (dotimes [i (.size w)]
@@ -1816,8 +1822,9 @@
               (.set w i (Tok. k sp (.-sep x) (.-pf x) (.-po x) (.-m x) (.-hs x))))))))
     (let [p (toks w)]
       (skip-blank p)
-      (if (zero? (.size ^ArrayList (.-a p)))
-        (do (eh c (str (pos-str (first s0)) ": expected expression")) 0)
+      (if (or (< n (.size errs)) (zero? (.size ^ArrayList (.-a p))))
+        ;; (an error said already, a `defined` without its identifier: the group is not taken, no other word)
+        (do (when (= n (.size errs)) (eh c (str (pos-str (first s0)) ": expected expression"))) 0)
         (let [v (expression c p true)
               t (token p)]
           (if (= :eof (ch t)) ; (cc ends at a # too: `#if 1 # 2` was 1 with no word)
