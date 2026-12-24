@@ -4332,10 +4332,15 @@ whether or not it stores. A failure now ends with `dmb ish` (`cas!`); the row is
   `SWPAL`, `CASAL` when `ARM64.HasATOMICS`, else an `LDAXR`/`STLXR` loop with no `DMB`. Equal for Go's memory model.
 - Java through j2g and jrt: a volatile field is a Go atomic type (`arbace/j2g/code.ae`), equal (the JMM's volatile is sequentially
   consistent); VarHandle's plain, opaque, acquire and release modes are `sync/atomic`'s, stronger. Its fences (`VhFence`,
-  `go/arbace/jrt/varhandle.ae`) are an atomic `Add` of 0: with LSE `LDADDAL`, a full barrier; without it gc's loop, whose `LDAXR` lets a
-  later load pass an earlier store (the Arm ARM's barrier-ordered-before has no edge from a store before a load-acquire), **weaker**
-  on an Armv8.0 processor. The cure, an atomic store then an atomic load (`STLR` then `LDAR`, ordered by RCsc; `XCHG` then `MOV` on amd64),
-  is vh-fence-1224's (§31.7), apart: an edit of jrt moves every build's key.
+  `go/arbace/jrt/varhandle.ae`) and Unsafe's (`go/arbace/jrt/unsafe.ae`) were an atomic `Add` of 0: with LSE `LDADDAL`, a full
+  barrier; without it gc's loop, whose `LDAXR` lets a later load pass an earlier store (the Arm ARM's barrier-ordered-before has no
+  edge from a store before a load-acquire), **weaker** on an Armv8.0 processor. Unsafe's `loadFence` was an atomic load alone, `LDAR`,
+  which orders no earlier load before it: **weaker** on every arm64 processor. Since vh-fence-1224 every fence of both is one function,
+  jrt's `fullFence`: an atomic store of a word then an atomic load of it, `STLR` then `LDAR` (what is before the store-release is
+  ordered before it, the load-acquire after it by RCsc, what is after the load after it), `XCHG` then `MOV` on amd64. Its row,
+  `test/jrt/fence-listing.bash` (a hand run, no gate step): every fence of the two files calls `fullFence`, and `fullFence`'s own form,
+  printed by repr/go and built by gc for both architectures, lists those two instructions, as its own function and inlined; the mutant
+  `add` (the old body) is caught on both. Built as recommended, not ruled by the user (§31.7, AOR-2).
 
 **Litmus tests on the processor** (2026-12-24, 11:51 to 11:55 UTC; an Apple arm64 host, 8 cores, LSE and RCpc; under the big lock). The
 program is `tools/litmus/litmus.c`, built and run by `tools/litmus/run.sh` (a hand run on the final proofs' arm64 list, no gate step)
@@ -4380,10 +4385,10 @@ Not run: Java through j2g (a whole build; its accesses are the Go atomic types a
 > **AOR-1. `a_cas`'s failure.** (a) `dmb ish`, as musl's aarch64 (as built, main's review); (b) none, as before. Built as recommended,
 > not ruled by the user.
 >
-> **AOR-2. jrt's VarHandle fences without LSE.** (a) `fence.Store(0); fence.Load()`, every fence (main's review; on vh-fence-1224,
-> in the window before the last builds); (b) as now. The plan: `VhFence` in `go/arbace/jrt/varhandle.ae` becomes an atomic store then
-> an atomic load of its word, acquireFence and releaseFence the same; a row of gc's listing (`STLRW` then `LDARW`, `XCHGL` then `MOVL`) and
-> golit's MP and SB with that shape. Not ruled.
+> **AOR-2. jrt's fences without LSE.** (a) `fence.Store(0); fence.Load()`, every fence: VarHandle's five and Unsafe's four,
+> `loadFence` among them (main's review; vh-fence-1224, landing in the window before the last builds, since an edit of jrt moves every
+> build's key; as built); (b) as before. Built as recommended, not ruled by the user. Its row is `test/jrt/fence-listing.bash`; golit's
+> `sb-sl`, `mp-sl` and `mp-ld` are its litmus shapes.
 
 ## 32. The allocator's code made shorter, and two spare windows (cr12-regs2-1222), as built
 
