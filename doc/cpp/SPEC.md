@@ -1195,6 +1195,37 @@ table pointer. A primary base brings its own alignment, not a pointer's. A base 
 member, or provides a destructor or a copy assignment (one defaulted where it is declared does not count). A [[no_unique_address]] member with virtual bases takes their bytes too.
 An empty class of alignas(8) has 8 bytes. A member's own packed on a type made of a template's argument, no pointer, is ignored.
 
+**Refusals and limits of cpp-silent-1224.** A class of `ms_struct` layout with bit-fields is refused by name (before, laid out by the
+Itanium rules: ms-struct.cpp's 4 bytes, g++'s and clang's 12); without bit-fields it is taken, laid out by the Itanium rules.
+A call of a function declared with GNU's `error` attribute is refused by name
+except in code no execution reaches: `if (0)`, a constant's `if (b)`, `while (false)` and after a `return`, all four
+taken as g++ 15.2 takes them (clang++ 23 refuses the constant's `if (b)`, so there the route is narrower than clang's refusal); built
+as recommended, not ruled by the user. So too behind a branch on a constant of the IR clang writes at -O0 that does not fold in the
+front end, `if (__builtin_constant_p(n))`, `__builtin_constant_p(n) ? er(1) : 7`, `if (nullptr)`, and in the body of a switch whose
+constant no case and no default takes, `switch (0) { case 1: ... }`: g++ and clang++ take each (a32a3ed's review; the row
+error-attr-ir-dead.cpp). The calling convention: a class whose first eightbyte is padding alone, `struct D { Less c; double d; }`,
+passes and returns its second alone, a double (clang's direct argument at offset 8); a class of one `__int128` is INTEGER in both
+eightbytes; a member function pointer that does not find two integer registers goes byval, by the address of a copy (the row
+abi-review.cpp). A long double or binary128 literal below the normal range is rounded to the denormal's fewer bits, ties to even,
+`0x1.8p-16445L` the second least long double (ldouble-denormal-ties.cpp). A switch on a constant writes, as clang's EmitSwitchStmt, the
+statements of the label it takes, the case that matches or else the default, and those falling in from it: a call of a function with
+the error attribute elsewhere in the body is taken (`switch (0) { case 1: er(1); break; default: x = 2; }`, error-attr-switch-default.cpp).
+A part no execution reaches from its branch that holds a label, a goto's or a case's, is live, and such a call there refused as by g++
+and clang++ (`goto L; if (nullptr) { L: er(1); }`, `goto L; while (false) { L: er(1); }`, `goto L; switch (0) { case 1: L: er(1); }`,
+`switch (nn) { if (nullptr) { case 3: er(1); } }`: error-attr-dead-if, -while, -switch, -switch-item, -case.cpp; a32a3ed's e/l03, l05).
+Open, for a later branch (main's word, a32a3ed's reviews of 9679b7ae7f and 4ed9bd0550): a function with the error attribute declared
+only, as it is mostly used, its dead call still written, so that the link fails loudly with it undefined where both compilers link
+(the rows define it); and `switch ((unsigned)x) { case -1: case 4294967295u: ; }` is not seen as a duplicate case value, clang refusing
+the IR then, so the program fails loudly. A constructor inherited through a virtual base, `struct V2 : virtual B2 { using B2::B2; }`,
+is refused, a limit (on main too). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
+(`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
+"duplicate case value" or, the first label in source order that meets an earlier one a GNU range, "duplicate (or overlapping) case
+value". `__builtin_add_overflow` and its
+siblings over `__int128` operands or results, which g++ and clang take, are refused by name, a stated limit (operands and results
+of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses and clang takes, is refused too, as is an enumeration's. The rows of
+`test/cpp/selftest/silent-defaults.sh` link `silent/rt-stub.c`, whose `__cxa_throw` aborts: a throw, and a cleanup run as one
+unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 4`, `caught 5`, `end`).
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of
