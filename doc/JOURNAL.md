@@ -3054,3 +3054,96 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **One run at a time** in the check's work directory: a second fails at once by name. Two had broken each other silently.
 - **Kept:** bulk 38 and ref 44, with a planted fault each on the evaluator and, for the copy, on the compiled road. **Open, by name:** no planted fault of the native road on these operations.
 - Built as recommended, not ruled by the user. Read by two non-authors, its last two commits by the main session. **Not run:** the families' seeds on amd64 past 0 to 49.
+
+## 2026-12-24 04:30 UTC: C's layouts and bit-fields asked of the Go printed from C (cgo-layouts-1224)
+
+- **Why:** what the C front learned of gcc's layouts and of a bit-field's own type (c-silent-3, c-silent-4) does not reach a printer that decides a width itself.
+- **Asked of cgo, beside gcc 15.2 (-O0 and -O2) and ci:** 40 attribute placements in 80 rows, packed records and enumerations, bit-fields of their own type. Layouts: no case where ci is right and cgo is not.
+- **Two silent faults, cured:** the value of an assignment to a field wider than 32 bits, used at the field's own width, was computed at 64 bits; a switch on a field of at most 32 bits of a long missed its negative cases, in c2r's Rust too.
+- **`x && x`** was printed as it stands and Go's vet refused it: an operand the chain already holds is left out, unless it reads volatile memory, calls or follows a write. The known red line of c-diff-kept.c goes with it.
+- **Two equal crashes** counted as equal runs again in c2r's judge and in cgo's planted faults: their own shells lacked a function that the comparison calls. Exported now; no corpus was run to look for a row that rests on it.
+- **Rows:** cgo-bit-values.c, equal through c2r on the merged tree; four controls. Read by a non-author, both points taken (the switch's rule for every width, a volatile operand's second read kept); the last commit by the main session.
+- **Not run:** the compile check at the merged head (it passed before the merge); cgo's and c2r's samples whole; how many functions the new question sends to the machine tier.
+- A line owed from c-silent-4-1223: its sweep for false refusals also read musl's 1,329 sources, none refused.
+
+## 2026-12-24 04:35 UTC: Rust: programs rustc refuses are refused (rust-refuse-2-1223)
+
+- **The class:** the front takes a program rustc refuses, and it runs with some meaning of our own. 355 smallest programs over 204 error codes, each judged by the pinned rustc: 269 are refused now, 252 with rustc's own code; 32 stop by name; 54 are still taken without a word, named by code in the SPEC. Most of those need region checking: a program that breaks only a lifetime rule can still run and read freed memory.
+- **223 of the wrong programs are a fixture** that must match rustc by line and code, beside a file of right programs that must stay taken.
+- **Taken now, refused by name before:** a const fn's call or any constant of a value in a pattern; a discriminant through a type alias as a length; a trait method that returns `impl N`.
+- **Wrong answers older than this branch, found on the way and cured:** an enum with a negative discriminant took the wrong arm of a match; an exhaustive match with -1 stopped the code generator; a returned `impl N + Copy` was moved, not copied. By inference from the new check, not run on the old front: `x.v[0] = 2` through a DerefMut was bound as deref.
+- **False refusals:** of 270 valid programs 262 are taken, 4 stop by name, 4 are refused for two errors older than this branch.
+- **Read by a non-author,** who wrote 20 programs more: every derive on a packed struct had been refused, and a parameter moved in a loop taken (a double drop at run). Both cured in the last commit, which the main session read. Six smaller misses of the reader's are being cured in rust-silent-1224.
+- **Run at the head:** both fixtures against rustc, the 270 valid programs, the compile check of the changed source. **At the commit before it:** the whole duplicate check, 834 of 835 (the one stops in the macro expander, main's own), the hidden rows 318 of 318 with 21 faults, constants 58 of 58, eleven probes on the full road. **Not run:** the whole Rust corpora.
+- Built as recommended, not ruled: E0658 only for a crate without `#![feature]`; region errors named, not built; the checks run only where no record exists.
+
+## 2026-12-24 04:41 UTC: C++: a pack's element in an expansion, `auto` template parameters, access judged where a program asks (cpp-diff-3-1223)
+
+- **Silently wrong on main, right now:** `int a(bx<T>...)` beside `int a(...)`, `ic<N>...` and `struct s<tl<bx<T>...>>`: the pattern's last `T` was taken for an expansion of its own and the template dropped out (main `2 2 0`, g++ `1 1 3`). A requirement asked for a private or protected member, base or member type answered true. `#__VA_ARGS__` lost or kept spaces wrongly (19 of 33 forms). A pointer to an array converted to one of volatile elements took the overload `f(...)`.
+- **Refused or failing on main, right now:** `using next = K<N + 1>` in a class template ran without end; a const reference bound to a bit-field crashed; `A::operator int()` by a qualified name; `decltype(S::m)`; a fold in a template argument, `eif_t<(same<T, U> && ...), int>`, and so `std::array{1, 2, 3}`.
+- **New:** template parameters of type `auto`, `auto *`, `auto &`, `decltype(auto)`, `C auto`, a deduced class (`template <std::array A>`), a class, a floating or a member pointer type; each argument has its type, so `A<1>` and `A<1u>` are two classes. Names compared with clang 23's.
+- **The checker:** in `A || B` an operand whose substitution fails is false and the other decides ([temp.constr.atomic]/3).
+- **300 random programs** (ovl, conv, tmpl; 60 files) beside g++: 56 files equal, 4 differ on `f({b})`, where clang++ gives our answer.
+- **Still wrong, silent, main the same** (SPEC §51): an expansion inside another of the same pack; `R C::*` as a type parameter's pattern; `R(X...) noexcept`, taken for `int(int)` too; a constrained member function beside an unconstrained one declared after it; said accessible: an enumerator through a private base, a private operator new, a private destructor in a delete-expression, a private member of a class with a friend function.
+- **Refused by name:** a class-type argument that holds a union, a function or member pointer; 16- and 128-bit floating arguments; `k(w<A, T>...)`; `std::variant<int, std::string> v("yy")`.
+- **Read by a non-author:** about 395 expressions in two rounds. It found three answers main had right and this branch had lost (a member named by a using-declaration, one of an anonymous union so named, `template <> struct K<5l>`); all cured, with rows.
+- **Run at the merged head:** the compile check of six namespaces (abi, codegen, sema, template, parse, pp), 0 failed; the digests of layout-attrs and of the 19 new samples, none moved.
+- **Run at 99a5d8f828, not repeated:** all 230 digests (four older ones moved, each prints what g++ prints); 20 concept cases; 25 dg files as recorded; core-kept's 95 lines on ci, the evaluator and native, red there only for amd64's old floor line, which native-windows-1223 renewed.
+- **Not run:** the new samples on ci, the evaluator and native; the C++ corpora and dg lists whole; arm64.
+- Built as recommended, not ruled by the user: CPD-5, a template argument's type is the code generator's alone, the checker's records unchanged.
+
+## 2026-12-24 04:52 UTC: LLVM and C: classifying a long double by a borrowed name, decimal constants of any size, a signaling NaN through two casts (x87-inf-1224)
+
+- **isinf(long double) answered 0 for an infinity,** silently, where a unit declares the builtin's symbol itself, as clang's IR does for a builtin it doesn't know: ci's natives read a double, which a wide argument doesn't have. Now the operand is classified at the type it is passed at (long double, _Float128, the decimals), on ci, the evaluator and the direct LLVM road. gcc's torture test pr39228 passes on all three; it aborted before.
+- **A decimal constant past its type's range** is refused by name on both LLVM roads, as LLVM 23 refuses it. Before, `double 1.0e400` became an infinity in silence, and an exponent past 32 bits crashed. For x86_fp80 the decision falls after rounding, against the exact limits: a reader had found `1.2e4932` and `1.0e-4951` taken; 13 of that reader's 22 cases were compared with llvm-as.
+- **A signaling NaN's classification in an array's bound** follows two casts, a sign and a constant `?:`, as gcc folds it; such a declaration was refused before.
+- **Rows:** builtin-classify-native.c (279 lines fail without the cure) and builtin-classify-chain.c in ci-run, both against gcc 15.2's own output, equal at -O0 and -O2; five LLVM modules. gcc cannot link a call by a builtin's symbol, so its reference for the first is the program with those calls left out (`-DDIRECT_ONLY`, said beside the row): a per-file flag for such rows is on its way.
+- **Run on arm64's host:** both programs interpreted and compiled, ten modules of the LLVM direct check (8 equal byte for byte, 2 refused as before), the compile check of the four namespaces, 0 failed. **Not run on amd64,** nor any corpus whole. Read by two who did not write it.
+
+## 2026-12-24 05:14 UTC: Checks that passed on nothing, and records a partial run could empty (checks-left-1224)
+
+- **Passed while empty, fail by name now:** `bin/ci selfcheck-controls` (a path given for a bare name: 0 mutants) and `call-types` (no row); rust-front's `*-check` (a name nobody holds; a crash, too, ended with grep's status); `core-kernel java-diff` (`--only` without `--dir` was ignored; an empty `--dir`); `goi check` (a selection of no program). Controls in test/gate/judge-audit-test.bash.
+- **Records a partial or missing run could rewrite, refused now:** the C and C++ judges (a cut run; a control holds the refusal), llvmi (`--judge --record` with no run emptied check-eval: reproduced), goi check with `--only` or `--essential`, goi annotations with errors or crashes, hsi's dumps with `--packages` over a pack that cannot be unpacked, core-kernel's c, flat, cgo and c2r with `--corpus`.
+- **Controls no step judged:** C's :gcc-digest (step c-tokens-gcc-control) and C++'s no-elide2-vs-io (step cpp-run-control), both in the :full tier. Built as recommended, not ruled by the user.
+- **Functions a child shell calls but nobody exported:** found by reading, as a gate rule would be too rough: java-check print's read_opts and tool_listed, m2's arbace_host_arch, oi's die.
+- **Not run:** cpp-run-control, which needs C++'s runtime: the final proofs run it beside that build. Planner's tests, judge-audit-test and rotation-controls-test pass at the head. Read by a non-author up to 3c83302e07, the last two commits by the main session.
+
+## 2026-12-24 05:18 UTC: C++: members defined outside their class, hidden members and a declaration's own names (cpp-headers-2-1224)
+
+- **Wrong without a word on main, cured:** with `using A::g;` a class's own member template of the same signature gave the base's template its body, so `a.g(1)` of the base ran the derived class's; `B b = &i` called an `explicit` constructor template; `f(&a)` for `f(volatile int (*)[3])` beside `f(...)` took the ellipsis (cured in cpp-diff-3-1223 too, whose text stands).
+- **A regression of cpp-shared-ptr-1223, cured:** `explicit(...)` over a pack, in a member template defined with other parameter names, was judged true. The declaration's condition and default arguments are judged in the declaration's own names now, bound to the same arguments; no text is renamed.
+- **Members of partial specializations:** <vector>'s `hash<_GLIBCXX_STD_C::vector<bool, _Alloc>>::operator()` was given to every instance of the primary template, its qualifier being written through a macro, so asking std::hash<std::vector<int>> refused the whole program. The qualifier is read after macro expansion and compared by its resolved arguments; a member template outside a partial specialization, filed with the primary before, is that one's. A qualifier that names no known specialization is refused by name.
+- **Refused before, right now:** a concept's own pack in a type-constraint (`OneOf<int, char> T`), a constraint whose arguments expand a pack, a lambda's `-> int requires ...`, a default argument that is an operator's expression (`int = 1 + 2`) in any function template, a const reference to a bit-field.
+- **Judged:** five new samples (hidden-members, declaration-names, concept-packs, partial-outside, array-pointers) equal g++ 15.2 at -O0 and -O2. Before the review's cure 207 samples kept their forms; after it the six of whole headers and 108 files of g++.dg did.
+- **Read by a non-author:** 43 programs, about 175 expressions, against g++ and main. One right program of main's was refused (`A<T, al<U>>::f()` with an alias that is its argument): cured, and confirmed with seven more programs. The merge was read by the main session.
+- **Merged with cpp-diff-3-1223,** which had cured four of the same faults: 29 samples of both branches at the merged head, the renamed one judged again. Compile check of abi, codegen, sema and template, 6,683 classes: 0 failed.
+- **Not run at the merged head:** the other samples, the whole headers, g++.dg; the corpora whole at no point.
+- **Still wrong, silent, main the same:** `template <class T> int A<T *>::a[] = {4, 5}` has sizeof 0. Refused by name: `d.A::operator int()`. Undefined at the link: members of a partial specialization that differs by its constraint alone, or is named through a default argument. The first is next, on cpp-headers-3-1224.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 05:20 UTC: ci's C runtime: ten answers of crt's that were a default are Linux's (crt-silent-1224)
+
+- Why: nearly every silent fault of the week was a place that met something it did not know and went on. Every system call and native of crt was read, and about 330 answers of four probes were run under gcc 15.2 with musl 1.2.6 and under ci: 24 entries wrong (10 silent and harmful, 12 silent, 2 loud), 39 refused by name, 8 harmless, 3 cannot happen.
+- Cured, the ten: `unlinkat` with an unknown flag removed the file; `write(fd, b, -1)` wrote all that was mapped after `b`; `pthread_sigmask` and `sigaction` with one object for the new and the old did nothing; a poll for POLLRDNORM alone never ended; F_SETLKW stopped every thread and signal; `wait4` forgot a child at an unknown option; `kill(0)` missed the children; `seekdir` went to the start and `rewinddir` showed old entries; `wait4` left its rusage unwritten; `clone`'s flags were dropped. `getpgrp` and `getpgid` built.
+- A non-author's two readings: EBADF, EINVAL and ESPIPE in Linux's order; a child the host has reaped is told nothing (its number may be another's); an empty group is ESRCH.
+- Rows, each failing first: silent-answers.c, setlkw-wait.c, kill-group.c, clone-flags.c, mach-riscv64-answers, mach-riscv64-threads-nofiles; 4 mutants, 4 differ.
+- Run: 33 ci-run rows at both levels at 845bd4de01; the last fixes (12e40752be) in crt-silent-2-1224's ticket at aa9d6cf20b, 87 rows at both levels, all pass, clone-flags.c not among them; the branch's head 7f610ebf80 (main merged in, no crt or ci Go source changed by it) was not itself run.
+- Built as recommended, not ruled: a `clone` whose flags ci cannot honour ends the run by name, never goes on without them.
+- Named limits: a polled F_SETLKW (threads, a timer, a SIGCHLD handler) tells no EDEADLK and a deadlock there never ends; `kill` of a group reaches no grandchild; SEEK_END of a directory is EINVAL; the judge holds mach-riscv64-threads-nofiles by its status 139 alone, not its words; `reap`'s cure for a stop gone meanwhile is by reading, no row shows it.
+- Did not run: the machine rows on arm64 and amd64 (riscv64's alone), the whole of ci-run, gate checks, a build of Arbace's own, the TamaGo configurations of crt (sys_other, spawn_other: read only).
+
+## 2026-12-24 05:24 UTC: C's own run programs may have flags of their own, and the record is held to them (ci-cflags-1224)
+
+- **Why:** builtin-classify-native.c calls a builtin by its symbol, which gcc cannot link, so gcc's reference is the program with `-DDIRECT_ONLY`; until now a comment beside the row said so, and a plain `bin/ci record-ref` would have recorded "no build".
+- **Now:** test/c/corpora.edn's `:cflags {FILE {:both [...] :ref [...]}}`: `:both` for gcc and ci alike, `:ref` for gcc's reference alone. The record's line ends `:cflags "FLAGS"`, and `bin/ci check` refuses a line whose flags are not the manifest's: dropped on either side, or a file the corpus does not hold.
+- **Checked:** record-ref over ci-run gives the program's recorded output; the deftest cflags-record 10 of 10, a planted drop fails; the compile check of the changed namespaces, 0 failed. **Not run:** `bin/ci check` whole, c-judge-test whole. Read by the main session.
+- **Seen, not taken:** record-ref over ci-run adds lines for programs the record has none for (it held 36 of 230 then).
+
+## 2026-12-24 05:31 UTC: C++: the concepts table's rows, constexpr variables that are constants or refused, a lambda's noexcept (cpp-concepts-table-1223)
+
+- **A constexpr variable** is constant-initialized, or initialized before every other dynamic initialization of its unit, or refused by name (`:constexpr`): before, a reader could see zero. <numbers>' constants, an integer or a long double folded to x87's 64 bits, and a class with bit-fields fold now.
+- **`noexcept(e)` of a call of a lambda** reads the lambda-declarator's own specifier, wherever it stands among its clauses; `noexcept(noexcept(...))` is judged from the analyzed operand, its implicit calls counted (copies, conversions, user operators, `new`). An operand that cannot be analyzed is refused, never a guessed false.
+- **Failures that are deductions' own:** a zero or a negative array bound formed in a template's signature; a decltype that fails inside another decltype's operand.
+- **Left open, named in SPEC §51:** the code generator's function types carry no noexcept, so a call through a pointer or a reference to a function counts as non-throwing whatever its type says, and as potentially throwing in a lambda's specifier; `is_nothrow_invocable_v` of such a pointer moved from an accidental 0 to a wrong 1 in one form. cpp-noexcept-type-1224 is its cure. A requires-expression in a template argument stays a limit.
+- **Judged:** 21 new samples against g++ 15.2 and clang++ 23, two of them refusals. The whole codegen record at f97c64d569 (cpp-diff-3 merged): 256 samples, 256 pass, both controls caught; three older samples moved, each named with its cause in the records' commit. After the merge of cpp-headers-2, its five samples and those three by `--only-list`. Compile check of sema, codegen, template and parse, 7,627 classes: 0 failed.
+- **Not run:** g++.dg, the whole headers, the runtime. Read by three who did not write it; the merges read by the main session. Built as recommended, not ruled by the user.
