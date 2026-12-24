@@ -3864,9 +3864,11 @@ bit for bit. What stays apart:
 - An object has an alignment from its size (c-align16-1224; built as main ruled, not ruled by the user; arbace.c.build's room-align), on both hosts
   gcc's on x86-64. A static array, structure or union of 32 bytes or more stands at 32, one of 16 at 16, one of 8 at 8 (ix86_data_alignment;
   at most 16 in a thread's storage), unless its own declaration gives an alignment, a lower one too. An automatic one of 16 bytes or more
-  stands at 16 (ix86_local_alignment). The x86-64 psABI promises the arrays' 16 (3.1.2), so a program may rely on it. A section of such objects
-  has gcc's padding: a walk from `__start_` needs `aligned (8)`, the linker-set idiom's, on ci as with gcc. A string literal's bytes and a
-  parameter's object have their type's alignment. The row: ci-run/align-room.c.
+  stands at 16, but a `va_list` at its type's 8 (ix86_local_alignment). The x86-64 psABI promises the arrays' 16 (3.1.2), so a program may rely on it. A section of such objects
+  has gcc's padding: a walk from `__start_` needs `aligned (8)`, the linker-set idiom's, on ci as with gcc. A string literal of 31 bytes or more,
+  the NUL's counted, stands at 8, a wide one by its bytes too (ix86_constant_alignment; not gcc's at -Os, which ci has no part of); a shorter
+  one and a parameter's object have their type's alignment. Limit: `__func__` is the literal of its text here, so it stands as one; gcc makes
+  it an array, at 16 from 16 bytes and 32 from 32. The rows: ci-run/align-room.c (mutants CI_ALIGN_MUTANT=room, string and va-list).
 - The symbols of ld's default script (`__executable_start`, `etext`, `_etext`, `__etext`, `edata`, `_edata`, `__bss_start`, `end`, `_end`) are
   placed when no unit defines them. They go at crt.Text, at crt.Rodata0 (above every function and label) and at crt.Heap (above every static;
   ci keeps no .bss apart). `bin/ci run` links under its own id (`CI_RUN_LINK_ID`, default `bin-ci-run`), so an object or a function nothing
