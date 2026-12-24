@@ -176,7 +176,10 @@ rules() {
   a=$(sw program "ARBACE_PATH=$r:$d/other"); echo 2 > "$d/other/y.ae"; [ "$a" != "$(sw program "ARBACE_PATH=$r:$d/other")" ] || echo "a namespace under ARBACE_PATH is not in the key"
   # who writes a key takes the switched one: javac's tool (twice), the gate's build, its cover, the fixpoint's G1, a program, the compiled namespaces
   b=$(grep -hE 'arbace_switched "\$\((arbace_javac_key "\$root"|gate_key|program_key "\$src" "\$gotable"|arbace_aot_key "\$root")\)" (program|aot|javac)' "$src/bin/arbace-go" "$src/bin/javac-vendor" "$src/bin/lib/program.bash" | wc -l)
-  [ "$b" = 7 ] || echo "$b of the 7 places that keep a build use arbace_switched"
+  [ "$b" = 5 ] || echo "$b of the 5 places that make a build's key use arbace_switched"
+  # the gate's build, its comparison after, its cover (twice) and G1 by gate_build_key; gate_key itself in it alone
+  b=$(grep -hoF '$(gate_build_key)' "$src/bin/arbace-go" | wc -l) a=$(grep -hoF '$(gate_key)' "$src/bin/arbace-go" | wc -l)
+  [ "$b $a" = "5 1" ] || echo "bin/arbace-go: gate_build_key used $b times (5), gate_key taken bare $((a - 1))"
 }
 out=$(rules "$vb"); [ -z "$out" ] && ok "arbace_switched: no key moves unset; each switch, the kernel under J2G_CORE and a namespace under ARBACE_PATH move it" || bad "arbace_switched: $(tr '\n' ';' <<< "$out")"
 mutant() {  # mutant SED-EXPR WHAT: version.bash changed must break a rule or leave a name unaccounted
