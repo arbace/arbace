@@ -77,7 +77,7 @@ prep_scheme() {
 }
 scheme_own() { cd "$w/src" && go own "$1" "$root/.tmp/si/si-light" "${sl[@]}" "$1.sps"; }
 scheme_dump() {
-  (cd "$w/src" && GOMEMLIMIT=1500MiB "$root/.tmp/si/si-light" "${sl[@]}" --aot-dump "$w/core/$1.dump" "$1.sps" < /dev/null > "$w/core/$1.log" 2>&1) ||
+  (cd "$w/src" && GOMEMLIMIT=1500MiB "$root/.tmp/si/si-light" "${sl[@]}" --places --aot-dump "$w/core/$1.dump" "$1.sps" < /dev/null > "$w/core/$1.log" 2>&1) ||
     { fault eval "$1" "no dump: $(tail -1 "$w/core/$1.log")"; fault compiled "$1" "no dump"; }
 }
 scheme_eval() { [ ! -f "$w/core/$1.core" ] || (cd "$w/src" && go eval "$1" "$root/.tmp/core-managed/managedrun" "${sl[@]}" "$w/core/$1.core" "$1.sps"); }
@@ -487,6 +487,26 @@ if [ "$check" = host ]; then
       hs_ref 'r9 typecheck-errors 1: "unrenamed variable: [^ ]* var .._hole' 'main :: IO ()\nmain = print (1 + _hole :: Int)'
       hs_ref 'r10 ok ' 'lookup :: Int -> Int\nlookup x = x\nmain :: IO ()\nmain = print (Main.lookup 3)'
       hs_ref 'r11 ok ' 'main :: IO ()\nmain = print (1 :: Int)'
+      # silent-left-1224: names GHC refuses, each taken in silence before; the last module has their right neighbours
+      hs_ref 'r12 rename module Data.List does not export nosuch' 'import Data.List (nosuch)\nmain = print 1'
+      hs_ref 'r13 rename module Data.Maybe does not export Nope of Maybe' 'import Data.Maybe (Maybe(Nope))\nmain = print 1'
+      hs_ref 'r14 rename module Data.Maybe does not export Nothing' 'import Data.Maybe (Nothing)\nmain = print 1'
+      hs_ref 'r15 rename the export item module Data.List is not imported' 'import qualified Data.List as L\nmain = print 1' 'module Main (main, module Data.List) where'
+      hs_ref 'r16 rename multiple declarations of x' 'x = 1 :: Int\ny = 2 :: Int\nx = 3\nmain = print y'
+      hs_ref 'r17 rename multiple declarations of Q' 'data P = Q | Q\nmain = print 1'
+      hs_ref 'r18 rename multiple declarations of a' 'data R = R { a :: Int }\ndata S = S { a :: Int }\nmain = print 1'
+      hs_ref 'r19 rename duplicate field name a' 'data R = R { a :: Int, a :: Int }\nmain = print 1'
+      hs_ref 'r20 rename conflicting definitions for x' 'f x (Just x) = x\nmain = print (f 1 (Just 2))'
+      hs_ref 'r21 rename conflicting definitions for b' 'main = print a where { (a, b) = (1, 2); b = 3 }'
+      hs_ref 'r22 rename conflicting definitions for show in an instance' 'data T = K\ninstance Show T where { show _ = "a"; showsPrec _ _ = id; show _ = "b" }\nmain = print K'
+      hs_ref 'r23 rename foo is not a method of class Show' 'data T = K\nfoo = 1\ninstance Show T where { show _ = "a"; foo = 2 }\nmain = print K'
+      hs_ref 'r24 ok ' 'import qualified Data.List as L\nimport Data.List hiding (nosuch)\nimport Data.Char (ord)\nimport Data.Maybe (Maybe(Just, Nothing), fromMaybe)\ndata T = A { f :: Int } | B { f :: Int, g :: Int }\ninstance Show T where { show _ = "T" }\nh x = \\x -> let x = 1 :: Int in case x of { x -> x }\nk (x, y) = do { x <- Just x; x <- Just (x, y); Just x }\np _ _ = [x | x <- [1 :: Int], x <- [x]]\nclass C a where { c :: a -> Int; default c :: Show a => a -> Int; c = length . show }\nmain = print (A { f = 1 })' $'{-# LANGUAGE DefaultSignatures #-}\nmodule Main (main, module Main, module L, module Data.Char, T(..)) where'
+      hs_ref 'r25 rename conflicting definitions for a' 'data R = R { a :: Int, b :: Int }\nf R{a} a = a\nmain = print (f (R 1 2) 3)' $'{-# LANGUAGE NamedFieldPuns #-}\nmodule Main where'
+      hs_ref 'r26 rename conflicting definitions for a' 'data R = R { a :: Int, b :: Int }\nf R{..} a = a\nmain = print (f (R 1 2) 3)' $'{-# LANGUAGE RecordWildCards #-}\nmodule Main where'
+      hs_ref 'r27 rename conflicting definitions for x' 'main = print [x | x <- [1 :: Int, 2] | x <- [3 :: Int, 4]]' $'{-# LANGUAGE ParallelListComp #-}\nmodule Main where'
+      hs_ref 'r28 rename conflicting definitions for x' 'main = mdo { x <- pure (1 :: Int); x <- pure 2; print x }' $'{-# LANGUAGE RecursiveDo #-}\nmodule Main where'
+      hs_ref 'r29 rename conflicting definitions for x' 'main = do { rec { x <- pure (1 :: Int); x <- pure 2 }; print x }' $'{-# LANGUAGE RecursiveDo #-}\nmodule Main where'
+      hs_ref 'r30 ok ' 'import Data.Maybe (data Just, data Nothing, type Maybe)\ndata R = R { a :: Int, b :: Int }\nf R{a} b = a + b\ng R{a = c, ..} a = b + c + a\nh x = [(x, y, z) | x <- [x :: Int, 2], z <- [x] | y <- [x, 4], w <- [y]]\nmain = mdo { x <- pure (1 :: Int); let { k = x }; y <- pure 2; rec { p <- pure q; q <- pure k }; print (f (R 1 2) 3, g (R 1 2) y, h 1, p, Just 2, fmap (+ 1) Nothing) }' $'{-# LANGUAGE NamedFieldPuns, RecordWildCards, ParallelListComp, RecursiveDo, ExplicitNamespaces #-}\nmodule Main where'
       rm -rf "$w/ref/o"; tool arbace.repr.haskell.front build --flags -XHaskell2010 --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/ref/o" "${m[@]}" > "$w/ref/log"
       for i in $(seq "$n"); do
         x=$(grep "^r$i " "$w/ref/log"); grep -q '^r[0-9]* ok ' "$w/ref/r$i.want" && k=1 || k=0; [ -f "$w/ref/o/stg/r$i/Main.stg.ae" ] && f=1 || f=0

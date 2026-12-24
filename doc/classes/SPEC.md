@@ -561,7 +561,9 @@ default with `(.m Iface/super ...)`.
 ```
 
 - `(constants ...)` is the first member. Each constant is a name, or a list with constructor
-  arguments and optionally a body. A body makes an anonymous subclass `E$1` as in Java.
+  arguments and optionally a body. A body makes an anonymous subclass `E$1` as in Java, one that
+  declares nothing too: Java's `H(1) { }` is `(H [1] (do))`, whose `getClass()` is not
+  `getDeclaringClass()` (java-refs-1224).
   Annotations go on the name, param-tags pinning the constructor on the argument vector:
   `(NAME ^[int] [x])`.
 - The compiler derives what javac derives: the `public static final` constant fields, the
@@ -758,6 +760,9 @@ Methods are never in scope by name. Java's `m(x)` is `(.m this x)` for an instan
   one is never widened. The initializer must convert to the tag's type by an implicit conversion
   (§5.5).
 - A mutable local without tag has its initializer's static type, like Java's `var`.
+  So has any untagged local: the converter tags one whose value would show another type than its declaration's, also an
+  `Object` one (`Object u = c ? "a" : "b"`, `Object u; if (c) u = 1L; else u = 2L;`, `for (Object u : strings)`), which a call's
+  overloads tell apart (java-layout-2-1224).
 - **Reference tags** on bindings are Clojure's hints made verifiable: when the initializer's
   static type is assignable to the tag, the tag is the local's type; otherwise the binding is a
   `checkcast` to it, not an error. The one exception is the verifier's own (JVMS 4.10.1.2,
@@ -816,7 +821,8 @@ Operands must be primitives (or their wrappers, unboxed); `int` operands are wid
   operands count as numbers in these operators and in comparisons (today a `ClassCastException`).
 - The comparisons keep their Clojure meaning, which on primitives is Java's, NaN included,
   with one exception: Clojure compares an `int` or `long` with a `float` as `double`, Java as
-  `float`. The converter makes that promotion explicit: `(< (unchecked-float i) f)`.
+  `float`. The converter makes that promotion explicit: `(< (unchecked-float i) f)`, and of a box's value too,
+  `(== (unchecked-float (.longValue L)) f)` (java-layout-2-1224; `(== L f)` compares as `double`).
 - `unchecked-divide` and `unchecked-remainder` on `long` are `ldiv` and `lrem` (Clojure's `/` on
   longs makes ratios); on `double` they are `ddiv` and `drem` (Clojure's `rem` on doubles is not
   IEEE remainder).
@@ -1202,6 +1208,15 @@ constant operands folded into the recipe. Constant operands only give a constant
   members across packages and the like).
 - Clojure's `fn` is unchanged, including Clojure 1.12's conversion of a `fn` passed where a
   functional interface is expected. That makes an `IFn`, not a Java lambda.
+- **The array of a variable arity.** A reference to a method of variable arity makes the array of its
+  parameter's erased element. When Java infers another element for a generic one (`<T> T[] arr(T... ts)` as a
+  function to `String[]`), or the reference writes it (`C::<CharSequence>arr`), the method symbol names it:
+  `(method-ref F2 ^String/1 [String String] ^{:varargs String} C/arr)`. Without it `arr` answers an `Object[]`,
+  whose cast throws (java-refs-1224).
+- **Wrappers.** An argument whose instantiated type is a wrapper is unboxed, then widened to the method's
+  parameter (`Integer` to a `long`). A result of a type that is no wrapper (a generic `T`, erased) given as a
+  number is cast to `Number`, as `LambdaMetafactory` does it: a `Character` there throws ClassCastException
+  (`Map<String, Character>`'s `m::get` as a `ToIntFunction`).
 
 ### 5.13 Clojure inside class bodies
 

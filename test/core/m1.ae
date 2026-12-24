@@ -1,0 +1,225 @@
+;; The core plan's M1 (doc/core/PLAN.md §3; queue 750, feeds CRS20): each crop's essential corpus lowered onto the core, per
+;; test the source's bytes, the crop's own lowered representation's bytes (C's node programs, si's dumps, Lambda, STG, pyi's IR,
+;; repr/wasm's items, the Go forms, the Java forms), the core's bytes as text (the whole unit, and its units with their link as
+;; CR6 splits them) and as .aeb (arbace.kernel.enc, arbace.kernel.munits), and the operations counted by dialect. A measurement:
+;; every unit is judged as CR6 judges it (split, read back, encoded, decoded, linked byte for byte) and its sizes taken from that.
+;;
+;;   arbace_tool -p test -m core.m1 measure LIST OUT    LIST's inputs, one row a lowered program (a Wasm module) into OUT
+;;   arbace_tool -p test -m core.m1 table OUT...        the tables (markdown): per crop, per test, median, p90, max, total
+;;
+;; LIST: lines CROP TAB ID TAB SRC TAB OWN TAB PATH [TAB FILE]. SRC and OWN: paths joined by ':' (a directory counts its files),
+;; '-' none, OWN '=items' repr/wasm's items printed (Wasm). PATH and FILE as arbace.kernel.munits/lower-input takes them; for
+;; crop c PATH is a raised flat unit (.core), split as arbace.kernel.units splits it (c-judge: not lowered back). Lines
+;; with the same CROP and ID are one test (a program's several modules): their numbers add up.
+;; OUT: lines CROP ID MODULE VERDICT SRC OWN WHOLE TRIM INDENT UNITS TEXT AEB OPS WHY: WHOLE the whole unit's text, TRIM its
+;; bytes but the lines' leading blanks (the printer's indentation), INDENT the widest indentation, OPS {PREFIX COUNT} (an
+;; operation's name's prefix).
+(ns core.m1
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.enc :as enc]
+            [arbace.kernel.munits :as mu]
+            [arbace.kernel.units :as ku]
+            [arbace.string :as str])
+  (:import [java.io File]))
+
+(set! *warn-on-reflection* true)
+
+(defn- size-of ^long [^String p]
+  (let [f (File. p)]
+    (cond (.isFile f) (.length f)
+          (.isDirectory f) (reduce + 0 (map #(.length ^File %) (filter #(.isFile ^File %) (file-seq f))))
+          :else -1)))
+
+(defn- sizes ^long [^String s]
+  (if (or (str/blank? s) (= s "-") (.startsWith s "=")) 0 (reduce + 0 (map size-of (str/split s #":")))))
+
+(defn- ops-count [forms]
+  (frequencies (for [[_ op] (k/all-ops (filter k/op? forms))] (or (enc/op-prefix (k/op-name op)) (str (k/op-name op))))))
+
+(defn- resolve! [ns-sym f] (require ns-sym) (ns-resolve (the-ns ns-sym) f))
+
+(defn- msg [^Throwable e] (or (.getMessage e) (str (class e))))
+
+(defn- wasm-own
+  "A Wasm script's modules' items as repr/wasm reads them, printed: {MODULE-ID BYTES}."
+  [^String path]
+  (let [nm (.getName (File. path))
+        sm (resolve! 'arbace.kernel.wasm 'script-modules)
+        rm (resolve! 'arbace.kernel.wasm 'read-module)]
+    ((resolve! 'arbace.repr.wasm.wast 'with-profile)
+     nm #(into {} (for [[mid m _] (sm nm (slurp path)) :when m]
+                    [mid (try (let [r (rm m)] (if (:refused r) 0 (count (apply str (map k/pr-data (:items r)))))) (catch Throwable _ 0))])))))
+
+(defn- indentation
+  "A text's bytes, its bytes but the lines' leading blanks, and its widest indentation."
+  [^String t]
+  (if (nil? t)
+    [0 0 0]
+    (let [n (.length t)]
+      (loop [i 0 lead 0 widest 0 cur 0 bol true]
+        (if (= i n)
+          [n (- n lead) widest]
+          (let [c (.charAt t i)]
+            (cond (= c \newline) (recur (inc i) lead widest 0 true)
+                  (and bol (= c \space)) (recur (inc i) (inc lead) (max widest (inc cur)) (inc cur) true)
+                  :else (recur (inc i) lead widest cur false))))))))
+
+(defn- row [crop id mid v src own ^String txt st ops why]
+  (str/join "\t" [crop id mid (name v) src own (str/join "\t" (indentation txt)) (or (:units st) 0) (or (:text st) 0) (or (:aeb st) 0) (k/pr-data (into (sorted-map) ops))
+                  (let [w (str/replace (str why) #"[\t\n]" " ")] (subs w 0 (min 200 (count w))))]))
+
+(defn- c-judge
+  "A raised flat unit as CR6 splits it (arbace.kernel.units), without the lowering per unit back to its node program
+  (judge-program's last step, minutes a program with its libc; CR6's flat path judged it, SPEC.md §16.8): split, linked back
+  the same unit, the units' text read back the same units, encoded and decoded the same forms. [:pass DETAIL STATS] or
+  [:fail WHY]."
+  [reg u]
+  (let [u (select-keys u [:header :forms])
+        {:keys [units] lu :link} (ku/split u)
+        all (conj (vec units) lu)
+        back (ku/link units lu)
+        txt (ku/units-text all)
+        again (mapv #(select-keys % [:header :forms]) (ku/read-units txt))
+        ^bytes b (:bytes (ku/program-aeb reg units lu))
+        dec (:units (enc/decode-file b reg))
+        d (some (fn [[x y]] (or (enc/difference (:header x) (:header y)) (enc/difference (:forms x) (:forms y)))) (map vector all dec))]
+    (cond (not= (k/print-unit back) (k/print-unit u)) [:fail "link: printed, other bytes"]
+          (not= again (mapv #(select-keys % [:header :forms]) all)) [:fail "units: read back, other units"]
+          d [:fail (str "aeb: decoded, other forms at " (pr-str d))]
+          :else [:pass "split, linked, read back, encoded and decoded" {:units (count units) :text (count txt) :aeb (alength b)}])))
+
+(defn measure [root ^String lst ^String out]
+  (let [reg (enc/registry root) sb (StringBuilder.) n (volatile! 0)]
+    (doseq [l (str/split-lines (slurp lst)) :when (not (str/blank? l))]
+      (let [[crop id src own path file] (str/split l #"\t")
+            t0 (System/nanoTime)
+            srcb (sizes src) ownb (sizes own)
+            rows (if (= crop "c")
+                   (try (let [u (k/read-unit (slurp path))
+                              [v why st] (if (seq (:problems u)) [:fail (str "read: " (first (:problems u)))]
+                                             (c-judge reg u))]
+                          [(row crop id id v srcb ownb (slurp path) st (ops-count (:forms u)) (if (= v :pass) "" why))])
+                        (catch Throwable e [(row crop id id :refused srcb ownb nil nil {} (msg e))]))
+                   (let [us (try (mu/lower-input root crop id path file) (catch Throwable e [[id [:refused (msg e)]]]))
+                         wo (when (= own "=items") (wasm-own path))]
+                     (vec (map-indexed
+                           (fn [i [mid u]]
+                             (let [s (if (zero? (long i)) srcb 0)
+                                   o (if wo (get wo mid 0) (if (zero? (long i)) ownb 0))]
+                               (if (vector? u)
+                                 (row crop id mid :refused s o nil nil {} (second u))
+                                 (let [c (mu/canonical u)
+                                       [v why st] (mu/judge reg c)]
+                                   (row crop id mid v s o (k/print-unit c) st (ops-count (:forms c)) (if (= v :pass) "" why))))))
+                           us))))]
+        (doseq [r rows] (.append sb r) (.append sb "\n"))
+        (vswap! n inc)
+        (println (str "   " crop " " id ": " (count rows) " row(s), " (quot (- (System/nanoTime) t0) 1000000) " ms"))))
+    (spit out (str sb))
+    (println (str "core.m1 measure: " @n " inputs into " out))
+    true))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the tables
+
+(defn- rows-of [files]
+  (for [f files l (str/split-lines (slurp f)) :when (not (str/blank? l))]
+    (let [[crop id mid v src own whole trim indent units text aeb ops] (str/split l #"\t")]
+      {:crop crop :id id :mid mid :v v :src (parse-long src) :own (parse-long own) :whole (parse-long whole)
+       :trim (parse-long trim) :indent (parse-long indent)
+       :units (parse-long units) :text (parse-long text) :aeb (parse-long aeb) :ops (read-string ops)})))
+
+(defn- tests
+  "The rows of one crop as tests (a test's modules added up): a test is lowered when none of its rows is refused, and
+  passes when every row passes."
+  [rows]
+  (for [[id rs] (group-by :id rows)]
+    {:id id :n (count rs) :pass (every? #(= "pass" (:v %)) rs) :refused (count (filter #(= "refused" (:v %)) rs))
+     :src (reduce + (map :src rs)) :own (reduce + (map :own rs)) :whole (reduce + (map :whole rs))
+     :trim (reduce + (map :trim rs)) :indent (reduce max 0 (map :indent rs))
+     :units (reduce + (map :units rs)) :text (reduce + (map :text rs)) :aeb (reduce + (map :aeb rs))
+     :ops (apply merge-with + (map :ops rs))}))
+
+(defn- rank "The nearest-rank percentile P of the sorted VS." [vs p]
+  (let [n (count vs)] (if (zero? n) 0 (nth vs (max 0 (dec (long (Math/ceil (* (double p) n)))))))))
+
+(defn- stat [xs] (let [vs (vec (sort xs))] [(rank vs 0.5) (rank vs 0.9) (if (seq vs) (peek vs) 0) (reduce + 0 vs)]))
+
+(defn- fmt [x] (if (float? x) (format "%.2f" (double x)) (let [s (str x)] (str/replace s #"(\d)(?=(\d{3})+$)" "$1,"))))
+
+(defn- ratio [a b] (if (zero? (long b)) 0.0 (/ (double a) (double b))))
+
+(defn table [files]
+  (let [rows (rows-of files) sb (StringBuilder.) say #(do (.append sb (str %)) (.append sb "\n"))]
+    (doseq [[crop rs] (sort-by key (group-by :crop rows))]
+      (let [ts (tests rs)
+            ok (filter :pass ts)
+            own? (some #(pos? (long (:own %))) ok)]
+        (say (str "### " crop))
+        (say "")
+        (say (str (count ts) " tests, " (count ok) " lowered and judged byte for byte (CR6), " (count (remove :pass ts)) " not ("
+                  (count (filter #(pos? (long (:refused %))) ts)) " refused); " (count rs) " programs (modules) lowered; the table over the "
+                  (count ok) " judged."))
+        (say "")
+        (say "| bytes per test | median | p90 | max | total |")
+        (say "|---|---:|---:|---:|---:|")
+        (doseq [[label k] (cond-> [["source" :src]]
+                            own? (conj ["own lowered representation" :own])
+                            true (conj ["core, the whole unit (text)" :whole] ["core, the whole unit less its indentation" :trim]
+                                       ["core, the widest indentation (columns)" :indent] ["core, its units and link (text)" :text]
+                                       ["core, .aeb" :aeb] ["core units (count)" :units]))]
+          (say (str "| " label " | " (str/join " | " (map fmt (cond-> (stat (map k ok)) (= k :indent) (assoc 3 "-")))) " |")))
+        (let [r (fn [a b] (stat (keep #(when (pos? (long (b %))) (ratio (a %) (b %))) ok)))
+              tot (fn [a b] (ratio (reduce + (map a ok)) (reduce + (map b ok))))]
+          (doseq [[label a b] (cond-> []
+                                own? (conj ["core whole / own" :whole :own])
+                                true (conj ["core whole / source" :whole :src] ["indentation / core whole" (fn [t] (- (long (:whole t)) (long (:trim t)))) :whole]
+                                           [".aeb / units' text" :aeb :text]))]
+            (let [[m p x _] (r a b)]
+              (say (str "| ratio " label " | " (fmt m) " | " (fmt p) " | " (fmt x) " | " (fmt (tot a b)) " (of the totals) |")))))
+        (say "")
+        (say (str "The five largest (core whole unit): "
+                  (str/join "; " (for [t (take 5 (sort-by (comp - :whole) ok))]
+                                   (str "`" (:id t) "` " (fmt (:whole t)) " (" (if own? (str "own " (fmt (:own t)) ", ") "") "source " (fmt (:src t))
+                                        ", .aeb " (fmt (:aeb t)) ", " (:units t) " units)")))))
+        (say "")
+        (let [ops (apply merge-with + {} (map :ops ok)) all (reduce + 0 (vals ops))]
+          (say (str "Operations by dialect (" (fmt all) "): "
+                    (str/join ", " (for [[d c] (sort-by (comp - val) ops)] (str d " " (fmt c) " (" (format "%.1f" (* 100.0 (ratio c all))) "%)")))))
+          (let [[m p x _] (stat (map #(reduce + 0 (vals (:ops %))) ok))]
+            (say (str "Operations per test: median " (fmt m) ", p90 " (fmt p) ", max " (fmt x) "."))))
+        (say "")))
+    (say "### Across the crops")
+    (say "")
+    (say "Totals over each crop's judged tests; the medians are per test.")
+    (say "")
+    (say "| crop | tests | judged | source | own | core whole | less indentation | units' text | .aeb | core/own (total, median) | core less indentation/own (total) | core/source (median) | indentation share | .aeb/text (total, median) | .aeb/own (total) | operations |")
+    (say "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    (doseq [[crop rs] (sort-by key (group-by :crop rows))]
+      (let [ts (tests rs) ok (filter :pass ts)
+            sum (fn [k] (reduce + 0 (map k ok)))
+            med (fn [a b] (first (stat (keep #(when (pos? (long (b %))) (ratio (a %) (b %))) ok))))
+            own? (pos? (long (sum :own)))]
+        (say (str "| " crop " | " (count ts) " | " (count ok) " | " (fmt (sum :src)) " | " (if own? (fmt (sum :own)) "-") " | " (fmt (sum :whole))
+                  " | " (fmt (sum :trim)) " | " (fmt (sum :text)) " | " (fmt (sum :aeb))
+                  " | " (if own? (str (fmt (ratio (sum :whole) (sum :own))) ", " (fmt (med :whole :own))) "-")
+                  " | " (if own? (fmt (ratio (sum :trim) (sum :own))) "-")
+                  " | " (fmt (med :whole :src))
+                  " | " (fmt (ratio (- (long (sum :whole)) (long (sum :trim))) (sum :whole)))
+                  " | " (fmt (ratio (sum :aeb) (sum :text))) ", " (fmt (med :aeb :text))
+                  " | " (if own? (fmt (ratio (sum :aeb) (sum :own))) "-")
+                  " | " (fmt (reduce + 0 (mapcat (comp vals :ops) ok))) " |"))))
+    (say "")
+    (print (str sb))
+    (flush)
+    true))
+
+(defn -main [& args]
+  (let [[cmd & more] args
+        root (System/getProperty "user.dir")
+        ok (case cmd
+             "measure" (let [[lst out] more] (measure root lst out))
+             "table" (table more)
+             (do (println "usage: core.m1 measure LIST OUT | table OUT...") false))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))
