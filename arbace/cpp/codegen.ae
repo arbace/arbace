@@ -139,6 +139,18 @@
     (when-not (contains? (:slots @*top*) skey)
       (swap! *top* (fn [t] (-> t (assoc-in [:slots skey] (count (:forms t))) (update :forms conj [::slot skey])))))))
 
+(defn- fn-align-cast!
+  "cpp-words-2-1224 (ab0c's j3): GNU's aligned(N) on a function is seen only when a function's address becomes an integer or an
+  object pointer, which the core's run (ci) places at no N: such a conversion of a function pointer, `from` to `to`, refused by
+  name in a unit that aligns a function; its address given to qsort, kept in a pointer and called, compiled (the IR's `align N`
+  and gcc's attribute right, ci's run the same values)."
+  [from to]
+  (let [fnp? #(and (abi/ptr? %) (abi/fn? (abi/unq (:to %))))]
+    (when (and (fnp? from) (not (fnp? to)) (not (abi/void? to)) (not= 'i1 (abi/llvm-type to true)))
+      (when-let [f (some (fn [[_ f]] (when (:fn-align f) f)) (sort-by key @sema/*fns*))]
+        (fail :attr "a function pointer converted to " (if (abi/ptr? to) "an object pointer" "an integer") " in a unit that aligns '"
+              (:name f) "' by GNU's aligned(" (:fn-align f) ") (the core's run places no function at it)")))))
+
 (defn- declare! [^String nm ret ps & {:keys [va nounwind pattrs weak]}]
   (when-not (contains? (:declared @*top*) nm)
     (swap! *top* update :declared conj nm)
@@ -1377,7 +1389,8 @@
     (let [form (list 'llvm/global (gsym nm) (cond (abi/ref? (abi/unq (:ty v))) 'ptr
                                                   (abi/scalar? (abi/unq (:ty v))) (abi/llvm-type (:ty v))
                                                   :else (list 'array (abi/size-of (:ty v)) 'i8))
-                     :linkage :external :align (abi/var-align v))]
+                     ;; (cpp-words-2-1224: a weak one extern_weak, its address null when nothing defines it)
+                     :linkage (if (:weak v) :extern_weak :external) :align (abi/var-align v))]
       ;; (cpp-loud-1224: while the unit's variables are written, kept until all are: `extern int m; int *p = &m; int m = 2;` had declared m and
       ;; defined it, which LLVM refuses)
       (if (:late-extern @*top*)
@@ -1546,6 +1559,8 @@
 
 (defn- cast! [e]
   (let [from (abi/unq (:ty (:e e))) to (abi/unq (:ty e))]
+    ;; (cpp-words-2-1224, ab0c's j3)
+    (fn-align-cast! from to)
     (case (:ck e)
       ;; (cpp-headers-7-1224: an array prvalue discarded, `(void)AS{S(3), S(4)}`, materialized, its elements destroyed at the
       ;; full-expression's end)
@@ -2617,7 +2632,7 @@
 
 (declare emit-stmt emit-d0! emit-try! emit-if-branches! gotos-into! flags-off! goto-scope!)
 
-(declare const-leaves leaves-constant array-constant)
+(declare const-leaves leaves-constant array-constant reaches-consteval?)
 (def ^:private ^:dynamic *const-top* true) ; the complete object's constant (its vptrs written), not a base's
 
 (defn- pod-default?
@@ -2640,14 +2655,27 @@
   text_encoding.cc's range-for `auto __end = __range.end();`, its _Sentinel copied from a constant, aliases_view::end() never
   called (written before). True when it initialized the object."
   [vid addr t init]
-  (let [u (abi/unq t) v (sema/var* vid)]
+  (let [u (abi/unq t) v (sema/var* vid)
+        ;; (cpp-words-2-1224: a constexpr local's initializer is manifestly constant-evaluated, [expr.const]/20 -- the variable
+        ;; is usable in constant expressions, [expr.const]/4 -- so `if consteval` and __builtin_is_constant_evaluated() answer
+        ;; true in it, its constructor's body too: `constexpr T t(1);` of `if consteval { v = 100; }` is 100, as clang's
+        ;; EmitAutoVarInit stores the variable's evaluated value. One whose initializer reaches either is constant-initialized
+        ;; whatever its class or array, or refused by name: the run-time branch would give another value)
+        cx (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))
+        ;; (ab0c's review: by the program's own functions alone, reaches-consteval?'s own-only; the library's two answers compute one
+        ;; value, `constexpr std::string_view s = "abc";` and std::sort's, which today's code keeps)
+        forced (and cx (reaches-consteval? init true))]
     ;; (cpp-rt-own4: a constructor's direct-initialization too, `year_month_day d{y, m, d}`, as clang's isConstantInitializer
     ;; evaluates a CXXConstructExpr)
-    (when (and (abi/class? u) (#{:expr :list :ctor} (:i init))
-               (let [cid (:id u) c (abi/cls cid)]
-                 (and (not (:union c)) (not (abi/dynamic? cid)) (not (vb-class? cid)) (not-any? :bits (:fields c))
-                      (sema/trivial-copy? cid) (sema/trivial-dtor? cid) (pod-default? cid))))
-      (when-let [leaves (binding [*const-top* true sema/*ce-object-manifest* false] (const-leaves t init 0))]
+    (when (or forced
+              (and (abi/class? u) (#{:expr :list :ctor} (:i init))
+                   (let [cid (:id u) c (abi/cls cid)]
+                     (and (not (:union c)) (not (abi/dynamic? cid)) (not (vb-class? cid)) (not-any? :bits (:fields c))
+                          (sema/trivial-copy? cid) (sema/trivial-dtor? cid) (pod-default? cid)))))
+      (when-let [leaves (or (binding [*const-top* true sema/*ce-object-manifest* (boolean cx)] (const-leaves t init 0))
+                            ;; (not folded: refused, a function of the program's own answering otherwise at run time)
+                            (when forced
+                              (fail :constexpr "a constexpr local's initializer that reaches `if consteval` or __builtin_is_constant_evaluated() not folded (" (:name v) ")")))]
         (let [size (abi/size-of t)
               zero-leaf? (fn [[_ _ x]] (or (and (number? x) (zero? (double x))) (= 'null x) (= 'zeroinitializer x) (= (list 'fp "0.000000e+00") x)))
               nz (remove zero-leaf? leaves)
@@ -3838,6 +3866,8 @@
                                  (when (or (nothrow-fn? f) (:always-inline f))
                                    [:attrs (vec (concat (when (:always-inline f) [:alwaysinline]) (when (nothrow-fn? f) [:nounwind])))])
                                  (when (:personality s) [:personality ['ptr (gsym "__gxx_personality_v0")]])
+                                 ;; (cpp-words-2-1224: GNU's aligned(N) on the function, sema's :fn-align)
+                                 (when-let [a (:fn-align f)] [:align a])
                                  [:body body])))
         ;; the complete object's constructor and destructor: aliases of the base ones for a strong definition
         ;; (queue 367: and for a weak_odr one, an explicit instantiation's, the alias weak_odr: clang's getCodegenToUse, Alias)
@@ -4249,7 +4279,7 @@
                                                                       (or (global-addr-const (:id (:e e)) 0)
                                                                           (let [nm (static-name v)] (declare-extern-var! v nm) (gsym nm)))))))
                                     :fnaddr (want-fn! (:fn e))
-                                    :cast (case (:ck e)
+                                    :cast (case (do (fn-align-cast! (abi/unq (:ty (:e e))) (abi/unq (:ty e))) (:ck e))  ; (cpp-words-2-1224, ab0c's j3)
                                             (:int :noop) (when-let [x (cv (:e e))] (if (number? x)
                                                                                      (let [bits (* 8 (abi/size-of tu))]
                                                                                        ;; (cpp-s14: the mask only below 64 bits: 1 << 63 less one overflowed, an int to
@@ -4439,8 +4469,11 @@
   "Review CT3 (cpp-concepts-table-1223): whether an initializer run at run time reaches `__builtin_is_constant_evaluated()`
   (sema's :int marked :ice) or `if consteval` (a statement with its constant evaluation's branch, ::ce-alt), in itself or in
   the bodies of the functions it calls, by their ids (:fn): a constexpr variable's answer there would be the run time's, not
-  the constant evaluation's [basic.start.static]/2 gives it."
-  [x]
+  the constant evaluation's [basic.start.static]/2 gives it. With `own-only` (cpp-words-2-1224), the bodies of the program's
+  own functions alone, its own headers' too (ab0c's j5), a system header's (sema's system-header-node?: the library's, whose two
+  answers compute one value: char_traits' length, std::sort's constant-evaluated path) not followed."
+  ([x] (reaches-consteval? x false))
+  ([x own-only]
   (let [seen (atom #{})]
     (letfn [(walk [x]
               (cond
@@ -4449,11 +4482,13 @@
                              (when-let [f (:fn x)]
                                (when (and (integer? f) (not (@seen f)))
                                  (swap! seen conj f)
-                                 (let [d (sema/fnd f)] (or (walk (:tbody d)) (walk (:tinits d))))))
+                                 (let [d (sema/fnd f)]
+                                   (when-not (and own-only (sema/system-header-node? (:node d)))
+                                     (or (walk (:tbody d)) (walk (:tinits d)))))))
                              (some walk (vals x)))
                 (or (vector? x) (seq? x) (set? x)) (some walk x)
                 :else false))]
-      (boolean (walk x)))))
+      (boolean (walk x))))))
 
 (defn- spec-fn? "Whether the function `f` is a specialization or a member of one." [f]
   (boolean (or (:tinst f) (loop [c (some-> (:cls f) abi/cls)]
@@ -4517,9 +4552,14 @@
                 leaves (if (abi/ref? t)
                          (when-let [c (ref-constant nm init (if (:linkonce v) :linkonce_odr :internal) (:tls v) #(swap! dyn conj [:dtor-temp id nil %]))] [[0 'ptr c]])
                          (const-leaves t init 0))
-                link (cond (:internal v) [:linkage :internal] (:explicit-inst v) [:linkage :weak_odr] (:linkonce v) [:linkage :linkonce_odr] :else [])]
+                link (cond (:internal v) [:linkage :internal] (:explicit-inst v) [:linkage :weak_odr] (:linkonce v) [:linkage :linkonce_odr]
+                           (:weak v) [:linkage :weak] :else [])]
             ;; a use through an earlier `extern` declaration of the same object needs no declaration of its own
             (swap! *top* update :declared conj nm)
+            ;; (cpp-words-2-1224: and one declared before under the symbol, another declaration's -- `extern "C" int bar_real;` beside
+            ;; `int foo asm("bar_real") = 5;` -- is this definition)
+            (swap! *top* update :forms (fn [fs] (filterv #(not (and (seq? %) (= 'llvm/global (first %)) (= (gsym nm) (second %))
+                                                                     (#{:external :extern_weak} (:linkage (apply hash-map (drop-while (complement keyword?) (drop 3 %))))))) fs)))
             (cond
               (and leaves (or (abi/ref? t) (abi/scalar? (abi/unq t))) (<= (count leaves) 1))
               ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!)
@@ -4852,7 +4892,9 @@
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
   ([^String path ^String std args]
-  (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true]
+  (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true
+            ;; (cpp-words-2-1224, ab0c's review: a unit that names a section's bounds, the linker's __start_s and __stop_s)
+            sema/*section-bounds* (boolean (re-find #"\b__(?:start|stop)_\w" (slurp path :encoding "ISO-8859-1")))]
     (let [;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention (C's read refuses them by
           ;; name, arbace.repr.c.host/unmodelled-options, its rows for :cpp) are refused here too: the native parser would drop them, and the program's
           ;; IR be laid out by x86-64's psABI without a word (the auto route gives such a program to clang, whose IR carries them).
@@ -4873,6 +4915,8 @@
                    (if-let [r (ps/nest-refusal e)] (fail :nest-limit (:message r)) (throw e))))
           _ (when (pos? (long (:declines u 0))) (fail :parse "the native parser declined " (:declines u) " constructs"
                                                            (when (seq (:reasons u)) (str ": " (str/join "; " (for [[w n] (sort-by key (:reasons u))] (str w " x" n)))))))
+          ;; (cpp-words-2-1224: a construct the native parser reads and the code generator would drop the meaning of, by name)
+          _ (when-let [w (first (:gen-refusals u))] (fail :unsupported w))
           ;; G5c: a preprocessor error (an #error, an include not found) is the compile's failure, as clang's: a header
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)

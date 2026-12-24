@@ -2606,6 +2606,14 @@
                   ;; clang emits every definition of the translation unit; the checker's reading unchanged)
                   (not (and (not (checking?)) (re-find #"\.(cc|cpp|cxx)$" f)))))))
 
+(defn system-header-node?
+  "cpp-words-2-1224 (ab0c's j5): whether a node is a system header's, header-node? whose file is the target tree's (an absolute
+  name under the sysroot's roots, sysroot-file's: the library's <string_view>, <algorithm>); a header of the program's own, a
+  quoted \"j5.hpp\" beside it, is not."
+  [n]
+  (boolean (and (header-node? n)
+                (let [f (:file (loc-of (get-in n [:range :begin])))] (and (string? f) (sysroot-file f))))))
+
 (defn main-fn-node?
   "Whether a node is the program's `main` (a FunctionDecl named main, not a member): n-cpp-eval, g++.dg's torture/vshuf-*.C define
   main in a quoted include beside the test (vshuf-main.inc), a header's file by header-node?, whose definitions are analyzed only
@@ -3712,6 +3720,48 @@
                 (or (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"weak" "__weak__"} (:_gnu %))) (:inner n))
                     (some #(#{"weak" "__weak__"} (:name %)) (:_gattrs n))))))
 
+(defn- attr-string
+  "cpp-words-2-1224: the string literal argument of the declaration `n`'s GNU attribute among `names`, or nil."
+  [n names]
+  (some #(when (and (map? %) (= "NativeAttr" (:kind %)) (names (:_gnu %)))
+           (not-empty (apply str (map second (re-seq #"\"((?:[^\"\\]|\\.)*)\"" (str (:_arg %)))))))
+        (:inner n)))
+
+(defn- weakref-node? [n]
+  (boolean (and (map? n) (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"weakref" "__weakref__"} (:_gnu %))) (:inner n)))))
+
+(defn- link-name
+  "cpp-words-2-1224, the code generator: the symbol GNU's asm label (the manual's \"Asm Labels\", clang's AsmLabelAttr; the native
+  parser's :_asm) or weakref(\"target\") (\"weakref\": a weak reference to the target, clang's WeakRefAttr with its AliasAttr; the
+  target also in alias(\"target\") beside a weakref of no argument, `__attribute__((weakref, alias(\"t1\")))`, ab0c's review) gives
+  the declaration `n`, or nil."
+  [n]
+  (when (map? n)
+    (or (:_asm n)
+        (attr-string n #{"weakref" "__weakref__"})
+        (when (weakref-node? n) (attr-string n #{"alias" "__alias__"})))))
+
+(def ^:dynamic *section-bounds*
+  "cpp-words-2-1224 (ab0c's review): true for a unit whose text names a section's bounds, __start_s or __stop_s (arbace.cpp.codegen's
+  gen-file): the one place a section is seen, so section(\"s\") is refused there alone."
+  false)
+
+(defn- link-refusals!
+  "cpp-words-2-1224, the code generator: the GNU attributes of the program's own declaration `n` of a function or variable whose
+  meaning the core's link and its C lowering do not carry, refused by name where a wrong value would come out (ab0c's review: never
+  where main is right): section(\"s\") in a unit that names __start_s or __stop_s (*section-bounds*; elsewhere a section is seen by
+  nothing), ifunc (resolved at load time; g++ refuses it on musl), alias(\"t\") on a variable but a weakref's (the C lowering's
+  aliases are functions'). aligned(N) on a function is carried (:fn-align)."
+  [n kind]
+  (when (and (not (checking?)) (map? n) (not (header-node? n)))
+    (doseq [a (:inner n) :when (and (map? a) (= "NativeAttr" (:kind a)))
+            :let [g (some-> (:_gnu a) (str/replace #"^__|__$" ""))]]
+      (case g
+        "section" (when *section-bounds* (fail :attr "GNU's section(" (:_arg a) ") on '" (:name n) "' in a unit that names a section's bounds (the core's link places no section: __start_ and __stop_ undefined)"))
+        "ifunc" (fail :attr "GNU's ifunc(" (:_arg a) ") on '" (:name n) "' (resolved at load time, which the core's link does not do)")
+        "alias" (when (and (= kind :var) (not (weakref-node? n))) (fail :attr "GNU's alias(" (:_arg a) ") on the variable '" (:name n) "' (the C lowering's aliases are functions')"))
+        nil))))
+
 (defn- unavailable-node? [n]
   (boolean (and (map? n)
                 (or (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"unavailable" "__unavailable__"} (:_gnu %))) (:inner n))
@@ -4059,6 +4109,7 @@
   "A function, method, constructor or destructor declaration (or definition) in `scope`; out-of-line definitions join
   their declaration. One whose trailing requires-clause is not satisfied is not declared (nil; P14 (b), G4)."
   [scope n]
+  (link-refusals! n :fn)
   ;; (cpp-decl2, the checker: a non-member operator=, operator(), operator[] or operator-> is ill-formed, [over.ass]/1,
   ;; [over.call]/1, [over.sub]/1, [over.ref]/1 (the parser's error); GCC does not declare it, so its use is "'operator='
   ;; not defined", other/operator1.C)
@@ -4296,9 +4347,9 @@
            :always-inline (or (always-inline-node? n) (and (:_consteval n) (= "CXXConstructorDecl" (:kind n)) (not (checking?))))
            ;; (queue 392: GNU's alias("target"), the function another name of the target's definition, clang's AliasAttr: an
            ;; alias in the module; cow-stdexcept.cc's transactional clones, `_ZGTtNSt11logic_errorC2EPKc` of ...C1EPKc)
-           :alias-of (some #(when (and (= "NativeAttr" (:kind %)) (#{"alias" "__alias__"} (:_gnu %)))
+           :alias-of (when-not (weakref-node? n) (some #(when (and (= "NativeAttr" (:kind %)) (#{"alias" "__alias__"} (:_gnu %)))
                               (not-empty (apply str (map second (re-seq #"\"((?:[^\"\\]|\\.)*)\"" (str (:_arg %)))))))
-                           (:inner n))
+                           (:inner n)))
            ;; G5c: a call of it ends its block (clang's EmitCall: the call, then unreachable), so a catch (...) { abort(); }
            ;; ends no catch on the normal path
            :noreturn (noreturn-node? n)
@@ -4307,7 +4358,12 @@
            :used (boolean (gnu-attr-arg scope n "used"))
            ;; (cpp-silent-1224: GNU's weak on a function's declaration, the code generator's: an undefined one extern_weak, its
            ;; address null; a definition weak, as clang's GVA linkage; before, dropped and `f == nullptr` false, a call of it a fault)
-           :weak (and (not (checking?)) (weak-node? n))
+           :weak (and (not (checking?)) (or (weak-node? n) (weakref-node? n)))
+           ;; (cpp-words-2-1224: the symbol an asm label or weakref names, abi/mangle-fn's; before, dropped and the ordinary name called)
+           :asm-label (when-not (checking?) (link-name n))
+           ;; (cpp-words-2-1224, ab0c's review: GNU's aligned(N) on a function, its definition aligned at N, LLVM's `define ... align N`, gcc's
+           ;; attribute in the C lowering; no argument the target's largest, 16)
+           :fn-align (when-not (checking?) (when-let [x (gnu-attr-arg scope n "aligned")] (if (number? x) x 16)))
            ;; (cpp-silent-1224: GNU's error("message") on a function, the code generator's: a call of it is a compile-time error, g++'s
            ;; and clang's "call to 'f' declared with attribute error"; before, dropped and the program run)
            :error-attr (and (not (checking?)) (boolean (some #(and (map? %) (= "NativeAttr" (:kind %)) (#{"error" "__error__"} (:_gnu %))) (:inner n))))
@@ -4584,6 +4640,8 @@
                             (:always-inline f) (assoc :always-inline true)
                             (:used f) (assoc :used true)
                             (:weak f) (assoc :weak true)
+                            (:asm-label f) (assoc :asm-label (:asm-label f))
+                            (:fn-align f) (update :fn-align (fnil max 1) (:fn-align f))
                             (:error-attr f) (assoc :error-attr true)
                             (:noreturn f) (assoc :noreturn true)
                             (:unavailable f) (assoc :unavailable true)
@@ -5005,6 +5063,7 @@
 
 (defn- declare-var!
   [scope n storage]
+  (link-refusals! n :var)
   (let [qt (get-in n [:type :qualType])
         ;; (queue 367, the code generator: a qualifier naming a template-id, as declare-fn!'s, cpp-s13: limits.cc's out-of-line
         ;; definitions `constexpr bool numeric_limits<bool>::is_specialized;` of an explicit specialization's static members)
@@ -5094,6 +5153,10 @@
                       :cx-constinit (boolean (or (:cx-constinit (var* old)) (and (not (:constexpr n)) (:_constinit n))))))
           ;; (fault-classes-1223: an alignment written on the definition alone, [dcl.align]/6: `alignas(128) char S::s;`)
           (when-let [a (var-attr-align home n)] (upd-var! old update :align (fnil max 1) a))
+          ;; (cpp-words-2-1224: an asm label or weak on any of its declarations)
+          (when-not (checking?)
+            (when-let [l (link-name n)] (upd-var! old assoc :asm-label l))
+            (when (or (weak-node? n) (weakref-node? n)) (upd-var! old assoc :weak true)))
           (if init
             ;; (cpp-rt-own: a static data member's initializer is in its class's scope, [class.static.data]/3 (C++23
             ;; [class.static.data]/2): locale_facets.cc's `const money_base::pattern money_base::_S_default_pattern = { {symbol,
@@ -5133,6 +5196,10 @@
             v {:id id :name (:name n) :ty ty :storage st :init init :init-style (:init n) :path (:path home)
                :unavailable (and (checking?) (unavailable-node? n))
                :cx-weak (and (checking?) (weak-node? n))
+               ;; (cpp-words-2-1224, the code generator: GNU's weak on a variable, an undefined one extern_weak, its address null;
+               ;; and the symbol an asm label or weakref names, abi/mangle-var's; before, both dropped)
+               :weak (and (not (checking?)) (or (weak-node? n) (weakref-node? n) (boolean (and old (:weak (var* old))))))
+               :asm-label (when-not (checking?) (or (link-name n) (when old (:asm-label (var* old)))))
                :linkage (if (linkage-c? home) :c :cpp)
                ;; (queue 351: `extern` with an initializer is a definition, [basic.def]/2: hashtable-aux.cc's `extern const
                ;; unsigned long __prime_list[] = {...}`, external though const, [basic.link]/3)
@@ -5210,6 +5277,9 @@
                                      {:codegen/refused :incomplete :cx/node n})
                             n))))
         ;; a header's definition: defined when odr-used (G4: clang emits an unused inline variable not at all)
+        ;; (cpp-words-2-1224, ab0c's review: weak on a later declaration is the variable's, its earlier declaration's record too:
+        ;; `extern int ew; extern int ew __attribute__((weak));` had written the global external)
+        (when (and old (:weak v) (not (checking?))) (upd-var! old assoc :weak true))
         (swap! *vars* assoc id (cond
                                  ;; (cpp-rt-own3: and an inline variable anywhere, [dcl.inline]/6, defined when odr-used, linkonce_odr)
                                  (and (or (header-node? n) (and (:inline n) (not (checking?)))) (:defined v) (= st :global))
@@ -5536,6 +5606,12 @@
               ts (map abi/b (concat (when (gnu-packed? n) (if (neg? lo) [:schar :short] [:uchar :ushort])) [:int :uint :long :ulong]))]
           (when-let [t (first (filter fits ts))]
             (when (not= t abi/int*) (swap! abi/*enums* assoc-in [id :under] t)))))
+      ;; (cpp-words-2-1224: GNU's mode attribute on an enumeration, the manual's "Common Type Attributes": its underlying type the
+      ;; mode's integer type, signed when an enumerator is negative, as GCC's handle_mode_attribute (c_common_type_for_mode of the
+      ;; enumeration's unsigned type, GCC's for nonnegative values): `enum __attribute__((mode(QI))) E { a, b }` of size 1, 4
+      ;; before)
+      (when (and (not fixed?) (some #(and (= "NativeAttr" (:kind %)) (#{"mode" "__mode__"} (:_gnu %))) (:inner n)))
+        (swap! abi/*enums* assoc-in [id :under] (mode-type n (if @neg abi/int* (abi/b :uint)))))
       ;; (cpp-read, 2026-11-24, the checker: [dcl.enum]/7, an enumeration without a fixed underlying type whose enumerators' values
       ;; no standard integer type represents -- a negative one beside one above long long's maximum, or one past unsigned long
       ;; long's -- is ill-formed (D342-4 (a): the standard's rule, no extended integer type): GCC's "no integral type can represent all
@@ -8791,7 +8867,9 @@
                    ;; (cpp-sema-rest4, the checker: the address of a weak variable the unit does not define may be null, the GCC
                    ;; manual's "weak": marked, so that its comparison with a null pointer or its conversion to bool is no constant
                    ;; expression, cpp0x/constexpr-array-ptr10.C's WeakRefTest1)
-                   (if (and (checking?) (map? r) (= :var (:op (:e e))) (:cx-weak (var* (:id (:e e)))) (not (:defined (var* (:id (:e e))))) (nil? (:init (var* (:id (:e e))))))
+                   ;; (cpp-words-2-1224, ab0c's review: the code generator's too, its weak variables (:weak): `bool b = &ew;` had been 1)
+                   (if (and (map? r) (= :var (:op (:e e)))
+                            (let [v (var* (:id (:e e)))] (and (if (checking?) (:cx-weak v) (:weak v)) (not (:defined v)) (nil? (:init v)))))
                      (assoc r ::weak (:name (var* (:id (:e e)))))
                      r)))
        ;; (cpp-sweep, the checker: a temporary of a type surely not literal, GCC's "temporary of non-literal type 'T' in a
@@ -8840,10 +8918,10 @@
                                                             (ub! e "overflow in constant expression"))))
                                                       (ce-wrap t (if (and (= :fp->int (:ck e))) (fp->long v) (from-src (:ty (:e e)) t v)))))
                  :to-bool (if (or (ce-ptr? v) (ce-loc? v) (ce-gaddr? v) (and (map? v) (contains? v ::fnp)))
-                            (if (and (checking?) (map? v) (::weak v))
+                            (if (and (map? v) (::weak v))
                               ;; (no place of its own: at the variable the evaluation is for)
                               (throw (ex-info (str "not a constant: the address of '" (::weak v) "' may be null (a weak symbol)")
-                                              {:codegen/not-constant true :cx/sure true :cx/at (:cx-at e)}))
+                                              (cond-> {:codegen/not-constant true} (checking?) (assoc :cx/sure true :cx/at (:cx-at e)))))
                               1)
                             (if (zero? (double v)) 0 1))
                  ;; (cpp-rt-own2: a derived class's address of static storage duration to its non-virtual base's, offset by its place)
@@ -8942,6 +9020,8 @@
                   ;; (CP374 (a): pointers of one array by their indices; a pointer and a null pointer unequal)
                   ;; (CP378 (a): pointers to objects equal when they locate the same subobject)
                   a (ce-res a) b (ce-res b)
+                  ;; (cpp-words-2-1224, ab0c's review: the code generator's comparison of a weak symbol's address, at run time)
+                  _ (when (and (not (checking?)) (or (and (map? a) (::weak a)) (and (map? b) (::weak b)))) (not-constant "the address of a weak symbol"))
                   _ (when (and (checking?) (#{"==" "!="} (:o e)) (or (and (map? a) (::weak a) (= 0 b)) (and (map? b) (::weak b) (= 0 a))))
                       (ub! e "the address of '" (or (and (map? a) (::weak a)) (::weak b)) "' may be null (a weak symbol): not a constant expression"))
                   _ (when (and (ce-loc? a) (ce-loc? b) (or (::uobj a) (::uobj b)) (not (and (identical? (::cell a) (::cell b)) (= (::path a) (::path b)))))
@@ -9558,7 +9638,11 @@
                   (not-constant "the bit operation " (:which e))))
        ;; (cpp-p2564, the checker: a function's address and a call through it, in global-init's judgment of P2564's enclosing
        ;; expression alone, *ce-fnptr*)
-       :fnaddr (if (and *ce-fnptr* (:fn e)) (do (when *ce-gaddr* (reset! *ce-gaddr* true)) {::fnp (:fn e)}) (not-constant "the expression :fnaddr"))
+       :fnaddr (if (and *ce-fnptr* (:fn e))
+                 (do (when *ce-gaddr* (reset! *ce-gaddr* true))
+                     ;; (cpp-words-2-1224: a weak function the unit does not define, its address maybe null, marked as a weak variable's)
+                     (let [g (fnd (:fn e))] (cond-> {::fnp (:fn e)} (and (not (checking?)) (:weak g) (not (or (:body g) (:tbody g)))) (assoc ::weak (:name g)))))
+                 (not-constant "the expression :fnaddr"))
        :icall (let [p (when *ce-fnptr* (ev (:callee e)))]
                 (if-let [fid (and (map? p) (::fnp p))]
                   (ev {:op :call :fn fid :args (:args e) :ty (:ty e) :cat (:cat e) :cx-at (:cx-at e)})
@@ -10775,7 +10859,14 @@
                  ;; (cpp-headers-5-1224: with the addresses of functions, a table of them -- std::visit's -- a constant)
                  *ce-fnptr* (or *ce-fnptr* (not (checking?)))]
          ;; (cpp-loud-1224: its temporaries destroyed: `const D &r = D(1).k ? D(2) : D(3);` had never run ~D(1), which prints)
-         (let [v (ce-full-expr (ce-init t i {}))] (when (map? v) v)))
+         ;; (cpp-words-2-1224, ab0c's j5: a transient allocation, `constexpr Nd n(5);` of a constructor that news and deletes, P0784R7,
+         ;; its heap the evaluation's own, freed by its end or no constant, as ce-eval's; under *ce-manifest* alone, ab0c's third reading:
+         ;; an ordinary object's allocations, `K k(4);` of a constructor that news, run as before, a replaced operator new counting them)
+         (binding [*ce-heap* (if *ce-manifest* (or *ce-heap* (atom {})) *ce-heap*) *ce-moved* (if *ce-manifest* (or *ce-moved* (atom {})) *ce-moved*)]
+           (let [top (and *ce-manifest* (nil? *ce-heap-top*))
+                 v (binding [*ce-heap-top* (or *ce-heap-top* true)] (ce-full-expr (ce-init t i {})))]
+             (when top (ce-heap-end! v))
+             (when (map? v) v))))
        (catch arbace.lang.ExceptionInfo x (when-not (or (:codegen/not-constant (ex-data x)) (:codegen/refused (ex-data x))) (throw x)) nil)
        (catch RuntimeException x (if @ga nil (throw x))))))
 
