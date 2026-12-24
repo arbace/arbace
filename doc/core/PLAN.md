@@ -166,7 +166,7 @@ has read the report. **Cost.** No build and no lock; the check runs in seconds. 
 | M1 | the lowered representations' sizes per test (node programs, Lambda, STG, pyi's IR, JavaScript's IR) over each crop's essential corpus (§8, third item) | CRS20 | an evening |
 | M2 | CRS17 (b)'s one-day experiment: goi runs cf2g's output of C's essential corpus; the verdicts and time against ci (§8, second item) | CRS17 | one day, its run at night |
 | M3 | go-whim's suggestion (the survey's last section): Arbace's own namespaces, or one jdk26u module's Java forms, imported as a graph. It gives the import's time, the memory per node, the read's time, and the units one commit changes under each of the two keys; `bin/gate-unit-keys` already measures the last per namespace | CRS21; the definition-hash survey | two days |
-| M4 | the baselines of rule 4: GG5's clean record, each crop's steps' seconds and peaks, tabled per crop. Each machine's speed against its reference toolchain (§8, fourth item) stays optional | every stage's bounds | an hour, after the record |
+| M4 | the baselines of rule 4: GG5's clean record, each crop's steps' seconds and peaks, tabled per crop. Each machine's speed against its reference toolchain (§8, fourth item) stays optional | every stage's bounds ([BOUNDS.md](BOUNDS.md)) | an hour, after the record |
 
 ## 4. The decisions, in the order the stages need them
 

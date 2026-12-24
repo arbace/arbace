@@ -12297,6 +12297,34 @@
 
 (def ^:dynamic *cx-default-active* #{})
 
+(defn- ellipsis-init
+  "The initializer of an argument `a` through a call's ellipsis ([expr.call]/12): a class's copy, :va-ty its type, else the
+  default argument promotions'. (cpp-abi-2-1224, a7ac's review: call-args' own, for icall too, whose class had crashed the
+  code generator, \"value: nil\", and whose float was not promoted)"
+  [a ctx]
+  (let [a (rv a)]
+    ;; [expr.call]/12: a class argument through the ellipsis is
+    ;; conditionally-supported; clang passes a trivially copyable and
+    ;; destructible one by value as a parameter of its type (the psABI's
+    ;; classes, the registers counted on), refuses the others
+    ;; (err_cannot_pass_non_trivial_c_object_to_vararg)
+    ;; (cpp-decl2, the checker: a volatile class object's copy for the
+    ;; ellipsis binds no implicit copy constructor's const A&
+    ;; ([class.copy.ctor]/7), GCC's "binding reference of type 'const A&'
+    ;; to 'volatile A' discards qualifiers": overload/ellipsis3.C, whose
+    ;; A(...) had taken it again without end)
+    (when (and (checking?) (abi/class? (abi/unq (:ty a))) (:v (:ty a)))
+      (fail :varargs "binding a const reference to a volatile object passed through '...' discards qualifiers"))
+    (when (abi/class? (abi/unq (:ty a)))
+      (let [id (:id (abi/unq (:ty a)))]
+        (when-not (and (trivial-copy? id) (trivial-dtor? id)) (fail :varargs "a non-trivial class through ..."))))
+    (if (abi/class? (abi/unq (:ty a)))
+      (assoc (init-for (abi/unq (:ty a)) a ctx :copy) :va-ty (abi/unq (:ty a)))
+      (let [t (abi/unq (:ty a))]
+        {:i :expr :e (cond (= :float (abi/bn t)) (convert-scalar a abi/double* false)
+                           (and (abi/integral? t) (not= t (promote-type t))) (convert-scalar a (promote-type t) false)
+                           :else a)}))))
+
 (defn- call-args
   "The parameters' initializers for a call of `f` with the typed arguments `args` (default arguments analyzed in the
   function's scope)."
@@ -12322,28 +12350,7 @@
                                        ;; answered before)
                                        (when (checking?) (when-let [at (some-> *at* deref)] (cx-abstract! (nth ps i) at "parameter")))
                                        (binding [*cx-copy-list* (or *cx-copy-list* (and (judging?) (= :init-list (:op a))))] (init-for (nth ps i) a ctx :copy)))
-                                   (let [a (rv a)]
-                                                                                           ;; [expr.call]/12: a class argument through the ellipsis is
-                                                                                           ;; conditionally-supported; clang passes a trivially copyable and
-                                                                                           ;; destructible one by value as a parameter of its type (the psABI's
-                                                                                           ;; classes, the registers counted on), refuses the others
-                                                                                           ;; (err_cannot_pass_non_trivial_c_object_to_vararg)
-                                                                                           ;; (cpp-decl2, the checker: a volatile class object's copy for the
-                                                                                           ;; ellipsis binds no implicit copy constructor's const A&
-                                                                                           ;; ([class.copy.ctor]/7), GCC's "binding reference of type 'const A&'
-                                                                                           ;; to 'volatile A' discards qualifiers": overload/ellipsis3.C, whose
-                                                                                           ;; A(...) had taken it again without end)
-                                                                                           (when (and (checking?) (abi/class? (abi/unq (:ty a))) (:v (:ty a)))
-                                                                                             (fail :varargs "binding a const reference to a volatile object passed through '...' discards qualifiers"))
-                                                                                           (when (abi/class? (abi/unq (:ty a)))
-                                                                                             (let [id (:id (abi/unq (:ty a)))]
-                                                                                               (when-not (and (trivial-copy? id) (trivial-dtor? id)) (fail :varargs "a non-trivial class through ..."))))
-                                                                                           (if (abi/class? (abi/unq (:ty a)))
-                                                                                             (assoc (init-for (abi/unq (:ty a)) a ctx :copy) :va-ty (abi/unq (:ty a)))
-                                                                                           (let [t (abi/unq (:ty a))]
-                                                                                             {:i :expr :e (cond (= :float (abi/bn t)) (convert-scalar a abi/double* false)
-                                                                                                                (and (abi/integral? t) (not= t (promote-type t))) (convert-scalar a (promote-type t) false)
-                                                                                                                :else a)})))))
+                                   (ellipsis-init a ctx)))
                        args)
           (for [i (range (count args) (count ps))]
             (let [d (nth (:defaults f) i nil)]
@@ -16822,7 +16829,7 @@
                   _ (when (and *in-requirement* (not (checking?)) (if (:va ft) (< (count args) (count (:ps ft))) (not= (count args) (count (:ps ft)))))
                       (fail :nomatch "a call through a pointer to member of " (count args) " arguments"))]
               {:op :mcall :obj (:obj callee) :m (:m callee) :fty ft
-               :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (init-for (nth (:ps ft) i) a ctx :copy) {:i :expr :e (rv a)})) args))
+               :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (init-for (nth (:ps ft) i) a ctx :copy) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
                :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})
     :fnset (let [;; (cpp-sema-rest, the checker: an explicit object member function named with no object -- no class member
                  ;; access and no implicit (*this) of the class or a class derived from it, [class.mfct.non.static]/2 (C++23
@@ -17012,7 +17019,9 @@
                  (or (< (count args) (count (:ps ft))) (and (not (:va ft)) (> (count args) (count (:ps ft))))))
         (fail :call (if (< (count args) (count (:ps ft))) "missing argument" "too many arguments") " (a call through a pointer to function)"))
       {:op :icall :callee p :fty ft
-       :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (init-for (nth (:ps ft) i) a ctx :copy) {:i :expr :e (rv a)})) args))
+       ;; (cpp-abi-2-1224, a7ac's review: an argument through the ellipsis as call-args passes it, ellipsis-init, for the code
+       ;; generator: a class had crashed it, "value: nil", and a float had not been promoted to double)
+       :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (init-for (nth (:ps ft) i) a ctx :copy) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
        :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})))
 
 (declare operator-call)

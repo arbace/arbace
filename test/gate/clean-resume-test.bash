@@ -276,7 +276,8 @@ sig_run() {  # sig_run BLOCK DIR SIGNAL: the launcher under a reader in a group 
   local bl=$1 d=$2 sg=$3 pg i p
   mkdir -p "$d"
   # (started from a subshell, so that this shell keeps no job of it to report)
-  ( env ${dflt_int:+--default-signal=INT} setsid bash -c '"$1" "$2" "$3" 2>&1 | cat > /dev/null' - "$t/launcher" "$bl" "$d" < /dev/null & )
+  # (HUP too: a run started by nohup, bin/night --detach's, ignores it, and a shell cannot trap what it was started ignoring)
+  ( env ${dflt_int:+--default-signal=INT,HUP} setsid bash -c '"$1" "$2" "$3" 2>&1 | cat > /dev/null' - "$t/launcher" "$bl" "$d" < /dev/null & )
   for i in $(seq 100); do grep -q started "$d/out" 2>/dev/null && break; sleep 0.1; done
   p=$(pgrep -f "inner-gate $d\$" | head -1)
   case $p in ''|*[!0-9]*) echo "no inner gate running"; return 1 ;; esac
