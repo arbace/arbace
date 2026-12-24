@@ -381,10 +381,45 @@
 
 (declare eval-promoted iface-const-value)
 
+(declare ctfe-instance native-core-map)
+
+(defn- value-pattern
+  "rust-refuse-2-1223, const_to_pat over an evaluated constant (valtree_to_pat): the value of the type T in BYTES, no pointer among them, as a
+  THIR pattern (build/lower-pattern's), by mono's layouts; nil for a type it does not follow"
+  [n t bytes]
+  (let [part (fn [o t] (let [size (:size (mono/type-layout-form n (with-meta '(ty) {:tc t})))] (value-pattern n t (subvec bytes o (+ (long o) (long size))))))
+        l (delay (mono/type-layout-form n (with-meta '(ty) {:tc t})))
+        subs (fn [offsets tys] (let [ps (map-indexed (fn [i [o ft]] [i (part o ft)]) (map vector offsets tys))] (when (every? second ps) (vec ps))))
+        tys (fn [v] (map second (tc/variant-fields (if (map? v) (or (:path v) (:id v)) v) (nth t 2))))]
+    (case (first t)
+      (:int :uint :bool :char :float) (when-let [k (build/scalar-named [(bytes->int bytes) (count bytes)] t)] {:k :constant :ty t :value k})
+      :tuple (when-let [ps (subs (:fields @l) (second t))] {:k :leaf :ty t :subpatterns ps})
+      :array (let [[_ stride cnt] (:fields @l) ps (mapv #(part (* (long %) (long stride)) (second t)) (range cnt))]
+               (when (every? some? ps) {:k :array :ty t :len cnt :prefix ps :slice nil :suffix []}))
+      :adt (let [adt (second t) vs (vec (tc/variants-any adt))]
+             (if-not (tc/enum? adt)
+               (when-let [ps (and (vector? (:fields @l)) (subs (:fields @l) (tys (first vs))))] {:k :leaf :ty t :subpatterns ps})
+               (let [[kind m] (:variants @l) {:keys [tag tag-field encoding variants]} (when (= 'multiple kind) m)
+                     vi (case kind
+                          single m
+                          multiple (let [size (quot (long (if (= 'ptr (first tag)) 64 (second tag))) 8) o (long (nth (:fields @l) tag-field)) lim (reduce *' (repeat size 256N))
+                                         v (bytes->int (subvec bytes o (+ o size)))]
+                                     (if (= 'direct (first encoding))
+                                       (first (keep-indexed (fn [i d] (when (= v (mod (bigint d) lim)) i)) (:discrs @l)))
+                                       (let [[_ untagged lo hi start] encoding r (mod (- v (bigint start)) lim)] (if (<= r (- (long hi) (long lo))) (+ (long lo) (long r)) untagged))))
+                          nil)
+                     v (when vi (nth vs vi))
+                     ps (when v (subs (if variants (:offsets (nth variants vi)) (:fields @l)) (tys v)))]
+                 (when ps {:k :variant :ty t :adt adt :variant vi :vid (if (map? v) (or (:path v) (:id v)) v) :subpatterns ps}))))
+      nil)))
+
+(def ^:private ^:dynamic *pattern-calls* "The calls pattern-const's evaluation is inside" 0)
+
 (defn pattern-const
   "rust-diff-1223: build/*pattern-const* of program N: the value of constant D at ARGS (const_to_pat's), its instance's by
-  mono/const-instance, a literal's expression or a scalar by const evaluation of its body; the constants its body names in turn. OPTS
-  build-const's"
+  mono/const-instance, a literal's expression, a scalar by const evaluation of its body, or (rust-refuse-2-1223) another's as a pattern
+  (value-pattern); the constants its body names in turn, a const fn it calls by its body, the program's built here, a library's exported.
+  OPTS build-const's"
   [n opts d args]
   (if (string? d)
     ;; (std's: an integer's or a float's associated constant, a dependency's by its interface's fact)
@@ -399,15 +434,28 @@
             (try
               (let [args' (vec (remove c/region? args')) b (build/build-const def opts)
                     b (if (seq args') (mono/instantiate-runtime n b args') b)
+                    lay (fn [tyf] (mono/type-layout-form n tyf))
+                    unit (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
+                    uv (fn [tyf vidx fields] (variant-bytes (lay tyf) vidx fields))
                     lc (fn [_ tyf v] (let [[d2 as] (:nc (meta v))]
                                        (if (string? d2) (or (iface-const-value d2) (when (empty? as) (eval-local-const d2 #{})))
                                            (let [w (pattern-const n opts d2 as)]
                                              (cond (:scalar w) (apply list 'scalar (:scalar w))
-                                                   (:lit w) (let [[_ _ _ v] (build/scalar-lit (:lit w) (:tc (meta tyf)))] v))))))
-                    {:keys [bytes relocs ty]} (binding [*const-call* nil *arg-values* nil]
-                                                (eval-promoted b nil nil nil (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
-                                                               (fn [tyf] (mono/type-layout-form n tyf)) lc true))]
-                (when (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes)) {:scalar [(bytes->int bytes) (count bytes)]}))
+                                                   (:lit w) (let [[_ _ _ v] (build/scalar-lit (:lit w) (:tc (meta tyf)))] v)
+                                                   (:bytes w) (select-keys w [:bytes :align :relocs]))))))
+                    within (fn [vals f] (when (< (long *pattern-calls*) 64)
+                                          (binding [*pattern-calls* (inc (long *pattern-calls*)) *arg-values* vals]
+                                            (try (f) (catch Throwable e (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "pattern-const: a call" (.getMessage e)))) nil)))))
+                    call (fn [cd targs vals] (when-let [ce (when (string? cd) (get (native-core-map) cd))]
+                                               (within vals #(eval-promoted (:body (ctfe-instance ce (vec targs))) nil nil uv unit nil lay lc true))))
+                    own (fn [id targs vals] (within vals #(let [fb (build/build-body (c/def-of id) opts) as (vec (remove c/region? targs))]
+                                                            (eval-promoted (if (seq as) (mono/instantiate-runtime n fb as) fb) nil nil uv unit nil lay lc true))))
+                    {:keys [bytes align relocs ty]} (binding [*const-call* call *local-const-call* own *arg-values* nil]
+                                                (eval-promoted b nil nil uv unit nil lay lc true))]
+                (when (and (empty? relocs) (vector? bytes))
+                  (if (and (scalar-kind (or ty (:ret b))) (seq bytes))
+                    {:scalar [(bytes->int bytes) (count bytes)]}
+                    (when-let [p (when-let [t (:tc (meta (:ret b)))] (value-pattern n t bytes))] {:pattern p :bytes bytes :align align :relocs []}))))
               (catch Throwable e
                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "pattern-const" d (.getMessage e))))
                 nil)))))))))
@@ -5464,7 +5512,7 @@
                     ;; (item 312: and a place borrowed mutably or assigned that is not mutable, E0596 and E0594, as rustc's
                     ;; borrow checker refuses it; item 424: and a binding used where it may be uninitialized, E0381)
                     _ (when record-less?
-                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(034|599|624|425|617|133|308|054|06[0139]|277|283|317|369|381|59[46]|60[0456]|618): " err))) bodies))]
+                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^(E0(?!080)\d{3}|error): " err))) bodies))]
                           (throw (ex-info (str err " (in `" nm "`)") {:refused (keyword (str/lower-case (subs err 0 5)))}))))
                     ;; K2 (G8): every free constant item without generics (`const _: () = assert!(..)` too) evaluated, as
                     ;; rustc's analysis does (rustc_hir_analysis' check_crate: eval_to_const_value_raw of each DefKind::Const

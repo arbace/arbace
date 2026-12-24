@@ -2081,6 +2081,17 @@
   (boolean (some #(and (seq? %) (symbol? (first %)) (#{"anon" "letclass" "class*"} (name (first %))))
                  (tree-seq coll? seq form))))
 
+(defn- lambda-in?
+  "Does form hold a lambda or a method reference (each analyzed once: it is numbered)?"
+  [form]
+  (boolean (some lambda-form? (tree-seq coll? seq form))))
+
+(defn- apart
+  "actx for a branch read for its type alone: its breaks join lists of their own, not those a label's type is made of."
+  [actx]
+  (let [own (fn [t] (assoc t :breaks (atom [])))]
+    (cond-> actx (:labels actx) (update :labels update-vals own) (:break-target actx) (update :break-target own))))
+
 (defn- analyze-if [actx [_ test then else :as form]]
   (when (> (count form) 4) (fail "Too many arguments to if"))
   (let [tn (if (keyword? test) (const-node "Z" true) (analyze actx test))]
@@ -2097,11 +2108,18 @@
         ;; narrow constant beside one, takes it
         (if (and (not (:clojure actx)) (= 4 (count form)) (or (literal-tail? live) (and (= :const (:op live)) (#{"S" "B" "C"} (:type live))))
                  (not (class-def-in? dead)))
-          (let [ty (unify-nodes [live (analyze actx dead)])]
+          (let [ty (unify-nodes [live (analyze (apart actx) dead)])]
             (if (and (#{"I" "S" "B" "C"} ty) (not= ty (:type live)))
               (let [n (convert-node live ty)] (cond-> n (= :const (:op n)) (dissoc :literal)))
               live))
-          live))
+          ;; a reference's too (JLS 15.25.3: true ? 1 : "s" is an Object, which chooses an overload and types a local): the branch
+          ;; taken as a value of both branches' type
+          (if (and (not (:clojure actx)) (= 4 (count form)) (t/ref? (value-type (:type live))) (not (class-def-in? dead)) (not (lambda-in? dead)))
+            (let [ty (unify-nodes [live (analyze (apart actx) dead)])]
+              (if (and (t/ref? (value-type ty)) (not= ty (:type live)) (not= ty :null))
+                {:op :cast :class ty :expr live :type ty}
+                live))
+            live)))
       (let [thn (analyze actx then)
             eln (analyze actx else)
             ty (unify-nodes [thn eln])]

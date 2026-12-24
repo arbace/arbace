@@ -2434,6 +2434,19 @@ operand compare it in its own format, ordered comparisons only once it compares 
 an overflow or an inexact value. ci's natives read a `double`: isunordered raised the conversion's exceptions, and the other three, whose
 argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
+So too a call that binds to one of those natives by a declaration of the unit's own (x87-inf-1224): an asm label naming it, the way
+arbace.cpp.lower declares clang's call of a builtin it does not know (torture-execute/pr39228.c's IR, `call i32 (x86_fp80, ...)
+@__builtin_isinfl`, lowered as `unsigned g(...) __asm__("__builtin_isinfl")`). An operand it classifies passed wide (a `long double`,
+`_Float128` or decimal through `...`, which keeps it as it is, or as a parameter of that type) is classified inline at the type it is
+passed at, as the builtin called directly classifies it: isnan, isinf, isinf_sign, isfinite, isnormal, signbit, fpclassify and
+isunordered, and the spellings the table holds as their generic native (isnanf and isnanl, isinff and isinfl, finite, finitef and
+finitel, signbitf and signbitl: each answers of the value as passed, not converted to its own type). The native read the double a wide
+argument does not have, 0.0: isinfl of x87's infinity 0, finitel of a NaN 1 (test/c/run/builtin-classify-native.c, each call against
+the direct builtin's answer over nine values of each wide type; gcc links no `__builtin_` symbol, so its reference is the program's
+`-DDIRECT_ONLY` build, the direct calls alone). The direct emission does the same for an x86_fp80 by is.fpclass's reading of its bits
+(arbace.kernel.llvm.emit's wide-native-call; test/core/kernel/llvm-fp80-classify.ll, its control `:wide-native-as-is`). The natives
+of a double alone (`__builtin_fabs`, `__builtin_sqrt` and the like) are left out: a long double passed where a double is read is
+undefined in C, and no lowering writes it. Built as recommended, not ruled by the user.
 
 **`__builtin_issignaling`** (llvm-direct-cures-1223; arbace.cpp.lower's is.fpclass of a signaling NaN calls it, and ci had built
 none, C's link refusing it by name; test/c/run/builtin-issignaling.c): by the value's bits as gcc 15.2 answers. float, double and
@@ -2449,7 +2462,12 @@ both had no value there, so a file-scope array bounded by either was refused, "v
 folds them by fold_builtin_classify and fold-const-call.cc): a nans builtin's signaling NaN of a tag real_nan reads (`:snan-const`;
 another tag's call is no constant to gcc, which refuses such a bound: test/c/refused/nans-junk-bound.c, a80665d's F2) is a NaN and
 signaling; cast to another real binary type a quiet one, real_convert quieting it, isnan 1 and issignaling 0, and to its own type
-still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c); a number by its value (the
+still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c), and so through a second
+operation (x87-inf-1224, `snan-conv-to`; test/c/run/builtin-classify-chain.c, its 14 pairs once refused as variably modified): a
+cast of a cast, a quiet NaN quiet through any conversion and a signaling one signaling only through casts to its own type,
+`(double)(float)` quiet, `(double)(double)` signaling; unary `-` and `+` keeping it as it is; a conditional whose condition is a
+constant, its chosen operand at the result's type; and a cast to any real binary type, `_Float128` and the _FloatN types among
+them; a number by its value (the
 checker's NaN values are quiet); an operand hiding a side effect none; test/c/run/builtin-classify-bound.c. Built as
 recommended, not ruled by the user.
 
@@ -2841,6 +2859,17 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
   `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
   asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
+- **Answers that were a default** (crt-silent-1224; silent-answers-run, setlkw-wait-run, kill-group-run, clone-flags-run): `unlinkat` with a flag but
+  `AT_REMOVEDIR` is `EINVAL` (it removed the file); a count of bytes that wraps the address space is `EFAULT` and an iovec's length below 0 `EINVAL`, before any
+  byte moves (`write(fd, b, -1)` wrote all that was mapped after `b`); `rt_sigprocmask` and `rt_sigaction` read the new set and action before they write the
+  old, which may be the same object; `POLLRDNORM` and `POLLWRNORM` are ready where a description always is. A directory's `lseek` goes to the place `d_off`
+  gave, and at 0 the directory is read again; `SEEK_END` there is `EINVAL`, a named limit where the file system knows its end. `wait4` refuses an option Linux has not (`EINVAL`), knows
+  `__WALL`, `__WCLONE` (no child: every one's exit signal is `SIGCHLD`) and `__WNOTHREAD`, matches pid 0 and below -1 by process group, and gives the
+  child's `struct rusage` (zeros for a vfork child that ended before its `execve`). `getpgrp` and `getpgid` are the host's. `kill` of the program's group or of a child's reaches the program
+  and its children there; a child's own children, and other processes of the group, are not told, a named limit, and any other group is `ESRCH`. `F_SETLKW` is asked again
+  and again while other threads run, an interval timer is armed or a child's `SIGCHLD` has a handler (a signal from outside the process reaches no program, above), so it gives way to both; that wait tells no deadlock (`EDEADLK`) and one there never ends, a named limit, the host's own wait does.
+  `clone` of a vfork child with a flag that would share or tell more (`CLONE_FILES`, `CLONE_FS`, `CLONE_PARENT_SETTID`, no `SIGCHLD`), and of a
+  thread that would not share the descriptors, the directory and the actions, or with a flag not known, ends the program by name (it went on without: built as recommended, not ruled).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.

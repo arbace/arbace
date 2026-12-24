@@ -312,6 +312,24 @@
         (wide-g? (:g v)) (list 'not (list '.IsZero (wt-of (:g v)) (:e v)))
         :else (list '!= (:e v) (if (float-g? (:g v)) 0.0 0))))
 
+(defn- and-or-chain
+  "The values vs joined by op ('and or 'or) as one Go condition. One the chain has already, of no call and no memory, with neither a
+  call nor a write since, is left out: Go's vet refuses `x != 0 && x != 0`, C's `x && x` (cgo-layouts-1224). One that reads a volatile
+  Go variable stays, each of its reads the program's (CR4b-Q16 (a)): `x != 0 && x != 0 == true`, which vet takes. CGO_FAULT
+  and-or-twice: kept as it is; and-or-volatile: a volatile one left out too."
+  [op vs]
+  (let [parts (fn parts [e] (if (and (seq? e) (= op (first e))) (mapcat parts (rest e)) [e]))
+        acts? #(or (:call? %) (:memw? %) (seq (:writes %)))
+        vol? (fn [v] (and (some (or (:volatiles @*f*) #{}) (:reads v)) (not (fault? "and-or-volatile"))))]
+    (loop [e nil seen #{} vs (seq vs)]
+      (if-not vs
+        e
+        (let [v (first vs) seen (if (acts? v) #{} seen) told? (not (or (acts? v) (:mem? v)))
+              again? (fn [c] (and told? (every? seen (parts c)) (not (fault? "and-or-twice"))))
+              c (cond-> (cnd v) (vol? v) (->> (iterate #(list '== % true)) (drop-while again?) first))]
+          (recur (cond (nil? e) c (again? c) e :else (list op e c))
+                 (if told? (into seen (parts c)) seen) (next vs)))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; statements: a flat list in which (::decl SYM INIT) declares SYM for the rest of the list, nested into lets at the end
 
@@ -658,7 +676,10 @@
   [p]
   (when-not (:g p) (machine! "an aggregate read whole"))
   ;; (:truth: the expression of a _Bool object's value, 0 or 1: conv-ct)
-  ((fn [v] (if (and (:ct p) (= :bool (:k (chk/unq (:ct p))))) (assoc v :truth (:e v)) v))
+  ((fn [v]
+     ;; (the names a volatile object is read by: and-or-chain)
+     (when (and (:ct p) (contains? (chk/quals (:ct p)) :volatile)) (swap! *f* update :volatiles (fnil into #{}) (:reads v)))
+     (if (and (:ct p) (= :bool (:k (chk/unq (:ct p))))) (assoc v :truth (:e v)) v))
   (case (:place p)
     :mem (let [a (:addr p)]
            (merge (merge-flags [a]) {:e (mem-read (:g p) (:bits p) (:e a)) :g (:g p) :s (vec (:s a)) :mem? true}))
@@ -2581,7 +2602,7 @@
         (if (every? #(empty? (:s %)) rvs)
           (let [[s [ex]] (seqv [x])]
             (merge (merge-flags (cons x rvs))
-                   {:e (reduce #(list (if andp 'and 'or) %1 (cnd %2)) (cnd (assoc x :e ex)) rvs) :g :bool :s s}))
+                   {:e (and-or-chain (if andp 'and 'or) (cons (assoc x :e ex) rvs)) :g :bool :s s}))
           (let [b (bind (assoc x :e (cnd x) :g :bool))
                 t (:e b)]
             (merge (merge-flags (cons x rvs))
