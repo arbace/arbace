@@ -3644,6 +3644,8 @@
            :virtual (boolean (:virtual n)) :pure (boolean (:pure n))
            :constexpr (boolean (or (:constexpr n) (:_consteval n)))
            :consteval (boolean (:_consteval n))
+           ;; (review CT2: a generic lambda's call operator, its pattern's lambda-declarator noexcept, lambda-nx?)
+           :lambda-nx (when (:_lambda-nx n) true)
            ;; GNU's always_inline (clang's AlwaysInlineAttr, `alwaysinline` in the IR: inlined at -O0 by LLVM's
            ;; AlwaysInliner, arbace.cpp.inline; P16 (a))
            ;; (CP362 (a), cpp-s5: a consteval constructor, for the code generator, inlined as always_inline (clang emits no
@@ -17536,6 +17538,30 @@
                            k (gen-capture-keys scope nm)]
                        [k (if byref :ref :copy)]))))
 
+(defn- lambda-nx?
+  "Review CT2: whether a lambda's head (its text before the body) declares the call operator noexcept, by the
+  lambda-declarator's noexcept-specifier alone ([expr.prim.lambda.general]/1): read after the parameter clause's own
+  balanced closing parenthesis (a template parameter list skipped), up to a trailing return type, so a `noexcept` of a
+  parameter's type counts not; `noexcept(e)` evaluated as a function's is (noexcept-of)."
+  [scope ^String head]
+  (let [h (str/replace (or head "") #"/\*.*?\*/|//[^\n]*" "")
+        n (count h)
+        ws (fn [k] (loop [k k] (if (and (< k n) (Character/isWhitespace (.charAt h k))) (recur (inc k)) k)))
+        close (fn [i o c] (loop [k (inc i) d 1]
+                            (cond (>= k n) nil
+                                  (= o (.charAt h k)) (recur (inc k) (inc d))
+                                  (= c (.charAt h k)) (if (= d 1) k (recur (inc k) (dec d)))
+                                  :else (recur (inc k) d))))
+        i (str/index-of h "[")
+        j (when i (close i \[ \]))
+        k (when j (ws (inc j)))
+        k (if (and k (< k n) (= \< (.charAt h k))) (some-> (close k \< \>) inc ws) k)
+        e (cond (nil? k) nil
+                (and (< k n) (= \( (.charAt h k))) (some-> (close k \( \)) inc)
+                :else k)
+        rest (when e (let [r (subs h e) a (str/index-of r "->")] (if a (subs r 0 a) r)))]
+    (boolean (when (and rest (re-find #"\bnoexcept\b" rest)) (noexcept-of scope rest)))))
+
 (defn- lambda-expr [ctx n]
   (if (:_glam (first (kids n)))
     (generic-lambda-expr ctx n)
@@ -17583,8 +17609,8 @@
         fid (next-id)
         base-f {:cls id :inline inline? :internal (not inline?) :path (conj path [:cls id]) :scope cs :def-scope cs :linkage :cpp :defaults [] :pos -1}
         ;; (review CT2: the lambda-declarator's noexcept for the code generator's noexcept(e) too, :lambda-nx -- `noexcept(nl())`
-        ;; of `nl = []() noexcept {...}` had been false; the type's :nx stays the checker's)
-        lnx (boolean (re-find #"\)[^(){}\[\]]*\bnoexcept\b(?!\s*\()|\)[^(){}\[\]]*\bnoexcept\s*\(\s*true\s*\)" (str/replace head #"/\*.*?\*/|//[^\n]*" "")))
+        ;; of `nl = []() noexcept {...}` had been false; the type's :nx stays the checker's; lambda-nx?, the declarator's own)
+        lnx (lambda-nx? (:scope ctx) head)
         ;; (cpp-sema-ovl, the checker: a noexcept call operator's type noexcept since C++17, [except.spec]/1; its conversion's too)
         _ (swap! *fns* assoc fid (merge base-f {:id fid :name "operator()" :kind :method :op "()" :lambda-nx lnx
                                                 :ty (cond-> {:k :fn :ret ret :ps ps :va false}
@@ -17780,7 +17806,9 @@
                          :inner (conj (vec (map #(dissoc % :_inv :_invpack :_invtc) pn)) body) :_b (:_b n)}
                   ;; (cpp-tpl2, the checker: its trailing requires-clause, the parser's :_glam :trc)
                   (and (checking?) (:trc glam)) (assoc :trailingRequiresClause (:trc glam))
-                  tr-loc (assoc :_tr-loc tr-loc))
+                  tr-loc (assoc :_tr-loc tr-loc)
+                  ;; (review CT2: the lambda-declarator's noexcept, each specialization's :lambda-nx)
+                  (lambda-nx? (:scope ctx) head) (assoc :_lambda-nx true))
         encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
         inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
         ul? (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f))))))

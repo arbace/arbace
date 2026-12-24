@@ -34939,10 +34939,21 @@ order, not first.
 user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code
 generator too, [temp.deduct.general]/11's "a size that is zero or negative" (`char (*)[sizeof(T) - 4]` of an int, row
 zero-bound-sfinae); elsewhere a zero bound stays GNU's zero-length array. `noexcept(e)` of a call of a lambda reads the
-lambda-declarator's `noexcept` (`:lambda-nx`; row lambda-noexcept, g++'s 0 1 1 0 1 1); the call operator's type stays
-without `:nx` for the code generator, as before. And a trailing return type `decltype(sizeof(T) * 1.5)` is now refused at
-mangling ("a dependent decltype's a FloatingLiteral"), where the base had taken it as `size_t`, which was wrong: a limit,
-the dependent decltype's mangling of a floating literal not written yet.
+lambda-declarator's own noexcept-specifier (`:lambda-nx`, `lambda-nx?`): after the parameter clause's balanced closing
+parenthesis and before a trailing return type, so a `noexcept` of a parameter's type (`void (*p)() noexcept`) counts not;
+`noexcept(e)` evaluated as a function's is (`noexcept(sizeof(int) == 4)`); a generic lambda's specializations carry it from
+their pattern (rows lambda-noexcept, g++'s 0 1 1 0 1 1, and lambda-noexcept-spec, g++'s 1 0 1 1 0 1 and 0 1 0). The call
+operator's type stays without `:nx` for the code generator, as before. And a trailing return type
+`decltype(sizeof(T) * 1.5)` is now refused at mangling ("a dependent decltype's a FloatingLiteral"), where the base had
+taken it as `size_t`, which was wrong: a limit, the dependent decltype's mangling of a floating literal not written yet.
+
+**Two limits the review found, older than this branch** (cpp-concepts-table-1223; built as recommended, not ruled by the
+user). The code generator takes a constexpr variable of a type that is not a literal type, its destructor not constexpr
+(`struct C { ...; ~C() { std::puts(n); } }; constexpr C c{...};`), which is ill-formed ([basic.types.general]/10,
+[dcl.constexpr]/6) and which g++ refuses; it is not refused yet. And a function template whose trailing return type
+`decltype(ar(t))` calls a function template with a deduced return type, its body instantiated while the signature is
+substituted (`template <class T> auto ar(T) { char c[sizeof(T) - 4]; ... }`), crashes the code generator, "PersistentArrayMap
+cannot be cast to Number" at abi/size-align from sema's analyze-node, at this branch's parent as here; g++ gives 7.
 
 **A requires-expression in a template argument is a limit** (cpp-concepts-table-1223; built as recommended, not ruled by
 the user). `typename enable_if<requires { requires NL<T>; }, int>::type = 0` leaves the template viable whatever `NL<T>`:
