@@ -29,6 +29,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/ci/budget.bash"
+. "$root/bin/lib/core/native-floor"   # nf_count, nf_allow, nf_observed, nf_all_kinds (doc/core/SPEC.md §58)
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
@@ -94,6 +95,14 @@ if [ "$fams" = controls ]; then
     case $c in none) w=0 m='no run differs' ;; answer) w=1 m='DIFFERS ci' ;; stop) w=1 m='DIFFERS ci.*status' ;; refuse) w=1 m='FAIL ci: no program judged' ;; most) w=1 m='FAIL ci: .* programs refused, more than one in ten' ;; append) w=1 m='DIFFERS ci .*O_APPEND' ;; below) w=1 m='DIFFERS ci .*grow(' ;; prot) w=1 m='DIFFERS ci .*mprotect' ;; esac
     if [ $st = $w ] && grep -q "$m" "$log"; then echo "   ok   control judge $c"
     else echo "   FAIL control judge $c: status $st, $(tail -1 "$log")"; bad=1; fi
+  done
+  # the native floor's (SPEC §58), on the first file natively: held as recorded, and an image of an emptied template set (its output the
+  # evaluator's, equal) failing by a kind not recorded
+  for c in floor floor-empty; do
+    PATH=$path CRTDIFF_NATIVE_WITHOUT=$([ $c = floor-empty ] && nf_all_kinds) CORE_KERNEL_WORK=$root/.tmp/core-kernel/crt-diff-controls "$0" --roads native --family "$cf" --seeds "$cs" > "$log" 2>&1; st=$?
+    if [ $c = floor ] && [ $st = 0 ] && grep -q 'ok   floor native: ' "$log"; then echo "   ok   control floor: held"
+    elif [ $c = floor-empty ] && [ $st = 1 ] && grep -q 'no run differs' "$log" && grep -q 'FAIL floor native: .*a kind not recorded' "$log"; then echo "   ok   control floor-empty: equal, and caught by a kind not recorded"
+    else echo "   FAIL control $c: status $st, $(grep -m1 'FAIL\|DIFFERS' "$log" | cut -c1-200)"; bad=1; fi
   done
   if [ -n "${CRTDIFF_C_FROM:-}" ]; then
     if [ -e "$trap_d/called" ]; then echo "   FAIL control no-python3: python3 was called: $(head -1 "$trap_d/called")"; bad=1
@@ -186,7 +195,11 @@ if [ $((drops * 10)) -gt $((drops + kept)) ]; then echo "   FAIL crt-diff: $drop
 head -n "$dear" "$cw/list.tsv" > "$cw/dear.tsv"
 if want_road native; then
   awk -F'\t' 'FNR == NR { d[$1]; next } $2 == "ok" && $1 in d { print $1 }' "$cw/dear.tsv" "$cw/units.tsv" > "$cw/ok"; rm -f "$cw"/nodes/*.img
-  arbace_tool -p "$root/test" -m arbace.kernel.native emit-list "$cw/nodes" "$cw/ok" --isa $isa --regs off > "$cw/log/native" 2>&1 < /dev/null
+  rm -f "$cw"/log/native.*.report
+  # (CRTDIFF_NATIVE_WITHOUT=KIND,...: each image emitted without those kinds, the floor's control)
+  if [ -n "${CRTDIFF_NATIVE_WITHOUT:-}" ]; then
+    while read -r id; do arbace_tool -p "$root/test" -m arbace.kernel.native emit "$cw/nodes/$id.core" "$cw/nodes/$id.img" --isa $isa --regs off --without "$CRTDIFF_NATIVE_WITHOUT" < /dev/null; done < "$cw/ok" > "$cw/log/native" 2>&1
+  else arbace_tool -p "$root/test" -m arbace.kernel.native emit-list "$cw/nodes" "$cw/ok" --isa $isa --regs off > "$cw/log/native" 2>&1 < /dev/null; fi
 fi
 if want_road aot; then
   g=$cw/aot; rm -rf "${g:?}"; mkdir -p "$g/mod/progs" "$g/s"
@@ -238,7 +251,7 @@ for r in ${roads//,/ }; do
   while read -r id s f; do
     st=$(awk -F'\t' -v i="$id" '$1 == i { print $2 " " $3 }' "$cw/units.tsv")
     case ${CRTDIFF_FAULT:-} in refuse) st="refused planted" ;; most) [ "$s" = 1 ] || st="refused planted" ;; esac
-    case $r in ci) c="$cirun --signals $cw/nodes/$id.nodes" ;; eval) c="$flat_exe --signals $cw/nodes/$id.core" ;; native) c="$flat_exe --signals --native $cw/nodes/$id.img $cw/nodes/$id.core" ;; aot) c="$cw/exe/$id.aot --signals" ;; *) echo "core-kernel crt-diff: no road $r" >&2; exit 2 ;; esac
+    case $r in ci) c="$cirun --signals $cw/nodes/$id.nodes" ;; eval) c="$flat_exe --signals $cw/nodes/$id.core" ;; native) c="$flat_exe --signals --native $cw/nodes/$id.img --native-report $cw/log/native.$id.$s.report $cw/nodes/$id.core" ;; aot) c="$cw/exe/$id.aot --signals" ;; *) echo "core-kernel crt-diff: no road $r" >&2; exit 2 ;; esac
     if [ "$r" != aot ] && [ "${st%% *}" != ok ]; then case $st in "refused "*|"not-yet "*|"unresolved "*) v=refused ;; *) v=differs st="fault: ${st:-no row}" ;; esac; printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$s" "$f" "$v" "$st" >> "$cw/rows.tsv"
     elif [ "$r" = native ] && [ ! -s "$cw/nodes/$id.img" ]; then printf '%s\t%s\t%s\tdiffers\tfault: no image\n' "$r" "$s" "$f" >> "$cw/rows.tsv"
     elif [ "$r" = aot ] && [ ! -x "${c%% *}" ]; then printf '%s\t%s\t%s\tdiffers\tfault: no build\n' "$r" "$s" "$f" >> "$cw/rows.tsv"
@@ -276,6 +289,19 @@ done
 for r in $none; do echo "   FAIL $r: no program judged"; done
 few=$(awk -F'\t' '{ n[$1]++ } $4 == "refused" { m[$1]++ } END { for (r in m) if (m[r] < n[r] && m[r] * 10 > n[r]) print "   FAIL " r ": " m[r] " of " n[r] " programs refused, more than one in ten" }' "$cw/rows.tsv")
 [ -z "$few" ] || echo "$few"
+# the native road's floor (SPEC §58): its runs' reports summed, held to ["random crt-diff native" :ISA ...] of test/core/native-floor.edn on
+# this host's ISA, a kind not recorded, a function not native or none entered a fault; with no record, the line it would record in
+# $cw/native-floor.observed, read before it is recorded (bin/core-kernel native-floor renew --rise)
+floorbad=
+if want_road native; then
+  reps=(); for p in "$cw"/log/native.*.report; do [ -f "$p" ] && reps+=("$p"); done
+  if [ ${#reps[@]} = 0 ]; then echo "   FAIL floor native: no report of any run"; floorbad=1
+  elif ! l=$(nf_count "${reps[@]}"); then echo "   FAIL floor native: $l"; floorbad=1
+  elif v=$(nf_allow "crt-diff native" "$l" "$cw/native-floor.observed"); then echo "   ok   floor native: $l: $v"
+  else echo "   FAIL floor native: $l: $v"; floorbad=1
+    case $v in "no record"*) nf_observed "crt-diff native" "$l" >> "$cw/native-floor.observed" ;; esac
+  fi
+fi
 n=$(awk -F'\t' '$4 == "differs"' "$cw/rows.tsv" | wc -l)
 say "$([ "$n" = 0 ] && echo "no run differs" || echo "$n runs differ")"
-[ "$n" = 0 ] && [ -z "$none" ] && [ -z "$few" ] && [ "$lost" = 0 ]
+[ "$n" = 0 ] && [ -z "$none" ] && [ -z "$few" ] && [ "$lost" = 0 ] && [ -z "${floorbad:-}" ]
