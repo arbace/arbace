@@ -397,6 +397,30 @@
 (deftest struct-conditional-run
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/struct-conditional-run.c"))))
 
+;; c-words-1224 (adfca's programs, gcc 15.2's answers): words ci took and dropped without a word, each program run by bin/ci run (the
+;; builder, the link, tools/cirun) and checking itself, then under its mutant (CI_WORDS_MUTANT), which must fail it: the link's
+;; symbols (link-syms.c: etext, end, __executable_start, ... at 0), an object nothing defines refused by name under bin/ci run's own
+;; link id (nowhere.c; its mutant: the link unbound, the run faults at 0)
+
+(defn- words-run
+  "bin/ci run FILE under CI_WORDS_MUTANT=M (nil: none): [status output] (stdout and stderr, the tools' warnings dropped)."
+  [m f]
+  (let [pb (ProcessBuilder. ^java.util.List ["bash" "-c" (str "bin/ci run " f " 2>&1; echo status $?")])
+        _ (when m (.put (.environment pb) "CI_WORDS_MUTANT" m))
+        _ (.directory pb (java.io.File. ^String (System/getProperty "user.dir")))
+        o (let [p (.start pb) o (slurp (.getInputStream p))] (.waitFor p) o)
+        ls (remove #(re-find #"^(Reflection warning|Auto-boxing|.*recur arg for primitive)" %) (str/split-lines o))]
+    [(last ls) (str/join "\n" (butlast ls))]))
+
+(deftest words-link-run
+  (is (= "status 0" (first (words-run nil "test/c/judge/words/link-syms.c"))))
+  (is (not= "status 0" (first (words-run "linksyms" "test/c/judge/words/link-syms.c"))) "mutant linksyms")
+  (let [[st out] (words-run nil "test/c/judge/words/nowhere.c")]
+    (is (= "status 1" st))
+    (is (str/includes? out "refused (link-unresolved): the link: 1 object that neither the program nor musl defines (nowhere)") out))
+  (let [[st out] (words-run "linkid" "test/c/judge/words/nowhere.c")]
+    (is (not (str/includes? out "(nowhere)")) "mutant linkid")))
+
 ;; queue 838 (after-tag 59): C23 6.7.7.3p2's constraint, as gcc 15.2's c-decl.cc diagnoses it: a variably modified object,
 ;; typedef or member at file scope, a block-scope extern one, a block-scope static or thread-local object of variable size,
 ;; each refused by the checker on its line (the 2898b8cb8 checker refused none: the builder's "incomplete" or nothing);

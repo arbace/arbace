@@ -292,7 +292,7 @@
   [k a]
   (when (and a (> (long a) 16))
     (when (> (long a) 0x400000)
-      (throw (ex-info (str "ci: unsupported: a function aligned to " a " bytes (at most 4194304 here)") {:unsupported true})))
+      (refuse :by-design "a function aligned to " a " bytes: ci places a function at most 4194304-aligned (its address crt.Text + 16 * id, SPEC §14)"))
     (.put ^HashMap (:fn-align *p*) k a)))
 
 (defn fn-id
@@ -1398,6 +1398,21 @@
                   (refuse :builder "an enclosing function's local kept outside memory: " (:name e)))))
             (reverse (range (count states)))))))
 
+(def ^:private linker-symbols
+  "c-words-1224: the symbols GNU ld's default script defines (PROVIDE: elf_x86_64.x's __executable_start, etext, _etext, __etext,
+  edata, _edata, __bss_start, end, _end), at ci's places for them (go/arbace/crt's regions, SPEC §12.1): the text's start (crt.Text,
+  below every function), its end (crt.Rodata0, above every function and label), and the static data's end (crt.Heap, above every
+  static; ci keeps no .bss apart, so edata and __bss_start are the end too). An object no unit defines of one of these names is
+  placed there, where 0 was taken without a word (gcc's: non-zero, `&z < end`, `(char *) main < etext`)."
+  {"__executable_start" 0x400000 "etext" 0x1000000 "_etext" 0x1000000 "__etext" 0x1000000
+   "edata" 0x100000000 "_edata" 0x100000000 "__bss_start" 0x100000000 "end" 0x100000000 "_end" 0x100000000})
+
+(defn undefined-at
+  "The (at IDX ADDR) of an object of key k no unit defines: a linker symbol's place, else 0 (a weak reference's, or one
+  arbace.c.runtime's check-unresolved refuses). CI_WORDS_MUTANT=linksyms: 0 for all."
+  [ix k]
+  (list 'at ix (or (when-not (= "linksyms" (System/getenv "CI_WORDS_MUTANT")) (when (string? k) (linker-symbols k))) 0)))
+
 (defn- global-obj-idx
   "A file-scope object's (or a block-scope extern's) static index: allocated by the program's linking
   (arbace.c.build/link), else here with its declared type."
@@ -1414,7 +1429,7 @@
     (or (.get ^HashMap (:statics *p*) [:obj k])
         ;; not defined by any unit: a weak reference's (address 0), or one the linker defines
         (let [i (static-idx [:obj k] (max 1 (or (try (size-of t) (catch Exception _ nil)) 1)) (obj-align e t) false)]
-          (.add ^ArrayList (:undefined *p*) (list 'at i 0))
+          (.add ^ArrayList (:undefined *p*) (undefined-at i k))
           i)))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -7305,7 +7320,7 @@
                           (or (.get statics [:obj k])
                               (do (when (nil? size) (throw (ex-info (str "ci link: " err) {})))
                                   (let [ix (static-idx [:obj k] size align false)]
-                                    (.add undefined (list 'at ix 0))
+                                    (.add undefined (undefined-at ix k))
                                     ix))))
           lines-from (HashMap.) inits-from (HashMap.) ; *link-from*'s: a line's table, and an initializer's by its index
           init-from! (fn [t] (when (and *link-from* t) (.put inits-from (.size inits) t)))
