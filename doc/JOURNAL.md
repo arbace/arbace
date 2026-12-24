@@ -3834,3 +3834,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - The row test/cpp/codegen/sysvabi-flexible-array, crossed with clang++'s object both ways: right with the cure, wrong without. The sixteen sysvabi samples pass on the merged tree, the other fifteen digests unmoved.
 - **C needs nothing:** gcc 15.2's C, unlike g++, passes such a structure in registers. The one road of C that meets gcc's objects is c2r's object shape, and rustc has it as gcc's C does: a fixture of the oracle tier, test/core/kernel/object-flexible, linked with a harness of gcc's and equal.
 - Read by the main session.
+
+## 2026-12-24 11:20 UTC: Java's reader: a loop's pattern variable is in scope after the loop again (java-loop-pattern-1224)
+
+- **Red on main since java-layout-1224:** after `while (!(q instanceof T m)) { }` Java keeps `m` in scope. The reader converted the rest of the block with the scope from before the loop and came out right only because an unknown local was written by its bare name; that branch made the fallback a refusal, so valid Java was refused, the reader's own sample test/repr/java/PrintSyntax.java among it. Found by cr10-compiled-1224's `attach check`, three Java rows of 305. The landing's light checks had not read that sample.
+- **The cure:** the tests' patterns are made first, in their order, and each later test and the rest of the block are converted in the scope they leave. The 23 sample files equal javac's forms again (none did on main), 29 of 29 units match; four such loops print what Java 26 prints, from the forms and from the text printed anew.
+- **Left, refused by name:** such a loop whose test calls a method or reads a field, when its variable is used afterwards; before java-layout-1224 it gave forms with an unbound name. In jdk26u's sources one loop of the kind was found by text (XWindow.java 309, a local), the others are javac's own tests. Its cure is in java-refs-1224.
+- Not run: `bin/repr-java check` and test/repr/java/layout.bash; the final proofs' rows 4.17 and 4.26 hold java-layout-1224's other refusals to the larger corpora.
+- Read by the main session.
