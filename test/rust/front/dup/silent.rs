@@ -664,6 +664,8 @@ struct X;
 impl T1 for X { fn m1<'b>(x: &'b u8) -> &'b u8 { x } fn m2<'a, 'b>(x: &'a u8, y: &'b u8) -> &'a u8 { x } fn m3<'b: 'b>(x: &'b u8) {} fn m4<'a>(x: &'a u8, y: &'a u8) {} fn m5(x: &u8) {} fn m6<'x>(x: &'x u8) where 'x: 'x {} fn m7<'a>(x: &'a u8) {} type O<'b> = &'b u8; }
 trait T1 { fn m1<'a>(x: &'a u8) -> &'a u8; fn m2<'a>(x: &'a u8, y: &u8) -> &'a u8; fn m3<'a: 'a>(x: &'a u8); fn m4(x: &u8, y: &u8) where Self: Sized; fn m5<'a>(x: &'a u8); fn m6<'a: 'a>(x: &'a u8); fn m7(x: &u8); type O<'a>; }
 fn main() {}
+trait L1 { fn m<'a>(x: &'a i32) -> i32; fn n<'a, 'b>(x: &'a i32, y: &'b i32); fn o(x: &i32); fn q<'a>(x: &'a i32) -> &'a i32; } struct L;
+impl L1 for L { fn m<'a, 'b>(x: &'a i32) -> i32 { *x } fn n(x: &i32, y: &i32) {} fn o<'a, 'b, 'c>(x: &'a i32) {} fn q<'z>(x: &'z i32) -> &'z i32 { x } }
 //# silent4-operands-refused
 // rf: bodies
 // rf: lines
@@ -761,4 +763,28 @@ fn a6(p: Result<u8, [Z; 2]>) -> u8 { let Ok(x) = p; x }
 fn a7(p: Result<u8, [Z; 0]>) -> u8 { let Ok(x) = p; x } //~ E0005
 fn a8(p: Result<u8, Box<Z>>) -> u8 { let Ok(x) = p; x } //~ E0005
 fn a9(p: Result<u8, &Z>) -> u8 { let Ok(x) = p; x } //~ E0005
+fn main() {}
+//# silent4-returns-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn a() -> i32 { 1 } fn b() -> i32 { 2 } unsafe fn u() -> i32 { 3 } fn i2(x: i32) -> i32 { x }
+fn a1() { let d = |x: bool| { if x { return a; } return b; }; d(true); } //~ E0308
+fn a2() { let d = |x: bool| { if x { return a; } b }; d(true); } //~ E0308
+fn a3() { let d = |x: bool| { if x { return a as fn() -> i32; } return b; }; d(true); }
+fn a4() { let d = |x: bool| -> fn() -> i32 { if x { return a; } return b; }; d(true); }
+fn a5() { let d = |x: bool| if x { a } else { b }; d(true); }
+fn a6() { let d = |x: bool| { if x { return a; } return u; }; d(true); } //~ E0308
+fn a7() { let d = |x: bool| { if x { return a; } return i2; }; d(true); } //~ E0308
+fn a8() { let d = |x: bool| { if x { return a; } a }; d(true); }
+fn a9() { let d = |x: bool| { if x { return |y: i32| y; } |y: i32| y + 1 }; d(true); } //~ E0308
+fn b1() { let d = |x: bool| { if x { return |y: i32| y; } return |y: i32| y + 1; }; d(true); } //~ E0308
+fn b2(x: bool) { let d = loop { if x { break a; } break b; }; d(); } //~ E0308
+fn b3(x: bool) { let d = 'l: { if x { break 'l a; } b }; d(); } //~ E0308
+fn b4() { let d = |x: bool| { if x { return &[1, 2][..]; } return &[1]; }; d(true); }
+fn b5() { let d = |x: bool| { if x { return &[1, 2]; } return &[1]; }; d(true); } //~ E0308
+fn b6() { let d = |x: bool| { if x { return a; } return b as fn() -> i32; }; d(true); } //~ E0308
+fn b7() { let d = |x: bool| { if x { return None; } return Some(a); }; d(true); }
+fn b8() { let d = |x: bool| { if x { return Some(b); } return Some(a); }; d(true); } //~ E0308
+fn b9() { let d = |x: bool| match x { true => return a, false => b }; d(true); } //~ E0308
 fn main() {}
