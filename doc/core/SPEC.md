@@ -36196,12 +36196,15 @@ outside a requirement what g++ builds is built (the sample new-undeletable). g++
 (`n::is` counted as the befriended `::is`) and a friend class by its name. A friend function is known by its scope, the namespace or the class whose
 member it names, by being a template or not, by its parameter types, or for a template its function type with the template parameters by
 position ([temp.over.link]/7), resolved where each is declared, so that `Q` and `A::Q`, `size_t` and `std::size_t`, a typedef, `X` and `n::X`,
-`auto f(T) -> bool` and `bool f(T)`, and in a class template's specialization `V` and `int`, are one (the text where a type does not resolve), and by
+`auto f(T) -> bool` and `bool f(T)`, `-> decltype(t.x)` and `-> decltype(u.x)` (the function's parameters by position too), and in a class
+template's specialization `V` and `int`, are one (the text where a type does not resolve), and by
 the specialization a template-id names (`friend bool z<>(A)`, whose `<>` the tree does not keep, read from the text). A friend constructor,
 destructor or conversion function is that member alone. A friend defined in the class is that definition's function, of a class template's
 specialization that specialization's ([temp.friend]/4). A friend class is the class its name names at the friend declaration: a class template's
 specialization, `friend struct D<int>`, and in B<int> `friend struct M<T>`, that one alone; `friend F;` of a template parameter, the argument's
-class; `friend GG;` of a typedef, its class. An unqualified elaborated name that names no class yet declares one of the innermost enclosing
+class; `friend GG;` of a typedef, its class. An unqualified elaborated name is looked up in the innermost enclosing namespace alone, with its
+inline namespaces, never past it ([basic.lookup.elab]): `class F; namespace n { class C { friend class F; }; class F ... }` befriends n::F, not ::F;
+one that names no class there yet declares one of the innermost enclosing
 namespace ([namespace.memdef]/3), never `m::S` and never an S declared later in an inline namespace of it, which both compilers deny; one that names
 a class already declared in such an inline namespace is that class (clang++ 23 says yes there, g++ 15.2 no; Arbace as clang++, a32a's b/h2). A
 friend qualified by `::` alone, `friend int ::is(T)`, `friend bool (::is)(T)` or with a comment after the qualifier, which the tree does not keep, is

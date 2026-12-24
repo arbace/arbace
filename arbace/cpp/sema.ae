@@ -12831,12 +12831,22 @@
 
 (defn- cx-friend-class-of
   "a32a's review of 206aeb9495: the class a friend class declaration `k` (no function) names in the class scope `cs`, its id, when
-  its type resolves there to a class no template parameter makes dependent; else nil."
+  its type resolves there to a class no template parameter makes dependent; else nil. An unqualified elaborated name, `friend class
+  F;`, is looked up in the innermost enclosing namespace alone, with its inline namespaces, never past it ([namespace.memdef]/3,
+  [basic.lookup.elab]; a32a's second reading, v2/c6: not ::F where n::F is declared later): nil when that namespace holds none yet."
   [cs k]
   (when-let [qt (get-in k [:type :qualType])]
-    (try (let [u (some-> (resolve-type cs (str/trim (str/replace (str qt) #"^\s*(?:class|struct|union)\s+" ""))) abi/unq)]
-           (when (and (map? u) (abi/class? u) (not (cx-dependent-type? u))) (:id u)))
-         (catch arbace.lang.ExceptionInfo _ nil))))
+    (let [bare (str/trim (str/replace (str qt) #"^\s*(?:class|struct|union)\s+" ""))
+          ns (loop [s cs] (cond (nil? s) nil (= :ns (:kind s)) s (#{:class :tparams} (:kind s)) (recur (:parent s)) :else nil))]
+      (if (and ns (re-find #"^\s*(?:class|struct|union)\s" (str qt)) (re-matches #"[A-Za-z_]\w*" bare))
+        (let [in-ns (fn in-ns [s]
+                      (or (some (fn [e] (when (= :type (:e e)) (let [u (abi/unq (:ty e))] (when (and (map? u) (abi/class? u)) (:id u)))))
+                                (.get ^java.util.HashMap (:names s) bare))
+                          (some (fn [u] (when (cx-inline-ns? u) (in-ns u))) (:usings s))))]
+          (in-ns ns))
+        (try (let [u (some-> (resolve-type cs bare) abi/unq)]
+               (when (and (map? u) (abi/class? u) (not (cx-dependent-type? u))) (:id u)))
+             (catch arbace.lang.ExceptionInfo _ nil))))))
 
 (defn- cx-friend-class-ns!
   "Queue 502 (the checker): a friend class declaration `k` of class `id` (its scope `cs`; `fd` nil): an unqualified
