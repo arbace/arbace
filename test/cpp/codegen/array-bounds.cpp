@@ -43,4 +43,9 @@ void run() {
   printf("%d %d %d %d %d %d\n", r, mv<int>[1][0], tq<char, int>[2].b, count, qs[2].a, m3[2][0]);
 }
 }
-int main() { redeclared::run(); members::run(); lists::run(); }
+namespace references {
+extern int a[]; int (&ra)[] = a; int a[] = {1, 2, 3}; int k[] = {4, 5}; int (&r)[] = k; const int (&cr)[] = k; int (&&rr)[] = static_cast<int (&&)[2]>(k);
+int f(int (&)[]) { return 1; } int f(...) { return 2; } int g(const int (&)[]) { return 1; } int g(int (&)[]) { return 2; }
+void run() { int l[2] = {8, 9}; int (&lr)[] = l; printf("%d %d %d %d %d %d %d\n", ra[2], r[1], cr[1], rr[0], lr[1], f(l), g(k)); }
+}
+int main() { references::run(); redeclared::run(); members::run(); lists::run(); }
