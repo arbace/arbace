@@ -1005,8 +1005,21 @@ flat_row() {
 # changed, must give another run than ci's
 run_flat_sample() {
   local rc=0 n=0 bad=0 ci core r k st dir=$root/test/core/kernel t u w ci2 co2
-  arbace_tool -p "$root/test" -m arbace.kernel.flat check "$root" || rc=1
+  local fnames=$work/flat-names m says; rm -rf "$fnames"
+  arbace_tool -p "$root/test" -m arbace.kernel.flat check "$root" "$fnames" || rc=1
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
+  # what a unit may not say (test/core/kernel/flat-names.edn, SPEC.md §12.19): the evaluator's loader refuses each edited unit by the
+  # row's words, before a line is written; a row's mutant takes it
+  while IFS=$'\t' read -r k m says; do
+    r=$("$flat_exe" "$fnames/$k.core" 2>&1 < /dev/null); st=$?; n=$((n + 1))
+    if [ $st = 70 ] && [[ $r = "flatrun: internal: "*"$says"* ]]; then echo "   ok   names $k: the evaluator: $(head -1 <<< "${r#flatrun: internal: }")"
+    else echo "   FAIL names $k: the evaluator took it or said another thing: status $st: $(head -1 <<< "$r" | cut -c1-200)"; bad=$((bad + 1)); fi
+    [ "$m" = - ] && continue
+    r=$(timeout 20 "$flat_exe" --mutate "$m" "$fnames/$k.core" 2>&1 < /dev/null); st=$?; n=$((n + 1))
+    if [[ $r != *"$says"* ]]; then echo "   ok   control $m: $k is taken (status $st)"
+    else echo "   FAIL control $m: $k is still refused: $(head -1 <<< "$r" | cut -c1-200)"; bad=$((bad + 1)); fi
+  done < "$fnames/names.tsv"
+  [ $n -ge 20 ] || { echo "   FAIL names: $n rows on the evaluator"; bad=$((bad + 1)); }
   ci=$(flat_one --nodes "$dir/c-sample.nodes" 60 | cut -f1-4)
   core=$(flat_one "$dir/c-sample.core" 60 | cut -f1-4)
   n=$((n + 1))
@@ -1046,8 +1059,11 @@ run_flat_sample() {
   # -1) too, and the masked ones are 2 (7 by 259 and 254 by 255 at i8, 7 by 2^32 + 3 at i32, the remainder of 7 by 261 at i8)
   # sx/ (c-left-3-1223): a jump out of a statement expression leaves it (a return, a goto, one in another's, a loop's step): 5
   # fcv-flags (op-fcv-1223): what a conversion between floating formats raises, 0 or the first line that differs
-  for u in "$dir"/udiv/*.nodes "$dir"/sdiv/*.nodes "$dir"/sx/*.nodes "$dir/fcv-flags.nodes"; do
-    w=136; case $u in *-masked.nodes) w=2 ;; */sx/*) w=5 ;; */fcv-flags.nodes) w=0 ;; esac
+  # param-mem (engine-silent-1224): a parameter of each scalar type in memory, whose type the table of names must know
+  # exe/ops: its switches with no default (:default 0), which the check of jumps must take; its status alone, since its line of floats
+  # reads the flags, which ci's arithmetic does not keep (test/c/divergences.edn)
+  for u in "$dir"/udiv/*.nodes "$dir"/sdiv/*.nodes "$dir"/sx/*.nodes "$dir/fcv-flags.nodes" "$dir/param-mem.nodes" "$dir/../exe/ops.nodes"; do
+    w=136; case $u in *-masked.nodes) w=2 ;; */sx/*) w=5 ;; */fcv-flags.nodes|*/param-mem.nodes) w=0 ;; */ops.nodes) w=41 ;; esac
     ci2=$(flat_one --nodes "$u" 60 | cut -f1); co2=$(flat_one "${u%.nodes}.core" 60 | cut -f1); n=$((n + 1))
     if [ "$ci2" = "$w" ] && [ "$co2" = "$w" ]; then echo "   ok   ${u#"$dir"/}: status $w on ci and on the evaluator"
     else echo "   FAIL ${u#"$dir"/}: ci's status $ci2, the evaluator's $co2, $w wanted"; bad=$((bad + 1)); fi
@@ -2384,7 +2400,7 @@ emitters-x16-address|ok|w 08dffe09 (ldarb (reg w9) (mem (reg x16)));$ret"
 # The 23 records kernel-records-1223 renewed (c-static-order-1223's ruling), each by the builder's changes since it was made,
 # read in its diff after the statics and functions were renumbered by name (the link's order) and each `vol` taken away: a
 # record whose .nodes differ in anything else is a finding to rule, not a renewal.
-nat_records="c-sample native-ldconv native-shape native-yield native-many native-oob native-wheld native-wlstack native-wlimbs native-agg native-cut native-known atomic-sample fcv-flags native-smem native-depth native-map native-x87a native-x87fix native-x87u native-x87u2 pass-sample native-wframes native-sample native-entry native-wcalls native-big native-wret native-va native-temps volatile-sample regs-bench regs-sample native-ldrand native-null native-ro native-fptr native-fenv"
+nat_records="c-sample native-ldconv native-shape native-yield native-many native-oob native-wheld native-wlstack native-wlimbs native-agg native-cut native-known atomic-sample fcv-flags param-mem native-smem native-depth native-map native-x87a native-x87fix native-x87u native-x87u2 pass-sample native-wframes native-sample native-entry native-wcalls native-big native-wret native-va native-temps volatile-sample regs-bench regs-sample native-ldrand native-null native-ro native-fptr native-fenv"
 nat_records_rows() {
   local dir=$1 d=$2/records f e="" built=""
   nat_rec_n=0; nat_rec_bad=0
