@@ -2740,12 +2740,18 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   of the core's emitter (flatrun --native) counts too: a back edge's poll that runs out yields to Go (CR12-P9), and that yield is
   its `pollBudget` back edges (16384), each counted against the budget as the interpreter counts its own (`ci.BackEdges`), so a
   native spin is preempted after as many back edges as an interpreted one (atomic-spin-1223: a C11 spin on `atomic_load` and an
-  `atomic_flag` lock held across a call ended on every route but the native one). `CI_BACKEDGES=off` counts none, the control:
+  `atomic_flag` lock held across a call ended on every route but the native one). An exit that is no yield (a call of a native
+  function of ci's, a step) takes 3 of them from the next entry's count while a thread or a timer could run, so a spin that leaves the image each turn
+  yields as well. What the count's register had counted since the entry is lost at
+  an exit, so with k back edges between two exits (fewer than 16384) it yields after about (16384 - k) / 3 exits: some 5500 for a loop
+  whose every turn exits, some 22 million back edges, 0.05 to 0.2 s, at the worst, k near 8192. That yield counts as 16384 back edges
+  too, here and for `CI_BACKEDGES_FAULT`, whatever ran (native-poll-1224: each entry began the count again, and `while (!stop)
+  feclearexcept(63);` in a thread never let main run). `CI_BACKEDGES=off` counts none, the control:
   test/core/kernel/spin-atomic.c's spins (`bin/core-kernel native-sample --only spin`, on the evaluator and natively) end under
   the count; without it, `CI_BACKEDGES_FAULT=N` ends a run by a named fault once N times `EdgeTurns` back edges went uncounted
   while a thread or a timer could run (SIGALRM's 142, "a spin past its budget: M back edges uncounted"), so each control says why
   it ended rather than meeting a timeout; every case that waits on another thread or a signal is controlled on both routes (a
-  leaf's spin has its call, an uncontended CAS loop nothing to wait for). The limits:
+  leaf's spin has its call, an uncontended CAS loop nothing to wait for), and the two that leave the image also with their exits uncounted (`--native-yield-state exits`). The limits:
   `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux
   keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
@@ -2833,6 +2839,14 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   emulators alone (emu-protect-1223: crt the one keeper of the pages' protection, emu's fetch asks X): no access of crt's
   reads it, so a C program's answers are the same with it and without, a mapping split where only `PROT_EXEC` changes included
   (mprotect-exec-run).
+- **Where `mmap` maps** (native-windows-1223; mmap-side-by-side-run): an anonymous mapping of under 64 MiB with no address
+  asked goes beside the one before it, in the lowest hole an unmapping left that holds it, or after the last; its bytes are
+  zeros either way. Private neighbours of one protection are one slab to crt, as they are one VMA to Linux; a shared one stays by itself, as
+  each is an object of its own there (an `mremap` across two is `EFAULT`). So an
+  access that overruns one mapping may land in the next, as on Linux, where until then a page nothing was mapped in lay between
+  any two and the access was a fault. `CI_MMAP_APART=1` maps as before (each by itself, that page after it), for a run
+  that looks for such overruns: the 30 or so programs of test/c/run that map or protect pages answer the same both ways.
+  Hosts other than Linux always map so.
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
   stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
   thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to

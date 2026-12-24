@@ -22,7 +22,7 @@
 set -uo pipefail
 # the controls' mutant is set only by the control loop below, for its own runs (820's review, L2): an exported one never reaches
 # the corpus's emission or the fixtures'
-unset DIRECT_EH_MUTANT
+unset DIRECT_EH_MUTANT DIRECT_BAR_KNOWN DIRECT_BAR_WHOLE
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
@@ -49,7 +49,10 @@ else cat "$lw/mods/modules.tsv"; fi > "$lw/modules.tsv"
 # a named run fails each module it did not judge, by its name (judges-named-1223, bin/lib/core/named.bash)
 [ -z "$only" ] || named_unjudged "core.kernel llvm-direct" "$only" <(cut -f1 "$lw/modules.tsv") || exit 1
 t0=$(date +%s)
-(cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$lw" "$lw/modules.tsv" "$th") || rc=1
+# a whole run (no --only) holds the bar's list's rows of its corpora whole: one it did not reach is stale (bar-verdicts)
+# (a tx corpus is whole only under LLVMI_TX_ALL: else bin/llvmi modules takes tx-sample.txt's modules alone)
+whole=; [ -n "$only" ] || whole=$(tr , '\n' <<< "$corpora" | { if [ -n "${LLVMI_TX_ALL:-}" ]; then cat; else grep -v '^tx-' || true; fi; } | sed 's/$/./' | tr '\n' , | sed 's/,$//')
+(cd "$root" && DIRECT_BAR_WHOLE=$whole arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$lw" "$lw/modules.tsv" "$th") || rc=1
 t1=$(date +%s)
 
 # llvm_run1 ID BUDGET EXE MODE... : bin/core-kernel's run of one program as bin/llvmi's run1 does it (LLVM_FILE the program,
@@ -174,7 +177,7 @@ fx867="$fx867 llvm-sext-va llvm-hex llvm-bundle-ok"
 # llvm-silent-1224 (R1, R2): llvm-prefix.ll (prefix data) and llvm-bundle.ll (clang.arc.attachedcall), which both roads had taken
 # dropping them, refused by name: direct/prefix and direct/bundle, and by the composed path's lowering prefix and bundle
 for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867 $fxend $dlsil llvm-prefix llvm-bundle llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-as270-gep llvm-as270-load llvm-as270-attr llvm-fp128-const llvm-composed-link llvm-fp-float-hex llvm-fp-float-spell llvm-fp-float-over llvm-fp-float-under; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
-(cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
+(cd "$root" && DIRECT_BAR_WHOLE=llvm- arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
 fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output and error output each judged
   local f=$1 side=$2 st key rec; shift 2
   local o=$fx/$f.$side want=$fx/$f.want
@@ -318,5 +321,72 @@ for m in no-flag-test:llvm-eh-catch,llvm-eh-nested drop-cleanup:llvm-eh-cleanup,
     done
   done
 done
+# the bar's verdict (judges-named-3-1223, arbace.kernel.llvm.emit's bar-verdicts, built as recommended, not ruled by the user): a
+# mismatch fails the verb unless test/core/kernel/llvm-direct-bar.tsv records it with its count and its first problem's class, a
+# module refused on the composed path unless it is recorded refused with its class, a recorded module with neither now is stale,
+# and so is a recorded module of a corpus run whole that the run did not reach (DIRECT_BAR_WHOLE); the list is checked before any
+# emission. The controls, on llvm-wide.ll (DIRECT_BAR_KNOWN each one's own list; bar-weak inverts the direct fragment's first
+# function's :weak for the bar alone, bar-weak-2 its first two) and on llvm-composed-link.ll (its composed link refused by design)
+bx=$lw/bar-controls; mkdir -p "$bx"
+wide=$root/test/core/kernel/llvm-wide.ll clink=$root/test/core/kernel/llvm-composed-link.ll
+bar_control() { # NAME WANT(fail|pass|refuse) WORDS MUTANT KNOWN-ROWS LIST-ROWS [WHOLE]: KNOWN-ROWS and LIST-ROWS printf's text
+  local d=$bx/$1 st; rm -rf "$d"; mkdir -p "$d"
+  printf "$5" > "$d/known.tsv"; printf "$6" > "$d/list.tsv"
+  (cd "$root" && DIRECT_EH_MUTANT=$4 DIRECT_BAR_KNOWN=$d/known.tsv DIRECT_BAR_WHOLE=${7:-} arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$d" "$d/list.tsv" 1) > "$d/direct.log" 2>&1; st=$?
+  if [ "$2" = refuse ]; then
+    if [ $st != 0 ] && [ ! -f "$d/direct.tsv" ] && grep -qF "$3" "$d/direct.log"; then echo "   ok   the bar's control $1: refused before the emission ($(grep -F "$3" "$d/direct.log" | head -1 | sed 's|.*/||' | cut -c1-120))"
+    else echo "   FAIL the bar's control $1: not refused before the emission (status $st$( [ -f "$d/direct.tsv" ] && echo ", direct.tsv written"))"; rc=1; fi
+    return
+  fi
+  if [ "$(awk -F'\t' '$2 != "pass"' "$d/direct.tsv" 2>/dev/null | wc -l)" != 0 ] || [ ! -s "$d/direct.tsv" ]; then echo "   FAIL the bar's control $1: a module not emitted ($(grep -v warning "$d/direct.log" | tail -1 | cut -c1-120))"; rc=1
+  elif ! grep -qF "$3" "$d/direct.log"; then echo "   FAIL the bar's control $1: no line \"$3\" ($(grep -v warning "$d/direct.log" | grep '^   ' | head -1 | cut -c1-120))"; rc=1
+  elif [ "$2" = fail ] && [ $st = 0 ]; then echo "   FAIL the bar's control $1: the verb passed ($(grep -F "$3" "$d/direct.log" | head -1 | cut -c1-120))"; rc=1
+  elif [ "$2" = pass ] && [ $st != 0 ]; then echo "   FAIL the bar's control $1: the verb failed, status $st ($(grep '^   [A-Z]' "$d/direct.log" | head -1 | cut -c1-120))"; rc=1
+  else echo "   ok   the bar's control $1: $([ "$2" = fail ] && echo "the verb fails" || echo "the verb passes") ($(grep -F "$3" "$d/direct.log" | head -1 | cut -c4-130))"; fi
+}
+# the refusal's text held through stable-text (a80665d's note): a made-up name that moved (%12 to %31, @.str.3 to @.str.9, a C
+# position) still matches its row, and a word changed does not; bar-verdicts alone, nothing emitted
+cat > "$bx/rule.clj" <<'EOC'
+(require 'arbace.kernel.llvm.emit)
+(let [v (fn [cl p] (some second ((resolve 'arbace.kernel.llvm.emit/bar-verdicts) {["m" :refused] {:class cl :line 1}} [["m" :pass "" [p]]] [])))
+      row "the composed path: phi: lower: a phi without the edge from %12 in @.str.3, m.c:120:7"]
+  (println "rule moved" (if (v row "the composed path: phi: lower: a phi without the edge from %31 in @.str.9, m.c:98:2") "fails" "passes"))
+  (println "rule word" (if (v row "the composed path: phi: lower: a phi without the value from %12 in @.str.3, m.c:120:7") "fails" "passes"))
+  (println "rule name" (if (v row "the composed path: phi: lower: a phi without the edge from %y5 in @.str.3, m.c:120:7") "fails" "passes"))
+  ;; ad027's glance at 8fc3dda744: digits inside a name, or those of an intrinsic's or a named type's, are its meaning
+  (println "rule powi" (if (v "the composed path: call: lower: the intrinsic @llvm.powi.f64.i32" "the composed path: call: lower: the intrinsic @llvm.powi.f32.i32") "fails" "passes"))
+  (println "rule ctpop" (if (v "the composed path: call: lower: the intrinsic @llvm.ctpop.i32" "the composed path: call: lower: the intrinsic @llvm.ctpop.i64") "fails" "passes"))
+  (println "rule struct" (if (v "the composed path: opaque: lower: an opaque or unknown type used by value: %struct.S1" "the composed path: opaque: lower: an opaque or unknown type used by value: %struct.S2") "fails" "passes"))
+  (println "rule uniqued" (if (v "the composed path: phi: lower: a phi without the edge from %add12" "the composed path: phi: lower: a phi without the edge from %add31") "fails" "passes")))
+EOC
+r=$(cd "$root" && arbace_tool -p "$root/test" "$bx/rule.clj" 2>/dev/null | grep '^rule ')
+for w in "rule moved passes" "rule word fails" "rule name fails" "rule powi fails" "rule ctpop fails" "rule struct fails" "rule uniqued passes"; do
+  if grep -qx "$w" <<< "$r"; then echo "   ok   the bar's rule: $w"; else echo "   FAIL the bar's rule: not \"$w\" ($(tr '\n' ';' <<< "$r"))"; rc=1; fi
+done
+W="llvm-wide\t$wide\n" SUM='function "sum"'
+bar_control unrecorded fail "BAR llvm-wide: 1: " bar-weak "" "$W"
+bar_control recorded pass "BAR (known, llvm-direct-bar.tsv) llvm-wide: 1: " bar-weak "llvm-wide\t1\t$SUM\n" "$W"
+bar_control recorded-more fail "BAR llvm-wide: 1 (recorded 2): " bar-weak "llvm-wide\t2\t$SUM\n" "$W"
+bar_control recorded-fewer fail "BAR llvm-wide: 2 (recorded 1): " bar-weak-2 "llvm-wide\t1\t$SUM\n" "$W"
+bar_control another-class fail "(recorded class" bar-weak 'llvm-wide\t1\tobject "x"\n' "$W"
+bar_control stale fail "STALE BAR llvm-wide: no mismatch now" "" "llvm-wide\t1\t$SUM\n" "$W"
+bar_control stale-refused fail "STALE REFUSED llvm-wide: the composed path takes it now" "" "llvm-wide\trefused\tthe composed path: lower\n" "$W"
+bar_control whole-unreached fail "STALE BAR c-O0.missing: no module of this whole run" "" "c-O0.missing\t1\t$SUM\n" "c-O0.wide\t$wide\n" "c-O0."
+bar_control only-unreached pass "core.kernel llvm-direct: 1 modules" "" "c-O0.missing\t1\t$SUM\n" "c-O0.wide\t$wide\n"
+bar_control whole-leaves-other-corpus pass "core.kernel llvm-direct: 1 modules" "" "c-O2.missing\t1\t$SUM\n" "c-O0.wide\t$wide\n" "c-O0."
+bar_control whole-unreached-refused fail "STALE REFUSED c-O0.missing: no module of this whole run" "" "c-O0.missing\trefused\tthe composed path: lower\n" "c-O0.wide\t$wide\n" "c-O0."
+bar_control no-count refuse "known.tsv:1: N \"\" is neither a count nor refused" "" "llvm-wide\t\t$SUM\n" "$W"
+bar_control trailing-space refuse "known.tsv:1: a field with spaces at its ends" "" "llvm-wide\t1 \t$SUM\n" "$W"
+bar_control duplicate refuse "known.tsv:2: a second row of llvm-wide" "" "llvm-wide\t1\t$SUM\nllvm-wide\t2\t$SUM\n" "$W"
+bar_control short-class refuse "known.tsv:1: CLASS \"f\" is no mismatch's" "" "llvm-wide\t1\tf\n" "$W"
+bar_control refused-loose-class refuse "known.tsv:1: CLASS \"the composed path\" is no refusal's" "" "llvm-wide\trefused\tthe composed path\n" "$W"
+if [ -f "$clink" ]; then
+  C="llvm-composed-link\t$clink\n" CL='the composed path'"'"'s link: builtin: cx$main: the builtin __builtin_powi (not implemented by ci)'
+  bar_control refused-unrecorded fail "REFUSED llvm-composed-link: the composed path's link refused, the bar compared: " "" "" "$C"
+  bar_control refused-recorded pass "REFUSED (known, llvm-direct-bar.tsv) llvm-composed-link: " "" "llvm-composed-link\trefused\t$CL\n" "$C"
+  bar_control refused-coarse fail "(recorded class \"the composed path's link: builtin\")" "" "llvm-composed-link\trefused\tthe composed path's link: builtin\n" "$C"
+  bar_control refused-another-class fail "(recorded class \"the composed path: lower\")" "" "llvm-composed-link\trefused\tthe composed path: lower\n" "$C"
+  bar_control refused-beside-a-mismatch fail "BAR llvm-wide: 1: " bar-weak "llvm-composed-link\trefused\t$CL\n" "$C$W"
+else echo "   (the bar's refusal controls: no llvm-composed-link.ll in this tree)"; fi
 echo "core.kernel llvm-direct: emission and the composed path $((t1 - t0)) s, the runs and the fixtures $(( $(date +%s) - t1 )) s"
 exit $rc
