@@ -37,7 +37,7 @@ mliri_key() {
   { (cd "$root" && find go/arbace/mliri.ae go/arbace/mliri go/arbace/libm.ae go/arbace/libm go/arbace/gomath.ae go/arbace/gomath go/arbace/x86i.ae go/arbace/x86i \
        go/arbace/emu.ae go/arbace/emu go/arbace/crt.ae go/arbace/crt test/mlir/mliri-driver -type f |
        LC_ALL=C sort | xargs sha256sum)
-    head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
+    (. "$root/bin/lib/repr-go-host.bash" && repr_go_printer_key); head -1 "$goroot/VERSION"; } | sha256sum | cut -c1-64
 }
 
 # one build at a time under .tmp/mliri/mliri.lock, the key read again once the lock is ours (queue 723: two unlocked builds, each

@@ -1644,6 +1644,20 @@
           deadline (+ (System/currentTimeMillis) route-wait-ms)]
       (doall (filter (fn [^Thread t] (.join t (max 1 (- deadline (System/currentTimeMillis)))) (.isAlive t)) started)))))
 
+(defn threads-now
+  "The host's live threads now (a set), or nil: what late-after takes as before. Public: java-diff's class road
+  (test/core/javadiff/programs.ae)."
+  []
+  (live-threads))
+
+(defn late-after
+  "The threads alive now and not in before waited for within route-wait-ms (route-wait), then the late refusals so far, taken
+  (late-refusals emptied): [[OWNER DURING LINE] ...]. Public: java-diff's class road says each after the program's run, a
+  daemon's refusal past its run's end (aa590's reading of jvm-silent-3-1224: unsaid there before)."
+  [before]
+  (route-wait before)
+  (first (swap-vals! late-refusals (constantly []))))
+
 (defn refused-run
   "f's value, f the run of program p's entry (a thunk), within begin-run! and end-run!: the run's refusal's line instead when it
   met one (\"core.jvm-eval: core-refused: KIND: MSG\"), f's value or what it threw disregarded; what f threw rethrown when none.
@@ -1810,7 +1824,7 @@
         indy-again))
 
 (defn jvm-indy-fail
-  "The lowered invokedynamic of LambdaMetafactory's call site whose implementation is a field's handle (field-lambda!): its
+  "The lowered invokedynamic of LambdaMetafactory's call site the factory refuses (field-lambda!'s, lambda-refusal's): its
   linkage's error, BootstrapMethodError caused by the metafactory's LambdaConversionException of message msg, thrown at the
   first execution and again (indy-again, without the cause) at every later one."
   [^Class caller ^String site ^String msg]
@@ -1934,7 +1948,12 @@
       ;; a boolean, char, byte or short to a reference: its own box (the stack's Integer is no Boolean, Character, Byte or
       ;; Short: LambdaMetafactory boxes by the primitive's type, JLS 5.1.7); the control jvm-box: as it is
       (not (prim? to)) (if (and (#{"Z" "C" "B" "S"} from) (not (ctl? "jvm-box"))) (to-box v from) v)
-      (nil? f) (if (i-kinds to) (norm-i v) v)
+      ;; a reference no box to a primitive: cast to Character for a char, Boolean for a boolean, else Number, then unboxed
+      ;; (jdk26u's TypeConvertingMethodAdapter.convertType: an Object returned as an int, a String's ClassCastException
+      ;; names Number, jvm-lambda-1224's retObjToIntBad); the control jvm-lambda-number: no cast, the core's unboxing alone
+      (nil? f) (let [v (if (ctl? "jvm-lambda-number") v
+                           (emit 'obj.cast [v] :attrs {:class (case to "C" "java.lang.Character" "Z" "java.lang.Boolean" "java.lang.Number")}))]
+                 (if (i-kinds to) (norm-i v) v))
       :else (let [v (if (i-kinds f) (norm-i v) v) ft (kind-ty f) tt (kind-ty to)]
               (if (= ft tt) v (emit 'num.conv [v] :attrs {:from ft :ty tt}))))))
 
@@ -1955,6 +1974,164 @@
   {1 "getField" 2 "getStatic" 3 "putField" 4 "putStatic" 5 "invokeVirtual" 6 "invokeStatic" 7 "invokeSpecial"
    8 "newInvokeSpecial" 9 "invokeInterface"})
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; LambdaMetafactory's validation (jdk26u baf63fbe42b8: java/lang/invoke/LambdaMetafactory.java's altMetafactory,
+;; AbstractValidatingLambdaMetafactory.java's constructor, validateMetafactoryArgs, checkDescriptor, isAdaptableTo*,
+;; sun/invoke/util/Wrapper.java's isConvertibleFrom): a call site the factory refuses is its linkage's error at its first
+;; execution (jvm-indy-fail, jvm-indy-arg-fail), never a lambda lowered (jvm-lambda-1224)
+
+(defn- type-info
+  "Reference type d (a descriptor) as the validation asks of it: {:iface BOOL :supers #{DOTTED ...}}, its supertypes its own
+  name, Object's and every superclass's and superinterface's; a program class's by *hier*, a world class's by the host's
+  reflection, an array's by its component (Object, Cloneable, Serializable); nil when it cannot be known."
+  [^String d]
+  (if (str/starts-with? d "[")
+    {:iface false :supers #{"java.lang.Object" "java.lang.Cloneable" "java.io.Serializable"} :array (subs d 1)}
+    (let [cn (cname (subs d 1 (dec (count d))))]
+      (if (and *hier* (get *hier* cn))
+        (loop [todo [cn] seen #{} known true]
+          (if-let [[c & r] (seq todo)]
+            (cond (seen c) (recur r seen known)
+                  (get *hier* c) (let [{:keys [super interfaces]} (get *hier* c)]
+                                   (recur (concat r (remove nil? (cons super interfaces))) (conj seen c) known))
+                  :else (if-let [w (try (Class/forName c) (catch Throwable _ nil))]
+                          (recur (concat r (keep #(some-> ^Class % .getName) (cons (.getSuperclass ^Class w) (.getInterfaces ^Class w))))
+                                 (conj seen c) known)
+                          (recur r (conj seen c) false)))
+            (when known {:iface (boolean (:iface (get *hier* cn))) :supers (conj seen "java.lang.Object")})))
+        (when-let [^Class w (try (Class/forName cn) (catch Throwable _ nil))]
+          {:iface (.isInterface w)
+           :supers (loop [todo [w] seen #{"java.lang.Object"}]
+                     (if-let [[^Class k & r] (seq todo)]
+                       (if (or (nil? k) (seen (.getName k))) (recur r seen)
+                           (recur (concat r [(.getSuperclass k)] (.getInterfaces k)) (conj seen (.getName k))))
+                       seen))})))))
+
+(defn- assignable?
+  "Class.isAssignableFrom of descriptors to and from: true, false, or nil when a type cannot be known."
+  [^String to ^String from]
+  (cond (= to from) true
+        (or (contains? kind-ty to) (contains? kind-ty from) (= to "V") (= from "V")) false
+        :else (when-let [fi (type-info from)]
+                (if (and (:array fi) (str/starts-with? to "["))
+                  (let [ft (:array fi) tt (subs to 1)]
+                    (if (or (contains? kind-ty ft) (contains? kind-ty tt)) (= ft tt) (assignable? tt ft)))
+                  (contains? (:supers fi) (cname (subs to 1 (dec (count to)))))))))
+
+(def ^:private wrapper-order ["Z" "B" "S" "C" "I" "J" "F" "D"])
+(def ^:private wrapper-of {"Ljava/lang/Boolean;" "Z" "Ljava/lang/Byte;" "B" "Ljava/lang/Short;" "S" "Ljava/lang/Character;" "C"
+                           "Ljava/lang/Integer;" "I" "Ljava/lang/Long;" "J" "Ljava/lang/Float;" "F" "Ljava/lang/Double;" "D"})
+
+(defn- prim-convertible?
+  "Wrapper.isConvertibleFrom: primitive to from primitive from, by the enum's order (JLS 5.1.2): a float's or a signed one's
+  to a later; a char's to a later; nothing else."
+  [^String to ^String from]
+  (let [i (.indexOf ^java.util.List wrapper-order from) j (.indexOf ^java.util.List wrapper-order to) fs #{"B" "S" "I" "J" "F" "D"}]
+    (cond (= to from) true
+          (< j i) false
+          (and (fs to) (fs from)) true
+          :else (= from "C"))))
+
+(defn- adaptable?
+  "isAdaptableTo(from, to, strict); nil when a type cannot be known."
+  [^String from ^String to strict]
+  (cond (= from to) true
+        (contains? kind-ty from) (if (contains? kind-ty to)
+                                   (prim-convertible? to from)
+                                   (assignable? to (str "L" (.replace ^String (box-of from) "." "/") ";")))
+        (contains? kind-ty to) (if-let [w (wrapper-of from)] (prim-convertible? to w) (not strict))
+        :else (or (not strict) (assignable? to from))))
+
+(defn- adaptable-return? [^String from ^String to]
+  (or (= to "V") (and (not= from "V") (adaptable? from to false))))
+
+(defn- adaptable-return-strict? [^String from ^String to]
+  (if (or (= from "V") (= to "V")) (= from to) (adaptable? from to true)))
+
+(defn- class-text
+  "Class.toString of descriptor d: a primitive's name, void, interface or class and its name (an array's its descriptor dotted)."
+  ^String [^String d]
+  (cond (= d "V") "void"
+        (contains? kind-ty d) (external-name d)
+        (str/starts-with? d "[") (str "class " (.replace d "/" "."))
+        :else (str (if (:iface (type-info d)) "interface " "class ") (cname (subs d 1 (dec (count d)))))))
+
+(defn- mtype-text
+  "MethodType.toString of parameters ps and return r (descriptors): simple names."
+  ^String [ps ^String r]
+  (str "(" (str/join "," (map simple-type ps)) ")" (simple-type r)))
+
+(defn- lambda-refusal
+  "The factory's refusal of call site desc (factoryType) with interface method name sam-name and static arguments bargs (its
+  three: interfaceMethodType, the implementation's handle, dynamicMethodType), markers (dotted) and bridges (descriptors):
+  [:lce MSG] (LambdaConversionException), or nil when it takes it or a type cannot be known. The control jvm-lambda-validate:
+  never a refusal (the lowering before jvm-lambda-1224)."
+  [^String sam-name ^String desc bargs markers bridges]
+  (when-not (ctl? "jvm-lambda-validate")
+    (let [[[_ sam-desc] [_ kind [_ owner mname mdesc]] [_ inst-desc]] bargs
+          kind (long kind)
+          [cap-ds iface-d] (parse-desc desc)
+          [sps _] (parse-desc sam-desc)
+          [ips iret] (parse-desc inst-desc)
+          [mps mret] (parse-desc mdesc)
+          own-d (str "L" owner ";")
+          inst? (contains? #{5 7 9} kind)
+          ;; the handle's type (implMethodType): an instance method's receiver first (kind 7's the caller's class), a
+          ;; constructor's its class as its return
+          host-d (str "L" (.replace ^String (:class *m*) "." "/") ";")
+          ips* (vec (concat (case kind (5 9) [own-d] 7 [host-d] []) mps))
+          iret* (if (= kind 8) own-d mret)
+          impl-class (if (= kind 7)
+                       (str "L" (.replace ^String (or (first (method-decl (cname owner) (str mname mdesc))) (cname owner)) "." "/") ";")
+                       own-d)
+          info (str (ref-kind-names kind) " " (cname owner) "." mname ":" (mtype-text mps (if (= kind 8) "V" mret)))
+          n-impl (count ips*) n-cap (count cap-ds) n-sam (count sps) n-dyn (count ips)
+          bad (fn [r] (when (false? r) true))
+          legal? (not (or (str/blank? sam-name) (some #(str/includes? sam-name %) ["." ";" "[" "/" "<" ">"])))]
+      (or
+       ;; the constructor's
+       (when-not legal? [:lce (str "Method name '" sam-name "' is not legal")])
+       (when (false? (some-> (type-info iface-d) :iface)) [:lce (str (cname (subs iface-d 1 (dec (count iface-d)))) " is not an interface")])
+       (some (fn [^String m] (when (false? (some-> (type-info (str "L" (.replace m "." "/") ";")) :iface)) [:lce (str m " is not an interface")]))
+             markers)
+       ;; validateMetafactoryArgs'
+       (when (not= n-impl (+ n-cap n-sam))
+         [:lce (str "Incorrect number of parameters for " (if inst? "instance" "static") " method " info "; " n-cap
+                    " captured parameters, " n-sam " functional interface method parameters, " n-impl " implementation parameters")])
+       (when (not= n-dyn n-sam)
+         [:lce (str "Incorrect number of parameters for " (if inst? "instance" "static") " method " info "; " n-dyn
+                    " dynamic parameters, " n-sam " functional interface method parameters")])
+       (some (fn [^String b] (let [[bps br] (parse-desc b)]
+                               (when (not= (count bps) n-sam)
+                                 [:lce (str "Incorrect number of parameters for bridge signature " (mtype-text bps br)
+                                            "; incompatible with " (mtype-text sps (second (parse-desc sam-desc))))])))
+             bridges)
+       (let [[cap-start sam-start] (cond (not inst?) [0 n-cap] (zero? n-cap) [0 1] :else [1 n-cap])
+             recv (when inst? (if (zero? n-cap) (first ips) (first cap-ds)))]
+         (or
+          (when (and inst? (bad (assignable? impl-class recv)))
+            [:lce (str "Invalid receiver type " (class-text recv) "; not a subtype of implementation type " (class-text impl-class))])
+          (some (fn [i] (let [ip (nth ips* i) cp (nth cap-ds i)]
+                          (when (not= ip cp)
+                            [:lce (str "Type mismatch in captured lambda parameter " i ": expecting " (class-text cp) ", found " (class-text ip))])))
+                (range cap-start n-cap))
+          (some (fn [i] (let [ip (nth ips* i) dp (nth ips (- i n-cap))]
+                          (when (bad (adaptable? dp ip true))
+                            [:lce (str "Type mismatch for lambda argument " i ": " (class-text dp) " is not convertible to " (class-text ip))])))
+                (range sam-start n-impl))
+          (when (bad (adaptable-return? iret* iret))
+            [:lce (str "Type mismatch for lambda return: " (class-text iret*) " is not convertible to " (class-text iret))])
+          ;; checkDescriptor of the interface method's and each bridge's
+          (some (fn [^String dd]
+                  (let [[dps dr] (parse-desc dd)]
+                    (or (some (fn [i] (let [dp (nth ips i) xp (nth dps i)]
+                                        (when (bad (assignable? xp dp))
+                                          [:lce (str "Type mismatch for dynamic parameter " i ": " (class-text dp) " is not a subtype of " (class-text xp))])))
+                              (range n-dyn))
+                        (when (bad (adaptable-return-strict? iret dr))
+                          [:lce (str "Type mismatch for lambda expected return: " (class-text iret) " is not convertible to " (class-text dr))]))))
+                (cons sam-desc bridges))))))))
+
 (defn- field-lambda!
   "LambdaMetafactory's call site whose implementation is a field's handle (kinds 1 to 4): the metafactory's
   LambdaConversionException \"Unsupported MethodHandle kind\" (jdk26u's AbstractValidatingLambdaMetafactory), in
@@ -1971,13 +2148,51 @@
                                            (if (<= (long kind) 2) (str "()" (simple-type fdesc)) (str "(" (simple-type fdesc) ")void"))))])
     (null)))
 
+(defn- alt-args
+  "altMetafactory's static arguments past its first three, args, as it extracts them (extractArg, extractArgs): {:flags N
+  :markers [DOTTED ...] :bridges [DESC ...]}, or {:iae MSG}, its IllegalArgumentException: an argument missing, of the wrong
+  type, a negative count, arguments past the bridges. A dynamic constant among them refused by name. The control
+  jvm-lambda-alt-args: a negative count no markers or bridges, arguments past the bridges refused by name (as before
+  jvm-lambda-1224)."
+  [args]
+  (let [args (vec args)
+        old? (ctl? "jvm-lambda-alt-args")
+        iae (fn [m] (throw (ex-info m {::alt-iae m})))
+        arg (fn [i tag]
+              (when (>= (long i) (count args)) (iae "missing argument"))
+              (let [[h x] (nth args i)]
+                (when (= h :dynamic) (refuse :indy "altMetafactory's dynamic argument " (pr-str (nth args i))))
+                (when-not (= h tag) (if old? (refuse :indy "altMetafactory's argument " (pr-str h)) (iae "argument has wrong type")))
+                x))
+        counted (fn [i tag f]
+                  (let [n (long (arg i :int))]
+                    (when (and (neg? n) (not old?)) (iae "negative argument count"))
+                    [(mapv #(f (arg % tag)) (range (inc (long i)) (+ (inc (long i)) (max n 0)))) (+ (inc (long i)) (max n 0))]))]
+    (try (let [flags (long (arg 0 :int))
+               [markers i] (if (pos? (bit-and flags 2)) (counted 1 :class cname) [[] 1])
+               [bridges i] (if (pos? (bit-and flags 4)) (counted i :mtype identity) [[] i])]
+           (cond (>= (long i) (count args)) {:flags flags :markers markers :bridges bridges}
+                 old? (refuse :indy "altMetafactory's arguments past its bridges")
+                 :else {:iae "too many arguments"}))
+         (catch arbace.lang.ExceptionInfo e
+           (if-let [m (::alt-iae (ex-data e))] {:iae m} (throw e))))))
+
 (defn- lambda!
   "LambdaMetafactory's call site: an obj.closure of a lambda class of the unit's (§24.22), its region calling the
-  implementation with the captured values vs and the SAM's arguments."
+  implementation with the captured values vs and the SAM's arguments; a field's handle field-lambda!'s; one the factory refuses
+  (lambda-refusal: the constructor's checks after the handle's kind, then validateMetafactoryArgs') its linkage's error,
+  BootstrapMethodError caused by LambdaConversionException, at the site's first execution and again without its cause at every
+  later one (jvm-indy-fail), its value, never reached, null (jvm-lambda-1224: as before, the lambda lowered whatever it was,
+  and failing late or never)."
   [sam-name desc bargs vs & [{:keys [markers bridges serial]}]]
   (if (<= 1 (long (second (second bargs))) 4)
     (field-lambda! bargs)
-    (lambda-site! sam-name desc bargs vs markers bridges serial)))
+    (if-let [[_ msg] (lambda-refusal sam-name desc bargs markers bridges)]
+      (do (count! "jvm.call-site metafactory refused by the factory" :lowered)
+          (rt-call "jvm-indy-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                    (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst msg)])
+          (null))
+      (lambda-site! sam-name desc bargs vs markers bridges serial))))
 
 (defn- lambda-site!
   [sam-name desc bargs vs markers bridges serial]
@@ -2257,18 +2472,20 @@
       (do (count! "jvm.call-site metafactory" :lowered)
           (lambda! (:name a) (:desc a) bargs vs))
       "java/lang/invoke/LambdaMetafactory.altMetafactory"
-      (let [[[_ flags] & more] (drop 3 bargs)
-            flags (long flags)
-            [markers more] (if (pos? (bit-and flags 2)) (let [[[_ n] & r] more] (split-at n r)) [[] more])
-            [bridges more] (if (pos? (bit-and flags 4)) (let [[[_ n] & r] more] (split-at n r)) [[] more])]
-        (when (seq more) (refuse :indy "altMetafactory's arguments past its bridges"))
+      (let [{:keys [iae flags markers bridges]} (alt-args (drop 3 bargs))]
         (count! "jvm.call-site altMetafactory" :lowered)
-        (when (pos? (bit-and flags 1)) (count! "jvm.call-site altMetafactory serializable" :lowered))
-        (lambda! (:name a) (:desc a) (take 3 bargs) vs
-                 {:serial (pos? (bit-and flags 1))
-                  :markers (vec (concat (when (pos? (bit-and flags 1)) ["java.io.Serializable"])
-                                        (map (fn [[h c]] (when-not (= h :class) (refuse :indy "a marker " (pr-str h))) (cname c)) markers)))
-                  :bridges (mapv (fn [[h d]] (when-not (= h :mtype) (refuse :indy "a bridge " (pr-str h))) d) bridges)}))
+        (if iae
+          ;; altMetafactory's own refusal of its arguments, before the factory is made: IllegalArgumentException in the
+          ;; linkage's BootstrapMethodError, at the site's first execution and every later one
+          (do (count! "jvm.call-site altMetafactory refused by its arguments" :lowered)
+              (rt-call "jvm-indy-arg-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                                            (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst iae)])
+              (null))
+          (do (when (pos? (bit-and flags 1)) (count! "jvm.call-site altMetafactory serializable" :lowered))
+              (lambda! (:name a) (:desc a) (take 3 bargs) vs
+                       {:serial (pos? (bit-and flags 1))
+                        :markers (vec (concat (when (pos? (bit-and flags 1)) ["java.io.Serializable"]) markers))
+                        :bridges bridges}))))
       "java/lang/runtime/ObjectMethods.bootstrap"
       (do (count! "jvm.call-site ObjectMethods" :lowered)
           (object-method! (:name a) bargs vs))
@@ -2486,7 +2703,9 @@
                       (body)))))))))
 
 (defn- refused-region
-  "A refused method's region: its call refuses at run time naming the refusal (refusal!, the kind method)."
+  "A refused method's region: its call refuses at run time naming the refusal (refusal!, the kind method), why the load's with
+  the method named after it, \" (CLASS.NAME+DESC)\" (lower-unit's refuse!): class-diff's core-value tells a refused statement's own
+  refusal from another of the same words by it."
   [nargs ^String why]
   (region (vec (repeatedly nargs fresh)) (fn [] (refusal! "method" why))))
 
@@ -2546,7 +2765,7 @@
         lambdas (atom []) decls (atom []) serial-entries (atom []) refused (volatile! [])
         key-of (fn [m] (str (:name m) (if (= "<init>" (:name m)) (enum-desc cn (:desc m)) (:desc m))))
         nargs (fn [m] (+ (if (pos? (bit-and (long (:flags m)) 8)) 0 1) (count (first (parse-desc (:desc m))))))
-        refuse! (fn [m fam why] (count! fam :refused) (count! "method" :refused) (swap! reasons update (str (name fam) ": " (reason-of why)) (fnil inc 0)) (vswap! refused conj [(key-of m) why]) (refused-region (nargs m) why))]
+        refuse! (fn [m fam why] (count! fam :refused) (count! "method" :refused) (swap! reasons update (str (name fam) ": " (reason-of why)) (fnil inc 0)) (vswap! refused conj [(key-of m) why]) (refused-region (nargs m) (str why " (" (.replace (str cn) "/" ".") "." (key-of m) ")")))]
     (binding [*n* (volatile! 0)]
       (let [regions (mapv (fn [[_ key] rg]
                             (let [m (get ms key)
@@ -2913,7 +3132,9 @@
    "silent-worker-mk-2" {:fixture "sil-worker.ae" :entry ["Yxv" "pMk" [] []]}
    "silent-late" {:fixture "sil-worker.ae" :entry ["Yxd" "pLate" [] []] :late "class"}
    ;; a80665d's G1 on d578b9eee3: a thread alive past the route's wait, its run's (thread-owners), the default list's last
-   "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}})
+   "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
+   ;; jvm-lambda-1224: LambdaMetafactory's validation, 41 rows (sil-lambda.ae)
+   "silent-lambda" {:fixture "sil-lambda.ae" :entry ["Zl" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -3570,6 +3791,12 @@
    "jvm-lambda-field" ["call-site-shapes" "core-refused: method: a lambda's implementation of kind"]
    "jvm-record-getter" ["call-site-shapes" "Pt[x=1, y=a]|"]
    "jvm-enum-label" ["call-site-shapes" ",0|0|4|2|3,"]
+   ;; jvm-lambda-1224: the factory's validation undone (the first row it refuses, arityImpl, refused by name as before); a
+   ;; reference returned as an int unboxed with no cast to Number; altMetafactory's arguments read as before (past its bridges
+   ;; refused by name)
+   "jvm-lambda-validate" ["silent-lambda" "core-refused: method: a lambda of arity 1 for (II)I"]
+   "jvm-lambda-number" ["silent-lambda" "retObjToIntBad=java.lang.ClassCastException: class java.lang.String cannot be unboxed to a primitive"]
+   "jvm-lambda-alt-args" ["silent-lambda" "core-refused: method: altMetafactory's arguments past its bridges"]
    ;; an enum constant label matched in a class without values()
    "jvm-enum-values" ["call-site-shapes" ",0|4|1|2|3,"]
    ;; a method handle's kind's linkage left to the lookup: a Methodref of an interface found

@@ -33,7 +33,9 @@ def verdict(a, b):
     threw = next((x for x in b if x.startswith("threw: ")), None)
     if threw:
         return "threw", threw[7:]
-    if b and b[-1].startswith("refused: ") and b[:-1] == a[:len(b) - 1]:  # what it answered before is java's
+    # a run whose last line is a refusal is refused, whatever it printed before (a thread refused while main printed on: its
+    # lines are no answer to judge; aa590's reading of jvm-silent-3-1224, before a "differs", a loud false fault)
+    if b and b[-1].startswith("refused: "):
         return "refused", b[-1][9:]
     if a == b:
         return "equal", ""
@@ -114,7 +116,8 @@ def controls():
             "the reader crashed": (two, {"p2": ("threw", "failed :types")}, 1)}
     muts["the translator crashed on a body"] = (with_own(plain, [("p1", "java.lang.ClassCastException: x")])[0], {}, 1)
     muts["the translator refused a body"] = (with_own(plain, [("p1", "enum-switch: x")])[0], {}, 0)
-    muts["a wrong line, then refused"] = ({**plain, "p2": ["WRONG", ref]}, {}, 1)
+    muts["a wrong line, then refused"] = ({**plain, "p2": ["WRONG", ref]}, {}, 0)
+    muts["refused, then a line"] = ({**plain, "p2": [ref, "2. a"]}, {}, 1)
     muts["java's line, then refused"] = ({**plain, "p2": [want["p2"][0], ref]}, {}, 0)
     muts["lines of a program not asked for"] = ({**plain, "p9": ["9. a"]}, {}, 1)
     muts["a line before the first program"] = ({**plain, None: ["stray"]}, {}, 1)
