@@ -402,15 +402,17 @@
     (java.math.BigDecimal. s)))
 
 (defn- clamp-place
-  "A floating constant's body (no suffix, no separators) whose place lies past every binary floating type's range read as 1e5100
-  or 1e-5100, the same infinity or zero in each (_Float128's places 2^16384 and its least denormal's 2^-16494, near 1.19e4932 and
-  6.5e-4966); a decimal floating type's (`dec?`) past _Decimal128's range, its largest 9.99e6144 and its least subnormal 1e-6176,
-  read as 1e6200 or 1e-6250, its infinity or zero. The place is the mantissa's first nonzero digit's (a hexadecimal digit 4 bits,
-  a decimal one a power of ten) plus the exponent, read as a BigInteger, so that exact-decimal builds no power of two or ten past
-  the range and no exponent is read into an int. A zero mantissa whose exponent has more than 6 characters is read as 0x0p0 or
-  0.0 (its value 0 either way, its exponent not read); a body with no exponent, or one the patterns do not match, is returned as
-  it is. (c-float-huge-1224: 0x1p1000000000 had built 2^1000000000 exactly, 0x1p4294967297's exponent overflowed an int,
-  1e3000000000 and 1e3000000000DD threw in BigDecimal's reading.)"
+  "A floating constant's body (no suffix, no separators) whose place lies above 5100 or below -5100, beyond every binary floating
+  type's range (_Float128's largest place 2^16384, near 1.19e4932, its least denormal's 2^-16494, near 6.5e-4966), read as 1e5100
+  or 1e-5100, the same infinity or zero in each; a hexadecimal one's above 2^16500 or below 2^-16600 likewise; a decimal floating
+  type's (`dec?`) above 6200 or below -6250, beyond _Decimal128's range (its largest 9.99e6144, its least subnormal 1e-6176), read
+  as 1e6200 or 1e-6250, its infinity or zero. The place is the mantissa's first nonzero digit's (a hexadecimal digit 4 bits, a
+  decimal one a power of ten) plus the exponent, read as a BigInteger, so that exact-decimal builds no power of two or ten past
+  the range and no exponent is read into an int. A zero mantissa: in a decimal type, whose quantum is the exponent, one above 6200
+  or below -6250 read as 0e6200 or 0e-6250 by its sign, the rest kept; in a binary one, an exponent of more than 6 characters read
+  as 0x0p0 or 0.0 (its value 0 either way, its exponent not read). A body with no exponent, or one the patterns do not match, is
+  returned as it is. (c-float-huge-1224: 0x1p1000000000 had built 2^1000000000 exactly, 0x1p4294967297's exponent overflowed an
+  int, 1e3000000000 and 1e3000000000DD threw in BigDecimal's reading.)"
   ^String [^String body & [dec?]]
   (let [hex (or (.startsWith body "0x") (.startsWith body "0X"))
         [_ ip fp e] (if hex
@@ -420,9 +422,14 @@
         k (count (take-while #(= \0 %) ds))]
     (cond
       (nil? e) body
+      (and dec? (= k (count ds)))
+      (let [ex (BigInteger. (str/replace e "+" ""))]
+        (cond (pos? (.compareTo ex (BigInteger/valueOf 6200))) "0e6200"
+              (neg? (.compareTo ex (BigInteger/valueOf -6250))) "0e-6250"
+              :else body))
       (= k (count ds)) (if (> (count e) 6) (if hex "0x0p0" "0.0") body)
       :else
-      (let [pl (.add (BigInteger. (str/replace (or e "0") "+" ""))
+      (let [pl (.add (BigInteger. (str/replace e "+" ""))
                      (BigInteger/valueOf (if hex (* 4 (- (count ip) k)) (- (count ip) k 1))))
             [hi lo] (cond hex [16500 -16600] dec? [6200 -6250] :else [5100 -5100])]
         (cond (pos? (.compareTo pl (BigInteger/valueOf hi))) (if dec? "1e6200" "1e5100")
@@ -456,6 +463,8 @@
         t (when (seq suffix) (or (float-types suffix) (refuse :literal (str "floating suffix " suffix))))
         dec? (#{'_Decimal32 '_Decimal64 '_Decimal128 '_Decimal64x} t)
         ;; (c-float-huge-1224: a constant past every range of its kind, clamp-place: a decimal type's past _Decimal128's)
+        ;; (a862's finding 2: C has no hexadecimal decimal floating constant, gcc's error; before, BigDecimal's throw, or a clamped form)
+        _ (when (and dec? hex) (refuse :literal "a decimal floating suffix on a hexadecimal constant"))
         body (clamp-place body dec?)
         hex (or (.startsWith ^String body "0x") (.startsWith ^String body "0X"))
         exact (exact-decimal body)

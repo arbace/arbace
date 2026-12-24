@@ -2108,19 +2108,23 @@ line (the value is 0 of type T); the printer writes the spelling back.
   gcc's folding without `-frounding-math`. This is x86-64's rule on every host; an arm64 C target, whose `long double` is
   binary128, would need the checker's `wide-formats` entry for it made binary128's (113 bits, as `_Float128`'s); none is
   made.
-- **A constant past every binary floating type's range** (c-float-huge-1224) is written `1E+5100` or `1E-5100` (the form's
-  `1E+5100M`, in its type's `lit`): one of the literals that round to the constant's value at its type, as above, the same
-  infinity or zero gcc 15.2 gives with its -Woverflow warning ("floating constant exceeds range", "floating constant truncated
+- **A constant whose place lies beyond every binary floating type's range** (c-float-huge-1224) is written `1E+5100` or `1E-5100`
+  (the form's `1E+5100M`, in its type's `lit`): one of the literals that round to the constant's value at its type, as above, the
+  same infinity or zero gcc 15.2 gives with its -Woverflow warning ("floating constant exceeds range", "floating constant truncated
   to zero") in each of them (`_Float128`'s largest place 2^16384, near 1.19e4932, its least denormal 2^-16494, near 6.5e-4966).
-  The place is the mantissa's first nonzero digit's plus the exponent, read whole: a decimal place past ±5100, a hexadecimal one
-  past 2^16500 or 2^-16600. A zero mantissa is 0.0 whatever its exponent (`0x0p99999999999L`). Until then the reading built the
-  power exactly or read the exponent into an int: `0x1p4294967297` and `0x0p99999999999L` threw (toIntExact),
-  `0x1p-1000000000L` ran out of memory, `1e3000000000` threw in BigDecimal's reading, `0x1p100000` was a form of 30,103 digits.
-  The round trip: mode `:full` prints the constant as written, byte for byte; mode `:lines` prints `1E+5100L`, whose reading is
-  the same form (level 1). A decimal floating type's constant is clamped by its own range: past _Decimal128's (its largest
-  9.99e6144, its least subnormal 1e-6176) written `1E+6200` or `1E-6250`, the type's infinity or zero (`1e3000000000DD` had thrown
-  in BigDecimal's reading); within it the constant and its quantum are kept. The row:
-  test/c/float-huge-read.bash, the forms and the reprint of test/c/float-huge-read.c.
+  The place is the mantissa's first nonzero digit's plus the exponent, read whole: a decimal place above 5100 or below -5100, a
+  hexadecimal one above 2^16500 or below 2^-16600, so beyond the range with a margin (a place between the range's end and these
+  bounds is kept as written). A zero mantissa whose exponent has more than 6 characters is 0.0 (`0x0p99999999999L`). Until then
+  the reading built the power exactly or read the exponent into an int: `0x1p4294967297` and `0x0p99999999999L` threw
+  (toIntExact), `0x1p-1000000000L` ran out of memory, `1e3000000000` threw in BigDecimal's reading, `0x1p100000` was a form of
+  30,103 digits. The round trip: mode `:full` prints the constant as written, byte for byte; mode `:lines` prints `1E+5100L`,
+  whose reading is the same form (level 1). A decimal floating type's constant is clamped by its own bounds: one whose place lies
+  above 6200 or below -6250, beyond _Decimal128's range (its largest 9.99e6144, its least subnormal 1e-6176), is written `1E+6200`
+  or `1E-6250`, the type's infinity or zero (`1e3000000000DD` had thrown in BigDecimal's reading), and a zero one whose exponent
+  lies beyond those bounds `0E+6200` or `0E-6250` by the exponent's sign, a zero of the quantum's side; within them the constant
+  and its quantum are kept. A decimal floating suffix on a hexadecimal constant, which C has not (gcc's error), is refused by
+  name (it had thrown in BigDecimal's reading, or been clamped). The row: test/c/float-huge-read.bash, the forms and the reprint of
+  test/c/float-huge-read.c and the refusal of test/c/float-huge-refused.c.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
