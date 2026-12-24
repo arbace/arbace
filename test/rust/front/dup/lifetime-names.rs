@@ -506,3 +506,24 @@ struct S<'a>(&'a i32); trait T { type A; } impl T for i32 { type A = S; } fn mai
 // rf: fault rf-unnamed
 #![allow(warnings)]
 struct S<'a>(&'a i32); trait T { type A; } impl T for i32 { type A = S; } fn main() { }
+//# lt-x-e0726-async
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a i32); async fn f(s: S) {} fn main() { } //~ E0726
+//# lt-x-e0726-async-trait
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a i32); trait T { async fn f(s: S); } fn main() { } //~ E0726
+//# fault-rf-header-lifetimes-async-trait
+// rf: bodies
+// rf: lines
+// rf: fault rf-header-lifetimes
+#![allow(warnings)]
+struct S<'a>(&'a i32); trait T { async fn f(s: S); } fn main() { }
+//# lt-ok-async-written
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a i32); trait T { async fn f(s: S<'_>); async fn g<'a>(s: S<'a>, t: &'a i32); } fn main() { }
