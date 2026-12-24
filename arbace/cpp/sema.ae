@@ -1557,6 +1557,12 @@
           (let [x (str/trim (second e))
                 v (when-let [h (:const-bound @hooks)] (try (h scope e) (catch arbace.lang.ExceptionInfo _ nil)))]
             (cond (map? v) v
+                  ;; (an operand naming a template's parameter otherwise, `noexcept(noexcept(T()))` in a pattern's signature:
+                  ;; dependent, kept as an expression abi refuses by name -- no value to give it, never Do)
+                  (some (fn [w] (let [e (first (try (lookup scope w) (catch arbace.lang.ExceptionInfo _ nil)))]
+                                  (or (= :nttp (:e e)) (and (= :type (:e e)) (dt-dependent? (:ty e))))))
+                        (distinct (re-seq #"[A-Za-z_]\w*" x)))
+                  {:k :texpr :o :noexcept :text x}
                   (number? v) (when-not (zero? (long v)) true)
                   :else (when (noexcept-of scope (str "() noexcept(" x ")")) true)))
           :else nil)))
@@ -3743,9 +3749,6 @@
         ;; (cpp-def3: the noexcept-specifier's surely failing operand, kept for cx-nx-needed!)
         nx-e (atom nil)
         nx-v (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of tscope qt))
-        ;; (cpp-noexcept-type-1224, the code generator: its function type noexcept too when its specifier evaluates so, a
-        ;; computed one's -- libstdc++'s `noexcept(__and_<...>::value)` -- as a written one's, [except.spec]/1)
-        ty (if (and nx-v (not (checking?)) (>= (long *cxx-year*) 17) (abi/fn? ty) (not (:nx ty))) (assoc ty :nx true) ty)
         ;; (cpp-def3, the checker: before C++17, a dynamic exception specification's type-ids resolved with the declaration
         ;; ([except.spec] of C++14, /2: each an adjusted type, no incomplete one): one naming a member of a type that is no class --
         ;; `throw(typename T::X)` for T = void -- is GCC's "'void' is not a class, struct, or union type", at the function:
@@ -10823,6 +10826,9 @@
           (when-not (or (abi/fn? x) (abi/fn? y)) (abi/ptr (merge-cv (if (abi/void? (abi/unq x)) x y) (arr-cv x) (arr-cv y))))
           (and cx cy (abi/derived-from? cx cy)) (abi/ptr (merge-cv y x y))
           (and cx cy (abi/derived-from? cy cx)) (abi/ptr (merge-cv x x y))
+          ;; (cpp-noexcept-type-1224: a pointer to noexcept function and one to the type without it, the latter, [expr.type]/4.4's
+          ;; function pointer conversion: `&g == p` of a noexcept g and `int (*p)(int)` had converted p to the noexcept type)
+          (and (abi/fn? (abi/unq x)) (abi/fn? (abi/unq y)) (= (dissoc (abi/unq x) :nx) (dissoc (abi/unq y) :nx))) (abi/ptr (dissoc (abi/unq x) :nx))
           :else nil)))
 
 (defn- base-subobjects
@@ -11254,7 +11260,11 @@
            (not (= :ref (:k p))) (nil? (:cls (fnd (first (:fns e))))))
       {:rank 2 :ptr-bool true}
       ;; an overload set converts to a pointer to function only ([over.over]; G5: std::endl among operator<<'s candidates)
-      (and (= :fnset (:op e)) (not (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt)))))) nil
+      ;; (cpp-noexcept-type-1224, the code generator: and one function's name to a class by a converting constructor, [over.ics.user]
+      ;; with [over.over]: `hh(h)` of `H(int (*)(int))` had found no viable function, `hh(&h)` one)
+      (and (= :fnset (:op e)) (not (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt)))))
+           (not (and (not (checking?)) (abi/class? (abi/unq pt)) (empty? (:tmpls e)) (nil? (:obj e)) (= 1 (count (distinct (:fns e)))))))
+      nil
       ;; (queue 423: a braced list for a reference to a class, [over.ics.list]/9 with [dcl.init.list]/3.10: one element of a
       ;; reference-related class binds the reference to it, its own conversion; else the reference binds the list's temporary,
       ;; an rvalue, so that [over.ics.rank]/3.2.3 prefers the rvalue reference: `s = {}` of an aggregate had ranked the
@@ -11461,7 +11471,9 @@
                              (cond-> {:rank 0} (and (:nx (:ty (fnd g))) (not (:nx (:to (abi/unq pt))))) (assoc :fnptr true))))
       ;; (queue 380: &f of an overload set, its set's function the parameter's type matches, an exact match, [over.ics.scs]/3)
       (and (= :fnaddr (:op e)) (:set e) (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))) (fn-matching (:set e) (:to (abi/unq pt))))
-      {:rank 0}
+      ;; (cpp-noexcept-type-1224: a noexcept function's by the function pointer conversion, [over.ics.rank]/3.2.1: `ov(&o)` of
+      ;; `int o(int) noexcept; int o(long);` takes ov(int (*)(int) noexcept) before ov(int (*)(int)))
+      (cond-> {:rank 0} (and (:nx (:ty (fnd (fn-matching (:set e) (:to (abi/unq pt)))))) (not (:nx (:to (abi/unq pt))))) (assoc :fnptr true))
       ;; (cpp-tmpl-b, the checker: &C::f's static member of the parameter's function type, [over.over]/1, an exact match; :cx-statics)
       (and (= :mptr-fnset (:op e)) (seq (:cx-statics e)) (abi/ptr? (abi/unq pt)) (abi/fn? (abi/unq (:to (abi/unq pt)))))
       (when (some #(= (:ty (fnd %)) (abi/unq (:to (abi/unq pt)))) (:cx-statics e)) {:rank 0})
@@ -11490,7 +11502,7 @@
                         ;; to cv void*, to a base class's pointer)
                         (and (or (abi/ptr? ft) (abi/mptr? ft)) (= :bool (abi/bn tt))) (assoc :ptr-bool true)
                         ;; (cpp-sema-ovl: a function pointer conversion, better-ics?'s [over.ics.rank]/3.2.1)
-                        (and (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))
+                        (and (checking?) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))
                              (:nx (:to ft)) (abi/fn? (:to tt)) (not (:nx (:to tt))))
                         (assoc :fnptr true)
                         ;; (cpp-rind: [over.ics.rank]/4.2 (DR 1601), the promotion of an enumeration with a fixed
@@ -18448,7 +18460,7 @@
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? cb ca)) (cvp (:ty a) (:ty b))
                         ;; (cpp-sema-ovl, the checker: [expr.type]/4.4, a pointer to noexcept function and one to the function
                         ;; type without it: the latter, the composite pointer type)
-                        (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (abi/fn? (:to (abi/unq (:ty a)))) (abi/fn? (:to (abi/unq (:ty b))))
+                        (and (checking?) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (abi/fn? (:to (abi/unq (:ty a)))) (abi/fn? (:to (abi/unq (:ty b))))
                              (= (dissoc (:to (abi/unq (:ty a))) :nx) (dissoc (:to (abi/unq (:ty b))) :nx)))
                         (abi/ptr (dissoc (:to (abi/unq (:ty a))) :nx))
                         (abi/ptr? (:ty a)) (:ty a) (abi/ptr? (:ty b)) (:ty b)
