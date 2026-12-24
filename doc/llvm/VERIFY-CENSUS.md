@@ -19,8 +19,8 @@ index, statepoints, the debug-info nodes, and the attributes and metadata the lo
 |---|---|---|
 | ours | 904 | ours already answers in LLVM's words (by text: the site's words are found in our source) |
 | group: summary index | 194 | the summary entries (^N): read as forms, never lowered; not ported |
-| shadowed | 137 | a parser check (ours) refuses the module before the Verifier could see it |
-| loud, by the lowering | 117 | ours takes the module, but both roads refuse its construct by name: nothing runs |
+| shadowed | 135 | a parser check (ours) refuses the module before the Verifier could see it |
+| loud, by the lowering | 107 | ours takes the module, but both roads refuse its construct by name: nothing runs |
 | group: debug info | 113 | debug-info nodes and records: no road lowers them |
 | syntax | 110 | the grammar: our reader refuses the text in its own words |
 | group: statepoint and gc | 32 | statepoints, gc.relocate and gc.result: both roads refuse them by name |
@@ -28,9 +28,10 @@ index, statepoints, the debug-info nodes, and the attributes and metadata the lo
 | ours (by module) | 28 | the words are built by pieces in ours, or another check answers first in both; a tiny module showed ours refuses |
 | group: metadata not lowered | 29 | !tbaa, !alias.scope, !alloc_token, !llvm.loop's fields: no road reads them |
 | group: attributes not lowered | 21 | preallocated, initializes, nofpclass and string attributes: no road reads them |
-| cured | 23 | missing, reachable and run by a road: cured here, a probe in test/llvm/probes/verify/ |
+| cured | 34 | missing, reachable and run by a road: cured here, a probe in test/llvm/probes/verify/ |
 | group: target-specific | 1 | RISC-V's vector calling convention |
 | not checked by default | 1 | behind an option opt's verify pass does not set |
+| unreachable at the pin | 1 | no text reaches the site at llvm-project 23.1.5 (its guard always holds) |
 
 The "ours" verdict is by text, so it can be wrong both ways: a site whose words we build with `str` was first counted missing.
 Each such site was then tried with a tiny module through both roads (the "by module" rows name their module); none of the
@@ -69,10 +70,44 @@ it, so that each form's parse-time checks see only the types defined at or befor
 an opaque struct is no first class type, Type.cpp:251-262). Ours had resolved the later definition. The table's rows stand
 for these lines by their texts (below).
 
-## Left for llvm-verify-2
+On llvm-verify-2-1224, the ten words-only rows of the parser (ours took the module or answered a later check; both roads refused
+the construct by name), each read at the pin and confirmed by opt 23.1.5 on its probe, verify and --disable-verify alike (the
+parser's): an aliasee that is no pointer (`1287`, the plain value and the keyword's expression typed by itself), a forward
+reference in another address space than an alias's or an ifunc's (`1353`), a value of a function type (`6830`, before the
+global's pointer type), inline assembly anywhere but a callee (`6845`), a function's return type label, metadata or a function
+type (`7115`; with it parseFunctionType's words at a written function type's `(`, `3684`), the short syntax's result type of
+invoke, callbr and call (`8117`, `8431`, `8823`, after the arguments and labels, before the callee) and va_arg's type no first
+class type (`8610`). `1280` is no row to cure: its guard follows parseValID on four keywords whose every branch gives a constant
+or an error, so no text reaches it. The neighbours a global's and a function's forward reference in another address space
+(`1511`, `7205`) were ours already. The five probes beside the ten (a define returning a function type, a call's and an
+invoke's written function type returning label, the two neighbours) are read from the source, opt's answers to confirm them.
 
-- Ours takes, both roads refuse by name (loud, by the lowering), so only the words differ: `LLParser.cpp:1280`, `1287`, `1353`
-  (aliases), `6830`, `6845`, `7115`, `8117`, `8431`, `8610`, `8823`.
+On llvm-verify-3-1224 (abf570's reading of llvm-verify-2): where the census said "cured" wider than the code, the code now covers
+what the rows say. Inline asm (`6845`) is refused in every value convertValIDToValue resolves, not only an instruction's operand.
+parseFunctionType's words (`3684`) come from the reader's parseType at every `(`. An alias of a vector getelementptr (`1287`) is
+now typed as getGEPReturnType types it.
+
+Two rows are words or place: `6830` in a ret and in a global's initializer, and the caret of `8431`/`8823` before an asm or
+constant-expression callee. The latter is RetTypeLoc, the type before the callee, after the arguments and before InlineAsm::verify.
+
+Two rows of visitInstruction (`5680`, `5685`) had been counted shadowed, but no parser check refuses them: a call returning an
+opaque struct, and va_arg's metadata result.
+
+Seven of LLVM's own valid tests that ours refused are taken now, each a rule of LLParser, AutoUpgrade or the Attributes table:
+- Assembler/metadata: an intrinsic by its `llvm.` prefix;
+- Assembler/skip-value-numbers-globals: `@""` numbered, in the reader;
+- Assembler/uselistorder: a phi's incoming block no use;
+- Bitcode/compatibility: alignstack on a parameter;
+- Bitcode/dso_local_equivalent and Bitcode/dso_location: `ret void ()*`, the reader reading parseRet's whole type;
+- Transforms/Inline/ML/state-tracking-coro: a two-argument coro.end upgraded.
+
+An eighth, CodeGen/RISCV/inline-asm-mem-constraint-2, reads now: a backslash before no two hex digits is kept (UnEscapeLexed).
+
+Main asked for the phi's use count in the reader. It stays in the parser phase's check-uselistorder, where we mirror
+sortUseListOrder (built as recommended, not ruled by main).
+
+## Left after llvm-verify-2
+
 - Taken silently, metadata no road reads (doc/core/LIMITS.md §13): `Verifier.cpp:1000` (`!llvm.loop`'s estimated trip count), `visitAliasScopeMetadata`
   (`!alias.scope`), `visitAllocTokenMetadata`.
 
@@ -166,12 +201,12 @@ and a later line may differ (4838 against 9343's row, S3).
 | LLParser.cpp:1253 | parseAliasOrIFunc | symbol with local linkage must have default visibility | ours |  |
 | LLParser.cpp:1257 | parseAliasOrIFunc | symbol with local linkage cannot have a DLL storage class | ours |  |
 | LLParser.cpp:1263 | parseAliasOrIFunc | expected comma after alias or ifunc's type | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
-| LLParser.cpp:1280 | parseAliasOrIFunc | invalid aliasee | loud, by the lowering | ours answers the Verifier's "Aliasee should be either GlobalValue or ConstantExpr" where LLParser's 1287 comes first (p1280); both roads refuse the alias: llvm-verify-2 for the words |
-| LLParser.cpp:1287 | parseAliasOrIFunc | An alias or ifunc must have pointer type | loud, by the lowering | ours takes it (p1287); both roads refuse an alias of an expression by name: llvm-verify-2 |
+| LLParser.cpp:1280 | parseAliasOrIFunc | invalid aliasee | unreachable at the pin | the guard `ID.Kind != t_Constant` after parseValID on bitcast, getelementptr, addrspacecast and inttoptr: each keyword's branch of parseValID gives a constant or an error (4602-4625, 4740-4873), so no text reaches it (llvm-verify-2-1224; probe verify-alias-gep-constant, taken) |
+| LLParser.cpp:1287 | parseAliasOrIFunc | An alias or ifunc must have pointer type | cured | an aliasee that is no pointer, typed or a keyword's expression typed by itself, at the aliasee (llvm-verify-2-1224; probes verify-alias-not-pointer, verify-alias-not-pointer-keyword); a vector getelementptr, its type a vector of pointers (getGEPReturnType; llvm-verify-3-1224; probe verify-alias-vector-gep) |
 | LLParser.cpp:1300 | parseAliasOrIFunc | redefinition of global '@ … ' | ours |  |
 | LLParser.cpp:1337 | parseAliasOrIFunc | expected partition string | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:1343 | parseAliasOrIFunc | unknown alias or ifunc property! | syntax | LLParser's grammar: the reader refuses the unknown keyword in its own words |
-| LLParser.cpp:1353 | parseAliasOrIFunc | forward reference and definition of alias have different types | loud, by the lowering | ours takes it (p1353); both roads refuse the alias by name: llvm-verify-2 |
+| LLParser.cpp:1353 | parseAliasOrIFunc | forward reference and definition of alias have different types | cured | a forward reference in another address space than the aliasee's, an alias's or an ifunc's, at the alias's type (llvm-verify-2-1224; probes verify-alias-forward-addrspace, verify-ifunc-forward-addrspace; a global's, 1511, and a function's, 7205, were ours: verify-global-forward-addrspace, verify-function-forward-addrspace) |
 | LLParser.cpp:1405 | parseSanitizer | non-sanitizer token passed to LLParser::parseSanitizer() | in memory | an assertion of the parser's own calls |
 | LLParser.cpp:1431 | parseGlobal | symbol with local linkage must have default visibility | ours |  |
 | LLParser.cpp:1435 | parseGlobal | symbol with local linkage cannot have a DLL storage class | ours |  |
@@ -291,10 +326,10 @@ and a later line may differ (4838 against 9343's row, S3).
 | LLParser.cpp:6648 | parseDIArgList | expected '(' here | group: debug info | the specialized nodes' fields and debug records |
 | LLParser.cpp:6660 | parseDIArgList | expected ')' here | ours |  |
 | LLParser.cpp:6757 | parseValueAsMetadata | invalid metadata-value-metadata roundtrip | ours |  |
-| LLParser.cpp:6830 | convertValIDToValue | functions are not values, refer to them as pointers | loud, by the lowering | ours answers "global variable reference must have pointer type" where LLParser's 6830 comes first (p6830); both roads refuse a function by value: llvm-verify-2 for the words |
+| LLParser.cpp:6830 | convertValIDToValue | functions are not values, refer to them as pointers | cured | convertValIDToValue's first question, before the global's pointer type (llvm-verify-2-1224; probe verify-function-value); a ret's value, the reader reading parseRet's whole type, and a global's initializer, parsed before the global's type check (llvm-verify-3-1224; probes verify-fn-value-ret, verify-fn-value-global-init) |
 | LLParser.cpp:6835 | convertValIDToValue | invalid use of function-local name | ours |  |
 | LLParser.cpp:6840 | convertValIDToValue | invalid use of function-local name | ours |  |
-| LLParser.cpp:6845 | convertValIDToValue | invalid type for inline asm constraint string | loud, by the lowering | both roads refuse inline assembly as a value (p6845); ours takes it: llvm-verify-2 |
+| LLParser.cpp:6845 | convertValIDToValue | invalid type for inline asm constraint string | cured | inline assembly anywhere but a callee: an instruction's operand (llvm-verify-2-1224; probe verify-inline-asm-value), and since llvm-verify-3-1224 every value convertValIDToValue resolves, a global's initializer, an aggregate's element and a constant expression's operand, at that asm (past an asm callee; probes verify-asm-global-init, verify-asm-global-aggregate, verify-asm-global-constexpr, verify-asm-constexpr, verify-asm-arg-after-asm-callee) |
 | LLParser.cpp:6865 | convertValIDToValue | integer/byte constant must have integer/byte type | ours |  |
 | LLParser.cpp:6873 | convertValIDToValue | floating point constant invalid for type | cured | a plain 0x double a smaller type cannot hold (llvm-fp-float-hex), at any digit count under 2^64 (a656, S1: 17 or more fell through); probes verify-fp-float-hex-*, verify-fp-half-hex-inexact, verify-fp-hex-17-inexact, verify-fp-half-hex-17-inexact |
 | LLParser.cpp:6902 | convertValIDToValue | floating point constant does not have type ' … ' | shadowed | 6873 answers first for a non-fp type (p6902), ours |
@@ -319,7 +354,7 @@ and a later line may differ (4838 against 9343's row, S3).
 | LLParser.cpp:7103 | parseFunctionHeader | invalid function linkage type | ours |  |
 | LLParser.cpp:7107 | parseFunctionHeader | symbol with local linkage must have default visibility | ours |  |
 | LLParser.cpp:7111 | parseFunctionHeader | symbol with local linkage cannot have a DLL storage class | ours |  |
-| LLParser.cpp:7115 | parseFunctionHeader | invalid function return type | loud, by the lowering | ours answers a later "invalid type for undef constant" (p7115); both roads refuse label by name: llvm-verify-2 for the words |
+| LLParser.cpp:7115 | parseFunctionHeader | invalid function return type | cured | a define's or a declare's return type label, metadata or a function type, at it (llvm-verify-2-1224; probes verify-define-return-label, verify-declare-return-label, verify-declare-return-metadata, verify-define-return-function); parseFunctionType's own words at a written function type's `(` (3684-3685; verify-call-fn-type-return-label, verify-invoke-fn-type-return-label), and since llvm-verify-3-1224 the reader's parseType at every `(`: a type definition's, an alias's, a written type whose return type is a function type (verify-fntype-typedef-label, verify-fntype-typedef-fn-return, verify-fntype-alias-metadata, verify-fntype-call-fn-return) |
 | LLParser.cpp:7128 | parseFunctionHeader | expected function name | ours |  |
 | LLParser.cpp:7134 | parseFunctionHeader | expected '(' in function argument list … 'builtin' attribute not valid on function … functions with 'sret' argument must return void … invalid forward reference to function ' … ' with wrong type: expected ' … ' but was ' … ' … invalid redefinition of function ' … ' … redefinition of function '@ … ' …  … type of definition and forward reference of '@ … ' disagree: expected ' … ' but was ' … ' … Created function in wrong AS … redefinition of argument '% … ' … cannot take blockaddress inside a declaration … Expected local id or name … referenced value is not a basic block … expected '{' in function body … function body requires at least one basic block … debug record should not appear in a module containing debug info intrinsics | ours |  |
 | LLParser.cpp:7447 | parseBasicBlock | expected '=' after instruction id | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
@@ -359,7 +394,7 @@ and a later line may differ (4838 against 9343's row, S3).
 | LLParser.cpp:8051 | parseIndirectBr | expected ']' at end of block list | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:8106 | parseInvoke | expected 'to' in invoke | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:8108 | parseInvoke | expected 'unwind' in invoke | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
-| LLParser.cpp:8117 | parseInvoke | Invalid result type for LLVM function | loud, by the lowering | ours takes it (p8117); both roads refuse label by name: llvm-verify-2 |
+| LLParser.cpp:8117 | parseInvoke | Invalid result type for LLVM function | cured | invoke's short syntax with a result label or metadata, after its labels, before its callee (llvm-verify-2-1224; probe verify-invoke-result-label) |
 | LLParser.cpp:8140 | parseInvoke | too many arguments specified | ours |  |
 | LLParser.cpp:8144 | parseInvoke | argument is not of expected type ' … ' | ours |  |
 | LLParser.cpp:8151 | parseInvoke | not enough parameters specified for call | ours |  |
@@ -384,7 +419,7 @@ and a later line may differ (4838 against 9343's row, S3).
 | LLParser.cpp:8402 | parseCallBr | expected 'to' in callbr | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:8404 | parseCallBr | expected '[' in callbr | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:8423 | parseCallBr | expected ']' at end of block list | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
-| LLParser.cpp:8431 | parseCallBr | Invalid result type for LLVM function | loud, by the lowering | callbr with a result is refused by name on both roads (f-callbr-lp); ours takes a bad one: llvm-verify-2 |
+| LLParser.cpp:8431 | parseCallBr | Invalid result type for LLVM function | cured | callbr's, the same (llvm-verify-2-1224; probe verify-callbr-result-label) |
 | LLParser.cpp:8454 | parseCallBr | too many arguments specified | ours |  |
 | LLParser.cpp:8458 | parseCallBr | argument is not of expected type ' … ' | ours |  |
 | LLParser.cpp:8465 | parseCallBr | not enough parameters specified for call | ours |  |
@@ -400,7 +435,7 @@ and a later line may differ (4838 against 9343's row, S3).
 | LLParser.cpp:8585 | parseSelect | expected ',' after select condition | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:8587 | parseSelect | expected ',' after select value | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:8605 | parseVAArg | expected ',' after vaarg operand | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
-| LLParser.cpp:8610 | parseVAArg | va_arg requires operand with first class type | loud, by the lowering | ours takes it (p8610); both roads refuse a function type by value: llvm-verify-2 |
+| LLParser.cpp:8610 | parseVAArg | va_arg requires operand with first class type | cured | va_arg's type no first class type, a function type or an opaque struct (llvm-verify-2-1224; probes verify-va-arg-function-type, verify-va-arg-opaque-struct) |
 | LLParser.cpp:8622 | parseExtractElement | expected ',' after extract value | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
 | LLParser.cpp:8627 | parseExtractElement | invalid extractelement operands | ours |  |
 | LLParser.cpp:8639 | parseInsertElement | expected ',' after insertelement value | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
@@ -418,7 +453,7 @@ and a later line may differ (4838 against 9343's row, S3).
 | LLParser.cpp:8753 | parseLandingPad | 'filter' clause has an invalid type | ours |  |
 | LLParser.cpp:8758 | parseLandingPad | clause argument must be a constant | ours |  |
 | LLParser.cpp:8802 | parseCall | expected 'tail call', 'musttail call', or 'notail call' | syntax | LLParser's grammar: the reader refuses the text in its own words (unread, never taken) |
-| LLParser.cpp:8823 | parseCall | Invalid result type for LLVM function | loud, by the lowering | ours takes it (p8823); both roads refuse label by name: llvm-verify-2 |
+| LLParser.cpp:8823 | parseCall | Invalid result type for LLVM function | cured | call's, the same (llvm-verify-2-1224; probe verify-call-result-label) |
 | LLParser.cpp:8847 | parseCall | too many arguments specified | ours |  |
 | LLParser.cpp:8851 | parseCall | argument is not of expected type ' … ' | ours |  |
 | LLParser.cpp:8858 | parseCall | not enough parameters specified for call | ours |  |
@@ -1535,8 +1570,8 @@ and a later line may differ (4838 against 9343's row, S3).
 | Verifier.cpp:5665 | visitInstruction | Instruction not embedded in basic block! | in memory | parents, other modules and functions, null operands: only the API builds them |
 | Verifier.cpp:5669 | visitInstruction | Only PHI nodes may reference their own value! | ours |  |
 | Verifier.cpp:5675 | visitInstruction | Instruction has a name, but provides a void value! | shadowed | LLParser's "instructions returning void cannot have a name" |
-| Verifier.cpp:5680 | visitInstruction | Instruction returns a non-scalar type! | shadowed | LLParser's instruction type checks |
-| Verifier.cpp:5685 | visitInstruction | Invalid use of metadata! | shadowed | LLParser's metadata-as-value checks |
+| Verifier.cpp:5680 | visitInstruction | Instruction returns a non-scalar type! | cured | a call's result an opaque struct, no first class type (Type.cpp:251-262), which no LLParser check refuses (llvm-verify-3-1224; probe verify-call-opaque-result) |
+| Verifier.cpp:5685 | visitInstruction | Invalid use of metadata! | cured | va_arg's metadata result (metadata first class at LLParser.cpp:8609; callbr's is LLParser's 8431 first) (llvm-verify-3-1224; probe verify-va-arg-metadata) |
 | Verifier.cpp:5693 | visitInstruction | Instruction referencing instruction not embedded in a basic block! | in memory | parents, other modules and functions, null operands: only the API builds them |
 | Verifier.cpp:5698 | visitInstruction | Use of instruction is not an instruction! | in memory | parents, other modules and functions, null operands: only the API builds them |
 | Verifier.cpp:5708 | visitInstruction | Instruction has null operand! | in memory | parents, other modules and functions, null operands: only the API builds them |
