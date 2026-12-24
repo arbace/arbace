@@ -554,6 +554,8 @@ that panics replaces the panic in progress. A panic not recovered goes on.\n"
       (when (or (== ps nil) (.-recovered ps) (.-exit ps) (== (.-val ps) nil))
         (return nil))
       (set! (.-recovered ps) true)
+      (when (isNilPanic (.-val ps))
+        (return nil))
       (.-val ps))))
 
 (go/func DeferredRecover
@@ -567,9 +569,37 @@ yet recovered.\n"
         (return nil))
       (r fr))))
 
-(go/func Panic "Panic is (panic v): Go's panic (G12).\n" ^Stmt [^R v]
+(go/func Panic "Panic is (panic v): Go's panic (G12); of a nil value with panicnil=1, a nilPanic.\n" ^Stmt [^R v]
   (fn ^Ctl [^{:tag (* Frame)} fr]
-    (panic (v fr))))
+    (let [x (v fr)]
+      (when (and (== x nil) (panicNil))
+        (panic (lit nilPanic)))
+      (panic x))))
+
+(go/type nilPanic "nilPanic is the value goi panics with for a (panic nil) under GODEBUG's panicnil=1: recover gives nil for it, a
+report prints nil. Go's own nil panic would be a panic that unwind's recover does not see.\n"
+  (struct))
+
+(go/func isNilPanic ^bool [^any v]
+  (let [(values _ ok) (assert nilPanic v)]
+    ok))
+
+(go/var ^{:tag bool :doc "panicNilDefault is panicnil=1 as the program's //go:debug lines and its module's Go version set it.\n"}
+  panicNilDefault false)
+
+(go/func SetPanicNil "SetPanicNil sets the program's default of GODEBUG's panicnil.\n" [^bool on]
+  (set! panicNilDefault on))
+
+(go/func panicNil
+  "panicNil says whether a (panic nil) panics with nil (panicnil=1), as before go1.21, rather than with a
+*runtime.PanicNilError: the last setting of the environment's GODEBUG, else the program's default.\n"
+  ^bool []
+  (let [on panicNilDefault]
+    (range [_ s (strings/Split (os/Getenv "GODEBUG") ",")]
+      (let [(values v ok) (strings/CutPrefix s "panicnil=")]
+        (when ok
+          (set! on (== v "1")))))
+    on))
 
 ;; ---------------------------------------------------------------------------------------
 ;; os.Exit (§2.7, §6.7) and the two modes
@@ -669,7 +699,9 @@ are goi's frames' names.\n"
               (break :entries))
             (print "\t"))
           (print "panic: ")
-          (printValue (panicArg (.-val e)))
+          (if (isNilPanic (.-val e))
+            (print "nil")
+            (printValue (panicArg (.-val e))))
           (cond
             (and (.-recovered e) (aget rep i)) (print " [recovered, repanicked]")
             (.-recovered e) (print " [recovered]"))

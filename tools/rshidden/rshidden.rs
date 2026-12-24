@@ -11,7 +11,9 @@
 //   python3 group.py OUT STD-IFACE.edn arbace/rust/front/std_hidden.ae
 // After them (rust-refuse-2-1223), what else rustc's checks ask of std that std-iface.edn does not say: (module PATH
 // FEATURE NAME ...), a module's unstable items (`#[unstable]`, its own inherited); (required TRAIT NAME ...), a trait's
-// items without a default; (open ENUM), a #[non_exhaustive] enum; (fields STRUCT NAME ...), a struct's public fields, where it has any.
+// items without a default; (open ENUM), a #[non_exhaustive] enum; (fields STRUCT NAME ...), a struct's public fields, where it has any;
+// (rust-silent-5-1224) (unsized TYPE INDEX ...), a type's parameters that need not be Sized; (needs TYPE INDEX TRAIT), a parameter's
+// bound by a trait without arguments; (tail TYPE INDEX), a type that is Sized where that parameter is, (tail TYPE) one that never is.
 // OUT holds (CONTAINER FEATURE NAME ...) lines, FEATURE `-` for the private ones, CONTAINER the impl's or the trait's path as
 // std-iface.edn writes it; group.py writes them as std_hidden.ae's lines.
 #![feature(rustc_private)]
@@ -24,7 +26,8 @@ extern crate rustc_span;
 
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::StabilityLevel;
-use rustc_middle::ty::{TyCtxt, fast_reject::SimplifiedType};
+use rustc_hir::attrs::lang_items::LangItem;
+use rustc_middle::ty::{GenericParamDefKind, SizedTraitKind, TyCtxt, TyKind, fast_reject::SimplifiedType};
 use rustc_span::def_id::DefId;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -82,6 +85,30 @@ fn hidden(tcx: TyCtxt<'_>) -> String {
             unstable.entry((path(tcx, tcx.parent(d)), feature)).or_default().insert(tcx.item_name(d).to_string());
         }
         let quoted = |ns: Vec<String>| ns.iter().map(|n| format!(" {n:?}")).collect::<String>();
+        if matches!(tcx.def_kind(d), DefKind::Struct | DefKind::Enum | DefKind::Union) {
+            let gs = tcx.generics_of(d);
+            let mut sized = HashSet::new();
+            for (c, _) in tcx.clauses_of(d).clauses {
+                let Some(t) = c.as_trait_clause().map(|t| t.skip_binder()) else { continue };
+                let TyKind::Param(p) = t.self_ty().kind() else { continue };
+                if tcx.is_lang_item(t.def_id(), LangItem::Sized) {
+                    sized.insert(p.index);
+                } else if t.trait_ref.args.len() == 1 && !tcx.is_lang_item(t.def_id(), LangItem::MetaSized) && !tcx.is_lang_item(t.def_id(), LangItem::PointeeSized) {
+                    more.insert(format!("(needs {:?} {:?} {:?})\n", path(tcx, d), p.index.to_string(), path(tcx, t.def_id())));
+                }
+            }
+            let ns: Vec<String> = gs.own_params.iter().filter(|p| matches!(p.kind, GenericParamDefKind::Type { .. }) && !sized.contains(&p.index)).map(|p| p.index.to_string()).collect();
+            if tcx.def_kind(d) == DefKind::Struct && let Some(t) = tcx.adt_sizedness_constraint((d, SizedTraitKind::Sized)) {
+                match t.skip_binder().kind() {
+                    TyKind::Param(p) => more.insert(format!("(tail {:?} {:?})\n", path(tcx, d), p.index.to_string())),
+                    TyKind::Str | TyKind::Slice(_) | TyKind::Dynamic(..) => more.insert(format!("(tail {:?})\n", path(tcx, d))),
+                    _ => false,
+                };
+            }
+            if !ns.is_empty() {
+                more.insert(format!("(unsized {:?}{})\n", path(tcx, d), quoted(ns)));
+            }
+        }
         match tcx.def_kind(d) {
             DefKind::Trait => {
                 let ns: Vec<String> = tcx.associated_items(d).in_definition_order().filter(|i| i.opt_name().is_some() && !i.defaultness(tcx).has_value()).map(|i| i.name().to_string()).collect();

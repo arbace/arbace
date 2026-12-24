@@ -14,6 +14,7 @@
                          than its type
     a type               E0072 a value inside itself; E0081 a discriminant twice; E0106 a lifetime not written; E0392 a parameter unused; E0128 a default
                          that names a later one; E0084, E0732 an enum's representation; E0044 a foreign function's type parameters
+    a type's arguments   E0277 what the type asks of them, Sized among it; E0308 a const argument or default of another type
     a type written       E0404, E0405, E0411, E0425 its name, a trait's; E0401 an outer function's parameter; E0107 the number of its arguments; E0109 arguments of a primitive; E0121 `_` in a signature; E0038, E0191, E0225 of a trait object; E0658 `!` or an unstable item of a library; E0015 a length's call of a
                          function not `const`
 
@@ -108,12 +109,13 @@
              ;; (rust-silent-3-1224: `fn o() -> P` for a trait's `fn o() -> impl Display`)
              (when-let [[code words] (tc/output-unmet (peek (sig want args)) (peek (sig have nil)))] [(err f code words ", required by `" nm "` of its trait")]))))))))
 
-(declare found at field-types super-closure)
+(declare const-arg-error found at field-types super-closure)
 
 (defn- within
   "The first of the clauses CS ([TRAIT ARGS] each) that surely fails where the definition D stands, or nil"
   [d cs]
-  (tc/with-solver d (fn [] (some (fn [[tr as :as c]] (when-not (or (has-part? #{:err :unknown :infer :cexpr :cpath} as) (tc/clause-may-hold? c)) c)) cs))))
+  (when (seq cs)
+    (tc/with-solver d (fn [] (some (fn [[tr as :as c]] (when-not (or (has-part? #{:err :unknown :infer :cexpr :cpath} as) (tc/clause-may-hold? c)) c)) cs)))))
 
 (defn- unmet [d code [tr as] & words]
   (apply err d code "the trait bound `" (show (first as)) ": " (def-name tr) "` is not satisfied" words))
@@ -153,7 +155,8 @@
         :let [t (when (= :const (:kind p)) (try (c/in-def (:id d) (c/lower-ty (:ty p))) (catch Exception _ nil)))
               e (cond (and (= :lifetime (:kind p)) (= "'static" (str (:name p)))) ["E0262" "invalid lifetime parameter name: `'static`"]
                       (has-part? #{:param} t) ["E0770" "the type of const parameters must not depend on other generic parameters"]
-                      (and (= :adt (first t)) (not (tc/has-feature?))) ["error" "`" (show t) "` is forbidden as the type of a const generic parameter"])]
+                      (and (= :adt (first t)) (not (tc/has-feature?))) ["error" "`" (show t) "` is forbidden as the type of a const generic parameter"]
+                      :else (when-let [w (c/in-def (:id d) (const-arg-error d {:kind (:kind p) :name (:name p) :hir p} (:default p)))] w))]
         :when e]
     (apply at d (if (map? (:ty p)) (:ty p) p) e)))
 
@@ -196,18 +199,63 @@
                                         (c/explicit-clauses (:id d)))))]
               [(unmet d "E0367" c " by the type, which its `Drop` impl asks")])))))
 
-(defn- written-errors
-  "E0277 in the types the definition D's signature or fields write: a parameter's or a return's type of no known size, an ADT of the crate at
-  arguments its clauses refuse"
+(defn- unmet-needs "The first of the clauses CS that surely fails where D stands, told at the place of AT, or nil" [d at cs]
+  (when-let [c (within d (for [c (distinct cs)] [(first c) (tc/erase-ty (second c))]))] [(unmet at "E0277" c)]))
+
+(defn- clause-needs
+  "What the clauses CS, a definition's own or an item's bounds, ask of the types within them; an argument that names a lifetime of the
+  clause's own binder is not asked (`impl Fn(&Q<N>)`), as rustc's is not"
+  [cs]
+  (mapcat (fn [c] (let [asked (fn [as] (mapcat #(tc/wf-needs % true) (remove tc/bound-region? as)))]
+                    (case (first c)
+                      :trait (let [[tr as] (second c)] (concat (remove tc/bound-region? (tc/trait-needs tr as)) (asked as)
+                                                               ;; (a function's argument is a value: `F: Fn(str)`)
+                                                               (when (and (tc/fn-trait? tr) (= :tuple (first (second as)))) (remove tc/bound-region? (for [e (second (second as))] ["core::marker::Sized" [e]])))))
+                      :proj (concat (asked (nth c 2)) (asked [(nth c 3)]))
+                      nil))) cs))
+
+(defn- global-errors
+  "A clause of D's that names no parameter has to hold by itself (`where N: Copy`)"
   [d]
-  (let [fn? (#{"Fn" "AssocFn"} (kind-of d)) sig (when fn? (c/fn-sig (:id d))) body? (:body (:node d))
-        ts (if fn? (conj (vec (:inputs sig)) (:output sig)) (map second (field-types d)))]
+  (when-let [c (tc/with-solver d (fn [] (binding [c/*scope* []]
+                                          (some (fn [c] (when (and (= :trait (first c)) (not (has-part? #{:param :cparam :re-early :re-bound :err :unknown :infer :cexpr :cpath :proj :opaque :ext-opaque} c))
+                                                                   (not (tc/clause-may-hold? [(first (second c)) (tc/erase-ty (second (second c)))]))) (second c)))
+                                                (c/explicit-clauses (:id d))))))]
+    [(unmet d "E0277" c)]))
+
+(defn- default-errors
+  "A parameter's default against D's clauses, where it leaves no parameter in one (check_where_clauses)"
+  [d]
+  (let [ds (remove (fn [[_ t]] (has-part? #{:param :cparam :err} t)) (c/param-defaults (:id d))) g (c/generics-any (:id d))]
+    (when (seq ds)
+      (let [ds (into {} ds) args (mapv (fn [p a] (get ds (:name p) a)) (c/all-params g) (c/identity-args g))]
+        (unmet-needs d d (for [c (c/explicit-clauses (:id d)) :when (= :trait (first c)) :let [[tr as] (second c) as2 (c/subst as args)]
+                               :when (and (not= as as2) (not (has-part? #{:param :cparam} as2)))] [tr as2]))))))
+
+(defn- written-errors
+  "E0277 in what the definition D writes: a type whose arguments its own clauses refuse, a type of no known size where one is asked (a parameter
+  and an output of a function with a body, a field but a struct's last, a static, a constant's value), a bound, a header or a default of such a
+  type. rust-silent-5-1224: the fields and signatures alone were asked before, and not a bound; the planted faults rf-wf-bounds, rf-wf-sized"
+  [d]
+  (let [k (kind-of d) n (:node d) fn? (#{"Fn" "AssocFn"} k) id (:id d) sized (fn [ts] (when (not= tc/*fault* "rf-wf-sized") (for [t ts] ["core::marker::Sized" [t]])))
+        bounds? (not= tc/*fault* "rf-wf-bounds") impl-of? (let [p (c/def-of (:parent d))] (and (impl? p) (:of-trait (:node p))))
+        type-of (fn [d] (c/type-of (:id d)))]
     (concat
-     (when (and body? (not (tc/has-feature?)))
-       (when-let [t (some #(when (#{:slice :str :dyn} (first %)) %) ts)] [(err d "E0277" "the size for values of type `" (show t) "` cannot be known at compilation time")]))
-     (when-let [c (within d (for [t (parts (tc/erase-ty (vec ts))) :when (and (vector? t) (= :adt (first t)) (number? (second t)))
-                                  c (c/explicit-clauses (second t)) :when (= :trait (first c))] [(first (second c)) (tc/erase-ty (c/subst (second (second c)) (vec (nth t 2))))]))]
-       [(unmet d "E0277" c)]))))
+     (when (and bounds? (or fn? (impl? d) (#{"Struct" "Enum" "Union" "Trait"} k)))
+       (concat (global-errors d) (unmet-needs d d (clause-needs (c/explicit-clauses id)))))
+     (when (and bounds? (#{"Struct" "Enum" "Union" "Trait"} k)) (default-errors d))
+     (cond
+       fn? (let [sig (c/fn-sig id) ts (conj (vec (:inputs sig)) (:output sig))]
+             (concat (unmet-needs d d (concat (tc/wf-needs ts) (when (and (:body n) (not (tc/has-feature? "unsized_fn_params"))) (sized ts))))
+                     (when bounds? (unmet-needs d d (mapcat #(clause-needs (c/item-bounds (nth % 2))) (filter #(and (vector? %) (= :opaque (first %)) (number? (nth % 2 nil))) (parts ts)))))))
+       (#{"Struct" "Enum" "Union"} k)
+       (let [fs (field-types d) last-one (when (= "Struct" k) (last fs))]
+         (mapcat (fn [[f t :as x]] (unmet-needs d f (concat (tc/wf-needs t) (when-not (identical? x last-one) (sized [t]))))) fs))
+       (impl? d) (let [[self [tr as]] (c/impl-header id)]
+                   (when bounds? (unmet-needs d d (concat (tc/wf-needs self) (when tr (concat (tc/trait-needs tr as) (tc/wf-needs (vec (rest as)))))))))
+       (= "AssocTy" k) (if impl-of? (unmet-needs d d (tc/wf-needs (type-of d)))
+                           (when (and bounds? (= "Trait" (kind-of (c/def-of (:parent d))))) (unmet-needs d d (clause-needs (c/item-bounds id)))))
+       (re-find #"^(Assoc)?Const|^Static" k) (let [t (type-of d)] (unmet-needs d d (concat (tc/wf-needs t) (when (or (:expr n) (str/starts-with? k "Static")) (sized [t])))))))))
 
 (defn- impl-errors [d]
   (let [n (:node d) [self tref] (c/impl-header (:id d))]
@@ -219,7 +267,8 @@
           (concat
            (when (= tr (c/lang "drop")) (drop-errors d self))
            (promise-errors d tr targs items)
-           (when (seq missing) [(err d "E0046" "not all trait items implemented, missing: " (str/join ", " (map #(str "`" % "`") (sort missing))))])
+           ;; (one that specializes another takes the other's items, `impl<I: Iterator> BoxIter for Box<I>`)
+           (when (and (seq missing) (not (tc/has-feature? "min_specialization")) (not (tc/has-feature? "specialization"))) [(err d "E0046" "not all trait items implemented, missing: " (str/join ", " (map #(str "`" % "`") (sort missing))))])
            (when (number? tr)
              (let [t? (= :unsafe (:safety (:node (c/def-of tr))))
                    ;; (Drop with #[may_dangle] is the library's alone)
@@ -320,7 +369,12 @@
      (when-let [[f _] (first (filter (fn [[_ t]] (inside? (:id d) t #{})) fs))]
        [(err d "E0072" "recursive type `" (nm-of d) "` has infinite size (its field `" (nm-of f) "`)")])
      (when-not (has-part? #{:err :unknown :infer} ts)
-       (let [used (param-uses ts)]
+       ;; (rust-silent-5-1224: and the type that a projection of the used ones is said to be, `struct D<K, I: Iterator<Item = K>>(I)`,
+       ;; identify_constrained_generic_params)
+       (let [ps (filter #(= :proj (first %)) (c/explicit-clauses (:id d)))
+             used (loop [used (param-uses ts)]
+                    (let [more (into used (mapcat #(param-uses [(nth % 3)]) (filter #(every? used (param-uses (nth % 2))) ps)))]
+                      (if (= more used) used (recur more))))]
          (for [p (:params (c/generics-of (:id d))) :when (and (not= :const (:kind p)) (not (contains? used (:index p))))]
            (err d "E0392" (if (= :lifetime (:kind p)) "lifetime" "type") " parameter `" (:name p) "` is never used"))))
      ;; a parameter's default that names one declared after it
@@ -344,7 +398,7 @@
      (when (= "Union" (kind-of d))
        (tc/with-solver d
          (fn [] (doall (for [[f _] (field-types d) :let [t (try (c/type-of (:id f)) (catch Exception _ nil))
-                                                         bad? (fn bad? [t] (case (first t) (:ref :err :unknown nil) false :tuple (some bad? (second t)) :array (bad? (second t))
+                                                         bad? (fn bad? [t] (case (first t) (:ref :err :unknown nil) false (:slice :str :dyn) true :tuple (some bad? (second t)) :array (bad? (second t))
                                                                              :adt (and (not= (second t) (c/lang "manually_drop")) (not (tc/clause-may-hold? ["core::marker::Copy" [t]]))) false))]
                              :when (bad? t)]
                          (err f "E0740" "field must implement `Copy` or be wrapped in `ManuallyDrop<...>` to be used in a union"))))))
@@ -504,17 +558,50 @@
      (:node d) nil)
     @out))
 
+(defn- const-arg-ty
+  "The type of the const argument X where D stands, as far as its text tells: a literal's, a const parameter's; :int an integer literal's
+  without a suffix, nil another expression's"
+  [d x]
+  (case (:kind x)
+    :lit (let [{:keys [lit-kind suffix]} (:lit x) s (when suffix (str suffix))]
+           (case (str lit-kind) "Bool" [:bool] "Char" [:char] "Byte" [:uint "u8"]
+                 "Integer" (cond (nil? s) :int (str/starts-with? s "u") [:uint s] (str/starts-with? s "i") [:int s]) nil))
+    :unary (when (= "-" (:op x)) (const-arg-ty d (:expr x)))
+    (:paren :group :drop-temps) (const-arg-ty d (:expr x))
+    :block (when (empty? (:stmts (:block x))) (some->> (:expr (:block x)) (const-arg-ty d)))
+    :path (let [a (try (c/lower-const-arg x) (catch Exception _ nil))]
+            (when (= :cparam (first a))
+              (some (fn [id] (some #(when (and (= :const-has-type (first %)) (= (last a) (last (second %)))) (nth % 2)) (c/explicit-clauses id)))
+                    (take-while some? (iterate c/def-parent (:id d))))))
+    nil))
+
+(defn- const-arg-error
+  "[CODE WORDS]: the const argument, or default, X of the const parameter P where D stands is of another type than P's, or nil; the planted
+  fault rf-const-arg"
+  [d p x]
+  (when (and (= :const (:kind p)) (:ty (:hir p)) (map? x) (not= tc/*fault* "rf-const-arg"))
+    (let [want (try (c/lower-ty (:ty (:hir p))) (catch Exception _ nil)) got (const-arg-ty d x) param? (= :path (:kind x))]
+      (when (and got (#{:bool :char :int :uint} (first want)) (not= want got) (not (and (= :int got) (#{:int :uint} (first want)))))
+        ;; (a const parameter's own is told by its clause, with no code)
+        [(if param? "error" "E0308") (if param? (str "the constant `" (str/join "::" (map :ident (:segs (:path x)))) "` is not of type `" (show want) "`") (str "mismatched types: the constant argument of `" (:name p) "`: expected `" (show want) "`, found `" (if (= :int got) "integer" (show got)) "`"))]))))
+
 (defn- argument-errors
   "E0107, E0109: the types written in D's node, its body's too, whose arguments are not their type's. An inner item's are its own"
   [d]
   (let [out (atom []) say! (fn [t & ws] (when (vector? (:span t)) (swap! out conj (apply at d t ws)))) id (:id d)
+        ;; (rust-silent-5-1224: an argument of a bound that names a lifetime of the bound's own binder is not asked: `impl Fn(&dyn NotAnObjects)`)
+        skip (atom #{})
+        skip! (fn [b] (doseq [s (:segs (:trait b)) :let [xs (:inputs (:args s)) own (set (map (comp str :name) (:bound-params b)))]
+                              :when (and (:paren (:args s)) (or (elided xs) (some #(and (map? %) (:lifetime %) (own (str (:name (:lifetime %))))) (parts xs))))
+                              x (parts xs) :when (and (map? x) (= :dyn (:kind x)))] (swap! skip conj (:span x))))
         trait-ty? (fn [t] (and (= :ty (:node t)) (= :path (:kind t)) (not (:lang (:path t))) (let [[k _ kd] (try (c/res-def (:path t)) (catch Exception _ nil))] (and (#{:local :ext} k) (= "Trait" (str kd))))))]
     (c/in-def id
       (binding [c/*body* (c/body-fn id)]
         ((fn walk [x]
            (cond (map? x)
                  (when-not (and (#{:item :assoc} (:node x)) (not (identical? x (:node d))))
-                   (when (and (= :ty (:node x)) (= :dyn (:kind x)) (vector? (:span x)) (not (and c/*expansion-span?* (c/*expansion-span?* (:span x))))) (swap! out into (object-errors d x)))
+                   (doseq [b (when (not= :dyn (:kind x)) (:bounds x)) :when (and (map? b) (:trait b))] (skip! b))
+                   (when (and (= :ty (:node x)) (= :dyn (:kind x)) (vector? (:span x)) (not (contains? @skip (:span x))) (not (and c/*expansion-span?* (c/*expansion-span?* (:span x))))) (swap! out into (object-errors d x)))
                    ;; a library's item under an #[unstable] feature the crate has not turned on (a macro's expansion may name it)
                    (when (and (:segs x) (not (:lang x)) (nil? (:file x)) (nil? (:krate x)) (not= "$crate" (:ident (first (:segs x)))) (vector? (:span x)) (not (and c/*expansion-span?* (c/*expansion-span?* (:span x)))))
                      (let [[k p] (try (c/res-def x) (catch Exception _ nil)) p (when (= :ext k) (str/replace p #"::\{constructor#\d+\}$" "")) f (when p (std-hidden/hidden (c/path-parent p) (c/path-name p)))]
@@ -554,7 +641,10 @@
                                    least (count (remove #(or (:default %) (:ext-default %)) ts))]
                                (cond (and (pos? nl) (not= nl ls)) (say! x "E0107" "`" (def-name t) "` takes " ls " lifetime arguments but " nl " were supplied")
                                      (or (> given (count ts)) (< given least))
-                                     (say! x "E0107" "`" (def-name t) "` takes " (if (= least (count ts)) "" (str least " to ")) (count ts) " generic arguments but " given " were supplied"))))))
+                                     (say! x "E0107" "`" (def-name t) "` takes " (if (= least (count ts)) "" (str least " to ")) (count ts) " generic arguments but " given " were supplied")
+                                     (= k :local)
+                                     (when-let [w (some (fn [[p a]] (const-arg-error d p (or (:const a) (when (= :path (:kind (:ty a))) (assoc (:ty a) :node :expr))))) (map vector ts (filter #(or (:ty %) (:const %)) (:args ga))))]
+                                       (apply say! x w)))))))
                    ;; an array's length, a repeat's count, a const argument: evaluated at compile time
                    (doseq [k [:len :count :const] :let [e (get x k)] :when (and (map? e) (= :expr (:node e)))]
                      ((fn calls [e]
@@ -583,7 +673,8 @@
 (defn errors []
   (let [ds (c/defs) safe (fn [f & args] (try (doall (apply f args)) (catch Exception e (when (System/getenv "RF_ITEMS_TRACE") (binding [*out* *err*] (println "items:" (str e)))) nil)))
         adts (fn [tr] (set (for [d ds :when (impl? d) :let [[self tref] (try (c/impl-header (:id d)) (catch Exception _ nil))] :when (and tref (= tr (first tref)) (= :adt (first self)))] (second self))))]
-    (binding [*kids* (group-by :parent ds)]
+    ;; (the traits in scope once for all: with-solver would look through the crate's uses for each definition)
+    (binding [*kids* (group-by :parent ds) tc/*scope-traits* (tc/std-traits-in-scope)]
       (let [drops (adts (c/lang "drop"))]
         (vec (distinct (concat
               (mapcat (fn [d] (when (and (impl? d) (:of-trait (:node d)) (:vis (:node d))) [(err d "E0449" "visibility qualifiers are not permitted here")])) ds)
@@ -599,7 +690,7 @@
               (mapcat (fn [d] (when (and (not (:foreign (:node d))) (re-find #"^(Assoc)?(Fn|Const|Static)" (kind-of d))) (safe loop-errors d))) ds)
               (mapcat (fn [d] (when-not (tc/has-feature?) (safe gate-errors d))) ds)
               (mapcat (fn [d] (safe param-errors d)) ds)
-              (mapcat (fn [d] (when (and (#{"Fn" "AssocFn" "Struct" "Union" "Enum"} (kind-of d)) (not (:foreign (:node d)))) (safe written-errors d))) ds)
+              (mapcat (fn [d] (when (and (or (impl? d) (re-find #"^((Assoc)?(Fn$|Const|Ty$)|Static|Struct$|Union$|Enum$|Trait$)" (kind-of d))) (not (:foreign (:node d)))) (safe written-errors d))) ds)
               (mapcat (fn [d] (when (and (:foreign (:node d)) (= "Fn" (kind-of d)))
                                 (safe (fn [d] (when (seq (own-params (:id d))) [(err d "E0044" "foreign items may not have type parameters")])) d))) ds)
               (mapcat (fn [d] (when (or (impl? d) (#{"Fn" "AssocFn" "Struct" "Union" "Enum" "TyAlias" "AssocTy" "Trait"} (kind-of d)) (re-find #"^(Assoc)?Const |^Static " (kind-of d))) (safe argument-errors d))) ds))))))))

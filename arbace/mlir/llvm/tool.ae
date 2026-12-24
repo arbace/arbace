@@ -10,6 +10,7 @@
             [arbace.mlir.corpus.split :as split]
             [arbace.mlir.diag]
             [arbace.mlir.llvm :as ml]
+            [arbace.mlir.verify-road :as vr]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.asmprinter :as ap]
             [arbace.repr.mlir.generic :as g]
@@ -47,14 +48,19 @@
   translation's other diagnostics in their order (arbace.mlir.llvm/*diagnostics*) and :forms the chunk's forms when read."
   [^String text]
   (let [diags (atom [])
-        parsed (try {:forms (first (g/parse-section text))}
-                    (catch arbace.lang.ExceptionInfo e
-                      (let [d (ex-data e)]
-                        (cond
-                          (:mlir/custom d) {:refused (str "the reader: " (ex-message e))}
-                          (:mlir/error d) {:error {:line (or (:line d) 1) :col (or (:col d) 1)
-                                                   :msg (let [m (:mlir/error d)] (if (string? m) m (ex-message e)))}}
-                          :else {:refused (str "the reader: " (ex-message e))}))))]
+        ;; each chunk read and verified, as Translation.cpp:149-150 parses and verifies it (arbace.mlir.verify-road)
+        parsed (vr/read-verified
+                :translate "chunk" text
+                #(try {:forms (first (g/parse-section text))}
+                      (catch arbace.lang.ExceptionInfo e
+                        (let [d (ex-data e)]
+                          (cond
+                            (:mlir/custom d) {:refused (str "the reader: " (ex-message e))}
+                            (:mlir/error d) {:error {:line (or (:line d) 1) :col (or (:col d) 1)
+                                                     :msg (let [m (:mlir/error d)] (if (string? m) m (ex-message e)))}}
+                            :else {:refused (str "the reader: " (ex-message e))}))))
+                :forms
+                (fn [e] {:error (select-keys e [:line :col :msg])}))]
     (if-let [forms (:forms parsed)]
       (assoc (try {:out (binding [ml/*diagnostics* diags] (ml/translate-section forms text))}
                   (catch arbace.lang.ExceptionInfo e
