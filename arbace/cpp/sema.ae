@@ -11585,8 +11585,12 @@
 
 (declare conv-cands)
 
+(def ^:private ^:dynamic *scalar-cat*
+  "cpp-checker-cond-1224 (review): true in class->scalar, the checker's conversion of a built-in operator's class operand judged by the
+  object's value category too (gen-cat): `-r` of `operator int() &` beside `operator int() &&` the & one's for an lvalue (a32a's z38)."
+  false)
 (defn- gen-cat "The value category of `e` for the code generator's conversion functions (the checker's sites pass their own)." [e]
-  (when-not (checking?) (:cat e)))
+  (when (or (not (checking?)) *scalar-cat*) (:cat e)))
 
 (defn- cx-refq-viable?
   "cpp-sema-rest3 (the checker): whether a conversion function `f`'s implicit object parameter binds an object of the value
@@ -11661,7 +11665,7 @@
     (let [cands (for [fid (distinct (conv-fns id))
                       :let [f (fnd fid)] :when (or explicit? (not (:explicit f)))
                       :when (or (not obj-c) (:cq f) (:cq (:ty f)))
-                      :when (or (checking?) (cx-refq-viable? f obj-cat))
+                      :when (or (and (checking?) (nil? obj-cat)) (cx-refq-viable? f obj-cat))
                       :when (or (not explicit?) (not (:explicit f)) (= (abi/unq (abi/non-ref (:ret (:ty f)))) (abi/unq t)))
                       :let [rt (abi/non-ref (:ret (:ty f)))
                             r (cond (and (abi/arith? (abi/unq rt)) (abi/arith? (abi/unq t)))
@@ -11672,7 +11676,7 @@
                                     :else nil)]
                       :when r]
                   [r fid (boolean (or (:cq f) (:cq (:ty f))))])
-          cands (if (or (checking?) (empty? cands))
+          cands (if (or (and (checking?) (nil? obj-cat)) (empty? cands))
                   cands
                   (let [ob (fn [[_ fid]] (conv-obj-rank (fnd fid) obj-c obj-cat)) m (reduce min (map ob cands))] (filter #(= m (ob %)) cands)))
           best (when (seq cands) (reduce min (map first cands)))
@@ -15624,6 +15628,10 @@
 
 (declare operator-call analyze-call analyze-args rewritten-relational)
 
+(def ^:private ^:dynamic *scalar-bool*
+  "cpp-checker-cond-1224 (review): true for an operand of && or ||, contextually converted to bool: class->scalar's conversion
+  functions narrowed to those to bool when there are such ([over.match.best.general]/2.2)."
+  false)
 (def ^:private ^:dynamic *scalar-integral*
   "cpp-checker-cond-1224 (review): true for an operand of a built-in operator that takes integral or unscoped enumeration operands
   alone (~, %, <<, >>, &, |, ^): class->scalar's conversion functions narrowed to those yielding such a type, as g++ 15.2 takes
@@ -15633,30 +15641,41 @@
   "A class operand of a built-in operator by its conversion function (the one non-explicit, [over.built]'s candidates
   narrowed to it); another operand unchanged."
   [ctx e]
-  (let [ig *scalar-integral*] (binding [*scalar-integral* false] ; (read once: the conversion's own analysis not under it)
+  (let [ig *scalar-integral* bl *scalar-bool*] (binding [*scalar-integral* false *scalar-bool* false] ; (read once: the conversion's own analysis not under it)
   (if (abi/class? (abi/unq (:ty e)))
     ;; (cpp-checker-cond-1224, review: a const object's candidates its const member conversion functions alone, [over.match.funcs]/4: `-c`
-    ;; of a const C whose operator int is not const has none, GCC's "no match for 'operator-'")
-    (let [fs (filter #(let [f (fnd %)] (and (not (:explicit f)) (or (not (:c (:ty e))) (:cq f) (:cq (:ty f))))) (conv-fns (class-id (:ty e))))
-          ;; (and of a non-const object the non-const ones when they are of distinct types, the implicit object parameter's
-          ;; binding better, [over.match.best.general]/2.1 with [over.ics.rank]/3.2.6: `c[1]` of `operator int *()` beside
-          ;; `operator const int *() const` is int *'s)
-          cq? #(let [f (fnd %)] (or (:cq f) (:cq (:ty f))))
-          fs (if (and (not (:c (:ty e))) (some cq? fs) (some (complement cq?) fs)
-                      (< 1 (count (distinct (map #(abi/unq (abi/non-ref (:ret (:ty (fnd %))))) fs)))))
-               (remove cq? fs)
-               fs)
+    ;; of a const C whose operator int is not const has none, GCC's "no match for 'operator-'"; a volatile object's its volatile
+    ;; ones, `-c` of a volatile C (a32a's z40); and an lvalue's no && one, an rvalue's no non-const & one, cx-refq-viable?)
+    (let [ret #(abi/unq (abi/non-ref (:ret (:ty (fnd %)))))
+          fs (filter #(let [f (fnd %)] (and (not (:explicit f)) (or (not (:c (:ty e))) (:cq f) (:cq (:ty f)))
+                                            (or (not (:v (:ty e))) (:vq f) (:vq (:ty f)))
+                                            (cx-refq-viable? f (:cat e))))
+                     (conv-fns (class-id (:ty e))))
+          ;; (and the ones whose implicit object parameter binds the object best, [over.match.best.general]/2.1 with [over.ics.rank]/3.2.3
+          ;; and /3.2.6: `c[1]` of `operator int *()` beside `operator const int *() const` is int *'s, `-c` of `operator int()` beside
+          ;; `operator int() const` the non-const one's (z13), of `operator int() &` beside `operator int() &&` the & one's (z38))
+          rk #(conv-obj-rank (fnd %) (boolean (:c (:ty e))) (:cat e))
+          fs (if (< 1 (count fs)) (let [m (apply min (map rk fs))] (filter #(= m (rk %)) fs)) fs)
           ;; (an integral operator's operand: the conversion functions to integral or unscoped enumeration types alone, when
           ;; there are such, *scalar-integral*)
-          int? #(let [t (abi/unq (abi/non-ref (:ret (:ty (fnd %)))))]
+          int? #(let [t (ret %)]
                   (and (map? t) (or (abi/integral? t) (and (abi/enum? t) (not (:scoped (abi/enm (:id t))))))))
           fs (if (and ig (< 1 (count fs)) (some int? fs)) (filter int? fs) fs)
+          ;; (and among them the ones of a promoted type, their candidate's operand by an identity, [over.match.best.general]/2.2:
+          ;; `c | 1` of an unscoped enumeration's beside operator int the int's, g++'s (a32a's z08))
+          pro? #(let [t (ret %)] (and (int? %) (= t (abi/unq (promote-type t)))))
+          fs (if (and ig (< 1 (count fs)) (some pro? fs)) (filter pro? fs) fs)
+          ;; (an operand of && or ||, contextually converted to bool, [expr.log.and]/1 with [over.match.conv]: the conversion
+          ;; function to bool the best, its return type's conversion an identity, [over.match.best.general]/2.2: `c && true` of
+          ;; operator bool beside operator int * (z05), *scalar-bool*)
+          bool? #(= abi/bool* (ret %))
+          fs (if (and bl (< 1 (count fs)) (some bool? fs)) (filter bool? fs) fs)
           ;; (and of any built-in operator the conversion functions to class types are no candidate's operands, [over.built]: `-c` of
           ;; operator int beside operator S, g++'s and clang++'s int)
-          cls? #(abi/class? (abi/unq (abi/non-ref (:ret (:ty (fnd %))))))
+          cls? #(abi/class? (ret %))
           fs (if (and (< 1 (count fs)) (some cls? fs) (not-every? cls? fs)) (remove cls? fs) fs)]
       (case (count fs)
-        1 (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false)
+        1 (binding [*scalar-cat* true] (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false))
         0 e ; contextually converted later (&&, ||) or refused there
         ;; (cpp-diff-1223, the code generator: several to one type, `operator int() &` beside `operator int() const &`, the one the
         ;; object binds best)
@@ -20591,8 +20610,8 @@
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-tmpl-amb! o [l r]))
             ;; (cpp-diff-1223: the comma's operands as they are, [expr.comma]/1: `(f(), S())` had been converted by S's conversion function)
             (if (= o ",") (builtin-binop o l r)
-              (let [ig (contains? #{"%" "<<" ">>" "&" "|" "^"} o)]
-                (builtin-binop o (binding [*scalar-integral* ig] (class->scalar ctx l)) (binding [*scalar-integral* ig] (class->scalar ctx r))))))))
+              (let [ig (contains? #{"%" "<<" ">>" "&" "|" "^"} o) bl (contains? #{"&&" "||"} o)]
+                (builtin-binop o (binding [*scalar-integral* ig *scalar-bool* bl] (class->scalar ctx l)) (binding [*scalar-integral* ig *scalar-bool* bl] (class->scalar ctx r))))))))
     "CompoundAssignOperator"
     (let [o (:opcode n) [ln rn] (kids n) l (analyze ctx ln) r (analyze ctx rn)]
       (when (and (checking?) (not (class-operand? l)) (abi/void? (abi/unq (:ty r))))
@@ -20619,7 +20638,7 @@
                              (and (#{"+" "-"} ob) (or (abi/arith? lt) (abi/mptr? lt)) (p? rt))
                              (and (#{"+" "-"} ob) (p? lt) (or (p? rt) (abi/floating? rt)))))
                 (fail :nullptr-operands "invalid operands of types '" (cx-tyname lt) "' and '" (cx-tyname rt) "' to binary 'operator" ob "'"))))
-          (compound-node (subs o 0 (dec (count o))) l (class->scalar ctx r) ctx)))
+          (compound-node (subs o 0 (dec (count o))) l (binding [*scalar-integral* (contains? #{"%=" "<<=" ">>=" "&=" "|=" "^="} o)] (class->scalar ctx r)) ctx)))
     "ConditionalOperator"
     ;; (cpp-rt-own: an operand naming one function, an overload set of one, is its address, [expr.cond]/7 after the
     ;; function-to-pointer conversion: libcpp's macro.cc `(kind == CPP_time_kind::FIXED ? gmtime : localtime) (&tt)`, "call
@@ -20635,7 +20654,13 @@
                ;; (cpp-checker-cond-1224, review: an overloaded function's name has no type the conditional operator could take,
                ;; [over.over]/1 giving no target there: GCC's "operands to '?:' have different types", `int (*p)() = b ? f : g` of
                ;; two f; the checker had taken it)
-               (when (and (judging?) (= :fnset (:op x)) (not (:obj x)) (< 1 (+ (count (:fns x)) (count (:tmpls x)))))
+               (when (and (judging?) (= :fnset (:op x)) (not (:obj x))
+                          ;; (the templates counted that its written template arguments fit, `tf<int>` of `template <class T> int tf(T)`
+                          ;; beside `template <int N> int tf(int)` one function, a32a's z26)
+                          (< 1 (+ (count (:fns x))
+                                  (count (if-let [fit (and (:targs-text x) (resolve (quote arbace.cpp.template/explicit-args-fit?)))]
+                                           (filter #(fit % (:targs-text x) (:targs-scope x)) (distinct (:tmpls x)))
+                                           (:tmpls x))))))
                  (fail :conversion "cannot convert an overload set implicitly (an operand of '?:' names an overloaded function)"))
                ;; (and a braced-init-list is no expression, [expr.cond]/1's operands are: GCC's "expected primary-expression before
                ;; '{' token", `b ? {1} : 2`)
