@@ -278,7 +278,15 @@ Since small-tails (2026-11-21; doc/llvm/LLVM-CROP-SURVEY.md, "As built: small-ta
 - **Another data layout.** A module whose data layout is not x86-64's runs when it observes nothing the two lay out otherwise: every
   aggregate type it names the same size and offsets, every `getelementptr`'s stride the same, and, when the pointer widths differ, no
   pointer loaded or stored and no `ptrtoint` or `inttoptr` (`layout-neutral?` over `dl-layout`, LLVM 23's DataLayout rules); else
-  `:datalayout`.
+  `:datalayout`. Since llvm-silent-1224, it is also refused when the layout is big-endian (`E`), when it has a specification
+  `dl-parse` does not take, or when an address space the module names has pointers other than 64 bits wide (a symbolic one,
+  `addrspace("A")`, is resolved by the layout's `A`, `G` or `P`). `a:N` aligns a non-packed struct, and the last
+  `target datalayout` is the module's, as LLParser keeps it. Taking a neutral module at all is Arbace's generosity, not
+  LLVM's rule. Neither of LLVM's own tools runs a foreign layout on this target. lli 23.1.5 stops on every such module,
+  llvm-dl-neutral.ll among them: "Can't create a MachineFunction using a Module with a Target-incompatible DataLayout". clang 23
+  replaces the module's layout with its target's ("overriding the module target triple") and runs it by x86-64's: 1, 1, 1 and
+  8 for llvm-dl-big.ll, -agg, -last and llvm-as-sym.ll, where LangRef and the pinned opt give 0, 8, 0 and 4 (main's
+  references, lsil/.tmp/refs-llvm/results.txt).
 
 For both: **blockaddress** is a token, `(void *)(unsigned long)N` with N distinct for each (function, block) of the module, and
 **indirectbr** a `switch` over its destinations' tokens (`default` traps): LangRef lets a block's address only be compared, stored
