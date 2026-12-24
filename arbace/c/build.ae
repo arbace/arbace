@@ -3118,6 +3118,19 @@
                               (list 'cmp "eq" "u64" (bin "and" (at o ty) (u v)) (u v)))))))))
       (refuse :builder "__builtin_issignaling of " (chk/tstr t)))))
 
+(defn- wide-tests
+  "The classification tests of the held wide floating node n of type wt, by its own format's comparisons, none raising for a quiet
+  NaN: {:inf :-inf :ord :big}, :big its magnitude at least the least normal number (c-byval-1222)."
+  [wt n]
+  (let [w (wty wt)
+        ;; the least normal number: a decimal format's 10^(1 - emax), a binary one's part-max's
+        lo (if-let [d (case (:k (under wt)) :dec32 "1e-95" :dec64 "1e-383" (:dec128 :dec64x) "1e-6143" nil)]
+             (let [b (java.math.BigDecimal. ^String d)] (const-node (.doubleValue b) wt b))
+             (second (part-max wt)))]
+    {:inf (list 'wcmp "eq" w n (const-node Double/POSITIVE_INFINITY wt)) :-inf (list 'wcmp "eq" w n (const-node Double/NEGATIVE_INFINITY wt))
+     :ord (list 'wcmp "eq" w n n)
+     :big (list 'or (list 'wcmp "ge" w n lo) (list 'wcmp "le" w n (list 'wneg w lo)))}))
+
 (defn- builtin-call
   "A call of a builtin by name, or nil when it is an ordinary call."
   [^String nm args r]
@@ -3147,14 +3160,7 @@
       ;; raises nothing): the natives read a double, which a wide argument does not have, so fpclassify (1.0L / 3) was FP_ZERO
       (let [[es x] (held (ex (last args)))
             w (wty wt) n (:n x)
-            ;; the least normal number: a decimal format's 10^(1 - emax), a binary one's part-max's
-            lo (if-let [d (case (:k (under wt)) :dec32 "1e-95" :dec64 "1e-383" (:dec128 :dec64x) "1e-6143" nil)]
-                 (let [b (java.math.BigDecimal. ^String d)] (const-node (.doubleValue b) wt b))
-                 (second (part-max wt)))
-            -lo (list 'wneg w lo)
-            inf (list 'wcmp "eq" w n (const-node Double/POSITIVE_INFINITY wt)) -inf (list 'wcmp "eq" w n (const-node Double/NEGATIVE_INFINITY wt))
-            ord (list 'wcmp "eq" w n n)
-            big (list 'or (list 'wcmp "ge" w n lo) (list 'wcmp "le" w n -lo))]
+            {:keys [inf -inf ord big]} (wide-tests wt n)]
         {:k :i :t chk/t-int
          :n (list 'seq es
                   (case nm
@@ -3769,6 +3775,50 @@
         (.replace b (int st) (int en) (str "(cv " (pr-str w) " "))))
     (str b)))
 
+(def ^:private native-classifiers
+  ;; x87-inf-1224: the classification natives of ci's table (go/arbace/ci/builtins.ae), each reading its operands as doubles (an
+  ;; Arg's F), and the indices of the operands each classifies
+  (merge (zipmap ["__builtin_isnan" "__builtin_isnanf" "__builtin_isnanl" "__builtin_isinf" "__builtin_isinff" "__builtin_isinfl"
+                  "__builtin_isinf_sign" "__builtin_isfinite" "__builtin_finite" "__builtin_finitef" "__builtin_finitel"
+                  "__builtin_isnormal" "__builtin_signbit" "__builtin_signbitf" "__builtin_signbitl"]
+                 (repeat [0]))
+         {"__builtin_fpclassify" [5] "__builtin_isunordered" [0 1]}))
+
+(defn- native-wide-call
+  "x87-inf-1224: a call that binds to a classification native of ci's table s (native-classifiers) by a declaration of the unit's
+  (an asm label, the composed path's `unsigned g(...) __asm__(\"__builtin_isinfl\")`), when an operand it classifies is passed
+  wide (a long double, _Float128 or decimal through `...` or a parameter of that type): classified inline at the type it is
+  passed at, as the direct call of the builtin classifies it (builtin-call's), each operand evaluated once in order; else nil.
+  The native read a wide operand's double, which it does not have: 0.0 (pr39228's __builtin_isinfl of x87's infinity, 0)."
+  [^String s args ft t]
+  (when-let [is (native-classifiers s)]
+    (let [ps (:params ft) np (count ps)
+          need (case s "__builtin_fpclassify" 6 "__builtin_isunordered" 2 1)
+          pt (fn [i] (if (and (:proto ft) (< i np)) (nth ps i) (promoted (res-of (nth args i)))))
+          wide? (fn [at] (and (= :w (kind at)) (or (q128? at) (dec? at))))]
+      (when (and (= need (count args)) (some #(wide? (pt %)) is))
+        (let [ut (when (= s "__builtin_isunordered") (with-types (chk/usual (pt 0) (pt 1))))
+              hs (mapv (fn [i] (held (conv (ex (nth args i)) (cond ut ut (some #{i} is) (pt i) :else chk/t-int)))) (range need))
+              es (vec (mapcat first hs))
+              n (fn [i] (:n (second (nth hs i))))
+              x (n (first is)) wt (if ut ut (pt (first is))) w (wty wt)
+              {:keys [inf -inf ord big]} (wide-tests wt x)
+              node (case s
+                     ("__builtin_isnan" "__builtin_isnanf" "__builtin_isnanl") (list 'lnot ord)
+                     ("__builtin_isinf" "__builtin_isinff" "__builtin_isinfl") (list 'or inf -inf)
+                     "__builtin_isinf_sign" (list 'if inf '(i 1) (list 'if -inf '(i -1) '(i 0)))
+                     ("__builtin_isfinite" "__builtin_finite" "__builtin_finitef" "__builtin_finitel") (list 'and ord (list 'lnot (list 'or inf -inf)))
+                     "__builtin_isnormal" (list 'and ord (list 'and (list 'lnot (list 'or inf -inf)) big))
+                     ("__builtin_signbit" "__builtin_signbitf" "__builtin_signbitl")
+                     (do (when-not (and (seq? x) (= 'wld (first x)) (= 3 (count x)))
+                           (throw (ex-info (str "the wide natives: held's :w result is not (wld W TMP): " (pr-str x)) {})))
+                         (list 'bin "shr" "u8" (list 'ld "u8" (list 'adds (nth x 2) (list 'i (case w "q80" 9 "d32" 3 "d64" 7 15)) 1)) (list 'i 7)))
+                     "__builtin_fpclassify" (list 'if (list 'lnot ord) (n 0)
+                                                  (list 'if (list 'or inf -inf) (n 1)
+                                                        (list 'if big (n 2) (list 'if (list 'wtest w x) (n 3) (n 4)))))
+                     "__builtin_isunordered" (list 'lnot (list 'and ord (list 'wcmp "eq" w (n 1) (n 1)))))]
+          (conv {:k :i :t chk/t-int :n (list 'seq es node)} t))))))
+
 (defn call-node [f h args r]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
         hr (ex-res h)
@@ -3779,7 +3829,10 @@
         e (if inplace nil e)
         nm (cond inplace (str "__builtin_" hn)
                  :else (or (:builtin hr) (when (and (nil? e) hn) hn) (when (and e (= :fn (:kind e))) (:name e))))
-        b (when (and nm (or (nil? e) (str/starts-with? nm "__builtin_") (= nm "alloca"))) (builtin-call nm args r))]
+        b (when (and nm (or (nil? e) (str/starts-with? nm "__builtin_") (= nm "alloca"))) (builtin-call nm args r))
+        ;; x87-inf-1224: a classification native given a wide operand by the unit's own declaration of its symbol
+        b (or b (when (and e (= :fn (:kind e)) (not= :i (:linkage e)) (not (contains? (:own-bodies *u*) (:name e))))
+                  (native-wide-call (sym-name e) args (or (callee-type hr) {:k :fn :ret t :params [] :proto false}) t)))]
     (cond
       ;; the number of the calling frame's variadic arguments (CS277)
       (= nm "__builtin_va_arg_pack_len") {:k :i :t t :n '(vplen)}

@@ -845,7 +845,8 @@
         nec (keep-indexed (fn [i d] (when (or (:c repr) (not-any? :uninhabited (nth variants i))) (bigint d))) discrs)
         [mn mx] (if dsigned [(reduce min 0N (filter neg? nec)) (reduce max 0N (filter #(>= % 0) nec))] [0N (reduce max 0N nec)])
         uf (fit-unsigned (max (if (neg? mn) 0N mn) mx)) sf (max (fit-signed mn) (fit-signed mx))
-        [min-ity signed] (if int [dsize dsigned] (if (<= uf sf) [(max uf (if (:c repr) 4 1)) false] [(max sf (if (:c repr) 4 1)) true]))
+        [min-ity signed] (if int [dsize dsigned] ;; (discr_range_of_repr: unsigned only when no value is negative)
+                                                  (if (>= mn 0) [(max uf (if (:c repr) 4 1)) false] [(max sf (if (:c repr) 4 1)) true]))
         prefix-align (if (:c repr) (reduce max min-ity (map :align (apply concat variants))) min-ity)
         sts (mapv #(univariant % repr [min-ity prefix-align]) variants)
         start-align (reduce min 256 (keep (fn [[st fs]] (some (fn [i] (let [f (nth fs i)] (when-not (one-zst? f) (:align f)))) (sort-by #(nth (:offsets (:fields st)) %) (range (count fs)))))
@@ -921,7 +922,7 @@
 ;; the types' layouts (layout_of_uncached) over the type checker's types, regions erased
 
 (declare src-enum-repr-c? src-adt)
-(defn- adt-repr
+(defn adt-repr
   "ReprOptions of an ADT: :c, :transparent, :int (\"u8\" ...), :packed, :align (the samples' and std's interfaces carry
   repr(C), repr(transparent) and repr(int); std's structs' reprs are not in its interface: repr(Rust))"
   [adt]
@@ -3746,8 +3747,10 @@
     :else t))
 
 (defn- instantiate-body [b args]
-  (instantiate* b args (fn [t] (let [t (erase-regions (c/subst t args))]
-                                 (closed-closures (erase-regions (try (tc/normalize-deep t) (catch Throwable _ t))) args)))))
+  (instantiate* b args (fn [t] (let [t (erase-regions (c/subst t args)) norm (fn [t] (try (tc/normalize-deep t) (catch Throwable _ t)))
+                                     ;; (rust-refuse-2-1223: a trait's method's `impl Trait` normalized is its impl's, revealed then)
+                                     t (loop [t (norm t) k 0] (let [r (if (and (< k 8) (passes/has-opaque? t)) (norm (passes/reveal-safe t)) t)] (if (= r t) t (recur r (inc k)))))]
+                                 (closed-closures (erase-regions t) args)))))
 
 (defn instance-name
   "RF15: a generic instance's body name: its definition's MIR name and its type arguments"
