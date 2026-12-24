@@ -21130,6 +21130,10 @@
   (when-let [e (:ctad-error (var* id))]
     (when (#{:local :static-local} (:storage (var* id))) (enter! (:scope ctx) (or (:name n) "") {:e :var :id id}))
     (throw e))
+  ;; (cpp-extern-local-1224, the checker: a block-scope extern declaration defines no variable, [basic.def]/2.3, so none is
+  ;; initialized: its reference had been default-initialized, refused as "a non-const reference to a temporary" -- `extern int &zz;`)
+  (if (and (checking?) (= "extern" (:storageClass n)) (nil? (init-kid n)) (#{:local :static-local} (:storage (var* id))))
+    nil
   (let [t (:ty (var* id))
         init (init-kid n)
         ;; (cpp-sema-inst: not a parenthesized pack expansion, which sizes no array: the branch below judges it)
@@ -21248,7 +21252,7 @@
                                (map? (:ty a)) (abi/arr? (abi/unq (:ty a))) (not (header-node? n)))
                       (fail :array-init "array must be initialized with a brace-enclosed initializer (from an array)"))]
               (binding [*cx-copy-list* (and (checking?) (= :init-list (:op a)) (or (when (:range init) init) true))]
-                                          (init-for t a ctx (if (= :init-list (:op a)) :list :copy)))))))
+                                          (init-for t a ctx (if (= :init-list (:op a)) :list :copy))))))))
 
 
 (defn- decomposition!
@@ -21466,9 +21470,32 @@
             (err "type '" (:name (abi/cls E)) "' decomposes into " (count fs) " elements, but " (count names) " names were provided")))
         :else nil))))
 
+(defn- block-extern?
+  "cpp-extern-local-1224: whether the block-scope declaration `d` is a variable's declared extern with no initializer
+  ([basic.def]/2.3): no local, the namespace's entity."
+  [d]
+  (and (= "VarDecl" (:kind d)) (= "extern" (:storageClass d)) (nil? (init-kid d))))
+
+(defn- extern-local!
+  "cpp-extern-local-1224, the code generator: a block-scope extern declaration `d` of a variable ([basic.link]/6, C++23
+  [dcl.meaning.general]/3.5) declares, by the name it enters in the block, the variable of the innermost enclosing namespace,
+  defined there before or after it, or elsewhere. It had been a local of its own, uninitialized, read and written in place of the
+  namespace's (`extern const int k; return k;` gave the stack's bytes), and a reference's refused (\"a non-const reference to a
+  temporary\": its default initialization). The namespace's variable is the one its scope's lookup finds, the declaration it
+  holds, completed (`extern int a[];` of `int a[3]`), or else one declared now in that scope (declare-var!'s, its symbol the
+  later definition's)."
+  [ctx d]
+  (let [ns (loop [s (:scope ctx) k 0] (cond (or (nil? s) (> k 256)) (fail :decl "a block-scope extern declaration outside every namespace")
+                                            (= :ns (:kind s)) s
+                                            :else (recur (:parent s) (inc k))))
+        old (some #(when (= :var (:e %)) (:id %)) (.get ^java.util.HashMap (:names ns) (:name d)))
+        gid (or old (declare-var! ns d :global))]
+    (enter! (:scope ctx) (:name d) {:e :var :id gid})
+    {:s :null}))
 (defn- decl-stmt [ctx n]
   (vec (mapcat #(if (vector? %) % [%]) (for [d (kids n)]
-         (case (:kind d)
+         (case (if (and (not (checking?)) (block-extern? d)) :block-extern (:kind d))
+           :block-extern (extern-local! ctx d)
            ;; a structured binding declaration: e's declaration and the tuple-like bindings' variables
            ;; (CP331 (a): the checker checks the rules of [dcl.struct.bind]/4 (cpp-props3's), then models the declaration as
            ;; the code generator does, so the bindings' uses are analyzed too; cpp-route had refused it after the rules)
