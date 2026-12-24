@@ -7,7 +7,8 @@
 #   2. a rebuild while a reader holds the old executable open and another reads it mid-build: the open one reads the old file
 #      whole (a rename keeps its inode), the mid-build one the old file too, the new one a single build's;
 #   3. a source changed during the build: status 1, the old executable kept whole and keyless; ab_read beside a builder refused
-#      naming the lock after AB_READ_WAIT, two readers at once, its lock ended with its command; a dead build's private file removed;
+#      naming the lock after AB_READ_WAIT, two readers at once, its lock ended with its command; a dead build's private file removed; a sweep by
+#      liveness (a live build's files kept, a dead one's removed, a suffix not a PID kept);
 #   4. the mutants, each of which the control must catch: AB_MUTANT=in-place (the build written onto flatrun itself: the
 #      mid-build and the open readers see the new or half a file) and no-lock (the build's lock not taken: two builds).
 # Seconds, no build (8 s here).
@@ -91,6 +92,17 @@ v=$(export root=$r AB_READ_WAIT=1 AB_LOCK_WAIT=1; . "$r/bin/lib/atomic-build.bas
 m=; dead=$(sh -c 'echo $$'); : > "$out/flatrun.new.$dead"; : > "$t/count"; sed -i 's|^package main.*|package main // again|' "$r/tools/flatrun/main.go"
 fb > "$t/e.out" 2>&1; st=$?
 [ $st = 0 ] && [ ! -e "$out/flatrun.new.$dead" ] && ok "a dead build's private file removed by the next build" || bad "a dead build's private file: status $st, $(ls "$out" | tr '\n' ' ')"
+# ab_sweep by liveness (a656's F2 and F3 on c981c1f016): a live process's OUT.new.PID and its day-old NAME.new.PID stay, a dead
+# one's both go; a day-old NAME.new.1.log, whose suffix is no PID, stays
+( exec sleep 30 ) & live=$!
+sw=$t/sweep; mkdir -p "$sw"; dead=$(sh -c 'echo $$')
+for p in $live $dead; do : > "$sw/flatrun.new.$p"; : > "$sw/other.new.$p"; touch -d '2 days ago' "$sw/other.new.$p"; done
+: > "$sw/other.new.1.log"; touch -d '2 days ago' "$sw/other.new.1.log"
+( export root=$r; . "$r/bin/lib/atomic-build.bash"; ab_sweep "$sw/flatrun" )
+kill $live 2>/dev/null; wait $live 2>/dev/null
+v=$(cd "$sw" && ls | sed "s/\.$live\$/.LIVE/; s/\.$dead\$/.DEAD/" | LC_ALL=C sort | tr '\n' ' ')
+[ "$v" = "flatrun.new.LIVE other.new.1.log other.new.LIVE " ] && ok "a sweep by liveness: a live build's files stay, a dead one's go, a suffix not a PID stays" ||
+  bad "a sweep by liveness: left $v(want flatrun.new.LIVE other.new.1.log other.new.LIVE)"
 for m in in-place no-lock; do
   v=$(control "$m")
   if grep -q '^bad' <<< "$v"; then ok "the mutant $m caught: $(grep '^bad' <<< "$v" | head -1 | sed 's/^bad //')"
