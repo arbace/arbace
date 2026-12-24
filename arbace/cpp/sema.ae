@@ -2560,7 +2560,8 @@
   "cpp-diff-3-1223: the text `t` of a pack expansion's pattern with the expansions inside it left out, `args...` of `Bs(args...)` and
   sizeof...(Bs): the packs it still names are the ones the outer ... expands ([temp.variadic]/5)."
   ^String [^String t]
-  (loop [t (str/replace t #"\bsizeof\s*\.\.\.\s*\([^()]*\)" "0")]
+  (loop [t (-> (if (re-find #"[\"']" t) (str/replace t #"\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)+'" "0") t) ; (no name or ellipsis in a literal)
+               (str/replace #"\bsizeof\s*\.\.\.\s*\([^()]*\)" "0"))]
     (let [e (.indexOf ^String t "...")
           ;; (cpp-diff-4-1224: a fold-expression, `(0 + ... + N)`, an operator on its ellipsis's right, left out whole)
           fold? (when-not (neg? e)
@@ -17464,10 +17465,15 @@
             (try (analyze ctx (first ks)) (catch arbace.lang.ExceptionInfo _ nil)))]
     (cond ;; (cpp-sema-misc: a pack expansion's elements counted in an instance, [temp.variadic]/5: cpp2a/new-array2.C's new
           ;; int[]{t...})
-          (and (checking?) (some #(= "PackExpansionExpr" (:kind %)) ks) (not-any? #(= "DesignatedInitExpr" (:kind %)) ks))
+          (and (some #(= "PackExpansionExpr" (:kind %)) ks) (not-any? #(= "DesignatedInitExpr" (:kind %)) ks))
           (try (count (analyze-args ctx ks)) (catch arbace.lang.ExceptionInfo _ nil))
           (some #(#{"PackExpansionExpr" "DesignatedInitExpr"} (:kind %)) ks) nil
           s (some-> s :ty abi/unq :n)
+          ;; (the generator: an element's braces elided, [dcl.init.aggr]/15, the count is not the bound: refused)
+          (and (not (checking?)) (or (abi/arr? (abi/unq et)) (and (abi/class? (abi/unq et)) (aggregate? (abi/unq et)))) (= "InitListExpr" (:kind initn))
+               (some #(and (not= "InitListExpr" (:kind %))
+                           (or (abi/arr? (abi/unq et)) (let [t (:ty (analyze ctx %))] (not (and (map? t) (abi/class? (abi/unq (abi/non-ref t)))))))) ks))
+          (fail :new-array "the bound of a new-expression's array of an initializer with braces elided")
           :else (count ks))))
 
 (defn- asked-alloc!
@@ -17506,7 +17512,8 @@
                       [t et n ks])
         ;; (cpp-sema-types, the checker: a noptr-new-declarator whose first bound is omitted, `new char[]("foo")`, writes no
         ;; bound: the parser's node holds the initializer alone, the bound deduced from it, [expr.new]/7)
-        ks (if (and (checking?) (:isArray n) (:sizeOmitted n) (:initStyle n) (seq ks))
+        ;; (cpp-diff-5-1224: the code generator's too, `new int[]{1, 2}`: the initializer had been read as the bound)
+        ks (if (and (:isArray n) (:sizeOmitted n) (:initStyle n) (seq ks))
              (if-let [b (new-deduced-bound ctx (first ks) et)] (cons (new-size-node b) ks) ks)
              ks)
         [nexpr ks] (if (:isArray n) [(first ks) (rest ks)] [nil ks])
@@ -17656,6 +17663,22 @@
      :ty t :et et :n (when nexpr (convert-scalar (rv (analyze ctx nexpr)) abi/ulong* false))
      :init (if nexpr
              (cond (nil? initn) (init-for et nil ctx :default)
+                   ;; (cpp-diff-5-1224, the code generator: an array of characters from a string literal, `new char[8]("abc")` or in
+                   ;; braces, [dcl.init.string]: its code units, the terminating null and zeros; and C++20's `new int[3](1, 2)`,
+                   ;; [dcl.init.general]/16.5: each expression its element, the others value-initialized -- all had been zeros)
+                   (and (not (checking?)) (abi/integral? (abi/unq et))
+                        (let [k (if (#{"ParenListExpr" "InitListExpr"} (:kind initn)) (when (= 1 (count (kids initn))) (first (kids initn))) initn)]
+                          (= "StringLiteral" (:kind k))))
+                   (let [x (analyze ctx (if (= "StringLiteral" (:kind initn)) initn (first (kids initn))))
+                         c (abi/unq et)]
+                     (when-not (= :str (:op x)) (fail :new-array "an array new's string literal"))
+                     (when-let [n (let [v (rv (analyze ctx nexpr))] (when (= :int (:op v)) (:v v)))]
+                       (when (< (long n) (inc (count (str-units x)))) (fail :init "a string literal longer than the array it initializes")))
+                     {:i :list :items (mapv (fn [u] {:i :expr :e {:op :int :v u :ty c :cat :pr}}) (conj (vec (str-units x)) 0)) :fill (init-for et nil ctx :value)})
+                   (and (not (checking?)) (= "call" (:initStyle n))
+                        (or (not (#{"ImplicitValueInitExpr" "ParenListExpr"} (:kind initn))) (seq (kids initn))))
+                   (let [xs (analyze-args ctx (if (= "ParenListExpr" (:kind initn)) (kids initn) [initn]))]
+                     {:i :list :items (mapv #(init-for et % ctx :copy) xs) :fill (init-for et nil ctx :value)})
                    (#{"ImplicitValueInitExpr" "ParenListExpr"} (:kind initn)) {:i :list :items [] :fill (init-for et nil ctx :value)}
                    ;; (the elements past the list's from {} when the count is not the list's, [expr.new]/24)
                    :else (assoc (init-for (abi/arr nil et) (analyze ctx initn) ctx :list)
