@@ -21,6 +21,7 @@ unset ARBACE_VERSION ARBACE_SEED_GO ARBACE_SEED_GO_BUILD ARBACE_HOST_EXE
 P=$T/root
 mkdir -p "$P/bin/lib" "$P/seed" "$P/arbace/lang" "$P/go" "$P/doc" "$T/goroot/src/runtime"
 cp "$src/bin/seed" "$P/bin/"; for f in tmpdir renamed-env seed-go version root-guard written-env; do cp "$src/bin/lib/$f.bash" "$P/bin/lib/"; done
+sed -i 's/"ARBACE_GOROOT ARBACE_SEED_\* SEED_BUILD_LOCKED/&  STUB_*/' "$P/bin/seed" # (the stubs' own switches, through the environment written out: before the checkout is committed)
 mkdir -p "$P/.git" # queue 638: the libraries load in a checkout (root-guard.bash); git init fills it below
 echo go1.27.1 > "$T/goroot/VERSION"; echo 'package runtime' > "$T/goroot/src/runtime/x.go"
 mkdir -p "$T/goroot/bin"; printf '#!/bin/sh\n' > "$T/goroot/bin/go"; chmod +x "$T/goroot/bin/go"
@@ -191,7 +192,7 @@ sed -n '/^exes_whole() {/p; /^gate_files() {/p' "$src/bin/arbace-go" >> "$T/fixp
 grep -q '^fixpoint() {' "$T/fixpoint.bash" || bad "no fixpoint() in $src/bin/arbace-go"
 fp_run() { # SAME: G3 the same as G2 (1) or not (0), LATE (3): the checkout moves to another commit; (1): a file appears in the checkout while the builds run, (2): the untracked bin/lib/extra.bash goes; prints g3's files after the run
   (root=$F discard=$T/discard same=$1 late=${2:-0}
-   host_arch() { echo amd64; }; gate_key() { echo k; }; since() { echo 0s; }
+   host_arch() { echo amd64; }; gate_key() { echo k; }; arbace_switched() { echo "$1"; }; since() { echo 0s; }
    arbace_version() { echo '{:describe "x" :commit "c" :dirty false :runtime "r"}'; }
    build() { mkdir -p "$dir/amd64" "$dir/j2g/prog" "$dir/work-amd64/mod"; echo m > "$dir/work-amd64/mod/go.mod"; echo n > "$dir/j2g/prog/namespaces.txt"; echo r > "$dir/j2g/report.edn"
              case $dir in */g3) [ "$same" = 1 ] && echo g > "$dir/amd64/arbace" || echo g3 > "$dir/amd64/arbace" ;; *) echo g > "$dir/amd64/arbace" ;; esac
