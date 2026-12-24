@@ -3233,6 +3233,23 @@
                cb (int-class (if (= :enum kb) (:k (enum-under ub)) kb))]
            (and ca (= ca cb))))))
 
+(def ^:private snan-kinds
+  ;; the real binary floating kinds (float-rank's less the decimal ones and _Float128x, which gcc does not support)
+  #{:float16 :bf16 :float :float32 :double :float64 :float32x :ldouble :float64x :float128})
+
+(defn- snan-conv-to
+  "x87-inf-1224: the :snan-conv of the result r taken to the type t, for the classifiers' fold alone, as gcc folds a constant
+  (llvm-direct-cures-1223's F3 followed through a second operation): :same while r is a signaling NaN of t's own kind (a nans
+  builtin's of a tag real_nan reads, :snan-const, or one no conversion has touched, :snan-conv :same), :quiet once one of
+  another kind (real_convert quiets every NaN it converts) or a quiet one already (:snan-conv :quiet: a quiet NaN stays quiet);
+  nil for any other r, or for t no real binary type."
+  [r t]
+  (when-let [k (cond (:snan-const r) (:snan r)
+                     (= :same (:snan-conv r)) (:k (unq (:t r)))
+                     (= :quiet (:snan-conv r)) :quiet)]
+    (let [tk (:k (unq t))]
+      (when (snan-kinds tk) (if (= k tk) :same :quiet)))))
+
 (defn- cond-type
   "The type of c ? a : b (6.5.15)."
   [ra rb]
@@ -5366,14 +5383,16 @@
                   (err! (str "wrong type argument to unary " h)))
                 (emit! (eff-of (case h
                          ;; a signaling NaN stays one under + and - (the sign alone changes; review 027's finding 8)
-                         + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :snan-const (:snan-const r) :ld (:ld r) :fixov (:fixov r))
+                         ;; x87-inf-1224: and a cast one's :snan-conv (snan-conv-to: a NaN stays as it is, at its own type)
+                         + (with-cv (res pt :v (:v r) :dec (:dec r) :snan (:snan r) :snan-const (:snan-const r) :ld (:ld r) :fixov (:fixov r)
+                                         :snan-conv (snan-conv-to r pt))
                                     (:cv r))
                          - (with-cv
                              (res pt :v (when (some? (:v r)) (if (int-type? pt) (wrap (-' (:v r)) pt) (- (double (:v r)))))
                                   :dec (when-let [d (:dec r)] (.negate ^java.math.BigDecimal d)) :snan (:snan r)
                                   ;; item 359's round A, family 7 (gcc 15.2's answer data/885z f5n, 15): a negated signaling
                                   ;; NaN is one, its comparisons folded alike
-                                  :snan-const (:snan-const r)
+                                  :snan-const (:snan-const r) :snan-conv (snan-conv-to r pt)
                                   :ld (when-let [l (:ld r)] (.negate ^java.math.BigDecimal l)) :fixov (:fixov r))
                              ;; item 333: a complex constant's parts negated (q02's -1.0i), each one that is a constant (data/885r)
                              (when-let [[re im] (:cv r)] [(some-> re neg-part) (some-> im neg-part)]))
@@ -5420,7 +5439,8 @@
                       t (cond-type a b)
                       [v ld] (when (some? cv) (conv-res (if cv a b) (eval-type t)))
                       ps (when (and (some? cv) (complex-type? (unq t))) (complex-parts (if cv a b) (:of (unq t))))]
-                  (emit! (with-cv (res t :v v :ld ld) ps)))
+                  ;; x87-inf-1224: the chosen operand's signaling NaN, for the classifiers' fold, at the result's type (snan-conv-to)
+                  (emit! (with-cv (res t :v v :ld ld :snan-conv (when (some? cv) (snan-conv-to (if cv a b) t))) ps)))
                 (let [a (scalar-wanted! (ex (first args))) b (ex (second args)) av (const-truth a)
                       t (cond-type a b)
                       ch (when (some? av) (if av a b))]
@@ -5506,9 +5526,9 @@
                                                   :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))
                                                   ;; llvm-direct-cures-1223 (a80665d's F3): a constant signaling NaN cast to a
                                                   ;; real binary type, for the classifiers' fold alone: to its own type still
-                                                  ;; signaling (:same), to another quieted (:quiet, gcc's real_convert)
-                                                  :snan-conv (when (and (:snan-const r) (#{:float :double :ldouble} (:k ut)))
-                                                               (if (= (:k ut) (:snan r)) :same :quiet))
+                                                  ;; signaling (:same), to another quieted (:quiet, gcc's real_convert); x87-inf-1224:
+                                                  ;; a cast's own result cast again, _Float128 too (snan-conv-to)
+                                                  :snan-conv (snan-conv-to r ut)
                                                   :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? ut)) (:ld r) (:v r)) t)))
                                              cv) r))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]

@@ -34,6 +34,29 @@
 
 ;; finding 1: a read that failed, errors not in the main file, a missing row, a preprocessor's panic
 
+;; ci-cflags-1224: a file's own flags (test/c/corpora.edn's :cflags) and the record's lines, a flag dropped from either side
+(deftest cflags-record
+  (let [man {:corpora [{:id :ci-run :cflags {"a.c" {:ref ["-DX"] :both ["-DY"]}}} {:id :mir}]}
+        line (fn [id & [f]] (cond-> {:id id :status 0} f (assoc :cflags f)))
+        refusals (fn [man & ref] (run/cflags-refusals man (vec ref) ["ci-run" "mir"]))]
+    (is (= [] (refusals man (line "ci-run/a.c" "-DY -DX") (line "mir/b.c"))))
+    (testing "recorded without the flags, with fewer, or not at all"
+      (is (= 1 (count (refusals man (line "ci-run/a.c")))))
+      (is (= 1 (count (refusals man (line "ci-run/a.c" "-DX")))))
+      (is (= 1 (count (refusals man)))))
+    (testing "the manifest's entry dropped"
+      (is (= 1 (count (refusals {:corpora [{:id :ci-run} {:id :mir}]} (line "ci-run/a.c" "-DY -DX"))))))
+    (testing "which side reads them: :both is the file's configuration, :ref gcc's reference alone"
+      (let [e (ppcheck/file-entry {:std :gnu23 :cflags {"asm-effects.c" {:both ["-DY"] :ref ["-DX"]}}} judge-dir "asm-effects.c")
+            args (host/list-args (:fc e))]
+        (is (= ["-DY" "-DX"] (:cflags e)))
+        (is (= ["-DX"] (:ref-flags e)))
+        (is (str/includes? args "-DY"))
+        (is (not (str/includes? args "-DX")))))
+    (testing "the checkout's manifest and record agree"
+      (is (= [] (run/cflags-refusals (read-string (slurp "test/c/corpora.edn")) (read-string (str "[" (slurp "test/c/ref-gcc15.edn") "\n]"))
+                                     ["ci-run"]))))))
+
 (deftest no-read-row
   (is (= :crash (second (dg/verdict (dg/analyze "/* { dg-do compile } */") nil)))))
 
@@ -500,6 +523,40 @@
       (is (= 2 (sh-status {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--record" "--corpus" "judge-zz")))
       (is (= 2 (sh-status {"CI_DG_WORK" (.getPath work)} "bin/ci" "dg" "--judge" "--record" "--corpus" "judge-zz")))
       (is (= [true true true] (mapv #(= %1 (slurp %2)) before recs)))
+      (finally
+        (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
+        (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))
+
+;; after-tag 478, checks-left-1224: --judge --record with no run, or with a run not whole, refuses by name and writes nothing
+(deftest judge-record-without-a-run
+  (let [root (System/getProperty "user.dir")
+        work (java.io.File. (str root "/.tmp/judge-test-no-run"))
+        _ (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))
+        d (doto (java.io.File. work "judge-zz") (.mkdirs))
+        refusal (fn [] (or ((requiring-resolve 'arbace.c.run/no-run-record-refusal) (.getPath work) ["judge-zz"]) ""))
+        ;; the refusal is the judge's exit 2; check --aot's script ends with 1 on any failing judge
+        judge (fn [] [(sh-status {"CI_CHECK_WORK" (.getPath work)} "bin/ci" "check" "--judge" "--record" "--corpus" "judge-zz")
+                      (sh-status {"CI_AOT_WORK" (.getPath work) "CI_INTERP" (.getPath work)} "bin/ci" "check" "--aot" "--judge" "--record" "--corpus" "judge-zz")])
+        put (fn [n s] (spit (java.io.File. d n) s))
+        recs ["test/c/check-linux-amd64.edn" "test/c/check-aot-linux-amd64.edn"]
+        before (mapv slurp recs)]
+    (try
+      (is (str/includes? (refusal) "no run to judge for judge-zz"))
+      (is (= [2 1] (judge)))
+      (put "list.tsv" "")
+      (is (str/includes? (refusal) "its list holds no program"))
+      (is (= [2 1] (judge)))
+      (put "list.tsv" "judge-zz/x.c\t.\tc23\t\tx.c\njudge-zz/y.c\t.\tc23\t\ty.c\n")
+      (put "nodes.tsv" "judge-zz/x.c\tok\t\t\n")
+      (is (str/includes? (refusal) "is not whole, 2 of 2"))
+      (put "nodes.tsv" "judge-zz/x.c\tok\t\t\njudge-zz/y.c\trefused\tc\tm\n")
+      (put "run.tsv" "")
+      (is (str/includes? (refusal) "is not whole, 1 of 2 programs with no result (judge-zz/x.c)"))
+      (is (= [2 1] (judge)))
+      ;; the control: a whole run is not refused
+      (put "run.tsv" "judge-zz/x.c\t0\tab\t1\t\n")
+      (is (= "" (refusal)))
+      (is (= before (mapv slurp recs)))
       (finally
         (doseq [[f s] (map vector recs before)] (when (not= s (slurp f)) (spit f s)))
         (doseq [f (reverse (file-seq work))] (.delete ^java.io.File f))))))

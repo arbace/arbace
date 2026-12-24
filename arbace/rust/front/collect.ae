@@ -1064,14 +1064,29 @@
 
 (declare inherent-const-defs eval-int*)
 
+(declare base-type-def)
+(defn- type-variant
+  "rust-refuse-2-1223: res-def's of the unit variant a path names by an alias of its enum or by `Self` (`Al::Count`), or nil"
+  [path]
+  (when (next (:segs path))
+    (let [[k id kd] (base-type-def path) nm (:ident (peek (vec (:segs path))))
+          t (cond (= :self-alias k) *self-ty* (and (= :local k) (= "TyAlias" kd)) (try (type-of id) (catch Throwable _ nil)))]
+      (when (and (vector? t) (= :adt (first t)) (number? (second t)))
+        (when-let [v (some #(when (and (= (second t) (:parent %)) (= "Variant" (:kind %)) (= nm (second (:data %)))) %) @*defs*)]
+          (when (= :unit (:kind (:data (:node v)))) [:local (:id v) "Ctor(Variant, Const)"]))))))
+
 (defn- variant-discr
   "rust-traits-2-1223: the discriminant of the crate's unit variant the path X names (`[u8; Kind::Count as usize]`): its own expression's value,
   else the one before it and 1; nil for anything else, and for an expression with no value here"
   [x]
   (case (:kind x)
     (:paren :group) (variant-discr (:expr x))
-    :path (let [r (when (> (count (:segs (:path x))) 0) (try (res-def (:path x)) (catch Throwable _ nil)))]
-            (when (and (= :local (first r)) (= "Ctor(Variant, Const)" (str (nth r 2 nil))) (< (long *const-depth*) 16))
+    :path (let [r (when (> (count (:segs (:path x))) 0) (try (res-def (:path x)) (catch Throwable _ nil)))
+                r (if (= :local (first r)) r (or (type-variant (:path x)) r))]
+            (when (and (= :local (first r)) (< (long *const-depth*) 16)
+                       ;; (rust-refuse-2-1223: or the variant itself, by its name where resolution's record has no such place: within an impl's constant)
+                       (or (= "Ctor(Variant, Const)" (str (nth r 2 nil)))
+                           (and (= "Variant" (str (nth r 2 nil))) (some #(and (= (second r) (:parent %)) (= "Ctor(Variant, Const)" (str (:kind %)))) @*defs*))))
               ;; (the resolution's definition is the variant, or its constructor within it)
               (let [d (def-of (second r)) v (if (= "Variant" (:kind d)) (:id d) (:parent d)) e (:parent (def-of v))]
                 (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of e) *module* (module-of e) *body* nil *int-ty* nil *int-place* false]
@@ -1811,7 +1826,12 @@
                      tr (lower-trait-ref {:segs (subvec segs 0 pos) :res tres :span sp} qself)
                      found (when tr (assoc-in-trait tr (:ident (peek segs))))]
                  (if found [:proj (first found) (second found)] [:err "qpath"]))))
-               [:err "qpath"]))
+               ;; (rust-refuse-2-1223: `<T>::Item`, T a parameter: as `T::Item`)
+               (or (when (and (= 1 (count segs)) (= :param (first qself)))
+                     (let [f (or (some (fn [g] (some (fn [p] (when (and (= (:index p) (nth qself 1)) (= (:name p) (nth qself 2))) (trait-bounds-defining p (:ident (peek segs))))) (:params g))) *scope*)
+                                 (when (= "Self" (nth qself 2)) (when-let [tg (first (filter :has-self *scope*))] (assoc-in-trait [(:def tg) (identity-args tg)] (:ident (peek segs))))))]
+                       (when f [:proj (first f) (second f)])))
+                   [:err "qpath"])))
     :ref (let [r (lower-region (:lifetime t))]
            [:ref r (:mutbl (:mt t)) (binding [*object-default* r] (lower-ty (:ty (:mt t))))])
     :ptr [:ptr (:mutbl (:mt t)) (lower-ty (:ty (:mt t)))]
