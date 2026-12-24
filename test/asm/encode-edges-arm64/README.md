@@ -52,6 +52,7 @@ The judge runs `llvm-mc -triple=aarch64 -mattr=+fullfp16 -show-encoding` on each
 | word    | refused | refused by Arbace alone: a refusal by name, not a fault           |
 | word W' | W       | FAULT differ: Arbace encodes something else                       |
 | error   | word    | FAULT accepted: Arbace takes what LLVM refuses                    |
+| error   | word    | either, on a line whose verdict is `either`: named, not a fault   |
 
 It also prints an `unlike` line where llvm-mc's verdict is not the pack's (an `ok` line LLVM refuses, or a `refuse` line it
 encodes). Such a line is an error in the table, not in the encoder. The judge exits 1 on any fault.
@@ -137,6 +138,8 @@ these lines that the pack's verdict had wrong, and they are now `either`:
   takes `#0`.
 - `sxtb`, `sxth` and `sxtw x0, x1`. LLVM takes an X source; Arbace refuses it by name.
 - `fmov d0, #0`. LLVM takes it as `fmov d0, xzr`, and enc refuses it.
+
+The second pack, 9,750 lines, by the same llvm-mc: no word differs, and the judge exits 0 (2026-12-24).
 
 The decimal `fmov` immediates were also against the first pack's verdict. They encode again, as the next section says.
 

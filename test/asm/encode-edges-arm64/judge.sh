@@ -9,9 +9,10 @@
 #          refused   Arbace refuses, llvm-mc gives a word (a refusal by name: no fault)
 #          FAULT differ     both give a word, not the same one: Arbace's encodes something else
 #          FAULT accepted   Arbace gives a word, llvm-mc an error: Arbace takes what LLVM refuses
+#          either           the same on a line whose verdict is either (GNU as's `fcmp d0, #0`): no fault, named
 mc=${1:?judge.sh LLVM-MC [DIR]}; dir=${2:-$(cd "$(dirname "$0")" && pwd)}
 "$mc" --version 2>&1 | grep -m1 -i 'version' || { echo "judge.sh: $mc does not run" >&2; exit 2; }
-n=0 same=0 refused=0 differ=0 accepted=0 unlike=0
+n=0 same=0 refused=0 differ=0 accepted=0 unlike=0 either=0
 for f in "$dir"/*.s; do
   fam=$(basename "$f" .s)
   while IFS= read -r line; do
@@ -24,6 +25,7 @@ for f in "$dir"/*.s; do
     if [ "$ours" = refused ]; then
       if [ "$llvm" = error ]; then same=$((same + 1)); else refused=$((refused + 1)); fi
     elif [ "$llvm" = "$ours" ]; then same=$((same + 1))
+    elif [ "$llvm" = error ] && [ "$verdict" = either ]; then either=$((either + 1)); echo "either $fam: $text: ours $ours, llvm-mc refuses"
     elif [ "$llvm" = error ]; then accepted=$((accepted + 1)); echo "FAULT accepted $fam: $text: ours $ours, llvm-mc: $(printf '%s\n' "$out" | grep -m1 'error' | sed 's/^[^:]*:[0-9]*:[0-9]*: //')"
     else differ=$((differ + 1)); echo "FAULT differ $fam: $text: ours $ours, llvm-mc $llvm"; fi
     # the architecture's verdict the pack states (ok, refuse; either: none) against llvm-mc's
@@ -34,5 +36,5 @@ for f in "$dir"/*.s; do
     esac
   done < "$f"
 done
-echo "judge.sh: $n lines: $same the same (a word or both refusing), $refused refused by Arbace alone, $differ differ, $accepted accepted by Arbace alone; $unlike unlike the pack's verdict"
+echo "judge.sh: $n lines: $same the same (a word or both refusing), $refused refused by Arbace alone, $differ differ, $accepted accepted by Arbace alone, $either by its own verdict; $unlike unlike the pack's verdict"
 [ $((differ + accepted)) = 0 ]

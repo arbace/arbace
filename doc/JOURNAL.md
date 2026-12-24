@@ -4122,3 +4122,73 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Cure:** the two names at their files' places in Go's order, `:val` true on Linux and false elsewhere. The compiled executables were never wrong: gc orders by itself.
 - **Checks:** `bin/goi init-order` 0 faults over 67 packages, its control reported. Not run: goi-check whole.
 - **Why it came through:** the landings' light checks don't run init-order (16 s); from now on they do when go/arbace changed.
+
+## 2026-12-24 14:00 UTC: C's composite types as gcc 15.2 forms them (c-composite-1224)
+
+- **What:** 103 small files asked of both compilers, 69 for the type formed (by _Generic, sizeof, typeof) and 34 for refusals: ci gave another type than gcc in 45 of the 69, most without a word. The composite of two pointers, of functions' parameters and results and of two structures of one tag was one of the two as it stood; now `merge-types` (arbace/c/check.ae) forms it through pointers, arrays, functions, structures and unions, for a redeclaration, `?:`, and a block's extern.
+- **Silent faults cured on the way:** `struct b;` in a block meant the outer `struct b`, so the block's pointers had the outer one's size; before C23 two structures of one tag in one unit were one type; `typeof_unqual` of an array kept its elements' qualifiers.
+- **Two of gcc's C23 rows, recorded as passes, that failed on main** outside the essential list: c23-enum-6.c (an enumeration whose underlying type is bool takes a pointer) and c23-constexpr-1.c (a constexpr structure copied or used as an element lost its members' values). c23-tag-composite-1.c, the essential list's red row, passes: 112 of 112.
+- **Alternative not taken:** only the two member cases the red row needs; the other forms were wrong in the same way, and silent.
+- **Read by a1dc4b29c3f73cd8e** (about 210 declarations beside gcc, gnu23 and gnu17): programs refused that gcc takes, cured at 98484807c3; yes. **Left, both loud or rare:** a definition in the old style whose parameters match its prototype partly as written and partly promoted is refused; `static int a[]; void f (void) { extern int a[3]; }` is taken where gcc refuses.
+- **Checks:** 650 of the record's dg files in eleven slices, ci-run whole (254 pass, 2 in their classes), test/c/run/composite.c by ci and AOT. Not run: the binary-constants files.
+
+## 2026-12-24 14:12 UTC: C++: an alignment by any constant expression (cpp-alignas-1224)
+
+- **What:** `alignas(sizeof 0) int b;` was refused: the checker dropped the member, so `{ 1, 2 }` had "too many initializers" (g++.dg's cpp2a/bit-cast12.C, recorded a pass, red on main), and the code generator refused by name. The argument was read by its text alone, whose evaluator takes sizeof's operand in parentheses only. The parser keeps the argument's expression on the attribute's node now, and both evaluate it where the text does not do. An argument that surely is no constant (`alignas(x)` of a variable) is refused; it too had dropped the declaration, in silence.
+- **Where from:** fault-classes-1223 (1227ece190) made the alignment evaluated, and with it what the evaluator cannot read a refusal.
+- **Alternative:** teach the text's evaluator sizeof without parentheses: one more form of many (`sizeof x.l`, `sizeof -1`, `sizeof T()`); the expression has them all.
+- **Checks:** test/cpp/selftest/alignas/ (five files, a control among them) and silent/alignas-expr, as both compilers; of g++.dg's 44 files with an alignment and a dg-error 40 pass, the other four fail as recorded; 205 others answer as on main. Read by the coordinator.
+
+## 2026-12-24 14:17 UTC: Python: `python -S` sets sys.flags.no_site (python-nosite-1224)
+
+- **What:** bin/pyi took `-S` and dropped it, so sys.flags.no_site was 0 where CPython 3.14.10 says 1. PYI_START_FLAGS carries it to go/arbace/py/sys.ae now. pyi imports site for no program, so the flag is all that changes. Found by silent-left-1224's sweep of options taken and not read.
+- **Read by the coordinator.** It moves the Python runtime's key. **Not run:** test_cmd_line and test_site, whose rows are owed to the next lib-test run. **Left:** PYI_START_FLAGS is lost where bin/pyi runs the interpreted runtime beside an older executable's compiled copy, which reads and unsets it first; a build of the checkout ends it.
+
+## 2026-12-24 14:24 UTC: C: an enumeration over bool converts as a _Bool; c-diff counts the slower tiers (enum-bool-1224)
+
+- **What:** C23's `enum E : bool` was cut to its byte by cgo and c2r at every place (2 stayed 2, 256 was 0); ci folded a constant's cast to its low bit, and the checker refused a pointer's value. One question now, `chk/bool-type?`, and over the datum `cfacts/bool-c?`. Rows ci-run/enum-bool.c, ci-refused/enum-bool.c, cgo-enum-bool.c; the fault `enum-byte`.
+- **nullptr:** cgo left each function that names it to cf2g ("a literal nil"); it is 0 of its type now. Found by the count below.
+- **c-diff:** cgo's functions left to cf2g and the native images' left to the evaluator are counted beside the rows, and a function on which cgo's raiser threw is a fault: c-constraints-1224's metadata on members had moved every struct function there, unseen (c-member-line-1224).
+- **Alternative:** the enum's type replaced by its underlying one in the raisers' types; refused, since names and refusals of enumerations read the type.
+- **Read by adfca8627129a6923:** five programs, 489 lines equal to gcc 15.2 on ci, native and cgo, three of them on eval and aot, two on c2r (it refuses the others by name); 59 one-line cases of the checker, gcc's verdict but in three that are older or pedantic; yes. **Left:** the native images' count drops a program whose report is missing without a word; the control `threw` plants the text of a throw, not a throw.
+- C++'s same fault is cpp-enum-bool-1224's. c2r's idiom counts (test/core/kernel/c2r-idiom.edn) are renewed after the last C landing.
+- **With it, c-composite-2-1224 (6c8b8c8ba6):** an old-style definition's parameters are held to the prototype before it one by one, each as written or promoted (c-composite's reading had found a mixed one refused); twelve declarations fail on gcc's lines and no others; one row in test/c/refused/composite-c17.c. Read by the coordinator. The two branches' two questions of an enumeration over bool are one now, `bool-type?`.
+
+## 2026-12-24 14:27 UTC: C++: an enumeration over bool converts as a bool; casts and operators of enumerations refused (cpp-enum-bool-1224)
+
+- **What:** `(E)2`, `(E)256` of `enum E : bool` are true at run time as in constants (the standard and clang++; g++ 15.2 keeps the low bit). A pointer or nullptr cast to an enumeration, `e |= x` and `++e` without the program's operator, and an enumerator 2 over bool are refused; the checker had taken each in silence.
+- **Alternative:** g++'s low bit; not taken, the standard says otherwise and our own constants did. Built as recommended, not ruled.
+- **Read by a99929d97b3e0e0e0:** seven programs and about 45 lines through the checker beside both compilers: at run time every value is clang++'s; yes. **Left for cpp-enum-bool-2, silent, main's too:** a constant that is a template argument, an array bound or an enumerator's value is not converted; `enum A : bool { h = 1.0 }` is taken.
+- **Rows:** test/cpp/selftest/enum-bool/ (three files, a control among them), silent/enum-bool.
+
+## 2026-12-24 14:32 UTC: arm64's encoder at its edges, held to llvm-mc's words (arm64-encode-1224)
+
+- **What:** test/asm/encode-edges-arm64.ae, 9,750 rows: the forms the native emitter writes (153 shapes by its images' census) at the ends of their ranges: all 5,334 and 1,302 logical immediates and 524 that have none, all 256 floating-point ones, shifts, bitfields, loads and stores scaled, unscaled and in pairs, branches at their reach. 8,472 have a word, the rest a refusal; none is against the architecture, and a64i's own lowering gives the same 8,472 words. `bin/repr-asm --arch arm64 encode-edges` (6 s) is the last command of asm-arm64-essential.
+- **llvm-mc 23.1.5 over every line,** alone, by the pack's judge.sh: 0 words differ in 9,750. `fcmp d0, #0`, the zero the emitter writes, LLVM refuses (it wants `#0.0`): the two lines have the verdict `either` and the judge names them.
+- **A silent wrong word, in the asm crop's text alone** (the emitter writes no such immediate): the reader kept no spelling, so `fmov d0, #0x10`, LLVM's encoded imm8 (4.0), got 16.0's word, and `#010`, LLVM's 10.0, got 8.0's. gnu.ae marks an FP operand's `#0x..` as `(hex N WIDTH)` and another spelling as its float; the printer writes them back as written; past 255 or negated is refused by name. 54 rows failed before; the control is the reader without the marking.
+- **Alternative:** every integer refused as an FP immediate (the first commit): loud, but `fmov d3, #3` is right code.
+- **Built as recommended, not ruled:** the `either` rows. **Read by the coordinator** at both commits, the judge's last line added at the landing. **Left, each an acceptance or a refusal:** `#0x10+1` is taken by its value, where LLVM reads one token.
+
+## 2026-12-24 14:36 UTC: Rust's front end refuses what rustc refuses, fourth round (rust-silent-4-1224)
+
+- **Refused now, with rustc's codes:** an object given an auto trait it has not (E0308); casts between raw pointers to unsized types whose metadata differ (E0606, E0607, E0804); other lifetime parameters than the trait's (E0195). **Right now, wrong before:** an object has the auto traits its supertraits give; a function pointer with `...` keeps it in its type and its call; `let _ = z` in a closure captures nothing; an operator whose right side is not known yet waits; the borrow check reads a body after the return edges of calls that give `!` are gone (`(match o { Some(g) => g(5), None => never() }) % 3` was E0382); one answer to whether a type has a value.
+- **Rows:** 100 wrong programs refused and 7 files of right ones taken (test/rust/front/dup/silent.rs); probes b187 to b191x, t46 to t49. t49's planted fault rf-operand-open had been caught by no control; it is now.
+- **Read by abe5 at c614902362:** yes. Since then three probes rewritten and main merged, no rule changed.
+- **Checked:** dup-check 879 of 879, std-rows 836 of 836 bodies with 56 of 56 planted faults (before the merge); on the merged tree 11 probes and the compile check. **Not run:** the whole types group after its two rewritten probes; core-kernel's c2r controls as a whole (the final proofs').
+- **Left:** `n * f()` of a u8 where f's result proves to be a u32 later is E0308 here, E0277 in rustc. Alternatives and limits: doc/rust/FRONTEND-SURVEY.md, rust-silent-4-1224.
+- **Built as recommended, not ruled by the user.**
+
+## 2026-12-24 14:40 UTC: amd64's encoder at its edges, held to llvm-mc's bytes; asm-amd64-essential's copy in steps.edn (amd64-encode-edges-1224)
+
+- **What:** test/asm/encode-edges-amd64.ae, 3,588 rows: the forms the native emitter writes at the ends of their fields (every base, index and scale, disp8 and disp32, imm8 and imm32, the byte registers with and without REX, shifts, SSE and AVX with memory, the locked widths, lea, the short forms of rax). 3,296 encoded, 292 refused by name, none against the architecture; x86i decodes 3,295 of the 3,296 as the matcher says (the one is an absolute address of 0x80000000, which its disp32 sign-extends). `bin/repr-asm encode-edges` now serves amd64 and arm64.
+- **llvm-mc 23.1.5** (the main host, the pack's judge.sh): 3,588 lines, 3,588 the same.
+- **Found:** a value wider than its field is cut by llvm-mc and by our matcher alike (100 rows named `either`). The emitter writes none, and the loader's check would refuse one in an image, but an executable has no such check: emit-imm-guard-1224 makes it a refusal in the emitter.
+- **The gate's table:** steps.edn's copy of asm-amd64-essential lacked `bin/repr-asm limits` since sizes-1224, so that check ran in no step; the copy is the fragment's again. The same comparison over the 195 fragment steps found cpp-essential's copy behind too (gate-copies-1224 cures it and holds the copies equal).
+- **Read by the coordinator.** `encode-edges` is the last command of asm-amd64-essential (18 s, 1.7 GiB on the arm64 VM). **Not run:** that step's whole chain (the final proofs').
+
+## 2026-12-24 14:40 UTC: The gate's table and the crops' fragments hold the same steps (gate-copies-1224)
+
+- **Found** while reading amd64-encode-edges-1224: test/gate/steps.edn, which the gate runs, keeps copies of the steps of test/gate/crops/*.edn, and two had fallen behind. cpp-essential's lacked `bin/cppi codegen-gen --only-list` of the essential list and the self-test, so C++'s own code generator had no essential check in the gate since the fragment gained it; asm-amd64-essential's lacked `bin/repr-asm limits` (cured by its own branch). asm-arm64-decode's fragment lacked the table's :start-after.
+- **Cured,** and test/gate/crops-test.bash now holds every step of a fragment equal to the table's, by data, with a control (one command changed). Eight steps stand in fragments alone, listed there with their reasons: C++'s and OCaml's compiled checks were never put in, LLVM's round trip waits for a verb, Python's three waited for records now in the tree. Putting them in is the user's to decide.
+- The fragments' input groups (:cpp, :rust, :pyi) had fallen behind the table's too: aligned and held.
+- **Checked:** bin/gate --plan, audited-test 19 of 19, crops-test. **Not run:** cpp-essential itself (about 30 s more on the arm64 VM; amd64 not measured).
