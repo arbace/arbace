@@ -436,6 +436,13 @@
         (fp-lit (str "0x" (Long/toHexString (Double/doubleToRawLongBits (double f)))) t))
       (and (str/starts-with? text "f0x") (= 16 (- (count text) 3))) (fp-lit (subs text 1) t)
       (str/starts-with? text "f0x") (refuse :float-format "the constant " text)
+      ;; a C99 hex literal (LLLexer's HexFPLiteral, read since a656's item 8 on llvm-verify-1224): a float's or a double's
+      ;; rounded once at the type, then as its bits; another type's refused by name
+      (re-matches #"[-+]?0x[0-9A-Fa-f]+\.[0-9A-Fa-f]*[pP][-+]?[0-9]+" text)
+      (case tn
+        "float" (fp-lit (str "0x" (Long/toHexString (Double/doubleToRawLongBits (double (Float/parseFloat text))))) t)
+        "double" (fp-lit (str "0x" (Long/toHexString (Double/doubleToRawLongBits (Double/parseDouble text)))) t)
+        (refuse :float-format "the constant " text))
       (str/starts-with? text "0xK") (fp80-value (subs text 3))
       ;; a decimal x86_fp80 constant (clang writes one whose shortest decimal is exact): the decimal as gcc's long double
       ;; literal, not through a double (1e-4000 has no double)
@@ -1387,6 +1394,20 @@
   [bundles]
   (some (fn [b] (let [t (first b)] (when-not (harmless-bundles t) t))) bundles))
 
+(defn va-misplaced
+  "cpp-loud-1224: the alignment of the first of `args`, a call's arguments past its named parameters, that ci misplaces, else nil. The IR's va_arg
+  finds an argument aligned at 16 bytes or more at the next multiple of its alignment (x86-64 psABI 3.5.7); ci lays them one after another every 8
+  bytes, from a multiple of 16. None where `form`, the callee's definition or declaration (nil: through a pointer), is outside the module (musl's,
+  whose C reads ci's own layout) or of a function that is not variadic."
+  [form args]
+  (loop [args (when-not (or (= 'llvm/declare (first form)) (and (= 'llvm/define (first form)) (not (nth (fn-sig form) 2)))) (seq args)) at 0]
+    (when args
+      (let [a (first args) bt (param-attr a :byval) [n al] (size-align (or bt (first a)))
+            al (max (long al) (long (if bt (or (param-attr a :align) 1) 1)))]
+        (if (and (>= al 16) (or (> al 16) (not (zero? (rem at 16)))))
+          al
+          (recur (next args) (+ at (* 8 (quot (+ (long n) 7) 8)))))))))
+
 (defn- call-stmts
   "A call's or an invoke's statements."
   [x res]
@@ -1446,6 +1467,9 @@
                                                         (if (and (>= i fixed) w (< (long w) 32) (some #{:signext} a)) (list 'conv 'int (sval e w)) e)))
                                             arg-exprs)))
                         arg-exprs)
+            _ (when (and *ci* variadic)
+                (when-let [al (va-misplaced (:form info) (drop (count (remove #{'&} (nth ty 2))) args))]
+                  (refuse :va-align "a variadic argument aligned at " al " bytes (ci lays them every 8)")))
             fexpr (if direct
                     (:c info)
                     (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))

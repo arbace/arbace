@@ -553,3 +553,19 @@ in every argument whose text can choose (`args-text`), and so does what a call's
   constructor's call.
 - A local class's declaration is beside the corpus's while its block is printed, so `new Loc(1L)`, `this(1L)` and `super(1L)` find its
   overloads, and its fields their types.
+
+## A pattern variable Java brings into scope by flow (java-refs-1224)
+
+Java lets a pattern's variable live after the statement that tests it (JLS 6.3.2): `if (!(o instanceof String s)) return;`, and
+after a loop left only when the test failed. The forms bind a variable around what uses it, so the reader says such a test again
+where the variable begins. That is right only for a test that has no effect and reads nothing that can change. For any other (a call, a field)
+the reader keeps the value tested last in a local of its own, a holder (`held-N`), set where the test is made; the printer knows the
+shape and writes the source's test back, with no holder in the text. FxFlowScope has a step for each place 6.3 names, and
+test/repr/java/layout.bash prints it anew and reads the same forms.
+
+What else the printer writes since: an enum constant's or an anonymous class's empty body (` { }`), `var` for the
+local of a generic constructor that a typed for-each walks, and the cast that chooses among overloads of variable arity
+(`(Object) "a"` before `m(Object...)` and `m(String...)`).
+
+**Open.** A cast of a reference to a functional interface as a call's receiver,
+`((BinaryOperator<String>) String::concat).apply("a", "b")`, is printed with the raw interface, which javac refuses.

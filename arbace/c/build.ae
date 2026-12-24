@@ -2334,7 +2334,7 @@
   [t]
   (let [t (unq t) k (:k t)]
     (cond (#{:ptr :nullptr} k) (if (= :fn (:k (unq (or (:to t) {})))) [:ptr :fn] [:ptr])
-          (= :bool k) [:bool]
+          (chk/bool-type? t) [:bool]
           (chk/int-type? t) (let [[w s] (chk/int-bits t)] [(if (and (= :bitint k) (not (:bitfield t))) :bitint :int) w s])
           (chk/complex-type? t) [:complex (value-shape (:of t))]
           (chk/float-type? t) [:float (case k :float32 :float (:float64 :float32x) :double :float64x :ldouble :float128x :float128 k)]
@@ -2659,10 +2659,11 @@
         ;; (thread.go's block: each thread its own bytes, a new thread's from the static initializers; c23-complit-4)
         tls? (boolean (:thread_local (meta f)))
         static? (or (:static (meta f)) tls? (nil? *f*) *static-init*)
+        al (max (long (align-of t)) (long (or (:declared-align r) 1))) ; (its type name's alignment specifiers)
         a (if static?
             (let [[k nm] (anon-static :clit "clit")]
-              (list 'g (static-idx k (+ (size-of t) (flex-extra t (apply list 'init els))) (align-of t) (if tls? :tls false) nm)))
-            (mem-loc-addr (frame-loc! (size-of t) (align-of t))))
+              (list 'g (static-idx k (+ (size-of t) (flex-extra t (apply list 'init els))) al (if tls? :tls false) nm)))
+            (mem-loc-addr (frame-loc! (size-of t) al)))
         stores (binding [*static-init* (or *static-init* static?)] (build-init-stores t a (apply list 'init els) (not static?)))]
     (if static?
       (do (add-init! (located (init-cmd *f* stores) f))
@@ -3065,6 +3066,14 @@
 (defn- callee-type [r]
   (let [t (unq (:t r))]
     (if (= :fn (:k t)) t (let [to (unq (:to (chk/decay t)))] (when (= :fn (:k to)) to)))))
+
+(defn- va-over-aligned
+  "cpp-loud-1224: the alignment, 16 bytes or more, of a variadic argument of the type t, one of the C++ lowering's structs of an argument passed
+  on the stack (`struct bv$N$A`, arbace.cpp.lower's byval-ctype); else nil. The lowered va_arg finds it at the next multiple of A (x86-64 psABI
+  3.5.7) and ci lays variadic arguments every 8 bytes from a multiple of 16: a misplaced one is refused by name until ci pads them."
+  [t]
+  (let [t (some-> t unq) r (when (= :struct (:k t)) (:rec t)) g (when r (.get ^HashMap r :tag))]
+    (when-let [[_ a] (when g (re-matches #"bv\$\d+\$(\d+)" (str g)))] (when (>= (parse-long a) 16) (parse-long a)))))
 
 (defn- arg-node
   "An argument converted to the parameter type pt, or default-promoted (pt nil); early (a volatile), its evaluation left there, to be
@@ -4236,6 +4245,13 @@
                                (let [x (first a)]
                                  (= "__builtin_va_arg_pack" (cond (symbol? x) (name x) (and (seq? x) (= 'c/id (first x))) (second x))))))
             early (when split (mapv (fn [_] (volatile! nil)) args))
+            _ (when (:proto ft)
+                (reduce (fn [^long at a]
+                          (let [t (:t (res-of a)) al (va-over-aligned t)]
+                            (when (and al (or (> (long al) 16) (not (zero? (rem at 16)))))
+                              (refuse :va-align "a variadic argument aligned at " al " bytes (ci lays them every 8)"))
+                            (+ at (if (#{:m :w} (kind (chk/decay (unq t)))) (* 8 (quot (+ (long (size-of t)) 7) 8)) 8))))
+                        0 (remove pack? (drop np args))))
             argns (vec (map-indexed (fn [i a] (if (and (= i (dec (count args))) (pack? a))
                                                 '(apack)
                                                 (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)))))

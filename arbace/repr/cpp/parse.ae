@@ -2349,7 +2349,9 @@
       ;; (cpp-sema-rest5: an array index that is no literal kept for the checker, :_didx, sema's cx-desig-index!)
       (let [didx (vec (for [d ds0 :when d e d :let [[k v _ ix] e] :when (and (= k :i) (nil? v) (map? ix))] ix))]
         (cond-> (or un (if (and *desig-arg* (not placeable)) (assoc x :inner inner) (assoc (dissoc x :_desigs) :inner inner)))
-          (seq didx) (assoc :_didx didx)))))))
+          (seq didx) (assoc :_didx didx)
+          ;; (cpp-enum-bool-2-1224: an array's elements left where they are written, an index no literal among them: the code generator refuses)
+          (and arr (not placeable) (some (fn [d] (some (fn [[k v]] (and (= k :i) (nil? v))) d)) ds0)) (assoc :_dlost true)))))))
 
 (defn- paren-init
   "A direct-initialization's single parenthesized argument `x` for an object of type `t`: a braced list for a class is
@@ -4032,6 +4034,23 @@
 (defn- is-type-id-at? [^P p ^long i]
   (let [save (ix p)] (seek! p i) (let [r (try (is-type-id? p :targ) (catch arbace.lang.ExceptionInfo _ false))] (seek! p save) r)))
 
+;; (cpp-alignas-1224: the code generator's and the checker's Sema read an alignment by its text, sizeof's operand in parentheses only:
+;; `alignas(sizeof 0) int b;`, valid, had lost the member, g++.dg's cpp2a/bit-cast12.C)
+(defn- with-align-expr
+  "The attribute map `m` of an alignment (alignas, GNU's aligned) whose argument starts at token `i`, with the argument's expression
+  parsed, :_ae (a pack expansion's pattern), when it is one and no lone number."
+  [^P p i m]
+  (let [a (:_arg m) i (long i)
+        e (when (and a *full-headers* (not (skim? p)) (not *tentative*) (or (nil? (:_gnu m)) (#{"aligned" "__aligned__"} (:_gnu m)))
+                     (not (re-matches #"\s*\d+[uUlL]*\s*" a)))
+            (let [save (ix p)]
+              (try (seek! p i)
+                   (when-not (is-type-id? p :targ)
+                     (let [e (with-gt p true (parse-assign-expr p))] (when (or (is? p ")") (is? p "...")) e)))
+                   (catch arbace.lang.ExceptionInfo _ nil)
+                   (finally (seek! p save)))))]
+    (cond-> m (map? e) (assoc :_ae e))))
+
 (defn attr-nodes
   "The attribute-specifiers at the cursor: [[...]], __attribute__((...)), alignas(...): their nodes."
   [^P p]
@@ -4143,11 +4162,11 @@
                                              (nil? nsname) (contains? std-attrs (ts (tok-at p b)))
                                              (#{"gnu" "__gnu__"} nsname) (known-gnu-attr? (ts (tok-at p (+ b 2))))
                                              :else (known-attr-ns? nsname))
-                                     (conj out (node p "NativeAttr" b (last-ix p) (cond-> (cond (#{"gnu" "__gnu__"} nsname) (cond-> {:_gnu (ts (tok-at p (+ b 2)))}
+                                     (conj out (node p "NativeAttr" b (last-ix p) (cond-> (cond (#{"gnu" "__gnu__"} nsname) (with-align-expr p (+ b 4) (cond-> {:_gnu (ts (tok-at p (+ b 2)))}
                                                                                                                               ;; (its argument, as __attribute__'s below: aligned(8) had been read
                                                                                                                               ;; as aligned, 16; fault-classes-1223)
                                                                                                                               (t= (tok-at p (+ b 3)) "(") (assoc :_arg (let [e (last-ix p)] ; (an attribute's pack expansion, its ... after the argument's `)`)
-                                                                                                                                                                       (if (t= (tok-at p e) "...") (str (tok-text p (+ b 4) (- e 2)) " ...") (tok-text p (+ b 4) (- e 1))))))
+                                                                                                                                                                       (if (t= (tok-at p e) "...") (str (tok-text p (+ b 4) (- e 2)) " ...") (tok-text p (+ b 4) (- e 1)))))))
                                                                                                 nua {:_std "no_unique_address"}
                                                                                                 :else {})
                                                                                    @assume-expr (assoc :_assume @assume-expr))))
@@ -4174,8 +4193,8 @@
                           (adv! p) (when (is? p "(") (when-not (attr-args-semicolon! p) (gnu-attr-args! p)) (skip-balanced! p))
                           (when-not (known-gnu-attr? (ts (tok-at p b))) (unknown-gnu-attr! p b b (t= (tok-at p (inc b)) "(")))
                           (recur (if (and (known-gnu-attr? (ts (tok-at p b))) (not gcc-kind))
-                                   (conj out (node p "NativeAttr" b (last-ix p) (cond-> {:_gnu (ts (tok-at p b))}
-                                                                                  (t= (tok-at p (inc b)) "(") (assoc :_arg (tok-text p (+ b 2) (- (ix p) 2))))))
+                                   (conj out (node p "NativeAttr" b (last-ix p) (with-align-expr p (+ b 2) (cond-> {:_gnu (ts (tok-at p b))}
+                                                                                  (t= (tok-at p (inc b)) "(") (assoc :_arg (tok-text p (+ b 2) (- (ix p) 2)))))))
                                    out)))
                         :else (perr p "a GNU attribute")))]
             (recur out)))
@@ -4222,7 +4241,7 @@
                                      (range (+ b 2) (long (first e)))))
                   (soft-diag! p (long (first e)) "expansion pattern contains no parameter packs"))
                 (skip-balanced! p))))
-        (recur (conj out (node p "AlignedAttr" b b {:_arg (tok-text p (+ b 2) (- (ix p) 2))}))))
+        (recur (conj out (node p "AlignedAttr" b b (with-align-expr p (+ b 2) {:_arg (tok-text p (+ b 2) (- (ix p) 2))})))))
       (and (is? p "__declspec") (is-at? p 1 "(")) (do (adv! p) (skip-balanced! p) (recur out))
       ;; an attribute keyword without its parenthesis (`alignas a`, g++.dg's cpp0x/pr96440.C): clang's "expected '('" (ParseAlignmentSpecifier,
       ;; ParseGNUAttributes); a declaration-specifier loop that asks again would otherwise never advance (cpp-90)
