@@ -36012,9 +36012,10 @@ lines. On stage 0 the row is host-seed, because stage 0 reads BootstrapMethodErr
 
 - **A lookupswitch's keys** that are not strictly ascending, or that repeat a key, now give the verifier's VerifyError at the
   class's linking (`invoke-operand-error`'s lookupswitch case). Before version 50 the words are the old verifier's ("Unsorted
-  lookup switch", with no details). From version 50 they are "Bad lookupswitch instruction" with the Exception Details. A
-  StackMapTable whose frames are all same_frame is printed too, as `ErrorContext::stackmap_details` prints it. A table holding
-  any other kind of frame is still refused by name. Rows lsw*. Control `jvm-lookupswitch`: the lowering refuses the switch by
+  lookup switch", with no details). From version 50 they are "Bad lookupswitch instruction" with the Exception Details. Its
+  StackMapTable, when its frames are all same_frame, is printed too, as `ErrorContext::stackmap_details` prints it. A table holding
+  any other kind of frame is still refused by name, and so is the invoke operands' error with any StackMapTable (silent-refuse's
+  Ysm, whose refusal its family's programs are made of). Rows lsw*. Control `jvm-lookupswitch`: the lowering refuses the switch by
   name, as before.
 - **ObjectMethods.bootstrap's own checks** (`object-method!`): a name other than equals, hashCode and toString, or a site whose
   type is not the one its name wants, gives the bootstrap's IllegalArgumentException (the name, or "Bad method type: " and the
