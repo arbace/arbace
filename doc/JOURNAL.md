@@ -4440,3 +4440,44 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **jvm-super-unsupported-1224** (read by another agent, 51 lines beside java 26): `AbstractList.removeRange` and its like throw UnsupportedOperationException themselves; the loader, b2j's interpreter and the core took that for "no such method". The method is looked up before the call now (`Host.superHas`).
 - **Left, named:** a protected abstract method of the world called through a program's abstract class (`compute()` of RecursiveAction) is NoSuchMethodError on the loader and the core (next branch); a proxy whose handler throws an undeclared checked exception isn't wrapped in UndeclaredThrowableException. **Owed at a build:** the native `superHas`, the member tables' marks and the compiled loader on the new fixtures.
 - Built as the coordinator ordered, not ruled by the user.
+
+## 2026-12-24 18:31 UTC: mlir-sparse-control-1224: a control of MLIR's essential step was red on main since 7f6a5a99cb
+
+- eval:break-sparse-convert plants a fault in sparse_tensor.convert and expects a wrong value. Since 7f6a5a99cb (2026-12-22, the sparse kernels) its subject, sparse_out_mult_elt.mlir#21, gives the right output with the fault too: an insertion store of dense inputs alone doesn't store zeros. The subject is now sparse_conversion.mlir#21, which prints every conversion's result: the control fails there as it should, the program's four runs pass. The Mac's; read by the main session.
+
+## 2026-12-24 18:31 UTC: cpp-headers-6-1224 and cpp-implicit-copies-1224: what the headers of real programs ask of C++, and implicit copies judged alike
+
+- **cpp-headers-6-1224** (the Mac's, read by a58e, two rounds): a census of real programs' headers gave seven loud refusals of the code generator, all cured: `T (&&)[N]` deduced from a braced list (std::to_array), the aggregate deduction candidate of `struct ov : T...` from lambdas, a conversion function's object parameter with the object's volatile (<atomic>), <cmath>'s `__builtin_` calls, an explicit specialization declared through decltype, an object called through its conversion to a pointer or reference to function, packs in an init-capture. The reading found silent ones in the same places: an array temporary's elements were never destroyed (std::to_array of strings leaked), and a surrogate call dropped the object's const and volatile.
+- **cpp-implicit-copies-1224** (read by a58e: yes at 6f8f837f87, about 60 class shapes, 15 classes passed between objects of g++, clang++ and ours): an implicit copy or move calls its members' own and the traits say so; a cast to a reference binds as a declaration does; the checker and the generator use one judgement. Three older faults found by the reading go to a branch after it: a class whose copy is deleted through a member goes by address where both compilers use a register, and two trait answers.
+- **Joined at the merge:** cpp-requires had given an array new's bound of class type its own function (new-bound), headers-6 the choice by the bound object (const, volatile, value category): one helper, conv-binding, now serves both.
+
+## 2026-12-24 18:31 UTC: limits-five-1224 and mach-spin-floor-1224: five limits measured, amd64's floors for the threads' images
+
+- **limits-five-1224** (measured before the user ruled on them; read by the main session): x86's memory order: no road runs threaded machine code in parallel today (an executable refuses it by name), so nothing answers wrongly. What it would need was measured on arm64 with C's volatile accesses, 25,000,000 rounds a test: plain loads and stores show outcomes that x86 forbids (20, 2,332 and 2,536 times), `ldapr`/`stlr` none, at 0 to 6.5 % of time on six programs; the rule for the day is in SPEC §44.11.
+- A volatile member of a packed struct: the pinned rustc makes one access where gcc does; a new oracle check, `c2r-objects-judge volatile-packed`, reads both assemblies, with a control that reads by bytes.
+- An uncaught exception in C++: ours runs the destructors, g++ none; a `noexcept` function on the way is no difference (the first table said it was), and of five Rust programs with a panic out of `extern "C"` ours answers as rustc's at opt-level 3. gcc's -ftrapv is ignored in C++ too. These two are built in this goal.
+- **mach-spin-floor-1224:** amd64's floors of native instructions and evaluator steps for spin-leaf, zlib-example's two cases and minigzip's twelve, each held by a second run and its controls (SPEC §58.4).
+
+## 2026-12-24 18:31 UTC: C's REAP cells read the programs that check themselves from their own verdict lines (reap-c-verdicts-1224)
+
+- **The user, 12-24:** no list of ids. `test/reap/cells.edn` named 200 such programs by hand (`:ref-runs-extra`); 145 were missing on 12-23 and 22 again on 12-24. Now one rule, `c.selfref/self-check-status`, the run check's own (a program's first line states its exit), serves the check and `bin/reap`; a program of `test/c/run` with neither that line nor a run in gcc's record is a problem by name.
+- `bin/reap` before and after differs in that one line; every cell's numbers are the same. `test/reap/matrix.edn` is recorded once, after the last C landing.
+
+## 2026-12-24 18:31 UTC: llvm-verify-2-1224: ten more of LLVM's parser refusals, in opt's words at opt's place
+
+- Ten rules of LLParser (llvm-project 23.1.5: an aliasee that is no pointer, forward references in another address space, function-typed values, inline assembly that is no callee, returns of label, metadata or function type, the short result types of call, invoke and callbr, va_arg's type), each confirmed by opt 23.1.5 on its probe; one more place can't be reached and says so (`doc/llvm/VERIFY-CENSUS.md`: 107 rules answered in opt's words, 32 cured, 1 unreachable).
+- 20 probes with opt's recorded answers (`test/llvm/ref-opt23.edn`: 647 stated, 0 differ), a mutant for each rule. Read by another agent over 103 modules: 94 judged as opt judges them, 74 before the branch; what it found beside goes to llvm-verify-3-1224.
+
+## 2026-12-24 18:31 UTC: native-records-1224: the native entry's two recorded files are the emitter's again
+
+- `test/core/native-entry.nodes` and `.core` are recorded again, one line each: `__builtin_longjmp` has no value since fb0bfff581, and the records still gave it one, so native-sample's `records` part was red on main. At this head `native-sample --only records` judges 39, 0 failed.
+
+## 2026-12-24 18:31 UTC: cpp-small-1224 and cpp-virtual-typedef-1224: C++'s smaller silent faults, and a red of main
+
+- **cpp-small-1224** (read by a99929; each rule beside g++ 15.2 and clang++ 23, g++ followed where they differ): a deleted member that is called is refused where it had an empty body, and a deleted virtual function's place in the table is `__cxa_deleted_virtual`; `__is_trivial`, `__is_pod` and `__has_trivial_constructor` answered 0 once a class's constructor had been analyzed; C++20's parenthesized lists: arrays by them, a list longer than its array refused (it was written past the end), no temporary kept beyond its statement; `[[noreturn]]` on a later declaration alone is an error.
+- A function that the program defines by its symbol (its own `operator delete`) is not declared again: with cpp-implicit-copies such a program no longer assembled, found by a7ac at the joined head before it landed.
+- **cpp-virtual-typedef-1224** (read by the main session): `virtual F p = 0;`, F a function type, lost its `= 0` in the forms since 291e6037b7 (cpp-decltype-function-1224), so the reader kept the declaration as text and `forms-loss.sh` was red on main; no program was wrong by it. That check runs in the full tier alone, so the essential checks hadn't shown it.
+
+## 2026-12-24 18:31 UTC: py-nosite-print-1224: Python's runtime compiles from the checkout again
+
+- Red on main since 37e4ecb798 (python-nosite-1224, 13:58 UTC 12-24): a statement added to `go/arbace/py/sys.ae` without a position was printed on the line before it without its `;`, and Go refused `py/sys.go`, so every build of pyi and of core.kernel's Python from the checkout failed. The statement has a line of its own now; the whole package compiles. Found by the first run of corebound's own Go tests. The printer's rule (keep the `;` before a form without a position) comes with the window's branches.
