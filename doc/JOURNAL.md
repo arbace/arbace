@@ -3319,3 +3319,22 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Known gap, named in SPEC §46.10:** twelve saturating forms (SQADD to UQRSHRN) have no row, UQSUB and UQXTN none but of 16-bit elements: a branch of its own (mach-arm64-sat-1224). FPCR's controls other than the rounding mode stay a trap by name.
 - **Step:** asm-words-arm64, full tier, on an arm64 host alone (absent on this one): the fixed seed, 400 lines and two controls, the saturation flag cleared and an ADD made a subtraction, each found; 16 s, 1.0 GiB.
 - **Checked:** the verb on the merge of main; audited-test, crops-test, costs-test. The table's change and the step read by the main session; the harness by its author alone. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:04 UTC: One run at a time in a work directory (workdir-lock-1224)
+
+- Two runs sharing a work directory broke each other silently: the second removed what the first was writing.
+- wasm-diff's lock is now a helper, `bin/lib/core/workdir-lock.bash` (`wl_hold`, flock beside the directory); seventeen verbs hold it, a second run fails by name with the holder's PID.
+- A child of the holder passes (`WL_HELD`); a holder killed by SIGKILL blocks only while a child that inherited its descriptor lives.
+- A judge, `bin/lib/core/workdir-lock-check`, fails a new unheld removal of a fixed work directory; 79 removals in 39 scripts are frozen, a list that only shrinks.
+- Controls: `test/gate/workdir-lock-test.bash` (13 lines, seconds), in gate-tests.
+- Read by a non-author. Run on amd64: the test, the judge on the tree merged with main, core-cures-test (242), and c-diff, cpp-diff, go-diff, asm-flat-diff, java-diff with one seed each, asm-flat-real to its refusal after the hold.
+- Not run: wasm-flat, wasm-run, llvm-composed, llvm-diff, llvm-native, llvm-rust, flat-diff, passes-diff, class-diff, wasm-diff, c-real with the hold; arm64 by this reader.
+- Closed after the reading: passes-diff holds before `--judge-check`; c-diff and cpp-diff hold their controls' directory before writing its log; wasm-diff's flat route holds `$work/wasm-flat` until it has copied the rows; the helper is among the :inputs of the eleven steps whose verbs source it; fp-flags and asm-words, new on main, hold theirs, asm-words on arm64 too (24 held).
+- No order makes a hold and a build's lock (flat-build-atomic) wait on each other: `wl_hold` never waits (flock -n, refused by name); only `ab_lock` and `ab_read` wait.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:04 UTC: Two small silent defaults: musl's key, the OCaml spec's examples (musl-key-1224, repr-ocaml-extract-1224)
+
+- **`bin/ci musl key`** in a checkout where musl isn't configured left out the two generated headers and printed a key that no store will ever hold; the Mac took it for a new key of main, and musl was nearly read again, which takes hours. It prepares first now, its words on stderr; case 7 of test/c/musl-lock-test.bash.
+- **`bin/repr-ocaml roundtrip --spec`** (oracle tier) went on with whatever a failed extract of the spec's examples had left. The extract is a function of its own now, which names its failure or a count under the floor; `spec-check` uses the same.
+- **Checked:** musl-lock-test. The two changes read by the main session. Built as recommended, not ruled by the user.
