@@ -5212,7 +5212,7 @@
       :else
       (let [[forms src spans] r]
         (conj (try (vec (diagnose forms src spans path))
-                   (catch Throwable e (when (System/getenv "REPR_LLVM_TRACE") (.printStackTrace e)) ["invalid" (str (.getMessage e)) ":crash" ""]))
+                   (catch Throwable e (when (System/getenv "REPR_LLVM_TRACE") (.printStackTrace e)) ["crash" (str (.getMessage e)) ":crash" (str "verify: our verifier crashed: " (.getMessage e) "\n")]))
               forms)))))
 
 (defn verify-file
@@ -5229,20 +5229,23 @@
   (let [[vd m r t forms] (verify-read path)]
     (case vd
       ("valid" "debug") forms
-      "invalid" (throw (ex-info (str m) {:llvm/refused (if (= r ":crash") :verify-crash :verify) :llvm/rule r :llvm/text t}))
+      "invalid" (throw (ex-info (str m) {:llvm/refused :verify :llvm/rule r :llvm/text t}))
+      "crash" (throw (ex-info (str "Arbace's verifier crashed: " m) {:llvm/refused :verify-crash :llvm/rule r :llvm/text t}))
       (throw (ex-info (str m) {:llvm/refused :read})))))
 
 (defn verify-main
-  "bin/repr-llvm verify FILE...: what opt -passes=verify prints for each invalid file; 1 when one is invalid."
+  "bin/repr-llvm verify FILE...: what opt -passes=verify prints for each invalid file; 1 when one is invalid. A file whose check
+  crashed (verdict crash: Arbace's verifier's fault, not the module's; llvm-verify-1224) is printed as such and exits 2."
   [files]
-  (let [bad (volatile! 0)]
+  (let [bad (volatile! 0) crashed (volatile! 0)]
     (doseq [f files]
       (let [[v m r t] (verify-file f)]
         (when-not (= v "valid")
           (when (= v "invalid") (vswap! bad inc))
-          (if (= v "unread") (println (str f ": error: " m)) (print t)))))
+          (when (= v "crash") (vswap! crashed inc))
+          (if (#{"unread" "crash"} v) (println (str f ": error: " (when (= v "crash") "our verifier crashed: ") m)) (print t)))))
     (flush)
-    (if (pos? @bad) 1 0)))
+    (cond (pos? @crashed) 2 (pos? @bad) 1 :else 0)))
 
 (defn verify-list
   "LIST OUT [ERRDIR]: NAME<tab>verdict<tab>message<tab>rule for each NAME<tab>PATH of LIST; with ERRDIR, the text opt
@@ -5261,4 +5264,5 @@
           (java.nio.file.Files/write (.toPath f) (.getBytes ^String t "ISO-8859-1") ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)))))
     (spit out (str (str/join "\n" (map #(str/join "\t" (take 4 %)) res)) "\n"))
     (println (count res) "files," (count (filter #(= "valid" (second %)) res)) "valid,"
-             (count (filter #(= "invalid" (second %)) res)) "invalid")))
+             (count (filter #(= "invalid" (second %)) res)) "invalid,"
+             (count (filter #(= "crash" (second %)) res)) "crashed (the verifier's, never LLVM's refusal)")))
