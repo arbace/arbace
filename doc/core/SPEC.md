@@ -32296,8 +32296,10 @@ strongest order: a load has no release, a store no acquire. `ret` is a jump thro
 
 ### 44.3 The same form on amd64 and arm64
 
-`test/core/kernel/mach-meaning-forms.edn` holds these as small tables, checked by `asm-sample`, 30 runs with numbers worked out by hand among it. They
-are not A7's and A8's tables, but what those start from.
+`test/core/kernel/mach-meaning-forms.edn` holds these as small tables, checked by `asm-sample`, 36 runs with numbers worked out by hand among it. They
+are not A7's and A8's tables, but what those start from. Four of arm64's runs load and store across 2^63 (LDRXpost, STRHHpost, STPQpost):
+a byte's address wraps at 2^64 as the processor's does, and a byte the state has not is refused by name (`no byte at`); before, the sum of
+the address and the byte's place overflowed Java's long and the run threw (words-arm64's finding, mach-arm64-hw-1224).
 
 amd64's `add`, its four widths in one row. `EAX [RAX 0 32 :zero]`, `AX [RAX 0 16 :keep]`, `AH [RAX 8 8 :keep]` do the partial registers, so the row
 says nothing of them; the flags are cells, set like any other and dropped by the lowering where no one reads them:
