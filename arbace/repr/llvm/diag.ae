@@ -13,6 +13,9 @@
     [:after W]        the token after the first W; [:after-last W] the last W's
     [:ty]             an instruction's first type token: after the opcode and its flags
     [:op N]           the Nth top-level operand after the type, a comma list (`add float %c, %c`: 0 is the type)
+    [:ret-type]       a function's return type, the type before its name; [:before-callee] a call's short-syntax result type
+    [:paren-after W]  the first `(` after a token W (a function type's, after its return type)
+    [:top-comma N]    the token after the Nth comma (from 0) outside every bracket (an alias's aliasee)
     [:str F]          F called with the tokens [{:t text :s start :e end} ...] of the item, giving an index
     [:global NAME]    the first token `@NAME` of the module (a use, not the definition); [:local NAME] in the item's function
     [:meta N]         the first `!N` token of the module
@@ -66,6 +69,18 @@
 (defn- function-open [toks]
   (some-> (first (keep-indexed (fn [i t] (when (= (:k t) :gname) i)) toks)) inc))
 
+(def ^:private callee-words
+  "The words a call's callee may start with other than a name: inline assembly and the constants a pointer callee can be."
+  #{"asm" "bitcast" "addrspacecast" "inttoptr" "getelementptr" "dso_local_equivalent" "no_cfi" "blockaddress" "null" "undef"
+    "poison" "ptrauth"})
+
+(defn- callee-start
+  "llvm-verify-3-1224: the first token of a call's callee, the first name or callee word after the opcode (a written function
+  type's tokens before it are types, no word of these)."
+  [toks]
+  (let [b (body-start toks)]
+    (first (keep-indexed (fn [i t] (when (and (> i b) (or (#{:gname :lname} (:k t)) (contains? callee-words (:t t)))) i)) toks))))
+
 (defn- call-open
   "The `(` of a call's arguments: after its callee, the first name after the opcode (a function type's `(` is before it);
   for inline asm after its last string."
@@ -107,6 +122,38 @@
 (defn- find-tok [toks w k]
   (let [ix (keep-indexed (fn [i t] (when (= (:t t) w) i)) toks)] (nth ix k nil)))
 
+(defn- open-back
+  "The index of the token opening the bracket group that closes at `i` (one of `)` `]` `}` `>`)."
+  [toks i]
+  (let [pair {")" "(" "]" "[" "}" "{" ">" "<"}]
+    (loop [j (dec i) d 1]
+      (when (>= j 0)
+        (let [t (:t (nth toks j))]
+          (cond (#{")" "]" "}" ">"} t) (recur (dec j) (inc d))
+                (#{"(" "[" "{" "<"} t) (if (= d 1) (when (= t (pair (:t (nth toks i)))) j) (recur (dec j) (dec d)))
+                :else (recur (dec j) d)))))))
+
+(defn- type-back
+  "The first token of the type that ends at token `i`: a group's opener, a function type's return type before its `(`
+  (llvm-verify-2-1224)."
+  [toks i]
+  (when (and i (>= i 0))
+    (if (#{")" "]" "}" ">"} (:t (nth toks i)))
+      (when-let [o (open-back toks i)]
+        (if (and (= "(" (:t (nth toks o))) (pos? o)) (type-back toks (dec o)) o))
+      i)))
+
+(defn- top-comma
+  "The index of the token after the `n`th comma (from 0) of the item outside every bracket."
+  [toks n]
+  (loop [j 0 d 0 k 0]
+    (when (< j (count toks))
+      (let [t (:t (nth toks j))]
+        (cond (#{"(" "[" "{" "<"} t) (recur (inc j) (inc d) k)
+              (#{")" "]" "}" ">"} t) (recur (inc j) (dec d) k)
+              (and (= t ",") (zero? d)) (if (= k n) (inc j) (recur (inc j) d (inc k)))
+              :else (recur (inc j) d k))))))
+
 (defn offset-of
   "The offset in `src` a hint names inside the item [s e] (the item's start when the hint finds nothing)."
   ^long [^String src ^long s ^long e hint]
@@ -140,6 +187,15 @@
               (at (nth starts (second hint) nil)))
         :str (at ((second hint) toks))
         :before-gname (at (some-> (first (keep-indexed (fn [i t] (when (= (:k t) :gname) i)) toks)) dec))
+        ;; llvm-verify-2-1224: a function's return type (the type before its name), a call's short-syntax result type (the
+        ;; token before its callee), the `(` of a function type after its return type W, the token after the Nth comma
+        ;; outside every bracket (an alias's aliasee)
+        :ret-type (at (type-back toks (some-> (first (keep-indexed (fn [i t] (when (= (:k t) :gname) i)) toks)) dec)))
+        ;; llvm-verify-3-1224: RetTypeLoc, the first token of the type that ends before the callee (a name, inline assembly or a
+        ;; constant expression)
+        :before-callee (at (type-back toks (some-> (callee-start toks) dec)))
+        :paren-after (at (first (keep-indexed (fn [i t] (when (and (= (:t t) "(") (pos? i) (= (:t (nth toks (dec i))) (second hint)) (>= i (body-start toks))) i)) toks)))
+        :top-comma (at (top-comma toks (long (second hint))))
         :linkage (at (first (keep-indexed (fn [i t] (when (#{"private" "internal" "available_externally" "linkonce" "linkonce_odr" "weak" "weak_odr"
                                                            "appending" "common" "extern_weak" "external"} (:t t)) i)) toks)))
         :last-attr (at (last-attr toks))

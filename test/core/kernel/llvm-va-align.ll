@@ -1,4 +1,4 @@
-; A variadic argument aligned at 16 bytes after one int (cpp-loud-1224; clang 23.1.5's -O1): the callee finds the long double at the next
+; A variadic argument aligned at 16 bytes after one int (cpp-loud-1224; clang 23.1.5's -O1, its llvm.ptrmask written as an and): the callee finds the long double at the next
 ; multiple of 16 (x86-64 psABI 3.5.7), ci lays variadic arguments every 8 bytes, unpadded, and both roads had printed 100 for 139. Refused
 ; by name until ci pads them: direct/va-align, and va-align by the composed path's lowering.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
@@ -38,7 +38,9 @@ define dso_local i32 @f(i32 %0, ...) local_unnamed_addr #0 {
   %18 = getelementptr inbounds nuw i8, ptr %2, i64 8
   %19 = load ptr, ptr %18, align 8
   %20 = getelementptr inbounds nuw i8, ptr %19, i64 15
-  %21 = call align 16 ptr @llvm.ptrmask.p0.i64(ptr nonnull %20, i64 -16)
+  %m1 = ptrtoint ptr %20 to i64
+  %n1 = and i64 %m1, -16
+  %21 = inttoptr i64 %n1 to ptr
   %22 = getelementptr i8, ptr %21, i64 16
   store ptr %22, ptr %18, align 8
   %23 = load x86_fp80, ptr %21, align 16, !tbaa !10
@@ -76,8 +78,6 @@ define dso_local i32 @f(i32 %0, ...) local_unnamed_addr #0 {
 declare void @llvm.lifetime.start.p0(ptr captures(none)) #1
 
 declare void @llvm.va_start.p0(ptr) #2
-
-declare ptr @llvm.ptrmask.p0.i64(ptr, i64) #3
 
 declare void @llvm.va_end.p0(ptr) #2
 

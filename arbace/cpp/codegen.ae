@@ -602,6 +602,11 @@
   [fid & [v]]
   (let [f (sema/fnd fid) c1 (when (and (= 1 v) (#{:ctor :dtor} (:kind f))) (abi/mangle-fn f 1))
         v (fn-variant f (or v 2)) nm (fn-name fid v)]
+    ;; (cpp-small-1224: an implicit member whose definition the subobjects' members did not allow (sema's :deleted) had been written
+    ;; with an empty body: the program's error, or a gap of the slice's in a header's class; one the program deletes, called by an
+    ;; implicit member, was an undefined symbol)
+    (when (and (:deleted f) (not= :dtor (:kind f)) (or (:implicit f) (:defaulted f) (and (map? (:node f)) (:explicitlyDeleted (:node f)))))
+      (fail :overload "call to a deleted function " (:name f) (when (:cls f) (str " of " (:name (abi/cls (:cls f))))) (when (:implicit f) " (implicitly deleted)")))
     ;; (cpp-packed-ref-1224: an implicit or defaulted member that copies a packed field of a class not copied trivially, sema's
     ;; :packed-bad, is refused where it is wanted, as g++ refuses it at its definition; never wanted, it is taken: a99929's g5.cpp)
     (when-let [m (:packed-bad f)] (fail :init m))
@@ -615,7 +620,13 @@
                          (extern-inst? f) (not (:always-inline f)))))
         (do (when-not *eager-want* (reserve! nm))
             (swap! *top* update :queue conj [fid v]))
-        (let [[r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan) :weak (:weak f)))))
+        (let [;; (cpp-headers-8-1224: a member of a class template defined outside it, whose definition the parser could not read: the
+              ;; program had been left to the linker, "undefined reference")
+              _ (when-let [d (when (and (:cls f) (:targs (abi/cls (:cls f))) (not (:deleted f)) (not (extern-inst? f)) sema/*header-drops*)
+                               (some (fn [[_ k n m x]] (when (and (= "Declined" k) (= n (:name f)) (:qual x) (= (:qual x) (:name (abi/cls (:cls f))))) m))
+                                     (vals @sema/*header-drops*)))]
+                  (fail :parse "a member of " (:name (abi/cls (:cls f))) " without its definition, " (:name f) ": " d))
+              [r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan) :weak (:weak f)))))
     (gsym nm)))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -648,6 +659,7 @@
 ;; expressions' maps by identity: no temporary of another full-expression, `int x = f(A{K(1)})`'s, which had lived as long as x
 (def ^:dynamic *extended* nil)
 
+;; (cpp-small-1224: a parenthesized list extends nothing, the braced lists in it neither, as g++ and clang++ have it: `RR q(D0{5}, 6);`)
 (defn- extended-set [init]
   (let [m (java.util.IdentityHashMap.)
         add! (fn [x] (.put m x true))]
@@ -662,7 +674,7 @@
                 (case (:i i)
                   :bind (let [e (extend-root (:e i))] (add! e) (object e))
                   :bind-temp (do (add! i) (walk (:init i)))
-                  :list (run! walk (:items i))
+                  :list (when-not (:parens i) (run! walk (:items i)))
                   :zero-then (walk (:then i))
                   :expr (object (:e i))
                   nil)))]
@@ -704,7 +716,7 @@
 
 (defn- nontrivial-dtor? [cid] (and cid (not (sema/trivial-dtor? cid))))
 
-(declare call-insn! push-cleanup! call!)
+(declare call-insn! push-cleanup! call! elem-class)
 
 (defn- run-cleanup! [c]
   (cond
@@ -734,7 +746,8 @@
           b (val! (list 'icmp :ne 'i8 v 0))]
       (condbr! b l1 l2)
       (begin! l1)
-      (call-dtor! (:cls c) (:addr c) (:vtt c))
+      ;; (cpp-headers-6-1224: an array's entry under its flag too, push-temp-cleanup!'s)
+      (if (:array c) (run-cleanup! (dissoc c :flag)) (call-dtor! (:cls c) (:addr c) (:vtt c)))
       (emit! (list 'store ['i8 0] ['ptr fl] :align 1))
       (begin! l2))
     (if (:array c)
@@ -742,17 +755,29 @@
         (doseq [i (range (dec n) -1 -1)] (call-dtor! cid (offset! (:array c) (* i sz)))))
       (call-dtor! (:cls c) (:addr c) (:vtt c)))))))
 
-(defn- push-temp-cleanup! [cid addr & [x]]
-  (when (nontrivial-dtor? cid)
+(defn- push-temp-cleanup!
+  "A temporary's destruction at the full-expression's end (a lifetime-extended one's at its reference's, a conditional one's under
+  its flag): `cid` a class id, or (cpp-headers-6-1224) an array type, whose innermost elements of a class with a destructor that does
+  something are destroyed last to first, the {:array} entry of a std::initializer_list's array ([class.temporary]/4 with /6: an
+  array temporary from a braced list bound to `T (&&)[N]` or `const T (&)[N]`, a parameter's or a reference variable's, an array
+  prvalue materialized; before, its elements never destroyed: std::to_array({std::string(...), ...}) leaked)."
+  [cid addr & [x]]
+  (when-let [c (if (map? cid)
+                 (when-let [k (elem-class cid)] {:array addr :n (quot (long (abi/size-of cid)) (long (abi/size-of {:k :class :id k}))) :cls k})
+                 (when (nontrivial-dtor? cid) {:addr addr :cls cid}))]
     (cond
-      (and x (extended? x)) (swap! *extend* conj {:addr addr :cls cid})
+      (and x (extended? x)) (swap! *extend* conj c)
       (pos? (long *cond*))
       (let [fl (alloca! 'i8 1)]
         (swap! *f* update :entry-stores conj (list 'store ['i8 0] ['ptr fl] :align 1))
         (emit! (list 'store ['i8 1] ['ptr fl] :align 1))
-        (swap! *temps* conj {:addr addr :cls cid :flag fl}))
-      :else (swap! *temps* conj {:addr addr :cls cid}))))
+        (swap! *temps* conj (assoc c :flag fl)))
+      :else (swap! *temps* conj c))))
 
+(defn- temp-key
+  "cpp-headers-6-1224: push-temp-cleanup!'s `cid` of a temporary of type `t`: an array type itself, a class's id, else nil."
+  [t]
+  (let [u (abi/unq t)] (cond (abi/arr? u) u (abi/class? u) (:id u))))
 (defmacro ^:private with-full
   "Emits a full-expression: its temporaries destroyed at its end, in reverse."
   [& body]
@@ -1053,7 +1078,7 @@
                                    :bind (emit-lv (:e init))
                                    :bind-temp (let [t (slot! (:ty init))]
                                                 (emit-init t (:ty init) (:init init))
-                                                (push-temp-cleanup! (when (abi/class? (:ty init)) (:id (:ty init))) t)
+                                                (push-temp-cleanup! (temp-key (:ty init)) t)
                                                 (if (:to init) (base-addr! t (:id (:ty init)) (:to init)) t)))]
               (= :param-obj (:op (:e init))) ['ptr (emit-lv (:e (:e init)))] ; (a lambda's invoker: its own parameter, destroyed by its caller)
               (abi/class? (abi/unq p)) (let [t (slot! p)]
@@ -1529,7 +1554,11 @@
 (defn- cast! [e]
   (let [from (abi/unq (:ty (:e e))) to (abi/unq (:ty e))]
     (case (:ck e)
-      :void (do (if (abi/class? from) (if (= :pr (:cat (:e e))) (let [t (slot! from)] (emit-into (:e e) t) (push-temp-cleanup! (:id from) t)) (emit-lv (:e e))) (when-not (abi/void? from) (discard! (:e e)))) nil)
+      ;; (cpp-headers-7-1224: an array prvalue discarded, `(void)AS{S(3), S(4)}`, materialized, its elements destroyed at the
+      ;; full-expression's end)
+      :void (do (cond (abi/class? from) (if (= :pr (:cat (:e e))) (let [t (slot! from)] (emit-into (:e e) t) (push-temp-cleanup! (:id from) t)) (emit-lv (:e e)))
+                      (and (abi/arr? from) (= :temp-obj (:op (:e e)))) (emit-lv (:e e))
+                      :else (when-not (abi/void? from) (discard! (:e e)))) nil)
       :noop (emit-rv (:e e))
       :int (int-cast! from to (emit-rv (:e e)))
       :to-bool (let [v (emit-rv (:e e))]
@@ -1564,7 +1593,7 @@
   [e]
   (let [t (extended-slot! e (:ty e))]
     (emit-into e t)
-    (push-temp-cleanup! (:id (abi/unq (:ty e))) t e)
+    (push-temp-cleanup! (temp-key (:ty e)) t e)
     t))
 
 (declare folds-to short-circuit-branches! cond-branches2! ir-dead switch-dead-items)
@@ -2418,7 +2447,7 @@
                (close-block!) (start! ok)
                r)
     :temp (let [t (extended-slot! e (:ty e))] (emit-init t (:ty e) (:init e))
-                (push-temp-cleanup! (:id (abi/unq (:ty e))) t e) t)
+                (push-temp-cleanup! (temp-key (:ty e)) t e) t)
     :assign (let [v (emit-rv (:r e)) a (emit-lv (:l e))] (store! (as-vol (:ty e) (:l e)) v a) a)
     ;; GNU complex (cpp-s3): a part's address, a compound assignment by a real value
     :cpart (offset! (emit-lv (:e e)) (* (long (:part e)) (abi/size-of (:ty e))))
@@ -2548,7 +2577,7 @@
       :bind (store! (abi/ptr abi/void) (emit-lv (:e init)) addr)
       :bind-temp (let [tt (:ty init) tmpa (extended-slot! init tt)]
                    (emit-init tmpa tt (:init init))
-                   (push-temp-cleanup! (when (abi/class? tt) (:id tt)) tmpa init)
+                   (push-temp-cleanup! (temp-key tt) tmpa init)
                    (store! (abi/ptr abi/void) (if (:to init)
                                                         ;; (a virtual base's place read from the vtable: cpp-diff-1223, `const B &r = D();`)
                                                         (base-addr! tmpa (:id tt) (:to init)) tmpa) addr))
@@ -3838,7 +3867,7 @@
   (let [c (abi/cls cid)]
     (when (and (abi/dynamic? cid) (not (:tinst c))
                (or (not (:targs c)) (:espec c)))
-      (first (filter (fn [id] (let [f (sema/fnd id)] (and (:virtual f) (not (:pure f)) (not (:inline f)) (not (:implicit f)))))
+      (first (filter (fn [id] (let [f (sema/fnd id)] (and (:virtual f) (not (:pure f)) (not (:inline f)) (not (:implicit f)) (not (:deleted f))))) ; (no deleted one: clang's isUserProvided)
                      (:methods c))))))
 
 (defn- vtable-home
@@ -3988,6 +4017,9 @@
                        :unused ['ptr 'null]
                        :fn (let [[_ fid v adj] it f (sema/fnd fid)]
                              (cond
+                               ;; (cpp-small-1224: a deleted virtual function's slot, clang's and g++'s; it had named the undefined function)
+                               (and (:deleted f) (not= :dtor (:kind f)))
+                               (do (declare! "__cxa_deleted_virtual" 'void []) ['ptr (gsym "__cxa_deleted_virtual")])
                                adj ['ptr (thunk! fid v adj)]
                                (= 0 v) (do (want-fn! fid 1) (want-d0! fid) ['ptr (gsym (abi/mangle-fn f 0))])
                                :else ['ptr (want-fn! fid 1)])))))]
@@ -4755,6 +4787,11 @@
       (let [f (sema/fnd id) nm (fn-name id) [ret ps] (fn-sig f 2)]
         (swap! *top* update :forms (fn [fs] (filterv #(not (and (seq? %) (= 'llvm/declare (first %)) (= (gsym nm) (second %)))) fs)))
         (add-top! (list 'llvm/alias (gsym nm) (list 'fn ret (vec ps)) ['ptr (gsym (:alias-of f))]))))
+    ;; (cpp-small-1224: a function the program defines by its symbol, `extern "C" void _ZdlPvm(void *, size_t) {..}`, that a delete declared
+    ;; after it: one of the two, the definition)
+    (let [forms (:forms @*top*) defs (into #{} (keep #(when (and (seq? %) (= 'llvm/define (first %))) (second %))) forms)]
+      (when (some #(and (seq? %) (= 'llvm/declare (first %)) (contains? defs (second %))) forms)
+        (swap! *top* update :forms (fn [fs] (filterv #(not (and (seq? %) (= 'llvm/declare (first %)) (contains? defs (second %)))) fs)))))
     (when (:dso @*top*) (add-top! (list 'llvm/global (gsym "__dso_handle") 'i8 :linkage :external :visibility :hidden)))
     ;; G5c: the thread-local variables' globals (their definitions and declarations) thread_local, as clang's
     ;; CodeGenModule::setTLSMode writes them (the general-dynamic model's default)
@@ -4817,9 +4854,18 @@
               (when-not (and (= verb "weak") (= more "") (defines? (:nodes u) nm))
                 (fail :pragma "#pragma " t)))
           src (llvm/latin1 path)
+          ;; (cpp-headers-8-1224: the header declarations the parser could not read, with those the analysis drops)
+          _ (when sema/*header-drops*
+              (doseq [d (get (:decltypes u) " declines")]
+                (swap! sema/*header-drops* assoc [:declined (:file d) (:off d)]
+                       [:parse "Declined" (:name d) (str "the parser could not read it: " (:why d) " (" (:file d) ", offset " (:off d) ")")
+                        {:qual (:qual d) :fn (and (:fn d) (nil? (:qual d))) :lo 0}])))
           prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
       ;; (cpp-span-assign-1224: under the analysis's state, sema's analysis-state)
-      (with-bindings (:state prog) (gen-module prog (.getName (java.io.File. path))))))))
+      (let [forms (with-bindings (:state prog) (gen-module prog (.getName (java.io.File. path))))]
+        ;; (cpp-headers-8-1224: a call decided without a header's overload that was dropped)
+        (when-let [m (first (sema/dropped-choices))] (fail :dropped m))
+        forms)))))
 
 (defn- write-drops
   "CP364 (a): OUT/drops.tsv, the header declarations the analysis dropped (G4) by cause, the largest first: COUNT, the
@@ -4846,6 +4892,8 @@
   ;; by their text into OUT/explicit.tsv, nothing when none)
   (binding [sema/*at* (when (System/getenv "CPP_GEN_WHERE") (atom nil))
             sema/*header-drops* (atom {})
+            abi/*fail-note* sema/fail-note
+            sema/*drop-choices* (atom {})
             sema/*explicit-unknown* (atom {})]
   (try
    (try
