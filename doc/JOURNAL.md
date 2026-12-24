@@ -3913,3 +3913,9 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Read by ab0c with about 200 declarations beside g++: nothing refused that g++ takes. Still taken where g++ refuses, named in doc/cpp/SPEC.md: the function in parentheses or cast, a null constant, a constexpr pointer to it, a default argument.
 - On the branch: 577 recorded files of g++.dg/template: 522 pass, the record says 521 (crash127.C passes since cpp-dead-case-1224: the last records' to renew); the compile check of template and sema 0 failed.
 - The branch goes on with the order of atomic operations on arm64.
+
+## 2026-12-24 12:11 UTC: C to Rust and to Go: structs read again (c-member-line-1224)
+
+- **Broken by c-constraints-1224** (72445a9d8a, 09:57 UTC): the line of each member, kept for gcc's duplicate-member message, was metadata on the member's map, and the raisers wrote it into the program's data. c2r ended in a ClassCastException for every struct whose members are read, so for every program with <stdio.h>; cgo handed every function that touches a struct to ci's machine tier and said nothing, its answers right and much less tested.
+- **Cured in one line** (arbace/c/check.ae: the members lose the metadata once the record is laid out). Four struct programs: c2r judges all four again, cgo has every function back in the Go tier; three equal gcc on both roads, the fourth differs by an enumeration over bool, enum-bool-1224's.
+- **Why nothing said so:** the rows that would have failed are in full steps only (cgo-sample, cgo-census, c2r-sample), and c-diff's cgo road doesn't look at the tiers. A smoke of one struct program over the C roads joins the landings' checks, and c-diff will count the tiers.
