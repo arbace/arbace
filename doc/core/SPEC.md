@@ -36147,10 +36147,13 @@ whose value has another type than its parameter fails ([temp.deduct.type]/20). `
 A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
 template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
 
-**One limit is silent**: the initializer of a variable at namespace scope, and of a static data member, is analyzed after the whole file, so
-that a class defined after the variable counts as complete in it. `struct B; constexpr int k = a((B *)0); struct B { int i; };` with an `a` that
-asks `sizeof(T)` in a default template argument gives the answer of a complete B (1 for g++'s 2); the member is refused by name. To analyze
-each at its declaration changes the order of instantiation in every module.
+**The point of evaluation** (cpp-late-init-1224; `point-of-evaluation.cpp`). Bodies and initializers are analyzed after the file's declarations, so
+they had seen every class of the file as complete: `struct B; int k = a((B *)0); struct B { int i; };` with an `a` that asks `sizeof(T)` in a
+default template argument gave 1 for 2. The order stays; the analysis carries the position it is at, abi's `*point*`, and a class whose definition
+ends after it is only declared there. An initializer's position is its own, a static member's in the class too, a body's where it is written; a
+complete-class context's (a member's body, a friend's, a default member initializer, a member's default argument) is after the outermost class; a
+template's instance has none. **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
+instantiation, not at the definition: `template <class T> int g() { return a((B *)0); }` before B's definition gives 1 for 2.
 
 **Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
 function template of a friend function's name, or in a local class; too many initializers for `new T[n]{...}`, and its bound's conversion; a prvalue cast to
