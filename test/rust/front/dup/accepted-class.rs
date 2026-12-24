@@ -101,3 +101,27 @@ fn se5() -> i32 { stm_se!(let a = 1, println!("{a}"), fn g() -> i32 { 4 }, g()) 
 fn se7() -> i32 { stm_sf!(let a = 1) + stm_sf!(println!("o")) } fn sf1() -> i32 { stm_oa!(let x = 4); x }
 fn sf2() -> i32 { stm_ob!(let x = 4, println!("{}", x)); x } fn sf3() -> i32 { stm_oc!(let x = 5); stm_oc!(println!("q")); x }
 fn sf4() -> i32 { stm_od!(let mut x = 5, x += 1); x }
+//# accepted-merged
+// rf: bodies
+// where rust-takes-1224 and rust-silent-2-1224 meet: an `impl Trait` return's bounds beside `impl Trait` parameters, code after which nothing runs, fields after `..`
+#![allow(warnings)]
+use std::fmt::{Debug, Display}; use std::ops::Add; use std::collections::HashMap;
+fn m1(a: impl Display + Copy, b: impl Display + Debug) -> impl Iterator<Item = impl Display> { let _ = format!("{a}{b}"); [format!("{a}"), format!("{b}")].into_iter() }
+fn m2(a: impl Add<Output = i64> + Copy) -> impl Add<i64, Output = i64> { a + a }
+fn m2b(a: i64) -> impl Add<Output = i64> { a.add(1) }
+fn m3(x: u32) -> impl Fn(u32) -> u32 { if x == 0 { return Box::new(|a: u32| a) as Box<dyn Fn(u32) -> u32>; } Box::new(move |a: u32| a + x) }
+fn m4(b: bool) -> impl Debug + PartialEq<i32> { if b { return 1 } 2.add(1) }
+fn m5() -> Result<impl Display, Box<dyn std::error::Error>> { let n: i32 = "3".parse()?; Ok(n) }
+fn m6(v: &[u8]) -> impl Iterator<Item = (usize, &u8)> + '_ { v.iter().enumerate().filter(|(_, b)| **b != 0) }
+fn m7() -> impl IntoIterator<Item = String, IntoIter = impl Iterator<Item = String>> { vec!["a".to_string()] }
+fn m8(p: (u8, String, i32)) -> impl Into<i64> { let (.., z) = p; z }
+fn m9() -> impl Fn() -> i32 { loop { break || panic!("x") } }
+fn n1(x: Option<u8>) -> impl Copy { let Some(y) = x else { panic!() }; match y { 0 => return 3u8, _ => {} } y }
+fn n2() -> [impl Fn(i32) -> i32; 2] { fn k(a: i32) -> i32 { a } [k, k] }
+fn n3() -> impl for<'a> Fn(&'a str) -> &'a str { |s: &str| s.trim() }
+fn n4<T: Clone + 'static>(t: T) -> impl Fn() -> T { move || t.clone() }
+const fn sq(n: usize) -> usize { let mut i = 0; let mut s = 0; while i < n { s += n; i += 1; } s }
+fn n5() -> [u8; sq(3) + 2usize.pow(2)] { [0; sq(3) + 2usize.pow(2)] }
+fn n6(m: HashMap<String, (u8, i32)>) -> impl Iterator<Item = i32> { m.into_values().map(|(.., b)| b) }
+fn n7() -> i32 { let v = match 3 { 1 => "a", _ => return 5 }; v.len() as i32 }
+fn main() {}

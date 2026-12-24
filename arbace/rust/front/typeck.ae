@@ -1863,6 +1863,37 @@
     (concat (when (and n (>= (count args) n)) [[tr (vec (take n args))]])
             (for [cl (fn-clauses d) :when (#{:trait :proj} (first cl)) :let [cl (erase (c/subst cl (vec args)))]] (if (= :trait (first cl)) (second cl) cl)))))
 
+(defn- refuse-async!
+  "rust-silent-2-1224: WHAT the function D, an `async`, `gen` or `async gen` one of the program, is not built: its call makes a future, and
+  ran the body at once instead, `let _f = c1(&mut n);` counting, in silence (the planted fault rf-async-plain)"
+  [d what]
+  (when-let [k (and (number? d) (get-in (c/def-of d) [:node :header :async]))]
+    (let [w (str what " the " k " function `" (binding [c/*in-value* true] (c/print-def-path d [])) "` is not built")] (throw (ex-info w {:what w})))))
+
+(defn- opaque-needs
+  "The clauses, impl-clauses', the hidden type HIDDEN of the opaque type OPAQUE has to meet: its bounds with HIDDEN wherever the opaque type
+  itself stands (`impl Add<Output = i64>`'s Rhs is Self), and an opaque type within them (`impl Iterator<Item = impl Display>`) a variable
+  with its own bounds; the projections first, which give those variables their types, so asked at once"
+  [{:keys [opaque hidden]}]
+  (let [vs (atom {}) out (atom []) todo (atom [[opaque hidden]])]   ; (the outer ones' clauses first)
+    (letfn [(sub [self t] (cond (and (vector? t) (= :param (first t)) (= -2 (second t))) self   ; (a type's own Self within its bounds)
+                                (and (vector? t) (= :opaque (first t)))
+                                (or (get @vs (nth t 2 nil)) (let [v (fresh :ty)] (swap! vs assoc (nth t 2 nil) v) (swap! todo conj [t v]) v))
+                                (vector? t) (mapv #(sub self %) t)
+                                (map? t) (into {} (map (fn [[k v]] [k (sub self v)]) t))
+                                :else t))
+            (bounds! [t self]
+              (doseq [cl (second t)]
+                (case (first cl)
+                  :trait (swap! out conj (let [[tr as] (second cl)] [tr (sub self as)]))
+                  :proj (let [[_ ad as term] cl]
+                          (when (and (any-part? #{:opaque} term) (= (if (number? ad) (c/ext-of-local ad) ad) "core::ops::function::FnOnce::Output") (not (has-feature? "impl_trait_in_fn_trait_return")))
+                            (refuse-call! "E0562: `impl Trait` is not allowed in the return type of `Fn` trait bounds"))
+                          (swap! out conj [:proj ad (sub self as) (sub self term)]))
+                  nil)))]
+      (while (seq @todo) (let [[t v] (first @todo)] (swap! todo (comp vec rest)) (bounds! t v))))
+    (let [proj? #(= :proj (first %))] (into (filterv proj? @out) (remove proj? @out)))))
+
 (defn- unmet-bounds!
   "rust-refuse-2-1223, select_all_obligations_or_error's: E0277, E0271, the first function used, or value made a trait object, whose clauses
   surely fail at the body's end; in the order of the body's expressions; and an unstable library's function used, E0658"
@@ -1884,8 +1915,10 @@
           (when-let [f (when (string? d) (std-hidden/hidden (c/path-parent d) (c/path-name d)))]
             (when (and (string? f) (not (feature-on? f)) (contains? written id))
               (refuse-call! (str "E0658: use of unstable library feature `" f "` (`" d "`)"))))
+          (refuse-async! d "a use of")
           (no! (callee-clauses d args) (str "required by `" (if (number? d) (binding [c/*in-value* true] (c/print-def-path d [])) d) "`")))
-        (doseq [c @*needs*] (no! [c] "required for a trait object"))))))
+        (doseq [c @*needs*]
+          (if (map? c) (no! (opaque-needs c) "required by the function's `impl Trait`") (no! [c] "required for a trait object")))))))
 
 (defn- object-clauses
   "A trait object's principal and its supertraits with their arguments, [TRAIT ARGS] each, Self the object U"
@@ -3157,27 +3190,30 @@
 
 (defn- box-ty? [t] (and (= :adt (first t)) (= "alloc::boxed::Box" (second t))))
 
-(declare param-fn-bound)
+(declare param-fn-bound fn-bound-of object-clauses-of)
 (defn- fn-impl
   "try_overloaded_call_traits: the Fn trait a value of type T is called through, Fn before FnMut before FnOnce, as [TRAIT ARGS OUTPUT]; nil when it
   has none: a safe Rust function item or pointer and a closure (its kind taken as Fn), a trait object, a parameter and an opaque type by
-  their bounds, a Box by what it holds (`impl Fn for Box<F>`), a reference by what it is to (`impl Fn for &F`, `impl FnMut for &mut F`)"
+  their bounds and these' supertraits, a Box by what it holds (`impl Fn for Box<F>`), a reference by what it is to (`impl Fn for &F`, `impl FnMut for &mut F`)"
   [t]
   (let [t (shallow t) output "core::ops::function::FnOnce::Output"
         sig (fn [{:keys [inputs output]}] ["core::ops::function::Fn" [:tuple (vec inputs)] output])
+        ;; (rust-silent-2-1224: `f("abc")` of `&dyn Cb`, `Box<dyn Cb>` and `impl Cb`, `trait Cb: Fn(&str) -> usize`)
+        by-supers (fn [cs] (when-let [[[tr as] out] (when (not= *fault* "rf-object-supertrait") (fn-bound-of cs t))] [tr (first as) out]))
         plain (fn [s] (or (= *fault* "rf-fn-any") (and (not= :unsafe (:safety s)) (nil? (:abi s)))))]
     (case (first t)
       :closure (sig (closure-sig t))
       :fndef (when (plain (c/fndef-sig (second t))) (sig (sig-of t)))
       :fnptr (when (plain (second t)) (sig (erase (second t))))
       :dyn (let [{:keys [principal projections]} (second t)]
-             (when (and principal (fn-traits (first principal)))
-               [(first principal) (shallow (first (second principal))) (some (fn [[ad _ term]] (when (= output ad) term)) projections)]))
+             (if (and principal (fn-traits (first principal)))
+               [(first principal) (shallow (first (second principal))) (some (fn [[ad _ term]] (when (= output ad) term)) projections)]
+               (by-supers (object-clauses-of t))))
       :param (some (fn [[tr out]] [(first tr) (first (second tr)) out]) (param-fn-bound t))
       (:opaque :ext-opaque) (let [cs (opaque-clauses t)
                                   tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
                                   out (some (fn [c] (when (and (= :proj (first c)) (= output (second c))) (nth c 3))) cs)]
-                              (when tr [(first tr) (second (second tr)) out]))
+                              (if tr [(first tr) (second (second tr)) out] (by-supers (mapv #(opaque-self % t) cs))))
       :adt (when (box-ty? t) (fn-impl (first (nth t 2))))
       :ref (when-let [[tr targs out] (fn-impl (nth t 3))]
              (cond (not (nth t 2)) (when (= tr "core::ops::function::Fn") [tr targs out])
@@ -3247,21 +3283,34 @@
             (or out [:unknown]))
           (do (doseq [a (:args e)] (check-expr a nil)) [:unknown]))))))
 
-(defn- fn-bound-of
-  "rust-silent-1224: of the clauses CS on type T, by their traits' supertraits at every level (elaborate.rs: `F: Cb` where `trait Cb:
-  Fn(&str) -> usize`), the first that is a Fn trait's: [[TRAIT ARGS] OUTPUT-OR-NIL], or nil"
+(defn- fn-clauses-of
+  "rust-silent-1224: of the clauses CS on type T and their traits' supertraits' at every level (elaborate.rs: `F: Cb` where `trait Cb:
+  Fn(&str) -> usize`), those that name a Fn trait: [TRAITS ALL], TRAITS as [TRAIT [T ARGS..]], ALL every clause on T"
   [cs t]
-  (let [on? (fn [cl] (= t (shallow (case (first cl) :trait (first (second (second cl))) :proj (first (nth cl 2)) nil))))
+  (let [et (erase-regions t)   ; (a supertrait's Self has its regions erased: `&'a (dyn Cb + 'a)`)
+        on? (fn [cl] (= et (some-> (case (first cl) :trait (first (second (second cl))) :proj (first (nth cl 2)) nil) shallow erase-regions)))
         all (loop [todo (vec (filter on? cs)) out []]
               (if-let [cl (first todo)]
                 (recur (into (subvec todo 1) (when (and (= :trait (first cl)) (not (fn-traits (first (second cl)))) (not (some #{cl} out)) (not= *fault* "rf-fn-supertrait"))
                                                (filter on? (trait-supers (second cl)))))
                        (conj out cl))
-                out))
-        tr (some (fn [cl] (when (and (= :trait (first cl)) (fn-traits (first (second cl)))) (second cl))) all)]
+                out))]
+    [(vec (keep (fn [cl] (when (and (= :trait (first cl)) (fn-traits (first (second cl)))) (second cl))) all)) all]))
+
+(defn- fn-bound-of
+  "The first of fn-clauses-of: [[TRAIT ARGS] OUTPUT-OR-NIL], or nil"
+  [cs t]
+  (let [[[tr] all] (fn-clauses-of cs t)]
     (when tr
       [[(first tr) (vec (rest (second tr)))]
        (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) all)])))
+
+(defn- object-clauses-of
+  "rust-silent-2-1224: a trait object's own bounds as clauses on the object T: its principal and its written projections"
+  [t]
+  (let [{:keys [principal projections]} (second t)]
+    (when principal
+      (into [[:trait [(first principal) (into [t] (second principal))]]] (for [[pn pas pt] projections] [:proj pn (into [t] pas) pt])))))
 
 (defn- param-fn-bound
   "A type parameter's Fn bounds in scope: [[[TRAIT ARGS] OUTPUT] ...]"
@@ -3369,7 +3418,8 @@
       (#{:opaque :ext-opaque} (first ex))
       (let [cs (opaque-clauses ex)
             tr (some (fn [c] (when (and (= :trait (first c)) (fn-traits (first (second c)))) (second c))) cs)
-            out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)]
+            out (some (fn [c] (when (and (= :proj (first c)) (= "core::ops::function::FnOnce::Output" (second c))) (nth c 3))) cs)
+            [[tr1 as1] out1 :as sup] (when-not tr (fn-bound-of (mapv #(opaque-self % ex) cs) ex)) tr (or tr (when sup [tr1 (into [ex] as1)])) out (or out out1)]
         (when tr (let [args (shallow (second (second tr)))] (when (= :tuple (first args)) [(second args) (or out (fresh :ty))]))))
       ;; (queue 600k (s32): the trait object's binder kept as the signature's late-bound regions, dyn-binder's `[:re-bound nil
       ;; :inner N-1]` for a local type's Fn sugar `[:re-bound nil N]`, which erasure took for free regions: hashbrown's
@@ -3378,7 +3428,10 @@
       ;; another module's object, the interface's `'^^#N`, was already)
       (= :dyn (first ex))
       (let [{:keys [principal projections]} (second (dyn-binder identity ex))]
-        (when (and principal (fn-traits (first principal)))
+        ;; (rust-silent-2-1224: else by the principal's supertraits, `&|s| s.len()` for `&dyn Cb`)
+        (if (not (and principal (fn-traits (first principal))))
+          (when-let [[[_ as] out] (fn-bound-of (object-clauses-of ex) ex)]
+            (let [args (shallow (first as))] (when (= :tuple (first args)) [(second args) (or out (fresh :ty))])))
           (let [args (shallow (first (second principal)))]
             (when (= :tuple (first args))
               [(second args) (or (some (fn [[ad _ term]] (when (= "core::ops::function::FnOnce::Output" ad) term)) projections) (fresh :ty))]))))
@@ -3478,11 +3531,11 @@
   (let [ex (some-> expected shallow)
         kind-of {"core::ops::function::Fn" :fn "core::ops::function::FnMut" :fn-mut "core::ops::function::FnOnce" :fn-once}
         trs (cond (nil? ex) nil
-                  (tvar? ex) (for [o (when *obligations* @*obligations*)
-                                   :when (and (= :trait (first o)) (fn-traits (first (second o))) (= ex (shallow (first (second (second o))))))]
-                               (first (second o)))
+                  ;; (rust-silent-2-1224: by the supertraits too: `rm(|x| x)` for `F: Cm`, `trait Cm: FnMut(..)`, is FnMut)
+                  (tvar? ex) (map first (first (binding [*fault* (if (= *fault* "rf-kind-own") "rf-fn-supertrait" *fault*)]
+                                                  (fn-clauses-of (when *obligations* @*obligations*) ex))))
                   (= :dyn (first ex)) [(first (:principal (second ex)))]
-                  (#{:opaque :ext-opaque} (first ex)) (for [c (opaque-clauses ex) :when (and (= :trait (first c)) (fn-traits (first (second c))))] (first (second c)))
+                  (#{:opaque :ext-opaque} (first ex)) (map first (first (fn-clauses-of (mapv #(opaque-self % ex) (opaque-clauses ex)) ex)))
                   :else nil)]
     ;; the most permissive kind the bounds allow (Fn over FnMut over FnOnce among the bounds named)
     (let [ks (set (keep kind-of trs))]
@@ -4391,6 +4444,10 @@
                 (cond (and ra rb) (recur (shallow (nth a 3)) (shallow (nth b 3)))
                       (or (and ra (known? (first b))) (and rb (known? (first a))))
                       (refuse-call! (str "E0308: mismatched types: a constant's pattern: expected `" (print-fact-ty expected) "`, found `" (print-fact-ty vt) "`"))))))
+        ;; (rust-silent-2-1224: a string's literal is a reference itself, and takes none off: `match b { "ab" => .. }` of a &&str)
+        _ (when (and *refuse-calls* (= :lit (:kind p)) (not= *fault* "rf-types-any") (#{"Str" "StrRaw" "ByteStr" "ByteStrRaw"} (str (:lit-kind (:lit (:expr p)))))
+                     (= :ref (first ex)) (= :ref (first (shallow (nth ex 3)))))
+            (refuse-call! (str "E0308: mismatched types: a string's literal as the pattern of a value of type `" (print-fact-ty expected) "`")))
         [ex dbm] (if (and (not pass?) (#{:tuple :struct :tuple-struct :lit :path :range :slice :box} (:kind p)) (= :ref (first ex)))
                    (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
                    [ex dbm])]
@@ -4740,6 +4797,7 @@
   (let [n (:node d) k (:kind d)
         owner (binding [c/*in-value* true] (c/print-def-path (:id d) []))
         facts (atom [])]
+    (refuse-async! (:id d) "the body of")
     (binding [*vars* (atom {}) *next-var* (atom 0) *facts* facts *dv* (atom false) *obligations* (atom []) *needs* (atom []) *anon-consts* (atom 0) *budget* (atom (or (some-> (System/getenv "TYPECK_BUDGET") parse-long) 200000)) *select-cache* (atom {}) *norm-cache* (atom {}) *param-env-cache* (atom {}) *scalar-fixes* (atom []) *casts* (atom []) *closures* (atom []) *closure-calls* (atom []) *owner* owner *env* [{}] *loops* nil
               *scope-traits* (let [b (block-scope-traits d)] (if (and (seq b) *scope-traits*) (into *scope-traits* b) *scope-traits*))]
       (c/in-def (:id d)
@@ -4766,6 +4824,9 @@
                                (or (get @hs (nth t 2 nil))
                                    (let [h (fresh :ty)]
                                      (swap! hs assoc (nth t 2 nil) h)
+                                     ;; (rust-silent-2-1224: and judged at the body's end: `fn f() -> impl Display { P(1) }` was accepted)
+                                     (when (and *needs* (not= *fault* "rf-opaque-any"))
+                                       (swap! *needs* conj {:opaque t :hidden h}))
                                      (when *obligations*
                                        (doseq [cl (or (get raw-bounds (nth t 2 nil)) (second t))]
                                          ;; (each bound's self type, the opaque type, the hidden type's variable)
