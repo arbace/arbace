@@ -37,7 +37,9 @@
      :member-class class
      :field #{:public :private :protected :static :final :transient :volatile :synthetic :deprecated}
      :method method
-     :interface-method (conj method :default)
+     ;; JVMS 4.5, 4.6: an interface's method is never final, synchronized, native or protected, its field public static final
+     :interface-method #{:public :private :static :abstract :default :strictfp :synthetic :bridge :deprecated}
+     :interface-field #{:public :static :final :synthetic :deprecated}
      :constructor #{:public :private :protected :synthetic :deprecated :compact}
      :constant #{:deprecated}
      :component #{}
@@ -45,7 +47,7 @@
      :local #{:final :mutable :const}}))
 
 (def place-names
-  {:class "a top-level class" :local-class "a local class" :member-class "a member class" :field "a field"
+  {:class "a top-level class" :local-class "a local class" :member-class "a member class" :field "a field" :interface-field "an interface's field"
    :method "a class's method" :interface-method "an interface's method" :constructor "a constructor"
    :constant "an enum constant" :component "a record component" :parameter "a parameter" :local "a local"})
 
@@ -55,10 +57,11 @@
     :clojure-fn :clojure-type :clojure-method :clojure-tag :type-args :param-tags})
 
 (def exclusive
-  "The modifiers of which a declaration has at most one; the second vector's a method alone (a member class may be abstract and
-  static)."
-  [[[:public :protected :private] [:final :abstract] [:final :volatile] [:sealed :non-sealed]]
-   [[:abstract :private] [:abstract :static] [:abstract :native] [:abstract :synchronized]]])
+  "The modifiers of which a declaration has at most one; :method's a method alone (a member class may be abstract and static)."
+  {:all [[:public :protected :private] [:final :abstract] [:final :volatile] [:sealed :non-sealed]
+         [:interface :annotation :enum :record] [:interface :final] [:annotation :final]]
+   :method [[:abstract :private] [:abstract :static] [:abstract :native] [:abstract :synchronized]
+            [:default :abstract] [:default :static] [:default :private]]})
 
 (def options
   "The options (:keyword value) of each place."
@@ -113,7 +116,7 @@
                   (str "Modifier ^" k " means nothing on " (place-names place) ": " who)
                   (str "Unknown modifier ^" k " on " (place-names place) ": " who))
                 k))
-      (doseq [ks (if (#{:method :interface-method} place) (apply concat exclusive) (first exclusive))
+      (doseq [ks (concat (:all exclusive) (when (#{:method :interface-method} place) (:method exclusive)))
               :let [both (filter #(get m %) ks)]
               :when (next both)]
         (refuse (str "Modifiers ^" (first both) " and ^" (second both) " exclude each other on " (place-names place) ": " who)
@@ -134,10 +137,10 @@
       (when-not (= :anon nesting)
         (check-modifiers (case nesting :member :member-class :local :local-class :class) (str sym) meta))
       (doseq [c components] (check-modifiers :component (str c) (arbace.core/meta c)))
-      (doseq [{:keys [kind] :as mb} members :let [who (str (:name mb))]]
+      (doseq [{:keys [kind] :as mb} members :let [who (str (:name mb)) in-interface? (#{:interface :annotation} (:kind decl))]]
         (case kind
-          :field (check-modifiers :field who (:meta mb))
-          :method (do (check-modifiers (if (#{:interface :annotation} (:kind decl)) :interface-method :method) who (:meta mb))
+          :field (check-modifiers (if in-interface? :interface-field :field) who (:meta mb))
+          :method (do (check-modifiers (if in-interface? :interface-method :method) who (:meta mb))
                       (params who (:params mb)))
           :ctor (do (check-modifiers :constructor (str sym) (:vmeta mb)) (params (str sym) (:params mb)))
           :constants (doseq [c (:constants mb)] (check-modifiers :constant (:name c) (:meta c)))
@@ -201,6 +204,13 @@
   (cond-> (assoc (parse-member* ns f) :mid (swap! member-ids inc))
     (:line (meta f)) (assoc :line (:line (meta f)))))
 
+(defn- body-of
+  "The body after a parameter vector: an option there would be a statement, dropped."
+  [who body]
+  (when (and (keyword? (first body)) (next body))
+    (refuse (str "Option " (first body) " of " who " after its parameters: options come before them") body))
+  body)
+
 (defn- parse-member* [ns f]
   (case (first f)
     field (let [[_ nm & init] f]
@@ -209,13 +219,15 @@
              :has-init (boolean (seq init)) :init (first init)})
     method (let [[_ nm & more] f
                  [opts more] (split-options :method (str "the method " nm) more)
-                 [pv & body] more]
+                 [pv & body] more
+                 body (body-of (str "the method " nm) body)]
              (merge {:kind :method :sym nm :name (name nm) :meta (meta nm) :opts opts
                      :body body :has-body (boolean (seq body))}
                     (parse-params pv)))
     constructor (let [[_ & more] f
                       [opts more] (split-options :constructor "a constructor" more)
                       [pv & body] more
+                      body (body-of "a constructor" body)
                       pp (parse-params pv)]
                   (merge {:kind :ctor :name "<init>" :opts opts :body body} pp))
     initializer {:kind :init :body (rest f)}
