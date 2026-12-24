@@ -12,7 +12,8 @@
 #        native and aot, whose builds take minutes a file, judge the first --dear M files alone (default 1)
 #        CRTDIFF_C_FROM=DIR: the C files ID.c (gen_crt.py's, ID as this script names them) from DIR, written on another host, for a host that runs
 #        no Python (arm64's VM); each must hold its id's seeds in order, and DIR/lawful.sha256, which this script writes beside the C files it has held
-#        to crt_lawful.py's lists, must have its hash where there is no python3 to hold it to them again; --controls then take seeds 1-15.
+#        to crt_lawful.py's lists, must have its hash (the list alone holds them, no python3 is called, whether or not this host has one), and its lines of crt_lawful.py and gen_crt.py
+#        must be the checkout's own (else nothing is compiled, and no list refuses all); --controls then take seeds 1-15, and the list's five controls.
 # On arm64 gcc's program prints aarch64's numbers of F_GETFL's flags and ours x86-64's (crt models x86-64's on every host): both sides are judged
 # through abi_view, the flags by name, so that the ABI makes no difference and a wrong flag still does.
 # A program is gcc's as root on this host, so: the text is held to crt_lawful.py's lists before it is compiled (calls, names, paths, descriptors); it runs in a directory
@@ -47,16 +48,59 @@ while [ $# -gt 0 ]; do
     *) echo "core-kernel crt-diff: [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] [--dear M] | --again [--roads R,...] | --controls" >&2; exit 2 ;;
   esac
 done
+# The list another host's crt_lawful.py wrote, CRTDIFF_C_FROM/lawful.sha256, which alone holds those files here: list_tools LIST,
+# its lines of crt_lawful.py and gen_crt.py are this checkout's own (crt_lawful.py compares a file's prelude with gen_crt.py's, so a list holds
+# beside that generator and that judge alone), else one line why; list_has LIST FILE ID, FILE's hash is LIST's line for ID.c.
+list_tools() {
+  local n h t
+  [ -f "$1" ] || { echo "no list $1"; return 1; }
+  for n in crt_lawful.py gen_crt.py; do
+    h=$(awk -v n="$n" '$2 == n { print $1; exit }' "$1"); t=$(sha256sum < "$root/test/core/diff/$n"); t=${t%% *}
+    [ "$h" = "$t" ] || { echo "$1 names $n ${h:-nowhere}, the checkout's is $t"; return 1; }
+  done
+}
+list_has() { local h; [ -f "$1" ] && h=$(sha256sum < "$2") && grep -qxF "${h%% *}  $3.c" "$1"; }
+# list_controls: the list's own, on copies (no gcc, no program): the pack's file passes; a byte changed, its line gone, a list of another
+# crt_lawful.py or of another gen_crt.py each fail
+list_controls() {
+  local d=$root/.tmp/core-kernel/crt-diff-controls/list id=maps.1_15 bad=0 l=$CRTDIFF_C_FROM/lawful.sha256 c st why
+  rm -rf "${d:?}"; mkdir -p "$d"
+  [ -f "$CRTDIFF_C_FROM/$id.c" ] || { echo "   FAIL control list: no $id.c in $CRTDIFF_C_FROM"; return 1; }
+  cp "$CRTDIFF_C_FROM/$id.c" "$d/$id.c"; { cat "$CRTDIFF_C_FROM/$id.c"; printf ' '; } > "$d/byte.c"
+  [ -f "$l" ] && grep -v "  $id.c\$" "$l" > "$d/unlisted" && sed 's/^[0-9a-f]\{8\}\(.*  crt_lawful.py\)$/00000000\1/' "$l" > "$d/judge" &&
+    sed 's/^[0-9a-f]\{8\}\(.*  gen_crt.py\)$/00000000\1/' "$l" > "$d/gen" || { echo "   FAIL control list: no list $l"; return 1; }
+  for c in "listed 0 $id.c $l" "changed-byte 1 byte.c $l" "unlisted 1 $id.c $d/unlisted" "another-crt-lawful 1 $id.c $d/judge" "another-gen 1 $id.c $d/gen"; do
+    set -- $c; why=$(list_tools "$4") && list_has "$4" "$d/$3" "$id"; st=$?
+    if [ $st = "$2" ]; then echo "   ok   control list $1"; else echo "   FAIL control list $1: status $st${why:+, $why}"; bad=1; fi
+  done
+  return $bad
+}
 if [ "$fams" = controls ]; then
   bad=0; mkdir -p "$root/.tmp/core-kernel"; log=$root/.tmp/core-kernel/crt-diff-controls.log
   cs=1-4 cf=all; [ -z "${CRTDIFF_C_FROM:-}" ] || cs=1-15 cf=maps   # another host's files come in bundles of 15; maps's have grow and map lines, as seed 4 has
-  for c in none answer stop refuse most append below; do
-    CRTDIFF_FAULT=$c CORE_KERNEL_WORK=$root/.tmp/core-kernel/crt-diff-controls "$0" --family "$cf" --seeds "$cs" > "$log" 2>&1; st=$?
-    case $c in none) w=0 m='no run differs' ;; answer) w=1 m='DIFFERS ci' ;; stop) w=1 m='DIFFERS ci.*status' ;; refuse) w=1 m='FAIL ci: no program judged' ;; most) w=1 m='FAIL ci: .* programs refused, more than one in ten' ;; append) w=1 m='DIFFERS ci .*O_APPEND' ;; below) w=1 m='DIFFERS ci .*grow(' ;; esac
+  # under CRTDIFF_C_FROM no python3 is called: one first on PATH that marks its call and fails loudly, which these runs must never reach
+  trap_d=$root/.tmp/core-kernel/crt-diff-controls-trap; path=$PATH
+  if [ -n "${CRTDIFF_C_FROM:-}" ]; then
+    rm -rf "${trap_d:?}"; mkdir -p "$trap_d"
+    printf '#!/bin/sh\necho "python3 $*" >> "%s/called"\necho "crt-diff control: python3 called under CRTDIFF_C_FROM: $*" >&2\nexit 99\n' "$trap_d" > "$trap_d/python3"
+    chmod +x "$trap_d/python3"; path=$trap_d:$PATH
+    # the trap's own control: a call of python3 on that PATH is marked and fails
+    if [ "$(PATH=$path command -v python3)" = "$trap_d/python3" ] && { PATH=$path python3 -I probe 2> "$trap_d/probe.err"; [ $? = 99 ]; } &&
+       [ -e "$trap_d/called" ]; then rm -f "$trap_d/called"
+    else echo "   FAIL control no-python3: the trap marks no call"; bad=1; fi
+  fi
+  for c in none answer stop refuse most append below prot; do
+    PATH=$path CRTDIFF_FAULT=$c CORE_KERNEL_WORK=$root/.tmp/core-kernel/crt-diff-controls "$0" --family "$cf" --seeds "$cs" > "$log" 2>&1; st=$?
+    case $c in none) w=0 m='no run differs' ;; answer) w=1 m='DIFFERS ci' ;; stop) w=1 m='DIFFERS ci.*status' ;; refuse) w=1 m='FAIL ci: no program judged' ;; most) w=1 m='FAIL ci: .* programs refused, more than one in ten' ;; append) w=1 m='DIFFERS ci .*O_APPEND' ;; below) w=1 m='DIFFERS ci .*grow(' ;; prot) w=1 m='DIFFERS ci .*mprotect' ;; esac
     if [ $st = $w ] && grep -q "$m" "$log"; then echo "   ok   control judge $c"
     else echo "   FAIL control judge $c: status $st, $(tail -1 "$log")"; bad=1; fi
   done
-  if command -v python3 > /dev/null; then python3 -I "$gen" --out "$log.c" 1-9 && python3 -I "$root/test/core/diff/crt_lawful.py" --controls "$log.c" || bad=1
+  if [ -n "${CRTDIFF_C_FROM:-}" ]; then
+    if [ -e "$trap_d/called" ]; then echo "   FAIL control no-python3: python3 was called: $(head -1 "$trap_d/called")"; bad=1
+    else echo "   ok   control no-python3: none of these runs called the python3 first on PATH"; fi
+  fi
+  if [ -n "${CRTDIFF_C_FROM:-}" ]; then echo "   the texts that crt_lawful.py must refuse: tried on the list's host"; list_controls || bad=1
+  elif command -v python3 > /dev/null; then python3 -I "$gen" --out "$log.c" 1-9 && python3 -I "$root/test/core/diff/crt_lawful.py" --controls "$log.c" || bad=1
   else echo "   the texts that crt_lawful.py must refuse: not tried, no python3 here"; fi
   exit $bad
 fi
@@ -65,6 +109,11 @@ fi
 case $cw in *..*) cw= ;; "$root"/.tmp/?*) ;; *) cw= ;; esac
 [ -n "$cw" ] || { echo "core-kernel crt-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
 [ -z "${CRTDIFF_C_FROM:-}" ] || [ -d "$CRTDIFF_C_FROM" ] || { echo "core-kernel crt-diff: CRTDIFF_C_FROM names no directory: $CRTDIFF_C_FROM" >&2; exit 2; }
+# CRTDIFF_C_FROM's files are held by the list alone (a host that may run no Python can have a python3: arm64's VM): its two tools the
+# checkout's own, once, before anything is compiled
+if [ -n "${CRTDIFF_C_FROM:-}" ] && [ -z "$again" ]; then
+  why=$(list_tools "$CRTDIFF_C_FROM/lawful.sha256") || { echo "   FAIL crt-diff: CRTDIFF_C_FROM's files are not held: $why: nothing compiled, nothing run"; exit 1; }
+fi
 t0=$(date +%s)
 say() { echo "core.kernel crt-diff: $* ($(( $(date +%s) - t0 )) s)"; }
 want_road() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
@@ -97,6 +146,7 @@ for f in ${fams//,/ }; do for ((s = ${seeds%-*}; s <= ${seeds#*-}; s += bundle))
   e=$((s + bundle - 1)); [ $e -le "${seeds#*-}" ] || e=${seeds#*-}
   echo "$f.${s}_$e" >> "$cw/ids"; done; done
 : > "$cw/progs"; : > "$cw/dropped"; : > "$cw/list.tsv"
+(cd "$root/test/core/diff" && sha256sum crt_lawful.py gen_crt.py) > "$cw/c/lawful.sha256"
 while read -r id; do
   s=${id##*.}
   if [ -n "${CRTDIFF_C_FROM:-}" ]; then
@@ -107,8 +157,8 @@ while read -r id; do
       echo "   FAIL $id: $CRTDIFF_C_FROM/$id.c holds other seeds than $fam's $lo to $hi"; lost=$((lost + 1)); continue; fi
     cp "$CRTDIFF_C_FROM/$id.c" "$cw/c/$id.c"
   elif ! python3 -I "$gen" --family "${id%.*}" --out "$cw/c/$id.c" "${s//_/-}" 2> "$cw/log/$id.gen"; then echo "   FAIL $id: the generator: $(tail -1 "$cw/log/$id.gen")"; lost=$((lost + 1)); continue; fi
-  if [ -n "${CRTDIFF_C_FROM:-}" ] && ! command -v python3 > /dev/null; then
-    why="no hash of it in $CRTDIFF_C_FROM/lawful.sha256"; h=$(sha256sum < "$cw/c/$id.c") && grep -qxF "${h%% *}  $id.c" "$CRTDIFF_C_FROM/lawful.sha256"
+  if [ -n "${CRTDIFF_C_FROM:-}" ]; then   # held on its own host by crt_lawful.py: the list alone, whether or not this host has a python3
+    why="no hash of it in $CRTDIFF_C_FROM/lawful.sha256"; list_has "$CRTDIFF_C_FROM/lawful.sha256" "$cw/c/$id.c" "$id"
   else why=$(python3 -I "$root/test/core/diff/crt_lawful.py" "$cw/c/$id.c" 2>&1); fi || { echo "   FAIL $id: not compiled, not run: $(tail -1 <<< "$why")"; lost=$((lost + 1)); continue; }
   (cd "$cw/c" && sha256sum "$id.c") >> "$cw/c/lawful.sha256"
   if ! "$ARBACE_GCC" -static -std=gnu23 -w -O0 $gcc_abi "$cw/c/$id.c" -o "$cw/exe/$id" 2> "$cw/log/$id.gcc"; then echo "   FAIL $id: gcc: $(grep -m1 error "$cw/log/$id.gcc")"; lost=$((lost + 1)); continue; fi
@@ -199,6 +249,10 @@ for r in ${roads//,/ }; do
   case ${CRTDIFF_FAULT:-} in
     answer) read -r o _ < "$cw/log/runs.$r"; sed -i '2s/$/0/' "$o" ;;
     stop) read -r o _ < "$cw/log/runs.$r"; sed -i '5,$d' "$o"; echo "status 124" >> "$o" ;;
+    prot) # an mprotect of an ordinary prot answered otherwise: the class prot-bti-mte must leave it a difference
+      o=$(cut -d' ' -f1 "$cw/log/runs.$r" | while read -r x; do awk '/^[0-9]+\.[0-9]+ mprotect [0-9]+ [0-9]+ [0-9]+ = / && $5 != 16 && $5 != 32 { f = 1; exit } END { exit !f }' "$x" && { echo "$x"; break; }; done)
+      [ -n "$o" ] || echo "   FAIL control prot: no line of mprotect in our outputs to change"
+      [ -z "$o" ] || awk '!x && /^[0-9]+\.[0-9]+ mprotect [0-9]+ [0-9]+ [0-9]+ = / && $5 != 16 && $5 != 32 { $0 = $0 "0"; x = 1 } { print }' "$o" > "$o.m" && mv "$o.m" "$o" ;;
     below) # a mapping's growth answered otherwise below 2^47: the class user-space-top must leave it a difference
       o=$(cut -d' ' -f1 "$cw/log/runs.$r" | xargs -r grep -lE '^[0-9]+\.[0-9]+ grow\(' | head -1)
       [ -n "$o" ] || echo "   FAIL control below: no line of grow in our outputs to change"
