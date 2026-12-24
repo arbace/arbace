@@ -27022,7 +27022,7 @@ and h4) is main's at 14da86f34d, byte for byte: 1,862,696 bytes.
 - `parameter-checked` (every road): a ^long or ^double parameter under `*unchecked-math*` is converted by the checked cast; the JVM truncates.
 - `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
   test/c2j/prim_fns.ae's f5).
-- `line-a-long` (core; k8 alone): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
+- `line-a-long` (core; k8, and in a seed the line in a compile error's data): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
 - `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
 
 `char-as-number` and `parameter-checked` are cured in c2j, the core and the evaluator together on the branch clj-long-1223, after the goal and before the next seed, since c2j's text
@@ -27054,7 +27054,9 @@ constant is drawn inside a fn: the JVM reference loads source, so in a top-level
 compiled ahead has a plain map. A constant that is an empty collection with metadata is k9's (clj-empty-meta-1224), a constant that contains a fn is
 refused on the core's road by name, one that contains itself on the JVM too.
 
-COUNTS
+**The counts** (2026-12-24, stage 0, the JVM by hand). On the four roads: the second set's seeds 0 to 199, 200 programs, and the first's 0 to 79, 80. On
+the evaluator alone: the second's 1000 to 1499, 500 programs, and the first's 1000 to 1499, 500. FINAL
+
 
 **What was found.**
 
@@ -27063,7 +27065,8 @@ COUNTS
    JVM and the other roads throw; `return-mismatch-taken`, a ^long fn whose body is a char or a byte, which the JVM's compiler, c2j and the core
    refuse; `symbol-metadata-live` (k10), a sorted map or a map entry in a quoted symbol's metadata kept as it is.
 3. *The harness*: the core's lowering names no evalN, so `fn--N` was cut from its names where the JVM's kept it; every unnamed fn before the first name is
-   cut on each road now (`cdiff.rt/clean`). An AbstractMethodError's and a module's wording are the host's.
+   cut on each road now (`cdiff.rt/clean`). An AbstractMethodError's and a module's wording are the host's. `Math/cbrt` and `Math/pow` are HotSpot's
+   intrinsics on amd64, whose last digit is not `StrictMath`'s, which jrt gives (doc/go/JRT-NOTES.md): the generator draws `StrictMath`'s.
 
 ## 34. The passes over the flat dialect
 
