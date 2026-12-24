@@ -1291,6 +1291,14 @@ with & (main's review of fd51800e90; it had taken GNU's spelling; clang++ 23 tak
 and a default argument that is one. A limit, for a later branch: g++'s error for `[[noreturn]] void S::m() {}` whose in-class declaration has no `[[noreturn]]` ([dcl.attr.noreturn]/1: the first
 declaration must say it) is not given.
 
+**An alignment's expression (cpp-alignas-1224).** The argument of alignas and of GNU's aligned is read by its text (a number, a type, the
+names and operators the text's evaluator knows) and, where that fails, by the expression, which the parser keeps on the attribute's node
+(`:_ae`): `alignas(sizeof 0)`, `alignas(sizeof x.l * 2)`, `alignas(8 * sizeof T())` in a template (`test/cpp/selftest/alignas/`,
+`silent/alignas-expr`). The text's evaluator reads sizeof's operand in parentheses only, so the checker had dropped the member
+(`cpp2a/bit-cast12.C`: "too many initializers") and the code generator refused it. An argument that surely is no constant (`alignas(x)` of a
+variable, a call of a function that is not constexpr, a floating literal) is refused, "requested alignment is not an integer constant"; the
+declaration had been dropped in silence.
+
 **Function types by another road (cpp-decltype-function-1224).** A declarator whose type is a function type by another road than a
 function declarator of its own declares a function ([dcl.fct]/16), as g++ and clang++ make it: `decltype(f) g;` of a function f
 ([dcl.type.decltype]/1.3), a typedef or an alias of a function type or of such a decltype (`F g;`, `using A = decltype(nf); A g;`),
@@ -1320,6 +1328,12 @@ which g++ and clang++ take, main's run); a header's such declaration is not take
 so dropped as a header's refused declaration is; an explicit specialization's member so declared (`template<> decltype(nf)
 S<int>::g;`, what `template<> int S<int>::g(int);` declares, which we take; g++ and clang++ take both, main's run) is taken for a static
 data member's and refused, "no static member g"; the checker is unchanged. Built as recommended, not ruled by the user.
+
+**Enumerations over bool** (cpp-enum-bool-1224). A value cast to `enum E : bool` is first converted to bool ([expr.static.cast]/10, CWG 2338): `(E)2` and
+`(E)256` are true, as clang++ 23.1.5 has them. g++ 15.2 keeps the low bit, and the code generator had done so too, while its constant evaluation said 1. A floating
+value is truncated, as in both compilers: `(E)0.5` is false, and from 2 on no constant. The checker refuses for every enumeration what both compilers refuse and it
+took in silence: a cast from a pointer or `nullptr`, `op=` and `++` or `--` without an operator of the program's; and `enum E : bool { A = 2 }`. Rows:
+`test/cpp/selftest/silent/enum-bool.cpp`, `test/cpp/selftest/enum-bool/` (by `enum-bool-diag.sh`).
 
 ## 16. Coverage
 
