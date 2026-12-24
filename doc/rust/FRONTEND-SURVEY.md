@@ -9653,7 +9653,7 @@ road (found by rust-run-takes-1224, with rustc's record; not looked into).
 
 `trait Su: Da {}` with `trait Da<A = Self>` was taken; rustc asks Self to be Sized there (E0277). A table of its neighbours, by the pinned
 rustc, showed that the front asked a type's own clauses in fields and signatures alone, and only of the crate's own types. The programs are
-in test/rust/front/dup/silent.rs (`silent5-*`: 197 lines that rustc refuses, 2 files of right ones), the probes b192 to b199x.
+in test/rust/front/dup/silent.rs (`silent5-*`: 197 lines that rustc refuses, 3 files of right ones), the probes b192 to b199x and t50.
 
 - **What a type written in a declaration asks** (WfPredicates, typeck's `wf-needs`): an ADT's clauses, Sized of a slice's, an array's and a
   tuple's elements, the trait of an associated type; now in a bound, an impl's header, a supertrait, an associated type's bound, default and
@@ -9682,3 +9682,26 @@ Right programs that were refused, found by the table, by the reader of rust-sile
 
 The MIR of 41 of the 42 bodies of `silent5-bodies-right` is rustc's, byte for byte; the last differs in how `swap::<u8>`'s late-bound
 lifetimes are written.
+
+Two more that stopped by name. `thread_local! { static T: .. = const { .. } }` in a function: its inline consts were sought in the items declared
+in its body too, whose own they are (fault rf-inner-items). A program that is not std-linked and names a variadic function (printf): the
+stub that build-run makes of its declaration (t50).
+
+**The judge of right programs** is std's own sources through `items/errors`, module by module, with the whole interface for what a module does
+not see. Judged on 2026-12-24: alloc's 84 modules (6119 definitions; only its string module again after the cures), std's 230 with hashbrown and unwind
+(10131 definitions). NOT judged as of that date: core's own sources, and libc. Of the new rules one was wrong there (`Pointee`), and is cured. What stays is no rule of this round: features not
+switched on, impls and private items that only std itself may write or name, and libc's names, which the run left out for their time (a type
+that names one is asked nothing). A dev run; no check runs it. The 456 modules of rust-run-takes-1224's right programs (many of them the
+same in several files): none refused by a rule of this round. Five stop by name for older reasons and are not judged: async (three), `f32::INFINITY`
+as a pattern, a method call without its callee.
+
+DECISIONS (not ruled):
+- std_hidden.ae holds a library type's bounds by a trait without arguments alone; a clause with arguments or on a projection is not told of.
+- A method of a library whose own bounds the written type fails is E0599 only for an inherent impl's function by its path (`Vec::<str>::new()`).
+- Where rustc gives a line two codes (E0161 and E0507 of `*p;`, E0277 and E0599 of `Vec::<str>::new()`), one is given.
+
+Left:
+- Two programs of captures that do not live as long as `'static` are still taken; they are the lifetime checks' (rust-regions-1224):
+  `let s = String::from("a"); let r = &s; std::thread::spawn(move || r.len());` (E0597) and `std::thread::spawn(|| s.len());` (E0373).
+- An associated function that is nowhere (`Vec::<u8>::nope()`, E0599) stops with an exception, "a type-relative path", not with the code.
+- A blanket impl's clause that fails is told by the impl's bound, not by the clause.

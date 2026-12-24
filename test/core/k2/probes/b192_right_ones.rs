@@ -28,7 +28,7 @@ pub extern "C" fn main(_c: i32, _v: *const *const u8) -> i32 {
     p!(g as *const () as usize == g as usize);
     p!(T::t(5));
     p!(printf as *const u8 as usize != 0);
-    p!(first(D(8..9)).unwrap_or(0));
+    p!(match first(D(8..9)) { Some(x) => x, None => 0 });
     unsafe { printf(b"\n\0".as_ptr()) };
     0
 }

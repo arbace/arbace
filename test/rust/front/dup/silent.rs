@@ -1148,3 +1148,10 @@ pub fn e2() -> usize { Some::<u8> as usize }
 pub struct S3 { x: i32, y: u8 }
 pub fn c4(z: (i32, S3)) -> i32 { let (mut a, mut b); (a, S3 { x: b, .. }) = z; [a, .., b] = [1, 2, 3]; a + b }
 fn main() {}
+//# silent5-inner-items-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn a() { thread_local! { static T: std::cell::RefCell<i32> = const { std::cell::RefCell::new(1) }; } T.with(|t| *t.borrow_mut() += 1); }
+fn b() -> i32 { const X: i32 = const { 3 }; fn g() -> i32 { const { 4 } } X + g() + const { 5 } }
+fn main() {}

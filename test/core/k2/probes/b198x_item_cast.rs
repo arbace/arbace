@@ -9,5 +9,6 @@ fn g() {}
 fn f() -> usize { g as usize }
 #[unsafe(no_mangle)]
 pub extern "C" fn main(_c: i32, _v: *const *const u8) -> i32 {
+    f();
     0
 }

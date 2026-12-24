@@ -1,5 +1,5 @@
 // b196x (rust-silent-5-1224): with rf-wf-locals a closure's parameter of no known size is taken
-// expect: line no layout for str
+// expect: ready
 #![no_std]
 #![no_main]
 #![allow(warnings)]
