@@ -3483,3 +3483,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Ten controls,** in the process: a changed byte of a printed unit that the comparison alone must find, the member's bytes and row untouched; a member's byte (its SHA-256); an empty archive; another machine, a compressed code section, a section past the file's end, a member that is no ELF, a second total, a moved reference: each refused by name.
 - **Read by a non-author,** whose own ELF and ar reader gives the 1,350 rows exactly, and who found that no control reached the comparison and that the step didn't declare arbace/repr/asm/: both cured.
 - The step core-asm-libc-arm64: weekly, either host, 1.5 GiB, about 75 s on the arm64 host; not run on amd64 yet. Built as recommended, not ruled by the user.
+
+## 2026-12-24 08:42 UTC: Three steps that were red on main, found by reading before the final proofs (proofs-ready-1224)
+
+- An agent asks of every step what a landed change has moved without its record being made anew, by reading the plans, the journal and the steps, with checks of seconds. Four were red at 0aa401ce2f, three of them essential:
+- **reap** (essential): 145 self-checking programs of C's run corpus not named in test/reap/cells.edn, and counts moved in six crops. The list is the record's rows less gcc's recorded ones now; the matrix recorded. **crops-score** (essential): the same rows; the scores recorded. C's completeness goes from 0.9994 to 0.9967, since options it took silently are refused by name.
+- **core-inventory** (full): a file's `::alias/keyword` couldn't be read outside its own namespace, so C++'s sema levels came out empty; a file is read with its ns form's aliases now: 115 levels, no problem at 0aa401ce2f. C++'s overflow builtins, landed since, had no entry of their own: added at the landing.
+- **provenance** (essential): the four Java provenance files name a reader that has moved. Cured by their writers, once, after the last branch that touches repr/java (row 1.0 of the final proofs' list).
+- C's list, the matrix and the scores move again with each C landing: recorded once more after the last one. The landings' light checks run check-makefile and the C family's inventory from now on.
+- Built as recommended, not ruled by the user.
