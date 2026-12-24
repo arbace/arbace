@@ -972,6 +972,10 @@ where Arbace converts exactly as javac does, and are explicit elsewhere.
   the constant, as in javac (it does not initialize the field's class). For classes loaded
   from class files the compiler reads their `ConstantValue` attributes, which reflection cannot
   see.
+  The constant is the one of the forms defined when the reading class is analyzed: Arbace compiles from sources, so a
+  class whose constant changes is read again and every class that reads it sees the new value. The JVM keeps the value a
+  class file was compiled with (JLS 13.4.9) until that class is compiled again (js-java-words-1224: ConstLib recompiled
+  alone, java 26 prints the old values, the interpreter the new; Arbace is not binary compatible with Java, CLAUDE.md).
 - **Arrays.** `(.clone a)` on an array type is the public array `clone()` returning the array
   type, as in Java (JLS 10.7): the compiler calls `clone()` on the array class and follows it
   with a `checkcast` to the array type, as javac does. `getClass()` has its usual erased type
