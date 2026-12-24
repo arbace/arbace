@@ -554,3 +554,94 @@ struct S<'a>(&'a u8); fn main() { let c = async |s: S| {}; }
 // rf: fault rf-header-lifetimes
 #![allow(warnings)]
 struct S<'a>(&'a u8); async fn f(s: S) {} fn main() { }
+//# lt-x-e0262-for-where
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} fn b<T>(t: T) where for<'static> T: Tr<'static> {} fn main() { } //~ E0262
+//# lt-x-e0262-for-bound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} fn b<T: for<'static> Tr<'static>>(t: T) {} fn main() { } //~ E0262
+//# lt-x-e0262-for-fnptr
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn b(f: for<'static> fn(&'static u8)) {} fn main() { } //~ E0262
+//# lt-x-e0262-for-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} fn b(f: &dyn for<'static> Tr<'static>) {} fn main() { } //~ E0262
+//# lt-x-e0262-for-let
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn main() { let f: Option<for<'static> fn(&'static u8)> = None; } //~ E0262
+//# fault-rf-lifetime-params-e0262-for
+// rf: bodies
+// rf: lines
+// rf: fault rf-lifetime-params
+#![allow(warnings)]
+fn b(f: for<'static> fn(&'static u8)) {} fn main() { }
+//# lt-ok-for-binders
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} fn b<T>(t: T, f: for<'a> fn(&'a u8), g: &dyn for<'a> Tr<'a>) where for<'a> T: Tr<'a> {} fn c<T: for<'a> Tr<'a>>(t: T) {} fn main() { let f: Option<for<'a> fn(&'a u8)> = None; }
+//# lt-x-e0106-assoc-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait As { type A; } impl As for u8 { type A = Box<dyn Tr>; } fn main() { } //~ E0106
+//# lt-x-e0106-alias-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} type A = Box<dyn Tr>; fn main() { } //~ E0106
+//# lt-x-e0106-field-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} struct S { x: Box<dyn Tr> } fn main() { } //~ E0106
+//# lt-x-e0106-ret-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} fn g() -> Box<dyn Tr> { loop {} } fn main() { } //~ E0106
+//# lt-x-e0726-async-dyn
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} async fn f(x: Box<dyn Tr>) {} fn main() { } //~ E0726
+//# lt-x-e0726-async-impl
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} async fn f(x: impl Tr) {} fn main() { } //~ E0726
+//# fault-rf-unnamed-e0106-alias-dyn
+// rf: bodies
+// rf: lines
+// rf: fault rf-unnamed
+#![allow(warnings)]
+trait Tr<'a> {} type A = Box<dyn Tr>; fn main() { }
+//# fault-rf-header-lifetimes-async-dyn
+// rf: lines
+// rf: fault rf-header-lifetimes
+#![allow(warnings)]
+trait Tr<'a> {} async fn f(x: Box<dyn Tr>) {} fn main() { }
+//# lt-ok-dyn-named
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} trait U {} trait As { type A; type B; } impl As for u8 { type A = Box<dyn for<'b> Tr<'b>>; type B = Box<dyn U + 'static>; } struct S<'a> { x: Box<dyn Tr<'a>>, y: Box<dyn U> } type T<'a> = Box<dyn Tr<'a> + 'a>; fn main() { }
+//# lt-ok-dyn-elided
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} fn f(x: Box<dyn Tr>, y: impl Tr) {} fn g(x: &u8) -> Box<dyn Tr> { loop {} } fn main() { }
+//# lt-ok-async-dyn-written
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> {} async fn f(x: Box<dyn Tr<'_>>, y: impl Tr<'_>, z: &dyn for<'b> Tr<'b>) {} trait T { async fn g(x: Box<dyn Tr>); } fn main() { }

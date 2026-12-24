@@ -114,7 +114,7 @@
              ;; (rust-silent-3-1224: `fn o() -> P` for a trait's `fn o() -> impl Display`)
              (when-let [[code words] (tc/output-unmet (peek (sig want args)) (peek (sig have nil)))] [(err f code words ", required by `" nm "` of its trait")]))))))))
 
-(declare const-arg-error found at field-types super-closure hidden-path?)
+(declare const-arg-error found at field-types super-closure hidden-path? hidden-object?)
 
 (defn- within
   "The first of the clauses CS ([TRAIT ARGS] each) that surely fails where the definition D stands, or nil"
@@ -305,7 +305,7 @@
   [d]
   (let [n (:node d)]
     (when (and (:async (:header n)) (:body n) (not= tc/*fault* "rf-header-lifetimes"))
-      (when-let [t (found (fn [t own] (and (not own) (hidden-path? d t))) (mapv :ty (:params n)))]
+      (when-let [t (found (fn [t own] (and (not own) (or (hidden-path? d t) (hidden-object? d t)))) (mapv :ty (:params n)))]
         [(at d t "E0726" "implicit elided lifetime not allowed here")]))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -474,6 +474,13 @@
          (and (#{:local :ext} k) (#{"Struct" "Enum" "Union" "TyAlias" "Trait"} (str kd))
               (some #(and (= :lifetime (:kind %)) (not (:fresh %))) (:params (c/generics-any p)))))))
 
+(defn- hidden-object?
+  "Whether T, a HIR trait object or an argument's `impl Trait`, has a bound naming a trait of lifetime parameters and writing none of its
+  lifetimes (hidden-path?'s of the bound's path): E0106 or E0726 where such a path is (rust-lifetime-names-1224, a29f's finding of 2026-12-24)"
+  [d t]
+  (and (#{:dyn :impl-param} (:kind t))
+       (some #(and (map? (:trait %)) (hidden-path? d {:kind :path :path (:trait %)})) (:bounds t))))
+
 (defn- unnamed
   "The first type of X whose lifetime is not named, and no binder's: a reference without one or with `'_`, a path with `'_` or none of its type's
   lifetimes (rust-lifetime-names-1224; fault rf-unnamed: a reference without one alone, as before)"
@@ -482,7 +489,7 @@
     (elided x)
     (found (fn [t own] (and (not own) (or (and (= :ref (:kind t)) (or (:unwritten t) (= "'_" (:lifetime t))))
                                           (and (= :path (:kind t)) (some #(= "'_" (:lifetime %)) (:args (:args (peek (vec (:segs (:path t))))))))
-                                          (hidden-path? d t))))
+                                          (hidden-path? d t) (hidden-object? d t))))
            x)))
 
 (defn- at [d t code & words] {:code code :span (if (vector? (:span t)) (:span t) (:span (:node d))) :words (apply str words)})
@@ -499,7 +506,7 @@
                   (if-let [t (found (fn [t own] (and (not own) (= :ref (:kind t)) (or (:unwritten t) (= "'_" (:lifetime t))))) ty)]
                     [(at d t "error" "in the trait associated type is declared without lifetime parameters, so using a borrowed type for them requires that lifetime to come from the implemented type")]
                     ;; (a path that leaves out its type's lifetimes is E0106: rustc 1.99.1's answer of 2026-12-24)
-                    (when-let [t (found (fn [t own] (and (not own) (hidden-path? d t))) ty)] [(at d t "E0106" "missing lifetime specifier")]))))
+                    (when-let [t (found (fn [t own] (and (not own) (or (hidden-path? d t) (hidden-object? d t)))) ty)] [(at d t "E0106" "missing lifetime specifier")]))))
     ("Fn" "AssocFn")
     (when-let [t (and (:output (:node d)) (unnamed d (:output (:node d))))]
       (let [n (:node d) ins (map :ty (:params n)) from (atom 0)
