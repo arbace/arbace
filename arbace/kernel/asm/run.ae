@@ -16,12 +16,13 @@
 (set! *warn-on-reflection* true)
 
 (def machines
-  "What the harness knows of an instruction set's Linux: its system call's record, the registers of the number, the arguments and the result,
+  "What the harness knows of an instruction set's Linux: its system call's record, the registers of the number (:number-bits of it, when Linux does
+  not read all 64: x86-64's do_syscall_64 and arm64's w8, mach-silent-1224; riscv64's a7 is read whole), the arguments and the result,
   the stack pointer, what the call itself leaves in other registers (flat/decoded's :also), and its numbers for the calls passed on, to
   x86-64's, which ci's Linux takes. :state names the words a function leaves in the state judge, 32 of memory after them; :host the
   processor (os.arch) that runs the programs itself, when this one is it; :uname the same processor as `uname -s`/`uname -m` say it, which
   bin/core-kernel hands on (ARBACE_ASM_CPU): there a processor's run that does not happen is a failure, not a silence (CRS23 A8's review)."
-  {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64" :uname "Linux/x86_64"}
+  {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :number-bits 32 :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64" :uname "Linux/x86_64"}
                      {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group; ioctl, as arm64's below;
                       ;; open readv fcntl unlink rmdir clock_gettime, which musl's fopen, __stdio_read, fdopen, remove and time make (CRS23 mach-real-amd64:
                       ;; zlib's minigzip, Lua's seed and os.remove); mremap, a large block's realloc; getuid getgid geteuid getegid (c-silent-2-1223)
@@ -46,7 +47,7 @@
                           216 25, 25 72, 113 228, 174 102, 175 107, 176 104, 177 108}}
                        :state (vec (for [i (range 1 32)] (str "x" i))))
    ;; CRS23 A8 (§47.5): svc leaves every register but X0 as it was
-   :asm-arm64 (assoc '{:record "SVC" :number X8 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64" :uname "Linux/aarch64"
+   :asm-arm64 (assoc '{:record "SVC" :number X8 :number-bits 32 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64" :uname "Linux/aarch64"
                 ;; its open flags that are not x86-64's, [arm64's x86-64's] (musl's arch/aarch64/bits/fcntl.h, Linux's arch/arm64/include/uapi/asm/fcntl.h):
                 ;; O_DIRECTORY, O_NOFOLLOW, O_DIRECT, O_LARGEFILE, which musl's open adds to every call (mach-real-clang-1223)
                 :flags [[040000 0200000] [0100000 0400000] [0200000 040000] [0400000 0100000]]
@@ -738,7 +739,7 @@
                    (when-do '(cmp "ne" "u64" (il 3) (i 0)) (hole '(il 3) 24 1) (st '(il 3) '(il 4)) (st (plus '(il 3) 8) '(il 6)) (st (plus '(il 3) 16) '(il 5)))
                    (st (cell result) '(i 0)) '(ret))))
       (when-do '(cmp "eq" "i64" (il 1) (i 13))
-               (eff (list 'is 2 (arg 0))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 (arg 2))) (eff '(is 7 (i 0)))
+               (eff (list 'is 2 (if (= flat/*mutant* :signal-whole) (arg 0) (u64 "and" (arg 0) '(i 0xffffffff))))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 (arg 2))) (eff '(is 7 (i 0))) ; the signal an int
                (st old-flags '(i 0))
                (when-do '(cmp "lt" "u64" (bin "sub" "u64" (il 2) (i 1)) (i 64)) (eff (list 'is 7 (ld (tab '(il 2))))) (st old-flags (ld (plus (tab '(il 2)) 8))))
                (when-do '(cmp "ne" "u64" (il 3) (i 0))
@@ -953,12 +954,26 @@
   table's :linux-start)."
   false)
 
+(defn- loadable
+  "The header of the ELF file O of BYTES, or a refusal by name of what `segments` and the program's start would read as something else
+  (mach-silent-1224): another crop's machine, ELF32 (x32, ILP32, rv32), a file that is not ET_EXEC (a static-pie's own relocations are not
+  applied, and its addresses begin at 0), one that asks for an interpreter."
+  [crop ^bytes bytes o]
+  (let [{:keys [class type machine] :as h} (:header o) b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)
+        no (fn [what] (asm/refuse :executable what ": not an executable this judge loads"))]
+    (when (= 1 class) (no "an ELF32 file"))
+    (when-not (= crop (@#'asm/machines machine)) (no (str "a file of machine " machine ", not " (name crop) "'s")))
+    (when-not (= 2 type) (no (get {1 "an object" 3 "ET_DYN, a static-pie or a shared object"} type (str "a file of type " type))))
+    (when-not (= 56 (.getShort b 54)) (no (str "program headers of " (.getShort b 54) " bytes")))
+    (when (some #(= 3 (.getInt b (int (+ (.getLong b 32) (* 56 (long %)))))) (range (.getShort b 56))) (no "PT_INTERP, a program for the dynamic linker"))
+    h))
+
 (defn commands
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
   [crop bytes table & [edit]]
   (let [_ (calls-written crop)
-        o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls flags]} (machines crop) prctl (prctl-of crop)
+        o (elf/read-object bytes) _ (loadable crop bytes o) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number number-bits args result stack calls flags]} (machines crop) prctl (prctl-of crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
@@ -1024,7 +1039,7 @@
                   ;; and how many arguments it reads (`arity`), in the slot after the holes': those after them are passed as 0 (undef-any-1223)
                   (list 'code (get (:fn p) "ecall") (+ (long ar) 1 (if r 1 0) (if sv 6 0)) 0 0 0 0 []
                         (list 'do (vec (concat
-                                        sw [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1))) (eff (list 'is ar '(i 6)))]
+                                        sw [(eff (list 'is 0 (if (and number-bits (not= flat/*mutant* :number-whole)) (u64 "and" (ld (cell number)) (list 'i (dec (bit-shift-left 1 (long number-bits))))) (ld (cell number))))) (eff '(is 1 (i -1))) (eff (list 'is ar '(i 6)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a))
                                                                         (list 'do [(eff (list 'is 1 (list 'i b))) (eff (list 'is ar (list 'i (arity-of b))))])))
                                         ;; the arguments as the call finds them, for the marks after it
