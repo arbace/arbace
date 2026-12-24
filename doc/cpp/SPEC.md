@@ -1161,7 +1161,12 @@ deleted destructor, and `__is_constructible(int[2], int)`, C++20's parenthesized
 **Alignments.** A `#pragma pack` written in a header is not seen, in the header or after it (`pack(push, 1)` in one header and
 `pack(pop)` in another: 8 bytes for g++'s 5); one written in the main file holds in the headers it includes. A member less aligned than its
 type, by packed, `#pragma pack` or a typedef's lower `aligned`, is refused by name, as is an enumeration with an alignment of its own;
-`__attribute__((packed))` is refused so even where every member lies at a multiple of its alignment.
+`__attribute__((packed))` is refused so even where every member lies at a multiple of its alignment. A class of `ms_struct` layout with
+bit-fields is refused by name too (cpp-silent-1224; before, laid out by the Itanium rules: ms-struct.cpp's 4 bytes, g++'s and clang's 12); without
+bit-fields it is taken, laid out by the Itanium rules. A call of a function declared with GNU's `error` attribute is refused by name
+(cpp-silent-1224) except in code no execution reaches: `if (0)`, a constant's `if (b)`, `while (false)` and after a `return`, all four
+taken as g++ 15.2 takes them (clang++ 23 refuses the constant's `if (b)`, so there the route is narrower than clang's refusal); built
+as recommended, not ruled by the user.
 
 ## 16. Coverage
 

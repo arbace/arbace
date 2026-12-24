@@ -986,13 +986,16 @@
       :ignore nil
       r)))
 
+;; (cpp-silent-1224) whether the code being written is one no execution reaches though clang writes it (a while (false)'s body)
+(def ^:dynamic *dead-code* false)
+
 (defn- call!
   "Calls the function `fid` (the object's address `obj` for a method, `dest` for a class result) with the parameters'
   initializers; the result's operand (an address for a reference result)."
   [fid obj inits dest virtual]
   (let [f (sema/fnd fid)
         ;; (cpp-silent-1224: a call of a function declared with GNU's error attribute, g++'s and clang's error at -O0: refused by name)
-        _ (when (:error-attr f) (fail :attr "a call of " (:name f) ", declared with the error attribute"))
+        _ (when (and (:error-attr f) (not *dead-code*)) (fail :attr "a call of " (:name f) ", declared with the error attribute"))
         ;; a base subobject's constructor or destructor (*as-base*: its VTT): the base-object variant
         ab (when (#{:ctor :dtor} (:kind f)) *as-base*)
         v (if (and ab (vb-class? (:cls f))) 2 1)
@@ -2681,7 +2684,9 @@
              (condbr! (with-full (emit-rv (:cond s))) lb le)
              (begin! lb)
              (swap! *f* update :loops conj {:break le :continue lc :depth d})
-             (emit-stmt (:body s))
+             ;; (cpp-silent-1224: a while (false)'s body, written as clang writes it, holds code no execution reaches: a call there of a
+             ;; function with GNU's error attribute is taken, as g++ and clang take it)
+             (binding [*dead-code* (or *dead-code* (false? (:folds (:cond s))))] (emit-stmt (:body s)))
              (swap! *f* update :loops pop)
              (when-not (:term @*f*) (br! lc))
              (close-block!) (start! le))
