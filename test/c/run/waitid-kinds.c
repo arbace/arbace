@@ -40,6 +40,10 @@ int main(int argc, char **argv) {
   NO(EINVAL, waitid(P_PID, -3, &i, WEXITED));
   NO(EINVAL, waitid(P_PGID, -3, &i, WEXITED));
   NO(EBADF, waitid(P_PIDFD, 99, &i, WEXITED));
+  for (int k = 0; k < 3; k++) { /* and for its arguments' */
+    memset(&i, 1, sizeof i);
+    CK(waitid(k ? P_PID : P_ALL, 0, &i, k == 2 ? WEXITED : 0) == -1 && errno == EINVAL && i.si_signo == 0 && i.si_pid == 0 && i.si_status == 0);
+  }
   /* the end left, seen again, taken once */
   CK((a = made("7")) > 0);
   for (int k = 0; k < 2; k++) {

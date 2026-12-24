@@ -73,6 +73,14 @@ int main(int argc, char **argv) {
   CK(get(z) == 'b' && (two = open("ci-map-past-end.tmp", O_RDWR | O_TRUNC)) >= 0);
   BUS(get(p), p);
   BUS(get(z), z);
+  /* grown to each length: the last page it has, the first it has not */
+  for (int n = 1; n <= 11; n++) {
+    CK(ftruncate(fd, 0) == 0 && (z = mmap(0, 11 * P, PROT_READ, MAP_SHARED, fd, 0)) != MAP_FAILED && ftruncate(fd, n * P) == 0);
+    CK(get(z) == 0 && get(z + (n - 1) * P) == 0);
+    if (n < 11) BUS(get(z + n * P), z + n * P);
+    CK(munmap(z, 11 * P) == 0);
+  }
+  CK(ftruncate(fd, P) == 0 && (z = mmap(0, 2 * P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, P)) != MAP_FAILED);
   /* mremap's growth: the file's next pages, a private page's own copy kept */
   CK(ftruncate(fd, 2 * P) == 0 && pwrite(fd, "de", 2, P) == 2 && munmap(z, 2 * P) == 0);
   z = mmap(0, P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);

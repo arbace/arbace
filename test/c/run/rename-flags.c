@@ -29,6 +29,9 @@ int main(void) {
   NO(EINVAL, renameat2(AT_FDCWD, B, AT_FDCWD, D, RENAME_NOREPLACE | RENAME_EXCHANGE));
   NO(EINVAL, renameat2(AT_FDCWD, B, AT_FDCWD, D, 8));
   NO(EBADF, renameat2(AT_FDCWD, B, 99, D, RENAME_NOREPLACE));
+  CK(symlink("ci-rename-flags.none", D) == 0); /* a slash after a symlink's name, whose file is not there: the name itself is no directory */
+  NO(ENOTDIR, rename(D "/", "ci-rename-flags.e"));
+  CK(unlink(D) == 0);
   int f = open(B, O_RDONLY);
   CK(f >= 0);
   NO(ENOENT, linkat(AT_FDCWD, D, f, "x", 0));

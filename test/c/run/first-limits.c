@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -26,6 +27,8 @@ int main(void) {
   NO(EFAULT, write(p[1], (void *)-4096L, 10));
   NO(EFAULT, read(p[0], (void *)-4096L, 0));
   NO(EFAULT, writev(p[1], &v, 1));
+  NO(EFAULT, getrandom((void *)-1L, 0, 0));
+  CK(getrandom(0, 0, 0) == 0);
   CK(write(p[1], 0, 0) == 0 && read(p[0], (void *)16, 0) == 0);
   return 0;
 }
