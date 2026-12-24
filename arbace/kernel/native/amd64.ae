@@ -560,7 +560,8 @@
 
 (defn- host-range!
   "A new register holding the host's address of the n bytes at the guest address register a (n <= max-inline), through the
-  window holding all of them (the writable ones when write, else the read-only data's too), else a branch to the slow exit."
+  window holding all of them (the writable ones when write, else the read-only data's too), else a branch to the slow exit. With the
+  allocator the two spare windows are asked before that, in the cold code, as a load's or store's (native-windows-1223)."
   [a n write]
   (if *exe*
   (let [h (alloc!)] (ins! (list 'movq (R h) (R a))) h) ; the machine's address (§27.2)
@@ -578,9 +579,20 @@
                (ins! (list 'addq (R h) (ctx delta))))]
     (doseq [[g lim delta] windows]
       (let [nxt (label!)] (win! g lim delta nxt) (b! ok) (deflabel! nxt)))
-    (cond write (b! slow)
-          (> n 8) (win! 12 13 14 slow)
-          :else (do (ro-test! a n slow) (ins! (list 'movq (R h) (R a))) (ins! (list 'addq (R h) (ctx 14)))))
+    (let [last! (fn []
+                  (cond write (b! slow)
+                        (> n 8) (win! 12 13 14 slow)
+                        :else (do (ro-test! a n slow) (ins! (list 'movq (R h) (R a))) (ins! (list 'addq (R h) (ctx 14))))))]
+      (if n/*cold*
+        (let [other (label!)]
+          (b! other)
+          (n/cold! (fn []
+                     (deflabel! other)
+                     (doseq [[g lim delta] n/spare-windows]
+                       (let [nxt (label!)] (win! g lim delta nxt) (b! ok) (deflabel! nxt)))
+                     (last!)
+                     (when-not write (b! ok)))))
+        (last!)))
     (deflabel! ok)
     h)))
 
