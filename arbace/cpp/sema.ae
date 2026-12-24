@@ -14650,7 +14650,9 @@
 (defn- deref-node [e]
   (let [e (rv e)]
     (when-not (abi/ptr? (:ty e)) (fail :deref "* of a non-pointer"))
-    (when (and *in-requirement* (not (checking?)) (abi/void? (abi/unq (:to (:ty e))))) (fail :deref "* of a void *"))
+    ;; (cpp-checker-cond-1224, review: the checker's too, [expr.unary.op]/1: the operand a pointer to an object type or a function
+    ;; type, GCC's "'void*' is not a pointer-to-object type": `*c` of a C with operator void *, `*p` of a void *)
+    (when (and (judging?) (abi/void? (abi/unq (:to (:ty e))))) (fail :deref (if (checking?) "* of a non-pointer (a void *, no pointer to an object type)" "* of a void *")))
     {:op :deref :e e :ty (:to (:ty e)) :cat :lv}))
 
 (defn- naming-class
@@ -15262,7 +15264,17 @@
   narrowed to it); another operand unchanged."
   [ctx e]
   (if (abi/class? (abi/unq (:ty e)))
-    (let [fs (filter #(not (:explicit (fnd %))) (conv-fns (class-id (:ty e))))]
+    ;; (cpp-checker-cond-1224, review: a const object's candidates its const member conversion functions alone, [over.match.funcs]/4: `-c`
+    ;; of a const C whose operator int is not const has none, GCC's "no match for 'operator-'")
+    (let [fs (filter #(let [f (fnd %)] (and (not (:explicit f)) (or (not (:c (:ty e))) (:cq f) (:cq (:ty f))))) (conv-fns (class-id (:ty e))))
+          ;; (and of a non-const object the non-const ones when they are of distinct types, the implicit object parameter's
+          ;; binding better, [over.match.best.general]/2.1 with [over.ics.rank]/3.2.6: `c[1]` of `operator int *()` beside
+          ;; `operator const int *() const` is int *'s)
+          cq? #(let [f (fnd %)] (or (:cq f) (:cq (:ty f))))
+          fs (if (and (not (:c (:ty e))) (some cq? fs) (some (complement cq?) fs)
+                      (< 1 (count (distinct (map #(abi/unq (abi/non-ref (:ret (:ty (fnd %))))) fs)))))
+               (remove cq? fs)
+               fs)]
       (case (count fs)
         1 (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false)
         0 e ; contextually converted later (&&, ||) or refused there
@@ -15279,7 +15291,10 @@
                        (= (count fs) (count (distinct (map #(:cls (fnd %)) fs))))
                        (not (:header (abi/cls (class-id (:ty e))))))
               (fail :overload "ambiguous call (the operand's conversion functions of " (count fs) " base classes)"))
-            (fail :conversion "a class operand with " (count fs) " conversion functions")))))
+            ;; (cpp-checker-cond-1224, review: conversion functions to different types, each a built-in candidate's operand by its own
+            ;; user-defined conversion, none better, [over.match.oper]/7 with [over.ics.rank]/3.3: `-c` of operator int and operator
+            ;; long, `c[1]` of operator int * and operator long *, GCC's "ambiguous overload"; the words had been no diagnostic's)
+            (fail :overload "ambiguous call (a class operand of a built-in operator with " (count fs) " conversion functions)")))))
     e))
 
 (defn- class-operand? [e] (or (abi/class? (abi/unq (:ty e))) (abi/enum? (abi/unq (:ty e)))))
@@ -18863,6 +18878,24 @@
     (and (or (= (arr-unq te) (arr-unq to)) (and ce co (not= ce co) (abi/derived-from? ce co)))
          (or (:c (arr-cv to)) (not (:c (arr-cv te)))) (or (:v (arr-cv to)) (not (:v (arr-cv te)))))))
 
+(defn- cond-ref-conv
+  "cpp-checker-cond-1224 (review): whether the class operand `e` converts to the glvalue `o`'s type as [expr.cond]/4.1 asks,
+  a reference to it bound directly ([dcl.init.ref]/5.1.2, /5.3.2): by a non-explicit conversion function callable on `e` that
+  returns an lvalue reference (for an lvalue `o`) or an rvalue reference (an xvalue) to that type, no qualifier lost."
+  [e o]
+  (let [cid (class-id (:ty e)) to (:ty o)]
+    (when (and cid (#{:lv :xv} (:cat o)) (map? to)
+               (not (and (class-id to) (or (= cid (class-id to)) (abi/derived-from? cid (class-id to)) (abi/derived-from? (class-id to) cid))))
+               (not (abi/void? (abi/unq to))))
+      (some (fn [fid]
+              (let [f (fnd fid) r (:ret (:ty f))]
+                (when (and (not (:explicit f)) (map? r) (= (if (= :lv (:cat o)) :ref :rref) (:k r))
+                           (or (not (:c (:ty e))) (:cq f) (:cq (:ty f)))
+                           (= (arr-unq (:to r)) (arr-unq to))
+                           (or (:c (arr-cv to)) (not (:c (arr-cv (:to r))))) (or (:v (arr-cv to)) (not (:v (arr-cv (:to r))))))
+                  fid)))
+            (distinct (conv-fns cid))))))
+
 (defn- cond-node
   "The conditional operator's node of the analyzed condition `c` (contextually bool) and operands `a`, `b` ([expr.cond]).
   cpp-checker-cond-1224: its type and value category one judgement, the checker's and the code generator's: the arms each had
@@ -18889,6 +18922,14 @@
     (and (some? (:ty a)) (some? (:ty b)) (not= (abi/void? (abi/unq (:ty a))) (abi/void? (abi/unq (:ty b))))
          (#{:throw :rethrow} (:op (if (abi/void? (abi/unq (:ty a))) a b))))
     (let [o (if (abi/void? (abi/unq (:ty a))) b a)] {:op :cond :c c :then a :else b :ty (:ty o) :cat (:cat o)})
+    ;; (cpp-checker-cond-1224, review: [expr.cond]/4.1, a class operand whose conversion function returns a reference to the
+    ;; other glvalue's type converts to it, the reference bound directly, and the result is that glvalue: `(b ? c : k).v = 9`
+    ;; of C's `operator X &()` assigns the object c refers to, `(b ? c : k) = 9` of `operator int &()` likewise -- the checker
+    ;; had refused both, the code generator assigned a copy)
+    (not= (boolean (cond-ref-conv a b)) (boolean (cond-ref-conv b a)))
+    (if-let [f (cond-ref-conv a b)]
+      (cond-node ctx c (method-call ctx f (if (= :pr (:cat a)) (materialize a) a) [] false) b)
+      (cond-node ctx c a (method-call ctx (cond-ref-conv b a) (if (= :pr (:cat b)) (materialize b) b) [] false)))
     (and (lv? a) (lv? b) (= (:ty a) (:ty b)) (= (:cat a) (:cat b)))
     ;; (cpp-diff-1223, the code generator: two xvalues an xvalue, an lvalue and an xvalue a prvalue, [expr.cond]/5-6: `b ? s : move(t)` had
     ;; been t's lvalue; a bit-field's loaded in its arm, rv)
@@ -18899,13 +18940,27 @@
     (and (map? (:ty a)) (map? (:ty b)) (#{:lv :xv} (:cat a)) (= (:cat a) (:cat b)) (not (cx-bitfield-lv? a)) (not (cx-bitfield-lv? b))
          (not= (boolean (cond-binds? a b)) (boolean (cond-binds? b a))))
     (let [_ (asked-bases! (:ty a) (:ty b))
+          ;; (cpp-checker-cond-1224, review: the binding's derived-to-base conversion needs the base accessible, [expr.cond]/4.1
+          ;; with [class.access.base]/4: GCC's "'B' is an inaccessible base of 'X'", `b ? z : a` of `class X : B`)
+          _ (when (judging?)
+              (let [[e o] (if (cond-binds? a b) [a b] [b a])]
+                (when (and (class-id (:ty e)) (class-id (:ty o)) (not= (class-id (:ty e)) (class-id (:ty o))))
+                  (cx-access! ctx (class-id (:ty o)) (:name (abi/cls (class-id (:ty o)))) :public (class-id (:ty e)) nil))))
           up (fn [e o] (assoc (if (and (class-id (:ty e)) (not= (class-id (:ty e)) (class-id (:ty o)))) (to-base-lv e (class-id (:ty o))) e) :ty (:ty o)))]
       (if (cond-binds? a b) {:op :cond :c c :then (up a b) :else b :ty (:ty b) :cat (:cat b)} {:op :cond :c c :then a :else (up b a) :ty (:ty a) :cat (:cat a)}))
     ;; (and /4.3 of a class and its base otherwise: the derived one copied as the base's, no qualifier lost; a prvalue)
     (and (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
          (or (abi/derived-from? (class-id (:ty a)) (class-id (:ty b))) (abi/derived-from? (class-id (:ty b)) (class-id (:ty a)))))
     (let [o (if (abi/derived-from? (class-id (:ty a)) (class-id (:ty b))) b a) d (if (identical? o b) a b) t (:ty o)
-          _ (when (or (and (:c (:ty d)) (not (:c t))) (and (:v (:ty d)) (not (:v t)))) (fail :conversion "operands of ?: of a class and its base, qualifiers lost"))
+          ;; (cpp-checker-cond-1224, review: in the words of the checker's class of conversions, GCC's "operands to '?:' have
+          ;; different types": `n ? cd : a` of a const D and a B, lvalues, xvalues or prvalues, and volatile likewise; the
+          ;; words had been no diagnostic's, the checker silent)
+          _ (when (or (and (:c (:ty d)) (not (:c t))) (and (:v (:ty d)) (not (:v t))))
+              (fail :conversion "cannot convert '" (:name (abi/cls (class-id (:ty d)))) "' to '" (:name (abi/cls (class-id t)))
+                    "' implicitly (the conditional operator's operands of a class and its base, qualifiers lost)"))
+          ;; (and the derived-to-base conversion needs the base accessible, [expr.cond]/4.3.2 with [class.access.base]/4, as a
+          ;; reference's binding: GCC's "'B' is an inaccessible base of 'X'", `b ? z : a` of `class X : B`)
+          _ (when (judging?) (cx-access! ctx (class-id t) (:name (abi/cls (class-id t))) :public (class-id (:ty d)) nil))
           tmp (fn [e] (if (and (= :pr (:cat e)) (identical? e o)) e {:op :temp-obj :init (init-for (abi/unq t) e ctx :copy) :ty (abi/unq t) :cat :pr}))]
       {:op :cond :c c :then (tmp a) :else (tmp b) :ty t :cat :pr})
     (and (abi/class? (abi/unq (:ty a))) (= (abi/unq (:ty a)) (abi/unq (:ty b))))
@@ -18958,10 +19013,13 @@
     (and (class-id (:ty a)) (class-id (:ty b)) (not= (class-id (:ty a)) (class-id (:ty b)))
          (not (abi/derived-from? (class-id (:ty a)) (class-id (:ty b)))) (not (abi/derived-from? (class-id (:ty b)) (class-id (:ty a))))
          (not (ics a (abi/unq (:ty b)))) (not (ics b (abi/unq (:ty a))))
-         (every? (fn [o] (let [cid (class-id (:ty o)) fs (remove #(:explicit (fnd %)) (distinct (conv-fns cid)))]
-                           (and (empty? (conv-tmpls cid)) (= 1 (count fs))
-                                (abi/arith? (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs))))))))))
-                 [a b]))
+         (let [rt (fn [o] (let [cid (class-id (:ty o)) fs (remove #(:explicit (fnd %)) (distinct (conv-fns cid)))]
+                            (when (and (empty? (conv-tmpls cid)) (= 1 (count fs))) (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))))))
+               ra (rt a) rb (rt b)]
+           ;; (cpp-checker-cond-1224, review: or each to a pointer, [over.built]/27's candidates for pointer types, the composite
+           ;; pointer type's chosen ([expr.cond]/7.3; c12's B * beside D *) or none: two closures of no
+           ;; capture, `(b ? [] { return 3; } : [] { return 4; })()`, both converted to int (*)())
+           (and (map? ra) (map? rb) (or (and (abi/arith? ra) (abi/arith? rb)) (and (abi/ptr? ra) (abi/ptr? rb))))))
     (let [cv (fn [o] (let [cid (class-id (:ty o)) f (first (remove #(:explicit (fnd %)) (distinct (conv-fns cid))))]
                        (user-conv ctx o (abi/unq (abi/non-ref (:ret (:ty (fnd f))))) false)))]
       (cond-node ctx c (cv a) (cv b)))
@@ -19014,6 +19072,16 @@
                         (fail :conversion "operands of ?: with no common type"))))
                 _ (doseq [[x y] [[a b] [b a]] :when (and (abi/enum? (abi/unq (:ty x))) (:scoped (abi/enm (:id (abi/unq (:ty x))))))]
                     (requirement-enum! (:ty x) (:ty y)))
+                ;; (cpp-checker-cond-1224, review: [expr.cond]/7, no conversion makes two such prvalues one type -- a scoped
+                ;; enumeration beside another type ([expr.arith.conv]/1.1 takes none), two pointers to functions of different types
+                ;; ([expr.type]/4 makes no composite pointer type of them) -- ill-formed, GCC's "operands to '?:' have different
+                ;; types": `b ? E::a : 0`, `b ? E::a : F::a`, `(b ? f : g)()` of int() and long(); the checker had taken them, the
+                ;; second operand converted to the first's type)
+                _ (when (and (judging?) (not= (abi/unq (:ty a)) (abi/unq (:ty b)))
+                             (or (some (fn [x] (let [u (abi/unq (:ty x))] (and (abi/enum? u) (:scoped (abi/enm (:id u)))))) [a b])
+                                 (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (nil? cp)
+                                      (abi/fn? (abi/unq (:to (abi/unq (:ty a))))) (abi/fn? (abi/unq (:to (abi/unq (:ty b))))))))
+                    (fail :conversion "cannot convert " (cx-tyname (:ty b)) " to " (cx-tyname (:ty a)) " implicitly (operands to '?:' have different types)"))
                 t (cond (= (abi/unq (:ty a)) (abi/unq (:ty b))) (abi/unq (:ty a))
                          (and (abi/arith? (:ty a)) (abi/arith? (:ty b))) (arith-common (:ty (bf-operand a)) (:ty (bf-operand b)))
                          ;; (cpp-diff-1223, the code generator: an unscoped enumeration by the usual arithmetic conversions, [expr.cond]/7.2:
@@ -19931,7 +19999,14 @@
           ;; (cpp-diff-1223, the code generator: a class operand by its one conversion function, [over.built]: `+[](int x) { ... }`)
           (when (and (#{"+" "-" "~" "*"} o) (abi/class? (abi/unq (:ty e))))
             (let [x (class->scalar ctx e)]
-              (when-not (abi/class? (abi/unq (:ty x))) (analyze ctx {:kind "UnaryOperator" :opcode o :inner [(typed-node x)]}))))
+              ;; (cpp-checker-cond-1224, review: no conversion function makes it a built-in candidate's operand, [over.match.oper]/3.3
+              ;; and /7: GCC's "no match for 'operator-'", as the checker's words for a class operand of no built-in operator;
+              ;; before, the checker had gone on to the built-in operator, where a class operand was no judgement's)
+              (if (abi/class? (abi/unq (:ty x)))
+                (if (= o "*")
+                  (fail :deref "* of a non-pointer (a class operand that converts to no pointer)")
+                  (fail :unary-type "wrong type argument to unary " (case o "+" "plus" "-" "minus" "~" "bit-complement") " (a class operand that converts to no arithmetic type)"))
+                (analyze ctx {:kind "UnaryOperator" :opcode o :inner [(typed-node x)]}))))
           (case o
             "&" (cond ;; (cpp-sema-rest5, the checker: [expr.prim.id.general]/2 with [expr.ref]/6.3.2 and [expr.unary.op]/3-4 (C++23):
                       ;; a member function named through an object -- `s.f`, or `f` alone, transformed into (*this).f -- is
@@ -20113,6 +20188,15 @@
                (when (and (checking?) (= :fnset (:op x)) (seq (:fns x)) (empty? (:tmpls x))
                           (every? #(let [f (fnd %)] (and f (:cls f) (not (:static f)) (#{:method :conv} (:kind f)))) (:fns x)))
                  (fail :expr "invalid use of non-static member function '" (:name (fnd (first (:fns x)))) "'"))
+               ;; (cpp-checker-cond-1224, review: an overloaded function's name has no type the conditional operator could take,
+               ;; [over.over]/1 giving no target there: GCC's "operands to '?:' have different types", `int (*p)() = b ? f : g` of
+               ;; two f; the checker had taken it)
+               (when (and (judging?) (= :fnset (:op x)) (not (:obj x)) (< 1 (+ (count (:fns x)) (count (:tmpls x)))))
+                 (fail :conversion "cannot convert an overload set implicitly (an operand of '?:' names an overloaded function)"))
+               ;; (and a braced-init-list is no expression, [expr.cond]/1's operands are: GCC's "expected primary-expression before
+               ;; '{' token", `b ? {1} : 2`)
+               (when (and (judging?) (map? (:ty x)) (= :init-list (:k (:ty x))))
+                 (fail :conversion "cannot convert a braced-init-list implicitly (an operand of '?:')"))
                (if (and (= :fnset (:op x)) (= 1 (count (:fns x))) (empty? (:tmpls x)) (not (:obj x))) (rv x) x))]
       ;; (cpp-ce3: an immediate invocation in a branch is not evaluated where the branch is analyzed, cx-immediate-eval!)
       ;; (cpp-read-indep: a vector condition is GCC's vector conditional, its lanes chosen, no conversion to bool -- the

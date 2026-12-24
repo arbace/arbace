@@ -36391,8 +36391,20 @@ cpp0x/lambda/lambda-conv15.C). Rows: test/cpp/selftest/checker-right/a1- to a4- 
 standard's, read by hand), silent/cond-glvalue and silent/operands-convert. Of the 139 right programs without headers (a32a's
 road), the checker refused 37 and refuses 33: codegen's conditional-operator, class-operands,
 comma-address and effects-order pass, core-kept and pointer-ranking keep other causes only; a7ac's 24 wrong programs are refused as
-before. Not judged: `n ? cb : a` of a const derived and a plain base lvalue, which the code generator refuses ("qualifiers lost") and
-the checker takes.
+before. a32a's review of 113 programs beside g++ 15.2 and clang++ 23 found ten wrong ones the checker had come to take in silence, each
+refusal's words no diagnostic's: `n ? cd : a` of a const D and a B (lvalues, xvalues, prvalues, volatile too), `b ? z : a` of a private
+base, `-c` of operator int and operator long, `-c` of a const C whose operator int is not const, `*c` of operator void *, `c[1]` of
+operator int * and operator long *. They are refused again in the checker's words of a conversion, an access, an ambiguous call, a
+unary operand and an indirection ([expr.cond]/4.1-4.3, [class.access.base]/4, [over.match.oper]/7, [over.match.funcs]/4,
+[expr.unary.op]/1); a non-const object's non-const conversion function beside a const one is its operand's ([over.ics.rank]/3.2.6:
+`c[1]` of `operator int *()` and `operator const int *() const`). Near them: a class operand whose conversion function returns a
+reference to the other glvalue's type binds it directly and the result is that glvalue ([expr.cond]/4.1: `(b ? c : k).v = 9` of `operator
+X &()` had assigned a copy, a silent wrong value); two classes each with a conversion to a pointer meet at [over.built]/27's candidate,
+`(b ? [] { return 3; } : [] { return 4; })()`; a scoped enumeration beside another type, pointers to functions of two types, an
+overloaded function's name and a braced-init-list as an operand are refused ([expr.cond]/7, [over.over]/1, [expr.cond]/1). Rows:
+checker-right/a1- and a3- (the review's programs) and silent/cond-conversions. The checker's result names what it drops: :unmatched,
+beside :unjudged, the main file's refusals no rule of sema-rules words (arbace.repr.cpp.diag/*unmatched*), so a program whose error
+moved to such words shows it.
 
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second

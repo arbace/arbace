@@ -8,7 +8,7 @@ void f(bool y, M &m, const M &cm, M &m2, N &n, const N &cn, A &a, const A &ca, B
   const M &&r4 = y ? static_cast<const M &&>(cm) : mv(m); M &&r5 = y ? mv(m) : mv(m2);
   const M &r6 = y ? static_cast<const M &>(pf.m) : pf.m; const M &r7 = y ? static_cast<const M &>(pp.m) : pp.m;
   const N &r8 = y ? cn : n; N &&r9 = y ? mv(n) : mv(n);
-  const A &r10 = y ? ca : b; const A &r11 = y ? cb : a; A &r12 = y ? a : b; const A &r13 = y ? b : ca; A &&r14 = y ? mv(a) : mv(b);
-  (void)r1; (void)r2; (void)r3; (void)r4; (void)r5; (void)r6; (void)r7; (void)r8; (void)r9; (void)r10; (void)r11; (void)r12; (void)r13; (void)r14;
+  const A &r10 = y ? ca : b; A &r12 = y ? a : b; const A &r13 = y ? b : ca; A &&r14 = y ? mv(a) : mv(b);
+  (void)r1; (void)r2; (void)r3; (void)r4; (void)r5; (void)r6; (void)r7; (void)r8; (void)r9; (void)r10; (void)r12; (void)r13; (void)r14;
 }
 int main() { }
