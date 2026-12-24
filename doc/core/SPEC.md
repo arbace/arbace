@@ -2291,6 +2291,10 @@ their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and
   `llvm.frexp` and `llvm.is.fpclass` emitted (the latter on x86_fp80 by q80's bits). Built: (a); (b) is the direct emission's
   next intrinsics, outside Q4 (a).
 
+**On the native path** (BACKEND-PILOT.md §26.1): the protocol needs no machine unwinding. No native road emits CFI or
+unwind tables, no frame's registers are searched, and d8 to d15 are never used. `test/core/kernel/llvm-eh-frames.ll` holds the
+values a landing reads: a loop's, a dynamic allocation's and arrays past 4 and 32 KiB, through a cleanup and three frames.
+
 **For the main host:**
 - `bin/core-kernel llvm` over all corpora;
 - `bin/core-kernel llvm --linked RTLIB`, with C++'s lowered runtime: the 13's composed fragments linked, and the direct
@@ -10051,6 +10055,10 @@ process, kept for development; (b), compiled into the executable, for the core a
 Queue 681. This section is the protocol (§17.1-§17.7), written before the pilot, then the pilot's record (§17.8 onwards).
 **Nothing in a DECISION block (§17.7) is taken**: what is built carries the recommendations, marked with their names.
 
+**No compiled server has been built** (2026-12-24): every measurement of an attached server in this section is of one evaluated on
+stage 0, and where the text says what a compiled program does, it is what its directory and its build are made for. §17.13 says
+what has been shown without a build, and what has not.
+
 ### 17.1 The parts
 
 - **The server**: a crop program, a process whose entry is `arbace.attach.server` with the crop's name (`-m arbace.attach.server
@@ -13308,7 +13316,8 @@ this commit: 5 files copied for C, C++, LLVM, Python and Scheme (the attach laye
 assembly, 12 for Wasm, 10 for the JVM, 106 for MLIR, 25 for Haskell; Haskell's and Wasm's attached evaluated on stage 0 from
 their directories (their copies first on `ARBACE_PATH`), a read the same as in process. A namespace an adapter resolves only
 when a read needs it (`requiring-resolve`: Haskell's errors, MLIR's verifier, ...) is not copied: the compiled program loads
-it from the checkout, evaluated, and the crop's sources, the key, hold it.
+it from the checkout, evaluated, and the crop's sources, the key, hold it. *(Wrong since CR10-A30, corrected 2026-12-24: the
+program is started without `ARBACE_PATH` and finds no file of the checkout, so such a read failed; it is copied now, §17.13.)*
 
 **The main host's runs** (each from the checkout; none on the VM, the base build and the programs' builds heavy):
 
@@ -13323,6 +13332,36 @@ for c in c mlir scheme asm wasm llvm jvm cpp python haskell; do
 The keys before (d6eabdea5) and after are in queue 807's report; every crop's key moves (`server-sources`), so every stored
 program of `.tmp/attach-exe` is rebuilt at its new key, and the base's aot key and gate_key move once (the attach layer
 leaves them).
+
+### 17.13 What a compiled server would lack, found without building it (cr10-compiled-1224)
+
+A build costs a base and then about an hour at up to 41 GiB (the Rust front's, built the same way on 2026-12-08: 1:04, peak
+25.7 GB). What can be shown before it, on stage 0, 2026-12-24:
+
+- **c2j over each program's `src/`,** as `bin/arbace-go --build-program` runs it: fourteen of the fifteen compile, no source
+  refused, 7 to 46 s and 1.4 to 3.9 GB each. MLIR's did not load: `arbace.repr.mlir.attrs` reads mlir/ods.edn at load from the
+  working directory, which at a build is the program's own.
+- **A stand-in** (`bin/core-kernel attach standin`, run by hand; 14 min for the fifteen at a load of 60): the server run by the tools' host with
+  the program's `src/` and what a base embeds on `ARBACE_PATH`, and nothing else of the checkout, from a directory that holds no
+  checkout. The stand-ins before it had the checkout on the path, which hid what follows.
+  - **Haskell: every read threw.** `fileargs`, `errors` and `haddock` are resolved at a read, so the loads did not show them and the
+    program did not hold them. The Haddock pass's absence was even caught: with the other two there, a read would have lost the
+    module's documentation comments and said nothing.
+  - **MLIR: the same** for the ODS predicates, the definitions' invariants, the verifier's type printer and LLVM's data layouts,
+    two of them caught and replaced by another text.
+  - **Tables looked for in the working directory:** MLIR's and the assemblers'; C's (test/c/gcc-options.edn, gcc-macros.edn),
+    C++'s (cpp/target/host) and Python's character names too. None was in the crop's key.
+
+**Cured.** `attach_lazy` (bin/lib/attach/program.bash) lists what a reader resolves at a read, and the program holds it;
+`attach_named` reads every loaded file for quoted names and refuses a program when one of no base is neither held nor in
+`attach_left`, which gives the reason. The Haddock pass and MLIR's printers throw when their namespace is missing. MLIR's and
+the assemblers' tables are found under `ARBACE_ROOT`, which the client sets, before the working directory. Every such table is in
+`arbace.attach/crop-sources`, so an edit moves the crop's key.
+
+**Left:**
+- C's, C++'s and Python's readers still take their tables from the working directory (CR10-A25): started elsewhere they refuse by
+  name; started in another checkout they take that one's. The cure edits arbace/repr/c, which moves the key of musl's forms.
+- That j2g and Go accept the programs, their speed, and the bytes of a whole corpus read by one: the first build's.
 
 ## 18. The managed dialect (CR7)
 
@@ -18021,6 +18060,19 @@ harness's race are held by managed-wasm's sample and by the judge's controls.
     ref's and bulk's operations run natively only in the random scripts of wasm-diff's flat route, no plant of the flat
     lowering on them. Adding bulk 38 and ref 44 to wasm-flat-diff.txt moves the fixture's floor line on both ISAs (amd64's only
     measurable there) and its controls' step: left to a branch of its own.
+    Since wasm-flat-faults-1224 flat's is held in wasm-flat's own control (`bin/core-kernel wasm-flat --controls`, no new step),
+    not by the random seeds: wasmflat plants a fault in each kind of ref's and bulk's operation it lowers, each a line of
+    wasm-flat-controls.txt that must fail exactly its rows of wasm-flat-more.wast, evaluated: `null-set` (ref.null a reference not
+    null), `is-null-not` (ref.is_null turned over), `func-null` (ref.func null), `get-null` (table.get null), `set-lost`
+    (table.set's store left out), `size-off` (table.size one past), `grow-none` (table.grow by 0), `tab-fill-lost` (table.fill
+    left out), `tab-copy-swap` (table.copy's destination and source swapped), `tab-init-zero` (table.init's offset in the segment
+    0), `elem-kept` (elem.drop left out), `mem-fill-zero` (memory.fill's value 0), `mem-copy-swap` (memory.copy's destination
+    and source swapped), `mem-init-zero` (memory.init's offset in the segment 0) and `data-kept` (data.drop left out). Before the
+    branch only five were caught, by more's earlier rows (null-set, is-null-not, func-null, size-off, grow-none); the other ten
+    passed every row, so more.wast gained the module $B, rows 60 to 75, a row a kind (with memory.init, data.drop and elem.drop,
+    none in the fixtures before), each failing on its mutant. Its floor line (§58) rose to 653 native, 72 entered, 335 steps, all
+    the new calls and returns of the harness, measured on arm64 and written alike for amd64 (its line equal to arm64's before).
+    The mutants are the evaluated side's only: no `native:` line. Built as recommended, not ruled by the user.
 - **core-wasm-flat's step**: wasm-flat-diff.wast (around 10: a global read below a call that writes it) is a fixture of
   `bin/core-kernel wasm-flat --controls`: evaluated and native, every function native, every row passing. wasmflat's
   `keep-reads` must fail its rows 3, 5 and 7 evaluated (with reenter's 11 to 13), and natively: `native:keep-reads`, a line
@@ -21242,7 +21294,12 @@ The forms are repr/java's without javac: a program its native reader leaves to j
 to four rules: a road that threw (an exception that is no refusal, a process that ended, a build that failed) is a fault, and only what
 the product refuses by a class of its own is a refusal; a program missing from a road is a fault; each road says how many programs
 it judged, and one that judged none fails the run; a body the core's emitter left to j2g by an exception of its own is a fault, though
-j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 11.
+j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 18 (17 before
+jvm-lambda-1224). A run whose last line is a refusal is refused, whatever it printed before (jvm-lambda-1224, aa590's reading of
+jvm-silent-3-1224: a thread refused while main printed on read as differing, a loud false fault; the mutant "a wrong line, then
+refused" so a refusal now, "refused, then a line" a fault). On the class road a refusal a thread meets after its program's run
+(a daemon's, jvm-eval's late-refusals) is said as that program's last line, `refused: late, of OWNER: LINE`, the threads the run
+started waited for within 1 s first (`late-after`); before, it went unsaid.
 
 `--small` runs the roads j2g and emit without the JDK: the programs as classes of `bin/j2g-check order`'s fixtures
 (`gen.py --fixture`), in its small world: 80 programs in 5 minutes a road, under 4 GiB. The full route (`--roads j2g,emit`) takes
@@ -35383,6 +35440,9 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
 | `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
 | `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
+| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `core-refused: method: a lambda of arity 1 for (II)I` |
+| `jvm-lambda-number` | a reference no box returned as a primitive unboxed with no cast to Number (§49.11) | silent-lambda | `retObjToIntBad=java.lang.ClassCastException: class java.lang.String cannot be unboxed to a primitive` |
+| `jvm-lambda-alt-args` | altMetafactory's arguments read as before: a negative count none, past the bridges refused by name (§49.11) | silent-lambda | `core-refused: method: altMetafactory's arguments past its bridges` |
 | `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
 | `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|4\|2\|3,` |
 | `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
@@ -36055,6 +36115,36 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
   data"): it needs the receiver's static type at the instruction, which the lowering's units do not carry, so an inference
   of the method's stack (arbace.repr.jvm.infer's, with the program's hierarchy for its join) at each such instruction; not
   small, left for its own slice. Also a lookupswitch's unsorted keys (the verifier's "Bad lookupswitch instruction").
+
+### 49.11 LambdaMetafactory's validation (jvm-lambda-1224)
+
+A call site of LambdaMetafactory's was lowered to a lambda whatever its arguments were: what the factory refuses at the
+linkage ran, and failed late (a ClassCastException, an AbstractMethodError at the call), or never (a wrong adaptation
+printed a value), or was refused by name. 25 of program silent-lambda's 41 rows differed from HotSpot's on main (ded9b33a57).
+The rows (test/core/kernel/jvm_eval/sil-lambda.ae, Zl's methods, a class each): the take* rows are what javac writes, taken; the
+others only an assembler writes, one a check of jdk26u's (baf63fbe42b8) java/lang/invoke/LambdaMetafactory.java and
+AbstractValidatingLambdaMetafactory.java. Their expected line is HotSpot's, java 26 -Xverify:all on the main host, 2026-12-24
+(40 of 41 equal to the reading of the sources; lambdaObjToIntAgain's cause is null, the second execution's error without its
+cause, indy-again's). Three causes, each a control:
+
+- *The factory's validation* (`lambda-refusal`, control `jvm-lambda-validate`), in the factory's order after the handle's kind
+  (a field's, field-lambda!): the constructor's (the interface method's name legal; the factory type's return and each marker
+  an interface), then validateMetafactoryArgs' (the implementation's arity against the captured and SAM arguments, the dynamic
+  type's against the SAM's, each bridge's; an instance method's receiver a subtype of its class; the captured arguments
+  exactly the implementation's; the SAM arguments adaptable strictly, the return not strictly; checkDescriptor of the SAM and
+  each bridge). A refusal is the linkage's BootstrapMethodError caused by LambdaConversionException of the factory's message
+  (its texts: MethodHandleInfo's and MethodType's toString, Class's toString), thrown at the first execution and again,
+  without its cause, at each later one (jvm-indy-fail). The types are known by the program's hierarchy and the host's
+  reflection; a type neither knows refuses nothing. 22 rows.
+- *A reference no box returned as a primitive* (`adapt`, control `jvm-lambda-number`): cast to Character for a char, Boolean
+  for a boolean, else Number, then unboxed (TypeConvertingMethodAdapter.convertType), so a String's ClassCastException names
+  Number: retObjToIntBad.
+- *altMetafactory's arguments* (`alt-args`, control `jvm-lambda-alt-args`): read as extractArg reads them, a missing one, one
+  of the wrong type, a negative count and arguments past the bridges an IllegalArgumentException in the linkage's
+  BootstrapMethodError (jvm-indy-arg-fail): altNegative, altTooMany. A dynamic constant among them is refused by name.
+
+On stage 0 the BootstrapMethodError is a LinkageError, so silent-lambda is host-seed; samForeign prints only its error's class,
+the lambda class's name being HotSpot's hidden class's address.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 
