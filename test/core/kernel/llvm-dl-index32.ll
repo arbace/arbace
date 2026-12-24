@@ -4,6 +4,8 @@
 ; width, prints 4294967301, and its JIT refuses the layout on this host), where ci computes at 64 bits (4294967301). The direct
 ; emission must refuse it, direct/datalayout (a pointer's index width of 32 bits); llvm-dl32.ll, whose index is 32 bits wide
 ; too and which has no getelementptr, stays emitted.
+; llvm-composed-layout-1224: the composed path's lowering took it and printed `gi 4294967301` (61572c13c9), where llubi 23.1.5
+; gives 5; refused now on both roads, lower's space-differs (datalayout).
 target datalayout = "e-m:e-p:64:64:64:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 @f = private constant [9 x i8] c"%s %lld\0A\00"

@@ -79,6 +79,10 @@
         h (:header o)]
     (when-not (= 1 (:type h)) (if (= 3 (:type h)) (unsupported :shared (str path ": a shared object")) (fail (str path ": not a relocatable object"))))
     (when-not (= (:machine *arch*) (:machine h)) (fail (str path ": not an " (:name *arch*) " object")))
+    ;; (mach-silent-1224) x32, ILP32 and rv32 objects have the 64-bit ones' e_machine, and were linked as those; and the three psABIs have RELA
+    ;; alone, a SHT_REL section's addends being in the bytes, where nobody read them: each was 0
+    (when (= 1 (:class h)) (unsupported :class (str path ": an ELF32 object of " (:name *arch*) "'s machine")))
+    (when-let [r (elf/in-place-addends o)] (unsupported :rel (str path ": SHT_REL relocations (of " (:section r) "), their addends in the bytes")))
     (let [rels (group-by :target (:relocs o))
           ;; a mergeable section with relocations is linked as a regular one (lld's toRegularSection: InputFiles.cpp's
           ;; initializeSections, "We simply handle mergeable sections with relocations as non-mergeable"; RV7's torture triage:
@@ -1020,6 +1024,13 @@
                              adr! (fn [^long v] (set-w! 0x60ffffe0 (bit-or (bit-shift-left (bit-and v 3) 29) (bit-shift-left (bit-and (bit-shift-right v 2) 0x7ffff) 5))))
                              page (fn [^long x] (bit-and x (bit-not 0xfff)))
                              s+a (fn [] (long (target-va ref a)))
+                             ;; relative to the place, a weak symbol that nobody defines: the ABI's and lld's getAArch64UndefinedRelativeWeakVA,
+                             ;; a branch and a MOVW_PREL the next instruction, any other the place itself (mach-silent-1224: it was address 0)
+                             weak? (and (= :global (first ref)) (let [g (gsym (second ref))] (and (= :undef (:state g)) (:weak g) (not (.containsKey made (second ref))))))
+                             pc+a (fn [] (if weak? (+ p a) (s+a)))
+                             ;; ADRP of a hidden or internal one is address 0's page all the same: ld.lld's, and so with :lo12: it is null
+                             page+a (fn [] (if (and weak? (not (#{STV_HIDDEN STV_INTERNAL} (long (:vis (gsym (second ref))))))) (+ p a) (s+a)))
+                             branch (fn [] (if weak? (+ p 4 a) (s+a)))
                              imm12! (fn [^long v] (set-w! 0x3ffc00 (bit-shift-left (bit-and v 0xfff) 10)))
                              ldst! (fn [^long v ^long sh] (set-w! 0x3ffc00 (bit-shift-left (bit-shift-right (bit-and v 0xfff) sh) 10)))
                              movw! (fn [^long v ^long g] (set-w! 0x1fffe0 (bit-shift-left (bit-and (bit-shift-right v (* 16 g)) 0xffff) 5)))
@@ -1038,24 +1049,28 @@
                                                 imm (if neg (bit-xor imm 0xffff) imm)
                                                 w (if neg (bit-and w (bit-not 0x40000000)) (bit-or w 0x40000000))]
                                             (put! b at (bit-or (bit-and w (bit-not 0x1fffe0)) (bit-shift-left (bit-and imm 0xffff) 5)) 4)))))
-                             tp (fn [] (+ (long (tp-off (sym-va ref 0))) a))]
+                             tp (fn [] (+ (long (tp-off (sym-va ref 0))) a))
+                             tp12 (fn [] (range! (tp) 0 4095))]
                          (case t
                            0 nil
                            0x101 (put! b at (s+a) 8)
                            0x102 (put! b at (range! (s+a) -2147483648 4294967295) 4)
                            0x103 (put! b at (range! (s+a) -32768 65535) 2)
-                           0x104 (put! b at (- (s+a) p) 8)
-                           0x105 (put! b at (range! (- (s+a) p) -2147483648 4294967295) 4)
-                           0x106 (put! b at (range! (- (s+a) p) -32768 65535) 2)
-                           (0x11a 0x11b) (set-w! 0x3ffffff (bit-shift-right (align! (range! (- (s+a) p) -134217728 134217727) 4) 2))
-                           (0x111 0x118) (imm19! (align! (range! (- (s+a) p) -1048576 1048575) 4))
-                           0x117 (set-w! 0x7ffe0 (bit-shift-left (bit-and (bit-shift-right (align! (range! (- (s+a) p) -32768 32767) 4) 2) 0x3fff) 5))
-                           0x112 (adr! (range! (- (s+a) p) -1048576 1048575))
-                           (0x113 0x114) (adr! (bit-shift-right (cond-> (- (page (s+a)) (page p)) (= t 0x113) (range! -4294967296 4294967295)) 12))
+                           0x104 (put! b at (- (pc+a) p) 8)
+                           0x105 (put! b at (range! (- (pc+a) p) -2147483648 4294967295) 4)
+                           0x106 (put! b at (range! (- (pc+a) p) -32768 65535) 2)
+                           (0x11a 0x11b) (set-w! 0x3ffffff (bit-shift-right (align! (range! (- (branch) p) -134217728 134217727) 4) 2))
+                           0x111 (imm19! (align! (range! (- (pc+a) p) -1048576 1048575) 4))
+                           0x118 (imm19! (align! (range! (- (branch) p) -1048576 1048575) 4))
+                           0x117 (set-w! 0x7ffe0 (bit-shift-left (bit-and (bit-shift-right (align! (range! (- (branch) p) -32768 32767) 4) 2) 0x3fff) 5))
+                           0x112 (adr! (range! (- (pc+a) p) -1048576 1048575))
+                           (0x113 0x114) (adr! (bit-shift-right (cond-> (- (page (page+a)) (page p)) (= t 0x113) (range! -4294967296 4294967295)) 12))
                            0x115 (imm12! (s+a))
                            0x116 (ldst! (s+a) 0) 0x11c (ldst! (align! (s+a) 2) 1) 0x11d (ldst! (align! (s+a) 4) 2)
                            0x11e (ldst! (align! (s+a) 8) 3) 0x12b (ldst! (align! (s+a) 16) 4)
-                           (0x107 0x108) (movw! (s+a) 0) (0x109 0x10a) (movw! (s+a) 1) (0x10b 0x10c) (movw! (s+a) 2) 0x10d (movw! (s+a) 3)
+                           ;; (the group's own bits and those below it, unsigned, but in an _NC: mach-silent-1224)
+                           0x107 (movw! (range! (s+a) 0 0xffff) 0) 0x109 (movw! (range! (s+a) 0 0xffffffff) 1) 0x10b (movw! (range! (s+a) 0 0xffffffffffff) 2)
+                           0x108 (movw! (s+a) 0) 0x10a (movw! (s+a) 1) 0x10c (movw! (s+a) 2) 0x10d (movw! (s+a) 3)
                            ;; the GOT's: the entry's address
                            (0x137 0x21d) (adr! (bit-shift-right (range! (- (page (+ (long (got-va ref)) a)) (page p)) -4294967296 4294967295) 12))
                            (0x138 0x21e) (ldst! (align! (+ (long (got-va ref)) a) 8) 3)
@@ -1068,11 +1083,13 @@
                            0x10e (smovw! (s+a) 0) 0x10f (smovw! (s+a) 1) 0x110 (smovw! (s+a) 2)
                            ;; MOVW_PREL_G0..G3 (judge-rest's object round trip, relocs.s's :prel_g1:): S + A - P's group, a
                            ;; signed one (lld's R_PC, writeSMovWImm, the _NC ones too)
-                           0x11f (smovw! (- (s+a) p) 0) 0x120 (smovw! (- (s+a) p) 0 true) 0x121 (smovw! (- (s+a) p) 1)
-                           0x122 (smovw! (- (s+a) p) 1 true) 0x123 (smovw! (- (s+a) p) 2) 0x124 (smovw! (- (s+a) p) 2 true)
-                           0x125 (smovw! (- (s+a) p) 3)
-                           (0x228 0x229) (ldst! (tp) 0) (0x22a 0x22b) (ldst! (tp) 1) (0x22c 0x22d) (ldst! (tp) 2) (0x22e 0x22f) (ldst! (tp) 3)
-                           (0x23a 0x23b) (ldst! (tp) 4)
+                           0x11f (smovw! (- (branch) p) 0) 0x120 (smovw! (- (branch) p) 0 true) 0x121 (smovw! (- (branch) p) 1)
+                           0x122 (smovw! (- (branch) p) 1 true) 0x123 (smovw! (- (branch) p) 2) 0x124 (smovw! (- (branch) p) 2 true)
+                           0x125 (smovw! (- (branch) p) 3)
+                           ;; (the 12 bits held but in an _NC, and the access's alignment, as AAELF64 asks and the ADD's above: mach-silent-1224; lld 23 has no such types)
+                           0x228 (ldst! (tp12) 0) 0x22a (ldst! (align! (tp12) 2) 1) 0x22c (ldst! (align! (tp12) 4) 2) 0x22e (ldst! (align! (tp12) 8) 3)
+                           0x23a (ldst! (align! (tp12) 16) 4) 0x229 (ldst! (tp) 0) 0x22b (ldst! (align! (tp) 2) 1) 0x22d (ldst! (align! (tp) 4) 2)
+                           0x22f (ldst! (align! (tp) 8) 3) 0x23b (ldst! (align! (tp) 16) 4)
                            (unsupported :reloc (str "relocation " tname)))))
           ;; RISC-V's relocate (arbace.asm.riscv64.link/apply!), its context: the values' closures, the section's relocations (a
           ;; %pcrel_lo's %pcrel_hi), the errors gathered (lld reports every one)

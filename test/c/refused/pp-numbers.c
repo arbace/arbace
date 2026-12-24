@@ -1,4 +1,4 @@
-/* { dg-do compile } */
+/* { dg-do preprocess } */
 /* { dg-options "-std=gnu23 -w" } */
 /* c-front-silent-1224: the numbers and operators of an #if, their errors in the words of gcc. */
 /* (gcc 15.2's errors, a line each; the lines without one it takes) */
