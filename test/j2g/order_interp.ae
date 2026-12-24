@@ -10,7 +10,10 @@
 
   controls: a fault of the core's lowering at a time (controls), which a random program (FxRnd*, test/core/javadiff/gen.py) must see.
 
-  EXE -m j2g.order-interp ROOT [interp|core|core-plain|controls]...   (default all; exit 1 when a step differs or none ran)"
+  refused: a call the core finds no method for, inside the program's own catch and before its own finally: a refusal said at once, no
+  exception the program takes for its own.
+
+  EXE -m j2g.order-interp ROOT [interp|core|core-plain|controls|refused]...   (default all; exit 1 when a step differs or none ran)"
   (:require [arbace.string :as str]
             [arbace.java.io :as io])
   (:import (java.io File)))
@@ -92,10 +95,46 @@
           (println (str "ok   control " k ": " c " " (str/join " " off)))
           (do (swap! missed inc) (println (str "FAIL control " k ": " c " " (if (string? off) off "not seen")))))))
     (alter-var-root v (constantly nil))
-    (println (str "order-interp: " (- (count controls) @missed) " of " (count controls) " controls caught"))
+    ;; the analyzer's: a constant condition's reference type the live branch's alone again (managed-silent-1224)
+    (let [w (resolve 'arbace.classes.analyze/lambda-in?) w0 @w c 'FxDiffFound step "tConstantConditionReference"]
+      (alter-var-root w (constantly (constantly true)))
+      (let [got (try (binding [*ns* ns'] (load-file (str root "/test/j2g/fixtures/" c ".ae"))) (answer (ns-resolve ns' c) step)
+                     (finally (alter-var-root w (constantly w0))))]
+        (if (= "ISSSI1" got)
+          (println (str "ok   control live-type: " c " " step))
+          (do (swap! missed inc) (println (str "FAIL control live-type: " c " " step " " (pr-str got)))))))
+    (println (str "order-interp: " (- (inc (count controls)) @missed) " of " (inc (count controls)) " controls caught"))
     @missed))
 
+(def ^:private hides
+  "A class whose methods would hide a refusal thrown as an exception."
+  '(defclass ^:public CoreHides
+     (method ^:public ^:static tCaught ^String []
+       (try (return (String/valueOf (int 1))) (catch RuntimeException e (return "hidden"))))
+     (method ^:public ^:static tLeft ^String []
+       (try (return (String/valueOf (int 2))) (finally (return "hidden"))))))
+
+(defn run-refused
+  "hides on the core, String.valueOf of its unit renamed to a method that is not there: the number of its steps that answered."
+  [root]
+  (require 'arbace.kernel.java)
+  ((resolve 'arbace.kernel.java/install!) root)
+  (let [ns' (create-ns 'j2g.fixtures) load-unit (resolve 'arbace.kernel.java/load-unit) end (resolve 'arbace.kernel.java/refuse-at-run!)
+        [load-unit0 end0] [@load-unit @end] said (atom []) renamed (atom 0)]
+    (alter-var-root load-unit (fn [f] (fn [t w] (when (str/includes? t "String/valueOf") (swap! renamed inc)) (f (str/replace t "String/valueOf" "String/notThere") w))))
+    ;; the process's end stands here as an Error no catch of the class's takes; its finally would, so what was said is counted
+    (alter-var-root end (constantly (fn [kind msg] (swap! said conj msg) (throw (Error. "the process ended")))))
+    (try
+      (binding [*ns* ns'] (refer 'arbace.core) (eval hides))
+      (let [bad (vec (for [[i step] (map-indexed vector ["tCaught" "tLeft"])
+                           :let [got (answer (ns-resolve ns' 'CoreHides) step)] :when (not= (inc i) (count @said))]
+                       (println (str "FAIL refused " step ": " (pr-str got) ", no refusal said"))))]
+        (when (zero? @renamed) (println "FAIL refused: no call was renamed"))
+        (println (str "order-interp: refused: " (count @said) " of 2 calls of no method refused by name: " (first @said)))
+        (if (zero? @renamed) -1 (count bad)))
+      (finally (alter-var-root load-unit (constantly load-unit0)) (alter-var-root end (constantly end0))))))
+
 (defn -main [root & on]
-  (let [rs (mapv #(if (= % "controls") (run-controls root) (run root %)) (or (seq on) ["interp" "core" "core-plain" "controls"]))]
+  (let [rs (mapv #(case % "controls" (run-controls root) "refused" (run-refused root) (run root %)) (or (seq on) ["interp" "core" "core-plain" "controls" "refused"]))]
     (flush)
     (System/exit (if (every? zero? rs) 0 1))))
