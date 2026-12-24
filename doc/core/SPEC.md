@@ -1015,7 +1015,9 @@ options stay below as they were put.
   place) is evaluated whole before the place. cgo binds what `:c.hold` names (`held-operands`) and follows the order in `flat.store`; what it cannot
   hold (an aggregate argument that is Go's own value) is machine. c2r, whose value is one Rust expression, leaves what comes before the
   place to the store as statements (`pend!`): a `:late` value's commas (`value-chain`) and what `:c.hold` needs, an aggregate argument's
-  address among it. An unmarked store beside a call in its place binds the place first
+  address among it. The commas are found below the members and elements of what they leave (`(V (), d).in.q[1].y`) and in the arm a constant
+  condition or _Generic chooses, whose other arm leaves nothing; a volatile structure assigned is not read again, its value what was assigned.
+  Controls: C2R_FAULT `part-element`, `part-arm`, `arm-both`. An unmarked store beside a call in its place binds the place first
   where the value reads what the call may change (`late-read?`). Controls: `store-mark` (cgo_faults and c2r_faults,
   ci-run/assign-order.c), the store raised unmarked in the source's order. cstruct-order.c holds the marks of six stores
   in the kept unit, a bit-field's among them, whose lowering builds the store again and asks the rule of the unit's results.
@@ -36194,6 +36196,15 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   seeds that each found a fault, against `c-diff-kept.gcc` on ci, the evaluator and the native emitter, then a control a road that
   must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults). No Python and no compiler of C: a step of the
   gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
+- **Random assignments** (`test/core/diff/order.py`, `c-diff --family order`; order-random-1224): a program is 40 assignments, each a
+  function of its own on objects set afresh, whose place and value see each other's effects: calls that change what is read, in
+  callee, arguments, subscripts and conditions, inner assignments and `++`, compound ones, members of returned structures,
+  bit-fields, volatile objects. It prints the calls in the order they ran and every object. The order is gcc's choice (doc/c/SPEC.md
+  §13.3, whose named limits the generator leaves out), so the oracle is -O0 and -O2; the sanitizer's build orders otherwise and need
+  only end with 0. The unit of judgement is an assignment: one the two disagree on, or a road refuses by name, is left out and
+  counted, and a run lists each that differs with gcc's line and the road's. No part of `all`. Five programs are kept:
+  test/c/run/assign-random.c, on ci, cf2g, cgo and c2r, `store-mark` its planted fault. One of their 200 lines is left out, 1.3: rustc
+  1.99.1 takes its Rust and answers as gcc, and Arbace's own front refuses it (E0382), a fault of the front's.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once
