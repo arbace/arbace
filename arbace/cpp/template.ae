@@ -7516,7 +7516,10 @@
     (or (get-in @*tmpls* [(:id t) :insts args])
         (let [ps (bind-scope (:scope t) params bound nil)
               vid (binding [sema/*cutoff* Long/MAX_VALUE sema/*asker* nil sema/*asker-fn* (when-not (sema/checking?) {})] ; (nor is a variable)
-                    (#'sema/declare-var! ps pattern :global))]
+                    (#'sema/declare-var! ps (if (sema/checking?) pattern (assoc pattern :_of-tmpl true)) :global))
+              ;; (cpp-loud-1224: of a static member's declaration whose definition is not here: another unit's, had been 0)
+              undef (and (not (sema/checking?)) (:cls (:scope t)) (not (:ool-def t)) (empty? best) (not (:inline pattern)) (not (:constexpr pattern))
+                         (nil? (#'sema/init-kid pattern)))]
           (.remove ^java.util.HashMap (:names ps) (:name pattern))
           ;; (cpp-sema-tmpl, the checker: [dcl.type.auto.deduct]/2 with [temp.inst]/7, a variable template's constrained
           ;; placeholder deduced for the specialization from its initializer, its constraint checked: GCC's "placeholder
@@ -7531,6 +7534,7 @@
                        (when (= :placeholder (:codegen/refused (ex-data e))) (h e pattern)))))))
           (upd-var! vid assoc :tinst {:tid (:id t) :args args :name (:name t)} :linkonce true :defined false :pending-def true
                     :internal (boolean (:internal ps)) :internal-l false)
+          (when undef (upd-var! vid #(-> % (assoc :extern true) (dissoc :pending-def))))
           (upd-tmpl! (:id t) assoc-in [:insts args] vid)
           ;; (cpp-sema-inst (5), the checker: [dcl.spec.auto.general]/11 with [temp.inst]/7, a variable template's specialization
           ;; declared with a placeholder type has its type deduced from its initializer when it is instantiated -- a use's type
@@ -7853,6 +7857,14 @@
                                 {:codegen/refused :template})
                        (let [l (:loc n)] (if (and (:offset l) (:file l)) (assoc n :range {:begin l}) n)))
     true))
+
+(defn- var-tmpl-of
+  "The variable template an explicit specialization's name is of, in the code generator by a qualified name too (`template <> int N::tv<int> = 3;` had
+  been dropped, the primary's value read: cpp-loud-1224)."
+  [scope n]
+  (let [t (when-not (sema/checking?) (str (or (:_qual n) (sema/text-before-name n))))
+        qs (some->> (when t (re-find #"(?:[A-Za-z_]\w*\s*::\s*)+$" t)) (re-seq #"[A-Za-z_]\w*") vec)]
+    (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (:id %)) (if (seq qs) (sema/lookup-qualified scope (conj qs (:name n))) (sema/lookup scope (:name n))))))
 
 (defn- explicit-member-spec!
   "An explicit specialization of a member of an implicitly instantiated class template specialization
@@ -9248,18 +9260,26 @@
         (cx-explicit-var-type! scope n)
         ;; (cpp-sema-tmpl, the checker: [temp.explicit]/? , an explicit instantiation of a variable template's specialization,
         ;; `template int v2a<int>;`, instantiates it: its placeholder deduced and checked, var-template-inst's; cpp2a/concepts-var-templ2.C)
-        (when (and (sema/checking?) (not (:_extern n)) (not (:_fname n)) (not (sema/header-node? n)))
+        ;; (cpp-loud-1224, the code generator: defined there and initialized though nothing names it)
+        (when (and (not (:_extern n)) (not (:_fname n)) (or (not (sema/checking?)) (not (sema/header-node? n)))
+                   (not (and (not (sema/checking?)) (re-matches #"(?s)\s*(?:class|struct|union)\s.*" (str (:_text n))))))
           (let [ts (vec (ct/tokens (str (:_text n))))
+                at-name (fn [ts i] (try (let [w (fn [k] (nth (get ts k) 1 nil))
+                                              ps (loop [k (dec (long i)) ps ()] (if (and (= "::" (w k)) (re-matches #"[A-Za-z_]\w*" (str (w (dec k))))) (recur (- k 2) (cons (w (dec k)) ps)) ps))]
+                                          (if (seq ps) (sema/lookup-qualified scope (conj (vec ps) (w i))) (sema/lookup scope (w i))))
+                                        (catch Exception _ nil)))
                 i (some (fn [i] (when (and (= "<" (nth (get ts (inc i)) 1 nil)) (re-matches #"[A-Za-z_]\w*" (str (nth (get ts i) 1 nil)))
-                                           (not= "::" (nth (get ts (dec i)) 1 nil)))
+                                           (or (not (sema/checking?)) (not= "::" (nth (get ts (dec i)) 1 nil)))
+                                           (or (sema/checking?) (some (fn [e] (and (= :tmpl (:e e)) (= :var (:tk e)))) (at-name ts i))))
                                   i))
                         (range 1 (dec (count ts))))
                 nm (when i (nth (get ts i) 1 nil))
-                tid (when nm (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (:id %)) (try (sema/lookup scope nm) (catch Exception _ nil))))]
+                tid (when nm (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (:id %)) (at-name ts i)))]
             (when tid
               (try (let [t (tmpl tid)
                          args (complete-args t (resolve-args scope t (first (ct/template-args ts (+ 2 i))) true))]
-                     (when (and args (not (dependent? args))) (var-template-inst t args)))
+                     (when (and args (not (dependent? args)))
+                       (let [vid (var-template-inst t args)] (when-not (sema/checking?) (upd-var! vid assoc :explicit-inst true)))))
                    (catch arbace.lang.ExceptionInfo _ nil)))))
         ;; (cpp-sema-tmpl, the checker: [temp.explicit]/3 with [temp.alias]/? , an explicit instantiation's elaborated name is a
         ;; class template's simple-template-id, never an alias template's: `template class AS0<char>;`, GCC's "alias template
@@ -9344,8 +9364,13 @@
                                      (= (map (juxt :kind :pack) (:params t)) (map (juxt :kind :pack) (tparams n))))
                             t)))
                      (.get ^java.util.HashMap (:names scope) (:name n))))
+          ;; (cpp-loud-1224, the code generator: a static member's definition by a qualified name, `template <class T> int S::d = 4;`, had
+          ;; been a template of its own, every S::d<T> 0)
+          ot (or ot (when (and (= :var tk) (not (sema/checking?)))
+                      (when-let [q (seq (#'sema/qualifier-before pattern))]
+                        (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (tmpl (:id %))) (sema/lookup-qualified scope (conj (vec q) (:name n)))))))
           _ (when ot
-              (upd-tmpl! (:id ot) assoc :pattern pattern
+              (upd-tmpl! (:id ot) assoc :pattern pattern :ool-def true
                          :params (mapv (fn [o p] (if (and (nil? (:default p)) (:default o)) (merge o (select-keys p [:name])) p)) (:params ot) (tparams n))))
           tid (next-id)]
       (when-not ot (swap! *tmpls* assoc tid {:id tid :tk tk :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
@@ -9754,8 +9779,8 @@
         ;; of no parameters, the most specialized for exactly its arguments, var-template-inst; before, "an explicit
         ;; specialization's qualifier")
         (and (= "VarDecl" (:kind n)) (re-find #"^\s*template\s*<\s*>" text) (nil? (ool-qualifier n))
-             (some #(and (= :tmpl (:e %)) (= :var (:tk %))) (sema/lookup scope (:name n))))
-        (let [tid (some #(when (and (= :tmpl (:e %)) (= :var (:tk %))) (:id %)) (sema/lookup scope (:name n)))
+             (var-tmpl-of scope n))
+        (let [tid (var-tmpl-of scope n)
               t (tmpl tid)
               args (complete-args t (resolve-args scope t (var-text-args n) true))]
           (when-not args (fail :template "an explicit specialization of " (:name n) "'s arguments"))
@@ -9773,6 +9798,9 @@
                      {:id (next-id) :params [] :args args :node n :explicit true :scope (:scope t) :tmpl t
                       ;; (its pattern the declaration without the written arguments, whose nodes are no initializer)
                       :pattern (update n :inner #(vec (remove (fn [k] (and (map? k) (= "TemplateArgument" (:kind k)))) %)))})
+          ;; (cpp-loud-1224, the code generator: an explicit specialization is no template, a variable initialized though nothing names it)
+          (when (and (not (sema/checking?)) (not (:constexpr n)) (not= "extern" (:storageClass n)) (not (dependent? args)) (first (kids n)))
+            (upd-var! (var-template-inst t args) assoc :explicit-spec true))
           :template)
         ;; an explicit specialization of a member of a class template's specialization (template <> int Box<int>::get())
         (re-find #"^\s*template\s*<\s*>" text) (explicit-member-spec! scope n)
@@ -10122,7 +10150,7 @@
     ;; names it, [basic.start.dynamic]: `inline int in = f();` had never called f; one with a constant initializer is left out by gen-module)
     (when-not (sema/checking?)
       (doseq [[id v] @sema/*vars*
-              :when (and (:pending-def v) (not (:extern v)) (not (:tls v)) (not (:constexpr v)) (not (:cg-constexpr v)) (or (:explicit-inst v) (not (or (:of-cls v) (:tinst v) (let [c (some-> (:cls (:def-scope v)) abi/cls)] (and (:targs c) (not (:explicit-inst-pos c)))))))
+              :when (and (:pending-def v) (not (:extern v)) (not (:tls v)) (not (:constexpr v)) (not (:cg-constexpr v)) (not (sema/implicit-inst? v))
                          (or (:init v) (abi/class? (abi/unq (loop [t (:ty v)] (if (abi/arr? t) (recur (:of t)) t))))))]
         (swap! acc update :vars conj id)))
     (let [classes (reduce into #{} (map class-closure (:classes @acc)))

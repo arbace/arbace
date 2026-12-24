@@ -36440,13 +36440,19 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   temporary with virtual bases is filled at the start, as in g++. A thread-local variable's address is no constant; one that names a template's or an inline variable
   has it written, and a block's static names another's (`static-constant-names.cpp`). A template argument reads a constexpr object through such a reference, `il<sr.z>` (`reference-arguments.cpp`), a scalar not.
 - **What a constant's evaluation leaves out** (cpp-loud-1224): a temporary in it is destroyed, so one whose destructor is not constexpr makes it none: `int e = D(5).k;`
-  had never called ~D(). An object of a dynamic class whose constexpr constructor has parameters or a body is a constant, its vptrs too: `extern const C c1; int e = c1.c;
+  had never called ~D(), nor `(D(1), 2)`, nor `f(1)` of a constexpr `f(const D &)`. An object of a dynamic class whose constexpr constructor has parameters or a body is a constant, its vptrs too: `extern const C c1; int e = c1.c;
   const C c1(10);` had read 0 (`static-temporaries-destroyed.cpp`). A reference compared by address with an object it may be bound to is not known to the evaluator, `&r == &m`
-  had been 0; `decltype(auto) v = (x);` is a reference (`reference-address-compare.cpp`). A reference binds an object of a similar type directly, `const int *const &c = pi;`
+  had been 0; `decltype(auto) v = (x);` is a reference, and `v = cs.k;` of a const cs has the member's declared type (`reference-address-compare.cpp`). A reference binds an object of a similar type directly, `const int *const &c = pi;`
   (`reference-similar-types.cpp`).
 - **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
   where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
-  read 0. An inline variable or a header's that nothing names is initialized too, `inline int in = f();`, which had been left out (`template-statics-ready.cpp`).
+  read 0. Names in a closure written there and in a default member initializer count; those in a specialization's body do not, its statics then follow, as in
+  g++. An inline variable or a header's that nothing names is initialized too, `inline int in = f();`, which had been left out, and an explicit
+  instantiation's or specialization's (`template-statics-ready.cpp`). An inline object's destructor is registered with its initialization, once for all
+  files, a constant object's too ([basic.start.term]/3): it had run once for each.
+- **A variable template's definitions elsewhere** (cpp-loud-1224): an explicit or partial specialization by a qualified name, `template <> int N::tv<int> = 3;`, had been
+  dropped, and a static member template's definition outside its class, `template <class T> int S::d = 4;`, had left every S::d<T> 0
+  (`variable-template-definitions.cpp`). One declared and not defined in the unit is another unit's.
 - **Default arguments** ([dcl.fct.default]/4). The declarations of a function in one scope give one set, a member's definition outside its class included
   (`default-argument-declarations.cpp`): the later declaration's had replaced the earlier's. A block's declaration has a set of its own; it had changed the
   namespace's for the rest of the unit, `int b() { int g(int, int = 7); ... }`, a wrong value with no message (`default-argument-scopes.cpp`). One given twice in
