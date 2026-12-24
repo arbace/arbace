@@ -1,0 +1,1 @@
+template <class T> struct Bx { }; struct D : Bx<int> { }; template <class... T> int c(Bx<T>...) { return 0; } template <class... T> int d(const Bx<T> &...) { return 0; } int main() { D x; return c(x, D()) + d(x, Bx<long>()); }

@@ -1,0 +1,1 @@
+template <class T> struct Bx { }; struct K { operator Bx<int>() { return {}; } }; template <class... T> int c(Bx<T>...) { return 0; } template <class T> int c(K, T) { return 1; } int main() { K x; return c(x, 2); }

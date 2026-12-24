@@ -3024,7 +3024,11 @@ the world (J2G-SPEC §4.1, §7.8).
   answer to a program whose non-daemon threads never end (`send` without `shutdown-agents`), and
   a crash with Go's goroutine dump was the Go build's own. The keep-alive ticker is started by
   `RunMain` only, so jrt's Go tests still see Go's deadlock check.
-- **Not done**: the field updaters (`AtomicIntegerFieldUpdater` and its kin: reflection on a
+- **The field updaters check their caller's access** (jvm-resources-1224): `newUpdater`'s caller is the program's nearest
+  frame (`Invokers.programCaller`, by the stack jrt's frames show, compiled and interpreted), its access the JDK's
+  `ReflectUtil.ensureMemberAccess`. `MethodHandles.lookup()` reached through a method handle or `Method.invoke` gives the
+  lookup of that same caller, where it gave the public one; `findStatic` and `unreflect` of `lookup` bind the lookup's class.
+- **Not done** (then; done since): the field updaters (`AtomicIntegerFieldUpdater` and its kin: reflection on a
   class's declared fields and `Unsafe.objectFieldOffset(Field)`; Clojure code reaches them only
   with a Java class of its own, whose fields on Go are a `deftype`'s or a `defclass`'s at the
   REPL, which have no Go struct fields); `StructuredTaskScope` (a preview API over
@@ -3430,7 +3434,8 @@ optional host interface `HostExecutable` (as `HostFS`), which B1a's `OSHost` imp
 **`ClassLoader.getResource` and `getResources`** of the built-in loaders are j2g's member table
 entries (as `getResourceAsStream` was): the application loader's are `ClassPathResources`'
 (`getResources` was an empty enumeration); the platform loader and the bootstrap loader find
-none. `(io/resource "arbace/core.ae")` is a URL now, and `slurp` reads it.
+none (since jvm-resources-1224 `getResourceAsStream`, `Class.getResource` and `Class.getResourceAsStream` go the same way,
+J2G-SPEC §10.3). `(io/resource "arbace/core.ae")` is a URL now, and `slurp` reads it.
 
 **`java.net.URLClassLoader`** (overlay/jdk, jrt's own Java, translated): jdk26u's public API,
 finding resources as the JDK's does, the parent first, then its URLs in order, a `file:` URL
@@ -4756,6 +4761,16 @@ run's (jrt's default is en_US whatever the host's; the JDK's follows the host's,
 sets another, and `bin/jrt rbprops` runs the cases under fr_FR as a third negative control, which must fail (8 of 9 pass: the fallback
 locale's case). The form is the overlay read alone as before (`read-jdk --check --no-javac --origins`; HEAD's overlay so read gives HEAD's
 form byte for byte); the only change is `(Class/forName name false nil)`.
+
+**jvm-lookup-1224 (2026-12-24).** The loader first. `newBundle(name, loader, cause)` is the default Control's `newBundle0` of the two formats
+through the loader given, else the caller's (`callerLoader`, by `StackWalker`; the overloads with a Control too, which passed the system
+loader); what it fails with is kept and is the `MissingResourceException`'s cause, as the JDK's (`CacheKey.setCause`). Only what the loader
+does not find is asked of the runtime: a class of the registry whose loader is the bootstrap one, then `Class.getResourceAsStream`'s resource.
+The registry was asked first, so of two loaders each with a class `Msg` the second got the first one's bundle, in silence. Four cases more in
+`test/jrt/rbprops.ae`: a loader's own class of a name another has defined, another loader's class asked of one that does not find it (both fail on an
+executable built before), and, `--copy` alone, the two overloads with a Control by their caller's loader. `--copy` now takes `getBundle0`,
+`newBundle`, `keepCause` and `throwMissingResourceException` from the forms, and passes 13 of 13. javac's tool world has `StackWalker` (its executable holds the class: `com.sun.org.slf4j.internal.Logger`
+uses it); its variant of `newBundle` takes the cause and still asks the registry.
 
 # The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)
 

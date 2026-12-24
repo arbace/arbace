@@ -65,7 +65,9 @@ simple.mlir's two runs class `:object-file`, by design; since then they are take
 JIT, one run:
 
 1. The input read by repr/mlir; with `--no-implicit-module` a top-level op that is no symbol table prints `Error: top-level op
-   must be a symbol table.` and `could not parse the input IR` (status 1), as `parseMLIRInput`.
+   must be a symbol table.` and `could not parse the input IR` (status 1), as `parseMLIRInput`; since mlir-verify-road-1224 the
+   module is verified after its read, as JitRunner.cpp:148 verifies it: `FILE:L:C: error: MSG` and `could not parse the input IR`
+   (status 1; doc/mlir/VERIFY.md, "The roads"; `REPR_MLIR_VERIFY_OFF=runner`).
 2. The entry's checks, in `compileAndExecute*`'s order, each printed `Error: MSG` (status 1): `entry point not found` (absent or
    external), `JIT can't invoke a main function expecting arguments`, `expected void function`, `only single i32|i64|f32
    function result supported`, `unsupported function type` (`-entry-point-result` none of void, i32, i64, f32). Defaults `-e

@@ -1,0 +1,1 @@
+template <class T> struct S { int f() requires (sizeof(T) > 1); int f(); }; template <class T> int S<T>::f() { return 2; } template <class T> int S<T>::f() requires (sizeof(T) > 1) { return T::big; } struct B { static constexpr int big = 1; char c[2]; }; int main() { return S<char>().f() + S<B>().f(); }
