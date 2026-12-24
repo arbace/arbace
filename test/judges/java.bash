@@ -164,17 +164,20 @@ judge "a class path's class rewritten between two runs answers as it was" \
   "$([ "$(tail -1 "$scratch/classpath.out")" = "java.lang.Object java.lang.Object java.lang.Thread" ]; echo $?)"
 # java-marks-1224 (JF5 (b), the user 2026-12-24): a member of mode :full renamed from Aa to BB, names of one String.hashCode, prints
 # as its form says, not as its recorded text; so does a class so renamed. Unedited, the file prints back byte for byte. The mutant is
+# (Also a string whose lone surrogate alone is edited: UTF-8 writes ? for any.)
 # the 32-bit mark of before: the edited file prints as the old text under it. A record with such marks (numbers) is no mark: its
 # forms are printed anew, edited or not.
 judges_overlay arbace/repr/java/full.ae
 k=$d/kept; mkdir -p "$k/src"
-printf 'class T {\n    static   int Aa = 0x1;\n    int  two() { return   2; }\n    static class   Aa { }\n}\n' > "$k/src/T.java"
+printf 'class T {\n    static   int Aa = 0x1;\n    int  two() { return   2; }\n    static class   Aa { }\n    static   String lone = "\\ud800x";\n}\n' > "$k/src/T.java"
 ae -m arbace.repr.java read --no-javac --full "$k/full" "$k/src" > "$k/read.log" 2>&1
 cat > "$k/kept.ae" <<'X'
 (require '[arbace.repr.java.full :as full] '[arbace.repr.java.print :as p] '[arbace.string :as str])
 (let [[f src out] *command-line-args*
       t (slurp f) java (slurp src)
-      edit (fn [t] (str/join "\n" (map #(if (str/includes? % ":java/file") % (str/replace % #"\bAa\b" "BB")) (str/split t #"\n" -1))))
+      edited (fn [t re to] (str/join "\n" (map #(if (str/includes? % ":java/file") % (str/replace % re to)) (str/split t #"\n" -1))))
+      edit (fn [t] (edited t #"\bAa\b" "BB"))
+      lone (edited t #"(?i)\\ud800" (str/re-quote-replacement "\\ud801"))
       n (atom 0)
       ;; the forms as read, each mark's 32-bit one; a text's marks replaced by those, written as W writes them
       ms (into {} (for [x (full/positioned (read-string (str "[" t "\n]")))]
@@ -191,11 +194,12 @@ cat > "$k/kept.ae" <<'X'
            (and (str/includes? e "BB = ") (str/includes? e "class BB") (not (str/includes? e "Aa")) (str/includes? e "int  two() { return   2; }"))
            (binding [full/*fault* "hash32"] (= java (pr (hash (edit t)))))
            (and (not= java anew) (str/includes? anew "Aa = ") (not (str/includes? anew "return   2")))
-           (and (str/includes? anew-e "BB = ") (not (str/includes? anew-e "Aa")))))
+           (and (str/includes? anew-e "BB = ") (not (str/includes? anew-e "Aa")))
+           (and (not= lone t) (boolean (re-find #"(?i)\\ud801x" (pr lone))))))
 (flush) (System/exit 0)
 X
 ae "$k/kept.ae" "$k/full/T.ae" "$k/src/T.java" "$k/out" > "$k/kept.out" 2>&1
 s=$(tail -1 "$k/kept.out")
-judge "mode :full: as read; Aa edited to BB; the mutant's old text; old marks printed anew, as read and edited: $s" \
-  "$([ "$s" = "true true true true true" ]; echo $?)"
+judge "mode :full: as read; Aa edited to BB; the mutant's old text; old marks printed anew, as read and edited; a lone surrogate edited: $s" \
+  "$([ "$s" = "true true true true true true" ]; echo $?)"
 judges_end
