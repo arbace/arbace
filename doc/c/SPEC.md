@@ -2664,7 +2664,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   handler-leaves-run; crt gave it to the sender, a named limit till crt-fifo-1223), a child's end's the thread's that made the child
   (do_notify_parent; signal-first-run): no other thread takes it from the process's queue then, and one that waits for its vfork child takes it
   at the child's end. A default action that ends the program does not while the thread asked waits for the signal (`real_blocked`: SIGTERM in a
-  `sigtimedwait`). A named limit: a second signal while the first asked waits for its vfork child, which Linux gives to another thread, waits too.
+  `sigtimedwait`). A named limit: a second signal while the first asked waits for its vfork child, which Linux gives to another thread, waits too. A host signal (`Wake`) that comes while every thread waits interrupts the one with the earliest deadline, a
+  poll's and select's looks among them.
   The limits (the reviews of 52a10acebd): a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks
   the application's signals around `clone` and whose new thread sets its creator's mask itself before any signal can reach it
   (thread-create-pending-run passes with the task's mask left empty: f5b); rv64i's and a64i's threads keep their own mask in
@@ -2731,9 +2732,13 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept.
   It stops the thread that made it alone, and is a process of its own: descriptors, actions, pending signals, directory, limits and umask are an object each thread
   points to, put in place when the baton passes to it (crt/spawn's process; c-silent-3-1223, vfork-threads-run: built as recommended, not
-  ruled). A signal sent meanwhile to the thread that waits is delivered as its `clone` returns. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
+  ruled). A signal sent meanwhile to the thread that waits is delivered as its `clone` returns. The child has an id of its own (`getpid`, `gettid`; `getppid`
+  is its parent's), so a signal it sends its parent, by `kill`, `tgkill` or `sigqueue`, is its parent's: that one's action, mask and queue, taken at the
+  child's end, a default action's end of the program too (vfork-signals-run; crt-wait-1224: built as recommended, not ruled). The id is the one `clone` returns when the
+  child exits; after an `execve` that is the host process's, another number: a named limit. musl's `raise` and `abort` read the thread's id from its descriptor, which in a
+  vfork child is its parent's, as on Linux. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
   going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
-  the program (a child's `kill` of its parent: `getppid` answers 1).
+  the program (an exec'd child's `kill` of its parent: the program's own `getppid` answers 1).
 - **Answers of the process and the host** (crt-silent-1223; each was given in silence, the call answering as if done):
   the auxiliary vector musl's start reads (`getauxval`) holds the four ids, `AT_SECURE`, one program header (`PT_GNU_STACK`'s, ci's program having no image),
   the page size, 16 random bytes and `AT_EXECFN`, the name run, no `AT_HWCAP`, `AT_CLKTCK`, `AT_BASE` or `AT_SYSINFO_EHDR`; `getresuid` and `getresgid` give the
@@ -2758,7 +2763,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `mknod`, and an open waited on the host, `O_NONBLOCK` or not, with every other thread stopped): a reader waits for a writer and a writer for
   a reader, the other threads running, one of which may be the other end's; a signal ends the wait (`EINTR`, or made again under `SA_RESTART`)
   and leaves no end open; with `O_NONBLOCK` a reader is there at once and a writer without a reader is `ENXIO`; `O_RDWR` never waits. The host's own open never
-  waits, crt looks again as `poll` does, every 5 ms at most, the other threads running meanwhile (wait-baton-run): a writer that waits is not yet a writer for another process's `O_NONBLOCK`
+  waits, crt looks again as `poll` does, every 5 ms at most, the other threads running meanwhile (wait-baton-run; a call that waits holds its open file for its length, whoever closes the descriptor:
+  wait-closed-run): a writer that waits is not yet a writer for another process's `O_NONBLOCK`
   reader, and does not see a reader that comes and goes between two looks; a reader's open takes bytes that a writer now gone left (another reader
   has the FIFO open) for a writer, where Linux waits for the next one: the host tells a reader opened with `O_NONBLOCK` of neither; the descriptor's number is taken at the open's end, not at its
   start. A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a

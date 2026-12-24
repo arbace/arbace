@@ -26,7 +26,8 @@ exit was the child's). The running thread's is the one in place in Sys, exchange
     ^{:tag (array 16 (array 2 uint64))} rlims
     ^uint32 umask
     ^{:tag (* process)} up
-    ^{:tag (* forkState)} by))
+    ^{:tag (* forkState)} by
+    ^{:tag int :doc "pid is a named vfork child's own (NameChild); 0: sysPid, the program's.\n"} pid))
 
 (go/type forkState
   "forkState is what a vfork child's thread keeps of the thread that made it, which waits: its process, signal mask, own pending
@@ -131,7 +132,12 @@ start and end. The host process's umask is the one in place's.
 (go/method waiting "waiting is the state of t's thread in the process in place while a vfork child runs on it (nil: t is a thread of that process,
 or of another): a signal for it is kept there until the child's end.
 " ^{:tag (* forkState)} [^{:tag (* Sys)} s ^{:tag (* Task)} t]
-  (when (or (== t nil) (== (.procOf s t) (.-proc s)))
+  (when (== t nil) ; before the first clone: the program's one thread, signalled by the child running on it (upward)
+    (for [p (.-below s)] (!= p nil) (set! p (.-up p))
+      (when (and (!= (.-by p) nil) (== (.-of (.-by p)) (.-proc s)))
+        (return (.-by p))))
+    (return nil))
+  (when (== (.procOf s t) (.-proc s))
     (return nil))
   (for [f (.-fork t)] (!= f nil) (set! f (.-up f))
     (when (== (.-of f) (.-proc s))
@@ -140,6 +146,64 @@ or of another): a signal for it is kept there until the child's end.
 
 (go/method InChild "InChild is whether the running thread is a vfork child.\n" ^bool [^{:tag (* Sys)} s]
   (.-inChild s))
+
+(go/method Pid "Pid is the running process's id: the program's, or a named vfork child's own.\n" ^int [^{:tag (* Sys)} s]
+  (pidOf (.-proc s)))
+
+(go/func pidOf "pidOf is p's id (nil: the program's).\n" ^int [^{:tag (* process)} p]
+  (when (or (== p nil) (== (.-pid p) 0))
+    (return sysPid))
+  (.-pid p))
+
+(go/method NameChild "NameChild gives the vfork child just begun an id of its own, its thread's too (ci's; crt-wait-1224: it had its parent's, so a
+signal it sent its parent was its own). It is what ChildExited gives; an execve's is the host process's, another number: a named limit.
+" [^{:tag (* Sys)} s]
+  (inc! (.-nextFake s))
+  (set! (.-pid (.-proc s)) (+ 900000 (.-nextFake s))))
+
+(go/method above "above is the process of the id pid that the vfork child running is a child of, or its parent is; nil for none.
+" ^{:tag (* process)} [^{:tag (* Sys)} s ^int pid]
+  (when (or (not (.-inChild s)) (== (.-pid (.-proc s)) 0))
+    (return nil))
+  (for [q (.-up (.-proc s))] (!= q nil) (set! q (.-up q))
+    (when (== (pidOf q) pid)
+      (return q)))
+  nil)
+
+(go/method upward "upward is send, a signal's, made in the process q, one above the vfork child running: q's actions, its masks and its queues, the
+child its sender. The thread that waits there takes the signal at the child's end (waiting).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* process)} q ^{:tag (func [] [int64])} send]
+  (let [own (.-proc s)]
+    (set! (.-below s) own)
+    (.enter s q)
+    (defer ((fn []
+              (.enter s own)
+              (set! (.-below s) nil))))
+    (return (send))))
+
+(go/method threadOf "threadOf is the thread of the id tid that a signal is sent to, the process it is a thread of, and whether there is one: a named vfork child's
+own thread has its process's id, and any other id is a thread's above it.
+" [^{:tag (* Sys)} s ^int tid] :results [^{:tag (* Task)} t ^{:tag (* process)} q ^bool ok]
+  (when (and (.-inChild s) (!= (.-pid (.-proc s)) 0))
+    (when (== tid (.-pid (.-proc s)))
+      (return (.curTask s) (.-proc s) true))
+    (for [p (.-up (.-proc s))] (!= p nil) (set! p (.-up p))
+      (when (or (== (.-pid p) tid) (and (== (.-pid p) 0) (.IsThread s tid)))
+        (when (!= (.-pid p) 0)
+          (return (.curTask s) p true))
+        (return (.taskOf s tid) p true)))
+    (return nil nil false))
+  (return (.taskOf s tid) (.-proc s) (.IsThread s tid)))
+
+(go/method sendThread "sendThread is tkill's, tgkill's and rt_tgsigqueueinfo's: sig for the thread tid, of the process tgid (0: any), with the si_code code and the
+siginfo info (nil: sender's); -ESRCH for none.
+" ^int64 [^{:tag (* Sys)} s ^int tgid ^int tid ^int sig ^int32 code ^{:tag (* (array 4 uint64))} info]
+  (let [(values t q ok) (.threadOf s tid)]
+    (when (or (not ok) (and (!= tgid 0) (!= tgid (pidOf q))))
+      (return (- eSRCH)))
+    (when (== q (.-proc s))
+      (return (.signalTask s t sig code info)))
+    (return (.upward s q (fn ^int64 [] (.signalTask s t sig code info))))))
 
 (go/method ForkBegin "ForkBegin enters a vfork child, on the calling thread: a process of its own, given copies (each description's
 reference counted once more) and no pending signal, as copy_process: an action the child sets discards none of the parent's
@@ -180,8 +244,10 @@ and the calling thread's own state back.
     (set! (values @own @codes @oents) (values (.-own st) (.-codes st) (.-ownents st)))))
 
 (go/method ChildExited "ChildExited records a vfork child that exited before its exec: a pid wait4 answers with code.\n" ^int [^{:tag (* Sys)} s ^int code]
-  (inc! (.-nextFake s))
-  (let [pid (+ 900000 (.-nextFake s))]
+  (let [pid (.Pid s)]
+    (when (== pid sysPid)
+      (inc! (.-nextFake s))
+      (set! pid (+ 900000 (.-nextFake s))))
     (let [c (addr (lit childProc :done true :status (<< (bit-and code 0xff) 8) :pid pid :end (make (chan bool)) :code 1 ; CLD_EXITED
                        :info (lit (array 4 uint64) (conv uint64 pid) (conv uint64 (bit-and code 0xff)))))]
       (.child s pid c)
