@@ -1532,8 +1532,9 @@ through `c2r_rt::Unaligned<T>`, a `#[repr(C, packed)]` struct of the one field: 
 and in order. **A named limit:** its alignment is 1, so the machine may make the access in parts; Rust has no stable unaligned volatile
 access. A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
 (`int *q = &p.v; *q`, READ_ONCE(p.v)'s cast) is neither refused nor split, volatile or plain: its type says it is aligned. C leaves the
-pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). **A gap, older than this:** a pointer to a type GNU's `aligned`
-lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C, and c2r prints it as an aligned one's access, plain or volatile.
+pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). A pointer to a type GNU's `aligned`
+lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C: since c2r's `una?` it goes through the same
+`c2r_rt::Unaligned<T>` (test/core/kernel/c2r-lowered.c).
 
 **Go (cf2g, cgo).** A plain access: Go has no volatile. ci's programs run one goroutine at a time and take no asynchronous signal, so
 no run can tell; CR4b-Q16 (a) keeps a volatile Go variable's read where C names it alone. A program of two OS threads would need

@@ -34,6 +34,9 @@ key() { ( set +u; cpr_live() { return 1; }; cpr_gcc() { return 1; }; cpr_clang_l
 key > "$t/key.hole"; cp "$full/$h" "$own/$h"; key > "$t/key.whole"; rm -f "$own/$h"
 [ "$(diff "$t/key.hole" "$t/key.whole" | sed 1d)" = "< nowhere-$h	$hole" ] \
   && /bin/grep -q '^route  auto' "$t/key.whole" && ok "the runtime's key names the hole, and nothing of it once the header is here" || bad "the runtime's key: $(diff "$t/key.hole" "$t/key.whole" | head -3)"
+# (and one of C's list alone, so that C's list cannot be left out of the key's lines unseen)
+ph0=$(awk '$2 == "/usr/include/pcre2.h" {print $1}' "$t/c.pins"); mv "$own/$ph0" "$t/pcre2.keep"; key > "$t/key.chole"; mv "$t/pcre2.keep" "$own/$ph0"
+[ "$(diff "$t/key.chole" "$t/key.hole" | sed 1d)" = "< nowhere-$ph0	/usr/include/pcre2.h" ] && ok "the runtime's key names a hole of C's list" || bad "C's list in the key: $(diff "$t/key.chole" "$t/key.hole" | head -3)"
 
 # a list cut short is no list: a write that fails, the last pin of a file with no newline at its end; and a copy is held to its pin
 ! c_lib_held "$pins" > /dev/full 2> "$t/full.err" && ok "a list that cannot be written fails" || bad "a list on a full disk: 0"
