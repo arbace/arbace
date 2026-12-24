@@ -2897,3 +2897,132 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **How it was read:** a non-author wrote 121 programs against g++ and main, in three rounds. Earlier heads refused right programs that main takes; those are cured, with rows. One answer is lost against main and left for the second branch: `explicit(…)` over a pack that the definition calls otherwise is judged false for <int, long> in a requirement; the call itself is right.
 - **Run:** all 203 samples and the six whole headers at b8b58f824d (200 keep their forms, the three changed ones equal g++ at -O0 and -O2); 108 g++.dg files its later commits touch, no row changed; after the last commit, c0d11af49f, the four samples and the files it can touch, and the compile check (45 sources, 0 failed). **Not run:** the C++ runtime built with it, the whole of g++.dg at this head.
 - **Open, on main too and silent:** a derived class's own template beside `using A::f` is run for a plain `A` object (r5/x3); `B b = &i` takes an explicit constructor template (r4/e3c). Both, with the next library headers, are on cpp-headers-2-1224.
+
+## 2026-12-24 02:00 UTC: LLVM modules read directly say what the road through C says; NaN tests and float constants as gcc and LLVM have them (llvm-direct-cures-1223)
+
+- **Address spaces:** a module that names an address space whose pointers are not 64 bits wide is refused by name under any layout, also when only an attribute names it; a getelementptr's index width comes from its base's address space alone.
+- **Constants:** the direct road reads LLVM 23's spellings of NaNs and infinities, and keeps a float NaN's own bits (the road through C had quieted them). A decimal for a float is rounded once to the nearest float on both roads; only one that overflows or underflows is refused, as LLVM's own parser does. The branch's first form had refused every inexact decimal, six torture modules among them: found by its reader, cured.
+- **C's `__builtin_issignaling`** exists now, for float, double, `long double`, binary128 and the decimals, by the value's bits as gcc 15.2 expands it; 60 encodings of the extended format held against gcc's answers. `__builtin_isnan` and `issignaling` of constants fold, so a file-scope array bound may use them, a cast NaN quieted as gcc does.
+- **A refusal had been dropped silently:** when C's link refused a module on the composed road, the comparison said nothing of it; it is a named problem now, with a control.
+- **Rows:** builtin-issignaling, builtin-classify-bound and builtin-classify-conv in ci-run, each with gcc 15.2's line; two files gcc refuses; eleven LLVM fixtures, each failing first.
+- **Read by three non-authors on the Mac,** in turn. The last checked the rounding against an exact oracle, 31 of 31. Left for x87-inf-1224: a decimal whose exponent passes 32 bits crashes both roads (LLVM calls it an underflow); a NaN cast twice or negated in a file-scope bound is refused where gcc folds it.
+- **Run on arm64:** at cf8a2c5e7e the direct road's scoped set, 151 ok, 2 failed; six torture modules lowered, one of them checked by eval and AOT; the classify rows, the two refused files, the compile check. At f4964a159a builtin-classify-conv. **Not run:** the whole LLVM corpora, amd64.
+- **The two failures are one module, tx-O0.pr39228,** which no record holds. Its multiplication is right; `__builtin_isinfl`, called through a declaration without parameters as clang writes it, reads a `long double` as 0 and says no, silently, and so do isnanl, finitel and signbitl. Older than this branch; the cure is x87-inf-1224's.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 02:03 UTC: OCaml's typer: two more verdicts as ocamlc's (oi-class-2-1224)
+
+- **A right program was refused:** in `type t = { f : 'a. ('a list as 'r) -> 'r; g : 'b. ('b array as 'r) -> 'r }` each label's type is an annotation of its own, so the two `'r` are two names.
+- **A wrong one was accepted:** in `< m : 'a. ('a list as 'x) -> 'x; k : 'x >` the variable leaves its scope.
+- Both were so before oi-class-1223 too; its reader found them. Five rows.
+- **Read by a non-author:** 197 programs, 192 verdicts as ocamlc 5.5.0; the other five are the existential that leaves its match, open and named in TYPER.md §35. A phrase of OCaml's own error_messages test is refused now, as there.
+- **Run at e15cbcadde:** the typer's rows, 275 of 275; the object programs, 131 of 133 with two recorded differences; the compile check, 0 failed.
+
+## 2026-12-24 02:10 UTC: Machine programs say for themselves that their signal frames are the machine's (mach-lua-1224)
+
+- **What was wrong:** ci took any function named `mach$signal` for a lowered machine program's and gave its handlers the machine's rules. A C program may give a function any name by an asm label: its handler then ran once for three signals, and the signal stayed blocked.
+- **Now the lowering writes a command, `(framed N)`,** the core's operation mach.framed (dialect mach, version 7), where N counts the machine program's functions. ci refuses, by name, a unit that has the signal functions and no command (made before version 7: lower it again), and a program that has other functions beside the N; the link of units refuses the same. An executable of the core's own refuses such a unit by name.
+- **Read by a non-author on the Mac,** who found the two silent gaps: an old unit without the command, and machine code linked with C. Both are refusals now, with controls. The last commits after the reading are read by me: refusals alone.
+- **Run:** asm-label-framed.c, interpreted on amd64 and interpreted and compiled on arm64, as gcc; the signal rows and controls at the last head, amd64 25, arm64 16, riscv64 17 judged, 0 failed, against the recorded reference; before the two refusals, arm64's 26 rows on the processor itself. The units' sample, 24 judged; the compile check, 77 sources, 0 failed. **Not run:** the machine tables whole.
+- **To know:** a unit lowered before this must be lowered again; ci says so.
+
+## 2026-12-24 02:10 UTC: Rust's front end: coercions, constants as patterns and calls through Fn as rustc has them (rust-front-diff-3-1223)
+
+- **Silent faults cured,** each found by comparing the front's MIR with rustc's on random and written programs:
+  - `Box::new(1)` put into a `Vec<Box<dyn Debug>>` stayed a `Box<i32>` in the trait object's place, main too;
+  - a program's own constant named MAX or MIN, as the end of a range pattern, was the integer type's;
+  - calling a boxed function called and moved the box itself; behind an Rc or a guard too.
+- **Refusals cured:** constants of any shape as patterns (`u8::MAX`, an enum's, a struct's, an array of literals), statics made by a const fn, functions merged from two arms, breaks with a value, std's functions as Fn, `x += y` of an integer whose type is known only later.
+- **The check grew:** 318 bodies of std-rows equal rustc's MIR (153 before), 21 planted faults, each seen; rust-diff has four more families, by name alone. `--record` fails when rustc refuses the file.
+- **Read by a non-author,** the whole branch in four rounds; its F1 to F4 and G1, G2 are cured.
+- **Still wrong, main the same, silent:** `let x = Default::default(); let b: Box<dyn Debug> = Box::new(x)` takes the trait object as x's type; `Rc<RefCell<S>>` where `Rc<RefCell<dyn T>>` is expected keeps a thin pointer. Both are rust-front-diff-4-1224's, the second cured there. A generic function made a pointer from a local stops with a message.
+- **Run at 093a48a93b:** std-rows, eleven probes run and printed as they must, the compile check (64 sources, 0 failed). **Not run:** rust-front essential, which the final proofs owe; the random families' whole ranges.
+
+## 2026-12-24 02:10 UTC: C to Rust: function names as values, and wide bit-fields at their own width (c2r-left-2-1223)
+
+- **Function names:** where no type stands around it (an arm of a conditional, a let without a type, a bound, a variadic argument) a function's name is cast to the pointer type. rustc had refused it, and through `...` it had passed garbage, silently.
+- **Bit-fields over 32 bits:** arithmetic is computed at gcc's own N-bit type; before, at the 64 bits of the declared type, silently wrong. One shape gcc has and ci has not yet is named in its fixture and comes with c-silent-4.
+- **Still wrong, silently:** narrower fields of 64-bit types, in C to Rust and C to Go; c2r-bits-1224 and cgo-layouts-1224 cure them.
+- **c2r-idiom's whole run had failed on main** for five rows of earlier landings; three of them had records and no place in its list. All five are recorded here, the check itself was not run whole again.
+- **Read by a non-author** at 5367c5a83f, nothing to cure; the merges after it by me.
+- **Run:** the compile check at 5367c5a83f and, for c2r, at a3cf1133a8; five fixtures by rustc, debug and -O, equal to gcc but for that one shape; ten idiom programs as recorded; the Rust crop's round trip of ten files for the printer's change. The control fn-bare, whose row was corrected, run once more: its program ends by a fault instead of ci's answer, as it must. **Not run:** c2r-sample whole, c2r-tools, the probes of shared mutability (stopped to free the lock).
+
+## 2026-12-24 02:22 UTC: The gate's own tests, run once at main, and two reds cured (sweep-1224)
+
+- **All 70 tests of test/gate and test/bin that no step had run lately** were run at 21632b1678, four at once: 69 passed.
+- **The red one, gate-reads-test:** the step gate-tests read 11 files that it did not declare (two object judges and two data files, brought in by core-cures-test). Declared now, in steps.edn and in loads.edn; checked by tracing that one test. The hour-long test itself was not run again.
+- **A second red, outside those 70:** test/cpp/selftest library-headers failed six rows in every checkout without a kept C++ tree, so in a fresh clone too: it named a directory it had removed. Cured, passes without one.
+- Read by me: declarations and one line of a test, no code.
+
+## 2026-12-24 02:22 UTC: crt: a vfork child's own fault ends it alone, and a running child is a child for wait (crt-wait-2-1224)
+
+- **A fault in a running vfork child** (a bad address, a division by zero, a trap, a call of an address that is no function) ends the child alone, as on Linux; it had ended the whole program. What ci does not run still ends the program by name.
+- **waitpid of another thread** gets a child made after it began to wait, and sees one that still runs: 0 under WNOHANG, its status at its end; both had been ECHILD or a wait for the older child.
+- **SIGTSTP, SIGTTIN and SIGTTOU** sent to the child are ENOSYS by default as SIGSTOP is; they had ended it. A named limit, as is a short read after a second reader's bad buffer.
+- **Rows,** each failing before: wait-any-new.c, and new cases in vfork-signals.c and wait-closed.c, all as gcc's program does on Linux.
+- **Read by a non-author on the Mac** up to 40e399bfd0, which found the invisible running child; the commit that cures it read by me.
+- **Run:** at 40e399bfd0 on arm64 the 56 rows on signals, threads, waits, faults and spawns, all pass; at 54617691cf on amd64 ten rows interpreted and compiled, and three mutants, each caught. **Not run:** ci-run whole at this head.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-24 03:10 UTC: The JVM class files' random programs: invokedynamic and uninitialized objects (class-diff-2-1224)
+
+- **Two new families of random class files:** `indy` (invokedynamic with every kind of static argument, call sites at joins and loops, ten failing bootstraps, string concatenation) and `uninit` (objects not yet constructed across branches, loops and handlers; nine shapes the verifier refuses). 200 programs, run by the pinned Java 26 on this host and by the core's evaluator on the Mac.
+- **Found and cured:** a constant made by ConstantBootstraps as a bootstrap's static argument was asked of a class stage 0 lacks (45 events); a concatenation recipe given too many constants was taken (8). The reader's review found the first cure too narrow for class files the generator does not make: the bootstrap matched by name alone, a field found only when public. Now one resolution serves both ways to such a constant, as the JVM's: by descriptor, arity, type and access, a subclass's protected access included, with Java 26's own messages as expected values.
+- **The judge got controls of its own:** a known difference forgives only its own kind, a program printing nothing on both sides counts nowhere, a floor on rows equal by value; each rule fails under its own mutant.
+- **The 200 at the end:** 113 pass, none faulty; 19 refused by name (a ConstantCallSite subclass, which the Go build cannot extend); 68 differ only by this host's three named readings of error classes; 4 rows with a NaN's payload, named, not cured. Java's verifier refuses 207 planted uses; the core has no verifier, so those events are counted and masked.
+- **Two constructors** (NoSuchFieldError and BootstrapMethodError with a message) are missing from the running stage 0 and come with the next seed; until then the core gives their superclass, under the named reading.
+- **Built as recommended, not ruled by the user:** HotSpot, not the JVM crop's runner, checks these generated programs; the NaN payload rows are known, not faults.
+- Read by a non-author three times. Run on arm64: `class-diff --kept` and `--planted`, jvm-eval's programs with 50 controls. **Not run on amd64;** after the cures only the programs they touch ran again.
+
+## 2026-12-24 03:16 UTC: Clojure's constants keep their classes on the core's road (clj-constants-1224)
+
+- **What was wrong, in silence:** a number the reader makes as another than its text says (`#=(int 1)`, a Short, Float or BigInteger inside a vector, map, set, record or metadata) became a Long or a Double on the core's evaluators: its text is equal and prints the same, its class was lost. Found by clojure-diff's random programs.
+- **Now** a constant's text is kept only when it reads back with every class in it; else the constant is built by operations, as one holding a pattern is. No unit's form changed; of the 59 namespaces the emitter's check compiles, three moved, each holding such numbers.
+- **The reader's four finds, cured:** an empty list with a boxed number in its metadata threw; `:line` and `:column` inside a def's metadata were taken for the analyzer's; a list built by operations was no list to `list?`, and `pop` threw; a Float constant that is an infinity was refused by the emitter.
+- **Its price, in the SPEC:** a table so built is made anew at each evaluation on the core's evaluator, about 34 ms for 2,000 entries with an Integer each; `identical?` of it from two calls is false there. **Known, held to its line:** `:line` and `:column` of a quoted list's metadata are Longs there.
+- **Run on amd64:** the 43 kept programs on four roads against the JVM's recorded rows, the judge's controls and twelve mutants, each making its difference; the compile check of both namespaces, 584 classes, 0 failed (the new narrow check's first pass: 74 s, 2.3 GB, against 5.4). Builds' time was not measured. Still open, on branches of their own: metadata of empty collections in compiled code, and the differences that random programs with fresh seeds have found since, which are being read.
+
+## 2026-12-24 03:23 UTC: Native code: many small slabs of memory without a slow path (native-windows-1223)
+
+- **What was slow:** native code reaches memory through two windows onto the program's slabs. Lua's benchmark keeps its live objects in some ninety small mappings of musl's allocator, so nine in ten accesses went back to the evaluator: 1,705,132 steps in one benchmark.
+- **Now 101,095 steps,** by three changes, none of which touches the fast path: small anonymous mappings lie side by side in one reservation, neighbours of equal protection are one slab and holes are filled first, as Linux does (`CI_MMAP_APART=1`: apart, as before); a thread's windows stay from one entry of its native code to the next; copies, fills, atomics and wide accesses ask the two spare windows too.
+- **Rows:** mmap-side-by-side.c and mmap-hole-past.c in ci-run, equal to gcc's; native-slabs.c holds each cure by a count of steps, and each control, the same without its cure, must have over 500. The windows' templates on both processors against the meaning: amd64 128,186 points, arm64 123,887, none wrong, all 34 controls caught on each.
+- **Read by a non-author,** two findings, both faults: a hole past the reservation's end was taken (status 70), and two shared mappings side by side had become one object. The merge's four hunks and the last commit were read by another.
+- **The native floor moved, each line by name:** wasm-flat on amd64 falls (99 to 89 steps, 223 to 185, 61 to 51); its simd line rises by 2 (a NaN's conversion, by op-fcv-1223); cpp-diff's rises from 106 to 146, its unit having grown from 152 to 219 lines. That last line was missing in main, so main's core-kernel-cpp-diff was red until now. Three more fell with native-calls-1223 and are renewed: complex_add-f32 from 646 to 500 steps, wasm-flat's `more` to 263, `deep` from 726,300 to 21.
+- **flat-diff's planted fault `eval+add-sub int-10` is held by its length now.** Its wrong output is the program's own memory, whose bytes moved with c-silent-3-1223's longer start-up vector. Main without this branch was not run for it.
+- **Run on amd64:** native-sample whole at 44fec71f10, 485 judged, one failed (spin, main's fault, cured by prov-origins-1223); at the merged head 9961c9761b slabs, templates, spin, yield, entry, known, regs, depth: 0 failed; c-diff's and cpp-diff's kept programs; on the tree merged with main (5e97f232d9), where native-windows and crt-wait meet for the first time: spin 32 and yield 90 judged, 0 failed, and ten programs of waits, vfork, FIFOs, signals and mappings, with the mappings side by side and apart; flat-diff's kept programs at 73cdec1760; the compile check of the four namespaces, 1,613 classes, 0 failed. **Not run:** 23 of the 48 faults planted into wasm-flat; ci's corpus and flat-sample whole; mlir-flat's and wasm-flat's checks again after their renewed floor lines; arm64's floors and native-sample at this head (the Mac's, next).
+- No memory figure was taken for the 256 MiB reservation.
+
+## 2026-12-24 03:31 UTC: Native code: a loop that leaves the image on every turn lets other threads run (native-poll-1224)
+
+- **What was wrong, on main:** a native loop gives way after 16,384 turns, but the count began again at each entry into native code. A thread spinning on `while (!stop) feclearexcept(63);`, or on any loop that calls out of the image each turn, never let another thread or a signal's handler run: the program hung. The evaluator was right. Found by the reading of the floating-point flags' branch.
+- **Now** each such exit takes 3 off the next entry's count while a thread or a timer could run, so the loop gives way after some 5,500 turns, in the worst case after 0.05 to 0.2 seconds. Go code alone: no template and no image's text changes.
+- **Rows** `e` and `g` of spin-atomic.c, each with a control that puts the fault back. Run on amd64: the spin group 42 judged and the yield group 90, 0 failed. On arm64 the hanging program ended in 0.29 seconds with the patch laid on another branch; the two groups there are still to run.
+- **Cost** of a turn that leaves the image, best and median in ns: 214 and 294 before, 212 and 307 after without a thread; 82 and 136 before, 92 and 140 after with one, on a loaded host where one binary alone varies more. Measured before the last change and the merge, not again.
+- Read by two who did not write it. Built as recommended, not ruled by the user.
+
+## 2026-12-24 03:46 UTC: LLVM's direct road: a difference from the composed road fails the check (judges-a1-1223)
+
+- **What was blind:** the check lowers each LLVM module by two roads and compares the results function by function. A difference was printed and the check passed all the same.
+- **Now a difference passes only when it is recorded** in test/core/kernel/llvm-direct-bar.tsv with its count and its class; a module the composed road refuses is recorded with the whole text of the refusal; a recorded row that no longer happens, or that a whole run didn't reach, fails as stale. The list has one row: llvm-composed-link.ll, whose composed link lacks `__builtin_powi`.
+- **Names LLVM makes up** (`%12`, `%add12`, `@.str.3`) are compared as one name, so an unrelated change does not move a row; intrinsics' and types' names are compared whole. Not told apart, and named in the SPEC: a source's own name ending in digits, `%x1` from `%x2`.
+- **Controls:** 21 on the list and 7 on the comparison of names. The readers, two who did not write it, found the first rule too coarse and the second too wide; both times the wrong acceptance is a row now.
+- **Run on arm64's host:** the check's fixtures and mutants, two modules of the corpus, the compile check of the namespace, 0 failed. **Not run:** the corpora whole, where a difference that was only printed until today will fail by name; its row is written then.
+- For the record, from the same host and the judges' earlier branches: llvm-native's four real controls right (2,429 functions native, none refused); native-sample whole on arm64 at judges-named-3-1223: 477 judged, 1 failed (spin, since cured by prov-origins-1223).
+
+## 2026-12-24 04:05 UTC: C: a bit-field's own type, which alignment counts, constant static initializers; C++: #pragma pack in every file (c-silent-4-1223, with cpp-pack-1223)
+
+- **Bit-fields:** a field narrower than its declared type has a type of its own width, as in gcc, and so has what is computed from it (`~s.b`, `(s.b - 3) * 2`, a switch's cases, typeof, _Generic). ci had computed at the declared type, silently wrong. c2r-nbit-nested.c, kept out of c2r's sample until ci had this, is in it now.
+- **Alignment:** `int * [[gnu::aligned(16)]] p` had lost its attribute; where a typedef or a type name has several `aligned`, the last of the first place written counts, as in gcc; ci took the last of all.
+- **Static initializers:** `static unsigned v = f(1);` was taken and the call run at the load; it is gcc's error now. Silently wrong before, and cured: `static char s[4] = (char[4]){"abc"};` and `char a[4] = str;` held an address for their bytes; `const auto k` lost its const; `1 << 2.5f` and `p <<= 1` of a pointer were taken.
+- **#pragma pack in C++** counted in the main file alone; a header's was lost, silently, and it never reached a base class or the table pointer. Both as g++ now. `#pragma GCC error` and poison are errors; `#pragma weak` of an undefined name and redefine_extname are refused by name.
+- **C++ layouts,** wrong on main and silent, four of them in compiled programs: an empty class of alignas(8), members after a [[no_unique_address]] member with a virtual base, and which classes are PODs. Of 5,208 random assertions 3 are still wrong (1,724 on main): a [[no_unique_address]] member of one large class, the cause not found.
+- **Still wrong, silent, main the same:** a variable of a wide bit-field's own type, `typeof(s.b + 0) t`, has the declared type in c2r and cgo (c2r-nbit-typeof.c, in no list); a pointer with a floating operand or another pointer (`p - 1.5`, `p + q`, `p < 1.5`) is taken where gcc refuses; a C++ reference bound to a packed member elsewhere than in a call's argument.
+- **Differs from gcc by name** (doc/c/SPEC.md): taken here, `sqrt(-1.0)`, `100 / __builtin_strlen("")` and a `_Bool` from an object's address the second time (gcc takes only the first); refused here, a comma as a condition, `gp == gp`, `sizeof(int[ci])`.
+- **Read by non-authors:** cpp-pack in full at 69a14a5d63; c-silent-4 at d2a6f32079, where the reader found that a const array with a list ended c2r and cgo (cured), and by me up to 2cf120c2cc. The commits after, e381d3201f with the `_Bool` rule, by the main session, with twenty forms against gcc.
+- **Run at the joint tree 31ba742ee2 (the head after it changes fixtures, a record and SPEC.md alone):** the compile check of the 11 changed sources, 0 failed; 5 rows compiled; c2r's Rust for 15 fixtures by our front and by rustc, debug and -O3, equal to ci's, bit-fields over 32 bits among them, but for the typeof line named above; 8 fixtures of cgo, bit-fields and constants, each run equal to ci's (the command still ends red on go vet's known "redundant and" in c-diff-kept.c, cured on cgo-layouts-1224); the 8 samples that cpp-shared-ptr added to the C++ generator, and layout-attrs, generated as recorded.
+- **Run before the last cure and merge:** 136 programs interpreted, 135 as recorded; the one failure was the `_Bool` rule, cured, and passes with its two neighbours. 98 of 99 dg files, the last one's wording corrected and not run again; 5 programs by both routes of the forms; g++.dg's 219 files that hold a pragma or an attribute, as recorded, on cpp-pack's own tree.
+- **No false refusal** in 360 of our own C programs, 79 and 206 files of gcc's torture tests and 11 lowered units, and 680 of the other C corpora, 21 of those unread (preprocessor tests, or a header or macro from outside is missing); musl's own sources not swept again. The first sweep had skipped 31 of our own programs without a word, and one of them was the failure above.
+- **41 and 27 mutants,** each caught, and 8 more of the `_Bool` rule.
+- **Not run:** cgo-sample whole; the C corpora and C++'s samples whole; the C++ runtime's units; arm64, where an atomic load of an under-aligned object differs from gcc's.
+- Built as recommended, not ruled by the user. musl's forms key moves once (be8556b2), its new forms are published.
