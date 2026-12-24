@@ -21,7 +21,8 @@
                                      then 'main PACKAGE'; a module that does not compile: 'error TEXT' and exit 4
     compile-server                   the host's compiler for a compiled program's run: requests MODE TAB FILE TAB
                                      BYTES NEWLINE SOURCE on stdin, answers BYTES NEWLINE TEXT on stdout"
-  (:require [arbace.python]
+  (:require [arbace.python.libpatch :as libpatch]
+            [arbace.python]
             [arbace.python.ir :as ir]
             [arbace.string :as str])
   (:import [java.io File]
@@ -925,11 +926,19 @@
                            (recur more seen out)
                            (let [source (slurp mf)
                                  text (compile-text "exec" mf source)]
-                             (if (str/starts-with? text "{")
+                             (cond
+                               ;; a copy of a module of Lib that pyi patches, under another name: its code is registered under the
+                               ;; text's key, which is Lib's own module's too, and of two the last wins: Lib's ran unpatched
+                               ;; (memo-sweep-2-1224). Left to the run, as arbace.python.run leaves it out of its cache
+                               (and (str/starts-with? text "{") (libpatch/withheld? "exec" mf source) (not= libpatch/*fault* "ahead"))
+                               (do (println "module" m mf "-" "withheld: a patched module's text under another name")
+                                   (recur (concat more (wanted (read-string text) m (some? pdir))) seen out))
+                               (str/starts-with? text "{")
                                (let [[nm st] (emit-module text (aot-key "exec" source))]
                                  (println "module" m mf nm st)
                                  (recur (concat more (wanted (read-string text) m (some? pdir))) seen
                                         (conj out nm)))
+                               :else
                                (do (println "module" m mf "-" "refused:" (first (str/split-lines text)))
                                    (recur more seen out))))))))))
           nms (distinct (cons main-nm mods))

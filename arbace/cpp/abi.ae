@@ -134,7 +134,8 @@
     :enum (size-align (underlying t))
     ;; (cpp-rt-own4: a VLA, the code generator's sema's vla-local, has no size the layout knows: sizeof of one refused)
     :arr (if (:vla t) (fail :type "the size of a variable-length array") (let [[s a] (size-align (:of t))] [(* (long s) (long (or (:n t) 0))) a]))
-    :class (let [l (layout (:id t))] [(:size l) (:align l)])
+    ;; (sizes-1224: a class template's specialization whose alignment no class has, judged where its size is asked, sema's *align-late*)
+    :class (let [_ (when-let [e (:layout-refusal (cls (:id t)))] (throw e)) l (layout (:id t))] [(:size l) (:align l)])
     :fn [1 1]
     :mptr (if (= :fn (:k (:to t))) [16 8] [8 8])
     ;; GNU's complex types (cpp-s3): {T, T}, the element's alignment (the psABI's complex T, §3.1.2)
@@ -249,6 +250,24 @@
   "Whether class `id` is packed by its own attribute: one member it does not pack takes it from the class (g++'s cant_pack)."
   [id]
   (let [c (cls id)] (boolean (and (:packed-attr c) (every? #(packable? (:ty %)) (:fields c))))))
+
+(defn packed-field?
+  "cpp-packed-ref-1224: whether member `i` of class `id` is a packed field in g++'s sense, DECL_PACKED: packed by its own attribute,
+  or by its class's when the class packs its type (packable?), of a type whose alignment is more than a byte (check_field_decls,
+  handle_packed_attribute), no bit-field (whose own rule is sema's) and no reference. #pragma pack lowers the alignment and packs no field.
+  The type's alignment is its typedef's when one is written (:talign, GCC's TYPE_ALIGN of the variant): `typedef int al1
+  __attribute__((aligned(1)));` makes no packed field."
+  [id i]
+  (let [f (some-> (cls id) :fields (nth i nil))]
+    (boolean (and f (not (:bits f)) (not (ref? (unq (:ty f))))
+                  (or (:packed f) (and (:cpacked f) (packable? (:ty f))))
+                  (> (long (or (:talign f) (align-of (:ty f)))) 1)))))
+
+(defn packed-type?
+  "cpp-packed-ref-1224: whether the type `t` is itself packed (GCC's TYPE_PACKED), a class packed by its own attribute: a
+  reference to it binds a packed field directly."
+  [t]
+  (let [u (unq t)] (boolean (and (class? u) (packed-class? (:id u))))))
 
 (defn- nonvirtual-subobjects
   "[[class-id offset] ...] of the non-virtual subtree of class `x` at `off` (itself first)."
@@ -549,7 +568,7 @@
 (def op-codes
   {"new" "nw" "new[]" "na" "delete" "dl" "delete[]" "da" "+" "pl" "-" "mi" "*" "ml" "/" "dv" "%" "rm" "&" "an" "|" "or"
    "^" "eo" "=" "aS" "+=" "pL" "-=" "mI" "*=" "mL" "/=" "dV" "%=" "rM" "&=" "aN" "|=" "oR" "^=" "eO" "<<" "ls" ">>" "rs"
-   "<<=" "lS" ">>=" "rS" "==" "eq" "!=" "ne" "<" "lt" ">" "gt" "<=" "le" ">=" "ge" "<=>" "ss" "!" "nt" "&&" "aa" "||" "oo"
+   "<<=" "lS" ">>=" "rS" "==" "eq" "!=" "ne" "<" "lt" ">" "gt" "<=" "le" ">=" "ge" "<=>" "ss" "!" "nt" "co_await" "aw" "&&" "aa" "||" "oo"
    "++" "pp" "--" "mm" "," "cm" "->*" "pm" "->" "pt" "()" "cl" "[]" "ix" "~" "co"})
 (def unary-op-codes {"+" "ps" "-" "ng" "&" "ad" "*" "de"})
 
@@ -774,6 +793,8 @@
   {"neg" "ng" "!" "nt" "~" "co" "?" "qu" "+" "pl" "-" "mi" "*" "ml" "/" "dv" "%" "rm" "<<" "ls" ">>" "rs" "&" "an" "|" "or"
    "^" "eo" "<" "lt" ">" "gt" "<=" "le" ">=" "ge" "==" "eq" "!=" "ne" "&&" "aa" "||" "oo"})
 
+(declare decl-name)
+
 (defn- mangle-expr
   "<expression> of a dependent template argument (5.1.6): an int literal L i n E, a non-type parameter T_, an
   operator's code and operands, sizeof's st <type>, a member of a dependent class sr <type> <name> (a template-id's
@@ -841,6 +862,8 @@
               (if i
                 (str (if left? "fL" "fR") c (mangle-expr (if left? i p)) (mangle-expr (if left? p i)))
                 (str (if left? "fl" "fr") c (mangle-expr p))))
+      ;; (cpp-diff-6-1224: a call of a function with arguments of no dependent type, cl L <mangled-name> E <expression>* E)
+      :call (str "clL" (decl-name {:decl [:fn (:fn x)]}) "E" (apply str (map mangle-expr (:args x))) "E")
       "sizeof" (str "st" (mangle-type* (:type x)))
       "alignof" (str "at" (mangle-type* (:type x)))
       ;; (cpp-s13: sizeof...(P) of a template parameter pack P, Itanium 5.1.6's sZ <template-param>; <bits/stl_iterator_base_funcs.h>'s
@@ -1056,7 +1079,7 @@
                   :ptr (sub-or [:t sk] #(str "P" (mangle-type* (:to bare))))
                   :ref (sub-or [:t sk] #(str "R" (mangle-type* (:to bare))))
                   :rref (sub-or [:t sk] #(str "O" (mangle-type* (:to bare))))
-                  :arr (sub-or [:t sk] #(str "A" (let [n (:n bare)] (if (map? n) (template-param (:i n)) n)) "_" (mangle-type* (:of bare))))
+                  :arr (sub-or [:t sk] #(str "A" (let [n (:n bare)] (cond (= :texpr (:k n)) (mangle-expr n) (map? n) (template-param (:i n)) :else n)) "_" (mangle-type* (:of bare))))
                   :mptr (sub-or [:t sk] #(str "M" (mangle-type* (if (map? (:cls bare)) (:cls bare) {:k :class :id (:cls bare)}))
                                                 (if (= :fn (:k (:to bare))) (str (when (:vq (:to bare)) "V") (when (:cq (:to bare)) "K") (mangle-type* (dissoc (:to bare) :cq :vq))) (mangle-type* (:to bare)))))
                   ;; (cpp-rt-own4: a non-throwing function type's Do, <exception-spec> of Itanium 5.1.5.3: sema's mptr-fn-node of a
@@ -1513,6 +1536,9 @@
   [acc t ^long off]
   (let [t (unq t)]
     (cond
+      ;; a flexible array member (`int d[];`, no bound; `int d[0]` has one): the class is MEMORY, as clang's
+      ;; hasFlexibleArrayMember and g++'s have it (gcc's C passes such a struct in registers)
+      (and (= :arr (:k t)) (nil? (:n t))) (do (mark! acc 0 :memory 8) (mark! acc 1 :memory 8))
       (= :arr (:k t))
       (let [et (:of t) es (size-of et)] (dotimes [i (long (or (:n t) 0))] (classify-sub! acc et (+ off (* i es)))))
       (= :class (:k t))

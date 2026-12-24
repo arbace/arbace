@@ -1,5 +1,6 @@
 // cpp-requires-1224: a built-in relational operator goes before a rewritten <=>, [over.match.best.general]/2.8, for enumerations; a user's
 // operator<=> of an enumeration and an int is better by its first operand; classes' and orderings' comparisons beside them.
+// The two compilers differ on `f1 < f2` of an enumeration with a user's operator<=>(F, F): g++'s built-in here, clang++ takes the user's.
 #include <compare>
 extern "C" int printf(const char *, ...);
 enum E { e1, e2 }; enum class F { f1, f2 }; enum { cap = 15 }; int log_ = 0;
