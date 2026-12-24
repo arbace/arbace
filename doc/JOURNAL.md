@@ -3194,3 +3194,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Run at a3e099536f, the branch's head with round 1 merged: 48 ci-run rows at both levels (those that meet what the cures changed), all pass; 24 machine programs of riscv64, 0 failed. Before the cures, at aa9d6cf20b: 87 rows at both levels, all pass.
 - Did not run: the whole of ci-run, the machine rows on arm64 and amd64, a build of Arbace's own, TamaGo's configurations (sys_other: read only).
 - The last merge of main (4300c287ae) changed no Go source of crt, ci or cirun; the rows were not run again on it. Built as recommended, not ruled by the user.
+
+## 2026-12-24 06:20 UTC: The native emitter's kept units renewed; an alias's trace on a fixture of its own (kernel-records-1223)
+
+- **23 kept units of test/core/kernel written anew** from today's C front and link: the class of va_start (its store at the frame's start, a larger area), a static's order, temporaries' places. No meaning moved: each unit's rows run as before.
+- **arm64's wrong-word control** of va_start's area is pinned at the offset the renewed units have (32, before 16); the control itself is unchanged. amd64's heads are opcodes and none is va_start's; only an amd64 run proves it.
+- **CR12-P52's alias:** the link resolves native-entry's alias since c-static-order-1223, so its row and its control could no longer differ. That row expects the function's own name now; the alias's trace and its control stand on a fixture written by hand (native-alias.nodes, nine lines), since kept units still hold `fnalias`.
+- **Checked on arm64:** native-sample whole before the last commit, 572 judged, the alias pair alone failed, all 38 record rows passed; `native-sample --only entry` after it, 16 judged, 0 failed. **Not run on amd64**, nor native-exe-sample and passes-sample: the final proofs'. Read by the main session. Built as recommended, not ruled by the user.
