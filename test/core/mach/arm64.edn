@@ -116,8 +116,83 @@
   (l16 x k) (and u64 (shr u64 x k) 0xffff)
   (uqs16 a b k) (shl u64 (if (gt u64 (l16 a k) (l16 b k)) (sub u64 (l16 a k) (l16 b k)) 0) k)
   (uqsub16 a b) (or u64 (or u64 (uqs16 a b 0) (uqs16 a b 16)) (or u64 (uqs16 a b 32) (uqs16 a b 48)))
+  ;; whether a lane of them saturates: a value that is not 0; and QC, FPSR's bit 27, which stays until MSR clears it
+  (uqsub16-over a b) (or u64 (or u64 (lt u64 (l16 a 0) (l16 b 0)) (lt u64 (l16 a 16) (l16 b 16)))
+                             (or u64 (lt u64 (l16 a 32) (l16 b 32)) (lt u64 (l16 a 48) (l16 b 48))))
+  (uqxtn32-over x) (and u64 x 0xffff0000ffff0000)
+  (saturated x) (set QC (or u8 QC (ne u64 x 0)))
   (sat16 x) (if (gt u64 x 0xffff) 0xffff x)
   (uqxtn32 x) (or u64 (sat16 (cv u32 x)) (shl u64 (sat16 (shr u64 x 32)) 16))
+  ;; ---- main's saturating forms, scalar and vector (mach-arm64-sat-1224; doc/core/SPEC.md §46.10): each lane moved to the top of 64 bits,
+  ;; its bits below it 0, so that a sum's carry and overflow, a shift's lost bits and a narrowing's bound are those of 64 bits; a lane's
+  ;; saturation is a top bit (q-yes: all ones where it is set), no comparison but where the instruction's own count decides. A lane of W
+  ;; bits at bit K to the top and back; a value's top bit set where it is not 0 (q-nz) and where it is 0 (q-z); R, or V where O's top bit is
+  ;; set; the signed bound of A's sign, at the top
+  (q-top x W k) (shl u64 (shr u64 x k) (sub u32 64 W))
+  (q-back r W k) (shl u64 (shr u64 r (sub u32 64 W)) k)
+  (q-yes o) (shr i64 o 63)
+  (q-nz x) (or u64 x (sub u64 0 x))
+  (q-z x) (and u64 (not u64 x) (sub u64 x 1))
+  (q-pick o r v) (or u64 (and u64 r (not u64 (q-yes o))) (and u64 v (q-yes o)))
+  (q-smax a) (xor u64 (shr i64 a 63) 0x7fffffffffffffff)
+  (q-ones a) (not u64 0)
+  ;; a lane's operation (F S W A B): S 0 its value at the top, 1 its saturation as a top bit. Of two lanes: sqadd, uqadd, sqsub, uqsub
+  ;; (the sum's or difference's signed overflow, its carry, its borrow); sqdmulh and sqrdmulh, 2ab >> W and (2ab + 2^(W-1)) >> W of 16- and
+  ;; 32-bit lanes, which saturate only where both are the least (q-dm); sqshl and uqshl by a register, by the signed low byte of B's lane:
+  ;; left below 64 (saturated where bits are lost), left past it (saturated but 0), right below 64, right past it (0 or the sign)
+  (q-sqadd-o a b) (and u64 (xor u64 a (add u64 a b)) (xor u64 b (add u64 a b)))
+  (q-sqadd s W a b) (case s 0 (q-pick (q-sqadd-o a b) (add u64 a b) (q-smax a)) 1 (q-sqadd-o a b))
+  (q-sqsub-o a b) (and u64 (xor u64 a b) (xor u64 a (sub u64 a b)))
+  (q-sqsub s W a b) (case s 0 (q-pick (q-sqsub-o a b) (sub u64 a b) (q-smax a)) 1 (q-sqsub-o a b))
+  (q-uqadd-o a b) (or u64 (and u64 a b) (and u64 (or u64 a b) (not u64 (add u64 a b))))
+  (q-uqadd s W a b) (case s 0 (q-pick (q-uqadd-o a b) (add u64 a b) (not u64 0)) 1 (q-uqadd-o a b))
+  (q-uqsub-o a b) (or u64 (and u64 (not u64 a) b) (and u64 (not u64 (xor u64 a b)) (sub u64 a b)))
+  (q-uqsub s W a b) (case s 0 (q-pick (q-uqsub-o a b) (sub u64 a b) 0) 1 (q-uqsub-o a b))
+  (q-dm a b) (and u64 (q-z (xor u64 a (shl u64 1 63))) (q-z (xor u64 b (shl u64 1 63))))
+  (q-dmp W a b) (mul i64 (shr i64 a (sub u32 64 W)) (shr i64 b (sub u32 64 W)))
+  (q-sqdmulh s W a b) (case s 0 (q-pick (q-dm a b) (shl u64 (shr i64 (q-dmp W a b) (sub u32 W 1)) (sub u32 64 W)) 0x7fffffffffffffff) 1 (q-dm a b))
+  (q-sqrdmulh s W a b) (case s 0 (q-pick (q-dm a b) (shl u64 (shr i64 (add i64 (q-dmp W a b) (shl u64 1 (sub u32 W 2))) (sub u32 W 1)) (sub u32 64 W))
+                                          0x7fffffffffffffff)
+                            1 (q-dm a b))
+  (q-cnt W b) (and u64 (shr u64 b (sub u32 64 W)) 0xff)
+  (q-left-o S a c) (q-nz (xor u64 (shr S (shl u64 a c) c) a))
+  (q-shl s S v a c) (case s 0 (if (lt u64 c 128)
+                                (if (lt u64 c 64) (q-pick (q-left-o S a c) (shl u64 a c) (v a)) (q-pick (q-nz a) 0 (v a)))
+                                (if (lt u64 (sub u64 256 c) 64) (shr S a (sub u64 256 c)) (shr S (shr S a 32) 32)))
+                          1 (if (lt u64 c 128) (if (lt u64 c 64) (q-left-o S a c) (q-nz a)) 0))
+  (q-sqshl s W a b) (q-shl s i64 q-smax a (q-cnt W b))
+  (q-uqshl s W a b) (q-shl s u64 q-ones a (q-cnt W b))
+  ;; of a lane and an immediate K: sqshl, uqshl and sqshlu by K (sqshlu: a signed lane to an unsigned bound, a negative one saturated to 0)
+  (q-sqshli s W a k) (case s 0 (q-pick (q-left-o i64 a k) (shl u64 a k) (q-smax a)) 1 (q-left-o i64 a k))
+  (q-uqshli s W a k) (case s 0 (q-pick (q-left-o u64 a k) (shl u64 a k) (not u64 0)) 1 (q-left-o u64 a k))
+  (q-sqshlu s W a k) (case s 0 (q-pick (or u64 a (q-left-o u64 a k)) (shl u64 a k) (not u64 (shr i64 a 63))) 1 (or u64 a (q-left-o u64 a k)))
+  ;; of a lane of 2W bits to one of W, E its lane at the top, K an immediate: sqxtn, sqxtun, uqxtn (K unused); sqrshrn and uqrshrn, E's
+  ;; value shifted right by K and rounded (by the bit below it: no sum that overflows), then narrowed
+  (q-sqxtn-o e W) (q-nz (xor u64 (shr i64 (shl u64 e W) W) e))
+  (q-sqxtn s W e k) (case s 0 (q-pick (q-sqxtn-o e W) (shl u64 e W) (q-smax e)) 1 (q-sqxtn-o e W))
+  (q-sqxtun s W e k) (case s 0 (q-pick (q-nz (shr u64 e (sub u32 64 W))) (shl u64 e W) (not u64 (shr i64 e 63))) 1 (q-nz (shr u64 e (sub u32 64 W))))
+  (q-uqxtn s W e k) (case s 0 (q-pick (q-nz (shr u64 e (sub u32 64 W))) (shl u64 e W) (not u64 0)) 1 (q-nz (shr u64 e (sub u32 64 W))))
+  (q-srnd W e k) (add u64 (shr i64 (shr i64 e (sub u32 64 (mul u32 2 W))) k) (and u64 (shr i64 (shr i64 e (sub u32 64 (mul u32 2 W))) (sub u32 k 1)) 1))
+  (q-urnd W e k) (add u64 (shr u64 (shr u64 e (sub u32 64 (mul u32 2 W))) k) (and u64 (shr u64 (shr u64 e (sub u32 64 (mul u32 2 W))) (sub u32 k 1)) 1))
+  (q-sqrshrn-o r W) (q-nz (xor u64 (shr i64 (shl u64 r (sub u32 64 W)) (sub u32 64 W)) r))
+  (q-sqrshrn s W e k) (case s 0 (q-pick (q-sqrshrn-o (q-srnd W e k) W) (shl u64 (q-srnd W e k) (sub u32 64 W)) (q-smax (q-srnd W e k)))
+                            1 (q-sqrshrn-o (q-srnd W e k) W))
+  (q-uqrshrn s W e k) (case s 0 (q-pick (q-nz (shr u64 (q-urnd W e k) W)) (shl u64 (q-urnd W e k) (sub u32 64 W)) (not u64 0))
+                            1 (q-nz (shr u64 (q-urnd W e k) W)))
+  ;; the lanes: J's of two operands A and B (B's lane, or an immediate the operation takes as it is), of one A and an immediate B, and of
+  ;; 2W bits narrowed to W (B the immediate); S 0 the lane in its place, 1 its saturation as a top bit; then C of them from J 0, or'ed
+  (q-two s f W a b j) (case s 0 (q-back (f 0 W (q-top a W (mul u32 j W)) (q-top b W (mul u32 j W))) W (mul u32 j W))
+                            1 (f 1 W (q-top a W (mul u32 j W)) (q-top b W (mul u32 j W))))
+  (q-imm s f W a b j) (case s 0 (q-back (f 0 W (q-top a W (mul u32 j W)) b) W (mul u32 j W)) 1 (f 1 W (q-top a W (mul u32 j W)) b))
+  (q-nar s f W a b j) (case s 0 (q-back (f 0 W (q-top a (mul u32 2 W) (mul u32 j (mul u32 2 W))) b) W (mul u32 j W))
+                            1 (f 1 W (q-top a (mul u32 2 W) (mul u32 j (mul u32 2 W))) b))
+  (q-each2 L s f W a b j) (or u64 (L s f W a b j) (L s f W a b (add u32 j 1)))
+  (q-each4 L s f W a b j) (or u64 (q-each2 L s f W a b j) (q-each2 L s f W a b (add u32 j 2)))
+  (q-each8 L s f W a b j) (or u64 (q-each4 L s f W a b j) (q-each4 L s f W a b (add u32 j 4)))
+  (q-each C L s f W a b) (case C 1 (L s f W a b 0) 2 (q-each2 L s f W a b 0) 4 (q-each4 L s f W a b 0) 8 (q-each8 L s f W a b 0))
+  ;; the lanes' saturation into QC, of one half and of two; an element of a vector register in every lane of 64 bits (by element)
+  (q-sat1 C L f W a b) (saturated (shr u64 (q-each C L 1 f W a b) 63))
+  (q-bc W e) (case W 16 (mul u64 e 0x0001000100010001) 32 (mul u64 e 0x0000000100000001))
   (eq32 x y) (or u64 (if (eq u32 (cv u32 x) (cv u32 y)) 0xffffffff 0) (if (eq u64 (shr u64 x 32) (shr u64 y 32)) 0xffffffff00000000 0))
   (zip16 a b) (or u64 (spread16 a) (shl u64 (spread16 b) 16))
   (zip8 a b) (or u64 (spread8 a) (shl u64 (spread8 b) 8))
@@ -588,11 +663,88 @@
   (row ["CMTSTv8i8"] [d n m] (set d (nz8 (and u64 n m))))
   (row ["CMTSTv16i8"] [d n m] (set d (join (nz8 (and u64 (hi n) (hi m))) (nz8 (and u64 (lo n) (lo m))))))
   ;; ---- the rows zlib needs (CRS23 mach-real-arm64; its census): uqsub of 4h and 8h, uqxtn and uqxtn2 of 4s, cmeq of 4s, zip1 and zip2 of
-  ;; 8h and 16b, tbl of one 16b, umaxp of 4s. QC, FPSR's saturation bit, is not held (no FPSR flag is; crs23-fpsr)
-  (row ["UQSUBv4i16"] [d n m] (set d (uqsub16 n m)))
-  (row ["UQSUBv8i16"] [d n m] (set d (join (uqsub16 (hi n) (hi m)) (uqsub16 (lo n) (lo m)))))
-  (row ["UQXTNv4i16"] [d n] (set d (or u64 (uqxtn32 (lo n)) (shl u64 (uqxtn32 (hi n)) 32))))
-  (row ["UQXTNv8i16"] [x q n] (set x (join (or u64 (uqxtn32 (lo n)) (shl u64 (uqxtn32 (hi n)) 32)) (lo q))))
+  ;; 8h and 16b, tbl of one 16b, umaxp of 4s. A lane that saturates raises QC (mach-silent-1224; MRS FPSR has read it since crs23-fpsr)
+  (row ["UQSUBv4i16"] [d n m] (saturated (uqsub16-over n m)) (set d (uqsub16 n m)))
+  (row ["UQSUBv8i16"] [d n m] (saturated (or u64 (uqsub16-over (hi n) (hi m)) (uqsub16-over (lo n) (lo m))))
+       (set d (join (uqsub16 (hi n) (hi m)) (uqsub16 (lo n) (lo m)))))
+  (row ["UQXTNv4i16"] [d n] (saturated (uqxtn32-over (or u64 (lo n) (hi n)))) (set d (or u64 (uqxtn32 (lo n)) (shl u64 (uqxtn32 (hi n)) 32))))
+  (row ["UQXTNv8i16"] [x q n] (saturated (uqxtn32-over (or u64 (lo n) (hi n)))) (set x (join (or u64 (uqxtn32 (lo n)) (shl u64 (uqxtn32 (hi n)) 32)) (lo q))))
+  ;; ---- main's saturating forms (mach-arm64-sat-1224), by the lanes of :defs' q- helpers: F the lane's operation, W its width, C the lanes
+  ;; of 64 bits (1 the scalar's); a D's, an S's, an H's or a B's result its view's (the rest of Q cleared), a Q's by halves. QC as UQSUB's above
+  (rows [f W C] {"SQADDv8i8" [q-sqadd 8 8] "SQADDv4i16" [q-sqadd 16 4] "SQADDv2i32" [q-sqadd 32 2] "SQADDv1i8" [q-sqadd 8 1]
+                 "SQADDv1i16" [q-sqadd 16 1] "SQADDv1i32" [q-sqadd 32 1] "SQADDv1i64" [q-sqadd 64 1]
+                 "UQADDv8i8" [q-uqadd 8 8] "UQADDv4i16" [q-uqadd 16 4] "UQADDv2i32" [q-uqadd 32 2] "UQADDv1i8" [q-uqadd 8 1]
+                 "UQADDv1i16" [q-uqadd 16 1] "UQADDv1i32" [q-uqadd 32 1] "UQADDv1i64" [q-uqadd 64 1]
+                 "SQSUBv8i8" [q-sqsub 8 8] "SQSUBv4i16" [q-sqsub 16 4] "SQSUBv2i32" [q-sqsub 32 2] "SQSUBv1i8" [q-sqsub 8 1]
+                 "SQSUBv1i16" [q-sqsub 16 1] "SQSUBv1i32" [q-sqsub 32 1] "SQSUBv1i64" [q-sqsub 64 1]
+                 "UQSUBv8i8" [q-uqsub 8 8] "UQSUBv2i32" [q-uqsub 32 2] "UQSUBv1i8" [q-uqsub 8 1]
+                 "UQSUBv1i16" [q-uqsub 16 1] "UQSUBv1i32" [q-uqsub 32 1] "UQSUBv1i64" [q-uqsub 64 1]
+                 "SQDMULHv4i16" [q-sqdmulh 16 4] "SQDMULHv2i32" [q-sqdmulh 32 2] "SQDMULHv1i16" [q-sqdmulh 16 1] "SQDMULHv1i32" [q-sqdmulh 32 1]
+                 "SQRDMULHv4i16" [q-sqrdmulh 16 4] "SQRDMULHv2i32" [q-sqrdmulh 32 2] "SQRDMULHv1i16" [q-sqrdmulh 16 1] "SQRDMULHv1i32" [q-sqrdmulh 32 1]
+                 "SQSHLv8i8" [q-sqshl 8 8] "SQSHLv4i16" [q-sqshl 16 4] "SQSHLv2i32" [q-sqshl 32 2] "SQSHLv1i8" [q-sqshl 8 1]
+                 "SQSHLv1i16" [q-sqshl 16 1] "SQSHLv1i32" [q-sqshl 32 1] "SQSHLv1i64" [q-sqshl 64 1]
+                 "UQSHLv8i8" [q-uqshl 8 8] "UQSHLv4i16" [q-uqshl 16 4] "UQSHLv2i32" [q-uqshl 32 2] "UQSHLv1i8" [q-uqshl 8 1]
+                 "UQSHLv1i16" [q-uqshl 16 1] "UQSHLv1i32" [q-uqshl 32 1] "UQSHLv1i64" [q-uqshl 64 1]} [d n m]
+        (q-sat1 C q-two f W n m) (set d (q-each C q-two 0 f W n m)))
+  (rows [f W C] {"SQADDv16i8" [q-sqadd 8 8] "SQADDv8i16" [q-sqadd 16 4] "SQADDv4i32" [q-sqadd 32 2] "SQADDv2i64" [q-sqadd 64 1]
+                 "UQADDv16i8" [q-uqadd 8 8] "UQADDv8i16" [q-uqadd 16 4] "UQADDv4i32" [q-uqadd 32 2] "UQADDv2i64" [q-uqadd 64 1]
+                 "SQSUBv16i8" [q-sqsub 8 8] "SQSUBv8i16" [q-sqsub 16 4] "SQSUBv4i32" [q-sqsub 32 2] "SQSUBv2i64" [q-sqsub 64 1]
+                 "UQSUBv16i8" [q-uqsub 8 8] "UQSUBv4i32" [q-uqsub 32 2] "UQSUBv2i64" [q-uqsub 64 1]
+                 "SQDMULHv8i16" [q-sqdmulh 16 4] "SQDMULHv4i32" [q-sqdmulh 32 2] "SQRDMULHv8i16" [q-sqrdmulh 16 4] "SQRDMULHv4i32" [q-sqrdmulh 32 2]
+                 "SQSHLv16i8" [q-sqshl 8 8] "SQSHLv8i16" [q-sqshl 16 4] "SQSHLv4i32" [q-sqshl 32 2] "SQSHLv2i64" [q-sqshl 64 1]
+                 "UQSHLv16i8" [q-uqshl 8 8] "UQSHLv8i16" [q-uqshl 16 4] "UQSHLv4i32" [q-uqshl 32 2] "UQSHLv2i64" [q-uqshl 64 1]} [d n m]
+        (saturated (shr u64 (or u64 (q-each C q-two 1 f W (hi n) (hi m)) (q-each C q-two 1 f W (lo n) (lo m))) 63))
+        (set d (join (q-each C q-two 0 f W (hi n) (hi m)) (q-each C q-two 0 f W (lo n) (lo m)))))
+  ;; by element: Rm's lane I in every lane
+  (rows [f W C M] {"SQDMULHv4i16_indexed" [q-sqdmulh 16 4 0xffff] "SQDMULHv2i32_indexed" [q-sqdmulh 32 2 0xffffffff]
+                   "SQDMULHv1i16_indexed" [q-sqdmulh 16 1 0xffff] "SQDMULHv1i32_indexed" [q-sqdmulh 32 1 0xffffffff]
+                   "SQRDMULHv4i16_indexed" [q-sqrdmulh 16 4 0xffff] "SQRDMULHv2i32_indexed" [q-sqrdmulh 32 2 0xffffffff]
+                   "SQRDMULHv1i16_indexed" [q-sqrdmulh 16 1 0xffff] "SQRDMULHv1i32_indexed" [q-sqrdmulh 32 1 0xffffffff]} [d n m i]
+        (q-sat1 C q-two f W n (q-bc W (lane-get m W M i))) (set d (q-each C q-two 0 f W n (q-bc W (lane-get m W M i)))))
+  (rows [f W C M] {"SQDMULHv8i16_indexed" [q-sqdmulh 16 4 0xffff] "SQDMULHv4i32_indexed" [q-sqdmulh 32 2 0xffffffff]
+                   "SQRDMULHv8i16_indexed" [q-sqrdmulh 16 4 0xffff] "SQRDMULHv4i32_indexed" [q-sqrdmulh 32 2 0xffffffff]} [d n m i]
+        (saturated (shr u64 (or u64 (q-each C q-two 1 f W (hi n) (q-bc W (lane-get m W M i))) (q-each C q-two 1 f W (lo n) (q-bc W (lane-get m W M i)))) 63))
+        (set d (join (q-each C q-two 0 f W (hi n) (q-bc W (lane-get m W M i))) (q-each C q-two 0 f W (lo n) (q-bc W (lane-get m W M i))))))
+  ;; by an immediate K, the decoder's amount
+  (rows [f W C] {"SQSHLv8i8_shift" [q-sqshli 8 8] "SQSHLv4i16_shift" [q-sqshli 16 4] "SQSHLv2i32_shift" [q-sqshli 32 2]
+                 "SQSHLb" [q-sqshli 8 1] "SQSHLh" [q-sqshli 16 1] "SQSHLs" [q-sqshli 32 1] "SQSHLd" [q-sqshli 64 1]
+                 "UQSHLv8i8_shift" [q-uqshli 8 8] "UQSHLv4i16_shift" [q-uqshli 16 4] "UQSHLv2i32_shift" [q-uqshli 32 2]
+                 "UQSHLb" [q-uqshli 8 1] "UQSHLh" [q-uqshli 16 1] "UQSHLs" [q-uqshli 32 1] "UQSHLd" [q-uqshli 64 1]
+                 "SQSHLUv8i8_shift" [q-sqshlu 8 8] "SQSHLUv4i16_shift" [q-sqshlu 16 4] "SQSHLUv2i32_shift" [q-sqshlu 32 2]
+                 "SQSHLUb" [q-sqshlu 8 1] "SQSHLUh" [q-sqshlu 16 1] "SQSHLUs" [q-sqshlu 32 1] "SQSHLUd" [q-sqshlu 64 1]} [d n k]
+        (q-sat1 C q-imm f W n k) (set d (q-each C q-imm 0 f W n k)))
+  (rows [f W C] {"SQSHLv16i8_shift" [q-sqshli 8 8] "SQSHLv8i16_shift" [q-sqshli 16 4] "SQSHLv4i32_shift" [q-sqshli 32 2] "SQSHLv2i64_shift" [q-sqshli 64 1]
+                 "UQSHLv16i8_shift" [q-uqshli 8 8] "UQSHLv8i16_shift" [q-uqshli 16 4] "UQSHLv4i32_shift" [q-uqshli 32 2] "UQSHLv2i64_shift" [q-uqshli 64 1]
+                 "SQSHLUv16i8_shift" [q-sqshlu 8 8] "SQSHLUv8i16_shift" [q-sqshlu 16 4] "SQSHLUv4i32_shift" [q-sqshlu 32 2] "SQSHLUv2i64_shift" [q-sqshlu 64 1]} [d n k]
+        (saturated (shr u64 (or u64 (q-each C q-imm 1 f W (hi n) k) (q-each C q-imm 1 f W (lo n) k)) 63))
+        (set d (join (q-each C q-imm 0 f W (hi n) k) (q-each C q-imm 0 f W (lo n) k))))
+  ;; narrowed, 2W bits to W (LLVM names the destination: v8i8 from 8h; v16i8, v8i16 and v4i32 the Arm ARM's ...2, into Rd's upper half,
+  ;; its lower half kept); a scalar's from its register of 2W bits
+  (rows [f W C] {"SQXTNv8i8" [q-sqxtn 8 4] "SQXTNv4i16" [q-sqxtn 16 2] "SQXTNv2i32" [q-sqxtn 32 1]
+                 "SQXTUNv8i8" [q-sqxtun 8 4] "SQXTUNv4i16" [q-sqxtun 16 2] "SQXTUNv2i32" [q-sqxtun 32 1]
+                 "UQXTNv8i8" [q-uqxtn 8 4] "UQXTNv2i32" [q-uqxtn 32 1]} [d n]
+        (saturated (shr u64 (or u64 (q-each C q-nar 1 f W (lo n) 0) (q-each C q-nar 1 f W (hi n) 0)) 63))
+        (set d (or u64 (q-each C q-nar 0 f W (lo n) 0) (shl u64 (q-each C q-nar 0 f W (hi n) 0) 32))))
+  (rows [f W C] {"SQXTNv16i8" [q-sqxtn 8 4] "SQXTNv8i16" [q-sqxtn 16 2] "SQXTNv4i32" [q-sqxtn 32 1]
+                 "SQXTUNv16i8" [q-sqxtun 8 4] "SQXTUNv8i16" [q-sqxtun 16 2] "SQXTUNv4i32" [q-sqxtun 32 1]
+                 "UQXTNv16i8" [q-uqxtn 8 4] "UQXTNv4i32" [q-uqxtn 32 1]} [x q n]
+        (saturated (shr u64 (or u64 (q-each C q-nar 1 f W (lo n) 0) (q-each C q-nar 1 f W (hi n) 0)) 63))
+        (set x (join (or u64 (q-each C q-nar 0 f W (lo n) 0) (shl u64 (q-each C q-nar 0 f W (hi n) 0) 32)) (lo q))))
+  (rows [f W] {"SQXTNv1i8" [q-sqxtn 8] "SQXTNv1i16" [q-sqxtn 16] "SQXTNv1i32" [q-sqxtn 32] "SQXTUNv1i8" [q-sqxtun 8]
+               "SQXTUNv1i16" [q-sqxtun 16] "SQXTUNv1i32" [q-sqxtun 32] "UQXTNv1i8" [q-uqxtn 8] "UQXTNv1i16" [q-uqxtn 16]
+               "UQXTNv1i32" [q-uqxtn 32]} [d n]
+        (q-sat1 1 q-nar f W n 0) (set d (q-each 1 q-nar 0 f W n 0)))
+  (rows [f W C] {"SQRSHRNv8i8_shift" [q-sqrshrn 8 4] "SQRSHRNv4i16_shift" [q-sqrshrn 16 2] "SQRSHRNv2i32_shift" [q-sqrshrn 32 1]
+                 "UQRSHRNv8i8_shift" [q-uqrshrn 8 4] "UQRSHRNv4i16_shift" [q-uqrshrn 16 2] "UQRSHRNv2i32_shift" [q-uqrshrn 32 1]} [d n k]
+        (saturated (shr u64 (or u64 (q-each C q-nar 1 f W (lo n) k) (q-each C q-nar 1 f W (hi n) k)) 63))
+        (set d (or u64 (q-each C q-nar 0 f W (lo n) k) (shl u64 (q-each C q-nar 0 f W (hi n) k) 32))))
+  (rows [f W C] {"SQRSHRNv16i8_shift" [q-sqrshrn 8 4] "SQRSHRNv8i16_shift" [q-sqrshrn 16 2] "SQRSHRNv4i32_shift" [q-sqrshrn 32 1]
+                 "UQRSHRNv16i8_shift" [q-uqrshrn 8 4] "UQRSHRNv8i16_shift" [q-uqrshrn 16 2] "UQRSHRNv4i32_shift" [q-uqrshrn 32 1]} [x q n k]
+        (saturated (shr u64 (or u64 (q-each C q-nar 1 f W (lo n) k) (q-each C q-nar 1 f W (hi n) k)) 63))
+        (set x (join (or u64 (q-each C q-nar 0 f W (lo n) k) (shl u64 (q-each C q-nar 0 f W (hi n) k) 32)) (lo q))))
+  (rows [f W] {"SQRSHRNb" [q-sqrshrn 8] "SQRSHRNh" [q-sqrshrn 16] "SQRSHRNs" [q-sqrshrn 32]
+               "UQRSHRNb" [q-uqrshrn 8] "UQRSHRNh" [q-uqrshrn 16] "UQRSHRNs" [q-uqrshrn 32]} [d n k]
+        (q-sat1 1 q-nar f W n k) (set d (q-each 1 q-nar 0 f W n k)))
   (row ["CMEQv4i32"] [d n m] (set d (join (eq32 (hi n) (hi m)) (eq32 (lo n) (lo m)))))
   (row ["ZIP1v8i16"] [d n m] (set d (join (zip16 (shr u64 (lo n) 32) (shr u64 (lo m) 32)) (zip16 (lo n) (lo m)))))
   (row ["ZIP2v8i16"] [d n m] (set d (join (zip16 (shr u64 (hi n) 32) (shr u64 (hi m) 32)) (zip16 (hi n) (hi m)))))

@@ -185,6 +185,11 @@
 
 (def ^:dynamic *accepted* accepted)
 
+(def ^:dynamic *asks-flags*
+  "Whether the unit's program asks for the floating exceptions (unit.fp-flags, fp-flags-1224): an image's < <= > >= then raises
+  FE_INVALID for a quiet NaN too, as an executable's."
+  false)
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the context (BACKEND-PILOT.md §4, §15; each ISA pins some of its words in registers: its namespace says which)
 ;;
@@ -2121,6 +2126,7 @@
   "Every core.code of the unit u: [IMAGE-TEXT {:accepted N :refused N :by-op {OP N} :rows [[FN NAME VERDICT WHY] ...] :words N}]. Its
   functions are emitted side by side (each-fn), the text theirs in the unit's order whatever the number of threads."
   [u]
+  (when (seq (:problems u)) (refuse "native" nil "the unit: " (first (:problems u))))
   (let [forms (:forms u)
         cs (cond->> (codes forms) *only-fns* (filterv (fn [x] (contains? *only-fns* (lng (:fn (:attrs (k/op-opts x))))))))
         names (into {} (for [x forms :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(lng (:fn a)) (:sym_name a)]))
@@ -2129,7 +2135,7 @@
         ;; they are as large as the unit again: each pass makes them anew, the text the same
         by-fn (when (<= (count cs) (long kept-opts)) (IdentityHashMap.))]
     (when by-fn (doseq [x cs] (.put by-fn x (IdentityHashMap.))))
-    (binding [*fn-opts* by-fn]
+    (binding [*fn-opts* by-fn *asks-flags* (flat/asks-flags? forms)]
       (let [wrets (unit-wrets forms)
             callees (if *ncall* (binding [*wrets* wrets] (unit-callees forms)) {})
             refs-of (fn [x] (vec (for [o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))] (lng (:fn (:attrs (k/op-opts o)))))))
@@ -2172,7 +2178,7 @@
        (when (pos? cuts) (str "; " cuts " calls through pointers with candidates left out"))
        (when store (str "; " store))))
 
-(defn- reading "The unit's file read by a thread of its own: a delay." [unit] (let [pcs *pcs*] (k/in-thread #(let [t (slurp unit)] (cond-> (k/read-unit t) pcs (assoc :text t))))))
+(defn- reading "The unit's file read by a thread of its own: a delay." [unit] (let [pcs *pcs*] (k/in-thread #(let [t (slurp unit)] (cond-> (c/read-flat t) pcs (assoc :text t))))))
 
 (defn- write-image!
   "The unit's file, its reading begun (reading), emitted into IMAGE and IMAGE.tsv (a row a code command: FN NAME VERDICT WHY): its

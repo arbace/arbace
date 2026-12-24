@@ -296,6 +296,9 @@
       ;; (cpp-rt-own4: a specialization named lazily, template.ae's lazy-instance!, never instantiated: no layout, so no code
       ;; written from a class not defined)
       (when (:lazy-inst (cls id)) (fail :type "the layout of " (:name (cls id)) ", a specialization only named (never instantiated)"))
+      ;; (cpp-silent-1224: GNU's ms_struct with bit-fields, the Microsoft layout not modelled: refused by name, not laid out as GCC's own)
+      (when (and (:ms-struct (cls id)) (some :bits (:fields (cls id))))
+        (fail :layout "a class of ms_struct layout with bit-fields (" (:name (cls id)) ")"))
       (let [c (cls id)
             dyn (dynamic? id)
             ;; a placeholder while the primary base is chosen (nearly-empty? asks a base's layout, never this one's)
@@ -324,6 +327,10 @@
             ;; data size: clang's LayoutBase and LayoutField `setSize(max(getSize(), Offset + Size))`, so the class's
             ;; non-virtual size, and its size, include it while the next member and the virtual bases start at the data size)
             floor (atom 0)
+            ;; (cpp-layout-left-1224: where the empty virtual bases end for a potentially-overlapping member's data size: offset +
+            ;; the base's own non-virtual size, GCC's end_of_class in eoc_nv_or_dsize, "don't count trailing empty bases" by
+            ;; CLASSTYPE_SIZE_UNIT: 0 for an empty class of no base, 1 for one over an empty base)
+            vfloor (atom 0)
             order (if pbi (cons pbi (remove #(= % pbi) (range (count bases)))) (range (count bases)))
             [off align boffm]
             (reduce (fn [[off align m] i]
@@ -439,7 +446,7 @@
                                   (loop [o (align-up ds va)] (if (can-place? em (class-empties v o false)) o (recur (+ o (long (:nvalign vl)))))))
                               _ (place! em (class-empties v o false))
                               ;; (CP376 (a): an empty virtual base past the data size raises the size too, LayoutBase's setSize)
-                              _ (when (empty-class? v) (swap! floor max (+ (long o) (long (:size vl)))))]
+                              _ (when (empty-class? v) (swap! floor max (+ (long o) (long (:size vl)))) (swap! vfloor max (+ (long o) (long (:nvsize vl)))))]
                           (.put vbo v o)
                           (mark! v o)
                           [(if (empty-class? v) ds (+ o (long (if (:pod vl) (:size vl) (:nvsize vl))))) ; (a POD's whole size, as a base's)
@@ -447,7 +454,10 @@
                     [dsize0 nvalign]
                     (vbases id))
             size (align-up (max 1 (long dsize) nvsize (long @floor)) align) ; (an empty class of alignas(8) has 8 bytes)
-            l (assoc pre :size size :align align :full (max (long dsize) nvsize) :vbases (into {} vbo))]
+            ;; (cpp-layout-left-1224: a potentially-overlapping member's data size, :full, takes an empty virtual base placed past
+            ;; the data by its own non-virtual size, vfloor: g4's C37, whose virtual C27 (over E3) stands at 1156, the next member at
+            ;; 1157 by g++ 15.2; vtail.cpp's S, its virtual E at 9, the next at 9. clang++ 23 counts no empty base there)
+            l (assoc pre :size size :align align :full (max (long dsize) nvsize (long @vfloor)) :vbases (into {} vbo))]
         ;; (an incomplete class's layout is not kept: its definition may come, G5: basic_ios<char> named before it)
         ;; (kept when the class and every class it holds are finished: a layout computed while a member's class was
         ;; not yet is computed again, G5: basic_ostringstream's _M_stringbuf)
@@ -599,7 +609,12 @@
                                        (if (and (nil? (:name c)) (not (:lambda c))) (unnamed-type-name (:path c) (second p)) (source-name (:name c)))))
     :enum (let [e (enm (second p))] (if (nil? (:name e)) (unnamed-type-name (:path e) (second p)) (source-name (:name e))))))
 
-(declare mangle-type* template-args)
+(declare mangle-type* template-args mangle-var template-arg decl-name)
+(def fn-of "cpp-diff-3-1223: an atom, sema's fnd, a function's entry by its id." (atom nil))
+(def var-of "cpp-diff-3-1223: an atom, sema's var*, a variable's entry by its id, for an address in a template argument's object." (atom nil))
+(defn mangle-object
+  "The name of the object of class type a template argument `a` ({:decl [:object _]}, nttp-arg's) stands for: _ZTA <template-arg>."
+  ^String [a] (binding [*subs* (atom [])] (str "_ZTA" (template-arg a))))
 
 (defn- part-targs
   "A class part's template arguments when the class is a template's specialization (CODEGEN.md §G3), else nil."
@@ -802,14 +817,19 @@
       ;; (cpp-s8: a concept-id with dependent arguments, likewise an unresolved name, clang's mangleExpression of a
       ;; ConceptSpecializationExpr as its written name and arguments)
       :concept (str (source-name (:name x)) (template-args (:args x)))
+      ;; (cpp-diff-3-1223: a fold-expression, Itanium 5.1.6's fl fr fL fR <operator-name> <expression> [<expression>], the operands
+      ;; of a binary one in the order written)
+      :fold (let [[p i] (:args x) left? (= :left (:dir x))
+                  c (or (expr-op-codes (:op x)) (fail :mangle "operator " (:op x)))]
+              (if i
+                (str (if left? "fL" "fR") c (mangle-expr (if left? i p)) (mangle-expr (if left? p i)))
+                (str (if left? "fl" "fr") c (mangle-expr p))))
       "sizeof" (str "st" (mangle-type* (:type x)))
       ;; (cpp-s13: sizeof...(P) of a template parameter pack P, Itanium 5.1.6's sZ <template-param>; <bits/stl_iterator_base_funcs.h>'s
       ;; signatures under <format>)
       "sizeof..." (if-let [i (:i x)] (str "sZ" (template-param (long i))) (fail :mangle "sizeof... of " (:name x)))
       (str (or (expr-op-codes (:o x)) (fail :mangle "operator " (:o x))) (apply str (map mangle-expr (:args x)))))
     :else (fail :mangle "expression " (pr-str x))))
-
-(declare template-arg)
 
 (defn- dt-unresolved
   "<unresolved-name> of a dependent decltype's operand (clang's mangleUnresolvedName): [sr <namespace levels> E | sr
@@ -829,6 +849,8 @@
     :fail (fail :mangle "a dependent decltype's " (:what x))
     :fp (str "fp" (when (:v x) "V") (when (:c x) "K") (when (pos? (long (:i x))) (dec (long (:i x)))) "_")
     :tpv (template-param (:i x))
+    ;; (a namespace-scope or static member variable: L <mangled-name> E, clang's mangleDeclRefExpr, `_Z` before a global's plain name)
+    :var (let [m (mangle-var (:v x))] (str "L" (if (str/starts-with? m "_Z") m (str "_Z" (source-name m))) "E"))
     :sz (str "sZ" (template-param (:i x)))
     :raw (:s x)
     :name (dt-unresolved x)
@@ -846,18 +868,95 @@
 
 (defn- dt-standin? [t] (and (= :tdep (:k t)) (= "decltype" (get-in t [:base :name])) (= -1 (get-in t [:base :i])) (contains? t :dt)))
 
+;; cpp-diff-3-1223 (the code generator): a constant of floating type, an address or an object of class type as an <expression>, clang's
+;; mangleValueInTemplateArg.
+(defn- fp-hex
+  "The bits of the constant `v` of the floating type `t`, in lowercase hexadecimal, the high-order digits first."
+  ^String [t v]
+  (let [d (double v) bits (Double/doubleToRawLongBits d)]
+    (case (long (size-of t))
+      4 (format "%08x" (Float/floatToRawIntBits (float d)))
+      8 (format "%016x" bits)
+      ;; x87's: sign and exponent, then the significand with its leading 1; leading zeros not written
+      (let [s (if (neg? bits) 0x8000 0) e (bit-and (unsigned-bit-shift-right bits 52) 0x7ff) m (bit-and bits 0xfffffffffffff)]
+        (cond (zero? (bit-and bits Long/MAX_VALUE)) (if (zero? (long s)) "00000000000000000000" "80000000000000000000")
+              (or (zero? e) (= e 0x7ff)) (fail :mangle "a long double constant " v)
+              :else (format "%04x%016x" (bit-or (long s) (+ (- e 1023) 16383)) (bit-or Long/MIN_VALUE (bit-shift-left m 11))))))))
+
+(defn- address-expr
+  "The address of the variable of the name (mangled), `off` bytes on, a variable of type `vt` as a pointer to `to`: ad L <mangled> E, a subobject's adso <type> L <mangled> E
+  [<offset>] E."
+  ^String [mangled vt off to]
+  (if (and (zero? (long off)) (= (unq vt) (unq to)))
+    (str "adL" (mangled) "E")
+    (str "adso" (mangle-type* to) "L" (mangled) "E" (when-not (zero? (long off)) (if (neg? (long off)) (str "n" (- (long off))) off)) "E")))
+
+(defn- zero-value? [t v]
+  (let [u (unq t)]
+    (cond (nil? v) true
+          (class? u) (and (not (:union (cls (:id u)))) (every? (fn [[k x]] (or (= :arbace.cpp.sema/cls k) (zero-value? (if (vector? k) {:k :class :id (second k)} (:ty (nth (:fields (cls (:id u))) k))) x))) v))
+          (arr? u) (every? #(zero-value? (:of u) %) v)
+          (map? v) (= :arbace.cpp.sema/null (:arbace.cpp.sema/gaddr v))
+          (float? v) (zero? (Double/doubleToRawLongBits (double v)))
+          (boolean? v) (not v)
+          :else (zero? v))))
+
+(defn- value-expr
+  "The <expression> of the constant `v` (the evaluator's, sema's ce-object) of type `t`."
+  ^String [t v]
+  (let [u (unq t)
+        items (fn [tvs] (str "tl" (mangle-type* u) (apply str (map (fn [[t v]] (value-expr t v)) (reverse (drop-while (fn [[t v]] (zero-value? t v)) (reverse tvs))))) "E"))]
+    (cond
+      (class? u) (let [c (cls (:id u))]
+                   (when (:union c) (fail :mangle "a union as a template argument"))
+                   (items (concat (map (fn [b] [{:k :class :id (:cls b)} (get v [:b (:cls b)])]) (:bases c))
+                                  (keep-indexed (fn [i f] (when-not (:static f) [(:ty f) (get v i)])) (:fields c)))))
+      (arr? u) (items (map vector (repeat (:of u)) v))
+      (ptr? u) (cond (or (nil? v) (= 0 v) (= :arbace.cpp.sema/null (:arbace.cpp.sema/gaddr v))) (str "L" (mangle-type* u) "0E")
+                     (:arbace.cpp.sema/gaddr v) (let [id (:arbace.cpp.sema/gaddr v) w (@var-of id)]
+                                                  (address-expr #(decl-name {:decl [:var id]}) (:ty w) (:arbace.cpp.sema/off v) (:to u)))
+                     :else (fail :mangle "a pointer in a template argument's object"))
+      (= :nullptr (bn u)) (str "L" (mangle-type* u) "0E")
+      (or (map? v) (vector? v)) (fail :mangle "a value in a template argument's object")
+      :else (template-arg {:val (if (boolean? v) (if v 1 0) (or v 0)) :ty u}))))
+
+(def ^:dynamic *keep-subs* false)
+(declare encoding* mangle-var*)
+(defn- decl-name
+  "The mangled name, _Z <encoding>, of the variable, function or member the argument `a` names, in the substitution table of the name
+  it is written in (cpp-diff-3-1223: `D<&one::gi>::f` in namespace one, _ZN3one1DIXadL_ZNS_2giEEEE1fEv)."
+  ^String [a]
+  (let [[k id] (:decl a)
+        var-name (fn [w] (let [m (binding [*keep-subs* true] (mangle-var* w))] (if (str/starts-with? m "_Z") m (str "_Z" (source-name m)))))]
+    (or (when *subs*
+          (case k
+            (:var :addr) (when-let [w (and @var-of (@var-of id))] (when-not (= :static-local (:storage w)) (var-name w)))
+            :mdata (let [[c i] id] (var-name {:name (:name (nth (:fields (cls c)) i)) :path (conj (vec (:path (cls c))) [:cls c])}))
+            (:fn :mfn) (when-let [f (and @fn-of (@fn-of id))] (when-not (= :c (:linkage f)) (str "_Z" (encoding* f nil))))
+            nil))
+        (:mangled a))))
+
 (defn- template-arg
   "<template-arg>: a type, or an integral value as <expr-primary> L <type> <number> E (n for a minus, bool 0/1)."
   ^String [a]
   (cond
     ;; a non-type parameter as an argument is an expression: X T_ E
-    (= :tparam-v (:k a)) (str "X" (template-param (:i a)) "E")
+    ;; (a pack's expansion, sp T_, but its element's name in an expansion around it, ::element: cpp-diff-3-1223)
+    (= :tparam-v (:k a)) (str "X" (when (and (:pack a) (not (::element (meta a)))) "sp") (template-param (:i a)) "E")
     (= :texpr (:k a)) (str "X" (mangle-expr a) "E")
     (and (contains? a :pack) (not (:k a))) (str "J" (apply str (map template-arg (:pack a))) "E")
     ;; a function's or a variable's address (X ad L <mangled> E E), a reference's entity (L <mangled> E), a null pointer
     (contains? a :decl) (cond (:null a) (str "L" (mangle-type* (:ty a)) "0E")
-                              (:ref a) (str "L" (:mangled a) "E")
-                              :else (str "XadL" (:mangled a) "EE"))
+                              ;; (cpp-diff-3-1223: nttp-arg's, an object of class type and a subobject's address)
+                              (= :object (first (:decl a))) (str "X" (value-expr (unq (non-ref (:ty a))) (:value a)) "E")
+                              (= :addr (first (:decl a))) (str "X" (address-expr #(decl-name a) (:vty a) (nth (:decl a) 2) (:to (unq (:ty a)))) "E")
+                              ;; (and a variable bound with more qualifiers, the conversion written: Xcv <type> L_Z2giE E)
+                              (and (= :var (first (:decl a))) (:ty a)
+                                   (when-let [w (and @var-of (@var-of (second (:decl a))))]
+                                     (let [to (:to (unq (:ty a)))] (and (not= (:ty w) to) (= (unq (:ty w)) (unq to))))))
+                              (str "Xcv" (mangle-type* (unq (:ty a))) (if (:ref a) "" "ad") "L" (decl-name a) "EE")
+                              (:ref a) (str "L" (decl-name a) "E")
+                              :else (str "XadL" (decl-name a) "EE"))
     ;; a template template argument: the template's name, a substitution candidate
     (and (contains? a :tmpl) (nil? (:k a))) (if (empty? (:path a))
                           (template-prefix "" (:tmpl a) (:name a))
@@ -867,7 +966,8 @@
     (= :ttdep (:k a)) (fail :mangle "a dependent template name " (:name a))
     (contains? a :val) (let [v (:val a) t (unq (:ty a))]
                          (str "L" (mangle-type* t)
-                              (cond (= :bool (bn t)) (if (and v (not= 0 v) (not (false? v))) "1" "0")
+                              (cond (floating? t) (fp-hex t v)
+                                    (= :bool (bn t)) (if (and v (not= 0 v) (not (false? v))) "1" "0")
                                     ;; (CP393 (a): an unsigned type's value as its unsigned number, clang's
                                     ;; Lm18446744073709551615E for span's dynamic_extent; a negative number only for a signed type)
                                     (and (neg? (long v)) (contains? unsigned-ns (bn (underlying t)))) (Long/toUnsignedString (long v))
@@ -902,6 +1002,17 @@
       (flat-tdep (assoc t :base (:base b) :names (vec (concat (:names b) (:names t)))))
       t)))
 
+(defn- type-constraint
+  "<type-constraint> of a concept {:tid :name :path :args}, its arguments but the first when written."
+  ^String [k]
+  (if-let [as (:args k)]
+    (cond (empty? (:path k)) (str (template-prefix "" (:tid k) (:name k)) (template-args as))
+          (= [[:ns "std"]] (:path k)) (str (template-prefix "St" (:tid k) (:name k)) (template-args as))
+          :else (str "N" (template-prefix (mangle-prefix (:path k)) (:tid k) (:name k)) (template-args as) "E"))
+    (cond (empty? (:path k)) (source-name (:name k))
+          (= [[:ns "std"]] (:path k)) (str "St" (source-name (:name k)))
+          :else (str "N" (mangle-prefix (:path k)) (source-name (:name k)) "E"))))
+
 (defn- mangle-type* ^String [t]
   (let [t (if (= :tdep (:k t)) (flat-tdep t) t)
         q (cvq t)
@@ -911,7 +1022,13 @@
                 (case (:k bare)
                   :b (builtin-codes (:n bare))
                   ;; a deduced return type in a function template's signature (auto: Da)
-                  :auto (if (:decltype bare) "Dc" "Da")
+                  ;; (cpp-diff-3-1223: a constrained non-type parameter's, `C auto`: Dk or DK <type-constraint>)
+                  ;; (and a class template's name for the class deduced, `template <fixed S>`: the template's name)
+                  :auto (if (:ctad bare) (let [{:keys [ctad name path]} bare]
+                                          (cond (empty? path) (template-prefix "" ctad name)
+                                                (= [[:ns "std"]] path) (template-prefix "St" ctad name)
+                                                :else (str "N" (template-prefix (mangle-prefix path) ctad name) "E")))
+                        (if-let [k (:tk bare)] (str (if (:decltype bare) "DK" "Dk") (type-constraint k)) (if (:decltype bare) "Dc" "Da")))
                   ;; GNU's complex T: C <type> (§5.1.5)
                   :complex (sub-or [:t sk] #(str "C" (mangle-type* (:of bare))))
                   ;; GNU's vector type: Dv <lanes> _ <type> (§5.1.5, the vendor extension clang and GCC write)
@@ -940,7 +1057,7 @@
                                              (if (dt-standin? bare)
                                                (if-let [f (first (filter (fn [m] (and (map? m) (= :fail (:x m)))) (tree-seq coll? (fn [c] (if (map? c) (vals c) (seq c))) (:dt bare))))]
                                                  (fail :mangle "a dependent decltype's " (:what f))
-                                                 (str "DT" (mangle-dt-expr (:dt bare)) "E"))
+                                                 (str (if (:id (:dt bare)) "Dt" "DT") (mangle-dt-expr (:dt bare)) "E"))
                                              ;; (cpp-rt-own3: each further name's prefix a candidate, T::a of T::a::b, as clang 15 and later
                                              ;; write a nested-name-specifier's identifier (ItaniumMangle.cpp's manglePrefix): <iterator_concepts.h>'s
                                              ;; iter_value_t<_It>, __iter_traits_impl<...>::type::value_type in string_view's constructor's
@@ -1240,13 +1357,7 @@
                                                                              ;; Tk <type-constraint>: the concept's name (not a substitution candidate)
                                                                              ;; (cpp-rt-own3: with arguments, the concept's template-name a candidate and its
                                                                              ;; arguments as written, clang 23's mangleTypeConstraint: TkSt18sized_sentinel_forITL0__E)
-                                                                             (str "Tk" (if-let [as (:args k)]
-                                                                                         (cond (empty? (:path k)) (str (template-prefix "" (:tid k) (:name k)) (template-args as))
-                                                                                               (= [[:ns "std"]] (:path k)) (str (template-prefix "St" (:tid k) (:name k)) (template-args as))
-                                                                                               :else (str "N" (template-prefix (mangle-prefix (:path k)) (:tid k) (:name k)) (template-args as) "E"))
-                                                                                         (cond (empty? (:path k)) (source-name (:name k))
-                                                                                               (= [[:ns "std"]] (:path k)) (str "St" (source-name (:name k)))
-                                                                                               :else (str "N" (mangle-prefix (:path k)) (source-name (:name k)) "E"))))
+                                                                             (str "Tk" (type-constraint k))
                                                                              (str "Tn" (mangle-type* (:ty t))))))
                                                                     (template-arg a))) (:args ti)))
                             ;; a constrained template's requires-clause (clang 23: Q <expression>, G4)
@@ -1290,13 +1401,13 @@
         ti (:tinst v)]
     (cond
       ;; a variable template's specialization: its name with the template arguments
-      ti (binding [*subs* (atom [])]
+      ti (binding [*subs* (if *keep-subs* *subs* (atom [])) *keep-subs* false]
            (if (empty? path)
              (str "_Z" (template-prefix "" (:tid ti) (:name v)) (template-args (:args ti)))
              (str "_ZN" (template-prefix (mangle-prefix path) (:tid ti) (:name v)) (template-args (:args ti)) "E")))
       (= :c (:linkage v)) (:name v)
       (and (empty? path) (not (:internal-l v))) (:name v)
-      :else (binding [*subs* (atom [])]
+      :else (binding [*subs* (if *keep-subs* *subs* (atom [])) *keep-subs* false]
               (cond
                 (empty? path) (str "_ZL" (source-name (:name v)))
                 ;; ::std::x: an unscoped name, St x (§5.1.2)
@@ -1379,13 +1490,21 @@
       (let [et (:of t)] (classify-into! acc et off) (classify-into! acc et (+ off (size-of et))))
       ;; (a GNU vector member: the psABI's __m64/__m128 classes are not modelled, n-cpp-eval)
       (= :vec (:k t)) (fail :type "a GNU vector type passed by value in a class")
+      ;; (a32a3ed's review, g7/i128: a 128-bit integer member is INTEGER in both its eightbytes, the psABI's __int128; it had marked
+      ;; the first alone, the class passed as one i64 and its upper half lost, between two objects of ours too)
+      (and (= 16 (size-of t)) (integral? t))
+      (let [e (quot off 8)] (mark! acc e :integer 8) (mark! acc (inc e) :integer 8))
       :else
       (let [e (quot off 8)] (mark! acc e (scalar-class t) (- (+ off (size-of t)) (* 8 e)))))))
 
 (defn classify-class
   "How a class of trivially copyable type passes by value: :ignore (an empty class), :memory, or the eightbytes'
-  [[:integer|:sse bytes] ...]."
-  [id]
+  [[:integer|:sse|:x87 bytes] ...]. (cpp-silent-1224, the psABI §3.2.3 as clang's X86_64ABIInfo::classifyReturnType and
+  classifyArgumentType read it: returned (`ret?`), a class of one long double -- X87 then X87UP -- comes back in %st0, [[:x87 10]],
+  where it had been MEMORY (sret) as an argument is; an eightbyte of padding alone (NO_CLASS) is not passed, where it had been an
+  SSE one (`struct {alignas(16) int x;}` returned `{i32, float}`, clang's i32), and a class of padding alone is ignored; the
+  first eightbyte padding: the second passed alone, its part [class bytes 8])"
+  [id & [ret?]]
   (let [sz (size-of {:k :class :id id})]
     (cond
       (and (empty-class? id) (= 1 sz)) :ignore
@@ -1394,8 +1513,13 @@
       (let [acc (atom [:none :none 0 0])]
         (classify-into! acc {:k :class :id id} 0)
         (let [[lo hi e0 e1] @acc
-              n (if (> sz 8) 2 1)]
-          (if (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87))
-            :memory
-            (vec (for [e (range n) :let [c (nth [lo hi] e) c (if (= c :none) :sse c)]]
-                   [c (max 1 (long (nth [e0 e1] e)))]))))))))
+              n (if (> sz 8) 2 1)
+              hi (if (= n 1) :none hi)]
+          (cond
+            (and ret? (= lo :x87) (= hi :none) (= n 2)) [[:x87 10]]
+            (or (= lo :memory) (= hi :memory) (= lo :x87) (= hi :x87)) :memory
+            (and (= lo :none) (= hi :none)) :ignore
+            ;; (a32a3ed's review, h/pd1: the second eightbyte alone, at its offset, clang's ABIArgInfo::getDirect(HighPart, 8) --
+            ;; `struct D { Less c; double d; }` passes and returns a double; refused by name before)
+            (= lo :none) [[hi (max 1 (long e1)) 8]]
+            :else (vec (for [[c b] [[lo e0] [hi e1]] :when (not= c :none)] [c (max 1 (long b))]))))))))

@@ -25,6 +25,25 @@ public class FxDiffFound {
     return "" + (true ? 65 : vc) + (false ? vc : 66) + (true ? b : 'a') + (true ? 65 : 100000) + o.getClass().getSimpleName();
   }
 
+  static String over(Object o) { return "O"; }
+  static String over(Integer o) { return "I"; }
+  static String over(String o) { return "S"; }
+  static final boolean YES = true;
+  /** true ? 1 : "s" is no Integer: its type is both branches' (JLS 15.25.3), which chooses the overload. */
+  public static String tConstantConditionReference() {
+    final boolean no = false; var v = true ? "a" : new StringBuilder("b");
+    return over(true ? 1 : "s") + over(YES ? "a" : new Object()) + over(no ? 1 : (Object) "x") + over(true ? "a" : null) + over(!YES ? 2 : Integer.valueOf(3)) + v.length();
+  }
+
+  /** A branch not taken that breaks out: the statement's label has no break of its. */
+  public static String tDeadBreak() {
+    StringBuilder b = new StringBuilder(); char c = 'x';
+    out: { b.append("in "); if (YES) b.append("on "); else break out; }
+    while (b.length() < 9) if (YES) b.append(c); else break;
+    top: while (b.length() < 14) { b.append('.'); while (b.length() % 3 > 0) if (YES) b.append(c); else break top; }
+    return b.toString();
+  }
+
   /** A floating constant narrows by int, which saturates. */
   public static String tNarrowedConstants() {
     return (int) 1e10 + " " + (byte) 1e10 + " " + (short) -1e10f + " " + (int) (char) 1e10 + " " + (int) Double.NaN + " " + (long) (1.0 / 0) + " " + (long) (-1f / 0);
@@ -89,6 +108,59 @@ public class FxDiffFound {
   }
 
   enum Never { A, B }
+  static String of(int i) { return "i" + i; }
+  static String of(long i) { return "l" + i; }
+  static long g = 7;
+  /** A switch expression is a long when one of its values is, a literal, one in a branch not taken or one that leaves by a break too. */
+  public static String tLongSwitch() {
+    String s = "";
+    for (int k = 1; k < 3; k++) {
+      s += of(switch (k) { case 1 -> 1; default -> 2L; }) + of(switch (k) { case 1 -> 1; default -> 2; });
+      s += of(switch (k) { case 1 -> { if (YES) yield 1; else yield g; } default -> 3; });
+      s += of(switch (k) { case 1 -> { if (s.length() > 90) { s += "!"; yield g; } yield 1; } default -> -3; });
+      var v = switch (k) { case 1 -> 2147483647; default -> 2L; };
+      s += of(switch (k) { case 1 -> 1; default -> +2L; });
+      s += v + 1;
+    }
+    return s;
+  }
+
+  static int up(Object o) { return 1; }
+  static int up(String s) { return 2; }
+  /** An anonymous class has no name to pin its method's overload by: the cast the source chose it with stays. */
+  public static String tAnonymousOverload() {
+    String s = "";
+    var x = new Object() {
+      int n = 1;
+      int in(Object o) { return n += 1; }
+      int in(String t) { return n += 10; }
+      String own() { return in((Object) "s") + " " + in("s") + " " + in((String) null) + " " + in((Object) 5) + " "; }
+    };
+    var y = new Object() {
+      int in(int i) { return i + 1; }
+      int in(long l) { return (int) l + 10; }
+      int in(Integer b) { return b + 100; }
+      int in(double d) { return (int) (d * 1000); }
+      String own() { return in(1) + " " + in(1L) + " " + in((long) 2) + " " + in((Integer) 1) + " " + in(0.5f) + " " + in('a') + " "; }
+    };
+    s += y.own() + y.in(3) + " " + y.in(3L) + " ";
+    s += x.own() + x.in((Object) "s") + " " + x.in("s") + " " + up((Object) "s") + up("s");
+    return s;
+  }
+
+  @interface SameText {
+    boolean eq() default "p" == "q";
+    boolean ne() default "p" != "q";
+    String text() default "a" + "b" == "ab" ? "yes" : "no";
+  }
+  /** == and != of constant strings are constants: a case label, an annotation's value. */
+  public static String tConstantStringLabel() {
+    String s = "";
+    for (int i = 4; i < 8; i++)
+      switch (i) { case ("k" == "k" ? 5 : 6): s += "five "; break; case "k" != "k" ? 5 : 7: s += "seven "; break; default: s += i + " "; }
+    return s + "end";
+  }
+
   /** A switch of null over an enum no constant of which is ever made: a NullPointerException, as over any other. */
   public static String tNeverMade() {
     Never e = null; int j = 0;

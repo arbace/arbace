@@ -1,0 +1,320 @@
+/* ci-run verdict: exit 0. An assignment's place and its value (c-assign-order-1224; the user's ruling: C's order follows gcc
+   where the standard leaves it open), gcc 15.2's lines, -O0 and -O2 alike. P, in the place, changes every object the values
+   read; V and W, in a value, write their letter: each line has the assignment, the letters in the order they ran and what was
+   stored. gcc evaluates the value first and then the place, but a call's own turn is after the place, its arguments' before
+   (`a[P()] = id(V())` V P i), and so is a read's (`a[P()] = g` stores P's 7, `= g + 1` the 2), an assignment's object is
+   read again, and a compound assignment of a value without an effect reads it after the place (doc/c/SPEC.md §13.3).
+   assign-order-types.c has the conversions, place-order.c the place without a call. */
+#include <stdio.h>
+#include <string.h>
+static char tr[64];
+static int a[3], b[3], bb[3], g, h, *gp, *ip[3], (*fnp)(void);
+static long l[3], gl;
+static volatile int vg;
+struct s { int x, y; };
+static struct s S[3], T0, T1, *gs, *ps[3];
+static struct nest { struct s s; int k[2]; } N[3];
+static int arr2[2][2];
+static int two(void) { strcat(tr, "2"); return 2; }
+static int thr(void) { strcat(tr, "3"); return 3; }
+static int V(void) { strcat(tr, "V"); return 5; }
+static int V2(void) { strcat(tr, "W"); return 6; }
+static long Vl(void) { V(); return 5; }
+static struct s Vs(void) { V(); return T0; }
+static int *Vip(void) { V(); return b; }
+static struct s *Vsp(void) { V(); return &T0; }
+static struct s *Vps(void) { V(); return &T0; }
+static int (*Vf(void))(void) { V(); return two; }
+static int id(int x) { strcat(tr, "i"); return x; }
+static int rd(void) { strcat(tr, "r"); return g; }
+static int rda(int x) { strcat(tr, "r"); return g * 10 + x; }
+static int ab(int x, int y) { strcat(tr, "f"); return x * 10 + y; }
+static int (*Vi(void))(int) { V(); return id; }
+static struct s mk(int x) { strcat(tr, "m"); return (struct s){x, g}; }
+static struct s mm(struct s p, struct s q) { return (struct s){p.x * 10 + q.x, 0}; }
+static int by(struct s x) { return x.x; }
+/* every object as before the assignment, 1; what P leaves in it, 7 (T1's 8), the pointers and fnp elsewhere */
+static void z0(void) {
+  tr[0] = 0; g = h = 1; gl = 1; vg = 1; b[0] = b[1] = b[2] = 1; bb[0] = bb[1] = bb[2] = 9; gp = b;
+  T0 = (struct s){1, 1}; T1 = (struct s){2, 2}; gs = &T0; fnp = two;
+}
+static int P(void) {
+  strcat(tr, "P"); g = h = 7; gl = 7; vg = 7; b[0] = b[1] = b[2] = 7; gp = bb;
+  T0 = (struct s){7, 7}; T1 = (struct s){8, 8}; gs = &T1; fnp = thr; return 1;
+}
+#define R(r, ...) do { z0(); __VA_ARGS__; printf("%s | %s | %d\n", #__VA_ARGS__, tr, (int)(r)); } while (0)
+static void t0(void) {
+  R(a[1], a[P()] = b[V() - 5]);
+  R(a[1], a[P()] = b[0]);
+  R(a[1], a[P()] = *gp);
+  R(a[1], a[P()] = gp[1]);
+  R(a[1], a[P()] = gs->x);
+  R(S[1].x, S[P()] = *gs);
+  R(S[1].x, S[P()] = T0);
+  R(a[1], a[P()] = b[h - 1]);
+  R(a[1], a[P()] = T0.x);
+  R(l[1], l[P()] = b[0]);
+  R(a[1], a[P()] = id(V()));
+  R(a[1], a[P()] = id(g));
+}
+static void t1(void) {
+  R(a[1], a[P()] = rd());
+  R(a[1], a[P()] = rda(g));
+  R(a[1], a[P()] = rda(V()));
+  R(l[1], l[P()] = rda(g));
+  R(a[1], a[P()] = fnp());
+  R(S[1].x * 10 + S[1].y, S[P()] = mk(g));
+  R(S[1].x * 10 + S[1].y, S[P()] = mk(V()));
+  R(a[1], a[P()] = 0 + V());
+  R(a[1], a[P()] = V() - 0);
+  R(a[1], a[P()] = 1 * V());
+  R(a[1], a[P()] = V() / 1);
+  R(a[1], a[P()] = V() | 0);
+}
+static void t2(void) {
+  R(a[1], a[P()] = V() ^ 0);
+  R(a[1], a[P()] = V() << 0);
+  R(a[1], a[P()] = V() >> 0);
+  R(a[1], a[P()] = V() & -1);
+  R(a[1], a[P()] = - -V());
+  R(a[1], a[P()] = ~~V());
+  R(a[1], a[P()] = 1 ? V() : 2);
+  R(a[1], a[P()] = 0 ?: V());
+  R(a[1], a[P()] = V() * 1 + 0);
+  R(a[1], a[P()] = (int)(long)V());
+  R(a[1], a[P()] = (int)(double)V());
+  R(a[1], a[P()] = (int)(char)V());
+}
+static void t3(void) {
+  R(a[1], a[P()] = (int)(unsigned long)V());
+  R(a[1], a[P()] = (int)(float)V());
+  R(a[1], a[P()] = (V(), V2()));
+  R(a[1], a[P()] = (V(), g));
+  R(a[1], a[P()] = (V(), g + 1));
+  R(a[1], a[P()] = ({ V(); V2(); }));
+  R(a[1], a[P()] = ({ V(); g; }));
+  R(a[1], a[P()] = ({ int t = g; t; }));
+  R(a[1], a[P()] = ({ g; }));
+  R(a[1], a[P()] = ({ g + 1; }));
+  R(l[1], l[P()] = (V(), g));
+  R(l[1], l[P()] = ({ V(); g; }));
+}
+static void t4(void) {
+  R(a[1], a[P()] = ({ V(); (V2(), g); }));
+  R(S[1].x, S[P()] = (V(), T0));
+  R(S[1].x, S[P()] = ({ V(); T0; }));
+  R(S[1].x, S[P()] = ({ V(); mk(g); }));
+  R(a[1], a[P()] += g);
+  R(a[1], a[P()] += g + 1);
+  R(a[1], a[P()] += b[0]);
+  R(a[1], a[P()] += id(g));
+  R(a[1], a[P()] += *gp);
+  R(a[1], a[P()] -= g);
+  R(a[1], a[P()] *= g);
+  R(a[1], a[P()] <<= g);
+}
+static void t5(void) {
+  R(l[1], l[P()] += g);
+  R(a[1], a[P()] += (V(), g));
+  R(a[1], a[P()] += g ? h : 3);
+  R(a[1], a[P()] += vg);
+  R(ip[1] - a, ip[1] = a, ip[P()] += g);
+  R(ip[1] - a, ip[1] = a, ip[P()] -= g);
+  R(a[1], a[P()] /= g);
+  R(a[1], a[P()] = h ? g : 2);
+  R(S[1].x, S[P()] = h - 1 ? T1 : T0);
+  R(S[1].x, S[P()] = h - 1 ? Vs() : T0);
+  R(S[1].x, S[P()] = (struct s){g, h});
+  R(S[1].x, S[P()] = (struct s){V(), h});
+}
+static void t6(void) {
+  R(S[1].x, S[P()] = (struct s){id(g)});
+  R(a[1], a[P()] = g = 5);
+  R(a[1], a[P()] = ++g);
+  R(a[1], a[P()] = g++);
+  R(a[1], a[P()] = g += 3);
+  R(a[1], a[P()] = b[0] = 5);
+  R(a[1], a[P()] = gl = 5);
+  R(l[1], l[P()] = g = 5);
+  R(a[1], a[P()] = b[V() - 5] = V2());
+  R(a[1], a[P()] = b[id(0)] = V());
+  R(S[1].x, S[P()] = T0 = T1);
+  R(a[1], a[P()] = (g = 5) + 1);
+}
+static void t7(void) {
+  R(a[1], a[P()] = (g = V()));
+  R(a[1], a[P()] = T0.x = 5);
+  R(a[1], a[P()] = --g);
+  R(a[1], a[P()] = b[0]++);
+  R(a[1], a[P()] = gp[0] = 4);
+  R(a[1], a[P()] = vg = 4);
+  R(a[1], a[P()] = vg);
+  R(l[1], l[P()] = vg);
+  R(ip[1] == b, ip[P()] = b);
+  R(ip[1] == b, ip[P()] = gp);
+  R(ip[1] == &b[1], ip[P()] = gp + 1);
+  R(ip[1] == b, ip[P()] = gp + 0);
+}
+static void t8(void) {
+  R(ip[1] == &b[0], ip[P()] = &gp[0]);
+  R(ip[1] == &b[1], ip[P()] = &gp[1]);
+  R(ip[1] == &b[1], ip[P()] = &b[h]);
+  R(ip[1] == &T0.x, ip[P()] = &gs->x);
+  R(a[1], a[P()] = !g);
+  R(a[1], a[P()] = g == 1);
+  R(a[1], a[P()] = g && h);
+  R(a[1], a[P()] = g * 1);
+  R(a[1], a[P()] = 0 + g);
+  R(a[1], a[P()] = (int)(long)g);
+  R(a[1], a[P()] = _Generic(1, int: g));
+  R(a[1], a[P()] = __extension__ g);
+}
+static void t9(void) {
+  R(a[1], a[P()] = 1 ? g : h);
+  R(a[1], a[P()] = (int){V()});
+  R(a[1], a[P()] = (int){g});
+  R(a[1], a[P()] = (struct s){g, 2}.x);
+  R(a[1], a[P()] = Vs().x);
+  R(a[1], a[P()] = Vsp()->x);
+  R(a[1], a[P()] = *Vip());
+  R(a[1], a[P()] = (*Vip())++);
+  R(a[1], a[P()] = ++*Vip());
+  R(a[1], a[P()] = *Vip() = 3);
+  R(a[1], a[P()] = *Vip() + 1);
+  R(S[1].x, S[P()] = *Vsp());
+}
+static void t10(void) {
+  R(a[1], a[P()] = ab(V(), g));
+  R(a[1], a[P()] = ab(V(), V2()));
+  R(a[1], a[P()] = ab(g, V()));
+  R(a[1], a[P()] = ab(g, h));
+  R(a[1], a[P()] = id(id(g)));
+  R(a[1], a[P()] = (V(), id(g)));
+  R(a[1], a[P()] = (V(), id(V2())));
+  R(a[1], a[P()] = (V(), b[V2() - 6]));
+  R(a[1], a[P()] = 1 ? id(g) : 0);
+  R(a[1], a[P()] = (id(g)));
+  R(a[1], a[P()] = Vf()());
+  R(a[1], a[P()] = (*fnp)());
+}
+static void t11(void) {
+  R(a[1], a[P()] = (g ? two : thr)());
+  R(a[1], *(P(), &a[1]) = V());
+  R(a[1], *(P(), &a[1]) = V() + 1);
+  R(a[1], a[gp == bb] = 0, *gp = V());
+  R(b[0], *gp = (P(), 3));
+  R(bb[0], *gp = (P(), 3));
+  R(bb[0], *gp = P());
+  R(bb[0], *gp = P() + 1);
+  R(bb[1], gp[1] = P() * 3);
+  R(T1.x, gs->x = P() + 4);
+  R(T0.x, gs->x = P());
+  R(T1.x, gs->x += P());
+}
+static void t12(void) {
+  R(bb[1], gp[1] += P());
+  R(T0.x, *gs = Vs());
+  R(bb[0], *gp++ = P() + 1);
+  R(b[1], *++gp = P() + 1);
+  R(a[1], a[P()] = b[0] = g = 5);
+  R(a[1], a[P()] = b[V() - 5] = b[V2() - 6] = 5);
+  R(a[1], a[P()] = b[0] = V() + 1);
+  R(a[1], a[P()] = (V(), g = 5));
+  R(a[1], (a[P()] = V()) + 1);
+  R(a[2], a[2] = (a[P()] = V2()));
+  R(a[2], a[2] = a[P()] = V2() + 1);
+  R(a[1], a[P()] = b[0] += 2);
+}
+static void t13(void) {
+  R(a[1], a[P()] = b[0] -= V());
+  R(a[1], a[P()] = (g));
+  R(a[1], a[P()] = *&g);
+  R(a[1], a[P()] = b[0] ? g : 0);
+  R(a[1], a[P()] = (g, h));
+  R(N[1].s.x, N[P()].s = T0);
+  R(N[1].s.x, N[P()].s.x = T0.y);
+  R(N[1].k[1], N[P()].k[1] = V() + g);
+  R(N[1].k[1], N[P()].k[g - 6] = V());
+  R(arr2[1][1], arr2[P()][g - 6] = V());
+  R(N[1].s.x, (&N[P()])->s.x = *&T0.x);
+  R(ps[1] == &T1, ps[P()] = gs);
+}
+static void t14(void) {
+  R(ps[1] == &T1, ps[P()] = gs + 0);
+  R(l[1], l[P()] = gs - &T0);
+  R(1[a], 1[a] = 0, P()[a] = V() + 1);
+  R(a[1], a[P()] = 0[b]);
+  R(a[1], a[P()] = 0[gp]);
+  R(a[1], a[P()] = b[0] = b[1] = b[2] = V() + 1);
+  R(a[1], (a[P()] = g = 5, 0));
+  R(g, g = a[P()] = V());
+  R(g, g = a[P()] = V() + 2);
+  R(T0.x, gs->x = a[P()] = V());
+  R(T1.x, gs->x = a[P()] = V());
+  R(gl, gl = a[P()] = V() + 2);
+}
+static void t15(void) {
+  R(b[1], b[g - 6] = a[P()] = V());
+  R(a[1], g = 1, (a[P()] = g) + (a[P()] = V()));
+  R(a[1], a[P()] = ((void)V(), g));
+  R(a[1], a[P()] = *(V(), &g));
+  R(a[1], a[P()] = (V(), T0).x);
+  R(a[1], a[P()] = (V(), gs)->x);
+  R(a[1], a[P()] = (V() ? g : h));
+  R(a[1], a[P()] = -g);
+  R(a[1], a[P()] = - -g);
+  R(a[1], a[P()] = (int)-1 & g);
+  R(a[1], a[P()] = g & -1);
+  R(a[1], a[P()] = g | 0);
+}
+static void t16(void) {
+  R(a[1], a[P()] = g - 0);
+  R(S[1].x, S[P()] = mm(T0, T1));
+  R(a[1], a[P()] = mm(T0, T1).x);
+  R(a[1], a[P()] = by(T0));
+  R(a[1], a[P()] = by(gs[0]));
+  R(a[1], a[P()] = by((struct s){g}));
+  R(a[1], a[P()] = ({ int k = V(); k + g; }));
+  R(a[1], a[P()] = ({ for (int k = 0; k < 2; k++) V(); g; }));
+  R(S[1].x, S[P()] = ({ struct s q = T0; q; }));
+  R(a[1], a[P()] = ({ g = 5; }));
+  R(a[1], a[P()] = (g = 5, h));
+  R(a[1], a[P()] = *&*gp);
+}
+static void t17(void) {
+  R(a[1], a[P()] = *(gp + 0));
+  R(a[1], a[P()] = (&T0)->x);
+  R(a[1], a[P()] = (*gs).x);
+  R(S[1].x, S[P()] = (*gs));
+  R(S[1].x, S[2] = S[P()] = T0);
+  R(S[2].x, S[2] = S[P()] = T0);
+  R(S[1].x, S[P()] = S[2] = T0);
+  R(a[1], a[P()] = Vi()(V2()));
+  R(a[1], a[P()] = Vi()(V2()) + 1);
+  R(a[1], a[P()] = Vi()(g));
+}
+/* a local's: one whose address the program takes is what the place left in it, any other its own */
+static int Q(int *p) { strcat(tr, "Q"); *p = 7; return 1; }
+static int self(int d) {
+  static int st;
+  if (d) { strcat(tr, "s"); st = 7; return 1; }
+  R(a[1], st = 1, a[self(1)] = st + 1);
+  return 0;
+}
+static void locals(void) {
+  int x, y = 3; static int st; int v[2]; struct s t;
+  R(a[1], x = 1, a[Q(&x)] = x);
+  R(a[1], x = 1, a[Q(&x)] = x + 1);
+  R(a[1], x = 1, a[Q(&x)] += x + 1);
+  R(a[1], x = 1, a[Q(&x)] = id(x));
+  R(a[1], x = 1, a[Q(&x)] = y + 1);
+  R(a[1], st = 1, a[Q(&st)] = st + 1);
+  R(a[1], v[0] = 1, a[Q(v)] = v[0] + 1);
+  R(a[1], v[0] = 1, a[Q(v)] = v[0]);
+  R(a[1], t.y = 1, a[Q(&t.y)] = t.y + 1);
+  R(a[1], t = (struct s){1, 1}, a[Q(&t.x)] = by(t) + 1);
+}
+int main(void) {
+  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); locals(); self(0);
+  return 0;
+}

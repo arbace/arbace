@@ -787,6 +787,17 @@ The C forms' §9 (directives as forms, macro invocations, `:full`'s text) with t
   and `/usr/lib/llvm23/lib/clang/23/include` for clang); in C, CS32 (a) puts the compiler's directory first. The host data
   records both lists (`test/cpp/host/search-gxx.txt`, `search-clang.txt`). Which compiler's list the preprocessor uses is
   the oracle's: clang's, since the AST is clang's (proposal CP23).
+- **A named divergence, clang's dialect: `<stdfloat>`** (cpp-concepts-table-1223, the header census; built as recommended,
+  not ruled by the user). The code generator's native parser reads with clang's predefined macros
+  (`cpp/target/host/predefined/clang/STD.h`, `cpp/target/clang.edn`), as the oracle's AST was made with them, and clang 23.1.5
+  defines none of [basic.extended.fp]'s `__STDCPP_FLOAT16_T__`, `__STDCPP_FLOAT32_T__`, `__STDCPP_FLOAT64_T__`,
+  `__STDCPP_FLOAT128_T__`, `__STDCPP_BFLOAT16_T__` (none in `predefined/clang/c++23.h` or `gnu++23.h`), which g++ 15.2 and
+  `cpp/target/dialect.edn` define from C++23 on (`predefined/gxx/c++23.h`). So libstdc++'s `<stdfloat>` declares no
+  `std::float32_t` for our route, and a program that tests the macros takes the other branch: the census's `stdfloat.use`
+  (C++23, `#if defined(__STDCPP_FLOAT32_T__) && defined(__STDCPP_FLOAT64_T__)`) generates with the string
+  `"no float32_t/float64_t\n"` alone, where g++ prints `1.500 2.250`, `5.250` and `1`; clang++ answers as we do. Class:
+  clang's dialect, the program's own verdict that of clang, not a fault of the route; `<stdfloat>` included alone
+  (`stdfloat.inc`) generates.
 - **compiler-rt's public headers** (decision 97 (a), the user 2026-12-21; queue 890). The target tree's clang resource directory,
   the list's last entry, holds compiler-rt's public headers beside clang's own, so that `<sanitizer/asan_interface.h>` is found
   as clang finds it with compiler-rt installed. They are made from the same pinned llvm-project-23.1.5 tarball, as
@@ -1142,14 +1153,26 @@ What only names a reference or a pointer to a class makes no object of it, and i
 
 Of the standard headers, `<memory>`, `<any>` and `<map>` are compared whole with g++ (`hdr-memory.cpp`, `hdr-any-map.cpp`). Open, refused
 by name: `std::variant<int, std::string> v = "abc"` ("no viable function among 0") and `std::visit` (an `if constexpr` condition not
-evaluated); of `<tuple>`, compared in pieces, a program of `std::make_tuple`, `std::tuple_cat` and `std::apply` ("packs of different
-lengths in one expansion"). Not yet compared: `<optional>`, run only in one program with `<variant>`, and `<functional>` and `<chrono>`, whose programs
+evaluated). A program of `<tuple>` and `<string>` with `std::make_tuple`, `tie`, `tuple_cat` and `apply` equals g++'s, run by hand; its
+pattern of two packs in one parameter list is `two-packs.cpp`. Not yet compared: `<optional>`, run only in one program with `<variant>`, and `<functional>` and `<chrono>`, whose programs
 had not been generated after 500 s on a loaded host.
 
 A member template defined outside its class is the declaration with its template parameters, constraints and signature, and a definition
 that fits none or several is refused by name (`member-template-definitions.cpp`, `template-definitions.cpp`); of two conversion function
 templates the more specialized one converts (`conversion-templates.cpp`); a constrained pack holds each argument to its concept,
-in templates and lambdas (`lambda-constraint.cpp`). Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
+in templates and lambdas (`lambda-constraint.cpp`). A declaration's default arguments and `explicit(...)` are judged in its own
+parameters' names, whatever the definition calls them (`declaration-names.cpp`). A member outside a partial specialization is found by its
+qualifier after preprocessing; one that names no specialization declared before is refused, never the primary template's
+(`partial-outside.cpp`). Of two specializations that differ by a constraint alone the template-head tells which, and a qualifier may leave out
+default arguments (`member-qualifiers.cpp`); members that differ by `&`, `&&`, const or volatile alone each have their own body (`ref-qualified-members.cpp`). A member of a member class template of a class template is defined outside both
+(`nested-template-members.cpp`); refused by name are one of a partial specialization of the member template, one more than one class
+template deep, and an explicit specialization `template <> template <> int A<char>::M<char>::g()`. A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
+typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`).
+An array declared without a bound has the one its completing declaration, its definition outside the class template or its explicit
+specialization gives, a pack's elements and elided braces counted, and `sizeof` of one never completed is refused (`array-bounds.cpp`; the
+checker's r31-array-bounds.C). `template <class T> int M<T>::b[][2] = {1, 2, 3, 4}` has 16 bytes, clang++'s answer and the standard's; g++
+15.2 says 32, a brace-elided list in a template counted by its items. A variable template declared `extern` and defined later is one template.
+Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
 The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
@@ -1175,6 +1198,37 @@ table pointer. A primary base brings its own alignment, not a pointer's. A base 
 (clang++ steps by the lowered one). A class is no POD, its tail reused by a derived class, when it declares a constructor, gives a member an initializer, has a [[no_unique_address]]
 member, or provides a destructor or a copy assignment (one defaulted where it is declared does not count). A [[no_unique_address]] member with virtual bases takes their bytes too.
 An empty class of alignas(8) has 8 bytes. A member's own packed on a type made of a template's argument, no pointer, is ignored.
+
+**Refusals and limits of cpp-silent-1224.** A class of `ms_struct` layout with bit-fields is refused by name (before, laid out by the
+Itanium rules: ms-struct.cpp's 4 bytes, g++'s and clang's 12); without bit-fields it is taken, laid out by the Itanium rules.
+A call of a function declared with GNU's `error` attribute is refused by name
+except in code no execution reaches: `if (0)`, a constant's `if (b)`, `while (false)` and after a `return`, all four
+taken as g++ 15.2 takes them (clang++ 23 refuses the constant's `if (b)`, so there the route is narrower than clang's refusal); built
+as recommended, not ruled by the user. So too behind a branch on a constant of the IR clang writes at -O0 that does not fold in the
+front end, `if (__builtin_constant_p(n))`, `__builtin_constant_p(n) ? er(1) : 7`, `if (nullptr)`, and in the body of a switch whose
+constant no case and no default takes, `switch (0) { case 1: ... }`: g++ and clang++ take each (a32a3ed's review; the row
+error-attr-ir-dead.cpp). The calling convention: a class whose first eightbyte is padding alone, `struct D { Less c; double d; }`,
+passes and returns its second alone, a double (clang's direct argument at offset 8); a class of one `__int128` is INTEGER in both
+eightbytes; a member function pointer that does not find two integer registers goes byval, by the address of a copy (the row
+abi-review.cpp). A long double or binary128 literal below the normal range is rounded to the denormal's fewer bits, ties to even,
+`0x1.8p-16445L` the second least long double (ldouble-denormal-ties.cpp). A switch on a constant writes, as clang's EmitSwitchStmt, the
+statements of the label it takes, the case that matches or else the default, and those falling in from it: a call of a function with
+the error attribute elsewhere in the body is taken (`switch (0) { case 1: er(1); break; default: x = 2; }`, error-attr-switch-default.cpp).
+A part no execution reaches from its branch that holds a label, a goto's or a case's, is live, and such a call there refused as by g++
+and clang++ (`goto L; if (nullptr) { L: er(1); }`, `goto L; while (false) { L: er(1); }`, `goto L; switch (0) { case 1: L: er(1); }`,
+`switch (nn) { if (nullptr) { case 3: er(1); } }`: error-attr-dead-if, -while, -switch, -switch-item, -case.cpp; a32a3ed's e/l03, l05).
+Open, for a later branch (main's word, a32a3ed's reviews of 9679b7ae7f and 4ed9bd0550): a function with the error attribute declared
+only, as it is mostly used, its dead call still written, so that the link fails loudly with it undefined where both compilers link
+(the rows define it); and `switch ((unsigned)x) { case -1: case 4294967295u: ; }` is not seen as a duplicate case value, clang refusing
+the IR then, so the program fails loudly. A constructor inherited through a virtual base, `struct V2 : virtual B2 { using B2::B2; }`,
+is refused, a limit (on main too). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
+(`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
+"duplicate case value" or, the first label in source order that meets an earlier one a GNU range, "duplicate (or overlapping) case
+value". `__builtin_add_overflow` and its
+siblings over `__int128` operands or results, which g++ and clang take, are refused by name, a stated limit (operands and results
+of 8 bytes at most: the check is i128-wide); a `bool` result, which g++ refuses and clang takes, is refused too, as is an enumeration's. The rows of
+`test/cpp/selftest/silent-defaults.sh` link `silent/rt-stub.c`, whose `__cxa_throw` aborts: a throw, and a cleanup run as one
+unwinds, is unjudged on that route (a9a3's c4-throw, g++'s and clang's `cleanup 4`, `caught 5`, `end`).
 
 ## 16. Coverage
 

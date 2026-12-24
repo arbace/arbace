@@ -1144,22 +1144,6 @@
                                 :else x))]
           (walk t))))))
 
-(defn- opaque-in
-  "queue 600d: the opaque type of definition ID in the type T (an output's `Option<impl Trait>`), nil when none"
-  [t id]
-  (cond (and (vector? t) (= :opaque (first t)) (= id (nth t 2 nil))) t
-        (coll? t) (some #(opaque-in % id) (if (map? t) (vals t) t))
-        :else nil))
-
-(defn- at-opaque
-  "queue 600d: the part of the type BT at the place the opaque type of definition ID has in the type PAT (BT an instance
-  of PAT), nil when the shapes part"
-  [bt pat id]
-  (cond (and (vector? pat) (= :opaque (first pat)) (= id (nth pat 2 nil))) bt
-        (and (vector? pat) (vector? bt) (= (count pat) (count bt)) (or (not (keyword? (first pat))) (= (first pat) (first bt))))
-        (some (fn [[p b]] (when (opaque-in p id) (at-opaque b p id))) (map vector pat bt))
-        :else nil))
-
 (defn- hidden-type [op]
   (let [cache (or *opaque-cache* (atom {}))]
     (if (contains? @cache op)
@@ -1168,14 +1152,15 @@
         ;; RFP33 (a): the opaque type's definition names its defining function (its parent); the hidden type that body's
         ;; typeck gives it (its return-position opaque type: the body's type), the definer's parameters taken from the use's
         ;; clauses (the opaque type's args)
-        (let [d (c/def-of (:parent od))
+        ;; (rust-refuse-2-1223: a trait's method's own body only where its impl has none, typeck's :default)
+        (let [d (let [d (c/def-of (:parent od))] (when (or (= :default (nth op 4 nil)) (not (tc/trait-opaque? op))) d))
               out (when (and d (#{"Fn" "AssocFn"} (str (:kind d))) (map? (:node d)) (:body (:node d)))
                     (:output (try (tc/erased-sig (:id d)) (catch Throwable _ nil))))
               ;; (queue 600d: an opaque type inside the output, `Option<impl Iterator>`: the body's type at its place)
-              oo (opaque-in out (nth op 2 nil))
+              oo (tc/opaque-in out (nth op 2 nil))
               h (when oo
                   (let [res (tc/body-results d)]
-                    (some-> (:ty (get res [(first (:hir-id (:node d))) :body])) tc/erase-ty (at-opaque out (nth op 2 nil))
+                    (some-> (:ty (get res [(first (:hir-id (:node d))) :body])) tc/erase-ty (tc/at-opaque out (nth op 2 nil))
                             (close-definer-closures (:id d))
                             (subst-map (param-args (nth oo 3 nil) (nth op 3 nil))))))]
           (swap! cache assoc op h)
@@ -1197,12 +1182,12 @@
         (seq? t) (apply list (map reveal t))
         :else t))
 
-(defn- reveal-safe
+(defn reveal-safe
   "queue 600d: T revealed (reveal), T itself when its opaque types' definers are not at hand"
   [t]
   (try (reveal t) (catch Throwable _ t)))
 
-(defn- has-opaque? [t] (boolean (some #(and (vector? %) (= :opaque (first %))) (tree-seq coll? seq t))))
+(defn has-opaque? [t] (boolean (some #(and (vector? %) (= :opaque (first %))) (tree-seq coll? seq t))))
 
 (defn- reveal-consts
   "RFP33 (a): the blocks' function item constants whose type names an opaque type (`twice::<impl Fn(i32) -> i32>`) revealed,
@@ -1241,9 +1226,48 @@
 
 (declare remove-uninit-drops state-transform)
 
+(defn align-of "The alignment of the type T as mono lays it out, nil where it has no layout (a parameter's)" [t]
+  (try ((requiring-resolve 'arbace.rust.front.mono/type-align) t) (catch Throwable _ nil)))
+
+(defn within-packed
+  "is_within_packed (rustc_const_eval/src/util/alignment.rs): the least N of the packed types PLACE goes through after its last deref, or nil"
+  [body p]
+  (loop [proj (place-proj p) n nil]
+    (if (or (empty? proj) (= "deref" (k (peek proj))))
+      n
+      (let [proj' (pop proj) t (place-tc body (mk-place (place-local p) proj'))
+            q (when (and (= :adt (first t)) (number? (second t))) (tc/repr-pack (second t)))]
+        (recur proj' (if (and n q) (min (long n) (long q)) (or n q)))))))
+
+(defn- disaligned?
+  "is_disaligned: whether PLACE lies in a packed type and its own type wants more than that type's alignment, or is not known to want less"
+  [body p]
+  (when-let [n (within-packed body p)]
+    (let [al (align-of (place-tc body p))] (or (nil? al) (> (long al) (long n))))))
+
+(defn add-moves-for-packed-drops
+  "AddMovesForPackedDrops (rustc_mir_transform/src/add_moves_for_packed_drops.rs): a drop of a place a packed type may leave unaligned moves
+  it to a temporary first, dropped there, its storage dead before the drop's target (rust-silent-1224: this was the identity, and a
+  destructor saw a `&mut` at an odd address). A std type's packing is not known here: none has a field that needs drop"
+  [body]
+  (if (= tc/*fault* "rf-packed-drops")
+    body
+    (reduce (fn [b [bb blk]]
+              (let [t (:term blk)]
+                (if-not (and (= "drop" (k t)) (disaligned? body (second t)))
+                  b
+                  (let [ty (place-tc body (second t)) l (count (:locals b)) nb (count (:blocks b))]
+                    (-> b
+                        (update :locals conj {:mut true :scope 0 :ty (build/ty-form ty)})
+                        (update :local-tys conj ty)
+                        (update :blocks conj {:cleanup (boolean (:cleanup blk)) :stmts [(list 'storage-dead l)] :after-dbg [] :term (list 'goto (nth t 2))})
+                        (update-in [:blocks bb] (fn [x] (-> x (update :stmts #(into (vec %) [(list 'storage-live l) (list 'assign (mk-place l []) (list 'use (list 'move (second t))))]))
+                                                            (assoc :term (relist t (assoc (vec t) 1 (mk-place l []) 2 nb)))))))))))
+            body (map-indexed vector (:blocks body)))))
+
 (def pipeline
   "Each pass's -Zdump-mir name and its function; a promoted body starts at ImpossibleClauses. Passes that change nothing
-  in the corpus's bodies are identities here (ImpossibleClauses: no impossible predicates; Subtyper: no subtyping projections; AddMovesForPackedDrops: no packed drops;
+  in the corpus's bodies are identities here (ImpossibleClauses: no impossible predicates; Subtyper: no subtyping projections;
   StateTransform: below, a coroutine's)"
   [["LintAndRemoveUninhabited" (fn [b] (lint-and-remove-uninhabited b (:local-tys b) build/uninhabited-adt?))]
    ["SimplifyCfg-initial" simplify-cfg]
@@ -1263,7 +1287,7 @@
    ["Subtyper" identity]
    ["ElaborateDrops" (fn [b] (elaborate-drops b))]
    ["AbortUnwindingCalls" abort-unwinding-calls]
-   ["AddMovesForPackedDrops" identity]
+   ["AddMovesForPackedDrops" add-moves-for-packed-drops]
    ["EraseDerefTemps" erase-deref-temps]
    ["ElaborateBoxDerefs" elaborate-box-derefs]
    ;; queue 600 coroutines: a coroutine's body its resume function, its drop shim and layout beside it
@@ -1315,6 +1339,10 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Move paths (rustc_mir_dataflow/src/move_paths/{mod,builder}.rs, un_derefer.rs), over the types that need drop
 
+(def ^:dynamic *path-ty?* "Whether a place of the type T has a move path: those that need drop to the elaboration, every one to borrowck" (fn [t] (build/needs-drop? t)))
+(def ^:dynamic *path-local?* "Whether the local's places have move paths (borrowck: those it asks for)" (constantly true))
+(def ^:dynamic *inactive-uninit* "mark_inactive_variants_as_uninit: the elaboration's, not borrowck's" true)
+
 (defn- subpath-of
   "MoveSubPath::of: [:one KEY], [:subslice from to], :skip or :stop"
   [e]
@@ -1336,8 +1364,8 @@
     (vec (for [q places i (range (count (place-proj q)))]
            [(mk-place (place-local q) (subvec (place-proj q) 0 i)) (nth (place-proj q) i)]))))
 
-(defn- adt-dtor? [t] (and (= :adt (first t)) (not (box? t)) (tc/implements-drop? t)))
-(defn- union? [t] (and (= :adt (first t)) (number? (second t)) (= "Union" (:kind (c/def-of (second t))))))
+(defn adt-dtor? [t] (and (= :adt (first t)) (not (box? t)) (tc/implements-drop? t)))
+(defn union? [t] (and (= :adt (first t)) (number? (second t)) (= "Union" (:kind (c/def-of (second t))))))
 
 (defn- proj-tc [body t e]
   (case (k e)
@@ -1379,7 +1407,7 @@
                 nil
                 (let [union-path (if (and (= :field (first key)) (union? pt)) (or union-path base) union-path)
                       et (proj-tc body pt e)]
-                  (if-not (build/needs-drop? et)
+                  (if-not (*path-ty?* et)
                     nil
                     (if union-path
                       (recur (rest ps) base union-path)
@@ -1389,7 +1417,7 @@
                         (recur (rest ps) b2 union-path)))))))))
         (on-move (or union-path base))))))
 
-(defn- find-path
+(defn find-path
   "MovePathLookup::find: [:exact PATH] or [:parent PATH-or-nil]"
   [md p]
   (if-let [r0 (get (:locals md) (place-local p))]
@@ -1403,13 +1431,13 @@
         [:exact r]))
     [:parent nil]))
 
-(defn- gather-moves
+(defn gather-moves
   "gather_moves: the move paths, the moves out and the initializations of BODY's places whose types need drop"
   [body]
   (let [md (atom {:paths [] :locals [] :projections {} :un-derefer {} :moves {} :inits {} :arg-inits []})
         _ (swap! md assoc :locals
                  (vec (for [[i l] (map-indexed vector (:locals body))]
-                        (when (and (not (:deref-temp l)) (build/needs-drop? (nth (:local-tys body) i)))
+                        (when (and (not (:deref-temp l)) (*path-local?* i) (*path-ty?* (nth (:local-tys body) i)))
                           (new-path! md nil (mk-place i []))))))
         loc (atom [0 0])
         ;; (rust-diff-1223: gather_move's split of an array's subslice, `let [x, r @ ..] = a`, into its elements' paths, so that all
@@ -1466,7 +1494,7 @@
           nil)))
     @md))
 
-(defn- children
+(defn children
   "on_all_children_bits' order: the path, then each child's subtree (a path's first child its newest)"
   [md path]
   (loop [todo [path] acc []]
@@ -1502,8 +1530,12 @@
         (when (and s (= "assign" (k s)) (= discr (second s)) (= "discriminant" (k (nth s 2))))
           (let [ep (second (nth s 2)) et (place-tc body ep)]
             (when (= :adt (first et))
-              (let [vals (tc/discriminant-values (second et))]
-                [ep (mapv (fn [[v _]] (.indexOf ^java.util.List (mapv bigint vals) (bigint v))) (nth t 2))]))))))))
+              (let [vals (mapv bigint (tc/switch-values (second et)))]
+                [ep (mapv (fn [[v _]] (let [i (.indexOf ^java.util.List vals (bigint v))]
+                                        (when (and (neg? i) (not= tc/*fault* "rf-signed-switch"))
+                                          (throw (ex-info (str "passes: a switch on a discriminant to " v ", no variant's") {:what "a switch's value" :x v})))
+                                        i))
+                          (nth t 2))]))))))))
 
 (defn- inactive-variant-paths
   "on_all_inactive_variants: the paths under ENUM-PLACE's downcasts to variants INACTIVE? holds for"
@@ -1525,7 +1557,7 @@
   goes without it)"
   true)
 
-(defn- maybe-places
+(defn maybe-places
   "The fixpoint of MaybeInitializedPlaces (INIT? true: exclude_inactive_in_otherwise, skipping_unreachable_unwind) or
   MaybeUninitializedPlaces (mark_inactive_variants_as_uninit, DEAD-UNWINDS skipped): each block's entry state (a set of
   paths; nil an unreachable block's, for inits)"
@@ -1581,7 +1613,7 @@
                         (let [[r mpi] (find-path md rarg)
                               st (if (= :exact r) (reduce (fn [s c] (if init? (conj s c) (disj s c))) st (children md mpi)) st)]
                           (prop resume st)))
-              "switch" (if-let [[ep variants] (switch-int-data body bb t)]
+              "switch" (if-let [[ep variants] (when *inactive-uninit* (switch-int-data body bb t))]
                          (do (doseq [[i [_ target]] (map-indexed vector (nth t 2))]
                                (let [active (nth variants i)
                                      ps (inactive-variant-paths md ep #(not= % active))]
@@ -1593,7 +1625,7 @@
         (recur)))
     @entry))
 
-(defn- state-before
+(defn state-before
   "The state before the statement or terminator at LOC (seek_before_primary_effect) from the block's entry state"
   [body md entry init? [bb i]]
   (when-let [st0 (nth entry bb)]
@@ -1808,7 +1840,7 @@
                                        [(list 'assign (mk-place dl []) (list 'discriminant (:place d)))])))]
                 (drop-flag-test-block d sb succ unwind)))
             (open-drop-for-multivariant [d t succ unwind]
-              (let [vals (tc/discriminant-values (second t))
+              (let [vals (tc/switch-values (second t))
                     st (atom {:values [] :normal [] :unwind [] :otherwise false :otherwise-glue false})]
                 (doseq [[vi vname fs] (adt-variants t)]
                   (if-let [vpath (downcast-subpath (:path d) vi)]
@@ -2028,7 +2060,7 @@
            :locals [{:mut true :scope 0 :ty (build/ty-form unit)} {:mut false :scope 0 :ty (build/ty-form rt)}]
            :local-tys [unit rt] :scopes [[nil nil nil nil false]] :debug []
            :blocks [{:cleanup false :stmts [] :after-dbg [] :term '(goto 1)} {:cleanup false :stmts [] :after-dbg [] :term '(return)}]}]
-    (-> b elaborate-drops (dissoc :drop-shim) remove-noop-landing-pads simplify-cfg reborrow-copies dedup-switch-targets abort-unwinding-calls add-call-guards)))
+    (-> b elaborate-drops (dissoc :drop-shim) add-moves-for-packed-drops remove-noop-landing-pads simplify-cfg reborrow-copies dedup-switch-targets abort-unwinding-calls add-call-guards)))
 
 (defn fnptr-shim
   "queue 600 (C6): a function item's FnPtrShim (compiler/rustc_mir_transform/src/shim.rs' make_shim: build_call_shim with

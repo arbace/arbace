@@ -122,8 +122,10 @@
   same: arith_extendlsl64's extension (UXTX or SXTX, option<1:0> fixed 11, DecodeAddSubERegInstruction's six bits) and
   tbz_imm32_63's bit 5 (b5, fixed 1 in TBZX and TBNZX: DecodeTestAndBranch's bit), and a 32-bit integer's fixed point scale's bit 5
   (bit 15, fixed 1 in the W records: DecodeFixedPointScaleImm32 is given the six bits, and the scale is 32 or fewer), and DSBnXS's
-  CRm{1-0} (0b11: the barrier's encoding, 3, 7, 11 or 15). LLVM's .td files fix no other operand's bits to 1."
-  (into {"arith_extendlsl64" 0x18 "tbz_imm32_63" 0x20 "barrier_nxs_op" 3}
+  CRm{1-0} (0b11: the barrier's encoding, 3, 7, 11 or 15), and a narrowing shift's immh top bit (vecshiftR16Narrow 8, R32 16, R64 32: fixed
+  1 in the records, DecodeVecShiftR<N>ImmNarrow ORs it in, then N less it; mach-arm64-sat-1224, the shift was read N/2 too great). LLVM's
+  .td files fix no other operand's bits to 1."
+  (into {"arith_extendlsl64" 0x18 "tbz_imm32_63" 0x20 "barrier_nxs_op" 3 "vecshiftR16Narrow" 8 "vecshiftR32Narrow" 16 "vecshiftR64Narrow" 32}
         (for [r ["" "recip_"] f ["f16" "f32" "f64"]] [(str "fixedpoint_" r f "_i32") 0x20])))
 
 (defn- word-bits
@@ -209,11 +211,14 @@
    "MSRpstateImm1" (fn [vs] (pstate? :pstate1 (long (vs "pstatefield"))))})
 
 (defn- reserved
-  "The shifted and extended register records' reserved operands, which LLVM's DecodeThreeAddrSRegInstruction and
-  DecodeAddSubERegInstruction refuse (the Arm ARM's UNDEFINED and reserved values): an add or subtract shifted by ROR, a W
-  record's shift of 32 or more, an extension's shift above 4. A test as `incomplete`'s, or nil (CRS23-A3-B4)."
+  "The immediate, shifted and extended register records' reserved operands, which LLVM's DecodeAddSubImmShift,
+  DecodeThreeAddrSRegInstruction and DecodeAddSubERegInstruction refuse (the Arm ARM's UNDEFINED and reserved values): an add or
+  subtract of an immediate shifted by 24 or 36 (mach-silent-1224: some of the words are ADDG's and SUBG's) or of a register shifted by
+  ROR, a W record's shift of 32 or more, an extension's shift above 4. A test as `incomplete`'s, or nil (CRS23-A3-B4)."
   [insn]
   (cond
+    (re-matches #"(ADD|ADDS|SUB|SUBS)[WX]ri" insn)
+    (fn [vs] (< (bit-shift-right (long (vs "imm")) 12) 2))
     (re-matches #"(ADD|ADDS|SUB|SUBS)[WX]rs" insn)
     (let [w? (= \W (nth insn (- (count insn) 3)))]
       (fn [vs] (let [k (long (vs "shift"))] (and (not= 3 (bit-shift-right k 6)) (not (and w? (>= (bit-and k 0x3f) 32)))))))
@@ -318,6 +323,7 @@
                            (:implicit s) (do (when-not (= v 0) (refuse :operand insn "'s " (:name s) " is implicit, 0, not " (pr-str v))) m)
                            :else (assoc m (:field s) (slot-field insn rec s v))))
                        {} (map vector ss ops))
+        _ (when-let [ok? (reserved insn)] (when-not (ok? vals) (refuse :operand insn "'s operands " (pr-str ops) " are a reserved encoding")))
         w (reduce (fn [^long acc [f flo ilo wd]]
                     (bit-or acc (bit-shift-left (bit-and (bit-shift-right (long (fields f)) (long flo)) (dec (bit-shift-left 1 (long wd))))
                                                 (long ilo))))

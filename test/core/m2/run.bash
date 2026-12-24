@@ -119,7 +119,7 @@ row() { # ID PKG
 do_run() {
   . "$root/bin/lib/host.bash"
   "$root/bin/ci" cirun-build --ensure > "$w/cirun-build.log" 2>&1 || { cat "$w/cirun-build.log" >&2; return 1; }
-  export -f one row ci_budget arbace_host_exe; export w root tmo mem TMPDIR
+  export -f one row ci_budget arbace_host_exe arbace_host_arch; export w root tmo mem TMPDIR
   awk -F'\t' '$3 == "ok" {print $1 "\t" $2}' "$w/forms.tsv" > "$w/torun.tsv"
   tr '\t' '\n' < "$w/torun.tsv" | xargs -d '\n' -n 2 -P "$jobs" bash -c 'row "$1" "$2"' _ > "$w/rows.tsv"
   echo "m2 run: $(wc -l < "$w/rows.tsv") programs run"
@@ -133,7 +133,7 @@ do_check() {
     (ulimit -v "$mem" && GOMAXPROCS=${GOMAXPROCS:-4} timeout "$tmo" "$(arbace_host_exe)" -m arbace.go.run --errorcheck "$w/forms" "go.m2.$2" < /dev/null > /dev/null 2>&1); st=$?
     printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$st" "$(echo "$(date +%s.%N) - $t0" | bc)"
   }
-  export -f chk1 arbace_host_exe; export w root tmo mem
+  export -f chk1 arbace_host_exe arbace_host_arch; export w root tmo mem
   awk -F'\t' '$3 == "ok" {print $1 "\t" $2}' "$w/forms.tsv" | tr '\t' '\n' | xargs -d '\n' -n 2 -P "$jobs" bash -c 'chk1 "$1" "$2"' _ > "$w/check.tsv"
   echo "m2 check: $(wc -l < "$w/check.tsv") packages checked"
 }

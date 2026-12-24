@@ -248,7 +248,7 @@
                              (symbol (m/simple-name c)))
                            anns))
            self))
-       :else (do (note! :warn/odd-type) (class-ref env (.tsym (object-type)))))
+       :else (throw (ex-info (str "convert: no form is known for the type " t) {})))
      ;; the annotations of an inner type written as (.. ...) go on its element
      (when-not dotted
        anns))))
@@ -339,7 +339,8 @@
     (let [c (m/nested-of a)]
       (list (class-ref env (m/compound-class c))
             (into {} (for [[n v] (m/compound-values c)] [(keyword n) (attr-value env v nil)]))))
-    (do (note! :warn/annotation-value) nil)))
+    ;; written as nil it was read back as no value at all (java-reflect-1224)
+    (throw (ex-info "repr/java: an annotation's value that is no constant, class, enum constant, annotation or array" {}))))
 
 (declare compound-item)
 
@@ -781,15 +782,13 @@
       (= nm "super") (r 'super (erasure (attr/type-of t :types/this)))
       (and (= "VAR" (m/kind sym)) (local? sym))
       (r (or (get (:locals env) sym)
-             (do (note! :warn/unknown-local)
-                 (when (System/getenv "REPR_JAVA_DEBUG") (println "unknown local" nm "in" (str (current-class env))))
-                 (symbol nm)))
+             (throw (ex-info (str "convert: the local variable " nm " is not in scope in " (current-class env)) {})))
          (var-type sym))
       (= "VAR" (m/kind sym))
       (do (note! :form/field-read)
           (r (field-ref env sym) (var-type sym)))
       (= "TYP" (m/kind sym)) (r (class-ref env sym) :type)
-      :else (do (note! :warn/odd-ident) (r (symbol nm) (erasure (attr/type-of t :types/ident)))))))
+      :else (throw (ex-info (str "convert: the name " nm " is of an unknown kind, " (m/kind sym)) {})))))
 
 (defn- type-expr?
   "True when expression tree `t` names a type (or package), not a value (JLS 6.5; attr's, JFS71)."
@@ -1006,6 +1005,26 @@
   [env m site ctor? ve]
   (and ve (only-method-named? env m site ctor?) (erased-varargs-elem? m ve)))
 
+(defn- cast-args
+  "Arguments `afs` (stub nodes `nodes`) of a call of `m`, an anonymous class's own method, which param-tags cannot pin (they
+  need the class's name): each reference argument cast to its parameter's type, as the source's own upcast had it
+  (`up((Object) \"s\")` of up(Object) and up(String), which without the cast was a call of up(String)), and a literal,
+  which is of no one primitive type to Clojure, converted to its parameter's (`up(1)` of up(int) and up(long)). Refused by
+  name where the casts do not choose `m` either."
+  [env site m afs nodes]
+  (let [ps (erased-params m)
+        lit? (fn [p n] (and (prim? p) (= :const (:op n)) (widen-op (tag-name p))))]
+    (when (or (not= (count ps) (count afs))
+              (res/pin-needed? :instance (current-class env) site m
+                               (map (fn [p n] (if (and (prim? p) (not (lit? p n))) n (res/arg-node p nil))) ps nodes) false))
+      (throw (ex-info (str "repr/java: a call of " (m/sname m) ", an anonymous class's method, that no cast chooses") {})))
+    (note! :form/anonymous-cast)
+    (map (fn [p f n] (cond
+                       (lit? p n) (list (lit? p n) f)
+                       (or (prim? p) (= (:type n) (:type (res/arg-node p nil)))) f
+                       :else (cast-form env f p)))
+         ps afs nodes)))
+
 (defn- ret-type [m] (m/erased-ret m))
 
 (defn- invocation [env t]
@@ -1067,12 +1086,13 @@
                      (if static?
                        (pin-needed? :static (current-class env) head-class m nodes (and ve loose?))
                        (pin-needed? :instance (current-class env) site m nodes (and ve loose?))))
-            ;; an anonymous class cannot be named: pin with the declaring class, or not at all
+            ;; an anonymous class cannot be named: pin with the declaring class, or, for a method of its own, keep the
+            ;; upcasts that chose the method (cast-args)
             head-class (if (and (not static?) (m/class-sym? head-class) (m/anonymous? head-class))
                          (let [o (m/owner m)]
-                           (when pin? (note! :warn/anonymous-qualifier))
                            (if (and (m/class-sym? o) (not (m/anonymous? o))) o nil))
                          head-class)
+            afs (if (and pin? (not head-class)) (cast-args env site m afs nodes) afs)
             pin? (and pin? head-class)
             rt (if (and (= nm "clone") (m/array? site)) site (ret-type m))
             rt (if poly? (erasure (attr/type-of t :infer/poly-result)) rt)]
@@ -2149,6 +2169,17 @@
     :RETURN [:return]
     nil))
 
+(defn- yielded
+  "The form of a yield of the switch expression being converted, an integer literal (a conditional's too) as a long where long-yields?
+  asks it."
+  [env form]
+  (cond
+    (not (:yield-long env)) form
+    (integer? form) (do (note! :conv/long-yield) (list 'long form))
+    (and (seq? form) (symbol? (first form)) (= "if" (name (first form))) (= 4 (count form)))
+    (let [[i c a b] form] (with-meta (list i c (yielded env a) (yielded env b)) (meta form)))
+    :else form))
+
 (defn- jump-stmt [env ctx t]
   (let [k (jump-key t)]
     (if (and (contains? (:jumps ctx) k)
@@ -2158,7 +2189,7 @@
           (cond
             (and (tr/is? t :RETURN) (tr/f t :expr))
             (with-hoisting env (tr/f t :expr) :before (fn [env e] (coerce env (ex env e) (:ret env))))
-            (tr/is? t :YIELD) [(coerce env (ex env (tr/f t :value)) (:yield-type env))]
+            (tr/is? t :YIELD) [(yielded env (coerce env (ex env (tr/f t :value)) (:yield-type env)))]
             :else (get (:jumps ctx) k)))
       (case (tr/tag t)
         :RETURN (do (note! :form/return)
@@ -2169,7 +2200,7 @@
         :YIELD (let [y t]
                  (note! :form/yield-break)
                  [(list (h env 'break) (use-label! env (attr/jump-target y))
-                        (coerce env (ex env (tr/f y :value)) (:yield-type env)))])
+                        (yielded env (coerce env (ex env (tr/f y :value)) (:yield-type env))))])
         :BREAK (let [target (norm-target (attr/jump-target t))
                              li (loop-info env target)]
                          (note! :form/break)
@@ -2972,7 +3003,10 @@
 
 (defn- const-label [env sel-type e]
   (let [e (tr/skip-parens e)
-        et #(attr/type-of e :types/constant)]
+        et #(attr/type-of e :types/constant)
+        ;; nil is the label `case null` (java-reflect-1224: case ("k" == "k" ? 5 : 6) was one)
+        const #(let [v (m/type-const (et))]
+                 (if (nil? v) (throw (ex-info "repr/java: a case label whose constant is not known" {})) v))]
     (cond
       (= "BOT" (tag-name (et))) nil
       ;; a constant named nil qualified by its enum, E/nil, as declared (member-name; javac compiles
@@ -2981,11 +3015,11 @@
                               (if (unreadable-names n) (member-name (m/tsym sel-type) n) (symbol n)))
       (tr/is? e :LITERAL)
       (let [x (literal env e)]
-        (if (seq? (:f x)) (m/type-const (et)) (:f x)))
+        (if (seq? (:f x)) (const) (:f x)))
       ;; a constant label's name is a variable's (JFS71: no symbol asked)
       (or (tr/is? e :IDENT) (tr/is? e :SELECT))
-      (let [x (ex env e)] (if (seq? (:f x)) (m/type-const (et)) (:f x)))
-      :else (let [v (m/type-const (et))]
+      (let [x (ex env e)] (if (seq? (:f x)) (const) (:f x)))
+      :else (let [v (const)]
               (note! :switch/folded-label)
               (if (= "CHAR" (tag-name (et))) (char (int v)) v)))))
 
@@ -3182,6 +3216,18 @@
             (r (list (h env 'let) bv (:f v)) (:t v)))))
       (switch-form-1 env t x))))
 
+(defn- long-yields?
+  "Whether the literals that switch expression `t` of type long yields must say so: a long literal's form is an int literal's, and the
+  analyzer takes a switch of integer literals alone for an int; a conditional's may be literals too, and a yield that leaves by a
+  break is typed apart from the others."
+  [t]
+  (let [lit? (fn lit? [x] (let [x (tr/skip-parens x)] (or (tr/is? x :LITERAL) (tr/is? x :CONDEXPR) (tr/is? x :SWITCH_EXPRESSION)
+                                                          (and (or (tr/is? x :NEG) (tr/is? x :POS)) (lit? (tr/f x :arg))))))
+        rules (keep (fn [c] (let [b (tr/f c :body)] (when (and b (tr/expression? b)) b))) (tr/f t :cases))
+        ys (map #(tr/f % :value) (jumps-to (tr/f t :cases) t #(tr/is? % :YIELD)))]
+    (and (= "LONG" (tag-name (erasure (attr/type-of t :types/expr))))
+         (or (every? lit? (concat rules ys)) (boolean (seq ys))))))
+
 (defn- switch-form-1
   [env t _]
   (label-kw! env t "switch")
@@ -3191,13 +3237,14 @@
         groups (case-groups (tr/f t :cases))
         k [:yield t]
         arm-ctx {:fall [] :jumps {k :value} :vpos k}
+        long-yields (long-yields? t)
         body-fn (fn [env' g]
-                  (let [env' (assoc env' :yield-type ty)
+                  (let [env' (assoc env' :yield-type ty :yield-long long-yields)
                         b (:rule g)]
                     (cond
                       (and b (tr/expression? b))
                       (let [x (ex env' b)]
-                        (coerce env' x ty true))
+                        (yielded env' (coerce env' x ty true)))
                       b (do-form (stmts env' arm-ctx [b]))
                       :else (do-form (stmts env' arm-ctx (:stats g))))))
         [arms default] (switch-arms env sel-type groups body-fn)

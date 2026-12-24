@@ -268,10 +268,12 @@
 ;; annotations (§4.4), kept as data for the emitter: [{:type desc :visible bool :values ...}]
 
 (def ^:dynamic *lenient*
-  "When true, an annotation whose type or values cannot be resolved (a type outside the world, an
-  undeclared fact of the edge) is left out of annotations-now instead of failing: the run-time
-  annotations' encoder (arbace.classes.annot, F14) records what resolves."
+  "When true, an annotation that names a class outside the world (unlinked) is a gap in annotations-now's answer,
+  {:type desc or nil :visible bool :gap {:name :missing}}, instead of an error: the run-time annotations' encoder
+  (arbace.classes.annot, F14) records it by name. Any other error is one here too."
   false)
+
+(defn- unlinked [what sym] (fail (str what ": " sym) {:arbace/unlinked (str sym)}))
 
 
 (defn- retention [n]
@@ -305,7 +307,7 @@
     ;; constant written as a conversion, (unchecked-byte 1) for javac's (byte) 1, is a constant (java-design-1123: annotation
     ;; UnitTest's byte, short and float elements and defaults, t04725, were "Unknown annotation: unchecked-byte")
     (and (seq? v) (symbol? (first v)) (not (t/prim? desc)))
-    (let [an (or (resolve-class-sym scope (first v)) (fail (str "Unknown annotation: " (first v))))]
+    (let [an (or (resolve-class-sym scope (first v)) (unlinked "Unknown annotation" (first v)))]
       {:annotation (assoc (let [m (second v)] {:type (t/internal->desc an)
                                                 :values (into {} (for [[k x] (if (map? m) m {:value m})]
                                                                    [(name k) (ann-value scope (element-type an (name k)) x)]))})
@@ -329,8 +331,12 @@
     {:enum desc :name (name v)}
 
     :else
-    (let [c (analyze-const-form scope v desc)]
-      {:const c})))
+    (do
+      ;; an enum constant's class outside the world is not known to be an enum
+      (when (and (symbol? v) (namespace v) (not (resolve-class-sym scope (symbol (namespace v)))))
+        (unlinked "Unknown class" (namespace v)))
+      {:const (or (analyze-const-form scope v desc)
+                  (fail (str "An annotation's value is no constant: " (pr-str v))))})))
 
 (declare annotations-now)
 
@@ -353,11 +359,16 @@
                      (when-let [t (.getAnnotation c java.lang.annotation.Target)]
                        (set (map str (.value ^java.lang.annotation.Target t))))))))
 
+(defn- targets-of
+  "annotation-targets of annotation a's type; nil (applicable) for a gap whose type is not known."
+  [a]
+  (when (:type a) (annotation-targets (t/desc->internal (:type a)))))
+
 (defn for-target
   "Annotations applicable to declaration context `target` (an ElementType name), as javac
   propagates record component annotations."
   [anns target]
-  (delay (vec (filter #(let [ts (annotation-targets (t/desc->internal (:type %)))]
+  (delay (vec (filter #(let [ts (targets-of %)]
                          (or (nil? ts) (ts target)))
                       (force anns)))))
 
@@ -367,9 +378,7 @@
   "Declaration annotations in metadata m for declaration context `context` (an ElementType
   name): those without @Target or whose @Target includes it."
   [scope m context]
-  (delay (vec (filter #(let [ts (if *lenient*
-                                  (try (annotation-targets (t/desc->internal (:type %))) (catch Exception _ nil))
-                                  (annotation-targets (t/desc->internal (:type %))))]
+  (delay (vec (filter #(let [ts (targets-of %)]
                          (or (nil? ts) (ts context)
                              ;; an annotation interface is a type too
                              (and (= context "ANNOTATION_TYPE") (ts "TYPE"))))
@@ -391,7 +400,7 @@
       (vec (concat
              (when (and m tn (not= "V" (:desc tn)))
                (for [a (annotations-now scope m)
-                     :let [ts (annotation-targets (t/desc->internal (:type a)))
+                     :let [ts (targets-of a)
                            path (t/element-path tn)]
                      :when (and ts (ts "TYPE_USE") (not (seen [(:type a) path])))]
                  (assoc a :ref ref :path path)))
@@ -426,7 +435,7 @@
                   tps)))))
 
 (defn- annotation-now [scope k v]
-  (let [n (or (resolve-class-sym scope k) (fail (str "Unknown annotation type: " k)))
+  (let [n (or (resolve-class-sym scope k) (unlinked "Unknown annotation type" k))
         r (retention n)]
     (when (not= r :source)
       {:type (t/internal->desc n)
@@ -437,12 +446,25 @@
                                      [(name ek) (ann-value scope (element-type n (name ek)) ev)]))
                  :else {"value" (ann-value scope (element-type n "value") v)})})))
 
+(defn- annotation-gap
+  "The gap an annotation of type symbol k leaves where class `missing` is outside the world."
+  [scope k missing]
+  (let [n (resolve-class-sym scope k)
+        r (if n (retention n) :runtime)]
+    (when (not= r :source)
+      {:type (when n (t/internal->desc n)) :visible (= r :runtime)
+       :gap {:name (str/replace (str (or n k)) "/" ".") :missing (str/replace (str missing) "/" ".")}})))
+
 (defn annotations-now
   [scope m]
   (vec (for [[k v] m
              :when (symbol? k)
              :let [a (if *lenient*
-                       (try (annotation-now scope k v) (catch Exception _ nil))
+                       (try (annotation-now scope k v)
+                            (catch Exception e
+                              (if-let [u (:arbace/unlinked (ex-data e))]
+                                (annotation-gap scope k u)
+                                (throw e))))
                        (annotation-now scope k v))]
              :when a]
          a)))
@@ -793,7 +815,7 @@
                  ;; (round 52, n-java-conv): at their paths, as a parameter's
                  (force (type-annotations scope ref (parse-type scope tg) rm))
                  (for [a (annotations-now scope rm)
-                       :let [ts (annotation-targets (t/desc->internal (:type a)))]
+                       :let [ts (targets-of a)]
                        :when (and ts (ts "TYPE_USE"))]
                    (assoc a :ref ref :path "")))))
            (apply concat
@@ -912,6 +934,28 @@
 
 (declare resolve-members!)
 
+(defn- overrides-final [n c m]
+  (str "The method " (:name m) " of " (str/replace n "/" ".") " overrides the final one of " (str/replace c "/" ".")))
+
+(defn- check-members!
+  "Refuses two fields of one name, two methods or constructors of one name and descriptor (JVMS 4.5, 4.6), and a method that
+  overrides a final one of its descriptor (JLS 8.4.3.3; the JVM: IncompatibleClassChangeError); one of another erasure, which
+  needs a bridge, is add-bridges!'s to refuse."
+  [n fields methods]
+  (p/distinct! (str "a field declared twice in " (str/replace n "/" ".")) (map :name fields))
+  (p/distinct! (str "a method declared twice in " (str/replace n "/" ".")) (map #(str (:name %) (:desc %)) methods))
+  (let [hides (bit-or Opcodes/ACC_STATIC Opcodes/ACC_PRIVATE)
+        own (into {} (for [m methods :when (and (:member m) (not= "<init>" (:name m)) (not (has? (:flags m) hides)))]
+                       [[(:name m) (:desc m)] m]))]
+    (when (seq own)
+      (doseq [c (take-while some? (iterate #(:super (env/info %)) (:super (decl! n))))
+              m (:methods (env/info c))
+              :when (and (has? (:flags m) Opcodes/ACC_FINAL) (not (has? (:flags m) hides))
+                         (own [(:name m) (:desc m)])
+                         (or (has? (:flags m) (bit-or Opcodes/ACC_PUBLIC Opcodes/ACC_PROTECTED))
+                             (= (t/package-of c) (t/package-of n))))]
+        (fail (overrides-final n c m))))))
+
 (defn resolve-members!
   "Enters the fields and methods of n, declared and derived (§6). Supertypes in the
   compilation are entered first (for deftype-style signature inference)."
@@ -1017,6 +1061,7 @@
                         :kind :ctor :scope scope}])
                     ctors)
             all-fields (vec (concat enum-fields record-fields fields))
+            _ (check-members! n all-fields (concat enum-methods methods ctors))
             all-methods (vec (concat enum-methods record-methods methods ctors))
             ;; A8c: the methods the class's declaration outside the world adds (*completion*)
             ;; (have: its own methods and the concrete ones it inherits through the supertypes it declares: a
@@ -1213,7 +1258,11 @@
   [actx]
   (boolean (or (:ctor-prologue actx) (some-> (:ctor-phase actx) deref (= :prologue)))))
 
-(defn make-binding [actx sym type & {:as more}]
+(defn make-binding
+  "The binding of a local (a let's, a parameter's, a catch's, a pattern's, ...); its modifiers are asked here (parse/check-modifiers),
+  Clojure's code aside."
+  [actx sym type & {:as more}]
+  (when-not (:clojure actx) (p/check-modifiers :local sym (meta sym)))
   (merge {:id (next-id) :sym sym :type type :frame (:frame actx)} more))
 
 (defn with-local [actx b] (assoc-in actx [:locals (:sym b)] b))
@@ -1915,9 +1964,10 @@
       (= from :bigint)
       (if checked?
         (fail (str "Literal out of range: " (:val n)))
-        (let [l (.longValue ^Number (:val n))]
+        (let [v (:val n) l (.longValue ^Number v)]
+          ;; a floating value is the literal's own, not its low 64 bits' (c2j-silent-1224)
           (const-node to (case to "I" (unchecked-int l) "J" l "S" (unchecked-short l) "B" (unchecked-byte l)
-                               "C" (unchecked-char l) "F" (unchecked-float l) "D" (unchecked-double l)))))
+                               "C" (unchecked-char l) "F" (.floatValue ^Number v) "D" (.doubleValue ^Number v)))))
       ;; an explicit conversion of a literal is no literal (it does not narrow)
       (= from to) (if (= :const (:op n)) (dissoc n :literal) n)
       (not (t/prim? from)) (fail (str "Cannot convert " (pr-str from) " to " to))
@@ -1990,7 +2040,7 @@
         tn (when-let [tg (:tag m)] (parse-type sc tg))]
     (vec (concat
            (for [a (annotations-now sc (into {} (filter (comp symbol? key) m)))
-                 :let [ts (annotation-targets (t/desc->internal (:type a)))]
+                 :let [ts (targets-of a)]
                  :when (and ts (ts "TYPE_USE"))]
              [(if tn (t/element-path tn) "") a])
            (when tn
@@ -2081,6 +2131,17 @@
   (boolean (some #(and (seq? %) (symbol? (first %)) (#{"anon" "letclass" "class*"} (name (first %))))
                  (tree-seq coll? seq form))))
 
+(defn- lambda-in?
+  "Does form hold a lambda or a method reference (each analyzed once: it is numbered)?"
+  [form]
+  (boolean (some lambda-form? (tree-seq coll? seq form))))
+
+(defn- apart
+  "actx for a branch read for its type alone: its breaks join lists of their own, not those a label's type is made of."
+  [actx]
+  (let [own (fn [t] (assoc t :breaks (atom [])))]
+    (cond-> actx (:labels actx) (update :labels update-vals own) (:break-target actx) (update :break-target own))))
+
 (defn- analyze-if [actx [_ test then else :as form]]
   (when (> (count form) 4) (fail "Too many arguments to if"))
   (let [tn (if (keyword? test) (const-node "Z" true) (analyze actx test))]
@@ -2097,11 +2158,18 @@
         ;; narrow constant beside one, takes it
         (if (and (not (:clojure actx)) (= 4 (count form)) (or (literal-tail? live) (and (= :const (:op live)) (#{"S" "B" "C"} (:type live))))
                  (not (class-def-in? dead)))
-          (let [ty (unify-nodes [live (analyze actx dead)])]
+          (let [ty (unify-nodes [live (analyze (apart actx) dead)])]
             (if (and (#{"I" "S" "B" "C"} ty) (not= ty (:type live)))
               (let [n (convert-node live ty)] (cond-> n (= :const (:op n)) (dissoc :literal)))
               live))
-          live))
+          ;; a reference's too (JLS 15.25.3: true ? 1 : "s" is an Object, which chooses an overload and types a local): the branch
+          ;; taken as a value of both branches' type
+          (if (and (not (:clojure actx)) (= 4 (count form)) (t/ref? (value-type (:type live))) (not (class-def-in? dead)) (not (lambda-in? dead)))
+            (let [ty (unify-nodes [live (analyze (apart actx) dead)])]
+              (if (and (t/ref? (value-type ty)) (not= ty (:type live)) (not= ty :null))
+                {:op :cast :class ty :expr live :type ty}
+                live))
+            live)))
       (let [thn (analyze actx then)
             eln (analyze actx else)
             ty (unify-nodes [thn eln])]
@@ -2210,6 +2278,20 @@
 
 (declare analyze-field-access super-node field-super-node)
 
+(defn- check-assignable!
+  "Refuses an assignment of the final field f where the JVM throws IllegalAccessError (JVMS 6.5, putfield and putstatic): a static
+  one is assigned in its class's initializer alone, another in its class's constructors and instance initializers, never in a
+  lambda. ^:jvm/writes-finals (b2j's): a class file from before version 53, whose every method may assign the class's."
+  [actx f]
+  (when (has? (:flags f) Opcodes/ACC_FINAL)
+    (let [static? (static-flag? f)
+          init? (= :class-init (:kind (:frame actx)))]
+      (when-not (and (= (:owner f) (:class actx))
+                     (or (if static? (and init? (:static actx)) (or (:in-ctor actx) (and init? (not (:static actx)))))
+                         (:jvm/writes-finals (:meta (decl (:class actx))))))
+        (fail (str "Cannot assign the final field " (:name f) " of " (str/replace (str (:owner f)) "/" ".") " outside its "
+                   (if static? "class's initializer" "constructors")))))))
+
 (defn- analyze-set! [actx [_ target v]]
   (cond
     (and (symbol? target) (contains? (:locals actx) target))
@@ -2222,6 +2304,7 @@
 
     (and (symbol? target) (nil? (namespace target)) (find-own-field actx target))
     (let [[f c] (find-own-field actx target)
+          _ (check-assignable! actx f)
           vn (convert-node (analyze actx v) (:desc f) :what (str "value for " target))]
       (if (static-flag? f)
         {:op :set-static :field f :owner (:owner f) :val vn :type (:desc f)}
@@ -2238,6 +2321,8 @@
                  (fail (str "Unknown class in set!: " target)))
           f (env/find-field cn (name target))]
       (when-not (and f (static-flag? f)) (fail (str "No static field " target)))
+      (when-not (env/accessible? (:class actx) f) (fail (str "Field not accessible: " target)))
+      (check-assignable! actx f)
       {:op :set-static :field f :owner cn :type (:desc f)
        :val (convert-node (analyze actx v) (:desc f))})
 
@@ -2245,6 +2330,7 @@
     (let [fname (subs (name (first target)) 2)
           tn (or (field-super-node actx (second target)) (analyze actx (second target)))]
       (analyze-field-access actx tn fname (fn [f owner]
+                                            (check-assignable! actx f)
                                             {:op :set-field :field f :owner owner :target tn
                                              :val (convert-node (analyze actx v) (:desc f)) :type (:desc f)})))
 
@@ -2255,6 +2341,7 @@
         (analyze-set! actx (list 'set! (symbol (str/replace cn "/" ".") fname) v))
         (let [tn (analyze actx obj)]
           (analyze-field-access actx tn fname (fn [f owner]
+                                                (check-assignable! actx f)
                                                 {:op :set-field :field f :owner owner :target tn
                                                  :val (convert-node (analyze actx v) (:desc f))
                                                  :type (:desc f)})))))
@@ -3365,7 +3452,9 @@
 
       (#{"aget" "aset" "alength"} cop)
       (let [an (analyze actx (first args))]
-        (if (t/array? (value-type (:type an)))
+        ;; Clojure's code calls the function, which answers a wrong count itself
+        (when-not (:clojure actx) (some-> (p/misshapen (symbol "arbace.core" cop) form) fail))
+        (if (and (t/array? (value-type (:type an))) (nil? (p/misshapen (symbol "arbace.core" cop) form)))
           (case cop
             "aget" (analyze-aget actx form an)
             "aset" (analyze-aset actx form an)
@@ -3407,6 +3496,7 @@
 
       :else
       (do
+        (some-> (p/misshapen form) fail)
         (or
           (when (nil? (namespace op))
             (case op
@@ -4033,6 +4123,7 @@
                 :when (not= (:desc impl) (:desc meth))
                 :when (not (present? (:name meth) (:desc meth) (:impl-owner impl)))]
           (let [[bps _] (t/parse-method-desc (:desc meth))]
+            (when (and (= n (:impl-owner impl)) (has? (:flags meth) Opcodes/ACC_FINAL)) (fail (overrides-final n s meth)))
             (swap! bridges conj
                    {:name (:name meth) :desc (:desc meth) :owner n
                     :bridge-of (assoc impl :owner (:impl-owner impl))
@@ -4895,7 +4986,8 @@
             (cond
               (vector? l)
               (let [[pf & opts] l
-                    {guard :when} (apply hash-map opts)
+                    [{guard :when} more] (p/split-options :case (str "the case " (pr-str l)) opts)
+                    _ (when (seq more) (fail (str "Bad pattern case: " (pr-str l))))
                     [p pactx] (analyze-pattern actx pf st)
                     gn (when guard (analyze pactx guard))]
                 {:labels [{:pattern p}] :guard gn :body (analyze pactx body)})
@@ -4915,6 +5007,11 @@
                                           c (constant-label actx x (if (= kind :pattern) (if (= d t/string-desc) d "I") d))]
                                       {:const (:val c) :ctype (:type c)}))))]
                 {:labels labels :body (analyze actx body)}))))
+        _ (p/distinct! "a switch's label given twice"
+                       (concat (for [c cases l (:labels c) :when (not (:pattern l))]
+                                 (cond (:null l) "nil" (:default l) ":default" (:enum l) (:enum l)
+                                       (char? (:const l)) (str (int (:const l))) :else (pr-str (:const l))))
+                               (when dflt [":default"])))
         default (when dflt (analyze actx (first dflt)))
         ;; ordinals for an enum of the same top-level class, except in an enum constant's body
         ;; (Lower.enumNamesFor)
