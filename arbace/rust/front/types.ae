@@ -13,7 +13,7 @@
     E0277   an arithmetic or bit operator no impl gives its two scalars; an array or a slice indexed by no usize
     E0317, E0069   an `if` without `else` of a value; `return;` where a value is wanted
     E0369, E0600   an operator its left side (its operand) does not have
-    E0604, E0605, E0606, E0054   a cast of no kind Rust has
+    E0604, E0605, E0606, E0607, E0804, E0054   a cast of no kind Rust has
     E0063   a struct expression without one of its fields
 
   A miss is better than a false refusal: types are compared as far as both are known (same?), and a type this crate does not
@@ -48,7 +48,7 @@
 (defn- cval [x] (when (and (vector? x) (= :cval (first x))) (parse-long (str (second x)))))
 
 (defn same?
-  "Whether types A and B may be one type: false only when both are known and differ (regions and a fn pointer's ABI ignored)"
+  "Whether types A and B may be one type: false only when both are known and differ (regions ignored)"
   [a b]
   (cond
     ;; (two constant arguments, `N<2>` and `N<3>`)
@@ -67,10 +67,20 @@
       :adt (and (one-def? :adts (second a) (second b))
                 (or (not= (second a) (second b)) (every? true? (map same? (nth a 2 nil) (nth b 2 nil)))))
       (:closure :fndef) (= (second a) (second b))
-      :dyn (let [x (first (:principal (second a))) y (first (:principal (second b)))] (or (nil? x) (nil? y) (one-def? :traits x y)))
+      :dyn (let [x (first (:principal (second a))) y (first (:principal (second b))) args #(remove c/region? (second (:principal (second %))))]
+             (or (any-as-before?)
+                 ;; (rust-silent-4-1224: the auto traits written: `Box<dyn Debug>` for a `Box<dyn Debug + Send>` was taken, whose data then
+                 ;; crossed threads; and an object of auto traits alone for one of a trait)
+                 (and (or (= tc/*fault* "rf-object-gains")
+                          (and (= (nil? x) (nil? y)) (= (tc/object-autos {:autos (:autos (second a))}) (tc/object-autos {:autos (:autos (second b))}))))
+                      (or (nil? x) (nil? y) (one-def? :traits x y))
+                      ;; (rust-silent-3-1224: `Box<dyn Iterator<Item = i32>>` for one of u8)
+                      (or (not= x y) (every? true? (map same? (args a) (args b))))
+                      (let [p (into {} (for [[ad _ t] (:projections (second a))] [ad t]))] (every? (fn [[ad _ t]] (or (not (contains? p ad)) (same? (get p ad) t))) (:projections (second b)))))))
       :fnptr (let [x (second a) y (second b)]
                (or (not (map? x)) (not (map? y))
-                   (and (= (count (:inputs x)) (count (:inputs y))) (every? true? (map same? (:inputs x) (:inputs y)))
+                   (and (or (any-as-before?) (= tc/*fault* "rf-fn-quals") (= (tc/fn-quals x) (tc/fn-quals y)))
+                        (= (count (:inputs x)) (count (:inputs y))) (every? true? (map same? (:inputs x) (:inputs y)))
                         (same? (:output x) (:output y)))))
       true)))
 
@@ -95,7 +105,8 @@
   "X's value where type TO is wanted: E0308 when it cannot be one"
   [x to what]
   (when (and (map? x) (some? to) (not (fits? (:ty x) to)))
-    (report! x "E0308" (str "mismatched types: " what ": expected `" (show to) "`, found `" (show (:ty x)) "`"))))
+    (report! x (let [f (:ty x)] (if (and (= :closure (first f)) (= :fnptr (first to)) (not= (count (:inputs (nth f 2 nil))) (count (:inputs (second to))))) "E0593" "E0308"))
+             (str "mismatched types: " what ": expected `" (show to) "`, found `" (show (:ty x)) "`"))))
 
 (defn- prim? [t] (and (vector? t) (contains? scalars (first t))))
 (defn- num? [t] (and (vector? t) (contains? #{:int :uint :float} (first t))))
@@ -146,13 +157,33 @@
   (when (and (vector? t) (= :adt (first t)))
     (str (:kind (let [d (second t)] (if (number? d) (c/def-of d) (get (:adts c/*si*) d)))))))
 
+(defn- pointer-cast-refusal
+  "rust-silent-4-1224 (check_ptr_ptr_cast, check_ptr_addr_cast, check_addr_ptr_cast): the code of a cast between F and T of which one is a raw
+  pointer to an unsized type, else nil: its length or vtable can't be made up, nor may an object gain an auto trait or change its trait"
+  [f t]
+  (let [kind (fn [p] (when (= :ptr (first p)) (let [x (tc/struct-tail (nth p 2))] [(case (first x) :dyn :dyn (:slice :str) :len (:param :proj :opaque :ext-opaque :infer :unknown) nil :thin) x])))
+        [kf x] (kind f) [kt y] (kind t) wide #{:dyn :len}]
+    (cond (= tc/*fault* "rf-object-gains") nil
+          (and (wide kf) (contains? #{:int :uint} (first t))) "E0606"
+          (and (contains? #{:int :uint} (first f)) (wide kt)) "E0606"
+          (not (and kf kt (wide kt))) nil
+          (= :thin kf) (when (= :adt (first (nth t 2))) "E0607")   ; (a slice's: arbace.rust.front.body-check)
+          (not= kf kt) "E0606"
+          (= :len kf) nil
+          :else (let [bare (fn [o] [:dyn (assoc (second o) :autos []) nil])]
+                  (cond (not (same? (bare x) (bare y))) "E0606"
+                        (not (every? (tc/object-autos (second x)) (tc/object-autos {:autos (:autos (second y))}))) "E0804")))))
+
 (defn- cast-refusal
   "The code of a cast from F to T (no coercion's) that Rust does not have, else nil (cast.rs' do_check over the kinds known here)"
   [f t]
   (when (and (known? f) (known? t) (not= [:never] f) (not (same? f t)))
     (let [a (first f) b (first t)]
-      (cond (#{:closure :fndef :dyn} a) nil
-            (and (= :adt a) (= :adt b)) nil   ; CoerceUnsized's (a Box's), left to typeck
+      (cond (or (= :ptr a) (and (= :ptr b) (#{:int :uint} a))) (pointer-cast-refusal f t)
+            (and (#{:closure :fndef} a) (= :fnptr b) (not (any-as-before?))) "E0605"   ; (rust-silent-3-1224: of another signature)
+            (#{:closure :fndef :dyn} a) nil
+            (and (= :adt a) (= :adt b)) (when-not (any-as-before?) "E0605")   ; (CoerceUnsized's, a Box's, is typeck's coercion: T by here)
+            (and (= :ref a) (= :ref b) (not (any-as-before?))) "E0605"
             (contains? #{"Struct" "Union"} (adt-kind f)) "E0605"
             ;; (an enum with a field has no cast; a library's by its variants too)
             (and (= :adt a) (not (any-as-before?)) (some #(seq (tc/variant-fields (if (map? %) (or (:path %) (:id %)) %) (nth f 2 []))) (tc/variants-any (second f)))) "E0605"

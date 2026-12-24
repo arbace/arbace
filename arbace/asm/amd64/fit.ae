@@ -1,0 +1,65 @@
+(ns arbace.asm.amd64.fit
+  "A value that fits its field (emit-imm-guard-1224): the native emitter's guard on each instruction it encodes, so that no value
+  reaches the image or the executable cut to its field's width without a word. The matcher and encoder (arbace.asm.amd64.asm)
+  write an immediate in the field its instruction has, as llvm-mc does: `addl $4294967296, %eax` as 05 00000000, `addb $-129, %al`
+  as 04 7f, a disp32 of 0x80000000 that the CPU sign-extends, a shift by 64 that it masks to 0 (test/asm/limits/amd64.tsv,
+  test/asm/encode-edges-amd64/). The loader's text check would refuse such a word in an image (x86i's decode is not the MCInst),
+  but an executable has no loader. Built as main ruled, not ruled by the user.
+
+  The rules, each by the MCInst's name (its first width, 8, 16, 32 or 64; none, an SSE or AVX form's imm8):
+    an immediate of a W-bit instruction, W < 64: -2^(W-1) <= v < 2^W (the value signed or unsigned in W bits);
+    an imm32 of a 64-bit instruction (a name ending i32): -2^31 <= v < 2^31, what the CPU sign-extends;
+    an imm8 with no width in the name: -128 <= v < 256;
+    a shift's or a rotate's count (SHL SHR SAR ROL ROR RCL RCR SHLD SHRD): 0 <= n < 64 at 64 bits, < 32 below, the bits the
+      CPU keeps of it; a bit test's offset (BT BTC BTR BTS): 0 <= n < W, the bits the CPU keeps;
+    a displacement: -2^31 <= d < 2^31, a disp32 as the CPU sign-extends it.
+  An operand that is no integer (a label, a relocation's symbol) is the layout's.")
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *guard*
+  "false: the guard off, a control's (encode-edges-amd64.ae's guard-off: a cut value encoded without a word)."
+  true)
+
+(def ^:private ^java.util.concurrent.ConcurrentHashMap kinds (java.util.concurrent.ConcurrentHashMap.))
+(defn- kind
+  "The MCInst name's [WIDTH KIND]: its width (nil for none) and :shift, :bt, :i32 (a 64-bit instruction's sign-extended imm32) or
+  :plain; once a name."
+  [^String inst]
+  (or (.get kinds inst)
+      (let [w (when-let [[_ w] (re-find #"^[A-Z_]*?(8|16|32|64)" inst)] (Long/parseLong w))
+            k [w (cond (re-find #"^(SHL|SHR|SAR|ROL|ROR|RCL|RCR|SHLD|SHRD)(8|16|32|64)" inst) :shift
+                       (re-find #"^BT[CRS]?(16|32|64)" inst) :bt
+                       (and (= 64 w) (.endsWith inst "i32")) :i32
+                       :else :plain)]]
+        (.put kinds inst k)
+        k)))
+
+(defn- imm-why
+  "Why the immediate v does not fit the field of the instruction of kind [w k], or nil."
+  [v w k]
+  (case k
+    :shift (when-not (< -1 v (if (= 64 w) 64 32)) (str "a count the CPU keeps " (if (= 64 w) 6 5) " bits of"))
+    :bt (when-not (< -1 v w) (str "a bit offset the CPU keeps " (Long/numberOfTrailingZeros w) " bits of"))
+    :i32 (when-not (<= -2147483648 v 2147483647) "an imm32 the CPU sign-extends")
+    (cond (nil? w) (when-not (<= -128 v 255) "an imm8's 8 bits")
+          (< w 64) (when-not (and (<= (- (bit-shift-left 1 (dec w))) v) (< v (bit-shift-left 1 w))) (str w " bits")))))
+
+(defn cut
+  "nil when every immediate, count and displacement of the form fits its instruction's field (the MCInst named inst), else what
+  does not, by name: `the immediate 4294967296 is past ADD32ri's 32 bits`. One pass over the operands (the emitter calls it once
+  for each form it encodes first)."
+  [form ^String inst]
+  (when *guard*
+    (loop [os (next form)]
+      (when os
+        (let [o (first os)
+              why (when (seq? o)
+                    (let [h (first o) x (second o)]
+                      (cond (and (= 'imm h) (integer? x))
+                            (when-let [why (let [[w k] (kind inst)] (imm-why x w k))] (str "the immediate " x " is past " inst "'s " why))
+                            (and (= 'mem h) (map? x))
+                            (let [d (:disp x)]
+                              (when (and (integer? d) (not (<= -2147483648 d 2147483647)))
+                                (str "the displacement " d " is past " inst "'s disp32, which the CPU sign-extends"))))))]
+          (or why (recur (next os))))))))

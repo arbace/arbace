@@ -58,11 +58,17 @@
 
 (defn- own-params [d] (remove #(= :lifetime (:kind %)) (:params (c/generics-any d))))
 
+(defn- early-lifetimes "The number of lifetimes among D's own generics: a function's early-bound ones, an associated type's all" [d]
+  (if (= tc/*fault* "rf-lifetimes") 0 (count (filter #(= :lifetime (:kind %)) (:params (c/generics-any d))))))
+
+(defn- lifetimes-error [f nm]
+  [(err f "E0195" "lifetime parameters or bounds on `" nm "` do not match the trait's declaration")])
+
 (defn- fn-heads
   "Of each fn pointer and trait object within T, in order, what types/same? leaves out: a pointer's safety and ABI, an object's trait"
   [t]
   (for [x (parts t) :when (vector? x) :let [m (second x)] :when (and (#{:fnptr :dyn} (first x)) (map? m))]
-    (if (= :dyn (first x)) (first (:principal m)) [(= :unsafe (:safety m)) (or (:abi m) "Rust")])))
+    (if (= :dyn (first x)) (first (:principal m)) (tc/fn-quals m))))
 
 (defn- sig-errors
   "The function F of an impl against its trait's, TF, at the trait's arguments TARGS"
@@ -75,6 +81,8 @@
       (= :err (first (:output want))) nil
       (not= (count ls) (count ts)) [(err f "E0049" "`" nm "` has " (count ls) " type parameters but its trait's has " (count ts))]
       (not= (count (:inputs want)) (count (:inputs have))) [(err f "E0050" "`" nm "` has " (count (:inputs have)) " parameters but its trait's has " (count (:inputs want)))]
+      ;; (rust-silent-4-1224: check_region_bounds_on_impl_item: the lifetimes that a bound or a lone output makes early-bound)
+      (not= (early-lifetimes (:id f)) (early-lifetimes tf)) (lifetimes-error f nm)
       (not= (= :unsafe (:safety want)) (= :unsafe (:safety have)))
       [(err f "E0053" "method `" nm "` has an incompatible type for trait: expected " (if (= :unsafe (:safety want)) "unsafe" "safe") " fn, found " (if (= :unsafe (:safety have)) "unsafe" "safe") " fn")]
       (not= (or (:abi want) "Rust") (or (:abi have) "Rust"))
@@ -90,12 +98,15 @@
             odd #{:err :unknown :opaque :ext-opaque :infer :proj :cexpr :cpath :fndef}]
         (tc/with-solver f
           (fn []
-            (first (for [[a b] (map vector (sig have nil) (sig want args))
+            (concat
+             (first (for [[a b] (map vector (sig have nil) (sig want args))
                          :let [a (tc/normalize-deep a) b (tc/normalize-deep b)]
                          :when (and (not (has-part? odd a)) (not (has-part? odd b))
                                     (or (not (types/same? a b)) (not= (fn-heads a) (fn-heads b)) (and (not= a b) (= :param (first a) (first b)) (not= (second a) (second b)))
                                         (let [p? #(= :param (first %)) k? #(contains? #{:int :uint :float :bool :char :str :tuple :ref} (first %))] (or (and (p? a) (k? b)) (and (k? a) (p? b))))))]
-                     [(err f "E0053" "`" nm "` has an incompatible type for its trait: expected `" (show b) "`, found `" (show a) "`")]))))))))
+                     [(err f "E0053" "`" nm "` has an incompatible type for its trait: expected `" (show b) "`, found `" (show a) "`")]))
+             ;; (rust-silent-3-1224: `fn o() -> P` for a trait's `fn o() -> impl Display`)
+             (when-let [[code words] (tc/output-unmet (peek (sig want args)) (peek (sig have nil)))] [(err f code words ", required by `" nm "` of its trait")]))))))))
 
 (declare found at field-types super-closure)
 
@@ -118,6 +129,7 @@
    (mapcat (fn [f]
              (let [{:keys [kind def]} (get items (item-key items f))]
                (cond
+                 (and (= :type kind) (= "AssocTy" (kind-of f)) (number? def) (not= (early-lifetimes (:id f)) (early-lifetimes def))) (lifetimes-error f (nm-of f))
                  (and (= :type kind) (= "AssocTy" (kind-of f)) (number? def) (empty? (:params (:generics (:node f)))))
                  (let [v (c/type-of (:id f))]
                    (when-let [c (within f (for [c (c/item-bounds def) :when (= :trait (first c)) :let [as (second (second c))]] [(first (second c)) (into [v] (tc/erase-ty (c/subst (vec (rest as)) targs)))]))]

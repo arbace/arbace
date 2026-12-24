@@ -33,12 +33,19 @@
     ;; --class: Main run in jvm-eval's refused-run, so that a refusal met at run time (what the core does not find, since main's
     ;; ef40019b06, jvm-eval's not-found) is the run's, said as the last line, "refused: core.jvm-eval: core-refused: KIND: ...",
     ;; and not the marker's "ended: java.lang.UnsupportedOperationException" (jvm-silent-3-1224)
-    (try (let [go #(arbace.lang.Reflector/invokeStaticMethod (Class/forName (str n ".Main")) "main" (object-array [nil]))
-               r (if @files ((resolve 'arbace.kernel.jvmeval/refused-run) n go) (go))]
-           (when (and @files (string? r) (str/starts-with? r "core.jvm-eval: core-refused: "))
-             (.println System/out (str "refused: " (one-line r)))))
-         (catch Throwable e
-           (.println System/out (str "ended: " (.getName (class (cause e))) (let [t (first (.getStackTrace (cause e)))] (when (System/getenv "JAVA_DIFF_TRACE") (.printStackTrace (cause e)) (str " at " t))))))))
+    ;; a refusal a thread meets after the run's end (a daemon's; late-refusals) said after it as the program's last line too,
+    ;; "refused: late, of OWNER: LINE", the threads the run started waited for first (late-after); one of an earlier program's
+    ;; thread met in this one's run said here (aa590's reading of jvm-silent-3-1224: unsaid before)
+    (let [before (when @files ((resolve 'arbace.kernel.jvmeval/threads-now)))]
+      (try (let [go #(arbace.lang.Reflector/invokeStaticMethod (Class/forName (str n ".Main")) "main" (object-array [nil]))
+                 r (if @files ((resolve 'arbace.kernel.jvmeval/refused-run) n go) (go))]
+             (when (and @files (string? r) (str/starts-with? r "core.jvm-eval: core-refused: "))
+               (.println System/out (str "refused: " (one-line r)))))
+           (catch Throwable e
+             (.println System/out (str "ended: " (.getName (class (cause e))) (let [t (first (.getStackTrace (cause e)))] (when (System/getenv "JAVA_DIFF_TRACE") (.printStackTrace (cause e)) (str " at " t)))))))
+      (when @files
+        (doseq [[o _ l] ((resolve 'arbace.kernel.jvmeval/late-after) before)]
+          (.println System/out (str "refused: late, of " (or o "(none)") ": " (one-line l)))))))
   (flush)
   (.flush System/out))
 
@@ -48,7 +55,15 @@
     "--core" (do (require 'arbace.kernel.java) ((resolve 'arbace.kernel.java/install!) b))
     "--class" (do (require 'arbace.kernel.jvmeval) (reset! files [b c]))
     nil)
-  (binding [*print-length* nil *print-level* nil]
-    (run! run names))
+  (let [before (when @files ((resolve 'arbace.kernel.jvmeval/threads-now)))]
+    (binding [*print-length* nil *print-level* nil]
+      (run! run names))
+    ;; --class: each thread the programs started still alive past the route's wait, after the last program as its last lines,
+    ;; "left over: NAME, of OWNER" (item 5 of jvm-load-checks-1224: a daemon refusing past the wait was unsaid; java 26 ends it
+    ;; with the JVM, so judge.py takes the line as its own class in a program marked as leaving one, a fault in another)
+    (when @files
+      (doseq [[t o] ((resolve 'arbace.kernel.jvmeval/left-over) before)]
+        (.println System/out (str "left over: " t ", of " o)))
+      (.flush System/out)))
   (flush)
   (System/exit 0))

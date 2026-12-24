@@ -88,6 +88,7 @@ exe/atomlv.nodes exe/atomlv.out 0
 exe/atomloop.nodes exe/atomloop.out 42 --regs loop
 exe/volsig.nodes exe/volsig.out 42 --regs loop
 exe/volov.nodes exe/volov.out 42 --regs loop
+exe/llvm-far-args.nodes exe/llvm-far-args.out 0
 ROWS
 # volsig.c after the core's passes: what a handler writes, a loop still reads (doc/core/SPEC.md §12.11); the control volatile-merge,
 # the passes before the mark, shares the first wait's read with the one before it, and the wait never ends
@@ -225,6 +226,31 @@ exe_tool build "$d/exe/atomloop.nodes" "$w/atom-clobber" --regs loop --mutant at
 if [ "$st" != timeout ] && [ "$st" -lt 42 ]; then row ok "mutant atom-clobber: caught, its sums wrong (status $st)"; else row bad "mutant atom-clobber: status $st"; fi
 fi
 
+# a_cas's failure (atomics-order-1224, BACKEND-PILOT §31): musl's x86-64 a_cas is lock cmpxchg, a full barrier whether or not it
+# stores, so arm64's natives end a failure with dmb ish as musl's own aarch64 a_cas does. The row reads the natives' items as
+# emitted (exe's natives verb): the instruction first reached from the b.ne of each must be dmb ish; the mutant cas-nobarrier's must not
+if [ -z "$six" ]; then
+# cas_barrier FILE NAME: NAME's first instruction at its b.ne's label, or "none" (no b.ne, no instruction there)
+cas_barrier() {
+  awk -F'\t' -v nm="$2" '$1 == nm { k++; t[k] = $2; a[k] = $3; f[k] = $4 }
+    END { for (i = 1; i <= k; i++) if (t[i] == "br" && f[i] ~ /^\(b\.ne /) l = a[i]
+          for (i = 1; i <= k; i++) if (t[i] == "label" && a[i] == l) { for (j = i + 1; j <= k; j++) if (t[j] == "ins") { print a[j]; exit } }
+          print "none" }' "$1"
+}
+for m in - cas-nobarrier; do
+  o=$w/cas-natives${m#-}.txt
+  # shellcheck disable=SC2046
+  exe_tool natives a_cas,a_cas_p - --isa arm64 $([ "$m" = - ] || echo --mutant "$m") > "$o"
+  for nm in a_cas a_cas_p; do
+    got=$(cas_barrier "$o" "$nm")
+    if [ "$m" = - ]; then
+      if [ "$got" = "(dmb ish)" ]; then row ok "arm64 $nm: a failure ends with dmb ish"; else row bad "arm64 $nm: a failure's first instruction ${got}, not (dmb ish)"; fi
+    elif [ "$got" != "(dmb ish)" ] && [ "$got" != none ]; then row ok "arm64 mutant $m: caught, $nm's failure at ${got}"
+    else row bad "arm64 mutant $m: $nm's failure at ${got}"; fi
+  done
+done
+fi
+
 # arm64's (§29.5): the same programs, built here and run on a64i (its own machine, no arm64 host), against the same outputs but
 # one part, floats, whose NaNs are arm64's own. ARBACE_EXE_ARM64: another way to run them (on an arm64 host: env; qemu-aarch64),
 # which runs sig, thr, atom and stacks too: under a64i no timer interrupts a read, it has no fork with a memory of its own, and atom's
@@ -271,11 +297,20 @@ exe/atomlv.nodes exe/atomlv.out 0 -
 exe/atomloop.nodes exe/atomloop.out 42 - --regs loop
 exe/volsig.nodes exe/volsig.out 42 - --regs loop
 exe/volov.nodes exe/volov.out 42 - --regs loop
+exe/llvm-far-args.nodes exe/llvm-far-args.out 0 -
 ROWS
 b=$w/atom-clobber.a64; exe_tool build "$d/exe/atomloop.nodes" "$b" --isa arm64 --regs loop --mutant atom-clobber > "$b.log"
 # shellcheck disable=SC2086
 st=$(exe_end $a64 "$b")
 if [ -e "$b" ] && [ "$st" = timeout ]; then row ok "arm64 mutant atom-clobber: caught, its loop never ends (timeout)"; else row bad "arm64 mutant atom-clobber: status $st"; fi
+# llvm-far-args-1224: test/core/exe/llvm-far-args.nodes is test/core/kernel/llvm-far-args.ll as bin/core-kernel llvm-native links it
+# (its work's nodes/fixture:llvm-far-args.nodes), a callee's double written past 32760 bytes into its float slots (its row above);
+# the control farg-near, that store's bare immediate again, must be refused by arm64's encoder, no executable made
+if [ -z "$six" ]; then
+  b=$w/farg-near.a64; exe_tool build "$d/exe/llvm-far-args.nodes" "$b" --isa arm64 --mutant farg-near > "$b.log"
+  if [ ! -e "$b" ] && grep -q 'refused cx\$main: native: the encoder refused (str (reg d16) (mem (reg x27) (imm 336112)))' "$b.log"
+  then row ok "arm64 mutant farg-near: refused by the encoder, no executable"; else row bad "arm64 mutant farg-near: $(tail -1 "$b.log")"; fi
+fi
 # --arm64-native: the six programs and the mutant, seven rows, or the selection is not the six (an empty one fails by name)
 [ -z "$six" ] || [ "$n" = 7 ] || row bad "--arm64-native: $n rows, not the six programs' and the mutant's 7"
 echo "core.kernel native-exe-sample${six:+ --arm64-native}: $n rows, $bad failed ($w)"
