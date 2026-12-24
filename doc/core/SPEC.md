@@ -34638,6 +34638,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-condy-meaning` | ConstantBootstraps' nullConstant, primitiveClass and getStaticFinal by the bootstrap's own call, which stage 0's world lacks (§52.7, D1) | bootstrap-meanings | `NoClassDefFoundError` |
 | `jvm-concat-count` | makeConcatWithConstants' constants not counted at link (§52.7, D2) | bootstrap-meanings | `x5,x5,` |
 | `jvm-condy-shape` | ConstantBootstraps' bootstrap matched by owner and name alone, its descriptor and arity unchecked (§52.7, ad027) | bootstrap-shapes-ldc | `p1=long,` |
+| `jvm-condy-protected` | getStaticFinal's protected access from a subclass in another package dropped (§52.7, ad027's s1) | bootstrap-access | `s1=java.lang.IllegalAccessError:member is protected` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -35370,6 +35371,16 @@ found four classes in the indy family and none in uninit beyond the verifier:
   bootstrap-shapes-ldc and bootstrap-shapes-indy, test/core/kernel/jvm_eval/cbs.ae; java 26 on the main host, -Xverify:all, -Xint
   and the default, queue 2105c12e7e; row 5's message dropped, the caller's module named there by its identity hash), each failing
   at 94788c781f's code; the control `jvm-condy-shape` (the descriptor and arity unchecked: `p1=long`).
+  **ad027's second look** (s1, d1-access.ae): getStaticFinal of a superclass's protected static final from its subclass in
+  another package was refused ("member is private") where JVMS 5.4.4 reaches it (5; no receiver's check for a static field).
+  Cured: `cb-field`'s access has the fourth case, protected and the caller a subclass of the declaring class, and each kind of
+  member its own word (MethodHandles.Lookup's accessFailedMessage: "member is private", "member is protected", "member is private
+  to package"), the member named as MemberName does (its declaring class, `getStatic` for a static field). Its rows: jvm-eval's
+  bootstrap-access and bootstrap-again (test/core/kernel/jvm_eval/cbt.ae, ad027's d1-access.ae and d1-again.ae), HotSpot's
+  lines (queue f928482ca3) with each message's " (unnamed module @HASH)" masked; bootstrap-access fails at ce2da26689, the
+  control `jvm-condy-protected` (no protected access: s1 "member is protected"). bootstrap-again passes there already: a failed
+  dynamic constant's second load keeps its cause on HotSpot (p7 BootstrapMethodError caused by IllegalArgumentException, p9 the
+  same NoSuchMethodError), as the core's `once` keeps it, unlike an invokedynamic's second execution; its row guards that.
 - **D2** (8 events): a concat recipe given more constants than its tags. Cured: the count is checked at link as jdk26u's
   StringConcatFactory.parseRecipe checks it (`concat-mismatch`, its messages), a StringConcatException in a BootstrapMethodError at
   the first execution and the kept error, without its cause, at every later one (`jvm-indy-concat-fail`, indy-again).
@@ -35399,8 +35410,10 @@ runtime (§52.2): NoSuchFieldError as IncompatibleClassChangeError, BootstrapMet
 without its cause.
 
 **ad027's notes on the judge**, cured: (a) a known row forgave any difference in its row; now its class says what alone it
-forgives (`known-classes`; nan-payload: the rows' tokens pairwise equal, or integers differing by a nonzero multiple of 2^22
-modulo 2^32, the quiet bit through the program's int hashes, as many tokens each side), a class with no entry forgiving
+forgives (`known-classes`; nan-payload, the **2^22 rule**: the rows' tokens pairwise equal, or integers the route's exceeding
+HotSpot's by 2^22·31^k modulo 2^32, k 0..15 (`quiet-steps`: the quiet bit, bit 22, folded into the bootstrap's hash h = 31·h +
+hash(arg) through the k static arguments after the float; the four D3 rows are k 0, 0, 4 and 3), as many tokens each side; a
+random token passes about 16 in 2^32; built as recommended, not ruled by the user), a class with no entry forgiving
 nothing; (b) a program whose only differences were known rows was counted host-seed (0 rows); it passes, its known rows noted
 (`{:known [ROW ...]}`): Cdindy_76 moved to pass (Cdindy_38, 56 and 58 have host-seed rows too); (c) "programs
 printing nothing" counted a program when either side was blank; now both (one blank side is a row that differs, faulty). The

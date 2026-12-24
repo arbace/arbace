@@ -278,14 +278,20 @@
         (into {} (for [[m r c] (read-string (str "[" (slurp p) "]"))] [[(str m) (long r)] (str c)]))
         {})))
 
+(def ^:private quiet-steps
+  "2^22·31^k modulo 2^32 for k 0..15: the quiet bit (bit 22) set in a float's bits, then k more static arguments folded into the
+  bootstrap's hash (h = 31·h + hash(arg), arbace.kernel.classdiff's indy-args!)."
+  (set (for [k (range 16)] (bit-and (unchecked-multiply 0x400000 (.longValue (.mod (.pow (biginteger 31) (int k)) (biginteger 1024)))) 0xFFFFFFFF))))
+
 (def known-classes
   "Each known class, what alone it forgives in its row: (fn [WANT GOT] true) when the two rows (HotSpot's as the host reads it,
   the route's) differ by that alone. nan-payload (round 2's D3, class-diff-2-1224): a float static argument whose bits are a
   signalling NaN (ff800001) quieted on the core (ffc00001), kept by HotSpot; round 1's rule, a NaN's payload is no difference,
-  which the round's bootstraps' floatToRawIntBits made visible. The rows hold the bits mixed into the program's int hashes, so
-  the quiet bit (bit 22) moves a hash by a multiple of 2^22 modulo 2^32: the rows' tokens pairwise equal, or both integers that
-  differ by a nonzero multiple of 2^22 modulo 2^32, and as many tokens on each side (ad027's note (a): a known row forgave any
-  difference in its row). A class this map lacks forgives nothing."
+  which the round's bootstraps' floatToRawIntBits made visible. The rows hold the bits folded into the bootstrap's int hash
+  (h = 31·h + hash(arg)), so the quiet bit moves it by 2^22·31^k modulo 2^32, k the static arguments after the float: the rows'
+  tokens pairwise equal, or both integers the route's exceeding HotSpot's by one of quiet-steps modulo 2^32, as many tokens on
+  each side (ad027's note (a): a known row forgave any difference in its row; its second look: tightened to the hash's mixing, a
+  random difference passing about 16 in 2^32 a token). A class this map lacks forgives nothing."
   {"nan-payload"
    (fn [w g]
      (let [tw (remove str/blank? (str/split (str w) #" ")) tg (remove str/blank? (str/split (str g) #" "))
@@ -294,10 +300,8 @@
             (every? (fn [[a b]]
                       (or (= a b)
                           (let [x (int-of a) y (int-of b)]
-                            (and x y (zero? (bit-and (- (long x) (long y)) 0x3FFFFF))
-                                 (not (zero? (bit-and (- (long x) (long y)) 0xFFFFFFFF)))))))
+                            (and x y (contains? quiet-steps (bit-and (- (long y) (long x)) 0xFFFFFFFF))))))
                     (map vector tw tg)))))})
-
 (defn- family-of [p] (or (second (re-find #"^Cd([a-z]+)_" (str p))) "other"))
 
 (def value-floor
@@ -489,6 +493,12 @@
           (run "known-bit" ["Cdindy_38 1 2 |3 4 |2139095041 9 |"] ["Cdindy_38 1 2 |3 4 |2143289345 9 |"] ["Cdindy_38"]
                {["Cdindy_38" 2] "nan-payload"})
           (fn [ok t] (and ok (re-find #" 1 pass, " t) (re-find #"1 rows known by name \(nan-payload 1\)" t)))]
+         ["a known row by a multiple of 2^22 that is no quiet bit through the hash (2^30) is a fault"
+          (run "known-step" ["Cdindy_56 1 |2 |100 |"] ["Cdindy_56 1 |2 |1073741924 |"] ["Cdindy_56"] {["Cdindy_56" 2] "nan-payload"})
+          (fn [ok t] (and (not ok) (re-find #"(?m)^fault Cdindy_56 row 2: " t)))]
+         ["a known row by the quiet bit through four more arguments (2^22·31^4) passes"
+          (run "known-mix" ["Cdindy_58 1 |-1407332859 |"] ["Cdindy_58 1 |-1940009467 |"] ["Cdindy_58"] {["Cdindy_58" 1] "nan-payload"})
+          (fn [ok t] (and ok (re-find #"1 rows known by name" t)))]
          ["one blank side is a fault, both blank nothing printed"
           (run "one" ["Cdxx_1 " "Cdxx_2 7 |" "Cdxx_3 "] ["Cdxx_1 7 |" "Cdxx_2 " "Cdxx_3 "] ["Cdxx_1" "Cdxx_2" "Cdxx_3"] {})
           (fn [ok t] (and (not ok) (re-find #"(?m)^fault Cdxx_1 row 0: " t) (re-find #"(?m)^fault Cdxx_2 row 0: " t)
