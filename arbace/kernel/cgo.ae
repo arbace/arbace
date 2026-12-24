@@ -687,6 +687,12 @@
   element read as if none did."
   [p] (or (:gvar p) (:shared p) (and (= :uword (:place p)) (shared? (:base p)))))
 
+(defn- rereads?
+  "Whether the value of an assignment to the place p, or of an update of it, is a variable that a call after it may change (ordered then
+  binds it: `--g + f ()`). Fault stored-reread (test/c/run/assign-order.c): never."
+  [p]
+  (and (= :local (:place p)) (boolean (or (shared? p) (:refw p))) (not (fault? "stored-reread"))))
+
 (defn- place-read
   "A place's value: a variable, an element or a field, or crt's load (the place's own values' statements first)."
   [p]
@@ -772,7 +778,7 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; expressions and statements of a block
 
-(declare block-stmts value-region effect-region uses-of expr-stmt evaluated-stmts vla-exits)
+(declare block-stmts value-region held-yield? effect-region uses-of expr-stmt evaluated-stmts vla-exits)
 
 (def ^:private go-reserved
   #{"break" "case" "chan" "const" "continue" "default" "defer" "else" "fallthrough" "for" "func" "go" "goto" "if" "import"
@@ -2009,6 +2015,7 @@
                   (assoc (place-read q) :ct (:t m)))))
             v (if (and (seq steps) (fault? "arrow-step")) (rest steps) steps))))
 
+(declare read-late)
 (defn- member-of-value
   "Member result m, of type ct, of an aggregate value v (a call's result, f().x; queue 863): a Go struct's field; else the
   value stored in the frame (scratch!) and the member read there (an array's left there as its place, decayed)."
@@ -2016,7 +2023,10 @@
   (let [info (agg-named (:g v)) mm (:member m)
         f (when-not (or (:opaque info) (:union info)) (some #(when (= (:name (:m %)) (:name mm)) %) (:fields info)))]
     (if (and f (not= :array (:k (chk/unq ct))))
-      (assoc v :e (list (symbol (str ".-" (:f f))) (:e v)) :g (:g f) :raw-call nil :ct ct)
+      (let [part #(when % (member-place % m ct))]
+        (assoc v :e (list (symbol (str ".-" (:f f))) (:e v)) :g (:g f) :raw-call nil :ct ct ::place (part (::place v)) ::again (part (::again v))))
+      ;; an array of an object read whole, `(f (), t).z[i]`, is the object's
+      (if (and (= :array (:k (chk/unq ct))) (= :mem (:place (or (::again v) (::place v))))) (member-place (read-late v true) m ct)
       (let [scr (:scratch @*f*)
             o (scratch! (:size info) (agg-align info))
             [s [e]] (seqv [v])
@@ -2024,7 +2034,7 @@
                                                            :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))})}
             q (member-place p m ct)]
         ;; a member read at once, its copy's room free again; an array's elements are read later, by its address
-        (if (= :array (:k (chk/unq ct))) q (let [r (bind (place-read q))] (swap! *f* assoc :scratch scr) r))))))
+        (if (= :array (:k (chk/unq ct))) q (let [r (bind (place-read q))] (swap! *f* assoc :scratch scr) r)))))))
 
 (defn- vec-lane-place
   "Lane i of vector value v (v[i], the vector's load its operand): of the place it was read from, a Go value's element or the
@@ -2096,26 +2106,57 @@
 
 (declare op-value*)
 
+(defn- read-late
+  "The aggregate value v, an object's, for an operation marked :c.hold: what computes it now, its address held, and the object read at
+  the operation, as gcc reads it; part?: the object's place, for a member of it. An assignment's (::again) is read again."
+  [v part?]
+  (let [pl (or (::again v) (::place v)) s (vec (:s v))
+        ;; what a comma put before the load
+        pre (if (::again v) s
+              (let [own (vec (::load-s v)) n (- (count s) (count own))]
+                (if (and (<= 0 n) (= own (subvec s n))) (subvec s 0 n) (machine! "an aggregate argument held before a place's effect"))))
+        vals (place-vals pl) [ps es] (seqv (mapv bind vals)) s (into pre ps) pl (if (seq vals) (place-with pl es) pl)]
+    (cond (= :mem (:place pl)) (let [pl (assoc-in pl [:addr :s] s)] (if part? pl (assoc (place-read pl) ::place pl)))
+          (and part? (seq s)) (machine! "a place held before another's effect")
+          part? pl
+          :else (assoc (place-read pl) :s s ::pre true ::place pl ::late true))))
+
+(defn- held-first
+  "The held operands vs of a call, one an object read at the call (read-late): all their statements on the one evaluated first (the
+  callee, then the last argument), so that no operand is bound for another's statements."
+  [op vs]
+  (let [n (count vs) ord (if (= 'core.call-indirect (op-nm op)) (cons 0 (reverse (range 1 n))) (reverse (range n)))
+        with (fn [v s] (cond-> (assoc v :s s) (= :mem (:place (::place v))) (assoc-in [::place :addr :s] s)))
+        s (vec (mapcat #(:s (nth vs %)) ord)) i (first (remove #(go-const? (nth vs %)) ord))]
+    (vec (map-indexed (fn [j v] (cond (= i j) (with v s) (go-const? v) v :else (with v []))) vs))))
+
 (defn- held-operands
   "The operands vs of an operation marked :c.hold (cstruct's store!: what gives an assigned value after its place), each with an
   effect or a read of its own bound, so that the place's effects come between them and the operation (a call, a place read);
   held-value binds any other's."
   [op vs]
   (if (#{'core.call 'core.call-indirect 'core.builtin 'place.index 'place.member 'place.arrow 'flat.deref} (op-nm op))
+    (cond->>
     (mapv (fn [v] (cond (or (go-const? v) (and (nil? (:e v)) (not (:place v)))) v
                         (:place v) (let [[s es] (seqv (mapv bind (place-vals v)))]
                                      (if (empty? es) v
                                        (let [p (place-with v es)] (if (= :mem (:place p)) (assoc-in p [:addr :s] s) (machine! "a place held before another's effect")))))
-                        (and (agg-named (:g v)) (not (:agg-size v))) (machine! "an aggregate argument held before a place's effect")
+                        ;; an object's is read at the operation; a call's, a conditional's and a statement expression's are values of their own
+                        (and (agg-named (:g v)) (not (:agg-size v)) (or (::again v) (::place v))) (if (= 'place.member (op-nm op)) v (read-late v false))
                         :else (merge v (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
           vs)
+      (and (next vs) (#{'core.call 'core.call-indirect} (op-nm op)) (some #(and (agg-named (:g %)) (or (::again %) (::place %))) vs)) (held-first op))
     vs))
 
 (defn- held-value
   "The value v of the operation op marked :c.hold: where op is no call made at the store (a builtin computed), place or assignment,
   bound, all of it before the place."
   [op v]
-  (if (or (:call? v) (:place v) (#{'flat.store 'flat.update} (op-nm op)) (nil? (:e v))) v (assoc (bind v) :ct (:ct v))))
+  (cond
+    ;; a member of an object read whole (`(f (), t).x`): the object's, read after the place
+    (and (= 'place.member (op-nm op)) (not (:place v)) (or (::again v) (::place v))) (assoc (read-late v false) :ct (:ct v))
+    (or (:call? v) (:place v) (#{'flat.store 'flat.update} (op-nm op)) (nil? (:e v))) v
+    :else (assoc (bind v) :ct (:ct v))))
 
 (defn- op-value
   "The value of operation op, its operands' values vs (in operand order), with its C type :ct."
@@ -2458,7 +2499,7 @@
                   (if-let [idx (and (fault? "static-crt") (:sname p) (get (:statics *ctx*) (:sname p)))]
                     (place-read {:place :mem :addr {:e (list 'aget 'G idx) :g 'int64 :s []} :ct (:ct p) :g (place-g (:ct p))})
                     ;; the place kept beside the value: va_start and va_arg write the va_list the unit gives them loaded
-                    (assoc (place-read p) ::place p))))))
+                    (let [v (place-read p)] (assoc v ::place p ::load-s (:s v))))))))
       flat.string (assoc (if-let [i (string-static a)] {:string i} {:no-static true}) :str (build/string-units (cs/undatum (:c.form a))))
       flat.decay (let [p (first vs) k (get (:args (:refs *ctx*)) (first (results op)))]
                    (cond
@@ -2520,8 +2561,9 @@
                    (when-not (:place p) (machine! "a store to no place"))
                    (if (and (:dyn v) (= :mem (:place p))) (dyn-copy p v) (do
                    (when-not (:g p) (machine! "an aggregate stored whole"))
-                   (when (and (:bits p) *used*) (machine! "a bit-field assignment's value used"))
-                   (let [v (rounded (conv v (:g p)))
+                   (let [;; a bit-field assigned as a value: the field read back, as it holds it. Fault bit-value: the value assigned
+                         bit? (and (:bits p) *used* (not (:c.hold a)))
+                         v (rounded (conv v (:g p)))
                          ;; gcc 15.2 and ci: the place, then the value (`arr[ix] = fi ()`, `*p = fp ()`, `q->a[1] = fq ()`
                          ;; take ix, p and q before the call; c-order-core-1222's review, gcc's answers in its for-main):
                          ;; the place's values bound first where the value has an effect, since Go's assignment evaluates
@@ -2533,24 +2575,32 @@
                          ;; (:c.hold) has its operands bound in them
                          order (:c.order a)
                          late? (or (= :value order) (fault? "place-late"))
-                         v0 (if (= :late order) (vec (:s v)) [])
-                         v (if (= :late order) (assoc v :s []) v)
                          hold? (:c.hold a)
-                         pvs (if (or hold? (= :late order) (and (not late?) (or (effects? v) (and *used* (some effects? pvs))))) (mapv #(if (go-const? %) % (bind %)) pvs) pvs)
+                         ;; (a comma's last part held by nothing, an aggregate's conditional or literal: only the parts before it come
+                         ;; before the place. Fault comma-tail (test/c/run/assign-order.c): all of them)
+                         tail (when (and (= :late order) (not hold?) (not (fault? "comma-tail")))
+                                (let [t (::tail v) held (= :held t) t (when-not held t) n (- (count (:s v)) (count t))]
+                                  (cond held nil (and t (<= 0 n) (= t (subvec (vec (:s v)) n))) t
+                                        (and (::pre v) (agg-named (:g p))) (machine! "a comma's aggregate whose last part is not apart"))))
+                         v0 (if (= :late order) (vec (drop-last (count tail) (:s v))) [])
+                         v (if (= :late order) (assoc v :s (vec tail)) v)
+                         pvs (if (or hold? (= :late order) bit? (and *used* (agg-named (:g p))) (and (not late?) (or (effects? v) (and *used* (some effects? pvs))))) (mapv #(if (go-const? %) % (bind %)) pvs) pvs)
                          v (if (and late? (or order (effects? v)) (some #(not (go-const? %)) pvs)) (bind v) v)
                          [s es] (if late? (seqv (cons v pvs)) (let [[s es] (seqv (conj (vec pvs) v))] [s (cons (last es) (butlast es))]))
                          pl (place-with p (rest es))
                          go-var (= :local (:place p))
                          s (into v0 s)
-                         out (if (and *used* (not go-var) (not hold?)) (bind {:e (first es) :g (:g p) :s []}) nil)
+                         out (if (and *used* (not go-var) (not hold?) (not bit?)) (bind {:e (first es) :g (:g p) :s []}) nil)
                          s (into (vec s) (:s out))
-                         s (conj s (place-write pl (if out (:e out) (first es))))]
+                         s (conj s (place-write pl (if out (:e out) (first es))))
+                         out (if bit? (bind (if (fault? "bit-value") {:e (first es) :g (:g p) :s []} (assoc (place-read pl) :s []))) out)
+                         s (if bit? (into s (:s out)) s)]
                      ;; an assignment assigned: its object read again, after the place it is assigned to
                      (if (and hold? *used*) (assoc (place-read pl) :s s :memw? true :writes (into (set (:writes v)) (keep identity [(place-name p)])))
                      (merge (merge-flags (cons v pvs))
-                            {:s s :e (if go-var (:name p) (:e out)) :call? false :g (:g p) :mem? (= :mem (:place p))
+                            {:s s :e (if (and go-var (not bit?)) (:name p) (:e out)) ::again (when (and *used* (agg-named (:g p))) pl) :call? false :g (:g p) :mem? (= :mem (:place p))
                              :writes (into (set (:writes v)) (keep identity [(place-name p)]))
-                             :memw? (or (:memw? v) (= :mem (:place p)))
+                             :memw? (or (:memw? v) (= :mem (:place p))) :gread? (rereads? p)
                              :reads (into (set (:reads v)) (keep identity [(place-name p)]))}))))))))
       flat.update (let [[p v] vs h (:c.head a)]
                     (when-not (:place p) (machine! "an update of no place"))
@@ -2614,7 +2664,7 @@
                       (merge (merge-flags (cons v pvs))
                              {:s s1 :e (if out (:e out) (:e (place-read p))) :call? false :g g :post post?
                               :writes (into (set (:writes v)) (keep identity [(place-name p)]))
-                              :memw? (or (:memw? v) (= :mem (:place p)))
+                              :memw? (or (:memw? v) (= :mem (:place p))) :gread? (rereads? p)
                               :mem? (= :mem (:place p)) :reads (into (set (:reads v)) (keep identity [(place-name p)]))}))))
       (scf.and scf.or)
       ;; C's a && b && c is one operation, a region for each operand after the first
@@ -2665,7 +2715,8 @@
             ;; a part before the last computed for its effects (a void one yields nothing: (void)y, 1)
             effs (mapcat effect-region (butlast rs))
             [lv ls] (value-region (last rs))]
-        (assoc lv ::pre true :s (vec (concat effs ls (:s lv)))))
+        ;; (::tail: the last part's own statements, which an assignment may want after its place, flat.store's :late; :held: none are)
+        (assoc lv ::pre true ::tail (cond (held-yield? (last rs)) :held (contains? lv ::tail) (::tail lv) :else (vec (concat ls (:s lv)))) :s (vec (concat effs ls (:s lv)))))
       ;; GNU's statement expression: its block's statements, then its last expression statement's value (a void one: the
       ;; statements alone). A jump out of it (or a label in it) stays machine: Go would leave the enclosing expression half done.
       scf.stmt-expr
@@ -2694,13 +2745,25 @@
                 ;; its last expression an object's name: the unit gives its place, the builder reads it there
                 v (cond (not (:place v)) v (= :clit (:place v)) (literal-value v)
                         (= :array (:k (chk/unq (:ct v)))) (machine! "a statement expression of an array") :else (bind (place-read v)))]
-            (assoc v ::pre true :s (vec (concat st (:s v)))))))
+            ;; (one of several statements copies the object it ends with: no place's)
+            (assoc (if (seq st) (dissoc v ::place ::again) v) ::pre true :s (vec (concat st (:s v)))))))
       (machine! "an operation " nm))))
 
 (defn- uses-of
   "How many times each value is an operand in ops (their regions too)."
   [ops]
   (frequencies (mapcat operands (ops-of ops))))
+
+(defn- held-yield?
+  "Whether the operation that gives region r's value is marked :c.hold, whatever converts, loads or takes a part of it between them."
+  [r]
+  (let [ops (region-ops r) prod (into {} (for [o ops v (results o)] [v o])) y (last ops)]
+    (letfn [(held? [v] (when-let [o (get prod v)]
+                         (cond (:c.hold (attrs o)) true
+                               (= 'scf.comma (op-nm o)) (held-yield? (last (regions o)))
+                               ('#{flat.store flat.update core.call core.call-indirect scf.if} (op-nm o)) false
+                               :else (some held? (operands o)))))]
+      (boolean (and y (= 'scf.yield (op-nm y)) (held? (first (operands y))))))))
 
 (defn- value-region
   "A region that yields a value: [value stmts-before] where the value carries the region's statements."
@@ -3673,13 +3736,14 @@
   builder passes it (queue 863); another value itself."
   [v]
   (if-let [info (agg-named (:g v))]
+    (if (::late v) (machine! "an aggregate argument held before a place's effect")
     (if (= :mem (:place (read-place v)))
       (assoc (:addr (read-place v)) :g 'int64 :agg-size (:size info) :mem? true)
     (let [o (scratch! (:size info) (agg-align info))
           [s [e]] (seqv [v])]
       (merge (merge-flags [v])
              {:e (frame-addr o) :g 'int64 :agg-size (:size info) :memw? true :reads (conj (set (:reads v)) (base-sym))
-              :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))})))
+              :s (conj (vec s) (mem-write (:g v) nil (frame-addr o) e))}))))
     v))
 
 (defn- zero-val

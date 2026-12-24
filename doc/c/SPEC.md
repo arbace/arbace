@@ -3424,7 +3424,7 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
 
   | the value, under conversions that change nothing | the order | |
   |---|---|---|
-  | a call, `a[P ()] = h (V ())` | V P h | its callee, its arguments right to left, the place, the call; an aggregate argument is read at the call |
+  | a call, `a[P ()] = h (V ())` | V P h | its callee, its arguments right to left, the place, the call; an aggregate argument is read at the call, what a comma puts before it first (`h ((V (), s))`), but one gcc copies, a structure's `?:` or a statement expression of several statements, is copied before the place |
   | a read, `a[P ()] = b[V ()]` | V P, then the read | the object's address, the place, the read: `a[P ()] = g` stores what P left in g |
   | an assignment or `++x`, `a[P ()] = g = V ()` | V, g stored, P, g read again | `x++`, a volatile or an _Atomic object's: all of the value first |
   | a comma, `a[P ()] = (V (), W ())` | V P W | its left parts, then as its last part alone |

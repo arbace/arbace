@@ -15,6 +15,8 @@ struct s { int x, y; };
 static struct s S[3], T0, T1, *gs, *ps[3];
 static struct nest { struct s s; int k[2]; } N[3];
 static int arr2[2][2];
+/* an object no address of which is taken, and one with a structure and an array in it */
+static struct s W; static struct { struct s in; int z[2]; } U, U2;
 static int two(void) { strcat(tr, "2"); return 2; }
 static int thr(void) { strcat(tr, "3"); return 3; }
 static int V(void) { strcat(tr, "V"); return 5; }
@@ -37,10 +39,12 @@ static int by(struct s x) { return x.x; }
 static void z0(void) {
   tr[0] = 0; g = h = 1; gl = 1; vg = 1; b[0] = b[1] = b[2] = 1; bb[0] = bb[1] = bb[2] = 9; gp = b;
   T0 = (struct s){1, 1}; T1 = (struct s){2, 2}; gs = &T0; fnp = two;
+  W = T0; U.in = T0; U.z[0] = U.z[1] = 1;
 }
 static int P(void) {
   strcat(tr, "P"); g = h = 7; gl = 7; vg = 7; b[0] = b[1] = b[2] = 7; gp = bb;
-  T0 = (struct s){7, 7}; T1 = (struct s){8, 8}; gs = &T1; fnp = thr; return 1;
+  T0 = (struct s){7, 7}; T1 = (struct s){8, 8}; gs = &T1; fnp = thr;
+  W = T0; U.in = T0; U.z[0] = U.z[1] = 7; return 1;
 }
 #define R(r, ...) do { z0(); __VA_ARGS__; printf("%s | %s | %d\n", #__VA_ARGS__, tr, (int)(r)); } while (0)
 static void t0(void) {
@@ -317,6 +321,67 @@ static void t19(void) {
   R(a[1], a[P()] = (0 ? T0 : T1).x);
   R(a[1], a[P()] = (1 ? *gs : T1).x);
 }
+/* the value of an assignment to a static is the one assigned, whatever a call after it changes */
+static void t20(void) {
+  R(a[0], a[0] = --g + P());
+  R(a[0], a[0] = (g += 2) + P());
+  R(a[0], a[0] = (g = 3) + P());
+  R(a[0], a[0] = g++ + P());
+  R(a[1], a[P()] = (h = 4) - id(P()));
+  R(S[1].x, S[P()] = (V(), h ? mk(g) : T1));
+  R(S[1].x, S[P()] = (V(), h ? T0 : T1));
+  R(S[1].x, S[P()] = (V(), V2(), h - 1 ? Vs() : T0));
+  R(S[1].x, S[P()] = (V(), (struct s){h ? V2() : 1, g}));
+}
+/* a structure argument is read at the call, after the place: what stands before it runs first; one copied (?:, a statement expression) is not */
+static void t21(void) {
+  R(a[1], a[P()] = by((V(), T0)));
+  R(a[1], a[P()] = by((V(), *gs)));
+  R(a[1], a[P()] = by((V(), (V2(), *gs))));
+  R(a[1], a[P()] = by((V(), T1 = T0)));
+  R(a[1], a[P()] = by(T1 = T0));
+  R(a[1], a[P()] = by((V(), h ? T1 : T0)));
+  R(a[1], a[P()] = by((V(), 1 ? T1 : T0)));
+  R(a[1], a[P()] = by(({ V(); T0; })));
+  R(a[1], a[P()] = by((V(), mk(g))));
+  R(a[1], a[P()] = by((V(), Vs())));
+  R(a[1], a[P()] = by((V(), *Vsp())));
+}
+static void t22(void) {
+  R(a[1], a[P()] = (h ? by : 0)((V(), *gs)));
+  R(a[1], a[P()] = (V(), by)((V2(), T0)));
+  R(a[1], a[P()] = id(by((V(), *gs))));
+  R(a[1], a[P()] = ab(by((V(), T0)), by((V2(), *gs))));
+  R(S[1].x, S[P()] = mk(by((V(), T0))));
+  R(S[1].x, S[P()] = mm((V(), T0), (V2(), *gs)));
+  R(a[1], a[P()] = (V(), T1 = T0).y);
+  R(a[1], a[P()] = (T1 = T0).x + 1);
+}
+static void t23(void) {
+  R(a[1], a[P()] = by(S[V() - 5] = T0));
+  R(a[1], a[P()] = by(Vs()));
+  R(a[1], a[P()] = by(mk(V())));
+  R(a[1], a[h] = by(h ? Vs() : T0));
+}
+/* a bit-field assigned as a value: what the field holds */
+static struct { unsigned u : 3; signed int n : 3; } bf;
+static void t24(void) {
+  R(a[1], a[1] = (bf.u = 13));
+  R(a[1], a[P()] = (bf.u = V() + 8));
+  R(a[1], a[1] = (bf.n = 7) * 10 + V());
+  R(a[1], a[1] = (bf.u = V() + 8) + id(2));
+  R(a[1], a[1] = bf.n = bf.u = 15);
+}
+static void t25(void) {
+  R(a[1], a[P()] = by(W));
+  R(a[1], a[P()] = by((V(), W)));
+  R(S[1].x, S[P()] = mm(W, T1));
+  R(a[1], a[P()] = by((V(), U).in));
+  R(a[1], a[P()] = by((U2 = U).in));
+  R(a[1], a[P()] = (V(), U).z[V2() - 5]);
+  R(a[1], a[P()] = (V(), U2 = U).z[1]);
+  R(S[1].x, S[P()] = (V(), U).in);
+}
 /* a local's: one whose address the program takes is what the place left in it, any other its own */
 static int Q(int *p) { strcat(tr, "Q"); *p = 7; return 1; }
 static int self(int d) {
@@ -331,6 +396,7 @@ static void locals(void) {
   R(a[1], x = 1, a[Q(&x)] = x + 1);
   R(a[1], x = 1, a[Q(&x)] += x + 1);
   R(a[1], x = 1, a[Q(&x)] = id(x));
+  R(a[1], x = 4, a[1] = --x + Q(&x));
   R(a[1], x = 1, a[Q(&x)] = y + 1);
   R(a[1], st = 1, a[Q(&st)] = st + 1);
   R(a[1], v[0] = 1, a[Q(v)] = v[0] + 1);
@@ -339,6 +405,6 @@ static void locals(void) {
   R(a[1], t = (struct s){1, 1}, a[Q(&t.x)] = by(t) + 1);
 }
 int main(void) {
-  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); locals(); self(0);
+  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); locals(); self(0);
   return 0;
 }
