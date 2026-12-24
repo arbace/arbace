@@ -219,6 +219,12 @@
           u (String. bs "UTF-8")]
       (if (java.util.Arrays/equals bs (.getBytes u "UTF-8")) u s))))
 
+(defn- macro-word
+  "The name of a macro or of its parameter in a directive's form: a symbol, or the string of one spelled with a universal character name,
+  `\\u00e9`, whose backslash the Clojure reader would end the symbol at (the form did not print, c-pp-dg-1224). Its bytes are decoded as an
+  identifier's are: `#define é 7` printed `Ã©` before."
+  [^String s] (let [s (utf8-decode s)] (if (.contains s "\\") s (sym s))))
+
 (defn- ucn-decode
   "An identifier's universal character names (\\uXXXX, \\UXXXXXXXX) as the characters they name."
   ^String [^String s]
@@ -790,7 +796,7 @@
     (cond
       (nil? t) form
       ;; cc's Builtin's own macros the printer writes as gcc's builtins (va-arg, offsetof, ...)
-      (re-find #"^__builtin_(va_arg|offsetof|types_compatible_p|convertvector)\b" t) form
+      (re-find #"^__builtin_(va_arg|offsetof|types_compatible_p)\b" t) form
       :else (addm form {:c/macro t}))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1416,10 +1422,9 @@
     (L 'types-compatible? (type-name-form (g (first args) :TypeName)) (type-name-form (g (second args) :TypeName)))))
 
 (defn- convertvector-pattern
-  "`__builtin_convertvector (v, T)`, the prelude's macro (it was refused where T was a typedef's name, c-pp-dg-1224)."
+  "`__builtin_convertvector (v, T)`, its second argument the parser's node of a type's name (c-pp-dg-1224)."
   [callee args]
-  (when (and (= "__arbace_convertvector" (tsrc (g callee :Token))) (= 2 (count args))
-             (= (cs (second args)) :PostfixExpressionComplit) (nil? (g (second args) :InitializerList)))
+  (when (and (= "__builtin_convertvector" (tsrc (g callee :Token))) (= 2 (count args)) (= (cs (second args)) :PostfixExpressionTypeArg))
     (L 'convertvector (expr (first args)) (type-name-form (g (second args) :TypeName)))))
 
 (defn expr
@@ -2359,16 +2364,16 @@
                                (cond
                                  (= (.-ch t) \,) (recur (next ps) out)
                                  (and (= (.-ch t) :IDENTIFIER) (some-> ^Tok (second ps) .-ch (= :DDD)))
-                                 (recur (nnext ps) (conj out '& (sym (.-src t))))
+                                 (recur (nnext ps) (conj out '& (macro-word (.-src t))))
                                  (= (.-ch t) :DDD) (recur (next ps) (conj out '&))
-                                 :else (recur (next ps) (conj out (sym (.-src t)))))
+                                 :else (recur (next ps) (conj out (macro-word (.-src t)))))
                                out))
                            (rest more)])
                         [nil body])
         text (line-text body)]
     (if params
-      (list 'c/define (sym (.-src nm)) params text)
-      (list 'c/define (sym (.-src nm)) text))))
+      (list 'c/define (macro-word (.-src nm)) params text)
+      (list 'c/define (macro-word (.-src nm)) text))))
 
 (defn- directive-form
   "A directive line's form (§9.2)."
@@ -2383,7 +2388,7 @@
                (str "#" (line-text (rest toks))))]
     (case verb
       "define" (if (> (count toks) 2) (define-form toks) (list 'c/directive text))
-      "undef" (if (> (count toks) 2) (list 'c/undef (sym (.-src ^Tok (nth toks 2)))) (list 'c/directive text))
+      "undef" (if (> (count toks) 2) (list 'c/undef (macro-word (.-src ^Tok (nth toks 2)))) (list 'c/directive text))
       ("include" "include_next")
       (let [arg (line-text (drop 2 toks))
             u (get (cx :unit-of-off) (:off d))]

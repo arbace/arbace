@@ -2227,6 +2227,7 @@ of a call) is a form there:
 | `#define N 10` | `(c/define N "10")` |
 | `#define MAX(a, b) ((a) > (b) ? (a) : (b))` | `(c/define MAX [a b] "((a) > (b) ? (a) : (b))")` |
 | `#define F(a, ...) f(a __VA_OPT__(,) __VA_ARGS__)`, GNU's `#define G(a, rest...) ...` | `(c/define F [a &] "...")`, `(c/define G [a & rest] "...")` |
+| `#define g\u00e9(\u00e9) 1`: a name spelled with a universal character name | `(c/define "g\\u00e9" ["\\u00e9"] "1")`, the name a string: a symbol cannot hold the backslash |
 | `#undef N` | `(c/undef N)` |
 | `#if X > 1`, `#ifdef X`, `#elifdef Y`, `#else`, `#endif` (and the rest of the conditional family) | `(c/directive "#if X > 1")`, ...: the line's text after the `#`'s white space is normalized to one space |
 | `#pragma pack(1)`, `_Pragma("pack(1)")` | `(c/pragma "pack(1)")`, `^:c/operator (c/pragma "pack(1)")` |

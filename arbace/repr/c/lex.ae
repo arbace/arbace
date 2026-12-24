@@ -232,6 +232,9 @@
 (def ^:const F-CSTD 4096)     ; c-front-silent-1224: C, the standard's features by their own bits (without it C reads them all)
 (def ^:const F-NOPEXP 8192)   ; c-front-silent-1224: strict C89 and C94: `p` takes no sign in a pp-number (libcpp's extended_numbers)
 
+(def ^:const F-SYS 16384)     ; c-pp-dg-1224: a system header (or the reader's own text), `//` always a comment there (strict C89 and C94 ask)
+(def ^:const F-INCL 32768)    ; c-pp-dg-1224: an included file, a system header after its `#pragma GCC system_header`
+
 (def ^:const EOF -1)
 ;; cppScan's states
 (def ^:const AT-LINE-START 0) (def ^:const HASH 1) (def ^:const OTHER 2) (def ^:const HEADER-NAME 3)
@@ -482,14 +485,23 @@
   "Whether the line of the offset `o` (a splice before it no line's end) begins with a directive's #."
   [^Scanner s ^long o]
   (let [^bytes b (.-buf s)
+        ;; (blanks between the backslash and the line's end are of the splice, as gcc has them)
         nl? (fn [^long i] (and (= (aget b (int i)) 10)
-                               (not (and (pos? i) (let [p (if (= (aget b (int (dec i))) 13) (- i 2) (dec i))] (and (>= p 0) (= (aget b (int p)) 92)))))))
+                               (not (loop [p (dec i)] (and (>= p 0) (or (= (aget b (int p)) 92) (and (contains? #{32 9 12 11 13} (long (aget b (int p)))) (recur (dec p)))))))))
         a (loop [i (dec o)] (cond (neg? i) 0 (nl? i) (inc i) :else (recur (dec i))))]
     (loop [i a]
       (let [c (long (aget b (int i)))]
         (cond (>= i o) false
               (contains? #{32 9 12 11} c) (recur (inc i))
               :else (or (= c 35) (and (= c 37) (= (aget b (int (inc i))) 58))))))))
+
+(defn- system-at?
+  "Whether the offset `o` lies in a system header: all of it, or an included file after its `#pragma GCC system_header` (by the text: one
+  in a group that is skipped counts too)."
+  [^Scanner s ^long o]
+  (or (cfeat? s F-SYS)
+      (and (cfeat? s F-INCL)
+           (boolean (re-find #"(?m)^[ \t]*#[ \t]*pragma[ \t]+GCC[ \t]+system_header\b" (String. ^bytes (.-buf s) 0 (int o) "ISO-8859-1"))))))
 
 (defn scan-sep
   "scanner.scanSep: the separator's start set, its white space and comments skipped."
@@ -502,9 +514,9 @@
         47 (let [o (st s OFF)]
              (case (int (shift s))
                42 (do (block-comment s o) (recur))
-               ;; strict C89 and C94: `//` before a `*` or on a directive's line is two `/` (libcpp's _cpp_lex_direct; `8 //* x */ 2` is 4),
-               ;; else a comment and an error, arbace.repr.c.pp's c90-comment-check! (c-pp-dg-1224: C99's always)
-               47 (if (and (cfeat? s F-NOPEXP) (or (= (peek-byte s 1) 42) (on-directive? s o)))
+               ;; strict C89 and C94: `//` before a `*` or on a directive's line is two `/` (libcpp's _cpp_lex_direct; `8 //* x */ 2` is 4) but in a system header,
+               ;; else a comment and an error, arbace.repr.c.pp's text-check! (c-pp-dg-1224: C99's always)
+               47 (if (and (cfeat? s F-NOPEXP) (or (= (peek-byte s 1) 42) (on-directive? s o)) (not (system-at? s o)))
                     (do (st! s OFF o) (st! s CH EOF))
                     (line-comment s))
                (do (st! s OFF o) (st! s CH EOF))))

@@ -1,4 +1,4 @@
-/* { dg-do preprocess } */
+/* { dg-do compile } */
 /* { dg-options "-std=c90 -w" } */
 /* c-pp-dg-1224: strict C90 has no // comment: two / before a * or on a directive's line, else an error, the first of a file alone. */
 int a = 8 //* a comment */ 2

@@ -7,22 +7,25 @@
 # 0x1p-1000000000L ran out of memory and 1e3000000000 threw in BigDecimal's reading, as 1e3000000000DD did (a decimal type's
 # constant past _Decimal128's range now 1E+6200M or 1E-6250M, a zero one 0E+6200M or 0E-6250M, its quantum by its exponent's
 # sign). And test/c/macro-lines-read.c (c-pp-dg-1224): a macro's call kept as text over a line's end, whose words the :lines print had
-# joined (`va_arg(ap, unsigned` NEWLINE `int)` was "unsignedint"). Run under ulimit -v 4 GiB.
+# joined (`va_arg(ap, unsigned` NEWLINE `int)` was "unsignedint"), and macros' names of other characters. And test/c/c90-read.c with its system
+# header c90-read.h, in strict C90. Run under ulimit -v 4 GiB.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 w=$root/.tmp/float-huge-read; rm -rf "$w"; mkdir -p "$w"
 bad=0
-# row NAME: test/c/NAME.c's forms are test/c/NAME.ae's, its reprint the source in mode :full, its :lines print read again the same forms
+# row NAME [OPTION...]: test/c/NAME.c's forms are test/c/NAME.ae's, its reprint the source in mode :full, its :lines print read again the same forms
 row() {
-  local n=$1 st src=$root/test/c/$1.c
-  (ulimit -v 4194304; "$root/bin/repr-c" read "$src") > "$w/forms.ae" 2> "$w/read.err"; st=$?
+  local n=$1 st src=$root/test/c/$1.c; shift
+  (ulimit -v 4194304; "$root/bin/repr-c" read "$@" "$src") > "$w/forms.ae" 2> "$w/read.err"; st=$?
   if [ "$st" = 0 ] && cmp -s <(grep -v '^(in-ns ' "$w/forms.ae") "$root/test/c/$n.ae"; then echo "ok:  $n: the forms"
   else echo "BAD: $n: the forms (read exits $st: $(grep -v 'warning\|Auto-box\|recur arg' "$w/read.err" | grep -m1 -i 'error\|exception'))"; bad=1; fi
-  (ulimit -v 4194304; "$root/bin/repr-c" reprint --reread -o "$w/out" "$src") > "$w/reprint.out" 2> "$w/reprint.err"
+  (ulimit -v 4194304; "$root/bin/repr-c" reprint --reread "$@" -o "$w/out" "$src") > "$w/reprint.out" 2> "$w/reprint.err"
   if grep -q "^$n.c"$'\tok\tequal\twritten\tequal\t' "$w/reprint.out"; then echo "ok:  $n: the reprint (:full byte for byte, :lines reread equal)"
   else echo "BAD: $n: the reprint: $(head -1 "$w/reprint.out")"; bad=1; fi
 }
 row float-huge-read
 row macro-lines-read
+mkdir -p "$w/out"; cp "$root/test/c/c90-read.h" "$w/out/" # (the reprint is read again there)
+row c90-read --std c90
 [ "$bad" = 0 ] && echo "float-huge-read: ok" || { echo "float-huge-read: bad"; exit 1; }
