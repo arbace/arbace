@@ -35426,6 +35426,14 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-site-again` | a lambda site's absent class asked again at every execution, its cause each time (§49.12, G5) | silent-lambda | `absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException` |
 | `jvm-k7-named` | kind 7's class the declaring one from the reference, the caller's own whenever the reference names it (§49.13) | silent-kind7 | `Kh=G1.m` |
 | `jvm-handle-link` | a LambdaMetafactory site's handle linked by no check, as before (§49.14) | silent-handle | `corejrt: no method HlC.nope()` |
+| `jvm-iface-statics` | an interface's static or private method found through a subinterface or a class, as before (§49.15, H1) | silent-link | `Sl06=I.is` |
+| `jvm-class-ref` | a handle's and a class constant's class not checked for its access, as before (§49.15, H2) | silent-link | `SlQ30=class sp.SlH` |
+| `jvm-protected-ref` | a protected member's access without its reference's class, as before (§49.15, H3) | silent-link | `SlC01=A1.pr` |
+| `jvm-ctor-access` | a constructor's access not checked at invokespecial `<init>`, as before (§49.15, H3) | silent-link | `SlPb=P0` |
+| `jvm-default-conflict` | no overpass of conflicting or re-abstracted defaults, as before (§49.15) | silent-link | `SlQ16=Ia.dm` |
+| `jvm-site-order` | a site's absent classes all asked before its handle's own linkage, as before (§49.15, H4) | silent-link | `SlX1=java.lang.NoClassDefFoundError: Nope` |
+| `jvm-field-handle` | a field's handle not resolved as a field before the metafactory, as before (§49.15, H5) | silent-link | `SlF1=java.lang.LinkageError` |
+| `klass:world-first` | javaklass: an interface's default in place of a world superclass's method, as before (§49.15) | silent-link | `SlL1=42` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -36297,6 +36305,62 @@ were silent.
     Lookup's own check after the VM's, its text naming a module by hash.
 - Built as main ruled the order and the one function; the kind-7 checks built as recommended (§49.13's names), not ruled by
   the user.
+
+### 49.15 One resolution, its second round (jvm-handle-link-1224)
+
+aa590's reading of c8250f6242 (H1 to H6, about 100 sites and their ldc twins) and main's linkage table (jvm-link-loader-1224:
+222 rows, then 243, each a site, a handle, a plain call, new, a class instruction or a field, run twice beside java 26) found
+the core silent on program classes in 34 rows. Main's ruling: the silent ones first, on program classes, by one resolution
+for calls, fields, constructors, class constants and handles rather than a check at each place; cure what is cheap and
+name the rest. The resolution's parts, each asked by every instruction and handle that reaches it:
+
+- `resolves?` and `world-declares?` (JVMS 5.4.3.3 step 3, 5.4.3.4 step 4): a superinterface's method counts only when it is
+  neither static nor private, so an interface's static `I.is` named through a subinterface `J` or a class `C` is
+  NoSuchMethodError, by invokestatic and by a handle (H1). Control `jvm-iface-statics`.
+- `class-access-error` of the class a handle's reference or a class constant names, before the tag, the method and the
+  member's access (H2: a package-private class of another package; plain calls had it). Control `jvm-class-ref`.
+- `member-access` with the reference's class (reflection.cpp's verify_member_access): a protected member of another package
+  from a subclass of its declaring class is accessible only when static or when the reference's class is the caller, the
+  declaring class, a superclass or a subclass of the caller (H3: through a sibling class answered the method). Control
+  `jvm-protected-ref`. A constructor's access is asked at invokespecial `<init>` too, by plain new (protected from another
+  package's non-subclass, private outside the nest). Control `jvm-ctor-access`.
+- `default-conflicts` and `with-overpasses` (defaultMethods.cpp): for a class whose superinterfaces declare a default, each
+  interface method no class of its superclass chain declares (neither static nor private), its maximally specific
+  declarations: two or more defaults make an overpass throwing IncompatibleClassChangeError "Conflicting default methods:
+  I.m J.m ..." (every declaring interface in the walk's order); an abstract one alone (an interface that makes a default
+  abstract again) AbstractMethodError "Method C.KEY is abstract". The overpass is a method of the class file, so every call
+  reaches it: invokevirtual, invokeinterface, invokespecial and a handle. A subclass with one default of its own where a
+  superclass has an overpass gets that default as its own method (HotSpot's default_methods entry; an overpass is no class's
+  method), and invokespecial on an interface whose superinterfaces conflict throws at the call. Control `jvm-default-conflict`.
+- javaklass's `vtable!` (JVMS 5.4.6, the superclass chain first): a world superclass's method that is not abstract keeps its
+  slot from an interface's default, not only from an abstract method (aa590's find on jvm-link-loader-1224: `class L extends
+  ArrayList implements I`, I's default size(), answered the default). Control `klass:world-first`.
+- `lambda!`'s order (H4): the classes before the handle (the site's type, the interface method's, the handle's owner), then the
+  handle's own linkage, then the handle's descriptor's, the dynamic type's and the rest; an absent class in the third argument no
+  longer hides the handle's NoSuchMethodError. Control `jvm-site-order`.
+- A field's handle (kinds 1 to 4, H5): its field's resolution first (`field-link`: NoSuchFieldError, its access), then
+  MethodHandles' own checks, IllegalAccessError with an IllegalAccessException of the same text as its cause: "expected a
+  (non-)static field: C.f/TYPE/KIND, from class D" (KIND the field's own) and "unexpected set of a final field". java's text
+  ends in the caller's module and its hash ("(unnamed module @...)"), which no row can hold: the row SlF2 cuts it, as the
+  condy's texts leave it out. Control `jvm-field-handle`. An ldc of a MethodHandle asks `handle-link` too.
+- Program silent-link (test/core/kernel/jvm_eval/sil-link.ae, class Zsl, 34 rows, the table's rows renamed Sl...): java 26's
+  lines (main's run of the pack hotspot-link, -Xint equal; SlF1's NoSuchFieldError stage 0's IncompatibleClassChangeError, the
+  host's reading). Main's 243 rows on the cured core: 14 silent where there were 34.
+- **Not cured, named**:
+  - *The Lookup's own checks after the VM's* (A23, B03, C02): a handle on a public static method of a public class declared in
+    a package-private superclass ("is not direct or cannot be cracked"), a protected constructor by kind 8 and a protected
+    static through a sibling by kind 6 ("member is protected: ..., from class C (unnamed module @...)"). The texts hold a module's
+    hash.
+  - *World classes* (A55, B04, B21, B22, P8, Q46, Q50, Q51, F30): List.of by a Methodref, ArrayList.of, ArrayList.size by an
+    InterfaceMethodref, Object.clone on a Cloneable program class from another class, and their plain twins. The core asks a
+    world class's members by reflection only where it must; a missing world method ends in core-refused (A49, Q47), a static
+    handle on String.length in NullPointerException (A50, Q48).
+  - *A package-private method behind invokeinterface* (Q63: java's IllegalAccessError at the selection; the core calls it).
+  - *Selection's receiver check of kind 7* (X8: java's ClassCastException at the invocation, the core's
+    WrongMethodTypeException).
+  - *The verifier's invokespecial of an interface that is no direct superinterface* (Q68: VerifyError; the core answers).
+  - *AbstractMethodError's texts* (Q36, Q37, Q65): the core's runtime names `C.KEY`; java names the method or the receiver.
+  - *A world interface's default beside a program's*: not asked by `default-conflicts`.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 

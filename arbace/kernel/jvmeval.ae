@@ -434,6 +434,8 @@
                                                                     (sconst (constant-name nm a c))])]
                             :attrs {:tag "jvm"}))))
 
+(declare handle-link class-access-error default-conflicts)
+
 (defn- const!
   "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null, :dynamic, :method-type, :handle): its value."
   [a]
@@ -449,6 +451,9 @@
                      le (when-not (ctl? "jvm-ldc-load") (:load-error (get *hier* (element-name n))))]
                  (cond
                    le (link-error! (first le) (second le) "Ljava/lang/Class;")
+                   ;; its access (H2 of main's reading of jvm-handle-link-1224: a.H, package-private in another package, answered)
+                   (and (not (ctl? "jvm-class-ref")) (class-access-error (element-name n)))
+                   (let [[ec msg] (class-access-error (element-name n))] (link-error! ec msg "Ljava/lang/Class;"))
                    (or (ctl? "jvm-class-missing") (class-literal-known? n))
                    (emit (quote core.const) [] :attrs {:class n})
                    :else
@@ -463,7 +468,10 @@
     (:dynamic a) (condy! (:dynamic a))
     ;; a method type and a method handle resolved at the first load (JVMS 5.4.3.5; CRS23-A10b-B1)
     (:method-type a) (linked-const! [:mtype (:method-type a)] "Ljava/lang/invoke/MethodType;" "ldc-method-type")
-    (:handle a) (linked-const! (:handle a) "Ljava/lang/invoke/MethodHandle;" "ldc-handle")
+    ;; a method handle's own resolution first (handle-link: its linkage error, the same at each execution)
+    (:handle a) (if-let [[ec msg cause] (let [[_ k [t o mn md]] (:handle a)] (when (and (integer? k) (vector? (nth (:handle a) 2 nil))) (handle-link k t o mn md)))]
+                  (link-error! ec msg "Ljava/lang/invoke/MethodHandle;" cause)
+                  (linked-const! (:handle a) "Ljava/lang/invoke/MethodHandle;" "ldc-handle"))
     :else (refuse :const "a constant " (pr-str a))))
 
 (declare call-site!)
@@ -501,20 +509,26 @@
 
 (defn- world-declares?
   "World class cn (dotted) or a superclass or superinterface of it declares name+desc (true when it cannot be loaded: the
-  world's resolution then decides)."
-  [cn key]
-  (if-let [c (try (Class/forName cn) (catch Throwable _ nil))]
-    (boolean (some (fn [^Class k] (some (fn [^java.lang.reflect.Method m]
-                                          (= key (str (.getName m) "(" (apply str (map desc-of-class (.getParameterTypes m))) ")"
-                                                      (desc-of-class (.getReturnType m)))))
-                                        (.getDeclaredMethods k)))
-                   (loop [todo [c] seen #{} out []]
-                     (if-let [[k & r] (seq todo)]
-                       (if (or (nil? k) (seen k)) (recur r seen out)
-                           (recur (concat r [(.getSuperclass ^Class k)] (.getInterfaces ^Class k)) (conj seen k) (conj out k)))
-                       out))))
-    true))
-
+  world's resolution then decides): a class's own and its superclasses' methods, any; a superinterface's (and cn's when via,
+  cn itself reached as one) neither static nor private (JVMS 5.4.3.3 step 3, 5.4.3.4 step 4: H1 of main's reading of
+  jvm-handle-link-1224, ArrayList.of; the control jvm-iface-statics: any, as before)."
+  ([cn key] (world-declares? cn key false))
+  ([cn key via]
+   (if-let [c (try (Class/forName cn) (catch Throwable _ nil))]
+     (let [any? (ctl? "jvm-iface-statics")
+           has? (fn [^Class k inst?]
+                  (some (fn [^java.lang.reflect.Method m]
+                          (and (or any? (not inst?) (zero? (bit-and (.getModifiers m) 0x000A)))
+                               (= key (str (.getName m) "(" (apply str (map desc-of-class (.getParameterTypes m))) ")"
+                                           (desc-of-class (.getReturnType m))))))
+                        (.getDeclaredMethods k)))]
+       (loop [todo [[c via]] seen #{}]
+         (if-let [[[k v] & r] (seq todo)]
+           (cond (or (nil? k) (seen k)) (recur r seen)
+                 (has? k v) true
+                 :else (recur (concat r [[(.getSuperclass ^Class k) v]] (map #(vector % true) (.getInterfaces ^Class k))) (conj seen k)))
+           false)))
+     true)))
 (defn- world-super-has?
   "World class cn (not Object, not an interface) has method key though its reflection may not list it (a protected one:
   Observable.setChanged), as the JVM crop's runner asks (BytecodeCode's worldSuperHas): the host's superCall by key on a plain
@@ -529,18 +543,23 @@
     true))
 
 (defn- resolves?
-  "Method name+desc resolves from class or interface cn (dotted): declared by it, a superclass, a superinterface, or, for an
+  "Method name+desc resolves from class or interface cn (dotted): declared by it or a superclass (any method), by a
+  superinterface (one neither static nor private: JVMS 5.4.3.3 step 3, 5.4.3.4 step 4; H1 of main's reading of
+  jvm-handle-link-1224, J.is of a static I.is answered I.is; the control jvm-iface-statics: any, as before), or, for an
   interface, Object."
   [cn key]
-  (loop [todo [cn] seen #{}]
-    (if-let [[c & r] (seq todo)]
-      (cond (or (nil? c) (seen c)) (recur r seen)
-            (contains? *hier* c) (let [{:keys [super interfaces iface methods]} (*hier* c)]
-                                   (if (methods key) true
-                                       (recur (concat r [(if iface "java.lang.Object" super)] interfaces) (conj seen c))))
-            (or (world-declares? c key) (world-super-has? c key)) true
-            :else (recur r (conj seen c)))
-      false)))
+  (let [any? (ctl? "jvm-iface-statics")]
+    (loop [todo [[cn false]] seen #{}]
+      (if-let [[[c via] & r] (seq todo)]
+        (cond (or (nil? c) (seen c)) (recur r seen)
+              (contains? *hier* c) (let [{:keys [super interfaces iface methods mflags]} (*hier* c)]
+                                     (if (and (methods key) (or any? (not via) (zero? (bit-and (long (get mflags key 0)) 0x000A))))
+                                       true
+                                       (recur (concat r [[(if iface "java.lang.Object" super) via]] (map #(vector % true) interfaces))
+                                              (conj seen c))))
+              (or (world-declares? c key via) (and (not via) (world-super-has? c key))) true
+              :else (recur r (conj seen c)))
+        false))))
 
 (defn- external-name ^String [^String d]
   (case d
@@ -626,14 +645,19 @@
 
 
 (defn- link-error!
-  "Error class cls (dotted) of message msg thrown at the instruction; v the value for the operations after it (never reached)."
-  [cls msg ret]
+  "Error class cls (dotted) of message msg thrown at the instruction, its cause one of class cause (an exception's of a
+  String constructor, the same message) when given; v the value for the operations after it (never reached)."
+  [cls msg ret & [cause]]
   (count! (str "linkage " (last (str/split cls #"\."))) :lowered)
   (if! (emit 'core.const [] :attrs {:datum "true"})
        ;; made by the host's Bytecode/error (jrt's stand-ins have no reflected constructors; a host before JV4 makes its
        ;; superclass for NoSuchFieldError, stage 0's IncompatibleClassChangeError: the judge's host-error)
-       (fn [] (term 'dc.abort [(call [(iconst (error-kinds cls)) (sconst msg)] "arbace.lang.Bytecode/error" "(ILjava/lang/String;)Ljava/lang/Throwable;" :static)]
-                    :attrs {:tag "jvm"}))
+       (fn [] (let [e (call [(iconst (error-kinds cls)) (sconst msg)] "arbace.lang.Bytecode/error" "(ILjava/lang/String;)Ljava/lang/Throwable;" :static)]
+                (term 'dc.abort [(if cause
+                                   (call [e (emit 'obj.new [(sconst msg)] :attrs {:member (str cause "/<init>") :desc "(Ljava/lang/String;)V"})]
+                                         "java.lang.Throwable/initCause" "(Ljava/lang/Throwable;)Ljava/lang/Throwable;" :virtual)
+                                   e)]
+                      :attrs {:tag "jvm"})))
        (fn [] nil))
   (when-not (= ret "V") (if (#{"I" "Z" "B" "C" "S"} ret) (iconst 0) (case ret "J" (lconst 0) "F" (emit 'core.const [] :attrs {:type "java.lang.Float" :datum "0.0"}) "D" (emit 'core.const [] :attrs {:datum "0.0"}) (null)))))
 
@@ -687,20 +711,29 @@
   (loop [c c] (cond (nil? c) false (= c d) true :else (recur (:super (get *hier* c))))))
 
 (defn- member-access
-  "JVMS 5.4.4's access of a member of flags f declared by program class dc to the current class cur: nil when accessible, else
-  the words HotSpot names its kind with (\"private \", \"protected \", \"\": linkResolver.cpp's check_method_accessability and
-  check_field_accessability). Public; private to its class and its nest; protected to a subclass of dc and dc's package;
+  "JVMS 5.4.4's access of a member of flags f declared by program class dc to the current class cur, through the reference's
+  class ref (the class the constant names; nil: dc): nil when accessible, else the words HotSpot names its kind with
+  (\"private \", \"protected \", \"\": linkResolver.cpp's check_method_accessability and check_field_accessability). Public;
+  private to its class and its nest; protected to dc's package, and to a subclass of dc when the member is static or ref is
+  cur, dc, a superclass or a subclass of cur (reflection.cpp's verify_member_access: H3 of main's reading of
+  jvm-handle-link-1224, a protected method through a sibling class; the control jvm-protected-ref: ref not asked, as before);
   package-private to dc's run-time package (one loader: its package). The control jvm-access: the private check alone, as
   before jvm-silent-1224."
-  [dc f cur]
-  (let [private? (pos? (bit-and f 0x0002)) protected? (pos? (bit-and f 0x0004)) public? (pos? (bit-and f 0x0001))
-        same-pkg (= (package-of dc) (package-of cur))]
-    (cond
-      private? (when-not (or (= dc cur) (same-nest? dc cur)) "private ")
-      (ctl? "jvm-access") nil
-      public? nil
-      protected? (when-not (or same-pkg (subclass-of? cur dc)) "protected ")
-      :else (when-not same-pkg ""))))
+  ([dc f cur] (member-access dc f cur nil))
+  ([dc f cur ref]
+   (let [f (long f) private? (pos? (bit-and f 0x0002)) protected? (pos? (bit-and f 0x0004)) public? (pos? (bit-and f 0x0001))
+         same-pkg (= (package-of dc) (package-of cur))
+         ref (or ref dc)]
+     (cond
+       private? (when-not (or (= dc cur) (same-nest? dc cur)) "private ")
+       (ctl? "jvm-access") nil
+       public? nil
+       protected? (when-not (or same-pkg
+                                (and (not (:iface (get *hier* cur))) (subclass-of? cur dc)
+                                     (or (pos? (bit-and f 0x0008)) (ctl? "jvm-protected-ref")
+                                         (= ref cur) (= ref dc) (subclass-of? cur ref) (subclass-of? ref cur))))
+                    "protected ")
+       :else (when-not same-pkg "")))))
 
 (defn- module-text [a b] (str " (" a " and " b " are in unnamed module of loader 'app')"))
 
@@ -875,9 +908,9 @@
       (and kind? (get *hier* owner) (not iface) itf) (kind-error "Methodref")
       (nil? dc) nil
       ;; the access, resolve_method's last step, before the instruction's own check of the staticness
-      (member-access dc f cur)
+      (member-access dc f cur owner)
       ["java.lang.IllegalAccessError" (str "class " cur " tried to access " (when (pos? (bit-and f 0x0400)) "abstract ")
-                                           (member-access dc f cur) "method " (method-text dc nm desc) (module-text cur dc))]
+                                           (member-access dc f cur owner) "method " (method-text dc nm desc) (module-text cur dc))]
       (and (not= dsp :static) (pos? (bit-and f 0x0008)))
       ["java.lang.IncompatibleClassChangeError" (str "Expecting non-static method " (method-text dc nm desc))]
       (and (= dsp :static) (zero? (bit-and f 0x0008)))
@@ -927,8 +960,8 @@
         :else (let [[dc f] r f (long f)
                     method (let [k (str (:method *m*))] (subs k 0 (max 0 (.indexOf k "("))))]
                 (cond
-                  (and (get *hier* dc) (member-access dc f cur))
-                  ["java.lang.IllegalAccessError" (str "class " cur " tried to access " (member-access dc f cur) "field " dc "." nm (module-text cur dc))]
+                  (and (get *hier* dc) (member-access dc f cur owner))
+                  ["java.lang.IllegalAccessError" (str "class " cur " tried to access " (member-access dc f cur owner) "field " dc "." nm (module-text cur dc))]
                   (and static? (zero? (bit-and f 0x0008))) ["java.lang.IncompatibleClassChangeError" (str "Expected static field " dc "." nm)]
                   (and (not static?) (pos? (bit-and f 0x0008))) ["java.lang.IncompatibleClassChangeError" (str "Expected non-static field " dc "." nm)]
                   ;; the control jvm-final-put: a final field updated from anywhere, as before jvm-silent-1224
@@ -1165,7 +1198,15 @@
                         (#{"(Ljava/lang/String;)Ljava/lang/Class;" "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;"} desc))
                    (put! (as-desc (rt-call "jvm-for-name" (into [(emit 'core.const [] :attrs {:class (:class *m*)})] as)) "Ljava/lang/Class;"))
                    (= "<init>" (name-of member))
-                   (init! recv member (enum-desc (owner-of member) desc) as)
+                   ;; the constructor's access first (member-access, its reference the class named: H3 of main's reading of
+                   ;; jvm-handle-link-1224, a protected or private constructor of another class answered the object; the control
+                   ;; jvm-ctor-access: none, as before), its error at the call, the call lowered after it (never reached)
+                   (let [o (owner-of member) fl (get-in *hier* [o :mflags (str "<init>" desc)])
+                         e (when (and fl *hier* (not (ctl? "jvm-ctor-access")) (not (ctl? "jvm-link")))
+                             (when-let [w (member-access o fl (:class *m*) o)]
+                               ["java.lang.IllegalAccessError" (str "class " (:class *m*) " tried to access " w "method " (method-text o "<init>" desc) (module-text (:class *m*) o))]))]
+                     (when e (link-error! (first e) (second e) "V"))
+                     (init! recv member (enum-desc (owner-of member) desc) as))
                    ;; the signature-polymorphic methods (JVMS 2.9.3): MethodHandle's invoke and invokeExact lowered (mh-invoke!),
                    ;; VarHandle's refused by name (A10's review, a MEDIUM: an AbstractMethodError at the call)
                    (and (= "java.lang.invoke.MethodHandle" (owner-of member)) (#{"invoke" "invokeExact"} (name-of member)))
@@ -1189,6 +1230,12 @@
                    ;; the linking the instruction does (JVMS 6.5: the resolved method's static or not; 5.4.4: a private one's access)
                    (and *hier* (not (ctl? "jvm-link")) (method-link (owner-of member) (name-of member) desc dispatch (get a :itf (= dispatch :interface))))
                    (let [[ec msg] (method-link (owner-of member) (name-of member) desc dispatch (get a :itf (= dispatch :interface)))]
+                     (when-let [v (link-error! ec msg ret)] (put! v)))
+                   ;; invokespecial on an interface whose superinterfaces' maximally specific methods conflict (JVMS 6.5: the
+                   ;; selection's IncompatibleClassChangeError; Q61 of main's table; default-conflicts' control)
+                   (and *hier* (= dispatch :special) (:iface (get *hier* (owner-of member)))
+                        (get (default-conflicts *hier* (owner-of member)) (str (name-of member) desc)))
+                   (let [[ec msg] (get (default-conflicts *hier* (owner-of member)) (str (name-of member) desc))]
                      (when-let [v (link-error! ec msg ret)] (put! v)))
                    :else
                    (let [arr (.startsWith ^String (owner-of member) "[")
@@ -2372,10 +2419,10 @@
   Object. The control jvm-handle-link: none, as before (k5static, k5private and nine more answered a value)."
   [kind tag owner-int mname mdesc]
   (let [owner (cname owner-int) key (str mname mdesc) h (get *hier* owner) cur (:class *m*)]
-    (when (and h (<= 5 (long kind) 9) (not (ctl? "jvm-handle-link")))
+    (when (and h (<= 1 (long kind) 9) (not (ctl? "jvm-handle-link")))
       (let [kind (long kind)
             icce "java.lang.IncompatibleClassChangeError"
-            [ps r] (parse-desc mdesc)
+            [ps r] (when (>= kind 5) (parse-desc mdesc))
             ;; the program's interfaces of classes cs and theirs, breadth first: the first declaring key, [IFACE FLAGS], and
             ;; whether any declares it with a body (a default)
             ifaces (fn [cs]
@@ -2388,7 +2435,8 @@
                                     (or default? (boolean (and fl (zero? (bit-and (long fl) 0x0408))))))))
                          [first-d default?])))
             chain (fn [c] (take-while some? (iterate #(:super (get *hier* %)) c)))
-            [dc f] (cond (= kind 8) (when-let [fl (get (:mflags h) key)] [owner fl])
+            [dc f] (cond (<= kind 4) nil
+                         (= kind 8) (when-let [fl (get (:mflags h) key)] [owner fl])
                          :else (or (method-decl owner key) (when (= kind 7) (first (ifaces (chain owner))))))
             static? (and f (pos? (bit-and (long f) 0x0008)))
             object-keys (delay (set (map (fn [^java.lang.reflect.Method m] (str (.getName m) "(" (apply str (map desc-of-class (.getParameterTypes m))) ")"
@@ -2402,7 +2450,27 @@
                          (let [fl (get (:mflags hc) key)]
                            (if (and fl (zero? (bit-and (long fl) 0x0008))) [c fl] (recur (:super hc))))
                          (if (and (= c "java.lang.Object") (not (@object-keys key))) :none :world))))]
-        (cond (and (:iface h) (not= tag :imethod))
+        (cond ;; the reference's class first (H2 of main's reading: a.H, package-private in another package, answered H.s)
+              (and (not (ctl? "jvm-class-ref")) (class-access-error owner)) (class-access-error owner)
+              ;; a field's handle (kinds 1 to 4): the field's own resolution, its errors before the metafactory's (H5)
+              ;; then MethodHandles' own checks (MemberName's makeAccessException, H5's SlF2: java's IllegalAccessError, its
+              ;; cause an IllegalAccessException of the same text, the module's text left out as the condy's): the field's
+              ;; staticness, a final field's set
+              (<= kind 4)
+              (when-not (ctl? "jvm-field-handle")
+                (let [r (field-resolved owner mname mdesc)
+                      want (boolean (#{2 4} kind)) put? (boolean (#{3 4} kind))
+                      [dc fl] (when (vector? r) r)
+                      fs? (boolean (and fl (pos? (bit-and (long fl) 0x0008))))
+                      text (fn [] (str dc "." mname "/" (external-name mdesc) "/" (if fs? (if put? "putStatic" "getStatic") (if put? "putField" "getField"))
+                                       ", from class " cur))]
+                  (or (field-link owner mname mdesc (if fl fs? want) false)
+                      (when (and fl (not= fs? want))
+                        ["java.lang.IllegalAccessError" (str "expected a " (if want "static" "non-static") " field: " (text))
+                         "java.lang.IllegalAccessException"])
+                      (when (and fl put? (pos? (bit-and (long fl) 0x0010)))
+                        ["java.lang.IllegalAccessError" (str "unexpected set of a final field: " (text)) "java.lang.IllegalAccessException"]))))
+              (and (:iface h) (not= tag :imethod))
               [icce (str "Inconsistent constant pool data in classfile for class " owner-int ". Method '" (external-name r) " " mname "("
                          (str/join ", " (map external-name ps)) ")' at index " (get-in *hier* [cur :mh-index [kind tag owner-int mname mdesc]])
                          " is CONSTANT_MethodRef and should be CONSTANT_InterfaceMethodRef")]
@@ -2412,9 +2480,9 @@
                          " is CONSTANT_InterfaceMethodRef and should be CONSTANT_MethodRef")]
               (and (nil? dc) (or (= kind 8) (not (resolves? owner key)))) ["java.lang.NoSuchMethodError" (method-text owner mname mdesc)]
               (nil? dc) nil
-              (member-access dc f cur)
+              (member-access dc f cur owner)
               ["java.lang.IllegalAccessError" (str "class " cur " tried to access " (when (pos? (bit-and (long f) 0x0400)) "abstract ")
-                                                   (member-access dc f cur) "method " (method-text dc mname mdesc) (module-text cur dc))]
+                                                   (member-access dc f cur owner) "method " (method-text dc mname mdesc) (module-text cur dc))]
               (and (= kind 6) (not static?)) [icce (str "Expected static method " (method-text dc mname mdesc))]
               (and (= kind 5) static?) [icce (str "Expecting non-static method " (method-text dc mname mdesc))]
               (and (= kind 9) static?) [icce (str "Expected instance not static method " (method-text dc mname mdesc))]
@@ -2447,14 +2515,16 @@
   the interface method's type, the handle's owner and its descriptor, the dynamic type, altMetafactory's markers (dotted) and
   bridges (JVMS 5.4.3.6: each resolved before the bootstrap is invoked; pack c's unknownParam and aa590's G5 on 7245ae051c,
   java 26's NoClassDefFoundError: Nope, its cause the ClassNotFoundException). The control jvm-lambda-absent: none, as before
-  (the validation took a type it could not know)."
-  [^String desc bargs markers bridges]
+  (the validation took a type it could not know). Part :pre, the classes the handle's own linkage comes after (the site's
+  type, the interface method's, the handle's owner), :post the rest, nil all."
+  [^String desc bargs markers bridges & [part]]
   (when-not (ctl? "jvm-lambda-absent")
     (let [[[_ sam-desc] [_ _ [_ owner _ mdesc]] [_ inst-desc]] bargs
-          refs (fn [^String d] (for [[whole arr n] (re-seq #"(\[*)L([^;]+);" (str d))] [n (if (= "" arr) n whole)]))]
+          refs (fn [^String d] (for [[whole arr n] (re-seq #"(\[*)L([^;]+);" (str d))] [n (if (= "" arr) n whole)]))
+          pre (concat (refs desc) (refs sam-desc) (when owner [[(str owner) (str owner)]]))
+          post (concat (refs mdesc) (refs inst-desc) (for [m markers :let [i (.replace (str m) "." "/")]] [i i]) (mapcat refs bridges))]
       (some (fn [[^String n text]] (when-not (class-literal-known? (.replace n "/" ".")) text))
-            (concat (refs desc) (refs sam-desc) (when owner [[(str owner) (str owner)]]) (refs mdesc) (refs inst-desc)
-                    (for [m markers :let [i (.replace (str m) "." "/")]] [i i]) (mapcat refs bridges))))))
+            (case part :pre pre :post post (concat pre post))))))
 
 (defn- lambda!
   "LambdaMetafactory's call site: an obj.closure of a lambda class of the unit's (§24.22), its region calling the
@@ -2464,7 +2534,16 @@
   later one (jvm-indy-fail), its value, never reached, null (jvm-lambda-1224: as before, the lambda lowered whatever it was,
   and failing late or never)."
   [sam-name desc bargs vs & [{:keys [markers bridges serial]}]]
-  (if-let [c (site-absent desc bargs markers bridges)]
+  ;; the classes in order: those before the handle (:pre), the handle's own linkage (handle-link), then the handle's
+  ;; descriptor's, the dynamic type's and the rest (H4 of main's reading of jvm-handle-link-1224: an absent class of the third
+  ;; argument's answered NoClassDefFoundError before the handle's NoSuchMethodError; the control jvm-site-order: every class
+  ;; first, as before)
+  (let [order? (not (ctl? "jvm-site-order"))
+        link (fn [] (let [[_ [_ k [t o mn md]]] bargs] (handle-link k t o mn md)))
+        pre (site-absent desc bargs markers bridges (when order? :pre))
+        hl (when (and order? (not pre)) (link))
+        c (or pre (when (and order? (not hl)) (site-absent desc bargs markers bridges :post)))]
+  (if-let [c c]
     ;; a class its resolution does not find: NoClassDefFoundError at the site, asked at run time (jvm-class-absent's, as an
     ;; instruction of an absent class has it), at its first execution, again without its cause at every later one (jvm-site-absent;
     ;; aa590's G5: ZbAgain's cause null); its value, never reached, null
@@ -2474,8 +2553,8 @@
              (fn [] nil))
         (null))
   ;; the handle's own linkage, before the bootstrap (handle-link: jvm-handle-link-1224), its error at the site
-  (if-let [[ec msg] (let [[_ [_ k [t o mn md]]] bargs] (handle-link k t o mn md))]
-    (link-error! ec msg "Ljava/lang/Object;")
+  (if-let [[ec msg cause] (if order? hl (link))]
+    (link-error! ec msg "Ljava/lang/Object;" cause)
   (if (<= 1 (long (second (second bargs))) 4)
     (field-lambda! bargs)
     (if-let [[_ msg] (lambda-refusal sam-name desc bargs markers bridges)]
@@ -2483,7 +2562,7 @@
           (rt-call "jvm-indy-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
                                     (sconst (str (:method *m*) " " (vswap! *n* inc))) (sconst msg)])
           (null))
-      (lambda-site! sam-name desc bargs vs markers bridges serial))))))
+      (lambda-site! sam-name desc bargs vs markers bridges serial)))))))
 
 (defn- lambda-site!
   [sam-name desc bargs vs markers bridges serial]
@@ -3471,6 +3550,7 @@
    ;; a80665d's G1 on d578b9eee3: a thread alive past the route's wait, its run's (thread-owners), the default list's last
    "silent-kind7" {:fixture "sil-kind7.ae" :entry ["Zq7" "run" [] []]}
    "silent-handle" {:fixture "sil-handle.ae" :entry ["Zhl" "run" [] []]}
+   "silent-link" {:fixture "sil-link.ae" :entry ["Zsl" "run" [] []]}
    "silent-starter" {:fixture "sil-starter.ae" :entry ["Yst" "pStart" [] []] :leaves true}
    "silent-starter-next" {:fixture "sil-starter.ae" :entry ["Yst" "pNext" [] []]}
    "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
@@ -3729,6 +3809,85 @@
                                  s))
                        x))))
 
+(defn- default-conflicts
+  "Program class c's methods that defaultMethods.cpp's processing makes overpasses of, {KEY [ERROR-CLASS MESSAGE]}: for a class
+  of whose superinterfaces one declares a default, each interface method no class of its superclasses declares (one neither
+  static nor private; the world's superclasses asked by world-declares?), its family's maximally specific methods
+  (MethodFamily's qualified ones): two or more defaults, IncompatibleClassChangeError \"Conflicting default methods:\" naming
+  every interface's in the walk's order (the class, its superclass, then its interfaces, depth first); none, an abstract one
+  alone, AbstractMethodError \"Method C.KEY is abstract\" (Q62 and Q70 of main's table: an interface that makes a default
+  abstract again). An interface c (invokespecial's on it, JVMS 6.5: the maximally specific methods of its superinterfaces):
+  the conflict alone. Only the program's interfaces are asked: a world interface's default beside a program's not seen (named
+  in SPEC §49.14). The control jvm-default-conflict: none, as before."
+  [hier c]
+  (when-not (ctl? "jvm-default-conflict")
+    (let [iface? (:iface (get hier c))
+          inst? (fn [fl] (zero? (bit-and (long fl) 0x000A)))
+          default? (fn [fl] (and (inst? fl) (zero? (bit-and (long fl) 0x0400))))
+          ;; the walk: interfaces depth first, each once
+          walk (loop [todo [c] seen #{} out []]
+                 (if-let [[k & r] (seq todo)]
+                   (if (or (nil? k) (seen k) (not (get hier k)))
+                     (recur r (conj seen k) out)
+                     (let [{:keys [super interfaces iface]} (get hier k)]
+                       (recur (concat (when-not iface [super]) interfaces r) (conj seen k) (if iface (conj out k) out))))
+                   out))
+          supers (fn sups [i] (let [is (:interfaces (get hier i))] (into (set is) (mapcat sups is))))
+          class-has? (fn [k] (loop [x c]
+                               (cond (nil? x) false
+                                     (get hier x) (let [fl (get-in hier [x :mflags k])]
+                                                    (if (and fl (inst? fl)) true (recur (:super (get hier x)))))
+                                     :else (world-declares? x k true))))
+          internal (fn [^String n] (.replace n "." "/"))]
+      (when (some (fn [i] (some (fn [[k fl]] (and (default? fl) (not (str/starts-with? k "<")))) (:mflags (get hier i)))) walk)
+        (into {}
+              (for [k (distinct (for [i walk [k fl] (:mflags (get hier i)) :when (and (inst? fl) (not (str/starts-with? k "<")))] k))
+                    :let [ds (filterv #(some-> (get-in hier [% :mflags k]) inst?) walk)
+                          top (remove (fn [i] (some #(and (not= % i) (contains? (supers %) i)) ds)) ds)
+                          defaults (filter #(default? (get-in hier [% :mflags k])) top)
+                          ;; a superclass's overpass of k (its own conflict) where c has one default: that default c's own
+                          ;; (HotSpot's default_methods entry; overpasses are no class's method: Q67 of main's table, Cd4 over
+                          ;; Cd, answered Cd's conflict)
+                          over? (and (= 1 (count defaults)) (not iface?)
+                                     (loop [x (:super (get hier c))]
+                                       (when-let [h (get hier x)]
+                                         (if (contains? (default-conflicts hier x) k) true (recur (:super h))))))]
+                    :when (and (not (class-has? k))
+                               (or over? (and (not= 1 (count defaults)) (seq top) (or (not iface?) (< 1 (count defaults)))))
+                               ;; the control klass:conflict (javaklass's conflicts not noted) leaves these out too: the
+                               ;; class files' road no longer reaches javaklass's for a program's defaults
+                               (not (and (< 1 (count defaults)) (ctl? "klass:conflict"))))]
+                [k (cond
+                     over? [:default (first defaults)]
+                     (< 1 (count defaults))
+                     ["java.lang.IncompatibleClassChangeError"
+                      (apply str "Conflicting default methods:" (map #(str " " (internal %) "." (subs k 0 (.indexOf ^String k "("))) ds))]
+                     :else ["java.lang.AbstractMethodError" (str "Method " (internal c) "." k " is abstract")])]))))))
+
+(defn- with-overpasses
+  "Class file b (symbolic form x) with a method of each key of conflicts (default-conflicts) throwing its error, as HotSpot's
+  overpass (defaultMethods.cpp's create_defaults_and_exceptions); [:default I], I's default called."
+  ^bytes [b x conflicts]
+  (if (empty? conflicts)
+    b
+    (let [m (fn [[k [ec msg]]]
+              (let [i (.indexOf ^String k "(") [ps ret] (parse-desc (subs k i))
+                    w #(if (#{"J" "D"} %) 2 1)
+                    n (inc (reduce + (map w ps)))
+                    ty #(case % ("I" "Z" "B" "C" "S") "i" "J" "l" "F" "f" "D" "d" "a")
+                    insns (if (= :default ec)
+                            ;; the default, called as the interface's own (its arguments in their slots)
+                            (concat [['aload_0]]
+                                    (map (fn [p slot] [(symbol (str (ty p) "load")) slot]) ps (reductions + 1 (map w ps)))
+                                    [['invokespecial [:imethod (.replace ^String msg "." "/") (subs k 0 i) (subs k i)]]
+                                     (if (= "V" ret) ['return] [(symbol (str (ty ret) "return"))])])
+                            (let [e (.replace ^String ec "." "/")]
+                              [[(symbol "new") e] ['dup] ['ldc [:string msg]]
+                               ['invokespecial [:method e "<init>" "(Ljava/lang/String;)V"]] ['athrow]]))]
+                (list 'method {:access 0x1001 :name (subs k 0 i) :desc (subs k i)}
+                      (list 'Code {:max-stack (max 3 n) :max-locals n} (apply list 'insns insns) '(handlers) '(attrs)))))]
+      (jvm/assemble (map (fn [s] (if (and (seq? s) (= 'methods (first s))) (concat s (map m (sort-by key conflicts))) s)) x)))))
+
 (defn load-classes!
   "Class files bs ([[NAME BYTES] ...]) lowered and loaded as one compilation: {:units [TEXT ...] :refused [...]}. Each class's
   format first (format-error), then its one decode, its symbolic form and its full one shared by the steps after (a80665d's
@@ -3804,7 +3963,7 @@
              (vec (for [{:keys [n b sym]} cs
                         :let [{:keys [load-error link-error]} (get hier (cname n))]
                         :when (not (or load-error (and link-error (ctl? "jvm-load-only"))))]
-                    (class-unit (if link-error (link-stub sym link-error) b) crop))))]
+                    (class-unit (if link-error (link-stub sym link-error) (with-overpasses b sym (when-not (:iface (get hier (cname n))) (default-conflicts hier (cname n))))) crop))))]
     (alter-var-root #'j/*root* (constantly root))
     ;; what the core does not find at run time (corejrt's lookups, the world's :refused since ef40019b06) the run's refusal
     ;; by name, its slot's, not java's end of the process (refuse-at-run!), the process all of jvm-eval's programs share
@@ -4118,6 +4277,8 @@
    "jvm-link" ["linkage" "core-refused: not-found: arbace.lang.ExceptionInfo: corejrt: no field Mf.nostatic"]
    ;; javaklass: conflicting defaults not noted (JVMS 5.4.6)
    "klass:conflict" ["linkage" "MI1.m,MI1.m"]
+   ;; jvm-handle-link-1224: an interface's default in place of a world superclass's method (javaklass's vtable!: aa590's find)
+   "klass:world-first" ["silent-link" "SlL1=42"]
    ;; javaklass: no initialization for Class.forName (jrt's ClassInfo.Init unset)
    "klass:forname" ["forname" "|C"]
    ;; no cast of a lambda's SAM argument to the instantiated type
@@ -4253,7 +4414,22 @@
    "jvm-k7-named" ["silent-kind7" "Kh=G1.m"]
    ;; jvm-handle-link-1224: a LambdaMetafactory site's handle linked by no check, as before (eleven rows a value, k6none's
    ;; missing method the whole program refused)
-   "jvm-handle-link" ["silent-handle" "corejrt: no method HlC.nope()"]})
+   "jvm-handle-link" ["silent-handle" "corejrt: no method HlC.nope()"]
+   ;; jvm-handle-link-1224's second round (sil-link.ae): an interface's static or private method found through a subinterface or
+   ;; a class (resolves?, world-declares?)
+   "jvm-iface-statics" ["silent-link" "Sl06=I.is"]
+   ;; a handle's and a class constant's class not checked for its access
+   "jvm-class-ref" ["silent-link" "SlQ30=class sp.SlH"]
+   ;; a protected member's access without its reference's class (member-access)
+   "jvm-protected-ref" ["silent-link" "SlC01=A1.pr"]
+   ;; a constructor's access not checked at invokespecial <init>
+   "jvm-ctor-access" ["silent-link" "SlPb=P0"]
+   ;; no overpass of conflicting or re-abstracted defaults (default-conflicts)
+   "jvm-default-conflict" ["silent-link" "SlQ16=Ia.dm"]
+   ;; a site's absent classes all asked before its handle's own linkage
+   "jvm-site-order" ["silent-link" "SlX1=java.lang.NoClassDefFoundError: Nope"]
+   ;; a field's handle not resolved as a field before the metafactory
+   "jvm-field-handle" ["silent-link" "SlF1=java.lang.LinkageError"]})
 
 (defn- judge*
   "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected
