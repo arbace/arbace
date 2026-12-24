@@ -1135,6 +1135,23 @@
     (print-expr-raw p (if (sx/lit? x) m (with-meta m (meta x))) fx)
     (print-expr-raw* p x fx)))
 
+(defn- cast-edge?
+  "Whether an expression form printed as it stands ends with a cast: one, or a binary operation whose last operand is one of tighter
+  binding that does. Before < and << its type would take them for generic arguments (rustc's parser: `a ^ b as u64 < c`), which
+  rustc_ast_pretty tells of a cast alone (c2r-left-2-1223)."
+  [x]
+  (loop [x x]
+    (let [v (strip-attrs (lv x))]
+      (case (expr-kind v)
+        :cast true
+        :noparen (recur (second v))
+        :binary (let [e (last v)]
+                  (case (expr-kind (strip-attrs (lv e)))
+                    (:cast :noparen) (recur e)
+                    :binary (and (> (long (prec-of (strip-attrs (lv e)) false)) (long (get binops (lv (first v))))) (recur e))
+                    false))
+        false))))
+
 (defn- print-expr-raw*
   "print-expr-raw's expression form without attribute forms at fixed places"
   [p x fx]
@@ -1172,12 +1189,15 @@
               operands (vec (rest v))
               n (count operands)
               lfx (fx-leftmost-op fx can-begin)
+              angle? (contains? #{'< '<<} op)
               lhs-rule (fn [s fx2]
                          (let [lp (fx-prec fx2 s)]
                            (or (if cmp? (<= lp prec) (< lp prec))
-                               (and (= :cast (:kind s)) (contains? #{'< '<<} op))
+                               (and angle? (or (= :cast (:kind s)) (and (= :binary (:kind s)) (cast-edge? (first operands)))))
                                (and (= :let (:kind s)) (not (needs-par-as-let-scrutinee? prec))))))
-              rhs-rule (fn [s fx2] (<= (fx-prec fx2 s) prec))]
+              rhs-rule (fn [s fx2] (<= (fx-prec fx2 s) prec))
+              ;; (a right operand another < or << follows)
+              mid-rule (fn [e] (if angle? (fn [s fx2] (or (rhs-rule s fx2) (cast-edge? e))) rhs-rule))]
           (goto! p l)
           ;; (op a b c) is ((a op b) op c): the first operand is the leftmost of n-1 nested
           ;; operations; each later operand is a right operand
@@ -1198,7 +1218,8 @@
                 (if (zero? i)
                   ;; the leftmost operand: in n-1 left positions; the innermost's fixup
                   (print-expr p e (fx-leftmost-op-n fx can-begin (dec (count grouped))) (seq as) [v idx] lhs-rule)
-                  (print-expr p e (if (= i (dec (count grouped))) (fx-rightmost fx) (fx-rightmost (fx-leftmost-op-n fx can-begin (- (count grouped) i 1)))) (seq as) [v idx] rhs-rule))))))
+                  (print-expr p e (if (= i (dec (count grouped))) (fx-rightmost fx) (fx-rightmost (fx-leftmost-op-n fx can-begin (- (count grouped) i 1)))) (seq as) [v idx]
+                              (if (= i (dec (count grouped))) rhs-rule (mid-rule e))))))))
         :unary
         (if (number? v)
           (emit-lit! p x false)

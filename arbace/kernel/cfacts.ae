@@ -623,12 +623,12 @@
 
 (defn nbit-field?
   "Whether member m is a bit-field gcc gives a type of its own width: wider than int, of a 64-bit or 128-bit type (its
-  arithmetic wraps at its width, build.ae's promoted; the unit types it as its declared type)."
+  arithmetic wraps at its width, build.ae's promoted; the unit types it as its declared type), or of an enumeration of one."
   [m]
-  (and (:bits m) (> (long (:bits m)) 32) (#{:long :ulong :llong :ullong :int128 :uint128} (:k (chk/unq (:t m))))))
+  (and (:bits m) (> (long (:bits m)) 32) (#{:long :ulong :llong :ullong :int128 :uint128} (:k (ctype (:t m))))))
 
 (defn wide-nbit-field? "An N-bit bit-field of a 128-bit type: no Go value." [m]
-  (and (nbit-field? m) (#{:int128 :uint128} (:k (chk/unq (:t m))))))
+  (and (nbit-field? m) (#{:int128 :uint128} (:k (ctype (:t m))))))
 
 (defn bit-unit
   "A bit-field member's storage unit, bit position, width and signedness (signed?: its type's), as the builder's member-place
@@ -674,6 +674,64 @@
             scf.yield (bad! "a branch's value")
             (when (and (symbol? (op-nm u)) (.startsWith (name (op-nm u)) "num."))
               (bad! "an operand at its own width"))))))))
+
+(defn nbit-types
+  "gcc's types of the operations on bit-fields wider than int (c2r-left-2-1223): such a field (nbit-field?, of a 64-bit type) has a
+  type of its own width, so an operation of it and a narrower operand, or of two such, is computed at the greater width, the
+  unsigned one of two alike (c-typeck.cc's c_common_type); beside a signed 64-bit operand it is signed, where the unit, which types
+  the field as declared, may be unsigned. {:of F :op G}: (F RESULT) the type [N signed? bits?] of a value of an integer type (an
+  implicit conversion's operand's), :no of a value of another, nil where none is told; bits?: a wide bit-field had a part in it.
+  (G OP) the type OP is computed at where one of its operands has bits?, else nil: the unit's own type is C's; :unknown where the
+  other's is not told. heads: a fold's inner steps' operators, by id."
+  [walk heads]
+  (let [prod (into {} (for [[o] walk r (results o)] [r o]))
+        nbit-m (fn [o] (when (and o ('#{place.member place.arrow} (op-nm o)))
+                         (let [m (:member (:c.res (attrs o)))] (when (and (nbit-field? m) (not (wide-nbit-field? m))) m))))
+        width (fn [t] (let [k (:k (chk/unq (ctype t)))]
+                        (case k
+                          (:bool :char :schar :uchar :short :ushort :int) [32 true]
+                          :uint [32 false] (:long :llong) [64 true] (:ulong :ullong) [64 false] :int128 [128 true] :uint128 [128 false]
+                          :no)))
+        own (fn [o] (some-> (or (:c.type (attrs o)) (:t (:c.res (attrs o))) (:c.lit-type (attrs o))) width))
+        field (fn [m] [(long (:bits m)) (boolean (#{:long :llong} (:k (ctype (:t m))))) true])
+        join (fn [a b] (let [bits? #(and (vector? %) (nth % 2 nil))]
+                         (cond (not (or (bits? a) (bits? b))) nil
+                               (or (= :no a) (= :no b)) nil
+                               (or (nil? a) (nil? b)) :unknown
+                               :else (let [[m s] a [n t] b]
+                                       [(max (long m) (long n)) (cond (> (long m) (long n)) s (> (long n) (long m)) t :else (boolean (and s t))) true]))))
+        int? (fn [w] (vector? w))
+        memo (java.util.HashMap.)
+        yielded (fn [r] (let [y (peek (region-ops r))] (when (and y (= 'scf.yield (op-nm y))) (first (operands y)))))]
+    (letfn [(of [r]
+              (if (.containsKey memo r) (.get memo r)
+                  (let [v (when-let [o (get prod r)] (value o))] (.put memo r v) v)))
+            (value [o]
+              (let [g (op o)]
+                (cond
+                  (= :unknown g) nil
+                  (and g (not= 'num.cmp (op-nm o)) (not= 'flat.update (op-nm o))) g
+                  :else
+                  (case (op-nm o)
+                    (flat.load flat.store flat.update) (if-let [m (nbit-m (get prod (first (operands o))))] (field m) (own o))
+                    num.conv (if (and (:implicit (attrs o)) (first (operands o)) (int? (own o))) (of (first (operands o))) (own o))
+                    (scf.comma scf.stmt-expr) (or (some-> (last (regions o)) yielded of) (own o))
+                    (num.cmp num.not scf.and scf.or) [32 true]
+                    (own o)))))
+            (op [o]
+              (let [[a b] (operands o) h (or (un (:c.head (attrs o))) (get heads (:id (k/op-opts o))))
+                    one #(when (nth % 2 nil) %)
+                    g (case (op-nm o)
+                        num.arith (cond (not (int? (own o))) nil (#{'<< '>>} h) (let [x (of a)] (when (int? x) (one x))) :else (join (of a) (of b)))
+                        num.cmp (join (of a) (of b))
+                        num.unary (let [x (of a)] (when (and (int? (own o)) (int? x)) (one x)))
+                        scf.elvis (when (int? (own o)) (join (of a) (some-> (first (regions o)) yielded of)))
+                        scf.if (when (and (int? (own o)) (= 2 (count (regions o)))) (let [[x y] (map yielded (regions o))] (when (and x y) (join (of x) (of y)))))
+                        flat.update (let [t (if-let [m (nbit-m (get prod a))] (field m) (some-> (get prod a) own))]
+                                      (cond (nil? b) nil (#{'<< '>>} (get (un (:c.data (attrs o))) 2)) nil :else (join t (of b))))
+                        nil)]
+                (when-not (and (vector? g) (> (long (first g)) 64)) g)))]
+      {:of of :op op})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; constants: values folded and wrapped as C's types hold them
