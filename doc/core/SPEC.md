@@ -34605,14 +34605,24 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   derived classes (`access-requirements.cpp`, `access-friends.cpp`); an array's qualifiers are its elements', a const reference to a
   bit-field binds a temporary (`array-qualifiers.cpp`); `Bs(k)...` initializes each base (`pack-mem-initializers.cpp`); a partial
   specialization's members defined outside it are never the primary's (`partial-members.cpp`); `#__VA_ARGS__` keeps the spaces around
-  its commas (`variadic-strings.cpp`).
+  its commas (`variadic-strings.cpp`); a non-static member is named with no object where nothing is evaluated, `decltype(S::m)`, and a member
+  typedef names the next specialization without making it (`unevaluated-members.cpp`).
+- **A non-type template argument has a type** (CPD-5): of a placeholder parameter (`auto`, `auto *`, `auto &`, `decltype(auto)`, `C auto`) the one
+  its expression gives, so `A<1>`, `A<1u>` and `A<true>` are three classes; deduced with the value and equal to the parameter's
+  ([temp.deduct.type]/13, /20); a constrained placeholder that it does not satisfy takes the candidate out (`nttp-auto-values.cpp`,
+  `nttp-auto-addresses.cpp`, `nttp-auto-deduction.cpp`, `nttp-auto-constrained.cpp`). A value is a number, a function, a member, or an address in a static object
+  with its offset; of a class type it is one const object a value, `_ZTAX...E` (`nttp-class-values.cpp`). The names are clang 23's, `TnDa` among them.
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
-constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
-ones; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+constexpr object of a class read as a constant; a goto out of a scope with destructors; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
+
+Where the compilers differ on a placeholder: `template <int X> struct A<X>` of `template <auto X> struct A` does not take `A<'c'>` here and in g++
+([temp.deduct.type]/20), it does in clang++; `template <auto N> void f(int (&)[N])` gives N the type `unsigned long` here and in clang++, `int` in
+g++. A template template argument's `TtTniE`, written by clang where the parameters differ (`template <int> class Q` given an `auto` one), is not in our names.
 
 **Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
 ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With

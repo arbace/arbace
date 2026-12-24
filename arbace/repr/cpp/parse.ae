@@ -19,6 +19,7 @@
             [arbace.repr.cpp.sema :as sema]
             [arbace.repr.cpp.skim :as skim]
             [arbace.repr.cpp.stack :as stk]
+            [arbace.repr.cpp.types :as ct]
             [arbace.string :as str]
             [arbace.cpp.nfc :as nfc] [arbace.cpp.uname :as uname])
   (:import [arbace.repr.c.lex Tok CFile]
@@ -1080,6 +1081,12 @@
               _ (when (and *full-headers* (= :expr (:k a)) (map? (:x a)) (not (skim? p)) (main-tok? p b)
                            (some #(t= (tok-at p %) "{") (range b (inc (long (:e a))))))
                   (.put ^HashMap (stv p DECLTYPES) (str "targ:" (str/replace (tok-text p b (long (:e a))) #"\s+" "")) (:x a)))
+              ;; (cpp-diff-3-1223: a non-type argument kept by the form its text is read as, "ntt:", for the code generator's typed
+              ;; argument, arbace.cpp.template's nttp-arg: a main file's, and a header's for a placeholder parameter)
+              _ (when (and *full-headers* (= :expr (:k a)) (map? (:x a)) (not (skim? p))
+                           (or (main-tok? p b) (some #(re-find #"\bauto\b" (str (get-in % [:type :qualType]))) (:tps tmpl))))
+                  (when-let [f (try (first (ct/template-args (vec (ct/tokens (str (tok-text p b (long (:e a))) " >"))) 0)) (catch arbace.lang.ExceptionInfo _ nil))]
+                    (when (= 1 (count f)) (.put ^HashMap (stv p DECLTYPES) (str "ntt:" (pr-str (first f))) (:x a)))))
               ;; (round 54, second pass: [dcl.spec.auto.general]/5, a placeholder is no template argument's type-id: GCC's
               ;; "invalid use of 'auto' in template argument")
               ;; (cpp-indep2: and a type-id whose type-specifier is auto, `t<auto(&)(const int*) -> auto&>`; concepts/auto8.C)
@@ -9999,7 +10006,11 @@
                                         ;; iterator's specialization and <format>'s basic_string(_Utf_iterator, _Utf_iterator)
                                         ;; no constructor; the requirement is still kept as its text)
                                         (skip-until! p #{";"})
-                                        (keep-decltypes! p (inc rb) (ix p)) (let [e (last-ix p)] (expect! p ";")
+                                        (keep-decltypes! p (inc rb) (ix p))
+                                        ;; (cpp-diff-3-1223: and its template arguments that are expressions, "ntt:", `typename A<T{}>`)
+                                        (when (and *full-headers* (main-tok? p rb) (some #(contains? #{"{" "(" "&" "-"} (.-s ^T (tok-at p %))) (range rb (ix p))))
+                                          (let [end (ix p)] (seek! p (inc rb)) (tentatively p (fn [p] (parse-type-id p :targ) nil)) (seek! p end)))
+                                        (let [e (last-ix p)] (expect! p ";")
                                                                                   (recur (conj out {:kind "TypeRequirement" :type {:qualType (tok-text p (inc rb) e)}}))))
                    (is? p "{") (do (adv! p)
                                    (let [x (with-gt p true (parse-expr p))]
