@@ -38436,6 +38436,11 @@ Renewed at native-wasm-arm64-1224 (arm64, 2026-12-24), on native-windows-1223's 
 (72,999 lines, 9.1 s; arbace/kernel/asm/run.ae moved since, and some of the lowering's constants with it), its image 91 units native and none refused, the
 floor `91 native, 83 entered; 313 steps (core.call 108, core.call-indirect 6, core.return(ret) 4, flat.atomic-load 3, flat.atomic-store 3, flat.copy 5, flat.load 101, flat.store 83)`,
 held by two runs; the emptied table raises it to 54,310 steps, the image without bin by num.int alone (5,182; 5,495 steps).
+amd64's lines (mach-spin-floor-1224, amd64, 2026-12-24): `spin-leaf.amd64`, lowered whole in the same way and its image by
+`arbace.kernel.native emit UNIT IMAGE --isa amd64`, gives `88 native, 78 entered; 348 steps (core.call 102, core.call-indirect 6, core.return(ret) 4, flat.atomic-rmw 4, flat.copy 5, flat.load 122, flat.store 105)`;
+zlib-example's two cases (6,687 and 6,669 steps) and minigzip's twelve (244 to 12,142) have theirs too, each held by a second run with its controls. The images are made
+without `--regs`: with `--regs loop` spin-leaf's floor is another, 132 steps, and the control without bin fails. spin-load and
+spin-lock have no line: of the three the smallest alone is held, as on arm64. Built as recommended, not ruled by the user.
 A case that is not equal has no floor line: its row says "no floor (the case not equal: a floor is held on an equal case alone)".
 The floor's controls run on the first case equal natively, its floor held; when none is, the run says "control skipped: no case
 equal natively (the floor's controls)" (a300's NF5; the run already fails by its rows). A first record is appended by renew
