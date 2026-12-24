@@ -1,4 +1,4 @@
-/* c-front-silent-1224: valid texts the preprocessor answered wrongly without a word. Each number and text is gcc 15.2's own under gnu23. */
+/* ci-run verdict: exit 0. (c-front-silent-1224) valid texts the preprocessor answered wrongly without a word. Each number and text is gcc 15.2's own under gnu23. */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -60,7 +60,7 @@ enum { has_c = 0 };
 /* #line's name is a string: its escapes are read */
 #line 5 "a\"b\\c"
 static const char named[] = __FILE__; enum { line = __LINE__ };
-#line 71 "pp-answers.c"
+#line 64 "pp-answers.c"
 /* a predefined name of the program's own */
 #undef __FILE__
 #define __FILE__ "ours"
