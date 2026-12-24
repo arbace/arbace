@@ -10,12 +10,32 @@
 
 (def ^:dynamic *kept* "True for the kept programs, each known to run on every road: a refusal, a program not loaded, is a fault there." false)
 
-(defn of-program "The known differences that may be program n's." [known n]
-  (doall (remove #(or (and (:only %) (not ((:only %) n))) (and (:seeds %) *kept*)) known)))
+(defn of-program "The known differences that may be program n's, its own :lines and :texts alone in each." [known n]
+  (doall (for [k known :let [k (reduce (fn [k a] (if (a k) (assoc k a (get (a k) n)) k)) k [:lines :texts])]
+        :when (not (or (and (:only k) (not ((:only k) n))) (and (:seeds k) *kept*) (and (contains? k :lines) (nil? (:lines k))) (and (contains? k :texts) (nil? (:texts k)))))]
+    k)))
+
+(defn- quoted [s] (java.util.regex.Pattern/quote s))
+(defn- row "A line's number, or nil." [line] (re-find #"^\d+ " line))
+
+(defn known-line?
+  "Is the road's line y a known difference k (of-program's) of the reference's x?  With :lines, y is one of them, of x's number, and x is :ref whole.
+  Else the lines are the same but for what :got matches in y, where x has a text :ref matches whole ($1 in it: :got's first group)."
+  [k x y]
+  (if-let [ls (:lines k)]
+    (boolean (and (contains? ls y) (= (row x) (row y)) (re-matches (re-pattern (:ref k)) x)))
+    (let [m (re-matcher (re-pattern (:got k)) y)
+          re (loop [from 0 re "" n 0]
+               (if (.find m)
+                 (recur (.end m) (str re (quoted (subs y from (.start m)))
+                                      "(?:" (if (pos? (.groupCount m)) (str/replace (:ref k) "$1" (quoted (.group m 1))) (:ref k)) "|" (quoted (.group m)) ")") (inc n))
+                 (when (pos? n) (str re (quoted (subs y from))))))]
+      (boolean (and re (re-matches (re-pattern re) x))))))
 
 (defn verdict
-  "A program's text on a road, or nil, by the reference's: [:equal], [:refused CLASS], [:unloaded], [:known IDS] or [:fault WHY]. known:
-  [{:id :roads #{ROAD ...} :ref REGEX :got REGEX} ...], a difference of a line (:only #{PROGRAM ...}, of those alone, :seeds, of no kept one: of-program)."
+  "A program's text on a road, or nil, by the reference's: [:equal], [:refused CLASS], [:unloaded], [:known IDS] or [:fault WHY]. known: [{:id :roads #{ROAD ...}
+  :ref REGEX, and :got REGEX or :lines {PROGRAM #{LINE ...}}} ...], a difference of a line (known-line?), or :texts {PROGRAM HASH}, of a road's whole text where the
+  reference does not load (:only #{PROGRAM ...}, of those alone, :seeds, of no kept one: of-program)."
   [road ref got known]
   (let [blank? (fn [s] (str/blank? (str s)))]
     (cond
@@ -25,14 +45,17 @@
       (and *kept* (or (str/starts-with? got "refused ") (= got "unloaded\n"))) [:fault (str/trim-newline got)]
       (str/starts-with? got "refused ") [:refused (second (str/split (str/trim-newline got) #" " 3))]
       (str/starts-with? got "threw ") [:fault (str/trim-newline got)]
-      (= got "unloaded\n") [:unloaded]
-      (= got ref) (if (and (str/starts-with? ref "load !") (not *kept*)) [:unloaded] [:equal]) ; one load error and nothing else: no answer judged
+      (= got "unloaded\n") (if (str/starts-with? ref "load !") [:unloaded] [:fault "not loaded, and the reference has lines"])
+      (= got ref) (if (and (re-find #"^(load|main) !" ref) (not *kept*)) [:unloaded] [:equal]) ; an error before any line and nothing else: no answer judged
       :else
       (let [a (str/split-lines ref) b (str/split-lines got) n (max (count a) (count b))
             ds (for [i (range n) :let [x (nth a i "(no line)") y (nth b i "(no line)")] :when (not= x y)] [x y])
-            id (fn [[x y]] (some (fn [k] (when (and ((:roads k) road) (re-find (re-pattern (:ref k)) x) (re-find (re-pattern (:got k)) y)) (:id k))) known))
-            ;; (a program the reference does not load has one line there: the other lines are the same difference)
-            ds (if (str/starts-with? ref "load ") (take 1 ds) ds)
+            load? (str/starts-with? ref "load ")
+            id (fn [[x y]] (some (fn [k] (when (and ((:roads k) road)
+                                                    (if (:texts k) (and load? (= (:texts k) (.hashCode ^String got)) (re-matches (re-pattern (:ref k)) x)) (known-line? k x y)))
+                                           (:id k))) known))
+            ;; a program the reference does not load has one line there: the others of a road that loads it nobody judges, but it has them to the end
+            ds (if (and load? (not-any? #(re-find #"^(load|main) !" %) b)) (take 1 ds) ds)
             un (first (remove id ds))]
         (if un [:fault (str (count ds) " lines, first\n      " (first un) "\n      " (second un))] [:known (vec (distinct (map id ds)))])))))
 
@@ -66,21 +89,38 @@
 (def silent "Every program of a road made a refusal." (fn [read* road] (fn [r m] (if (= r road) "refused nothing-at-all a mutant's" (read* r m)))))
 (def missing "One program of a road without a row." (fn [read* road n] (fn [r m] (when-not (and (= r road) (= m n)) (read* r m)))))
 
-(def other "A known difference of one program made another: a character more on the line that differs."
-  (fn [read* ref road n] (fn [r m] (let [t (read* r m)]
-                                     (if (and (= r road) (= m n))
-                                       (let [a (str/split-lines (read* ref n)) b (str/split-lines t) i (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector a b)))]
-                                         (str (str/join "\n" (update b i str "0")) "\n"))
-                                       t)))))
+(defn- other-lines "Of a program with a known difference, the lines at which a character more is no fault: none." [read* ref road n known]
+  (let [b (str/split-lines (read* road n))]
+    (filterv (fn [i] (not= :fault (first (verdict road (read* ref n) (str (str/join "\n" (update b i str "0")) "\n") (of-program known n))))) (range (count b)))))
+
+(defn- one-in-ten
+  "A fifth of the programs, one at least, not loaded on either side and the others the reference's: a fault by the bound of one in ten, and by it alone (none
+  without it). nil, or what is wrong."
+  [read* ref road names]
+  (let [bad (set (take (max 1 (quot (count names) 5)) names)) rows (fn [_ m] (if (bad m) "load !java.lang.Exception \"a mutant's\"\n" (read* ref m)))
+        ok? #(let [ok (volatile! nil) out (with-out-str (vreset! ok (binding [*kept* false] (judge rows ref [road] names []))))] [@ok out])
+        [ok out] (ok?) [ok-without] (with-redefs [too-many-unloaded? (constantly false)] (ok?))]
+    (cond ok "passed" (not (str/includes? out "more than one in ten")) "failed by another rule" (not ok-without) "fails without the bound too")))
+
+(defn made-up
+  "The seeds' known differences on rows made up (rows.edn): [ROAD PROGRAM REFERENCE ROAD'S WANTED], WANTED an id or :fault. The rows judged another way."
+  [known rows]
+  (doall (for [[road n ref got want :as r] rows
+               :let [[v ids] (binding [*kept* false] (verdict road ref got (of-program known n)))]
+               :when (not (if (= want :fault) (= v :fault) (and (= v :known) (= ids [want]))))]
+           (do (println "   FAIL control judge-row" (name road) n (pr-str got) ":" v ids) r))))
 
 (defn controls "The judge's own mutants over rows it passed: each must fail. The number not caught." [read* ref roads names known]
   (count (doall (for [road roads
                       [id f] (concat [["crashed" (crashed read* road (last names))] ["silent" (silent read* road)] ["missing" (missing read* road (first names))]
-                                      ["unloaded" (fn [_ _] "load !java.lang.Exception \"a mutant's\"\n")]]
+                                      ["unloaded" (fn [_ _] "load !java.lang.Exception \"a mutant's\"\n")] ["one-in-ten" one-in-ten]]
                                      (for [n names :when (= :known (first (verdict road (read* ref n) (read* road n) (of-program known n))))]
-                                       [(str "known-other-" n) (other read* ref road n)]))
-                      :let [passed (volatile! nil) out (with-out-str (vreset! passed (binding [*kept* (and *kept* (not= id "unloaded"))] (judge f ref roads names known))))
-                            caught (and (not @passed) (str/includes? out (str "FAIL " (name road))))]
+                                       [(str "known-other-" n) n]))
+                      :let [caught (cond (= f one-in-ten) (nil? (one-in-ten read* ref road names))
+                                         (string? f) (empty? (other-lines read* ref road f known))
+                                         :else (let [passed (volatile! nil)
+                                                     out (with-out-str (vreset! passed (binding [*kept* (and *kept* (not= id "unloaded"))] (judge f ref roads names known))))]
+                                                 (and (not @passed) (str/includes? out (str "FAIL " (name road))))))]
                       :when (do (println (str (if caught "   control " "   FAIL control ") "judge-" id " " (name road) (if caught ": caught" ": passed"))) (not caught))]
                   id))))
 

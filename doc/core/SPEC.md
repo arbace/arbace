@@ -27119,14 +27119,16 @@ name made at run time (`cdiff.rt/canon`). 257 features are counted as they are m
 no program; *refused* is only what a road refuses by a name of its own (c2j's `aot: ` errors, the lowering's and the emitter's classes; a unit the
 emitter leaves to c2j is a refusal of the program, whose answer would be c2j's), counted by class; *unloaded*, a program the evaluator does not
 load, is counted and no road is said to have judged it. A known difference (known.edn) has a name, is counted, and is no "equal". Its own mutants:
-one row made a crash, every row of a road made a refusal, one row missing, a known difference changed by a character; each must fail on each road. The first harness wrote every error of
+one row made a crash, every row of a road made a refusal, one row missing, each line of a program with a known difference changed by a character, a fifth of the programs not loaded (§33.16); each must fail on each road.
+A known difference covers its own line and no other (`known-line?`): the road's line is one of those written down for the program, whole, or it is the
+reference's but for a part both of whose texts are given. `cdiff/rows.edn` has 25 rows made up for the general ones, each with another fault beside it. The first harness wrote every error of
 c2j's run as a refusal, and hid the emitter's throw below.
 
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
 **The kept programs**: 60, by the JVM's 60 recorded rows (`--record`), 12 of them written by hand from what was found, 32 of the generator's small
-ones and 16 of the second's (§33.16), none of them refused on any road (there a refusal is a fault); then the judge's controls, seven on each road (an eighth on eval and on core, by k10 and k8) and the seeding's, and twelve mutants of the roads
+ones and 16 of the second's (§33.16), none of them refused on any road (there a refusal is a fault); then the judge's controls, eight on each road (a ninth on eval and on core, by k10 and k8), the rows made up and the seeding's, and twelve mutants of the roads
 (`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
 road, each held there to its whole line, k8 one on the core's, k10 one on the evaluator's; the other 55 are equal. Two processes one after the other, 2 min 26 s on the
 loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
@@ -27180,7 +27182,8 @@ and the old seeding is its control. **A seed number of §33.15 (666, 1 to 700) g
 were. What round 1 found stands; how many programs it was equal on says little. §56.1 has the other generators, read for the same fault.
 
 **A program that does not load is not equal.** One that failed to load alike on the JVM and on a road was counted equal. It is *unloaded* now, by name in
-the count; more than one in ten unloaded fails the run, with a control. Two of the new families had not loaded at all, and were 40 of 40 equal.
+the count; more than one in ten unloaded fails the run, with a control: rows that fail by this bound and pass without it. A program that the
+reference loads and the evaluator does not is a fault of the road. Two of the new families had not loaded at all, and were 40 of 40 equal.
 
 **The second set** (`cdiff.gen2`; `--more LO HI`, `--family F`): sixteen families, each a list of templates filled by the first generator's
 expressions, a program two to four of them. protocols, records, deftypes (mutable fields), multimethods (hierarchies, prefers), transients, lazies (chunk
@@ -27210,6 +27213,12 @@ The last row's two are `Math/cbrt` (3 below), drawn no more. Before clj-constant
 on the core's road, and none on the others. The seeds are not all of one tree: the cures came while they ran. The second set's 0 to 79 ran again on
 the roads with a fault; of the first set, its one fault alone (seed 26, now `line-a-long`).
 
+**A known difference of a seed is its own line** (the review's finding: four names covered more than their fault). What a Character's code point goes on to
+is the program's own, so `char-as-number`'s lines are written down whole, five programs' of these; the text of a program that only the evaluator loads
+is held by its hash (`return-mismatch-taken`: s9, s150, s1307). A new seed with either is a fault until its line is looked at and written down.
+`parameter-checked` asks for a value out of the range and the rest of the line the same, `record-create-converted` for the one line its template
+gives. Judged again so, the rows of these runs give the table's counts; one program (s1396) had passed as `recur-accepted` though the evaluator
+refused it by another error, a later form's: named by itself now.
 
 **What was found.**
 
