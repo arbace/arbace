@@ -2313,11 +2313,11 @@
 ;; The main file's directives (§9.2)
 
 (defn- main-tokens
-  "The main file's preprocessing tokens, by the lexer's mask of its configuration without phase 1's trigraphs: its raw strings (after-tag
-  267: a `#` at a line's start in one is no directive, and a #define's body holds one whole), and strict C90's `//` (c-pp-dg-1224:
-  `#define P 8 //* x */ 2` was kept, and printed, as `#define P 8`)."
+  "The main file's preprocessing tokens, by the lexer's mask of its configuration: its raw strings (after-tag 267: a `#` at a line's start in one is no directive, and a #define's body holds one whole), and strict C90's `//` (c-pp-dg-1224:
+  `#define P 8 //* x */ 2` was kept, and printed, as `#define P 8`), and phase 1's trigraphs (`#define C ??/` over a line's end lost the
+  next line)."
   []
-  (first (lex/tokens (lex/new-file "m" (cx :main-bytes)) (if-let [m (cx :lex-mask)] (bit-and (long m) -2) false))))
+  (first (lex/tokens (lex/new-file "m" (cx :main-bytes)) (or (cx :lex-mask) false))))
 
 (defn- directive-lines
   "The main file's directive lines, active or not: [{:off :end :tokens}], each line's tokens (the port's
@@ -2625,14 +2625,18 @@
                         (place-in (first sub) (second sub) [d])
                         ;; between a statement's labels and what they label (c23-named-loops-1.c's `g: h: #pragma GCC unroll 2
                         ;; while ...`): before the labeled statement's form (stmt-items), the labels' forms before it
-                        (when-let [s (label-inner inside off)] (place! s [s] d owner))))
+                        (when-let [s (label-inner inside off (contains? #{"embed" "include" "include_next"} (verb-of d)))] (place! s [s] d owner))))
                     (place! owner items d)))))
-            (label-inner [it off]
+            ;; `brings?`: the directive's tokens are of what stands there, so in the label's expression (`case` / `#embed "one"` / `:`) it is
+            ;; none of the statement's: the value is printed, not the directive after the colon too (embed-traditional-1224)
+            (label-inner [it off brings?]
               (loop [x (if (= (nt it) "BlockItem") (g it :Statement) it)]
                 (when (and (instance? HashMap x) (= (cs x) :StatementLabeled))
-                  (let [inner (g (g x :LabeledStatement) :Statement)]
+                  (let [l (g x :LabeledStatement) inner (g l :Statement)
+                        ^PTok colon (first (filter #(= (tch %) \:) [(g l :Token2) (g l :Token3)]))]
                     (cond (nil? inner) nil
-                          (and (has-main? inner) (< off (min-po inner)) (<= (min-po x) off)) inner
+                          (and (has-main? inner) (< off (min-po inner)) (<= (min-po x) off))
+                          (when-not (and brings? colon (< off (.-po colon))) inner)
                           :else (recur inner))))))]
       (place-in :top tu-items (remove #(in-span? (:off %)) active))
       ;; 378 item 2: an executed directive of a span that is not a conditional family's line (#define, #undef, #pragma, ...):

@@ -25,10 +25,14 @@ row() {
   if grep -q "^$n.c"$'\tok\tequal\twritten\tequal\t' "$w/reprint.out"; then echo "ok:  $n: the reprint (:full byte for byte, :lines reread equal)"
   else echo "BAD: $n: the reprint: $(head -1 "$w/reprint.out")"; bad=1; fi
 }
+mkdir -p "$w/out"; cp "$root/test/c/c90-read.h" "$w/out/" # (a reprint is read again there)
 row float-huge-read
 row macro-lines-read
-mkdir -p "$w/out"; cp "$root/test/c/c90-read.h" "$w/out/" # (the reprint is read again there)
 row c90-read --std c90
+# an option `read` refuses is refused by `pp` too (-traditional-cpp was preprocessed as ISO C with no word)
+if (ulimit -v 4194304; "$root/bin/repr-c" pp --text -traditional-cpp "$root/test/c/c90-read.c") > "$w/pp.out" 2> "$w/pp.err"; then echo "BAD: pp -traditional-cpp: taken"; bad=1
+elif grep -q 'refused: option -traditional-cpp: not modelled' "$w/pp.err" && [ ! -s "$w/pp.out" ]; then echo "ok:  pp -traditional-cpp: refused by name"
+else echo "BAD: pp -traditional-cpp: $(tail -1 "$w/pp.err")"; bad=1; fi
 if (ulimit -v 4194304; arbace_tool -p "$root/test" -m repr.c.pp-file-cache-test "$w/cache") > "$w/cache.out" 2>&1; then echo "ok:  $(tail -1 "$w/cache.out")"
 else echo "BAD: pp-file-cache-test: $(tail -1 "$w/cache.out")"; bad=1; fi
 [ "$bad" = 0 ] && echo "float-huge-read: ok" || { echo "float-huge-read: bad"; exit 1; }
