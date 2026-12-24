@@ -10659,6 +10659,17 @@
          :comma (folds-read? (:r e))
          false)))
 
+(defn- vol-of "The type `t`, volatile when the object's type `o` is." [t o]
+  (if (and (:v o) (not (checking?)))
+    (if (abi/arr? t) (assoc t :of (vol-of (:of t) o)) (assoc t :v true))
+    t))
+(defn- const-of
+  "The type `t` const: of an array its elements, [basic.type.qualifier]/3 (the code generator: `ov(s.a[0])` of a const s had chosen ov(int &) before
+  ov(const int &), cpp-member-array-const-1224)."
+  [t]
+  (if (and (abi/arr? t) (not (checking?))) (assoc t :of (const-of (:of t))) (assoc t :c true)))
+(defn- cv-of "The unqualified class type `t` with the qualifiers of the type `o`." [t o] (vol-of (assoc t :c (:c o)) o))
+
 (defn rv
   "The prvalue of a glvalue of non-class type (lvalue-to-rvalue), an array's decay, a function's."
   [e]
@@ -14633,7 +14644,7 @@
               (cond-> {:i :copy :cls id
                        :e (let [x (first args) c (class-id (:ty x))]
                             (if (and c (not= c id) (abi/derived-from? c id))
-                              {:op :base-lv :e x :to id :ty (assoc {:k :class :id id} :c (:c (:ty x))) :cat (:cat x)}
+                              {:op :base-lv :e x :to id :ty (cv-of {:k :class :id id} (:ty x)) :cat (:cat x)}
                               x))} (or (asks?) (and (checking?) (not @#'*unevaluated*))) (assoc :cx-ctor fid)))
           ;; an immediate function's constructor of an empty class: evaluated, nothing at run time ([expr.const]/16;
           ;; G5: <compare>'s __cmp_cat::__unspec)
@@ -15590,7 +15601,7 @@
   (when (and (class-id (:ty obj)) (not= (class-id (:ty obj)) bid) ; (the code generator's too: cpp-diff-1223)
              (> (count (base-subobjects (class-id (:ty obj)) bid)) 1))
     (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls (class-id (:ty obj)))) "' to base class '" (:name (abi/cls bid)) "'"))
-  (if (= (class-id (:ty obj)) bid) obj {:op :base-lv :e obj :to bid :ty (assoc {:k :class :id bid} :c (:c (:ty obj))) :cat (:cat obj)}))
+  (if (= (class-id (:ty obj)) bid) obj {:op :base-lv :e obj :to bid :ty (cv-of {:k :class :id bid} (:ty obj)) :cat (:cat obj)}))
 
 (defn- subobject-lv
   "Queue 518: the glvalue `obj` seen as its direct base or virtual base `bid` itself, a subobject its class names, no conversion
@@ -15598,7 +15609,7 @@
   bases), so not judged ambiguous as to-base-lv's conversion is: `struct BB : B1, B2` with B a virtual base of B1 and a base of
   B2, lookup/ambig1.C, whose class had been refused whole at its implicit copy constructor."
   [obj bid]
-  (if (= (class-id (:ty obj)) bid) obj {:op :base-lv :e obj :to bid :ty (assoc {:k :class :id bid} :c (:c (:ty obj))) :cat (:cat obj)}))
+  (if (= (class-id (:ty obj)) bid) obj {:op :base-lv :e obj :to bid :ty (cv-of {:k :class :id bid} (:ty obj)) :cat (:cat obj)}))
 
 (defn- cx-via
   "CX12 (the checker): the object glvalue seen first as the naming class `qc` of a qualified member when that is a proper
@@ -15608,7 +15619,7 @@
   [obj qc]
   (let [oc (class-id (:ty obj))]
     (if (and (or (checking?) (and qc oc (some #(< 1 (count (base-subobjects oc %))) (tree-seq some? #(map :cls (:bases (abi/cls %))) qc)))) qc oc (not= qc oc) (abi/derived-from? oc qc) (= 1 (count (base-subobjects oc qc))))
-      {:op :base-lv :e obj :to qc :ty (assoc {:k :class :id qc} :c (:c (:ty obj))) :cat (:cat obj)}
+      {:op :base-lv :e obj :to qc :ty (cv-of {:k :class :id qc} (:ty obj)) :cat (:cat obj)}
       obj)))
 
 (defn- field-node [obj cid i]
@@ -15617,7 +15628,7 @@
         ft (:ty f)]
     (if (abi/ref? ft)
       {:op :deref :e {:op :load :e {:op :field :obj o :cls cid :i i :ty abi/void :cat :lv :raw true} :ty (abi/ptr (:to ft)) :cat :pr} :ty (:to ft) :cat :lv}
-      {:op :field :obj o :cls cid :i i :ty (cond-> ft (and (:c (:ty obj)) (not (:mutable f))) (assoc :c true)) :cat (if (= :lv (:cat obj)) :lv :xv)})))
+      {:op :field :obj o :cls cid :i i :ty (vol-of (if (and (:c (:ty obj)) (not (:mutable f))) (const-of ft) ft) (:ty obj)) :cat (if (= :lv (:cat obj)) :lv :xv)})))
 
 (declare has-auto? global-init)
 
@@ -16486,7 +16497,7 @@
             obj (to-base-lv obj (:cls mt))]
         (if (abi/fn? (:to mt))
           {:op :mbound :obj obj :m m :fty (:to mt) :ty {:k :overload} :cat :pr}
-          {:op :mfield :obj obj :m m :ty (cond-> (:to mt) (:c (:ty obj)) (assoc :c true)) :cat (if (= :lv (:cat obj)) :lv :xv)}))
+          {:op :mfield :obj obj :m m :ty (vol-of (if (:c (:ty obj)) (const-of (:to mt)) (:to mt)) (:ty obj)) :cat (if (= :lv (:cat obj)) :lv :xv)}))
       (fail :operator "binary " o))))
 
 (defn- cx-sure-throwing?
