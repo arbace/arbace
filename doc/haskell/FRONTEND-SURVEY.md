@@ -5151,8 +5151,8 @@ a variable bound twice by one match's or one statement's patterns, puns and wild
 comprehension's branches (GHC-81232), by two statements of one `rec` or `mdo`, or by one `let`, `where` or instance (GHC-10498); a definition in an instance that is no
 method of its class (GHC-54721).
 
-**Extensions taken and not followed** (haskell-words-1224; rows `test/haskell/eval/front/`, their answers GHC 9.14.1's, and `managed-diff host haskell`'s r81 to
-r84). RebindableSyntax: a literal, its pattern, n+k, a minus and an `if` stand for the `fromInteger`, `fromRational`, `fromString`, `negate`, `(==)`, `(>=)`, `(-)`
+**Extensions taken and not followed** (haskell-words-1224; rows `test/haskell/eval/front/`, their answers GHC 9.14.1's, and `managed-diff host haskell`'s r84 to
+r87). RebindableSyntax: a literal, its pattern, n+k, a minus and an `if` stand for the `fromInteger`, `fromRational`, `fromString`, `negate`, `(==)`, `(>=)`, `(-)`
 and `ifThenElse` in scope, as `do`'s operators did; one not in scope is an error (GHC-76037), and a conversion that is the standard one keeps the short cuts
 (`ol_rebindable`). NoMonomorphismRestriction: a binding without arguments or signature is general. Strict implies StrictData. A `-0.0` lexed as one literal is
 `negate 0.0` (it was negated twice). OverloadedLists under RebindableSyntax is refused by name (it gave plain lists).
