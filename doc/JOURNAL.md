@@ -4227,3 +4227,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged** by the edge tables (3,588 amd64 rows, 9,763 arm64 rows), which now hold the emitter's answer beside the encoder's: 91 and 6 rows refused by the guard, no right row refused, no wrong one encoded; with the guard off all 97 encode with a cut value. llvm-mc 23.1.5 on this host agrees with the 13 new arm64 lines (six lines refused by Arbace alone).
 - **Cost:** about a microsecond for each distinct form; the default samples' images are byte for byte the same.
 - **Built as the coordinator ruled, not ruled by the user.**
+
+## 2026-12-24 15:36 UTC: The LLVM verifier: what LLVM 23 refuses, ours refuses in its words, on every road that runs foreign text (llvm-verify-1224)
+
+- **Why:** our verifier was silent on 69 wrong modules that `opt -passes=verify` refuses; the core's LLVM road and llvmi ran them. It also refused the number literals of others and wrapped some.
+- **Census:** doc/llvm/VERIFY-CENSUS.md, 1,741 sites of Verifier.cpp, LLParser.cpp and LLLexer.cpp of llvmorg-23.1.5, each with its verdict here (ours, cured, not reachable, open). It is the list of what stays open.
+- **Cured by it:** the parser's checks at a named type's use before its definition (sized, first class, null constants: a later struct is opaque), 32-bit integers wherever LLParser asks parseUInt32, floating-point literals (C99 hex too), swifterror, callbr, cmpxchg, landingpad's clauses, intrinsic addresses, element-wise atomics, invariant.start, resume, dso_local_equivalent, atomic orderings, comdat and dllimport on COFF, and more, each with a probe.
+- **The roads:** arbace.llvm.run/read-module verifies text Arbace did not make (`ARBACE_LLVM_VERIFY=0` off); llvmi refuses `:verify`, the core's road `verify: MSG`. Text from our own front ends is not verified by default (46.9 % of a 3.2 MB C++ module's lowering).
+- **A crash of the verifier** is a verdict of its own in every judge, never counted as LLVM's refusal.
+- **A number our lexer would have to wrap** (a value number of 2^32 or more, a hex literal past its width) stays a refusal of ours where opt wraps it: eight probes state both verdicts (LIMITS §13).
+- **Judged** by opt 23.1.5 on this host: 627 probes stated, 619 agree in verdict and message, the eight above by our own rule, both planted controls caught. rules-test: 152 modules, each rule's mutant (`REPR_LLVM_VERIFY_OFF`) caught. The round trip's 905 and llvm's own 746 modules keep their records; the kernel's 96 fixtures keep their verdicts.
+- **Read twice** by a non-author, whose modules found three silent groups in the first form, all cured in general form.
+- **Built as recommended, not ruled by the user:** the verifier on by default for foreign text; the eight refusals.
