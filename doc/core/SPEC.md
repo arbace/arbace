@@ -20990,16 +20990,20 @@ it answers in two ways (a recursion that ends with the stack) is dropped and nam
 | an operation of constants alone (emit): MIN_VALUE - 1, nil == nil, a store into the null constant | Go's build failed | folded as the analyzer folds; the null constant typed (`emit:const-op`) |
 | a try whose finally returns, null[i] of a null constant (the lowering, seen by emit) | the emitter threw and j2g's body took the place | the try yields nothing; the constant cast to its array's type |
 | a switch of the constant null (emit) | refused, `enum-switch :null` | the NullPointerException it is |
+| `true ? 1 : "s"` had the reference type of the branch taken (15.25.3; managed-silent-1224) | another overload chosen, silently: `f(true ? 1 : "s")` called `f(Integer)` for `f(Object)`; or an assignment refused | the branch taken, cast to the type of both; a dead branch that holds a lambda or a method reference is not looked at |
 | a local that holds a String[] and an Integer[] (emit) | declared `any`: a store into it did not compile | two arrays of references join to an array (`emit:array-join`) |
 
 The last four are package jd1 of `test/core/kernel/java_emit`, the others steps of FxDiffFound. Before the cures the
 class `FxDiffFound` is refused; without the steps of the finally five steps differ; repr/java refuses its Java.
 
 **The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
-interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 13 steps and 24
+interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 15 steps and 24
 classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
 world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
 `ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.
+A ninth, `live-type`, gives the analyzer back the live branch's type (managed-silent-1224). `order-interp refused` (the same): a method, a field or a class that a step does not find at its first run was an exception
+that a `catch (RuntimeException e)` or a finally that returns took for the program's own; the evaluator in Clojure now says it as every
+refusal at run time (`core-refused: not-found`, status 125). The twin (go/arbace/corejrt) is as it was.
 
 j2g's text does not change outside such programs: the classes of java.util, java.time and java.math as roots of a world of their own
 with java.lang, java.io and java.text (794 classes and 7,368 methods reached) print the same bytes by the base's sources and by
@@ -23520,7 +23524,8 @@ panic).
 **The committed program** (`bin/core-kernel go-run-sample`, no Python): `test/core/kernel/go_diff_sample`, the faults below each
 reduced to a function. It is run by goi and by the evaluator, whose outputs must be equal, and goi's must be Go's own, recorded
 beside it (`.out`). `bin/core-kernel go-diff sample` writes the forms and the answer again. Controls over its unit:
-test/core/kernel/go-diff-controls.txt. It alone catches the mutants of the cures, so no random program is committed (33 were
+test/core/kernel/go-diff-controls.txt; two of them (`builder-*`) change goi's builder instead, a fault goi and the evaluator share. It
+alone catches the mutants of the cures, so no random program is committed (33 were
 until the review; they took 2 to 4 minutes of the step). It adds a minute at load 60 to 90: its runs and controls 59 s, its lowering
 none measurable, one process lowering it with the refusals' sample.
 
@@ -23541,6 +23546,7 @@ none measurable, one process lowering it with the refusals' sample.
 
 | an interface literal's type named `interface {Q()}` in messages; two interfaces over `rand.Rand` of math/rand and of math/rand/v2 one type, a value of one satisfying the other | goi's builder | the text by `type-text`, as cmd/compile's types/fmt.go writes it; the key goi's runtime interns by is that text, with its LinkString after it when another type has the text |
 | an instance's name (`main.G[struct { x int }]`) without gc's `main.x`, `int = int`, `chan (<-chan int)` | goi's builder | the same function's other mode, LinkString |
+| `p.n = f()` with a nil `p`, `a[9] = f()`: the panic before `f` ran; `a[0] += f()`, `m[k] += f()`: the old value read before `f` changed it (managed-silent-1224) | goi's builder, both roads | the place's calls, the value, then the store with its checks (GOI-SPEC §4.5) |
 | `chan <-chan int`, a struct's tags left out, in messages | goi's runtime | `typeName`: gc's parentheses and tags |
 
 The first four classes are held by go_diff_sample or by repr/go's unit tests (test/repr/go/convert), the builder's and the
