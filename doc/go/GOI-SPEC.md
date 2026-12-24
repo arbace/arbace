@@ -832,7 +832,18 @@ code. No Go panic is used for control flow (as CF, CLASSFORMS-REPL.md §2.2).
   closed; functions (go1.23) by §4.10.
 - **Assignments**: `(set! (values a b) (values b a))` evaluates every right-hand side and every
   index and pointer operand of the places first, then stores left to right (SPEC.md §7.4); a map
-  place stores with `SetMapIndex`; `(set! x op v)` evaluates the place's operands once.
+  place stores with `SetMapIndex`; `(set! x op v)` evaluates the place's operands once. The place's
+  nil and bounds checks belong to the store: when the value calls, receives, asserts a type or
+  divides, it is a temporary of its own, made after the place's own calls and before those checks
+  (`p.n = f()` runs `f` when `p` is nil). `x op= f()` reads `x` after the call, as gc does.
+  Left: when the value only panics by an index, a nil pointer, a slice's bounds or a comparison of
+  interfaces (`a[9] = b[7]`), the place's own check may come first and its panic be the one seen.
+  **Class variable-beside-call**, a known difference from gc that is no fault: a variable read
+  beside a call that writes it (`x + f()`, `g(x, f())`, `return x, f()`, `a, b := x, f()`,
+  `[]int{x, f()}`) is read where it stands. Go's specification leaves that order open ("Order of
+  evaluation"). gc go1.27.1 runs the call first and then reads `x`, in each of those places, whether
+  `x` is a package variable, a local (captured, escaping or inlined), a field, a slice's or a map's
+  element, and with `-N -l` too: 15 and `10 5` where goi and the core give 6 and `1 5`.
 - **`return`**: stores the results in their slots (named results are slots of the frame) and
   returns 1. The implicit return of a body's last expression (SPEC.md §6.4) is a `return`.
 

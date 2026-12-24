@@ -62,6 +62,11 @@ handler set it (crt-signals-1223: leftovers row 4's al2, a spin on a flag an ITI
     (.Put m b (.-tlsInit p))
     (return b)))
 
+(go/const "cloneShared is CLONE_FS, CLONE_FILES and CLONE_SIGHAND, what crt's threads always share; cloneNoted the flags that change nothing
+here: CLONE_PTRACE, CLONE_UNTRACED, CLONE_DETACHED (Linux ignores it), CLONE_SYSVSEM (crt has no semaphores of System V), CLONE_IO.\n"
+  [^{:tag uint64 :val 3584} cloneShared 0xe00]
+  [^{:tag uint64 :val 2160336896} cloneNoted (bit-or 0x2000 0x40000 0x400000 0x800000 0x80000000)])
+
 (go/func clone "clone is musl's __clone(fn, stack, flags, arg, ptid, tls, ctid) for a thread (CLONE_VM | CLONE_THREAD): a new\nThread on the stack given, runnable after the running ones, fn(arg) its body; a new process (fork, posix_spawn's\nvfork) is refused, ci runs one.\n" ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} a]
   (let [p (.-P t)
         s (.-Sys p)
@@ -74,12 +79,21 @@ handler set it (crt-signals-1223: leftovers row 4's al2, a spin on a flag an ITI
         tls (conv uint64 (argI a 5))
         ctid (conv uint64 (argI a 6))]
     (when (and (!= (bit-and flags crt/CloneVM) 0) (!= (bit-and flags 0x4000) 0) (== (bit-and flags crt/CloneThread) 0))
+      ;; it has copies of the descriptors, the cwd and the umask, and SIGCHLD tells its end: any other flag by name (crt-silent-1224: they
+      ;; were dropped, CLONE_FILES' close and CLONE_FS' chdir not the parent's)
+      (when (!= (bit-and-not flags cloneNoted) (bit-or crt/CloneVM 0x4000 (conv uint64 crt/SIGCHLD)))
+        (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg (fmt/Sprintf "clone(%#x) of a vfork child: ci runs one with CLONE_VM, CLONE_VFORK and SIGCHLD alone" flags)))))
       ;; CLONE_VFORK: posix_spawn's child (crt's spawn.go), run here until its exec or exit
       (return (ai (conv int64 (vforkChild t fnp stack arg)))))
     (when (.InChild s) ; its threads would outlive it here (Linux ends them at its exec)
       (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg "a thread made by a vfork child: ci runs none"))))
     (when (or (== (bit-and flags crt/CloneVM) 0) (== (bit-and flags crt/CloneThread) 0))
       (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg (fmt/Sprintf "clone(%#x) of a process: ci runs one process" flags)))))
+    ;; crt's threads share the descriptors, the cwd and the umask: a thread with its own, or a flag not known here, by name
+    (when (or (!= (bit-and flags cloneShared) cloneShared)
+              (!= (bit-and-not flags (bit-or cloneNoted cloneShared crt/CloneVM crt/CloneThread crt/CloneSettls crt/CloneParentSettid
+                                             crt/CloneChildSettid crt/CloneChildCleartid 0x8000 0xff)) 0)) ; CLONE_PARENT, the exit signal: a thread has neither
+      (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg (fmt/Sprintf "clone(%#x) of a thread: ci's threads share the files, the cwd and the handlers" flags)))))
     (.Threads s)
     (let [task (.NewTask s)
           lo (.StackLo m (- stack 1))]
