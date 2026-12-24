@@ -3973,3 +3973,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The same reading over both processors** (every frame offset of the two back ends): integer and hidden arguments, the C frame's arguments, the callee's reads, va_arg's area, spills, the wide area and the C stack's pointer are closed; amd64's displacements are of 32 bits and refused by name past them.
 - Rows: a callee `double wide(i64, double)` with 4,200 values alive at once, in the pilot's fixtures and as an executable on both processors, and the control `--mutant farg-near`, which must get no executable. Read by the main session. Run on arm64's own kernel: 30 rows of native-exe-sample, 0 failed; amd64's side runs with the final proofs.
 - Found by unwind-arm64-1224's fixtures of large frames.
+
+## 2026-12-24 12:44 UTC: What a key leaves out, the open lines of the sweep (memo-sweep-2-1224)
+
+- **The Go printer is in the key of every driver printed from forms** (13 scripts: the light builds of mliri, jsi, bun, wai, oi, hsi, si, rv64i, repr/asm, pyi's packages and managed-compile): an edit of arbace/repr/go or arbace/build had left them stale. test/gate/printer-key-test.bash holds it, with a planted script.
+- **Python, silent:** a compiled program that imports a module of Lib which pyi patches and a copy of it under another name registered both under one key, so Lib's own could run unpatched. Left by design: in such a program the copy is given Lib's patched code.
+- **Haskell:** a library's image was fresh by its dump's size and time, and a pack's files all have the time 0; no wrong image had come of it (1,252 modules share a size with another, all told apart by the first line). It is fresh by the dump's SHA-256 now (HES50 (b), built as recommended against the survey's (a), not ruled: on the user's list), and a compiled library has a key without images.
+- **goi:** an import's escape tags were made under the program's -d flags, its -p and its defer log, and kept under a key that names none of them. They are made under the package's own switches; the plain tags' key moved with it, so no older tag is taken as fresh.
+- Read and found harmless: the other hashes used as an identity in go/arbace and arbace (the list with its reasons: the branch's report).
+- Read by adb464f6cbd0510b6; the last commit, its small finding, by the main session. Checked on the branch: printer-key 13, escape-tags 7 rows, core-cures 242, caches, Python's judge. Not run: goi check, hsi-essential and the builds of the other drivers: each is built once more at its next use.
