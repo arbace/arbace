@@ -1876,6 +1876,11 @@ The user's ruling of 2026-12-10 on JVS13: (a), review bytecode-check's 900 mutan
 path is the crop's (`test/jvm/`, `arbace/repr/jvm/`, `bin/repr-jvm`, the fragment, this survey): `gate_key` is `983d8410...` before
 and after.
 
+Since 2026-12-24 (the user's decision, about 16:05 UTC, relayed by the coordinator; branch `core-verify-1224`) two checks where HotSpot
+goes beyond the JVMS are the loader's too: a handler over an `<init>` held to the frame after it, and a putfield before super() only of
+a field the class declares. JVS13 (a) keeps the rest: the 900 mutants' verdicts, of which neither check changes one, and the 39
+`:hotspot-differs` (doc/classes/BYTECODE-SURVEY.md §5).
+
 - **The mutants.** `test/bytecode/check.ae`'s seeded generator: 300 of each of Hello (seed 3) and T2 (seed 7, with its 13
   dependencies), version 70, and Plain49 (seed 11), version 49; 15% set the low byte of a method's max_stack or max_locals (to 0, 1,
   2 or one more or less), 85% change one byte of its code (a random value or one more). HotSpot's verdicts are a record,

@@ -1481,11 +1481,26 @@ took in silence: a cast from a pointer or `nullptr`, `op=` and `++` or `--` with
 `test/cpp/selftest/silent/enum-bool.cpp`, `test/cpp/selftest/enum-bool/` (by `enum-bool-diag.sh`).
 Constants read from the text (cpp-enum-bool-2-1224): a template argument, an array bound, an alignment, a bit-field's width and an enumerator's value convert so too:
 `Q<(E)4>` is `Q<T1>`, `int a[(E)3 + 1]` has two elements (four before). An enumerator's value where the underlying type is fixed, or a scoped enumeration's int, is a
-converted constant expression of it: the checker refuses a floating one (`enum A : bool { h = 1.0 }`) and `nullptr`, as both compilers do. *Not yet, taken by the
-checker:* a template argument that narrows to bool (`Z<2>`, `Z<1.0>`) or to an enumeration (`Z<1>`), an array bound of floating type (`int a[1.0]`) and, in a
-template argument, a floating value its integral type does not hold (`(E)2.5`). *Refused, valid:* an enumerator's value of class type (`enum A : bool { h = C() }`).
-Rows: `silent/enum-bool-consts.cpp`, `enum-bool/e03-fixed.C`. An array designator whose index is no integer literal (`int d[4] = {[k] = 3}`, GNU's) had put its element
+converted constant expression of it: the checker refuses a floating one (`enum A : bool { h = 1.0 }`) and `nullptr`, as both compilers do. Rows: `silent/enum-bool-consts.cpp`, `enum-bool/e03-fixed.C`. An array designator whose index is no integer literal (`int d[4] = {[k] = 3}`, GNU's) had put its element
 where it is written; the code generator refuses it by name (`silent/array-desig-index.cpp`).
+
+**Converted constant expressions** (cpp-narrow-targs-1224), [expr.const]/12. The checker has one rule for them, sema's `cce-fault`, asked of the analyzed expression at
+every place that needs one: a template argument, written, defaulted or an explicit specialization's or instantiation's, of the parameter's type; an array bound, a member's,
+a parameter's and a dependent one too, of `std::size_t`; a case label, of the condition's promoted type; `noexcept(...)`, `explicit(...)`, a static assertion's and an
+`if constexpr`'s condition, of `bool`, contextually, the last two free to narrow; an enumerator, of its fixed type; and, where the standard asks an integral constant
+expression, a bit-field's width, `alignas` and an enumerator with no fixed type. It refuses a floating value, a pointer, `nullptr`, a scoped enumeration's value, an
+integer for an enumeration, an integer whose value the type does not hold (`Z<2>` of a `bool`), a cast whose value its type does not hold (`Q<(E)2.5>`), and a class with
+no conversion function to the type or with two that no rule tells apart; it takes a class with one, `enum A : bool { h = C() }` and `new int[C{}]` too, refused before. In a
+substitution it is a failure of the deduction. What it cannot type, a dependent expression or an incomplete class, it leaves alone.
+Where the two compilers differ: an argument that names a template's parameter and narrows to `bool` is taken, as g++ 15.2 does (`template<int n> struct R { Z<n> z; }; R<2> r;`;
+clang++ 23.1.5 refuses it), and `noexcept(nullptr)` and `explicit(nullptr)`, g++'s too; an enumerator over `bool` of a pointer's value, and a scoped enumeration's value as
+a new-expression's bound, are refused, as clang++ does and the standard asks; a bit-field's width of class type is taken, clang++'s; and `new int[C{}]` of a class whose
+one conversion function gives a floating value. An explicit specialization of a function template whose argument does not convert matches no template, as g++ says it; its
+last parameter pack takes the arguments that are left, extended by the deduced ones ([temp.arg.explicit]/9): `template <> int f<3>()` of `template <int... N>` had been left
+out in silence, the primary called, and `f<1, 2>` had stopped both routes (`silent/spec-packs.cpp`). Limits: a non-dependent
+argument in a template never instantiated (`template <class T> struct A { Z<2.5> m; };`, both compilers refuse it at the definition) is taken; the code generator refuses by
+name a constant of class type as a template argument, an array's bound or a case label (`Z<C{}>`, "not a constant"). Rows: `test/cpp/selftest/narrow-targs/`
+(`t01-refused.C`, the 153 lines both compilers refuse, `t02-taken.C`, by `narrow-targs-diag.sh`) and `silent/class-constants.cpp`.
 
 **`-ftrapv`: a named limit** (limits-five-1224; C's is doc/c/SPEC.md §13.2). The option table takes it for C++ too and the code generator reads it nowhere, so signed
 overflow wraps without a word, where g++'s program aborts (134). `bin/cppi check`'s list of options kept (`cppi_opts`) leaves it out for both routes; `bin/cppi run` gives it to

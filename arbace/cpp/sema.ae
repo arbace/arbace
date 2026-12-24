@@ -602,7 +602,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Classes: members by name, through the bases
 
-(declare gcc-type-str gcc-decl header-node?)
+(declare gcc-type-str gcc-decl header-node? analyze cce-fault cce-fault-of cce-check! class->scalar)
 
 (defn class-lookup
   "[[class-id entity] ...]: the members named `nm` in class `id` or, if none, in its bases ([class.member.lookup]: the
@@ -1092,6 +1092,23 @@
             (let [in (filter #(let [o (get-in % [:range :begin :offset])] (and (integer? o) (<= (long b) (long o) (long e)))) ds)]
               (when (= 1 (count in)) (first in))))))
       (get *decltypes* k)))
+
+(def ^:dynamic *cx-top* "cpp-narrow-targs-1224 (the checker): the main file's declaration being declared, the innermost; nil in a function's body analyzed later." nil)
+
+(defn cx-text-node
+  "cpp-narrow-targs-1224 (the checker): [NODE AT] of the expression kept by the text key `k`: the one written inside the declaration being
+  declared or the expression being analyzed when several places have the text (dt-put!'s \"dup:\" list), and the node its errors are told at,
+  that declaration's where none of them is inside it."
+  [k]
+  (when-let [n (get *decltypes* k)]
+    (if-let [ds (seq (get *decltypes* (str "dup:" k)))]
+      (let [b (fn [x] (get-in x [:range :begin :offset])) e (fn [x] (get-in x [:range :end :offset]))
+            in? (fn [o x] (and (b x) (b o) (<= (long (b o)) (long (b x)) (long (or (e o) Long/MAX_VALUE))))) ; (an explicit instantiation has no end: the first after)
+            at (some-> *at* deref) top *cx-top*
+            places (remove nil? (if (or (nil? top) (and at (in? top at))) [at top] [top at])) ; (*at* another declaration's, left there, comes last)
+            own (some (fn [o] (first (sort-by b (filter #(in? o %) ds)))) places)]
+        (if own [own own] [n (first places)]))
+      [n n])))
 
 (def ^:dynamic *cx-subst-own*
   "cpp-sema-inst (the checker): the names of the template parameters of the function template whose signature is substituted
@@ -1919,6 +1936,15 @@
                               es (try (if (= 1 (count parts)) (lookup scope (first parts)) (lookup-qualified scope parts)) (catch arbace.lang.ExceptionInfo _ nil))]
                           (when (and (seq es) (every? #(= :field (:e %)) es))
                             (fail :member-use "invalid use of non-static data member '" (last parts) "'"))))
+                    ;; (cpp-narrow-targs-1224: a bound of another type than an integer's, `int a[1.0]`, by the expression the parser kept: cce-fault's
+                    ;; rule for std::size_t; a negative one is told below)
+                    _ (when (and (checking?) (float? b))
+                        (if (cx-subst?) (cx-subst-fail! "size of array has non-integral type") (fail :conversion "could not convert an expression of type 'double' to an integral type in a converted constant expression (an array bound)")))
+                    _ (when-let [[bn bat] (and (checking?) (some? b) (not (number? b)) (cx-text-node (str "ntt:" (pr-str b))))]
+                        (when-not (header-node? bn)
+                          (when-let [x (cce-fault-of scope bn bat abi/ulong* "an array bound" nil)]
+                            (when (= :conversion (:codegen/refused (ex-data x)))
+                              (if (cx-subst?) (cx-subst-fail! (ex-message x)) (throw x))))))
                     n (cond (number? b) b
                             ;; (queue 570, the checker: in *cx-vla*'s block scope a bound surely no constant expression is
                             ;; GNU's VLA's)
@@ -2916,6 +2942,7 @@
                                            (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
                                            ;; (cpp-alignas-1224: what the text's evaluation does not know, `sizeof 0` or `sizeof x.l`, by
                                            ;; the expression the parser kept)
+                                           (when ae (cce-check! scope ae :ice "an alignment") nil) ; (cpp-narrow-targs-1224: `alignas(E::e)`, `alignas(nullptr)`)
                                            (try (when (= "FloatingLiteral" (:kind ae)) ; ([dcl.align]/1: an integral constant expression)
                                                   (throw (ex-info "not a constant: a floating alignment" {:codegen/not-constant true :cx/sure true})))
                                                 ((:const-bound @hooks) scope (list 'cpp/text a))
@@ -3244,7 +3271,7 @@
   (when (= :fn (:kind f))
     (some (fn [e] (when (same-sig? (fnd (:id e)) f) (:id e))) (.get ^java.util.HashMap (:names scope) (block-fn-key (:name f))))))
 
-(declare analyze rv ce-try cx-cce-type! cx-odr-called!)
+(declare analyze rv ce-try cx-cce-type! cx-odr-called! cce-check! user-conv narrow-value)
 
 (declare sure-failure? cx-nx-needed!)
 
@@ -3364,15 +3391,13 @@
                     ;; is among the conversions a converted constant expression admits, [expr.const]/10-12 (std::nullptr_t's
                     ;; neither): a function's name, an address, a pointer -- GCC's "could not convert 'e' from 'void (*)()' to
                     ;; 'bool'", cpp0x/pr86397-1.C's `noexcept(e)` of `void e();`, template/local-fn4.C's `noexcept (tg)`)
+                    ;; (cpp-narrow-targs-1224: cce-fault's rule, a floating operand, a scoped enumeration's and a class's too)
                     (when-let [h (and a (checking?) (map? x) (:range x) (not (header-node? x)) *on-refusal*)]
-                      (let [t (some-> (:ty a) abi/non-ref abi/unq)]
-                        (when (or (= :fnset (:op a)) (and (map? t) (or (abi/ptr? t) (abi/fn? t) (= :mptr (:k t)) (= :nullptr (:n t)))))
-                          (h (ex-info (str "codegen: could not convert an expression of type '" (if (= :fnset (:op a)) "<function>" (gcc-type-str t))
-                                           "' to 'bool' in a converted constant expression (a noexcept-specifier)")
-                                      {:codegen/refused :conversion :cx/node x}) x))))
-                    (when-let [h (and a v (= :int (:op v)) (not (#{0 1} (long (:v v)))) (abi/integral? (abi/unq (:ty a)))
-                                      (not= :bool (:n (abi/unq (:ty a)))) (map? x) (not (header-node? x)) *on-refusal*)]
-                      (h (ex-info (str "codegen: narrowing conversion of '" (:v v) "' to 'bool' in a noexcept-specifier") {:codegen/refused :narrowing :cx/node x}) x))
+                      (when-let [e (if (= :fnset (:op a))
+                                     (ex-info "codegen: could not convert an expression of type '<function>' to 'bool' in a converted constant expression (a noexcept-specifier)"
+                                              {:codegen/refused :conversion})
+                                     (cce-fault {:scope scope :statics (atom [])} a abi/bool* "a noexcept-specifier" {:cond? true}))]
+                        (h (ex-info (ex-message e) (assoc (ex-data e) :cx/node x)) x)))
                     (boolean (and v (= :int (:op v)) (not (zero? (long (:v v)))))))
                   ;; (review N2, N2a: a noexcept operator the native parser kept no node of -- since N2a a lambda-declarator's is
                   ;; kept, analyzed above with its implicit calls -- is refused by name in the code generator, never a guessed
@@ -3766,6 +3791,7 @@
                                         :else (recur (inc i) d)))))
           x (when end (subs rest 1 end))]
       (when-let [xn (and x (get *decltypes* (str "explicit:" (str/replace x #"\s+" ""))))]
+        (cce-check! scope xn abi/bool* "an explicit-specifier" {:cond? true})
         (let [d (atom false)
               e (try (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d] (rv (analyze {:scope scope :statics (atom [])} xn)))
                      (catch Exception _ nil))
@@ -4095,6 +4121,12 @@
         nm (:name n)
         body (body-of n)
         pn (param-nodes n)
+        ;; (cpp-narrow-targs-1224, the checker: an array parameter's bound, which its adjusted type leaves out)
+        _ (when (and (checking?) *on-refusal* (not (header-node? n)))
+            (doseq [q pn :when (:_atype q)]
+              (try (resolve-type scope (:_atype q))
+                   (catch arbace.lang.ExceptionInfo x
+                     (when (str/includes? (str (ex-message x)) "(an array bound)") (*on-refusal* x q))))))
         ;; cpp-s3: an explicit object parameter (C++23, P0847R7) of reference type to the class: the member function as an
         ;; implicit object one with that ref-qualifier and cv ([over.match.funcs]/4: the same object parameter), the
         ;; parameter's type kept for the mangling (Itanium's H <prefix> <name> E with it first among the parameters);
@@ -5162,6 +5194,19 @@
     nil
     (declare-enum!* scope n)))
 
+(defn- enumerator-int
+  "const-int of an enumerator's initializer `x`; one of class type by its conversion function to the fixed type `t`, or its only one
+  (cpp-narrow-targs-1224: `enum A : bool { h = C() }`, [expr.const]/9, /12)."
+  [scope x t]
+  (try (const-int scope x)
+       (catch arbace.lang.ExceptionInfo ex
+         (if-not (re-find #"^not a constant: an object's value" (str (ex-message ex)))
+           (throw ex)
+           (let [ctx {:scope scope :statics (atom [])} e (rv (binding [*cutoff* Long/MAX_VALUE] (analyze ctx x)))
+                 c (when (abi/class? (abi/unq (:ty e))) (if t (user-conv ctx e (abi/unq t) false) (class->scalar ctx e)))
+                 v (if (and c (not (abi/class? (abi/unq (:ty c))))) (binding [*ce-manifest* true] (ce-eval (rv c))) (throw ex))]
+             (cond (boolean? v) (if v 1 0) (integer? v) v :else (throw ex)))))))
+
 (declare user-conv)
 (defn- declare-enum!* [scope n]
   (let [;; (queue 492, the checker: an enumeration defined by a qualified name is the named class's or namespace's member,
@@ -5272,36 +5317,17 @@
                 ;; function to an integral or unscoped enumeration type, else none or "ambiguous"); with one a converted constant
                 ;; expression of it ([expr.const]/12: a user-defined conversion, the conversion functions ranked by their standard
                 ;; conversions to it, [over.match.conv], no floating-integral conversion and no narrowing): cpp0x/enum29.C)
-                cbad (when (and x (checking?) (map? xt) (abi/class? xt) (not (header-node? n)))
-                       (let [cl (abi/cls (:id xt))
-                             fixed (or scoped (get-in n [:fixedUnderlyingType :qualType]))
-                             cands (for [fid (distinct (conv-fns (:id xt))) :let [g (fnd fid) r (abi/unq (abi/non-ref (:ret (:ty g))))]
-                                         :when (and (not (:explicit g)) (map? r))]
-                                     r)
-                             ints (distinct (filter #(or (abi/integral? %) (and (abi/enum? %) (not (:scoped (abi/enm (:id %)))))) cands))]
-                         (when (and cl (:complete cl) (empty? (conv-tmpls (:id xt))))
-                           (if-not fixed
-                             (cond (and (empty? ints) (seq cands)) (str "codegen: enumerator value for '" (:name c) "' must have integral or unscoped enumeration type")
-                                   (> (count ints) 1) (str "codegen: ambiguous call (the conversion of '" (:name cl) "' for the enumerator '" (:name c) "' is ambiguous)")
-                                   :else nil)
-                             (let [u (abi/unq under)
-                                   rk (for [r (distinct cands) :let [k (std-rank {:op :call :ty r} r u)] :when k] [k r])
-                                   best (when (seq rk) (reduce min (map first rk)))
-                                   tied (filter #(= best (first %)) rk)]
-                               (cond (> (count tied) 1) (str "codegen: ambiguous call (the conversion of '" (:name cl) "' for the enumerator '" (:name c) "' is ambiguous)")
-                                     (and (= 1 (count tied)) (abi/floating? (second (first tied))))
-                                     (str "codegen: narrowing conversion of an object of class '" (:name cl) "' through a floating type to the underlying type (enumerator '" (:name c) "')")
-                                     (= 1 (count tied))
-                                     (let [v (try (ce-try (user-conv {:scope bs} (rv (analyze {:scope bs} x)) (second (first tied)) false) true) (catch arbace.lang.ExceptionInfo _ nil))]
-                                       (when (and (= :int (:op v)) (integer? (:v v)) (abi/integral? u) (not= :bool (abi/bn (abi/underlying u))))
-                                         (let [bits (* 8 (abi/size-of u)) sg (abi/signed? u) xv (bigint (:v v))
-                                               lo (if sg (- (bigint (.shiftLeft java.math.BigInteger/ONE (int (dec bits))))) 0N)
-                                               hi (if sg (dec (bigint (.shiftLeft java.math.BigInteger/ONE (int (dec bits))))) (dec (bigint (.shiftLeft java.math.BigInteger/ONE (int bits)))))]
-                                           (when (and (<= bits 64) (or (< xv lo) (> xv hi)))
-                                             (str "codegen: narrowing conversion of '" xv "' to the underlying type (enumerator '" (:name c) "')")))))
-                                     :else nil))))))
+                ;; cpp-narrow-targs-1224: cce-fault's rule for both, every type's)
+                fixed (or scoped (some? (get-in n [:fixedUnderlyingType :qualType])))
+                ;; (a value out of the type's range is told below by its number, but a class's)
+                cbad (when (and x (checking?) (map? xt) (not (header-node? n)) (not (= :overload (:k xt))) (not (and (abi/enum? xt) (= (:id xt) id))))
+                       (when-let [e (try (binding [*unevaluated* true] (analyze {:scope bs} x)) (catch arbace.lang.ExceptionInfo _ nil))]
+                         (when-let [ex (cce-fault {:scope bs :statics (atom [])} e (if fixed under :ice) (str "the enumerator '" (:name c) "'"))]
+                           (when (or (abi/class? xt) (not= :narrowing (:codegen/refused (ex-data ex))))
+                             ;; (a pointer that is no constant narrows to bool in a warning of g++'s)
+                             (when-not (and fixed (or (abi/ptr? xt) (abi/arr? xt)) (= :unknown (narrow-value (rv e)))) ex)))))
                 bad (when (or xt to-self fl98)
-                      (cond cbad cbad
+                      (cond (and cbad (abi/class? xt)) cbad
                             fl98 (str "codegen: floating-point literal cannot appear in a constant-expression (enumerator '" (:name c) "')")
                             to-self (str "codegen: invalid conversion to incomplete type '" nm "' in the initializer of its enumerator '" (:name c) "'")
                             (or (abi/fn? xt) (= :overload (:k xt)))
@@ -5312,24 +5338,16 @@
                                 ;; (a floating initializer, parse/constant5.C's `a = 24.2`)
                                 (and (abi/floating? xt) (not scoped) (not (get-in n [:fixedUnderlyingType :qualType]))))
                             (str "codegen: enumerator value for '" (:name c) "' must have integral or unscoped enumeration type")
-                            ;; (cpp-enum-bool-2-1224: with one, or a scoped enumeration's int, a converted constant expression of it, [dcl.enum]/5: no
-                            ;; floating-integral conversion ([expr.const]/12), `enum A : bool { h = 1.0 }`, and none from nullptr)
-                            (abi/floating? xt)
-                            (str "codegen: narrowing conversion of a floating value to the underlying type (enumerator '" (:name c) "')")
-                            (= :nullptr (abi/bn xt))
-                            (str "codegen: could not convert '" (:name c) "' from 'std::nullptr_t' to '"
-                                 (str/trim (str (or (get-in n [:fixedUnderlyingType :qualType]) "int"))) "'")
-                            (and (abi/enum? xt) (:scoped (abi/enm (:id xt))) (not= (:id xt) id))
-                            (str "codegen: could not convert '" (:name c) "' from '" (:name (abi/enm (:id xt))) "' to '"
-                                 (str/trim (str (or (get-in n [:fixedUnderlyingType :qualType]) "int"))) "'")
+                            cbad cbad
                             :else nil))
-                _ (when bad (*on-refusal* (ex-info bad {:codegen/refused (cond (str/starts-with? bad "codegen: ambiguous call") :overload
+                _ (when (instance? Throwable bad) (*on-refusal* bad c))
+                _ (when (string? bad) (*on-refusal* (ex-info bad {:codegen/refused (cond (str/starts-with? bad "codegen: ambiguous call") :overload
                                                                               (str/starts-with? bad "codegen: narrowing conversion") :narrowing
                                                                               :else :enum)}) c))
                 x (if bad nil x)
                 v (if x
                     (if (checking?)
-                      (try (const-int bs x)
+                      (try (enumerator-int bs x (when fixed under))
                            (catch arbace.lang.ExceptionInfo ex
                              (cond
                                (and (not (get-in n [:fixedUnderlyingType :qualType])) (not scoped)
@@ -5345,7 +5363,7 @@
                                                  c)
                                    0)
                                :else (throw ex))))
-                      (const-int bs x))
+                      (enumerator-int bs x (when fixed under)))
                     v)
                 e {:e :enumerator :val v :ty t :pos (long (or (:_b c) 0))}]
             ;; (cpp-indep, the checker: [dcl.enum]/5, with a fixed underlying type -- a scoped enumeration's int when none is
@@ -5809,7 +5827,7 @@
                                                        ;; cpp0x/decltype50.C's `decltype(zip) bar0;`)
                                                        ;; (cpp-sema-rest (2): and a bound's sizeof of an incomplete type, [expr.sizeof]/1:
                                                        ;; cpp1z/has-unique-obj-representations2.C's `int u[sizeof (S)];`)
-                                                       (if (and (checking?) (re-find #"^codegen: (invalid use of non-static member function \(a decltype's operand\)|invalid application of sizeof to incomplete type)" (str (ex-message x))))
+                                                       (if (and (checking?) (re-find #"^codegen: (invalid use of non-static member function \(a decltype's operand\)|invalid application of sizeof to incomplete type|could not convert an expression of type .* \(an array bound\))" (str (ex-message x))))
                                                          (ex-info (ex-message x) (assoc (ex-data x) :cx/node k))
                                                          (throw x))))))]
                                        (if (instance? arbace.lang.ExceptionInfo t0)
@@ -5897,7 +5915,7 @@
                                         ;; (queue 570-1 (a): a member whose bound is surely no constant, reported above, kept)
                                         (catch arbace.lang.ExceptionInfo x (or (cx-field-vla-type cs k) (throw x))))
                               i (count (:fields (abi/cls id)))
-                              _ (when (:isBitfield k) (cx-cce-type! cs (first (kids k)) "a bit-field's width"))
+                              _ (when (:isBitfield k) (cx-cce-type! cs (first (kids k)) "a bit-field's width" :ice))
                               ;; (cpp-sema-tmpl, the checker: [dcl.array]/1, a member's array bound is a converted constant expression
                               ;; of type std::size_t, which no scoped enumerator converts to: `int arr[E::e];` of `enum class E`, GCC's
                               ;; "size of array 'arr' has non-integral type 'E'"; cpp0x/scoped_enum2.C)
@@ -6341,11 +6359,12 @@
       ;; constraint, is reported at the declaration and dropped, the unit going on, as a statement's refusal is)
       ;; (queue 526: a typedef's or alias's other refusals too, which had ended the unit outside this recovery)
       (if (checking?)
-        (try (when-not retry?
+        (try (binding [*cx-top* (if (get-in n [:range :begin :offset]) n *cx-top*)]
+             (when-not retry?
                (cx-tparam-access! scope n) ; (queue 502: a namespace-scope template's parameters' access)
                (cx-member-tparam-access! scope n) ; (queue 506: a member template's parameters' access)
                (cx-inst-tparam-defaults! scope n))
-             (declare!)
+             (declare!))
              (catch arbace.lang.ExceptionInfo e
                (if-let [r (when-not (:cls scope) (cx-sure-incomplete-refusal n nil e))]
                  ;; (queue 500: a variable of a specialization surely without a definition, reported and dropped; and a
@@ -6357,7 +6376,10 @@
                ;; (queue 497: and an out-of-line member declaration no member of its class matches)
                (cond
                  ;; (cpp-tpl2: and one whose class template's template template argument surely does not match, [temp.arg.template]/3-4)
-                 (re-find #"^codegen: (template constraint failure for|placeholder constraints not satisfied|reference to '.*' is ambiguous|invalid use of incomplete type|no declaration matches '|a template template argument whose parameters do not match|pack expansion argument for non-pack parameter of alias template|'.*' names a class, which is not a class template|invalid constructor: |could not convert an expression of type int to a pointer in a converted constant expression|narrowing conversion of '-?\d+' to the template parameter's type|unknown type .*: no type named '.*' in the complete class)" (str (.getMessage e)))
+                 ;; (cpp-narrow-targs-1224: and one a converted constant expression's fault ends, a class template's explicit or partial
+                 ;; specialization or an explicit instantiation, `template <> struct M<2.5> {};`: dropped without a word before)
+                 (or (and (:cx/sure-drop (ex-data e)) (str/includes? (str (.getMessage e)) " in a converted constant expression"))
+                     (re-find #"^codegen: (template constraint failure for|placeholder constraints not satisfied|reference to '.*' is ambiguous|invalid use of incomplete type|no declaration matches '|a template template argument whose parameters do not match|pack expansion argument for non-pack parameter of alias template|'.*' names a class, which is not a class template|invalid constructor: |could not convert an expression of type int to a pointer in a converted constant expression|narrowing conversion of '-?\d+' to the template parameter's type|unknown type .*: no type named '.*' in the complete class)" (str (.getMessage e))))
                  (do ;; (cpp-sema-inst: a class template's specialization's member reported and dropped here, its name recorded,
                      ;; cx-no-type-named!'s cascade: cpp0x/variadic112.C's B<A>::type, no explanation of its own at get's
                      ;; return type)
@@ -7847,11 +7869,10 @@
   conversions other than narrowing, no floating-integral conversion, no conversion from a scoped enumeration) written as `n`, a
   case label's ([stmt.switch]/2) or a bit-field's width ([class.bit]/1, an integral constant expression): one of floating or
   scoped enumeration type is GCC's \"could not convert\", reported at `n` (cpp0x/enum28.C's `case 1.0:`, cpp0x/scoped_enum2.C's
-  `int i: E::e;`; a case label of scoped enumeration type is the condition's own when it switches on that enumeration, so only
-  its floating labels, `enum?` false). The analysis goes on."
-  [scope n what & [enum?]]
+  `int i: E::e;`): cce-fault's rule for `t`, the condition's promoted type or :ice. The analysis goes on."
+  [scope n what t]
   (when (and (checking?) (map? n))
-    (let [t (try (abi/unq (:ty (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} n))))
+    (let [a (try (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} n))
                  (catch arbace.lang.ExceptionInfo x
                    ;; (cpp-last-f: a bit-field's width is the longest token sequence that forms a constant-expression,
                    ;; [class.mem.general]/14 (C++23), so `int i : true ? 10 : b = 6;` has `b = 6` as the conditional's third
@@ -7861,11 +7882,8 @@
                    (when (and (= what "a bit-field's width") (= :assign (:codegen/refused (ex-data x))) *on-refusal*)
                      (*on-refusal* (if (:cx/node (ex-data x)) x (ex-info (.getMessage x) (assoc (ex-data x) :cx/node n))) n))
                    nil))]
-      (when (and (map? t) (or (abi/floating? t) (and (not= false enum?) (abi/enum? t) (:scoped (abi/enm (:id t))))))
-        (*on-refusal* (ex-info (str "codegen: could not convert an expression of type " (if (abi/floating? t) "floating" "scoped enumeration")
-                                    " to an integral type in a converted constant expression (" what ")")
-                               {:codegen/refused :conversion})
-                      n)))))
+      (when-let [x (when (and a t) (cce-fault {:scope scope :statics (atom [])} a t what))]
+        (*on-refusal* x n)))))
 
 (def ^:dynamic *cx-concept-cutoff*
   "Queue 588 (the checker): the cutoff a main file's concept's satisfaction under way binds its lookups to (template.ae's
@@ -13437,6 +13455,82 @@
                                               (:expansionLoc b) (assoc :cx/node {:range (assoc (:range n) :begin (:expansionLoc b))}))))))))))))
       nil))
   init)
+
+;; cpp-narrow-targs-1224, the checker: [expr.const]/12's one rule, for every place whose constant expression is converted: a template argument, an array
+;; bound, a case label, a noexcept- or explicit-specifier, an enumerator over a fixed type, a static_assert's or an if constexpr's condition (:any, which
+;; may narrow, P1401R5); and :ice, an integral constant expression ([expr.const]/9: a bit-field's width, an enumerator over no fixed type, alignas).
+(defn- cce-type-str [t] (or (cond (= :nullptr (abi/bn t)) "'std::nullptr_t'" (abi/enum? t) (str "'" (:name (abi/enm (:id t))) "'") (abi/class? t) (str "'" (:name (abi/cls (:id t))) "'")
+                                  (= :b (:k t)) (some->> (narrow-names (abi/bn t)) (format "'%s'"))) (try (str "'" (gcc-type-str t) "'") (catch Exception _ nil)) "another"))
+
+(defn cce-fault
+  "Why the analyzed expression `a` is no converted constant expression of the type `t` (or :ice), `what` it is there: nil, or an exception to report. With
+  `cond?` the conversion to bool is contextual ([conv]/4: an explicit conversion function too); with `any?` it may narrow. A value that the evaluation does
+  not know, a dependent type or a class not complete is no fault."
+  [ctx a t what & [{:keys [cond? any? values?]}]]
+  (when (and (checking?) (map? a) (map? (:ty a)))
+    (let [from (abi/unq (abi/non-ref (:ty a))) to (if (map? t) (abi/unq t) t)
+          no (fn [] (ex-info (str "codegen: could not convert an expression of type " (cce-type-str from) " to " (if (map? to) (cce-type-str to) "an integral type")
+                                  " in a converted constant expression (" what ")") {:codegen/refused :conversion}))
+          fits! (fn [e ft]
+                  (when-let [k (and (map? to) (not any?) *narrowing* (>= (long *cxx-year*) 11) (abi/integral? ft) (narrowing-kind ft to))]
+                    (let [v (narrow-value e)]
+                      (when (and (number? v) (narrows-value? k ft to v))
+                        (ex-info (if (= what "a template argument") (str "codegen: narrowing conversion of '" (narrow-int-value ft v) "' to the template parameter's type in a converted constant expression")
+                                   (str "codegen: narrowing conversion of '" (narrow-int-value ft v) "' from " (cce-type-str ft) " to " (cce-type-str to) " in a converted constant expression (" what ")"))
+                                 {:codegen/refused :narrowing})))))]
+      (cond
+        (or (dt-dependent? from) (#{:auto :tparam :dep :overload} (:k from)) (and (map? to) (or (dt-dependent? to) (not (or (abi/integral? to) (abi/enum? to)))))) nil
+        (= from to) (when values?
+                      ;; (a cast whose value its type does not hold is undefined, no constant: `Q<(E)2.5>`)
+                      (try (binding [*ce-manifest* true] (ce-eval (rv a))) nil
+                           (catch arbace.lang.ExceptionInfo x
+                             (when (and (:codegen/not-constant (ex-data x)) (re-find #"overflow" (str (ex-message x))))
+                               (ex-info (str "codegen: expression is not a constant expression (" (str/replace (ex-message x) #"^not a constant: " "") ")") {:codegen/refused :constexpr})))))
+        (abi/class? from)
+        (let [c (abi/cls (:id from))]
+          (when (and c (:complete c) (not (:tmpl c)) (not (:lambda c)) (empty? (:dep-bases c)) (empty? (conv-tmpls (:id from))))
+            (let [fs (for [fid (distinct (conv-fns (:id from))) :let [g (fnd fid) r (abi/unq (abi/non-ref (:ret (:ty g))))] :when (map? r)] [g r])
+                  ints (distinct (keep (fn [[g r]] (when (and (not (:explicit g)) (or (and (abi/integral? r) (not (abi/enum? r))) (and (abi/enum? r) (not (:scoped (abi/enm (:id r))))))) r)) fs))]
+              (cond (some (fn [[_ r]] (or (dt-dependent? r) (= :auto (:k r)))) fs) nil
+                    (= :ice to) (when-not (= 1 (count ints)) (no))
+                    ;; (two that convert equally well, whatever their rank, tell apart by nothing but the object's qualifiers: [over.match.conv])
+                    (let [rk (for [[g r] fs :when (or (not (:explicit g)) (and cond? (= r to))) :let [k (if (= r to) 0 (std-rank {:op :call :ty r} r to))] :when k]
+                               [k (boolean (or (:cq g) (:cq (:ty g))))])
+                          best (when (seq rk) (reduce min (map first rk))) tied (filter #(= best (first %)) rk)]
+                      (and (>= (count tied) 2) (= 1 (count (distinct (map second tied)))))) (no)
+                    :else (let [x (try (user-conv ctx (rv a) to (boolean cond?)) (catch arbace.lang.ExceptionInfo e (if (#{:noconv :overload :conversion} (:codegen/refused (ex-data e))) (no) nil)))
+                                r (when (map? x) (abi/unq (abi/non-ref (:ty x))))]
+                            (cond (instance? Throwable x) x
+                                  (nil? r) nil
+                                  (and (abi/floating? r) (not any?)) (no)
+                                  :else (fits! (rv x) r)))))))
+        (and (abi/enum? from) (:scoped (abi/enm (:id from)))) (no)
+        (and (map? to) (abi/enum? to)) (no)
+        (or (abi/floating? from) (abi/ptr? from) (abi/mptr? from) (abi/arr? from) (abi/fn? from)) (when-not any? (no))
+        ;; (contextually, as g++ 15.2 takes `explicit(nullptr)` and `noexcept(nullptr)`; clang++ refuses both)
+        (= :nullptr (abi/bn from)) (when-not (or any? cond?) (no))
+        (abi/integral? from) (fits! (rv a) from)
+        :else nil))))
+
+(defn- cce-fault-of
+  "cce-fault of the expression node `n` analyzed in `scope`, an error told at the node `at`: another place's node of the same text
+  (cx-text-node) tells none of its own. The place of the errors after it, *at*, stays: evaluating a constant moves it to the constant's
+  initializer (template/constant4.C)."
+  [scope n at t what opts]
+  (let [go #(when-let [a (try (binding [*cutoff* Long/MAX_VALUE *unevaluated* true] (analyze {:scope scope :statics (atom [])} n))
+                              (catch arbace.lang.ExceptionInfo _ nil))]
+              (cce-fault {:scope scope :statics (atom [])} a t what opts))]
+    (when-let [x (if (identical? n at) (binding [*at* (atom (some-> *at* deref))] (go)) (binding [*at* (atom at) *on-refusal* (fn [& _] nil)] (go)))]
+      (ex-info (ex-message x) (if (get-in at [:range :begin :offset]) (assoc (ex-data x) :cx/node at) (dissoc (ex-data x) :cx/node))))))
+
+(defn cce-check!
+  "cce-fault of the expression node `n`, in `scope`, reported at `n` (thrown where none is listening, a substitution's failure)."
+  [scope n t what & [opts]]
+  (when (and (checking?) (map? n) (not (header-node? n)))
+    (when-let [x (cce-fault-of scope n (or (:at opts) n) t what opts)]
+      (if (and *on-refusal* (not (:throw opts)))
+        (do (*on-refusal* x n) true)
+        (throw (ex-info (ex-message x) (assoc (ex-data x) :cx/sure-drop true)))))))
 
 (defn- narrow-list-check!
   "narrow-check! over a std::initializer_list's backing array `a` (std-init-list's) built from the list `l`."
@@ -19404,7 +19498,10 @@
                                        (:size (delete-dealloc et true (boolean (:isGlobal n))))))))
      ;; (cpp-headers-6-1224's class->scalar here and cpp-requires-1224's new-bound cured the same bound, [expr.new]/8: the merge keeps
      ;; new-bound, hdr6-new-class-bound its row too)
-     :ty t :et et :n (when nexpr (convert-scalar (rv (new-bound ctx nexpr)) abi/ulong* false))
+     :ty t :et et :n (when nexpr (let [x (rv (new-bound ctx nexpr))]
+                                   (when-let [f (cce-fault ctx x abi/ulong* "a new-expression's bound" {:any? true})]
+                                     (throw (ex-info (ex-message f) (assoc (ex-data f) :cx/node nexpr))))
+                                   (convert-scalar x abi/ulong* false)))
      :init (if nexpr
              (cond (nil? initn) (init-for et nil ctx :default)
                    ;; (cpp-diff-5-1224, the code generator: an array of characters from a string literal, `new char[8]("abc")` or in
@@ -24100,7 +24197,9 @@
   function, explicit ones too, [conv]/4) and evaluated (`if constexpr (__is_invocable<...>{})`, std::map's
   _Rb_tree::_S_key; CP332 (a))."
   [scope cn]
-  (let [e (binding [*cutoff* Long/MAX_VALUE] (rv (analyze {:scope scope} cn)))]
+  (let [e (binding [*cutoff* Long/MAX_VALUE] (rv (analyze {:scope scope} cn)))
+        _ (when-let [x (when-not (header-node? cn) (cce-fault {:scope scope :statics (atom [])} e abi/bool* "an if constexpr's condition" {:cond? true :any? true}))]
+            (throw (ex-info (ex-message x) (assoc (ex-data x) :cx/node cn))))]
     (when (System/getenv "CPP_CONSTEXPR_IF_TRACE")
       (binding [*out* *err*] (println "if constexpr" (pr-str (some-> (node-text cn) (subs 0 (min 200 (count (node-text cn)))))) (pr-str (loc-of (get-in cn [:range :begin]))))))
     ;; (cpp-s8: a condition the evaluator cannot compute is a refusal, `constexpr-if`, not a crash of the analysis:
@@ -24581,7 +24680,7 @@
                            (fail :decomp "switch quantity not an integer"))
                        e (bf-operand e)
                        pt (promote-type (:ty e))
-                       body (stmt (block-ctx c) (second ks))
+                       body (stmt (assoc (block-ctx c) :cx-switch (let [u (abi/unq (:ty e))] (if (and (abi/enum? u) (:scoped (abi/enm (:id u)))) u pt))) (second ks))
                        _ (when-not (checking?)
                            (when-let [w (overlapping-case (switch-labels body))] (fail :stmt w)))]
                    {:s :block :items (vec (concat (when init [init])
@@ -24590,8 +24689,8 @@
     ;; for the statement and the statement dropped -- the GCC 15.2 manual's "Case Ranges", every value from LO to HI)
     "CaseStmt" (let [ks (kids n)
                      [v hi body] (if (= 3 (count ks)) ks [(first ks) nil (second ks)])
-                     _ (cx-cce-type! (:scope ctx) v "a case label" false)
-                     _ (when hi (cx-cce-type! (:scope ctx) hi "a case label" false))]
+                     _ (cx-cce-type! (:scope ctx) v "a case label" (:cx-switch ctx))
+                     _ (when hi (cx-cce-type! (:scope ctx) hi "a case label" (:cx-switch ctx)))]
                  (cond-> {:s :case :v (const-int (:scope ctx) v) :body (stmt ctx body)}
                    hi (assoc :hi (const-int (:scope ctx) hi))))
     "DefaultStmt" {:s :default :body (stmt ctx (first (kids n)))}
@@ -26353,6 +26452,9 @@
               ld (atom nil)
               e (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d *cx-constraint-explain* ex *layout-doubt* ld] (rv (analyze ctx c)))
               _ (when @ld (reset! d true))
+              ;; (cpp-narrow-targs-1224: cce-fault's rule: a scoped enumeration's condition converts to no bool, a class's by one function)
+              cce (when-not (or @d (header-node? n)) (cce-fault ctx e abi/bool* "a static assertion's condition" {:cond? true :any? true}))
+              _ (when (and cce *on-refusal*) (*on-refusal* (ex-info (ex-message cce) (assoc (ex-data cce) :cx/node c)) n))
               sure (atom nil)
               ;; (cpp-sema-rest: the condition is a contextually converted constant expression of type bool, [dcl.pre]/10 with
               ;; [expr.const]/12 and [conv]/4: an object of class type by its conversion function, as an if constexpr's
