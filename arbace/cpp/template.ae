@@ -330,6 +330,16 @@
   [scope init]
   (binding [sema/*ce-strict* false] (sema/const-int scope init)))
 
+(defn- sym-parts
+  "The parts of a qualified name's symbol, a/b/c for a::b::c: cpp-headers-8-1224, a symbol's namespace is the text before its first `/`
+  alone, so `_Traits/__hash_cached/value` had the two parts `_Traits` and `__hash_cached/value`, no member of it, and <unordered_map>'s
+  _Hashtable was dropped whole. An operator's name keeps its own `/`."
+  [f]
+  (let [s (str f) i (.indexOf s "/operator")]
+    (cond (nil? (namespace f)) [(name f)]
+          (and (nat-int? i) (re-matches #"operator\W.*" (subs s (inc i)))) (conj (vec (str/split (subs s 0 i) #"/")) (subs s (inc i)))
+          :else (vec (str/split s #"/")))))
+
 (defn- const-entity [scope parts]
   (let [es (if (= 1 (count parts)) (sema/lookup scope (first parts)) (sema/lookup-qualified scope parts))
         e (first es)]
@@ -843,10 +853,15 @@
          (every? #(trivially-default? (:cls %)) (:bases c))))))
 
 (defn- default-usable?
-  "Whether the class `id` has a default constructor that is not deleted ([class.prop]/2: a trivial class's)."
+  "Whether the class `id` has a default constructor that is not deleted ([class.prop]/2: a trivial class's), or only for a subobject's
+  destructor it may not call: such a class is trivial for g++ and clang++ (cpp-implicit-copies-2-1224)."
   [id]
   (or (sema/checking?)
-      (boolean (some #(let [f (sema/fnd %)] (and (<= (count (:ps (:ty f))) (count (filter some? (:defaults f)))) (not (#'sema/gone? f)))) (:ctors (abi/cls id))))))
+      (boolean (some #(let [f (sema/fnd %)]
+                      (and (<= (count (:ps (:ty f))) (count (filter some? (:defaults f))))
+                           (or (not (#'sema/gone? f))
+                               (and (not (and (map? (:node f)) (:explicitlyDeleted (:node f)))) (not (#'sema/defined-deleted? f id true))))))
+                    (:ctors (abi/cls id))))))
 
 (defn- standard-layout?
   "[class.prop]/3 (cpp-small-1224: only a class without virtual functions and bases had been asked)."
@@ -942,6 +957,13 @@
           (let [u (abi/unq (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))]
             (cond (not (abi/class? u)) true
                   (empty? as) (trivially-default? (:id u))
+                  ;; (cpp-implicit-copies-2-1224: a constructor template the better match, `template <class T> Tm(T &&)` for a Tm &, is no
+                  ;; trivial one)
+                  (and (= 1 (count as)) (seq (:ctor-tmpls (abi/cls (:id u))))
+                       (let [i (try (sema/init-for u [(declval-node (first as))] {:scope scope :statics (atom [])} :direct) (catch arbace.lang.ExceptionInfo _ nil))
+                             f (when (= :ctor (:i i)) (sema/fnd (:fn i)))]
+                         (and f (not (:implicit f)) (not (:defaulted f)))))
+                  false
                   (and (= 1 (count as)) (same-or-derived? (first as) (:id u)))
                   ;; (cpp-implicit-copies-1224: a move by the move constructor, an lvalue's or a const's by the copy's; and the destructor's)
                   (and (sema/trivial-dtor? (:id u))
@@ -961,7 +983,7 @@
    ;; (queue 584: the GCC manual's "Type Traits": true for a trivial type or a reference, else a class with a trivial destructor
    ;; or an array of one; false for cv void and a function type, cpp2a/concepts-traits1.C's f7<void>())
    "__has_trivial_destructor" (fn [_ [a]] (and (not (abi/void? (abi/unq a))) (not (abi/fn? (abi/unq a)))
-                                               (trivial-class? (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) sema/trivial-dtor?)))
+                                               (trivial-class? (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) sema/trivial-or-gone-dtor?)))
    ;; (cpp-tzdb: GNU's, a trivial default constructor, clang's HasTrivialDefaultConstructor: <bits/stl_tempbuf.h>'s
    ;; __uninitialized_construct_buf_dispatch<__has_trivial_constructor(_Tp)>, tzdb.cc's ranges::stable_sort)
    "__has_trivial_constructor" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
@@ -1874,7 +1896,7 @@
 (defn- concept-named
   "The entry of the concept the name `nm` (a symbol, n/C qualified) denotes in `scope`, or nil."
   [scope nm]
-  (let [es (try (if (namespace nm) (sema/lookup-qualified scope (vec (concat (str/split (namespace nm) #"/") [(name nm)]))) (sema/lookup scope (name nm)))
+  (let [es (try (if (namespace nm) (sema/lookup-qualified scope (sym-parts nm)) (sema/lookup scope (name nm)))
                 (catch arbace.lang.ExceptionInfo _ nil))]
     (first (filter #(and (= :tmpl (:e %)) (= :concept (:tk %))) es))))
 
@@ -1884,7 +1906,7 @@
   "The entities a call's callee name `s` (a symbol, n/f for n::f) denotes in `scope`; none when its qualifier names no scope."
   [scope s]
   (if (namespace s)
-    (try (sema/lookup-qualified scope (vec (concat (str/split (namespace s) #"/") [(name s)])))
+    (try (sema/lookup-qualified scope (sym-parts s))
          (catch arbace.lang.ExceptionInfo _ nil))
     (sema/lookup scope (name s))))
 
@@ -1894,7 +1916,7 @@
   (cond
     (number? f) (long f)
     (true? f) 1 (false? f) 0
-    (symbol? f) (let [parts (if (namespace f) (concat (str/split (namespace f) #"/") [(name f)]) [(name f)])
+    (symbol? f) (let [parts (sym-parts f)
                       e (when (> (count parts) 1) (first (filter #(= :type (:e %)) (sema/lookup scope (first parts)))))]
                   (if (and e (dependent? (:ty e)))
                     (member-constant (sema/resolve-type-form scope (symbol (str/join "/" (butlast parts)))) (last parts))
@@ -2077,7 +2099,7 @@
             :else (fail :template "no member template " mn " of " (pr-str (second f)))))))
   (let [nm (if (and (seq? f) (= 'cpp/text (first f))) (symbol (str/replace (str/trim (second f)) "::" "/")) f)
         _ (when-not (symbol? nm) (fail :template "a template template argument " (pr-str f)))
-        parts (if (namespace nm) (concat (str/split (namespace nm) #"/") [(name nm)]) [(name nm)])
+        parts (sym-parts nm)
         es (if (= 1 (count parts)) (sema/lookup scope (first parts)) (sema/lookup-qualified scope (vec parts)))
         e (first (filter #(#{:tmpl :ttp :type} (:e %)) es))]
     (case (:e e)
@@ -2234,7 +2256,7 @@
                    ;; an odr-use as the template's name alone is (below); template/pr34938-1.C's bar< foo<0> >)
                    (let [want (:to (abi/unq pt))
                          s (second g)
-                         parts (if (namespace s) (conj (vec (str/split (namespace s) #"/")) (name s)) [(name s)])
+                         parts (sym-parts s)
                          es (try (if (= 1 (count parts)) (sema/lookup scope (first parts)) (sema/lookup-qualified scope parts))
                                  (catch arbace.lang.ExceptionInfo _ nil))
                          tids (keep #(when (and (= :tmpl (:e %)) (= :fn (:tk %))) (:id %)) es)]
@@ -3100,7 +3122,7 @@
           ;; converted constant expression ([conv.integral]/1, [conv.prom]/4: an enumeration is no conversion's target, a scoped one
           ;; no promotion's source) -- GCC's "could not convert", a sure drop; template/spec14.C's Z::foo<b> of `template <T1 i>`)
           _ (when (and (sema/checking?) (symbol? f) (map? pt) (not (dependent? pt)))
-              (let [es (try (if (namespace f) (sema/lookup-qualified scope (conj (vec (str/split (namespace f) #"/")) (name f))) (sema/lookup scope (str f)))
+              (let [es (try (if (namespace f) (sema/lookup-qualified scope (sym-parts f)) (sema/lookup scope (str f)))
                             (catch Exception _ nil))
                     e (first es)
                     u (abi/unq pt)
@@ -4038,7 +4060,9 @@
           ;; dependent, no failure of whoever asks first: a constraint's atom, `{ s - i } -> same_as<D>`, had been false for the
           ;; first iterator asked, by std::move_iterator's operator- beside its own, and stayed so: string::iterator no
           ;; contiguous_iterator, since a22d5a5575)
-          (let [s (try (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0))) sema/*decltype-failed* nil sema/*dt-own* nil]
+          (let [s (try (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0))) sema/*decltype-failed* nil sema/*dt-own* nil
+                                         ;; (cpp-headers-7-1224: an alias template's decltype met here dependent too, sema's *sig-decltype*)
+                                         sema/*sig-decltype* true]
                          (sema/resolve-type (sema/fn-type-scope (sym-scope t) (:pattern t)) (get-in (:pattern t) [:type :qualType])))
                        (finally (upd-tmpl! (:id t) dissoc :sig-pending)))
                 s (dissoc s :cq)]
@@ -7126,10 +7150,14 @@
         (let [cs (when (and (not (sema/checking?)) (or (:constraint t) (some :tc-args (:params t)) (:trailingRequiresClause (:pattern t))))
                    (try (constraint-scope (:scope t) t) (catch Exception _ nil)))
               pidx (into {} (map-indexed (fn [i p] [(:name p) i]) (:params t)))
-              depth (template-depth (:scope t))]
+              depth (template-depth (:scope t))
+              ;; (cpp-headers-7-1224: the packs by name, the template's and the function's (its type written with `...`), for a
+              ;; binary fold's side, abi's names-pack?)
+              fps (filter #(= "ParmVarDecl" (:kind %)) (kids (:pattern t)))
+              tpacks (into #{} (keep #(when (:pack %) (:name %))) (:params t))]
           (upd-fn! fid assoc :lazy true :inline true :keep-def-scope true
                    :tinst (cond-> {:tid tid :args args :tsig (sym-sig t) :tn (tn-types t cs)}
-                            (:constraint t) (assoc :q (constraint-q (:constraint t) cs pidx depth))
+                            (:constraint t) (assoc :q (assoc (constraint-q (:constraint t) cs pidx depth) :packs tpacks))
                             ;; (cpp-tzdb: the function's parameters by name, fp_ fp0_ ... in the clause: <compare>'s _Synth3way's
                             ;; `requires requires { { __t < __u } -> __boolean_testable; ... }`)
                             (and cs (:trailingRequiresClause (:pattern t)))
@@ -7137,8 +7165,8 @@
                             ;; `requires Small<decltype(x)>`, a crash before, x found nowhere)
                             (assoc :tq (assoc (constraint-q (:trailingRequiresClause (:pattern t))
                                                             [(some-> (first cs) (sema/fn-type-scope (:pattern t) true)) (second cs)] pidx depth)
-                                              :fparams (into {} (map-indexed (fn [i p] [(:name p) i])
-                                                                             (filter #(= "ParmVarDecl" (:kind %)) (kids (:pattern t))))))))))
+                                              :fparams (into {} (map-indexed (fn [i p] [(:name p) i]) fps))
+                                              :packs (into tpacks (keep #(when (re-find #"\.\.\.\s*$" (or (get-in % [:type :qualType]) "")) (:name %))) fps))))))
         ;; a constructor template's specialization is a candidate through its template (the :ctor-candidates hook),
         ;; not one of the class's constructors (never a copy constructor: [class.copy.ctor]/5)
         (let [f (sema/fnd fid)]
