@@ -8083,6 +8083,7 @@
                   rb (ix p)
                   rq (is? p "requires")
                   rc (when rq (requires-clause! p))
+                  rqe (ix p)
                   ;; (queue 336: a trailing requires-clause's rules, the concepts that -fconcepts now reads below C++20:
                   ;; [dcl.decl.general]/4, only a templated function's declarator takes one, GCC's "constraints on a
                   ;; non-templated function" (no enclosing template parameters, no placeholder parameter making it an
@@ -8211,11 +8212,18 @@
                   ;; qualifiers, a member's defined out of its class the class's; another overload's or an outer scope's had been taken)
                   qcls (when (and fs nn (not (:friend ds)) (= ctx :top) (= 2 (count (:parts qn))) (:class (:q qn))) (:scope (:q qn)))
                   fkey [(mapv qt (:types fs)) (str/replace (or (re-find #"^\s*(?:(?:const|volatile)\b\s*)*&{0,2}" (str (:q fs))) "") #"\s+" "")]
+                  ;; a template's, or a function's with a requires-clause, is one function only where the template-head, the return
+                  ;; type and the constraints are too ([over.link]/6): compared as written, another spelling left unjudged; the
+                  ;; head of a class template's member defined out of it is the class's, not the member's
+                  ftmpl (when (and tmpl (:hb tmpl) (not (and qcls (<= (long (or (:depth tmpl) 1)) (long (qtmpl-count p qn)))))) tmpl)
+                  fsig (when (or ftmpl rq)
+                         (let [words (fn [b e] (mapv #(ts (tok-at p (long %))) (range b e)))]
+                           (delay [(when ftmpl (words (:hb ftmpl) (:he ftmpl))) (some-> (:r ty) qt) (when rq (words rb rqe))])))
                   earlier (when (and (or nm qcls) (not guide))
                             (let [ds0 (some-> (if qcls (.get ^java.util.HashMap (sc/names-of qcls) nn)
                                                 (.get ^java.util.HashMap (sc/names-of (sc/decl-scope (scope p))) nm))
                                               :fds)]
-                              (filter #(and (= fkey (:key %)) (or qcls (= (boolean tmpl) (:tmpl %)))) ds0)))
+                              (filter #(and (= fkey (:key %)) (= (some-> fsig force) (some-> (:sig %) force)) (or qcls (= (boolean tmpl) (:tmpl %)))) ds0)))
                   gnu (set (keep #(some-> (:_gnu %) (str/replace #"^__|__$" "")) (concat (:attrs ds) (:attrs d) (:attrs (:m fs)) as1 as2)))
                   nothrow (or (gnu "nothrow") (:nothrow fe))
                   noreturn (or (gnu "noreturn") (:noreturn fe))
@@ -8283,7 +8291,7 @@
                               (= "static" (:storage ds)) (assoc :static true)
                               nothrow (assoc :nothrow true)
                               noreturn (assoc :noreturn true)
-                              true (assoc :fds [{:key fkey :tmpl (boolean tmpl) :nr (boolean (or stdnr (gnu "noreturn")))}])))
+                              true (assoc :fds [{:key fkey :sig fsig :tmpl (boolean tmpl) :nr (boolean (or stdnr (gnu "noreturn")))}])))
                 (when (and tmpl (= ctx :member)) (.add ^HashSet (stv p MTMPL) nm)))
               ;; (queue 601: a member operator function declared in its class's scope by its operator-function-id, so a
               ;; using-declarator naming it finds it, [namespace.udecl]/1: `using B0::operator();` of a B0 that declares one,
@@ -9133,7 +9141,7 @@
             (and (is? p ";") (main-tok? p (ix p)) (not (skim? p)))
             (do (soft-diag! p (ix p) "expected unqualified-id before ';' token") (adv! p) [])
             :else
-            (do (st! p THDR {:names (vec (remove nil? names)) :n (count names) :params ps :depth depth})
+            (do (st! p THDR {:names (vec (remove nil? names)) :n (count names) :params ps :depth depth :hb hb :he (ix p)})
                 (let [ns (try (parse-external-decl p (if (= ctx :member) :member :top)) (finally (st! p THDR nil)))
                       ws (mapv #(cond-> (wrap-template p % hb ob ps names depth) rc (assoc :requiresClause rc)) ns)
                       ;; (queue 855's review, M2: the enumeration's header has a requires-clause, which its form does not hold)
@@ -10039,7 +10047,8 @@
                                   (cond
                                     ;; (a built-in type trait's call, `__is_same(T, char)`, is a primary expression)
                                     (and builtin (is? p "(")) (skip-balanced! p)
-                                    (and (or (is? p "(") (is? p "[")) (not (and *lambda-head-rc* (is? p "("))))
+                                    ;; (`requires C<T> [[noreturn]] void f(T)`: two brackets begin the declaration's attributes)
+                                    (and (or (is? p "(") (and (is? p "[") (not (t= (tok-at p (inc (ix p))) "[")))) (not (and *lambda-head-rc* (is? p "("))))
                                     (do (enclose!) (skip-balanced! p))))
       (or (is? p "true") (is? p "false") (identical? :num (tk (cur p)))) (adv! p)
       :else (perr p "a constraint")))
