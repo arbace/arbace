@@ -36996,6 +36996,7 @@ functional cast is tried as static_cast first; one that binds nothing is reinter
 The temporary is copy-initialized ([dcl.init.ref]/5.4.1; cpp-ref-cast-2-1224, `ref-cast-2.cpp`, silent/ref-cast-unbound): an explicit constructor makes
 none, so `(const Q &)i` reads i's bytes and `static_cast<const Q &>(i)` is refused, as in both compilers. A conversion function to a reference to
 function binds too, and the object's volatile counts in the choice: `operator int() const` before `const volatile`'s, std::atomic's two.
+A conversion function's object of a class derived from the reference's is bound as its base ([dcl.init.ref]/5.3.2, `ref-cast-derived.cpp`), in declarations and calls too.
 
 **A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
 enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
