@@ -93,6 +93,8 @@ static void sent(int s) {
   if (s == S || s < 0) is("the child's handler", s, WIFEXITED(st) ? WEXITSTATUS(st) : -1, 5);
   else is("ended by it", s, WIFSIGNALED(st) ? WTERMSIG(st) : -1, s);
 }
+static void leaves(int s) { _exit(6); }
+static int faults(void *a) { signal(SIGSEGV, leaves); return *(volatile int *)0; }
 static int ends(void *a) { signal(SIGTERM, SIG_DFL), kill(getpid(), SIGTERM), _exit(1); }
 
 int main(void) {
@@ -104,5 +106,7 @@ int main(void) {
   sent(S), sent(-1), sent(SIGTERM), sent(SIGKILL);
   st = 0, waitpid(clone(ends, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, 0), &st, 0);
   is("the child ends itself", 0, WIFSIGNALED(st) ? WTERMSIG(st) : -1, SIGTERM);
+  st = 0, waitpid(clone(faults, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, 0), &st, 0);
+  is("the child's fault, its handler", 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1, 6);
   return bad;
 }

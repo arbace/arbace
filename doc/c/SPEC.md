@@ -2749,7 +2749,9 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   ruled). A signal sent meanwhile to the thread that waits is delivered as its `clone` returns. The child has an id of its own (`getpid`, `gettid`; `getppid`
   is its parent's), so a signal it sends its parent, by `kill`, `tgkill` or `sigqueue`, is its parent's: that one's action, mask and queue, taken at the
   child's end, a default action's end of the program too (vfork-signals-run; crt-wait-1224: built as recommended, not ruled). A signal that another thread of the parent sends the child while it runs is the child's,
-  and one whose default action ends a process ends the child alone (`WIFSIGNALED`, no core written); a stop sent to it is `ENOSYS`. The id, above Linux's largest
+  and one whose default action ends a process ends the child alone (`WIFSIGNALED`, no core written); a stop sent to it (`SIGSTOP`, or `SIGTSTP`, `SIGTTIN`, `SIGTTOU` by
+  default) is `ENOSYS`, and a fault in it that no handler takes ends the program by name, as what ci does not run does: named limits. A thread in `waitpid(-1)` sees a
+  child made after it began to wait (wait-any-new-run). The id, above Linux's largest
   `pid_max`, is the one `clone` returns when the child exits; after an `execve` that is the host process's, another number: a named limit. musl's `raise` and `abort` read the thread's id from its descriptor, which in a
   vfork child is its parent's, as on Linux. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
   going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
