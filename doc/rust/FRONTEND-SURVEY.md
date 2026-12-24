@@ -9612,3 +9612,39 @@ to a raw pointer (`f as usize`, `f as *const ()`) is not built, refused by name.
 typeck's select-cache keeps an ambiguous answer. No program shows it stale: its key is the trait reference with every variable known so
 far put in, so a variable fixed in between asks anew, and it lives for one body. A strict and a non-strict question share a key; each
 hit answered again and compared (dup-check's 863 programs, std-rows' 836 bodies) gave the same answer every time.
+
+### As built: auto traits an object gains, types without a value, pointers with `...` (rust-silent-4-1224)
+
+What the reader of rust-silent-3-1224 found left, a program of c2r's random C that was refused, and their neighbours. The programs are in
+test/rust/front/dup/silent.rs (`silent4-*`: 100 that rustc refuses, 7 files of right ones), the probes b187 to b191 and t46 to t49.
+
+- **An object gained an auto trait by being given**: `fn f(b: Box<dyn Debug>) -> Box<dyn Debug + Send> { b }`, behind `&`, Rc, Arc, a raw
+  pointer and nested. Two objects were one type by their principals alone. E0308; one that loses an auto trait is a coercion and stays
+  right. Fault rf-object-gains.
+- **An object did not have the auto trait its supertrait gives**: `trait S: N + Send` (and `where Self: Send`), a `&dyn S` as a
+  `&(dyn N + Send)`, was refused. Fault rf-super-autos.
+- **A cast between raw pointers to unsized types** was not asked: `*const dyn A` as `*const dyn B` (E0606), one that adds an auto trait
+  (E0804), a thin pointer as a fat one (E0607).
+- **A function pointer with `...`** lost it: too few arguments, another type, an f32, a call outside `unsafe` were taken, and codegen
+  called through it as if it took what this call gives. It is part of the type now, and the call is made at that type
+  (b187).
+- **`let _ = z` in a closure** captured z, as did `match z { _ => .. }`: `drop(z)` after it was E0382. A place that is only named is no
+  capture. `_ = z` was not lowered at all. The MIR is rustc's, byte for byte, for 22 bodies of these shapes. Fault rf-upvar-mentioned.
+- **An integer literal became an i32 too early**: in `if n < 2 { 1 } else { n * s(n - 1) }`, where s's result is not known yet, the
+  operator was given up; now `u32: Mul<?>` waits with its output, as an operand that is a variable did. Fault rf-operand-open.
+- **A method or an associated type with other lifetime parameters than the trait's**, E0195: the early-bound ones of a method (those in a
+  bound or not in an input), all of a type. A late-bound one more is right. Fault rf-lifetimes.
+- **`(match o { Some(g) => g(5), None => never() }) % 3` was E0382**: rustc's borrow check reads the body after LintAndRemoveUninhabited has
+  taken the return edge of a call that gives `!`; ours read it before. Fault rf-return-edge.
+- **Whether a type has a value** was answered in three places, each in part. One answer now (typeck's `uninhabited?`): a struct, a tuple,
+  an array of a length but 0 with such a field, an enum with only such variants, and a private field says nothing where it is not seen:
+  `match p {}` of a `struct P(Void)` from another module was taken, and is E0004. Fault rf-uninhabited-shallow.
+
+Two functions of a `loop`'s breaks or of a closure's returns, left as taken by rust-front-diff-1223, are refused (E0308): rows only.
+
+DECISION (not ruled): `uninhabited?` gives up at eight levels of nesting and says that the type has a value, and it does not know a
+library's `#[non_exhaustive]` types.
+
+Left: `n * f()` with n a u8, where f's result proves to be a u32 later, is E0308 here and E0277 in rustc. A const item whose body fills
+an array in a loop with calls of a const fn, and a static's array length by another constant's `len()`, are refused by name on the running
+road (found by rust-run-takes-1224, with rustc's record; not looked into).
