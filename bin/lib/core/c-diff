@@ -16,6 +16,10 @@
 #          crash, a road's rows all made refusals; each must fail the run, and the run as it is must not
 #          the programs LO..HI of each family F (default "all", every family in turn; "each": every family by itself), N a file
 #          (default 20), over the roads (default all)
+#          --family order: test/core/diff/order.py's assignments, whose place and value see each other's effects (order-random-1224), a
+#          line of output an assignment. Their order is gcc's choice, so the oracle is -O0 and -O2 alone (the sanitizer's build
+#          orders otherwise, and need only end with 0); an assignment the two print differently, or a road refuses by name, is left
+#          out of its program and counted. No part of "all" and "each"
 #          --files LIST: C files, a path a line (the base name the id), in place of the generator's
 #        The oracle's side: gcc -O0 and -O2, and -O0 under -fsanitize=undefined (traps), must agree and end with 0: else the
 #        program is the generator's fault, dropped from its file and counted. A road that refuses a program names its reason
@@ -77,10 +81,34 @@ rm -rf "${cw:?}"; mkdir -p "$cw"/{c,want,out,log}
 . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
 [ -x "$ARBACE_GCC" ] || { echo "core-kernel c-diff: no gcc at its pin (bin/repr-c gcc take)" >&2; exit 2; }
 
+gen_of() { case $1 in order) echo "$root/test/core/diff/order.py" ;; *) echo "$gen" ;; esac; }
+# generate FAMILY OUT ARG...: the family's generator; an order file's assignments left out are OUT with .lines in .c's place
+generate() {
+  local f=$1 o=$2 l=; shift 2
+  [ "$f" != order ] || l=$(cat "${o%.c}.lines" 2> /dev/null | sort -u | paste -sd, -)
+  python3 -I "$(gen_of "$f")" --family "$f" $trace --out "$o" ${l:+--lines "$l"} "$@"
+}
+# order_oracle ID: gcc's answer of an order file, the assignments its -O0 and -O2 print differently left out (order-lines.tsv)
+order_oracle() {
+  local id=$1 d=$cw/log/$1.d c=$cw/c/$1 n o l
+  mkdir -p "$d"
+  for n in 1 2 3 4; do
+    for o in 0 2 3; do
+      "$ARBACE_GCC" -std=gnu23 -w $([ $o = 3 ] && echo "-O0 -fsanitize=undefined -fsanitize-trap=all" || echo -O$o) "$c.c" -o "$d/$o" 2> "$d/err" && timeout 40 "$d/$o" < /dev/null > "$d/o$o" 2>> "$d/err" ||
+        { printf 'order\t%s\tthe generator: gcc -O%s: %s\n' "$id" "$o" "$(grep -m1 error "$d/err" || tail -1 "$d/o$o" | cut -c1-40)" >> "$cw/dropped.tsv"; mv "$c.c" "$cw/log/$id.bad.c"; return; }
+    done
+    if cmp -s "$d/o0" "$d/o2"; then cp "$d/o0" "$cw/want/$id.out"; rm -rf "${d:?}"; return 0; fi
+    l=$(diff "$d/o0" "$d/o2" | sed -n 's/^[<>] \([0-9]*\.[0-9]*\) .*/\1/p' | sort -u)
+    echo "$l" >> "$c.lines"; sed "s/$/\tgcc's -O0 and -O2 differ/" <<< "$l" >> "$cw/order-lines.tsv"
+    generate order "$c.c" "$(tr _ - <<< "${id##*.}")"
+  done
+  mv "$c.c" "$cw/log/$id.bad.c"
+}
 seeds_of() { seq "${1%_*}" "${1#*_}" | grep -vxF "$(tr ',' '\n' <<< "$2" | grep . || echo none)"; } # LO_HI DROPPED
 # oracle ID: gcc's answer of c/ID.c in want/ID.out, or no such file: the programs dropped until the compilers agree (dropped.tsv)
 oracle() {
   local id=$1 d=$cw/log/$1.d fam=${1%.*} spec=${1##*.} drop= bad n st l
+  [ "$fam" != order ] || [ -n "$files" ] || { order_oracle "$id"; return; }
   mkdir -p "$d"
   for n in 1 2 3 4 5 6 7 8; do
     bad=
@@ -108,7 +136,7 @@ oracle() {
 }
 
 # the programs, ID FAMILY.LO_HI
-export gen cw trace files ARBACE_GCC TMPDIR
+export gen cw trace files ARBACE_GCC TMPDIR root; export -f gen_of generate order_oracle
 if [ -n "$files" ]; then
   while read -r f; do cp "$f" "$cw/c/$(basename "$f" .c).c"; basename "$f" .c; done < "$files" > "$cw/ids"
 else
@@ -116,14 +144,14 @@ else
     e=$((s + bundle - 1)); [ $e -le "${seeds#*-}" ] || e=${seeds#*-}; echo "$f.${s}_$e"; done; done > "$cw/ids"
   make1() {
     local s=${1##*.}
-    timeout 120 python3 -I "$gen" --family "${1%.*}" $trace --out "$cw/log/$1.c" "${s//_/-}" 2> "$cw/log/$1.gen" && mv "$cw/log/$1.c" "$cw/c/$1.c" && return
+    timeout 120 python3 -I "$(gen_of "${1%.*}")" --family "${1%.*}" $trace --out "$cw/log/$1.c" "${s//_/-}" 2> "$cw/log/$1.gen" && mv "$cw/log/$1.c" "$cw/c/$1.c" && return
     echo "   the generator failed on $1: $(tail -1 "$cw/log/$1.gen")"
   }
   export -f make1
   xargs -r -P 6 -I{} bash -c 'make1 "$1"' _ {} < "$cw/ids"
 fi
 export -f oracle seeds_of
-: > "$cw/dropped.tsv"
+: > "$cw/dropped.tsv"; : > "$cw/order-lines.tsv"
 xargs -r -P 6 -I{} bash -c '[ -f "$cw/c/$1.c" ] && oracle "$1"' _ {} < "$cw/ids"
 while read -r i; do [ -f "$cw/want/$i.out" ] && printf '%s\t%s\tgnu23\t\t%s\n' "$i" "$cw/c" "$i.c"; done < "$cw/ids" > "$cw/list.tsv"
 progs() { cut -f1 "$1" | while read -r i; do grep '^/\* seed ' "$cw/c/$i.c"; done | wc -l; }
@@ -170,6 +198,14 @@ group() { export gd=$1; mkdir -p "$gd"; cp -r "$cw/c" "$cw/want" "$gd/"; awk -F'
 # file's row in $gd/next.tsv; the refused seeds counted in refused-programs.tsv
 without() {
   local id=$1 bad l
+  if [ "${id%.*}" = order ] && [ -z "$files" ]; then
+    l=$(grep -o '\bp[0-9]*_l[0-9]*' <<< "$2" | sed 's/^p\([0-9]*\)_l/\1./' | sort -u)
+    [ -n "$l" ] || return
+    echo "$l" >> "$gd/c/$id.lines"; sed "s/$/\t$(basename "$gd") refuses/" <<< "$l" >> "$cw/order-lines.tsv"
+    generate order "$gd/c/$id.c" "$(tr _ - <<< "${id##*.}")" && "$ARBACE_GCC" -std=gnu23 -w -O0 "$gd/c/$id.c" -o "$gd/gcc.exe" &&
+      timeout 40 "$gd/gcc.exe" < /dev/null > "$gd/want/$id.out" && printf '%s\t%s\tgnu23\t\t%s\n' "$id" "$gd/c" "$id.c" >> "$gd/next.tsv"
+    return
+  fi
   bad=$(grep -o '\bp[0-9]*_[A-Za-z0-9]*' <<< "$2" | sed 's/^p\([0-9]*\)_.*/\1/' | sort -un)
   { [ -n "$files" ] || [ -z "$bad" ]; } && return
   sed "s/^/$(basename "$gd")\t${id%.*}\t/" <<< "$bad" >> "$cw/refused-programs.tsv"
@@ -334,6 +370,14 @@ done
 grep $'\tdiffers\t' "$cw/rows.tsv" | sort > "$cw/differs.tsv"
 grep $'\trefused\t' "$cw/rows.tsv" | sort > "$cw/refused.tsv"
 sed 's/^/   DIFFERS /' "$cw/differs.tsv"
+# an order file's every line that differs: the road, the assignment, gcc's line and the road's
+while IFS=$'\t' read -r r i _; do
+  case $i in order.*) [ -f "$cw/out/$r/$i.out" ] || continue
+    n=$(diff "$cw/want/$i.out" "$cw/out/$r/$i.out" | sed -n 's/^> \([0-9]*\.[0-9]*\) .*/\1/p' | while read -r l; do grep -q "^$l " "$cw/want/$i.out" && [ "$(grep -m1 "^$l " "$cw/want/$i.out")" != "$(grep -m1 "^$l " "$cw/out/$r/$i.out")" ] && echo "$l"; done)
+    for l in $n; do printf '   LINE %s %s\t%s\n      gcc %s\n      %s %s\n' "$r" "$l" "$(sed -n "s/.*p${l/./_l}(void) { z0(); \(.*\); out(.*/\1/p" "$cw/c/$i.c")" "$(grep -m1 "^$l " "$cw/want/$i.out")" "$r" "$(grep -m1 "^$l " "$cw/out/$r/$i.out")"; done ;; esac
+done < "$cw/differs.tsv" > "$cw/lines.txt"
+[ ! -s "$cw/lines.txt" ] || { head -120 "$cw/lines.txt"; echo "   $(grep -c '^   LINE' "$cw/lines.txt") assignment(s) differ: $cw/lines.txt"; }
+[ ! -s "$cw/order-lines.tsv" ] || cut -f2 "$cw/order-lines.tsv" | sort | uniq -c | sed 's/^ */   left out: /'
 sed 's/^/   refused /' "$cw/refused.tsv" | cut -c1-300
 for r in ${roads//,/ }; do
   printf 'core.kernel c-diff: %-13s %s\n' "$r" "$(awk -F'\t' -v r="$r" '$1 == r { v[$3]++; n += $5 } END { printf "%d programs judged; %d files equal, %d differ, %d refused", n, v["equal"], v["differs"], v["refused"] }' "$cw/rows.tsv")"

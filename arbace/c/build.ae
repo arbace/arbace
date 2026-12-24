@@ -2390,7 +2390,7 @@
             ;; &p[0], &*p
             (and (= h 'addr) (seq? a) (= 'aget (first a)) (is? 0 (nth a 2)) (= :ptr (:k (unq (or (ty (second a)) {}))))) (recur (second a) (on a) pre)
             (and (= h 'addr) (seq? a) (= 'arbace.core/deref (first a)) (= :ptr (:k (unq (or (ty (second a)) {}))))) (recur (second a) (on a) pre)
-            (and (= h '?) (= 4 n) (num a) (not= :m (kind u))) (recur (if (zero? (num a)) (nth f 3) b) (on b) pre)
+            (and (= h '?) (= 4 n) (num a)) (recur (if (zero? (num a)) (nth f 3) b) (on b) pre)
             (and (= h '?) (= 3 n) (num a) (zero? (num a))) (recur b (on b) pre)
             (and (= h 'stmt-expr) (= 2 n) (ty a) (not (and (seq? a) ('#{let do if while for do-while switch return} (first a))))) (recur a through pre)
             (and (= h 'compound-lit) (= 3 n) (or arith? (= :ptr (:k u))) (not (and (seq? b) (= 'init (first b))))) (recur b (on b) pre)
@@ -2398,6 +2398,25 @@
             :else
             (let [same? (and (not= :void (:k u)) (not= :array (:k u)) (not= :fn (:k u)) (every? #(widens? % u) through) (same-shape? pt u))]
               {:base (when same? f) :pre pre})))))))
+
+(defn- copied-member?
+  "Whether the form f is a member, or an element of an array member, of an aggregate that gcc copies before it reads one: a conditional's
+  or a statement expression's of several statements."
+  [f]
+  (let [h (when (seq? f) (first f))
+        of (cond (and (symbol? h) (str/starts-with? (name h) ".-")) (second f)
+                 (and (= h 'aget) (= :array (:k (unq (or (:t (ex-res (second f))) {}))))) (second f))]
+    (when of
+      (loop [g of]
+        (let [k (when (seq? g) (first g))]
+          (cond (= k '?) (let [c (:v (or (lit-res (second g)) (ex-res (second g))))
+                               c (if (char? c) (int (char c)) c)]
+                           ;; (one of a constant is the arm it chooses)
+                           (if (and (number? c) (= 4 (count g))) (recur (nth g (if (zero? c) 3 2))) true))
+                (= k 'stmt-expr) (or (> (count g) 2) (recur (second g)))
+                (= k 'comma) (recur (last g))
+                (= k 'c/expr) (recur (second g))
+                :else (copied-member? g)))))))
 
 (defn stored-type "The type a store to the lvalue of the checker's result r converts to: a bit-field's own (chk/field-type)." [r]
   (if-let [b (:bits r)] (chk/field-type (:t r) b) (:t r)))
@@ -2428,6 +2447,7 @@
             ;; an aggregate's conditional and its initializer are assigned part by part, the place first
             (and m? ('#{? compound-lit init} h)) (if pre? {:how :read :base base :pre pre :held? false} nil)
             (contains? qs :atomic) {:how :value}
+            (copied-member? base) {:how :value}
             (and lv? (or (:lv (ex-res base)) (and ('#{real imag} h) (:lv (ex-res (second base))))))
             (if (meets? (sight hidden? base :place)) {:how :read :base base :pre pre :held? true} plain)
             (and ('#{set! pre-inc! pre-dec!} h) (not (some #{:volatile :atomic} (chk/quals (:t (ex-res (second base)))))))
