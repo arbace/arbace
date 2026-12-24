@@ -3406,3 +3406,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Parity on this host:** the old harness's 3,000 strings through both gave the same lines and the same counts (433 compared, none that fails), both controls found; `ebfe` and `7afe` were lost to the timer by name. The C program, the script and the old table side are removed.
 - **The step asm-words-amd64** (full tier, amd64 alone): 1,000 lines of seed 1 and the two controls, 60 s at a load of 37, 2.0 GiB a process, two at once.
 - Read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 07:51 UTC: A value nothing reads is printed in the managed languages' random programs (managed-unread-1224)
+
+- gen-seeds-1224's count of the C++ generator (names used once) asked of the managed ones: no program repeats (1,000 distinct ones of 1,000 seeds in each language), but about two lets in three were never read (7,495 of 11,599 in OCaml), so a road could compute them wrong unseen. Each of a type that prints (int, float, boolean, string, list, variant) is printed where it is bound now; arrays and closures aren't. The programs are otherwise the same: nothing is drawn anew.
+- The hosts' record stays of the programs as they were (`--first-drawing`): Scheme's host rows, 322 of 322; the other languages' were not run.
+- Seeds 1 to 25 of all five languages: the three roads agree. Left: Rust's generator, 24 of 256 names used once, mostly drop guards.
+- Read by the main session. Built as recommended, not ruled by the user.
