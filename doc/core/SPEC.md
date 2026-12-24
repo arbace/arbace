@@ -37017,6 +37017,14 @@ there (silent/local-names, -2, NAME.names). A prvalue object is the by-value par
 conversion function defined outside its class are its object parameter's (silent/this-param-conversion). A class template's explicit instantiation in
 the program itself that fails is refused by name.
 
+**An explicit instantiation** (cpp-explicit-inst-1224; silent/explicit-inst, -2, -3 with NAME.names and NAME.vars) defines what it names,
+weak_odr as clang++ writes it: a function template through its namespace, operator templates too, constructor, conversion function and call
+operator templates, members by their qualifiers, and static members and variable templates that are inline, constexpr or const. Of an explicit
+specialization it does nothing. One that matches no template is refused by name in the program's own text (silent/explicit-inst-no-*).
+
+**A function's static of a class with a destructor** (silent/static-local-dtor) keeps its guard however it is initialized: the guard registers
+the destructor.
+
 **An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
 first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.
 

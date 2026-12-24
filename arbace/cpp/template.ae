@@ -8550,20 +8550,25 @@
               (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-member-template! cid o (:params (tmpl tid)))))))))
     :template))))
 
-(defn- explicit-qualifier
-  "queue 367: the class an explicit instantiation names its function's or static data member's qualifier (`S::_M_construct<false>(...)`,
+(defn- explicit-qualifier-text
+  "queue 367: the qualifier of the class (or, cpp-explicit-inst-1224, the namespace) an explicit instantiation names its function's or static data member's qualifier (`S::_M_construct<false>(...)`,
   `istream::_M_extract(...)`, `S::basic_string(...)`, `rope<char, allocator<char> >::_S_min_len[N]`): over the declaration's
   tokens (tok-text's, one space apart), the name `nm` after a `::`, the qualifier before it back to its start (template
-  arguments balanced, `::` joined), resolved in `scope`; nil when the name is unqualified or the qualifier no class.
+  arguments balanced, `::` joined), its text; nil when the name is unqualified.
   `var?`: the name of a static data member, followed by `[` or nothing; else a function's, followed by `(` or `<`."
-  [scope ^String text ^String nm & [var?]]
+  [^String text ^String nm & [var?]]
   (let [ts (vec (remove str/blank? (str/split (str/trim text) #"\s+")))
         n (count ts)
         ;; (an operator's name its tokens joined: `basic_ostream<char>::operator<<(nullptr_t)`, `operator <<`)
         op-end (fn [k] (when (and (= "operator" (ts k)) (str/starts-with? nm "operator"))
-                         (let [j (first (filter #(= "(" (ts %)) (range (inc k) n)))]
+                         ;; (cpp-explicit-inst-1224: the call operator's own parentheses, `operator ( ) ( int )`, end no name)
+                         (let [j (first (filter #(= "(" (ts %)) (range (if (= nm "operator()") (+ k 2) (inc k)) n)))]
                            ;; (queue 392: a conversion function's name, `operator void *`, compared without its spaces)
                            (when (and j (> j (inc k)) (= (str/replace (subs nm 8) #"\s+" "") (str/join "" (subvec ts (inc k) j)))) j))))
+        names-class? (fn [k] (loop [j (inc k) d 0]
+                               (when (< j n)
+                                 (let [t (ts j) d (cond (= t "<") (inc d) (re-matches #">+" t) (- d (count t)) :else d)]
+                                   (if (pos? d) (recur (inc j) d) (and (< (inc j) n) (= "::" (ts (inc j)))))))))
         k (first (filter (fn [k] (and (pos? k) (= "::" (ts (dec k)))
                                       (or (op-end k)
                                           ;; (cpp-rt-own4: a destructor's name its two tokens, `valarray<size_t>::~valarray()`,
@@ -8571,7 +8576,9 @@
                                           (and (not var?) (str/starts-with? nm "~") (= "~" (ts k)) (< (+ k 2) n)
                                                (= (subs nm 1) (ts (inc k))) (= "(" (ts (+ k 2))))
                                           (and (= nm (ts k))
-                                               (if var? (or (= k (dec n)) (= "[" (ts (inc k)))) (and (< (inc k) n) (#{"(" "<"} (ts (inc k)))))))))
+                                               (if var? (or (= k (dec n)) (= "[" (ts (inc k)))) (and (< (inc k) n) (#{"(" "<"} (ts (inc k)))))
+                                               ;; (cpp-explicit-inst-1224: `a::b::Q<int>::Q(X)`: the first Q, its arguments and a `::` after it, is the qualifier's)
+                                               (or var? (= "(" (ts (inc k))) (not (names-class? k)))))))
                          (range n)))]
     (when k
       (let [b (loop [j (- k 2) d 0]
@@ -8584,16 +8591,29 @@
                             (re-matches #"[A-Za-z_][A-Za-z0-9_]*" t) (if (and (pos? j) (= "::" (ts (dec j)))) (recur (- j 2) d2) j)
                             :else (inc j)))))
             q (str/join " " (subvec ts b (dec k)))]
-        (when (seq q)
-          (let [t (try (sema/resolve-type scope q) (catch arbace.lang.ExceptionInfo _ nil))]
-            (when (abi/class? (abi/unq t)) (:id (abi/unq t)))))))))
+        (when (seq q) q)))))
+
+(defn- explicit-qualifier
+  "The class that explicit-qualifier-text's qualifier names in `scope`, or nil."
+  [scope text nm & [var?]]
+  (when-let [q (explicit-qualifier-text text nm var?)]
+    (let [t (try (sema/resolve-type scope q) (catch arbace.lang.ExceptionInfo _ nil))]
+      (when (abi/class? (abi/unq t)) (:id (abi/unq t))))))
+
+(defn- explicit-unmatched!
+  "cpp-explicit-inst-1224, the code generator: an explicit instantiation definition `n` of the program's own that defines nothing is refused by
+  name; it had been left out in silence, its name undefined in another file ([temp.explicit]/2)."
+  [n]
+  (when (and (not (sema/checking?)) (not (:_extern n)) (not (sema/header-node? n)))
+    (fail :template "explicit instantiation of '" (str/trim (str (:_text n))) "' matches no template declaration")))
 
 (defn- explicit-inst-mark!
   "queue 367, the code generator: the function an explicit instantiation definition names emitted weak_odr there (clang's
   GVA_StrongODR), made eager."
   [fid]
   (let [f (sema/fnd fid)]
-    (when (and f (not (:explicit-inst f)) (not (:deleted f)))
+    ;; (cpp-explicit-inst-1224: of an explicit specialization it has no effect, [temp.explicit]/13: had made `template<> int s(int) {...}` weak)
+    (when (and f (not (:explicit-inst f)) (not (:deleted f)) (not (:cx-espec f)) (not (:spec-member f)))
       (upd-fn! fid #(-> % (assoc :explicit-inst true) (dissoc :lazy :extern-inst)))
       (swap! sema/*order* conj [:fn fid]))))
 
@@ -8623,8 +8643,9 @@
         qc (when qcid (abi/cls qcid))
         ctor? (and qc (= fname (:name qc)))
         ;; the written template arguments after the name: `f<int, int, char>`
+        ;; (cpp-explicit-inst-1224: a constructor template's has none, `Q<short>::Q(int *)`: its class's had been taken)
         targs (let [m (re-matcher (re-pattern (str "(?<![A-Za-z0-9_])" (java.util.regex.Pattern/quote fname) "\\s*<")) text)]
-                (when (.find m)
+                (when (and (.find m) (or (sema/checking?) (not ctor?)))
                   (let [i (.start m) b (dec (.end m))]
                     (loop [j (inc b) d 1]
                       (when (< j (count text))
@@ -8638,11 +8659,22 @@
         fts (or (:_ftype n) (:_fctype n))
         ft (or (try (dissoc (abi/unq (sema/resolve-type scope fts)) :cq) (catch arbace.lang.ExceptionInfo _ nil))
                (when qc (try (dissoc (abi/unq (sema/resolve-type (:scope qc) fts)) :cq) (catch arbace.lang.ExceptionInfo _ nil))))
-        es (if qc
+        ;; (cpp-explicit-inst-1224, the code generator: a namespace's, `template int n::g(int);`, found there, its parameters' types too)
+        nses (when (and (not qc) (not (sema/checking?)))
+               (when-let [q (explicit-qualifier-text text fname)]
+                 (when (re-matches #"[A-Za-z_]\w*( :: [A-Za-z_]\w*)*" q)
+                   (try (let [ps (vec (str/split q #" :: "))]
+                          (if (str/starts-with? fname "operator") ; (`operator<` is no template-id)
+                            (when-let [h (some #(when (= :ns (:e %)) (:scope %)) (sema/lookup-qualified scope ps))] (#'sema/find-here h fname))
+                            (sema/lookup-qualified scope (conj ps fname))))
+                        (catch arbace.lang.ExceptionInfo _ nil)))))
+        ft (or ft (when-let [ns-scope (some #(when (= :tmpl (:e %)) (:scope (tmpl (:id %)))) nses)]
+                    (try (dissoc (abi/unq (sema/resolve-type ns-scope fts)) :cq) (catch arbace.lang.ExceptionInfo _ nil))))
+        es (if (seq nses) nses (if qc
              (if ctor?
                (for [tid (:ctor-tmpls qc)] {:e :tmpl :tk :fn :id tid})
                (seq (.get ^java.util.HashMap (:names (:scope qc)) fname)))
-             (try (sema/lookup scope fname) (catch arbace.lang.ExceptionInfo _ nil)))
+             (try (sema/lookup scope fname) (catch arbace.lang.ExceptionInfo _ nil))))
         ;; (queue 392: a member that is no template and whose type matches is chosen before any template's specialization
         ;; when no template arguments are written, clang's ActOnExplicitInstantiation's NonTemplateMatch ([temp.explicit]/4 with
         ;; [over.match.best]/2.4's preference): misc-inst.cc's `template string& string::replace(iterator, iterator, char*,
@@ -8661,8 +8693,16 @@
                                                  (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps ft)))
                                                  ;; (and its cv-qualifier: c++17/string-inst.cc's `template char*
                                                  ;; basic_string<char>::data() noexcept;`, not data() const)
-                                                 (or ctor? (= (boolean (:cq g)) (boolean (re-find #"\)\s*const\b[^()]*$" (str fts))))))))
+                                                 (or ctor? (= (boolean (:cq g)) (boolean (re-find #"\)\s*const\b[^()]*$" (str fts)))))
+                                                 ;; (cpp-explicit-inst-1224: and its ref-qualifier, `f() &` beside `f() &&`)
+                                                 (or ctor? (sema/checking?) (= (:refq g) (sema/method-refq (str fts)))))))
                                  (concat (:ctors qc) (:methods qc))))))
+        ;; (cpp-explicit-inst-1224, the code generator: a conversion function template's, `template Q<int>::operator long() const;`)
+        cvt (when (and qc ft (not (sema/checking?)) (empty? ms) (seq (:conv-tmpls qc)))
+              (when-let [[_ t] (re-matches #"(?s)operator\s+(.*\S)\s*" fname)]
+                (try (sema/resolve-type (:scope qc) t) (catch arbace.lang.ExceptionInfo _ nil))))
+        es (if cvt (for [tid (:conv-tmpls qc)] {:e :tmpl :tk :fn :id tid}) es)
+        ft (if cvt (assoc ft :ret cvt) ft)
         doubt (atom false)
         ;; (cpp-read, 2026-11-24, the checker: [dcl.spec.auto.general]/13 as for an explicit specialization, cpp1y/auto-fn10.C's
         ;; `template char f<char>(char);` of `auto f(T)`)
@@ -8763,7 +8803,7 @@
                   found)]
     (if (= 1 (count found))
       (let [[t args] (first found)
-            fid (try (instantiate-fn (:id t) args) (catch arbace.lang.ExceptionInfo _ nil))
+            fid (try (instantiate-fn (:id t) args) (catch arbace.lang.ExceptionInfo x (when (and (not (sema/checking?)) (not (:_extern n)) (not (sema/header-node? n))) (throw x)) nil))
             f (when fid (sema/fnd fid))]
         (if (sema/checking?)
           (when (:lazy f)
@@ -8772,8 +8812,9 @@
           (when fid (explicit-inst-mark! fid))))
       ;; (queue 367: a member that is no template, `template void X<int>::f(int);`: its class's member of that name and
       ;; parameter types)
-      (when (and qc (empty? found) ft (abi/fn? ft))
-        (when (= 1 (count ms)) (explicit-inst-mark! (first ms))))))))
+      (if (and qc (empty? found) ft (abi/fn? ft) (= 1 (count ms)))
+        (explicit-inst-mark! (first ms))
+        (explicit-unmatched! n))))))
 
 (defn- constraint-spelling
   "CP300 (a), [temp.over.link]/7: a function template's constraints as written (its type-constraints, its requires-clause,
@@ -9538,6 +9579,7 @@
         (when (and (not (:_extern n)) (not (:_fname n)) (not (sema/checking?)))
           (when-let [[_ nm ps] (re-find #"::\s*([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*$" (str (:_text n)))]
             (explicit-fn-instantiation! scope (assoc n :_fname nm :_fctype (str "void (" ps ")")))))
+        (let [did (atom false)]
         ;; (queue 367, the code generator: a static data member's, `template const unsigned long rope<char>::_S_min_len[N];`:
         ;; defined here, weak_odr)
         (when (System/getenv "CPP_EXPLICIT_TRACE") (binding [*out* *err*] (println "explicit instantiation decl" (pr-str (:_text n)) (:_fname n) (:_ftype n))))
@@ -9546,6 +9588,7 @@
           (when-let [[_ nm] (re-find #"::\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)?$" (str (:_text n)))]
             (when-let [cid (explicit-qualifier scope (str (:_text n)) nm true)]
               (when-let [vid (some #(when (= nm (:name (sema/var* %))) %) (:statics (abi/cls cid)))]
+                (reset! did true)
                 (upd-var! vid assoc :explicit-inst-req true)
                 (when-not (:defined (sema/var* vid)) (upd-var! vid assoc :pending-def true))))))
         ;; (cpp-narrow-targs-1224, the checker: a class's, `template struct P<2>;`, its arguments)
@@ -9575,8 +9618,12 @@
               (try (let [t (tmpl tid)
                          args (complete-args t (resolve-args scope t (first (ct/template-args ts (+ 2 i))) true))]
                      (when (and args (not (dependent? args)))
-                       (let [vid (var-template-inst t args)] (when-not (sema/checking?) (upd-var! vid assoc :explicit-inst true)))))
-                   (catch arbace.lang.ExceptionInfo _ nil)))))
+                       (let [vid (var-template-inst t args)] (when-not (sema/checking?) (reset! did true) (upd-var! vid assoc :explicit-inst true)))))
+                   (catch arbace.lang.ExceptionInfo x (when (and (not (sema/checking?)) (not (sema/header-node? n))) (throw x)) nil)))))
+        ;; (cpp-explicit-inst-1224: neither a class's, a function's, a static member's nor a variable template's)
+        (when (and (not (:_fname n)) (not @did) (not (re-matches #"(?s)\s*(?:class|struct|union)\s.*" (str (:_text n))))
+                   (not (re-find #"::\s*[A-Za-z_][A-Za-z0-9_]*\s*\(.*\)\s*$" (str (:_text n)))))
+          (explicit-unmatched! n)))
         ;; (cpp-sema-tmpl, the checker: [temp.explicit]/3 with [temp.alias]/? , an explicit instantiation's elaborated name is a
         ;; class template's simple-template-id, never an alias template's: `template class AS0<char>;`, GCC's "alias template
         ;; specialization 'AS0<char>' after 'class'"; cpp0x/alias-decl-2.C, alias-decl-10.C)
@@ -10239,7 +10286,7 @@
                      id))
           vars (vec (for [[id v] @sema/*vars*
                           :when (and (= :member-static (:storage v)) (:pending-def v) (not (:explicit-inst v))
-                                     (or (:explicit-inst-req v) (explicit-inst-class? (:of-cls v))))]
+                                     (or (:explicit-inst-req v) (explicit-inst-class? (or (:of-cls v) (:cls (:def-scope v))))))]
                       id))]
       (doseq [id fns] (upd-fn! id assoc :explicit-inst true))
       (doseq [id vars] (upd-var! id assoc :explicit-inst true))
@@ -10468,7 +10515,8 @@
     (when-not (sema/checking?)
       (doseq [:let [tls? (delay (some (fn [[_ v]] (and (:tls v) (= "dynamic" (:tls-kind v)) (:defined v) (not (:pending-def v)))) @sema/*vars*))]
               [id v] @sema/*vars*
-              :when (and (:pending-def v) (not (:extern v)) (not (:constexpr v)) (not (:cg-constexpr v)) (not (sema/implicit-inst? v))
+              ;; (cpp-explicit-inst-1224: a constexpr one too when an explicit instantiation names it)
+              :when (and (:pending-def v) (not (:extern v)) (or (:explicit-inst v) (not (or (:constexpr v) (:cg-constexpr v)))) (not (sema/implicit-inst? v))
                          (or (not (:tls v)) @tls?)
                          (or (:init v) (abi/class? (abi/unq (loop [t (:ty v)] (if (abi/arr? t) (recur (:of t)) t))))))]
         (swap! acc update :vars conj id)))
