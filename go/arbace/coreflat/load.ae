@@ -312,10 +312,12 @@
     ^{:tag int :doc "jumps counts the jumps (cf.br, cf.indirect-br, core.return) loaded so far; sx says that the operation being loaded holds,\nin a value region of its own, a statement that may jump (ci's Loader has the two, queue 680).\n"} jumps
     ^{:tag bool} sx
     ^{:tag (map int64 bool) :doc "labels is the labels loaded so far, gotos the jumps that name one.\n"} labels
-    ^{:tag (slice int64)} gotos))
+    ^{:tag (slice int64)} gotos
+    ^{:tag int :doc "loops and switches are how many of them stand round the operation being loaded.\n"} loops
+    ^{:tag int} switches))
 
-(go/method jumpTo "jumpTo notes a jump to a code: a label's (ci/CLabel and above), else the function's end, a loop's or a switch's.\n" [^{:tag (* cmd)} c ^int64 code]
-  (when (or (< code 0) (> code 3))
+(go/method jumpTo "jumpTo notes a jump to a code that no loop (2, a break, and 3, a continue) nor switch (2) round it takes: it must be a label's.\n" [^{:tag (* cmd)} c ^int64 code]
+  (when (not (or (and (== code 2) (> (+ (.-loops c) (.-switches c)) 0)) (and (== code 3) (> (.-loops c) 0))))
     (set! (.-gotos c) (append (.-gotos c) code))))
 
 (go/method jumpsLand "jumpsLand refuses a jump to a label the command has not: it would end the function.\n" [^{:tag (* cmd)} c ^{:tag (* Op)} o]
@@ -541,21 +543,27 @@
       (case ["scf.scope"]
         (return (lit step :S (.stmts c (aget rs 0)))))
       (case ["scf.loop"]
+        (inc! (.-loops c))
         (let [^ci/I k nil
               ^ci/E st nil]
           (when (> (len (aget rs 0)) 0)
             (set! k (.valueI c (aget rs 0))))
           (when (> (len (aget rs 1)) 0)
             (set! st (runAll (.inner c (block (aget rs 1))))))
-          (return (lit step :S (ci/NewLoop k st (.stmts c (aget rs 2)) (!= (attrI o "post") 0))))))
+          (let [b (.stmts c (aget rs 2))]
+            (dec! (.-loops c))
+            (return (lit step :S (ci/NewLoop k st b (!= (attrI o "post") 0)))))))
       (case ["scf.switch"]
+        (inc! (.-switches c))
         (let [cases (lit (slice ci/Case))]
           (range [_ q (assert Vec (.val o "cases"))]
             (let [v (assert Vec q)]
               (.jumpTo c (assert int64 (aget v 2)))
               (set! cases (append cases (lit ci/Case :Lo (assert int64 (aget v 0)) :Hi (assert int64 (aget v 1)) :Code (conv ci/Ctl (assert int64 (aget v 2))))))))
           (.jumpTo c (attrI o "default"))
-          (return (lit step :S (ci/NewSwitch (.ri c (aget (.-Args o) 0)) (!= (attrI o "unsigned") 0) cases (conv ci/Ctl (attrI o "default")) (.stmts c (aget rs 0)))))))
+          (let [b (.stmts c (aget rs 0))]
+            (dec! (.-switches c))
+            (return (lit step :S (ci/NewSwitch (.ri c (aget (.-Args o) 0)) (!= (attrI o "unsigned") 0) cases (conv ci/Ctl (attrI o "default")) b))))))
       (case ["core.call" "core.call-indirect"]
         (return (.call c o)))
       (case ["core.return"]
@@ -633,11 +641,15 @@
           (let [^any m nil]
             (when (!= marks nil)
               (set! m (aget marks i)))
+            (when (and (== j (len args)) (!= m (conv any (conv Kw "pack"))))
+              (fail "%s: %d operands, %d arguments" (.-Name o) (len args) n))
             (switch
               (case [(== m (conv any (conv Kw "pack")))]
                 (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \p))))
               (case [(!= m nil)]
-                (let [v (assert Vec m)]
+                (let [(values v ok) (assert Vec m)]
+                  (when (or (not ok) (!= (len v) 2) (!= (aget v 0) (conv any (conv Kw "m"))))
+                    (fail "%s: an argument's mark of no kind %v" (.-Name o) m))
                   (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \m :I (.ri c (aget args j)) :Size (conv uint64 (assert int64 (aget v 1))))))
                   (inc! j)))
               (default

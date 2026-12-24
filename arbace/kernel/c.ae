@@ -242,19 +242,28 @@
   [{:keys [forms]} & [mx]]
   (let [out (ArrayList.) shapes (HashMap.) named (HashMap.) mx (long (or mx 20))
         labels (HashMap.) jumps (ArrayList.) ; the labels a command's code has, and its jumps to a label
-        jump! (fn [op code] (when (and (integer? code) (or (>= (long code) 16) (not (<= 0 (long code) 3)))) (.add jumps [op code])))
         no! (fn [op & why] (.add out (str (k/op-name op) (when-let [i (:id (k/op-opts op))] (str " (id " i ")")) ": " (apply str why))))
-        walk (fn walk [op top?]
+        ;; 2 is a break, 3 a continue: a loop's, and 2 a switch's; no other code but a label's is a jump's
+        jump! (fn [op code in] (when-not (or (and (= 2 code) in) (and (= 3 code) (= :loop in))) (.add jumps [op code])))
+        ;; a call's marks, each of an argument: nil, [:m SIZE] an aggregate's, or :pack, which takes no operand
+        marks! (fn [op nm ms n]
+                 (doseq [m ms :when (not (or (nil? m) (= :pack m) (and (vector? m) (= 2 (count m)) (= :m (first m)) (integer? (second m)))))]
+                   (no! op "an argument's mark of no kind " (k/pr-data m)))
+                 (when (and ms (not= n (count (remove #{:pack} ms)))) (no! op n " operands, " (count (remove #{:pack} ms)) " arguments")))
+        walk (fn walk [op top? in]
                (when (< (.size out) mx)
                  (let [o (k/op-opts op) nm (k/op-name op) as (:attrs o) rs (:regions o)
                        kk [nm (:type o) (keys as) (when (= 'num.conv nm) (:round as)) (when (= 'num.int nm) (when (#{"neg" "bnot"} (:op as)) (:op as)))
                            (when (= 'num.float nm) (:op as)) (:volatile as) top?]
+                       in (case nm scf.loop :loop scf.switch (or in :switch) in)
                        sh (or (.get shapes kk) (let [s (op-shape nm (:type o) as top?)] (.put shapes kk s) s))]
                    (doseq [x (keys o) :when (not (op-keys x))] (no! op "the key " x))
                    (case nm
                      cf.label (.put labels (:label as) true)
-                     cf.br (jump! op (:label as))
-                     scf.switch (do (doseq [cs (:cases as)] (jump! op (peek cs))) (jump! op (:default as)))
+                     cf.br (jump! op (:label as) in)
+                     scf.switch (do (doseq [cs (:cases as)] (jump! op (peek cs) in)) (jump! op (:default as) in))
+                     core.call (marks! op nm (:args as) (count (second (:type o))))
+                     core.call-indirect (marks! op nm (:args as) (dec (count (second (:type o)))))
                      nil)
                    (if (string? sh)
                      (no! op sh)
@@ -268,11 +277,11 @@
                          (when-not (some #(= (count rs) %) (:regions sh)) (no! op (count rs) " regions"))))
                    (doseq [r rs]
                      (when (next (rest r)) (no! op "a region of " (count (rest r)) " blocks"))
-                     (doseq [b (rest r) x (k/block-ops b)] (walk x false))))))]
+                     (doseq [b (rest r) x (k/block-ops b)] (walk x false in))))))]
     (doseq [op forms :while (< (.size out) mx)]
       (.clear labels) (.clear jumps)
       (if (k/op? op)
-        (do (walk op true) (doseq [[j code] jumps :when (not (.get labels code))] (no! j "a jump to " code ", no label of its code")))
+        (do (walk op true nil) (doseq [[j code] jumps :when (not (.get labels code))] (no! j "a jump to " code ", no label of its code")))
         (.add out (str "a form of the unit's top that is no operation: " (k/pr-data op)))))
     (vec (take mx out))))
 
