@@ -1571,7 +1571,7 @@
   [body]
   (vec (mapcat (fn mt [m]
                  (cond
-                   (and (seq? m) (= 'c/static-assert (first m))) []
+                   (and (seq? m) (#{'c/static-assert 'c/pragma} (first m))) []
                    (and (seq? m) (= 'c/bits (first m))) [(second m)]
                    (and (seq? m) (= 'c/group (first m)))
                    (let [base (second m)]
@@ -3065,6 +3065,67 @@
             (throw (ex-info (str "the wide builtins: held's :w result is not (wld W TMP): " (pr-str n)) {})))]
     [es n (list 'adds (nth n 2) (list 'i (case (second n) "q80" 9 "d32" 3 "d64" 7 15)) 1)]))
 
+;; llvm-direct-cures-1223: __builtin_issignaling as gcc 15.2 expands it (gcc/builtins.cc 2821-3100, expand_builtin_issignaling;
+;; fold-const-call.cc's CFN_BUILT_IN_ISSIGNALING folds a constant): by the value's bits alone, the operand evaluated once and no
+;; exception raised. IEEE single, double and half ((b ^ quiet) & ~sign) >u (exponent and quiet bit), here on the double ci holds
+;; (crt's widening keeps a signaling NaN's fraction above the double's low bits); x87's extended as gcc's runs answer (the pinned
+;; gcc 15.2 at -O0 and -O2 over 60 encodings, test/c/run/builtin-issignaling.c): an exponent other than 0 and the integer bit
+;; clear (a pseudo-NaN, a pseudo-infinity, an unnormal: x87's invalid operands), or the exponent all ones and
+;; (mantissa ^ bit 62) >u 0xC000000000000000 (the integer bit set, the quiet bit clear, some other bit set); binary128
+;; ((hi ^ bit 47) | (lo != 0)) & ~sign >u 0x7fff800000000000; a decimal's six bits below the sign all set.
+(defn- snan-bits?
+  "Is the value of wide type w (\"f64\" for ci's double, \"q80\", \"q128\", \"dN\") with bits b (a BigInteger, the format's
+  bytes little-endian) a signaling NaN, as gcc's expansion decides?"
+  [^String w ^BigInteger b]
+  (let [u64 (fn [^BigInteger x ^long sh] (.and (.shiftRight x (int sh)) (biginteger 0xffffffffffffffff)))
+        gtu (fn [^BigInteger x ^String v] (pos? (.compareTo x (BigInteger. v 16))))]
+    (case w
+      "f64" (gtu (.and (.flipBit (u64 b 0) 51) (BigInteger. "7fffffffffffffff" 16)) "7ff8000000000000")
+      "q80" (let [e (bit-and (.longValue (.shiftRight b 64)) 0x7fff) m (u64 b 0)]
+              (and (not= 0 e) (or (not (.testBit m 63)) (and (= 0x7fff e) (gtu (.flipBit m 62) "c000000000000000")))))
+      "q128" (gtu (.and (.or (.flipBit (u64 b 64) 47) (if (zero? (.signum (u64 b 0))) BigInteger/ZERO BigInteger/ONE))
+                        (BigInteger. "7fffffffffffffff" 16))
+                  "7fff800000000000")
+      (let [n (case w "d32" 32 64) hi (if (= w "d128") (u64 b 64) (u64 b 0)) v (.shiftLeft (biginteger 0x3f) (int (- n 7)))]
+        (= (.and hi v) v)))))
+
+(defn- issignaling-node
+  "__builtin_issignaling of the one argument (an int): a constant folded, else the operand held once and its bits read."
+  [args]
+  (when-not (= 1 (count args)) (refuse :builder "__builtin_issignaling of other than one argument"))
+  (let [x (ex (first args)) t (unq (:t x)) n (:n x)
+        u (fn [v] (list 'i (.longValue (BigInteger. ^String v 16))))
+        bin (fn [o a b] (list 'bin o "u64" a b))
+        gtu (fn [a v] (list 'cmp "gt" "u64" a (u v)))
+        res (fn [nd] {:k :i :t chk/t-int :n nd})]
+    (case (:k x)
+      :f (if (and (seq? n) (= 'f (first n)))
+           (res (list 'i (if (snan-bits? "f64" (.and (biginteger (second n)) (biginteger 0xffffffffffffffff))) 1 0)))
+           (let [m (frame-temp chk/t-double) b (list 'ld "u64" m)]
+             (res (list 'seq [(list 'ef (list 'fst "f64" m n))]
+                        (gtu (bin "and" (bin "xor" b (u "8000000000000")) (u "7fffffffffffffff")) "7ff8000000000000")))))
+      :w (let [w (wty t)]
+           (when-not (#{"q80" "q128" "d32" "d64" "d128"} w) (refuse :builder "__builtin_issignaling of " (chk/tstr t)))
+           (if (and (seq? n) (= 'w (first n)) (string? (nth n 2 nil)) (str/starts-with? (nth n 2) "0x"))
+             (res (list 'i (if (snan-bits? w (BigInteger. ^String (subs (nth n 2) 2) 16)) 1 0)))
+             (let [[es h] (held x)
+                   tmp (nth (:n h) 2)
+                   at (fn [^long o ^String ty] (list 'ld ty (if (zero? o) tmp (list 'adds tmp (list 'i o) 1))))]
+               (res (list 'seq es
+                          (case w
+                            "q80" (let [e (bin "and" (at 8 "u16") (u "7fff")) m (at 0 "u64")]
+                                    (list 'and (list 'cmp "ne" "u64" e '(i 0))
+                                          (list 'or (list 'cmp "lt" "u64" m (u "8000000000000000"))
+                                                (list 'and (list 'cmp "eq" "u64" e (u "7fff"))
+                                                      (gtu (bin "xor" m (u "4000000000000000")) "c000000000000000")))))
+                            "q128" (gtu (bin "and" (bin "or" (bin "xor" (at 8 "u64") (u "800000000000"))
+                                                        (list 'cmp "ne" "u64" (at 0 "u64") '(i 0)))
+                                             (u "7fffffffffffffff"))
+                                        "7fff800000000000")
+                            (let [[o ty v] (case w "d32" [0 "u32" "7e000000"] "d64" [0 "u64" "7e00000000000000"] [8 "u64" "7e00000000000000"])]
+                              (list 'cmp "eq" "u64" (bin "and" (at o ty) (u v)) (u v)))))))))
+      (refuse :builder "__builtin_issignaling of " (chk/tstr t)))))
+
 (defn- builtin-call
   "A call of a builtin by name, or nil when it is an ordinary call."
   [^String nm args r]
@@ -3138,6 +3199,7 @@
                               ("__builtin_isfinite" "__builtin_finite") (list 'and (list 'lnot nan) (list 'lnot inf))
                               "__builtin_signbit" neg))}))
     (case nm
+      "__builtin_issignaling" (issignaling-node args)
       ("__builtin_expect" "__builtin_expect_with_probability")
       ;; its other arguments evaluated too (pr85156: __builtin_expect(c, z++))
       (seq-node (mapv #(effect (ex %)) (rest args)) (conv (ex (first args)) t))

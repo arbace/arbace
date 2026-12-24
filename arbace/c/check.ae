@@ -19,7 +19,8 @@
   {:k :bitint :n N :u bool}, {:k :complex :of T}, {:k :ptr :to T}, {:k :array :of T :n N-or-nil :vla bool},
   {:k :fn :ret T :params [T] :variadic bool :proto bool}, {:k :struct|:union|:enum :rec R} (R a mutable
   record of the tag: its members, layout, completeness), {:k :nullptr}, {:k :invalid}; qualifiers in :q."
-  (:require [arbace.string :as str])
+  (:require [arbace.repr.c.pp :as pp]
+            [arbace.string :as str])
   (:import (java.util ArrayList HashMap HashSet IdentityHashMap)))
 
 (set! *warn-on-reflection* true)
@@ -1609,6 +1610,8 @@
   (vec (mapcat
          (fn [m]
            (cond
+             ;; c-silent-3-1223: the state changes there, for the structure's own layout at its `}` and for what follows
+             (and (seq? m) (= 'c/pragma (first m))) (do (pragma-pack! m) [])
              (and (seq? m) (= 'c/static-assert (first m))) (do ((resolve 'arbace.c.check/check-decl) m) [])
              (and (seq? m) (= 'c/bits (first m)))
              ;; c-silent-2-1223: a nameless bit-field's own `aligned` moves it and what follows, as a named one's; it was dropped
@@ -1761,8 +1764,14 @@
             ms (member-forms body)
             _ (attr-args! fm)
             _ (when (contains? fm :c/alignas) (exi (:c/alignas fm)))
+            ;; c-silent-3-1223: C23's attributes after the `}` are the specifiers' type's, of which gcc aligns a variant (`struct { char a; }
+            ;; [[gnu::aligned(8)]]` of size 1 and alignment 8, the tag's own 1) and packs nothing
+            {gnu true std false} (group-by #(and (seq? %) (= '__attribute__ (first %))) (:c/end-attrs fm))
+            std (attr-items (vec std))
             ;; (none that stands before `struct` in a declaration without a declarator, :c/decl-attrs: gcc 15.2 ignores it; c-silent-2-1223)
-            as (apply attrs-of (dissoc fm :c/decl-attrs) all-attr-keys)
+            as (concat (apply attrs-of (assoc (dissoc fm :c/decl-attrs) :c/end-attrs (vec gnu)) all-attr-keys)
+                       (remove #(#{"packed" "aligned"} (first %)) std))
+            tal (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) std))
             ;; after-tag 419: a definition's scalar_storage_order, wherever it stands (after the keyword, after the `}`)
             _ (sso-attr! as)
             packed (some #(= "packed" (first %)) as)
@@ -1774,7 +1783,7 @@
         ;; the 244 request: GNU's ms_struct (gcc_struct the default here; of the two the first written wins, gcc ignoring the
         ;; other as incompatible)
         (.put r :ms (= "ms_struct" (some #(#{"ms_struct" "gcc_struct"} (first %)) as)))
-        ;; CS290 (a): the pack state as it is now (a statement-level #pragma pack changes it inside a body)
+        ;; CS290 (a): the pack state as it is now, at the `}` (a #pragma pack inside a body, or among the members, changes it)
         (let [pk (:pack @(cx :pack-state))]
           (when pk (feat! :cc-attr-layout))
           (layout! r ms kind packed pk))
@@ -1803,7 +1812,7 @@
               (and (:bits m) (zero? (long (:bits m)))) nil ; no place of its own
               (:bits m) (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " @" (+ (* 8 (long (:off m))) (long (:bitoff m))) " " (:bits m) " " (tstr (:t m))))
               :else (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " " (:off m) " - " (tstr (:t m))))))
-          t)))))
+          (if tal (assoc t :talign tal) t))))))
 
 (defn- enum-type-of
   "gcc's compatible type of an enumerated type from its values (§12.3). Wider than int: gcc 15.2's c-decl.cc finish_enum
@@ -3412,6 +3421,19 @@
       (res t-int :v (when x (cond (str/includes? b "isinf") (if (Double/isInfinite x) 1 0)
                                   (str/includes? b "isnan") (if (Double/isNaN x) 1 0)
                                   :else (if (or (Double/isInfinite x) (Double/isNaN x)) 0 1)))))
+    ;; llvm-direct-cures-1223 (ad027's reading): the type-generic isnan and issignaling of a constant, folded as gcc folds them
+    ;; (fold_builtin_classify, fold-const-call.cc), so a file-scope array's bound may use them: a signaling NaN of a nans builtin
+    ;; of a tag real_nan reads (its :snan-const; another tag's call is no constant to gcc, a80665d's F2) is a NaN and signaling,
+    ;; and cast to another real type a quiet one (:snan-conv, F3); a number by its value (the checker's NaN values are quiet
+    ;; ones: nan's, nan-payload's); an operand hiding a side effect, or of no value, is no constant (computed at run time,
+    ;; issignaling-node's)
+    ("__builtin_isnan" "__builtin_issignaling")
+    (let [r0 (first ras) v (:v r0) sig (= b "__builtin_issignaling")]
+      (res t-int :v (when (and (= 1 (count ras)) (not (:eff r0)))
+                      (cond (or (:snan-const r0) (= :same (:snan-conv r0))) 1
+                            (= :quiet (:snan-conv r0)) (if sig 0 1)
+                            (:ld r0) 0
+                            (number? v) (if (and (not sig) (Double/isNaN (double v))) 1 0)))))
     ;; item 359's round A (decision 86, gcc 15.2's answers data/885q n11 to n17, 111 to 117): the comparison macros' builtins over
     ;; two constants, as builtins.cc's fold_builtin_unordered_cmp folds them when the call is built (fold_build_call_array_loc):
     ;; each operand converted to the wider real type (an integer to the real one's), isunordered 1 when either is a NaN, else 0;
@@ -4606,6 +4628,11 @@
                                                   ;; 838: a pointer's value as an integer is no integer constant expression (6.6p8)
                                                   :nice (or (:nice r) (and (int-type? ut) (some? (pv-of r))))
                                                   :vla-expr (:vla-expr r) :ld ld :nfp (or (:nfp r) (float-type? (unq (:t r))))
+                                                  ;; llvm-direct-cures-1223 (a80665d's F3): a constant signaling NaN cast to a
+                                                  ;; real binary type, for the classifiers' fold alone: to its own type still
+                                                  ;; signaling (:same), to another quieted (:quiet, gcc's real_convert)
+                                                  :snan-conv (when (and (:snan-const r) (#{:float :double :ldouble} (:k ut)))
+                                                               (if (= (:k ut) (:snan r)) :same :quiet))
                                                   :fixov (or (:fixov r) (fix-overflow? (if (and (:ld r) (int-type? ut)) (:ld r) (:v r)) t)))
                                              cv) r))))
             sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
@@ -5998,13 +6025,7 @@
     ;; gcc, so built as the attribute's (429); default too (queue 870); big-endian, or anything else, refused
     (when-let [[_ p] (re-find #"^\s*(?:#\s*pragma\s+)?(weak|redefine_extname|scalar_storage_order(?!\s+(?:default|little\s*-\s*endian\b)))\b" t)]
       (unsupported! (str "#pragma " p)))
-    (when (re-find #"\bpack\b" t)
-      (let [n (some-> (re-find #"pack\s*\(\s*(?:push\s*,\s*)?(\d+)" t) second Long/parseLong)]
-        (cond
-          (re-find #"pack\s*\(\s*\)" t) (swap! (cx :pack-state) assoc :pack nil)
-          (re-find #"pop" t) (swap! (cx :pack-state) (fn [s] (let [st (:stack s)] (assoc s :pack (peek st) :stack (if (seq st) (pop st) st)))))
-          n (swap! (cx :pack-state) (fn [s] (assoc (if (re-find #"push" t) (update s :stack (fnil conj []) (:pack s)) s) :pack n)))
-          :else nil)))))
+    (swap! (cx :pack-state) pp/pack-step t)))
 
 (declare check-top)
 
