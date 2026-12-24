@@ -27194,7 +27194,21 @@ compiled ahead has a plain map. A constant that is an empty collection with meta
 refused on the core's road by name, one that contains itself on the JVM too.
 
 **The counts** (2026-12-24, stage 0, the JVM by hand). On the four roads: the second set's seeds 0 to 199, 200 programs, and the first's 0 to 79, 80. On
-the evaluator alone: the second's 1000 to 1499, 500 programs, and the first's 1000 to 1499, 500. FINAL
+the evaluator alone: the second's 1000 to 1499, 500 programs, and the first's 1000 to 1499, 500.
+
+| set, seeds | road | equal | known | refused | unloaded | faults |
+|---|---|---|---|---|---|---|
+| second, 0 to 199 | eval | 189 | 10 | 0 | 1 | 0 |
+| | core, c2j and emit, each | 181 | 16 | 2 | 1 | 0 |
+| first, 0 to 79 | eval | 73 | 6 | 0 | 1 | 0 |
+| | core | 72 | 2 | 5 | 1 | 0 |
+| | c2j and emit, each | 73 | 1 | 5 | 1 | 0 |
+| second, 1000 to 1499 | eval | 477 | 23 | 0 | 0 | 0 |
+| first, 1000 to 1499 | eval | 441 | 43 | 0 | 14 | 2 |
+
+The last row's two are `Math/cbrt` (3 below), drawn no more. Before clj-constants-1224 and the harness's cure, 19 of the second set's first 80 were faults
+on the core's road, and none on the others. The seeds are not all of one tree: the cures came while they ran. The second set's 0 to 79 ran again on
+the roads with a fault; of the first set, its one fault alone (seed 26, now `line-a-long`).
 
 
 **What was found.**
