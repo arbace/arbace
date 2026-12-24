@@ -2,7 +2,7 @@
 
 What a program meets on the core's roads that it would not meet with its language's own compiler: one table a language. The
 detail and the reasons are in [SPEC.md](SPEC.md) at the section named; where this list and the SPEC differ, the SPEC and the
-code win. Written from the text and the code of 2026-12-24 (main b0c139724b). Speed and plans are not here.
+code win. Written from the text and the code of 2026-12-24 (main c7237d8fff). Speed and plans are not here.
 
 **What happens** is one of four words:
 
