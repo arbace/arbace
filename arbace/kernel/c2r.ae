@@ -3836,6 +3836,7 @@
       "place.compound-lit" (compound-lit op args)
       "flat.string" (string-value op)
       "flat.load" (let [p (first args)]
+                    (if (:cval p) (:cval p)
                     (cond (:fnval p) (dissoc p :fnval)
                           ;; a vector loaded only to be indexed: its place, for its lane's (place.index)
                           (and (:p p) (vec-t? (place-r p)) (not (:bit p))
@@ -3843,7 +3844,7 @@
                           {:vplace p}
                           ;; (an aggregate's place kept for a held argument: hold-args)
                           (:p p) (cond-> (read-place p) (and (struct-t? (place-r p)) (not (:rvalue p))) (assoc :from p) (:after p) (assoc :after (:after p)))
-                          :else (machine! :pointer "a load of no place")))
+                          :else (machine! :pointer "a load of no place"))))
       "num.conv" (let [v (first args)]
                    (cond
                      (f80-folded a args) (f80-folded a args)
@@ -3888,7 +3889,7 @@
                       [:vec +] (vec-operand x t)
                       - (nbit-wrap (negate (to-int x t) t) t (own-op op))
                       + x
-                      bit-not (if (some? (:c x)) (lit (wrap-n (.not (biginteger (:c x))) t) t) (nbit-wrap {:e (list '! (:e (to-int x t))) :t t :fx (:fx x)} t (own-op op)))
+                      bit-not (nbit-wrap (if (some? (:c x)) (lit (wrap-n (.not (biginteger (:c x))) t) t) {:e (list '! (:e (to-int x t))) :t t :fx (:fx x)}) t (own-op op))
                       (machine! :operator (str "unary " h)))))
       "num.not" (let [[x] args]
                   (cond
@@ -4533,13 +4534,17 @@
   (let [a (attrs op)
         t (:c.type a)
         r (rtype t)
+        ;; a bit-field's own type's (`(u40){-1}`): its value reduced to it
+        args (if (and (int-t? r) (own-op op)) (mapv #(nbit-wrap (conv % r) r (own-op op)) args) args)
         x (init-list op args 2)
-        init (init-value t r x)]
+        init (init-value t r x)
+        ;; an integer's of one constant is that constant when read (`((unsigned long long){-1}) + 1`: a method asks a typed literal)
+        cval (when (and (int-t? r) (= 1 (count args))) (let [v (conv (first args) r)] (when (and (integer? (:c v)) (not (:fx v))) v)))]
     (if (every? #(= "flat.load" (first %)) (get *cons* (first (results op))))
       ;; (K3-S7) of constants, in a static's initializer (GNU's, the kernel's `(spinlock_t) { .. }`): its literal is constant
       (if (and (nil? (:cname @*f*)) (const-init? x) (not (fault? "static-literal")))
         {:p (init-value t r (bare-addrs x)) :t t :r r :rvalue true :cconst true}
-        (cond-> {:p init :t t :r r :rvalue true :fx (fx-in? x)}
+        (cond-> {:p init :t t :r r :rvalue true :fx (fx-in? x)} cval (assoc :cval cval)
           ;; (SPEC §15.20) of constants in a function too: a block-scope static's initializer (a rate limit's lock)
           (and (const-init? x) (not (fault? "static-literal"))) (assoc :cconst true)))
       (if-let [s (static-lit op t r x)]

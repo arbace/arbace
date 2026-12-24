@@ -10,6 +10,7 @@ static struct s S = {2, -3, 5};
 typedef typeof(S.b + 0) u40;
 typedef typeof(S.i + 0) i40;
 static u40 gu = -1;
+static unsigned long long gn = ~(u40)1;
 static u40 id(u40 x) { return x + 1; }
 static i40 neg(i40 x) { return -x; }
 static int sw(struct s *p) { switch (p->b) { case -1: return 1; case 7: return 2; default: return 3; } }
@@ -40,4 +41,8 @@ int main(void) {
   printf("%d", sw(&s)); s.b = 7; printf("%d", sw(&s)); s.b = 8; printf("%d\n", sw(&s));
   s.b = 1; double d = s.b - 2; printf("d %.0f\n", d); float f = -s.b; printf("f %.0f\n", f);
   printf("chain %llx\n", (unsigned long long)(t = s.b - 3));
+  /* a constant's ~ and -, and a compound literal of the type: 40 bits too */
+  printf("~1 %llx %llx %llx %d %.0f -1 %llx\n", (unsigned long long)~(u40)1, gn, (unsigned long long)(~(u40)1 >> 1), ~(u40)1 == 0xfffffffffe, (double)~(u40)1, (unsigned long long)-(u40)1);
+  printf("literal %llx %llx %llx %lld %llx\n", (unsigned long long)(((u40){-1}) + 1), (unsigned long long)(((u40){-1}) - 1), (unsigned long long)(u40){s.b - 2}, (long long)(((i40){-1}) * 2), ((unsigned long long){-1}) + 1);
+  u40 *q = &(u40){-1}; ++*q; printf("*q %llx\n", (unsigned long long)*q);
   return 0; }

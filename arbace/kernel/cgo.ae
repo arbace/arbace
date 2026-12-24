@@ -2430,7 +2430,13 @@
                                  :ct ct :g (place-g ct)}
                           (:vd x) (assoc :vd (:vd x)))))))))
       core.init-list {:init-list (vec vs) :els (init-els a vs 1) :ct ct}
-      place.compound-lit {:place :clit :meta (cs/undatum (:c.meta a)) :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
+      place.compound-lit (let [g (when (scalar? ct) (place-g ct)) int? (and g (int-g? g) (not (wide-g? g)))
+                               ;; a bit-field's own type's (`(u40){-1}`): its value reduced to it
+                               vs (if (and int? (own-op a)) (mapv #(own-wrap (conv % g) (own-op a)) vs) vs)
+                               ;; an integer's of one constant is that constant when read (`((unsigned long long){-1}) + 1`: Go folds no conversion of it)
+                               v (when (and int? (= 1 (count vs))) (conv (first vs) g))]
+                         {:place :clit :meta (cs/undatum (:c.meta a)) :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)
+                          :cval (when (and v (integer? (:c v)) (empty? (:s v))) v)})
       core.builtin (builtin-value a ct vs)
       core.label-addr (let [c (or (get (:lcodes @*f*) (label-of op)) (machine! "the address of a label of no code"))]
                         (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (if ct (value-g ct) 'int64)))
@@ -2958,8 +2964,9 @@
 (defn- literal-value
   "A compound literal only read: its value, a Go composite literal (or the scalar), no object made."
   [p]
+  (if-let [v (:cval p)] v
   (let [[s e] (init-expr (:init p) (:ct p)) vs (mapv :v (filter :v (node-leaves (init-node (:init p) (:ct p)) (:ct p))))]
-    (merge (merge-flags vs) {:e e :g (:g p) :s (vec s)})))
+    (merge (merge-flags vs) {:e e :g (:g p) :s (vec s)}))))
 
 (defn- size-expr
   "An array's size n (its declarator's form) as Go's int64: a constant, the name of an object in scope, or + - * / % over them
