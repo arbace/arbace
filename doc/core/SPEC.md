@@ -1015,7 +1015,9 @@ options stay below as they were put.
   place) is evaluated whole before the place. cgo binds what `:c.hold` names (`held-operands`) and follows the order in `flat.store`; what it cannot
   hold (an aggregate argument that is Go's own value) is machine. c2r, whose value is one Rust expression, leaves what comes before the
   place to the store as statements (`pend!`): a `:late` value's commas (`value-chain`) and what `:c.hold` needs, an aggregate argument's
-  address among it. An unmarked store beside a call in its place binds the place first
+  address among it. The commas are found below the members and elements of what they leave (`(V (), d).in.q[1].y`) and in the arm a constant
+  condition or _Generic chooses, whose other arm leaves nothing; a volatile structure assigned is not read again, its value what was assigned.
+  Controls: C2R_FAULT `part-element`, `part-arm`, `arm-both`. An unmarked store beside a call in its place binds the place first
   where the value reads what the call may change (`late-read?`). Controls: `store-mark` (cgo_faults and c2r_faults,
   ci-run/assign-order.c), the store raised unmarked in the source's order. cstruct-order.c holds the marks of six stores
   in the kept unit, a bit-field's among them, whose lowering builds the store again and asks the rule of the unit's results.

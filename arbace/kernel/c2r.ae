@@ -2023,7 +2023,7 @@
   (every? (fn [[_ o]] (or (not= "mach.asm" (oname o)) (barrier-asm? o))) (k/all-ops [op])))
 
 
-(declare enclose read-place block-stmts value-of-region value-of-region* effect-region stmt-forms init-value op-value* fold-heads function-uses call-value*
+(declare enclose read-place part-value taken-later fixed-place-form? block-stmts value-of-region value-of-region* effect-region stmt-forms init-value op-value* fold-heads function-uses call-value*
          const-init? bare-addrs compound-lit)
 
 (declare place-of)
@@ -2315,7 +2315,13 @@
                           ;; item 481's last commit: an element of a value's array (:rvalue) a value too; no place op
                           ;; consuming it, read
                           (if (:rvalue (:arr arr))
-                            (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
+                            (let [e (assoc e :rvalue true)
+                                  ;; the element's place of the object read whole and what stands before it, as a member's (place.member)
+                                  of (fn [w] (when (and (seq (:chains @*f*)) (:p w) (vector? (place-r w)) (not (fault? "part-element"))) (op-value* op [{:arr w :fx (:fx w)} i])))
+                                  own (of (:from (:arr arr)))
+                                  after (when-let [[ls w] (:after (:arr arr))] (when-let [w (of w)] [ls (part-value w)]))
+                                  more #(cond-> % own (assoc :from own) after (assoc :after after))]
+                              (more (if (some place-cons (get *cons* (first (results op)))) e (read-place e))))
                             e)))
                       (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 0)) (:ptr (:t arr))))
                       (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 1)) (:ptr (:t i))))
@@ -2334,9 +2340,8 @@
                          um? (= :union (c-union-member (:t v) (get-in (attrs op) [:c.res :name] (get-in (attrs op) [:c.res :member :name]))))
                          _ (when um? (swap! *f* update :union-member (fnil conj []) (dot '_ f)))
                          ;; a structure's member of what a comma or an assignment gives, `(f (), t).in`: taken apart by a held call (hold-args)
-                         after (when (and (seq (:chains @*f*)) (or (:after v) (:stored v)) (struct-t? (place-r {:r mr :t t})))
-                                 (when-let [[ls w] (or (:after v) (when-let [p (:stored v)] [[(list 'let '_ (untyped-e v))] (assoc (read-place p) :from p)]))]
-                                   (let [w (op-value* op [w])] [ls (if (:e w) w (let [p (or (:from w) w)] (cond-> (read-place p) (not (:rvalue p)) (assoc :from p))))])))]
+                         after (when (and (seq (:chains @*f*)) (let [r (place-r {:r mr :t t})] (or (struct-t? r) (vector? r))))
+                                 (when-let [[ls w] (taken-later v)] [ls (part-value (op-value* op [w]))]))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
                        (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr :cap (cap-of (:cap v) cap)) :sbase :bit)
@@ -2586,7 +2591,11 @@
           (part [v] (when-let [o (get *prod* v)]
                       (case (oname o)
                         ("place.member" "place.index") (part (first (operands o)))
+                        ;; (an array member's element, C2R_FAULT part-element: not)
+                        "flat.decay" (when-not (fault? "part-element") (part (first (operands o))))
                         "scf.comma" (cons (:id (k/op-opts o)) (part (yielded (last (regions o)))))
+                        ;; the arm a constant condition or _Generic chooses, `(1 ? (f (), t) : u).x`; C2R_FAULT part-arm: not
+                        ("scf.if" "core.generic" "scf.stmt-expr") (when-not (fault? "part-arm") (mapcat #(part (yielded %)) (regions o)))
                         ;; a structure assigned, `(t = u).x`: made before the place, its object read again
                         "flat.store" (when-not (fault? "store-part") [(:id (k/op-opts o))])
                         nil)))
@@ -2718,6 +2727,27 @@
           [(list 'let t (untyped-e ro)) (assoc cv :real-op ro2 :real-e (:e cv))])
         [(list 'let t (untyped-e v)) (-> v (dissoc :real-op :real-e) (assoc :e t :fx false))]))))
 
+(defn- taken-later
+  "[statements value] of the structure's value v that a held call takes apart (hold-args), or nil when nothing stands before it: its
+  commas' statements (:after) and a structure assigned (:stored, `f (t = u)`: assigned now, t read at the call)."
+  [v]
+  (loop [ls [] v v]
+    (if-let [[more w] (:after v)]
+      (recur (into ls more) w)
+      (if-let [p (and (struct-t? (:t v)) (not (fault? "store-part")) (:stored v))]
+        (do (when-not (fixed-place-form? (:p p)) (machine! :shape "a structure assigned at a computed place, a held call's argument"))
+            [(conj ls (list 'let '_ (untyped-e v))) (assoc (read-place p) :from p)])
+        (when (seq ls) [ls v])))))
+
+(defn- part-value
+  "A part w (op-value*'s) of an object a held call takes later (:after's): a value as it is, an array's place its object's, another place read,
+  its place kept (:from)."
+  [w]
+  (let [p (or (:from w) w)]
+    (cond (:e w) w
+          (vector? (place-r p)) p
+          :else (cond-> (read-place p) (not (:rvalue p)) (assoc :from p)))))
+
 (defn- hold-place
   "The place p with its address computed now and bound, to be read later: [bindings place]. A value's member (`f ().x`) is a value
   bound. A place whose form reads nothing is itself."
@@ -2738,7 +2768,7 @@
   [op args callee?]
   (let [n (count args) out (java.util.ArrayList.) xs (object-array args)
         hold (fn [i]
-               (let [x (loop [x (nth args i)] (if-let [[ls v] (:after x)] (do (doseq [l ls] (.add out l)) (recur v)) x))]
+               (let [x (nth args i) x (if-let [[ls v] (taken-later x)] (do (doseq [l ls] (.add out l)) v) x)]
                  (aset xs i x)
                  (cond (or (some? (:c x)) (:str x) (:caddr x)) nil
                        ;; a function a pointer names (`(*fp) ()`): the pointer's value
@@ -2747,10 +2777,6 @@
                                        (doseq [l ls] (.add out l)) (aset xs i p))
                        (and (struct-t? (:t x)) (:from x) (not (:vol (:from x))))
                        (let [[ls p] (hold-place (:from x))] (doseq [l ls] (.add out l)) (aset xs i (read-place p)))
-                       ;; `f (t = u)`: assigned now, t read at the call
-                       (and (struct-t? (:t x)) (:stored x) (not (fault? "store-part")))
-                       (do (when-not (fixed-place-form? (:p (:stored x))) (machine! :shape "a structure assigned at a computed place, a held call's argument"))
-                           (.add out (list 'let '_ (untyped-e x))) (aset xs i (read-place (:stored x))))
                        :else (let [[l v] (bind-value x true)] (.add out l) (aset xs i v)))))]
     (doseq [i (if callee? (cons 0 (reverse (range 1 n))) (reverse (range n)))] (hold i))
     [(vec out) (vec xs)]))
@@ -2783,9 +2809,19 @@
             args (if (:p own-a) (assoc (vec args) 0 (if (vector? (place-r own-a)) {:arr own-a :fx (:fx own-a)} own-a)) args)
             p0 (op-value* op args) own (when (:p (:from p0)) (:from p0)) p (or own p0) [ls p] (if (:p p) (hold-place p) (let [[l v] (bind-value p true)] [[l] v]))] (pend! sid ls) (if (and own (:e p0)) (read-place p) p))
       ("flat.store" "flat.update")
-      (let [[ls p] (assign-first op args)]
-        (pend! sid ls)
-        (cond-> (read-place p) (struct-t? (place-r p)) (assoc :from p)))
+      (if (and (= n "flat.store") (:p (first args)) (struct-t? (place-r (first args))) (:vol (first args)))
+        ;; a volatile structure is not read again: its value is what was assigned
+        (let [[p v] args at (fn [p] (if (fixed-place-form? (:p p)) [nil p] (bind-place p true)))
+              fx (:fx v)
+              [b p] (if fx [nil p] (at p))
+              [l v] (bind-value v true)
+              [b2 p] (if fx (at p) [nil p])
+              [ls _] (assign-first op [p v])]
+          (pend! sid (into [b l b2] ls))
+          (dissoc v :from :stored :after))
+        (let [[ls p] (assign-first op args)]
+          (pend! sid ls)
+          (cond-> (read-place p) (struct-t? (place-r p)) (assoc :from p))))
       (let [[l v] (bind-value (op-value* op args) true)] (pend! sid [l]) v))))
 
 (defn- fixed-place-form?
@@ -3925,8 +3961,18 @@
                                     {:e (cnd x) :t 'bool :fx (:fx x)}
                                     (regions op)))
       "scf.if" (let [[c] args t (scalar-t (:c.type a))
-                     [s1 v1] (value-of-region (first (regions op)))
-                     [s2 v2] (value-of-region (second (regions op)))
+                     ;; an arm that leaves its statements to a store (chain-of) is the one a constant condition chooses: the other, never
+                     ;; evaluated, leaves none. C2R_FAULT arm-both: both do
+                     chains (:chains @*f*)
+                     arm-of (fn [i] (let [out? (and (seq chains) (some? (:c c)) (= (= i 0) (zero? (compare (:c c) 0))) (not (fault? "arm-both")))
+                                          _ (when out? (swap! *f* assoc :chains nil))
+                                          r (value-of-region (nth (regions op) i))]
+                                      (when out? (swap! *f* assoc :chains chains))
+                                      r))
+                     _ (when (and (seq chains) (nil? (:c c)) (some #(contains? chains (:id (k/op-opts (first %)))) (mapcat facts/walk (regions op))))
+                         (machine! :shape "a comma in the arm of a condition of no constant, left to a store"))
+                     [s1 v1] (arm-of 0)
+                     [s2 v2] (arm-of 1)
                      ;; a structure's of a constant condition: the arm it chooses, for a held call (hold-args)
                      arm (when (and (struct-t? t) (some? (:c c))) (let [[s v] (if (zero? (compare (:c c) 0)) [s2 v2] [s1 v1])] (if (seq s) {:after [s v]} (select-keys v [:from :stored :after]))))
                      v1 (block-expr s1 (conv v1 t)) v2 (block-expr s2 (conv v2 t))
@@ -3984,10 +4030,12 @@
       "core.va-arg" (va-arg-place op (first args))
       "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place"))
                                        ;; a structure's as a call's argument: the object is read again by a held call (hold-args), a computed place's address kept
-                                       (if (and (struct-t? (place-r p)) (seq (:chains @*f*)) (not (fixed-place-form? (:p p))) (not (:rvalue p))
+                                       (if (and (struct-t? (place-r p)) (not (:vol p)) (seq (:chains @*f*)) (not (fixed-place-form? (:p p))) (not (:rvalue p))
                                                 (seq (get *cons* (first (results op)))))
                                          (let [[ls p] (assign-first op args) v (assoc (read-place p) :from p)] (assoc (block-expr ls v) :after [ls v]))
-                                         (let [r (store-op op p v true)] (if (struct-t? (place-r p)) (assoc r :stored p) r))))
+                                         (let [r (store-op op p v true)]
+                                           ;; (a volatile one is not read again: gcc's value is what was assigned)
+                                           (if (and (struct-t? (place-r p)) (not (:vol p))) (assoc r :stored p) r))))
       "flat.update" (let [[p v] args] (when-not (:p p) (machine! :pointer "an update of no place")) (update-place op p v true))
       ;; a label's address (§15.2's D): its state number as a pointer, constant (a static's initializer may hold it)
       "core.label-addr" (let [l (name (second (un (:c.form a))))

@@ -382,6 +382,33 @@ static void t25(void) {
   R(a[1], a[P()] = (V(), U2 = U).z[1]);
   R(S[1].x, S[P()] = (V(), U).in);
 }
+/* an element of an array in what a comma leaves, and the arm a constant condition or _Generic chooses (the review of c2r-order-random-1224) */
+static struct { struct { int v[2]; struct s q[2]; } in; int w[2][2]; struct { int m; struct s p[2]; } an; } D, D2;
+static void d0(void) { memset(&D, 0, sizeof D); D2 = D; }
+static int PD(void) { P(); D.in.q[1].y = 21; D.w[1][0] = 22; D.an.p[1].x = 23; D.in.v[1] = 24; return 1; }
+static int byy(struct s x) { return x.x * 10 + x.y; }
+static void t26(void) {
+  R(a[1], d0(), a[PD()] = (V(), D).in.q[1].y);
+  R(a[1], d0(), a[PD()] = (V(), D).w[1][0]);
+  R(a[1], d0(), a[PD()] = (V(), D).w[V2() - 5][0]);
+  R(a[1], d0(), a[PD()] = (V(), D2 = D).an.p[1].x);
+  R(a[1], d0(), D2.an.p[1].x = 3, a[PD()] = (V(), D = D2).an.p[1].x);
+  R(a[1], d0(), a[PD()] = byy((V(), D).in.q[1]));
+  R(a[1], d0(), a[PD()] = byy((V(), D).an.p[V2() - 5]));
+  R(a[1], d0(), a[PD()] = byy((V(), D = D2).an.p[1]));
+  R(a[1], d0(), a[PD()] = byy((V(), (V2(), D).in).q[1]));
+  R(S[1].y, d0(), S[PD()] = (V(), D).in.q[1]);
+}
+static void t27(void) {
+  R(a[1], a[P()] = (1 ? (V(), T0) : T1).x);
+  R(a[1], a[P()] = (0 ? (V(), T0) : (V2(), T1)).x);
+  R(a[1], d0(), a[PD()] = (1 ? (V(), D) : D2).in.q[1].y);
+  R(a[1], a[P()] = _Generic(1, int: (V(), T0), long: T1).x);
+  R(a[1], a[P()] = by(0 ? (V(), T0) : (V2(), T1)));
+  R(a[1], a[P()] = 1 ? (V(), g) : (V2(), g));
+  R(a[1], a[P()] = 0 ? (V(), g) : (V2(), ({ int k = g; k + 1; })));
+  R(a[1], a[P()] = ({ (V(), T0); }).x);
+}
 /* a local's: one whose address the program takes is what the place left in it, any other its own */
 static int Q(int *p) { strcat(tr, "Q"); *p = 7; return 1; }
 static int self(int d) {
@@ -405,6 +432,6 @@ static void locals(void) {
   R(a[1], t = (struct s){1, 1}, a[Q(&t.x)] = by(t) + 1);
 }
 int main(void) {
-  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); locals(); self(0);
+  t0(); t1(); t2(); t3(); t4(); t5(); t6(); t7(); t8(); t9(); t10(); t11(); t12(); t13(); t14(); t15(); t16(); t17(); t18(); t19(); t20(); t21(); t22(); t23(); t24(); t25(); t26(); t27(); locals(); self(0);
   return 0;
 }
