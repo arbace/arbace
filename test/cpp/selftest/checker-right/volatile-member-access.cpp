@@ -1,0 +1,1 @@
+int f(int &) { return 1; } int f(volatile int &) { return 2; } struct S { int k; int g() volatile { return f(k); } int h() volatile { return f(this->k); } }; int main() { volatile S s{}; volatile S *p = &s; return f(s.k) * 27 + f(p->k) * 9 + s.g() * 3 + s.h(); }
