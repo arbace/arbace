@@ -48,7 +48,7 @@
 (def ^:dynamic *ctx* nil)   ; where a check runs: {:fn F :bb LABEL :inst X} (the Verifier), {:form I :item K} (the parser)
 (def ^:dynamic ^java.util.List *errs* nil)   ; the Verifier's errors, in order (it goes on after a failed visit)
 
-(declare verr require-logical-pointer-scan ptrtoaddr-ok? check-constexprs)
+(declare verr require-logical-pointer-scan ptrtoaddr-ok? check-constexprs first-parser-error note-error)
 
 (defn- soft!
   "CheckFailed: the failure recorded, the check goes on."
@@ -58,9 +58,11 @@
 (defn- verr
   "Throws the check's failure: its rule, LLVM's message, and what the message prints after it (the culprits: strings,
   :inst the instruction visited, :fn the function as `ptr @f`, :bb its block, or a form of the module) and, for a
-  parser error, a map {:at HINT} (arbace.repr.llvm.diag's hints) naming the token it is reported at."
+  parser error, a map {:at HINT} (arbace.repr.llvm.diag's hints) naming the token it is reported at. A rule a control turns
+  off (REPR_LLVM_VERIFY_OFF, arbace.repr.llvm.read/off?: its mutant, llvm-verify-1224) throws nothing: the check is left out."
   [rule msg & more]
-  (throw (ex-info msg {:llvm/verify rule :ctx *ctx* :culprits (vec (remove map? more)) :opts (apply merge (filter map? more))})))
+  (when-not (rd/off? rule)
+    (throw (ex-info msg {:llvm/verify rule :ctx *ctx* :culprits (vec (remove map? more)) :opts (apply merge (filter map? more))}))))
 
 (defmacro ^:private visiting
   "Runs body as one of the Verifier's visits: a failed check is recorded, the visit ends and the next one goes on."
@@ -594,6 +596,9 @@
             ;; D1120-3: verifyParameterAttrs' byval rule (llvm/lib/IR/Verifier.cpp:2172-2175)
             (when (and (= n "byval") (seq? a) (contains-target-ext-without? (norm-type (second a)) :local))
               (verr :verifier/attr-type "'byval' argument has illegal target extension type"))
+            ;; llvm-verify-1224: byref's and inalloca's too (Verifier.cpp:2183-2193)
+            (when (and (#{"byref" "inalloca"} n) (seq? a) (sized? (norm-type (second a))) (>= (biginteger (alloc-bytes (norm-type (second a)))) (.shiftLeft java.math.BigInteger/ONE 32)))
+              (verr :verifier/huge-argument (str "huge '" n "' arguments are unsupported")))
             (when (and (= n "byval") (seq? a) (>= (biginteger (alloc-bytes (norm-type (second a)))) (.shiftLeft java.math.BigInteger/ONE 32)))
               (verr :verifier/attr-type "huge 'byval' arguments are unsupported"))))))))
 
@@ -825,6 +830,8 @@
   (let [k (global-key x)]
     (when-not (or (.containsKey *gdefs* k) (.containsKey *gfwd* k)) (.put *gfwd* k t))))
 
+(def ^:private name-too-long "name is too long which can result in name collisions, consider making the name shorter or increasing -non-global-value-max-name-size")
+
 (defn- use-local [^Fn st x t]
   (let [k (local-key x)
         shown (str "'%" k "'")
@@ -835,7 +842,8 @@
       (and have (= t 'label) (not= have 'label)) (verr :parser/not-a-block (str shown " is not a basic block") {:at [:use (str "%" k)]})
       (and have (not= have t)) (verr :parser/value-type (str shown " defined with type '" (tstr have) "' but expected '" (tstr t) "'") {:at [:use (str "%" k)]})
       have nil
-      :else (.put ^java.util.Map (.fwd st) k t))))
+      :else (do (when (> (count k) 1024) (verr :parser/name-length name-too-long {:at [:use (str "%" k)]}))   ; LLParser.cpp:4011-4015 (llvm-verify-1224)
+                (.put ^java.util.Map (.fwd st) k t)))))
 
 (defn- value-brace
   "The token index of a struct constant's `{` among an item's tokens: the first `{` after a type's end."
@@ -848,12 +856,33 @@
                                    i))
                        toks)))
 
+(defn- check-fp-literal
+  "llvm-verify-1224: parseValID's floating-point literals against the type they are read with (LLParser.cpp:4213-4243): a
+  float hex literal (0xK, 0xL, 0xM, 0xH, 0xR, f0x) of the type's width, a decimal or C99 hex literal neither overflowing nor
+  underflowing to zero (held for float and double: Java's parse rounds to nearest even as APFloat does; the other types'
+  literals are not judged here)."
+  [v t]
+  (let [^String s (second v) w (fp-bits t)
+        hb (cond (re-matches #"0x[KLM][0-9A-Fa-f]+" s) (case (.charAt s 2) \K 80 128)
+                 (re-matches #"0x[HR][0-9A-Fa-f]+" s) 16
+                 (re-matches #"f0x[0-9A-Fa-f]+" s) (* 4 (- (count s) 3)))]
+    (cond
+      hb (when (and w (not= (long hb) (long w)))
+           (verr :parser/fp-hex-bits "float hex literal has incorrect number of bits" {:at [:val {:text s :fp true}]}))
+      (and (#{'float 'double} t)
+           (or (re-matches #"[-+]?[0-9]+\.[0-9]*([eE][-+]?[0-9]+)?" s) (re-matches #"[-+]?0x[0-9A-Fa-f]+\.[0-9A-Fa-f]*[pP][-+]?[0-9]+" s)))
+      (let [x (if (= t 'float) (double (Float/parseFloat s)) (Double/parseDouble s))
+            nonzero (boolean (re-find #"[1-9A-Fa-f]" (first (str/split (str/replace s #"^[-+]?0x" "") #"[eEpP]"))))]
+        (cond (Double/isInfinite x) (verr :parser/fp-range "floating-point constant overflowed type" {:at [:val {:text s :fp true}]})
+              (and (zero? x) nonzero) (verr :parser/fp-range "floating-point constant underflowed type" {:at [:val {:text s :fp true}]}))))))
+
 (defn- use-const [st v t]
   (cond
     (or (integer? v) (and (seq? v) (= (first v) 'int)))
     (when-not (or (int-type? t) (byte-type? t)) (verr :parser/int-constant "integer/byte constant must have integer/byte type" {:at [:val {:text (pr/value-str v)}]}))
     (and (seq? v) (= (first v) 'fp))
-    (when-not (fp-type? t) (verr :parser/fp-constant "floating-point constant invalid for type" {:at [:val {:text (pr/value-str v) :fp true}]}))
+    (do (when-not (fp-type? t) (verr :parser/fp-constant "floating-point constant invalid for type" {:at [:val {:text (pr/value-str v) :fp true}]}))
+        (check-fp-literal v t))
     (boolean? v) (when-not (= t 'i1) (verr :parser/constant-type (str "constant expression type mismatch: got type 'i1' but expected '" (tstr t) "'") {:at [:val {:text (pr/value-str v)}]}))
     (= v 'null) (when-not (ptr-type? t) (verr :parser/null "null must be a pointer type" {:at [:val {:text "null"}]}))
     ('#{undef poison zeroinitializer} v)
@@ -900,7 +929,20 @@
                              (verr :parser/constant-type (str "element " i " of struct initializer doesn't match struct element type") at))))
                      (verr :parser/constant-type "constant expression type mismatch" at))
                    (doseq [e (rest v)] (when (vector? e) (use-value st (second e) (norm-type (first e))))))
-                 ('#{array vector} h) (doseq [e (rest v)] (when (vector? e) (use-value st (second e) (norm-type (first e)))))
+                 ('#{array vector} h)
+                 (let [es (filter vector? (rest v))]
+                   (doseq [e es] (use-value st (second e) (norm-type (first e))))
+                   ;; llvm-verify-1224: parseValID's element types against the first's (LLParser.cpp:4309-4313, 4342-4346; the
+                   ;; quote unclosed as LLVM prints it), and an empty array's type (convertValIDToValue, LLParser.cpp:6915-6919)
+                   (when (seq es)
+                     (let [t0 (norm-type (first (first es)))]
+                       (doseq [[i e] (map-indexed vector es) :when (not= (norm-type (first e)) t0)]
+                         (verr (if (= h 'array) :parser/array-element :parser/vector-element)
+                               (str (name h) " element #" i " is not of type '" (tstr t0)) {:at [:val-open (if (= h 'array) "[" "<") 1 (pr/value-str v)]}))))
+                   (when (and (= h 'array) (empty? (rest v)))
+                     (let [rt (resolve-type t)]
+                       (when-not (and (seq? rt) (= 'array (first rt)) (zero? (long (nth rt 1))))
+                         (verr :parser/empty-array "invalid empty array initializer" {:at [:val-open "[" 0 "[]"]})))))
                  (= h 'splat) (let [[et ev] (second v)] (use-value st ev (norm-type et)))
                  (cast-ops h) (let [[t x t2] (strip-flags (rest v))]
                                 (use-value st x (norm-type t))
@@ -972,7 +1014,7 @@
     (and (seq? v) (symbol? (first v)) (str/starts-with? (name (first v)) "!")) (note-md! v)
     :else (do (use-const st v t) (check-constexpr-type v t))))
 
-(defn- define-value [^Fn st x t kind]
+(defn- define-value [^Fn st x t kind & [arg-at]]
   (let [k (when x (local-key x))]
     (if (or (nil? k) (numbered? k))
       (let [nxt (aget ^longs (.next ^Fn st) 0)
@@ -989,7 +1031,17 @@
         (when (and f (not= f t))
           (verr :parser/forward-type (if (= t 'label) (str "'%" k "' is not a basic block") (str kind " forward referenced with type '" (tstr f) "'")) {:at [:tok 0]}))
         (when (and (.containsKey ^java.util.Map (.vals st) k) (not= t 'label))
-          (verr :parser/redefinition (str "multiple definition of local value named '" k "'") {:at (if (= kind "argument") [:find-last (str "%" k)] [:tok 0])}))
+          ;; llvm-verify-1224: an argument's own words (LLParser.cpp:7286-7287)
+          (if (and (= kind "argument") (not (rd/off? :parser/arg-redefinition)))
+            (verr :parser/arg-redefinition (str "redefinition of argument '%" k "'") {:at (or arg-at [:find-last (str "%" k)])})
+            (verr :parser/redefinition (str "multiple definition of local value named '" k "'") {:at (if (= kind "argument") [:find-last (str "%" k)] [:tok 0])})))
+        ;; llvm-verify-1224: a name past -non-global-value-max-name-size (1024) is cut by setName: an instruction's is then a
+        ;; redefinition (setInstName), an argument's another name, a block's a forward reference (getBB, LLParser.cpp:4011-4015)
+        (when (> (count k) 1024)
+          (case kind
+            "label" (verr :parser/name-length name-too-long {:at [:tok 0]})
+            "argument" (verr :parser/name-length (str "redefinition of argument '%" k "'") {:at (or arg-at [:find-last (str "%" k)])})
+            (verr :parser/name-length (str "multiple definition of local value named '" k "'") {:at [:tok 0]})))
         (.remove ^java.util.Map (.fwd st) k)
         (.put ^java.util.Map (.vals st) k t)))))
 
@@ -1013,12 +1065,22 @@
       (= h 'alloca) (let [t (resolve-type (norm-type (first (strip-flags ps))))]
                       (when (or (and (seq? t) (= (first t) 'fn)) (#{'void 'label 'metadata 'token 'x86_amx} t))
                         (verr :parser/alloca "invalid type for alloca" {:at [:ty]}))
+                      ;; llvm-verify-1224: parseAlloc's element count (LLParser.cpp:8948-8949)
+                      (when-let [c (:count o)] (when-not (int-type? (resolve-type (norm-type (first c)))) (verr :parser/alloca-count "element count must have integer type" {:at [:op 1]})))
                       (when (and (nil? (:align o)) (not (sized? t))) (verr :parser/alloca "Cannot allocate unsized type" {:at [:ty]}))
                       (check-align (:align o)))
       (= h 'landingpad) (doseq [[i c] (map-indexed vector (filter seq? (rest ps)))]
                           (let [[k ct] c ct (resolve-type (norm-type ct))]
                             (when (and (= k 'catch) (seq? ct) (= 'array (first ct))) (verr :parser/landingpad "'catch' clause has an invalid type" {:at [:after "catch"]}))
-                            (when (and (= k 'filter) (not (and (seq? ct) (= 'array (first ct))))) (verr :parser/landingpad "'filter' clause has an invalid type" {:at [:after "filter"]}))))
+                            (when (and (= k 'filter) (not (and (seq? ct) (= 'array (first ct))))) (verr :parser/landingpad "'filter' clause has an invalid type" {:at [:after "filter"]}))
+                            ;; llvm-verify-1224: a clause's value a constant (LLParser.cpp:8756-8758)
+                            (when (local? (nth c 2 nil)) (verr :parser/clause-constant "clause argument must be a constant" {:at [:after (name k)]}))))
+      ;; llvm-verify-1224: parseFence's orderings (LLParser.cpp:9273-9276), parseIndirectBr's address (LLParser.cpp:8032-8033)
+      (= h 'fence) (case (first ps)
+                     :unordered (verr :parser/fence "fence cannot be unordered" {:at [:inst-end]})
+                     :monotonic (verr :parser/fence "fence cannot be monotonic" {:at [:inst-end]})
+                     nil)
+      (= h 'indirectbr) (when-not (ptr-type? (resolve-type (norm-type (first ps)))) (verr :parser/indirectbr "indirectbr address must have pointer type" {:at [:ty]}))
       (= h 'load) (do (when-not (ptr-type? (norm-type (first (second ps)))) (verr :parser/load "load operand must be a pointer to a first class type" {:at [:op 1]}))
                       (when (and (nil? (:align o)) (not (sized? (norm-type (first ps*))))) (verr :parser/load "loading unsized types is not allowed" {:at [:ty]}))
                       (when (and (:atomic o) (nil? (:align o))) (verr :parser/atomic-align "atomic load must have explicit non-zero alignment"))
@@ -1318,7 +1380,7 @@
       (let [nmx (when (local? (peek p)) (peek p))]
         (when (and nmx (numbered? (local-key nmx)) (< (Long/parseLong (local-key nmx)) (aget ^longs (.next ^Fn st) 0)))
           (verr :parser/numbering (str "argument expected to be numbered '%" (aget ^longs (.next ^Fn st) 0) "' or greater") {:at [:param pi]}))
-        (when (= what :define) (define-value st nmx (norm-type (first p)) "argument"))))
+        (when (= what :define) (define-value st nmx (norm-type (first p)) "argument" [:param pi]))))
     (check-align (:align o))
     (when-let [a (:prefalign o)]
       (when-not (pow2? a) (verr :parser/align "alignment is not a power of two" {:at [:after "prefalign"]}))
@@ -1478,7 +1540,8 @@
                                 (vector? op) (verr :parser/syntax "Expected '!' here" {:at [:brace-item oi 0]})
                                 (and (seq? op) (= (first op) '!) (string? (second op))) (verr :parser/syntax "expected integer" {:at [:plus [:brace-item oi 0] 1]})))
                             (note-md! (nth f 2)))
-        llvm/attributes (do (check-attr-placement :fn (nth f 2)) (check-attr-values (nth f 2)))
+        llvm/attributes (do (when (empty? (nth f 2)) (verr :parser/attr-group-empty "attribute group has no attributes" {:at :start}))   ; LLParser.cpp:1599-1600 (llvm-verify-1224)
+                            (check-attr-placement :fn (nth f 2)) (check-attr-values (nth f 2)))
         llvm/type (let [me (second f) seen (java.util.HashSet.)]
                     ;; StructType::checkBody: the body may not reach the type itself through the bodies set so far
                     (letfn [(walk [t]
@@ -1514,6 +1577,17 @@
   ;; D1120-3: before them all, a blockaddress whose function was never defined (LLParser.cpp:276-279)
   (when (and (not *partial*) *bafwd* (seq *bafwd*))
     (verr :parser/blockaddress "expected function name in blockaddress" {:at [:mod-find (str "@" (first (keys *bafwd*)))]}))
+  ;; llvm-verify-1224: validateEndOfModule's dso_local_equivalent references, resolved before the comdats (LLParser.cpp:280-292)
+  (when-not *partial*
+    (let [defined (set (keep #(when (#{'llvm/global 'llvm/define 'llvm/declare 'llvm/alias 'llvm/ifunc} (first %)) (global-key (second %))) forms))
+          refs (volatile! [])]
+      (letfn [(walk [y] (cond (and (seq? y) (= 'dso_local_equivalent (first y)) (global? (second y))) (vswap! refs conj (second y))
+                              (or (seq? y) (vector? y)) (run! walk y)
+                              (map? y) (run! walk (vals y))))]
+        (run! walk forms))
+      (when-let [g (first (remove #(contains? defined (global-key %)) @refs))]
+        (verr :parser/dso-local-equivalent (str "unknown function '" (if (numbered? (global-key g)) "" (global-key g)) "' referenced by dso_local_equivalent")
+              {:at [:mod-find (str "@" (global-key g))]}))))
   (when-not *partial*
   (let [cdefs (set (keep #(when (= (first %) 'llvm/comdat) (second %)) forms))
         crefs (sort (distinct (for [f forms :when (#{'llvm/global 'llvm/define 'llvm/declare 'llvm/alias 'llvm/ifunc} (first f))
@@ -1914,6 +1988,24 @@
     ;; past AMDGPU's), av.load/av.store's last argument a metadata string, the cooperative atomics on a generic or global pointer
     ;; with a node of one string last
     (cond
+      ;; llvm-verify-1224: vector_extract's and vector_insert's index (Verifier.cpp:6784-6840)
+      (re-find #"^llvm\.vector\.(extract|insert)(\.|$)" id)
+      (let [ins? (str/starts-with? id "llvm.vector.insert")
+            rt (resolve-type (norm-type (first ps)))
+            vt (resolve-type (aty 0)) st (if ins? (resolve-type (aty 1)) rt)
+            ix (arg (if ins? 2 1))]
+        (when (and (vec-type? vt) (vec-type? st) (integer? ix))
+          (let [ve (long (nth vt 1)) se (long (nth st 1)) ix (long ix)
+                same (= (first vt) (first st))]
+            (if ins?
+              (do (when-not (= (nth vt 2) (nth st 2)) (verr :verifier/vector-insert "vector_insert parameters must have the same element type." :inst))
+                  (when-not (zero? (mod ix se)) (verr :verifier/vector-insert "vector_insert index must be a constant multiple of the subvector's known minimum vector length."))
+                  (when (and same (not (and (< ix ve) (<= (+ ix se) ve))))
+                    (verr :verifier/vector-insert "subvector operand of vector_insert would overrun the vector being inserted into.")))
+              (do (when-not (= (nth vt 2) (nth st 2)) (verr :verifier/vector-extract "vector_extract result must have the same element type as the input vector." :inst))
+                  (when-not (zero? (mod ix se)) (verr :verifier/vector-extract "vector_extract index must be a constant multiple of the result type's known minimum vector length."))
+                  (when (and same (not (and (< ix ve) (<= (+ ix se) ve))))
+                    (verr :verifier/vector-extract "vector_extract would overrun.")))))))
       (str/starts-with? id "llvm.amdgcn.s.prefetch.data")
       (let [as (addrspace (aty 0))]
         (when-not (or (#{0 1 4} as) (> (long as) 9))
@@ -3724,6 +3816,75 @@
               (when-not (pow2? z) (verr :verifier/load-store "atomic memory access' operand must have a power-of-two size" (type-culprit t) :inst)))))
       (when (:syncscope o) (verr :verifier/load-store (str "Non-atomic " what " cannot have SynchronizationScope specified"))))))
 
+;; ---------------------------------------------------------------------------------------------
+;; llvm-verify-1224: the Verifier's rules LLVM 23.1.5 refused and this verifier passed (the pack's answers, 2026-12-24)
+
+(defn- uses-value?
+  "Whether the instruction's body `b` has the local `v` among its operands."
+  [b v]
+  (boolean (some #(= % v) (tree-seq #(and (coll? %) (not= % v)) seq b))))
+
+(defn- check-swifterror-value
+  "verifySwiftErrorValue (Verifier.cpp:4640-4658) of the local `v` (`culprit` the value as printed) in the function's blocks:
+  its users, the last first as LLVM's use list keeps them, only loads, stores (the pointer operand) and calls passing it as a
+  swifterror argument (verifySwiftErrorCall)."
+  [v culprit blocks]
+  (doseq [u (reverse (for [[_ _ & items] blocks x items :when (uses-value? (body x) v)] x))
+          :let [ub (body u) [uh ps] (split-inst ub)]]
+    (when-not ('#{load store call invoke} uh)
+      (verr :verifier/swifterror-use "swifterror value can only be loaded and stored from, or as a swifterror argument!" culprit [:inst u]))
+    (when (and (= uh 'store) (not= v (peek (second ps))))
+      (verr :verifier/swifterror-store "swifterror value should be the second operand when used by stores" culprit [:inst u]))
+    (when ('#{call invoke} uh)
+      (doseq [a (nth ps 2 nil) :when (and (vector? a) (= v (peek a)))]
+        (when-not (some #{:swifterror} a)
+          (verr :verifier/swifterror-call "swifterror value when used in a callsite should be marked with swifterror attribute" culprit [:inst u]))))))
+
+(defn- blockaddress-refs
+  "llvm-verify-1224: every blockaddress of the module as [FUNCTION-KEY LABEL-KEY], once a module."
+  []
+  (once ::blockaddress-refs
+        #(let [s (java.util.HashSet.)]
+           (letfn [(walk [y] (cond (and (seq? y) (= 'blockaddress (first y)) (global? (second y)) (local? (nth y 2 nil)))
+                                   (.add s [(global-key (second y)) (local-key (nth y 2))])
+                                   (or (seq? y) (vector? y)) (doseq [z y] (walk z))
+                                   (map? y) (doseq [z (vals y)] (walk z))))]
+             (walk *all-forms*))
+           s)))
+
+(defn- intrinsic-address-users
+  "llvm-verify-1224: the instructions that use an intrinsic (a global llvm.*) other than as their callee, by its key in the
+  module's order, once a module."
+  []
+  (once ::intrinsic-address-users
+        #(let [m (java.util.HashMap.)]
+           (doseq [d *all-forms* :when (= 'llvm/define (first d)) blk (:body (apply hash-map (drop 4 d))) x (drop 2 blk)]
+             (let [b (body x) n (java.util.HashMap.) c (callee-of b)]
+               (letfn [(walk [y] (cond (and (global? y) (str/starts-with? (global-key y) "llvm.")) (.put n (global-key y) (inc (long (or (.get n (global-key y)) 0))))
+                                       (or (seq? y) (vector? y)) (doseq [z y] (walk z))
+                                       (map? y) (doseq [z (vals y)] (walk z))))]
+                 (walk b))
+               (doseq [[k c2] n :when (> (long c2) (if (and c (global? c) (= (global-key c) k)) 1 0))]
+                 (.put m k (conj (vec (.get m k)) x)))))
+           (into {} m))))
+
+(defn- check-inst-1224
+  "visitCallBrInst's asm that unwinds, visitAtomicCmpXchgInst's operand type, visitAllocaInst's swifterror rules."
+  [hd b x blocks]
+  (let [[_ ps o] (split-inst b)]
+    (when (= hd 'callbr)
+      (let [c (callee-of b)]
+        (when (and (seq? c) (= 'asm (first c)) (some #{:unwind} c))
+          (verr :verifier/callbr-unwind "Unwinding from Callbr is not allowed"))))
+    (when (= hd 'cmpxchg)
+      (let [t (norm-type (first (nth ps 1)))]
+        (when-not (let [r (resolve-type t)] (or (int-type? r) (ptr-type? r)))
+          (verr :verifier/cmpxchg-type "cmpxchg operand must have integer or pointer type" (tstr t) :inst))))
+    (when (and (= hd 'alloca) (some #{:swifterror} ps))
+      (when-let [c (:count o)]
+        (when-not (= 1 (second c)) (verr :verifier/swifterror-array "swifterror alloca must not be array allocation" :inst)))
+      (when-let [r (result x)] (check-swifterror-value r [:inst x] blocks)))))
+
 (defn- verify-function
   "The Verifier's rules over one definition (visitFunction, visitBasicBlock and the instructions' visitors)."
   [f users]
@@ -3751,6 +3912,10 @@
         (doseq [[u ux] (get users k)]
           (when-not (or (= u (:fty (.get *gdefs* k))) (old-form-decl? k (:fty (.get *gdefs* k))))
             (verr :verifier/intrinsic-user "Invalid user of intrinsic instruction!" [:inst ux])))
+        ;; llvm-verify-1224: an instruction that takes the intrinsic's address, not as its callee (hasAddressTaken's users, the
+        ;; last first: Verifier.cpp:3280-3284)
+        (doseq [ux (reverse (get (intrinsic-address-users) k))]
+          (verr :verifier/intrinsic-user "Invalid user of intrinsic instruction!" [:inst ux]))
         ;; a global variable that takes the intrinsic's address
         (doseq [g (reverse (filter #(and (= 'llvm/global (first %))
                                          (let [n (volatile! false)]
@@ -3772,6 +3937,9 @@
             _ (doseq [[bi [_ _ & items]] (map-indexed vector blocks) [ii x] (map-indexed vector items)]
                 (when-let [r (result x)] (.put defs (local-key r) [bi ii (body x) x])))
             lp-type (volatile! nil)]
+        ;; llvm-verify-1224: visitFunction's swifterror arguments (Verifier.cpp:3161-3162), before the entry block's rules
+        (doseq [p (remove #{'&} ps) :when (and (vector? p) (some #{:swifterror} p) (local? (peek p)))]
+          (visiting (binding [*ctx* {:fn f}] (check-swifterror-value (peek p) (pr/typed-str [(norm-type (first p)) (peek p)]) blocks))))
         (visiting (binding [*ctx* {:fn f :bb (second (first blocks))}]
                     ;; pred_empty: the block's users that are terminators, wherever they stand (queue 335: one in the middle of a
                     ;; block, after a label defined twice)
@@ -3779,6 +3947,11 @@
                               (let [ek (some-> (second (first blocks)) local-key)]
                                 (some (fn [[_ _ & items]] (some #(and (terminator? %) (some (fn [l] (= (local-key l) ek)) (labels-of (body %)))) items)) blocks)))
                       (verr :verifier/entry-predecessors "Entry block to function must not have predecessors!"))))
+        ;; llvm-verify-1224: the entry block's address used by a constant (Verifier.cpp:3223-3228): blockaddress(@f, %entry) anywhere
+        (visiting (binding [*ctx* {:fn f :bb (second (first blocks))}]
+                    (when-let [ek (some-> (second (first blocks)) local-key)]
+                      (when (.contains ^java.util.HashSet (blockaddress-refs) [k ek])
+                        (verr :verifier/blockaddress-entry "blockaddress may not be used with the entry block!" :bb)))))
         (doseq [[bi [_ l & items]] (map-indexed vector blocks)]
           (let [items (vec items)
                 insts (vec (remove #(dbg-record? (body %)) items))]
@@ -3835,7 +4008,10 @@
                               (vreset! lp-type t)))
                           (when-not (:personality o) (verr :verifier/landingpad "LandingPadInst needs to be in a function with a personality."))
                           (when-not (= x (first (remove #(= 'phi (first (body %))) insts)))
-                            (verr :verifier/landingpad "LandingPadInst not the first non-PHI instruction in the block."))))
+                            (verr :verifier/landingpad "LandingPadInst not the first non-PHI instruction in the block."))
+                          ;; llvm-verify-1224: a catch clause of pointer type (Verifier.cpp:4887-4891)
+                          (doseq [c (filter seq? ps) :when (= (quote catch) (first c))]
+                            (when-not (ptr-type? (resolve-type (norm-type (second c)))) (verr :verifier/catch-pointer "Catch operand does not have pointer type!" :inst)))))
                       (check-funclet hd b x bi blocks items insts g defs (some? (:personality o)))
                       (when (= hd 'getelementptr) (check-gep b))
                       ;; llvm-compl2: the module flag require-logical-pointer (nonzero) takes plain getelementptr and alloca out
@@ -3852,6 +4028,7 @@
                         (let [[st _ dt] (strip-flags (rest b))]
                           (when-not (ptrtoaddr-ok? st dt) (verr :verifier/ptrtoaddr "PtrToAddr result must be address width" :inst))))
                       (check-constexprs (vec (rest b)))
+                      (check-inst-1224 hd b x blocks)
                       (when ('#{load store} hd) (check-load-store hd b))
                       ;; visitCallBase
                       (when-let [c (callee-of b)]
@@ -4088,7 +4265,10 @@
     (when (and (= (:dll o) :dllexport) (= (:visibility o) :hidden))
       (verr :verifier/global "dllexport GlobalValue must have default or protected visibility" me))
     (when (= (:dll o) :dllimport)
-      (when-not (contains? #{nil :default} (:visibility o)) (verr :verifier/global "dllimport GlobalValue must have default visibility" me)))))
+      (when-not (contains? #{nil :default} (:visibility o)) (verr :verifier/global "dllimport GlobalValue must have default visibility" me))
+      ;; llvm-verify-1224: visitGlobalValue (Verifier.cpp:669-672)
+      (when-not (or (and decl? (contains? #{nil :external :extern_weak} (:linkage o))) (= (:linkage o) :available_externally))
+        (verr :verifier/dllimport-external "Global is marked as dllimport, but not external" me)))))
 
 (defn- null-value?
   "Constant::isNullValue over a constant's form: zeroinitializer, null, 0, false, a floating-point +0.0 (decimal, or hex with
@@ -4202,7 +4382,10 @@
           (doseq [[et v] (rest init)]
             (let [v (loop [v v] (if (and (seq? v) ('#{bitcast addrspacecast getelementptr} (first v))) (recur (if (= 'getelementptr (first v)) (second (second (strip-flags (rest v)))) (second (strip-flags (rest v))))) v))]
               (when-not (and (global? v) (#{:global :function :alias} (:kind (.get *gdefs* (global-key v)))))
-                (verr :verifier/global (str "invalid " k " member") (pr/typed-str [(norm-type et) v]))))))))
+                (verr :verifier/global (str "invalid " k " member") (pr/typed-str [(norm-type et) v])))
+              ;; llvm-verify-1224: Verifier.cpp:787-788, a member of no name
+              (when (and (global? v) (numbered? (global-key v)))
+                (verr :verifier/used-named (str "members of " k " must be named") (pr/typed-str [(norm-type et) v]))))))))
     (when (scalable? t) (verr :verifier/global "Globals cannot contain scalable types" :global))
     ;; D1120-3: visitGlobalVariable (llvm/lib/IR/Verifier.cpp:810-813): the culprit the value type
     (when (contains-target-ext-without? t :global)
@@ -4227,6 +4410,9 @@
   (let [o (global-opts f) l (:linkage o) av (alias-target f)]
     (when-not (contains? #{nil :external :private :internal :linkonce :linkonce_odr :weak :weak_odr :available_externally} l)
       (verr :verifier/global "Alias should have private, internal, linkonce, weak, linkonce_odr, weak_odr, external, or available_externally linkage!" :global))
+    ;; llvm-verify-1224: Verifier.cpp:890-891, the aliasee a global value or a constant expression (not null, undef, an aggregate, ...)
+    (when-not (or (global? av) (and (seq? av) (or (cast-ops (first av)) (bin-ops (first av)) ('#{getelementptr extractelement insertelement shufflevector} (first av)))))
+      (verr :verifier/aliasee "Aliasee should be either GlobalValue or ConstantExpr" :global))
     (letfn [(sub [seen c]
               (when (= l :available_externally)
                 (when-not (and (global? c) (= :available_externally (:linkage (global-opts (:form (.get *gdefs* (global-key c)))))))
@@ -4287,6 +4473,13 @@
       (visiting (binding [*ctx* {:global f}] (check-global-alias forms f))))
     (doseq [f forms :when (= (first f) 'llvm/ifunc)]
       (visiting (binding [*ctx* {:global f}] (check-global-ifunc forms f))))
+    ;; llvm-verify-1224: visitComdat (Verifier.cpp:1774-1781): in COFF a comdat's global value of the same name is not private
+    (let [triple (str (last (keep #(when (= (first %) 'llvm/triple) (second %)) forms)))]
+      (when (and (re-find #"windows|win32|uefi" triple) (not (re-find #"-(elf|macho)$" triple)))
+        (doseq [c (keep #(when (= (first %) 'llvm/comdat) (second %)) forms)
+                g forms :when (and (#{'llvm/global 'llvm/define 'llvm/declare 'llvm/alias 'llvm/ifunc} (first g)) (= c (global-key (second g)))
+                                   (= :private (:linkage (global-opts g))))]
+          (visiting (binding [*ctx* {:global g}] (verr :verifier/comdat-private "comdat global value has private linkage" :global))))))
     (check-module-flags forms)
     (check-module-ident forms)
     (check-errno-tbaa forms)))
@@ -4359,6 +4552,7 @@
   "A module's first error, {:rule R :message M}, or nil when it is valid."
   [forms]
   (let [[pe es] (run-phases forms)
+        pe (first-parser-error forms nil nil pe)
         e (or pe (first es))]
     (when e {:rule (:llvm/verify (ex-data e)) :message (.getMessage ^Throwable e)})))
 
@@ -4758,6 +4952,7 @@
         whole (when (seq sp) [(first (first sp)) (second (peek sp))])
         item (when sp (nth sp (min k (dec (count sp))) nil))]
     (cond
+      (and (vector? hint) (= (first hint) :offset)) (long (second hint))   ; a reader's note (llvm-verify-1224)
       (= hint [:next]) (if-let [nx (some-> (nth spans (inc fi) nil) first first)] nx (count src))
       ;; the token after an instruction's operands: its metadata's `,`, else the text's next token
       (and (= hint [:inst-end]) item)
@@ -4899,11 +5094,30 @@
       (let [out (mapv top forms)]
         (if (.isEmpty added) forms (into out added))))))
 
+(defn- note-error
+  "llvm-verify-1224: the reader's first note (arbace.repr.llvm.read's :llvm/notes, LLParser's errors the forms cannot show)
+  as the parser's error, at its offset; nil when the reading noted none."
+  [forms]
+  (when-let [[o msg rule] (first (:llvm/notes (meta forms)))]
+    (ex-info msg {:llvm/verify rule :ctx nil :culprits [] :opts {:at [:offset o]}})))
+
+(defn- first-parser-error
+  "The parser's error that comes first in the text: the checks' `pe` or the reader's first note (with no text, the note)."
+  [forms src spans pe]
+  (let [ne (note-error forms)]
+    (cond (nil? ne) pe
+          (nil? pe) ne
+          (nil? src) ne
+          :else (let [po (try (parse-offset src spans forms pe) (catch Throwable _ nil))
+                      no (long (second (:at (:opts (ex-data ne)))))]
+                  (if (and po (< (long po) no)) pe ne)))))
+
 (defn diagnose
   "[verdict message rule text] of forms: verdict valid, invalid or debug; the text what `opt -passes=verify` prints to
   stderr (empty when valid). `src`, `spans` (reader's items) and `file` give the parser errors their position."
   [forms ^String src spans ^String file]
   (let [[pe es renames es2] (run-phases forms)
+        pe (first-parser-error forms src spans pe)
         ;; past the parser, the Verifier sees the inline nodes as numbered ones
         hoisted (when-not pe (try (hoist-inline-md forms) (catch Throwable _ forms)))
         hoisted (when hoisted (try (upgrade-tbaa (unique-md hoisted)) (catch Throwable _ hoisted)))
@@ -4973,31 +5187,50 @@
          nil nil])
       (let [[forms spans e] (rd/read-module-items s true)] [forms s spans e]))))
 
-(defn verify-file
-  "[verdict message rule text] of a file: valid, invalid, debug, or unread (the reader's refusal)."
+(defn- verify-read
+  "[verdict message rule text forms] of a file: verify-file's, and the forms read when the reading reached the text's end."
   [^String path]
   (let [r (try (forms-of-file path) (catch Throwable e e))
         d (when (instance? Throwable r) (ex-data r))]
     (cond
       (and (:llvm/message d) (not (vector? r)))   ; the reader refused where LLParser does, with its message
       (let [src (String. (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))) "ISO-8859-1")]
-        ["invalid" (:llvm/message d) ":parser/syntax" (diag/parse-error-text (prog) path src (long (:llvm/offset d)) (:llvm/message d))])
+        ["invalid" (:llvm/message d) (str (or (:llvm/rule d) :parser/syntax)) (diag/parse-error-text (prog) path src (long (:llvm/offset d)) (:llvm/message d))])
       (instance? Throwable r)
       ["unread" (str/replace (str (.getMessage ^Throwable r)) #"[\t\n]" " ") "" ""]
       (nth r 3 nil)
       ;; the reader met an LLParser error: what LLParser checked before it, in the forms read so far, may fail first
       (let [[forms src spans e] r d (ex-data e) off (long (:llvm/offset d))
             [pe] (try (binding [*partial* true] (run-phases-parser forms)) (catch Throwable _ [nil]))
+            pe (first-parser-error forms src spans pe)   ; a note of the reading before the error comes first (llvm-verify-1224)
             poff (when pe (try (parse-offset src spans forms pe) (catch Throwable _ nil)))]
         (cond
           (and pe poff (< (long poff) off))
           ["invalid" (.getMessage ^Throwable pe) (str (:llvm/verify (ex-data pe))) (diag/parse-error-text (prog) path src (long poff) (.getMessage ^Throwable pe))]
-          (:llvm/message d) ["invalid" (:llvm/message d) ":parser/syntax" (diag/parse-error-text (prog) path src off (:llvm/message d))]
+          (:llvm/message d) ["invalid" (:llvm/message d) (str (or (:llvm/rule d) :parser/syntax)) (diag/parse-error-text (prog) path src off (:llvm/message d))]
           :else ["unread" (str/replace (str (.getMessage ^Throwable e)) #"[\t\n]" " ") "" ""]))
       :else
       (let [[forms src spans] r]
-        (try (diagnose forms src spans path)
-             (catch Throwable e (when (System/getenv "REPR_LLVM_TRACE") (.printStackTrace e)) ["invalid" (str (.getMessage e)) ":crash" ""]))))))
+        (conj (try (vec (diagnose forms src spans path))
+                   (catch Throwable e (when (System/getenv "REPR_LLVM_TRACE") (.printStackTrace e)) ["invalid" (str (.getMessage e)) ":crash" ""]))
+              forms)))))
+
+(defn verify-file
+  "[verdict message rule text] of a file: valid, invalid, debug, or unread (the reader's refusal)."
+  [^String path]
+  (subvec (let [r (verify-read path)] (if (< (count r) 5) (conj r nil) r)) 0 4))
+
+(defn checked-forms
+  "llvm-verify-1224: the forms of the IR text at `path` once LLVM's checks take it (LLParser's and the Verifier's, as `opt
+  -passes=verify`; debug info's warnings taken as LLVM takes them), for a road that lowers text Arbace did not make (llvmi,
+  the core's LLVM road). A module LLVM refuses throws its first message in LLVM's words, ex-data {:llvm/refused :verify
+  :llvm/rule RULE :llvm/text WHAT-OPT-PRINTS} (:verify-crash when a check crashed); one the reader refuses, the reader's error."
+  [^String path]
+  (let [[vd m r t forms] (verify-read path)]
+    (case vd
+      ("valid" "debug") forms
+      "invalid" (throw (ex-info (str m) {:llvm/refused (if (= r ":crash") :verify-crash :verify) :llvm/rule r :llvm/text t}))
+      (throw (ex-info (str m) {:llvm/refused :read})))))
 
 (defn verify-main
   "bin/repr-llvm verify FILE...: what opt -passes=verify prints for each invalid file; 1 when one is invalid."
