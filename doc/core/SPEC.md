@@ -20806,7 +20806,8 @@ class `FxDiffFound` is refused; without the steps of the finally five steps diff
 **The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
 interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 13 steps and 24
 classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
-world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
+world has not). They are kept, not made again: the generator has changed since (§56.1), and their first lines name the seeds they
+were drawn from then. `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
 `ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.
 
 j2g's text does not change outside such programs: the classes of java.util, java.time and java.math as roots of a world of their own
@@ -36148,14 +36149,17 @@ read, and its draws printed. Five were at fault and are cured:
   another seed's; at no place is a fourth of the draws the neighbour's plus one number; no draw of two, four or eight has a short
   period. Its control is the first drawing, which must be found at fault, by the kinds named. It runs in `bound-diff --kept`,
   `mlir-flat diff-check`, `passes-shapes --self-check` and at the start of each `llvm-diff`.
-- **Values nothing read.** A local of Java's programs in three was computed and never read (243 of 815, 20 programs), and in C's
-  two or three a program (1,106 in 400): a road that got it wrong passed. Proof on Java: one unread local's value made one more in
-  each of 99 programs; 18 of them ran the line, and none printed a difference. With the sum 16 of 18 do (the two left are
-  doubles). Now C's are given to the checksum where they are declared,
-  and Java's are taken into a sum each test prints (`seen N`), with the lines and the trace that the caps cut.
-- **The floor on what is dropped.** A program its own reference refuses, or on which the references disagree, is judged on no road. More
-  than one in ten dropped fails the run (`bin/lib/core/drop-floor.bash`: c-diff, cpp-diff, java-diff, llvm-diff; rust-diff's judge
-  has the same), with a control each. A refusal of a road stays counted by name, with one floor: a road that judged none fails.
+- **Values nothing read.** A local of Java's programs in three was computed and never read (243 of 815, 20 programs), and in C's two
+  or three a program (1,106 in 400): a road that got it wrong passed. Proof on Java: one unread local's value made one more in each of
+  99 programs; 18 of them ran the line, and none printed a difference. With the sum 16 of 18 do (the two left are doubles). Now C's
+  are given to the checksum where they are named once, or at their block's end when their last mention is a write (287 of 8,596
+  scalars in 800 programs), and Java's are taken into a sum each test prints (`seen N`), with the lines and the trace that the caps
+  cut.
+- **The floor on what is dropped.** A program its own reference refuses, or on which the references disagree, is judged on no road.
+  More than one in ten dropped fails the run (`bin/lib/core/drop-floor.bash`: c-diff, cpp-diff, java-diff, llvm-diff; rust-diff's
+  judge has the same); its controls are c-diff's and cpp-diff's `drop`, the rust judge's own and judge-audit-test's; a program of
+  go-diff's that Go refuses fails the run by itself. A refusal of a road stays counted by name, with one floor: a road that judged
+  none fails.
 
 ## 57. Real programs as LLVM IR over the core's roads (llvm-real-1223)
 

@@ -5,8 +5,8 @@ Usage: python3 -I gen.py --out FILE [--family F[,F...]] [--trace] [--drop N[,N..
 
 One C file holding a program a seed, each its own types, objects and functions under the prefix pSEED_, and a main that runs
 them in turn; a program prints lines "SEED.POINT HASH", the running checksum at each point, so the first line that differs is
-near its cause (--trace: every value given to the checksum on a line of its own). A local that nothing reads is given to it whole at
-its declaration (seen; until gen-seeds-1224 most of them were computed for nothing, two or three a program). The same seed, family and generator give the
+near its cause (--trace: every value given to the checksum on a line of its own). A local that nothing reads is given to it whole, at
+its declaration or after its last write (seen; until gen-seeds-1224 most of them were computed for nothing, two or three a program). The same seed, family and generator give the
 same program. The family "all" is every family in turn, seed S the family S modulo their number (--families prints them).
 
 Defined by construction: every integer expression carries the interval of its values, and an operator is printed on operands
@@ -968,18 +968,27 @@ class Gen:
         return out
 
     def seen(self, out):
-        """the lines OUT of the scope at hand, each of its locals that they name once, where it is declared, given to the checksum there"""
+        """OUT, the lines of the scope at hand, with what nothing would read given to the checksum: a local or a parameter that they
+        name once, after the line that does (a parameter's one use may be in an inner block of a loop: its cost is then counted low);
+        and one whose last mention is a write, at the scope's end, before the jump that ends it"""
         text = "\n".join(out)
+        end = []
         for o in self.scopes[-1]:
             n = o[3][2:]
-            if o[3].startswith("l:") and len(re.findall(r"\b%s\b" % n, text)) == 1:
-                at = next(i for i, x in enumerate(out) if re.search(r"\b%s\b" % n, x))
-                if out[at].rstrip().endswith(";"):
-                    ls = self.dump(n, o[2], 0)
-                    self.fn["w"].add("g:h")
+            at = [i for i, x in enumerate(out) if re.search(r"\b%s\b" % n, x)] if o[3].startswith("l:") else []
+            if not at:
+                continue
+            if len(re.findall(r"\b%s\b" % n, text)) == 1:
+                if out[at[0]].rstrip().endswith(";"):
+                    out = out[:at[0] + 1] + self.dump(n, o[2], 0) + out[at[0] + 1:]
                     self.fn["cost"] += self.mult * size(o[2])
-                    out = out[:at + 1] + ls + out[at + 1:]
-        return out
+                    self.fn["w"].add("g:h")
+            elif re.search(r"(\+\+|--)\(?%s\b[^\w]*$|\b%s\)?((\.\w+|\[[^][]*\])*)\s*(\+\+|--|([-+*/%%&|^]|<<|>>)?=(?!=))(?!.*\b%s\b)" % (n, n, n), out[at[-1]]):
+                end += self.dump(n, o[2], 0)
+                self.fn["cost"] += self.mult * size(o[2])
+                self.fn["w"].add("g:h")
+        k = len(out) - (1 if out and re.match(r"\s*(return\b|break;|continue;|goto\b)", out[-1]) else 0)
+        return out[:k] + end + out[k:]
 
     def ind(self, ls):
         return ["  " + x for x in ls]
