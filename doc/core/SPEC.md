@@ -35129,6 +35129,13 @@ literal for a `char *`, GNU's extension, which outside a requirement is refused 
 array converted to one of volatile elements (`f(volatile int (*)[3])` of `&a`: refused, and beside `f(...)` the wrong one is chosen); `new auto(x)`, likewise refused outside; and
 `decltype((f))` of a function f is a pointer's type, not a reference's.
 
+**The checker judges pointers' built-in operators in a requirement as g++ does** (cpp-requires-ptr-1224; g++ 15.2 answers alike in
+`-std=gnu++20` and `-std=c++20 -pedantic-errors`). A `T *const` parameter is not assigned or incremented; `+`, `-`, `++` and `[]` take a
+pointer to an object type only, never to void or a function (GNU's void* arithmetic is refused in a requirement by g++ too); `p - q`
+needs the same pointee up to cv; `<`, `==` and `?:` need a composite pointer type; an array is not assigned. The cases are
+test/cpp/selftest/concepts/r19-pointer-operators.C, 37 static_asserts, each one judged (`// judged: all`). Outside a requirement,
+`b ? ip : lp` of int* and long* and `ip - lp` are refused, as both compilers refuse them (r20-pointer-operators-outside.C).
+
 **Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
 and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
 thirteen calls that g++ and clang++ resolve alike, the checker still gets five wrong and the generator none: a member's pointer converted to the nearer
