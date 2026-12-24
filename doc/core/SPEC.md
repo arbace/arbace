@@ -36215,6 +36215,8 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 - **An explicit object parameter** (`explicit-object-parameters.cpp`), `this auto self`, `this S s`, `this S &&s`: the function has no `this`, the object is its first argument, converted
   or copied as any is, in members, operators and lambdas; a lambda's captures are reached through it, by value from the copy.
 - **A call of an object that converts to a pointer to function** takes that function's surrogate, [over.call.object]/2, ranked beside its operator() (`surrogate-calls.cpp`).
+- **The name of overloaded functions or of a function template** converts to a class by its constructor from a pointer to function (cpp-loud-1224), whose parameter chooses,
+  [over.over]/1 (`function-set-to-class.cpp`); by one user-defined conversion, none explicit, and not to an ellipsis (`function-set-viability.cpp`).
 - **A goto out of scopes with destructors** runs them, innermost first, and a goto back over a declaration too, [stmt.jump]/2 (`goto-out-of-scopes.cpp`).
 - **A demanded constant may allocate and destroy**, [expr.const]/5: `new`, `delete`, arrays of them, the destructors of locals, parameters, temporaries and members in their order
   (`constant-new.cpp`); what is not freed, or freed by the wrong form, is no constant.
