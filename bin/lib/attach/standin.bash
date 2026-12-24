@@ -43,7 +43,7 @@ attach_standin() {
     if ! { key=$(attach_key "$c") && attach_prog "$c" "$w/$c" "$key"; } 2> "$w/$c.log"; then
       echo "   FAIL $c: no program directory"; grep '^attach' "$w/$c.log" | tail -5; bad=$((bad + 1)); continue; fi
     printf '#!/bin/bash\nexport ARBACE_PATH=%q\nexec %q "$@"\n' "$w/$c/src:$w/base" "$exe" > "$w/$c.exe"; chmod +x "$w/$c.exe"
-    dir=$w/empty; case $c in c|cpp|python) dir=$root ;; esac
+    dir=$w/empty
     (cd "$dir" && ARBACE_ROOT=$root ARBACE_PATH=$root ARBACE_ATTACH_START_MS=${ARBACE_ATTACH_START_MS:-120000} \
        "$exe" "$root/test/core/attach_standin.ae" "$c" "$w/$c.exe" "$w/work") 2> "$w/$c.err" > "$w/$c.out"; st=$?
     cat "$w/$c.out"
