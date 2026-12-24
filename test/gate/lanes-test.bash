@@ -121,8 +121,8 @@ if [ ! -e "$L/run/00009-ghost.999999999" ] && ! grep -q ghost "$t/state.txt"; th
   export GATE_LANES=1 GATE_MEM_BUDGET_GIB=10 GATE_LANE_POLL=0.1
   step_lane=4 step toy - bash -c 'echo "held=${ARBACE_HEAVY_HELD:-} lane=${GATE_LANE_STEP:-}"' ; echo "status $?" > "$logs/toy.rc"
 )
-if grep -qx 'held=1 lane=toy' "$t/runner/toy.log" && grep -q "admit	toy	4" "$t/runner/lanes/events.tsv" && grep -qx 'status 0' "$t/runner/toy.rc"; then
-  ok "the runner's step admitted through bin/gate-lane (4 GiB, ARBACE_HEAVY_HELD=1 inside)"
+if grep -qx 'held=1 lane=' "$t/runner/toy.log" && grep -q "admit	toy	4" "$t/runner/lanes/events.tsv" && grep -qx 'status 0' "$t/runner/toy.rc"; then
+  ok "the runner's step admitted through bin/gate-lane (4 GiB, ARBACE_HEAVY_HELD=1 inside; the lane's own names do not reach the step)"
 else no "the runner's step: $(cat "$t/runner/toy.log" "$t/runner/lanes/events.tsv" "$t/runner/toy.rc" 2>&1 | tr '\n' ' ')"; fi
 (
   logs=$t/runner2; mkdir -p "$logs"; : > "$logs/mem.tsv"
@@ -360,7 +360,7 @@ printf '#!/bin/bash\necho "$(date +%%s%%N) lock" >> "%s"\nexec "$@"\n' "$t/lock.
   step_lane=4 step hv yes bash -c 'echo "held=${ARBACE_HEAVY_HELD:-} mode=${GATE_LANE_MODE:-}"'; echo "status $?" > "$logs/hv.rc"
   step_lane=2 step lt "" bash -c 'echo "held=${ARBACE_HEAVY_HELD:-}"'
 )
-if grep -qx 'held=1 mode=free' "$t/runner3/hv.log" && grep -qx 'held=' "$t/runner3/lt.log" && grep -qx 'status 0' "$t/runner3/hv.rc" \
+if grep -qx 'held=1 mode=' "$t/runner3/hv.log" && grep -qx 'held=' "$t/runner3/lt.log" && grep -qx 'status 0' "$t/runner3/hv.rc" \
    && [ "$(wc -l < "$t/lock.log")" = 1 ] && grep -q "admit	hv	4" "$t/runner3/lanes/events.tsv" && grep -q "admit	lt	2" "$t/runner3/lanes/events.tsv" \
    && [ -f "$t/runner3/hv.lane-wait" ]; then
   ok "the runner's step in the free lane: admitted, then the heavy lock for the heavy step alone (ARBACE_HEAVY_HELD=1 inside it only)"
@@ -483,7 +483,7 @@ else no "--state: $(cat "$t/host-state.txt" "$t/host-env.txt")"; fi
   export GATE_LANES=1 GATE_LANE_MODE=free GATE_LANE_POLL=0.1 GATE_LANE_MEMAVAIL_KIB=$((20 * 1048576))
   step_lane=4 step cc "" bash -c 'echo "held=${ARBACE_HEAVY_HELD:-} mode=${GATE_LANE_MODE:-}"'
 )
-if grep -qx 'held=1 mode=free' "$t/runner5/cc.log" && [ "$(awk -F'\t' '$2 == "admit" && $3 == "cc" && NF == 6 {print $6}' "$t/runner5/lanes/events.tsv")" = $((20 * 1048576)) ]; then
+if grep -qx 'held=1 mode=' "$t/runner5/cc.log" && [ "$(awk -F'\t' '$2 == "admit" && $3 == "cc" && NF == 6 {print $6}' "$t/runner5/lanes/events.tsv")" = $((20 * 1048576)) ]; then
   ok "--concurrent's lanes on the free rule (GATE_LANE_MODE=free): admitted by MemAvailable, ARBACE_HEAVY_HELD=1 inside"
 else no "the runner's lanes on the free rule: $(cat "$t/runner5/cc.log" "$t/runner5/lanes/events.tsv" 2>&1 | tr '\n' ' ')"; fi
 

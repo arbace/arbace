@@ -53,7 +53,7 @@ passes() { local d=$1 x k
   for x in core1 a1 a2 b1 "$@"; do
     [ -f "$d/plan/$x.inputs" ] || continue
     k=$(sha256sum < "$d/plan/$x.inputs" | cut -c1-64); mkdir -p "$store/$x"; cp "$d/plan/$x.inputs" "$store/$x/$k.inputs"
-    printf '{:step "%s" :key "%s" :commit "c0ffee00" :worktree "t" :date "2026-11-17T00:00:00Z" :secs 10}\n' "$x" "$k" > "$store/$x/$k.edn"
+    printf '{:step "%s" :key "%s" :commit "c0ffee00" :worktree "t" :date "2026-11-17T00:00:00Z" :secs 10 :log-sha256 "0000000000000000000000000000000000000000000000000000000000000000"}\n' "$x" "$k" > "$store/$x/$k.edn"
   done; }
 
 # ---- 1. a re-seed: stage 0 moved, the crops' paths not

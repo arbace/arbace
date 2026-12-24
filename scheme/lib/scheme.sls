@@ -1,5 +1,6 @@
 ;;;; (scheme): Chez's name for its own system library, the same bindings as (chezscheme) (SMR7: 8.ms's libraries import it).
-;;;; Generated from scheme/lib/chezscheme.sls's export list (doc/scheme/MATURITY-REVIEW.md, "As built: SMR7"); regenerate it when that list changes.
+;;;; Generated from scheme/lib/chezscheme.sls's export list by tools/scheme/gen-scheme-sls.sps (doc/scheme/MATURITY-REVIEW.md,
+;;;; "As built: SMR7"); regenerate it when that list changes (the row si/scheme-exports checks it).
 (library (scheme)
   (export
     &assertion &condition &error &i/o &i/o-decoding &i/o-encoding &i/o-file-already-exists &i/o-file-does-not-exist
@@ -90,42 +91,44 @@
     pretty-print andmap ormap most-positive-fixnum most-negative-fixnum eq-hashtable? fxsra fxsll fxsrl fxlogand fxlogor fxlogxor
     fxlognot fxquotient fxremainder fxmodulo fxabs integer-length bignum? ratnum? box unbox set-box! box? append! reverse!
     list-copy fluid-let module import real-time cpu-time make-parameter parameterize atom? exact-nonnegative-integer? char-
-    string-truncate! enumerate fxnonnegative? fxnonpositive? subst substq substv subst! substq! substv! remq! remv! remove!
-    call/1cc exclusive-cond define-values interaction-environment transcoder? unget-u8 unget-char port-has-port-length?
-    port-has-set-port-length!? port-has-port-nonblocking?? port-has-set-port-nonblocking!? fresh-line port-length set-port-length!
-    port-nonblocking? set-port-nonblocking! machine-type threaded? -1+ logior logtest logbit? logbit1 logbit0 isqrt flonum->fixnum
+    string-truncate! bytevector-truncate! get-string-some! get-bytevector-some! display-condition enumerate fxnonnegative?
+    fxnonpositive? subst substq substv subst! substq! substv! remq! remv! remove! call/1cc exclusive-cond define-values
+    interaction-environment transcoder? unget-u8 unget-char port-has-port-length? port-has-set-port-length!?
+    port-has-port-nonblocking?? port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking?
+    set-port-nonblocking! port-closed? machine-type threaded? -1+ logior logtest logbit? logbit1 logbit0 isqrt flonum->fixnum
     fx+/wraparound fx-/wraparound fx*/wraparound fxsll/wraparound fxlogior fxlogtest fxlogbit? fxlogbit1 fxlogbit0 flnonpositive?
     flnonnegative? conjugate magnitude-squared sinh cosh tanh asinh acosh atanh hashtable-values hashtable-cells $hashtable-cells
     weak-cons ephemeron-cons weak-pair? ephemeron-pair? fxpopcount fxpopcount16 fxpopcount32 make-weak-eq-hashtable
     make-weak-eqv-hashtable make-ephemeron-eq-hashtable make-ephemeron-eqv-hashtable make-weak-hashtable make-ephemeron-hashtable
     hashtable-weak? hashtable-ephemeron? eq-hashtable-ref eq-hashtable-set! eq-hashtable-contains? eq-hashtable-delete!
-    eq-hashtable-update! eq-hashtable-weak? eq-hashtable-ephemeron? putprop getprop remprop merge! immutable-string?
-    mutable-string? immutable-vector? mutable-vector? immutable-bytevector? mutable-bytevector? string->immutable-string
-    vector->immutable-vector bytevector->immutable-bytevector string-append-immutable immutable-vector immutable-vector-copy
-    vector-copy vector-append immutable-vector-append vector-set/copy immutable-vector-set/copy vector-set-fixnum! string-copy!
-    substring-fill! bytevector->s8-list s8-list->bytevector bytevector-s24-ref bytevector-u24-ref bytevector-s40-ref
-    bytevector-u40-ref bytevector-s48-ref bytevector-u48-ref bytevector-s56-ref bytevector-u56-ref bytevector-s24-set!
-    bytevector-u24-set! bytevector-s40-set! bytevector-u40-set! bytevector-s48-set! bytevector-u48-set! bytevector-s56-set!
-    bytevector-u56-set! fxvector flvector make-fxvector make-flvector fxvector? flvector? list->fxvector list->flvector
-    fxvector-length flvector-length fxvector-ref flvector-ref fxvector-set! flvector-set! fxvector->list flvector->list
-    fxvector-copy flvector-copy fxvector-fill! flvector-fill! top-level-bound? top-level-value set-top-level-value!
-    define-top-level-value scheme-environment load console-output-port console-input-port console-error-port trace-output-port
-    with-input-from-string char-ready? directory-separator directory-separator? timer-interrupt-handler keyboard-interrupt-handler
-    collect collect-request-handler collect-maximum-generation collect-trip-bytes collect-generation-radix collect-notify
-    bytes-allocated disable-interrupts enable-interrupts optimize-level debug-level enable-unsafe-application
-    enable-unsafe-variable-reference enable-type-recovery print-radix print-gensym print-length print-level print-brackets
-    print-vector-length make-record-type define-record type-descriptor csv7:record-field-accessor csv7:record-field-mutator
-    csv7:record-field-mutable? csv7:record-type-field-names csv7:record-type-field-decls csv7:record-field-accessible?
-    csv7:record-type-descriptor csv7:record-type-name csv7:record-type-symbol $record-type-descriptor $record-type-field-names
-    cflonum? cfl+ cfl- cfl* cfl/ cfl= cfl-real-part cfl-imag-part cfl-conjugate cfl-magnitude-squared fl-make-rectangular gensym?
-    enable-cp0 run-cp0 $suppress-primitive-inlining internal-defines-as-letrec* generate-inspector-information
-    generate-procedure-source-information generate-interrupt-trap $enable-check-prelex-flags cp0-effort-limit cp0-score-limit
-    cp0-outer-unroll-limit undefined-variable-warnings commonization-level enable-arithmetic-left-associative
-    enable-error-source-expression compile-interpret-simple car-cas! cdr-cas! vector-cas! list-assuming-immutable? vector-copy!
-    fxvector-copy! flvector-copy! $quotient-remainder subset-mode expt-mod with-interrupts-disabled critical-section $fxu<
-    flsingle flbit-field random-seed current-eval case-sensitive gensym-count gensym-prefix pretty-line-length
-    pretty-one-line-limit pretty-initial-indent pretty-standard-indent pretty-maximum-lines eval-syntax-expanders-when
-    collect-maximum-generation-threshold-factor file-position file-length clear-input-port clear-output-port datum syntax->list
-    syntax->vector $string-ref-check? $vector-ref-check? $fxvector-ref-check? $flvector-ref-check? $bytevector-ref-check?
-    current-directory source-directories library-directories command-line-arguments reset-handler abort-handler import-notify)
+    eq-hashtable-update! eq-hashtable-weak? eq-hashtable-ephemeron? putprop getprop remprop merge! format-condition?
+    make-format-condition assertion-violationf immutable-string? mutable-string? immutable-vector? mutable-vector?
+    immutable-bytevector? mutable-bytevector? string->immutable-string vector->immutable-vector bytevector->immutable-bytevector
+    string-append-immutable immutable-vector immutable-vector-copy vector-copy vector-append immutable-vector-append
+    vector-set/copy immutable-vector-set/copy vector-set-fixnum! string-copy! substring-fill! bytevector->s8-list
+    s8-list->bytevector bytevector-s24-ref bytevector-u24-ref bytevector-s40-ref bytevector-u40-ref bytevector-s48-ref
+    bytevector-u48-ref bytevector-s56-ref bytevector-u56-ref bytevector-s24-set! bytevector-u24-set! bytevector-s40-set!
+    bytevector-u40-set! bytevector-s48-set! bytevector-u48-set! bytevector-s56-set! bytevector-u56-set! fxvector flvector
+    make-fxvector make-flvector fxvector? flvector? list->fxvector list->flvector fxvector-length flvector-length fxvector-ref
+    flvector-ref fxvector-set! flvector-set! fxvector->list flvector->list fxvector-copy flvector-copy fxvector-fill!
+    flvector-fill! top-level-bound? top-level-value set-top-level-value! define-top-level-value scheme-environment load
+    console-output-port console-input-port console-error-port trace-output-port with-input-from-string char-ready?
+    directory-separator directory-separator? timer-interrupt-handler keyboard-interrupt-handler collect collect-request-handler
+    collect-maximum-generation collect-trip-bytes collect-generation-radix collect-notify bytes-allocated disable-interrupts
+    enable-interrupts optimize-level debug-level enable-unsafe-application enable-unsafe-variable-reference enable-type-recovery
+    print-radix print-gensym print-length print-level print-brackets print-vector-length make-record-type define-record
+    type-descriptor csv7:record-field-accessor csv7:record-field-mutator csv7:record-field-mutable? csv7:record-type-field-names
+    csv7:record-type-field-decls csv7:record-field-accessible? csv7:record-type-descriptor csv7:record-type-name
+    csv7:record-type-symbol $record-type-descriptor $record-type-field-names cflonum? cfl+ cfl- cfl* cfl/ cfl= cfl-real-part
+    cfl-imag-part cfl-conjugate cfl-magnitude-squared fl-make-rectangular gensym? enable-cp0 run-cp0 $suppress-primitive-inlining
+    internal-defines-as-letrec* generate-inspector-information generate-procedure-source-information generate-interrupt-trap
+    $enable-check-prelex-flags cp0-effort-limit cp0-score-limit cp0-outer-unroll-limit undefined-variable-warnings
+    commonization-level enable-arithmetic-left-associative enable-error-source-expression compile-interpret-simple car-cas!
+    cdr-cas! vector-cas! list-assuming-immutable? vector-copy! fxvector-copy! flvector-copy! $quotient-remainder subset-mode
+    expt-mod with-interrupts-disabled critical-section $fxu< flsingle flbit-field random-seed current-eval case-sensitive
+    gensym-count gensym-prefix pretty-line-length pretty-one-line-limit pretty-initial-indent pretty-standard-indent
+    pretty-maximum-lines eval-syntax-expanders-when collect-maximum-generation-threshold-factor file-position file-length
+    clear-input-port clear-output-port datum syntax->list syntax->vector $string-ref-check? $vector-ref-check?
+    $fxvector-ref-check? $flvector-ref-check? $bytevector-ref-check? current-directory source-directories library-directories
+    command-line-arguments reset-handler abort-handler import-notify)
   (import (chezscheme)))

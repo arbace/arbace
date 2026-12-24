@@ -90,7 +90,7 @@ if goi_target_check "$root/bin/goi"; then ok "D: goi's key carries its target li
 else bad "D: goi's key does not carry the target line"; fi
 sed 's/echo "target: \$target_env"; //' "$root/bin/goi" > "$t/goi-control"
 cmp -s "$root/bin/goi" "$t/goi-control" && bad "D: the control is bin/goi itself (no target line removed)"
-sed -n '/^gc_ref() {$/,/^}$/p' "$t/goi-control" | grep -q 'declare -f stderr_head run_env' || bad "D: the control lost gc_ref's key"
+grep -q 'declare -f stderr_head run_env' <(sed -n '/^gc_ref() {$/,/^}$/p' "$t/goi-control") || bad "D: the control lost gc_ref's key"   # (no pipe into grep -q: under pipefail sed's SIGPIPE failed it)
 if goi_target_check "$t/goi-control"; then bad "D: the control (gc_ref without its target line) passes the check"
 else ok "D: the control (gc_ref without its target line) fails the check"; fi
 if grep -q 'gcref_goarch_env' <(sed -n '/^gc_ref() {$/,/^}$/p' "$root/bin/goi"); then bad "D: goi's gc_ref builds for gcref_goarch_env's arch, not its target"
