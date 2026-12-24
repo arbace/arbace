@@ -3790,3 +3790,9 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not cured, the user's decision:** repr/java's :full layer has the 32-bit mark by JF5 (a) of 2026-10-18.
 - **Left, by reading:** pyi's compiled programs look the IR up by the text alone; the keys of five built drivers do not name repr/go's printer; an ambiguous answer of Rust's trait selection is kept.
 - **Not run:** goi's check, the assembly round trip, any corpus. c2j takes the 13 changed namespaces. javac's tool executable is built again (decls.ae). Read by a32a, no fault found.
+
+## 2026-12-24 10:47 UTC: The template meanings' list holds what fp-flags-1224 added (proofs-ready-3-1224)
+
+- **Red on main since fp-flags-1224:** the full step core-native-template-meaning holds every template of the native emitter to be judged or listed with a reason; the code that raises FE_INEXACT of a long double's conversion to an integer is written only in a program that asks for the floating exceptions, and no case of the step asks. Four rows on amd64 and six on arm64 are listed with that reason: test/core/fpflags/ops.c's native run judges that code by gcc's answers. The step's sample passes on both.
+- Found by the reading of the final proofs' steps before they run (aa3f). Two more steps are known red and wait for a new record after the last landing: cgo-census (record of 12-20) and c2r-idiom (moved by c2r-assign-order-1224, the new output read and right).
+- Read by the main session.
