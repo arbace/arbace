@@ -3905,3 +3905,17 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **C++:** a header-name is masked in import lines only; a literal not closed on its line ends there; a comment over several lines is stripped whole; tokens the parser declines inside a module line make no text forms of their own. An adapter of read-print-diff that names pairs the runner would not read is refused.
 - Read by a80665d, not the author, by programs beside the base's converter: every cure holds, nothing regresses. Five gaps of the same kind are at the base too (a comment between `import` and the header's name, a quoted name with a semicolon, two splices, two names that look like a literal or a comment), printed back right in all five: for a later branch.
 - On the branch on arm64: `bin/read-print-diff --record cpp haskell` once, only the four new pairs added; `bin/repr-haskell test` 11 of 11; 14 attached items; the compile check of five namespaces 0 failed. Each cure put back alone fails its own row.
+
+## 2026-12-24 12:01 UTC: C++: no function converts to a non-returning function's pointer as a template argument, as in g++ (atomics-order-1224's first commit)
+
+- The checker had taken a function declared with GNU's noreturn as the argument of `template <fptr>` with `typedef void (*fptr)() __attribute__((noreturn));`, and a plain or `[[noreturn]]` one had been refused partly by accident: g++ 15.2 refuses every function there (template/pr34938-1.C's kind; clang++ 23 takes GNU's). template.ae's noret-check! refuses always now, a variable's `S<g>` too, whose refusal had been thrown and then dropped for its wording, and `&bar<g>` asks what `bar<g>` asks.
+- The row n01-refused.C has an error on every line g++ has one and none elsewhere; three mutants.
+- Read by ab0c with about 200 declarations beside g++: nothing refused that g++ takes. Still taken where g++ refuses, named in doc/cpp/SPEC.md: the function in parentheses or cast, a null constant, a constexpr pointer to it, a default argument.
+- On the branch: 577 recorded files of g++.dg/template: 522 pass, the record says 521 (crash127.C passes since cpp-dead-case-1224: the last records' to renew); the compile check of template and sema 0 failed.
+- The branch goes on with the order of atomic operations on arm64.
+
+## 2026-12-24 12:11 UTC: C to Rust and to Go: structs read again (c-member-line-1224)
+
+- **Broken by c-constraints-1224** (72445a9d8a, 09:57 UTC): the line of each member, kept for gcc's duplicate-member message, was metadata on the member's map, and the raisers wrote it into the program's data. c2r ended in a ClassCastException for every struct whose members are read, so for every program with <stdio.h>; cgo handed every function that touches a struct to ci's machine tier and said nothing, its answers right and much less tested.
+- **Cured in one line** (arbace/c/check.ae: the members lose the metadata once the record is laid out). Four struct programs: c2r judges all four again, cgo has every function back in the Go tier; three equal gcc on both roads, the fourth differs by an enumeration over bool, enum-bool-1224's.
+- **Why nothing said so:** the rows that would have failed are in full steps only (cgo-sample, cgo-census, c2r-sample), and c-diff's cgo road doesn't look at the tiers. A smoke of one struct program over the C roads joins the landings' checks, and c-diff will count the tiers.
