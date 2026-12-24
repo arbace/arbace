@@ -35798,9 +35798,14 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
             Those are the host's live threads, which stage 0 lists through its root group's enumerate, less those alive at
             the run's start. A thread still alive past 10 s (`thread-wait-ms`) fails the run with its name.
           - The run route waits, after its last program and before it reads `late-refusals`, for the threads its programs
-            started, daemons too, within 1 s (`route-wait`, `route-wait-ms`), and names each still alive ("left-over
-            thread: NAME", a note in the judge's output: its later refusals unread). a80665d's P2 on 3decc5c5b5: the route
-            read them at once, and a refusal after the last program was dropped.
+            started, daemons too, within 1 s (`route-wait`, `route-wait-ms`). a80665d's P2 on 3decc5c5b5: the route read
+            them at once, and a refusal after the last program was dropped.
+          - Each thread still alive past the wait is named with the run that started it: "left-over thread PROGRAM: NAME".
+            PROGRAM is the run at whose end the thread was first seen alive (`thread-owners`, kept by `end-run!`), or
+            "(none)". Its later refusals go unread, so the judge fails it by that name, unless the program records one
+            (`:leaves`): a non-pass of the refused class, stale when no thread is left over. a80665d's G1 on d578b9eee3:
+            a thread that refused past the wait passed, the left-over thread a note alone. A thread one run's leftover
+            starts during a later run is that later run's.
           - Programs silent-leak, silent-after, silent-async and silent-after-2 run Yvz's pLeak, pAfter, pAsync and pAfter
             in that order in one process. pLeak is refused under its own name (`:refused`) and pAfter gives "after" both
             times.
@@ -35817,16 +35822,22 @@ HotSpot's line for each cure, each failing at 13902d2b7c's code, each with its c
               silent-worker-use passed and the refusal failed under silent-worker-mk's name.
             - Task first: pUse starts the worker in its own run, so the refusal is its slot's (`:refused "class"`), and
               pMk gives "mk". The same at 3decc5c5b5: this order is the in-run case kept beside the other.
-          - Program silent-late, the default list's last, is Yxd's pLate: a daemon thread refuses 400 ms after the entry
+          - Program silent-late, the default list's last but silent-leaves, is Yxd's pLate: a daemon thread refuses 400 ms after the entry
             returns, met in the route's wait, so silent-late records it (`:late "class"`). At 3decc5c5b5 it was dropped,
             and silent-late failed as stale. A late refusal of a daemon a program leaves is met in whichever run is under
             way, or in the route's wait after the last program: each such row's place in the list is part of its record.
+          - Program silent-leaves, after silent-late, is Yxe's pLeave: Yxt's shape, its daemon refusing 1500 ms after the
+            entry returns, alive past the route's wait, so "left-over thread silent-leaves", which records it (`:leaves
+            true`). At d578b9eee3 it passed whether it recorded it or not; unrecorded, it now fails by its name. Its line
+            "leaves" is by reading, with no HotSpot run.
           - The five rows' expected lines are by reading, one JVM a program: "mk" and "use" are the two lines HotSpot printed
             for rv9's pMk and pUse (a80665d's run), whose code Yxw's and Yxv's entries are, renamed; "late" is pLate's, new
             here, with no HotSpot run (its daemon ends with the JVM before its 400 ms).
           - The judge's own control `late refusal`: a late refusal of a program recording none fails by its name, one met
             during its run by both names, a `:late` program's expected result without its late refusal fails as stale,
             and so does a `:during` program's.
+          - The judge's own control `left over`: a thread left over by a program recording none fails by its name, and a
+            `:leaves` program's expected result without one fails as stale.
       - The judge counts the line as a non-pass of its own class, "refused", never equal. It does so only for a program that
         records the kind (`:refused`); any other refusal fails. A program recording a refusal that no longer refuses fails
         as stale, even when its result is the expected one (M5); the judge's own control `refused stale` checks that.

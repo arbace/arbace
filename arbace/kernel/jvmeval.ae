@@ -1601,11 +1601,17 @@
       (.set ^java.util.concurrent.atomic.AtomicReference run-current tok))
     {:tok tok :before (live-threads)}))
 
+(defonce ^:private thread-owners
+  ;; each thread the runs started, by the run it was first seen alive at the end of (end-run!): the program a left-over
+  ;; thread's line names (route-wait; a80665d's G1 on d578b9eee3); weak, a thread's entry gone with it
+  (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
 (defn- end-run!
   "The run begun as r ends: the non-daemon threads it started still alive waited for, as the JVM waits for them before it exits
-  (a80665d's N1 on d9f76c876f: pLeak's thread refused after its entry returned), within thread-wait-ms; then its token retired.
-  The run's refusal's line (refusal-slot), else a line naming a thread still alive past the bound (the run's failure), else nil."
-  [{:keys [before]}]
+  (a80665d's N1 on d9f76c876f: pLeak's thread refused after its entry returned), within thread-wait-ms; then its token retired,
+  and each thread it started still alive, daemons too, kept as its (thread-owners). The run's refusal's line (refusal-slot),
+  else a line naming a thread still alive past the bound (the run's failure), else nil."
+  [{:keys [before ^objects tok]}]
   (let [started (when before (remove (fn [^Thread t] (or (contains? before t) (.isDaemon t) (= t (Thread/currentThread))))
                                      (live-threads)))
         deadline (+ (System/currentTimeMillis) thread-wait-ms)
@@ -1613,6 +1619,9 @@
         slot (locking run-lock
                (.set ^java.util.concurrent.atomic.AtomicReference run-current nil)
                (.get ^java.util.concurrent.atomic.AtomicReference refusal-slot))]
+    (when before
+      (doseq [^Thread t (live-threads) :when (not (or (contains? before t) (= t (Thread/currentThread)) (.containsKey ^java.util.Map thread-owners t)))]
+        (.put ^java.util.Map thread-owners t (aget tok 0))))
     (or slot
         (when (seq alive)
           (str "core.jvm-eval: core-refused: thread: " (.getName ^Thread (first alive)) " alive " thread-wait-ms
@@ -2898,7 +2907,9 @@
    "silent-worker-use" {:fixture "sil-worker.ae" :entry ["Yxw" "pUse" [] []] :late "class" :during "silent-worker-mk"}
    "silent-worker-use-2" {:fixture "sil-worker.ae" :entry ["Yxv" "pUse" [] []] :refused "class"}
    "silent-worker-mk-2" {:fixture "sil-worker.ae" :entry ["Yxv" "pMk" [] []]}
-   "silent-late" {:fixture "sil-worker.ae" :entry ["Yxd" "pLate" [] []] :late "class"}})
+   "silent-late" {:fixture "sil-worker.ae" :entry ["Yxd" "pLate" [] []] :late "class"}
+   ;; a80665d's G1 on d578b9eee3: a thread alive past the route's wait, its run's (thread-owners), the default list's last
+   "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -3643,6 +3654,10 @@
                                  (boolean (and k (str/starts-with? v (str "core.jvm-eval: core-refused: " k ": "))
                                                (if d (= (:during m) p) (nil? (:during m)))))))
         late? (fn [q] (some (fn [[p d :as x]] (and (= q (or d p)) (late-ok? x))) lates))
+        ;; the threads left over (route-wait): {PROGRAM [NAME ...]}, PROGRAM the run that started the thread (thread-owners), or
+        ;; (none); each a failure by that name unless the program records one (:leaves; a80665d's G1 on d578b9eee3: a thread that
+        ;; refused past the route's wait passed, the left-over thread a note alone)
+        leftovers (reduce (fn [m ^String l] (if-let [[_ p t] (re-matches #"left-over thread (\S+): (.*)" l)] (update m p (fnil conj []) t) m)) {} lines)
         out (volatile! []) ok (volatile! true) seeds (volatile! [])
         say (fn [pass? s] (when-not pass? (vreset! ok false)) (vswap! out conj (str (if pass? "   ok   " "   FAIL ") s)))
         verdict (fn [p route v w]
@@ -3651,10 +3666,20 @@
                     ;; entry's end, a daemon's, N1 on d9f76c876f; with :during, a thread that run started, met in this one's, P1 on
                     ;; 3decc5c5b5): one of that kind a non-pass of the refused class, whatever
                     ;; its result; none a failure, stale
-                    (and (= route "core") (:late (programs p)))
-                    (if (late? p)
-                      (vswap! out conj (str "   refused " p " " route ": " (pr-str v) ", a late refusal recorded (:late), never equal: expected " (pr-str w)))
-                      (say false (str p " " route ": " (pr-str v) ", stale: its :late " (pr-str (:late (programs p))) (when-let [d (:during (programs p))] (str " with its :during " (pr-str d))) " records a late refusal it no longer meets")))
+                    ;; a program recording a thread left over (its :leaves: one its run started, alive past the route's wait,
+                    ;; its later refusals unread; a80665d's G1 on d578b9eee3): a non-pass of the refused class, whatever its
+                    ;; result, and with its :late, both met; none a failure, stale
+                    (and (= route "core") (or (:late (programs p)) (:leaves (programs p))))
+                    (let [m (programs p)
+                          miss (cond-> []
+                                 (and (:late m) (not (late? p)))
+                                 (conj (str "its :late " (pr-str (:late m)) (when-let [d (:during m)] (str " with its :during " (pr-str d))) " records a late refusal it no longer meets"))
+                                 (and (:leaves m) (not (get leftovers p)))
+                                 (conj "its :leaves records a thread left over it no longer leaves"))]
+                      (if (empty? miss)
+                        (vswap! out conj (str "   refused " p " " route ": " (pr-str v) ", " (str/join " and " (remove nil? [(when (:late m) "a late refusal") (when (:leaves m) "a thread left over")]))
+                                              " recorded (" (str/join ", " (remove nil? [(when (:late m) ":late") (when (:leaves m) ":leaves")])) "), never equal: expected " (pr-str w)))
+                        (say false (str p " " route ": " (pr-str v) ", stale: " (str/join "; " miss)))))
                     ;; a program recording a refusal at run time (its :refused, the kind) on the core: the refusal's line of
                     ;; that kind a non-pass of its own class, printed and counted, never equal (a80665d's K4 on 71561f07f7);
                     ;; any other result a failure, an equal one stale (M5 on 2b9d422658: a cured refusal kept its :refused)
@@ -3685,8 +3710,10 @@
     (doseq [[p d v :as x] lates :when (not (late-ok? x))]
       (say false (str "late refusal of " p (if d (str " during " d ": " (pr-str v) ", met by a thread " p "'s run started, in " d "'s run")
                                                (str ": " (pr-str v) ", met by a thread its run started after the run's end, or of no run's")))))
-    ;; a thread the runs started still alive past the route's wait (route-wait): named, its later refusals unread, no verdict
-    (doseq [^String l lines :when (str/starts-with? l "left-over thread: ")] (vswap! out conj (str "        " l ", its refusals after the wait unread")))
+    ;; a thread the runs started still alive past the route's wait (route-wait), its later refusals unread: a failure by the
+    ;; name of the run that started it, but of a program recording one (:leaves)
+    (doseq [[p ts] (sort leftovers) :when (not (:leaves (programs p))) t ts]
+      (say false (str "thread left over by " p ": " t ", its refusals after the route's wait unread")))
     (doseq [[c [p why]] (sort controls) :let [v (get cs c)] :when v]
       (say (and (not= v (seen (get want p))) (str/includes? (str v) why))
            (str "control " c " (" p "): " (pr-str v) " must differ from " (pr-str (seen (get want p))) " and name " why)))
@@ -3754,8 +3781,21 @@
                             (when d (str "; " d "'s without the one its :during names, as stale")))]
                  [false (str "   FAIL control late refusal: " (if qf "" (str q "'s late refusal passes; ")) (if wf "" (str "one during " q "'s run passes; "))
                              (if af "" (str a "'s stale :late passes; ")) (if df "" (str d "'s stale :during passes")))]))
-        all (and ok (first yes) (first read) (first other) (first stale) (first late))]
-    [all (conj out (second yes) (second read) (second other) (second stale) (second late)
+        ;; the judge's left-over threads (G1): a program's expected result with a thread its run left over, the program
+        ;; recording none, must fail by its name; a program recording one (:leaves) without it must fail as stale
+        leaves (let [want (expected root)
+                     q (first (sort (keep (fn [[p m]] (when (and (not (:refused m)) (not (:late m)) (not (:leaves m)) (string? (get want p))) p)) programs)))
+                     a (first (sort (keep (fn [[p m]] (when (:leaves m) p)) programs)))
+                     [qok qout] (when q (judge* root [(str "result " q " core: " (pr-str (get want q)))
+                                                      (str "left-over thread " q ": \"a control's\", alive " route-wait-ms " ms past the last program")] rd))
+                     [aok aout] (when a (judge* root [(str "result " a " core: " (pr-str (get want a)))] rd))
+                     qf (and q (not qok) (some #(str/includes? % (str "thread left over by " q ": ")) qout))
+                     af (or (nil? a) (and (not aok) (some #(str/includes? % ", stale: its :leaves ") aout)))]
+                 (if (and qf af)
+                   [true (str "   ok   control left over: " q "'s thread left over, by its name, fails" (when a (str "; " a "'s expected result without its thread left over fails as stale")))]
+                   [false (str "   FAIL control left over: " (if qf "" (str q "'s thread left over passes; ")) (if af "" (str a "'s stale :leaves passes")))]))
+        all (and ok (first yes) (first read) (first other) (first stale) (first late) (first leaves))]
+    [all (conj out (second yes) (second read) (second other) (second stale) (second late) (second leaves)
                (str "core.jvm-eval: " (if all "pass" "FAIL")
                     (if (seq seeds)
                       (str ", " (count seeds) " programs host-seed (" (str/join ", " seeds) "), equal only when read as the host makes it ("
@@ -3776,10 +3816,11 @@
                            (catch Throwable e (str "error: " e)))]
                 (println (str "result " p " " route ": " (pr-str r)))))
             ;; the threads the runs started, daemons too, waited for within route-wait-ms before the late refusals are read
-            ;; (a80665d's P2 on 3decc5c5b5: one met after the last program was dropped), each still alive named
+            ;; (a80665d's P2 on 3decc5c5b5: one met after the last program was dropped), each still alive named with the run that
+            ;; started it (thread-owners), or (none): the judge's failure by that name unless it records one (:leaves; G1 on d578b9eee3)
             (when (= route "core")
               (doseq [^Thread t (route-wait before)]
-                (println (str "left-over thread: " (pr-str (.getName t)) ", alive " route-wait-ms " ms past the last program"))))
+                (println (str "left-over thread " (or (.get ^java.util.Map thread-owners t) "(none)") ": " (pr-str (.getName t)) ", alive " route-wait-ms " ms past the last program"))))
             ;; the refusals no run owned (late-refusals: a thread a run left running, a pool's worker), each by its run's name,
             ;; and the run under way's when one was
             (doseq [[lp ld l] @late-refusals]
