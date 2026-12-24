@@ -45,3 +45,25 @@ _Pragma("GCC error \"x\"") /* { dg-error "x" } */
 #define 1
 #endif
 int z;
+/* c-pp-dg-1224 from here */
+#pragma GCC dependency /* { dg-error "expects ..FILENAME.. or .<FILENAME>." } */
+#pragma GCC dependency foo /* { dg-error "expects ..FILENAME.. or .<FILENAME>." } */
+#define xx 1
+#pragma GCC poison xx uu
+#ifdef uu /* { dg-error "attempt to use poisoned .uu." } */
+#endif
+#if xx /* { dg-error "attempt to use poisoned .xx." } */
+#error "poisoned, a macro no more"
+#endif
+#if 1
+#elif defined uu
+#endif
+#pragma foo uu /* { dg-error "attempt to use poisoned .uu." } */
+#pragma GCC poison uu
+#define P1 _Pragma("GCC poison ww")
+P1 ww; /* { dg-error "attempt to use poisoned .ww." } */
+int tt; _Pragma("GCC poison tt") int ss;
+_Pragma("GCC poison rr") rr; /* { dg-error "attempt to use poisoned .rr." } */
+_Pragma("uu") /* { dg-error "attempt to use poisoned .uu." } */
+#if (1 /* { dg-error "missing ... in expression" } */
+#endif
