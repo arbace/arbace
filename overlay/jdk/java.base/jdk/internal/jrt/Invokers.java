@@ -63,6 +63,20 @@ public final class Invokers {
         return a;
     }
 
+    /**
+     * The class of the program's code that called the caller-sensitive method calling this one, as Reflection.getCallerClass
+     * (the frames of reflection, of method handles and of the caller-sensitive API's own classes skipped), or null: the
+     * caller is the JDK's or the run time's code, or not known (jvm-resources-1224). jrt's native (reflect.ae).
+     */
+    public static Class<?> programCaller() {
+        return programCaller0();
+    }
+
+    private static native Class<?> programCaller0();
+
+    /** Reflection.verifyMemberAccess of code of class caller to a member of class member with modifiers, no target. */
+    static native boolean canAccess0(Class<?> caller, Class<?> member, int modifiers);
+
     /** MethodHandles.lookup() in code of class caller. */
     public static MethodHandles.Lookup lookup(Class<?> caller) {
         return access().lookup(caller);

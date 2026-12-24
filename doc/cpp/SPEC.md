@@ -1434,6 +1434,60 @@ function to size_t, [expr.new]/8 (before, "conversion from" the class). Limits, 
 exception path of (h) is read in the IR, the silent rows' runtime stubbing exceptions (its program, main's run of
 hdr6-array-temp-throw, gives 3002, 3001 and 3002 by both compilers). Built as recommended, not ruled by the user.
 
+**What the standard headers ask, continued (cpp-headers-7-1224).** Main's census of real programs' headers again (u04's
+atomic<struct>, u06's <cmath> of mixed types) and two loud refusals cpp-headers-6-1224 named as its limits, cured in the
+code generator, the checker unchanged; each row's output g++ 15.2's and clang++ 23's, alike (main's runs, 2026-12-24)
+but where its header says otherwise: (a) an enclosing lambda's init-capture named in a nested lambda is an entity of the
+enclosing call operator's body ([expr.prim.lambda.capture]/6), captured by the nested lambda as that body's variables are,
+by its default or explicitly, `[x]` and `[&x]`, its initializer the enclosing closure's member; in an unevaluated operand
+no capture (`hdr7-nested-init-capture`, with `hdr7-nested-move` a control; before, the member's index taken in the nested
+closure's fields, a crash); (b) an init-capture pack named there, `[...u = t] { return [&] { return (u + ...); }(); }`, the
+same for each element, by the default, `[u...]` and `[&u...]`, in a lambda inside the pack's own expansion, and in sizeof
+and sizeof... alone with no capture (`hdr7-nested-pack`, clang++'s output: g++ 15.2 refuses the lambda inside the expansion,
+"parameter packs not expanded", its own gap; before, "an init-capture pack named in a nested lambda"); (c) GNU's generic
+`__atomic_load`, `__atomic_store`, `__atomic_exchange` and `__atomic_compare_exchange` of a class, std::atomic<S>'s, of 1, 2,
+4 and 8 bytes, inline as g++ makes them: the `_N` built-in of the object's size, its representation moved and compared whole,
+padding too (`hdr7-atomic-class`; before, "__atomic_load of" the class); (d) a fold expression in a dependent decltype of a
+function template's signature, Itanium 5.1.6's `fl`, `fr`, `fL` and `fR`, a function parameter pack `fp_` (in a parameter's
+own type `fL0p_`, the parameter one level out), a type pack's constructions and casts, and an alias template's fold over its
+own pack: of `Pt<T, U>` expanded ([temp.variadic]/11), `pl E1 E2`, of `Pt<T...>` kept; with it a function parameter pack's
+expansion in a decltype, `decltype(s(t...))`, is the dependent decltype `cl 1s sp fp_`, and a function parameter pack named in
+one is `fp_`, `Dtfp_E` of `decltype(x)` in a fold of a requires-clause (before, the pattern's type was mangled, and the pack
+as an unresolved name, `2as` and `1x`: the codegen samples pack-trailing-return and lambda-constraint, their forms' digests
+recorded again, those names alone changed) (`hdr7-fold-*`, NAME.names the program's mangled names, both compilers' alike,
+which silent-defaults.sh now compares; before, "a dependent decltype's a CXXFoldExpr"). Limits, by name: an atomic of a class
+of another size is libatomic's call (`__atomic_load_16`, or the generic `__atomic_exchange` by size), which the link has not
+(`hdr7-atomic-class-16`, `hdr7-atomic-class-odd`); an alias template's pack bound to a type and an expansion, `Pt<T, U...>`,
+"a fold over an alias template's pack beside another pack" (`hdr7-fold-alias-mixed`). The
+checker's reading of the nested lambdas is as before. Built as recommended, not ruled by the user.
+
+**a58e's reading of cpp-headers-7-1224.** Its NOT YET and cpp-headers-6-1224's last loud refusals, cured in the code generator,
+the checker unchanged, each row a58e's program or main's, its output (and NAME.names its names) g++ 15.2's and clang++ 23's,
+alike (main's runs, 2026-12-24) but where its header says otherwise: (e) an alias template's decltype met in a function
+template's signature (template.ae's sym-sig, `*sig-decltype*`) is dependent as the function type's own, and in either a
+decltype whose operand's subexpressions have dependent types though its own does not, `(T() && T())` (instantiation-dependent,
+[temp.dep.expr]): Itanium's DT when its expression mangles, `An<T...>` of `decltype((T() && ...))` DTfraacvT__EE, `An<T,
+T>` DTaacvT__EcvS0__EE, one that does not keeping the analysis' type as before (`hdr7-alias-fold`, and `hdr7-fold-shapes`
+a58e's two units fo.h and fo1.cpp as one; before, the analysis' type, the pack's expansion and bool); (f) a requires-clause's
+sizeof... of a pack and its binary fold in the function's name, Itanium's sZ of a function or a template parameter (the latter
+as clang's mangleTemplateParameter writes it, no substitution candidate) and fR of the pack on the left, fL on the right
+(`hdr7-requires-sizeof`, `hdr7-requires-fold`, clang++'s names: g++ 15.2 spells a function parameter there fL0p_ and defines
+the old name beside each; before, the clause was left out of the name, so the codegen sample lambda-constraint's p1 and p3,
+its digest recorded again); (g) an init-capture named in a decltype inside its own lambda is its declared type, the closure's
+member's, `[&r = y0]`'s int&, and `static_cast<decltype(u)>(u)` of a pack's element the same (`hdr7-init-capture-decltype`,
+`hdr7-init-capture-packs` a58e's u2 to u7, v2 and v3; before, its operand's "* of a non-pointer" left the decltype dependent,
+a refused conversion); (h) an array's braced functional cast, `AS{S(3), S(4)}` of `typedef S AS[2]` and `A{1, 2, 3}` of `using
+A = int[]`, its bound the list's count ([expr.type.conv]/2), and GNU's compound literal of an array, `(S[]){S(1), S(2)}`,
+are a temporary array (GCC's manual: in C++ a compound literal is a temporary), its elements destroyed last to first where
+its lifetime ends, discarded, bound to a const reference directly ([dcl.init.ref]/5.3.1, an identity in overload resolution)
+and converted to a pointer (`hdr7-array-cast`, `hdr7-complit-bound`, `hdr7-complit-pointer`; before, "a braced functional cast
+of a scalar type with 2 elements", cpp-headers-6-1224's limit, and "expression CompoundLiteralExpr"); and a row of what was
+right already, a nested list of such a class deducing `T (&&)[N][M]` (`hdr7-nested-list-deduce`). Limits, by name: an array's
+cast of an omitted bound whose braces are elided, "an array's braced functional cast of an omitted bound, its braces elided";
+`decltype((y))` of an init-capture is the member's non-const lvalue, which clang++ makes const in a lambda not mutable (no row);
+a closure's own names (`$_N`) keep their template arguments' type-constraints and requires-clauses (`Tk5Small`, `Q...`), which
+clang++ leaves out: internal, no link depends on them. Built as recommended, not ruled by the user.
+
 **Enumerations over bool** (cpp-enum-bool-1224). A value cast to `enum E : bool` is first converted to bool ([expr.static.cast]/10, CWG 2338): `(E)2` and
 `(E)256` are true, as clang++ 23.1.5 has them. g++ 15.2 keeps the low bit, and the code generator had done so too, while its constant evaluation said 1. A floating
 value is truncated, as in both compilers: `(E)0.5` is false, and from 2 on no constant. The checker refuses for every enumeration what both compilers refuse and it

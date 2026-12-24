@@ -848,7 +848,7 @@
                 (some (fn [j] (let [^T t (tok-at p j)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
                       (range (long (:ab part)) (inc (long (:ae part))))))))
 
-(declare spec-of-qualifier)
+(declare spec-of-qualifier partial-key)
 (defn- targ-nontype-at?
   "cpp-read-tail4: whether token `i` begins a template argument of a class template's template-id whose parameter at that
   position is a non-type parameter (the template found by name, its :tps; a pack parameter taking the rest)."
@@ -1854,7 +1854,8 @@
   [^P p can-init can-range]
   (if (and can-init (is? p "using"))
     :init-decl
-    (let [r (tp-decl-spec p :false)]
+    (let [typename? (is? p "typename")
+          r (tp-decl-spec p :false)]
       (case r
         :true (tentatively p (fn [p]
                                ;; a declaration: which kind is decided by what follows its first declarator
@@ -1867,6 +1868,12 @@
                                  (when (and can-range (is? p "{") (#{"struct" "class" "union" "enum"} (ts (tok-at p b0))))
                                    (skip-balanced! p)
                                    (loop [] (when (not= :false (tp-decl-spec p :false)) (when (not= :error (tp-consume-decl-spec! p)) (recur))))))
+                               ;; (cpp-headers-8-1224: a type and at once a braced list, `if constexpr (typename A::is_always_equal{})` of
+                               ;; <basic_string.h>'s operator+(string &&, string &&), is a functional cast, [expr.type.conv]/1: no
+                               ;; declarator is empty, [stmt.pre]'s condition)
+                               (if (and typename? (is? p "{"))
+                                :expr
+                               (do
                                ;; a structured binding: [ ... ] after the specifiers (and & or &&)
                                (when (or (is? p "&") (is? p "&&")) (when (is-at? p 1 "[") (adv! p)))
                                (if (and (is? p "[") (not (is-at? p 1 "[")))
@@ -1874,7 +1881,8 @@
                                  (tp-declarator! p false true false (is? p "auto")))
                                (cond (or (is? p "=") (is? p "{")) (if (and can-init (let [b (ix p)] (skip-until! p #{";" ")"}) (let [r (is? p ";")] (seek! p b) r))) :init-decl :cond-decl)
                                      (and can-range (is? p ":")) :for-range
-                                     :else :init-decl)))
+                                     (and typename? (is? p ")")) :expr ; (`if (typename A::is_always_equal())`)
+                                     :else :init-decl)))))
         (:false :error) :expr
         :ambig (tentatively p (fn [p]
                                 (let [auto? (is? p "auto")]
@@ -3641,7 +3649,9 @@
                  (decline! p (str "statement: " (:why (ex-data x))) (:at (ex-data x)) b)
                  (when (System/getenv "CPP_HDR_TRACE")
                    (binding [*out* *err*] (println "header statement decline:" (.-f (tok-at p b)) (.-o (tok-at p b)) (ex-message x)))))
-               (node p "NativeDecline" b (max b (long e)) {}))
+               (node p "NativeDecline" b (max b (long e))
+                     ;; (cpp-headers-8-1224: a header's, its reason and place, for the refusal of the function that holds it)
+                     (if (main-tok? p b) {} {:_why (str (:why (ex-data x)) " (" (.-f (tok-at p b)) ", offset " (.-o (tok-at p b)) ")")})))
              (throw x))))))
 
 (defn parse-compound-stmt [^P p]
@@ -8151,7 +8161,15 @@
           (cond
             ;; a typedef
             (:typedef ds)
-            (let [base' (if (= :unnamed (:t base)) (assoc base :t :elab :s (or nm "")) base)
+            (let [;; (cpp-headers-8-1224: [dcl.typedef]/9, an unnamed class or enumeration takes the first name declared to be it: Q of
+                  ;; `typedef struct { } *P, Q, R;`, spelled so for the later ones, and none of `typedef const struct { } A;`; every name
+                  ;; had been spelled its own class)
+                  base' (if (= :unnamed (:t base))
+                          (if-let [q (or (some (fn [o] (when (= (get-in o [:type :qualType]) (str (:kw base) " " (:name o))) (:name o))) out)
+                                         (when (and nm (not (:c ds)) (not (:v ds)) (= base (build-type base d))) nm))]
+                            (assoc base :t :elab :s q)
+                            base)
+                          base)
                   as (attr-nodes p)
                   ty (vectorized (build-type (with-cv base' (:c ds) (:v ds)) d) (concat (:attrs ds) (:attrs d) as))
                   ;; (CP303 (a): the unknown GNU attributes as a variable's, CP294 (a))
@@ -10575,7 +10593,9 @@
                                            (and trc (not generic) (not trc-bad)) (assoc :_trc trc)
                                            ;; (cpp-diff-1223: written in a macro, its place in the source is the expansion's, not its
                                            ;; text: the tokens before its body, which Sema reads the captures and `mutable` from)
-                                           (and @hend (some #(.-mac ^T (tok-at p %)) (range b (inc (long (last-ix p)))))) (assoc :_head (tok-text p b @hend))))))))
+                                           ;; (cpp-headers-8-1224: in a header always: its tokens say of no macro, and `#define L(n) []{...}` expanded
+                                           ;; in the header that defines it had crashed Sema)
+                                           (and @hend (or (not (main-tok? p b)) (some #(.-mac ^T (tok-at p %)) (range b (inc (long (last-ix p))))))) (assoc :_head (tok-text p b @hend))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Declaration sequences, recovery, skim mode, the unit
@@ -10604,6 +10624,34 @@
           :else (do (when (and (identical? :kw (.-k t)) (#{"class" "struct" "union" "enum" "typedef"} (.-s t))) (reset! classy true))
                     (adv! p) (recur)))))))
 
+(defn- header-decline!
+  "cpp-headers-8-1224: a header's declaration, the tokens [b, e], that the parser could not read, kept with the parser's DECLTYPES (so in
+  the header cache's state) under \" declines\": {:name :qual :why :file :off}, :name a function's before its first parenthesis, else a
+  class's, :qual its qualifier's text. The code generator's list of dropped declarations takes them, so that a use names them."
+  [^P p ^long b ^long e why]
+  (let [tx (fn [i] (.-s ^T (tok-at p i)))
+        paren (loop [i b] (cond (> i e) nil (= "{" (tx i)) nil
+                                (and (= "(" (tx i)) (> i b)
+                                     (or (and (identical? :id (.-k ^T (tok-at p (dec i))))) (some #(= "operator" (tx %)) (range (max b (- i 4)) i)))) i
+                                :else (recur (inc i))))
+        op (when paren (last (filter #(= "operator" (tx %)) (range (max b (- (long paren) 4)) paren))))
+        at (cond op op paren (dec (long paren))
+                 :else (loop [i b] (cond (>= i e) nil (#{"class" "struct" "union" "enum"} (tx i)) (inc i) :else (recur (inc i)))))
+        q (when (and at (> (long at) (inc b)) (= "::" (tx (dec (long at)))))
+            ;; (the class's name before its arguments, `_Map_base<...>::operator[]`)
+            (loop [i (- (long at) 2) d 0]
+              (cond (< i b) nil
+                    (= ">" (tx i)) (recur (dec i) (inc d))
+                    (= ">>" (tx i)) (recur (dec i) (+ d 2))
+                    (= "<" (tx i)) (recur (dec i) (dec d))
+                    (pos? d) (recur (dec i) d)
+                    :else (tx i))))
+        nm (when at (if op (apply str (map tx (range op (if (= (inc (long op)) paren) (+ (long paren) 2) paren)))) (tx at)))]
+    (when nm
+      (.put ^HashMap (stv p DECLTYPES) " declines"
+            (conj (or (.get ^HashMap (stv p DECLTYPES) " declines") [])
+                  {:name nm :qual q :fn (boolean paren) :why (str why) :file (.-f (tok-at p b)) :off (.-o (tok-at p b))})))))
+
 (defn- decl-or-decline [^P p ctx]
   (let [b (ix p)]
     (try (parse-external-decl p ctx)
@@ -10615,6 +10663,7 @@
                (if (or (skim? p) (not (main-tok? p b)))
                  (do (when (and *full-headers* (not (skim? p)) (System/getenv "CPP_HDR_TRACE"))
                        (binding [*out* *err*] (println "header decline:" (.-f (tok-at p b)) (.-o (tok-at p b)) (ex-message x))))
+                     (when (and *full-headers* (not (skim? p))) (header-decline! p b e (:why (ex-data x))))
                      [])
                  (do (decline! p (str "declaration: " (:why (ex-data x))) (:at (ex-data x)) b)
                      [(node p "NativeDecline" b (max b (long e)) {})])))

@@ -20,12 +20,15 @@
 
   check: java.util.ResourceBundle/getBundle, the executable's (its translated jrt overlay: a build of the change).
   --copy FORMS: the logic of a converted ResourceBundle.ae (jdk/forms/java/util/ResourceBundle.ae) proved on any
-  executable, before a build: its getBundle(String, Locale) and newBundle methods, as the forms have them, defined by the
-  interpreter in a class java.util.RbCopy, with three mechanical replacements (the interpreter reaches only the public
-  members of the compiled classes, RD2): Control/INSTANCE is ResourceBundle.Control.getControl(FORMAT_DEFAULT), the same
-  instance; ResourceBundle/newBundle is RbCopy/newBundle; (.setParent last b), protected, is RbCopy/link, which records
-  the parent in a map the descriptions walk as getObject walks parent. --cut (a negative control): newBundle's
-  java.properties format cut (Class.getResourceAsStream answers null), the java.class format alone, as HEAD's jrt before
+  executable, before a build: its getBundle0, newBundle, keepCause and throwMissingResourceException methods, as the forms
+  have them, defined by the interpreter in a class java.util.RbCopy, asked with the system class loader (the caller's of a
+  program), with mechanical replacements (the interpreter reaches only the public members of the compiled classes, RD2):
+  Control/INSTANCE is ResourceBundle.Control.getControl(FORMAT_DEFAULT), the same instance; ResourceBundle's own methods are
+  RbCopy's; Control's private newBundle0 of a bundle name is its public newBundle of the name and Locale.ROOT, and
+  toResourceName0 toResourceName; (.setParent last b), protected, is RbCopy/link, which records the parent in a map the
+  descriptions walk as getObject walks parent; the found bundle's private name and locale are not set, nor the exception's
+  cause (its constructor's fourth argument). --cut (a negative control): newBundle's java.properties format cut
+  (FORMAT_CLASS, and Class.getResourceAsStream answers null), the java.class format alone, as HEAD's jrt before
   jrt-rbprops-1206: must fail. --control (the comparison's negative control): each case held to the next case's
   answer: must fail. The default locale is pinned to en_US, the JDK run's (review-1206); --default-locale TAG sets another
   (bin/jrt's control, fr-FR: must fail). The ninth case (review-1206): a class of a bundle's name that is no
@@ -34,7 +37,7 @@
   (:require [arbace.walk :as walk]
             [arbace.java.io :as io])
   (:import (java.io File PushbackReader)
-           (java.util Locale MissingResourceException PropertyResourceBundle ResourceBundle)))
+           (java.util Locale MissingResourceException PropertyResourceBundle ResourceBundle ResourceBundle$Control)))
 
 (def ^:private parent-of
   "The parent of a bundle as the lookup under check made it: nil for the executable's getBundle (getObject walks the real
@@ -64,9 +67,32 @@
       (eval '(defclass ^:public Init
                (field ^:public ^:static ^String marker (System/setProperty "rbprops.init" "yes")))))))
 
+(defn- define-own!
+  "Defines (by the interpreter, once) the bundles rbtest.Own, rbtest.Other and rbtest.Hidden, and rbtest.L, a loader of the
+  platform's classes whose rbtest.Own and rbtest.Alone are rbtest.Other and which has no rbtest.Hidden (jvm-lookup-1224)."
+  []
+  (when-not (try (Class/forName "rbtest.L" false nil) (catch Throwable _ nil))
+    (binding [*ns* (create-ns 'rbtest)]
+      (eval '(arbace.core/refer 'arbace.core))
+      (eval '(import '(java.util ResourceBundle Enumeration Collections)))
+      (doseq [[c v] '{Own "own" Other "other" Hidden "hidden"}]
+        (eval (list 'defclass (with-meta c {:public true}) :extends 'ResourceBundle
+                    '(constructor ^:public [this])
+                    (list 'method (with-meta 'handleGetObject {:protected true}) '[this ^String k] (list 'if '(.equals k "k") v nil))
+                    '(method ^:public getKeys ^Enumeration [this] (Collections/enumeration (Collections/singletonList "k"))))))
+      (eval '(defclass ^:public L :extends ClassLoader
+               (constructor ^:public [this] (super. (ClassLoader/getPlatformClassLoader)))
+               (method ^:public loadClass ^Class [this ^String n]
+                 (when (.equals n "rbtest.Hidden") (throw (ClassNotFoundException. n)))
+                 (if (or (.equals n "rbtest.Own") (.equals n "rbtest.Alone")) rbtest.Other (.loadClass super n))))))))
+
+(defn- own-loader [] (.newInstance (.getConstructor (Class/forName "rbtest.L") (make-array Class 0)) (object-array 0)))
+
 (defn- cases
-  "[name thunk JDK's answer] a case: the thunk's description of what get (base name, locale) answers."
-  [get]
+  "[name thunk JDK's answer] a case: the thunk's description of what get (base name, locale[, loader]) answers; those of
+  with-control (base name, locale or nil, Control: the overloads with a Control, their caller of rbtest.L) when given."
+  [get with-control]
+  (into
   [["a .properties bundle by base name (the default locale, en_US)"
     #(describe (get "rbtest.Props" (Locale/getDefault)) "greeting" "utf8")
     "properties greeting=\"hello from Props\" utf8=\"café\""]
@@ -96,7 +122,25 @@
    ["a class of the bundle's name that is no ResourceBundle: not initialized, its .properties file the bundle"
     #(do (define-init!)
          (str (describe (get "rbtest.Init" Locale/ROOT) "k") " initialized=" (pr-str (System/getProperty "rbprops.init"))))
-    "properties k=\"from Init.properties\" initialized=nil"]])
+    "properties k=\"from Init.properties\" initialized=nil"]
+   ;; jvm-lookup-1224 (aa590's G1): the loader is asked first, and what it does not find is not another loader's class
+   ["a loader's own class of a name another loader has defined: the loader's"
+    #(do (define-own!) (describe (get "rbtest.Own" Locale/ROOT (own-loader)) "k"))
+    "rbtest.Other k=\"other\""]
+   ["another loader's class, asked of a loader that does not find it: none"
+    #(do (define-own!)
+         (try (describe (get "rbtest.Hidden" Locale/ROOT (own-loader)) "k")
+              (catch MissingResourceException e (.getMessage e))))
+    "Can't find bundle for base name rbtest.Hidden, locale "]]
+   ;; its G2: a Control's bundles by the caller's loader
+   (when with-control
+     (let [c (ResourceBundle$Control/getControl ResourceBundle$Control/FORMAT_CLASS)]
+       [["a Control, the caller's loader's class"
+         #(do (define-own!) (describe (with-control "rbtest.Alone" nil c) "k"))
+         "rbtest.Other k=\"other\""]
+        ["a locale and a Control, the caller's loader's class"
+         #(do (define-own!) (describe (with-control "rbtest.Alone" Locale/ROOT c) "k"))
+         "rbtest.Other k=\"other\""]]))))
 
 (defn- read-all [^File f]
   (with-open [r (PushbackReader. (io/reader f))]
@@ -113,16 +157,30 @@
               (= n-params (count v))))))
 
 (defn- copy-class
-  "The forms of java.util.RbCopy from a converted ResourceBundle.ae's getBundle(String, Locale) and newBundle(String),
-  with the replacements of the namespace's doc (cut: newBundle's resource stream nil)."
+  "The forms of java.util.RbCopy from a converted ResourceBundle.ae's methods (own), with the replacements of the namespace's
+  doc (cut: newBundle's formats the class one alone, its resource stream nil)."
   [forms cut]
   (let [dc (first (filter #(= 'defclass (head %)) forms))
-        pick (fn [nm n] (or (first (filter #(method-named nm n %) dc))
-                            (throw (ex-info (str "no method " nm " of " n " parameters in the forms") {}))))
-        ms [(pick 'getBundle 2) (pick 'newBundle 1)]
+        pick (fn [nm n & [tag]]
+               (or (first (filter #(and (method-named nm n %)
+                                        (or (nil? tag) (= tag (:tag (meta (last (first (filter vector? %))))))))
+                                  dc))
+                   (throw (ex-info (str "no method " nm " of " n " parameters in the forms") {}))))
+        own {'getBundle0 3 'newBundle 3 'keepCause 2 'throwMissingResourceException 3}
+        ms (concat (for [[nm n] own] (pick nm n)) [(pick 'getBundle 2 'Control) (pick 'getBundle 3 'Control)])
+        control '(ResourceBundle$Control/getControl ResourceBundle$Control/FORMAT_DEFAULT)
         rw (fn [x]
-             (cond (= x 'Control/INSTANCE) '(ResourceBundle$Control/getControl ResourceBundle$Control/FORMAT_DEFAULT)
-                   (= x 'ResourceBundle/newBundle) 'RbCopy/newBundle
+             (cond (and (symbol? x) (= 'Control (:tag (meta x)))) (vary-meta x assoc :tag 'ResourceBundle$Control)
+                   (= x 'Control/INSTANCE) control
+                   (= x 'Control/FORMAT_DEFAULT) (if cut 'ResourceBundle$Control/FORMAT_CLASS 'ResourceBundle$Control/FORMAT_DEFAULT)
+                   (and (symbol? x) (= "ResourceBundle" (namespace x)) (or (own (symbol (name x))) (= "callerLoader" (name x))))
+                   (symbol "RbCopy" (name x))
+                   ;; the public overload with a loader, getBundleImpl but its nulls' check
+                   (= x 'ResourceBundle/getBundleImpl) 'ResourceBundle/getBundle
+                   (= '.newBundle0 (head x)) (let [[_ c nm & more] x] (list* '.newBundle c nm 'Locale/ROOT more))
+                   (= '.toResourceName0 (head x)) (cons '.toResourceName (rest x))
+                   (and (= 'set! (head x)) (contains? #{'.-name '.-locale} (head (second x)))) nil
+                   (= 'MissingResourceException. (head x)) (take 4 x)
                    (and (seq? x) (= '.setParent (first x))) (list* 'RbCopy/link (rest x))
                    (and cut (seq? x) (= '.getResourceAsStream (first x))) '(cast java.io.InputStream nil)
                    :else x))]
@@ -132,10 +190,17 @@
               (.put links child parent))
            '(method ^:public ^:static parentOf ^ResourceBundle [^ResourceBundle child]
               (cast ResourceBundle (.get links child)))
+           '(method ^:public ^:static getBundle ^ResourceBundle [^String b ^Locale l]
+              (RbCopy/getBundle0 b l (ClassLoader/getSystemClassLoader)))
+           '(method ^:public ^:static getBundle ^ResourceBundle [^String b ^Locale l ^ClassLoader x] (RbCopy/getBundle0 b l x))
+           ;; the caller the overloads with a Control see: one of rbtest.L's
+           '(field ^:public ^:static ^ClassLoader caller nil)
+           '(method ^:private ^:static callerLoader ^ClassLoader [] caller)
            (walk/postwalk rw ms))))
 
 (defn- define-copy!
-  "Defines java.util.RbCopy from the forms file (the file's imports first) and answers its getBundle as a function."
+  "Defines java.util.RbCopy from the forms file (the file's imports first) and answers its getBundle, and its getBundle with
+  a Control, as functions."
   [path cut]
   (let [forms (read-all (File. ^String path))
         cls (copy-class forms cut)]
@@ -144,12 +209,18 @@
       (doseq [f forms :when (= 'import (head f))] (eval f))
       (eval cls))
     (reset! parent-of (eval '(fn [b] (java.util.RbCopy/parentOf b))))
-    (eval '(fn [b l] (java.util.RbCopy/getBundle b l)))))
+    [(eval '(fn ([b l] (java.util.RbCopy/getBundle b l)) ([b l x] (java.util.RbCopy/getBundle b l x))))
+     (let [g (eval '(fn [x b l c]
+                      (set! java.util.RbCopy/caller x)
+                      (if l
+                        (java.util.RbCopy/getBundle ^String b ^java.util.Locale l ^java.util.ResourceBundle$Control c)
+                        (java.util.RbCopy/getBundle ^String b ^java.util.ResourceBundle$Control c))))]
+       (fn [b l c] (g (own-loader) b l c)))]))
 
 (defn check
-  "Runs the cases on get; with control each held to the next case's answer. The number of failures."
-  [get control]
-  (let [cs (cases get)
+  "Runs the cases on get (and with-control, or nil); with control each held to the next case's answer. The number of failures."
+  [get with-control control]
+  (let [cs (cases get with-control)
         expect (if control (vec (concat (rest (map peek cs)) [(peek (first cs))])) (mapv peek cs))
         fails (count (remove true?
                        (for [[[nm thunk _] want] (map vector cs expect)]
@@ -173,7 +244,8 @@
       (println "usage: jrt.rbprops check [--copy FORMS [--cut]] [--control] [--default-locale TAG]")
       (System/exit 2))
     (Locale/setDefault (Locale/forLanguageTag tag))
-    (let [get (if copy
-                (define-copy! copy cut)
-                (fn [b l] (ResourceBundle/getBundle b l)))]
-      (System/exit (if (zero? (check get control)) 0 1)))))
+    (let [[get with-control] (if copy
+                               (define-copy! copy cut)
+                               [(fn ([b l] (ResourceBundle/getBundle b l))
+                                    ([b l x] (ResourceBundle/getBundle ^String b ^Locale l ^ClassLoader x)))])]
+      (System/exit (if (zero? (check get with-control control)) 0 1)))))

@@ -598,7 +598,13 @@
                          (extern-inst? f) (not (:always-inline f)))))
         (do (when-not *eager-want* (reserve! nm))
             (swap! *top* update :queue conj [fid v]))
-        (let [[r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan) :weak (:weak f)))))
+        (let [;; (cpp-headers-8-1224: a member of a class template defined outside it, whose definition the parser could not read: the
+              ;; program had been left to the linker, "undefined reference")
+              _ (when-let [d (when (and (:cls f) (:targs (abi/cls (:cls f))) (not (:deleted f)) (not (extern-inst? f)) sema/*header-drops*)
+                               (some (fn [[_ k n m x]] (when (and (= "Declined" k) (= n (:name f)) (:qual x) (= (:qual x) (:name (abi/cls (:cls f))))) m))
+                                     (vals @sema/*header-drops*)))]
+                  (fail :parse "a member of " (:name (abi/cls (:cls f))) " without its definition, " (:name f) ": " d))
+              [r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan) :weak (:weak f)))))
     (gsym nm)))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1518,7 +1524,11 @@
 (defn- cast! [e]
   (let [from (abi/unq (:ty (:e e))) to (abi/unq (:ty e))]
     (case (:ck e)
-      :void (do (if (abi/class? from) (if (= :pr (:cat (:e e))) (let [t (slot! from)] (emit-into (:e e) t) (push-temp-cleanup! (:id from) t)) (emit-lv (:e e))) (when-not (abi/void? from) (emit-rv (:e e)))) nil)
+      ;; (cpp-headers-7-1224: an array prvalue discarded, `(void)AS{S(3), S(4)}`, materialized, its elements destroyed at the
+      ;; full-expression's end)
+      :void (do (cond (abi/class? from) (if (= :pr (:cat (:e e))) (let [t (slot! from)] (emit-into (:e e) t) (push-temp-cleanup! (:id from) t)) (emit-lv (:e e)))
+                      (and (abi/arr? from) (= :temp-obj (:op (:e e)))) (emit-lv (:e e))
+                      :else (when-not (abi/void? from) (emit-rv (:e e)))) nil)
       :noop (emit-rv (:e e))
       :int (int-cast! from to (emit-rv (:e e)))
       :to-bool (let [v (emit-rv (:e e))]
@@ -4670,9 +4680,18 @@
                 (fail :pragma "#pragma " t)))
           _ (road-check! path std args u)
           src (llvm/latin1 path)
+          ;; (cpp-headers-8-1224: the header declarations the parser could not read, with those the analysis drops)
+          _ (when sema/*header-drops*
+              (doseq [d (get (:decltypes u) " declines")]
+                (swap! sema/*header-drops* assoc [:declined (:file d) (:off d)]
+                       [:parse "Declined" (:name d) (str "the parser could not read it: " (:why d) " (" (:file d) ", offset " (:off d) ")")
+                        {:qual (:qual d) :fn (and (:fn d) (nil? (:qual d))) :lo 0}])))
           prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
       ;; (cpp-span-assign-1224: under the analysis's state, sema's analysis-state)
-      (with-bindings (:state prog) (gen-module prog (.getName (java.io.File. path))))))))
+      (let [forms (with-bindings (:state prog) (gen-module prog (.getName (java.io.File. path))))]
+        ;; (cpp-headers-8-1224: a call decided without a header's overload that was dropped)
+        (when-let [m (first (sema/dropped-choices))] (fail :dropped m))
+        forms)))))
 
 (defn- write-drops
   "CP364 (a): OUT/drops.tsv, the header declarations the analysis dropped (G4) by cause, the largest first: COUNT, the
@@ -4701,6 +4720,8 @@
   ;; by their text into OUT/explicit.tsv, nothing when none)
   (binding [sema/*at* (when (System/getenv "CPP_GEN_WHERE") (atom nil))
             sema/*header-drops* (atom {})
+            abi/*fail-note* sema/fail-note
+            sema/*drop-choices* (atom {})
             sema/*explicit-unknown* (atom {})]
   (try
    (try
