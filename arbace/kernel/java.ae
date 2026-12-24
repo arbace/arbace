@@ -1401,30 +1401,39 @@
                     nil)))]))
 
 (defn- record-op!
-  "A record's equals, hashCode or toString (interp's RecordOp: ObjectMethods' bootstrap), of this and the arguments."
+  "A record's equals, hashCode or toString (interp's RecordOp: ObjectMethods' bootstrap), of this and the arguments. equals:
+  the same object true, calling nothing; another of the class by each component, the last first; a reference's a null equal to
+  a null alone, another's equals called, the same object's too. The control record-equals: the first component first, no same
+  object, Objects.equals, as before java-records-1224."
   [d m this args]
   (let [n (:name d)
         comps (:components d)
         get-c (fn [o c] (emit! 'obj.get [o] :attrs {:member (member n (:name c)) :desc (:desc c)}))]
     (case (:name m)
       "equals"
-      (let [x (first args)]
-        (if! (emit! 'obj.is [x] :attrs {:class (cname n)})
-             (fn []
-               (letfn [(ch [cs]
-                         (if (empty? cs)
-                           (true!)
-                           (let [c (first cs) dsc (:desc c)
-                                 a1 (get-c this c) b1 (get-c x c)
-                                 ok (case dsc
-                                      "F" (emit! 'num.cmp [(call! [a1 b1] "java.lang.Float/compare" "(FF)I" :static) (const! "I" 0)] :attrs {:op "eq" :ty "i32"})
-                                      "D" (emit! 'num.cmp [(call! [a1 b1] "java.lang.Double/compare" "(DD)I" :static) (const! "I" 0)] :attrs {:op "eq" :ty "i32"})
-                                      (if (t/prim? dsc)
-                                        (emit! 'num.cmp [a1 b1] :attrs {:op "eq" :ty (core-ty dsc)})
-                                        (call! [a1 b1] "java.util.Objects/equals" "(Ljava/lang/Object;Ljava/lang/Object;)Z" :static)))]
-                             (if! ok #(ch (rest cs)) false!))))]
-                 (ch comps)))
-             false!))
+      (let [x (first args) old? (ctl? "record-equals")
+            guards (fn []
+              (if! (emit! 'obj.is [x] :attrs {:class (cname n)})
+                   (fn []
+                     (letfn [(ch [cs]
+                               (if (empty? cs)
+                                 (true!)
+                                 (let [c (first cs) dsc (:desc c)
+                                       a1 (get-c this c) b1 (get-c x c)
+                                       ok (case dsc
+                                            "F" (emit! 'num.cmp [(call! [a1 b1] "java.lang.Float/compare" "(FF)I" :static) (const! "I" 0)] :attrs {:op "eq" :ty "i32"})
+                                            "D" (emit! 'num.cmp [(call! [a1 b1] "java.lang.Double/compare" "(DD)I" :static) (const! "I" 0)] :attrs {:op "eq" :ty "i32"})
+                                            (if (t/prim? dsc)
+                                              (emit! 'num.cmp [a1 b1] :attrs {:op "eq" :ty (core-ty dsc)})
+                                              (if old?
+                                                (call! [a1 b1] "java.util.Objects/equals" "(Ljava/lang/Object;Ljava/lang/Object;)Z" :static)
+                                                (if! (emit! 'obj.eq [a1 (const! :null nil)])
+                                                     #(emit! 'obj.eq [b1 (const! :null nil)])
+                                                     #(call! [a1 b1] "java.lang.Object/equals" "(Ljava/lang/Object;)Z" :virtual)))))]
+                                   (if! ok #(ch (rest cs)) false!))))]
+                       (ch (if old? comps (reverse comps)))))
+                   false!))]
+        (if old? (guards) (if! (emit! 'obj.eq [this x]) true! guards)))
       "hashCode"
       (reduce (fn [h c]
                 (let [dsc (:desc c) v (get-c this c)

@@ -103,7 +103,8 @@ overlay) builds it.
   `RefArray_Cast` and kin since, J2G-SPEC §5.9), `J2g_Discard`, `J2g_RefP`, `J2g_ObjectClone`, and for records
   `J2g_ObjHash`, `J2g_ObjEquals`, `J2g_DoubleBits`, `J2g_FloatBits`.
 - **Records** get `toString`, `hashCode` and `equals` as `java.lang.runtime.ObjectMethods`
-  makes them (`Name[c=v, ...]`, `31 * h + hash(c)`, same class and equal components).
+  makes them (`Name[c=v, ...]`, `31 * h + hash(c)`, the same object, or the same class and
+  equal components, the last first).
 - **Record patterns** are matched with a flag: the pattern's bindings are declared first, the
   tests and accessor calls nest, the innermost sets the flag, and the `then` arm runs when it
   is set. An accessor's exception is not wrapped in `MatchException` (phase 2).
