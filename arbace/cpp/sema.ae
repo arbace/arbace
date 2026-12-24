@@ -6720,13 +6720,16 @@
           (implicit-move? id) (members-move-trivial? id)
           :else (trivial-copy? id))))
 
+(declare gone? asks?)
 (defn trivial-for-call?
   "Queue 378: the class `id` trivial for the purposes of calls (Itanium C++ ABI §3.1.2.1, clang's canPassInRegisters): passed in
   registers when the psABI classifies it so, else by address."
   [id]
   (let [c (abi/cls id)
         cs (map fnd (:ctors c))
-        live? (fn [g] (not (:deleted g)))
+        ;; (cpp-implicit-copies-2-1224: an implicit copy defined as deleted, a member's, too: `struct H { Cd c; int k; };` of a Cd whose copy
+        ;; is deleted and whose move is trivial had been passed and returned by its address)
+        live? (fn [g] (not (or (:deleted g) (and (not (checking?)) (gone? g)))))
         copies (filter #(copy-ctor? % id) cs)
         moves (filter #(and (move-ctor? % id) (not (:implicit %))) cs)
         imove (implicit-move? id)]
@@ -11205,12 +11208,12 @@
                  (or (abi/enum? tt) (and (abi/enum? ft) (:scoped (abi/enm (:id ft))))))
         (fail :conversion "no implicit conversion of an enumeration")))))
 (defn- judging? "Whether an ill-formed initialization is to be refused: the checker's unit, a requirement's expression, a decltype's operand." [] (or (checking?) *in-requirement*))
-(declare gone?)
+(declare gone? cx-access-ok? cx-enclosing-classes)
 
 (defn- defined-deleted?
   "fault-classes-1223, the code generator: whether the implicit or defaulted special member `f` of class `id` is defined as deleted
   ([class.default.ctor]/2, [class.copy.ctor]/10, [class.copy.assign]/7, [class.dtor]/7, [expr.prim.lambda.closure]/16). A
-  subobject's member that access or an ambiguity takes away is not judged."
+  subobject's member that an ambiguity takes away is not judged."
   [f id]
   (let [c (abi/cls id)
         kind (cond (= :dtor (:kind f)) :dtor (and (= :ctor (:kind f)) (empty? (:ps (:ty f)))) :default
@@ -11225,13 +11228,19 @@
         copies (fn [k ctor?] (if ctor? (filter #(copy-ctor? % k) (ctors k)) (filter #(copy-assign? % k) (methods k))))
         moves (fn [k ctor?] (remove #(and (or (:implicit %) (:defaulted %)) (gone? %))
                                     (if ctor? (filter #(move-ctor? % k) (ctors k)) (filter #(move-assign? % k) (methods k)))))
-        no-copy? (fn [k ctor?] (let [cs (copies k ctor?)] (and (seq cs) (every? gone? cs))))
+        ;; (cpp-implicit-copies-2-1224: or private to a class that lets this one not in, `struct HP { Pr p; };` of a `private: Pr(const Pr &) = default;`)
+        within (delay (or (seq (cx-enclosing-classes id)) [id]))
+        dead? (fn [g] (or (gone? g)
+                          (and (#{:private :protected} (:access g)) (not (:implicit g)) (:cls g) (not= id (:cls g))
+                               (not (and (= :protected (:access g)) (abi/derived-from? id (:cls g))))
+                               (false? (cx-access-ok? {:records (set @within)} (:cls g) (:access g) (:cls g) nil)))))
+        no-copy? (fn [k ctor?] (let [cs (copies k ctor?)] (and (seq cs) (every? dead? cs))))
         ;; (a move that falls to a copy takes a const one: `P(P &)` alone binds no xvalue)
         movers (fn [k ctor?] (or (seq (moves k ctor?)) (filter #(:c (:to (first (:ps (:ty %))))) (copies k ctor?))))
-        no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?))) (every? gone? ms))))
+        no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?))) (every? dead? ms))))
         no-default? (fn [k] (let [cs (filter #(<= (count (:ps (:ty %))) (count (filter some? (:defaults %)))) (ctors k))]
-                              (if (seq cs) (every? gone? cs) (and (seq (ctors k)) (empty? (:ctor-tmpls (abi/cls k))) (empty? (:inherits-ctors (abi/cls k)))))))
-        sub-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (boolean (some-> (dtor k) gone?)))
+                              (if (seq cs) (every? dead? cs) (and (seq (ctors k)) (empty? (:ctor-tmpls (abi/cls k))) (empty? (:inherits-ctors (abi/cls k)))))))
+        sub-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (boolean (some-> (dtor k) dead?)))
                              (case kind :default (no-default? k) :copy (no-copy? k true) :move (no-move? k true)
                                    :assign (no-copy? k false) :massign (no-move? k false) false)))
         ;; a variant member whose own special member is not trivial ([class.copy.ctor]/10.3 and the others')
@@ -14171,7 +14180,7 @@
                        :e (let [x (first args) c (class-id (:ty x))]
                             (if (and c (not= c id) (abi/derived-from? c id))
                               {:op :base-lv :e x :to id :ty (assoc {:k :class :id id} :c (:c (:ty x))) :cat (:cat x)}
-                              x))} (and (checking?) (not @#'*unevaluated*)) (assoc :cx-ctor fid)))
+                              x))} (or (asks?) (and (checking?) (not @#'*unevaluated*))) (assoc :cx-ctor fid)))
           ;; an immediate function's constructor of an empty class: evaluated, nothing at run time ([expr.const]/16;
           ;; G5: <compare>'s __cmp_cat::__unspec)
           (and (:consteval f) (abi/empty-class? id) (not (and (cx-p2564?) (cx-main-fn? f)))) {:i :none}
@@ -20248,7 +20257,14 @@
                                                                                           (re-find #"^codegen: a scope of a non-class" (str (ex-message e)))))
                                                                    false (throw e))))
                                         "NestedRequirement" (constraint-satisfied? (:scope c) (first (:inner r)))
-                                        (let [x (binding [*cx-requirement* (checking?) *in-requirement* true *asker* c] (analyze c (first (:inner r))))]
+                                        (let [x (binding [*cx-requirement* (checking?) *in-requirement* true *asker* c] (analyze c (first (:inner r))))
+                                              ;; (cpp-implicit-copies-2-1224, the code generator: a class prvalue is a temporary, destroyed at the
+                                              ;; expression's end, [class.temporary]/4: `T(t);` of a private ~T is no valid expression)
+                                              _ (when-let [d (when (and (not (checking?)) (map? x) (= :pr (:cat x)) (map? (:ty x)) (abi/class? (abi/unq (:ty x))))
+                                                               (some-> (:dtor (abi/cls (class-id (:ty x)))) fnd))]
+                                                  (when (gone? d) (fail :overload "call to a deleted function " (:name d)))
+                                                  (when-not (:implicit d)
+                                                    (binding [*in-requirement* true *asker* c] (cx-access! c (:cls d) (:name d) (:access d) nil nil))))]
                                           (cond
                                             ;; (CX12, CP281 (a): a compound requirement's return-type-requirement,
                                             ;; [expr.prim.req.compound]/1.3: the type-constraint's immediately-declared
