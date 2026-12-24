@@ -267,6 +267,10 @@
         (aset at (conv int (/ (.-Resume x) 4)) 0)))
     (when (and (>= (.-Body f) 0) (< (.-Body f) (* 4 (len fs))))
       (aset at (/ (.-Body f) 4) 0))
+    ;; two slots in one register (§30.4's G3, twoSlots): a run of loads that loads one register from two slots; stores not judged
+    ;; (coreflat.NativeTwoSlots: tools/flatrun --native-two-slots off, the control that runs the share mutant's values)
+    (when [(values j i r a b) (twoSlots (len fs) (fn [^int k] :results [string string] (return (slotLoadA64 (aget fs k)))))] (and (>= i 0) coreflat/NativeTwoSlots)
+      (return (fmt/Sprintf "register: %s is loaded from slot %s by word %d and from slot %s by word %d, in one run of loads: two slots in one register" r a j b i)))
     (when [(values i b) (lostReg regs next to at)] (and (>= i 0) (> (len (.-Exits f)) 0)) ; (the enumeration's forms have none)
       (return (fmt/Sprintf "register: %s is read after word %d, where Go or a native call comes back, and nothing has loaded it" (regName b "x" "d") i)))
     (when [i (lostLeaf regs next to at (lit (slice int) 0 (/ (.-NEntry f) 4)))] (and (>= i 0) (> (len (.-Exits f)) 0))
@@ -283,3 +287,14 @@
     (when (and (not (.-Ret x)) (or (!= (% (.-Resume x) 4) 0) (>= (.-Resume x) (conv uint64 (* 4 (len (.-Words f)))))))
       (return (fmt/Sprintf "resume: exit %d (%s) resumes at %d, not a word of the function's %d" (.-Code x) (.-Name x) (.-Resume x) (len (.-Words f))))))
   (return ""))
+
+(go/func slotLoadA64 "slotLoadA64 is twoSlots's reading of a form: a slot's load (slotMoveA64's), its register and its slot (x20+16, x17+8); the float\nslots' address, or a load into xzr, part of a run with no slot of its own; any other form ends the run.\n" [^string t] :results [string string]
+  (when (== t "(ldr (reg x17) (mem (reg x19) (imm 200)))")
+    (return "" "-"))
+  (when (not (slotMoveA64 t false))
+    (return "" ""))
+  (let [f (strings/Fields t)
+        r (strings/TrimRight (aget f 2) ")")]
+    (when (== r "xzr")
+      (return "" "-"))
+    (return r (+ (strings/TrimRight (aget f 5) ")") "+" (strings/TrimRight (aget f 7) ")")))))
