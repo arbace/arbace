@@ -1248,7 +1248,7 @@ llvm_run1() {
 run_llvm() {
   local corpora=ee,c-O0,c-O2,cpp,tx-O0,tx-O2 only= lw=$work/llvm th=${CORE_KERNEL_THREADS:-2} jobs=${CORE_KERNEL_JOBS:-4} side rc=0 rtlib= miss m
   # the direct emission of the modules that unwind is never a control's mutant (llvm-direct's loop alone sets one; 820's review, L2)
-  unset DIRECT_EH_MUTANT
+  unset DIRECT_EH_MUTANT DIRECT_BAR_KNOWN DIRECT_BAR_WHOLE
   while [ $# -gt 0 ]; do
     case $1 in
       --only) only=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
@@ -1808,17 +1808,17 @@ CASES
 
 # nat_spin_rows DIR NW ISA: spins with no call in their loops (doc/c/SPEC.md, ci's preemption budget; atomic-spin-1223; native-sample
 # --only spin runs these alone): test/core/kernel/spin-atomic.c built by `prov build`, each case (its header: an atomic load, a lock,
-# a leaf, a weak CAS, a ticket lock, three threads, a futex wait, a signal, a signal in a called frame) on the evaluator and natively,
+# a leaf, a weak CAS, a ticket lock, three threads, a futex wait, a signal, a signal in a called frame, two that leave the image each turn) on the evaluator and natively,
 # its line and status 0. The
-# controls: each case that needs the count, with the back edges uncounted (CI_BACKEDGES=off), must end by the fault CI_BACKEDGES_FAULT=20000
+# controls: each case that needs the count, with the back edges uncounted (CI_BACKEDGES=off), must end by the fault CI_BACKEDGES_FAULT
 # names (142, "a spin past its budget"), not by its line nor by the 20 s budget, on both routes
 nat_spin_rows() {
-  local dir=$1 nw=$2 isa=$3 a want r st
+  local dir=$1 nw=$2 isa=$3 a want r st u
   nat_spin_n=0 nat_spin_bad=0
   # (its threads are musl's: the forms cache made when a fresh checkout has none, and held while the program is raised)
   ( . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold && "$root/bin/core-kernel" prov build "$nw/spin" "$dir/spin-atomic.c" ) > "$nw/spin.build" 2>&1 || { echo "   FAIL spin: not built: $(tail -1 "$nw/spin.build")"; nat_spin_n=1 nat_spin_bad=1; return 0; }
   arbace_tool -m arbace.kernel.native emit "$nw/spin.core" "$nw/spin.img" --isa "$isa" > "$nw/spin.emit" 2>&1 || { echo "   FAIL spin: not emitted: $(tail -1 "$nw/spin.emit")"; nat_spin_n=1 nat_spin_bad=1; return 0; }
-  for a in l:42 k:200000 v:7 c:100000 t:60000 3:2_9 f:5 s:1 n:1; do
+  for a in l:42 k:200000 v:7 c:100000 t:60000 3:2_9 f:5 s:1 n:1 e:left_1 g:left_1; do
     want=$(tr _ " " <<< "${a#*:}") a=${a%%:*}
     for r in evaluator native; do
       nat_spin_n=$((nat_spin_n + 1))
@@ -1827,13 +1827,19 @@ nat_spin_rows() {
       if [ "$st" = 0 ] && [ "$(cat "$nw/spin-$a.$r")" = "$want" ]; then echo "   ok   spin $a $r: $want, status 0"
       else echo "   FAIL spin $a $r: status $st, $(head -c 80 "$nw/spin-$a.$r"), not $want"; nat_spin_bad=$((nat_spin_bad + 1)); fi
       # the controls: each case that needs the count (v's spin has a call, c's CAS loop no other thread to wait for), on both routes
-      case $a in v|c) continue ;; esac
+      case $a in v|c) continue ;; e|g) u=2000 ;; *) u=20000 ;; esac # e's and g's turns are bounded: sooner
       nat_spin_n=$((nat_spin_n + 1))
-      if [ $r = native ]; then st=$(cd "$nw" && CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000 timeout 20 "$flat_exe" --native spin.img spin.core $a < /dev/null > /dev/null 2> "spin-$a.$r.off"; echo $?)
-      else st=$(cd "$nw" && CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000 timeout 20 "$flat_exe" spin.core $a < /dev/null > /dev/null 2> "spin-$a.$r.off"; echo $?); fi
+      if [ $r = native ]; then st=$(cd "$nw" && CI_BACKEDGES=off CI_BACKEDGES_FAULT=$u timeout 20 "$flat_exe" --native spin.img spin.core $a < /dev/null > /dev/null 2> "spin-$a.$r.off"; echo $?)
+      else st=$(cd "$nw" && CI_BACKEDGES=off CI_BACKEDGES_FAULT=$u timeout 20 "$flat_exe" spin.core $a < /dev/null > /dev/null 2> "spin-$a.$r.off"; echo $?); fi
       if [ "$st" = 142 ] && grep -q "^flatrun: fault: a spin past its budget: " "$nw/spin-$a.$r.off"; then echo "   ok   control spin $a $r, the back edges uncounted: ended by its fault, $(grep -o "a spin past its budget: [0-9]* back edges" "$nw/spin-$a.$r.off")"
       else echo "   FAIL control spin $a $r, the back edges uncounted: status $st, not 142 by the spin's fault: $(head -c 120 "$nw/spin-$a.$r.off")"; nat_spin_bad=$((nat_spin_bad + 1)); fi
     done
+  done
+  # native-poll-1224: the two whose every turn leaves the image, with those exits not counted, never give way: their own line
+  for a in e g; do
+    nat_reject "$nw/spin.img" "$nw/spin.core" $a line:left --native-yield-state exits; nat_spin_n=$((nat_spin_n + 1))
+    if [ -z "$nat_why" ]; then echo "   ok   control spin $a native, the exits uncounted: rejected by the judge ($nat_got)"
+    else echo "   FAIL control spin $a native, the exits uncounted: $nat_why"; nat_spin_bad=$((nat_spin_bad + 1)); fi
   done
   rm -f "$nw/spin.img"
 }
