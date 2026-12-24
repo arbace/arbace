@@ -1,6 +1,7 @@
 # crt-silent-1224 (doc/core/SPEC.md §44.11): clone of a thread without CLONE_FILES (musl's flags but that one, 0x3d0b00). Linux gives it descriptors
 # of its own; the evaluator's threads share them all, so the call is refused by name, where it made a thread that shared them. A thread made: 8 (the
-# parent) or 9 (the child).
+# parent) or 9 (the child). The refusal ends the run as SIGSEGV does, 139, which the table holds; its words (clone(..) of a thread) are held by
+# nothing: the judge's :traps are 132's alone.
 	.text
 	.globl	_start
 _start:	li	a0, 0x3d0b00

@@ -351,8 +351,16 @@ its host descriptor's number to another file.
 " ^bool [^uint64 a ^uint64 n]
   (and (<= n (<< 1 47)) (>= (+ a n) a)))
 
+(go/method unplaced "unplaced is whether the description has no places to read or write at (a pipe, a terminal, a stream in memory; /dev/zero has).\n" ^bool [^{:tag (* sysFile)} of]
+  (when (== (.-f of) nil)
+    (return true))
+  (when (not (.mayBlock of))
+    (return false))
+  (let [(values _ err) (.Seek (.-f of) 0 1)]
+    (!= err nil)))
+
 (go/method opened "opened is whether the description is open for a read, or for its write: looked at before the count, the length or the buffer, a count of 0
-too (Linux's FMODE_READ and FMODE_WRITE; crt-silent-2-1224: a read of 0 bytes from a write end was 0).\n" ^bool [^{:tag (* sysFile)} of ^bool read]
+too (Linux's FMODE_READ and FMODE_WRITE; ab60's reading of crt-silent-1224).\n" ^bool [^{:tag (* sysFile)} of ^bool read]
   (let [no syscall/O_RDONLY]
     (when read
       (set! no syscall/O_WRONLY))
@@ -631,11 +639,11 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== of nil)
             (return (- eBADF)))
 
-          (when (or (== (.-f of) nil) (.-dir of))
-            (when (== (.-f of) nil)
-              (return (- eSPIPE)))
+          (when (.unplaced of) ; no place in a pipe, whichever its end
+            (return (- eSPIPE)))
 
-            (return (- eISDIR)))
+          (when (not (.opened of true))
+            (return (- eBADF)))
 
           (when (not (.opened of true))
             (when (.mayBlock of) ; no place in a pipe, whichever its end
@@ -644,6 +652,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
           (when (not (userRange a2 a3))
             (return (- eFAULT)))
+
+          (when (.-dir of)
+            (return (- eISDIR)))
 
           (let [^int64 off (conv int64 a4)]
             (return (.fillTo s a2 (clampCount a3)
@@ -661,12 +672,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== of nil)
             (return (- eBADF)))
 
-          (when (== (.-f of) nil)
+          (when (.unplaced of)
             (return (- eSPIPE)))
 
           (when (not (.opened of false))
-            (when (.mayBlock of) ; no place in a pipe, whichever its end
-              (return (- eSPIPE)))
             (return (- eBADF)))
 
           (when (not (userRange a2 a3))
@@ -1733,7 +1742,8 @@ row bounds a read's peak memory by its ru_maxrss.
     (.Put (.-M s) buf b)))
 
 ^{:go/end 703} (go/method vector "vector is readv (read) or writev over the struct iovec array at iov.\n" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt]
-  (let [of (.getIO s fd)]
+  (let [of (.getIO s fd)
+        ^uint64 all 0]
     (when (or (== of nil) (not (.opened of read)))
       (return (- eBADF)))
 
@@ -1749,8 +1759,11 @@ row bounds a read's peak memory by its ru_maxrss.
       (let [n (.Load64 (.-M s) (+ iov (* 16 i) 8))]
         (when (== cnt 1)
           (set! n (clampCount n)))
+        (set! all bit-or n)
         (when (not (userRange (.Load64 (.-M s) (+ iov (* 16 i))) n))
           (return (- eFAULT)))))
+    (when (== all 0) ; nothing asked: 0, a directory's too
+      (return 0))
 
     (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
       (return (.readOnce s of iov cnt)))
