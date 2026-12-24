@@ -23,7 +23,11 @@ int main() {
   { D d; int u __attribute__((cleanup(cl))) = 20; }
   printf("%d %d %d %d %d\n", sw(0), sw(1), sw(4), sw(9), sw(10));
   long long r; unsigned char c;
-  printf("%d %lld %d %d\n", __builtin_mul_overflow(3000000000LL, 3, &r), r, __builtin_add_overflow(200, 55, &c), c);
-  printf("%d %d\n", __builtin_add_overflow(200, 56, &c), c);
+  bool o1 = __builtin_mul_overflow(3000000000LL, 3, &r);
+  printf("%d %lld ", o1, r);
+  bool o2 = __builtin_add_overflow(200, 55, &c);
+  printf("%d %d\n", o2, c);
+  bool o3 = __builtin_add_overflow(200, 56, &c);
+  printf("%d %d\n", o3, c);
   return 0;
 }

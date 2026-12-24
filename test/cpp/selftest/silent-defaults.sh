@@ -6,8 +6,8 @@
 # 23's runs, which agreed on every program (the queue's data/cpp-silent-1224/for-vm/, 2026-12-24) -- or, with NAME.refused, gen's
 # refusal naming that text. Before the cures each printed another answer silently (case-range `20 30 20 30`, ovf `0 ... 0`, cleanup,
 # dtor-attr and ctor-prio their calls missing or misordered, ms-struct `4 4`, weak-decl a fault); bitfield40 a control, right
-# before and after (the references' too), controls.cpp the cures' other paths, its output by the GCC manual's rules (the
-# references asked through the queue). SILENT_ONLY="NAME..." runs those alone. No compiler.
+# before and after (the references' too), controls.cpp the cures' other paths (g++'s and clang's output too, the queue's
+# 50911871fb, once its overflow results had statements of their own). SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
 cd "$root" || exit 1
