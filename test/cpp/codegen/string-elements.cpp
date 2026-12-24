@@ -1,0 +1,5 @@
+// cpp-words-1224: a string literal among elided braces initializes one element of an array of classes, and an array of characters whole ([dcl.init.aggr]/16, [dcl.init.string]/1)
+extern "C" int printf(const char *, ...); struct Sv { const char *p; int n; Sv(const char *s) : p(s), n(0) { while (s[n]) n++; } };
+template <class T, int N> struct Arr { T e[N]; }; struct C { char a[4]; int k; }; struct D { Arr<Sv, 2> x; Sv y; const char *z; }; struct W { wchar_t w[3]; Sv s[2]; };
+Arr<Sv, 2> g{"a", "bc"}; int main() { Arr<Sv, 2> n{"ab", "cde"}; C c[2] = {"xyz", 1, "q", 2}; D d{"1", "22", "333", "4444"}; W w = {L"ok", "s", "tt"}; Arr<Arr<Sv, 2>, 2> aa{"p", "qq", "rrr", "ssss"}; Arr<char[4], 2> ca{"abc", "de"}; Arr<Sv, 1> one{"solo"}; Arr<const char *, 2> cp{"m", "nn"};
+printf("%d %d %d %s %d %c %d\n", n.e[0].n, n.e[1].n, g.e[1].n, c[0].a, c[0].k, c[1].a[0], c[1].k); printf("%d %d %d %s %d %d %d\n", d.x.e[0].n, d.x.e[1].n, d.y.n, d.z, (int)w.w[1], w.s[1].n, aa.e[1].e[1].n); printf("%s %s %s %d\n", ca.e[1], cp.e[1], one.e[0].p, one.e[0].n); }

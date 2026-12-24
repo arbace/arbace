@@ -226,11 +226,12 @@
          more))
 
 (defn- fn-ident
-  "What names the function `f` in a local entity's path, [:local f]: its record without its scopes and body, which refer to one another."
+  "What names the function `f` in a local entity's path, [:local f]: its record without its scopes and body, which refer to one another; all
+  that abi/mangle reads of it, or two overloads' local classes are one."
   [f]
-  (select-keys f [:id :name :kind :cls :ty :cq :op :static :linkage :internal-l :internal :path :tinst :inline
-                  ;; (cpp-this-param-1224: `int f() &`, volatile, an explicit object parameter's H: _ZZNR1S1fEv..., as before closure homes)
-                  :vq :refq :xobj :xobj-static :ldisc]))
+  ;; (cpp-this-param-1224: `int f() &`, volatile, an explicit object parameter's H: _ZZNR1S1fEv..., as before closure homes)
+  (select-keys f [:id :name :kind :cls :ty :cq :vq :refq :xobj :xobj-static :tq :ldisc :abi-tags :mangle-ret :op :static :linkage :internal-l :internal
+                  :path :tinst :inline]))
 
 ;; cpp-closure-names-1224, the code generator: the home of the closures an initializer writes, ctx's :closure-home: {:key :path :ul? :inline?}.
 ;; Such an initializer is analyzed at each use -- a default argument at each call, a default member initializer in each constructor -- and
@@ -1181,6 +1182,8 @@
 
 (declare mptr-fn-node)
 
+(declare member-decl-type scope-this)
+
 (defn- decl-ty
   "The type decltype has of the variable `id` named: its declared one, or a structured binding's referenced type."
   [id]
@@ -1226,7 +1229,7 @@
           ;; candidate's signature, its own *instantiating*, keeps its failures to itself (*dt-own*). With nil, Beg<SN>'s failure had been a
           ;; dependent stand-in, and `decltype(sizeof(Beg<T>))` a valid parameter type of SN)
           inner (when-not (checking?) (atom false))
-          x (try (let [x (binding [*decltype-failed* nil *dt-own* (when inner [inner *instantiating*]) *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?)) *asker* {:scope scope}] (analyze {:scope scope :statics (atom [])} n))
+          x (try (let [x (binding [*decltype-failed* nil *dt-own* (when inner [inner *instantiating*]) *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?)) *asker* {:scope scope}] (analyze (cond-> {:scope scope :statics (atom [])} (not (checking?)) (assoc :this-type (scope-this scope some?))) n))
                        _ (when (and inner @inner) (fail :decltype "a decltype in the operand of decltype(" t ") failed"))
                        ;; (cpp-diff-5-1224, the code generator: &C::f of one member function is its pointer, [over.over]/1; the set's own
                        ;; type had been no `R (C::*)(X...)`. Of several none is chosen, [dcl.type.decltype]/1)
@@ -1434,18 +1437,16 @@
         (and (checking?) (not (cx-subst?)) (not *cx-tc-args*) (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x))
              (> (count (distinct (:fns x))) 1) (= "DeclRefExpr" (:kind n)))
         (fail :overload-addr "statement cannot resolve address of overloaded function: decltype cannot resolve address of overloaded function")
-        ;; (cpp-headers-7-1224, the code generator: an init-capture's name, its declared type, the closure's member's, [dcl.type.decltype]/1.3
-        ;; with [expr.prim.lambda.capture]/6: `[&r = y0]`'s `auto &r` int&; before, the referred int)
-        (and (not (checking?)) (= "DeclRefExpr" (:kind n)) (empty? (:qualifier n))
-             (let [e (first (lookup scope (str (get-in n [:referencedDecl :name]))))] (and (= :capfield (:e e)) (:cls e))))
-        (let [e (first (lookup scope (str (get-in n [:referencedDecl :name]))))] (:ty (nth (:fields (abi/cls (:cls e))) (:i e))))
+        ;; (cpp-words-1224, the code generator: a member's, or a captured variable's, declared type, [dcl.type.decltype]/1.3: `decltype(s.k)` of
+        ;; a const s had been const int)
+        (member-decl-type n x) (member-decl-type n x)
         (#{"DeclRefExpr" "MemberExpr"} (:kind n)) (:ty x)
-        (and (checking?) (cx-decltype-closure-type scope n)) (cx-decltype-closure-type scope n)
+        (cx-decltype-closure-type scope n) (cx-decltype-closure-type scope n) ; (cpp-words-1224: the code generator's too)
         (= :lv (:cat x)) (abi/lref (:ty x))
         (= :xv (:cat x)) (abi/rref (:ty x))
         ;; (cpp-read-tail3, the checker: [expr.type]/2, a prvalue of cv T, T neither a class nor an array type, has type T:
-        ;; decltype(f4()) of `const int f4()` is int; cpp2a/concepts-decltype.C)
-        (and (checking?) (map? (:ty x)) (or (:c (:ty x)) (:v (:ty x))) (not (abi/class? (abi/unq (:ty x)))) (not (abi/arr? (:ty x)))
+        ;; decltype(f4()) of `const int f4()` is int; cpp2a/concepts-decltype.C; cpp-words-1224: the code generator's too)
+        (and (map? (:ty x)) (or (:c (:ty x)) (:v (:ty x))) (not (abi/class? (abi/unq (:ty x)))) (not (abi/arr? (:ty x)))
              (not (re-find #":k :(auto|dep|tparam|tdep|tspec)" (pr-str (:ty x)))))
         (abi/unq (:ty x))
         :else (:ty x)))))
@@ -2333,7 +2334,10 @@
       (wrap (resolve-type scope et)))
   (let [s (strip-type-attrs s0)]
   (if (re-find #"\((unnamed|anonymous) (union|struct|class|enum) at " s)
-    (let [t @*last-anon*
+    (let [q (when-not (checking?) (re-find #"^(?:(?:const|volatile)\s+)+" s)) ; (cpp-words-1224: `volatile struct { ... } s`)
+          s (if q (str (when (re-find #"const" q) "const ") (subs s (count q))) s)
+          vol (fn [t] (if (and t q (re-find #"volatile" q)) (assoc t :v true) t))
+          t (vol @*last-anon*)
           ;; (cpp-rt-own: with a declarator after it, `struct (unnamed struct at f.cc:2:8)[NUM]`, the unnamed class in its place:
           ;; libcpp's directives.cc `static struct { int len; const char *name; } embed_params[NUM_EMBED_PARAMS] = {...}`, a
           ;; struct before, "several values for a scalar" or "conversion from a class to long" at embed_params[i])
@@ -2464,7 +2468,30 @@
             :else (recur (inc i) d)))))))
 
 (defn- method-const? [^String qt] (boolean (re-find #"\)\s*const(\s|$|&)" (before-exception-spec qt))))
+(defn- this-type-of "The type of `this` in a member function of the class `cid`, const or volatile, [expr.prim.this]/1." [cid cq vq]
+  (abi/ptr (cond-> {:k :class :id cid} cq (assoc :c true) vq (assoc :v true))))
 (defn method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (before-exception-spec qt))))
+(declare method-const?)
+(defn- scope-this
+  "cpp-words-1224 (the code generator): the type of `this` where an unevaluated operand in `scope` names a member of a class whose id `cls?` takes:
+  the enclosing member function's; past a lambda that captures *this by copy, a pointer to the copy, const unless the lambda is mutable
+  ([expr.prim.lambda.capture]/10 with [expr.prim.lambda.closure]/7). Or nil."
+  [scope cls?]
+  (loop [s scope c false]
+    (when s
+      (let [t (:this-ty s) l (:cx-lam s)]
+        (if (and t (cls? (:id (:to t))))
+          (if c (assoc-in t [:to :c] true) t)
+          (recur (:parent s) (cond t false
+                                   (and l (not (:mutable l)) (some #(re-matches #"\*\s*this" (str/trim (str %))) (:items l))) true
+                                   :else c)))))))
+(defn- sig-scope
+  "cpp-words-1224 (the code generator): the scope `sc` of the member function `n`'s declared type `qt`, where `this` in a trailing return type or a
+  noexcept-specifier is the function's own: `auto f() const -> decltype((x))` had been an int &."
+  [sc cid n qt]
+  (if (and cid sc (not (checking?)) (not= "static" (:storageClass n)) (re-find #"\b(?:decltype|noexcept)\s*\(" (str qt)) (or (method-const? qt) (method-volatile? qt)))
+    (assoc sc :this-ty (this-type-of cid (method-const? qt) (method-volatile? qt)))
+    sc))
 
 (defn same-vq?
   "Whether the member functions `f` and `g` are both volatile or neither, their signatures' part ([dcl.fct]/8); the checker asks it too
@@ -4223,7 +4250,7 @@
         ;; (a trailing return type's decltype names the parameters: `-> decltype(make_move_iterator(__it.base()))`;
         ;; they are in its scope, [basic.scope.param]; G4)
         tscope (fn-type-scope rs n)
-        ty (assoc (binding [*in-signature* (and cid (not (checking?)))] (resolve-type tscope qt)) :cq (method-const? qt))
+        ty (assoc (binding [*in-signature* (and cid (not (checking?)))] (resolve-type (sig-scope tscope cid n qt) qt)) :cq (method-const? qt))
         ty (dissoc ty :cq)
         nm (:name n)
         body (body-of n)
@@ -4282,7 +4309,7 @@
         nx-e (atom nil)
         nx-v (if-some [r (when-not (checking?) (road-nx tscope qt))]
                r
-               (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of tscope qt)))
+               (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of (sig-scope tscope cid n qt) qt)))
         ;; (cpp-def3, the checker: before C++17, a dynamic exception specification's type-ids resolved with the declaration
         ;; ([except.spec] of C++14, /2: each an adjusted type, no incomplete one): one naming a member of a type that is no class --
         ;; `throw(typename T::X)` for T = void -- is GCC's "'void' is not a class, struct, or union type", at the function:
@@ -4409,7 +4436,7 @@
             (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope)
             ;; (cpp-requires-1224, the code generator: a member's, judged again when its class is finished, late-noexcept!)
             (and (not (checking?)) cid (re-find #"\bnoexcept\s*\(" (str qt)))
-            (assoc :nx-spec true :nx-late (when-not (or (re-find #"\bnoexcept\s*\(\s*(true|false)\s*\)" (str qt)) (:finished (abi/cls cid))) [tscope qt])))
+            (assoc :nx-spec true :nx-late (when-not (or (re-find #"\bnoexcept\s*\(\s*(true|false)\s*\)" (str qt)) (:finished (abi/cls cid))) [(sig-scope tscope cid n qt) qt])))
         ;; (CX12, the checker: a deletion the program wrote, a call of which it diagnoses; a volatile member function)
         f (cond-> f (method-volatile? (or qt "")) (assoc :vq true)
             (and cid (not (checking?)) *member-access*) (assoc :access *member-access*)
@@ -4546,7 +4573,7 @@
                 true (assoc :param-const (mapv #(boolean (:_const %)) pn))
                 ;; (cpp-sema-rest3, the checker: its top-level volatile too, [dcl.fct]/5: expr/cond9.C's `volatile A a` copied by
                 ;; A's implicit copy constructor, whose const A& binds no volatile lvalue, [dcl.init.ref]/5)
-                (checking?) (assoc :param-volatile (mapv #(boolean (:_volatile %)) pn)))
+                true (assoc :param-volatile (mapv #(boolean (:_volatile %)) pn)))
         ;; (cpp-loud-1224: the default arguments of a function's declarations in one scope are one set, [dcl.fct.default]/4: `int g(int x, int y = 5);
         ;; int g(int x = 4, int y);`, then g(), had had the later declaration's alone; a block's declaration has its own, block-defaults)
         pinfo (if bns (assoc pinfo :defaults []) (assoc pinfo :defaults (merge-defaults n (when old (:defaults (fnd old))) (:defaults pinfo))))
@@ -4938,7 +4965,15 @@
   restored, [dcl.init.aggr]/16 with [dcl.array]/7."
   [el items]
   (loop [items (seq items) k 0]
-    (if items (recur (seq (second (elide-sub el items))) (inc k)) k)))
+    (if items
+      (let [r (seq (second (elide-sub el items)))]
+        (recur (if (= (count r) (count items)) (next items) r) (inc k))) ; (an element that takes none, a class of no member: refused where initialized)
+      k)))
+
+(defn- string-list?
+  "Whether the analyzed items `its` of a braced list are one string literal for an array of the character type `el`, [dcl.init.string]/1."
+  [el its]
+  (and (= 1 (count its)) (= :str (:op (first its))) (or (checking?) (abi/integral? (abi/unq el)))))
 
 (defn- complete-by-init
   "The type `ty` of the variable declared by `n` in `scope`, an array of unknown bound completed by its initializer, [dcl.array]/7."
@@ -4946,7 +4981,9 @@
   ;; (cpp-s11: an array of unknown bound of scalars completed by its braced initializer's count at its declaration,
   ;; [dcl.array]/7, as a local's is at its initialization: <bits/unicode-data.h>'s `inline constexpr char32_t
   ;; __width_edges[] = {...}` given to std::end(T (&)[N]), whose N had been nil)
-  (let [i (init-kid n)]
+  (let [i (init-kid n)
+        ;; (cpp-words-1224: a string literal in parentheses in the braces is one, `char s[] = {("par")};`)
+        bare (fn [x] (if (= "ParenExpr" (:kind x)) (recur (first (kids x))) x))]
        (cond
          ;; (cpp-arrays-picks-1224: a pack expansion among the list's items, `int A<N...>::a[] = {N..., 0}`, is as many as it expands to;
          ;; an element that is an array or an aggregate takes the items its elided braces enclose, `int M<T>::a[][2] = {1, 2, 3}`: the bound
@@ -4963,7 +5000,7 @@
          (and (abi/arr? ty) (nil? (:n ty)) (abi/scalar? (abi/unq (:of ty))) (= "InitListExpr" (:kind i))
               ;; (cpp-sema-rest: not a braced string literal of characters, below: cpp2a/char8_t3.C's `const char a4[] = {
               ;; u8"text" };`, whose bound had been 1, a false "initializer-string ... is too long")
-              (not (and (abi/integral? (abi/unq (:of ty))) (= 1 (count (kids i))) (= "StringLiteral" (:kind (first (kids i)))))))
+              (not (and (abi/integral? (abi/unq (:of ty))) (= 1 (count (kids i))) (= "StringLiteral" (:kind (bare (first (kids i))))))))
          (do ;; (round 54, the checker: [dcl.init.aggr]/9: an array of unknown bound initialized by an empty list has no element,
              ;; [dcl.array]/1's bound greater than zero: GCC's "zero-size array")
              ;; (queue 365: GCC's extension, accepted silently unless -pedantic, -Wpedantic or -pedantic-errors: g++ 15.2 gives
@@ -4987,7 +5024,7 @@
          ;; T (&)[N]), whose N had been nil, the deduction's crash)
          (and (abi/arr? ty) (nil? (:n ty)) (abi/integral? (abi/unq (:of ty))) i
               (let [s (if (#{"InitListExpr" "ParenListExpr"} (:kind i)) (when (= 1 (count (kids i))) (first (kids i))) i)]
-                (= "StringLiteral" (:kind s))))
+                (= "StringLiteral" (:kind (bare s)))))
          (let [s (if (#{"InitListExpr" "ParenListExpr"} (:kind i)) (first (kids i)) i)
                a (analyze {:scope scope :statics (atom [])} s)]
            (if (= :str (:op a)) (assoc ty :n (inc (count (str-units a)))) ty))
@@ -9122,7 +9159,7 @@
                    ;; GCC's "mutable 'A::m' is not usable in a constant expression" at the read, cpp0x/constexpr-mutable3.C)
                    ;; (cpp-sweep, the checker: [expr.const]/5.10, an lvalue-to-rvalue conversion of a volatile glvalue, sure: GCC's
                    ;; "lvalue-to-rvalue conversion of a volatile lvalue ... in a constant expression", cpp23/constexpr-nonlit13.C)
-                   _ (when (and (checking?) (map? (:ty x)) (:v (:ty x)) (not (abi/ref? (:ty x))))
+                   _ (when (and (map? (:ty x)) (:v (:ty x)) (not (:raw x)) (not (abi/ref? (:ty x))))
                        (ub! x "lvalue-to-rvalue conversion of a volatile lvalue is not a constant expression"))
                    _ (when (and (checking?) (= 11 (long *cxx-year*)) (= :field (:op x)))
                        (let [fl (get-in (abi/cls (:cls x)) [:fields (:i x)])]
@@ -11118,6 +11155,7 @@
          :comma (folds-read? (:r e))
          false)))
 
+;; cpp-words-1224: a subobject of a volatile object is volatile, [expr.ref]/7.2, [expr.mptr.oper]/5 (the checker's types stay as they were)
 (defn- vol-of "The type `t`, volatile when the object's type `o` is." [t o]
   (if (and (:v o) (not (checking?)))
     (if (abi/arr? t) (assoc t :of (vol-of (:of t) o)) (assoc t :v true))
@@ -11128,6 +11166,23 @@
   [t]
   (if (and (abi/arr? t) (not (checking?))) (assoc t :of (const-of (:of t))) (assoc t :c true)))
 (defn- cv-of "The unqualified class type `t` with the qualifiers of the type `o`." [t o] (vol-of (assoc t :c (:c o)) o))
+
+(defn- discarded
+  "cpp-words-1224: a discarded-value expression, the node `n` analyzed as `e`: a volatile glvalue of a scalar type is read, [expr.context]/2, when it
+  names, subscripts, dereferences or selects the object, or is a conditional or a comma of such. A class glvalue is not (as in g++ and clang++)."
+  [n e]
+  (letfn [(reads? [n]
+            (let [ks (when n (kids n))]
+              (case (:kind n)
+                "ParenExpr" (reads? (first ks))
+                ("DeclRefExpr" "MemberExpr" "ArraySubscriptExpr") true
+                "UnaryOperator" (= "*" (:opcode n))
+                "BinaryOperator" (or (contains? #{".*" "->*"} (:opcode n)) (and (= "," (:opcode n)) (reads? (second ks))))
+                "ConditionalOperator" (and (reads? (second ks)) (reads? (nth ks 2 nil)))
+                "BinaryConditionalOperator" (every? reads? ks)
+                false)))]
+    (if (and (not (checking?)) (map? e) (map? (:ty e)) (:v (:ty e)) (#{:lv :xv} (:cat e)) (or (abi/scalar? (abi/unq (:ty e))) (= :complex (:k (:ty e)))) (reads? n))
+      (rv e) e)))
 
 (defn rv
   "The prvalue of a glvalue of non-class type (lvalue-to-rvalue), an array's decay, a function's."
@@ -11164,7 +11219,7 @@
       (abi/fn? t) (if (= :deref (:op e)) (:e e) {:op :fnaddr :e e :fn (when-not (= :call (:op e)) (:fn e)) :ty (abi/ptr t) :cat :pr})
       ;; (cpp-sweep, the checker: not a volatile one, whose read is no constant expression, [expr.const]/5.10)
       (and (= :var (:op e)) (:c t) (abi/integral? t) (:init (var* (:id e))) (not= :local (:storage (var* (:id e))))
-           (not (and (checking?) (:v t))))
+           (not (:v t)))
       ;; (cpp-s13: a 128-bit constant outside 64 bits too, its i128 constant: __numeric_traits_integer<__int128>::__max)
       ;; (cpp-requires-ptr-1224, the checker: the node of the analysis kept -- the variable's first evaluation, global-init's, had
       ;; left *at* at its declaration, an error of the expression that reads it reported there)
@@ -11253,7 +11308,7 @@
   it is more than nullptr or a name: `int *p = f();` of `std::nullptr_t f()` had not called f."
   [e to]
   (let [z {:op :null :ty to :cat :pr}
-        idle? (fn idle? [x] (or (not (map? x)) (#{:null :int :lv-var :var :param :zero-val} (:op x)) (and (#{:load :field :cast} (:op x)) (idle? (or (:e x) (:obj x))))))]
+        idle? (fn idle? [x] (or (not (map? x)) (#{:null :int :lv-var :var :param :zero-val} (:op x)) (and (#{:load :field :cast} (:op x)) (not (:v (:ty (:e x)))) (idle? (or (:e x) (:obj x))))))]
     (if (or (checking?) (not= :nullptr (abi/bn (abi/unq (or (:ty e) {})))) (idle? e)) z {:op :comma :l e :r z :ty to :cat :pr})))
 
 (defn- null-constant?
@@ -15425,7 +15480,10 @@
       (fail :init "initializer for '" (:name (abi/cls (:id u))) "' must be brace-enclosed (an element with no element of its own)")
       (and (not *cx-no-elide*) (or (abi/arr? u) (and (abi/class? u) (aggregate? u)))
            (not (and (abi/class? u) (let [k (class-id (:ty it))] (or (= k (:id u)) (and k (abi/derived-from? k (:id u)))))))
-           (not (and (abi/arr? u) (= :str (:op it)))))
+           ;; (cpp-words-1224, the code generator: a string literal initializes an array of characters whole, [dcl.init.string]/1; one of classes
+           ;; element by element: `std::array<std::string_view, 2> n{"ab", "cde"}` had been refused, "too many initializers")
+           (not (and (abi/arr? u) (= :str (:op it))
+                     (or (checking?) (contains? #{:char :schar :uchar :char8 :wchar :char16 :char32} (abi/bn (abi/unq (:of u))))))))
       (let [[sub r] (elide-agg u items)] [{:op :init-list :items sub} r])
       :else [it (rest items)])))
 
@@ -15841,7 +15899,7 @@
               (when (and (judging?) derived)
                 (cx-access! ctx (class-id pt) (:name (abi/cls (class-id pt))) :public (class-id at) nil))
               (when (and derived (not (checking?)) (> (count (base-subobjects (class-id at) (class-id pt))) 1)) (fail :init "a reference to an ambiguous base"))
-              {:i :bind :e (if derived {:op :base-lv :e e :to (class-id pt) :ty (assoc (abi/unq pt) :c (:c at)) :cat (:cat e)} e)})
+              {:i :bind :e (if derived {:op :base-lv :e e :to (class-id pt) :ty (cv-of (abi/unq pt) at) :cat (:cat e)} e)})
           ;; (cpp-headers-7-1224, the code generator: an array prvalue, an array's braced functional cast or compound literal, bound
           ;; by a const or an rvalue reference to its type, [dcl.init.ref]/5.3.1: that temporary, lifetime-extended by a variable,
           ;; array-list-cast's; before, "a non-const reference to a temporary")
@@ -15873,7 +15931,7 @@
                 c (method-call ctx fid (if (= :pr (:cat e)) (materialize e) e) [] true)
                 rt (:ty c)
                 d (not= (class-id rt) (class-id pt))]
-            {:i :bind :e (if (and d (class-id pt)) {:op :base-lv :e c :to (class-id pt) :ty (assoc (abi/unq pt) :c (:c rt)) :cat (:cat c)} c)})
+            {:i :bind :e (if (and d (class-id pt)) {:op :base-lv :e c :to (class-id pt) :ty (cv-of (abi/unq pt) rt) :cat (:cat c)} c)})
           ;; (queue 602, the checker: [dcl.init.ref]/5.4.4, an rvalue reference to a type reference-related to the initializer's
           ;; -- the same, a base, or a similar pointer type (CWG 2352) -- binds no lvalue, the temporary not made: GCC's
           ;; "cannot bind rvalue reference of type 'const int*&&' to an lvalue of type 'int*'", cpp0x/ref-bind2.C)
@@ -16207,8 +16265,8 @@
                    (when-let [c (or (some-> (:fn-id ctx) fnd :cls)
                                     ;; (a decltype's operand, analyzed in its scope alone: the class the scope is in, memory_resource.cc's
                                     ;; `numeric_limits<decltype(_M_bytes)>::max()` in a static member function)
-                                    (loop [s (:scope ctx)] (when s (or (:cls s) (recur (:parent s))))))]
-                     (abi/ptr {:k :class :id c}))))]
+                                    (loop [s (:scope ctx)] (when s (or (:this-ty s) (:cls s) (recur (:parent s))))))]
+                     (if (map? c) c (abi/ptr {:k :class :id c})))))]
       (when-not tt (fail :this "this outside a method"))
       {:op :this :ty tt :cat :pr})))
 
@@ -16283,7 +16341,7 @@
         o (to-base-lv obj cid)
         ft (:ty f)]
     (if (abi/ref? ft)
-      {:op :deref :e {:op :load :e {:op :field :obj o :cls cid :i i :ty abi/void :cat :lv :raw true} :ty (abi/ptr (:to ft)) :cat :pr} :ty (:to ft) :cat :lv}
+      {:op :deref :e {:op :load :e {:op :field :obj o :cls cid :i i :ty (vol-of abi/void (:ty obj)) :cat :lv :raw true} :ty (abi/ptr (:to ft)) :cat :pr} :ty (:to ft) :cat :lv}
       ;; (cpp-checker-share-1224: [expr.ref]/7.2, the object's volatile in the checker too, a mutable member's as well: f(s.k) of a
       ;; volatile S had chosen f(int &) before f(volatile int &))
       {:op :field :obj o :cls cid :i i :ty (cond-> (vol-of (if (and (:c (:ty obj)) (not (:mutable f))) (const-of ft) ft) (:ty obj))
@@ -16417,8 +16475,17 @@
                   ;; (cpp-headers-7-1224: in an unevaluated operand a type alone resolves, decltype-of's, with no closure of its own: the
                   ;; member for its type, `static_cast<decltype(y)>(y)` of the init-capture y, `fw<decltype(u)>(u)...` of a pack's;
                   ;; before, "* of a non-pointer", its decltype dependent)
-                  (and (not (checking?)) (:cls e) (nil? (:lambda ctx)) (nil? (:this-type ctx)) *unevaluated*)
-                  (field-node (deref-node {:op :this :ty (abi/ptr {:k :class :id (:cls e)}) :cat :pr}) (:cls e) (:i e))
+                  ;; (cpp-words-1224: in a member function too, whose `this` decltype's operand has now)
+                  (and (not (checking?)) (:cls e) (nil? (:lambda ctx)) *unevaluated*)
+                  ;; (cpp-words-1224: const where the closure's call operator is, [expr.prim.id.unqual]/3: `decltype((y))` a const lvalue; a
+                  ;; generic lambda's, a template, by the scope that has the name)
+                  (let [c? (or (some #(and (= :fn (:e %)) (:cq (fnd (:id %)))) (.get ^java.util.HashMap (:names (:scope (abi/cls (:cls e)))) "operator()"))
+                               (when-let [l (some #(when (and (:cx-lam %) (some (fn [x] (and (= :capfield (:e x)) (= (:cls x) (:cls e)) (= (:i x) (:i e))))
+                                                                                (.get ^java.util.HashMap (:names %) (str (get-in n [:referencedDecl :name])))))
+                                                     (:cx-lam %))
+                                                  (take-while some? (iterate :parent (:scope ctx))))]
+                                 (not (:mutable l))))]
+                    (field-node (deref-node {:op :this :ty (abi/ptr (cond-> {:k :class :id (:cls e)} c? (assoc :c true))) :cat :pr}) (:cls e) (:i e)))
                   (and (:xobj-self ctx) (nil? (:this-type ctx)))
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
@@ -16453,9 +16520,12 @@
                                   (or (cx-naming-class ctx n) tc) tc)))
                ;; (cpp-diff-3-1223, the code generator: a member named in an unevaluated operand with no object of its class,
                ;; `decltype(S::m)`, [expr.prim.id.general]/4.3: the member of no object)
-               (if (and (not (checking?)) *unevaluated*
-                        (let [t (some-> (:this-type ctx) abi/unq :id)] (not (and t (or (= t (:cls e)) (abi/derived-from? t (:cls e)))))))
-                 (let [c {:k :class :id (:cls e)}] (field-node (deref-node {:op :null :ty (abi/ptr c) :cat :pr}) (:cls e) (:i e)))
+               ;; (cpp-words-1224: in a member function of it, or a lambda there, the object is *this with the function's const and volatile)
+               (if (and (not (checking?)) *unevaluated*)
+                 (let [has? (fn [t] (let [k (some-> t :to class-id)] (and k (or (= k (:cls e)) (abi/derived-from? k (:cls e))) t)))
+                       t (or (has? (:this-type ctx)) (scope-this (:scope ctx) #(or (= % (:cls e)) (abi/derived-from? % (:cls e)))))]
+                   (field-node (cx-via (deref-node (if t {:op :this :ty t :cat :pr} {:op :null :ty (abi/ptr {:k :class :id (:cls e)}) :cat :pr})) (when t (naming-class ctx n)))
+                               (:cls e) (:i e)))
                  (field-node (cx-via (deref-node (this-expr ctx)) (naming-class ctx n)) (:cls e) (:i e))))
       :indirect (reduce (fn [o [c i]] (field-node o c i)) (cx-via (deref-node (this-expr ctx)) (naming-class ctx n)) (:chain e))
       :enumerator (do ;; (queue 492, the checker: an enumerator of a private or protected member enumeration, unscoped, a member
@@ -17297,7 +17367,7 @@
                               ;; part zero (GCC's manual, "Complex Numbers"): <complex>'s complex<float>::operator=(float),
                               ;; `_M_value = __f;`, complex_io.cc's)
                               (let [et (:of t)
-                                    part (fn [i] {:op :cpart :part i :e l :ty et :cat :lv})
+                                    part (fn [i] {:op :cpart :part i :e l :ty (vol-of et (:ty l)) :cat :lv})
                                     zero (if (abi/floating? et) {:op :float :v 0.0 :ty et :cat :pr} {:op :int :v 0 :ty et :cat :pr})]
                                 {:op :comma :l {:op :assign :l (part 0) :r (convert-scalar rr et false) :ty et :cat :lv}
                                  :r {:op :comma :l {:op :assign :l (part 1) :r zero :ty et :cat :lv} :r l :ty (:ty l) :cat :lv}
@@ -18042,7 +18112,7 @@
                             (when (judging?) (cx-static-access! ctx (:ucls e) nm (:uaccess e) (or qcid cid)))
                           (when (and (judging?) (:cx-access v)) (cx-static-access! ctx (:cx-cls v) nm (:cx-access v) (or qcid cid))))
                           {:op :comma :l (if (and (not (checking?)) (= :pr (:cat obj))) {:op :addr :e (materialize obj) :ty (abi/ptr (abi/unq (:ty obj))) :cat :pr} obj)
-                           :r (var-node (:id e)) :ty (:ty v) :cat :lv})
+                           :r (var-node (:id e)) :ty (if (checking?) (:ty v) (abi/non-ref (:ty v))) :cat :lv}) ; (cpp-words-1224: of a static `int &r`, `s.r` is an int)
         (#{:fn :tmpl} (:e e))
         (let [tm (vec (keep (fn [[_ x]] (when (= :tmpl (:e x)) (:id x))) (class-lookup (or qcid cid) nm)))
               t (or (node-text n) "")
@@ -20638,7 +20708,7 @@
         default (some #(case % "=" :copy "&" :ref nil) items)
         ;; (cpp-sema-rest5, the checker: the capture-default, the simple captures and the mutability kept in the lambda's scope,
         ;; for decltype((x)) of an entity it would capture by copy, cx-decltype-closure-type)
-        fs (cond-> (new-scope :fn (:scope ctx)) (checking?) (assoc :cx-lam {:default default :mutable mutable :items items})
+        fs (cond-> (assoc (new-scope :fn (:scope ctx)) :cx-lam {:default default :mutable mutable :items items}) ; (cpp-words-1224: the code generator's too)
                    ;; (cpp-list-elision-1224, the code generator: a class declared in the closure's body is local to its operator(), as in
                    ;; analyze-fn!: `struct Z` of two closures had one name, Z::g or main::Z::g, and the linker kept one's functions)
                    (not (checking?)) (assoc :path [[:local (fn-ident (fnd fid))]]))
@@ -20950,7 +21020,10 @@
         _ (when ul? (abi/update-cls! id assoc :mname (str "Ul" (abi/mangle-params sps) "E" (if (zero? k) "" (dec k)) "_") :ul [sps k]))
         items (if (str/blank? intro) [] (split-captures intro))
         default (some #(case % "=" :copy "&" :ref nil) items)
-        fs (new-scope :fn (:scope ctx))
+        ;; (cpp-words-1224, the code generator: the same of a generic lambda, its specializations' scopes too, analyze-fn!*'s)
+        lam-info {:default default :mutable mutable :items items}
+        _ (when-not (checking?) (abi/update-cls! id assoc :lam-info lam-info))
+        fs (cond-> (new-scope :fn (:scope ctx)) (not (checking?)) (assoc :cx-lam lam-info))
         lam {:cls id :caps (atom {}) :inits (atom []) :default default :encl ctx :explicit {} :sealed (atom false)}
         lctx {:scope fs :fn-id nil :this-type (abi/ptr (cond-> t (not mutable) (assoc :c true))) :statics (atom []) :lambda lam}
         explicit (into {} (for [it items :when (not (#{"=" "&"} it)) :when (not (str/includes? it "=")) :when (not (cx-init-capture-item it))
@@ -22467,14 +22540,14 @@
                                 (when (or (abi/enum? t) (abi/class? t) (= :nullptr (abi/bn t)) (and (= :bool (abi/bn t)) (or (= o "--") (>= (long *cxx-year*) 17)))
                                           (and *in-requirement* (:c (:ty e))))
                                   (fail :type "wrong type argument to " o))))
-                            {:op :incdec :o o :post (boolean (:isPostfix n)) :e e :ty (abi/unq (:ty e)) :cat (if (:isPostfix n) :pr :lv)})
+                            {:op :incdec :o o :post (boolean (:isPostfix n)) :e e :ty (if (or (checking?) (:isPostfix n)) (abi/unq (:ty e)) (:ty e)) :cat (if (:isPostfix n) :pr :lv)})
             "!" {:op :not :e (to-bool e) :ty abi/bool* :cat :pr}
             ;; GNU's __real__ and __imag__ of a complex glvalue: the part's glvalue (cpp-s3); of a real operand, the
             ;; operand and zero (GCC's manual, "Complex Numbers")
             ("__real" "__imag")
             (let [t (abi/unq (:ty e))]
               (cond (= :complex (:k t)) (do (when-not (lv? e) (fail :complex "__real__ of a complex prvalue"))
-                                            {:op :cpart :part (if (= o "__real") 0 1) :e e :ty (assoc (:of t) :c (:c (:ty e))) :cat (:cat e)})
+                                            {:op :cpart :part (if (= o "__real") 0 1) :e e :ty (cv-of (:of t) (:ty e)) :cat (:cat e)})
                     (abi/arith? t) (cond (= o "__real") e (abi/floating? t) {:op :float :v 0.0 :ty t :cat :pr} :else {:op :int :v 0 :ty t :cat :pr})
                     :else (fail :operator "unary " o)))
             "__extension__" e
@@ -22535,7 +22608,7 @@
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-amb! o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-tmpl-amb! o [l r]))
             ;; (cpp-diff-1223: the comma's operands as they are, [expr.comma]/1: `(f(), S())` had been converted by S's conversion function)
-            (if (= o ",") (builtin-binop o l r)
+            (if (= o ",") (builtin-binop o (if (checking?) l (discarded ln l)) r)
               (let [ig (contains? #{"%" "<<" ">>" "&" "|" "^"} o) bl (contains? #{"&&" "||"} o)]
                 (builtin-binop o (binding [*scalar-integral* ig *scalar-bool* bl] (class->scalar ctx l)) (binding [*scalar-integral* ig *scalar-bool* bl] (class->scalar ctx r))))))))
     "CompoundAssignOperator"
@@ -23222,7 +23295,7 @@
                                             ;; member-specification, no complete-class context: [class.mem.general]/7)
                                             (and (:cx-sassert-member ctx) (:cls ctx) (contains? (set (cx-enclosing-classes (:cls ctx))) fc))))))
                           {:op :cast :ck :noop :e (rv a) :ty (abi/unq t) :cat :pr :cx-reinterpret true}
-                          (or rk (ref-cast ctx (:kind n) t a) (cast-expr ctx t a true))))]
+                          (or rk (ref-cast ctx (:kind n) t a) (cast-expr ctx t (if (and (map? t) (abi/void? (abi/unq t))) (discarded k a) a) true))))]
                 ;; (h-cpp-consteval, the checker: a reinterpret_cast's own conversion, marked for the constant evaluation)
                 (cond
                   (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (#{:cast :reinterpret-lv} (:op r))
@@ -24090,9 +24163,13 @@
   with `int &m`, and int of an `int k` whatever the object's const; the captured variable's of a capture, `[&x] { decltype(auto) r = x; }`, a structured
   binding's referenced type; or nil."
   [e x]
-  (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr"} (:kind e)))
-   (cond (:cap-of x) (decl-ty (:cap-of x))
+  (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr" "CXXDependentScopeMemberExpr"} (:kind e)))
+   (cond (and (= :comma (:op x)) (not= "DeclRefExpr" (:kind e))) (recur e (:r x)) ; (its object evaluated first)
+         (:cap-of x) (decl-ty (:cap-of x))
          (:binding-ty x) (:binding-ty x)
+         ;; (cpp-words-1224: and a static member's through an object, `decltype(s.sr)` of a `static int &sr`)
+         (= :var (:op x)) (decl-ty (:id x))
+         (and (= :deref (:op x)) (= :load (get-in x [:e :op])) (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw])) (decl-ty (get-in x [:e :e :id]))
          :else
     (let [r (when (and (= :deref (:op x)) (= :load (get-in x [:e :op]))) (get-in x [:e :e])) f (if (and (= :field (:op r)) (:raw r)) r x)]
       (when (= :field (:op f)) (:ty (nth (:fields (abi/cls (:cls f))) (:i f))))))))
@@ -24236,7 +24313,12 @@
             (let [as (when (and (= "call" (:init n)) (>= (long *cxx-year*) 20)) (if (= "ParenListExpr" (:kind init)) (analyze-args ctx (kids init)) [(analyze ctx init)]))
                   a (if as (when (= 1 (count as)) (first as)) (analyze ctx init))]
               (cond (and as (not= :str (:op a)) (not (abi/arr? (abi/unq (abi/non-ref (or (:ty a) {})))))) (assoc t :n (count as)) ; (cpp-small-1224: `S s[](1, 2)`)
-                    (= :init-list (:op a)) (if (and (= 1 (count (:items a))) (= :str (:op (first (:items a))))) (assoc t :n (inc (count (str-units (first (:items a)))))) (assoc t :n (count (:items a))))
+                    (= :init-list (:op a)) (cond (string-list? (:of t) (:items a)) (assoc t :n (inc (count (str-units (first (:items a))))))
+                                                 ;; (cpp-words-1224, the code generator: an element takes the items its elided braces enclose, as
+                                                 ;; complete-by-init's: `T t[] = {"ab", 1, "cd"};` in a template has two)
+                                                 (and (not (checking?)) (empty? (:desigs a)) (or (abi/arr? (abi/unq (:of t))) (abi/class? (abi/unq (:of t)))))
+                                                 (assoc t :n (list-bound (:of t) (:items a)))
+                                                 :else (assoc t :n (count (:items a))))
                     (= :str (:op a)) (assoc t :n (inc (count (str-units a))))
                     :else t))
             t)
@@ -25296,7 +25378,7 @@
                     init (when (:kind init) (stmt c init))]
                 (when (:kind cvar) (fail :stmt "a for condition's declaration"))
                 {:s :block :items [(or init {:s :null})
-                                   {:s :for :cond (when (:kind cn) (cond-of c cn)) :inc (when (:kind inc) (let [x (analyze c inc)] (cx-discarded! x inc) x))
+                                   {:s :for :cond (when (:kind cn) (cond-of c cn)) :inc (when (:kind inc) (let [x (analyze c inc)] (cx-discarded! x inc) (discarded inc x)))
                                     :body (stmt (block-ctx c) body)}]})
     "CXXForRangeStmt"
     (let [c (block-ctx ctx)
@@ -25548,7 +25630,7 @@
         (when (and (checking?) (= :pr (:cat x)) (map? (:ty x)) (not (abi/void? (abi/unq (:ty x)))) (#{"CXXFunctionalCastExpr" "CXXTemporaryObjectExpr"} (:kind n)))
           (let [u (loop [u (abi/unq (:ty x)) k 0] (if (and (abi/arr? u) (< k 8)) (recur (abi/unq (:of u)) (inc k)) u))]
             (when (abi/class? u) (cx-dtor-access! ctx (:ty x)))))
-        (full x))
+        (full (discarded n x)))
       (fail :stmt "statement " (:kind n) (when (:_why n) (str ", the parser could not read it: " (:_why n)))))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -26041,6 +26123,10 @@
         fs (assoc fs :path [[:local (fn-ident f)]])
         ;; a member's body sees the class's members: its scope is the class's for lookups
         fs (if (and cls (not (:keep-def-scope f))) (assoc fs :parent (:scope (abi/cls cls))) fs)
+        fs (if (and cls (not (checking?)) (not (:static f)) (not (:lambda (abi/cls cls)))) (assoc fs :this-ty (this-type-of cls (:cq f) (:vq f))) fs)
+        ;; (a lambda with an explicit object parameter: its captures const as that parameter is, [expr.prim.id.unqual]/3)
+        fs (if-let [l (when (and cls (not (checking?))) (:lam-info (abi/cls cls)))]
+             (assoc fs :cx-lam (if (:xobj-static f) (assoc l :mutable (not (:c (abi/non-ref (or (first (:ps (:ty f))) {}))))) l)) fs)
         pids (vec (map-indexed (fn [i t]
                                  (let [id (next-id) nm (nth (:param-names f) i nil)
                                        ;; (cpp-rt-own4, the code generator: the parameter's top-level const, declare-fn!'s
@@ -26050,7 +26136,7 @@
                                        t (if (and (= (count (:param-const f)) (count (:ps (:ty f)))) (nth (:param-const f) i false)
                                                   (not (abi/ref? t)))
                                            (assoc t :c true) t)
-                                       t (if (and (checking?) (= (count (:param-volatile f)) (count (:ps (:ty f)))) (nth (:param-volatile f) i false)
+                                       t (if (and (= (count (:param-volatile f)) (count (:ps (:ty f)))) (nth (:param-volatile f) i false)
                                                   (not (abi/ref? t)) (map? t))
                                            (assoc t :v true) t)]
                                    (swap! *vars* assoc id {:id id :name nm :ty t :storage :param :fn fid})

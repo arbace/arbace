@@ -1594,6 +1594,14 @@ complex object one `copy`, read once; an initializer's zeroing and each of its s
 **LLVM IR.** `load volatile` and `store volatile` are the same marks on the direct path (`arbace.kernel.llvm.emit/as-volatile`); the
 composed path's C has the qualifier, so both mark the same accesses. A volatile `llvm.memcpy` or `llvm.memset` is a call, which no pass drops.
 
+**C++** (cpp-words-1224, 2026-12-24). The front end (arbace.cpp.sema, arbace.cpp.codegen) writes the same `load volatile` and `store volatile` for an access through a
+volatile glvalue; until then it wrote none, and `while (!flag) ;` never ended at -O2. The type carries it: a member, a base, `x.*p` and a structured binding of a
+volatile object, `this` in a volatile member function, a reference's or a deduced type. A statement `v;`, `(void) v`, a comma's left operand and a `for`'s third
+expression read a scalar ([expr.context]/2, as clang++; g++ does not for a reference's name), a class not. `a = v = 2` reads v again, [expr.assign]/1 with
+[conv.lval], as clang++; g++ and C do not; `++v`'s value is the stored one in all. `v ?: 3` reads twice, as g++. A bit-field is accessed by its declared type's
+unit. Copying an object with a volatile member is a volatile `llvm.memcpy`; the `__atomic` builtins on one are volatile (`volatile-objects.cpp`, `volatile-reads.cpp`).
+An asm statement with outputs stays refused.
+
 **Rust (c2r).** In a program as in a module (the kernel profile) `core::ptr::read_volatile` and `write_volatile` for every volatile lvalue,
 READ_ONCE's and WRITE_ONCE's casts among them: the lvalue's C type says so, no macro is known by name (CS-volatile-6). A bit-field is read and written by its
 unit, one integer (CS-volatile-7), through accessors of its own, `S_vget_f(w: U)` and `S_vset_f(v, w: U)`: the run's bytes, an array,
@@ -36913,6 +36921,11 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   namespace's for the rest of the unit, `int b() { int g(int, int = 7); ... }`, a wrong value with no message (`default-argument-scopes.cpp`). One given twice in
   a scope, a parameter without one after one with, and a friend declaration with one that is no definition or not the only declaration are refused.
   A constructor made the default one so is taken, as by g++; clang++ refuses it. A constinit variable whose initializer is not constant is refused too.
+- **`this` in an unevaluated operand** (cpp-words-1224), [expr.prim.this]/1 with /3: in a const or volatile member function `decltype((x))` and `decltype(this)` have its
+  qualifiers, in the body, a trailing return type and a noexcept-specifier; they had been those of a function without any (`this-qualifiers.cpp`).
+- **`decltype`** of a member access is the member's declared type whatever the object's const, a static member's through an object too; `decltype((x))` of a variable that a
+  lambda captures by copy is the closure's member's, const where the call operator is; of a call that returns `const int`, int (`decltype-members.cpp`).
+- **A string literal among elided braces** initializes one element of an array of classes, an array of characters whole (`string-elements.cpp`).
 - **An array member of a const or volatile object** (cpp-member-array-const-1224) has const or volatile elements, [basic.type.qualifier]/3 with [expr.ref]/7: `ov(s.a[0])` of a
   const s chose ov(int &) before ov(const int &), the array alone being const; `T (&)[N]`, `for (auto &x : a)` in a const member function, `(s.*pa)[0]` and arrays of
   arrays too. A mutable member's are not const. A member of a volatile object, by a base or a pointer to member too, is volatile to overload resolution (`member-array-const.cpp`).
