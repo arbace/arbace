@@ -84,6 +84,7 @@
 (def ^:private ^:dynamic *found* nil)
 (def ^:private ^:dynamic *ret* nil)
 (def ^:private ^:dynamic *near* nil)
+(def ^:private ^:dynamic *targets* "{HIR-ID TYPE} of the loops and blocks around, for a break's value" {})
 
 (defn- placed? [sp] (and (vector? sp) (number? (first sp))))
 
@@ -213,7 +214,8 @@
   "X's types, its operands' first"
   [x]
   (when (map? x)
-    (binding [*near* (if (placed? (:span x)) (:span x) *near*)]
+    (binding [*near* (if (placed? (:span x)) (:span x) *near*)
+              *targets* (case (:k x) :loop (assoc *targets* (:tsi x) (:ty x)) :block (assoc *targets* (:hir-id (:block x)) (:ty x)) *targets*)]   ; (a labeled block's own id)
       (let [ty (:ty x)]
         (case (:k x)
           :scope (do (walk (:value x))
@@ -253,7 +255,13 @@
                     (when-not (fits? (:ty (:then x)) unit)
                       (report! x "E0317" (str "`if` may be missing an `else` clause: expected `" (show (:ty (:then x))) "`, found `()`")))))
           :loop (walk-block (:block (:body x)) unit)
-          (:break :yield) (walk (:value x))
+          ;; (rust-silent-2-1224: a break's value against its loop's or block's type: `loop { if c { break 1 } break "a" }` was accepted)
+          :break (let [to (get *targets* (first (:label x)))]
+                   (walk (:value x))
+                   (when (and to (not (any-as-before?)))
+                     (cond (:value x) (want! (:value x) to "a `break`'s value")
+                           (not (same? unit to)) (report! x "E0308" (str "mismatched types: `break` without a value: expected `" (show to) "`, found `()`")))))
+          :yield (walk (:value x))
           :return (do (walk (:value x))
                       (when *ret*
                         (if (:value x) (want! (:value x) *ret* "`return`")

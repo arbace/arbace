@@ -9554,6 +9554,8 @@ test/rust/front/dup/silent.rs (`silent2-*`), test/rust/diff/stdrows.rs (module `
   with a call's: Self, a defaulted parameter's too (`impl Add<Output = i64>`), is the hidden type, and an `impl` within a bound
   (`impl Iterator<Item = impl Display>`) a type of its own with its own bounds. `impl Fn() -> impl Display` is E0562. Fault rf-opaque-any.
   The reader's 48 programs found the first form refusing 12 right ones, bounds taken as written; they are in `silent2-impl-right`.
+- **A break's value was compared with nothing**: `loop { if c { break 1 } break "a" }`; probe t26 had shown it since the loops' typing
+  changed. Its loop's or labeled block's type is asked now (rf-types-any too). `i32 + f64` is E0277 again, as t19 has it.
 - **A string's literal took references off** in a pattern (`match b { "ab" => .. }` of a `&&str`, E0308).
 - **`async` was dropped**: an `async fn`'s call and an async closure's ran the body at once, so `let _f = count(&mut n);` counted, where
   rustc's program does not: a right program's wrong answer. The body and each use are refused by name; futures are not built. Fault

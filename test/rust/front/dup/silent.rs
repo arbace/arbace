@@ -240,3 +240,22 @@ fn x7() -> impl IntoIterator<Item = impl IntoIterator<Item = impl Display>> { ve
 fn x8(b: &&[u8]) -> i32 { match b { b"ab" => 1, _ => 2 } } //~ E0308
 fn x9(b: &&str) -> i32 { match b { "ab" => 1, _ => 2 } } //~ E0308
 fn main() {}
+//# silent2-breaks-refused
+// rf: bodies
+// rf: lines
+fn a(x: i32) -> i32 { loop { break x } 0 } //~ E0308
+fn b(x: i32) -> i32 { let y = x + (x as f64); y as i32 } //~ E0277
+struct P; fn c(p: P) { p + 1; } //~ E0369
+fn d(c: bool) -> i32 { loop { if c { break 1 } break "a" } } //~ E0308
+fn e(c: bool) -> i32 { 'a: { if c { break 'a "x" } 1 } } //~ E0308
+fn f(c: bool) -> i32 { loop { if c { break } break 1 } } //~ E0308
+fn main() {}
+//# silent2-breaks-right
+// rf: bodies
+#![allow(warnings)]
+use std::fmt::Debug;
+fn a(c: bool, s: String) -> usize { let k = loop { if c { break "a"; } break s.as_str(); }; let j = 'a: { if c { break 'a k; } "b" }; j.len() } fn b(n: i32) { for i in 0..n { if i > 2 { break; } } while n > 0 { break; } loop { break; } 'x: loop { loop { break 'x; } } 'y: { if n > 1 { break 'y; } } }
+fn c(n: i32) -> i32 { 'o: loop { let k = loop { if n > 1 { break 'o 7; } break 2u8; }; break k as i32; } } fn d(c: bool) -> Box<dyn Debug> { loop { if c { break Box::new(1); } break Box::new("a"); } } fn e(c: bool) -> Option<i32> { let r = loop { if c { break None; } break Some(1); }; r }
+fn f(c: bool) -> i32 { let x: i32 = loop { if c { break panic!(); } if !c { return 1; } break loop { break 3; }; }; x } fn g(c: bool) -> fn(i32) -> i32 { fn p(x: i32) -> i32 { x } loop { if c { break p; } break |x| x + 1; } } fn h(v: &mut Vec<i32>) -> &mut i32 { loop { if v.len() > 1 { break &mut v[0]; } v.push(1); } }
+fn i(x: Option<i32>) -> Option<i32> { let y = 'a: { let Some(z) = x else { break 'a 0; }; z }; Some(y) } fn j(x: Result<i32, ()>) -> Result<i32, ()> { let v = loop { break x?; }; Ok(v) }
+fn main() {}
