@@ -1254,7 +1254,16 @@
   {name [depth index kind]} of the parameters that scope binds; the old texts' rules for the rest.)"
   ^String [q]
   (let [n (:node q) pidx (:pidx q) depth (long (or (:depth q) 0)) types (:types q) pnames (:pnames q)]
-  (letfn [(ty [^String a]
+  (letfn [(fparam [nm]
+            ;; (cpp-tzdb: a function parameter, fp_ for the first, fp <n-2> _ for the nth: clang's mangleFunctionParam)
+            (let [i (long (get (:fparams q) nm))] (if (zero? i) "fp_" (str "fp" (dec i) "_"))))
+          (names-pack? [x]
+            ;; (cpp-headers-7-1224: whether the operand names one of :packs unexpanded, as written: not inside an expansion or a sizeof...)
+            (boolean (some #(and (map? %) (#{"DeclRefExpr" "UnresolvedLookupExpr"} (:kind %)) (empty? (:qualifier %))
+                                 (contains? (:packs q) (get-in % [:referencedDecl :name])))
+                           (tree-seq #(and (coll? %) (not (and (map? %) (#{"PackExpansionExpr" "SizeOfPackExpr"} (:kind %)))))
+                                     #(if (map? %) (vals %) (seq %)) x))))
+          (ty [^String a]
             ;; a type as written in a constraint: the template's parameters, builtins, pointers, references, cv
             (let [a (str/trim a)]
               (cond
@@ -1313,11 +1322,24 @@
               "PackExpansionExpr" (str "sp" (ex (first (:inner n))))
               ;; (cpp-tzdb: a unary fold, clang's fl/fr <operator> <pattern>: tuple's `requires (is_default_constructible_v<_Elements>
               ;; && ...)`, Qfraa26is_default_constructible_vIT_E)
+              ;; (cpp-headers-7-1224: a binary fold, fR of the pack on the left and fL on the right, both operands as written, clang's
+              ;; isRightFold: `requires { (x + ... + k); }`, rqXfRplfp0_fp_E; the pack by `q`'s :packs, the template's and the function's)
               "CXXFoldExpr" (let [{:keys [op l r]} (:_fold n)
                                   oc (or (expr-op-codes op) (fail :mangle "a fold's operator " op))]
                               (cond (and l (nil? r)) (str "fr" oc (ex l))
                                     (and r (nil? l)) (str "fl" oc (ex r))
+                                    (names-pack? l) (str "fR" oc (ex l) (ex r))
+                                    (names-pack? r) (str "fL" oc (ex l) (ex r))
                                     :else (fail :mangle "a binary fold in a constraint")))
+              ;; (cpp-headers-7-1224: sizeof... of a pack, sZ <template-param> or <function-param>, clang's SizeOfPackExpr:
+              ;; `requires (sizeof...(x) > 1)`, QgtsZfp_Li1E)
+              ;; (the template parameter written as mangleTemplateParameter writes it, no substitution candidate: q1's sZT_ after DpT_)
+              "SizeOfPackExpr" (let [nm (:name n)
+                                     raw (fn [^long d ^long i] (str "T" (when (pos? d) (str "L" (dec d) "_")) (when (pos? i) (dec i)) "_"))]
+                                 (str "sZ" (cond (contains? (:fparams q) nm) (fparam nm)
+                                                 (get pnames nm) (let [[d i] (get pnames nm)] (raw d i))
+                                                 (get pidx nm) (raw depth (get pidx nm))
+                                                 :else (fail :mangle "sizeof... of " nm))))
               "BinaryOperator" (str (or (expr-op-codes (:opcode n)) (fail :mangle "operator " (:opcode n))) (ex (first (:inner n))) (ex (second (:inner n))))
               "UnaryOperator" (str (case (:opcode n) "!" "nt" "-" "ng" "~" "co" (fail :mangle "operator " (:opcode n))) (ex (first (:inner n))))
               "CallExpr" (str "cl" (apply str (map ex (:inner n))) "E")
@@ -1346,9 +1368,8 @@
                                                                  (:qualifier n)))
                                             "E" (source-name nm) targs)
                   (and (get pnames nm) (nil? targs)) (let [[d i] (get pnames nm)] (q-param d i))
-                  ;; (cpp-tzdb: a function parameter, fp_ for the first, fp <n-2> _ for the nth: clang's mangleFunctionParam)
-                  (and (nil? targs) (contains? (:fparams q) nm))
-                  (let [i (long (get (:fparams q) nm))] (if (zero? i) "fp_" (str "fp" (dec i) "_")))
+                  ;; (cpp-tzdb: a function parameter, fparam's)
+                  (and (nil? targs) (contains? (:fparams q) nm)) (fparam nm)
                   (get pidx nm) (q-param depth (get pidx nm))
                   ;; (cpp-tzdb: a static data member of the enclosing class template, template.ae's constraint-q :members:
                   ;; L _Z <its name in the pattern> E, clang's mangleDeclRefExpr of a resolved declaration)

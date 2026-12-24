@@ -1081,6 +1081,27 @@
 
 (declare mptr-fn-node)
 
+(def ^:dynamic *sig-decltype*
+  "cpp-headers-7-1224: true while a function template's signature is resolved with its own parameters (template.ae's sym-sig),
+  where a decltype an alias template's expansion meets, outside the function's type scope, is dependent as the function type's own."
+  false)
+
+(defn- dt-operand-dependent?
+  "cpp-headers-7-1224: whether an analyzed decltype operand `x` has a subexpression whose type depends on a template's parameters
+  ([temp.dep.expr], an instantiation-dependent operand whose own type need not be): `(T() && T())`, bool of T()s. The analysis'
+  scopes and nodes are not walked."
+  [x]
+  (letfn [(walk [y] (cond (map? y) (or (and (contains? y :op) (dt-dependent? (:ty y)))
+                                       (some (fn [[k v]] (when-not (#{:scope :node :def-scope :parent :names :usings :ty :fty :ctx} k) (walk v))) y))
+                          (sequential? y) (some walk y)
+                          :else nil))]
+    (boolean (walk x))))
+
+(defn- dt-fails?
+  "cpp-headers-7-1224: whether a decltype's dt-ir holds a part it does not mangle, {:x :fail}."
+  [d]
+  (boolean (some #(and (map? %) (= :fail (:x %))) (tree-seq coll? seq d))))
+
 (defn- decltype-of
   "decltype(e) ([dcl.type.decltype]/1): the operand the native parser kept for the text `t`, analyzed in `scope`
   (unevaluated: its result is not kept); an unparenthesized id-expression or member access its entity's declared type,
@@ -1248,16 +1269,23 @@
         ;; (cpp-s15, CP391 (a): in a function's type, an operand that analyzed but is type-dependent ([temp.dep.expr]: its
         ;; type, or a parameter it names, depends on the template's parameters) is the dependent decltype too, clang's DT
         ;; in the mangling, not the type the pattern's analysis gave: `decltype(ns::id<T>(t))`, `decltype(hh(t, t))::type`)
-        (or (:dependent-decltype x)
-            (and (loop [s scope] (cond (nil? s) false (:fn-type s) true :else (recur (:parent s))))
-                 (or (dt-dependent? (:ty x))
-                     (some #(and (map? %) (#{"DeclRefExpr" "UnresolvedLookupExpr"} (:kind %)) (empty? (:qualifier %))
-                                 ;; (cpp-headers-7-1224: or a function parameter pack, its elements' type the pack's, `-> decltype(s(t...))`, clang's
-                                 ;; and g++'s DTcl1sspfp_EE; before, the type the pattern's analysis gave)
-                                 (let [e (first (lookup scope (str (get-in % [:referencedDecl :name]))))
-                                       v (cond (= :var (:e e)) (var* (:id e)) (= :varpack (:e e)) (some-> (first (:ids e)) var*))]
-                                   (and (:fpi v) (dt-dependent? (:ty v)))))
-                           (tree-seq map? #(filter map? (:inner %)) n)))))
+        (let [lex (loop [s scope] (cond (nil? s) false (:fn-type s) true :else (recur (:parent s))))
+              dep (fn [] (or (dt-dependent? (:ty x))
+                             (some #(and (map? %) (#{"DeclRefExpr" "UnresolvedLookupExpr"} (:kind %)) (empty? (:qualifier %))
+                                         ;; (cpp-headers-7-1224: or a function parameter pack, its elements' type the pack's, `-> decltype(s(t...))`, clang's
+                                         ;; and g++'s DTcl1sspfp_EE; before, the type the pattern's analysis gave)
+                                         (let [e (first (lookup scope (str (get-in % [:referencedDecl :name]))))
+                                               v (cond (= :var (:e e)) (var* (:id e)) (= :varpack (:e e)) (some-> (first (:ids e)) var*))]
+                                           (and (:fpi v) (dt-dependent? (:ty v)))))
+                                   (tree-seq map? #(filter map? (:inner %)) n))))]
+          (or (:dependent-decltype x)
+              (and lex (dep))
+              ;; (cpp-headers-7-1224: an alias template's decltype in a function template's signature, *sig-decltype*, `All<T...>` of
+              ;; `decltype((T() + ...))`, and in either an operand whose subexpressions' types depend on the parameters though its own
+              ;; does not, `(T() && T())` (instantiation-dependent, [temp.dep.constexpr]): the dependent decltype when its
+              ;; expression mangles, clang's and g++'s DTfrplcvT__EE, DTaacvT__EcvS0__EE; before, the type the analysis gave, pack
+              ;; expansion and bool, the alias's operand outside the function's type scope)
+              (and (or lex *sig-decltype*) (or (dep) (dt-operand-dependent? x)) (not (dt-fails? (dt-ir scope n))))))
         {:k :tdep :base {:k :tparam :i -1 :tid -1 :name "decltype"} :names [(str "decltype(" t ")")]
          ;; (cpp-diff-3-1223: an unparenthesized id-expression or member access, Dt <expression> E, clang's mangleType(DecltypeType))
          :dt (cond-> (dt-ir scope n)
@@ -1294,6 +1322,11 @@
         (and (checking?) (not (cx-subst?)) (not *cx-tc-args*) (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x))
              (> (count (distinct (:fns x))) 1) (= "DeclRefExpr" (:kind n)))
         (fail :overload-addr "statement cannot resolve address of overloaded function: decltype cannot resolve address of overloaded function")
+        ;; (cpp-headers-7-1224, the code generator: an init-capture's name, its declared type, the closure's member's, [dcl.type.decltype]/1.3
+        ;; with [expr.prim.lambda.capture]/6: `[&r = y0]`'s `auto &r` int&; before, the referred int)
+        (and (not (checking?)) (= "DeclRefExpr" (:kind n)) (empty? (:qualifier n))
+             (let [e (first (lookup scope (str (get-in n [:referencedDecl :name]))))] (and (= :capfield (:e e)) (:cls e))))
+        (let [e (first (lookup scope (str (get-in n [:referencedDecl :name]))))] (:ty (nth (:fields (abi/cls (:cls e))) (:i e))))
         (#{"DeclRefExpr" "MemberExpr"} (:kind n)) (:ty x)
         (and (checking?) (cx-decltype-closure-type scope n)) (cx-decltype-closure-type scope n)
         (= :lv (:cat x)) (abi/lref (:ty x))
@@ -12037,6 +12070,11 @@
                                                                                        :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))}
                                                                                 (or (abi/ptr? (abi/unq pt)) (abi/mptr? (abi/unq pt))) (assoc :qt (abi/unq pt))
                                                                                 derived (assoc :d2b [(class-id at) (class-id pt)]))
+          ;; (cpp-headers-7-1224, the code generator: an array prvalue, array-list-cast's, binds a const lvalue reference to its
+          ;; type, an array of const elements, directly, [dcl.init.ref]/5.3.1, an identity: `own(AS{S(7), S(8)})` of own(const S (&)[2]))
+          (and (not (checking?)) (= :ref (:k p)) (= :pr (:cat e)) (= :temp-obj (:op e)) same (abi/arr? (abi/unq at))
+               (:c (arr-cv pt)) (not (:v (arr-cv pt))))
+          {:rank 0 :sub 0 :cvq #{:c}}
           ;; (cpp-s14: a class's conversion function binding the reference directly, [over.ics.ref]/1, [dcl.init.ref]/5.1.2)
           (and (not *no-user*) (class-id at) (not (or same derived)) (ref-conv-for (class-id at) p (:c at) (:cat e)))
           ;; (cpp-sema-rest3, the checker: with its conversion function, [over.ics.rank]/3.3, better-ics?'s :ufn; an ambiguous
@@ -14757,6 +14795,12 @@
                 (cx-access! ctx (class-id pt) (:name (abi/cls (class-id pt))) :public (class-id at) nil))
               (when (and derived (not (checking?)) (> (count (base-subobjects (class-id at) (class-id pt))) 1)) (fail :init "a reference to an ambiguous base"))
               {:i :bind :e (if derived {:op :base-lv :e e :to (class-id pt) :ty (assoc (abi/unq pt) :c (:c at)) :cat (:cat e)} e)})
+          ;; (cpp-headers-7-1224, the code generator: an array prvalue, an array's braced functional cast or compound literal, bound
+          ;; by a const or an rvalue reference to its type, [dcl.init.ref]/5.3.1: that temporary, lifetime-extended by a variable,
+          ;; array-list-cast's; before, "a non-const reference to a temporary")
+          (and (not (checking?)) (= :pr (:cat e)) same (= :temp-obj (:op e)) (abi/arr? (abi/unq at))
+               (or (= :rref (:k t)) (and (:c (arr-cv pt)) (not (:v (arr-cv pt))))))
+          {:i :bind-temp :init (:init e) :ty (abi/unq at)}
           (and (= :pr (:cat e)) (or same derived) (abi/class? (abi/unq at)))
           (do ;; (cpp-sema-rest (2), the checker: [dcl.init.ref]/5.3.1 with /4, a class prvalue of more cv-qualifiers than the
               ;; reference's type, `Banana &&banana1 = ConstBanana();`, is not reference-compatible, /5.4.4: GCC's "binding reference
@@ -15292,6 +15336,11 @@
                     ;; (an unevaluated operand's no odr-use, no capture: the enclosing closure's member for its type alone)
                     (field-node (deref-node {:op :this :ty (abi/ptr {:k :class :id (:cls e)}) :cat :pr}) (:cls e) (:i e))
                     (capture-field ctx e))
+                  ;; (cpp-headers-7-1224: in an unevaluated operand a type alone resolves, decltype-of's, with no closure of its own: the
+                  ;; member for its type, `static_cast<decltype(y)>(y)` of the init-capture y, `fw<decltype(u)>(u)...` of a pack's;
+                  ;; before, "* of a non-pointer", its decltype dependent)
+                  (and (not (checking?)) (:cls e) (nil? (:lambda ctx)) (nil? (:this-type ctx)) *unevaluated*)
+                  (field-node (deref-node {:op :this :ty (abi/ptr {:k :class :id (:cls e)}) :cat :pr}) (:cls e) (:i e))
                   (and (:xobj-self ctx) (nil? (:this-type ctx)))
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
@@ -16202,6 +16251,22 @@
                                {:op :reinterpret-lv :e e :ty pt :cat (if (= :rref (:k t)) :xv :lv)})))
     (abi/class? (abi/unq t)) {:op :temp-obj :init (init-for t [e] ctx :direct) :ty (abi/unq t) :cat :pr}
     :else (convert-scalar (rv e) t true)))
+
+(defn- array-list-cast
+  "cpp-headers-7-1224, the code generator: T{...} of an array type `t`, a typedef's or an alias's ([expr.type.conv]/2, C++20's
+  P1975): a prvalue of the array type list-initialized from the analyzed braced list `il`, its omitted bound the list's count where
+  no braces are elided, materialized where it is used (an array :temp-obj, its elements destroyed by push-temp-cleanup!). Before,
+  \"a braced functional cast of a scalar type\", cpp-headers-6-1224's limit; the checker refuses it as before."
+  [ctx t il]
+  (let [tu (abi/unq t) el (abi/unq (:of tu)) items (:items il)
+        tu (cond
+             (some? (:n tu)) tu
+             (every? #(or (= :init-list (:op %)) (and (not (abi/class? el)) (not (abi/arr? el)))
+                          (and (abi/class? el) (= (class-id el) (class-id (:ty %)))))
+                     items)
+             (assoc tu :n (count items))
+             :else (fail :expr "an array's braced functional cast of an omitted bound, its braces elided"))]
+    {:op :temp-obj :init (init-for tu il ctx :list) :ty tu :cat :pr}))
 
 (defn- scalar-list-cast
   "T{items...} of a non-class type `t` ([expr.type.conv]/2, [dcl.init.list]/3.10-3.11): no item, the value-initialized
@@ -21301,6 +21366,9 @@
         {:op :temp-obj :init (init-for t (if (= "InitListExpr" (:kind k)) (analyze ctx k) [(analyze ctx k)]) ctx :direct) :ty (abi/unq t) :cat :pr}
         ;; (cpp-s8: T{} and T{e} of a scalar type, [expr.type.conv]/2 with [dcl.init.list]/3.9-3.11: value-initialized, or
         ;; the one element converted; <concepts>' default_initializable<char*>, `requires { _Tp{}; ... }`, had been false)
+        ;; (cpp-headers-7-1224: of an array type, a typedef's, the code generator's, array-list-cast)
+        (and (not (checking?)) (= "CXXFunctionalCastExpr" (:kind n)) (= "InitListExpr" (:kind k)) (abi/arr? (abi/unq t)))
+        (array-list-cast ctx t (analyze ctx k))
         (and (= "CXXFunctionalCastExpr" (:kind n)) (= "InitListExpr" (:kind k)) (not (abi/ref? t)))
         (let [args (analyze-args ctx (kids k))]
           ;; (cpp-def2, the checker: [expr.type.conv]/2 as DR2351 states it, void{} -- a braced list empty after its packs'
@@ -21404,6 +21472,11 @@
                         :else tu)))]
       (cond
         arr {:op :temp-obj :init (init-for arr (analyze ctx k) ctx :list) :ty arr :cat :pr}
+        ;; (cpp-headers-7-1224, the code generator: an array's, `(S[]){S(1), S(2)}`, a temporary array destroyed at the
+        ;; full-expression's end as g++ 15.2 and clang++ 23 make it in C++ (GCC's manual: in C++ a compound literal is a temporary),
+        ;; array-list-cast's)
+        (and (not (checking?)) tu (abi/arr? tu) (not (:vla tu)) (= "InitListExpr" (:kind k)))
+        (array-list-cast ctx tu (analyze ctx k))
         (or (nil? tu) (abi/ref? tu) (abi/arr? tu) (not= "InitListExpr" (:kind k)))
         (fail :expr "expression " (:kind n))
         (abi/class? tu) {:op :temp-obj :init (init-for tu (analyze ctx k) ctx :direct) :ty tu :cat :pr}
@@ -21455,6 +21528,9 @@
           ;; [basic.lval]/? (C++23 [expr.type]/2 strips them from non-class prvalues alone), for a reference's binding, init-for)
           (and (checking?) (or (:c t) (:v t))) (assoc :cx-cv (select-keys t [:c :v])))
         (cond (empty? args) {:op :zero-val :ty t :cat :pr}
+              ;; (cpp-headers-7-1224: T{...} of an array type in a template, array-list-cast)
+              (and (not (checking?)) brace? (= 1 (count args)) (= :init-list (:op (first args))) (abi/arr? (abi/unq t)))
+              (array-list-cast ctx t (first args))
               ;; (cpp-s8: T{...} of a scalar type in a template, its one argument the braced list)
               (and (= 1 (count args)) (= :init-list (:op (first args))) (not (abi/ref? t)))
               (do (when (and (checking?) brace? (seq (:items (first args))) (abi/void? (abi/unq t))
