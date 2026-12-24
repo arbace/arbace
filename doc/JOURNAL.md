@@ -3671,3 +3671,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Proof: small runs from new seeds, each beside its reference: llvm-diff 96 of 100 (4 refused by name), c-diff 100, cpp-diff 120, bound-diff 98 programs in 196 runs, mlir-diff's seven families (7 or 15 seeds each), passes-shapes 3 seeds and the kept set, all equal; java-diff 99 of 100 on core (seed 91), its interpreter 87, the others stage 0's known faults. `--controls` of c-diff and cpp-diff, judge-audit 140, the draws' check with the first drawing as its control, the compile check of 4 namespaces.
 - Left: Rust's generator, 24 of 256 names used once; `arbace/repr/llvm/mutate.ae`'s first draws of neighbours nearly alike, its mutants have records.
 - Read by a7ac. Built as recommended, not ruled by the user.
+
+## 2026-12-24 10:02 UTC: A failed step in a function that bash runs without errexit stops its writer (fail-open-3-1224)
+
+- **The fault:** a function (or a subshell) that relies on `set -e` and is called as `f || ...`, `if f` or `x=$(f)` runs with errexit switched off, so a step that failed was passed over and the key, the marker or the record after it was still written. The first of the kind was bin/cppi's runtime build (cpp-inputs-held-1224, not in this branch).
+- **The hunt:** 691 scripts of bin/, bin/lib/ and test/ listed (690 parsed), 3053 calls of a script's own function in such a place, about 230 callees that write; those that write a key, a marker or a record, or publish by a rename, were judged by reading.
+- **The worst, cured:** bin/rsi runtime_ci wrote lowered.key after a failed lowering (it and aot-lib's runtime-ci are processes of their own now); bin/repr-haskell corpus_fetch passed a tarball whose SHA-256 is not the pin's; test/oracle-records/oracle.bash oracle_make moved a pack's pin and said "packed" with no manifest written.
+- **Also cured:** the record writers of repr-ocaml's floors and of hsi's programs and libraries; the markers of libffi's and the target's sources, rv64i-torture's sysroot and packs and ppref's sources; the keys of hsi's, pyi's, wai's, jsi's, the page's, oi's and java-project's builds; the go-tool record trees of rv64i and a64i.
+- **Held by** test/gate/fail-open-errexit-test.bash (light, planted commands, no toolchain): 10 checks, all fail on the tree before.
+- **Not run:** no real build, record or gate with the changed scripts. **Not swept:** a bare call that returns 1 in the middle of such a function, pipelines without pipefail, the scripts of test/ themselves.
+- oracle.bash is an input of many steps, so they run again at the next gate.
