@@ -6275,6 +6275,41 @@
                      (every? (fn [e] (not (tunify {} (apart "e" (:lhs e)) args))) (:eqns fam)))]
     (error! "couldn't match the stuck type family application ‘" (occ (second f)) "’ with ‘" (occ (second t)) "’")))
 
+;; (haskell-wrong-2-1224: an associated type's instance at another type than its class instance's was taken)
+
+(defn- check-assoc!
+  "The module's instances of its own classes: an associated type's instance is at the class instance's arguments, the
+  types compared as converted (synonyms expanded), their variables alike"
+  [tycl decls]
+  (let [tv-of (fn [b] (let [bv (arg (lval b) 3)] (when (= 'HsBndrVar (con bv)) (nm (arg bv 2)))))
+        classes (into {} (for [t tycl :when (= 'ClassDecl (con t))]
+                           (let [ps (mapv tv-of (arg (arg t 4) 2))
+                                 fams (atom {})]
+                             (doseq [x (tree-seq coll? seq t) :when (and (seq? x) (= 'FamilyDecl (first x)))]
+                               (swap! fams assoc (nm (arg x 4)) (mapv #(.indexOf ^java.util.List ps (tv-of %)) (arg (arg x 5) 2))))
+                             [(nm (arg t 3)) @fams])))
+        blank (fn blank [t] (case (first t)
+                              :tv [:tv "_"]
+                              :tc [:tc (second t) (mapv blank (nth t 2))]
+                              :app [:app (blank (nth t 1)) (blank (nth t 2))]
+                              t))]
+    (doseq [d decls :let [v (lval d)] :when (and (= 'InstD (con v)) (= 'ClsInstD (con (arg v 2))))
+            :let [inst (arg (arg v 2) 2)
+                  t (binding [*errors* nil] (try (sig-type (arg inst 2)) (catch Throwable _ nil)))
+                  head (when t (if (= :forall (first t)) (nth t 3) t))
+                  fams (when (= :tc (first head)) (classes (second head)))]
+            :when fams
+            x (tree-seq coll? seq inst) :when (and (seq? x) (= 'TyFamInstDecl (first x)))
+            :let [e (arg x 2)
+                  pats (vec (for [a (arg e 4) :when (= 'HsValArg (con a))] (arg a 2)))
+                  tvn (tv-names-of pats)
+                  env (zipmap tvn (map (fn [x] [:tv (str "a" (occ x))]) tvn))]]
+      (doseq [[pat j] (map vector pats (get fams (nm (arg e 2))))
+              :when (and j (<= 0 j) (< j (count (nth head 2))))]
+        (let [a (binding [*errors* nil] (try (hs-type env pat) (catch Throwable _ nil)))]
+          (when (and a (not= (blank (deep-expand a)) (blank (deep-expand (nth (nth head 2) j)))))
+            (error! "type indexes don't match the class instance head of " (occ (second head)))))))))
+
 (defn- data-decl!
   "A data or newtype declaration (DataDecl ext name tyvars fixity defn); with opts a data family instance's: :tn its
   representation tycon (GHC's R:FamTys), :tvn its variables, :res-of its head (the family applied to its patterns)
@@ -7773,7 +7808,7 @@
             ;; HF10-P5 (a): desugared as GHC's dsFImport does (ds-fimport); one it does not take stays the placeholder tostg drops
             ;; (queue 364: desugared as dsForeigns' does, the imports last to first (tcg_fords' order), each with its stub:
             ;; a capi import's wrapper number is the module's next; the bindings in source order)
-            _ (when-not (seq @*errors*) (check-kinds! tycl decls sigs) (check-ambiguity! m sigs))
+            _ (when-not (seq @*errors*) (check-kinds! tycl decls sigs) (check-ambiguity! m sigs) (check-assoc! tycl decls))
             fis (vec (for [d decls :let [v (lval d)] :when (and (= 'ForD (con v)) (= 'ForeignImport (con (arg v 2))))
                            :let [fi (arg v 2) n (nm (arg fi 2))]]
                        [n (sig-type (arg fi 3)) (arg fi 4)]))
