@@ -1153,8 +1153,8 @@ What only names a reference or a pointer to a class makes no object of it, and i
 
 Of the standard headers, `<memory>`, `<any>` and `<map>` are compared whole with g++ (`hdr-memory.cpp`, `hdr-any-map.cpp`). Open, refused
 by name: `std::variant<int, std::string> v = "abc"` ("no viable function among 0") and `std::visit` (an `if constexpr` condition not
-evaluated); of `<tuple>`, compared in pieces, a program of `std::make_tuple`, `std::tuple_cat` and `std::apply` ("packs of different
-lengths in one expansion"). Not yet compared: `<optional>`, run only in one program with `<variant>`, and `<functional>` and `<chrono>`, whose programs
+evaluated). A program of `<tuple>` and `<string>` with `std::make_tuple`, `tie`, `tuple_cat` and `apply` equals g++'s, run by hand; its
+pattern of two packs in one parameter list is `two-packs.cpp`. Not yet compared: `<optional>`, run only in one program with `<variant>`, and `<functional>` and `<chrono>`, whose programs
 had not been generated after 500 s on a loaded host.
 
 A member template defined outside its class is the declaration with its template parameters, constraints and signature, and a definition
@@ -1163,7 +1163,11 @@ templates the more specialized one converts (`conversion-templates.cpp`); a cons
 in templates and lambdas (`lambda-constraint.cpp`). A declaration's default arguments and `explicit(...)` are judged in its own
 parameters' names, whatever the definition calls them (`declaration-names.cpp`). A member outside a partial specialization is found by its
 qualifier after preprocessing; one that names no specialization declared before is refused, never the primary template's
-(`partial-outside.cpp`). A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
+(`partial-outside.cpp`). Of two specializations that differ by a constraint alone the template-head tells which, and a qualifier may leave out
+default arguments (`member-qualifiers.cpp`); members that differ by `&`, `&&`, const or volatile alone each have their own body (`ref-qualified-members.cpp`). A member of a member class template of a class template is defined outside both
+(`nested-template-members.cpp`); refused by name are one of a partial specialization of the member template, one more than one class
+template deep, and an explicit specialization `template <> template <> int A<char>::M<char>::g()`. A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
+typeid and throw of a pointer to member have its `type_info` (`member-pointer-type-info.cpp`).
 Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 

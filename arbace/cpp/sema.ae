@@ -2175,7 +2175,7 @@
   [f g]
   (or (checking?) (= (boolean (:vq f)) (boolean (:vq g)))))
 
-(defn- method-refq
+(defn method-refq
   "A member function's ref-qualifier from its type's spelling: \"&\", \"&&\" or nil ([dcl.fct]/4)."
   [^String qt]
   (second (re-find #"\)\s*(?:const\s*)?(?:volatile\s*)?(&&|&)(?:\s|$)" (before-exception-spec (or qt "")))))
@@ -4371,6 +4371,47 @@
 
 (declare has-auto? global-init)
 
+(defn- complete-by-init
+  "The type `ty` of the variable declared by `n` in `scope`, an array of unknown bound completed by its initializer, [dcl.array]/7."
+  [ty n scope]
+  ;; (cpp-s11: an array of unknown bound of scalars completed by its braced initializer's count at its declaration,
+  ;; [dcl.array]/7, as a local's is at its initialization: <bits/unicode-data.h>'s `inline constexpr char32_t
+  ;; __width_edges[] = {...}` given to std::end(T (&)[N]), whose N had been nil)
+  (let [i (init-kid n)]
+       (cond
+         (and (abi/arr? ty) (nil? (:n ty)) (abi/scalar? (abi/unq (:of ty))) (= "InitListExpr" (:kind i))
+              ;; (cpp-sema-rest: not a braced string literal of characters, below: cpp2a/char8_t3.C's `const char a4[] = {
+              ;; u8"text" };`, whose bound had been 1, a false "initializer-string ... is too long")
+              (not (and (abi/integral? (abi/unq (:of ty))) (= 1 (count (kids i))) (= "StringLiteral" (:kind (first (kids i)))))))
+         (do ;; (round 54, the checker: [dcl.init.aggr]/9: an array of unknown bound initialized by an empty list has no element,
+             ;; [dcl.array]/1's bound greater than zero: GCC's "zero-size array")
+             ;; (queue 365: GCC's extension, accepted silently unless -pedantic, -Wpedantic or -pedantic-errors: g++ 15.2 gives
+             ;; `int a[] = {};` no diagnostic at -std=gnu++20 or -std=c++20 alone)
+             (when (and (checking?) *pedantic* (empty? (kids i)))
+               (*on-refusal* (ex-info "codegen: zero-size array" {:codegen/refused :array}) n))
+             (assoc ty :n (count (kids i))))
+         ;; (n-cpp-eval: of GNU vectors, each element its own braced list: g++.dg's torture/vshuf-*.inc `constexpr V in1[] =
+         ;; { {...}, ... }`, whose sizeof had been 0; a vector's lanes with their braces elided refused)
+         (and (abi/arr? ty) (nil? (:n ty)) (= :vec (:k (abi/unq (:of ty)))) (= "InitListExpr" (:kind i)))
+         (if (every? #(= "InitListExpr" (:kind %)) (kids i))
+           (assoc ty :n (count (kids i)))
+           (fail :init "an array of unknown bound of vectors with their braces elided"))
+         ;; (queue 380: of a class, each element its own braced list: <text_encoding>'s `static inline constexpr _Rep
+         ;; _S_reps[] = { {...}, ... }` given to std::end(T (&)[N]); with braces elided the count is not the bound: left)
+         (and (abi/arr? ty) (nil? (:n ty)) (abi/class? (abi/unq (:of ty))) (= "InitListExpr" (:kind i))
+              (seq (kids i)) (every? #(= "InitListExpr" (:kind %)) (kids i)))
+         (assoc ty :n (count (kids i)))
+         ;; (cpp-tzdb: of characters, by a string literal, alone or in braces, [dcl.init.string]/1-2 and [dcl.array]/7:
+         ;; tzdb.cc's `static const char tzdata_chars[] = R"__libstdcxx__(...)__libstdcxx__";` given to std::size(const
+         ;; T (&)[N]), whose N had been nil, the deduction's crash)
+         (and (abi/arr? ty) (nil? (:n ty)) (abi/integral? (abi/unq (:of ty))) i
+              (let [s (if (= "InitListExpr" (:kind i)) (when (= 1 (count (kids i))) (first (kids i))) i)]
+                (= "StringLiteral" (:kind s))))
+         (let [s (if (= "InitListExpr" (:kind i)) (first (kids i)) i)
+               a (analyze {:scope scope :statics (atom [])} s)]
+           (if (= :str (:op a)) (assoc ty :n (inc (count (str-units a)))) ty))
+         :else ty)))
+
 (defn- declare-var!
   [scope n storage]
   (let [qt (get-in n [:type :qualType])
@@ -4405,43 +4446,7 @@
                                            home scope)
                                          qt))
         _ (cx-array-size! ty n)
-        ;; (cpp-s11: an array of unknown bound of scalars completed by its braced initializer's count at its declaration,
-        ;; [dcl.array]/7, as a local's is at its initialization: <bits/unicode-data.h>'s `inline constexpr char32_t
-        ;; __width_edges[] = {...}` given to std::end(T (&)[N]), whose N had been nil)
-        ty (let [i (init-kid n)]
-             (cond
-               (and (abi/arr? ty) (nil? (:n ty)) (abi/scalar? (abi/unq (:of ty))) (= "InitListExpr" (:kind i))
-                    ;; (cpp-sema-rest: not a braced string literal of characters, below: cpp2a/char8_t3.C's `const char a4[] = {
-                    ;; u8"text" };`, whose bound had been 1, a false "initializer-string ... is too long")
-                    (not (and (abi/integral? (abi/unq (:of ty))) (= 1 (count (kids i))) (= "StringLiteral" (:kind (first (kids i)))))))
-               (do ;; (round 54, the checker: [dcl.init.aggr]/9: an array of unknown bound initialized by an empty list has no element,
-                   ;; [dcl.array]/1's bound greater than zero: GCC's "zero-size array")
-                   ;; (queue 365: GCC's extension, accepted silently unless -pedantic, -Wpedantic or -pedantic-errors: g++ 15.2 gives
-                   ;; `int a[] = {};` no diagnostic at -std=gnu++20 or -std=c++20 alone)
-                   (when (and (checking?) *pedantic* (empty? (kids i)))
-                     (*on-refusal* (ex-info "codegen: zero-size array" {:codegen/refused :array}) n))
-                   (assoc ty :n (count (kids i))))
-               ;; (n-cpp-eval: of GNU vectors, each element its own braced list: g++.dg's torture/vshuf-*.inc `constexpr V in1[] =
-               ;; { {...}, ... }`, whose sizeof had been 0; a vector's lanes with their braces elided refused)
-               (and (abi/arr? ty) (nil? (:n ty)) (= :vec (:k (abi/unq (:of ty)))) (= "InitListExpr" (:kind i)))
-               (if (every? #(= "InitListExpr" (:kind %)) (kids i))
-                 (assoc ty :n (count (kids i)))
-                 (fail :init "an array of unknown bound of vectors with their braces elided"))
-               ;; (queue 380: of a class, each element its own braced list: <text_encoding>'s `static inline constexpr _Rep
-               ;; _S_reps[] = { {...}, ... }` given to std::end(T (&)[N]); with braces elided the count is not the bound: left)
-               (and (abi/arr? ty) (nil? (:n ty)) (abi/class? (abi/unq (:of ty))) (= "InitListExpr" (:kind i))
-                    (seq (kids i)) (every? #(= "InitListExpr" (:kind %)) (kids i)))
-               (assoc ty :n (count (kids i)))
-               ;; (cpp-tzdb: of characters, by a string literal, alone or in braces, [dcl.init.string]/1-2 and [dcl.array]/7:
-               ;; tzdb.cc's `static const char tzdata_chars[] = R"__libstdcxx__(...)__libstdcxx__";` given to std::size(const
-               ;; T (&)[N]), whose N had been nil, the deduction's crash)
-               (and (abi/arr? ty) (nil? (:n ty)) (abi/integral? (abi/unq (:of ty))) i
-                    (let [s (if (= "InitListExpr" (:kind i)) (when (= 1 (count (kids i))) (first (kids i))) i)]
-                      (= "StringLiteral" (:kind s))))
-               (let [s (if (= "InitListExpr" (:kind i)) (first (kids i)) i)
-                     a (analyze {:scope scope :statics (atom [])} s)]
-                 (if (= :str (:op a)) (assoc ty :n (inc (count (str-units a)))) ty))
-               :else ty))
+        ty (complete-by-init ty n scope)
         ^java.util.HashMap m (:names home)
         old (some #(when (= :var (:e %)) (:id %)) (.get m (:name n)))
         init (init-kid n)
@@ -11289,6 +11294,11 @@
       (and (not (checking?)) (= :fnset (:op e)) (empty? (:tmpls e)) (= 1 (count (:fns e))) (= :bool (abi/bn (abi/unq pt)))
            (not (= :ref (:k p))) (nil? (:cls (fnd (first (:fns e))))))
       {:rank 2 :ptr-bool true}
+      ;; (cpp-headers-3-1224, the code generator: one function's name to a class, `hh(h)` of `struct H { H(int (*)(int)); }`, its pointer's
+      ;; conversion; "no viable function" before)
+      (and (not (checking?)) (= :fnset (:op e)) (empty? (:tmpls e)) (= 1 (count (:fns e))) (abi/class? (abi/unq pt))
+           (or (nil? (:cls (fnd (first (:fns e))))) (:static (fnd (first (:fns e))))))
+      (ics (rv e) p)
       ;; an overload set converts to a pointer to function only ([over.over]; G5: std::endl among operator<<'s candidates)
       (and (= :fnset (:op e)) (not (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt)))))) nil
       ;; (queue 423: a braced list for a reference to a class, [over.ics.list]/9 with [dcl.init.list]/3.10: one element of a
@@ -20566,6 +20576,7 @@
                 (fail :rtti "typeid of an invalid use of qualified function type"))))
           {:op :typeid :t (abi/unq (abi/non-ref t)) :ty ti :cat :lv})
         (let [e (analyze ctx (first (kids n)))
+              e (if (and (not (checking?)) (= :mptr-fnset (:op e))) (rv e) e) ; (cpp-headers-3-1224: typeid(&D::m))
               ;; (cpp-sema-types, the checker: typeid's operand no non-static member function's name, [expr.prim.id.general]/2:
               ;; GCC's "invalid use of non-static member function"; rtti/typeid8.C)
               _ (when (and (checking?) (cx-nonstatic-fnset? e) (not (header-node? n)))
@@ -20605,6 +20616,8 @@
                :hint (if-let [[_ off vb] (abi/base-path dc sc)] (if vb -1 off) -2)}))
     "CXXThrowExpr" (if-let [k (first (kids n))]
                      (let [e (analyze ctx k)
+                           ;; (cpp-headers-3-1224: `throw &D::m`, the one function's pointer to member)
+                           e (if (and (not (checking?)) (= :mptr-fnset (:op e))) (rv e) e)
                            r (if (abi/class? (abi/unq (:ty e))) e (rv e))
                            t (abi/unq (:ty r))
                            _ (when (and (not (checking?)) (abi/void? t)) (fail :conversion "void value not ignored as it ought to be"))]
