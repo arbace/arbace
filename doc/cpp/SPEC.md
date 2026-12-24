@@ -1157,6 +1157,13 @@ type, by packed, `#pragma pack` or a typedef's lower `aligned`, is refused by na
 `#ident` and `scalar_storage_order` (which g++ has for C alone) change nothing in a program's meaning. A limit, in silence: `GCC target` defines no macro here (g++: `__AVX2__`
 after `target("avx2")`).
 
+**Class layouts are g++'s** where Itanium's text leaves a choice (cpp-pack-1223; test/cpp/selftest/static-asserts/attrs.cpp, 439 of g++ 15.2's numbers). `__attribute__((packed))`
+on a class packs its table pointer and every member that is POD for the layout or packed itself, no base; one member it cannot pack (a reference, another class) takes it from the
+table pointer. A primary base brings its own alignment, not a pointer's. A base or a member moved past an empty object of its type steps by its own alignment, not the lowered one
+(clang++ steps by the lowered one). A class is no POD, its tail reused by a derived class, when it declares a constructor, gives a member an initializer, has a [[no_unique_address]]
+member, or provides a destructor or a copy assignment (one defaulted where it is declared does not count). A [[no_unique_address]] member with virtual bases takes their bytes too.
+An empty class of alignas(8) has 8 bytes. A member's own packed on a type made of a template's argument, no pointer, is ignored.
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of
