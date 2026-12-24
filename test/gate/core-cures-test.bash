@@ -310,12 +310,12 @@ fbuild --ensure; [ $st != 0 ] && grep -q 'changed during the build' <<< "$said" 
 # the rule's helper (bin/lib/core/named.bash, judges-named-1223's review, F7), and a made-up checkout for the drivers that are scripts
 [ ! -f "$here/bin/lib/core/named.bash" ] || . "$here/bin/lib/core/named.bash"
 plant() { # DIR SCRIPT...: a made-up checkout DIR: its tool a stub that writes its arguments into DIR/tool.calls and fails, the libraries the
-  # scripts read stubs (the C sysroot, musl's hold, the code stamp, the budget), the root guard and bin/lib/core's named.bash and native-floor the
+  # scripts read stubs (the C sysroot, musl's hold, the code stamp, the budget), the root guard and bin/lib/core's named.bash, native-floor and workdir-lock.bash the
   # checkout's, flat-build a stub that passes, llvmi's modules two (m.a, m.b); SCRIPT... (bin/lib/core's) copied in
   local d=$1 s; shift
   mkdir -p "$d/bin/lib/core" "$d/bin/lib/repr-c" "$d/bin/lib/crops" "$d/test/oracle-records"; echo v > "$d/VERSION"
   cp "$here/bin/lib/root-guard.bash" "$d/bin/lib/"; local l
-  for l in named.bash native-floor; do [ ! -f "$here/bin/lib/core/$l" ] || cp "$here/bin/lib/core/$l" "$d/bin/lib/core/"; done
+  for l in named.bash native-floor workdir-lock.bash; do [ ! -f "$here/bin/lib/core/$l" ] || cp "$here/bin/lib/core/$l" "$d/bin/lib/core/"; done
   : > "$d/bin/lib/tmpdir.bash"; : > "$d/bin/lib/budget-run.bash"
   echo 'arbace_tool() { echo "$*" >> "$root/tool.calls"; return 1; }' > "$d/bin/lib/tools.bash"
   echo 'c_sysroot() { :; }; c_target_host() { :; }' > "$d/bin/lib/repr-c/sysroot.bash"; echo 'ci_musl_hold() { :; }' > "$d/bin/lib/crops/musl-hold.bash"
@@ -407,6 +407,7 @@ rw --step 2 a.wast b.wast && no "N3: the round trip --only a.wast b.wast --step 
 mr=$t/mr; mkdir -p "$mr/bin/lib/core" "$mr/.tmp/core-flat" "$mr/data"; echo v > "$mr/VERSION"
 cp "$here/bin/lib/core/mach-real" "$mr/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$mr/bin/lib/"
 [ ! -f "$here/bin/lib/core/native-floor" ] || cp "$here/bin/lib/core/native-floor" "$mr/bin/lib/core/" # (mach-real reads it as it starts, native-floor-1223)
+[ ! -f "$here/bin/lib/core/workdir-lock.bash" ] || cp "$here/bin/lib/core/workdir-lock.bash" "$mr/bin/lib/core/" # (mach-real holds its work directory first, workdir-lock-1224)
 printf '#!/bin/bash\necho hello "$@"\n' > "$mr/prog"; printf '#!/bin/bash\nshift; echo hello "$@"\n' > "$mr/.tmp/core-flat/flatrun"
 chmod +x "$mr/prog" "$mr/.tmp/core-flat/flatrun"
 printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$(sha256sum < "$mr/prog" | cut -d' ' -f1)" > "$mr/unit.core"

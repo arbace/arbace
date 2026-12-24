@@ -277,12 +277,22 @@
               (= occ "Unit") (ext-name "tc" "GHC.Internal.Tuple" "Unit")
               (re-matches #"Tuple[0-9]+" occ) (ext-name "tc" "GHC.Internal.Tuple" occ)))))
 
+(def ^:dynamic *binder*
+  "The names being renamed are what this module declares (a definition's, a signature's, a fixity's, a pragma's), looked up in the
+  module itself, so that a name an import brings too is no ambiguity (GHC.Rename.Env's lookupTopBndrRn, lookupSigOccRn)"
+  false)
+
+(defn- in-scope-entries [ns occ q]
+  (let [es (get @*genv* [(nskey ns) occ])]
+    (if q (filter #(contains? (:quals %) q) es) (filter :unq es))))
+
 (defn lookup-global
   "The name of an occurrence (nskey, occ, qualifier or nil) in the global environment: the entries in
   scope; nil when none"
   [ns occ q]
-  (let [es (get @*genv* [(nskey ns) occ])
-        es (if q (filter #(contains? (:quals %) q) es) (filter :unq es))]
+  (let [es (in-scope-entries ns occ q)
+        own (when *binder* (filter #(= (name-mod (:name %)) *mod*) es))
+        es (if (seq own) own es)]
     (case (count es)
       0 nil
       1 (:name (first es))
@@ -290,13 +300,16 @@
             (error! "ambiguous occurrence " occ " " (pr-str (map :name es))))
           (:name (first es))))))
 
+(defn- lookup-binder [ns occ] (binding [*binder* true] (lookup-global ns occ nil)))
+
 (defn- lookup-local [env ns occ]
   (get (:l env) [(nskey ns) occ]))
 
 (defn resolve-rdr
   "The Name an RdrName refers to: locals first, then the global environment, then wired-in names;
-  field? (a record field) looks in the globals only"
-  [env r & {:keys [field?]}]
+  field? (a record field) looks in the globals only; hole? an expression's variable, a typed hole when it
+  begins with _ and is not in scope, an error of its own text (the elaborator reports it, or defers it)"
+  [env r & {:keys [field? hole?]}]
   (let [ns (rdr-ns r) occ (rdr-occ r) q (rdr-mod r)]
     (or (when (and (nil? q) (not field?)) (lookup-local env ns occ))
         (when (= 'exact (first r)) (wired-name ns occ))
@@ -304,7 +317,10 @@
         (wired-name ns occ)
         ;; DataKinds: a type-level occurrence of a data constructor
         (when (and (= ns "tc") (not (lookup-local env "tc" occ))) (lookup-global "data" occ q))
-        (do (error! "not in scope: " ns " " (when q (str q ".")) occ) nil))))
+        (do (if (and hole? (nil? q) (str/starts-with? occ "_"))
+              (error! "typed hole: " occ)
+              (error! "not in scope: " ns " " (when q (str q ".")) occ))
+            nil))))
 
 (defn- occ-at!
   "Emit the occurrence of rdr at span sp, record its use; the Name or nil"
@@ -548,12 +564,41 @@
 
 (defn- rn-pats [env pats] (reduce (fn [e p] (rn-pat e p)) env pats))
 
-(defn- field-label! [env lbl]
-  ;; (L sp (FieldOcc ext (L nsp rdr))) or the FieldOcc: the field's name, looked up in the globals
+(defn- label-rdr "The RdrName of a field binding f's label" [f]
+  (let [lbl (arg (if (L? f) (lval f) f) 2) nl (arg (if (L? lbl) (lval lbl) lbl) 2)]
+    (when (and (L? nl) (rdr? (lval nl))) (lval nl))))
+
+(defn- con-field-pick
+  "The choice of a label's field in a construction or pattern of constructor n: n's own field of that name, in scope, under
+  DisambiguateRecordFields (GHC.Rename.Env's lookupRecFieldOcc), or one that implies it (*exts* has a pragma's names alone);
+  else none"
+  [n]
+  (when (some *exts* ["DisambiguateRecordFields" "RecordWildCards" "DuplicateRecordFields"])
+    (let [fs (set (con-fields n))]
+      (fn [es] (some #(when (contains? fs (:name %)) (:name %)) es)))))
+
+(defn- update-field-pick
+  "The choice of a label's field in a record update of labels rs (RdrNames): a field, never a variable or method of the name; of
+  several, the one whose type has a field for every label (lookupFieldGREs, lookupRecUpdFields)"
+  [rs]
+  (let [flds (fn [es] (filter #(= "fld" (name-ns (:name %))) es))
+        parents (fn [r] (set (map :parent (flds (in-scope-entries "var" (rdr-occ r) (rdr-mod r))))))
+        common (delay (reduce (fn [a b] (set (filter b a))) (map parents rs)))]
+    (fn [es]
+      (let [fs (flds es) one (fn [es] (let [ns (distinct (map :name es))] (when (= 1 (count ns)) (first ns))))]
+        (or (one fs) (one (filter #(contains? @common (:parent %)) fs)))))))
+
+(defn- field-label!
+  "(L sp (FieldOcc ext (L nsp rdr))) or the FieldOcc: the field's name, looked up in the globals; pick chooses among the entries
+  in scope where the record says which (con-field-pick, update-field-pick)"
+  [env lbl & [pick]]
   (let [fo (if (L? lbl) (lval lbl) lbl)
         nl (arg fo 2)]
     (when (and nl (L? nl) (rdr? (lval nl)))
-      (occ-at! env (lsp nl) (lval nl) :field? true))))
+      (let [r (lval nl)]
+        (if-let [n (when pick (pick (in-scope-entries "var" (rdr-occ r) (rdr-mod r))))]
+          (do (use! n) (emit! (lsp nl) n) (note-name! r n) n)
+          (occ-at! env (lsp nl) r :field? true))))))
 
 (declare rn-pat-shape*)
 
@@ -571,14 +616,14 @@
       VarPat (let [nl (arg v 2) nsp (lsp nl) rdr (lval nl) occ (rdr-occ rdr)]
                (case (:patmode env)
                  :lookup (let [n (get (:l env) [:v occ])] (when n (emit-l! nl n)) [env (leaf sp)])
-                 :top (let [n (lookup-global "var" occ nil)] (when n (emit-l! nl n)) [env (leaf sp)])
+                 :top (let [n (lookup-binder "var" occ)] (when n (emit-l! nl n)) [env (leaf sp)])
                  (let [n (loc-name "var" occ nsp)]
                    (emit-l! nl n)
                    [(assoc-in env [:l [:v occ]] n) (leaf sp)])))
       AsPat (let [nl (arg v 2) nsp (lsp nl) occ (rdr-occ (lval nl))
                   [env1 n] (case (:patmode env)
                              :lookup [env (get (:l env) [:v occ])]
-                             :top [env (lookup-global "var" occ nil)]
+                             :top [env (lookup-binder "var" occ)]
                              (let [n (loc-name "var" occ nsp)] [(assoc-in env [:l [:v occ]] n) n]))]
               (when n (emit-l! nl n))
               [(rn-pat env1 (arg v 3)) (leaf sp)])
@@ -618,7 +663,7 @@
                     (emit-on! v nil (ext-name "var" "GHC.Internal.Num" "-")))
                   (case (:patmode env)
                     :lookup (let [n (get (:l env) [:v occ])] (when n (emit-l! nl n)) [env (leaf sp)])
-                    :top (let [n (lookup-global "var" occ nil)] (when n (emit-l! nl n)) [env (leaf sp)])
+                    :top (let [n (lookup-binder "var" occ)] (when n (emit-l! nl n)) [env (leaf sp)])
                     (let [n (loc-name "var" occ nsp)]
                       (emit-l! nl n)
                       [(assoc-in env [:l [:v occ]] n) (leaf sp)])))
@@ -636,7 +681,7 @@
                 rf (arg det 1) fields (arg rf 2) dd (just-val (arg rf 3))
                 env1 (reduce (fn [e f]
                                (let [fb (lval f)]
-                                 (field-label! e (arg fb 2))
+                                 (field-label! e (arg fb 2) (con-field-pick n))
                                  (if (true? (arg fb 4))
                                    (let [nl (arg (lval (arg fb 2)) 2) occ (rdr-occ (lval nl))
                                          b (loc-name "var" occ (lsp nl))]
@@ -691,7 +736,7 @@
   [env opl]
   (let [v (lval opl)]
     (if (and (= 'HsVar (con v)) (L? (arg v 2)) (rdr? (lval (arg v 2))))
-      (let [nl (arg v 2)] (occ-at! (assoc env :sp (lsp opl)) (lsp nl) (lval nl)))
+      (let [nl (arg v 2)] (occ-at! (assoc env :sp (lsp opl)) (lsp nl) (lval nl) :hole? true))
       (do (rn-l env opl) nil))))
 
 (declare rn-expr-shape*)
@@ -823,9 +868,9 @@
 
 (defn rn-funbind [env fb & {:keys [fname scoped]}]
   (let [nl (arg fb 2)]
-    (if fname (emit-l! nl fname) (when (rdr? (lval nl)) (let [n (resolve-rdr env (lval nl))] (when n (emit-l! nl n)))))
+    (if fname (emit-l! nl fname) (when (rdr? (lval nl)) (let [n (binding [*binder* true] (resolve-rdr env (lval nl)))] (when n (emit-l! nl n)))))
     (let [env1 (reduce (fn [e n] (assoc-in e [:l [:t (name-occ n)]] n)) env scoped)]
-      (rn-mg env1 (arg fb 3) :fname (or fname (resolve-rdr env (lval nl)))))))
+      (rn-mg env1 (arg fb 3) :fname (or fname (binding [*binder* true] (resolve-rdr env (lval nl))))))))
 
 (defn rn-node
   "A node (inside a located node of span sp) renamed"
@@ -875,7 +920,7 @@
     RecordCon (let [cn (occ-at! env (lsp (arg v 2)) (lval (arg v 2))) rf (arg v 3)
                     dd (just-val (arg rf 3))
                     mentioned (set (keep (fn [f] (some-> (arg (lval f) 2) lval (arg 2) lval rdr-occ)) (arg rf 2)))]
-                (doseq [f (arg rf 2)] (rn-fieldbind env f))
+                (doseq [f (arg rf 2)] (rn-fieldbind env f (con-field-pick cn)))
                 ;; {..}: each field not mentioned whose name is a variable in scope that is not a field
                 (when dd
                   (doseq [fname (con-fields cn)]
@@ -885,20 +930,26 @@
                       (when (and var (not (contains? mentioned occ)))
                         (use! var) (emit-l! dd fname) (emit-l! dd var))))))
     RecordUpd (do (rn env (arg v 2))
-                  (let [u (arg v 3)] (doseq [f (arg u 2)] (rn-fieldbind env f))))
-    FieldOcc (field-label! env v)
+                  (let [u (arg v 3) pick (update-field-pick (keep label-rdr (arg u 2)))]
+                    (doseq [f (arg u 2)] (rn-fieldbind env f pick))))
+    ;; (a field's declaration; a label's is rn-fieldbind's)
+    FieldOcc (binding [*binder* true] (field-label! env v))
+    HsVar (let [nl (arg v 2)]
+            (if (and (L? nl) (rdr? (lval nl)))
+              (occ-at! (assoc env :sp (lsp nl)) (lsp nl) (lval nl) :hole? true)
+              (rn env nl)))
     HsForAllTy (let [env1 (rn-tvbs env (tvbs-of (arg v 2)))] (rn env1 (arg v 3)))
     HsOpTy (let [s (rn-type-shape env (list 'L sp v))]
              (emit-tree! s)
              (note-node! v :shape (constantly s)))
     ;; declarations
     DataDecl (let [env1 (rn-qtvs env (arg v 3))]
-               (rn-tc-name env (arg v 2)) (rn-defn env env1 (arg v 5)))
+               (binding [*binder* true] (rn-tc-name env (arg v 2))) (rn-defn env env1 (arg v 5)))
     SynDecl (let [env1 (rn-qtvs env (arg v 3))]
-              (rn-tc-name env (arg v 2)) (rn env1 (arg v 5)))
+              (binding [*binder* true] (rn-tc-name env (arg v 2))) (rn env1 (arg v 5)))
     ClassDecl (rn-class env v)
     FamilyDecl (let [env1 (rn-qtvs env (arg v 5))]
-                 (rn-tc-name env (arg v 4))
+                 (binding [*binder* true] (rn-tc-name env (arg v 4)))
                  (let [r (arg v 7) rv (if (L? r) (lval r) r)
                        env2 (if (= 'TyVarSig (con rv)) (rn-tvbs env1 [(arg rv 2)]) (do (rn env1 r) env1))]
                    (rn env2 (arg v 8)))
@@ -908,16 +959,21 @@
     FamEqn (rn-fameqn env sp v)
     ClsInstDecl (rn-instance env sp v)
     ConDeclH98 (let [env1 (rn-tvbs env (arg v 4))]
-                 (rn env (arg v 2)) (rn env1 (arg v 5)) (rn env1 (arg v 6)))
+                 (binding [*binder* true] (rn env (arg v 2))) (rn env1 (arg v 5)) (rn env1 (arg v 6)))
     ConDeclGADT (let [outer (lval (arg v 3))
                       fvs (when (= 'HsOuterImplicit (con outer)) (free-tvs env [(arg v 5) (arg v 6) (arg v 7)]))
                       env1 (if (= 'HsOuterExplicit (con outer))
                              (rn-tvbs env (arg outer 2))
                              (reduce (fn [e o] (assoc-in e [:l [:t o]] (loc-name "tv" o sp))) env fvs))]
-                (rn env (arg v 2)) (rn env1 (arg v 5)) (rn env1 (arg v 6)) (rn env1 (arg v 7)))
+                (binding [*binder* true] (rn env (arg v 2))) (rn env1 (arg v 5)) (rn env1 (arg v 6)) (rn env1 (arg v 7)))
+    ;; the names these declare or speak of are this module's; what follows them (a type, a role) is a use
+    (ForeignImport PatSynSig StandaloneKindSig RoleAnnotDecl)
+    (do (binding [*binder* true] (rn env (arg v 2))) (doseq [c (drop 3 v)] (rn env c)))
+    (InlineSig SCCFunSig MinimalSig ValueAnnProvenance TypeAnnProvenance)
+    (binding [*binder* true] (doseq [c (rest v)] (rn env c)))
     WarningD nil
     SpecSig (let [nl (arg v 2)]
-              (rn env nl)
+              (binding [*binder* true] (rn env nl))
               (doseq [t (arg v 3)]
                 (rn-sig (assoc env :sp (lsp t)) (combine (lsp nl) (lsp t)) (lval t))))
     HsRule (let [bs (arg v 4) bndrs (arg bs 3)
@@ -937,7 +993,7 @@
                 (let [occ (rdr-occ (lval nl))]
                   (doseq [[k ns] [[:v "var"] [:d "data"] [:t "tc"]]]
                     (when-let [n (or (get (:l env) [k occ])
-                                     (let [g (lookup-global ns occ nil)] (when (and g (= (name-mod g) *mod*)) g)))]
+                                     (let [g (lookup-binder ns occ)] (when (and g (= (name-mod g) *mod*)) g)))]
                       (emit-l! nl n)))))
     HsLit (when (and (contains? *exts* "OverloadedStrings") (= 'HsString (con (arg v 2))))
             (emit-on! v sp (ext-name "var" "GHC.Internal.Data.String" "fromString")))
@@ -949,9 +1005,9 @@
 (defn- field-label-span [lbl]
   (let [fo (if (L? lbl) (lval lbl) lbl) nl (arg fo 2)] (lsp nl)))
 
-(defn- rn-fieldbind [env f]
+(defn- rn-fieldbind [env f & [pick]]
   (let [fb (if (L? f) (lval f) f)]
-    (field-label! env (arg fb 2))
+    (field-label! env (arg fb 2) pick)
     (if (true? (arg fb 4))
       ;; a pun: the variable named as the field, at the label
       (let [fo (lval (arg fb 2)) nl (arg fo 2)
@@ -1035,12 +1091,12 @@
         ;; rnMethodBinds with the class's signatures, tcDefMeth: gmapQl's `forall r r'.` over its where's `k :: ...
         ;; Const r ...`), as a top-level signature's over its binding
         scoped (atom {})]
-    (rn env1 (arg v 2)) (rn-tc-name env (arg v 3)) (rn env1 (arg v 6))
+    (rn env1 (arg v 2)) (binding [*binder* true] (rn-tc-name env (arg v 3))) (rn env1 (arg v 6))
     (doseq [s (arg v 7)]
       (let [sv (lval s)]
         (if (= 'ClassOpSig (con sv))
           (let [sig (arg sv 4)
-                _ (doseq [nl (arg sv 3)] (rn env1 nl))
+                _ (binding [*binder* true] (doseq [nl (arg sv 3)] (rn env1 nl)))
                 r (rn-sig (assoc env1 :sp (lsp sig)) (lsp sig) (lval sig))]
             (doseq [nl (arg sv 3)]
               (let [o (rdr-occ (lval nl))]
@@ -1082,15 +1138,17 @@
         ;; ScopedTypeVariables; GHC.Rename.Bind's rnMethodBinds, as a top-level signature's over its binding: Data.Sequence.Internal's
         ;; foldMap :: forall m a. Monoid m => ..., its body's (foldMap :: (Elem a -> m) -> ...) the same m)
         scoped (atom {})]
-    (doseq [s (arg v 4)]
+    (doseq [s (arg v 4)
+            ;; the names of an instance's signatures and pragmas are the class's methods (lookupSubBndrOcc)
+            :let [env2 (reduce (fn [e k] (if (= "var" (name-ns k)) (assoc-in e [:l [:v (name-occ k)]] k) e)) env1 kids)]]
       (let [sv (lval s)]
         ;; (the parser makes an instance's signatures ClassOpSig, as a class's: GHC.Parser.PostProcess's cvBindsAndSigs)
         (if (and (= 'ClassOpSig (con sv)) (not (true? (arg sv 2))))
-          (do (doseq [nl (arg sv 3)] (rn env1 nl))
+          (do (doseq [nl (arg sv 3)] (rn env2 nl))
               (let [sig (arg sv 4)
                     r (rn-sig (assoc env1 :sp (lsp sig)) (lsp sig) (lval sig))]
                 (doseq [nl (arg sv 3)] (swap! scoped assoc (rdr-occ (lval nl)) (:scoped r)))))
-          (rn env1 s))))
+          (rn env2 s))))
     (doseq [b (arg v 3)]
       (let [bv (lval b) benv (assoc env1 :sp (lsp b))]
         (if (= 'FunBind (con bv))
@@ -1135,16 +1193,16 @@
   the groups by SCC. mode :top (the binders are the module's) or :local; the env with the binders"
   [env binds sigs mode]
   (let [pb (if (= mode :top) :top :lookup)
-        mk (fn [occ sp] (if (= mode :top) (lookup-global "var" occ nil) (loc-name "var" occ sp)))
+        mk (fn [occ sp] (if (= mode :top) (lookup-binder "var" occ) (loc-name "var" occ sp)))
         bind-info (vec (for [b binds]
                          (let [bv (lval b)]
                            (case (con bv)
                              FunBind (let [nl (arg bv 2) occ (rdr-occ (lval nl))]
                                        {:b b :defs [[occ (mk occ (lsp nl))]]})
                              PatSynBind (let [occ (rdr-occ (lval (arg (arg bv 2) 2)))]
-                                          {:b b :defs [[occ (lookup-global "data" occ nil)]]})
+                                          {:b b :defs [[occ (lookup-binder "data" occ)]]})
                              PatBind {:b b :defs (if (= mode :top)
-                                                   (vec (for [[occ _] (binders-of-pats env [(arg bv 2)])] [occ (lookup-global "var" occ nil)]))
+                                                   (vec (for [[occ _] (binders-of-pats env [(arg bv 2)])] [occ (lookup-binder "var" occ)]))
                                                    (binders-of-pats env [(arg bv 2)]))}
                              {:b b :defs []}))))
         env1 (if (= mode :top)
@@ -1160,14 +1218,14 @@
                     (let [occ (rdr-occ (lval nl))]
                       (doseq [k [:v :d :t]]
                         (when-let [n (or (get (:l env1) [k occ])
-                                         (lookup-global (case k :v "var" :d "data" :t "tc") occ nil))]
+                                         (lookup-binder (case k :v "var" :d "data" :t "tc") occ))]
                           (swap! *fixities* assoc n fix)))))))))
         ;; signatures: the scoped type variables of the binders
         scoped (atom {})
         _ (doseq [s sigs]
             (let [sv (lval s) env2 (assoc env1 :sp (lsp s))]
               (if (= 'TypeSig (con sv))
-                (do (doseq [nl (arg sv 2)] (rn env2 nl))
+                (do (binding [*binder* true] (doseq [nl (arg sv 2)] (rn env2 nl)))
                     (let [wc (arg sv 3) sig (arg wc 2)
                           r (rn-sig (assoc env2 :sp (lsp sig)) (lsp s) (lval sig))]
                       (doseq [nl (arg sv 2)] (swap! scoped assoc (rdr-occ (lval nl)) (:scoped r)))))
@@ -1179,9 +1237,9 @@
                              (case (con bv)
                                FunBind (let [occ (rdr-occ (lval (arg bv 2)))]
                                          (rn-funbind benv bv :scoped (get @scoped occ)
-                                                     :fname (if (= mode :top) (lookup-global "var" occ nil) (get (:l env1) [:v occ]))))
+                                                     :fname (if (= mode :top) (lookup-binder "var" occ) (get (:l env1) [:v occ]))))
                                PatSynBind (let [psb (arg bv 2) nl (arg psb 2)
-                                                n (lookup-global "data" (rdr-occ (lval nl)) nil)
+                                                n (lookup-binder "data" (rdr-occ (lval nl)))
                                                 env2 (rn-pat (assoc benv :patmode nil) (arg psb 4))
                                                 args (arg psb 3)]
                                             (when n (emit-l! nl n))
@@ -1476,7 +1534,7 @@
           (doseq [nl (arg fs 2)]
             (let [occ (rdr-occ (lval nl))]
               (doseq [ns ["var" "data" "tc" "fld"]]
-                (when-let [n (lookup-global ns occ nil)]
+                (when-let [n (lookup-binder ns occ)]
                   (when (= (name-mod n) m) (swap! *fixities* assoc n fix)))))))))))
 
 ;;; ------------------------------------------------------------------------------------------
