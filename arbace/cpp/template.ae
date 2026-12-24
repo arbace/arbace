@@ -3439,6 +3439,15 @@
         (vector? t) (mapv unspelled t)
         :else t))
 
+(declare bind-scope)
+(defn- partial-value-types
+  "The types of the non-type parameters `ps` of a partial specialization of the template `t`, by position (nil for a type or template
+  parameter): two partial specializations of the same arguments are one only when these are the same, [temp.spec.partial.general].
+  (cpp-diff-3-1223 for the code generator; cpp-checker-share-1224: the checker too, which had called the second a redefinition.)"
+  [t ps]
+  (let [s (delay (bind-scope (:scope t) ps nil -2))]
+    (mapv #(when-not (#{:type :template} (:kind %)) (unspelled (canonical (try (param-type @s %) (catch arbace.lang.ExceptionInfo _ (:qt %)))))) ps)))
+
 (declare deduce-by-type-match)
 (def ^:dynamic *satisfaction* nil)
 ;; queue 584 (the checker): the concepts' satisfactions under way, [tid canonical-args] each (concept-satisfied?'s key)
@@ -9372,7 +9381,9 @@
         (identity-partial-check! t pt n)
         (let [init? (fn [x] (some? (#'sema/init-kid (or (first (filter #(= "VarDecl" (:kind %)) (kids x))) x))))]
           (when (and (init? n)
-                     (some #(and (= (canonical (:args %)) (canonical args)) (:node %) (init? (:node %))) (:partials t)))
+                     (some #(and (= (canonical (:args %)) (canonical args)) (:node %) (init? (:node %))
+                                 (= (partial-value-types t (:params %)) (partial-value-types t params))) ; (cpp-checker-share-1224)
+                           (:partials t)))
             (sema/*on-refusal* (ex-info (str "codegen: redefinition of the partial specialization of '" (:name t) "'") {:codegen/refused :redefinition :cx/node n}) n)))
         ;; ([temp.spec.partial.general]/1: declared after the first use of a specialization it would match, as a class's,
         ;; cx-partial-after-instantiation!: a template-id of the main file's text before it naming the variable template with
@@ -9467,10 +9478,8 @@
             ;; indirectly_readable_traits<__has_member_value_type _Tp> and <__has_member_element_type _Tp>, the second
             ;; had replaced the first, so a __normal_iterator had no value_type and iter_value_t none)
             tcs (fn [ps] (mapv (juxt :tc :tc-args) ps))
-            ;; (cpp-diff-3-1223, the code generator: the non-type parameters' types too, `T C::*M` and `R (*F)(A...)` of <M> and <F>)
-            vtypes (fn [ps] (when-not (sema/checking?)
-                              (let [s (delay (bind-scope (:scope t) ps nil -2))]
-                                (mapv #(when-not (#{:type :template} (:kind %)) (unspelled (canonical (try (param-type @s %) (catch arbace.lang.ExceptionInfo _ (:qt %)))))) ps))))
+            ;; (cpp-diff-3-1223: the non-type parameters' types too, `T C::*M` and `R (*F)(A...)` of <M> and <F>)
+            vtypes (fn [ps] (partial-value-types t ps))
             same (first (filter #(and (= (canonical (:args %)) (canonical args)) (= (vtypes (:params %)) (vtypes params)) (= (cspell (:constraint %)) (cspell (:requiresClause n)))
                                       (= (tcs (:params %)) (tcs params)))
                                 (:partials t)))
