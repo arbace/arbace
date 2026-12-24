@@ -848,7 +848,7 @@
                 (some (fn [j] (let [^T t (tok-at p j)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
                       (range (long (:ab part)) (inc (long (:ae part))))))))
 
-(declare spec-of-qualifier)
+(declare spec-of-qualifier partial-key)
 (defn- targ-nontype-at?
   "cpp-read-tail4: whether token `i` begins a template argument of a class template's template-id whose parameter at that
   position is a non-type parameter (the template found by name, its :tps; a pack parameter taking the rest)."
@@ -6363,6 +6363,14 @@
                     (let [^java.util.IdentityHashMap m (stv p SPECS)
                           ^HashMap byargs (or (.get m ps) (let [h (HashMap.)] (.put m ps h) h))]
                       (.put byargs (mapv #(arg-str p %) (:args lp)) ent))))
+              ;; (cpp-headers-8-1224: a partial specialization's too, partial-key; two of the same arguments, told apart by their
+              ;; constraints, are neither)
+              _ (when (and nm simple (:args lp) hdr (pos? (long (:n hdr))))
+                  (when-let [ps (:scope (lookup (scope p) nm))]
+                    (when-let [k (partial-key p (:args lp))]
+                      (let [^java.util.IdentityHashMap m (stv p SPECS)
+                            ^HashMap byargs (or (.get m ps) (let [h (HashMap.)] (.put m ps h) h))]
+                        (.put byargs k (if (.get byargs k) {:two true} ent))))))
               _ (when nm (sc/declare! cs (cond-> (assoc ent :tag false)
                                           tmpl (assoc :inj (:names hdr))
                                           ;; (a parameter without a name, `template <typename, typename T2> struct bs`: no
@@ -6698,6 +6706,18 @@
                                                     "constructor delegation follows mem-initializer"))))
             (mapv #(dissoc % :_mb) out))))))
 
+(defn- partial-key
+  "cpp-headers-8-1224: the registry's key (SPECS) of a class template's partial specialization by its arguments' text, each template
+  parameter in scope named by its first occurrence, `Mb<K, V *, true>` as `Mb<A, B *, true>`; nil when no argument names one."
+  [^P p args]
+  (let [seen (HashMap.)
+        ks (mapv (fn [a] (str/replace (arg-str p a) #"[A-Za-z_]\w*"
+                                      (fn [w] (if (:tparam (lookup (scope p) w))
+                                                (str "$" (or (.get seen w) (let [n (.size seen)] (.put seen w n) n)))
+                                                w))))
+                 args)]
+    (when (pos? (.size seen)) (into ["partial"] ks))))
+
 (defn- qtmpl-count
   "The template headers a qualified declarator-id's qualifier takes: its template-ids, less a first one naming an explicit
   specialization defined (cpp-read-tail2: [temp.expl.spec]/5, a member of an explicitly specialized class is defined as one of
@@ -6718,12 +6738,16 @@
 (defn- spec-of-qualifier
   "queue 380 (W3d): the entity of the explicit specialization a qualified declarator-id's qualifier names, X<char> of
   `X<char>::f`, when one was defined ([temp.expl.spec]: its members' definitions are looked up in the specialization's
-  scope, not the primary's: __basic_file<char>::open's `__basic_file*`, ctype<wchar_t>'s __wmask_type), else `e`."
+  scope, not the primary's: __basic_file<char>::open's `__basic_file*`, ctype<wchar_t>'s __wmask_type), or of the partial
+  specialization whose arguments these are ([temp.spec.partial.member]/1; cpp-headers-8-1224: <unordered_map>'s
+  `_Map_base<_Key, pair<const _Key, _Val>, ..., true>::operator[](const key_type &)`, key_type no name of the primary's), else `e`."
   [^P p qn e]
   (let [qp (last (butlast (:parts qn)))
         ^java.util.IdentityHashMap m (stv p SPECS)]
     (or (when (and m (:args qp) (:scope e))
-          (when-let [^HashMap byargs (.get m (:scope e))] (.get byargs (mapv #(arg-str p %) (:args qp)))))
+          (when-let [^HashMap byargs (.get m (:scope e))]
+            (or (.get byargs (mapv #(arg-str p %) (:args qp)))
+                (let [x (when-let [k (partial-key p (:args qp))] (.get byargs k))] (when (:scope x) x)))))
         e)))
 
 (defn- class-of-qualifier
