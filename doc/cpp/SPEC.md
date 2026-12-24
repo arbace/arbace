@@ -1163,7 +1163,10 @@ templates the more specialized one converts (`conversion-templates.cpp`); a cons
 in templates and lambdas (`lambda-constraint.cpp`). A declaration's default arguments and `explicit(...)` are judged in its own
 parameters' names, whatever the definition calls them (`declaration-names.cpp`). A member outside a partial specialization is found by its
 qualifier after preprocessing; one that names no specialization declared before is refused, never the primary template's
-(`partial-outside.cpp`). A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
+(`partial-outside.cpp`). Of two specializations that differ by a constraint alone the template-head tells which, and a qualifier may leave out
+default arguments (`member-qualifiers.cpp`). A member of a member class template of a class template is defined outside both
+(`nested-template-members.cpp`); refused by name are one of a partial specialization of the member template, one more than one class
+template deep, and an explicit specialization `template <> template <> int A<char>::M<char>::g()`. A class's member hides a base's of the same signature that a using-declaration names (`hidden-members.cpp`).
 Open: `decltype(x)` of a plain name or member is mangled `DT`...`E` in a signature or a
 constraint, where clang writes `Dt`...`E`, so such a specialization has another symbol than clang's.
 
