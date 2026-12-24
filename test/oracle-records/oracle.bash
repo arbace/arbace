@@ -68,7 +68,7 @@ oracle_make() {  # PIN DIR IDS CMD HOST
   mkdir -p "$store/$name" "$(dirname "$pin")"
   oracle_tar "$dir" "$name" | xz -9e -T1 -c > "$store/$name/new.$$" || { rm -f "$store/$name/new.$$"; return 1; }
   sha=$(sha256sum < "$store/$name/new.$$" | cut -c1-64)
-  mv "$store/$name/new.$$" "$store/$name/$sha.tar.xz"
+  mv "$store/$name/new.$$" "$store/$name/$sha.tar.xz" || return 1
   { echo "# pack $name: ID<TAB>KEY<TAB>SHA256<TAB>SIZE, the member $name/ID (doc/ORACLE-RECORDS-SURVEY.md §3.2; test/oracle-records/oracle.bash)"
     if [ "$(oracle_host_id "$host" 2>"$TMPDIR/oracle-make.err")" = none ]; then echo "# host: $host"
     else echo "# host: :$host $(oracle_host_id "$host") ($(oracle_host_version "$host"))"; fi
@@ -77,8 +77,8 @@ oracle_make() {  # PIN DIR IDS CMD HOST
     LC_ALL=C sort -t "$(printf '\t')" -k1,1 "$ids" | while IFS=$'\t' read -r id key; do
       f=$dir/$name/${id#/}; s=$(sha256sum < "$f" | cut -c1-64); n=$(stat -c %s "$f")
       printf '%s\t%s\t%s\t%s\n' "$id" "$key" "$s" "$n"
-    done; } > "$man.new" && mv "$man.new" "$man"
-  printf '%s  %s.tar.xz\n' "$sha" "$name" > "$pin"
+    done; } > "$man.new" && mv "$man.new" "$man" || return 1
+  printf '%s  %s.tar.xz\n' "$sha" "$name" > "$pin" || return 1
   echo "oracle: packed $name: $(grep -vc '^#' "$man") members, $(stat -c %s "$store/$name/$sha.tar.xz") bytes xz, $sha"
 }
 
