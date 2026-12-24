@@ -1,0 +1,214 @@
+(ns arbace.c.reorder
+  "C's integer operations whose operands gcc 15.2 evaluates in an order the text and the rule of one operation (arbace.c.build/reads-after?)
+  do not give: rewritten once, on the checked forms, before any road takes them (arbace.c.run/check-read), so ci, cgo, c2r and the
+  core evaluate one order by one mechanism (c-order-rest-1224, the user's ruling of 2026-12-24). `gu + 1 + fu ()` becomes
+
+      ({ unsigned t1 = fu (); unsigned t2 = gu; t2 + 1 + t1; })
+
+  : the leaves in the order of arbace.c.order's model, then the expression AS IT IS WRITTEN over the temporaries. So the model decides
+  the order alone and no value can come from a rewrite of it; that each leaf is evaluated once and no effect is lost is asserted here.
+  Only what can be seen is rewritten: two effects, or an effect and a read of what it may change, that today's order gets otherwise.
+  Every other form is kept identical. doc/c/SPEC.md §13.3."
+  (:require [arbace.c.build :as build] [arbace.c.check :as chk] [arbace.c.order :as order])
+  (:import (java.util ArrayList IdentityHashMap)))
+
+;; order-model, the control (cgo_faults and c2r_faults, CI_FAULT ci's): nothing rewritten
+(def ^:private fault? (boolean (some #(= "order-model" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+
+(def ^:dynamic ^:private *res* nil)       ; the checker's results
+(def ^:dynamic ^:private *addressed* nil) ; the function's names whose address is taken
+(def ^:dynamic ^:private *info* nil)      ; a leaf's id -> {:f FORM :fx EFFECT? :rd READS? :t TYPE}, a conditional's -> {:f :fx :rd :arms [REGION REGION]}
+(def ^:dynamic ^:private *names* nil)     ; the number of temporaries made
+
+(def ^:private operations '{+ + - - * * bit-and bit-and bit-or bit-or bit-xor bit-xor << << < < > > <= <= >= >= == == != !=})
+(def ^:private unevaluated
+  '#{sizeof sizeof-type typeof typeof-unqual alignof alignof-type offsetof generic lit c/asm c/attr-decl __builtin_constant_p __builtin_choose_expr
+     __builtin_types_compatible_p __builtin_object_size __builtin_dynamic_object_size})
+
+(defn- class-of
+  "The model's type of a C type, a bit-field's of the width bits; nil of no integer's."
+  [t bits]
+  (when t
+    (let [t (chk/field-type t bits)]
+      (cond (not (chk/int-type? t)) nil
+            (chk/bool-type? t) order/t-bool
+            :else (let [[n signed?] (chk/int-bits t)] (cond-> [n (not signed?)] (and (= :bitint (:k t)) (not (:bitfield t))) (conj :b)))))))
+
+(defn- result [f] (build/form-result *res* f))
+(defn- form-class [f] (when-let [r (result f)] (when-not (:untyped r) (class-of (:t r) (:bits r)))))
+
+(defn- parts
+  "How the integer form f is taken: [:const], [:leaf], [:op] every operand, [:at I] its operand I alone, [:comma], or [:arms]."
+  [f]
+  (let [r (result f) h (when (seq? f) (first f)) n (if (seq? f) (count f) 0) ints? (fn [] (every? form-class (rest f)))]
+    (cond
+      (integer? (:v r)) [:const]
+      (char? (:v r)) [:const]
+      (nil? h) [:leaf]
+      (and (contains? operations h) (or (> n 3) (= n 3) (and (= n 2) ('#{+ -} h))) (ints?)) [:op]
+      (and (= h 'bit-not) (ints?)) [:op]
+      (and (= h 'conv) (= n 3) (form-class (nth f 2))) [:at 2]
+      (and (= h 'comma) (> n 2) (form-class (last f))) [:comma]
+      (and (= h '?) (= n 4) (form-class (nth f 2)) (form-class (nth f 3)))
+      (let [c (:v (result (nth f 1)))] (if (number? c) [:at (if (zero? c) 3 2)] [:arms]))
+      :else [:leaf])))
+
+(defn- leaf!
+  "The leaf f of the region ids: its node of the model."
+  [^ArrayList ids f value?]
+  (let [[fx rd] (build/form-sight *res* *addressed* f) id (count @*info*) r (result f) t (if value? (form-class f) order/t-int)
+        variable? (and value? (or (symbol? f) (and (seq? f) (= 'c/id (first f)))))
+        ;; a volatile or an _Atomic object is no variable of the model's: today's order for the operation it is in (:out)
+        out? (boolean (and value? (seq (filter #{:atomic :volatile} (chk/quals (:t r))))))]
+    (vswap! *info* assoc id {:out out? :f f :fx (boolean fx) :rd (boolean rd) :t t :value? value?})
+    (.add ids id)
+    [(cond (and variable? (not out?) (not fx)) :v fx :c :else :m) t (if variable? [(:id (:entry r)) (str f)] f) #{id}]))
+
+(declare region)
+
+(defn- tree
+  "The integer form f as the model's tree, its leaves added to ids."
+  [^ArrayList ids f]
+  (let [[k i] (parts f) at #(tree ids (nth f %))]
+    (case k
+      :const (let [v (:v (result f))] (order/konst (if (char? v) (int (char v)) v) (form-class f)))
+      :leaf (leaf! ids f true)
+      :at (if (= 'conv (first f)) (order/casted (form-class f) (at i)) (at i))
+      :comma (let [ls (mapv #(leaf! ids % false) (butlast (rest f)))] (reduce (fn [x l] (order/comma l x)) (tree ids (last f)) (rseq ls)))
+      :arms (let [id (count @*info*) _ (vswap! *info* assoc id nil) a (region (nth f 2)) b (region (nth f 3)) [fx rd] (build/form-sight *res* *addressed* f)]
+              (vswap! *info* assoc id {:f f :fx (boolean fx) :rd (boolean rd) :t (form-class f) :arms [a b] :value? true})
+              (.add ids id)
+              (order/conditional id [:m order/t-int f #{}] (:tree a) (:tree b)))
+      :op (let [h (first f) xs (mapv #(tree ids %) (rest f))]
+            (if (= 1 (count xs))
+              (if (= h '+) (order/promoted (xs 0)) (order/unary h (xs 0)))
+              (reduce #(order/binary (operations h) %1 %2) xs))))))
+
+(defn- region "A form whose leaves are evaluated together: {:f :ids :tree}." [f]
+  (let [ids (ArrayList.) t (tree ids f)] {:f f :ids (vec ids) :tree t}))
+
+(defn- today
+  "The leaves of f, taken from ids in the text's order, in the order the forms have without the model."
+  [^java.util.Iterator ids f]
+  (let [[k i] (parts f)]
+    (case k
+      :const []
+      (:leaf :arms) [(.next ids)]
+      :at (today ids (nth f i))
+      :comma (let [ls (mapv (fn [_] (.next ids)) (butlast (rest f)))] (into ls (today ids (last f))))
+      :op (let [xs (mapv #(today ids %) (rest f))]
+            (if (and (> (count xs) 1) (build/form-late? *res* f)) (into (into (xs 1) (xs 0)) (mapcat identity (drop 2 xs))) (vec (mapcat identity xs)))))))
+
+(defn- sights
+  "What another evaluation can see of an order, a list of sets of leaves: [the effects, the number of effects before each read]."
+  [sets]
+  (loop [xs (seq sets) fx [] rd {}]
+    (if-not xs
+      [fx rd]
+      (let [ids (first xs) es (filter #(:fx (@*info* %)) ids)]
+        (recur (next xs) (into fx es) (into rd (for [i ids :let [m (@*info* i)] :when (and (:rd m) (not (:fx m)))] [i (count fx)])))))))
+
+(defn- ordered-leaves
+  "The leaves of the region in the model's order, those whose value gcc drops first; nil where today's order shows the same."
+  [{:keys [f ids]} node-leaves]
+  (when-not (some #(:out (@*info* %)) ids)
+  (let [sets (mapv #(if (set? %) % #{(% 2)}) node-leaves)
+        seqd (vec (mapcat sort sets)) lost (vec (remove (set seqd) ids))
+        [fx rd] (sights sets) [fx0 rd0] (sights (map hash-set (today (.iterator ^Iterable ids) f)))]
+    (when-not (and (= (count seqd) (count (distinct seqd))) (every? (set ids) seqd) (not-any? #(:fx (@*info* %)) lost))
+      (throw (ex-info (str "the model of gcc's order lost or repeated an operand of " (pr-str f)) {})))
+    (when-not (and (= fx fx0) (every? (fn [[i n]] (= n (rd0 i))) rd) (<= (count (distinct (keep rd0 lost))) 1))
+      (into lost seqd)))))
+
+(defn- type-tag
+  "The C type of a temporary of a leaf's value; nil of a bit-field's own type wider than an int."
+  [[n u tag]]
+  (cond (= tag :b) (list (if u 'unsigned-bit-int 'bit-int) n)
+        (= n 1) '_Bool
+        :else (when-let [t ({8 'char 16 'short 32 'int 64 'long 128 '__int128} n)]
+                (cond u (if (= n 32) 'unsigned (symbol (str "unsigned-" t))) (= n 8) 'signed-char :else t))))
+
+(declare walk)
+
+(defn- rebuilt
+  "The form f as it is written, its leaves in the text's order replaced by their names (a comma's left parts, evaluated already, dropped)."
+  [^java.util.Iterator names f]
+  (let [[k i] (parts f)]
+    (case k
+      :const f
+      (:leaf :arms) (.next names)
+      :at (let [x (rebuilt names (nth f i))] (with-meta (apply list (map-indexed #(if (= %1 i) x %2) f)) (meta f)))
+      :comma (do (doseq [_ (butlast (rest f))] (.next names)) (rebuilt names (last f)))
+      :op (with-meta (apply list (first f) (mapv #(rebuilt names %) (rest f))) (meta f)))))
+
+(defn- rewrite
+  "The region's form with its leaves evaluated in gcc's order: identical where nothing changes. n: the region's node of the model, folded."
+  [{:keys [f ids] :as rg} n]
+  (let [ls (order/leaves n) node (into {} (for [l ls :when (vector? l)] [(l 2) l]))
+        ;; a leaf's own form, its parts ordered
+        inner (fn [i] (let [{:keys [f arms]} (@*info* i)]
+                        (if-not arms
+                          (walk f true)
+                          (let [q (node i) [_ c a b] f xs [(walk c false) (rewrite (arms 0) (if q (q 4) (order/folded (:tree (arms 0))))) (rewrite (arms 1) (if q (q 5) (order/folded (:tree (arms 1)))))]]
+                            (if (every? true? (map identical? xs [c a b])) f (with-meta (apply list '? xs) (meta f)))))))]
+    (if-let [order (ordered-leaves rg ls)]
+      (let [names (into {} (for [i ids] [i (symbol (str "ci_o" (vswap! *names* inc)))]))
+            field (into {} (for [i ids :let [{:keys [t value?]} (@*info* i)] :when (and value? (nil? (type-tag t)))] [i (list '.-v (names i))]))
+            body (rebuilt (.iterator ^Iterable (mapv #(or (field %) (names %)) ids)) f)]
+        (with-meta
+          (let [body (reduce (fn [body i]
+                          (let [{:keys [t value?]} (@*info* i) x (inner i) nm (names i) more (if (and (seq? body) (= ::seq (first body))) (rest body) [body])]
+                            (cond (not value?) (list* ::seq x more)
+                                  (field i) (let [[n u] t]
+                                              (apply list 'let [(list 'c/var (with-meta nm {:tag (list 'struct [(with-meta 'v {:tag (if u 'unsigned-long 'long) :c/bits n})])}))]
+                                                     (list 'set! (list '.-v nm) x) more))
+                                  :else (apply list 'let [(with-meta nm {:tag (type-tag t)}) x] more))))
+                        body (rseq order))]
+            (apply list 'stmt-expr (if (= ::seq (first body)) (rest body) [body])))
+          (dissoc (meta f) :c/paren)))
+      ;; the leaves alone
+      (let [xs (into {} (for [i ids :let [x (inner i)] :when (not (identical? x (:f (@*info* i))))] [i x]))]
+        (if (empty? xs) f (rebuilt (.iterator ^Iterable (mapv #(get xs % (:f (@*info* %))) ids)) f))))))
+
+(defn- target "[TYPE BITS]: what the value of the form x is converted to as by assignment; or nil." [x]
+  (some-> ^IdentityHashMap (.get ^IdentityHashMap *res* chk/target-key) (.get x)))
+
+(defn- walk
+  "The form x with the integer operations in it ordered; inside?: x is a leaf, only its parts are asked; outer: the target (narrow-to!'s)
+  of the statement expression x is the value of."
+  [x inside? & [outer]]
+  (cond
+    (and (seq? x) (contains? unevaluated (first x))) x
+    ;; no effect another evaluation can see: no order either
+    (and (seq? x) (form-class x) (not (first (build/form-sight *res* *addressed* x)))) x
+    (and (seq? x) (not inside?) (form-class x) (#{:op :at :arms :comma} (first (parts x))))
+    (let [rg (region x) [t bits] (or (target x) outer)
+          ;; a bit-field's store converts to the machine's type that holds it
+          to (when t (let [c (class-of t bits)] (if (and c bits) (assoc c 0 (or (first (filter #(<= (long (c 0)) (long %)) [8 16 32 64])) (c 0))) c)))]
+      (rewrite rg (let [n (order/folded (:tree rg))] (if to (order/narrowed to n true) n))))
+    (or (seq? x) (vector? x))
+    (let [out (when (and (seq? x) (= 2 (count x)) ('#{stmt-expr c/expr} (first x))) (or (target x) outer)) ys (mapv #(walk % false out) x)]
+      (if (every? true? (map identical? x ys)) x (with-meta (if (vector? x) ys (apply list ys)) (meta x))))
+    :else x))
+
+(defn- top
+  "A top-level form, a function's body ordered."
+  [f]
+  (if (and (seq? f) (= 'c/defn (first f)))
+    (binding [*addressed* (:addressed (build/order-scope (drop 3 f))) *info* (volatile! {}) *names* (volatile! 0)]
+      (let [xs (mapv #(walk % false) (drop 3 f))]
+        (if (every? true? (map identical? (drop 3 f) xs)) f (with-meta (apply list (concat (take 3 f) xs)) (meta f)))))
+    f))
+
+(defn- forms [fs] (let [xs (mapv top fs)] (if (every? true? (map identical? fs xs)) fs xs)))
+
+(defn reordered
+  "The read rd, checked with the results res, its operations in gcc's order: identical where none changes."
+  [rd res unsigned-char?]
+  (if fault?
+    rd
+    (binding [*res* res chk/*cx* {:ldouble-size 16 :unsigned-char unsigned-char?}]
+      (let [fs (forms (:forms rd)) us (when-let [us (:units rd)] (into {} (for [[k u] us :let [x (forms (:forms u))] :when (not (identical? x (:forms u)))] [k (assoc u :forms x)])))]
+        (cond-> rd
+          (not (identical? fs (:forms rd))) (assoc :forms fs)
+          (seq us) (update :units #(into % us)))))))

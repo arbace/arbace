@@ -3584,7 +3584,7 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
   `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
   the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
-  `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3, `(gu & 6u) & fu ()` 0).
+  `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3).
 - **An operation gcc computes in a narrower type is ordered in that type** (c-order-narrow-1224, of the same ruling;
   order-random-1224's seed 1189). `int i = g + fl ()`, g an int and fl a long's: convert.cc computes the sum as an int's, so g
   has the sum's own type and is read last (103); `long l = g + fl ()` reads g first (4). The checker marks the operations a
@@ -3609,12 +3609,30 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   of 2, a `?:`'s arms (a cast: of a signed one), a comma's last operand, wider conversions, and, but for a cast, a statement
   expression of one expression. Not through `*`'s other factors, `/`, `>>`, another `<<`, `c ?: x`, a float, a bool, a compound assignment
   (`i += g + fl ()` reads g first) or a statement expression of several statements.
-  **Named limits**: _BitInt operations are ordered by the type's size alone, as before; and a few chains of three or more
-  steps that gcc folds first (4 of 1,600 random forms two and three steps deep: `(signed char) (((vc * fi ()) << 1) * i)`, `(short) (l - (z,
-  L * fc ()))`, where gcc reads the variable last and ci first, `(unsigned) (((g + fl ()) ^ 3) << 1)` the other way), and a sum with a
-  constant in it, `int i = g + 1 + fl ()`, which gcc reassociates (104, here 5). An _Atomic variable is read by a call, in the source's order.
-  Beside narrowing, more that gcc's match.pd turns into another operation before it orders the operands: `-g + f ()`, `~g ^ f ()`, `~g + f ()`
-  of an unsigned g, and an unsigned `f () - (h () - g)` or `f () - (g - h ())`. Each of these runs, in the source's order, silently. "Not ruled": C leaves the order open.
+  An _Atomic variable is read by a call, in the source's order. What gcc rewrites before it orders is the next rule's.
+- **An expression gcc rewrites is evaluated in the rewritten one's order** (c-order-rest-1224, the user's ruling of 2026-12-24).
+  gcc folds a tree of integer operations first, then orders the operands of what is left: `gu + 1 + fu ()`, unsigned, is
+  `(fu () + gu) + 1` and reads gu last; `gu - (fu () - hu ())` is `gu + (hu () - fu ())` and calls hu first. arbace.c.order is a
+  model of those rewrites, pure: from the typed tree to the order of its leaves. arbace.c.reorder, called once by check-read, above
+  ci, cgo, c2r and the core, evaluates the leaves in that order into temporaries and then the expression AS WRITTEN:
+  `({ unsigned t1 = fu (); unsigned t2 = gu; t2 + 1 + t1; })`. So the model gives an order and never a value: a rewrite it lacks or
+  has wrong is another of the orders C leaves open. Each leaf evaluated once and no effect lost is asserted.
+
+  | gcc's rewrite | seen in |
+  |---|---|
+  | constants and variables brought together, where the type wraps or one variable is left | `gu + 1 + fu ()` |
+  | a difference taken apart, a negation or a complement moved | `gu - (fu () - hu ())`, `-gu + fu ()`, `~g ^ f ()`, `~(g - f ())` |
+  | a common factor, term or operand taken out, both reads made one | `a * f () + a * g ()`, `(a & x) ^ (a & y)`, `(a - x) - (a - y)` |
+  | a constant factor taken out | `(gu * 2) * fu ()` |
+  | a comma's left part put before the whole operation | `g + (h (), f ())` calls h, f, then reads g |
+  | an operation cut to the type its value is converted to | `int i = gl - (fl () - hl ())` calls hl first, `long l = ` the same calls fl first |
+  | the same in a _BitInt's own width | `vb + fb ()` |
+
+  Only an operation (`+ - * & | ^ ~`, a sign, a comparison, `<<`) of integers whose new order can be SEEN is rewritten: another
+  sequence of effects, or a read of what an effect may change on another side of one. Every other form stays as it was read, and
+  so does one with a volatile or an _Atomic operand (the rules above order it). Measured beside gcc 15.2 at -O0: LIMITS_ROWS
+  gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
+  The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their

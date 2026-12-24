@@ -1,0 +1,423 @@
+(ns arbace.c.order
+  "The order in which gcc 15.2 evaluates the operands of integer operations (c-order-rest-1224; the user's rulings of 2026-12-22 and
+  2026-12-24: C's operands in gcc's order). gcc rewrites an expression before it orders what is left of it: `gu + 1 + f ()`, unsigned, is
+  `(f () + gu) + 1`, `g - (f () - h ())` is `g + (h () - f ())`. This is a model of those rewrites and gives an order alone: no value is
+  ever computed from a rewritten tree (arbace.c.reorder evaluates the leaves in the order and then the expression as it is written), so a
+  rewrite missing here, or a wrong one, is another of the orders C leaves open and never another result. The rules are stated in our own words from gcc's
+  answers (-fdump-tree-original, generated programs); its fold-const.cc and match.pd were read to understand them, nothing copied.
+  Pure: from a tree to the list of its leaves. doc/c/SPEC.md §13.3.
+
+  Types: [BITS UNSIGNED? TAG?], TAG :b a _BitInt, :x a type gcc makes for the other signedness, which is no type of C's.
+  Trees: [:v T NAME IDS] a variable, [:m T NAME IDS] another read, [:c T NAME IDS] an evaluation of an effect, [:k T N] a constant,
+  [:x T A] a conversion, [:b OP T A B], [:u OP T A], [:comma T A B], [:q T ID C A B] a conditional. IDS: the leaves one read stands for."
+  (:refer-clojure :exclude [swap]))
+
+(def t-int [32 false])
+(def t-bool [1 true])
+(def ^:private compares '#{< > <= >= == !=})
+(def ^:private commutes '#{+ * bit-and bit-or bit-xor})
+(def ^:private flip '{< > > < <= >= >= <= == == != !=})
+(def ^:private negation '{< >= >= < > <= <= > == != != ==})
+
+(defn type-of [n] (if (#{:b :u} (n 0)) (n 2) (n 1)))
+(defn- bits ^long [t] (long (t 0)))
+(defn- unsigned? [t] (t 1))
+(defn- wrap
+  "The integer v in the type t."
+  [v t]
+  (let [w (int (bits t)) one java.math.BigInteger/ONE v (.and (biginteger v) (.subtract (.shiftLeft one w) one))]
+    (if (or (unsigned? t) (not (.testBit v (dec w)))) v (.subtract v (.shiftLeft one w)))))
+(defn konst [v t] [:k t (wrap v t)])
+(defn- k? [n] (= :k (n 0)))
+(defn- b? [n ops] (and (= :b (n 0)) (contains? ops (n 1))))
+(defn- u? [n op] (and (= :u (n 0)) (= op (n 1))))
+(defn kids [n] (case (n 0) :b [(n 3) (n 4)] :u [(n 3)] :x [(n 2)] :comma [(n 2) (n 3)] :q [(n 3) (n 4) (n 5)] []))
+(defn- fx? [n] (or (= :c (n 0)) (boolean (some fx? (kids n)))))
+(defn- nop "Under the conversions that keep every bit." [n] (if (and (= :x (n 0)) (= (bits (n 1)) (bits (type-of (n 2))))) (recur (n 2)) n))
+(defn- bare "Under the conversions to the type itself." [n] (if (and (= :x (n 0)) (= (n 1) (type-of (n 2)))) (recur (n 2)) n))
+(defn- all-ones? [n] (and (k? n) (= (n 2) (wrap -1 (n 1)))))
+(defn- kval? [n v] (and (k? n) (== (n 2) v)))
+
+(defn- same?
+  "Whether two trees without effects are one value."
+  [a b]
+  (let [a (nop a) b (nop b)]
+    (cond
+      (or (fx? a) (fx? b) (not= (a 0) (b 0))) false
+      (#{:v :m} (a 0)) (= (a 2) (b 2))
+      (k? a) (and (= (a 2) (b 2)) (= (bits (a 1)) (bits (b 1))))
+      (= :x (a 0)) (and (= (bits (a 1)) (bits (b 1))) (= (type-of (a 2)) (type-of (b 2))) (same? (a 2) (b 2)))
+      (or (not= (type-of a) (type-of b)) (= :q (a 0))) false
+      (and (#{:b :u} (a 0)) (not= (a 1) (b 1))) false
+      :else (let [x (kids a) y (kids b)]
+              (or (every? true? (map same? x y)) (and (= :b (a 0)) (contains? commutes (a 1)) (same? (x 0) (y 1)) (same? (x 1) (y 0))))))))
+
+(defn- merged
+  "The tree a, carrying the leaves of b, the same value: one read stands for both."
+  [a b]
+  (if (and (= :x (a 0)) (= (bits (type-of (a 2))) (bits (a 1))))
+    [:x (a 1) (merged (a 2) b)]
+    (let [b (nop b)]
+      (case (a 0)
+        (:v :m) (assoc a 3 (into (a 3) (b 3)))
+        :k a
+        (let [x (kids a) y (kids b) y (if (every? true? (map same? x y)) y (vec (rseq y)))]
+          (into (subvec a 0 (- (count a) (count x))) (map merged x y)))))))
+
+(defn- unwidened
+  "Under the conversions to a wider type, and, t given, those that cut no bit a value of t keeps."
+  ([n] (unwidened n nil))
+  ([n t] (if (and (= :x (n 0)) (or (<= (bits (type-of (n 2))) (bits (n 1))) (and t (>= (bits (n 1)) (bits t))))) (recur (n 2) t) n)))
+
+(defn- swapped?
+  "Whether a commutative operation's operands change places: a constant last, else a variable."
+  [a b]
+  (cond (k? b) false (k? a) true :else (and (= :v ((nop a) 0)) (not= :v ((nop b) 0)))))
+
+(defn- value-of [op a b]
+  (let [a (biginteger a) b (biginteger b)
+        cmp (fn [f] (if (f (compare a b) 0) 1 0))]
+    (case op
+      + (.add a b) - (.subtract a b) * (.multiply a b) bit-and (.and a b) bit-or (.or a b) bit-xor (.xor a b) << (.shiftLeft a (int (.and b (biginteger 63))))
+      < (cmp <) > (cmp >) <= (cmp <=) >= (cmp >=) == (cmp ==) != (cmp (complement ==)))))
+
+(declare fold2 fold1 convert)
+
+(defn- easily-negated?
+  "Whether gcc writes the negation of n without a minus of its own."
+  [n]
+  (let [t (type-of n) n (bare n) u (unsigned? t)]
+    (case (n 0)
+      :k (or u (not= (n 2) (.negate (.shiftLeft java.math.BigInteger/ONE (int (dec (bits t)))))))
+      :u (or (= '- (n 1)) (and (= 'bit-not (n 1)) u))
+      :b (case (n 1)
+           - u
+           + (and u (or (easily-negated? (n 4)) (easily-negated? (n 3))))
+           * (and (not u) (boolean (some #(and (k? %) (not= 1 (.bitCount (.abs (biginteger (% 2)))))) (kids n))) (or (easily-negated? (n 4)) (easily-negated? (n 3))))
+           false)
+      false)))
+
+(defn- negated [n]
+  (let [t (type-of n) m (bare n) u (unsigned? t) a (when (= :b (m 0)) (m 3)) b (when a (m 4))]
+    (cond
+      (k? m) (konst (.negate (biginteger (m 2))) t)
+      (u? m '-) (m 3)
+      (and (u? m 'bit-not) u) (fold2 '+ t (m 3) (konst 1 t))
+      (and (b? m '#{-}) u) (fold2 '- t b a)
+      (and (b? m '#{+}) u (easily-negated? b)) (fold2 '- t (negated b) a)
+      (and (b? m '#{+}) u (easily-negated? a)) (fold2 '- t (negated a) b)
+      (and (b? m '#{*}) (not u) (easily-negated? b)) (fold2 '* t a (negated b))
+      (and (b? m '#{*}) (not u) (easily-negated? a)) (fold2 '* t (negated a) b)
+      :else [:u '- t n])))
+
+(defn convert
+  "The tree x, folded, converted to t."
+  [t x]
+  (let [u (type-of x) cut? (< (bits t) (bits u))]
+    (cond
+      (= u t) x
+      (k? x) (konst (x 2) t)
+      (= :comma (x 0)) [:comma t (x 2) (convert t (x 3))]
+      (and (b? x compares) (not= t t-bool)) (assoc x 2 t)
+      (= t t-bool) (fold2 '!= t x (konst 0 u))
+      ;; a product alone is cut inside
+      (and cut? (b? x '#{*})) (let [tx [(bits t) true]] (convert t (fold2 '* tx (convert tx (x 3)) (convert tx (x 4)))))
+      (and (u? x 'bit-not) (= (bits t) (bits u)) (= :x ((x 3) 0))) (fold1 'bit-not t (convert t (x 3)))
+      ;; through a middle type that loses nothing the outer one keeps
+      (= :x (x 0)) (let [i (type-of (x 2)) w (bits t) m (bits u) n (bits i)]
+                     (if (and (or (<= w m) (and (< n m) (or (unsigned? i) (not (unsigned? u))))) (not (> w n m))) (convert t (x 2)) [:x t x]))
+      :else [:x t x])))
+
+(defn- other "The type of t's width and the signedness u." [t u] (if (= u (unsigned? t)) t [(bits t) u :x]))
+
+(defn narrowed
+  "The conversion of the tree x to t, an operation computed in t where t is narrower. fold?: as by assignment, x folded already; else a
+  cast's, made before anything is folded."
+  [t x fold?]
+  (let [u (type-of x) w (bits t)
+        op2 (if fold? fold2 (fn [o t a b] [:b o t a b]))
+        cv (if fold? convert (fn [t y] (cond (= t (type-of y)) y (k? y) (konst (y 2) t) :else [:x t y])))]
+    (cond
+      (or (= t t-bool) (>= w (bits u))) (cv t x)
+      (and (= :b (x 0)) (not (compares (x 1))))
+      (let [o (x 1) a (unwidened (x 3) t) b (unwidened (x 4) t) ta (type-of a) tb (type-of b) ua (unsigned? ta) ub (unsigned? tb)
+            fits? (and (>= w (bits ta)) (>= w (bits tb)) (or (= ua ub) (k? a) (k? b)))]
+        (cond
+          (or ('#{+ - bit-and bit-or bit-xor} o) (and (= o '*) fits?))
+          (let [tx (other t (boolean (or (unsigned? u) (and ua ub) (and ('#{+ - *} o) (or (> (* 2 (bits ta)) w) (> (* 2 (bits tb)) w))))))]
+            (cv t (op2 o tx (narrowed tx a fold?) (narrowed tx b fold?))))
+          (and (= o '*) (not fold?))
+          (let [tx [w true] cut (fn cut [y] (cv tx (if (b? y '#{*}) [:b '* tx (cut (y 3)) (cut (y 4))] y)))] (cv t (cut x)))
+          (and (= o '<<) (k? (x 4)) (unsigned? t) (< (long (.longValue (biginteger ((x 4) 2)))) w)) (cv t (op2 '<< t (narrowed t a fold?) (x 4)))
+          :else (cv t x)))
+      (= :u (x 0)) (let [tx (other t true) r (narrowed tx (x 3) fold?)] (cv t (if fold? (fold1 (x 1) tx r) [:u (x 1) tx r])))
+      (= :x (x 0)) (if (= t (type-of (x 2))) (x 2) (let [y (unwidened (x 2) t)] (if (= t (type-of y)) y (narrowed t y fold?))))
+      (= :q (x 0)) [:q t (x 2) (x 3) (narrowed t (x 4) fold?) (narrowed t (x 5) fold?)]
+      (= :comma (x 0)) [:comma t (x 2) (narrowed t (x 3) fold?)]
+      :else (cv t x))))
+
+(defn- fold1
+  "The unary operation - or bit-not of the folded tree a."
+  [op t a]
+  (let [m (nop a) c #(convert t %) x (when (#{:b :u} (m 0)) (m 3)) y (when (= :b (m 0)) (m 4)) o (when y (m 1)) neg? (= op '-)]
+    (cond
+      (k? a) (konst (if neg? (.negate (biginteger (a 2))) (.not (biginteger (a 2)))) t)
+      (= :comma (a 0)) [:comma t (a 2) (fold1 op t (a 3))]
+      (u? m op) (c x)
+      neg? (cond
+             (and (= o '-) (= t (type-of m))) (fold2 '- t y x)
+             (u? m 'bit-not) (fold2 '+ t (c x) (konst 1 t))
+             (easily-negated? a) (negated a)
+             :else [:u op t a])
+      (u? m '-) (fold2 '- t (c x) (konst 1 t))
+      (and ('#{+ -} o) (k? y) (let [v (cond-> (biginteger (y 2)) (= o '-) .negate)] (or (unsigned? (type-of m)) (== v -1))))
+      (fold2 '- t (konst (.not (cond-> (biginteger (y 2)) (= o '-) .negate)) t) (c x))
+      (and (= o '-) (k? x)) (fold2 '+ t (c y) (konst (.not (biginteger (x 2))) t))
+      (and ('#{+ -} o) (u? (nop x) 'bit-not)) (fold2 (if (= o '+) '- '+) t (c ((nop x) 3)) (c y))
+      (and (= o '+) (u? (nop y) 'bit-not)) (fold2 '- t (c ((nop y) 3)) (c x))
+      (= o '-) (fold2 '+ t (fold1 op t (c x)) (c y))
+      (and ('#{bit-and bit-or} o) (u? (nop x) 'bit-not)) (fold2 (if (= o 'bit-and) 'bit-or 'bit-and) t (c ((nop x) 3)) (fold1 op t (c y)))
+      (and ('#{bit-and bit-or} o) (u? (nop y) 'bit-not)) (fold2 (if (= o 'bit-and) 'bit-or 'bit-and) t (fold1 op t (c x)) (c ((nop y) 3)))
+      (and (= o 'bit-xor) (k? y)) (fold2 'bit-xor t (c x) (konst (.not (biginteger (y 2))) t))
+      ;; into the operand whose complement is simpler, which keeps its side
+      (= o 'bit-xor)
+      (let [simpler (fn [z] (let [n (nop z) in (fn [i] (nop (n i)))]
+                              (when (or (= :u (n 0)) (b? n '#{-}) (and (b? n '#{+}) (or (k? (n 4)) (u? (in 3) 'bit-not) (u? (in 4) 'bit-not))))
+                                (let [r (fold1 op t (c z))] (when-not (u? (nop r) 'bit-not) r)))))]
+        (if-let [r (simpler y)] (fold2 'bit-xor t (c x) r) (if-let [r (simpler x)] (fold2 'bit-xor t r (c y)) [:u op t a])))
+      (and (compares o) (= t t-bool)) (assoc m 1 (negation o))
+      :else [:u op t a])))
+
+(defn- shared
+  "[I J] for the operands of the operations a and b, the I-th and the J-th one value, or nil."
+  [a b]
+  (first (for [i [3 4] j [3 4] :when (same? (a i) (b j))] [i j])))
+
+(defn- rewritten
+  "What gcc makes of the operation by its shape, or nil."
+  [op t a b]
+  (let [A (nop a) B (nop b) c #(convert t %) un? (unsigned? t) k (when (k? B) (biginteger (B 2))) rest-of (fn [n i] (c (n (- 7 (long i)))))]
+    (case op
+      + (cond
+          (kval? B 0) (c a)
+          (and (same? A B) (not (k? A))) (fold2 '* t (merged (c a) (c b)) (konst 2 t))
+          (u? B '-) (fold2 '- t (c a) (c (B 3)))
+          (u? A '-) (fold2 '- t (c b) (c (A 3)))
+          (and (u? A 'bit-not) (kval? B 1)) (fold1 '- t (c (A 3)))
+          (and (b? A '#{-}) (same? (A 4) B)) (c (A 3))
+          (and (b? B '#{-}) (same? (B 4) A)) (c (B 3))
+          ;; (x + y) + (z - y) is z + x, (x - y) + (z - x) is z - y
+          (and (b? A '#{+}) (b? B '#{-}) (or (same? (A 4) (B 4)) (same? (A 3) (B 4)))) (fold2 '+ t (c (B 3)) (rest-of A (if (same? (A 4) (B 4)) 4 3)))
+          (and (b? B '#{+}) (b? A '#{-}) (or (same? (B 4) (A 4)) (same? (B 3) (A 4)))) (fold2 '+ t (c (A 3)) (rest-of B (if (same? (B 4) (A 4)) 4 3)))
+          (and (b? A '#{-}) (b? B '#{-}) (same? (A 3) (B 4))) (fold2 '- t (c (B 3)) (c (A 4)))
+          (and (b? A '#{-}) (b? B '#{-}) (same? (A 4) (B 3))) (fold2 '- t (c (A 3)) (c (B 4)))
+          (and (u? A 'bit-not) k) (fold2 '- t (konst (.subtract k java.math.BigInteger/ONE) t) (c (A 3)))
+          (and (b? A '#{-}) (k? (A 3)) k (or un? (not (unsigned? (type-of A))))) (fold2 '- t (konst (.add k (biginteger ((A 3) 2))) t) (c (A 4)))
+          (and (b? A '#{+}) (k? (A 4)) k (or (not un?) (unsigned? (type-of A)))) (fold2 '+ t (c (A 3)) (konst (.add k (biginteger ((A 4) 2))) t)))
+      - (let [ab (when (and (b? A '#{+ -}) (b? B '#{+ -})) [(A 1) (B 1)])
+              [i j] (when (= ab '[+ +]) (shared A B))]
+          (cond
+            (kval? B 0) (c a)
+            (same? A B) (konst 0 t)
+            (u? B '-) (fold2 '+ t (c a) (c (B 3)))
+            (and (b? A '#{+}) (same? (A 4) B)) (c (A 3))
+            (and (b? A '#{+}) (same? (A 3) B)) (c (A 4))
+            (and (b? B '#{+}) (same? (B 4) A)) (fold1 '- t (c (B 3)))
+            (and (b? B '#{+}) (same? (B 3) A)) (fold1 '- t (c (B 4)))
+            (and (b? B '#{-}) (same? (B 3) A)) (c (B 4))
+            (and (b? A '#{-}) (same? (A 3) B)) (fold1 '- t (c (A 4)))
+            i (fold2 '- t (rest-of A i) (rest-of B j))
+            (and (= ab '[- -]) (same? (A 4) (B 4))) (fold2 '- t (c (A 3)) (c (B 3)))
+            (and (= ab '[- -]) (same? (A 3) (B 3))) (fold2 '- t (c (B 4)) (c (A 4)))
+            (and (= ab '[+ -]) (same? (A 3) (B 3))) (fold2 '+ t (c (A 4)) (c (B 4)))
+            (and (= ab '[+ -]) (same? (A 4) (B 3))) (fold2 '+ t (c (A 3)) (c (B 4)))
+            (and (b? B '#{bit-and}) (or (same? A (B 3)) (same? A (B 4)))) (let [i (if (same? A (B 3)) 3 4)] (fold2 'bit-and t (merged (c a) (c (B i))) (fold1 'bit-not t (rest-of B i))))
+            (and (u? A 'bit-not) (u? B 'bit-not)) (fold2 '- t (c (B 3)) (c (A 3)))
+            (all-ones? A) (fold1 'bit-not t (c b))
+            (kval? A 0) (fold1 '- t (c b))
+            (easily-negated? b) (fold2 '+ t a (negated b))))
+      * (cond
+          (kval? B 1) (c a)
+          (kval? B 0) (if (fx? a) [:comma t a (konst 0 t)] (konst 0 t))
+          (and k (= (wrap k t) (wrap -1 t))) (fold1 '- t (c a))
+          (and (u? A '-) (u? B '-)) (fold2 '* t (c (A 3)) (c (B 3)))
+          (and (u? A '-) (easily-negated? b)) (fold2 '* t (c (A 3)) (negated b))
+          (and (u? B '-) (easily-negated? a)) (fold2 '* t (negated a) (c (B 3)))
+          ;; a constant factor goes out
+          (and (b? A '#{*}) (k? (A 4))) (if k (fold2 '* t (c (A 3)) (konst (.multiply k (biginteger ((A 4) 2))) t)) (fold2 '* t (fold2 '* t (c (A 3)) (c b)) (konst ((A 4) 2) t)))
+          (and (b? B '#{*}) (k? (B 4))) (fold2 '* t (if (= :b ((bare b) 0)) (fold2 '* t (c (B 3)) (c a)) (fold2 '* t (c a) (c (B 3)))) (konst ((B 4) 2) t)))
+      (bit-and bit-or) (let [q (if (= op 'bit-and) 'bit-or 'bit-and) [i j] (when (and (b? A #{q}) (b? B #{q})) (shared A B))
+                  over (fn [x y o] (and (b? x #{o}) (or (same? (x 3) y) (same? (x 4) y))))]
+              (cond
+                (same? A B) (if (k? A) (c a) (merged (c a) (c b)))
+                (if (= op 'bit-or) (kval? B 0) (all-ones? B)) (c a)
+                (if (= op 'bit-or) (all-ones? B) (kval? B 0)) (if (fx? a) [:comma t a (konst (B 2) t)] (konst (B 2) t))
+                (and k (b? A #{op}) (k? (A 4))) (fold2 op t (c (A 3)) (konst (value-of op ((A 4) 2) k) t))
+                (and (u? A 'bit-not) (u? B 'bit-not)) (fold1 'bit-not t (fold2 q t (c (A 3)) (c (B 3))))
+                i (fold2 q t (merged (c (A i)) (c (B j))) (fold2 op t (rest-of A i) (rest-of B j)))
+                (and (over A B q) (not (fx? A))) (c b)
+                (over A B op) (c a)
+                (and (over B A q) (not (fx? B))) (c a)
+                (over B A op) (c b)))
+      bit-xor (let [part-of (fn [x y] (when (b? x '#{bit-and bit-or}) (cond (same? (x 3) y) 3 (same? (x 4) y) 4)))
+                    x (bare a) y (bare b) [i j] (when (and (b? A '#{bit-and bit-xor}) (b? B #{(A 1)})) (shared A B))]
+          (cond
+            (same? A B) (konst 0 t)
+            (kval? B 0) (c a)
+            (all-ones? B) (fold1 'bit-not t (c a))
+            (and (u? x 'bit-not) (u? y 'bit-not)) (fold2 'bit-xor t (c (x 3)) (c (y 3)))
+            (u? x 'bit-not) (if k (fold2 'bit-xor t (c (x 3)) (konst (.not ^java.math.BigInteger k) t)) (fold1 'bit-not t (fold2 'bit-xor t (c (x 3)) (c b))))
+            (u? y 'bit-not) (fold1 'bit-not t (fold2 'bit-xor t (c (y 3)) (c a)))
+            (and k (b? A '#{bit-xor}) (k? (A 4))) (fold2 'bit-xor t (c (A 3)) (konst (value-of 'bit-xor ((A 4) 2) k) t))
+            (and (b? A '#{bit-xor}) (same? (A 3) B)) (c (A 4))
+            (and (b? A '#{bit-xor}) (same? (A 4) B)) (c (A 3))
+            (and (b? B '#{bit-xor}) (same? (B 3) A)) (c (B 4))
+            (and (b? B '#{bit-xor}) (same? (B 4) A)) (c (B 3))
+            ;; (x | y) ^ x is y & ~x, (x & y) ^ x is ~y & x
+            (or (part-of A B) (part-of B A))
+            (let [[X W i] (if-let [i (part-of A B)] [A (c b) i] [B (c a) (part-of B A)]) w (merged (c (X i)) W) y (rest-of X i)]
+              (if (= 'bit-or (X 1)) (fold2 'bit-and t y (fold1 'bit-not t w)) (fold2 'bit-and t (fold1 'bit-not t y) w)))
+            (and i (= 'bit-xor (A 1))) (fold2 'bit-xor t (rest-of A i) (rest-of B j))
+            i (fold2 'bit-and t (fold2 'bit-xor t (rest-of A i) (rest-of B j)) (merged (c (A i)) (c (B j))))))
+      (when (compares op)
+        (let [x (bare a) y (bare b) u (type-of x) eq? ('#{== !=} op)]
+          (cond
+            (and (u? x 'bit-not) (u? y 'bit-not)) (fold2 op t (y 3) (x 3))
+            (and (u? x '-) (u? y '-) (or eq? (not (unsigned? u)))) (fold2 op t (y 3) (x 3))
+            (and (b? x '#{+ -}) (k? (x 4)) (k? y) (or eq? (not (unsigned? u))))
+            (fold2 op t (x 3) (konst (value-of (if (= '+ (x 1)) '- '+) (y 2) ((x 4) 2)) u))))))))
+
+(defn- factored
+  "A sum or a difference of products with one factor in common, or one whose products gcc brings together."
+  [op t a b]
+  (when (or (b? a '#{*}) (b? b '#{*}))
+    (let [c #(convert t %) un? (unsigned? t) parts (fn [n] (if (b? n '#{*}) (kids n) [n (konst 1 t)]))
+          [p q cf cg] (when (and (not (k? a)) (not (k? b)) (= un? (unsigned? (type-of a)) (unsigned? (type-of b))))
+                        (let [[a0 a1] (parts a) [b0 b1] (parts b)]
+                          (cond (same? a1 b1) [a0 b0 a1 b1] (same? a0 b0) [a1 b1 a0 b0] (same? a0 b1) [a1 b0 a0 b1] (same? a1 b0) [a0 b1 a1 b0])))]
+      (if (and p (or un? (and (k? p) (k? q)) (k? cf)) (not (kval? cf 1)))
+        (fold2 '* t (fold2 op t (c p) (c q)) (c (merged cf cg)))
+        (when (and un? (= op '+))
+          (let [[s m] (cond (and (b? a '#{+ -}) (b? b '#{*})) [a b] (and (b? b '#{+ -}) (b? a '#{*})) [b a])]
+            (when s
+              (let [x (nop (s 3)) y (nop (s 4)) px (b? x '#{*}) py (b? y '#{*})]
+                (cond (and px (not py)) (fold2 (s 1) t (fold2 '+ t (c x) (c m)) (c y))
+                      (and py (not px)) (fold2 '+ t (c x) (fold2 (s 1) t (c m) (c y))))))))))))
+
+(defn- split
+  "What an operand gives a sum's (or a product's or a bitwise operation's) regrouping: [VARIABLE NEGATED-VARIABLE CONSTANT NEGATED-CONSTANT]."
+  [n op t negate?]
+  (let [n (bare n)
+        r (cond
+            (k? n) [nil nil n nil]
+            (or (b? n #{op}) (and (= op '+) (b? n '#{-})) (and (= op '-) (b? n '#{+})))
+            (let [[a b] (kids n) minus? (= '- (n 1))]
+              (cond (k? a) (if minus? [nil b a nil] [b nil a nil])
+                    (k? b) (if minus? [a nil nil b] [a nil b nil])
+                    :else [n nil nil nil]))
+            (and (= op '+) (u? n 'bit-not)) [nil (n 3) (konst -1 t) nil]
+            :else [n nil nil nil])]
+    (if negate? [(r 1) (r 0) (r 3) (r 2)] r)))
+
+(defn- join [a b op t]
+  (let [c #(convert t %)]
+    (cond
+      (nil? a) b
+      (nil? b) a
+      (some #(b? % (conj '#{+ -} op)) [a b])
+      (cond (and (= op '+) (u? a '-)) [:b '- t (c b) (c (a 3))]
+            (and (= op '+) (u? b '-)) [:b '- t (c a) (c (b 3))]
+            (and ('#{+ -} op) (kval? b 0)) (c a)
+            :else [:b op t (c a) (c b)])
+      :else (fold2 op t (c a) (c b)))))
+
+(defn- regrouped
+  "Constants and variables brought together, where the type wraps or one variable alone is left; nil where nothing of the two operands meets."
+  [op t a b]
+  (let [s0 (split a op t false) s1 (split b op t (= op '-)) op (if (= op '-) '+ op)
+        at (cond (unsigned? t) t (unsigned? (type-of a)) (type-of a) (unsigned? (type-of b)) (type-of b) :else t)
+        both (fn [i] (+ (if (s0 i) 1 0) (if (s1 i) 2 0)))
+        cross? (fn [i j] (and (s0 i) (s1 j) (not (same? (s0 i) (s1 j)))))]
+    (when-not (or (and (not (unsigned? at)) (or (= 3 (both 0)) (= 3 (both 1)) (cross? 0 1) (cross? 1 0)))
+                  (<= (count (remove nil? (concat s0 s1))) 2))
+      (let [[v mv l ml] (map #(join %1 %2 op at) s0 s1)
+            lo (long (bit-or (both 2) (both 3)))
+            vo (long (if (and v mv) (bit-or (both 0) (both 1)) (both 0)))
+            [v mv] (if (and v mv) [(join v mv '- at) nil] [v mv])
+            [l ml] (cond (not (and l ml)) [l ml]
+                         (and v (neg? (compare (biginteger (l 2)) (biginteger (ml 2))))) [nil (join ml l '- at)]
+                         :else [(join l ml '- at) nil])
+            [v l vo] (cond (nil? ml) [v l vo] v [(join v ml '- at) l (bit-or vo lo)] :else [v (konst (.negate (biginteger (ml 2))) at) vo])]
+        (when-not (and mv (nil? l))
+          (let [l (if mv (join l mv '- at) l) lo (if mv (bit-or lo (both 1)) lo)]
+            (when (or (= 3 vo) (= 3 lo)) (convert t (join v l op at)))))))))
+
+(defn fold2
+  "The operation op of the folded trees a and b, folded."
+  [op t a b]
+  (let [A (nop a) B (nop b)]
+    (cond
+      (and (k? A) (k? B)) (konst (value-of op (A 2) (B 2)) t)
+      (and (or (commutes op) (compares op)) (swapped? a b)) (recur (flip op op) t b a)
+      :else
+      (or (rewritten op t a b)
+          (cond (= :comma (A 0)) [:comma t (A 2) (fold2 op t (convert (type-of a) (A 3)) b)]
+                (= :comma (B 0)) [:comma t (B 2) (fold2 op t a (convert (type-of b) (B 3)))])
+          (when ('#{+ -} op) (factored op t A B))
+          (when ('#{+ - * bit-and bit-or bit-xor} op) (regrouped op t A B))
+          [:b op t a b]))))
+
+(defn folded
+  "Every operation of the tree folded, its operands first."
+  [n]
+  (case (n 0)
+    :x (convert (n 1) (folded (n 2)))
+    :u (fold1 (n 1) (n 2) (folded (n 3)))
+    :b (fold2 (n 1) (n 2) (folded (n 3)) (folded (n 4)))
+    :comma [:comma (n 1) (folded (n 2)) (folded (n 3))]
+    :q [:q (n 1) (n 2) (folded (n 3)) (folded (n 4)) (folded (n 5))]
+    n))
+
+(defn leaves
+  "The leaves of the tree in the order of its evaluation: a set of ids each, or a conditional's node."
+  [n]
+  (case (n 0) (:v :m :c) [(n 3)] :k [] :q [n] (vec (mapcat leaves (kids n)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the tree as gcc's front end builds it
+
+(defn- as [t n] (cond (= t (type-of n)) n (k? n) (konst (n 2) t) :else [:x t n]))
+(defn promoted [n] (let [t (type-of n)] (if (and (< (bits t) 32) (not= :b (get t 2))) (as t-int n) n)))
+(defn- common [s t]
+  (let [a (bits s) b (bits t)] (cond (> a b) s (> b a) t :else (cond-> [a (boolean (or (unsigned? s) (unsigned? t)))] (= :b (get s 2) (get t 2)) (conj :b)))))
+
+(defn unary "The operation - or bit-not of the tree a." [op a] (let [p (promoted a)] [:u op (type-of p) p]))
+
+(defn binary
+  "The binary operation op of the trees a and b, computed in the narrower type of the two where the front end does so."
+  [op a b]
+  (if (= op '<<)
+    (let [p (promoted a)] [:b op (type-of p) p (promoted b)])
+    (let [a (promoted a) b (promoted b) p (common (type-of a) (type-of b)) cmp? (contains? compares op) w (bits p)
+          narrow (fn [n] (let [m (unwidened n) t (type-of m)] [m t (if (< (bits t) (bits (type-of n))) (unsigned? t) (unsigned? (type-of n)))]))
+          [x tx ux] (narrow a) [y ty uy] (narrow b)
+          fit (fn [k n tn un] (when (and (k? k) (not (k? n)) (< 1 (bits tn) w) (or un (not (unsigned? tn))) (= (wrap (k 2) [(bits tn) un]) (biginteger (k 2)))) [(bits tn) un]))
+          r (cond (not (or cmp? ('#{bit-and bit-or bit-xor} op))) p
+                  (and (= ux uy) (not (k? x)) (not (k? y)))
+                  (let [m (max (bits tx) (bits ty))] (if (and (< m w) (or cmp? (= (bits tx) (bits ty))) (or (< 1 m) cmp? (= op 'bit-xor))) [m ux] p))
+                  cmp? p
+                  :else (or (fit x y ty uy) (fit y x tx ux) p))
+          [a b] (if (= r p) [(as r a) (as r b)] [(as r (unwidened a)) (as r (unwidened b))])]
+      (if cmp? [:b op t-int a b] (as p [:b op r a b])))))
+
+(defn conditional "The conditional id of the condition c and the arms a and b." [id c a b]
+  (let [t (if (= (type-of a) (type-of b)) (type-of a) (common (type-of (promoted a)) (type-of (promoted b)))) t (if (< (bits t) 32) t-int t)]
+    [:q t id c (as t a) (as t b)]))
+
+(defn casted "The tree x under a cast to t." [t x] (narrowed t x false))
+(defn comma "The tree b after a." [a b] [:comma (type-of b) a b])
+
+(defn order
+  "The leaves of the tree n in gcc's order (leaves), its value converted as by assignment to the type to, nil none."
+  [n to]
+  (let [n (folded n)] (leaves (if to (narrowed to n true) n))))
