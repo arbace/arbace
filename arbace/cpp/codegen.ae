@@ -3736,15 +3736,33 @@
                            ls (map-indexed (fn [i x] (object-leaves et x (+ off (* (long i) (long es))))) v)]
                        (when (every? some? ls) (vec (apply concat ls)))))
       (abi/class? u) (let [cid (:id u) c (abi/cls cid) l (abi/layout cid)]
-                       (when (and (map? v) (not (abi/dynamic? cid)) (not (:union c)) (not-any? :bits (:fields c)) (not (vb-class? cid)))
+                       (when (and (map? v) (not (abi/dynamic? cid)) (not (:union c)) (not (vb-class? cid)))
                          (let [bl (map-indexed (fn [i b] (object-leaves {:k :class :id (:cls b)} (sema/ce-field-value v [:b (:cls b)]) (+ off (long (nth (:bases l) i)))))
                                                (:bases c))
                                fl (map (fn [fd] (let [x (sema/ce-field-value v (:i fd))]
                                                   (if (and (nil? x) (abi/class? (abi/unq (:ty fd))) (abi/empty-class? (:id (abi/unq (:ty fd)))))
                                                     []
                                                     (object-leaves (:ty fd) x (+ off (long (nth (:fields l) (:i fd))))))))
-                                       (:fields c))]
-                           (when (and (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl)))))))
+                                       (remove :bits (:fields c)))
+                               ;; (cpp-concepts-table-1223: the bit-fields, their storage bytes as i8 leaves: each field's value, its width's
+                               ;; low bits, at its bit offset (abi's :bitoffs, little-endian, the unit's lowest bit first); an unnamed
+                               ;; one's bits zero -- `constexpr B b = {7, 7, 7, 7, 7, 7}` of bit-fields had been initialized at run time)
+                               bfs (filter #(pos? (long (:bits %))) (filter :bits (:fields c)))
+                               bytes (reduce (fn [m fd]
+                                               (if (nil? m) m
+                                                 (let [x (sema/ce-field-value v (:i fd))
+                                                       w (long (:bits fd)) b0 (long (nth (:bitoffs l) (:i fd)))]
+                                                   (cond (and (nil? x) (nil? (:name fd))) m
+                                                         (not (integer? x)) nil
+                                                         :else (let [bits (.and (biginteger x) (.subtract (.shiftLeft java.math.BigInteger/ONE (int w)) java.math.BigInteger/ONE))]
+                                                                 (reduce (fn [m k]
+                                                                           (if (.testBit bits (int k))
+                                                                             (let [p (+ b0 (long k))] (update m (quot p 8) (fnil bit-or 0) (bit-shift-left 1 (rem p 8))))
+                                                                             (update m (quot (+ b0 (long k)) 8) (fnil identity 0))))
+                                                                         m (range w)))))))
+                                             {} bfs)
+                               bfl (when bytes (mapv (fn [[i x]] [(+ off (long i)) 'i8 (if (> (long x) 127) (- (long x) 256) (long x))]) (sort bytes)))]
+                           (when (and bytes (every? some? bl) (every? some? fl)) (vec (concat (apply concat bl) (apply concat fl) bfl))))))
       :else nil)))
 
 (defn- const-leaves
@@ -3785,7 +3803,17 @@
                                                                                        (if (>= bits 64) x (let [m (dec (bit-shift-left 1 bits)) y (bit-and (long x) m)]
                                                                                                            (if (and (abi/signed? tu) (>= y (bit-shift-left 1 (dec bits)))) (- y (bit-shift-left 1 bits)) y))))
                                                                                      x))
-                                            :int->fp (when-let [x (cv (:e e))] (when-some [d (when (number? x) (sema/int->fp (:ty (:e e)) tu x))] (fp-const tu d)))
+                                            ;; (cpp-concepts-table-1223: an integer to long double, the x87 constant itself -- its 64-bit
+                                            ;; significand holds every 64-bit integer exactly, which the evaluator's double does not:
+                                            ;; `constexpr long double ld = 9007199254740993LL` had gone to run time, then refused as a
+                                            ;; constexpr variable not folded)
+                                            :int->fp (when-let [x (cv (:e e))]
+                                                       (if (and (integer? x) (= :ldouble (abi/bn tu)))
+                                                         (let [st (abi/underlying (abi/unq (:ty (:e e))))
+                                                               b (if (and (neg? (long x)) (not (abi/signed? st)) (= 8 (long (abi/size-of st))))
+                                                                   (+ (bigint x) 18446744073709551616N) (bigint x))]
+                                                           (list 'fp (fp80-hex (java.math.BigDecimal. (biginteger b)))))
+                                                         (when-some [d (when (number? x) (sema/int->fp (:ty (:e e)) tu x))] (fp-const tu d))))
                                             :to-bool (when-let [x (cv (:e e))] (when (number? x) (if (zero? (long x)) 0 1)))
                                             nil)
                                     :unop (when (= "-" (:o e)) (let [x (cv (:e e))] (when (number? x) (- (long x)))))
@@ -3824,7 +3852,12 @@
                     subs (concat (map-indexed (fn [i b] [(nth (:bases l) i) {:k :class :id (:cls b)}]) (:bases c))
                                  (map (fn [i] [(nth (:fields l) i) (:ty (nth (:fields c) i))]) (or (:fields-used init) (range (count (:fields c))))))
                     ls (map (fn [[o st] it] (const-leaves st it (+ off (long o)))) subs (:items init))]
-                (when (and (not (abi/dynamic? cid)) (not-any? :bits (:fields c)) (every? some? ls)) (vec (apply concat ls)))))
+                (if (some :bits (:fields c))
+                  ;; (cpp-concepts-table-1223: a class with bit-fields by the evaluator, object-leaves' bit-fields' bytes, as the
+                  ;; :expr and :ctor objects are: `constexpr B b = {7, 7, 7, 7, 7, 7}` had been initialized at run time)
+                  (when (and *const-top* (not (abi/dynamic? cid)))
+                    (when-let [v (try (sema/ce-object t init) (catch arbace.lang.ExceptionInfo _ nil))] (object-leaves t v off)))
+                  (when (and (not (abi/dynamic? cid)) (every? some? ls)) (vec (apply concat ls))))))
       :string (if-let [us (:units (:e init))]
                 (let [w (long (:w (:e init))) n (long (or (:n init) (inc (count us)))) lt (case w 2 'i16 4 'i32)]
                   (vec (map-indexed (fn [i u] [(+ off (* i w)) lt u]) (take n (concat us (repeat 0))))))
@@ -3904,6 +3937,26 @@
             sz (case t i8 1 i16 2 i32 4 i64 8 float 4 double 8 ptr 8 x86_fp80 10)]
         (recur (rest ls) (+ (long o) sz) (conj ts t) (conj vs [t v]))))))
 
+(defn- reaches-consteval?
+  "Review CT3 (cpp-concepts-table-1223): whether an initializer run at run time reaches `__builtin_is_constant_evaluated()`
+  (sema's :int marked :ice) or `if consteval` (a statement with its constant evaluation's branch, ::ce-alt), in itself or in
+  the bodies of the functions it calls, by their ids (:fn): a constexpr variable's answer there would be the run time's, not
+  the constant evaluation's [basic.start.static]/2 gives it."
+  [x]
+  (let [seen (atom #{})]
+    (letfn [(walk [x]
+              (cond
+                (map? x) (or (and (= :int (:op x)) (:ice x))
+                             (some? (::sema/ce-alt (meta x)))
+                             (when-let [f (:fn x)]
+                               (when (and (integer? f) (not (@seen f)))
+                                 (swap! seen conj f)
+                                 (let [d (sema/fnd f)] (or (walk (:tbody d)) (walk (:tinits d))))))
+                             (some walk (vals x)))
+                (or (vector? x) (seq? x) (set? x)) (some walk x)
+                :else false))]
+      (boolean (walk x)))))
+
 (defn- emit-globals!
   "Each defined namespace-scope variable: a constant initializer, or zero and a dynamic initialization in
   _GLOBAL__sub_I_FILE (llvm.global_ctors)."
@@ -3933,7 +3986,20 @@
                       (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
-              (do (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
+              (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
+                  (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
+                  ;; (cpp-concepts-table-1223, built as recommended, not ruled by the user: a constexpr variable is constant-
+                  ;; initialized, [basic.start.static]/2. One whose initializer is not folded here is refused by name when its
+                  ;; dynamic initialization would be unordered or partially ordered, [basic.start.dynamic]/1 -- a template's
+                  ;; specialization, an inline variable: <numbers>' `pi = pi_v<double>` had read pi_v<double> before its
+                  ;; initialization ran. An ordered one is initialized ahead of every other dynamic initialization of its unit,
+                  ;; at priority 100 below init_priority's 101 (its value depends on constants alone), so no reader in the unit
+                  ;; sees zero, not one through a function an earlier initializer calls. Review CT3: refused too when the initializer
+                  ;; reaches __builtin_is_constant_evaluated() or `if consteval` (reaches-consteval?), whose run-time answer is not
+                  ;; the constant evaluation's. Review CT4: only its store runs early, :init-early; its destructor is registered at
+                  ;; its declaration's place, [:dtor id], so it is destroyed in the reverse order of the unit's other objects)
+                  (when (and early (or (:linkonce v) (:explicit-inst v) (reaches-consteval? (:ginit v))))
+                    (fail :constexpr "a constexpr variable's initializer not folded (" (:name v) ")"))
                   (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (list 'array s 'i8)) (if (abi/ref? t) 'null 'zeroinitializer) (concat link [:align a])))
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
                   ;; wrapper _ZTW (clang's ItaniumCXXABI::EmitThreadLocalInitFuncs), not by the global constructor
@@ -3941,10 +4007,10 @@
                     (do (when (static-cleanup t (gsym nm))
                           (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
                         (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
-                    (swap! dyn conj [:init id])))))))))
+                    (if early (swap! dyn conj [:init-early id :early] [:dtor id]) (swap! dyn conj [:init id]))))))))))
     ;; the dynamic initializations by priority (init_priority(N): a function _GLOBAL__I_00000N of its own, clang's), then
     ;; the functions __attribute__((constructor(N))) names, all in llvm.global_ctors
-    (let [groups (group-by (fn [[_ id]] (long (or (:init-priority (sema/var* id)) 65535))) @dyn)
+    (let [groups (group-by (fn [[_ id e]] (if e 100 (long (or (:init-priority (sema/var* id)) 65535)))) @dyn)
           entries (atom [])
           ;; (the constructor functions first, then the initializations' functions: clang's order, ties at a
           ;; priority run in it)
@@ -3961,7 +4027,9 @@
                   ;; a template's static member (linkonce_odr, defined in each unit that uses it): initialized once,
                   ;; behind its guard variable _ZGV..., as clang writes it (CODEGEN.md G3)
                   guard (when (and (= k :init) (:linkonce v))
-                          (let [g (str "_ZGV" (subs (abi/mangle-var v) 2))]
+                          ;; (cpp-concepts-table-1223: a namespace-scope variable of the global namespace, its name unmangled,
+                          ;; `inline int g = f();`: _ZGV1g, clang's, where the guard's name had been cut out of `g` -- a crash)
+                          (let [m (abi/mangle-var v) g (if (str/starts-with? m "_Z") (str "_ZGV" (subs m 2)) (str "_ZGV" (count m) m))]
                             (add-top! (list 'llvm/global (gsym g) 'i64 0 :linkage :linkonce_odr :align 8))
                             g))
                   done (when guard
@@ -3972,9 +4040,9 @@
                            (begin! l1)
                            (emit! (list 'store ['i8 1] ['ptr (gsym guard)] :align 8))
                            l2))]
-              (when (= k :init) (static-init! (abi/mangle-var v) t (:ginit v) (if (:linkonce v) :linkonce_odr :internal)))
+              (when (#{:init :init-early} k) (static-init! (abi/mangle-var v) t (:ginit v) (if (:linkonce v) :linkonce_odr :internal)))
               (when done (begin! done))
-              (some-> (static-cleanup t addr) at-exit!))))
+              (when-not (= k :init-early) (some-> (static-cleanup t addr) at-exit!)))))
           (emit! '(ret void))
           (close-block!))
         (let [s @state blocks (:blocks s) entry (first blocks)

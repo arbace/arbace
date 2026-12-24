@@ -1,0 +1,86 @@
+;; Arbace's own (rust-refuse-2-1223), no port: what rustc's rustc_hir_typeck, rustc_privacy and rustc_const_eval's check_consts refuse in a
+;; body, asked of its THIR. The codes named are rustc's (the compiler's error index).
+
+(ns arbace.rust.front.body-check
+  "A body's expressions rustc refuses for what they are (doc/core/SPEC.md §15.5), beside the types check (arbace.rust.front.types):
+  E0061, E0060 a call's number of arguments; E0277 a repeated value that is not Copy; E0525, E0593 a closure that
+  is not what the callee's bound asks; E0015 a function not `const` called in a constant's, a static's or a `const fn`'s body; E0040 Drop::drop called; E0070, E0067 an
+  assignment to no place; E0616, E0451 a field private to another module, in an expression and a pattern
+
+    (check THIR PARAMS CONST?)   [{:code :words :span}], CONST? whether the body is evaluated at compile time"
+  (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.types :as types]))
+
+(set! *warn-on-reflection* true)
+
+(defn- name-of [d] (if (number? d) (binding [c/*in-value* true] (c/print-def-path d [])) (str d)))
+
+(defn const-fn?
+  "Whether the function D may be called at compile time; true where the front does not know"
+  [d]
+  (if (number? d)
+    (let [x (c/def-of d) p (when (:parent x) (c/def-of (:parent x)))]
+      (or (not (#{"Fn" "AssocFn"} (:kind x)))
+          (= :const (get-in x [:node :header :constness])) (= :const (:constness (:node p)))
+          (and (#{"Trait" "Impl { of_trait: true }"} (:kind p)) (tc/has-feature?))))
+    (let [m (get (:fns c/*si*) d)]
+      (or (nil? m) (if (get (:traits c/*si*) (c/path-parent d)) (tc/has-feature?) (boolean (:const m)))))))
+
+(defn- field-def "The definition of the field NM of the crate's struct ADT" [adt nm]
+  (some #(when (and (= adt (:parent %)) (= "Field" (:kind %)) (= (str nm) (str (second (:data %))))) %) (c/defs)))
+
+(defn- hidden-field?
+  "Whether the field NM, or the one of the index NM, of the struct ADT is private here"
+  [adt nm]
+  (cond (number? adt) (when-let [f (or (field-def adt nm) (when (number? nm) (nth (filter #(and (= adt (:parent %)) (= "Field" (:kind %))) (c/defs)) nm nil)))] (not (tc/seen-def? (:id f))))
+        :else false))
+
+(def ^:private skipped #{:ty :user-ty :span :fn-span :scope :hir-id :region :init-scope :remainder :tsi})
+
+(def ^:private kind-order {:fn 0 :fn-mut 1 :fn-once 2})
+(def ^:private fn-kinds {"core::ops::function::Fn" 0 "core::ops::function::FnMut" 1 "core::ops::function::FnOnce" 2})
+
+(defn check [thir params const? & [closure-kinds]]
+  (let [found (atom []) say! (fn [code sp & ws] (swap! found conj {:code code :span sp :words (apply str ws)}))
+        bare (fn [x] (if (= :scope (:k x)) (recur (:value x)) x))
+        seen! (fn [code adt nm sp] (when (hidden-field? adt nm) (say! code sp "field `" (if (number? nm) (first (nth (tc/all-fields-of-variant adt) nm)) nm) "` of `" (name-of adt) "` is private")))]
+    ((fn walk [x near]
+       (cond (map? x)
+             (let [sp (if (vector? (:span x)) (:span x) near)]
+               (case (:k x)
+                 :call (let [ft (:ty (:fun x)) d (when (and (vector? ft) (= :fndef (first ft))) (second ft))
+                             ;; the clauses `F: Fn(A)` of the callee whose F is a closure of the body: [KIND WANTED PARAMETERS ARGUMENTS]
+                             asked (when (and d (seq closure-kinds))
+                                     (for [cl (tc/callee-clauses d (nth ft 2 nil)) :when (and (string? (first cl)) (fn-kinds (first cl)))
+                                           :let [[self tup] (second cl)] :when (and (vector? self) (= :closure (first self)) (get closure-kinds (second self)))]
+                                       [(kind-order (get closure-kinds (second self))) (fn-kinds (first cl)) (when (map? (nth self 2 nil)) (count (:inputs (nth self 2)))) (when (and (vector? tup) (= :tuple (first tup))) (count (second tup)))]))]
+                         (cond (and (nil? d) (vector? ft) (#{:adt :int :uint :float :bool :char :str :tuple :array :slice} (first ft)))
+                               (say! "E0618" sp "expected a function, found `" (c/print-ty ft) "`")
+                               (nil? d) nil
+                               (some (fn [[_ _ n m]] (and n m (not= n m))) asked)
+                               (say! "E0593" sp "closure is expected to take " (nth (first (filter (fn [[_ _ n m]] (and n m (not= n m))) asked)) 3) " arguments, but it takes another number")
+                               (some (fn [[k w]] (and k (> (long k) (long w)))) asked)
+                               (say! "E0525" sp "expected a closure that implements `Fn` or `FnMut`, but this one only implements what asks less")
+                               (= d (some-> (c/lang "drop") (str "::drop"))) (say! "E0040" sp "explicit use of destructor method `" (name-of d) "`")
+                               ;; (the types check's too, where it is on)
+                               (when-let [[ins variadic] (types/callee-sig ft)] ((if variadic < not=) (count (:args x)) (count ins)))
+                               (let [[ins variadic] (types/callee-sig ft)]
+                                 (say! (if variadic "E0060" "E0061") sp "this function takes " (if variadic "at least " "") (count ins) " arguments but " (count (:args x)) " were supplied"))
+                               (and const? (not (const-fn? d))) (say! "E0015" sp "cannot call the function `" (name-of d) "`, not `const`, in a constant's evaluation")))
+                 :repeat (let [t (:ty x) len (when (= :array (first t)) (nth t 2)) v (bare (:value x))]
+                           (when (and (= :cval (first len)) (not (#{"0" "1"} (str (second len)))) (not (#{:named-const :const-op :const-param} (:k v))) (not (tc/has-feature?))
+                                      (contains? #{:adt :param :closure} (first (:ty v))) (not (tc/clause-may-hold? ["core::marker::Copy" [(:ty v)]])))
+                             (say! "E0277" sp "the trait bound `" (c/print-ty (:ty v)) ": Copy` is not satisfied, in an array of its repeated")))
+                 (:assign :assign-op)
+                 (when (#{:call :literal :binary :logical :named-const :const-op :const-param :zst-literal :cast :borrow :tuple :array :adt} (:k (bare (:lhs x))))
+                   (say! (if (= :assign (:k x)) "E0070" "E0067") sp "invalid left-hand side of " (if (= :assign (:k x)) "an" "a compound") " assignment"))
+                 :cast (let [f (:ty (:source x)) t (:ty x) wide #{:slice :str}]   ; (an array to its slice, a value to its trait's object: an unsizing)
+                         (when (and (= :ptr (first f)) (= :ptr (first t)) (wide (first (nth t 2))) (#{:int :uint :float :bool :char :ptr :ref :tuple} (first (nth f 2))))
+                           (say! "E0607" sp "cannot cast thin pointer `" (c/print-ty f) "` to wide pointer `" (c/print-ty t) "`")))
+                 :field (let [t (:ty (:lhs x))] (when (#{:int :uint :float :bool :char} (first t)) (say! "E0610" sp "`" (c/print-ty t) "` is a primitive type and has no fields")) (when (and (= :adt (first t)) (number? (second t))) (seen! "E0616" (second t) (:name x) sp)))
+                 :adt (when (number? (:adt x)) (when-not (tc/enum? (:adt x)) (doseq [[i _] (:fields x)] (seen! "E0451" (:adt x) i sp))))
+                 :leaf (let [t (:ty x)] (when (and (= :adt (first t)) (number? (second t))) (doseq [[i _] (:subpatterns x)] (seen! "E0451" (second t) i sp))))
+                 nil)
+               (doseq [[k v] x :when (and (coll? v) (not (skipped k)))] (walk v sp)))
+             (or (vector? x) (seq? x)) (doseq [v x :when (coll? v)] (walk v near))))
+     [(map :pat params) thir] nil)
+    @found))
