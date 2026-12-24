@@ -1,0 +1,1 @@
+template <class A, class B> concept E = sizeof(A) == sizeof(B); template <class A, class B> concept G = E<A, B> && __is_same(A, B); struct P { template <E<int> T> int h(T) { return 1; } template <G<int> T> int h(T) { return 2; } }; int main() { P p; return p.h(1); }

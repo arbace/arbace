@@ -1,0 +1,1 @@
+template <class T> concept I = requires(T a) { a % 2; }; template <class T> concept J = requires(T a) { a + 2; }; template <I auto... Xs> int n() { return 1; } template <J auto... Xs> int n() { return 2; } int main() { return n<1, 2>(); } // error: ambiguous

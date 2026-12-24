@@ -1,0 +1,1 @@
+template <class T> concept S = sizeof(T) < 4; template <class T> concept V = S<T> && sizeof(T) < 2; template <class T> struct A { int m() requires S<T> { return 1; } int m() requires V<T> { return 2; } }; int main() { A<char> a; return a.m(); }
