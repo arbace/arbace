@@ -212,6 +212,33 @@
 (defn- rel-libdir [^String libdir ^String p]
   (if (str/starts-with? p libdir) (str "$libdir" (subs p (count libdir))) p))
 
+(defn opt-p-args
+  "The C preprocessor's arguments the module's GHC flags give: -D and -U as written, and -optP's
+  option, a hasArg flag's (GHC.Driver.Session's addOptP): attached (-optP-C) or the next argument
+  (-optP -C, T3389.hs's OPTIONS_GHC; hs-attach-14-1224)"
+  [flags]
+  (loop [fs (seq flags) acc []]
+    (if-let [f ^String (first fs)]
+      (cond (or (str/starts-with? f "-D") (str/starts-with? f "-U")) (recur (next fs) (conj acc f))
+            (and (= f "-optP") (next fs)) (recur (nnext fs) (conj acc (second fs)))
+            (str/starts-with? f "-optP") (recur (next fs) (conj acc (subs f 5)))
+            :else (recur (next fs) acc))
+      acc)))
+
+(defn- cpp-define? [^String o] (or (str/starts-with? o "-D") (str/starts-with? o "-U")))
+
+(defn cpp-options
+  "What the native preprocessing takes of opt-p-args's arguments: {:defines (the -D and -U, in
+  order) :comments (-C: the comments kept) :freestanding (-ffreestanding: __STDC_HOSTED__ 0, no
+  preinclude)}; another option is refused by name, {:class :cpp-option} (it was read as a define)"
+  [opt-p]
+  (doseq [o opt-p :when (not (or (cpp-define? o) (#{"-C" "-ffreestanding"} o)))]
+    (throw (ex-info (str "repr-haskell: -optP " o ": a C preprocessor option the native preprocessing does not model")
+                    {:class :cpp-option})))
+  {:defines (vec (filter cpp-define? opt-p))
+   :comments (boolean (some #{"-C"} opt-p))
+   :freestanding (boolean (some #{"-ffreestanding"} opt-p))})
+
 (defn cpp-invocation
   "GHC's Haskell CPP run of file under the module's GHC flags (the command line's, then its
   OPTIONS_GHC pragmas' extra): {:command :args (the record's) :opts (arbace.repr.haskell.cpp's)
@@ -223,9 +250,8 @@
         s (:settings inst)
         {:keys [os arch]} (platform inst)
         command (vec (concat [(get s "Haskell CPP command")] (words (get s "Haskell CPP flags"))))
-        opt-p (vec (keep (fn [f] (cond (or (str/starts-with? f "-D") (str/starts-with? f "-U")) f
-                                       (str/starts-with? f "-optP") (subs f 5)))
-                         flags))
+        opt-p (opt-p-args flags)
+        copts (cpp-options opt-p)
         incs (vec (keep #(when (and (str/starts-with? % "-I") (> (count %) 2)) (subs % 2)) flags))
         {:keys [explicit preload]} (units-in-scope inst flags)
         pkg-incs (distinct (remove str/blank? (mapcat :include-dirs preload)))
@@ -239,7 +265,7 @@
         sse (when (#{"x86_64" "i386"} arch) ["-D__SSE__" "-D__SSE2__"])
         io ["-D__IO_MANAGER_MIO__=1"]
         macros (when (seq explicit) (version-macros explicit))
-        ds (concat opt-p target-defs ["-D__GLASGOW_HASKELL_TH__"] asserts sse io)
+        ds (concat (:defines copts) target-defs ["-D__GLASGOW_HASKELL_TH__"] asserts sse io)
         args (vec (concat opt-p
                           ;; the command line's directories, the preload units', then the home
                           ;; units' (ue_transitiveHomeDeps' include paths: the module's own unit's,
@@ -257,6 +283,8 @@
      :include-dirs (mapv #(rel-libdir libdir %) (keep #(when (and (str/starts-with? % "-I") (> (count %) 2)) (subs % 2)) cmdline))
      :macros macros
      :opts {:defines (vec (for [d ds] [(subs d 0 2) (subs d 2)]))
+            :comments (:comments copts)
+            :freestanding (:freestanding copts)
             :includes (vec (concat (when ghcversion [ghcversion]) (when macros ["<macros>"])))
             :bracket (vec (concat incs pkg-incs))
             :virtual (when macros {"<macros>" macros})}}))

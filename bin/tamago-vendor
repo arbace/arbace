@@ -301,12 +301,14 @@ check_arch() {
     --reference "$work/roundtrip-$a.edn" "$d/goroot" > "$work/check-std-$a.log" 2>&1 || status=1
   tail -4 "$work/check-std-$a.log"
   echo "== $a 2. the goos module's packages printed against the originals (gocmp: tree, export, code)" >&2
-  (cd "$root/tools/gocmp" && env -u GOOS -u GOARCH GOROOT="$tg" "$tg/bin/go" build -o "$gocmp" .)
-  [ -d "$work/goosmod" ] || { rm -rf "$work/goosmod"; cp -r "$(goos_dir)" "$work/goosmod"; chmod -R u+w "$work/goosmod"; }
+  (cd "$root/tools/gocmp" && env -u GOOS -u GOARCH GOROOT="$tg" "$tg/bin/go" build -o "$gocmp" .) || return 1   # (never the last run's gocmp)
+  local gd
+  [ -d "$work/goosmod" ] || { gd=$(goos_dir) && cp -r "$gd" "$work/goosmod" && chmod -R u+w "$work/goosmod" || { rm -rf "$work/goosmod"; return 1; }; }
   # the module's packages that build for tamago/ARCH (compiled: the others are other machines')
   (cd "$work/goosmod" && env GOOS=tamago GOARCH=$a $ae GOROOT="$tg" GOTOOLCHAIN=local GOFLAGS= CGO_ENABLED=0 \
      "$tg/bin/go" list -e -export -f '{{if not .Error}}{{if not .DepsErrors}}{{if .GoFiles}}{{.ImportPath}}{{end}}{{end}}{{end}}' ./...) \
-    2> "$work/discard.log" | sed "s#^$goos_mod/\?##; s#^\$#.#" > "$work/goos-build-$a.txt"
+    2> "$work/discard.log" | sed "s#^$goos_mod/\?##; s#^\$#.#" > "$work/goos-build-$a.txt" || return 1
+  [ -s "$work/goos-build-$a.txt" ] || { echo "FAIL $a: no package of $goos_mod builds: nothing to compare"; return 1; }
   local np=0 nf=0
   for p in $(cat "$work/goos-build-$a.txt"); do
     f=$work/gocmp-goos-$a-${p//\//_}.log
@@ -348,10 +350,11 @@ check_arch() {
     || fail "$a: the guest from the printed forms failed to build"
   # and as bin/arbace-go ships it: the symbol table cut to the monitor's symbols (tools/elfsyms)
   (cd "$root/tools/elfsyms" && env -u GOOS -u GOARCH GOROOT="$tg" GOTOOLCHAIN=local GOFLAGS= GOWORK=off \
-     GOPROXY=off CGO_ENABLED=0 "$tg/bin/go" build -o "$work/elfsyms" .)
+     GOPROXY=off CGO_ENABLED=0 "$tg/bin/go" build -o "$work/elfsyms" .) || return 1
+  rm -f "$pr/arbace-orig-cut.elf" "$pr/arbace-printed-cut.elf"
   for f in orig printed; do
     "$work/elfsyms" "$pr/arbace-$f.elf" "$pr/arbace-$f-cut.elf" \
-      whim_vectors whim_apentry runtime/goos.RamStart > "$work/discard.log"
+      whim_vectors whim_apentry runtime/goos.RamStart > "$work/discard.log" || return 1
   done
   for f in orig printed orig-cut printed-cut; do
     printf '%-6s %-26s %10d bytes  sha256 %s\n' "$a" "arbace-$f.elf" "$(stat -c %s "$pr/arbace-$f.elf")" \
@@ -404,6 +407,6 @@ case $cmd in
     fi ;;
   print) print_tree "${1:-$work/print}" ;;
   check) check "${1:-}" ;;
-  all) convert "$out" && check ;;
+  all) convert "$out"; check ;;   # (not `convert && check`: errexit off inside all of convert)
   *) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
 esac

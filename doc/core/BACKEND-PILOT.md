@@ -3301,6 +3301,16 @@ What the native path does with the languages' runtimes:
 
 - **§13.10's exceptions** need nothing of their own: the pending flag is a thread-local word tested after a call, so with
   CR12-P55 a call that may unwind costs a native load and a branch. The fixtures `llvm-eh-*` run natively, throws included.
+  **No machine unwinding** (unwind-arm64-1224): a throw is a flag and ordinary returns, so no native road emits DWARF CFI,
+  compact unwind or tables of its own (arbace/kernel/native/arm64.ae, exe.ae and exe_arm64.ae name none), and no frame is
+  searched for saved registers. Values cross a call in their slots; the allocator's registers are stored before a native call
+  and loaded after it (§30.3), and LLVM's units have no `scf.loop` for a loop's mapping. d8 to d15, callee-saved under
+  AAPCS64, are never used: the float temporaries are d16 to d23 and the allocator's d24 to d31. A native call's record keeps
+  the caller's x20, x21 and C stack pointer, and its return restores them whether the flag is set or not, so a caller's
+  dynamic allocation and arrays past 4 and 32 KiB hold after a landing. The fixtures `llvm-eh-frames` (§13.10's ABI of its own)
+  and `llvm-rt-cxx-frames` (Arbace's own C++ front end's IR, linked with C++'s lowered runtime; under `--runtime`) cover this:
+  integers and doubles live across the throwing calls, a destructor run by the unwinding, three frames deep. On arm64 both
+  agree with the evaluator, with `--regs` off and loop, and as static executables.
 - **C++'s lowered runtime and Rust's lowered std** are linked programs of their own, hours to build and not on this host. A
   module naming them is refused by that name (`unresolved: C++'s lowered runtime (9: _ZdaPv ...)`); its own functions are
   counted by the census all the same. Not established: any run linked with them.
@@ -4713,7 +4723,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 - Rust's composed road (`arbace.rust.run`) keeps its own text of the constructors' order, called from musl's `_init`; std on musl has no constructor of its own.
 - A program's own `extern_weak` function that nothing defines is refused by its name, where a runtime's is null.
 - The names a program may reach that nothing defines, or that were not emitted, are in `units.tsv` alone; the driver prints none.
-- `setjmp` and `longjmp` through the direct emission end at the run (`longjmp to a frame that returned`, status 139), on main too: a refusal by class would be better.
+- `setjmp` and `longjmp` through the direct emission end at the run (`longjmp to a frame that returned`, status 139), on main too: a refusal by class would be better. (Cured since: SPEC.md §59, but for a setjmp called through a pointer nothing resolves.)
 - The other recorded programs that name a runtime: 18 of gxx-dg-run's 23, samples/decls and layouts, and 62 of rsi's 73.
 - arm64: a run.
 - A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.

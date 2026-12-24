@@ -1,0 +1,37 @@
+(ns asm.kept-test
+  "An item edited in mode :full prints as its form says, not as the text kept for the form before the edit (memo-sweep-1224): a
+  name changed for another of the same String.hashCode (`Aa`, `BB`), in a print short enough to be its own mark (arbace.repr.kept)
+  and in one marked by its SHA-256. Unedited, each text prints back byte for byte. The mutant (kept/*fault* \"hash32\") is the mark
+  of before: each edited row must fail under it. The same for the other crops with the layer: test/repr/llvm/kept_test.ae and test/mlir/kept_test.ae."
+  (:require [arbace.repr.kept :as kept]
+            [arbace.repr.asm :as full]
+            [arbace.string :as str]
+            [arbace.walk :as walk]))
+
+(def ^:private pad (apply str (repeat 70 \x)))
+
+(def ^:private texts
+  "A short print's and a long one's, spelled as the printer does not."
+  ["\t.globl   Aa\n" (str "\t.set   Aa, " pad "\n")])
+
+(defn- edited [forms]
+  (walk/postwalk (fn [x] (cond (and (symbol? x) (= "Aa" (name x))) (symbol (namespace x) "BB") (= x "Aa") "BB" :else x)) forms))
+
+(defn- rows "[NAME OK EDITED?]: each text printed back, and its edited forms with the new name and not the old one." []
+  (vec (mapcat (fn [n t]
+                 (let [{:keys [forms layer]} (full/read-full t) e (full/print-full (edited forms) layer)]
+                   [[(str n ", as read") (= t (full/print-full forms layer)) false]
+                    [(str n ", edited") (and (not= forms (edited forms)) (str/includes? e "BB") (not (str/includes? e "Aa"))) true]]))
+               ["a short print" "a long print"] texts)))
+
+(defn- old-refused? [] (try (kept/intact? 42 "x") false (catch arbace.lang.ExceptionInfo e (contains? (ex-data e) :repr/old-layer))))
+
+(defn -main [& _]
+  (let [own (conj (rows) ["a mark of the form before is refused" (old-refused?) false])
+        mutant (binding [kept/*fault* "hash32"] (rows))
+        bad (concat (for [[n ok] own :when (not ok)] n)
+                    (for [[n ok edit?] mutant :when (= (boolean ok) edit?)] (str n ": the mutant " (if ok "passes" "fails"))))]
+    (doseq [b bad] (println "FAIL " b))
+    (println (str "kept-test: " (count own) " rows, " (count bad) " failing; the mutant fails " (count (remove second mutant)) " of 2 edited"))
+    (shutdown-agents)
+    (System/exit (if (seq bad) 1 0))))
