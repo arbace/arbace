@@ -21,6 +21,15 @@ bad() { echo "BAD: $*"; nbad=$((nbad+1)); }
 die() { echo "BAD: $*"; exit 1; }
 finish() { [ "$nbad" = 0 ] && echo "selftest $(basename "$0" .sh): ok" || echo "selftest $(basename "$0" .sh): $nbad bad"; [ "$nbad" = 0 ]; }
 
+# cpp_tree, once, then cpp_gen ARG...: arbace.cpp.codegen on C++'s own headers (bin/lib/repr-cpp/sysroot.bash's tree), as bin/cppi runs it.
+# Without the tree the preprocessor reads the host's /usr/include, right only where g++'s package is installed (ORS12: a check reads no
+# header of the host). The tree is named to that command alone: bin/ci, run after it, takes C's own
+cpp_tree() {
+  cpp_gen_tree=$(unset ARBACE_C_SYSROOT ARBACE_C_HOST ARBACE_C_TARGET; . "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_full_sysroot 2> "$t/sysroot.log") \
+    && [ -f "$cpp_gen_tree/roots.txt" ] || die "C++'s headers: $(tail -2 "$t/sysroot.log")"
+}
+cpp_gen() { ARBACE_C_SYSROOT=${cpp_gen_tree:?cpp_tree first} arbace_tool -m arbace.cpp.codegen "$@"; }
+
 # tree_copy DIR PATH...: a stand-in checkout in DIR, for a test that changes the checkout's files: each PATH (of the checkout, what the
 # test changes or a tool may write) copied, every other entry of the checkout a link to it, so that no list here goes stale when a
 # script reads one directory more (a copy of bin, arbace and cpp alone lacked VERSION, the mark of a checkout to the libraries' guard,

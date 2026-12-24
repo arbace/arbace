@@ -34,12 +34,24 @@
 d=$root/test/cpp/selftest/silent
 cd "$root" || exit 1
 "$root/bin/cppi" runtime "$t/rt.c" > "$t/rt.log" 2>&1 || die "the runtime's C: $(tail -2 "$t/rt.log")"
+cpp_tree
+# the control: the tree answers, not the host's /usr/include: with <compare> or <stdio.h> made an #error in a copy of the tree, the
+# program that includes it is refused by that text (cpp-silent-sysroot-1224: both were read from the host, unseen where g++ is installed)
+rm -rf "$t/planted"; cp -al "$cpp_gen_tree" "$t/planted" || die "no copy of the tree"
+for h in c++/15.2.0/compare stdio.h; do
+  p=$t/planted/usr/include/$h; [ -f "$p" ] || { bad "the control: the tree has no $h"; continue; }
+  mv "$p" "$t/kept"; echo "#error planted ${h##*/}" > "$p"; echo "#include <${h##*/}>" > "$t/planted.cpp"; echo "int main() { return 0; }" >> "$t/planted.cpp"
+  if cpp_gen_tree=$t/planted cpp_gen gen "$t/planted.cpp" "$t/planted.gen" --std c++23 > "$t/planted.log" 2>&1 || ! grep -qF "planted ${h##*/}" "$t/planted.log"
+  then bad "the control: <${h##*/}> is not read from the tree"; else ok "the control: <${h##*/}> is the tree's"; fi
+  rm "$p"; mv "$t/kept" "$p"
+done
+rm -rf "$t/planted"
 names=${SILENT_ONLY:-$(cd "$d" && ls *.cpp | sed 's/\.cpp$//')}
 for n in $names; do
   w=$t/$n; mkdir -p "$w"
   std=c++23; [ -f "$d/$n.std" ] && std=$(cat "$d/$n.std")
   own=(); grep -q '^void \*operator new' "$d/$n.cpp" && own=(-DOWN_ALLOC=1)
-  arbace_tool -m arbace.cpp.codegen gen "$d/$n.cpp" "$w/gen" --std "$std" > "$w/gen.log" 2>&1; gst=$?
+  cpp_gen gen "$d/$n.cpp" "$w/gen" --std "$std" > "$w/gen.log" 2>&1; gst=$?
   if [ -f "$d/$n.refused" ]; then
     if [ "$gst" != 0 ] && grep -qF "$(cat "$d/$n.refused")" "$w/gen.log"; then ok "$n: refused by name ($(cat "$d/$n.refused"))"
     else bad "$n: not refused as $(cat "$d/$n.refused") (gen exits $gst)"; fi

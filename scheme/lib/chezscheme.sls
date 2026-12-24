@@ -176,7 +176,7 @@
           (except (rnrs eval) eval) (rename (only (rnrs eval) eval) (eval r6-eval))
           (rnrs mutable-pairs) (rnrs mutable-strings) (rnrs r5rs)
           (srfi :39 parameters)
-          (only (psyntax system $all) gensym module import real-time cpu-time make-file-options
+          (rename (only (psyntax system $all) gensym) (gensym $gensym)) (only (psyntax system $all) module import real-time cpu-time make-file-options
                 unget-u8 unget-char port-has-port-length? port-has-set-port-length!? port-has-port-nonblocking??
                 port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking? set-port-nonblocking!
                 port-closed?)
@@ -229,8 +229,8 @@
       (() (or ienv (begin (set! ienv (environment '(chezscheme))) ienv)))))
   (define eval
     (case-lambda
-      ((x) (r6-eval x (interaction-environment)))
-      ((x e) (r6-eval x e))))
+      ((x) ((current-eval) x))
+      ((x e) ((current-eval) x e))))
   (define dynamic-wind
     (case-lambda
       ((before thunk after) (r6-dynamic-wind before thunk after))
@@ -338,13 +338,13 @@
   ;; SF1 (scheme-format-1223): a &format condition's text made by this format, every directive of Chez's (errorf's control
   ;; string as the user wrote it); #f, the plain message, when format refuses the control string or its arguments (its own
   ;; errors, SFC1) or anything else raises in it (SFR1: a Scheme guard unwinds what it wound). The report's own limits hold, not
-  ;; the user's print-length or print-level (the runtime's cut; built as recommended, not ruled by the user). SFF1: print-radix
-  ;; and print-vector-length unset too, si's printer carrying neither (the report does not honour them, SPEC §14)
+  ;; the user's print-length or print-level (the runtime's cut; built as recommended, not ruled by the user); print-radix
+  ;; and print-vector-length it honours, as Chez's does (scheme-params-1224)
   (define $condition-formatter-set
     ($condition-formatter!
       (lambda (s xs)
         (guard (e (#t #f))
-          (parameterize ((print-length #f) (print-level #f) (print-radix 10) (print-vector-length #f)) (apply format s xs))))))
+          (parameterize ((print-length #f) (print-level #f)) (apply format s xs))))))
   (define (open-input-string s) (open-string-input-port s))
   (define string-ports (make-eq-hashtable))
   (define (open-output-string)
@@ -413,7 +413,15 @@
     (define (walk x)
       (cond ((abbrev x) => (lambda (pre) (put-string p pre) (walk (cadr x))))
             ((pair? x) (elems x))
-            ((and (vector? x) (fx>? (vector-length x) 0)) (put-string p "#") (elems (vector->list x)))
+            ((and (vector? x) (fx>? (vector-length x) 0))
+             (put-string p "#")
+             ;; under print-vector-length its length, and its last run once, as write gives them
+             (elems (if (print-vector-length)
+                        (let ([r (reverse (vector->list x))])
+                          (put-string p (r6-number->string (vector-length x) 10))
+                          (let run ([r r]) (if (and (pair? (cdr r)) (eqv? (car r) (cadr r))) (run (cdr r)) (reverse r))))
+                        (vector->list x))))
+            ((box? x) (put-string p "#&") (walk (unbox x)))
             (else (write x p))))
     (define (elems x)
       (put-char p #\()
@@ -427,7 +435,17 @@
   ;; (under print-length or print-level, write's text, its limits' own)
   (define pretty-print
     (case-lambda ((x) (pretty-print x (current-output-port)))
-                 ((x p) (if (or (print-length) (print-level)) (write x p) (pp-write x p)) (newline p))))
+                 ((x p) (pp-check x) (if (or (print-length) (print-level)) (write x p) (pp-write x p)) (newline p))))
+  ;; scheme-params-1224: the one line is what si gives with Chez's defaults. Under another value of a pretty- parameter a program asks for
+  ;; its own breaks, so a text that would not fit on one line there is refused by the parameter's name
+  (define (pp-check x)
+    (let ([len (pretty-line-length)] [one (pretty-one-line-limit)] [ind (pretty-initial-indent)])
+      (define (other? p v) (not (eqv? (p) v)))
+      (let ([who (cond [(other? pretty-line-length 75) 'pretty-line-length] [(other? pretty-one-line-limit 60) 'pretty-one-line-limit]
+                       [(other? pretty-initial-indent 0) 'pretty-initial-indent] [(other? pretty-standard-indent 1) 'pretty-standard-indent]
+                       [(other? pretty-maximum-lines #f) 'pretty-maximum-lines] [else #f])])
+        (when (and who (> (string-length (call-with-string-output-port (lambda (p) (pp-write x p)))) (min one (- len ind))))
+          (assertion-violation who "si's pretty-print writes one line and does not carry this parameter")))))
   ;; SMR2: Chez's andmap and ormap are for-all and exists (the machine's, with the list checks)
   (define andmap for-all)
   (define ormap exists)
@@ -450,7 +468,12 @@
   (define (integer-length x) (bitwise-length x))
   (define (bignum? x) (and (integer? x) (exact? x) (not (fixnum? x))))
   (define (ratnum? x) (and (rational? x) (exact? x) (not (integer? x))))
-  (define-record-type (box-type box box?) (fields (mutable v unbox set-box!)))
+  ;; (nongenerative: a compiled program's eval may hold a second instance of this library, whose boxes are the same type)
+  (define-record-type (box-type box box?) (nongenerative box-type-scheme-params-1224) (fields (mutable v $unbox $set-box!)))
+  (define (unbox b) (unless (box? b) ($assertion-violationf 'unbox "~s is not a box" b)) ($unbox b))
+  (define (set-box! b v) (unless (box? b) ($assertion-violationf 'set-box! "~s is not a mutable box" b)) ($set-box! b v))
+  ;; the runtime prints a box as #&v, compares two by what they hold and takes none for a record, as Chez does (scheme-params-1224)
+  (define $box-set ($print-check! 'box (record-type-descriptor box-type)))
   ;; append! links the last pair of each non-empty list to the next list (Chez's, destructive: SC170 (b))
   (define (append! . ls)
     (let loop ((ls ls))
@@ -842,34 +865,36 @@
   (define enable-unsafe-application (make-parameter #f))
   (define enable-unsafe-variable-reference (make-parameter #f))
   (define enable-type-recovery (make-parameter #t))
-  ;; crops-silent-1223 (main's silent-limits report, ten 8; main's ruling on the review's S1): si's printer reads none of Chez's
+  ;; crops-silent-1223 (main's silent-limits report, ten 8; main's ruling on the review's S1): si's printer reads neither of Chez's
   ;; printer limits, so a print they would change is refused by name, an &assertion whose who is the limit: a list, vector or
   ;; bytevector longer than print-length; one nested deeper than print-level (the outermost at depth 1; an empty vector or
-  ;; bytevector there is printed, as Chez prints it); a vector or bytevector under print-vector-length (these three write's
-  ;; alone: display prints in full, as Chez's); under print-radix an exact number
-  ;; written (displayed: one whose digits differ), a bytevector's bytes the same, and any inexact number. A box's content and a
-  ;; sublist shared by two places are checked where each stands. Every other print runs as before, and the parameters take
-  ;; Chez's values (print-vector-length any, kept as a boolean). crops-silent-1223 (its review's T1, T2): the check is the
-  ;; runtime's, called by (rnrs)'s write, display and put-datum (and so by format, printf, fprintf and pretty-print) once one of
-  ;; the four is first given a value other than its default ($print-check!); (chezscheme) exports (rnrs)'s own printers.
+  ;; bytevector there is printed, as Chez prints it); both write's alone: display prints in full, as Chez's. A box's content and a
+  ;; sublist shared by two places are checked where each stands. Every other print runs as before. crops-silent-1223 (its review's
+  ;; T1, T2): the check is the runtime's, called by (rnrs)'s write, display and put-datum (and so by format, printf, fprintf and
+  ;; pretty-print) once one of the two is first given a value other than its default ($print-check!); (chezscheme) exports (rnrs)'s
+  ;; own printers. scheme-params-1224: print-radix, print-vector-length and case-sensitive are the runtime's own state, which the
+  ;; parameter's filter sets ((srfi :39)'s parameterize runs it at every swap).
   (define (count-or-false? x) (or (not x) (and (fixnum? x) (>= x 0))))
   (define (limit-set! x) (when x ($print-check! check-print)) x)
   (define print-radix
-    (make-parameter 10 (lambda (x) (unless (and (fixnum? x) (<= 2 x 36)) (assertion-violation 'print-radix "invalid argument" x)) (limit-set! (not (eqv? x 10))) x)))
+    (make-parameter 10 (lambda (x) (unless (and (fixnum? x) (<= 2 x 36)) ($assertion-violationf 'print-radix "~s is not between 2 and 36" x)) ($print-check! 'print-radix x) x)))
   (define print-gensym (make-parameter #t))
-  (define print-length (make-parameter #f (lambda (x) (unless (count-or-false? x) (assertion-violation 'print-length "invalid argument" x)) (limit-set! x))))
-  (define print-level (make-parameter #f (lambda (x) (unless (count-or-false? x) (assertion-violation 'print-level "invalid argument" x)) (limit-set! x))))
+  (define print-length (make-parameter #f (lambda (x) (unless (count-or-false? x) ($assertion-violationf 'print-length "~s is not a nonnegative fixnum or #f" x)) (limit-set! x))))
+  (define print-level (make-parameter #f (lambda (x) (unless (count-or-false? x) ($assertion-violationf 'print-level "~s is not a nonnegative fixnum or #f" x)) (limit-set! x))))
   (define print-brackets (make-parameter #t))
-  (define print-vector-length (make-parameter #f (lambda (x) (limit-set! (and x #t)))))
+  (define print-vector-length (make-parameter #f (lambda (x) (let ([on (and x #t)]) ($print-check! 'print-vector-length on) on))))
+  ;; the elements print-length counts of a vector of n: under print-vector-length those printed, without the last one's repetitions
+  (define (printed-count n ref)
+    (if (and (print-vector-length) (> n 1))
+        (let loop ([i n]) (if (and (> i 1) (eqv? (ref (- i 1)) (ref (- i 2)))) (loop (- i 1)) i))
+        n))
   (define (print-refuse who v) (assertion-violation who "si's printer does not carry this limit" v))
   (define (check-print x display?)
-    ;; main's reading against the pinned Chez (F1): print-length, print-level and print-vector-length are write's alone (Chez's
-    ;; display prints in full under them); print-radix reaches display too, where a number's digits differ
-    (let ([len (and (not display?) (print-length))] [lev (and (not display?) (print-level))] [radix (print-radix)]
-          [vlen (and (not display?) (print-vector-length))])
-      (unless (and (not len) (not lev) (eqv? radix 10) (not vlen))   ; a limit set once and no longer: no walk
+    ;; main's reading against the pinned Chez (F1): print-length and print-level are write's alone (Chez's display prints in full
+    ;; under them)
+    (let ([len (and (not display?) (print-length))] [lev (and (not display?) (print-level))])
+      (unless (and (not len) (not lev))   ; a limit set once and no longer: no walk
        (let ([seen (make-eq-hashtable)])
-        (define (radix-differs? n) (or (not display?) (not (string=? (number->string n radix) (number->string n 10)))))
         ;; without print-level a datum seen before was checked already (its length and contents are the same where it stands
         ;; again); with it every place is checked, the depth bounding the walk
         (define (first-time? x) (or lev (and (not (hashtable-ref seen x #f)) (begin (hashtable-set! seen x #t) #t))))
@@ -892,25 +917,18 @@
               [(vector? x)
                (let ([n (vector-length x)])
                  (when (and deep? (> n 0)) (print-refuse 'print-level lev))
-                 (when vlen (print-refuse 'print-vector-length vlen))
-                 (when (and len (> n len)) (print-refuse 'print-length len))
+                 (when (and len (> n len) (> (printed-count n (lambda (i) (vector-ref x i))) len)) (print-refuse 'print-length len))
                  (when (first-time? x) (vector-for-each (lambda (e) (walk e (+ depth 1))) x)))]
               [(bytevector? x)
                (let ([n (bytevector-length x)])
                  (when (and deep? (> n 0)) (print-refuse 'print-level lev))
-                 (when vlen (print-refuse 'print-vector-length vlen))   ; F2: Chez writes #2vu8(1) for (bytevector 1 1)
-                 (when (and len (> n len)) (print-refuse 'print-length len))
-                 (when (and (not (eqv? radix 10)) (exists radix-differs? (bytevector->u8-list x))) (print-refuse 'print-radix radix)))]
-              ;; scheme-display-1223: an fxvector or flvector as a vector (Chez's #3vfl(1.0) under print-vector-length; the radix reaches
-              ;; an fxvector's fixnums and every flonum)
+                 (when (and len (> n len) (> (printed-count n (lambda (i) (bytevector-u8-ref x i))) len)) (print-refuse 'print-length len)))]
+              ;; scheme-display-1223: an fxvector or flvector as a vector
               [(or (fxvector? x) (flvector? x))
                (let ([l (if (fxvector? x) (fxvector->list x) (flvector->list x))])
                  (when (and deep? (pair? l)) (print-refuse 'print-level lev))
-                 (when vlen (print-refuse 'print-vector-length vlen))
-                 (when (and len (> (length l) len)) (print-refuse 'print-length len))
-                 (when (and (not (eqv? radix 10)) (exists (lambda (n) (or (inexact? n) (radix-differs? n))) l)) (print-refuse 'print-radix radix)))]
-              [(box? x) (when (first-time? x) (walk (unbox x) (+ depth 1)))]
-              [(and (number? x) (not (eqv? radix 10)) (or (inexact? x) (radix-differs? x))) (print-refuse 'print-radix radix)])))))))
+                 (when (and len (> (length l) len) (> (printed-count (length l) (lambda (i) (list-ref l i))) len)) (print-refuse 'print-length len)))]
+              [(box? x) (when deep? (print-refuse 'print-level lev)) (when (first-time? x) (walk (unbox x) (+ depth 1)))])))))))
 ;; SMR7: Chez's cflonum operations (the User's Guide, 8.5): a cflonum is a flonum or an inexact complex number whose parts are
   ;; flonums; each operation takes cflonums only
   (define (cflonum? x) (or (flonum? x) (and (number? x) (not (real? x)) (inexact? x))))
@@ -941,11 +959,11 @@
   (define generate-procedure-source-information (make-parameter #f (lambda (x) (and x #t))))
   (define generate-interrupt-trap (make-parameter #t (lambda (x) (and x #t))))
   (define $enable-check-prelex-flags (make-parameter #f (lambda (x) (and x #t))))
-  (define (nonnegative-fixnum-param who v)
-    (make-parameter v (lambda (x) (unless (and (fixnum? x) (fx>=? x 0)) (assertion-violation who "invalid argument" x)) x)))
-  (define cp0-effort-limit (nonnegative-fixnum-param 'cp0-effort-limit 200))
-  (define cp0-score-limit (nonnegative-fixnum-param 'cp0-score-limit 20))
-  (define cp0-outer-unroll-limit (nonnegative-fixnum-param 'cp0-outer-unroll-limit 0))
+  (define (nonnegative-fixnum-param who v text)
+    (make-parameter v (lambda (x) (unless (and (fixnum? x) (fx>=? x 0)) ($assertion-violationf who text x)) x)))
+  (define cp0-effort-limit (nonnegative-fixnum-param 'cp0-effort-limit 200 "invalid limit ~s"))
+  (define cp0-score-limit (nonnegative-fixnum-param 'cp0-score-limit 20 "invalid limit ~s"))
+  (define cp0-outer-unroll-limit (nonnegative-fixnum-param 'cp0-outer-unroll-limit 0 "invalid limit ~s"))
   (define undefined-variable-warnings (make-parameter #f (lambda (x) (and x #t))))
   (define commonization-level
     (make-parameter 0 (lambda (x) (unless (and (fixnum? x) (fx<=? 0 x 9)) (assertion-violation 'commonization-level "invalid level" x)) x)))
@@ -1016,16 +1034,28 @@
     (unless (and (fixnum? start) (fixnum? end) (fx<=? 0 start end 64)) (assertion-violation 'flbit-field "invalid range" start end))
     (let ((b (make-bytevector 8))) (bytevector-ieee-double-set! b 0 x (endianness little))
       (bitwise-bit-field (bytevector-u64-ref b 0 (endianness little)) start end)))
-  (define current-eval (make-parameter (lambda (x . e) (apply eval x e))
-                                       (lambda (p) (unless (procedure? p) (assertion-violation 'current-eval "not a procedure" p)) p)))
-  (define case-sensitive (make-parameter #t (lambda (x) (and x #t))))
-  (define gensym-count (make-parameter 0 (lambda (x) (unless (and (integer? x) (exact? x) (>= x 0)) (assertion-violation 'gensym-count "invalid count" x)) x)))
+  ;; scheme-params-1224: eval calls current-eval's procedure, and read folds under (case-sensitive #f), as Chez's do
+  (define current-eval (make-parameter (case-lambda ((x) (r6-eval x (interaction-environment))) ((x e) (r6-eval x e)))
+                                       (lambda (p) (unless (procedure? p) ($assertion-violationf 'current-eval "~s is not a procedure" p)) p)))
+  (define case-sensitive (make-parameter #t (lambda (x) (let ([on (and x #t)]) ($print-check! 'case-sensitive on) on))))
+  (define gensym-count (make-parameter 0 (lambda (x) (unless (and (integer? x) (exact? x) (>= x 0)) ($assertion-violationf 'gensym-count "~s is not a nonnegative integer" x)) x)))
   (define gensym-prefix (make-parameter "g"))
-  (define pretty-line-length (nonnegative-fixnum-param 'pretty-line-length 75))
-  (define pretty-one-line-limit (nonnegative-fixnum-param 'pretty-one-line-limit 60))
-  (define pretty-initial-indent (nonnegative-fixnum-param 'pretty-initial-indent 0))
-  (define pretty-standard-indent (nonnegative-fixnum-param 'pretty-standard-indent 1))
-  (define pretty-maximum-lines (make-parameter #f))
+  ;; a gensym without a name of its own has gensym-prefix's and gensym-count's, and counts (Chez names it when its name is first asked)
+  (define gensym
+    (case-lambda
+      (() (let ([n (gensym-count)])
+            (gensym-count (+ n 1))
+            ($gensym (call-with-string-output-port (lambda (p) (display (gensym-prefix) p) (put-string p (r6-number->string n 10)))))))
+      ((x) ($gensym x))
+      ((x y) ($gensym x y))))
+  (define (positive-fixnum-param who v)
+    (make-parameter v (lambda (x) (unless (and (fixnum? x) (fx>? x 0)) ($assertion-violationf who "~s is not a positive fixnum" x)) x)))
+  (define pretty-line-length (positive-fixnum-param 'pretty-line-length 75))
+  (define pretty-one-line-limit (positive-fixnum-param 'pretty-one-line-limit 60))
+  (define pretty-initial-indent (nonnegative-fixnum-param 'pretty-initial-indent 0 "~s is not a nonnegative fixnum"))
+  (define pretty-standard-indent (nonnegative-fixnum-param 'pretty-standard-indent 1 "~s is not a nonnegative fixnum"))
+  (define pretty-maximum-lines
+    (make-parameter #f (lambda (x) (unless (or (not x) (and (fixnum? x) (fx>=? x 0))) ($assertion-violationf 'pretty-maximum-lines "~s is not a positive fixnum or #f" x)) x)))
   (define eval-syntax-expanders-when (make-parameter '(compile load eval)))
   (define collect-maximum-generation-threshold-factor (make-parameter 2))
   (define file-position (case-lambda ((p) (port-position p)) ((p pos) (set-port-position! p pos))))
@@ -1058,10 +1088,17 @@
   (define source-directories (make-parameter '(".") (lambda (x) (unless (and (list? x) (for-all string? x)) (assertion-violation 'source-directories "invalid list" x)) x)))
   (define library-directories (make-parameter '(("." . "."))))
   (define command-line-arguments (make-parameter '() (lambda (x) (unless (and (list? x) (for-all string? x)) (assertion-violation 'command-line-arguments "invalid list" x)) x)))
-  (define reset-handler (make-parameter (lambda () (exit 1)) (lambda (p) (unless (procedure? p) (assertion-violation 'reset-handler "not a procedure" p)) p)))
-  (define abort-handler (make-parameter (lambda args (exit 1)) (lambda (p) (unless (procedure? p) (assertion-violation 'abort-handler "not a procedure" p)) p)))
+  (define reset-handler (make-parameter (lambda () (exit 255)) (lambda (p) (unless (procedure? p) (assertion-violation 'reset-handler "not a procedure" p)) p)))
+  (define abort-handler (make-parameter (lambda args (exit (if (null? args) 255 (car args)))) (lambda (p) (unless (procedure? p) (assertion-violation 'abort-handler "not a procedure" p)) p)))
   (define import-notify (make-parameter #f (lambda (x) (and x #t))))
-  (define call/1cc call/cc)
+  ;; scheme-params-1224: Chez's one-shot continuation: once p has returned or its continuation was entered, entering it again raises. (p is
+  ;; not called in tail position, as Chez calls it: a loop through call/1cc grows si's stack.)
+  (define (call/1cc p)
+    (unless (procedure? p) ($assertion-violationf 'call/1cc "~s is not a procedure" p))
+    (let ([shot #f])
+      (call-with-values
+        (lambda () (call/cc (lambda (k) (p (lambda vs (when shot ($assertion-violationf #f "attempt to invoke shot one-shot continuation")) (apply k vs))))))
+        (lambda vs (set! shot #t) (apply values vs)))))
   (define-syntax exclusive-cond (syntax-rules () ((_ c ...) (cond c ...))))
   (define-syntax define-values
     (syntax-rules ()
