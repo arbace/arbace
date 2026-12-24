@@ -2571,7 +2571,7 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
     `unreachable ()`): class `:link-test`, gcc's link tests whose call gcc folds and ci's builder keeps;
   - benchmarksgame/nbody-4.c, seven `_mm_` functions: class `:intrinsics-declared`. Arbace's <xmmintrin.h> and <emmintrin.h>
     declare them only, and "a call does not link" (c/include/). Its gcc run and the base's run faulted on `atoi(argv[1])` before
-    any call.
+    any call. (One function since c-mm-1224, `_mm_rsqrt_ps`: the others have bodies.)
 - llvmi (test/llvm/check-eval-linux-amd64.edn and check-aot-linux-amd64.edn): tx-O0.ieee.fp-cmp-7 (`link_error`). Its new class
   is `:link-unresolved`; lli refuses it too ("Symbols not found"). Of llvmi's 562 modules, the 549 that do not unwind were lowered
   and linked by C's link under their ids, and only this one is refused (c-O0.synth.decl-complex taken by its row, the
@@ -36418,9 +36418,24 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   (`pack-patterns.cpp`; two patterns that share a pack, `pack-common-parameters.cpp`).
 - **An array new's initializer** gives the bound left out, `new int[]{1, 2}`; `new int[3](1, 2)` and `new char[8]("abc")` had made zeros (`new-array-init.cpp`). With a
   bound known when the program runs, `new char[n]("abc")`, g++ 15.2 makes zeros; clang++, the text ([dcl.init.string]) and we copy the string.
+- **What a template argument may read** (cpp-diff-6-1224), [expr.const]/4-5: no const double, `template <class T, int N = (int)cd>`, no volatile, and a const int that
+  a later definition initializes (`constant-arguments.cpp`). The initializer of a const int is folded, `const int n = (int)cd;`, as g++ 15.2 takes n, `-pedantic-errors` too; clang++ and
+  [expr.const]/4 do not. An array of no elements is a substitution failure in a parameter's default and in a constraint, `class = int[1 - I]`, GNU's array elsewhere;
+  `int (*)[I] = nullptr` is a default; a bound that is an expression, `T (&)[sizeof(T) * I]`, `int (*)[big(I)]`, deduces nothing (`arrays-of-no-elements.cpp`).
+- **The address of an overloaded name is its target's choice** (cpp-diff-6-1224), [over.over]: `int (*p)(int) = s;` of `int s(char)` and `template <class T> int s(T)` had been s(char).
+  `&K::t<int>`, `&K::t` of member templates are pointers to member, a template-id names no plain function, and a set that no target decides is not deduced from
+  (`member-template-address.cpp`); `decltype(&T::f)` of an overloaded f fails.
+- **A static object with bit-fields and pointers to members is constant** (cpp-diff-6-1224), and so is one with a pointer to member function: it had been filled at the program's start, after
+  what an earlier initializer read (`static-member-pointers.cpp`).
+- **An expansion over parameters before the pack**, `u<tp<pr<A, T>...>>` of `template <class A, class... T> struct tp`, matches; and `template <T... V>` of a class template's
+  `T...` has one parameter for each element (`pack-over-parameters.cpp`; of a function template too, which g++ 15.2 refuses to call and clang++ takes).
+- **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
+  argument in parentheses in the texts that its readers evaluate.
+- **A lambda in an expansion** captures the pack's element, the whole pack that an expansion of its own names, or both (`lambda-whole-pack.cpp`; g++ 15.2 has an internal error on `[a...]` there).
+  A non-member `operator co_await` is found and named, `aw` (`co-await-operator.cpp`).
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a goto out of a scope with destructors; a template argument of class type that
-holds a union, a pointer to a function or to a member, or no constant; a parameter pack of an outer pack's types, `template <T... V>` of a class template's T; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
@@ -36565,6 +36580,45 @@ C++03): `int *p = 1 - 1;` is taken, and `f(zero)` of `static const int zero = 0`
 <mangled-name> E` (`-> decltype(p + N, 1)`: `L_ZL1NE`, g++'s and clang++'s names alike), refused before. A linkage
 specification at block scope is refused in both modes ([dcl.link]; GCC's "expected unqualified-id before string constant",
 concepts/r29-linkage-block.C), where the checker had taken it.
+
+**A packed field binds a reference only as g++ binds it** (cpp-packed-ref-1224). A packed field in g++'s sense (DECL_PACKED) is a
+member packed by its own attribute, or by its class's when the class packs its type, whose type is aligned to more than a byte,
+the typedef's alignment when one is written (`typedef int al1 __attribute__((aligned(1)));` makes none). No bit-field and no
+reference is one, and `#pragma pack` makes none (abi's packed-field?). An lvalue is packed when it is such a member, or a member,
+base subobject, array element by subscript (no `*s.a`), `?:` arm, comma's right operand or prefix `++`/`--` of one
+(sema's packed-lv?, GCC's clk_packed). It is not packed past an indirection through a pointer computed (`*(s.a + 1)`,
+`(s.ap + 1)->x`) or a reference member, an assignment's result, or a cast's. Where every reference binds (init-for), a reference
+to a packed class binds it directly. A reference to a less qualified type is refused first (`const int &r = s.vi;` of a volatile
+field discards qualifiers). A const non-volatile lvalue reference or an rvalue reference binds a temporary of its value (g++'s
+need_temporary_p: `const int &r = s.i; s.i = 10;` reads the old value), an array's copied element by element; the qualifiers
+are read at every level of an array, so `for (int x : b.v)` of a `const B &b` copies it. Any other is GCC's "cannot bind packed
+field", and so is the temporary of a class not copied trivially (a copy or move constructor of its own, a virtual function or
+base; its destructor no matter, as g++ asks whether the copy is trivial: packed-copy-trivial?), in the code generator too, whose
+copy had been silent and double (main's f-p4.cpp and f-p7.cpp). An implicit member copying such a field, analyzed whether or not
+it is called, is refused where it is wanted (want-fn!), and taken when it never is; as g++ makes it, a move moves the member
+through a cast, `move(src.m)`, no packed field, and an array member is copied or moved element by element through pointers, so
+both bind it directly (implicit-src-field: a99929's w03, w04, w09c, w11b, w33, c08, c09 and c10; silent/packed-ref-move and
+-array-copy). A class whose copy constructor is deleted and whose move constructor is trivial is copied by its bytes. The same
+rule covers `static_cast` to a reference (its temporary extended as a declaration's, in constant evaluation too), with one
+exception that g++ and clang++ share: a class's field cast to a reference to its own class, or to an rvalue reference to its
+base, is the field itself (`const Q &r = static_cast<const Q &>(s.q);` binds it), while a cast to an lvalue reference to its base
+binds as a declaration does. A C-style cast of a class takes static_cast's rule (g++'s `(const Q &)s.d` a temporary, `(Q &)s.d`
+refused); `reinterpret_cast` takes the field, as g++ does, and so does a C-style cast of a scalar to a reference to its own
+type; to another scalar type, `(const unsigned &)s.d.i`, g++ makes a temporary of the converted value, where ours still binds
+the field (a99929's c05.cpp, its cure on cpp-implicit-copies-1224). A `?:` operand converted to its own class more qualified is
+bound directly (`y ? static_cast<const M &>(a.m) : a.m`, both compilers), while two packed lvalues of one type make a packed
+one. It also covers the
+range-based for's `auto &&__range`, a by-reference init-capture, and the parameter of `std::move`, `forward`, `as_const` and
+`addressof`, which the code generator folds. A temporary's member bound through a cast, `const int &r = static_cast<const L
+&>(L(x)).v;`, extends the temporary, as [class.temporary]/6 and clang++ 23 have it; g++ 15.2 destroys it at the
+full-expression's end (a99929's e8.cpp and e9.cpp). clang++ 23 binds every packed field directly and refuses none. Ours is
+g++'s, the crop's judge: main's r1.C and r2.C, its five shapes (r6.C) and a99929's findings (r3.C, r4.C, r5.C, r7.C, k1.C, k2.C,
+k4.C), as rows (test/cpp/selftest/packed/, packed-diag.sh). The code generator lays out a member `packed, aligned(4)`, which
+keeps its type's alignment, and binds its temporaries (silent/packed-ref-run, -const, -class, -xvalue, -cast and -cond, g++'s
+values; main's bound the field in silence) or refuses them (-copy, -copy-local). A member less aligned than its type it still
+refuses ("a member less aligned than its type", silent/packed-ref-temp.refused, g++'s run in its header). `decltype(take(s.i))`
+is taken still, the operand's binding not judged. diag.ae's earlier walk stays for the class copies sema does not make
+(ext/packed8.C, other/crash-4.C); a line both report counts once.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
