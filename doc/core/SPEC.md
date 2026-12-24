@@ -36507,6 +36507,13 @@ each to raise it by its own rise. Not run here: the emission of the arm64 -Os zl
 ran out of memory under 8 GiB (6.2 GB in use at the failure); the first run, and its record, is main's, with its memory:
 `bin/core-kernel asm-flat-real EXE UNIT test/core/real/zlib-example.cases DATA --native IMAGE`, IMAGE from
 `arbace.kernel.native emit UNIT IMAGE --isa arm64`.
+arm64's first line (mach-real-floor-1223) is the smallest real pair's whose image builds under 8 GiB: main's atomic-spin-1223
+`spin-leaf.arm64` (pthread_create, a thread spinning on what another writes) lowered whole into `spin-leaf.arm64.core` (86
+functions, 72,980 lines, 5.9 MB, 9.4 s), its image 91 units native and none refused (764 operations steps, all `core.trap`;
+10.3 s), run on `test/core/real/spin.cases`: 7 and status 0 as on this processor, the floor
+`91 native, 83 entered; 365 steps (core.call 108, core.call-indirect 6, core.return(ret) 4, flat.atomic-load 4, flat.atomic-store 4, flat.copy 6, flat.load 124, flat.store 109)`,
+held as `"mach-real spin-leaf.arm64.core run"`. The emptied table raises it to 54,256 steps and kinds not recorded, the image
+without bin by num.int alone (5,182 steps); the reference with a line more differs. Built as recommended, not ruled by the user.
 A case that is not equal has no floor line: its row says "no floor (the case not equal: a floor is held on an equal case alone)".
 The floor's controls run on the first case equal natively, its floor held; when none is, the run says "control skipped: no case
 equal natively (the floor's controls)" (a300's NF5; the run already fails by its rows). A first record is appended by renew
