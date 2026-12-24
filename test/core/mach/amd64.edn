@@ -24,6 +24,8 @@
          AH [RAX 8 8 :keep] CH [RCX 8 8 :keep] DH [RDX 8 8 :keep] BH [RBX 8 8 :keep]
          CS :zero DS :zero ES :zero SS :zero RIZ :zero EIZ :zero RIP :next
          ST0 [:number 0] ST1 [:number 1] ST2 [:number 2] ST3 [:number 3] ST4 [:number 4] ST5 [:number 5] ST6 [:number 6] ST7 [:number 7]}
+ ;; a register that reads 0 and still says how wide the address is: with no base, EIZ alone cuts it to 32 bits (mach-silent-1224)
+ :zeros {EIZ 32}
  :arrays {FPR [FPR0 FPR1 FPR2 FPR3 FPR4 FPR5 FPR6 FPR7]}
  :stack {:of FPR :top TOP :full FTW}
  :float {:mode {FCW 0x37F MXCSR 0x1F80} :sticky [FEX FC0 FC1 FC2 FC3 MXE] :apart [MXCSR]}
@@ -32,8 +34,8 @@
  :defs
  {;; an address: its registers of 32 bits cut the sum to 32, before the segment's base
   (sum base scale index disp) (add u64 (add u64 base (mul u64 index scale)) disp)
-  (offset base scale index disp) (if (or u64 (eq u64 (width base) 32) (eq u64 (width index) 32))
-                                   (cv u32 (sum base scale index disp)) (sum base scale index disp))
+  (cut-ea base index a) (if (or u64 (eq u64 (width base) 32) (eq u64 (width index) 32)) (cv u32 a) a)
+  (offset base scale index disp) (cut-ea base index (sum base scale index disp))
   (ea base scale index disp seg) (add u64 seg (offset base scale index disp))
 
   ;; the flags of a result R of A and B
@@ -118,8 +120,10 @@
   (bts-value T a m) (or T a m)
   (btr-value T a m) (and T a (not T m))
   (btc-value T a m) (xor T a m)
-  ;; a bit's number in a register reaches past the operand, either way: the word it is in
-  (bit-word T S p n) (add u64 p (mul i64 (shr S n (if (eq u64 (bits T) 64) 6 5)) (shr u64 (bits T) 3)))
+  ;; a bit's number in a register reaches past the operand, either way: the address of the word it is in, cut to 32 bits with the rest of it
+  ;; (mach-silent-1224: it was added after the cut, so 0xfffffffc and 4 were not 0)
+  (bit-word T S base scale index disp seg n)
+    (add u64 seg (cut-ea base index (add u64 (sum base scale index disp) (mul i64 (shr S n (if (eq u64 (bits T) 64) 6 5)) (shr u64 (bits T) 3)))))
 
   ;; products. CF and OF say that the upper half is more than the lower one's sign or 0
   (product-flags c) (seq (set CF c) (set OF c) (undef SF ZF AF PF))
@@ -823,11 +827,11 @@
   (rows [T] {"BTR16mi8" [u16] "BTR32mi8" [u32] "BTR64mi8" [u64]} [base scale index disp seg n] {:mods [lock]}
         (let a (rmw and T seq_cst (ea base scale index disp seg) (not T (one T n)))) (bit-flags T a n))
   (rows [T S] {"BT32mr" [u32 i32] "BT64mr" [u64 i64]}
-        [base scale index disp seg n] (let a (ld T (bit-word T S (ea base scale index disp seg) n))) (bit-flags T a n))
+        [base scale index disp seg n] (let a (ld T (bit-word T S base scale index disp seg n))) (bit-flags T a n))
   (rows [T S op] {"BTS32mr" [u32 i32 bts-value] "BTS64mr" [u64 i64 bts-value] "BTR32mr" [u32 i32 btr-value] "BTR64mr" [u64 i64 btr-value]
                   "BTC32mr" [u32 i32 btc-value] "BTC64mr" [u64 i64 btc-value]}
         [base scale index disp seg n]
-        (let p (bit-word T S (ea base scale index disp seg) n)) (let a (ld T p)) (st T p (op T a (one T n))) (bit-flags T a n))
+        (let p (bit-word T S base scale index disp seg n)) (let a (ld T p)) (st T p (op T a (one T n))) (bit-flags T a n))
   ;; of 0, bsf and bsr set ZF and leave their register whole as it was, as AMD's manual says; Intel's calls it undefined, and musl's qsort
   ;; reads it (CRS23-A7-B2)
   (rows [T] {"BSF16rr" [u16] "BSF32rr" [u32] "BSF64rr" [u64]} [d _ a]

@@ -41,7 +41,8 @@ runner_object() {
     && "$root/bin/ci" cirun-build --ensure \
     && arbace_tool -m arbace.c.cf2g translate "$w/prog.nodes" "$w/mod/progs/mlirobj" mlirobj arbace/progs/mlirobj
   } > "$w/log" 2>&1 || { [ -z "$o" ] || fail; cat "$w/log" >&2; return 1; }
-  cp -r "$root/.tmp/ci/go/ci" "$root/.tmp/ci/go/crt" "$root/.tmp/ci/go/emu" "$root/.tmp/ci/go/x86i" "$root/.tmp/ci/go/cix86" "$w/mod/"
+  # .tmp/ci/go read under cirun-build's lock, shared (bin/lib/atomic-build.bash; no caller holds a builder's lock)
+  . "$root/bin/lib/atomic-build.bash" && ab_read "$root/.tmp/ci/build.lock" repr-mlir cp -r "$root/.tmp/ci/go/ci" "$root/.tmp/ci/go/crt" "$root/.tmp/ci/go/emu" "$root/.tmp/ci/go/x86i" "$root/.tmp/ci/go/cix86" "$w/mod/" || return 1
   printf 'module arbace\n\ngo 1.27\n' > "$w/mod/go.mod"
   printf 'package main\n\nimport (\n\t"os"\n\n\t"arbace/progs/mlirobj"\n)\n\nfunc main() { mlirobj.Main(os.Args[1:]) }\n' > "$w/mod/runmain/main.go"
   mkdir -p "$(dirname "$obj")"

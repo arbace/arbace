@@ -106,5 +106,12 @@ st=0; wait $p3 || st=$?
 grep -q 'held' "$w/child1.log" || fail "a holder's child read the fresh cache again ($(cat "$w/child1.log"))"
 musl ensure > "$w/out.log" 2>&1; musl fresh || fail "not fresh after case 5"
 echo "musl-lock-test: a holder's child reads nothing and never waits on its parent"
+# 7. `key` in a checkout where musl is not prepared (the checkout's parts linked, no .tmp) prepares first and says this
+# checkout's key on stdout, nothing else
+tb=$root/.tmp/ci-musl/musl-1.2.6.tar.gz; [ -f "$tb" ] || tb=$cmain/.tmp/c1/musl/musl-1.2.6.tar.gz
+mkdir -p "$w/root"; for x in .git arbace bin c test; do ln -s "$root/$x" "$w/root/$x"; done
+k=$(musl key); n=$(CI_MUSL_TARBALL=$tb "$w/root/bin/lib/ci/musl" key 2> "$w/key.log") || fail "key in an unprepared checkout: $(tail -3 "$w/key.log")"
+[ -f "$w/root/.tmp/ci-musl/musl-1.2.6/obj/include/bits/alltypes.h" ] && [ "$n" = "$k" ] || fail "key in an unprepared checkout: $n, not $k"
+echo "musl-lock-test: an unprepared checkout's key is the checkout's"
 rm -rf "$w"
 echo "musl-lock-test: ok"

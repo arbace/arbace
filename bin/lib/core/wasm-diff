@@ -68,6 +68,11 @@ wd_flat() {
   local w=$1 side
   cut -f2 "$w/s/scripts.list" | sed "s#^$root/##" > "$w/flat.txt"
   rm -rf "$w/flat"
+  # $work/wasm-flat held from before the run until this shell ends, so that no other run clears the rows before they are
+  # copied (run_wasm_flat's own hold ends with its subshell); refused: the route's status is 1 and no rows are copied
+  if ! { . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$work/wasm-flat" wasm-diff > "$w/flat.log"; }; then
+    echo 1 > "$w/flat.rc"; return 0
+  fi
   (. "$root/bin/lib/core/wasm-flat"; run_wasm_flat --only "$w/flat.txt" ${WD_FLAT_NATIVE---native} ${WD_FLAT_MUTANT:+--mutant "$WD_FLAT_MUTANT"}) > "$w/flat.log" 2>&1
   echo $? > "$w/flat.rc"
   for side in eval native; do
@@ -182,11 +187,9 @@ run_wasm_diff() {
       *) echo "core-kernel wasm-diff: [--family F] [--from S] [--count N] [--batch B] [--seeds S1,S2,...] [--routes eval,managed,flat] | --kept" >&2; return 2 ;;
     esac
   done
-  # one run at a time in $w (two sharing it broke each other silently, 2026-12-24): the lock held for the run, beside $w, which the
-  # run removes; a second run fails by name with the holder's PID
-  mkdir -p "$work"; exec {lk}>>"$work/wasm-diff.lock"
-  flock -n "$lk" || { echo "   FAIL wasm-diff: $w is in use by PID $(cat "$work/wasm-diff.lock" 2>/dev/null) or its children (its lock $work/wasm-diff.lock)"; return 1; }
-  : > "$work/wasm-diff.lock"; echo "$BASHPID" >> "$work/wasm-diff.lock"
+  # one run at a time in $w (two sharing it broke each other silently, 2026-12-24): bin/lib/core/workdir-lock.bash, its lock
+  # beside $w, which the run removes; a second run fails by name with the holder's PID
+  . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" wasm-diff || return 1
   rm -rf "${w:?}"; mkdir -p "$w"; cd "$root" || return 1
   [ -z "$kept" ] || { run_wasm_diff_kept "$w"; return; }
   t0=$(date +%s)
@@ -301,8 +304,12 @@ run_wasm_diff_kept() {
     if [ "$n" -gt 0 ] && [ "$own" -gt 0 ]; then echo "   ok   wasm-diff kept: the evaluator's planted fault ($name) fails $n rows, $own of them $fam's"
     else echo "   FAIL wasm-diff kept: the evaluator's planted fault ($name) fails $n rows, $own of them $fam's"; rc=1; fi
   done <<< "$wd_plants"
-  # the lock's control: a second run while this one holds $w must fail by name, the holder's PID in its line, at once
-  n=$(CORE_KERNEL_WORK=$work timeout 60 "$root/bin/core-kernel" wasm-diff --family ctl --count 1 --routes eval 2>&1); x=$?
+  # the lock's control: a second run while this one holds $w must fail by name, the holder's PID in its line, at once. A stranger,
+  # started with WL_HELD unset: inheriting it, the second run would pass as this run's child (bin/lib/core/workdir-lock.bash) and
+  # clear $w. WD_LOCK_MUTANT=held, the control's mutant, leaves it set: the control must then fail (test/gate/workdir-lock-test.bash
+  # holds the helper's own controls)
+  local unset=(env -u WL_HELD); [ "${WD_LOCK_MUTANT:-}" != held ] || unset=()
+  n=$("${unset[@]}" env CORE_KERNEL_WORK="$work" timeout 60 "$root/bin/core-kernel" wasm-diff --family ctl --count 1 --routes eval 2>&1); x=$?
   if [ $x != 0 ] && [[ $n == *"is in use by PID $BASHPID "* ]]; then echo "   ok   wasm-diff kept: a second run beside this one fails by name (PID $BASHPID)"
   else echo "   FAIL wasm-diff kept: a second run beside this one is not refused by name (status $x: $(head -c 200 <<< "$n"))"; rc=1; fi
   echo "wasm-diff kept: $( [ $rc = 0 ] && echo passed || echo FAILED ) ($(( $(date +%s) - t0 )) s)"
