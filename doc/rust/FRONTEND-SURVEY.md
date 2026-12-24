@@ -9510,10 +9510,10 @@ rustc. The cures, each with a row that failed first and a planted fault that mus
 | a closure under `F: Cb`, `trait Cb: Fn(..)`, called as a value of unknown type | its signature by the supertraits | b146, `quiet::b1`; rf-fn-supertrait |
 | a C string's `\u{..}` and its characters past U+FFFF | their UTF-8 | `quiet::c1`; rf-c-units |
 | `b'7'` in a length was 7 | a byte's or a character's value | `quiet::c3`; rf-digit-byte |
-| a type nobody could tell went on as a type | its body refused by name where a run has no record, after the checks that have rustc's code for it | b146x; its planted fault, rf-unknown-type, is seen by no program |
+| a type nobody could tell went on as a type | its body refused by name where a run has no record, after the checks that have rustc's code for it | b146x (a program stops as "no body for twice::<..> (an expression without a type)"); no program shows its own planted fault, rf-unknown-type |
 | `offset_of!` of a field that is not there gave the offset of the one before | E0609 | silent.rs |
 | a callee without a signature was safe | refused by name | no program known that reaches it |
-| two allocations with one 32-bit hash were one | refused by name | b147x; rf-one-hash gives every one the same name |
+| two allocations with one 32-bit hash were one | the program stopped by name | b147x; rf-one-hash gives every one the same name |
 
 With them, in rust-refuse-2-1223's checks: E0793 by a field's layout, a parameter's too (heads alone were known), E0588 at any depth, E0370 of a
 `usize` and of `u64::MAX`, E0053 of a function's `unsafe`, and E0004 of `0..=usize::MAX` (no literal range ends a `usize`) and of an

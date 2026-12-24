@@ -1,4 +1,4 @@
-// expect: refused an expression without a type
+// expect: line an expression without a type
 // rust-silent-1224: the closure not given its signature (rf-fn-supertrait): what follows has no type, and the body is refused, not built
 #![no_std]
 #![no_main]
