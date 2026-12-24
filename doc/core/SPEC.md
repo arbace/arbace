@@ -38154,6 +38154,24 @@ CORE_KERNEL_REGS=loop that would tell was not made.
 
 Built as recommended, not ruled by the user.
 
+**amd64's lines (2026-12-24, at fbd9a055a7's tree; recorded from the runs' observed lines, no run repeated after the record).**
+Recorded: `random c-diff native-loop` and `llvm2-native`, `random flat-diff` of the 11 families, `random mlir-flat diff` int,
+scf and cf. No amd64 line yet, so these roads fail there by "no record" (there is no older line, and no step of the gate runs
+them): cpp-diff's three, mlir-flat diff's memref, vector, linalg and float, crt-diff, the Rust pack; the final proofs renew them,
+each run followed by `bin/core-kernel native-floor renew --rise FILE KEY` (all under bin/heavy-lock):
+
+- `bin/core-kernel cpp-diff --roads own-native,own-eval --family eh,virt,mptr,life,statics --seeds 5001-5020 --bundle 10`, then
+  the roads `clang0-native,clang0-eval,clang2-native,clang2-eval`; FILE `.tmp/core-kernel/cpp-diff/native-floor.observed` (keep the
+  first run's before the second), KEY `random cpp-diff own-native`, `... clang0-native`, `... clang2-native`.
+- `bin/core-kernel mlir-flat diff FAM 301 15 15`; FILE `.tmp/core-mlirflat/diff/FAM-301/native-floor.observed`, KEY `random
+  mlir-flat diff FAM`, FAM memref, vector, linalg, float.
+- `bin/core-kernel crt-diff --roads native --seeds 1-15 --jobs 3`; FILE `.tmp/core-kernel/crt-diff/native-floor.observed`, KEY
+  `random crt-diff native`.
+- `CORE_KERNEL_WORK=.tmp/core-kernel/llvm-native-rspack bin/core-kernel llvm-native --runtime --from .tmp/a64pack/rust-small`
+  (the main checkout's pack); FILE `native-floor.observed` of that work directory, KEY `random llvm-native rust-pack`.
+
+Not run on amd64 either: the floor controls after the records (c-diff, cpp-diff, flat-diff, crt-diff `--controls`).
+
 ## 59. Real programs' IR through the direct emission (llvm-direct-real-1223)
 
 §57's IR (clang 23.1.5 at the pin, mach-real-clang's flags; floats.c, the three spins, zlib 1.2.11 and Lua 5.4.4) taken by the
