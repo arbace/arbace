@@ -1159,6 +1159,16 @@
         uses-self (and self @self-used)]
     [[(long (count ps)) (some? rp)] (mk-region (if uses-self (into [self-v] args) args) body) (boolean uses-self)]))
 
+(defn- made-in-order
+  "Locals lbs of a fn's closes in the order their values were made in env's scope, never the map's: a LocalBinding hashes by its name, and
+  a gensym's number in it (chunk__N__auto__) is the process's history. Two locals of one value by their index, then by name, its
+  number a number."
+  [env lbs]
+  (sort-by (fn [lb] (let [b (get (:locals env) lb) n (str (:name (node lb)))]
+                      [(if (:v b) (Long/parseLong (subs (str (:v b)) 1)) -1) (long (or (:idx (node lb)) -1))
+                       (.replaceAll ^String n "[0-9]+" "") (bigint (str "0" (.replaceAll ^String n "[^0-9]+" "")))]))
+           lbs))
+
 (defn- once-cells
   "The fn of node n's closed-over values (CR9-74): [OPS ENV], ENV n's methods'. A value of an enclosing ^:once fn's cell is read
   at this fn's making (c2j copies the field when it makes the inner fn). A ^:once fn's values that compiled code may clear
@@ -1179,7 +1189,7 @@
                   (and (:onceOnly n) (not (:cell b)) (not (:self b)) (nil? (:prim b)) (:canBeCleared bn) (not (:bindingPrim bn)))
                   (let [c (fresh)] [(conj ops (mk-op [c] 'place.cell [(:v b)])) (bind e lb {:v c :cell true :once-of id})])
                   :else [ops (bind e lb b)])))
-            [[] (assoc env :fn-id id)] (keys (:closes n)))))
+            [[] (assoc env :fn-id id)] (made-in-order env (keys (:closes n))))))
 
 (defn- prim-sigs
   "A fn's methods' primitive signatures (*facts*), a descriptor a clause: a ^long or ^double parameter J or D, any other L; the
@@ -1460,6 +1470,7 @@
   runtime's) and recorded in :refused as [INDEX HEAD CLASS] (CR9-32); :refused-msgs, beside the unit, the messages."
   [root ns-sym]
   (require ns-sym)
+  @c2j-tests ; loaded before the first form is read: what loads between two forms moves RT's counter, which numbers the classes
   (let [fs (source-forms root ns-sym)
         setup (vec (keep-indexed (fn [i f] (when (setup-form? f) [i (str (first f))])) fs))
         ;; *unchecked-math* as each form saw it (CR9-66): a (set! *unchecked-math* X) changes it for the forms after it, as

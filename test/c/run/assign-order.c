@@ -254,7 +254,7 @@ static void t14(void) {
   R(gl, gl = a[P()] = V() + 2);
 }
 static void t15(void) {
-  R(b[1], b[g] = a[P()] = V());
+  R(b[1], b[g - 6] = a[P()] = V());
   R(a[1], g = 1, (a[P()] = g) + (a[P()] = V()));
   R(a[1], a[P()] = ((void)V(), g));
   R(a[1], a[P()] = *(V(), &g));

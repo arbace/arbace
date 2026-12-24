@@ -1970,8 +1970,11 @@
   "Refuses a use of NM, which the unit declares weak and does not define: C's is 0 where no unit defines it, a Rust extern's a strong
   reference, whose address rustc takes for never null (:weak-refs; SPEC §15.20). C2R_FAULT weak-ref: a strong one. And of a name
   whose symbol is not its own (:labels, an asm label's): the text would name another symbol, one no object has or, worse,
-  another's. C2R_FAULT asm-label: the C name's."
+  another's. C2R_FAULT asm-label: the C name's. And of the four functions that let a program see a floating exception
+  (fp-flags-1224): Rust's arithmetic keeps none, so their answer would be a silent 0."
   [nm]
+  (when (contains? build/flag-askers nm)
+    (machine! :symbol (str nm ", which asks for the floating exceptions: Rust's arithmetic does not keep them")))
   (when-let [l (and (not (fault? "asm-label")) (get (:labels *p*) nm))]
     (machine! :symbol (str nm " " l)))
   (when (contains? (:weak-refs *p*) nm)
@@ -2020,7 +2023,7 @@
   (every? (fn [[_ o]] (or (not= "mach.asm" (oname o)) (barrier-asm? o))) (k/all-ops [op])))
 
 
-(declare enclose read-place block-stmts value-of-region value-of-region* effect-region stmt-forms init-value fold-heads function-uses call-value*
+(declare enclose read-place block-stmts value-of-region value-of-region* effect-region stmt-forms init-value op-value* fold-heads function-uses call-value*
          const-init? bare-addrs compound-lit)
 
 (declare place-of)
@@ -2336,18 +2339,21 @@
                                         ;; (:uw: unsafe for the unions on its way alone; :um: their members, the S check's)
                                         union (assoc :unsafe true :union true :uw (boolean (or (:uw v) (not (:unsafe v)))))
                                         um? (update :um (fnil conj []) (dot '_ f))
-                                        bit (assoc :bit bit))]
+                                        bit (assoc :bit bit)
+                                        (:from v) (assoc :from (op-value* op [(:from v)])))]
                          ;; item 481's last commit: a member of a value's member (`mk(a).p.x`) no place op consumes: read, as
                          ;; a value's member is below (a place given as a value had no form: the printer's nil). C2R_FAULT
                          ;; rvalue-member: the place as the value
                          (if (and (:rvalue v) (not (fault? "rvalue-member")) (not (some place-cons (get *cons* (first (results op))))))
-                           (read-place m)
+                           (cond-> (read-place m) (:from m) (assoc :from (:from m)))
                            m))
-                       (let [m (cond-> {:p (dot (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))]
+                       (let [m (cond-> {:p (dot (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit)
+                                 ;; the member's place of the object read whole, for a held one (held-value)
+                                 (and (:from v) (seq (:chains @*f*))) (assoc :from (op-value* op [(:from v)])))]
                          ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
                          (if (some place-cons (get *cons* (first (results op))))
                            m
-                           (read-place m)))))
+                           (cond-> (read-place m) (:from m) (assoc :from (:from m)))))))
     "place.arrow" (let [[v] args
                         ;; a chain p->a->b (cstruct's one operation, its members' names its data in order: pr41750): each
                         ;; member but the last read through its pointer, a pointer itself
@@ -2568,14 +2574,20 @@
   value (arbace.c.build/plain-value's way: conversions, operations with their identity, a constant conditional, _Generic, a statement
   expression of one expression, a scalar compound literal), and the one marked :c.hold: their ids."
   [v]
-  (letfn [(yielded [r] (when-let [y (peek (region-ops r))]
+  (letfn [;; a held member's value: the commas on the way to the object it is a part of (`(f (), t).x`)
+          (part [v] (when-let [o (get *prod* v)]
+                      (case (oname o)
+                        ("place.member" "place.index") (part (first (operands o)))
+                        "scf.comma" (cons (:id (k/op-opts o)) (part (yielded (last (regions o)))))
+                        nil)))
+          (yielded [r] (when-let [y (peek (region-ops r))]
                          (case (oname y) "scf.yield" (first (operands y)) "scf.scope" (yielded (first (regions y))) nil)))
           (lit? [v] (let [o (get *prod* v)] (or (nil? o) (= "core.lit" (oname o)) (and (= "num.conv" (oname o)) (seq (operands o)) (lit? (first (operands o)))))))
           (go [v]
             (when-let [o (get *prod* v)]
               (let [id (:id (k/op-opts o)) xs (operands o)]
                 (if (:c.hold (attrs o))
-                  [id]
+                  (cons id (when (#{"place.member" "place.index"} (oname o)) (part (first xs))))
                   (case (oname o)
                     ("num.conv" "num.unary" "flat.load" "flat.addr" "flat.deref" "flat.decay" "num.part") (go (first xs))
                     ("num.arith" "flat.offset" "place.index" "place.compound-lit") (mapcat go (remove lit? xs))
@@ -2713,7 +2725,9 @@
   (let [n (count args) out (java.util.ArrayList.) xs (object-array args)
         hold (fn [i]
                (let [x (nth args i)]
-                 (cond (or (some? (:c x)) (:str x) (:fnval x)) nil
+                 (cond (or (some? (:c x)) (:str x) (:caddr x)) nil
+                       ;; a function a pointer names (`(*fp) ()`): the pointer's value
+                       (:fnval x) (let [[l v] (bind-value (dissoc x :fnval) true)] (.add out l) (aset xs i v))
                        (nil? (:e x)) (let [[ls p] (if (:p x) (hold-place x) (machine! :shape "a held operand of no value"))]
                                        (doseq [l ls] (.add out l)) (aset xs i p))
                        (and (struct-t? (:t x)) (:from x) (not (:vol (:from x))))
@@ -2732,8 +2746,9 @@
       ("core.call" "core.call-indirect" "core.builtin")
       (let [[ls xs] (hold-args op args (= n "core.call-indirect"))] (pend! sid ls) (op-value* op xs))
       ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow")
-      ;; (a value's part, `f ().x`, is a value)
-      (let [p (op-value* op args) [ls p] (if (:p p) (hold-place p) (let [[l v] (bind-value p true)] [[l] v]))] (pend! sid ls) p)
+      ;; (a value's part, `f ().x`, is a value; a part of an object read whole, `(f (), t).x`, is the object's)
+      (let [args (if (and (= n "place.index") (:p (:from (first args)))) (assoc (vec args) 0 (:from (first args))) args)
+            p0 (op-value* op args) own (when (:p (:from p0)) (:from p0)) p (or own p0) [ls p] (if (:p p) (hold-place p) (let [[l v] (bind-value p true)] [[l] v]))] (pend! sid ls) (if (and own (:e p0)) (read-place p) p))
       ("flat.store" "flat.update")
       (let [[p v] args order (:c.order (attrs op))
             pend (when (= :late order) (take-pend! (:id (k/op-opts op))))

@@ -21,6 +21,8 @@ static int s5(int x, int y) { return __builtin_add_overflow_p(x, y, g.i5); }
 static int m40(long x, long y) { return __builtin_mul_overflow_p(x, y, g.u40); }
 static int w32(long x, long y) { return __builtin_sub_overflow_p(x, y, g.i32); }
 static int w64(unsigned long x, unsigned long y) { return __builtin_add_overflow_p(x, y, g.u64); }
+static struct { enum e3 { F0, F3 = 3 } x : 3; } ge; /* narrower than its enum: an integer */
+static int e3(int x, int y) { return __builtin_add_overflow_p(x, y, ge.x); }
 _Static_assert(__builtin_add_overflow_p(20, 20, k.u5) == 1 && __builtin_add_overflow_p(20, 5, k.u5) == 0 &&
                __builtin_sub_overflow_p(-10, 7, k.i5) == 1, "the folded predicate");
 static int offset(int *p, int i) { int *r = __builtin_assume_aligned(p, 16, i++); return r == p ? i : -1; }
@@ -34,9 +36,9 @@ int main(void) {
   _Alignas(16) int x[2] = { 5, 6 };
   sprintf(s, "%d %d", x[1], offset(x + 1, 4));
   is("offset", s, "6 5");
-  sprintf(s, "%d%d %d%d%d %d%d %d%d %d%d", a5(20, 20), a5(20, 5), s5(10, 10), s5(-10, -6), s5(-10, -7), m40(1L << 20, 1L << 20),
-          m40(1L << 19, 1L << 20), w32(1L << 31, 0), w32(1L << 31, 1), w64(-1, 1), w64(-1, 0));
-  is("width", s, "10 101 10 10 10");
+  sprintf(s, "%d%d %d%d%d %d%d %d%d %d%d %d%d%d", a5(20, 20), a5(20, 5), s5(10, 10), s5(-10, -6), s5(-10, -7), m40(1L << 20, 1L << 20),
+          m40(1L << 19, 1L << 20), w32(1L << 31, 0), w32(1L << 31, 1), w64(-1, 1), w64(-1, 0), e3(3, 3), e3(3, 5), e3(0, -1));
+  is("width", s, "10 101 10 10 10 011");
   int o = __builtin_mul_overflow_p(t('a', 2), t('b', 3), t('c', 0));
   sprintf(s, "%d %s", o, tr);
   is("order", s, "0 cab");

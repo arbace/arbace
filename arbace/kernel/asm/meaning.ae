@@ -113,9 +113,12 @@
           [insn {:params (zipmap params vs) :ops ops :mods (set (:mods opts)) :body (vec body)}]))))
 
 (defn table
-  "A table's form, ready: its cells' types by name, its definitions, its rows by record in their order."
-  [{:keys [isa cells views arrays calls float stack defs rows]}]
+  "A table's form, ready: its cells' types by name, its definitions, its rows by record in their order. A key it does not read is refused."
+  [{:keys [isa cells views zeros arrays calls float stack defs rows] :as form}]
+  (when-let [k (first (remove #{:isa :cells :views :zeros :arrays :calls :float :stack :defs :rows} (keys form)))] (refuse :table "a key that nothing reads: " k))
   {:isa isa :calls calls
+   ;; registers that are always 0 and still have a width of their own, {NAME BITS} (`width`)
+   :zeros (or zeros {})
    ;; the cells that hold how floats round, {CELL THE-DEFAULT}, and those where their exceptions accrue
    :float (merge {:mode {} :sticky []} float)
    :cells (into {} (for [[t ns] cells n ns] [n t]))
@@ -275,7 +278,7 @@
                          (if (integer? n)
                            (bitmask (atom-of env 'T (first args)) n)
                            (refuse :case "not a number when the instruction is known: " (k/pr-data e))))
-        (= h 'width) (let [[c _ w :as p] (operand-place env (first args))] (cond (nil? p) 0 w w :else (first (types (get (:cells *t*) c)))))
+        (= h 'width) (let [[c _ w :as p] (operand-place env (first args))] (cond (nil? p) (get (:zeros *t*) (:loc (look env (first args))) 0) w w :else (first (types (get (:cells *t*) c)))))
         ;; one register by number: one cell, or both the zero register (arm64's 31 as XZR or WZR, which SP is not; A8's review)
         (= h 'same) (let [[a b] (map #(operand-place env %) args) zero? #(= :zero (get (:views *t*) (:loc (look env %))))]
                       (if (or (and a b (= (first a) (first b))) (and (nil? a) (nil? b) (every? zero? args))) 1 0))
@@ -465,6 +468,7 @@
                            (and (vector? x) (= 4 (count x)) (contains? (:cells t) (first x)) (#{:zero :keep} (nth x 3)))
                            (and (vector? x) (= 5 (count x)) (contains? (:cells t) (first x)) (= :box (nth x 3)) (integer? (nth x 4)))))]
         (str "view " v ": " (k/pr-data x)))
+      (for [[v w] (:zeros t) :when (not (and (= :zero (get (:views t) v)) (#{8 16 32 64} w)))] (str ":zeros: " v " " w ": no view that is :zero, or no width"))
       (for [[n cs] (:arrays t) :when (not (and (vector? cs) (seq cs) (every? #(contains? (:cells t) %) cs) (apply = (map (:cells t) cs)) (not (contains? (:cells t) n))))]
         (str "array " n ": " (k/pr-data cs)))
       (when-let [{:keys [of top full]} (:stack t)]
@@ -533,7 +537,7 @@
 (defn- fetch "The bytes at P, of the byte map :bytes where the state has one, else the whole word of :mem." [st t p]
   (if-let [m (:bytes st)]
     (let [bits (long (first (types t))) p (long p)
-          byte-at (fn [i] (let [a (+ p (long i)) b (get m a)]
+          byte-at (fn [i] (let [a (unchecked-add p (long i)) b (get m a)]
                             (cond (number? b) b (nil? b) (refuse :run "no byte at " a) :else (refuse :undefined "the byte at " a " is read, and has no defined value"))))]
      (if (< bits 128)
       (loop [i (dec (quot bits 8)) v 0]
@@ -546,9 +550,9 @@
   (if-let [m (:bytes st)]
     (if (instance? Long v)
      (let [n (quot (long (first (types t))) 8) p (long p) v (long v)]
-       (assoc st :bytes (loop [i 0 m m] (if (= i n) m (recur (inc i) (assoc m (+ p i) (bit-and 255 (bit-shift-right v (min 63 (* 8 i))))))))))
+       (assoc st :bytes (loop [i 0 m m] (if (= i n) m (recur (inc i) (assoc m (unchecked-add p i) (bit-and 255 (bit-shift-right v (min 63 (* 8 i))))))))))
     (let [v (biginteger v)]
-      (reduce (fn [st i] (assoc-in st [:bytes (+ (long p) (long i))] (.intValue (.and (.shiftRight v (int (* 8 (long i)))) (biginteger 255)))))
+      (reduce (fn [st i] (assoc-in st [:bytes (unchecked-add (long p) (long i))] (.intValue (.and (.shiftRight v (int (* 8 (long i)))) (biginteger 255)))))
               st (range (quot (long (first (types t))) 8)))))
     (assoc-in st [:mem p] (norm t v))))
 
