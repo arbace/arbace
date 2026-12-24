@@ -35645,6 +35645,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `klass:reabstract` | javaklass: no AbstractMethodError of an interface that makes a default abstract again (§49.16) | silent-link | `SlQ62=Iq.dq` |
 | `klass:abstract-super` | javaklass: a superclass's abstract method gives way to an interface's default (§49.16) | silent-link | `SlH5=Ia.dm` |
 | `jvm-world-result` | a world method found by its name and parameters alone, as before (§49.17) | silent-select | `19a 1` |
+| `jvm-world-absent` | a world method's or constructor's absent parameter class not asked, the whole program refused, as before (§49.17) | silent-select | `Class not found: Nope` |
 | `jvm-special-abstract` | invokespecial's abstract selection by javaklass alone, as before (§49.17) | silent-select | `8a java.lang.AbstractMethodError: Zsel$Mid.m()Ljava/lang/String;` |
 | `jvm-iface-public` | an invokeinterface's selection not asked whether it is public, as before (§49.17) | silent-select | `10a Low.zm` |
 | `jvm-lambda-crack` | a static handle's declaring class not asked for its access, as before (§49.17) | silent-select | `16a Hs.hs` |
@@ -36688,7 +36689,7 @@ jvm-resources-1224's, java 26's lines) that the core still answered otherwise on
   JDK has a bridge, which jrt's reflection does not list, or no method, and which is not known here, so the call is made (the
   loader's rule and b2j's). A parameter's class that is absent is NoSuchMethodError too, a constructor's also: HotSpot compares
   descriptors and loads no class for it. A LambdaMetafactory handle on a world method asks the same. No method found by the name
-  and parameters: the call as before. Control `jvm-world-result`.
+  and parameters: the call as before. Controls `jvm-world-result` and `jvm-world-absent`.
 - **An abstract method selected** (linkResolver.cpp's throw_abstract_method_error): "Receiver class R does not define or inherit an
   implementation of the resolved method 'abstract T m(P)' of interface I.", and "Selected method is ..." where a class declares
   another than the one resolved (`javaklass`'s abstract-text, on the Java forms' road too). Control `klass:abstract-text`.
