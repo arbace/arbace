@@ -249,6 +249,10 @@ struct P; fn c(p: P) { p + 1; } //~ E0369
 fn d(c: bool) -> i32 { loop { if c { break 1 } break "a" } } //~ E0308
 fn e(c: bool) -> i32 { 'a: { if c { break 'a "x" } 1 } } //~ E0308
 fn f(c: bool) -> i32 { loop { if c { break } break 1 } } //~ E0308
+fn g(c: bool) -> i32 { let x: i32 = 'a: { if c { break 'a 1; } 2; }; x } //~ E0308
+fn h(c: bool) -> i32 { 'a: { if c { break 'a 1; } let y = 2; } } //~ E0308
+fn i(c: bool) { let x = 'a: { if c { break 'a 1; } let y = 2; }; } //~ E0308
+fn j(c: bool) -> Box<dyn std::fmt::Debug> { 'a: { if c { break 'a Box::new(1); } 'b: { break 'b; } } } //~ E0308
 fn main() {}
 //# silent2-breaks-right
 // rf: bodies
@@ -258,4 +262,7 @@ fn a(c: bool, s: String) -> usize { let k = loop { if c { break "a"; } break s.a
 fn c(n: i32) -> i32 { 'o: loop { let k = loop { if n > 1 { break 'o 7; } break 2u8; }; break k as i32; } } fn d(c: bool) -> Box<dyn Debug> { loop { if c { break Box::new(1); } break Box::new("a"); } } fn e(c: bool) -> Option<i32> { let r = loop { if c { break None; } break Some(1); }; r }
 fn f(c: bool) -> i32 { let x: i32 = loop { if c { break panic!(); } if !c { return 1; } break loop { break 3; }; }; x } fn g(c: bool) -> fn(i32) -> i32 { fn p(x: i32) -> i32 { x } loop { if c { break p; } break |x| x + 1; } } fn h(v: &mut Vec<i32>) -> &mut i32 { loop { if v.len() > 1 { break &mut v[0]; } v.push(1); } }
 fn i(x: Option<i32>) -> Option<i32> { let y = 'a: { let Some(z) = x else { break 'a 0; }; z }; Some(y) } fn j(x: Result<i32, ()>) -> Result<i32, ()> { let v = loop { break x?; }; Ok(v) }
+fn k(c: bool) -> i32 { let x: i32 = 'a: { if c { break 'a 1; } return 2; }; x } fn l(c: bool) -> i32 { 'a: { if c { break 'a 1; } loop {} } } fn m(c: bool) { let x: () = 'a: { if c { break 'a; } let y = 2; }; 'b: { if c { break 'b (); } 2; } }
+fn n(c: bool) -> i32 { 'a: { if c { break 'a 1; } else { return 2; } } } fn o(c: bool) -> Option<i32> { let x = 'a: { if c { break 'a None; } break 'a Some(1); }; x } fn p(c: bool) -> i32 { 'a: { match c { true => break 'a 1, false => panic!() }; } }
+fn q(c: bool) -> i32 { 'a: { if c { break 'a 1; } drop::<i32>(return 2); } } fn r(c: bool) { let x = 'a: { if c { break 'a Default::default(); } 2; }; let y: () = x; } trait Tr {} struct Sa; impl Tr for Sa {} fn s() -> std::rc::Rc<std::cell::RefCell<dyn Tr>> { loop { break std::rc::Rc::new(std::cell::RefCell::new(Sa)); } }
 fn main() {}

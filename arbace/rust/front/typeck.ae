@@ -4249,12 +4249,19 @@
                    (let [brk (atom nil) exact (atom nil) to (break-target expected)
                          own {:label (:label e) :brk brk :to to :want expected :exact exact :block? true}
                          t (binding [*loops* (cons own *loops*)] (check-block (:block e) expected own))
-                         _ (when @brk (dv! false))]
-                     (cond (nil? @brk) t
-                           (some? @exact) (if to (broken-type exact to) (merged-type exact @brk expected))
-                           (or (:expr (:block e)) (= [:never] (shallow t))) @brk
-                           ;; (`break 'a` alone, and the end reached: ())
-                           :else (do (unify t @brk) t)))
+                         _ (when @brk (dv! false))
+                         r (cond (nil? @brk) t
+                                 (some? @exact) (if to (broken-type exact to) (merged-type exact @brk expected))
+                                 (or (:expr (:block e)) (= [:never] (shallow t))) @brk
+                                 ;; (`break 'a` alone, and the end reached: ())
+                                 :else (do (unify t @brk) t))]
+                     ;; (rust-silent-3-1224: the end reached without a value is `()`, whatever the breaks give: `'a: { if c { break 'a 1; } 2; }`)
+                     (when (and *refuse-calls* @brk (nil? (:expr (:block e))) (not= [:never] (shallow t)) (not= *fault* "rf-block-end"))
+                       (let [w (shallow r)]
+                         (cond (= unit w) nil
+                               (and (tvar? w) (= :ty (second w))) (unify w unit)
+                               :else (refuse-call! (str "E0308: mismatched types: the end of a labeled block without a value, its `break`s of type `" (print-fact-ty w) "`")))))
+                     r)
                    (check-block (:block e) expected))
           ;; queue 600d: the branches checked with try_structurally_resolve_and_adjust_for_branches' expectation (resolved before
           ;; the then branch; an unresolved variable none), so `let x = if .. { &a } else if .. { &b } ..`'s inner `if` has a type
