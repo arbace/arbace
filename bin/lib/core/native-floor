@@ -109,10 +109,13 @@ nf_hold() {
 # name order (a kinds line never falls: a kind another seed range left stays), for bin/core-kernel native-floor renew --rise.
 # A call's cut exit, core.call-indirect(cut:N/M), is held by its cause, not its name (a073's F1 on wasm-diff-2-1224): the record's
 # kind core.call-indirect(cut past T) allows it only when M > T and N = M - T, T the emitter's max-tcands as the record states it
-# (64), so a call cut below the bound, or a bound that moved, is a rise. max-site-code cuts no wasm call first (a wasm function's
-# plan takes no aggregate: 48 a candidate by site-cost, 56 with a v128's two limbs, 64 of them 3584 at most, under its 4096), so
-# it has no share here; a cut it made
-# would leave more than M - T out and fail. The observed line writes a run's cuts as (cut past M - N) when every cut gives one
+# (64), so a call cut below the bound, or a bound that moved, is a rise. max-site-code cuts first no wasm call of at most two
+# v128 parameters (a wasm function's
+# plan takes no aggregate: 48 a candidate by site-cost and 4 a limb of a wide argument, 64 for two v128 parameters, 64 of them
+# 4096 at most, its bound; wasm-diff's generator writes i32, i64, f32 and f64 parameters alone, v128 only as locals: 3072), so it
+# has no share here. A cut it made first (three v128 parameters or more, a073's M1: 72 a candidate, 56 kept of 69, cut:13/69)
+# leaves more than M - T out and fails, a false rise but a loud one. A key's second line or a line's second bound is refused by
+# name (a073's M2). The observed line writes a run's cuts as (cut past M - N) when every cut gives one
 # value, else each cut as it came (no such line can hold).
 nf_allow() {
   local fam=$1 line=$2 obs=${3:-} isa want m bad= raw t n mm past
@@ -120,7 +123,10 @@ nf_allow() {
   want=$(awk -v k="[\"random $fam\" :$isa \"" 'index($0, k) == 1 { s = substr($0, length(k) + 1); sub(/"\]$/, "", s); print s; f = 1 } END { exit !f }' "$nf_record") ||
     { echo "no record for \"random $fam\" :$isa in ${nf_record#"$root/"}"; return 1; }
   raw=$(sed -n 's/^[^(]* steps (\(.*\)).*/\1/p' <<< "${line%%; not native: *}" | tr -s ',' '\n' | sed 's/^ //; s/ [0-9]*$//' | grep .)
-  t=$(tr -s ',' '\n' <<< "$want" | sed -n 's/^ *core\.call-indirect(cut past \([0-9]*\))$/\1/p' | head -1)
+  # one line a key and one bound a line (a073's M2): a second line or a second bound is refused by name, never read by its first
+  [ "$(grep -c . <<< "$want")" = 1 ] || { echo "two lines for \"random $fam\" :$isa in ${nf_record#"$root/"}: refused"; return 1; }
+  t=$(tr -s ',' '\n' <<< "$want" | sed -n 's/^ *core\.call-indirect(cut past \([0-9]*\))$/\1/p' | LC_ALL=C sort -n | paste -sd,)
+  [[ $t != *,* ]] || { echo "two bounds (${t//,/, }) for \"random $fam\" :$isa in ${nf_record#"$root/"}: refused"; return 1; }
   if [ -n "$obs" ]; then
     past=$(sed -n 's/^core\.call-indirect(cut:\([0-9]*\)\/\([0-9]*\))$/\1 \2/p' <<< "$raw" | awk '{ print $2 - $1 }' | sort -u)
     printf '["random %s" :%s "%s"]\n' "$fam" "$isa" "$({ tr -s ',' '\n' <<< "$want" | sed 's/^ //' | grep -v '^core\.call-indirect(cut'
@@ -294,12 +300,22 @@ EOT
   printf '["random b" :%s "core.call, core.call-indirect(cut)"]\n' "$(nf_isa)" >> "$t/r.edn"
   v=$(nf_record=$t/r.edn; nf_allow b "3 native, 1 entered; 5 steps (core.call 2, core.call-indirect(cut:141/205) 3)")
   case $v in "a kind not recorded: core.call-indirect(cut:141/205) (not a cut past a recorded bound)"*) ;; *) bad+="a cut beside the bare kind: $v; " ;; esac
+  # one bound a key (a073's M2 on 310f780b17): a key on two lines (64, then 16: B2) and a line of two bounds (16 and 64: B3)
+  # each refused by name, never read by their first bound; a cut max-site-code made first (three v128 parameters, 56 of 69
+  # kept: S1, a073's M1) is a rise, the record's bound explaining none (wasm-diff's generator writes no v128 parameter)
+  printf '["random d" :%s "core.call, core.call-indirect(cut past 64)"]\n["random d" :%s "core.call, core.call-indirect(cut past 16)"]\n["random e" :%s "core.call, core.call-indirect(cut past 16), core.call-indirect(cut past 64)"]\n' "$(nf_isa)" "$(nf_isa)" "$(nf_isa)" >> "$t/r.edn"
+  v=$(nf_record=$t/r.edn; nf_allow d "3 native, 1 entered; 5 steps (core.call 2, core.call-indirect(cut:189/205) 3)")
+  case $v in "two lines for \"random d\" :$(nf_isa) in "*) ;; *) bad+="a key on two lines: $v; " ;; esac
+  v=$(nf_record=$t/r.edn; nf_allow e "3 native, 1 entered; 5 steps (core.call 2, core.call-indirect(cut:141/205) 3)")
+  case $v in "two bounds (16, 64) for \"random e\" :$(nf_isa) in "*) ;; *) bad+="a line of two bounds: $v; " ;; esac
+  v=$(nf_record=$t/r.edn; nf_allow c "3 native, 1 entered; 5 steps (core.call 2, core.call-indirect(cut:13/69) 3)")
+  case $v in "a kind not recorded: core.call-indirect(cut:13/69) (not a cut past 64)"*) ;; *) bad+="a cut of max-site-code: $v; " ;; esac
   cp "$t/r.edn" "$t/r1.edn"
   ( nf_record=$t/r.edn; nf_renew "$t/c.obs" "random c" ) > /dev/null 2>&1 && bad+="renew took a family's kind not recorded; "
   cmp -s "$t/r.edn" "$t/r1.edn" || bad+="renew changed a family's record on a rise; "
   ( nf_record=$t/r.edn; nf_renew --rise "$t/c.obs" "random c" ) > /dev/null 2>&1 || bad+="renew --rise refused a family's kinds; "
   v=$(nf_record=$t/r.edn; nf_allow c "3 native, 1 entered; 1 steps (flat.load 1)"); [ "$v" = held ] || bad+="a family's renewed kinds: $v; "
   rm -rf "$t"
-  if [ -z "$bad" ]; then echo "   ok   the floor's own verdicts: held, eight rises, four falls, a record's form, no record, a family's kinds held and not, a cut kind's other numbers held, its steps risen and a whole call cut a rise, a cut held by its cause (past the record's bound alone); renew refusing a rise but by --rise and a control's file, a family's kinds renewed only by --rise; each control held to its own rise alone"
+  if [ -z "$bad" ]; then echo "   ok   the floor's own verdicts: held, eight rises, four falls, a record's form, no record, a family's kinds held and not, a cut kind's other numbers held, its steps risen and a whole call cut a rise, a cut held by its cause (past the record's bound alone, one line and one bound a key); renew refusing a rise but by --rise and a control's file, a family's kinds renewed only by --rise; each control held to its own rise alone"
   else echo "   FAIL the floor's own verdicts: ${bad%; }"; return 1; fi
 }

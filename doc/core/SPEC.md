@@ -36278,14 +36278,20 @@ of 20 to 34 candidates that were whole (`cut:14/30`, `cut:18/34`, 155 more steps
 line held, status 0; a call of 9 candidates cut 1, or 204 of 205 left out, held too. Now the random line's kind is
 `core.call-indirect(cut past T)`, T the bound as the record states it (64, max-tcands), and nf_allow allows a run's
 `core.call-indirect(cut:N/M)` only when M > T and N = M − T; any other cut is "a kind not recorded: ... (not a cut past T)", and
-a moved bound fails because T is the record's, not the code's. max-site-code has no share on wasm: a wasm function's plan
-takes no aggregate, 48 a candidate by site-cost, 56 with a v128's two limbs, so 64 of them come to 3584 at most, under its 4096;
-a cut it made first would leave more than M − T out and fail. nf_allow's observed line writes the run's cuts as
+a moved bound fails because T is the record's, not the code's. max-site-code has no share on wasm for a call of at most two
+v128 parameters: a wasm function's plan takes no aggregate, and site-cost charges 48 a candidate and 4 a limb of a wide
+argument, 8 a v128, so with two v128 parameters 64 candidates come to 4096 at most, its bound (wasm-diff's generator writes
+i32, i64, f32 and f64 parameters alone, v128 only as locals: 3072). A cut max-site-code makes first (three v128 parameters: 72
+a candidate, 56 kept of 69, cut:13/69; a073's M1 on 310f780b17) leaves more than M − T out and fails, a false rise but a loud
+one; no generated call makes it, and nf_selftest holds it a rise. One line a key and one bound a line (a073's M2): a key's
+second line, or a line's second bound, is refused by name ("two lines for ...", "two bounds (16, 64) for ..."), never read by
+its first. nf_allow's observed line writes the run's cuts as
 `(cut past M − N)` when every cut gives one value, else each as it came (a line no record can hold). nf_selftest's rows: 141/205
 and 160/224 held; 1/9, 204/205, 14/30 and 5/70 not cuts past 64; a record with the bare kind `core.call-indirect(cut)` holds
-no cut (each failing first with the kind held by its name). The control of a run (`wasm_floor_cut`, in wasm-flat `--controls`,
+no cut (each failing first with the kind held by its name); B2 and B3 refused by name (each failing first, read by its first
+bound), and S1 a rise. The control of a run (`wasm_floor_cut`, in wasm-flat `--controls`,
 or alone `bin/core-kernel wasm-flat --floor-cut`): wasm-diff-kept.wast emitted with the emitter's own `icall-max8` (the bound
-8), every verdict the evaluator's, must fail by "not a cut past 64" (`cut:3/11`). The record's arm64 line was renewed `--rise`
+8) and run natively, must fail by "not a cut past 64" (`cut:3/11`; its floor line alone is judged, not its verdicts). The record's arm64 line was renewed `--rise`
 by name from ref 0..49's flat route (25 a script: 99 and 106 candidates). At the cure (2026-12-24, by date -u 02:59 to 03:03): the
 control not held by its cut, nf_selftest ok, `--kept` passed in 11 s, ref 0..49 on the flat route held (cut:35/99, cut:42/106) in
 74 s, and managed-wasm over the kept script alone 25 rows the evaluator's, 3 not under `wasm-copy-swap`.
