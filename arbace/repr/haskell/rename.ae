@@ -672,6 +672,7 @@
                [env (leaf sp)])
       ;; HF10-P50 (a): NPlusKPatterns' n+k (GHC.Rename.Pat's NPlusKPat): n bound, the literal's fromInteger, (>=) and (-)
       NPlusKPat (let [nl (arg v 2) nsp (lsp nl) occ (rdr-occ (lval nl))]
+                  (when-not (:patmode env) (pat-binds! occ))
                   (when-let [n (lit-name env (arg (lval (arg v 3)) 2))] (emit-on! v sp n))
                   (when-not (contains? *exts* "RebindableSyntax")
                     (emit-on! v nil (ext-name "var" "GHC.Internal.Classes" ">="))
@@ -700,6 +701,7 @@
                                  (if (true? (arg fb 4))
                                    (let [nl (arg (lval (arg fb 2)) 2) occ (rdr-occ (lval nl))
                                          b (loc-name "var" occ (lsp nl))]
+                                     (when-not (:patmode env) (pat-binds! occ))
                                      (emit-l! nl b)
                                      (assoc-in e [:l [:v occ]] b))
                                    (rn-pat e (arg fb 3)))))
@@ -715,6 +717,7 @@
                                            (not (some (fn [g] (= (:name g) fname)) (get @*genv* [(nskey "var") occ]))))
                                      e
                                      (let [b (loc-name "var" occ (lsp dd))]
+                                       (when-not (:patmode env) (pat-binds! occ))
                                        (emit-l! dd fname) (emit-l! dd b)
                                        (assoc-in e [:l [:v occ]] b)))))
                                env1 (con-fields n))
@@ -742,6 +745,11 @@
     (let [env0 (assoc env :patmode nil :l {})
           env1 (reduce (fn [e p] (rn-pat e p)) env0 pats)]
       (vec (for [[[k occ] n] (:l env1)] [occ n])))))
+
+(defn- one-binder!
+  "The statements of one rec or mdo bind a variable once (GHC-10498): `pats` their patterns"
+  [env pats]
+  (doseq [[occ n] (frequencies (mapcat #(map first (binders-of-pats env [%])) pats)) :when (> (long n) 1)] (error! "conflicting definitions for " occ)))
 
 ;;; ------------------------------------------------------------------------------------------
 ;;; Expressions
@@ -839,12 +847,17 @@
         ;; as an mdo's, and over the statements after it
         RecStmt (let [stmts (let [x (arg v 2)] (if (L? x) (lval x) x))
                       pats (vec (keep (fn [s] (let [sv (lval s)] (when (= 'BindStmt (con sv)) (arg sv 2)))) stmts))
+                      _ (one-binder! env pats)
                       env1 (reduce (fn [e [occ n]] (assoc-in e [:l [:v occ]] n)) env (binders-of-pats env pats))]
                   (sys "GHC.Internal.Control.Monad.Fix" "mfix") (sys "GHC.Internal.Base" "return") (sys "GHC.Internal.Base" ">>=")
                   (rn-stmts (assoc env1 :mdo true) stmts (fn [_] nil) (list 'MDoExpr nil))
                   (recur env1 more k [fl]))
         ParStmt (let [blocks (arg v 2)
                       envs (mapv (fn [b] (rn-stmts env (arg (if (L? b) (lval b) b) 2) identity fl)) blocks)
+                      _ (doseq [[occ n] (frequencies (for [e2 envs [[k occ :as kk] n] (:l e2) :when (and (= :v k) (not= n (get (:l env) kk)))] occ)) :when (> (long n) 1)]
+                          (error! "conflicting definitions for " occ))
+                      ;; (and one branch's statements bind a variable once: no shadowing within it)
+                      _ (doseq [b blocks] (one-binder! env (for [s (arg (if (L? b) (lval b) b) 2) :let [sv (lval s)] :when (= 'BindStmt (con sv))] (arg sv 2))))
                       merged (reduce (fn [e e2] (update e :l merge (:l e2))) env envs)]
                   (sys "GHC.Internal.Base" "return")
                   (when (> (count blocks) 1) (sys "GHC.Internal.Control.Monad.Zip" "mzip"))
@@ -911,6 +924,7 @@
                                                           BindStmt [(arg sv 2)]
                                                           [])))
                                               stmts))]
+                        (one-binder! env pats)
                         (reduce (fn [e [occ n]] (assoc-in e [:l [:v occ]] n)) env (binders-of-pats env pats)))
                       env)]
            (when (and mdo? (not (contains? *exts* "RebindableSyntax")))
@@ -1498,8 +1512,8 @@
                  (for [[n kids] all k kids :when (and (= "data" (name-ns k)) (= (name-occ k) occ))] {:name k :parent n :emit [nsp k]}))]
         (cond (and hit hiding?) (into [{:name (first hit) :parent nil :emit [nsp (first hit)]}] dcs)
               hit [{:name (first hit) :parent nil :emit [nsp (first hit)]}]
-              ;; (a constructor is no import item but as `pattern K`: GHC-35373)
-              (or hiding? (= 'IEPattern (con (let [w (arg v 2)] (if (L? w) (lval w) w))))) (vec (take 1 dcs))
+              ;; (a constructor is no import item but as `pattern K` or `data K`: GHC-35373)
+              (or hiding? ('#{IEPattern IEData} (con (let [w (arg v 2)] (if (L? w) (lval w) w))))) (vec (take 1 dcs))
               :else []))
       IEThingAll
       (if-let [[n kids] (find-top (fn [n] (and (= "tc" (name-ns n)) (= (name-occ n) occ))))]
