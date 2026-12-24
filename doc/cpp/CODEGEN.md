@@ -176,7 +176,8 @@ names are kept, clang's IR the oracle.
   them (clang numbers them so), `Ul<params>E<n>_` in an inline function's or a closure's body. Local entities are
   mangled as local names (`Z<encoding>E`, a constructor's under its C1). Generic lambdas are refused (G3).
 - **Bit-fields and unions**: the SysV layout (a bit-field never crosses its type's alignment, zero-width and unnamed
-  ones), loads and stores of the storage unit with masks and shifts (signed extraction by shifts), bit-fields in
+  ones), loads and stores of the storage unit with masks and shifts (signed extraction by shifts), a packed one of a char type across its byte by the two
+  bytes (`bits-packed`, c-silent-3-1223; a wider type's, one of an alignment of its own and one that `#pragma pack` lowers are refused by name), bit-fields in
   aggregates, constructors and copies; unions at offset 0, their first member aggregate-initialized; anonymous unions
   and structs in classes and blocks (their members named in the enclosing scope), mem-initializers of their members,
   unnamed classes and enumerations as members' types.

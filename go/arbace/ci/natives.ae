@@ -32,7 +32,9 @@
 (go/type jmpTarget (struct
     ^{:line 33 :tag (* Frame)} fr
     ^{:line 34 :tag Ctl} code
-    ^{:line 35 :tag uint64} sp))
+    ^{:line 35 :tag uint64} sp
+    ^{:tag uint64 :doc "mask is the signal mask sigsetjmp saved, when it was asked to (saved).\n"} mask
+    ^{:tag bool} saved))
 
 
 (go/type longjmpPanic (struct
@@ -44,7 +46,7 @@
 
 ^{:go/end 49} (go/method labels ^labelSet [^{:tag (* SjStmt)} s]
   (let [m (union (.-S s))]
-    (aset m (.-Code s) true)
+    (aset m (.-Code s) 0)
     ^{:line 48} m))
 
 
@@ -125,12 +127,47 @@
         (ai 0)))))
 
 
+(go/func sigsetjmp "sigsetjmp is setjmp, the signal mask saved too when its second argument is not 0, and put back when a longjmp or siglongjmp
+returns here, before it does, the signals that unblocks delivered (musl's sigsetjmp_tail; crt-fifo-1223: the mask stayed the handler's, so a
+second timeout's signal never came).
+" ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} args]
+  (let [again (.-sjResume (.-Top t))
+        r (setjmp t args)
+        j (aget (.-jmps (.-P t)) (.Load64 (.-M t) (conv uint64 (.-I (aget args 0)))))
+        s (.-Sys (.-P t))]
+    (when (and (!= j nil) (> (len args) 1))
+      (if again
+        (when (.-saved j)
+          (.SetMask s (.-mask j)))
+        (set! (values (.-mask j) (.-saved j)) (values (.Mask s) (!= (conv int32 (.-I (aget args 1))) 0)))))
+    (return r)))
+
+
 ^{:go/end 135} (go/func longjmp ^Arg [^{:tag (* Thread)} t ^{:tag (slice Arg)} args]
   (let [tok (.Load64 (.-M t) (conv uint64 (.-I (aget args 0))))
       ^{:line 129} v (bit-and (.-I (aget args 1)) 0xffffffff)]
     (set! v (conv int64 (conv int32 v)))
     (when (== v 0)
       (set! v 1))
+
+    ;; ci-setjmp-plain-1223: a jmp_buf set by a setjmp called outside a setjmp statement (through a pointer the builder does not
+    ;; name, an LLVM invoke: no SjStmt, code 0) has no statement to resume. Its frame's SjBody, when it has one for another
+    ;; setjmp, would run the body again from its entry and return into that setjmp: a wrong result, or, when nothing before the
+    ;; setjmp has an effect, the right one by chance. Such a setjmp still runs and returns 0; the longjmp to it, while its frame
+    ;; is live (on this thread's chain of callers: one that returned stays "a frame that returned", Run's), ends the program by
+    ;; name
+    (let [j (aget (.-jmps (.-P t)) tok)]
+      (when (and (!= j nil) (== (.-code j) 0))
+        (let [live false]
+          (for [fr (.-Top t)] (!= fr nil) (set! fr (.-Caller fr))
+            (when (== fr (.-fr j))
+              (set! live true)
+              (break)))
+          (when live
+            (let [nm "?"]
+              (when (!= (.-Fn (.-fr j)) nil)
+                (set! nm (.-Name (.-Fn (.-fr j)))))
+              (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg (+ "longjmp to a setjmp called outside a setjmp statement in " nm)))))))))
 
     (panic (addr (lit longjmpPanic :tok tok :val v)))))
 
@@ -144,8 +181,11 @@
 
 
 ^{:go/end 176} (go/func init []
-  (range [_ n (lit (slice string) "setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp" "__builtin_setjmp")]
+  (range [_ n (lit (slice string) "setjmp" "_setjmp" "__builtin_setjmp")]
     (aset Natives n setjmp))
+
+  (range [_ n (lit (slice string) "sigsetjmp" "__sigsetjmp")]
+    (aset Natives n sigsetjmp))
 
   (aset Natives "__arbace_goto_mark" gotoMark)
 

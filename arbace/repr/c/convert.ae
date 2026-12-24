@@ -854,7 +854,8 @@
         tspecs (ArrayList.) quals (ArrayList.) m (HashMap.) at (ArrayList.) tat (ArrayList.)
         ;; an attribute declaration of empty specifiers, `[[]];` (C23 6.7): its :c/decl-attrs [] (the print's [[]]), which a
         ;; declaration with type specifiers does not keep (an empty [[]] before them is printed as none)
-        had-attr (volatile! false)]
+        had-attr (volatile! false)
+        late-qual (volatile! false)] ; a qualifier stood after an enumeration's definition
     (when *soft-errors*
       (scspec-errors! (keep (fn [e] (case (cs e)
                                       :DeclarationSpecifiersStorage [:sc (g e :StorageClassSpecifier)]
@@ -863,7 +864,13 @@
                             els)))
     (doseq [e els]
       ;; CS140: an attribute after a type specifier stood after the type (it appertains to it, not to the declaration)
-      (let [add-attrs (fn [as] (when as (vreset! had-attr true)) (.addAll at as) (when (pos? (.size tspecs)) (.addAll tat as)))]
+      (let [add-attrs (fn [as]
+                        (when as (vreset! had-attr true))
+                        ;; c-silent-2-1223: GNU's after an enumeration's `}` are the enumeration's, but with a qualifier between them the
+                        ;; declaration's (gcc 15.2): kept with the ones before the type, where print.ae writes them
+                        (if (and @late-qual (every? #(and (seq? %) (= '__attribute__ (first %))) as))
+                          (.addAll at (- (.size at) (.size tat)) as)
+                          (do (.addAll at as) (when (pos? (.size tspecs)) (.addAll tat as)))))]
       (case (cs e)
         :DeclarationSpecifiersStorage
         (let [sc (g e :StorageClassSpecifier)]
@@ -878,7 +885,9 @@
         (let [q (g e :TypeQualifier)]
           (if (= (cs q) :TypeQualifierAttr)
             (add-attrs (attrs (g q :AttributeSpecifierList)))
-            (.add quals (qual-syms (tch (g q :Token))))))
+            (do (when (some (fn [x] (and (= (cs x) :TypeSpecifierEnum) (= (cs (g x :EnumSpecifier)) :EnumSpecifierDef))) tspecs)
+                  (vreset! late-qual true))
+                (.add quals (qual-syms (tch (g q :Token)))))))
         :DeclarationSpecifiersFunc (.put m (if (= (cs (g e :FunctionSpecifier)) :FunctionSpecifierNoreturn) :noreturn :inline) true)
         (:DeclarationSpecifiersAlignSpec :SpecifierQualifierListAlignSpec)
         (let [a (g e :AlignmentSpecifier)]
@@ -1059,11 +1068,23 @@
                    (chain (g ptl :ParameterList) :ParameterList))]
       (if (= (cs ptl) :ParameterTypeListVar) (conj ps '&) ps))))
 
-(defn- members [sdl]
-  (vec (mapcat
-         (fn [l]
-           (let [sd (g l :StructDeclaration)]
-             (case (cs sd)
+(declare dirs-at take-pragmas!)
+
+(defn- struct-decls [sdl] (mapv #(g % :StructDeclaration) (chain sdl :StructDeclarationList)))
+
+(defn- members
+  "The members' forms of the list `sdl` between the braces lb and rb. In ci's read (*include-inside*) with the pragmas among them, each a
+  c/pragma form: the main file's by offset (place-directives!), an included file's by the stream's order, as block-items' are."
+  [sdl ^PTok lb ^PTok rb]
+  (let [at-seq (fn [^long i ^long sq]
+                 (when *include-inside*
+                   (concat (filter #(and (seq? %) (= 'c/pragma (first %))) (dirs-at sdl i))
+                           (when lb (for [[_ t] (take-pragmas! (.-seq lb) sq)] (list 'c/pragma t))))))
+        ls (vec (chain sdl :StructDeclarationList))]
+  (vec (concat (mapcat
+         (fn [i l]
+           (let [sd (g l :StructDeclaration) lo (long (aget ^longs (rng sd) 0))]
+             (concat (at-seq i (if (= lo Long/MAX_VALUE) Long/MIN_VALUE lo)) (case (cs sd)
                :StructDeclarationAssert [((resolve 'arbace.repr.c.convert/static-assert-form) (g sd :StaticAssertDeclaration))]
                ;; kernel-demo K1: GNU's empty member declaration, a lone `;` among the members (the kernel's DEFINE_LOCK_GUARD_0
                ;; expands to `struct { void *lock; ; }`): no member, as gcc's tree has none (the :lines print drops the `;`, :full
@@ -1109,8 +1130,9 @@
                  (cond
                    (empty? decls) [(addm type (cond-> {} (seq sm) (assoc :c/spec sm) (seq after) (assoc :c/after-attrs after)))]
                    group [(apply list 'c/group type forms)]
-                   :else forms))))))
-         (chain sdl :StructDeclarationList))))
+                   :else forms)))))))
+         (range) ls)
+       (at-seq (count ls) (if rb (.-seq rb) Long/MIN_VALUE))))))
 
 (defn struct-form
   "A StructOrUnionSpecifier's type form (§5.4)."
@@ -1118,7 +1140,7 @@
   (let [kw (if (= (cs (g s :StructOrUnion)) :StructOrUnionUnion) 'union 'struct)
         tag (when-let [t (g s :Token)] (ident-tok t))
         f (if (= (cs s) :StructOrUnionSpecifierDef)
-            (Lv (concat [kw] (when tag [tag]) [(members (g s :StructDeclarationList))]))
+            (Lv (concat [kw] (when tag [tag]) [(members (g s :StructDeclarationList) (g s :Token2) (g s :Token3))]))
             (list kw tag))]
     (-> f (with-attrs :c/attrs (g s :AttributeSpecifierList)) (with-attrs :c/end-attrs (g s :AttributeSpecifierList2)))))
 
@@ -2375,6 +2397,10 @@
                           (cond
                             (= (nt x) "CompoundStatement")
                             (.add out [x (vec (remove #(func-injected? % (g x :Token)) (map #(g % :BlockItem) (chain (g x :BlockItemList) :BlockItemList))))])
+                            ;; c-silent-3-1223: ci's read places a pragma among a structure's or union's members (members): a #pragma pack
+                            ;; there is in force at its `}` and after it
+                            (and *include-inside* (= (nt x) "StructOrUnionSpecifier") (g x :StructDeclarationList))
+                            (.add out [(g x :StructDeclarationList) (struct-decls (g x :StructDeclarationList)) x])
                             head
                             (do (.add out [head (let [^IdentityHashMap li (cx :list-items)]
                                                   (or (.get li head)
@@ -2877,10 +2903,13 @@
                       (when-not (contains? placed-offs (:off e))
                         (refuse :split-declaration "a declaration that begins in one file and ends in another" ed)))
                   ;; after-tag 227: a main-file `_Pragma ("pack ...")` the forms hold no place for (a macro's expansion, inside a
-                  ;; declaration or an expression) would lay out the records after it unpacked, silently: refused by name
+                  ;; declaration or an expression) would lay out the records after it unpacked, silently: refused by name; so are the
+                  ;; other pragmas the checker refuses where it sees them (check.ae's pragma-pack!; c-silent-2-1223: ci ran the
+                  ;; program without them)
                   _ (doseq [e (:layer r)
                             :when (and (= "_Pragma" (:directive e)) (= main-name (:file e)) (:off e)
-                                       (re-find #"^pack\b" (pragma-operator-text e))
+                                       (re-find #"^(?:pack|weak|redefine_extname|scalar_storage_order(?!\s+(?:default|little\s*-\s*endian\b)))\b"
+                                                (pragma-operator-text e))
                                        (not (contains? placed-offs (:off e))))]
                       (refuse :pragma-operator (str "_Pragma (\"" (pragma-operator-text e) "\") where the forms hold no place for it"
                                                     " (a macro's expansion, or inside a declaration)")))]

@@ -7,7 +7,7 @@
 # Usage: test/bin/pipefail-grep-llvm-rust-test.bash
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
-root=$here; . "$here/bin/lib/tmpdir.bash"
+root=$here; . "$here/bin/lib/tmpdir.bash"; . "$here/bin/lib/core/named.bash" || exit 2  # the guard reads its list by named_list (judges-named-1223)
 T=$(mktemp -d "$TMPDIR/pipefail-grep-llvm-rust-test.XXXXXX") || exit 2
 [ -n "${KEEP:-}" ] || trap 'rm -rf "$T"' EXIT
 n=0 bad=0
@@ -25,13 +25,14 @@ eval "lr_only() { local only=\$1 id=\$2 x
 for x in 1; do
 $(line bin/lib/core/llvm-rust '^ *\[ -n "\$only" \] && ! .*&& continue$')
 echo take; done; }"
-{ echo '# programs'; echo test/rust/eval/first.rs
+{ echo '# programs'; echo test/rust/eval/first.rs; echo 'test/rust/eval/noted.rs  # a note'
   for ((i = 0; i < 5000; i++)); do echo "test/rust/synthetic/a-program-with-a-rather-long-name-$i.rs"; done; } > "$T/only"
 [ "$(lr_only "$T/only" test/rust/eval/first.rs)" = take ] && ok "llvm-rust --only: the program first of 5000 ids taken" \
   || no "llvm-rust --only: the program first of 5000 ids skipped"
 [ -z "$(lr_only "$T/only" test/rust/eval/other.rs)" ] && ok "llvm-rust --only: a program not listed skipped" \
   || no "llvm-rust --only: a program not listed taken"
 [ -z "$(lr_only "$T/only" '# programs')" ] && ok "llvm-rust --only: a comment line is no id" || no "llvm-rust --only: a comment line taken as an id"
+[ "$(lr_only "$T/only" test/rust/eval/noted.rs)" = take ] && ok "llvm-rust --only: a line with a note after # is its id (F11)" || no "llvm-rust --only: a line with a note after # skipped"
 
 echo "pipefail-grep-llvm-rust-test: $((n - bad)) of $n passed"
 [ $bad = 0 ]

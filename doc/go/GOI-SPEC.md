@@ -517,6 +517,12 @@ ignore. The annotations are never used in place of the checker's own answer: a h
 without them and a converted one with them check alike. The verification costs a comparison
 per annotation and doubles as the checker's widest test (§11.5).
 
+In a package with `:positions` a constant without its `:val` is an error too, but where its
+initializer is the literal itself, with no conversion: an integer, float, string or rune literal
+(`-1` too, a number the form writes) of the constant's kind, which its type takes unchanged. Such a
+constant needs no `:val` (hand-written and generated tables, so not written twice); one computed,
+converted or inherited does (built as recommended, not ruled by the user).
+
 ### 3.7 The checked tree
 
 The checker's output, the builder's input: a tree of maps, one per form, each with `:op`, the
@@ -650,6 +656,11 @@ makes the final forms. A source whose `:answers` is a HashMap is checked so
   jobs (their raw forms checked on demand, in dependency order); a corpus's own packages, a
   directory test's, test variants (`p [p.test]`, an external test's import of p) are sessions
   delegating to it (`arbace.repr.go.annotate/load-sessions`).
+- **Instances.** An instance of a generic type is held by a type, not by a table of the process: by the one made last among the
+  generic type and the named types and type parameters of its arguments (`types/instance-holder`), so a dropped session's types can
+  be collected, and an instance of a library's generic type with a program's own type goes with the program though the library's
+  session stays. A session kept for many programs relies on it (`arbace.kernel.cgo/go-session`: one a root, its sources as they were
+  at its first use). Not covered: an alias of a basic type (`types/kw-aliases`), which is held for ever with its package.
 
 ## 4. The builder and the nodes
 

@@ -8,7 +8,7 @@
 #          Go: arbace.kernel.flataot's translation, built by Go's toolchain into one executable a family), native-off, native-block,
 #          native-loop (the native emitter for this host's instruction set, its register allocator off, by block, by loop; flatrun --native).
 #          A road ROAD+NAME is ROAD with a planted fault, which the run must catch (a fault of that road, its status or output, never a
-#          timeout): eval+add-sub, eval+if-swap, eval+label-skip (flatrun --mutate), go+NAME and native-*+NAME (arbace.kernel.flatdiff plants)
+#          timeout; for a native road also a function the loader's check refused, flatrun's report's refused-load): eval+add-sub, eval+if-swap, eval+label-skip (flatrun --mutate), go+NAME and native-*+NAME (arbace.kernel.flatdiff plants)
 #          --kept: test/core/kernel/flat-diff-kept.txt's seeds (seed FAMILY SEED SHA256-of-the-node-text) by its roads (roads R,...: the
 #            plants among them) on this host, each seed's outcomes as pinned there (fd_pins: flatc's translation ran or refused, an
 #            image's functions emitted, steps and functions refused, a plant's catching row), then the judge's own controls (a row
@@ -26,6 +26,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/named.bash" || exit 1
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
@@ -33,10 +34,11 @@ flat_exe=$root/.tmp/core-flat/flatrun go=${ARBACE_GOROOT:-/root/tamago-go}/bin/g
 case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
 base=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel}/flat-diff
 kept_list=$root/test/core/kernel/flat-diff-kept.txt
-fams= from=0 count=20 roads=ci,eval,go,native-off,native-block,native-loop jobs=${CORE_KERNEL_JOBS:-3} keep= mode=run pack=
+. "$root/bin/lib/core/native-floor"   # nf_judge, nf_all_kinds: the kept seeds' native floors (SPEC.md §58.6)
+fams= fams_given= from=0 count=20 roads=ci,eval,go,native-off,native-block,native-loop jobs=${CORE_KERNEL_JOBS:-3} keep= mode=run pack=
 while [ $# -gt 0 ]; do
   case $1 in
-    --family) fams=$2; shift 2 ;;
+    --family) fams=$2; fams_given=1; shift 2 ;;
     --from) from=$2; shift 2 ;;
     --count) count=$2; shift 2 ;;
     --roads) roads=$2; shift 2 ;;
@@ -47,6 +49,13 @@ while [ $# -gt 0 ]; do
     *) sed -n '4,24p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 done
+# a list of roads or families that names none, or a road of none, is a usage error before any work (judges-named-1223's review, F5:
+# --roads , and --family , judged nothing and passed); a family of none fails by its name at its generator (fd_family)
+[ -n "${roads//,/}" ] || { echo "core-kernel flat-diff: --roads '$roads' names no road" >&2; exit 2; }
+for r in ${roads//,/ }; do
+  case ${r%%+*} in ci|eval|go|native-off|native-block|native-loop) ;; *) echo "core-kernel flat-diff: --roads names $r, no road (ci, eval, go, native-off, native-block, native-loop, each with +PLANT)" >&2; exit 2 ;; esac
+done
+[ -z "$fams_given" ] || [ -n "${fams//,/}" ] || { echo "core-kernel flat-diff: --family '$fams' names no family" >&2; exit 2; }
 fd_timeout_given=${FD_TIMEOUT:+1}
 export FD_TIMEOUT=${FD_TIMEOUT:-20}
 
@@ -119,7 +128,7 @@ fd_roads() {
       go) [ -x "$w/$r.exe" ] && awk -F'\t' '$3 == "ok" { print $1 "\t" $2 }' "$w/$r/translate.tsv" \
             | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$w/'"$r"'.exe" "$2"' _ ;;
       native-*) awk -F'\t' 'NR == FNR { if ($2 == "ok") ok[$1] = 1; next } ($1 in ok) { print $1 "\t" $3 }' "$w/$r/emit.tsv" "$src" \
-                  | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$flat_exe" --native "$w/'"$r"'/$1.img" "$2"' _ ;;
+                  | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$flat_exe" --native "$w/'"$r"'/$1.img" --native-report "$w/'"$r"'/$1.report" "$2"' _ ;;
     esac | sort > "$w/$r.tsv"
   done
 }
@@ -163,7 +172,29 @@ fd_judge() {
       END { for (i in want) if (!(i in got) && !(i in skip)) print r "\t" i "\tmissing: no row"
             if (ref == 0 && r !~ /\+/) print r "\t-\tnothing compared: 0 bytes of ci'"'"'s output"
             print ref + 0 > bf }' "$w/$r.tsv" >> "$w/faults.tsv"
+    fd_loader "$w" "$r" >> "$w/faults.tsv"
   done
+}
+
+# fd_loader W ROAD: the loader's check's refusals in the road's runs (flatrun --native-report's refused-load), a line each (ROAD ID
+# WHY). A native plant's: a catch (judges-named-3-1223: regs-no-reload, whose function then runs on the evaluator with ci's output),
+# its function and why, only where the same road without the plant (its report of the same seed) does not refuse that function
+# (ad027's review: a refusal of both is the road's, no plant's), else a line no catch reads. A road without a plant: a fault of that
+# road (the emitter's image refused)
+fd_loader() {
+  local w=$1 r=$2 f c id
+  case $r in
+    native-*+*) for f in "$w/$r"/*.report; do [ -f "$f" ] || continue
+        id=$(basename "$f" .report); c=$w/${r%%+*}/$id.report
+        if [ ! -f "$c" ]; then printf '%s\t%s\tno report of %s to tell a refusal of the plant'"'"'s by\n' "$r" "$id" "${r%%+*}"; continue; fi
+        awk -F'\t' -v r="$r" -v id="$id" -v cr="${r%%+*}" 'FILENAME == ARGV[1] { if ($3 == "refused-load") cl[$2] = 1; next }
+          $3 == "refused-load" { if ($2 in cl) print r "\t" id "\talso refused in " cr ", no catch: " $2 ": " $4
+                                 else print r "\t" id "\trefused by the loader'"'"'s check: " $2 ": " $4 }' "$c" "$f"
+      done ;;
+    native-*) for f in "$w/$r"/*.report; do [ -f "$f" ] || continue
+        awk -F'\t' -v r="$r" -v id="$(basename "$f" .report)" '$3 == "refused-load" { print r "\t" id "\tthe image refused by the loader'"'"'s check: " $2 ": " $4 }' "$f"
+      done ;;
+  esac
 }
 
 # fd_steps W: the native roads' operations left to the evaluator, by operation and reason: W/steps.tsv ROAD WHAT N
@@ -179,21 +210,25 @@ fd_steps() {
 # fd_plant_ok W ROAD+NAME: the plant caught: a status or an output that differs, never a row missing, a throw or a timeout (a road
 # slower is no fault of it), and no pin of the plant's (its catching row, fd_pins) other than as made
 fd_plant_ok() {
-  awk -F'\t' -v r="$2" '$1 == r && $3 ~ /^(status |output differs)/ && $3 !~ /^status timeout|, ci.s timeout/ { f = 1 }
+  awk -F'\t' -v r="$2" '$1 == r && (($3 ~ /^(status |output differs)/ && $3 !~ /^status timeout|, ci.s timeout/) || $3 ~ /^refused by the loader.s check: [^ ]*: register: /) { f = 1 }
     $1 == r && $3 ~ /^pin: / { p = 1 } END { exit !(f && !p) }' "$1/faults.tsv"
 }
 
 # fd_pins W ROADS: the kept list's pins of the roads' outcomes, each line as the run W made it (W/pins.txt, the lines to pin again when
 # the emitter or flatc changes), one a seed and road: `outcome go ID ran|refused:CLASS|error` (flatc's translation), `native ROAD ID
 # FNS STEPS REFUSED` (an image's functions emitted, its operations left to the evaluator as their steps, its functions refused whole),
-# `caught ROAD+NAME ID STATUS SHA` (a plant's row whose status or output is not ci's, never a timeout). A pinned line of these roads
+# `caught ROAD+NAME ID STATUS SHA` (a plant's row whose status or output is not ci's, never a timeout), `caught ROAD+NAME ID
+# refused-load FUNCTION WORD` (a native plant's function the loader's check refused, WORD its reason's first word, which a catch needs
+# to be register: never decode, poll, exit, map or a check not linked). A pinned line of these roads
 # not made, or a made one not pinned: a fault of its road (W/faults.tsv)
 fd_pins() {
   local w=$1 rs=$2 r
   for r in ${rs//,/ }; do
     case $r in
       *+*) [ -f "$w/$r.tsv" ] && awk -F'\t' -v r="$r" 'NR == FNR { s[$2] = $3; h[$2] = $4; next }
-             $3 != "timeout" && s[$2] != "timeout" && ($3 != s[$2] || $4 != h[$2]) { print "caught " r " " $2 " " $3 " " $4 }' "$w/ci.tsv" "$w/$r.tsv" ;;
+             $3 != "timeout" && s[$2] != "timeout" && ($3 != s[$2] || $4 != h[$2]) { print "caught " r " " $2 " " $3 " " $4 }' "$w/ci.tsv" "$w/$r.tsv"
+           case $r in native-*) for f in "$w/$r"/*.report; do [ -f "$f" ] || continue
+               awk -F'\t' -v r="$r" -v id="$(basename "$f" .report)" '$3 == "refused-load" { w = $4; sub(/:.*/, "", w); print "caught " r " " id " refused-load " $2 " " w }' "$f"; done ;; esac ;;
       go) [ -f "$w/$r/translate.tsv" ] && awk -F'\t' -v r="$r" '{ print "outcome " r " " $1 " " ($3 == "ok" ? "ran" : $3 == "refused" ? "refused:" $4 : "error") }' "$w/$r/translate.tsv" ;;
       native-*) [ -f "$w/$r/emit.tsv" ] && awk -F'\t' '$2 == "ok" { print $1 }' "$w/$r/emit.tsv" | while read -r id; do
                   awk -F'\t' -v r="$r" -v id="$id" '{ n[$3]++ } END { print "native " r " " id " " n["native"] + 0 " " n["step"] + 0 " " n["refused"] + 0 }' "$w/$r/$id.img.tsv"
@@ -212,12 +247,14 @@ fd_verdict() {
   awk -F'\t' '{ printf "   refused %s %s: %s\n", $1, $2, $3 }' "$w/refused.tsv"
   for r in ${rs//,/ }; do
     case $r in
-      *+*) if fd_plant_ok "$w" "$r"; then echo "   ok   planted $r: caught ($(awk -F'\t' -v r="$r" '$1 == r && $3 ~ /^(status |output differs)/ && $3 !~ /^status timeout|, ci.s timeout/' "$w/faults.tsv" | wc -l) programs)"
+      *+*) if fd_plant_ok "$w" "$r"; then echo "   ok   planted $r: caught ($(awk -F'\t' -v r="$r" '$1 == r && (($3 ~ /^(status |output differs)/ && $3 !~ /^status timeout|, ci.s timeout/) || $3 ~ /^refused by the loader.s check: [^ ]*: register: /)' "$w/faults.tsv" | wc -l) programs)"
            else echo "   FAIL planted $r: no program catches it but by a timeout, or a pin of its catching rows not as made"; bad=1; fi ;;
       *) ! awk -F'\t' -v r="$r" '$1 == r { f = 1 } END { exit !f }' "$w/faults.tsv" || bad=1 ;;
     esac
   done
   awk -F'\t' '$1 == "generator" { f = 1 } END { exit !f }' "$w/faults.tsv" && bad=1
+  # a run of no program judged nothing (--count 0, a list of none): a failure, whatever the roads said (judges-named-1223)
+  [ -s "$w/raised.tsv" ] || { echo "   FAIL flat-diff $3: no program judged"; bad=1; }
   echo "flat-diff $3: $(wc -l < "$w/raised.tsv") programs, roads $rs: $(awk -F'\t' '$1 !~ /\+/' "$w/faults.tsv" | wc -l) faults$(cut -f1 "$w/faults.tsv" | sort | uniq -c | awk '{ printf "%s%s %s", (s ? ", " : " ("), $2, $1; s = 1 } END { if (s) printf ")" }'); $(cat "$w"/*.ref | awk '{ s += $1 } END { print s + 0 }') bytes of ci's output compared"
   return $bad
 }
@@ -228,6 +265,9 @@ fd_family() {
   t0=$(date +%s)
   rm -rf "$w"; mkdir -p "$w/g"
   fd_tool gen "$f" "$from" "$count" "$w/g" > "$w/gen.log" || cat "$w/gen.log"
+  # the generator's seeds not raised are its faults, judged below by name; a generator that wrote no list (a family of none, a throw)
+  # judged nothing, and fails by the family's name (judges-named-1223: --family of none passed with "0 programs ... 0 faults")
+  [ -f "$w/g/list.tsv" ] || { echo "   FAIL flat-diff $f: the generator wrote no list of seeds: $(grep -v '^ *$' "$w/gen.log" | tail -1 | cut -c1-200)"; return 1; }
   fd_make "$w" "$roads" || { echo "   FAIL flat-diff $f: the roads' making failed (make.log)"; tail -3 "$w/make.log"; return 1; }
   fd_roads "$w" "$roads"
   fd_judge "$w" "$roads"; fd_steps "$w"
@@ -243,6 +283,35 @@ run_fd() {
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   for f in ${fams//,/ }; do fd_family "$f" || rc=1; done
   return $rc
+}
+
+# fd_floor W ROADS: each kept seed's run by each native road without a plant held to its line, "flat-diff ROAD ID" in
+# test/core/native-floor.edn (native-floor-1223, SPEC.md §58.6: its functions entered natively and its operations left to the
+# evaluator, by kind, as the run reports them, where the pins above count only the image's static table), then the floor's
+# controls on int-10 by native-loop, each held to its own rise with ci's output: the image of an emptied template set (a kind not
+# recorded) and of one without bin (num.int); the runs' lines in W/native-floor.observed, the controls' in its .controls
+fd_floor() {
+  local w=$1 rs=$2 r id core ref x c s fl bad=0
+  for r in ${rs//,/ }; do
+    case $r in *+*|ci|eval|go) continue ;; esac
+    for id in $(awk -F'\t' '$2 == "ok" { print $1 }' "$w/$r/emit.tsv" | LC_ALL=C sort); do
+      if fl=$(nf_judge "flat-diff $r $id" "$w/$r/$id.report" held "$w/native-floor.observed"); then echo "   ok   floor $r $id: $fl"
+      else echo "   FAIL floor $r $id: $fl"; bad=1; fi
+    done
+  done
+  case ",$rs," in *,native-loop,*) ;; *) return $bad ;; esac
+  id=int-10 core=$(awk -F'\t' '$1 == "int-10" { print $3 }' "$w/raised.tsv") ref=$(awk -F'\t' '$2 == "int-10" { print $3 " " $4 }' "$w/ci.tsv")
+  for x in "empty|rose:empty|$(nf_all_kinds)" "without-bin|rose:without:num.int|bin"; do
+    IFS='|' read -r c fw k <<< "$x"; mkdir -p "$w/floor-$c"
+    arbace_tool -m arbace.kernel.native emit "$core" "$w/floor-$c/$id.img" --isa "$isa" --regs loop --without "$k" > "$w/floor-$c/emit.log" 2>&1 < /dev/null ||
+      { echo "   FAIL floor control native-$c $id: no image: $(tail -1 "$w/floor-$c/emit.log")"; bad=1; continue; }
+    s=$(fd_one "floor-$c" "$id" "$flat_exe" --native "$w/floor-$c/$id.img" --native-report "$w/floor-$c/$id.report" "$core" | cut -f3,4 | tr '\t' ' ')
+    if [ "$s" != "$ref" ]; then echo "   FAIL floor control native-$c $id: the run's status and output $s, ci's $ref"; bad=1
+    elif fl=$(nf_judge "flat-diff native-loop $id" "$w/floor-$c/$id.report" "$fw" "$w/native-floor.observed.controls"); then
+      echo "   ok   floor control native-$c $id: ci's output, the floor risen: $fl"
+    else echo "   FAIL floor control native-$c $id: ci's output, the floor not $fw: $fl"; bad=1; fi
+  done
+  return $bad
 }
 
 # fd_judge_controls W ROADS: the judge's own controls over the kept run W (whose roads without a plant passed): each a copy of its rows
@@ -307,6 +376,7 @@ run_kept() {
   fd_roads "$w" "$rs"; fd_judge "$w" "$rs"; fd_pins "$w" "$rs"
   fd_verdict "$w" "$rs" kept || rc=1
   fd_judge_controls "$w" "$rs" || rc=1
+  fd_floor "$w" "$rs" || rc=1
   rm -rf "$w"/native-*/*.img "$w"/go*/ "$w"/go*.exe
   echo "flat-diff kept: $( [ $rc = 0 ] && echo passed || echo FAILED ) ($(( $(date +%s) - t0 )) s)"
   return $rc

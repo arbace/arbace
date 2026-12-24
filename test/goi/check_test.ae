@@ -128,6 +128,73 @@
         (is (empty? errors) (pr-str errors))
         (is (= want trees))))))
 
+;;; A session's types end with it (goi-instances-1223)
+
+(defn- instances-seen
+  "A package with a generic type and three uses of it, two of one instance, checked in a session of its own: whether one argument list
+  gives one instance, and weak references to the generic type's data and to an instance's."
+  []
+  (let [s (gc/session (constantly nil))
+        src (gc/forms-source (gc/read-string-forms
+                               (str "(go/package main :path \"main\") (go/file \"g.go\" :imports []) (go/type List :type-params [T] (struct ^T head))"
+                                    "(go/var ^{:tag (List int)} a) (go/var ^{:tag (List int)} b) (go/var ^{:tag (List string)} c) (go/func main [])"))
+                             {:goos "tamago" :goarch "amd64" :goamd64 "v1"})
+        pkg (binding [e/*pkg* (volatile! {:path "main"})] (gc/check-src s src))
+        names (into {} (:names (e/o pkg :scope)))
+        [a b c] (map #(e/o (get names %) :type) ["a" "b" "c"])
+        weak (fn [ty] (java.lang.ref.WeakReference. (nth ty 1)))]
+    {:errors (:errors (e/o pkg :result)) :one (= a b) :two (not= a c)
+     :generic (weak (:origin (t/info a))) :instance (weak a)}))
+
+(deftest instances-end-with-their-session
+  (let [{:keys [errors one two ^java.lang.ref.WeakReference generic ^java.lang.ref.WeakReference instance]} (instances-seen)]
+    (is (empty? errors) (pr-str errors))
+    (is one "one argument list, one instance")
+    (is two "two argument lists, two instances")
+    (dotimes [_ 5] (System/gc))
+    ;; (the data itself is not printed: it holds itself)
+    (is (= :gone (if (.get generic) :held :gone)) "the generic type is held after its session is dropped")
+    (is (= :gone (if (.get instance) :held :gone)) "its instance is held after its session is dropped")))
+
+(def ^:private go-config {:goos "tamago" :goarch "amd64" :goamd64 "v1"})
+
+(defn- source [^String path text]
+  (assoc (gc/forms-source (gc/read-string-forms text) go-config) :path path))
+
+(def ^:private library-session
+  "A session whose one package, lib, has a generic type, a generic function and an instance of its own."
+  (delay (gc/session (fn [path _]
+                       (when (= "lib" path)
+                         (source "lib" (str "(go/package lib :path \"lib\") (go/file \"l.go\" :imports []) (go/type Box :type-params [T] (struct ^T Head))"
+                                            "(go/func Of :type-params [T] ^{:tag (* (Box T))} [^T x] (addr (lit (Box T) x))) (go/var ^{:tag (Box string)} Own)")))))))
+
+(defn- library-user
+  "A program over the library checked in the shared session: lib's generic type with a type of the program's own, inside other types
+  and through a type parameter too, and with int. Its errors, its int instance, and weak references to what must end with it."
+  [n]
+  (let [src (source "main" (str "(go/package main :path \"main\") (go/file \"g.go\" :imports [[lib \"lib\"]]) (go/type Mine (struct ^int n))"
+                                "(go/type Gen :type-params [T] (struct ^{:tag (lib/Box T)} b))"
+                                "(go/var ^{:tag (lib/Box Mine)} a) (go/var ^{:tag (lib/Box int)} b) (go/var ^{:tag (Gen string)} c)"
+                                "(go/var ^{:tag (lib/Box (map string (* (lib/Box Mine))))} d) (go/var ^{:tag (lib/Box (func [] []))} e)"
+                                "(go/var ^{:tag (lib/Box (func [(struct)] [Mine]))} g) (go/func main [] (println (.-Head (lib/Of (lit Mine " n "))))"
+                                "(println (.-Head lib/Own)))"))
+        pkg (binding [e/*pkg* (volatile! {:path "main"})] (gc/check-src @library-session src))
+        names (into {} (:names (e/o pkg :scope)))
+        ty (fn [nm] (e/o (get names nm) :type))
+        weak (fn [t] (java.lang.ref.WeakReference. (nth t 1)))]
+    {:errors (mapv :msg (:errors (e/o pkg :result))) :int (ty "b") :generic (:origin (t/info (ty "a")))
+     :weak {"the program's type" (weak (ty "Mine")) "its instance" (weak (ty "a")) "one with it inside" (weak (ty "d"))
+            "its generic type" (weak (ty "Gen")) "the type parameter" (weak (first (:tparams (t/info (ty "Gen")))))}}))
+
+(deftest a-program-ends-though-its-library-stays
+  (let [rs (mapv library-user [1 2])]
+    (is (= [[] []] (map :errors rs)))
+    (is (apply = (map :int rs)) "the library's generic type with int: one instance for both programs")
+    (is (apply = (map :generic rs)) "the library is checked once")
+    (dotimes [_ 5] (System/gc))
+    (doseq [r rs [what ^java.lang.ref.WeakReference w] (:weak r)]
+      (is (= :gone (if (.get w) :held :gone)) (str what " is held by the library's session")))))
+
 ;;; Build constraints (go/build's goodOSArchFile, matchTag and shouldBuild; review 1111, #2)
 
 (deftest build-constraints

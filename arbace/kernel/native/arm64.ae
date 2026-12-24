@@ -335,12 +335,13 @@
     (ins! (list 'fmov (D d) (X 16)))
     (deflabel! done)))
 
-(defn- ^:exe f32-move!
+(defn- f32-move!
   "The float r moved between its 32 bits and the double a slot holds, into d (r itself when own), as amd64's f32-conv!: fcvt, or for
   a NaN crt's F32ToF64 (widen) or F64ToF32 by its bits in x16 and x17 (its sign, the exponent's ones and its payload: narrowed, its top
-  23 bits, the quiet bit when they are 0), a signaling one kept signaling. An executable's alone (an image's NaN is the
-  step): a load, a store and an argument in memory are gcc's ldr s and str s, which keep the bits; a conversion or an
-  operation of the program is fcvt, the machine's (CR12-P65)."
+  23 bits, the quiet bit when they are 0), a signaling one kept signaling. An executable's (an image's load's or store's NaN is
+  the step): a load, a store and an argument in memory are gcc's ldr s and str s, which keep the bits; a conversion or an
+  operation of the program is fcvt, the machine's (CR12-P65). And an image's argument in memory, ci's storeArg (scalar-arg!;
+  native-calls-1223: before it the NaN was the call's step)."
   [widen d r]
   (let [nan (label!) done (label!)]
     (ins! (if widen (list 'fcmp (S r) (S r)) (list 'fcmp (D r) (D r))))
@@ -768,6 +769,11 @@
         (when down (release! dr))))))
 
 
+(defn- fcmp-mn
+  "The instruction of a comparison h: an executable's < <= > >= is fcmpe, invalid for a quiet NaN too, as amd64's comisd; == and !=
+  fcmp, and an image's every one (the evaluator raises none there)."
+  [h]
+  (if (and *exe* (not (#{'== '!=} h))) 'fcmpe 'fcmp))
 (def ^:private fcmp-conds '{== "eq" != "ne" < "mi" <= "ls" > "gt" >= "ge"})
 (def ^:private fbin-ops '{crt/FAdd fadd crt/FSub fsub crt/FMul fmul crt/FDiv fdiv})
 
@@ -2226,6 +2232,14 @@
         (= h 'math/Float64frombits) (let [v (gen (first as) e env)]
                                       (when-not (:c v) (refuse "native" nil "math/Float64frombits of a value"))
                                       {:fc (.longValue ^Number (:c v)) :t :f64})
+        ;; a conversion of the program (r32): fcvt quiets a signaling NaN and raises invalid, as crt's FConv32; an image's
+        ;; NaN is the step, the evaluator's flag
+        (= h 'crt/FConv32)
+        (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
+          (nan-check! (D r))
+          (ins! (list 'fcvt (S d) (D r)))
+          (ins! (list 'fcvt (D d) (S d)))
+          {:d d :t :f64 :own true})
         (#{'crt/F32ToF64 'crt/F64ToF32} h)
         (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
           (nan-check! (FR v))
@@ -2276,8 +2290,8 @@
               b (gen (second as) e env)
               d (alloc!)]
           (if (and (:c b) (zero? (:c b)))
-            (ins! (list 'fcmp (D (first ra)) (imm 0)))
-            (let [rb (freg! b)] (ins! (list 'fcmp (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
+            (ins! (list (fcmp-mn h) (D (first ra)) (imm 0)))
+            (let [rb (freg! b)] (ins! (list (fcmp-mn h) (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
           (ffree-rest! -1 [ra])
           (ins! (list 'cset (X d) (symbol (fcmp-conds h))))
           {:r d :t :bool :own true})
@@ -2601,8 +2615,9 @@
 
 (defn- scalar-arg!
   "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off: an integer's low width bytes, a double's
-  bits, a double rounded to a float (a NaN's the slow path: crt's F64ToF32 keeps its bits; an executable's by f32-move!); the window's check, else the slow
-  label. emit --scalar-half stores an integer's low half, --smem-fcvt converts a NaN too (controls)."
+  bits, a double rounded to a float by f32-move! (a NaN by crt's F64ToF32's bits, a signaling one kept signaling: before
+  native-calls-1223 an image's NaN was the slow path, the call its step); the window's check, else the slow label. emit
+  --scalar-half stores an integer's low half, --smem-fcvt converts a NaN by fcvt too, which quiets a signaling one (controls)."
   [a off {:keys [w f]} t3]
   (let [g (alloc!) w2 (if (and (:scalar-half *abi-mutants*) (> w 1)) (quot w 2) w)]
     (add-imm! g t3 off)
@@ -2612,11 +2627,9 @@
         (let [d (falloc!)]
           (fslot! 'ldr d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
           (if (= 4 w)
-            (do (if *exe*
-                  (f32-move! false d d)
-                  (do (ins! (list 'fcmp (D d) (D d)))
-                      (when-not (:smem-fcvt *abi-mutants*) (bcond! "vs" (slow-label!)))
-                      (ins! (list 'fcvt (S d) (D d)))))
+            (do (if (and (not *exe*) (:smem-fcvt *abi-mutants*))
+                  (ins! (list 'fcvt (S d) (D d)))
+                  (f32-move! false d d))
                 (ins! (list 'str (S d) (mem (X hp) (imm 0)))))
             (ins! (list 'str (D d) (mem (X hp) (imm 0)))))
           (frelease! d))
@@ -2865,8 +2878,8 @@
       (fexpr? a {})
       (let [ra (freg! (gen a e {})) vb (gen b e {})]
         (if (and (:c vb) (zero? (:c vb)))
-          (ins! (list 'fcmp (D (first ra)) (imm 0)))
-          (let [rb (freg! vb)] (ins! (list 'fcmp (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
+          (ins! (list (fcmp-mn h) (D (first ra)) (imm 0)))
+          (let [rb (freg! vb)] (ins! (list (fcmp-mn h) (D (first ra)) (D (first rb)))) (ffree-rest! -1 [rb])))
         (ffree-rest! -1 [ra])
         ;; mi (less) by the carry, which only less leaves clear: its negation hs is a template's branch
         [(if (= h '<) "lo" (fcmp-conds h))])

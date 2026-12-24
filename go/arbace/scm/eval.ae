@@ -12,7 +12,7 @@
 (in-ns 'go.arbace.scm)
 
 (go/file "eval.go"
-  :imports [[os "os"] [debug "runtime/debug"] [strconv "strconv"]])
+  :imports [[fmt "fmt"] [os "os"] [debug "runtime/debug"] [strconv "strconv"]])
 
 (go/type Env "Env is a lexical frame: the values of a lambda's parameters or of a letrec's variables.\n"
   (struct ^{:tag (slice any)} V ^{:tag (* Env)} Up))
@@ -102,7 +102,11 @@ of locations, psyntax's primitive locations, and the barriers of nested runs (in
 (go/func single "single raises Chez's error when v, delivered to a single-value context, is not one value.\n" [^any v]
   (let [(values vs ok) (assert (* Values) v)]
     (when (and ok (!= (len (.-V vs)) 1))
-      (Violation CondAssertion "" (+ "returned " (strconv/Itoa (len (.-V vs))) " values to single value return context")))))
+      ;; Chez's message is made before the condition, the count in its text, and a &format part beside it (ports-look.chez G19,
+      ;; complex.sps at the pin; scheme-ports-1223)
+      (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondAssertion) (MakeSimple CondFormat)
+        (MakeSimple CondMessage (Str (+ "returned " (strconv/Itoa (len (.-V vs))) " values to single value return context")))
+        (MakeSimple CondIrritants Null))))))))
 
 (go/method resume "resume delivers v to frame k (already popped).\n" [^{:tag (* M)} m ^{:tag (* K)} k ^any v] :results [any bool]
   (when (!= (.-Kind k) kSeq)
@@ -253,6 +257,34 @@ owns, is pending (not done). start begins the run.\n"
       (set! (.-n m) sn)
       (set! (.-e m) se)
       r)))
+
+(go/method WindBack "WindBack winds the machine back to wind list w by nested runs (WindTo): a Go caller's recovery from a raise
+(formatCondition, SFR1). An after thunk that raises where no handler takes it (its wind's handlers, the formatter's: none) is
+passed over as the formatter's own raise was, and the winding goes on from the next one (SFW1): a report never ends in a panic.\n"
+  [^{:tag (* M)} m ^{:tag (* Wind)} w]
+  (let [sn (.-n m) se (.-e m) sh (.-H m)]
+    (while (!= (.-W m) w)
+      (watchdogTick)
+      (.windBackOnce m w sh))
+    (set! (.-n m) sn)
+    (set! (.-e m) se)
+    (set! (.-H m) sh)))
+
+(go/method windBackOnce "windBackOnce is one nested run of WindBack's: a raise out of it recovered, the machine's k and H restored.\n"
+  [^{:tag (* M)} m ^{:tag (* Wind)} w ^{:tag (* Hs)} h]
+  (let [sk (.-k m)
+        b (addr (lit K :Next sk :Kind kBarrier))]
+    (defer ((fn []
+             (let [r (recover)]
+               (when (!= r nil)
+                 (let [(values _ u) (assert (* Uncaught) r)
+                       (values _ ra) (assert (* Raise) r)]
+                   (when (not (or u ra))
+                     (panic r))
+                   (set! (.-k m) sk)
+                   (set! (.-H m) h)))))))
+    (set! (.-k m) b)
+    (.drive m b (fn [] :results [any bool] (return (.WindTo m w))))))
 
 (go/method Eval "Eval compiles core form x and runs it.\n" ^any [^{:tag (* M)} m ^any x]
   (.Exec m (.Compile m x) nil))
@@ -440,6 +472,16 @@ minus itself; for a non-continuable raise, its return raises a &non-continuable 
 continuable one, its value is the raise's.\n"
   [^{:tag (* M)} m ^any obj ^bool continuable] :results [any bool]
   (let [h (.-H m)]
+    ;; scheme-format-1223 (A2, sfmt-review.chez, sfmt-cure.chez): a warning raised with no handler is Chez's default handler's: its
+    ;; report on stderr, and the raise returns; a non-continuable one's return then raises &non-continuable, uncaught
+    (when (and (== h nil) (IsCondition obj) (!= (CondPart obj CondWarning) nil) (== (CondPart obj CondSerious) nil))
+      (FlushAll)
+      (let [s (ConditionMessage obj)]
+        (FlushAll) ; SFR1: what a formatter wrote, before the report
+        (fmt/Fprintln os/Stderr s))
+      (when (not continuable)
+        (panic (addr (lit Uncaught :Obj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondNonContinuable))))))))
+      (return Unspec true))
     (when (== h nil)
       (panic (addr (lit Uncaught :Obj obj))))
     (if continuable
@@ -465,7 +507,7 @@ continuable one, its value is the raise's.\n"
   (set! (.-primLocCache m) (make (map (* Symbol) any))))
 
 (go/func Undefined "Undefined raises Chez's error for a reference to unbound variable s.\n" [^any s]
-  (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondUndefined) (MakeSimple CondWho s)
+  (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondUndefined) (MakeSimple CondFormat) (MakeSimple CondWho s)
                                         (MakeSimple CondMessage (Str "variable ~s is not bound")) (MakeSimple CondIrritants (List s)))))))
 
 ;; ---------------------------------------------------------------------------------------
@@ -498,7 +540,7 @@ continuable one, its value is the raise's.\n"
 (go/method Ev ^any [^{:tag (* RefChk)} n ^{:tag (* Env)} e]
   (let [v (aget (.-V (up e (.-D n))) (.-I n))]
     (when (== v (conv any Unbound))
-      (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondAssertion)
+      (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondAssertion) (MakeSimple CondFormat)
                                             (MakeSimple CondMessage (Str "attempt to reference undefined variable ~s"))
                                             (MakeSimple CondIrritants (List (.-Name n))))))))
     v))

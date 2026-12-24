@@ -230,7 +230,7 @@ which is what CS23 (a) compares with cemit (on the files cemit prints).
 |---|---|
 | the first argument | the file's base name, as written to disk by the printer |
 | `:std` | `:c89` `:c99` `:c11` `:c17` `:c23`, or GNU's `:gnu89` ... `:gnu23` (CS3 (a)): the standard the file is read and checked at, from its corpus' action (§15.3) |
-| `:args` | the reference's options that change the read or the program (`-D`, `-U`, `-I`, `-include`, `-fpermissive`, `-funsigned-char`, `-fwrapv`...), verbatim, in order; absent when none |
+| `:args` | the reference's options that change the read or the program (`-D`, `-U`, `-I`, `-fpermissive`, `-funsigned-char`, `-fwrapv`..., the allow-list's modelled ones, §12.3), in order, the last of one variable alone; absent when none |
 | `:name` | the path the namespace came from, when it is not NAME's plain image (§4.1) |
 | `:host` | the digest of the host data the read used (§9.1: the reference's predefined macros, include paths and `__has_*` answers), so a read is reproducible from its record |
 | `:positions` | `:full` when the unit was read in mode `:full` (§10.2); absent for `:lines` |
@@ -344,6 +344,20 @@ definition beside a plain one is refused too. Any declaration of the file makes 
 as well. The object taken gives the symbol its size, so another file's `extern long wk[]` reads all of it. A call of an
 `always_inline` function gcc emits no body of takes the file's own body, its address the symbol's function. An inline definition
 under a library builtin's name (`toupper`, not `random`) is emitted: gcc's own declaration of it is not inline.
+
+**The link's order** (c-static-order-1223; main's ruling, built as recommended, not ruled by the user). Both links (`link-text`,
+`build-program-direct`) keep the objects they take in a LinkedHashMap in the link's order, each symbol where its first candidate is
+(`link-objects`), so the objects' statics are numbered and their initializers run in that order: a HashMap's order numbered them,
+and a presized `putAll` (672cd99d6c) moved cross.c's `arena` from static 1 to 4. The aliases are resolved in the link's order too
+(`link-aliases!`, by each candidate's unit and place), so a file's own object the link keeps for an alias, where another file's
+definition takes the name, is numbered as the link meets its alias. The functions the link takes (`chosen`, new-prog's) stay a
+HashMap, emitted and numbered in its order, and so are the aliases' own symbols (an object alias's static): it is filled by `.put`
+alone and never presized, so its order is deterministic for one program (a HashMap's order hangs on its keys, the largest size it
+reached and the order of the keys a bucket holds), the same in both links and in every run. Core-bound's sources part guards them:
+cross.c, statics-order.c and statics-alias-b.c with -a.c built again by ci's builder against their node programs byte for byte
+(through `link-text`), and statics-order.c and the alias pair with musl by both links, their texts required equal
+(`CI_LINK_CHECK=1`, which holds `build-program-direct` to `link-text`). `chosen` becomes the link's order when those records are
+renewed for another reason.
 
 An alias is a symbol of its own file at its target's place there, as in ELF: where the link takes another file's definition for a
 weak target, the file's own body or object is kept for the alias (`alias-target!`), so `f` is the other file's and its alias this
@@ -664,8 +678,18 @@ name, or in the specifiers and after the name) ci takes the last as attrs-of lis
 `destructor` or `section` in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`,
 gcc gives f the alias), "the attribute alias in the parentheses around a function's declarator" (test/c/judge/refused-277/).
 An attribute of the declaration after a `*` next to the name (`extern int *__attribute__((alias("x"))) p;`) is the declaration's
-since 870's review F1. **Kept and printed, but ignored by ci without a word:** `aligned` and `vector_size` on a bare type name;
-`aligned` on a nameless bit-field (gcc moves the next member past it). ci also accepts two programs gcc refuses: an array element
+since 870's review F1. **Without a name** (c-silent-2-1223; read, printed and dropped before): `aligned` and `vector_size` on a type name
+are the whole type's, a pointer's and an array's too, the last of several `aligned` counting, a lower one than the type's own as well;
+`aligned` on a nameless bit-field moves it and what follows it, the structure's alignment left, and on any bit-field a lower
+alignment than its type's is the field's (test/c/run/aligned-names.c). An enumeration's `aligned` straight after its `}` is ignored, as in gcc, in a type name, a
+typedef, a member and a variable alike; before the type, after a qualifier that follows the `}` or after the declarator it counts; the same
+for each of a list of declarators. C23's spelling after any specifiers is their type's (post-aligned): `int [[gnu::aligned(16)]] *p, i;` aligns i and what p points to, never p, a function's result
+too; the declaration's own `aligned` replaces a typedef's or raises a member's; none counts beside an enumeration's `packed` that packs, and `[[gnu::packed]]` there is ignored. An attribute before `struct` in a declaration without a declarator is ignored, as in gcc. After a
+structure's or a union's `}` C23's spelling aligns a variant of the type alone (`struct { char a; } [[gnu::aligned(8)]]` has size 1 and alignment 8, its tag 1),
+and `[[gnu::packed]]` is ignored (c-silent-3-1223, test/c/run/attributes-after-body.c; both were taken as GNU's). A
+union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
+that an `aligned` precedes (`aligned(8), packed`) is dropped, as in gcc, which warns; before the `aligned` it packs. A type name may begin with an attribute wherever
+one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. ci also accepts two programs gcc refuses: an array element
 aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
@@ -949,6 +973,22 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
   value whatever the object's storage: an automatic one's, whose frame is not there when the initializer runs, is built in a static of
   its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
   initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
+
+**An initializer that calls a library function or reads another object runs after what it reads** (c-static-init-1223). gcc folds `static
+double x = sqrt (2.0) / 2;` and copies a const object's value (`static const struct t u = {7, 8, 9}; static struct w v[2] = {{u, 1}};`); ci
+has no value there, and calls musl's function or copies the object when the program is loaded. musl's own constants (sqrt's and sin's tables,
+floor's `toint`) and u are initialized by the same commands, which ran in the link's map's order: x was 0.5, `floor (2.5)` 2.5, v 0, without
+a word. `init-schedule` puts the commands that call or read, and those that name their objects, after all others, and each after the ones
+it names or a function it reaches names; a program with no call and every read after its object keeps its order and its text. What the calls
+raised is cleared when the program reads the floating exceptions, gcc's constants raising none (`init-flags`). Every back end runs the
+commands in the node program's order, the prebuilt units' too (`*link-trace*`'s lines follow). A call's value is musl's, which may differ
+from gcc's correctly rounded one in the last bit.
+
+**A value in a list is converted to what it initializes as by assignment** (6.7.11p13 and p23; c-static-init-1223): `struct t v = {u};` of a
+struct t u is an error, v.x being given the whole u ("incompatible types when initializing type 'int' using type 'struct t'"), where a member
+or an element of u's own type takes it whole. `list-conv!` asks the walker which scalar each value gives and `ptr-conv!` whether it can,
+which refuses the same (`misfit`) in an assignment, a return and an argument. Not asked: a vector's conversions, and a list with a range
+past 65,536 elements.
 
 **The values left are evaluated in the order of their places** (cfacts-3-1223), a member's or an element's, a bit-field's by its bits, not
 in the list's: `{.t = f (1), .h = f (2)}` calls f (2) first, `{[2] = y++, [0] = y++}` gives [0] the smaller. C leaves it open (6.7.11p23);
@@ -1881,7 +1921,8 @@ an address space for its unit (`unsupported-key`) and the attribute in the name'
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. A declaration's asm
 name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"). The `scalar_storage_order` attribute was another:
 **ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). An
-undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's (before, `if (f)` took it for one, and only a
+undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's, and one only called links too since
+c-static-init-1223, the call ending the run by its name (gcc's: SIGSEGV) (before, `if (f)` took it for one, and only a
 corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
 defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
 `__stop_SEC` (the link names them). Refused by name since
@@ -2149,10 +2190,12 @@ of a call) is a form there:
   next, so `_Pragma("pop_macro(\"X\")") int x = X;` read the old X in silence): it is executed where the text or a replacement list has
   it, and in a macro's argument after the argument is expanded, as gcc's (test/c/judge/pragma-operator/inline.c). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
   printed twice). One the forms hold no place for (its macro gives a declaration's or a statement's tokens too, all of which stand
-  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked;
+  so are `weak`, `redefine_extname` and `scalar_storage_order` big-endian, which the checker refuses where it sees them (c-silent-2-1223). A header's
   `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
-  on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
+  on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's read one among a
+  structure's or a union's members is a `c/pragma` form in its member vector (c-silent-3-1223; dropped before; the print's read still leaves it out). In ci's
   read (`*include-inside*`), the pragmas of a re-entered main file (`MAIN#again`, whose offsets do not tell its copies apart) are
   placed by the token stream instead: the preprocessor hands each to the parser with the next token, and the body's items get a
   `c/pragma` before the item that token starts.
@@ -2623,15 +2666,21 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   (resethand-flags-run, the reading of crs23-signals, S2; crt cleared the bit, for a fault too); the pending signals that mask
   leaves deliverable are delivered before it runs, as the kernel sets up each frame on the last, so of signals pending
   together the lowest is taken first and the highest's handler runs first; at the handler's return the mask before it again,
-  the pending signals it unblocks delivered; a handler left by `longjmp` leaves the mask as it was, as on Linux (an interval
+  the pending signals it unblocks delivered; a handler left by `longjmp` leaves the mask as it was, as on Linux, and one left by `siglongjmp` has the mask that
+  `sigsetjmp` saved, when it was asked to (handler-leaves-run; ci saved none, and a handler that a wait's end ran could not leave at all:
+  status 70) (an interval
   timer's expiries during a long handler coalesce, never nested: handler-mask-run, resethand-async-run). A signal generated
-  while its action ignores it (`SIG_IGN`, or a default that ignores it: `SIGCHLD`, `SIGURG`, `SIGWINCH`) is discarded only
-  when its thread neither blocks it nor blocked it before a `sigtimedwait` it is in (Linux's sig_ignored, `blocked` and
+  while its action ignores it (`SIG_IGN`, or a default that ignores it: `SIGCHLD`, `SIGCONT`, `SIGURG`, `SIGWINCH`) is discarded only
+  when the thread asked first for it (below; crt asked the one that ran till crt-wait-1224) neither blocks it nor blocked it before a `sigtimedwait` it is in (Linux's sig_ignored, `blocked` and
   `real_blocked`: a blocked signal is never ignored, and the set waited for does not count: waitset-unblocked-run), and
   setting such an action discards the signal pending, the process's and every thread's, blocked or not (sigwait-ignored-run;
-  F4, O2). The limits (the reviews of 52a10acebd): a `kill` of the process by a thread that does not block it runs its handler
-  on the sender's thread, where Linux's complete_signal gives it to the main thread whenever the main thread does not block
-  it; a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks
+  F4, O2). A signal of the process is the main thread's while that one does not block it, whichever thread sends it or runs (complete_signal;
+  handler-leaves-run; crt gave it to the sender, a named limit till crt-fifo-1223), a child's end's the thread's that made the child
+  (do_notify_parent; signal-first-run): no other thread takes it from the process's queue then, and one that waits for its vfork child takes it
+  at the child's end. A default action that ends the program does not while the thread asked waits for the signal (`real_blocked`: SIGTERM in a
+  `sigtimedwait`). A named limit: a second signal while the first asked waits for its vfork child, which Linux gives to another thread, waits too. A host signal (`Wake`) that comes while every thread waits interrupts the one with the earliest deadline, a
+  poll's and select's looks among them.
+  The limits (the reviews of 52a10acebd): a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks
   the application's signals around `clone` and whose new thread sets its creator's mask itself before any signal can reach it
   (thread-create-pending-run passes with the task's mask left empty: f5b); rv64i's and a64i's threads keep their own mask in
   their CPU (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's
@@ -2641,13 +2690,14 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `setitimer` and `getitimer` as Linux answers them (`EINVAL` for a timeval past its range or another `which`; `NULL` disarms;
   the old value written, its time left at least 1 µs while armed, which no row checks: a timer within 1 µs of its expiry),
   `alarm` its seconds left rounded as alarm_setitimer (musl's `alarm` calls `setitimer` and rounds the old value up: 1.5 s,
-  1.3 s and 0.2 s left give 2, 2 and 1; alarm-round-run), and at its expiry `SIGALRM` for the process, given to the running
-  thread when it does not block it, else to one that does not (complete_signal), the timer reloaded by its interval
+  1.3 s and 0.2 s left give 2, 2 and 1; alarm-round-run), and at its expiry `SIGALRM` for the process, given to the main
+  thread when it does not block it, else to the running one, else to one that does not (complete_signal), the timer reloaded by its interval
   (itimer-real-run). `sigwait`, `sigwaitinfo` and `sigtimedwait` (rt_sigtimedwait) take the lowest pending signal of their
   set, the thread's own first (dequeue_signal), its siginfo's `si_code` `SI_USER` for `kill`, `SI_TKILL` for `tkill` and
   `raise`, `SI_KERNEL` for `ITIMER_REAL`'s, `SI_USER` for a write's `SIGPIPE`; crt keeps Linux's two queues, the thread's own
   (`raise`, `tkill`, a write's `SIGPIPE`) and the process's (`kill`, `ITIMER_REAL`), each keeping the first siginfo of a
-  standard signal pending twice (legacy_queue), a signal pending in both taken or delivered twice, the thread's first
+  standard signal pending twice (legacy_queue), every one of a real-time signal's with its value (sigqueue, `RLIMIT_SIGPENDING`'s `EAGAIN`:
+  sigqueue-rt-run, doc/core/SPEC.md §44.10), a signal pending in both taken or delivered twice, the thread's queue first
   (sigcode-first-run, sigqueues-run, where a handler's `si_code` is its queue's; crt held one queue, and a handler's `si_code`
   was 0), else wait with the set unblocked for them (a signal of the set from another thread comes to the waiter), `EAGAIN` at
   the timeout, `EINVAL` for a bad timespec, `EINTR` for a handler's signal outside the set; `sigsuspend` waits under the mask
@@ -2693,10 +2743,21 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   gives the child; `si_code`, `si_pid`, `si_status` and the times the host's; two ends while one is pending one signal, the
   first's siginfo; the wait that the child itself ends is answered with it and never `EINTR` (do_wait looks at the children
   again before it looks for a signal); under `SIG_IGN` and `SA_NOCLDWAIT` the child is gone at its end and a wait for it lasts
-  to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept. The limits: a child's stop and its
+  to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept.
+  It stops the thread that made it alone, and is a process of its own: descriptors, actions, pending signals, directory, limits and umask are an object each thread
+  points to, put in place when the baton passes to it (crt/spawn's process; c-silent-3-1223, vfork-threads-run: built as recommended, not
+  ruled). A signal sent meanwhile to the thread that waits is delivered as its `clone` returns. The child has an id of its own (`getpid`, `gettid`; `getppid`
+  is its parent's), so a signal it sends its parent, by `kill`, `tgkill` or `sigqueue`, is its parent's: that one's action, mask and queue, taken at the
+  child's end, a default action's end of the program too (vfork-signals-run; crt-wait-1224: built as recommended, not ruled). A signal that another thread of the parent sends the child while it runs is the child's,
+  and one whose default action ends a process ends the child alone (`WIFSIGNALED`, no core written); a stop sent to it is `ENOSYS`. The id, above Linux's largest
+  `pid_max`, is the one `clone` returns when the child exits; after an `execve` that is the host process's, another number: a named limit. musl's `raise` and `abort` read the thread's id from its descriptor, which in a
+  vfork child is its parent's, as on Linux. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
   going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
-  the program (a child's `kill` of its parent: `getppid` answers 1).
+  the program (an exec'd child's `kill` of its parent: the program's own `getppid` answers 1).
 - **Answers of the process and the host** (crt-silent-1223; each was given in silence, the call answering as if done):
+  the auxiliary vector musl's start reads (`getauxval`) holds the four ids, `AT_SECURE`, one program header (`PT_GNU_STACK`'s, ci's program having no image),
+  the page size, 16 random bytes and `AT_EXECFN`, the name run, no `AT_HWCAP`, `AT_CLKTCK`, `AT_BASE` or `AT_SYSINFO_EHDR`; `getresuid` and `getresgid` give the
+  effective id as the saved one (c-silent-3-1223, auxv-ids-run);
   `CLOCK_PROCESS_CPUTIME_ID`, and so musl's `clock()`, is the host process's processor time, as `getrusage` reports it (the
   runner's own reading and compiling of the program counted), and `CLOCK_THREAD_CPUTIME_ID` the same, a thread's own time not
   kept apart (clock-cpu-run; they gave the time since the start plus 1000 s, so a sleep counted). `madvise` checks as Linux
@@ -2706,10 +2767,26 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   (rlimit-set-run), a `vfork` child's its own (child-rlimit-run); a hard limit raised is `EPERM`, as for a program that is not root's.
   `RLIMIT_STACK`'s soft limit from crt's own size up to the hard one is kept and shown, answer 0, since programs raise it before a
   deep recursion (rlimit-stack-run), and binds nothing: a named limit, ci's own bound of calls stays what ends a run. A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
-  (handler-pid-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  (handler-pid-run); the four ids are the host's, as whom the files are opened (ids-files-run; they were 0 whoever ran it).
+  `CLOCK_TAI` and `CLOCK_REALTIME_ALARM` are the host's clocks, 10 is none, and a clock that has no sleep says `EOPNOTSUPP`
+  (clocks-kinds-run). `open` gives the host `O_SYNC`, `O_DSYNC`, `O_DIRECT` and `O_NOATIME`, `F_SETFL` `O_APPEND`, `O_DIRECT`
+  and `O_NOATIME`, and a new file's mode its set-id and sticky bits, less the process's umask, which is the caller's at the start as
+  for any process, changed by `umask` alone, given to what the program execs and not left by a `clone`'s child (umask-own-run; it was 022
+  whatever the caller had) (open-given-run; `F_GETFL`
+  showed the flags and the file had none). `mknod` and `mknodat` make a regular file, a FIFO and a socket as the host does; a device is
+  `EPERM`, as for a process without `CAP_MKNOD`, whoever runs it. A FIFO's open is Linux's `fifo_open` (fifo-open-run; crt had no
+  `mknod`, and an open waited on the host, `O_NONBLOCK` or not, with every other thread stopped): a reader waits for a writer and a writer for
+  a reader, the other threads running, one of which may be the other end's; a signal ends the wait (`EINTR`, or made again under `SA_RESTART`)
+  and leaves no end open; with `O_NONBLOCK` a reader is there at once and a writer without a reader is `ENXIO`; `O_RDWR` never waits. The host's own open never
+  waits, crt looks again as `poll` does, every 5 ms at most, the other threads running meanwhile (wait-baton-run; a call that waits holds its open file for its length, whoever closes the descriptor,
+  and a read looks its buffer up after the wait: wait-closed-run): a writer that waits is not yet a writer for another process's `O_NONBLOCK`
+  reader, and does not see a reader that comes and goes between two looks; a reader's open takes bytes that a writer now gone left (another reader
+  has the FIFO open) for a writer, where Linux waits for the next one: the host tells a reader opened with `O_NONBLOCK` of neither; the descriptor's number is taken at the open's end, not at its
+  start. A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
   (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
-  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept) or of a file's mapping `mremap` grew (a copy),
+  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
+  grows a file's mapping (mremap-file-run; it gave a private copy, zeros past its end),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
   `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
   asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
@@ -2773,7 +2850,8 @@ arithmetic (Annex F) for `float` and `double`, x87's in software for `long doubl
 The floating environment (`fesetround`, exception flags) is CS34's: round to nearest only (CS34 (a)). `fesetround` of another mode,
 and `fesetenv` of an environment with another rounding, answer -1 and change nothing, as C has a mode that cannot be set
 (7.6.4.2; c-left-3-1223: they answered 0, `fegetround` gave the new mode, and `float`, `double`, `rint`, `nearbyint` and `lrint`
-went on to nearest). `feupdateenv` is musl's, which does not look at `fesetenv`'s answer and gives 0. The software formats have all
+went on to nearest). `feupdateenv` answers as `fesetenv`
+did (arbace.c.run's patch-feupdateenv, c-silent-2-1223): musl's own does not look and gives 0. The software formats have all
 four modes in crt; a unit's own fixture turns them by musl's internal `__fesetround`, no program's name. A native executable's
 two units have the four modes, and its `fesetround` answers 0 for each (arbace.kernel.native.exe). test/c/run/fesetround-refused.c;
 gcc.dg/bitint-31.c, which does not read the answer and asks `_BitInt`'s conversions in each mode, is class `fenv`'s.
@@ -2821,6 +2899,13 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   specifiers stays the member's, and a defined function's result type is the enumeration so packed. `-fshort-enums` is not
   read. Measured from gcc's source, its run owed: `test/c/run/packed-enum.c`.
 - `#pragma pack(n)`, `__attribute__((packed))`, `aligned(n)`, `alignas` change the layout as gcc does.
+  Under `#pragma pack` a bit-field lies from its own first byte, however many units it crosses; a named one aligns the record by its type as far as the pack,
+  `packed` or not; a zero-width one's own `aligned` is not cut to the pack (gcc's update_alignment_for_field; c-silent-2-1223, 174 random records:
+  test/c/run/layouts-random.c). The state is gcc's (c-pragma.cc; c-silent-3-1223, test/c/run/pack-spellings.c): the one in force at a record's `}` lays it
+  out, so a pragma among the members counts and stays after them; `push` alone or with a name keeps the limit, `pop` with a name goes back to its
+  push, `pack(0)` is none, and what gcc warns of and ignores (`pack(3)`, `pack(1+2)`, a macro's name) changes nothing (C++'s front reads it by the same function,
+  arbace.repr.c.pp/pack-step). A bit-field of a type aligned past its size (`typedef int A8 __attribute__((aligned(8)))`) starts at that alignment,
+  each one, unless its width is 8, 16, 32 or 64 and it stands aligned for it (excess_unit_span and layout_decl). C++'s front refuses such a field by name.
 - `__attribute__((ms_struct))` lays a structure out as gcc's documented Microsoft layout (x86 type attributes, `-mms-bitfields`):
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's
   alignment (1 when packed, capped by `#pragma pack`); an unnamed bit-field's type aligns the record; a zero-width bit-field ends
@@ -2838,6 +2923,125 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   the program in another meaning. Their defaults are taken. C++'s own route refuses the same rows but `-I-` and
   `-fsso-struct` (arbace.cpp.codegen's `gen-file`; the auto route gives such a program to clang), and `-funsigned-bitfields`,
   which it does not model.
+- **Every option is judged by an allow-list** (c-options-1223, D1-D7; built as recommended, not ruled by the user): no option
+  is dropped. arbace.repr.c.host's `option-verdict` reads gcc 15.2's own option records (test/c/gcc-options.edn, generated
+  from the pinned tarball's x86_64-linux `.opt` files by `bin/repr-c gcc-options`, checked by `--check`: a record's class,
+  Warning, Optimization, Param, its arity and whether it is one variable) and gives each spelling one of three verdicts, the
+  first row that matches deciding (`unmodelled-options` above, then file-config's own branches, then `option-rules`):
+  - *modelled*: kept in `:args`, so the reference is given it (bin/lib/ci/record-ref) and a read configured again from the run
+    list's line (`list-args`, `list-opts`: arbace.c.run's nodes-list, cf2g's compile-list) is the read's (D1): the standard,
+    `-D`, `-U`, `-I` and the directory flags, `--embed-dir`, `-O`'s levels (`__OPTIMIZE__`, `__OPTIMIZE_SIZE__` for `-Os` and
+    `-Oz`, `__NO_INLINE__` kept under `-fno-inline`), the char and bit-field signedness, `-trigraphs`, `-fpreprocessed`,
+    `-pedantic`, `-Wpedantic`, `-pedantic-errors`, `-fpermissive`, `-Wno-implicit-int`, the `-Wno-` of the C23 and C2y
+    compatibility pedwarns, `-fno-builtin` (and `-fbuiltin`), `-fwrapv`, `-fwrapv-pointer`, `-fno-strict-overflow` (ci's own
+    rule), `-ftrapv` (a named limit, §13.2: the reference is given it too), and `-fexec-charset=` (the read judges no character constant; a run refuses it);
+  - *modelled by gcc's macros* (D5): an option whose whole effect on what ci computes is a set of predefined macros, plus
+    effects ci already has (no builtins, inlining off), given its macros by gcc's own `-dM -E` difference
+    (test/c/gcc-macros.edn): `-ffreestanding`, `-fpic` and its kin, `-pthread`, `-fexceptions`, `-fstack-protector*`,
+    `-fcf-protection`, `-march=` and `-mtune=`, and the x86 ISA options (a builtin ci lacks is refused by name when called).
+    While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken; one gcc
+    refuses (`-mtune=i686` on x86-64) is refused with gcc's words; one that changes `__BIGGEST_ALIGNMENT__` (`-mavx`'s 32,
+    `-mavx512f`'s 64) is refused as a layout, since a bare `aligned` is ci's 16. The file is main's run of
+    bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
+    Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
+    ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
+  - *modelled for the builder*: `-fgnu89-inline` and `-fno-gnu89-inline` (built as recommended, not ruled by the user): their macros
+    (`__GNUC_GNU_INLINE__` or `__GNUC_STDC_INLINE__`) and the unit's `:gnu89-inline`, which arbace.c.build's `inline-only`
+    takes over the standard's default (an `extern inline` definition emits no body); `-fcommon` and `-fno-common`, the unit's
+    `:common` (crops-silent-2-1223);
+  - *taken*: changes nothing a UB-free program computes or the dg judge compares, so left out of `:args` and the reference's
+    arguments: gcc's Warning class (the dg judge compares error lines only), Optimization class (ci gives `-O0`'s answers),
+    Param class, dumps, reports and debug information, the defaults of x86-64 Linux restated (`-m64`, `-mlong-double-80`,
+    `-mfpmath=sse`, ...), code generation and the link (`-mno-stv`, `-flto`, `-Wno-psabi`, ...), and the preprocessor's output
+    form (`-P`, `-M`, `-fdirectives-only`);
+  - *refused by name*, the file a refusal of class `option` with the option and its kind: gcc's arithmetic past IEEE's
+    (`-ffast-math` and its parts, `-Ofast`, `-fexcess-precision=`); `-frounding-math` and `-fsignaling-nans`, since ci folds
+    what gcc then leaves to run time (an inexact `long double` operation's `FE_INEXACT`, a signaling NaN constant folded
+    quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
+    are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
+    character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
+    `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
+    to another tool (`-Wl,`, `-Xlinker`, ...); the build host's processor (`-march=native`); a standard gcc's C has not
+    (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
+  The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
+  is neither), each spelling of an accumulating one counts (`-D`, `-Werror=`); a Separate option takes its next word (`-isystem
+  DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s code generator
+  (arbace.cpp.codegen's `gen-file`, D6) refuses by the same table's `:cpp` column: g++'s standards, C++'s own options
+  (`-fno-rtti`, `-fstrict-enums`, ... the ones its run lists keep), g++'s `-dM` differences (test/cpp/gxx-macros.edn) where they
+  are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
+  (bin/lib/cppi/lists.bash's `cppi_opts`) keep their named options and drop the rest on both sides, but the ones the run route
+  refuses by name (below).
+- **C++'s run lists and run route** (c-options-cpp-1223, main's rulings, built as recommended, not ruled by the user): the
+  lists read every `dg-options` and `dg-additional-options` directive of a test in DejaGnu's order (bin/lib/cppi/dgopts.awk:
+  quoted, braced or one bare word; `dg-options` replaces the flags so far, `dg-additional-options` appends), a target-selected
+  one counted when its selector holds on the reference host, read as GCC's target-supports-dg.exp reads it (619-760; the
+  reader's CP1): `target WORD` an effective-target keyword, `target {E}` E's selector expression (`! A`, `A && B` or `A || B`,
+  two or three elements exactly; one braced word, `{ c++11 }`, that word again, a keyword or a triple: the reader's CP1R), any
+  other list (`target A B`, `{ A B }`, `{ A && B && C }`) target triples, matched against the host's triple and never a
+  keyword; `c++NN`, `c++NN_only` and `c++NN_down` at the flags so far
+  (check-flags: their `-std=` words, neither `-ansi` nor `--std=`, else the run's own standard); the other keywords from
+  test/cpp/dg-targets.edn, then test/c/dg-targets.edn (a selector neither decides fails the list by name when it would change
+  the program's STD or ARGS); `-ansi` is `c++98` in the STD column, `--std=` is `-std=` (g++'s driver), and the last of them
+  wins. The run route refuses by name, before either route
+  (bin/lib/cppi/route.bash's `cppi_run_refusal`, the row `option-refused OPTION: WHY`, test/cpp/divergences.edn's `permissive`
+  and `option-refused`): `-fpermissive` (errors made warnings, which our front end does not know), an `-fabi-version=` other
+  than g++ 15.2's default 20 (0 is the latest; a larger one is warned of and 20 used: c-family/c-opts.cc) and an
+  `-fabi-compat-version=` other than 13, `-fnew-ttp-matching` and `-fno-new-ttp-matching`, `-fno-implicit-templates`, an `-O`
+  level in a program whose code (its comments and literals aside, bin/lib/cppi/code.awk) names `__OPTIMIZE__` or
+  `__NO_INLINE__` (neither side is given an `-O` level, the judge's `-O0` is
+  C's rule), `-fno-threadsafe-statics` in a program whose code names threads, `-funsigned-bitfields` (a layout, as the table has
+  it), the sanitizers' `-f(no-)sanitize` spellings and the rest of the table's instrumentation row (`-fprofile-arcs`,
+  `-ftest-coverage`, `--coverage`, `-fprofile-generate`, ...: a run with no report or profile is not the test the option asks
+  for), and the last of `-frange-for-ext-temps` and `-fno-range-for-ext-temps`, or of `-fstrong-eval-order`,
+  `-fno-strong-eval-order` and `-fstrong-eval-order=`, when it is not the program's standard's default (range-for temporaries
+  extended from C++23, the evaluation order `all` from C++17 and `some` before: c-family/c-opts.cc); one that is the default is
+  taken, left out of ARGS as the default ABI's spellings are. `-Wabi=N` is taken (a warning's): besides its warnings it moves
+  only the default of the ABI compatibility aliases (c-family/c-opts.cc), symbols no program calls. The table's `:cpp` column agrees: those refused
+  (`:abi`, `:meaning`, `:link`), `-fstrict-enums`, `-fno-threadsafe-statics`, `-fdelete-null-pointer-checks` and the default ABI's
+  spellings taken, `-fconcepts-diagnostics-depth=` a diagnostics' option. An alias whose target takes an argument from it
+  (POSARG or NEGARG: `-faligned-new` is `-faligned-new=1`) goes back to the row that names its own spelling, when one does.
+  The two sides read one rule, each spelling matched whole (the reader's CP3): the lists keep `-faligned-new=N` with the
+  family's spellings (clang's route is given it, the table's family row models it), and the table's `:std-default` rows take
+  the range-for temporaries' and the evaluation order's spellings at the standard whose default they are and refuse them at
+  another (`:meaning`), at the program's standard on our route (arbace.cpp.codegen/gen-file) and at g++ 15.2's `gnu++17` when
+  none is given. A libstdc++ program runs here at `-O0`, where libstdc++.exp gives each test without an `-O` level `-g -O2`
+  (libstdc++-v3/testsuite/lib/libstdc++.exp 323-325): c++config defines `_GLIBCXX_ASSERTIONS` when neither `__OPTIMIZE__` nor
+  `_GLIBCXX_NO_ASSERTIONS` is defined (libstdc++-v3/include/bits/c++config 601-603), so each such program runs with the
+  library's assertions, which the testsuite's own run lacks. A named limit, no corpus row affected today: a g++.dg file that
+  mentions `-std=` anywhere runs in DejaGnu with no base standard (g++-dg.exp's g++-dg-runtest; cxx_default, c++17, where
+  its directives give none), while the lists decide `c++NN` selectors at the list's input STD (the dg-do selector's).
+- **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias
+  has its target's verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column, a target the one
+  record of its opt_enum name, mangled, that has an enum name, neither an Alias nor an Ignore, as opth-gen.awk gives them:
+  `--optimize` is `-O`, `--pedantic` is `-Wpedantic`, `-freg-struct-return` is `-fno-pcc-struct-return` by NegativeAlias), and
+  file-config reads it as its target. A row never takes or models a spelling gcc's records lack (`-fno-trivial-auto-var-init`,
+  an error of gcc 15). Under `-pedantic-errors` a pedwarn's `-Wno-` (`-Wno-pedantic`, `-Wno-vla`, `-Wno-long-long`, ... host's
+  `pedwarn-warnings`: the options of the pedwarns of gcc's C front end and libcpp that are on by default or by `-pedantic`,
+  and `-Wno-c90-c99-compat` and `-Wno-c99-c11-compat`, which suppress every pedwarn_c90 and pedwarn_c99 pedwarn) takes
+  an error away and is refused; alone it is a warning's; no corpus gives one, so the dg route and the run route refuse
+  it alike. For C++, g++'s errors by default turned off (`-Wno-narrowing`, `-Wno-changes-meaning`, `-Wno-template-body`,
+  `-Wno-delete-incomplete`) are refused, `-I-` is refused as for C, and an option modelled by gcc's macros is refused by
+  name until C++'s route applies the macros (c-options-cpp-1223). Two ISA options on one line (ix86_isa_flags' records,
+  `-march=`; one taken, as `-m64` or `-march=x86-64`, the host's defaults restated, is none, a taken `-mno-X` one only
+  where another's measured delta defines X's macro, `__X__` (`-mno-sse4`'s `__SSE4_1__`, `-mno-3dnowa`'s `__3dNOW_A__`,
+  else the whole delta of `-mX` where it lacks `__X__`), which it takes back, or where X or the other is unmeasured;
+  `-mno-xsave` always one, its UNSET mask every AMX feature's while only `-mamx-tile` implies XSAVE) are refused by name
+  unless gcc's `-dM` measured that pair (a key of gcc-macros.edn's :checked): the deltas measured alone do not add up
+  (`-mavx2 -mno-avx` keeps neither `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`: judged on the order given
+  before the families' last spellings (opts.cc 3357-3372: a later `-fwrapv` or `-fno-strict-overflow` clears `-ftrapv`,
+  whatever follows in their families, and a later `-ftrapv` clears `-fwrapv`). `-ffp-contract=` is taken: the judge is
+  `-O0`'s, which fuses nothing. The run route's read ends with the judge's own tail after ARGS, `-O0 -fno-stack-protector`
+  (arbace.repr.c.host's `judge-tail`, which bin/lib/ci/record-ref gives gcc too; arbace.c.run's `run-options`, nodes-list
+  and cf2g's compile-list), so a file whose options say `-O2` or `-fstack-protector-all` is read without `__OPTIMIZE__` or
+  `__SSP_ALL__` as gcc's judge compiles it; the dg route keeps the file's level. C++'s gen-file takes each family's last
+  spelling too. `bin/repr-c gcc-options --check` extracts the option files afresh from the pinned tarball each time, found
+  at its pin's place (test/c/corpora.edn's :fetched-into, the main checkout's too) and never fetched: a check never fetches,
+  and an absent tarball fails by the pin's name, naming `bin/repr-c gcc-tarball`, the verb that fetches, which checks the
+  download's digest before it takes the place and leaves no part; and is the oracle tier's step c-gcc-options.
+- **Two former false passes, now refusals** (c-options-1223's record rows): torture-execute/eeprof-1.c (`-finstrument-functions`:
+  the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
+  the reference, given the option now, ends 0, and the file stays refused by name, built as recommended, not ruled by the user) and
+  torture-execute/pr39501.c (`-ffast-math`, dropped on both sides).
 - **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
   the user; `-fno-signed-bitfields` its other spelling, the last of it and
   `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
@@ -3028,6 +3232,44 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 `int` called through a pointer to a function that takes a `long` keeps the caller's 64 bits in its parameter: given
 `0x1ffffffff`, gcc's code reads the low 32 bits (-1) and ci's 8589934591. ci narrows a prototyped parameter of 8 or 16 bits at
 the function's entry, as gcc's callee code does (crops-silent-1223, test/c/run/param-narrow.c), and a 32-bit one is not narrowed.
+Two units of this kind (`test/c/call-types/r4a.c` with `r4b.c`: an `unsigned (*)(int)` and an `int (*)(unsigned)` of functions
+defined with `int`) print `1 1` on ci, gcc `1 -1`: the result is held (below), the argument is not. Narrowing every 32-bit
+parameter at the entry of a function whose address is taken would cost the callbacks of every right program (ci-call-types-1223;
+built as recommended by main, 2026-12-23, not ruled by the user).
+
+**A call between two declarations of other integer widths** (ci-call-types-1223; built as recommended by main, 2026-12-23, not
+ruled by the user). Two units may declare one function with other integer types (6.5.2.2p9; an LLVM module's i32 is lowered as
+`unsigned`, musl's `int` is signed). The x86-64 ABI holds the width at each end: the caller reads a narrow result at its own type,
+the callee a narrow parameter at its own. ci did neither for a direct call, so `unsigned getc_unlocked(void *)` kept musl's -1 and
+never compared equal to 4294967295u (Lua's io.lines on llvmi looped). Now the width is decided where the call is resolved
+(arbace.c.build's `call-width`): link-text decides a fragment's `(cv ?yN ...)` by the chosen definition's `:sig` (fragments'
+format 4), and build-program-direct by the same chosen definition, both through one helper (`link-sig`), which follows an alias
+to its target as the call's own id does (fn-target), so both texts agree. An alias is no exception: musl's
+`weak_alias(getc_unlocked, fgetc_unlocked)` and its other int functions of that kind (`fputc_unlocked`, `fseeko`,
+`fileno_unlocked`, `_IO_getc`, ...), or a unit's `__attribute__((alias))`, take their target's widths.
+- **A result** the caller declares narrow, which the definition returns at another width: converted to the caller's type,
+  `(cv DECL (call ...))`.
+- **An argument** the definition takes narrow, which the caller passes at another width: converted to the definition's type,
+  `(ai (cv DEF ...))`. Without a prototype (an unprototyped or an implicit declaration) the caller's width is the argument's
+  promoted type's, held to the definition's parameter all the same.
+- **Equal widths keep their text:** no conversion is written, so a program whose declarations agree links to the text it had
+  (musl's whole text unchanged). A native's widths are not known at the link: its calls are left as they were.
+- **A call through a pointer** converts its narrow result already (LLS21 (a)); a callback's result reaches the library through
+  one (qsort's comparator, r3). Its argument is the limit above.
+- **From an LLVM module** (arbace.cpp.lower under llvmi): the module's own functions whose address it takes read their i32
+  parameters at entry (`addressed-fns`), so a pointer call of another declaration reaches them at their width; and a call
+  through a pointer hands an i32 argument as an `int`, sign-extended, since the library's int is signed and a C callee reads it as
+  ci holds it. The IR does not say which (x86-64's clang marks no i32 `signext`), so an `unsigned` C parameter given 2^31 or more
+  through a pointer reads it sign-extended: a named limit. Measured on musl's srand and htonl (`call-ptr2.ll`): both equal to
+  lli, since their unsigned arithmetic narrows first; a C callee that compares such a parameter before any arithmetic would
+  differ.
+- **Rows**, each failing first, in `test/c/call-types/` (`rows.tsv`, run by `bin/lib/ci/call-types`, each output held to
+  gcc's or lli's `NAME.out`, r4's to its `NAME.limit`): r1 (a result: `0 0` before, `1 1` now), r2 (an argument: `1 -1`, now
+  `-1 -1`), r3 (a callback: passing before and now), r4 (the limit), r5 (through aliases, musl's fgetc_unlocked and a unit's
+  attribute: `1 0` and `0 1` before, gcc's `1 1` and `1 -1` now), r6 (gnu89: an unprototyped and an implicit declaration, `1 1`
+  before, gcc's `-1 -1` now), r7 (gnu17, the unprototyped one, `1` before, `-1` now), `call-widths.ll` on llvmi (`0 0 1 0 -1` before,
+  `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
+  `call-ptr2.ll` (the limit's probe, equal to lli). Each `.out` is lli 23.1.5's on the module without its target lines.
 
 **A named limit: `-ftrapv`** (crops-silent-2-1223's review; a limit rather than a refusal as built as recommended, not ruled by the
 user): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's
@@ -3144,6 +3386,8 @@ ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` temp
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
 signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+A conversion between two of these formats, or one of them and `_Float16`, is an operation too (Annex F): it quiets a signaling NaN
+and raises FE_INVALID (`r32` and `r16`; test/c/run/snan-convert.c), where a copy at one type keeps its bits (op-fcv-1223).
 A program reaches no other direction: `fesetround` and `fesetenv` refuse them (§12.2, c-left-3-1223).
 **A wide NaN keeps its sign and payload** (queue 854, after-tag 149 and 150). An operation of the software formats with a NaN
 operand gives that NaN, quieted (FE_INVALID when an operand is signaling): of two, long double takes x87's (Intel SDM vol. 1,

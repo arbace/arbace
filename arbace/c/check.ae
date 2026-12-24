@@ -19,7 +19,8 @@
   {:k :bitint :n N :u bool}, {:k :complex :of T}, {:k :ptr :to T}, {:k :array :of T :n N-or-nil :vla bool},
   {:k :fn :ret T :params [T] :variadic bool :proto bool}, {:k :struct|:union|:enum :rec R} (R a mutable
   record of the tag: its members, layout, completeness), {:k :nullptr}, {:k :invalid}; qualifiers in :q."
-  (:require [arbace.string :as str])
+  (:require [arbace.repr.c.pp :as pp]
+            [arbace.string :as str])
   (:import (java.util ArrayList HashMap HashSet IdentityHashMap)))
 
 (set! *warn-on-reflection* true)
@@ -984,6 +985,12 @@
     ;; maximum_field_alignment whether the user set it or not; 95_bitfields' packed ALIGN tests)
     (if max-align (min a (long max-align)) a)))
 
+(defn- bit-record-align
+  "What a bit-field raises its record's alignment to, given member-align's a: a, and under #pragma pack its type's too, as far as the
+  pack, a packed one's as well (gcc's update_alignment_for_field asks DECL_PACKED only without a maximum; c-silent-2-1223)."
+  [m a max-align]
+  (if max-align (max (long a) (min (long (align-of (:t m))) (long max-align))) a))
+
 (defn- ms-layout!
   "The 244 request (Mac VM's report 244, item 4): a structure with GNU's `ms_struct` attribute laid out as gcc documents the
   Microsoft layout (gcc's manual, x86 type attributes `ms_struct`, and -mms-bitfields): adjacent bit-fields share a unit of
@@ -1059,11 +1066,13 @@
             ;; the 244 request: under ms_struct an unnamed bit-field's type aligns the union too (not when packed or zero-width)
             (when (or (not (and (:bits m) (nil? (:name m))))
                       (and ms (pos? (long (:bits m))) (not (or packed (:mpacked m)))))
-              (swap! al max a))
+              (swap! al max (if (:bits m) (bit-record-align m a max-align) a)))
             (swap! sz max s)
             (.add out (assoc m :off 0 :bitoff (when (:bits m) 0)))))
-        (.put r :size (align-up @sz (long @al)))
-        (.put r :align @al))
+        ;; its own `aligned`, as a structure's (c-silent-2-1223: dropped, `union { char a; } __attribute__((aligned(8)))` of size 1)
+        (let [al (max (long @al) (long (or (.get r :min-align) 1)))]
+          (.put r :size (align-up @sz al))
+          (.put r :align al)))
       :else
       (let [off (atom 0) al (atom 1) vseen (atom false)] ; off in bits
         (doseq [m members]
@@ -1078,7 +1087,8 @@
                   (zero? w)
                   ;; CS290 (a): a zero-width bit-field aligns to its type's alignment even under #pragma pack (gcc 15.2 on
                   ;; x86-64, as 95_bitfields' packed tests 3 and 4 show: tcc's expected output is gcc's)
-                  (do (swap! off #(align-up % (*' 8 ta)))
+                  ;; its own `aligned` with it, which the pack does not lower either (c-silent-2-1223)
+                  (do (swap! off #(align-up % (*' 8 (max ta (long (or (:align m) 1))))))
                       (.add out (assoc m :off (quot @off 8) :bitoff 0)))
                   :else
                   ;; gcc's rule: the field lies within a window of its type's size that begins at a boundary of
@@ -1086,14 +1096,29 @@
                   ;; type; for _BitInt(N > 64) a window of N's size on a 64-bit boundary)
                   ;; CS290 (a): under #pragma pack (a maximum field alignment) gcc's stor-layout place_field takes no such
                   ;; window (its PCC_BITFIELD_TYPE_MATTERS rule asks maximum_field_alignment == 0): the field follows the last
-                  (do (when (and (not packed) (not max-align)
-                                 (let [ab (*' 8 ta) o @off] (> (+' (- o (*' ab (quot o ab))) w) unit)))
+                  ;; its own `aligned` first, a lower one than its type's too, which only the record takes (place_field: DECL_ALIGN
+                  ;; is the attribute's, layout_decl's do_type_align not for a bit-field; c-silent-2-1223: `int x:3
+                  ;; __attribute__((aligned(2)))` after a char stood at 4, gcc's at 2)
+                  (let [at @off] ; where the field before it ends
+                      (when (:align m) (swap! off #(align-up % (*' 8 (if max-align (min (:align m) max-align) (:align m))))))
+                      ;; the window is as many units of the type's alignment as the type holds: none of a typedef aligned past its
+                      ;; size (excess_unit_span), so each such field stands at a boundary, except one of a machine mode's width where
+                      ;; the field before it leaves it aligned for it, before its own `aligned` (place_field's known_align, by which
+                      ;; layout_decl takes DECL_BIT_FIELD off: `char a; A4 f:8` at 1; c-silent-3-1223, a58e's reading of c-silent-2-1223)
+                      (when (and (not packed) (not max-align)
+                                 (let [ab (*' 8 ta) o @off]
+                                   (if (> ab unit)
+                                     (not (and (contains? #{8 16 32 64} w) (zero? (rem at w))))
+                                     (> (+' (- o (*' ab (quot o ab))) w) unit))))
                         (swap! off #(align-up % (*' 8 ta))))
-                      (when (:align m) (swap! off #(align-up % (*' 8 a))))
-                      (when (:name m) (swap! al max a))
+                      (when (:name m) (swap! al max (bit-record-align m a max-align)))
                       (let [o @off
-                            byte (*' (quot o (*' 8 a)) a)
-                            byte (if packed (quot o 8) byte)]
+                            ;; the type's own unit where its alignment is past its size
+                            ua (min (long a) (long (quot unit 8)))
+                            byte (*' (quot o (*' 8 ua)) ua)
+                            ;; under #pragma pack no window holds the field: from its own first byte, as a packed one's (from a multiple of
+                            ;; its alignment its bits past the 64th were lost: pack(4)'s `int a:28; unsigned long f:47`)
+                            byte (if (or packed max-align) (quot o 8) byte)]
                         (.add out (assoc m :off byte :bitoff (- o (*' 8 byte))))
                         (swap! off +' w)))))
               (let [o (align-up (quot (+' @off 7) 8) a)
@@ -1133,33 +1158,76 @@
 ;; Type forms (§5)
 
 (def ^:dynamic *base* nil) ; c/base: a c/group's shared type
-(def ^:dynamic *base-form* nil) ; a member c/group's shared type form (K3-D5's *enum-post*)
+(def ^:dynamic *base-form* nil) ; a c/group's shared type form (K3-D5's *enum-post*)
 
 (def ^:dynamic *enum-post*
   "K3-D5: the GNU attributes written after the type specifiers of the declaration whose base type form is being parsed,
   {:form F :attrs V}. gcc's c-parser.cc c_parser_enum_specifier takes the attributes after an enumeration's `}` as the
   type's (its postfix_attrs, 4160-4163, given to finish_enum); repr/c's forms keep them as the declaration's :c/decl-attrs and
   :c/type-attrs (cc's grammar has no place after the enumeration's body), so check-enum takes :c/type-attrs' when F is its
-  own form, a definition. `enum e {...} const __attribute__((packed))` reads the same, though gcc gives that one to the
-  declaration." nil)
+  own form, a definition. The one of `enum e {...} const __attribute__((packed))` is the declaration's, as gcc's (convert.ae's
+  specifiers)." nil)
 
 (defn- spec-base
-  "A declarator's type form down to its base type form (the specifiers' type)."
+  "A declarator's type form down to its base type form (the specifiers' type), a c/group's shared one for c/base."
   [f]
-  (loop [f f] (if (and (seq? f) (contains? '#{* array fn const volatile restrict atomic _Nonnull __seg_gs __seg_fs} (first f))) (recur (last f)) f)))
+  (loop [f f]
+    (cond (and (seq? f) (contains? '#{* array fn const volatile restrict atomic _Nonnull __seg_gs __seg_fs} (first f))) (recur (last f))
+          (and (= f 'c/base) (not= *base-form* 'c/base)) (recur *base-form*)
+          :else f)))
 
 (defn- enum-def-form? [f] (and (seq? f) (= 'enum (first f)) (vector? (last f))))
+
+(defn- gnu-post
+  "The attributes `as` after a declaration's type specifiers that are its enumeration's: GNU's spelling. A C23 one there is the
+  specifiers' type's (post-aligned)."
+  [as]
+  (filterv #(and (seq? %) (= '__attribute__ (first %))) as))
+
+(defn- enum-packed?
+  "Whether the enumeration's definition `f` with the attributes `post` after it is packed: one that an `aligned` precedes, `aligned(8), packed`,
+  gcc 15.2 drops, so the first of the two decides."
+  [f post]
+  (= "packed" (some #(#{"packed" "aligned"} (first %)) (concat (attrs-of (meta f) :c/attrs) (attr-items (gnu-post (:c/type-attrs (meta f)))) (attr-items post)))))
 
 (defn- decl-post
   "The binding of *enum-post* for a declaration's base type form `tf` and the metadata `m` of a declarator."
   [tf m]
   (let [b (spec-base tf)]
-    (when (and (enum-def-form? b) (seq (:c/type-attrs m))) {:form b :attrs (:c/type-attrs m)})))
+    (when (and (enum-def-form? b) (seq (gnu-post (:c/type-attrs m)))) {:form b :attrs (gnu-post (:c/type-attrs m))})))
+
+(defn- post-aligned
+  "The type `t` of a declarator's form `tf` with C23's `aligned` after the specifiers (`m`'s :c/type-attrs, the last), which gcc 15.2 gives to the
+  specifiers' type, a variant of it, and never to what is declared: `int [[gnu::aligned(16)]] *p` is a pointer of its own alignment. None beside
+  an enumeration's packed (gcc: they conflict)."
+  [t tf m]
+  (let [std (remove #(and (seq? %) (= '__attribute__ (first %))) (:c/type-attrs m)) b (spec-base tf)
+        al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attr-items (vec std))))]
+    (if (or (nil? al) (and (enum-def-form? b) (enum-packed? b (gnu-post (:c/type-attrs m)))))
+      t
+      ((fn on [t f]
+         (let [h (when (seq? f) (first f)) down (fn [k kind] (if (and (= kind (:k t)) (map? (k t))) (update t k on (last f)) t))]
+           (cond (= '* h) (down :to :ptr) (= 'array h) (down :of :array) (= 'fn h) (down :ret :fn)
+                 (contains? '#{const volatile restrict atomic _Nonnull __seg_gs __seg_fs} h) (on t (last f))
+                 (map? t) (assoc t :talign al)
+                 :else t)))
+       t tf))))
+
+;; c-silent-2-1223: gcc 15.2 ignores an `aligned` after an enumeration's `}` (finish_enum lays the type out by its values, no warning): a
+;; type name's, a typedef's, a member's and a variable's alike; before the specifiers or after the declarator it counts
+(defn- less-post
+  "The metadata `m` of a declaration or a type name of base type form `tf` for its own `aligned`: without GNU's attributes after an enumeration's
+  body and C23's after any specifiers (post-aligned)."
+  [m tf]
+  (if (seq (:c/type-attrs m))
+    (let [ta (if (enum-def-form? (spec-base tf)) [] (gnu-post (:c/type-attrs m)))]
+      (assoc m :c/decl-attrs (into (vec (drop-last (count (:c/type-attrs m)) (:c/decl-attrs m))) ta) :c/type-attrs ta))
+    m))
 
 (defmacro ^:private with-post
-  "`body` with *enum-post* bound for the declaration's base type form `tf` and a declarator's metadata `m`."
+  "`body`, the type of the form `tf`, with *enum-post* bound for its base type form and a declarator's metadata `m`, and post-aligned."
   [tf m & body]
-  `(binding [*enum-post* (decl-post ~tf ~m)] ~@body))
+  `(let [tf# ~tf m# ~m] (post-aligned (binding [*enum-post* (decl-post tf# m#)] ~@body) tf# m#)))
 
 
 (def ^:dynamic *auto-init*
@@ -1371,6 +1439,16 @@
               (if al (assoc t :talign al) t)))
           t pas))
 
+(defn- name-typed
+  "c-silent-2-1223: a type name's type `t` with the `aligned` and `vector_size` of its specifiers (its form's :c/spec, `sp`), which
+  are the whole type's, a pointer's too (gcc 15.2: _Alignof(int __attribute__((aligned(16))) *) is 16); of several aligned the last,
+  a lower one than the type's own too. They were read and dropped."
+  [t sp]
+  ;; :c/decl-attrs has all of them, :c/type-attrs the ones after the type again
+  (if-let [as (seq (or (:c/decl-attrs sp) (:c/type-attrs sp)))]
+    (paren-typed t [as])
+    t))
+
 (defn- fn-result
   "queue 873: a declared or defined function's result type `ret` with the vector_size of its name's metadata `m`, in its
   declarator's parentheses or with the declaration (gcc's manual: a function's vector_size is its return value's)."
@@ -1402,10 +1480,9 @@
             (when (and (not (identical? f *param-type*)) (some #(= "mode" (first %)) (attr-items (:c/type-attrs sp))))
               (unsupported! "the attribute mode in a type name")))
         ;; K3-D5: a type name's specifiers (sizeof, a cast, a compound literal): an enumeration's `}` attributes
-        t (if-let [p (when sp (decl-post f sp))]
-            (binding [*enum-post* p] (parse-type* f))
-            (parse-type* f))]
-    (if pas (paren-typed t pas) t)))
+        t (if sp (with-post f sp (parse-type* f)) (parse-type* f))
+        t (if pas (paren-typed t pas) t)]
+    (if (and sp (not (identical? f *param-type*))) (name-typed t (less-post sp f)) t)))
 
 (defn- parse-type*
   "A type form's type; struct, union and enum definitions in it defined where they stand,
@@ -1533,10 +1610,17 @@
   (vec (mapcat
          (fn [m]
            (cond
+             ;; c-silent-3-1223: the state changes there, for the structure's own layout at its `}` and for what follows
+             (and (seq? m) (= 'c/pragma (first m))) (do (pragma-pack! m) [])
              (and (seq? m) (= 'c/static-assert (first m))) (do ((resolve 'arbace.c.check/check-decl) m) [])
              (and (seq? m) (= 'c/bits (first m)))
-             (let [[_ t w] m tt (parse-type t) wv (:v (binding [*line* (or (:line (meta m)) *line*)] (exi w)))]
-               [{:name nil :t tt :bits (long (or wv 0))}])
+             ;; c-silent-2-1223: a nameless bit-field's own `aligned` moves it and what follows, as a named one's; it was dropped
+             (let [[_ t w] m tt (with-post t (meta m) (parse-type t)) wv (:v (binding [*line* (or (:line (meta m)) *line*)] (exi w)))
+                   as (attrs-of (less-post (meta m) t) :c/attrs :c/after-attrs :c/decl-attrs)
+                   al (seq (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as))]
+               [(cond-> {:name nil :t tt :bits (long (or wv 0))}
+                  al (assoc :align (reduce max al))
+                  (some #(= "packed" (first %)) as) (assoc :mpacked true))])
              (and (seq? m) (= 'c/group (first m)))
              (let [bt (with-post (second m) (meta (first (drop 2 m))) (parse-type (second m)))]
                (binding [*base* bt *base-form* (second m)] (member-forms (drop 2 m))))
@@ -1562,16 +1646,10 @@
                    t (if (and (some? bits) (cx :unsigned-bitfields) (not (:c/signed mm)) (#{:int :long :llong :int128 :char :schar :short} (:k t)))
                        (let [u (unsigned-of (unq t))] (if (:q t) (assoc u :q (:q t)) u))
                        t)
-                   as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
-                   ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's
-                   ep (and (enum-def-form? (spec-base (if (= 'c/base (:tag mm)) *base-form* (:tag mm))))
-                           (some #(= "packed" (first %)) (attr-items (:c/type-attrs mm))))
-                   ;; (the attributes before the specifiers, :c/decl-attrs less its tail :c/type-attrs, stay the member's)
-                   mpacked (some #(= "packed" (first %))
-                                 (if ep
-                                   (concat (attrs-of mm :c/attrs :c/after-attrs)
-                                           (attr-items (vec (drop-last (count (:c/type-attrs mm)) (:c/decl-attrs mm)))))
-                                   as))
+                   ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's; C23's after any
+                   ;; specifiers nobody's (gcc 15.2 ignores it there; c-silent-2-1223)
+                   as (attrs-of (less-post mm (:tag mm)) :c/attrs :c/after-attrs :c/decl-attrs)
+                   mpacked (some #(= "packed" (first %)) as)
                    ;; a member's: of several aligned the strictest (after-tag 258; gcc 15.2, main 2026-12-20)
                    al (let [xs (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as)] (when (seq xs) (reduce max xs)))
                    al (if-let [x (:c/alignas mm)] (max (long (or al 1)) (long (or (:v (exi x)) 1))) al)
@@ -1686,7 +1764,14 @@
             ms (member-forms body)
             _ (attr-args! fm)
             _ (when (contains? fm :c/alignas) (exi (:c/alignas fm)))
-            as (apply attrs-of fm all-attr-keys)
+            ;; c-silent-3-1223: C23's attributes after the `}` are the specifiers' type's, of which gcc aligns a variant (`struct { char a; }
+            ;; [[gnu::aligned(8)]]` of size 1 and alignment 8, the tag's own 1) and packs nothing
+            {gnu true std false} (group-by #(and (seq? %) (= '__attribute__ (first %))) (:c/end-attrs fm))
+            std (attr-items (vec std))
+            ;; (none that stands before `struct` in a declaration without a declarator, :c/decl-attrs: gcc 15.2 ignores it; c-silent-2-1223)
+            as (concat (apply attrs-of (assoc (dissoc fm :c/decl-attrs) :c/end-attrs (vec gnu)) all-attr-keys)
+                       (remove #(#{"packed" "aligned"} (first %)) std))
+            tal (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) std))
             ;; after-tag 419: a definition's scalar_storage_order, wherever it stands (after the keyword, after the `}`)
             _ (sso-attr! as)
             packed (some #(= "packed" (first %)) as)
@@ -1698,7 +1783,7 @@
         ;; the 244 request: GNU's ms_struct (gcc_struct the default here; of the two the first written wins, gcc ignoring the
         ;; other as incompatible)
         (.put r :ms (= "ms_struct" (some #(#{"ms_struct" "gcc_struct"} (first %)) as)))
-        ;; CS290 (a): the pack state as it is now (a statement-level #pragma pack changes it inside a body)
+        ;; CS290 (a): the pack state as it is now, at the `}` (a #pragma pack inside a body, or among the members, changes it)
         (let [pk (:pack @(cx :pack-state))]
           (when pk (feat! :cc-attr-layout))
           (layout! r ms kind packed pk))
@@ -1727,7 +1812,7 @@
               (and (:bits m) (zero? (long (:bits m)))) nil ; no place of its own
               (:bits m) (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " @" (+ (* 8 (long (:off m))) (long (:bitoff m))) " " (:bits m) " " (tstr (:t m))))
               :else (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " " (:off m) " - " (tstr (:t m))))))
-          t)))))
+          (if tal (assoc t :talign tal) t))))))
 
 (defn- enum-type-of
   "gcc's compatible type of an enumerated type from its values (§12.3). Wider than int: gcc 15.2's c-decl.cc finish_enum
@@ -1793,9 +1878,7 @@
         ;; K3-D5: GNU's packed on the definition (finish_enum's decl_attributes, c-decl.cc 10153): after `enum` (:c/attrs), after
         ;; its `}` in an empty declaration (:c/type-attrs) or in a declarator's specifiers (*enum-post*); a fixed underlying type
         ;; keeps its own (finish_enum's TYPE_PACKED block is for an enumeration without one, 10184)
-        packed (and body (some #(= "packed" (first %))
-                               (concat (attrs-of (meta f) :c/attrs :c/type-attrs)
-                                       (when (and *enum-post* (identical? f (:form *enum-post*))) (attr-items (:attrs *enum-post*))))))
+        packed (and body (enum-packed? f (when (and *enum-post* (identical? f (:form *enum-post*))) (:attrs *enum-post*))))
         ;; CS174 (a): the underlying type's own text defined this enumeration (`enum f : typeof (sizeof (enum f : T { B })) { B }`)
         nested-under (boolean (and tag body under
                                    (let [^HashMap now (.get ^HashMap (:tags (top-scope)) tag)]
@@ -4038,10 +4121,8 @@
           (catch Exception _ nil))))))
 
 (defn- check-init
-  "An initializer's expressions checked (its values' types are the object's, converted). `et`, the element type of a
-  one-dimensional array of scalars, has the plain elements converted as an initialization (nullptr_t's rules, CS141)."
-  ([init] (check-init init nil))
-  ([init et]
+  "An initializer's expressions checked, each one's result put in *init-results*; list-conv! converts them to what they initialize."
+  [init]
   (cond
     (and (seq? init) (= 'init (first init)))
     (doseq [e (rest init)]
@@ -4057,10 +4138,9 @@
                                              (cond (keyword? d) nil
                                                    (vector? d) (doseq [x d] (idx! x))
                                                    :else (idx! d))))
-        (and et (not (seq? e))) (let [r (ex e)] (ptr-conv! et r "initialization") (when *init-results* (.put ^IdentityHashMap *init-results* e r)) r)
         :else (check-init e)))
     (and (seq? init) (= 'c/embed (first init))) nil
-    :else (let [r (ex init)] (when *init-results* (.put ^IdentityHashMap *init-results* init r)) r))))
+    :else (let [r (ex init)] (when *init-results* (.put ^IdentityHashMap *init-results* init r)) r)))
 
 (defn- unq*
   "A type without the qualifiers at its top (and, for an array, on its elements)."
@@ -4087,14 +4167,40 @@
     (= ctx "return") (str "returning " (tstr st) " from a function with return type " (tstr dt))
     :else ctx))
 
+(defn- misfit
+  "gcc's words where no conversion as assignment is from the type `st` (decayed) to `dt` in `ctx`, neither a qualified type (6.5.17.2p1;
+  convert_for_assignment's end): a structure or union to or from anything but its own type, a pointer to or from a floating type, a
+  void value; nil where there is one, or where the types are not told apart here (a vector's, nullptr_t's)."
+  [^String ctx dt st rs]
+  (let [kd (:k dt) ks (:k st)
+        no? (cond
+              (or (#{:invalid :vector :void :fn} kd) (#{:invalid :vector :nullptr nil} ks)) false
+              (= :void ks) :void
+              (or (record-type? dt) (record-type? st))
+              (not (or (and (record-type? dt) (:builtin-call rs) (int-type? st)) ; a builtin whose type is not known here
+                       (and (record-type? dt) (record-type? st) (compatible? dt st))
+                       ;; an argument for a transparent union: a member's (GNU)
+                       (and (= :union kd) (or (:transparent dt) (some-> ^HashMap (:rec dt) (.get :transparent))))))
+              :else (or (and (ptr-type? dt) (or (float-type? st) (complex-type? st)))
+                        (and (ptr-type? st) (or (float-type? dt) (complex-type? dt)))))]
+    (cond
+      (= :void no?) "void value not ignored as it ought to be"
+      (not no?) nil
+      (= ctx "initialization") (if (record-type? dt) "invalid initializer"
+                                 (str "incompatible types when initializing type '" (tstr dt) "' using type '" (tstr st) "'"))
+      (= ctx "assignment") (str "incompatible types when assigning to type '" (tstr dt) "' from type '" (tstr st) "'")
+      (= ctx "return") (str "incompatible types when returning type '" (tstr st) "' but '" (tstr dt) "' was expected")
+      :else (str/replace ctx #"^passing argument" "incompatible type for argument"))))
+
 (defn- ptr-conv!
-  "6.5.17.2 / 6.5.2.2 / 6.8.7.4: the pointer result `rs` converted to the pointer type `dst` in `ctx` (assignment,
-  initialization, argument or return): gcc 14+ gives an error for pointee types that are not compatible (types of
+  "6.5.17.2 / 6.5.2.2 / 6.8.7.4: the result `rs` converted to the type `dst` in `ctx` (assignment,
+  initialization, argument or return): no conversion at all (misfit) is an error; of a pointer's to a pointer type gcc 14+ gives an error for pointee types that are not compatible (types of
   one integer class differing in signedness are only a warning), and a pedwarn for a discarded qualifier."
   [dst rs ctx]
   (let [dt (unq dst) st (decay (unq (:t rs)))]
     ;; C23 6.3.2.4 (nullptr_t): to a pointer or bool from nullptr_t, to nullptr_t from nullptr_t or a null pointer constant only
     (cond
+      (misfit ctx dt st rs) (err! (misfit ctx dt st rs))
       (and (= :nullptr (:k st)) (not (#{:ptr :nullptr :bool :invalid :vector} (if (= :enum (:k dt)) (:k (enum-under dt)) (:k dt)))))
       (err! (str "incompatible types when converting nullptr_t to " (tstr dt) " in " ctx))
       (and (= :nullptr (:k dt)) (not (#{:nullptr :invalid} (:k st))) (not (null-const-npc? rs)))
@@ -4127,6 +4233,38 @@
           ;; pointers to tagged types of one tag with other contents: gcc's pedwarn of C23's tag compatibility
           (cx :permissive) nil
           :else (err! (str ctx ": incompatible pointer type " (tstr st) " to " (tstr dt))))))))
+
+(defn- only-arith?
+  "Whether every scalar in the type t is arithmetic."
+  [t]
+  (let [t (unq t)]
+    (case (:k t)
+      (:array :vector) (only-arith? (:of t))
+      (:struct :union) (every? #(only-arith? (:t %)) (when (:rec t) (.get ^HashMap (:rec t) :members)))
+      (arith-type? t))))
+
+(defn- list-conv!
+  "Each value of the braced initializer `init` converted to the type of the scalar it initializes in an object of type t (C23
+  6.7.11p13 and p23: as by assignment), by the walker: `{ u }` of a structure's own type u gives its first member the whole u, which
+  no int takes (c-static-init-1223: the member had u's address). rs has check-init's results. A list whose values and scalars are all
+  arithmetic has nothing to ask, and one the walker cannot follow, or with a range past 65,536 elements, is left to the builder."
+  [t init ^IdentityHashMap rs]
+  (letfn [(plain? [e] (not (or (keyword? e) (and (seq? e) (#{'at 'init 'c/embed} (first e))))))
+          (any [f x] (some (fn [e] (cond (plain? e) (f e) (and (seq? e) (= 'init (first e))) (any f e))) (rest x)))
+          (iv [x] (let [v (:v (exi x))] (when (integer? v) v)))
+          (wide? [x] (some (fn [e] (when (seq? e)
+                                     (case (first e)
+                                       at (some #(and (vector? %) (let [a (iv (first %)) b (iv (second %))] (or (nil? a) (nil? b) (< 65536 (- b a))))) (rest e))
+                                       init (wide? e)
+                                       nil)))
+                           (rest x)))]
+    (when (and (any (fn [e] (when-let [r (.get rs e)] (or (not (arith-type? (unq (:t r)))) (not (only-arith? t))))) init)
+               (not (wide? init)))
+      (doseq [[op _ dt v] (try (first (init-walk t init {:vtype (fn [x] (:t (.get rs x))) :ival iv :flex (atom 0)}))
+                               (catch arbace.lang.ExceptionInfo e (when-not (:c/iw (ex-data e)) (throw e))))
+              :when (#{:store :bits} op)
+              :let [r (.get rs v)] :when r]
+        (binding [*line* (or (:line (meta v)) *line*)] (ptr-conv! dt r "initialization"))))))
 
 (defn- assign-check [rl rr]
   (when (and (:lv rl) (contains? (quals (:t rl)) :const) (not (:init rl)))
@@ -4485,9 +4623,10 @@
             sizeof-type (let [t (parse-type (first args))] (emit! (if (var-size? t) (res t-ulong :tt t) (sizeof-res t)))) ; :tt, the builder's (queue 165)
             alignof (let [r (unevaluated (constantly false) (ex (first args)))
                           dal (when (and (:entry r) (or (symbol? (first args)) (and (seq? (first args)) (= 'c/id (first (first args))))))
-                                (:dalign (:entry r)))]
+                                (:dalign (:entry r)))
+                          oal (when dal (:oalign (:entry r)))]
                       (when (bit-field? r) (err! "'_Alignof' applied to a bit-field"))
-                      (emit! (res t-ulong :v (or (:malign r) (if dal (max (long dal) (long (align-of (:t r)))) (align-of (:t r)))))))
+                      (emit! (res t-ulong :v (or (:malign r) oal (if dal (max (long dal) (long (align-of (:t r)))) (align-of (:t r)))))))
             alignof-type (let [t (parse-type (first args))]
                            (when (incomplete-type? t) (err! "invalid application of 'alignof' to incomplete type"))
                            (emit! (res t-ulong :v (align-of t))))
@@ -4496,7 +4635,7 @@
                                cx? (:constexpr (meta f))
                                t (binding [*tag-context* (if cx? "'constexpr' compound literal" *tag-context*)] (parse-type tf))
                                _ (when cx? (constexpr-object-check! t))
-                               rs (when cx? (IdentityHashMap.))
+                               rs (if cx? (IdentityHashMap.) (or *init-results* (IdentityHashMap.)))
                                _ (when (and (empty? els) (= :array (:k t)) (nil? (:n t)) (not (:vla t)))
                                    (err! "array of unknown size with empty initializer"))
                                t (if (and (= :array (:k t)) (nil? (:n t)))
@@ -4506,10 +4645,12 @@
                                               (not (and (seq? (first els)) ('#{init at c/embed} (first (first els))))))
                                      (first els))
                                ;; queue 854: c-parser.cc's start_init of a compound literal (global_bindings_p (), static or constexpr)
-                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)
+                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* rs
                                             *in-init* (boolean (or (file-scope?) (:static (meta f)) cx?))]
                                     (if one (check-init one) (do (check-init (apply list 'init els)) nil)))
-                               _ (when rs (when (and one r1) (.put rs one r1)) (constexpr-walk! t (apply list 'init els) rs))]
+                               _ (when (and one r1) (.put rs one r1))
+                               _ (list-conv! t (apply list 'init els) rs)
+                               _ (when cx? (constexpr-walk! t (apply list 'init els) rs))]
                            (when (vla? t) (err! "compound literal has variable size"))
                            ;; queue 884 (after-tag 271, g-complit.c): a compound literal in a block is automatic, its flexible array
                            ;; member given an initializer refused as an object's is (gcc 15.2's run)
@@ -4747,8 +4888,12 @@
         ;; the declaration's own alignment (gcc's DECL_ALIGN: the aligned attributes and alignment specifiers of every
         ;; declaration of the identifier, merged by duplicate_decls), which __alignof__ of the name reads (c_alignof_expr's
         ;; DECL_P case; align-3: a function declared aligned(256), defined without it)
-        dal (max (long (or (:dalign prev*) 0)) (long (or (:c/declared-align m) 0))
-                 (long (reduce max 0 (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (apply attrs-of m all-attr-keys)))))
+        own (max (long (or (:c/declared-align m) 0))
+                 (long (reduce max 0 (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (apply attrs-of (less-post m (or (:tag m) (:c/ret-type m))) all-attr-keys)))))
+        dal (max (long (or (:dalign prev*) 0)) own)
+        ;; an object's, as __alignof__ of the name reads it: lower than its type's too (`int x __attribute__((aligned(1)))`: 1), the greatest of
+        ;; its declarations', the type's for one without an attribute (c-silent-2-1223)
+        oal (when-not (or fn? (= :fn (:k t))) (max (long (or (:oalign prev*) 0)) (cond (pos? own) own (incomplete-type? t) 0 :else (long (align-of t)))))
         ;; an attribute ci doesn't implement that makes the name another symbol's or none's: a reference is refused (queue 870)
         sym-attr (or (:sym-attr prev*) (some #(#{"weakref" "ifunc"} (first %)) (apply attrs-of m all-attr-keys)))
         ;; a nested function's own key, the same over its declarations (note-fn-decl!): an `auto` declaration may be in a scope
@@ -4759,7 +4904,7 @@
                     (when-not (:def (get (:fns (some-> (cx :fn-attrs) deref)) k)) k))
                   (Object.)))
         e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
-           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :nfn nfn}
+           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :oalign oal :nfn nfn}
         e (if param (assoc e :param true) e)]
     (attr-args! m)
     (when (and fn? (not param)) (note-fn-decl! (or nfn n) m))
@@ -4996,10 +5141,8 @@
                       ;; brace elision: an expression for an array of scalars initializes its first element (`{ v115.c }`)
                       (let [mt (unq (:t m))]
                         (when (and (= :array (:k mt)) (not (#{:struct :union :array} (:k (unq (:of mt))))) (not (string? e)))
-                          (ptr-conv! (:of mt) (.get rs e) "initialization")
                           (constexpr-scalar! (:of mt) e (.get rs e))))
-                      (do (ptr-conv! (:t m) (.get rs e) "initialization")
-                          (constexpr-walk! (:t m) e rs)
+                      (do (constexpr-walk! (:t m) e rs)
                           (recur (next els) (if (= :union (:k ut)) (count ms) (inc i)))))))))))
         :array
         (when-not (#{:struct :union :array} (:k (unq (:of ut))))
@@ -5363,16 +5506,14 @@
         (when (and (:static m) (not (file-scope?)) (not= :fn (:k (unq t))))
           (inline-static! n (if (:constexpr m) (qual t :const) t)))
         (when has-init
-          (let [rs (when (:constexpr m) (IdentityHashMap.))
+          (let [rs (IdentityHashMap.)
                 r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) n *underspec*)
-                            *init-results* (or rs *init-results*)
+                            *init-results* rs
                             ;; queue 854: c-parser.cc's start_init (TREE_STATIC (d) || constexpr): gcc's in_init
                             *in-init* (boolean (or (file-scope?) (:static m) (:constexpr m)))
                             ;; queue 814 (review 814's H1, ported at the merge): gcc's require_constant, static storage or constexpr
                             *static-init* (boolean (or (file-scope?) (:static m) (:thread_local m) (:constexpr m)))]
-                    (if (and (seq? init) (= 'init (first init))) (do (check-init init (let [ut (unq t)]
-                                                                                        (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
-                                                                                          (unq (:of ut))))) nil) (ex init)))
+                    (if (and (seq? init) (= 'init (first init))) (do (check-init init) (list-conv! t init rs) nil) (ex init)))
                 _ (when r (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
                 ;; item 382 (decision 86, gcc 15.2's answers data/885w v99, v100): a static or file-scope object's initializer
                 ;; whose value hides a side effect (:eff, `__imag__ vd` of a volatile vd: build_unary_op's omit_one_operand keeps
@@ -5401,7 +5542,7 @@
                     (when (and (not (file-scope?)) (:static m) (not (:constexpr m)) (auto-complit-address? t init))
                       (err! "initializer element is not constant")))
                 _ (when (:constexpr m) (constexpr-check! t init r))
-                _ (when rs (when r (.put rs init r)) (constexpr-walk! t init rs))
+                _ (when (:constexpr m) (when r (.put rs init r)) (constexpr-walk! t init rs))
                 ;; c-tails: a constexpr union's initialized member, the only one a constant expression may read
                 _ (when (and (:constexpr m) (= :union (:k (unq t))) (:rec (unq t)))
                     (let [ms (.get ^HashMap (:rec (unq t)) :members)
@@ -5562,7 +5703,8 @@
         _ (paren-fn-attrs! m)
         n (ident nm)]
     (if (vector? ps)
-      (let [t (fn-vm-check! n (binding [*decl-name* n] (parse-type (list 'fn ps (or (:tag (meta ps)) 'int)))) m)
+      (let [tf (list 'fn ps (or (:tag (meta ps)) 'int))
+            t (fn-vm-check! n (binding [*decl-name* n] (with-post tf m (parse-type tf))) m)
             t (assoc t :ret (fn-result (:ret t) m))]
         (when (:thread_local m) (err! "storage class specifier '_Thread_local' in a function declaration"))
         (record! nm (declare-object! n t m :fn nil false)))
@@ -5575,7 +5717,7 @@
         m (assoc (meta nm) :tag tf)
         t (vectorize (binding [*decl-name* n] (with-post tf m (parse-type tf))) m)
         ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
-        t (if-let [al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs)))]
+        t (if-let [al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of (less-post m tf) :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs)))]
             (assoc t :talign al) t)
         ;; transparent_union on a typedef: a transparent copy of a complete union (c-attribs.cc)
         t (if (and (= :union (:k t)) (some #(= "transparent_union" (first %)) (attrs-of m :c/attrs :c/after-attrs :c/decl-attrs :c/list-attrs))
@@ -5646,7 +5788,7 @@
                     bt (binding [*tag-context* (if (some #(and (seq? %) (:constexpr (meta (second %)))) ds)
                                                  "underspecified object declaration" *tag-context*)]
                          (with-post tf (let [d (first ds)] (when (and (seq? d) (next d)) (meta (second d)))) (parse-type tf)))]
-                (binding [*base* bt] (doseq [d ds] (check-decl d))))
+                (binding [*base* bt *base-form* tf] (doseq [d ds] (check-decl d))))
       c/static-assert (let [[_ e] f errs (.size ^ArrayList (cx :errors)) r (exi e)]
                         ;; (fault-classes-1223: one whose value this reading does not compute had been taken as true without a word)
                         (when (and *unjudged* (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))))
@@ -5865,13 +6007,7 @@
     ;; gcc, so built as the attribute's (429); default too (queue 870); big-endian, or anything else, refused
     (when-let [[_ p] (re-find #"^\s*(?:#\s*pragma\s+)?(weak|redefine_extname|scalar_storage_order(?!\s+(?:default|little\s*-\s*endian\b)))\b" t)]
       (unsupported! (str "#pragma " p)))
-    (when (re-find #"\bpack\b" t)
-      (let [n (some-> (re-find #"pack\s*\(\s*(?:push\s*,\s*)?(\d+)" t) second Long/parseLong)]
-        (cond
-          (re-find #"pack\s*\(\s*\)" t) (swap! (cx :pack-state) assoc :pack nil)
-          (re-find #"pop" t) (swap! (cx :pack-state) (fn [s] (let [st (:stack s)] (assoc s :pack (peek st) :stack (if (seq st) (pop st) st)))))
-          n (swap! (cx :pack-state) (fn [s] (assoc (if (re-find #"push" t) (update s :stack (fnil conj []) (:pack s)) s) :pack n)))
-          :else nil)))))
+    (swap! (cx :pack-state) pp/pack-step t)))
 
 (declare check-top)
 

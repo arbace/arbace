@@ -200,16 +200,14 @@
        (later! (fn [] (binding [e/*line* (or (code/fline f) l) e/*gofile* (or e/*gofile* fi)]
                         (when (verify! f tps targs extra) (mono-record! f tps targs)))))))))
 
-(def ^:private instances (java.util.concurrent.ConcurrentHashMap.))
-
-(defn clear-instances!
-  "Forgets every generic type's instances (only when no checked package that holds them is in
-  use any more: the resolve mode's sessions dropped)."
-  []
-  (.clear ^java.util.concurrent.ConcurrentHashMap instances))
+(defn- instances-of
+  "The table that has the instance of generic named type g with canonical arguments targs, by [g targs]: its holder's
+  (types/instance-holder), not one of the process, which kept every session's types for ever (goi-instances-1223)."
+  ^java.util.concurrent.ConcurrentHashMap [g targs]
+  (:instances (t/info (t/instance-holder g targs))))
 
 (defn instantiate
-  "The instance of generic named type g with type arguments targs (one per argument list)."
+  "The instance of generic named type g with type arguments targs (one per argument list: instances-of)."
   [f g targs]
   (e/generic!)
   (if-not (t/named? g)
@@ -225,22 +223,22 @@
         (do (when f
               (err! f :WrongTypeArgCount "%s type arguments for type %s: have %d, want %d"
                     (if (< (count targs) (count tps)) "not enough" "too many") (:name i) (count targs) (count tps)))
-            (let [k [g (mapv t/canon targs)]]
-              (or (.get instances k)
+            (let [cs (mapv t/canon targs) k [g cs] insts (instances-of g cs)]
+              (or (.get insts k)
                   (let [nt (t/new-named (assoc (select-keys i [:obj :name :pkg :pkg-name :local]) :origin g :targs targs
                                                :line (or (code/fline f) (e/current-line)) :file (:name e/*gofile*)
                                                :underlying :invalid))]
-                    (or (.putIfAbsent instances k nt) nt)))))
+                    (or (.putIfAbsent insts k nt) nt)))))
         :else
-        (let [k [g (mapv t/canon targs)]]
+        (let [cs (mapv t/canon targs) k [g cs] insts (instances-of g cs)]
           (verify-later! f tps targs)
-          (or (.get instances k)
+          (or (.get insts k)
               (let [nt (t/new-named (assoc (select-keys i [:obj :name :pkg :pkg-name :local]) :origin g :targs targs
                                           ;; its position, for cycles (code/valid-type!)
                                           :line (or (code/fline f) (e/current-line)) :file (:name e/*gofile*)))
                     m (zipmap tps targs)]
                 (t/update-info! nt assoc :subst m :lazy-under (fn [] (subst (t/under g) m)))
-                (or (.putIfAbsent instances k nt) nt))))))))
+                (or (.putIfAbsent insts k nt) nt))))))))
 
 (defn instance-under!
   "Completes an instance's underlying type (lazily: its origin may be in progress)."
@@ -570,14 +568,14 @@
 
 (defn- verify-val!
   "Compares a package constant's value with its :val (§3.6)."
-  [nf x n]
+  [nf x n init]
   (let [m (meta nf)]
     (cond
       (contains? m :val)
       (if (code/val-equal? (:val m) n)
         (e/verified! :val nf)
         (e/annotation-error! nf ":val" (o x :name) (pr-str (:val m)) (code/val-form-str (:val n) (:type n))))
-      (and (:annotated (:flags *ctx*)) (not= :unknown (:val n)))
+      (and (:annotated (:flags *ctx*)) (not= :unknown (:val n)) (not (and (some? init) (code/literal-itself? init n))))
       (e/annotation-error! nf ":val" (o x :name) "none" (code/val-form-str (:val n) (:type n))))))
 
 (defn- const-decl! [x d]
@@ -621,7 +619,8 @@
               (do (oset! x :type (:type n))
                   (oset! x :val (:val n))
                   (vswap! d assoc :tree {:op :const-decl :obj x :value n :line (code/fline form)})
-                  (verify-val! form x n)))))))
+                  ;; (an inherited initializer is not written at this constant)
+                  (verify-val! form x n (when-not (:inherited @d) init))))))))
     (when-not (o x :undeclared) (e/answer! form {:def x})))))
 
 (defn- var-decl! [x d]

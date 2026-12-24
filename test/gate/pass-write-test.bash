@@ -61,7 +61,7 @@ S=$T/run
 setup() {  # setup LOGBYTES: a fresh log of that size for step s1
   rm -rf "$S/logs"; mkdir -p "$S/logs/plan" "$S/store" "$S/bin/lib" "$S/.git" # (bin/lib, .git: queue 638, gate-run.bash loads in a checkout)
   head -c "$1" /dev/zero | tr '\0' 'x' > "$S/logs/s1.log"; echo >> "$S/logs/s1.log"
-  echo "host gate 0123456789ab" > "$S/logs/plan/s1.inputs"
+  echo "host gate 0123456789ab" > "$S/logs/plan/s1.inputs"; date +%s > "$S/logs/s1.start"   # (step writes it as the step begins)
   echo 12 > "$S/logs/s1.secs"
   echo '{:step "s1" :wall-s 12 :cpu-s 10.5 :maxrss-kib 2048 :tree-peak-kib 4096 :wait-s 0 :inner-wait-s 0}' > "$S/logs/s1.mem"
 }
@@ -148,4 +148,39 @@ pubrun 2
 for n in empty cut good absent; do whole "$G/$n" "$(hex "$n")" || bad "published again: $n no longer whole"; done
 grep -q '^   0 passes' "$P/out2" && ok "published again: nothing published ($(sed 's/^ *//' "$P/out2" | tail -1))" \
   || bad "published again: $(tail -1 "$P/out2")"
+
+# 7. (2026-12-23, the seed audit's findings 1 and 2) a pass's kept output has its digest, asked when a pass is read, put back or
+# published; a pin the plan had as missing that is there after the step
+outrun() {  # outrun LIB COMMAND: a pass of o1 with an output recorded by LIB, then COMMAND
+  ( root=$S logs=$S/logs store=$S/store commit=0000000 dirty=false; . "$1"
+    declare -A key outputs; key[o1]=$K outputs[o1]=yes; rm -rf "$S/logs/out" "$S/store"; mkdir -p "$S/logs/out/o1/sub"
+    echo log > "$S/logs/o1.log"; echo v > "$S/logs/out/o1/v"; echo w > "$S/logs/out/o1/sub/w"; echo "host gate 0" > "$S/logs/plan/o1.inputs"; date +%s > "$S/logs/o1.start"
+    record_pass o1 || exit 9
+    eval "$2" ) > "$S/out" 2>&1; }
+O='"$store/o1/$K"'
+outcase() {  # outcase LIB: the cases' statuses with LIB: read whole, put back, damaged read, damaged put back, gone, undigested
+  local r=
+  for c in "pass_reads $O.edn o1 $K" "restore_out o1 && cat $S/logs/out/o1/sub/w" "echo x > $O.out/sub/w; pass_reads $O.edn o1 $K" \
+           "echo x > $O.out/sub/w; restore_out o1; r=\$?; [ ! -e $S/logs/out/o1 ] || exit 0; exit \$r" "rm -rf $O.out; pass_reads $O.edn o1 $K" \
+           "sed -i 's/ :out-sha256 \"[0-9a-f]*\"//' $O.edn; pass_reads $O.edn o1 $K"; do outrun "$1" "$c"; r="$r$? "; done; echo "$r"; }
+setup 10; r=$(outcase "$T/src/gate-run.bash")
+[ "$r" = "0 0 1 1 1 1 " ] && ok "a kept output: whole read and put back; changed, gone or without a digest: neither" || bad "a kept output: statuses $r (want 0 0 1 1 1 1)"
+for m in out-read out-restore; do
+  sed -E "s/^( *).*MUTANT:$m\$/\1$( [ $m = out-read ] && echo : || echo return 0)/" "$T/src/gate-run.bash" > "$T/src/mutant.bash"
+  if cmp -s "$T/src/gate-run.bash" "$T/src/mutant.bash"; then bad "mutant $m changes nothing"
+  else x=$(outcase "$T/src/mutant.bash"); [ "$x" != "$r" ] && ok "mutant $m caught ($x)" || bad "mutant $m survives"; fi
+done
+logcase() {  # logcase LIB: pass_reads with LIB: the log whole, changed, gone
+  local c r=; for c in :  "echo x >> $S/store/o1/$K.log" "rm $S/store/o1/$K.log"; do outrun "$1" "$c; pass_reads $O.edn o1 $K"; r="$r$? "; done; echo "$r"; }
+r=$(logcase "$T/src/gate-run.bash")
+[ "$r" = "0 1 1 " ] && ok "a pass's log: whole read; changed or gone: no pass" || bad "a pass's log: statuses $r (want 0 1 1)"
+sed 's/return 1   # MUTANT:log-read/return 0   # /' "$T/src/gate-run.bash" > "$T/src/mutant.bash"
+x=$(logcase "$T/src/mutant.bash"); [ "$x" = "0 1 0 " ] && ok "mutant log-read caught ($x)" || bad "mutant log-read: $x (want 0 1 0)"
+P2=$T/pub2; rm -rf "$P2"; mkdir -p "$P2/to"
+outrun "$T/src/gate-run.bash" "cp -a $S/store $P2/from; echo x > $P2/from/o1/$K.out/v; . $T/src/publish.bash; publish_passes $P2/from $P2/to; [ ! -e $P2/to/o1/$K.edn ] && echo none
+  rm -rf $P2/from; cp -a $S/store $P2/from; publish_passes $P2/from $P2/to; pass_reads $P2/to/o1/$K.edn o1 $K && echo whole"
+[ "$(grep -xE 'none|whole' "$S/out" | tr '\n' ' ')" = "none whole " ] && ok "published: a pass whose output changed is not, a whole one is with its output" || bad "the publication of outputs: $(cat "$S/out")"
+missing() { ( root=$S logs=$S/logs; . "$1"; printf 'pin missing new.pin\nlogic missing gone\n' > "$logs/plan/s1.inputs"; : > "$logs/s1.start"; rm -f "$root/new.pin"
+  inputs_unchanged s1; a=$?; : > "$root/new.pin"; inputs_unchanged s1; echo "$a $?" ) 2>&1; }
+[ "$(missing "$T/src/gate-run.bash")" = "0 1" ] && ok "a pin missing in the plan and there after the step: its inputs changed" || bad "a pin that appeared: $(missing "$T/src/gate-run.bash")"
 exit $fail

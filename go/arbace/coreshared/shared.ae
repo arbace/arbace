@@ -7,7 +7,7 @@
   :doc "Package coreshared is the runtime of places shared by two worlds under Go's memory model (doc/core/SPEC.md §20.7.1): the flat
 world's lowered unit (arbace.kernel.shared) loaded on CR3's evaluator, each of its accesses to a declared place an operation of
 sync/atomic, and the Go world's pointers to the same memory.\n"
-  :imports [[fmt "fmt"] [os "os"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [time "time"] [unsafe "unsafe"]
+  :imports [[fmt "fmt"] [os "os"] [strconv "strconv"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [time "time"] [unsafe "unsafe"]
             [ci "arbace/ci"] [coreflat "arbace/coreflat"] [crt "arbace/crt"]])
 
 (go/type Place "Place is a declared place (bound.shared): its name, its type (i32, u32, i64, u64; u128 with Race), whether plain accesses are
@@ -28,8 +28,24 @@ the lock of its one C thread (a call from Go holds it; an access to a place neve
           ^{:tag sync/Mutex} mu))
 
 (go/var ^{:tag string :doc "Control weakens the runtime for a negative control: plain-c (C's atomic loads and stores plain ones), lost-update (C's
-read-modify-writes a load and a store apart), store-8 (C's stores of the place x write 8), lost-wake (a wait's value read a
-millisecond before the lock is taken: read just before it, the fault is met in some runs only). Empty but in a control's run; read before any unit is opened.\n"} Control (os/Getenv "CORE_SHARED_CONTROL"))
+read-modify-writes a load and a store apart), store-8 (C's stores of the place x write 8), store-8-late (the same after CORE_SHARED_CONTROL_AFTER of them, up to CORE_SHARED_CONTROL_UNTIL of them when
+that is set: a clean batch after the batch with the fault), lost-wake (a wait's value read a
+millisecond before the lock is taken: read just before it, the fault is met in some runs only), never-late (a wait that finds
+the value changed counted as none: the sides never met, shared-wait-1223's control of the test's batches). Empty but in a control's run; read before any unit is opened.\n"} Control (os/Getenv "CORE_SHARED_CONTROL"))
+
+(go/var ^{:tag int64 :doc "ControlAfter is how many of C's stores of x store-8-late leaves whole (CORE_SHARED_CONTROL_AFTER, 0 when
+unset), and ControlUntil the last it writes 8 (CORE_SHARED_CONTROL_UNTIL, every one after them when unset).\n"}
+  ControlAfter (controlCount "CORE_SHARED_CONTROL_AFTER" 0))
+
+(go/var ^{:tag int64 :doc "ControlUntil: ControlAfter's.\n"} ControlUntil (controlCount "CORE_SHARED_CONTROL_UNTIL" (<< 1 62)))
+
+(go/var ^{:tag int64 :doc "controlStores counts C's stores of x under store-8-late.\n"} controlStores)
+
+(go/func controlCount "controlCount is the environment's variable NAME as a number, DEF when it is unset or none.\n" ^int64 [^string name ^int64 def]
+  (let [(values k err) (strconv/Atoi (os/Getenv name))]
+    (when (!= err nil)
+      (return def))
+    (return (conv int64 k))))
 
 (go/func trap "trap ends op with its message.\n" [^string op ^string format & ^{:tag (slice any)} a]
   (panic (+ op ": " (fmt/Sprintf format (spread a)))))
@@ -166,6 +182,16 @@ address, which the check has proved to be the place's.\n"
       (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
                 (atomic/StoreUint32 (conv (* uint32) (.-P pl)) 8)
                 (return (aget a 1)))))
+    ;; shared-wait-1223: the same fault once C has stored x ControlAfter times, so that it comes in a later batch of rounds, and
+    ;; until ControlUntil times, so that a clean batch follows it (a fault forgotten by a later batch, found by reading)
+    (when (and (== Control "store-8-late") (== kind "store") (== (.-Name pl) "x"))
+      (let [p (conv (* uint32) (.-P pl))]
+        (return (fn [^{:tag (* ci/Thread)} _ ^{:tag (slice ci/Arg)} a] :results [ci/Arg]
+                  (let [k (atomic/AddInt64 (addr controlStores) 1)]
+                    (if (and (> k ControlAfter) (<= k ControlUntil))
+                      (atomic/StoreUint32 p 8)
+                      (atomic/StoreUint32 p (conv uint32 (.-I (aget a 1))))))
+                  (return (aget a 1))))))
     (switch kind
       (case ["load"]
         (when plain
@@ -250,7 +276,8 @@ before a wake is either read here, or its wake finds this waiter. C's one thread
     (when (!= Control "lost-wake")
       (set! early (ival (.-Type pl) (load pl))))
     (when (!= early old)
-      (inc! (.-late pl))
+      (when (!= Control "never-late")
+        (inc! (.-late pl)))
       (.Unlock (.-mu pl))
       (return))
     (let [c (make (chan (struct)))]
