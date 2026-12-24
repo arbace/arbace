@@ -2729,10 +2729,10 @@ not). n past RLIMIT_NOFILE is EINVAL.
       cnt)))
 
 
-(go/method fdsMax "fdsMax is Linux's descriptor table's size (max_fds) for the open descriptors below 1<<20 (nr_open's default: emu's own descriptors\nabove it are not the program's): 64 (NR_OPEN_DEFAULT), else 128 times a power of two that holds the highest (alloc_fdtable's\nrounding; Linux's table never shrinks, this one follows the open descriptors).\n" ^int [^{:tag (* Sys)} s]
+(go/method fdsMax "fdsMax is Linux's descriptor table's size (max_fds) for the open descriptors: 64 (NR_OPEN_DEFAULT), else 128 times a power of two that holds the highest (alloc_fdtable's\nrounding; Linux's table never shrinks, this one follows the open descriptors).\n" ^int [^{:tag (* Sys)} s]
   (let [hi -1]
     (range [fd _ (.-fds s)]
-      (when (and (> fd hi) (< fd (<< 1 20)))
+      (when (> fd hi)
         (set! hi fd)))
 
     (when (< hi 64)
@@ -2818,7 +2818,8 @@ EINVAL inside a page, EEXIST for MAP_FIXED_NOREPLACE where something is mapped; 
 maps it: an offset not page-aligned EINVAL, a closed descriptor EBADF, no mapping type EINVAL, then the host's mapping of the file
 (hostMapFile: the file's own pages, a shared mapping's writes the file's, a private one copy-on-write; the host's errno, ENODEV for no
 regular file, EACCES for the descriptor's mode) at the guest's address (MAP_FIXED's, else Mem.Place's), read-only without PROT_WRITE.
-Where the host has no file mapping (TamaGo) the file's bytes from off are copied in, to its end (the rest zero): a private copy.
+Where the host has no file mapping (TamaGo) the file's bytes from off are copied in, to its end (the rest zero): a private copy; ENODEV for a
+shared mapping of a descriptor open for reading and writing.
 " ^int64 [^{:tag (* Sys)} s ^uint64 addr ^uint64 length ^uint64 prot ^uint64 flags ^int fd ^uint64 off]
   (when (!= (% off PageSize) 0)
     (return (- eINVAL)))
@@ -2868,7 +2869,10 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
         (when (!= err syscall/ENOSYS)
           (return (eno err))))
 
-      ;; no host mapping: a copy of the file's bytes
+      ;; no host mapping: a copy of the file's bytes, none for a shared mapping that may be written: what is written there would never be the
+      ;; file's (emu-shared-map-1224), so it is refused with the errno of a file system that maps none
+      (when (and (!= kind 2) (== (bit-and (.-flags of) syscall/O_ACCMODE) syscall/O_RDWR))
+        (return (- eNODEV)))
       (let [a (.mmap s addr length 3 (bit-or (bit-and flags 0x100050) 0x22) -1 0)]
         (when (< a 0)
           (return a))
@@ -4355,21 +4359,50 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
       (conv int64 off))))
 
 
-(go/method WriteBack "WriteBack writes b to fd's file at off, whatever the description's O_APPEND (emu's shared file mappings' write-back,
-queue 310: Linux's page cache writes a mapped page in place): the bytes written, or -errno (EBADF, a pipe's ESPIPE, a directory's EISDIR, the host's).
-" ^int64 [^{:tag (* Sys)} s ^int fd ^{:tag (slice byte)} b ^int64 off]
-  (let [of (.get s fd)]
+(go/type Held "Held is an open file description kept for a mapping of its file (emu's shared file mappings; emu-shared-map-1224), as Linux's mapping
+keeps its struct file: no descriptor of the program's, so RLIMIT_NOFILE does not count it, no dup gives its number, no execve passes it on
+and no close of the program's ends it. Drop lets it go; its host file is closed with the last descriptor and the last Held of it.
+" (struct
+    ^{:tag (* sysFile)} of))
+
+(go/method Hold "Hold keeps the description of the program's descriptor fd: nil and -EBADF for none, -ENODEV for one with no host file (a pipe's end in memory, a
+directory).\n" [^{:tag (* Sys)} s ^int fd] :results [(* Held) int64]
+  (let [of (.getIO s fd)]
     (when (== of nil)
-      (return (- eBADF)))
+      (return nil (- eBADF)))
+    (when (or (== (.-f of) nil) (.-dir of))
+      (return nil (- eNODEV)))
+    (inc! (.-refs of))
+    (return (addr (lit Held :of of)) 0)))
 
-    (when (== (.-f of) nil)
-      (return (- eSPIPE)))
+(go/method Again "Again is the description kept once more, for the other part of a mapping cut in two.\n" ^{:tag (* Held)} [^{:tag (* Held)} h]
+  (inc! (.-refs (.-of h)))
+  (addr (lit Held :of (.-of h))))
 
-    (when (.-dir of)
-      (return (- eISDIR)))
+(go/method Drop "Drop lets the description go: 0, or the -errno of its host file's close when nothing else keeps it.\n" ^int64 [^{:tag (* Held)} h]
+  (.drop (.-of h)))
 
-    (let [(values k err) (pwriteInPlace (.-f of) b off)]
-      (when (and (!= err nil) (== k 0))
+(go/method Size "Size is the size of the file, or -errno: a regular file's by stat, another's (a block device's) by its end, the description's place put back.\n" ^int64 [^{:tag (* Held)} h]
+  (let [f (.-f (.-of h))
+        (values fi err) (.Stat f)]
+    (when (!= err nil)
+      (return (eno err)))
+    (when (.IsRegular (.Mode fi))
+      (return (.Size fi)))
+    (let [(values cur ^:assign err) (.Seek f 0 1)]
+      (when (!= err nil)
         (return (eno err)))
+      (let [(values end ^:assign err) (.Seek f 0 2)]
+        (when (!= err nil)
+          (return (eno err)))
+        (when [(values _ err) (.Seek f cur 0)] (!= err nil)
+          (return (eno err)))
+        end))))
 
-      (conv int64 k))))
+(go/method WriteBack "WriteBack writes b to the file at off, whatever the description's O_APPEND (a shared mapping's write-back, queue 310: Linux's page cache
+writes a mapped page in place): the bytes written, or -errno.
+" ^int64 [^{:tag (* Held)} h ^{:tag (slice byte)} b ^int64 off]
+  (let [(values k err) (pwriteInPlace (.-f (.-of h)) b off)]
+    (when (and (!= err nil) (== k 0))
+      (return (eno err)))
+    (conv int64 k)))

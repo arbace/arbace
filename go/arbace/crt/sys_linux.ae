@@ -24,7 +24,7 @@
     (case [1] (return (.-Nsec (.-Mtim st)))))
   (.-Nsec (.-Ctim st)))
 
-(go/func pwriteInPlace "pwriteInPlace writes b to f at off whatever its description's O_APPEND (Sys.WriteBack, queue 310): Go's WriteAt refuses
+(go/func pwriteInPlace "pwriteInPlace writes b to f at off whatever its description's O_APPEND (Held.WriteBack, queue 310): Go's WriteAt refuses
 an append-mode file and Linux's pwrite on an O_APPEND descriptor appends, so the host description's O_APPEND is cleared around the
 pwrite and put back (the program's threads run one at a time).
 " [^{:tag (* os/File)} f ^{:tag (slice byte)} b ^int64 off] :results [int error]
@@ -41,8 +41,13 @@ pwrite and put back (the program's threads run one at a time).
                       (return))
 
                     (when (!= (bit-and fl syscall/O_APPEND) 0)
-                      (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL (bit-and-not fl syscall/O_APPEND))
-                      (defer (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL fl)))
+                      ;; an append-only file's (chattr +a) stays: EPERM, and the bytes would be the file's end
+                      (when [(values _ _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL (bit-and-not fl syscall/O_APPEND))] (!= e 0)
+                        (set! werr e)
+                        (return))
+                      (defer ((fn []
+                               (when [(values _ _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL fl)] (and (!= e 0) (== werr nil))
+                                 (set! (values n werr) (values 0 e)))))))
 
                     (set! (values n werr) (syscall/Pwrite (conv int fd) b off)))))]
       (when (!= cerr nil)
