@@ -604,8 +604,8 @@ chmod +x "$t/sc/.tmp/si/si-light"
 sc() { # ONLY-LINES -- ARGS...: run_scheme ARGS --only over p1, p2 and bad (its expansion fails); output in $t/sc.out, $t/sc.judged when judged
   local a=(); while [ "$1" != -- ]; do a+=("$1"); shift; done; shift
   printf '%s\n' "${a[@]}" > "$t/sc.only"; rm -f "$t/sc.judged"
-  ( eval "$(fn run_scheme "$here/bin/lib/core/scheme")"; arbace_tool() { : > "$t/sc.judged"; return 1; }
-    scheme_list() { printf 'p1\t%s\tp1.ss\t\t\np2\t%s\tp2.ss\t\t\nbad\t%s\tbad.ss\t\t\n' "$t" "$t" "$t" > "$2/list.tsv"; }
+  ( eval "$(fn run_scheme "$here/bin/lib/core/scheme")"; eval "$(fn scheme_nodump_held "$here/bin/lib/core/scheme")"; arbace_tool() { : > "$t/sc.judged"; return 1; }
+    scheme_list() { printf 'p1\t%s\tp1.ss\t\t\np2\t%s\tp2.ss\t\t\nbad\t%s\tbad.ss\t\t\n' "$t" "$t" "$t" > "$2/list.tsv"; : > "$2/record"; }
     root=$t/sc work=$t/scw; run_scheme "$@" --only "$t/sc.only" ) > "$t/sc.out" 2>&1
 }
 sc p1 p2 -- ; [ -f "$t/sc.judged" ] && ! grep -q FAIL "$t/sc.out" && ok "N9: scheme --only of two programs judges both" || no "N9: scheme --only p1 p2: $(tail -2 "$t/sc.out")"
