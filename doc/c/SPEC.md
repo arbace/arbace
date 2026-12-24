@@ -2439,7 +2439,12 @@ both had no value there, so a file-scope array bounded by either was refused, "v
 folds them by fold_builtin_classify and fold-const-call.cc): a nans builtin's signaling NaN of a tag real_nan reads (`:snan-const`;
 another tag's call is no constant to gcc, which refuses such a bound: test/c/refused/nans-junk-bound.c, a80665d's F2) is a NaN and
 signaling; cast to another real binary type a quiet one, real_convert quieting it, isnan 1 and issignaling 0, and to its own type
-still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c); a number by its value (the
+still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c), and so through a second
+operation (x87-inf-1224, `snan-conv-to`; test/c/run/builtin-classify-chain.c, its 14 pairs once refused as variably modified): a
+cast of a cast, a quiet NaN quiet through any conversion and a signaling one signaling only through casts to its own type,
+`(double)(float)` quiet, `(double)(double)` signaling; unary `-` and `+` keeping it as it is; a conditional whose condition is a
+constant, its chosen operand at the result's type; and a cast to any real binary type, `_Float128` and the _FloatN types among
+them; a number by its value (the
 checker's NaN values are quiet); an operand hiding a side effect none; test/c/run/builtin-classify-bound.c. Built as
 recommended, not ruled by the user.
 
