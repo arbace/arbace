@@ -207,7 +207,13 @@
                       :variance [] :immediate false})
     p))
 
-(def ^:dynamic *let-equations* "The GADT equations a let's patterns add, for its body (an atom), or nil" nil)
+(def ^:dynamic *gadt-scope*
+  "Pattern_env.equations_scope: the level of the case whose pattern is typed, which its existential types may not leave, or nil" nil)
+
+(def ^:dynamic *no-existentials*
+  "Typecore's existential_context of a let's patterns (its message): their constructors introduce no existential type and refine none" nil)
+
+(def ^:dynamic *pattern-types* "The types a constructor pattern names, `C (type a) p`, of the case: an atom of name to path" nil)
 
 (def ^:dynamic *equations* "The GADT equations of the case being typed: an atom of [path previous-declaration]" nil)
 
@@ -227,7 +233,7 @@
                         (swap! seen conj t)
                         (let [d (ty/desc t)]
                           (if (= :Tvar (d 0))
-                            (let [p (new-local-type (if (d 1) (str "$'" (d 1)) "$"))]
+                            (let [p (new-local-type (if (d 1) (str "$'" (d 1)) "$") *gadt-scope*)]
                               (ty/link! t (ty/newty2 (ty/level t) [:Tconstr p []])))
                             (run! go (ty/children d)))))))]
       (go t))))
@@ -238,11 +244,37 @@
 
 (defn- record-equation! [t1 t2] (when *equated-types* (swap! *equated-types* conj [t1 t2])))
 
+(def ^:dynamic *recursive-equations* "allow_recursive_equations: a counter-example's pattern" false)
+
+(defn- non-recursive-abbrev?
+  "Ctype.local_non_recursive_abbrev: whether p is not a part of t, hidden by an abbreviation neither (but through an object or a variant for
+  a counter-example)"
+  [p t]
+  (let [allow *recursive-equations*
+        contractive? (fn [q] (let [d (env/find-decl q)] (or (not= :abstract ((:kind d) 0)) (:predef (ty/path-head q)))))]
+    (letfn [(go [strict visited t]
+              (let [t (ty/repr t)]
+                (or (some #(identical? t %) visited)
+                    (let [d (ty/desc t) visited (cons t visited)]
+                      (case (d 0)
+                        :Tconstr (cond
+                                   (= (env/normalize-type-path p) (env/normalize-type-path (d 1))) false
+                                   (and allow (not strict) (contractive? (d 1))) true
+                                   :else (let [e (ty/repr (ty/expand-head t))]
+                                           (if-not (identical? e t)
+                                             (go strict visited e)
+                                             (every? true? (map (fn [tv a] (boolean (go (or strict (not (ty/tvar? tv))) visited a)))
+                                                                (or (seq (:params (env/find-decl (d 1)))) (d 2)) (d 2))))))
+                        (:Tobject :Tvariant) (if strict (every? #(go true visited %) (ty/children d)) true)
+                        (if (or strict (not allow)) (every? #(go true visited %) (ty/children d)) true))))))]
+      (boolean (go false () t)))))
+
 (defn- add-gadt-equation!
-  "Ctype.add_gadt_equation: the abstract type of path p (declaration decl) given the manifest t for the case"
+  "Ctype.add_gadt_equation: the abstract type of path p (declaration decl) given the manifest t for the case; none when p is in t"
   [p decl t]
-  (swap! *equations* conj [p decl])
-  (env/add-decl! p (assoc decl :manifest t)))
+  (when (and (not (ty/free-univar t)) (non-recursive-abbrev? p t))
+    (swap! *equations* conj [p decl])
+    (env/add-decl! p (assoc decl :manifest t))))
 
 (defn- add-equation
   "Ctype.unify3's pattern mode (OCaml 5.5.0, typing/ctype.ml), on a mismatch of t1 and t2 (their heads expanded): two
@@ -287,7 +319,9 @@
                             (swap! seen conj t)
                             (if (ty/tvar? t)
                               (when-not (@in-res t)
-                                (ty/link! t (ty/tconstr (new-local-type (str "$" (:name c) "_'" (or ((ty/desc t) 1) "a"))) [])))
+                                (when *no-existentials*
+                                  (type-error (str "Existential types are not allowed in " *no-existentials* ", but the constructor " (:name c) " introduces existential types.")))
+                                (ty/link! t (ty/tconstr (new-local-type (str "$" (:name c) "_'" (or ((ty/desc t) 1) "a")) *gadt-scope*) [])))
                               (run! ex (ty/children (ty/desc t)))))))]
           (run! ex args))
         [args res]))))
@@ -367,6 +401,29 @@
 
 (declare type-pat)
 
+(defn- check-duplicate-labels! [ls]
+  (when-let [[l] (some (fn [[p ls]] (when (next ls) (first ls))) (group-by (comp :pos first) ls))]
+    (type-error (str "The record field label " (:name l) " is defined several times"))))
+
+(defn- inline-path?
+  "Path.is_constructor_typath: an inline record's type, named by its constructor"
+  [p]
+  (let [n (case (p 0) :Pident (:name (p 1)) :Pdot (p 2) "")]
+    (boolean (and (seq n) (or (str/ends-with? n ".#record") (and (= :Pdot (p 0)) (Character/isUpperCase ^char (first n))))))))
+
+(defn- inline-type? [t] (let [d (ty/desc (ty/repr t))] (and (= :Tconstr (d 0)) (inline-path? (d 1)))))
+
+(defn- recarg
+  "env for the expression se where a variable may be an inline record (Typecore's recarg)"
+  [env se]
+  (if (= :Pexp_ident ((:pexp_desc se) 0)) (assoc env ::recarg true) env))
+
+(defn- private-type?
+  "Whether the type path is declared private (an inline record's by its constructor's type)"
+  [p]
+  (boolean (or (:private (env/find-decl p))
+               (and (= :Pdot (p 0)) (Character/isUpperCase ^char (first (p 2))) (not= :Pdot (nth (p 1) 0 nil)) (:private (env/find-decl (p 1)))))))
+
 (defn- char-or [c1 c2 loc]
   (let [mk (fn [c] {:ppat_desc [:Ppat_constant {:pconst_desc [:Pconst_char c]}] :ppat_loc loc})]
     (letfn [(lp [a b] (if (= a b) (mk a) {:ppat_desc [:Ppat_or (mk a) (lp (inc a) b)] :ppat_loc loc}))]
@@ -445,10 +502,53 @@
   a package yet, its bound expression typed after it; add-pattern-vars' type_module_variable checks it"
   false)
 
+(defn- constructor-annotation!
+  "Typecore.solve_constructor_annotation: `C (type a ...) (p : sty)`: the names given to types that the annotation makes the
+  constructor's existential ones (abstract from there on) or equal to those just introduced; unify-res! unifies the result once
+  the names are made"
+  [env names csty c tres targs tuple unify-res!]
+  (let [exs (let [in-res (set (map ty/repr (ty/variables tres)))]
+              (vec (distinct (remove in-res (map ty/repr (mapcat ty/variables targs))))))
+        ids (mapv (fn [n] (let [tv (ty/newvar) p (new-local-type n *gadt-scope*)]
+                            (env/add-decl! p (assoc (env/find-decl p) :manifest tv))
+                            [n p tv]))
+                  names)
+        _ (swap! *pattern-types* into (map (fn [[n p _]] [n p]) ids))
+        t (annot-type (update env :types into @*pattern-types*) csty)
+        path-of (fn [t] (let [d (ty/desc (ty/repr t))] (when (and (= :Tconstr (d 0)) (= :Pident ((d 1) 0)) (empty? (d 2))) (d 1))))
+        abstract! (fn [p manifest] (env/add-decl! p (assoc (env/find-decl p) :manifest manifest)))]
+    (unify-res!)
+    (ty/fresh-scope
+     #(do
+        (unify! t tuple "pattern")
+        (let [rem (reduce (fn [rem tv]
+                            (let [p (path-of tv)]
+                              (if-let [[_ _ tv' :as id] (some (fn [[_ q _ :as id]] (when (= p q) id)) rem)]
+                                (do (abstract! p nil) (unify! tv tv' "pattern") (remove (fn [x] (identical? x id)) rem))
+                                (type-error (str "This pattern does not bind all existentials in the constructor: type " (str/join " " names) ". " (ty/type-scheme-text t))))))
+                          ids exs)]
+          (reduce (fn [bound [n p tv]]
+                    (let [e (ty/repr (ty/expand-head tv)) q (path-of e)
+                          bad (fn [why] (type-error (str "The local name " n " " why " " (ty/type-scheme-text e) ".")))]
+                      (cond (nil? q) (bad "can only be given to an existential variable introduced by this GADT constructor. The type annotation tries to bind it to the type")
+                            (some #{q} bound) (bad "can only be given to an existential variable introduced by this GADT constructor. The type annotation tries to bind it to the name that is already bound:")
+                            (or (not= (:scope (q 1)) *gadt-scope*) (> (:stamp (p 1)) (:stamp (q 1))))
+                            (bad "can only be given to an existential variable introduced by this GADT constructor. The type annotation tries to bind it to a name that was defined before:"))
+                      (abstract! p (ty/tconstr q []))
+                      (conj bound q)))
+                  (mapv second ids) rem))))))
+
+(defn- bind-var!
+  "Typecore.enter_variable: the variable n of a pattern, bound once in it"
+  [vars n & entry]
+  (when (some #(= n (first %)) @vars) (type-error (str "Variable " n " is bound several times in this matching")))
+  (swap! vars conj (into [n] entry)))
+
 (defn type-pat
   "The pattern sp at the expected type; its variables conj'ed onto the atom vars as [name id type]"
   [env sp expected vars]
   (let [d (:ppat_desc sp) loc (:ppat_loc sp)
+        env (if-let [ts (some-> *pattern-types* deref seq)] (update env :types into ts) env)
         mk (fn [desc t] {:desc desc :type t :loc loc})]
     (case (d 0)
       :Ppat_any (mk [:Tpat_any] expected)
@@ -458,14 +558,14 @@
                                      expected "pattern"))]
                      (when-not (or *defer-unpack* (= :Tpackage ((ty/desc (ty/expand-head expected)) 0)))
                        (type-error "The type of this packed module cannot be inferred"))
-                     (when (:txt (d 1)) (swap! vars conj [n id expected :module]))
+                     (when (:txt (d 1)) (bind-var! vars n id expected :module))
                      (mk [:Tpat_var id n] expected))
       :Ppat_var (let [n (:txt (d 1)) id (ty/ident-create n)]
-                  (swap! vars conj [n id expected])
+                  (bind-var! vars n id expected)
                   (mk [:Tpat_var id n] expected))
       :Ppat_alias (let [p (type-pat env (d 1) expected vars) n (:txt (d 2)) id (ty/ident-create n)
                         tv (build-as-type p)]
-                    (swap! vars conj [n id tv])
+                    (bind-var! vars n id tv)
                     (mk [:Tpat_alias p id n tv] (:type p)))
       :Ppat_constant (let [[c tf] (constant (d 1))] (unify! (tf) expected "pattern") (mk [:Tpat_constant c] expected))
       :Ppat_interval (let [a (:pconst_desc (d 1)) b (:pconst_desc (d 2))]
@@ -478,17 +578,19 @@
       :Ppat_construct
       (let [c (lookup-constr env (:txt (d 1)) expected)
             _ (note-choice! (d 1) c)
-            [targs tres] (instance-constructor-pattern c)
+            names (map :txt (when (d 2) (first (d 2))))
+            [targs tres] (if (seq names) (instance-constructor c) (instance-constructor-pattern c))
             ;; Typecore.solve_Ppat_construct: a generalized constructor's result unified in pattern mode (unify_gadt), another's
-            ;; by the plain unification
-            _ (if (:res c)
-                (binding [ty/*gadt-equation* add-equation] (unify! tres expected "pattern"))
-                (unify! tres expected "pattern"))
+            ;; by the plain unification, as in a let's pattern (PR#7214)
+            unify-res! #(if (and (:res c) (not *no-existentials*))
+                          (binding [ty/*gadt-equation* add-equation] (unify! tres expected "pattern"))
+                          (unify! tres expected "pattern"))
+            _ (when (empty? names) (unify-res!))
             sarg0 (when-let [a (d 2)] (second a))
             ;; Typecore's Ppat_construct (queue 548: ppx_log's `Pconst_integer (_ : string * char option)`): `C (p : t)` of a
             ;; constructor of several arguments, the constraint the arguments' tuple (solve_Ppat_construct's existential_styp with
             ;; no type names: t unified with their tuple), p split as the arguments
-            [sarg csty] (if (and sarg0 (> (:arity c) 1) (= :Ppat_constraint ((:ppat_desc sarg0) 0)))
+            [sarg csty] (if (and sarg0 (or (seq names) (> (:arity c) 1)) (= :Ppat_constraint ((:ppat_desc sarg0) 0)))
                           [((:ppat_desc sarg0) 1) ((:ppat_desc sarg0) 2)]
                           [sarg0 nil])
             sargs (cond
@@ -499,8 +601,15 @@
                     :else [sarg])]
         (when-not (= (count sargs) (:arity c))
           (type-error (str "The constructor " (:name c) " expects " (:arity c) " argument(s)")))
+        (when (and (:inlined c)
+                   ((fn escaping? [p] (let [d (:ppat_desc p)] (case (d 0) :Ppat_or (or (escaping? (d 1)) (escaping? (d 2))) :Ppat_alias (escaping? (d 1)) :Ppat_constraint true false)))
+                    (or sarg0 {:ppat_desc [:Ppat_any]})))
+          (type-error "This form is not allowed as the type of the inlined record could escape."))
         (when csty
-          (unify! (annot-type env csty) (ty/newty [:Ttuple (mapv (fn [t] [nil t]) targs)]) "pattern"))
+          (let [tuple (if (= 1 (count targs)) (first targs) (ty/newty [:Ttuple (mapv (fn [t] [nil t]) targs)]))]
+            (if (empty? names)
+              (unify! (annot-type env csty) tuple "pattern")
+              (constructor-annotation! env names csty c tres targs tuple unify-res!))))
         (mk [:Tpat_construct c (mapv (fn [p t] (type-pat env p t vars)) sargs targs)] expected))
       :Ppat_record
       (let [fields (d 1)
@@ -512,7 +621,8 @@
                           (let [l (or (first (filter #(= (:name %) (lid-name (:txt lid))) (ty/label-all l0)))
                                       (type-error (str "Unbound record field " (lid-name (:txt lid)))))]
                             [l (type-pat env p (nth args (:pos l)) vars)]))
-                        fields)]
+                        fields)
+            _ (check-duplicate-labels! typed)]
         (mk [:Tpat_record (vec (sort-by (comp :pos first) typed)) (d 2)] expected))
       :Ppat_array (let [t (ty/newvar)]
                     (unify! (ty/type-array t) expected "pattern")
@@ -523,10 +633,15 @@
                      drop! (fn [] (when n
                                     (undo-equations! (drop n @*equations*))
                                     (swap! *equations* #(vec (take n %)))))
-                     p1 (try (type-pat env (d 1) expected vars) (finally (drop!)))
+                     v1 (atom [])
+                     p1 (try (type-pat env (d 1) expected v1) (finally (drop!)))
                      v2 (atom [])
                      p2 (try (type-pat env (d 2) expected v2) (finally (drop!)))
-                     m (into {} (map (fn [[n id t]] [n [id t]]) @vars))
+                     _ (when-let [n (or (some (fn [[n]] (when-not (some #(= n (first %)) @v2) n)) @v1)
+                                        (some (fn [[n]] (when-not (some #(= n (first %)) @v1) n)) @v2))]
+                         (type-error (str "Variable " n " must occur on both sides of this | pattern")))
+                     _ (doseq [v @v1] (apply bind-var! vars v))
+                     m (into {} (map (fn [[n id t]] [n [id t]]) @v1))
                      ren (into {} (map (fn [[n id t]] (let [[id1 t1] (get m n)] (when t1 (unify! t t1 "pattern")) [id id1])) @v2))]
                  (mk [:Tpat_or p1 (pm/alpha-pat ren p2)] expected))
       :Ppat_constraint (if (and (= :Ptyp_poly ((:ptyp_desc (d 2)) 0)) (= :Ppat_var ((:ppat_desc (d 1)) 0)))
@@ -557,9 +672,11 @@
                                   t)
                                scheme (ty/repr t)
                                n (:txt ((:ppat_desc (d 1)) 1)) id (ty/ident-create n)]
-                           (unify! (ty/instance scheme) expected "pattern")
-                           (swap! vars conj [n id scheme])
-                           (mk [:Tpat_var id n] expected))
+                           (let [memo (atom {})]
+                             (unify! (ty/instance-with memo scheme) expected "pattern")
+                             (bind-var! vars n id scheme)
+                             ;; its variables in the definition's type, which it must leave variables (check-univars!)
+                             (assoc (mk [:Tpat_var id n] expected) :univars [(vec (keep #(get @memo %) bound)) scheme])))
                          ;; Typecore's Ppat_constraint (solve_Ppat_constraint): the constraint unified with the expected
                          ;; type, the inner pattern typed against the constraint, the pattern's type the constraint's, the
                          ;; constraint kept as its extra (build_as_type's): under a GADT equation the two differ
@@ -616,6 +733,14 @@
   [default pats]
   (or (some (fn [p] (let [d (:desc p)] (case (d 0) :Tpat_var (d 1) :Tpat_alias (d 2) nil))) pats)
       (ty/ident-create default)))
+
+(defn- check-univars!
+  "Typecore.check_univars: the variables vs of an expression of type t, those of its polymorphic type (scheme), generic ones still and each
+  its own"
+  [what [vs scheme] t]
+  (let [vs (map #(ty/repr (ty/expand-head %)) vs)]
+    (when-not (and (every? #(and (ty/tvar? %) (= ty/generic-level (ty/level %))) vs) (= (count vs) (count (distinct vs))))
+      (type-error (str "This " what " has type " (ty/type-scheme-text t) " which is less general than " (ty/type-scheme-text scheme))))))
 
 (defn split-exn [p]
   ;; the value part of a computation pattern (nil when it is only an exception pattern)
@@ -686,13 +811,37 @@
 (defn- cex-unify [t1 t2]
   (binding [ty/*gadt-equation* add-equation] (ty/unify t1 t2)))
 
+(def ^:dynamic *explosion-fuel* "Typecore's explosion_fuel: how far a counter-example's wildcards are tried as their types' constructors" 0)
+
+(defn- patterns-of-type
+  "Parmatch.pats_of_type: the patterns a wildcard at the type t stands for: the constructors of a variant with one or that are all GADT's,
+  a record, a tuple; else the wildcard itself"
+  [t]
+  (let [mk (fn [c] {:desc [:Tpat_construct c (pm/omegas (:arity c))]})
+        e (ty/desc (ty/repr (ty/expand-head t)))
+        p (expected-type-path t) d (when p (env/find-decl p)) k (when d (:kind d))]
+    (cond
+      (= :Ttuple (e 0)) [{:desc [:Tpat_tuple (mapv (fn [[l _]] [l pm/omega]) (e 1))]}]
+      (and k (= :variant (k 0)))
+      (let [cs (ty/constructors-of p (:params d) (k 1))]
+        (if (or (<= (count cs) 1) (every? :res cs)) (mapv mk cs) [pm/omega]))
+      (and k (= :record (k 0))) [{:desc [:Tpat_record (mapv (fn [l] [l pm/omega]) (ty/labels-of p (:params d) (k 1) (k 2))) :Closed]}]
+      :else [pm/omega])))
+
 (defn- check-cex
   "Typecore.check_counter_example_pat in Backtrack_or mode without explosion: the witness p at type t, then (k);
   an ill-typed choice throws, its changes to the types and to the equations undone by the enclosing alternative"
   [p t k]
   (let [d (:desc p)]
     (case (d 0)
-      (:Tpat_any :Tpat_var) (k)
+      (:Tpat_any :Tpat_var)
+      (let [fuel *explosion-fuel* ps (when (pos? fuel) (patterns-of-type t))]
+        (cond (not (pos? fuel)) (k)
+              (empty? ps) (cex-fail)
+              (= [pm/omega] ps) (k)
+              ;; the fuel is the wildcard's own: what the witness has beside it keeps its own
+              :else (binding [*explosion-fuel* (- fuel (if (next ps) 5 1))]
+                      (check-cex (reduce (fn [a b] {:desc [:Tpat_or a b]}) ps) t (fn [] (binding [*explosion-fuel* fuel] (k)))))))
       :Tpat_alias (check-cex (d 1) t k)
       :Tpat_constant (do (cex-unify (case ((d 1) 0) :int (ty/type-int) :char (ty/type-char) :string (ty/type-string)
                                           :float (ty/type-float) :int32 (ty/type-int32) :int64 (ty/type-int64)
@@ -715,7 +864,8 @@
                     ((reduce (fn [k q] (fn [] (check-cex q te k))) k (reverse (d 1)))))
       :Tpat_lazy (let [tl (ty/newvar)]
                    (cex-unify (ty/tconstr ty/path-lazy-t [tl]) t)
-                   (check-cex (d 1) tl k))
+                   ;; no explosion below lazy (PR#7421)
+                   (let [fuel *explosion-fuel*] (binding [*explosion-fuel* 0] (check-cex (d 1) tl (fn [] (binding [*explosion-fuel* fuel] (k)))))))
       :Tpat_or (let [alts (letfn [(flat [p] (if (= :Tpat_or ((:desc p) 0)) (concat (flat ((:desc p) 1)) (flat ((:desc p) 2))) [p]))]
                             (flat p))]
                  ;; find_valid_alternative: each branch with the rest of the witness, the first that types wins
@@ -728,14 +878,21 @@
                                      nil))))
                            alts)
                      (cex-fail)))
-      ;; polymorphic variants and the rest: accepted as they are
+      :Tpat_variant (let [v (when (d 2) (ty/newvar))
+                          e (ty/desc (ty/expand-head t))
+                          ;; a tag the witness has beside the row's (Parmatch's some_private_tag) is taken as it is
+                          known? (and (= :Tvariant (e 0)) (some #(= (d 1) (first %)) (ty/row-fields (e 1))))]
+                      (if-not known? (k)
+                        (do (cex-unify (ty/newty [:Tvariant (ty/create-row [[(d 1) (ty/rf-either (if v [v] []) (nil? v) true)]] (ty/newvar) false nil nil)]) t)
+                            (if v (check-cex (d 2) v k) (k)))))
+      ;; the rest: accepted as they are
       (k))))
 
 (defn- counter-example?
   "Typecore.partial_pred: does the witness p type at the scrutinee's type t (every change undone after)"
-  [p t]
+  [p t & [explode]]
   (let [ok (atom false) eqs (atom [])]
-    (binding [*equations* eqs]
+    (binding [*equations* eqs *recursive-equations* true *gadt-scope* nil *no-existentials* nil *explosion-fuel* (or explode 0)]
       (ty/fresh-scope #(try
         (ty/try-unify (check-cex p t (fn [] (reset! ok true)))
                       (throw (ex-info "undo" {:unify :undo})))
@@ -765,7 +922,7 @@
       (not (pm/satisfiable rows [pm/omega])) :total
       (and t (seq rows) (gadt-rows? rows))
       (let [rows (pm/get-mins pm/le-pats rows)]
-        (if (some #(counter-example? % t) (pm/exhaust rows)) :partial :total))
+        (if (some #(counter-example? % t (if (= 1 (count cases)) 5 0)) (pm/exhaust rows)) :partial :total))
       :else :partial)))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -817,7 +974,7 @@
                     {:pexp_desc [:Pexp_constraint e (c 2)] :pexp_loc eloc}
                     (reverse (c 1))))))
 
-(declare type-expect type-univars type-function type-let type-cases split-effect-cases type-effect-cases type-binding-op type-andops type-moddep-fun)
+(declare type-expect type-univars type-function type-let type-cases type-cases* gadt-pattern? split-effect-cases type-effect-cases type-binding-op type-andops type-moddep-fun)
 
 (defn type-exp [env sexp] (type-expect env sexp (ty/newvar)))
 
@@ -1059,6 +1216,8 @@
                     (when-let [why (:unbound v)]
                       (type-error (str why " cannot be accessed from the definition of "
                                        (if (str/starts-with? why "The instance") "another" "an") " instance variable")))
+                    (when (and (not (::recarg env)) (inline-type? (:type v)))
+                      (type-error "This form is not allowed as the type of the inlined record could escape."))
                     (case (first (:kind v))
                       ;; an instance variable, self (Typecore's Val_ivar and Val_self): through the method's self-N
                       :ivar (let [self (get-in env [:values (str "self-" (nth (:kind v) 2))])]
@@ -1112,17 +1271,13 @@
                   (let [outer (ty/newvar)
                         [vbs body] (ty/with-local-level
                                      (ty/with-scope
-                                       (let [eqs (atom [])
-                                             [vbs env'] (binding [*let-equations* eqs *defer-unpack* true] (type-let env (d 1) (d 2)))
-                                             body (try (let [k #(type-expect env' (d 3) expected)] (if (seq @eqs) (ty/fresh-scope k) (k)))
-                                                                   (finally (undo-equations! @eqs)))]
+                                       (let [[vbs env'] (binding [*defer-unpack* true] (type-let env (d 1) (d 2)))
+                                             body (type-expect env' (d 3) expected)]
                                          (unify! outer (:type body) "expression")
                                          [vbs body])))]
                     (mkexp [:Texp_let (d 1) vbs body] (:type body) loc))
-                  (let [eqs (atom [])
-                        [vbs env'] (binding [*let-equations* eqs] (type-let env (d 1) (d 2)))
-                        body (try (let [k #(type-expect env' (d 3) expected)] (if (seq @eqs) (ty/fresh-scope k) (k)))
-                                                                   (finally (undo-equations! @eqs)))]
+                  (let [[vbs env'] (type-let env (d 1) (d 2))
+                        body (type-expect env' (d 3) expected)]
                     (mkexp [:Texp_let (d 1) vbs body] (:type body) loc))))
       :Pexp_function (let [sbody (if-let [c (d 2)]
                                    (if (and (= :Pfunction_body ((d 3) 0)) (= :Pconstraint (c 0)))
@@ -1179,7 +1334,16 @@
                         :else [sarg])]
         (when-not (= (count sargs) (:arity c))
           (type-error (str "The constructor " (:name c) " expects " (:arity c) " argument(s)")))
-        (mkexp [:Texp_construct c (mapv #(type-expect env %1 %2) sargs targs)] tres loc))
+        (when (and (:inlined c)
+                   (let [a (:pexp_desc (first sargs))]
+                     (not (or (= :Pexp_ident (a 0)) (and (= :Pexp_record (a 0)) (or (nil? (a 2)) (= :Pexp_ident ((:pexp_desc (a 2)) 0))))))))
+          (type-error "This constructor expects an inlined record argument."))
+        (let [args (mapv #(type-expect (if (:inlined c) (recarg env %1) env) %1 %2) sargs targs)]
+          (when (if (= :Cstr_extension ((:tag c) 0)) (:private c) (private-type? (:res-path c)))
+            (type-error (if (= :Cstr_extension ((:tag c) 0))
+                          (str "Cannot use private constructor " (:name c) " to create values of type " (ty/type-scheme-text tres))
+                          (str "Cannot create values of the private type " (ty/type-scheme-text tres)))))
+          (mkexp [:Texp_construct c args] tres loc)))
       :Pexp_variant
       (let [l (d 1) sarg (d 2)
             e (ty/desc (ty/expand-head expected))
@@ -1193,7 +1357,7 @@
             (ret [:Texp_variant l arg] t))))
       :Pexp_record
       (let [fields (d 1) init-s (d 2)
-            init (when init-s (type-exp env init-s))
+            init (when init-s (type-exp (recarg env init-s) init-s))
             ;; Typecore's Pexp_record: the expected type when it is a known record type, else the type of the record copied
             ;; from (`with`) (queue 547: ppxlib_jane's `Ast_helper.with_default_loc { loc with loc_ghost = true }`, loc unannotated)
             l0 (lookup-label env (record-first-lid fields)
@@ -1201,12 +1365,15 @@
                              (mapv (fn [[lid _]] (lid-name (:txt lid))) fields) (nil? init-s))
             [res _ _ polys] (instance-label l0)
             _ (unify! res expected "expression")
-            given (into {} (map (fn [[lid e]]
-                                  (let [n (lid-name (:txt lid))
-                                        l (or (first (filter #(= (:name %) n) (ty/label-all l0)))
-                                              (type-error (str "Unbound record field " n)))]
-                                    [(:pos l) [l lid e]]))
-                                fields))
+            given-list (mapv (fn [[lid e]]
+                               (let [n (lid-name (:txt lid))
+                                     l (or (first (filter #(= (:name %) n) (ty/label-all l0)))
+                                           (type-error (str "Unbound record field " n)))]
+                                 [l lid e]))
+                             fields)
+            _ (check-duplicate-labels! given-list)
+            _ (when (private-type? (:res-path l0)) (type-error (str "Cannot create values of the private type " (ty/type-scheme-text res))))
+            given (into {} (map (fn [[l :as x]] [(:pos l) x]) given-list))
             ;; the fields typed in the source order
             typed (into {} (map (fn [[lid e]]
                                   (let [[l _ _] (get given (:pos (first (filter #(= (:name %) (lid-name (:txt lid))) (ty/label-all l0)))))]
@@ -1227,17 +1394,18 @@
                                    [l [:kept a1 (:mut l)]])))))
                        (ty/label-all l0))]
         (mkexp [:Texp_record defs (:repres l0) init] res loc))
-      :Pexp_field (let [e (type-exp env (d 1))
+      :Pexp_field (let [e (type-exp (recarg env (d 1)) (d 1))
                         l (lookup-label env (:txt (d 2)) (:type e))
                         [res arg _] (instance-label l)]
                     (unify! (:type e) res "expression")
                     (ret [:Texp_field e l] arg))
-      :Pexp_setfield (let [e (type-exp env (d 1))
+      :Pexp_setfield (let [e (type-exp (recarg env (d 1)) (d 1))
                            l (lookup-label env (:txt (d 2)) (:type e))
                            [res _ _ polys] (instance-label l)
                            _ (unify! (:type e) res "expression")
                            v (type-univars env (d 3) (nth polys (:pos l)) "field value")]
                        (when-not (:mut l) (type-error (str "The record field " (:name l) " is not mutable")))
+                       (when (private-type? (:res-path l)) (type-error (str "Cannot assign field " (:name l) " of the private type " (ty/type-scheme-text res))))
                        (ret [:Texp_setfield e l v] (ty/type-unit)))
       :Pexp_array (let [ed (ty/desc (ty/expand-head expected))
                         ;; Typecore.disambiguate_array_literal: a floatarray, an immutable array, or an array
@@ -1287,9 +1455,15 @@
                    (when-not (= :Tpackage (td 0)) (type-error "This module packing's signature cannot be inferred"))
                    ;; (queue 531: b0's B0_testing.T.make) Typemod.type_package: the module typed at a local level in a scope of
                    ;; its own, so a local type of it reaching an outer variable is expanded (`type t = a`'s t to a)
-                   (let [tm (ty/with-local-level (ty/with-scope (*type-package* env (d 1) t)))]
-                     (unify! t expected "expression")
-                     (mkexp [:Texp_pack tm] t loc)))
+                   (let [tm (ty/with-local-level (ty/with-scope (*type-package* env (d 1) t)))
+                         t' (ty/newty [:Tpackage (td 1) (:constraints tm)])]
+                     (doseq [[names ct] (:constraints tm)]
+                       (when-not (try (ty/unify ct (ty/newvar)) true (catch arbace.lang.ExceptionInfo e (if (:unify (ex-data e)) false (throw e))))
+                         (type-error (str "The type " (str/join "." names) " in this module cannot be exported. Its type contains local dependencies: "
+                                          (ty/type-scheme-text ct)))))
+                     (unify! t' t "expression")
+                     (unify! t' expected "expression")
+                     (mkexp [:Texp_pack (dissoc tm :constraints)] t' loc)))
       :Pexp_coerce (let [[t2g force2] (env/delayed-type env (d 3))
                          subtype! (fn [a b] (try ((ty/subtype a b))
                                                  (catch arbace.lang.ExceptionInfo x
@@ -1338,7 +1512,7 @@
             (ret [:Texp_extension_constructor ((:tag c) 1)] (ty/tconstr (ty/predef-path "extension_constructor") [])))
           ("atomic.loc" "ocaml.atomic.loc")
           (let [_ (when-not (= :Pexp_field (first e)) (type-error "Invalid [%atomic.loc] payload"))
-                r (type-exp env (e 1))
+                r (type-exp (recarg env (e 1)) (e 1))
                 l (lookup-label env (:txt (e 2)) (:type r))
                 [res arg _] (instance-label l)]
             (unify! (:type r) res "expression")
@@ -1358,7 +1532,8 @@
                                                   body (type-expect env' (d 2) expected)]
                                               (unify! tv (:type body) "expression")
                                               [ti body])))]
-                          (mkexp [:Texp_struct_item ti body] (:type body) loc))
+                          ;; a floating attribute is no item
+                          (if ti (mkexp [:Texp_struct_item ti body] (:type body) loc) body))
       ;; Typecore's Pexp_letop: `let* p = e and* p' = e' in body` as (let* ) (( and* ) e e') (fun (p, p') -> body)
       :Pexp_letop
       (let [{let_ :let_ sands :ands sbody :body} (d 1)
@@ -1437,33 +1612,74 @@
           conts (mapv #(type-continuation-pat ty-cont %) sconts)]
       (type-cases env ty-arg tres scases false conts))))
 
+(defn- gadt-pattern?
+  "Typecore.may_contain_gadts: a pattern with a constructor that refines a type or introduces one (or that is not in scope)"
+  [env sp]
+  (letfn [(go [x]
+            (cond
+              (and (map? x) (:ppat_desc x) (= :Ppat_construct ((:ppat_desc x) 0)))
+              (or (let [cs (try (env/lookup env :constrs (:txt ((:ppat_desc x) 1))) (catch Exception _ nil))] (or (empty? cs) (some :res cs)))
+                  (go ((:ppat_desc x) 2)))
+              (map? x) (some go (vals x))
+              (sequential? x) (some go x)
+              :else false))]
+    (boolean (go sp))))
+
+(defn- refute!
+  "Parmatch.check_unused for a refutation case (`p -> .`): the pattern p at the type t, less what the unguarded cases before it (rows)
+  match, has no value; the wildcards tried as the constructors of their types to a depth (Typecore.partial_pred ~explode:5)"
+  [rows p t]
+  (let [rows (pm/get-mins pm/le-pats rows)
+        ws (if (empty? rows) [p]
+             (keep (fn [w] (try (pm/lub w p) (catch arbace.lang.ExceptionInfo e (if (pm/empty-ex? e) nil (throw e))))) (pm/exhaust rows)))]
+    (when (some #(counter-example? % t 5) ws)
+      (type-error "This match case could not be refuted."))))
+
 (defn type-cases
   "Typecore.type_cases: the patterns first, then guards and bodies; computation patterns (exceptions) when allowed;
-  conts, an effect case's continuation variable each ([name id type] or nil): bound in the body, not in the guard"
+  conts, an effect case's continuation variable each ([name id type] or nil): bound in the body, not in the guard. With a GADT constructor
+  among the patterns all of it at a level of its own, the types that the patterns introduce scoped there: none may leave by the type of
+  the value matched or of the result (map_half_typed_cases)"
   ([env targ tres scases computation] (type-cases env targ tres scases computation nil))
   ([env targ tres scases computation conts]
-  (let [typed (mapv (fn [c] (let [vars (atom []) eqs (atom [])
-                                  p (binding [*equations* eqs] (ty/fresh-scope #(type-pat-generalized env (:pc_lhs c) targ vars)))
+   (binding [*no-existentials* nil]
+     (if (some #(gadt-pattern? env (:pc_lhs %)) scases)
+       (ty/with-local-level (binding [*gadt-scope* @ty/current-level] (type-cases* env (ty/subst [] [] targ) tres scases computation conts)))
+       (binding [*gadt-scope* nil] (type-cases* env targ tres scases computation conts))))))
+
+(defn- type-cases* [env targ tres scases computation conts]
+  (let [typed (mapv (fn [c] (let [vars (atom []) eqs (atom []) types (atom [])
+                                  p (binding [*equations* eqs *pattern-types* types] (ty/fresh-scope #(type-pat-generalized env (:pc_lhs c) targ vars)))
                                   done @eqs
                                   ;; the equations' types, kept for the case's body, then taken back
                                   now (mapv (fn [[path _]] [path (env/find-decl path)]) done)]
                               (undo-equations! done)
-                              [c p @vars [done now]]))
+                              [c p @vars [done now] @types]))
                     scases)
-        _ (pressure-variants! (mapv second typed))]
-    (mapv (fn [[c p vars [before now]] cont]
-            (let [env' (add-pattern-vars env vars)
-                  ext-env (if cont (add-pattern-vars env' [cont]) env')]
-              (doseq [[path decl] now] (env/add-decl! path decl))
-              (try
-                (let [body #(cond-> {:lhs p
-                                     :guard (when-let [g (:pc_guard c)] (type-expect env' g (ty/type-bool)))
-                                     :rhs (type-expect ext-env (:pc_rhs c) tres)}
-                              cont (assoc :cont (cont 1)))]
-                  ;; (queue 546) under the pattern's equations, abbreviations expand afresh (ty/fresh-depth)
-                  (if (seq now) (ty/fresh-scope body) (body)))
-                (finally (undo-equations! before)))))
-          typed (or conts (repeat nil))))))
+        _ (pressure-variants! (mapv second typed))
+        cases
+        (mapv (fn [[c p vars [before now] types] cont]
+                (let [env (if (seq types) (update env :types into types) env)
+                      env' (add-pattern-vars env vars)
+                      ext-env (if cont (add-pattern-vars env' [cont]) env')]
+                  (doseq [[path decl] now] (env/add-decl! path decl))
+                  (try
+                    (let [body #(cond-> {:lhs p
+                                         :guard (when-let [g (:pc_guard c)] (type-expect env' g (ty/type-bool)))
+                                         :rhs (type-expect ext-env (:pc_rhs c) tres)}
+                                  cont (assoc :cont (cont 1)))]
+                      ;; (queue 546) under the pattern's equations, abbreviations expand afresh (ty/fresh-depth)
+                      (if (seq now) (ty/fresh-scope body) (body)))
+                    (finally (undo-equations! before)))))
+              typed (or conts (repeat nil)))]
+    (when (and computation (seq cases) (every? #(nil? (split-exn (:lhs %))) cases))
+      (type-error "None of the patterns in this match expression match values."))
+    (reduce (fn [rows [c {:keys [lhs guard]}]]
+              (let [v (split-exn lhs)]
+                (when (and v (nil? guard) (= :Pexp_unreachable ((:pexp_desc (:pc_rhs c)) 0))) (refute! rows v targ))
+                (if (and v (nil? guard)) (conj rows [v]) rows)))
+            [] (map vector scases cases))
+    cases))
 
 (defn- split-arrow
   "The argument and result types of an arrow with label l the expected type is, or is unified with"
@@ -1506,11 +1722,12 @@
                             [td (type-expect env default td)])
                           (do (when (ty/is-optional l) (unify! (ty/type-option (ty/newvar)) targ "parameter"))
                               [targ nil]))
-            vars (atom []) eqs (atom [])
+            vars (atom []) eqs (atom []) types (atom []) gadt? (gadt-pattern? env spat)
             typed (fn []
-                    (let [p (binding [*equations* eqs] (ty/fresh-scope #(type-pat-generalized env spat tint vars)))
+                    (let [p (binding [*equations* eqs *pattern-types* types *no-existentials* nil *gadt-scope* (when gadt? @ty/current-level)]
+                              (ty/fresh-scope #(type-pat-generalized env spat (if gadt? (ty/subst [] [] tint) tint) vars)))
                           _ (pressure-variants! [p])
-                          env' (add-pattern-vars env @vars)
+                          env' (add-pattern-vars (if (seq @types) (update env :types into @types) env) @vars)
                           ;; a GADT parameter's equations hold over the rest of the function
                           r (try (let [k #(type-function env' (rest sparams) sbody tret)] (if (seq @eqs) (ty/fresh-scope k) (k)))
                                  (finally (undo-equations! @eqs)))]
@@ -1518,7 +1735,7 @@
             ;; (queue 546) Typecore's type_cases for a parameter that unpacks modules (`((module A) : t) -> ...`): its modules
             ;; scoped at a level of their own, the result unified with a variable of the outer level, so that a type A.n leaving
             ;; the function is expanded (or escapes), as the let with module patterns does (ppxlib's versions.ml, immediate_migration)
-            [p [params body _]] (if (unpack-pattern? spat)
+            [p [params body _]] (if (or gadt? (unpack-pattern? spat))
                                   (let [outer (ty/newvar)]
                                     (ty/with-local-level
                                       (ty/with-scope
@@ -1740,43 +1957,25 @@
              :pvb_expr {:pexp_desc [:Pexp_coerce (:pvb_expr vb) (c 1) (c 2)] :pexp_loc eloc})
       :else (type-error "this let's type constraint is outside the slice"))))
 
-(defn- gadt-pattern?
-  "A pattern with a GADT constructor (a let that refines types, typed as a match is)"
-  [env sp]
-  (letfn [(go [x]
-            (cond
-              (and (map? x) (:ppat_desc x) (= :Ppat_construct ((:ppat_desc x) 0)))
-              (or (some :res (try (env/lookup env :constrs (:txt ((:ppat_desc x) 1))) (catch Exception _ nil)))
-                  (go ((:ppat_desc x) 2)))
-              (map? x) (some go (vals x))
-              (sequential? x) (some go x)
-              :else false))]
-    (boolean (go sp))))
-
-(declare type-let* type-let**)
+(declare type-let*)
 
 (defn type-let
   "[value-bindings env'] for let [rec]: each {:pat :expr}"
   [env rec svbs]
-  (let [svbs (mapv vb-constraint svbs)
-        [vbs _ :as r] (type-let** env rec svbs)]
+  (let [_ (when (= rec :Recursive)
+            (doseq [vb svbs]
+              (when-not ((fn var? [p] (let [d (:ppat_desc p)] (case (d 0) :Ppat_var true :Ppat_constraint (var? (d 1)) :Ppat_open (var? (d 2)) false))) (:pvb_pat vb))
+                (type-error "Only variables are allowed as left-hand side of let rec"))))
+        reason (cond (= rec :Recursive) "recursive bindings"
+                     (next svbs) "grouped (let ... and ...) bindings"
+                     (seq (:pvb_attributes (first svbs))) "presence of attributes"
+                     :else "toplevel bindings")
+        svbs (mapv vb-constraint svbs)
+        [vbs _ :as r] (type-let* env rec svbs reason)]
     ;; Typecore.type_let: each binding whose pattern is _ (or an exception, or an or-pattern of them) checked for a
     ;; partial application
     (doseq [vb vbs] (when (pattern-needs-partial-application-check? (:pat vb)) (check-partial-application (:expr vb))))
     r))
-
-(defn- type-let**
-  [env rec svbs]
-  (do
-    (if (and (= rec :Nonrecursive) (= 1 (count svbs)) *let-equations* (gadt-pattern? env (:pvb_pat (first svbs))))
-      ;; let K = e in body with K a GADT constructor: the expression first, then its pattern with equations that
-      ;; hold over the body (as match e with K -> body)
-      (let [vb (first svbs)
-            e (type-exp env (:pvb_expr vb))
-            vars (atom [])
-            p (binding [*equations* *let-equations*] (ty/fresh-scope #(type-pat env (:pvb_pat vb) (:type e) vars)))]
-        [[{:pat p :expr e :attrs nil}] (add-pattern-vars env @vars)])
-    (type-let* env rec svbs))))
 
 (defn- approx-type
   "(queue 547) Typecore.approx_type: a type expression's shape (arrows, tuples, constructors of the right arity), the rest
@@ -1835,10 +2034,10 @@
       nil)))
 
 (defn- type-let*
-  [env rec svbs]
+  [env rec svbs reason]
   (let [res (ty/with-local-level
               (let [pats (mapv (fn [vb] (let [vars (atom [])
-                                              p (type-pat env (:pvb_pat vb) (ty/newvar) vars)]
+                                              p (binding [*no-existentials* reason] (type-pat env (:pvb_pat vb) (ty/newvar) vars))]
                                           [p @vars]))
                                svbs)
                     _ (doseq [[p _] pats] (pressure-variants! [p]))
@@ -1863,6 +2062,7 @@
     (doseq [e exprs] (ty/generalize (:type e)))
     ;; the variables' types too: one that a polymorphic field's pattern binds is not in the pattern's type
     (doseq [[p vs] pats] (ty/generalize (:type p)) (run! #(ty/generalize (nth % 2)) vs))
+    (doseq [[[p _] e] (map vector pats exprs) :when (:univars p)] (check-univars! "definition" (:univars p) (:type e)))
     [(let [ids (mapcat (fn [[p _]] (map first (pm/bound-idents-full p))) pats)]
        (mapv (fn [[p _] e vb]
                (cond-> {:pat p :expr e :attrs (map #(:txt (:attr_name %)) (:pvb_attributes vb))}
