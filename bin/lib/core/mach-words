@@ -1,24 +1,69 @@
 #!/bin/bash
-# Random amd64 instructions, one at a time, this processor beside the meaning table (doc/core/SPEC.md §46.10; mach-silent-1224): registers, flags,
-# MXCSR's exceptions, vector registers, memory and where it goes on, from one state. By hand alone: it needs Python and the host's gcc.
-# Usage: bin/core-kernel asm-words [COUNT [SEED]]   3000 strings of seed 1; then the control, the same strings with a wrong meaning put in the table
-#        (a write of 8 bits that clears the rest of its register), which must be found. Its files in .tmp/core-kernel/words.
-# The parts, for another processor: test/core/diff/words-amd64.c (one instruction run between two signals), words-amd64.ae (the same state through
-# the table), words-amd64.py (the strings, the runs, the comparison). The strings are ours; what they may not hold is said at its gen.
+# Random instructions, one at a time, this processor beside the meaning table (doc/core/SPEC.md §46.10): registers, flags, the float status,
+# vector registers and memory, from one state. By hand alone: each machine's twin is one file that writes its own executable, no compiler
+# and no Python (amd64 asm-words-amd64-1224, arm64 mach-arm64-hw-1224).
+# Usage: bin/core-kernel asm-words [COUNT [SEED]]   3000 of seed 1; then the controls, wrong meanings put in the table, which must be found.
+#        bin/core-kernel asm-words check            the fixed seed, 1000 lines on amd64 and 400 on arm64, and the controls on those.
+#        bin/core-kernel asm-words --strings FILE   amd64: FILE's lines "HEX FLAGS" (a found word asked again, or another harness's strings).
+#        amd64: test/core/diff/words-amd64.ae; a write of 8 bits that clears the rest of its register, and PF's table of 16 parities
+#        turned over; files in .tmp/core-kernel/words-amd64. ASM_WORDS_ARCH=amd64 with WORDS_RUNNER (x86i's run, WORDS_X87=0): the
+#        twin's mechanics on another host, never a verdict.
+#        arm64: test/core/diff/words-arm64.ae; QC cleared and ADD made SUB, which rounds; files in .tmp/core-kernel/words-arm64.
+#        The strings are ours; what they may not hold is said at each twin's gen.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd); cd "$root" || exit 1
 . "$root/bin/lib/tmpdir.bash"
-[ "$(uname -m)" = x86_64 ] || { echo "core-kernel asm-words: the processor is one side, and this host's is no amd64" >&2; exit 2; }
-. "$root/bin/lib/tools.bash"
-w=$root/.tmp/core-kernel/words d=$root/test/core/diff py="python3 $root/test/core/diff/words-amd64.py" t=$root/test/core/mach/amd64.edn
-rm -rf "$w"; mkdir -p "$w"
-gcc -O1 -w -static -o "$w/proc" "$d/words-amd64.c" || exit 1
-$py gen "${1:-3000}" "${2:-1}" > "$w/strings" || exit 1
-ours() { arbace_tool "$d/words-amd64.ae" "$t" "$w/strings" "${@:2}" > "$w/$1" 2> "$w/$1.err" || { tail -5 "$w/$1.err"; echo "core-kernel asm-words: the table's side failed" >&2; exit 1; }; }
-ours ours; $py run "$w/proc" "$w/ours" "$w/words" "$w/cpu" "$w/kept" || exit 1
-rc=0; $py compare "$w/kept" "$w/cpu" || rc=1
-ours planted 'AL [RAX 0 8 :keep]' 'AL [RAX 0 8 :zero]'; $py run "$w/proc" "$w/planted" "$w/words2" "$w/cpu2" "$w/kept2" > "$w/run2.log" || exit 1
-if $py compare "$w/kept2" "$w/cpu2" > "$w/planted.log"; then echo "   FAIL control: AL's write that clears RAX is not found"; rc=1
-elif grep -q '^   FAIL differs .* RAX: ' "$w/planted.log"; then echo "   ok   control: AL's write that clears RAX is found, $(grep -c '^   FAIL' "$w/planted.log") kinds"
-else echo "   FAIL control: found, but not at RAX"; rc=1; fi
-exit $rc
+arch=${ASM_WORDS_ARCH:-$(uname -m)}
+if [ "$arch" = aarch64 ] || [ "$arch" = arm64 ]; then
+  # arm64's twin, all in test/core/diff/words-arm64.ae (the executable written there, no compiler): COUNT lines of SEED and two more rounds for
+  # the rows not met; `check` is the fixed seed, 400 lines, no rounds. Then the two controls on those 400: QC cleared where no lane saturates
+  # (saturated's `or` dropped) and ADD's immediate made a subtraction, which must be found
+  . "$root/bin/lib/tools.bash"
+  w=$root/.tmp/core-kernel/words-arm64 t=$root/test/core/mach/arm64.edn ae=$root/test/core/diff/words-arm64.ae
+  . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" asm-words || exit 1   # one run at a time in its work directory (workdir-lock-1224)
+  rm -rf "$w"; mkdir -p "$w"
+  if [ "${1:-}" = check ]; then n=400 s=1; export WORDS_ROUNDS=0; else n=${1:-3000} s=${2:-1}; fi
+  rc=0; arbace_tool "$ae" "$t" "$w/run" "$n" "$s" 2> "$w/run.err" | tee "$w/run.out" || rc=1
+  grep -q '^core.asm arm64 words: ' "$w/run.out" || { tail -5 "$w/run.err"; echo "core-kernel asm-words: the harness failed" >&2; exit 1; }
+  planted() { # NAME CELL FROM TO: its verdict in $w/NAME.verdict
+    WORDS_ROUNDS=0 arbace_tool "$ae" "$t" "$w/$1" 400 1 "$3" "$4" > "$w/$1.out" 2> "$w/$1.err"
+    if grep -q "^   FAIL differs [^ ]* $2[^ ]*: " "$w/$1.out"; then echo "   ok   control $1: found, $(grep -c '^   FAIL' "$w/$1.out") kinds"
+    else echo "   FAIL control $1: not found at $2"; tail -3 "$w/$1.out"; fi > "$w/$1.verdict"; }
+  # the two controls side by side (two jobs)
+  planted qc-cleared QC '(saturated x) (set QC (or u8 QC (ne u64 x 0)))' '(saturated x) (set QC (ne u64 x 0))' &
+  planted add-as-sub X '"ADDXri" [u64 add]' '"ADDXri" [u64 sub]' &
+  wait
+  cat "$w/qc-cleared.verdict" "$w/add-as-sub.verdict"; grep -q '^   FAIL' "$w/qc-cleared.verdict" "$w/add-as-sub.verdict" && rc=1
+  exit $rc
+fi
+if [ "$arch" = x86_64 ] || [ "$arch" = amd64 ]; then
+  [ "$(uname -m)" = x86_64 ] || [ -n "${WORDS_RUNNER:-}" ] ||
+    { echo "core-kernel asm-words: the processor is one side, and this host's is no amd64 (WORDS_RUNNER: the mechanics alone)" >&2; exit 2; }
+  [ "$(uname -m)" = x86_64 ] || echo "core-kernel asm-words: amd64 under WORDS_RUNNER ($WORDS_RUNNER): the mechanics, never a verdict"
+  # amd64's twin, all in test/core/diff/words-amd64.ae: COUNT lines of SEED, or `check`'s 1000 of seed 1, or a FILE's; then the two controls on
+  # the same strings, side by side: AL's write that keeps the rest of RAX made one that clears it, found at RAX, and the table of 16
+  # parities PF is read from turned over (zsp's 0x9669 made 0x6996), found at PF
+  . "$root/bin/lib/tools.bash"
+  w=$root/.tmp/core-kernel/words-amd64 t=$root/test/core/mach/amd64.edn ae=$root/test/core/diff/words-amd64.ae
+  . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" asm-words || exit 1   # one run at a time in its work directory (workdir-lock-1224)
+  rm -rf "$w"; mkdir -p "$w"
+  case ${1:-} in
+    check) set -- 1000 1 ;;   # seed 1: 400 lines hold no write of AL the first control needs, 1000 hold some (x86i, 2026-12-24)
+    --strings) [ -f "${2:-}" ] || { echo "core-kernel asm-words: --strings FILE, and there is no ${2:-FILE}" >&2; exit 2; }
+               cp "$2" "$w/asked"; set -- --strings "$w/asked" ;;
+    *) set -- "${1:-3000}" "${2:-1}" ;;
+  esac
+  rc=0; arbace_tool "$ae" "$t" "$w/run" "$@" 2> "$w/run.err" | tee "$w/run.out" || rc=1
+  grep -q '^core.asm amd64 words: ' "$w/run.out" || { tail -5 "$w/run.err"; echo "core-kernel asm-words: the harness failed" >&2; exit 1; }
+  planted() { # NAME CELL FROM TO: its verdict in $w/NAME.verdict, on the run's strings
+    arbace_tool "$ae" "$t" "$w/$1" --strings "$w/run/strings" "$3" "$4" > "$w/$1.out" 2> "$w/$1.err"
+    if grep -q "^   FAIL differs [^ ]* $2[^ ]*: " "$w/$1.out"; then echo "   ok   control $1: found, $(grep -c '^   FAIL' "$w/$1.out") kinds"
+    else echo "   FAIL control $1: not found at $2"; tail -3 "$w/$1.out"; fi > "$w/$1.verdict"; }
+  # the two controls side by side (two jobs)
+  planted rax-cleared RAX 'AL [RAX 0 8 :keep]' 'AL [RAX 0 8 :zero]' &
+  planted pf-turned PF '(shr u32 0x9669 ' '(shr u32 0x6996 ' &
+  wait
+  cat "$w/rax-cleared.verdict" "$w/pf-turned.verdict"; grep -q '^   FAIL' "$w/rax-cleared.verdict" "$w/pf-turned.verdict" && rc=1
+  exit $rc
+fi
+echo "core-kernel asm-words: the processor is one side, and this host's is no amd64 or arm64 ($arch)" >&2; exit 2
