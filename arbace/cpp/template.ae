@@ -7436,6 +7436,27 @@
                            (let [l (:loc n)] (if (and (:offset l) (:file l)) (assoc n :range {:begin l}) n)))
         true))))
 
+(defn- ool-partial
+  "The partial specialization of the class template `t` a member's qualifier names: its arguments `forms`, the header's names `pnames`
+  standing for the partial's parameters, are the partial's ([temp.spec.partial.member]/1); or nil."
+  [t pnames forms]
+  (first (for [pt (:partials t)
+               :when (= (count pnames) (count (:params pt)))
+               :let [ss (bind-scope (:scope t) (mapv (fn [nm p] (assoc p :name nm)) pnames (:params pt)) nil (:id pt))
+                     qa (try (resolve-args ss t forms true) (catch arbace.lang.ExceptionInfo _ nil))]
+               :when (and qa (= (canonical qa) (canonical (:args pt))))]
+           pt)))
+
+(defn- ool-unmatched!
+  "cpp-headers-2-1224, the code generator: a qualifier whose arguments `forms` are not the head's parameters `pnames` and that names no
+  partial specialization (`pt` nil) is refused, its member not the primary template's."
+  [t pt pnames forms cn qt]
+  (when (and (nil? pt) (not (sema/checking?))
+             (some (fn [f] (let [f (if (and (seq? f) (= 'pack-expand (first f))) (second f) f)]
+                             (not (and (symbol? f) (some #{(str f)} (map str pnames))))))
+                   forms))
+    (fail :template "a member of " qt ", which is no partial specialization of " cn " declared before: " (pr-str forms))))
+
 (defn- ool-member-template!
   "template <class T> template <class U> R A<T>::f(U) {...}: the member template's definition for each specialization
   of the primary; template <> template <class U> R A<int>::f(U): for that specialization only."
@@ -7464,13 +7485,10 @@
             t (tmpl tid)
             pnames (:pnames o)
             forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
-            pt (when (sema/checking?)
-                 (first (for [pt (:partials t)
-                              :when (= (count pnames) (count (:params pt)))
-                              :let [ss (bind-scope (:scope t) (mapv (fn [nm p] (assoc p :name nm)) pnames (:params pt)) nil (:id pt))
-                                    qa (try (resolve-args ss t forms true) (catch arbace.lang.ExceptionInfo _ nil))]
-                              :when (and qa (= (canonical qa) (canonical (:args pt))))]
-                          pt)))]
+            ;; (cpp-headers-2-1224: the code generator's too; the definition had gone to the primary's instances, the partial's member
+            ;; undefined)
+            pt (ool-partial t pnames forms)]
+        (ool-unmatched! t pt pnames forms cn qt)
         (if pt
           (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool-tmpls (fnil conj []) o) %) ps)))
               (doseq [[_ cid] (:insts (tmpl tid))]
@@ -8858,12 +8876,8 @@
               ;; a partial specialization's member: the qualifier's arguments, with the header's names standing for the
               ;; partial's parameters, are the partial's
               forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
-              pt (first (for [pt (:partials t)
-                              :when (= (count pnames) (count (:params pt)))
-                              :let [ss (bind-scope (:scope t) (mapv (fn [nm p] (assoc p :name nm)) pnames (:params pt)) nil (:id pt))
-                                    qa (try (resolve-args ss t forms true) (catch arbace.lang.ExceptionInfo _ nil))]
-                              :when (and qa (= (canonical qa) (canonical (:args pt))))]
-                          pt))]
+              pt (ool-partial t pnames forms)]
+          (when-not bad-nested (ool-unmatched! t pt pnames forms cn qt))
           (cond
             bad-nested nil
             ;; (cpp-last-e, the checker: [temp.class.general]/3, a member defined outside its class template is a template
@@ -8885,11 +8899,6 @@
             (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o) %) ps)))
                 (doseq [[_ cid] (:insts (tmpl tid))]
                   (when-let [pb (:from-partial (abi/cls cid))] (when (= (:id pt) (first pb)) (attach-one! tid cid o (rest pb))))))
-            ;; (cpp-headers-2-1224, the code generator: arguments that are not the head's parameters and no partial specialization's: refused,
-            ;; not the primary template's)
-            (and (not (sema/checking?)) (seq forms)
-                 (some (fn [f] (let [f (if (and (seq? f) (= 'pack-expand (first f))) (second f) f)] (not (and (symbol? f) (some #{(str f)} (map str pnames)))))) forms))
-            (fail :template "a member of " qt ", which is no partial specialization of " cn " declared before: " (pr-str forms))
             :else
             (do (upd-tmpl! tid update :ool conj o)
                 (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-one! tid cid o)))))
