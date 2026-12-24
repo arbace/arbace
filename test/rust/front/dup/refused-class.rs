@@ -78,9 +78,11 @@ mod e0603c { mod f { struct S; pub fn g() -> i32 { 1 } } pub fn main_() -> i32 {
 mod e0658a {  pub fn main_() -> i32 { { { let x: ! = loop {}; 1 } } } } //~ E0658
 mod e0658d { trait A { type T = u8; } impl A for u8 {} } //~ E0658
 mod e0658i { impl<T> core::marker::Unpin for W<T> {} struct W<T>(T); auto trait A {} } //~ E0658
+mod e0658k { extern "rust-intrinsic" fn g() {} } //~ E0703
 mod e0658p { struct Z; impl !Send for Z {} } //~ E0658
 mod e0690b { #[repr(transparent)] struct L { a: f32, b: u16 } } //~ E0690
 mod e0692a { #[repr(transparent, C)] struct G(f32); } //~ E0692
+mod e0703a { extern "invalid" fn g() {} } //~ E0703
 mod e0732a { enum E { U = 0, T(u8) = 1 } } //~ E0732
 mod e0740a { struct D; impl Drop for D { fn drop(&mut self) {} } union T { a: D } } //~ E0740
 mod e0741a { struct F; struct B<const X: F>; } //~ codeless

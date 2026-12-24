@@ -43,13 +43,18 @@
 (defn- word-kind [k] (cond (= "AssocFn" k) :fn (str/starts-with? (str k) "AssocConst") :const (= "AssocTy" k) :type))
 
 (defn- trait-items
-  "The trait TR's items {NAME {:kind K :def D :needed whether an impl must have it}}"
+  "The trait TR's items {[NAMESPACE NAME] {:kind K :def D :needed whether an impl must have it}}: a type and a function may share a name"
   [tr]
   (if (number? tr)
     (into {} (for [d (get *kids* tr) :let [k (word-kind (kind-of d)) n (:node d)] :when k]
-               [(nm-of d) {:kind k :def (:id d) :needed (nil? (case k :fn (:body n) :const (:expr n) :type (:ty n)))}]))
+               [[(= :type k) (nm-of d)] {:kind k :def (:id d) :needed (nil? (case k :fn (:body n) :const (:expr n) :type (:ty n)))}]))
     (let [need (set (std-hidden/required tr))]
-      (into {} (for [[n k p] (:items (get (:traits c/*si*) tr))] [n {:kind (word-kind k) :def p :needed (contains? need n)}])))))
+      (into {} (for [[n k p] (:items (get (:traits c/*si*) tr))] [[(= :type (word-kind k)) n] {:kind (word-kind k) :def p :needed (contains? need n)}])))))
+
+(defn- item-key
+  "The key of ITEMS that the impl's item F is for: its own namespace's, else the other's, as resolution tries them"
+  [items f]
+  (let [t? (= :type (word-kind (kind-of f))) nm (nm-of f)] (if (contains? items [t? nm]) [t? nm] [(not t?) nm])))
 
 (defn- own-params [d] (remove #(= :lifetime (:kind %)) (:params (c/generics-any d))))
 
@@ -101,7 +106,7 @@
      (when-let [c (within d (for [c (c/explicit-clauses tr) :when (and (= :trait (first c)) (= [:param 0 "Self"] (first (second (second c)))))] [(first (second c)) (tc/erase-ty (c/subst (second (second c)) targs))]))]
        [(unmet d "E0277" c ", a supertrait's of `" (def-name tr) "`")]))
    (mapcat (fn [f]
-             (let [{:keys [kind def]} (get items (nm-of f))]
+             (let [{:keys [kind def]} (get items (item-key items f))]
                (cond
                  (and (= :type kind) (= "AssocTy" (kind-of f)) (number? def) (empty? (:params (:generics (:node f)))))
                  (let [v (c/type-of (:id f))]
@@ -186,8 +191,8 @@
   (let [n (:node d) [self tref] (c/impl-header (:id d))]
     (when-let [[tr targs] tref]
       (when-not (get-in n [:of-trait :negative])
-        (let [items (trait-items tr) mine (get *kids* (:id d)) have (set (map nm-of mine))
-              missing (for [[nm i] items :when (and (:needed i) (not (contains? have nm)))] nm)
+        (let [items (trait-items tr) mine (get *kids* (:id d)) have (set (map #(item-key items %) mine))
+              missing (for [[[_ nm :as k] i] items :when (and (:needed i) (not (contains? have k)))] nm)
               unsafe? (= :unsafe (get-in n [:of-trait :safety]))]
           (concat
            (when (= tr (c/lang "drop")) (drop-errors d self))
@@ -200,7 +205,7 @@
                (cond (and unsafe? (not t?)) [(err d "E0199" "implementing the trait `" (def-name tr) "` is not unsafe")]
                      (and t? (not unsafe?)) [(err d "E0200" "the trait `" (def-name tr) "` requires an `unsafe impl` declaration")])))
            (mapcat (fn [f]
-                     (when-let [{:keys [kind def]} (get items (nm-of f))]
+                     (when-let [{:keys [kind def]} (get items (item-key items f))]
                        (let [k (word-kind (kind-of f))]
                          (cond (not= k kind) [(err f (case k :const "E0323" :fn "E0324" :type "E0325") "item `" (nm-of f) "` is another kind of item in the trait `" (def-name tr) "`")]
                                (= :fn k) (sig-errors f def targs)))))
@@ -486,7 +491,7 @@
                            :when (and p (not (:lang p)) (nil? (:krate p)) (vector? (:span p)) (not (and c/*expansion-span?* (c/*expansion-span?* (:span p)))))]
                      (let [[k t kd] (try (c/res-def p) (catch Exception _ [:none])) nm (str/join "::" (map :ident (:segs p)))]
                        (cond (and (= :param k) (nil? t)) (say! p "E0401" "can't use generic parameter `" nm "` from outer item")
-                             (and (= :unresolved k) (= 1 (count (:segs p)))) (say! p (cond (= "Self" nm) "E0411" tr? "E0405" :else "E0425") "cannot find " (if tr? "trait" "type") " `" nm "` in this scope")
+                             (and (= :unresolved k) (= 1 (count (:segs p))) (not (and tr? (tc/has-feature? "trait_alias")))) (say! p (cond (= "Self" nm) "E0411" tr? "E0405" :else "E0425") "cannot find " (if tr? "trait" "type") " `" nm "` in this scope")
                              (and tr? (or (= :prim k) (and (#{:local :ext} k) (#{"Struct" "Enum" "Union" "TyAlias"} (str kd))))) (say! p "E0404" "expected trait, found `" nm "`"))))
                    ;; a private item's name, a trait's or a variant's where a type is written
                    (when (and (:segs x) (not (:lang x)) (nil? (:file x)) (nil? (:krate x)) (not= "$crate" (:ident (first (:segs x)))) (vector? (:span x)) (not (and c/*expansion-span?* (c/*expansion-span?* (:span x)))))
@@ -499,7 +504,7 @@
                      (let [[e w] (try (c/lower-ty x) (catch Exception _ nil)) nm (str/join "::" (map :ident (:segs (:path x))))
                            [k _ kd] (when (= :path (:kind x)) (try (c/res-def (assoc (:path x) :segs (pop (vec (:segs (:path x)))))) (catch Exception _ nil)))]
                        (when (and (= :err e) (string? w) (re-find #"^(unresolved|qpath$|local AssocTy)" w))
-                         (cond (= "qpath" w) (say! x "E0576" "cannot find associated type `" nm "`")
+                         (cond (and (= "qpath" w) (pos? (or (:position x) 0))) (say! x "E0576" "cannot find associated type `" nm "`")
                                (or (= "local AssocTy" w) (and (#{:local :ext} k) (not= "Mod" (str kd)))) (say! x "E0223" "ambiguous associated type `" nm "`")
                                :else (say! x "E0220" "associated type `" nm "` not found")))))
                    (when (and (= :ty (:node x)) (= :path (:kind x)) (not (:lang (:path x))) (nil? (:krate (:path x))))
@@ -547,18 +552,20 @@
         adts (fn [tr] (set (for [d ds :when (impl? d) :let [[self tref] (try (c/impl-header (:id d)) (catch Exception _ nil))] :when (and tref (= tr (first tref)) (= :adt (first self)))] (second self))))]
     (binding [*kids* (group-by :parent ds)]
       (let [drops (adts (c/lang "drop"))]
-        (vec (concat
+        (vec (distinct (concat
               (mapcat (fn [d] (when (and (impl? d) (:of-trait (:node d)) (:vis (:node d))) [(err d "E0449" "visibility qualifiers are not permitted here")])) ds)
-              (mapcat (fn [d] (when (and (= "Trait" (kind-of d)) (some #(some #{(:id d)} (safe super-closure %)) (safe tc/supertraits-of (:id d))))
+              ;; (a cycle is told once, at its first trait)
+              (mapcat (fn [d] (when (and (= "Trait" (kind-of d)) (some #(some #{(:id d)} (safe super-closure %)) (safe tc/supertraits-of (:id d)))
+                                         (not-any? #(and (number? %) (< (long %) (long (:id d))) (some #{(:id d)} (safe super-closure %))) (safe super-closure (:id d))))
                                 [(err d "E0391" "cycle detected when computing the super predicates of `" (nm-of d) "`")])) ds)
               (mapcat (fn [d] (when (impl? d) (concat (safe impl-errors d) (safe coherence-errors d) (safe copy-errors d drops) (safe unconstrained-errors d)))) ds)
               (mapcat (fn [d] (when (#{"Struct" "Union" "Enum"} (kind-of d)) (safe type-errors d))) ds)
               (mapcat (fn [d] (when-not (:foreign (:node d)) (concat (safe lifetime-errors d) (safe placeholder-errors d)))) ds)
-              (mapcat (fn [d] (when (word-kind (kind-of d)) (safe member-errors d))) ds)
+              (mapcat (fn [d] (when (or (= "Fn" (kind-of d)) (word-kind (kind-of d))) (safe member-errors d))) ds)
               (mapcat (fn [d] (when (and (not (:foreign (:node d))) (re-find #"^(Assoc)?(Fn|Const|Static)" (kind-of d))) (safe loop-errors d))) ds)
               (mapcat (fn [d] (when-not (tc/has-feature?) (safe gate-errors d))) ds)
               (mapcat (fn [d] (safe param-errors d)) ds)
               (mapcat (fn [d] (when (and (#{"Fn" "AssocFn" "Struct" "Union" "Enum"} (kind-of d)) (not (:foreign (:node d)))) (safe written-errors d))) ds)
               (mapcat (fn [d] (when (and (:foreign (:node d)) (= "Fn" (kind-of d)))
                                 (safe (fn [d] (when (seq (own-params (:id d))) [(err d "E0044" "foreign items may not have type parameters")])) d))) ds)
-              (mapcat (fn [d] (when (or (impl? d) (#{"Fn" "AssocFn" "Struct" "Union" "Enum" "TyAlias" "AssocTy" "Trait"} (kind-of d)) (re-find #"^(Assoc)?Const |^Static " (kind-of d))) (safe argument-errors d))) ds)))))))
+              (mapcat (fn [d] (when (or (impl? d) (#{"Fn" "AssocFn" "Struct" "Union" "Enum" "TyAlias" "AssocTy" "Trait"} (kind-of d)) (re-find #"^(Assoc)?Const |^Static " (kind-of d))) (safe argument-errors d))) ds))))))))

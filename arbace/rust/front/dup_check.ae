@@ -38,7 +38,11 @@
   "FILE's errors as dups', its items' or else its bodies', [ERRORS nil]; a body that stops with no error of rustc's throws"
   [^String file ^String std-file]
   (let [ls (vec (str/split-lines (slurp file))) nm (str/replace (.getName (java.io.File. file)) #"\.rs$" "")
-        line-of (fn [n] (let [f (last (remove #(re-find #"[{]" %) (str/split (str n) #"::"))) re (re-pattern (str "fn " f "\\b"))] (or (first (keep-indexed (fn [i l] (when (re-find re l) (inc (long i)))) ls)) 0)))]
+        at-line (fn [re from] (first (keep-indexed (fn [i l] (when (and (>= (long i) (long from)) (re-find re l)) (inc (long i)))) ls)))
+        ;; a body's line: its `fn` at or after the line of its module, when it has one
+        line-of (fn [n] (let [ss (str/split (str n) #"::") f (last (remove #(re-find #"[{<>]" %) ss))
+                              m (when (re-matches #"\w+" (first ss)) (at-line (re-pattern (str "^mod " (first ss) "\\b")) 0))]
+                          (or (at-line (re-pattern (str "fn " f "\\b")) (dec (long (or m 1)))) m 0)))]
     (try
       (binding [tc/*refuse-calls* true build/*refuse-unresolved* true build-check/*file-name* file build-check/*virtual-spans* true
                 collect/*distinct-paths* (atom nil) build-check/*fn-inline-consts* true]
@@ -87,7 +91,7 @@
                           got (if (string? r) r (first r))
                           diff (when-not (string? r) (seq (res-diff (slurp f) (second r))))
                           want (wanted (slurp f))
-                          have (when-not (string? got) (frequencies (map (fn [d] [(first (:at d)) (:code d)]) got)))
+                          have (when-not (string? got) (frequencies (map (fn [d] [(first (:at d)) (if (= "error" (:code d)) "codeless" (:code d))]) got)))
                           ok (and (= want have) (nil? diff))]
                       (println (str "   " (if ok "ok  " "FAIL") " dup " (base f) ": "
                                     (cond (string? got) got

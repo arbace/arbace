@@ -4813,13 +4813,14 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   freed memory; *inference* (E0282, E0283, E0790: a type nothing tells; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
   (E0492, E0493, E0764; E0010); E0080 is told where the constant is evaluated, not where it is unused; E0091, E0130, E0221, E0308 between two
   closures or of a literal under a reference, E0446, E0565, E0569, E0697, E0720, E0735, E0795; E0658 of `default fn`, `#[lang]`,
-  `#[thread_local]`, `#[rustc_*]`, `extern "rust-intrinsic"`; the lints that deny by default (`static_mut_refs`), an `extern` block not `unsafe`, a macro's fragment
+  `#[thread_local]`, `#[rustc_*]`; the lints that deny by default (`static_mut_refs`), an `extern` block not `unsafe`, a macro's fragment
   not named. Some are refused by another code than rustc's: E0033 as E0507, E0401 as E0425 where the outer item is no function, E0423, E0424, E0433, E0434 as
   E0425 or E0063, E0527 and E0528 as E0004, E0631 as E0277, E0689 as E0599, E0746 as E0277, E0277 of an operator as E0369.
   *Taken now, though refused by name before*: a const fn's call and any constant of a value in a pattern (its evaluation read back as a pattern,
   const_to_pat's valtree, `build-run/value-pattern`), `Self::C`, an alias's variant and discriminant (`Al::B as usize`, a length too), a trait method that
   returns `impl N`, its default body too (`typeck/normalize-trait-opaque`).
-  *Two wrong answers met on the way*: an enum's tag is signed as soon as one discriminant is negative (`repr_discr`; `enum K { P = 5, R = -3 }`
+  *Wrong answers met on the way*: a write through an index or a `*` over an overloaded deref (`x.v[0] = 2`, x: X with `X: DerefMut<Target = S>`)
+  called `deref`, not `deref_mut`; a returned `impl N + Copy` was moved, not copied; `*h.get(..) += 1` whose type is told later was refused; an enum's tag is signed as soon as one discriminant is negative (`repr_discr`; `enum K { P = 5, R = -3 }`
   matched `K::R` as the other arm), and codegen stopped at an exhaustive `match` of two arms one of which is -1.
   The judge: `bin/rust-front dup-check`, test/rust/front/dup/refused-class.rs, each code's smallest program with rustc's code at its line, and
   accepted-class.rs, what is near and valid; probes b118 to b122 (c2r_mutability_controls).
