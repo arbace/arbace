@@ -73,6 +73,8 @@ into exactly this text and lowers it back byte for byte.
 
 ## 2. A map of SPEC.md
 
+What a program meets that the core refuses, answers otherwise or does not check, a table a language: [LIMITS.md](LIMITS.md).
+
 **The kernel dialect and its text**
 
 - §1-§9: principles, the unit, operations, names, types, identity, the two families, the checks.
