@@ -281,6 +281,7 @@
 ;; whole binding is typed); an equality that fails under pending givens is deferred with them, as GHC's implication
 ;; keeps its wanteds, and retried when its binding ends and at the module's end
 (def ^:dynamic *implic-eqs* nil) ; atom [[a b GIVENS-ATOM]...]
+(def ^:dynamic *pending-scopes* nil) ; atom [GIVENS-ATOM...]: the scopes a given was left pending in
 
 (declare stuck-family?)
 (defn- given-of [t]
@@ -292,12 +293,25 @@
       :tc (when (and (::fams @*given-eqs*) (stuck-family? t)) (get @*given-eqs* [:fam (zonk t)]))
       nil)))
 
+(defn- occurs?
+  "Does the meta i occur in t, not under a family application (whose equality is deferred) or a synonym that may drop it
+  (GHC.Tc.Utils.Unify's occurs check, GHC-25897; haskell-wrong-2-1224: the cycle ran out of stack)"
+  [i t]
+  (let [t (prune t)]
+    (case (first t)
+      :mv (= i (second t))
+      :tc (and (not (stuck-family? t)) (not (get @*syns* (second t))) (boolean (some #(occurs? i %) (nth t 2))))
+      :app (or (occurs? i (nth t 1)) (occurs? i (nth t 2)))
+      false)))
+
 (defn unify [a b]
   (let [a (prune a) b (prune b)]
     (cond
       (= a b) true
       (given-of a) (unify (given-of a) b)
       (given-of b) (unify a (given-of b))
+      (and (= :mv (first a)) (occurs? (second a) b))
+      (do (error! "occurs check: cannot construct the infinite type " (pr-str (zonk a)) " ~ " (pr-str (zonk b))) true)
       (= :mv (first a)) (do (adjust-levels! b (:level (get @*metas* (second a))))
                             (swap! *metas* assoc-in [(second a) :ref] b) true)
       (= :mv (first b)) (unify b a)
@@ -1030,7 +1044,7 @@
 (defn- soft-unify
   "unify without an error, a deferred or an implication's equality: a kind the inference cannot fit is left as it is"
   [a b]
-  (binding [*errors* nil *deferred-eqs* nil *implic-eqs* nil *given-eqs* nil]
+  (binding [*errors* nil *deferred-eqs* nil *implic-eqs* nil *pending-scopes* nil *given-eqs* nil]
     (try (unify a b) (catch Throwable _ false))))
 
 (defn- arrow-kind
@@ -1373,6 +1387,23 @@
 (defn- head-match [i ts]
   (reduce (fn [m [p t]] (match-ty (set (:tvs i)) m p t)) {} (map vector (second (:head i)) ts)))
 
+(def ^:dynamic *exts* #{})
+
+(defn- overlap-refused
+  "GHC.Core.InstEnv's lookupInstEnv, the error (GHC-43085; haskell-wrong-2-1224: the more specific one was taken without any
+  pragma): of the matching instances ms, one overlapping another with neither the pragma that allows it (OVERLAPPING on the
+  specific, OVERLAPPABLE on the general, OVERLAPS or INCOHERENT on either), or several left that none overlaps. Judged among
+  this module's own declarations alone: an interface records no pragma"
+  [ms pruned spec?]
+  (when-not (or (contains? *exts* "IncoherentInstances") (contains? *exts* "OverlappingInstances"))
+    (let [is (map first ms)
+          unmarked (fn [a b] (and (spec? a b) (not (spec? b a))
+                                  (not (contains? #{:overlapping :overlaps :incoherent} (:mode a)))
+                                  (not (contains? #{:overlappable :overlaps :incoherent} (:mode b)))))]
+      (or (some true? (for [a is b is :when (and (:local a) (:local b))] (unmarked a b)))
+          (and (> (count pruned) 1)
+               (every? (fn [[i _]] (and (:local i) (not= :incoherent (:mode i)))) pruned))))))
+
 (defn- inst-candidate
   "The instance [inst match] that solves [c ts] (GHC.Core.InstEnv's lookupInstEnv): of the instances whose heads match,
   those another more specific one overlaps are pruned (pruneOverlappedMatches: the program was accepted, so the overlap
@@ -1392,6 +1423,8 @@
                          (some (fn [i] (and (not (contains? mset i))
                                             (inst-unify (set (:tvs i)) {} [:tc :h (second (:head i))] [:tc :h (vec ts)])))
                                is)))
+          (when (and wait? (overlap-refused ms pruned spec?))
+            (error! "overlapping instances for " (occ c)))
           (first pruned)))))))
 
 (defn- solve-ctx
@@ -1740,6 +1773,7 @@
                       (do (error! "type literal not handled: " (con l)) (fresh-meta))))
       HsParTy (hs-type tvs (arg v 2))
       HsBangTy (hs-type tvs (arg v 3))
+      XHsType (do (error! "unexpected strictness annotation") (fresh-meta))
       HsOpTy (let [op (nm (arg v 4))]
                (if (= "tv" (nth op 1))
                  ;; HF10-P54 (a): a type variable used infix (tcrun034's a `m` b): its application, as HsTyVar's
@@ -2381,7 +2415,7 @@
 ;;; ------------------------------------------------------------------------------------------
 ;;; Expressions
 
-(declare occurrences wrap-lets want! infer check-expr scope-givens assume-eqs! dict-param solve-with-givens! retry-implications! tc-local-binds infer-matches tc-pat infer-grhss rename-mono reduce-by-instance substitute)
+(declare check-pat-bind! naughty? update-existential occurrences wrap-lets want! infer check-expr scope-givens assume-eqs! dict-param solve-with-givens! retry-implications! tc-local-binds infer-matches tc-pat infer-grhss rename-mono reduce-by-instance substitute)
 
 ;; env: {NAME {:mono type} | {:poly type :core term}}
 
@@ -2389,7 +2423,6 @@
 (def ^:dynamic *deriv-aux* nil) ; atom [[NAME :datatype|:constr binding]...]: derived Data's auxiliary bindings ($tT, $cC)
 (def ^:dynamic *derivs* nil)     ; atom [{:cls :tn :names :res :desc}]: the stock deriving requests of the module
 (def ^:dynamic *ddescs* nil)     ; atom {TYCON {:desc :names}}: the module's data types as deriving sees them
-(def ^:dynamic *exts* #{})
 (def ^:dynamic *fixities* nil)   ; atom {CON [PREC ASSOC]}
 (def cls-callstack (ext-name "tc" "GHC.Internal.Stack.Types" "HasCallStack"))
 
@@ -3345,7 +3378,8 @@
       LetStmt (let [[env1 binds] (tc-local-binds env (arg v 2))
                     [tr cr] (infer-stmts env1 more)]
                 [tr (wrap-lets binds cr)])
-      (do (error! "statement not handled: " (con v)) [(fresh-meta) (list 'lit "?")]))))
+      (do (error! (if v (str "statement not handled: " (con v)) "the last statement in a ‘do’ block must be an expression"))
+          [(fresh-meta) (list 'lit "?")]))))
 
 (declare infer-listcomp pat-binders tc-local-binds var-occ)
 
@@ -4040,8 +4074,9 @@
                       upd (mapv (fn [fb] (let [fbv (lval fb) f (nm (arg (lval (arg fbv 2)) 2))
                                                [t c] (infer env (arg fbv 3))
                                                [st _] (instantiate (get @*genv* f))]
-                                           (unify st (fn-ty te t))
-                                           [f c]))
+                                           ;; a naughty selector (its type mentions an existential): typed
+                                           ;; through each constructor below
+                                           (if (naughty? f) [f c t] (do (unify st (fn-ty te t)) [f c]))))
                                 fbs)
                       cons* (filter (fn [[_ info]] (every? (set (:fields info)) (map first upd))) @*cons*)]
                   [te (list 'case ce (fresh-lv "wild")
@@ -4049,10 +4084,12 @@
                                     (let [xs (mapv (fn [f] (fresh-lv (occ f))) (:fields info))
                                           ;; the constructor's context's evidence bound by the alternative and given back
                                           ;; to the new value (HF10-P20: an existential's dictionaries, Handle__'s)
-                                          ds (mapv (fn [[c _]] (fresh-lv (str "$d" (occ c)))) (second (instantiate (get @*genv* cn))))
-                                          m (into {} upd)]
+                                          [ct preds] (instantiate (get @*genv* cn))
+                                          ds (mapv (fn [[c _]] (fresh-lv (str "$d" (occ c)))) preds)
+                                          m (into {} (map (fn [[f c]] [f c]) upd))
+                                          given (if (some #(= 3 (count %)) upd) (update-existential (:fields info) ct preds ds te upd) ds)]
                                       (list 'alt cn (into ds xs) (app* (list 'v (ext-name "var" (nmod cn) (occ cn)))
-                                                                       (into ds (mapv (fn [f x] (get m f x)) (:fields info) xs))))))
+                                                                       (into given (mapv (fn [f x] (get m f x)) (:fields info) xs))))))
                                   cons*))]))
       ;; deriving's nodes (arbace.repr.haskell.deriv): a constructor's tag as an Int, the constructor of a tag, a primop on Ints
       ;; the tag: GHC's dataToTag# (the primop dataToTagLarge#, which evaluates its argument), boxed as the Int the
@@ -4348,7 +4385,10 @@
       ;; a side not known yet: pending, canonicalised when the scope's implication is solved (settle-givens!); unified
       ;; there if still unknown (the elaborator trusts the program: GHC would leave it untouchable)
       (or (= :mv (first a)) (= :mv (first b)))
-      (if (and *implic-eqs* *given-eqs*) (swap! *given-eqs* update :pending (fnil conj []) [a b]) (unify a b))
+      (if (and *implic-eqs* *given-eqs*)
+        (do (swap! *given-eqs* update :pending (fnil conj []) [a b])
+            (when *pending-scopes* (swap! *pending-scopes* conj *given-eqs*)))
+        (unify a b))
       (and (= :tv (first a)) *given-eqs* (not (some #{a} (tree-seq coll? seq b))))
       (do (swap! *given-eqs* assoc (second a) b) (given-kinds! a b))
       (and (= :tv (first b)) *given-eqs* (not (some #{b} (tree-seq coll? seq a))))
@@ -4821,7 +4861,8 @@
     (binding [*given-eqs* g]
       (doseq [[a b] ps]
         (if final?
-          (binding [*implic-eqs* nil] (add-given! a b))
+          (binding [*implic-eqs* nil]
+            (add-given! a b))
           (add-given! a b))))))
 
 (defn- retry-implications!
@@ -4975,6 +5016,20 @@
       FunBind (nm (arg v 2))
       nil)))
 
+(defn- check-pat-bind!
+  "A pattern binding of a constructor with existential variables, a context or a refined result: GHC refuses it (GHC.Tc.Gen.Bind,
+  \"my brain just exploded\"; haskell-wrong-2-1224: the run died in a case on nothing)"
+  [p]
+  (doseq [x (tree-seq coll? seq p) :when (and (seq? x) (= 'ConPat (con x)))
+          :let [l (arg x 2) nl (when (L? l) (lval l))
+                cn (when (and (seq? nl) (= 'rn/name (first nl))) (second nl))
+                i (when cn (get @*cons* cn))
+                g (when i (or (:gadt i) (when (and (not (contains? i :ex)) (not (contains? i :dicts)))
+                                          (some-> (get @*genv* cn) gadt-split))))]
+          :when (and i (or (and (number? (:ex i)) (pos? (:ex i))) (and (number? (:dicts i)) (pos? (:dicts i)))
+                           (seq (:eqs g)) (seq (:ctx g)) (> (count (:tvs g)) (count (:univ g)))))]
+    (error! "a pattern binding cannot match the existential or GADT constructor " (occ cn))))
+
 (defn- bind-rhs
   "A binding's [type core] (FunBind or PatBind); expected, a signature's skolemised type, checked against as GHC's
   tcPolyCheck does (its argument types pushed into the patterns before the right-hand sides: a GADT's refinement
@@ -4984,7 +5039,8 @@
     (case (con v)
       FunBind (infer-matches env (arg v 3) nil expected)
       ;; (queue 352: its guards' failure nonExhaustiveGuardsError "SPAN|pattern binding", dsGuarded's)
-      PatBind (let [t (or expected (fresh-meta))]
+      PatBind (let [t (or expected (fresh-meta))
+                    _ (check-pat-bind! (arg v 2))]
                 [t (tag-guards (infer-grhss env (arg v 4) t) (when (lsp b) [(str (span-text (lsp b)) "|pattern binding") true]))])
       (do (error! "binding not handled: " (con v)) [(fresh-meta) (list 'lit "?")]))))
 
@@ -5349,7 +5405,8 @@
                             (mapv (fn [b es]
                                     (if (bind-name b)
                                       (let [[t1 c] (bind-rhs env1 b)] (unify (second (first es)) t1) [[(ffirst es) c]])
-                                      (let [t (fresh-meta)
+                                      (let [_ (check-pat-bind! (arg (lval b) 2))
+                                            t (fresh-meta)
                                             ;; (queue 352: its guards' failure "SPAN|pattern binding", as bind-rhs's)
                                             c (tag-guards (infer-grhss env1 (arg (lval b) 4) t)
                                                           (when (lsp b) [(str (span-text (lsp b)) "|pattern binding") true]))
@@ -5460,10 +5517,18 @@
                          :else x))]
       (w c))))
 
+(defn- wildcard-context?
+  "A signature with an extra-constraints wildcard, `_ => ...` (PartialTypeSignatures; haskell-wrong-2-1224: the wildcard was
+  taken for a constraint and left unsolved): its constraints are inferred, so the binding is taken as one without a signature"
+  [sig]
+  (boolean (some (fn [x] (and (seq? x) (= 'HsQualTy (con x))
+                              (some (fn [c] (= 'HsWildCardTy (con (lval c)))) (lval (arg x 2)))))
+                 (tree-seq coll? seq sig))))
+
 (defn- sigs-of
   "Type signatures {NAME type}"
   [sigs]
-  (into {} (for [s sigs :let [v (lval s)] :when (= 'TypeSig (con v))
+  (into {} (for [s sigs :let [v (lval s)] :when (and (= 'TypeSig (con v)) (not (wildcard-context? (arg (arg v 3) 2))))
                  nl (arg v 2)]
              (do (when *tv-kinds*
                    (let [ks (sig-tv-kinds (arg (arg v 3) 2))] (when (seq ks) (swap! *tv-kinds* assoc (nm nl) ks))))
@@ -5576,6 +5641,29 @@
     :forall (apply disj (reduce into (free-tvs (nth t 3)) (map (fn [[_ ts]] (reduce into #{} (map free-tvs ts))) (nth t 2)))
                    (nth t 1))
     #{}))
+
+(defn- naughty?
+  "A field whose selector has no type of its own (selector-type: it mentions an existential)"
+  [f]
+  (= (get @*genv* f) [:forall [] [] [:tc (tuple-tc 0) []]]))
+
+(defn- update-existential
+  "A record update of an existential field through one constructor (GHC desugars the update to the constructor's
+  application; haskell-wrong-2-1224: GHC takes it): the constructor's type ct instantiated, its result the record's type,
+  the new values' types its fields'; the dictionaries: of a context that mentions a new field's variables solved for the
+  new value, the others the old value's ds"
+  [fields ct preds ds te upd]
+  (let [[args res] (loop [t (prune ct) args []]
+                     (if (and (= :tc (first t)) (= "FUN" (str (occ (second t)))))
+                       (recur (prune (nth (nth t 2) (- (count (nth t 2)) 1))) (conj args (nth (nth t 2) (- (count (nth t 2)) 2))))
+                       [args t]))
+        args (vec (take-last (count fields) args))
+        news (into {} (for [u upd :when (= 3 (count u))] [(first u) (nth u 2)]))
+        fresh (set (for [[f a] (map vector fields args) :when (contains? news f) x (metas-of a)] x))
+        asks (mapv (fn [[c ts]] (boolean (some fresh (mapcat metas-of ts)))) preds)]
+    (unify res te)
+    (doseq [[f a] (map vector fields args) :when (contains? news f)] (unify a (news f)))
+    (mapv (fn [p d ask] (if ask (want! p) d)) preds ds asks)))
 
 (defn- selector-type [names res t]
   (if (every? (free-tvs res) (free-tvs t)) [:forall names [] (fn-ty res t)] [:forall [] [] [:tc (tuple-tc 0) []]]))
@@ -6311,7 +6399,11 @@
         dfun (ext-name "var" m (if (contains? taken base)
                                  (some (fn [n] (let [o (str base n)] (when-not (contains? taken o) o))) (range))
                                  base))]
-    (swap! *insts* conj {:dfun dfun :tvs names :ctx ctx :head [cls (mapv deep-expand ts)]})
+    (swap! *insts* conj {:dfun dfun :tvs names :ctx ctx :head [cls (mapv deep-expand ts)] :local true
+                         :mode (let [o (arg d 7)]
+                                 (when (and (seq? o) (= 'Just (first o)))
+                                   (let [x (second o) x (if (and (seq? x) (= 'L (first x))) (lval x) x)]
+                                     (keyword (str/lower-case (name (con x)))))))})
     {:dfun dfun :tvs names :ctx ctx :cls cls :ts ts :binds (arg d 3) :sp (lsp sig)
      ;; round 54: the instance signatures (InstanceSigs), by the method's occ name: their HsSig
      :isigs (into {} (for [s (arg d 4) :let [sv (lval s)] :when (and (= 'ClassOpSig (con sv)) (not (true? (arg sv 2)))) nl (arg sv 3)]
@@ -7140,7 +7232,7 @@
               *derivs* (atom []) *deriv-aux* (atom []) *fixities* (atom {}) *ddescs* (atom {}) *exts* (set (:exts (second tree)))
               *asserts* (:asserts (second tree) true)
               *ltypes* (atom {}) *skolem-givens* (atom []) *kind-arity* (atom {}) *families* (atom {}) *deferred-eqs* (atom [])
-              *implic-eqs* (atom []) *patsyns* (atom {}) *own-fam-insts* (atom []) *iface-meta* (atom {})
+              *implic-eqs* (atom []) *pending-scopes* (atom []) *patsyns* (atom {}) *own-fam-insts* (atom []) *iface-meta* (atom {})
               *static-binds* (atom [])
               *defer* defer? *defer-log* (when (or defer? holes?) (atom []))
               *defer-holes* holes? *holes* (atom []) *gres* (:gres (second tree))
@@ -7342,6 +7434,17 @@
             ;; the deferred family equalities retried, as GHC's solver iterates to a fixed point; one still stuck is
             ;; left (trusted)
             _ (retry-implications! true)
+            ;; haskell-wrong-2-1224: a GADT pattern whose index nothing made known, so an unsigned binding, which GHC refuses
+            ;; (the meta is untouchable under the pattern's given, GHC-25897); it was unified with the constructor's index
+            ;; (still a meta, or a variable generalisation made of one, "tN")
+            _ (when (some (fn [g] (some (fn [ab] (some (fn [x] (let [y (prune x)]
+                                                                 (and (= :mv (first x))
+                                                                      (or (= :mv (first y))
+                                                                          (and (= :tv (first y)) (re-matches #"t\d+" (second y)))))))
+                                                       ab))
+                                         (:pending @g)))
+                          @*pending-scopes*)
+                (error! "a GADT pattern match needs a type signature: the index of the matched constructor is untouchable"))
             _ (loop [i 0]
                 (let [ds @*deferred-eqs*]
                   (reset! *deferred-eqs* [])

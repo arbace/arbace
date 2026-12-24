@@ -358,6 +358,29 @@
         (and (= d1 "l") (= d2 "l")) [false false]
         :else [true false]))
 
+(defn- fixity-str [n [p d]]
+  (str (if (= n :negate) "prefix ‘-’" (str "‘" (name-occ n) "’")) " [infix" ({"l" "l" "r" "r"} d "") " " p "]"))
+
+(defn- precedence-error!
+  "GHC.Rename.Utils' precedenceParseError (GHC-88747; haskell-wrong-2-1224: the operators were read left to right in silence);
+  none where an operator did not resolve (an error of its own)"
+  [n1 f1 n2 f2]
+  (when (and n1 n2)
+    (error! "cannot mix " (fixity-str n1 f1) " and " (fixity-str n2 f2) " in the same infix expression")))
+
+(defn- check-section!
+  "GHC.Rename.Expr's checkSectionPrec (GHC-46878): direction \"l\" a left section (e op), \"r\" a right one (op e)"
+  [n direction s]
+  (let [[an [ap _ :as af]] (case (:t s)
+                             :opapp [(:name (:op s)) (:fix s)]
+                             :neg [:negate negate-fixity]
+                             nil)]
+    (when (and n an)
+      (let [[p d :as f] (lookup-fixity n)]
+        (when-not (or (< p ap) (and (= p ap) (= direction d)))
+          (error! "the operator " (fixity-str n f) " of a section must have lower precedence than that of the operand, namely "
+                  (fixity-str an af)))))))
+
 ;;; ------------------------------------------------------------------------------------------
 ;;; Operator trees (mkOpAppRn, mkNegAppRn, mkConOpPatRn, mkHsOpTyRn)
 
@@ -387,18 +410,23 @@
   (let [default {:t :opapp :fix fix2 :l e1 :op op :r e2}]
     (case (:t e1)
       :opapp (let [fix1 (:fix e1) [nofix assoc-r] (compare-fixity fix1 fix2)]
+               (when nofix (precedence-error! (:name (:op e1)) fix1 (:name op) fix2))
                (if (and (not nofix) assoc-r)
                  (let [new (mk-opapp (:r e1) op fix2 e2)
                        loc' (combine (:sp (:r e1)) (:sp e2))]
                    {:t :opapp :fix fix1 :l (:l e1) :op (:op e1) :r (assoc new :sp loc')})
                  default))
       :neg (let [[nofix assoc-r] (compare-fixity negate-fixity fix2)]
+             (when nofix (precedence-error! :negate negate-fixity (:name op) fix2))
              (if (and (not nofix) assoc-r)
                (let [new (mk-opapp (:arg e1) op fix2 e2)
                      loc' (combine (:sp (:arg e1)) (:sp e2))]
                  {:t :neg :arg (assoc new :sp loc')})
                default))
-      default)))
+      (do (when (= :neg (:t e2))
+            (when-not (second (compare-fixity fix2 negate-fixity))
+              (precedence-error! (:name op) fix2 :negate negate-fixity)))
+          default))))
 
 (defn- mk-conop
   "mkConOpPatRn: p1 `op2` p2; shapes with :con the span of the constructor, :cfix its fixity"
@@ -406,6 +434,7 @@
   (let [default {:t :conop :con con2 :con-name cname :cfix fix2 :l p1 :r p2}]
     (if (= (:t p1) :conop)
       (let [[nofix assoc-r] (compare-fixity (:cfix p1) fix2)]
+        (when nofix (precedence-error! (second (:con-name p1)) (:cfix p1) (second cname) fix2))
         (if (and (not nofix) assoc-r)
           (let [new (mk-conop con2 fix2 (:r p1) p2 cname)]
             {:t :conop :con (:con p1) :con-name (:con-name p1) :cfix (:cfix p1) :l (:l p1) :r (assoc new :sp (:sp p1))})
@@ -417,6 +446,7 @@
   [op1 fix1 ty1 ty2]
   (if (= (:t ty2) :tyop)
     (let [fix2 (:ofix ty2) [nofix assoc-r] (compare-fixity fix1 fix2)]
+      (when nofix (precedence-error! (:name op1) fix1 (:name (:op ty2)) fix2))
       (if (or nofix assoc-r)
         {:t :tyop :op op1 :ofix fix1 :l ty1 :r ty2}
         (let [new (mk-tyop op1 fix1 ty1 (:l ty2))]
@@ -572,6 +602,21 @@
   (let [lbl (arg (if (L? f) (lval f) f) 2) nl (arg (if (L? lbl) (lval lbl) lbl) 2)]
     (when (and (L? nl) (rdr? (lval nl))) (lval nl))))
 
+(defn- label-occ [f]
+  (some-> (label-rdr f) rdr-occ))
+
+(defn- check-fields!
+  "A record's construction, pattern or update (what): no label twice (GHC.Rename.Pat's dupFieldErr, GHC-85524), and for a
+  constructor cn every label a field of its own (GHC-53822); haskell-wrong-2-1224: each was taken in silence"
+  [what fields cn]
+  (let [labels (keep label-occ fields)]
+    (doseq [[l n] (frequencies labels) :when (> (long n) 1)]
+      (error! "duplicate field name ‘" l "’ in record " what))
+    (when-let [fs (and cn (seq (con-fields cn)))]
+      (let [own (set (map name-occ fs))]
+        (doseq [l (distinct labels) :when (not (contains? own l))]
+          (error! "constructor ‘" (name-occ cn) "’ does not have field ‘" l "’"))))))
+
 (defn- con-field-pick
   "The choice of a label's field in a construction or pattern of constructor n: n's own field of that name, in scope, under
   DisambiguateRecordFields (GHC.Rename.Env's lookupRecFieldOcc), or one that implies it (*exts* has a pragma's names alone);
@@ -695,6 +740,7 @@
           RecCon
           (let [n (resolve-con env csp crdr)
                 rf (arg det 1) fields (arg rf 2) dd (just-val (arg rf 3))
+                _ (check-fields! "pattern" fields n)
                 env1 (reduce (fn [e f]
                                (let [fb (lval f)]
                                  (field-label! e (arg fb 2) (con-field-pick n))
@@ -785,10 +831,13 @@
                {:t :neg :sp sp :arg s})
       (do (rn-node env sp v) (leaf sp)))))
 
-(defn rn-expr [env e]
+(defn rn-expr
+  "An expression renamed; its operator tree"
+  [env e]
   (let [s (rn-expr-shape env e)]
     (emit-tree! s)
-    (when-not (= :leaf (:t s)) (note-node! (lval e) :shape (constantly s)))))
+    (when-not (= :leaf (:t s)) (note-node! (lval e) :shape (constantly s)))
+    s))
 
 (defn- irrefutable?
   "isIrrefutableHsPat: the pattern cannot fail (variables, wildcards, lazy patterns, tuples and constructors of
@@ -906,11 +955,13 @@
   (case (con v)
     (OpApp NegApp) (rn-expr (assoc env :sp sp) (list 'L sp v))
     OverLit (when-let [n (lit-name env (arg v 2))] (emit-on! v (:sp env) n))
-    SectionL (let [e (arg v 2) op (arg v 3)]
-               (rn-expr env e) (op-name env op)
+    SectionL (let [e (arg v 2) op (arg v 3)
+                   es (rn-expr env e)]
+               (check-section! (op-name env op) "l" es)
                (emit-op! sp (str "(secl " (span-str sp) " " (span-str (lsp e)) " " (span-str (lsp op)) ")")))
-    SectionR (let [op (arg v 2) e (arg v 3)]
-               (op-name env op) (rn-expr env e)
+    SectionR (let [op (arg v 2) e (arg v 3)
+                   n (op-name env op)]
+               (check-section! n "r" (rn-expr env e))
                (emit-op! sp (str "(secr " (span-str sp) " " (span-str (lsp op)) " " (span-str (lsp e)) ")")))
     HsLam (rn-mg env (arg v 3))
     HsCase (do (rn env (arg v 2)) (rn-mg env (arg v 3)))
@@ -949,6 +1000,7 @@
     RecordCon (let [cn (occ-at! env (lsp (arg v 2)) (lval (arg v 2))) rf (arg v 3)
                     dd (just-val (arg rf 3))
                     mentioned (set (keep (fn [f] (some-> (arg (lval f) 2) lval (arg 2) lval rdr-occ)) (arg rf 2)))]
+                (check-fields! "construction" (arg rf 2) cn)
                 (doseq [f (arg rf 2)] (rn-fieldbind env f (con-field-pick cn)))
                 ;; {..}: each field not mentioned whose name is a variable in scope that is not a field
                 (when dd
@@ -959,6 +1011,7 @@
                       (when (and var (not (contains? mentioned occ)))
                         (use! var) (emit-l! dd fname) (emit-l! dd var))))))
     RecordUpd (do (rn env (arg v 2))
+                  (check-fields! "update" (arg (arg v 3) 2) nil)
                   (let [u (arg v 3) pick (update-field-pick (keep label-rdr (arg u 2)))]
                     (doseq [f (arg u 2)] (rn-fieldbind env f pick))))
     ;; (a field's declaration; a label's is rn-fieldbind's)
@@ -1785,6 +1838,12 @@
                        (mk-avails (map (fn [{:keys [name parent]}] [name parent]) tops))
                        (let [mn (lookup-global "var" *main-fn* nil)] (when mn (emit! nil mn)) (if mn [[mn #{}]] []))))
             avails (if (map? avails) (vec avails) avails)
+            ;; (haskell-wrong-2-1224: a program without a main was taken, and died at its start: GHC.Tc.Module's checkMain)
+            _ (when (and (= m "Main") (not *boot*))
+                (let [mn (lookup-global "var" *main-fn* nil)]
+                  (cond (not mn) (error! "the IO action ‘" *main-fn* "’ is not defined in module ‘Main’")
+                        (and export-l (not-any? (fn [[n k]] (or (= n mn) (contains? (set k) mn))) avails))
+                        (error! "the IO action ‘" *main-fn* "’ is not exported by module ‘Main’"))))
             avails (mapv (fn [[n k]] [n (set k)]) avails)
             sorted (fn [xs] (vec (sort xs)))]
         {:module m
