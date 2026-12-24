@@ -3134,11 +3134,28 @@
         (string? f) (map symbol (re-seq #"[A-Za-z_][A-Za-z_0-9]*" f))
         :else []))
 
+(defn- pattern-names
+  "The names of the pattern `f`, a form, that the ... after it may expand: not those of the expansions inside it ([temp.variadic]/5)."
+  [f]
+  (distinct (map #(if (namespace %) (first (str/split (namespace %) #"/")) (name %))
+                 (form-symbols (if (sema/checking?) f
+                                 ((fn w [f] (cond (and (sequential? f) (= 'pack-expand (first f))) nil
+                                                  (sequential? f) (doall (map w f))
+                                                  (string? f) (sema/outer-pattern f)
+                                                  :else f)) f))))))
+
 (defn- packs-named
-  "The packs among the entities the names `nms` denote in `scope`: [[name entity] ...]."
+  "The packs among the entities the names `nms` denote in `scope`: [[name entity] ...]. Inside an expansion a pack's name is bound to
+  one element (elementwise's scope), and an expansion there, `N...` of `(N + il<N...>::s)...`, is the whole pack's again
+  (cpp-diff-4-1224, the code generator)."
   [scope nms]
   (distinct (for [nm nms
-                  :let [e (first (sema/lookup scope nm))]
+                  :let [e (first (sema/lookup scope nm))
+                        e (if (or (nil? e) (#{:pack :varpack} (:e e)) (sema/checking?)) e
+                            (loop [s scope]
+                              (cond (nil? s) e
+                                    (.get ^java.util.HashMap (:names s) nm) (if (:elements s) (recur (:parent s)) (if (identical? s scope) e (first (sema/lookup s nm))))
+                                    :else (recur (:parent s)))))]
                   :when (#{:pack :varpack} (:e e))]
               [nm e])))
 
@@ -3154,7 +3171,7 @@
         (throw (ex-info "codegen: mismatched argument pack lengths while expanding a pattern" {:codegen/refused :pack :cx/sure-drop true}))
         (fail :pack "packs of different lengths in one expansion")))
     (for [i (range (or (first ns) 0))]
-      (let [s (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope))]
+      (let [s (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope) :elements true)]
         (doseq [[nm e] packs]
           (enter! s nm (if (= :varpack (:e e)) {:e :var :id (nth (:ids e) i) :pos -1} (arg-entity {:kind (:kind e)} (nth (:elems e) i)))))
         s))))
@@ -3163,8 +3180,7 @@
   "The :pack-expand hook: the types a pack expansion's pattern (Ts&... in a parameter list or argument list) stands
   for, one per element of its packs; in a template's signature, the pattern as {:k :pack-exp}."
   [scope X]
-  (let [names (distinct (map #(if (namespace %) (first (str/split (namespace %) #"/")) (name %)) (form-symbols X)))
-        packs (packs-named scope names)]
+  (let [packs (packs-named scope (pattern-names X))]
     (if (seq packs)
       (mapv #(sema/resolve-type-form % X) (elementwise scope packs))
       (let [t (sema/resolve-type-form scope X)]
@@ -3175,10 +3191,7 @@
   [ctx n]
   (let [pat (first (kids n))
         names (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (cond-> (or (node-text pat) "") (not (sema/checking?)) sema/outer-pattern)))
-        packs (packs-named (:scope ctx) names)
-        ;; (cpp-diff-3-1223: `ts...` inside another expansion of ts, `f(g(ts, ts...)...)`: the pack is a scope out of its element)
-        packs (loop [s (:parent (:scope ctx)) packs packs]
-                (if (or (seq packs) (nil? s) (sema/checking?)) packs (recur (:parent s) (packs-named s names))))]
+        packs (packs-named (:scope ctx) names)]
     (when (empty? packs) (fail :pack "a pack expansion without a pack"))
     (mapv #(sema/analyze (assoc ctx :scope %) pat) (elementwise (:scope ctx) packs))))
 
@@ -3208,8 +3221,7 @@
                               ;; (round 54: a pattern that is no name, GCC's `__integer_pack(num)...`, the slice's refusal, not a crash)
                               (let [pat (second f)
                                     epacks (when-not (or (symbol? pat) (string? pat))
-                                             (packs-named scope (distinct (map #(if (namespace %) (first (str/split (namespace %) #"/")) (name %))
-                                                                               (form-symbols pat)))))
+                                             (packs-named scope (pattern-names pat)))
                                     _ (when-not (or (symbol? pat) (string? pat) (seq epacks))
                                         (fail :template "a pack expansion of an expression that is not a parameter pack's name"))
                                     ;; (queue 518: a pattern that is an expression naming packs, `(Bools || true)...` of meta::and_c in

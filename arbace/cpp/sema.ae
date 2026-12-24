@@ -2527,6 +2527,40 @@
     t))
 
 (declare typedef-align)
+(defn outer-pattern
+  "cpp-diff-3-1223: the text `t` of a pack expansion's pattern with the expansions inside it left out, `args...` of `Bs(args...)` and
+  sizeof...(Bs): the packs it still names are the ones the outer ... expands ([temp.variadic]/5)."
+  ^String [^String t]
+  (loop [t (str/replace t #"\bsizeof\s*\.\.\.\s*\([^()]*\)" "0")]
+    (let [e (.indexOf ^String t "...")
+          ;; (cpp-diff-4-1224: a fold-expression, `(0 + ... + N)`, an operator on its ellipsis's right, left out whole)
+          fold? (when-not (neg? e)
+                  (let [b (str/trimr (subs t 0 e)) [_ o] (re-find #"^\.\.\.\s*(->\*|<=>|<<=?|>>=?|&&|\|\||[-+*/%^&|=!<>]=?|,)" (subs t e))]
+                    (if o (or (str/ends-with? b o) (str/ends-with? b "("))
+                      ;; (`(N + ...)`; not of an operator that a type's pattern may end in too, `T &&...`)
+                      (and (re-find #"^\.\.\.\s*\)" (subs t e)) (re-find #"[-+/|^%=]$" b)))))
+          out (fn [i step stop] ; the bracket around it
+                (loop [i (long i) d 0]
+                  (if-not (< -1 i (count t)) nil
+                    (let [c (.charAt ^String t (int i))]
+                      (cond (and (= c stop) (zero? d)) i
+                            (= c \() (recur (+ i (long step)) (+ d (long step)))
+                            (= c \)) (recur (+ i (long step)) (- d (long step)))
+                            :else (recur (+ i (long step)) d))))))
+          fb (when fold? (out (dec e) -1 \()) fe (when fb (out (+ e 3) 1 \)))]
+      (cond (neg? e) t
+        fe (recur (str (subs t 0 fb) "0" (subs t (inc (long fe)))))
+        ;; (back from the ellipsis to the comma or the bracket its pattern, an initializer-clause or a template argument, starts after)
+        :else
+        (let [b (loop [i (dec e) d 0]
+                  (if (neg? i) 0
+                    (let [c (.charAt ^String t (int i))]
+                      (cond (or (= c \)) (= c \]) (= c \}) (and (= c \>) (pos? i) (not= \- (.charAt ^String t (int (dec i)))))) (recur (dec i) (inc d))
+                            (or (= c \() (= c \[) (= c \{) (= c \<)) (if (zero? d) (inc i) (recur (dec i) (dec d)))
+                            (and (= c \,) (zero? d)) (inc i)
+                            :else (recur (dec i) d)))))]
+          (recur (str (subs t 0 b) (subs t (+ e 3)))))))))
+
 (defn- attr-align
   "The alignment the attribute nodes of declaration `n` give: the strictest of its alignas ([dcl.align]: a type's or a constant's) and
   GNU's aligned (without an argument the target's largest alignment, 16 on x86-64, as GCC documents it and clang's TargetInfo's
@@ -5018,7 +5052,7 @@
                                          :let [qt (get-in bs [:type :qualType])
                                                ss (when (:isPackExpansion bs)
                                                     (when-let [h (:pack-scopes @hooks)]
-                                                      (h scope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str qt))))))]
+                                                      (h scope (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (cond-> (str qt) (not (checking?)) outer-pattern))))))]
                                          bt (if ss (map #(resolve-type % qt) ss)
                                                 [(try (cx-sure-incomplete-check! (resolve-type scope qt))
                                                       ;; (cpp-tpl2, the checker: a base naming a class template's specialization
@@ -22001,23 +22035,6 @@
              (throw (ex-info (.getMessage e) (assoc (ex-data e) :cx/node {:range {:begin (get-in (:body f) [:range :begin])}})))
              (throw e))))
     (init-for t nil ctx :default)))
-
-(defn outer-pattern
-  "cpp-diff-3-1223: the text `t` of a pack expansion's pattern with the expansions inside it left out, `args...` of `Bs(args...)` and
-  sizeof...(Bs): the packs it still names are the ones the outer ... expands ([temp.variadic]/5)."
-  ^String [^String t]
-  (loop [t (str/replace t #"\bsizeof\s*\.\.\.\s*\([^()]*\)" "0")]
-    (let [e (.indexOf ^String t "...")]
-      (if (neg? e) t
-        ;; (back from the ellipsis to the comma or the bracket its pattern, an initializer-clause or a template argument, starts after)
-        (let [b (loop [i (dec e) d 0]
-                  (if (neg? i) 0
-                    (let [c (.charAt ^String t (int i))]
-                      (cond (or (= c \)) (= c \]) (= c \}) (and (= c \>) (pos? i) (not= \- (.charAt ^String t (int (dec i)))))) (recur (dec i) (inc d))
-                            (or (= c \() (= c \[) (= c \{) (= c \<)) (if (zero? d) (inc i) (recur (dec i) (dec d)))
-                            (and (= c \,) (zero? d)) (inc i)
-                            :else (recur (dec i) d)))))]
-          (recur (str (subs t 0 b) (subs t (+ e 3)))))))))
 
 (defn- ctor-inits
   "A constructor's mem-initializers as [{:base bid :init} ...] and [{:field i :init} ...] in initialization order."
