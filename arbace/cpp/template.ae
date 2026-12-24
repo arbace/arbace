@@ -1377,14 +1377,17 @@
                 (if (and t (#{"-" "~"} (second (get ts start)))) (in-type t v) v)))
             (cast-named [nm v]
               (let [ty (abi/unq (sema/resolve-type scope nm))
+                    ;; (cpp-enum-bool-2-1224: an enumeration whose underlying type is bool converts as bool, [expr.static.cast]/9: `Q<(E)4>` is Q<E(1)>)
+                    bool? (= :bool (abi/bn (abi/underlying ty)))
                     wide? (and (abi/integral? ty) (> (* 8 (long (abi/size-of ty))) 64))]
                 (cond (and (w128? v) (not (dependent? ty)))
                       (cond wide? (w128 (:v v) (not (abi/signed? ty)))
-                            (= :bool (:n ty)) (if (zero? (:v v)) 0 1)
+                            bool? (if (zero? (:v v)) 0 1)
                             (abi/integral? ty) (cast-named nm (let [x (mod (:v v) two64)] (if (<= x 9223372036854775807) (long x) x)))
                             :else (fail :template "a 128-bit constant expression " s))
                       (or (map? v) (dependent? ty)) {:k :texpr :o "cast" :type ty :args [v]}
-                      (= :bool (:n ty)) (if (falsy? v) 0 1)
+                      ;; (a floating value to an enumeration over bool is truncated, as both compilers do: (E)0.5 is 0)
+                      bool? (if (if (and (float? v) (not= :bool (:n ty))) (zero? (long (lng v))) (falsy? v)) 0 1)
                       ;; (cpp-s5b: a 128-bit type's constant is not evaluated in the text, a refusal)
                       ;; (cpp-rt-own4, the code generator: an exact w128, fold-w128's)
                       (and wide? (not (sema/checking?)) (not (float? v))) (w128 (exact-int v) (not (abi/signed? ty)))
