@@ -1,0 +1,325 @@
+;; The native emitter's amd64 forms at their edges (amd64-encode-edges-1224): the shapes arbace.kernel.native.amd64 writes (its
+;; templates' enumeration, `arbace.kernel.native templates`) with what the enumeration leaves at two registers (r8, rdi) and two
+;; displacements (0, 8): each base of the sixteen and RIP (rbp and r13 always with a displacement, rsp and r12 always with a SIB),
+;; each index but rsp at each scale, displacements around disp8 and disp32, immediates around imm8's and imm32's sign extension and
+;; movabs, the 8-bit registers with and without REX (spl, sil, ah), shifts by 0, 1, 31, 63, SSE's and AVX's memory forms with the
+;; high registers, cmpxchg, xadd and xchg locked at each width, lea at each scale, the short forms of rax. Each encoded as the
+;; emitter encodes (arbace.kernel.native.amd64's encode: the asm crop's matcher and encoder, a short branch relaxed, and the guard
+;; arbace.asm.amd64.fit: a value past its field refused, emit-imm-guard-1224, its control guard-off) and held to
+;; the architecture's verdict (the SDM's operand and field rules; `:either` where llvm-mc takes what the ISA has no field for, as
+;; a byte immediate it truncates, test/asm/limits/amd64.tsv): a word, or a refusal by name. Each word is judged after by x86i
+;; (bin/repr-asm --arch amd64 encode-edges: its decode alone must be the matcher's MCInst, as the loader requires, and hold the
+;; form's own registers, displacement and immediates). Not here: a branch's reach, the emitter's layout (always rel32, JCC_4 and
+;; JMP_4), which the loader's boundary check holds (x86i's decode of each rel32 against an instruction's start).
+;;
+;; Usage: encode-edges-amd64.ae OUT   writes OUT/table.tsv (FAMILY, EXPECTED, OURS, TEXT, FORM, NOTE; OURS the bytes or
+;;        `refused: ...`), OUT/words.tsv (ID, the bytes: x86i's decode-hex), OUT/expect.tsv (ID, the MCInst text, the form's
+;;        operands as x86i writes them), OUT/pack/FAMILY.s (each row's AT&T text, `# VERDICT ours: [BYTES]` or `ours: refused`,
+;;        for llvm-mc) and prints the counts; exit 1 when a row the architecture refuses is encoded, one it gives is refused, a
+;;        text that does not read back to its form.
+;;        encode-edges-amd64.ae --judge OUT [MUTANT]   the decode of OUT/decoded.tsv (x86i decode-hex of OUT/words.tsv) judged
+;;        against OUT/expect.tsv; with MUTANT, the decode of words-mutant.tsv, each of its words a fault (the judge's control).
+(require '[arbace.repr.asm :as asm] '[arbace.asm.amd64.asm :as a] '[arbace.asm.amd64.obj] '[arbace.asm.amd64.fit :as fit]
+         '[arbace.string :as str])
+
+;; the emitter's encoding (arbace.kernel.native.amd64's encode and mi-text, as written there; the emitter's namespace is not
+;; loaded, so that the check's inputs are the asm crop's): the matcher and encoder, a short branch relaxed to its long form
+(def relax-enc (var-get #'arbace.asm.amd64.obj/relax-enc))
+(defn encode [form]
+  (let [r (a/assemble-one form 64 {})
+        _ (when (or (:error r) (:unsupported r) (:wait r))
+            (throw (ex-info (str "the encoder refused " (pr-str form) ": " (or (:error r) (:what r) "fwait")) {})))
+        _ (when-let [c (fit/cut form (:inst r))] (throw (ex-info (str "the encoder refused " (pr-str form) ": " c) {})))
+        r (if (#{"JCC_1" "JMP_1"} (:inst r)) (relax-enc r 64) r)]
+    {:inst (:inst r) :bytes (vec (:bytes r)) :fixups (vec (:fixups r)) :mi (vec (:mi r))}))
+(defn mi-text [inst mi]
+  (str inst (apply str (for [o mi] (str " " (cond (contains? o :reg) (or (:reg o) "-") (contains? o :imm) (:imm o)
+                                                    :else (throw (ex-info (str "an operand not numeric: " (pr-str o)) {}))))))))
+(defn r [s] (list 'reg (symbol s)))
+(defn imm [n] (list 'imm n))
+(defn mem [m] (list 'mem m))
+(defn lock [f] (let [[mn & as] f] (list* mn {:prefix ["lock"]} as)))
+
+(def q-regs '[rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15])
+(def d-regs '[eax ecx edx ebx esp ebp esi edi r8d r9d r10d r11d r12d r13d r14d r15d])
+(def w-regs '[ax cx dx bx sp bp si di r8w r9w r10w r11w r12w r13w r14w r15w])
+(def b-regs '[al cl dl bl spl bpl sil dil r8b r9b r10b r11b r12b r13b r14b r15b])
+(def legacy-high '[ah ch dh bh])
+(def rex-b '#{spl bpl sil dil r8b r9b r10b r11b r12b r13b r14b r15b})
+
+(def rows (atom []))
+(defn sdm "A form written here in AT&T's order (source first), in the SDM's (destination first), as the reader and the emitter give it."
+  [[mn & as]] (let [[a as] (if (map? (first as)) [(first as) (rest as)] [nil as])] (apply list mn (concat (when a [a]) (reverse as)))))
+(defn row! "FAMILY, the verdict (:ok :refuse :either), the form (AT&T's order), a note." [fam e form & [note]] (swap! rows conj [fam e (sdm form) note]))
+
+;; ---- addressing: every base, every index, every scale, the displacements around disp8 and disp32 --------------------------
+(def disps [0 1 -1 127 128 -128 -129 0x7fffffff -0x80000000])
+(let [f "address"]
+  (doseq [b q-regs, d disps] (row! f :ok (list 'movq (mem (cond-> {:base b} (not= 0 d) (assoc :disp d))) (r "rcx"))))
+  (doseq [b q-regs, i '[rax rbp r12 r13 r15], s [1 2 4 8], d [0 127 128 -129]]
+    (row! f :ok (list 'movq (mem (cond-> {:base b :index i :scale s} (not= 0 d) (assoc :disp d))) (r "r9"))))
+  (doseq [b '[rax rbp rsp r12 r13]] (row! f :refuse (list 'movq (mem {:base b :index 'rsp :scale 1}) (r "rcx")) "rsp is no index"))
+  (doseq [b '[rax rbp rsp r12 r13 r15], d [0 -128 128]] (row! f :ok (list 'movq (r "r10") (mem (cond-> {:base b} (not= 0 d) (assoc :disp d))))))
+  (doseq [d [0x80000000 -0x80000001]] (row! f :refuse (list 'movq (mem {:base 'rbx :disp d}) (r "rcx")) "past a signed disp32"))
+  ;; no base: an index alone (SIB, base 101 with mod 00: a disp32), an absolute address (SIB, no index)
+  (doseq [i '[rax rbp r12 r13], s [1 8], d [0 -1 0x7fffffff]] (row! f :ok (list 'movq (mem {:index i :scale s :disp d}) (r "rdx"))))
+  (doseq [d [0 1 -1 0x7fffffff -0x80000000]] (row! f :ok (list 'movq (mem {:disp d}) (r "rdx"))))
+  (row! f :either (list 'movq (mem {:disp 0x80000000}) (r "rdx")) "llvm-mc takes it as -0x80000000 (test/asm/limits/amd64.tsv)")
+  ;; RIP-relative
+  (doseq [d [0 -1 127 128 0x7fffffff -0x80000000]] (row! f :ok (list 'movq (mem {:base 'rip :disp d}) (r "r11"))))
+  (row! f :refuse (list 'movq (mem {:base 'rip :index 'rax :scale 1}) (r "r11")) "RIP takes no index"))
+
+;; ---- lea at each scale --------------------------------------------------------------------------------------------------
+(let [f "lea"]
+  (doseq [s [1 2 4 8], [b i] '[[rbx rcx] [r13 r12] [rbp rbp] [rsp r15] [nil rdi]], d [0 -128 0x7fffffff]]
+    (row! f :ok (list 'leaq (mem (cond-> {:index i :scale s} b (assoc :base b) (not= 0 d) (assoc :disp d))) (r "r8"))))
+  (doseq [s [0 3 16]] (row! f :refuse (list 'leaq (mem {:base 'rbx :index 'rcx :scale s}) (r "r8")) "no such scale"))
+  (doseq [[d dst] [[8 "r8d"] [-1 "ax"]]] (row! f :ok (list (if (= dst "ax") 'leaw 'leal) (mem {:base 'r12 :disp d}) (r dst)))))
+
+;; ---- immediates: imm8 against imm32, imm32 sign-extended to 64 bits, movabs ------------------------------------------------
+(def imm-ok64 [0 1 -1 127 128 -128 -129 255 0x7fffffff -0x80000000])
+(def imm-past64 [0x80000000 -0x80000001 0xffffffff 0x100000000])
+(let [f "imm"]
+  (doseq [mn '[addq subq andq orq xorq cmpq adcq sbbq], dst [(r "rax") (r "r8") (r "rdi") (mem {:base 'r12 :disp 8})]]
+    (doseq [v imm-ok64] (row! f :ok (list mn (imm v) dst)))
+    (doseq [v imm-past64] (row! f :refuse (list mn (imm v) dst) "no imm32 sign-extends to it")))
+  (doseq [dst [(r "rax") (r "r9")]]
+    (doseq [v imm-ok64] (row! f :ok (list 'imulq (imm v) (r "rdi") dst)) (row! f :ok (list 'testq (imm v) dst)))
+    (doseq [v imm-past64] (row! f :refuse (list 'imulq (imm v) (r "rdi") dst) "no imm32 sign-extends to it")
+                          (row! f :refuse (list 'testq (imm v) dst) "no imm32 sign-extends to it")))
+  (doseq [dst [(r "rax") (r "r15")]]
+    (doseq [v imm-ok64] (row! f :ok (list 'movq (imm v) dst)))
+    (doseq [v imm-past64] (row! f :either (list 'movq (imm v) dst) "llvm-mc writes it movabsq (MOV64ri)")))
+  (doseq [v imm-ok64] (row! f :ok (list 'movq (imm v) (mem {:base 'r13 :disp -8}))))
+  (doseq [v imm-past64] (row! f :refuse (list 'movq (imm v) (mem {:base 'r13 :disp -8})) "no imm32 sign-extends to it"))
+  (doseq [v [0 -1 0x7fffffff 0x80000000 0xffffffff 0x100000000 0x7fffffffffffffff -0x8000000000000000], dst ["rax" "r8" "r15"]]
+    (row! f :ok (list 'movabsq (imm v) (r dst))))
+  ;; 32 bits: a value of 32 bits, signed or not
+  (doseq [mn '[addl andl orl xorl cmpl movl], dst [(r "eax") (r "r8d") (r "edi") (mem {:base 'rbp :disp 16})]]
+    (doseq [v [0 1 -1 127 128 -129 0x7fffffff -0x80000000 0x80000000 0xffffffff]] (row! f :ok (list mn (imm v) dst)))
+    (doseq [v [0x100000000 -0x80000001]] (row! f :either (list mn (imm v) dst) "past 32 bits")))
+  (doseq [v [0 -1 0xffffffff]] (row! f :ok (list 'testl (imm v) (r "eax"))) (row! f :ok (list 'testl (imm v) (r "r10d")))))
+
+;; ---- the short forms of rax (and al, ax, eax) ------------------------------------------------------------------------------
+(let [f "short"]
+  (doseq [[mn dst] '[[addq rax] [subq rax] [andq rax] [orq rax] [xorq rax] [cmpq rax] [testq rax] [addl eax] [cmpl eax] [andl eax]
+                     [orl eax] [testl eax] [addw ax] [cmpw ax] [testw ax] [addb al] [cmpb al] [testb al] [andb al]]
+          v [0 1 -1 127 128 -128 -129]
+          :let [w (last (name mn))
+                ok (case w \b (<= -128 v 255) \w (<= -32768 v 65535) true)]]
+    (row! f (if ok :ok :either) (list mn (imm v) (r (str dst))))))
+
+;; ---- the 8-bit registers: with REX (spl bpl sil dil r8b-r15b), without (ah ch dh bh), never both -------------------------
+(let [f "byte"]
+  (doseq [a (concat b-regs legacy-high), b (concat b-regs legacy-high)
+          :let [high? (fn [x] (some #{x} legacy-high)) bad (or (and (high? a) (rex-b b)) (and (high? b) (rex-b a)))]]
+    (row! f (if bad :refuse :ok) (list 'movb (r (str a)) (r (str b))) (when bad "ah, ch, dh, bh: none with a REX prefix")))
+  (doseq [a (concat b-regs legacy-high), base '[rbx r8]
+          :let [bad (and (some #{a} legacy-high) (= 'r8 base))]]
+    (row! f (if bad :refuse :ok) (list 'movb (r (str a)) (mem {:base base :disp 1})) (when bad "ah with REX.B"))
+    (row! f (if bad :refuse :ok) (list 'orb (mem {:base base}) (r (str a))) (when bad "ah with REX.B")))
+  (doseq [a (concat b-regs legacy-high), [mn dst] '[[movzbl eax] [movzbl r8d] [movsbq rax] [movzbq rcx]]
+          :let [bad (and (some #{a} legacy-high) (or (#{'r8d} dst) (= 'movsbq mn) (= 'movzbq mn)))]]
+    (row! f (if bad :refuse :ok) (list mn (r (str a)) (r (str dst))) (when bad "ah with REX")))
+  (doseq [a (concat b-regs legacy-high)] (row! f :ok (list 'sete (r (str a)))) (row! f :ok (list 'testb (r (str a)) (r (str a)))))
+  (doseq [v [0 -1 127 -128 255]] (row! f :ok (list 'movb (imm v) (r "spl"))) (row! f :ok (list 'movb (imm v) (r "ah"))))
+  (doseq [v [256 -129]] (row! f :either (list 'movb (imm v) (r "sil")) "llvm-mc truncates a byte's immediate (test/asm/limits/amd64.tsv)")))
+
+;; ---- shifts by 0, 1, 31, 63 -------------------------------------------------------------------------------------------------
+(let [f "shift"]
+  (doseq [mn '[shlq shrq sarq rolq rorq], dst [(r "rax") (r "r8") (mem {:base 'rsp :disp 8})]]
+    (doseq [v [0 1 2 31 32 63]] (row! f :ok (list mn (imm v) dst)))
+    (doseq [v [64 255]] (row! f :either (list mn (imm v) dst) "an imm8 the CPU masks to 6 bits"))
+    (row! f :refuse (list mn (imm 256) dst) "no imm8")
+    (row! f :ok (list mn (r "cl") dst)))
+  (doseq [mn '[shll shrl sarl], dst [(r "eax") (r "r9d")]]
+    (doseq [v [0 1 31]] (row! f :ok (list mn (imm v) dst)))
+    (row! f :either (list mn (imm 32) dst) "an imm8 the CPU masks to 5 bits"))
+  (doseq [mn '[shlb shrw], dst ["r10b" "r10w"]] (doseq [v [0 1 7 15]] (row! f :ok (list mn (imm v) (r (if (= mn 'shlb) "r10b" "r10w"))))))
+  (doseq [v [0 1 63]] (row! f :ok (list 'shldq (imm v) (r "r8") (r "rdi"))) (row! f :ok (list 'shrdq (imm v) (r "r13") (r "rax"))))
+  (doseq [v [0 63]] (row! f :ok (list 'btq (imm v) (r "r12"))) (row! f :ok (list 'btcq (imm v) (r "rax")))))
+
+;; ---- SSE's and AVX's memory forms, the high registers ----------------------------------------------------------------------
+(let [f "sse"]
+  (doseq [mn '[movsd movss addsd subsd mulsd divsd addss ucomisd comisd ucomiss sqrtsd cvtss2sd cvtsd2ss]
+          [x m] [['xmm0 {:base 'rsp}] ['xmm8 {:base 'r13}] ['xmm15 {:base 'rbp :disp -129}] ['xmm7 {:base 'r12 :index 'r13 :scale 8 :disp 128}]
+                 ['xmm9 {:base 'rip :disp 64}] ['xmm1 {:index 'rax :scale 4 :disp 16}]]]
+    (row! f :ok (list mn (mem m) (r (str x)))))
+  (doseq [[x m] [['xmm0 {:base 'rsp}] ['xmm14 {:base 'r13 :disp 8}] ['xmm15 {:base 'r12 :index 'r9 :scale 2}]]]
+    (row! f :ok (list 'movsd (r (str x)) (mem m))) (row! f :ok (list 'movss (r (str x)) (mem m))))
+  (doseq [[a b] [["xmm0" "xmm15"] ["xmm15" "xmm0"] ["xmm8" "xmm7"]]]
+    (doseq [mn '[addsd movapd ucomisd cvtsd2ss]] (row! f :ok (list mn (r a) (r b)))))
+  (doseq [[g x] [["rax" "xmm15"] ["r15" "xmm0"] ["r8" "xmm9"]]]
+    (row! f :ok (list 'cvtsi2sdq (r g) (r x))) (row! f :ok (list 'cvttsd2si (r x) (r g))) (row! f :ok (list 'movq (r g) (r x))) (row! f :ok (list 'movq (r x) (r g))))
+  (doseq [m [{:base 'r13 :disp 8} {:base 'rsp :index 'r12 :scale 8}]]
+    (row! f :ok (list 'cvtsi2sdq (mem m) (r "xmm11"))) (row! f :ok (list 'cvttsd2si (mem m) (r "r14"))))
+  ;; AVX (VEX: R, X and B inverted; the emitter writes legacy SSE only, the encoder takes these)
+  (doseq [[a b c m] [["xmm1" "xmm2" "xmm3" {:base 'r13}] ["xmm15" "xmm8" "xmm0" {:base 'r12 :index 'r15 :scale 8 :disp -129}]
+                     ["xmm0" "xmm9" "xmm14" {:base 'rsp :disp 128}]]]
+    (row! f :ok (list 'vaddsd (mem m) (r b) (r a))) (row! f :ok (list 'vaddsd (r c) (r b) (r a)))
+    (row! f :ok (list 'vmovups (mem m) (r (str/replace a "xmm" "ymm")))) (row! f :ok (list 'vmovsd (mem m) (r a)))))
+
+;; ---- cmpxchg, xadd, xchg: locked, at each width ---------------------------------------------------------------------------
+(let [f "atomic"]
+  (doseq [[mn reg] '[[cmpxchgb sil] [cmpxchgw r9w] [cmpxchgl r15d] [cmpxchgq rdi] [xaddb r8b] [xaddw ax] [xaddl edi] [xaddq r12]
+                     [xchgb dil] [xchgw r13w] [xchgl eax] [xchgq r8]]
+          m [{:base 'r8} {:base 'rsp :disp 8} {:base 'r13} {:base 'rbx :index 'r12 :scale 8 :disp -129}]]
+    (row! f :ok (lock (list mn (r (str reg)) (mem m))))
+    (row! f :ok (list mn (r (str reg)) (mem m))))
+  (doseq [m [{:base 'r8} {:base 'rbp}]] (row! f :ok (lock (list 'cmpxchg16b (mem m)))) (row! f :ok (lock (list 'cmpxchg8b (mem m)))))
+  (doseq [[mn reg] '[[cmpxchgb ah] [xaddb ah]]] (row! f :refuse (lock (list mn (r (str reg)) (mem {:base 'r8}))) "ah with REX.B"))
+  (row! f :ok '(mfence)) (row! f :either (lock '(movq (reg rax) (mem {:base rbx}))) "lock on a mov: #UD; llvm-mc writes the prefix"))
+
+;; ---- the encoded rows, judged and written ------------------------------------------------------------------------------------
+(defn hexs [bs] (apply str (map #(format "%02x" (bit-and (long %) 0xff)) bs)))
+(defn att [form] (try (str/trim (asm/print-text [form])) (catch Exception x (str "?" (pr-str form)))))
+(defn reads-back
+  "Whether the text reads to the form (a prefix the emitter writes \"lock\", the reader the symbol)."
+  [form text]
+  (let [n (fn [f] (map #(if (map? %) (update % :prefix (fn [p] (mapv symbol p))) %) f))]
+    (try (= (n form) (n (first (asm/read-text (str text "\n"))))) (catch Exception _ false))))
+
+(defn mem-tuple
+  "A memory operand as x86i's Inst.Text writes it: BASE SCALE INDEX DISP SEG."
+  [m]
+  (str/join " " [(if (:base m) (str/upper-case (name (:base m))) "-") (or (:scale m) 1) (if (:index m) (str/upper-case (name (:index m))) "-")
+                 (or (:disp m) 0) "-"]))
+
+(defn form-parts
+  "What the decoded text must hold of the form: its registers, its memory operand's tuple, its immediates (any of the values
+  given, a width's two readings)."
+  [form]
+  (let [w (case (last (name (first form))) \b 8 \w 16 \l 32 64)]
+    (for [o (rest form) :when (seq? o)]
+      (case (first o)
+        reg [:reg (str/upper-case (name (second o)))]
+        mem [:mem (mem-tuple (second o))]
+        imm (let [v (long (second o)) m (if (= 64 w) -1 (dec (bit-shift-left 1 w)))
+                  u (bit-and v m) s (if (and (< w 64) (bit-test u (dec w))) (- u (bit-shift-left 1 w)) u)]
+              [:imm (set (map str [v u s]))])
+        nil))))
+
+(defn generate [out]
+  (let [res (vec (pmap (fn [[fam e form note]]
+                       (let [r (try (let [x (encode form)] {:bytes (:bytes x) :inst (:inst x) :mi (mi-text (:inst x) (:mi x))})
+                                    (catch Exception x {:refused (str/replace (str (.getMessage x)) #"\s+" " ")}))
+                             t (att form)]
+                         (assoc r :fam fam :e e :form form :note note :text t :back (reads-back form t))))
+                     @rows))
+      bad (fn [{:keys [e bytes refused back]}] (cond (and (= e :refuse) bytes) "encoded what the architecture refuses"
+                                                     (and (= e :ok) refused) "refused what the architecture gives"
+                                                     (not back) "its text does not read back to its form"))
+      ours (fn [{:keys [bytes refused]}] (if bytes (hexs bytes) (str "refused: " refused)))
+      ;; what the emitter does with the row (emit-imm-guard-1224): its bytes, or its refusal by the guard (arbace.asm.amd64.fit)
+      ;; or by the matcher and encoder
+      emitter (fn [{:keys [bytes refused]}] (cond bytes "encoded" (re-find #" is past " refused) "refused by the guard" :else "refused by the encoder"))
+      enc (filter :bytes (map-indexed (fn [i x] (assoc x :id (inc i))) res))]
+  (.mkdirs (java.io.File. (str out "/pack")))
+  (spit (str out "/table.tsv")
+        (str "family\texpected\tours\ttext\tform\tnote\temitter\n"
+             (str/join (map (fn [x] (str (:fam x) "\t" (name (:e x)) "\t" (ours x) "\t" (str/replace (:text x) "\t" " ") "\t" (pr-str (:form x)) "\t" (or (:note x) "")
+                                         "\t" (emitter x) "\n")) res))))
+  ;; a locked row's prefix decoded apart (x86i's LOCK_PREFIX): the words are the instruction's without it, its place among the
+  ;; legacy prefixes the encoder's (66 f0, where llvm-mc writes f0 66: either order is the same instruction)
+  (let [unlock (fn [x bs] (if-let [k (and (map? (second (:form x))) (first (keep-indexed #(when (= 0xf0 (long %2)) %1) (take 4 bs))))]
+                            [(vec (concat (take k bs) (drop (inc k) bs))) "f0"] [bs ""]))]
+    (spit (str out "/words.tsv") (str/join (map (fn [x] (str (:id x) "\t" (hexs (first (unlock x (:bytes x)))) "\n")) enc)))
+    ;; the judge's control: each word with its last byte changed
+    (spit (str out "/words-mutant.tsv")
+          (str/join (map (fn [x] (let [bs (vec (:bytes x))] (str (:id x) "\t" (hexs (first (unlock x (update bs (dec (count bs)) #(bit-and (inc (long %)) 0xff))))) "\n"))) enc)))
+    (spit (str out "/expect.tsv")
+          (str/join (map (fn [x] (str (:id x) "\t" (:mi x) "\t" (pr-str (vec (form-parts (:form x)))) "\t" (str/replace (:text x) "\t" " ") "\t" (name (:e x)) "\t"
+                                      (if (map? (second (:form x))) (let [p (second (unlock x (:bytes x)))] (if (= "" p) "none" p)) "") "\n"))
+                         enc))))
+  (doseq [[fam xs] (group-by :fam res)]
+    (spit (str out "/pack/" fam ".s")
+          (str "# " fam ": the native emitter's amd64 forms at their edges (test/asm/encode-edges-amd64.ae); each line's AT&T text, the\n"
+               "# architecture's verdict (ok, refuse, either) and Arbace's: its bytes as llvm-mc -show-encoding prints them, or its\n"
+               "# refusal; judged by judge.sh (llvm-mc -triple=x86_64 -show-encoding, a line at a time; README.md).\n"
+               (str/join (map (fn [x] (str (str/replace (:text x) "\t" " ") "\t# " (name (:e x)) " ours: "
+                                           (if (:bytes x) (str "[" (str/join "," (map #(format "0x%02x" (bit-and (long %) 0xff)) (:bytes x))) "]") "refused")
+                                           "\n"))
+                              xs)))))
+  (let [bads (keep (fn [x] (when-let [b (bad x)] [b x])) res)]
+    (doseq [[fam xs] (sort-by key (group-by :fam res))]
+      (println (format "%-8s %5d rows: %5d encoded, %5d refused; expected ok %d, refuse %d, either %d" fam (count xs) (count (filter :bytes xs)) (count (filter :refused xs))
+                       (count (filter #(= :ok (:e %)) xs)) (count (filter #(= :refuse (:e %)) xs)) (count (filter #(= :either (:e %)) xs)))))
+    (doseq [[b x] bads] (println (str "BAD " (:fam x) ": " b ": " (:text x) " -> " (ours x))))
+    (println (str "encode-edges: " (count res) " rows, " (count enc) " encoded, " (count bads) " against the architecture"))
+    (let [es (filter #(= :either (:e %)) res)]
+      (println (str "either: " (count es) " rows, the emitter's: "
+                    (str/join ", " (for [[k n] (sort-by key (frequencies (map emitter es)))] (str n " " k))))))
+    ;; the control guard-off: each row the guard refuses encoded with the guard off, and one of them with its value cut, read
+    ;; from its bytes (addl $4294967296, %eax: 05 and an imm32 of 0)
+    (let [gs (filter #(= "refused by the guard" (emitter %)) res)
+          off (binding [fit/*guard* false] (mapv #(try (:bytes (encode (:form %))) (catch Exception _ nil)) gs))
+          one '(addl (reg eax) (imm 4294967296))
+          ob (binding [fit/*guard* false] (try (:bytes (encode one)) (catch Exception _ nil)))
+          field (when (= 5 (count ob)) (reduce + (map-indexed (fn [i b] (bit-shift-left (long b) (* 8 i))) (drop 1 ob))))
+          on (try (encode one) nil (catch Exception x (.getMessage x)))
+          ok? (and (seq gs) (every? some? off) (= 0 field) on)]
+      (println (str (if ok? "   ok   " "   FAIL ") "control guard-off: " (count (filter some? off)) " of " (count gs)
+                    " rows the guard refuses encoded without it; addl $4294967296, %eax as " (if ob (hexs ob) "none")
+                    ", its imm32 " field ", and with the guard: " on))
+      (shutdown-agents)
+      (System/exit (if (or (seq bads) (not ok?)) 1 0))))))
+
+;; ---- the judge: x86i's decode of each word alone ------------------------------------------------------------------------------
+(defn- width-of "The operand width an MCInst's name states (ADD32ri8 32, MOV8rr 8), 64 when none." ^long [^String inst]
+  (if-let [[_ w] (re-find #"^[A-Z]+?(8|16|32|64)" inst)] (Long/parseLong w) 64))
+(defn- norm "The text with each integer reduced modulo the width (an immediate's two readings, one value)." [^String t]
+  (let [[inst & ts] (str/split (str/trim t) #" ") w (width-of inst) m (if (= 64 w) nil (bit-shift-left 1 w))]
+    (str/join " " (cons inst (map #(if (and m (re-matches #"-?[0-9]+" %)) (str (mod (Long/parseLong %) m)) %) ts)))))
+
+(defn- implicit?
+  "Whether the instruction holds the operand v (a register's name, or an immediate's readings) in its opcode: the accumulator of
+  the short forms (ADD64i32), the count 1 (SHL64r1) and CL (SHL64rCL)."
+  [^String inst v]
+  (cond (set? v) (boolean (and (re-find #"[rm]1$" inst) (v "1")))
+        (re-matches #"[A-Z]+(8|16|32|64)i(8|16|32)" inst) (contains? #{"AL" "AX" "EAX" "RAX"} v)
+        :else (and (= v "CL") (str/includes? inst "CL"))))
+
+(defn judge
+  "Each encoded row's decode (DECODED, x86i decode-hex's ID<tab>HEX<tab>TEXT) against EXPECT: the matcher's MCInst (the loader's
+  rule, each integer modulo the instruction's width), the form's own registers, memory operand and immediates within it, a
+  locked row's f0 among its prefixes. Prints each fault and the counts; returns the faults, :either rows' apart (llvm-mc's own takes)."
+  [^String expect ^String decoded quiet?]
+  (let [dec (into {} (for [l (str/split-lines (slurp decoded)) :let [[id _ t] (str/split l #"\t")]] [id (or t "")]))
+        rows (for [l (str/split-lines (slurp expect)) :let [[id mi parts text e pre] (str/split l #"\t" -1)]]
+               {:id id :mi mi :parts (read-string parts) :text text :e e :pre pre})
+        fault (fn [{:keys [id mi parts pre]}]
+                (let [t (get dec id "") toks (set (str/split t #" "))]
+                  (cond (str/starts-with? t "!") (str "x86i refuses it: " t)
+                        (not= (norm t) (norm mi)) (str "x86i reads " t ", the matcher " mi)
+                        (= pre "none") "a locked row with no f0 among its prefixes"
+                        :else (some (fn [[k v]]
+                                      (case k
+                                        :reg (when-not (or (toks v) (implicit? (first (str/split t #" ")) v))
+                                               (str "no register " v " in " t))
+                                        :mem (when-not (str/includes? (str " " t " ") (str " " v " ")) (str "no operand [" v "] in " t))
+                                        :imm (when-not (or (some toks v) (implicit? (first (str/split t #" ")) v)) (str "no immediate " (first v) " in " t))))
+                                    parts))))
+        fs (keep (fn [x] (when-let [f (fault x)] (assoc x :fault f))) rows)
+        [either hard] ((juxt filter remove) #(= "either" (:e %)) fs)]
+    (when-not quiet?
+      (doseq [x hard] (println (str "FAULT " (:text x) ": " (:fault x))))
+      (doseq [x either] (println (str "either " (:text x) ": " (:fault x) " (llvm-mc's own)"))))
+    (println (str "decode: " (count rows) " words, " (- (count rows) (count fs)) " as the form and the matcher say, " (count hard) " faults, "
+                  (count either) " either rows llvm-mc takes the same way"))
+    [hard fs]))
+
+(let [[a b c] *command-line-args*]
+  (if (= a "--judge")
+    (let [[hard] (judge (str b "/expect.tsv") (str b "/decoded.tsv") false)
+          ;; the judge's control: each word with its last byte changed must be a fault, but a word with no operand (mfence: its
+          ;; ModRM's r/m a field the CPU ignores)
+          held (remove #(= "[]" (nth (str/split % #"\t") 2)) (str/split-lines (slurp (str b "/expect.tsv"))))
+          [caught missed] (when c (let [[_ fs] (judge (str b "/expect.tsv") c true) ids (set (map :id fs))]
+                                  [(count (filter #(ids (first (str/split % #"\t"))) held)) (remove #(ids (first (str/split % #"\t"))) held)]))
+          total (count held)
+          ok? (or (nil? c) (= caught total))]
+      (when c (println (str (if ok? "   ok   " "   FAIL ") "control last-byte: " caught " of " total " words with their last byte changed found"))
+        (doseq [m missed] (println (str "   missed: " m))))
+      (shutdown-agents)
+      (System/exit (if (and (empty? hard) ok?) 0 1)))
+    (generate a)))

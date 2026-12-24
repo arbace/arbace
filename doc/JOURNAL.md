@@ -4115,3 +4115,139 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Rows:** test/cpp/selftest/packed/r1.C to r7.C (each line g++ refuses marked, with a control) and eleven rows packed-ref-* of the silent runner, by both compilers' outputs; mutants of the two last rules each fail their row.
 - **Read by** a32a3ed09cf94c3da once and by a99929d97b3e0e0e0 five times, the last at 0db24d7dd1: yes. **Left, all loud:** a packed member whose class has only `X(X&)`, in a class never copied, is refused where g++ takes it; a packed anonymous union, a packed reference and a bit-field with its own packing are refused by name; the checker doesn't yet refuse the implicit copy of a packed member that isn't copied trivially (the generator does). `(const unsigned &)i` of an int, a temporary by g++ and the field by ours, is cpp-implicit-copies-1224's.
 - **At the landing:** the samples of the code generator were not made again on the merged tree; the Mac makes them all once behind this landing.
+
+## 2026-12-24 13:54 UTC: Go's initialization order: three annotations main lacked (land-io)
+
+- **What:** `bin/goi init-order`, the first command of goi-check, named four faults on main: arbace/crt's `:init-order` lacked MmapApart (go/arbace/crt/mem.ae) and arbace/oi's lacked atom0 (go/arbace/oi/ext_array.ae), on both architectures; and crt's constant hostLazy had no `:val`, so a program goi interprets with crt stopped at "Go check errors in package arbace/crt". Found by a99929d97b3e0e0e0 while running Python programs.
+- **Cure:** the two names at their files' places in Go's order, `:val` true on Linux and false elsewhere. The compiled executables were never wrong: gc orders by itself.
+- **Checks:** `bin/goi init-order` 0 faults over 67 packages, its control reported. Not run: goi-check whole.
+- **Why it came through:** the landings' light checks don't run init-order (16 s); from now on they do when go/arbace changed.
+
+## 2026-12-24 14:00 UTC: C's composite types as gcc 15.2 forms them (c-composite-1224)
+
+- **What:** 103 small files asked of both compilers, 69 for the type formed (by _Generic, sizeof, typeof) and 34 for refusals: ci gave another type than gcc in 45 of the 69, most without a word. The composite of two pointers, of functions' parameters and results and of two structures of one tag was one of the two as it stood; now `merge-types` (arbace/c/check.ae) forms it through pointers, arrays, functions, structures and unions, for a redeclaration, `?:`, and a block's extern.
+- **Silent faults cured on the way:** `struct b;` in a block meant the outer `struct b`, so the block's pointers had the outer one's size; before C23 two structures of one tag in one unit were one type; `typeof_unqual` of an array kept its elements' qualifiers.
+- **Two of gcc's C23 rows, recorded as passes, that failed on main** outside the essential list: c23-enum-6.c (an enumeration whose underlying type is bool takes a pointer) and c23-constexpr-1.c (a constexpr structure copied or used as an element lost its members' values). c23-tag-composite-1.c, the essential list's red row, passes: 112 of 112.
+- **Alternative not taken:** only the two member cases the red row needs; the other forms were wrong in the same way, and silent.
+- **Read by a1dc4b29c3f73cd8e** (about 210 declarations beside gcc, gnu23 and gnu17): programs refused that gcc takes, cured at 98484807c3; yes. **Left, both loud or rare:** a definition in the old style whose parameters match its prototype partly as written and partly promoted is refused; `static int a[]; void f (void) { extern int a[3]; }` is taken where gcc refuses.
+- **Checks:** 650 of the record's dg files in eleven slices, ci-run whole (254 pass, 2 in their classes), test/c/run/composite.c by ci and AOT. Not run: the binary-constants files.
+
+## 2026-12-24 14:12 UTC: C++: an alignment by any constant expression (cpp-alignas-1224)
+
+- **What:** `alignas(sizeof 0) int b;` was refused: the checker dropped the member, so `{ 1, 2 }` had "too many initializers" (g++.dg's cpp2a/bit-cast12.C, recorded a pass, red on main), and the code generator refused by name. The argument was read by its text alone, whose evaluator takes sizeof's operand in parentheses only. The parser keeps the argument's expression on the attribute's node now, and both evaluate it where the text does not do. An argument that surely is no constant (`alignas(x)` of a variable) is refused; it too had dropped the declaration, in silence.
+- **Where from:** fault-classes-1223 (1227ece190) made the alignment evaluated, and with it what the evaluator cannot read a refusal.
+- **Alternative:** teach the text's evaluator sizeof without parentheses: one more form of many (`sizeof x.l`, `sizeof -1`, `sizeof T()`); the expression has them all.
+- **Checks:** test/cpp/selftest/alignas/ (five files, a control among them) and silent/alignas-expr, as both compilers; of g++.dg's 44 files with an alignment and a dg-error 40 pass, the other four fail as recorded; 205 others answer as on main. Read by the coordinator.
+
+## 2026-12-24 14:17 UTC: Python: `python -S` sets sys.flags.no_site (python-nosite-1224)
+
+- **What:** bin/pyi took `-S` and dropped it, so sys.flags.no_site was 0 where CPython 3.14.10 says 1. PYI_START_FLAGS carries it to go/arbace/py/sys.ae now. pyi imports site for no program, so the flag is all that changes. Found by silent-left-1224's sweep of options taken and not read.
+- **Read by the coordinator.** It moves the Python runtime's key. **Not run:** test_cmd_line and test_site, whose rows are owed to the next lib-test run. **Left:** PYI_START_FLAGS is lost where bin/pyi runs the interpreted runtime beside an older executable's compiled copy, which reads and unsets it first; a build of the checkout ends it.
+
+## 2026-12-24 14:24 UTC: C: an enumeration over bool converts as a _Bool; c-diff counts the slower tiers (enum-bool-1224)
+
+- **What:** C23's `enum E : bool` was cut to its byte by cgo and c2r at every place (2 stayed 2, 256 was 0); ci folded a constant's cast to its low bit, and the checker refused a pointer's value. One question now, `chk/bool-type?`, and over the datum `cfacts/bool-c?`. Rows ci-run/enum-bool.c, ci-refused/enum-bool.c, cgo-enum-bool.c; the fault `enum-byte`.
+- **nullptr:** cgo left each function that names it to cf2g ("a literal nil"); it is 0 of its type now. Found by the count below.
+- **c-diff:** cgo's functions left to cf2g and the native images' left to the evaluator are counted beside the rows, and a function on which cgo's raiser threw is a fault: c-constraints-1224's metadata on members had moved every struct function there, unseen (c-member-line-1224).
+- **Alternative:** the enum's type replaced by its underlying one in the raisers' types; refused, since names and refusals of enumerations read the type.
+- **Read by adfca8627129a6923:** five programs, 489 lines equal to gcc 15.2 on ci, native and cgo, three of them on eval and aot, two on c2r (it refuses the others by name); 59 one-line cases of the checker, gcc's verdict but in three that are older or pedantic; yes. **Left:** the native images' count drops a program whose report is missing without a word; the control `threw` plants the text of a throw, not a throw.
+- C++'s same fault is cpp-enum-bool-1224's. c2r's idiom counts (test/core/kernel/c2r-idiom.edn) are renewed after the last C landing.
+- **With it, c-composite-2-1224 (6c8b8c8ba6):** an old-style definition's parameters are held to the prototype before it one by one, each as written or promoted (c-composite's reading had found a mixed one refused); twelve declarations fail on gcc's lines and no others; one row in test/c/refused/composite-c17.c. Read by the coordinator. The two branches' two questions of an enumeration over bool are one now, `bool-type?`.
+
+## 2026-12-24 14:27 UTC: C++: an enumeration over bool converts as a bool; casts and operators of enumerations refused (cpp-enum-bool-1224)
+
+- **What:** `(E)2`, `(E)256` of `enum E : bool` are true at run time as in constants (the standard and clang++; g++ 15.2 keeps the low bit). A pointer or nullptr cast to an enumeration, `e |= x` and `++e` without the program's operator, and an enumerator 2 over bool are refused; the checker had taken each in silence.
+- **Alternative:** g++'s low bit; not taken, the standard says otherwise and our own constants did. Built as recommended, not ruled.
+- **Read by a99929d97b3e0e0e0:** seven programs and about 45 lines through the checker beside both compilers: at run time every value is clang++'s; yes. **Left for cpp-enum-bool-2, silent, main's too:** a constant that is a template argument, an array bound or an enumerator's value is not converted; `enum A : bool { h = 1.0 }` is taken.
+- **Rows:** test/cpp/selftest/enum-bool/ (three files, a control among them), silent/enum-bool.
+
+## 2026-12-24 14:32 UTC: arm64's encoder at its edges, held to llvm-mc's words (arm64-encode-1224)
+
+- **What:** test/asm/encode-edges-arm64.ae, 9,750 rows: the forms the native emitter writes (153 shapes by its images' census) at the ends of their ranges: all 5,334 and 1,302 logical immediates and 524 that have none, all 256 floating-point ones, shifts, bitfields, loads and stores scaled, unscaled and in pairs, branches at their reach. 8,472 have a word, the rest a refusal; none is against the architecture, and a64i's own lowering gives the same 8,472 words. `bin/repr-asm --arch arm64 encode-edges` (6 s) is the last command of asm-arm64-essential.
+- **llvm-mc 23.1.5 over every line,** alone, by the pack's judge.sh: 0 words differ in 9,750. `fcmp d0, #0`, the zero the emitter writes, LLVM refuses (it wants `#0.0`): the two lines have the verdict `either` and the judge names them.
+- **A silent wrong word, in the asm crop's text alone** (the emitter writes no such immediate): the reader kept no spelling, so `fmov d0, #0x10`, LLVM's encoded imm8 (4.0), got 16.0's word, and `#010`, LLVM's 10.0, got 8.0's. gnu.ae marks an FP operand's `#0x..` as `(hex N WIDTH)` and another spelling as its float; the printer writes them back as written; past 255 or negated is refused by name. 54 rows failed before; the control is the reader without the marking.
+- **Alternative:** every integer refused as an FP immediate (the first commit): loud, but `fmov d3, #3` is right code.
+- **Built as recommended, not ruled:** the `either` rows. **Read by the coordinator** at both commits, the judge's last line added at the landing. **Left, each an acceptance or a refusal:** `#0x10+1` is taken by its value, where LLVM reads one token.
+
+## 2026-12-24 14:36 UTC: Rust's front end refuses what rustc refuses, fourth round (rust-silent-4-1224)
+
+- **Refused now, with rustc's codes:** an object given an auto trait it has not (E0308); casts between raw pointers to unsized types whose metadata differ (E0606, E0607, E0804); other lifetime parameters than the trait's (E0195). **Right now, wrong before:** an object has the auto traits its supertraits give; a function pointer with `...` keeps it in its type and its call; `let _ = z` in a closure captures nothing; an operator whose right side is not known yet waits; the borrow check reads a body after the return edges of calls that give `!` are gone (`(match o { Some(g) => g(5), None => never() }) % 3` was E0382); one answer to whether a type has a value.
+- **Rows:** 100 wrong programs refused and 7 files of right ones taken (test/rust/front/dup/silent.rs); probes b187 to b191x, t46 to t49. t49's planted fault rf-operand-open had been caught by no control; it is now.
+- **Read by abe5 at c614902362:** yes. Since then three probes rewritten and main merged, no rule changed.
+- **Checked:** dup-check 879 of 879, std-rows 836 of 836 bodies with 56 of 56 planted faults (before the merge); on the merged tree 11 probes and the compile check. **Not run:** the whole types group after its two rewritten probes; core-kernel's c2r controls as a whole (the final proofs').
+- **Left:** `n * f()` of a u8 where f's result proves to be a u32 later is E0308 here, E0277 in rustc. Alternatives and limits: doc/rust/FRONTEND-SURVEY.md, rust-silent-4-1224.
+- **Built as recommended, not ruled by the user.**
+
+## 2026-12-24 14:40 UTC: amd64's encoder at its edges, held to llvm-mc's bytes; asm-amd64-essential's copy in steps.edn (amd64-encode-edges-1224)
+
+- **What:** test/asm/encode-edges-amd64.ae, 3,588 rows: the forms the native emitter writes at the ends of their fields (every base, index and scale, disp8 and disp32, imm8 and imm32, the byte registers with and without REX, shifts, SSE and AVX with memory, the locked widths, lea, the short forms of rax). 3,296 encoded, 292 refused by name, none against the architecture; x86i decodes 3,295 of the 3,296 as the matcher says (the one is an absolute address of 0x80000000, which its disp32 sign-extends). `bin/repr-asm encode-edges` now serves amd64 and arm64.
+- **llvm-mc 23.1.5** (the main host, the pack's judge.sh): 3,588 lines, 3,588 the same.
+- **Found:** a value wider than its field is cut by llvm-mc and by our matcher alike (100 rows named `either`). The emitter writes none, and the loader's check would refuse one in an image, but an executable has no such check: emit-imm-guard-1224 makes it a refusal in the emitter.
+- **The gate's table:** steps.edn's copy of asm-amd64-essential lacked `bin/repr-asm limits` since sizes-1224, so that check ran in no step; the copy is the fragment's again. The same comparison over the 195 fragment steps found cpp-essential's copy behind too (gate-copies-1224 cures it and holds the copies equal).
+- **Read by the coordinator.** `encode-edges` is the last command of asm-amd64-essential (18 s, 1.7 GiB on the arm64 VM). **Not run:** that step's whole chain (the final proofs').
+
+## 2026-12-24 14:40 UTC: The gate's table and the crops' fragments hold the same steps (gate-copies-1224)
+
+- **Found** while reading amd64-encode-edges-1224: test/gate/steps.edn, which the gate runs, keeps copies of the steps of test/gate/crops/*.edn, and two had fallen behind. cpp-essential's lacked `bin/cppi codegen-gen --only-list` of the essential list and the self-test, so C++'s own code generator had no essential check in the gate since the fragment gained it; asm-amd64-essential's lacked `bin/repr-asm limits` (cured by its own branch). asm-arm64-decode's fragment lacked the table's :start-after.
+- **Cured,** and test/gate/crops-test.bash now holds every step of a fragment equal to the table's, by data, with a control (one command changed). Eight steps stand in fragments alone, listed there with their reasons: C++'s and OCaml's compiled checks were never put in, LLVM's round trip waits for a verb, Python's three waited for records now in the tree. Putting them in is the user's to decide.
+- The fragments' input groups (:cpp, :rust, :pyi) had fallen behind the table's too: aligned and held.
+- **Checked:** bin/gate --plan, audited-test 19 of 19, crops-test. **Not run:** cpp-essential itself (about 30 s more on the arm64 VM; amd64 not measured).
+
+## 2026-12-24 15:02 UTC: Java's references of variable arity, try with resources, pattern variables by flow, empty bodies (java-refs-1224)
+
+- **The two refusals the census named are reached by no source program.** The analyzer makes a lambda of every reference of variable arity, and its `try` with resources always puts a catch of Throwable around the body; so java.ae's "a variable arity method reference" and javaemit.ae's "a closing with no catch around its body" are checks of the lowering's own shape. Of java.base's files with the statement none has the refused shape, by construction (read, not run over the corpus); the emitter's judge refused no body of FxWithRes' programs nor of the six of test/java/forms that hold the statement. LIMITS.md loses the row and says it. Held by FxVarRef, FxWithRes and the control `variable-arity`.
+- **Found by the rows, wrong answers or exceptions, cured:**
+  - A reference to a generic method of variable arity made the array of the erased parameter: `F2<String, String, String[]> g = C::arr` over `<T> T[] arr(T... ts)` threw ClassCastException, and `getClass()` of the array was wrong in silence. The reader names the element java infers or the reference writes, `^{:varargs String} C/arr` (SPEC §5.12).
+  - A wrapper given for a wider primitive through a reference (`Integer` to `long`) threw ClassCastException. A generic result as a number: `Map<String, Character>`'s `m::get` as a ToIntFunction answered 113, where java throws ClassCastException. On the interpreter, the core's evaluator and j2g.
+  - `H(1L) { }`, an enum constant with an empty body, lost the body: `getClass()` and `getDeclaringClass()` were one class. It is `(H [1] (do))`.
+  - A constant cast to a supertype, `var w = (CharSequence) "v"`, lost the cast, and `f(w)` chose another overload.
+- **Pattern variables in scope by flow (JLS 6.3).** Where the test can be said again the reader does so; where it calls a method or reads a field it keeps the value in a holder, and the printer gives the source's test back. 141 programs over the places 6.3 names, read beside javac: 140 answer as java 26. One is refused by name, a condition that assigns the variable it tests.
+- **The native reader** declined a package-private method of a type variable with two bounds (`<X extends P & Runnable>`, `x.n()` and `x::n`) in a named package: javac's walk steps over the intersection's own class whatever its package (Symbol.isAccessibleIn, COMPOUND, jdk26u baf63fbe4). It also ignored type arguments written on a reference.
+- **The printer:** ` { }` for an empty body, `var` for a generic constructor's local that a typed for-each walks, the cast among overloads of variable arity.
+- Rows: test/j2g/fixtures/java/FxVarRef (3 steps), FxWithRes (43), FxFlowScope (51), FxEmptyBody (4), java 26's answers; test/repr/java/layout.bash, 33 comparisons. `bin/j2g-check order` first ran on the Mac (arm64, 76d5e2cf04): 492 steps, 4 known, 2 failures, both cured: the small world lacked java.lang.AutoCloseable's form (a lambda as a resource), and j2g's pattern test of an assignment (`(x = next()) instanceof String s`) copied a temporary into another, a needless copy j2g always made there. At 3a3b4b7934 on the Mac: `bin/j2g-check order` 492 steps, 4 known, 0 controls, 0 failures; host-compile-check of the nine changed namespaces, 0 failed. On stage 0: the core 491 of 492 of order-interp (the other is stage 0's age), 15 of 15 controls; layout.bash 33 comparisons, 0 different.
+- Left: a cast to a generic functional interface as a call's receiver is printed with the raw interface (loud where javac refuses it, else the same answer).
+- Alternatives: a cure in the emitter for the two refusals (nothing reaches them); a holder for every flow-scoped test (changes committed forms for no answer).
+- Built as recommended, not ruled by the user.
+- **Found by ad027's reading (about sixty shapes on three roads; this one alone was wrong, on the interpreter):** `F<Integer, String[]> a = String[]::new; a.g(null)` made an array of length 0 where java 26 throws NullPointerException. aa590's cause: a call evaluated its argument by the lambda's `int` parameter although the interface's method takes a reference, so a null was 0 and **an Integer in a variable was read out of another local's slot** (a wrong length in silence). The argument has its own slot now and is unboxed when the body begins (interp.ae's lambda-params!). FxVarRef's tNullArg; the row's old interpreter fails it. order's interpreter engine: 438 of 493 rows as java 26, 437 before. **Not run:** j2g on that new step (the final proofs' j2g-check order).
+- A raw call `((F) s).g(5L)` on `F<Integer, String[]>` is a ClassCastException in java and an array of 5 on the interpreter and the core: the forms do not hold the instantiated type.
+
+## 2026-12-24 15:20 UTC: A throw out of a loop whose values are held in registers: two rows that prove their own premise (unwind-loops-1224)
+
+- **Why:** no program that threw through a frame had a loop whose values the register allocator held, so a value lost across a landing would not have been seen. LLVM's and WebAssembly's loops are jumps, and regs/plan gives such a function's whole body one mapping: every call stores before it and loads after it.
+- **Rows:** fixture:llvm-eh-mapped (llvm-native's sample) and wasm-flat-mapped.wast (wasm-flat --controls): an inner loop worked in registers, a throw from a call in the outer loop on odd turns, every held value read after the landing; the thrower overwrites the same registers. Each fixture names, by processor, the registers its image must map (`;mapped`, bin/lib/core/regs-premise): without that line the row fails, so a mapping that no longer covers the values cannot pass in silence.
+- **Controls,** each in the fixture's own functions alone (emit --regs-mutant-fns): the mapping cut to one register, refused by the premise; no load after a call, refused by the loader's check; no store before a call, wrong values (10 lines of LLVM's row, one row of WebAssembly's). In the whole unit the last one made a run that never ends, which shows nothing: a timeout is no catch.
+- **By reading:** OCaml, Clojure, Scheme and Haskell compile to Go forms, so none reaches the native back end (BACKEND-PILOT §26.1, corrected). A division by zero whose handler returns, undefined in C, goes on on arm64 and traps again on amd64 (SPEC §34.12).
+- **Run** on arm64 (the Mac, twice, the second time by the reader a51b) and on amd64 here, both rows with all their controls: as they must be. amd64 maps r15, rdi and xmm8 up in the same functions; its `;mapped` lines and floor line are in.
+- **Built as recommended, not ruled by the user.**
+
+## 2026-12-24 15:27 UTC: The native emitter refuses a value wider than its instruction's field (emit-imm-guard-1224)
+
+- **Why:** the encoders write an immediate as llvm-mc does, cut to its field's width without a word: `addl $4294967296, %eax` is 05 00000000 and `mov w0, #4294967296` is `movz w0, #0`. In an image the loader's check of the text would refuse such a word; a static executable has no loader.
+- **What:** each form the emitters encode is asked first (arbace.asm.amd64.fit, arbace.repr.asm.arm64.fit): an immediate, a shift's or bit test's count, a displacement past its field is refused, naming the form, the instruction and the value. The assembler itself is unchanged: it answers as LLVM's.
+- **Judged** by the edge tables (3,588 amd64 rows, 9,763 arm64 rows), which now hold the emitter's answer beside the encoder's: 91 and 6 rows refused by the guard, no right row refused, no wrong one encoded; with the guard off all 97 encode with a cut value. llvm-mc 23.1.5 on this host agrees with the 13 new arm64 lines (six lines refused by Arbace alone).
+- **Cost:** about a microsecond for each distinct form; the default samples' images are byte for byte the same.
+- **Built as the coordinator ruled, not ruled by the user.**
+
+## 2026-12-24 15:36 UTC: The LLVM verifier: what LLVM 23 refuses, ours refuses in its words, on every road that runs foreign text (llvm-verify-1224)
+
+- **Why:** our verifier was silent on 69 wrong modules that `opt -passes=verify` refuses; the core's LLVM road and llvmi ran them. It also refused the number literals of others and wrapped some.
+- **Census:** doc/llvm/VERIFY-CENSUS.md, 1,741 sites of Verifier.cpp, LLParser.cpp and LLLexer.cpp of llvmorg-23.1.5, each with its verdict here (ours, cured, not reachable, open). It is the list of what stays open.
+- **Cured by it:** the parser's checks at a named type's use before its definition (sized, first class, null constants: a later struct is opaque), 32-bit integers wherever LLParser asks parseUInt32, floating-point literals (C99 hex too), swifterror, callbr, cmpxchg, landingpad's clauses, intrinsic addresses, element-wise atomics, invariant.start, resume, dso_local_equivalent, atomic orderings, comdat and dllimport on COFF, and more, each with a probe.
+- **The roads:** arbace.llvm.run/read-module verifies text Arbace did not make (`ARBACE_LLVM_VERIFY=0` off); llvmi refuses `:verify`, the core's road `verify: MSG`. Text from our own front ends is not verified by default (46.9 % of a 3.2 MB C++ module's lowering).
+- **A crash of the verifier** is a verdict of its own in every judge, never counted as LLVM's refusal.
+- **A number our lexer would have to wrap** (a value number of 2^32 or more, a hex literal past its width) stays a refusal of ours where opt wraps it: eight probes state both verdicts (LIMITS §13).
+- **Judged** by opt 23.1.5 on this host: 627 probes stated, 619 agree in verdict and message, the eight above by our own rule, both planted controls caught. rules-test: 152 modules, each rule's mutant (`REPR_LLVM_VERIFY_OFF`) caught. The round trip's 905 and llvm's own 746 modules keep their records; the kernel's 96 fixtures keep their verdicts.
+- **Read twice** by a non-author, whose modules found three silent groups in the first form, all cured in general form.
+- **Built as recommended, not ruled by the user:** the verifier on by default for foreign text; the eight refusals.
+
+## 2026-12-24 15:47 UTC: Class files: what is checked at a class's load, the lambda lowering's edges, kind 7's selected method (jvm-load-checks-1224, jvm-kind7-1224)
+
+- **Why:** two readings (aa590's and the coordinator's) found silent answers at a class's load and in the lambda lowering. Each cure has its row with java 26's lines (the main host's packs) and a control.
+- **At load:** a superclass or superinterface the class may not access is an IllegalAccessError, a circular hierarchy a ClassCircularityError, a sealed class's permits are checked by its version, a lookupswitch's unsorted or repeated keys the verifier's VerifyError; b2j's world check refuses a circular chain by name. ObjectMethods.bootstrap follows makeEquals' guard order and compares by the equalator; its simple names are getSimpleName's.
+- **Lambda sites:** the declaring class in the factory's texts, an absent class a NoClassDefFoundError at the site and again without a cause at its second execution, altMetafactory's Serializable only when no interface is one.
+- **Threads:** one started by a left-over thread belongs to its starter's run; java-diff's judge has the class "left over", only in programs marked as leaving a thread, a fault elsewhere.
+- **Kind 7** (REF_invokeSpecial): the method reached is the one invokespecial selects from the caller, whatever class the reference names; the old rule silently called an inherited method where java 26 throws WrongMethodTypeException. Program silent-kind7, 19 rows, control jvm-k7-named (SPEC §49.13).
+- **Tried and taken out:** a wrapper round an Executor's tasks to blame the right run broke ordinary Java (PriorityBlockingQueue's CCE, remove, ==, shutdownNow); the task's blame stays a named edge.
+- **Named, not cured:** a sealed interface of java.base implemented; a superinterface in a package java.base does not export; altMetafactory's interface order and duplicates; the "found" class where two defaults conflict; a handle that does not link (jvm-handle-link-1224's question).
+- **Checked** on the Mac at 664c8cb7e2: jvm-eval's five proofs (defaults, full with its 94 controls, the kept classes, the planted faults, b2j's fixtures), rc 0 each. Here at the merged head: judge.py's 24 controls, the compile check, silent-kind7 and silent-lambda. The full proof on the merged head is the final proofs'.
+- **Built as recommended, not ruled by the user:** the class "left over"; kind 7's selection.

@@ -32,7 +32,7 @@ target triple = "x86_64-unknown-linux-gnu"
 @.ptr = private constant [23 x i8] c"ptr %d %d %d %d %d %d\0A\00"
 @.mem = private constant [32 x i8] c"mem %llx %llx %llx %llx %llx\0A\00\00\00"
 @.target = private constant [10 x i8] c"target ok\00"
-@.snan = private constant [10 x i8] c"snan %x\0A\00"
+@.snan = private constant [9 x i8] c"snan %x\0A\00"
 @snan = global float 0x7FF4000000000000
 @.fpc = private constant [36 x i8] c"fpclass %d %d %d %d %d %d %d %d %d\0A\00"
 
