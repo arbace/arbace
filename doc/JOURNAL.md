@@ -3700,3 +3700,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - FL15 and FL16 (SPEC §12.12) built as recommended, not ruled by the user. The report: c-flat-retire-1223.md of the burst's reports.
 - **Read by** adfca at a659c30f58: nothing calls what is gone; each deleted check's rows have a kept one, but for the whole corpora's comparison of generated Go, which has no other route to be compared with now (FL16 (a)); an edit of arbace/kernel/flatc.ae moves a compiled library's key (measured). In the landing: the guard class :aot-node takes the core compiler's names of the same refusals (aot-flatc-node, aot-raise).
 - **Known:** compiling through the core with an evaluated kernel is slower (C++'s 15 programs 687 s for 191 s); c-aot-essential's declared memory (2 GiB, peak 2.0 GB before) is to be measured on this route.
+
+## 2026-12-24 10:14 UTC: Each stage's time and memory against the crops' machines, in one table (core-bounds-1224)
+
+- **What:** doc/core/BOUNDS.md is new: the baselines from the milestone's clean record, one table of the stages CR0 to CR12, CR4b, CR9b, K2, K3 and CRS23 with time, peak and the crop's present machine on the same input, and the commands that give the numbers still missing. PLAN's rule 4 and M4 asked for it.
+- **How:** by reading the SPECs, the clean record, the steps' table and the reports; nothing was run for it. A cell with no record says "not measured".
+- **What it says:** every evaluator is inside CR11-16's factor 3 on the means and the speed programs; Haskell's worst program is at 3.00, and its Loop runs out of memory at 7.08 GB where hsi passes at 6.69 GB. The dearest builds are the Java twin (22.4 GiB) and C++'s and Rust's native runtimes (14.0 GB). Peaks are the main gap, above all for the managed crops.
+- SPEC §16.16.1 says what of M3 the definition-hash survey measured. Stale texts cured: SPEC §10.5, §58 and the sentence on Wasm's imports; BACKEND-PILOT §34.8. The second native-call gap of §58 is explained and left (§60.3), not cured.
+- claude-md-test and core-kernel-help-test passed; documents only. Read by the main session.
