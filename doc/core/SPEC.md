@@ -35681,6 +35681,40 @@ generator's; **CD-2** the kept set is text and not seeds, since a change of the 
 wide run is no step of any tier; **CD-4** an element's address by an index that is no constant below the length is printed by c2r as an
 offset from the first element's, for every such index: whether one can reach the length is not asked.
 
+### 50.1 Random C programs that use the system (crt-diff-1224)
+
+§50's programs make no system call, so crt, which answers for Linux, was asked nothing by them. Three rounds of reading it by hand had found some thirty silent faults.
+
+- **The generator** (`test/core/diff/gen_crt.py`; ours): a seed is 10 to 40 calls over a small state that it tracks (eight descriptors, a few names in the program's own directory,
+  four mappings, signal actions and masks, children, threads), wrong arguments on purpose, each call's result, errno's name and bytes printed, never an address, a time, an id or an
+  inode's number. Families: files, paths, fds, pipes, maps, signals, procs, threads, mix (seed S is family S modulo 9); `absent`, by its name alone, draws the calls that crt has not. `--check N`: no
+  two seeds share six steps in a row.
+- **What it never does**, since gcc's program runs as root on the host: a path with `..` or from `/`, a call that changes a mode or an owner, makes a device or mounts, a signal to another
+  process, a `close`, `dup2` or `fcntl` of 0 to 2, a size between 1 MiB and what no file can have, a wait that nothing ends. `test/core/diff/crt_lawful.py` holds the text to lists of what may stand in it, calls, names, paths and
+  descriptors, before it is compiled: what the generator learns is refused until it is written there. A program starts in a directory made for it, which it asks for, without the harness's descriptors, under limits and a timeout.
+- **The run, by hand** (`bin/core-kernel crt-diff --seeds LO-HI --roads ci,eval,native,aot`; `--again`: the same programs after a change of crt alone): gcc 15.2.0's static musl program is run twice,
+  one that differs from itself is dropped and counted, more than one in ten a failure. A run is judged by the first line that differs: a named limit (`test/core/diff/crt-known.tsv`, its name and where the
+  SPEC says it) or a difference. What follows a named limit's line and standard error are not compared. A timeout, a lost row and a
+  road that refuses more than one program in ten fail. `--controls` proves the judge (an answer changed, a program stopped, a road that refuses all or most) and the lists (some forty texts that must be refused).
+- **What it found**: doc/c/SPEC.md §12.1, "What random programs found"; 127 of the first 200 seeds differed, in some twenty ways, of which five answered in silence.
+- **On arm64** (crt-diff-arm64-1224): the programs are another host's (`CRTDIFF_C_FROM=DIR`, gen_crt.py's files as the driver names them, each
+  holding its id's seeds and its hash in DIR/lawful.sha256, which the driver writes for the files `crt_lawful.py` let through; there the list
+  alone holds them, its lines of `crt_lawful.py` and gen_crt.py the checkout's own, and no python3 is called even where one is installed:
+  `--controls` put a failing one first on PATH, never reached), gcc's the pinned aarch64 gcc 15.2.0's on the host's kernel. ci models x86-64's Linux on every host
+  (its sysroot is musl's x86_64, crt's numbers x86-64's: `go/arbace/crt/syscall.ae`, queue 309), so where the two machines' Linux differ by
+  design the driver names it once, never a seed at a time:
+  - F_GETFL's flags: O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE have other bits on aarch64; both sides' lines of F_GETFL are read by
+    name, each in its own machine's numbers (`abi_view`), so that a wrong access mode or a lost O_APPEND still differs (`--controls`: append).
+  - The user space's top: x86-64's ends at 2^47 and aarch64's at 2^48, so a mapping asked at or past 2^47 that aarch64 gives and ours refuses
+    is the class `user-space-top` (`test/core/diff/crt-known.tsv`, by its cause); an answer below 2^47 still differs (`--controls`: below).
+  - MAP_32BIT, x86-64's alone: gcc's aarch64 program is given x86-64's 0x40, a bit aarch64's kernel takes as none, and no line prints an address.
+  - PROT_BTI and PROT_MTE, aarch64's alone: the generator's wrong prot 0x10 is PROT_BTI there, which aarch64's kernel takes and x86-64's refuses,
+    so an mprotect of 0x10 or 0x20 that gcc's program is given and ours refuses is the class `prot-bti-mte`; an ordinary prot's answer still
+    differs (`--controls`: prot).
+  - What else the programs print is the same on both: struct stat's mode, size and links as numbers, errno's names, signals' numbers.
+  - Found there, the generator's: a spawned child that found its pipe empty printed "would wait", a line that raced its parent's report of the
+    spawn (seeds 15 and 150; gcc's own program put the child's first 24 times in 30, ours never). A child prints nothing now; its status says it.
+
 ## 51. Random C++ programs over the core's roads (cpp-diff-1223)
 
 §50's question asked of C++, where the front end decides more than the back ends do: which overload, which conversion, which
@@ -35732,10 +35766,21 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   An explicit specialization's literal is found as written, `K<5l>`, `K<0xAlu>`, `K<unsigned(3)>` (`nttp-literal-specializations.cpp`).
 - **A pack's name inside an expansion around it is one element** (`T` in `f(box<T>...)`), at any place of an argument list, and a
   fold-expression is evaluated in a template argument (`eif_t<(same<T, U> && ...), int>`; `pack-elements-and-folds.cpp`).
+- **A pointer to member keeps its class, its qualifiers and its null** (cpp-diff-5-1224): `R C::*`, `R (C::*)(X...) const` and `&` or `&&` are patterns of their
+  own, `decltype(&K::f)` too; `&D::b` of an inherited b is a `B::*`, [expr.unary.op]/3 (`member-pointer-classes.cpp`, `member-pointer-decltype.cpp`). `int K::*p = &K::n;`
+  is a static object's constant. A null pointer to data member is -1, so what is zero-initialized
+  is not all zero bits: `S s;` of static storage, `S s = {1};`, `new S()` and `DP a[3] = {0}` had compared unequal to null (`member-pointer-zero.cpp`,
+  `member-pointer-zero-classes.cpp`). Of a virtual base's member g++ 15.2 leaves 0 there; clang++ and we write -1.
+- **A constant expression reads constexpr arrays, objects and pointers** (cpp-diff-5-1224), a function's own too: `f<k[2]>()`, `int a[s.g()]`, `constexpr int n = sum(k, k + 3);`
+  (`constant-tables.cpp`). The objects are read alone: an evaluation that writes one, or reads a mutable member of it, is no constant (`constant-objects-kept.cpp`). The rule is asked where the language demands a constant, not where code that runs would be folded. An argument or a bound that calls a
+  function template is evaluated from its expression, `int a[sq(3)]`.
+- **A pack before other parameters** takes every explicit argument, the rest deduced: `cnt<Ts...>(x)` of `template <class... Ts, class T> int cnt(T &&)`, <variant>'s cast
+  (`pack-patterns.cpp`; two patterns that share a pack, `pack-common-parameters.cpp`).
+- **An array new's initializer** gives the bound left out, `new int[]{1, 2}`; `new int[3](1, 2)` and `new char[8]("abc")` had made zeros (`new-array-init.cpp`). With a
+  bound known when the program runs, `new char[n]("abc")`, g++ 15.2 makes zeros; clang++, the text ([dcl.init.string]) and we copy the string.
 
-Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
-constexpr object of a class read as a constant; a goto out of a scope with destructors; a template argument of class type that
-holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a goto out of a scope with destructors; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; a parameter pack of an outer pack's types, `template <T... V>` of a class template's T; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
@@ -35759,7 +35804,7 @@ that captures. False though valid: `?:` of an object that converts to a pointer 
 literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
 `decltype((f))` of a function f is a pointer's type, not a reference's.
 
-Silent in any program, for the next branch: `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a
+Silent in any program, for the next branch: a
 partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, or in a default
 argument, which does not judge who asks (the first two say yes to any private member, the last no to the class's own).
 
@@ -35926,20 +35971,41 @@ now (`noexcept(h(new int))`, functions' and lambdas' alike). An operand that can
 lambda-noexcept-member (1 0 | 1 0), lambda-noexcept-body (1 1 | 1 1: a body analyzed while the operand is, a generic
 lambda's specialization made for `noexcept(g(1))` and called after, is no part of it, review N2d) and
 lambda-noexcept-concept (1 1 | 1: nor a concept's satisfaction cached then, N2e; the strictness is the operand's own
-nodes', `*nx-strict*`'s docstring names the caches it cannot reach). Open, a call through
-a pointer or a reference to a function (reviews N2b and N2c; built as recommended, not ruled by the user): the code
-generator's function types carry no noexcept, so plain noexcept(e) counts every such call non-throwing, as at this
-branch's parent (`noexcept(gp())` of `void (*gp)()` 1 where
-the standard gives 0), and a lambda-declarator's operand counts it potentially-throwing (`noexcept(noexcept(fp()))` of
-`void (*fp)() noexcept` 0 where the standard gives 1, the parent's answer); neither specializations (`t(fp)` then
-`t(gp)`), the library's traits (`is_nothrow_invocable_v`, `noexcept(declval<F>()())`, `add_pointer_t`), a conditional's
-composite pointer type ([expr.cond]/7) nor a noexcept-specifier with a non-literal operand (`noexcept(sizeof(int) ==
-4)`, `noexcept(B)` of an alias template's `FB<true>`) tell the two types apart, nor, in a lambda-declarator,
-`std::is_nothrow_invocable_v<NxF>` of `using NxF = void (*)() noexcept(noexcept(gp()))`: true where the standard gives
-false (the parent's false only its lambdas', none noexcept with an operand). A mark in the type's metadata (N2b) was
-tried and withdrawn: the code generator's noexcept and plain function types are equal maps, so the first made lent its
-mark to the other. The cure, noexcept in the function type's value with the function pointer conversion, the composite
-pointer type, the specializations' keys and `Do` in the mangling, is cpp-noexcept-type-1224's. Limits: an operand with
+nodes', `*nx-strict*`'s docstring names the caches it cannot reach). A call through a pointer or a reference to a
+function was left open there (reviews N2b and N2c): the code generator's function types carried no noexcept, and a mark
+in the type's metadata (N2b) was tried and withdrawn, the noexcept and plain function types being equal maps.
+
+**Noexcept is part of a function type's value in the code generator since C++17** (cpp-noexcept-type-1224; built as
+recommended, not ruled by the user; [except.spec]/1 with [dcl.fct]/1, P0012R1). resolve-type-form gives a function type
+`:nx` for `noexcept`, `noexcept(true)`, `throw()` and an operand that evaluates true (`noexcept(sizeof(int) == 4)`,
+`noexcept(B)` of an alias template's `FB<true>`, `noexcept(noexcept(gp()))`). An operand naming a non-type template
+parameter is kept as that parameter, `{:k :tparam-v}`; any other instantiation-dependent operand is kept as an expression,
+`{:k :texpr :o :noexcept}`. A call through a pointer or a reference to a function is potentially-throwing unless the
+function type it reaches is noexcept ([except.spec]/6), in plain noexcept(e) and in a lambda-declarator's operand alike:
+`noexcept(gp())` of `void (*gp)()` is 0 and `noexcept(fp())` of `void (*fp)() noexcept` is 1. N2e's strict rule is
+withdrawn. The function pointer conversion ([conv.fctptr]) is an Exact Match, ordered after the identity
+([over.ics.rank]/3.2.1). This holds for a function's name, for `&o` of an overload set and for a pointer variable. The
+composite pointer type of `==` drops noexcept ([expr.type]/4.4), and no implicit conversion adds it: g++'s "invalid
+conversion from 'void (*)()' to 'void (*)() noexcept'". A noexcept lambda converts to a pointer to noexcept function
+(`cvPDoFvvE`). The specializations of a template for the two types are two. A partial specialization over
+`R (C::*)(A...) noexcept(NX)` or `R (*)(A...) noexcept(NX)` deduces NX ([temp.deduct.type]/8). `decltype(&S::f)` of one
+member function is its pointer to member's type, which had been an overload set's, so that no such partial
+specialization matched. One function's name converts to a class by a converting constructor ([over.ics.user]): `hh(h)`
+of `H(int (*)(int))`. The mangling writes `Do` where the function type is a parameter, a template argument, a pointee, a
+typeid's or a return type. It never writes it in an entity's own encoding: `void f() noexcept` is `_Z1fv`, and thunks,
+vtables and local entities' prefixes follow the same rule. A template parameter's operand mangles `DO <expression> E`
+(`_Z1kILb0EEiPDOT_EFvvE`, as g++ 15.2 writes it); any other dependent operand is refused by name, never written `Do`. The
+type_info of a pointer to noexcept function has `__noexcept_mask` (64) and the pointee's type_info of the function type
+without noexcept, `_ZTIPDoFvvE` over `_ZTIFvvE`, one text with cpp-headers-3-1224's pointers to members. Two declarations of
+one namespace-scope function whose noexcept differs are refused with g++'s "declaration of 'void f() noexcept' has a
+different exception specifier", unless the first is a system header's (a pedwarn there). `throw()` and `noexcept` agree,
+and extern "C" changes nothing. The rows: noexcept-indirect-calls, noexcept-function-types (cpp-headers-3-1224's, about
+50 expressions) and noexcept-type-{specializations, operands, traits, conditional, alias-lambda, abi, no-reverse,
+own-names, deduce-bool, dependent, dependent-expr, redecl, ptr-overloads}. The checker's rules are unchanged, and so are
+its spellings (gcc-type-str writes noexcept for the code generator alone). Limits: the redeclaration rule applies to
+namespace-scope functions at C++17 and later, not to members; a dependent operand other than a template parameter is
+refused, no `DO <expression> E` written for it; a closure type's local name is clang's `$_0`, where g++ writes `UlvE_`, as
+before. Further limits: an operand with
 `->`, `noexcept(noexcept(p->g()))`, read as a trailing return type ("type g()))"); a lambda with a default argument that
 calls a function, `[](int v = sq(2)) noexcept`, and a generic one with a trailing return type before a requires-clause,
 `[](auto x) -> int requires (...)`, refused "no operator()"; and a requires-expression or a concept-id in a

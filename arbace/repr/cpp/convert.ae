@@ -1153,6 +1153,40 @@
           (and (= c \,) (zero? d)) (recur (inc i) d nil (inc i) (conj out (subs t start i)))
           :else (recur (inc i) d nil start out))))))
 
+(declare raw-end)
+
+(defn- digit-separator?
+  "Whether the ' at i of t stands inside a number (a pp-number's digit separator, `1'000`, `0x1'f`): the token it ends begins with a
+  digit, or with a . and a digit."
+  [^String t ^long i]
+  (let [j (loop [j i] (if (and (pos? j) (let [p (.charAt t (int (dec j)))] (or (Character/isLetterOrDigit p) (= p \_) (= p \.) (= p \')))) (recur (dec j)) j))]
+    (and (< j i) (let [c (.charAt t (int j))] (or (Character/isDigit c) (and (= c \.) (< (inc j) i) (Character/isDigit (.charAt t (int (inc j))))))))))
+
+(defn- decomment
+  "A text with its comments as white space of their length (offsets in it are the text's), outside
+  literals (an escaped character in a literal skipped): lambda-form's text, whose captures and the text between them and the
+  body it reads (read-print-diff-1224, L5: `[] /**/ (int k) /**/ { ... }` is a lambda, as without the comments). A `'` inside a
+  number is a digit separator (`1'000`), no literal's start, and a raw string runs to its delimiter (`R\"(\")\"`, raw-end)."
+  ^String [^String t]
+  (let [n (.length t) b (StringBuilder.)]
+    (loop [i 0 q nil]
+      (if (>= i n)
+        (str b)
+        (let [c (.charAt t i) c2 (when (< (inc i) n) (.charAt t (inc i)))]
+          (cond
+            q (do (.append b c)
+                  (cond (and (= c \\) c2) (do (.append b c2) (recur (+ i 2) q))
+                        (= c (char q)) (recur (inc i) nil)
+                        :else (recur (inc i) q)))
+            (= c \") (if-let [e (raw-end t i)]
+                       (do (.append b (subs t i (int e))) (recur (long e) nil))
+                       (do (.append b c) (recur (inc i) c)))
+            (and (= c \') (digit-separator? t i)) (do (.append b c) (recur (inc i) nil))
+            (= c \') (do (.append b c) (recur (inc i) c))
+            (and (= c \/) (= c2 \*)) (let [e (.indexOf t "*/" (int (+ i 2))) e (if (neg? e) n (+ e 2))] (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
+            (and (= c \/) (= c2 \/)) (let [e (.indexOf t "\n" (int i)) e (if (neg? e) n e)] (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
+            :else (do (.append b c) (recur (inc i) nil))))))))
+
 (defn- conv-instance
   "queue 771: an explicit instantiation's text read whole as a type that is a conversion function's name, (operator conv (fn PS
   R)) or that name under its class's qualifiers (cpp/scope C ... (operator conv (fn PS R))): [the function's name, (operator conv
@@ -1194,7 +1228,7 @@
         (when start [(str (subs body 0 start) "__ID__" (subs body e)) (subs body start e)])))))
 
 (defn- lambda-form [n]
-  (let [^String t (or (ntext n) (gap :lambda "a lambda in a macro"))
+  (let [^String t (decomment (or (ntext n) (gap :lambda "a lambda in a macro")))
         [b _] (rng n)
         close (loop [i 1 d 1] (cond (>= i (count t)) (gap :lambda "captures") (= \[ (.charAt t i)) (recur (inc i) (inc d))
                                     (= \] (.charAt t i)) (if (= d 1) i (recur (inc i) (dec d))) :else (recur (inc i) d)))
@@ -3489,7 +3523,10 @@
   between the items as the directives are. One the forms do not spell is a text form."
   [^String s]
   ;; a line whose ; a macro writes (`module :private SEMI`, pmp-6.C) is matched to its end and kept as a text form
-  (let [m (re-matcher #"(?m)^[ \t]*((export[ \t]+)?(module|import)\b[^;\n{}]*;|(export[ \t]+)?(?:module|import)[ \t]+[:A-Za-z_<\"][^;\n{}()=,/]*?(?=[ \t]*(?://[^\n]*)?$))" s)
+  (let [;; (read-print-diff-1224: the lines found in the text with its comments as white space (decomment, header-names kept from it:
+        ;; `import <a/*b>;`), so a comment holding `;` -- `module /* ; */ foo;` -- does not end the line; each line's text is the file's)
+        dm (decomment (str/replace s #"(\bimport\s*<)([^>\n]*)(>)" (fn [[_ a h z]] (str a (apply str (repeat (count h) \x)) z))))
+        m (re-matcher #"(?m)^[ \t]*((export(?:[ \t]|/\*[^\n]*?\*/)+)?(module|import)\b[^;\n{}]*;|(export[ \t]+)?(?:module|import)[ \t]+[:A-Za-z_<\"][^;\n{}()=,/]*?(?=[ \t]*(?://[^\n]*)?$))" dm)
         cmts (let [v (java.util.ArrayList.)]
                (loop [i 0]
                  (when (< i (.length s))
@@ -3513,9 +3550,11 @@
         continued? (fn [o] (let [i (.lastIndexOf s "\n" (int (dec (long o))))] (and (pos? i) (= \\ (.charAt s (dec i))))))]
     (loop [out []]
       (if (.find m)
-        (let [b (.start m 1) e (.end m 1) t (.group m 1)
+        (let [b (.start m 1) e (.end m 1) t (subs s b e)
               ex (boolean (.group m 2))
-              body (str/trim (subs t (+ (if ex (.length (.group m 2)) 0) (count (.group m 3))) (dec (count t))))
+              ;; a block comment on the line is white space (read-print-diff-1224, L5: `export /* c */ module /* c */ a;`)
+              body (str/trim (str/replace (subs t (+ (if ex (.length (.group m 2)) 0) (count (.group m 3))) (dec (count t)))
+                                          #"\"[^\"]*\"|<[^>]*>|/\*.*?\*/" #(if (str/starts-with? % "/*") " " %)))
               id #"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*"
               f (if (= (.group m 3) "module")
                   (cond
@@ -3532,7 +3571,8 @@
               f (cond (nil? f) (list 'cpp/text (utf8 t))
                       ex (vary-meta f assoc :export true)
                       :else f)]
-          (recur (if (or (in-cmt? b) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
+          ;; (a line that begins inside a block comment, `export /* c` + `d */ import baz;`, is none, as before the comments were blanked)
+          (recur (if (or (in-cmt? b) (let [ls (inc (.lastIndexOf s "\n" (int (dec b))))] (some (fn [[cb ce]] (and (< (long cb) ls) (< ls (long ce)))) cmts)) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
         out))))
 
 (def ^:dynamic *pragma-ops*
