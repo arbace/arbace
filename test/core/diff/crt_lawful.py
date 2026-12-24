@@ -17,7 +17,7 @@ flock fstat fstatat fsync ftruncate getitimer getpid grow hole if ioctl isatty k
 open openat out peek pending pipes poke polls prd prot prv pwrite pwv raise rd readlink readlinkat rename renameat2 rmdir rv sel setitimer shows sigqueue
 sizeof socketpair spawn stat suspend symlink threads timedwait told truncate umask unlink unlinkat waitid waitpid waits wr write wv""".split())
 # its other names; a constant is in capitals
-NAMES = set("""alt errno f flock int it_value itimerval l l_len l_start l_type l_whence long longname m ml n o off_t p sigval sival_int size_t sizeof st static stepno
+NAMES = set("""alt errno f flock i int it_value itimerval l l_len l_start l_type l_whence long longname m ml n o off_t p sigval sival_int size_t sizeof st static stepno
 struct t tv_sec tv_usec union void""".split())
 FILLS = "open openat dup dup2 dup3 fcntl epoll_create1 eventfd".split()  # what may be put in f[K]
 FD0 = "close dup dup2 dup3 fcntl lseek ftruncate flock ioctl fstat fsync fdatasync isatty fallocate copy_file_range pwrite write".split()
@@ -100,6 +100,8 @@ def fault(text, gen):
             return "%s of the descriptor %s" % (w, a[0])
         if w in ("dup2", "dup3") and not FD.fullmatch(a[1]):
             return "%s to the descriptor %s" % (w, a[1])
+        if w == "copy_file_range" and not FD.fullmatch(a[2]):
+            return "copy_file_range to the descriptor %s" % a[2]
         if w in SECOND and a[1] not in SECOND[w]:
             return "%s's %s" % (w, a[1])
         for k in PATHS.get(w, []):
@@ -116,7 +118,7 @@ def fault(text, gen):
 
 UNLAWFUL = [
     "kill (1, 9);", "(kill)(1, 9);", "kill(-1, 9);", "sigqueue(1, 9, (union sigval){0});", "dup2(f[0], 1);", "dup3(f[0], 0, 0);", "dup2(f[0], 3 - 2);",
-    "close(1);", "close(0x1);", "f[0] = 1;", "*f = 1;", "{ int *n = &f[0]; *n = 1; }", "ftruncate(0, 0);", "fcntl(f[0], F_SETOWN, 1);", "fchmod(f[0], 0);", "chmod(\"a\", 0);", "chown(\"a\", 1, 1);",
+    "close(1);", "close(0x1);", "f[0] = 1;", "*f = 1;", "{ int *n = &f[0]; *n = 1; }", "ftruncate(0, 0);", "copy_file_range(f[0], 0, 1, 0, 9, 0);", "fcntl(f[0], F_SETOWN, 1);", "fchmod(f[0], 0);", "chmod(\"a\", 0);", "chown(\"a\", 1, 1);",
     "mknod(\"a\", 0, 0);", "mount(0, 0, 0, 0, 0);", "syscall(62, 1, 9);", "fexecve(f[0], 0, 0);", "execve(\"a\", 0, 0);", "fork();", "ptrace(0, 0, 0, 0);",
     "setrlimit(7, 0);", "sethostname(\"a\", 1);", "clock_settime(0, 0);", "acct(0);", "reboot(0);", "setuid(1);", "unlink(\"/a\");", "unlink(\"../a\");",
     "unlink(\".\" \"./a\");", "unlink(\"\\x2fa\");", "{ int n[2] = {47}; unlink(n); }", "{ char n[2] = {47, 0}; unlink(n); }", "act(\"a\", SIGUSR1, reboot);",
