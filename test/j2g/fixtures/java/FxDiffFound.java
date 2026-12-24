@@ -125,6 +125,34 @@ public class FxDiffFound {
     return s;
   }
 
+  static int up(Object o) { return 1; }
+  static int up(String s) { return 2; }
+  /** An anonymous class has no name to pin its method's overload by: the cast the source chose it with stays. */
+  public static String tAnonymousOverload() {
+    String s = "";
+    var x = new Object() {
+      int n = 1;
+      int in(Object o) { return n += 1; }
+      int in(String t) { return n += 10; }
+      String own() { return in((Object) "s") + " " + in("s") + " " + in((String) null) + " " + in((Object) 5) + " "; }
+    };
+    s += x.own() + x.in((Object) "s") + " " + x.in("s") + " " + up((Object) "s") + up("s");
+    return s;
+  }
+
+  @interface SameText {
+    boolean eq() default "p" == "q";
+    boolean ne() default "p" != "q";
+    String text() default "a" + "b" == "ab" ? "yes" : "no";
+  }
+  /** == and != of constant strings are constants: a case label, an annotation's value. */
+  public static String tConstantStringLabel() {
+    String s = "";
+    for (int i = 4; i < 8; i++)
+      switch (i) { case ("k" == "k" ? 5 : 6): s += "five "; break; case "k" != "k" ? 5 : 7: s += "seven "; break; default: s += i + " "; }
+    return s;
+  }
+
   /** A switch of null over an enum no constant of which is ever made: a NullPointerException, as over any other. */
   public static String tNeverMade() {
     Never e = null; int j = 0;

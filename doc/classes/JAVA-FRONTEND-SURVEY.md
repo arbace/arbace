@@ -7605,3 +7605,22 @@ probed (RJS3). The full step `repr-java` runs `bin/repr-java check` without a JV
 forms against their hashes, then the record `test/repr/java/suite-jvm.edn` required to name the current `baseline.sha256`;
 the oracle tier's `repr-java-suite-jvm` runs `check --suite` and writes that record on a pass.
 [REPR-JAVA-SUITE-SURVEY.md](REPR-JAVA-SUITE-SURVEY.md) §5.
+
+## Three values the reader wrote wrong without a word (java-reflect-1224, 2026-12-24)
+
+Each was a place where the reader did not know an answer, counted `:warn/...` or nothing, and went on. javac's own attribution (on javac's
+tool) gives the forms below for the fixtures.
+
+- **`==` and `!=` of constant strings.** javac folds them (ConstFold's `if_acmpeq`, `if_acmpne`); `decls/fold-binary` answered no constant. So
+  `int y() default "ab" == "a" + "b" ? 1 : 0` was read as `:default nil` (no default at run time), `case ("k" == "k" ? 5 : 6)` as the label nil,
+  which is `case null` (never taken), and a string joined of such a constant was not one constant operand.
+- **A constant the fold does not know** is no longer written as nil: an annotation's value is declined with its text (the file is read with
+  javac, or refused by name where there is none), a case label refused by name.
+- **An overload chosen by an upcast in an anonymous class.** `up((Object) "s")` of `up(Object)` and `up(String)` is pinned by its class's name; an
+  anonymous class has none, so the pin was dropped (`:warn/anonymous-qualifier`) and the call was of `up(String)`. The upcast is
+  written now (`convert/cast-args`), and refused by name where the casts do not choose the method either.
+
+Rows: `FxDiffFound`'s tAnonymousOverload, tConstantStringLabel and the annotation type SameText (`bin/j2g-check order`, `order-interp`); the forms of
+all three were wrong with the reader before. The other places that count `:warn/...`: `multiple-patterns` was tried (patterns of several types
+in one label, right); `odd-type`, `odd-ident`, `unknown-local`, `no-this`, `local-class-out-of-scope`, `anonymous-class-named`,
+`anonymous-outer-this` and `static-via-anonymous` were read, no program was found that reaches them with a wrong answer.
