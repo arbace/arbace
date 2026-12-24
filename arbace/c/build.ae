@@ -825,11 +825,13 @@
 (defn order-facts
   "What gcc's order asks of the first operation of the form f, (h a b ...), beside its operands' types (reads-after?): :a and :b, the
   operands' integer classes under their widening conversions (chk/unwidened, chk/order-class), and :casts and :assigned, the narrower
-  widths it is computed in (the checker's marks, chk/narrow-key)."
+  widths it is computed in (the checker's marks, chk/narrow-key), none of an _Atomic variable, whose read gcc makes a call of."
   [res f]
   (let [^IdentityHashMap res res [_ a b] f
-        cls (fn [x] (chk/order-class (second (chk/unwidened (fn [x] (when (or (seq? x) (symbol? x)) (.get res x))) x))))
-        [casts assigned] (when-let [^IdentityHashMap m (when-not narrow-marks-fault? (.get res chk/narrow-key))] (.get m f))]
+        result (fn [x] (when (or (seq? x) (symbol? x)) (.get res x)))
+        atomic? (when-let [t (:t (result (first (chk/unwidened result a))))] (contains? (chk/quals t) :atomic))
+        cls (fn [x] (chk/order-class (second (chk/unwidened result x))))
+        [casts assigned] (when-let [^IdentityHashMap m (when-not (or atomic? narrow-marks-fault?) (.get res chk/narrow-key))] (.get m f))]
     {:a (cls a) :b (cls b) :casts casts :assigned assigned}))
 
 (defn- variable-marked
@@ -2083,12 +2085,12 @@
   "reads-after?'s rule of two integer operands, by order-facts: whether the variable, w bits wide under its widening conversions, is
   read last. A comparison: w is the operation's width p, or both operands are narrower, of one signedness, the right one no wider
   (c-common.cc's shorten_compare). An operation: w is the width gcc computes it in: that of both operands' one narrower type for & | ^
-  (shorten_binary_op), else p, each cast's to a narrower one after it, as each is folded; or the narrower width of the conversion as by
+  (shorten_binary_op; of two _Bools for ^ alone), else p, each cast's to a narrower one after it, as each is folded; or the narrower width of the conversion as by
   assignment, made of the operation already folded at its own."
   [h p {[w sa] :a [wb sb :as b] :b :keys [casts assigned]}]
   (if ('#{== != < <= > >=} h)
     (or (= w p) (boolean (and b (= sa sb) (< (long w) (long p)) (<= (long wb) (long w)))))
-    (let [p (if (and ('#{bit-and bit-or bit-xor} h) (= w wb) (= sa sb) (< 1 (long w) (long p))) (long w) (long p))
+    (let [p (if (and ('#{bit-and bit-or bit-xor} h) (= w wb) (= sa sb) (< (long w) (long p)) (or (< 1 (long w)) (= h 'bit-xor))) (long w) (long p))
           casts (filter #(< (long %) p) casts)
           q (long (or (last casts) p))]
       (boolean (or (= w q) (some #(= w %) casts) (and assigned (< (long assigned) q) (= w assigned)))))))

@@ -3606,7 +3606,8 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   (`i += g + fl ()` reads g first) or a statement expression of several statements.
   **Named limits**: _BitInt operations are ordered by the type's size alone, as before; and a few chains of three or more
   steps that gcc folds first (4 of 1,600 random forms two and three steps deep: `(signed char) (((vc * fi ()) << 1) * i)`, `(short) (l - (z,
-  L * fc ()))`, where gcc reads the variable last and ci first, `(unsigned) (((g + fl ()) ^ 3) << 1)` the other way). "Not ruled": C leaves the order open.
+  L * fc ()))`, where gcc reads the variable last and ci first, `(unsigned) (((g + fl ()) ^ 3) << 1)` the other way), and a sum with a
+  constant in it, `int i = g + 1 + fl ()`, which gcc reassociates (104, here 5). An _Atomic variable is read by a call, in the source's order. "Not ruled": C leaves the order open.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their

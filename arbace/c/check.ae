@@ -3653,21 +3653,21 @@
 
 (defn unwidened
   "The form f under its conversions that change no value's bits (gcc's get_unwidened and STRIP_NOPS), and the type its value has there:
-  [FORM TYPE], a conversion of the same width giving its type. result: a form's result."
+  [FORM TYPE], a conversion of the same width (a pointer's 64 bits among them) or to the type itself giving its type. result: a form's result."
   [result f]
   (loop [f f t (some-> (result f) value-type)]
     (let [x (when (and (seq? f) (= 'conv (first f))) (nth f 2 nil)) tx (when x (some-> (result x) value-type))
-          a (order-class t) b (order-class tx)]
+          width (fn [t] (or (order-class t) (when (and t (ptr-type? (unq t))) [64 false]))) a (width t) b (width tx)]
       (cond
         (nil? x) [f t]
         (and a b (< (long (first b)) (long (first a)))) (recur x tx)
-        (or (and a b (= (first a) (first b))) (and t tx (ptr-type? (unq t)) (ptr-type? (unq tx)))) (recur x t)
+        (or (and a b (= (first a) (first b))) (and t tx (nil? a) (nil? b) (float-type? (unq t)) (= (:k (unq t)) (:k (unq tx))))) (recur x t)
         :else [f t]))))
 
 (defn- narrow!
   "Marks the operations whose value the conversion to an integer type of p bits reaches from the form f of a wider one: through + - & | ^
   and their unary kinds, a shift to the left by a constant where the type is unsigned (u?; under + and - gcc makes it so), a factor that
-  is a product, an unsigned value's remainder by a power of 2, a ?:'s arms, a comma's last operand, another conversion, and, as by
+  is a product, an unsigned value's remainder by a power of 2, a ?:'s arms, a comma's last operand, what _Generic or __builtin_choose_expr chooses, another conversion, and, as by
   assignment (assign?), a statement expression of one expression. A cast reaches no unsigned ?:'s arm."
   [^IdentityHashMap rs f p u? assign?]
   (when (and (seq? f) (symbol? (first f)))
@@ -3695,6 +3695,8 @@
           ? (when (and (= 3 (count xs)) (or assign? (second c))) (down (second xs) u?) (down (nth xs 2) u?))
           comma (down (last xs) u?)
           conv (down (second xs) u?)
+          generic (when-let [x (first (filter #(= :chosen (.get rs %)) (rest xs)))] (down (second x) u?))
+          __builtin_choose_expr (when-let [k (const (first xs))] (down (nth xs (if (zero? k) 2 1) nil) u?))
           stmt-expr (when (and assign? (= 1 (count xs)) (seq? (first xs)) (not ('#{let def} (first (first xs))))) (down (first xs) u?))
           nil)))))
 
