@@ -1898,8 +1898,8 @@
                                (operand! bb o)
                                (and (.startsWith ^String kind "PointerCoercion(Unsize") (some #{:vtable} r))
                                (coerced! bb (operand! bb o) {:ty "ptr" :v (alloc-sym! (second (drop-while #(not= :vtable %) r)))} r t)
-                               (and (.startsWith ^String kind "PointerCoercion(Unsize") (unsize-array-len (ty-of o) t))
-                               (coerced! bb (operand! bb o) {:ty "i64" :v (unsize-array-len (ty-of o) t)} r t)
+                               (and (.startsWith ^String kind "PointerCoercion(Unsize") (or (some #{:array-len} r) (unsize-array-len (ty-of o) t)))
+                               (coerced! bb (operand! bb o) {:ty "i64" :v (or (second (drop-while #(not= :array-len %) r)) (unsize-array-len (ty-of o) t))} r t)
                                ;; (queue 600g: FnPtrToPtr as PtrToPtr, codegen_rvalue_operand's pointer casts: a scalar `ptr` kept)
                                (#{"PtrToPtr" "FnPtrToPtr"} kind)
                                (let [fl (layout lt (ty-of o)) tl (layout lt t) v (operand! bb o)]
@@ -2457,8 +2457,9 @@
                                          argv [(vec (concat ['ptr] (when (> (:align (:ly pl)) 1) [(list :align (:align (:ly pl)))]) [(:ptr pl)]))]
                                          ;; queue 600e: an unsized place's drop passes its metadata too (codegen_drop_terminator's
                                          ;; `[llval, llextra]`): Box<[T]>'s drop glue calls drop_glue::<[T]> with the slice's length
-                                         argv (if (and (= 1 (count projs)) (:len pl) (#{"slice" "str"} (ty-kind (:ty pl))))
-                                                (conj argv ['i64 (:len pl)])
+                                         argv (if (and (#{"slice" "str"} (ty-kind (:ty pl))) (or (= 1 (count projs)) (not (static-fault? "rf-slice-drop"))))
+                                                ;; (rust-unsize-run-1224: a struct's last field too, `Out<[D]>`'s: its elements were not dropped)
+                                                (conj argv ['i64 (or (:len pl) (unsupported "the drop of a slice without its length"))])
                                                 ;; (rust-unsize-run-1224: a struct's whose tail is unsized, Rc's `drop_in_place(&mut (*p).value)`)
                                                 (if (and (= "adt" (ty-kind (:ty pl))) (:tail (get lt (second (:ty pl)))))
                                                   (conj argv [(if (dyn-tail? lt (:ty pl)) 'ptr 'i64) (or (:len pl) (unsupported "the drop of an unsized struct without its metadata"))])

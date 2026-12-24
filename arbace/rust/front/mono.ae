@@ -1038,19 +1038,24 @@
          (vec (for [[_ t] (tc/all-fields-of-variant (if (map? v) (or (:path v) (:id v)) v))]
                 (c/subst (erase-regions (if (string? adt) (pattern-field t adt) t)) (vec args))))))))
 
+(defn- normal
+  "T with its projections normalized (`<Y as As>::O`, a field declared `T::O` in an instance), where the solver can"
+  [t]
+  (if (some #(and (vector? %) (= :proj (first %))) (tree-seq coll? seq t)) (erase-regions (try (tc/normalize-deep t) (catch Throwable _ t))) t))
+
 (defn- sized-ty? [t]
   (case (first t)
     (:str :slice :dyn) false
     :adt (let [fs (if (and (string? (second t)) (not (tc/std-adt-known? (second t))))
                     [[]]   ; a std ADT its interface lacks (a private one a field names): taken as sized
                     (variant-fields (second t) (nth t 2)))]
-           (or (tc/enum? (second t)) (empty? (first fs)) (sized-ty? (peek (first fs)))))
+           (or (tc/enum? (second t)) (empty? (first fs)) (sized-ty? (normal (peek (first fs))))))
     :tuple (or (empty? (second t)) (sized-ty? (peek (second t))))
     true))
 
 (defn- struct-tail [t]
   (case (first t)
-    :adt (if (tc/enum? (second t)) t (let [fs (first (variant-fields (second t) (nth t 2)))] (if (seq fs) (struct-tail (peek fs)) t)))
+    :adt (if (tc/enum? (second t)) t (let [fs (first (variant-fields (second t) (nth t 2)))] (if (seq fs) (struct-tail (normal (peek fs))) t)))
     :tuple (if (seq (second t)) (struct-tail (peek (second t))) t)
     t))
 
@@ -1071,30 +1076,35 @@
         (and (not (tc/std-adt-known? adt)) (boolean (:union (src-adt adt)))))
     (and (number? adt) (= "Union" (:kind (c/def-of adt))))))
 
-(defn- declared-tail
-  "By which of its parameters the struct ADT's last field, as declared, may be unsized (its struct tail there): the index; true for a slice, str or a
-  trait object itself; nil for a field of a sized type"
-  [adt args]
-  (let [marks (vec (map-indexed (fn [i a] (if (type-arg? a) [:param i (str "#" i)] a)) args))
-        walk (fn walk [t] (case (first t)
-                            :param (when (= (str "#" (second t)) (nth t 2 nil)) (second t))
-                            (:str :slice :dyn) true
-                            :tuple (when (seq (second t)) (walk (peek (vec (second t)))))
-                            :adt (when-not (or (tc/enum? (second t)) (union-adt? (second t)))
-                                   (let [r (declared-tail (second t) (nth t 2))] (if (number? r) (walk (nth (nth t 2) r)) r)))
-                            nil))]
-    (when-let [f (try (peek (vec (first (variant-fields adt marks)))) (catch Throwable _ nil))] (walk f))))
+(defn- tail-field "The struct ADT's last field's type at ARGS, normalized; nil without a field" [adt args]
+  (some-> (peek (vec (first (variant-fields adt args)))) erase-regions normal))
 
 (defn- declared-unsized?
-  "Whether the struct ADT's last field is of a type that is not Sized where the struct is declared (StructKind::MaybeUnsized)"
+  "Whether the struct ADT's last field is of a type that is not Sized where the struct is declared (StructKind::MaybeUnsized): its struct tail there a
+  slice, str or a trait object, a parameter or an associated type without a Sized bound"
   [adt args]
-  (let [r (declared-tail adt args)]
-    (cond (true? r) true
-          (nil? r) false
-          (number? adt) (not (some (fn [cl] (and (= :trait (first cl)) (let [[tr as] (second cl) x (first as)]
-                                                                         (and (= (c/lang "sized") (or (c/ext-of-local tr) tr)) (= :param (first x)) (= r (second x))))))
-                                   (c/explicit-clauses adt)))
-          :else (let [a (try (src-adt adt) (catch Throwable _ nil))] (contains? (set (:unsized-params a)) (nth (:params a) r nil))))))
+  (let [std (when-not (number? adt) (try (src-adt adt) (catch Throwable _ nil)))
+        marks (vec (map-indexed (fn [i a] (if (type-arg? a) [:param i (str "#" i)] a)) args))
+        sized-tr? (fn [tr] (= (c/lang "sized") (or (c/ext-of-local tr) tr)))
+        env (delay (if (number? adt) (vec (for [cl (c/explicit-clauses adt) :when (and (= :trait (first cl)) (sized-tr? (first (second cl))))]
+                                            (erase-regions (first (second (second (c/subst cl marks)))))))
+                       []))
+        sized? (fn sized? [t]
+                 (case (first t)
+                   (:str :slice :dyn) false
+                   :param (cond (not= (str "#" (second t)) (nth t 2 nil)) true
+                                (number? adt) (boolean (some #(= t %) @env))
+                                :else (not (contains? (set (:unsized-params std)) (nth (:params std) (second t) nil))))
+                   :tuple (or (empty? (second t)) (sized? (peek (vec (second t)))))
+                   :adt (if (or (tc/enum? (second t)) (union-adt? (second t))) true
+                            (if-let [f (tail-field (second t) (nth t 2))] (sized? f) true))
+                   :proj (or (= tc/*fault* "rf-alias-sized") (boolean (some #(= t %) @env))
+                             (let [d (second t)]
+                               (boolean (some sized-tr? (if (number? d)
+                                                          (for [cl (c/item-bounds d) :when (= :trait (first cl))] (first (second cl)))
+                                                          (for [[_ _ p bs] (:items (get (:traits c/*si*) (c/path-parent d))) :when (= p d) b bs :when (= 'trait (first b))] (nth b 1)))))))
+                   true))]
+    (if-let [f (try (tail-field adt marks) (catch Throwable _ nil))] (not (sized? f)) false)))
 
 (defn- layout-of-union
   "rustc_abi's layout_of_union (rustc_abi/src/layout.rs, 1.99.1) over the one variant's FIELDS: the alignment the largest
@@ -2591,17 +2601,12 @@
           l (dec (long (first (:span (:node d)))))
           line (nth lines l "")
           before (subs line 0 (min (count line) (max 0 (dec (long (second (:span (:node d))))))))
-          text (str/join "\n" (conj (vec (map #(nth lines % "") (range (max 0 (- l 30)) l))) before))]
-      ;; its attributes: a derive, then other attributes and comments up to the item
-      (or (some? (re-find #"#\[derive\([^\]]*\)\]\s*((#\[[^\]]*\]|//[^\n]*\n)\s*)*$" text))
-          (loop [i l]
-            (when (>= i 0)
-              (let [t (str/trim (nth lines i ""))]
-                (cond (= i l) (cond (str/starts-with? (subs line (count before)) "#[") (if (str/includes? (subs line (count before)) "#[derive(") true (recur (dec i)))
-                                    (re-find #"[;{}]\s*(#\[[^\]]*\]\s*)*$" before) false   ; (another item or a block opened on its line)
-                                    :else (recur (dec i)))
-                      (str/starts-with? t "#[") (if (str/includes? t "derive(") true (recur (dec i)))
-                      :else false))))))))
+          ;; (the item's attributes, wherever its lines break; comments left out)
+          text (-> (str/join "\n" (conj (vec (map #(nth lines % "") (range (max 0 (- l 30)) l))) before))
+                   (str/replace #"(?s)/\*.*?\*/" " ") (str/replace #"//[^\n]*\n" "\n"))
+          own (subs line (count before))]
+      (or (some? (re-find #"#\[(derive\(|cfg_attr\([^\]]*derive\()[^\]]*\]\s*(#\[[^\]]*\]\s*)*$" text))
+          (and (str/starts-with? own "#[") (str/includes? own "#[derive("))))))
 
 (defn- subtree? [ds root id] (loop [x id] (cond (nil? x) false (= x root) true :else (recur (:parent (nth ds x))))))
 
@@ -3340,7 +3345,7 @@
                                                    ;; (rust-unsize-run-1224: a struct whose tail is unsized: its last field's type, by which codegen
                                                    ;; tells its size and alignment and a trait object's place at run time)
                                                    (and (= :adt (first t)) (not (sized-ty? t)))
-                                                   (as-> lf (let [x (erase-regions (peek (first (variant-fields (second t) (nth t 2))))) pk (:packed (adt-repr (second t)))]
+                                                   (as-> lf (let [x (tail-field (second t) (nth t 2)) pk (:packed (adt-repr (second t)))]
                                                               (cond-> (assoc lf :tail (apply list 'ty (text-of x) (drop 2 (build/ty-form x)))) pk (assoc :pack (if (number? pk) pk 1)))))
                                                    ;; C6-4: an ADT's pointer components' pointee alignments where safe (fn_abi's
                                                    ;; pointee_align: a newtype of a reference, PanicMessage's `&Arguments`)
@@ -3465,17 +3470,17 @@
   Pin's own pointer, a program's), and of two structs their last fields' (`Rc<RefCell<S>>` to `Rc<RefCell<dyn Tr>>`: S and `dyn Tr`)"
   [st tt]
   (let [tails (fn tails [c d] (if (and (= :adt (first c) (first d)) (= (second c) (second d)) (not (tc/enum? (second c))) (not= tc/*fault* "rf-unsize-tail"))
-                                (let [x (peek (first (variant-fields (second c) (nth c 2)))) y (peek (first (variant-fields (second d) (nth d 2))))]
-                                  (if (and x y) (tails (erase-regions x) (erase-regions y)) [c d]))
+                                (let [x (tail-field (second c) (nth c 2)) y (tail-field (second d) (nth d 2))]
+                                  (if (and x y) (tails x y) [c d]))
                                 [c d]))
         [p q] [(pointee st) (pointee tt)]]
     (cond (and p q) (tails p q)
           (and (= :adt (first st) (first tt)) (= (second st) (second tt)) (not (tc/enum? (second st))))
           ;; (a PhantomData of the pointee's is no pointer: it changes its type alone)
-          (some (fn [[x y]] (let [x (erase-regions x) y (erase-regions y)] (when-not (or (= x y) (phantom? x)) (unsizing* x y))))
+          (some (fn [[x y]] (let [x (normal (erase-regions x)) y (normal (erase-regions y))] (when-not (or (= x y) (phantom? x)) (unsizing* x y))))
                 (map vector (first (variant-fields (second st) (nth st 2))) (first (variant-fields (second tt) (nth tt 2))))))))
 
-(defn coerced-fields
+(defn- coerced-fields
   "coerce_unsized_into's field walk of a pointer struct ST made TT that is more than its pointer (a program's `Tagged { n, r: &T }`): {:copy
   [[SOURCE-OFFSET TARGET-OFFSET SIZE] ..] :ptr [SOURCE-OFFSET TARGET-OFFSET]}, LAY a type's layout-form; nil of any other"
   [lay st tt]
@@ -3484,7 +3489,7 @@
                  (if (= 'scalar (first (:abi ls)))
                    {:copy [] :ptr [so to]}
                    (when (and (= :adt (first s) (first t)) (= (second s) (second t)) (vector? (:fields ls)) (vector? (:fields lt)))
-                     (let [parts (map (fn [x y a b] (let [x (erase-regions x) y (erase-regions y) a (+ (long so) (long a)) b (+ (long to) (long b))]
+                     (let [parts (map (fn [x y a b] (let [x (normal (erase-regions x)) y (normal (erase-regions y)) a (+ (long so) (long a)) b (+ (long to) (long b))]
                                                       (cond (phantom? x) {:copy []} (= x y) {:copy (let [n (:size (lay x))] (if (pos? (long n)) [[a b n]] []))} :else (walk x y a b))))
                                       (first (variant-fields (second s) (nth s 2))) (first (variant-fields (second t) (nth t 2))) (:fields ls) (:fields lt))]
                        (when (and (every? some? parts) (= 1 (count (keep :ptr parts))))
@@ -3492,7 +3497,7 @@
         s (erase-regions st) t (erase-regions tt)]
     (when (and (= :adt (first s)) (= 'memory (first (:abi (lay s))))) (walk s t 0 0))))
 
-(defn from-object?
+(defn- from-object?
   "Whether an unsizing cast of ST to TT is one from a trait object (no vtable of its own: the old metadata, or an upcast's), nil where not known"
   [st tt]
   (when (and st tt) (when-let [[c _] (try (unsizing* (erase-regions st) (erase-regions tt)) (catch Throwable _ nil))] (= :dyn (first c)))))
@@ -3642,7 +3647,8 @@
                                  ;; its own (its arguments C alone)
                                  (let [i (vtable-instance c tr targs m sa)]
                                    ;; (rust-unsize-run-1224: as a callee's: `<i32 as Debug>::fmt` was named without the program's crate, a symbol no one defines)
-                                   (when-not (or (:shim i) (= tc/*fault* "rf-vtable-attrs")) (attrs-told! (:def i) :vtable))
+                                   ;; (an instance of type arguments is the program's own whatever its attributes are: `<&str as Debug>::fmt`)
+                                   (when-not (or (:shim i) (some type-arg? (:args i)) (= tc/*fault* "rf-vtable-attrs")) (attrs-told! (:def i) :vtable))
                                    [:fn (if (= :vtable (:shim i)) (vtable-shim-mangle (:def i) (:args i)) (instance-symbol i))])))))}))
 
 (declare closure-fnptr-casts)
@@ -3748,6 +3754,18 @@
     (tc/with-solver (solver-def) (fn [] (vtable-alloc c tr targs)))))
 
 (defn enclosing-fn [d] (loop [x d] (if (#{"Closure" "InlineConst"} (:kind (c/def-of x))) (recur (:parent (c/def-of x))) x)))
+
+(defn unsizing-in
+  "rust-unsize-run-1224: within build-program's bindings, the facts of an unsizing cast of the type ST to TT, by the types: {:object? whether it
+  is from a trait object (from-object?) :len the length of the array it makes a slice :coerced coerced-fields}"
+  [n st tt]
+  (when (and st tt)
+    (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+      (tc/with-solver (solver-def)
+        (fn [] (let [[c d] (try (unsizing* (erase-regions st) (erase-regions tt)) (catch Throwable _ nil))]
+                 {:object? (from-object? st tt)
+                  :len (when (and (= :array (first c)) (= :slice (first d))) (long (array-len (nth c 2))))
+                  :coerced (try (coerced-fields (fn [t] (layout-form (layout-of t))) st tt) (catch Throwable _ nil))}))))))
 
 (defn- local-instance?
   "RF14: a local function's or closure's instance the collector builds from our bodies: no type argument, a closure's

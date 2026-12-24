@@ -1439,7 +1439,7 @@
                            ;; Box<dyn Fn> to Box<dyn Fn + ..>, had taken the vtable of its other arm's Box<fn item> cast; queue 600 H6: from a trait
                            ;; object only an upcast's slot, else the metadata kept)
                            ;; (rust-unsize-run-1224: by the types where they are at hand, `Rc<RefCell<dyn Tr>>`'s)
-                           so (mono/from-object? (when src (:tc (meta (:ty (nth (:locals ours) (second pl) nil))))) (:tc (meta (nth x 3))))
+                           so (when-let [u (:unsizing facts)] (:object? (u (when src (:tc (meta (:ty (nth (:locals ours) (second pl) nil))))) (:tc (meta (nth x 3))))))
                            src-dyn? (if (some? so) so (boolean (re-find #"^((&(mut )?|\*(const|mut) )dyn |((std|alloc)::boxed::)?Box<dyn )" (str src))))
                            nv (if src-dyn? (take-vt! tgt src true) (take-vt! tgt src))]
                        (cond
@@ -1474,14 +1474,13 @@
                                (concat x [:vtable id]))
                            (throw (ex-info (str "no vtable for a cast to " tgt ": " (second nv)) {})))))
                      x))
-        ;; rust-unsize-run-1224: a pointer struct of more than its pointer: its other fields' places (codegen copies them)
+        ;; rust-unsize-run-1224: a pointer struct of more than its pointer: its other fields' places (codegen copies them); an array's length by the types
         fix-coerced (fn [x]
-                      (if (and (seq? x) (= 'cast (first x)) (str/starts-with? (str (second x)) "PointerCoercion(Unsize") (:layout-of facts))
+                      (if (and (seq? x) (= 'cast (first x)) (str/starts-with? (str (second x)) "PointerCoercion(Unsize") (:unsizing facts))
                         (let [op (nth x 2) pl (when (and (seq? op) (#{'copy 'move} (first op))) (second op))
                               st (when (and (seq? pl) (= 2 (count pl))) (:tc (meta (:ty (nth (:locals ours) (second pl) nil))))) tt (:tc (meta (nth x 3)))
-                              cf (when (and (= :adt (first st)) (= :adt (first tt)))
-                                   (try (mono/coerced-fields (fn [t] ((:layout-of facts) (with-meta (list 'ty "?") {:tc t}))) st tt) (catch Throwable _ nil)))]
-                          (if cf (concat x [:coerced cf]) x))
+                              {cf :coerced len :len} ((:unsizing facts) st tt)]
+                          (cond-> x cf (concat [:coerced cf]) len (concat [:array-len len])))
                         x))
         unwind (fn [u] (if abort? '(unreachable) u))
         loc (list 'loc "?" 0 0)
@@ -5755,6 +5754,7 @@
                         :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
                         ;; RF16: a type's layout, mono's (a promoted `size_of::<T>()`)
                         :layout-of (fn [tyf] (mono/type-layout-form n tyf))
+                        :unsizing (fn [st tt] (mono/unsizing-in n st tt))
                         ;; RF17: a local constant (`const LIMIT: usize = 4`) evaluated as codegen's eval_mir_constant evaluates it:
                         ;; its built body (construct_const's) interpreted by eval-promoted, a scalar's bytes its (scalar BITS SIZE)
                         ;; (queue 600e, board 600e-6: lib-const, local-const and then a library constant by its :nc path)
@@ -6485,6 +6485,7 @@
                   :assert-loc (fn [t] (if-let [cl (:call-loc (meta t))] (list 'loc (loc-file (first cl)) (second cl) (nth cl 2)) (list 'loc "?" 0 0)))
                   :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
                   :layout-of (fn [tyf] (in-lib #(mono/type-layout-form n tyf)))
+                  :unsizing (fn [st tt] (in-lib #(mono/unsizing-in n st tt)))
                   :closure-fnptr (fn [tyf] (try (in-lib #(mono/closure-once-symbol n tyf)) (catch Throwable _ nil)))
                   ;; queue 600c (slice 26c): a function item's reified pointer's symbol, for CTFE's ReifyFnPointer
                   :fn-ptr-symbol (fn [ft] (in-lib #(mono/fn-ptr-symbol n ft)))
