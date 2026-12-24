@@ -1,0 +1,64 @@
+#!/bin/bash
+# The floating exceptions of float and double where a program asks for them (fp-flags-1224, doc/core/SPEC.md §12): ops.c (each
+# operation, conversion and comparison over an edge list and random operands) and lib.c (musl's functions that raise or keep them)
+# of test/core/fpflags, on ci's interpreter, the unit's evaluator, both after the passes too, and the native emitter's image,
+# with registers and without, each run's output gcc's (ops.gcc, lib.gcc: gcc 15.2.0's executables at -O0 -frounding-math, the same
+# at -O2 -frounding-math -ftrapping-math). The controls: a road whose program lost its mark (the first command, (fpflags)) prints
+# another answer on each road. Then plain.c, which asks for nothing: no mark in its node program or its unit.
+# Usage: bin/core-kernel fp-flags      Writes .tmp/core-kernel/fp-flags. Exit 1 when a run is not as it must be
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+w=$root/.tmp/core-kernel/fp-flags dir=$root/test/core/fpflags bad=0 n=0 t0=$(date +%s)
+flat_exe=$root/.tmp/core-flat/flatrun cirun=$root/.tmp/ci/cirun
+case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
+rm -rf "${w:?}"; mkdir -p "$w/nodes" "$w/lost"
+. "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+. "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
+"$root/bin/ci" cirun-build --ensure > "$w/build" 2>&1 || { cat "$w/build" >&2; exit 1; }
+"$root/bin/lib/core/flat-build" --ensure > "$w/build" 2>&1 || { cat "$w/build" >&2; exit 1; }
+for p in ops lib plain; do printf '%s\t%s\tgnu23\t\t%s\n' $p "$root" "test/core/fpflags/$p.c"; done > "$w/list.tsv"
+arbace_tool -p "$root/test" -m arbace.kernel.flat units "$root" "$w" "$w/list.tsv" 1 > "$w/units.log" 2>&1 < /dev/null
+[ "$(cut -f2 "$w/units.tsv" 2> /dev/null | sort -u)" = ok ] || { echo "   FAIL fp-flags: no units: $(cat "$w/units.tsv" 2> /dev/null || tail -1 "$w/units.log")"; exit 1; }
+# run NAME WANTED equal|differs CMD...: differs: it ran to its end, status 0, and printed another answer
+run() {
+  local nm=$1 want=$2 v=$3 st got; shift 3; n=$((n + 1))
+  budget_run st 120 "$w/$nm.err" "$@" < /dev/null > "$w/$nm.out"
+  got="ended with status $st: $(grep -m1 . "$w/$nm.err" | cut -c1-200)"
+  [ "$st" != 0 ] || { cmp -s "$w/$nm.out" "$want" && got=equal || got=differs; }
+  if [ "$got" = "$v" ]; then echo "   ok   $nm: $v"
+  else echo "   FAIL $nm: $got, not $v: $(diff "$want" "$w/$nm.out" | grep '^>' | head -3 | tr '\n' ' ')"; bad=1; fi
+}
+tool() { arbace_tool "$@" > "$w/tool.log" 2>&1 < /dev/null || { echo "   FAIL fp-flags: $(tail -1 "$w/tool.log" | cut -c1-300)"; bad=1; }; }
+for p in ops lib; do
+  k=$w/nodes/$p g=$dir/$p.gcc
+  # the mark is the first command of both, once
+  n=$((n + 1))
+  if [ "$(grep -n '^(fpflags)$' "$k.nodes" | cut -d: -f1)" = 1 ] && [ "$(grep -c 'unit\.fp-flags' "$k.core")" = 1 ]; then echo "   ok   $p: marked"
+  else echo "   FAIL $p: its node program or its unit is not marked once, before its other commands"; bad=1; fi
+  sed '/^(fpflags)$/d' "$k.nodes" > "$w/lost/$p.nodes"; sed '/unit\.fp-flags/d' "$k.core" > "$w/lost/$p.core"
+  tool -m arbace.kernel.passes run "$root" "$k.core" "$w/$p.passed.core"
+  tool -m arbace.kernel.native emit "$k.core" "$w/$p.img" --isa $isa
+  tool -m arbace.kernel.native emit "$w/$p.passed.core" "$w/$p.loop.img" --isa $isa --regs loop
+  tool -m arbace.kernel.native emit "$w/lost/$p.core" "$w/lost/$p.img" --isa $isa
+  run $p-ci "$g" equal "$cirun" "$k.nodes"
+  run $p-eval "$g" equal "$flat_exe" "$k.core"
+  run $p-passes "$g" equal "$flat_exe" "$w/$p.passed.core"
+  run $p-native "$g" equal "$flat_exe" --native "$w/$p.img" --native-report "$w/$p.report" "$k.core"
+  run $p-native-loop "$g" equal "$flat_exe" --native "$w/$p.loop.img" --native-report "$w/$p.loop.report" "$w/$p.passed.core"
+  run $p-ci-lost "$g" differs "$cirun" "$w/lost/$p.nodes"
+  run $p-eval-lost "$g" differs "$flat_exe" "$w/lost/$p.core"
+  run $p-native-lost "$g" differs "$flat_exe" --native "$w/lost/$p.img" "$w/lost/$p.core"
+done
+# the operations ran in native code, not as the evaluator's steps
+n=$((n + 1)); why=$(awk -F'\t' '$2 == "dd" || $2 == "ff" || $2 == "d1" || $2 == "f1" || $2 == "i1" { if ($3 != "native") b = b " " $2 ": " $3; c++ } END { print (c == 5 ? "" : c + 0 " of 5 found") b }' "$w/ops.report")
+if [ -z "$why" ]; then echo "   ok   ops-native: the operations' five functions native"; else echo "   FAIL ops-native: $why"; bad=1; fi
+n=$((n + 1))
+if grep -q 'fpflags\|fp-flags' "$w/nodes/plain.nodes" "$w/nodes/plain.core"; then echo "   FAIL plain: marked, and it asks for nothing"; bad=1; else echo "   ok   plain: no mark"; fi
+echo "core.kernel fp-flags: $n judged: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
+exit $bad

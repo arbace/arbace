@@ -812,7 +812,7 @@
         ;; the slabs its windows cover (CR12-P53)
         ^{:tag memWindows} win (zero memWindows)
         ;; the context on the goroutine's stack: Go runs nothing between taking its address and the native code's use of it
-        ^{:tag (array ctxWords uint64)} env (zero (array ctxWords uint64))]
+        ^{:tag (array envWords uint64)} env (zero (array envWords uint64))]
     (when (> (len wl) 0)
       (aset env 26 (addrOf (addr (aget wl 0)))))
     (when (> (len (.-I fr)) 0)
@@ -861,7 +861,7 @@
       (let [cur f]
         (while true
           (aset env 16 PollBudget)
-          (let [code ((.-entry cur) (conv uintptr (conv unsafe/Pointer (addr (aget env 0)))))
+          (let [code (.enter cur (.-FpFlags p) (addr env))
                 nested (!= (aget env 17) (aget env 0))]
             (runtime/KeepAlive fr)
             (runtime/KeepAlive env)
@@ -1026,6 +1026,43 @@
 (go/const ^{:doc "ctxWords is the words of the context (native.ae's env-words, then the spare windows' six, then the depth's budget:\ncr12-depth-1222); both image checks refuse code that reaches past them.\n"} ctxWords 36)
 
 (go/const ^{:doc "CtxWords is ctxWords, for the checks outside the package (arbace/corecheck).\n"} CtxWords ctxWords)
+
+;; the floating exceptions of a program that asks for them (fp-flags-1224, BACKEND-PILOT.md §4): the processor raises them in its own
+;; word, MXCSR or FPSR, which Go's code uses too. Its images are entered through a stub, which clears that word, calls the code
+;; and leaves the word in the context before Go runs again (nothing between is Go's: no preemption, no other thread); what was
+;; raised is or'd into crt's FFlags before the exit's step.
+
+(go/const ^{:doc "envWords is ctxWords and the stub's two, which no template reaches: 36 the code's address, 37 the processor's flags at its return.\n"} envWords (+ ctxWords 2))
+
+(go/var ^{:tag entryFn :doc "flagsStub is the stub, mapped at its first use.\n"} flagsStub)
+
+(go/func stubCode "stubCode is the stub of the host's ISA. amd64: push rax; sub rsp, 8; mov dword [rsp], 0x1f80; ldmxcsr [rsp];\ncall [rax+288]; stmxcsr [rsp]; pop rdx; pop rcx; mov [rcx+296], rdx; ret. arm64: str x30, [sp, #-32]!; str x0, [sp, #16];\nmsr fpsr, xzr; ldr x16, [x0, #288]; blr x16; mrs x17, fpsr; ldr x1, [sp, #16]; str x17, [x1, #296]; ldr x30, [sp], #32; ret.\n" ^{:tag (slice byte)} []
+  (when (== runtime/GOARCH "amd64")
+    (return (lit (slice byte) 0x50 0x48 0x83 0xec 0x08 0xc7 0x04 0x24 0x80 0x1f 0x00 0x00 0x0f 0xae 0x14 0x24
+                 0xff 0x90 0x20 0x01 0x00 0x00 0x0f 0xae 0x1c 0x24 0x5a 0x59 0x48 0x89 0x91 0x28 0x01 0x00 0x00 0xc3)))
+  (let [^{:tag (slice byte)} code nil]
+    (range [_ w (lit (slice uint32) 0xf81e0ffe 0xf9000be0 0xd51b443f 0xf9409010 0xd63f0200 0xd53b4431 0xf9400be1 0xf9009431 0xf84207fe 0xd65f03c0)]
+      (set! code (.AppendUint32 binary/LittleEndian code w)))
+    (return code)))
+
+(go/func raised "raised is the processor's flags w in crt's numbering (x86's, less the denormal operand's bit, which the slots' own\nconversions raise).\n" ^int [^uint64 w]
+  (when (== runtime/GOARCH "amd64")
+    (return (conv int (bit-and w 0x3d))))
+  (return (conv int (bit-or (bit-and w 1) (<< (bit-and w 0x1e) 1)))))
+
+(go/method enter "enter is the native code run from the context env to its exit's code, through the stub when the program asks for the\nfloating exceptions.\n" ^uint64 [^{:tag (* nativeFn)} f ^bool flags ^{:tag (* (array envWords uint64))} env]
+  (when (not flags)
+    (return ((.-entry f) (conv uintptr (conv unsafe/Pointer env)))))
+  (when (== flagsStub nil)
+    (let [(values pc err) (mapCode (stubCode) 0)]
+      (when (!= err nil)
+        (panic (+ "coreflat: native: the floating exceptions' stub: " (.Error err))))
+      (set! flagsStub (entryAt pc))))
+  (aset env 36 (conv uint64 (.-addr f)))
+  ;; the context is on the goroutine's stack: its address taken last, no call between it and the code
+  (let [code (flagsStub (conv uintptr (conv unsafe/Pointer env)))]
+    (set! crt/FFlags bit-or (raised (aget env 37)))
+    (return code)))
 
 (go/func firstSlab "firstSlab is the slab the window i covers to begin with: the thread's stack, the data, the heap, the read-only data. A second\nthread's stack is its own slab (base an address of its frame's), a mapping of the program.\n" ^{:tag (* crt/Slab)} [^{:tag (* crt/Mem)} m ^{:tag (* ci/Thread)} t ^uint64 base ^int i]
   (switch i

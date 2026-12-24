@@ -1,0 +1,89 @@
+;; The floating nodes of a program that asks for the floating exceptions (fp-flags-1224; doc/c/SPEC.md §13): expr.ae's FBin,
+;; FCmp, FTest, FConv32, FRound16, I2F and F2I with crt's operations that raise every flag (crt's fpflags.ae). The loader takes
+;; them after the node program's command (fpflags), which the link writes before any code (Prog.FpFlags); a program without it has
+;; none of them.
+(in-ns 'go.arbace.ci) (go/file "fpflags.go" :imports [
+    [math "math"]
+    [crt "arbace/crt"]])
+
+(go/func fxbin ^{:tag (func [^float64 x ^float64 y] [float64])} [^string op ^bool f32]
+  (switch op
+    (case ["add"]
+      (when f32 (return crt/XAdd32))
+      (return crt/XAdd))
+    (case ["sub"]
+      (when f32 (return crt/XSub32))
+      (return crt/XSub))
+    (case ["mul"]
+      (when f32 (return crt/XMul32))
+      (return crt/XMul))
+    (case ["div"]
+      (when f32 (return crt/XDiv32))
+      (return crt/XDiv)))
+  (panic (+ "ci: no floating operator " op)))
+
+(go/func fxcmp ^{:tag (func [^float64 x ^float64 y] [bool])} [^string op]
+  (switch op
+    (case ["eq"] (return crt/XEq))
+    (case ["ne"] (return crt/XNe))
+    (case ["lt"] (return crt/XLt))
+    (case ["le"] (return crt/XLe))
+    (case ["gt"] (return crt/XGt))
+    (case ["ge"] (return crt/XGe)))
+  (panic (+ "ci: no floating comparison " op)))
+
+(go/method fbin "fbin is a floating operator's node.\n" ^F [^{:tag (* Loader)} l ^string op ^bool f32 ^F a ^F b]
+  (when (not (.-FpFlags (.-P l)))
+    (return (FBin op f32 a b)))
+  (let [f (fxbin op f32)]
+    (return (fn ^float64 [^{:tag (* Frame)} fr] (let [x (a fr)] (return (f x (b fr))))))))
+
+(go/method fcmp "fcmp is a floating comparison's node.\n" ^I [^{:tag (* Loader)} l ^string op ^F a ^F b]
+  (when (not (.-FpFlags (.-P l)))
+    (return (FCmp op a b)))
+  (let [c (fxcmp op)]
+    (return (fn ^int64 [^{:tag (* Frame)} fr] (let [x (a fr)] (return (B (c x (b fr)))))))))
+
+(go/method ftest "ftest is a floating value's truth.\n" ^I [^{:tag (* Loader)} l ^F e]
+  (when (not (.-FpFlags (.-P l)))
+    (return (FTest e)))
+  (return (fn ^int64 [^{:tag (* Frame)} fr] (return (B (crt/XNe (e fr) 0))))))
+
+(go/method r32 "r32 is a conversion's to float node.\n" ^F [^{:tag (* Loader)} l ^F e]
+  (when (not (.-FpFlags (.-P l)))
+    (return (FConv32 e)))
+  (return (fn ^float64 [^{:tag (* Frame)} fr] (return (crt/XConv32 (e fr))))))
+
+(go/method r16 "r16 is a conversion's to _Float16 node.\n" ^F [^{:tag (* Loader)} l ^F e]
+  (when (not (.-FpFlags (.-P l)))
+    (return (FRound16 e)))
+  (return (fn ^float64 [^{:tag (* Frame)} fr] (return (crt/XConv16 (e fr))))))
+
+(go/method i2f "i2f is an integer's conversion's node.\n" ^F [^{:tag (* Loader)} l ^string t ^bool f32 ^I e]
+  (when (not (.-FpFlags (.-P l)))
+    (return (I2F t f32 e)))
+  (when (or (== t "u64") (== t "p"))
+    (let [u crt/XU64]
+      (when f32
+        (set! u crt/XU64F32))
+      (return (fn ^float64 [^{:tag (* Frame)} fr] (return (u (conv uint64 (e fr))))))))
+  (let [s crt/XI64]
+    (when f32
+      (set! s crt/XI64F32))
+    (return (fn ^float64 [^{:tag (* Frame)} fr] (return (s (e fr)))))))
+
+(go/method f2i "f2i is a conversion's to the integer type t node.\n" ^I [^{:tag (* Loader)} l ^string t ^F e]
+  (when (not (.-FpFlags (.-P l)))
+    (return (F2I t e)))
+  (return (fn ^int64 [^{:tag (* Frame)} fr] (return (F2IFlags t (e fr))))))
+
+(go/func F2IFlags "F2IFlags is F2IConv with its flags: FE_INEXACT for a fraction cut, unless the conversion is invalid (cvttsd2si); a bool's\nis a comparison with 0.\n" ^int64 [^string t ^float64 x]
+  (when (== t "b")
+    (return (B (crt/XNe x 0))))
+  (let [had (bit-and crt/FFlags 1)]
+    (set! crt/FFlags bit-and-not 1)
+    (let [r (F2IConv t x)]
+      (when (and (== (bit-and crt/FFlags 1) 0) (!= (math/Trunc x) x))
+        (set! crt/FFlags bit-or 32))
+      (set! crt/FFlags bit-or had)
+      (return r))))

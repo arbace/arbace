@@ -6703,12 +6703,29 @@
           (run! place (sort late)))
         @order))))
 
+;; fp-flags-1224: the program that asks for the floating exceptions of float and double
+(def ^:private flag-askers "The functions of <fenv.h> that let a program see a flag." #{"fetestexcept" "fegetexceptflag" "fegetenv" "feholdexcept"})
+(def ^:private libm-askers
+  "musl 1.2.6's functions that name one of flag-askers for a purpose of their own and leave the flags as the operation has them."
+  #{"fma" "fmaf" "fmal" "nearbyint" "nearbyintf" "nearbyintl" "lrint" "lrintf" "lrintl" "llrint" "llrintf" "llrintl"
+    "fegetexceptflag" "feholdexcept" "feupdateenv"})
+
+(defn- asks-flags?
+  "Whether the program asks for the floating exceptions: a function or an object of cands ({:k KEY :own BOOL :refs [[:f KEY] ...]}, the
+  link's chosen ones) names one of flag-askers, by a call or by its address, and is not musl's own (libm-askers: a definition of
+  the program's of such a name counts where the link knows the program's own fragments, own-known)."
+  [cands own-known]
+  (boolean (some (fn [{:keys [k own refs]}]
+                   (and (or (and own-known own) (not (contains? libm-askers k)))
+                        (some (fn [[kd r]] (and (= :f kd) (contains? flag-askers r))) refs)))
+                 cands)))
+
 (defn- init-flags
-  "The command that clears the floating exceptions the initializers' calls raised, nil where none calls or the program has no function
-  that reads them: gcc's constants raise none. `inits` the commands."
-  [inits]
+  "The command that clears the floating exceptions the initializers raised, nil where none calls (or, in a program that asks for them,
+  asks, where there is none) or the program has no function that reads them: gcc's constants raise none. `inits` the commands."
+  [inits asks]
   (let [^HashMap fs (:fns *p*) has #(or (.containsKey fs %) (.containsKey ^HashMap (:chosen *p*) %))]
-    (when (and (some init-calls? inits) (some has ["fetestexcept" "fegetenv"]) (not (.containsKey ^HashMap (:chosen *p*) "feclearexcept")))
+    (when (and (if asks (seq inits) (some init-calls? inits)) (some has ["fetestexcept" "fegetenv"]) (not (.containsKey ^HashMap (:chosen *p*) "feclearexcept")))
       (init-cmd nil [(list 'ei (list 'call (list 'fnref (fn-id "feclearexcept" "feclearexcept")) ['(ai (i 63))]))]))))
 
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
@@ -6808,6 +6825,7 @@
           defs (java.util.LinkedHashMap.) ; the objects in the link's order (link-objects): their statics numbered by it
           linked (ArrayList.)         ; the functions' and the aliases' candidates, for link-twice!
           ^HashMap chosen (:chosen *p*)
+          asks (volatile! false)      ; the program asks for the floating exceptions
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
           tr-inits (ArrayList.)       ; [index-in-inits frag :o j]
           kept (when (seq prune) (reached frags prune roots rk))
@@ -6827,6 +6845,14 @@
         (.putAll defs (link-objects os chosen mine)))
       (link-weak-gone! chosen defs weak)
       (link-aliases! mine chosen defs (fn [c] (when-let [te (:te c)] [(rk (:u c) (:k te)) (:name te)])))
+      ;; fp-flags-1224: the mark, before any other command
+      (when (and (some (fn [fr] (some #(contains? flag-askers (first %)) (:fns fr))) frags)
+                 (asks-flags? (concat (for [[k c] defs :when (:item c)] {:k k :own (:own c) :refs (item-refs frags rk (:u c) (:item c))})
+                                      (for [[k c] chosen :when (and (:item c) (not (:alias c)))]
+                                        {:k k :own (:own c) :refs (item-refs frags rk (:u c) (:item c))}))
+                              own))
+        (vreset! asks true)
+        (emit! '(fpflags)))
       ;; the objects allocated first, then their initializers; common ones as large and as aligned as the largest
       (doseq [[k c] defs]
         (when-let [x (some :ex (or (:commons c) [c]))] (throw-ex x))
@@ -6864,7 +6890,7 @@
               (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
       (doseq [a aliases] (emit! a))
-      (let [clear (init-flags inits) order (init-schedule inits out aliases)
+      (let [clear (init-flags inits @asks) order (init-schedule inits out aliases)
             base (.size out) at (zipmap order (range))]
         (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long (at k))) [i kind j]))
         (doseq [[k t] inits-from] (.put lines-from (+ base (long (at k))) t))
@@ -6928,6 +6954,7 @@
           own-unit? (fn [u] (or (nil? own) (boolean (own (:idx u)))))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
           mine (HashMap.)
+          asks (volatile! false)     ; the program asks for the floating exceptions (link-text's)
           taken (volatile! -1)       ; the candidates' places in the link's order (:j, link-aliases!'s; link-text's are per fragment)
           take! (fn [c]
                   (let [c (assoc c :j (vswap! taken inc))]
@@ -7037,10 +7064,13 @@
                 (doseq [x (:ci/extra (meta cmd))] (emit! x)))))))
         ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (link-text's the same)
         (unimplemented-builtin (vec dcands) #(.containsKey chosen %)))
+      (when (asks-flags? (for [{:keys [k obj] :as c} dcands] (assoc c :own (:own (.get ^java.util.Map (if obj defs chosen) k)))) own)
+        (vreset! asks true)
+        (.add ^ArrayList (:out *p*) 0 '(fpflags)))
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
-      (let [^ArrayList inits (:inits *p*) clear (init-flags inits)]
+      (let [^ArrayList inits (:inits *p*) clear (init-flags inits @asks)]
         (doseq [k (init-schedule inits (:out *p*) (:aliases *p*))] (emit! (.get inits (int k))))
         (when clear (emit! clear)))
       (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
