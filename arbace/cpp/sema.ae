@@ -6018,6 +6018,68 @@
   [n]
   [(System/identityHashCode n) (get-in n [:range :begin]) (:kind n) (:name n)])
 
+(defn- drop-record
+  "cpp-headers-8-1224: what the drops of a header declaration keep of it for its later uses: [class kind name message {:cls the class it is a
+  member of, :ns its namespace's scope, :lo :hi the arguments a function takes (nil: any number)}]."
+  [scope n e]
+  (let [f (if (= "FunctionTemplateDecl" (:kind n)) (first (filter #(re-find #"^(Function|CXX\w+)Decl$" (str (:kind %))) (kids n))) n)
+        ps (when f (remove #(:isExplicitObjectParameter %) (param-nodes f)))
+        pack? (some #(str/includes? (str (get-in % [:type :qualType])) "...") ps)]
+    [(or (:codegen/refused (ex-data e)) :not-constant) (:kind n) (:name n) (.getMessage ^Throwable e)
+     {:cls (:cls scope) :ns (when-not (:cls scope) scope)
+      :fn (boolean (and f (re-find #"^(Function|CXXMethod|CXXConstructor|CXXConversion)Decl$" (str (:kind f)))))
+      :lo (count (remove #(or (:init %) (str/includes? (str (get-in % [:type :qualType])) "...")) ps))
+      :hi (when-not (or pack? (:variadic f) (re-find #"\.\.\.\s*\)[^()]*$" (str (get-in f [:type :qualType])))) (count ps))}]))
+
+(defn drop-note
+  "cpp-headers-8-1224: the end of a refusal of a use of `nm` (a member of the class `cid`, when given) whose header declaration the analysis
+  had dropped, with that drop's reason; nil when none was."
+  ([nm] (drop-note nm nil))
+  ([nm cid]
+   (when (and nm *header-drops* (not (checking?)))
+     (let [ds (filter #(= nm (nth % 2)) (vals @*header-drops*))
+           d (or (first (filter #(and cid (= cid (:cls (nth % 4 nil)))) ds)) (first ds))]
+       (when d
+         (let [c (some-> (:cls (nth d 4 nil)) abi/cls :name) m (str/replace-first (str (nth d 3)) "codegen: " "")]
+           (str " (the header's declaration of " (when c (str c "::")) nm " was dropped: " (if (> (count m) 900) (str (subs m 0 300) " ... " (subs m (- (count m) 580))) m) ")")))))))
+
+(defn fail-note
+  "cpp-headers-8-1224: abi/*fail-note* in the code generator: a refusal of an unknown type, name or member that a header declares, whose
+  declaration was dropped, says so with that drop's reason."
+  [^String m]
+  (when (and *header-drops* (seq @*header-drops*) (not (.contains m "was dropped")))
+    (when-let [[_ q] (re-find #"^(?:unknown type|unknown name|no member(?: function)?(?: template| class)?(?: template)?|use of undeclared identifier) '?(?:\(<> )?([^\s()'\",:]+(?:::[^\s()'\",:]+)*)" m)]
+      (drop-note (last (str/split q #"/|::"))))))
+
+(def ^:dynamic *drop-choices* nil) ; atom {drop's key message}: cpp-headers-8-1224, what the analysis decided without a dropped declaration
+
+(defn- drop-choice! [k msg] (when *drop-choices* (swap! *drop-choices* (fn [m] (if (contains? m k) m (assoc m k msg))))))
+
+(defn dropped-choices
+  "cpp-headers-8-1224: the messages of *drop-choices* whose declaration is still dropped (one declared on a later round is no loss)."
+  []
+  (when (and *drop-choices* *header-drops*) (let [ds @*header-drops*] (vec (for [[k m] @*drop-choices* :when (contains? ds k)] m)))))
+
+(defn- drop-fits? "Whether the dropped function's record `x` takes `n` arguments, its object not counted." [{:keys [lo hi]} ^long n]
+  (and (<= (long (or lo 0)) n) (or (nil? hi) (<= n (long hi)))))
+
+(defn dropped-overload!
+  "cpp-headers-8-1224: the function `fid` chosen among `cs` for `n0` arguments when a header's declaration of its name in the same class or
+  namespace, taking that many arguments, was dropped: it might have been the better one. No refusal here, which a requirement or a
+  substitution would take for its answer: recorded, and the program refused by name when it is analyzed (arbace.cpp.codegen/gen-file)."
+  [cs fid ^long n0]
+  (let [f (fnd fid) nm (:name f)]
+    (doseq [[k [_ _ dn msg {:keys [cls] :as x}]] @*header-drops*
+            :when (and (= nm dn) (:fn x)
+                       (if cls
+                         (and (:cls f) (or (= cls (:cls f))
+                                           (and (abi/derived-from? cls (:cls f))
+                                                (some (fn [[_ _ obj]] (when-let [o (class-id (:ty obj))] (or (= o cls) (abi/derived-from? o cls)))) cs))))
+                         (nil? (:cls f)))
+                       (or (drop-fits? x n0) (and cls (str/starts-with? (str nm) "operator") (drop-fits? x (dec n0)))))]
+      (drop-choice! k (str "a call of " (when cls (str (:name (abi/cls cls)) "::")) nm " with " n0 " arguments chosen without the header's declaration that was dropped: "
+                           (str/replace-first (str msg) "codegen: " ""))))))
+
 (defn declare-node!
   "Enters a declaration node of namespace or class scope. A header's declaration that the analysis refuses is dropped
   (G4: a use of it fails later as an unknown name; CPP_HDR_TRACE=1 prints each)."
@@ -6031,7 +6093,7 @@
              (do (.incrementAndGet ^java.util.concurrent.atomic.AtomicLong drop-count)
                  (when *header-drops*
                    (swap! *header-drops* assoc (drop-key n)
-                          [(or (:codegen/refused (ex-data e)) :not-constant) (:kind n) (:name n) (.getMessage e)]))
+                          (drop-record scope n e)))
                  ;; a declaration that named a class template's specialization before its specialization was defined
                  ;; (<stringfwd.h>'s typedef basic_string<char> string, char_traits<char> defined later): tried again
                  ;; after the headers (clang instantiates only when the type must be complete)
@@ -11860,6 +11922,8 @@
       (boolean (and best (or (not (checking?)) (<= (long best) 1)) (>= (count tied) 2) (empty? (conv-specs id t))
                     (= 1 (count (distinct (map #(nth % 2) tied)))))))))
 
+(def ^:private ^:dynamic *ref-explicit* "cpp-ref-cast-1224: whether ref-conv-for takes explicit conversion functions, a cast's, [over.match.ref]/1.1." false)
+
 (defn- ref-conv-for
   "cpp-s14: the conversion function of class `id` whose result the reference type `t` binds to directly ([dcl.init.ref]
   /5.1.2 for an lvalue reference: an lvalue of a type `t` is reference-compatible with; /5.3.2 for an rvalue reference:
@@ -11872,7 +11936,7 @@
         tmpl (set (conv-specs id t))
         cands (for [fid (distinct (concat (conv-fns id) (conv-specs id t)))
                     :let [f (fnd fid) r (:ret (:ty f)) rt (:to r)]
-                    :when (and (not (:explicit f)) (or (not (oc? obj-c)) (:cq f) (:cq (:ty f))) (or (not (ov? obj-c)) (:vq f))
+                    :when (and (or *ref-explicit* (not (:explicit f))) (or (not (oc? obj-c)) (:cq f) (:cq (:ty f))) (or (not (ov? obj-c)) (:vq f))
                                (cx-refq-viable? f obj-cat)
                                (= (if (= :ref (:k t)) :ref :rref) (:k r)))
                     :let [same (= (arr-unq rt) (arr-unq pt))
@@ -12386,7 +12450,7 @@
              (and (or (:noref a) (:noref b)) (or (neg? (long (or (:sub a) 0))) (neg? (long (or (:sub b) 0))))) false
              :else (< (long (or (:sub a) 0)) (long (or (:sub b) 0))))))))
 
-(declare resolve-overload*)
+(declare resolve-overload* resolve-overload-raw drop-note dropped-overload!)
 
 (defn- cx-cmp-explain!
   "cpp-sweep (the checker): a defaulted comparison operator defined as deleted for its subobjects (defaulted-comparison!'s
@@ -12410,6 +12474,21 @@
 (declare strip-positions)
 
 (defn resolve-overload*
+  "resolve-overload-raw's choice; in the code generator with the header declarations the analysis dropped in mind (cpp-headers-8-1224):
+  a refusal names the one of the candidates' name that was dropped, and a choice made without one is dropped-overload!'s."
+  [cs n0]
+  (if (or (checking?) (nil? *header-drops*) (empty? cs) (empty? @*header-drops*))
+    (resolve-overload-raw cs n0)
+    (let [fid (try (resolve-overload-raw cs n0)
+                   (catch arbace.lang.ExceptionInfo x
+                     (let [f (fnd (first (first cs))) note (drop-note (:name f) (:cls f))]
+                       ;; (asked in a requirement or a substitution, the failure is an answer: recorded as a choice made is)
+                       (when (and note (asks?)) (dropped-overload! cs (first (first cs)) n0))
+                       (throw (if (and note (not (str/includes? (str (ex-message x)) "was dropped"))) (ex-info (str (ex-message x) note) (ex-data x)) x)))))]
+      (dropped-overload! cs fid n0)
+      fid)))
+
+(defn- resolve-overload-raw
   "The best viable of the candidates `cs` ([fn-id args obj] each: a member operator's with its object, a non-member's
   with every operand, [over.match.oper]/3), `n` the operands' count, or a refusal."
   [cs ^long n0]
@@ -13382,7 +13461,10 @@
     (let [ct (some (fn [x] (when (= "ClassTemplateDecl" (:kind x)) x)) (:inner k))
           qt (str (get-in k [:type :qualType]))
           nm (or (:name ct) (some-> qt (str/replace #"<.*$" "") (str/replace #"^\s*(?:class|struct|union)\s+" "") (str/split #"::") last str/trim))
-          elab? (or ct (re-find #"^\s*(?:class|struct|union)\s+[A-Za-z_][A-Za-z_0-9]*\s*(?:<.*>)?\s*$" qt))
+          ;; (cpp-headers-8-1224: a template's qualified name, `friend struct __detail::_Map_base;` of <hashtable.h>, had been taken for one
+          ;; of the class's own namespace, so that the befriended _Map_base could not name _Hashtable's _Scoped_node)
+          elab? (or (and ct (not (re-find #"::\s*[A-Za-z_]\w*\s*;?\s*$" (str (node-text k)))))
+                    (re-find #"^\s*(?:class|struct|union)\s+[A-Za-z_][A-Za-z_0-9]*\s*(?:<.*>)?\s*$" qt))
           ns (loop [s cs] (cond (nil? s) nil (= :ns (:kind s)) s (#{:class :tparams} (:kind s)) (recur (:parent s)) :else nil))]
       (when (and nm (seq nm))
         (abi/update-cls! id update-in [:friend-class-nss nm] (fnil conj []) (if (and elab? ns (not (str/includes? qt "::"))) (vec (:path ns)) :any))))))
@@ -16382,6 +16464,31 @@
                                {:op :reinterpret-lv :e e :ty pt :cat (if (= :rref (:k t)) :xv :lv)})))
     (abi/class? (abi/unq t)) {:op :temp-obj :init (init-for t [e] ctx :direct) :ty (abi/unq t) :cat :pr}
     :else (convert-scalar (rv e) t true)))
+
+(defn- ref-cast
+  "cpp-ref-cast-1224, the code generator: a cast, no reinterpret_cast, of `a` to the reference type `t` of an unrelated type:
+  static_cast binds the reference as `T r(a);` does, [expr.static.cast]/4, by a conversion function or to a temporary of the converted
+  value. It had been reinterpret_cast's: `static_cast<M &>(r)` of a class with `operator M &()` read r's own bytes, and
+  `static_cast<const long &>(i)` of an int eight bytes. A C-style or functional cast that binds nothing is reinterpret_cast's still,
+  [expr.cast]/4.4, `(int &)f` of a float; nil for a type the reference takes directly."
+  [ctx kind t a]
+  (when (and (not (checking?)) (abi/ref? t) (map? a) (or (map? (:ty a)) (= :fnset (:op a))) (#{"CXXStaticCastExpr" "CStyleCastExpr" "CXXFunctionalCastExpr"} kind))
+    (let [pt (:to t) a (if (and (= :rref (:k t)) (lv? a) (cx-bitfield-lv? a)) (rv a) a) ; (a bit-field: a temporary of its value)
+          fc (some-> (:ty a) class-id) tc (class-id pt) fu (some-> (:ty a) abi/non-ref abi/unq) tu (abi/unq pt)]
+      (when-not (or (and (abi/fn? tu) (not= :fnset (:op a)))
+                    (and fc tc (or (= fc tc) (abi/derived-from? fc tc) (abi/derived-from? tc fc)))
+                    (and (= (strip-cv fu) (strip-cv tu)) (not= :pr (:cat a)) (not (cx-bitfield-lv? a))))
+        (let [ex? (boolean (and fc (binding [*ref-explicit* true] (ref-conv-for fc t (:c (:ty a)) (gen-cat a)))))
+              i (try (binding [*ref-explicit* ex?] (init-for t [a] ctx :direct))
+                     (catch arbace.lang.ExceptionInfo e
+                       (when (or (= "CXXStaticCastExpr" kind) (re-find #"ambiguous" (str (.getMessage e)))) (throw e))))
+              ;; (the result is the reference's: its const, and an lvalue or an xvalue, [expr.static.cast]/1)
+              res #(cond-> % (not (abi/fn? tu)) (assoc :ty pt :cat (if (= :rref (:k t)) :xv :lv)))]
+          (case (:i i)
+            :bind (res (:e i))
+            :bind-temp (res {:op :temp :init (:init i) :ty (:ty i) :cat :xv})
+            nil nil
+            (fail :conversion "a cast to a reference bound by " (:i i))))))))
 
 (defn- scalar-list-cast
   "T{items...} of a non-class type `t` ([expr.type.conv]/2, [dcl.init.list]/3.10-3.11): no item, the value-initialized
@@ -21752,7 +21859,7 @@
                                             ;; member-specification, no complete-class context: [class.mem.general]/7)
                                             (and (:cx-sassert-member ctx) (:cls ctx) (contains? (set (cx-enclosing-classes (:cls ctx))) fc))))))
                           {:op :cast :ck :noop :e (rv a) :ty (abi/unq t) :cat :pr :cx-reinterpret true}
-                          (or rk (cast-expr ctx t a true))))]
+                          (or rk (ref-cast ctx (:kind n) t a) (cast-expr ctx t a true))))]
                 ;; (h-cpp-consteval, the checker: a reinterpret_cast's own conversion, marked for the constant evaluation)
                 (cond
                   (and (checking?) (= "CXXReinterpretCastExpr" (:kind n)) (#{:cast :reinterpret-lv} (:op r))
@@ -22100,7 +22207,9 @@
     ;; cpp0x/lambda/lambda-uneval2.C's decltype operand)
     "LambdaExpr" (if (and (checking?) *cx-uneval-operand* (< (long *cxx-year*) 20) (not (header-node? n)))
                    (fail :lambda-uneval "lambda-expression in unevaluated context only available with '-std=c++20'")
-                   (lambda-expr ctx n))
+                   ;; (cpp-headers-8-1224, the code generator: a lambda's body is no part of the unevaluated operand it is written in,
+                   ;; [expr.context]/1's note, so its closure captures: `sizeof([=] { return x; })` had been 1)
+                   (if (checking?) (lambda-expr ctx n) (binding [*unevaluated* false] (lambda-expr ctx n))))
     "CXXTypeidExpr"
     (let [ti (let [es (lookup-qualified *root* ["std" "type_info"] true)] (:ty (type-entity es)))
           _ (when-not ti (fail :rtti "typeid without std::type_info"))
@@ -22740,8 +22849,9 @@
               (fail :auto-noinit "declaration of 'auto " (:name n) "' has no initializer")))
         pre (cond (and init (has-auto? t) (not (#{"call" "list"} (:init n)))) (analyze ctx init)
                   ;; (cpp-rind, the checker: [dcl.type.auto.deduct]/4 since N3922, `auto x{e}` deduced from its one element e, and
-                  ;; `auto x(e)` from e: the initializer's type, its constant evaluation judged; cpp0x/constexpr-95307.C)
-                  (and (checking?) init (has-auto? t) (= "list" (:init n)) (= "InitListExpr" (:kind init)) (= 1 (count (kids init)))
+                  ;; `auto x(e)` from e: the initializer's type, its constant evaluation judged; cpp0x/constexpr-95307.C; the code
+                  ;; generator's too, cpp-headers-8-1224: `auto r{mk()}` of a class had been "no conversion function of R to auto")
+                  (and init (has-auto? t) (= "list" (:init n)) (= "InitListExpr" (:kind init)) (= 1 (count (kids init)))
                        (not (#{"InitListExpr" "DesignatedInitExpr" "PackExpansionExpr"} (:kind (first (kids init))))))
                   (analyze ctx (first (kids init)))
                   :else nil)
@@ -23813,7 +23923,7 @@
                          :else (let [x (if (and (= :var (:op x)) (#{:local :param} (:storage (var* (:id x)))) (abi/class? (abi/unq (:ty x))))
                                          (assoc x :cat :xv) x)]
                                  {:s :co-return :call (coro-promise-call ctx "return_value" [x])})))
-                     (fail :stmt "statement " (:kind n)))
+                     (fail :stmt "statement " (:kind n) (when (:_why n) (str ", the parser could not read it: " (:_why n)))))
     "BreakStmt" {:s :break}
     "ContinueStmt" {:s :continue}
     ;; (CP338 (a): GNU's asm statement as clang's CodeGenFunction::EmitAsmStmt takes the one at -O0 that the lowering keeps,
@@ -23958,7 +24068,7 @@
           (let [u (loop [u (abi/unq (:ty x)) k 0] (if (and (abi/arr? u) (< k 8)) (recur (abi/unq (:of u)) (inc k)) u))]
             (when (abi/class? u) (cx-dtor-access! ctx (:ty x)))))
         (full x))
-      (fail :stmt "statement " (:kind n)))))
+      (fail :stmt "statement " (:kind n) (when (:_why n) (str ", the parser could not read it: " (:_why n)))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Functions' bodies
