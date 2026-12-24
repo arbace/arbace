@@ -3120,3 +3120,55 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not run at the merged head:** the other samples, the whole headers, g++.dg; the corpora whole at no point.
 - **Still wrong, silent, main the same:** `template <class T> int A<T *>::a[] = {4, 5}` has sizeof 0. Refused by name: `d.A::operator int()`. Undefined at the link: members of a partial specialization that differs by its constraint alone, or is named through a default argument. The first is next, on cpp-headers-3-1224.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 05:20 UTC: ci's C runtime: ten answers of crt's that were a default are Linux's (crt-silent-1224)
+
+- Why: nearly every silent fault of the week was a place that met something it did not know and went on. Every system call and native of crt was read, and about 330 answers of four probes were run under gcc 15.2 with musl 1.2.6 and under ci: 24 entries wrong (10 silent and harmful, 12 silent, 2 loud), 39 refused by name, 8 harmless, 3 cannot happen.
+- Cured, the ten: `unlinkat` with an unknown flag removed the file; `write(fd, b, -1)` wrote all that was mapped after `b`; `pthread_sigmask` and `sigaction` with one object for the new and the old did nothing; a poll for POLLRDNORM alone never ended; F_SETLKW stopped every thread and signal; `wait4` forgot a child at an unknown option; `kill(0)` missed the children; `seekdir` went to the start and `rewinddir` showed old entries; `wait4` left its rusage unwritten; `clone`'s flags were dropped. `getpgrp` and `getpgid` built.
+- A non-author's two readings: EBADF, EINVAL and ESPIPE in Linux's order; a child the host has reaped is told nothing (its number may be another's); an empty group is ESRCH.
+- Rows, each failing first: silent-answers.c, setlkw-wait.c, kill-group.c, clone-flags.c, mach-riscv64-answers, mach-riscv64-threads-nofiles; 4 mutants, 4 differ.
+- Run: 33 ci-run rows at both levels at 845bd4de01; the last fixes (12e40752be) in crt-silent-2-1224's ticket at aa9d6cf20b, 87 rows at both levels, all pass, clone-flags.c not among them; the branch's head 7f610ebf80 (main merged in, no crt or ci Go source changed by it) was not itself run.
+- Built as recommended, not ruled: a `clone` whose flags ci cannot honour ends the run by name, never goes on without them.
+- Named limits: a polled F_SETLKW (threads, a timer, a SIGCHLD handler) tells no EDEADLK and a deadlock there never ends; `kill` of a group reaches no grandchild; SEEK_END of a directory is EINVAL; the judge holds mach-riscv64-threads-nofiles by its status 139 alone, not its words; `reap`'s cure for a stop gone meanwhile is by reading, no row shows it.
+- Did not run: the machine rows on arm64 and amd64 (riscv64's alone), the whole of ci-run, gate checks, a build of Arbace's own, the TamaGo configurations of crt (sys_other, spawn_other: read only).
+
+## 2026-12-24 05:24 UTC: C's own run programs may have flags of their own, and the record is held to them (ci-cflags-1224)
+
+- **Why:** builtin-classify-native.c calls a builtin by its symbol, which gcc cannot link, so gcc's reference is the program with `-DDIRECT_ONLY`; until now a comment beside the row said so, and a plain `bin/ci record-ref` would have recorded "no build".
+- **Now:** test/c/corpora.edn's `:cflags {FILE {:both [...] :ref [...]}}`: `:both` for gcc and ci alike, `:ref` for gcc's reference alone. The record's line ends `:cflags "FLAGS"`, and `bin/ci check` refuses a line whose flags are not the manifest's: dropped on either side, or a file the corpus does not hold.
+- **Checked:** record-ref over ci-run gives the program's recorded output; the deftest cflags-record 10 of 10, a planted drop fails; the compile check of the changed namespaces, 0 failed. **Not run:** `bin/ci check` whole, c-judge-test whole. Read by the main session.
+- **Seen, not taken:** record-ref over ci-run adds lines for programs the record has none for (it held 36 of 230 then).
+
+## 2026-12-24 05:31 UTC: C++: the concepts table's rows, constexpr variables that are constants or refused, a lambda's noexcept (cpp-concepts-table-1223)
+
+- **A constexpr variable** is constant-initialized, or initialized before every other dynamic initialization of its unit, or refused by name (`:constexpr`): before, a reader could see zero. <numbers>' constants, an integer or a long double folded to x87's 64 bits, and a class with bit-fields fold now.
+- **`noexcept(e)` of a call of a lambda** reads the lambda-declarator's own specifier, wherever it stands among its clauses; `noexcept(noexcept(...))` is judged from the analyzed operand, its implicit calls counted (copies, conversions, user operators, `new`). An operand that cannot be analyzed is refused, never a guessed false.
+- **Failures that are deductions' own:** a zero or a negative array bound formed in a template's signature; a decltype that fails inside another decltype's operand.
+- **Left open, named in SPEC §51:** the code generator's function types carry no noexcept, so a call through a pointer or a reference to a function counts as non-throwing whatever its type says, and as potentially throwing in a lambda's specifier; `is_nothrow_invocable_v` of such a pointer moved from an accidental 0 to a wrong 1 in one form. cpp-noexcept-type-1224 is its cure. A requires-expression in a template argument stays a limit.
+- **Judged:** 21 new samples against g++ 15.2 and clang++ 23, two of them refusals. The whole codegen record at f97c64d569 (cpp-diff-3 merged): 256 samples, 256 pass, both controls caught; three older samples moved, each named with its cause in the records' commit. After the merge of cpp-headers-2, its five samples and those three by `--only-list`. Compile check of sema, codegen, template and parse, 7,627 classes: 0 failed.
+- **Not run:** g++.dg, the whole headers, the runtime. Read by three who did not write it; the merges read by the main session. Built as recommended, not ruled by the user.
+
+## 2026-12-24 05:38 UTC: C++'s checker: pointers and member pointers in requirements, judged as g++ does (cpp-requires-ptr-1224)
+
+- **Wrong answers of `requires`, cured:** the built-in operators of pointers (relational, equality, subtraction, `++` and `--` of a member pointer), `?:` over member pointers of a class and its base, over void* and a function pointer, and a null pointer constant beside a member pointer; a concept or an overload chosen by them had been silently the other one.
+- **A constant variable's zero** (`constexpr int N = 0; p == N`) is no null pointer constant since C++11 (CWG 903): the checker folded the variable to a literal and took it. And an error of an expression that reads a constant is reported at its own line, no longer at the constant's declaration.
+- **Judged:** seven rows, r19 to r25, g++ 15.2's and clang++ 23's answers; the concepts selftest at the merged head, 27 cases, 0 not behaving. The 42 files of g++.dg that the last cure can reach, by --only: no verdict and no line moved.
+- **Read** by two who did not write it, the last two commits by the main session. **Not run:** g++.dg whole, the codegen record (the cures are the checker's alone, but for ?: of member pointers).
+- **Open, asked of the next branch:** whether generated code takes `f(N)` for f(int *) where g++ and clang++ take the other overload.
+
+## 2026-12-24 05:42 UTC: A second set of random Clojure programs, and a judge whose known differences cover one line each (clj-diff-2-1224)
+
+- Sixteen new families (`bin/core-kernel clojure-diff --more LO HI`; doc/core/SPEC.md §33.16), 16 more kept programs, 60 in all. Judged by the frozen JVM: 280 seeds on four roads and 1,000 on the evaluator, no fault left but the last digit of `Math/cbrt`, HotSpot's own, drawn no more.
+- The first set's seeds were one stream moved along by one, so its counts said little; mixed now, with a control. A program that loads on no road is unloaded, not equal; more than one in ten fails the run, with a control that fails by that bound and passes without it.
+- The review found four known differences wider than their fault. Each covers its own line now: char-as-number's and parameter-checked's lines whole, by program and road; return-mismatch-taken's whole text by hash; a general one only if the rest of the line is the same. 25 made-up rows hold it. It showed one program (s1396) passed under the wrong error; a new seed with a Character as a number is a fault until its line is read.
+- Found: the boxes in constants and an empty collection's metadata (cured apart); in stage 0's evaluator record-create-converted, return-mismatch-taken and symbol-metadata-live, cured with a new seed only.
+
+## 2026-12-24 05:45 UTC: Go's and Java's roads: three places that went on without a word (managed-silent-1224)
+
+- **Read for defaults taken in silence:** the lowerings, evaluators and emitters of Go and Java onto the core. Two wrong answers and one hidden refusal cured.
+- **Go:** `p.n = f()` with a nil p and `a[9] = f()` panicked before f ran, and `x op= f()` read x before f changed it. The place's own calls come first now, then the value, then the store with its checks, as gc does. The fault was in goi's builder (arbace/go/build.ae), so goi and the core had it alike; a program built by Arbace holds the cure from the next stage 0 on.
+- **Java:** `f(true ? 1 : "s")` was typed by its live branch and called f(Integer); by JLS 15.25.3 its type is both branches'. The analyzer (arbace/classes/analyze.ae) is the interpreter's, the core's and j2g's. Of 76,215 conditionals in the tree's Java forms 7 have a constant test, none an argument, so no overload of the JDK's changes by it.
+- **Java on the core:** a method, field or class not found at run time ends the run by name (`core-refused: not-found`, status 125), no longer as an exception that the program's own catch or finally could hide.
+- **Compared, old builder against new:** 493 of the 533 run programs of test/goi/essential.txt, 3,990 assignments; 102 differ, in 21 programs, each a store whose value holds a call (74), a receive (1), a division (13) or an allocation (14). The 24 programs that differ run equal with both.
+- **Known difference, named in GOI-SPEC §4.5:** in `x + f()` gc reads x after the call, goi and the core where it stands; the specification leaves it open.
+- **Checked:** `bin/j2g-check order`, 362 steps, 0 failures; the compile check of the four namespaces, 0 failed; each row fails on the base. **Not run:** goi-check, java-check, j2g-edge (the essential gate's), the order check with its controls. Read by a non-author. Built as recommended, not ruled by the user.
