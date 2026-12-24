@@ -7436,25 +7436,32 @@
                            (let [l (:loc n)] (if (and (:offset l) (:file l)) (assoc n :range {:begin l}) n)))
         true))))
 
+(defn- ool-args
+  "The arguments `forms` of a member's qualifier, resolved with the header's names `pnames` standing for the parameters `ps` of `id`, a
+  class template or a partial specialization of `t`, as they compare, however they are written; or nil."
+  [t ps id pnames forms]
+  (when (= (count pnames) (count ps))
+    (let [ss (bind-scope (:scope t) (mapv (fn [nm p] (assoc p :name nm)) pnames ps) nil id)]
+      (try (some-> (resolve-args ss t forms true) canonical unspelled) (catch arbace.lang.ExceptionInfo _ nil)))))
+
 (defn- ool-partial
   "The partial specialization of the class template `t` a member's qualifier names: its arguments `forms`, the header's names `pnames`
   standing for the partial's parameters, are the partial's ([temp.spec.partial.member]/1); or nil."
   [t pnames forms]
-  (first (for [pt (:partials t)
-               :when (= (count pnames) (count (:params pt)))
-               :let [ss (bind-scope (:scope t) (mapv (fn [nm p] (assoc p :name nm)) pnames (:params pt)) nil (:id pt))
-                     qa (try (resolve-args ss t forms true) (catch arbace.lang.ExceptionInfo _ nil))]
-               :when (and qa (= (canonical qa) (canonical (:args pt))))]
-           pt)))
+  (first (filter #(let [qa (ool-args t (:params %) (:id %) pnames forms)] (and qa (= qa (unspelled (canonical (:args %)))))) (:partials t))))
 
 (defn- ool-unmatched!
-  "cpp-headers-2-1224, the code generator: a qualifier whose arguments `forms` are not the head's parameters `pnames` and that names no
-  partial specialization (`pt` nil) is refused, its member not the primary template's."
+  "cpp-headers-2-1224, the code generator: a qualifier whose arguments `forms` are not the head's parameters `pnames`, written so or
+  resolved (`A<T, al<U>>` of `template <class T> using al = T`), and that names no partial specialization (`pt` nil) is refused, its
+  member not the primary template's."
   [t pt pnames forms cn qt]
   (when (and (nil? pt) (not (sema/checking?))
              (some (fn [f] (let [f (if (and (seq? f) (= 'pack-expand (first f))) (second f) f)]
                              (not (and (symbol? f) (some #{(str f)} (map str pnames))))))
-                   forms))
+                   forms)
+             (let [own (map (fn [nm p] (if (:pack p) (list 'pack-expand (symbol (str nm))) (symbol (str nm)))) pnames (:params t))
+                   qa (ool-args t (:params t) (:id t) pnames forms)]
+               (not (and qa (= qa (ool-args t (:params t) (:id t) pnames own))))))
     (fail :template "a member of " qt ", which is no partial specialization of " cn " declared before: " (pr-str forms))))
 
 (defn- ool-member-template!
