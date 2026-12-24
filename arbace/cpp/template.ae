@@ -6135,6 +6135,9 @@
             (when (:explicitlyDefaulted n) (upd-fn! fid assoc :defaulted true :ool-defaulted true))))
       :var (let [vid (some #(when (= (:name (sema/var* %)) (:name n)) %) (:statics c))]
              (when-not vid (fail :template "no static member " (:name n) " of " (:name t) " to define"))
+             ;; (cpp-arrays-picks-1224: not a member explicitly specialized before, [temp.expl.spec]/7: `template <> int A<long>::a[] = {1, 2, 3};`
+             ;; ahead of the template's definition had that one's initializer, as a function's above)
+             (when-not (:spec-member (sema/var* vid))
              ;; a definition without an initializer keeps the one the class gave (static const int x = 3; ... X<T>::x;)
              (upd-var! vid #(cond-> % (first (kids n)) (assoc :init (first (kids n)) :init-style (:init n) :def-scope s)
                                     ;; (cpp-def3, the checker: a constinit or constexpr member's error at its definition, where GCC
@@ -6149,7 +6152,7 @@
                  (when-let [dt (try (#'sema/complete-by-init (sema/resolve-type s (get-in n [:type :qualType])) n s) (catch arbace.lang.ExceptionInfo _ nil))]
                    (when (and (abi/arr? dt) (number? (:n dt))) (upd-var! vid assoc :ty dt)))))
              ;; (cpp-rt-own2: internal with its class, an instance's over a type of internal linkage too)
-             (upd-var! vid assoc :pending-def true :linkonce true :internal (boolean (or (:internal (:outer c)) (:internal (:scope c)))) :internal-l false :of-cls icid)))))
+             (upd-var! vid assoc :pending-def true :linkonce true :internal (boolean (or (:internal (:outer c)) (:internal (:scope c)))) :internal-l false :of-cls icid))))))
 
 (declare attach-member-template! ool-partial ool-unmatched!)
 
@@ -7228,7 +7231,12 @@
         ;; __handle_special_value<floating_type_float16_t>(...)` of a static template over an unnamed namespace's type, external before)
         _ (when (and (not (sema/checking?)) (not cid)
                      (or (= "static" (:storageClass (:pattern t))) (:internal (:scope t)) (internal-args? args)))
-            (upd-fn! fid assoc :internal true))]
+            (upd-fn! fid assoc :internal true))
+        ;; (cpp-silent-1224, a9a3's C1: GNU's error attribute of an explicit specialization's earlier declaration, kept by its
+        ;; definition, each declaration a function of its own here: `template <> int g<int>(int) __attribute__((error(...)));` then
+        ;; its definition, g++'s and clang's "call to 'g<int>' declared with attribute error"; before, the call taken)
+        _ (when-let [prev (and (not (sema/checking?)) (get-in (tmpl (:id t)) [:insts args]))]
+            (when (and (not= prev fid) (:error-attr (sema/fnd prev))) (upd-fn! fid assoc :error-attr true)))]
     (upd-fn! fid assoc :tinst {:tid (:id t) :args args :tsig (sym-sig t) :tn (tn-types t)} :keep-def-scope true
              ;; (cpp-read: an explicit specialization, no instantiation: sema's :cx-errored is an instantiation's alone)
              :cx-espec true)
@@ -7643,6 +7651,12 @@
                                (empty? (.get ^java.util.HashMap (:names (:scope c)) (:name n))) (empty? (:bases c)))
                       (fail :decl "no declaration matches '" (:name n) "' in '" (:name c) "'"))
                     (fail :template "no static member " (:name n)))]
+        ;; (cpp-arrays-picks-1224: with its own bound, `template <> int A<long>::a[] = {1, 2, 3, 4, 5}`, whatever the template's
+        ;; definition gave its other specializations, [temp.expl.spec]/14; it had been that one's, the elements cut)
+        (upd-var! vid assoc :spec-member true)
+        (when (and (first (kids n)) (abi/arr? (:ty (sema/var* vid))))
+          (when-let [dt (try (#'sema/complete-by-init (sema/resolve-type (:scope c) (get-in n [:type :qualType])) n (:scope c)) (catch arbace.lang.ExceptionInfo _ nil))]
+            (when (and (abi/arr? dt) (number? (:n dt))) (upd-var! vid assoc :ty dt))))
         (if (first (kids n))
           (do (upd-var! vid #(-> % (assoc :init (first (kids n)) :init-style (:init n) :def-scope scope :defined true :linkonce false
                                           ;; (cpp-rt-own: no longer the header's declaration without an initializer, extern)
@@ -9056,10 +9070,23 @@
               (when-let [[cn qt] (ool-qualifier (or (first (filter #(= "VarDecl" (:kind %)) (kids n))) n))]
                 (when-let [ot (try (ool-class-template scope cn qt) (catch arbace.lang.ExceptionInfo _ nil))] (ool-head-check! (tmpl ot) n))))
           pattern (first (filter #(#{"TypeAliasDecl" "VarDecl"} (:kind %)) (kids n)))
+          ;; (cpp-arrays-picks-1224: the definition of a variable template declared `extern` before, `template <class T> extern int v[];`,
+          ;; is that template's, [temp.pre] with [basic.link]/8: its specializations had been the declaration's, undefined and of
+          ;; unknown bound; the defaults of the declaration kept, [temp.param]/14)
+          ot (when (and (= :var tk) (#'sema/init-kid pattern))
+               (some #(when (and (= :tmpl (:e %)) (= :var (:tk %)))
+                        (let [t (tmpl (:id %))]
+                          (when (and (= "extern" (:storageClass (:pattern t))) (nil? (#'sema/init-kid (:pattern t)))
+                                     (= (map (juxt :kind :pack) (:params t)) (map (juxt :kind :pack) (tparams n))))
+                            t)))
+                     (.get ^java.util.HashMap (:names scope) (:name n))))
+          _ (when ot
+              (upd-tmpl! (:id ot) assoc :pattern pattern
+                         :params (mapv (fn [o p] (if (and (nil? (:default p)) (:default o)) (merge o (select-keys p [:name])) p)) (:params ot) (tparams n))))
           tid (next-id)]
-      (swap! *tmpls* assoc tid {:id tid :tk tk :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
-                                :pos (:_b n) :insts {} :constraint (:requiresClause n)})
-      (enter! scope (:name n) {:e :tmpl :tk tk :id tid :pos (long (or (:_b n) 0))})
+      (when-not ot (swap! *tmpls* assoc tid {:id tid :tk tk :name (:name n) :scope scope :path (:path scope) :params (tparams n) :pattern pattern
+                                :pos (:_b n) :insts {} :constraint (:requiresClause n)}))
+      (when-not ot (enter! scope (:name n) {:e :tmpl :tk tk :id tid :pos (long (or (:_b n) 0))}))
       ;; (cpp-sema-inst, the checker: [temp.inst]/3, a member alias template's declaration is instantiated with its class's
       ;; specialization: a template-id of its defining-type-id whose template is then an alias template, given a pack expansion
       ;; for a parameter that is no pack with no pack before it -- `using type = T<Y..., Z...>;` of T = C, `template <class X,
