@@ -89,7 +89,7 @@ for n in $names; do
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
   two=()
   if [ -f "$d/unit2/$n.cpp" ]; then
-    arbace_tool -m arbace.cpp.codegen gen "$d/unit2/$n.cpp" "$w/gen2" --std "$std" > "$w/gen2.log" 2>&1
+    cpp_gen gen "$d/unit2/$n.cpp" "$w/gen2" --std "$std" > "$w/gen2.log" 2>&1
     [ -f "$w/gen2/gen.c" ] || { bad "$n: no lowered C of its second unit ($(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen2.log" | tail -2 | tr '\n' ' '))"; continue; }
     two=("$w/gen2/gen.c")
   fi
