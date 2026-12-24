@@ -5168,3 +5168,20 @@ a wanted of which no part needs a given is deferred whole, as before.
 @Double` gave Int to `b`, since `a` occurs in no type (`h "2"` printed 2, GHC 2.0), in silence; `forall k (a :: k).` lost its `k`, and `forall {a} b.` took an
 argument for `a`. A signature's type carries what its explicit forall says of each binder (`sig-type`'s `:spec`); the elaborator and the kind check (haskell-kinds-2-1224)
 read it. An imported name's type has no such mark: a binder it does not use is skipped there, as before.
+
+**Right programs the new checks refused** (haskell-join-1224). lib-check on ghc-internal at 6fd71b32b9 found six modules worse than their record: Data.Type.Ord,
+Data.Dynamic, Data.Typeable, Data.Typeable.Internal, Generics, TypeError; small right programs beside GHC found more of the same kind. Rows: DataFamilyKinds,
+FamilyKinds, InstanceKinds, InstanceSigs, KindFixes, KindOfIndex, SameFieldForall; r94 is a conflict that stays refused.
+
+- *Kinds are arguments, and unwritten.* `Compare (a :: Natural) b` and `Compare (a :: Symbol) b` were a conflict, two such instances of a class one too. Two equations
+  of a family are compared when its declaration shows that no kind can vary, else only when every argument's kind is known in both and equal (`check-fam-insts!`, once
+  the module's kinds are inferred). The choice looks at the kinds written on a variable too, for a family's equation, an instance and a functional dependency
+  (`kinds-fit`): before the checks, the first equation was taken for any kind, in silence. Where the kinds are not known and the equations differ in them, the
+  application is stuck.
+- *A GADT match without a signature* is judged only in a binding that has none, and not where the index is a kind: there a meta can stay open because the elaborator
+  does not know a kind.
+- *Ambiguity*: a variable's kind is fixed with it (`fromSing :: Sing (a :: k) -> DemoteRep k`); a type with an `Unsatisfiable` constraint is not judged.
+- Bound names do not count when two types are compared (one field in two constructors, an instance signature); an instance signature's type families are reduced.
+- `type family Res :: k` and `data W :: k -> Type`: the result kind's variables are in scope, and the kind check reads a data declaration's result kind.
+
+lib-check has closures for ghc-internal alone: these checks have met no other package's modules.
