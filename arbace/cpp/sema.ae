@@ -2763,7 +2763,9 @@
     (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e))))
                              ;; (cpp-decl2, the checker: a base's member a using-declaration names is no declaration the class's
                              ;; own member redeclares: it hides it or overloads it, [namespace.udecl]/14, cx-udecl-hide!)
-                             (not (and (checking?) (:ucls e) (:cls f) (not= (:cls (fnd (:id e))) (:cls f))))
+                             ;; (cpp-headers-2-1224: the code generator's too, here and in cx-udecl-hide!: `using A::f; int f(int)` had given
+                             ;; A's f the body of B's)
+                             (not (and (:ucls e) (:cls f) (not= (:cls (fnd (:id e))) (:cls f))))
                              ;; (cpp-sema-rest, the checker: nor one a namespace's using-declaration introduced from another
                              ;; namespace, which that scope's declaration does not redeclare but conflicts with, [namespace.udecl]/11,
                              ;; unless both are one C function, [dcl.link]/6: overload/using2.C's `_exit (0)` then ambiguous)
@@ -2780,7 +2782,7 @@
   using-declaration brought in with the same name, parameter-type-list, cv- and ref-qualifiers and trailing requires-clause; one
   whose requires-clause differs stays a candidate beside it (cpp2a/concepts-memfun4.C's S<>{}.f(): ambiguous, CWG 2789)."
   [home f n]
-  (when (and (checking?) (:cls f))
+  (when (:cls f)
     (let [^java.util.HashMap m (:names home)
           k (:name f)
           rq (fn [x] (some-> (:trailingRequiresClause x) node-text (str/replace #"\s+" "")))]
@@ -3181,6 +3183,12 @@
 ;; explicit(!_S_convertible<U1&, U2&>()) pair(pair<U1, U2>&)` had counted explicit, unevaluated, so 15bd7412c's copy-initialization
 ;; dropped it for `auto [x, y] = p;` and took the trivial copy for clang's _ZNSt4pairIilEC2IilQ...ERS_IT_T0_E)
 (def ^:dynamic *explicit-spec-of* nil)
+;; (cpp-headers-2-1224: [the pattern, the scope its operand is judged in], when that is the text of a declaration with other parameter names)
+(def ^:dynamic *explicit-scope* nil)
+
+(defn- explicit-scope [n scope]
+  (let [[p s] *explicit-scope*] (if (and s (identical? p n)) s scope)))
+
 ;; (and an operand still not evaluated after the substitution: explicit, as before, and counted {text n}, gen-one's
 ;; OUT/explicit.tsv, so that the gap is seen)
 (def ^:dynamic *explicit-unknown* nil)
@@ -3690,9 +3698,9 @@
            :inline (boolean (or (:inline n) (:constexpr n) (:_consteval n) (and cid (= scope home) (or body (:explicitlyDefaulted n)))))
            :path (:path home)
            :scope home
-           :explicit (explicit-spec scope (or (:cx-explicit-text n) (node-text n)) (and (not (checking?)) (some? n) (identical? n *explicit-spec-of*)))
+           :explicit (explicit-spec (explicit-scope n scope) (or (:cx-explicit-text n) (node-text n)) (and (not (checking?)) (some? n) (identical? n *explicit-spec-of*)))
            ;; (queue 497, the checker: whether that is the program's value, not the slice's default)
-           :explicit-sure (or (not (checking?)) (second (explicit-spec* scope (or (:cx-explicit-text n) (node-text n)))))
+           :explicit-sure (or (not (checking?)) (second (explicit-spec* (explicit-scope n scope) (or (:cx-explicit-text n) (node-text n)))))
            ;; (cpp-int4: the explicit-specifier's constant expression judged once, at the declaration, reported and kept)
            :cx-explicit-checked (when (checking?) (cx-explicit-spec-check! scope n) nil)
            :defaulted (when (:explicitlyDefaulted n) true) :deleted (boolean (:explicitlyDeleted n))
@@ -6007,14 +6015,18 @@
                                                        (.get ^java.util.HashMap (:names scope) (last parts)))))))
                           ;; (cpp-decl2, the checker: a base member hidden by the class's own declared before the using-declaration,
                           ;; [namespace.udecl]/14, cx-udecl-hide!'s rule in the other order)
-                          :when (not (and (checking?) (:cls scope) (= :fn (:e e))
+                          :when (not (and (:cls scope) (= :fn (:e e))
                                           (let [g (fnd (:id e))
                                                 rq (fn [x] (some-> (:trailingRequiresClause x) node-text (str/replace #"\s+" "")))]
                                             (and g (some (fn [o] (and (= :fn (:e o)) (not (:ucls o))
                                                                       (let [h (fnd (:id o))]
                                                                         (and h (= (:cls h) (:cls scope)) (not= (:cls g) (:cls h))
                                                                              (same-sig? g h) (= (rq (:node g)) (rq (:node h)))))))
-                                                         (.get ^java.util.HashMap (:names scope) (last parts)))))))]
+                                                         (.get ^java.util.HashMap (:names scope) (last parts)))))))
+                          ;; (cpp-headers-2-1224: and a base's member function template the class's own hides)
+                          :when (not (and (:cls scope) (= :tmpl (:e e)) (= :fn (:tk e)) (:same-tmpl? @hooks)
+                                          (some #(and (= :tmpl (:e %)) (= :fn (:tk %)) (not (:tucls %)) (not= (:id e) (:id %)) ((:same-tmpl? @hooks) (:id e) (:id %)))
+                                                (.get ^java.util.HashMap (:names scope) (last parts)))))]
                     (enter! scope (if (and cpk (= :fn (:e e))) (:name (fnd (:id e))) (last parts)) (cond-> (assoc e :pos (long (or (:_b n) 0)))
                                                              (and (checking?) (:cls scope) (#{:enumerator :type :field} (:e e)))
                                                              (assoc :ucls (:cls scope) :uaccess (or *member-access* :public))
@@ -6023,8 +6035,8 @@
                                                              ;; (cpp-rt-own3, DECISION 510-1 (a): and the code generator's, for queue 510's
                                                              ;; implicit object parameter of a using-declared member)
                                                              ;; (cpp-shared-ptr-1223: and a member function template's)
-                                                             (and (:cls scope) (or (and (= :fn (:e e)) (:cls (fnd (:id e))))
-                                                                                   (and (not (checking?)) (= :tmpl (:e e)) (= :fn (:tk e)))))
+                                                             (and (:cls scope) (= :tmpl (:e e)) (= :fn (:tk e))) (assoc :tucls (:cls scope))
+                                                             (and (:cls scope) (= :fn (:e e)) (:cls (fnd (:id e))))
                                                              (assoc :ucls (:cls scope) :uaccess (or *member-access* :public))
                                                              ;; (queue 602: a namespace's or a block's synonym marked, declare-fn!'s rule)
                                                              (and (checking?) (not (:cls scope)) (or (#{:fn :var :type} (:e e)) (and (= :tmpl (:e e)) (= :fn (:tk e)))))
@@ -11443,9 +11455,8 @@
                                     (when (and (not= oid (:cls f)) (abi/derived-from? oid (:cls f)))
                                       ;; (cpp-shared-ptr-1223: a specialization by its template: an overload set of `[](auto)` and
                                       ;; `[](double)`, `using F::operator()...`, had been ambiguous, the template taken for its base's)
-                                      (some (fn [[_ e]] (when (or (and (= :fn (:e e)) (= cid (:id e)))
-                                                                  (and (= :tmpl (:e e)) (:tinst f) (= (:id e) (:tid (:tinst f)))))
-                                                          (:ucls e)))
+                                      (some (fn [[_ e]] (cond (and (= :fn (:e e)) (= cid (:id e))) (:ucls e)
+                                                              (and (= :tmpl (:e e)) (:tinst f) (= (:id e) (:tid (:tinst f)))) (:tucls e)))
                                             (class-lookup oid (:name f))))))
                            _ (when (and ucls (System/getenv "CPP_UCLS_TRACE")) (binding [*out* *err*] (println "ucls" (:name f) (:name (abi/cls ucls)) (:name (abi/cls (:cls f))))))
                            oc (let [oid (when (and oc obj (:cls f) (not (:static f)) (not= :ctor (:kind f))) (class-id (:ty obj)))
@@ -11784,7 +11795,7 @@
                                            ;; default argument, in the declaration, not at the call that uses it ([dcl.fct.default]/5:
                                            ;; its names bound and its semantic constraints checked where it appears); its conversion to
                                            ;; the parameter's type still the call's: parse/crash40.C)
-                                           (try (analyze (assoc ctx :scope (if (and (:tinst f) (:def-scope f) (not (checking?))) (:def-scope f) (:scope f))) d)
+                                           (try (analyze (assoc ctx :scope (or (:cx/scope (meta d)) (if (and (:tinst f) (:def-scope f) (not (checking?))) (:def-scope f) (:scope f)))) d)
                                                 (catch arbace.lang.ExceptionInfo x
                                                   (let [xd (ex-data x)]
                                                     (if (and (checking?) (:codegen/refused xd) (nil? (:cx/node xd)) (map? d) (not (header-node? d))
@@ -12711,7 +12722,8 @@
       (let [r (or (when-not (checking?)
                     ;; (cpp-diff-1223, the code generator: the converting constructors alone, [over.match.copy]/1.1; none of them
                     ;; viable, as before)
-                    (when (some #(let [f (fnd %)] (and (:explicit f) (:explicit-sure f))) (ctor-candidates id))
+                    ;; (cpp-headers-2-1224: and where a constructor template may be the explicit one: `B b = &i` of `B(T)` and `explicit B(T *)`)
+                    (when (or (seq (:ctor-tmpls (abi/cls id))) (some #(let [f (fnd %)] (and (:explicit f) (:explicit-sure f))) (ctor-candidates id)))
                       (try (binding [*copy-init-ctors* true] (ctor-init id args ctx))
                            (catch arbace.lang.ExceptionInfo x (when-not (re-find #"no viable function" (str (.getMessage x))) (throw x))))))
                   (ctor-init id args ctx))]
@@ -17770,6 +17782,15 @@
                                                       :_tcargs (str/includes? (:_invtc p) "<") :_tctext (:_invtc p)))))
         trm (re-matcher #"->\s*(.+?)\s*$" head)
         tr (when (.find trm) (.group trm 1))
+        ;; (cpp-headers-2-1224: without the requires-clause after it, `-> int requires true`, "int requires true" no type and the call
+        ;; operator dropped out: its keyword the first outside brackets)
+        tr (if (and tr (:trc glam))
+             (let [m (re-matcher #"\brequires\b" tr)
+                   open? (fn [t] (not (zero? (reduce + 0 (map #(case % (\( \[ \{) 1 (\) \] \}) -1 0) t)))))]
+               (loop [] (cond (not (.find m)) tr
+                              (open? (subs tr 0 (.start m))) (recur)
+                              :else (str/trimr (subs tr 0 (.start m))))))
+             tr)
         ;; (cpp-read-tail5, the checker: where the trailing return type begins, the place of a substitution failure in it, template.ae's
         ;; cx-explain-node: cpp1y/lambda-generic-ice5.C's `Void<(decltype(of_type_X)::foo(f), 0)>`)
         tr-loc (when (and tr (checking?) (get-in n [:range :begin :offset]))
