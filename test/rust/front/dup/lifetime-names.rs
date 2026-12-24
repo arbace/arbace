@@ -495,3 +495,14 @@ fn u<'static, 'static>() {} fn main() {} //~ E0403 E0262
 // rf: fault rf-lifetime-params
 #![allow(warnings)]
 fn u<'static, 'static>() {} fn main() {} //~ E0403
+//# lt-x-e0106-assoc-path
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S<'a>(&'a i32); trait T { type A; } impl T for i32 { type A = S; } fn main() { } //~ E0106
+//# fault-rf-unnamed-e0106-assoc-path
+// rf: bodies
+// rf: lines
+// rf: fault rf-unnamed
+#![allow(warnings)]
+struct S<'a>(&'a i32); trait T { type A; } impl T for i32 { type A = S; } fn main() { }
