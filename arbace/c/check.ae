@@ -1653,9 +1653,26 @@
       (incomplete-type? t) (do (err! (str "array type has incomplete element type '" (tstr t) "'")) t-invalid)
       :else el)))
 
+(def ^:private builtin-keywords
+  "gcc's __builtin_ names that are keywords in C (gcc/c-family/c-common.cc's c_common_reswords at gcc-15.2.0, __builtin_c23_va_start in C23
+  alone): no name of a program's."
+  (into #{"__builtin_assoc_barrier" "__builtin_call_with_static_chain" "__builtin_choose_expr" "__builtin_complex" "__builtin_convertvector"
+          "__builtin_counted_by_ref" "__builtin_has_attribute" "__builtin_offsetof" "__builtin_shuffle" "__builtin_shufflevector" "__builtin_tgmath"
+          "__builtin_types_compatible_p" "__builtin_va_arg"}
+        (map #(str "__builtin_stdc_" %))
+        ["bit_ceil" "bit_floor" "bit_width" "count_ones" "count_zeros" "first_leading_one" "first_leading_zero" "first_trailing_one"
+         "first_trailing_zero" "has_single_bit" "leading_ones" "leading_zeros" "rotate_left" "rotate_right" "trailing_ones" "trailing_zeros"]))
+
+(defn- keyword-name!
+  "gcc's error of a declared name that is one of its keywords, `what` it names: nil an object, function, member or typedef, :param, :enum."
+  [n what]
+  (when (and n (or (contains? builtin-keywords n) (and (= n "__builtin_c23_va_start") (c23?))))
+    (err! (str "expected " (case what :param "';', ',' or ')'" :enum "identifier" "identifier or '('") " before '" n "'"))))
+
 (defn- param-once!
   "gcc's error of a parameter named nm where its list, the top scope, names one so already (6.7.1p3)."
   [nm line]
+  (binding [*line* (or line *line*)] (keyword-name! nm :param))
   (when (= :obj (:kind (.get ^HashMap (:ord (top-scope)) nm)))
     (binding [*line* (or line *line*)] (err! (str "redefinition of parameter '" nm "'")))))
 
@@ -1916,7 +1933,7 @@
   (let [seen (HashSet.)]
     (letfn [(walk [ms ln]
               (doseq [m ms :let [n (:name m) t (unq (:t m)) ln (or ln (:line (meta m)) *line*)]]
-                (cond n (when-not (.add seen n) (binding [*line* ln] (err! (str "duplicate member '" n "'"))))
+                (cond n (binding [*line* ln] (keyword-name! n nil) (when-not (.add seen n) (err! (str "duplicate member '" n "'"))))
                       (and (record-type? t) (:rec t)) (walk (.get ^HashMap (:rec t) :members) ln))))]
       (walk ms nil))))
 
@@ -2237,6 +2254,7 @@
               (ann! (str "n " nm " " (if (some? v) v "?")))
               ;; a constant a repeated definition repeats is the same declaration (C23 6.7.3.3)
               (when-not (and redef (not nested-under) (not (.get r :nested-seen)) (let [oc (.get redef :consts)] (and (contains? oc nm) (= (get oc nm) v))))
+                (binding [*line* line0] (keyword-name! nm :enum))
                 ;; item 374 (decision 86, gcc 15.2's answer data/885u k32, line 2): an enumerator the same C block declares
                 ;; already, after a statement too (block-entry), but where the enumeration's tag is the block's already (a C23
                 ;; repeated definition: the base's reading)
@@ -6071,6 +6089,7 @@
   "A declared object or function: entered in its scope, its d annotation written."
   [^String n t m kind init param]
   (when (or (= n "_Bool") (and (= n "bool") (c23?))) (err! (str "'" n "' cannot be used here")))
+  (when-not param (keyword-name! n nil)) ; (a parameter's: params-of)
   (when (:c/bad-specs m) (err! (bad-specs-msg m)))
   (let [t (if param (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t) t) ; a parameter's adjusted type (6.7.7.4)
         fn? (= :fn (:k (unq t)))
@@ -7093,6 +7112,7 @@
     ;; handler takes a TYPE_DECL's type); on any other type gcc ignores it with a warning, and so does ci
     (when (#{:struct :union} (:k (unq t))) (sso-attr! (decl-attr-items m)))
     (when (:c/bad-specs m) (err! (bad-specs-msg (assoc m :c/typedef true))))
+    (keyword-name! n nil)
     (when (or (= n "_Bool") (and (= n "bool") (c23?))) (err! (str "'" n "' cannot be defined via 'typedef'")))
     (let [prev (.get ^HashMap (:ord (top-scope)) n)]
       (when (and prev (= :typedef (:kind prev)) (not (type-eq (:t prev) t)))
