@@ -16923,7 +16923,7 @@ different, 44 refused; 421 functions entered, 0 refused by the loader; 3,699 ste
 | importer-types | an exported function's type read with the importer's numbers (F2) | more#49 to 52 |
 | self-type | a type's reference to itself followed (F3) | more#47, 49 to 56 |
 | any-ref | an imported table's or global's reference type not compared (F5) | more#53, 54 |
-| wrap-64 | a 64-bit address's bound by a sum | more#23, 27 |
+| wrap-64 | a 64-bit address's bound by a sum; its store at -8 lands in the memory's own object, below its storage (the page shift) | more#23, 27, 33 to 35 |
 | low-32 | a 64-bit address cut to 32 bits | more#24 |
 
 No row of the four scripts may be refused, and no function left to the evaluator. The native run of wasm-flat-more.wast may leave at
