@@ -2397,12 +2397,12 @@
 
 (defn translate-if-instance [node ctx]
   (if (record-pattern? (:pattern node))
-    (let [x (hoist-value (expr (:expr node)))
+    (let [x (in-temporary (expr (:expr node)))
           ok (declare-pattern! (:pattern node) (:x x) (:t x))
           then (with-block #(translate-ctx (:then node) ctx))
           else (with-block #(translate-ctx (:else node) ctx))]
       (emit! (list 'if ok (cons 'do then) (cons 'do else))))
-  (let [x (hoist-value (expr (:expr node)))
+  (let [x (in-temporary (expr (:expr node)))
         ;; the null constant's temporary, which the test (false) does not read: gc's declared
         ;; and not used (x instanceof T t with x null; doc/classes/JAVA-CONFORMANCE-SURVEY.md, JC2)
         _ (when (and (= :null (:t x)) (symbol? (:x x))) (emit! (list 'set! '_ (:x x))))
@@ -2754,9 +2754,14 @@
     ;; from a type that is not a wrapper (a generic T): the value's own wrapper unboxed and
     ;; widened, LambdaMetafactory's return conversion (a Short as an int: the interpreter's
     ;; value-convert; MethodReferenceGenericTarget, JCS118 (a), "As built: JC4c")
-    (and (t/prim? to) (not= "Z" to) (nil? (t/unbox-of from)) (not (m/assignable? from (str "L" (t/box-of to) ";"))))
+    ;; (a Number's: a Character throws ClassCastException, Map<String, Character>'s m::get as a ToIntFunction)
+    (and (t/prim? to) (not (#{"Z" "C"} to)) (nil? (t/unbox-of from)) (not (m/assignable? from (str "L" (t/box-of to) ";"))))
     (list (list 'inst (jsym "J2g_UnboxWiden") (gotype to)) (jsym (str "Prim_" (t/prim-desc->name to)))
-          (class-val (str "L" (t/box-of to) ";")) (coerce x from "Ljava/lang/Object;" false))
+          (class-val (str "L" (t/box-of to) ";"))
+          (coerce (convert-ref-or-prim x from "Ljava/lang/Number;") "Ljava/lang/Number;" "Ljava/lang/Object;" false))
+    ;; from another wrapper (Integer to a long): unboxed, then widened
+    (and (t/prim? to) (not= to (get t/unbox-of from to)))
+    (let [w (t/unbox-of from)] (prim-convert (convert-ref-or-prim x from w) w to))
     (t/prim? to) (let [w (str "L" (t/box-of to) ";")
                        cx (if (m/assignable? from w) x (list (csym (t/box-of to) "_Cast") (coerce x from "Ljava/lang/Object;" false)))]
                    (:x (convert-val {:from w :to to :expr {:op ::go :x cx :t w}})))
@@ -2933,13 +2938,19 @@
                                               (:java-line node) with-line))
                                 x))))
         [mps mr] (t/parse-method-desc (:desc node))
+        [ips] (t/parse-method-desc (:inst-desc node))
         psyms (vec (for [i (range (count ps))] (fresh (str "p" i))))
+        ;; an argument by the reference's own type (LambdaMetafactory's dynamic method type): a wrapper of a generic
+        ;; parameter, erased here, first cast to it, then unboxed and widened (a Character to an int)
+        arg (fn [p sp ip md] (if (and (t/prim? md) (t/unbox-of ip) (not= sp ip))
+                               (convert-ref-or-prim (convert-ref-or-prim p sp ip) ip md)
+                               (convert-ref-or-prim p sp md)))
         owner (:owner node)
         base (if (#{:bound :unbound} kind) (m/vbase owner (:name node) (:desc node)) (nm/method-base (:name node) (:desc node)))
         callf (fn []
                 (let [args (case kind
-                             :unbound (map (fn [p sp md] (convert-ref-or-prim p sp md)) (rest psyms) (rest ps) mps)
-                             (map (fn [p sp md] (convert-ref-or-prim p sp md)) psyms ps mps))]
+                             :unbound (map arg (rest psyms) (rest ps) (rest ips) mps)
+                             (map arg psyms ps ips mps))]
                   (case kind
                     :static (apply list (m/class-sym (pkg) owner (str "_" base)) args)
                     :new (let [real (m/ctor-real-desc owner (:desc node))]

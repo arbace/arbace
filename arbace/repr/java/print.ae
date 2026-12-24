@@ -1797,7 +1797,14 @@
   "The candidates of a constructor's call with `args` in class `bin` (nil unknown): the pin of metadata `m`, else by arity."
   [env m bin args]
   (let [cands (when bin (ctor-cands bin (count args)))]
-    (if-let [pins (:param-tags m)] (pin-cands (mapv #(erase (:scope env) %) pins) cands) cands)))
+    (if-let [pins (:param-tags m)]
+      (let [ps (mapv #(erase (:scope env) %) pins)
+            ;; an enum constant's and an anonymous class's arguments stand for a variable arity's array one by one: each its element
+            spread? (and (some #(and (= ps (:ps %)) (:varargs? %)) cands)
+                         (not (and (= (count args) (count ps))
+                                   (or (nil? (last args)) (some-> (type-of env (last args)) (str/ends-with? "[]"))))))]
+        (cond->> (pin-cands ps cands) spread? (mapv #(assoc % :varargs? true))))
+      cands)))
 
 (defn- meta-tag
   "The :tag of form `x`'s metadata (a hint or cast in code), or nil."
@@ -2510,6 +2517,27 @@
     (vector? x) (let [y (mapv #(subst m %) x)] (if (meta x) (with-meta y (meta x)) y))
     :else x))
 
+;; The converter's holders (convert.ae's flow-tests; java-refs-1224): the value a loop's condition or a case's guard tests by a
+;; pattern, kept for the test made again around the statements its variables reach, (let [^:mutable held-1 nil] (loop [] (if-instance
+;; [^String s (set! held-1 (next))] nil (do ... (recur)))) (if-instance [^String s held-1] REST (throw (MatchException. nil nil)))).
+(defn- held? [x] (and (symbol? x) (nil? (namespace x)) (some? (re-matches #"held-\d+" (name x)))))
+
+(defn- unheld
+  "Form `x` without the converter's holders: no binding, the value tested where it was kept; the tests made again keep the name."
+  [x]
+  (let [keep-meta (fn [y] (if (meta x) (with-meta y (merge (meta x) (meta y))) y))]
+    (cond
+      (and (is? x 'set!) (held? (second x))) (unheld (nth x 2))
+      (and (is? x 'let) (vector? (second x)) (some held? (take-nth 2 (second x))))
+      (let [bv (vec (mapcat (fn [[s i]] (when-not (held? s) [s (unheld i)])) (partition 2 (second x))))
+            body (map unheld (drop 2 x))]
+        (cond (seq bv) (keep-meta (apply list (first x) (with-meta bv (meta (second x))) body))
+              (next body) (keep-meta (apply list 'do body))
+              :else (first body)))
+      (seq? x) (let [ys (map unheld x)] (if (every? true? (map identical? x ys)) x (keep-meta (apply list ys))))
+      (vector? x) (let [ys (mapv unheld x)] (if (every? true? (map identical? x ys)) x (keep-meta ys)))
+      :else x)))
+
 (defn- expand-temps
   "The form a let of temporaries stands for, as a pseudo-form the expression printer knows,
   or nil: postfix increments (:postfix place op), compound assignments on places with an
@@ -2925,7 +2953,7 @@
 
 (defn fold-cond
   "The condition with patterns test form `x` expands, folded back: {:expr :t :e} (the condition, its
-  leaves), or nil. `kind` :stmt (an if statement: kept when it holds a || or a ! inside it, which
+  leaves), or nil. `kind` :loop (a loop's condition, two tests or more), :stmt (an if statement: kept when it holds a || or a ! inside it, which
   and-chain does not fold) or :value (a ?: or a pattern value: kept when it has two tests or more);
   `fixed-e`, the else leaf when known (a once label's (do))."
   [env x kind & [fixed-e]]
@@ -2956,7 +2984,9 @@
                       (let [ms (distinct (map fold-norm (walk x)))]
                         (when (= 1 (count ms)) (first ms)))))
             accept? (fn [ex]
-                      (if (= kind :stmt)
+                      (case kind
+                        :loop true
+                        :stmt
                         (or (pos? (fold-count :or ex))
                             (pos? (fold-count :not (if (= :not (first ex)) (second ex) ex))))
                         (not (or (= :atom (first ex)) (and (= :not (first ex)) (= :atom (first (second ex))))))))
@@ -3003,6 +3033,15 @@
     :or (let [l (fold-text env (nth x 1)) r (fold-text (:fenv l) (nth x 2))]
           {:p P-OR :t (str (wrap [(:p l) (:t l)] P-OR) " || " (wrap [(:p r) (:t r)] (inc P-OR)))
            :tenv env :fenv (:fenv r)})))
+
+(defn- fold-not
+  "Condition `x` negated, its negation at the tests: !(a && b) as !a || !b."
+  [x]
+  (case (first x)
+    :atom [:not x]
+    :not (second x)
+    :and [:or (fold-not (nth x 1)) (fold-not (nth x 2))]
+    :or [:and (fold-not (nth x 1)) (fold-not (nth x 2))]))
 
 (defn- fold-value
   "A conditional value with patterns folded (fold-cond :value): {:text [p t]} for && and || (a leaf
@@ -3646,6 +3685,20 @@
     "java.lang.Object"
     :else (or (type-of env init) (object-method-jtype init))))
 
+(defn- type-args
+  "The type arguments that constructor call `x` writes, new ArrayList<String>()."
+  [x]
+  (when (seq? x) (seq (:type-args (meta (first x))))))
+
+(defn- for-each-use?
+  "Is local `s` the collection of a for-each in `forms`, or the receiver of the call that gives it, the element's type not Object
+  (which a raw collection's would be: for (String e : m.keySet()))?"
+  [s forms]
+  (letfn [(root [c] (if (and (seq? c) (symbol? (first c)) (str/starts-with? (name (first c)) ".")) (recur (second c)) c))]
+    (boolean (some (fn [x] (and (is? x 'for-each) (vector? (second x))
+                                (let [[b c] (second x)] (and (tag-of b) (= s (root c))))))
+                   (tree-seq coll? seq forms)))))
+
 (defn- local-type-text
   "The declared type of a local binding `s` with initializer `init`: its tag, else what an
   untagged binding means (SPEC §5.3), var when the printer cannot tell."
@@ -3662,6 +3715,8 @@
        :else
        (let [jt (untagged-jtype env init)]
          (cond
+           ;; a for-each over it, or over a call on it, whose elements have a type: var too, the constructor's type arguments kept
+           (and (type-args init) (for-each-use? s scope-forms)) "var"
            (and jt (not (seq (:tparams (get *decls* jt))))) (jtype-text (:scope env) jt)
            ;; a generic class: Java declared it raw (the same erasure), or with var (javac's
            ;; type arguments); var when lambdas passed to its methods need its types, else
@@ -3748,18 +3803,30 @@
                      (and (is? s 'set!) (= v (nth s 2)) (symbol? (second s)) (nil? (namespace (second s))))))
         (subst {v [:postfix-of v nxt]} s)))))
 
-(defn- escaping-binding
-  "The name of the pattern binding that loop statement `x` introduces into the statements after
-  it (Java's while (!(o instanceof T t)) {...} and do {...} while (!(o instanceof T t))), or nil."
+(defn- pattern-names
+  "The names of the variables that pattern form `p` binds."
+  [p]
+  (cond (symbol? p) (when-not (= "_" (name p)) [(name p)])
+        (seq? p) (mapcat pattern-names (rest p))
+        :else nil))
+
+(defn- escaping-bindings
+  "The names of the pattern variables that loop statement `x`, a label's or a for's too, introduces into the statements after it
+  (Java's while (!(o instanceof T t)) {...} and do {...} while (!(o instanceof T t))): those of the tests that hold where it ends."
   [x]
-  (when (and (is? x 'loop) (= [] (second x)))
+  (cond
+    (and (is? x 'label) (= 3 (count x))) (escaping-bindings (nth x 2))
+    (and (is? x 'let) (= 3 (count x)) (is? (nth x 2) 'loop)) (escaping-bindings (nth x 2))
+    (and (is? x 'loop) (= [] (second x)))
     (let [l (last x)
-          p (cond
-              (and (= 3 (count x)) (is? l 'if-instance) (= 4 (count l)) (nil? (nth l 2))) (first (second l))
-              (and (is? l 'when-not) (= 3 (count l)) (= '(recur) (nth l 2)) (is? (second l) 'if-instance)
-                   (= [true false] (drop 2 (second l))))
-              (first (second (second l))))]
-      (when (and (symbol? p) (nil? (namespace p))) (name p)))))
+          at (fn at [end? f ns]
+               (if (end? f)
+                 ns
+                 (when-let [[c a b inst?] (fold-view f)]
+                   (concat (at end? a (if inst? (concat (pattern-names (first c)) ns) ns)) (at end? b ns)))))]
+      (cond (and (is? l 'when-not) (= 3 (count l)) (= '(recur) (nth l 2))) (at true? (second l) nil)
+            (= 3 (count x)) (at nil? l nil)))
+    :else nil))
 
 (defn- binds-name?
   "Does form `x` bind a local or pattern variable named `n` anywhere?"
@@ -3773,28 +3840,55 @@
     (vector? x) (some #(binds-name? % n) x)
     :else false))
 
+(defn- retest?
+  "Is `x` the converter's test again of pattern variables already in Java's flow scope, `ns` their names (a loop's condition when
+  false, a case's guard: JLS 6.3; its else unreachable)?"
+  [x ns]
+  (and (is? x 'if-instance) (vector? (second x)) (is? (nth x 3 nil) 'throw) (is? (second (nth x 3 nil)) 'MatchException.)
+       (let [ps (pattern-names (first (second x)))] (and (seq ps) (every? (set ns) ps)))))
+
 (defn- binding-blocks
-  "Statements `xs` with a loop whose pattern binding escapes into the statements after it grouped
-  with them in a block of their own, [::block forms] (the source's block, which the forms do not
-  keep), when a later statement binds that name again."
+  "Statements `xs`, a loop whose pattern variables are in scope past it grouped with the statements they reach: the tests made
+  again around those (retest?) as [::flow [PATTERN ...] FORMS], their code alone with the variables in scope; with the loop in a
+  block of their own, [::block forms] (the source's block, which the forms do not keep), when statements follow the tests or a
+  later one binds such a name again."
   [xs]
-  (loop [i 0 out [] xs xs]
+  (loop [i 0 out []]
     (if (>= i (count xs))
       out
-      (let [n (escaping-binding (xs i))
-            ;; the converter's test again of the loop's binding after it (JC5: the rest in an
-            ;; if-instance of the same test, its else the unreachable MatchException): its code
-            ;; alone, the binding being in Java's flow scope after the loop (PrintSyntax)
-            retest? (fn [x] (and n (is? x 'if-instance) (vector? (second x)) (symbol? (first (second x)))
-                                 (= n (name (first (second x)))) (is? (nth x 3 nil) 'throw)
-                                 (is? (second (nth x 3 nil)) 'MatchException.)))
-            xs (if (and n (< (inc i) (count xs)) (retest? (xs (inc i))))
-                 (vec (concat (subvec xs 0 (inc i)) (forms-of (nth (xs (inc i)) 2)) (subvec xs (+ i 2))))
-                 xs)
-            j (when n (first (filter #(binds-name? (xs %) n) (range (inc i) (count xs)))))]
-        (if j
-          (recur j (conj out [::block (subvec xs i j)]) xs)
-          (recur (inc i) (conj out (xs i)) xs))))))
+      (let [ns (seq (escaping-bindings (xs i)))
+            nxt (when (< (inc i) (count xs)) (xs (inc i)))]
+        (if (and ns nxt (retest? nxt ns))
+          (let [[ps f] (loop [ps [] f nxt] (if (retest? f ns) (recur (conj ps (first (second f))) (nth f 2)) [ps f]))
+                fl [::flow ps (forms-of f)]]
+            (let [l (xs i)
+                  ;; a for's own variable around the loop: a for statement, the variables in scope past it (for-flow-lines)
+                  g (cond (is? l 'let) [[::for (second l) (nth l 2) fl]]
+                          (and (is? l 'label) (is? (nth l 2) 'let))
+                          (let [[_ bv lp] (nth l 2)] [[::for bv (list 'label (second l) lp) fl]])
+                          :else [l fl])]
+              (if (= (+ i 2) (count xs))
+                (into out g)
+                (recur (+ i 2) (conj out [::block g])))))
+          (let [j (when ns (first (filter (fn [k] (some #(binds-name? (xs k) %) ns)) (range (inc i) (count xs)))))]
+            (if j
+              (recur j (conj out [::block (subvec xs i j)]))
+              (recur (inc i) (conj out (xs i))))))))))
+
+(declare body-lines let-decls)
+
+(defn- for-flow-lines
+  "[::for BINDINGS LOOP FLOW]: a for whose condition's pattern variables the statements after it use, for (int i = 0; !(o instanceof T
+  t); ) { ... } and FLOW; with more than one declaration, a block that holds them all."
+  [env [_ bv lp fl] ctx]
+  (let [[dl env1] (let-decls env bv [lp])
+        ll (vec (st env1 lp :stmt))
+        k (first (keep-indexed (fn [k l] (when (re-find #"^(while|for) \(" l) k)) (take 2 ll)))
+        [_ w c] (when k (re-matches #"(?s)(while|for) \((.*)\) \{" (ll k)))]
+    (if (and c (= 1 (count dl)) (or (= w "while") (str/starts-with? c "; ")))
+      (into (assoc ll k (str "for (" (first dl) (if (= w "while") (str " " c "; ") (subs c 1)) ") {"))
+            (body-lines env [fl] ctx))
+      (block "" (vec (concat dl ll (body-lines env1 [fl] ctx)))))))
 
 (defn body-lines
   "The forms `xs` as statements, the last one in `ctx`; `more?`: more statements follow them."
@@ -3809,15 +3903,18 @@
                  (recur (+ i 2) (conj out (fold-increment env (xs i) (xs (inc i)))))
                  :else (recur (inc i) (conj out (xs i)))))
              xs)
-        xs (binding-blocks xs)
+        xs (if (some #(and (vector? %) (#{::flow ::for} (first %))) xs) xs (binding-blocks xs))
         n (count xs)]
     (vec (mapcat (fn [i x]
                    (let [last? (and (= i (dec n)) (not more?))
-                         lines (if (and (vector? x) (= ::block (first x)))
-                                 (block "" (body-lines env (second x) :stmt true))
-                                 (st env x (if last? ctx :stmt)))]
+                         lines (cond
+                                 (and (vector? x) (= ::block (first x))) (block "" (body-lines env (second x) :stmt true))
+                                 (and (vector? x) (= ::flow (first x)))
+                                 (body-lines (reduce (fn [e p] (:env (pattern-text e p))) env (second x)) (nth x 2) (if last? ctx :stmt) (not last?))
+                                 (and (vector? x) (= ::for (first x))) (for-flow-lines env x (if last? ctx :stmt))
+                                 :else (st env x (if last? ctx :stmt)))]
                      (cond
-                       (and (vector? x) (= ::block (first x))) lines
+                       (and (vector? x) (#{::block ::flow ::for} (first x))) lines
                        ;; a let or letclass followed by more statements gets its own block, as
                        ;; Java's block scoping wants
                        (and (not last?) (or (is? x 'let) (is? x 'letclass)) (> (count lines) 0)
@@ -4071,8 +4168,7 @@
         (if-else-lines head (st env a ctx) (when b? (st env b ctx))))))))
 
 (defn- if-instance-lines [env [_ [pat x] a b] ctx]
-  (if (and (symbol? pat) (contains? (:locals env) (name pat))
-           (is? b 'throw) (is? (second b) 'MatchException.))
+  (if (retest? (list 'if-instance [pat x] a b) (keys (:locals env)))
     ;; the converter's test again of a pattern binding already in Java's flow scope (a case's
     ;; guard, a loop's condition when false: JC5's re-test, its else unreachable): the code in
     ;; its scope alone, which Java scopes so (BindingsTest1, Guards, Unnamed, AnalysisGaps)
@@ -4542,6 +4638,12 @@
             env' (push-loop env frame)]
         (labeled frame (block (str "while (!(" (ex-text env y P-REL) " instanceof " text "))")
                               (vec (loop-tail env' else)))))
+      ;; while with a condition of several tests, patterns among them, that ends the loop where it is false: folded back (fold-cond)
+      (and (= 1 (count body)) (fold-view lastf) (not (fold-off? :stmt))
+           (when-let [r (fold-cond env lastf :loop)] (or (nil? (:t r)) (nil? (:e r)))))
+      (let [{:keys [expr t e]} (fold-cond env lastf :loop)
+            {ct :t tenv :tenv} (fold-text env (if (nil? t) (fold-not expr) expr))]
+        (labeled frame (block (str "while (" ct ")") (vec (loop-tail (push-loop tenv frame) (if (nil? t) e t))))))
       :else
       (let [env' (push-loop env frame)
             bl (vec (loop-tail env' (apply list 'do body)))]
@@ -4706,7 +4808,7 @@
                                 (is? y 'and) (mapcat gbs (rest y))
                                 :else nil))
                             g))
-                      benv (reduce (fn [e b] (if (symbol? b) (:env (pattern-text e b)) e)) env' gb)]
+                      benv (reduce (fn [e b] (:env (pattern-text e b))) env' gb)]
                   [(str "case " text (when (= kw :when) (str " when " (ex-text env' g P-ASSIGN)))) benv])
     (seq? l) [(str "case " (str/join ", " (map #(const-label-text env %) l))) env]
     :else [(str "case " (const-label-text env l)) env]))
@@ -4856,7 +4958,10 @@
 (defn lambda-text [env [_ fi params & body]]
   (let [sc (:scope env)
         pm (meta params)
-        void? (= 'void (:tag pm))]
+        void? (= 'void (:tag pm))
+        body (if (and (= 1 (count body)) (is? (first body) 'do) (nnext (first body)) (not (:java/line (meta (first body)))))
+               (rest (first body))
+               body)]
     (if (and (:method-ref pm) (= 1 (count body)) (is? (first body) 'new))
       ;; T[]::new, which javac makes a lambda of (SPEC §5.12)
       (e P-POSTFIX (str (type-text sc (second (first body))) "::new"))
@@ -5196,11 +5301,13 @@
                                    (when (or (seq args) (and (seq? c) (seq members)))
                                      (args-text env args (ctor-call-cands env (meta args) (:bin env) args))))
                          sep (if (< i (dec n)) "," ";")
-                         lines (if (seq members)
+                         lines (if (seq (remove #{'(do)} members))
                                  (let [env' (class-frame-env env nil members nil nil :anon)]
                                    (conj (pop (block head (member-lines env' members :class))) (str "}" sep)))
-                                 ;; (V []): a constant with an empty class body, V {} (a plain V is a symbol)
-                                 [(str head (when (and (seq? c) (empty? args)) " {}") sep)])]
+                                 ;; (V []) and (V [1] (do)): a constant with an empty class body, V {} (a plain V is a
+                                 ;; symbol, and a pinned V without a body has its param-tags)
+                                 [(str head (when (or (seq members) (and (seq? c) (empty? args) (nil? (:param-tags (meta args)))))
+                                              " {}") sep)])]
                      (into (vec (javadoc m)) lines)))
                  (range n) cs))))
 
@@ -5546,7 +5653,8 @@
       (let [results (doall
                      (for [u units]
                        (try
-                         (let [text (cond
+                         (let [u (assoc u :forms (with-meta (mapv unheld (:forms u)) (meta (:forms u))))
+                               text (cond
                                       (and (= "full" layout) (or (:java/file (meta (first (:forms u)))) (:file-record u)))
                                       (binding [*anew* anew] (java-text-full u))
                                       (= "declarations" layout) (binding [*declarations* true] (java-text u))
