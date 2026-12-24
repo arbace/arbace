@@ -2358,14 +2358,15 @@
          (let [ps (filter #(tparam-kinds (:kind %)) (:inner n))
                d (last (:inner n))]
            (when (and d (not (tparam-kinds (:kind d))) (:name d) (some #(= (:name d) (:name %)) ps)
+                      (not (:_ohidden d)) ; (cpp-checker-share-1224: `template <class U> struct B<U>::U { };` declares B's member, not in this scope)
                       (= main (get-in d [:loc :file])) (get-in d [:loc :offset]))
              (let [[l c] (line-col starts (long (get-in d [:loc :offset])))]
                (.add out {:line l :col c :kind :error :rule :tparam-shadow
                           :msg (str "declaration of '" (:name d) "' shadows template parameter")})))))
        (when (= "ClassTemplateDecl" (:kind n))
          (let [ps (filter #(tparam-kinds (:kind %)) (:inner n))
-               names (set (keep :name ps))
-               rec (last (:inner n))]
+               rec (last (:inner n))
+               names (reduce disj (set (keep :name ps)) (:_ohidden rec))] ; (cpp-checker-share-1224: [temp.local]/7)
            (when (and (seq names) (= "CXXRecordDecl" (:kind rec)) (= main (get-in rec [:loc :file])))
              (let [head (str (:name rec) "<" (str/join ", " (map #(or (:name %) "") ps)) ">")]
                (doseq [m (:inner rec)
@@ -2380,6 +2381,64 @@
                    (.add out {:line l :col c :kind :error :rule :tparam-shadow
                               :msg (str "declaration of '" (str/trim what) "' shadows template parameter")}))))))))
      (:nodes u) nil)
+    (vec out)))
+
+;; cpp-checker-share-1224 (A25): the same rule in the rest of the parameter's scope, the main file's declarations alone: a function's
+;; parameter, a block's declaration (a variable, a structured binding, a type, a class, an enumerator, a function), a nested or local
+;; class's member, a partial specialization's, a lambda's, a member's defined outside its class (:_ohead, the parser's), an inner
+;; header's non-type and template template parameters. Not judged: the name a friend declaration names (no declaration of the scope,
+;; [temp.local]/6 with g++'s template/friend84.C), a definition's own qualified name, a label, a using-declaration and an init-capture
+;; (g++ and clang++ differ), a parameter inside another parameter's declarator (not in the tree).
+(defn tparam-shadows-within
+  "tparam-shadows of the declarations inside a template's scope (see above), those it reports itself left out."
+  [u starts ^String src ^String main]
+  (let [out (java.util.ArrayList.)
+        done (into #{} (map (juxt :line :col)) (tparam-shadows u starts src main))
+        tparam-kinds #{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"}
+        heads #{"ClassTemplateDecl" "TypeAliasTemplateDecl" "VarTemplateDecl" "FunctionTemplateDecl" "VarTemplatePartialSpecializationDecl"
+                "ClassTemplatePartialSpecializationDecl" "ConceptDecl"}
+        judged #{"VarDecl" "ParmVarDecl" "FieldDecl" "BindingDecl" "TypedefDecl" "TypeAliasDecl" "CXXRecordDecl" "EnumDecl" "EnumConstantDecl"
+                 "FunctionDecl" "CXXMethodDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"}
+        param-names (fn [ps] (keep #(when (tparam-kinds (:kind %)) (:name %)) ps))
+        report! (fn [n]
+                  (let [lc (or (:loc n) (:_loc n))]
+                    (when (and (:offset lc) (= main (:file lc main)))
+                      (let [[l c] (line-col starts (long (:offset lc)))]
+                        (when-not (done [l c])
+                          (.add out {:line l :col c :kind :error :rule :tparam-shadow
+                                     :msg (str "declaration of '" (:name n) "' shadows template parameter")}))))))]
+    ;; env: the template parameters' names in scope; own?: whether a node's own name is judged (not a friend declaration's).
+    ;; A type's entity (:_t, :_ent, :_qn) holds other templates' headers and is not walked (template/friend87.C)
+    (letfn [(kids [x env own?]
+              (reduce-kv (fn [_ k v] (when (and (coll? v) (not (#{:_ent :_t :referencedDecl :_qn} k))) (go v env own?)) nil) nil x))
+            (go [x env own?]
+              (cond
+                (and (map? x) (:kind x))
+                (let [k (:kind x)]
+                  (when (and own? (judged k) (contains? env (:name x)) (not (:isImplicit x)) (not (:_qn x)) (not (:_ohidden x))) (report! x))
+                  (cond
+                    (= "FriendDecl" k) (kids x env false)
+                    (heads k)
+                    (let [d (peek (vec (:inner x)))
+                          ;; (a class defined outside its class: less the parameters a member of that class hides, [temp.local]/7)
+                          env2 (into env (remove (set (:_ohidden d)) (param-names (:inner x))))]
+                      ;; (its own parameters under the names outside it; the templated declaration under them too)
+                      (doseq [y (:inner x)] (if (tparam-kinds (:kind y)) (go y env true) (go y env2 own?)))
+                      (kids (dissoc x :inner) env2 true))
+                    ;; (a lambda's parameters and body under its own parameters; its header's clash with a parameter, the parser's word)
+                    (= "LambdaExpr" k)
+                    (let [own (mapcat #(param-names (:tparams (:_glam %))) (filter map? (:inner x)))]
+                      (doseq [y (:inner x)] (go y (if (= "CXXRecordDecl" (:kind y)) env (into env own)) true))
+                      (kids (dissoc x :inner) env true))
+                    :else (kids x (into env (:_ohead x)) true)))
+                (map? x) (kids x env own?)
+                (coll? x) (doseq [y x] (when (coll? y) (go y env own?)))
+                :else nil))
+            ;; (the main file's declarations: a header's are not walked)
+            (top [n]
+              (when (and (map? n) (= main (get-in n [:loc :file] main)))
+                (if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind n)) (run! top (:inner n)) (go n #{} true))))]
+      (run! top (:nodes u)))
     (vec out)))
 
 ;; (round 54, fifth pass) [dcl.spec.auto.general]/11 (C++14 [dcl.spec.auto]/11): a function whose declared return type
@@ -5720,7 +5779,7 @@
           (scope (:nodes u)))))
     (vec out)))
 
-(def checks (atom [type-exprs undeclared redefinitions gnu-attrs constexpr-bodies constexpr-redecls jumps coroutines template-heads exception-specs unions nsdmi-uses linkage-conflicts alloc-templates tparam-shadows undeduced-uses friend-default-targs auto-void-returns unexpanded-packs builtin-fp-args reinterpret-prvalues gnu-rules changes-meaning eh-runtime musttail flexible-arrays unavailable trait-signatures pragmas labels-as-values case-values stmt-expr-constexpr gnu-asm gnu-packed gnu-interface object-sizes vla-types operand-types fixed-point-literals gnu-inline-and-abi va-arg-pack read-only-modify constexpr-options satisfaction-changes old-inheriting-ctors builtin-operator-new invocable-traits error-attr-calls builtin-values builtin-launder coroutine-handle-interface integer-pack atomic-builtin-args abi-vector-manglings]))
+(def checks (atom [type-exprs undeclared redefinitions gnu-attrs constexpr-bodies constexpr-redecls jumps coroutines template-heads exception-specs unions nsdmi-uses linkage-conflicts alloc-templates tparam-shadows tparam-shadows-within undeduced-uses friend-default-targs auto-void-returns unexpanded-packs builtin-fp-args reinterpret-prvalues gnu-rules changes-meaning eh-runtime musttail flexible-arrays unavailable trait-signatures pragmas labels-as-values case-values stmt-expr-constexpr gnu-asm gnu-packed gnu-interface object-sizes vla-types operand-types fixed-point-literals gnu-inline-and-abi va-arg-pack read-only-modify constexpr-options satisfaction-changes old-inheriting-ctors builtin-operator-new invocable-traits error-attr-calls builtin-values builtin-launder coroutine-handle-interface integer-pack atomic-builtin-args abi-vector-manglings]))
 (swap! checks conj no-dangling-args) ; cpp-read-tail3
 
 
@@ -6019,7 +6078,8 @@
                    "ClassTemplatePartialSpecializationDecl"
                    (when (and (:completeDefinition n) (= main (get-in n [:loc :file])) (get-in n [:loc :offset]) (:_targtext n)
                               (not (:requiresClause n)) (not (some #(= "ConceptSpecializationExpr" (:kind %)) (mapcat :inner (:inner n)))))
-                     (let [ps (mapv (juxt :kind :name :isParameterPack) (filter #(str/ends-with? (str (:kind %)) "ParmDecl") (:inner n)))
+                     (let [;; (cpp-checker-share-1224: a non-type parameter's type too, `R (C::*M)()` beside `R (C::*M)() const` of <M>)
+                           ps (mapv (juxt :kind :name :isParameterPack #(get-in % [:type :qualType])) (filter #(str/ends-with? (str (:kind %)) "ParmDecl") (:inner n)))
                            k [path (:name n) (str/replace (str (:_targtext n)) #"\s+" "") ps]]
                        (if (.containsKey seen k)
                          (let [[l c] (line-col starts (long (get-in n [:loc :offset])))]

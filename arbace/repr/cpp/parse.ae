@@ -6424,6 +6424,10 @@
                         ;; g++ lays a class out under the limit in force at its `}`, a template's instances under its definition's
                         (pack-at e) (assoc :_pack (pack-at e))
                         nm (assoc :name nm)
+                        ;; (cpp-checker-share-1224: a class defined outside its class: the enclosing headers' parameters a member of
+                        ;; that class hides, [temp.local]/7, for the checker's [temp.local]/6; the key's presence, a qualified name)
+                        (and *full-headers* hdr (> (count (:parts qn)) 1))
+                        (assoc :_ohidden (vec (when-let [oc (:scope (:q qn))] (filter #(sc/member-of-class? oc %) (keep #(some-> % (str/replace "..." "")) (:names hdr))))))
                         (:args lp) (assoc :_args (:args lp) :_qn qn)))
               ;; (cpp-sema-inst (4): a class template's specialization defined at namespace scope without `template <>` -- GCC's
               ;; "explicit specialization ... must be preceded by 'template <>'" above ([temp.expl.spec]/1's syntax) -- taken as
@@ -6714,6 +6718,23 @@
                                                 (when-let [^HashMap byargs (.get m (:scope e))]
                                                   (.get byargs (mapv #(arg-str p %) (:args part)))))))))))
                    (range (count ps))))))
+
+(defn- outer-tparam-names
+  "cpp-checker-share-1224 (A25, the checker's [temp.local]/6): the names of the template parameters of the headers a qualified
+  declarator-id's qualifier takes (qtmpl-count), which wrap-template leaves out of the tree, less those a member of the class it names
+  hides ([temp.local]/7): what the definition's parameters and block declarations may not declare again."
+  [^P p qn]
+  (let [k (long (qtmpl-count p qn))]
+    (when (and (pos? k) *full-headers* (not (skim? p)))
+      (let [cs (:scope (:q qn))
+            tss (loop [s (scope p) out ()] (cond (or (nil? s) (= :ns (sc/kind-of s))) out
+                                                 (= :tparams (sc/kind-of s)) (recur (sc/parent-of s) (conj out s))
+                                                 :else (recur (sc/parent-of s) out)))]
+        (vec (for [s (take k tss) [nm e] (sc/names-of s)
+                   :when (and (:tparam e) (not (sc/member-of-class? cs nm)))]
+               nm))))))
+
+(defn- with-outer-tparams [n names] (if (seq names) (assoc n :_ohead names) n))
 
 (defn- spec-of-qualifier
   "queue 380 (W3d): the entity of the explicit specialization a qualified declarator-id's qualifier names, X<char> of
@@ -8212,9 +8233,9 @@
                           s))
                   gfa (vec (concat (when (empty? out) (gattrs-in p (long (or (:gb ds) (:b ds))) (dec (long (:b d))))) (gattrs-in p (:b d) (long e1))))
                   n (node p kind (:b ds) e
-                          (cond-> {:name (fn-name p lp ctor guide) :loc (loc p ni) :type {:qualType fqt}
+                          (cond-> (with-outer-tparams {:name (fn-name p lp ctor guide) :loc (loc p ni) :type {:qualType fqt}
                                    :inner (vec (concat (:params fs) inits (when body [body]) (:attrs ds) (:attrs d) (:attrs (:m fs)) as1 virts as2))
-                                   :_qtmpl (qtmpl-count p qn)}
+                                   :_qtmpl (qtmpl-count p qn)} (outer-tparam-names p qn))
                             (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
                             (:inline ds) (assoc :inline true)
                             (:constexpr ds) (assoc :constexpr true)
