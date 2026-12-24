@@ -4010,3 +4010,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - Run on the merged head (3f81cb30ba, main's struct cure in it): the 52 friend rows, ten friend samples, the compile check of sema and template, all passing; the whole sample list and g++.dg's lists run with the final proofs.
 - **Left, on main before too, for a later branch:** the heads of friend templates are not compared; `friend F;` where F is an int befriends a class F; `friend class F;` in a nested class befriends a later sibling; with O::F declared in the class, or F a base's member, the namespace's F is befriended as well. A decltype with a lambda or a fold in a function template's type is refused by name.
 - One value by the standard's text where the compilers differ (y2). Built as recommended, not ruled by the user.
+
+## 2026-12-24 12:57 UTC: The assembler's strings and characters by llvm-mc's rules (repr-asm-escapes-1224)
+
+- **Taken in silence before, refused now in llvm-mc 23.1.5's words:** an escape it does not know (`"\q"`, `"\a"`, a backslash before a new line) was taken as its character, `"\x"` without a digit as an x, and `'a` without its closing quote.
+- **Refused before, taken now:** a new line inside a string (llvm-mc keeps it and warns), and a macro whose unused body holds a bad literal: the lexer gives an error token, and only the statement that is read with it is refused.
+- Go's assembler (Plan 9), which shares the reader, keeps its own rules.
+- Found by silent-left-1224's table (a7ac022d4b38c86b0). Rows: test/asm/limits/data.tsv, 30 of them failing before on the three processors; each cure reverted alone fails its own rows. llvm-mc's own answers to the 20 programs, run on this host: every verdict and every byte as the rows expect. The round trip whole on the three processors (810, 444 and 807 files), all passing. Read by the main session.
+- Not run: amd64's run-check (the final proofs). Built as recommended, not ruled by the user.
