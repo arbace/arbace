@@ -4168,3 +4168,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **A silent wrong word, in the asm crop's text alone** (the emitter writes no such immediate): the reader kept no spelling, so `fmov d0, #0x10`, LLVM's encoded imm8 (4.0), got 16.0's word, and `#010`, LLVM's 10.0, got 8.0's. gnu.ae marks an FP operand's `#0x..` as `(hex N WIDTH)` and another spelling as its float; the printer writes them back as written; past 255 or negated is refused by name. 54 rows failed before; the control is the reader without the marking.
 - **Alternative:** every integer refused as an FP immediate (the first commit): loud, but `fmov d3, #3` is right code.
 - **Built as recommended, not ruled:** the `either` rows. **Read by the coordinator** at both commits, the judge's last line added at the landing. **Left, each an acceptance or a refusal:** `#0x10+1` is taken by its value, where LLVM reads one token.
+
+## 2026-12-24 14:36 UTC: Rust's front end refuses what rustc refuses, fourth round (rust-silent-4-1224)
+
+- **Refused now, with rustc's codes:** an object given an auto trait it has not (E0308); casts between raw pointers to unsized types whose metadata differ (E0606, E0607, E0804); other lifetime parameters than the trait's (E0195). **Right now, wrong before:** an object has the auto traits its supertraits give; a function pointer with `...` keeps it in its type and its call; `let _ = z` in a closure captures nothing; an operator whose right side is not known yet waits; the borrow check reads a body after the return edges of calls that give `!` are gone (`(match o { Some(g) => g(5), None => never() }) % 3` was E0382); one answer to whether a type has a value.
+- **Rows:** 100 wrong programs refused and 7 files of right ones taken (test/rust/front/dup/silent.rs); probes b187 to b191x, t46 to t49. t49's planted fault rf-operand-open had been caught by no control; it is now.
+- **Read by abe5 at c614902362:** yes. Since then three probes rewritten and main merged, no rule changed.
+- **Checked:** dup-check 879 of 879, std-rows 836 of 836 bodies with 56 of 56 planted faults (before the merge); on the merged tree 11 probes and the compile check. **Not run:** the whole types group after its two rewritten probes; core-kernel's c2r controls as a whole (the final proofs').
+- **Left:** `n * f()` of a u8 where f's result proves to be a u32 later is E0308 here, E0277 in rustc. Alternatives and limits: doc/rust/FRONTEND-SURVEY.md, rust-silent-4-1224.
+- **Built as recommended, not ruled by the user.**
