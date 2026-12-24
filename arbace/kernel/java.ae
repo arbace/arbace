@@ -127,6 +127,8 @@
 ;;   field-by-name  a field no name finds (two captures of one name) refused, not read by its index (t05950 core-refused)
 ;;   world-super  a method no reflective method names called without the world superclass's superCall (interp's CallV
 ;;             path for a protected method of the world: AbstractMethodError, t04334 t04341 t04383 t04418 t04436 t04437)
+;;   super-unsupported  such a method's own UnsupportedOperationException taken for its absence, as before
+;;             jvm-super-unsupported-1224 (AbstractMethodError: p738's Unsup, b2j's fixture protected-world)
 ;;   outer-pats  a lambda's body sees no pattern binding of the function it is made in (t06349, t06357 core-refused)
 ;;   serial-refuse  a serializable lambda or method reference made as any lambda, its writeReplace refusing at run time
 ;;             (CR9b-24 (a), the phase 2's: t04763 t04769 t04775 t05964 t06159 t06200 t06256 t06257 t06258 core-refused)
@@ -1548,6 +1550,28 @@
       [(interp/desc->class n) nil]
       (if-let [k (interp/klass n)] [(.-cls k) k] [(interp/internal->class n) nil]))))
 
+;; the host's own lookup (Host.superHas), or nil on an executable older than it (stage 0 until the next seed)
+(def ^:private host-super-has
+  (delay (some #(when (= "superHas" (.getName ^java.lang.reflect.Method %)) %) (.getMethods Compiler$CF$Host))))
+
+(def ^:private super-probe
+  ;; on such an executable: superCall by key on a plain Object, which is no object of c's DynSub, so that nothing of c's runs:
+  ;; its implementation of the key rejects the receiver before it reads an argument (ClassCastException), a key it lacks is
+  ;; the host's UnsupportedOperationException
+  (memoize (fn [^Class c ^String key]
+             (try (.superCall (host) (Object.) c key (object-array 0)) true
+                  (catch UnsupportedOperationException _ false)
+                  (catch Throwable _ true)))))
+
+(defn world-super-has?
+  "Whether the host's superCall has an implementation of method key of world class c (not Object, not an interface), a member
+  reflection may not list (a protected one): asked before the call, whose own UnsupportedOperationException
+  (AbstractList.removeRange's, of a list without remove) is then the call's, never taken for the method's absence."
+  [^Class c ^String key]
+  (cond (or (identical? c Object) (.isInterface c)) false
+        @host-super-has (.superHas (host) c key)
+        :else (super-probe c key)))
+
 (defn- world-method-of
   "A call of method key, which no reflective method of the owner names, on o (interp's CallV/reflect, its rm nil): a
   protected method of the nearest world superclass of o's crop class (its superCall; queue 738: PrintStream's
@@ -1556,7 +1580,11 @@
   [o ^String key ^objects args]
   (let [h (host)
         c (when-not (ctl? "world-super") (some-> (.klassOf h o) .worldSuper))
-        r (if c (try (.superCall h o c key args) (catch UnsupportedOperationException _ ::none)) ::none)]
+        ;; the control super-unsupported: as before, an UnsupportedOperationException of the method's own its absence
+        r (cond (nil? c) ::none
+                (ctl? "super-unsupported") (try (.superCall h o c key args) (catch UnsupportedOperationException _ ::none))
+                (world-super-has? c key) (.superCall h o c key args)
+                :else ::none)]
     (if-not (identical? r ::none)
       r
       (if-let [m2 (Compiler$CF$Rt/receiverMethod o key)]
