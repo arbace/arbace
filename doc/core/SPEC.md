@@ -34159,27 +34159,41 @@ Numbered from B11, apart from A8's own (B1 to B6 and what A8's floats add).
 holds the library of §42 and of the archive above to a record of its own. The archive comes from Alpine's `musl-dev-1.2.6-r7.apk` for
 aarch64 by its pin (`tools/gcc/gcc-apks.sha256`, `c176c2af...`), taken by `apk-pin.bash` from the store and extracted into the main
 checkout's `.tmp/musl-dev-aarch64`, never fetched by the step. Its `usr/lib/libc.a` is the archive of §42 (SHA-256 `5fcac2cb0745...`).
-Each ELF member goes through the same round trip as `asm judge`: read into its code sections, lowered to a unit of the machine dialect,
-printed, read again, lifted, encoded again and compared section by section. Each member is then held to its row of
-`test/core/kernel/asm-libc-arm64.tsv`: its SHA-256, code sections, instructions and relocations, in the archive's order, with a name
-the archive gives twice written `NAME#2`. The totals are held to the record's `# total` line.
+Each member goes through the same round trip as `asm judge`: read into its code sections, lowered to a unit of the machine dialect,
+printed, read again, lifted, encoded again and compared section by section. A code section that other sections' relocations name
+(its `:refs`, which `difference` leaves out) also has those compared with its round trip's: 172 sections, 570 refs. Each member is
+then held to its row of `test/core/kernel/asm-libc-arm64.tsv`: its SHA-256, code sections, instructions and relocations, in the
+archive's order, with a name the archive gives twice written `NAME#2`. The totals are held to the record's `# total` line.
+
+Of the 3,190 code sections, 1,337 are empty, and 32 members have no code byte at all. Each of those members still has a code
+section, so none fails as a member of no code section. Their rows count their sections and nothing else.
 
 These fail by name:
 - an archive of no member;
+- a member that is no ELF file, or no ELF64 little-endian one, or of an e_machine other than the crop's (183 for arm64);
+- a section past the file's end (arbace.asm.elf would read it padded with zeros);
+- a code section with SHF_COMPRESSED;
 - a member of no code section;
 - a member with no row in the record, and a row with no member in the archive;
 - members in another order than the record's;
-- a total that differs from the record's.
+- a total that differs from the record's, and a record with no `# total` line or with two.
 
-The three controls run in the same process:
-- `memcpy.lo` with its byte at 64 changed must fail by that member's name alone;
-- an archive of no member must fail as one;
-- `memcpy.lo` with SHF_EXECINSTR cleared in every section header must fail as a member of no code section.
+The controls run in the same process, ten of them, each failing for its own reason. Nine are on `memcpy.lo`:
+- `unit-text`: its unit's printed text has the first instruction's first register changed. The round trip must find the fault ("lift:
+  .text's bytes ...") while the member's bytes, and so its SHA-256 and its row, are unchanged. With `judge-text` stubbed to answer "no
+  problem", this control fails.
+- `member-sha`: its byte at 64 is changed. The round trip passes those bytes, and the SHA-256 column alone finds the change.
+- `empty`, `not-elf`, `machine` (e_machine 62), `compressed`, `past-end` and `no-code`: each fault above, put in.
+- `two-totals`: a record with two `# total` lines.
+
+The tenth, `refs`, is on the first section with `:refs` (`aio.lo`'s `.text.io_thread_func`): its unit's first ref (`:at`) is moved by 4
+bytes in the printed text. Only the comparison of refs finds this.
+
+The controls' member is fixed in `bin/lib/core/asm-libc`; no variable outside the key chooses it.
 
 arm64's sections are judged by Arbace's own tools alone, so the step is stage 0's on either host (built as recommended, not ruled by
 the user). **Measured** 2026-12-24 on the VM (arm64), stage 0, under heavy-lock, GOMAXPROCS=4: 1,350 members, 3,190 code sections,
-84,192 instructions, 10,052 relocations, 0 bytes undecoded, 0 failing, 3 controls ok, in 1 min 16 s and 1.1 GiB. These are §42's
-figures and the archive's of §47.5.
+84,192 instructions, 10,052 relocations, 0 bytes undecoded, 0 failing, 10 of 10 controls ok, 2 min 39 s (heavy-lock's wait for a slot included) and 1.1 GiB. These are §42's figures and the archive's of §47.5.
 
 ### 47.6 The floats
 
