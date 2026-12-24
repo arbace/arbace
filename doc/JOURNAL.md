@@ -2770,3 +2770,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** at b0c5187c04, no finding. The merge of main into the branch (one conflict, test/core/unit_stores.ae) was read by nobody else.
 - **Run at 641cb9230b:** the seven spins' forms by both routes; loop-call-stmt.c by the core's route; flat-compile-sample, 6 judged, 0 failed; the compile check of 64 sources, 0 failed.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-24 00:33 UTC: goi's checker: a program's generic instances end with it, and cgo's programs share one checked library (goi-instances-1223)
+
+- **The fault:** the instances of every generic type stood in one table of the process, so no session of goi's checker was ever freed: about 54 MB for each program that cgo-sample checks, until its memory limit; the step had no verdict since.
+- **The cure:** an instance is held by the newest type among the generic type, its arguments' named types and type parameters: an instance over a program's own type goes with the program, one over the library's types stays with the library. With that, all programs of one cgo process share one session of the library.
+- **Measured** (this host, loaded): ten programs, 7 to 12 s each once the library is checked, where a session of their own took 50 to 97 s; the live heap stays level over ten checks. The same ten programs, as they are and with two planted errors each: the same answers both ways.
+- **Read by a non-author** (on the Mac, at this head): no defect; ill-typed and invalid recursive types checked in either order leave the others as they are alone; 5 times 32 checks at once over one cold session, each its answer alone. The first commit had a second reader.
+- **Tests:** goi's checker tests, 7 tests, 76 assertions, 0 failures; two mutants of the rule fail them. Compile check of 92 sources, 0 failed.
+- **Not run:** cgo-sample whole at this head (it waits for its place under the lock; its verdict is entered when it is there), goi's records over the corpora, `annotations linux-dirtest`.
