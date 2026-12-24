@@ -4688,21 +4688,29 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; goi's checker over the package: arbace/ci and arbace/crt the checkout's forms, the standard library tamago/goroot's
 
-(defn goi-check
-  "goi's checker's errors on the package's forms (empty: it checks)."
-  [forms ^String root]
-  (let [load-src gload/package-source
-        session gck/session
-        forms-source gck/forms-source
-        check-src gck/check-src
-        o arbace.go.check.env/o
-        config {:goos "tamago" :goarch "amd64" :goamd64 "v1"}
-        user {:dir root}
+(def ^:private go-config {:goos "tamago" :goarch "amd64" :goamd64 "v1"})
+
+(def ^:private go-sessions
+  "root -> a delay of goi's checking session over it (go-session)."
+  (atom {}))
+
+(defn- go-session
+  "The session of the packages a program imports (arbace/ci, arbace/crt and the standard library), one a root and process, so that each is
+  checked once and not for every program: the sources are taken as they were at its first use. A program itself is not in it, and what
+  it makes of the packages' generic types goes with it (types/instance-holder)."
+  [^String root]
+  (let [user {:dir root}
         std {:dir (str root "/tamago/goroot") :overlay (str root "/tamago/goroot/arch/amd64")}
-        s (session (fn [path _] (or (load-src user path config) (load-src std path config))))
-        src (forms-source forms config)
+        d (delay (gck/session (fn [path _] (or (gload/package-source user path go-config) (gload/package-source std path go-config)))))]
+    @(get (swap! go-sessions (fn [m] (if (contains? m root) m (assoc m root d)))) root)))
+
+(defn goi-check
+  "goi's checker's errors on the package's forms (empty: it checks), in session s, or root's (go-session)."
+  [forms ^String root & [s]]
+  (let [o arbace.go.check.env/o
+        src (gck/forms-source forms go-config)
         pkg (binding [arbace.go.check.env/*pkg* (volatile! {:path "arbace/cgo"})]
-              (check-src s src))]
+              (gck/check-src (or s (go-session root)) src))]
     (vec (for [{:keys [file line msg]} (:errors (o pkg :result))] (str file ":" line ": " msg)))))
 
 (defn- rung-str "P3/P2/P1/M counts." [m]
