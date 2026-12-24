@@ -107,7 +107,7 @@ static int blocks(int fd, int ev) {
   struct pollfd p = {fd, ev, 0};
   int e = errno, fl = fcntl(fd, F_GETFL), r;
   r = fl != -1 && !(fl & O_NONBLOCK) && !fstat(fd, &s) && (S_ISFIFO(s.st_mode) || S_ISSOCK(s.st_mode)) && poll(&p, 1, 0) == 0;
-  if (r) out("  would wait");
+  if (r && seedno) out("  would wait"); /* a child (seedno 0, its status says it) prints nothing: its line raced its parent's report of the spawn */
   return errno = e, r;
 }
 static void rd(const char *w, int fd, size_t n) { if (!blocks(fd, POLLIN)) bytes(B, rep(w, read(fd, B, n))); }
