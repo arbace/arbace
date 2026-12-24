@@ -3690,3 +3690,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Known on main:** the runtime's unit c++23/print.cc is refused by our generator ("no viable function operator= of class span"), so cpp-runtime fails by name with this branch until its cure lands (cpp-span-assign-1224, begun). The other units of the names' level are being compared.
 - **Not run:** a real build of the C++ runtime with it.
 - Read by adb464 (the first version whole, one point of the second) and by the main session (whole). Built as recommended, not ruled by the user.
+
+## 2026-12-24 10:10 UTC: C has one compile route: cf2g's own expression cases are deleted (c-flat-retire-1223)
+
+- **What:** arbace.c.cf2g compiles a function's body through the core (arbace.kernel.flatc) alone; its own expression cases, the switch between the two routes, arbace/kernel/flataot.ae and the comparing verbs are gone (doc/core/SPEC.md §12.12). Its driver stays under its name, and its callers call what they called.
+- **Why now:** the user's ruling 5: the old route goes when no difference matters. Both routes' forms were compared over whole corpora, on the trees 641cb9230b and 174004845f (C): Rust 1,353 units, C 2,468 programs, LLVM IR 561 modules, C++ 15 programs with their runtime's linked part: the same forms every time. Not built, each its recorded refusal: 10 of C, 1 of LLVM. Known and in favour of the core: loop-call-stmt.c, where cf2g spared a loop its count and the program never ended.
+- **Not compared:** Rust's std itself with its threads, the 6 Rust programs, and the code of programs that ask for the floating exceptions (fp-flags-1224 is newer than the comparison).
+- **On the merged tree:** flat-compile-sample 8 judged, 0 failed; the compile check 0 failed; ci check --aot over 12 programs, 12 pass. Whole corpora through check --aot were not run there: they are the gate's.
+- FL15 and FL16 (SPEC §12.12) built as recommended, not ruled by the user. The report: c-flat-retire-1223.md of the burst's reports.
+- **Read by** adfca at a659c30f58: nothing calls what is gone; each deleted check's rows have a kept one, but for the whole corpora's comparison of generated Go, which has no other route to be compared with now (FL16 (a)); an edit of arbace/kernel/flatc.ae moves a compiled library's key (measured). In the landing: the guard class :aot-node takes the core compiler's names of the same refusals (aot-flatc-node, aot-raise).
+- **Known:** compiling through the core with an evaluated kernel is slower (C++'s 15 programs 687 s for 191 s); c-aot-essential's declared memory (2 GiB, peak 2.0 GB before) is to be measured on this route.
