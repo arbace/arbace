@@ -1601,6 +1601,22 @@
 
 (declare nonexpansive?)
 
+(declare nonexpansive-mod?)
+(defn- nonexpansive-item?
+  "Typecore.is_nonexpansive_struct_item"
+  [it]
+  (case (it 0)
+    :Tstr_value (every? #(nonexpansive? (:expr %)) (it 2))
+    :Tstr_module (nonexpansive-mod? (it 2))
+    :Tstr_include (nonexpansive-mod? (it 1))
+    :Tstr_recmodule (every? #(nonexpansive-mod? (second %)) (it 1))
+    :Tstr_open (or (nil? (get it 1)) (nonexpansive-mod? (it 1)))
+    (:Tstr_eval :Tstr_type :Tstr_modtype :Tstr_primitive :Tstr_class_type) true
+    ;; an exception or an extension constructor declared is new at each evaluation (true would be unsound); one renamed is not
+    :Tstr_exception (boolean (get it 4))
+    :Tstr_typext (every? #(get % 2) (it 1))
+    false))
+
 (defn nonexpansive-mod?
   "Typecore.is_nonexpansive_mod"
   [m]
@@ -1609,14 +1625,7 @@
       :Tmod_ident true
       :Tmod_functor true
       :Tmod_constraint (nonexpansive-mod? (d 1))
-      :Tmod_structure (every? (fn [it]
-                                (case (it 0)
-                                  :Tstr_value (every? #(nonexpansive? (:expr %)) (it 2))
-                                  :Tstr_module (nonexpansive-mod? (it 2))
-                                  :Tstr_include (nonexpansive-mod? (it 1))
-                                  (:Tstr_type :Tstr_modtype :Tstr_open :Tstr_primitive) true
-                                  false))
-                              (d 1))
+      :Tmod_structure (every? nonexpansive-item? (d 1))
       false)))
 
 (defn nonexpansive?
@@ -1624,7 +1633,10 @@
   [e]
   (let [d (:desc e)]
     (case (d 0)
-      (:Texp_ident :Texp_constant :Texp_function) true
+      (:Texp_ident :Texp_constant :Texp_function :Texp_unreachable) true
+      :Texp_atomic_loc (nonexpansive? (d 1))
+      ;; what raises is its argument (GPR#1142): an assertion, a raise (`{ f = lazy (raise Not_found) }`, typing-poly's PR#4862)
+      :Texp_assert (nonexpansive? (d 1))
       :Texp_let (and (every? #(nonexpansive? (:expr %)) (d 2)) (nonexpansive? (d 3)))
       :Texp_tuple (every? #(nonexpansive? (second %)) (d 1))
       :Texp_construct (every? nonexpansive? (d 2))
@@ -1634,13 +1646,7 @@
       :Texp_field (nonexpansive? (d 1))
       :Texp_lazy (nonexpansive? (d 1))
       :Texp_pack (nonexpansive-mod? (d 1))
-      :Texp_struct_item (and (let [ti (d 1)]
-                               (case (ti 0)
-                                 :Tstr_open true
-                                 :Tstr_module (nonexpansive-mod? (ti 2))
-                                 :Tstr_exception true
-                                 false))
-                             (nonexpansive? (d 2)))
+      :Texp_struct_item (and (nonexpansive-item? (d 1)) (nonexpansive? (d 2)))
       :Texp_array (empty? (d 1))
       ;; an object of methods and immutable instance variables of nonexpansive definitions
       :Texp_object (let [cs (d 1)]
@@ -1661,10 +1667,9 @@
                                  (d 2))))
       :Texp_ifthenelse (and (nonexpansive? (d 2)) (or (nil? (d 3)) (nonexpansive? (d 3))))
       :Texp_sequence (nonexpansive? (d 2))
-      ;; a raise is its argument (`{ f = lazy (raise Not_found) }`, typing-poly's PR#4862)
       :Texp_apply (let [fd (:desc (d 1)) args (map second (d 2))]
                     (or (and (= :Texp_ident (fd 0)) (= :prim (first (:kind (fd 2)))) (= 1 (count args)) (some? (first args))
-                             (contains? #{"%raise" "%reraise" "%raise_notrace"} (:name (second (:kind (fd 2)))))
+                             (contains? #{"%raise" "%reraise" "%raise_notrace" "%identity"} (:name (second (:kind (fd 2)))))
                              (nonexpansive? (first args)))
                         (and (some nil? args) (nonexpansive? (d 1))
                              (every? #(or (nil? %) (nonexpansive? %)) args)
@@ -1852,7 +1857,9 @@
       (ty/lower-contravariant (:type e))
       ;; a pattern's variable that shares a type variable with the value (one a polymorphic field's pattern binds has its own alone)
       (let [seen (ty/mark-types [(:type p)])]
-        (doseq [[_ _ t] vs :when (some #(.containsKey ^java.util.IdentityHashMap seen (ty/repr %)) (ty/variables t))] (ty/lower-contravariant t))))
+        ;; the shared ones alone: its own in a copy
+        (doseq [[_ _ t] vs :let [vars (ty/variables t) own (remove #(.containsKey ^java.util.IdentityHashMap seen (ty/repr %)) vars)] :when (not= (count own) (count vars))]
+          (ty/lower-contravariant (if (seq own) (ty/with-local-level (ty/subst own (mapv (fn [_] (ty/newvar)) own) t)) t)))))
     (doseq [e exprs] (ty/generalize (:type e)))
     ;; the variables' types too: one that a polymorphic field's pattern binds is not in the pattern's type
     (doseq [[p vs] pats] (ty/generalize (:type p)) (run! #(ty/generalize (nth % 2)) vs))

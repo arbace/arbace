@@ -867,16 +867,28 @@
 (declare unify unify-row unify-fields associate-fields build-fields)
 
 (defn- enter-poly
-  "Ctype.enter_poly: the bodies of two polytypes of as many universal variables, these paired as fresh ones shared by both, that no
-  variable of the two types may be bound to (occur_univar). The copies are generic: a variable bound to one has it lowered to its
-  level, so a universal variable is met there, and an abbreviation in them expands at that level, its constrained parameters bound
-  to them (typing-poly-bugs/pr5673)"
-  [d1 d2]
-  (let [vs (mapv (fn [_] (let [u (newty2 generic-level [:Tunivar nil])] (swap! u assoc :scope generic-level) u)) (d1 2))
-        saved @current-level]
+  "Ctype.enter_poly: the bodies of two polytypes (d1 or d2 no polytype: one without universal variables), each side's universal variables
+  fresh ones of the pair's own (:binder), which unify-univar pairs as they meet, whatever their order and number, and that no variable of the
+  two types may be bound to (occur_univar). The copies are generic: a variable bound to one has it lowered to its level, so a universal
+  variable is met there, and an abbreviation in them expands at that level, its constrained parameters bound to them (typing-poly-bugs/pr5673)"
+  [t1 d1 t2 d2]
+  (let [binder (Object.) saved @current-level
+        side (fn [k t d]
+               (if (= :Tpoly (d 0))
+                 (instance-univars (d 2) (mapv (fn [_] (let [u (newty2 generic-level [:Tunivar nil])] (swap! u assoc :scope generic-level :binder [binder k]) u)) (d 2)) (d 1))
+                 t))]
     (try (reset! current-level generic-level)
-         [(instance-univars (d1 2) vs (d1 1)) (instance-univars (d2 2) vs (d2 1))]
+         [(side 1 t1 d1) (side 2 t2 d2)]
          (finally (reset! current-level saved)))))
+
+(defn- unify-univar
+  "Ctype.unify_univar over enter-poly's copies: two universal variables of one binder, a side each, neither paired yet, are one from now on
+  (linked); any other two are distinct"
+  [u1 u2]
+  (let [[b1 k1] (:binder @u1) [b2 k2] (:binder @u2)]
+    (when-not (and b1 (identical? b1 b2) (not= k1 k2)) (unify-error u1 u2))
+    (log-change! u2) (swap! u2 assoc :binder nil)
+    (link! u1 u2)))
 
 (defn- unify-list [l1 l2]
   (when-not (= (count l1) (count l2)) (unify-error nil nil))
@@ -917,6 +929,8 @@
           (unify (expand-head-unif t1) t2)
           (= :Tvar (d1 0)) (do (occur t1 t2) (update-level (level t1) t2) (link! t1 t2))
           (= :Tvar (d2 0)) (do (occur t2 t1) (update-level (level t2) t1) (link! t2 t1))
+          (or (= :Tpoly (d1 0)) (= :Tpoly (d2 0))) (let [[b1 b2] (enter-poly t1 d1 t2 d2)] (unify b1 b2))
+          (= :Tunivar (d1 0) (d2 0)) (unify-univar t1 t2)
           (and (= :Tconstr (d1 0) (d2 0)) (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1))))
                (phantom-abbrev? (d1 1)))
           ;; Ctype.unify2: the heads expanded, so an abbreviation's parameters its expansion drops stay apart
@@ -1010,7 +1024,6 @@
                                           (when-not (try-unify (go)) (unify-error t1 t2))
                                           (go)))
           (= :Tfield (d1 0) (d2 0)) (unify-fields t1 t2)
-          (and (= :Tpoly (d1 0) (d2 0)) (= (count (d1 2)) (count (d2 2)))) (let [[b1 b2] (enter-poly d1 d2)] (unify b1 b2))
           (= :Tobject (d1 0) (d2 0)) (let [saved @t1]
                                        (link! t1 t2)
                                        (try (unify-fields (d1 1) (d2 1))
@@ -1330,8 +1343,7 @@
                         (if (and (tvar? (object-row (d1 1))) (tvar? (object-row (d2 1))))
                           (conj cs [t1 t2])
                           (sub-fields (d1 1) (d2 1) cs))
-                        (and (= :Tpoly (d1 0) (d2 0)) (= (count (d1 2)) (count (d2 2))))
-                        (let [[b1 b2] (enter-poly d1 d2)] (sub b1 b2 cs))
+                        (= :Tpoly (d2 0)) (let [[b1 b2] (enter-poly t1 d1 t2 d2)] (sub b1 b2 cs))
                         :else (conj cs [t1 t2])))))))
             (sub-fields [ty1 ty2 cs]
               ;; Ctype.subtype_fields

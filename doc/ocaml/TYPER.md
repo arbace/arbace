@@ -1073,9 +1073,12 @@ the two others are named below. From typing/typeclass.ml, ctype.ml, typedecl.ml,
   unification shares its expansions (`fresh-memo`): it had no end where a class type names itself below another name.
 - **A method's polymorphic type** (`check_univars`, `instance_poly_fixed`, `fixed_type`): the body may not be less general, nor extend
   the row that a universal variable closes. Two such types are unified over copies of generic nodes, so a universal variable is met by any
-  variable bound to a type that holds it. A coercion goes under such types (`subtype`'s Tpoly cases), and takes a polymorphic method as a
+  variable bound to a type that holds it; their universal variables are paired as they meet, a side each, whatever their order and number
+  (`unify_univar`: `< m : 'a 'b. 'a -> 'b -> 'a >` is `< m : 'a 'b. 'b -> 'a -> 'b >`). A coercion goes under such types (`subtype`'s Tpoly cases), and takes a polymorphic method as a
   monomorphic one by an instance of it.
-- **A raise is as expansive as its argument** (`is_nonexpansive`): `{ f = lazy (raise Not_found) }` for a polymorphic `f` (PR#4862).
+- **What is expansive** (`is_nonexpansive`, its cases one for one): a raise or an assertion is its argument (`{ f = lazy (raise Not_found) }`,
+  PR#4862; `{ f = assert false }`), an exception declared makes the expression expansive, one renamed does not. A polymorphic field's
+  pattern in a `let` of an expansive value: only the variables it shares with the value are lowered (`let { f; n } = g ()`).
 - **Type declarations** (`check_well_founded`, `check_regularity`, `closed_type_decl`): cyclic, irregular and unclosed ones.
 - **Names** (`Signature_names`): a type, a class, a module or a module type twice in a structure or a signature; an included one is hidden.
 - **`let module`** (`update_level`'s scope): a type of a local module does not leave it: `The type constructor L.t would escape its scope`;
@@ -1106,9 +1109,12 @@ Named limits:
   - variance: an annotation (`type +'a t = { mutable x : 'a }`, a class's, a signature's) is never checked, and a record or variant without a
     mutable field is taken covariant whatever its fields' types, so a weak variable is generalized (`type 'a r = { c : 'a list ref }`, `let x = g ()
     in x.c := [ 1 ]; x.c := [ "s" ]`);
+  - an existential type leaves its match: `type p = P : 'a -> p  let bad p = match p with P x -> x`, also by a `let`, an inline record's field or a
+    record's (its abstract type has no scope: a case is to be typed at a level of its own);
 - wrong programs accepted that were not seen to crash (the phrases of OCaml's typing-misc tests by number, counted from 001): a `'a.` annotation
   whose variable the definition binds to a closed or a larger row (`let f : 'a. ([> `A ] as 'a) -> [ `A ] = fun x -> x`, error_messages.ml 006 to
-  009: `f `B` is then refused); a universal variable that leaves its scope in a declaration or a comparison (`type v = 'b -> < x : 'a. 'b as 'a >`,
+  009: `f `B` is then refused); a row of a method's type that OCaml makes universal without a name, closed (`< m : 'b. 'b -> [> `A of 'b ] >` against
+  ``[ `A of 'b ]``); a universal variable that leaves its scope in a declaration or a comparison (`type v = 'b -> < x : 'a. 'b as 'a >`,
   002; `< a : 'a; b : 'a. 'a >` against `< a : 'a; b : 'a >`, 003); a function not yet known applied with `?x:` and then with `~x:` (labels.ml 006,
   007; the Lambda not looked at); a private record or constructor built (`type u = private { u : int }  let v = { u = 3 }`, records.ml 003); a polymorphic parameter taken as a monomorphic one, for its definition and its arguments alike (`let p : ('a. 'a -> 'a) -> int =
   fun id -> id 3`, `p (fun x -> x + 1)`); a private abbreviation used as its manifest without a coercion (`private int` as an `int`,
