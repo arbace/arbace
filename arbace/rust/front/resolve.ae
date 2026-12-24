@@ -347,6 +347,7 @@
 ;; try_resolve_as_non_binding). Off (*dups* nil), nothing is recorded
 
 (def ^:dynamic *dups* nil)           ; atom: the errors found, [{:code :words :at [L C] :first [L C] :scope :phase N}]
+(def ^:dynamic *beside* false)       ; rust-lifetime-names-1224: an error told only beside others (dup-list)
 (def ^:dynamic *plain* true)         ; whether the item being collected is there before any macro is expanded (collect-items)
 (def ^:dynamic *decl-marks* #{})     ; the marks of `macro` items' expansions: their identifiers are hygienic for items too
 
@@ -386,7 +387,8 @@
   [phase code ident sp words & [prev scope]]
   (when (and *dups* (or (place sp) (= 0 (or (id-ctxt ident) 0))))
     (let [nm (if (seq? ident) (id-name ident) ident) at (place sp) e {:code code :phase phase :name nm :at at
-                           :words words :first (place prev) :scope scope}]
+                           :words words :first (place prev) :scope scope}
+          e (cond-> e *beside* (assoc :beside true))]
       (swap! *dups* (fn [v] (if (and at (some #(and (= at (:at %)) (= nm (:name %)) (= code (:code %))) v)) v (conj v e)))))))
 
 (defn- container [m] (case (:kind m) "Mod" "module" "Enum" "enum" "Block" "block" :assoc "trait" "module"))
@@ -931,7 +933,7 @@
 ;; checks of a parameter's name; the binders' checks of resolve_bound_vars.rs and hir_ty_lowering (E0316, E0581, E0582, E0226). A
 ;; lifetime of the dump has no span: it is told at the place of the innermost type, bound or predicate around it. Only in a run
 ;; that records the errors (*dups*), and only what the root file writes. The planted faults (*fault*): rf-lifetime-names (E0261,
-;; E0401, E0770 left out), rf-lifetime-params (E0637 of a parameter), rf-anon-report (E0637 of a use), rf-binder-lifetimes
+;; E0401, E0770 left out), rf-lifetime-params (E0637, E0262 of a parameter), rf-anon-report (E0637 of a use), rf-binder-lifetimes
 ;; (E0316, E0581, E0582, E0226)
 
 (def ^:private ^:dynamic *lt-at* nil)          ; the place [l c] of the innermost type, bound or predicate being walked; nil: none in the root file
@@ -966,14 +968,16 @@
           :else (lt-say! 1 "E0261" nm (str "use of undeclared lifetime name `" nm "`")))))
 
 (defn- lifetime-params!
-  "with_generic_param_rib: a lifetime parameter of LTS (lifetimes-of's) named `'_` (E0637); one named 'static is items.ae's E0262, which
-  leaves the other checks of the items their say"
+  "with_generic_param_rib: a lifetime parameter of LTS (lifetimes-of's) named `'_` (E0637) or 'static (E0262, which resolution tells only
+  beside another of its errors: alone, items.ae's E0262 tells it, and the items' other checks have their say)"
   [lts]
   (when (and *dups* (not *crate-path*) (not= *fault* "rf-lifetime-params"))
     ;; (a name given twice is E0403 at the second, not this: the first alone)
     (doseq [[i sp] (vals (reduce (fn [m [i _ :as e]] (if (contains? m (id-name i)) m (assoc m (id-name i) e))) {} lts)) :let [nm (id-name i)]]
       (case nm
         "'_" (dup! 1 "E0637" i sp "`'_` cannot be used here")
+        ;; (beside another of resolution's errors, which leaves no item checked; alone, items.ae's E0262 tells it)
+        "'static" (binding [*beside* true] (dup! 1 "E0262" i sp "invalid lifetime parameter name: `'static`"))
         nil))))
 
 (defn- lts-of
@@ -1979,7 +1983,8 @@
 (defn dup-list
   "DUPS' errors (resolve-crate's atom) in rustc's order: by its phase, then by place"
   [dups]
-  (sort-by (juxt :phase #(or (:at %) [0 0])) @dups))
+  ;; (rust-lifetime-names-1224: errors told beside others alone, *beside*'s, are none when they are all: another check tells them then)
+  (let [ds @dups] (sort-by (juxt :phase #(or (:at %) [0 0])) (if (every? :beside ds) [] ds))))
 
 (defn dup-text
   "An error of dup-list as the front's refusals are written: CODE: rustc's words --> FILE:L:C (the scope; the first one's place)"

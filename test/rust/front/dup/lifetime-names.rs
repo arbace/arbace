@@ -484,3 +484,14 @@ fn f<F>(g: F) where for<'a> F: for<'a> Fn(&'a u8) {} fn main() { } //~ E0316 E04
 // rf: lines
 #![allow(warnings)]
 fn f<T>() where &T: Copy {} fn main() { } //~ E0637
+//# lt-x-e0262-twice
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+fn u<'static, 'static>() {} fn main() {} //~ E0403 E0262
+//# fault-rf-lifetime-params-e0262-twice
+// rf: bodies
+// rf: lines
+// rf: fault rf-lifetime-params
+#![allow(warnings)]
+fn u<'static, 'static>() {} fn main() {} //~ E0403

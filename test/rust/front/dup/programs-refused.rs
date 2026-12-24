@@ -183,7 +183,7 @@ mod c { pub struct T { pub a: u8 } } mod a { pub use super::c::T; pub fn T() {} 
 //# x_f14_placeholder_lifetimes
 fn u<'_, '_, T, T>(a: T) {} fn main() {} //~ E0403 E0403 E0637
 //# x_f15_static_lifetimes
-fn u<'static, 'static>() {} fn main() {} //~ E0403
+fn u<'static, 'static>() {} fn main() {} //~ E0403 E0262
 //# y_g02_ref_static_then_fn
 mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } use b::*; use a::*; fn main() { let ref s = 1; } //~ E0530
 //# y_g03_at_two_statics
