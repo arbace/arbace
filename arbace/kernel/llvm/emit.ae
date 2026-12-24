@@ -279,12 +279,15 @@
     (re-matches #"0x[0-9A-Fa-f]{16}" text) (.longValue (BigInteger. (subs text 2) 16))
     ;; a float's decimal rounded once to the nearest float, as LLVM 23's parser converts it at the type ("permit inexact
     ;; literals": clang writes 0.8f as 8.000000e-01), never through a double; one that overflows to an infinity or underflows
-    ;; to 0 refused by name, as LLVM refuses it (a80665d's F1; the parent held the decimal's double, 0.8, for a float)
-    (and (= t 'float) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
-    (let [f (Float/parseFloat text)]
-      (cond (Float/isInfinite f) (no :float "the float constant " text " (it overflows a float)")
-            (and (zero? f) (not (zero? (.signum (java.math.BigDecimal. text))))) (no :float "the float constant " text " (it underflows a float)")
-            :else (Double/doubleToRawLongBits (double f))))
+    ;; to 0 refused by name, as LLVM refuses it (a80665d's F1; the parent held the decimal's double, 0.8, for a float); a
+    ;; double's too, and an exponent of any size, read from the text before any parse (x87-inf-1224: BigDecimal threw
+    ;; "Exponent overflow." on `float 1.0e-2147483649`; arbace.cpp.lower/decimal-value, the composed path's own)
+    (and (#{'float 'double} t) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
+    (let [v (lower/decimal-value text t)]
+      (case v
+        :overflow (no :float "the " (name t) " constant " text " (it overflows a " (name t) ")")
+        :underflow (no :float "the " (name t) " constant " text " (it underflows a " (name t) ")")
+        (Double/doubleToRawLongBits (double v))))
     (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text) (Double/doubleToRawLongBits (Double/parseDouble text))
     :else (no :float "the constant " text)))
 
@@ -299,7 +302,12 @@
       (re-matches #"[-+]?(inf|qnan|nan)" text)
       (hex20 (str (if (str/starts-with? text "-") "f" "7") "fff" (if (str/ends-with? text "inf") "8" "c") "000000000000000"))
       (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text)
-      (let [bd (java.math.BigDecimal. text)
+      (let [s (lower/dec-scale text)
+            ;; x87-inf-1224: a power of ten no x86_fp80 reaches (its largest 1.19e4932, its least subnormal 3.65e-4951) refused by
+            ;; name, as LLVM refuses it, before BigDecimal (which throws on an exponent outside an int)
+            _ (when (and s (pos? (.compareTo ^BigInteger s (BigInteger/valueOf 4932)))) (no :float "the x86_fp80 constant " text " (it overflows an x86_fp80)"))
+            _ (when (and s (neg? (.compareTo ^BigInteger s (BigInteger/valueOf -4951)))) (no :float "the x86_fp80 constant " text " (it underflows an x86_fp80)"))
+            bd (if s (java.math.BigDecimal. text) java.math.BigDecimal/ZERO)
             sign (if (str/starts-with? text "-") (.shiftLeft BigInteger/ONE 79) BigInteger/ZERO)
             a (.abs bd)]
         (if (zero? (.signum a))

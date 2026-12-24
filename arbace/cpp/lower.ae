@@ -359,6 +359,32 @@
                   v (if (< (.scale v) 0) (.setScale v 0) v)]
               (if neg (list '- (list 'lit 'long-double v)) (list 'lit 'long-double v))))))
 
+(defn dec-scale
+  "A decimal constant's text (LLVM's [-+]?D+(.D*)?([eE][-+]?D+)?): nil when every digit of its significand is 0, else the power of
+  ten of its first digit that is not, a BigInteger read from the text alone (x87-inf-1224: BigDecimal throws \"Exponent
+  overflow\" on an exponent outside an int, `float 1.0e-2147483649`, which LLVM 23 refuses as underflowed)."
+  [^String text]
+  (let [[_ ip fp ex] (re-matches #"[-+]?([0-9]+)(?:\.([0-9]*))?(?:[eE]([-+]?[0-9]+))?" text)
+        _ (when-not ip (throw (ex-info (str "dec-scale: not a decimal constant: " text) {})))
+        ds (str ip fp)
+        i (loop [i 0] (cond (= i (count ds)) nil (= \0 (.charAt ^String ds (int i))) (recur (inc i)) :else i))]
+    (when i
+      (.add (if ex (BigInteger. ^String (if (str/starts-with? ex "+") (subs ex 1) ex)) BigInteger/ZERO)
+            (BigInteger/valueOf (- (count ip) 1 (long i)))))))
+
+(defn decimal-value
+  "A float's or a double's decimal constant converted at its type t ('float or 'double), rounded once, as LLVM 23's parser converts
+  it: its double, or :overflow (an infinity) or :underflow (0 of a significand that is not), each of which LLVM refuses
+  (\"floating-point constant overflowed type\", \"underflowed type\"). A power of ten past 400 either way decides alone, never
+  parsed (dec-scale; x87-inf-1224); a significand of zeros is 0 whatever its exponent, as LLVM's."
+  [^String text t]
+  (let [s (dec-scale text)]
+    (cond (nil? s) (if (str/starts-with? text "-") -0.0 0.0)
+          (pos? (.compareTo ^BigInteger s (BigInteger/valueOf 400))) :overflow
+          (neg? (.compareTo ^BigInteger s (BigInteger/valueOf -400))) :underflow
+          :else (let [d (if (= t 'float) (double (Float/parseFloat text)) (Double/parseDouble text))]
+                  (cond (Double/isInfinite d) :overflow (zero? d) :underflow :else d)))))
+
 (defn fp-lit
   "A floating constant's C expression (`text`: LLVM's spelling)."
   [^String text t]
@@ -395,7 +421,14 @@
       ;; a decimal x86_fp80 constant (clang writes one whose shortest decimal is exact): the decimal as gcc's long double
       ;; literal, not through a double (1e-4000 has no double)
       (and (= tn "x86_fp80") (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
-      (let [v (java.math.BigDecimal. text)]
+      (let [s (dec-scale text)
+            ;; x87-inf-1224: a power of ten no x86_fp80 reaches (its largest 1.19e4932, its least subnormal 3.65e-4951) refused by
+            ;; name, as LLVM refuses it, before BigDecimal (which throws on an exponent outside an int)
+            _ (when (and s (pos? (.compareTo ^BigInteger s (BigInteger/valueOf 4932))))
+                (refuse :float-format "the x86_fp80 constant " text " (it overflows an x86_fp80)"))
+            _ (when (and s (neg? (.compareTo ^BigInteger s (BigInteger/valueOf -4951))))
+                (refuse :float-format "the x86_fp80 constant " text " (it underflows an x86_fp80)"))
+            v (if s (java.math.BigDecimal. text) java.math.BigDecimal/ZERO)]
         (cond (zero? (.signum v)) (if (str/starts-with? text "-") '(- (lit long-double 0.0)) '(lit long-double 0.0))
               (neg? (.signum v)) (list '- (list 'lit 'long-double (.abs v)))
               :else (list 'lit 'long-double v)))
@@ -407,12 +440,14 @@
             ;; a float's decimal is rounded once to the nearest float, as LLVM 23's parser converts it at the type ("permit
             ;; inexact literals"; clang writes 0.8f as 8.000000e-01), never through a double; one that overflows to an infinity
             ;; or underflows to 0 is refused by name, as LLVM refuses it (a80665d's F1)
+            ;; x87-inf-1224: a double's too, and an exponent of any size (decimal-value)
             d (cond hex? (Double/longBitsToDouble (.longValue (BigInteger. (subs text 2) 16)))
-                    (= ct 'float) (let [f (Float/parseFloat text)]
-                                    (cond (Float/isInfinite f) (refuse :float-format "the float constant " text " (it overflows a float)")
-                                          (and (zero? f) (not (zero? (.signum (java.math.BigDecimal. text)))))
-                                          (refuse :float-format "the float constant " text " (it underflows a float)")
-                                          :else (double f)))
+                    (and (#{'float 'double} ct) (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" text))
+                    (let [v (decimal-value text ct)]
+                      (case v
+                        :overflow (refuse :float-format "the " tn " constant " text " (it overflows a " tn ")")
+                        :underflow (refuse :float-format "the " tn " constant " text " (it underflows a " tn ")")
+                        v))
                     :else (Double/parseDouble text))
             neg (or (< d 0.0) (and (= d 0.0) (neg? (Math/copySign 1.0 d))))
             ad (Math/abs d)

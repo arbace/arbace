@@ -161,7 +161,7 @@ fx867="$fx867 llvm-fp-spell"
 fx867="$fx867 llvm-fp-float-dec"
 # x87-inf-1224: llvm-fp80-classify.ll, ci's classification natives called with an x86_fp80 (pr39228's implicit declaration), on all three
 fx867="$fx867 llvm-fp80-classify"
-for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867 $fxend llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-as270-gep llvm-as270-load llvm-as270-attr llvm-fp128-const llvm-composed-link llvm-fp-float-hex llvm-fp-float-spell llvm-fp-float-over llvm-fp-float-under; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
+for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867 $fxend llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-as270-gep llvm-as270-load llvm-as270-attr llvm-fp128-const llvm-composed-link llvm-fp-float-hex llvm-fp-float-spell llvm-fp-float-over llvm-fp-float-under llvm-fp-huge-over llvm-fp-huge-under llvm-fp-double-over llvm-fp80-huge; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
 (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
 fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output and error output each judged
   local f=$1 side=$2 st key rec; shift 2
@@ -220,20 +220,24 @@ esac
 # llvm-direct-cures-1223 (ad027's note 2): a float constant a float cannot hold, refused by name on both roads, the direct one
 # (direct/float) and the composed path's lowering (float-format, fp-lit's), where fp-lit had cut it silently: llvm-fp-float-hex.ll
 # (a NaN's low 29 bits, which LLVM's lexer refuses), llvm-fp-float-spell.ll (a payload of 23 bits, which it cuts) and, a80665d's F1,
-# llvm-fp-float-over.ll and llvm-fp-float-under.ll (a decimal rounding to an infinity and to 0, which its parser refuses)
-for n in llvm-fp-float-hex llvm-fp-float-spell llvm-fp-float-over llvm-fp-float-under; do printf '%s\t%s\n' $n "$root/test/core/kernel/$n.ll"; done > "$fx/float-lower.tsv"
+# llvm-fp-float-over.ll and llvm-fp-float-under.ll (a decimal rounding to an infinity and to 0, which its parser refuses); x87-inf-1224:
+# llvm-fp-huge-over.ll, llvm-fp-huge-under.ll and llvm-fp80-huge.ll (an exponent no int holds, which threw "Exponent overflow." on both)
+# and llvm-fp-double-over.ll (a double's overflow, taken as an infinity), each refusal naming its overflow or underflow
+for n in llvm-fp-float-hex llvm-fp-float-spell llvm-fp-float-over llvm-fp-float-under llvm-fp-huge-over llvm-fp-huge-under llvm-fp-double-over llvm-fp80-huge; do printf '%s\t%s\n' $n "$root/test/core/kernel/$n.ll"; done > "$fx/float-lower.tsv"
 (cd "$root" && arbace_tool -m arbace.llvm.run lower-list "$fx/float-lower.tsv" "$fx/float-lower" 1) > "$fx/float-lower.log" 2>&1
-for f in llvm-fp-float-hex:0x7FF4000000000001 llvm-fp-float-spell:+nan\(0x400000\) llvm-fp-float-over:3.500000e+38 llvm-fp-float-under:1.000000e-46; do
-  n=${f%%:*} k=${f#*:}
+for f in llvm-fp-float-hex:0x7FF4000000000001 llvm-fp-float-spell:+nan\(0x400000\) llvm-fp-float-over:3.500000e+38:overflows llvm-fp-float-under:1.000000e-46:underflows \
+         llvm-fp-huge-over:1.0e2147483648:overflows llvm-fp-huge-under:1.0e-2147483649:underflows llvm-fp-double-over:1.0e400:overflows llvm-fp80-huge:1.0e-2147483649:underflows; do
+  n=${f%%:*} k=${f#*:} w=
+  case $k in *:*) w=${k#*:} k=${k%%:*} ;; esac
   r=$(awk -F'\t' -v i=$n '$1 == i { print $2 "\t" $3 }' "$fx/direct.tsv" 2>/dev/null)
   case $r in
-    refused$'\t'direct/float:*"$k"*) echo "   ok   the fixture $n.ll: refused direct/float" ;;
-    *) echo "   FAIL the fixture $n.ll: ${r:-no row}, not refused direct/float naming $k"; rc=1 ;;
+    refused$'\t'direct/float:*"$k"*"${w:+(it $w}"*) echo "   ok   the fixture $n.ll: refused direct/float" ;;
+    *) echo "   FAIL the fixture $n.ll: ${r:-no row}, not refused direct/float naming $k${w:+ (it $w)}"; rc=1 ;;
   esac
   r=$(awk -F'\t' -v i=$n '$1 == i { print $2 "\t" $3 "\t" $4 }' "$fx/float-lower/lower.tsv" 2>/dev/null)
   case $r in
-    refused$'\t'float-format$'\t'*"$k"*) echo "   ok   the fixture $n.ll: the composed path's lowering refused float-format" ;;
-    *) echo "   FAIL the fixture $n.ll: the composed path's lowering ${r:-no row ($(tail -1 "$fx/float-lower.log"))}, not refused float-format naming $k"; rc=1 ;;
+    refused$'\t'float-format$'\t'*"$k"*"${w:+(it $w}"*) echo "   ok   the fixture $n.ll: the composed path's lowering refused float-format" ;;
+    *) echo "   FAIL the fixture $n.ll: the composed path's lowering ${r:-no row ($(tail -1 "$fx/float-lower.log"))}, not refused float-format naming $k${w:+ (it $w)}"; rc=1 ;;
   esac
 done
 # fault-classes-1223: an fp128's bits from an integer, no initializer of the emission's (8 of its 16 bytes written before)
