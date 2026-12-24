@@ -2840,3 +2840,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Found with it:** a parameterize clause of Chez's primvars.ms passes that had failed; that file alone was recorded again.
 - **Limit, in the SPEC (§14):** each `unget-char` moves the modelled buffer's window by one character.
 - **Read by a non-author** on the Mac: holds. **Run on arm64:** the rows ports-pq7, ports-q5 and ports-param, and primvars.ms. Not run: amd64, the other files of Chez's tests again.
+
+## 2026-12-24 01:08 UTC: The shared place's test no longer fails by chance on a loaded host (shared-wait-1223)
+
+- **What failed:** rows that need two sides to meet counted how often they met in a fixed number of rounds. On a loaded host they met too seldom, and the row was red with nothing wrong. One cause was in the test itself: the delay that brings the sides together grew by a sixty-fourth each round, until a round was milliseconds of spinning.
+- **Now** every such row runs in batches until enough meetings are seen, within a time bound (60 s a row, CORE_SHARED_BOUND_S), and says "load" when it gives up. The delay has a ceiling. A forbidden outcome in any batch ends the row at once.
+- **Controls:** a fault planted in one batch and followed by a clean one is caught, as are the mutants that keep only the first or only the last batch's fault; never-late, store-8-late, lost-update, plain-go, store-8, lost-wake and one-processor fail as they must. The one-processor control is held to one batch, or rare preemptions would let it pass.
+- **Read by a non-author** on the Mac: holds.
+- **Run on arm64:** the generated forms and the 28 checks; run1 177 s on a loaded host, run2 92 s, run3 81 s; the C reference 84 s. After the last commit one run of the C reference (no gate step) failed lost-update under load, 22 meetings of 102, and said so. Not run: amd64.
+- The needed count of late wake-ups is a fixed 27: built as recommended, not ruled by the user.
