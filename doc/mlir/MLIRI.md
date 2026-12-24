@@ -1556,8 +1556,13 @@ refuses it with, so that the census classes the two roads' refusals together. Th
 - **arith's rounding modes** (`roundingmode` on addf, subf, mulf, divf, ArithOps.td:96-127; truncf's, ArithOps.td:1563-1595). They
   were dropped: every op rounded to nearest. ArithToLLVM lowers an op with a mode to `llvm.intr.experimental.constrained.*` in
   that mode (ArithToLLVM.cpp:92-110, 158-162, 193-197, 204-210; arith-to-llvm.mlir:388-440). `floatBinRounded` computes the exact
-  result (math/big) and rounds it to the type in the mode: `downward`, `upward`, `toward_zero`, `to_nearest_away`;
-  `to_nearest_even` or no mode is the IEEE operation. A result that is exactly zero takes the mode's sign (downward gives -0).
+  result (math/big) and rounds it to the type in the mode, once: `downward`, `upward`, `toward_zero`, `to_nearest_away`;
+  `to_nearest_even` or no mode is the IEEE operation. On a type narrower than f64 the exact value is first rounded to odd in
+  float64 (the nearest double, nudged toward the exact value only when its last bit is even), then to the type in the mode: 53
+  bits are at least twice the type's precision and two more, so the two steps give the exact value's one rounding (Boldo and
+  Melquiond, "When double rounding is odd", 2005), as mlirflat's `fp-round` does. f9b29f6ead nudged whatever the last bit, and
+  so rounded twice: `1.0 + -0x1.fffffep-54 : f32` downward gave 1.0, where it is 0x3F7FFFFF. A result that is exactly zero
+  takes the mode's sign (downward gives -0).
   `roundingMode` reads the mode by keyword or by its case number (the generic print writes `roundingmode = 2 : i32`;
   ArithBase.td:180-195's cases 0-4) and refuses another. truncf read the number as its keyword and so ignored it; it now reads it
   the same way.
@@ -1568,6 +1573,10 @@ refuses it with, so that the census classes the two roads' refusals together. Th
   (ComplexToStandard.cpp:406, 518-519, 781-782) follow the same rule. A RUN line whose pipeline has `-convert-math-to-libm` keeps
   the C library's (MathToLibm.cpp:188-199): `pipeline-passes` gives it the driver option `--math-to-libm` (Options.MathToLibm).
   test/mlir/mliri-own/complex.mlir is such a line.
+- **a mode on f80 or f128**. mliri holds a float's value as a float64, and these two not at all (`fget`: a NaN; doc/core/LIMITS.md
+  §13), so a mode on one would be silently wrong. `roundingModeOf` refuses it by name when an operand or the result is either,
+  `attr: arith.addf of f80 at a rounding mode of its own`, in the words mlirflat's `fp-round` refuses f64's with (mlirflat refuses
+  f80 and f128 outright, class `float`). No mode, or `to_nearest_even`, still runs as before.
 - **dlti's index width** (`dlti.dl_spec` on the module, ConvertToLLVMPass.cpp:176-178, func-to-llvm-datalayout.mlir:10-17). An
   index of other than 64 bits is refused, `attr: builtin.module's attribute dlti.dl_spec, an index of N bits`. MLIR runs such a
   module with a narrower index, which mliri does not model. Before, it ran with 64 bits: 2^31 - 1 + 1 printed 2147483648 where
@@ -1588,20 +1597,25 @@ The refusals of the module (the dlti, layout and memory-space checks) run once t
 
 ### 19.1 Results
 
-- mliri's own tests, test/mlir/mliri-own/: words.mlir has three runs. The first prints the values. The other two store to a
-  constant global, one by memref.store and one by vector.store. words-layout.mlir, words-memspace.mlir and words-dlti.mlir
-  are refused, one each (`not mlir-runner ... 2>&1`). The seven runs pass at eval and at AOT; their rows are recorded.
+- mliri's own tests, test/mlir/mliri-own/: words.mlir has four runs. The first prints the values. The second and third store
+  to a constant global, one by memref.store and one by vector.store. The fourth, #17 (entry `odd`), rounds once where twice
+  differs: f32's addf and subf in four modes, bf16's, and a vector<2xf32>'s; its values are Arbace's expectation by hand,
+  awaiting gcc 15.2's. words-layout.mlir, words-memspace.mlir and words-dlti.mlir are refused, one each (`not mlir-runner ...
+  2>&1`), and words-f80.mlir twice, arith.addf and arith.truncf. The nine runs pass at eval and at AOT; their rows are recorded.
   At the base 24090a23af each fails. The base driver prints the values rounded to nearest (truncf too: 1065353216 for
   upward) and log1p and expm1 as 1e-10. Both stores end 0, and the three modules run (1, 1, 2147483648).
+  At f9b29f6ead #17 prints 1.0 (1065353216, bf16 16256) in every lane, and words-f80.mlir's two runs end 0 printing nan.
 - Their mutants (`MLIRI_MUTANT`, `wordsMutant`), run by hand:
   - `rounding-nearest` gives #14 the base's values;
   - `constant-writable` ends #15 and #16 with 0;
-  - `words-unchecked` runs the three refused modules.
+  - `words-unchecked` runs the three refused modules;
+  - `rounding-twice` (f9b29f6ead's nudge) gives #17 f9b29f6ead's values;
+  - `wide-mode` runs words-f80.mlir's two (nan).
 
   The control `words-log1p-libm` (test/mlir/controls-eval.edn, `--math-to-libm`) fails #14 at eval and at AOT, as it must.
 - The files whose rows could move were run by `bin/repr-mlir eval --only` and `--aot --only`: complex.mlir, enums.mlir,
   fma.mlir, Complex/CPU/correctness.mlir, SparseTensor/CPU/sparse_complex_ops.mlir and Standard/CPU/test_subview.mlir (a
-  constant global that is never stored). All 15 runs pass, as recorded. complex.mlir passes because its pipeline has
+  constant global that is never stored). All 18 runs pass, as recorded. complex.mlir passes because its pipeline has
   `-convert-math-to-libm`: before `--math-to-libm` was added, its row failed. A grep over mliri-files.txt and runner-files.txt
   finds no file that uses a rounding mode, dlti, a memory space that is not an integer, or a store to a constant global.
 

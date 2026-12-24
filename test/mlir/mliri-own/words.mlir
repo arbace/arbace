@@ -14,6 +14,13 @@
 // RUN: mlir-opt %s -convert-to-llvm | mlir-runner -e main -entry-point-result=void -shared-libs=%mlir_c_runner_utils | FileCheck %s
 // RUN: mlir-opt %s -convert-to-llvm | not mlir-runner -e store_const -entry-point-result=void -shared-libs=%mlir_c_runner_utils 2>&1 | FileCheck %s --check-prefix=STORE
 // RUN: mlir-opt %s -convert-to-llvm | not mlir-runner -e vstore_const -entry-point-result=void -shared-libs=%mlir_c_runner_utils 2>&1 | FileCheck %s --check-prefix=VSTORE
+// RUN: mlir-opt %s -convert-to-llvm | mlir-runner -e odd -entry-point-result=void -shared-libs=%mlir_c_runner_utils | FileCheck %s --check-prefix=ODD
+// Entry odd (Arbace's own, LICENSE.md): a mode rounds the exact value once (IEEE 754 4.3): 1 - (2^-53 - 2^-77), the
+// operand 0xA4FFFFFF, downward and toward_zero is 1 - 2^-24, 0x3F7FFFFF, where the double nearest, 1 - 2^-53, rounded again
+// would give 1.0; 1 + (2^-52 - 2^-76), 0x257FFFFF, upward is 1 + 2^-23, 0x3F800001, the double nearest being 1 + 2^-52; subf
+// of the negated operand the same; bf16's 1 - (2^-53 - 2^-61), 0xA4FF, downward 1 - 2^-8, 0x3F7F; the same in a
+// vector<2xf32>, each lane once. The bits are Arbace's expectation, by hand, awaiting gcc 15.2's (fesetround and the same
+// sums).
 
 memref.global "private" constant @c : memref<2xf32> = dense<[1.0, 2.0]>
 
@@ -81,5 +88,44 @@ func.func @vstore_const() {
   %v = arith.constant dense<[5.0, 6.0]> : vector<2xf32>
   // VSTORE: mliri: global: a store to the constant global @c
   vector.store %v, %g[%c0] : memref<2xf32>, vector<2xf32>
+  return
+}
+
+func.func @odd() {
+  %one = arith.constant 1.0 : f32
+  %n = arith.constant 0xA4FFFFFF : f32
+  %p = arith.constant 0x257FFFFF : f32
+  %pn = arith.constant 0x24FFFFFF : f32
+  %np = arith.constant 0xA57FFFFF : f32
+  %0 = arith.addf %one, %n downward : f32
+  %1 = arith.addf %one, %n toward_zero : f32
+  %2 = arith.addf %one, %n upward : f32
+  %3 = arith.addf %one, %n to_nearest_away : f32
+  %4 = arith.addf %one, %p upward : f32
+  %5 = arith.addf %one, %p downward : f32
+  %6 = arith.subf %one, %pn downward : f32
+  %7 = arith.subf %one, %np upward : f32
+  %r = vector.from_elements %0, %1, %2, %3, %4, %5, %6, %7 : vector<8xf32>
+  %ri = arith.bitcast %r : vector<8xf32> to vector<8xi32>
+  // ODD: ( 1065353215, 1065353215, 1065353216, 1065353216, 1065353217, 1065353216, 1065353215, 1065353217 )
+  vector.print %ri : vector<8xi32>
+  %b1 = arith.constant 1.0 : bf16
+  %bn = arith.constant 0xA4FF : bf16
+  %b0 = arith.addf %b1, %bn downward : bf16
+  %b2 = arith.addf %b1, %bn upward : bf16
+  %bv = vector.from_elements %b0, %b2 : vector<2xbf16>
+  %bi = arith.bitcast %bv : vector<2xbf16> to vector<2xi16>
+  // ODD-NEXT: ( 16255, 16256 )
+  vector.print %bi : vector<2xi16>
+  %vo = vector.from_elements %one, %one : vector<2xf32>
+  %vy = vector.from_elements %n, %p : vector<2xf32>
+  %vd = arith.addf %vo, %vy downward : vector<2xf32>
+  %vu = arith.addf %vo, %vy upward : vector<2xf32>
+  %vdi = arith.bitcast %vd : vector<2xf32> to vector<2xi32>
+  %vui = arith.bitcast %vu : vector<2xf32> to vector<2xi32>
+  // ODD-NEXT: ( 1065353215, 1065353216 )
+  vector.print %vdi : vector<2xi32>
+  // ODD-NEXT: ( 1065353216, 1065353217 )
+  vector.print %vui : vector<2xi32>
   return
 }
