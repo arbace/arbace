@@ -45,6 +45,7 @@ static void flags(void) {
   NO(EBADF, writev(rd = open(F, O_RDONLY), v, 0)), NO(EBADF, readv(wr = open(F, O_WRONLY), v, 0)), NO(EBADF, writev(rd, v, 1025)), NO(EBADF, readv(wr, (void *)8, 2));
   NO(EBADF, syscall(SYS_read, wr, b, 0L)), NO(EINVAL, syscall(SYS_pread64, wr, b, 1L, -1L)), NO(EINVAL, syscall(SYS_pwrite64, rd, b, -1L, -1L)), close(rd), close(wr);
   pipe(q), NO(ESPIPE, syscall(SYS_pread64, q[1], b, -1L, 0L)), NO(ESPIPE, syscall(SYS_pwrite64, q[0], b, -1L, 0L)), close(q[0]), close(q[1]);
+  q[0] = open("/dev/zero", O_RDWR), CK(pread(q[0], b + 40, 4, 0) == 4 && pwrite(q[0], b, 4, 9) == 4), close(q[0]);
   v[0].iov_len = 0, NO(EFAULT, syscall(SYS_pread64, d, b, -1L, 0L)), NO(EISDIR, syscall(SYS_pread64, d, b, 1L, 0L)), CK(!readv(d, v, 1)), close(d);
   CK(size(fd) == 10 && lseek(fd, 0, SEEK_CUR) == 10);
   struct pollfd p = {fd, POLLRDNORM, 0}, w = {fd, POLLWRNORM | POLLPRI, 0};
