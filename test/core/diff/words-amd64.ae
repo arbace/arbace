@@ -1,0 +1,39 @@
+;; The meaning table's answer for one amd64 instruction, for bin/lib/core/mach-words (doc/core/SPEC.md §46.10): TABLE FILE [FROM TO], FILE's lines
+;; "HEX FLAGS" each decoded and its row run from the state of words-amd64.c; FROM TO a wrong meaning put in the table's text, the control. A line:
+;; HEX FLAGS and NONE (no instruction), or INSTRUCTION SIZE and REFUSED WHY (no row, by name), RUN WHY (stopped by name), TRAP WHY, or OK and the state.
+(require '[arbace.kernel.asm.amd64 :as a] '[arbace.kernel.asm.meaning :as m] '[arbace.string :as str])
+(def t (let [[table _ from to] *command-line-args* s (slurp table)]
+         (when (and from (not (str/includes? s from))) (throw (ex-info (str "the control's text is not in the table: " from) {})))
+         (m/table (read-string (if from (str/replace s from to) s)))))
+(def gprs '[RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15])
+(def in [0x10000200 3 5 0x10000210 0x10000240 0x110000220 0x1100001f0 0x110000230 0x100001e0 -16 0x30 0x10000250 0x110000208 0x1122334455667788 0x40 0x10000218])
+(def two64 (.shiftLeft BigInteger/ONE 64))
+(defn u [v] (let [b (biginteger v)] (if (neg? (.signum b)) (.add b two64) b)))
+(defn xw [k] (bit-xor (unchecked-multiply k 0x0123456789abcdef) (if (zero? (rem k 3)) 0x40490fdb3f800000 0x3ff0000000000000)))
+(def base (into {} (concat (for [i (range 0x100 0x400)] [(+ 0x10000000 i) (bit-and 255 (+ (* i 7) (quot i 256)))])
+                           (for [i (range 0x100 0x400)] [(+ 0x110000000 i) (bit-and 255 (+ (* i 13) 5 (quot i 256)))]))))
+(def st0 (merge (zipmap gprs in) (zipmap (map #(symbol (str "XMM" %)) (range 16)) (for [i (range 16)] (.or (.shiftLeft (u (xw (inc (* 2 i)))) 64) (u (xw (* 2 i))))))
+                '{FS 0 GS 0 DF 0 MXCSR 0x1f80 MXE 0 FCW 0x37f FEX 0 TOP 0 FTW 0 FC0 0 FC1 0 FC2 0 FC3 0} (into {} (for [i (range 8)] [(symbol (str "FPR" i)) (biginteger 0)]))))
+(def fb '{CF 0 PF 2 AF 4 ZF 6 SF 7 OF 11})
+(def stores? #{'st 'atomic-store 'rmw 'cas 'st-undef 'reserve-store})
+(defn hx [v] (if (= :undefined v) "?" (.toString (u v) 16)))
+(def place 0x50000800)
+(doseq [l (str/split-lines (slurp (second *command-line-args*)))
+        :let [[h f] (str/split l #" ") bs (mapv #(Long/parseLong (apply str %) 16) (partition 2 h)) fl (Long/parseLong f 16)
+              d (try ((:decode a/isa) {:arch (:arch a/isa) :bytes bs :off 0 :addr place}) (catch arbace.lang.ExceptionInfo e nil))]]
+  (if-not (:insn d)
+    (println h f "NONE")
+    (let [{:keys [insn ops mods size]} d nxt (+ place size) at (:pc ((:flow a/isa) {:insn insn :ops ops})) ops (vec ops) target (when at (+ nxt (long (nth ops at))))
+          ss (try (m/instance t insn (if at (assoc ops at :target) ops) mods {:pc place :next nxt}) (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e))))
+          head (str h " " f " " (str/replace (pr-str insn ops mods) " " "_") " " size)]
+      (if (string? ss)
+        (println head "REFUSED" (str/replace ss " " "_"))
+        (let [code (into {} (map-indexed (fn [i b] [(+ place i) b]) bs)) mem (merge base code)
+              e (try (m/run ss (assoc (into st0 (for [[c b] fb] [c (bit-and 1 (bit-shift-right fl b))])) :bytes mem)) (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e))))]
+          (cond (string? e) (println head "RUN" (str/replace e " " "_"))
+                (:trap e) (println head "TRAP" (str/replace (str (:trap e)) " " "_"))
+                :else (println head "OK" (let [g (:goes e)] (hx (cond (nil? g) nxt (= g :target) target :else g)))
+                               (str/join " " (map #(hx (get e %)) gprs)) (str/join "" (map #(str (hx (get e %))) '[CF PF AF ZF SF OF DF])) (hx (get e 'MXE))
+                               (str/join " " (for [i (range 16)] (hx (get e (symbol (str "XMM" i))))))
+                               (if (some stores? (flatten (tree-seq coll? seq ss)))
+                                 (str/join " " (for [[p b] (sort-by first (:bytes e)) :when (not= b (get mem p))] (str "@" (Long/toHexString p) "=" (hx b)))) ""))))))))

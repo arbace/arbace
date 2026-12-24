@@ -120,8 +120,7 @@ arbace_tool -e "
                                           (and (corpora (corpus subject)) (or (= :run level) (corpora (corpus reference)))))))
                                runs)))
       ;; the controls no step judges, each with its reason; an entry that is judged or gone fails
-      unjudged {\"_control/tokens-gcc/fannkuchredux-vs-fasta-8\"
-                \"the gcc -E digest is judged only by check --tokens under ARBACE_C_JUDGE=gcc, which no step runs: by hand\"}
+      unjudged {}
       cc (edn \"test/c/controls.edn\")
       planted {:id \"_planted/cross-corpus\" :level :roundtrip-own :subject \"gcc-va-opt/a.c\" :reference \"gcc-cpp-c23/b.c\"}
       lost (fn [cs] (for [c cs :when (and (not (judged? c)) (not (unjudged (:id c))))] (:id c)))

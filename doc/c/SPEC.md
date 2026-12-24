@@ -2434,6 +2434,19 @@ operand compare it in its own format, ordered comparisons only once it compares 
 an overflow or an inexact value. ci's natives read a `double`: isunordered raised the conversion's exceptions, and the other three, whose
 argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
+So too a call that binds to one of those natives by a declaration of the unit's own (x87-inf-1224): an asm label naming it, the way
+arbace.cpp.lower declares clang's call of a builtin it does not know (torture-execute/pr39228.c's IR, `call i32 (x86_fp80, ...)
+@__builtin_isinfl`, lowered as `unsigned g(...) __asm__("__builtin_isinfl")`). An operand it classifies passed wide (a `long double`,
+`_Float128` or decimal through `...`, which keeps it as it is, or as a parameter of that type) is classified inline at the type it is
+passed at, as the builtin called directly classifies it: isnan, isinf, isinf_sign, isfinite, isnormal, signbit, fpclassify and
+isunordered, and the spellings the table holds as their generic native (isnanf and isnanl, isinff and isinfl, finite, finitef and
+finitel, signbitf and signbitl: each answers of the value as passed, not converted to its own type). The native read the double a wide
+argument does not have, 0.0: isinfl of x87's infinity 0, finitel of a NaN 1 (test/c/run/builtin-classify-native.c, each call against
+the direct builtin's answer over nine values of each wide type; gcc links no `__builtin_` symbol, so its reference is the program's
+`-DDIRECT_ONLY` build, the direct calls alone). The direct emission does the same for an x86_fp80 by is.fpclass's reading of its bits
+(arbace.kernel.llvm.emit's wide-native-call; test/core/kernel/llvm-fp80-classify.ll, its control `:wide-native-as-is`). The natives
+of a double alone (`__builtin_fabs`, `__builtin_sqrt` and the like) are left out: a long double passed where a double is read is
+undefined in C, and no lowering writes it. Built as recommended, not ruled by the user.
 
 **`__builtin_issignaling`** (llvm-direct-cures-1223; arbace.cpp.lower's is.fpclass of a signaling NaN calls it, and ci had built
 none, C's link refusing it by name; test/c/run/builtin-issignaling.c): by the value's bits as gcc 15.2 answers. float, double and
@@ -2449,7 +2462,12 @@ both had no value there, so a file-scope array bounded by either was refused, "v
 folds them by fold_builtin_classify and fold-const-call.cc): a nans builtin's signaling NaN of a tag real_nan reads (`:snan-const`;
 another tag's call is no constant to gcc, which refuses such a bound: test/c/refused/nans-junk-bound.c, a80665d's F2) is a NaN and
 signaling; cast to another real binary type a quiet one, real_convert quieting it, isnan 1 and issignaling 0, and to its own type
-still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c); a number by its value (the
+still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c), and so through a second
+operation (x87-inf-1224, `snan-conv-to`; test/c/run/builtin-classify-chain.c, its 14 pairs once refused as variably modified): a
+cast of a cast, a quiet NaN quiet through any conversion and a signaling one signaling only through casts to its own type,
+`(double)(float)` quiet, `(double)(double)` signaling; unary `-` and `+` keeping it as it is; a conditional whose condition is a
+constant, its chosen operand at the result's type; and a cast to any real binary type, `_Float128` and the _FloatN types among
+them; a number by its value (the
 checker's NaN values are quiet); an operand hiding a side effect none; test/c/run/builtin-classify-bound.c. Built as
 recommended, not ruled by the user.
 
@@ -2839,8 +2857,40 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
   grows a file's mapping (mremap-file-run; it gave a private copy, zeros past its end),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
-  `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
-  asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
+  `prlimit64`. The limits: a child process does not get the program's resource limits; `tcgetattr` is `ENOTTY`.
+- **Answers that were a default** (crt-silent-1224; silent-answers-run, setlkw-wait-run, kill-group-run, clone-flags-run): `unlinkat` with a flag but
+  `AT_REMOVEDIR` is `EINVAL` (it removed the file); a count of bytes that wraps the address space is `EFAULT` and an iovec's length below 0 `EINVAL`, before any
+  byte moves (`write(fd, b, -1)` wrote all that was mapped after `b`); `rt_sigprocmask` and `rt_sigaction` read the new set and action before they write the
+  old, which may be the same object; `POLLRDNORM` and `POLLWRNORM` are ready where a description always is. A directory's `lseek` goes to the place `d_off`
+  gave, and at 0 the directory is read again; `SEEK_END` there is `EINVAL`, a named limit where the file system knows its end. `wait4` refuses an option Linux has not (`EINVAL`), knows
+  `__WALL`, `__WCLONE` (no child: every one's exit signal is `SIGCHLD`) and `__WNOTHREAD`, matches pid 0 and below -1 by process group, and gives the
+  child's `struct rusage` (zeros for a vfork child that ended before its `execve`). `getpgrp` and `getpgid` are the host's. `kill` of the program's group or of a child's reaches the program
+  and its children there; a child's own children, and other processes of the group, are not told, a named limit, and any other group is `ESRCH`. `F_SETLKW` is asked again
+  and again while other threads run, an interval timer is armed or a child's `SIGCHLD` has a handler (a signal from outside the process reaches no program, above), so it gives way to both; that wait tells no deadlock (`EDEADLK`) and one there never ends, a named limit, the host's own wait does.
+  `clone` of a vfork child with a flag that would share or tell more (`CLONE_FILES`, `CLONE_FS`, `CLONE_PARENT_SETTID`, no `SIGCHLD`), and of a
+  thread that would not share the descriptors, the directory and the actions, or with a flag not known, ends the program by name (it went on without: built as recommended, not ruled).
+- **Options that were read past** (crt-silent-2-1224, silent-options-run; each answered as if it were not there): a flag `fstatat`, `faccessat2`, `dup3`, `pipe2`,
+  `getrandom` or `faccessat2`'s mode does not know is `EINVAL`; `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` of `faccessat2` are done, `pipe2`'s `O_DIRECT` the host's, the
+  write end's alone; `faccessat2` with an empty name asks of the open file itself, a pipe or a file removed too, and `fstatat` takes no name as the empty one. A
+  descriptor not open for a read or a write is `EBADF` whatever the count, a `pread` or `pwrite` place below 0 `EINVAL`. `mmap` checks as do_mmap: no kind `EINVAL`, no room in the address space
+  `ENOMEM`, `MAP_FIXED_NOREPLACE` over a mapping `EEXIST`, `MAP_32BIT` below 2 GiB, `MAP_SHARED_VALIDATE` with a flag not known `EOPNOTSUPP`; from 1 GiB on the host is asked
+  whether it would map as much (its overcommit; `ENOMEM`, where Go ended the run) and the mapping lies below the others; `mremap` to such a size (`realloc`'s) asks about the growth, keeps the old bytes at a refusal and has the host move its pages, so holes
+  stay holes. `MAP_DROPPABLE` is `EINVAL`, a named limit. `munmap` past the
+  address space is `EINVAL`. `mprotect` with `PROT_WRITE` of a file's mapping made without asks the host: `EACCES` for a shared one of a descriptor not open for
+  writing, else the page is writable (a store there ended the run by Go's own fault); the mappings before one refused, or before a hole, are changed, as Linux does. `fsync` and `fdatasync` give the host's answer, a pipe's `EINVAL`, and `EINVAL` for a stream in memory.
+  `SS_AUTODISARM` takes the alternate stack from the thread for the handler's time; after a `longjmp` out of such a handler it is armed again, where Linux leaves it off: a named limit.
+  `sigaction` keeps the flags Linux knows alone and no `SIGKILL` or `SIGSTOP` in its mask. `futex` checks the word's place, a requeue's counts and `FUTEX_CLOCK_REALTIME`; a wake whose count is 0 or below wakes one,
+  as futex_wake counts, but a requeue's 0 none. `clock_getres` is the host's,
+  the program's own processor clocks by number (`clock_getcpuclockid`) are its clocks, `sync` and `sysinfo` the host's.
+- **What a program is started with and what it writes** (crt-spawn-1224, descriptors-kept-run): the descriptors above 2 its runner was given and that are not
+  close-on-exec are the program's, by number, place and flags, from a shell or another ci program (it had none: `EBADF`). The standard ones are the host's files, with their size, places, modes and flags (they were character devices without places; `0<>FILE` is read
+  and written; `F_GETFL` said `O_RDONLY` and `O_WRONLY` whatever they were). ci's own harness closes its descriptors before it starts a program (`ci_close`). A `write` of 1 is the host's at once: the runner had a buffer of
+  64 KiB between, so a reader of a pipe saw nothing before the program's end, and two programs that ask and answer waited for good. What musl's stdio holds back it holds
+  back as under gcc. The standard output and error are copies of the runner's descriptors, since Go ends a process whose write of 1 or 2 is an `EPIPE`, whatever its `SIGPIPE`;
+  the runner's own 0 and 1 are `/dev/null` from the start on, so a program's close of its is seen at the other end. The limits: the signals ignored or blocked at the start (`trap '' PIPE`) are not the program's, each has its default action and none is
+  blocked (Go has put its own handlers in and unblocked what it needs before crt runs, and a harness started by `nohup` would change a row's answers), nor does its child start with those it ignores
+  or blocks; a program that closes 2 does not end that pipe (the runner's fault line goes there); a 0, 1 or 2 closed at the start is `/dev/null`;
+  an inherited `O_PATH` descriptor stays a child's though the program closed it; the REPL's C program has the standard three alone, as streams without places.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
@@ -3231,8 +3281,8 @@ emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 co
 significand), amd64's wide class its step (CR12-A13). Each conversion that gives its integer
 indefinite value (or the unsigned 64-bit sequence's 0 past 2^64) raises FE_INVALID, as `cvttsd2si` and `fistp` do: crt's
 FFlags, set by ci's `cvtt64` and `cvtt32` and crt's `Fist` and `FistU64` (the 12-22 sweep's row 5; before, no flag:
-`(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is not
-raised by these conversions (nor by ci's double arithmetic). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
+`(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is
+raised by these conversions, as by ci's double arithmetic, only in a program that asks for the flags (`(fpflags)`, below). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
 raise it on their indefinite paths (fcvtzs never runs there); amd64's `gen-f2i` when cvttsd2si's result is the indefinite
 value and the operand is a NaN, below the range, or past its upper end, and its `x87-to-int!` from the x87's own IE
 (cleared on the u64 path of 2^63 to 2^64); the control `--f2i-no-invalid` drops it. Control: test/c/run/ftoi-invalid.c
@@ -3452,7 +3502,9 @@ Since queue 522 (CR3 (a), the user's ruling of 2026-11-22) `long double` (and `_
 ABI has it, musl read in the same configuration; x87's `fsqrt` and `fpatan` templates are lowered to `sqrtl` and `atan2l`.
 `<fenv.h>`'s flags and rounding directions are crt's (FFlags, RoundMode): raised and honoured by the software formats and
 the wide integer conversions; float and double arithmetic raises FE_INVALID for a NaN result of an invalid operation or a
-signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats).
+signaling operand, nothing else (no FE_INEXACT, FE_OVERFLOW, and round to nearest only, for the hardware formats), unless the
+program asks: one that names `fetestexcept`, `fegetexceptflag`, `fegetenv` or `feholdexcept` has the command `(fpflags)` first in its
+node program, and its float and double operations then raise every flag x86-64's do (fp-flags-1224, doc/core/SPEC.md §12).
 A conversion between two of these formats, or one of them and `_Float16`, is an operation too (Annex F): it quiets a signaling NaN
 and raises FE_INVALID (`r32` and `r16`; test/c/run/snan-convert.c), where a copy at one type keeps its bits (op-fcv-1223).
 A program reaches no other direction: `fesetround` and `fesetenv` refuse them (§12.2, c-left-3-1223).
