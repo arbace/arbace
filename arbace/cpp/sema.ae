@@ -509,7 +509,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Classes: members by name, through the bases
 
-(declare gcc-type-str header-node?)
+(declare gcc-type-str gcc-decl header-node?)
 
 (defn class-lookup
   "[[class-id entity] ...]: the members named `nm` in class `id` or, if none, in its bases ([class.member.lookup]: the
@@ -973,6 +973,8 @@
                                        :else (:default l))))]
               (recur (:parent s) (or copy (when (= :copy mode) l))))))))))
 
+(declare mptr-fn-node)
+
 (defn- decltype-of
   "decltype(e) ([dcl.type.decltype]/1): the operand the native parser kept for the text `t`, analyzed in `scope`
   (unevaluated: its result is not kept); an unparenthesized id-expression or member access its entity's declared type,
@@ -1168,6 +1170,11 @@
         ;; ([dcl.type.decltype]/1.3, [over.over]/1's set of one: `decltype(f)`, <refwrap.h>'s users); several, ill-formed)
         (and (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x)) (= 1 (count (distinct (:fns x)))))
         (:ty (fnd (first (:fns x))))
+        ;; (cpp-noexcept-type-1224, the code generator: and `&C::f` of one member function, its pointer to member's type, mptr-fn-node's
+        ;; ([dcl.type.decltype]/1.5, [over.over]/1's set of one): `Mem<decltype(&S::f)>` had been of an overload set's type, no partial
+        ;; specialization over `R (C::*)(A...) noexcept(NX)` matched)
+        (and (not (checking?)) (= :mptr-fnset (:op x)) (= 1 (count (distinct (:fns x)))))
+        (:ty (mptr-fn-node (first (:fns x))))
         ;; (cpp-sema-ovl, the checker: decltype of an overload set's name of two or more functions, no target type choosing one,
         ;; [dcl.type.decltype]/1 with [over.over]/1: GCC's "decltype cannot resolve address of overloaded function",
         ;; cpp0x/decltype2.C's `decltype(bar) z;`; not in a substitution, whose failure it would be)
@@ -1534,6 +1541,26 @@
 
 (def ^:dynamic *nttp-type* "cpp-diff-3-1223: true while a non-type template parameter's type is resolved (template.ae's param-type)." nil)
 
+(declare noexcept-of)
+
+(defn- fn-type-nx
+  "cpp-noexcept-type-1224, the code generator: the noexcept of a function type form since C++17 ([except.spec]/1 with
+  [dcl.fct]/1) from its metadata `m`: true (`noexcept`, `noexcept(true)`, `throw()`, or noexcept(e) of a constant e true), a
+  dependent operand's value as const-form gives it, {:i ...} (a template parameter's: abi's DO <expression> E), or nil (none,
+  false, or an operand not evaluated: plain, as before)."
+  [scope m]
+  (let [e (:noexcept m)]
+    (cond (true? e) true
+          (false? e) nil
+          (nil? e) (when (= "" (some-> (:cpp/throw m) str str/trim)) true)
+          (and (seq? e) (= 'cpp/text (first e)) (string? (second e)))
+          (let [x (str/trim (second e))
+                v (when-let [h (:const-bound @hooks)] (try (h scope e) (catch arbace.lang.ExceptionInfo _ nil)))]
+            (cond (map? v) v
+                  (number? v) (when-not (zero? (long v)) true)
+                  :else (when (noexcept-of scope (str "() noexcept(" x ")")) true)))
+          :else nil)))
+
 (defn resolve-type-form [scope f]
   (cond
     (symbol? f)
@@ -1752,6 +1779,12 @@
              (and (checking?) (>= (long *cxx-year*) 17)
                   (let [m (meta f)] (or (true? (:noexcept m)) (and (nil? (:noexcept m)) (= "" (some-> (:cpp/throw m) str str/trim))))))
              (assoc :nx true)
+             ;; (cpp-noexcept-type-1224, the code generator: and its own since C++17 -- `void (*)() noexcept` and `void (*)()` two
+             ;; types, their overloads, specializations and symbols two (`Do`, abi's <exception-spec>) -- `noexcept(e)` of a constant
+             ;; e evaluated in `scope` (an alias template's `noexcept(B)` for B = true), a dependent one kept as the bound of an
+             ;; array is, {:i ...}, for DO <expression> E)
+             (and (not (checking?)) (>= (long *cxx-year*) 17))
+             (as-> t (if-let [v (fn-type-nx scope (meta f))] (assoc t :nx v) t))
              ;; (cpp-sema-body, the checker: a function type's cv-qualifier-seq and ref-qualifier, [dcl.fct]/4 and /6 -- `typedef void
              ;; FC() const;`, an abominable function type -- as member-ptr's :cq, :vq and :refq, for the rules that judge such a
              ;; type outside a member function's declaration (typeid's operand, a pointer or a reference to it formed))
@@ -3710,6 +3743,9 @@
         ;; (cpp-def3: the noexcept-specifier's surely failing operand, kept for cx-nx-needed!)
         nx-e (atom nil)
         nx-v (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of tscope qt))
+        ;; (cpp-noexcept-type-1224, the code generator: its function type noexcept too when its specifier evaluates so, a
+        ;; computed one's -- libstdc++'s `noexcept(__and_<...>::value)` -- as a written one's, [except.spec]/1)
+        ty (if (and nx-v (not (checking?)) (>= (long *cxx-year*) 17) (abi/fn? ty) (not (:nx ty))) (assoc ty :nx true) ty)
         ;; (cpp-def3, the checker: before C++17, a dynamic exception specification's type-ids resolved with the declaration
         ;; ([except.spec] of C++14, /2: each an adjusted type, no incomplete one): one naming a member of a type that is no class --
         ;; `throw(typename T::X)` for T = void -- is GCC's "'void' is not a class, struct, or union type", at the function:
@@ -4003,6 +4039,17 @@
               (*on-refusal* (ex-info (str "codegen: binding reference of type '" (:name (abi/cls m)) "&' to 'const " (:name (abi/cls m)) "' discards qualifiers")
                                      {:codegen/refused :init})
                             n)))))
+      ;; (cpp-noexcept-type-1224, the code generator: [except.spec]/5, every declaration of a function has the first one's exception
+      ;; specification -- `void f(); void f() noexcept {}`, extern "C" alike, is ill-formed: g++'s "declaration of 'void f()
+      ;; noexcept' has a different exception specifier" (an error unless the first declaration is a system header's, a pedwarn
+      ;; then); `throw()` is noexcept, [except.spec]/2, so `void g() throw(); void g() noexcept {}` agree. A namespace-scope function
+      ;; declared twice in the main file, neither a specialization nor a deallocation function, implicitly noexcept, [except.spec]/9)
+      (when (and (not (checking?)) (>= (long *cxx-year*) 17) (= :fn k) (nil? cid) (not (header-node? n)) (nil? *instantiating*)
+                 (not (:tinst (fnd id))) (not (:tinst f)) (:node (fnd id)) (not (header-node? (:node (fnd id))))
+                 (not (str/starts-with? (str (:name n)) "operator delete"))
+                 (not= (boolean (:nx (:ty (fnd id)))) (boolean (:nx ty))))
+        (throw (ex-info (str "codegen: declaration of '" (gcc-decl ty (str (:name n))) "' has a different exception specifier")
+                        {:codegen/refused :redecl :cx/node n})))
       (upd-fn! id (fn [g] (cond-> (merge g (select-keys pinfo (if body [:param-names :param-const :param-volatile] [])))
                             ;; (cpp-sema-ovl, the checker: declarations of one function whose types differ in noexcept alone --
                             ;; GCC's "declaration of ... has a different exception specifier", or its discarding a system header's
@@ -10515,6 +10562,11 @@
            (= (abi/unq (:to to)) (abi/unq (:to from)))
            (or explicit? (and (or (:c (:to to)) (not (:c (:to from)))) (or (:v (:to to)) (not (:v (:to from)))))))
       (cast-node e :noop to)
+      ;; (cpp-noexcept-type-1224, the code generator: [conv.fctptr]/1 takes noexcept away and no implicit conversion adds it --
+      ;; `void (*q)() noexcept = gx;` of a plain gx, g++'s "invalid conversion from 'void (*)()' to 'void (*)() noexcept'")
+      (and (not (checking?)) (not explicit?) (or (and (abi/ptr? to) (abi/ptr? from)) (and (abi/mptr? to) (abi/mptr? from)))
+           (abi/fn? (abi/unq (:to to))) (abi/fn? (abi/unq (:to from))) (:nx (abi/unq (:to to))) (not (:nx (abi/unq (:to from)))))
+      (fail :conversion "invalid conversion from '" (gcc-type-str from) "' to '" (gcc-type-str to) "'")
       (and (abi/ptr? to) (abi/ptr? from))
       (let [fc (class-id (:to from)) tc (class-id (:to to))]
         (cond
@@ -10716,7 +10768,7 @@
           (and (= (abi/unq ft) (abi/unq tt)) (or (:c tt) (not (:c ft)))) (if (= ft tt) 0 0)
           ;; (cpp-sema-ovl, the checker: [conv.fctptr]/1, a pointer to noexcept function to a pointer to the function type without
           ;; noexcept, an Exact Match, [over.ics.scs]/3; ics marks it :fnptr)
-          (and (checking?) (abi/fn? ft) (:nx ft) (= (dissoc ft :nx) (dissoc tt :nx))) 0
+          (and (abi/fn? ft) (:nx ft) (= (dissoc ft :nx) (dissoc tt :nx))) 0
           (and (abi/void? tt) (or (:c tt) (not (:c (if (checking?) ft (arr-cv ft)))))) 2
           (and (class-id ft) (class-id tt) (abi/derived-from? (class-id ft) (class-id tt)) (or (:c tt) (not (:c ft)))) 2
           (qual-conv? ft tt) 0 ; (of several levels, of an array's elements: cpp-diff-1223)
@@ -11406,7 +11458,7 @@
                                       {:rank 3 :by u :then (ics {:op :call :ty (abi/non-ref rt) :cat (case (:k rt) :ref :lv :rref :xv :pr)} pt)})))
       (= :fnset (:op e)) (when (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))))
                            (when-let [g (fn-matching e (:to (abi/unq pt)))]
-                             (cond-> {:rank 0} (and (checking?) (:nx (:ty (fnd g))) (not (:nx (:to (abi/unq pt))))) (assoc :fnptr true))))
+                             (cond-> {:rank 0} (and (:nx (:ty (fnd g))) (not (:nx (:to (abi/unq pt))))) (assoc :fnptr true))))
       ;; (queue 380: &f of an overload set, its set's function the parameter's type matches, an exact match, [over.ics.scs]/3)
       (and (= :fnaddr (:op e)) (:set e) (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))) (fn-matching (:set e) (:to (abi/unq pt))))
       {:rank 0}
@@ -11438,7 +11490,7 @@
                         ;; to cv void*, to a base class's pointer)
                         (and (or (abi/ptr? ft) (abi/mptr? ft)) (= :bool (abi/bn tt))) (assoc :ptr-bool true)
                         ;; (cpp-sema-ovl: a function pointer conversion, better-ics?'s [over.ics.rank]/3.2.1)
-                        (and (checking?) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))
+                        (and (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))
                              (:nx (:to ft)) (abi/fn? (:to tt)) (not (:nx (:to tt))))
                         (assoc :fnptr true)
                         ;; (cpp-rind: [over.ics.rank]/4.2 (DR 1601), the promotion of an enumeration with a fixed
@@ -18011,7 +18063,10 @@
       ;; the conversion to a pointer to function and the static __invoke it returns
       ;; (cpp-sema-ovl, the checker: the function type of a noexcept call operator's conversion noexcept too,
       ;; [expr.prim.lambda.closure]/9 with [except.spec]/1: cpp1z/noexcept-type6.C)
-      (let [ivid (next-id) cvid (next-id) ft (cond-> {:k :fn :ret ret :ps ps :va false} (and (checking?) (>= (long *cxx-year*) 17) (or (:nx (:ty (fnd fid))) (:noexcept (fnd fid)))) (assoc :nx true))
+      (let [ivid (next-id) cvid (next-id) ft (cond-> {:k :fn :ret ret :ps ps :va false} (and (checking?) (>= (long *cxx-year*) 17) (or (:nx (:ty (fnd fid))) (:noexcept (fnd fid)))) (assoc :nx true)
+                                                                    ;; (cpp-noexcept-type-1224: the code generator's too, a noexcept lambda's, `+[]() noexcept {}` a
+                                                                    ;; `void (*)() noexcept`, its conversion function g++'s `cvPDoFvvE`)
+                                                                    (and (not (checking?)) (>= (long *cxx-year*) 17) (:lambda-nx (fnd fid))) (assoc :nx true))
             ipids (vec (for [pt ps] (let [pid (next-id)] (swap! *vars* assoc pid {:id pid :name nil :ty pt :storage :param :fn ivid}) pid)))
             lv (next-id)
             _ (swap! *vars* assoc lv {:id lv :name nil :ty t :storage :local :fn ivid})
@@ -18393,7 +18448,7 @@
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? cb ca)) (cvp (:ty a) (:ty b))
                         ;; (cpp-sema-ovl, the checker: [expr.type]/4.4, a pointer to noexcept function and one to the function
                         ;; type without it: the latter, the composite pointer type)
-                        (and (checking?) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (abi/fn? (:to (abi/unq (:ty a)))) (abi/fn? (:to (abi/unq (:ty b))))
+                        (and (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (abi/fn? (:to (abi/unq (:ty a)))) (abi/fn? (:to (abi/unq (:ty b))))
                              (= (dissoc (:to (abi/unq (:ty a))) :nx) (dissoc (:to (abi/unq (:ty b))) :nx)))
                         (abi/ptr (dissoc (:to (abi/unq (:ty a))) :nx))
                         (abi/ptr? (:ty a)) (:ty a) (abi/ptr? (:ty b)) (:ty b)
@@ -18695,7 +18750,9 @@
       :rref (gcc-decl (:to t) (str "&&" d))
       :mptr (gcc-decl (:to t) (str (if (map? (:cls t)) (gcc-type-str (:cls t)) (gcc-class-name (abi/cls (:cls t)))) "::*" (when (seq cv) (str " " cv)) d))
       :arr (gcc-decl (:of t) (str (wrap d) "[" (or (:n t) "") "]"))
-      :fn (gcc-decl (:ret t) (str (wrap d) "(" (str/join ", " (concat (map #(gcc-decl % "") (:ps t)) (when (:va t) ["..."]))) ")"))
+      :fn (gcc-decl (:ret t) (str (wrap d) "(" (str/join ", " (concat (map #(gcc-decl % "") (:ps t)) (when (:va t) ["..."]))) ")"
+                                   ;; (cpp-noexcept-type-1224: the code generator's noexcept function types as GCC spells them)
+                                   (when (and (:nx t) (not (checking?))) " noexcept")))
       (:tparam :tdep) (named (str (or (:name t) "?")))
       (named (or (:name t) "?")))))
 
@@ -19183,16 +19240,11 @@
                                                                 (when (and (= :new (:op x)) (not (checking?)) (map? (:alloc x)) (nil? (:fn (:alloc x)))
                                                                            (not (str/includes? (str (:sym (:alloc x))) "nothrow_t")))
                                                                   (reset! thr true))
-                                                                ;; (review N2a and N2c, the code generator: a call through a pointer or a
-                                                                ;; reference to function, in a lambda-declarator's noexcept operand alone
-                                                                ;; (*nx-strict*: a CXXNoexceptExpr node of the operand's own tree, N2e),
-                                                                ;; potentially-throwing, the lambda not noexcept as at this
-                                                                ;; branch's parent; plain noexcept(e) keeps the parent's non-throwing. The code
-                                                                ;; generator's function types carry no noexcept, so neither is the standard's
-                                                                ;; answer for both `void (*gp)()` and `void (*fp)() noexcept`: noexcept in the
-                                                                ;; type's value is cpp-noexcept-type-1224's, SPEC 51)
-                                                                (when (and (= :icall (:op x)) (map? *nx-strict*) (not (checking?)) (not (:nx (:fty x)))
-                                                                           (some #(identical? n %) (tree-seq coll? seq *nx-strict*)))
+                                                                ;; (review N2a, cpp-noexcept-type-1224, the code generator: a call through a pointer or
+                                                                ;; a reference to function is potentially-throwing unless the function type it reaches is
+                                                                ;; noexcept, [except.spec]/6 with [dcl.fct]/1, its :nx: `noexcept(gp())` of `void (*gp)()`
+                                                                ;; false, of `void (*fp)() noexcept` true, in a lambda-declarator's operand alike)
+                                                                (when (and (= :icall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
                                                                   (reset! thr true))
                                                                 (when (and (= :mcall (:op x)) (not (checking?)) (>= (long *cxx-year*) 17) (not (:nx (:fty x))))
                                                                   (reset! thr true))
