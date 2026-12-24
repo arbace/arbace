@@ -1,0 +1,26 @@
+(ns mlir.registry-memo-test
+  "The traits ODS derives for an op (arbace.mlir.verify/has-trait?) are those of the registry asked, whichever was asked before in
+  the process (memo-sweep-1224): the test dialect's token ops under the pin's mlir-opt with its test library, and under the stock
+  mlir-opt (asm/*stock*), which does not register them. One op is asked of the stock registry last, the other first. The mutant
+  (verify/*fault* \"by-name\") keeps them by the op's name alone, as before: the second answer of each op must fail under it."
+  (:require [arbace.mlir.verify :as v]
+            [arbace.repr.mlir.asm :as asm]))
+
+(defn- ask [stock op trait] (binding [asm/*stock* stock] (v/has-trait? op (str "::mlir::OpTrait::" trait))))
+
+(defn- rows "[NAME OK SECOND?]" []
+  (vec (for [[op trait order] [["test.token.produce" "TokenProducerTrait" [false true]] ["test.token.consume" "TokenConsumerTrait" [true false]]]
+             [i stock] (map-indexed vector order)]
+         [(str op (if stock ", stock" ", with the test library") (if (zero? i) ", asked first" ", asked second"))
+          (= (not stock) (boolean (ask stock op trait)))
+          (= 1 i)])))
+
+(defn -main [& _]
+  (let [mutant (binding [v/*fault* "by-name"] (rows))
+        own (rows)
+        bad (concat (for [[n ok] own :when (not ok)] n)
+                    (for [[n ok second?] mutant :when (= (boolean ok) second?)] (str n ": the mutant " (if ok "passes" "fails"))))]
+    (doseq [b bad] (println "FAIL " b))
+    (println (str "registry-memo-test: " (count own) " rows, " (count bad) " failing; the mutant fails " (count (remove second mutant)) " of 2"))
+    (shutdown-agents)
+    (System/exit (if (seq bad) 1 0))))

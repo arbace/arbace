@@ -353,13 +353,13 @@ corpus_root() {
   read -r kind where pins tsha turl textract <<< "$src"
   corpus_kind=$kind
   if [ "$kind" = crates ]; then
-    crates_fetch "$root/$pins"
+    crates_fetch "$root/$pins" || return 1
     srcroot=$work/crates/$where
   elif [ "$kind" = tarball ]; then
-    tarball_fetch "$pins" "$tsha" "$turl" "$where" "$textract"
+    tarball_fetch "$pins" "$tsha" "$turl" "$where" "$textract" || return 1
     srcroot=$work/src/$where
   else
-    mkdir -p "$work"; rust_src_take
+    mkdir -p "$work"; rust_src_take || return 1
     srcroot=$apks/rust-src/$where
   fi
   [ -d "$srcroot" ] || { echo "repr-rust: no $srcroot (bin/repr-rust corpus fetch)" >&2; return 1; }
@@ -525,7 +525,7 @@ dump_corpus() {
   [ "${3:-}" = --full ] && dump_full=1
   rm -rf "$out" "$out.err"; mkdir -p "$out"
   local pl; pl=$(mktemp "$TMPDIR/repr-rust-plan.XXXXXX")
-  edition_plan "$c" > "$pl"
+  edition_plan "$c" > "$pl" || return 1
   while IFS=$'\t' read -r name ed files; do
     # shellcheck disable=SC2086
     (cd "$srcroot" && run_reader dump "$out" "$ed" $files) 2>> "$out.err" || true
@@ -561,7 +561,7 @@ native_check() {
   if [ ${#files[@]} -gt 0 ]; then
     printf '%s\t%s\t%s\n' "$PWD" "$ed" "${files[*]}" > "$list"
   else
-    corpus_root rustc-1.99.1
+    corpus_root rustc-1.99.1 || return 1
     # test/rust/native-check.txt: ROOT EDITION FILE, ROOT sample (test/rust/sample) or library
     # (rust-src's library/, std's corpus); one group per root and edition, in the list's order
     awk -v s="$root/test/rust/sample" -v l="$srcroot" '
@@ -774,7 +774,7 @@ roundtrip() {
 
 roundtrip_one() {
   local c=$1 st=0
-  corpus_root "$c"
+  corpus_root "$c" || return 1
   if [ "${run_only:-0}" = 1 ] || [ "${code_only:-0}" = 1 ]; then
     if [ "${run_only:-0}" = 1 ]; then run_level "$c" "$only" || st=1; fi
     if [ "${code_only:-0}" = 1 ]; then code_level "$c" "$only" || st=1; fi
@@ -809,7 +809,7 @@ roundtrip_one() {
   rm -rf "$orig" "$orig.err"; mkdir -p "$orig" "$cand.trees"
   local name ed files f
   local pl; pl=$(mktemp "$TMPDIR/repr-rust-plan.XXXXXX")
-  edition_plan "$c" > "$pl"
+  edition_plan "$c" > "$pl" || return 1
   while IFS=$'\t' read -r name ed files; do
     # shellcheck disable=SC2086
     (cd "$srcroot" && run_trees "$orig" "$ed" $files) 2>> "$orig.err" || true
@@ -846,9 +846,9 @@ roundtrip_one() {
 mirror() {
   local src=$1 cand=$2 dir=$3 files=$4
   rm -rf "$dir"; mkdir -p "$dir"
-  cp -rs "$src/." "$dir/"
-  (cd "$dir" && tr '\n' '\0' < "$files" | xargs -0 rm -f)
-  if [ -d "$cand" ]; then cp -rs --remove-destination "$cand/." "$dir/"; fi
+  cp -rs "$src/." "$dir/" || return 1
+  (cd "$dir" && tr '\n' '\0' < "$files" | xargs -0 rm -f) || return 1
+  if [ -d "$cand" ]; then cp -rs --remove-destination "$cand/." "$dir/" || return 1; fi
 }
 
 # native_helpers DIR: compiletest's C helper library of the UI suite, tests/auxiliary/
@@ -876,11 +876,11 @@ run_level() {
   local c=$1 only=${2:-} rb=$work/run/$1 t0 t1 n l sides=() names=() cand norm
   t0=$(date +%s)
   rm -rf "$rb" "$rb.report.edn"; mkdir -p "$rb"
-  arbace_tool -m arbace.repr.rust run-plan --corpus "$(corpus_file "$c")" -o "$rb/plan.tsv" ${only:+--only "$only"}
+  arbace_tool -m arbace.repr.rust run-plan --corpus "$(corpus_file "$c")" -o "$rb/plan.tsv" ${only:+--only "$only"} || return 1
   n=$(wc -l < "$rb/plan.tsv")
   # an empty selection fails by name (skips-1224): the behaviour level's corpus has programs, an --only of none selects nothing
   if [ "$n" = 0 ]; then echo "FAIL repr-rust roundtrip $c: behaviour level: no programs${only:+ (--only $only)}"; return 1; fi
-  arbace_tool -e "(doseq [k (:crates (read-string (slurp \"$(corpus_file "$c")\"))) f (:files k)] (println f))" > "$rb/files.txt"
+  arbace_tool -e "(doseq [k (:crates (read-string (slurp \"$(corpus_file "$c")\"))) f (:files k)] (println f))" > "$rb/files.txt" || return 1
   for l in lines full pretty; do
     case $l in
       lines) cand=$work/cand/$c ;;
@@ -888,12 +888,12 @@ run_level() {
       pretty) [ "$pretty" = 1 ] || continue; cand=$work/cand/$c-pretty ;;
     esac
     [ -d "$cand" ] || { echo "repr-rust: no $cand (the level that prints it first)" >&2; return 1; }
-    mirror "$srcroot" "$cand" "$rb/$l" "$rb/files.txt"
+    mirror "$srcroot" "$cand" "$rb/$l" "$rb/files.txt" || return 1
     case $l in lines) norm=cols ;; full) norm="" ;; pretty) norm=pos ;; esac
     sides+=("$l:$rb/$l::$norm"); names+=("$l")
   done
   : > "$rb/empty"
-  native_helpers "$rb/native"
+  native_helpers "$rb/native" || return 1
   echo "== repr-rust roundtrip $c: behaviour level: $n programs, built and run from the originals and from the printed files (${names[*]})" >&2
   seq 1 "$n" | xargs -P "$jobs" -I{} "$root/bin/lib/repr-rust/run-program" "$rb/plan.tsv" {} "$rb/jobs" "$rb/empty" \
     "orig:$srcroot:" "${sides[@]}" > "$rb/results.tsv"
@@ -912,7 +912,7 @@ code_plan() {
   local c=$1 only=${2:-} name ed type croot externs cfgs envs libdir lib a m n e
   if [ "$corpus_kind" != crates ]; then
     local pl; pl=$(mktemp "$TMPDIR/repr-rust-plan.XXXXXX")
-    iface_plan "$c" > "$pl"
+    iface_plan "$c" > "$pl" || return 1
     while IFS='|' read -r name ed type croot externs cfgs envs libdir; do
       if [ -n "$only" ] && ! [[ $name =~ $only ]]; then continue; fi
       lib=$host_sysroot/lib/rustlib/$target/lib
@@ -952,11 +952,11 @@ code_level() {
   local c=$1 only=${2:-} cb=$work/code/$1 t0 t1 n l sides=() names=() cand norm cj
   t0=$(date +%s)
   rm -rf "$cb" "$cb.report.edn"; mkdir -p "$cb"
-  code_plan "$c" "$only" > "$cb/plan.tsv"
+  code_plan "$c" "$only" > "$cb/plan.tsv" || return 1
   n=$(wc -l < "$cb/plan.tsv")
   # an empty selection fails by name (skips-1224), as the behaviour level's
   if [ "$n" = 0 ]; then echo "FAIL repr-rust roundtrip $c: lowered and code levels: nothing to build${only:+ (--only $only)}"; return 1; fi
-  arbace_tool -e "(doseq [k (:crates (read-string (slurp \"$(corpus_file "$c")\"))) :let [t (set (:text-files k))] f (:files k) :when (not (t f))] (println f))" > "$cb/files.txt"
+  arbace_tool -e "(doseq [k (:crates (read-string (slurp \"$(corpus_file "$c")\"))) :let [t (set (:text-files k))] f (:files k) :when (not (t f))] (println f))" > "$cb/files.txt" || return 1
   for l in lines full pretty; do
     case $l in
       lines) cand=$work/cand/$c; norm=lines ;;
@@ -964,7 +964,7 @@ code_level() {
       pretty) [ "$pretty" = 1 ] || continue; cand=$work/cand/$c-pretty; norm=pos ;;
     esac
     [ -d "$cand" ] || { echo "repr-rust: no $cand (the level that prints it first)" >&2; return 1; }
-    mirror "$srcroot" "$cand" "$cb/$l" "$cb/files.txt"
+    mirror "$srcroot" "$cand" "$cb/$l" "$cb/files.txt" || return 1
     sides+=("$l:$cb/$l:$norm"); names+=("$l")
   done
   cj=${REPR_RUST_CODE_JOBS:-8}
@@ -1028,25 +1028,25 @@ std_level() {
     done
   }
   echo "== repr-rust roundtrip --std: std built from the originals" >&2
-  mkdir -p "$lib"; cp -rs "$libsrc/." "$lib/"; vendor_sums
+  mkdir -p "$lib"; cp -rs "$libsrc/." "$lib/" || return 1; vendor_sums
   build_std "$lib" "$sb/orig" || return 1
   t1=$(date +%s)
   echo "== repr-rust roundtrip --std: std built from the printed files ($((t1 - t0)) s)" >&2
   for c in rustc-1.99.1 rustc-1.99.1-library; do
     [ -d "$work/cand/$c" ] || { echo "repr-rust: no $work/cand/$c" >&2; return 1; }
-    arbace_tool -e "(doseq [k (:crates (read-string (slurp \"$(corpus_file "$c")\"))) f (:files k)] (println f))"
+    arbace_tool -e "(doseq [k (:crates (read-string (slurp \"$(corpus_file "$c")\"))) f (:files k)] (println f))" || return 1
   done > "$sb/files.txt"
-  rm -rf "$lib"; mirror "$libsrc" "$work/cand/rustc-1.99.1" "$lib" "$sb/files.txt"
-  cp -rs --remove-destination "$work/cand/rustc-1.99.1-library/." "$lib/"
+  rm -rf "$lib"; mirror "$libsrc" "$work/cand/rustc-1.99.1" "$lib" "$sb/files.txt" || return 1
+  cp -rs --remove-destination "$work/cand/rustc-1.99.1-library/." "$lib/" || return 1
   vendor_sums
   echo "$(find "$lib" -name '*.rs' -lname "$work/cand/*" | wc -l) files of library/ printed, $(find "$lib" -name '*.rs' -lname "$libsrc/*" | wc -l) original" > "$sb/printed.txt"
   build_std "$lib" "$sb/printed" || return 1
   t2=$(date +%s)
-  corpus_root rustc-1.99.1-ui
-  arbace_tool -m arbace.repr.rust run-plan --corpus "$(corpus_file rustc-1.99.1-ui)" -o "$rb/plan.tsv" ${only:+--only "$only"}
+  corpus_root rustc-1.99.1-ui || return 1
+  arbace_tool -m arbace.repr.rust run-plan --corpus "$(corpus_file rustc-1.99.1-ui)" -o "$rb/plan.tsv" ${only:+--only "$only"} || return 1
   n=$(wc -l < "$rb/plan.tsv")
   : > "$rb/empty"
-  native_helpers "$rb/native"
+  native_helpers "$rb/native" || return 1
   echo "== repr-rust roundtrip --std: $n programs against each std ($((t2 - t1)) s; $(cat "$sb/printed.txt"))" >&2
   seq 1 "$n" | xargs -P "$jobs" -I{} "$root/bin/lib/repr-rust/run-program" "$rb/plan.tsv" {} "$rb/jobs" "$rb/empty" \
     "orig:$srcroot:$sb/orig" "std:$srcroot:$sb/printed:cols" > "$rb/results.tsv"
@@ -1089,7 +1089,7 @@ pretty_level() {
   t1=$(date +%s)
   rm -rf "$orig" "$orig.err"; mkdir -p "$orig" "$cand.trees"
   local pl; pl=$(mktemp "$TMPDIR/repr-rust-plan.XXXXXX")
-  edition_plan "$c" > "$pl"
+  edition_plan "$c" > "$pl" || return 1
   while IFS=$'\t' read -r name ed files; do
     # shellcheck disable=SC2086
     (cd "$srcroot" && run_trees "$orig" "$ed" $files) 2>> "$orig.err" || true
@@ -1137,7 +1137,7 @@ text_level() {
   echo "== repr-rust roundtrip $c: text level: the tree level of mode :full's printed files" >&2
   rm -rf "$orig" "$orig.err"; mkdir -p "$orig" "$cand.trees"
   local pl; pl=$(mktemp "$TMPDIR/repr-rust-plan.XXXXXX")
-  edition_plan "$c" > "$pl"
+  edition_plan "$c" > "$pl" || return 1
   while IFS=$'\t' read -r name ed files; do
     # shellcheck disable=SC2086
     (cd "$srcroot" && run_trees "$orig" "$ed" $files) 2>> "$orig.err" || true
@@ -1215,7 +1215,7 @@ iface_level() {
   fi
   echo "== repr-rust roundtrip $c: interface level (rustdoc's JSON of the originals and of the printed files)" >&2
   rm -rf "$ib" "$ib.report.edn"; mkdir -p "$ib"
-  cp -rs "$srcroot/." "$ib/src"
+  cp -rs "$srcroot/." "$ib/src" || return 1
   # each corpus file a link to its printed file, but the .rs files a library reads as text
   # (the corpus's :text-files: examples a doc include_str!s), which stay the originals
   local pl; pl=$(mktemp "$TMPDIR/repr-rust-plan.XXXXXX")
@@ -1230,7 +1230,7 @@ iface_level() {
     crates_docs "$c" "$ib" || return 1
   else
     local pl; pl=$(mktemp "$TMPDIR/repr-rust-plan.XXXXXX")
-    iface_plan "$c" > "$pl"
+    iface_plan "$c" > "$pl" || return 1
     while IFS='|' read -r name ed type croot externs cfgs envs libdir; do
       # at most 32 rustdoc runs at a time
       while [ "$(jobs -rp | wc -l)" -ge 32 ]; do wait -n || true; done
@@ -1427,6 +1427,9 @@ case $cmd in
           --expr) expr=+expr; shift ;;
           --full) dump_full=1; args+=("$1"); shift ;;
           -o|--jobs|--report|--only|--corpus|--crate|--crate-type|--ns-root|--pin|--root) args+=("$1" "${2:-}"); shift 2 ;;
+          --edition=*) ed=${1#--edition=}; shift ;;
+          # options-silent-1224: another option (rustc's --cfg, -Z, -C) was dropped in silence
+          -*) echo "repr-rust read: option $1: not modelled" >&2; exit 2 ;;
           *.rs) rs+=("$1"); shift ;;
           *) args+=("$1"); shift ;;
         esac

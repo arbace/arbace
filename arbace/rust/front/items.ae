@@ -58,6 +58,12 @@
 
 (defn- own-params [d] (remove #(= :lifetime (:kind %)) (:params (c/generics-any d))))
 
+(defn- fn-heads
+  "Of each fn pointer and trait object within T, in order, what types/same? leaves out: a pointer's safety and ABI, an object's trait"
+  [t]
+  (for [x (parts t) :when (vector? x) :let [m (second x)] :when (and (#{:fnptr :dyn} (first x)) (map? m))]
+    (if (= :dyn (first x)) (first (:principal m)) [(= :unsafe (:safety m)) (or (:abi m) "Rust")])))
+
 (defn- sig-errors
   "The function F of an impl against its trait's, TF, at the trait's arguments TARGS"
   [f tf targs]
@@ -71,6 +77,8 @@
       (not= (count (:inputs want)) (count (:inputs have))) [(err f "E0050" "`" nm "` has " (count (:inputs have)) " parameters but its trait's has " (count (:inputs want)))]
       (not= (= :unsafe (:safety want)) (= :unsafe (:safety have)))
       [(err f "E0053" "method `" nm "` has an incompatible type for trait: expected " (if (= :unsafe (:safety want)) "unsafe" "safe") " fn, found " (if (= :unsafe (:safety have)) "unsafe" "safe") " fn")]
+      (not= (or (:abi want) "Rust") (or (:abi have) "Rust"))
+      [(err f "E0053" "method `" nm "` has an incompatible type for trait: expected \"" (or (:abi want) "Rust") "\" fn, found \"" (or (:abi have) "Rust") "\" fn")]
       :else
       (let [own (loop [ps (:params (c/generics-any tf)) ls ls out []]
                   (if-let [p (first ps)]
@@ -85,7 +93,7 @@
             (first (for [[a b] (map vector (sig have nil) (sig want args))
                          :let [a (tc/normalize-deep a) b (tc/normalize-deep b)]
                          :when (and (not (has-part? odd a)) (not (has-part? odd b))
-                                    (or (not (types/same? a b)) (and (not= a b) (= :param (first a) (first b)) (not= (second a) (second b)))
+                                    (or (not (types/same? a b)) (not= (fn-heads a) (fn-heads b)) (and (not= a b) (= :param (first a) (first b)) (not= (second a) (second b)))
                                         (let [p? #(= :param (first %)) k? #(contains? #{:int :uint :float :bool :char :str :tuple :ref} (first %))] (or (and (p? a) (k? b)) (and (k? a) (p? b))))))]
                      [(err f "E0053" "`" nm "` has an incompatible type for its trait: expected `" (show b) "`, found `" (show a) "`")]))))))))
 
@@ -309,13 +317,16 @@
                                                                     t (found (fn [t _] (and (= :path (:kind t)) (= 1 (count (:segs (:path t)))) (contains? later (:ident (first (:segs (:path t))))))) (:default p))] :when t]
          (at d t "E0128" "generic parameter defaults cannot reference parameters before they are declared")))
      (let [ts (mapcat :toks (:attrs (:node d))) packed (some #{"ReprPacked"} ts) align (some #{"ReprAlign"} ts) clear (some #{"ReprTransparent"} ts)
-           an (when align (parse-long (str (nth (drop-while #(not= "ReprAlign" %) ts) 4 nil))))]
-       (cond (and packed (aligned-inside? d #{}))
+           ;; (each hint's own N; `packed` alone is 1)
+           hints (fn [w] (keep-indexed (fn [i t] (when (= w t) (or (when (= ["(" "Align" "("] (take 3 (drop (inc i) ts))) (parse-long (str (nth ts (+ i 4))))) (when (= "ReprPacked" w) 1)))) ts))
+           pns (hints "ReprPacked") bad (first (filter #(or (not (pos? (long %))) (not= 1 (Long/bitCount (long %))) (> (long %) 536870912)) (concat pns (hints "ReprAlign"))))]
+       (cond bad [(err d "E0589" "invalid alignment value: " (if (and (pos? (long bad)) (= 1 (Long/bitCount (long bad)))) "larger than 2^29" "not a power of two"))]
+             (next (distinct pns)) [(err d "E0634" "type has conflicting packed representation hints")]
+             (and packed (aligned-inside? d #{}))
              [(err d "E0588" "packed type cannot transitively contain a `#[repr(align)]` type: `" (nm-of d) "`")]
              (and clear (< 1 (count (filter (fn [[_ t]] (#{:int :uint :float :bool :char :ref :ptr :fnptr} (first t))) (field-types d)))))
              [(err d "E0690" "transparent " (str/lower-case (kind-of d)) " needs at most one field with non-trivial size or alignment")]
              (and packed align) [(err d "E0587" "type has conflicting packed and align representation hints: `" (nm-of d) "`")]
-             (and an (not (and (pos? (long an)) (= 1 (Long/bitCount (long an)))))) [(err d "E0589" "invalid `repr(align)` attribute: not a power of two")]
              (and clear (or packed align (some #(or (= "ReprC" %) (= "ReprInt" %)) ts))) [(err d "E0692" "transparent " (str/lower-case (kind-of d)) " cannot have other repr hints")]))
      ;; a union's field with drop glue (check_union_fields: a reference, a tuple or an array of the allowed, Copy, ManuallyDrop)
      (when (= "Union" (kind-of d))
