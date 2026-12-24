@@ -571,6 +571,13 @@
                        (when-not (= flat/*mutant* :signal-unread)
                          (for [[c b m] '[[FRM 5 7] [NV 4 1] [DZ 3 1] [OF 2 1] [UF 1 1] [NX 0 1]]] (st (cell c) (bits-of (u32 (plus uc 688)) b m)))))}))))
 
+(defn- counted
+  "The commands as a vector, (framed) given the count of the program's functions: the program is this one alone (ci's RunMain and units/link
+  hold it, so that no C function runs by the rules of a machine program's signals)."
+  [cs]
+  (let [cs (vec cs) n (count (filter #(and (seq? %) (contains? '#{fn native mcode} (first %))) cs))]
+    (mapv #(if (= '(framed) %) (list 'framed (if (= flat/*mutant* :framed-others) (dec n) n)) %) cs)))
+
 (defn- signal-code
   "The functions of a program that installs a signal's handler (§44.10), commands of ci: mach$signal (number T), the handler crt calls for every one of the
   program's, which keeps the signal and its siginfo for the system call's end (a fault's, where the lowered code keeps no context, traps by name);
@@ -996,13 +1003,13 @@
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            ;; streamed (flat/*streamed*), :codes stands where the functions' code commands go, :codes of the result makes them
-           (vec (sort-by (fn [c] (if (keyword? c) [2 0] (let [[h n] c] (case h (static data) [0 n] fn [1 n] [2 0])))) (concat
+           (counted (sort-by (fn [c] (if (keyword? c) [2 0] (let [[h n] c] (case h (static data) [0 n] fn [1 n] [2 0])))) (concat
                  (:commands p)
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
                  (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
-                 (when signals [(list 'static sig (if (:alt-stack p) 5472 5440) 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
-                 (when (and signals (not= flat/*mutant* :signal-not-framed)) [(list 'framed)])
+                 (when signals [(list 'static sig (if (:alt-stack p) 5472 5440) 16 0) (list 'fn t-fn (if (= flat/*mutant* :signal-not-framed) "mach$ran" "mach$signal")) (list 'fn d-fn "mach$deliver")])
+                 (when (and signals (not (#{:signal-not-framed :signal-unframed} flat/*mutant*))) [(list 'framed)])
                  ;; with threads, what of the signals is a thread's own (§44.11): ci's thread-local
                  (when (and signals threads?) [(list 'static sigt (if (:alt-stack p) 5472 5440) 16 2)])
                  (:functions sc)

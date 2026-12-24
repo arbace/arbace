@@ -294,11 +294,19 @@
             (.put by (:unit (:source (:header u))) u)
             (recur (inc p) (next us) (conj! out u))))))))
 
+(defn- whole-machine!
+  "Refuses a link of a machine program's units (mach.framed, whose :functions counts all of its program) with other functions."
+  [units link-unit]
+  (let [n (count (:fns (attrs-of (first (:forms link-unit)))))]
+    (doseq [u units :let [op (first (:forms u))] :when (= 'mach.framed (k/op-name op)) :let [m (:functions (attrs-of op))] :when (not= m n)]
+      (refuse "link: a machine program's units (mach.framed: " m " functions, the whole program's) with others' functions (the link has " n ")"))))
+
 (defn link
   "Units and their link unit as the program's one flat unit: every name its index, every unit's ids after the ones before it,
   each command's location its line. split's inverse: linked, a raised unit's units are that unit."
   [units link-unit]
   (let [units (in-order units link-unit)
+        _ (whole-machine! units link-unit)
         {:keys [tus program] :as tabs} (link-tables link-unit)
         res (resolver tabs)
         file (str program ".nodes")
@@ -482,7 +490,9 @@
   the program's text."
   ^String [units cmds link-unit]
   (let [by (zipmap (map #(:unit (:source (:header %))) units) cmds)
-        cmds (mapv #(get by (:unit (:source (:header %)))) (in-order units link-unit))
+        ordered (in-order units link-unit)
+        _ (whole-machine! ordered link-unit)
+        cmds (mapv #(get by (:unit (:source (:header %)))) ordered)
         {:keys [tus] :as tabs} (link-tables link-unit)
         res (resolver tabs)
         top '{fn [:f] native [:f] mcode [:f] framed [] code [:f] static [:s] at [:s] alias [:s :s] data [:s] fnalias [:f :f] entry [:f] start [:f :f]}
@@ -680,6 +690,14 @@
      (for [[nm ok d] (top-controls reg cs)] (ok-row :control nm ok (str "refused: " d)))
      (ctl "unnamed-reference" #(link units (update-in lu [:forms 0] (fn [op] (rebuild-op op (fn [_ a] (update a :fns pop)) identity))))
           "which the link does not number")
+     ;; a machine program's fact (mach.framed) counts all the program's functions: the sample's own count links, another's is refused
+     (let [with (fn [n] (let [{us :units l :link} (split (update u :forms conj (kc/mk-op [] 'mach.framed [] :attrs {:functions n} :loc (list 'file-loc "c-sample.nodes" (inc (count (:forms u))) 1) :id 100000)))]
+                          [us l]))
+           n (count (filter #(#{'core.func 'mach.fetch} (k/op-name %)) (:forms u)))
+           [us l] (with n) [us2 l2] (with (dec n))]
+       [(ok-row :sample "framed" (and (link us l) (str/includes? (link-commands us (mapv lower-unit us) l) (str "(framed " n ")"))) (str "mach.framed of " n " functions, the whole program's: linked"))
+        (ctl "framed-others" #(link us2 l2) "with others' functions")
+        (ctl "framed-others-commands" #(link-commands us2 (mapv lower-unit us2) l2) "with others' functions")])
      (ctl "unit-dropped" #(let [b (link (vec (rest units)) lu)] (when (not= (:forms b) (:forms u)) (refuse "link: other forms")) b)
           "link: other forms")
      (ctl "ids-shared" #(let [b (link (assoc-in units [1 :header :next-id] 1) lu)]
