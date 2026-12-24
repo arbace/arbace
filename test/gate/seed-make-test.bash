@@ -30,6 +30,8 @@ echo '(ns arbace.lang.x)' > "$P/arbace/lang/x.ae"; echo notes > "$P/doc/n.md"   
 # bin/jrt overlay: the overlay file's path, runtime/ and reflect/ beside it
 mkdir -p "$T/ovl/runtime" "$T/ovl/reflect"; echo 'package runtime' > "$T/ovl/runtime/p.go"; echo 'package reflect' > "$T/ovl/reflect/r.go"
 printf '#!/bin/bash\necho %s/ovl/overlay.json\n' "$T" > "$P/bin/jrt"; chmod +x "$P/bin/jrt"
+# bin/narrowspill's stub (seed_go_scan): STUB_SCAN its status, SCANNED the file it notes the executable in
+printf '#!/bin/bash\necho "$1" >> "%s"\n[ "${STUB_SCAN:-0}" = 0 ] || echo "split	main.f	(the stub)"\nexit ${STUB_SCAN:-0}\n' "$T/scanned" > "$P/bin/narrowspill"; chmod +x "$P/bin/narrowspill"
 printf '.tmp/\ntarget/\n' > "$P/.gitignore"
 git -C "$P" init -q && git -C "$P" add -A && git -C "$P" -c user.name=t -c user.email=t@t commit -qm one || { echo "FAIL: git"; exit 1; }
 h=$(root=$P bash -c ". '$P/bin/lib/seed-go.bash'; seed_go_host_arch")
@@ -147,6 +149,14 @@ done
 mkdir "$P/seed/arbace-seed-go.tar.xz.sha256"
 make && bad "--make passed with its pin not written: $(grep -c 'pinned in' "$T/make.log") line says it is" || { grep -q 'pin or its places could not be written' "$T/make.log" && ok "a pin that cannot be written: refused" || bad "refused for another reason: $(tail -2 "$T/make.log")"; }
 rmdir "$P/seed/arbace-seed-go.tar.xz.sha256"; rm -rf "$T/cache"; git -C "$P" clean -qfd seed
+
+# go-scan-seed-1223: a G3 the scan refuses, or could not judge, is not packed
+for st in 1 2; do
+  : > "$T/scanned"; export STUB_SCAN=$st
+  if make || [ -e "$P/seed/arbace-seed-go.tar.xz.sha256" ] || [ -n "$(ls "$T/cache" | grep 'tar.xz$')" ]; then bad "a G3 the scan refuses (status $st) packed"
+  else grep -q "refused: .*status $st" "$T/make.log" && [ "$(cat "$T/scanned")" = "$g3/$h/arbace" ] && ok "a G3 the scan refuses (status $st): nothing packed or pinned" || bad "status $st: $(cat "$T/scanned"), $(tail -2 "$T/make.log")"; fi
+  unset STUB_SCAN
+done
 
 # a vouched G3 of a clean checkout: the seed to pin (GG1): packed into the cache by its SHA-256, pinned, its places written, the
 # publishing printed and not run

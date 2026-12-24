@@ -318,7 +318,7 @@ reap: ## the REAP matrix: read, eval, AOT, print for Clojure, Java, Go, C, C++, 
 records-check: ## the records against their known files, judge-only: a :known row no known file lists, a stale entry, an unclassed row (bin/records-check; GD4, seconds)
 	bin/records-check
 .PHONY: narrowspill narrowspill-selftest
-narrowspill: ## gc's narrow spills read back wide in the executable EXE=..., by function, failing on one (bin/narrowspill; stage 0 in 60 s)
+narrowspill: ## gc's narrow spills read back wide in the executable EXE=..., by function, failing on shapes shuffle and split (bin/narrowspill; stage 0 in 60 s)
 	bin/narrowspill $(EXE)
 narrowspill-selftest: ## narrowspill's fixtures built for amd64 and arm64, optimized and not, each scan's functions checked (bin/narrowspill selftest; 30 s)
 	bin/narrowspill selftest
