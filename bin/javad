@@ -357,7 +357,7 @@ check_self() {
   rm -rf "$c"; mkdir -p "$c/mods0" "$c/mods1"
   # the vendored sources: the archive's tree with the patch series applied; with a series the oracle (alliin's JVM run of the
   # unpatched sources) no longer names them, and the self-decompilation is held to the patched tree itself
-  extract_patched "$c/r0"
+  extract_patched "$c/r0" || return 1
   ser=$(series_digest)
   src=$c/r0/alliin-$commit/src
   echo "== javac on Arbace: the decompiler's sources (round 0)" >&2
@@ -518,7 +518,7 @@ standin_series() { [ "${JAVAD_STANDIN_PATCHES:-1}" = 0 ] || series_digest; }
 standin() {
   local s=$work/standin want got ser
   if [ ! -f "$s/ok" ]; then
-    rm -rf -- "${s:?}"; extract "$s/src"
+    rm -rf -- "${s:?}"; extract "$s/src" || return 1
     "$(jdk_bin)/javac" -J-Xmx1g -g --module-source-path "$s/src/alliin-$commit/src/*/share/classes" -d "$s/mods" -m alliin.decompiler > "$s/javac.log" 2>&1 \
       || { cat "$s/javac.log" >&2; return 1; }
     want=$(oracle_get '(:manifest (:build-no-version r))'); got=$(manifest "$s/mods/alliin.decompiler")
@@ -589,9 +589,10 @@ source_module() {
   [ -f "$vr/modules/$m.ok" ] || { echo "javad source: no variant -g:$RG of $m (bin/javad source variant --g $RG $m)" >&2; return 1; }
   d=$W/$m; in=$d/in/$m; dec=$d/dec; mix=$d/mix; rc=$d/rc
   rm -rf -- "${d:?}"; mkdir -p "$d/in" "$dec" "$mix/$m" "$rc"
-  cp -rl "$v/modules/$m" "$in"; rm -f -- "${in:?}/module-info.class"
+  cp -rl "$v/modules/$m" "$in" || { echo "javad source: $m: the variant's classes not copied whole" >&2; return 1; }
+  rm -f -- "${in:?}/module-info.class"
   # the classes judged: every class file but module-info's, or the --only list's of this module
-  (cd "$in" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) > "$d/classes"
+  (cd "$in" && find . -name '*.class' | sed 's|^\./||' | LC_ALL=C sort) > "$d/classes" || return 1
   if [ -n "$onlyf" ]; then
     { grep "^$m/" "$onlyf" || true; } | sed "s|^$m/||" | LC_ALL=C sort -u | LC_ALL=C comm -12 - "$d/classes" > "$d/classes.only"
     mv "$d/classes.only" "$d/classes"
@@ -671,7 +672,7 @@ source_module() {
     elif [ ! -f "$dec/$t" ]; then printf '%s\t%s\t%s\t-\tno-source\t%s\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c" \
                                     "$(if [ -s "$d/decompile.failed" ]; then cat "$d/decompile.failed"; else echo "the decompiler wrote no $t"; fi)"
     else printf '%s\t%s\t%s\t-\tabsent\tnot in the recompiled module\n' "$m/$c" "$P/$c" "$vr/modules/$m/$c"; fi
-  done < "$d/classes" > "$W/$m.list"
+  done < "$d/classes" > "$W/$m.list" || return 1
   echo "$m $(wc -l < "$d/classes") $ds $dk $rs $peak $round $(grep -c . "$d/refused" || true) $ns" > "$W/$m.cost"
   [ -n "${JAVAD_SOURCE_KEEP:-}" ] || rm -rf -- "${d:?}/in" "${d:?}/dec"
 }
