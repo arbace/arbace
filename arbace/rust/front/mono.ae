@@ -28,7 +28,7 @@
     (program-facts BODIES OPTS)     within build-check/build-program's bindings: {:items :callees :statics :langsyms :layout-of ...}
     (layout-form T)                 a type's layout as the record writes it, or nil (refused)"
   (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.build :as build] [arbace.string :as str]
-            [arbace.rust.front.passes :as passes])
+            [arbace.rust.front.passes :as passes] [arbace.rust.front.cfg :as cfg])
   (:import [java.io File]))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1507,19 +1507,17 @@
         (let [t (nth ts i)]
           (if (= 'Comma (tok-kind t)) (recur (inc i) [] (conj acc cur)) (recur (inc i) (conj cur t) acc)))))))
 
-(def ^:private core-cfg {"panic" #{"unwind"} "target_os" #{"linux"} "target_arch" #{"x86_64"} "target_pointer_width" #{"64"}
-                         "target_family" #{"unix"} "target_env" #{"musl"} "target_endian" #{"little"} "target_vendor" #{"unknown"}
-                         "target_has_atomic" #{"8" "16" "32" "64" "ptr"} "unix" true
-                         ;; queue 542: core's atomics' `#[cfg(target_has_atomic_load_store = "64")] #[repr(C, align(8))] struct
-                         ;; Align8<T>` (x86_64's load-store atomics, as target_has_atomic)
-                         "target_has_atomic_load_store" #{"8" "16" "32" "64" "ptr"}})
+(def ^:private core-cfg
+  "queue 542, rust-cfg-1224: the cfgs of the library a program is linked with: built without debug assertions (clone_to_uninit's
+  `#[cfg_attr(debug_assertions, track_caller)]` is no parameter of its caller's place)"
+  (cfg/table {:nightly true :debug-assertions false}))
 
 (defn- cfg? [[nm v kids]]
   (case nm
     "not" (not (cfg? (first kids)))
     "all" (every? cfg? kids)
     "any" (boolean (some cfg? kids))
-    (let [x (get core-cfg nm)] (if v (boolean (and (set? x) (x v))) (true? x)))))
+    (if v (cfg/value? core-cfg nm v) (cfg/alone? core-cfg nm))))
 
 (defn- attr-strings
   "An item's outer attributes as names (inline, inline(never), track_caller, rustc_nounwind, rustc_intrinsic, ...)"

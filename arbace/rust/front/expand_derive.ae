@@ -522,17 +522,22 @@
         [it' derived]))))
 
 ;; ---------------------------------------------------------------------------------------------
-;; cfg and cfg_attr on items (rustc_expand/src/config.rs; rustc_attr_parsing's CfgEntry): the predicate evaluated for the
-;; host's target (x86_64-unknown-linux-musl, edition's defaults, not a test build), the attribute left as its trace
+;; cfg and cfg_attr on items (rustc_expand/src/config.rs; rustc_attr_parsing's CfgEntry): the predicate evaluated by
+;; arbace.rust.front.cfg's table (expand-file's, a program's; core-check binds its crates'), the attribute left as its trace
 
-(def cfg-names-programs {"unix" true "debug_assertions" true "panic" "unwind" "target_os" "linux" "target_family" "unix"
-                          "target_arch" "x86_64" "target_pointer_width" "64" "target_endian" "little" "target_env" "musl"
-                          "target_vendor" "unknown" "target_has_atomic" "64"})
-;; RF12: the cfg a crate is expanded under (arbace.rust.front.core-check binds core's build's: a name to true, or to the set of
-;; its values, true among them when the name is also set alone, as `target_has_atomic`)
-(def ^:dynamic *cfg-names* cfg-names-programs)
-(defn- cfg-value? [nm v] (let [x (get *cfg-names* nm)] (if (set? x) (contains? x v) (= v x))))
-(defn- cfg-name? [nm] (let [x (get *cfg-names* nm)] (or (true? x) (and (set? x) (contains? x true)))))
+(def ^:dynamic *cfg-names* "The crate's cfgs, arbace.rust.front.cfg's table (nil: a program's, which expand-file makes)" nil)
+(def ^:dynamic *cfg-features* "A program's #![feature] names, for the gated cfgs; nil: a library's crate, which may ask them all" nil)
+
+(defn- cfg-gate!
+  "try_gate_cfg: E0658 of the cfg NM asked by a program's own text at the span SP without its feature"
+  [nm sp]
+  (when-let [feature (when *cfg-features* (cfg/gated nm))]
+    (when (and (not (contains? *cfg-features* feature)) (vector? sp))
+      (let [at (vec (take 2 sp)) words (str "`cfg(" nm ")` is experimental and subject to change")]
+        (throw (ex-info (str "E0658: " words " --> " at) {:expand true :dups [{:code "E0658" :phase 0 :name nm :at at :words words}]}))))))
+
+(defn- cfg-value? [nm v] (cfg/value? *cfg-names* nm v))
+(defn- cfg-name? [nm] (cfg/alone? *cfg-names* nm))
 
 (defn- item-lo-hi [it]
   (let [^Tok a (or (:t it) (:t (:open it))) ^Tok b (or (:t it) (:t (:close it)))]
@@ -566,10 +571,13 @@
       (and (= nm "not") (:g b))
       (let [[e v] (cfg-pred (:kids b))] [(list 'Not e (foreign-span 0)) (not v) (drop 2 items)])
       (and (#{"true" "false"} nm)) [(list 'Bool (= nm "true") (foreign-span 0)) (= nm "true") (rest items)]
+      (:g b)
+      (throw (ex-info (str "expand: the cfg predicate `" nm "(..)` is not built") {:expand true}))
       (punct-item? b :Eq)
       (let [v (tsym c)]
+        (cfg-gate! nm (foreign-span 0))
         [(list 'NameValue :name nm :value (list 'Some v) :span (foreign-span 0)) (cfg-value? nm v) (drop 3 items)])
-      :else [(list 'NameValue :name nm :value 'None :span (foreign-span 0)) (cfg-name? nm) (rest items)])))
+      :else [(do (cfg-gate! nm (foreign-span 0)) (list 'NameValue :name nm :value 'None :span (foreign-span 0))) (cfg-name? nm) (rest items)])))
 
 (defn- attr-items [a]
   (let [item (fget (second (fget a :kind)) :item)]

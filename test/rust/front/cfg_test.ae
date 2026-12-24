@@ -1,0 +1,55 @@
+(ns rust.front.cfg-test
+  "rust-cfg-1224 (doc/rust/FRONTEND-SURVEY.md, \"As built: the front's cfg\"): arbace.rust.front.cfg's table held to what rustc
+  1.99.1 prints (cfg-rustc-1.99.1.txt beside this file; `bin/rust-front cfg-check --rustc` prints it again and compares). Seconds,
+  no toolchain. Run by `bin/rust-front cfg-check`.
+  - Each recorded section, the settings its name: every line in the table and every answer of the table a line, but cfg/ours.
+  - cfg/ours: each a cfg rustc prints otherwise (a difference no longer there is told).
+  - The settings no section has: a panic-abort program's; core-check's and mono's tables are the settings they say.
+  - The controls: a value left out, a value too many and another vendor, each named by the comparison.
+  Prints \"cfg-check: N sections, M cfgs, C controls, F failing\"; exits 1 on a failure."
+  (:require [arbace.rust.front.cfg :as cfg]
+            [arbace.string :as str]))
+
+(def ^:private settings
+  {"stable" {} "stable -C panic=abort" {:panic "abort"} "nightly" {:nightly true}
+   "nightly -C overflow-checks=off" {:nightly true :overflow-checks false}
+   "nightly -C debug-assertions=off" {:nightly true :debug-assertions false} "nightly -O" {:nightly true :debug-assertions false}
+   "nightly -C panic=abort" {:nightly true :panic "abort"}})
+
+(defn- sections
+  "The record's TEXT: {NAME #{[CFG VALUE]}}, VALUE true for a cfg set alone"
+  [text]
+  (loop [ls (str/split-lines text) nm nil out {}]
+    (if-let [l (first ls)]
+      (if-let [[_ n] (re-matches #"== (.*)" l)]
+        (recur (rest ls) n (assoc out n #{}))
+        (let [[_ k v] (or (re-matches #"([a-z0-9_]+)=\"(.*)\"" l) [nil l true])] (recur (rest ls) nm (update out nm conj [k v]))))
+      out)))
+
+(defn- pairs [t] (set (for [[k vs] t v vs] [k v])))
+
+(defn- differences
+  "What the table T and rustc's PAIRS answer otherwise, but for cfg/ours"
+  [t ps]
+  (let [other? (fn [[k _]] (not (contains? cfg/ours k)))]
+    (concat (for [p (sort-by pr-str (filter other? ps)) :when (not (contains? (pairs t) p))] (str "rustc alone: " (pr-str p)))
+            (for [p (sort-by pr-str (filter other? (pairs t))) :when (not (contains? ps p))] (str "ours alone: " (pr-str p)))
+            (for [[k vs] cfg/ours :when (not= vs (get t k))] (str "not as told in cfg/ours: " k)))))
+
+(defn -main [file]
+  (let [secs (sections (slurp file)) bad (atom 0)
+        fail (fn [& xs] (swap! bad inc) (println (apply str "FAIL " xs)))
+        t (cfg/table {:nightly true}) ps (get secs "nightly")]
+    (when (not= (set (keys secs)) (set (keys settings))) (fail "the record's sections " (sort (keys secs)) " are not those judged"))
+    (doseq [[n ps] secs :when (settings n) d (differences (cfg/table (settings n)) ps)] (fail n ": " d))
+    (doseq [[k vs] cfg/ours :when (= vs (set (keep (fn [[k2 v]] (when (= k k2) v)) ps)))] (fail "cfg/ours: " k " is as rustc prints it"))
+    (doseq [k (keys cfg/gated) :when (contains? (cfg/table {}) k)] (fail "a stable program has the gated " k))
+    (doseq [[text features want] [["fn main() {}" [] {}] ["#![no_std]\nfn main() {}" [] {:panic "abort"}]
+                                  ["#![no_std]\n#[lang = \"eh_personality\"] fn p() {}" ["lang_items"] {:nightly true}]]]
+      (when (not= (cfg/program-table text features) (cfg/table want)) (fail "the table of the program " (pr-str text))))
+    (let [controls [["a value left out" (update t "target_feature" disj "sse2") ["rustc alone: [\"target_feature\" \"sse2\"]"]]
+                    ["a value too many" (update t "target_feature" conj "avx") ["ours alone: [\"target_feature\" \"avx\"]"]]
+                    ["another vendor" (assoc t "target_vendor" #{"alpine"}) ["not as told in cfg/ours: target_vendor"]]]]
+      (doseq [[n t want] controls] (when (not= want (differences t ps)) (fail "the control, " n ", is told as " (pr-str (differences t ps)))))
+      (println (str "cfg-check: " (count secs) " sections, " (reduce + (map count (vals secs))) " cfgs, " (count controls) " controls, " @bad " failing")))
+    (System/exit (if (zero? @bad) 0 1))))

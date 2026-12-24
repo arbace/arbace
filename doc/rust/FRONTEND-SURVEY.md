@@ -9736,6 +9736,26 @@ The judge: t53, fifteen checks, each its own status; rustc 1.99.1's program ends
 
 Left: a run with rustc's record adds the constructors' shims, but neither follows the constants' pointers nor stops for one without a body.
 
+### As built: the front's cfg (rust-cfg-1224)
+
+Three tables answered `cfg`: a program's (expand_derive.ae), the crates' of core-check and mono's for the attributes of the library. The first
+said no to `target_feature = "sse2"`, where rustc says yes, and to every key it did not have. There is one now, arbace.rust.front.cfg: each cfg and
+the set of its values, under the settings of the crate (a stable or a nightly compiler's, panic, debug assertions, overflow checks).
+
+- A program is expanded under the stable compiler's cfgs, or a nightly's once it has a `#![feature(..)]`. DECISION (not ruled): with
+  RUSTC_BOOTSTRAP=1 rustc also gives a program without a feature the nightly's `target_feature = "x87"` and the bare `target_has_atomic`; the
+  front answers as the stable compiler.
+- A no_std program without a personality of its own is built with -C panic=abort, so its `cfg(panic = "abort")` holds; it answered "unwind".
+- A cfg behind a feature (rustc's GATED_CFGS: `ub_checks`, `overflow_checks`, `target_has_atomic_load_store` and others) is E0658 in a program
+  without that feature. It was taken, and answered no. Expansion stops at the first of them, so one is told a run.
+- `cfg(version(..))` and `cfg(target(..))` are refused by name, no longer answered no; no source of the library writes them.
+- core's crates are built with debug assertions and without overflow checks, as before. The library that a program is linked with has neither:
+  mono reads its attributes so (`#[cfg_attr(debug_assertions, track_caller)]` is not in force there).
+
+The check, `bin/rust-front cfg-check` (seconds, in essential): the table against rustc's own `--print cfg` under seven settings
+(test/rust/front/cfg-rustc-1.99.1.txt), either way, with three controls; `--rustc` prints the record again and compares. The one difference on
+purpose, `target_vendor`, stands in doc/rust/SPEC.md. The programs of test/rust/front/dup/cfg.rs are judged by rustc.
+
 ### As built: the numbers of definitions (rust-numbering-1224)
 
 A definition's path has a number wherever the name alone does not tell it: `{impl#3}`, `{closure#1}`, `{constant#0}`, a second `struct S` of one function,

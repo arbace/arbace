@@ -1,0 +1,64 @@
+;; The names of the gated cfgs are rustc's (https://github.com/rust-lang/rust at 58cf8f9c3, rustc 1.99.1:
+;; compiler/rustc_feature/src/builtin_attrs.rs, GATED_CFGS); rustc is dual-licensed MIT OR Apache-2.0 (LICENSE.md).
+
+(ns arbace.rust.front.cfg
+  "rust-cfg-1224 (doc/rust/FRONTEND-SURVEY.md, \"As built: the front's cfg\"): what `cfg` answers, in one table for the front: a
+  program's items and `cfg!` (arbace.rust.front.expand), core's, std's and its dependencies' crates (core-check) and mono's
+  reading of their attributes. A cfg is a name to the set of its values, true among them when the name is also set alone.
+
+  `bin/rust-front cfg-check` holds the table to rustc's own --print cfg (test/rust/front/cfg-rustc-1.99.1.txt), for each of
+  the recorded settings; what differs on purpose is told in `ours`.")
+
+(def ^:private sizes #{"8" "16" "32" "64" "ptr"})
+
+(def ours
+  "The answers that are not rustc's on purpose: the pinned rustc is Alpine's build and calls its vendor so; the front's target is
+  x86_64-unknown-linux-musl"
+  {"target_vendor" #{"unknown"}})
+
+(def ^:private full
+  "rustc --print cfg with RUSTC_BOOTSTRAP=1 (a nightly's answers) at its defaults: opt-level 0, debug assertions, unwinding"
+  (merge
+   {"debug_assertions" #{true} "fmt_debug" #{"full"} "libc_unstable_musl_v1_2" #{true} "libc_unstable_musl_v1_2_3" #{true}
+    "overflow_checks" #{true} "panic" #{"unwind"} "relocation_model" #{"pic"} "target_abi" #{""} "target_arch" #{"x86_64"}
+    "target_endian" #{"little"} "target_env" #{"musl"} "target_family" #{"unix"} "target_feature" #{"fxsr" "sse" "sse2" "x87"}
+    "target_has_atomic" (conj sizes true) "target_has_atomic_load_store" (conj sizes true)
+    "target_has_atomic_primitive_alignment" sizes "target_has_reliable_f128" #{true} "target_has_reliable_f16" #{true}
+    "target_has_reliable_f16_math" #{true} "target_has_threads" #{true} "target_object_format" #{"elf"} "target_os" #{"linux"}
+    "target_pointer_width" #{"64"} "target_thread_local" #{true} "ub_checks" #{true} "unix" #{true}}
+   ours))
+
+(def gated
+  "GATED_CFGS: a cfg a program may ask only with a feature (E0658), and the feature"
+  {"overflow_checks" "cfg_overflow_checks" "ub_checks" "cfg_ub_checks" "contract_checks" "cfg_contract_checks"
+   "target_thread_local" "cfg_target_thread_local" "target_has_atomic_load_store" "cfg_target_has_atomic" "sanitize" "cfg_sanitize"
+   "version" "cfg_version" "relocation_model" "cfg_relocation_model" "sanitizer_cfi_generalize_pointers" "cfg_sanitizer_cfi"
+   "sanitizer_cfi_normalize_integers" "cfg_sanitizer_cfi" "fmt_debug" "fmt_debug"
+   "target_has_reliable_f16" "cfg_target_has_reliable_f16_f128" "target_has_reliable_f16_math" "cfg_target_has_reliable_f16_f128"
+   "target_has_reliable_f128" "cfg_target_has_reliable_f16_f128" "target_has_reliable_f128_math" "cfg_target_has_reliable_f16_f128"
+   "target_has_threads" "cfg_target_has_threads" "target_object_format" "cfg_target_object_format"})
+
+(defn table
+  "The cfgs of a crate built with the settings: :nightly (a program with a #![feature]; else the stable compiler's, which has none of
+  the gated ones, no x87 and no bare target_has_atomic), :panic \"unwind\" or \"abort\", :debug-assertions, :overflow-checks (as the
+  debug assertions unless given; ub_checks always as they)"
+  [{:keys [nightly panic debug-assertions overflow-checks] :or {panic "unwind" debug-assertions true}}]
+  (let [t (cond-> (assoc full "panic" #{panic})
+            (not debug-assertions) (dissoc "debug_assertions" "ub_checks")
+            (not (if (nil? overflow-checks) debug-assertions overflow-checks)) (dissoc "overflow_checks"))]
+    (if nightly
+      t
+      (-> (apply dissoc t (keys gated)) (update "target_feature" disj "x87") (update "target_has_atomic" disj true)))))
+
+(defn value? "Whether NM = \"V\" holds in the table T" [t nm v] (contains? (get t nm) v))
+(defn alone? "Whether NM alone holds in the table T" [t nm] (contains? (get t nm) true))
+
+(defn panic-abort?
+  "Whether a program's TEXT is built with -C panic=abort: a no_std one without a personality of its own (bin/rust-front's rule)"
+  [text]
+  (boolean (and (re-find #"(?m)^#!\[no_std\]" text) (not (re-find #"eh_personality" text)))))
+
+(defn program-table
+  "The cfgs a program of TEXT and FEATURES (its #![feature] names) is expanded under"
+  [text features]
+  (table {:nightly (boolean (seq features)) :panic (if (panic-abort? text) "abort" "unwind")}))

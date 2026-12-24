@@ -23,6 +23,7 @@
             [arbace.repr.rust.parse :as ps]
             [arbace.repr.rust.native :as nat]
             [arbace.rust.front.ast-pretty :as ap]
+            [arbace.rust.front.cfg :as cfg]
             [arbace.string :as str])
   (:import [arbace.repr.rust.lex Tok Src]
            [arbace.repr.rust.parse Sp Id Lt TS TT P]
@@ -2005,6 +2006,7 @@
                                                                                             (= ed 2015) (into ["{{root}}"]))))
                                   :kind (list 'Glob nil))))]))
 
+(declare attr-items ^:dynamic *cfg-names* ^:dynamic *cfg-features*)
 (defn expand-file
   "A Rust file read by the native reader and expanded: the expanded Crate form"
   [^String file ^long ed std-macros]
@@ -2013,7 +2015,9 @@
         {:keys [tree toks mt]} (binding [ps/*errs* (java.util.ArrayList.)] (ps/parse-file src ed))
         ^objects toks toks
         by-span (into {} (for [i (range (dec (alength toks))) :let [^Tok t (aget toks i)]] [(lx/span-vec src (.-lo t) (.-hi t)) i]))
-        crate (nat/out tree src toks mt ed)]
+        crate (nat/out tree src toks mt ed)
+        ;; rust-cfg-1224: a program's cfgs, by its text and its features (a library's crate has its own bound)
+        features (set (mapcat #(when (= "feature" (attr-name %)) (keep tsym (attr-items %))) (fget crate :attrs)))]
     ;; queue 831's fix round (L6): from edition 2024 an unsafe attribute (no_mangle, export_name, link_section) without
     ;; `unsafe(...)` is an error (rustc_attr_parsing/src/attributes/link_attrs.rs:497-499, unsafe_since Edition2024;
     ;; check_attribute_safety: "unsafe attribute used without unsafe")
@@ -2026,7 +2030,9 @@
                     nm (when (= 1 (count segs)) (second (fget (first segs) :ident)))]
               :when (and (#{"no_mangle" "export_name" "link_section"} nm) (= 'Default (fget item :unsafety)))]
         (throw (ex-info (str "expand: unsafe attribute used without unsafe: `" nm "` (edition " ed ")") {:expand true}))))
-    (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file :given *file-name*
+    (binding [*cfg-features* (when-not *cfg-names* features)
+              *cfg-names* (or *cfg-names* (cfg/program-table text features))
+              *root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file :given *file-name*
                       :prelude (or *prelude-crate* (if (some #(= "no_std" (attr-name %)) (fget crate :attrs)) "core" "std"))}
               *std-marks* (atom #{})
               *mark-names* (atom {})
