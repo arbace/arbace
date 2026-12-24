@@ -6073,7 +6073,8 @@
              ;; defined `_S_empty_rep_storage[(sizeof(_Rep_base) + ...) / sizeof(size_type)]`: it had been a zero-size object)
              (let [v (sema/var* vid)]
                (when (and (abi/arr? (:ty v)) (nil? (:n (:ty v))))
-                 (when-let [dt (try (sema/resolve-type s (get-in n [:type :qualType])) (catch arbace.lang.ExceptionInfo _ nil))]
+                 ;; (cpp-headers-3-1224: or its initializer's, `template <class T> int A<T>::a[] = {4, 5}`: sizeof had been 0)
+                 (when-let [dt (try (#'sema/complete-by-init (sema/resolve-type s (get-in n [:type :qualType])) n s) (catch arbace.lang.ExceptionInfo _ nil))]
                    (when (and (abi/arr? dt) (number? (:n dt))) (upd-var! vid assoc :ty dt)))))
              ;; (cpp-rt-own2: internal with its class, an instance's over a type of internal linkage too)
              (upd-var! vid assoc :pending-def true :linkonce true :internal (boolean (or (:internal (:outer c)) (:internal (:scope c)))) :internal-l false :of-cls icid)))))
@@ -6271,12 +6272,21 @@
         pn (filter #(= "ParmVarDecl" (:kind %)) (kids pattern))
         packed (mapv #(boolean (re-find #"\.\.\.\s*$" (or (get-in % [:type :qualType]) ""))) pn)]
     (when (some true? packed)
-      (let [n (- (count (:ps (:ty f))) (dec (count pn)))
-            [names defaults packs] (reduce (fn [[ns ds pk] [p pack?]]
+      (let [total (count (:ps (:ty f)))
+            ;; (cpp-headers-3-1224: of several packs, a class's own and the template's, `_S_do(_Tp &&, _Tpls &&...__tps, _Us &&...__us)` of
+            ;; <tuple>'s __tuple_concater, each has as many parameters as the packs its type names have elements)
+            size (fn [p] (let [sc (or (:def-scope f) (:scope f))
+                               ps (packs-named sc (distinct (re-seq #"[A-Za-z_]\w*" (str (get-in p [:type :qualType])))))
+                               k (distinct (map (fn [[_ e]] (count (or (:elems e) (:ids e)))) ps))]
+                           (when-not (= 1 (count k)) (fail :pack "the size of the parameter pack " (:name p) " of " (:name f)))
+                           (first k)))
+            sizes (if (next (filter true? packed)) (mapv (fn [p pack?] (when pack? (size p))) pn packed) (mapv #(when % (- total (dec (count pn)))) packed))
+            _ (when-not (= total (reduce + 0 (map #(or % 1) sizes))) (fail :pack "the parameters of " (:name f) " and its packs' sizes"))
+            [names defaults packs] (reduce (fn [[ns ds pk] [p pack? n]]
                                              (if pack?
                                                [(into ns (repeat n nil)) (into ds (repeat n nil)) (assoc pk (:name p) (vec (range (count ns) (+ (count ns) n))))]
                                                [(conj ns (:name p)) (conj ds (first (kids p))) pk]))
-                                           [[] [] {}] (map vector pn packed))]
+                                           [[] [] {}] (map vector pn packed sizes))]
         (upd-fn! fid assoc :param-names names :defaults defaults :param-packs (dissoc packs nil))))))
 
 (defn- template-depth

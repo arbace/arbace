@@ -3677,12 +3677,18 @@
           (swap! *top* update :declared conj nm ts)
           (add-top! (list 'llvm/global (gsym ts) (list 'array (inc (count mn)) 'i8) (list 'c-string (str mn (char 0))) :linkage :linkonce_odr :constant true :align 1))
           (cond
-            (abi/ptr? t)
+            ;; (cpp-headers-3-1224: a pointer to member's, its class after its pointee, and a noexcept function's flag 64, the pointee
+            ;; written without it, Itanium 2.9.5: std::function's of `&Dr::m`)
+            (or (abi/ptr? t) (abi/mptr? t))
             (let [to (:to t)
-                  inner (eh-typeinfo! to)
-                  vt (abi-class-global! "_ZTVN10__cxxabiv119__pointer_type_infoE")]
-              (add-top! (list 'llvm/global (gsym nm) '(struct ptr ptr i32 ptr)
-                              (list 'struct vt ['ptr (gsym ts)] ['i32 (+ (if (:c to) 1 0) (if (:v to) 2 0))] ['ptr inner])
+                  nx? (and (abi/fn? to) (:nx to))
+                  inner (eh-typeinfo! (if nx? (dissoc to :nx) to))
+                  cid (when (abi/mptr? t) (let [c (:cls t)] (if (map? c) (:id c) c)))
+                  cinfo (when cid (typeinfo! cid))
+                  vt (abi-class-global! (if cid "_ZTVN10__cxxabiv129__pointer_to_member_type_infoE" "_ZTVN10__cxxabiv119__pointer_type_infoE"))]
+              (add-top! (list 'llvm/global (gsym nm) (if cid '(struct ptr ptr i32 ptr ptr) '(struct ptr ptr i32 ptr))
+                              (concat (list 'struct vt ['ptr (gsym ts)] ['i32 (+ (if (:c to) 1 0) (if (:v to) 2 0) (if nx? 64 0))] ['ptr inner])
+                                      (when cid (list ['ptr cinfo])))
                               :linkage :linkonce_odr :constant true :align 8)))
             (abi/enum? t)
             (add-top! (list 'llvm/global (gsym nm) '(struct ptr ptr) (list 'struct (abi-class-global! "_ZTVN10__cxxabiv116__enum_type_infoE") ['ptr (gsym ts)])
