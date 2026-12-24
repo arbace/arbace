@@ -8115,10 +8115,10 @@ so reduced and in its signedness, and a `switch`'s case constants converted to i
 gone (cgo keeps `nbit-uses!`). Refused by name: such a field under `?:`'s short form, and one beside an operand of no type told; one
 of a 128-bit type stays not yet. bitfld-3 and bitfld-5 give gcc's answers. Fixture c2r-nbit.c, control nbit-wide.
 
-**ci has less, so has the fixture.** ci's builder types a field itself so (`promoted`), not the result of an operation on one, nor a
-switch's constants, and c2r-sample holds a run to ci's. The rows where the two differ are in test/core/kernel/c2r-nbit-nested.c, in no
-list, with gcc's output beside it (c2r-nbit-nested.out): c2r gives it but for the last line, `typeof(s.b + 0)`, which is the checker's
-type in both. They go into the sample when ci has them (c-silent-4-1223).
+**The nested rows.** ci's builder typed a field itself so, not the result of an operation on one, nor a switch's constants, until
+c-silent-4-1223 gave the checker the field's own type. The rows where the two differed are test/core/kernel/c2r-nbit-nested.c, in the
+sample since, with gcc's output beside it (c2r-nbit-nested.out). **Still wrong, in silence:** a variable of the type itself,
+`typeof(s.b + 0) t`, is of the declared type in c2r and cgo, whose unit holds the declared types alone (c2r-nbit-typeof.c, in no list).
 
 **The printer.** `(a ^ b as u64) < c` was printed without its parentheses, which rustc reads as the start of generic arguments: found
 in a generated program (`c-diff --family fnptr`, seeds 3004 to 3010). repr/rust's printer, as rustc_ast_pretty, looked at a cast that is
