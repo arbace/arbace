@@ -140,6 +140,7 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 | types nothing tells (E0282, E0283), some imports, unused constants, the lints that deny | **unchecked**: taken | §15.5 | the same | asked |
 | a panic out of an `extern "C"` function | the drops run, then 134, as rustc's program at opt-level 3; unoptimized, rustc's drops nothing in some callers (other) | pilot §34.8 | class `uncaught-cleanups` | asked |
 | inline assembly, SIMD intrinsics, `f16` and `f128`, C-variadic definitions | refused by name | doc/rust/EVAL.md | test/rust/divergences-lower.edn | batch 12-22 |
+| a constant that calls one of core's const functions with a body of its own (`const E: Option<u8> = 200u8.checked_add(100)`, `static M: Mutex<Vec<u8>> = Mutex::new(Vec::new())`), where the run has no exports of core | refused by name; the datum missing is those bodies | doc/rust/FRONTEND-SURVEY.md, "The front's own IR run" | no kept test | built |
 | `RUST_BACKTRACE=1` | other: the heading and no frames | pilot §34 | none | built |
 | weak functions of its own that nothing defines | refused by its name | pilot §34.8 | none | built |
 

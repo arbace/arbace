@@ -3,7 +3,8 @@
 # cases of one right answer from fixed seeds (test/rust/diff/gen.py), each road's output against the pinned rustc's, case by case.
 # By hand (the oracle tier's way: rustc and its helper bin/repr-rust helper, gcc), never a gate's step. The roads:
 #   front    the program's bodies from Arbace's MIR (arbace.rust.front, build-run's batch; std's bodies rustc's record), Arbace's codegen,
-#            rsi's lowering to C (bin/lib/rsi/link), gcc -O0, the host's std
+#            rsi's lowering to C (bin/lib/rsi/link), gcc -O0, the host's std (native: a drop that a panic runs prints nothing here nor on
+#            lower, arbace/rust/rt/native.c.ae; clang has it)
 #   clang    the front's IR (front's batch) by the pinned clang at -O0, and at -O2 (its rows clang2), linked with the host's std: seconds
 #            a program where front takes minutes, and the front judged without our lowering (rust-run-takes-1224). A name nobody
 #            defines links as 0 and fails the run (undefined.txt); the facts taken from the record are counted (facts.txt)
@@ -11,7 +12,8 @@
 #   k2       (--bare, the only road there: the generator's bare families, no std, integers printed) the front with no record, codegen, rsi's
 #            lowering, ci's evaluator (test/core/k2/probes/run.bash, K2_STD=1): minutes for a dozen programs where front takes an hour
 # --shrink FILE.rs: a bare program of one case (or several) that a road gets wrong, made smaller line by line while rustc takes it and the
-#            verdict stays a fault; twelve candidates a round, written to WORK/shrunk.rs. RUST_DIFF_FAULT=NAME plants a fault of the front (RF_FAULTS)
+#            verdict stays a fault; twelve candidates a round, written to WORK/shrunk.rs. RUST_DIFF_FAULT=NAME plants a fault of the front (RF_FAULTS;
+#            the roads k2, front and clang)
 # Usage: bin/rust-front rust-diff [--bare | --shrink FILE.rs] [--seeds LO-HI] [--families F,...] [--per N] [--files FILE.rs ...] [--roads R,...] [--no-overflow-checks] [--again]
 #          default seeds 1-56, every family in turn, 14 cases a program (--per); --files: programs of the generator's shape already
 #          written (a kept fault, a shrunk one, the kept cases test/rust/diff/runs[1-4].rs); --again: the last run's programs and answers, these roads anew;
@@ -139,7 +141,7 @@ if [ ! -f "$rt/try.o" ]; then mkdir -p "$rt"
     rustc --sysroot "$sys" --edition 2024 --crate-type=lib --emit=obj -Copt-level=0 -Cdebuginfo=0 "$root/test/rust/runtime/native/try.rs" -o "$rt/try.o" || exit 1
 fi
 if [[ ,$roads, = *,front,* || ,$roads, = *,clang,* ]]; then
-  specs=(); for n in $(names); do specs+=("$n=${w#"$root"/}/$n.rs"); rm -f "${w:?}/${n:?}/${n:?}.ours.ll" "${w:?}/${n:?}/build-run.log"; done
+  specs=() ff=; for n in $(names); do ff+=${RUST_DIFF_FAULT:+$n=$RUST_DIFF_FAULT,}; specs+=("$n=${w#"$root"/}/$n.rs"); rm -f "${w:?}/${n:?}/${n:?}.ours.ll" "${w:?}/${n:?}/build-run.log"; done
   attrs=$root/.tmp/rust-front/core/core-attrs.edn # the macro-made core functions' attributes, as rsi-build's (RF_CORE_ATTRS)
   [ "${RUST_DIFF_ATTRS:-}" = none ] && attrs=
   [ -z "$attrs" ] || [ -s "$attrs" ] || { echo "rust-diff: no $attrs: HEAVY_MEM_GIB=4 bin/heavy-lock bin/rust-front core-attrs (about half an hour), or RUST_DIFF_ATTRS=none" >&2; exit 1; }
@@ -150,6 +152,7 @@ if [[ ,$roads, = *,front,* || ,$roads, = *,clang,* ]]; then
   nm --defined-only -g "$sys"/lib/rustlib/*/lib/*.rlib 2>/dev/null | awk '$3 ~ /^_R/ { print $3 }' | LC_ALL=C sort -u > "$w/upstream-defs.txt"
   [ -s "$w/upstream-defs.txt" ] || { echo "rust-diff: nm names nothing in $sys" >&2; exit 1; }
   export RF_UPSTREAM_DEFS=$w/upstream-defs.txt
+  [ -z "$ff" ] || { export RF_FAULTS=${ff%,}; echo "rust-diff: the planted fault $RUST_DIFF_FAULT"; }
   RF_FACT_TRACE=1 RF_OWN_FALLBACK=1 RF_OWN_CONSTS=1 RF_MEM_TRACE=1 BUILD_PASS=SimplifyCfg-pre-optimizations RF_EDITION=2024 RF_OVERFLOW_CHECKS=$([ $oc = off ] && echo 0 || echo 1) RF_MONO_LIB=$libsrc RF_SRC_ROOT=$root GOMEMLIMIT=${RUST_DIFF_GOMEMLIMIT:-5GiB} GOGC=200 GOMAXPROCS=${RUST_DIFF_PROCS:-4} \
     arbace_tool -m arbace.rust.front.build-run batch test/rust/front/std-crates-rsi.edn "$fd" "$w" --std "${specs[@]}" 2> >(quiet > "$w/batch.err") | quiet > "$w/batch.log"
   say "the front's batch"
@@ -165,7 +168,7 @@ link() {
 # clang_road NAME: the front's IR by clang in the place of rustc's codegen unit, all else of the link rustc's; twice, -O0 and -O2
 clang_road() {
   local n=$1 d=$w/$1/clang o r g; rm -rf "${w:?}/${n:?}/clang"; mkdir -p "$d"; export NIR=$d/n.ll
-  printf '#!/bin/bash\nnew=(); for a in "$@"; do case $a in *-cgu.*.rcgu.o) new+=("$NIR.o") ;; *) new+=("$a") ;; esac; done\ncc "${new[@]}" 2>&1 | tee "$NIR.ld"; exit "${PIPESTATUS[0]}"\n' > "$d/link"; chmod +x "$d/link"
+  printf '#!/bin/bash\nnew=() k=0; for a in "$@"; do case $a in *-cgu.*.rcgu.o) new+=("$NIR.o"); k=$((k+1)) ;; *) new+=("$a") ;; esac; done\n[ $k = 1 ] || { echo "$k codegen units of rustc replaced, not 1"; exit 1; }\ncc "${new[@]}" 2>&1 | tee "$NIR.ld"; exit "${PIPESTATUS[0]}"\n' > "$d/link"; chmod +x "$d/link"
   cp "$w/$n/$n.ours.ll" "$NIR"; : > "$w/$n/undefined.txt"
   grep '^fact-refused' "$w/$n/build-run.log" > "$w/$n/facts.txt"
   for o in 0 2; do r=clang; [ $o = 0 ] || r=clang2; rm -f "$NIR.o" "$d/prog"
