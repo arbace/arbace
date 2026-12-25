@@ -290,6 +290,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | all | a first memory past 1 GiB, a table past 10,000,000 | stops as the module is instantiated | §22.15 | none | built (CR11-W41) |
 | all | relaxed SIMD; the bits of a NaN | one fixed choice, which the standard allows | §22.15, §22.17 | the spec's scripts | built (CR11-W39) |
 | compiled | the legacy `try`, `rethrow`, `delegate` | refused by name, the unit runs on the evaluator | §32.51 | test/core/kernel/managed-wasm-refused.wast | built (CR11-W51) |
+| all | a memory's custom page size: limits flag 0x08 in the binary, `(pagesize N)` in the text | other: taken, where Wasm 3.0 and Chromium 159 refuse it (wasm-refuse-1225's bey-01, 02, 08): profile nil builds the custom page sizes proposal | doc/wasm/SPEC.md §9.1 | proposals/custom-page-sizes/'s scripts (bin/repr-wasm wast) | user 11-17 (D326-1 (a)) |
 
 ## 13. MLIR and LLVM IR
 
