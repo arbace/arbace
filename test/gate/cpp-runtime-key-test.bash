@@ -95,12 +95,18 @@ o=$(sed 's/\.cc\t.*//; s/.*gcc\///' "$d/gen-m12/ours.order" | tr '\n' ' '); [ "$
   && ok "the guard's program is stage 0, its tools' sources a whole copy, each marked, none loaded from elsewhere" || bad "the guard's program or its sources"
 n1=$(cat "$d/gen-m12/ours.order.claim"); n2=$(cat "$d/gen-all/ours.order.claim")
 [ -n "$n1" ] && [ "$n1" != "$n2" ] && [ -f "$d/gen-m12/units/x.cc/ours/claim.$n1" ] && ok "each build claims by a name of its own" || bad "the claims' names: $n1, $n2"
-# rt_host_note: said, and only where the runtime or the core that made OUT is another
-( root=$src; mkdir -p "$d/hn"; cppi_own_made() { echo "runtime aaaaaaaaaaaaaaa"; echo "core bbbbbbbbbbbbbbb"; }
-  eval "$(sed -n '/^rt_kind_of() /p; /^rt_host_note() {/,/^}/p' "$src/bin/cppi")"
-  echo own > "$d/hn/host"; cppi_own_made > "$d/hn/host.made"; [ -z "$(rt_host_note "$d/hn" 2>&1)" ] || exit 1
-  sed -i 's/ aaa/ zzz/' "$d/hn/host.made"; rt_host_note "$d/hn" 2>&1 | grep -q 'another runtime or core than this checkout.s (runtime zzzaaaaaaaaa)' || exit 1
-  echo host > "$d/hn/host"; [ -z "$(rt_host_note "$d/hn" 2>&1)" ] ) && ok "a runtime made on another jrt is said" || bad "rt_host_note"
+# rt_host_note: said, and only where the runtime or the core that made OUT is another; each call a command of its own under bin/cppi's
+# set -e, which holds in no list and no $( ): the difference's own status 1 ended bin/cppi there without a word
+cat > "$d/hn.sh" <<'EOS'
+set -euo pipefail; src=$1; h=$2; mkdir -p "$h"; cppi_own_made() { echo "runtime aaaaaaaaaaaaaaa"; echo "core bbbbbbbbbbbbbbb"; }
+eval "$(sed -n '/^rt_kind_of() /p; /^rt_host_note() {/,/^}/p' "$src/bin/cppi")"
+echo own > "$h/host"; cppi_own_made > "$h/host.made"; rt_host_note "$h" 2> "$h/same"
+sed -i 's/ aaa/ zzz/' "$h/host.made"; rt_host_note "$h" 2> "$h/other"
+echo host > "$h/host"; rt_host_note "$h" 2> "$h/stage0"; echo through > "$h/end"
+EOS
+bash "$d/hn.sh" "$src" "$d/hn"
+[ -f "$d/hn/end" ] && [ ! -s "$d/hn/same" ] && [ ! -s "$d/hn/stage0" ] && grep -q 'another runtime or core than this checkout.s (runtime zzzaaaaaaaaa)' "$d/hn/other" \
+  && ok "a runtime made on another jrt is said" || bad "rt_host_note"
 # a key of the program's own names no file that a step taking the runtime does not declare: the core is embedded there too
 ( rt_kind=own; "$src/bin/cppi" runtime-key --print "$out" > /dev/null; eval "$(sed -n '/^rt_closure() {/,/^}/p' "$src/bin/cppi")"; root=$src
   rt_closure "$d/loaded.raw" "$d/loaded.own" 2> "$d/closure.err"; cmp "$d/loaded.own" "$d/loaded" ) && ok "the closure of the checkout's own program: the core embedded, as stage 0's" || bad "the own program's closure"
