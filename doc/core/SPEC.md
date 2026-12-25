@@ -4686,7 +4686,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   2024 a call of it is the lint deprecated_safe_2024's (allow-by-default), no error (emit_deprecated_safe_fn_call; u26 and u27).
   **Left out:** `unsafe` attributes (2024's `#[no_mangle]` without `unsafe(..)`, an error of rustc's attribute parsing, not
   E0133: the expansion refuses it since queue 831, §15.15), `unsafe impl` and `unsafe trait` (E0199/E0200, coherence's), extern blocks without `unsafe` (2024's error is the
-  parser's), unsafe fields (unstable), `#[target_feature]` calls, explicit `Drop::drop` calls, unsafe binders,
+  parser's), unsafe fields (unstable), `#[target_feature]` calls of the library's functions (its interface has no features; the crate's own are asked), explicit `Drop::drop` calls, unsafe binders,
   layout-constrained fields, the unused_unsafe lint, lint attributes (`#[allow(unsafe_op_in_unsafe_fn)]`: the level is the
   edition's or RF_DENY_LINTS's), and an `asm!`'s operands (the expansion keeps none, so an unsafe operation in one is not seen).
   A callee whose signature collect cannot give is taken as safe: no false refusal, a missed one possible. **Where it runs:** it
@@ -5111,7 +5111,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
   an object made one of its trait's supertrait, whose arguments are not followed (1); a `fn` pointer whose own `for<'x>` must hold, or gives a loan back (3);
   the result of a type parameter's own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 1); that of a function given to a library's, whose signature lends
-  (`.map(first)`; 1). A coroutine's too. A lifetime left out in a trait object among the parameters is not counted for the result's (E0106; 2). A program that
+  (`.map(first)`; 1). A coroutine's too. One that an alias among the parameters hides is not counted for the result's
+  (`&Al<'_>`; E0106). A program that
   breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
   items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside
   `T: Tr<'static>`'s E0283 too; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
@@ -19742,6 +19743,8 @@ output on the core and fails under its control):
 | `super.clone()` of Object | 2: t03253 t03255 | `:special` Object.clone as interp's ObjectCall: Rt's `cloneOf` (an interpreted object's fields copied), else the world's superCall | `super-clone`: both fail | Clone |
 | a lambda reading a pattern binding of the method it is made in | 2: t06349 t06357 (core-refused `local`) | the function's pattern bindings are an outer chain a lambda's body looks up (`pat-of`, `:outer-pats`) | `outer-pats`: both core-refused | PatLambda |
 | a captured field no name finds | 1: t05950 (core-refused `local`) | the field read and written by its index, `C/#I` (`field-at`), interp's own address of it | `field-by-name`: core-refused | Multi |
+| a program's class that declares again a package-private method of its superclass, of another package | none | the core had it right (`selections!`, `klass:pkg-private`); interp's call has the package of the method it resolves to and takes the last override from there (`CF$CallV.pkg`, `CF$Klass.overrider`; java-interp-private-1225), from the first build that has it: stage 0's runtime does not | none (interp's) | `p738.PkgOwn`, `p738/pk` |
+| a field the source names `this$0`, `this$1` or `val$x` in a superclass of a class that has an outer instance or a captured value so named | none | found by name and descriptor (JVMS 5.4.3.2; `field-at`, interp's `field-index`): javac names its own apart from the class's own members alone (`Lower.outerThisName`), so both are `this$0` in java 26 too; compiled, the superclass's struct is named (`arbace.j2g.code/struct-of`; java-interp-private-1225) | none | `p738.This0` |
 
 None of the five changes corejrt.ae, an operation or a table: they are arbace.kernel.java's lowering and the world's functions it
 hands the evaluator. The twin (go/arbace/corejrt) calls the same world functions as IFns (§24.9, item 3), so it needs none of
@@ -28620,8 +28623,9 @@ empty list. For each route it prints a row with the operations, the milliseconds
 - **What this guarantees:** after inline, a loop that could give way to another thread before still does.
 - **Where the rule matters.** Since crt-signals-1223, the evaluator, ci and cf2g count a loop's back edges against the preemption
   budget, and since atomic-spin-1223 native code does too (`ci.BackEdges`). So on those routes an `scf.loop` that loses its call
-  still switches threads. Rule (ii) still guards the routes where calls are the only switch points: loops built of `goto`s and the
-  loops of a library unit compiled once (doc/c/SPEC.md's limits), and any route that counts no back edges. `CI_BACKEDGES=off` is
+  still switches threads, and since llvm-loop-switch-1225 a loop built of `goto`s too. Rule (ii) still guards the routes where calls are
+  the only switch points: the loops of a library unit compiled once (doc/c/SPEC.md's limits), and any route that counts no back edges.
+  `CI_BACKEDGES=off` is
   that semantics, and the kept check runs under it.
 - **Mutants:**
   - `loop-inline` drops (ii);
@@ -28636,9 +28640,9 @@ empty list. For each route it prints a row with the operations, the milliseconds
 - **Under `CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000`:**
   - the fixed routes end on all four;
   - `loop-inline` and `clone-unreached` end by the named fault (142) on a, b and c;
-  - `loop-other-call` ends that way on b alone.
-- **d needs no setting.** ci takes a `goto`'s back edge without `BackEdge` (go/arbace/ci/stmt.ae, `Seq`'s jump), so d is held with
-  the count on. Under `label-inline` d never ends, and its run's budget ends it (status `timeout`).
+  - `loop-other-call` ends that way on b alone;
+  - `label-inline` ends that way on d. (Until llvm-loop-switch-1225 ci took a `goto`'s back edge without `BackEdge`, and d was held with
+    the count on, by its run's budget.)
 
 **The kept check** is part of `passes-sample` (bin/lib/core/passes):
 - test/core/kernel/passes-diff.list (pass2-sample, frame-sample, each with its WANT) through every pass alone, `all` and `lla`, with
@@ -28648,8 +28652,7 @@ empty list. For each route it prints a row with the operations, the milliseconds
 - Then the slower row, named as such:
   - pass-spin.c is built (about 30 s);
   - its four spins are run after inline, inline-untraced and `all` under the control's semantics;
-  - a, b and c must catch the three call mutants with status 142 (`--plant-status 142`);
-  - d must catch `label-inline` with the count on, with status `timeout`.
+  - a, b and c must catch the three call mutants, and d `label-inline`, with status 142 (`--plant-status 142`).
 
 The families' runs, plants and measures (2026-12-23, arm64, a shared host):
 - **The families.** Every row of every route was equal. The bytes are those of reference compared, stdout and stderr together. Texts

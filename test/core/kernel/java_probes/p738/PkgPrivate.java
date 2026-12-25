@@ -53,17 +53,6 @@ public class PkgPrivate {
     @Override public void run() { }
   }
 
-  static class Dq extends ArrayDeque<String> {
-    boolean delete(int i) { hit("Dq.delete"); return false; }
-    public void checkInvariants() { hit("Dq.checkInvariants"); }
-  }
-  static class Cf<T> extends CompletableFuture<T> {
-    boolean completeThrowable(Throwable t) { hit("Cf.completeThrowable"); return false; }
-    boolean completeValue(Object v) { hit("Cf.completeValue"); return false; }
-    void postComplete() { hit("Cf.postComplete"); }
-    @Override public <U> CompletableFuture<U> newIncompleteFuture() { hit("newIncompleteFuture"); return new Cf<U>(); }
-  }
-
   public static void main(String[] args) throws Exception {
     M m = new M();
     m.put("a", "1"); m.putIfAbsent("b", "2"); m.merge("c", "3", String::concat);
@@ -114,22 +103,5 @@ public class PkgPrivate {
     String s0 = th.isAlive() + " " + th.getState();
     th.start(); th.join();
     row("Thread.isAlive, getState", s0 + " " + th.isAlive() + " " + th.getState());
-
-    Dq d = new Dq();
-    d.add("x"); d.add("y"); d.add("z"); d.add("y");
-    row("ArrayDeque.removeFirstOccurrence", d.removeFirstOccurrence("y") + " " + d);
-    row("ArrayDeque.removeLastOccurrence", d.removeLastOccurrence("y") + " " + d);
-    Iterator<String> di = d.iterator(); di.next(); di.remove();
-    row("ArrayDeque iterator.remove", d);
-    row("own call", d.delete(0));
-
-    Cf<String> f = new Cf<>();
-    CompletableFuture<Integer> g = f.thenApply(String::length);
-    f.complete("four");
-    row("CompletableFuture.thenApply", g.isDone() + " " + g.getNow(-1));
-    Cf<String> f2 = new Cf<>();
-    CompletableFuture<Integer> g2 = f2.thenApply(s -> { throw new IllegalStateException("no"); });
-    f2.complete("four");
-    row("CompletableFuture, a throw", g2.isCompletedExceptionally());
   }
 }
