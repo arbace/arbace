@@ -422,6 +422,8 @@
                    (:vla t) (machine! :vla "a variable length array as a type (a structure's member, a pointer to one, a parameter's, a cast's: its stride or offsets a run-time value no Rust type holds)")
                    (and (integer? (:n t)) (pos? (long (:n t)))) [:array (rtype (:of t)) (long (:n t))]
                    :else (machine! :type "an array of no size"))
+      ;; C23's nullptr_t (c-ordinary-1224): a void pointer's size and value, its one value null. C2R_FAULT nullptr: no type
+      :nullptr (if (fault? "nullptr") (machine! :type "type :nullptr") {:ptr 'u8})
       :ptr (let [to (ct (:to t))]
              (if (= :fn (:k to))
                (do (when (:variadic to) (machine! :fn-pointer "a pointer to a variadic function"))
@@ -3911,6 +3913,21 @@
         (assoc r :e (list 'do (list 'let s (untyped-e y)) (:e r)) :fx true))
       (op-value* op args)))))
 
+(defn- unsaid-arm
+  "c-ordinary-1224: the arm (0, 1) a `?:` of the constant condition c, k its value, chooses, when the other, never evaluated, calls a C
+  function of long double or complex values, which call-value* refuses: musl's isnan, isinf, isfinite, isnormal and fpclassify of a double
+  are `sizeof (x) == sizeof (double) ? ... : __fpclassifyl (x)`. Else nil: both arms are printed, as C has them. (An arm with a label is
+  kept: a goto may enter it.) C2R_FAULT dead-arm: always nil."
+  [c k rs]
+  (when (and (some? k) (not (:fx c)) (not (fault? "dead-arm")))
+    (let [i (if (zero? (compare k 0)) 1 0)
+          os (mapcat (fn [o] (cons o (map first (facts/walk o)))) (region-ops (nth rs (- 1 i))))
+          wide? (fn [o] (when (= "core.call" (oname o))
+                          (let [s (get-in (attrs o) [:c.sub [0]]) nm (:name (:entry s)) ft (ct (or (:t (:entry s)) (:t s)))]
+                            (and nm (= :fn (:k ft)) (not (contains? (:defined *p*) nm)) (not (get f80-lib nm)) (not (get cplx-lib nm))
+                                 (some #(#{:ldouble :float64x :complex} (:k (ct %))) (cons (:ret ft) (:params ft)))))))]
+      (when (and (some wide? os) (not-any? #(#{"cf.label" "scf.case" "scf.default"} (oname %)) os)) i))))
+
 (defn- op-value*
   [op args]
   (let [n (oname op) a (attrs op)
@@ -4110,18 +4127,20 @@
                                   ;; (to a store outside this conditional, that is)
                                   (let [in (set (map #(:id (k/op-opts (first %))) (facts/walk op)))] (some #(and (contains? chains %) (not (contains? in (get chains %)))) in)))
                          (machine! :shape "a comma in the arm of a condition of no constant, left to a store"))
-                     [s1 v1] (arm-of 0)
-                     [s2 v2] (arm-of 1)
+                     lone (unsaid-arm c k (regions op))
+                     [s1 v1] (if (= 1 lone) nil (arm-of 0))
+                     [s2 v2] (if (= 0 lone) nil (arm-of 1))
                      ;; a structure's of a constant condition: the arm it chooses, for a held call (hold-args)
                      arm (when (and (struct-t? t) (some? k)) (let [[s v] (if (zero? (compare k 0)) [s2 v2] [s1 v1])] (if (seq s) {:after [s v]} (select-keys v [:from :stored :after]))))
-                     v1 (block-expr s1 (conv v1 t)) v2 (block-expr s2 (conv v2 t))
+                     v1 (when-not (= 1 lone) (block-expr s1 (conv v1 t))) v2 (when-not (= 0 lone) (block-expr s2 (conv v2 t)))
                      ;; two arms, one a function's name at least (c2r-left-2-1223): of no one type in Rust; beside None it is
-                     [v1 v2] (if (and (fnp-t? t) (not= 'None (:e v1)) (not= 'None (:e v2))) [(assoc v1 :e (fn-e v1)) (assoc v2 :e (fn-e v2))] [v1 v2])
+                     [v1 v2] (if (and (nil? lone) (fnp-t? t) (not= 'None (:e v1)) (not= 'None (:e v2))) [(assoc v1 :e (fn-e v1)) (assoc v2 :e (fn-e v2))] [v1 v2])
                      k (cs/undatum (:value a))]
                  ;; (K3-S7) a constant one in a static's initializer (`= IS_ENABLED(X) ? 1 << 17 : 0`): the checker's value
                  (if (and (nil? (:cname @*f*)) (integer? k) (int-t? t) (not (fault? "static-cond")))
                    (lit k t)
-                 (merge {:e (list 'if (cnd c) (:e v1) (list 'else (:e v2))) :t t :fx (fx c v1 v2)} arm)))
+                 (if lone (merge (if (= 0 lone) v1 v2) arm)
+                 (merge {:e (list 'if (cnd c) (:e v1) (list 'else (:e v2))) :t t :fx (fx c v1 v2)} arm))))
       "scf.elvis" (let [[x] args t (scalar-t (:c.type a))
                         [s2 v2] (value-of-region (first (regions op)))
                         tmp (fresh! "t")

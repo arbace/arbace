@@ -8427,6 +8427,21 @@ types from the unit (nbit-types) and cgo's refusal of most uses (nbit-uses!) are
 in a generated program (`c-diff --family fnptr`, seeds 3004 to 3010). repr/rust's printer, as rustc_ast_pretty, looked at a cast that is
 the left operand itself; it now looks at the operand's right end too (`cast-edge?`), for `<` and `<<` and within a chain of `<<`.
 
+### 15.29 Two refusals of ordinary programs (c-ordinary-1224)
+
+80 small programs as people write them (a hash table, a tokenizer, SHA-1, a JSON printer, ...), gcc 15.2.0's answers beside c2r's at
+058ad3813b: 73 translated and equal, 7 refused by name. Two of the seven reasons were none of the program's:
+
+- **The arm that is never evaluated.** musl's `isnan`, `isinf`, `isfinite`, `isnormal`, `signbit` and `fpclassify` choose by `sizeof (x)`, and
+  the last arm calls a `long double` function. So every program that asked `isnan` of a double was refused c2r-wide, for `__fpclassifyl`.
+  Where the condition is a constant and the arm it does not choose calls such a C function, that arm is now left out (`unsaid-arm`), as
+  §14's constant condition leaves it out in Go. Any other constant condition is printed with both arms, as before; so is one
+  whose dropped arm holds a label. A long double's own `isnan` is still refused. Fixture c2r-dead-arm.c, control `dead-arm`.
+- **C23's `nullptr`** had no type (not yet). It is a void pointer's null. Fixture c2r-nullptr.c, control `nullptr`.
+
+The five others are the limits stated above, met by plain programs: `setjmp`; a matrix parameter `double a[n][m]` and `int (*t)[n + 1]`
+(c2r-vla); `printf ("%Lf", x)` and `cabs (z)` (c2r-wide).
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
