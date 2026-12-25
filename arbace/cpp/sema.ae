@@ -1006,6 +1006,12 @@
             (let [r (ask n) f (when (= :call (:op r)) (some-> (:fn r) fnd))]
               (when (and f (not (dt-dependent? (:ty r))) (or (nil? (:cls f)) (:static f))) (:id f)))))))))
 
+(defn- dt-var
+  "What names the variable `v` in a dependent expression's data: its record without its scope, which refers to itself, and a type's data is
+  a table's key (cpp-owed-2-1225: <memory>'s and <functional>'s hash of one had no end)."
+  [v]
+  (select-keys v [:id :name :path :tinst :linkage :internal-l :static-l :asm-label :storage]))
+
 (defn- dt-ir
   "The operand `n` (the native parser's node) of a dependent decltype as the mangler's data, its names resolved in `scope`."
   [scope n]
@@ -1039,7 +1045,7 @@
                    (when (#{:global :member-static} (:storage v)) v)))]
         (cond
           (:_this n) (member n nil)
-          qv {:x :var :v qv}
+          qv {:x :var :v (dt-var qv)}
           (:globalQualifier n) {:x :fail :what "a ::-qualified name"}
           (map? (simple nm)) (simple nm)
           (seq q)
@@ -1065,7 +1071,7 @@
               (= :field (:e e)) (member n nil)
               ;; (a variable not a parameter: clang's L <mangled> E, a namespace-scope or static member's alone -- cpp-null-const-1224:
               ;; `-> decltype(p == N, 1)` of a constexpr N, refused before; a local's still not written)
-              (and v (#{:global :member-static} (:storage v))) {:x :var :v v}
+              (and v (#{:global :member-static} (:storage v))) {:x :var :v (dt-var v)}
               v {:x :fail :what (str "variable " nm)}
               ;; a function's or template's name, or nothing found: an unresolved name (the call's ADL)
               :else {:x :name :n nm :targs (targs n)}))))
@@ -3264,6 +3270,16 @@
 (def ^:dynamic *cx-lazy-name* false)
 (def ^:dynamic *lazy-typedef* "cpp-diff-3-1223 (the code generator): true while a class's member typedef's type is resolved (template.ae's instantiate-class*), :friend a friend class's." false)
 
+(defn- points?
+  "Whether the data member `k` is a pointer, a reference, an array of pointers or a pointer to a function, by its type as written: no complete
+  type is needed of what it names. A pointer to member's class is one a nested name looks into."
+  [k]
+  (boolean
+    (when (= "FieldDecl" (:kind k))
+      (let [t (loop [t (str (get-in k [:type :qualType])) n 0] (let [u (str/replace t #"<[^<>]*>" "")] (if (or (= u t) (> n 64)) t (recur u (inc n)))))]
+        (and (not (re-find #"::\s*\*" t))
+             (re-find #"[*&]\s*(?:const|volatile|\s)*(?:\[[^\]]*\]\s*)*$|\(\s*[*&][^()]*\)\s*\(.*\)\s*$" t))))))
+
 (defn- cx-member-recover!
   "Queue 526 (the checker): runs `f`, the declaration of the member node `k` of the class `id` (its scope `cs`); a recoverable
   refusal (cx-recoverable?) of a main-file member of a class that is no template's specialization nor a local class drops
@@ -4185,6 +4201,12 @@
 (def ^:dynamic *in-signature* false)
 
 (declare cx-abstract!)
+(defn- cx-abstract-sig!
+  "[class.abstract]/3 at the definition `n` of the function `f`, its parameters' nodes `pn`: none of a parameter's or the return type is
+  an abstract class."
+  [f n pn]
+  (doseq [[pt pnode] (map vector (:ps (:ty f)) pn) :when (map? pt)] (cx-abstract! pt pnode "parameter"))
+  (when-not (#{:ctor :dtor :conv} (:kind f)) (cx-abstract! (:ret (:ty f)) n "return type")))
 
 ;; (cpp-read-indep, the checker: [dcl.fct.default]/5, a default argument's names are bound and its semantic constraints
 ;; checked where it appears, not only at the calls that use it: a function of namespace or block scope that is no template's,
@@ -4632,12 +4654,17 @@
         ;; (cpp-sema-rest3: its body analyzed but its return statements, which the erroneous return type leaves unjudged:
         ;; expr/return1.C's `A a;` in `A foo()` of an incomplete A, GCC's error at it; ReturnStmt's :cx-inc-ret)
         f (cond-> f inc-ret (assoc :cx-inc-ret true))
+        ;; (cpp-owed-2-1225: a member or a friend defined in a class still being defined, its body a complete-class context,
+        ;; [class.mem.general]/7: a specialization its type names is not instantiated here, `struct X { friend int f(Box<X>) {...} };` of a
+        ;; Box with an X in it; it is judged at the body's analysis, :cx-late-sig)
+        in-def? (boolean (and (checking?) body (loop [s scope] (when s (if (:cls s) (:defining (abi/cls-peek (:cls s))) (recur (:parent s)))))))
         ;; (queue 484, the checker: and a parameter's type, the same paragraph, other/crash-2.C's `void foo(A a) {}` before A's
         ;; definition; not a function template's specialization, nor a deleted function)
         _ (when (and (checking?) body (not (:explicitlyDeleted n)) (nil? *instantiating*) (not (header-node? n))
                      (not (when cid (let [c (abi/cls cid)] (or (:tmpl c) (:targs c))))))
-            (run! late-refusal! (cons (:ret (:ty f)) (:ps (:ty f))))
-            (when-let [c (some cx-incomplete-cls (:ps (:ty f)))]
+            (when-let [c (binding [abi/*peek* (or abi/*peek* in-def?)]
+                           (run! late-refusal! (cons (:ret (:ty f)) (:ps (:ty f))))
+                           (some cx-incomplete-cls (:ps (:ty f))))]
               (*on-refusal* (ex-info (str "codegen: parameter has incomplete type '" (:name c) "'") {:codegen/refused :incomplete}) n)))
         ;; (queue 518, the checker: [dcl.fct]/2, a parameter of type cv void other than a lone unnamed `(void)` without a default
         ;; argument: GCC's "invalid use of type 'void' in parameter declaration", other/main1.C's `int main(void, char**)`,
@@ -4755,10 +4782,9 @@
         _ (when (and old (:friend-default (fnd old)) (not (header-node? n)))
             (throw (ex-info (str "codegen: friend declaration of '" (:name n) "' specifies default arguments and isn't the only declaration") {:codegen/refused :redecl :cx/node n})))
         ;; (cpp-1123, the checker: a function definition's parameter or return type an abstract class, [class.abstract]/3)
-        _ (when (and (checking?) body (not (header-node? n)) (not (:explicitlyDeleted n)))
-            (doseq [[pt pnode] (map vector (:ps ty) pn) :when (map? pt)]
-              (cx-abstract! pt pnode "parameter"))
-            (when-not (#{:ctor :dtor :conv} k) (cx-abstract! (:ret ty) n "return type")))
+        abstract? (and (checking?) body (not (header-node? n)) (not (:explicitlyDeleted n)))
+        pinfo (if (and in-def? abstract?) (assoc pinfo :cx-late-sig {:n n :pn pn}) pinfo)
+        _ (when (and abstract? (not in-def?)) (cx-abstract-sig! (assoc f :ty ty) n pn))
         ;; (cpp-decl2, the checker: a default argument `{...}` for a reference to an abstract class creates a temporary of
         ;; that type, [dcl.init.list]/3.10 with [class.abstract]/3: GCC's "cannot declare ... to be of abstract type" at the
         ;; declaration, cpp0x/abstract-default1.C; its uses' at the call, call-args)
@@ -6301,11 +6327,14 @@
                                                *cx-members-in-progress*)
                     ;; (cpp-checker-five-1224: a friend class names its type and needs no definition, [temp.inst]/2: `friend struct tx<B>;` in B
                     ;; had chosen tx<B>'s partial specialization with B not complete)
-                    *cx-lazy-name* (if (and (checking?) (= "FriendDecl" (:kind k)) (get-in k [:type :qualType])) (not (System/getenv "CPP_NO_LAZY")) *cx-lazy-name*)
+                    ;; (cpp-owed-2-1225: nor does a member function's type, or a friend function's: `X *begin(Box<X> &);` in X had instantiated
+                    ;; Box<X>, its member `X a[3]` of the class X not complete; nor a data member's that points or refers to one, `Box<X> *q;`)
+                    *cx-lazy-name* (if (and (checking?) (or (#{"FriendDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind k)) (points? k)))
+                                     (not (System/getenv "CPP_NO_LAZY")) *cx-lazy-name*)
                     *lazy-typedef* (if (and (not (checking?)) (= "FriendDecl" (:kind k)) (get-in k [:type :qualType])) :friend *lazy-typedef*)]
           (cx-member-recover! cs id k (fn []
           (when (and (checking?) (#{"FieldDecl" "TypedefDecl" "TypeAliasDecl"} (:kind k)))
-           (binding [*cx-lazy-name* (and (not= "FieldDecl" (:kind k)) (not (System/getenv "CPP_NO_LAZY")))]
+           (binding [*cx-lazy-name* (and (or (not= "FieldDecl" (:kind k)) (points? k)) (not (System/getenv "CPP_NO_LAZY")))]
             (cx-member-type-access! cs id k)
             (cx-tinst-member-type-access! cs id k) ; (queue 506: T::X's access in a class template's specialization)
             (cx-alias-member-access! cs k)))       ; (queue 506: an alias template's T::X in its own context)
@@ -19024,7 +19053,7 @@
       (:fid d)
       (let [keep! (fn [id] (abi/update-cls! a assoc-in [:friend-decls nm i :fid] id) id)
             _ (keep! nil) ; (a type that asks for the name again)
-            fid (try (declare-fn! (:fs d) (:k d)) (catch Exception _ nil))
+            fid (try (binding [*cx-lazy-name* (checking?)] (declare-fn! (:fs d) (:k d))) (catch Exception _ nil))
             f (when fid (fnd fid))]
         (when (and f (not (and (checking?) (dt-dependent? (:ty f)))))
           (let [ns (loop [s (:fs d)] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))
@@ -19568,6 +19597,12 @@
                  _ (when (and (empty? cands) (empty? (:tmpls callee)) (empty? nontmpl)
                               (not (and (checking?) (pos? (+ (long (or (:sure-drops (meta tcands)) 0)) (long (or (:unsure-drops (meta tcands)) 0)))))))
                      (adl-not-found! ctx callee args) (undeclared-call! ctx callee args)
+                      ;; (cpp-owed-2-1225, the checker: a name that only friends of classes no argument is associated with declare, as
+                      ;; call-candidates' for templates: `g(It<int>{})` of S's `friend char g(It<S>)` had been passed over)
+                      (when (and (checking?) (not (:qualified callee)) (not (:obj callee)) (seq (:fns callee)) (empty? (:tmpls callee))
+                                 (every? #(and (map? (:ty %)) (not (dt-dependent? (:ty %)))) args)
+                                 (let [acls (adl-classes args)] (not-any? #(friend-visible? acls (fnd %)) (:fns callee))))
+                        (fail :undecl "use of undeclared identifier '" (:name callee) "' (only hidden friends declare it)"))
                       ;; (queue 492, the checker: a literal operator's name no lookup finds, called or a user-defined
                       ;; literal's, [over.literal], [lex.ext]/2-8, its arguments of no class type (no ADL candidate either);
                       ;; GCC's "'operator\"\"_X' was not declared in this scope", "unable to find ... literal operator")
@@ -26905,6 +26940,9 @@
 (defn- analyze-fn!*
   [fid]
   (let [f (fnd fid)
+        _ (when-let [{:keys [n pn]} (:cx-late-sig f)]
+            (run! late-refusal! (cons (:ret (:ty f)) (:ps (:ty f))))
+            (cx-abstract-sig! f n pn))
         cls (:cls f)
         ;; a namespace member defined outside its namespace by a qualified name (`void std::terminate() { get_terminate(); }`,
         ;; libsupc++'s eh_terminate.cc): its body's names are looked up in the namespace, then the enclosing ones
