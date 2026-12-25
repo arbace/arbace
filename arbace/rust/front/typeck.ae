@@ -3169,6 +3169,19 @@
                         (binding [c/*in-value* false] (c/print-ty cself)) ">")))
                "), max_universe: U0, var_kinds: [" (str/join ", " @kinds) "] }"))))))
 
+(defn- lifetimes? "Whether the written X names a lifetime, 'static or another" [x]
+  (boolean (some #(or (= [:re-static] %) (and (c/region? %) (not= :inner (nth % 2 nil)) (some (fn [n] (and (string? n) (not= "'_" n))) %))) (tree-seq coll? (fn [y] (if (map? y) (vals y) (seq y))) x))))
+
+(defn- user-path!
+  "canonical-user-ty of the path E; and what E writes, where that names a lifetime (rust-regions-4-1225: `Vec::<&'static i32>::from([x])`), is kept for
+  the lifetimes' check: {:args ARGS :self [IMPL TYPE]}"
+  [e def args self & more]
+  (when (and *extra* *refuse-calls*)
+    (let [at (fn at [t] (cond (tvar? t) (let [x (shallow t)] (if (tvar? x) x (at x))) (map? t) (into {} (for [[k v] t] [k (at v)])) (vector? t) (mapv at t) :else t))   ; (a turbofish's are the variables', bound to them)
+          args (mapv at args) self (when self [(first self) (at (second self))])]
+      (when (or (lifetimes? args) (lifetimes? (second self))) (note! e :user-args {:args args :self self}))))
+  (apply canonical-user-ty def args self more))
+
 (defn canonical-user-ty-of
   "RF10: a written type's user type annotation, `Ty(T)` with its inference variables and regions canonical"
   [t]
@@ -4252,7 +4265,7 @@
                              (when (and *extra* @ac (not= :fndef (first t))) (note! e :named-const @ac))
                              (when (and *extra* (= :fndef (first t)))
                                (let [ip (impl-item-of (second t))]
-                                 (when-let [u (canonical-user-ty (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
+                                 (when-let [u (user-path! e (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
                              t))
           ;; a qualified path `<T as Trait>::item`: the trait's item with Self the type (its other arguments fresh)
           ;; (a name past the item, `<u8 as Has>::E::V`, `<T as Tr>::I::f`: looked up in the item's type)
@@ -4280,16 +4293,16 @@
                            (when *obligations* (swap! *obligations* conj [:trait [tr targs]]))
                            (cond (= "AssocFn" (str k)) (let [t [:fndef def (into targs (drop (count targs) (fresh-args def)))]]
                                                          ;; RF12: the path's user type annotation (instantiate_value_path: TypeOf(def, args))
-                                                         (when *extra* (when-let [u (canonical-user-ty def (nth t 2) nil)] (note! e :user-ty u)))
+                                                         (when *extra* (when-let [u (user-path! e def (nth t 2) nil)] (note! e :user-ty u)))
                                                          t)
                                  (and (str/starts-with? (str k) "AssocConst") (number? def))
                                  (do (when *extra* (note! e :named-const [def targs])
-                                       (when-let [u (canonical-user-ty def targs nil)] (note! e :user-ty u)))
+                                       (when-let [u (user-path! e def targs nil)] (note! e :user-ty u)))
                                      (erase (c/subst (c/type-of def) targs)))
                                  ;; RF12: std's trait's constant (`<T as SizedTypeProperties>::ALIGN`), its type from core's own interface
                                  (and (str/starts-with? (str k) "AssocConst") (get (:consts c/*si*) def))
                                  (do (when *extra* (note! e :named-const [def targs])
-                                       (when-let [u (canonical-user-ty def targs nil)] (note! e :user-ty u)))
+                                       (when-let [u (user-path! e def targs nil)] (note! e :user-ty u)))
                                      (erase (c/subst (c/sty->ty (:ty (get (:consts c/*si*) def))) targs)))
                                  :else nil)))
                        ;; RF12: `<dyn Any + Send>::is::<T>` (no trait): the type's associated function, as a type-relative
@@ -4309,7 +4322,7 @@
                            (let [t (apply-turbofish {:kind :path :path {:segs segs}} t)]
                              (when (and *extra* (= :fndef (first t)))
                                (let [ip (impl-item-of (second t))]
-                                 (when-let [u (canonical-user-ty (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
+                                 (when-let [u (user-path! e (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
                              t))))
                        [:unknown])))
           :path (do (doseq [seg (:segs (:path e)) a (:args (:args seg)) :when (and (map? (:const a)) (not (:node a)))] (anon-const! (:const a) true))
@@ -4329,16 +4342,16 @@
                         (when (and *extra* @*assoc-const*) (note! e :named-const @*assoc-const*)
                           ;; RF13c: a trait's constant through a type-relative path: TypeOf(<T as Trait>::C)
                           (when (= :trait (nth @*assoc-const* 2 nil))
-                            (let [[d args] @*assoc-const*] (when-let [u (canonical-user-ty d args nil)] (note! e :user-ty u)))))
+                            (let [[d args] @*assoc-const*] (when-let [u (user-path! e d args nil)] (note! e :user-ty u)))))
                         ;; RF13d: `Self` as a unit struct's value (SelfCtor): TypeOf(the struct, the self type's arguments)
                         (when (and *extra* (= :adt (first t)) (= :self-alias (first (c/res-def (:path e)))))
-                          (when-let [u (canonical-user-ty (second t) (nth t 2) nil)] (note! e :user-ty u)))
+                          (when-let [u (user-path! e (second t) (nth t 2) nil)] (note! e :user-ty u)))
                         ;; RF10: the path's user type annotation (instantiate_value_path)
                         (when (and *extra* (#{:fndef} (first t)))
                           (let [[_ d args] t
                                 ip (impl-item-of d)
                                 self (when (and ip @*user-self*) [ip @*user-self*])]
-                            (when-let [u (canonical-user-ty d (cond self (user-impl-args ip args) @*user-args* @*user-args* :else args) self)] (note! e :user-ty u))))
+                            (when-let [u (user-path! e d (cond self (user-impl-args ip args) @*user-args* @*user-args* :else args) self)] (note! e :user-ty u))))
                         t)))
           :call (check-call e expected)
           :method (let [rt (check-expr (:receiver e) nil)
@@ -4383,7 +4396,7 @@
                                       ;; (the written arguments at their parameters' places, every other one fresh)
                                       uargs (reduce (fn [v [i w]] (if (< i (count v)) (assoc v i w) v)) fresh-parent (map vector idxs written))]
                                   ;; (instantiate_method_args writes it whenever it is not the identity)
-                                  (when-let [u (canonical-user-ty def uargs nil true)] (note! e :user-ty u))))
+                                  (when-let [u (user-path! e def uargs nil true)] (note! e :user-ty u))))
                               (doseq [[v a] (map vector own written)] (unify v a))))
                           (check-args! (map vector (:args e) (concat (rest (:inputs sig)) (repeat nil))))
                           (:output sig))
@@ -4464,6 +4477,7 @@
                                                                     (vector? x) (boolean (some #(cond (vector? %) (free? %) (map? %) (some free? (vals %)) :else false) x))
                                                                     :else false))]
                                              (free? t)))
+                          (when (and *refuse-calls* (lifetimes? t)) (note! e :decl-ty t))   ; (as a `let`'s: rust-regions-4-1225)
                           (note! e :cast-user-ty (canonical-user-ty-of t)))
                       _ (doseq [l (ty-consts (:ty e))] (anon-const! l true))
                       x (check-expr (:expr e) (when (castable-lit? (:expr e)) t))]
@@ -4677,9 +4691,13 @@
                               (when (and (vector? ex) (= :adt (first ex)) (vector? t) (= :adt (first t)) (= (second ex) (second t)))
                                 (let [sn (snapshot)] (when-not (try-unify t ex) (rollback! sn)))))
                           _ (when (and (= :adt (first t)) (number? (second t))) (register-obligations! (second t) (nth t 2)))]
+                      ;; (rust-regions-4-1225: `R::<'a> { x }`)
+                      (when (and *extra* *refuse-calls* (some (fn [s] (some :lifetime (:args (:args s)))) (:segs (:path e))))
+                        (let [w (try (erase (c/lower-ty {:kind :path :path (:path e)})) (catch Exception _ nil))]
+                          (when (and (= :adt (first w)) (= (second w) (second t)) (lifetimes? w)) (note! e :decl-ty w))))
                       ;; RF13d: `Self { .. }` (check_struct_path's user type): TypeOf(the struct, the self type's arguments)
                       (when (and *extra* (not (:lang (:path e))) (= :self-alias (first (c/res-def (:path e)))))
-                        (when-let [u (canonical-user-ty (second t) (nth t 2) nil)] (note! e :user-ty u)))
+                        (when-let [u (user-path! e (second t) (nth t 2) nil)] (note! e :user-ty u)))
                       (doseq [f (:fields e)]
                         (let [fty (get fs (:ident f))
                               x (check-expr (:expr f) fty)]
@@ -5167,6 +5185,7 @@
                                             [id (cond-> x
                                                   (:ty x) (update :ty rt)
                                                   (:decl-ty x) (update :decl-ty deep-normalize)
+                                                  (:user-args x) (update :ty #(if (vector? %) (vary-meta % assoc :user (let [{:keys [args self]} (:user-args x)] {:args (mapv deep-normalize args) :self (when self [(first self) (deep-normalize (second self))])})) %))
                                                   ;; (queue 600g: a Deref's mutability, deref-mut!'s third element, kept; queue 600h:
                                                   ;; and a Borrow's two-phase mark, the adjustment's metadata)
                                                   (:adj x) (update :adj (fn [as] (mapv (fn [[k t & more :as a]] (with-meta (into [k (rt t)] more) (meta a))) as)))

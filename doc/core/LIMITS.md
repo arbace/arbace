@@ -28,7 +28,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 
 | limit | who meets it | see |
 |---|---|---|
-| Some Rust programs that rustc refuses are taken: lifetimes in closures, in casts and in turbofishes, no "type annotations needed" | Rust | §4 |
+| Some Rust programs that rustc refuses are taken: lifetimes in closures, no "type annotations needed" | Rust | §4 |
 | Some OCaml programs that ocamlc refuses are taken, most of them where it asks for an annotation | OCaml | §9 |
 | A destructor runs before an uncaught exception ends the program | C++ | §3 |
 | Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
@@ -156,7 +156,7 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| lifetimes: a loan that only a closure's result keeps, or that a closure's body asks; a lifetime written inside a body but in a `let`'s type (`x as &'static i32`, a turbofish); a projection that must outlive one; a `fn` pointer's own `for<'x>`; a coroutine's | **unchecked**: runs, and may read freed memory. A right program is not affected. The rest of rustc's lifetime errors are refused (E0499, E0502, E0505, E0506, E0515, E0597 and more) | §15.5 | test/rust/front/dup/taken-loans.rs (what is taken), regions-refused-1.rs to -7 (what is refused) | asked |
+| lifetimes: a loan that only a closure's result keeps, or that a closure's body asks; a projection that holds one within what an `impl` type hides; a `fn` pointer or an object within a `for<'x> fn(..)`'s own binder; a coroutine's | **unchecked**: runs, and may read freed memory. A right program is not affected. The rest of rustc's lifetime errors are refused (E0499, E0502, E0505, E0506, E0515, E0597 and more) | §15.5 | test/rust/front/dup/taken-loans.rs (what is taken), regions-refused-1.rs to -9 (what is refused) | asked |
 | types nothing tells (E0282, E0283), some imports, unused constants, the lints that deny | **unchecked**: taken | §15.5 | the same | asked |
 | `println!`, `std::..` and other names of std's macros and crates under `#![no_implicit_prelude]` (rustc: not found, E0433); an attribute on the expression a macro gives as a whole (E0658); a returned borrow beside an alias that hides a lifetime, `&Al<'_>` (E0106); an unsafe call of a library's `#[target_feature]` function (E0133) | **unchecked**: taken | doc/rust/FRONTEND-SURVEY.md, "Attributes, preludes and features" | test/rust/front/dup/attributes.rs (what is refused) | built |
 | a panic out of an `extern "C"` function | the drops run, then 134, as rustc's program at opt-level 3; unoptimized, rustc's drops nothing in some callers (other) | pilot §34.8 | class `uncaught-cleanups` | asked |
