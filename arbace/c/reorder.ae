@@ -22,7 +22,7 @@
 
 (def ^:private operations '{+ + - - * * / / % % bit-and bit-and bit-or bit-or bit-xor bit-xor << << >> >> < < > > <= <= >= >= == == != !=})
 (def ^:private unevaluated
-  '#{sizeof sizeof-type typeof typeof-unqual alignof alignof-type offsetof generic lit c/asm c/attr-decl __builtin_constant_p __builtin_choose_expr
+  '#{sizeof typeof typeof-unqual alignof alignof-type offsetof generic lit c/asm c/attr-decl __builtin_constant_p __builtin_choose_expr
      __builtin_types_compatible_p __builtin_object_size __builtin_dynamic_object_size})
 
 (def ^:private real-bits '{:float16 16 :float 32 :float32 32 :double 64 :float64 64 :float32x 64 :ldouble 80 :float64x 80 :float128 128})
@@ -31,6 +31,12 @@
   [t]
   (let [to (:to (chk/unq t))] (when-let [n (chk/size-of (chk/unq to))] (when (and (pos? (long n)) (not (chk/var-size? to))) (long n)))))
 
+(defn- pointee
+  "What tells the pointed-to type t from another."
+  [t]
+  (let [u (chk/unq t)]
+    [(:k u) (set (chk/quals t)) (case (:k u) :ptr (pointee (:to u)) :array [(:n u) (pointee (:of u))] (:struct :union) (System/identityHashCode (:rec u)) :enum (or (:tag u) (:name u)) nil)]))
+
 (defn- class-of
   "The model's type of a C type, a bit-field's of the width bits; nil of another than an arithmetic type and a pointer to an object of a constant size."
   [t bits]
@@ -38,7 +44,7 @@
     (let [t (chk/field-type t bits)]
       (cond (real-bits (:k t)) [(real-bits (:k t)) false :f]
             (= :complex (:k t)) (when-let [[n _ tag] (class-of (chk/unq (:of t)) nil)] (case tag :f [n false :c] nil [n false :ci] nil))
-            (chk/ptr-type? t) (when (element-size t) [64 true :p])
+            (chk/ptr-type? t) (when (element-size t) [64 true :p (pointee (:to (chk/unq t)))])
             (not (chk/int-type? t)) nil
             (chk/bool-type? t) order/t-bool
             :else (let [[n signed?] (chk/int-bits t)] (cond-> [n (not signed?)] (and (= :bitint (:k t)) (not (:bitfield t))) (conj :b)))))))
@@ -89,7 +95,8 @@
         out? (boolean (and value? (seq (filter #{:atomic :volatile} (chk/quals (:t r))))))]
     (vswap! *info* assoc id {:out out? :f f :fx (boolean fx) :rd (boolean rd) :t t :value? value?})
     (.add ids id)
-    [(cond (and variable? (not out?) (not fx)) :v fx :c :else :m) t (if (and variable? (:entry r)) [(:id (:entry r)) (str f)] f) #{id}]))
+    [(cond (and variable? (not out?) (not fx)) :v fx :c :else :m) t
+     (cond (and variable? (:entry r)) [(:id (:entry r)) (str f)] (and value? (not variable?) (not fx) (not out?) (build/constant-form? *res* f)) (order/address f) :else f) #{id}]))
 
 (declare region)
 

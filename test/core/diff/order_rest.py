@@ -1,8 +1,8 @@
 """Random C integer expressions whose operands gcc evaluates in an order the text does not give (c-order-rest-1224): each row an
 expression of variables and calls, every call writing every variable, so that the printed value and trace tell the order.
   order_rest.py SEED N MODE    a program of N rows on the standard output
-MODE: words joined by +: op (always), con (constants), un (- and ~), comma, cast, bitint, mix (?:, calls' arguments, comparisons,
-shifts), flt, ptr and cx (floating, pointer and complex operations, one kind a program), or real: the shapes the integer expressions with a call of our C corpora have; with op, every
+MODE: words joined by +: op (always), con (constants), mul (products by constants), un (- and ~), comma, cast, bitint, mix (?:, calls' arguments, comparisons,
+shifts), flt, ptr and cx (floating, pointer and complex operations, one kind a program), pcast (with ptr: casts to other pointers and to integers), or real: the shapes the integer expressions with a call of our C corpora have; with op, every
 second row. The judge is gcc 15.2's own output."""
 import random, sys
 
@@ -50,6 +50,8 @@ def main():
     def expr(d):
         if d == 0:
             return leaf()
+        if 'mul' in mode and R.random() < .3:
+            return f'({expr(d - 1)} * {R.choice(["2", "4", "4", "8", "12", "16", "-4", "-12", "6", "4u", "8l"])})'
         r = R.random()
         if 'un' in mode and r < .15:
             return f'{R.choice("-~")}({expr(d - 1)})'
@@ -93,11 +95,26 @@ def main():
             return f'({small()} ? {ptr(d - 1)} : {ptr(d - 1)})'
         if r < .3:
             return f'(&{ptr(d - 1)}[{small()}])' if r < .27 else f'({small()} + {ptr(d - 1)})'
+        if pcast and r < .5:
+            return R.choice([lambda: f'((int *) ((char *) {ptr(d - 1)} {R.choice("+-")} 4 * {small()}))', lambda: f'((int *) (const int *) {ptr(d - 1)})'])()
         i = lambda: R.choice([small, small, lambda: comma(small()), lambda: f'({signed()} {R.choice("+-*")} {signed()})', lambda: f'(int) ({ptr(d - 1)} - {ptr(d - 1)})'])()
         return f'({ptr(d - 1)} {R.choice("+++-")} {i()})'
 
+    pcast = 'pcast' in mode
+
     def ptrs(d):
         r = R.random()
+        if pcast and R.random() < .15:
+            c, k = R.choice(['', '(char *) ', '(const int *) ']), lambda: R.choice(['2', '3', '(fi (), 2)', 'gi', small()])
+            xy = [f'{c}(gP + {small()})', f'{c}(gP + {k()})']
+            R.shuffle(xy)
+            return f'{xy[0]} {R.choice(["==", "<", "!=", ">="])} {xy[1]}'
+        if pcast and R.random() < .6:
+            c = R.choice(['char *', 'const int *', 'void *', 'unsigned *', 'short *', 'long', 'long', 'unsigned long', 'int'])
+            c2 = 'int *' if c == 'const int *' and R.random() < .5 else c
+            y = 'mem' if R.random() < .3 else ptr(d - 1)
+            e = f'({c}) {ptr(d)} {R.choice(["-", "-", "-", "-", "==", "<"])} ({c2}) {y}'
+            return f'({e}) + {small()}' if R.random() < .3 else e
         x = ptr(d)
         return f'{x} - mem' if r < .5 else f'({x} - {ptr(d - 1)}) + {small()}' if r < .7 else f'{x} {R.choice(["==", "<", "!=", ">="])} {ptr(d - 1)}'
 

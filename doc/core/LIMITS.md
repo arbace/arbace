@@ -58,6 +58,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | variable length arrays inside structures, a bit-field after one, `sizeof` of some | refused: "sizeof of a variably modified type" and its kin | c/SPEC §6.2 | class `vla` | batch 12-22 |
 | `__builtin_apply` and `__builtin_apply_args` beyond plain integer and double arguments; `#embed` inside an initializer; file-scope assembly with data or relocations | refused: "(not built)" | c/SPEC §14 (not `#embed`) | none | built |
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
+| the order of operands in an expression gcc rewrites first, by a rewrite our model lacks | other: an order C leaves open, the same on every road. The rewrites known are modelled; of the kinds measured only products by constants still showed any, 5 of 2,084 random rows, since cured, not measured afresh. Named and not modelled: more than 256 operands in one expression, a variable array's length in a function's parameter, the place of a compound assignment gcc reads twice (`p[f ()] += g`, f moving p) | c/SPEC §13.3 | test/core/diff/order_rest.py; test/c/run/order-rest.c, order-rest-shapes.c | user 12-24 |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
 | `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
 | other undefined behaviour: uninitialized objects, bounds, races, `i++ + i++` | **unchecked**: ci's memory decides; the checked mode reports bad addresses | c/SPEC §13.2 | class `ub` | batch 12-22 |
@@ -97,7 +98,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 ("the kernel profile has no heap"); an "is never written" fact is gcc -O1's (K3-D27, user 12-22, §15.22). Which of a kernel's objects go
 through is counted in §15.19 and after.
 
-The rest: gcc regroups some operands before it orders them (c/SPEC §13.3, a table); 24 classes in test/c/divergences.edn, 27 in
+The rest: 24 classes in test/c/divergences.edn, 27 in
 test/core/c2r-divergences.edn, 12 in test/core/cgo-divergences.edn.
 
 ## 3. C++

@@ -3684,19 +3684,24 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   | gcc's rewrite | seen in |
   |---|---|
   | constants and variables brought together, where the type wraps or one variable is left | `gu + 1 + fu ()` |
-  | a difference taken apart, a negation or a complement moved; but no term taken out of a difference whose sign is changed around it | `gu - (fu () - hu ())`, `-gu + fu ()`, `~g ^ f ()`, `~(g - f ())`; `(unsigned) (f () - g) + g` stays |
+  | a difference taken apart, a negation or a complement moved; but no term taken out of a difference whose sign is changed around it, nor a complement out of a xor through such a change | `gu - (fu () - hu ())`, `-gu + fu ()`, `~g ^ f ()`, `~(g - f ())`; `-(x + f () * 12)` is `f () * -12 - x`; `(unsigned) (f () - g) + g` stays |
   | a common factor, term or operand taken out, both reads made one | `a * f () + a * g ()`, `(a & x) ^ (a & y)`, `(a - x) - (a - y)` |
-  | a constant factor taken out | `(gu * 2) * fu ()` |
+  | the address of a static object a constant beside the variables | `((unsigned long) a - fl ()) + gul` is `(gul - fl ()) + a` |
+  | a constant factor taken out, a power of two of two products or a product's of a constant beside it too | `(gu * 2) * fu ()`; `(f () * 12 + g * 4)`; `(f () * 2 - 6) * g` |
+  | a comparison times a constant made the constant or 0, one operand | `h () * ((f () < 5) * 3)` calls h first, `h () * (f () * 3)` f |
   | a comma's left part put before the whole operation | `g + (h (), f ())` calls h, f, then reads g |
   | an operation cut to the type its value is converted to | `int i = gl - (fl () - hl ())` calls hl first, `long l = ` the same calls fl first |
   | the same in a _BitInt's own width | `vb + fb ()` |
   | an operation with a constant, a sign or a complement put into a conditional's arms | `-(c ? 7 : gu) + ((fu (), a) ^ b)` |
+  | a signed comparison with a sum whose constant can be made one smaller: that sum first | `f () < g () + 1` is `g () >= f ()`; `x <= f () - 5` is `f () - 4 > x` |
   | what the bits a value can have decide | `(f () == h ()) \| 3` is `f () == h (), 3` |
   | `x & -b` made `b * x`, b a value of one bit, not of two effects | `f () & -(g == 1)` |
   | `f () ? x : x`, x of no effect, made `f (), x` | `g () * (f () ? 2 : 2)` calls f first |
   | a conditional one arm of which repeats the other operand | `x - (c () ? x : f ())` is `c () ? 0 : x - f ()`: c, x, f |
   | a floating negation moved, constants not brought together | `-d + fd ()` is `fd () - d`; `d + 1 + fd ()` stays as written |
   | an index's constant added to the pointer first; two sums' common pointer or index dropped | `p + (i - 3)` is `(p - 3) + i`; `(p + i) - (p + f ())` is `i - f ()` |
+  | a cast to another pointer type hides the sum in a difference, not in a comparison; nor does a cast to an integer of its width; `p + i < p + 2` keeps both | `(char *) (p + f ()) - (char *) p` reads p first; `(long) (p + f ()) - (long) p` is `f () * 4` |
+  | a cast of a sum goes to the sum's pointer where that is itself a cast | `(int *) ((char *) p + f ()) - p` is `f () / 4` |
   | an element of what a pointer points to is `*(p + i)`, its sum ordered as any; an array's takes the array first | `(p + g)[f ()]` reads g last |
   | a comma out of an index, the pointer read after it, also before a comma of the arm a constant chooses | `p + (f (), 1) - a`; `(1 ? (f (), p) : q) + (h (), i)` calls h first |
   | a complex and a real operand's result made of parts, the complex one evaluated once | `double d = gd () + z` reads z first |
@@ -3712,7 +3717,10 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   alike, on rows of test/core/diff/order_rest.py that no rule was made from: 1,050 random expressions one to three operations deep
   (constants, signs, commas, casts, conditionals), 1,007 with _BitInts among them, 600 of the shapes the integer expressions with a call
   of our C corpora have, 1,046 with floating operands, 1,050 with pointers, 1,050 with complex ones and 1,049 with all three: none in another order
-  than gcc's.
+  than gcc's. Two kinds added after a reading: casts of pointers to others and to integers, a set of 1,100 fresh rows with none; products by
+  constants (4, 8, -12), where the first 2,084 fresh rows had 5 in another order, cured, and no set was made after. So a rewrite of gcc's that
+  the model lacks is still to be expected about once in a thousand such rows; ours is then the source's order or the model's, one C leaves open
+  (doc/core/LIMITS.md §2), and the same on every road.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
 - **A declarator's variable sizes are evaluated from the elements outwards** (c-order-rest-1224; vla-order.c, 38 rows): `int a[f ()][g ()]`
