@@ -2003,3 +2003,9 @@ tokens match (RR-P3).
 
 RR-P4-RR-P17 ([RUST-NOTES.md](RUST-NOTES.md)) as built: RR-P4, RR-P5 (2026-10-18), RR-P6-RR-P8,
 RR-P9-RR-P12 (2026-10-18), RR-P13-RR-P17 (2026-10-19); §12.5-§12.8 record what they adopted.
+
+## The front's cfg (2026-12-24)
+
+The front answers `cfg` as the pinned rustc prints it (`--print cfg`; FRONTEND-SURVEY.md, "As built: the front's cfg"), but for the keys
+listed here. DECISION (not ruled by the user): `target_vendor` is `"unknown"`, where the pinned rustc, Alpine's build, prints `"alpine"`;
+the front's target is x86_64-unknown-linux-musl. No other key differs, and `bin/rust-front cfg-check` fails if one does.

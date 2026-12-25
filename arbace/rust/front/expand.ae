@@ -23,6 +23,7 @@
             [arbace.repr.rust.parse :as ps]
             [arbace.repr.rust.native :as nat]
             [arbace.rust.front.ast-pretty :as ap]
+            [arbace.rust.front.cfg :as cfg]
             [arbace.string :as str])
   (:import [arbace.repr.rust.lex Tok Src]
            [arbace.repr.rust.parse Sp Id Lt TS TT P]
@@ -109,7 +110,7 @@
 
 (declare split-commas fget)
 (declare ^:dynamic *mod*)
-(declare mod-path-text eager-mac fset strip-cfg cfg-pred cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text condition-text concat-text attr-name)
+(declare mod-path-text eager-mac fset strip-cfg cfg-pred cfg-one cfg-whole cfg-call cfg-item include-expr include-items build-env unesc remark-1 rep-vars format-args expand-derives items->stream items-text condition-text concat-text attr-name)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Tokens
@@ -1183,7 +1184,7 @@
       "include_str" (let [lit (or (first (str-lit-of (first input))) (eager-mac input))
                           f (File. (.getParentFile (.getAbsoluteFile (File. ^String (:file *root*)))) ^String lit)]
                       {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (slurp f)) :suffix 'None)) :span (foreign-span m) :attrs [])})
-      "cfg" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Bool :symbol (str (boolean (second (cfg-pred input)))) :suffix 'None))
+      "cfg" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Bool :symbol (str (boolean (second (cfg-call input (topmost (:span call)))))) :suffix 'None))
                         :span (foreign-span m) :attrs [])}
       "concat" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (concat-text input)) :suffix 'None)) :span (foreign-span m) :attrs [])}
 ;; RF12: rustc_builtin_macros/src/pattern_type.rs: `pattern_type!(TY is PAT)`, TyKind::Pat (the pattern kept as its
@@ -1203,7 +1204,7 @@
           (let [[c args] (:kids (nth xs 2))]
             (when-not (and (ident-item? c) (= "cfg" (tsym c)) (= :OpenParen (:g args)))
               (throw (ex-info "expand: cfg_if!'s arm is not #[cfg(..)]" {:expand true})))
-            (if (second (cfg-pred (:kids args)))
+            (if (second (cfg-one (:kids args) nil nil "expected a single cfg predicate"))
               (:kids (nth xs 3))
               (let [more (subvec xs 4)]
                 (if (and (seq more) (ident-item? (first more)) (= "else" (tsym (first more)))) (recur (subvec more 1)) []))))
@@ -1223,7 +1224,7 @@
                               [(:kids body) (let [r (subvec rest* 1)] (if (and (seq r) (punct-item? (first r) :Comma)) (subvec r 1) r))]
                               (let [j (or (first (keep-indexed (fn [i it] (when (punct-item? it :Comma) i)) rest*)) (count rest*))]
                                 [(subvec rest* 0 j) (subvec rest* (min (count rest*) (inc j)))]))
-                hold? (or (and (= 1 (count pred)) (= "_" (tsym (first pred)))) (second (cfg-pred pred)))]
+                hold? (or (and (= 1 (count pred)) (= "_" (tsym (first pred)))) (second (cfg-whole pred)))]
             (if hold? toks (recur more)))))
       (throw (ex-info (str "expand: the builtin " nm " is not taken") {:expand true})))))
 
@@ -2005,6 +2006,19 @@
                                                                                             (= ed 2015) (into ["{{root}}"]))))
                                   :kind (list 'Glob nil))))]))
 
+(declare attr-items cfg-item* check-attr-unsafe! ^:dynamic *cfg-names* ^:dynamic *cfg-features*)
+
+(defn- configured
+  "rust-cfg-1224: (THEN CRATE) under the cfgs of the program CRATE of TEXT, its own attributes configured first (rustc's features() asks no
+  gate, the crate's configure! does); one whose `#![cfg(..)]` does not hold is empty. A library's crate has its cfgs bound and stays as it is"
+  [text crate then]
+  (if *cfg-names*
+    (then crate)
+    (let [given (fn [c] (set (mapcat #(when (= "feature" (attr-name %)) (keep tsym (attr-items %))) (fget c :attrs))))
+          features (given (binding [*cfg-names* (cfg/program-table text ["any"]) *cfg-features* nil] (or (cfg-item* crate) crate)))]
+      (binding [*cfg-features* features *cfg-names* (cfg/program-table text features)]
+        (then (or (cfg-item* crate) (fset (fset crate :attrs []) :items [])))))))
+
 (defn expand-file
   "A Rust file read by the native reader and expanded: the expanded Crate form"
   [^String file ^long ed std-macros]
@@ -2014,20 +2028,8 @@
         ^objects toks toks
         by-span (into {} (for [i (range (dec (alength toks))) :let [^Tok t (aget toks i)]] [(lx/span-vec src (.-lo t) (.-hi t)) i]))
         crate (nat/out tree src toks mt ed)]
-    ;; queue 831's fix round (L6): from edition 2024 an unsafe attribute (no_mangle, export_name, link_section) without
-    ;; `unsafe(...)` is an error (rustc_attr_parsing/src/attributes/link_attrs.rs:497-499, unsafe_since Edition2024;
-    ;; check_attribute_safety: "unsafe attribute used without unsafe")
-    (when (>= ed 2024)
-      (doseq [x (tree-seq coll? seq crate)
-              :when (and (seq? x) (= 'Attribute (first x)))
-              :let [k (fget x :kind)]
-              :when (and (seq? k) (= 'Normal (first k)))
-              :let [item (fget (second k) :item) segs (:segments (apply hash-map (rest (fget item :path))))
-                    nm (when (= 1 (count segs)) (second (fget (first segs) :ident)))]
-              :when (and (#{"no_mangle" "export_name" "link_section"} nm) (= 'Default (fget item :unsafety)))]
-        (throw (ex-info (str "expand: unsafe attribute used without unsafe: `" nm "` (edition " ed ")") {:expand true}))))
-    (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file :given *file-name*
-                      :prelude (or *prelude-crate* (if (some #(= "no_std" (attr-name %)) (fget crate :attrs)) "core" "std"))}
+    (doseq [x (tree-seq coll? seq crate) :when (and (seq? x) (= 'Attribute (first x)))] (check-attr-unsafe! x ed))
+    (binding [*root* {:src src :toks toks :mt mt :by-span by-span :ed ed :file file :given *file-name*}
               *std-marks* (atom #{})
               *mark-names* (atom {})
               *std* std-macros
@@ -2039,7 +2041,9 @@
       (reset! fragment-counter 0)
       (when *virtual*
         (let [t (.-text src)] (reset! *virtual* {:sb (StringBuilder. ^String t) :lines (inc (count (filter #(= % \newline) t))) :root-src src :sites *sites*})))
-      (binding [*tree* {:asked (atom []) :exports (atom {}) :memo (atom {}) :unread (atom false)} *decl-sites* (atom {})]
+      (configured text crate (fn [crate]
+      (binding [*tree* {:asked (atom []) :exports (atom {}) :memo (atom {}) :unread (atom false)} *decl-sites* (atom {})
+                *root* (assoc *root* :prelude (or *prelude-crate* (if (some #(= "no_std" (attr-name %)) (fget crate :attrs)) "core" "std")))]
       (reset! *macros* (collect-user-macros crate))
       (let [items (fget crate :items)
             no-std (some #(= "no_std" (attr-name %)) (fget crate :attrs))
@@ -2051,7 +2055,7 @@
                 m (when (seq (some-> *wave2* deref))
                     (into {} (for [g (reverse (range (count @*wave2*))) i (range (nth @*wave2* g))]
                                [[::wave2 g i] (swap! *def-order* inc)])))]
-            (fset crate :items (if m (fill-wave2 out m) out)))))))))
+            (fset crate :items (if m (fill-wave2 out m) out)))))))))))
 
 (defn- attr-name [a]
   (let [k (fget a :kind)]

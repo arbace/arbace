@@ -1,0 +1,6 @@
+// cpp-owed-2-1225: a conversion template to an alias of a function pointer with a pack, `F<R_, A...>`; an explicit one beside a deduced one
+extern "C" int printf(const char *, ...);
+template <class T> concept Int = __is_same(T, int) || __is_same(T, long); template <class T> concept Small = sizeof(T) <= 4; template <bool B, class T = void> struct ei {}; template <class T> struct ei<true, T> { using type = T; }; template <bool B, class T = void> using ei_t = typename ei<B, T>::type;
+template <class A, class B> concept Conv = requires(A a, void (*f)(B)) { f(a); }; template <class A, class B> concept Cast = requires(A a) { static_cast<B>(a); };
+struct S { template <class T> explicit operator T *() const { static T t{2}; return &t; } template <class T> operator T() const { return T(); } }; struct R { template <class R_, class... A> using F = R_ (*)(A...); template <class R_, class... A> operator F<R_, A...>() const { return [](A...) -> R_ { return R_(4); }; } template <class T> operator T() const { return T(); } };
+int main() { S s; int *p = s; int *q(s); int *k = static_cast<int *>(s); printf("%d %d %d\n", p == nullptr, *q, *k); R r; int (*f)(int, char) = r; printf("%d %d\n", f(1, 'c'), (int)r); }

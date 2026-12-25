@@ -98,7 +98,8 @@
 ;; instantiation).
 (def cx-lazy-hook (atom nil))
 (def ^:dynamic *peek* false)
-(def ^:dynamic *unstable* nil) ; an atom set when a judgement looks at a class not finished yet (sema's remembered keeps no such answer)
+(def ^:dynamic *unstable* nil) ; an atom where a judgement's looks at classes not finished yet are noted (sema's remembered): true in the
+;; checker, in the code generator {id look-state}, the first look at each (cpp-slow-1225)
 ;; cpp-late-init-1224 (the code generator): function bodies and initializers are analyzed after the file's declarations; *point* is the
 ;; position of the one under way, and a class whose definition ends after it (:done-at) is only declared there, [basic.types.general]/5,
 ;; or, begun before it (:begun-at), being defined: a static member's initializer in the class, `static inline int b = a + 1;`, incomplete too
@@ -125,12 +126,28 @@
     (if (and (:cx-lazy c) (not *peek*))
       (if-let [h @cx-lazy-hook] (do (h id) (get @*classes* id)) c)
       c)))
+(defn look-state
+  "cpp-slow-1225: what an answer that looked at the class `id`, not finished yet, depends on: its record, which every member declared changes
+  (step!), and whether the point of evaluation is before its definition's end, or within it."
+  [id]
+  (let [c (get @*classes* id)] [c (later? c) (being-defined? c)]))
+(defn same-state? [[a la ba] [b lb bb]] (and (identical? a b) (= la lb) (= ba bb)))
+(defn look!
+  "Notes in the judgement under way the look at the class `id`, not finished yet."
+  [id]
+  (when-let [u *unstable*]
+    (let [v @u]
+      (cond (nil? v) nil (map? v) (when-not (contains? v id) (swap! u assoc id (look-state id))) :else (reset! u true)))))
+(defn step!
+  "cpp-slow-1225: a member, or a friend, is declared in the class `id`: an answer that depended on it, unfinished, is asked again."
+  [id]
+  (let [c (get @*classes* id)] (when (and c (not (:finished c))) (swap! *classes* assoc id (update c :steps (fnil inc 0))))))
 (defn cls
   "The class `id`. A look at one not finished yet, from anywhere, marks the judgement under way, *unstable*: its answer may change with
   the class's definition (cpp-atom-memo-1224)."
   [id]
   (let [c0 (cls* id) c (if (later? c0) (only-declared c0) c0)]
-    (when (and c (not (:finished c))) (when-let [u *unstable*] (reset! u true)))
+    (when (and c (not (:finished c))) (look! id))
     c))
 (defn cls-peek [id] (get @*classes* id))
 (defn cls-of [t] (cls (:id (unq t))))
@@ -714,7 +731,7 @@
                                        (if (and (nil? (:name c)) (not (:lambda c))) (unnamed-type-name (:path c) (second p)) (source-name (:name c)))))
     :enum (let [e (enm (second p))] (if (nil? (:name e)) (unnamed-type-name (:path e) (second p)) (source-name (:name e))))))
 
-(declare mangle-type* template-args mangle-var template-arg decl-name)
+(declare mangle-type* template-args mangle-var template-arg decl-name mangle-dt-expr)
 (def fn-of "cpp-diff-3-1223: an atom, sema's fnd, a function's entry by its id." (atom nil))
 (def var-of "cpp-diff-3-1223: an atom, sema's var*, a variable's entry by its id, for an address in a template argument's object." (atom nil))
 (defn mangle-object
@@ -953,6 +970,8 @@
                 (str (if left? "fl" "fr") c (mangle-expr p))))
       ;; (cpp-diff-6-1224: a call of a function with arguments of no dependent type, cl L <mangled-name> E <expression>* E)
       :call (str "clL" (decl-name {:decl [:fn (:fn x)]}) "E" (apply str (map mangle-expr (:args x))) "E")
+      ;; (cpp-owed-2-1225: any other dependent expression, template.ae's dependent-arg, a dependent decltype's operand's data)
+      :expr (mangle-dt-expr (:dt x))
       "sizeof" (str "st" (mangle-type* (:type x)))
       "alignof" (str "at" (mangle-type* (:type x)))
       ;; (cpp-s13: sizeof...(P) of a template parameter pack P, Itanium 5.1.6's sZ <template-param>; <bits/stl_iterator_base_funcs.h>'s
@@ -986,10 +1005,13 @@
     :fp (str (if *dt-in-params* "fL0p" "fp") (when (:v x) "V") (when (:c x) "K") (when (pos? (long (:i x))) (dec (long (:i x)))) "_")
     :tpv (template-param (:i x))
     ;; (a namespace-scope or static member variable: L <mangled-name> E, clang's mangleDeclRefExpr, `_Z` before a global's plain name)
-    :var (let [m (mangle-var (:v x))] (str "L" (if (str/starts-with? m "_Z") m (str "_Z" (source-name m))) "E"))
+    ;; (cpp-owed-2-1225: its place in the substitutions of the name around it, `DTplfp_L_ZNS_1eEE` within a namespace's function, as both compilers)
+    :var (let [v (:v x) m (or (when-not (:asm-label v) (decl-name {:decl [:var (:id v)]})) (mangle-var v))]
+           (str "L" (if (str/starts-with? m "_Z") m (str "_Z" (source-name m))) "E"))
     :sz (str "sZ" (template-param (:i x)))
     :raw (:s x)
     :name (dt-unresolved x)
+    :fnl (str "L" (decl-name {:decl [:fn (:fn x)]}) "E") ; (a function found at the definition, sema's dt-resolved-callee: cpp-owed-2-1225)
     :call (str "cl" (mangle-dt-expr (:f x)) (apply str (map mangle-dt-expr (:args x))) "E")
     :mem (str (if (:implicit x) "dtdefpT" (str (if (:arrow x) "pt" "dt") (mangle-dt-expr (:base x)))) (dt-unresolved x))
     :op (str (:code x) (apply str (map mangle-dt-expr (:args x))))
