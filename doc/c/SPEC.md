@@ -3000,6 +3000,12 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   any two and the access was a fault. `CI_MMAP_APART=1` maps as before (each by itself, that page after it), for a run
   that looks for such overruns: the 30 or so programs of test/c/run that map or protect pages answer the same both ways.
   Hosts other than Linux always map so.
+- **Go's bytes in the program's memory** (crt-pin-1225): the core's pins (`bound.pin`) and pyctypes' `from_buffer` map a Go array with no copy
+  (`Mem.MapGo`), each in a slab of its own in a region of its own (`PinBase`, the 1 TiB below `MapBase`), an unmapped page on either side.
+  Such a slab is never joined with a neighbour. `munmap`, `mremap`, `mprotect`, `MAP_FIXED` and an `madvise` that drops pages answer
+  `EOPNOTSUPP` over one, since Go goes on using the bytes. Before, a pin took a mapping of `mmap`'s and put Go's bytes in its slab, and once
+  neighbours were joined (native-windows-1223) the slab was crt's again: C wrote elsewhere and Go read zeros, in silence; a pin that ended
+  inside a page also gave the next mapping an address inside a page. Whoever keeps a slab over a later mapping takes `Mem.Kept`.
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
   stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
   thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to
