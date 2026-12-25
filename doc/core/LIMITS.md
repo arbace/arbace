@@ -248,11 +248,13 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | `X &operator=(X) = default;` | **unchecked**: the checker takes it; both compilers refuse it ([dcl.fct.def.default]/2) | §51 | none | cpp-assign-value-1225 |
 | `static_cast<R *>((throw 1, &d))`, a `dynamic_cast` or the conversion to a virtual base of a pointer whose operand throws before it has its value | refused: "a phi without the edge from"; without the throw it is right | §51 | none | built |
 | `template <> template <> constexpr int C<int>::k<short> = 2;`, an explicit specialization of a class template's member variable template | refused: "no template for the explicit specialization" | §51 | none | built |
-| the checker (not the code generator), in a static_assert: a constant redeclared from `extern const int ex;`, `const int ex = 7;`; `s2 == s` of `constexpr const char *s2 = s;`; `!tr<Q>` of a namespace's variable template first asked with Q incomplete; `!ret<A>(0)` in A where a member function of A asks `ret<A>` too | valid, refused | §51 | none | built |
-| the checker: `const int a8 = g1();` before g1's definition, then `static_assert(a8 == 1)` | **unchecked**: taken; both compilers refuse it | §51 | none | built |
 | the address of a member function behind a comma in a conditional, `c ? (n++, &M::f) : &M::g` | refused; right without the comma | §51 | none | built |
 | `_Complex double` from a conditional over two doubles, `return c ? a : b;` (GNU) | refused | §51 | none | built |
 | `__is_nothrow_assignable(H &, const H &)` of a class H that holds or derives from an `Nt` with `Nt(const Nt &); Nt &operator=(Nt) noexcept;` | **unchecked** in a trait: 0, the copy of the argument counted; 1 for both compilers, which ask the operator alone | §51 | none | cpp-assign-value-1225 |
+| the checker, a static_assert asked twice: `static_assert(!ret<A>(0))` in A where a member function of A asks `ret<A>(0)` too; `static_assert(!tr<Q>)` of a variable template first asked with Q incomplete | refused, "static assertion failed", though right: the checker keeps one answer; the code generator alone takes them | §51 | none | cpp-check-static-init-1225 |
+| the checker, `extern const int ex; const int ex = 7; static_assert(ex == 7);`, and `static_assert(s2 == s)` of two constexpr pointers to one string | refused, though right | §51 | none | cpp-check-static-init-1225 |
+| the checker, `const int a = g1();` before the constexpr g1 is defined, then `static_assert(a == 1);` | **unchecked**: taken; g++ and clang++ refuse it, `a` being no constant | §51 | none | cpp-check-static-init-1225 |
+| the checker on four right g++.dg files, cpp0x/constexpr-ptrmem6, cpp0x/variadic-lambda, cpp1y/constexpr-nsdmi4, cpp2a/constexpr-86769 | the first stops the checker (a ClassCastException), the others are refused, "static assertion failed" | §51 | none | cpp-check-static-init-1225 |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
