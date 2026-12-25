@@ -28,7 +28,7 @@
     (program-facts BODIES OPTS)     within build-check/build-program's bindings: {:items :callees :statics :langsyms :layout-of ...}
     (layout-form T)                 a type's layout as the record writes it, or nil (refused)"
   (:require [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.rust.front.build :as build] [arbace.string :as str]
-            [arbace.rust.front.passes :as passes])
+            [arbace.rust.front.passes :as passes] [arbace.rust.front.cfg :as cfg])
   (:import [java.io File]))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -346,11 +346,12 @@
   each candidate)"
   ([text] (closure-def text nil))
   ([^String text sig]
-  (when-let [[_ a b c d] (re-find #":(\d+):(\d+): (\d+):(\d+)\}$" text)]
-    (let [want (mapv parse-long [a b c d])]
+  (when-let [[_ a b c d nth-one] (re-find #":(\d+):(\d+): (\d+):(\d+)\}(?:#(\d+))?$" text)]
+    (let [want (mapv parse-long [a b c d]) nth-one (some-> nth-one parse-long dec)]
       (let [cls (filter #(= "Closure" (:kind %)) (c/defs))]
         ;; typeck's fn_decl_span of the closure (past `move`), when the source is at hand; else the node's start
-        (or (some (fn [d] (when (= want (some->> (try (#'tc/closure-decl-span (:node d)) (catch Throwable _ nil)) (take 4) (mapv long))) (:id d))) cls)
+        ;; (rust-ctor-cast-1224: several of one place by their number, tc/closure-number)
+        (or (first (drop (or nth-one 0) (keep (fn [d] (when (= want (some->> (try (#'tc/closure-decl-span (:node d)) (catch Throwable _ nil)) (take 4) (mapv long))) (:id d))) cls)))
             (some (fn [d] (let [sp (:span (:node d))]
                             (when (and (vector? sp) (= (subvec want 0 2) (mapv long (take 2 sp)))) (:id d))))
                   cls)
@@ -1053,6 +1054,11 @@
 
 (def ^:dynamic *layouts* nil)   ; atom: type -> layout
 (def ^:dynamic *closure-upvars* {})   ; RF18: a local closure type's text -> its upvars' types (its built body's :upvar-tys)
+
+(defn- local-upvars
+  "A local closure's type T's upvars' types, its item's arguments substituted (`[:closure TEXT SIG ARGS]`); nil when not known"
+  [t]
+  (when-let [ups (get *closure-upvars* (second t))] (if-let [as (nth t 3 nil)] (mapv #(erase-regions (c/subst % as)) ups) ups)))
 ;; queue 600e (std census): a local closure type's text -> the type its built body writes its self at (typeck's `[:closure TEXT
 ;; SIG]`), program-facts' while it collects, for form->ty's record closures
 (def ^:dynamic *closure-sigs* {})
@@ -1273,9 +1279,8 @@
       ;; generic function's closure (`[:closure TEXT SIG ARGS]`) with its parent's arguments substituted
       ;; queue 464 (462-3 (a) 3): a library closure (the export's data) over the upvars' types it carries
       :closure (let [ups (or (when (c/lib-closure? t) (lib-closure-upvars t))
-                             (get *closure-upvars* (second t))
-                             (throw (ex-info (str "mono: no layout for " (pr-str t) " (its upvars: the closure's body not built)") {:fact :layout})))
-                     ups (if-let [as (and (not (c/lib-closure? t)) (nth t 3 nil))] (mapv #(erase-regions (c/subst % as)) ups) ups)]
+                             (local-upvars t)
+                             (throw (ex-info (str "mono: no layout for " (pr-str t) " (its upvars: the closure's body not built)") {:fact :layout})))]
                  ;; queue 600 coroutines: a coroutine's layout, its variants the StateTransform's
                  (if-let [cl (and (tc/coroutine-sig t) (get *coroutine-layouts* (second t)))]
                    (coroutine-layout (mapv layout-of ups) cl)
@@ -1507,19 +1512,17 @@
         (let [t (nth ts i)]
           (if (= 'Comma (tok-kind t)) (recur (inc i) [] (conj acc cur)) (recur (inc i) (conj cur t) acc)))))))
 
-(def ^:private core-cfg {"panic" #{"unwind"} "target_os" #{"linux"} "target_arch" #{"x86_64"} "target_pointer_width" #{"64"}
-                         "target_family" #{"unix"} "target_env" #{"musl"} "target_endian" #{"little"} "target_vendor" #{"unknown"}
-                         "target_has_atomic" #{"8" "16" "32" "64" "ptr"} "unix" true
-                         ;; queue 542: core's atomics' `#[cfg(target_has_atomic_load_store = "64")] #[repr(C, align(8))] struct
-                         ;; Align8<T>` (x86_64's load-store atomics, as target_has_atomic)
-                         "target_has_atomic_load_store" #{"8" "16" "32" "64" "ptr"}})
+(def ^:private core-cfg
+  "queue 542, rust-cfg-1224: the cfgs of the library a program is linked with: built without debug assertions (clone_to_uninit's
+  `#[cfg_attr(debug_assertions, track_caller)]` is no parameter of its caller's place)"
+  (cfg/table {:nightly true :debug-assertions false}))
 
 (defn- cfg? [[nm v kids]]
   (case nm
     "not" (not (cfg? (first kids)))
     "all" (every? cfg? kids)
     "any" (boolean (some cfg? kids))
-    (let [x (get core-cfg nm)] (if v (boolean (and (set? x) (x v))) (true? x)))))
+    (if v (cfg/value? core-cfg nm v) (cfg/alone? core-cfg nm))))
 
 (defn- attr-strings
   "An item's outer attributes as names (inline, inline(never), track_caller, rustc_nounwind, rustc_intrinsic, ...)"
@@ -3110,7 +3113,8 @@
       ;; RF14: a closure by its type's text (a local one's `{closure@FILE:L:C: L:C}`, typeck's)
       ;; (RF17: a generic function's closure with its parent's arguments, the record's closure arguments less the three
       ;; synthetic ones (kind, signature, upvars): closed-closures' form)
-      closure (let [d (closure-def (second f)) cargs (nth st 2 nil)
+      closure (let [f (list (first f) (c/closure-text (second f)))
+                    d (closure-def (second f)) cargs (nth st 2 nil)
                     ups (when (vector? cargs) (let [u (peek cargs)] (when (and (seq? u) (seq? (nth u 2 nil)) (= 'tuple (first (nth u 2)))) (rest (nth u 2)))))]
                 (cond (and d (vector? cargs) (>= (count cargs) 3) (generic-def? (enclosing-fn d)))
                       [:closure (second f) {} (mapv arg (drop-last 3 cargs))]
@@ -3124,6 +3128,12 @@
                       ;; by it (callable-output): `<&mut {closure} as FnOnce<(&str,)>>::call_once`'s return type, the record's
                       ;; closure form carrying its signature only as the text of its `(fnptr)`
                       :else (or (get *closure-sigs* (second f)) [:closure (second f) {}])))
+      ;; b82 (rust-silent-1224's promoted structs ask their layout): a program closure where no *closure-form* was bound (build/ty-form's
+      ;; `(other ":closure")`) by its text too, unless its function is generic: the form has lost the arguments
+      other (let [text (c/closure-text (str (second f))) d (when (= ":closure" (second st)) (closure-def text))]
+              (if (and d (not (generic-def? (enclosing-fn d))))
+                (or (get *closure-sigs* text) [:closure text {}])
+                (throw (ex-info (str "mono: the type form " (pr-str f)) {:fact :layout}))))
       ;; RF15: a record's trait object (`(dyn)`: its text alone) whose principal is a local trait without parameters and no
       ;; auto trait (`dyn Animal`), as a std call's argument
       dyn (let [[_ p] (re-matches #"dyn ([A-Za-z_][A-Za-z0-9_:]*)" (str (second f)))
@@ -3244,8 +3254,7 @@
         (let [vs (:variants l)
               fts (case (first t)
                     :tuple (second t)
-                    :closure (let [ups (or (when (c/lib-closure? t) (lib-closure-upvars t)) (get *closure-upvars* (second t)))]
-                               (if-let [as (and (not (c/lib-closure? t)) (nth t 3 nil))] (mapv #(erase-regions (c/subst % as)) ups) ups))
+                    :closure (or (when (c/lib-closure? t) (lib-closure-upvars t)) (local-upvars t))
                     :adt (when (= :single (first vs)) (nth (variant-fields (second t) (nth t 2)) (second vs) nil))
                     nil)]
           (cond
@@ -3284,8 +3293,7 @@
                          :else
                          [(:offsets f) (case (first t)
                                          :tuple (second t)
-                                         :closure (let [ups (or (when (c/lib-closure? t) (lib-closure-upvars t)) (get *closure-upvars* (second t)))]
-                                                    (if-let [as (and (not (c/lib-closure? t)) (nth t 3 nil))] (mapv #(erase-regions (c/subst % as)) ups) ups))
+                                         :closure (or (when (c/lib-closure? t) (lib-closure-upvars t)) (local-upvars t))
                                          :adt (when (and (= :single (first vs)) (not (union-adt? (second t)))) (nth (variant-fields (second t) (nth t 2)) (second vs) nil))
                                          nil)])
             r (when (and offs fts (= (count offs) (count fts)))
@@ -3362,7 +3370,8 @@
 
 (defn- call-fndef [t]
   (when (and (seq? t) (= 'call (first t)))
-    (let [f (second t)] (when (and (seq? f) (= 'const (first f))) (let [ty (nth f 2 nil)] (:tc (meta ty)))))))
+    ;; (rust-ctor-cast-1224: a constant that is a function pointer, `const K: fn(i32) -> E = E::A; K(3)`, names no function item)
+    (let [f (second t) tc (when (and (seq? f) (= 'const (first f))) (:tc (meta (nth f 2 nil))))] (when (and (vector? tc) (= :fndef (first tc))) tc))))
 
 ;; queue 600e (C2, shims): a call's function item type in body B as rustc's collector takes it, `func.ty(body)`: a constant's, or a
 ;; local's (through derefs) of a function item's type, a FnPtrShim's `move _1` or `move (*_1)` (build_call_shim's CallKind::Indirect)
@@ -3374,6 +3383,32 @@
             (let [tc (reduce (fn [x _] (when (and (vector? x) (#{:ref :ptr} (first x))) (last x)))
                              (:tc (meta (:ty (nth (:locals b) (second p) nil)))) (drop 2 p))]
               (when (and (vector? tc) (= :fndef (first tc))) tc)))))))
+
+(defn instance-key
+  "rust-ctor-cast-1224: a function constant's type FT as the key of its facts: the instance it names, regions erased. Its text is no key: two
+  instances' closures print alike (`{closure@FILE:L:C}` at every argument of the item around it), so one's shim called the other's closure"
+  [ft] (erase-regions ft))
+
+(defn- facts-of "{INSTANCE-KEY (FACT TYPE)} of PAIRS, [TEXT TYPE] of function constants, each instance asked once" [fact pairs]
+  (reduce (fn [m [_ ft]] (let [k (instance-key ft)] (if (contains? m k) m (assoc m k (try-fact #(fact ft)))))) {} pairs))
+
+(defn- by-text "The facts M of PAIRS by their texts too, as the records and the lines of the run name them" [m pairs]
+  (into {} (for [[txt ft] pairs] [txt (get m (instance-key ft))])))
+
+(defn- texts-types "{TEXT #{INSTANCE-KEY}} of PAIRS" [pairs]
+  (reduce (fn [m [txt ft]] (update m txt (fnil conj #{}) (instance-key ft))) {} pairs))
+
+(defn- reified-in "[TEXT TYPE] of each function item that the statements of the body B reify" [b]
+  (for [blk (:blocks b) st (:stmts blk)
+        :when (and (seq? st) (= 'assign (first st)))
+        :let [rv (nth st 2 nil)]
+        :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+        :let [[_ ft :as x] (reified-item b rv)]
+        :when (and (vector? ft) (= :fndef (first ft)))]
+    x))
+
+(defn- calls-in "[TEXT TYPE] of each function constant that the body B calls" [b]
+  (for [blk (:blocks b) :let [t (:term blk) ft (call-fndef t)] :when ft] [(second (second t)) ft]))
 
 (defn- solver-def [] (or (some #(when (= "Fn" (:kind %)) %) (c/defs)) (c/def-of 0)))
 
@@ -3884,12 +3919,15 @@
         bodies (for [[nm b & more] bodies]
                  (into [nm (when b (try (passes/post-analysis-normalize b) (catch Throwable _ b)))] more))
         ;; RF18: each local closure's upvars' types by its type's text (its body's self: `&C`, `&mut C` or `C`)
-        upvars (into {} (for [[_ b] bodies :when (and b (:upvar-tys b))
+        upvar-pairs (vec (for [[_ b] bodies :when (and b (:upvar-tys b))
                               :let [t (some-> (nth (:locals b) 1 nil) :ty meta :tc erase-regions)
                                     cl (when (vector? t) (cond (= :closure (first t)) t
                                                                (and (= :ref (first t)) (vector? (nth t 3)) (= :closure (first (nth t 3)))) (nth t 3)))]
                               :when cl]
                           [(second cl) (:upvar-tys b)]))
+        upvars (into {} upvar-pairs)
+        ;; the texts that closures of different captures share (one macro's, in a run with a record, whose texts bear no key: c/*closure-args*)
+        twins (set (for [[t ps] (group-by first upvar-pairs) :when (next (distinct ps))] t))
         ;; queue 600e (std census): each local closure's type by its text as its built body writes its self, typeck's signature
         ;; with it (*closure-sigs*); a text two closures share and a generic function's closure (its signature names its
         ;; parameters: form->ty writes it at the record's arguments) left out
@@ -4007,10 +4045,61 @@
                                        ;; allocation by its link symbol, never a root without a body, `:order`'s nil name)
                                        :when (not (:foreign (:node (c/def-of (second ft)))))]
                                    (second ft)))
+          closure-ptr-keys (fn [b]
+                             (for [cty (when b (closure-fnptr-casts b))
+                                   :let [sig (nth cty 2 nil)
+                                         in (if (and (vector? sig) (= :fnsig (first sig))) (second sig) (:inputs sig))
+                                         r (when (vector? in)
+                                             (try (resolve-instance "core::ops::function::FnMut::call_mut" [cty [:tuple (erase-regions in)]])
+                                                  (catch Throwable _ nil)))
+                                         k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
+                                   :when k]
+                               k))
+          ;; rust-ctor-cast-1224: and, in a run without a record, those the constants' bodies make pointers, closures and a generic
+          ;; one's instances too (`const K: fn(i32) -> i32 = dbl;`): none had a body, and the call ended in the stub that aborts
+          pointer-keys (fn [b]
+                         (concat (closure-ptr-keys b)
+                                 (for [pb (cons b (vals (:promoted-bodies b))) blk (:blocks pb) st (:stmts blk)
+                                       :when (and (seq? st) (= 'assign (first st)))
+                                       :let [rv (nth st 2 nil)]
+                                       :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                       :let [[txt ft] (reified-item pb rv)]
+                                       :when (and (vector? ft) (= :fndef (first ft)) (not (ctor-def? (second ft)))
+                                                  (not-any? #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq (nth ft 2))))
+                                       :let [[_ fd fargs] ft
+                                             r (if (trait-method? fd) (try (resolve-instance fd (erase-regions fargs)) (catch Throwable _ nil)) [fd fargs])
+                                             k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
+                                       :when (and k (not (:foreign (:node (c/def-of (if (vector? k) (first k) k))))))]
+                                   k)))
+          const-by-id (into {} (for [b (vals ours) :when (and (map? b) (= :const (:const-kind b)) (map? (:def b)) (number? (:id (:def b))))] [(:id (:def b)) b]))
+          const-insts (atom {})   ; ([DEF ARGS] of each generic item's constant reached: its name in OURS)
+          ;; (and those of the constants that a body names, each at its arguments, as rustc's collector evaluates it there: a generic
+          ;; item's `const C: fn(i32) -> i32 = |x| x * K;`, a trait's default one)
+          named-consts (fn [b]
+                         (distinct (for [x (tree-seq coll? seq [(:blocks b) (map :blocks (vals (:promoted-bodies b)))])
+                                         :when (and (seq? x) (= 'unevaluated (first x)))
+                                         :let [[d as] (:nc (meta x)) d (if (number? d) d (:inline-def (meta x)))]
+                                         :when (and (number? d) (not-any? #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq as)))
+                                         :let [[d as shim] (if (trait-method? d) (try (resolve-instance d (erase-regions as)) (catch Throwable _ nil)) [d (vec (erase-regions as))])]
+                                         :when (and (number? d) (nil? shim))]
+                                     [d (vec as)])))
+          consts-keys (fn [b]
+                        (when (and b *fn-item-calls?* (not (#{"rf-const-pointers" "rf-const-instances"} tc/*fault*)))
+                          (loop [todo (vec (named-consts b)) seen #{} acc []]
+                            (if-let [[d as :as k] (first todo)]
+                              (if (seen k) (recur (subvec todo 1) seen acc)
+                                  (let [cb (get const-by-id d)
+                                        cb (when cb (if (seq (filter type-arg? as)) (do (swap! const-insts assoc k (:name cb)) (instantiate-body cb as)) cb))]
+                                    (recur (into (subvec todo 1) (when cb (named-consts cb))) (conj seen k) (into acc (when cb (pointer-keys cb))))))
+                              (distinct acc)))))
+          const-roots (when (and *fn-item-calls?* (not= "rf-const-pointers" tc/*fault*))
+                        (distinct (for [b (vals ours) :when (and (map? b) (#{:static :const} (:const-kind b))) k (concat (pointer-keys b) (consts-keys b))] k)))
           ;; the collector: from the roots through the calls of our bodies (core's bodies' own uses are the pack's)
-          items (loop [todo (vec (concat roots std-roots static-roots)) seen #{} acc []]
+          items (loop [todo (vec (concat roots std-roots static-roots const-roots)) seen #{} acc []]
                   (if-let [d (first todo)]
-                    (if (contains? seen d)
+                    ;; (rust-ctor-cast-1224: a tuple constructor made a pointer, `let f: fn(i32) -> Tp = Tp;`, has no body of the
+                    ;; program's: `:ctors` below, its shim the build's; the planted fault rf-ctor-item)
+                    (if (or (contains? seen d) (and (not= "rf-ctor-item" tc/*fault*) (ctor-def? (if (vector? d) (first d) d))))
                       (recur (subvec todo 1) seen acc)
                       (let [b (mono-reachable (item-body d))
                             ;; K2 (G9): a call's function item by `func.ty(body)`, as MirUsedCollector's visit_terminator takes
@@ -4053,16 +4142,8 @@
                                                    k))
                                                ;; (rust-diff-1223: the closures it reifies to function pointers: the ClosureOnceShim the
                                                ;; pointer names calls the closure, whose own body no call of the program's reaches)
-                                               (when *fn-item-calls?*
-                                                 (for [cty (when b (closure-fnptr-casts b))
-                                                       :let [sig (nth cty 2 nil)
-                                                             in (if (and (vector? sig) (= :fnsig (first sig))) (second sig) (:inputs sig))
-                                                             r (when (vector? in)
-                                                                 (try (resolve-instance "core::ops::function::FnMut::call_mut" [cty [:tuple (erase-regions in)]])
-                                                                      (catch Throwable _ nil)))
-                                                             k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
-                                                       :when k]
-                                                   k))
+                                               (when *fn-item-calls?* (closure-ptr-keys b))
+                                               (consts-keys b)
                                                ;; RF13: the local functions it reifies to function pointers
                                                (for [blk (:blocks b) st (:stmts blk)
                                                      :when (and (seq? st) (= 'assign (first st)))
@@ -4119,6 +4200,18 @@
                                                              next-local))
                                (conj seen d) (conj acc d))))
                     acc))
+          ;; rust-ctor-cast-1224: the tuple constructors, the program's and the libraries', that the bodies of the items, the
+          ;; statics and the constants make pointers, [DEF ARGS] each: a shim of rustc's (build_ctor), instantiated where it is used
+          ;; (a constant's of a generic item, whose arguments are the instance's, is not told)
+          ctors (distinct (for [b (concat (keep #(mono-reachable (item-body %)) items) (filter #(and (map? %) (#{:static :const} (:const-kind %))) (vals ours)))
+                                blk (:blocks b) st (:stmts blk)
+                                :when (and (seq? st) (= 'assign (first st)))
+                                :let [rv (nth st 2 nil)]
+                                :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                :let [[txt ft] (reified-item b rv)]
+                                :when (and (vector? ft) (= :fndef (first ft)) (ctor-def? (second ft))
+                                           (not-any? #(and (vector? %) (#{:param :cparam} (first %))) (tree-seq coll? seq (nth ft 2))))]
+                            [(second ft) (vec (erase-regions (nth ft 2)))]))
           ;; (G9: a callee through a local too, call-fndef-in's, as the local items' walk above)
           ext-items (distinct (for [d items :let [b (item-body d)] :when b t (map :term (:blocks b)) :let [ft (call-fndef-in b t)] :when ft
                                     :let [[cd args] (let [[_ cd args] ft]
@@ -4188,26 +4281,22 @@
                                            (some #{"inline(never)" "inline(always)" "cold"} nm)
                                            (assoc :fn-attrs (vec (concat (cond (nm "inline(always)") [:alwaysinline] (nm "inline(never)") [:noinline])
                                                                          (when (nm "cold") [:cold])))))))))
-          callees (into {} (for [d items :let [b (item-body d)] :when b blk (:blocks b) :let [t (:term blk) ft (call-fndef t)] :when ft]
-                             [(second (second t)) (try-fact #(callee-fact ft))]))
-          fsyms (into {} (for [d items :let [b (item-body d)] :when b blk (:blocks b) :let [t (:term blk) ft (call-fndef t)] :when ft
-                               :let [[_ cd args] ft] :when (not (intrinsic? cd))]
-                           [(second (second t)) (try-fact #(call-fsym cd args))]))
+          calls (for [d items :let [b (item-body d)] :when b x (calls-in b)] x)
+          callees-of (facts-of callee-fact calls)
+          named (remove (fn [[_ ft]] (intrinsic? (second ft))) calls)
+          fsyms-of (facts-of (fn [[_ cd args]] (call-fsym cd args)) named)
           ;; RF13: a function item reified to a function pointer (`dbl as fn(i32) -> i32`): its instance's symbol by the
           ;; constant's text, as a call's
-          fsyms (into fsyms (for [d items :let [b (item-body d)] :when b blk (:blocks b) st (:stmts blk)
-                                  :when (and (seq? st) (= 'assign (first st)))
-                                  :let [rv (nth st 2 nil)]
-                                  :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
-                                  :let [[txt ft] (reified-item b rv)]
-                                  :when (and (vector? ft) (= :fndef (first ft)) (not (intrinsic? (second ft))))
-                                  :let [[_ cd args] ft]]
-                              ;; (queue 600l, the host's review batch A: a trait method's by resolve_for_fn_ptr's rule, call-fsym's:
-                              ;; resolved to its impl's item, a Virtual one's ReifyShim (`<dyn Tr as Tr>::f`), as core-facts' are;
-                              ;; it was the unresolved [def args]'s symbol, `<dyn Tr as Other>::g` the trait's item)
-                              [txt (try-fact #(cond (trait-method? cd) (call-fsym cd args)
-                                                           ((:names (attrs-of cd)) "track_caller") (reify-mangle cd args)
-                                                           :else (instance-symbol {:def cd :args (erase-regions args)})))]))
+          reified (for [d items :let [b (item-body d)] :when b [_ ft :as x] (reified-in b) :when (not (intrinsic? (second ft)))] x)
+          ;; (queue 600l, the host's review batch A: a trait method's by resolve_for_fn_ptr's rule, call-fsym's: resolved to its impl's
+          ;; item, a Virtual one's ReifyShim (`<dyn Tr as Tr>::f`), as core-facts' are; it was the unresolved [def args]'s symbol,
+          ;; `<dyn Tr as Other>::g` the trait's item)
+          fsyms-of (into fsyms-of (facts-of (fn [[_ cd args]]
+                                              (cond (trait-method? cd) (call-fsym cd args)
+                                                    ((:names (attrs-of cd)) "track_caller") (reify-mangle cd args)
+                                                    :else (instance-symbol {:def cd :args (erase-regions args)})))
+                                            reified))
+          pairs (concat calls reified)
           statics (into {} (for [d (c/defs) :when (str/starts-with? (str (:kind d)) "Static")]
                              [(str (second (:data d))) (try-fact #(hash-map :symbol (instance-symbol {:def (:id d) :args []})
                                                                             :def (str "DefId(0:" (rustc-def-index (:id d)) " ~ " (def-path-text (:id d)) ")")))]))
@@ -4251,18 +4340,18 @@
           _ (when (System/getenv "BUILD_TRACE")
               (doseq [d items :when (nil? (by-def d))]
                 (binding [*out* *err*] (println "mono: an item without a body's name" (pr-str d) (pr-str (some-> (c/def-of (if (vector? d) (first d) d)) (select-keys [:kind :data])))))))]
-      {:crate *local* :items (into {} (for [d items] [(by-def d) (item-fact d)])) :order (mapv by-def items)
+      {:crate *local* :items (into {} (for [d items] [(by-def d) (item-fact d)])) :order (mapv by-def items) :ctors (vec ctors) :const-insts @const-insts
        ;; RF15: the generic instances' bodies to instantiate: {name [base-name args]}
        :instances (into {} (for [k items :when (and (vector? k) (item-body k))] [(by-def k) [(get by-def* (first k)) (second k)]]))
        :ext-items (vec (for [x ext-items] (assoc x :symbol (try-fact #(instance-symbol x)))))
        :rec-items rec-items
-       :callees callees :fsyms fsyms :statics statics :static-defs static-defs :langsyms langsyms :vtables vtables :entry entry
+       :callees (by-text callees-of calls) :fsyms (by-text fsyms-of (concat named reified)) :callees-of callees-of :fsyms-of fsyms-of :texts (texts-types pairs) :statics statics :static-defs static-defs :langsyms langsyms :vtables vtables :entry entry
        ;; queue 831 (K3-S5): the root file's global_asm! templates' lines (expand leaves no item of them), the module's
        ;; `module asm`, in order (codegen_global_asm's); its fix round (M5): read as tokens, global-asm-lines
        :global-asm (global-asm-lines (root-source))
        ;; queue 464: the local closures' upvars and kinds by their types' texts, for the native library instances at a closure
        ;; type (build-run binds them around core-facts and the instances' layouts)
-       :closure-upvars upvars :closure-kinds @*closure-kinds* :coroutine-layouts colayouts
+       :closure-upvars upvars :closure-twins twins :closure-kinds @*closure-kinds* :coroutine-layouts colayouts
        :layouts-of (fn [forms] (binding [*local* *local* *layouts* (atom {}) *closure-upvars* upvars build/*closure-tys* (merge build/*closure-tys* upvars)
                                          *coroutine-layouts* colayouts]
                                  (tc/with-solver (solver-def) #(layout-table forms))))}))))))
@@ -4278,24 +4367,17 @@
   [n bodies]
   (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
     (tc/with-solver (solver-def) (fn []
-      (let [calls (for [{:keys [body]} bodies blk (:blocks body) :let [t (:term blk) ft (call-fndef t)] :when ft] [(second (second t)) ft])]
+      (let [calls (mapcat (comp calls-in :body) bodies)
+            ;; queue 493: a function item reified to a function pointer (Argument::new_display's `<T as Display>::fmt
+            ;; as for<'a, 'b, 'c> fn(..)`): its instance's symbol by the constant's text, as build-program's facts do
+            named (remove (fn [[_ ft]] (intrinsic? (second ft))) (concat calls (mapcat (comp reified-in :body) bodies)))
+            callees-of (facts-of callee-fact calls) fsyms-of (facts-of (fn [[_ cd args]] (call-fsym cd args)) named)]
         {:items (into {} (for [{:keys [def args name]} bodies]
                            [name (try-fact #(cond-> {:def (print-path def) :def-id (str "native core " def) :instance (str "Item(" def ")")
                                                      :symbol (instance-symbol {:def def :args (erase-regions args)}) :name name :kind :fn}
                                               ((:names (attrs-of def)) "track_caller") (assoc :track-caller true)))]))
-         :callees (into {} (for [[txt ft] calls] [txt (try-fact #(callee-fact ft))]))
-         :fsyms (into (into {} (for [[txt [_ cd args]] calls :when (not (intrinsic? cd))]
-                                 [txt (try-fact #(call-fsym cd args))]))
-                      ;; queue 493: a function item reified to a function pointer (Argument::new_display's `<T as Display>::fmt
-                      ;; as for<'a, 'b, 'c> fn(..)`): its instance's symbol by the constant's text, as build-program's facts do
-                      (for [{:keys [body]} bodies blk (:blocks body) st (:stmts blk)
-                            :when (and (seq? st) (= 'assign (first st)))
-                            :let [rv (nth st 2 nil)]
-                            :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
-                            :let [[txt ft] (reified-item body rv)]
-                            :when (and (vector? ft) (= :fndef (first ft)) (not (intrinsic? (second ft))))
-                            :let [[_ cd args] ft]]
-                        [txt (try-fact #(call-fsym cd args))]))})))))
+         :callees (by-text callees-of calls) :fsyms (by-text fsyms-of named)
+         :callees-of callees-of :fsyms-of fsyms-of :texts (texts-types (concat calls named))})))))
 
 (defn call-callee
   "queue 524 (C3): within build-program's bindings, the callee fact of a call's function constant F that program-facts did not
@@ -4305,6 +4387,12 @@
   (when-let [ft (call-fndef (list 'call f))]
     (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
       (tc/with-solver (solver-def) (fn [] (try-fact #(callee-fact ft)))))))
+
+(defn const-symbol
+  "rust-ctor-cast-1224: within build-program's bindings, the symbol of a function constant's type FT, call-fsym's; nil when refused"
+  [n [_ cd args]]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def) (fn [] (let [s (try-fact #(call-fsym cd args))] (when (string? s) s))))))
 
 (defn inline-always-callees
   "C6-4 (the always-inliner): within build-program's bindings, the callees of BODIES' calls that are `#[inline(always)]`
@@ -4421,7 +4509,7 @@
                        (:fndef :fnptr) nil
                        :tuple (vec (second t))
                        :closure (or (when (c/lib-closure? t) (lib-closure-upvars t))
-                                    (get *closure-upvars* (second t))
+                                    (local-upvars t)
                                     (throw (ex-info "mono: a clone shim's upvars" {:what (str "clone shim of " (pr-str t))}))))]
           {:body (passes/clone-shim t fields)})))))
 

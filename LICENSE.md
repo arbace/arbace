@@ -844,6 +844,8 @@ carry the notice where they port code):
     `tools/rsdump/mirdata.rs`: `rustc_middle/src/mir/{pretty,syntax,terminator,consts,statement,traversal,mod}.rs`,
     `rustc_codegen_ssa/src/mir/`, `rustc_mir_transform/src/remove_noop_landing_pads.rs`, `rustc_monomorphize/src/collector.rs`,
     `rustc_codegen_llvm/src/{intrinsic,consts}.rs`; `bin/rust-front`.
+  - `arbace/rust/front/cfg.ae` (the gated cfgs and their features): `rustc_feature/src/builtin_attrs.rs`;
+    `test/rust/front/cfg-rustc-1.99.1.txt` is what rustc prints.
   - `arbace/rust/front/expand.ae`, `expand_format.ae`, `expand_derive.ae`, `resolve.ae`, `tools/rsdump/front.rs`:
     `rustc_expand/src/{expand,config}.rs` and `mbe/`, `rustc_builtin_macros/src/` and `deriving/`,
     `rustc_parse_format/src/lib.rs`, `rustc_resolve/src/{build_reduced_graph,imports,ident,late}.rs`,
