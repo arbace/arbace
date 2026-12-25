@@ -59,4 +59,21 @@ mod own {
     fn rec4<'a>(v: &'a [String], n: u8) -> impl Iterator<Item = &'a str> { if n > 0 { let s = vec![String::from("a")]; let c = rec4(&s, n - 1).count(); } v.iter().map(String::as_str) }
     fn rec5<'a, 'b, T: 'b>(v: &'a [String], w: &'b [T], n: u8) -> impl Iterator<Item = (&'a str, &'b T)> { let mut x = both(v, w); if n > 0 { x = rec5(v, w, n - 1); } x }
 }
+// a projection that a clause or an impl makes a type without a lifetime (acd0)
+mod projected {
+    use std::fmt::Debug;
+    trait Tr<'x> { type O; fn get(&self, s: &'x str) -> Self::O; }
+    fn wrap<T: Debug>(t: T) -> impl Debug { t }
+    fn g1<T: for<'x> Tr<'x, O = u32>>(t: T) -> impl Debug { let s = String::new(); t.get(&s) }
+    fn g2<T: for<'x> Tr<'x, O = u32>>(t: T) -> impl Debug { let s = String::new(); wrap(t.get(&s)) }
+    struct Z; impl<'x> Tr<'x> for Z { type O = u8; fn get(&self, s: &'x str) -> u8 { 1 } }
+    fn g3() -> impl Debug { let s = String::new(); Z.get(&s) }
+    fn g4() -> impl Debug { let s = String::new(); wrap(Z.get(&s)) }
+    fn ob<'x, T: Tr<'x>>(t: &T, s: &'x str) -> T::O { t.get(s) }
+    fn g5<T: for<'x> Tr<'x, O = u32>>(t: T) -> impl Debug { let s = String::new(); ob(&t, &s) }
+    fn g6() -> impl Debug { let s = String::new(); wrap(ob(&Z, &s)) }
+    fn mk<'x, T: Tr<'x>>(t: &T, s: &'x str) -> Option<T::O> { Some(t.get(s)) }
+    fn g7<T: for<'x> Tr<'x, O = u32>>(t: T) -> impl Iterator<Item = u32> { let s = String::new(); mk(&t, &s).into_iter() }
+    fn g8<T: for<'x> Tr<'x, O = u32>>(t: T) -> impl Iterator<Item = impl Debug> { let s = String::new(); mk(&t, &s).into_iter().map(|x| wrap(x)) }
+}
 fn main() {}
