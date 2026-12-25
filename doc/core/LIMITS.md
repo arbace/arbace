@@ -74,6 +74,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | ci, evaluator, image | signals ignored or blocked by whoever starts the program | other: not taken over | c/SPEC §12.1 | none | built |
 | executable | `pthread_cancel`; an atomic object of a size libatomic serves; a thread-local aligned past a page, with threads | refused by name | pilot §29.2, §31 | test/core/exe/cancel.c | batch 12-22 |
 | executable | decimal floating point | refused: "a decimal type's (crt's)" | pilot §29.3 | none | batch 12-22 |
+| executable, a unit linked alone | a 128-bit integer (`__int128`, a wide `_BitInt`) converted to `double` or `float` | refused: "num.conv (w2f): a conversion of s128 to a double (crt's rounding)"; a unit in the image steps to crt there and is right | pilot §16.11, CR12-P18 | none | built |
 | evaluator, executable | flags and signs of NaN at the corners (a signaling NaN compared or copied, 0/0 on arm64) | other, one line each beside gcc's | §12.4 | test/core/exe/limits.c, `limits.gcc` | built |
 | executable | more than 48 MiB of code or 64 MiB of read-only data; a processor without SSE3 | refused, or stops at the start | pilot §29 | none | built |
 | executable | an overflowed stack | other: SIGSEGV with `si_addr` 0; the depth is `RLIMIT_STACK`'s, at most 8 MiB | pilot §29.1 | none | batch 12-22 |
