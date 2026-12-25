@@ -4793,7 +4793,7 @@ output). An uncaught exception's or panic's way out is held by its error output 
 | Rust synthetic/collections, strings, fmt, errors, drops | HashMap and BTreeMap, String, Vec, format!, Result, Drop | 0 | 776 to 2,630 | 1.8 to 4.0, 7.6 to 18.3 |
 
 28 programs, `bin/core-kernel llvm-native --runtime` whole on 2026-12-23, 02:34 to 03:01 UTC, both libraries and the store made cold by it: 1,593 s with three
-workers, peak 14.0 GB; C++'s library 143 s, Rust's 279 s. Rust eval/vectors is refused, by an operation of its own (a vector `fptosi.sat`). Before that, by hand and
+workers, peak 14.0 GB; C++'s library 143 s, Rust's 279 s. Rust eval/vectors was refused then, by an operation of its own (a vector `fptosi.sat`); it runs since 0ccfb8e68c (llvm-vec-elementwise-1225). Before that, by hand and
 with an earlier library: gxx-dg-run's eh/ctor-fntry1, eh/uncaught4, inherit/virtual15, init/array66 and ubsan/vptr-1, status 0 as recorded.
 
 After the review's cures (30fe45f737, the same day, 05:41 to 05:49 UTC): the rows llvm-rt-init, llvm-rt-tls-throw, llvm-rt-message, llvm-rt-undefined (refused, `_Z7missingi`), llvm-init, llvm-va-silent and
