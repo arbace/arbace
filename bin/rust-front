@@ -139,6 +139,8 @@
 #                          (test/rust/front/type_id_check.ae), light
 #   bin/rust-front const-eval    float constants' values, rounded once and by IEEE's rules (test/rust/front/const_eval_test.ae);
 #                          seconds, run by essential
+#   bin/rust-front cfg-check [--rustc]   what `cfg` answers (arbace.rust.front.cfg) against the recorded --print cfg of the pinned
+#                          rustc (test/rust/front/cfg_test.ae); seconds, run by essential; --rustc: the record against rustc itself
 #   bin/rust-front json-bounds   queue 847: cargo-meta's read-json nesting bound (test/rust/front/json_bounds_test.ae: 50 deep
 #                          read and 51 refused under a bound of 50 per kind, 600 siblings, 1,000,000 refused by name,
 #                          REPR_RUST_JSON_MAX_NEST validated, the bound lifted the control); seconds, run by essential
@@ -394,8 +396,8 @@ case ${1:-} in
       : > "$d/rustc.raw"
       for f in "${fs[@]}"; do
         n=$(basename "$f"); ed=$(sed -n 's|^// rf: edition ||p' "$f")
-        pf=""; grep -q '^#!\[no_std\]' "$f" && pf="-C panic=abort"
-        (ulimit -v 8000000; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
+        pf="-C overflow-checks=off"; grep -q '^// rf: overflow-checks' "$f" && pf="-C overflow-checks=on"; grep -q '^#!\[no_std\]' "$f" && pf="$pf -C panic=abort"
+        (ulimit -v 8000000; grep -q "^#!\[.*feature(" "$f" || unset RUSTC_BOOTSTRAP; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
         if [ -s "$d/$n.rustc.json" ] && ! grep -q "//~" "$f"; then echo "   FAIL dup $n: rustc refuses it: $(head -c 300 "$d/$n.rustc.json")"; exit 1; fi
         # (rust-refuse-2-1223: a `// rf: lines` program, one error a line: rustc's lines and codes against the annotations, its words its own)
         if grep -q '^// rf: lines$' "$f"; then
@@ -1053,6 +1055,22 @@ case ${1:-} in
     shift
     fd=$(records_front) || exit 1
     cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.auto-test "$fd" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$|lex.ae|expand_format' ; exit "${PIPESTATUS[0]}" ;;   # the check's own status, not grep's
+  cfg-check)
+    # rust-cfg-1224: arbace.rust.front.cfg's table against what rustc prints, test/rust/front/cfg_test.ae; no pack, no toolchain.
+    # --rustc: the record itself against the pinned rustc's --print cfg, section by section
+    shift; rec=$root/test/rust/front/cfg-rustc-1.99.1.txt
+    if [ "${1:-}" = --rustc ]; then
+      . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path || exit 1
+      mkdir -p "$work"; got=$work/cfg-rustc.txt; : > "$got"
+      while read -r _ how flags; do
+        echo "== $how${flags:+ $flags}"
+        # shellcheck disable=SC2086
+        if [ "$how" = nightly ]; then RUSTC_BOOTSTRAP=1 rustc --edition 2024 $flags --print cfg; else env -u RUSTC_BOOTSTRAP rustc --edition 2024 $flags --print cfg; fi | LC_ALL=C sort
+      done < <(grep '^== ' "$rec") > "$got"
+      diff "$rec" "$got" && echo "cfg-check: the record is as rustc prints it, $(grep -c '^== ' "$got") sections"; exit $?
+    fi
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.cfg-test "$rec" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   json-bounds)
     # queue 847 (after-tag 74, 152): read-json's bound, test/rust/front/json_bounds_test.ae; no pack, no toolchain
     cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.json-bounds-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
@@ -1159,6 +1177,9 @@ case ${1:-} in
     # queue 847: cargo-meta's read-json bound (its own line, outside the summary held to essential-known.txt)
     if "$0" const-eval > "$ess/const-eval.log" 2>&1; then echo "rust-front essential: $(grep '^const-eval: ' "$ess/const-eval.log")"
     else echo "rust-front essential: FAIL: const-eval ($ess/const-eval.log): $(grep '^FAIL\|^const-eval: ' "$ess/const-eval.log" | head -3 | tr '\n' ' ')"; st=1; fi
+    # rust-cfg-1224: what cfg answers (likewise)
+    if "$0" cfg-check > "$ess/cfg.log" 2>&1; then echo "rust-front essential: $(grep '^cfg-check: ' "$ess/cfg.log")"
+    else echo "rust-front essential: FAIL: cfg-check ($ess/cfg.log): $(grep '^FAIL\|^cfg-check: ' "$ess/cfg.log" | head -3 | tr '\n' ' ')"; st=1; fi
     if "$0" json-bounds > "$ess/json-bounds.log" 2>&1; then echo "rust-front essential: $(grep '^json-bounds: ' "$ess/json-bounds.log" | tr '\n' ' ')"
     else echo "rust-front essential: FAIL: json-bounds ($ess/json-bounds.log): $(grep '^FAIL\|^json-bounds: ' "$ess/json-bounds.log" | head -3 | tr '\n' ' ')"; st=1; fi
     # rust-dup-1222: the names given twice (its own line, likewise)
