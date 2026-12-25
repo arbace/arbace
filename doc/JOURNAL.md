@@ -4990,3 +4990,10 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **c2r-idiom.edn:** order-rest-shapes.c was recorded but stood on no list, so every whole run refused. c2r refuses the program; it stands on an `idiom` line now, by its checkout path.
 - **llvm-rt-list-1225 (the Mac):** Rust's eval/vectors compiles natively since 0ccfb8e68c; the runtime list still asked for its refusal. No step of any tier runs that list, so row 6 of the arm64 proofs found it.
 - **Checked:** the edge recorded from the run's own questions; `c2r-idiom --record` with its controls, `cgo-census --record`, `js-run-shim --record` (no change), `bin/gate-subsets crops` (samples of LLVM, MLIR and Scheme follow their records); `bin/j2g-unit`'s annotation gaps and outside classes on the new edge.
+
+## 2026-12-25 22:59 UTC: Two stored lists the arm64 proofs found behind the code: the boundary dialect's programs, two of Lua's cases
+
+- **bound-refresh-1225 (the Mac), row 9 of the arm64 proofs:** 7 of 72 checks of `bound-sample compiled` were red. No fault of the code: duo's and trio's stored files under test/core/bound/ were written by an earlier printer. Since then an error's message says "irritant" for one and "irritants" for more, `exit` is a control primitive again in trio's dump, and the names the OCaml front end numbers in duo are one higher. All five files are made again by the current code, none by hand.
+- **creal-1226, row 13:** Lua's args-none and args-empty came with 47958ddb99 (12-23) and never got gcc's answers in test/core/real/expect.tsv, so `c-real` failed them, as it should. `c-real --record` with the pinned gcc adds exactly these two lines.
+- **Why nobody saw them:** no step of the essential gate reads either whole; the final proofs' wider rows do.
+- **Checked:** on arm64 (the Mac) `bound-sample compiled` whole, 71 ok, 0 failed, and duo, trio, quartet and quintet interpreted, 125 ok, 0 failed, at 22001d83bf; on amd64 `c-real --record`, 24 cases, the two new digests equal to those of the arm64 native run. The landing's light checks.
