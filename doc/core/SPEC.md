@@ -24167,9 +24167,63 @@ program was refused `typed`. Same root as `for { }` in §28.14.
   evaluator's run differs.
 - **Two local types of one spelling in one function** (`type named interface{...}` in two blocks): refused `type`, `two types of
   the package spelled named` (corego's types by spelling, CR11-G19 (a)). That is not the literals' views. In two functions they are
-  each the function's own and run on the evaluator.
+  each the function's own and run on the evaluator. Taken since: §28.17.
 - Still CR11-G10 (a): an order, not a position. (b), each literal's node by its position recorded by the checker, would be exact; a
   change to arbace.go.check, not made here.
+
+### 28.16 As built: an element's store whose index and value are one literal (2026-12-25, branch core-go-literals-1225)
+
+In `m[1] = 1` (a `map[any]int`), `a[0] = 0` (a `[2]any`), `m[true] = true` or `h[3] = 3` (a `[4]int16`), the index and the value
+are one literal at two types. The checker checks `(aset A I V)` as `(set! (aget A I) V)` of its own. The statement's metadata is on
+its `aget`, so the index's node has a parent the lowering finds by that metadata. The assignment keeps no form, so the value's node
+has the function or block for its parent. `view` found the index's node by the metadata for the value too: the value was lowered at
+the index's type. On the core that ended the build (`goi's builder: a :R node where a :I is wanted`, or the reverse). Where the
+two types lower alike it was silent: `[4]int16` with an int index, `map[int8]any`. goi, the printer and the lines were right. It
+was there before §28.15 (764f17f7d5 fails on the same programs).
+
+- **The cure:** the parent forms tell them apart, which is option (a). When the lowered parent is an `aset` whose index and value
+  are both the literal, and the views found by the metadata (the index's) are lowered already, the value takes the line's other
+  view. The lowering lowers the index first (`lower-values [i v]`). Two such views on the line that disagree are refused `typed`.
+- **The other statement kinds, by how they are told:**
+  - `op=` (`m[1] += 1`): the `aget` is the source's own form, its parent; the value is the line's other.
+  - `x[i], y[j] = a, b`: the `aget`s are the source's forms.
+  - An index inside an index (`g[1][1] = 1`): the outer store is an `aset`, the cure.
+  - A method's receiver and its argument (`putter{1}.put(1)`): two parents.
+  - A map literal's key and value (`map[int8]any{1: 1}`): one parent, the checker's order the text's (`{:key :value}`).
+  - A slice's keyed element (`[]any{2: 2}`): the lowering asks only the value's view, which the checker's node holds first.
+  - A return's values and `x, y = 0, 0`: §28.15's order.
+  - `case` lists (`case int8(3), 3`): a conversion is their own parent; `case 1, 1` is a duplicate Go refuses.
+  - A send has one operand of a value, and `:=` and `var` with two types need a conversion, the literal's own parent.
+- **Rows:** go_diff_sample's `indexValue` (each pair's dynamic types printed, Go's answer in go_diff_sample.out). At 558fe6e5d8,
+  `indexValue` is left to goi (`goi indexValue 288 build goi's builder: a :R node where a :I is wanted`), its output still Go's.
+  Now the sample's 31 functions are all on the evaluator. Its control `refused-index-value-order` gives `m[1] = 1`'s value the
+  index's interface, as the old view did, and the builder refuses `indexValue` again. `two-types-order` moved to `:id 1030` (`:id 1032` since §28.17's rows).
+- **Still refused, loud, by the rule (no row runs them yet):** two such stores on one line whose values' views disagree (the
+  refusal `typed` above), and a closure's `return 1, 1` on the line of its outer function's return (§28.15's one to one fails).
+  Positions recorded by the checker, CR11-G10 (b), would be exact; not made.
+
+### 28.17 As built: two function-scoped types of one name (2026-12-25, branch core-go-locals-1225)
+
+Two blocks of one function may each declare `type named struct{ n int }` (or an interface). They are two types: Go prints
+`main.named` for both, and an assertion of one's value to the other fails (`interface {} is main.named, not main.named (types
+from different scopes)`). corego's table of types by spelling (CR11-G19 (a)) had one spelling for both. It made it
+`::ambiguous`, and the function was refused `type`, `two types of the package spelled named`. In two functions each was the
+function's own and ran.
+
+- **The cure:** the core spells such a type by its number, `named·N`, N being the `:goi/vargen` goi's checker gives every
+  function-scoped defined type (gc's noder's order, GR9c).
+  - It applies only to a name two of the package's local types share: `kg/local-dups` over the checked trees, as
+    `arbace.go.check.types/*local-names*`, which `named-str` honours.
+  - The lowering binds it around the unit's spelling, and corego's `tstr` around its tables, from the same trees, so the unit and
+    the evaluator agree.
+  - Go's own text (`%T`, the assertion's message, reflection) never sees the binding and stays `main.named`.
+- **Row:** go_diff_sample's `localNames` holds two `named` structs as one map's keys of `any`, plus an assertion that must fail
+  (recovered, Go's message). `localIfaces` holds two `named` interfaces of different methods. Without the cure (aafb5e8659's
+  lowering and evaluator, the same forms) both are goi's: `goi localNames 333 type op 1351 obj.new: two types of the package
+  spelled named`, and `obj.cast` for `localIfaces`. Now the sample's 33 functions are all on the evaluator, output Go's.
+- **Not changed here:** a local type and a package type of one name (a name no two local types share keeps Go's spelling). Go's
+  test `bigmap` (`map[T]V` of local types of two blocks, left refused `type` in §28.11 and §28.12) may now be taken; it is not
+  rerun on this branch.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
