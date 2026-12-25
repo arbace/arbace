@@ -430,6 +430,8 @@
                    (:vla t) (machine! :vla "a variable length array as a type (a structure's member, a cast's: its size or its offsets a run-time value no Rust type holds)")
                    (and (integer? (:n t)) (pos? (long (:n t)))) [:array (rtype (:of t)) (long (:n t))]
                    :else (machine! :type "an array of no size"))
+      ;; C23's nullptr_t (c-ordinary-1224): a void pointer's size and value, its one value null. C2R_FAULT nullptr: no type
+      :nullptr (if (fault? "nullptr") (machine! :type "type :nullptr") {:ptr 'u8})
       :ptr (let [to (ct (:to t))]
              (if (= :fn (:k to))
                (do (when (:variadic to) (machine! :fn-pointer "a pointer to a variadic function"))
@@ -1520,6 +1522,8 @@
     (and (ptr-t? s) (int-t? t)) (cond-> {:e (if (= t 'usize) (list 'as (:e v) 'usize) (list 'as (list 'as (:e v) 'usize) t)) :t t :fx (:fx v)}
                                   (and (:caddr v) ('#{u64 i64 usize} t)) (assoc :iptr v))
     (and (fnp-t? s) (or (fnp-t? t) (ptr-t? t))) (cond-> {:e (reinterp (:e v) s t) :t t :fx (:fx v)} (:caddr v) (assoc :caddr true))
+    ;; a null pointer (C23's nullptr, `(void *) 0`) to a function pointer: None, a constant (c2r-vla-params-1225). C2R_FAULT null-fn: its bits
+    (and (ptr-t? s) (fnp-t? t) (= (:e v) (null-form s)) (not (fault? "null-fn"))) {:e 'None :t t :c nil :caddr true}
     (and (ptr-t? s) (fnp-t? t)) {:e (reinterp (:e v) s t) :t t :fx (:fx v)}
     (and (fnp-t? s) (int-t? t)) (let [e (reinterp (:e v) s 'usize)] (cond-> {:e (if (= t 'usize) e (list 'as e t)) :t t :fx (:fx v)}
                                                                                (and (:caddr v) ('#{u64 i64 usize} t)) (assoc :iptr v)))
@@ -2289,6 +2293,12 @@
                 :else (list :semi (:e v)))]
     (if s (block-expr [s] z) z)))
 
+(defn- unpassed?
+  "Whether a C function of type ft takes or gives a value that c2r does not pass: a long double (x87's class, no Rust type's) or a complex
+  value. (One of double or float parts rustc would pass as C does, the structure of its parts; c2r's own route does not, SPEC §15.29.)"
+  [ft]
+  (boolean (some #(#{:ldouble :float64x :complex} (:k (ct %))) (cons (:ret ft) (:params ft)))))
+
 (defn- place-of*
   "A place value's Rust place: {:p FORM :t C-TYPE :local PLACE-VALUE :unsafe (through a raw pointer or a static mut)}."
   [op args]
@@ -2350,6 +2360,9 @@
                                 va? (some #(or (va-tag? %) (va-ptr-tag? %)) (va-proto ft))]
                             (when (and (:variadic ft) (or (:cname @*f*) (fault? "static-variadic"))) (machine! :fn-pointer "a variadic function's address"))
                             (when (and va? (:cname @*f*)) (machine! :va "the address of a function with a va_list or va_list pointer parameter"))
+                            ;; (c-ordinary-1224) called through a pointer, a C function would read x87 values Rust never passed. C2R_FAULT wide-address: taken
+                            (when (and (not own) (unpassed? ft) (not (fault? "wide-address")))
+                              (machine! :wide (str "the address of the C function " nm ", of long double or complex values")))
                             (when-not own (weak-ref! nm))
                             (if own
                               (swap! (:taken *p*) conj nm)
@@ -2359,7 +2372,12 @@
                             ;; conversions following: its bare address)
                             (if (or (:variadic ft) va?)
                               {:fnval true :caddr true :e (list 'as (if own (get (:rname *p*) nm) (ext-name nm)) '(*mut u8)) :t {:ptr 'u8}}
-                              {:fnval true :caddr true :e (list 'Some (if own (get (:rname *p*) nm) (ext-name nm))) :t {:fnp ft}}))
+                              (let [y (if own (get (:rname *p*) nm) (ext-name nm))]
+                                ;; (c2r-vla-params-1225) one that never returns is `fn(..) -> !` in Rust, no `fn(..)` (rustc's E0308): by its
+                                ;; address, whose cast takes either. C2R_FAULT fn-never: its name
+                                (if (and (or (noreturn-m? (:m e)) (and own (contains? (get (:gattrs *p*) nm) "noreturn"))) (not (fault? "fn-never")))
+                                  {:fnval true :caddr true :e (reinterp (list 'as y '(*mut u8)) {:ptr 'u8} {:fnp ft}) :t {:fnp ft}}
+                                  {:fnval true :caddr true :e (list 'Some y) :t {:fnp ft}}))))
                       (machine! :shape (str "a reference to " (:name e))))))
     "place.index" (let [;; a string literal indexed ("foobar"[i]: pr90025, L"ab"[1]): its static's pointer
                         [arr i] (mapv #(if (:str %) (str-ptr % (str-type %)) %) args)
@@ -3218,7 +3236,7 @@
         _ (when (and (not var?) (not= (count params) (count args))) (machine! :call (str "a call of " cname " with " (count args) " arguments")))
         _ (when (and (not own) (= cname "main")) (machine! :call "main called"))
         ;; 818-D1: a C function's long double parameter or result is x87's in the psABI's classes, no Rust type's
-        _ (when (and (not own) (some #(#{:ldouble :float64x :complex} (:k (ct %))) (cons (:ret ft) (:params ft))))
+        _ (when (and (not own) (unpassed? ft))
             (machine! :wide (str "a long double or complex value to or from the C function " cname)))
         [forms binds bound] (or (when (:refs *p*) (refs/call (refs-env) op args (fn [i v] (arg-for v (get params i) own))))
                                 (bound-args args params nil own))
@@ -4026,6 +4044,21 @@
         (assoc r :e (list 'do (list 'let s (untyped-e y)) (:e r)) :fx true))
       (op-value* op args)))))
 
+(defn- unsaid-arm
+  "c-ordinary-1224: the arm (0, 1) a `?:` of the constant condition c, k its value, chooses, when the other, never evaluated, calls a C
+  function of long double or complex values, which call-value* refuses: musl's isnan, isinf, isfinite, isnormal and fpclassify of a double
+  are `sizeof (x) == sizeof (double) ? ... : __fpclassifyl (x)`. Else nil: both arms are printed, as C has them. (An arm with a label is
+  kept: a goto may enter it.) C2R_FAULT dead-arm: always nil."
+  [c k rs]
+  (when (and (some? k) (not (:fx c)) (not (fault? "dead-arm")))
+    (let [i (if (zero? (compare k 0)) 1 0)
+          os (mapcat (fn [o] (cons o (map first (facts/walk o)))) (region-ops (nth rs (- 1 i))))
+          wide? (fn [o] (when (= "core.call" (oname o))
+                          (let [s (get-in (attrs o) [:c.sub [0]]) nm (:name (:entry s)) ft (ct (or (:t (:entry s)) (:t s)))]
+                            (and nm (= :fn (:k ft)) (not (contains? (:defined *p*) nm)) (not (get f80-lib nm)) (not (get cplx-lib nm))
+                                 (unpassed? ft)))))]
+      (when (and (some wide? os) (not-any? #(#{"cf.label" "scf.case" "scf.default"} (oname %)) os)) i))))
+
 (defn- op-value*
   [op args]
   (let [n (oname op) a (attrs op)
@@ -4228,18 +4261,20 @@
                                   ;; (to a store outside this conditional, that is)
                                   (let [in (set (map #(:id (k/op-opts (first %))) (facts/walk op)))] (some #(and (contains? chains %) (not (contains? in (get chains %)))) in)))
                          (machine! :shape "a comma in the arm of a condition of no constant, left to a store"))
-                     [s1 v1] (arm-of 0)
-                     [s2 v2] (arm-of 1)
+                     lone (unsaid-arm c k (regions op))
+                     [s1 v1] (if (= 1 lone) nil (arm-of 0))
+                     [s2 v2] (if (= 0 lone) nil (arm-of 1))
                      ;; a structure's of a constant condition: the arm it chooses, for a held call (hold-args)
                      arm (when (and (struct-t? t) (some? k)) (let [[s v] (if (zero? (compare k 0)) [s2 v2] [s1 v1])] (if (seq s) {:after [s v]} (select-keys v [:from :stored :after]))))
-                     v1 (block-expr s1 (conv v1 t)) v2 (block-expr s2 (conv v2 t))
+                     v1 (when-not (= 1 lone) (block-expr s1 (conv v1 t))) v2 (when-not (= 0 lone) (block-expr s2 (conv v2 t)))
                      ;; two arms, one a function's name at least (c2r-left-2-1223): of no one type in Rust; beside None it is
-                     [v1 v2] (if (and (fnp-t? t) (not= 'None (:e v1)) (not= 'None (:e v2))) [(assoc v1 :e (fn-e v1)) (assoc v2 :e (fn-e v2))] [v1 v2])
+                     [v1 v2] (if (and (nil? lone) (fnp-t? t) (not= 'None (:e v1)) (not= 'None (:e v2))) [(assoc v1 :e (fn-e v1)) (assoc v2 :e (fn-e v2))] [v1 v2])
                      k (cs/undatum (:value a))]
                  ;; (K3-S7) a constant one in a static's initializer (`= IS_ENABLED(X) ? 1 << 17 : 0`): the checker's value
                  (if (and (nil? (:cname @*f*)) (integer? k) (int-t? t) (not (fault? "static-cond")))
                    (lit k t)
-                 (merge {:e (list 'if (cnd c) (:e v1) (list 'else (:e v2))) :t t :fx (fx c v1 v2)} arm)))
+                 (if lone (merge (if (= 0 lone) v1 v2) arm)
+                 (merge {:e (list 'if (cnd c) (:e v1) (list 'else (:e v2))) :t t :fx (fx c v1 v2)} arm))))
       "scf.elvis" (let [[x] args t (scalar-t (:c.type a))
                         [s2 v2] (value-of-region (first (regions op)))
                         tmp (fresh! "t")
