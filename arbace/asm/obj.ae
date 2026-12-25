@@ -247,7 +247,7 @@
     (vreset! (:cur ctx) sec)
     (when (:subsections *arch*)
       ;; (a list entered again, a new fragment: changeSection's addFragment; a new section or subsection starts at its own)
-      (let [fresh (or (:fresh @sec) (enter-sub! sec sub))]
+      (let [new (:fresh @sec) fresh (or (enter-sub! sec sub) new)]
         (swap! sec dissoc :fresh)
         (when-not (or same fresh) (new-fragment! sec 1))))))
 
@@ -1244,7 +1244,10 @@
       ;; encountered"); an empty value, `.equiv a,`, is parsePrimaryExpr's "unknown token in expression", and a second one,
       ;; `.equiv a, 1, 2`, parseEOL's "expected newline": both had been taken. Built as main ruled, not ruled by the user.)
       ("set" "equ" "=" "equiv")
-      (let [_ (cond (< (count args) 2) (fail "expected comma")
+      (if (and (= h "=") (= '(asm/dot) (first args)) (= 2 (count args)))
+       ;; `. = . + 3` moves the place, as .org does (parseAssignment's emitValueToOffset)
+       (do (data-only! ctx) (org! ctx (second args) 0))
+       (let [_ (cond (< (count args) 2) (fail "expected comma")
                     (nil? (second args)) (fail "unknown token in expression")
                     (> (count args) 2) (fail "expected newline"))
             [s e0] args n (sym-name s) e0 (resolve-expr ctx e0) e (value-now ctx e0) sym (symbol! ctx n)]
@@ -1259,7 +1262,7 @@
         (if (and (some? (:var @sym)) (:ref @sym))
           (do (vswap! (:again ctx) conj n) (swap! sym assoc :var-last e :var-pos @(:pos ctx)))
           (swap! sym assoc :var e :var-pos @(:pos ctx) :equiv (= "equiv" h)))
-        (vswap! (:syms ctx) assoc n e))
+        (vswap! (:syms ctx) assoc n e)))
       "file" (cond (and (= 1 (count args)) (string? (first args)))
                    (.add ^java.util.ArrayList (:files ctx) [(first args) (.size ^java.util.ArrayList (:order ctx))])
                    ;; .file N "NAME" or .file N "DIR" "NAME": the line table's file N (AX11)
@@ -1470,9 +1473,9 @@
                 :leb (relax-leb! ctx c)
                 nil)
               (recur (+ o (chunk-size c)) (inc i)))))
-        (if (and @changed (< iters (+ 2 (.size cs))))
-          (recur (inc iters) true)
-          [(or any @changed) (inc iters)])))))
+        (cond (not @changed) [any (inc iters)]
+              (< iters (* 16 (+ 2 (.size cs)))) (recur (inc iters) true)
+              :else (fail "the layout does not settle"))))))
 
 (defn join-subsections!
   "RV9: MCAssembler::layout's first step, each section's subsections' chunks chained in their numbers' order into one list, its
@@ -1503,7 +1506,11 @@
                            (if moved (recur (inc i) n i (max mx (long iters))) (recur (inc i) fs res (max mx (long iters)))))
                          [res mx]))]
         (vswap! (:relax-steps ctx) + (long mx))
-        (when (and (pos? (long res)) (< passes (+ 2 n))) (recur (long res) (inc passes))))))
+        ;; (a LEB grows nine times at most, an instruction once: past the bound two sizes chase each other. It had stopped after
+        ;; two passes more than sections, a chain of LEBs through two sections with stale values: asm-subsections-1225)
+        (when (pos? (long res))
+          (when (>= passes (* 16 (+ 2 (reduce + (map (fn [s] (.size ^java.util.ArrayList (:chunks @s))) secs))))) (fail "the layout does not settle"))
+          (recur (long res) (inc passes))))))
   (doseq [sec (:sections ctx) c (:chunks @sec) :let [m @c] :when (and (= :leb (:kind m)) (nil? (leb-place ctx c)))]
     (report! ctx (:pos m) (str "." (name (:leb m)) "128 expression is not absolute") (:e m))))
 
@@ -1876,6 +1883,19 @@
                     :else j))
             :else (recur (inc j) depth)))))))
 
+(defn- glued
+  "An argument without the blanks its operators have beside them (`1 + 2` is 1+2 in a string; asm-subsections-1225), strings and
+  parentheses as they stand."
+  ^String [^String a]
+  (let [n (.length a) sb (StringBuilder.)]
+    (loop [i 0 depth 0]
+      (if (>= i n)
+        (str sb)
+        (let [c (.charAt a i)]
+          (cond (= c \") (let [e (min n (quoted-end a i))] (.append sb (subs a i e)) (recur e depth))
+                (and (blank? c) (zero? depth)) (recur (inc i) depth)
+                :else (do (.append sb c) (recur (inc i) (long (case c (\( \[) (inc depth) (\) \]) (max 0 (dec depth)) depth))))))))))
+
 (defn- split-args
   "parseMacroArguments: the arguments' texts, and from each to the end what a vararg takes: [[ARG REST]...]."
   [^String t]
@@ -1884,7 +1904,7 @@
     (if (zero? n)
       []
       (loop [i 0 out []]
-        (let [i (long (skip i)) e (one-arg t i) out (conj out [(str/trim (subs t i e)) (subs t i)]) k (long (skip e))]
+        (let [i (long (skip i)) e (one-arg t i) out (conj out [(glued (subs t i e)) (subs t i)]) k (long (skip e))]
           (cond (>= k n) out
                 (= \, (.charAt t k)) (if (>= (long (skip (inc k))) n) (conj out ["" ""]) (recur (inc k) out))
                 :else (recur k out)))))))
@@ -1917,10 +1937,11 @@
 
 (defn- alt-args
   "split-args in the alternate macro syntax, where an argument `<TEXT>` is TEXT (a `!` before a character keeps it, inner
-  brackets counted as GNU as counts them) and `%EXPR` the value of EXPR, up to the next comma."
+  brackets counted as GNU as counts them) and `%EXPR` the value of EXPR, up to the next comma; a vararg's text is as written."
   [ctx ^String t]
   (let [n (.length t) held (java.util.ArrayList.) sb (StringBuilder.)
-        hold! (fn [v] (.append sb (str "\u0001" (.size held) "\u0002")) (.add held v))]
+        hold! (fn [i j v] (.append sb (str "\u0001" (.size held) "\u0002")) (.add held [v (subs t i j)]))
+        back (fn [k a] (str/replace a #"\u0001(\d+)\u0002" (fn [[_ h]] (nth (.get held (Integer/parseInt h)) k))))]
     (loop [i 0 start? true]
       (when (< i n)
         (let [c (.charAt t i)]
@@ -1933,19 +1954,18 @@
                               (cond (and (= x \!) (< (inc j) n)) (do (.append v (.charAt t (inc j))) (recur (+ j 2) d))
                                     (and (= x \>) (zero? d)) (inc j)
                                     :else (do (.append v x) (recur (inc j) (case x \< (inc d) \> (dec d) d)))))))]
-              (hold! (str v)) (recur j false))
+              (hold! i j (str v)) (recur j false))
             (and start? (= c \%))
             (let [j (long (loop [j (inc i) d 0]
                             (if (>= j n) j
                               (let [x (.charAt t j)]
                                 (if (and (= x \,) (zero? d)) j (recur (inc j) (case x \( (inc d) \) (dec d) d)))))))]
-              (hold! (str (or (absolute ctx (resolve-expr ctx (head-expr ctx (subs t (inc i) j))))
+              (hold! i j (str (or (absolute ctx (resolve-expr ctx (head-expr ctx (subs t (inc i) j))))
                               (fail "expected absolute expression"))))
               (recur j true))
             (= c \") (let [j (min n (quoted-end t i))] (.append sb (subs t i j)) (recur j false))
             :else (do (.append sb c) (recur (inc i) (boolean (or (#{\, \=} c) (Character/isWhitespace c)))))))))
-    (mapv (fn [as] (mapv (fn [a] (str/replace a #"\u0001(\d+)\u0002" (fn [[_ k]] (str (.get held (Integer/parseInt k)))))) as))
-          (split-args (str sb)))))
+    (mapv (fn [[a more]] [(back 0 a) (back 1 more)]) (split-args (str sb)))))
 
 (defn- alt-locals
   "A body in the alternate macro syntax without its `LOCAL NAME, ...` lines, each name a parameter whose argument is new at
