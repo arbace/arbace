@@ -37051,6 +37051,11 @@ specialization it does nothing. One that matches no template is refused by name 
 **A function's static of a class with a destructor** (silent/static-local-dtor) keeps its guard however it is initialized: the guard registers
 the destructor.
 
+**A thread-local object** (cpp-thread-local-1224; `thread-local.cpp`) with a destructor or a dynamic initialization: one of a function has a guard of
+its own for each thread, set after the initialization, so that one that throws runs again; one of namespace scope or a class is
+initialized by its unit's __tls_init, or has only its destructor registered there when its value is constant. __cxa_thread_atexit destroys each at its
+thread's end, and the temporaries that a thread-local reference extends with it.
+
 **An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
 first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.
 
