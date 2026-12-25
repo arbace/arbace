@@ -2089,7 +2089,9 @@
           (nil? e) (when (= "" (some-> (:cpp/throw m) str str/trim)) true)
           (and (seq? e) (= 'cpp/text (first e)) (string? (second e)))
           (let [x (str/trim (second e))
-                v (when-let [h (:const-bound @hooks)] (try (h scope e) (catch arbace.lang.ExceptionInfo _ nil)))]
+                ;; (cpp-struct-bind-1225: what fails in it is no failure of the signature it stands in, [temp.deduct.general]/7: std::ranges::subrange's
+                ;; constructor from a range had dropped out)
+                v (when-let [h (:const-bound @hooks)] (try (binding [*decltype-failed* nil *dt-own* nil] (h scope e)) (catch arbace.lang.ExceptionInfo _ nil)))]
             (cond (map? v) v
                   ;; (an operand naming a template's parameter otherwise, `noexcept(noexcept(T()))` in a pattern's signature:
                   ;; dependent, kept as an expression abi refuses by name -- no value to give it, never Do)
@@ -4843,7 +4845,9 @@
         nx-v (if-some [r (when-not (checking?) (road-nx tscope qt))]
                r
                (binding [*cx-nx-error* (when (checking?) nx-e) *nx-doubt* (when-not (checking?) nx-d) *cx-holders* (if nx-held [nx-held] *cx-holders*) *cx-quiet* (if nx-held nil *cx-quiet*)
-                         *on-refusal* (if nx-held hold-report *on-refusal*)]
+                         *on-refusal* (if nx-held hold-report *on-refusal*)
+                         ;; (cpp-struct-bind-1225: as fn-type-nx's)
+                         *decltype-failed* (when (checking?) *decltype-failed*) *dt-own* (when (checking?) *dt-own*)]
                  (noexcept-of (sig-scope tscope cid n qt) qt)))
         ;; (cpp-def3, the checker: before C++17, a dynamic exception specification's type-ids resolved with the declaration
         ;; ([except.spec] of C++14, /2: each an adjusted type, no incomplete one): one naming a member of a type that is no class --
@@ -16991,6 +16995,11 @@
                (let [c (class-id (:ty (first args)))] (and c (not= c id) (not (abi/derived-from? c id)) (conv-for c {:k :class :id id} false (:c (:ty (first args)))))))
           (let [e (user-conv ctx (first args) {:k :class :id id} false)]
             (if (and (not (checking?)) (not= :pr (:cat e)) (class-id (:ty e))) (ctor-init id [e] ctx) {:i :expr :e e}))
+          ;; (cpp-struct-bind-1225, the code generator: an argument of neither: its bytes had been taken for the object's, std::ranges::subrange of
+          ;; an array, when the constructor that takes it dropped out)
+          (and (not (checking?)) (:trivial f) (= 1 (count args)) (not= :init-list (:op (first args)))
+               (let [t (abi/unq (abi/non-ref (:ty (first args)))) c (class-id t)] (not (and c (or (= c id) (abi/derived-from? c id))))))
+          (fail :overload "no viable constructor of " (:name (abi/cls id)) " but its copy or move constructor, through a conversion")
           (and (:trivial f) (= 1 (count args)))
           (do ;; (cpp-read-indep, the checker: the trivial copy's reference parameter binds the argument's base subobject, a
               ;; derived-to-base conversion that needs the base accessible ([dcl.init.ref]/5, [class.access.base]/4), as the
