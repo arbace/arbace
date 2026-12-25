@@ -5176,7 +5176,7 @@ meta is not generalised (MonoLocalBinds). Still taken where GHC refuses, as befo
 `show (case e of I n -> n)` passes (two branches that differ are refused); an existential that escapes, `let go = case s of S x -> x in 1` or `in show go`.
 
 **Right programs refused, looked for on purpose** (haskell-right-1224). 80 small programs in the style people write, each taken by GHC 9.14.1 first (its -O0 run
-the answer), then by the front: what was refused or ran otherwise, cured in the front. Rows in `eval/front`; `managed-diff host haskell`'s r98 to r113 are the refusals beside.
+the answer), then by the front: what was refused or ran otherwise, cured in the front. Rows in `eval/front`; `managed-diff host haskell`'s r98 to r114 are the refusals beside.
 
 - *coerce where nothing says a side's type* (`CoerceDefaults`): `print (coerce (Pair (Sum 1) 'c') :: Pair Int Char)` took the literal for an Integer and showed it as an
   Int: **a wrong run**. A representational equality left at the module's end makes its sides one, before the classes' defaulting (defaultEquality); a wanted deferred
@@ -5193,6 +5193,10 @@ the answer), then by the front: what was refused or ran otherwise, cured in the 
   refused above it and its nominal lost; they write the inferred or annotated roles now. GHC's roles count the invisible kind arguments, which were not taken
   off: `coerce (Proxy :: Proxy Int) :: Proxy Bool` was refused, since the week's check of Coercible (8e680d69d6). `coerce (Proxy :: Proxy Int) :: Proxy Maybe` is refused by the kinds (r113).
 - *Roles in GADT syntax* (`GadtRoles`, r112; a1dc): inferred too. A parameter that a constructor's result or an equality fixes is nominal: `coerce GI :: G Age` was taken.
+- *Roles under a primitive* (`ImportedRoles`' Act and Co, r114; found by comparing the own interfaces' roles with GHC's over ghc-internal): State#'s and MutVar#'s were not read, so
+  `newtype ST s a` was written phantom in both. They are read; a parameter under a type whose roles are not known is written nil, in its place. Coercible's arguments are representational. The own
+  interface of GHC.Internal.Types wrote its unboxed tuples' roles without their kind arguments', which the reader takes off: ST's second role was lost in the library's
+  own pool. Shown there only (lib-check --ifaces own of Types, ST and IO.Encoding.Types: ST [nominal representational]), no fixture has it.
 - *Dictionaries that need themselves* (`RecursiveShow`): `print (Roll [Ret 1])`, `Show (f (Free f a)) => Show (Free f a)`, **never ended**: an instance's context reduced
   under a meta came round to its own predicate. It is the dictionary being made, bound by a letrec, as a closed one was already.
 - *The type of a poly-kinded type* (`KindArguments`): `typeRep` of an own one died: `KindRepVar`'s strict field is unpacked through a synonym (`KindBndr`), and its wrapper was not
