@@ -2663,7 +2663,8 @@
              (not (and (checking?) (< (long *cxx-year*) 17) *cx-decl-qt*
                        (when-let [nm (last (remove #{"const" "volatile"} (re-seq #"[A-Za-z_]\w*" s)))]
                          (re-find (cx-word-re nm) (str *cx-decl-qt*))))))
-    (let [f (try (ct/parse-type (strip-type-attrs s)) (catch Exception _ nil))
+    (let [s (str/replace s #"<\(lambda at [^()]*\)>$" "") ; (cpp-small-loud-1225: the reader's mark of a closure among the arguments, `FV(V{2}, [](int x) { ... })`)
+          f (try (ct/parse-type (strip-type-attrs s)) (catch Exception _ nil))
           [f cv] (loop [f f cv #{}] (if (and (seq? f) (#{'const 'volatile} (first f))) (recur (second f) (conj cv (first f))) [f cv]))]
       ;; (CP327 (a): a member template named through a class, `T<double>::AFoo`, [temp.res.general]/1 and
       ;; [dcl.type.simple]/3: the nested-name-specifier's class resolved, then its member found by class member lookup)
@@ -4664,8 +4665,15 @@
   (if (and (not sat) (not defer))
     (do ;; (queue 510, the checker: a constructor so dropped is user-declared all the same, [class.default.ctor]/1: no implicit
         ;; default constructor for its class, finish-class!; cpp2a/concepts-inherit-ctor2.C's S1<int>)
-        (when (and (checking?) (= "CXXConstructorDecl" (:kind n)) (:cls scope))
+        (when (and (= "CXXConstructorDecl" (:kind n)) (:cls scope)) ; (cpp-small-loud-1225: in the code generator too)
           (abi/update-cls! (:cls scope) assoc :cx-ctor-dropped true))
+        ;; (cpp-small-loud-1225, the code generator: a copy or move so dropped is user-declared all the same, [class.copy.ctor]/6,
+        ;; [class.copy.assign]/2: no implicit one in its place, `C(const C &) requires (I == 1);` for I = 0; finish-class!'s)
+        (when (and (not (checking?)) (:cls scope) (or (= "CXXConstructorDecl" (:kind n)) (= "operator=" (:name n))))
+          (let [f {:kind (if (= "operator=" (:name n)) :method :ctor) :name (:name n) :cls (:cls scope)
+                   :ty {:k :fn :ps (mapv #(try (resolve-type scope (str (get-in % [:type :qualType]))) (catch arbace.lang.ExceptionInfo _ nil)) (param-nodes n))}
+                   :defaults (mapv #(when (seq (:inner %)) %) (param-nodes n))}]
+            (when (every? some? (:ps (:ty f))) (abi/update-cls! (:cls scope) update :dropped-fns (fnil conj []) f))))
         ;; (cpp-diff-4-1224: its requires-clause kept, so that its definition outside the class defines no other, attach-one!)
         (when (= :class (:kind scope))
           (abi/update-cls! (:cls scope) update :dropped-trc (fnil conj #{}) [(:name n) (trc-text rc)]))
@@ -8112,24 +8120,27 @@
 ;; may be a constructor template's specialization: `struct Tm { Tm(const Tm &) = default; template <class T> Tm(T &&); };` has no move
 ;; constructor, so an implicit move of its owner calls the template, and the owner's move is not trivial (/11). The bytes had been copied.
 (declare ctor-candidates resolve-overload operator-call)
+(def ^:dynamic *no-user* false) ; inside a user-defined conversion: standard conversions only ([over.best.ics]/4)
 
 (defn- template-for
   "The template's specialization that initializes an object of class `k` (`op` :ctor) or assigns it (:assign) from an expression of type
-  `ty` and category `cat`: its id, :deleted when a deleted function is chosen, or nil. The code generator's alone."
-  [op k ty cat]
+  `ty` and category `cat`: its id, :deleted when a deleted function is chosen, or nil; with `any?` whichever function does, without a
+  conversion of the program's, as g++ and clang++ look for a subobject's special member. The code generator's alone."
+  [op k ty cat & [any?]]
   (let [src {:op :int :v 1 :ty ty :cat cat}
         no (fn [e] (when (re-find #"call to a deleted function" (str (ex-message e))) :deleted))]
     (when-not (or (checking?) (not (:complete (abi/cls k))))
+     (binding [*no-user* (or *no-user* (boolean any?))]
       (case op
-        :ctor (when-let [h (and (seq (:ctor-tmpls (abi/cls k))) (:ctor-candidates @hooks))]
-                (try (let [hc (set (h k [src]))]
-                       (when-let [g (when (seq hc) (hc (resolve-overload (concat (ctor-candidates k) hc) [src] nil)))] (if (:deleted (fnd g)) :deleted g)))
+        :ctor (when-let [h (and (or any? (seq (:ctor-tmpls (abi/cls k)))) (:ctor-candidates @hooks))]
+                (try (let [hc (set (h k [src])) cs (concat (ctor-candidates k) hc)]
+                       (when-let [g (when (seq (if any? cs hc)) ((if any? identity hc) (resolve-overload cs [src] nil)))] (if (:deleted (fnd g)) :deleted g)))
                      (catch arbace.lang.ExceptionInfo e (no e))))
-        :assign (when (some (fn [[_ x]] (= :tmpl (:e x))) (class-lookup k "operator="))
+        :assign (when (or any? (some (fn [[_ x]] (= :tmpl (:e x))) (class-lookup k "operator=")))
                   (try (let [x (operator-call {:scope (:scope (abi/cls k))} "=" [{:op :int :v 1 :ty {:k :class :id k} :cat :lv} src])]
-                         (some #(when-let [f (when (map? %) (some-> (:fn %) fnd))] (when (tmpl-spec? f) (if (:deleted f) :deleted (:fn %))))
+                         (some #(when-let [f (when (map? %) (some-> (:fn %) fnd))] (when (or any? (tmpl-spec? f)) (if (:deleted f) :deleted (:fn %))))
                                [x (:e x) (:l x) (:r x)]))
-                       (catch arbace.lang.ExceptionInfo e (no e))))))))
+                       (catch arbace.lang.ExceptionInfo e (no e)))))))))
 
 (defn by-template?
   "Whether template-for finds one that is not deleted: a deleted one leaves the owner's implicit move deleted and ignored."
@@ -8154,10 +8165,28 @@
                   (when (and (:mutable f) (abi/class? t)) (by-template? op (:id t) t :lv))))
         (:fields (abi/cls id))))
 
+(defn- dropped-as?
+  "cpp-small-loud-1225: whether the class declares a function that `pred` is true of and that its constraints dropped (declare-fn!)."
+  [id pred]
+  (some #(pred % id) (:dropped-fns (abi/cls id))))
+
+(defn- uncopied?
+  "cpp-small-loud-1225, the code generator: whether the class `k` declares copies (`op` :ctor, or :assign) of which its constraints leave
+  none: its owner's is no copy of the bytes, but a call of whichever function takes it, or deleted."
+  [op k]
+  (let [ps (if (= :ctor op) [copy-ctor? move-ctor?] [copy-assign? move-assign?]) c (abi/cls k)]
+    (and (seq (:dropped-fns c)) (boolean (some #(dropped-as? k %) ps))
+         (not-any? (fn [f] (some #(% (fnd f) k) ps)) (if (= :ctor op) (:ctors c) (:methods c))))))
+
+(defn- copied-by-other?
+  "Whether the copy of a base or a member of class `id` is a call of a function that is no copy constructor or assignment (uncopied?)."
+  [op id]
+  (some #(and (uncopied? op %) (integer? (template-for op % {:k :class :id % :c true} :lv true))) (class-like-members id)))
+
 (defn trivial-copy? [id]
   (let [c (abi/cls id)]
     (and (not (abi/dynamic? id))
-         (not (mutable-copied-by-template? :ctor id))
+         (not (mutable-copied-by-template? :ctor id)) (not (uncopied? :ctor id))
          (every? #(let [f (fnd %)] (or (not (copy-ctor? f id)) (and (or (:implicit f) (:defaulted f)) (:trivial f)))) (:ctors c))
          (every? trivial-copy? (class-like-members id)))))
 
@@ -8232,7 +8261,7 @@
   (and (not (abi/dynamic? id))
        (not-any? #(let [f (fnd %)] (and (or (copy-assign? f id) (move-assign? f id)) (not (or (:implicit f) (:defaulted f)))))
                  (:methods (abi/cls id)))
-       (not (mutable-copied-by-template? :assign id))
+       (not (mutable-copied-by-template? :assign id)) (not (uncopied? :assign id))
        (every? trivial-assign? (class-like-members id))))
 
 (defn- massign-trivial?
@@ -8545,7 +8574,7 @@
     (when (and (empty? (:ctors (abi/cls id)))
                (not (if (checking?)
                       (and (or (seq (:ctor-tmpls (abi/cls id))) (:cx-ctor-dropped (abi/cls id))) (not (:header (abi/cls id))))
-                      (seq (:ctor-tmpls (abi/cls id))))))
+                      (or (seq (:ctor-tmpls (abi/cls id))) (:cx-ctor-dropped (abi/cls id))))))
       (let [nontriv (or (abi/dynamic? id) (some :init (:fields c))
                         (some default-ctor-nontrivial? (class-like-members id)))
             fid (implicit-fn! id :ctor (:name c) {:k :fn :ret abi/void :ps [] :va false} :trivial (not nontriv))]
@@ -8630,7 +8659,7 @@
                     ;; explicitly defaulted on its first declaration, it is defined as deleted"), so its use is ill-formed,
                     ;; [dcl.fct.def.delete]/2: cpp0x/defaulted58.C's `w1 = w2` of W<M>)
                     (upd-fn! x merge {:deleted true :deleted-sure true :deleted-why "its declared type does not match the implicit one's"})))))]
-    (when-not (has-ctor-of? id copy-ctor?)
+    (when-not (or (has-ctor-of? id copy-ctor?) (dropped-as? id copy-ctor?))
       (let [fid (implicit-fn! id :ctor (:name c) {:k :fn :ret abi/void :ps [ctor-p] :va false} :trivial (trivial-copy? id))]
         (when del (upd-fn! fid merge del))
         ;; (cpp-1123: an rvalue reference member, [class.copy.ctor]/10.1)
@@ -8647,7 +8676,7 @@
       ;; (the bases' and members' moves judged, members-move-trivial?: <tuple>'s `_Tuple_impl(_Tuple_impl&&) = default` over a base
       ;; whose move constructor is user-provided is not trivial, clang's _ZNSt11_Tuple_impl...C2EOS6_ defined)
       (let [g (fnd x)] (when (and (:defaulted g) (not (:ool-defaulted g)) (move-ctor? g id)) (upd-fn! x assoc :trivial (members-move-trivial? id)))))
-    (when-not (some #(copy-assign? (fnd %) id) (:methods (abi/cls id)))
+    (when-not (or (some #(copy-assign? (fnd %) id) (:methods (abi/cls id))) (dropped-as? id copy-assign?))
       (let [fid (implicit-fn! id :method "operator=" {:k :fn :ret (abi/lref t) :ps [assign-p] :va false} :op "=" :trivial (trivial-assign? id))]
         (when del (upd-fn! fid merge del))
         ;; (cpp-1123: a const non-class or a reference member, [class.copy.assign]/7.2-7.3)
@@ -8659,7 +8688,7 @@
     ;; too, as clang declares them: an xvalue of such a class moved, not copied; COW basic_string's _Alloc_hider(_Alloc_hider&&),
     ;; clang's _ZNSs12_Alloc_hiderC2EOS_ in cow-stdexcept.cc, cow-string-inst.cc, cow-wstring-inst.cc and cow-sstream-inst.cc. The
     ;; copy constructor and copy assignment a user-declared move deletes stay the checker's alone.)
-    (when (and (not moves)
+    (when (and (not moves) (not-any? #(dropped-as? id %) [copy-ctor? copy-assign? move-ctor? move-assign?])
                (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (copy-ctor? g id))) (:ctors (abi/cls id)))
                (not-any? #(let [g (fnd %)] (and (not (:implicit g)) (copy-assign? g id))) (:methods (abi/cls id)))
                (let [d (:dtor (abi/cls id))] (or (nil? d) (:implicit (fnd d)))))
@@ -8699,7 +8728,7 @@
             (when-let [cn (and *on-refusal* (if implicit (:cx-node c) (:node f)))]
               (when-not (header-node? cn) (*on-refusal* (ex-info (str "codegen: " why) {:codegen/refused :virtual :cx/node cn}) cn)))
             (fail :virtual why)))))
-    (abi/update-cls! id assoc :user-ctor (boolean (seq (filter #(not (:implicit (fnd %))) (:ctors (abi/cls id)))))
+    (abi/update-cls! id assoc :user-ctor (boolean (or (:cx-ctor-dropped (abi/cls id)) (seq (filter #(not (:implicit (fnd %))) (:ctors (abi/cls id))))))
                      :user-dtor (boolean (let [d (:dtor (abi/cls id))] (and d (not (:implicit (fnd d))))))
                      ;; (what makes the class no POD for abi's layout: a constructor declared, a template's or a defaulted one too, and a
                      ;; destructor or a copy assignment the user provides, neither defaulted nor deleted where it is declared: g++;
@@ -13445,7 +13474,7 @@
         sub (fn [t] (let [t (elem t)] (when (and (not (abi/ref? t)) (abi/class? (abi/unq t))) (:id (abi/unq t)))))
         ctors #(map fnd (:ctors (abi/cls %))) methods #(map fnd (:methods (abi/cls %)))
         dtor #(some-> (:dtor (abi/cls %)) fnd)
-        moved? (fn [k] (some #(and (not (:implicit %)) (or (move-ctor? % k) (move-assign? % k))) (concat (ctors k) (methods k))))
+        moved? (fn [k] (some #(and (not (:implicit %)) (or (move-ctor? % k) (move-assign? % k))) (concat (ctors k) (methods k) (:dropped-fns (abi/cls k)))))
         ;; the members that would copy, or move, an object of the class k: a defaulted move defined as deleted is no candidate
         copies (fn [k ctor?] (if ctor? (filter #(copy-ctor? % k) (ctors k)) (filter #(copy-assign? % k) (methods k))))
         moves (fn [k ctor?] (remove #(and (or (:implicit %) (:defaulted %)) (gone? %))
@@ -13456,10 +13485,13 @@
                           (and (#{:private :protected} (:access g)) (not (:implicit g)) (:cls g) (not= id (:cls g))
                                (not (and (= :protected (:access g)) (abi/derived-from? id (:cls g))))
                                (false? (cx-access-ok? {:records (set @within)} (:cls g) (:access g) (:cls g) nil)))))
-        no-copy? (fn [k ctor?] (let [cs (copies k ctor?)] (and (seq cs) (every? dead? cs))))
+        ;; (cpp-small-loud-1225: the class's copies, or moves, all dropped by their constraints: none is left to take it)
+        dropped? (fn [k ctor? move?] (and (some #(dropped-as? k %) (if ctor? [copy-ctor? move-ctor?] [copy-assign? move-assign?]))
+                                          (not (integer? (template-for (if ctor? :ctor :assign) k {:k :class :id k :c (not move?)} (if move? :xv :lv) true)))))
+        no-copy? (fn [k ctor?] (let [cs (copies k ctor?)] (and (or (seq cs) (dropped? k ctor? false)) (every? dead? cs))))
         ;; (a move that falls to a copy takes a const one: `P(P &)` alone binds no xvalue)
         movers (fn [k ctor?] (or (seq (moves k ctor?)) (filter #(:c (:to (first (:ps (:ty %))))) (copies k ctor?))))
-        no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?))) (every? dead? ms))))
+        no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?)) (dropped? k ctor? true)) (every? dead? ms))))
         no-default? (fn [k] (let [cs (filter #(<= (count (:ps (:ty %))) (count (filter some? (:defaults %)))) (ctors k))]
                               (if (seq cs) (every? dead? cs) (and (seq (ctors k)) (empty? (:ctor-tmpls (abi/cls k))) (empty? (:inherits-ctors (abi/cls k)))))))
         ;; (cpp-implicit-move-1224: `template <class T> Tt(T &&) = delete;` beside the copy alone takes the member's move)
@@ -13536,7 +13568,7 @@
       (boolean (some #(cond (and (map? (:node %)) (:explicitlyDeleted (:node %))) false
                             (given? %) true
                             :else (or (abi/dynamic? id) (some (partial nontrivial-member? op) (class-like-members id))
-                                      (case op :copy (mutable-copied-by-template? :ctor id) :assign (mutable-copied-by-template? :assign id) :move (moved-by-template? :ctor id)
+                                      (case op :copy (or (mutable-copied-by-template? :ctor id) (copied-by-other? :ctor id)) :assign (or (mutable-copied-by-template? :assign id) (copied-by-other? :assign id)) :move (moved-by-template? :ctor id)
                                                :massign (moved-by-template? :assign id) nil)))
                      fs)))))
 
@@ -14051,6 +14083,11 @@
 
 (def ^:private ^:dynamic *ref-explicit* "cpp-ref-cast-1224: whether ref-conv-for takes explicit conversion functions, a cast's, [over.match.ref]/1.1." false)
 
+(defn- ret-cat
+  "The value category of a call whose function returns `r`, [expr.call]/13: an rvalue reference to a function type's is an lvalue
+  (cpp-small-loud-1225: o(r()) had taken o(F &&) before o(F &))."
+  [r]
+  (case (:k r) :ref :lv :rref (if (abi/fn? (abi/unq (:to r))) :lv :xv) :pr))
 (defn- ref-conv-for
   "cpp-s14: the conversion function of class `id` whose result the reference type `t` binds to directly ([dcl.init.ref]
   /5.1.2 for an lvalue reference: an lvalue of a type `t` is reference-compatible with; /5.3.2 for an rvalue reference:
@@ -14065,19 +14102,28 @@
                     :let [f (fnd fid) r (:ret (:ty f)) rt (:to r)]
                     :when (and (or *ref-explicit* (not (:explicit f))) (or (not (oc? obj-c)) (:cq f) (:cq (:ty f))) (or (not (ov? obj-c)) (:vq f))
                                (cx-refq-viable? f obj-cat)
-                               (= (if (= :ref (:k t)) :ref :rref) (:k r)))
-                    :let [same (= (arr-unq rt) (arr-unq pt))
+                               ;; (cpp-small-loud-1225, the code generator: for an rvalue one that returns no reference is a candidate too, [over.match.ref]/1:
+                               ;; the object converted decides first, `operator B()` before `operator B &&() const` for an object not const)
+                               (or (= (if (= :ref (:k t)) :ref :rref) (:k r)) (and (not (checking?)) (= :rref (:k t)) (or (not (abi/ref? r)) (abi/arith? (abi/unq pt))))))
+                    :let [rt (if (abi/ref? r) rt r) same (= (arr-unq rt) (arr-unq pt))
+                          ;; (and for a number one that gives another number, which g++ and clang++ both let the object choose, `operator long()`
+                          ;; before `operator int &&() const`, though [over.match.ref]/1 names no such candidate)
+                          other (and (not same) (not (checking?)) (= :rref (:k t)) (abi/arith? (abi/unq pt)) (abi/arith? (abi/unq rt)))
                           derived (and (not same) (class-id rt) (class-id pt) (abi/derived-from? (class-id rt) (class-id pt)))]
-                    :when (and (or same derived)
+                    :when (or other (and (or same derived)
                                (or (:c (arr-cv pt)) (not (:c (arr-cv rt))))
-                               (or (:v (arr-cv pt)) (not (:v (arr-cv rt)))))]
-                {:r (if same 0 1) :fid fid :cls (class-id rt) :tmpl (contains? tmpl fid) :cq (boolean (or (:cq f) (:cq (:ty f))))})
+                               (or (:v (arr-cv pt)) (not (:v (arr-cv rt))))))]
+                {:r (cond same 0 other 2 :else 1) :fid fid :val (or other (not (abi/ref? r)) (and same (= :rref (:k t)) (= :ref (:k r)))) :cls (class-id rt) :tmpl (contains? tmpl fid) :cq (boolean (or (:cq f) (:cq (:ty f))))})
         ;; (gate b1-1115: the first of the sorted candidates was taken, so an ambiguous binding was accepted.) X is better
         ;; than Y: an identity before a derived-to-base conversion; of two derived-to-base, the result's class nearer the
         ;; reference's ([over.ics.rank]/4.4.4); else of the same result a function before a template's specialization
         ;; ([over.match.best]/2.5) and, for a non-const object, a non-const function before a const one (/2.1, the implicit
         ;; object parameter's binding, [over.ics.rank]/3.2.6)
+        ;; (cpp-small-loud-1225, the code generator: the object's binding first of all, the results' conversions after it, /2.1 before /2.2)
+        obj (fn [x] (if (checking?) 0 (long (conv-obj-rank (fnd (:fid x)) obj-c obj-cat))))
         better? (fn [x y]
+                 (if (not= (obj x) (obj y))
+                  (< (obj x) (obj y))
                   (or (< (:r x) (:r y))
                       (and (= 1 (:r x) (:r y)) (not= (:cls x) (:cls y)) (abi/derived-from? (:cls y) (:cls x)))
                       (and (= (:r x) (:r y)) (= (:cls x) (:cls y))
@@ -14087,11 +14133,13 @@
                                     ;; conv-obj-rank's, its volatile and its value category too: `r(ff)` of r(const int &) for an F of
                                     ;; `operator int &() const volatile` beside `operator const int &() const` the second's, [over.ics.rank]/3.2.6;
                                     ;; before, an ambiguous conversion)
-                                    (if (checking?)
-                                      (and (not (oc? obj-c)) (not (:cq x)) (:cq y))
-                                      (< (long (conv-obj-rank (fnd (:fid x)) obj-c obj-cat)) (long (conv-obj-rank (fnd (:fid y)) obj-c obj-cat)))))))))
+                                    (and (checking?) (not (oc? obj-c)) (not (:cq x)) (:cq y))))))))
         best (filter (fn [x] (every? #(or (= % x) (better? x %)) cands)) cands)]
-    (cond (empty? cands) nil
+    (cond (every? :val (remove (fn [x] (some #(better? % x) cands)) cands)) ; (none, or those that take no binding, a value's: through a temporary)
+          ;; (cpp-small-loud-1225, the code generator: a const lvalue reference binds the xvalue of `operator T &&()` too, [dcl.init.ref]/5.3.2:
+          ;; `const T &r = c;` had bound a copy)
+          (when (and (not (checking?)) (= :ref (:k t)) (:c (arr-cv pt)) (not (:v (arr-cv pt))))
+            (ref-conv-for id (assoc t :k :rref) obj-c obj-cat))
           (= 1 (count best)) (:fid (first best))
           :else :ambiguous)))
 
@@ -14173,7 +14221,6 @@
                r)
              (finally (when @u (some-> abi/*unstable* (reset! true))))))))))
 
-(def ^:dynamic *no-user* false) ; inside a user-defined conversion: standard conversions only ([over.best.ics]/4)
 (def ^:dynamic *conv-tmpl-cache* nil) ; atom {[class arg-type cat value op set] bool}: a converting constructor template converts
 (defn- set-key
   "cpp-checker-four-1224: the functions and templates the overload set `e` names, for a table's key: every set has the one type, and the
@@ -14412,6 +14459,8 @@
           (and (= :ref (:k p)) (lv? e) (not (:c pt))) nil
           (and (= :ref (:k p)) (not (:c pt))) nil
           ;; a const lvalue reference or an rvalue reference to a temporary
+          ;; (cpp-small-loud-1225: but a function's, an lvalue whatever names it, [dcl.init.ref]/5.3.1, behind the lvalue reference, [over.ics.rank]/3.2.4)
+          (and (= :rref (:k p)) (= :lv (:cat e)) same (abi/fn? (abi/unq pt))) {:rank 0 :sub 1}
           (and (= :rref (:k p)) (= :lv (:cat e)) (or same derived)) nil
           ;; (queue 602, the checker: or a similar pointer type, reference-related since CWG 2352, [dcl.init.ref]/5.4.4 with
           ;; [over.ics.ref]/3: cpp0x/pr33930.C's foo (type&&) for an int* lvalue no candidate)
@@ -14443,7 +14492,9 @@
                                ;; (cpp-diff-1223, the code generator: the conversion's lvalue of the type itself binds no rvalue reference,
                                ;; [dcl.init.ref]/5.4.1: f(const int &) alone of f(int &&) beside it for an object of `operator int &`)
                                (when-not (and (:by r) (not (checking?)) (= :rref (:k p))
-                                              (let [rt (:ret (:ty (fnd (:by r))))] (and (= :ref (:k rt)) (or (= (arr-unq (:to rt)) (arr-unq pt))
+                                              (let [rt (:ret (:ty (fnd (:by r))))] (and (or (= :ref (:k rt))
+                                                                                                         ;; (cpp-small-loud-1225: nor its xvalue of more qualifiers, `operator const T &&()`)
+                                                                                                         (and (= :rref (:k rt)) (or (and (:c (arr-cv (:to rt))) (not (:c (arr-cv pt)))) (and (:v (arr-cv (:to rt))) (not (:v (arr-cv pt))))))) (or (= (arr-unq (:to rt)) (arr-unq pt))
                                                                                 (let [rc (class-id (:to rt)) pc (class-id pt)] (and rc pc (abi/derived-from? rc pc)))))))
                                  r))]
                   (cond-> (assoc r :sub (if (= :rref (:k p)) -1 (inc (long (or (:sub r) 0)))))
@@ -14504,7 +14555,7 @@
                               ;; (cpp-diff-1223, the code generator: with the conversion function and the standard conversion after it,
                               ;; [over.ics.rank]/3.3: f(int) before f(long) for an object of `operator int`)
                               :else (let [u (conv-for (class-id at) pt false (obj-q at) (gen-cat e)) rt (:ret (:ty (fnd u)))]
-                                      {:rank 3 :by u :then (ics {:op :call :ty (abi/non-ref rt) :cat (case (:k rt) :ref :lv :rref :xv :pr)} pt)})))
+                                      {:rank 3 :by u :then (ics {:op :call :ty (abi/non-ref rt) :cat (ret-cat rt)} pt)})))
       (= :fnset (:op e)) (when (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))))
                            (when-let [g (fn-matching e (:to (abi/unq pt)))]
                              (cond-> {:rank 0} (and (:nx (:ty (fnd g))) (not (:nx (:to (abi/unq pt))))) (assoc :fnptr true))))
@@ -17010,7 +17061,7 @@
       (cond
         ;; (queue 463, the checker: the trivial default constructor chosen, a user-declared defaulted one among them, kept
         ;; for its access, cx-ctor-access!, [class.access]/1 with [class.default.ctor]: `class B { B() = default; }; B b;`)
-        (:trivial f) (cond-> (if value? {:i :zero} {:i :none}) (and (checking?) (not (:implicit f))) (assoc :cx-ctor fid))
+        (:trivial f) (cond-> (if value? {:i :zero} {:i :none}) (and (or (checking?) (asks?)) (not (:implicit f))) (assoc :cx-ctor fid)) ; (cpp-small-loud-1225: where the program asks too: is_constructible of a private `D() = default;` had been true)
         (and value? (or (:implicit f) (:defaulted f))) {:i :zero-then :then {:i :ctor :fn fid :args []}}
         :else {:i :ctor :fn fid :args (call-args f [] {:scope (:scope f)})}))))))
 
@@ -17447,7 +17498,7 @@
           (do (when (or (and (= :ref (:k t)) (or (not (:c pt)) (:v pt))) (and (= :rref (:k t)) (= :lv (:cat e)))) (fail :init "cannot bind a bit-field to this reference"))
               {:i :bind-temp :init {:i :expr :e (rv e)} :ty (abi/unq pt)})
           (and (lv? e) (or same derived) (or (= :lv (:cat e)) (= :rref (:k t)) (:c pt))
-               (or (not= :rref (:k t)) (not= :lv (:cat e))))
+               (or (not= :rref (:k t)) (not= :lv (:cat e)) (abi/fn? (abi/unq pt))))
           (do ;; (queue 602, the checker: [dcl.init.ref]/5.1, a reference binds directly an lvalue that is no bit-field; a
               ;; const non-volatile lvalue reference binds a temporary, any other a bit-field not at all, GCC's "cannot bind
               ;; bit-field" -- also after overload resolution chose it, [over.ics.ref]/4: conversion/bitfield7.C's foo (s.bar)
@@ -17524,7 +17575,8 @@
           ;; prvalue's) or an lvalue for an rvalue reference binds it not (/5.4.4, /5.4.3), when each such conversion function
           ;; does so and no constructor of T1 converts: GCC's "cannot bind ...", "binding reference ... discards qualifiers";
           ;; cpp0x/rv-init1.C's `Banana &&banana2 = Enigma();`, `banana3 = Doof()`, `const int & ir2a = a;`, `int&& rri2 = X();`)
-          (and (checking?) (not *no-user*) (class-id at) (not same) (not derived) (or (= :rref (:k t)) (:c pt))
+          ;; (cpp-small-loud-1225: the code generator too, an rvalue reference to a class: `B &&` of an object of `operator const B &()` alone)
+          (and (or (checking?) (and (= :rref (:k t)) (class-id pt))) (not *no-user*) (class-id at) (not same) (not derived) (or (= :rref (:k t)) (:c pt))
                (not (abi/fn? (abi/unq pt))) (not (vector? src))
                (let [ac (class-id at) pc (class-id pt)
                      rel (fn [r] (let [u (abi/unq (abi/non-ref r))]
@@ -17537,7 +17589,9 @@
                  (and (seq cfs) (empty? (conv-tmpls ac)) (every? bad? cfs) (not (:header (abi/cls ac)))
                       (or (nil? pc)
                           (and (not (:header (abi/cls pc))) (empty? (:ctor-tmpls (abi/cls pc)))
-                               (every? #(let [g (fnd %)] (or (:implicit g) (copy-ctor? g pc) (move-ctor? g pc) (not= 1 (count (:ps (:ty g))))))
+                               (every? #(let [g (fnd %)] (or (:implicit g) (copy-ctor? g pc) (move-ctor? g pc) (not= 1 (count (:ps (:ty g))))
+                                                             ;; (cpp-small-loud-1225, the code generator: or one that does not take it)
+                                                             (and (not (checking?)) (nil? (ics e (first (:ps (:ty g))))))))
                                        (ctor-candidates pc)))))))
           (fail :init "binding reference of type '" (gcc-type-str t) "' to the result of a conversion function of '" (:name (abi/cls (class-id at))) "' (cannot bind: an lvalue for an rvalue reference, or discarding qualifiers)")
           ;; (cpp-ref-cast-2-1224: a conversion function's object of a class derived from the reference's, ref-derived-conv)
@@ -17546,7 +17600,7 @@
           (let [u (ref-derived-conv (class-id at) t (obj-q at) (gen-cat e))]
             (when (= :ambiguous u) (fail :init "reference initialization is ambiguous (two conversion functions bind it, neither better)"))
             (init-for t (method-call ctx u (if (= :pr (:cat e)) (materialize e) e) [] true) ctx :copy))
-          (or (and (:c pt) (not (and (checking?) (:v pt)))) (= :rref (:k t)))
+          (or (and (:c pt) (not (and (or (checking?) *in-requirement*) (:v pt)))) (= :rref (:k t)))
           {:i :bind-temp :init (if (and (checking?) (vector? src) (>= (long *cxx-year*) 20) (abi/class? (abi/unq pt)) (aggregate? (abi/unq pt))
                                         (not (class-id at)))
                                  ;; (cpp-decl2, the checker: a reference direct-initialized by a parenthesized expression of
@@ -19959,7 +20013,7 @@
     ;; cpp2a/consteval-memfn1.C's `s.size(-1)` whose body throws)
     (cx-immediate-eval! ctx f
       {:op :call :fn fid :obj o :args (call-args f args ctx) :virtual (and virtual-ok (:virtual f) (not (:static f)))
-       :ty (abi/non-ref (:ret (:ty f))) :cat (let [r (:ret (:ty f))] (case (:k r) :ref :lv :rref :xv :pr))}))))
+       :ty (abi/non-ref (:ret (:ty f))) :cat (ret-cat (:ret (:ty f)))}))))
 
 (defn- cx-immediate-call!
   "CP310 (b), the checker: an immediate invocation ([expr.const]/16: a call of an immediate function outside one) is a
@@ -20027,7 +20081,7 @@
     (imm-fold ctx
               (cx-immediate-eval! ctx f
                 {:op :call :fn fid :args (call-args f args ctx)
-                 :ty (abi/non-ref (:ret (:ty f))) :cat (let [r (:ret (:ty f))] (case (:k r) :ref :lv :rref :xv :pr))})
+                 :ty (abi/non-ref (:ret (:ty f))) :cat (ret-cat (:ret (:ty f)))})
               f)))
 
 (defn adl-nss
@@ -20682,7 +20736,7 @@
                       (fail :nomatch "a call through a pointer to member of " (count args) " arguments"))]
               {:op :mcall :obj (:obj callee) :m (:m callee) :fty ft
                :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (do (asked-dtor! ctx (nth (:ps ft) i)) (init-for (nth (:ps ft) i) a ctx :copy)) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
-               :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})
+               :ty (abi/non-ref (:ret ft)) :cat (ret-cat (:ret ft))})
     :fnset (let [;; (cpp-sema-rest, the checker: an explicit object member function named with no object -- no class member
                  ;; access and no implicit (*this) of the class or a class derived from it, [class.mfct.non.static]/2 (C++23
                  ;; [expr.prim.id.general]/2) -- has no object parameter's argument, [over.call.func]/3: GCC's "cannot call member
@@ -20892,7 +20946,7 @@
        ;; (cpp-abi-2-1224, a7ac's review: an argument through the ellipsis as call-args passes it, ellipsis-init, for the code
        ;; generator: a class had crashed it, "value: nil", and a float had not been promoted to double)
        :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (do (asked-dtor! ctx (nth (:ps ft) i)) (init-for (nth (:ps ft) i) a ctx :copy)) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
-       :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})))
+       :ty (abi/non-ref (:ret ft)) :cat (ret-cat (:ret ft))})))
 
 (defn analyze-call [ctx callee args]
   (binding [*block-defaults* (:block-defaults callee)] (analyze-call* ctx callee args)))
@@ -27604,10 +27658,14 @@
     "SwitchStmt" (let [c (block-ctx ctx) ks (vec (:inner n))
                        [init ks] (if (:hasInit n) [(first ks) (subvec ks 1)] [nil ks])
                        _ (when (:hasVar n) (cx-decomp-condition! c (first ks) :switch))
-                       _ (when (:hasVar n) (fail :stmt "a switch condition's declaration"))
                        ;; (fault-classes-1223: before the condition, which names what it declares ([stmt.switch]/7): analyzed after
                        ;; it, `switch (int s = 2; s)` read and wrote an outer s without a word)
                        init (when init (stmt c init))
+                       ;; (cpp-small-loud-1225: a declaration as the condition, [stmt.pre]/4, an if's: [the declaration, its variable, the body])
+                       [cvar ks] (if (:hasVar n) [(first ks) (subvec ks 1)] [nil ks])
+                       cvar-s (when cvar (stmt c cvar))
+                       ks (if (and cvar (nil? (get-in (first ks) [:referencedDecl :name])))
+                            (assoc-in ks [0 :referencedDecl] {:name (or (:name (first (kids cvar))) (fail :stmt "a switch condition's structured binding"))}) ks)
                        e (rv (let [x (analyze c (first ks))] (binding [*scalar-integral* true] (class->scalar c x)))) ; (cpp-checker-cond-1224: [stmt.switch]/2, an integral or enumeration type's conversion)
                        ;; (queue 602, the checker: [stmt.switch]/2, a condition of class type is contextually implicitly converted
                        ;; to an integral or enumeration type: no explicit conversion function takes part, cpp0x/explicit3.C's
@@ -27620,7 +27678,7 @@
                        body (stmt (assoc (block-ctx c) :cx-switch (let [u (abi/unq (:ty e))] (if (and (abi/enum? u) (:scoped (abi/enm (:id u)))) u pt))) (second ks))
                        _ (when-not (checking?)
                            (when-let [w (overlapping-case (switch-labels body))] (fail :stmt w)))]
-                   {:s :block :items (vec (concat (when init [init])
+                   {:s :block :items (vec (concat (when init [init]) (when cvar-s [cvar-s])
                                                   [{:s :switch :e (convert-scalar e pt false) :ty pt :body body}]))})
     ;; (cpp-silent-1224: GNU's case range `case LO ... HI:`, the parser's [LO HI STMT], :hi its upper bound; before, HI was taken
     ;; for the statement and the statement dropped -- the GCC 15.2 manual's "Case Ranges", every value from LO to HI)

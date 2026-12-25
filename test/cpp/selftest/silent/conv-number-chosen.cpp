@@ -1,0 +1,7 @@
+// A reference to a number: a conversion function that gives another number is chosen when it takes the object better.
+extern "C" int printf(const char *, ...); struct N { int i = 5; long l = 29; };
+struct A : N { operator int &&() const { return static_cast<int &&>(const_cast<int &>(i)); } operator long() { return l; } }; struct B : N { operator int &&() const { return static_cast<int &&>(const_cast<int &>(i)); } operator long() const { return l; } };
+struct C : N { operator int &&() const { return static_cast<int &&>(const_cast<int &>(i)); } operator long &() { return l; } }; struct D : N { operator long() const { return l; } operator short() const { return 7; } operator char() { return 8; } }; struct E : N { operator int &&() { return static_cast<int &&>(i); } operator long() const { return l; } }; struct F : N { operator int &() const { return const_cast<int &>(i); } operator long() { return l; } }; struct G : N { operator int &&() const { return static_cast<int &&>(const_cast<int &>(i)); } operator int &() { return i = 6; } }; struct H : N { operator int &&() const { return static_cast<int &&>(const_cast<int &>(i)); } operator double() { return 2.5; } operator bool() const { return true; } };
+int f(const int &x) { return x; } int v(int x) { return x; }
+#define T(X) { X x; const X c; const int &i = x; const int &j = c; printf("%d %d %d %d %d %d ", i, j, f(x), f(c), v(x), v(c)); }
+int main() { T(A) T(B) T(C) T(E) T(F) T(G) T(H) D d; const int &i = d; printf("%d %d\n", i, f(d)); }
