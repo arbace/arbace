@@ -28710,15 +28710,15 @@ the flat `loop`, `scf.if` the flat `when`; only `cf`'s blocks and an early exit 
 |---|---|
 | `func` | a `func.func` with a body a static function, one without a body an external name (the runner's library, musl); `call`, `call_indirect`, `constant`, `return` |
 | `cf` | blocks as labels; `br`, `cond_br`, `switch` as jumps, block arguments as copies made in parallel; `assert` the message and `abort` |
-| `scf` | `for`, `while`, `if`, `parallel` (the points in order, one after another) with `reduce`, `execute_region`, `index_switch` |
-| `affine` | `for`, `load`, `store`, `apply`, `min`, `max`: their maps as index arithmetic |
+| `scf` | `for`, `while`, `if`, `parallel` (the points in order, one after another) with `reduce`, `execute_region`, `index_switch`; `forall` as `parallel` (ForallLowering), its shared outputs on tensors written in place by `in_parallel`'s `tensor.parallel_insert_slice` (as one-shot bufferization leaves it; mlir-ops-1225) |
+| `affine` | `for`, `load`, `store`, `apply`, `min`, `max`, `vector_load`, `vector_store`: their maps as index arithmetic; `if`, its set's constraints compares joined by and; `parallel` without reductions as `scf.parallel` (with reductions refused, `op:affine.parallel`); `prefetch` nothing (mlir-ops-1225) |
 | `arith`, `index`, `math` | §10's integer, float and conversion operations; `math`'s functions musl's |
 | `memref` | the descriptor's parts as scalars (§35.4) |
 | `vector` | a vector value as its lanes in row-major order in frame memory, each operation one scalar operation a lane |
 | `tensor`, `bufferization` | a tensor of a dense layout as an immutable buffer of the identity layout, each operation giving a new one (§35.4, MLF-4): `empty`, `extract`, `insert`, `from_elements`, `splat`, `generate`, the slices, the reshapes, `pad`, `concat`, `cast`, `dim`; `alloc_tensor`, `to_tensor`, `to_buffer`, `materialize_in_destination`, `clone` |
-| `linalg` | on memrefs and tensors: `generic`, `reduce`, `map`, `fill`, `copy`, `transpose`, `broadcast`, `index`, the named contractions, convolutions and poolings by their maps, `pack`, `unpack`: a nest of loops, the payload's region inline |
+| `linalg` | on memrefs and tensors: `generic`, `reduce`, `map`, `fill`, `copy`, `transpose`, `broadcast`, `index`, the named contractions, convolutions and poolings by their maps, `pack`, `unpack`, the YAML's elementwise ops (`add`, `sub`, `mul`, `div`, `div_unsigned`, `max`, `min`, `powf`, `select`, `exp`, `log`, `abs`, `ceil`, `floor`, `negf`, `reciprocal`, `round`, `sqrt`, `rsqrt`, `square`, `tanh`, `erf`) as `generic` of identity maps (mlir-ops-1225): a nest of loops, the payload's region inline |
 | `complex` | two lanes: `create`, `re`, `im`, `add`, `sub`, `neg`, `conj`, `eq`, `neq`; `mul`, `div`, `abs` and the elementary functions as `-convert-complex-to-standard` lowers them, for f32 and f64; the rest refused by name |
-| `llvm` | the few the standard dialects' tests mix in: constants, `load`, `store`, integer and float arithmetic, `call`, branches, the vector reductions, `intr.stepvector`, `intr.matrix.*`, `insertvalue` on a memref's descriptor, and an `llvm.func` whose types are integers, floats, vectors and pointers (one with variable arguments is refused): a function of LLVM's own features is LLVM IR, whose path is §13's |
+| `llvm` | the few the standard dialects' tests mix in: constants, `load`, `store`, `alloca` (the frame's, zeroed; mlir-ops-1225), integer and float arithmetic, `call`, branches, the vector reductions, `intr.stepvector`, `intr.matrix.*`, `insertvalue` on a memref's descriptor, and an `llvm.func` whose types are integers, floats, vectors and pointers (one with variable arguments is refused; `llvm.mlir.global` at the module's level refused `llvm`): a function of LLVM's own features is LLVM IR, whose path is §13's |
 | `sparse_tensor` | a tensor with an encoding as a pointer to its storage, the operations as loops over the stored entries, a structured operation on one as a kernel (§35.8); refused: `iterate`, `coiterate` and the sparsifier's own inner operations (`expand`, `compress`, ...) |
 | `async`, `gpu`, `tosa` | refused by the dialect's name |
 | `transform` | a schedule beside the payload is skipped (MLF-6) |
@@ -28749,15 +28749,18 @@ files (mlir/ods.edn) give each operation lowered, with what is done with it: rea
 for one of six reasons it names (fast-math leave, a promise about poison, a hint, a name, implied by the others, the streaming
 mode). The hold is double. At run time (`guard!`) each attribute an operation carries is looked up after the operation is lowered:
 one the table does not have (a discardable one too) or has as refused is refused by name (`attr`), and one it has as read that no
-code read is refused as well. Statically, `mlir-flat attrs` compares the table with mlir/ods.edn and with the operations the
+code read is refused as well. A discardable attribute named for a dialect MLIR does not have (`my.attr`, on an operation, a
+function, an argument or the module) is dropped, as MLIR carries it and no pass reads it (`attrs/foreign?`, the dialects of
+mlir/ods.edn, held to it by `mlir-flat attrs`; mlir-ops-1225); one named for a dialect MLIR has stays held. Statically, `mlir-flat attrs` compares the table with mlir/ods.edn and with the operations the
 lowering registers, both ways, so that a new operation, or a new attribute at a new pin, fails until it has its row.
 
 ### 35.4 memref
 
 A ranked memref's value is its descriptor taken apart: the allocated pointer, the aligned pointer, the offset, the sizes and the
 strides, each a slot or, where the operation or the type fixes it, a constant. An element's address is
-`aligned + (offset + sum(index * stride)) * size`. The layouts taken are the identity and `strided<...>`; an affine map layout
-is refused (`layout`). The parts are written as MLIR's C descriptor (`{T*, T*, intptr_t, intptr_t[N], intptr_t[N]}`) only where
+`aligned + (offset + sum(index * stride)) * size`. The layouts taken are the identity, `strided<...>` and an affine map that is strided,
+its offset and strides its constant term and coefficients, a symbol's dynamic (getStridesAndOffset: one result, a sum of
+dimensions times constants or symbols; mlir-ops-1225); any other affine map layout is refused (`layout`). The parts are written as MLIR's C descriptor (`{T*, T*, intptr_t, intptr_t[N], intptr_t[N]}`) only where
 C sees them: the argument of a function with `llvm.emit_c_interface`, and an unranked memref, whose value is its rank and the
 address of such a descriptor.
 
