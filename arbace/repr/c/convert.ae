@@ -870,20 +870,27 @@
         [k t]
         (when (selection? (g x :PostfixExpression)) (recur (g x :PostfixExpression) (inc k)))))))
 
-(defn- unkept-define?
-  "Whether the last #define of `nm` before the main file's offset `po` is one the print has no place for ((cx :unplaced): inside a
-  struct's or union's member list, a declaration or an expression): there `nm` is no macro when the print is read again."
-  [^String nm ^long po]
-  (when-let [^HashSet un (cx :unplaced)]
-    (when-let [^java.util.TreeMap t (some-> ^HashMap (cx :fn-macros) (.get nm))]
-      (when-let [e (.lowerEntry t (Long/valueOf po))] (.contains un (.getKey e))))))
+(defn- last-event
+  "The last #define or #undef of `nm` before the main file's offset `po` ((cx :events), macro-events: {:off :kind :ids :placed}): of
+  the source, or with `placed` of the print, which keeps the placed ones alone."
+  [^String nm ^long po placed]
+  (when-let [^java.util.TreeMap t (some-> ^HashMap (cx :events) (.get nm))]
+    (loop [e (.lowerEntry t (Long/valueOf po))]
+      (when e
+        (let [v (.getValue e)]
+          (if (or (not placed) (:placed v)) v (recur (.lowerEntry t (.getKey e)))))))))
+
+(defn- print-macro?
+  "Whether `nm` at the main file's offset `po` is an object-like macro (or, before a parenthesis, a function-like one) where the
+  :lines print is read again."
+  [nm po paren?]
+  (case (:kind (last-event nm po true)) :object true :function (boolean paren?) false))
 
 (defn- self-named?
-  "Whether the main file's member name `t` came from the expansion of a macro of its own name (painted: it stays a name), its
-  #define one the print keeps: printed as the expansion, read again where the #define stands, it would expand again."
+  "Whether the main file's member name `t` came from an expansion (painted, it stays a name) and is a macro's name in the print:
+  printed as the expansion, it would expand again."
   [t]
-  (when-let [m (when (instance? PTok t) (.-m ^PTok t))]
-    (when-let [nt (:name m)] (and (= (.-src ^PTok t) (.-src ^Tok nt)) (not (unkept-define? (.-src ^PTok t) (.-po ^PTok t)))))))
+  (and (instance? PTok t) (some? (.-m ^PTok t)) (print-macro? (.-src ^PTok t) (.-po ^PTok t) false)))
 
 (defn- field-marks
   "The metadata of a path of member names (`ts`, a designation's or an offsetof's: each name's token, nil an index): :c/dmacro
@@ -900,7 +907,7 @@
                                   (if-let [s (macro-run (.-seq ^PTok t) (.-seq ^PTok tj))] [j s] (recur (inc j))))))]
             (recur (inc (long j)) (assoc dm i [j text]) bad)
             (recur (inc i) dm (or bad (when (self-named? t)
-                                        (str "the member " (tsrc t) " came from an expansion of its own name that no invocation spells")))))
+                                        (str "the member " (tsrc t) " came from an expansion that no invocation spells, and is a macro's name")))))
           (recur (inc i) dm bad))
         (cond-> nil (seq dm) (assoc :c/dmacro dm) bad (assoc :c/unprintable bad))))))
 
@@ -911,7 +918,7 @@
   (if-let [mm (member-macro n)]
     {:c/mmacro mm}
     (when (self-named? (g n :Token2))
-      {:c/unprintable (str "the member " (tsrc (g n :Token2)) " came from an expansion of its own name that no invocation spells")})))
+      {:c/unprintable (str "the member " (tsrc (g n :Token2)) " came from an expansion that no invocation spells, and is a macro's name")})))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Attributes (§5.6): a vector of C23 attributes and GNU specifiers (__attribute__ attr...)
@@ -2893,18 +2900,54 @@
         (when-let [b (.floorEntry bodies (Long/valueOf d))]
           (< d (long (.getValue b))))))))
 
+(defn- macro-events
+  "c-print-macros-1225: the main file's executed #define and #undef lines (the layer's), a name -> TreeMap offset -> {:off :kind
+  (:object, :function, :undef) :ids (the names in its body) :placed (whether the print has a place for it: `placed-offs`)}."
+  [layer main-name placed-offs]
+  (let [m (HashMap.)]
+    (doseq [e layer
+            :when (and (= (:file e) main-name) (#{"define" "undef"} (:directive e)) (:off e))
+            :let [t (str (:text e))
+                  [all nm paren] (re-find #"^#\s*(?:define|undef)\s+([A-Za-z_$][A-Za-z0-9_$]*)(\()?" t)]
+            :when nm]
+      (let [^java.util.TreeMap tm (or (.get m nm) (let [t (java.util.TreeMap.)] (.put m nm t) t))]
+        (.put tm (Long/valueOf (long (:off e)))
+              {:off (:off e) :kind (cond (= "undef" (:directive e)) :undef paren :function :else :object)
+               :ids (when (= "define" (:directive e)) (distinct (re-seq #"[A-Za-z_$][A-Za-z0-9_$]*" (subs t (count all)))))
+               :placed (contains? placed-offs (:off e))})))
+    m))
+
 (defn- unkept!
-  "c-print-macros-1225: queue 540c's rule for every #define the print has no place for, those inside a declaration or an expression
-  too (`= / #define y b.y / { .y = 1 }`), once place-directives! has placed the others (`placed-offs`): (cx :unplaced) their
-  offsets, and the invocations that name one left out of the groups, printed expanded. An invocation with directives among its
-  arguments keeps its group (its text holds them)."
-  [^HashMap groups placed-offs]
-  (let [un (HashSet.)]
-    (doseq [^java.util.TreeMap t (vals (cx :fn-macros)) off (.keySet t) :when (not (contains? placed-offs off))] (.add un off))
-    (when-not (.isEmpty un)
-      (binding [*cx* (assoc *cx* :unplaced un)]
-        (doseq [[k gr] (vec groups) :when (and (not (:dirs gr)) (some #(unkept-define? % (:po gr)) (:names gr)))] (.remove groups k))))
-    un))
+  "c-print-macros-1225: queue 540c's rule for every #define and #undef the print has no place for, those inside a declaration or an
+  expression too (`= / #define y b.y / { .y = 1 }`), once place-directives! has placed the others ((cx :events)). An invocation
+  that reaches such a name, by its own tokens, by the macros its expansion came from or by the bodies of the macros it names, is
+  left out of the groups: printed expanded. One with directives among its arguments keeps its group (its text holds them).
+  The names no print of theirs can keep, printed as they are where the print still has a #define of them (a name after an #undef
+  without a place, a name of an invocation left out): (cx :expands), their offsets, for the item's :c/unprintable."
+  [^HashMap groups]
+  (let [out (java.util.TreeMap.)
+        ^HashMap events (cx :events)
+        ts (first (cx :tree-toks))
+        n (count ts)
+        next-paren? (fn [^long i] (and (< (inc i) n) (= "(" (.-src ^PTok (ts (inc i))))))]
+    (when (some (fn [^java.util.TreeMap t] (some #(not (:placed %)) (.values t))) (vals events))
+      (let [reaches? (fn [names po]
+                       (loop [q (seq names) seen #{}]
+                         (when q
+                           (let [nm (first q) q (next q)]
+                             (if (seen nm)
+                               (recur q seen)
+                               (let [e (last-event nm po false)]
+                                 (if (and e (not (:placed e))) true (recur (seq (concat (:ids e) q)) (conj seen nm)))))))))]
+        (doseq [[k {:keys [po from to names dirs]}] (vec groups)
+                :when (and (not dirs) (reaches? names po))]
+          (.remove groups k)
+          (doseq [i (range from to) :let [^PTok t (ts i)] :when (print-macro? (.-src t) po (next-paren? i))]
+            (.put out (Long/valueOf (long po)) (.-src t))))
+        (doseq [i (first (cx :plain)) :let [^PTok t (ts i) po (.-po t)]]
+          (when (and (not (:placed (last-event (.-src t) po false) true)) (print-macro? (.-src t) po (next-paren? i)))
+            (.put out (Long/valueOf po) (.-src t))))))
+    out))
 
 (defn- compute-groups!
   "The invocations' token groups of the main file: (cx :groups) maps a group's first sequence number to
@@ -2936,6 +2979,8 @@
         ;; the directive line a token is on (its offset), nil off one
         dline (fn [^long po] (when-let [e (.floorEntry ^java.util.TreeMap dls (Long/valueOf po))] (when (< po (long (.getValue e))) (.getKey e))))
         groups (HashMap.)
+        plain (ArrayList.)
+        _ (.add ^ArrayList (cx :plain) plain)
         ts (vec all-toks)
         _ (.add ^ArrayList (cx :tree-toks) ts)
         cnt (count ts)]
@@ -2945,6 +2990,8 @@
               po (.-po t)
               j (loop [j (inc i)] (if (and (< j cnt) (= (.-po ^PTok (ts j)) po)) (recur (inc j)) j))
               k (- j i)]
+          ;; a name of the source as it stands that some line of the file defines (unkept!'s)
+          (when (and (= k 1) (some-> ^HashMap (cx :fn-macros) (.containsKey (.-src t))) (src-at po (.-src t))) (.add plain i))
           (when (and (or (> k 1) (not (src-at po (.-src t))))
                      ;; an expansion holding __COUNTER__'s value is printed expanded: the invocation would count again
                      (not (some (fn [x] (when-let [m (.-m ^PTok x)] (= "__COUNTER__" (.-src ^Tok (:name m)))))
@@ -2999,8 +3046,9 @@
                                    ;; member list) would not expand in the print: the invocation is printed expanded
                                    (not (some (fn [^Tok x] (and (= (.-ch x) :IDENTIFIER) (dropped-define? bodies (.-src x) po))) toks)))
                           (.put groups (.-seq t) {:max (.-seq ^PTok (ts (dec j)))
-                                                  :po po :dirs dirs? ; unkept!'s
-                                                  :names (into [] (comp (filter #(= (.-ch ^Tok %) :IDENTIFIER)) (map #(.-src ^Tok %))) toks)
+                                                  :po po :dirs dirs? :from i :to j ; unkept!'s
+                                                  :names (into (set (keep (fn [x] (when-let [m (.-m ^PTok x)] (some-> ^Tok (:name m) .-src))) (subvec ts i j)))
+                                                               (comp (filter #(= (.-ch ^Tok %) :IDENTIFIER)) (map #(.-src ^Tok %))) toks)
                                                   ;; the next token's (CS82 (b): a run of groups over a concatenated literal)
                                                   :next (when (< j cnt) (.-seq ^PTok (ts j)))
                                                   :text (str (when line? (str "\n#line " ln " /*arbace*/\n")) (group-text toks dline nls))})))))))))
@@ -3156,7 +3204,7 @@
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
                       :fn-macros (macro-table (:layer r) main-name) :kept (:kept r) :kept-done (HashSet.) :typedefs (atom {}) :signed-typedefs (atom #{}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
-                      :macro-spans (java.util.TreeMap.) :invocations (java.util.TreeMap.) :tree-toks (ArrayList.)
+                      :macro-spans (java.util.TreeMap.) :invocations (java.util.TreeMap.) :tree-toks (ArrayList.) :plain (ArrayList.)
                       :span-dirs (ArrayList.)
                       :unit-of-off unit-of-off :line-starts (line-starts main-bytes) :elems (IdentityHashMap.) :list-items (IdentityHashMap.) :dir-lines (atom nil)
                       ;; CS290 (a): the re-entered copy's pragmas, [seq [text ...]] in seq order (the parser's :pragmas), placed by
@@ -3274,8 +3322,9 @@
                                        (not (contains? placed-offs (:off e))))]
                       (refuse :pragma-operator (str "_Pragma (\"" (pragma-operator-text e) "\") where the forms hold no place for it"
                                                     " (a macro's expansion, or inside a declaration)")))]
+              (binding [*cx* (if groups (assoc *cx* :events (macro-events (:layer r) main-name placed-offs)) *cx*)]
               (binding [*cx* (assoc *cx* :placed placed
-                                    :unplaced (when groups (unkept! groups placed-offs))
+                                    :expands (when groups (unkept! groups))
                                     ;; D342-1 (a): the offsets of the main file's #include lines placed between a list's elements
                                     ;; or a body's items (straddles?)
                                     :placed-incs (let [t (java.util.TreeSet.)]
@@ -3318,13 +3367,23 @@
                                  (reset! part-until j)
                                  (vec (cons (addm (first fs) {:c/macro-stmt t}) (map #(addm % {:c/macro-part true}) (rest fs)))))
                                (<= i (long @part-until)) (mapv #(addm % {:c/macro-part true}) fs)
-                               :else fs)]
+                               :else fs)
+                          ;; c-print-macros-1225: a name the print cannot keep (unkept!'s): the item's :lines print refused by name
+                          x (when-let [^java.util.TreeMap t (cx :expands)]
+                              (when (and (seq fs) (has-main? ed) (not (.isEmpty t)))
+                                (when-let [e (.ceilingEntry t (Long/valueOf (long (min-po ed))))]
+                                  (when (<= (long (.getKey e)) (long (max-end ed))) (.getValue e)))))
+                          fs (if x
+                               (into [(addm (first fs) {:c/unprintable (str "the name " x " stands after an #undef, or a #define, inside a declaration, which"
+                                                                           " the print does not keep, and is a macro's name there")})]
+                                     (rest fs))
+                               fs)]
                       (doseq [f fs] (.add out f))
                       (when (seq fs) (.add items [(min-po ed) (first fs)]))))
                   (doseq [[off df] (placed-at :top (count main-eds))] (.add out df) (.add items [off df]))
                   (macro-directives!)
                   (kept-left! (:tree r))
-                  {:forms (vec out) :units (into {} units) :items (vec items)})))))))
+                  {:forms (vec out) :units (into {} units) :items (vec items)}))))))))
     (catch arbace.lang.ExceptionInfo e
       (cond
         (:c/refuse (ex-data e)) {:refused (:c/refuse (ex-data e)) :message (ex-message e)}
