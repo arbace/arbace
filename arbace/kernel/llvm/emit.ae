@@ -20,6 +20,7 @@
   (:require [arbace.string :as str]
             [arbace.kernel :as k]
             [arbace.kernel.llvm :as kl]
+            [arbace.c.bridge :as bridge]
             [arbace.cpp.lower :as lower])
   (:import (java.util ArrayList HashMap HashSet)))
 
@@ -156,6 +157,31 @@
       offs
       (let [[s a] (size-align (first ts)) a (if packed 1 a) off (* a (quot (+ off a -1) a))]
         (recur (next ts) (+ off s) (conj offs off))))))
+
+(defn- leaves-of
+  "The scalar parts of the type t from the offset off, [KIND OFFSET SIZE] each, as arbace.c.bridge/classes takes them."
+  [t ^long off]
+  (let [r (resolve-t t) n (long (first (size-align t)))]
+    (cond
+      (vec-t? t) (if (= n 16) [[:x off 16]] (let [et (vec-et t) z (long (first (size-align et)))] (vec (mapcat #(leaves-of et (+ off (* (long %) z))) (range (vec-n t))))))
+      (not (agg? t)) [(cond (= r 'float) [:e off 4] (= r 'double) [:f off 8] (= r 'half) [:f off 2] (ptr-t? t) [:i off 8]
+                            (int-bits t) (cond (<= n 8) [:i off n] (= n 16) [:i2 off 16] :else [:m off 1])
+                            :else [:m off 1])]
+      (= 'array (first r)) (let [et (nth r 2) z (long (first (size-align et)))] (vec (mapcat #(leaves-of et (+ off (* (long %) z))) (range (nth r 1)))))
+      :else (vec (mapcat (fn [ft o] (leaves-of ft (+ off (long o)))) (rest r) (struct-offs (rest r) (= 'packed (first r))))))))
+
+(defn- abi-of
+  "The shape (arbace.c.bridge's) of a declared or defined function's form, when it takes or gives back an aggregate that registers may
+  hold, else nil."
+  [[_ _ rt ps]]
+  (let [bv (fn [p] (some #(when (and (seq? %) (= :byval (first %))) (second %)) p))
+        sh (fn [t] (cond (= t 'void) "v" (= t 'float) "e"
+                         (or (agg? t) (vec-t? t)) (let [n (long (first (size-align t)))] (str "m" n (if (> n 16) "M" (bridge/classes (leaves-of t 0) n))))
+                         (or (ptr-t? t) (some-> (int-bits t) long (<= 64))) "i"
+                         (= 'double t) "f" :else "w"))
+        ps (remove #{'&} ps)]
+    (when (or (agg? rt) (vec-t? rt) (some (fn [p] (or (bv p) (agg? (first p)) (vec-t? (first p)))) ps))
+      (bridge/shape (sh rt) (map (fn [p] (if-let [t (bv p)] (str "m" (first (size-align t)) "M") (sh (first p)))) ps)))))
 
 (def ^:private two64 (.shiftLeft BigInteger/ONE 64))
 
@@ -859,13 +885,22 @@
         (when-not (and w (<= (long w) 64)) (no :const "the constant " (pr-str v)))
         (int-binop h w (opnd a t1) (opnd b t1))))))
 
+(defn- vec-as-bytes? "Whether the vector type t's value is its memory's bytes, held as an aggregate's are." [t]
+  (and (vec-t? t) (vec-mem-same? t) (= (vsize t) (long (first (size-align t))))))
+
+(defn- vec-passed?
+  "Whether a call passes and returns the vector type t here, as the aggregate of its lanes (mixed-ordinary-1225: clang's
+  `<2 x float>` of a C struct of floats): one of at most 16 bytes whose value has its memory's layout."
+  [t]
+  (and (vec-as-bytes? t) (<= (vsize t) 16)))
+
 (defn- arg-node [[t & more]]
   (let [v (last more)]
     (if-let [bt (byval-type more)]
       ;; byval (queue 800): the pointee's bytes passed as an aggregate is, the callee's copy (the lowering's: a C struct by
       ;; value)
       (list 'am (opnd v t) (first (size-align bt)))
-      (do (when (vec-t? t) (no :vector "a vector argument"))
+      (do (when (and (vec-t? t) (not (vec-passed? t))) (no :vector "a vector argument"))
           (case (kind t)
             :f (list 'af (opnd v t))
             :w (list 'aw (opnd v t))
@@ -1626,7 +1661,7 @@
                  (let [[t & more] (nth args vi)] (assoc as vi (list 'ai (list 'ld "p" (list 'adds (opnd (last more) t) '(i 8) 1)))))
                  as)]
         (cond
-          (and (not= rt 'void) (agg? rt))
+          (and (not= rt 'void) (or (agg? rt) (and (vec-t? rt) (vec-passed? rt))))
           ;; an aggregate result: the callee copies it to the caller's place (ci's sret, its frame offset)
           (let [[_ off] (if res (slot res) (new-place! rt))] [(list 'x (list 'ei (list 'call cn as 1 off)))])
           :else
@@ -1775,11 +1810,11 @@
       fence [(list 'x (list 'fence (if (= "singlethread" (:syncscope o)) "signal" (atomic-order (second x)))))]
       extractvalue (let [[[t a] & is] (rest x) [off ft] (field-at t is) p (opnd a t)
                          addr (if (zero? (long off)) p (list 'adds p (list 'i off) 1))]
-                     (setv (if (agg? ft) addr (load-node ft addr))))
+                     (setv (if (or (agg? ft) (vec-as-bytes? ft)) addr (load-node ft addr))))
       insertvalue (let [[[t a] [vt v] & is] (rest x) [off] (field-at t is) [_ roff n] (slot res)
                         dst (if (zero? (long off)) (list 'fp roff) (list 'fp (+ (long roff) (long off))))]
                     [(if (zero-sym? a) (list 'x (list 'ei (list 'zero (list 'fp roff) n))) (set-stmt res (opnd a t)))
-                     (if (agg? vt)
+                     (if (or (agg? vt) (vec-as-bytes? vt))
                        (list 'x (list 'ei (list 'copy dst (opnd v vt) (first (size-align vt)))))
                        (store-stmt vt dst (opnd v vt)))])
       cmpxchg (let [[pv [vt c] [_ nv] so fo] (rest x) w (int-bits vt) [_ roff] (if res (slot res) (new-place! (list 'struct vt 'i1)))]
@@ -1821,7 +1856,7 @@
                   [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))]
                   [])
                 (if (= (second x) 'void) ['(ret)]
-                    (let [t (second x) _ (when (vec-t? t) (no :vector "a vector result")) v (opnd (nth x 2) t)]
+                    (let [t (second x) _ (when (and (vec-t? t) (not (vec-passed? t))) (no :vector "a vector result")) v (opnd (nth x 2) t)]
                       (case (kind t)
                         :m [(list 'ret (list 'retm v 0 (first (size-align t))))]
                         :f [(list 'ret (list 'retf v))]
@@ -2224,8 +2259,9 @@
                                 (let [g (if (vector? p) (peek p) p) pn (when (global-ref? g) (gname g))]
                                   (when-not (*personalities* pn)
                                     (no :personality "the personality " (pr-str p)))))
-                              {:k key :weak weak
-                               :item (or-absent :function s (fn [] (when-let [w (get *left-out* s)] (no :left-out w)) (item #(code-cmd f (fn-ref s)))) (fn [c why] (item #(absent-cmd f s (fn-ref s) c why))))})))
+                              (conj {:k key :weak weak}
+                               (when-let [a (abi-of f)] [:abi a])
+                               [:item (or-absent :function s (fn [] (when-let [w (get *left-out* s)] (no :left-out w)) (item #(code-cmd f (fn-ref s)))) (fn [c why] (item #(absent-cmd f s (fn-ref s) c why))))]))))
                 pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
                                         (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref "cx$uncaught")) []))])))
                 wrapper (fn [{nm :name s :fn}]
@@ -2254,12 +2290,16 @@
                                              (list 'code id 4 0 0 0 0 '[(pi 0) (pi 1) (pi 2)]
                                                    (list 'do [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
                                                               (pend-check)
-                                                              '(ret (reti (il 3)))]))))}))]
+                                                              '(ret (reti (il 3)))]))))}))
+                ;; the shapes of the external functions it names (arbace.c.bridge)
+                shapes (let [by (into {} (for [[_ {:keys [kind key form]}] globals :when (and (= :fn kind) (string? key) form (#{'llvm/declare 'llvm/define} (first form)))] [key form]))]
+                         (vec (for [[l [k _]] (map-indexed vector (:fns *fr*)) :let [f (by k) a (when f (abi-of f))] :when a] [l a])))]
             ;; an external name is keyed by its symbol, the asm name, as C's builder keys it by its asm label (680b1a8fba)
             ;; the metadata's :extern-weak: the symbols the module declares extern_weak, which a link need not define
             (with-meta
               (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
                                  :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
+                (seq shapes) (assoc :abis shapes)
                 (seq (:weak-fns *fr*)) (assoc :weak-fns (vec (:weak-fns *fr*)))
                 (seq cdtors) (assoc :cdtors cdtors))
               {:extern-weak (set (for [[_ {:keys [key extern-weak]}] globals :when extern-weak] key))})))))))

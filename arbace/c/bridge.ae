@@ -1,0 +1,308 @@
+(ns arbace.c.bridge
+  "A call between two units whose declarations pass an aggregate of at most 16 bytes in other shapes (mixed-ordinary-1225,
+  built as recommended by main, 2026-12-25, not ruled by the user; doc/c/SPEC.md §13.2, \"A call between two shapes of one
+  aggregate\"). ci's call pairs arguments with parameters by their position (go/arbace/ci's Call), and each unit says such an
+  aggregate in its own way: C's builder one argument of its bytes, clang's IR its registers' parts one by one (a struct of three
+  floats `<2 x float>, float`), rustc's IR one value of two parts (`{ double, float }`, 16 bytes). x86-64's psABI (§3.2.3) gives
+  all of them the same registers, in the same order. So the link puts between a caller and the definition it takes, where their
+  shapes differ, a function that takes the arguments as the caller passes them and calls the definition as it takes them.
+
+  A function's shape as its unit declares it (arbace.c.build's abi-of, arbace.kernel.llvm.emit's): [RET [PARAM ...]], each
+  \"v\" (none), \"i\" (an integer or a pointer of at most 8 bytes), \"f\" (a double), \"e\" (a float), \"w\" (wider: an i128, an x87
+  value) or \"mNC\", an aggregate of N bytes whose eightbytes have the classes C: a letter an eightbyte (i INTEGER, f SSE, e SSE
+  holding one float and nothing else), \"M\" memory (more than 16 bytes, a member off its alignment, an x87 one), \"X\" one
+  register of 16 bytes (a vector's). A unit records one (a fragment's :abis, a definition's candidate's :abi) only for a function
+  that returns an aggregate or takes one that registers may hold; the shape of the other side is then read off its nodes."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- m-size "The bytes of a shape \"mNC\", else nil." [s] (when-let [[_ n] (re-matches #"m(\d+)(.*)" (str s))] (Long/parseLong n)))
+(defn- m-classes [s] (peek (re-matches #"m(\d+)(.*)" (str s))))
+(defn- in-memory? "An aggregate the psABI passes in memory." [s] (= "M" (m-classes s)))
+(defn- hidden?
+  "Whether a result of the shape s comes back in registers and yet through a hidden address here (ci's sret): the address is no
+  argument of the psABI's. One in memory is (its address in rdi), as IR's sret parameter says."
+  [s]
+  (boolean (and (m-size s) (not (in-memory? s)))))
+
+;; ---------------------------------------------------------------------------------------------
+;; An aggregate's classes, by its leaves
+
+(defn classes
+  "The classes of an aggregate of n bytes, up to 16, whose scalar parts are leaves, [KIND OFFSET SIZE] each: KIND :i, :f, :e (a float), :i2
+  (an i128), :x (a vector of 16 bytes), :m (one the psABI passes in memory). \"M\" too for a shape not described here: an eightbyte of
+  padding alone, a vector of 16 bytes beside something else."
+  [leaves ^long n]
+  (let [whole (fn [^long b] (some (fn [[c off]] (or (= b (quot (long off) 8)) (= c :i2))) leaves))]
+    (cond
+      (= n 0) ""
+      (some (fn [[c off sz]] (or (= c :m) (and (pos? (long sz)) (not (zero? (rem (long off) (long (min 16 (long sz))))))))) leaves) "M"
+      (some #(= :x (first %)) leaves) (if (= 1 (count leaves)) "X" "M")
+      (not (every? whole (range (quot (+ n 7) 8)))) "M"
+      :else (apply str (for [b (range (quot (+ n 7) 8))
+                             :let [cs (set (for [[c off] leaves :when (or (= b (quot (long off) 8)) (= c :i2))] [c (rem (long off) 8)]))]]
+                         (cond (some #(#{:i :i2} (first %)) cs) "i" (= cs #{[:e 0]}) "e" :else "f"))))))
+
+(defn shape "A shape of the return's and the parameters' (\"mNC\" or a scalar's letter), or nil when no parameter is an aggregate that registers may hold and
+  the return none at all." [ret params]
+  (let [small? (fn [s] (when-let [n (m-size s)] (<= (long n) 16)))]
+    (when (or (m-size ret) (some small? params)) [ret (vec params)])))
+
+;; ---------------------------------------------------------------------------------------------
+;; The shapes, read off the nodes
+
+(defn- arg-shape [decl a]
+  (case (first a)
+    ai "i"
+    af (or decl "f?")                        ; (a float or a double, which its node does not say)
+    aw "w"
+    am (let [n (long (nth a 2))] (if (= n (m-size decl)) decl (str "m" n (if (> n 16) "M" "?"))))
+    "?"))
+
+(defn- call-shape
+  "What a call node passes and takes back, by the unit's own declaration abi (nil: none recorded): {:ret SHAPE :args [SHAPE ...]},
+  an address of memory for a result an argument."
+  [[op _ args & [sret]] abi]
+  (let [[ret ps] abi
+        ret (cond sret (or ret "m0M") (= op 'fcall) (or ret "f?") (= op 'wcall) "w" (= op 'ecall) "v" :else "i")
+        as (vec (map-indexed (fn [i a] (arg-shape (get ps i) a)) args))]
+    ;; :address: the caller reads the result at the address the call gives, which a void definition (IR's sret parameter's) does not
+    (if (and sret (not (hidden? ret))) {:ret "v" :args (into ["i"] as) :address true} {:ret ret :args as})))
+
+(defn- param-shape [decl p]
+  (case (first p)
+    pi "i"
+    pf (if (= 1 (nth p 2)) "e" "f")
+    pw "w"
+    pm (let [ty (nth p 2) n (long (nth p 3))]
+         (cond (= ty "") (if (= n (m-size decl)) decl (str "m" n (if (> n 16) "M" "?"))) (= ty "f32") "e" (= ty "f64") "f" :else "i"))
+    "?"))
+
+(defn- head-of
+  "A code command's text read up to its body: [NI NF FRAME VARIADIC RETF32 PARAMS]."
+  [^String text]
+  (let [r (java.io.PushbackReader. (java.io.StringReader. (subs text (inc (.indexOf text "(code ")))))]
+    (when-not (neg? (.indexOf text "(code ")) (read r) (read r) (vec (repeatedly 6 #(read r))))))
+
+(defn- def-shape
+  "What a definition takes and gives back: {:ret SHAPE-OR-NIL :args [SHAPE ...] :variadic B :wide [TY ...]}, :ret nil for a scalar one
+  the record does not say."
+  [c]
+  (when-let [[_ _ _ va rf ps] (some-> (:text (:item c)) head-of)]
+    (let [[ret dps] (:abi c)
+          hid (hidden? ret) ps (if hid (rest ps) ps)
+          ;; a result in memory: its address the first parameter, which the record does not count
+          dps (if (and ret (m-size ret) (not hid)) (into ["i"] dps) dps)]
+      {:ret (cond (and ret (m-size ret) (not hid)) "v" ret ret (= 1 rf) "e" :else nil)
+       :args (vec (map-indexed (fn [i p] (param-shape (get dps i) p)) ps))
+       :wide (vec (for [p ps] (when (= 'pw (first p)) (nth p 2))))
+       :address (boolean (and ret (m-size ret) (not hid)))
+       :variadic (= 1 va)})))
+
+(defn- alike? "Two shapes the engines pair as they stand." [a b]
+  (let [k (fn [s] (cond (m-size s) (m-size s) (#{"f" "e" "f?"} s) :f :else s))]
+    (= (k a) (k b))))
+
+(defn- agree? [call d]
+  (and (= (hidden? (:ret call)) (hidden? (:ret d)))
+       (or (not (:address call)) (:address d))
+       (or (not (hidden? (:ret call))) (= (m-size (:ret call)) (m-size (:ret d))))
+       (or (not (or (some m-size (:args call)) (some m-size (:args d))))
+           (and (or (= (count (:args call)) (count (:args d))) (and (:variadic d) (> (count (:args call)) (count (:args d)))))
+                (every? true? (map alike? (:args call) (:args d)))))))
+
+(defn- taken-alike?
+  "Whether a unit that declares a function as abi (nil: with no aggregate in registers) and takes its address may call it through the
+  pointer as d takes it. A declaration without a prototype says its result alone."
+  [abi d]
+  (if-let [[ret ps] abi]
+    (let [far (and (m-size ret) (in-memory? ret)) as (if far (into ["i"] ps) ps)]
+      (agree? {:ret (if far "v" ret) :address far :args (if (and (empty? ps) (seq (:args d))) (:args d) as)} d))
+    (not (or (hidden? (:ret d)) (some hidden? (:args d))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; The function between
+
+(defn- words
+  "The eightbytes a parameter's shape takes, a letter each: i, f, e, w (two), and an aggregate in memory's M ones."
+  [s]
+  (cond (= s "w") ["w" "w"]
+        (in-memory? s) (vec (repeat (quot (+ (long (m-size s)) 7) 8) (str "M" (m-size s))))
+        (= "X" (m-classes s)) ["X" "X"]
+        (= 0 (m-size s)) []
+        (m-size s) (mapv str (m-classes s))
+        :else [s]))
+
+(defn- same-word? [a b] (or (= a b) (and (#{"f" "e"} a) (#{"f" "e"} b)) (and (= #{a b} #{"i" "w"}))))
+
+(defn- places "Each of the shapes' place, in eightbytes." [ss] (vec (reductions + 0 (map #(count (words %)) ss))))
+
+(defn- refuse [nm call d why]
+  (let [say (fn [{:keys [ret args]}] (str "(" (str/join " " args) ") -> " (or ret "a scalar or nothing")))]
+    (throw (ex-info (str "ci link: " nm " is called as " (say call) " and defined as " (say d) ": " why) {:ci/refused :abi}))))
+
+(defn- between
+  "The function between a call of the shape `call` and the definition d of the function nm: its code command (its own number ?f0, the
+  definition's ?f1), at sig, the definition's integer widths (arbace.c.build/fn-sig)."
+  [nm call d sig]
+  (let [dw (vec (mapcat words (:args d)))
+        ;; a scalar the caller's unit does not record is a float where the definition takes one float in the register, else a double
+        call (update call :args (fn [as] (vec (map (fn [s p] (if (= s "f?") (if (= "e" (get dw p)) "e" "f") s)) as (places as)))))
+        cw (vec (mapcat words (:args call)))
+        _ (cond (:variadic d) (refuse nm call d "no conversion before a variable argument list")
+                (some #{"?"} (concat cw dw)) (refuse nm call d "an aggregate its unit does not describe")
+                (not (and (= (count cw) (count dw)) (every? identity (map same-word? cw dw)))) (refuse nm call d "no register holds the one as the other"))
+        cp (places (:args call)) dp (places (:args d))
+        n (* 8 (count cw)) back n                    ; the arguments' eightbytes, then the result's two
+        given (:address call)                        ; the first word is the hidden address, given back
+        c-hid (hidden? (:ret call)) d-hid (hidden? (:ret d))
+        rw (fn [s] (if (hidden? s) (words s) [s]))
+        at (fn [o] (list 'fp o))
+        ps (concat (when c-hid ['(pi 0)])
+                   (map-indexed (fn [i s] (let [o (* 8 (long (cp i)))]
+                                            (cond (m-size s) (list 'pm o "" (m-size s))
+                                                  (= s "w") (list 'pw o (or (some (fn [[p w]] (when (= p (cp i)) w)) (map vector dp (:wide d))) "u128"))
+                                                  (= s "i") (list 'pm o "i64" 8)
+                                                  (= s "e") (list 'pm o "f32" 8)
+                                                  ;; a double the definition takes as a float's register is one's bits
+                                                  :else (list 'pm o "f64" 8))))
+                                (:args call)))
+        off (if c-hid 1 0)
+        args (vec (map-indexed (fn [i s] (let [o (* 8 (long (dp i))) w (get-in sig [1 (- (long i) (count (when (:address d) [1])))])]
+                                           (cond (m-size s) (list 'am (at o) (m-size s))
+                                                 (= s "w") (list 'aw (list 'wld (nth (:wide d) i) (at o)))
+                                                 (= s "i") (list 'ai (let [v (list 'ld "i64" (at o))] (if (#{"i8" "u8" "i16" "u16" "i32" "u32"} w) (list 'cv w v) v)))
+                                                 (= s "e") (list 'af (list 'fld "f32" (at o)))
+                                                 :else (list 'af (list 'fld "f64" (at o))))))
+                               (:args d)))
+        f '(fnref ?f1)
+        cr (:ret call) crw (rw cr)
+        ;; the definition's result into the frame at `back`, its registers' bytes
+        drw (when d-hid (rw (:ret d)))
+        _ (when (and d-hid (not c-hid) (not= cr "v"))
+            (when-not (and (= 1 (count drw)) (same-word? (first drw) (if (= cr "f?") "f" cr))) (refuse nm call d "no register holds the one as the other")))
+        _ (when (and d-hid c-hid (not (and (= (count drw) (count crw)) (every? identity (map same-word? crw drw))))) (refuse nm call d "no register holds the one as the other"))
+        _ (when (and c-hid (not d-hid))
+            (when-not (or (<= (count crw) 1) (= cr "m16ii")) (refuse nm call d "no register holds the one as the other")))
+        e1 (first crw)
+        take-it (cond d-hid (list 'ei (list 'call f args 1 back))
+                      c-hid (cond (nil? e1) (list 'ecall f args)
+                                  (#{"f" "e"} e1) (list 'ef (list 'fst (if (= "e" e1) "f32" "f64") (at back) (list 'fcall f args)))
+                                  (= 2 (count crw)) (list 'ew (list 'wst "u128" (at back) (list 'wcall f args)))
+                                  :else (list 'ei (list 'st "i64" (at back) (list 'call f args))))
+                      :else nil)
+        give (cond given '(ret (reti (ld "i64" (fp 0))))
+                   c-hid (list 'ret (list 'retm (at back) 0 (m-size cr)))
+                   (= cr "v") nil
+                   d-hid (if (= cr "i") (list 'ret (list 'reti (list 'ld "i64" (at back))))
+                             (list 'ret (list 'retf (list 'fld (if (= "e" (first drw)) "f32" "f64") (at back)))))
+                   (= cr "i") (list 'ret (list 'reti (list 'call f args)))
+                   (= cr "w") (list 'ret (list 'retw (list 'wcall f args)))
+                   :else (list 'ret (list 'retf (list 'fcall f args))))]
+    (list 'code '?f0 off 0 (* 16 (quot (+ n 16 15) 16)) 0 0 (vec ps)
+          (list 'do (vec (concat ;; what an aggregate shorter than its registers leaves of them is zero
+                                 (when (or c-hid d-hid) [(list 'x (list 'ei (list 'zero (at back) 16)))])
+                                 (when take-it [(list 'x take-it)])
+                                 (when (and (= cr "v") (not take-it)) [(list 'x (list 'ecall f args))])
+                                 (when give [give])))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; The link
+
+(defn- calls
+  "The calls of the fragment's function L in the item's text s: [START-OF-?fL NODE] each."
+  [^String s l]
+  (let [m (re-matcher (re-pattern (str "\\((?:|f|w|e)call \\(fnref (\\?f" l ")\\) ")) s)]
+    (loop [out []]
+      (if (.find m)
+        (recur (conj out [(.start m 1) (read (java.io.PushbackReader. (java.io.StringReader. (subs s (.start m)))))]))
+        out))))
+
+(defn- pr-node ^String [x] (binding [*print-length* nil *print-level* nil] (pr-str x)))
+
+(defn- definition
+  "The definition the link takes for the name k among defs ({NAME [[FRAGMENT CANDIDATE] ...]}): a strong one over a weak one, the first of
+  each, an alias's its target's in its own unit; nil for one that is no C function (a native, a file-scope asm's) or none."
+  [frags defs k]
+  (when-let [cs (seq (get defs k))]
+    (loop [[i c] (or (first (remove #(:weak (second %)) cs)) (first cs)) n 0]
+      (cond (and (:alias c) (< n 8)) (let [t (:k (:te c))] (if-let [c2 (first (filter #(= t (:k %)) (:fcands (nth frags i))))] (recur [i c2] (inc n)) nil))
+            (:alias c) nil
+            :else [i c]))))
+
+(defn bridged
+  "[FRAGMENTS OWN]: the link's fragments with a function between each call and the definition the link takes for it, where the two pass an
+  aggregate in other shapes: the caller's fragment names the function between, and one fragment more, the program's own (own),
+  holds them. The fragments as they are when none does. A pair of shapes that no register reconciles is refused by its name."
+  [frags own]
+  (let [frags (vec frags)
+        apart (= "apart" (System/getenv "CI_SHAPES_MUTANT")) ; the controls' fault: each call and its definition as they stand
+        names (into #{} (concat (for [fr frags [l _] (:abis fr) :let [k (first ((:fns fr) l))] :when (string? k)] k)
+                                (for [fr frags c (:fcands fr) :when (and (:abi c) (string? (:k c)))] (:k c))))]
+    (if (or apart (empty? names))
+      [frags own]
+      (let [defs (reduce (fn [m [i c]] (if (contains? names (:k c)) (update m (:k c) (fnil conj []) [i c]) m)) {}
+                         (for [[i fr] (map-indexed vector frags) c (:fcands fr)] [i c]))
+            shape (memoize (fn [k] (when-let [[i c] (definition frags defs k)] (when-let [d (def-shape c)] [i c d]))))
+            made (atom (array-map))           ; [NAME CALL-SHAPE] -> [KEY COMMAND]
+            put (fn [k call c d]
+                  (or (first (get @made [k call]))
+                      (let [kk (str k "$abi" (count @made))] (swap! made assoc [k call] [kk (between k call d (:sig c))]) kk)))
+            fix (fn [i fr]
+                  (let [abis (into {} (:abis fr))
+                        ;; the names this fragment calls whose definition another one holds, or its own unit says otherwise
+                        ls (for [[l [k _]] (map-indexed vector (:fns fr))
+                                 :when (contains? names k)
+                                 :let [[j c d] (shape k)]
+                                 :when (and d (not= i j) (not (and (get abis l) (= (get abis l) (:abi c)))))]
+                             [l k c d])]
+                    (reduce
+                     (fn [fr [l k c d]]
+                       ;; a call through a pointer names no function: which shape it passes the link cannot tell, so none is guessed
+                       (when (and (not (taken-alike? (get abis l) d))
+                                  (some (fn [c] (some-> ^String (:text (:item c)) (.contains (str "(fa ?f" l ")")))) (concat (:fcands fr) (:objs fr))))
+                         (refuse k (if-let [[ret ps] (get abis l)] {:ret ret :args ps} {:args ["no struct in registers"]}) d
+                                 "its address is taken, and a call through a pointer says no shape"))
+                       (reduce
+                        (fn [fr j]
+                          (let [it (:item (nth (:fcands fr) j)) ^String s (:text it)]
+                            (if (or (nil? s) (neg? (.indexOf s (str "(fnref ?f" l ") "))))
+                              fr
+                              (let [cs (for [[at node] (calls s l) :let [sh (call-shape node (get abis l))] :when (not (agree? sh d))] [at node (put k sh c d)])]
+                                (if (empty? cs)
+                                  fr
+                                  (let [;; each function between a number of its own in this fragment
+                                        ks (distinct (map peek cs))
+                                        fns (reduce (fn [fs kk] (if (some #(= [kk kk] %) fs) fs (conj fs [kk kk]))) (:fns fr) ks)
+                                        num (fn [kk] (first (keep-indexed (fn [n e] (when (= e [kk kk]) n)) fns)))
+                                        ph (str "?f" l)
+                                        [out end] (reduce (fn [[^StringBuilder sb from] [at _ kk]]
+                                                            (.append sb s (int from) (int at)) (.append sb (str "?f" (num kk)))
+                                                            [sb (+ (long at) (count ph))])
+                                                          [(StringBuilder.) 0] cs)
+                                        text (str (.append ^StringBuilder out s (int end) (count s)))
+                                        ;; the widths the link decides at these calls (:convs) are the function between's, which takes and gives 64 bits
+                                        cvs (into {} (for [[at node kk] cs
+                                                           y (concat (for [a (nth node 2) :when (and (= 'ai (first a)) (seq? (second a)) (= 'cv (first (second a))))] (second (second a)))
+                                                                     (when-let [[_ y] (re-find #"\(cv (\?y\d+) \((?:|f|w|e)call \(fnref $" (subs s 0 at))] [y]))
+                                                           :let [[_ n] (re-matches #"\?y(\d+)" (str y))] :when n]
+                                                       [(Long/parseLong n) (num kk)]))]
+                                    (cond-> (assoc fr :fns fns :fcands (assoc-in (vec (:fcands fr)) [j :item]
+                                                                                (assoc it :text text :ev (into (vec (:ev it)) (for [kk ks] [:f (num kk)])))))
+                                      (seq cvs) (update :convs (fn [v] (reduce (fn [v [n l2]] (assoc-in v [n 0] l2)) (vec v) cvs))))))))))
+                        fr (range (count (:fcands fr)))))
+                     fr ls)))
+            out (vec (map-indexed fix frags))]
+        (if (empty? @made)
+          [frags own]
+          (let [n (count frags)
+                fr (for [[[k _] [kk cmd]] @made] [k kk cmd])
+                fns (vec (distinct (mapcat (fn [[k kk _]] [[kk kk] [k k]]) fr)))
+                num (fn [k] (first (keep-indexed (fn [i e] (when (= e [k k]) i)) fns)))]
+            [(conj out {:fns fns :sts [] :objs []
+                        :fcands (vec (for [[k kk cmd] fr :let [a (num kk) b (num k)]]
+                                       {:k kk :weak false :sig ["i64" []]
+                                        :item {:ev [[:f a] [:f b]]
+                                               :text (str/replace (pr-node cmd) #"\?f([01])\b" (fn [[_ x]] (str "?f" (if (= x "0") a b))))}}))})
+             (when own (fn [i] (or (= i n) (own i))))]))))))

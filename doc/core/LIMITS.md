@@ -317,6 +317,7 @@ every floating operation (§12.4).
 | a value the other side cannot hold: OCaml's 63 bits, JavaScript's 2^53, a NaN's payload | stops: "no Number of js's holds it exactly" and kin | §53.2 | bin/core-kernel bound-sample | batch 12-22 |
 | types without a form: an option of an option in JavaScript and Python; Haskell's lists of chars and tuples of more than 4; a handle inside a function's type | refused when the program is checked | §36.19, §53.2 | test/core/bound/bdiff | batch 12-22 |
 | a cycle through two languages' own handles | other: never collected | §36.4 | test/core/bound/duo.expect | batch 12-22 |
+| a struct of at most 16 bytes passed by value in a call through a pointer, between C's units and LLVM's (C++, Rust) | **silent**: wrong values, or a stop at a bad address, when a callback written in one is called by the other; refused by name at the link where a unit takes the address of the other's function | c/SPEC.md §13.2 | test/c/call-types/shape-fa.refused (the refusal alone) | built as recommended by main 12-25, not ruled |
 
 ## 17. What the reading found
 

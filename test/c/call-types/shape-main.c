@@ -1,0 +1,1 @@
+int printf(const char *, ...); void c_drives(void); void rust_drives(double *); int main(void) { double o[12]; c_drives(); rust_drives(o); for (int i = 0; i < 12; i++) printf("%g ", o[i]); printf("\n"); }

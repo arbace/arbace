@@ -12,7 +12,8 @@
   PARAMS BODY), (init STMT), (start LIBC MAIN) or (entry MAIN). Floating constants are their bits as a
   long. `program-text` prints one for tools/cirun; arbace.c.repl hands the same data to
   arbace.lang.CInterp."
-  (:require [arbace.c.check :as chk]
+  (:require [arbace.c.bridge :as bridge]
+            [arbace.c.check :as chk]
             [arbace.string :as str])
   (:import (java.util ArrayList HashMap IdentityHashMap) (java.math BigInteger)))
 
@@ -33,7 +34,7 @@
 (defmacro ^:private with-types [& body]
   `(binding [chk/*cx* (merge {:ldouble-size 16} *cfg*)] ~@body))
 
-(declare type-class place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
+(declare type-class place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape open-array?)
 
 (defn- refuse [cls & msg]
   (throw (ex-info (apply str msg) {:ci/refused cls})))
@@ -145,6 +146,7 @@
    :anon (atom 0)             ; anon-static's count outside an item
    :entries (HashMap.)
    :convs (ArrayList.)        ; N -> [L SLOT DECLARED]: a call's width the link decides (call-conv, ?yN)
+   :abis (java.util.TreeMap.) ; L -> a function's shape (abi-of), when it has an aggregate registers may hold
    :weak-fns (java.util.HashSet.)}) ; the Ls of the weak functions whose address is taken (fn-addr)
 
 (defn- item-ref!
@@ -1432,10 +1434,46 @@
   (when-let [what (when-let [^IdentityHashMap m (:results u)] (.get m chk/unsupported-key))]
     (refuse :by-design what " (SPEC §14)")))
 
+(defn- leaves-of
+  "The scalar parts of a type from the offset off, [KIND OFFSET SIZE] each, as arbace.c.bridge/classes takes them."
+  [t ^long off]
+  (let [t (under t)
+        bits (fn [m] (let [b (+ (* 8 (+ off (long (:off m)))) (long (or (:bitoff m) 0)))]
+                       (when (:name m) [[:i (quot b 8) 0] [:i (quot (+ b (dec (max 1 (long (:bits m))))) 8) 0]])))]
+    (case (:k t)
+      (:struct :union) (vec (mapcat (fn [m] (if (:bits m) (bits m) (leaves-of (:t m) (+ off (long (or (:off m) 0)))))) (.get ^HashMap (:rec t) :members)))
+      (:array :vector) (if (and (= :vector (:k t)) (= 16 (size-of t)))
+                         [[:x off 16]]
+                         (let [sz (size-of (:of t)) n (quot (if (open-array? t) 0 (size-of t)) (max 1 sz))]
+                           (vec (mapcat #(leaves-of (:of t) (+ off (* (long %) sz))) (range n)))))
+      :complex (into (leaves-of (:of t) off) (leaves-of (:of t) (+ off (size-of (:of t)))))
+      [(case (kind t)
+         :f [(if (f32? t) :e :f) off (size-of t)]
+         :i [:i off (size-of t)]
+         :w (if (and (chk/int-type? t) (= 16 (size-of t))) [:i2 off 16] [:m off 16])
+         [:m off 1])])))
+
+(defn abi-of
+  "A function type's shape (arbace.c.bridge's), when it takes or gives back an aggregate that registers may hold, else nil."
+  [ft]
+  (let [ft (under ft)
+        whole? (fn [t] (let [t (under t)] (or (not (#{:struct :union} (:k t))) (.get ^HashMap (:rec t) :complete))))
+        sh (fn [t] (let [t (under t)]
+                     (case (kind t)
+                       :v "v" :i "i" :f (if (f32? t) "e" "f") :w "w"
+                       :m (let [n (size-of t)] (str "m" n (if (> n 16) "M" (bridge/classes (leaves-of t 0) n)))))))]
+    (when (= :fn (:k ft))
+      (let [ts (cons (:ret ft) (:params ft))]
+        (when (and (some #(= :m (kind %)) ts) (every? whole? ts) (not-any? var-size? ts))
+          (bridge/shape (sh (:ret ft)) (map sh (:params ft))))))))
+
 (defn- fn-ref [e]
   (if-let [nf (nested-of e)]
     (fn-id (:key nf) (:name nf))
-    (fn-id (global-key e) (sym-name e))))
+    (let [id (fn-id (global-key e) (sym-name e))]
+      (when-let [a (when (and (:frag *p*) (string? (global-key e)) (= :fn (:kind e))) (abi-of (:t e)))]
+        (.put ^java.util.TreeMap (:abis *p*) (Long/parseLong (subs (name id) 2)) a))
+      id)))
 
 (defn- body-key
   "The key of the body the unit's own definition of the function e has: its symbol's, the unit's alone for an always_inline function
@@ -7139,8 +7177,9 @@
   "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key). 2 since queue 854's fix round: an item's
   [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
   destructors (unit-cdtors). 4 since ci-call-types-1223: :convs, the widths a call between units holds (call-conv), and a
-  function candidate's :sig (fn-sig)."
-  4)
+  function candidate's :sig (fn-sig). 5 since mixed-ordinary-1225: :abis and a candidate's :abi, the shapes of functions with
+  an aggregate by value (abi-of)."
+  5)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -7645,6 +7684,7 @@
                                 {:k (global-key e) :weak (weak-entry? e) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
                               (let [k (body-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
                                 (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) (fn-sig (:t e)))}
+                                  (when (= :fn (:kind e)) (abi-of (:t e))) (assoc :abi (abi-of (:t e)))
                                   (> (long (or (:dalign e) 0)) 16) (assoc :align (:dalign e))
                                   (decl-section e (chk/decl-meta d)) (assoc :section (decl-section e (chk/decl-meta d)))
                                   (or (contains? inl (global-key e)) (contains? lazy k)) (assoc :inline true)
@@ -7657,6 +7697,7 @@
                             {:k (if e (global-key e) (:name af)) :weak (:weak af) :item (frag-item #(mcode-cmd af e))})))]
         (cond-> {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}
           (pos? (.size ^ArrayList (:convs *p*))) (assoc :convs (vec (:convs *p*)))
+          (pos? (.size ^java.util.TreeMap (:abis *p*))) (assoc :abis (vec (for [[l a] (:abis *p*)] [l a])))
           (seq (:weak-fns *p*)) (assoc :weak-fns (vec (sort (:weak-fns *p*))))
           (seq cdtors) (assoc :cdtors cdtors))))))
 
@@ -7909,7 +7950,7 @@
   the program refers to weakly and does not define."
   ^String [frags & {:keys [libc-start prune roots own pulled weak]}]
   (binding [*p* (new-prog)]
-    (let [frags (vec frags)
+    (let [[frags own] (bridge/bridged frags own)
           rk (fn [i k] (if (and (vector? k) (= :self (first k))) [i (second k)] k))
           fmaps (mapv #(object-array (count (:fns %))) frags)
           smaps (mapv #(object-array (count (:sts %))) frags)
