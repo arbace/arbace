@@ -332,6 +332,25 @@
           (emit! (list 'fn id nm))
           id)))))
 
+(def ^:dynamic *by-name*
+  "Is the program one its host calls by name (bin/ci nodes --by-name: the C libraries of pyi and Bun, go/arbace/clib)? Then the link
+  writes its function aliases' names too (alias-names!)."
+  false)
+
+(defn- alias-names!
+  "Item 281 made a function alias its target, and with that its name left the program: musl's malloc is a weak alias of
+  default_malloc, so a host that asked for `malloc` found nothing (clib-names-1225). In a *by-name* program each external function
+  alias the link took is written once more at the end, (fn N NAME) (fnalias N TARGET), by name. No code of the program refers to N,
+  so `&alias == &f` holds in C, and the loader's table of names holds the target itself (go/arbace/ci's load)."
+  []
+  (when *by-name*
+    (let [^HashMap fs (:fns *p*) ^ArrayList names (:fn-names *p*)]
+      (doseq [k (sort (filter string? (keys (:fn-alias *p*)))) :let [id (.get fs (first (fn-target k k)))] :when id]
+        (let [n (+ (long (:nf *numbers* 0)) (.size names))]
+          (.add names k)
+          (emit! (list 'fn n k))
+          (emit! (list 'fnalias n id)))))))
+
 (defn- ro-code
   "A static's RO field: 1 read-only, 2 thread-local (go/arbace/ci's thread.go: each thread its own bytes), 0 else."
   [ro]
@@ -8219,6 +8238,7 @@
                                [[:f (if-let [te (:te c)] (rk (:u c) (:k te)) (:alias c))]]
                                (item-refs frags rk (:u c) (:item c)))}))
        #(.containsKey chosen %))
+      (alias-names!)
       (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start
@@ -8401,6 +8421,7 @@
       (let [^ArrayList inits (:inits *p*) clear (init-flags inits @asks)]
         (doseq [k (init-schedule inits (:out *p*) (:aliases *p*))] (emit! (.get inits (int k))))
         (when clear (emit! clear)))
+      (alias-names!)
       (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start

@@ -330,7 +330,10 @@ and one address, so `&alias == &f`, as gcc's and LLVM's alias names its target's
 `build-program-direct`) choose the functions before anything takes an id, then resolve an alias's key to its target's,
 through a chain of aliases (`fn-target`), wherever an id is taken: a call, an address in code or in a static initializer,
 the constructors' arrays, `main`. The alias has no function of its own and the text no `fnalias` (before, it had its own id,
-so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first); a target no unit defines keeps its
+so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias came first). A program its host calls by name
+(`bin/ci nodes --by-name`: pyi's and Bun's C libraries, go/arbace/clib) also holds the names of the external aliases the link
+took, each `(fn N NAME)` and `(fnalias N TARGET)` at its end, which no code of it refers to; the loader's table gives the name
+the target itself (clib-names-1225: musl's `malloc` is a weak alias, and without its name every library lost it). A target no unit defines keeps its
 `(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
 (`alias IDX TARGET 0`), and a thread-local object's alias has its target's own index, no `alias` line (doc/core/SPEC.md §12.19;
 test/c/run/tls-alias.c). Rows in test/c/judge/884-run/ (`alias-*`).

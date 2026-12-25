@@ -6,6 +6,7 @@
   bin/ci check on ci-run's ptr-sub-unsigned.c with a stand-in cirun). Each test names the finding of the review it covers."
   (:require [arbace.test :refer :all]
             [arbace.c.dg :as dg]
+            [arbace.c.build :as build]
             [arbace.c.run :as run]
             [arbace.c.repl :as repl]
             [arbace.repr.c :as rc]
@@ -4520,6 +4521,28 @@
           (let [[l d] (links us (str/starts-with? nm "musl: "))]
             (is (= want (answer (str i o ".nodes") l sym)) (str nm ", " o))
             (is (= l d) (str nm ", " o ": the two links differ"))))))))
+
+(deftest alias-names
+  ;; clib-names-1225: a program its host calls by name (arbace.c.build/*by-name*, bin/ci nodes --by-name) holds each external alias's
+  ;; name once more at its end, a fnalias of the target, and nothing else moves; both links write it alike; an ordinary program has none
+  (let [h (host/load-host "test/c/host")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-alias-names")
+        _ (put-files w {"a.c" (str "int target (void) { return 7; }\nint other (void) __attribute__ ((weak, alias (\"target\")));\n"
+                                   "int again (void) __attribute__ ((alias (\"other\")));\nstatic int hid (void) { return 1; }\n"
+                                   "static int hid2 (void) __attribute__ ((alias (\"hid\")));\n"
+                                   "int main (void) { return other () == 7 && other == target && again == target && hid2 () == 1 ? 0 : 1; }\n")})
+        u (run/read-unit h ["-std=gnu23"] w "a.c")
+        link (fn [named] (binding [build/*by-name* named] (build/link-text [(build/unit-fragment u)] :own (constantly true))))
+        direct (fn [named] (binding [build/*by-name* named] (build/program-text (build/build-program-direct [u]))))
+        [plain named] [(link false) (link true)]
+        added (remove (set (str/split-lines plain)) (str/split-lines named))
+        id (fn [n] (second (re-find (re-pattern (str "(?m)^\\(fn (\\d+) \"" n "\"\\)$")) named)))]
+    (is (= :ok (:status u)) (:message u))
+    (is (not (re-find #"fnalias|\"other\"|\"again\"" plain)))
+    (is (= [(str "(fn " (id "again") " \"again\")") (str "(fnalias " (id "again") " " (id "target") ")")
+            (str "(fn " (id "other") " \"other\")") (str "(fnalias " (id "other") " " (id "target") ")")] added))
+    (is (= plain (str/join "" (map #(str % "\n") (remove (set added) (str/split-lines named))))))
+    (is (= [plain named] [(direct false) (direct true)]))))
 
 (deftest link-884-run
   ;; queue 885 (884's run/, gcc's answers; after-tags 295 and 296, 884's y's): each program read, linked with musl under its id (C's

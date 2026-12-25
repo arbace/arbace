@@ -73,7 +73,7 @@ nodes_into() {
   incs=(-I"$rdir" -I"$rsrc")
   for f in $includes; do incs+=(-I"$rsrc/$f"); done
   (cd "$root" && ARBACE_PATH_FIRST=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 \
-    "$root/bin/ci" nodes $cflags "${incs[@]}" -o "$out/$lib.nodes" "${files[@]}") > "$out/nodes.log" 2>&1 \
+    "$root/bin/ci" nodes --by-name $cflags "${incs[@]}" -o "$out/$lib.nodes" "${files[@]}") > "$out/nodes.log" 2>&1 \
     || { grep -v '^Reflection\|^Auto-boxing\|recur arg' "$out/nodes.log" >&2; die "ci's builder refused $lib"; }
   rm -rf "$out/src"
   echo "$k" > "$out/nodes.key"
