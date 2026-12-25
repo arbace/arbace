@@ -1,5 +1,5 @@
 // b225 (rust-small-consts-1225; rustc: a constant expression depends on a generic parameter): a length by a parameter's constant
-// expect: failed ?
+// expect: failed mono: an array's length
 #![no_std]
 #![no_main]
 #![allow(warnings)]

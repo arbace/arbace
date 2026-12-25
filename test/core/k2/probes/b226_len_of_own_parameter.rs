@@ -1,5 +1,5 @@
 // b226 (rust-small-consts-1225; rustc: the same): by the impl's own constant
-// expect: failed ?
+// expect: failed mono: an array's length
 #![no_std]
 #![no_main]
 #![allow(warnings)]

@@ -1,6 +1,6 @@
 // b222 (rust-small-consts-1225; rustc's output): an array's length by another item's `len()`
 // expect: ready
-// expect: prints 4 7 3 20 4 6 9 13 4 4  |
+// expect: prints 4 7 3 20 4 6 9 13 4 4 |
 #![no_std]
 #![no_main]
 #![allow(warnings)]
@@ -17,5 +17,5 @@ fn g<const J: usize>(x: [u8; J]) -> usize { J }
 #[unsafe(no_mangle)]
 pub extern "C" fn main(c: i32, _v: *const *const u8) -> i32 {
     p(T.len() as i64); p(T[c as usize] as i64); p(TB.len() as i64); p(core::mem::size_of::<S>() as i64); p(E::B as i64); p(m::Z.len() as i64); p(m::Z[5] as i64);
-    p(f([0; 6]) as i64); p(g::<{ K.len() }>([0; 4]) as i64); p(g::<N>([1; 4]) as i64); 0
+    p(f([0; 6]) as i64); p(g::<{ K.len() }>([0; 4]) as i64); p(g::<N>([1; 4]) as i64); unsafe { printf(c"\n".as_ptr() as *const u8); } 0
 }
