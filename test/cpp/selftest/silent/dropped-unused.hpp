@@ -1,0 +1,5 @@
+// a header whose X(T), a type for g++ and clang++, the code generator can not fold: the declarations that name it are dropped
+extern "C" int printf(const char*,...);template<class T,int N>struct Ar{T a[N];};template<class A,class T>struct Sel{using t=T;};
+#define WW Ar<int,[]{int s=0;for(int i=0;i<3;i++)s+=i;return s;}()>
+#define X(T) Sel<WW,T>::t
+typedef char T;struct Ct{int x=1;Ct(X(int) q=0){x=2;}~Ct();};struct Op{Op&operator=(X(const Op&)o){return *this;}};struct Fl{X(int) w;};struct Bv{virtual int f(int){return 1;}};struct Ov:Bv{int f(X(int))override{return 2;}int g(){return 3;}static int s(){return 4;}};struct Cv{operator double(){return 1;}operator X(int)(){return 2;}int v=5;};template<class T>struct S{static constexpr int v=1;};template<class T>struct S2{static constexpr int v=6;};template<>struct S<X(int)>{static constexpr int v=2;};namespace n{typedef X(int) T;enum E{a=1,b=2};inline E operator|(X(E) x,E y){return (E)7;}int f(X(int));}enum F{c=4,d=8};inline int f(int x){return x+1;}struct B{int f(int){return 1;}};struct C:B{int f(X(int),int,int){return 2;}int k(){return 9;}};

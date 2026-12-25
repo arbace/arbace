@@ -199,7 +199,7 @@
   "A scope of the parameters `params` bound to `args` (a type each, or {:val n}) over `parent`; with `sym-tid` (and no
   args) each parameter stands for itself, as in the template's signature."
   [parent params args sym-tid]
-  (let [s (new-scope :tparams parent :internal (:internal parent) :cls (:cls parent) :extern-c (:extern-c parent))]
+  (let [s (new-scope :tparams parent :internal (:internal parent) :cls (:cls parent) :extern-c (:extern-c parent) :pnames (mapv :name params))]
     (doseq [[i p] (map-indexed vector params)]
       (enter! s (:name p)
               (if sym-tid
@@ -264,7 +264,9 @@
     (= :type (:kind p)) {:e :type :ty a :pos -1 :targ true}
     ;; a template template parameter: the template, or in a signature the parameter itself
     (= :template (:kind p)) (if (:tmpl a) {:e :tmpl :tk :class :id (:tmpl a) :pos -1} {:e :ttp :i (:i a) :tid (:tid a) :pos -1})
-    (contains? a :val) {:e :enumerator :val (:val a) :ty (:ty a) :pos -1 :targ true}
+    (contains? a :val) (cond-> {:e :enumerator :val (:val a) :ty (:ty a) :pos -1 :targ true}
+                         ;; (one of a type that names no parameter: sema's nondependent-text?)
+                         (re-matches #"(?:(?:const|unsigned|signed|int|long|short|char|bool)\s*)+" (str (:qt p))) (assoc :plain-type true))
     (= :tparam-v (:k a)) {:e :nttp :i (:i a) :tid (:tid a) :pos -1}
     (contains? a :decl) {:e :declconst :decl (:decl a) :ty (:ty a) :null (:null a) :pos -1 :arg a :node (:node (meta a))}
     :else {:e :texpr :x a :pos -1}))
@@ -5136,6 +5138,8 @@
     (swap! abi/*classes* assoc cid (cond-> {:id cid :name (:name t) :path (:path ps) :scope cs :fields [] :bases [] :outer ps
                                             :union (= "union" (:tagUsed node)) :tmpl tid :targs args :header (sema/header-node? node)}
                                      explicit? (assoc :espec true)
+                                     ;; (cpp-lookup-late-2-1225: the partial specialization it is being made of, :own-args?)
+                                     (and (not explicit?) (not (identical? node (:pattern t)))) (assoc :partial-node node)
                                      ;; (queue 573, the checker: the names of the parameter packs its pattern's head declares,
                                      ;; sema's cx-pack-dropped-member?)
                                      (sema/checking?) (assoc :cx-packs (set (keep #(when (:pack %) (:name %)) params)))))
@@ -5902,13 +5906,27 @@
         (abi/update-cls! (:id c) assoc :cx-known r)
         r))))
 
+(declare class-key-scope)
+
+(defn- dropped-specialization!
+  "cpp-lookup-late-2-1225: the template `t`'s primary or a partial specialization taken while a header's specialization of it was dropped."
+  [t]
+  (when (and (sema/drops?) (contains? (:names (meta sema/*header-drops*)) (:name t)))
+    (sema/drops-used!
+      (fn [kind nm x]
+        (and (= nm (:name t)) (:scope x) (re-find #"^(Class|Var)Template(Partial)?SpecializationDecl$|^VarDecl$" kind)
+             (let [s (try (if (str/starts-with? kind "Class") (class-key-scope (:scope x) (:node x)) (:scope x)) (catch arbace.lang.ExceptionInfo _ nil))]
+               (or (nil? s) (identical? (:names s) (:names (:scope t)))))))
+      (str "a specialization of the template " (:name t) " made"))))
+
 (defn- select-instance!
   "The class of the template `t` for `args`, its definition chosen ([temp.spec.partial.match]) and declared; `cid0` the class
   id to make it under (CP372 (a): an incomplete instance completed in place), else a new one."
   [t args cid0]
   (if-let [node (get (:specs t) args)]
     (cx-mark-sure-incomplete! (declare-instance! t args node [] [] true cid0) (when-not (:completeDefinition node) {:cx/sure-incomplete (:name t)}))
-    (let [;; (cpp-last-i: the matching and its sureness judged with this specialization under selection, *cx-selecting*)
+    (let [_ (dropped-specialization! t)
+          ;; (cpp-last-i: the matching and its sureness judged with this specialization under selection, *cx-selecting*)
           sel (conj *cx-selecting* [(:id t) (canonical args)])
           ms (binding [*cx-selecting* sel] (cx-valid-matches (vec (keep (fn [pt] (when-let [b (partial-match pt args)] [pt b])) (:partials t)))))
           best (vec (filter (fn [[p _]] (every? (fn [[q _]] (or (identical? p q) (more-specialized-partial? p q))) ms)) ms))
@@ -6636,7 +6654,7 @@
                         ;; (the class's own name, which declare-instance! enters beside the parameters)
                         (doseq [[k es] (:names s) :let [own (filter #(and (= :type (:e %)) (not (:targ %)) (abi/class? (:ty %))) es)] :when (and (seq own) (not (.containsKey m k)))]
                           (.put m k (vec own)))
-                        (assoc s :names m :parent (:parent t)))
+                        (assoc s :names m :parent (:parent t) :pnames (:pnames t)))
                       :else (assoc s :parent (up (:parent s) hs))))]
         (assoc (up sc heads) :header-scoped true)))))
 
@@ -7476,7 +7494,7 @@
     (friend-tids! acls nm)
     (distinct
      (for [ns (sema/adl-args-nss args)
-           e (binding [sema/*cutoff* (sema/adl-cutoff)] (#'sema/own-names ns nm))
+           e (sema/adl-before (binding [sema/*cutoff* (sema/adl-cutoff)] (doall (#'sema/adl-names ns nm))) nm)
            :when (and (= :tmpl (:e e)) (= :fn (:tk e)) (#'sema/friend-visible? acls e))]
        (:id e)))))
 
@@ -7976,7 +7994,7 @@
   __detail::__variant::__accepted_index<_Tp, _Variant, void_t<_FUN_type<_Tp, _Variant>>>), else the primary's."
   [t args]
   (let [t (tmpl (:id t))
-        _ (when-not (get-in t [:insts args]) (class-constraints-check! t args))
+        _ (when-not (get-in t [:insts args]) (class-constraints-check! t args) (dropped-specialization! t))
         ms (keep (fn [pt] (when-let [b (partial-match pt args)] [pt b])) (:partials t))
         best (filter (fn [[p _]] (every? (fn [[q _]] (or (identical? p q) (more-specialized-partial? p q))) ms)) ms)
         _ (when (and (seq ms) (not= 1 (count best))) (fail :template "ambiguous partial specializations of the variable template " (:name t)))
@@ -11045,6 +11063,7 @@
                                           (binding [sema/*cutoff* Long/MAX_VALUE sema/*decltype-failed* nil sema/*dt-own* nil] (dissoc ((:mk g) s) :cq)))
                                         (catch arbace.lang.ExceptionInfo e
                                           (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "guide" gname (:kind g) "not built:" (.getMessage e) (pr-str (:params g)))))
+                                          (when (:user-node g) (sema/lost-guide! (:user-node g) gname e))
                                           nil))
                                g (assoc g :sig sig)]
                            (swap! *tmpls* assoc gid g)
@@ -11890,6 +11909,13 @@
          ;; packs its names name to each element, nil when it names none)
          :pack-scopes (fn [scope nms] (let [packs (packs-named scope nms)] (when (seq packs) (elementwise scope packs))))
          :var-template var-template
+         ;; (sema's strip-current: whether the text `as` of template arguments, the names `pnames` standing for the parameters, is the own
+         ;; argument list of the class `cid`: its template's parameters, or its partial specialization's arguments, [temp.dep.type]/1)
+         :own-args? (fn [cid pnames as]
+                      (let [c (abi/cls-peek cid) t (tmpl (:tmpl c)) pn (:partial-node c) pt (when pn (some #(when (identical? pn (:node %)) %) (:partials t)))
+                            want (cond pt (unspelled (canonical (:args pt))) (nil? pn) (ool-args t (:params t) (:id t) pnames (ool-own-forms t pnames)))
+                            forms (try (first (ct/template-args (vec (ct/tokens (str "< " as " >"))) 1)) (catch Exception _ nil))]
+                        (boolean (and want (every? some? pnames) (= want (ool-args t (:params (or pt t)) (:id (or pt t)) pnames forms))))))
          :tmpl-scope (fn [tid] (:scope (tmpl tid))) ; (sema's assoc-entities, a template template argument's place: cpp-owed-2-1225)
          :dependent-name (fn [scope parts]
                            (let [es (sema/lookup scope (first parts)) e (first (filter #(= :type (:e %)) es))]

@@ -1,0 +1,3 @@
+// cpp-lookup-late-2-1225: names through using-directives: the nearest enclosing namespace, one entity by two ways, a later directive, qualified names
+extern "C" int printf(const char*,...);
+namespace X{struct s{int a[5];};int u=1;int s2=3;}namespace Y{struct s2{int b[2];};}int f(int){return 1;}int g(){return f(1L);}namespace X{int f(long){return 2;}}using namespace X;int h(){return f(1L);}namespace N{struct D{};}namespace M{int q(N::D){return 5;}int q2(N::D){return 6;}}namespace N{using namespace M;int q2(...){return 7;}}int main(){printf("%d %d %d %d\n",g(),h(),q2(N::D()),(int)sizeof(struct s));}

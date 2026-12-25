@@ -1,0 +1,4 @@
+// cpp-lookup-late-2-1225 (B5): the current instantiation spelled otherwise, a partial's O<T *>, n::O<T>, another head's names: not a dependent argument, so v is found in the base
+extern "C" int printf(const char*,...);int v(){return 1;}template<int N>struct BN{int v(){return 20+N;}};template<class T>struct BT{int v(){return 30+sizeof(T);}};
+#define G int g(){return v();}
+template<class T>struct O{static constexpr int a=4;template<class V>struct m;struct K;void f();};template<class A>template<class B>struct O<A>::m{static constexpr int k=2;struct i:BN<O<A>::a>{G};struct j:BN<m<B>::k>{G};struct h:BN<O<B>::a>{G};};template<class A>struct O<A>::K{struct s:BN<O<A>::a>{G};struct t:BT<A>{G};};template<class A>void O<A>::f(){struct L:BN<O<A>::a>{G};struct M:BN<O<A*>::a>{G};printf("%d %d ",L().g(),M().g());}int main(){using X=O<int>;using Y=X::template m<long>;X().f();printf("%d %d %d %d %d\n",Y::i().g(),Y::j().g(),Y::h().g(),X::K::s().g(),X::K::t().g());}
