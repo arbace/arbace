@@ -399,7 +399,11 @@
                                      (cx-sure-nonconst-init? (or (:def-scope v) scope) (:init v) 0))
                               (throw (ex-info (str "codegen: not a constant: " (str/join "::" parts) " (a variable not usable in constant expressions)")
                                               (cond-> {:codegen/refused :template :cx/sure-drop true} (sema/cx-subst?) (assoc :cx/subst true))))
-                              (throw x)))))
+                              ;; (cpp-census-1225, the code generator: `constexpr size_t j = i;` of an
+                              ;; integral_constant parameter, <variant>'s swap)
+                              (if-some [c (when (not (sema/checking?)) (try (#'sema/var-const-int (:id e)) (catch arbace.lang.ExceptionInfo _ nil)))]
+                                (if (number? c) c (throw x))
+                                (throw x))))))
                    ;; (queue 514, the checker: a function parameter is never a constant expression, [expr.const]/10: a template
                    ;; argument naming one, a sure failure of the template's deduction, other/ptrmem10.C's `foo<C,m>`)
                    (and (sema/checking?) (= :param (:storage v)))
@@ -2536,6 +2540,19 @@
                      (catch arbace.lang.ExceptionInfo _ nil))
               v (when x (sema/ce-try x true))]
           (when (and (map? v) (= :int (:op v)) (number? (:v v))) (:v v)))))
+  ;; (cpp-census-1225, the code generator: likewise, by its conversion function, a parameter's too where that reads nothing of it: <variant>'s
+  ;; `std::get<__rhs_index>(__lhs)` of a lambda's `auto __rhs_index`, an integral_constant; not a value: left to const-arg)
+  (if (and (not (sema/checking?)) (symbol? f) (nil? (namespace f)) (map? pt) (abi/scalar? (abi/unq pt)))
+    (when-let [e (first (filter #(= :var (:e %)) (sema/lookup scope (name f))))]
+      (let [vid (:id e) v (sema/var* vid)]
+        (when (and (map? (:ty v)) (abi/class? (abi/unq (abi/non-ref (:ty v)))))
+          (let [c (try (sema/ce-try (sema/user-conv {:scope scope} (if (abi/ref? (:ty v))
+                                                                              {:op :deref :ty (:to (:ty v)) :cat :lv
+                                                                               :e {:op :load :ty (abi/ptr (:to (:ty v))) :cat :pr :e {:op :var :id vid :ty (:ty v) :cat :lv :raw true}}}
+                                                                              {:op :var :id vid :ty (:ty v) :cat :lv})
+                                                       pt false) true)
+                       (catch arbace.lang.ExceptionInfo _ nil))]
+            (when (and (map? c) (= :int (:op c)) (number? (:v c))) (:v c))))))
   (when (and (sema/checking?) (symbol? f) (nil? (namespace f)) (map? pt))
     (when-let [e (first (filter #(= :var (:e %)) (sema/lookup scope (name f))))]
       (let [vid (:id e) v (sema/var* vid)]
@@ -2576,7 +2593,7 @@
                 c (sema/ce-try x true)]
             (if (and (map? c) (= :int (:op c)) (number? (:v c)))
               (:v c)
-              (fail :template "not a constant: " (name f) " (an object of class type converted)")))))))))
+              (fail :template "not a constant: " (name f) " (an object of class type converted)"))))))))))
 
 (declare cx-whole-type? unspelled sym-scope cx-not-structural)
 (defn- cx-ttp-value-types-differ?
@@ -9734,8 +9751,20 @@
           old (or old
                   (when-not lam-sig?
                   (let [ps (member-tparams scope n)
+                        ;; (cpp-census-1225, the code generator: a non-type parameter's scalar type spelled otherwise, by what it names:
+                        ;; <utility>'s `template<size_t _Int, ...> get(const array<...>&)`, defined by <array> with std::size_t, had been two)
+                        same-params? (fn [t]
+                                       (let [a (pspell ps) b (pspell (:params t))
+                                             sty (fn [s p] (let [r (try (sema/resolve-type s (str (:qt p))) (catch arbace.lang.ExceptionInfo _ nil))]
+                                                             (when (and (map? r) (abi/scalar? (abi/unq r)) (not (dependent? r))) (abi/unq r))))]
+                                         (or (= a b)
+                                             (and (not (sema/checking?)) (= (map pop a) (map pop b))
+                                                  (every? true? (map (fn [x y p q]
+                                                                       (or (= x y)
+                                                                           (when-let [r (sty (bind-scope scope ps nil -1) p)] (= r (sty (sym-scope t) q)))))
+                                                                     a b ps (:params t)))))))
                         cands (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))
-                                            (= (pspell ps) (pspell (:params (tmpl (:id %)))))
+                                            (same-params? (tmpl (:id %)))
                                             (same-cons? (:id %))
                                             ;; (cpp-rt-own4, the code generator: and the member's cv- and ref-qualifiers, which the
                                             ;; signature compared below leaves out: <optional>'s `value_or(_Up&&) const&` and
