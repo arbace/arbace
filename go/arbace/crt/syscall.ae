@@ -3089,16 +3089,16 @@ shared mapping of a descriptor open for reading and writing.
 (go/method madvise "madvise is madvise(2) with Linux's checks (EINVAL for an advice it does not know, an address inside a page, a length that
 wraps; ENOMEM for a range with a hole, once the rest is done). MADV_DONTNEED: private anonymous pages (mmap's, the heap's, the
 stack's) read as zeros afterwards, a shared anonymous mapping keeps its bytes, a file's mapping is the host's to answer (the file's
-bytes again for a private one). EOPNOTSUPP, which Linux never answers here, for what crt cannot do: the program's static data (its
-first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices. The others are hints, which change no byte
+bytes again for a private one). MADV_REMOVE makes a hole in a shared file's; MADV_FREE is for private anonymous pages alone. EOPNOTSUPP, which Linux never answers here, for what crt cannot do: the program's static data (its
+first bytes are not kept), the memory-failure and the guard advices. The others are hints, which change no byte
 (crt-silent-1223: every call answered 0 and kept the bytes).
 " ^int64 [^{:tag (* Sys)} s ^uint64 a ^uint64 length ^int advice]
   (let [drop false]
     (switch advice
-      (case [0 1 2 3 8 10 11 12 13 14 15 16 17 18 19 20 21 22 23 25])
+      (case [0 1 2 3 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 25])
       (case [4 24] ; MADV_DONTNEED, MADV_DONTNEED_LOCKED
         (set! drop true))
-      (case [9 100 101 102 103] ; MADV_REMOVE, MADV_HWPOISON, MADV_SOFT_OFFLINE, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE
+      (case [100 101 102 103] ; MADV_HWPOISON, MADV_SOFT_OFFLINE, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE
         (return (- eOPNOTSUPP)))
       (default
         (return (- eINVAL))))
@@ -3106,7 +3106,7 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
     (when (or (!= (% a PageSize) 0) (> length (- (bit-not (conv uint64 0)) PageSize)) (< (+ a (pageUp length)) a))
       (return (- eINVAL)))
 
-    (.advise (.-M s) a (+ a (pageUp length)) drop)))
+    (.advise (.-M s) a (+ a (pageUp length)) drop (== advice 9) (== advice 8))))
 
 
 
@@ -4698,9 +4698,8 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
       (conv int64 off))))
 
 
-(go/type Held "Held is an open file description kept for a mapping of its file (emu's shared file mappings; emu-shared-map-1224), as Linux's mapping
-keeps its struct file: no descriptor of the program's, so RLIMIT_NOFILE does not count it, no dup gives its number, no execve passes it on
-and no close of the program's ends it. Drop lets it go; its host file is closed with the last descriptor and the last Held of it.
+(go/type Held "Held is an open file description kept past its descriptor, for emu's fallocate (its shared file mappings' too until they were the host's,
+emu-host-map-1225): no descriptor of the program's. Drop lets it go; its host file is closed with the last descriptor and the last Held of it.
 " (struct
     ^{:tag (* sysFile)} of))
 
@@ -4713,10 +4712,6 @@ directory).\n" [^{:tag (* Sys)} s ^int fd] :results [(* Held) int64]
       (return nil (- eNODEV)))
     (inc! (.-refs of))
     (return (addr (lit Held :of of)) 0)))
-
-(go/method Again "Again is the description kept once more, for the other part of a mapping cut in two.\n" ^{:tag (* Held)} [^{:tag (* Held)} h]
-  (inc! (.-refs (.-of h)))
-  (addr (lit Held :of (.-of h))))
 
 (go/method Drop "Drop lets the description go: 0, or the -errno of its host file's close when nothing else keeps it.\n" ^int64 [^{:tag (* Held)} h]
   (.drop (.-of h)))
@@ -4737,11 +4732,3 @@ directory).\n" [^{:tag (* Sys)} s ^int fd] :results [(* Held) int64]
         (when [(values _ err) (.Seek f cur 0)] (!= err nil)
           (return (eno err)))
         end))))
-
-(go/method WriteBack "WriteBack writes b to the file at off, whatever the description's O_APPEND (a shared mapping's write-back, queue 310: Linux's page cache
-writes a mapped page in place): the bytes written, or -errno.
-" ^int64 [^{:tag (* Held)} h ^{:tag (slice byte)} b ^int64 off]
-  (let [(values k err) (pwriteInPlace (.-f (.-of h)) b off)]
-    (when (and (!= err nil) (== k 0))
-      (return (eno err)))
-    (conv int64 k)))

@@ -2888,7 +2888,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   runner's own reading and compiling of the program counted), and `CLOCK_THREAD_CPUTIME_ID` the same, a thread's own time not
   kept apart (clock-cpu-run; they gave the time since the start plus 1000 s, so a sleep counted). `madvise` checks as Linux
   does, and `MADV_DONTNEED` makes private anonymous pages read as zeros, keeps a shared mapping's bytes and gives a file's
-  mapping the host's own answer (madvise-dontneed-run); the other advices change no byte. `setrlimit` and `prlimit64` keep a
+  mapping the host's own answer (madvise-dontneed-run), `MADV_REMOVE` makes a hole in a shared mapping's file, and `MADV_FREE` is `EINVAL` for all but
+  private anonymous pages (emu-shared-atomics-1225); the other advices change no byte. `setrlimit` and `prlimit64` keep a
   limit that binds nothing a crt program does and `RLIMIT_NOFILE`, which binds the descriptors, and `getrlimit` shows them
   (rlimit-set-run), a `vfork` child's its own (child-rlimit-run); a hard limit raised is `EPERM`, as for a program that is not root's.
   `RLIMIT_STACK`'s soft limit from crt's own size up to the hard one is kept and shown, answer 0, since programs raise it before a

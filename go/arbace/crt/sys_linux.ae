@@ -24,40 +24,6 @@
     (case [1] (return (.-Nsec (.-Mtim st)))))
   (.-Nsec (.-Ctim st)))
 
-(go/func pwriteInPlace "pwriteInPlace writes b to f at off whatever its description's O_APPEND (Held.WriteBack, queue 310): Go's WriteAt refuses
-an append-mode file and Linux's pwrite on an O_APPEND descriptor appends, so the host description's O_APPEND is cleared around the
-pwrite and put back (the program's threads run one at a time).
-" [^{:tag (* os/File)} f ^{:tag (slice byte)} b ^int64 off] :results [int error]
-  (let [(values rc err) (.SyscallConn f)]
-    (when (!= err nil)
-      (return 0 err))
-
-    (let [^int n 0
-          ^error werr nil
-          cerr (.Control rc (fn [^uintptr fd]
-                  (let [(values fl _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_GETFL 0)]
-                    (when (!= e 0)
-                      (set! werr e)
-                      (return))
-
-                    (when (!= (bit-and fl syscall/O_APPEND) 0)
-                      ;; an append-only file's (chattr +a) stays: EPERM, and the bytes would be the file's end
-                      (when [(values _ _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL (bit-and-not fl syscall/O_APPEND))] (!= e 0)
-                        (set! werr e)
-                        (return))
-                      (defer ((fn []
-                               (when [(values _ _ e) (syscall/Syscall syscall/SYS_FCNTL fd syscall/F_SETFL fl)] (and (!= e 0) (== werr nil))
-                                 (set! (values n werr) (values 0 e)))))))
-
-                    (set! (values n werr) (syscall/Pwrite (conv int fd) b off)))))]
-      (when (!= cerr nil)
-        (return 0 cerr))
-
-      (when (< n 0)
-        (set! n 0))
-
-      (return n werr))))
-
 (go/const ^{:val true :doc "hostLazy is whether hostAlloc's memory costs nothing until it is touched.\n"} hostLazy true)
 
 (go/func hostAlloc "hostAlloc is size zero bytes of the host's demand-zero memory (Reserve, queue 311): an anonymous private MAP_NORESERVE\nmapping, whose pages the host allocates at their first touch; nil when the host refuses it.\n" ^{:tag (slice byte)} [^uint64 size]
@@ -554,6 +520,11 @@ and true; false where the host gives no answer. A poll the host interrupted (EIN
         (return cerr))
 
       res)))
+
+(go/func hostPunch "hostPunch gives b, whole pages of a file's shared mapping, back to the file system (MADV_REMOVE): a hole in the file; the host's answer, EACCES
+for a private mapping or one that may not be written.
+" ^error [^{:tag (slice byte)} b]
+  (syscall/Madvise b syscall/MADV_REMOVE))
 
 (go/func hostWritable "hostWritable makes the file's mapping b (hostMapFile) writable, private or shared: the host's answer.\n" ^error [^{:tag (slice byte)} b]
   (syscall/Mprotect b (bit-or syscall/PROT_READ syscall/PROT_WRITE)))

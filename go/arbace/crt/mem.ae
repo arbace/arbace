@@ -625,7 +625,9 @@ madvise that drops pages answer EOPNOTSUPP there, by name, since Go goes on usin
 it: a private anonymous one's (mmap's, the heap's, the stack's) read as zeros (Zero), a shared one's are kept, a file's are the host's
 own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range has bytes crt cannot give back as they first were
 (static data, a file's mapping where the host has none (mmapFile's copy), a file's page that is no whole page of the host's); -ENOMEM when it has a hole.
-" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool drop]
+MADV_REMOVE (punch) makes a hole in the file of a shared mapping, a shared anonymous one's bytes zeros, a private anonymous one is -EINVAL; MADV_FREE
+(free), a hint, is -EINVAL for a file's or a shared mapping (emu-shared-atomics-1225: both answered 0 or, by crt, EOPNOTSUPP).
+" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool drop ^bool punch ^bool free]
   (let [^uint64 mapped 0]
     (for [pass 0] (< pass 2) (inc! pass) ; what cannot be dropped is found before anything is
       (range [_ s (.-slabs m)]
@@ -639,10 +641,19 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
           (when (== pass 0)
             (set! mapped + (- hi lo)))
 
-          (when (or (not drop) (.-shared s))
+          (when (and (or free punch) (== pass 0))
+            (cond
+              (and punch (not file) (!= (.-Name s) "mmap") (!= (.-Name s) "heap") (!= (.-Name s) "stack") (!= (.-Name s) "brk")) ; static data: Linux answers by what maps it
+              (return (- eOPNOTSUPP))
+              (== free (or file (.-shared s))) ; MADV_FREE of one, MADV_REMOVE of none
+              (return (- eINVAL))))
+          (when (and (not punch) (or (not drop) (.-shared s)))
             (continue))
 
           (cond
+            (and (== pass 1) file punch)
+            (when [err (hostPunch (subslice (.-B h) (- lo (.-Base h)) (- hi (.-Base h))))] (!= err nil)
+              (return (eno err)))
             (and (== pass 1) file)
             (hostZero (.-B h) (- lo (.-Base h)) (- hi (.-Base h)))
             (== pass 1)
@@ -650,7 +661,7 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
             file
             (when (!= (% (bit-or (- lo (.-Base h)) (- hi (.-Base h))) hostPage) 0)
               (return (- eOPNOTSUPP)))
-            (and (!= (.-Name s) "mmap") (!= (.-Name s) "heap") (!= (.-Name s) "stack"))
+            (and (!= (.-Name s) "mmap") (!= (.-Name s) "heap") (!= (.-Name s) "stack") (!= (.-Name s) "brk"))
             (return (- eOPNOTSUPP))))))
 
     (when (< mapped (- end a))
@@ -787,6 +798,24 @@ access reach it (Linux looks at the mapping's protection first: SEGV_ACCERR).\n"
   (when (.grown m s p)
     (return true false))
   (return false true))
+
+(go/method PastFile "PastFile is whether an access at a, a write's (w) or not, is a SIGBUS: past the end of the file mapped there, the mapping's protection
+allowing it. A page the file has by now is the program's again (grown). For the machine emulators, whose own look at a slab finds NA and RO there.
+" ^bool [^{:tag (* Mem)} m ^uint64 a ^bool w]
+  (let [(values _ bus) (.reach m (.find m a 1) a w)]
+    bus))
+
+(go/method FileAt "FileAt is whether a file's mapping (MapFile) holds the byte at a.\n" ^bool [^{:tag (* Mem)} m ^uint64 a]
+  (let [s (.find m a 1)]
+    (and (!= s nil) (!= (.-host s) nil) (.-file (.-host s)))))
+
+(go/method Share "Share marks the mapping just made at a as MAP_SHARED's, for a machine emulator's own: madvise keeps its bytes.\n" [^{:tag (* Mem)} m ^uint64 a]
+  (when [s (.find m a 1)] (!= s nil)
+    (set! (.-shared s) true)))
+
+(go/method MayWrite "MayWrite is writable, for the machine emulators' mprotect: the host asked to let the files' mappings of [base, base+size) be written, how many
+bytes from base on lie before the one it refused, and its answer.\n" [^{:tag (* Mem)} m ^uint64 base ^uint64 size] :results [uint64 error]
+  (.writable m base size))
 
 (go/method Msync "Msync is msync's walk of the mapped pages of [a, end): with sync a file's shared pages written to the file (the host's msync); -ENOMEM when the
 range has a hole, once the rest is done.\n" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool sync]
