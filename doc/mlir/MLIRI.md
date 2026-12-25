@@ -1592,7 +1592,9 @@ refuses it with, so that the census classes the two roads' refusals together. Th
   MLIR's lowering fails on it. A map that strides (identity, or one result without floordiv, ceildiv or mod) still runs. A
   layout of no kind mliri knows, before a memory space (`memref<2x2xf32, #test.memref_layout<"hello">, 1>`, the test
   dialect's), is refused alike, `layout: a memref of the layout #test.memref_layout<"hello">`: MLIR takes its strides from
-  its interface, which mliri has not; it ran with the identity's strides until e165ac2110.
+  its interface, which mliri has not; it ran with the identity's strides until e165ac2110. Alone in the list, and so last, it
+  is a layout all the same (the reader's attr-role), not a memory space as 7f46602985 called it (`testLayout`;
+  words-layout-alone.mlir).
 - **a memory space that is not an integer** (`#gpu.address_space<workgroup>`; TypeConverter.cpp:498-506). It is refused,
   `memory-space: a memref in the memory space S, not an integer`; MLIR's lowering has no address space for it.
 - **a store to a constant memref.global** (MemRefOps.td:1170-1173, 1202-1204). It is undefined, and in the lowered program the
@@ -1613,15 +1615,15 @@ the entry (`wordsChecked`). So a refused module fails alike at eval and at AOT.
   alone). The fifth, #18 (entry `tiny`), rounds -2^-150 next to -0: f32's, bf16's and f16's mulf and divf, arith.truncf from
   f64, their positive mirrors, and f64's overflow and ties; its values are the reading's exact rationals (stage 0), and gcc
   15.2's in C's modes (the reading's 3360 random cases, 0 different). words-layout.mlir, words-layout-other.mlir,
-  words-memspace.mlir and words-dlti.mlir are refused, one each (`not mlir-runner ... 2>&1`); words-f80.mlir three times
-  (entries main and trunc with a mode, plain without) and words-f128.mlir once, an f128 only a memref's element, carried by
-  memref.copy and never read. The thirteen runs pass at eval and at AOT; their rows are recorded.
+  words-layout-alone.mlir, words-memspace.mlir and words-dlti.mlir are refused, one each (`not mlir-runner ... 2>&1`);
+  words-f80.mlir three times (entries main and trunc with a mode, plain without) and words-f128.mlir once, an f128 only a
+  memref's element, carried by memref.copy and never read. The fourteen runs pass at eval and at AOT; their rows are recorded.
   At the base 24090a23af each fails. The base driver prints the values rounded to nearest (truncf too: 1065353216 for
   upward) and log1p and expm1 as 1e-10. Both stores end 0, and the three modules run (1, 1, 2147483648).
   At f9b29f6ead #17 prints 1.0 (1065353216, bf16 16256) in every lane, and words-f80.mlir's #6 and #7 end 0 printing nan.
   At 689043a12c #6 and #7 are refused by their mode (`attr:`), #8 prints nan and ends 0, and words-f128.mlir prints 2 and ends 0.
   At e165ac2110 #18 gives 1 for each negative lane downward and -0 (-2147483648, -32768) away from zero, and
-  words-layout-other.mlir runs and prints 1.
+  words-layout-other.mlir runs and prints 1. At 7f46602985 words-layout-alone.mlir is refused as a memory space.
 - Their mutants (`MLIRI_MUTANT`, `wordsMutant`), run by hand:
   - `rounding-nearest` gives #14 the base's values;
   - `constant-writable` ends #15 and #16 with 0;
@@ -1629,12 +1631,12 @@ the entry (`wordsChecked`). So a refused module fails alike at eval and at AOT.
   - `rounding-twice` (f9b29f6ead's nudge) gives #17 f9b29f6ead's values;
   - `wide-float` lets f80 and f128 through: words-f80.mlir's three print nan and end 0, words-f128.mlir prints 2;
   - `zero-neighbour` (truncFloat's neighbour of a zero before the cure) gives #18 e165ac2110's values;
-  - `unknown-layout` runs words-layout-other.mlir.
+  - `unknown-layout` runs words-layout-other.mlir (and words-layout-alone.mlir: alone, the layout is not a memory space).
 
   The control `words-log1p-libm` (test/mlir/controls-eval.edn, `--math-to-libm`) fails #14 at eval and at AOT, as it must.
 - The files whose rows could move were run by `bin/repr-mlir eval --only` and `--aot --only`: complex.mlir, enums.mlir,
   fma.mlir, Complex/CPU/correctness.mlir, SparseTensor/CPU/sparse_complex_ops.mlir and Standard/CPU/test_subview.mlir (a
-  constant global that is never stored). All 22 runs pass, as recorded. complex.mlir passes because its pipeline has
+  constant global that is never stored). All 23 runs pass, as recorded. complex.mlir passes because its pipeline has
   `-convert-math-to-libm`: before `--math-to-libm` was added, its row failed. A grep over mliri-files.txt and runner-files.txt
   finds no file that uses a rounding mode, dlti, a memory space that is not an integer, or a store to a constant global.
 
@@ -1645,5 +1647,5 @@ the entry (`wordsChecked`). So a refused module fails alike at eval and at AOT.
 - mlirflat refuses a store to a constant global only on the get_global's own value. A store through a subview, cast or call of it
   lowers, and at run time it writes the evaluator's copy.
 - Pipeline options are not modelled: `approximate-log1p=false` and convert-to-llvm's `index-bitwidth`.
-- mlirflat's `strides-of` still takes a layout of no kind it knows (a dialect attribute such as `#test.memref_layout<"hello">`)
-  as the identity's strides; only mliri refuses it.
+- (mlirflat's `strides-of` took a layout of no kind it knows as the identity's strides until 7f46602985; it refuses it now, in
+  mliri's words: doc/core/SPEC.md §35.15.)

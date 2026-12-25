@@ -28,7 +28,7 @@
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
   :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread, :mulsi-hi-from-lo,
-  :memory-space, :const-store." nil)
+  :memory-space, :const-store, :unknown-layout." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -201,13 +201,20 @@
 (defn- keepf! [e] (rd (slot! :f e)))
 (defn- mem-of "The memref's parts." [v] (second (:p v)))
 
+(defn- test-layout?
+  "The test dialect's memref_layout (TestMemRefLayoutAttr, test-one-shot-module-bufferize.mlir:9-10), the one
+  MemRefLayoutAttrInterface besides affine_map and strided that the reader takes (arbace.repr.mlir.builtin-checked's attr-role):
+  a layout wherever it stands in a memref's list, never a memory space."
+  [a]
+  (and (or (head? 'dialect-attr a) (head? 'opaque-attr a)) (= "test" (second a)) (.startsWith (str (nth a 2 "")) "memref_layout")))
+
 (defn- memspace!
   "A memref type's memory space: an integer, or refused by name, as MLIR's lowering to LLVM fails on it (TypeConverter.cpp:
   498-506: no address space for it), in mliri's words (go/arbace/mliri/words.ae, checkType; mlir-words-1224)."
   [t]
   (when (head? 'memref t)
     (let [sp (last (drop 3 t))]
-      (when (and sp (not= *mutant* :memory-space) (not (or (head? 'strided sp) (head? 'affine-map sp) (head? 'attr-alias sp) (head? 'int sp) (integer? sp))))
+      (when (and sp (not= *mutant* :memory-space) (not (or (head? 'strided sp) (head? 'affine-map sp) (head? 'attr-alias sp) (head? 'int sp) (integer? sp) (test-layout? sp))))
         (no "memory-space" "a memref in the memory space " (pr-str sp) ", not an integer")))))
 
 (defn- strides-of
@@ -222,6 +229,9 @@
           (and (head? 'affine-map lay) (= (nth lay 3) (mapv #(symbol (str "d" %)) (range (count shape))))) [0 ident]
           (head? 'affine-map lay) (no "layout" "a memref of the layout " (pr-str lay))
           (and (head? 'attr-alias lay)) (no "layout" "a memref of the layout " (pr-str lay))
+          ;; a layout of no kind known (the reader lets only the test dialect's through, first or alone): its strides are its
+          ;; interface's, which no one here has; taken as the identity's it was a silent wrong answer (mlir-words-1224)
+          (and (test-layout? lay) (not= *mutant* :unknown-layout)) (no "layout" "a memref of the layout " (pr-str lay))
           :else [0 ident])))
 
 (defn- parts

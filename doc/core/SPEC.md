@@ -28881,11 +28881,16 @@ The other two routes' plants:
 
 ### 35.15 The words both roads refuse (mlir-words-1224)
 
-Built as main ruled, not ruled by the user. Two attributes were read and dropped in silence on both roads. mlirflat now refuses
+Built as main ruled, not ruled by the user. Three attributes were read and dropped in silence on both roads. mlirflat now refuses
 each by name, in the same words as mliri (doc/mlir/MLIRI.md §19), so the census classes them together:
 - **a memory space that is not an integer** (`#gpu.address_space<workgroup>`). MLIR's lowering to LLVM has no address space for
   it (TypeConverter.cpp:498-506). `memspace!`, called by `strides-of`, refuses it: `memory-space: a memref in the memory space S,
   not an integer`. An integer space (`memref<10x3xf32, 0>`) lowers as before.
+- **a layout of no kind the lowering knows** (the test dialect's `#test.memref_layout<"hello">`, TestMemRefLayoutAttr, the one
+  MemRefLayoutAttrInterface besides affine_map and strided that the reader takes: arbace.repr.mlir.builtin-checked's attr-role).
+  MLIR takes its strides from the interface (BuiltinAttributeInterfaces.cpp:161-200); `strides-of` took it as the identity's, a
+  silent wrong answer. It is now refused, `layout: a memref of the layout L`, first in the list or alone; `test-layout?` keeps
+  `memspace!` from calling it, alone and so last, a memory space.
 - **a store to a constant memref.global** (MemRefOps.td:1170-1173, 1202-1204). The store is undefined, and in the lowered program
   it writes read-only memory. `symbols` records the global's `:constant`; memref.get_global's value then carries `:const-global`.
   `writable!` refuses a memref.store, memref.copy, memref.atomic_rmw, vector.store, vector.maskedstore or vector.transfer_write
@@ -28895,7 +28900,9 @@ each by name, in the same words as mliri (doc/mlir/MLIRI.md §19), so the census
 
 The fixtures are refused-memspace.mlir and refused-constglobal.mlir, rows of mlir-flat-sample.list with the classes `memory-space`
 and `global`. Both lower at the base 24090a23af. Their controls in mlir-flat-controls.list, the mutants `:memory-space` and
-`:const-store`, leave the refusal out, and the judge must report the program lowered. Since this branch, `mlir-flat sample` judges
+`:const-store`, leave the refusal out, and the judge must report the program lowered. refused-layout-test.mlir (the layout
+before a memory space) and refused-layout-alone.mlir, class `layout`: at 7f46602985 the first lowers and the second is refused as
+a memory space; their control is `:unknown-layout`. Since this branch, `mlir-flat sample` judges
 every control that has a fourth column this way, as it judged `attr`'s alone before.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
