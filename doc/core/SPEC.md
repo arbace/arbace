@@ -27904,6 +27904,27 @@ Java's collections, a bank, an interpreter, a tokenizer, ...) and 13 more on wha
 4. *Not cured*: `proxy` of a class the Go build has no proxy of is refused by name (`java.io.FilterReader`; doc/go/EVAL-NOTES.md); `Math/exp`'s last
    digit, as `Math/cbrt`'s above.
 
+### 33.18 The libraries, and the core's less used parts (clojure-libs-1225)
+
+80 programs in `test/core/clojure/cdiff/libs/`, about 2,700 forms, each printed with its value or its exception's class and message: 53 over the vendored
+libraries (string, set, walk, zip, edn, pprint with cl-format, test with tap and junit, data, stacktrace, template, inspector's text side, instant,
+spec.alpha, java.io, java.process, java.shell, reducers, datafy, main, repl, reflect, the core protocols, server's prepl, xml's elements, math) and 27 over
+transducers, iteration, tap>, agents, refs, delays, vars, hierarchies, records, `ns`, reader conditionals, tagged literals, the reader, the printer, how much a lazy
+sequence computes, chunks, macros, arities, numbers, order, names, arrays, transients, Java's collections, the compiler's errors. By hand, as §33.17's. What
+the four roads and the JVM differed in:
+
+1. *A field given twice* (`(deftype T [a a])`, `(defrecord R [a b a])`, `[x-y x_y]`): the JVM refuses the class, every road of ours made it, the last field's
+   value under the name. `NewInstanceExpr.compileStub` refuses it with the JVM's error now, by name and class of value as the JVM has them (a `^long a`
+   beside an `a` is two fields). Kept program `twofields`; known.edn has stage 0's lines until a seed. A method given twice was refused already; one given twice
+   to `definterface` is still taken.
+2. *A macro called with a wrong number of arguments, on the core's road*: `Wrong number of args (2)` for none, the two hidden arguments counted.
+   `macroexpand1` knows a macro's own error by the fn's name, and corejrt's ArityException had it demunged. Kept program `arities`.
+3. *By design, not judged*: `arbace.xml/parse` (RPS56: the Go build has no SAX; `emit` and the elements are judged); `:line` in a constant's metadata a long on the
+   core's road (known.edn's `line-a-long`); more than four primitive parameters taken (`prims-over-4`); a file of `.ae` in what a load looked for.
+
+The check itself had two faults: c2j's road refused a deftype of a core protocol (`arbace.core.protocols/IKVReduce`), whose interface is evaluated here and a
+class of the program in a build (`arbace.lang`'s interfaces, `IProxy` among them, keep the emitter's own answer), and its stand-in of `AOTRestFn` computed one element more of `apply`'s sequence than AOTRestFn does.
+
 ## 34. The passes over the flat dialect
 
 One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a

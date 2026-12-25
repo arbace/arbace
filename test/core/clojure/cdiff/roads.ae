@@ -48,10 +48,10 @@
         call (fn [^java.lang.reflect.Method q args] (try (.invoke q body (object-array args)) (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))
         self (volatile! nil)
         f (fn [& args]
-            (let [c (bounded-count (+ 2 (long n)) args)]
+            (let [c (bounded-count (inc (long n)) args)]
               (cond (inv c) (call (inv c) (cons @self args))
                     (>= c (long n)) (call doi (concat [@self] (take n args) [(seq (drop n args))]))
-                    :else (throw (arbace.lang.ArityException. (int c) (arbace.lang.Compiler/demunge (.getName cls)))))))
+                    :else (throw (arbace.lang.ArityException. (int c) (.getName cls))))))
         f (if m (with-meta f m) f)]
     (vreset! self f) (.put ^java.util.IdentityHashMap made f [body cls]) f))
 (defn rest-linked [r c] (let [[body cls] (.get ^java.util.IdentityHashMap made r)] (when (identical? c cls) body)))
@@ -80,7 +80,11 @@
 (defn write! "The Java forms of the programs ns*, loaded here, by road :c2j or :emit, into DIR/java/ROAD, with failed.edn: {PROGRAM [CLASS MESSAGE]}, CLASS nil for
   what threw. Refused: an error c2j names (its own begin with \"aot: \"); a unit the emitter leaves to c2j, whose code would run in its place." [dir road ns*]
   (let [d (str dir "/java/" (name road)) said (java.io.StringWriter.) core? (= road :emit) prog (fn [src] (subs src 6 (- (count src) 3))) left (atom {})
-        r (with-redefs-fn {(resolve 'arbace.c2j.main/core-paths) (fn [] (when core? ["cdiff/"]))
+        ;; a core protocol's interface, evaluated here, is a class of the program in a build: a deftype implements it by name (arbace.lang's are the
+        ;; runtime's in both, and IProxy is one that a build does call made at run time)
+        rc (resolve 'arbace.c2j.emit/runtime-class?) at-run-time? @rc
+        r (with-redefs-fn {rc (fn [^Class c ctx] (and (not (and (.isInterface c) (.startsWith (.getName c) "arbace.") (not (.startsWith (.getName c) "arbace.lang.")))) (at-run-time? c ctx)))
+                           (resolve 'arbace.c2j.main/core-paths) (fn [] (when core? ["cdiff/"]))
                            (resolve 'arbace.c2j.main/core-count) (fn [{r :refused} _] (doseq [[src _ _ why msg] @r] (swap! left assoc (prog src) [why msg])))}
             (fn [] (binding [*out* said *err* said] ((var-get (resolve 'arbace.c2j.main/run)) d (map #(str "cdiff/" % ".ae") ns*)))))
         named (fn [^String m] (when (and m (.startsWith m "aot: ")) (str/replace (first (str/split (subs m 5) #":")) #"\s+" "-")))]
