@@ -275,10 +275,12 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 |---|---|---|---|---|
 | a native executable of a program with threads or signals | refused by name | §44.11 | none | user 12-23 (outside) |
 | amd64: SSE3 and later, AVX; x87's `fsin`, `fpatan`, `fyl2x`, `f2xm1`, `fbld`; MXCSR's DAZ and FTZ | stops, or refused, by the instruction's name | §46.1, §46.4, §46.5 | test/core/mach/amd64.edn | x87: user 12-23 (outside); the rest built |
+| amd64: `loop`, `enter`, `sahf`, `lahf`, `pushf`, `popf`, `cpuid`, `movbe`, `crc32`, BMI2 (`mulx`, `pdep`, `pext`), `cmpxchg` of two registers | stops, or refused, by the instruction's name | §46.1 | test/core/mach/amd64.edn | not ruled |
 | arm64: `FPCR` beyond rounding (FZ, the trap enables), half precision, FEAT_CSSC, FEAT_LSE128 | stops, or refused, by name | §47.4, §47.13 | test/core/mach/arm64.edn | built |
 | threads: a plain load or store | carries no x86 order; nothing shows it, as one thread runs at a time on the evaluator and in an image, and an executable refuses the program by name. Plain accesses side by side on arm64 do show it (measured 2026-12-24) | §44.11, §46.1 | the executable's refusal | asked (CRS23-A7-B5) |
 | a value the manual leaves undefined that the program reads (`OF` after a shift, a register after a system call) | stops: "is read, and has no defined value" | §46.8 | test/core/kernel/mach-amd64-undef-asks.s and kin | built |
 | `fork`, a clone of the process, `clone3`; a system call outside the list | stops: "a clone of the process: ci runs one", "a system call this judge does not pass on" | §44.7, §44.11 | test/core/kernel/mach-arm64-clonenum.s | built |
+| a function that changes to another stack by hand and returns there (a coroutine in assembly) | stops: "the return address is not the call's" | §44.14 | none | not ruled |
 | a signal at a fault (a handler of SIGSEGV) | stops: a handler runs at the end of a system call only | §44.10 | test/core/kernel/mach-amd64-sigdefer.s | built |
 | a store to read-only memory | stops, but with 132 where Linux gives 139 | §44.9 | none | built |
 | 16-byte atomics but for arm64's pairs; an object not linked; an executable that is ELF32, position-independent or has PT_INTERP | refused by name | §44.9, §46.10 | none | built |
