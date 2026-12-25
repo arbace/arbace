@@ -1034,6 +1034,29 @@ definition, a program's strong definition over a library's weak one, as the C li
 key is the unit's alone, so the callee is always that item: a direct Go call). An item cf2g refuses stays out of the package (listed in
 the unit's manifest) and is translated with the program, as before.
 
+**An item's own initializers** (c-aot-steps-1224, 2026-12-24; `aot-version` 3). The initializer of a static of a function's block is an
+event of the function's item, not an object's; the trace did not name it, so each program translated and printed it again: the least C
+program carried eleven copies of `a_ctz_32`'s 32-byte table, 0.7 s of its 2.4 s. The trace names it (`{LINE [FRAG :i [:f|:o J E]]}`,
+event E of item J), the unit's package holds it (`EfJ_E`, `EoJ_E`; the manifest's `:evs`) and `program-pre` takes it. One whose call
+width the link decides (`?yN`) stays the program's. Held by `c.judge-test/linked-block-statics`.
+Measured on 20 of ci-run's programs, both ways in one process: 127.3 s to 107.5 s (16%) of translation, reading included. Of what
+is left, reading and checking the C is half, printing the Go a fifth: both are evaluated on a stage 0 whose seed is older than the
+checkout's sources (30 reads: 18.9 CPU s by the seed's own compiled reader, 85.8 by the checkout's), so a new seed cures more than any
+cache of them would.
+
+**What the link decides in a unit's text beyond its numbers** is made in its translation (`*link-trace*`'s `:own`, `arbace.c.build/decided`):
+the address of a weak function nothing defines is 0, and a call takes the width of the function the link chose (`?yN`). A unit's Go was
+made before any link and had neither: a program whose own `open` returns `unsigned` -1 had it taken for a descriptor by musl's
+`opendir` (`test/c/run/lib-call-types.c`). The unit is translated once for each set of decisions, a package of its own in the cache,
+so programs that decide alike share it. That is Rust's case: std declares musl's functions with unsigned types, and of the 57 units a
+program that prints one line reaches, ten of the library's (about 3,400 of 10,900 functions, counted in std's IR) call one so; to leave
+them to the program would translate them again in every build. The value differs, not only its type (4294967295 against -1), so equal
+widths of other signedness are no equal text. C++'s compiled check translates whole programs and takes no prebuilt unit.
+The key is the decisions' content in the order of the unit's own numbers. A unit has a second package only when a program gives a
+function it calls other integer types, or leaves a weak one undefined that others define: over ci-run's 255 programs 373 units of musl
+make 374 packages, the one more the `opendir` above. The store `.tmp/ci-aot-lib` has its row in `test/gate/caches.edn` (RES41): the
+newest 16 of its directories, one a library and key, an older one removed when a day unused.
+
 **Generic instantiations: nothing to do on the library side.** At `-O0` rustc monomorphizes into the program's own codegen unit every
 instance the program needs that the upstream crates did not export; with share-generics (`-O0`'s default) it calls the instances
 upstream already has, by their symbols (§7.1, P1). So an instance is either in std's units (prebuilt, linked by symbol like any
