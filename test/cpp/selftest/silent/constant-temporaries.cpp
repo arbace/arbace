@@ -1,0 +1,7 @@
+// cpp-owed-3-1225: references and initializer lists whose temporaries live as long as the object, read by an earlier initializer
+#include <initializer_list>
+extern "C" int printf(const char *, ...);
+struct R { const int &r; }; constexpr const int &id(const int &x) { return x; } constexpr R mr(const int &x) { return R{x}; } struct Q { const char *s; const R r; }; struct Il { std::initializer_list<int> l; }; struct Lit { int v; constexpr Lit(int v) : v(v) { } }; struct Hl { const Lit &l; int k; };
+extern int g; extern const R r1, r2, r3; extern const Q q1; extern const std::initializer_list<int> il; extern const Il il2; extern const Hl h1; extern int &rr; extern const int &ri; extern const Lit *const lp;
+int early() { printf("%d ", &r1.r ? r1.r : -1); printf("%d ", &r2.r ? r2.r : -1); printf("%d\n", &r3.r ? r3.r : -1); printf("%s %d\n", q1.s ? q1.s : "-", &q1.r.r ? q1.r.r : -1); printf("%d %d %d\n", (int)il.size(), (int)il2.l.size(), il.size() ? *il.begin() : -1); printf("%d %d %d %d %d\n", &h1.l ? h1.l.v : -1, h1.k, &rr ? rr : -1, &ri ? ri : -1, lp ? lp->v : -1); return 1; }
+int e = early(); int g = 3; const R r1 = mr(g), r2{id(g)}, r3{17}; const Q q1{"q", {4}}; const std::initializer_list<int> il = {6, 7}; const Il il2{{8, 9, 10}}; const Hl h1{Lit(12), 13}; int &rr = const_cast<int &>(id(g)); const int &ri = id(rr); constexpr Lit la(50); const Lit *const lp = &static_cast<const Lit &>(la); int main() { }

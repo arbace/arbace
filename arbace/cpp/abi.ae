@@ -917,6 +917,12 @@
 
 (declare decl-name)
 
+(defn- written-targs
+  "The arguments of the template-id `b` as written, a pack's elements one by one, no J ... E."
+  [b]
+  (let [w (:written b) args (if w (vec (take w (:args b))) (:args b))]
+    (template-args (vec (mapcat #(if (and (map? %) (contains? % :pack) (nil? (:k %))) (:pack %) [%]) args)))))
+
 (defn- mangle-expr
   "<expression> of a dependent template argument (5.1.6): an int literal L i n E, a non-type parameter T_, an
   operator's code and operands, sizeof's st <type>, a member of a dependent class sr <type> <name> (a template-id's
@@ -928,6 +934,8 @@
     ;; mangleIntegerLiteral of an enumeral type)
     (= :elit (:k x)) (str "L" (mangle-type* (:ty x)) (if (neg? (long (:v x))) (str "n" (- (long (:v x)))) (:v x)) "E")
     (= :tparam-v (:k x)) (template-param (:i x))
+    ;; (cpp-owed-3-1225: as its expression was written, the constants it names by their names: template.ae's const-arg)
+    (and (= :texpr (:k x)) (:dt x)) (mangle-dt-expr (:dt x))
     (= :texpr (:k x))
     (case (:o x)
       :sr (let [b (unq (:base x))]
@@ -936,8 +944,7 @@
               ;; an unresolved name as written (clang's mangleUnresolvedPrefix): the template's simple name, its
               ;; arguments as written (a pack's elements one by one, no J ... E), the qualifier not written in the
               ;; headers' unqualified uses (G4: sr6__and_I...E5valueE)
-              :tspec (let [w (:written b) args (if w (vec (take w (:args b))) (:args b))
-                           targs (template-args (vec (mapcat #(if (and (map? %) (contains? % :pack) (nil? (:k %))) (:pack %) [%]) args)))]
+              :tspec (let [targs (written-targs b)]
                        (if-let [q (seq (:qual b))]
                          ;; a qualifier written (std::X<T>::value): sr <its levels, the namespaces' names> E <name>
                          (str "sr" (apply str (map source-name q)) (source-name (:name b)) targs "E" (source-name (:name x)))
@@ -1000,7 +1007,9 @@
   "<unresolved-name> of a dependent decltype's operand (clang's mangleUnresolvedName): [sr <namespace levels> E | sr
   <unresolved-type>] <simple-id>, the simple-id's template arguments as written."
   ^String [x]
-  (str (cond (:qt x) (str "sr" (mangle-type* (:qt x)))
+  (str (cond ;; (cpp-owed-3-1225: a dependent specialization's member, as mangle-expr's :sr)
+             (= :tspec (:k (:qt x))) (let [b (:qt x)] (str "sr" (apply str (map source-name (:qual b))) (source-name (:name b)) (written-targs b) "E"))
+             (:qt x) (str "sr" (mangle-type* (:qt x)))
              (seq (:q x)) (str "sr" (apply str (map source-name (:q x))) "E"))
        (source-name (:n x))
        (when (:targs x) (str "I" (apply str (map template-arg (:targs x))) "E"))))
@@ -1031,7 +1040,7 @@
     :call (str "cl" (mangle-dt-expr (:f x)) (apply str (map mangle-dt-expr (:args x))) "E")
     :mem (str (if (:implicit x) "dtdefpT" (str (if (:arrow x) "pt" "dt") (mangle-dt-expr (:base x)))) (dt-unresolved x))
     :op (str (:code x) (apply str (map mangle-dt-expr (:args x))))
-    :lit (str "L" (mangle-type* (:t x)) (:v x) "E")
+    :lit (str "L" (mangle-type* (:t x)) (if (and (number? (:v x)) (neg? (:v x))) (str "n" (- (long (:v x)))) (:v x)) "E")
     :tyop (str (:code x) (mangle-type* (:t x)))
     :cast (str (:code x) (mangle-type* (:t x)) (mangle-dt-expr (first (:args x))))
     :construct (let [n (count (:args x))]

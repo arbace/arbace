@@ -1,0 +1,7 @@
+// cpp-owed-4-1225: an operand of a class that converts to an enumeration and to something else, beside that enumeration, [over.built]/16
+extern "C" int printf(const char *, ...);
+enum E { e = 3, e1 }; enum class S { s = 5, t }; enum F { f = 3 };
+struct En { operator E() const { printf("E "); return e; } operator double() const { printf("d "); return 0.5; } }; struct Ei { operator E() const { printf("E "); return e; } operator int() const { printf("i "); return 8; } };
+struct Eb { operator E() const { printf("E "); return e; } operator bool() const { printf("b "); return true; } operator long() const { printf("l "); return 9; } }; struct Es { operator S() const { printf("S "); return S::s; } operator int() const { printf("i "); return 5; } };
+struct Ep { operator E() const { printf("E "); return e; } operator const char *() const { printf("p "); return ""; } }; struct Eo { operator E() const { printf("E "); return e; } };
+int main() { En x; Ei i; Eb b; Es s; Ep p; Eo o; printf("%d\n", x == e); printf("%d\n", x != e); printf("%d\n", x < e1); printf("%d\n", e1 > x); printf("%d\n", e >= x); printf("%d\n", i == e); printf("%d\n", e1 == i); printf("%d\n", b == e); printf("%d\n", b < e1); printf("%d\n", s == S::s); printf("%d\n", S::t > s); printf("%d\n", s == 5); printf("%d\n", p == e); printf("%d\n", p == 0); printf("%d\n", x == o); printf("%d\n", o == x); printf("%d\n", p == nullptr); }

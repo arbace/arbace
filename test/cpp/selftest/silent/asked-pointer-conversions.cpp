@@ -1,0 +1,6 @@
+// cpp-owed-3-1225: requirements on classes with several conversions to pointers
+extern "C" int printf(const char *, ...);
+template <class T> T &&dv(); struct A2 { operator int *(); operator const char *(); }; struct Ac { operator int *(); operator const int *() const; }; struct Bp { operator bool(); operator int *(); }; struct One { operator int *(); }; struct Cn { operator int *() const; }; struct Vo { operator void *(); operator const void *() const; };
+template <class T> concept cond = requires(T t) { t ? 1 : 0; }; template <class T> concept eqn = requires(T t) { t == nullptr; }; template <class T> concept neg = requires(T t) { !t; }; template <class T> concept land = requires(T t) { t && true; }; template <class T> concept eq0 = requires(T t) { t == 0; }; template <class T> concept eqs = requires(T t) { t == t; }; template <class T> concept nen = requires(T t) { nullptr != t; }; template <class T> concept lt = requires(T t) { t < t; };
+template <class T> void p(const char *s) { printf("%s %d %d %d %d %d %d %d %d\n", s, cond<T>, eqn<T>, neg<T>, land<T>, eq0<T>, eqs<T>, nen<T>, lt<T>); }
+int main() { p<A2>("A2"); p<Ac>("Ac"); p<Bp>("Bp"); p<One>("One"); p<Cn>("Cn"); p<Vo>("Vo"); p<const Ac>("cAc"); p<const A2>("cA2"); p<const Cn>("cCn"); p<int *>("ptr"); }
