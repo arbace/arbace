@@ -9491,15 +9491,16 @@ itself, writes core's.
 
 `eval-promoted` keeps values, not places: a borrow's allocation is a copy of the local's value. Two reads were wrong in silence:
 - **a local written again after its borrow**: `static A: i32 = { let mut x = 1; let p = &raw const x; x = 2; unsafe { *p } }` was 1 (rustc: 2). A write to a
-  lent local is now refused where a live local's value still reaches that copy; a reference alone does not hold the write, for the borrow checker took it,
-  unless the body has a raw pointer. To write the copy too would want places instead of values, a machine of its own;
+  lent local is now refused where a local that is read later (MaybeLiveLocals, passes' `live-after`) holds a pointer that reaches the copy, whatever kind of
+  pointer it is: a `transmute` or another function cuts a reference's lifetime from its local's, and the borrow checker takes the write (b216, b217; the
+  first rule let plain references by, and was wrong there). To write the copy too would want places instead of values, a machine of its own;
 - **a pointer into an allocation**: `let r = &s.1; *r` gave all of `s`, so `static A: i32` was 8 bytes long and read `s.0`. A read now starts at the pointer's
   offset and takes as much as its type says.
 
 What else a body may do, each asked of rustc 1.99.1. Right: a local borrowed anew at each turn of a loop, by a reference or by a call; one written again
-with no pointer to it left; an element or a whole array by a cast pointer. Refused by name: every write through a reference or a pointer, a field's, `mem::swap`
-and `mem::replace`, a const fn's `&mut`, `Cell::new` (doc/core/LIMITS.md §4); a raw borrow in a loop whose variable is then written. None wrong.
-In a `const`, a run without a record refuses any borrow. Probes b214 and b215, each with its fault (rf-const-offset, rf-const-stale).
+with no pointer to it read later, though one be in scope (b218); an element or a whole array by a cast pointer. Refused by name: every write through a reference or a pointer, a field's, `mem::swap`
+and `mem::replace`, a const fn's `&mut`, `Cell::replace` (doc/core/LIMITS.md §4). None of these wrong.
+In a `const`, a run without a record refuses any borrow. Probes b214 to b218; the faults rf-const-offset and rf-const-stale.
 
 ## As built: where the front went on without knowing (rust-silent-1224)
 

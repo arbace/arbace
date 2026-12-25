@@ -516,23 +516,21 @@
         elem-ty (atom nil)
         local-ty (fn [l] (if (= l ::elem) @elem-ty (:ty (nth (:locals pb) l nil))))
         ;; rust-const-stale-1225: a borrow's allocation is a copy of the local's value, so a write to the local is not seen through the pointer
-        ;; (`let p = &raw const x; x = 2; *p` gave 1). LENT: {LOCAL ALLOCS}, DEAD the locals out of storage. A write to a lent local is refused where a
-        ;; live local's value reaches such an allocation; a reference alone does not hold the write, for rustc's borrow checker took it, unless the
-        ;; body has a raw pointer
-        lent (atom {}) dead (atom #{})
-        lend! (fn [of a] (swap! lent update of (fnil conj #{}) a) a)
-        tc-of (fn [l] (:tc (meta (local-ty l))))
-        raws? (delay (boolean (some #(= :ptr %) (tree-seq coll? seq (map #(:tc (meta (:ty %))) (:locals pb))))))
+        ;; (`let p = &raw const x; x = 2; *p` gave 1). LENT: {LOCAL {ALLOC VALUE}}, KIDS every such ALLOC's VALUE. A write to a lent local, by
+        ;; statement I of block B (nil: its terminator), is refused where a local read later (MaybeLiveLocals) holds a pointer that reaches the copy
+        lent (atom {}) kids (atom {})
+        lend! (fn [of a v] (swap! kids assoc a v) (swap! lent update of (fnil conj #{}) a) a)
+        live-after (delay ((requiring-resolve 'arbace.rust.front.passes/live-after) (:blocks pb)))
         reaches? (fn reaches? [v as]
                    (some (fn [[_ a]] (or (contains? as a)
-                                         (if (map? a) (reaches? a as)
-                                             (if-let [m (when *alloc-store* (get @*alloc-store* a))] (reaches? m as) true))))
+                                         (when-let [m (or (get @kids a) (when (map? a) a) (when *alloc-store* (get @*alloc-store* a)))] (when (map? m) (reaches? m as)))))
                          (concat (:relocs v) (mapcat :relocs (:parts v)))))
-        written! (fn [l]
+        written! (fn [l b i]
                    (when-let [as (get @lent l)]
                      (when-not (= *fault* "rf-const-stale")
-                       (doseq [[m v] @env :when (and (not= m l) (not (contains? @dead m)) (or @raws? (not= :ref (first (tc-of m)))) (reaches? v as))]
-                         (no "a local written again that a pointer still reaches" l)))
+                       (let [live (@live-after b i)]
+                         (when (or (contains? as ::result) (some (fn [[m v]] (and (not= m l) (contains? live m) (reaches? v as))) @env))
+                           (no "a local written again that a pointer still reaches" l))))
                      (swap! lent dissoc l)))
         operand (fn [o]
                   (case (first o)
@@ -837,11 +835,10 @@
     (loop [bi 0 seen []]
       (when (> (count seen) 20000) (no "a loop" bi))
       (let [blk (nth (:blocks pb) bi)]
-        (doseq [st (:stmts blk)]
+        (doseq [[si st] (map-indexed vector (:stmts blk))]
           (case (first st)
             ;; (RF17: a constant's built body keeps its fake reads and user type ascriptions, which CTFE ignores)
-            (storage-live nop fake-read place-mention) nil
-            storage-dead (swap! dead conj (let [x (second st)] (if (seq? x) (second x) x)))
+            (storage-live storage-dead nop fake-read place-mention) nil
             raw (when-not (str/starts-with? (str (second st)) "AscribeUserType") (no "a statement" st))
             ;; queue 600c (slice 32c): NonDivergingIntrinsic::Assume (hint::assert_unchecked's `assume(cond)`): CTFE checks the
             ;; condition, false being UB (fmt::num's `const MAX_DEC_N = u128::MAX.ilog10() ..` through NonZero::ilog10)
@@ -853,7 +850,7 @@
                          elem (when (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'index (first (nth p 2)))) p)
                          l (if elem ::elem (loc-of p))
                          _ (when elem (reset! elem-ty (nth (array-elem (second elem) (second (nth elem 2))) 2)))
-                         _ (do (written! (if elem (second elem) l)) (swap! dead disj l))]
+                         _ (written! (if elem (second elem) l) bi si)]
                      (case (first rv)
                        use (swap! env assoc l (operand (second rv)))
                        binop (swap! env assoc l (if (str/ends-with? (str (second rv)) "WithOverflow") (checked rv (local-ty l)) (binop rv (local-ty l))))
@@ -939,18 +936,18 @@
                                ;; borrowed value a nested allocation, _0 its pointer
                                (and (= l 0) value? nest-alloc (not deref?))
                                (let [v (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv))]
-                                 (swap! env assoc 0 {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v))]] :ty (local-ty 0)}))
+                                 (swap! env assoc 0 {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v) v)]] :ty (local-ty 0)}))
                                ;; queue 566 (C6 L1): a constant's own body reborrowing into _0 (`_0 = &(*_1)`, io::const_error!'s
                                ;; inline const after its promoted): _0 the same pointer
                                (and (= l 0) value? deref?)
                                (swap! env assoc 0 (assoc (or (get @env (second tp)) (no "a reborrow of a local not assigned" rv)) :ty (local-ty 0)))
-                               (= l 0) (reset! result (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv)))
+                               (= l 0) (let [v (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv))] (lend! (loc-of tp) ::result v) (reset! result v))
                                ;; RF15: `&*p` of a pointer local: the same pointer (a reborrow)
                                deref? (swap! env assoc l (assoc (or (get @env (second tp)) (no "a reborrow of a local not assigned" rv)) :ty (local-ty l)))
                                ;; RF15: a borrow of another local: its value an allocation of its own (CTFE's intern, a nested allocation)
                                ;; (RF16: kept in the local, as the other borrows are)
                                nest-alloc (let [v (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv))]
-                                            (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v))]] :ty (local-ty l)}))
+                                            (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v) v)]] :ty (local-ty l)}))
                                :else (no "a borrow but _0's" rv)))
                        ;; queue 600: a raw borrow (`&raw const *p`, `m as *const _`): of a pointer's pointee the same
                        ;; pointer, as a reborrow; of another local its value a nested allocation, as a borrow's
@@ -960,7 +957,7 @@
                                   deref? (swap! env assoc l (assoc (or (get @env (second tp)) (no "a raw reborrow of a local not assigned" rv)) :ty (local-ty l)))
                                   (and nest-alloc (seq? tp) (= 2 (count tp)))
                                   (let [v (or (get @env (loc-of tp)) (no "a raw borrow of a local not assigned" rv))]
-                                    (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v))]] :ty (local-ty l)}))
+                                    (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v) v)]] :ty (local-ty l)}))
                                   :else (no "a raw borrow" rv)))
                        ;; queue 600g (slice 21g): an enum value's discriminant as CTFE reads it (read_discriminant): the tag at
                        ;; its offset, a direct encoding's variant the one whose discriminant it is, a niche encoding's the niche
@@ -1022,7 +1019,7 @@
             ;; RF16: a call of core's `ptr::null::<T>()` or `ptr::null_mut::<T>()` (a thin T: library/core/src/ptr/mod.rs,
             ;; `without_provenance(0)`, the null pointer's 8 zero bytes), then its target; another call is the CTFE's
             call (let [[_ f cargs dest target] t
-                       _ (when (and (seq? dest) (= 2 (count dest))) (written! (second dest)) (swap! dead disj (second dest)))
+                       _ (when (and (seq? dest) (= 2 (count dest))) (written! (second dest) bi nil))
                        txt (str (when (seq? f) (second f)))]
                    ;; (nested ifs: the tools' host refused this loop's recurs inside a cond as not in tail position)
                    ;; K2 (G8): a call of a panic entry, which never returns (assert!'s `panicking::panic`, panic!'s panic_fmt,
