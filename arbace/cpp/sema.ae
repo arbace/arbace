@@ -3593,6 +3593,23 @@
   NX<int> false, `[g]() noexcept(noexcept(g(1)))` g<int>'s `noexcept(fp())`."
   false)
 
+(def ^:dynamic *nx-doubt* nil) ; atom, the code generator: why the noexcept-specifier noexcept-of judges was not evaluated (cpp-vector-order-1225)
+(def ^:dynamic *judging-nx* false) ; set while a noexcept-specifier's operand is analyzed
+
+(defn- open-scope?
+  "Whether a declaration of `scope` is a pattern's or an instance's whose arguments still name a template's parameter: nothing it says is
+  final, [temp.res.general]/6."
+  [scope]
+  (letfn [(dep? [x k] (and (pos? (long k))
+                           (cond (map? x) (or (#{:tparam :tparam-v :tspec :tdep :texpr :pack-exp :ttp} (:k x)) (some #(dep? % (dec (long k))) (vals (dissoc x :scope :node :init :def))))
+                                 (sequential? x) (some #(dep? % (dec (long k))) x)
+                                 :else false)))]
+    (loop [s scope k 0]
+      (cond (or (nil? s) (>= k 64)) false
+            (and (= :tparams (:kind s)) (some #(some (fn [e] (or (#{:ttp :nttp} (:e e)) (dep? e 12))) (if (map? %) [%] %)) (.values ^java.util.HashMap (:names s)))) true
+            (some-> (:cls s) abi/cls-peek :targs (dep? 12)) true
+            :else (recur (:parent s) (inc k))))))
+
 (defn- noexcept-of
   "Whether a function type's spelling says noexcept: `noexcept`, `noexcept(true)`, or noexcept(e) of a constant e
   true ([except.spec]/2; G4: the headers' noexcept(__and_<...>::value), evaluated in `scope`, not noexcept when it
@@ -3600,7 +3617,8 @@
   [scope ^String qt]
   ;; (review N2e: strict for a lambda-declarator's own call alone, ::own, any nested one -- another declaration's specifier
   ;; met while the operand is analyzed -- not)
-  (binding [*nx-strict* (if (identical? ::own *nx-strict*) ::own false)]
+  (let [doubt *nx-doubt*]
+  (binding [*nx-strict* (if (identical? ::own *nx-strict*) ::own false) *nx-doubt* nil *judging-nx* true]
   (let [qt (own-declarator (or qt "")) ; (cpp-right-1225: `int (*a() const noexcept)(int)`'s own is within its return type's parentheses)
         m (re-matcher #"\bnoexcept\b" qt)
         ;; (review N3: the function's own noexcept-specifier, at parenthesis depth 0 -- a parameter's `void (*)() noexcept`
@@ -3650,15 +3668,24 @@
                                            (tree-seq coll? (fn [c] (if (map? c) (vals c) (seq c))) a)))
                             (nx! (ex-info "codegen: use of parameter outside function body in a noexcept-specifier" {:codegen/refused :constexpr :cx/node x})))
                         ;; (review N2e: the operand's own nodes strict, *nx-strict* its root while it is analyzed)
+                        ;; (cpp-vector-order-1225: manifestly constant-evaluated, [expr.const], a null pointer among its values: <compare>'s
+                        ;; `noexcept(_S_noexcept<_Tp, _Up>())` of `(const _Tp *__t = nullptr, const _Up *__u = nullptr)` had been false)
                         v (try (ce-try (let [r (rv (binding [*cutoff* Long/MAX_VALUE *nx-strict* (when *nx-strict* x)] (analyze {:scope scope} x)))]
                                             ;; (cpp-checker-road-1224: an object of a class contextually converted to bool, `noexcept(L(1))`; had been false)
-                                            (if (abi/class? (abi/unq (:ty r))) (rv (to-bool r)) r)))
+                                            (if (abi/class? (abi/unq (:ty r))) (rv (to-bool r)) r)) (not (checking?)))
                                (catch arbace.lang.ExceptionInfo ex
                                  ;; (review N2a: a lambda-declarator's operand not analyzed -- a name of its own parameters, out of the
                                  ;; enclosing scope's sight -- refused by name in the code generator, never a guessed false)
                                  (when (and *nx-strict* (not (checking?)))
                                    (fail :noexcept "noexcept operand with an implicit call not resolved (" e "): " (ex-message ex)))
+                                 ;; (cpp-vector-order-1225, acd00's reading: no parameter open, so the program's error or a limit of ours,
+                                 ;; [except.spec]/13: false for whoever does not ask, and a refusal by name for who does, nx-doubted!)
+                                 (when (and doubt (not (checking?)) (not (open-scope? scope))) (reset! doubt (str e ": " (str/replace-first (str (ex-message ex)) "codegen: " ""))))
                                  nil))
+                        _ (when (and (nil? v) doubt (nil? @doubt) (not (checking?)) (not (open-scope? scope)))
+                            (reset! doubt (str e ": " (try (binding [*ce-manifest* true] (let [r (rv (binding [*cutoff* Long/MAX_VALUE] (analyze {:scope scope} x)))]
+                                                                 (ce-eval r))) "no number"
+                                                           (catch arbace.lang.ExceptionInfo ex (str/replace-first (str (ex-message ex)) "codegen: " ""))))))
                         ;; (cpp-static-assert-1224, the code generator: surely no constant, `noexcept(n)` of an int n, which had been noexcept(false))
                         _ (when (and (nil? v) (not (checking?)) (not *instantiating*) (map? x) (not (header-node? x))
                                      (not (loop [s scope k 0] (when (and s (< k 64)) (or (= :tparams (:kind s)) (recur (:parent s) (inc k)))))))
@@ -3711,7 +3738,8 @@
                   (fail :noexcept "noexcept operand with an implicit call not resolved (noexcept(" e "))")
                   :else (let [v (try (when-let [h (:trait-text @hooks)] (binding [*cutoff* Long/MAX_VALUE] (h scope e)))
                                      (catch arbace.lang.ExceptionInfo _ nil))]
-                          (and (number? v) (not (zero? (double v)))))))))))))
+                          (when (and doubt (not (number? v)) (not (checking?)) (not (open-scope? scope))) (reset! doubt (str e ": not a constant")))
+                          (and (number? v) (not (zero? (double v))))))))))))))
 
 (defn cx-noexcept-sure
   "cpp-last-e (the checker): the exception specification a function type's spelling `qt` gives, as a sure value: true
@@ -4590,10 +4618,10 @@
                               (every? (fn [p] (some #(not (str/ends-with? (str (:kind %)) "Attr")) (kids p))) (rest pn)))))
             (throw (ex-info "codegen: invalid constructor: its only parameter of its own class type" {:codegen/refused :decl :cx/node n})))
         ;; (cpp-def3: the noexcept-specifier's surely failing operand, kept for cx-nx-needed!)
-        nx-e (atom nil)
+        nx-e (atom nil) nx-d (atom nil)
         nx-v (if-some [r (when-not (checking?) (road-nx tscope qt))]
                r
-               (binding [*cx-nx-error* (when (checking?) nx-e)] (noexcept-of (sig-scope tscope cid n qt) qt)))
+               (binding [*cx-nx-error* (when (checking?) nx-e) *nx-doubt* (when-not (checking?) nx-d)] (noexcept-of (sig-scope tscope cid n qt) qt)))
         ;; (cpp-def3, the checker: before C++17, a dynamic exception specification's type-ids resolved with the declaration
         ;; ([except.spec] of C++14, /2: each an adjusted type, no incomplete one): one naming a member of a type that is no class --
         ;; `throw(typename T::X)` for T = void -- is GCC's "'void' is not a class, struct, or union type", at the function:
@@ -4688,6 +4716,7 @@
            :noexcept (or nx-v (and (linkage-c? home) (not cid) (or (contains? #{"abort" "exit" "_Exit" "quick_exit"} nm)
                                                                                        (contains? clang-nothrow-libc nm))))
            :noexcept-false (boolean (re-find #"\bnoexcept\s*\(\s*false" (or qt "")))
+           :nx-doubt @nx-d
            ;; queue 351: `throw()`, clang's EST_DynamicNone: before C++17 an exception filter, not noexcept's terminate scope
            :dynamic-none (boolean (and (not (re-find #"\bnoexcept\b" (or qt ""))) (re-find #"\bthrow\s*\(\s*\)" (or qt ""))))
            :linkage (if (linkage-c? home) :c :cpp)
@@ -7047,7 +7076,7 @@
 (defn dropped-choices
   "cpp-headers-8-1224: the messages of *drop-choices* whose declaration is still dropped (one declared on a later round is no loss)."
   []
-  (when (and *drop-choices* *header-drops*) (let [ds @*header-drops*] (vec (for [[k m] @*drop-choices* :when (contains? ds k)] m)))))
+  (when (and *drop-choices* *header-drops*) (let [ds @*header-drops*] (vec (for [[k m] @*drop-choices* :when (or (contains? ds k) (and (vector? k) (= ::nx (first k))))] m)))))
 
 (defn drops-used!
   "cpp-lookup-late-2-1225 (B3): something of the program, `what`, decided where a header's declaration that was dropped had a say: each drop
@@ -8068,6 +8097,19 @@
                   (str "member '" (:name fl) "'"))))
             (:fields c)))))
 
+(defn- undoubt! "The specifier of the function `fid` evaluated after all: what asked for it before is no refusal." [fid]
+  (when *drop-choices* (swap! *drop-choices* dissoc [::nx fid])))
+
+(defn- nx-doubted!
+  "cpp-vector-order-1225: whether the function `f` throws is asked, and its noexcept-specifier was not evaluated: never a guessed false. Within
+  another noexcept-specifier that one is in doubt too; else the program is refused by name when it is analyzed, as for a dropped declaration
+  (a constraint or a trait that asked would have made a plain refusal its false)."
+  [f]
+  (when (and (:nx-doubt f) (not (checking?)))
+    (let [m (str "whether " (:name f) " is noexcept, its noexcept-specifier not evaluated, " (:nx-doubt f))]
+      (when *judging-nx* (fail :noexcept m))
+      (drop-choice! [::nx (:id f)] m))))
+
 (defn- late-noexcept!
   "cpp-requires-1224, the code generator: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, of
   the enclosing classes too: the operands of `id`'s members, and of its nested classes', judged again when the outermost class
@@ -8085,7 +8127,8 @@
         (if outer
           (abi/update-cls! outer update :nx-open (fnil into []) ids)
           (loop [left 8]
-            (let [changed (filterv (fn [fid] (let [f (fnd fid) [sc qt] (:nx-late f) v (boolean (noexcept-of sc qt))]
+            (let [changed (filterv (fn [fid] (let [f (fnd fid) [sc qt] (:nx-late f) d (atom nil) v (boolean (binding [*nx-doubt* d] (noexcept-of sc qt)))]
+                                               (when (not= @d (:nx-doubt f)) (upd-fn! fid assoc :nx-doubt @d) (when-not @d (undoubt! fid)))
                                                (when (not= v (boolean (:noexcept f)))
                                                  (upd-fn! fid assoc :noexcept v)
                                                  ;; (a static one's type is a function's own, its pointer's too)
@@ -20712,7 +20755,13 @@
         ;; (cpp-ce2: in a function template's specialization, the global scope's declarations at the point of instantiation,
         ;; [temp.point]/1, [temp.res.general]/1: a dependent new-expression's allocation function, [expr.new]/12 -- std::construct_at's
         ;; placement new over construct_at.h's operator new declared after it)
-        [scope ids] (if (and (checking?) (some-> (:fn-id ctx) fnd :tinst)) (binding [*cutoff* Long/MAX_VALUE] (alloc-lookup cid nm global?)) (alloc-lookup cid nm global?))
+        ;; (cpp-lookup-late-2-1225, acd00's reading: the code generator's too, and a class template's instance, up to its point of
+        ;; instantiation, as g++ and clang++: libstdc++'s __is_nothrow_new_constructible_impl, written before <new>'s placement form)
+        [scope ids] (binding [*cutoff* (cond (some-> (:fn-id ctx) fnd :tinst) Long/MAX_VALUE
+                                             (loop [s (:scope ctx) k 0] (when (and s (< k 64)) (or (= :tparams (:kind s)) (boolean (some-> (:cls s) abi/cls-peek :targs)) (recur (:parent s) (inc k)))))
+                                             (max (long *cutoff*) (long (adl-cutoff)))
+                                             :else *cutoff*)]
+                      (alloc-lookup cid nm global?))
         try-res (fn [args] (try (resolve-overload ids args nil) (catch arbace.lang.ExceptionInfo x (if (= :overload (:codegen/refused (ex-data x))) nil (throw x)))))
         ;; (the implicit global declarations are always there, [basic.stc.dynamic]/2: a program's own global placement
         ;; form does not hide them)
@@ -23167,6 +23216,7 @@
 (defn fn-nothrow?
   "Whether the function `f` is declared non-throwing, or is so implicitly ([except.spec]/7-11)."
   [f]
+  (nx-doubted! f)
   (let [own? (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f))))]
     (cond (or (:noexcept f) (:lambda-nx f)) true
           (or (checking?) (nil? (:cls f))) (boolean own?)
