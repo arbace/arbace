@@ -1392,6 +1392,7 @@ writes (`Lock`, `Condition`, `Executor`, `ExecutorService`, `Future`, `ThreadFac
 | `TestUncaughtExceptions` | the message without a handler (through a captured host), the thread's and the default handler, `printStackTrace` on the standard error |
 | `TestRunMain` | status 1 after an uncaught exception, the message, waiting for a non-daemon thread |
 | `TestRunMainEnd` | a thread that joins `main` goes on once main returned; `main` is terminated, its handler null |
+| `TestMainNumberFreedOnce` | `main`'s thread number is freed when it ends, not again when its `Thread` is collected |
 | `TestHandlerThrows` | an uncaught exception handler that throws: HotSpot's line on the standard error |
 | `TestThreadNumbersRecycled` | 2,000 sequential threads keep their numbers below 1,000 |
 | `TestVirtualThreads` | the builder's counted names, `isVirtual`, daemon only, a started virtual thread |

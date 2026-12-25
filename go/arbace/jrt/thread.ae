@@ -40,7 +40,7 @@ arbace_local.go): the box's vCPUs.\n"
 ;; ---------------------------------------------------------------------------------------
 ;; Thread numbers: the owner field of thin locks (monitor.go) holds 22 bits, so numbers are
 ;; recycled: a jrt thread's number is freed when its run ends, an adopted goroutine's when
-;; its Thread is collected (runtime.AddCleanup). 0 is no thread.
+;; its Thread is collected (runtime.AddCleanup), or when main ends (RunMain's terminate). 0 is no thread.
 
 (go/var ^{:tag sync/Mutex} numMu)
 (go/var ^{:tag (slice uint64)} numFree)
@@ -180,7 +180,9 @@ the thread is blocked on (AbstractInterruptibleChannel.blockedOn), or nil (JCS16
 system class loader, as the JVM's main thread's\n"} cclSet
           ^{:tag bool :doc "made with inheritInheritableThreadLocals false: start copies no inheritable values\n"} noInherit
           ^{:tag (* ThreadGroup) :doc "jdk26u's holder.threadGroup (JCS322 (a), threadgroup.ae): the creating thread's
-group or the constructor's; an adopted thread's the main group\n"} group))
+group or the constructor's; an adopted thread's the main group\n"} group
+          ^{:tag bool :doc "made by adopt; numCleanup frees its number when it is collected\n"} adopted
+          ^{:tag runtime/Cleanup} numCleanup))
 
 (go/var Thread_class
   (Define (addr (lit ClassInfo :Name "java.lang.Thread" :Kind KindClass :Modifiers AccPublic
@@ -360,6 +362,11 @@ end (added by start already, Impl_Start__V).\n"
   (.Store (.-state t) threadTerminated)
   (close (.-done t))
   (setLocal nil)
+  ;; an adopted thread that ends (main): its number is freed here, so not again when its Thread is collected, by when another
+  ;; thread has the number, whose monitors a third would then share (t is reachable past Stop: used below)
+  (when (.-adopted t)
+    (.Stop (.-numCleanup t))
+    (adoptedRemove (.Load (.-num t))))
   (freeNum (.Swap (.-num t) 0))
   (liveRemove t)
   (when (not (.Load (.-daemon t)))
@@ -716,7 +723,8 @@ the goroutine ends).\n"
     (setLocal (conv unsafe/Pointer t))
     ;; management.ae: an adopted thread is no live thread of the counts, but can own a monitor
     (adoptedAdd n t)
-    (runtime/AddCleanup t freeAdopted n)
+    (set! (.-numCleanup t) (runtime/AddCleanup t freeAdopted n))
+    (set! (.-adopted t) true)
     t))
 
 (go/func Thread_CurrentThread__Thread "Thread_CurrentThread__Thread is Thread.currentThread().\n"
