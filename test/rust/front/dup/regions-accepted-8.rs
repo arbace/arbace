@@ -48,7 +48,8 @@ mod held {
     fn r6<'a, 'b>(v: &'a [i32], w: &'b i32) -> Box<dyn Iterator<Item = &'a i32> + 'a> where 'b: 'a { Box::new(bo(v, w)) }
     fn r7<'b>(v: &'b [i32]) -> impl Iterator<Item = &'b i32> { let w = vec![1]; let n = ev(&w).count(); ev(v).chain(ev(v)).take(n) }
     struct S(Vec<i32>);
-    impl S { fn i(&self) -> impl Iterator<Item = &i32> { self.0.iter() } fn b(&mut self) -> usize { let mut n = 0; for x in self.i() { n += *x as usize; } self.0.push(1); n } }
+    impl S { fn i(&self) -> impl Iterator<Item = &i32> { self.0.iter() } }
+    fn hb(s: &mut S) -> usize { let mut n = 0; for x in s.i() { n += *x as usize; } s.0.push(1); n }
 }
 // an opaque type beside the function's own, out of its own call (acd0)
 mod own {
