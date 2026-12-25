@@ -366,13 +366,20 @@
   (concat (completed-first (filterv #(< (long (or (:pos %) -1)) (long *cutoff*)) (.get ^java.util.HashMap (:names ns) (ucn-name nm))))
           (mapcat #(adl-names % nm) (filter cx-inline-ns? (:usings ns)))))
 
+(defn- unhidden
+  "cpp-hidden-friend-1225, the code generator: the entities `es` of a namespace that ordinary lookup finds: not a function (template) that friend
+  declarations alone declare, nor one before its namespace's own declaration (:ns-pos), [dcl.meaning.general]/2.3: argument-dependent lookup's,
+  adl-names; `n::f(a, 1L)` had called A's hidden friend f(A, long), not n's f(A, int)."
+  [es]
+  (if (checking?) es (remove #(or (:friend-cls %) (when-let [p (:ns-pos %)] (>= (long p) (long *cutoff*)))) es)))
+
 (defn- find-here
   "The entities `nm` names in `scope` itself (a class: with its bases', [class.member.lookup])."
   ([scope ^String nm] (find-here scope nm false))
   ([scope ^String nm unqualified?]
    (if (= :class (:kind scope))
      (seq (map second (class-lookup (:cls scope) nm unqualified?)))
-     (or (seq (own-names scope nm)) (when (and *header-drops* (:names (meta *header-drops*))) (dropped-name! nil scope nm) nil)))))
+     (or (seq (unhidden (own-names scope nm))) (when (and *header-drops* (:names (meta *header-drops*))) (dropped-name! nil scope nm) nil)))))
 
 (declare header-entities)
 
@@ -407,7 +414,7 @@
   ;; (cpp-decl2: a scope without names, a using-directive's nominee no declaration made -- `using namespace std;` without a
   ;; header, lookup/missing-std-include-7.C -- has none of them)
   (let [es (some-> ^java.util.HashMap (:names s) (.get (ucn-name nm)))]
-    (if (= :ns (:kind s)) (filterv #(< (long (or (:pos %) -1)) (long *cutoff*)) es) (vec es))))
+    (if (= :ns (:kind s)) (vec (unhidden (filterv #(< (long (or (:pos %) -1)) (long *cutoff*)) es))) (vec es))))
 
 (defn- cx-inline-ns? [u] (.containsKey ^java.util.HashMap (:names u) " inline"))
 
@@ -4952,7 +4959,7 @@
         _ (when (and old (= :ns (:kind scope)) (if (checking?) (= scope home) (identical? (:names scope) (:names home))) (:friend-cls (fnd old)))
             (upd-fn! old dissoc :friend-cls :cx-friend-decl)
             (let [^java.util.HashMap m (:names home) k (ucn-name nm)]
-              (when-let [es (.get m k)] (.put m k (mapv #(if (= old (:id %)) (dissoc % :friend-cls) %) es)))))
+              (when-let [es (.get m k)] (.put m k (mapv #(if (= old (:id %)) (assoc (dissoc % :friend-cls) :ns-pos (long (or (:_b n) 0))) %) es)))))
         _ (when (and old (or bns hidden))
             (enter! (if bns scope home) (if (= k :ctor) " ctor" (if (= k :dtor) " dtor" nm)) (cond-> {:e :fn :id old :pos (:pos f)} bns (assoc :defaults (block-defaults n scope old nm)))))
         id (or old (next-id))
