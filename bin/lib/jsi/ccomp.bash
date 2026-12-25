@@ -11,7 +11,7 @@
 #                                         .tmp/jsi-ccomp/brotli/brotli.nodes, kept by the key: about 30 minutes, 4.5 GiB, interpreted), its constant
 #                                         initializers made data (ccomp-nodes.py data: 140 MB of stores to 8 MB), written as Go and read into
 #                                         the forms go/arbace/js/bun/brotli.ae and brotli/nodes.ae (repr/go's native reader)
-#   bin/lib/jsi/ccomp.bash verify brotli built afresh into .tmp/jsi-ccomp/brotli/verify and compared with the committed forms
+#   bin/lib/jsi/ccomp.bash verify brotli built afresh into .tmp/jsi-ccomp/brotli/verify and compared with the committed forms but aot's
 #   bin/lib/jsi/ccomp.bash aot NAME       the compiled world (JS11.4 round 3): the node program (brotli's, go/arbace/js/bun/brotli; zstdc's, pyi's
 #                                         go/arbace/clib/zstd, the same build) translated by cf2g (ccomp-aot.ae, tools/pyi/clib/aot_forms.ae
 #                                         for this package) into the Go forms go/arbace/js/bun/NAME/aot.ae and aot/prog.ae (package
@@ -100,7 +100,8 @@ case $cmd in
     echo "go/arbace/js/bun/$lib built (key $(key))" ;;
   verify)
     forms_into "$work/verify"
-    if diff -r "$root/go/arbace/js/bun/$lib" "$work/verify/forms/go/arbace/js/bun/$lib" >/dev/null \
+    # (the compiled world beside the node program is aot's, with a digest of its own: bin/pyi-clib forms-check)
+    if diff -r -x aot -x aot.ae "$root/go/arbace/js/bun/$lib" "$work/verify/forms/go/arbace/js/bun/$lib" >/dev/null \
        && cmp -s "$root/go/arbace/js/bun/$lib.ae" "$work/verify/forms/go/arbace/js/bun/$lib.ae"; then
       echo "ccomp: go/arbace/js/bun/$lib is the build's, byte for byte"
     else
