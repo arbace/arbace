@@ -5063,10 +5063,37 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   *The borrow checker without regions* (`arbace.rust.front.borrowck`, over the MIR as built): a move out of what cannot be moved from
   (E0507, E0508, E0509), a use after a move (E0382), a second assignment (E0384), a write through a `&`, a `*const` or what is not
   `mut`, a closure's captures too (E0594, E0596: `*x = 3` with `x: &i32` ran before), a reference to a packed field (E0793).
+  *The loans* (`arbace.rust.front.nll`, rust-regions-1224): each place's regions numbered afresh over the MIR of the check, as rustc renumbers them;
+  what an assignment, a borrow, a call's signature and its clauses say of them, by variance; a region is the points where a local that holds
+  it is live, and those of the regions it outlives; a loan is in scope through its region's points until its place is assigned; an access that
+  conflicts with one is E0499, E0500 to E0503, E0505, E0506, E0510, E0515, E0524, E0597, E0373, E0713 or E0716. **What is not known says nothing**: a type
+  no interface tells, a projection none of the impls gives, what a closure gives back, a lifetime written inside a body. A projection or an opaque
+  type is live by its bounds: by nothing where one is `'static`. So a loan may be found shorter
+  than rustc's, and a wrong program taken, but none longer, and no right program refused. Judged by rustc's own dump of its loans
+  (`bin/rust-front nll-check`: the record is `-Zdump-mir=nll`'s of the pinned rustc; none may be longer, the shorter ones are named in
+  `test/rust/front/nll/known.txt`; each rule left out is seen) and by `dup-check`'s regions-refused and regions-accepted.
+  *What a signature promises* (the same solve): the regions that a function's signature names, and what its clauses, its traits' and its types' implied
+  bounds say of them; one that reaches another without a promise is E0621, E0521 or rustc's "lifetime may not live long enough" (no code), a type
+  parameter that must outlive one is E0310, E0309 or E0311, and before edition 2024 a lifetime that an opaque type hides and its bounds do not name is
+  E0700. A signature that holds what is not known is not asked. A closure's own body is not asked.
+  The bounds that std's types write (`Ref<'b, T: 'b>`) are a table, `nll/std-bounds`, since std's interface does not tell them; nll-check holds it to the pinned rust-src.
+  What an impl's associated type asks (`type O = &'a X`: `X: 'a`) must come from the impl's clauses, its own, or what its header's types imply: E0309, E0310,
+  E0491, E0478 (`nll/unpromised`, `dup/assoc-outlives.rs`); a header or a value with a projection is not asked.
+  *The lifetimes' names* (rust-lifetime-names-1224, no region): one not declared or not to be named there (E0261, E0262, E0401, E0496, E0637, E0770), a binder's
+  (E0316, E0581, E0582), one left out where none is lent (E0106, E0726), a path's and an impl's (E0107, E0207, E0794), an object's (E0226 to E0228); E0195.
   What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
-  **Left, each taken in silence unless it says otherwise**: *all that asks regions* (E0499, E0502, E0503, E0505, E0506, E0510, E0515, E0521, E0597,
-  E0621, E0716, E0373, E0310, E0195, E0261, E0582, E0637): a program that breaks only these has the meaning its text says, but may read
-  freed memory; *inference* (E0282, E0283, E0790: a type nothing tells; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
+  **Left, each taken in silence unless it says otherwise**: *of the lifetimes, six kinds, so the check is not complete*: a loan that only a closure's result keeps, and what a
+  closure's own body asks (`dup/taken-loans.rs`: 14 functions that rustc refuses, all taken); a lifetime written inside a body (`let y: &'static i32 = x`,
+  a turbofish, a cast; the same file: 9 functions, all taken); a projection that must outlive a lifetime (`T::O: 'static`; 2),
+  or that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: Tr<'x>`), and
+  what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
+  the lifetimes in a `fn` pointer's type (2) and in a trait object's arguments (`dyn Ga<'a>` taken for `dyn Ga<'static>`; 7);
+  what only a bound says: an iterator's item by an opaque type's, or by a function that is an argument (`pipe(&v).next()`, pipe's result an
+  `impl Iterator<Item = &'a str>`, or `v.iter().map(String::as_str).next()`, returned as `Option<&'static str>`: E0515), the result of a type parameter's
+  own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 4). A coroutine's too. A program that
+  breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
+  items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside
+  `T: Tr<'static>`'s E0283 too; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
   (E0492, E0493, E0764; E0010); E0080 is told where the constant is evaluated, not where it is unused; E0091, E0130, E0221, E0308 between two
   closures or of a literal under a reference, E0446, E0565, E0569, E0697, E0720, E0735, E0795; E0658 of `default fn`, `#[lang]`,
   `#[thread_local]`, `#[rustc_*]`; the lints that deny by default (`static_mut_refs`), an `extern` block not `unsafe`, a macro's fragment
@@ -24161,6 +24188,127 @@ Before the cures, core had 76 (the JSON parser refused, iter.Pull a crash): two 
 - iter.Pull refused (status 125), as the table says (GR6: its coroutines are the runtime's). The refusal's word "assembly" is
   not this function's case (a go:linkname of the runtime), but the class is test/goi/divergences.edn's `:foreign-code`, by design.
 
+### 28.15 As built: one literal twice in a statement (2026-12-25, branch core-go-literals-1225)
+
+A literal (true, false, nil, a small number) is one object wherever the reader puts it, so the checker's nodes of it are told
+apart by their parent form, then their line, then one parent's order (CR11-G10 (a), §25.8; `arbace.kernel.go`'s `view`). A statement
+the checker keeps no node of the form of (a return, an assignment `x, y = 0, 0`) leaves its operands' nodes with the function as
+their parent. The line then gives them all, and when their types disagree (`return n, true, true` for `(int, any, bool)`) the whole
+program was refused `typed`. Same root as `for { }` in §28.14.
+
+- **The cure:** when no node has the statement for its parent, the line's nodes of the literal are taken in the checker's order,
+  the first not lowered yet, as one parent's twins already were. This holds only when there are as many of them as the statement
+  has operands of that value, its own or a `(values ...)` operand's: one to one. Otherwise the refusal stays.
+- **What was refused:** of the shapes named, a return's values and an assignment's (`x, y = 0, 0`). A call's arguments, a method's,
+  a deferred or `go` call's, `x, y := any(0), 0`, composite literals (keyed or not, a slice's, a map's) and comparisons with nil
+  of two types lowered before; each is right on both roads now.
+- **Rows:** go_diff_sample's `twoTypes`/`litTypes` (the values' dynamic types printed, Go's answer in go_diff_sample.out). At
+  764f17f7d5 the sample does not lower: `a literal the checker types two ways at line 253: 1 (["any" "int" :const] [nil "float64"
+  :const]) in (return 1 1 true true)`. Its control `two-types-order` gives the return's first 1 the second's float64, and the
+  evaluator's run differs.
+- **Two local types of one spelling in one function** (`type named interface{...}` in two blocks): refused `type`, `two types of
+  the package spelled named` (corego's types by spelling, CR11-G19 (a)). That is not the literals' views. In two functions they are
+  each the function's own and run on the evaluator. Taken since: §28.17.
+- Still CR11-G10 (a): an order, not a position. (b), each literal's node by its position recorded by the checker, would be exact; a
+  change to arbace.go.check, not made here.
+
+### 28.16 As built: an element's store whose index and value are one literal (2026-12-25, branch core-go-literals-1225)
+
+In `m[1] = 1` (a `map[any]int`), `a[0] = 0` (a `[2]any`), `m[true] = true` or `h[3] = 3` (a `[4]int16`), the index and the value
+are one literal at two types. The checker checks `(aset A I V)` as `(set! (aget A I) V)` of its own. The statement's metadata is on
+its `aget`, so the index's node has a parent the lowering finds by that metadata. The assignment keeps no form, so the value's node
+has the function or block for its parent. `view` found the index's node by the metadata for the value too: the value was lowered at
+the index's type. On the core that ended the build (`goi's builder: a :R node where a :I is wanted`, or the reverse). Where the
+two types lower alike it was silent: `[4]int16` with an int index, `map[int8]any`. goi, the printer and the lines were right. It
+was there before §28.15 (764f17f7d5 fails on the same programs).
+
+- **The cure:** the parent forms tell them apart, which is option (a). When the lowered parent is an `aset` whose index and value
+  are both the literal, and the views found by the metadata (the index's) are lowered already, the value takes the line's other
+  view. The lowering lowers the index first (`lower-values [i v]`). Two such views on the line that disagree are refused `typed`.
+- **The other statement kinds, by how they are told:**
+  - `op=` (`m[1] += 1`): the `aget` is the source's own form, its parent; the value is the line's other.
+  - `x[i], y[j] = a, b`: the `aget`s are the source's forms.
+  - An index inside an index (`g[1][1] = 1`): the outer store is an `aset`, the cure.
+  - A method's receiver and its argument (`putter{1}.put(1)`): two parents.
+  - A map literal's key and value (`map[int8]any{1: 1}`): one parent, the checker's order the text's (`{:key :value}`).
+  - A slice's keyed element (`[]any{2: 2}`): the lowering asks only the value's view, which the checker's node holds first.
+  - A return's values and `x, y = 0, 0`: §28.15's order.
+  - `case` lists (`case int8(3), 3`): a conversion is their own parent; `case 1, 1` is a duplicate Go refuses.
+  - A send has one operand of a value, and `:=` and `var` with two types need a conversion, the literal's own parent.
+- **Rows:** go_diff_sample's `indexValue` (each pair's dynamic types printed, Go's answer in go_diff_sample.out). At 558fe6e5d8,
+  `indexValue` is left to goi (`goi indexValue 288 build goi's builder: a :R node where a :I is wanted`), its output still Go's.
+  Now the sample's 31 functions are all on the evaluator. Its control `refused-index-value-order` gives `m[1] = 1`'s value the
+  index's interface, as the old view did, and the builder refuses `indexValue` again. `two-types-order` moved to `:id 1030` (`:id 1032` since §28.17's rows).
+- **Still refused, loud, by the rule (no row runs them yet):** two such stores on one line whose values' views disagree (the
+  refusal `typed` above), and a closure's `return 1, 1` on the line of its outer function's return (§28.15's one to one fails).
+  Positions recorded by the checker, CR11-G10 (b), would be exact; not made.
+
+### 28.17 As built: two function-scoped types of one name (2026-12-25, branch core-go-locals-1225)
+
+Two blocks of one function may each declare `type named struct{ n int }` (or an interface). They are two types: Go prints
+`main.named` for both, and an assertion of one's value to the other fails (`interface {} is main.named, not main.named (types
+from different scopes)`). corego's table of types by spelling (CR11-G19 (a)) had one spelling for both. It made it
+`::ambiguous`, and the function was refused `type`, `two types of the package spelled named`. In two functions each was the
+function's own and ran.
+
+- **The cure:** the core spells such a type by its number, `named·N`, N being the `:goi/vargen` goi's checker gives every
+  function-scoped defined type (gc's noder's order, GR9c).
+  - It applies only to a name two of the package's local types share: `kg/local-dups` over the checked trees, as
+    `arbace.go.check.types/*local-names*`, which `named-str` honours.
+  - The lowering binds it around the unit's spelling, and corego's `tstr` around its tables, from the same trees, so the unit and
+    the evaluator agree.
+  - Go's own text (`%T`, the assertion's message, reflection) never sees the binding and stays `main.named`.
+- **Row:** go_diff_sample's `localNames` holds two `named` structs as one map's keys of `any`, plus an assertion that must fail
+  (recovered, Go's message). `localIfaces` holds two `named` interfaces of different methods. Without the cure (aafb5e8659's
+  lowering and evaluator, the same forms) both are goi's: `goi localNames 333 type op 1351 obj.new: two types of the package
+  spelled named`, and `obj.cast` for `localIfaces`. Now the sample's 33 functions are all on the evaluator, output Go's.
+- **Not changed here:** a local type and a package type of one name (a name no two local types share keeps Go's spelling). Go's
+  test `bigmap` (`map[T]V` of local types of two blocks, left refused `type` in §28.11 and §28.12) may now be taken; it is not
+  rerun on this branch.
+
+### 28.18 As built: a local spelled as a predeclared name (2026-12-25, branch go-ordinary-2-1225)
+
+`true := false`, `nil := 3`: the forms name such a local `(go/id "true")` (doc/go/SPEC.md §4.4). §28.11 took the package-level
+ones. A local was refused where it was bound (`shape`, `a binding target of no name: (go/id "true")`), and that refusal is the
+whole program's. go-ordinary-2-1225's scopes_shadow found it.
+
+- **The cure:** a binding target `(go/id S)` binds the local named S (`place.cell :name S`), and `local` looks such a form up by S.
+  So a read of it is the local's `place.cell-get`, as a symbol's is. The checker's node gives its type.
+- **Row:** go_diff_sample's `shadowTrue` (`true := false`, `false := !true`, `nil := 3`, an inner block's `true := "inner"`).
+  - The merged sample, lowered by 8b9d5e9b26's go.ae (no cure): `shape a binding target of no name: (go/id "true")`, the whole
+    sample refused.
+  - With the cure, its 35 functions are all on the evaluator and the output is Go's.
+  - Control `shadow-true-cell` reads the local `false`'s cell for a read of `true`; the output differs (`true true 3 false`).
+  - With shadowTrue before varLines in the unit, `two-types-order` is at `:id 1034` and `refused-var-lines-order` at `%1136`.
+- **Still refused:** a parameter named by go/id (§28.11). Not tried here: an assignment to such a local (`true = x`), whose place
+  the lowering looks up for symbols.
+- **Found beside it:** scopes_shadow now lowers. Its main stays goi's, with the right output, for a local alias spelled as
+  a predeclared type (`type int = string`; `var s int`): `type op 43 core.const: two types of the package spelled int`. The
+  alias prints as its name, and the core's table finds both types under that name. Not cured here.
+
+### 28.19 As built: a let's binding pairs of several lines (2026-12-25, branch core-go-locals-1225)
+
+The forms make consecutive declarations one `let`: `var v, w any = 1, 1` then `var c, d small = 1, 1`, and the specs of a
+`var ( ... )` block. The lowering bound `*line*` to the let's line for every pair. So a later line's literals were looked up
+among the first line's views, wherever the function had the same literal before (a1dc's six lines). The value was then lowered
+at the other line's type, and the build ended: `goi's builder: a :R node where a :I is wanted`.
+
+- **The cure, option (a):** each pair is lowered at its own line, its target's `:name-pos` (`pair-line`), with the let's line
+  as `*let-line*`. A literal no view of its own line has (a var block's specs, whose nodes the checker gives the block's line)
+  is looked up at the let's line, in the checker's order among them. Views that disagree there are still refused `typed`.
+- **Row:** go_diff_sample's `varLines`, each value printed with %T:
+  - `var x any; x = 1`, then the two var lines;
+  - `k1, k2 := 1, 1` beside `var k3, k4 float64 = 1, 1` and `any(1), int8(1)`;
+  - a var block of a typed constant and literals (`a1 int16 = one`, `b1 any = one`, `c1 small = 1`, `d1 = 1`).
+  - At f77c6ded74 (the same forms) `goi varLines 371 build goi's builder: a :R node where a :I is wanted`. With `pair-line`
+    alone the var block still failed (its literals were looked up on their own lines, where the checker has none). Now the
+    sample's 34 functions are all on the evaluator, output Go's.
+- **Mutant:** control `refused-var-lines-order` binds `c` to the line before's boxed 1, as the let's one line did; the builder
+  refuses `varLines`. Giving `c` an `int` 1 instead is silent (an `int8` cell either way), the harmless kind. `two-types-order`
+  now `:id 1033`.
+- **Left:** `*let-line*` stays bound while a pair's initializer is lowered, a function literal's body included; there it is
+  used only when a literal has no view on its own line.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
@@ -27915,6 +28063,27 @@ Java's collections, a bank, an interpreter, a tokenizer, ...) and 13 more on wha
    a road that throws cannot be a known difference, so it is to be kept with the seed that has the cure.
 4. *Not cured*: `proxy` of a class the Go build has no proxy of is refused by name (`java.io.FilterReader`; doc/go/EVAL-NOTES.md); `Math/exp`'s last
    digit, as `Math/cbrt`'s above.
+
+### 33.18 The libraries, and the core's less used parts (clojure-libs-1225)
+
+80 programs in `test/core/clojure/cdiff/libs/`, about 2,700 forms, each printed with its value or its exception's class and message: 53 over the vendored
+libraries (string, set, walk, zip, edn, pprint with cl-format, test with tap and junit, data, stacktrace, template, inspector's text side, instant,
+spec.alpha, java.io, java.process, java.shell, reducers, datafy, main, repl, reflect, the core protocols, server's prepl, xml's elements, math) and 27 over
+transducers, iteration, tap>, agents, refs, delays, vars, hierarchies, records, `ns`, reader conditionals, tagged literals, the reader, the printer, how much a lazy
+sequence computes, chunks, macros, arities, numbers, order, names, arrays, transients, Java's collections, the compiler's errors. By hand, as §33.17's. What
+the four roads and the JVM differed in:
+
+1. *A field given twice* (`(deftype T [a a])`, `(defrecord R [a b a])`, `[x-y x_y]`): the JVM refuses the class, every road of ours made it, the last field's
+   value under the name. `NewInstanceExpr.compileStub` refuses it with the JVM's error now, by name and class of value as the JVM has them (a `^long a`
+   beside an `a` is two fields). Kept program `twofields`; known.edn has stage 0's lines until a seed. A method given twice was refused already; one given twice
+   to `definterface` is still taken.
+2. *A macro called with a wrong number of arguments, on the core's road*: `Wrong number of args (2)` for none, the two hidden arguments counted.
+   `macroexpand1` knows a macro's own error by the fn's name, and corejrt's ArityException had it demunged. Kept program `arities`.
+3. *By design, not judged*: `arbace.xml/parse` (RPS56: the Go build has no SAX; `emit` and the elements are judged); `:line` in a constant's metadata a long on the
+   core's road (known.edn's `line-a-long`); more than four primitive parameters taken (`prims-over-4`); a file of `.ae` in what a load looked for.
+
+The check itself had two faults: c2j's road refused a deftype of a core protocol (`arbace.core.protocols/IKVReduce`), whose interface is evaluated here and a
+class of the program in a build (`arbace.lang`'s interfaces, `IProxy` among them, keep the emitter's own answer), and its stand-in of `AOTRestFn` computed one element more of `apply`'s sequence than AOTRestFn does.
 
 ## 34. The passes over the flat dialect
 
@@ -33148,7 +33317,7 @@ arm64's `adds` of a shifted register; `W0 [X0 0 32 :zero]`, `WZR :zero`:
 | a memory operand's five parts | five names of the pattern and a definition `(ea base scale index disp)`, which cuts an address of 32-bit registers by `width`. A segment is matched by its name, with its base's cell, or by `nil` |
 | `lock add` | a row of its own with `{:mods [lock]}` and `rmw` |
 | `mul`, `div` through RDX:RAX | the cells by name, `(join RDX RAX)`; the division's error a `trap` before it |
-| `rep movs` | `while` over `let` names, the cells set after |
+| `rep movs` | `while` over `let` names, the cells set after (a name the loop makes again is no known number after it: mach-amd64-rep-known) |
 | `push`, `call`, `ret` | the stack's cell set, `st` and `ld`; `(ret (ld u64 RSP))` |
 | `movsd` | from a register `(join (hi a) (lo b))`, from memory `(wide u64 (ld u64 p))` |
 | an extended register, option and amount in one number | a `case` over `cv`: `(cv i8 x)` is a negative number for a byte's upper half, whatever reads it |
@@ -33451,7 +33620,8 @@ threads are involved: one thread's state, the threads a program makes are §44.1
   and taken back after it (a call's cost), and the address after the call is kept in the state (`:pc`).
 - **rt_sigaction**: the judge keeps the program's handler, flags, restorer and mask of each signal in a table of its own, and tells crt one handler
   for all, `mach$signal`, by rt_sigaction's struct as crt takes it (riscv64's has no restorer and its mask at 16). The old action is the program's,
-  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
+  in its instruction set's struct, its flags those Linux keeps (since 5.11, `UAPI_SA_FLAGS`: SA_RESTORER only where the instruction set defines it, not on
+  riscv64; never SA_UNSUPPORTED), as a program that asks which it has finds them (riscv-ordinary-1225: `mach-riscv64-sigflags`, control `:signal-flags-unknown`). `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
   `prlimit64` (for `RLIMIT_SIGPENDING`) are handed on besides; `rt_sigreturn` itself traps by
   name, since only a handler's return to its restorer makes it here.
 - **When**: crt calls `mach$signal` where it delivers (CS11): inside a system call, before its result. `mach$signal` keeps the signal and its
@@ -35388,6 +35558,46 @@ Built as recommended, not ruled by the user (main's five points of 2026-12-23). 
 | | decision | instead of | why |
 |---|---|---|---|
 | CRS23-A8-B24 | FPCR's rounding mode a cell where a program or a handler's frame may write it, folded to to-nearest elsewhere; MSR of any other control a trap by name | every FPCR field a cell; FPCR a cell in every program | `fesetround` writes the mode alone; a cell nothing writes would change every unit's state and every float row's text |
+
+### 47.14 The vector families (arm64-neon-1225)
+
+Built as recommended, not ruled by the user (main's list of 2026-12-25, from the 14 programs of arm64-ordinary-1225 the core refused for
+a missing row). 600 records in families, each lane by one rule, `:defs`' `v-` helpers over `q-each` (§47.12): a lane J of W bits of a
+64-bit half (`vl`), a lane's operation F of W and two lanes (`e-` for integers, `fv-` for floats with S 0 the lane and 1 its exceptions),
+and a Q form's halves (`vq`, `vq1`, `vqi`), widened (`vwide`), narrowed (`vnar`, `vnari`), pairwise (`v-pair`, `vpq`, `v-pl`) and across
+(`red` of `r2`, `r4`, `r8`). The families:
+
+- integers, every arrangement: mul, mla, mls, neg, abs, cmeq, cmgt, cmge, cmhi, cmhs, cmtst and the comparisons with 0, smax, smin,
+  umax, umin, sabd, uabd, saba, uaba; addp and the max and min pairs; addv, saddlv, uaddlv, smaxv, sminv, umaxv, uminv;
+- widened and narrowed: umull, smull, uaddl, saddl, usubl, ssubl, uabdl, sabdl and their 2 forms, umlal, smlal, umlsl, smlsl, uabal,
+  uaddw, saddw, usubw, ssubw, uaddlp, saddlp, uadalp, sadalp; xtn, addhn, subhn, shrn and their 2 forms; ushr, sshr, shl of 8- and
+  16-bit lanes, usra, ssra;
+- zip1, zip2, uzp1, uzp2, trn1, trn2 of every arrangement; ext; tbl and tbx of one register; umov, smov, ins of a general register, dup
+  of a lane; udot and sdot, by vector and by element;
+- floats of 2s, 4s and 2d: fadd, fsub, fmul, fdiv, fabd, fmax, fmin, fmaxnm, fminnm, fcmeq, fcmgt, fcmge, fmla, fmls, the pairwise
+  forms and the scalar pairs, fmaxv, fminv, fmaxnmv, fminnmv; scvtf, ucvtf, fcvtzs, fcvtzu, fcvtn, fcvtn2, fcvtl, fcvtl2; fmov's
+  immediate. Max and min take `nan2m` and `nan2nm`, nan2 without its default NaN, which two numbers never give (the scalar rows' pinned
+  corner);
+- ld1 and st1 of one register, post-indexed by the register's size (Xm the zero register, a row of its own first) or by Xm; ld1r and
+  its post-index; ldr of Q by a register (the str of X was a row), str of Q by W;
+- crc32 and crc32c of B, H, W and X, by linearity: the remainder of 64 bits is the xor of one constant a bit, each bit's own remainder
+  computed once by the bitwise rule; K bits are the top K of 64 (`crc32-of`, `crc32c-of`); fabd of S and D; fcvtns and fcvtnu.
+
+The judge (§47.3): a vector float record's read Q registers hold a float of its width in every lane, drawn as an S or D float is, and in
+a directed state lane K of the I-th read cell is the directed float (L I + K); the comparisons, greater and less of every arrangement are
+lane-edged (§47.12: equal lanes, which random ones never give); ld1, st1 and ld1r are accesses of their bytes; ext's and fmov's
+immediates are drawn. Nine controls: cmgt unsigned, umull2 of the lower halves, addv of 16b's lower half, smov zero-extended, udot of
+signed bytes, tbx zeroing out of the table, fmaxnm as fmax, crc32cx by crc32's polynomial, ld1r of 4s into the lower half: each differs
+from the processor. Measured 2026-12-25 on this host (the whole step, `bin/core-kernel asm-arm64-meaning`, 1 4 1): 1,515 records, 6,731
+instructions, 26,924 states, 707 alignment faults, none differing, every corner met but the 36 pinned before, 114 controls ok; 25 min 50
+s and 5.4 GiB at most (the step's `:mem-gib` 6 since). The first run of the new records found sabdl's widened lanes wrong: the
+difference of the lanes zero-extended, not of their values (65 states of 6 records, the processor and a64i alike); `e-sabd` takes
+both with their sign since.
+
+Not built, named: the lists of two, three and four registers (ld1 and st1 of two to four, ld2 to ld4 and st2 to st4, tbl and tbx of
+two to four): the decoder's table has no class of them (`QQ`, `DD` and their kin nil); frsqrte and frecpe (the estimates' tables),
+frsqrts and frecps (their one rounding of a step that halves); sha256h, sha256h2, sha256su0, sha256su1 (their rounds, more than a few
+lines); the half-precision and rounding forms (fcvtn of 4h, rshrn, raddhn, srshr).
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 

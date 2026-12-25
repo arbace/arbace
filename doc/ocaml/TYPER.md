@@ -1174,3 +1174,12 @@ Named limits; none of these was seen to crash or to print a wrong value:
 - printed otherwise than `ocamlc -i`, the verdicts right: the variable of a polytype in a type declaration (`'_`), the `!` of a private row's
   parameter, and `[> `A ] -> int` for `M.t -> int` of a match on a private row's tag;
 - a record of floats or a constructor marked `[@@unboxed]` is a block all the same: only `Obj.tag` and `Obj.size` see it.
+
+## 37. As built: a type declaration's attributes in its signature (2026-12-25, branch `ocaml-ordinary-1225`)
+
+Eighty programs as people write them, typed here and by `ocamlc` 5.5.0: all taken, all with the same run; eleven signatures printed otherwise. Ten are
+TY11's (an abbreviation printed as what it stands for, or the other of two equal names: `string` for `M.key`), one a missing `[@@noalloc]` of
+an external (section 18's), and one of the ten also lacked the declaration's own `[@@unboxed]`. That one is cured: `decl-doc` ends a declaration as
+Oprint's `print_out_type_decl` does, with `[@@immediate]` or `[@@immediate64]` and then `[@@unboxed]`, in that order whatever the source's
+(`test/ocaml/typer/t80_type_attributes`). A signature without it, given as a unit's interface, is refused
+by `ocamlc` (`Their internal representations differ`).

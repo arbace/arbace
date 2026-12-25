@@ -522,17 +522,38 @@
         [it' derived]))))
 
 ;; ---------------------------------------------------------------------------------------------
-;; cfg and cfg_attr on items (rustc_expand/src/config.rs; rustc_attr_parsing's CfgEntry): the predicate evaluated for the
-;; host's target (x86_64-unknown-linux-musl, edition's defaults, not a test build), the attribute left as its trace
+;; cfg and cfg_attr on items (rustc_expand/src/config.rs; rustc_attr_parsing's CfgEntry): the predicate evaluated by
+;; arbace.rust.front.cfg's table (expand-file's, a program's; core-check binds its crates'), the attribute left as its trace
 
-(def cfg-names-programs {"unix" true "debug_assertions" true "panic" "unwind" "target_os" "linux" "target_family" "unix"
-                          "target_arch" "x86_64" "target_pointer_width" "64" "target_endian" "little" "target_env" "musl"
-                          "target_vendor" "unknown" "target_has_atomic" "64"})
-;; RF12: the cfg a crate is expanded under (arbace.rust.front.core-check binds core's build's: a name to true, or to the set of
-;; its values, true among them when the name is also set alone, as `target_has_atomic`)
-(def ^:dynamic *cfg-names* cfg-names-programs)
-(defn- cfg-value? [nm v] (let [x (get *cfg-names* nm)] (if (set? x) (contains? x v) (= v x))))
-(defn- cfg-name? [nm] (let [x (get *cfg-names* nm)] (or (true? x) (and (set? x) (contains? x true)))))
+(def ^:dynamic *cfg-names* "The crate's cfgs, arbace.rust.front.cfg's table (nil: a program's, which expand-file makes)" nil)
+(def ^:dynamic *cfg-features* "A program's #![feature] names, for the gated cfgs; nil: a library's crate, which may ask them all" nil)
+
+(defn- item-place
+  "The line and column in the root file of the first of ITEMS' tokens that was written there, a token of the program's own macro at its
+  place in the definition or in the call; nil: none (a macro of the library's, a builtin's text)"
+  [items]
+  (some (fn [it]
+          (or (when-let [^Tok t (when (:t it) (if (>= (.-lo ^Tok (:t it)) 0) (:t it) (:orig it)))]
+                (when (>= (.-lo t) 0) (vec (take 2 (lx/span-vec (root-src) (.-lo t) (.-hi t))))))
+              (when (:g it) (or (item-place [(:open it)]) (item-place (:kids it))))
+              (when (:frag it) (item-place (:items it)))))
+        items))
+
+(defn- cfg-error!
+  "The front's refusal of a cfg as rustc's: [CODE WORDS] pairs at the place AT; expansion ends at the first"
+  [at & errs]
+  (throw (ex-info (str "expand: " (str/join "; " (for [[c w] errs] (str (when c (str c ": ")) w))) (when at (str " --> " at)))
+                  {:expand true :dups (vec (for [[c w] errs] {:code (or c "error") :phase 0 :name nil :at at :words w}))})))
+
+(defn- cfg-gate!
+  "try_gate_cfg: E0658 of the cfg NM that the program's own text ITEMS asks without FEATURE"
+  ([nm items] (cfg-gate! nm (cfg/gated nm) items (str "`cfg(" nm ")` is experimental and subject to change")))
+  ([nm feature items words]
+   (when (and *cfg-features* feature (not (contains? *cfg-features* feature)))
+     (when-let [at (item-place items)] (cfg-error! at ["E0658" words])))))
+
+(defn- cfg-value? [nm v] (cfg/value? *cfg-names* nm v))
+(defn- cfg-name? [nm] (cfg/alone? *cfg-names* nm))
 
 (defn- item-lo-hi [it]
   (let [^Tok a (or (:t it) (:t (:open it))) ^Tok b (or (:t it) (:t (:close it)))]
@@ -542,67 +563,114 @@
   (let [a (item-lo-hi (first items)) b (item-lo-hi (last items))]
     (if (and a b) (lx/span-vec (root-src) (first a) (second b)) (foreign-span 0))))
 
-(defn- cfg-pred
-  "A cfg predicate from items: [CfgEntry-form value rest-items]"
+(defn- unfrag
+  "ITEMS, the first read through its invisible group: a predicate or a value substituted through a fragment (`#[cfg($e)]`, `$e:expr` or
+  `$m:meta`), as rustc_attr_parsing's MetaItemParser unwraps an invisible delimiter of a metavariable (queue 600: macros/cfg-expr.rs)"
   [items]
-  (let [;; queue 600 (rust-host-1203b): a predicate substituted through a fragment (`#[cfg($e)]`, `$e:expr` or `$m:meta`, in
-        ;; its invisible group) is read through the group, as rustc_attr_parsing's MetaItemParser unwraps an invisible
-        ;; delimiter of a metavariable (macros/cfg-expr.rs: `foo!(any(true, unix, target_pointer_width = "64"), baz)`)
-        items (let [f (first items)]
-                (if (and (map? f) (#{:expr :expr_2021 :meta :path :literal} (:frag f)) (seq (:items f)))
-                  (into (vec (:items f)) (rest items))
-                  items))
-        [a b c & r] items
-        nm (tsym a)
+  (let [f (first items)]
+    (if (and (map? f) (#{:expr :expr_2021 :meta :path :literal :ident :tt} (:frag f)) (seq (:items f))) (into (vec (:items f)) (rest items)) items)))
+
+(declare cfg-pred)
+
+(defn- cfg-whole
+  "parse_cfg_entry of PART, all of it: [CfgEntry-form value]"
+  [part]
+  (let [[e v r] (cfg-pred part)]
+    (when (seq r) (cfg-error! (item-place r) [nil "expected one of `)` or `,`"]))
+    [e v]))
+
+(defn- cfg-one
+  "The one predicate of a list KIDS, AT the list; another number is rustc's error CODE and WORDS"
+  [kids at code words]
+  (let [parts (split-commas kids)]
+    (when (not= 1 (count parts)) (cfg-error! at [code words]))
+    (cfg-whole (first parts))))
+
+(defn- cfg-pred
+  "A cfg predicate from items (parse_cfg_entry): [CfgEntry-form value rest-items]; a malformed one is refused with rustc's code"
+  [items]
+  (let [[a b & more :as items] (unfrag items)
+        ^Tok at (:t a) nm (tsym a) raw? (and at (true? (.-x at)))
+        bad (fn [code words] (cfg-error! (item-place items) [code words]))
         ;; a list's span is its parenthesized group's; a name's or name = value's its tokens'
-        foreign-span (fn [_] (if (:g b) (items-span [b]) (items-span (take (if (punct-item? b :Eq) 3 1) items))))]
+        spanned (fn [n] (if (:g b) (items-span [b]) (items-span (take n items))))
+        named (fn [value n v] (cfg-gate! nm items) [(list 'NameValue :name nm :value value :span (spanned n)) v (drop n items)])]
     (cond
-      (and (#{"all" "any"} nm) (:g b))
-      (let [parts (map cfg-pred (split-commas (:kids b)))
-            vals (map second parts)]
-        [(list (if (= nm "all") 'All 'Any) (mapv first parts) (foreign-span 0))
-         (if (= nm "all") (every? true? vals) (boolean (some true? vals)))
-         (drop 2 items)])
-      (and (= nm "not") (:g b))
-      (let [[e v] (cfg-pred (:kids b))] [(list 'Not e (foreign-span 0)) (not v) (drop 2 items)])
-      (and (#{"true" "false"} nm)) [(list 'Bool (= nm "true") (foreign-span 0)) (= nm "true") (rest items)]
+      (= :Literal (tkind a)) (bad "E0565" "malformed `cfg` attribute input: expected an identifier, found a literal")
+      (not (ident-item? a)) (bad nil "expected a cfg predicate")
+      (or (punct-item? b :PathSep) (and (not raw?) (#{"crate" "self" "super" "Self"} nm))) (bad "E0565" "malformed `cfg` attribute input: expected an identifier")
+      (:g b)
+      (do
+        (when (not= :OpenParen (:g b)) (bad nil "expected a cfg predicate, its list in parentheses"))
+        (case nm
+          ("all" "any") (let [parts (mapv cfg-whole (split-commas (:kids b))) vals (map second parts)]
+                          [(list (if (= nm "all") 'All 'Any) (mapv first parts) (spanned 0))
+                           (if (= nm "all") (every? true? vals) (boolean (some true? vals)))
+                           (drop 2 items)])
+          "not" (let [[e v] (cfg-one (:kids b) (item-place items) "E0805" "malformed `cfg` attribute input: expected a single argument")]
+                  [(list 'Not e (spanned 0)) (not v) (drop 2 items)])
+          ("version" "target")
+          (do (cfg-gate! nm (if (= nm "target") "cfg_target_compact" "cfg_version") items
+                         (if (= nm "target") "compact `cfg(target(..))` is experimental and subject to change" "`cfg(version)` is experimental and subject to change"))
+              (throw (ex-info (str "expand: the cfg predicate `" nm "(..)` is not built") {:expand true})))
+          (bad "E0539" (str "malformed `cfg` attribute input: `" nm "` takes no list"))))
       (punct-item? b :Eq)
-      (let [v (tsym c)]
-        [(list 'NameValue :name nm :value (list 'Some v) :span (foreign-span 0)) (cfg-value? nm v) (drop 3 items)])
-      :else [(list 'NameValue :name nm :value 'None :span (foreign-span 0)) (cfg-name? nm) (rest items)])))
+      (let [v (first (unfrag more)) ^Tok t (:t v) k (when (= :Literal (tkind v)) (.-x t))]
+        (cond (#{:Str :StrRaw} k) (let [x (first (str-lit-of v))] (named (list 'Some x) 3 (cfg-value? nm x)))
+              k (bad "E0539" "malformed `cfg` attribute input: expected a string literal")
+              :else (bad nil "expected a literal here, found an expression")))
+      (and (not raw?) (#{"true" "false"} nm)) [(list 'Bool (= nm "true") (spanned 1)) (= nm "true") (rest items)]
+      :else (named 'None 1 (cfg-name? nm)))))
+
+(defn- cfg-call
+  "`cfg!(ITEMS)`'s [CfgEntry-form value], the call at SPAN (rustc_builtin_macros' cfg.rs)"
+  [items span]
+  (let [at (or (item-place items) (when (vector? span) (vec (take 2 span))))]
+    (cfg-one items at nil (if (seq items) "expected 1 cfg-pattern" "macro requires a cfg-pattern as an argument"))))
 
 (defn- attr-items [a]
   (let [item (fget (second (fget a :kind)) :item)]
     (dump-tts->items (second (fget (second (fget item :args)) :tokens)) nil)))
 
+(defn- cfg-attr-items
+  "The items of the list of a cfg's or cfg_attr's attribute A; without a list E0539"
+  [a]
+  (let [args (fget (fget (second (fget a :kind)) :item) :args)
+        at (let [s (fget a :span)] (if (vector? s) (vec (take 2 s)) (let [s (when (and (seq? s) (pos? (long (nth s 2)))) s)] (when s [(nth s 2) (nth s 3)]))))]
+    (when-not (and (seq? args) (= 'Delimited (first args)))
+      (cfg-error! at ["E0539" (str "malformed `" (attr-name a) "` attribute input: expected this to be a list")]))
+    (when (not= 'Parenthesis (fget (second args) :delim)) (cfg-error! at [nil "wrong meta list delimiters"]))
+    [(attr-items a) at]))
+
 (defn- trace-attr [kind e a] (list 'Attribute :kind (list 'Synthetic (list kind e)) :style (fget a :style) :span (fget a :span)))
 
-(defn- attr-from-items
-  "An attribute written as items (cfg_attr's): name, name = literal"
+(defn- check-attr-unsafe!
+  "queue 831's fix round (L6): from edition 2024 an unsafe attribute (no_mangle, export_name, link_section) without `unsafe(...)` is an
+  error (rustc_attr_parsing/src/attributes/link_attrs.rs:497-499, unsafe_since Edition2024; check_attribute_safety: \"unsafe attribute used
+  without unsafe\")"
+  [a ed]
+  (let [nm (attr-name a)]
+    (when (and (>= (long ed) 2024) (#{"no_mangle" "export_name" "link_section"} nm) (= 'Default (fget (fget (second (fget a :kind)) :item) :unsafety)))
+      (throw (ex-info (str "expand: unsafe attribute used without unsafe: `" nm "` (edition " ed ")") {:expand true})))))
+
+(defn- attrs-from-items
+  "expand_cfg_attr_item: the attributes that the attribute written as ITEMS in the cfg_attr A gives, by the parser of a plain one
+  (`#[ITEMS]` before an item), a cfg_attr or a cfg among them processed in turn; nil: a cfg that does not hold"
   [items a]
-  (let [[n eq lit] items
-        args (cond (punct-item? eq :Eq)
-                   (list 'Eq :eq_span (items-span [eq]) :expr (parse-fragment [lit] :expr))
-                   ;; round 52: `cfg_attr(PRED, derive(Clone))` (string.rs' FromUtf8Error): the derive's list as delimited
-                   ;; arguments whose tokens are its names (what derive-names reads), each at its span
-                   ;; C6: `cfg_attr(PRED, inline(never))` (alloc's capacity_overflow, core's panic functions) likewise: its word
-                   ;; read by lower's attribute (Inline(Never), not Inline(Hint))
-                   (and (or (derive-attr? (tsym n)) (= "inline" (str (tsym n)))) (:g eq))
-                   (list 'Delimited (list 'DelimArgs :dspan (items-span [eq]) :delim 'Parenthesis
-                                          :tokens (list 'TokenStream (vec (for [x (:kids eq) :when (ident-item? x)]
-                                                                            (list 'Token (list 'Token :kind (list 'Ident (tsym x) false) :span (items-span [x])) 'Alone))))))
-                   :else 'Empty)]
-    (list 'Attribute :kind (list 'Normal (list 'NormalAttr :item (list 'AttrItem :unsafety 'Default
-                                                                         :path (list 'Path :span (items-span [n]) :segments [(list 'PathSegment :ident (list 'id (tsym n) 0) :args 'None)])
-                                                                         :args args :span (items-span items))))
-          :style (fget a :style) :span (items-span items))))
+  (let [m (or (:mark (first items)) 0) tk (fn [k & [sym]] (titem (ftok k sym (when sym false) nil 0 :Alone) m))
+        kids (if (and (= *fault* "rf-attr-args") (not (#{"cfg" "cfg_attr"} (tsym (first items))))) (vec (take-while (complement :g) items)) (vec items))   ; (the control: an attribute's list left out)
+        text (into [(tk :Pound) {:g :OpenBracket :open (tk :OpenBracket) :close (tk :CloseBracket) :kids kids}] [(tk :Ident "struct") (tk :Ident "X") (tk :Semi)])
+        it (binding [*virtual* nil] (let [ctx (assemble text)] (parse-with ctx (fn [^P p] (cout ctx (ps/parse-item p :yes))))))
+        [at] (fget it :attrs) nm (attr-name at)
+        at (-> at (fset :style (fget a :style)) (fset :span (items-span items)))]
+    (when (#{"crate_type" "crate_name"} nm) (cfg-error! (item-place items) [nil (str "`" nm "` within an `#![cfg_attr]` attribute is forbidden")]))
+    (check-attr-unsafe! at (:ed *root*))
+    (some-> (cfg-item* (fset it :attrs [at])) (fget :attrs))))
 
 (def ^:private test-attrs
   "rust-dup-1222: rustc_builtin_macros' test.rs: outside a test build (cfg.should_test) `#[test]`, `#[bench]` and
   `#[test_case]` expand to nothing, the item dropped"
   #{"test" "bench" "test_case"})
-
-(declare cfg-item*)
 
 (defn cfg-item
   "An item with its cfg and cfg_attr attributes processed: the item or nil when configured out, or a test's (test-attrs)"
@@ -610,30 +678,40 @@
   (when-let [r (cfg-item* it)]
     (when-not (and (= 'Item (first r)) (some #(test-attrs (attr-name %)) (fget r :attrs))) r)))
 
-(defn- cfg-item* [it]
+(defn- cfg-item*
+  "IT (a node of attributes) with its cfgs asked and its cfg_attrs in place (StripUnconfigured's configure), or nil"
+  [it]
   (let [attrs (fget it :attrs)]
     (if-not (some #(#{"cfg" "cfg_attr"} (attr-name %)) attrs)
       it
       (loop [as attrs out []]
         (if-let [a (first as)]
           (case (attr-name a)
-            "cfg" (let [[e v] (cfg-pred (attr-items a))]
+            "cfg" (let [[items at] (cfg-attr-items a)
+                        [e v] (cfg-one items at "E0805" "malformed `cfg` attribute input: expected a single argument")]
                     (if v (recur (rest as) (conj out (trace-attr 'CfgTrace e a))) nil))
-            "cfg_attr" (let [items (attr-items a)
+            "cfg_attr" (let [[items at] (cfg-attr-items a)
+                             _ (when (empty? items) (cfg-error! at ["E0539" "malformed `cfg_attr` attribute input: expected at least one argument"]))
                              [e v r] (cfg-pred items)
-                             r (if (punct-item? (first r) :Comma) (rest r) r)
-                             parts (when v (split-commas (vec r)))
+                             _ (when-not (punct-item? (first r) :Comma) (cfg-error! (item-place items) [nil "expected `,` after the predicate"]))
                              ;; queue 600 H5: an expanded `cfg(PRED)` (`#[cfg_attr(true, cfg(false))]`, cfg/true-false.rs)
                              ;; configures the item as a written one does (process_cfg_attr, then the cfg in its place)
-                             cfgs (for [p parts :when (and (= "cfg" (tsym (first p))) (:g (second p)))] [p (cfg-pred (:kids (second p)))])]
-                         (if (some #(not (second (second %))) cfgs)
+                             given (when v (mapv #(attrs-from-items % a) (split-commas (vec (rest r)))))]
+                         (if (some nil? given)
                            nil
-                           (recur (rest as) (cond-> (conj out (trace-attr 'CfgAttrTrace e a))
-                                              v (into (for [p parts] (if-let [[_ [ce]] (some #(when (identical? p (first %)) %) cfgs)]
-                                                                       (trace-attr 'CfgTrace ce a)
-                                                                       (attr-from-items p a))))))))
+                           (recur (rest as) (into (conj out (trace-attr 'CfgAttrTrace e a)) cat given))))
             (recur (rest as) (conj out a)))
           (fset it :attrs out))))))
+
+(defn- check-expr-attrs!
+  "configure_expr of X, an expression that can't be left out (no statement, no element of a list): E0658 of its attributes without the
+  feature, and an error of a cfg that does not hold; the program's own text only"
+  [x]
+  (when *cfg-features*
+    (when-let [at (some (fn [a] (let [s (fget a :span)] (cond (vector? s) (vec (take 2 s)) (and (seq? s) (= "<expansion>" (second s)) (pos? (long (nth s 2)))) [(nth s 2) (nth s 3)]))) (fget x :attrs))]
+      (let [gate (when-not (contains? *cfg-features* "stmt_expr_attributes") [["E0658" "attributes on expressions are experimental"]])
+            gone (when-not (cfg-item* x) [[nil "removing an expression is not supported in this position"]])]
+        (when-let [es (seq (concat gate gone))] (apply cfg-error! at es))))))
 
 (defn- node-attrs-holder
   "The node whose attributes configure a vector's element: a statement's local, item, expression or macro call"
@@ -649,20 +727,25 @@
 
 (defn strip-cfg
   "StripUnconfigured over a tree: an element of a vector (field, variant, arm, statement, item, expression field...) whose
-  cfg is false removed, else its cfg and cfg_attr attributes processed in place"
+  cfg is false removed, else its cfg and cfg_attr attributes processed in place; any other expression's by check-expr-attrs!"
   [x]
-  (cond
-    (vector? x)
-    (vec (keep (fn [e]
-                 (let [h (node-attrs-holder e)
-                       attrs (when (and (seq? h) (some #{:attrs} h)) (fget h :attrs))]
-                   (if (and (vector? attrs) (some #(let [n (attr-name %)] (or (#{"cfg" "cfg_attr"} n) (test-attrs n))) attrs))
-                     (when-let [h' (cfg-item h)]
-                       (strip-cfg (if (identical? h e) h' (replace-holder e h'))))
-                     (strip-cfg e))))
-               x))
-    (seq? x) (apply list (map strip-cfg x))
-    :else x))
+  (letfn [(expr? [x] (and (seq? x) (= 'Expr (first x)) (keyword? (second x)) (seq (fget x :attrs))))
+          ;; FREE: X stands where it may be left out, or is a statement
+          (walk [x free]
+            (cond
+              (vector? x)
+              (vec (keep (fn [e]
+                           (let [h (node-attrs-holder e)
+                                 attrs (when (and (seq? h) (some #{:attrs} h)) (fget h :attrs))]
+                             (if (and (vector? attrs) (some #(let [n (attr-name %)] (or (#{"cfg" "cfg_attr"} n) (test-attrs n))) attrs))
+                               (when-let [h' (cfg-item h)]
+                                 (walk (if (identical? h e) h' (replace-holder e h')) true))
+                               (walk e true))))
+                         x))
+              (seq? x) (let [stmt? (= 'Stmt (first x)) x (if (and (not free) (expr? x)) (do (check-expr-attrs! x) (cfg-item* x)) x)]
+                         (apply list (map (fn [y] (if (and stmt? (seq? y) ('#{Expr Semi} (first y))) (list (first y) (walk (second y) true)) (walk y false))) x)))
+              :else x))]
+    (walk x true)))
 
 (defn- replace-holder [st h']
   (let [k (fget st :kind)]
