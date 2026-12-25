@@ -4681,7 +4681,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   2024 a call of it is the lint deprecated_safe_2024's (allow-by-default), no error (emit_deprecated_safe_fn_call; u26 and u27).
   **Left out:** `unsafe` attributes (2024's `#[no_mangle]` without `unsafe(..)`, an error of rustc's attribute parsing, not
   E0133: the expansion refuses it since queue 831, §15.15), `unsafe impl` and `unsafe trait` (E0199/E0200, coherence's), extern blocks without `unsafe` (2024's error is the
-  parser's), unsafe fields (unstable), `#[target_feature]` calls, explicit `Drop::drop` calls, unsafe binders,
+  parser's), unsafe fields (unstable), `#[target_feature]` calls of the library's functions (its interface has no features; the crate's own are asked), explicit `Drop::drop` calls, unsafe binders,
   layout-constrained fields, the unused_unsafe lint, lint attributes (`#[allow(unsafe_op_in_unsafe_fn)]`: the level is the
   edition's or RF_DENY_LINTS's), and an `asm!`'s operands (the expansion keeps none, so an unsafe operation in one is not seen).
   A callee whose signature collect cannot give is taken as safe: no false refusal, a missed one possible. **Where it runs:** it
@@ -5106,7 +5106,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
   an object made one of its trait's supertrait, whose arguments are not followed (1); a `fn` pointer whose own `for<'x>` must hold, or gives a loan back (3);
   the result of a type parameter's own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 1); that of a function given to a library's, whose signature lends
-  (`.map(first)`; 1). A coroutine's too. A lifetime left out in a trait object among the parameters is not counted for the result's (E0106; 2). A program that
+  (`.map(first)`; 1). A coroutine's too. One that an alias among the parameters hides is not counted for the result's
+  (`&Al<'_>`; E0106). A program that
   breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
   items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside
   `T: Tr<'static>`'s E0283 too; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
