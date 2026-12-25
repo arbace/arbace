@@ -35,8 +35,8 @@
 # cpp-param-shadow-1224: tparam-shadow-*, a template parameter's name declared again within its scope ([temp.local]/6), refused by name
 # (generated silently before; refused by both g++ 15.2 and clang++ 23, main's runs); tparam-ok-*, the right neighbours ([temp.local]/7,
 # /8, siblings, a friend's name) with their output by both compilers, and those the compilers differ on, which we take (using-nondep-base,
-# member-nondep-base, init-capture) or both take (using-block). hidden-ool and hidden-ool-class, /7 in a member's definition outside its
-# class, failed silently before (44 for 300, 8 for 3), hidden-ool-class's output by the standard (not in main's runs).
+# member-nondep-base, init-capture) or both take (using-block). Not here: /7 in a member's definition outside its class, whose member
+# hides the parameter of its name, which the generator gets wrong (it takes the parameter; checker-right/tparam-hidden-ool*).
 # cpp-checker-five-1224: partial-friends, a friend class template's partial specializations, whose arguments name private members.
 # cpp-explicit-inst-1224: explicit-inst, -2, -3 with NAME.names and NAME.vars, what explicit instantiations define; explicit-inst-no-*, one that
 # defines nothing; static-local-dtor, static-scope-dtor.

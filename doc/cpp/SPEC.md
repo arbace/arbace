@@ -1352,16 +1352,13 @@ it), a redeclaration in a class whose non-dependent base has a member or the nam
 parameter there, the parser's `:_bhidden`; g++ takes `int T;` and `using B::T;` there, clang++ refuses them), an init-capture (`[T =
 2]`, g++ refuses it, clang++ takes it), and a parameter inside another parameter's declarator. A type's entities in the parser's tree
 (their template headers) are not walked: the checker had judged a non-type parameter seen through a member function's type
-(`test/cpp/codegen/constexpr-function-table.cpp`). With it the code generator's lookup applies /7 (`arbace.cpp.template`'s
-member-hides!): in a member's definition outside its class template, the scope binding the enclosing templates' parameters loses the
-names a member of the class (or of a class enclosing it) declares, so that those names are the members'; before, `template <class U>
-void A<U>::f() { U u = 300; }` with `typedef int U;` in A printed 44 for `A<char>`, and a member class B of A was the parameter in
-`template <class B> void A<B>::f()` (`silent/tparam-ok-hidden-ool`, `-hidden-ool-class`). Open: a member template defined outside its
-class (`template <class B> template <class C> void A<B>::g(C)` with A's member class B prints "8 8" for clang++'s "3 8", g++ refusing
-it): attach-member-template! has one scope for the declaration's match, the qualifier and the body, and hiding the names in it loses
-the template; the body's scope must be another (the checker takes it, `checker-right/tparam-hidden-ool-tmpl.cpp`). The rows:
-`test/cpp/selftest/silent/tparam-shadow-*.cpp` (refused by name)
-and `tparam-ok-*.cpp` (run), `checker-right/tparam-*.cpp` and its `wrong/tparam-*.cpp`. The explanations of a refused call are compared by their words and place, never hashed: a node of theirs
+(`test/cpp/codegen/constexpr-function-table.cpp`). The rows: `test/cpp/selftest/silent/tparam-shadow-*.cpp` (refused by name) and
+`tparam-ok-*.cpp` (run), `checker-right/tparam-*.cpp` and its `wrong/tparam-*.cpp`. Open, found there: the code generator's lookup
+does not apply /7, a member of the class hiding the parameter in a member's definition outside the class (it takes the parameter:
+`template <class U> void A<U>::f() { U u = 300; }` with `typedef int U;` in A prints 44 for `A<char>`; a member template's `template
+<class B> template <class C> void A<B>::g(C)` with A's member class B prints "8 8" for clang++'s "3 8", g++ refusing it), silently
+wrong code the checker takes as it must (`checker-right/tparam-hidden-ool*.cpp`); cpp-macro-heads-1225 replaces the header's scope, which
+cures it there. The explanations of a refused call are compared by their words and place, never hashed: a node of theirs
 may reach a scope that holds itself.
 
 **Who names a private member in a substitution (cpp-checker-five-1224; `checker-right/partial-friend-*`, `silent/partial-friends`).** The innermost
