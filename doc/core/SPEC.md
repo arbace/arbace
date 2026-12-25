@@ -24309,6 +24309,40 @@ at the other line's type, and the build ended: `goi's builder: a :R node where a
 - **Left:** `*let-line*` stays bound while a pair's initializer is lowered, a function literal's body included; there it is
   used only when a literal has no view on its own line.
 
+### 28.20 As built: a function-scoped alias of a basic type (2026-12-25, branch goi-rest-1225)
+
+`type int = string` in a function, then `var s int`: the checker spells such an alias by its name (go/types' Alias, GC157 (b): a
+keyword of its own whose actual is string). So the lowering's `:type "int"` named two types in corego's table, the universe's int
+and the alias, and the function was goi's (`type op 10 core.const: two types of the package spelled int`). Two `type A = ...` in a
+function's two blocks failed the same way (`spelled A`). scopes_shadow's main (§28.18) was this.
+
+- **The cure:** in the core's spelling, a function-scoped alias of a basic type is spelled as the type it denotes. That is what
+  %T prints, and Go's alias is no new type. t/type-str does this when `*local-names*` is bound; `local-dups` now always gives a
+  set, so the binding means the core's spelling. corego's `add-type!` indexes such an alias by its actual type
+  (`unalias-local`), the spelling it is then found by.
+  - An alias of another type keeps its name: the universe's `any` has the local flag too, and a local `type A = []int` in two
+    blocks stays refused as before. Go's own text (messages, the checker) is unchanged; nothing binds `*local-names*` there.
+- **Row:** go_diff_sample's `localAlias`: `type int = string` beside an `int` variable declared before it, and `type A = float64`
+  and `type A = bool` in two blocks, each printed with %T. With HEAD's types.ae, corego.ae and go.ae first on ARBACE_PATH, the
+  probe alias's shadowInt and twoAliases are goi's (the refusals above). With the cure they are on the evaluator, output Go's.
+  scopes_shadow is now wholly on the evaluator. No control fits: the unit's own spelling put back (`:type "int"`) names the
+  universe's int, which the evaluator then reads a string as.
+- **The sample as a whole** has 38 functions, all on the evaluator, with goi's output and the core's both Go's. With
+  bb9d3c7acc's front end, goi stops at the build: status 126 for structTag and status 125 for pullRow, each found alone with
+  that cure's file put back. No output comes out.
+  - The controls on the new unit: `two-types-order` is now `:id 1037`. `select-elem-key`'s text is now in the unit twice:
+    pullRow's `"k"` comes after selectElem's, which the first-match replacement still takes.
+  - The others were re-run, the builder-* ones included: each differs or refuses as its line says.
+
+- **Go's own test tree nearest these families** (goi-rest-1225; the pinned toolchain's test/, its `// run` programs): the ones
+  with the most function-scoped types, aliases or predeclared names spelled as locals, and iter.Seq. They are bigmap, append,
+  closure2, const8, fixedbugs/bug285, issue23017, issue23814, issue50190, issue69434, makeslice, rename, switch, typeparam/nested
+  and zerodivide, 14 in all.
+  - Read, lowered, then run on goi and on the evaluator: all 14 give gc's output and status on both, every function on the
+    evaluator. The core refuses none of them now.
+  - bigmap, refused `type` in §28.11 and §28.12 and left "may now be taken" by §28.17, is taken.
+  - By a grep of the run tests, none calls iter.Pull (the struct-tag family was not searched to the end).
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
@@ -28076,7 +28110,7 @@ the four roads and the JVM differed in:
 1. *A field given twice* (`(deftype T [a a])`, `(defrecord R [a b a])`, `[x-y x_y]`): the JVM refuses the class, every road of ours made it, the last field's
    value under the name. `NewInstanceExpr.compileStub` refuses it with the JVM's error now, by name and class of value as the JVM has them (a `^long a`
    beside an `a` is two fields). Kept program `twofields`; known.edn has stage 0's lines until a seed. A method given twice was refused already; one given twice
-   to `definterface` is still taken.
+   to `definterface` is §33.19's.
 2. *A macro called with a wrong number of arguments, on the core's road*: `Wrong number of args (2)` for none, the two hidden arguments counted.
    `macroexpand1` knows a macro's own error by the fn's name, and corejrt's ArityException had it demunged. Kept program `arities`.
 3. *By design, not judged*: `arbace.xml/parse` (RPS56: the Go build has no SAX; `emit` and the elements are judged); `:line` in a constant's metadata a long on the
@@ -28084,6 +28118,44 @@ the four roads and the JVM differed in:
 
 The check itself had two faults: c2j's road refused a deftype of a core protocol (`arbace.core.protocols/IKVReduce`), whose interface is evaluated here and a
 class of the program in a build (`arbace.lang`'s interfaces, `IProxy` among them, keep the emitter's own answer), and its stand-in of `AOTRestFn` computed one element more of `apply`'s sequence than AOTRestFn does.
+
+### 33.19 The JDK as people use it from Clojure (jdk-ordinary-1225)
+
+39 programs of 2,486 forms, each printed with its value or its exception's class, message and causes: java.time (4 programs), Formatter, MessageFormat and
+DecimalFormat, BigDecimal and BigInteger, regex, StringBuilder and code points, the collections and their views, streams, collectors and gatherers, Optional,
+Comparator, java.util.concurrent, virtual threads, java.nio's buffers and charsets, Base64, zip, Properties, Scanner, UUID, digests and providers, seeded
+randoms, reflection over records, enums, annotations and proxies, method handles, the messages of ordinary exceptions, Math and the boxes, java.io, files, net
+addresses. No locale beyond ROOT and US. 38 are `test/core/clojure/cdiff/jdk/` (by hand, as §33.17's); the 39th, `jdk-next/j05` (the Japanese, Minguo, Thai and
+Hijrah calendars), names classes stage 0 has not and runs with an executable of today as `ARBACE_HOST_EXE`, on the evaluator's road. The four roads give one answer in every row; what they and the JVM differed in:
+
+1. *A method given twice to an interface* (`(definterface I (m []) (m []))`, `gen-interface`, two names of a `defprotocol` that munge alike): the JVM's ClassFormatError, every road of
+   ours made the interface. `Compiler$Image.addInterfaceMethod` refuses it in the JVM's words (the interface's name still resolves after the error, as it does not there). Kept program `imeths`; known.edn has stage 0's lines until a seed.
+2. *A throw as a receiver or an argument* (`(.length (throw e))`, `(f (throw e))`): the core's lowering stopped on it (`then` went on after an operation that does not
+   return), and c2j's form of three such rows (the call of a throw, `instance?` of one, the throw of one) was refused by `arbace.classes.analyze`. A throw there is the whole expression now. Kept
+   program `throws`; `bin/j2g-unit`'s `test-none-operand` holds the second, which no seed has.
+3. *`(proxy [RecursiveTask] ...)` threw UnsupportedOperationException "exec"*, as any protected abstract method whose body is in a class between the declaring one and
+   the proxied one: `define-proxy` calls the superclass's now. Kept program `protabs`. Without a body
+   anywhere (`(proxy [RecursiveTask] [])`, no `compute`) the call is an AbstractMethodError here, UnsupportedOperationException on the JVM.
+4. *`Array.set` of a wrong value into a primitive array* had no message. Cured in jrt (its golden case is new, its Go test not run).
+5. *By design or known* (known.edn): `Stream.toList`'s class name; no generic text, type arguments or declared exceptions in the reflection of the JDK's own
+   methods, so a Proxy does not wrap a checked exception (JCS240); the words of a cast of a Proxy's result; no NoSuchMethodError as the cause of a failed
+   `findVirtual`; a NullPointerException's helpful text (V11). Left out of the programs: the VM's name and vendor, the text of a resolver's failure, the list of providers.
+
+**What is not there, by name.** Every public class of the exported packages of the JVM's modules and every public member of each, 4,439 classes, asked of an executable of 21 December by reflection
+(`Class/forName`, `getMethods`, `getConstructors`, `getFields`), and the members its tables mark as absent read from the executable:
+
+| where | missing |
+|---|---|
+| java.base, classes: 17 of 1,634 | `StructuredTaskScope` and its 6 nested classes, `StructureViolationException`; `java.lang.foreign`'s `Linker`, `Linker$Option`, `SymbolLookup`, `FunctionDescriptor`; `PEMEncoder`, `PEMDecoder`; `SecureClassLoader`; `System$LoggerFinder`; `MethodHandles$Lookup$ClassOption` |
+| java.base, members of the others: 23 of about 35,000 | `System`: `getLogger` with a bundle, `getSecurityManager`, `setSecurityManager`; `Class.forName(Module, String)`; `Module`: `addOpens`, `addUses`, `canUse`, `isNativeAccessEnabled` and 4 of annotations; `ResourceBundle.getBundle` with a Module (2, also under its 2 subclasses); `MethodHandles.classData`, `classDataAt`; `Lookup.defineHiddenClass` with options, `defineHiddenClassWithClassData`; `ForkJoinTask`'s constructor by reflection |
+| java.base, there but refused by name when used | `Gatherers.mapConcurrent`; the constructors of about 50 abstract classes by reflection (the JVM refuses to make one too); the var handles' combinators; a proxy of a class the build has none for (stage 0: `ForkJoinTask`, `CountedCompleter`; the executable of 21 December: `NumberFormat`) |
+| java.xml: 170 of 194 | `DocumentBuilderFactory`, `org.w3c.dom`, `javax.xml.stream`, `transform`, `xpath`, `validation`, `catalog`; SAX's interfaces are there, the parser's members refused by name (RPS56) |
+| java.sql: 40 of 74 | `DataSource` and the rest of `javax.sql`, `Types`, `JDBCType`, the finer SQLExceptions (`SQLTimeoutException`, ...); `Timestamp`, `Date`, `Connection`, `DriverManager` are there; java.sql.rowset 27 of 30, java.transaction.xa 3 of 3 |
+| whole or nearly | java.prefs 7 of 9, java.instrument 6 of 6, java.compiler 145 of 146 and jdk.compiler (javac runs in a tool of its own), java.desktop 1,381 of 1,520, java.datatransfer, java.xml.crypto, jdk.jartool, jdk.xml.dom, jdk.incubator.vector |
+| some | java.management 48 of 190 (`modelmbean`, `monitor`, `relation`), jdk.management 7 of 13, jdk.httpserver's `SimpleFileServer`, java.rmi's `RMISecurityManager`, jdk.net's `jdk.nio.Channels`, jdk.unsupported's `ReflectionFactory`, `sun.misc.Signal` |
+| nothing missing | java.logging, java.net.http, java.naming, java.scripting, java.security.jgss, java.security.sasl, java.smartcardio |
+
+Stage 0, the seed, has 68 classes fewer (the calendars above, `java.lang.module`, `IO`, `SwitchPoint`, `ConstantBootstraps`, ...) and lacks `String.splitWithDelimiters`, `Thread.sleep(Duration)`, `Enum.describeConstable` and the var handles of `MethodHandles`.
 
 ## 34. The passes over the flat dialect
 
@@ -34238,7 +34310,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 74 faults put in the table, 23 of them in x87's rows and 8 in MXCSR's, each of which the processor must contradict, in the cell named where one is; seven more in the lists by
+- **Controls**: 79 faults put in the table, 23 of them in x87's rows and 8 in MXCSR's, each of which the processor must contradict, in the cell named where one is; eight more in the lists by
   name (a record and a corner left out, a record and a corner listed wrongly, a record named whose row is taken out, another vendor's processor), in the gate's own command. **Each means of the judge
   was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
   fault of the table shows, since every such register is read through its 32-bit view.
@@ -34250,6 +34322,36 @@ which only trap; 3,146 instructions in 12,584 states, and 147 that trap; neither
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
 their signals on both.
 The gate step's run was 4,800 states with the controls then, 78 s and 2.2 GiB; now 813 s on a host loaded to 30, 2.4 GiB.
+
+**What the draws seldom met is ruled** (amd64-meaning-1225; arm64-lists-1225's three questions asked here). Beside its choices at random every record
+but x87's, whose draws §46.4 tells, has (`ruled`):
+
+- one choice with every register, and the memory operand, at one edge: each lane the least of its width, all ones, 0, the greatest, a state each
+  (SSE's floats: -0, NaN, 0, NaN); its immediate negative. The least in every lane was drawn never: `pmaddwd` of it is the one sum past 2 to the 31st;
+- 723 choices for the 191 records that a number or a count decides: scalar shifts and rotations by 0, 1, W - 1, W, W + 1, 31 or 63 and one more;
+  `bt` and its like by W - 1, W and 255; lanes shifted by 0, 1, W - 1, W, W + 1 and 255; shuffles by 0xE4, 0x1B, 0x4E and 0xB1, which give each of
+  the four choosers each of its four; `pextrw` and `pinsrw` by 0 to 7; and a register's counts the same, in CL or in the lower half of the last operand.
+  Before, an immediate was one number a record, drawn, unless a condition of the row asked for another.
+
+**A row that no choice has the operands for fails the step** by name, as a corner's side that is not met (`rows-unmet`). Only `pop` to memory has more
+than one row of the same modifiers (RSP, ESP and any other base), and all three were judged before; nothing would have said so if not.
+Five controls: of `a whole turn`, `the last count`, `least products` and `a bit's place` the judge without `ruled` sees nothing (at 1 choice and 4 states);
+`a chooser` it saw by a lucky number. A list's control, `a row alone`: a row put before `add`'s own.
+
+What the comparison holds, asked again: the 16 registers whole, so the upper half that a 32-bit write clears; the 16 XMM registers whole; seven flags; the 256
+bytes that every address points into, and a byte the statements store elsewhere is a difference. A flag is left out only where the statements say it is undefined, and they say so
+of these, as Intel's manual does: AF after `and`, `or`, `xor`, `test`; SF, ZF, AF, PF after a multiplication; all six after a division; all but ZF after `bsf`
+and `bsr`; OF, SF, AF, PF after `bt` and its like, `lzcnt` and `tzcnt`; AF after a shift by other than 0, OF by other than 1, CF after `shl` and `shr` by the width or
+more; OF after a rotation by other than 1. Not held, so not compared: the upper halves of the YMM registers (the table has no VEX record; the legacy
+ones leave them), and the flags beyond the seven.
+
+The head, the stay and the tail of a block are encoded once, a state's 256 bytes are kept as an array, and a record's corners go when it is done: 95 records
+without x87's took 37 s before, with 1,216 states, and 39 s after, with 1,684, on a host loaded to 50.
+
+The whole step at 2c0aaae742 (2026-12-25 06:01:06-06:15:47 UTC, 1 4 1, under the big-job lock at 4 GiB): 1,261 records, 5,123 instructions in 20,492 states
+and 700 that trap, 0 differ on the processor or x86i, no corner unmet and not pinned, 881 s. One of its 87 controls failed, `bit offset`: since 0feeb88399 (2026-12-24)
+`bit-word` takes the parts of the address, and that fault still named the address whole, so it judged nothing. It changes the one shift now, and 82 of 176 states
+differ; it alone was run again.
 
 **The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
 the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
@@ -35602,10 +35704,93 @@ s and 5.4 GiB at most (the step's `:mem-gib` 6 since). The first run of the new 
 difference of the lanes zero-extended, not of their values (65 states of 6 records, the processor and a64i alike); `e-sabd` takes
 both with their sign since.
 
-Not built, named: the lists of two, three and four registers (ld1 and st1 of two to four, ld2 to ld4 and st2 to st4, tbl and tbx of
-two to four): the decoder's table has no class of them (`QQ`, `DD` and their kin nil); frsqrte and frecpe (the estimates' tables),
+The step's cost (arm64-lists-1225, part 1). Profiled on 100 of the records (635 instructions, 2,540 states: 2 min 59 s, 1.5 GB), the
+time went to drawing the states (`state`, 61 s, most of it `read-cells` asking the map of the read cells of every subtree of a vector
+row's statements, each a hash of its whole tree), to `choices` placing every state anew (`m/instance` once a state, 49 s) and to
+encoding the block's constant parts again for each state (35 s); the memory to every state's statements' end kept whole, its 256
+bytes of memory a map, its corners kept after its record was done. Now: `read-cells` walks the statements once a choice and asks of
+the symbols alone; a choice places its first state and its second, and when the second's statements and bytes are the first's, the
+others take them and the corners its instance met (never a record of its place: adr, adrp, a literal, a branch); the head, stay and
+tail are encoded once; what a state's statements leave is kept to what `differs` compares, its memory a byte array; a record's corners
+go when it is done. The same 100 records with all but the walk and the first state's placing taken from the refusal's check: 1 min 43 s, 1.2 GB (30 of them: 10.5 s
+before those two, 7.8 s after, `state's` 3.3 s to 0.5 s).
+
+Three gaps in the draws, closed with it (main's review of 061e994e66):
+
+- **A row never chosen is an unmet corner** (`rows-met`, `[:row "I: PATTERN"]`): of a record with more than one row, each row some
+  choice's operands match; a directed choice takes a choice's operands with the unmet row's own (its zero register, its number) in their
+  places. The post-index by the size (Xm the zero register) was reached in one of the 20 _POST records before. Control
+  `ld1-post-size`: ld1 of 16b post-indexed by 8 (16 of 96 states differ).
+- **A directed choice for every record**, the second of a record of V 1 (213 of the 600 records of arm64-neon-1225 were judged on one
+  choice of operands, one shift amount); and in an integer vector record's first directed state every read Q register's lanes the
+  least of their width (256 of 525 never drew it).
+- **A choice dropped beside others is named**, a line a record (`choices dropped:`): ten records' choices whose bytes are another
+  instruction's (smov, umov, hint).
+
+MSR's two pins (FPCR's trap by name) are met by the directed choice and went. Measured 2026-12-25 04:46:26-04:49:40 UTC on this
+host (`bin/core-kernel asm-arm64-meaning`, 1 4 1, under the big-job lock): 1,515 records, 7,468 instructions, 29,872 states, 707
+alignment faults, none differing, 36 corners unmet, all pinned, 115 controls ok; 3 min 14 s and 3.3 GiB at most (3,460,376 KB; the
+step's `:mem-gib` 4 since), against 25 min 50 s and 5.4 GiB at 061e994e66 on this host with 6,731 instructions and 26,924 states.
+
+The census of what a real program meets and the table lacks (arm64-lists-1225, part 2, by reading only; against the table at
+17e08299b9). Main's llc 23.1.5 at -O3 on the 60 a64 files of arm64-ordinary-1225 (`-asm-show-inst`): 413 opcodes, 33 of them without
+a row. The opcodes are the crop's decoder records by name (asm/arm64/table.edn holds LLVM 23.1.5's records), each of the 33 a record
+of the table and none of them a row's, the same 33 by this branch's own comparison:
+
+| records | files | uses |
+|---|---|---|
+| NOTv16i8; NOTv8i8 | 9; 1 | 84; 6 |
+| SSHLLv8i16_shift, SSHLLv4i16_shift, SSHLLv4i32_shift; USHLLv4i32_shift; SHLLv4i16, SHLLv8i16 | 4, 3, 1; 2; 1, 1 | 8, 7, 2; 4; 1, 1 |
+| REV64v4i32, REV64v16i8, REV64v8i16 | 3, 2, 1 | 24, 12, 4 |
+| USHLv4i32, USHLv4i16 | 2, 1 | 9, 2 |
+| LD1i32, LD1i16 (ld1 of one lane) | 2, 1 | 36, 104 |
+| MLAv4i32_indexed, MULv4i32_indexed | 1, 1 | 46, 2 |
+| LDRHui (ldr of an H register) | 1 | 24 |
+| FCMGEv2i64rz; FSQRTv2f64 | 1; 1 | 4; 4 |
+| BICv4i32, ORRv4i16 (of an immediate); BIFv8i8 | 1, 1; 1 | 1, 1; 1 |
+| LD2Twov4s, LD2Twov8b, LD2Twov16b, LD2Twov4s_POST; LD4Fourv4s, LD4Fourv16b, LD4Fourv8b; ST4Fourv16b, ST4Fourv8b | 1 each | 3, 3, 2, 1; 4, 2, 1; 1, 1 |
+| TBLv16i8Four | 1 | 2 |
+
+musl's libc.a and libgcc.a of the arm64 pack (`.tmp/musl-arm64-pack/lib/`, libc.a sha256 5fcac2cb074583d3..., the same as
+musl-dev's), every word of each member's executable sections decoded by the crop's decoder (`arbace.kernel.asm.arm64/decode-at`; a
+literal pool's words decode too, so a rare record may be data): libc.a, 1,350 members and 84,192 words, every one a record, one record
+without a row, USHRd (1 member, 2 uses); libgcc.a, 398 members and 95,915 words, seven: USHRd (12 members, 101 uses), FCVTSHr (5, 78),
+FCVTHSr (5, 37), BIFv8i8 (3, 26), FCVTHDr (2, 10), BITv8i8 (2, 9), ADDv1i64 (1, 1). The lowering's own census (`arbace.kernel.asm.real
+census`) needs a linked program: of a member it refuses the first relocated branch (1,063 of libc.a's members), so the decoder's is
+the one taken here. Measured 2026-12-25 04:51:42-04:51:52 UTC, 4.8 s and 4.5 s, under 1 GB each.
+
+
+The census's families, built (arm64-lists-1225, part 3; 233 records, the 33 and the packs' USHRd, BIFv8i8, BITv8i8 and ADDv1i64
+among them, in every arrangement):
+
+- not; rev16, rev32 and rev64 of every lane their names give; sshll, ushll and shll and their 2 forms (`vwidei`, a 2W-bit lane of a
+  lane and an immediate); ushl and sshl by register of 8- to 32-bit lanes (`e-ushl`, `e-sshl`: left below the width, else 0; right by
+  1 to the width, past it 0 or the sign); bic and orr of an immediate shifted in 16- and 32-bit lanes; bif and bit of a D; mul, mla and
+  mls by element; ld1 and st1 of one lane and their post-indexed forms; ldr and str of an H register (ui, ur, roX, roW, pre, post); the
+  float comparisons with 0 (fcmeq, fcmge, fcmgt, fcmle, fcmlt) and fsqrt of 2s, 4s and 2d; ushr and sshr of a D, add and sub of a D;
+- the register lists. The decoder's `QQ`, `DD` and kin are nil in the crop's table, so a list's operand is its first register's number;
+  the table's `:arrays {QV [Q0 ... Q31]}` names the Q registers by number and `(nth QV (qi t k))` the K-th after T, wrapping at 31 (a D
+  list's registers their low halves, a write of one clearing the rest). ld1 and st1 of two to four registers, a chunk each; ld2 to ld4
+  and st2 to st4, register R's lane G memory's element N G + R (`ldn`, `lg`; `stc`, `se`), ld2, ld4, st2 and st4 post-indexed too; tbl
+  and tbx of two to four registers (`tbn`, `tb2` to `tb4`).
+
+The judge: a list's first register any of the 32; the lists, ld1 and st1 of a lane accesses of their bytes; fcmle, fcmlt and fsqrt
+vector float records; in a directed state of ushl and sshl by register, Rm's every lane one count of eight (-1, -2, -W, -W - 1, W - 1,
+W, 1, 0), which random lanes reach seldom (four of their corners unmet without it). Controls `ld4-lanes` (ld4 taking a register's
+bytes in a row), `tbl2-wrap` (an index modulo 32) and `ushl-right-unsigned` (ushl as sshl). The 233 records alone: 0 differ on the
+processor and a64i. Of the four programs of arm64-ordinary-1225 still refused at 061e994e66, neon-ld234 (LD3Threev16b) and neon-tbl
+(LD1Twov16b) lower now and end equal on flatrun and the native emitter, 120 and 117 with the same output as the processor;
+fsqrt-newton stops at FRSQRTEv1i32 and sha256-ce at SHA256Hrrr, both not built. The whole step, measured 2026-12-25
+05:15:11-05:22:15 UTC: 1,748 records, 8,348 instructions, 33,392 states, none differing, 36 corners unmet, all pinned, 118 controls
+ok; 7 min 4 s and 3.5 GiB at most (3,631,904 KB).
+
+Not built, named (each refused by name where a program meets it): ld3 and st3's post-indexed forms and ld1 and st1's of a list; the
+ld2r to ld4r replications and ld2 to ld4 of one lane; frsqrte and frecpe (the estimates' tables; fsqrt-newton's FRSQRTEv1i32),
 frsqrts and frecps (their one rounding of a step that halves); sha256h, sha256h2, sha256su0, sha256su1 (their rounds, more than a few
-lines); the half-precision and rounding forms (fcvtn of 4h, rshrn, raddhn, srshr).
+lines; sha256-ce's SHA256Hrrr); the half-precision forms, libgcc's fcvt of H to S and of S and D to H among them (the table's floats
+have no 16-bit type: §47.6's f32 and f64 alone), and the rounding forms (fcvtn of 4h, rshrn, raddhn, srshr). Main's review of
+061e994e66 names more, none of them in llc's census or the packs': smull, umull, smlal, umlal, smlsl and umlsl by element, sabal, ld1r's
+post-index of the D forms, clz, cls and rbit of vectors, shadd, uhadd, srhadd, urhadd, sri, sli, srshl, urshl and urshr.
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 

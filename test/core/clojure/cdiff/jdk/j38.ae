@@ -1,0 +1,40 @@
+;; crypto and security
+(ns cdiff.j38 (:require [cdiff.rt :as rt] [arbace.string :as str])
+  (:import javax.crypto.Cipher javax.crypto.Mac javax.crypto.KeyGenerator javax.crypto.SecretKeyFactory javax.crypto.BadPaddingException javax.crypto.spec.SecretKeySpec javax.crypto.spec.IvParameterSpec javax.crypto.spec.GCMParameterSpec javax.crypto.spec.PBEKeySpec java.security.KeyPairGenerator java.security.Signature java.security.KeyFactory java.security.SecureRandom java.security.Security java.security.MessageDigest java.security.AlgorithmParameters java.security.spec.ECGenParameterSpec))
+(defn sh "Value x as text: a Java object by its class and its toString, a Java collection by its elements in order." [x]
+  (cond
+    (nil? x) "nil"
+    (or (string? x) (number? x) (char? x) (class? x) (boolean? x) (keyword? x) (symbol? x) (instance? Throwable x)) (rt/canon x)
+    (instance? java.util.Map$Entry x) (str "<" (sh (key x)) " " (sh (val x)) ">")
+    (record? x) (rt/canon x)
+    (map? x) (str "{" (apply str (interpose ", " (sort (map (fn [e] (str (sh (key e)) " " (sh (val e)))) x)))) "}")
+    (set? x) (str "#{" (apply str (interpose " " (sort (map sh x)))) "}")
+    (vector? x) (str "[" (apply str (interpose " " (map sh x))) "]")
+    (sequential? x) (str "(" (apply str (interpose " " (map sh x))) ")")
+    (instance? java.util.Map x) (str (.getSimpleName (class x)) "{" (apply str (interpose ", " (map sh (seq (.entrySet ^java.util.Map x))))) "}")
+    (instance? java.util.Collection x) (str (.getSimpleName (class x)) "[" (apply str (interpose " " (map sh (seq x)))) "]")
+    (.isArray (class x)) (str (.getSimpleName (class x)) "<" (apply str (interpose " " (map sh (seq x)))) ">")
+    (fn? x) "fn"
+    :else (let [s (str x)] (str (.getSimpleName (class x)) ":" (if (.contains s (str "@" (Integer/toHexString (System/identityHashCode x)))) "" s)))))
+(defn obs [k f] (println k (let [o (java.io.StringWriter.) v (binding [*out* o] (try (sh (f)) (catch Throwable e (rt/fault e))))] (if (= "" (str o)) v (str v " out " (pr-str (str o)))))))
+(defn b ^bytes [^String s] (.getBytes s "UTF-8"))
+(defn hx [a] (apply str (map #(format "%02x" %) a)))
+(defn- g0 []
+  (obs 0 (fn [] (hx (.doFinal (doto (Mac/getInstance "HmacSHA256") (.init (SecretKeySpec. (b "key") "HmacSHA256"))) (b "msg")))))
+  (obs 1 (fn [] (hx (.doFinal (doto (Mac/getInstance "HmacSHA1") (.init (SecretKeySpec. (b "key") "HmacSHA1"))) (b "msg")))))
+  (obs 2 (fn [] (hx (.doFinal (doto (Mac/getInstance "HmacMD5") (.init (SecretKeySpec. (b "key") "HmacMD5"))) (b "msg")))))
+  (obs 3 (fn [] (Mac/getInstance "nope")))
+  (obs 4 (fn [] (hx (.doFinal (doto (Cipher/getInstance "AES/CBC/PKCS5Padding") (.init Cipher/ENCRYPT_MODE (SecretKeySpec. (byte-array 16) "AES") (IvParameterSpec. (byte-array 16)))) (b "hello")))))
+  (obs 5 (fn [] (hx (.doFinal (doto (Cipher/getInstance "AES/ECB/PKCS5Padding") (.init Cipher/ENCRYPT_MODE (SecretKeySpec. (byte-array 16) "AES"))) (b "hello")))))
+  (obs 6 (fn [] (hx (.doFinal (doto (Cipher/getInstance "AES/GCM/NoPadding") (.init Cipher/ENCRYPT_MODE (SecretKeySpec. (byte-array 16) "AES") (GCMParameterSpec. 128 (byte-array 12)))) (b "hello")))))
+  (obs 7 (fn [] (hx (.doFinal (doto (Cipher/getInstance "AES/CTR/NoPadding") (.init Cipher/ENCRYPT_MODE (SecretKeySpec. (byte-array 16) "AES") (IvParameterSpec. (byte-array 16)))) (b "hello")))))
+  (obs 8 (fn [] (.doFinal (doto (Cipher/getInstance "AES/CBC/PKCS5Padding") (.init Cipher/DECRYPT_MODE (SecretKeySpec. (byte-array 16) "AES") (IvParameterSpec. (byte-array 16)))) (byte-array 16))))
+  (obs 9 (fn [] (.init (Cipher/getInstance "AES") Cipher/ENCRYPT_MODE (SecretKeySpec. (byte-array 5) "AES"))))
+  (obs 10 (fn [] (Cipher/getInstance "nope")))
+  (obs 11 (fn [] (hx (.getEncoded (.generateSecret (SecretKeyFactory/getInstance "PBKDF2WithHmacSHA256") (PBEKeySpec. (char-array "pw") (b "salt") 10 128)))))))
+(defn- g1 []
+  (obs 12 (fn [] (count (.getEncoded (.generateKey (doto (KeyGenerator/getInstance "AES") (.init 256)))))))
+  (obs 13 (fn [] (let [k (.generateKeyPair (doto (KeyPairGenerator/getInstance "EC") (.initialize (ECGenParameterSpec. "secp256r1")))) s (doto (Signature/getInstance "SHA256withECDSA") (.initSign (.getPrivate k)) (.update (b "x"))) g (.sign s)] (.verify (doto (Signature/getInstance "SHA256withECDSA") (.initVerify (.getPublic k)) (.update (b "x"))) g))))
+  (obs 14 (fn [] (let [k (.generateKeyPair (doto (KeyPairGenerator/getInstance "RSA") (.initialize 1024))) s (doto (Signature/getInstance "SHA256withRSA") (.initSign (.getPrivate k)) (.update (b "x"))) g (.sign s)] (.verify (doto (Signature/getInstance "SHA256withRSA") (.initVerify (.getPublic k)) (.update (b "x"))) g))))
+  (obs 15 (fn [] (let [k (.generateKeyPair (KeyPairGenerator/getInstance "Ed25519")) s (doto (Signature/getInstance "Ed25519") (.initSign (.getPrivate k)) (.update (b "x"))) g (.sign s)] (count g)))))
+(defn -main [] (g0) (g1))

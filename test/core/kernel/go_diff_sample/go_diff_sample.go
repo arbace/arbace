@@ -1,12 +1,16 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
 // nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225, core-go-locals-1225):
-// for-ever, errors-as, two-types, index-value, local-names, var-lines; go-ordinary-2-1225: shadow-true.
+// for-ever, errors-as, two-types, index-value, local-names, var-lines; go-ordinary-2-1225: shadow-true; goi-rest-1225:
+// struct-tag, pull, local-alias.
 package main
 
 import (
 	"errors"
 	"fmt"
+	"iter"
+	"reflect"
+	"runtime"
 )
 
 func tr(s string) string { fmt.Println("tr", s); return s }
@@ -193,6 +197,9 @@ func main() {
 	localIfaces()
 	shadowTrue()
 	varLines()
+	structTag()
+	pullRow()
+	localAlias()
 }
 
 // a loop of no condition (for { }), its true the reader's, which no node of the checker's keys: the view of another literal true
@@ -400,4 +407,98 @@ func varLines() {
 		d1       = 1
 	)
 	fmt.Printf("%T %T %T %T %v\n", a1, b1, c1, d1, a1+int16(c1))
+}
+
+// a compiled method of no typed invoker on a receiver of a basic kind (reflect.StructTag.Lookup: reflect.Value.Call, the
+// receiver by its kind), beside one of a typed invoker (Get)
+type tagged struct {
+	A int `db:"a" json:"x"`
+}
+
+func structTag() {
+	f := reflect.TypeOf(tagged{}).Field(0)
+	v, ok := f.Tag.Lookup("db")
+	w, ok2 := f.Tag.Lookup("xml")
+	fmt.Println(v, ok, w == "", ok2, f.Tag.Get("json"))
+}
+
+// iter.Pull and iter.Pull2 on goi's coroutine (a goroutine, two channels): next after the end and after stop, stop before
+// next, a panic of seq carried to next, a runtime.Goexit of seq to next's goroutine
+func pullRow() {
+	count := func(n int) iter.Seq[int] {
+		return func(yield func(int) bool) {
+			defer fmt.Println("count done", n)
+			for i := 0; i < n; i++ {
+				if !yield(i) {
+					return
+				}
+			}
+		}
+	}
+	next, stop := iter.Pull(count(2))
+	a, okA := next()
+	b, okB := next()
+	c, okC := next()
+	fmt.Println(a, okA, b, okB, c, okC)
+	stop()
+	next, stop = iter.Pull(count(5))
+	next()
+	stop()
+	d, okD := next()
+	fmt.Println("after stop", d, okD)
+	next, stop = iter.Pull(count(5))
+	stop()
+	e, okE := next()
+	fmt.Println("stop first", e, okE)
+	n2, stop2 := iter.Pull2(func(yield func(string, int) bool) {
+		_ = yield("k", 1) && yield("l", 2)
+	})
+	k, x, ok2 := n2()
+	stop2()
+	k2, x2, ok3 := n2()
+	fmt.Println(k, x, ok2, k2 == "", x2, ok3)
+	next, stop = iter.Pull(func(yield func(int) bool) {
+		yield(1)
+		panic("seq panics")
+	})
+	next()
+	func() {
+		defer func() { fmt.Println("recovered", recover()) }()
+		next()
+	}()
+	f, okF := next()
+	fmt.Println("after panic", f, okF)
+	next, stop = iter.Pull(func(yield func(int) bool) {
+		yield(7)
+		runtime.Goexit()
+	})
+	next()
+	done := make(chan bool)
+	go func() {
+		defer func() { done <- true }()
+		defer fmt.Println("goexit carried")
+		next()
+		fmt.Println("never")
+	}()
+	<-done
+	stop()
+}
+
+// a function-scoped alias of a basic type spelled as a predeclared type (type int = string): the core spells it as the
+// type it denotes, as %T prints it, never as the universe's int
+func localAlias() {
+	n := 3
+	type int = string
+	var s int = "an int that is a string"
+	fmt.Printf("%T %v %T %v\n", s, s, n, n+len(s))
+	{
+		type A = float64
+		var a A = 1.5
+		fmt.Printf("%T %v\n", a, a*2)
+	}
+	{
+		type A = bool
+		var a A = true
+		fmt.Printf("%T %v\n", a, !a)
+	}
 }
