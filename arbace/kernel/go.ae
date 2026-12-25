@@ -103,6 +103,23 @@
 
 (defn- node? [x] (and (map? x) (keyword? (:op x)) (contains? x :form)))
 
+(defn local-dups
+  "The names two or more function-scoped defined types of a package share (its checked trees' :local-type nodes): the core
+  spells those by their number (t/*local-names*: two in one function's blocks are then two types, CR11-G19 (a)'s refusal
+  otherwise)."
+  [trees]
+  (let [seen (IdentityHashMap.) by (volatile! {})]
+    (letfn [(walk [x]
+              (cond
+                (map? x) (when (nil? (.put seen x true))
+                           (when (and (= :local-type (:op x)) (t/named? (:type x)))
+                             (vswap! by update (:name (t/info (:type x))) (fnil conj #{}) (:type x)))
+                           (doseq [[kk v] x :when (not (skip-keys kk))] (walk v)))
+                (vector? x) (run! walk x)
+                :else nil))]
+      (run! walk trees))
+    (not-empty (set (for [[nm ts] @by :when (> (count ts) 1)] nm)))))
+
 (defn- var-key [names] (str "var:" (str/join "," names)))
 
 (def ^:dynamic *tswitch* "Each type switch's checker node by its guard's form (IdentityHashMap): its clauses' :types." nil)
@@ -1402,7 +1419,7 @@
   [dir {:keys [result files]} id]
   (binding [*alines* (IdentityHashMap.) *used* (IdentityHashMap.) *n* (volatile! -1) *faulted* (atom false)]
    (binding [*tswitch* (IdentityHashMap.)]
-   (binding [*nodes* (index-nodes (:trees result)) *views* (IdentityHashMap.)]
+   (binding [*nodes* (index-nodes (:trees result)) *views* (IdentityHashMap.) t/*local-names* (local-dups (:trees result))]
     (let [ops (vec (mapcat (fn [[p fs]]
                              (let [os (vec (mapcat lower-top fs))]
                                (when (empty? os) (refuse :shape "an empty file " p))
