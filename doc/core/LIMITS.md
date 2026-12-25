@@ -72,6 +72,12 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | ci, evaluator, image | the system is crt's: some calls, flags and process relations of Linux it does not model | stops with an errno, or by name; each written down | c/SPEC §12.1 | test/c/run | batch 12-23, some built |
 | ci, evaluator, image | sockets, `epoll`, `eventfd`, `memfd_create`; `close_range`'s `CLOSE_RANGE_UNSHARE` beside other threads | the call answers -1 with ENOSYS | c/SPEC §12.1 | the generator's family `absent` (test/core/diff) | built |
 | ci, evaluator, image | signals ignored or blocked by whoever starts the program | other: not taken over | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | a write that waits on a full pipe after the program set `O_NONBLOCK` and cleared it, or after a child started | **unchecked**: no signal ends the wait (Linux: EINTR, or the handler's restart); the host file can no longer be polled | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `futex`'s priority-inheriting operations (`FUTEX_LOCK_PI` and its kin) | stops with ENOSYS, where Linux takes the lock or answers EPERM | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `preadv2`'s `RWF_NOWAIT` on a pipe | stops with EOPNOTSUPP, where Linux answers EAGAIN or the bytes | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `open` with the access mode 3 (ioctl only) | stops with EINVAL, where Linux opens | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `mremap`'s `MREMAP_FIXED` and `MREMAP_DONTUNMAP`; `arch_prctl`'s `ARCH_SET_GS` and `ARCH_GET_GS` | stops with EINVAL | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `F_SETOWN` | other: the owner is kept for `F_GETOWN`, any number taken (Linux: ESRCH for no such process); no `SIGIO` is sent | c/SPEC §12.1 | test/c/run/calls-more.c | built |
 | executable | `pthread_cancel`; an atomic object of a size libatomic serves; a thread-local aligned past a page, with threads | refused by name | pilot §29.2, §31 | test/core/exe/cancel.c | batch 12-22 |
 | executable | decimal floating point | refused: "a decimal type's (crt's)" | pilot §29.3 | none | batch 12-22 |
 | evaluator, executable | flags and signs of NaN at the corners (a signaling NaN compared or copied, 0/0 on arm64) | other, one line each beside gcc's | §12.4 | test/core/exe/limits.c, `limits.gcc` | built |

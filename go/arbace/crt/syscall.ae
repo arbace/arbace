@@ -93,7 +93,8 @@
 file, a directory, a stream in memory), 2 yes (a pipe, a terminal, a socket: mayBlock); pend a read a signal interrupted, its bytes
 given to the next read.
 "} kind
-    ^{:tag (* ioOp)} pend))
+    ^{:tag (* ioOp)} pend
+    ^{:tag int :doc "owner is fcntl's F_SETOWN (a64i-calls-1225): kept and answered by F_GETOWN; no SIGIO is sent.\n"} owner))
 
 
 (go/type ioOp "ioOp is a host read or write that may block, done on a goroutine of its own while the thread that asked for it waits as
@@ -631,10 +632,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (return (- eINVAL)))
         (return (.sigprocmask s (conv int (conv int32 a1)) a2 a3)))
       (case [127] ; rt_sigpending: the process's pending signals and the thread's own that it blocks (Linux's do_sigpending)
-        (when (!= a2 8)
+        ;; a size above 8 EINVAL, a smaller one its first bytes, none at 0 (Linux's rt_sigpending; crt-calls-1225: EINVAL below 8)
+        (when (> a2 8)
           (return (- eINVAL)))
 
-        (.Store64 (.-M s) a1 (bit-and (.pendingHere s) (.-mask s)))
+        (let [b (make (slice byte) 8)]
+          (.PutUint64 binary/LittleEndian b (bit-and (.pendingHere s) (.-mask s)))
+          (when (> a2 0)
+            (.Put (.-M s) a1 (subslice b _ a2))))
         (return 0))
       (case [16] ; ioctl: FIONREAD and TIOCGWINSZ the host's answer for the descriptor (askHost); FIONBIO, FIOCLEX and FIONCLEX as
         ;; fcntl's (RE6: std's read2 sets its pipes non-blocking so: its reads and writes answer EAGAIN where they would wait, poll
@@ -649,13 +654,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return (- eBADF)))
 
           (switch a2
-            (case [0x541b 0x5413] ; FIONREAD, TIOCGWINSZ
+            (case [0x541b 0x5413 2] ; FIONREAD, TIOCGWINSZ, FIGETBSZ (a64i-calls-1225: ENOTTY)
               (return (.askHost s (.-of e) a2 a3)))
             (case [0x5421] ; FIONBIO
-              (if (!= (.Load32 m a3) 0)
-                (set! (.-flags (.-of e)) (bit-or (.-flags (.-of e)) oNonblock))
-                (set! (.-flags (.-of e)) (bit-and-not (.-flags (.-of e)) oNonblock)))
-              (.syncHost (.-of e))
+              (let [was (.-flags (.-of e))]
+                (if (!= (.Load32 m a3) 0)
+                  (set! (.-flags (.-of e)) (bit-or (.-flags (.-of e)) oNonblock))
+                  (set! (.-flags (.-of e)) (bit-and-not (.-flags (.-of e)) oNonblock)))
+                (.syncHost (.-of e) was))
               (return 0))
             (case [0x5451 0x5450] ; FIOCLEX, FIONCLEX
               (set! (.-cloexec e) (== a2 0x5451))
@@ -1114,9 +1120,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
           (return 0)))
       (case [97] ; getrlimit
-        (return (.prlimit s 0 a1 0 a2)))
+        (return (.prlimit s 0 (conv uint64 (conv uint32 a1)) 0 a2))) ; the resource an unsigned int (crt-calls-1225)
       (case [160] ; setrlimit
-        (return (.prlimit s 0 a1 a2 0)))
+        (return (.prlimit s 0 (conv uint64 (conv uint32 a1)) a2 0)))
       (case [302] ; prlimit64
         (return (.prlimit s (conv int (conv int32 a1)) (conv uint64 (conv uint32 a2)) a3 a4)))
       (case [102] ; getuid, geteuid, getgid, getegid: the host's, as whom its files are opened
@@ -1634,9 +1640,13 @@ writable byte is readNoRoom's (0 at end of file).
   (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
 
 (go/method syncHost "syncHost makes the host description's O_NONBLOCK the program's (hostNonblock), for any host file crt holds (a
-standard stream's too; Linux keeps the flag on a regular file's description as well), when the program's flag changes: a child process sharing it sees it, as on Linux, and crt's own read that
-keeps O_NONBLOCK never waits (the review of b0cac56b92, F4).
-" [^{:tag (* sysFile)} of]
+standard stream's too; Linux keeps the flag on a regular file's description as well), when the program's flag changes from was: a child process sharing it sees it, as on Linux, and crt's own read that
+keeps O_NONBLOCK never waits (the review of b0cac56b92, F4). An F_SETFL or FIONBIO that leaves O_NONBLOCK as it was changes nothing
+at the host (crt-calls-1225: hostNonblock's Fd made Go's pipe blocking, and a write waiting on a full pipe was then one no signal
+ended, where Linux answers EINTR: fcntl(fd, F_SETFL, fcntl(fd, F_GETFL)) was enough).
+" [^{:tag (* sysFile)} of ^int was]
+  (when (== (bit-and was oNonblock) (bit-and (.-flags of) oNonblock))
+    (return))
   (when [f (.hostFile of)] (and (!= f nil) (not (.-dir of)))
     (hostNonblock f (!= (bit-and (.-flags of) oNonblock) 0))))
 
@@ -1741,7 +1751,7 @@ read takes as many as it asks (emu-protect-1223's reading: the next read gave th
         (return (eno err)))
       0)))
 
-(go/method askHost "askHost is ioctl's FIONREAD (the bytes a read would find: a pipe's, a file's after its offset) and TIOCGWINSZ (a terminal's
+(go/method askHost "askHost is ioctl's FIONREAD (the bytes a read would find: a pipe's, a file's after its offset), FIGETBSZ (the file system's block size, an int) and TIOCGWINSZ (a terminal's
 struct winsize) as the host answers them for the description's file, the bytes of a read a signal interrupted (pend) counted with
 the pipe's; ENOTTY for a directory and for a stream in memory (crt-silent-1223: ENOTTY for every one).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 req ^uint64 a]
@@ -1757,6 +1767,10 @@ the pipe's; ENOTTY for a directory and for a stream in memory (crt-silent-1223: 
     (let [b (make (slice byte) 8)]
       (when [err (hostIoctl f (conv uintptr req) b)] (!= err nil)
         (return (eno err)))
+
+      (when (== req 2) ; FIGETBSZ
+        (.Store32 (.-M s) a (.Uint32 binary/LittleEndian b))
+        (return 0))
 
       (when (== req 0x541b)
         (let [n (.Uint32 binary/LittleEndian b)]
@@ -2184,7 +2198,7 @@ after the wait with several threads, as readInto), put across them in order (Mem
         (when (and (!= (bit-and flags oDirectory) 0) (not (.IsDir fi)))
           (return (- eNOTDIR)))
 
-        (let [(values pf err) (hostOpenPath path false)]
+        (let [(values pf ^:assign err) (hostOpenPath path false)]
           (when (!= err nil)
             (return (eno err)))
           (return (.alloc s (addr (lit sysFile :opath true :pf pf :flags (bit-and-not flags oCloexec) :dir (.IsDir fi) :path (filepath/Clean path))) 0 cx)))))
@@ -2454,22 +2468,25 @@ another thread closed or gave another file while the call waited gets no lock, E
           (when [f (.hostFile (.-of e))] (!= f nil)
             (when [err (hostSetfl f (conv int arg))] (!= err nil)
               (return (eno err))))
-          (set! (.-flags (.-of e)) (bit-or (bit-and-not (.-flags (.-of e)) settable) (bit-and (conv int arg) settable)))
-          (.syncHost (.-of e))
+          (let [was (.-flags (.-of e))]
+            (set! (.-flags (.-of e)) (bit-or (bit-and-not (.-flags (.-of e)) settable) (bit-and (conv int arg) settable)))
+            (.syncHost (.-of e) was))
           (return 0)))
-      (case [5 6 7] ; record locks: the host's (queue 595), the program's own never conflicting
+      (case [5 6 7 36] ; record locks: the host's (queue 595), the program's own never conflicting; F_OFD_GETLK (36) the host's (a64i-calls-1225: EINVAL)
         (when (.-opath (.-of e)) ; queue 309: O_PATH's
           (return (- eBADF)))
 
-        (when (== cmd 5) ; F_GETLK (queue 550): Linux's answer, the host's (another process's lock), else F_UNLCK (2)
+        (when (or (== cmd 5) (== cmd 36)) ; F_GETLK (queue 550): Linux's answer, the host's (another process's lock), else F_UNLCK (2)
           (let [m (.-M s)
                 lk (lit (array 5 int64))]
             (aset lk 0 (conv int64 (conv int16 (.Load16 m arg))))
             (aset lk 1 (conv int64 (conv int16 (.Load16 m (+ arg 2)))))
             (aset lk 2 (conv int64 (.Load64 m (+ arg 8))))
             (aset lk 3 (conv int64 (.Load64 m (+ arg 16))))
+            (when (and (== cmd 36) (!= (.Load32 m (+ arg 24)) 0)) ; an OFD lock's l_pid must be 0
+              (return (- eINVAL)))
             (if [f (.-f (.-of e))] (!= f nil)
-              (when [err (hostGetLk f (addr lk))] (!= err nil)
+              (when [err (hostGetLk f cmd (addr lk))] (!= err nil)
                 (return (eno err)))
               (aset lk 0 2))
             (.Store16 m arg (conv uint16 (aget lk 0)))
@@ -2481,7 +2498,7 @@ another thread closed or gave another file while the call waited gets no lock, E
 
         ;; F_SETLK, F_SETLKW (queue 595): on the host's description, so other processes see the lock and contend for it
         ;; (SQLite's unix VFS between processes, test_sqlite3's MultiprocessTests)
-        (when (!= cmd 5)
+        (when (and (!= cmd 5) (!= cmd 36))
           (when [f (.-f (.-of e))] (!= f nil)
             (let [m (.-M s)
                   lk (lit (array 5 int64))]
@@ -2491,7 +2508,29 @@ another thread closed or gave another file while the call waited gets no lock, E
               (aset lk 3 (conv int64 (.Load64 m (+ arg 16))))
               (return (.setLk s fd (.-of e) f (addr lk) (== cmd 7))))))
 
-        (return 0)))
+        (return 0))
+      ;; a64i-calls-1225 (EINVAL before): F_SETOWN and F_GETOWN, F_SETPIPE_SZ and F_GETPIPE_SZ, F_GETLEASE, as Linux answers them
+      (case [8 9 1025 1031 1032]
+        (when (.-opath (.-of e)) ; O_PATH's: EBADF, as Linux's fcntl
+          (return (- eBADF)))
+
+        (switch cmd
+          (case [8] ; F_SETOWN: the owner kept (no SIGIO is sent, a named limit)
+            (set! (.-owner (.-of e)) (conv int (conv int32 arg)))
+            (return 0))
+          (case [9] ; F_GETOWN
+            (return (conv int64 (.-owner (.-of e))))))
+
+        ;; a pipe's size, a lease: the host file's; F_UNLCK where crt holds none, and a pipe's size EBADF on any other file
+        (when [f (.hostFile (.-of e))] (!= f nil)
+          (let [(values r err) (hostFcntl f cmd (conv uintptr (conv uint32 arg)))]
+            (when (!= err nil)
+              (return (eno err)))
+            (return (conv int64 r))))
+
+        (when (== cmd 1025)
+          (return 2))
+        (return (- eBADF))))
 
     (- eINVAL)))
 
@@ -2592,8 +2631,9 @@ ready, a timeout's wait is nanosleep's (sleep).
 
 (go/method poll "poll is poll(2) and ppoll(2) of n struct pollfd at ptr: each descriptor's events ready (pollReady), waited for up to d
 (pollWait; below 0: no timeout); -EINTR when a signal interrupts the wait (Linux never restarts poll after a handler, SA_RESTART or
-not). n past RLIMIT_NOFILE is EINVAL.
+not). n past RLIMIT_NOFILE is EINVAL, n Linux's unsigned int (crt-calls-1225: its upper half was read, EINVAL for 2^32).
 " ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^uint64 n ^time/Duration d]
+  (set! n (conv uint64 (conv uint32 n)))
   (when (> n (aget (aget (.-rlims s) rlimitNofile) 0))
     (return (- eINVAL)))
 
@@ -2938,6 +2978,11 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
   (let [top (.TaskSize (.-M s))]
     (when (or (== newsz 0) (== oldsz 0) (> newsz top) (> oldsz top) (> (+ old oldsz) top))
       (return (- eINVAL))))
+
+  ;; no mapping at old EFAULT before any length is weighed, a shrink or the same size too (Linux 7.3's do_mremap looks the mapping up
+  ;; first; crt-calls-1225: crt answered old itself, as if a mapping were there)
+  (when (== (.Slab (.-M s) old) nil)
+    (return (- eFAULT)))
 
   (when (<= newsz oldsz)
     (when (< newsz oldsz)
@@ -3855,17 +3900,17 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
         ;; the flags Linux knows alone (UAPI_SA_FLAGS: SA_UNSUPPORTED is seen to be gone), and a mask without SIGKILL and SIGSTOP
         (aset (aget (.-actions s) sig) 1 (bit-and (aget (aget (.-actions s) sig) 1) 0xdc000807))
         (aset (aget (.-actions s) sig) 3 (bit-and-not (aget (aget (.-actions s) sig) 3) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))))
+    (when (!= act 0)
+      ;; an action that ignores it discards the signal pending, the process's and every thread's (Linux's do_sigaction, the reading's O2),
+      ;; before the old action is written, whose fault is EFAULT after it (a64i-calls-1225: the signal stayed pending)
+      (let [h (aget (aget (.-actions s) sig) 0)]
+        (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
+          (.discard s (<< (conv uint64 1) (- sig 1))))))
     (when (!= old 0)
       (let [b (make (slice byte) 32)]
         (range [i v was]
           (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) v))
         (.Put (.-M s) old b))))
-
-  (when (!= act 0)
-    ;; an action that ignores it discards the signal pending, the process's and every thread's (Linux's do_sigaction, the reading's O2)
-    (let [h (aget (aget (.-actions s) sig) 0)]
-      (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
-        (.discard s (<< (conv uint64 1) (- sig 1))))))
 
 
   0)
@@ -4346,6 +4391,11 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
         (when (!= err nil)
           (return (eno err)))
         (set! (.-ents of) (lit (slice sysDirent) (lit _ "." 4 1) (lit _ ".." 4 2)))
+        ;; "." and ".." the directory's own inode and its parent's, as Linux's (crt-calls-1225: 1 and 2, which no stat agreed with)
+        (range [i q (lit (slice string) (.-path of) (+ (.-path of) "/.."))]
+          (when [(values fi err) (os/Stat q)] (== err nil)
+            (when [(values st ok) (assert (* syscall/Stat_t) (.Sys fi))] ok
+              (set! (.-ino (aget (.-ents of) i)) (conv uint64 (.-Ino st))))))
         (range [i e es]
           (let [d (lit sysDirent :name (.Name e) :ino (conv uint64 (+ i 3)))]
             (switch [t (.Type e)]
@@ -4373,30 +4423,36 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
 
         (set! (.-loaded of) true)))
 
-    (let [b (make (slice byte) (min count (<< 1 20))) ; a buffer of its own, put (getdents never fills more than its entries)
+    (let [room (conv int64 (conv int32 (conv uint32 count))) ; getdents64's unsigned int count, held in filldir64's int: from 2^31 on below 0, no entry fits
+        m (.-M s)
         ^{:line 1189} off 0]
+      ;; each entry put as Linux's filldir64 writes it, its fields and its name's NUL and not the padding after (crt-calls-1225): one the buffer
+      ;; cannot hold whole ends the call there, the entries before it given, EFAULT when it is the first; an entry not given stays to be read
+      ;; (crt took them all, then faulted: the next read was the directory's end)
       (while (< (.-pos of) (len (.-ents of)))
         (let [e (aget (.-ents of) (.-pos of))
-            ^{:line 1192} reclen (bit-and-not (+ 19 (len (.-name e)) 1 7) 7)]
-          (when (> (+ off reclen) (len b))
+            ^{:line 1192} reclen (bit-and-not (+ 19 (len (.-name e)) 1 7) 7)
+            used (+ 19 (len (.-name e)) 1)]
+          (when (> (conv int64 (+ off reclen)) room)
+            (break))
+          (when (< (.Writable m (+ buf (conv uint64 off)) (conv uint64 used)) (conv uint64 used))
+            (when (== off 0)
+              (return (- eFAULT)))
             (break))
 
-          (let [r (subslice b off (+ off reclen))]
-            (range [i r]
-              (aset r i 0))
-
+          (let [r (make (slice byte) used)]
             (.PutUint64 binary/LittleEndian r (.-ino e))
             (.PutUint64 binary/LittleEndian (subslice r 8) (conv uint64 (+ (.-pos of) 1)))
             (.PutUint16 binary/LittleEndian (subslice r 16) (conv uint16 reclen))
             (aset r 18 (.-typ e))
             (copy (subslice r 19) (.-name e))
+            (.Put m (+ buf (conv uint64 off)) r)
             (set! off + reclen)
             (inc! (.-pos of)))))
 
       (when (and (== off 0) (< (.-pos of) (len (.-ents of))))
         (return (- eINVAL)))
 
-      (.Put (.-M s) buf (subslice b _ off))
       (conv int64 off))))
 
 
