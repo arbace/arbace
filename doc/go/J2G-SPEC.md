@@ -1733,6 +1733,12 @@ default asks the same way (world-default-1224: `AbstractMap` inherits `Map`'s `c
 (`dyn/subclass-says?`), every other method is C's as it was; `super.m()` from such a class names the interface (`arbace.classes.interp/super-owner`,
 `BytecodeCode/superOwner`). Of defaults that lie on one line, only the interfaces that declare one are asked: `SequencedMap`, which inherits `Map`'s, had stood
 before `ConcurrentMap`'s. Not covered: an interface made at run time that declares a default of the world's again.
+A super call has no such method to meet, and a lambda of an intersection chose among the interfaces itself: until java-throwable-1225 both ran the
+first default without a word. `code/super-fault` gives `super.m()`, `I.super.m()` and `Outer.super.m()` the same errors with HotSpot's texts, thrown
+by `J2g_Throw` once the arguments are evaluated; `out/adapter-forms` weighs all the declarers of the interfaces. `Outer.super.m()` of a default the
+outer class's superclass only inherits is that interface's function (`access/super-default`; it was refused, "an outer class's super call of
+Object.m"). A jrt class's method that is j2g's support function (Throwable's `printStackTrace(PrintStream)`) comes before an interface's default
+too: `m/impl-of`'s `:support`, and before a declaration without a body, which answered AbstractMethodError. The fixture test/j2g/unit/apart, java 26's answers.
 
 ### 5.5 Interfaces
 
@@ -2176,7 +2182,7 @@ final; a translated one is non-leaf by being listed, amendment Z1), j2g writes a
 `Object`, with one private field, the fn map, and a no-argument constructor; else over
 `DynSub_C`, with `C`'s constructors), `superMarker()` and `fillProxySlots(class, factory)`
 (gives the superclass's methods reflection does not list, the protected ones of jrt's classes
-such as `ThreadLocal.initialValue`, the fn `(factory name)`). `setMethod` on a proxy's method
+such as `ThreadLocal.initialValue`, no final or package-private one, the fn `(factory name)`). `setMethod` on a proxy's method
 that has a slot sets only the slot, so reflection through `C`'s member reaches the Go method
 and `proxy-super`'s reflective call runs `C`'s implementation. The natives work on both kinds of
 object through the Go interface `dynObject`. A proxy of a class outside the list, or of a leaf
@@ -2241,6 +2247,14 @@ A protected method C leaves abstract (`RecursiveAction.compute`, which a program
 may call) is in `dynCfAbstract_C`, with the class that declares it, and the native `superAbstract`
 gives that class: the loader's resolution finds such a method, and AbstractMethodError is left for the
 receiver's class without a body (interp-super-default-1224; the fixture `abstract-world`).
+C's package-private virtual methods, final ones too, are in `dynCfPrivate_C` with the package that declares each
+(java-pkg-private-1225): a class of another package that declares the name and types of one overrides nothing (JVMS 5.4.5; §4.4 for
+compiled classes), so `setMethod` leaves such a slot alone. The host asks `privateSlots` for them and gives a slot (`setSlot`) to the
+method that does override it, `Compiler$CF$Klass.overrider`'s: the last declaration of the key in that package, or below a public or
+protected one of it. Until then `HashMap.put` called a program's own `afterNodeInsertion(boolean)`, and a `LinkedHashMap` lost its
+eviction to it. `dynOwn_C`, the methods a proxy of C overrides, leaves out the package-private and the final ones, as Clojure's
+`generate-proxy` does. Where an interface the class implements declares the key too, the slot is shared and the class's method
+takes it (doc/core/LIMITS.md).
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
 
@@ -2821,7 +2835,13 @@ each check; j2g may generate them later.
   j2g's support redirects; the host's stream while `System.err` is null: amendment K2, §11). The
   redirection is in an `init` of `j2g_support.go`, and Go runs a package's `init`s in the files' order:
   no `init` of jrt's may set `StderrPrint` (one of `system.go`'s did until java-main-aot-1225, and
-  `System.setErr` moved no stack trace; `bin/j2g-unit`'s `test-launch`).
+  `System.setErr` moved no stack trace; `bin/j2g-unit`'s `test-launch`). As in jdk26u's `ThreadGroup.uncaughtException` and
+  `Throwable.printStackTrace()`, the heading is printed, then `e.printStackTrace(System.err)` is called
+  (`jrt.PrintStackTraceErr`, which the same `init` sets to `J2g_PrintStackTraceStream` on `System.err`): a class's own
+  `printStackTrace(PrintStream)` answers it (java-throwable-1225; until then the trace was printed past it, and a call on a
+  `Throwable` did not reach it either). `jrt.PrintTrace` is Throwable's own body, a `println` a line: `toString`,
+  `getMessage`, `getLocalizedMessage` and `getCause` are the exception's own, a cause's and a suppressed one's too,
+  `getStackTrace` is not asked (jdk26u reads `getOurStackTrace`), and what one of them throws leaves the lines before it.
 - The Go function `main.main`, which stands under every frame of the thread `main`, is elided
   (java-main-aot-1225): Java shows no frame below the program's own `main`.
 
@@ -4018,6 +4038,15 @@ launcher's text on the standard error and exits 1, before the class is initializ
 whose members could not be read is a build's failure. A compact source file (JLS §7.3) needs nothing more:
 repr/java gives its implicit class as a final class with its fields and methods.
 
+What such a program answers of the way it was started (java-throwable-1225):
+
+| | the compiled program | `java` 26 |
+|---|---|---|
+| `sun.java.command` | the class and the arguments, a blank between (`--entry-arg`'s too), over a `--property` of the name | the same (java.c's `SetJavaCommandLineProp`), over a `-D` |
+| `java.class.path` | empty: there is none; with `--resources`, their directories' names (above); a `--property`'s value wins | the class path given |
+| `sun.java.launcher` | null: no launcher | `SUN_STANDARD` |
+| the thread `main` | `Thread[#3,main,5,main]`, id 3 | the same; the first thread a program starts is not #4 there, as the JVM's own come between |
+
 **The main package's files** (amendment U3, accepted 2026-10-09). Besides `main.go` and the
 embedded sources (`res/`), `--program` writes `image.go` (the image's encoding, hand-written Go
 forms `go/arbace/cmd/arbace/image.ae`, copied), `image_types.go` (generated: every exported,
@@ -4144,14 +4173,14 @@ and T11, T13, T14 (threads and the host), accepted 2026-10-08.
 | reflection | **`As`** (a reference argument's conversion), **`Box`**, **`Unbox`** (§5.11), **`AdaptFn`** (§7.11), **`Method.Info`**, **`Constructor.Info`**, **`Field.Info`** |
 | arrays | `BooleanArray` ... `DoubleArray`, `RefArray` (fields `A`, `Comp`; methods `Store`, **`Copy`**); `NewIntArray` ..., `NewRefArray`, `NewMultiArray`, `IntArrayOf` ..., `RefArrayOf`; **`Arraycopy`**, **`IndexOutOfBounds`**, `System_Arraycopy_O_I_O_I_I__V`, `System_IdentityHashCode_O__I`, `Array_NewInstance_Class_I__O` (§5.9) |
 | class initialization | `ClassInit` (`Done`, `Run`) |
-| exceptions | `Throwable_I`, `Throwable`, `Thrown`, `Catch`, **`FromRuntimeError`**, `NN` (the receiver check, §5.6), `NPE`, `ClassCast`, **`StackTraceString`**, **`Uncaught`**, **`StderrPrint`**, **`FrameInfo`**, **`FrameElide`**, **`RegisterFrames`** (§7.9.6), `StackTraceElement` |
+| exceptions | `Throwable_I`, `Throwable`, `Thrown`, `Catch`, **`FromRuntimeError`**, `NN` (the receiver check, §5.6), `NPE`, `ClassCast`, **`StackTraceString`**, **`PrintTrace`**, **`Uncaught`**, **`StderrPrint`**, **`PrintStackTraceErr`**, **`FrameInfo`**, **`FrameElide`**, **`RegisterFrames`** (§7.9.6), `StackTraceElement` |
 | conversions | `D2I`, `D2L`, `F2I`, `F2L`; `NaN32`, `NaN64`, `PosInf32` ..., `NegZero32`, `NegZero64`; **`FormatDouble`**, **`FormatFloat`**; the natives `Double_DoubleToRawLongBits_D__J_native` and the other three (§9.1); **`Math_PI`**, **`Math_E`**, **`Math_TAU`** and `StrictMath`'s, as constants |
 | strings | `String` (Go methods **`String`**, **`UTF16`**), `Intern`, **`InternUTF16`**, **`Str`**, **`NewStringUTF16`**, `Concat`, `StrOfInt`, `StrOfLong`, `StrOfChar`, `StrOfBool`, `StrOfFloat`, `StrOfDouble`, `StrOfObj`, **`DecodeUTF8`**, **`EncodeUTF8`**, **`DecodeBytes`**, **`EncodeBytes`**, `StringBuilder`, `StringBuffer`; **`Charset.Aliases`**, **`Date.InstantText`** |
 | monitors, memory | `MonitorEnter`, `MonitorExit`, `Wait`, **`WaitTimeout`**, `Notify`, `NotifyAll`, **`HoldsLock`**, `Volatile` (`Load`, `Store`, **`CompareAndSet`**, **`Swap`**), **`Inflated`** (a counter) |
 | threads | **`CurrentThread`** (`*Thread`), `Thread`, **`RunMain`**, **`Go`**, **`RunnableOf`**, **`WaitNonDaemon`**, **`Thread_defaultHandler`** (§8.4) |
 | the host | **`Host`**, **`HostFile`**, **`HostFileInfo`**, **`OSHost`**, **`SetHost`**, **`CurrentHost`**, **`Stdin`**, **`Stdout`**, **`Stderr`** (§9.4); the natives of jrt's own Java (§9.1): *`HostFiles_Open0_String_I_String1__I_native`*, *`HostFiles_Read0_I_B1_I_I__I_native`*, *`HostFiles_Write0_I_B1_I_I__V_native`*, *`HostFiles_Available0_I__I_native`*, *`HostFiles_Skip0_I_J__J_native`*, *`HostFiles_Close0_I__V_native`* |
 | run-time classes | *`Dynamic`* (`DynImplements`), *`DefineDynamic`*, *`Class.Descriptor`* (§5.12) |
-| j2g's helpers (`j2g_support.go`, written by j2g into jrt's package) | *`J2g_Missing`* (§4.1), *`J2g_NotTranslated`*, *`J2g_NotNull`*, *`J2g_Finalize`* (a call resolving to Object.finalize() on an interface-typed receiver: the receiver's own `Finalize__V` when it has one, D340-1 (a)), *`J2g_Truth`* (a `Boolean` or `Object` condition), *`J2g_Discard`* (§5.7; *`J2g_CastArray`* until JFS65 (b), §5.9), *`J2g_RefP`*, *`J2g_ObjectClone`*, *`J2g_ObjHash`*, *`J2g_ObjEquals`*, *`J2g_DoubleBits`*, *`J2g_FloatBits`* (§7.13); *`String_Format_String_O1__String`* and its `Locale` overload; jrt's members with translated values (K2, below): *`System_in`*, *`System_out`*, *`System_err`*, *`System_SetIn_InputStream__V`*, *`System_SetOut_PrintStream__V`*, *`System_SetErr_PrintStream__V`*, *`String_CASE_INSENSITIVE_ORDER`*, and `String`'s Go methods *`Split_String__String1`*, *`Split_String_I__String1`*, *`ReplaceAll_String_String__String`*, *`ReplaceFirst_String_String__String`*, *`Matches_String__Z`*; jrt's members naming translated classes (S4, below): *`String_Join_CharSequence_Iterable__String`*, `String`'s Go methods *`Formatted_O1__String`*, *`Lines__Stream`*, *`DescribeConstable__Optional`*, *`J2g_PrintStackTraceWriter`*, *`J2g_PrintStackTraceStream`*, *`J2g_SystemGetenv`*, and the default-method forwarders of §5.4 |
+| j2g's helpers (`j2g_support.go`, written by j2g into jrt's package) | *`J2g_Missing`* (§4.1), *`J2g_NotTranslated`*, *`J2g_Throw`* (a super call with no body to run, §5.4), *`J2g_NotNull`*, *`J2g_Finalize`* (a call resolving to Object.finalize() on an interface-typed receiver: the receiver's own `Finalize__V` when it has one, D340-1 (a)), *`J2g_Truth`* (a `Boolean` or `Object` condition), *`J2g_Discard`* (§5.7; *`J2g_CastArray`* until JFS65 (b), §5.9), *`J2g_RefP`*, *`J2g_ObjectClone`*, *`J2g_ObjHash`*, *`J2g_ObjEquals`*, *`J2g_DoubleBits`*, *`J2g_FloatBits`* (§7.13); *`String_Format_String_O1__String`* and its `Locale` overload; jrt's members with translated values (K2, below): *`System_in`*, *`System_out`*, *`System_err`*, *`System_SetIn_InputStream__V`*, *`System_SetOut_PrintStream__V`*, *`System_SetErr_PrintStream__V`*, *`String_CASE_INSENSITIVE_ORDER`*, and `String`'s Go methods *`Split_String__String1`*, *`Split_String_I__String1`*, *`ReplaceAll_String_String__String`*, *`ReplaceFirst_String_String__String`*, *`Matches_String__Z`*; jrt's members naming translated classes (S4, below): *`String_Join_CharSequence_Iterable__String`*, `String`'s Go methods *`Formatted_O1__String`*, *`Lines__Stream`*, *`DescribeConstable__Optional`*, *`J2g_PrintStackTraceWriter`*, *`J2g_PrintStackTraceStream`*, *`J2g_SystemGetenv`*, and the default-method forwarders of §5.4 |
 | natives of `arbace.lang` and of the JDK's variants (hand-written, §9.1) | *`Reflector_AdaptFn_Class_O__O_native`*; the evaluator's (M6 and step 5): *`Compiler_Evaluator_SetTraceHook_Supplier__V_native`*, *`Compiler_Evaluator_MonitorEnter_O__V_native`*, *`Compiler_Evaluator_MonitorExit_O__V_native`*, *`Compiler_Evaluator_CheckCast_Class_O__O_native`*, *`RT_HostResource_String__B1_native`*; *`ExceptionInfo_ElideTop_Throwable_String__V_native`*; `UUID`'s variant's natives (M7) were removed with SC4; java.security's (SC4, SC7): *`HostRandom_Fill0_B1_I_I__V_native`*, *`MD5_GoBlocks_I1_B1_I_I__V_native`* and the other digests' (P1's `RT_HostWriter_...` and `RT_HostReader_...` natives are gone with amendment K2, §9.4) |
 
 The hand-written classes (`Object`, `String`, `StringBuilder`, `Class`, `Throwable`, `Enum`,
@@ -4180,7 +4209,7 @@ written by j2g into `j2g_support.go`, each only when its classes are translated:
   `setErr` (`System_SetIn_InputStream__V` ...), when `jdk.internal.jrt.StandardStreams` is
   translated: an `init` of jrt's package sets the three from `StandardStreams.in()`, `out()`,
   `err()` (§9.4), and redirects `StderrPrint` through `System.err` (`print`, then `flush`; the
-  host's stream while `System.err` is null), so that `printStackTrace()` and uncaught
+  host's stream while `System.err` is null) and `PrintStackTraceErr` to `J2g_PrintStackTraceStream` on it, so that `printStackTrace()` and uncaught
   exceptions print to `System.err` and follow `setErr`, as on the JVM;
 - `String_CASE_INSENSITIVE_ORDER`, set by the same `init` to the instance of
   `jdk.internal.jrt.CaseInsensitiveComparator` (registered as
@@ -4202,7 +4231,9 @@ each written when its classes are translated: `String.join(CharSequence, Iterabl
 `formatted`, `lines` (over an `ArrayList`'s stream: sequential, not jdk26u's lazy spliterator)
 and `describeConstable`, as Go functions and methods in `j2g_support.go` with their entries in
 the member tables (`reflect_tables_j2g.go`, whose `init` runs after jrt's `reflect_tables.go`);
-`Throwable.printStackTrace(PrintStream)` and `(PrintWriter)` (the trace's text printed) and
+`Throwable.printStackTrace(PrintStream)` and `(PrintWriter)` (the exception's own override, else the trace, a `println` a
+line with the stream locked; a super call, and what a `DynSub_C` inherits, the trace alone: `m/support-super-helpers`,
+`m/support-virtuals`) and
 `System.getenv()` (the host's environment, unmodifiable) and `System.getProperties()` (a
 `Properties` copy of the properties, when `Properties` is translated; NT2), as functions `J2g_*`
 with table entries; `Runtime.exec`'s six overloads, each an entry calling jrt's own Java

@@ -280,6 +280,18 @@ static int wide(int n) {
   return (fold(a) + fold((U)s) + fold((U)(s >> 64)) + foldd(x)) % 250;
 }
 
+/* e: values read and nothing uses ((void) casts, a variably modified parameter's bounds): no load for them, else a run of loads
+   puts two slots in one register and the loader's twoSlots refuses the function (events.c's counter, vlamat.c's mul and
+   editdist.c's lcs of c-ordinary, native-arm64-ordinary-1225) */
+static int unused(int a, int b, int c) { (void)a; (void)b; return c * 3 + 1; }
+static int bounds(int n, int m, int t[n][m]) { int i, s = 0; for (i = 0; i < n; i++) s += t[i][m - 1]; return s; }
+static int deads(int n) {
+  int i, s = 0, t[4][3];
+  for (i = 0; i < 12; i++) t[i / 3][i % 3] = i * 7;
+  for (i = 0; i < n; i++) s = (s + unused(i, s, i ^ s) + bounds(4, 3, t)) & 0xffff;
+  return s % 250;
+}
+
 int main(int argc, char **argv) {
   char c = argc > 1 ? argv[1][0] : 0; int s = 0;
   if (!c || c == 's') s += slow(50);
@@ -299,5 +311,6 @@ int main(int argc, char **argv) {
   if (!c || c == 'd') s += byvalue(1000) + bywide(1000);
   if (!c || c == 'q') s += again(100);
   if (!c || c == 'w') s += wide(50);
+  if (!c || c == 'e') s += deads(50);
   return s % 251;
 }

@@ -397,10 +397,32 @@
                                   (for [im ims t (mapcat value-types (nth (:sig im) 2)) :when (and (= :handle (managed-kind t)) (= 'own (first t)))]
                                     (str "drop_" (second t)))))]
         [m n] (:imports (meta (get defs nm)))
-        :let [p (cond (nil? n) (when-not (contains? py-modules m) (str "imports " m ", no module of the machine's own"))
+        :let [p (cond (nil? n) (when-not (contains? py-modules m)
+                                  (str "imports " m ": a Python side imports built-in modules only (" (str/join ", " (sort py-modules)) ")"))
                       (and (= m "bound") (not (contains? known n))) (str "imports " n " from bound, which the program does not import for it"))]
         :when p]
     (str "bound.world " nm ": " p)))
+
+(defn- ocaml-external-problems
+  "The problems of the externals boundary b's OCaml sides use (side-defs' :externals, those oi does not implement) that are no import
+  of the world's and no drop of the boundary's."
+  [b defs]
+  (for [w (:worlds b) :when (= :ocaml (:crop w))
+        :let [nm (:sym_name w) used (:externals (meta (get defs nm)))]
+        :when (seq used)
+        :let [ims (:imports b)
+              known (set (concat (map :sym_name (filter #(= nm (:from %)) ims))
+                                 (for [im ims t (mapcat value-types (nth (:sig im) 2)) :when (and (= :handle (managed-kind t)) (= 'own (first t)))]
+                                   (str "drop_" (second t)))))]
+        e (sort (remove known used))]
+    (str "bound.world " nm ": external " e ": the machine implements no C function of that name, and a side brings none of its own")))
+
+(defn- machine-externals
+  "The C names an OCaml side's external may give: oi's (test/core/bound/ocaml-externals.txt, which bin/core-kernel bound-build
+  compares with its boundrun's oi) and the primitives oi's compiler names itself (the literals of its prim.ae and compile.ae)."
+  [root]
+  (into (set (str/split-lines (slurp (str root "/test/core/bound/ocaml-externals.txt"))))
+        (mapcat (fn [f] (map second (re-seq #"\"([^\"\\\s]+)\"" (slurp (str root "/go/arbace/oi/" f))))) ["prim.ae" "compile.ae"])))
 
 (defn- haskell-problems
   "The problems of boundary b's Haskell sides (side-defs' metadata, §36.25): an import used that the program does not make for it, one
@@ -444,6 +466,7 @@
                        (one "bound.resource" r (lock-problems orders (:locks r)))))
                    (filter #(flat-world? (get worlds (:world %))) (:resources b)))
            (python-import-problems b defs)
+           (ocaml-external-problems b defs)
            (haskell-problems b defs)
            (mapcat (fn [im] (one "bound.import" im (managed-import-problems worlds res orders defs im)))
                    (filter #(managed-import? worlds %) (:imports b)))
@@ -1194,9 +1217,16 @@
         :scheme (into {} (for [x nodes :when (and (is? x 'setg) (is? (second x) 'g))
                                :let [f (nth x 2) c (when (and (is? f 'lam) (= 2 (count f))) (second f))]]
                            [(second (second x)) (when (and c (false? (second c))) (first c))]))
-        :ocaml (into {} (for [x nodes :when (and (is? x 'prim) (= "caml_register_named_value" (second x)))
-                              :let [[c f] (nth x 2)] :when (and (is? c 'const) (is? (second c) 'immstring))]
-                          [(second (second c)) (when (is? f 'function) (count (nth f 2)))]))
+        ;; its metadata's :externals the C names its source's external declarations give, that its code calls and machine-externals lacks
+        :ocaml (with-meta
+                 (into {} (for [x nodes :when (and (is? x 'prim) (= "caml_register_named_value" (second x)))
+                                :let [[c f] (nth x 2)] :when (and (is? c 'const) (is? (second c) 'immstring))]
+                            [(second (second c)) (when (is? f 'function) (count (nth f 2)))]))
+                 (let [src (String. (side-bytes root w) "UTF-8")
+                       declared (set (for [[_ ss] (re-seq #"(?m)^\s*external\s[^=]*=((?:\s*\"[^\"]*\")+)" src)
+                                           [_ c] (re-seq #"\"([^\"]*)\"" ss) :when (not (str/starts-with? c "%"))]
+                                       c))]
+                   {:externals (set (remove (machine-externals root) (for [x nodes :when (and (is? x 'prim) (contains? declared (second x)))] (second x))))}))
         ;; the script's function f0: its closures by result, its declaration's functions in its operands' order
         :js (let [forms (js-forms text)
                   attrs-of (fn [x] (second (drop-while #(not= :attrs %) x)))
@@ -1518,8 +1548,10 @@
       (control "quintet-stale-source"
                (boundary-problems reg (parse (boundary-unit qi-us)) qi-wus (update qi-defs "hs" vary-meta update :stale conj "Quintet.hs"))
                "bound.world hs: Quintet.hs is not the source its STG was dumped from")
+      (control "quartet-external" (boundary-problems reg (parse (boundary-unit qu-us)) qu-wus (update qu-defs "ocaml" vary-meta update :externals (fnil conj #{}) "caml_string_sub"))
+               "bound.world ocaml: external caml_string_sub: the machine implements no C function of that name, and a side brings none of its own")
       (control "quartet-import" (boundary-problems reg (parse (boundary-unit qu-us)) qu-wus (update qu-defs "py" vary-meta update :imports conj ["json" nil]))
-               "bound.world py: imports json, no module of the machine's own")
+               "bound.world py: imports json: a Python side imports built-in modules only (_interpreters, _thread, atexit, bound, gc, sys)")
       (let [sw (first (filter #(= :scheme (:crop %)) (:worlds (parse (boundary-unit cx-us)))))
             dump (slurp (str root "/" (:dump sw)))
             dump' (str/replace dump "\"41\"" "\"40\"")

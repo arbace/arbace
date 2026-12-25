@@ -2322,18 +2322,24 @@ WRAP
       if [ $native = 1 ]; then
         st=0; (cd "$work" && timeout "${REPR_ASM_RUN_TIMEOUT:-10}" "./$n" > "$n.out" 2> "$n.err") || st=$?
         echo "$st" > "$work/$n.status"
-        (cd "$work" && GOMAXPROCS=1 timeout 120 "$a64i_exe" trace --mode sys "./$n" > "$n.sys" 2>&1) || true
         lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/a64i.list")" | sed -n 1p)
         # queue 302: a header's `# lockstep: first-thread` states the lockstep's verdict EQUAL TO THE FIRST THREAD (a threaded program)
         sed -n 's/^#[[:space:]]*lockstep:[[:space:]]*\([a-z-]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/a64i.list")" | sed -n 1p > "$work/$n.lockstep"
-        (cd "$work" && A64I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$a64i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
+        # emu-host-map-1225: `# lockstep: none (WHY)`, a program of shared file mappings, of which the lockstep has a copy: no row; its sys mode
+        # run all the same, for the judge holds the statement to it (it must have copied one)
+        (cd "$work" && GOMAXPROCS=1 timeout 120 "$a64i_exe" trace --mode sys "./$n" > "$n.sys" 2>&1) || true
+        if [ "$(cat "$work/$n.lockstep")" != none ]; then
+          (cd "$work" && A64I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$a64i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
+        fi
       fi
       while read -r cid kind subj ref _; do
         case $cid in ''|'#'*) continue ;; esac
         [ "$subj" = "$n" ] || continue
         tag=${ref/:/-}
         case $kind in
-          inject) st=0; (cd "$work" && A64I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$a64i_exe" run "./$n" > "$n.inject-$tag.out" 2> "$n.inject-$tag.err") || st=$?
+          # emu:FAULT, emu's own injected fault (EMU_INJECT; emu-host-map-1225)
+          inject) st=0; inj=A64I_INJECT=$ref; case $ref in emu:*) inj=EMU_INJECT=${ref#emu:} ;; esac
+                  (cd "$work" && env "$inj" GOMAXPROCS=1 timeout 60 "$a64i_exe" run "./$n" > "$n.inject-$tag.out" 2> "$n.inject-$tag.err") || st=$?
                   echo "$st" > "$work/$n.inject-$tag.status" ;;
           forms) [ -f "$work/$ref" ] && "$a64i_exe" forms-check "$work/$ref" "$work/$n.forms" > "$work/$n.forms-$ref" || true ;;
           sys|step|bisect) [ $native = 1 ] || continue
@@ -2450,8 +2456,13 @@ WRAP
       st=0; (cd "$work" && GOMAXPROCS=1 timeout 60 "$x86i_exe" run --coverage "$n.cov" "./$n" > "$n.x86i.out" 2> "$n.x86i.err") || st=$?
       echo "$st" > "$work/$n.x86i.status"
       "$x86i_exe" decode-text "$work/$n" > "$work/$n.dec"
+      # emu-host-map-1225: `# lockstep: none (WHY)`, a program of shared file mappings, of which the lockstep has a copy: no row; its sys mode run
+      # all the same, for the judge holds the statement to it (it must have copied one)
+      nolock=; grep -qE '^#[[:space:]]*lockstep:[[:space:]]*none([[:space:]]|$)' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" && nolock=1
       if [ -z "$nocpu" ] && [ -z "$traced" ]; then
         (cd "$work" && GOMAXPROCS=1 timeout 60 "$x86i_exe" trace --mode sys "./$n" > "$n.trace" 2>&1) || true
+      fi
+      if [ -z "$nocpu" ] && [ -z "$nolock" ] && [ -z "$traced" ]; then
         # the step mode (AX5.3): every instruction compared; a program's header may bound it (`# step-limit: N`, the rest in sys mode)
         lim=$(sed -n 's/^#[[:space:]]*step-limit:[[:space:]]*\([0-9]*\).*/\1/p' "$(awk -F'\t' -v n="$n" '$1==n{print $2}' "$lists/x86i.list")" | sed -n 1p)
         (cd "$work" && X86I_STEP_LIMIT=${lim:-0} GOMAXPROCS=1 timeout "${REPR_ASM_STEP_TIMEOUT:-600}" "$x86i_exe" trace --mode step "./$n" > "$n.step" 2>&1) || true
@@ -2462,7 +2473,9 @@ WRAP
         case $kind in
           inject)
             sfx=inject-${ref/:/-}
-            st=0; (cd "$work" && X86I_INJECT=$ref GOMAXPROCS=1 timeout 60 "$x86i_exe" run "./$n" > "$n.$sfx.out" 2> "$n.$sfx.err") || st=$?
+            # emu:FAULT, emu's own injected fault (EMU_INJECT; emu-host-map-1225)
+            inj=X86I_INJECT=$ref; case $ref in emu:*) inj=EMU_INJECT=${ref#emu:} ;; esac
+            st=0; (cd "$work" && env "$inj" GOMAXPROCS=1 timeout 60 "$x86i_exe" run "./$n" > "$n.$sfx.out" 2> "$n.$sfx.err") || st=$?
             echo "$st" > "$work/$n.$sfx.status" ;;
           lockstep)
             [ -z "$traced" ] || continue

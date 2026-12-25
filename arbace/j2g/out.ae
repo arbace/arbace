@@ -364,18 +364,28 @@
                                                 (m/vmethods fi))
             :when (not= [name desc] [(:name sam) (:desc sam)])
             :when (not (bridge-keys [name desc]))
-            :let [impls (filter #(= :default (:kind %)) (keep #(m/impl-of % k) (cons fi markers)))
-                  impl (or (first (filter (fn [i] (every? #(env/subclass? (:owner i) (:owner %)) impls)) impls))
-                           (first impls))
+            ;; the JVM's selection (JVMS 5.4.6) among all the interfaces' declarations: the most specific ones, one of them
+            ;; with a body; of classes compiled apart, several with one or the default declared again without one: the
+            ;; JVM's errors (java-throwable-1225: the first default of an intersection ran)
+            :let [ds (distinct (mapcat #(m/iface-declarers % name desc) (cons fi markers)))
+                  ;; a default of a jrt interface without its Go function is none, as impl-of's
+                  ds (filter (fn [[j abstract]] (or abstract (= j (:owner (m/impl-of j k))))) ds)
+                  top (remove (fn [[j]] (some (fn [[o]] (and (not= o j) (env/subclass? o j))) ds)) ds)
+                  bodies (map first (remove second top))
+                  impl (when (= 1 (count bodies)) (first bodies))
+                  fault (cond
+                          (next bodies) ['IncompatibleClassChangeError (m/conflict-text name (map first ds))]
+                          (and (not impl) (not-every? second ds)) ['AbstractMethodError (str "Method " fi "$$Lambda." name desc " is abstract")])
                   [mps mr] (t/parse-method-desc desc)
                   mpn (vec (for [i (range (count mps))] (symbol (str "p" i))))
                   base (nm/method-base name desc)]]
         (list 'go/method (symbol base)
               (cond-> (vec (cons recv (map #(tag %1 (m/go-type pkg %2)) mpn mps)))
                 (not= "V" mr) (vary-meta assoc :tag (m/go-type pkg mr)))
-              (if (and impl (= :default (:kind impl)))
-                (apply list (m/class-sym pkg (:owner impl) (str "_" base)) 't mpn)
-                (list 'panic (list (m/jrt-sym pkg "J2g_NotTranslated") (str "abstract " name desc))))))
+              (cond
+                impl (apply list (m/class-sym pkg impl (str "_" base)) 't mpn)
+                fault (list 'panic (list (m/jrt-sym pkg (str (first fault) "_New_String")) (list (m/jrt-sym pkg "Str") (second fault))))
+                :else (list 'panic (list (m/jrt-sym pkg "J2g_NotTranslated") (str "abstract " name desc))))))
       (remove nil?
       [(list 'go/method 'Ref (with-meta [recv] {:tag 'any}) (list 'when (list '== 't nil) (list 'return nil)) 't)
        (list 'go/method 'GetClass__Class (with-meta [recv] {:tag (list '* (m/jrt-sym pkg "Class"))}) (symbol (str a "_class")))
@@ -1444,11 +1454,43 @@ privateGetParameters and verifyParameters, else the synthesized parameters, arg0
                         (list (symbol (str (m/go-name owner) "_Init")))
                         '(do)))
                 v)]))
+     ;; Throwable.printStackTrace(PrintStream|PrintWriter) for translated calls and the REPL's reflection (step 5 phase 2B;
+     ;; jrt cannot name the translated classes): an exception's own override first (java-throwable-1225: nothing called one but a
+     ;; call on its own type), else Throwable's body, m/support-super-helpers' (a super call's), each line a println(Object) of the
+     ;; stream's, which is locked, as jdk26u's
+     (for [[c f] [["java/io/PrintWriter" "J2g_PrintStackTraceWriter"] ["java/io/PrintStream" "J2g_PrintStackTraceStream"]]
+           :when (m/translated? c)
+           :let [desc (str "(L" c ";)V")
+                 super (m/support-super-helpers ["java/lang/Throwable" "printStackTrace" desc])
+                 base (nm/method-base "printStackTrace" desc)
+                 simple (subs c (count "java/io/"))
+                 st (m/go-type :jrt (str "L" c ";"))]
+           form [(list 'go/func (symbol f)
+                       (str f " is Throwable.printStackTrace(" simple "): t's own override, else Throwable's body (" super ").\n")
+                       [(tag 't 'Throwable_I) (tag 's st)]
+                       '(when (== t nil) (panic (NPE)))
+                       (list 'let [(list 'values 'o 'ok)
+                                   (list 'assert (list 'interface (list (symbol base) [(tag 's st)])) 't)]
+                             (list 'when 'ok (list (symbol (str "." base)) 'o 's) '(return)))
+                       (list (symbol super) 't 's))
+                 (list 'go/func (symbol super)
+                       (str super " is super.printStackTrace(" simple ") in an exception: Throwable's own body.\n")
+                       [(tag 't 'Throwable_I) (tag 's st)]
+                       ;; typed by the class's Go type (its interface when the world extends it), so a
+                       ;; nil check rather than NN (JCS74 (a))
+                       '(when (== s nil) (panic (NPE)))
+                       '(MonitorEnter s)
+                       '(defer (MonitorExit s))
+                       '(PrintTrace t (fn [^any x] (.Println_O__V s x))))]]
+       form)
      (remove nil? [(list 'go/var (tag 'J2g_AssertionsDisabled 'bool) true)
      (list 'go/func 'J2g_NotTranslated (with-meta [(tag 'what 'string)] {:tag 'Throwable_I})
            (list 'UnsupportedOperationException_New_String (list 'Str (list '+ "j2g: not translated: " 'what))))
      (list 'go/func 'J2g_Missing :type-params ['T] (with-meta [(tag 'why 'string)] {:tag 'T})
            (list 'panic (list 'Thrown (list 'UnsupportedOperationException_New_String (list 'Str (list '+ "j2g: " 'why))))))
+     (list 'go/func 'J2g_Throw "J2g_Throw is a call of type T that throws e once its arguments are evaluated (a super call with no body to run).\n"
+           :type-params ['T] (with-meta [(tag 'e 'Throwable_I) '& (tag 'args '(slice any))] {:tag 'T})
+           '(panic (Thrown e)))
      (list 'go/func 'J2g_NotNull :type-params ['T] (with-meta [(tag 'x 'T)] {:tag 'T})
            (list 'when (list '== (list 'conv 'any 'x) nil) (list 'panic (list 'NPE)))
            'x)
@@ -1517,25 +1559,6 @@ element cast to CharSequence (the for loop's checkcast), then joined as the arra
           "String_Format_Locale_String_O1__String is String.format(Locale, ...).\n"
           ^{:tag (* String)} [^{:tag (* Locale)} l ^{:tag (* String)} format ^{:tag (* RefArray)} args]
           (.ToString__String (.Format_String_O1__Formatter (Formatter_New_Locale l) format args))))
-     ;; Throwable.printStackTrace(PrintStream|PrintWriter) and System.getenv() for the REPL's
-     ;; reflection (step 5 phase 2B): jrt cannot name the translated classes; J2g_SystemGetenv also a program's
-     ;; direct call of System.getenv() (m/support-call-helpers, jrt-gaps-1202)
-     (when (m/translated? "java/io/PrintWriter")
-       (list 'go/func 'J2g_PrintStackTraceWriter
-             "J2g_PrintStackTraceWriter is Throwable.printStackTrace(PrintWriter): the trace's text printed.\n"
-             [(tag 't 'Throwable_I) (tag 'w (m/go-type :jrt "Ljava/io/PrintWriter;"))]
-             ;; typed by the class's Go type (its interface when the world extends it), so a
-             ;; nil check rather than NN (JCS74 (a))
-             '(when (== w nil) (panic (NPE)))
-             '(.Print_String__V w (StackTraceString t))))
-     (when (m/translated? "java/io/PrintStream")
-       (list 'go/func 'J2g_PrintStackTraceStream
-             "J2g_PrintStackTraceStream is Throwable.printStackTrace(PrintStream).\n"
-             [(tag 't 'Throwable_I) (tag 's (m/go-type :jrt "Ljava/io/PrintStream;"))]
-             ;; typed by the class's Go type (its interface when the world extends it), so a
-             ;; nil check rather than NN (JCS74 (a))
-             '(when (== s nil) (panic (NPE)))
-             '(.Print_String__V s (StackTraceString t))))
      ;; System.console() (G4; m/support-call-helpers): java.io.Console's overlay's arbaceConsole(), which is null unless
      ;; standard input and output are terminals, as jdk26u's
      (when (m/translated? "java/io/Console")
@@ -1543,6 +1566,7 @@ element cast to CharSequence (the for loop's checkcast), then joined as the arra
              "J2g_SystemConsole is System.console(): Console.arbaceConsole(), null unless standard input and output are terminals.\n"
              (with-meta [] {:tag (m/go-type :jrt "Ljava/io/Console;")})
              (list 'return (list (symbol (str (m/go-name "java/io/Console") "_" (nm/method-base "arbaceConsole" "()Ljava/io/Console;")))))))
+     ;; System.getenv() for the REPL's reflection (step 5 phase 2B) and a program's direct call (m/support-call-helpers, jrt-gaps-1202)
      (when (and (m/translated? "java/util/HashMap") (m/translated? "java/util/Collections"))
        (list 'go/func 'J2g_SystemGetenv
              "J2g_SystemGetenv is System.getenv(): the host's environment as an unmodifiable map.\n"
@@ -1669,8 +1693,16 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                   ['(set! System_in (StandardStreams_In__InputStream))
                    '(set! System_out (StandardStreams_Out__PrintStream))
                    '(set! System_err (StandardStreams_Err__PrintStream))
-                   ;; printStackTrace() and uncaught exceptions print to System.err, as the
-                   ;; JVM's do (jrt's host stream while it is null)
+                   ;; an uncaught exception's heading goes to System.err, as the JVM's does (jrt's host stream while it is
+                   ;; null); its trace and printStackTrace()'s by e.printStackTrace(System.err), the exception's own when it
+                   ;; has one
+                   '(let [^{:tag (func [Throwable_I])} hostTrace PrintStackTraceErr]
+                      (set! PrintStackTraceErr
+                            (fn [^Throwable_I t]
+                              (when (== System_err nil)
+                                (hostTrace t)
+                                (return))
+                              (J2g_PrintStackTraceStream t System_err))))
                    (list 'let [(tag 'host (list 'func ['string])) 'StderrPrint]
                          (list 'set! 'StderrPrint
                                (list 'fn [(tag 's 'string)]

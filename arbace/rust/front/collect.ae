@@ -2973,8 +2973,8 @@
 (defn impl-header [id] (or (get @*impl-cache* id) (let [h (impl-header* id)] (swap! *impl-cache* assoc id h) h)))
 
 (defn- input-regions
-  "The lifetime positions of a signature's inputs, in order (a fn pointer's and a trait object's own binders, and an
-  object lifetime default, are not among them; nor the regions of a `Self` written in them: round 52, the path `Self` has
+  "The lifetimes that a signature's input names or leaves out, in order, each once (resolve_fn_params' distinct; a fn pointer's, Fn sugar's and a
+  trait object's own binders, and an object lifetime default, are not among them; nor the regions of a `Self` written in them: round 52, the path `Self` has
   no lifetime of its own in resolve's elision candidates, though the impl's self type may be a reference, `impl Pattern
   for &'b String`: lower-ty gives a `Self` the very object *self-ty* is)"
   [x]
@@ -2982,12 +2982,17 @@
     (letfn [(walk [x] (cond (and (some? st) (identical? x st)) nil
                             (region? x) (.add acc x)
                             (and (vector? x) (= :fnptr (first x))) nil
-                            (and (vector? x) (= :dyn (first x))) nil
+                            ;; (`Box<dyn Ga<'_>>`, `Box<dyn Tr + 'a>`: an object's arguments and its bound, but its binder's and 'static)
+                            (and (vector? x) (= :dyn (first x)))
+                            (let [{[tr as] :principal ps :projections} (second x)]
+                              (doseq [y (concat (when-not (and (string? tr) (str/starts-with? tr "core::ops::function::")) [as (map #(nth % 2) ps)]) [(peek x)])
+                                      z (filter region? (tree-seq coll? seq y)) :when (and (not (#{:re-static :re-erased} (first z))) (or (= 2 (count z)) (= :re-early (first z)) (= :anon (nth z 2))))]
+                                (walk z)))
                             (vector? x) (doseq [y x] (walk y))
                             (map? x) (doseq [y (vals x)] (walk y))
                             :else nil))]
       (walk x))
-    (vec acc)))
+    (vec (distinct acc))))
 
 (defn written-self "Whether a function's first parameter is a `self` with its type written out" [f]
   (and (nil? (:self f)) (let [p (:pat (first (:params f)))] (and (= :binding (:kind p)) (= "self" (str (:name p)))))))
@@ -3008,7 +3013,8 @@
               ;; receiver's, else the inputs' one lifetime position's
               ;; round 52: a by-value `self` (its type the implicit Self) has no elision candidates (resolve_fn_params:
               ;; find_lifetime_for_self empty), though Self may stand for a reference (`impl Pattern for &'b String`)
-              rs (input-regions (if (#{:imm :mut} (:self f)) (vec (rest inputs)) inputs))
+              ;; (one input alone has lifetimes, and it one: `(x: &'a T, y: &'a T) -> &U` is E0106)
+              per (remove empty? (map input-regions (if (#{:imm :mut} (:self f)) (rest inputs) inputs))) rs (when (= 1 (count per)) (first per))
               fixed (cond (and (#{:ref-imm :ref-mut} (:self f)) (= :ref (first (first inputs)))) (second (first inputs))
                           ;; (a receiver's type written out, `self: &Self`, `self: Pin<&mut Self>`: the lifetime of its one reference to Self,
                           ;; find_lifetime_for_self)

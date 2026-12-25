@@ -145,7 +145,7 @@ in J2G-SPEC, accepted 2026-10-08).
 | classes | `Class` (Java methods `GetName__String`, `IsInstance_O__Z`, `IsAssignableFrom_Class__Z`, `Cast_O__O`, `GetSuperclass__Class`, `GetInterfaces__Class1`, `GetComponentType__Class`, `GetModifiers__I`, `GetSimpleName__String`, `IsArray__Z` ...; Go methods **`Info`**, **`GoName`**, **`ArrayClass`**), `ClassInfo`, `FieldInfo`, `MethodInfo`, `CtorInfo`, `Define`, **`ForName`**, **`Kind`** (`KindClass` ... `KindPrimitive`), **`Acc...`** (modifier bits), **`Prim_boolean` ... `Prim_void`**, `Class_ForName_String__Class`, `Class_GetPrimitiveClass_String__Class` |
 | arrays | `BooleanArray` ... `DoubleArray`, `RefArray` (field `A`, `Comp`; methods `Store`, **`Copy`**), `New...Array`, `NewRefArray`, `NewMultiArray`, `...ArrayOf`, `RefArrayOf`, **`Arraycopy`**, **`IndexOutOfBounds`**, `System_Arraycopy_O_I_O_I_I__V`, `System_IdentityHashCode_O__I`, `Array_NewInstance_Class_I__O` |
 | class initialization | `ClassInit` (`Done`, `Run`) |
-| exceptions | `Throwable_I`, `Throwable`, `Thrown`, `Catch`, **`FromRuntimeError`**, `NN`, `NPE`, `ClassCast`, **`StackTraceString`**, **`Uncaught`**, **`StderrPrint`**, **`FrameInfo`**, **`FrameElide`**, **`RegisterFrames`**, `StackTraceElement` |
+| exceptions | `Throwable_I`, `Throwable`, `Thrown`, `Catch`, **`FromRuntimeError`**, `NN`, `NPE`, `ClassCast`, **`StackTraceString`**, **`PrintTrace`**, **`Uncaught`**, **`StderrPrint`**, **`PrintStackTraceErr`**, **`FrameInfo`**, **`FrameElide`**, **`RegisterFrames`**, `StackTraceElement` |
 | conversions | `D2I`, `D2L`, `F2I`, `F2L`, `NaN32`, `NaN64`, `PosInf32`, `NegInf32`, `PosInf64`, `NegInf64`, `NegZero32`, `NegZero64`, **`FormatDouble`**, **`FormatFloat`**, the natives `Double_DoubleToRawLongBits_D__J_native` and the other three (§9.1) |
 | strings | `String` (Go methods **`String`**, **`UTF16`**), `Intern`, **`InternUTF16`**, **`Str`**, **`NewStringUTF16`**, `Concat`, `StrOfInt`, `StrOfLong`, `StrOfChar`, `StrOfBool`, `StrOfFloat`, `StrOfDouble`, `StrOfObj`, **`DecodeUTF8`**, **`EncodeUTF8`**, **`DecodeBytes`**, **`EncodeBytes`**, `StringBuilder`, `StringBuffer` |
 | monitors, memory | `MonitorEnter`, `MonitorExit`, `Wait`, **`WaitTimeout`**, `Notify`, `NotifyAll`, **`HoldsLock`**, `Volatile` (`Load`, `Store`), **`Inflated`** (a counter) |
@@ -309,7 +309,8 @@ not thrown (the class stays failed: a first use throws `NoClassDefFoundError` wi
   | `makeslice` | `OutOfMemoryError("Java heap space")` |
 
   Anything else panics again.
-- **`printStackTrace()`** writes through `StderrPrint`, which phase 2 points at `System.err`.
+- **`printStackTrace()`** writes through `StderrPrint`, which phase 2 points at `System.err`; since java-throwable-1225 it is
+  `PrintStackTraceErr`, `e.printStackTrace(System.err)`, which j2g's support sets (J2G-SPEC §7.9.6), over `PrintTrace`.
   `StackTraceString` is the text, Java's format: suppressed exceptions, causes, `... n more`,
   `[CIRCULAR REFERENCE: ...]`. `Uncaught` prints `Exception in thread "NAME" ...`.
 
@@ -1173,7 +1174,7 @@ build constraints.
   ...` on the standard error), then ends the thread (maps dropped, `done` closed, slot cleared,
   number freed, the non-daemon count decremented).
 - **`RunMain(run) int`**: the program's main as the JVM runs it. The calling goroutine becomes
-  the thread `main` (#1 when first); an uncaught exception is reported and makes the status 1;
+  the thread `main` (#3 when first, HotSpot's first id: threadIdentifier.cpp's `INITIAL_TID`); an uncaught exception is reported and makes the status 1;
   then the thread `main` ends, so that a `join` of it returns, and the goroutine is the thread
   `DestroyJavaVM` while it waits for the non-daemon threads and returns the status (`System.exit`
   ends the process before). `Go(name, f)` starts a Go function as a daemon jrt thread; `RunnableOf(f)` is

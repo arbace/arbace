@@ -3314,6 +3314,42 @@
            (every? #(contains? (entries "dynCfSupers_" "da/Whole") %) ["toString()Ljava/lang/String;" "hashCode()I" "equals(Ljava/lang/Object;)Z"])
            (pr-str (keys (entries "dynCfSupers_" "da/Whole"))))))
 
+;; java-pkg-private-1225: the package-private methods of a superclass of the world (dyncf's dynCfPrivate, which setMethod's slots leave
+;; alone: a run-time class of another package overrides none, JVMS 5.4.5), and dynOwn, the methods a proxy overrides (neither these
+;; nor the final ones). HashMap.put called a program's own afterNodeInsertion(boolean). The fixture test/j2g/unit/dynprivate
+(defn test-dynsub-private []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/dynprivate" :tree true}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        var-of (fn [v f]
+                 (let [fs (w/with-world world
+                            (binding [m/*w* mw env/*declared* (:classes e)
+                                      code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                              (try (doall (f)) (catch Throwable t [(str "threw: " t)]))))]
+                   (or (first (filter #(and (seq? %) (= 'go/var (first %)) (str/starts-with? (name (second %)) v)) fs)) fs)))
+        rows (fn [cls]
+               (let [x (var-of "dynCfPrivate_" #(#'dyncf/sub-forms cls))]
+                 (into {} (for [r (drop 2 (nth x 2 nil)) :let [r (apply hash-map (drop 2 r))]]
+                            [(:Key r) [(:Slot r) (:Pkg r) (count (drop 2 (:Ifaces r)))]]))))
+        own (fn [cls] (set (map first (filter vector? (drop 2 (nth (var-of "dynOwn_" #(#'dyn/sub-forms cls [] dyn/object-slots)) 2 nil))))))
+        base (rows "dp/Base") low (rows "dp/Low") mid (rows "dq/Mid")]
+    (check "dynsub-private: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "dynsub-private: Base's are its five package-private instance methods, the final one too"
+           (= #{"plain(Z)I" "fin()I" "opened()I" "split()I" "shared(I)I"} (set (keys base))) (pr-str base))
+    (check "dynsub-private: control: a protected, a public, a static and a private one are none"
+           (and (seq base) (not-any? base ["prot()I" "pub()I" "pubfin()I" "st()I" "pr()I"])) (pr-str base))
+    (check "dynsub-private: each with its slot and its package" (= ["plain(Z)I" "dp" 0] (base "plain(Z)I")) (pr-str base))
+    (check "dynsub-private: the interface Shared shares shared's slot" (= ["shared(I)I" "dp" 1] (base "shared(I)I")) (pr-str base))
+    (check "dynsub-private: Low's opened is public: none; plain is inherited"
+           (and (contains? low "plain(Z)I") (not (contains? low "opened()I"))) (pr-str low))
+    (check "dynsub-private: in Mid, of another package, plain is dp's still" (= ["plain(Z)I" "dp" 0] (mid "plain(Z)I")) (pr-str mid))
+    (check "dynsub-private: Base's split, renamed apart from Mid's, has its family's slot"
+           (= ["split-pp-dp()I" "dp" 0] (base "split()I")) (pr-str base))
+    (check "dynsub-private: a proxy of Base overrides the protected and the public method, no package-private or final one"
+           (= #{"prot()I" "pub()I"} (own "dp/Base")) (pr-str (own "dp/Base")))))
+
 ;; java-small-1128 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128"): Outer.super.m() from an inner class
 ;; where no class of the outer class's superclass chain below Object declares m is Object's m (NonDirectSuper, t06072: Go's
 ;; "J_base_Base_J.Impl_ToString__String undefined"). The fixture test/j2g/unit/outersuper: zo.Outer extends zb.Base (which
@@ -4806,6 +4842,124 @@
                (and (instance? cls x) (= want x) (= (str want) (str x)))
                (pr-str v (some-> x class)))))))
 
+;; java-throwable-1225: Throwable.printStackTrace(PrintStream | PrintWriter), j2g's support, calls the exception's own override
+;; (nothing did but a call on its own type), as printStackTrace() and an uncaught exception do (jrt's PrintStackTraceErr); super's
+;; is Throwable's body. A program's subclass of ThreadGroup, a leaf of jrt's, is refused by name where it would be a thread's
+;; group. The fixture test/j2g/unit/throwprint
+(defn test-throwable-print []
+  (when-let [srcs (outside-sources)]
+  (let [e (edge/read-edge "jdk/edge.edn")
+        d (outside/declared (:classes e) srcs)
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/throwprint" :tree true}] :variant-files []))
+        ts (into (set (keys @(:compile-set world))) ["java/io/PrintStream" "java/io/PrintWriter" "jdk/internal/jrt/StandardStreams"])
+        mw {:T ts :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        in-w (fn [f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* d
+                                 code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                         ;; PrintStream and PrintWriter as if translated
+                         (with-redefs [m/translatable? (fn [n] (contains? ts n)) m/translated? (fn [n] (contains? ts n)) m/trivial-init? (constantly false)]
+                           (try (f) (catch Throwable t (when (System/getenv "J2G_UNIT_SHOW") (.printStackTrace t)) (str "threw: " t)))))))
+        text (fn [cls nm] (in-w #(pr-str (doall (for [mm (:methods (a/decl cls)) :when (= nm (:name mm))]
+                                                  (binding [decls/*reached* #{[cls (:name mm) (:desc mm)]}]
+                                                    (doall (decls/method-forms (m/pkg cls) cls mm))))))))
+        has? (fn [t & xs] (every? #(str/includes? t %) xs))
+        support (in-w #(vec (out/support-forms)))
+        fun (fn [f] (pr-str (some #(when (and (seq? %) (= 'go/func (first %)) (= f (str (second %)))) %) (tree-seq coll? seq support))))
+        init (pr-str (filter #(and (seq? %) (= 'set! (first %)) (= 'PrintStackTraceErr (second %))) (tree-seq coll? seq support)))]
+    (check "throwable-print: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (doseq [[c f] [["PrintStream" "J2g_PrintStackTraceStream"] ["PrintWriter" "J2g_PrintStackTraceWriter"]]]
+      (check (str "throwable-print: " f " asks the exception's own printStackTrace(" c ") first, then Throwable's body")
+             (let [t (fun f) at #(.indexOf ^String t ^String %)]
+               (< -1 (at (str "(.PrintStackTrace_" c "__V o s) (return)")) (at (str "(" f "Super t s)"))))
+             (fun f))
+      (check (str "throwable-print: " f "Super is the trace, a println a line, the stream locked, no override asked")
+             (and (has? (fun (str f "Super")) "(MonitorEnter s)" "(defer (MonitorExit s))" "(PrintTrace t " "(.Println_O__V s x)")
+                  (not (has? (fun (str f "Super")) "interface")))
+             (fun (str f "Super"))))
+    (check "throwable-print: printStackTrace() and an uncaught exception's are the dispatching one on System.err, jrt's own while it is null"
+           (has? init "(== System_err nil)" "(hostTrace t)" "(J2g_PrintStackTraceStream t System_err)") init)
+    (check "throwable-print: the class's method has the name that is asked, and its super call is Throwable's body"
+           (has? (text "tp/Own" "printStackTrace") "PrintStackTrace_PrintStream__V" "J2g_PrintStackTraceStreamSuper") (text "tp/Own" "printStackTrace"))
+    (check "throwable-print: control: a call on any Throwable dispatches"
+           (let [t (text "tp/Own" "outer")] (and (has? t "J2g_PrintStackTraceStream") (not (has? t "StreamSuper")))) (text "tp/Own" "outer"))
+    (check "throwable-print: Throwable's method, a class's, comes before an interface's default of its name"
+           (let [t (in-w #(pr-str (doall (filter (fn [f] (= 'PrintStackTrace_PrintStream__V (second f))) (decls/dispatch-forms (m/pkg "tp/Both") "tp/Both")))))]
+             (and (has? t "J2g_PrintStackTraceStreamSuper t p0") (not (has? t "Printer"))))
+           (in-w #(pr-str (doall (decls/dispatch-forms (m/pkg "tp/Both") "tp/Both")))))
+    (check "throwable-print: a DynSub defines both of an exception's, none of a Thread's"
+           (= [#{"J2g_PrintStackTraceStreamSuper" "J2g_PrintStackTraceWriterSuper"} #{"printStackTrace"} {}]
+              [(in-w #(set (vals (m/support-virtuals "java/lang/RuntimeException"))))
+               (in-w #(set (map first (keys (m/support-virtuals "java/lang/RuntimeException")))))
+               (in-w #(m/support-virtuals "java/lang/Thread"))])
+           (pr-str (in-w #(m/support-virtuals "java/lang/RuntimeException"))))
+    (check "thread-group: a thread in a program's subclass of ThreadGroup is refused by name"
+           (has? (text "tp/Uses" "thread") "J2g_NotTranslated" "tp.Group extends java.lang.ThreadGroup, and compiled code cannot use")
+           (text "tp/Uses" "thread"))
+    (check "thread-group: control: its inherited methods and a plain ThreadGroup are translated"
+           (not-any? #(str/includes? % "J2g_NotTranslated") [(text "tp/Uses" "parent") (text "tp/Uses" "plain")])
+           (str (text "tp/Uses" "parent") (text "tp/Uses" "plain"))))))
+
+;; java-throwable-1225 (LIMITS §6, B8 of its audit): unrelated defaults of one method in compiled classes, as classes compiled apart
+;; have them: IncompatibleClassChangeError with HotSpot's text (java 26 ran the same classes, each row's answer). A plain call had it;
+;; a super call and a lambda of an intersection took the first default without a word. The fixture test/j2g/unit/apart
+(defn test-apart-defaults []
+  (when-let [srcs (outside-sources)]
+  (let [e (edge/read-edge "jdk/edge.edn")
+        d (outside/declared (:classes e) srcs)
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/apart" :tree true}] :variant-files []))
+        ts (into (disj (set (keys @(:compile-set world))) "ca/Gone")
+                 ["java/util/AbstractList" "java/util/AbstractCollection" "java/util/List" "java/util/Collection" "java/util/SequencedCollection" "java/lang/Iterable" "java/util/stream/Stream"])
+        mw {:T ts :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        in-w (fn [f] (w/with-world world
+                       (binding [m/*w* mw env/*declared* d
+                                 code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                         (try (f) (catch Throwable t (when (System/getenv "J2G_UNIT_SHOW") (.printStackTrace t)) (str "threw: " t))))))
+        forms (fn [cls] (in-w #(binding [decls/*reached* (set (for [mm (:methods (a/decl cls))] [cls (:name mm) (:desc mm)]))]
+                                 (doall (map pr-str (concat (decls/dispatch-forms (m/pkg cls) cls)
+                                                            (mapcat (fn [mm] (decls/method-forms (m/pkg cls) cls mm)) (:methods (a/decl cls)))))))))]
+    (check "apart: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (let [two "\"Conflicting default methods: ca/A.m ca/S.m\""
+          jdk "\"Conflicting default methods: java/util/Collection.stream ca/S.stream\""
+          go (fn [cls nm] (let [x (forms cls)] (if (string? x) x (str/join "\n" (filter #(re-find (re-pattern (str "^\\(go/(method|func) " nm " ")) %) x)))))
+          adapter (fn [k] (in-w #(pr-str (filter (fn [f] (and (seq? f) (= 'M__String (second f)))) (out/adapter-forms :jrt k)))))
+          row (fn [text ok t] (check (str "apart: " text) (boolean ok) t))
+          err? (fn [t m] (and (str/includes? t "IncompatibleClassChangeError_New_String") (str/includes? t m)))
+          sup? (fn [t] (and (str/includes? t "jrt/J2g_Throw (* jrt/String)) (jrt/IncompatibleClassChangeError_New_String") (str/includes? t two) (not (str/includes? t "_J_M__String t"))))]
+      (let [t (go "ca/K" "Stream__Stream")] (row "a program's default beside the JDK's is the JVM's error, whoever calls" (err? t jdk) t))
+      (let [t (go "ca/Two" "M__String")] (row "two of the program's too" (err? t two) t))
+      (let [t (go "ca/Sub" "M__String")] (row "and in a subclass" (err? t two) t))
+      (let [t (go "ca/Sub" "M2__String")] (row "super.m() of such a class (A's body ran without a word)" (sup? t) t))
+      (let [t (go "ca/Named" "M__String")] (row "I.super.m() of an interface that inherits both" (sup? t) t))
+      (let [t (go "ca/Outer$1" "Run__V")]
+        (row "Outer.super.m() of such a class; control: its other default, S's, is called (it was refused), and Object's hashCode"
+             (and (sup? t) (str/includes? t "(J_ca_S_J_Own__String ") (str/includes? t "jrt/IdentityHash")) t))
+      (let [t (str (go "ca/Again" "M__String") (go "ca/SubAgain" "M2__String") (go "ca/NamedAgain" "M__String"))]
+        (row "a default declared again without a body: AbstractMethodError, super.m()'s and I.super.m()'s too"
+             (and (= 2 (count (re-seq #"\"Method ca/Again.m\(\)Ljava/lang/String; is abstract\"" t)))
+                  (str/includes? t "\"'java.lang.String ca.R.m()'\"") (= 3 (count (re-seq #"AbstractMethodError_New_String" t)))) t))
+      (let [t (adapter "ca/Fun")] (row "a lambda of an interface that inherits both" (err? t two) t))
+      (let [t (adapter ["ca/Bare" "ca/A" "ca/S"])] (row "a lambda of an intersection (the first one's body ran)" (err? t two) t))
+      (let [t (adapter "ca/Far")]
+        (row "control: a default reached only through an interface outside the world" (str/includes? t "J_ca_A_J_M__String t") t))
+      (let [t (adapter ["ca/Bare" "ca/A" "ca/R"])]
+        (row "a lambda of an intersection where one declares the default again without a body" (and (str/includes? t "AbstractMethodError_New_String") (not (str/includes? t "_J_M__String t"))) t))
+      (let [t (str (adapter ["ca/Bare" "ca/J" "ca/A"]) (adapter ["ca/Bare" "ca/J" "ca/A" "ca/S" "ca/Best"]) (go "ca/SubBeside" "M2__String"))]
+        (row "control: an unrelated abstract declaration beside a default, or beside one that hides the conflicting ones: the default, super.m()'s too"
+             (and (= 2 (count (re-seq #"J_ca_A_J_M__String t" t))) (str/includes? t "J_ca_Best_J_M__String t") (not (str/includes? t "Error"))) t))
+      (let [t (adapter ["ca/Bare" "ca/A" "ca/S" "ca/Best"])] (row "control: the intersection's most specific default" (str/includes? t "J_ca_Best_J_M__String t") t))
+      (let [t (str (go "ca/Chosen" "M__String") (go "ca/Chosen" "K__String"))]
+        (row "control: a class's most specific default, and super.m() of it" (and (= 2 (count (re-seq #"J_ca_Best_J_M__String t" t))) (not (str/includes? t "onflict"))) t))
+      (let [t (go "ca/K" "Sup__O")]
+        (row "control: super.stream() resolved from AbstractList, which has the JDK's alone" (str/includes? t "jrt/Collection_Stream__Stream t") t))))))
+
 ;; java-main-aot-1225 (doc/go/J2G-SPEC.md §10.6): how a compiled program starts --entry's class, the java launcher's choice (JLS
 ;; 12.1.4) made at translation. The fixture test/j2g/unit/launch has one class a case, and Java 26 ran each of them (its
 ;; choice, or its launcher's message, is what stands here).
@@ -4901,8 +5055,16 @@
                   (str/includes? t "(os/Exit 1)") (not (str/includes? t "RunMain")) (= '_ (lang-import fs))))
            (shown (main-of "lm/Abs")))
     (check "launch: a main without parameters takes no arguments, one with them the command line's after --entry-arg's"
-           (and (not (str/includes? (shown (main-of "lm/InstNoArg" "-x")) "os/Args")) (= 'lang (lang-import (main-of "lm/InstNoArg")))
+           (and (not (str/includes? (shown (main-of "lm/InstNoArg" "-x")) "(.-A args)")) (= 'lang (lang-import (main-of "lm/InstNoArg")))
                 (str/includes? (shown (main-of "lm/Inst" "-x")) "(aset (.-A args) 0 (jrt/Str \"-x\"))"))
+           (shown (main-of "lm/Inst" "-x")))
+    ;; java 26: `java -Dsun.java.command=mine lm.Inst -x a` has "lm.Inst -x a"
+    (check "launch: sun.java.command is the class and the arguments, after the program's properties; a refused program and the REPL's have none"
+           (let [t (shown (in-world #(pm false "lm.Inst" ["-x"] [["sun.java.command" "mine"]] nil (start "lm/Inst"))))
+                 at (fn [x] (.indexOf ^String t ^String x))]
+             (and (< -1 (at "(jrt/Str \"mine\")") (at "command \"lm.Inst -x\"") (at "(+ command \" \" a)") (at "(jrt/Str command)") (at "RunMain"))
+                  (not (str/includes? (shown (main-of "lm/Abs")) "sun.java.command"))
+                  (not (str/includes? (shown (in-world #(pm false nil nil nil nil))) "sun.java.command"))))
            (shown (main-of "lm/Inst" "-x")))
     (check "launch: control: a static main(String[]) of the class's own is started as before"
            (= (map out/form-text (main-of "lm/Both" "-x")) (map out/form-text (pm false "lm.Both" ["-x"]))))
@@ -4910,9 +5072,9 @@
     ;; file sorted after it would undo that, as system.go's did: System.setErr moved no stack trace in any executable
     (let [sets (for [^java.io.File f (sort (.listFiles (io/file "go/arbace/jrt")))
                      :when (and (str/ends-with? (.getName f) ".ae") (not (str/ends-with? (.getName f) "_test.ae")))
-                     :when (re-find #"\(set! Std(err|out)Print " (slurp f))]
+                     :when (re-find #"\(set! (Std(err|out)Print|PrintStackTraceErr) " (slurp f))]
                  (.getName f))]
-      (check "launch: no file of jrt's sets StderrPrint or StdoutPrint, which j2g's support routes through System's" (empty? sets) (pr-str sets)))
+      (check "launch: no file of jrt's sets StderrPrint, StdoutPrint or PrintStackTraceErr, which j2g's support routes through System's" (empty? sets) (pr-str sets)))
     (check "launch: control: members not read are a failure of the build, not a class without a main"
            (try (in-world #(#'jm/entry-plan "lm.NoMain" [["lm/NoMain" "members: Unknown type: X"]])) false
                 (catch Exception x (str/includes? (ex-message x) "class lm/NoMain: members: Unknown type: X"))))))
@@ -4980,6 +5142,9 @@
   (test-none-operand)
   (test-launch)
   (test-dynsub-abstract)
+  (test-dynsub-private)
+  (test-throwable-print)
+  (test-apart-defaults)
   (test-dynsub-iface)
   (test-arch-collisions)
   (test-derived-name-collisions)

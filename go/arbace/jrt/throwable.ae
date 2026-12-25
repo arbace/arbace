@@ -210,7 +210,7 @@ own frames, ExceptionInfo.elideTop). Nothing once the trace is made or set; fill
       (.Unlock traceMu))))
 
 (go/method Impl_PrintStackTrace__V [^{:tag (* Throwable)} t ^Throwable_I this]
-  (StderrPrint (.String (StackTraceString this))))
+  (PrintStackTraceErr this))
 
 (go/method Impl_AddSuppressed_Throwable__V [^{:tag (* Throwable)} t ^Throwable_I this ^Throwable_I e]
   (when (and (!= e nil) (== (.Self_Throwable e) t))
@@ -267,38 +267,47 @@ array each time, as the JDK's (StackTraceSerialization compares the suppressed a
 
 ;; its first value here, never in an init of jrt's: j2g_support.go's init routes it through System.err, and Go runs the
 ;; inits in the files' order (system.go's, which set it until java-main-aot-1225, came after and took System.err out again)
-(go/var ^{:doc "StderrPrint writes text to the standard error: printStackTrace() and uncaught
-exceptions. It is the host's until j2g's support routes it through System.err.\n"}
+(go/var ^{:doc "StderrPrint writes text to the standard error: the heading of an uncaught
+exception. It is the host's until j2g's support routes it through System.err.\n"}
   StderrPrint
   (fn [^string s] (.WriteString Stderr s)))
 
-(go/func StackTraceString
-  "StackTraceString is the text printStackTrace prints for t: its toString, its frames, its
-suppressed exceptions and causes, as Java's (\"\\tat \", \"Caused by: \", \"... n more\",
-\"[CIRCULAR REFERENCE: ...]\"), each line ended by \\n.\n"
-  ^{:tag (* String)} [^Throwable_I t]
-  (let [^{:tag (slice uint16)} b nil
-        seen (make (map (* Throwable) bool))]
+(go/var ^{:doc "PrintStackTraceErr is e.printStackTrace(System.err), the call Throwable.printStackTrace() and an uncaught
+exception make: a virtual one, which a class's own printStackTrace(PrintStream) answers (j2g's support sets it; jrt cannot
+name PrintStream). Until then, and while System.err is null, the trace on StderrPrint.\n"}
+  PrintStackTraceErr
+  (fn [^Throwable_I t] (PrintTrace t (fn [^any x] (StderrPrint (+ (.String (StrOfObj x)) "\n"))))))
+
+(go/func PrintTrace
+  "PrintTrace is jdk26u's Throwable.printStackTrace(PrintStreamOrWriter): t itself, its frames, its suppressed exceptions
+and causes, as Java's (\"\\tat \", \"Caused by: \", \"... n more\", \"[CIRCULAR REFERENCE: ...]\"), each line given to
+emit when it is made: what an exception's own toString or getCause throws leaves the lines before it printed.\n"
+  [^Throwable_I t ^{:tag (func [any])} emit]
+  (let [seen (make (map (* Throwable) bool))]
     (aset seen (.Self_Throwable t) true)
-    (set! b (appendLine b (StrOfObj t)))
+    (emit t)
     (let [trace (.ourStackTrace (.Self_Throwable t))]
       (range [_ e (.-A trace)]
-        (set! b (appendLine b (Concat (Str "\tat ") (StrOfObj e)))))
+        (emit (Concat (Str "\tat ") (StrOfObj e))))
       (range [_ s (.-A (.GetSuppressed__Throwable1 t))]
-        (set! b (printEnclosed b (assert Throwable_I s) trace "Suppressed: " "\t" seen)))
+        (printEnclosed emit (assert Throwable_I s) trace "Suppressed: " "\t" seen))
       (let [c (.GetCause__Throwable t)]
         (when (!= c nil)
-          (set! b (printEnclosed b c trace "Caused by: " "" seen)))))
+          (printEnclosed emit c trace "Caused by: " "" seen))))))
+
+(go/func StackTraceString
+  "StackTraceString is the text of PrintTrace, each line ended by \\n.\n"
+  ^{:tag (* String)} [^Throwable_I t]
+  (let [^{:tag (slice uint16)} b nil]
+    (PrintTrace t (fn [^any x] (set! b (append (append b (spread (.-value (StrOfObj x)))) \newline))))
     (newString b)))
 
-(go/func appendLine ^{:tag (slice uint16)} [^{:tag (slice uint16)} b ^{:tag (* String)} s]
-  (append (append b (spread (.-value s))) \newline))
-
-(go/func printEnclosed ^{:tag (slice uint16)}
-  [^{:tag (slice uint16)} b ^Throwable_I t ^{:tag (* RefArray)} enclosing ^string caption
+(go/func printEnclosed "printEnclosed is Throwable.printEnclosedStackTrace.\n"
+  [^{:tag (func [any])} emit ^Throwable_I t ^{:tag (* RefArray)} enclosing ^string caption
    ^string prefix ^{:tag (map (* Throwable) bool)} seen]
   (when (aget seen (.Self_Throwable t))
-    (return (appendLine b (Concat (Str (+ prefix caption "[CIRCULAR REFERENCE: ")) (StrOfObj t) (Str "]")))))
+    (emit (Concat (Str (+ prefix caption "[CIRCULAR REFERENCE: ")) (StrOfObj t) (Str "]")))
+    (return))
   (aset seen (.Self_Throwable t) true)
   (let [trace (.ourStackTrace (.Self_Throwable t))
         m (- (len (.-A trace)) 1)
@@ -307,25 +316,23 @@ suppressed exceptions and causes, as Java's (\"\\tat \", \"Caused by: \", \"... 
       (dec! m)
       (dec! n))
     (let [common (- (len (.-A trace)) 1 m)]
-      (set! b (appendLine b (Concat (Str (+ prefix caption)) (StrOfObj t))))
+      (emit (Concat (Str (+ prefix caption)) (StrOfObj t)))
       (for [i 0] (<= i m) (inc! i)
-        (set! b (appendLine b (Concat (Str (+ prefix "\tat ")) (StrOfObj (aget (.-A trace) i))))))
+        (emit (Concat (Str (+ prefix "\tat ")) (StrOfObj (aget (.-A trace) i)))))
       (when (!= common 0)
-        (set! b (appendLine b (Str (+ prefix "\t... " (strconv/Itoa common) " more")))))
+        (emit (Str (+ prefix "\t... " (strconv/Itoa common) " more"))))
       (range [_ s (.-A (.GetSuppressed__Throwable1 t))]
-        (set! b (printEnclosed b (assert Throwable_I s) trace "Suppressed: " (+ prefix "\t") seen)))
+        (printEnclosed emit (assert Throwable_I s) trace "Suppressed: " (+ prefix "\t") seen))
       (let [c (.GetCause__Throwable t)]
         (when (!= c nil)
-          (set! b (printEnclosed b c trace "Caused by: " prefix seen))))
-      b)))
+          (printEnclosed emit c trace "Caused by: " prefix seen))))))
 
 (go/func Uncaught
-  "Uncaught prints an exception that left a thread's run as ThreadGroup.uncaughtException does
-(Exception in thread \"NAME\" ...) to the standard error, the heading first: the trace's text can throw
-(the exception's own toString).\n"
+  "Uncaught prints an exception that left a thread's run as jdk26u's ThreadGroup.uncaughtException does: the heading
+(Exception in thread \"NAME\" ), then e.printStackTrace(System.err).\n"
   [^string thread ^Throwable_I t]
   (StderrPrint (+ "Exception in thread \"" thread "\" "))
-  (StderrPrint (.String (StackTraceString t))))
+  (PrintStackTraceErr t))
 
 ;; ---------------------------------------------------------------------------------------
 ;; Throwing and catching (§7.9.1, §7.9.2)
