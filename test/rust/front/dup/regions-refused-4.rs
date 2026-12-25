@@ -46,4 +46,25 @@ fn q1<'a>(f: fn(&'static u8), v: Vec<&'a u8>) { v.into_iter().for_each(f) } //~ 
 fn q2<'a>(f: fn(&'static u8) -> u8, v: Option<&'a u8>) -> Option<u8> { v.map(f) } //~ E0521
 fn q3<'a>(v: Option<&'a u8>) -> Option<()> { v.map(st) } //~ E0521
 fn q4<'a>(y: &'a u8) -> Box<dyn Fn(&'a u8) + 'a> { Box::new(st) } //~ codeless
+// what an iterator gives, by an opaque type's bound or by a function that is an argument
+fn pipe<'a>(v: &'a [String]) -> impl Iterator<Item = &'a str> + 'a { v.iter().map(String::as_str) }
+fn left(v: &[String]) -> impl Iterator<Item = &str> { v.iter().map(String::as_str) }
+fn nest<'a>(v: &'a [String]) -> impl Iterator<Item = impl Iterator<Item = &'a str> + 'a> + 'a { v.iter().map(|s| s.split(' ')) }
+fn both<'a, 'b, T: 'b>(v: &'a [String], w: &'b [T]) -> impl Iterator<Item = (&'a str, &'b T)> { v.iter().map(String::as_str).zip(w) }
+fn t1() -> Option<&'static str> { let v = vec![String::from("a")]; let mut p = pipe(&v).peekable(); p.next() } //~ E0515
+fn t2() -> Option<&'static str> { let v = vec![String::from("a")]; pipe(&v).next() } //~ E0515
+fn t3() -> Option<&'static str> { let v = vec![String::from("a")]; let mut p = v.iter().map(String::as_str).peekable(); p.next() } //~ E0515
+fn t4() -> Option<&'static str> { let v = vec![String::from("a")]; v.iter().map(String::as_str).next() } //~ E0515
+fn t5<'b>(v: &[String]) -> Option<&'b str> { pipe(v).next() } //~ E0621
+fn t6<'b>(v: &[String]) -> Option<&'b str> { let mut p = pipe(v).peekable(); p.next() } //~ E0621
+fn t7() -> Option<&'static str> { let v = vec![String::from("a")]; let mut p = pipe(&v).fuse(); let r = p.next(); r } //~ E0515
+fn t8() -> Option<&'static str> { let v = vec![String::from("a")]; left(&v).next() } //~ E0515
+fn t9<'b>(v: &[String]) -> Option<&'b str> { nest(v).next()?.next() } //~ E0621
+fn ta<'a, 'b>(v: &'a [String], w: &'b [u8]) -> Option<&'b str> { let x = both(v, w).next()?; Some(x.0) } //~ codeless
+fn tb<'a, 'b>(v: &'a [String], w: &'b [u8]) -> Option<(&'a str, &'a u8)> { both(v, w).next() } //~ codeless
+// a lifetime left out is the only one that the inputs name, a trait object's argument too
+fn sole(x: Box<dyn Ga<'_>>) -> &str { x.n() }
+fn twice<'a>(x: (&'a str, &'a str)) -> &str { x.0 }
+fn ua<'a>(x: Box<dyn Ga<'a>>) -> &'static str { sole(x) } //~ codeless
+fn ub<'a>(x: &'a str) -> &'static str { twice((x, x)) } //~ codeless
 fn main() {}

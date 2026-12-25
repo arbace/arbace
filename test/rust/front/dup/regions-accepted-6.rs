@@ -84,4 +84,43 @@ fn e5<'a, E: Su<&'a u8>>(x: E, y: &'a u8) -> &'a u8 { x.e(y); { let z = x.s(); x
 fn e6<'a, 'b, E>(x: E, y: &'b u8) where E: Ev<&'b u8>, &'a u8: PartialEq { x.e(y) }
 impl<'z, E: Ev<&'z u8>> Hz<'z, E> { fn m(&self) -> &'z u8 { self.0.e(self.1); self.0.g() } fn n<'k>(&'k self) -> &'k u8 { self.0.g() } }
 struct Hz<'z, E>(E, &'z u8);
+// what an iterator gives, by an opaque type's bound or by a function that is an argument
+mod items {
+    use std::{collections::*, iter::*, future::Future, ops::Deref};
+    fn pipe<'a>(v: &'a [String]) -> impl Iterator<Item = &'a str> + 'a { v.iter().map(String::as_str) }
+    fn left(v: &[String]) -> impl Iterator<Item = &str> { v.iter().map(String::as_str) }
+    fn nest<'a>(v: &'a [String]) -> impl Iterator<Item = impl Iterator<Item = &'a str> + 'a> + 'a { v.iter().map(|s| s.split(' ')) }
+    fn both<'a, 'b, T: 'b>(v: &'a [String], w: &'b [T]) -> impl Iterator<Item = (&'a str, &'b T)> { v.iter().map(String::as_str).zip(w) }
+    fn i1<'a>(v: &'a [String]) -> Option<&'a str> { let mut p = pipe(v).peekable(); p.peek().copied()?; p.next() }
+    fn i2(v: &[String]) -> Vec<&str> { pipe(v).chain(left(v)).chain(v.iter().map(String::as_str)).fuse().skip(1).collect() }
+    fn i3(v: &[String]) -> Option<&str> { nest(v).next()?.next().or(nest(v).flatten().last()) }
+    fn i4<'a, 'b, T>(v: &'a [String], w: &'b [T]) -> (Option<&'a str>, Option<&'b T>) { (both(v, w).next().map(|x| x.0), both(v, w).next().map(|x| x.1)) }
+    fn i5<'s>() -> Option<&'s str> { let r: Option<&'static str> = ["a", "b"].iter().copied().map(str::trim).next(); r }
+    fn i6<T: Clone, I: Iterator<Item = T>>(i: I) -> impl Iterator<Item = (T, usize)> { i.map(|t| (t.clone(), 1)).chain(empty()) }
+    fn i7<'a>(v: &'a [String]) -> Option<&'a str> { let w = vec![3u8]; let r = i6(pipe(v)).next().map(|p| p.0); let n = i6(w.iter()).count(); if n > 0 { r } else { None } }
+    fn i8(v: &[String]) -> BTreeMap<&str, usize> { let mut m = BTreeMap::new(); for s in left(v) { *m.entry(s).or_insert(0) += 1; } m.into_iter().map(|(a, b)| (a, b)).collect() }
+    fn i9<'a>(v: &'a mut Vec<String>) -> impl Iterator<Item = &'a mut String> { v.iter_mut().filter(|s| !s.is_empty()) }
+    fn ia(v: &mut Vec<String>) -> usize { for s in i9(v) { s.push('a'); } let n = i9(v).next().map(|s| s.len()); v.push(String::new()); n.unwrap_or(0) }
+    struct Ow { v: Vec<String> } impl Ow { fn it(&self) -> impl Iterator<Item = &str> + '_ { self.v.iter().map(|s| s.as_str()) } fn de<'k>(&'k self) -> impl Deref<Target = [String]> + 'k { &self.v[..] } }
+    fn ib(o: &Ow) -> (Vec<&str>, usize) { let n = o.de().len(); (o.it().rev_all(), n) }
+    trait Ra: Iterator + Sized { fn rev_all(self) -> Vec<Self::Item> { let mut v: Vec<_> = self.collect(); v.reverse(); v } } impl<I: Iterator> Ra for I {}
+    fn ic<'a, F: Fn(&'a str) -> bool + 'a>(v: &'a [String], f: F) -> impl Iterator<Item = &'a str> + 'a { pipe(v).filter(move |s| f(s)) }
+    fn id<'a>(v: &'a [String], k: &str) -> Option<&'a str> { let n = k.len(); let r = ic(v, move |s| s.len() > n).max(); r }
+    fn ie(v: &[Vec<u8>]) -> Vec<&u8> { v.iter().flat_map(IntoIterator::into_iter).chain(v.iter().filter_map(|x| x.first())).chain(v.iter().filter_map(Vec::<u8>::last_of)).collect() }
+    trait La { fn last_of(&self) -> Option<&u8>; } impl La for Vec<u8> { fn last_of(&self) -> Option<&u8> { self.last() } }
+    fn ig<'a>(v: &'a [&'a str]) -> Vec<String> { let mut o: Vec<String> = v.iter().copied().map(String::from).collect(); let t = String::from("b"); o.extend(once(t.as_str()).map(str::to_string)); o }
+    fn ih<'a>(v: &'a [Option<String>]) -> Option<Vec<&'a str>> { v.iter().map(Option::as_deref).collect() }
+}
+// an object under a binder's reference has the binder's lifetime for its bound; a lifetime left out is the only one that the inputs name
+mod inner_bounds {
+    use std::fmt::Display;
+    trait Ga<'a> { fn n(&self) -> &'a str; }
+    fn k1(f: &dyn Fn(&dyn Fn(&u8) -> bool)) { let mut x = 1; f(&|y| *y == x); x = 2; f(&|y| *y == x); }
+    fn k2(f: fn(&dyn Display) -> usize) -> usize { let mut s = String::from("a"); let n = f(&s); s.push('b'); n + f(&s) }
+    fn k3(f: impl Fn(&mut dyn FnMut(u8))) -> u8 { let mut n = 0; f(&mut |x| n += x); n += 1; f(&mut |x| n += x); n }
+    fn k4<'a>((x, y): (&'a str, &'a str), n: usize) -> &str { if x.len() > n { x } else { y } }
+    fn k5<'a>(x: Box<dyn Ga<'a>>) -> &str { x.n() }
+    fn k6(x: Box<dyn Ga<'_>>) -> &str { let r = x.n(); drop(x); r }
+    fn k7<'a>(x: Box<dyn Iterator<Item = &'a str> + 'a>) -> Option<&str> { x.last() }
+}
 fn main() {}

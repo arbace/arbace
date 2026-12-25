@@ -5070,7 +5070,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The bounds that std's types write (`Ref<'b, T: 'b>`) are a table, `nll/std-bounds`, since std's interface does not tell them; nll-check holds it to the pinned rust-src.
   *Trait objects and `fn` pointers* (rust-regions-3-1224): two objects of one trait have the same arguments and associated types (invariant), an object says them where
   its own trait is asked, and the impl by which a type becomes an object says them too; of two `fn` pointers the parameters outlive the other way, and a function
-  made a pointer or given as an argument says its signature. A binder's own regions are nobody's: they are opened afresh where the value is used, and ask nothing
+  made a pointer or given as an argument says its signature. What an iterator gives (`impl Iterator<Item = &'a str>`, `v.iter().map(String::as_str)`) has the
+  lifetimes that the opaque type's bound, or the clause of the impl that alone gives the parameter, says. A binder's own regions are nobody's: they are opened afresh where the value is used, and ask nothing
   where one is wanted. A written `for<'x>` of a pointer loses its mark in typeck's erasure, so a crate that writes one has none of its pointers' lifetimes asked.
   What an impl's associated type asks (`type O = &'a X`: `X: 'a`) must come from the impl's clauses, its own, or what its header's types imply: E0309, E0310,
   E0491, E0478 (`nll/unpromised`, `dup/assoc-outlives.rs`); a header or a value with a projection is not asked.
