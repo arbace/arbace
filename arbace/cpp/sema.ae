@@ -5904,6 +5904,11 @@
         (when (:cls home) (abi/update-cls! (:cls home) update :statics (fnil conj []) id))
         (swap! *order* conj [:var id])
         (when (and (:cls home) (empty? q) init (not (identical? n *var-tmpl-inst*))) (static-init-here! id home))
+        ;; (cpp-check-static-init-1225, the checker: and a constant of the main file's namespace scope, whose static_assert is judged when the unit is
+        ;; read: `struct L; constexpr double pd = ret<L>(0);` had been asked with L complete; the code generator by its place, init-point)
+        (when (and (checking?) init (not (:cls home)) (empty? q) (= st :global) (not (header-node? n)) (not *instantiating*) (not (identical? n *var-tmpl-inst*))
+                   (or (:constexpr n) (and (map? ty) (:c ty) (or (abi/integral? (abi/unq ty)) (abi/enum? (abi/unq ty))))))
+          (static-init-here! id home))
         ;; (cpp-sema-inst, the checker: [temp.inst]/3 with [dcl.type.auto.deduct]/1 (a variable's placeholder deduced from its
         ;; initializer, part of its declaration's type): a static data
         ;; member of a main file's class template's specialization declared with a placeholder type is declared with the class,
@@ -9144,15 +9149,24 @@
         inst? (loop [s home] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s)))))]
     (when (and (map? init) (not (literal-init? init)) (if inst? (has-auto? (:ty v)) (not (some-> (:cls home) abi/cls-peek :tmpl))))
       (if (checking?)
-        (when (and (map? (:ty v)) (not (has-auto? (:ty v))) (:c (:ty v)) (or (abi/integral? (abi/unq (:ty v))) (abi/enum? (abi/unq (:ty v)))))
+        ;; (cpp-check-static-init-1225: one of another type too, and one of placeholder type, its initializer kept as :cx-here: a static_assert
+        ;; had evaluated `static constexpr double u = ret<A>(0);` anew with the whole class)
+        (when (and (map? (:ty v)) (not (abi/ref? (:ty v))) (or (:c (:ty v)) (:constexpr v) (:cx-constexpr v)))
           ;; (cpp-join-1225: with a handler still, whose absence is the code generator's mode: its answers in the checker's tables, a concept's
           ;; {::deps ..} among them, crashed the reader of one. An error at a node of the initializer is its later place's to report; another
           ;; entity's, instantiated here and never again, is the program's now)
           (let [h *on-refusal* own (java.util.IdentityHashMap.)
-                _ (doseq [n (tree-seq map? #(filter map? (:inner %)) init)] (.put own n true))]
+                _ (doseq [n (tree-seq map? #(filter map? (:inner %)) init)] (.put own n true))
+                at0 (some-> *at* deref)
+                scalar? #(let [t (:ty (var* id))] (and (not (has-auto? t)) (or (abi/integral? (abi/unq t)) (abi/enum? (abi/unq t)))))]
             (try (binding [*on-refusal* (fn [e & r] (let [n (or (first r) (:cx/node (ex-data e)))] (if (or (nil? n) (.containsKey own n)) (throw e) (apply h e r)))) *static-here* true]
-                   (var-const-int id))
-                 (catch arbace.lang.ExceptionInfo _ nil))))
+                   (if (scalar?)
+                     (var-const-int id)
+                     ;; (a closure's type is made once, where its initializer is analyzed for the program)
+                     (when-not (some #(= "LambdaExpr" (:kind %)) (tree-seq map? #(filter map? (:inner %)) init))
+                       (let [i (global-init id)] (upd-var! id assoc :cx-here i) (when (scalar?) (var-const-int id))))))
+                 (catch arbace.lang.ExceptionInfo _ nil)
+                 (finally (when *at* (reset! *at* at0))))))
         (do (upd-var! id assoc :static-here true)
             (binding [*static-here* true]
               (try (let [i (global-init id) t (:ty (var* id))]
@@ -10478,7 +10492,7 @@
                                                ;; (cpp-diff-5-1224, the code generator: a constexpr pointer or floating variable of namespace or class scope)
                                                (and (:cg-constexpr v) *ce-manifest* (not *ce-gaddr*) (not (checking?)))))
                      ;; (its initializer manifestly constant-evaluated: the variable is usable in constant expressions, CP378 (a))
-                     (ce-wrap (:ty v) (let [ix (if-let [g (when (and (:static-here v) (= :expr (:i (:ginit v)))) (:e (:ginit v)))] g ; (static-init-here!'s kept)
+                     (ce-wrap (:ty v) (let [ix (if-let [g (let [i (if (checking?) (:cx-here v) (when (:static-here v) (:ginit v)))] (when (= :expr (:i i)) (:e i)))] g ; (static-init-here!'s kept)
                                               (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))
                                                        ;; (cpp-static-init-1225: at the variable's own place, as var-const-int)
                                                        abi/*point* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) abi/*point*
@@ -29802,9 +29816,9 @@
 (defn global-init
   "A namespace-scope variable's initializer."
   [vid]
-  (if-let [i (and (checking?) (:cx-inst-init (var* vid)))]
+  (if-let [i (and (checking?) (or (:cx-inst-init (var* vid)) (:cx-here (var* vid))))]
     ;; (cpp-int3-1129: a class template's specialization's static data member of placeholder type, its initializer instantiated
-    ;; with the class, declare-var!'s [temp.inst]/3 rule: that result, not a second instantiation)
+    ;; with the class, declare-var!'s [temp.inst]/3 rule: that result, not a second instantiation; and static-init-here!'s)
     i
   (let [v (var* vid)
         sc (or (:def-scope v) (:scope v))
@@ -30401,7 +30415,10 @@ protected:
                                                     ;; (cpp-native-ordinary-1225: and in a specialization, which has no place, the classes it is within, as
                                                     ;; the generator: `static_assert(!Complete<S>)` in S was refused)
                                                     abi/*unfinished* (if (:member id) (second (sassert-place {:sassert-member true :cls (:cls (:scope id)) :scope (:scope id)} (:node id))) #{})
-                                                    abi/*complete-at* (when (:member id) Long/MAX_VALUE)]
+                                                    abi/*complete-at* (when (:member id) Long/MAX_VALUE)
+                                                    ;; (cpp-check-static-init-1225: and to a template's substitution, gen-static-assert!'s rule: `static_assert(!f<C>(0));`
+                                                    ;; in a class nested in C, f asking C's member, had been refused)
+                                                    *static-here* (boolean (:member id))]
                                             (check-static-assert! (cond-> {:scope (:scope id) :statics (atom [])}
                                                                     (:member id) (assoc :cls (:cls (:scope id)) :cx-sassert-member true))
                                                                   (:node id)))

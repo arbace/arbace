@@ -74,6 +74,8 @@
 # conv-virtual, a conversion function that overrides; conv-memptr, its pointer to member; abstract-bases, __is_abstract by the final overriders of every base.
 # cpp-owed-4-1225: throw-in-operand, an operand that throws before it has its value; and in every row's gen.ll each phi's entries are the blocks that branch
 # to its own (phis_wrong), as LLVM asks of the text: our lowering copies on the edges, so an entry too many was not seen in the output.
+# (cpp-check-static-init-1225: static-init-readers, -member-before and class-incomplete-in-constants are right for the checker too, CPP_GEN_CHECK=1;
+# checker-right/static-init-here.)
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
