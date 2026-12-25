@@ -1444,6 +1444,35 @@ privateGetParameters and verifyParameters, else the synthesized parameters, arg0
                         (list (symbol (str (m/go-name owner) "_Init")))
                         '(do)))
                 v)]))
+     ;; Throwable.printStackTrace(PrintStream|PrintWriter) for translated calls and the REPL's reflection (step 5 phase 2B;
+     ;; jrt cannot name the translated classes): an exception's own override first (java-throwable-1225: nothing called one but a
+     ;; call on its own type), else Throwable's body, m/support-super-helpers' (a super call's), each line a println(Object) of the
+     ;; stream's, which is locked, as jdk26u's
+     (for [[c f] [["java/io/PrintWriter" "J2g_PrintStackTraceWriter"] ["java/io/PrintStream" "J2g_PrintStackTraceStream"]]
+           :when (m/translated? c)
+           :let [desc (str "(L" c ";)V")
+                 super (m/support-super-helpers ["java/lang/Throwable" "printStackTrace" desc])
+                 base (nm/method-base "printStackTrace" desc)
+                 simple (subs c (count "java/io/"))
+                 st (m/go-type :jrt (str "L" c ";"))]
+           form [(list 'go/func (symbol f)
+                       (str f " is Throwable.printStackTrace(" simple "): t's own override, else Throwable's body (" super ").\n")
+                       [(tag 't 'Throwable_I) (tag 's st)]
+                       '(when (== t nil) (panic (NPE)))
+                       (list 'let [(list 'values 'o 'ok)
+                                   (list 'assert (list 'interface (list (symbol base) [(tag 's st)])) 't)]
+                             (list 'when 'ok (list (symbol (str "." base)) 'o 's) '(return)))
+                       (list (symbol super) 't 's))
+                 (list 'go/func (symbol super)
+                       (str super " is super.printStackTrace(" simple ") in an exception: Throwable's own body.\n")
+                       [(tag 't 'Throwable_I) (tag 's st)]
+                       ;; typed by the class's Go type (its interface when the world extends it), so a
+                       ;; nil check rather than NN (JCS74 (a))
+                       '(when (== s nil) (panic (NPE)))
+                       '(MonitorEnter s)
+                       '(defer (MonitorExit s))
+                       '(PrintTrace t (fn [^any x] (.Println_O__V s x))))]]
+       form)
      (remove nil? [(list 'go/var (tag 'J2g_AssertionsDisabled 'bool) true)
      (list 'go/func 'J2g_NotTranslated (with-meta [(tag 'what 'string)] {:tag 'Throwable_I})
            (list 'UnsupportedOperationException_New_String (list 'Str (list '+ "j2g: not translated: " 'what))))
@@ -1517,25 +1546,6 @@ element cast to CharSequence (the for loop's checkcast), then joined as the arra
           "String_Format_Locale_String_O1__String is String.format(Locale, ...).\n"
           ^{:tag (* String)} [^{:tag (* Locale)} l ^{:tag (* String)} format ^{:tag (* RefArray)} args]
           (.ToString__String (.Format_String_O1__Formatter (Formatter_New_Locale l) format args))))
-     ;; Throwable.printStackTrace(PrintStream|PrintWriter) and System.getenv() for the REPL's
-     ;; reflection (step 5 phase 2B): jrt cannot name the translated classes; J2g_SystemGetenv also a program's
-     ;; direct call of System.getenv() (m/support-call-helpers, jrt-gaps-1202)
-     (when (m/translated? "java/io/PrintWriter")
-       (list 'go/func 'J2g_PrintStackTraceWriter
-             "J2g_PrintStackTraceWriter is Throwable.printStackTrace(PrintWriter): the trace's text printed.\n"
-             [(tag 't 'Throwable_I) (tag 'w (m/go-type :jrt "Ljava/io/PrintWriter;"))]
-             ;; typed by the class's Go type (its interface when the world extends it), so a
-             ;; nil check rather than NN (JCS74 (a))
-             '(when (== w nil) (panic (NPE)))
-             '(.Print_String__V w (StackTraceString t))))
-     (when (m/translated? "java/io/PrintStream")
-       (list 'go/func 'J2g_PrintStackTraceStream
-             "J2g_PrintStackTraceStream is Throwable.printStackTrace(PrintStream).\n"
-             [(tag 't 'Throwable_I) (tag 's (m/go-type :jrt "Ljava/io/PrintStream;"))]
-             ;; typed by the class's Go type (its interface when the world extends it), so a
-             ;; nil check rather than NN (JCS74 (a))
-             '(when (== s nil) (panic (NPE)))
-             '(.Print_String__V s (StackTraceString t))))
      ;; System.console() (G4; m/support-call-helpers): java.io.Console's overlay's arbaceConsole(), which is null unless
      ;; standard input and output are terminals, as jdk26u's
      (when (m/translated? "java/io/Console")
@@ -1543,6 +1553,7 @@ element cast to CharSequence (the for loop's checkcast), then joined as the arra
              "J2g_SystemConsole is System.console(): Console.arbaceConsole(), null unless standard input and output are terminals.\n"
              (with-meta [] {:tag (m/go-type :jrt "Ljava/io/Console;")})
              (list 'return (list (symbol (str (m/go-name "java/io/Console") "_" (nm/method-base "arbaceConsole" "()Ljava/io/Console;")))))))
+     ;; System.getenv() for the REPL's reflection (step 5 phase 2B) and a program's direct call (m/support-call-helpers, jrt-gaps-1202)
      (when (and (m/translated? "java/util/HashMap") (m/translated? "java/util/Collections"))
        (list 'go/func 'J2g_SystemGetenv
              "J2g_SystemGetenv is System.getenv(): the host's environment as an unmodifiable map.\n"
@@ -1669,8 +1680,16 @@ properties (stringPropertyNames, the defaults' too); null leaves them as they ar
                   ['(set! System_in (StandardStreams_In__InputStream))
                    '(set! System_out (StandardStreams_Out__PrintStream))
                    '(set! System_err (StandardStreams_Err__PrintStream))
-                   ;; printStackTrace() and uncaught exceptions print to System.err, as the
-                   ;; JVM's do (jrt's host stream while it is null)
+                   ;; an uncaught exception's heading goes to System.err, as the JVM's does (jrt's host stream while it is
+                   ;; null); its trace and printStackTrace()'s by e.printStackTrace(System.err), the exception's own when it
+                   ;; has one
+                   '(let [^{:tag (func [Throwable_I])} hostTrace PrintStackTraceErr]
+                      (set! PrintStackTraceErr
+                            (fn [^Throwable_I t]
+                              (when (== System_err nil)
+                                (hostTrace t)
+                                (return))
+                              (J2g_PrintStackTraceStream t System_err))))
                    (list 'let [(tag 'host (list 'func ['string])) 'StderrPrint]
                          (list 'set! 'StderrPrint
                                (list 'fn [(tag 's 'string)]

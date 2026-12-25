@@ -220,6 +220,19 @@
     :else (do (swap! (:ups *pkgstate*) conj [from to])
               (list (symbol (str "Up_" (nm/desc-code from) "_" (nm/desc-code to))) x))))
 
+(defn- as-embedded-leaf?
+  "Is `to` a hand-written leaf of jrt (its values *C, m/leaf?) and `from` a class that extends it? Its struct is embedded, so
+  an object of the class is no *C: neither jrt's Go nor a field of type C can hold it (java-throwable-1225: a program's
+  ThreadGroup)."
+  [from to]
+  (and (t/class-desc? from) (t/class-desc? to)
+       (let [f (t/desc->internal from) c (t/desc->internal to)]
+         (and (not= f c) (m/translated? f) (m/hand-written? c) (m/leaf? c) (boolean (some #{c} (m/superclass-chain f)))))))
+
+(defn- refuse-embedded-leaf [from to]
+  (fail (str (t/desc->class-name from) " extends " (t/desc->class-name to) ", and compiled code cannot use an object of a program's subclass as "
+             (t/desc->class-name to) " yet")))
+
 (defn coerce
   "Converts Go expression x of Java static type from (a descriptor, :null) to Java type `to`
   as an assignment conversion that the analyzer left implicit (reference widening): pointer
@@ -242,6 +255,7 @@
     (t/prim? to) (fail (str "unexpected primitive coercion " from " -> " to
                             (when-let [mn (:method-name *f*)] (str " in method " mn))))
     (and (m/pointer-desc? from) (m/iface-desc? to)) (if nn x (up-sym x from to))
+    (and (string? from) (string? to) (m/pointer-desc? to) (as-embedded-leaf? from to)) (refuse-embedded-leaf from to)
     (and (m/pointer-desc? from) (m/pointer-desc? to))
     (if (= (gotype from) (gotype to)) x
         ;; arrays are all *RefArray (references) or one Go type per primitive element

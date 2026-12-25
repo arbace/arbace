@@ -2821,7 +2821,13 @@ each check; j2g may generate them later.
   j2g's support redirects; the host's stream while `System.err` is null: amendment K2, §11). The
   redirection is in an `init` of `j2g_support.go`, and Go runs a package's `init`s in the files' order:
   no `init` of jrt's may set `StderrPrint` (one of `system.go`'s did until java-main-aot-1225, and
-  `System.setErr` moved no stack trace; `bin/j2g-unit`'s `test-launch`).
+  `System.setErr` moved no stack trace; `bin/j2g-unit`'s `test-launch`). As in jdk26u's `ThreadGroup.uncaughtException` and
+  `Throwable.printStackTrace()`, the heading is printed, then `e.printStackTrace(System.err)` is called
+  (`jrt.PrintStackTraceErr`, which the same `init` sets to `J2g_PrintStackTraceStream` on `System.err`): a class's own
+  `printStackTrace(PrintStream)` answers it (java-throwable-1225; until then the trace was printed past it, and a call on a
+  `Throwable` did not reach it either). `jrt.PrintTrace` is Throwable's own body, a `println` a line: `toString`,
+  `getMessage`, `getLocalizedMessage` and `getCause` are the exception's own, a cause's and a suppressed one's too,
+  `getStackTrace` is not asked (jdk26u reads `getOurStackTrace`), and what one of them throws leaves the lines before it.
 - The Go function `main.main`, which stands under every frame of the thread `main`, is elided
   (java-main-aot-1225): Java shows no frame below the program's own `main`.
 
@@ -4018,6 +4024,15 @@ launcher's text on the standard error and exits 1, before the class is initializ
 whose members could not be read is a build's failure. A compact source file (JLS §7.3) needs nothing more:
 repr/java gives its implicit class as a final class with its fields and methods.
 
+What such a program answers of the way it was started (java-throwable-1225):
+
+| | the compiled program | `java` 26 |
+|---|---|---|
+| `sun.java.command` | the class and the arguments, a blank between (`--entry-arg`'s too), over a `--property` of the name | the same (java.c's `SetJavaCommandLineProp`), over a `-D` |
+| `java.class.path` | empty: there is none; with `--resources`, their directories' names (above); a `--property`'s value wins | the class path given |
+| `sun.java.launcher` | null: no launcher | `SUN_STANDARD` |
+| the thread `main` | `Thread[#3,main,5,main]`, id 3 | the same; the first thread a program starts is not #4 there, as the JVM's own come between |
+
 **The main package's files** (amendment U3, accepted 2026-10-09). Besides `main.go` and the
 embedded sources (`res/`), `--program` writes `image.go` (the image's encoding, hand-written Go
 forms `go/arbace/cmd/arbace/image.ae`, copied), `image_types.go` (generated: every exported,
@@ -4144,7 +4159,7 @@ and T11, T13, T14 (threads and the host), accepted 2026-10-08.
 | reflection | **`As`** (a reference argument's conversion), **`Box`**, **`Unbox`** (§5.11), **`AdaptFn`** (§7.11), **`Method.Info`**, **`Constructor.Info`**, **`Field.Info`** |
 | arrays | `BooleanArray` ... `DoubleArray`, `RefArray` (fields `A`, `Comp`; methods `Store`, **`Copy`**); `NewIntArray` ..., `NewRefArray`, `NewMultiArray`, `IntArrayOf` ..., `RefArrayOf`; **`Arraycopy`**, **`IndexOutOfBounds`**, `System_Arraycopy_O_I_O_I_I__V`, `System_IdentityHashCode_O__I`, `Array_NewInstance_Class_I__O` (§5.9) |
 | class initialization | `ClassInit` (`Done`, `Run`) |
-| exceptions | `Throwable_I`, `Throwable`, `Thrown`, `Catch`, **`FromRuntimeError`**, `NN` (the receiver check, §5.6), `NPE`, `ClassCast`, **`StackTraceString`**, **`Uncaught`**, **`StderrPrint`**, **`FrameInfo`**, **`FrameElide`**, **`RegisterFrames`** (§7.9.6), `StackTraceElement` |
+| exceptions | `Throwable_I`, `Throwable`, `Thrown`, `Catch`, **`FromRuntimeError`**, `NN` (the receiver check, §5.6), `NPE`, `ClassCast`, **`StackTraceString`**, **`PrintTrace`**, **`Uncaught`**, **`StderrPrint`**, **`PrintStackTraceErr`**, **`FrameInfo`**, **`FrameElide`**, **`RegisterFrames`** (§7.9.6), `StackTraceElement` |
 | conversions | `D2I`, `D2L`, `F2I`, `F2L`; `NaN32`, `NaN64`, `PosInf32` ..., `NegZero32`, `NegZero64`; **`FormatDouble`**, **`FormatFloat`**; the natives `Double_DoubleToRawLongBits_D__J_native` and the other three (§9.1); **`Math_PI`**, **`Math_E`**, **`Math_TAU`** and `StrictMath`'s, as constants |
 | strings | `String` (Go methods **`String`**, **`UTF16`**), `Intern`, **`InternUTF16`**, **`Str`**, **`NewStringUTF16`**, `Concat`, `StrOfInt`, `StrOfLong`, `StrOfChar`, `StrOfBool`, `StrOfFloat`, `StrOfDouble`, `StrOfObj`, **`DecodeUTF8`**, **`EncodeUTF8`**, **`DecodeBytes`**, **`EncodeBytes`**, `StringBuilder`, `StringBuffer`; **`Charset.Aliases`**, **`Date.InstantText`** |
 | monitors, memory | `MonitorEnter`, `MonitorExit`, `Wait`, **`WaitTimeout`**, `Notify`, `NotifyAll`, **`HoldsLock`**, `Volatile` (`Load`, `Store`, **`CompareAndSet`**, **`Swap`**), **`Inflated`** (a counter) |
@@ -4180,7 +4195,7 @@ written by j2g into `j2g_support.go`, each only when its classes are translated:
   `setErr` (`System_SetIn_InputStream__V` ...), when `jdk.internal.jrt.StandardStreams` is
   translated: an `init` of jrt's package sets the three from `StandardStreams.in()`, `out()`,
   `err()` (§9.4), and redirects `StderrPrint` through `System.err` (`print`, then `flush`; the
-  host's stream while `System.err` is null), so that `printStackTrace()` and uncaught
+  host's stream while `System.err` is null) and `PrintStackTraceErr` to `J2g_PrintStackTraceStream` on it, so that `printStackTrace()` and uncaught
   exceptions print to `System.err` and follow `setErr`, as on the JVM;
 - `String_CASE_INSENSITIVE_ORDER`, set by the same `init` to the instance of
   `jdk.internal.jrt.CaseInsensitiveComparator` (registered as
@@ -4202,7 +4217,9 @@ each written when its classes are translated: `String.join(CharSequence, Iterabl
 `formatted`, `lines` (over an `ArrayList`'s stream: sequential, not jdk26u's lazy spliterator)
 and `describeConstable`, as Go functions and methods in `j2g_support.go` with their entries in
 the member tables (`reflect_tables_j2g.go`, whose `init` runs after jrt's `reflect_tables.go`);
-`Throwable.printStackTrace(PrintStream)` and `(PrintWriter)` (the trace's text printed) and
+`Throwable.printStackTrace(PrintStream)` and `(PrintWriter)` (the exception's own override, else the trace, a `println` a
+line with the stream locked; a super call, and what a `DynSub_C` inherits, the trace alone: `m/support-super-helpers`,
+`m/support-virtuals`) and
 `System.getenv()` (the host's environment, unmodifiable) and `System.getProperties()` (a
 `Properties` copy of the properties, when `Properties` is translated; NT2), as functions `J2g_*`
 with table entries; `Runtime.exec`'s six overloads, each an entry calling jrt's own Java
