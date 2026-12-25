@@ -1423,7 +1423,12 @@
       (err! (str "type '" (tstr {:k kind :rec r}) "' is too large"))
       (.put r :size (long (.get r :align))))
     ;; (a member's line was duplicate-members!'s alone: a raiser writes metadata into its datum, and c2r reads members as maps)
-    (.put r :members (mapv #(with-meta % nil) out))
+    ;; a bit-field after a member of variable size is the run time's too, :voff, which the builder refuses (c-vla-bits-1225:
+    ;; laid at its offset of an empty member, over the array; gcc's at the next unit after it)
+    (.put r :members (second (reduce (fn [[vseen ms] m]
+                                       [(or vseen (boolean (var-size? (:t m))))
+                                        (conj ms (with-meta (if (and vseen (:bits m) (not= kind :union)) (assoc m :voff true) m) nil))])
+                                     [false []] out)))
     ;; GNU's structures of variable size (CS106): a member of variable size makes the record's size the run time's;
     ;; the builder lays it out again at run time with the members' alignments (member-align: packed, #pragma pack)
     (.put r :var-size (boolean (some #(var-size? (:t %)) members)))
@@ -2279,7 +2284,8 @@
         fm (meta f)
         _ (tag-attrs! (:c/attrs fm) false)]
     (keyword-name! tag :tag)
-    (when (and body *auto-init*) ; c-tails: c-decl.cc's start_struct
+    ;; c-tails: c-decl.cc's start_struct; a bit-field's temporary (arbace.c.reorder) is not the program's
+    (when (and body *auto-init* (not (:c/order fm)))
       (err! (str "'" (name kind) " " (or tag "<anonymous>") "' defined in underspecified object initializer")))
     (when (and body *tag-context*) (err! (str "'" (name kind) " " (or tag "<anonymous>") "' defined in " *tag-context*)))
     (if (nil? body)
@@ -3769,6 +3775,10 @@
   each narrower than the one before, and the width of the conversion as by assignment that does, or nil."
   :arbace.c.check/narrow)
 
+;; the type an operation's value is converted to as by assignment, for the model of gcc's order (arbace.c.order, c-order-rest-1224): an
+;; IdentityHashMap from the form to [TYPE BITS], BITS a bit-field's width
+(def target-key :arbace.c.check/target)
+
 (defn order-class
   "[bits signed] of an integer type, a bool's [1 false], a wide bit-field's its own, nil of a _BitInt (whose operations gcc orders by rules not
   measured here)."
@@ -3829,6 +3839,8 @@
   the machine's next): the operations it computes narrower are marked (narrow!)."
   [f t bits assign?]
   (when-let [^IdentityHashMap rs (cx :results)]
+    (when (and assign? (seq? f))
+      (.put ^IdentityHashMap (or (.get rs target-key) (let [m (IdentityHashMap.)] (.put rs target-key m) m)) f [t (when (integer? bits) bits)]))
     (let [r (when (seq? f) (.get rs f)) from (when r (order-class (value-type r))) to (order-class t)]
       (when (and from to (not (bool-type? t)))
         (let [p (long (if (integer? bits) (or (first (filter #(<= (long bits) (long %)) [8 16 32 64])) (first to)) (first to)))]

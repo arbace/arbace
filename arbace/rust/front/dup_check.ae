@@ -4,10 +4,12 @@
   `.. //~ E0428` must have that error (two codes, two errors), any other line none, as rustc's UI tests write theirs; a file
   with none must be accepted. A file with a line `// rf: bodies` has its bodies built and checked too, as a run with no record does
   (rust-refuse-2-1223): each body's first error, at its place, or at its function's line where it has none; `codeless` is rustc's error
-  without a code. A file with `//= ` lines has every path's resolution in them, rustc's (tools/rsdump's --resolve): the
+  without a code. With a line `// rf: taken` too (rust-regions-1224) its annotations are rustc's errors that the front does not find: none may be
+  refused, and one that is now belongs in another file. A file with `//= ` lines has every path's resolution in them, rustc's (tools/rsdump's --resolve): the
   front's must be the same. A file with `//@ ` lines (rust-numbering-1224, doc/rust/FRONTEND-SURVEY.md) has every item's, closure's and inline
   const's name in them, `L:C PATH` in the order rustc makes them (bin/lib/repr-rust/def-names.awk): the front's must be the same,
-  a place it does not keep (`-`) aside.
+  a place it does not keep (`-`) aside. A file with a line `// rf: fault NAME` (rust-lifetime-names-1224) is judged with that fault planted
+  (typeck's *fault*, resolve's too), its annotations what the fault leaves: the control that a check is seen; --rustc passes it by
 
     STD-NAMES [--print OUT] FILE.rs...   a line a file (ok, or FAIL and the difference), then the count; exit 1 on a failure.
                                          --print: every error into OUT, `NAME L:C CODE WORDS`, for bin/rust-front dup-check --rustc"
@@ -164,6 +166,45 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
            ok)
          (finally (.delete f)))))
 
+;; rust-cfg-1224: every attribute a stage of the front reads, by hand from lower, expand, resolve, items, typeck, build and mono
+(def ^:private attributes
+  ["inline" "inline(never)" "inline(always)" "unsafe(no_mangle)" "unsafe(export_name = \"x\")" "unsafe(link_section = \".x\")" "link_name = \"x\""
+   "repr(C)" "repr(align(16))" "repr(align(0x10), C)" "repr(packed)" "repr(packed(2))" "repr(C, u8)" "repr(i64)" "repr(transparent)" "repr(simd)"
+   "doc = \"x\\ty\"" "doc(hidden)" "derive(Clone)" "derive(Clone, Copy, core::fmt::Debug)" "must_use" "must_use = \"x\"" "track_caller" "cold"
+   "coverage(off)" "target_feature(enable = \"avx2,sse3\")" "allow(unused, dead_code)" "deny(unsafe_op_in_unsafe_fn)" "expect(unused, reason = \"x\")"
+   "macro_export" "macro_export(local_inner_macros)" "macro_use" "macro_use(a, b)" "non_exhaustive" "path = \"x.rs\"" "automatically_derived"
+   "global_allocator" "panic_handler" "lang = \"phantom_data\"" "thread_local" "rustfmt::skip" "diagnostic::on_unimplemented(message = \"x\", label = \"y\")"
+   "deprecated(since = \"1\", note = \"x\")" "link(name = \"x\", kind = \"static\")" "coroutine" "naked" "optimize(size)" "prelude_import"
+   "rustc_inherit_overflow_checks" "rustc_force_inline = \"x\"" "rustc_deprecated_safe_2024(audit_that = \"x\")" "rustc_builtin_macro(x, attributes(y))"
+   ;; (acd00's list: read by a stage of the front, and not above before)
+   "used" "used(linker)" "linkage = \"weak\"" "derive_const(Clone)" "rustc_intrinsic" "rustc_nounwind" "rustc_paren_sugar"
+   "rustc_macro_transparency = \"semiopaque\"" "rustc_const_stable(feature = \"x\", since = \"1\")" "rustc_const_unstable(feature = \"x\", issue = \"none\")"
+   "rustc_const_stable_indirect" "rustc_allow_const_fn_unstable(x, y)" "rustc_promotable" "rustc_comptime" "rustc_non_const_trait_method"
+   "rustc_std_internal_symbol" "rustc_abi(debug)" "rustc_scalable_vector(4)" "rustc_pass_indirectly_in_non_rustic_abis" "no_implicit_prelude"])
+
+(defn- attrs-told?
+  "The control of the attributes that a cfg_attr gives: each of `attributes` before an item, written plainly and within a cfg_attr, and a
+  second one beside it, is the same form, apart from its places and the trace; with the fault rf-attr-args (its list left out) many differ"
+  [macros]
+  (let [f (java.io.File/createTempFile "attrs" ".rs")
+        bare (fn bare [x] (cond (and (seq? x) (keyword? (second x))) (apply list (first x) (mapcat (fn [[k v]] (when-not (#{:span :dspan :eq_span :open :close :id} k) [k (bare v)])) (partition 2 (rest x))))
+                                (seq? x) (case (first x) span 'span id (apply list (take 3 x)) (apply list (map bare x)))
+                                (vector? x) (if (and (seq x) (every? number? x)) 'span (vec (remove #(and (seq? %) (= 'Attribute (first %)) (= 'Synthetic (first (second (rest %))))) (map bare x))))
+                                :else x))
+        read (fn [fault attr] (spit f (str "#![no_core]\n" attr " struct X(u8);\n"))
+               (binding [expand/*fault* fault] (try (bare (expand/expand-file (str f) 2024 macros)) (catch Throwable e (str e)))))
+        differ (fn [fault] (vec (for [a attributes :when (or (not= (read nil (str "#[" a "]")) (read fault (str "#[cfg_attr(all(), " a ")]")))
+                                                             (not= (read nil (str "#[" a "] #[cold]")) (read fault (str "#[cfg_attr(unix, cfg_attr(not(windows), " a ", cold))]"))))] a)))]
+    (try (let [got (differ nil) stopped (filterv #(string? (read nil (str "#[" % "]"))) attributes) ctl (count (differ "rf-attr-args"))
+               ;; (a crate cut out whole keeps the prelude's items alone; rustc then asks for `main`, E0601, which the front does not)
+               names (fn [attr] (let [x (read nil (str attr "\nstruct Y;"))] (count (re-seq #"\(id \"?[XY]\"? " (pr-str x)))))
+               out (map names ["#![cfg(unix)]" "#![cfg(windows)]" "#![cfg_attr(unix, cfg(windows))]"])
+               ok (and (empty? got) (empty? stopped) (< 20 ctl) (= [2 0 0] out))]
+           (println (str "   " (if ok "ok  " "FAIL") " " (count attributes) " attributes given by a cfg_attr as written plainly" (when (seq got) (str ", but for " (pr-str got)))
+                         (when (seq stopped) (str "; not read: " (pr-str stopped))) "; with their lists left out " ctl " differ; a crate's items by its #![cfg] " (pr-str out)))
+           ok)
+         (finally (.delete f)))))
+
 (defn -main [std-file & args]
  (binding [build-check/*std-tables* (atom {})]
   (let [pin (pin-told? std-file)
@@ -172,18 +213,23 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
         iface {:std (collect/load-std std-file) :si (collect/load-std-iface (str (.getParent (java.io.File. ^String std-file)) "/std-iface.edn")) :generics (lower/load-std-generics std-file)}
         formats (formats-told? macros names (:generics iface))
         numbers (names-told? std-file)
+        attrs (attrs-told? macros)
         base (fn [f] (.getName (java.io.File. ^String f)))
         rs (doall (for [f files]
-                    (let [r (try (cond (re-find #"(?m)^// rf: bodies$" (slurp f)) (body-errors f std-file)
-                                       (re-find #"(?m)^//@ " (slurp f)) (named f std-file) :else (dups f macros names iface)) (catch Throwable e (str e)))
+                    (let [r (try (binding [tc/*fault* (second (re-find #"(?m)^// rf: fault (\S+)$" (slurp f)))]
+                                   (cond (re-find #"(?m)^// rf: bodies$" (slurp f)) (body-errors f std-file)
+                                         (re-find #"(?m)^//@ " (slurp f)) (named f std-file) :else (binding [resolve/*fault* tc/*fault*] (dups f macros names iface))))
+                                 (catch Throwable e (str e)))
                           got (if (string? r) r (first r))
                           diff (when-not (string? r) (seq (res-diff (slurp f) (second r))))
+                          taken? (re-find #"(?m)^// rf: taken$" (slurp f))
                           nms (when (and (not (string? got)) (empty? got)) (seq (names-diff (slurp f) (nth r 2 nil))))
-                          want (wanted (slurp f))
+                          want (if taken? {} (wanted (slurp f)))
                           have (when-not (string? got) (frequencies (map (fn [d] [(first (:at d)) (if (= "error" (:code d)) "codeless" (:code d))]) got)))
                           ok (and (= want have) (nil? diff) (nil? nms))]
                       (println (str "   " (if ok "ok  " "FAIL") " dup " (base f) ": "
                                     (cond (string? got) got
+                                          (and ok taken?) (str "taken, " (reduce + (vals (wanted (slurp f)))) " errors of rustc's that the front does not find")
                                           ok (if (seq got) (str (count got) " refused") "accepted")
                                           nms (str (count nms) " definitions named otherwise [LINE WANTED GOT]: " (pr-str (take 4 nms)))
                                           diff (str "resolved otherwise [SPAN WANTED GOT]: " (pr-str (take 4 diff)))
@@ -194,4 +240,4 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
     (when out
       (spit out (str/join "" (for [[f _ got] rs d got] (str (base f) " " (str/join ":" (:at d)) " " (:code d) " " (:words d) "\n")))))
     (println (str "dup-check: " (count (filter second rs)) " of " (count rs) " files as annotated"))
-    (System/exit (if (and pin formats numbers (every? second rs)) 0 1)))))
+    (System/exit (if (and pin formats numbers attrs (every? second rs)) 0 1)))))

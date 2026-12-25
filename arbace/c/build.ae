@@ -1831,9 +1831,11 @@
 
 (defn- elab
   "The type form tf of the checker's type t elaborated: [stmts rtt], the statements evaluating its arrays' sizes
-  in order. param: tf is a parameter's declared type, t its adjusted one: the array's own size is evaluated for its
-  effects (gcc evaluates `int b[a++]` at the function's entry) and its element elaborated as the pointer's target."
-  [tf t param]
+  in gcc's order, an array's elements' before its own. param: tf is a parameter's declared type, t its adjusted one: the array's own size is evaluated for its
+  effects (gcc evaluates `int b[a++]` at the function's entry) and its element elaborated as the pointer's target. again?: of a
+  declaration's second declarator or a later one, whose typeof of a type the first one evaluated: `typeof (int[f ()]) a, b;` calls
+  f once, `typeof (e) a, b;` evaluates e for each."
+  [tf t param & [again?]]
   (let [out (java.util.ArrayList.)
         stmt! (fn [n] (.add out (list 'x n)))
         tname (fn [tf] (cond (symbol? tf) (name tf) (and (seq? tf) (= 'c/id (first tf))) (second tf)))
@@ -1895,12 +1897,14 @@
                                nf (when-not (= '* nf) nf)]
                            (if (and param (ptr? t))
                              ;; a parameter's array: its size for its effects, its element the pointer's target
-                             (do (when (and nf (not (some? (:v (ex-res nf))))) (stmt! (effect (ex nf))))
-                                 (assoc t :to (go ef (:to (unq t)) false)))
+                             (let [el (go ef (:to (unq t)) false)]
+                               (when (and nf (not (some? (:v (ex-res nf))))) (stmt! (effect (ex nf))))
+                               (assoc t :to el))
                              (if-not (= :array (:k (unq t)))
                                t
-                               (let [ns (when nf (let [s (new-slot! :i)] (stmt! (list 'ei (list 'is s (:n (conv (ex nf) chk/t-ulong))))) s))
-                                     el (go ef (:of (unq t)) false)]
+                               ;; gcc takes a declarator from its type outwards: `int a[f ()][g ()]` calls g, then f (vla-order.c)
+                               (let [el (go ef (:of (unq t)) false)
+                                     ns (when nf (let [s (new-slot! :i)] (stmt! (list 'ei (list 'is s (:n (conv (ex nf) chk/t-ulong))))) s))]
                                  (if (nil? ns)
                                    (assoc t :of el)
                                    (let [vs (new-slot! :i)]
@@ -1910,7 +1914,10 @@
                    (typeof typeof-unqual)
                    (do (stmt! (effect (ex a)))
                        (let [rt (or (rtt-of a) t)] (if (= h 'typeof-unqual) (unq rt) rt)))
-                   (typeof-type typeof-unqual-type) (go a t false)
+                   (typeof-type typeof-unqual-type)
+                   (let [[tf0 rt0] (when again? (:spec-rtt @*f*)) rt (if (= tf0 tf) rt0 (go a t false))]
+                     (swap! *f* assoc :spec-rtt [tf rt])
+                     rt)
                    t))
                :else t))
         rt (go tf t param)]
@@ -2773,6 +2780,25 @@
   (let [hidden? #(and (own? %) (hidden-local? % (:addressed scope)))
         hidden-too? #(or (hidden? %) (and (contains? (:captured scope) (:name %)) (own? %) (not= :m (kind (:t %)))))]
     (store-order res hidden-too? (binding [*u* (assoc *u* :results res)] (sight hidden? pl-f :place)) pt x)))
+
+(defn form-result "The checker's result of the form f, a literal's too." [res f] (binding [*u* (assoc *u* :results res)] (or (lit-res f) (ex-res f))))
+
+(defn form-sight "sight of the form f, a value, in a function whose body's addressed names (order-scope) these are: [EFFECT READS]." [res addressed f]
+  (binding [*u* (assoc *u* :results res)] (sight #(hidden-local? % addressed) f)))
+
+(defn form-late?
+  "Whether today's rule (reads-after?) reads the first operand of the operation f after its second one."
+  [res f]
+  (let [[h a b] f ra (form-result res a) rb (form-result res b)]
+    (boolean (and (variable-form? res a) (not (symbol? b)) (binding [*u* (assoc *u* :results res)] (effects? b))
+                  (reads-after? h (:t ra) (:t rb) #(chk/usual (promoted ra) (promoted rb)) (hoisted-form? res b) (order-facts res f))))))
+
+(defn form-early?
+  "Whether today's other rule (reads-before?) reads the second operand of the operation f before its first one."
+  [res f]
+  (let [[h a b] f ra (form-result res a) rb (form-result res b)]
+    (boolean (and (variable-form? res b) (not (symbol? a)) (binding [*u* (assoc *u* :results res)] (effects? a))
+                  (reads-before? h (:t ra) (:t rb) #(chk/usual (promoted ra) (promoted rb)))))))
 
 (defn- assign-order
   "store-order of the store of x into the place form pl-f (or, `aset`'s, the element [a i])."
@@ -4858,6 +4884,9 @@
                  (boolean (and (= :array (:k (unq (:t (res-of x))))) (static? x))))
       :else false)))
 
+(defn constant-form? "Whether the form f is a constant to gcc, the address of what is static too (init-const?). res: the results of f's unit." [res f]
+  (binding [*u* (assoc *u* :results res)] (boolean (init-const? f))))
+
 (defn build-init-stores
   "The effects that initialize the object of type t at the address node a from the initializer form
   init; zero: the object zeroed first (an automatic one; static storage is zero already). The stores are the events of the
@@ -5085,7 +5114,7 @@
                           (add-init! (located (init-cmd fs stores) d))))
                       [])
                   (= :vla (:loc loc))
-                  (let [[es rt] (elab (:tag (meta nm)) t false)
+                  (let [[es rt] (elab (:tag (meta nm)) t false (:c/grouped (meta nm)))
                         _ (set-rtt! e rt)
                         v (or (:vsize rt) (refuse :vla "a VLA's size"))]
                     (cond-> (conj es (vla-alloc v loc))
@@ -5101,7 +5130,7 @@
                   ;; __auto_type take the initializer's rtt (queue 165)
                   (let [vmt (vm? t)
                         auto? (or (:auto (meta nm)) (:c/auto-type (meta nm)))
-                        [es rt] (if (and vmt (not auto?)) (elab (:tag (meta nm)) t false) [[] nil])
+                        [es rt] (if (and vmt (not auto?)) (elab (:tag (meta nm)) t false (:c/grouped (meta nm))) [[] nil])
                         _ (set-rtt! e rt)
                         init (first more)
                         ss (cond
