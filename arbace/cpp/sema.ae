@@ -91,13 +91,45 @@
 (defn asked-refusal
   "cpp-checker-shared-1224: the handler `h` of a refusal while the program only asks (*cx-requirement*): a report made with the analysis going on
   is the answer \"no\" there, thrown (`requires { f({s}); }`, a member of f's aggregate that s does not convert to); in a function's body that
-  the question instantiates, where *cx-requirement* is off again, it is the program's error as before."
+  the question instantiates, where *cx-requirement* is off again, it is the program's error as before; so is every error outside the immediate
+  context, [temp.deduct.general]/8 (cpp-concepts-back-1225, report-outside!; a lambda's body)."
   [h]
   (when h (fn [e & r] (if *cx-requirement* (throw e) (apply h e r)))))
 (def ^:dynamic *cx-requirement*
   "cpp-extfloat, the checker: a requires-expression's expression requirement being analyzed, and since cpp-checker-shared-1224 a type
   trait's question: what the program asks, whose \"no\" is a value and no error of the program's."
   false)
+;; (cpp-concepts-back-1225, the checker: a trial reading, whose handler *on-refusal* says nothing: what is reported once is not marked
+;; reported by it, reporting?; `noexcept(noexcept(g<Q>()))` of a member template had lost g's own error, cpp2a/concepts-pr100557.C. Its
+;; value holds the handler outside it, loud's, which a function's body and a class's instantiation, analyzed once whoever asks, report to)
+(def ^:dynamic *cx-quiet* nil)
+(defn- quiet [] (or *cx-quiet* [*on-refusal*]))
+(defn loud [] (if *cx-quiet* (first *cx-quiet*) *on-refusal*))
+;; (the review of cpp-concepts-back-1225: a template's or an instance member's noexcept-specifier is needed only when its function is, [except.spec]/13: a
+;; losing candidate's, an unused member's error is none. What reading it reports is held -- [error node done?] on the lists *cx-holders*, the function's
+;; :cx-nx-held, and :cx-held of each body and class first analyzed meanwhile -- and reported once, when one of them is needed, cx-held!)
+(def ^:dynamic *cx-holders* nil)
+(def ^:dynamic *cx-nx-hold* "The list declare-fn! holds its function's specifier's errors on, while the type is resolved." nil)
+(defn hold-report [e n] (let [en [e n (atom false)]] (doseq [a *cx-holders*] (swap! a conj en))))
+(declare report-outside! reporting?)
+(defn cx-held!
+  "The held errors of the list `a`: the program's now, or, while another specifier is read, that one's too."
+  [a]
+  (when (and a (seq @a))
+    (cond *cx-holders* (doseq [h *cx-holders* :when (not (identical? h a))] (swap! h into @a))
+          (reporting?) (doseq [[e n done] @a :when (compare-and-set! done false true)] (report-outside! e n)))))
+(defn- reporting? [] (and *on-refusal* (not *cx-quiet*)))
+(def ^:dynamic *cx-self-doubt*
+  "The same review: the template candidate whose constraints are asked may be out before them -- a function that is no template matches the arguments
+  exactly, an argument does not convert to a parameter of a type that is not dependent, a constructor's one argument is of its class --: a satisfaction
+  that depends on itself is then no error, only not satisfied. A list of delays, one for each candidate around, forced where such a cycle is met."
+  nil)
+(defn report-outside!
+  "cpp-concepts-back-1225, the checker: the refusal `e` at `n` told *on-refusal* as the program's error though a question is under way
+  (asked-refusal), being outside its immediate context: a satisfaction that depends on itself, the instantiation depth, an instantiated
+  static member's initializer."
+  [e n]
+  (binding [*cx-requirement* false] (*on-refusal* e n)))
 (def ^:dynamic *asker*
   "cpp-diff-3-1223, the code generator: the analysis context of that expression, whose class and function the access of a name is judged
   for ([class.access]/2); nil the namespace's, a type trait's."
@@ -154,9 +186,9 @@
   node `n` (else the analysis' position), the unit's analysis stopped after the entry under way (*fatal*); then a refusal of
   the substitution under way thrown."
   [what n]
-  (when-let [h *on-refusal*]
+  (when *on-refusal*
     (when-not (some-> *fatal* deref)
-      (h (ex-info (str "codegen: recursive template instantiation exceeded maximum depth of " *max-tmpl-depth* " (" what ")")
+      (report-outside! (ex-info (str "codegen: recursive template instantiation exceeded maximum depth of " *max-tmpl-depth* " (" what ")")
                   {:codegen/refused :depth})
          (or n (some-> *at* deref)))
       (when *fatal* (reset! *fatal* true))
@@ -2301,7 +2333,8 @@
                   (let [m (meta f)] (or (true? (:noexcept m)) (and (nil? (:noexcept m)) (= "" (some-> (:cpp/throw m) str str/trim)))
                                        ;; (cpp-checker-share-1224: `noexcept(B)` in a specialization for B = true)
                                        (and (sequential? (:noexcept m)) *instantiating*
-                                            (true? (try (binding [*on-refusal* (when *on-refusal* (fn [& _] nil))] (fn-type-nx scope m)) (catch arbace.lang.ExceptionInfo _ nil)))))))
+                                            (true? (try (binding [*cx-holders* (if *cx-nx-hold* [*cx-nx-hold*] *cx-holders*) *cx-nx-hold* nil
+                                                                  *cx-quiet* (if *cx-nx-hold* [hold-report] (quiet)) *on-refusal* (when *on-refusal* (fn [& _] nil))] (fn-type-nx scope m)) (catch arbace.lang.ExceptionInfo _ nil)))))))
              (assoc :nx true)
              ;; (cpp-noexcept-type-1224, the code generator: and its own since C++17 -- `void (*)() noexcept` and `void (*)()` two
              ;; types, their overloads, specializations and symbols two (`Do`, abi's <exception-spec>) -- `noexcept(e)` of a constant
@@ -4391,7 +4424,7 @@
             ;; failure there is none of the signature's, *decltype-failed*: `f(As &&...as) -> decltype(g(fw<As>(as)...))` was dropped)
             fty (when (some true? packed)
                   (try (binding [*decltype-failed* nil *cx-subst* nil
-                                 *on-refusal* (when *on-refusal* (fn [& _] nil))] ; (nor a report: a member's of a class template's specialization)
+                                 *cx-quiet* (quiet) *on-refusal* (when *on-refusal* (fn [& _] nil))] ; (nor a report: a member's of a class template's specialization)
                          (resolve-type rs qt)) (catch arbace.lang.ExceptionInfo _ nil)))
             n-pack (when (= :fn (:k fty)) (- (count (:ps fty)) (dec (count pns))))]
         (if (and n-pack (= 1 (count (filter true? packed))) (>= (long n-pack) 0))
@@ -4704,7 +4737,8 @@
         ;; (a trailing return type's decltype names the parameters: `-> decltype(make_move_iterator(__it.base()))`;
         ;; they are in its scope, [basic.scope.param]; G4)
         tscope (fn-type-scope rs n)
-        ty (assoc (binding [*in-signature* (and cid (not (checking?)))] (resolve-type (sig-scope tscope cid n qt) qt)) :cq (method-const? qt))
+        nx-held (when (and (checking?) *on-refusal* (or *instantiating* (some-> cid abi/cls-peek :targs))) (atom []))
+        ty (assoc (binding [*in-signature* (and cid (not (checking?))) *cx-nx-hold* nx-held] (resolve-type (sig-scope tscope cid n qt) qt)) :cq (method-const? qt))
         ty (dissoc ty :cq)
         nm (:name n)
         body (body-of n)
@@ -4763,7 +4797,9 @@
         nx-e (atom nil) nx-d (atom nil)
         nx-v (if-some [r (when-not (checking?) (road-nx tscope qt))]
                r
-               (binding [*cx-nx-error* (when (checking?) nx-e) *nx-doubt* (when-not (checking?) nx-d)] (noexcept-of (sig-scope tscope cid n qt) qt)))
+               (binding [*cx-nx-error* (when (checking?) nx-e) *nx-doubt* (when-not (checking?) nx-d) *cx-holders* (if nx-held [nx-held] *cx-holders*) *cx-quiet* (if nx-held nil *cx-quiet*)
+                         *on-refusal* (if nx-held hold-report *on-refusal*)]
+                 (noexcept-of (sig-scope tscope cid n qt) qt)))
         ;; (cpp-def3, the checker: before C++17, a dynamic exception specification's type-ids resolved with the declaration
         ;; ([except.spec] of C++14, /2: each an adjusted type, no incomplete one): one naming a member of a type that is no class --
         ;; `throw(typename T::X)` for T = void -- is GCC's "'void' is not a class, struct, or union type", at the function:
@@ -4882,7 +4918,7 @@
         tags (not-empty (vec (sort (distinct (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"abi_tag" "__abi_tag__"} (:_gnu a)))
                                                            [_ t] (re-seq #"\"([^\"]*)\"" (str (:_arg a)))]
                                                        t)))))
-        f (cond-> f xobj (assoc :xobj xobj) xobj-stat (assoc :xobj-static true :static true :cq false :refq nil) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e)
+        f (cond-> f xobj (assoc :xobj xobj) xobj-stat (assoc :xobj-static true :static true :cq false :refq nil) tags (assoc :abi-tags tags) @nx-e (assoc :cx-nx-error @nx-e) (some-> nx-held deref seq) (assoc :cx-nx-held nx-held)
             ;; (cpp-this-param-1224, the code generator: a conversion function is chosen by the object's constness and category, conv-cands')
             (and xobj-stat (not (checking?)) (= k :conv))
             (assoc :cq (boolean (or (not (abi/ref? xobj-stat)) (:c (:to xobj-stat))))
@@ -5160,7 +5196,10 @@
                             (and body (lazy-header-node? n) (not (or (:used f) (:used g)))) (assoc :lazy true)))))
       (do (swap! *fns* assoc id (merge f pinfo {:id id :node n :def-scope scope}
                                       (when body {:body body :inits (filter #(= "CXXCtorInitializer" (:kind %)) (kids n))})
-                                      (when (and (or body (:explicitlyDefaulted n)) (lazy-header-node? n) (not (:used f))) {:lazy true})))
+                                      (when (and (or body (:explicitlyDefaulted n)) (lazy-header-node? n) (not (:used f))) {:lazy true})
+                                      ;; (cpp-implicit-unused-1225: one defaulted on its first declaration, `H(const H &) = default;`, too)
+                                      (when (and (not (checking?)) (not body) (:cls f) (:explicitlyDefaulted n) (or (= :ctor (:kind f)) (= "operator=" (:name f))) (not (:used f)))
+                                        {:lazy true})))
           ;; (queue 367-2 (a): a specialization whose type another specialization of its template already has is reached
           ;; through its template alone, not entered by name: two entries of one type would make every call naming it
           ;; ambiguous, basic_string's _M_construct<true>(__s, __n) once _M_construct<false> is its own function)
@@ -8209,7 +8248,10 @@
                  ;; (queue 351: an internal class's implicit members are internal, as its declared ones, [basic.link]/4)
                  (when (:internal (:scope c)) {:internal true})
                  ;; a header class's implicit members analyzed when used (G4)
-                 (when (:header c) {:lazy true})
+                 ;; (cpp-implicit-unused-1225, the code generator: every class's, defined when odr-used, [class.copy.ctor]/12: the copy
+                 ;; constructor of `struct H { std::vector<std::unique_ptr<int>> v; };`, which nobody calls, has no body to instantiate; not a
+                 ;; destructor, which a vtable may need)
+                 (when (or (:header c) (and (not (checking?)) (not= :dtor k))) {:lazy true})
                  more)]
     (swap! *fns* assoc fid f)
     (enter! (:scope c) (case k :ctor " ctor" :dtor " dtor" nm) {:e :fn :id fid :pos -1})
@@ -9045,7 +9087,7 @@
             ;; ([temp.deduct.general]/8), so an error of it is the program's, reported at the member once (the member erroneous),
             ;; not a substitution failure of the template whose constraint or signature reads it: cpp2a/concepts-conv3a.C's
             ;; Error<int>::value's `T::value` read by `operator U() requires Error<T>::value`)
-            inst-member? (and (checking?) *on-refusal* (= :member-static (:storage v)) (map? (:init v)) (not (header-node? (:init v)))
+            inst-member? (and (checking?) (reporting?) (= :member-static (:storage v)) (map? (:init v)) (not (header-node? (:init v)))
                               (some-> (:cx-cls v) abi/cls :targs seq))
             c (binding [*ce-wide* true *ce-strict* false *vci-active* (conj *vci-active* id) *cx-subst* (cond inst-member? false (map? *cx-subst*) {} :else *cx-subst*) ; (a variable asks for itself: a75a's hv)
                        ;; (cpp-diff-4-1224: no function is asking, but in a function's own variable)
@@ -9062,7 +9104,7 @@
                          (when (and (cx-inst-member-error? (ex-info (ex-message e) (assoc (ex-data e) :cx/node (:init v))))
                                     (not (:cx-inst-reported (var* id))))
                            (upd-var! id assoc :cx-inst-reported true)
-                           (*on-refusal* (ex-info (ex-message e) (assoc (ex-data e) :cx/node (:init v))) (:init v)))
+                           (report-outside! (ex-info (ex-message e) (assoc (ex-data e) :cx/node (:init v))) (:init v)))
                          (throw e)))))]
         (upd-var! id assoc :cint c)
         (if *ce-wide* c (narrow-out c))))))
@@ -10503,11 +10545,11 @@
                ;; call the explanation at its declaration, cx-cmp-not-constexpr; else evaluated as a constexpr function:
                ;; cpp2a/spaceship-eq3.C, spaceship-constexpr1.C)
                (when-let [why (and (checking?) (>= (long *cxx-year*) 20) (cx-cmp-not-constexpr (:id f)))]
-                 (when (and *on-refusal* (:node f) (not (header-node? (:node f))) (not (:cx-cmp-nc-reported f)))
-                   (upd-fn! (:id f) assoc :cx-cmp-nc-reported true)
+                 (when (and (reporting?) (:node f) (not (header-node? (:node f))) (not (:cx-cmp-nc-reported f)))
                    (*on-refusal* (ex-info (str "codegen: expression is not a constant expression (call to non-'constexpr' function '" why "')")
                                           {:codegen/refused :constexpr :cx/node (:node f)})
-                                 (:node f)))
+                                 (:node f))
+                   (upd-fn! (:id f) assoc :cx-cmp-nc-reported true))
                  (if (>= (long *cxx-year*) 23)
                    (ub! e "call to non-'constexpr' function '" why "'")
                    (ub! e "call to non-'constexpr' function '" (:name f) "'")))
@@ -12407,7 +12449,7 @@
       (fail :expr "invalid use of non-static member function '" (:name e) "'")
       ;; (cpp-diff-6-1224, the code generator: the set kept beside its function for the target type to choose from: `int (*p)(int) = s` of
       ;; `int s(char)` and `template <class T> int s(T)` was s(char); cpp-checker-right-2-1224: the checker's too, which had refused it)
-      (= :fnset (:op e)) (if-let [f (fn-matching e nil)]
+      (= :fnset (:op e)) (if-let [f (when-let [f (fn-matching e nil)] (cx-nx-needed! (fnd f)) f)] ; (the one function selected: its specifier needed)
                            (after-object (:obj e) (cond-> (fnaddr-node f)
                              (and (seq (:tmpls e)) (not (:obj e))) (assoc :set e)))
                            e)
@@ -14588,10 +14630,10 @@
   category type), once."
   [fid]
   (let [f (fnd fid)]
-    (when (and (checking?) *on-refusal* (seq (:cx-cmp-explain f)) (not (:cx-cmp-reported f)))
-      (upd-fn! fid assoc :cx-cmp-reported true)
+    (when (and (checking?) (reporting?) (seq (:cx-cmp-explain f)) (not (:cx-cmp-reported f)))
       (doseq [{:keys [msg node]} (:cx-cmp-explain f) :when (and node (not (header-node? node)))]
-        (*on-refusal* (ex-info (str "codegen: " msg) {:codegen/refused :nomatch :cx/node node}) node)))))
+        (*on-refusal* (ex-info (str "codegen: " msg) {:codegen/refused :nomatch :cx/node node}) node))
+      (upd-fn! fid assoc :cx-cmp-reported true))))
 
 (declare cx-deleted-implicit! cx-packed-bad!)
 
@@ -15325,7 +15367,7 @@
   (let [go #(when-let [a (try (binding [*cutoff* Long/MAX_VALUE *unevaluated* true] (analyze {:scope scope :statics (atom [])} n))
                               (catch arbace.lang.ExceptionInfo _ nil))]
               (cce-fault {:scope scope :statics (atom [])} a t what opts))]
-    (when-let [x (if (identical? n at) (binding [*at* (atom (some-> *at* deref))] (go)) (binding [*at* (atom at) *on-refusal* (fn [& _] nil)] (go)))]
+    (when-let [x (if (identical? n at) (binding [*at* (atom (some-> *at* deref))] (go)) (binding [*at* (atom at) *cx-quiet* (quiet) *on-refusal* (fn [& _] nil)] (go)))]
       (ex-info (ex-message x) (if (get-in at [:range :begin :offset]) (assoc (ex-data x) :cx/node at) (dissoc (ex-data x) :cx/node))))))
 
 (defn cce-check!
@@ -16179,7 +16221,7 @@
   the class whose field it is, as g++ refuses its definition where it is first required, and the code generator where it is wanted.
   In an implicit member's own definition the use is that member's; an unevaluated one is none."
   [f]
-  (when (and (checking?) *on-refusal* (not *unevaluated*) (not *cx-requirement*) (or (:packed-bad f) (:packed-via f)))
+  (when (and (checking?) (reporting?) (not *unevaluated*) (not *cx-requirement*) (or (:packed-bad f) (:packed-via f)))
     (if *cx-in-implicit*
       (when (and (integer? *cx-in-implicit*) (not= *cx-in-implicit* (:id f)))
         (upd-fn! *cx-in-implicit* update :packed-via (fnil conj #{}) (:id f)))
@@ -16194,7 +16236,7 @@
   [f]
   ;; (cpp-checker-shared-1224: no error where the program only asks, `__is_constructible(H1, const H1 &)`: the choice's refusal the "no";
   ;; nor where a function template's signature or a partial specialization's arguments are substituted, [temp.deduct.general]/8)
-  (when (and (checking?) *on-refusal* (not *cx-in-implicit*) (not *cx-requirement*) (not (cx-subst?)) (not *cx-partial-asked*) (or (:implicit f) (:defaulted f)) (:cx-sub-deleted f) (not (:cx-class-reported f)))
+  (when (and (checking?) (reporting?) (not *cx-in-implicit*) (not *cx-requirement*) (not (cx-subst?)) (not *cx-partial-asked*) (or (:implicit f) (:defaulted f)) (:cx-sub-deleted f) (not (:cx-class-reported f)))
     (when-let [cn (or (:cx-union-node f) (when (and (:defaulted f) (not (:implicit f))) (:node f)) (:cx-node (abi/cls (:cls f))))]
       (upd-fn! (:id f) assoc :cx-class-reported true)
       (*on-refusal* (ex-info (str "codegen: call to a deleted function " (:cx-sub-deleted f) " (implicitly defining " (:name f) ")")
@@ -19831,6 +19873,7 @@
       (analyze-fn! fid)
       (upd-fn! fid assoc :analyzed true)
       (upd-fn! fid dissoc :analyzing))
+    (cx-held! (:cx-held f)) ; (its body's errors, met first while a noexcept-specifier was read)
     fid))
 
 (declare cx-immediate-call! cx-immediate-eval!)
@@ -19914,10 +19957,12 @@
   ;; (the shared regression of cpp-indep3 and cpp-def3: not a constexpr function's, whose noexcept-specifier GCC instantiates
   ;; with its definition's constant evaluation alone, PR c++/92193: diagnostic/static_assert4.C's constexpr foo(T)
   ;; noexcept(noexcept(t.foo())) called for an X without foo, no error there)
-  (when (and (checking?) *on-refusal* (:cx-nx-error f) (not (:cx-nx-reported f)) (:id f) (not *cx-in-implicit*) (not (:constexpr f)))
+  (when (and (checking?) (:cx-nx-held f) (not *cx-in-implicit*) (not (:constexpr f))) (cx-held! (:cx-nx-held f)))
+  (when (and *cx-holders* (:cx-nx-error f) (not *cx-in-implicit*) (not (:constexpr f))) (let [[e x] (:cx-nx-error f)] (hold-report e x)))
+  (when (and (checking?) (reporting?) (not *cx-holders*) (:cx-nx-error f) (not (:cx-nx-reported f)) (:id f) (not *cx-in-implicit*) (not (:constexpr f)))
     (let [[e x] (:cx-nx-error f)]
       (upd-fn! (:id f) assoc :cx-nx-reported true)
-      (*on-refusal* e x))))
+      (report-outside! e x)))) ; (a needed specifier's instantiation is no question's immediate context)
 
 (defn- fn-call [ctx fid args]
   (let [_ (cx-odr-called! fid)
@@ -21035,7 +21080,7 @@
         ;; the member operator templates' specializations deduced from the other operands (G4: ranges::iter_move's
         ;; operator() template)
         mspecs (when (and (seq mtmpls) (:call-candidates @hooks))
-                 (try ((:call-candidates @hooks) ctx {:op :fnset :fns [] :name nm :tmpls mtmpls :obj l} more)
+                 (try ((:call-candidates @hooks) ctx {:op :fnset :fns [] :name nm :tmpls mtmpls :obj l :cx-plain (when (checking?) (second (method-set-of lc nm)))} more)
                       (catch arbace.lang.ExceptionInfo _ nil)))
         members (when lc (concat (second (method-set-of lc nm)) mspecs))
         ;; (cpp-last-d, the checker: [over.match.oper]/3.4.3-3.4.4 (C++20), a relational operator's rewritten candidates are the
@@ -21053,7 +21098,7 @@
         ;; the operator function templates found by lookup and ADL, their specializations deduced from the operands
         ;; (G4: <bits/stl_iterator.h>'s operator- of two __normal_iterators)
         tspecs (when-let [h (:call-candidates @hooks)]
-                 (try (h ctx {:op :fnset :fns [] :name nm
+                 (try (h ctx {:op :fnset :fns [] :name nm :cx-plain (when (checking?) (map :id (filter #(= :fn (:e %)) found)))
                               :tmpls (vec (distinct (concat (mapv :id (filter #(and (= :tmpl (:e %)) (= :fn (:tk %))) found))
                                                             (when (and *op-adl-enum-tmpls* (checking?)) (adl-enum-templates args nm)))))}
                          args)
@@ -22620,7 +22665,9 @@
         body-s (binding [*cutoff* (if (checking?) (long (or (:cx-lam-cutoff (abi/cls id)) Long/MAX_VALUE)) Long/MAX_VALUE)
                          ;; (cpp-loud-1224, the code generator: the body is potentially evaluated in an unevaluated operand too, [expr.context]/1:
                          ;; `sizeof([=] { return v; })` had captured nothing, 1 for 4)
-                         *unevaluated* (if (checking?) *unevaluated* false)] (check-jumps! (stmt lctx body)))
+                         *unevaluated* (if (checking?) *unevaluated* false)
+                         *cx-requirement* false] ; (no part of a question's immediate context, [temp.deduct.general]/9: concepts-lambda5.C)
+                 (check-jumps! (stmt lctx body)))
         body-s (if (checking?) body-s (drop-constant-captures! lctx body-s))
         ret (:ret (:ty (fnd fid)))
         ret (if (= :auto (:k ret)) abi/void ret)
@@ -24418,7 +24465,7 @@
                                            ;; (queue 514, the checker: the address of a name that is one function and no template
                                            ;; is typed by it exactly, :one, so a deduction from it may fail surely)
                                            ;; (cpp-requires-1224, the code generator: the object expression evaluated, `&gr().g<3>`)
-                                           (cond->> (cond-> (fnaddr-node f)
+                                           (cond->> (cond-> (do (cx-nx-needed! (fnd f)) (fnaddr-node f))
                                              (and (empty? (:tmpls e)) (< 1 (count (distinct (:fns e))))) (assoc :set e)
                                              ;; (cpp-diff-6-1224, the code generator: a set with function templates, `&s` for an int (*)(int);
                                              ;; cpp-checker-right-2-1224: the checker's too)
@@ -28003,7 +28050,7 @@
   [ctx fid pids f]
   (when (and (checking?) *on-refusal* (coroutine-node? (:body f)) (not (header-node? (:node f)))
              (get-in (:body f) [:range :end :offset]))
-    (let [x (try (binding [*on-refusal* (fn [& _] nil)] (coroutine-body ctx fid pids (:body f)) nil)
+    (let [x (try (binding [*cx-quiet* [(fn [& _] nil)] *on-refusal* (fn [& _] nil)] (coroutine-body ctx fid pids (:body f)) nil)
                  (catch arbace.lang.ExceptionInfo x x)
                  (finally (upd-fn! fid dissoc :coro)))]
       ;; (cpp-sema-rest4: the initial suspend point's `co_await p.initial_suspend()` likewise, [dcl.fct.def.coroutine]/5: GCC's
@@ -28025,7 +28072,7 @@
   the function undone."
   [ctx fid pids f]
   (when (and (checking?) *on-refusal* (coroutine-node? (:body f)) (not (header-node? (:node f))) (not= "0" (System/getenv "CPP_CORO_CHECK")))
-    (let [x (try (binding [*on-refusal* (fn [& _] nil)] (coroutine-body ctx fid pids (:body f)) nil)
+    (let [x (try (binding [*cx-quiet* [(fn [& _] nil)] *on-refusal* (fn [& _] nil)] (coroutine-body ctx fid pids (:body f)) nil)
                  (catch arbace.lang.ExceptionInfo x x)
                  (finally (upd-fn! fid dissoc :coro)))]
       ;; (a refusal of the program's own placed at the coroutine's name -- coroutine-body's returned object and promise checks --
@@ -28073,7 +28120,10 @@
   [fid]
   ;; (cpp-sema-const, the checker: an error reported while the body is analyzed marks it :cx-stmt-refused, the flowing-off
   ;; check's: GCC evaluates no erroneous constexpr body, cpp1y/pr63996.C's VLA in foo then `constexpr int j = foo (1);`)
-  (binding [*on-refusal* (if-let [h (when (checking?) *on-refusal*)]
+  (when (and (checking?) (not *cx-holders*) (:cx-nx-held (fnd fid)) (not (:virtual (fnd fid)))) ; (a definition needs its specifier; a virtual member's
+    (cx-held! (:cx-nx-held (fnd fid)))) ; is analyzed here though nothing asks, where both compilers instantiate none)
+  (binding [*cx-holders* (when *cx-holders* (let [a (atom [])] (upd-fn! fid assoc :cx-held a) (conj *cx-holders* a))) *cx-nx-hold* nil
+            *on-refusal* (if-let [h (when (checking?) *on-refusal*)]
                            (fn [e n] (upd-fn! fid assoc :cx-stmt-refused true)
                              ;; (cpp-read-tail4: an undeclared name in a main file's constexpr function's body: no call of it a
                              ;; constant expression, ce-eval's :cx-body-error, [expr.const]/5.2; other/error35.C)
@@ -28097,8 +28147,8 @@
                                                  {:name (:name f)})))
             abi/*point* (when-not (checking?) (fn-point (fnd fid)))
             *adl-point* (when (checking?) (binding [abi/*point* *adl-point*] (fn-point (fnd fid))))]
-  (if (or *cx-requirement* *in-requirement* *cx-partial-asked* (map? *cx-subst*))
-    (binding [*cx-requirement* false *in-requirement* false *cx-partial-asked* false *cx-subst* (if (map? *cx-subst*) false *cx-subst*)] (analyze-fn!* fid)) (analyze-fn!* fid)))))
+  (if (or *cx-quiet* *cx-requirement* *in-requirement* *cx-partial-asked* (map? *cx-subst*))
+    (binding [*on-refusal* (loud) *cx-quiet* nil *cx-requirement* false *in-requirement* false *cx-partial-asked* false *cx-subst* (if (map? *cx-subst*) false *cx-subst*)] (analyze-fn!* fid)) (analyze-fn!* fid)))))
 
 (defn- analyze-fn!*
   [fid]
