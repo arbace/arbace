@@ -364,14 +364,18 @@
                                                 (m/vmethods fi))
             :when (not= [name desc] [(:name sam) (:desc sam)])
             :when (not (bridge-keys [name desc]))
-            :let [all (keep #(m/impl-of % k) (cons fi markers))
-                  impls (filter #(= :default (:kind %)) all)
-                  owners (mapcat #(or (:owners %) [(:owner %)]) all)
-                  impl (first (filter (fn [i] (every? #(env/subclass? (:owner i) %) owners)) impls))
-                  ;; unrelated defaults, of one interface's supertypes or of the interfaces of an intersection (classes
-                  ;; compiled apart): the JVM's error; the first of them ran (java-throwable-1225)
-                  conflict (when (and (not impl) (seq all))
-                             (m/conflict-text name (distinct (mapcat (fn [x] (map first (m/iface-declarers x name desc))) (cons fi markers)))))
+            ;; the JVM's selection (JVMS 5.4.6) among all the interfaces' declarations: the most specific ones, one of them
+            ;; with a body; of classes compiled apart, several with one or the default declared again without one: the
+            ;; JVM's errors (java-throwable-1225: the first default of an intersection ran)
+            :let [ds (distinct (mapcat #(m/iface-declarers % name desc) (cons fi markers)))
+                  ;; a default of a jrt interface without its Go function is none, as impl-of's
+                  ds (filter (fn [[j abstract]] (or abstract (= j (:owner (m/impl-of j k))))) ds)
+                  top (remove (fn [[j]] (some (fn [[o]] (and (not= o j) (env/subclass? o j))) ds)) ds)
+                  bodies (map first (remove second top))
+                  impl (when (= 1 (count bodies)) (first bodies))
+                  fault (cond
+                          (next bodies) ['IncompatibleClassChangeError (m/conflict-text name (map first ds))]
+                          (and (not impl) (not-every? second ds)) ['AbstractMethodError (str "Method " fi "$$Lambda." name desc " is abstract")])
                   [mps mr] (t/parse-method-desc desc)
                   mpn (vec (for [i (range (count mps))] (symbol (str "p" i))))
                   base (nm/method-base name desc)]]
@@ -379,8 +383,8 @@
               (cond-> (vec (cons recv (map #(tag %1 (m/go-type pkg %2)) mpn mps)))
                 (not= "V" mr) (vary-meta assoc :tag (m/go-type pkg mr)))
               (cond
-                impl (apply list (m/class-sym pkg (:owner impl) (str "_" base)) 't mpn)
-                conflict (list 'panic (list (m/jrt-sym pkg "IncompatibleClassChangeError_New_String") (list (m/jrt-sym pkg "Str") conflict)))
+                impl (apply list (m/class-sym pkg impl (str "_" base)) 't mpn)
+                fault (list 'panic (list (m/jrt-sym pkg (str (first fault) "_New_String")) (list (m/jrt-sym pkg "Str") (second fault))))
                 :else (list 'panic (list (m/jrt-sym pkg "J2g_NotTranslated") (str "abstract " name desc))))))
       (remove nil?
       [(list 'go/method 'Ref (with-meta [recv] {:tag 'any}) (list 'when (list '== 't nil) (list 'return nil)) 't)

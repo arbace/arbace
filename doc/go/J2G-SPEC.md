@@ -1738,7 +1738,7 @@ first default without a word. `code/super-fault` gives `super.m()`, `I.super.m()
 by `J2g_Throw` once the arguments are evaluated; `out/adapter-forms` weighs all the declarers of the interfaces. `Outer.super.m()` of a default the
 outer class's superclass only inherits is that interface's function (`access/super-default`; it was refused, "an outer class's super call of
 Object.m"). A jrt class's method that is j2g's support function (Throwable's `printStackTrace(PrintStream)`) comes before an interface's default
-too: `m/impl-of`'s `:support`. The fixture test/j2g/unit/apart, java 26's answers.
+too: `m/impl-of`'s `:support`, and before a declaration without a body, which answered AbstractMethodError. The fixture test/j2g/unit/apart, java 26's answers.
 
 ### 5.5 Interfaces
 
