@@ -22,16 +22,15 @@ from the evaluator), *executable* (a program of its own on Linux, amd64 or arm64
 Go from C), *c2r* (Rust from C), *LLVM direct* and *composed* (IR to the flat dialect, or to C), *compiled* (managed languages to Go).
 An image leaves what it has no code for to the evaluator, so it has no limit of its own that changes an answer.
 
-## 1. The ten to know first
+## 1. The first to know
 
 All but the depth are **unchecked** or **other**: no message will tell you.
 
 | limit | who meets it | see |
 |---|---|---|
-| Rust programs that rustc refuses are taken: no lifetime check, no "type annotations needed" | Rust | §4 |
+| Some Rust programs that rustc refuses are taken: six kinds of wrong lifetime, no "type annotations needed" | Rust | §4 |
 | Some OCaml programs that ocamlc refuses are taken, most of them where it asks for an annotation | OCaml | §9 |
 | Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
-| Signed overflow wraps under `-ftrapv` | C, C++ | §2, §3 |
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
 | Two threads on one structure are not made safe | C to Rust | §2 |
 | On the current seed's evaluator a `char` is taken for a number, and a `^long` parameter converts what the JVM refuses | Clojure | §8 |
@@ -58,7 +57,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
 | the order of operands in an expression gcc rewrites first, by a rewrite our model lacks | other: an order C leaves open, the same on every road. The rewrites known are modelled. The last fresh random rows had 5 of 2,084 with products by constants and 2 of 2,178 of the other integer kinds in another order, 0 of 1,100 with pointers and casts; the seven are cured. A reader's 3,500 fresh rows after them had one, cured, and 1,200 of an earlier set four, of which three stay: a product by a factor that has a constant factor of its own, cut to a narrower type (`(f () * g - 4) * (8 - h * 4)`, gcc reads h first), and a sum of two scaled pointer differences with a condition in one, and `~(~g + (7 ^ f ()))` cut to a narrower type. Named and not modelled: more than 256 operands in one expression, a variable array's length in a function's parameter, the place of a compound assignment gcc reads twice (`p[f ()] += g`, f moving p). A `typeof` of a variably modified type may call its sizes once more than gcc: `typeof (*(int (*)[f ()]) 0) p, q`, `typedef typeof (int[f ()]) B, C`, and one with another such `typeof` inside a later declarator's size | c/SPEC §13.3 | test/core/diff/order_rest.py; test/c/run/order-rest.c, order-rest-shapes.c | user 12-24 |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
-| `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
+| `-ftrapv`: an overflow in an expression that gcc folds even at -O0 (`i + one - one`, `-(-m)`, `(i + one) * 0`, `(unsigned char) (i + one)`); a GNU vector's lanes, `abs` | other: ends by abort as the source says it, where gcc's code no longer has the operation; the lanes and `abs` are not checked, and gcc's answer to them is not measured. Every other signed `+`, `-`, `*` that overflows ends as gcc's (134) | c/SPEC §13.2 | none (what is checked: test/c/ftrapv/rows.tsv) | user 12-24 (the option) |
 | other undefined behaviour: uninitialized objects, bounds, races, `i++ + i++` | **unchecked**: ci's memory decides; the checked mode reports bad addresses | c/SPEC §13.2 | class `ub` | batch 12-22 |
 | arithmetic of two NaN constants in cgo and c2r | other: the default NaN, gcc gives the first operand's payload (ci gives gcc's) | §61 | none | built |
 
@@ -91,7 +90,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | executable | more than 48 MiB of code or 64 MiB of read-only data; a processor without SSE3 | refused, or stops at the start | pilot §29 | none | built |
 | executable | an overflowed stack | other: SIGSEGV with `si_addr` 0; the depth is `RLIMIT_STACK`'s, at most 8 MiB | pilot §29.1 | none | batch 12-22 |
 | cgo | an index out of a Go array's bounds, a loop past the end | other: Go panics | §14 | class `cgo-bounds` | user 12-16 |
-| cgo, c2r | a program that asks for the floating exceptions (`fetestexcept`, `fegetenv`, ...) | refused: "the program asks for the floating exceptions" | §12.4 | class `c2r-symbol` | asked (c2r keeps it) |
+| cgo, c2r | a program that asks for the floating exceptions (`fetestexcept`, `fegetenv`, ...) | refused: "the program asks for the floating exceptions" | §12.4 | class `c2r-symbol` | user 12-24 (c2r keeps it) |
 | cgo | `goto *` to a value that is no taken label | other: panics | §14 | class `cgo-goto-no-label` | batch 12-22 |
 | cgo | setjmp, some variable length arrays, thread-local objects and about 150 shapes more | none: the function is printed in its machine form, by name, and answers the same | §14.15 | test/core/kernel/cgo-census.edn | batch 12-22 |
 | c2r | `setjmp`: so Lua and every interpreter built on it | refused `c2r-setjmp` | §15.2, §61 | class `c2r-setjmp` | user (K2-Q4 (a)) |
@@ -103,7 +102,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | c2r | an alias of an object, a weak object, `.preinit_array`, `.ctors` | refused `c2r-symbol`, "not yet" | §15.15, §15.22 | test/core/kernel/c2r-ctor-refusals.c | user 12-21, built |
 | c2r | two threads on one structure | **unchecked**: Rust's rules for shared memory are not met | §15.27 | none | user 12-23 |
 | c2r | an object of thread storage (`_Thread_local`) | refused: "the object of thread storage" | §15.27 | test/core/kernel/c2r-tls-refusals.c | built |
-| c2r | a volatile member of a packed structure, misaligned | right as measured, not promised: one access by the pinned rustc on x86-64, as gcc's; Rust gives no promise of it | §12.11 | test/core/kernel/object-volatile-packed.c (the oracle tier) | asked |
+| c2r | a volatile member of a packed structure, misaligned | right as measured, not promised: one access by the pinned rustc on x86-64, as gcc's; Rust gives no promise of it | §12.11 | test/core/kernel/object-volatile-packed.c (the oracle tier) | user 12-24 (told: no wrong answer found) |
 | c2r | an address printed; the last bit of `cbrt`, the sign of `fmin(0, -0)` | other: Rust's own | §15.4 | class `c2r-address` | batch 12-22 |
 
 **The kernel's C** (c2r objects): as above, and the kernel profile has no heap, so `alloca` and variable length arrays are refused
@@ -119,7 +118,6 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| a wrong program, on the way to an executable | **unchecked**: neither road asks the front end's checker (arbace.repr.cpp.dg, the conformance tests'), only the generator refuses. Of 22 one-line programs g++ 15.2 and clang++ both refuse, 16 are built; the checker refuses 13 of the 16 | none | none | built (silent-left-1224; its wiring is cpp-checker-road-1224's) |
 | a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class template's specialization's alignment where the class is needed complete | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
 | the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
 | an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
@@ -129,7 +127,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | an overrider's other return type (`long f()` over `virtual int f()`) in a class template, an explicit specialization or a class local to a function template | **unchecked** in a build and by the checker; g++ and clang++ refuse it | doc/cpp/SPEC.md §15.1 | none | built |
 | `bin/repr-cpp check` refuses right programs: 8 of 136 samples without a header (37 of 139 on main `feb96a3116`); those with headers not counted again | a false error, loud; no build uses those diagnoses | doc/cpp/SPEC.md §15.1 | none | built |
 | an exception thrown out of a `noexcept` function | other: the function's objects made inside a `try` that does not take the exception are destroyed before `std::terminate`, as in clang's program; g++'s destroys only those of the functions below it | doc/llvm/LOWER.md §8 | class `uncaught-cleanups` | built |
-| `-ftrapv` | **unchecked**: our generator takes it and overflow wraps; `cppi check` leaves it out for both routes; `cppi run` gives it to clang, whose IR traps | doc/cpp/SPEC.md §15 | none | asked |
+| `-ftrapv` | our generator's code ends by abort (134), as g++'s; what gcc folds at -O0, vectors and `abs` as in C (§2). A GNU complex integer is refused, with the option or without; a program ours refuses and clang takes ends at clang's trap, not an abort | doc/cpp/SPEC.md §15.1, c/SPEC §13.2 | test/cpp/ftrapv/rows.tsv, refused.tsv | user 12-24 (the option) |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
 | a virtual call in a demanded constant; a member template of a member template's partial specialization, defined outside; template arguments of a class that holds a union or a pointer to a function; a template argument that reads a scalar through a reference, `il<cr>` of `const int &cr = ci;` | refused by name | §51 | none | built |
 | `[=] { (void)k; }` of a constant k captures it: the closure's size is 4; g++ and the standard say 1, clang++ 4 | other | §51 | none | built |
@@ -200,8 +198,8 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| lifetimes and borrows across regions: E0499, E0502, E0505, E0506, E0515, E0597 and ten more | **unchecked**: runs, and may read freed memory. A right program is not affected | §15.5 | test/rust/front/dup/refused-class.rs (what is refused) | asked |
-| types nothing tells (E0282, E0283), some imports, unused constants, the lints that deny | **unchecked**: taken | §15.5 | the same | asked |
+| lifetimes, six kinds: a loan that only a closure's result keeps, or that a closure's own body asks; a lifetime written inside a body (`let y: &'static i32 = x`, a turbofish, a cast); a projection that must outlive one, or hides one; one in a `fn` pointer's type; one in a trait object's arguments; what only a bound says (an opaque iterator's item). A coroutine's too | **unchecked**: runs, and may read freed memory. A right program is not affected. rustc's other lifetime errors are refused (E0499, E0502, E0505, E0506, E0515, E0597 and more), but for a loan whose types are not known | §15.5 | test/rust/front/dup/taken-loans.rs (what is taken), regions-refused-1.rs to -5 (what is refused) | user 12-24: checked in this goal |
+| types nothing tells (E0282, E0283), some imports, unused constants, the lints that deny | **unchecked**: taken | §15.5 | test/rust/front/dup/refused-class.rs (what is refused) | asked |
 | a panic out of an `extern "C"` function | the drops run, then 134, as rustc's program at opt-level 3; unoptimized, rustc's drops nothing in some callers (other) | pilot §34.8 | class `uncaught-cleanups` | asked |
 | inline assembly, SIMD intrinsics, `f16` and `f128`, C-variadic definitions | refused by name | doc/rust/EVAL.md | test/rust/divergences-lower.edn | batch 12-22 |
 | function pointers: `f == g`; `dbl as *const ()`; that of a `#[track_caller]` function in a constant; a constant that is `add::<K>` in a generic impl, a trait's default `Self::me`, a const fn's result; a constant `&dyn Tr` or `&'static VT = &VT { .. }`; a static `RawWakerVTable::new(..)` | refused by name in a run without a record, though right | doc/rust/FRONTEND-SURVEY.md, "a tuple constructor as a function pointer" | none | built |
@@ -272,7 +270,7 @@ Cures that are in the source and not yet in the seed hold on the compiled roads 
 |---|---|---|---|---|
 | a Character for a number, or a `^long`/`^double` parameter given another type | the evaluator of the current seed, and `eval` on it: converted, where the JVM throws ClassCastException; cured in the source (a new seed carries it) | §33.15 | known.edn `char-as-number`, `parameter-checked` | user 12-22: match the JVM |
 | a primitive hint on a fn of more than 4 arguments; a `try` in a primitive `loop` | other: taken; the JVM refuses both | §33.15 | known.edn `prims-over-4`, `jvm-try-branch` | built |
-| the current seed's evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other; cured in the source | §33.16 | known.edn (four ids) | asked (to tell) |
+| the current seed's evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other; cured in the source | §33.16 | known.edn (four ids) | user 12-24: match the JVM |
 | a method of a primitive signature the evaluator cannot set, of a deftype, a reify or a protocol | refused by name | §24, §33 | test/core/cljemit.edn | batch 12-22 |
 
 known.edn is test/core/clojure/cdiff/known.edn, 25 rows of 16 ids; among the others `line-a-long` is the core's `:line` as a Long where the JVM has an Integer.
@@ -284,7 +282,7 @@ known.edn is test/core/clojure/cdiff/known.edn, 25 rows of 16 ids; among the oth
 | OCaml | the typer takes 22 of the 1,331 wrong programs cut from OCaml's type tests (21 where a branch's equation asks for an annotation, "ambiguous"; pr9603), a conjunction no value meets, and a unit's own weak variables without an interface; a few right programs it refuses | **unchecked**: taken (none seen to crash or print a wrong value) | TYPER §36 | test/ocaml/typer-repros | built |
 | OCaml | effects on the evaluator run on oi's machine unless `CORE_OCAML_FIBERS` is set; a continuation never resumed | other: its fiber is never freed | §23.13 | bin/core-kernel ocaml-o24-sample | batch 12-22 |
 | OCaml, compiled | a unit not given as a file; a capture in a shape the target has no rule for | refused by name | §32.12 | test/core/kernel/managed-refused.edn | built |
-| Haskell | 128 of base's 241 modules have no recorded interface (`Text.Read`, `Data.Bool`, ...) | refused: "no interface for Text.Read" | none | none | asked |
+| Haskell | 128 of base's 241 modules have no recorded interface (`Text.Read`, `Data.Bool`, ...) | refused: "no interface for Text.Read" | none | none | user 12-24: recorded after the goal |
 | Haskell | `proc` (Arrows); a required type argument, `f :: forall a -> ..` (RequiredTypeArguments) | refused by name | none | none | built |
 | Haskell | `ApplicativeDo`: a `do` block whose statements GHC would rearrange into `<*>` and `join` | refused by name | none | none | built |
 | Haskell | `HasField` as a constraint a program writes, `getField @"x" r`; an own instance of it (`r.x`, `(.x)` run) | refused: "no interface for GHC.Records" | none | none | built |
@@ -354,7 +352,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | inline and module assembly, scalable vectors, `ifunc`, an alias of a variable, operand bundles with a meaning, prefix data | refused by class | §13.9, §57 | test/core/kernel/llvm-bundle.ll and kin | batch 12-22, built |
 | LLVM, both | another target's `va_list`; pointers or indexes that are not 64 bits; a triple other than x86_64 with no data layout | refused `target`, `datalayout` | §57 | test/core/kernel/llvm-real-refused, `llvm-as270-gep.ll` | built |
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |
-| evaluator, on LLVM's IR, so C++ and Rust | a loop without a call that waits for a signal's handler, `while (!flag) ;` of a volatile flag | **never ends**: no switch point on a branch between blocks, the handler never runs; native code ends it | c/SPEC §12.1 | none (test/cpp/codegen/volatile-reads.cpp, 60 s) | asked |
+| evaluator, on LLVM's IR, so C++ and Rust | a loop without a call that waits for a signal's handler, `while (!flag) ;` of a volatile flag | **never ends**: no switch point on a branch between blocks, the handler never runs; native code ends it | c/SPEC §12.1 | none (test/cpp/codegen/volatile-reads.cpp, 60 s) | being cured (12-25) |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
 | composed | the constrained intrinsics, `llvm.experimental.constrained.*` under `strictfp` (a rounding mode or an exception behaviour stated); none in the 5,218 pinned IR modules | refused `intrinsic` ("lower: llvm.experimental.constrained.fadd.f64"); lli runs them (a round.downward fadd gives its answer, exit 0) | §56 | none | built |
 | composed | `musttail`, which LangRef guarantees a tail call (30 files of the pinned IR modules) | other: lowered to a plain C call, so a deep recursion ends in a named fault, "cirun: fault: stack overflow", where lli runs 10^7 calls in constant stack (exit 0) | §56 | none | asked (to tell) |
@@ -380,7 +378,7 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 | riscv64: `jr t0` to a case that is also the place its own function was called from (a recursive function whose table leads to the place after its own call) | the jump is taken for the return it looks like; the next return stops, by name: "the return address is not the call's" (mach-riscv64-jr-self, 12 instructions in the function; rv64i ends with 2) | §44.6 | none | built |
 | riscv64: a coroutine's switch (ra and sp loaded from a saved context, then `ret`) | stops at the `ret`, by name: "the return address is not the call's" (riscv-ordinary-1225: coroutine, a generator resumed six times) | §44.6 | none | built |
 | riscv64: a handler that ends by its own `rt_sigreturn` (the restorer as x86's sa_restorer would be, riscv64 having none) | stops, by name: "rt_sigreturn, which here only a handler's return to its restorer makes" | §44.10 | none | built |
-| threads: a plain load or store | carries no x86 order; nothing shows it, as one thread runs at a time on the evaluator and in an image, and an executable refuses the program by name. Plain accesses side by side on arm64 do show it (measured 2026-12-24) | §44.11, §46.1 | the executable's refusal | asked (CRS23-A7-B5) |
+| threads: a plain load or store | carries no x86 order; nothing shows it, as one thread runs at a time on the evaluator and in an image, and an executable refuses the program by name. Plain accesses side by side on arm64 do show it (measured 2026-12-24) | §44.11, §46.1 | the executable's refusal | user 12-24 (told: no wrong answer found; CRS23-A7-B5) |
 | a value the manual leaves undefined that the program reads (`OF` after a shift, a register after a system call) | stops: "is read, and has no defined value" | §46.8 | test/core/kernel/mach-amd64-undef-asks.s and kin | built |
 | `fork`, a clone of the process, `clone3`; a system call outside the list | stops: "a clone of the process: ci runs one", "a system call this judge does not pass on" | §44.7, §44.11 | test/core/kernel/mach-arm64-clonenum.s | built |
 | a function that changes to another stack by hand and returns there (a coroutine in assembly) | stops: "the return address is not the call's" | §44.14 | none | not ruled |
@@ -442,15 +440,14 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
   resources always has a catch of Throwable around the body. Held by FxVarRef, FxWithRes and the control `variable-arity` of
   `bin/j2g-check order-interp`;
 - MLIR: "a memref of memrefs", "an encoding of more than 16 levels" and about 40 more, each under a class the SPEC has;
-- OCaml's typer and Haskell's missing interfaces: the two rows marked asked in §9 stand in no SPEC.
+- OCaml's typer (now TYPER §36) and Haskell's missing interfaces (§9), in no SPEC section.
 
 ### Two places that disagree
 
 - §44.10 against §44.9 and §44.11, on threads: corrected, above.
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
-- The journal's batch confirmations against five rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
-  uncaught exception, x86's order): put to the user on 2026-12-24 (16:05 UTC): the first, second and fourth are to be built, and for
-  the other two no wrong answer was found (doc/JOURNAL.md, "The user's rulings of 16:05 UTC").
-  The fourth is built (§3), its row gone.
-  The second is built (c/SPEC §13.2), its row gone.
+- The journal's batch confirmations against five rows then marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
+  uncaught exception, x86's order): put to the user on 2026-12-24 (16:05 UTC). The first, second and fourth were to be built, and
+  are: `-ftrapv` (c/SPEC §13.2; what stays of it, §2 and §3), the 32-bit parameter (c/SPEC §13.2) and the uncaught exception (§3),
+  the rows of the last two gone. For the other two no wrong answer was found (doc/JOURNAL.md, "The user's rulings of 16:05 UTC").
