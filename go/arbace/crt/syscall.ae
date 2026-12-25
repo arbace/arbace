@@ -3340,20 +3340,26 @@ the flags were not read).
     (return (- eINVAL)))
 
   (let [name (.CString (.-M s) p)
-      (values path e) (.resolve s dirfd name)]
+      (values path e) (.resolve s dirfd name)
+      ^{:tag (* os/File)} pf nil]
     (when (and (== name "") (!= dirfd sysAtFDCWD))
       (let [of (.get s dirfd)]
         (when (== of nil)
           (return (- eBADF)))
 
         (when (.-link of)
+          (set! pf (.-pf of))
           (set! (values path e) (values (.-path of) 0)))))
 
     (when (!= e 0)
       (return e))
 
     (let [tmp (make (slice byte) (min (conv uint64 (conv int32 size)) (<< 1 16)))
-        (values k err) (syscall/Readlink path tmp)]
+          ^int k 0
+          ^error err (zero error)]
+      (if (!= pf nil)
+        (set! (values k err) (hostReadlinkFd pf tmp))
+        (set! (values k err) (syscall/Readlink path tmp)))
       (when (!= err nil)
         (return (eno err)))
 
@@ -3703,7 +3709,7 @@ as timeval_valid (EINVAL), armed, and the old one written (its value the time le
 (go/method waitRound "waitRound is one turn of a wait for a signal (pause, sigsuspend, sigtimedwait; to deadline when timed): with several threads
 the thread blocks until Interrupt or its deadline; with one, a real wait to the deadline or ITIMER_REAL's expiry (a child alive:
 10 ms at most). A wait nothing can end is the deadlock fault (SIGABRT, 134): one thread, no deadline, no timer armed, no child;
-several, the scheduler's.
+several, the scheduler's. Named limit: Linux waits on, for a signal from outside the program, which crt never sees.
 " [^{:tag (* Sys)} s ^bool timed ^time/Time deadline]
   (if (.threaded s)
     (let [cur (.-Cur (.-Sched s))]
@@ -3717,7 +3723,8 @@ several, the scheduler's.
     (let [armed (not (.IsZero (.-itEnd s)))
           ^time/Duration d (* 10 time/Millisecond)]
       (when (and (not timed) (not armed) (== (len (.-procs s)) 0))
-        (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)"))))
+        ;; the program's end by name: bare, Syscall's recovery made it the call's EFAULT (crt-wait-forever-1224)
+        (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg "deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)")))))
       (when timed
         (set! d (time/Until deadline)))
       (when (and armed (or (not timed) (.Before (.-itEnd s) deadline)))
@@ -4233,13 +4240,15 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
         (.putStat s buf nil)
         (return 0))
 
-      ;; queue 309: an O_PATH descriptor's file by its path (a symlink's own, O_NOFOLLOW's)
+      ;; queue 309: an O_PATH descriptor's file (a symlink's own, O_NOFOLLOW's): the host's descriptor's, which a removed name keeps
+      ;; (crt-wait-forever-1224), by its path where the host has none
       (when (.-opath of)
         (let [^os/FileInfo fi (zero os/FileInfo)
               ^error err (zero error)]
-          (if (.-link of)
-            (set! (values fi err) (os/Lstat (.-path of)))
-            (set! (values fi err) (os/Stat (.-path of))))
+          (cond
+            (!= (.-pf of) nil) (set! (values fi err) (.Stat (.-pf of)))
+            (.-link of) (set! (values fi err) (os/Lstat (.-path of)))
+            :else (set! (values fi err) (os/Stat (.-path of))))
           (when (!= err nil)
             (return (eno err)))
 
