@@ -2956,8 +2956,20 @@ crt's `Again` and `WriteBack` are gone.
   program whose header states `# lockstep: none (WHY)` has no lockstep row.
 - **Programs**: `linux-host-map.s` of each machine (a64i's and rv64i's with a child that stores and is killed), its control EMU_INJECT=private
   (the mapping made MAP_PRIVATE: step 7), which took the place of `eio`'s in linux-shared-end.s (step 5).
-- **Left** (doc/core/LIMITS.md): another process that shortens the file ends the run by Go's fault, as crt's; atomic instructions of two
-  processes on one mapping are not atomic between them, and a futex is not woken by another process.
+- **Left** (doc/core/LIMITS.md): another process that shortens the file ends the run by Go's fault, as crt's, and a futex is not woken by
+  another process. Atomic instructions of two processes on one mapping lost updates without a word: next section.
+
+## As built: emu-shared-atomics-1225 (2026-12-25; branch `emu-shared-atomics-1225`, from `emu-host-map-1225`): atomics between processes
+
+Two children adding 1 to one word of a shared file mapping 300,000 times each left about 400,000 of 600,000: a64i's and rv64i's atomic
+instructions were a load and a store, atomic among the threads of one process, which run in turn. emu's `AS.Swap` stores a value if the bytes an
+instruction read are still there, on a shared file mapping by the host's compare-and-swap of the aligned 8 bytes that hold them.
+
+- LSE's operations, `casp` of two words and the AMOs compute as before and start again when another process's store came between; `stxr`, `stxp`
+  of two words and `sc` compare with the value their load read (`exclVal`, `resVal`) and answer 1 when it is gone. Values, not stores, are
+  compared: ABA passes, as in every emulation by a compare-and-swap. Other memory keeps its road (`AS.files`, `Mem.FileAt`).
+- `linux-shared-atomic.s` of both machines; its control EMU_INJECT=torn, the load and the store again: step 4.
+- Not so: 16-byte atomics (Go has no such compare-and-swap) and x86i's.
 
 ## As built: queue 311 (2026-11-15; branch `311-asm-emu-uname-mmap-signals`, from eb933b551; review 306's findings 5-7, the Mac VM)
 
