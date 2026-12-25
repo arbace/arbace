@@ -2886,7 +2886,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
   (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
-  armed and no child; several, the scheduler's), and with a child it waits on. `wait4`
+  armed and no child; several, the scheduler's; wait-forever-run: until crt-wait-forever-1224 the call answered `EFAULT` and the program ran on),
+  where Linux waits for a signal from outside, and with a child it waits on. `wait4`
   without `WNOHANG` waits for the host's wait on a goroutine of its own, as a pipe's read does: the other threads run, a
   signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made again), the host's wait kept for the restarted
   call, and `wait4(-1)` waits for whichever child ends first, as do_wait does, the eldest of those already ended, as do_wait

@@ -5564,6 +5564,14 @@ extracted CPython. On 2026-12-23 no step ran 29 of them. Run again, six failed: 
 `java/runner` fails seven of its ten fixtures on stage 0 ("not an object of a class made at run time") and passes all ten on a gate's build of 5259424ce3
 (2026-12-20), so its weekly step runs it on the gate's executable.
 
+**The builds' keys** (branch `gate-steps-keys-1223`: it moves every executable's key by its files' own bytes, so it lands just before a run that
+builds anyway). `J2G_CORE=all bin/arbace-go --gate-build` by hand kept its executable at the key the next gate takes: `gate_key` hashes files, and
+the switch was in none of them. Now the one who builds asks `arbace_switched` (`bin/lib/version.bash`) for the key: the plain one when no switch is set, a hash with
+the switches' values otherwise. The one who looks an executable up asks for the plain key as before, and so never takes one built under a switch. Seven places keep a
+build: the gate's build, its cover build, the fixpoint's G1, javac's tool twice, a program, the compiled namespaces (c2j's switches alone, since j2g's do not reach them).
+`first_env_vars` is the same list now, `J2G_CORE` in it. javac's tool's key also gets `arbace_core_key`, which only `gate_key` held. The kept classes of j2g
+(`ARBACE_J2G_CLASSES`, off by default) are not used under `J2G_CORE` or `J2G_SOURCES`, which their keys do not name. `switches-test` holds the lists to the 138 names the build's code reads.
+
 Tests: `test/gate/steps-test.bash` runs the whole `bin/gate` in a made-up repository (its own store, Go root and table, stand-ins for the
 builds), a control for each refusal above, and mutants of `bin/gate`, each caught by its control. `test/bin/switches-test.bash`, the full gate's step
 `switches`, holds the written list, with the declared names, to every name the steps' commands use, bin/ requires and the gate exports.
@@ -5584,3 +5592,22 @@ exceptions with their reasons in `test/gate/test-inputs-exceptions.edn`. On its 
 (`jdk/`), `pipefail-grep-llvm-rust` (`bin/lib/core/named.bash`), `repr-clojure` (`bin/lib/arbace2026.bash`), `c2j-tests` (`go/arbace/jrt/`,
 `test/core/c2j-core.edn`), `java-runner` (`bin/lib/repr-java/host.bash`, `bin/lib/java26.bash`); `gate-tests` lacked `test/core/bound/` and
 `test/diffcheck/known.edn`. `bin/go-whim test`, which no step ran, is `test/gate/go-whim-test.bash`.
+
+## As built: the planner follows `source` (branch `planner-source-1224`, 2026-12-24; as recommended, not the user's ruling)
+
+A step's key held the files its `:inputs` name, not what its scripts source: a shared library no input named changed under
+an old pass (by plans before and after a changed line, `bin/lib/atomic-build.bash` left 590 of 697 such steps unmoved;
+fail-open-4-1224). Now every step's key also takes in the files its shell scripts source, transitively (`test/gate/sourced.ae`,
+read by the planner and by `bin/gate --audit`), as `file` lines, so `--why` names the library that changed.
+
+- Read from the text: a path written out (after `$root` or another variable), one beside the script (`$(dirname ...)`,
+  `${BASH_SOURCE%/*}`), one through a variable or a `for` loop of the same file, a written directory with an unknown name.
+- Anything else must be listed in `test/gate/source-judged.edn`, with its reason and what it does source, else the plan is
+  refused by script, argument and step. 36 were judged when the rule came, 34 of them in tests.
+- `bin/lib/gate-run.bash` and `bin/lib/gate-cache.bash` are left to the epoch, as before.
+- Not seen: a script run (not sourced) as a program of its own is still the inputs' business, and `bin/gate --audit`'s.
+- Cost: about 2 s of a plan's time on a loaded host (`--full`, 567 checks, load 60 of 64 CPUs).
+- **The price.** A change to `bin/lib/root-guard.bash` or `tmpdir.bash` now makes all 567 checks of a `--full` plan run
+  again, `host.bash` 566, `tools.bash` 565. From the cut (2026-12-14) to 2026-12-24 `git log` has 4 commits of
+  `tmpdir.bash`, 2 of `tools.bash`, 1 each of `host.bash` and `root-guard.bash` (the trim's own commit among them);
+  of the other shared libraries `version.bash` 16, `program.bash` 7, `atomic-build.bash` 3.

@@ -366,7 +366,11 @@ and 1 up then (hostStd).
             (continue))
           (set! (.-f of) f))
         (!= (bit-and fl oPath) 0)
-        (set! (.-opath of) true)
+        (do
+          (syscall/CloseOnExec n)
+          (set! (values (.-opath of) (.-pf of)) (values true (os/NewFile (conv uintptr n) path)))
+          (when [(values fi err) (.Stat (.-pf of))] (== err nil) ; O_NOFOLLOW's: the link itself (crt-wait-forever-1224)
+            (set! (.-link of) (!= (bit-and (.Mode fi) os/ModeSymlink) 0))))
         :else
         (do
           (syscall/CloseOnExec n) ; a child process has it by hostStart's list, only when the program leaves it open
@@ -381,6 +385,31 @@ and 1 up then (hostStd).
     (case [(and (!= (.-wr of) nil) (== (.-wr of) (.-Stdout s)))] (return (aget (.-StdFiles s) 1)))
     (case [(and (!= (.-wr of) nil) (== (.-wr of) (.-Stderr s)))] (return (aget (.-StdFiles s) 2))))
   (return nil))
+
+(go/method childFiles "childFiles is the descriptors that are not close-on-exec as the host's files, by number (nil: a hole or a description with no host
+file), for the process an execve starts. The child shares the descriptions: their host O_NONBLOCK the program's, as on Linux (F4); an O_PATH
+descriptor's is the host's own (emu-signals-1224: the image had none).
+" ^{:tag (slice (* os/File))} [^{:tag (* Sys)} s]
+  (let [n 0
+        out (make (map int (* os/File)))]
+    ;; only the descriptors a host file stands for count: one without (crt's own, the machine's eventfd and epoll numbers) would
+    ;; make the host's list as long as its number
+    (range [fd e (.-fds s)]
+      (when (not (.-cloexec e))
+        (let [of (.-of e)
+              f (.hostFile s of)]
+          (if (.-opath of)
+            (set! f (.-pf of))
+            (when (and (!= f nil) (not (.-dir of)))
+              (hostNonblock f (!= (bit-and (.-flags of) oNonblock) 0))))
+          (when (!= f nil)
+            (aset out fd f)
+            (when (>= fd n)
+              (set! n (+ fd 1)))))))
+    (let [files (make (slice (* os/File)) n)]
+      (range [fd f out]
+        (aset files fd f))
+      (return files))))
 
 (go/type flusher (interface (Flush ^error [])))
 
@@ -409,17 +438,8 @@ and 1 up then (hostStd).
         (when (or (.IsDir fi) (== (bit-and (.Mode fi) 0111) 0))
           (return (- 13))))
       (set! exe (.resolveHost s path)))
-    (let [n 0]
-      (range [fd e (.-fds s)]
-        (when (and (not (.-cloexec e)) (>= fd n))
-          (set! n (+ fd 1))))
-      (let [files (make (slice (* os/File)) n)]
-        (range [fd e (.-fds s)]
-          (when (not (.-cloexec e))
-            (aset files fd (.hostFile s (.-of e)))
-            ;; the child shares the description: its host O_NONBLOCK the program's, as on Linux (F4)
-            (when (and (!= (aget files fd) nil) (not (.-dir (.-of e))))
-              (hostNonblock (aget files fd) (!= (bit-and (.-flags (.-of e)) oNonblock) 0)))))
+    (let [files (.childFiles s)]
+      (do
         (when [(values f ok) (assert flusher (.-Stdout s))] ok
           (.Flush f))
         (when [(values f ok) (assert flusher (.-Stderr s))] ok
@@ -437,16 +457,8 @@ and 1 up then (hostStd).
 
 (go/method ExecFiles "ExecFiles is the descriptors that are not close-on-exec as the host's files, by number (nil: a hole or a description
 with no host file), for a child process's execve (RV9+: rv64i's and a64i's, emu's Procs); the standard streams flushed first.\n" ^{:tag (slice (* os/File))} [^{:tag (* Sys)} s]
-  (let [n 0]
-    ;; only the descriptors a host file stands for count: one without (crt's own, the machine's eventfd and epoll numbers) would
-    ;; make the host's list as long as its number
-    (range [fd e (.-fds s)]
-      (when (and (not (.-cloexec e)) (>= fd n) (!= (.hostFile s (.-of e)) nil))
-        (set! n (+ fd 1))))
-    (let [files (make (slice (* os/File)) n)]
-      (range [fd e (.-fds s)]
-        (when (and (not (.-cloexec e)) (< fd n))
-          (aset files fd (.hostFile s (.-of e)))))
+  (let [files (.childFiles s)]
+    (do
       (when [(values f ok) (assert flusher (.-Stdout s))] ok
         (.Flush f))
       (when [(values f ok) (assert flusher (.-Stderr s))] ok
