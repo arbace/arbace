@@ -356,4 +356,5 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
 - The journal's batch confirmations against five rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
-  uncaught exception, x86's order): the batch covers them by its words, and no one put them to the user singly. Open.
+  uncaught exception, x86's order): put to the user on 2026-12-24 (16:05 UTC): the first, second and fourth are to be built, and for
+  the other two no wrong answer was found (doc/JOURNAL.md, "The user's rulings of 16:05 UTC").
