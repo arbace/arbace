@@ -9747,10 +9747,16 @@ as a shim (build_ctor), instantiated where it is used. Ours had that shim for a 
   functions take their facts by the instance's type (mono/instance-key), the text only where no type is told; a closure's upvars are at its
   item's arguments for its drop too. A run with rustc's record keeps rustc's texts, two instances of one body's name there the record's. Fault
   rf-callee-text (t61); t59, t60. Not ruled: the suffix, which no text of rustc's has; it is seen in the run's lines alone.
+- A type hidden behind `impl Trait` kept its function's const parameters (passes/subst-map replaced types and lifetimes only): `mk::<3>(1)(c)` of
+  `fn mk<const K: i32>(a: i32) -> impl Fn(i32) -> i32` called a closure of no instance, without a body, and the program aborted (a1dc's finding).
+  Fault rf-hidden-const (t63); t62.
+- A closure that captures a value of a type hidden behind `impl Trait` (`let g = mk(a); move |x| g(x)`) was refused by name, "no layout for": the
+  captures' types were not revealed as the body's locals are. Fault rf-opaque-capture (t64); t62's `both`.
 
-The judge: t53, fifteen checks, t56, eleven, t59, fourteen, and t60, ten, each check its own status; rustc 1.99.1's programs end in 0 (t53's at -O0 and at -O3).
+The judge: t53, fifteen checks, t56, eleven, t59, fourteen, t60, ten, and t62, fifteen, each check its own status; rustc 1.99.1's programs end in 0 (t53's at -O0 and at -O3).
 
-Refused by name although right: doc/core/LIMITS.md §4's row of function pointers (a1dc's programs). A static that reads another (`static X: &&i32 = &V;`) too.
+Refused by name although right: doc/core/LIMITS.md §4's row of function pointers (a1dc's programs). A static that reads another (`static X: &&i32 = &V;`) too. And an inline
+const in a generic function (acd00 and a1dc; older).
 
 Left: a run with rustc's record adds the constructors' shims, but neither follows the constants' pointers nor stops for one without a body.
 
