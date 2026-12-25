@@ -1,0 +1,2 @@
+// cpp-lookup-late-1225: names and argument-dependent lookup see what is declared before the place that asks; refused before
+struct D {}; template <class V, int I> concept C = requires(V v) { h(v); }; static_assert(!C<D, 1>); struct Q { static_assert(!C<Q, 4>); }; constexpr bool b = C<D, 1>; static_assert(!b); void h(D); int gx = 5; namespace M { constexpr int e = 1; const int *p = &e; int y = gx; void *gx; }

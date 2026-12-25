@@ -310,6 +310,9 @@
   e)
 
 (def ^:dynamic *cutoff* Long/MAX_VALUE)
+;; cpp-lookup-late-1225, the checker: the place argument-dependent lookup sees declarations up to, adl-cutoff, where the code generator has
+;; abi/*point*, which the checker leaves unset in the bodies and initializers (a class's completeness hangs on it); nil: the end of the unit
+(def ^:dynamic *adl-point* nil)
 (def drop-count
   "cpp-s8: the header declarations dropped so far (each drop counted, a later round's success not subtracted): a
   provisional instance's test of whether a member of its definition was dropped (template.ae's declare-instance!)."
@@ -8537,11 +8540,11 @@
   `sc`: its own place; a template's, none, but a constant's the one that asks for its value (cpp-lookup-late-1225), as g++ and clang++."
   [v sc]
   (let [init (:init v)]
-    (cond (or (checking?) (not (map? init))) nil
+    (cond (not (map? init)) nil
           (or (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
               ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
               (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
-          (when (or (:constexpr v) (and (map? (:ty v)) (:c (:ty v)))) abi/*point*)
+          (when (or (:constexpr v) (and (map? (:ty v)) (:c (:ty v)))) (if (checking?) *adl-point* abi/*point*))
           :else (:_b init))))
 
 (defn- var-const-int
@@ -8574,7 +8577,8 @@
                        ;; (cpp-loud-1224: at the variable's own place, whoever asks first, as global-init: `constexpr int kc = f((K *)0);`,
                        ;; read in a function after K's definition before it was initialized, had been f's answer for the complete K)
                        abi/*point* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) abi/*point*
-                                       (init-point v (or (:def-scope v) (:scope v))))]
+                                       (init-point v (or (:def-scope v) (:scope v))))
+                       *adl-point* (when (checking?) (if (or (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) *adl-point* (init-point v (or (:def-scope v) (:scope v)))))]
                 (if-not inst-member?
                   (const-int (or (:def-scope v) *root*) (:init v) (:ty v) (:init-style v))
                   (try (const-int (or (:def-scope v) *root*) (:init v) (:ty v) (:init-style v))
@@ -14367,6 +14371,10 @@
                                             (throw x))
                                         (throw x))))))
                      #(init-for (nth ps i) (binding [*cutoff* Long/MAX_VALUE abi/*point* (cond (or (checking?) (:tinst f) (:lambda (some-> (:cls f) abi/cls-peek))) abi/*point* (:cls f) (let [k (class-context-point (:cls f))] (if (= ::instance k) abi/*point* k)) :else (:_b d))
+                                                        *adl-point* (when (checking?)
+                                                                      (cond (or (:tinst f) (:lambda (some-> (:cls f) abi/cls-peek))) *adl-point*
+                                                                            (:cls f) (let [k (class-context-point (:cls f))] (if (= ::instance k) *adl-point* k))
+                                                                            :else (:_b d)))
                                                         *cx-no-imm* (if own *cx-no-imm* true) *cx-at-override* (if own at *cx-at-override*)]
                                            ;; (cpp-def, the checker: an error of the default argument's own expression is GCC's at the
                                            ;; default argument, in the declaration, not at the call that uses it ([dcl.fct.default]/5:
@@ -19147,7 +19155,7 @@
   instantiated body's, analyzed later, is the end of the unit, as g++ and clang++ (a function declared after `int f() { return h(D{}, 1); }` had
   been chosen in it, silently)."
   []
-  (if-let [p abi/*point*] (long p) Long/MAX_VALUE))
+  (if-let [p (if (checking?) *adl-point* abi/*point*)] (long p) Long/MAX_VALUE))
 
 (defn- adl-fns
   "The functions named `nm` that argument-dependent lookup finds for the arguments `args` ([basic.lookup.argdep])."
@@ -22412,7 +22420,7 @@
   ;; (cpp-lookup-late-1225, the code generator: a name of an expression means what was declared before it, [basic.lookup.unqual]/2, in a
   ;; template too, [temp.nondep]: `int a = h(1);` between h(long) and h(int) had called h(int). What argument-dependent lookup finds in a
   ;; template it finds by its own place, adl-cutoff)
-  (if-let [b (when (and (= Long/MAX_VALUE (long *cutoff*)) (not (checking?))) (:_b n))]
+  (if-let [b (when (= Long/MAX_VALUE (long *cutoff*)) (:_b n))]
     (binding [*cutoff* (long b)] (analyze-at ctx n))
     (analyze-at ctx n)))
 
@@ -25759,7 +25767,7 @@
                                                (when (and (= "codegen: static assertion failed" (.getMessage x))
                                                           (or one-line (not (identical? d (:cx/node (ex-data x))))))
                                                  (throw x))))))
-                                    (binding [abi/*point* (cx-body-point ctx d)] (check-static-assert! ctx d))))
+                                    (let [p (cx-body-point ctx d)] (binding [abi/*point* p *adl-point* p] (check-static-assert! ctx d)))))
                                   {:s :null})
            (fail :decl "local declaration " (:kind d)))))))
 
@@ -27019,7 +27027,8 @@
                                                (if (:lambda c)
                                                  (or (last (for [[k g] (:path c) :when (and (= :local k) (not= "operator()" (:name g)))] {:name (:name g)})) {})
                                                  {:name (:name f)})))
-            abi/*point* (when-not (checking?) (fn-point (fnd fid)))]
+            abi/*point* (when-not (checking?) (fn-point (fnd fid)))
+            *adl-point* (when (checking?) (binding [abi/*point* *adl-point*] (fn-point (fnd fid))))]
   (if (or *cx-requirement* *in-requirement* *cx-partial-asked* (map? *cx-subst*))
     (binding [*cx-requirement* false *in-requirement* false *cx-partial-asked* false *cx-subst* (if (map? *cx-subst*) false *cx-subst*)] (analyze-fn!* fid)) (analyze-fn!* fid)))))
 
@@ -28525,7 +28534,7 @@
       (fail :type "auto deduced from a copy-list-initialization (std::initializer_list<E>)"))
     (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom [])) *asker-fn* (when-not (checking?) {})
               ;; (cpp-late-init-1224: at the declaration's own place, a static member's in the class too; a template's: none)
-              abi/*point* (init-point v sc)]
+              abi/*point* (when-not (checking?) (init-point v sc)) *adl-point* (when (checking?) (init-point v sc))]
       (let [i (cond
                 (nil? init) (init-for (:ty v) nil ctx :value)
                 :else (decl-init ctx vid (assoc (or (:node v) {}) :init (:init-style v) :inner [init] :kind "VarDecl")))
@@ -29092,6 +29101,7 @@ protected:
                                      (try (binding [*cx-sassert-at* (when-not (:member id) (:_b (:node id)))
                                                     ;; (cpp-checker-road-1224: a class completed later incomplete there, its size in a deduction too)
                                                     abi/*point* (when-not (:targs (some-> (:cls (:scope id)) abi/cls-peek)) (:_b (:node id)))
+                                                    *adl-point* (when-not (:targs (some-> (:cls (:scope id)) abi/cls-peek)) (:_b (:node id)))
                                                     ;; (cpp-native-ordinary-1225: and in a specialization, which has no place, the classes it is within, as
                                                     ;; the generator: `static_assert(!Complete<S>)` in S was refused)
                                                     abi/*unfinished* (if (:member id) (second (sassert-place {:sassert-member true :cls (:cls (:scope id)) :scope (:scope id)} (:node id))) #{})
