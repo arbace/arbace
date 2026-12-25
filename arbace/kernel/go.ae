@@ -154,6 +154,7 @@
 (def ^:dynamic *nodes* nil)
 (def ^:dynamic *alines* "Each node's [LINE PARENT-FORM] (IdentityHashMap node -> pair)." nil)
 (def ^:dynamic *line* nil)
+(def ^:dynamic *let-line* "The line of the let whose binding pair is lowered (its pair's own line *line*), else nil." nil)
 (def ^:dynamic *parent* "The form whose operands are lowered (a literal is told by it)." nil)
 (def ^:dynamic *cur* "[FORM VIEW] of the expression lowered." nil)
 (declare ^:dynamic *used*)
@@ -227,7 +228,12 @@
                            (refuse :typed "an element's store whose index and value are one literal, its value's view not one at line "
                                    *line* ": " (pr-str f)))))
               vs (if (seq byp) (vals byp) rest-vs)
-              at (if (seq byp) (filter #(= *line* (first (.get ^IdentityHashMap *alines* (:outer %)))) vs) (rest-line *line*))
+              ;; a binding pair of a let of several lines (consecutive var lines, a var block): its own line's, else the let's,
+              ;; whose line the checker's nodes of a block's specs take (core-go-locals-1225)
+              at (let [on (fn [ln] (filter #(= ln (first (.get ^IdentityHashMap *alines* (:outer %)))) vs))]
+                   (if (seq byp)
+                     (let [a (on *line*)] (if (and (empty? a) *let-line*) (on *let-line*) a))
+                     (or (rest-line *line*) (when *let-line* (rest-line *let-line*)))))
               vs (if (seq at) at vs)
               ;; the same value twice among one parent's operands (Int64{0, 0}): the checker's in order, the first not lowered yet
               ;; none by its parent (a statement the checker keeps no form of: return n, true, true; x, y = 0, 0), the line's
@@ -916,6 +922,13 @@
 
 (defn- clause? [x] (and (seq? x) (#{"case" "default"} (hname x))))
 
+(defn- pair-line
+  "A let's binding pair's own line: its target's (a name's :name-pos, the first of (values ...)'s), else the let's. Consecutive
+  var lines are one let of the forms; each line's literals are the checker's of that line (core-go-locals-1225)."
+  [tg f]
+  (let [p (fn [x] (when (iobj? x) (first (:name-pos (:go/pos (meta x))))))]
+    (or (p tg) (when (and (seq? tg) (= 'values (first tg))) (p (second tg))) (line-of f))))
+
 (defn- bind-pair
   "A binding pair TARGET INIT (a let's, an init statement's): [OPS ENV], one operation a target (place.cell a new variable,
   place.cell-set an ^:assign one, core.nop _), the first with :bind, the pair's surface (INIT's values core.go/v K)."
@@ -1305,7 +1318,7 @@
                             li {:n (count pairs) :meta (enc (meta f)) :vmeta (enc (meta v)) :head (enc (first f))}
                             [ops en] (if (empty? pairs)
                                        [(conj acc (mk-op [] 'core.nop [] {:let li})) env]
-                                       (reduce (fn [[acc en] [i [tg init]]] (let [[o e2] (binding [*line* (line-of f)] (bind-pair en tg init (when (zero? i) li)))] [(into acc o) e2]))
+                                       (reduce (fn [[acc en] [i [tg init]]] (let [[o e2] (binding [*line* (pair-line tg f) *let-line* (line-of f)] (bind-pair en tg init (when (zero? i) li)))] [(into acc o) e2]))
                                                [acc env] (map-indexed vector pairs)))]
                         (when (odd? (count v)) (refuse :shape "a let of an odd binding vector"))
                         (into ops (lower-stmts en (drop 2 f) ctx))))

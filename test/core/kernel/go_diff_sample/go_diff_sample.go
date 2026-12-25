@@ -1,7 +1,7 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
 // nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225, core-go-locals-1225):
-// for-ever, errors-as, two-types, index-value, local-names; go-ordinary-2-1225: shadow-true.
+// for-ever, errors-as, two-types, index-value, local-names, var-lines; go-ordinary-2-1225: shadow-true.
 package main
 
 import (
@@ -192,6 +192,7 @@ func main() {
 	localNames()
 	localIfaces()
 	shadowTrue()
+	varLines()
 }
 
 // a loop of no condition (for { }), its true the reader's, which no node of the checker's keys: the view of another literal true
@@ -375,4 +376,28 @@ func shadowTrue() {
 		fmt.Println(true)
 	}
 	fmt.Println(true)
+}
+
+// one literal in consecutive var lines of two types, the same literal earlier in the function (the lines one let of the
+// forms), beside := lines and a var block of typed constants
+type small int8
+
+func varLines() {
+	var x any
+	x = 1
+	var v, w any = 1, 1
+	var c, d small = 1, 1
+	fmt.Printf("%T %T %T %T %T\n", x, v, w, c, d)
+	k1, k2 := 1, 1
+	var k3, k4 float64 = 1, 1
+	k5, k6 := any(1), int8(1)
+	fmt.Printf("%T %T %T %T %T %T\n", k1, k2, k3, k4, k5, k6)
+	const one = 1
+	var (
+		a1 int16 = one
+		b1 any   = one
+		c1 small = 1
+		d1       = 1
+	)
+	fmt.Printf("%T %T %T %T %v\n", a1, b1, c1, d1, a1+int16(c1))
 }
