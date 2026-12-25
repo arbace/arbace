@@ -4154,7 +4154,8 @@
                           (enter! ps (:name pn) {:e :var :id id})))
                       (recur (inc i) (inc j)))))))
           (doseq [[i pn] (map-indexed vector pns) :when (:name pn)]
-            (when-let [t (try (resolve-type rs (get-in pn [:type :qualType])) (catch arbace.lang.ExceptionInfo _ nil))]
+            ;; (cpp-lookup-late-1225, the code generator: an earlier parameter named in a later one's type)
+            (when-let [t (try (resolve-type (if (checking?) rs ps) (get-in pn [:type :qualType])) (catch arbace.lang.ExceptionInfo _ nil))]
               (let [id (next-id)]
                 (swap! *vars* assoc id {:id id :name (:name pn) :ty t :storage :param :fpi i})
                 (enter! ps (:name pn) {:e :var :id id})))))
@@ -21444,11 +21445,14 @@
                                  [(conj out p) packs])))
                            [[] []] (param-nodes md))
         _ (when (some #(re-find #"\bauto\b" (get-in % [:type :qualType] "")) pn) (fail :generic-lambda "a generic lambda"))
-        ps (mapv #(or (:_pty %) (resolve-type (:scope ctx) (get-in % [:type :qualType]))) pn)
         qt (get-in md [:type :qualType])
+        ;; (cpp-lookup-late-1225, the code generator: a parameter's or the trailing return type's decltype names the parameters before it,
+        ;; [basic.scope.param]: `[](X &u) -> decltype(u.zz()) {}` in a template, refused, and a requires-expression that holds one had been false)
+        rs (if (checking?) (:scope ctx) (fn-type-scope (:scope ctx) md (boolean (some-> trail (str/includes? "decltype")))))
+        ps (mapv #(or (:_pty %) (resolve-type rs (get-in % [:type :qualType]))) pn)
         ret (if (re-find #"^auto\s*\(" qt)
-              (if-let [[_ r] (if (checking?) (re-find #"->\s*(.+?)\s*$" head) (when trail [nil trail]))] (resolve-type (:scope ctx) r) {:k :auto})
-              (:ret (resolve-type (:scope ctx) qt)))
+              (if-let [[_ r] (if (checking?) (re-find #"->\s*(.+?)\s*$" head) (when trail [nil trail]))] (resolve-type rs r) {:k :auto})
+              (:ret (resolve-type rs qt)))
         home (:closure-home ctx)
         encl-f (when (and (:fn-id ctx) (not home)) (fnd (:fn-id ctx)))
         inline? (if home (:inline? home) (boolean (and encl-f (:inline encl-f) (not (:internal encl-f)))))
@@ -27373,7 +27377,9 @@
   member is copied or moved element by element through pointers (build_vec_init), each element bound directly (`R b = a;` of a
   `packed, aligned(4) CO n[2]`: w04.cpp, 3); a copy of a member that is no array stays the packed field's (packed-bind)."
   [src cls fl]
-  (cond-> (field-node src cls (:i fl)) (or (= :xv (:cat src)) (abi/arr? (:ty fl))) (assoc :packed-cast true)))
+  (cond-> (field-node src cls (:i fl)) (or (= :xv (:cat src)) (abi/arr? (:ty fl))) (assoc :packed-cast true)
+    ;; (cpp-lookup-late-1225: a member of type T&& from static_cast<T&&>(x.m), [class.copy.ctor]/14; it had been bound to a temporary)
+    (and (= :rref (:k (:ty fl))) (not (abi/fn? (abi/unq (abi/non-ref (:ty fl)))))) (assoc :cat :xv)))
 
 (defn- analyze-implicit*!
   "An implicit (or defaulted) special member's definition: params and, for a default constructor, the members'
