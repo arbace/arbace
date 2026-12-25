@@ -3959,17 +3959,21 @@
       {:e (apply list h (pair-e x y)) :t 'bool :fx (fx x y)})))))
 
 (defn- size-lets
-  "The sizes of a variable length array, cstruct's regions rs, evaluated: [STATEMENTS DIMS], each no constant bound to a usize where
-  the declaration stands, as C fixes it there. hoist?: the dispatch tier's, its binding at the function's head (:dim-slots)."
+  "The sizes of a variable length array, cstruct's regions rs (outermost first), evaluated: [STATEMENTS DIMS], each no constant bound to
+  a usize where the declaration stands, as C fixes it there. The elements' size is evaluated before the array's, as gcc does (a9cec's
+  row; C2R_FAULT vla-outer: after it). hoist?: the dispatch tier's, its binding at the function's head (:dim-slots)."
   [rs hoist?]
-  (reduce (fn [[ss ds] r]
-            (let [[s v] (value-of-region r) lv (block-expr s v)]
-              (if (some? (:c lv))
-                [ss (conj ds (biginteger (:c lv)))]
-                (let [d (fresh! "d") e (list 'as (:e (to-int lv 'i64)) 'usize)]
-                  (when hoist? (swap! *f* update :dim-slots (fnil conj []) d))
-                  [(conj ss (list (if hoist? '= 'let) d e)) (conj ds d)]))))
-          [[] []] rs))
+  (let [inner (not (fault? "vla-outer"))
+        [ss ds] (reduce (fn [[ss ds] r]
+                          (let [[s v] (value-of-region r) lv (block-expr s v)]
+                            (if (some? (:c lv))
+                              [ss (conj ds (biginteger (:c lv)))]
+                              (let [d (fresh! "d") e (list 'as (:e (to-int lv 'i64)) 'usize)]
+                                (when hoist? (swap! *f* update :dim-slots (fnil conj []) d))
+                                [(conj ss (list (if hoist? '= 'let) d e)) (conj ds d)]))))
+                        [[] []] (if inner (reverse rs) rs))]
+    [ss (if inner (vec (reverse ds)) ds)]))
+
 (defn- row-decl
   "The statements binding the sizes of the variable length array that parameter or object op points to, kept for its reads (:vrows)."
   [op hoist?]

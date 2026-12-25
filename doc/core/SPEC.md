@@ -8476,6 +8476,8 @@ c2r's route, Arbace's Rust front linked with ci's musl, faulted on it, its exter
 - **The type.** The pointer is a `*mut T` to the first element, T the element below every variable level. c2r's own type for it,
   `{:ptr {:vrow T :dims [M ...]}}`, holds the sizes: a constant, or the usize that `let c2r_dN = m as usize;` binds where the declaration
   stands. So a later change of `m` moves nothing, as in C. In the dispatch tier (§15.2) the binding is at the function's head.
+- **The order.** Several sizes are evaluated from the elements outwards, as gcc 15.2 does (C leaves it open): `int a[f (2)][f (3)]` calls
+  `f (3)` first. ci does so since c-order-rest-b-1224 (doc/c/SPEC.md). Fixture c2r-vla-size-order.c, control `vla-outer`.
 - **The steps.** `a[i]` is `a.wrapping_add ((i as usize).wrapping_mul (c2r_dN))`; `+`, `-`, `++`, `*`, `&a[i]`, a difference of two
   pointers and `sizeof *t` go by the same count (`row-count`).
 - **No size guessed.** A C type says only that a size varies. Where no declaration gives it (a cast's pointer stepped at once, a
@@ -8490,6 +8492,8 @@ and fixtures that hold such types: every lowered node program byte for byte as b
 its name, and Rust's `fn () -> !` is no `fn ()`: rustc's E0308, while c2r counted the program as translated. It is taken by its address
 now (`f as *mut u8`, read as the pointer's type), which any function item has. And a static function pointer whose initializer is
 `nullptr` or `(void *) 0` was refused as no constant: it is `None`. Fixture c2r-fn-never.c; controls `fn-never`, `null-fn`.
+Arbace's Rust front refused that in a static's initializer ("no value for static"), the cast and the read of a value that holds an address: it does both now
+(arbace.rust.front.build-run). Still loud, not cured: an extern function whose noreturn attribute stands on a later declaration alone.
 
 ## 16. CR6: the binary encoding and keys per unit
 
