@@ -9742,11 +9742,11 @@ as a shim (build_ctor), instantiated where it is used. Ours had that shim for a 
 - Two instances of one closure print alike, `{closure@FILE:L:C: L:C}`, and what the build kept by a text (callees, symbols, layouts, the names of
   the instances' bodies) was the last one's: `N::<6>::C` called `N::<-3>`'s closure, in silence, and so did any closure in a generic function
   that is reified or given to a generic function at two instances, constants apart. In a run without a record a closure's type now prints its
-  item's arguments after its text, `{closure@..}::<A>`, and the second closure that one macro_rules' body writes has its number, `{closure@..}#2`:
-  the key is the definition with its parent's arguments, whether or not a text is double (c/*closure-args*). In every run, calls and reified
+  item's arguments after its text, `{closure@..}::<A>`: the key is the definition with its parent's arguments, whether or not a text is double
+  (c/*closure-args*); two expansions of one macro_rules closure have two places in such a run already. In every run, calls and reified
   functions take their facts by the instance's type (mono/instance-key), the text only where no type is told; a closure's upvars are at its
   item's arguments for its drop too. A run with rustc's record keeps rustc's texts, two instances of one body's name there the record's. Fault
-  rf-callee-text (t61); t59, t60. Not ruled: the two suffixes, which no text of rustc's has; they are seen in the run's lines alone.
+  rf-callee-text (t61); t59, t60. Not ruled: the suffix, which no text of rustc's has; it is seen in the run's lines alone.
 
 The judge: t53, fifteen checks, t56, eleven, t59, fourteen, and t60, ten, each check its own status; rustc 1.99.1's programs end in 0 (t53's at -O0 and at -O3).
 
