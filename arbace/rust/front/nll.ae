@@ -48,6 +48,7 @@
    "rf-nll-implied-alias" "a type's fields say nothing of a projection"
    "rf-nll-alias-parts" "a projection that holds a lifetime asks nothing of its arguments"
    "rf-nll-up-args" "an object made its supertrait's says nothing of the trait's arguments" "rf-nll-higher" "a `fn` pointer's own lifetimes are nobody's"
+   "rf-nll-place-object" "an object's written bound is the lifetime of the reference to it"
    "rf-nll-given-term" "what a type parameter's clause gives back says nothing"
    "rf-nll-inner" "a `fn` pointer's and an object's arguments say nothing" "rf-nll-std-bounds" "the bounds std's types write say nothing"
    "rf-nll-closure" "a closure's signature asks as what it captures does" "rf-nll-upcast" "an object made another one asks its trait's arguments too" "rf-nll-fnptr" "two `fn` pointers' lifetimes are not related" "rf-nll-fnptr-params" "a `fn` pointer's parameters outlive as its result does"
@@ -57,7 +58,7 @@
    "rf-nll-callable" "a function that is an argument says nothing of its own signature"
    "rf-nll-inner-bound" "an object under a binder's reference has a bound of its own, one for all calls"
    "rf-nll-item" "an opaque type's bound says nothing of an associated type's regions"
-   "rf-nll-open" "an impl's parameter that only its clauses give has regions of its own"
+   "rf-nll-open-within" "a parameter that a clause has within a type stays open" "rf-nll-open" "an impl's parameter that only its clauses give has regions of its own"
    "rf-nll-reify" "a function made a pointer says nothing" "rf-nll-dyn-args" "two objects' arguments are not one"
    "rf-nll-dyn-goal" "an object says nothing of its own trait" "rf-nll-dyn-impl" "the impl by which a type becomes an object says nothing" "rf-nll-tail" "a struct's last field unsizes in both directions" "rf-nll-cells" "a cell coerces its pointer in both directions" "rf-nll-member" "an opaque type may hide any lifetime" "rf-nll-promised" "a trait's own clauses say nothing" "rf-nll-promises" "a signature's lifetimes are not asked" "rf-nll-known" "a function's own clauses say nothing" "rf-nll-implied" "a signature's types say nothing of its lifetimes"})
 (defn- f? [n] (= n tc/*fault*))
@@ -373,21 +374,22 @@
 (defn- under "The trait object or `fn` pointer T with G at its parts, its binder's regions left as they are" [t g]
   (let [go (fn go [x] (cond (map? x) (into {} (for [[a b] x] [a (go b)]))
                             (or (not (vector? x)) (empty? x) (inner? x)) x
-                            ;; (`Fn(&dyn Tr)`: the object's own bound is the reference's lifetime, the binder's; typeck's erasure leaves it out)
+                            ;; (`Fn(&dyn Tr)`: the object's own bound is the reference's lifetime, the binder's; typeck's erasure leaves it out, and one written, `&'x (dyn Tr + 'static)`)
                             (and (= :ref (first x)) (inner? (second x)) (= :dyn (first (nth x 3))) (= [:re-erased] (peek (nth x 3))) (not (f? "rf-nll-inner-bound")))
-                            (go (assoc x 3 (conj (pop (nth x 3)) (second x))))
+                            (go (assoc x 3 (conj (pop (nth x 3)) (conj (second x) :object))))
                             (= :closure (first x)) (g x)   ; (what its signature's binder has is its own)
                             (and (keyword? (first x)) (has-inner? x)) (into [(first x)] (map go) (rest x))
                             (keyword? (first x)) (g x)
                             :else (mapv go x)))]
     (if (and (= :fnptr (first t)) (not (f? "rf-nll-binders")) (binders?)) t (into [(first t)] (map go) (rest t)))))
 
-(defn- opened "T, out of its binder, the binder's regions by G, one for each; an object's or a `fn` pointer's within T may have a binder of its own: left but an object's bound" [t g]
+(defn- opened "T, out of its binder, the binder's regions by G, one for each; an object's or a `fn` pointer's within T may have a binder of its own: left but an object's bound.
+  With G2 an object's bound that `under` supplied is by it, not known to be the reference's" [t g & [g2]]
   (let [m (atom {}) go (fn go [x] (cond (map? x) (into {} (for [[a b] x] [a (go b)]))
                                         (or (not (vector? x)) (= :fnptr (first x))) x
                                         (= :dyn (first x)) (conj (pop x) (go (peek x)))
                                         (= :closure (first x)) (if (ups-of x) (conj (pop x) (go (peek x))) x)
-                                        (inner? x) (or (get @m x) (let [r (g)] (swap! m assoc x r) r))
+                                        (inner? x) (let [x2 (if (= :object (peek x)) (pop x) x)] (if (and g2 (not= x x2)) (g2) (or (get @m x2) (let [r (g)] (swap! m assoc x2 r) r))))
                                         :else (mapv go x)))]
     (go t)))
 
@@ -618,7 +620,7 @@
         ;; the `fn` pointer A for B: B's parameters outlive A's, A's result B's; A's own binder at regions of its own, B's are nobody's
         fnptr (fn [a b]
                 (when-not (f? "rf-nll-fnptr")
-                  (let [s (opened (second a) (if (f? "rf-nll-higher") fresh quiet)) t (if (f? "rf-nll-higher") (second b) (opened (second b) place!)) sub @below]
+                  (let [s (opened (second a) (if (f? "rf-nll-higher") fresh quiet)) t (if (f? "rf-nll-higher") (second b) (opened (second b) place! (when-not (f? "rf-nll-place-object") quiet))) sub @below]
                     (doseq [[x y] (map vector (:inputs s) (:inputs t))] (if (f? "rf-nll-fnptr-params") (sub x y) (sub y x)))
                     (sub (:output s) (:output t)))))
         relate (fn relate [a b v]    ; A a subtype of B at the variance V
@@ -715,12 +717,15 @@
                             cs (filter #(and (= :proj (first %)) (= ad (second %)) (= [[:param -2 "impl"]] (nth % 2))) (second (raw-opaque (:output sig) id)))]
                         (when (and (= 1 (count cs)) (= (count rs) (count held)))
                           (num (by-args ((late-inst sig (atom (zipmap rs held))) (nth (first cs) 3)) {} args [:rv 0]))))))))
-        ;; the impl HIT, each parameter that its header leaves open as its only projection clause gives it (`B` of `Map<I, F>`'s Iterator, F's result)
+        ;; the impl HIT, each parameter that its header leaves open as its only projection clause gives it (`B` of `Map<I, F>`'s Iterator, F's result; within it,
+        ;; `Option<B>` of `FilterMap`'s)
         filled (fn [hit norm depth]
                  (reduce (fn [{:keys [names args] :as hit} i]
-                           (let [cs (filter #(and (= :proj (first %)) (= [:param i] (take 2 (nth % 3)))) (impl-clauses (:impl hit)))
+                           (let [at (fn at [t v] (cond (not (vector? t)) nil (= [:param i] (take 2 t)) [v] (f? "rf-nll-open-within") nil
+                                                       (and (vector? v) (= (count t) (count v)) (or (not (keyword? (first t))) (= (first t) (first v)))) (mapcat at t v)))
+                                 cs (filter #(and (= :proj (first %)) (= 1 (count (at (nth % 3) (nth % 3))))) (impl-clauses (:impl hit)))
                                  as (when (= 1 (count cs)) (mapv #(norm (num (by-args % names args [:rv 0])) depth) (nth (first cs) 2)))
-                                 v (when (and as (not (#{:param :proj} (first (first as)))) (not (and (= :closure (first (first as))) (or (f? "rf-nll-closure-item") (nil? (:sig (asked (first as)))))))) (norm [:proj (second (first cs)) as] depth))]
+                                 v (when (and as (not (#{:param :proj} (first (first as)))) (not (and (= :closure (first (first as))) (or (f? "rf-nll-closure-item") (nil? (:sig (asked (first as)))))))) (let [vs (at (nth (first cs) 3) (norm [:proj (second (first cs)) as] depth))] (when (= 1 (count vs)) (first vs))))]
                              (if (and v (= (plain v) (plain (nth args i)))) (assoc-in hit [:args i] v) hit)))
                          hit (when-not (f? "rf-nll-open") (:open hit))))
         terms (atom nil)   ; what the function's own clauses say of its parameters' associated types, [[ASSOC ARGS TERM] ..]

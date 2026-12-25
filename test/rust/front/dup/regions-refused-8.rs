@@ -42,4 +42,9 @@ fn h2<'a>(f: fn(&'a u8)) { let g = || { let h: for<'x> fn(&'x u8) = f; }; } //~ 
 // a cast to an object whose lifetime is written
 fn h3(x: &i32) { let y = Box::new(x) as Box<dyn std::fmt::Debug + 'static>; } //~ codeless
 fn h4<'a>(v: &'a [i32]) { let l: Vec<_> = v.iter().map(|x| Box::new(x) as Box<dyn std::fmt::Debug + 'static>).collect(); } //~ codeless
+// (a29f's) an adapter whose clause has the parameter within a type, `F: FnMut(I::Item) -> Option<B>`
+fn i1() { let mut s = vec![String::new()]; let l = s.iter().filter_map(|x| Some(x)).next(); s.clear(); eat(l); } //~ E0502
+fn i2() { let mut s = vec![String::new()]; let l = s.iter().map_while(|x| Some(x)).next(); s.clear(); eat(l); } //~ E0502
+fn i3() { let mut s = vec![String::new()]; let l = s.iter().scan(0, |n, x| { *n += 1; Some(x) }).nth(0); s.clear(); eat(l); } //~ E0502
+fn i4() { let mut s = vec![String::new()]; let l = std::iter::from_fn(|| s.first()).next(); s.clear(); eat(l); } //~ E0502
 fn main() {}
