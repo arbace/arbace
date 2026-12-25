@@ -268,7 +268,8 @@ names are kept, clang's IR the oracle.
     vector's type_info, `__fundamental_type_info` in its own unit, as g++ and clang++ write it.
   - A variadic closure's `...` is the parser's mark (`:variadic` on its operator()), generic closures' too; it had been looked for in the type's text
     before its first `->`, which a parameter `decltype(p->x)` holds (silent row `abi-va-closures`).
-  - Refused by name, not built: `!v`, `a && b`, `++v` and `v ? a : b` of vectors, and an imaginary literal (`4.5Li`).
+  - Refused, not built: `!v`, `a && b`, `++v` and `v ? a : b` of vectors, by the lowering's or a conversion's message, which does not name the operator;
+    and by name an imaginary literal (`4.5Li`).
   - Only SysV x86-64 is classified. The target is x86_64-alpine-linux-musl on every host, and AAPCS64 is not modelled.
   - Where clang++ and g++ differ, ours follows g++ (a7ac's review of b91a39bce2), so "as clang does" does not hold there:
     - unnamed bit-fields are INTEGER, where clang ignores them;
