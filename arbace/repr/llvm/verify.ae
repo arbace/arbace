@@ -189,8 +189,11 @@
 (defn- local? [x] (or (and (symbol? x) (nil? (namespace x)) (str/starts-with? (name x) "%")) (and (seq? x) (= (first x) '%))))
 (defn local?* "A local name's form." [x] (local? x))
 (defn- global? [x] (or (and (symbol? x) (= (namespace x) "g")) (and (seq? x) (= (first x) 'g) (= 2 (count x)))))
-(defn- local-key ^String [x] (if (symbol? x) (subs (name x) 1) (second x)))
-(defn- global-key ^String [x] (if (symbol? x) (name x) (str (second x))))
+;; (llvm-module-asm-1224: a name of digits, `@"7"`, its key in quotes, beside the number's)
+(defn- form-key ^String [x] (if (and (string? x) (re-matches #"[0-9]+" x)) (str "\"" x "\"") (str x)))
+(defn- key-name "The name of a form-key's key, as a message says it." ^String [^String k] (if (re-matches #"\"[0-9]+\"" k) (subs k 1 (dec (count k))) k))
+(defn- local-key ^String [x] (if (symbol? x) (subs (name x) 1) (form-key (second x))))
+(defn- global-key ^String [x] (if (symbol? x) (name x) (form-key (second x))))
 ;; a number past 18 digits is the reader's :parser/value-number note (LexUIntID's), so no long is read of it here (llvm-verify-main-1224)
 (defn- numbered? [^String k] (boolean (re-matches #"[0-9]{1,18}" k)))
 (defn- md-ref? [x] (and (symbol? x) (nil? (namespace x)) (boolean (re-matches #"![0-9]+" (name x)))))
@@ -841,8 +844,9 @@
 
 (defn- use-global [^Fn st x t]
   (when-not (or (ptr-type? t) (ptr-type? (resolve-type t))) (verr :parser/global-type "global variable reference must have pointer type" {:at [:val {:text (pr/value-str x)}]}))
+  ;; (llvm-module-asm-1224: a quoted empty alias, (g ""), has no number and no name: nothing refers to it)
   (let [k (global-key x)]
-    (when-not (or (.containsKey *gdefs* k) (.containsKey *gfwd* k)) (.put *gfwd* k t))))
+    (when-not (or (and (.containsKey *gdefs* k) (not= k "")) (.containsKey *gfwd* k)) (.put *gfwd* k t))))
 
 (def ^:private name-too-long "name is too long which can result in name collisions, consider making the name shorter or increasing -non-global-value-max-name-size")
 
@@ -1236,7 +1240,7 @@
                 (< i (count params)) (when-not (= (norm-type (first a)) (nth params i))
                                        (verr :parser/call-argument (str "argument is not of expected type '" (tstr (nth params i)) "'") {:at [:call-arg i]}))
                 (not var?) (verr :parser/call-arguments "too many arguments specified" {:at [:call-arg i]})))
-            (when (< (count args) (count params)) (verr :parser/call-arguments "not enough parameters specified for call" {:at [:ty]})))))
+            (when (< (count args) (count params)) (verr :parser/call-arguments "not enough parameters specified for call" {:at [:body 1]})))))
       (= h 'ret) (let [t (if (= (first ps) 'void) 'void (norm-type (first ps)))]
                    (when-not (= t ret-type) (verr :parser/ret (str "value doesn't match function result type '" (tstr ret-type) "'") {:at [:ty]})))
       (= h 'br) (when (and (= 4 (count ps)) (not= (norm-type (first ps)) 'i1)) (verr :parser/br "branch condition must have 'i1' type" {:at [:ty]}))
@@ -1423,7 +1427,7 @@
       (when (and (seq? c) (= 'asm (first c))) (check-asm-string (nth c 2 "") (call-fty (first ps) (nth ps 2))))
       (let [u (last us)] (binding [*asm-callee* true] (use-value st (first u) (second u))))
       (when (and (seq (:fmf o)) (not (fp-class-compatible? (norm-type (second (call-fty (first ps) (nth ps 2)))))))
-        (verr :parser/call "fast-math-flags specified for call without floating-point scalar or vector return type" {:at [:find "call"]})))
+        (verr :parser/call "fast-math-flags specified for call without floating-point scalar or vector return type" {:at [:body 1]})))
     (note-md! (:md o))
     (note-md! (:bundles o))))
 
@@ -1471,7 +1475,7 @@
     (when-not *partial*
     (let [named (sort (remove numbered? (keys (.fwd st))))
           nums (sort (map #(Long/parseLong %) (filter numbered? (keys (.fwd st)))))]
-      (when (seq named) (verr :parser/undefined-value (str "use of undefined value '%" (first named) "'") {:at [:fn-find (str "%" (first named))]}))
+      (when (seq named) (verr :parser/undefined-value (str "use of undefined value '%" (key-name (first named)) "'") {:at [:fn-find (str "%" (first named))]}))
       (when (seq nums) (verr :parser/undefined-value (str "use of undefined value '%" (first nums) "'") {:at [:fn-find (str "%" (first nums))]}))))))
 
 (defn- local-linkage? [l] (#{:internal :private} l))
@@ -1593,7 +1597,7 @@
         at (if (vector? a) (norm-type (first a)) (or (constexpr-type a) 'ptr))]
     (check-global-number! k "global")
     (check-linkage o :alias)
-    (when (.containsKey *gdefs* k) (verr :parser/redefinition (str "redefinition of global '@" k "'") {:at [:kind :gname]}))
+    (when (and (.containsKey *gdefs* k) (not= k "")) (verr :parser/redefinition (str "redefinition of global '@" k "'") {:at [:kind :gname]}))
     (use-value nil (if (vector? a) (second a) a) at)
     ;; llvm-verify-2-1224: the aliasee a pointer (LLParser.cpp:1284-1287); 1280's "invalid aliasee" no text reaches, each
     ;; keyword's parseValID giving a constant or an error (4602-4625, 4740-4873)
@@ -1601,12 +1605,13 @@
       (verr :parser/alias-pointer "An alias or ifunc must have pointer type" {:at [:top-comma 0]}))
     ;; llvm-verify-2-1224: a forward reference's pointer type against the alias's, in the aliasee's address space
     ;; (LLParser.cpp:1351-1355, at the alias's type)
-    (when-let [ft (.get *gfwd* k)]
+    (when-let [ft (when (not= k "") (.get *gfwd* k))]
       (when (and (not= ft true) (not= (addrspace (resolve-type (norm-type ft))) (addrspace (resolve-type at))))
         (verr :parser/alias-forward-type "forward reference and definition of alias have different types"
               {:at [:after (if (= h 'llvm/alias) "alias" "ifunc")]})))
     (.put *gdefs* k {:kind (if (= h 'llvm/alias) :alias :ifunc) :type (norm-type t) :form f})
-    (.remove *gfwd* k)))
+    ;; (LLParser counts the unnamed from 0 again after a quoted empty alias, NumberedValues::add of -1)
+    (if (= k "") (when *gnext* (aset ^"[J" *gnext* 0 0)) (.remove *gfwd* k))))
 
 (declare check-intrinsic-signature callee-of old-form-decl?)
 
@@ -1806,7 +1811,7 @@
   (let [undef (sort (remove #(str/starts-with? % "llvm.") (keys *gfwd*)))
         named (remove numbered? undef)
         nums (sort (map #(Long/parseLong %) (filter numbered? undef)))]
-    (when (seq named) (verr :parser/undefined-global (str "use of undefined value '@" (first named) "'") {:at [:mod-find (str "@" (first named))]}))
+    (when (seq named) (verr :parser/undefined-global (str "use of undefined value '@" (key-name (first named)) "'") {:at (if (= (first named) "") [:empty-use] [:mod-find (str "@" (first named))])}))
     (when (seq nums) (verr :parser/undefined-global (str "use of undefined value '@" (first nums) "'") {:at [:mod-find (str "@" (first nums))]})))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -5227,6 +5232,17 @@
             i (first (keep-indexed (fn [i t] (when (and (= "," (:t t)) (= :meta (:k (nth toks (inc i) nil)))) i)) toks))]
         (if i (long (:s (nth toks i)))
             (let [m (re-matcher #"(?:[ \t\r\n]+|;[^\n]*)*" src)] (.region m (int (second item)) (count src)) (.lookingAt m) (.end m))))
+      ;; (llvm-module-asm-1224: the first `@""` that is no definition's name: a quoted empty alias defines none, use-global)
+      (= hint [:empty-use])
+      (or (some (fn [[f sp]]
+                  (when (seq sp)
+                    (let [ts (diag/tokens src (first (first sp)) (second (peek sp)))
+                          hits (filter #(= "@\"\"" (:t %)) ts)
+                          own? (and (#{'llvm/global 'llvm/alias 'llvm/ifunc 'llvm/define 'llvm/declare} (first f))
+                                    (= "@\"\"" (some #(when (str/starts-with? (str (:t %)) "@") (:t %)) ts)))]
+                      (:s (first (if own? (rest hits) hits))))))
+                (map vector forms spans))
+          0)
       (and (vector? hint) (= (first hint) :mod-find)) (+ (diag/offset-of src 0 (count src) [:find (second hint)]) (long (or (nth hint 2 nil) 0)))
       (and (vector? hint) (= (first hint) :fn-find) whole) (diag/offset-of src (first whole) (second whole) [:find (second hint)])
       item (diag/offset-of src (first item) (second item) hint)

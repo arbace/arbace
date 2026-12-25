@@ -37042,6 +37042,14 @@ there (silent/local-names, -2, NAME.names). A prvalue object is the by-value par
 conversion function defined outside its class are its object parameter's (silent/this-param-conversion). A class template's explicit instantiation in
 the program itself that fails is refused by name.
 
+**An explicit instantiation** (cpp-explicit-inst-1224; silent/explicit-inst, -2, -3 with NAME.names and NAME.vars) defines what it names,
+weak_odr as clang++ writes it: a function template through its namespace, operator templates too, constructor, conversion function and call
+operator templates, members by their qualifiers, and static members and variable templates that are inline, constexpr or const. Of an explicit
+specialization it does nothing. One that matches no template is refused by name in the program's own text (silent/explicit-inst-no-*).
+
+**A function's static of a class with a destructor** (silent/static-local-dtor) keeps its guard however it is initialized: the guard registers
+the destructor.
+
 **An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
 first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.
 
@@ -37102,15 +37110,22 @@ output, clang++ 23's too). Not judged: the checker takes a static_cast to a refe
 member it names, by being a template or not, by its parameter types, or for a template its function type with the template parameters by
 position ([temp.over.link]/7), resolved where each is declared, so that `Q` and `A::Q`, `size_t` and `std::size_t`, a typedef, `X` and `n::X`,
 `auto f(T) -> bool` and `bool f(T)`, `-> decltype(t.x)` and `-> decltype(u.x)` (the function's parameters by position too), and in a class
-template's specialization `V` and `int`, are one (the text where a type does not resolve), and by
+template's specialization `V` and `int`, are one (the text where a type does not resolve), with the same template-head by
+position, [temp.over.link]/6 (cpp-friends-2-1224: `template<class T>` is not `template<int N, class U>` nor `template<class T, class U>`, nor
+`template<K T>` nor one with a requires-clause, their constraints compared as written with the parameters by position; a non-type
+parameter's type by its identity, `sz N` of a typedef and `unsigned long N` one), and by
 the specialization a template-id names (`friend bool z<>(A)`, whose `<>` the tree does not keep, read from the text). A friend constructor,
 destructor or conversion function is that member alone. A friend defined in the class is that definition's function, of a class template's
 specialization that specialization's ([temp.friend]/4). A friend class is the class its name names at the friend declaration: a class template's
 specialization, `friend struct D<int>`, and in B<int> `friend struct M<T>`, that one alone; `friend F;` of a template parameter, the argument's
-class; `friend GG;` of a typedef, its class. An unqualified elaborated name is looked up in the innermost enclosing namespace alone, with its
+class; `friend GG;` of a typedef, its class; `friend F;` of a type that is no class, int or an enumeration, nothing ([class.friend]/3), no
+class called F. An unqualified elaborated name is looked up as declared so far in the classes from the befriending one out, each with its
+bases (`friend class F;` in O::C names O::F, or B::F of O's base B, declared before it, not ::F; a member template's instance takes
+O's members declared before the friend declaration alone, not an O::F after the template), then in the innermost enclosing namespace, with its
 inline namespaces, never past it ([basic.lookup.elab]): `class F; namespace n { class C { friend class F; }; class F ... }` befriends n::F, not ::F;
 one that names no class there yet declares one of the innermost enclosing
-namespace ([namespace.memdef]/3), never `m::S` and never an S declared later in an inline namespace of it, which both compilers deny; one that names
+namespace ([namespace.memdef]/3), never a class's member declared later (O::F), never `m::S` and never an S declared later in an inline
+namespace of it, which both compilers deny; one that names
 a class already declared in such an inline namespace is that class (clang++ 23 says yes there, g++ 15.2 no; Arbace as clang++, a32a's b/h2). A
 friend qualified by `::` alone, `friend int ::is(T)`, `friend bool (::is)(T)` or with a comment after the qualifier, which the tree does not keep, is
 read from the text: the global namespace's `is`. A requirement in a default argument is asked for the function it belongs to ([class.access]/8), not

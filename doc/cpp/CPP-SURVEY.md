@@ -1945,6 +1945,7 @@ testsuite run's 163 MB, the disk under 75% throughout.
   a phase-1 emulation is possible: each `invoke` site pushes its landing pad's catch clauses on a shadow stack, so `_Unwind_RaiseException` can know whether any
   frame catches and call `std::terminate` at the throw, as g++ does. Options: (a) the class (built); (b) the shadow stack (a cost on every `invoke`); (c) (b)
   only for frames whose landing pads have cleanups that call I/O. *Recommended: (a)* until CX8's run corpora count the class; (b) if they show it is common.
+  (Since 2026-12-24 the user's decision is to build the search: eh-search-1224, one scope a function, doc/llvm/LOWER.md §8.)
 
 ### CX7.6 Rule slips, shipped files, scratch
 
