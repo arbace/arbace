@@ -36,4 +36,15 @@ fn tag<'a>(d: &(dyn Tr + 'a)) -> &'a str { "" }
 fn c1<'a>(l: &mut Vec<&'a (dyn Tr + 'a)>) { let mut g = |d: &(dyn Tr + 'a)| l.push(d); } //~ E0521
 fn c2<'a>(x: &(dyn Tr + 'a)) -> &'static str { let g = |d: &(dyn Tr + 'a)| -> &'static str { tag(d) }; g(x) } //~ codeless
 fn c4<'a>(l: &mut Vec<&'a str>) { let mut g = |d: &(dyn Tr + 'a), s: &str| l.push(s); } //~ E0521
+// (an iterator's Item is from outside the bound that a closure is given to, its objects' lifetimes too)
+trait Shape { fn name(&self) -> &str; }
+struct Sq(String); impl Shape for Sq { fn name(&self) -> &str { &self.0 } }
+fn m1() { let mut b: Vec<Box<dyn Shape>> = vec![Box::new(Sq("q".into()))]; let m: Vec<&str> = b.iter().map(|x| x.name()).collect(); b.clear(); println!("{m:?}"); } //~ E0502
+fn m2() { let mut b: Vec<Box<dyn Shape>> = Vec::new(); b.push(Box::new(Sq("q".into()))); let m: Vec<&str> = b.iter().map(|x| x.name()).collect(); drop(b); println!("{m:?}"); } //~ E0505
+fn m4() -> usize { let b: Vec<Box<dyn Shape>> = vec![]; let m = b.iter().map(|x| x.name()).next(); drop(b); m.unwrap().len() } //~ E0505
+fn m3() { let mut b: Vec<Box<dyn Shape>> = Vec::new(); let m: Vec<_> = b.iter().filter(|x| x.name() == "a").collect(); b.clear(); println!("{}", m.len()); } //~ E0502
+fn n1(mut b: Vec<Box<dyn Shape>>) { let m: Vec<&str> = b.iter().map(|x| x.name()).collect(); b.clear(); println!("{m:?}"); } //~ E0502
+fn n2(mut b: Vec<Box<dyn Shape>>) { let m: Vec<&Box<dyn Shape>> = b.iter().filter(|x| x.name() == "a").collect(); b.clear(); println!("{}", m.len()); } //~ E0502
+fn n3(b: Vec<Box<dyn Shape>>) -> usize { let m = b.iter().map(|x| x.name()).next(); drop(b); m.unwrap().len() } //~ E0505
+fn n4(b: Vec<Box<dyn Shape>>) -> Vec<String> { let m: Vec<&str> = b.iter().map(|x| x.name()).collect(); drop(b); m.iter().map(|s| s.to_string()).collect() } //~ E0505
 fn main() {}

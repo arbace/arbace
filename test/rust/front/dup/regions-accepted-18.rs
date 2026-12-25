@@ -92,4 +92,15 @@ fn b4<'a>(l: &mut Vec<&'a str>, x: &(dyn Tr + 'a)) { let mut g = |d: &(dyn Tr + 
 fn b5<'a>(x: &(dyn Tr + 'a)) -> &'a str { let g = |d: &(dyn Tr + 'a)| -> &'a str { tag(d) }; g(x) }
 fn b6(x: &(dyn Tr + 'static)) -> &'static str { let g = |d: &(dyn Tr + 'static)| -> &'static str { tag(d) }; g(x) }
 }
+// (beside regions-refused-12's: an iterator over objects)
+mod g { trait Shape { fn name(&self) -> &str; } struct Sq(String); impl Shape for Sq { fn name(&self) -> &str { &self.0 } }
+fn m1() { let mut b: Vec<Box<dyn Shape>> = vec![Box::new(Sq("q".into()))]; let m: Vec<&str> = b.iter().map(|x| x.name()).collect(); println!("{m:?}"); b.clear(); }
+fn m2() { let mut b: Vec<Box<dyn Shape>> = Vec::new(); b.push(Box::new(Sq("q".into()))); let m: Vec<String> = b.iter().map(|x| x.name().to_string()).collect(); drop(b); println!("{m:?}"); }
+fn m3() { let mut b: Vec<Box<dyn Shape>> = Vec::new(); let m: Vec<_> = b.iter().filter(|x| x.name() == "a").collect(); println!("{}", m.len()); b.retain(|x| x.name() != "a"); }
+fn m4() -> usize { let b: Vec<Box<dyn Shape>> = vec![]; let m = b.iter().map(|x| x.name().len()).next(); drop(b); m.unwrap() }
+fn n1(mut b: Vec<Box<dyn Shape>>) { let m: Vec<&str> = b.iter().map(|x| x.name()).collect(); println!("{m:?}"); b.clear(); }
+fn n2(mut b: Vec<Box<dyn Shape>>) { let m = b.iter().filter(|x| x.name() == "a").count(); b.clear(); println!("{}", m); }
+fn n3(b: Vec<Box<dyn Shape>>) -> usize { let m = b.iter().map(|x| x.name().to_string()).next(); drop(b); m.unwrap().len() }
+fn n4<'a>(b: &'a Vec<Box<dyn Shape>>) -> Vec<&'a str> { let m: Vec<&str> = b.iter().map(|x| x.name()).collect(); m }
+}
 fn main() {}
