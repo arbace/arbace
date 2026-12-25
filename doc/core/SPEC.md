@@ -27875,7 +27875,7 @@ the four roads and the JVM differed in:
    core's road (known.edn's `line-a-long`); more than four primitive parameters taken (`prims-over-4`); a file of `.ae` in what a load looked for.
 
 The check itself had two faults: c2j's road refused a deftype of a core protocol (`arbace.core.protocols/IKVReduce`), whose interface is evaluated here and a
-class of the program in a build, and its stand-in of `AOTRestFn` computed one element more of `apply`'s sequence than AOTRestFn does.
+class of the program in a build (`arbace.lang`'s interfaces, `IProxy` among them, keep the emitter's own answer), and its stand-in of `AOTRestFn` computed one element more of `apply`'s sequence than AOTRestFn does.
 
 ## 34. The passes over the flat dialect
 
