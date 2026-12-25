@@ -7397,22 +7397,28 @@
 ;; constructor, so an implicit move of its owner calls the template, and the owner's move is not trivial (/11). The bytes had been copied.
 (declare ctor-candidates resolve-overload operator-call)
 
-(defn by-template?
-  "Whether an object of class `k` is initialized (`op` :ctor) or assigned (:assign) from an expression of type `ty` and category `cat` by a
-  template's specialization. The code generator's alone."
+(defn- template-for
+  "The template's specialization that initializes an object of class `k` (`op` :ctor) or assigns it (:assign) from an expression of type
+  `ty` and category `cat`: its id, :deleted when a deleted function is chosen, or nil. The code generator's alone."
   [op k ty cat]
-  (let [src {:op :int :v 1 :ty ty :cat cat}]
-    (boolean
-      (when-not (or (checking?) (not (:complete (abi/cls k))))
-        (case op
-          :ctor (when-let [h (and (seq (:ctor-tmpls (abi/cls k))) (:ctor-candidates @hooks))]
-                  (try (let [hc (set (h k [src]))]
-                         (and (seq hc) (hc (resolve-overload (concat (ctor-candidates k) hc) [src] nil))))
-                       (catch arbace.lang.ExceptionInfo _ nil)))
-          :assign (when (some (fn [[_ x]] (= :tmpl (:e x))) (class-lookup k "operator="))
-                    (try (let [x (operator-call {:scope (:scope (abi/cls k))} "=" [{:op :int :v 1 :ty {:k :class :id k} :cat :lv} src])]
-                           (some #(and (map? %) (:fn %) (tmpl-spec? (fnd (:fn %)))) [x (:e x) (:l x) (:r x)]))
-                         (catch arbace.lang.ExceptionInfo _ nil))))))))
+  (let [src {:op :int :v 1 :ty ty :cat cat}
+        no (fn [e] (when (re-find #"call to a deleted function" (str (ex-message e))) :deleted))]
+    (when-not (or (checking?) (not (:complete (abi/cls k))))
+      (case op
+        :ctor (when-let [h (and (seq (:ctor-tmpls (abi/cls k))) (:ctor-candidates @hooks))]
+                (try (let [hc (set (h k [src]))]
+                       (when-let [g (when (seq hc) (hc (resolve-overload (concat (ctor-candidates k) hc) [src] nil)))] (if (:deleted (fnd g)) :deleted g)))
+                     (catch arbace.lang.ExceptionInfo e (no e))))
+        :assign (when (some (fn [[_ x]] (= :tmpl (:e x))) (class-lookup k "operator="))
+                  (try (let [x (operator-call {:scope (:scope (abi/cls k))} "=" [{:op :int :v 1 :ty {:k :class :id k} :cat :lv} src])]
+                         (some #(when-let [f (when (map? %) (some-> (:fn %) fnd))] (when (tmpl-spec? f) (if (:deleted f) :deleted (:fn %))))
+                               [x (:e x) (:l x) (:r x)]))
+                       (catch arbace.lang.ExceptionInfo e (no e))))))))
+
+(defn by-template?
+  "Whether template-for finds one that is not deleted: a deleted one leaves the owner's implicit move deleted and ignored."
+  [op k ty cat]
+  (integer? (template-for op k ty cat)))
 
 (defn- moved-by-template?
   "Whether the implicit or defaulted move (`op` :ctor or :assign) of class `id` calls a template's specialization for a base or a member.
@@ -11191,13 +11197,13 @@
                                                (#{:conv :cast :to-bool} (:op e)) (recur (:e e)))))]
            (when (and (#{:local :param} (:storage w)) (:name w) (map? (:ty w)) (not (abi/ref? (:ty w))) (not (:c (:ty w))) (not (:constexpr w)))
              (surely-not-constant (:e i) "the value of '" (:name w) "' is not usable in a constant expression")))
-         ;; (cpp-static-assert-1224: a type surely not literal, [dcl.constexpr]/6; the address of an automatic object no permitted
+         ;; (cpp-static-assert-1224: a type surely not literal, [dcl.constexpr]/6; the address of an automatic or a thread's object no permitted
          ;; result, [expr.const]/13)
          (when-let [m (when-not (abi/ref? (:ty v)) (cx-non-literal (:ty v)))] (surely-not-constant i m))
-         (let [auto (fn [x] (when (and (= :var (:op x)) (not (abi/ref? (:ty (var* (:id x))))) (#{:local :param} (:storage (var* (:id x))))) (var* (:id x))))]
+         (let [auto (fn [x] (when (and (= :var (:op x)) (not (abi/ref? (:ty (var* (:id x))))) (or (:tls (var* (:id x))) (#{:local :param} (:storage (var* (:id x)))))) (var* (:id x))))]
            (when-let [w (cond (abi/ref? (:ty v)) (when (= :bind (:i i)) (auto (:e i)))
                               (abi/ptr? (abi/unq (:ty v))) (loop [e (:e i)] (cond (= :addr (:op e)) (auto (:e e)) (= :decay (:op e)) (auto (:e e)) (= :cast (:op e)) (recur (:e e)))))]
-             (surely-not-constant i "'" (:name w) "' is an automatic variable, its address no constant")))
+             (surely-not-constant i "'" (:name w) (if (:tls w) "' is a thread-local variable, its address no constant" "' is an automatic variable, its address no constant"))))
          (if (and (= :expr (:i i)) (abi/scalar? (abi/unq (:ty v)))) (ce-eval (:e i)) (ce-init (:ty v) i {}))
          nil)
        (catch arbace.lang.ExceptionInfo x
@@ -12292,9 +12298,11 @@
         no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?))) (every? dead? ms))))
         no-default? (fn [k] (let [cs (filter #(<= (count (:ps (:ty %))) (count (filter some? (:defaults %)))) (ctors k))]
                               (if (seq cs) (every? dead? cs) (and (seq (ctors k)) (empty? (:ctor-tmpls (abi/cls k))) (empty? (:inherits-ctors (abi/cls k)))))))
+        ;; (cpp-implicit-move-1224: `template <class T> Tt(T &&) = delete;` beside the copy alone takes the member's move)
+        no-template? (fn [k ctor?] (= :deleted (template-for (if ctor? :ctor :assign) k {:k :class :id k} :xv)))
         sub-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (boolean (when-let [d (dtor k)] (if dtor-ok? (gone? d) (dead? d)))))
-                             (case kind :default (no-default? k) :copy (no-copy? k true) :move (no-move? k true)
-                                   :assign (no-copy? k false) :massign (no-move? k false) false)))
+                             (case kind :default (no-default? k) :copy (no-copy? k true) :move (or (no-move? k true) (no-template? k true))
+                                   :assign (no-copy? k false) :massign (or (no-move? k false) (no-template? k false)) false)))
         ;; a variant member whose own special member is not trivial ([class.copy.ctor]/10.3 and the others')
         variant-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (not (trivial-dtor? k)))
                                  (case kind :default (not-any? #(and (empty? (:ps (:ty %))) (:trivial %)) (ctors k))
@@ -24690,6 +24698,12 @@
                   (and init (has-auto? t) (= "list" (:init n)) (= "InitListExpr" (:kind init)) (= 1 (count (kids init)))
                        (not (#{"InitListExpr" "DesignatedInitExpr" "PackExpansionExpr"} (:kind (first (kids init))))))
                   (analyze ctx (first (kids init)))
+                  ;; (cpp-deleted-move-1224, the code generator: `auto t(m);` from m, [dcl.type.auto.deduct]/4, in a template and a closure, where the
+                  ;; parser has no type: "conversion from int to auto" before, <variant>'s `auto __tmp(std::move(__rhs_mem));` in swap)
+                  (and (not (checking?)) init (has-auto? t) (= "call" (:init n)) (not= "CXXConstructExpr" (:kind init)))
+                  (let [as (if (#{"ParenListExpr" "PackExpansionExpr"} (:kind init)) (analyze-args ctx (if (= "ParenListExpr" (:kind init)) (kids init) [init])) [(analyze ctx init)])]
+                    (when-not (= 1 (count as)) (fail :init "an initializer of " (count as) " expressions for 'auto " (:name n) "'"))
+                    (first as))
                   :else nil)
         ;; (cpp-read-indep, the checker: [dcl.type.auto.deduct]/5 with [dcl.type.decltype]/1.3, `decltype(auto) j = i;` of an
         ;; unparenthesized name of a variable declared T&& deduces T&&, which binds no lvalue, the name i an lvalue ([dcl.init.ref]/5.4.4):
@@ -24714,8 +24728,10 @@
         t0 t
         _ (when (and (checking?) pre (= :init-list (:op pre)) (= :auto (:k t)) (not il)) (cx-il-deduce-mixed! pre))
         t (cond il il
-                (and pre (= :auto (:k t)) (:decltype t) (not (#{"call" "list"} (:init n)))) ; (cpp-loud-1224: the generator's too, `decltype(auto) r = (x);`)
-                (let [d (decltype-auto-of init pre)] (placeholder-check! (:scope ctx) t d "initializer" n) d)
+                (and pre (= :auto (:k t)) (:decltype t) (or (not (checking?)) (not (#{"call" "list"} (:init n))))) ; (cpp-loud-1224: the generator's too, `decltype(auto) r = (x);`)
+                (let [;; (cpp-deleted-move-1224: `decltype(auto) d(e)` and `d{e}`, of the one expression e)
+                      init (if (and (not (checking?)) (#{"ParenListExpr" "InitListExpr"} (:kind init)) (= 1 (count (kids init)))) (first (kids init)) init)
+                      d (decltype-auto-of init pre)] (placeholder-check! (:scope ctx) t d "initializer" n) d)
                 pre (deduce-auto t pre (:scope ctx) "initializer" n) :else t)
         _ (upd-var! id assoc :ty t)
         ;; (cpp-sema-rest3, the checker: a placeholder's deduced type judged as local-var! judges a declared one, a closure's before
@@ -24749,7 +24765,7 @@
            "call" (init-for t ci ctx :direct)
            "list" (init-for t ci ctx :list)
            (init-for t ci ctx (if (= :init-list (:op ci)) :list :copy)))
-      pre (init-for t pre ctx (if (= :init-list (:op pre)) :list :copy))
+      pre (init-for t pre ctx (cond (= :init-list (:op pre)) :list (and (not (checking?)) (#{"call" "list"} (:init n))) :direct :else :copy))
       (nil? init) (init-for t nil ctx :default)
       ;; (cpp-rind, the checker: [dcl.init.general]/16.9 (C++23 /16.9), a scalar or a reference to one direct-initialized by a
       ;; parenthesized braced-init-list, `int a({0});`: the braced list no expression a scalar converts from, GCC's "cannot convert
@@ -28518,7 +28534,7 @@ protected:
                                      (do (upd-var! id assoc :ginit (global-init id))
                                          ;; (cpp-static-assert-1224: a constexpr variable's, whether or not it is emitted)
                                          (let [v (var* id)]
-                                           (when (and (not (checking?)) (or (:constexpr v) (:cg-constexpr v)) (not (:tls v)))
+                                           (when (and (not (checking?)) (or (:constexpr v) (:cg-constexpr v))) ; (a thread-local one too, cpp-deleted-move-1224)
                                              (when-let [m (constexpr-refusal v (:ginit v))] (fail :constexpr m))))))))))]
            (loop [i 0]
              (let [order @*order*]
