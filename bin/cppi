@@ -30,7 +30,7 @@
 #                               digests of what it was built from (runtime-key), OUT/key their digest, written once it passes
 #                               By the checkout's own program, compiled, where one is proved to be it (bin/lib/cppi/own-host.bash;
 #                               CPPI_OWN_HOST=none: never), else evaluated on the tools' host, said; OUT/host: own or host. With its own,
-#                               three units a build are made again evaluated and must be the same bytes (CPPI_GEN_GUARD=N, or all)
+#                               three units a build are made again evaluated on stage 0 and must be the same bytes (CPPI_GEN_GUARD=N, or all)
 #   bin/cppi runtime-key [OUT|--print [OUT]]
 #                               OUT's key against the checkout's (eh.c.ae, units.edn and the shims, the IR's pin and pack, the
 #                               tarballs' pins, the targets' trees, runtime-build's own steps, gcc's flags, gcc, clang, the tools'
@@ -365,10 +365,11 @@ runtime_key() { # runtime_key [OUT]: what the lowered runtime is built from, a d
   # the recorded clang line unless CPPI_LIVE (ORS12 (a): no clang in the records' mode; the host's when live, the same text when the host is the recorded one)
   if cpr_live; then printf '%s  clang --version\n' "$(clang --version | head -1 | sha256sum | cut -d' ' -f1)"
   else printf '%s  clang --version\n' "$(cpr_clang_line | sha256sum | cut -d' ' -f1)"; fi
-  # (runtime-compiled-1224: OUT built by a program proved to be the checkout's, bin/lib/cppi/own-host.bash: every source it ran is the
-  # checkout's, so the sources are the key, the closure's below and the core's here, not the program's own digest)
+  # (runtime-compiled-1224: OUT built by a program proved to be the checkout's, bin/lib/cppi/own-host.bash: its tools' sources are the key,
+  # the closure's below, not the program's own digest. Its runtime and its core are in no key, as they are not the checkout's either on
+  # stage 0: each step that takes the runtime reads this key, and would read them; OUT/host.made names them, rt_host_note says a change)
   if [ "${rt_kind:-$(rt_kind_of "${1:-}")}" = own ]; then
-    printf '%s  the core of the checkout'"'"'s own program\n' "$(cppi_own_core)"
+    echo "own  the checkout's own program"
   else
     . "$root/bin/lib/host.bash"
     exe=$(arbace_host_exe)
@@ -390,7 +391,6 @@ rt_closure() { # rt_closure RAW CLOSURE: the scriptbases a build's tools loaded 
   local s f e k p tsp exe
   tsp=$(sed -n '/method ^:static toolSource/,/^ *$/p' "$root/arbace/lang/RT.ae" | grep -o '\.\(startsWith\|equals\) scriptbase "[^"]*"' \
     | sed 's/^\.\([a-zA-Z]*\) scriptbase "\(.*\)"$/\1 \2/' || true)
-  [ "${rt_kind:-host}" != own ] || tsp="" # the checkout's own program: no file of the host's to tell apart, each hashed
   LC_ALL=C sort -u "$1" | while read -r s; do
     [ -n "$s" ] || continue
     f=$s
@@ -522,19 +522,24 @@ rt_ours_match() { local p; for p in $(rt_ours_glob); do case $1 in "$p"*) return
 cppi_runtime_route_default=auto
 rt_route() { echo "${CPPI_RUNTIME_ROUTE:-$cppi_runtime_route_default}"; }
 rt_gen() { # rt_gen JOBS MEMLIMIT LIST LOG RUN...: gen-batch over LIST in JOBS processes, each by RUN (arbace_tool, or cppi_evaluated DIR)
-  local gj=$1 gl=$2 list=$3 log=$4 i pids=() bad=""; shift 4
+  # (the list is this call's by its name in LIST.claim: a generator that outlived a killed build stops there, arbace.cpp.codegen's gen-batch)
+  local gj=$1 gl=$2 list=$3 log=$4 i pids=() bad="" name; shift 4
+  name=$(date -u +%Y%m%dT%H%M%S).$BASHPID.$RANDOM; echo "$name" > "$list.claim"
   for ((i = 1; i <= gj; i++)); do
-    ( export CPP_GEN_GNU=1 CPP_GEN_CLAIM=1 GOMEMLIMIT=$gl; "$@" -m arbace.cpp.codegen gen-batch "$list" > "$log.$i" 2>&1 ) & pids+=($!)
+    ( export CPP_GEN_GNU=1 CPP_GEN_CLAIM=$name GOMEMLIMIT=$gl; "$@" -m arbace.cpp.codegen gen-batch "$list" > "$log.$i" 2>&1 ) & pids+=($!)
   done
   for ((i = 1; i <= gj; i++)); do wait "${pids[i-1]}" || { bad="$bad $i"; tail -5 "$log.$i" >&2; }; done
   for ((i = 1; i <= gj; i++)); do cat "$log.$i"; rm -f "$log.$i"; done > "$log"
   [ -z "$bad" ] || { echo "runtime-build: of $gj generators failed:$bad" >&2; return 1; }
 }
 runtime_guard() { # runtime_guard gen JOBS MEMLIMIT | lower JOBS | read: compiled = evaluated (runtime-compiled-1224). The checkout's own
-  # program made the runtime with its compiled code; here the same program makes some of its units again with the tools' namespaces
-  # evaluated from the checkout's text (cppi_evaluated), as stage 0 does, and each text must be the same bytes: the IR (or the refusal),
-  # the lowered C, and ci's forms. CPPI_GEN_GUARD=N units a build (3), all for every unit (the final proofs). Three of the units
-  # under 75 s each, chosen by the build's key, so that another build holds others. OUT/guard/units names them.
+  # program made the runtime with its compiled code, its own jrt, JDK classes and core; here stage 0, another program, makes some of
+  # its units again with the tools' namespaces evaluated from the checkout's text (cppi_evaluated), and each text must be the same bytes:
+  # the IR (or the refusal), the lowered C, and ci's forms. CPPI_GEN_GUARD=N units a build (3), all for every unit (the final proofs).
+  # Three of the units under 75 s each, chosen by the build's key, so that another build holds others. OUT/guard/units names them.
+  # What is left: a fault of the program's runtime (jrt, the JDK's classes) or of its compiled code that none of the units guarded
+  # shows stays in the runtime made; and as neither they nor the core are in the runtime's key, a later change to them makes no
+  # runtime stale: OUT/host.made is what it was made on, said where the checkout's is another (rt_host_note).
   local stage=$1 g=$rt/guard u d x a f n=${CPPI_GEN_GUARD:-3} bad="" k jobs=1
   [ "$(rt_kind_of "$rt")" = own ] || return 0
   case $n in all) jobs=${2:-1} ;; ''|*[!0-9]*|0) echo "runtime-build: CPPI_GEN_GUARD=$n is neither a number of units nor all" >&2; return 1 ;; esac
@@ -551,6 +556,7 @@ runtime_guard() { # runtime_guard gen JOBS MEMLIMIT | lower JOBS | read: compile
       rm -f "$g/all.tsv"
       cut -f3 "$g/gen.tsv" | while read -r d; do mkdir -p "$d"; echo "${d#"$g/u/"}"; done > "$g/units"
       [ -s "$g/units" ] || { echo "runtime-build: the guard has no unit" >&2; return 1; }
+      cppi_evaluated_src "$g" || return 1 # (once, before the processes that read it)
       rt_gen "$jobs" "$3" "$g/gen.tsv" "$g/gen.log" cppi_evaluated "$g" || return 1
       while read -r u; do
         d=$rt/units/$u/ours; f=gen.ll; [ -f "$d/gen.ll" ] && [ ! -f "$d/gen.refused" ] || f=gen.refused
@@ -564,7 +570,7 @@ runtime_guard() { # runtime_guard gen JOBS MEMLIMIT | lower JOBS | read: compile
       while IFS=$'\t' read -r u x d; do cmp "$rt/units/$u/lowered.c" "$d/lowered.c" >&2 || bad="$bad $u"; done < "$g/lower.tsv" ;;
     read)
       [ -s "$g/units" ] || { echo "runtime-ci: $g names no unit" >&2; return 1; }
-      rm -rf "$g/ci"; mkdir -p "$g/ci"
+      rm -rf "$g/ci" "$g/src"; mkdir -p "$g/ci"
       while read -r u; do printf '%s\t%s\n' "$u" "$rt/units/$u/lowered.c"; done < "$g/units" > "$g/ci/list.tsv"
       ( cd "$root" && export GOMEMLIMIT=${CPPI_CI_MEMLIMIT:-2500MiB}; cppi_evaluated "$g" -m arbace.cpp.run read-lib "$g/ci" "$g/ci/list.tsv" "$jobs" ) > "$g/read.log" 2>&1 || { tail -5 "$g/read.log" >&2; return 1; }
       # (the units' forms and their headers', and one of them at least)
@@ -575,12 +581,18 @@ runtime_guard() { # runtime_guard gen JOBS MEMLIMIT | lower JOBS | read: compile
   [ -z "$bad" ] || { echo "runtime-build: the checkout's own program ($ARBACE_HOST_EXE) writes another text compiled than evaluated ($stage):$bad" >&2; return 1; }
   echo "runtime-build: compiled = evaluated ($stage): $(tr '\n' ' ' < "$g/units" | cut -c1-200)" >&2
 }
+rt_host_note() { # rt_host_note OUT: said where OUT was made by the checkout's own program on another runtime or core than the checkout's now
+  local was # (runtime-key by hand and the gate's cpp-runtime, runtime-ci --made: it hashes them all, which only a build's step may read)
+  [ "$(rt_kind_of "$1")" = own ] && [ -f "$1/host.made" ] || return 0
+  was=$(diff "$1/host.made" <(cppi_own_made) | sed -n 's/^< \([a-z]* .\{12\}\).*/\1/p' | tr '\n' ' '); [ -n "$was" ] || return 0
+  echo "$1 was made on another runtime or core than this checkout's (${was% }): current by its tools' sources, not made again" >&2
+}
 rt_own() { # rt_own: ARBACE_HOST_EXE the checkout's own program where one is proved (status 0), else the tools' host as it was, said
   local own why
   why=$(mktemp "$TMPDIR/rt-own.XXXXXX")
   if own=$(cppi_own_host 2>"$why"); then
-    rm -f "$why"; export ARBACE_HOST_EXE=$own
-    echo "runtime-build: by the checkout's own program, compiled: $own" >&2; return 0
+    export ARBACE_HOST_EXE=$own
+    echo "runtime-build: by the checkout's own program, compiled: $(tail -n 1 "$why")" >&2; rm -f "$why"; return 0
   fi
   echo "runtime-build: EVALUATED on the tools' host, hours where the compiled tools take minutes: no program is proved to be this checkout's:" >&2
   sed 's/^/runtime-build:   /' "$why" >&2; rm -f "$why"; return 1
@@ -620,7 +632,7 @@ runtime_ours() { # CP240 (c), CODEGEN.md G5c: the C++ units whose name begins wi
   # at 4 GiB, the texts the same bytes: under the lower limit half the CPU was the collector's.) So by the memory the caller holds
   # (GATE_STEP_MEM_GIB, else HEAVY_MEM_GIB): a process for each 3 GiB of it, four at most, at 2500 MiB each; no memory told: one, at
   # GOMEMLIMIT, as before. CPPI_GEN_JOBS and CPPI_GEN_MEMLIMIT say otherwise. The processes take the units off one list
-  # (CPP_GEN_CLAIM: gen-batch makes OUT/claim before a unit, and leaves a unit claimed), so that a long unit holds up no other;
+  # (CPP_GEN_CLAIM: gen-batch makes OUT/claim.NAME before a unit, and leaves a unit claimed), so that a long unit holds up no other;
   # the long units first: format.cc 13 minutes and tzdb.cc 8, C++17's and exp/'s 2 to 5, the rest under 75 s (two processes, load 40),
   # so that none is begun last and runs on alone.
   if [ -s "$rt/ours.tsv" ]; then
@@ -700,9 +712,9 @@ runtime_build() {
   rt=$root/.tmp/cppi/runtime; local update="" jobs=${CPPI_JOBS:-4} t
   while [ $# -gt 0 ]; do case $1 in --update) update=1; shift ;; --jobs) jobs=$2; shift 2 ;; -*) echo "runtime-build: unknown option $1" >&2; exit 2 ;; *) rt=$1; shift ;; esac; done
   mkdir -p "$rt"; rt=$(cd "$rt" && pwd); export rt
-  rm -rf "$rt/guard"; rm -f "$rt/host" "$rt/key" "$rt/key.txt" "$rt/key.start" "$rt/key.records" "$rt/key.records.txt" "$rt/key.records.start"
+  rm -rf "$rt/guard"; rm -f "$rt/host" "$rt/host.made" "$rt/key" "$rt/key.txt" "$rt/key.start" "$rt/key.records" "$rt/key.records.txt" "$rt/key.records.start"
   # runtime-compiled-1224: by the checkout's own program where one is proved to be it; OUT/host says which
-  local rt_kind=host; if rt_own; then rt_kind=own; fi; echo "$rt_kind" > "$rt/host"
+  local rt_kind=host; if rt_own; then rt_kind=own; cppi_own_made > "$rt/host.made"; fi; echo "$rt_kind" > "$rt/host"
   # the key of what the build starts from (review 018's R5): an edit during the build's minutes gives a runtime that is stale at
   # the end, not one keyed to the edit and built from the old file; a live build also the records' key (ORS27: it serves both)
   if cpr_gcc; then runtime_key > "$rt/key.start"; fi
@@ -786,6 +798,8 @@ runtime_ci_key() { # runtime_ci_key OUT: OUT/ci/key's value at the checkout (c_s
 runtime_ci() { # runtime_ci [OUT]: OUT/ci, the lowered runtime's units read by repr/c as ci's library (CX8; arbace.cpp.run's
   # read-lib), made again when its key (OUT's key, the reader's sources and opts: arbace/cpp/run.ae, repr/c, the C target ARBACE_C_HOST (c/target, CP400 (a)))
   # changed; runtime-build first when OUT is not at the checkout's key. Prints OUT/ci.
+  local made="" # (--made, the gate's cpp-runtime: rt_host_note's line too)
+  [ "${1:-}" != --made ] || { made=1; shift; }
   local out=${1:-${CPPI_RUNTIME:-$root/.tmp/cppi/runtime}} k u
   if ! runtime_key_check "$out" 2>"$TMPDIR/cppi-rtkey.log" || [ ! -f "$out/rt.c" ] \
      || [ "$(cut -f1 "$out/units.tsv" | while read -r u; do [ -f "$out/units/$u/lowered.c" ] || echo missing; done | grep -c missing)" != 0 ]; then
@@ -795,7 +809,7 @@ runtime_ci() { # runtime_ci [OUT]: OUT/ci, the lowered runtime's units read by r
     # its judge too, went on to write the key and this returned 0
     "$root/bin/cppi" runtime-build "$out" >&2 || exit 1
   fi
-  out=$(cd "$out" && pwd)
+  out=$(cd "$out" && pwd); [ -z "$made" ] || rt_host_note "$out"
   # CP400 (a): the headers ci's overrides include (test/cpp/runtime/ci/*.c: <stdarg.h>, <stdio.h>) from C's sysroot, Arbace's
   # (c/include and musl's tarball, .tmp/c-target/KEY) under c/target, gcc's pack under ARBACE_C_TARGET=gcc, never the host's
   # /usr/include; the sysroot's name (its content's digest) in the keys
@@ -1199,7 +1213,7 @@ case ${1:-} in
   runtime) arbace_tool -m arbace.cpp.lower lower-rt "$root/arbace/cpp/rt/eh.c.ae" "$2" ;;
   runtime-build) shift; runtime_build "$@" ;;
   runtime-key) if [ "${2:-}" = --print ]; then runtime_key "${3:-}"; exit 0; fi
-               out=${2:-$root/.tmp/cppi/runtime}; if runtime_key_check "$out"; then echo current; else echo stale; exit 1; fi ;;
+               out=${2:-$root/.tmp/cppi/runtime}; if runtime_key_check "$out"; then rt_host_note "$out"; echo current; else echo stale; exit 1; fi ;;
   selftest) shift; exec "$root/test/cpp/selftest/run" "$@" ;;
   testsuite) testsuite ;;
   list) case ${2:-} in

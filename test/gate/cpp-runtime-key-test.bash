@@ -54,7 +54,7 @@ rt_closure_lines "$d/l2" "$d/since" | grep -q '^edited during the build  ' && ok
 # the gate's step: runtime-ci alone
 for f in test/gate/steps.edn test/gate/crops/cpp.edn; do
   c=$(awk '/:name cpp-runtime :mem-gib/ { on = 1 } on && /:cmd / { print; exit }' "$src/$f")
-  case $c in *'"bin/cppi runtime-ci"'*) ok "$f: cpp-runtime runs runtime-ci alone" ;; *) bad "$f: cpp-runtime's command is $c" ;; esac
+  case $c in *'"bin/cppi runtime-ci --made"'*) ok "$f: cpp-runtime runs runtime-ci alone" ;; *) bad "$f: cpp-runtime's command is $c" ;; esac
 done
 # runtime-gen-1224: runtime_ours' generators, the processes by the memory held and each unit made once; one that dies, or a unit no one
 # made, fails the build by name (under auto it would take the pack's IR in silence). The generator a stand-in that claims as gen-batch does
@@ -66,7 +66,7 @@ gens() { # gens NAME SETTING...: runtime_ours over five units in a fresh OUT, it
     export rt=$o gcc_root=$d/gcc; root=$d/fake; mkdir -p "$root/bin/lib/repr-cpp"; : > "$root/bin/lib/repr-cpp/sysroot.bash"
     cpp_sysroot() { :; }; runtime_guard() { echo "$*" > "$rt/guarded"; }; c_lib_refused() { return 1; }; rt_route() { echo auto; }; rt_ours_glob() { echo all; }; rt_ours_match() { return 0; }
     arbace_tool() { local x a o2 f; echo "$GOMEMLIMIT" >> "$rt/procs"; [ -z "${DIES:-}" ] || return 137
-      while IFS=$'\t' read -r x a o2 f; do ( set -C; : > "$o2/claim" ) 2> "$rt/claim.err" || continue; sleep 0.2
+      while IFS=$'\t' read -r x a o2 f; do ( set -C; : > "$o2/claim.$CPP_GEN_CLAIM" ) 2> "$rt/claim.err" || continue; sleep 0.2
         echo "$x" >> "$rt/made"; case $x in *"${LEAVES:-none}"*) ;; *) echo ours > "$o2/gen.ll" ;; esac; done < "${@: -1}"; }
     eval "$(sed -n '/^runtime_ours() {/,/^}/p; /^rt_gen() {/,/^}/p' "$src/bin/cppi")"; runtime_ours ) > "$o/log" 2>&1
 }
@@ -81,4 +81,27 @@ done
 o=$(sed 's/\.cc\t.*//; s/.*gcc\///' "$d/gen-m12/ours.order" | tr '\n' ' '); [ "$o" = "c++20/tzdb c++17/b a x y " ] && ok "the long units first" || bad "the order: $o"
 ! gens dies HEAVY_MEM_GIB=12 DIES=1 && grep -q 'of 4 generators failed: 1 2 3 4' "$d/gen-dies/log" && ok "a generator that dies fails the build" || bad "a dying generator: $(tail -1 "$d/gen-dies/log")"
 ! gens leaves HEAVY_MEM_GIB=12 LEAVES=x.cc && grep -q 'no generator made or refused: x.cc' "$d/gen-leaves/log" && ok "a unit left unmade fails the build by its name" || bad "an unmade unit: $(tail -1 "$d/gen-leaves/log")"
+# runtime-compiled-1224: the guard's program is not the one that made the runtime; its sources whole or not there; a build's name of its own
+( root=$src; ARBACE_HOST_EXE=/not/this; arbace_host_exe() { echo "${ARBACE_HOST_EXE:-stage0}"; }
+  eval "$(sed -n '/^cppi_guard_exe() /p; /^cppi_tools_of() /p; /^cppi_evaluated_src() {/,/^}/p; /^cppi_evaluated() {/,/^}/p' "$src/bin/lib/cppi/own-host.bash")"
+  [ "$(cppi_guard_exe) $(CPPI_GUARD_HOST=x cppi_guard_exe) $ARBACE_HOST_EXE" = "stage0 x /not/this" ] || exit 1
+  # (a stand-in of both programs: it logs the namespaces it "loads")
+  printf '#!/bin/bash\nprintf "%%s\\n" arbace/core arbace/c/a arbace/cpp/codegen arbace/repr/c ${MORE:-} > "$ARBACE_LOADED_LOG"\n' > "$d/exe"; chmod +x "$d/exe"
+  root=$d/evroot; mkdir -p "$root"/arbace/{c,cpp,repr}; for f in c/a cpp/codegen repr/c repr/b; do echo "$f" > "$root/arbace/$f.ae"; done
+  export ARBACE_HOST_EXE=$d/exe CPPI_GUARD_HOST=$d/exe; mkdir -p "$d/ev/src.new/arbace/c"; echo cut > "$d/ev/src.new/arbace/c/half.ae"
+  ARBACE_LOADED_LOG=$d/ev/caller cppi_evaluated "$d/ev" && [ ! -e "$d/ev/src.new" ] && [ "$(wc -l < "$d/ev/caller")" = 4 ] || exit 1
+  [ "$(cd "$d/ev/src" && find . -name '*.ae' -exec tail -qn 1 {} + | sort | uniq -c | tr -s ' ')" = " 3 ;; evaluated (cppi_evaluated)" ] || exit 1
+  ! MORE=arbace/repr/b cppi_evaluated "$d/ev" 2> "$d/ev/err" && grep -q 'not from the evaluated copies: arbace/repr/b.ae' "$d/ev/err" ) \
+  && ok "the guard's program is stage 0, its tools' sources a whole copy, each marked, none loaded from elsewhere" || bad "the guard's program or its sources"
+n1=$(cat "$d/gen-m12/ours.order.claim"); n2=$(cat "$d/gen-all/ours.order.claim")
+[ -n "$n1" ] && [ "$n1" != "$n2" ] && [ -f "$d/gen-m12/units/x.cc/ours/claim.$n1" ] && ok "each build claims by a name of its own" || bad "the claims' names: $n1, $n2"
+# rt_host_note: said, and only where the runtime or the core that made OUT is another
+( root=$src; mkdir -p "$d/hn"; cppi_own_made() { echo "runtime aaaaaaaaaaaaaaa"; echo "core bbbbbbbbbbbbbbb"; }
+  eval "$(sed -n '/^rt_kind_of() /p; /^rt_host_note() {/,/^}/p' "$src/bin/cppi")"
+  echo own > "$d/hn/host"; cppi_own_made > "$d/hn/host.made"; [ -z "$(rt_host_note "$d/hn" 2>&1)" ] || exit 1
+  sed -i 's/ aaa/ zzz/' "$d/hn/host.made"; rt_host_note "$d/hn" 2>&1 | grep -q 'another runtime or core than this checkout.s (runtime zzzaaaaaaaaa)' || exit 1
+  echo host > "$d/hn/host"; [ -z "$(rt_host_note "$d/hn" 2>&1)" ] ) && ok "a runtime made on another jrt is said" || bad "rt_host_note"
+# a key of the program's own names no file that a step taking the runtime does not declare: the core is embedded there too
+( rt_kind=own; "$src/bin/cppi" runtime-key --print "$out" > /dev/null; eval "$(sed -n '/^rt_closure() {/,/^}/p' "$src/bin/cppi")"; root=$src
+  rt_closure "$d/loaded.raw" "$d/loaded.own" 2> "$d/closure.err"; cmp "$d/loaded.own" "$d/loaded" ) && ok "the closure of the checkout's own program: the core embedded, as stage 0's" || bad "the own program's closure"
 [ "$fails" = 0 ] && echo "cpp-runtime-key-test: ok" || { echo "cpp-runtime-key-test: $fails failures"; exit 1; }
