@@ -8776,7 +8776,15 @@
 
 (defn- ce-kill! [cells] (when (and *ce-dead* (seq cells)) (swap! *ce-dead* into cells)))
 
-(defn- ce-temp! [c] (when *ce-temps* (swap! *ce-temps* conj c)) c)
+(def ^:dynamic *ce-extends*
+  "cx2-assert-1225: [ROOTS MADE] while a reference's initializer is evaluated: the expressions whose temporary the reference extends
+  (ce-extend-roots, an IdentityHashMap) and an atom of the cell the one that ran made; or nil."
+  nil)
+
+(defn- ce-temp!
+  "The cell `c` a temporary of the full-expression, made by the expression `e`."
+  ([c] (when *ce-temps* (swap! *ce-temps* conj c)) c)
+  ([c e] (when-let [[roots made] *ce-extends*] (when (.containsKey ^java.util.IdentityHashMap roots e) (reset! made c))) (ce-temp! c)))
 
 ;; cpp-ce2 (the checker): the evaluation's allocations, P0784R7 ([expr.const]/5.20, /6): {cell {:array bool :at the new-expression's
 ;; position :freed bool}}; *ce-heap-top* true below the outermost evaluation, whose end checks them (ce-heap-end!)
@@ -8895,19 +8903,18 @@
     ;; operand is a temporary of its value, a99929's c1.C's f18 and f5)
     (:derived-lv :reinterpret-lv) (recur (:e e))
     false))
-(defn- ce-extended-arm?
-  "cx2-assert-1225: whether the glvalue `e` is, by an arm of ?:, the right operand of a comma or an element of an array member, a temporary
-  object or a subobject of one, whose lifetime the reference extends too ([class.temporary]/6.2, /6.8, /6.9), as codegen's extend-roots:
-  `const T &k = b ? static_cast<const T &>(T(2)) : c;`, whose T(2) had ended with the declaration. The arm that ran may be no temporary:
-  the caller extends one of this evaluation's alone."
+(defn- ce-extend-roots
+  "cx2-assert-1225: the expressions whose temporaries a reference bound to the glvalue `e` extends ([class.temporary]/6), codegen's extend-roots:
+  the arms of ?:, the right operand of a comma, the array of an element: `const T &k = b ? static_cast<const T &>(T(2)) : c;`, whose T(2) had ended
+  with the declaration. The one that runs makes the temporary (*ce-extends*), or none: `b ? id(T(1)) : ...`'s T(1) is the call's argument."
   [e]
   (case (:op e)
-    :cond (or (ce-extended-arm? (:then e)) (ce-extended-arm? (:else e)))
+    :cond (into (ce-extend-roots (:then e)) (ce-extend-roots (:else e)))
     :comma (recur (:r e))
-    :field (recur (:obj e))
+    (:field :mfield) (recur (:obj e))
     (:base-lv :derived-lv :reinterpret-lv :decay) (recur (:e e))
-    :deref (let [p (:e e)] (and (= :ptradd (:op p)) (ce-extended-arm? (:p p))))
-    (ce-extended-temp? e)))
+    :deref (let [p (:e e)] (if (= :ptradd (:op p)) (recur (:p p)) [e]))
+    [e]))
 
 (defmacro ^:private ce-full-expr
   "The body evaluated as a full-expression: the temporaries it makes die at its end."
@@ -10296,14 +10303,16 @@
                                                                     ;; its value indeterminate, [basic.indet], nil)
                                                                     (case (:i init) :expr (ce-init (:ty v) init @env) :none (if (and (checking?) (abi/scalar? at)) nil 0) 0))
                                  (and init (or (abi/class? at) (abi/ref? (:ty v))))
-                                 (try (let [r (ce-init (:ty v) init @env)]
+                                 (try (let [ext? (and (abi/ref? (:ty v)) (= :bind (:i init)))
+                                            made (atom nil)
+                                            r (binding [*ce-extends* (when ext? [(let [m (java.util.IdentityHashMap.)] (doseq [x (ce-extend-roots (:e init))] (.put m x true)) m) made])]
+                                                (ce-init (:ty v) init @env))]
                                         ;; (n-review-b: a reference bound to a temporary's member or base subobject extends the
                                         ;; temporary's lifetime to the reference's, [class.temporary]/6, `const int& r = S{}.x;`:
                                         ;; its cell kept out of the full-expression's temporaries; not through a call's result)
                                         (when (and *ce-temps* (abi/ref? (:ty v)) (or (and (= :bind (:i init)) (ce-extended-temp? (:e init)))
                                                                                      (and (or (checking?) *ce-manifest*) (= :bind-temp (:i init)))
-                                                                                     (and (= :bind (:i init)) (ce-loc? r) (ce-extended-arm? (:e init))
-                                                                                          (some #(identical? (::cell r) %) @*ce-temps*)))
+                                                                                     (and ext? (ce-loc? r) @made (identical? (::cell r) @made)))
                                                    (ce-loc? r))
                                           (let [c (::cell r)]
                                             (swap! *ce-temps* (fn [ts] (filterv #(not (identical? % c)) ts)))
@@ -10839,11 +10848,11 @@
                    p (when from (ce-base-path from (:to e)))]
                (when-not p (not-constant "a base subobject"))
                (update (ce-lv (:e e) env) ::path into p))
-    :temp (let [l (ce-cell-loc (ce-init (:ty e) (:init e) env))] (ce-temp! (::cell l)) l)
-    :temp-obj (let [l (ce-cell-loc (ce-eval e env))] (ce-temp! (::cell l)) l)
+    :temp (let [l (ce-cell-loc (ce-init (:ty e) (:init e) env))] (ce-temp! (::cell l) e) l)
+    :temp-obj (let [l (ce-cell-loc (ce-eval e env))] (ce-temp! (::cell l) e) l)
     :cond (if (zero? (ce-num (ce-eval (:c e) env))) (ce-lv (:else e) env) (ce-lv (:then e) env))
     :comma (do (ce-discard (comma-left (:l e)) env) (ce-lv (:r e) env))
-    :call (let [v (ce-eval e env)] (if (ce-loc? v) v (let [l (ce-cell-loc v)] (ce-temp! (::cell l)) l)))
+    :call (let [v (ce-eval e env)] (if (ce-loc? v) v (let [l (ce-cell-loc v)] (ce-temp! (::cell l) e) l)))
     ;; (cpp-ce2, the checker: a dynamic_cast to a reference, ce-dyncast)
     :dyncast (if (and (checking?) (:ref e)) (ce-dyncast e env) (not-constant "the object of :dyncast"))
     ;; (h-cpp-consteval: a const_cast's lvalue, the type the same but its cv-qualifiers, [expr.const.cast]/4: the object itself)
