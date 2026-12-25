@@ -1,0 +1,142 @@
+;; goi's method lookup of a compiled type the table does not list (go-ordinary-1225, doc/go/GOI-SPEC.md "Since v1: a compiled type
+;; the table does not list"): reflectHas and reflectMethodExpr over errors' joinError and fmt's wrapError, unexported types whose
+;; exported methods are reflect's; a method the linker may drop with its type (goi's refusal, never a runtime error), a signature
+;; naming an interpreted interface (no compiled method's), a method value String not Stringer's. Hand-written; parsed by Go's gofmt
+;; and its functions type-checked and run under the pinned go apart from the package (stubs for goi's own), its run here owed at
+;; the proofs' build.
+(in-ns 'go.arbace.goi)
+
+(go/file "method_test.go"
+  :imports [[errors "errors"] [fmt "fmt"] [reflect "reflect"] [runtime "runtime"] [testing "testing"] [jrt "arbace/jrt"]])
+
+(go/func sigType "sigType is a compiled signature as a descriptor of its RT, an interface method's Sig.\n"
+  ^{:tag (* Type)} [^any f]
+  (addr (lit Type :RT (reflect/TypeOf f) :Mem (reflect/TypeOf f) :Compiled true)))
+
+(go/func TestReflectHas [^{:tag (* testing/T)} t]
+  (let [j (reflect/TypeOf (errors/Join (errors/New "a") (errors/New "b")))
+        w (reflect/TypeOf (fmt/Errorf "x %w" (errors/New "y")))
+        many (lit IMethod :Key "Unwrap" :Sig (sigType (fn ^{:tag (slice error)} [] nil)))
+        one (lit IMethod :Key "Unwrap" :Sig (sigType (fn ^error [] nil)))]
+    (when (or (not (reflectHas j many)) (reflectHas j one))
+      (.Errorf t "joinError: Unwrap() []error %v, Unwrap() error %v; want true, false" (reflectHas j many) (reflectHas j one)))
+    (when (or (not (reflectHas w one)) (reflectHas w many))
+      (.Errorf t "wrapError: Unwrap() error %v, Unwrap() []error %v; want true, false" (reflectHas w one) (reflectHas w many)))
+    (when (reflectHas j (lit IMethod :Key "main.unwrap" :Sig (.-Sig many)))
+      (.Errorf t "an unexported key found on a compiled type"))
+    (when (reflectHas j (lit IMethod :Key "Missing" :Sig (.-Sig many)))
+      (.Errorf t "a method of no such name found"))
+    ;; the table's members first: compiledHas over a type the table does not list asks reflect
+    (when (not (compiledHas j many))
+      (.Errorf t "compiledHas(joinError, Unwrap() []error) = false"))))
+
+(go/func TestReflectMethodExpr [^{:tag (* testing/T)} t]
+  (let [a (errors/New "a")
+        j (errors/Join a (errors/New "b"))
+        (values g ok) (reflectMethodExpr (reflect/TypeOf j) "Unwrap")]
+    (when (not ok)
+      (.Fatalf t "reflectMethodExpr(joinError, Unwrap): none"))
+    (let [out (.Call (reflect/ValueOf g) (lit (slice reflect/Value) (reflect/ValueOf j)))
+          es (assert (slice error) (.Interface (aget out 0)))]
+      (when (or (!= (len es) 2) (!= (aget es 0) a))
+        (.Errorf t "Unwrap through the method expression: %v" es))))
+  (let [(values _ ok) (reflectMethodExpr (reflect/TypeOf (errors/New "x")) "Nope")]
+    (when ok
+      (.Errorf t "a method of no such name made"))))
+
+;; A method the linker may drop with its func type (no compiled code calls Lost or names its signature): reflect's lookup of it
+;; dereferences nil where it does (cmd/link's R_METHODOFF -1), and goi refuses it by name, never a runtime error of the program's
+;; own; where the test binary's linker keeps it, it is found with its signature.
+(go/type lostP "lostP is Lost's parameter type.\n" (struct ^int a))
+(go/type lostT "lostT has a method no code calls.\n" (struct))
+(go/method Lost "Lost is never called.\n" [^lostT _ ^lostP p ^{:tag (map lostP (chan uint16))} m]
+  :results [^complex64 c ^{:tag (array 7 lostP)} a]
+  (return))
+
+(go/func TestLostMethod [^{:tag (* testing/T)} t]
+  (defer ((fn []
+            (let [p (recover)]
+              (when (!= p nil)
+                (let [(values _ ok) (assert (* jrt/IllegalArgumentException) p)]
+                  (when (not ok)
+                    (.Errorf t "reflectSig(lostT, Lost) panicked with %v, not goi's refusal" p))))))))
+  (let [(values st ok) (reflectSig (reflect/TypeOf (lit lostT)) "Lost")]
+    (when (or (not ok) (!= (.NumIn st) 2) (!= (.NumOut st) 2))
+      (.Errorf t "reflectSig(lostT, Lost) = %v, %v" st ok))))
+
+;; A signature naming an interpreted interface (its RT any) is no compiled method's: storeT's Store(any, any) does not have
+;; interface{ Store(k, v my) } where my is an interpreted interface, nor Put([]my) by its Put([]any), while those it has.
+(go/type storeT "storeT has Store(any, any).\n" (struct))
+(go/method Store "Store does nothing.\n" [^storeT _ ^any k ^any v])
+(go/method Put "Put does nothing.\n" [^storeT _ ^{:tag (slice any)} k])
+
+(go/func TestNamesIface [^{:tag (* testing/T)} t]
+  (let [my (addr (lit Type :RT anyType :Mem anyType :Iface true :Name "main.my"))
+        ft (reflect/TypeOf (fn [^any k ^any v]))
+        rt (reflect/TypeOf (lit storeT))
+        own (lit IMethod :Key "Store" :Sig (sigType (fn [^any k ^any v])))
+        mine (lit IMethod :Key "Store" :Sig (addr (lit Type :RT ft :Mem ft :Ins (lit (slice (* Type)) my my))))
+        sl (addr (lit Type :RT (reflect/TypeOf (lit (slice any))) :Mem (reflect/TypeOf (lit (slice any))) :Elem my))
+        st (reflect/TypeOf (fn [^{:tag (slice any)} k]))
+        mineSl (lit IMethod :Key "Put" :Sig (addr (lit Type :RT st :Mem st :Ins (lit (slice (* Type)) sl))))]
+    ;; called here, so that the linker keeps them (a method it drops with its type is TestLostMethod's); their types are linked
+    ;; by sigType's funcs
+    (.Store (lit storeT) nil nil)
+    (.Put (lit storeT) nil)
+    (when (not (compiledHas rt own))
+      (.Errorf t "compiledHas(storeT, Store(any, any)) = false"))
+    (when (compiledHas rt mine)
+      (.Errorf t "compiledHas(storeT, Store(my, my)) = true: an interpreted interface compared as any"))
+    (when (not (compiledHas rt (lit IMethod :Key "Put" :Sig (sigType (fn [^{:tag (slice any)} k])))))
+      (.Errorf t "compiledHas(storeT, Put([]any)) = false"))
+    (when (compiledHas rt mineSl)
+      (.Errorf t "compiledHas(storeT, Put([]my)) = true"))))
+
+;; A method value of name String whose signature is not Stringer's: reflect's, as compiledMethodCall's call (not
+;; fmt.Stringer's String, whose call would panic: the type does not implement it)
+(go/type strOf "strOf has String(int) string.\n" (struct))
+(go/method String "String is k's text.\n" ^string [^strOf _ ^int k] (fmt/Sprint k))
+
+(go/var ^{:tag (interface (String ^string [^int k]))} strOfI (lit strOf))
+
+(go/func TestStringMethodValue [^{:tag (* testing/T)} t]
+  (let [x (fn ^any [^{:tag (* Frame)} fr] (lit strOf))
+        b (assert (* Bound) ((IfaceMethodValue x "String" "String" nil) nil))
+        (values g ok) (assert (func [any int] [string]) (.-Gofn b))]
+    ;; called here through an interface of its signature (a package variable: no call made direct), so that the linker keeps it
+    ;; and its type
+    (let [s strOfI]
+      (when (!= (.String s 4) "4")
+        (.Errorf t "strOf.String(4) = %q" (.String s 4))))
+    (when (not ok)
+      (.Fatalf t "the method value String of strOf is a %T" (.-Gofn b)))
+    (when (!= (g (.-Recv b) 3) "3")
+      (.Errorf t "String(3) through the method value: %q" (g (.-Recv b) 3)))))
+
+;; A failed assertion as Go's own *runtime.TypeAssertionError (goi-iface-names-1225), where the runtime writes goi's very message;
+;; goi's own where it cannot (an interface whose RT is any, a static interface of an unknown name).
+(go/type assertI "assertI is an interface type of the test's own.\n" (interface (M [])))
+
+(go/func TestLibraryAssertion [^{:tag (* testing/T)} t]
+  (let [str (addr (lit Type :RT ((inst reflect/TypeFor string)) :Compiled true))
+        it (addr (lit Type :RT ((inst reflect/TypeFor assertI)) :Iface true :Name "goi.assertI"))
+        old (addr (lit Type :RT anyType :Iface true :Name "main.my"))]
+    (.Lock typesMu)
+    (aset interp (.-RT it) it)
+    (.Unlock typesMu)
+    (range [_ c (lit (slice (struct ^any v ^{:tag (* Type)} t ^string iface ^string missing ^bool library))
+                  (lit _ 1 str "interface {}" "" true)
+                  (lit _ nil str "interface {}" "" true)
+                  (lit _ nil it "" "" true)
+                  (lit _ 1 it "interface {}" "M" true)
+                  (lit _ 1 str "goi.assertI" "" true)
+                  (lit _ "x" str "interface {}" "" true)
+                  (lit _ 1 old "interface {}" "M" false)
+                  (lit _ 1 str "main.nowhere" "" false))]
+      (let [e (addr (lit TypeAssertionError :iface (.-iface c) :asserted (typeName (.-t c)) :missing (.-missing c) :samePkg true))]
+        (when (!= (.-v c) nil)
+          (set! (.-concrete e) (.String (reflect/TypeOf (.-v c)))))
+        (let [got (libraryAssertion e (.-v c) (.-t c))
+              (values _ is) (assert (* runtime/TypeAssertionError) got)]
+          (when (or (!= is (.-library c)) (!= (.Error got) (.Error e)))
+            (.Errorf t "%q: Go's own %v, want %v (%q)" (.Error e) is (.-library c) (.Error got))))))))

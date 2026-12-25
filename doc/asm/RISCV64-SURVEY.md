@@ -2179,6 +2179,7 @@ files; no recorded line shows it); and ld.lld keeps a ZERO terminator after a st
   (the brief: amd64's and arm64's results kept). (a) enable it for both at their next object round, their checks rerun (MC/X86's
   and MC/AArch64's ELF tests with `.text N` would move only toward met); (b) RISC-V's alone. *Recommended: (a)*: it is
   MCObjectStreamer's, not RISC-V's.
+  Built as (a) by asm-ordinary-1225 (doc/asm/AMD64.md §7.1).
 - **RVS77 The two divergences found.** (a) fix both: `.uleb128`'s symbols registered at their labels and relocations only (the
   object assembler, RISC-V's directive), the static link's .eh_frame terminator as ld.lld writes it (`arbace/asm/link.ae`, after
   rv9-ifunc merges); (b) leave them until a test's line shows them. *Recommended: (a)*: both are small and the probes give their

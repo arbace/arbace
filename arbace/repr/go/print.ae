@@ -93,6 +93,48 @@
         (do (.append sb (subs text at))
             [(str sb) n])))))
 
+(def ^:private gc-pragma
+  "A comment text gc or the go command would take as a directive or a line directive (//go:, //line, //export, //extern,
+  //go:build): written with a blank after the //, so that a comment never becomes one."
+  #"^(go:|line[ :]|export |extern |\+build)")
+
+(defn file-comments
+  "go-print-lines-1225: the ; comments of a forms file's text, {line text}, each as the // comment it prints as in mode :lines
+  (the inverse of arbace.repr.go.layout's write-prepared, where the .ae's lines are the Go's: a line's comments alone are `;;`
+  and the Go comment's text after its //, a comment after code ` ;` and the text). The comments of the go/file form at line
+  `at`: those from it to the next go/file, and for the first go/file those before it too (the file's header). The printer
+  used to drop them all, so a re-read lost every comment the converter wrote (SPEC §10.4). A text gc would take as a directive
+  gets a blank after its //."
+  [^String text at]
+  (let [m (re-matcher clj-tokens text)
+        nls (java.util.ArrayList.)]
+    (loop [i (.indexOf text "\n")] (when (>= i 0) (.add nls (int i)) (recur (.indexOf text "\n" (int (inc i))))))
+    (let [line-of (fn [^long pos] (let [k (java.util.Collections/binarySearch nls (int pos))]
+                                    (inc (long (if (neg? k) (- (inc k)) k)))))
+          found (loop [from-i 0 cs [] files []]
+                  (if (.find m (int from-i))
+                    (let [t (.group m) c (.charAt t 0) st (.start m)]
+                      (cond
+                        (= c \") (recur (string-end text (.end m)) cs files)
+                        (= c \;)
+                        (let [bol (inc (.lastIndexOf text "\n" (int (dec st))))
+                              whole? (str/blank? (subs text bol st))
+                              body (if (and whole? (str/starts-with? t ";;")) (subs t 2) (subs t 1))
+                              body (if (re-find gc-pragma body) (str " " body) body)]
+                          (recur (.end m) (conj cs [(line-of st) (let [b (str/trimr body)]
+                                                                    ;; a /* */ comment of one line, which comment-text keeps after a blank, as it was
+                                                                    (if (re-matches #" /\*.*\*/" b) (subs b 1) (str "//" b)))])
+                                 files))
+                        (and (re-find #"^(go|arbace\.go)/file$" t) (pos? st) (= \( (.charAt text (dec st))))
+                        (recur (.end m) cs (conj files (line-of st)))
+                        :else (recur (.end m) cs files)))
+                    {:cs cs :files files}))
+          at (long at)
+          files (:files found)
+          lo (if (or (empty? files) (<= at (long (first files)))) 0 at)
+          hi (or (first (filter #(> (long %) at) files)) Long/MAX_VALUE)]
+      (into (sorted-map) (filter (fn [[l _]] (and (>= (long l) lo) (< (long l) (long hi))))) (:cs found)))))
+
 (defn- spelled-form? [x] (and (seq? x) (= 'go/spelled (first x)) (= 3 (count x))))
 
 (defn- unspell
@@ -284,7 +326,9 @@
               (code/ptok* "import" (:tok-pos p)) (e/sp)
               (when (:lparen p) (code/ptok* "(" (:lparen p)))
               (vreset! open p))
-          (e/soft :sep ";"))
+          (do (e/soft :sep ";")
+              ;; an import written by hand, with no group's parentheses open: a declaration of its own (print-semicolon-1224)
+              (when-not (:lparen @open) (code/ptok* "import" nil) (e/sp))))
         (when (or (:alias (meta v)) (#{"_" "."} (name-text nm)))
           (code/ptok* (name-text nm) (:name-pos (:go/pos (meta nm)))) (e/sp))
         (e/sp)
@@ -396,12 +440,16 @@
   package clause's name unless the file's :package says otherwise. In mode :lines a file of
   many declarations is printed in chunks, in parallel (print-emit's join!); the text is the
   same."
-  [{:keys [opts decls file src]} pkg-name {:keys [layout line-directives? line-file] :as popts}]
+  [{:keys [opts decls file src]} pkg-name {:keys [layout line-directives? line-file comments?] :as popts}]
   (if (= layout :full)
     (print-file-full file opts decls pkg-name)
   (let [lines? (case layout :lines true :gofmt false
                  (boolean (:line (meta file))))
-        state-opts {:lines? lines? :line-directives? (if (nil? line-directives?) true line-directives?)}]
+        state-opts {:lines? lines? :line-directives? (if (nil? line-directives?) true line-directives?)
+                    ;; go-print-lines-1225: the forms file's ; comments, on request (bin/repr-go print --comments)
+                    :comments (when (and lines? comments? src)
+                                (file-comments (String. (Files/readAllBytes (.toPath (File. (str src)))) StandardCharsets/UTF_8)
+                                               (or (:line (meta file)) 1)))}]
     (binding [e/*p* (e/new-state state-opts)
               e/*next* nil
               code/*explicit-groups* (code/uses-grouped? decls)]
@@ -443,6 +491,7 @@
                 (print-decl! decls a lines? popts false)
                 (doseq [i (range (inc a) b)] (print-decl! decls i lines? popts true)))))))
       (when-not (e/bol?) (e/nl 0))
+      (e/say-rest!)
       (e/result)))))
 
 (defn print-forms
@@ -548,9 +597,10 @@
         "--build" (recur (next as) (assoc opts :build true))
         "--gofmt" (recur (next as) (assoc opts :gofmt true))
         "--line-file" (recur (next as) (assoc opts :line-file true))
+        "--comments" (recur (next as) (assoc opts :comments? true))
         (let [[forms out] as]
           (when-not (and forms out (= 2 (count as)))
-            (println "usage: bin/repr-go print [--layout lines|gofmt|full] [--no-line-directives] [--line-file] [--src DIR [--build]] [--gofmt] FORMS.ae OUTDIR")
+            (println "usage: bin/repr-go print [--layout lines|gofmt|full] [--no-line-directives] [--line-file] [--comments] [--src DIR [--build]] [--gofmt] FORMS.ae OUTDIR")
             (System/exit 2))
           (let [{:keys [package files]} (print-package forms out opts)
                 outf (File. ^String out)]

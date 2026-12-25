@@ -118,7 +118,12 @@
 
 (def ^:dynamic *ix* "The package's tables: {:types :funcs :globals :sels} (HashMaps)." nil)
 
-(defn- tstr [ty] (try (t/type-str ty) (catch Exception _ nil)))
+(declare state)
+
+(defn- tstr
+  "Type ty's spelling as the unit has it: Go's, a function-scoped type of a name two share by its number (kg/local-dups)."
+  [ty]
+  (binding [t/*local-names* (:local-names @state)] (try (t/type-str ty) (catch Exception _ nil))))
 
 (def ^:dynamic *own-tparams* "A generic declaration's own type parameters (a set): its tables keep no type of another's." nil)
 
@@ -140,8 +145,15 @@
             :interface (boolean (some #(foreign-tparam? (:type %)) (nth ty 1)))
             false)))
 
-(defn- add-type! [^HashMap m ty]
-  (when (and (some? ty) (or (keyword? ty) (vector? ty)) (not (foreign-tparam? ty)))
+(defn- unalias-local
+  "A function-scoped alias of a basic type (its keyword) as the type it denotes, the spelling the core gives it (t/type-str
+  under *local-names*: goi-rest-1225); any other type as it is."
+  [ty]
+  (if-let [a (when (keyword? ty) (t/kw-alias-info ty))] (if (:local a) (recur (:actual a)) ty) ty))
+
+(defn- add-type! [^HashMap m ty0]
+  (when-let [ty (unalias-local ty0)]
+   (when (and (or (keyword? ty) (vector? ty)) (not (foreign-tparam? ty)))
     (when-let [s (tstr ty)]
       (let [old (.get m s)]
         (cond
@@ -158,7 +170,7 @@
                     :struct (run! #(add-type! m (:type %)) (nth u 1))
                     nil))))
           (or (identical? old ty) (= old ty) (= old ::ambiguous)) nil
-          :else (.put m s ::ambiguous))))))
+          :else (.put m s ::ambiguous)))))))
 
 (def ^:private type-keys [:type :to :recv-type :iface :sig :tag-type])
 (def ^:private skip-walk #{:form :scope :refs :obj :objs :method :field :val :params :underlying :var :recv-type :sig :iface :to
@@ -1263,7 +1275,9 @@
   (let [o (:obj tree) nm (when (e/obj? o) (e/o o :name)) line (unit-line (:unit @state) nm (:line tree))
         fs (get (:funcs (:unit @state)) [nm line])]
     (cond
-      (nil? (:unit @state)) (orig tree)
+      ;; a function without a body (iter.Pull's runtime.newcoro, a go:linkname): goi's own refusal, unsupported, status 125
+      ;; (go-ordinary-1225: its object read off no tree threw a NullPointerException)
+      (or (nil? tree) (nil? (:unit @state))) (orig tree)
       ;; another package's function (an interpreted import's): not the unit's
       (not= (e/o o :pkg) (:path (:unit @state))) (orig tree)
       (nil? fs) (do (log! "goi" nm line "absent" "-") (orig tree))
@@ -1498,6 +1512,8 @@
     ;; the program's package alone (an interpreted import's names would collide with its own)
     (alter-var-root #'repl/define! (fn [f] (fn [st r o]
                                              (when (= (:path u) (some #(when (e/obj? (:obj %)) (e/o (:obj %) :pkg)) (:trees r)))
+                                               ;; the local types two share a name of, spelled by their number as the unit spells them
+                                               (swap! state assoc :local-names (kg/local-dups (:trees r)))
                                                (index-trees! (:ix @state) (:trees r))
                                                ;; the functions' declarations' trees by name and line (a generic one's: an instance's body,
                                                ;; SPEC §28.9; one goi never builds, a blank method: its body checked at RunProgram)

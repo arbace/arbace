@@ -103,6 +103,23 @@
 
 (defn- node? [x] (and (map? x) (keyword? (:op x)) (contains? x :form)))
 
+(defn local-dups
+  "The names two or more function-scoped defined types of a package share (its checked trees' :local-type nodes): the core
+  spells those by their number (t/*local-names*: two in one function's blocks are then two types, CR11-G19 (a)'s refusal
+  otherwise). Always a set, empty when none: bound, it is the core's spelling (t/type-str)."
+  [trees]
+  (let [seen (IdentityHashMap.) by (volatile! {})]
+    (letfn [(walk [x]
+              (cond
+                (map? x) (when (nil? (.put seen x true))
+                           (when (and (= :local-type (:op x)) (t/named? (:type x)))
+                             (vswap! by update (:name (t/info (:type x))) (fnil conj #{}) (:type x)))
+                           (doseq [[kk v] x :when (not (skip-keys kk))] (walk v)))
+                (vector? x) (run! walk x)
+                :else nil))]
+      (run! walk trees))
+    (set (for [[nm ts] @by :when (> (count ts) 1)] nm))))
+
 (defn- var-key [names] (str "var:" (str/join "," names)))
 
 (def ^:dynamic *tswitch* "Each type switch's checker node by its guard's form (IdentityHashMap): its clauses' :types." nil)
@@ -137,6 +154,7 @@
 (def ^:dynamic *nodes* nil)
 (def ^:dynamic *alines* "Each node's [LINE PARENT-FORM] (IdentityHashMap node -> pair)." nil)
 (def ^:dynamic *line* nil)
+(def ^:dynamic *let-line* "The line of the let whose binding pair is lowered (its pair's own line *line*), else nil." nil)
 (def ^:dynamic *parent* "The form whose operands are lowered (a literal is told by it)." nil)
 (def ^:dynamic *cur* "[FORM VIEW] of the expression lowered." nil)
 (declare ^:dynamic *used*)
@@ -195,12 +213,41 @@
               ;; the checker's own forms (aset's set! and aget) keep the statement's metadata
               byp (into (sorted-map) (concat (.get by-parent *parent*) (when (string? *parent*) (by-name *parent*))
                                              (when-let [m (meta *parent*)] (.get by-meta m))))
+              ;; m[1] = 1, a[0] = 0 (aset A I V, I and V one literal): the checker's (set! (aget A I) V) keeps the statement's
+              ;; metadata on its aget, whose view is the index's, and no form of the assignment, so the value's view is the
+              ;; line's other; the index is lowered first (core-go-literals-1225)
+              aset-v (when (and (seq byp) *used* (seq? *parent*) (symbol? (first *parent*)) (= "aset" (name (first *parent*)))
+                                (> (count *parent*) 3) (identical? f (nth *parent* 2)) (identical? f (nth *parent* 3))
+                                (every? #(.containsKey ^IdentityHashMap *used* (:outer %)) (vals byp)))
+                       (let [ix (IdentityHashMap.)
+                             _ (doseq [v (vals byp)] (.put ix (:outer v) true))
+                             ws0 (remove #(.containsKey ix (:outer %)) (rest-line *line*))
+                             ws (or (seq (remove #(.containsKey ^IdentityHashMap *used* (:outer %)) ws0)) ws0)]
+                         (if (and (seq ws) (apply = (map view-sig ws)))
+                           (first ws)
+                           (refuse :typed "an element's store whose index and value are one literal, its value's view not one at line "
+                                   *line* ": " (pr-str f)))))
               vs (if (seq byp) (vals byp) rest-vs)
-              at (if (seq byp) (filter #(= *line* (first (.get ^IdentityHashMap *alines* (:outer %)))) vs) (rest-line *line*))
+              ;; a binding pair of a let of several lines (consecutive var lines, a var block): its own line's, else the let's,
+              ;; whose line the checker's nodes of a block's specs take (core-go-locals-1225)
+              at (let [on (fn [ln] (filter #(= ln (first (.get ^IdentityHashMap *alines* (:outer %)))) vs))]
+                   (if (seq byp)
+                     (let [a (on *line*)] (if (and (empty? a) *let-line*) (on *let-line*) a))
+                     (or (rest-line *line*) (when *let-line* (rest-line *let-line*)))))
               vs (if (seq at) at vs)
               ;; the same value twice among one parent's operands (Int64{0, 0}): the checker's in order, the first not lowered yet
-              fresh-vs (when (and (next vs) (seq byp) *used*) (remove #(.containsKey ^IdentityHashMap *used* (:outer %)) vs))]
+              ;; none by its parent (a statement the checker keeps no form of: return n, true, true; x, y = 0, 0), the line's
+              ;; own: as many as the parent has operands of the value (its own, a (values ...) operand's), one to one in their
+              ;; order (core-go-literals-1225)
+              fresh-vs (when (and (next vs) *used*
+                                  (or (seq byp)
+                                      (and (seq at) (coll? *parent*)
+                                           (= (count vs) (count (filter #(identical? f %)
+                                                                        (mapcat #(if (and (seq? %) (= 'values (first %))) (rest %) [%])
+                                                                                *parent*)))))))
+                         (remove #(.containsKey ^IdentityHashMap *used* (:outer %)) vs))]
           (cond
+            aset-v aset-v
             (if (identical? vs rest-vs) rest-same (apply = (map view-sig vs))) (first vs)
             (seq fresh-vs) (first fresh-vs)
             :else
@@ -322,7 +369,12 @@
 ;; environments: a Go variable's cell by its name
 
 (defn- bind-var [env sym cell] (assoc env (str sym) {:cell cell}))
-(defn- local [env sym] (when (and (symbol? sym) (nil? (namespace sym))) (get env (str sym))))
+(defn- go-id-local?
+  "(go/id \"true\") as a local's name: a variable spelled as the predeclared name it shadows (true := false)."
+  [x] (and (seq? x) (= "go/id" (str (first x))) (string? (second x))))
+(defn- local [env sym]
+  (cond (and (symbol? sym) (nil? (namespace sym))) (get env (str sym))
+        (go-id-local? sym) (get env (second sym))))
 (defn- blank? [x] (and (symbol? x) (= "_" (name x)) (nil? (namespace x))))
 
 (declare lower-expr lower-place lower-stmts lower-stmt fn-region)
@@ -665,7 +717,7 @@
   [f] (if (and (seq? f) (= "go/id" (str (first f)))) (str (second f)) (str f)))
 
 (defn- symbol-op [env f]
-  (if-let [l (when (symbol? f) (local env f))]
+  (if-let [l (local env f)]
     (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:cell l)] (merge (tattrs (vnode f)) {:form (enc f)}))] [r]])
     (let [n (vnode f) r (fresh) at (merge (tattrs n) {:form (enc f)})]
       (case (:op n)
@@ -730,8 +782,8 @@
                                                                                  (targs-attrs n)))))] [r]])
       (= "zero" h) (let [rs (freshes (if (number? want) want 1))] [[(mk-op rs 'core.const [] (merge {:zero true :form (enc f)} (tattrs n)))] rs])
       (and (#{"make" "new"} h) (builtin-node? n)) (make-or-new env f n)
-      ;; (go/id "true"): a package-level name spelled as a predeclared one (a local's is refused where it is bound)
-      (and (= "go/id" (str (head f))) (string? (second f)) (#{:func :global :place-global :const} (:op n))) (symbol-op env f)
+      ;; (go/id "true"): a name spelled as a predeclared one it shadows, a package-level one's or a local's (true := false)
+      (and (= "go/id" (str (head f))) (string? (second f)) (or (local env f) (#{:func :global :place-global :const} (:op n)))) (symbol-op env f)
       (#{"values" "spread" "go/id"} (str (head f))) (refuse :shape "(" (head f) " ...) here")
       (stmt-heads h) (refuse :shape "the statement " h " as an expression")
       (= :call (:op n))
@@ -870,6 +922,13 @@
 
 (defn- clause? [x] (and (seq? x) (#{"case" "default"} (hname x))))
 
+(defn- pair-line
+  "A let's binding pair's own line: its target's (a name's :name-pos, the first of (values ...)'s), else the let's. Consecutive
+  var lines are one let of the forms; each line's literals are the checker's of that line (core-go-locals-1225)."
+  [tg f]
+  (let [p (fn [x] (when (iobj? x) (first (:name-pos (:go/pos (meta x))))))]
+    (or (p tg) (when (and (seq? tg) (= 'values (first tg))) (p (second tg))) (line-of f))))
+
 (defn- bind-pair
   "A binding pair TARGET INIT (a let's, an init statement's): [OPS ENV], one operation a target (place.cell a new variable,
   place.cell-set an ^:assign one, core.nop _), the first with :bind, the pair's surface (INIT's values core.go/v K)."
@@ -890,6 +949,9 @@
                                   (symbol? s) (let [c (fresh)]
                                                 [(conj acc (mk-op [c] 'place.cell [v] (cond-> (assoc at :name (str s)) (:const (meta s)) (assoc :const true))))
                                                  (bind-var en s c)])
+                                  (go-id-local? s) (let [c (fresh)]
+                                                     [(conj acc (mk-op [c] 'place.cell [v] (assoc at :name (second s))))
+                                                      (bind-var en (second s) c)])
                                   :else (refuse :shape "a binding target of no name: " (pr-str s)))))
                             [[] env] (map vector (range) tgs vs))]
     [(into ops tops) env']))
@@ -1119,7 +1181,12 @@
   (case (hname f)
     "while" (let [[_ c & body] f]
               [(mk-op [] 'scf.loop [] {:while true :form (tm f 1 (IdentityHashMap.) (ph :yield 0) (ph :body 1))}
-                      (expr-region env c) (stmts-region env body))])
+                      ;; for { }: the reader's true, which no node of the checker's keys; a literal true elsewhere in the
+                      ;; function (return true, nil) must not lend it its view, an interface's box (go-ordinary-1225)
+                      (if (true? c)
+                        (binding [*cur* [c {:node {:op :const :type :bool :form c}}]] (expr-region env c))
+                        (expr-region env c))
+                      (stmts-region env body))])
     "for" (let [[_ init c post & body] f]
             (with-init env init
               (fn [env]
@@ -1251,7 +1318,7 @@
                             li {:n (count pairs) :meta (enc (meta f)) :vmeta (enc (meta v)) :head (enc (first f))}
                             [ops en] (if (empty? pairs)
                                        [(conj acc (mk-op [] 'core.nop [] {:let li})) env]
-                                       (reduce (fn [[acc en] [i [tg init]]] (let [[o e2] (binding [*line* (line-of f)] (bind-pair en tg init (when (zero? i) li)))] [(into acc o) e2]))
+                                       (reduce (fn [[acc en] [i [tg init]]] (let [[o e2] (binding [*line* (pair-line tg f) *let-line* (line-of f)] (bind-pair en tg init (when (zero? i) li)))] [(into acc o) e2]))
                                                [acc env] (map-indexed vector pairs)))]
                         (when (odd? (count v)) (refuse :shape "a let of an odd binding vector"))
                         (into ops (lower-stmts en (drop 2 f) ctx))))
@@ -1388,7 +1455,7 @@
   [dir {:keys [result files]} id]
   (binding [*alines* (IdentityHashMap.) *used* (IdentityHashMap.) *n* (volatile! -1) *faulted* (atom false)]
    (binding [*tswitch* (IdentityHashMap.)]
-   (binding [*nodes* (index-nodes (:trees result)) *views* (IdentityHashMap.)]
+   (binding [*nodes* (index-nodes (:trees result)) *views* (IdentityHashMap.) t/*local-names* (local-dups (:trees result))]
     (let [ops (vec (mapcat (fn [[p fs]]
                              (let [os (vec (mapcat lower-top fs))]
                                (when (empty? os) (refuse :shape "an empty file " p))

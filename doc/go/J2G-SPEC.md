@@ -2220,7 +2220,9 @@ or an interpreted class that does) has DynSub_C
 objects: j2g writes for each C, in `j2g_cf.go`, its allocation without a constructor
 (`dynCfNew_C`: C's initialization, then the object), C's constructors on an allocated object
 (`dynCfCtors_C`, by descriptor: the interpreted constructor's super call) and C's implementations
-of its virtual methods (`dynCfSupers_C`, by name and descriptor: `super.m()`). The natives of
+of its virtual methods (`dynCfSupers_C`, by name and descriptor: `super.m()`; since java-right-1224
+`toString`, `hashCode` and `equals` too, `C`'s or else Object's, `dyn/object-fallback`'s value: `super.toString()` of a
+class extending ArrayList, an enum's or an exception's was "is not in the Go build"). The natives of
 `Compiler$CFGo` (`defineClass`, `alloc`, `klassOf`, `setMethod` with the members' modifiers and a
 virtual member table entry, `addCtor`, `addField`, `addStatic`, `canExtend`, `superCtor`,
 `superCall`, `setEnum`, `setOuter`; since JC4b `superField`) are `arbace.j2g.dyncf`'s. Since JC4b

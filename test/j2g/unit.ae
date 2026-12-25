@@ -3232,6 +3232,34 @@
     (check "super-default: and u() of an object of the superclass" (= "sd/V" (owner "call")) (pr-str (owner "call")))
     (check "super-default: control: super.w(), U's alone, is U's" (= "sd/U" (owner "w")) (pr-str (owner "w")))))
 
+;; jdk-ordinary-1225: a throw where a value is wanted, which c2j writes as it stands ((.invoke (cast IFn (throw e)) x), (instance? C
+;; (throw e)), (throw (cast Throwable (throw e)))): the operand does not return, so it is the whole; it was refused ("Method call .invoke
+;; on a value of type :none"). The fixture test/j2g/unit/noneoperand.
+(defn test-none-operand []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/noneoperand" :tree true}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        body (fn [nm] (w/with-world world (some (fn [[[n _] b]] (when (= n nm) b)) (:bodies @(:state (a/decl "no/N"))))))
+        ops (fn [nm] (set (map :op (nodes-of (body nm)))))
+        go (w/with-world world
+             (binding [m/*w* mw env/*declared* (:classes e)
+                       code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+               (try (doall (for [mm (:methods (a/decl "no/N"))]
+                             (binding [decls/*reached* #{["no/N" (:name mm) (:desc mm)]}]
+                               (doall (decls/method-forms (m/pkg "no/N") "no/N" mm)))))
+                    (catch Throwable t (str "threw: " t)))))]
+    (check "none-operand: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "none-operand: the call of a throw is the throw" (and (contains? (ops "call") :throw) (not (contains? (ops "call") :invoke))) (pr-str (ops "call")))
+    (check "none-operand: instance? of a throw is the throw" (and (contains? (ops "inst") :throw) (not (contains? (ops "inst") :instance?))) (pr-str (ops "inst")))
+    (check "none-operand: the throw of a throw is one" (= 1 (count (filter #(= :throw (:op %)) (nodes-of (body "twice"))))) (pr-str (ops "twice")))
+    (check "none-operand: a qualified call's too" (and (contains? (ops "qual") :throw) (not (contains? (ops "qual") :invoke))) (pr-str (ops "qual")))
+    (check "none-operand: and as an if's test" (and (contains? (ops "asked") :throw) (not (contains? (ops "asked") :instance?))) (pr-str (ops "asked")))
+    (check "none-operand: control: the call beside it stays" (and (contains? (ops "after") :throw) (contains? (ops "after") :invoke)) (pr-str (ops "after")))
+    (check "none-operand: j2g translates the six" (let [has (fn [x] (fn [f] (some #{x} (tree-seq coll? seq f))))]
+                                                            (and (not (string? go)) (every? (has 'panic) (take 6 go)) (<= 6 (count go)) (not-any? (has 'jrt/J2g_NotTranslated) (take 6 go)))) (pr-str go))))
+
 ;; interp-super-default-1224: a world superclass's protected abstract methods, which its DynSub names with the class that
 ;; declares each (dyncf's dynCfAbstract, Host.superAbstract): resolution finds RecursiveAction.compute, called by a program's
 ;; abstract subclass. The fixture test/j2g/unit/dynabstract: Part leaves Base's a abstract, Whole has it.
@@ -3256,7 +3284,16 @@
            (and (empty? (entries "dynCfAbstract_" "da/Whole")) (contains? (entries "dynCfSupers_" "da/Whole") "a()I"))
            (pr-str (entries "dynCfAbstract_" "da/Whole")))
     (check "dynsub-abstract: control: a()I is no implementation of Part's (superHas's answer)"
-           (let [m (entries "dynCfSupers_" "da/Part")] (and (contains? m "c()I") (not (contains? m "a()I")))) (pr-str (entries "dynCfSupers_" "da/Part")))))
+           (let [m (entries "dynCfSupers_" "da/Part")] (and (contains? m "c()I") (not (contains? m "a()I")))) (pr-str (entries "dynCfSupers_" "da/Part")))
+    ;; java-right-1224: super.toString(), hashCode() and equals(Object) of a run-time subclass (ArrayList's, Enum's, an exception's
+    ;; were "is not in the Go build"): the class's implementation, else Object's
+    (check "dynsub-abstract: super.hashCode() of Hash is its own body, of Whole Object's"
+           (and (str/includes? (str (get (entries "dynCfSupers_" "da/Hash") "hashCode()I")) "Impl_HashCode__I")
+                (str/includes? (str (get (entries "dynCfSupers_" "da/Whole") "hashCode()I")) "Self_Object"))
+           (pr-str (get (entries "dynCfSupers_" "da/Hash") "hashCode()I") (get (entries "dynCfSupers_" "da/Whole") "hashCode()I")))
+    (check "dynsub-abstract: Object's three methods are among every superclass's implementations"
+           (every? #(contains? (entries "dynCfSupers_" "da/Whole") %) ["toString()Ljava/lang/String;" "hashCode()I" "equals(Ljava/lang/Object;)Z"])
+           (pr-str (keys (entries "dynCfSupers_" "da/Whole"))))))
 
 ;; java-small-1128 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128"): Outer.super.m() from an inner class
 ;; where no class of the outer class's superclass chain below Object declares m is Object's m (NonDirectSuper, t06072: Go's
@@ -4809,6 +4846,7 @@
   (test-roots-by-world)
   (test-properties)
   (test-super-default)
+  (test-none-operand)
   (test-dynsub-abstract)
   (test-dynsub-iface)
   (test-arch-collisions)

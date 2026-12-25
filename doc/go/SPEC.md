@@ -1465,7 +1465,11 @@ warns, and the converter reports it and does not write it (none occurs in std; t
   reproduce them, except in mode `:full`, where every comment is data too (`:go/comments`,
   §10.2). They do not count for equivalence (N8). A comment is written at the end of
   its Go line (`; text`) or on a line of its own (`;; text`), each line of a block comment on
-  its line. Line comments after fields and specs are among them (§6.5).
+  its line. Line comments after fields and specs are among them (§6.5). In mode `:lines`, on
+  request (`bin/repr-go print --comments`, go-print-lines-1225), the printer reads them back
+  from the forms file's text and writes each as a `//` comment (a one-line `/* */` as it was) on
+  its line: after the line's code, or alone, at the indentation of the construct around it; a
+  text gc would take for a directive gets a blank after its `//`. The builds print without them.
 
 ## 11. What the converter writes, what is derived
 

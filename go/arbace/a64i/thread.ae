@@ -44,6 +44,7 @@
   ^{:line 44} [^{:val 38} eNOSYS 38]
   ^{:line 45} [^{:val 9} sigKILL 9]
   ^{:line 46} [^{:val 19} sigSTOP 19]
+  [^{:val 17} sigCHLD 17]
   ^{:line 47} [^{:val 2} ssDisable 2]
   ^{:line 48} [^{:val 1} ssOnstack 1]
   ^{:line 49} [^{:tag uint64 :val 2147483648} ssAutodisarm 0x80000000] ; SS_AUTODISARM: musl's include/signal.h:260 (SS_FLAG_BITS)
@@ -101,7 +102,9 @@
       ;; it) discards it where it is pending, in every thread, as Linux's do_sigaction flushes it (sig_handler_ignored)
       (when (or (== (aget nw 0) 1) ^:go/paren (and (== (aget nw 0) 0) (kernelIgnored (conv int sig))))
         (set! (.-Pending c) bit-and-not (sigBit (conv int sig)))
+        (aset (.-rtq c) sig nil)
         (range [_ o (.-cpus p)]
+          (aset (.-rtq o) sig nil)
           (set! (.-Pending o) bit-and-not (sigBit (conv int sig))))))
 
     (when (!= oact 0)
@@ -150,6 +153,91 @@
     0))
 
 
+(go/method frameMask "frameMask is the mask a handler's frame keeps: rt_sigsuspend's replaced one for the first (Linux's saved_sigmask), else the\nthread's (a64i-signals-1225).\n" ^uint64 [^{:tag (* CPU)} c]
+  (when (.-suspended c)
+    (set! (.-suspended c) false)
+    (return (.-suspMask c)))
+  (.-SigMask c))
+
+
+(go/method sigWait "sigWait is a wait's turn for a signal: the host's and the timers' signals sent, the other threads run, a short real wait; true\nwhen nothing can end the wait (one thread, the others ended too, crt-dirfd-1225; no timer armed, no child running, no host signal watched), after which the program has ended as\ncrt's deadlock fault ends it under emu (crt-wait-forever-1224), 134 with crt's words (a64i-signals-1225).\n" ^bool [^{:tag (* CPU)} c ^bool timed]
+  (.hostSignals c)
+  (when (and (!= (.-P c) nil) (!= (.-timers (.-P c)) nil))
+    (.timerTick c))
+  (when (and (not timed) ^:go/paren (or (not (.-threaded c)) (<= (len (.-cpus (.-P c))) 1)) ^:go/paren (or (== (.-P c) nil) (== (.-timers (.-P c)) nil) (not (.Active (.-timers (.-P c)))))
+             ^:go/paren (or (== (.-Procs (.-K c)) nil) (== (.Kids (.-Procs (.-K c))) 0)) (== (.-Wake (.-Sys (.-K c))) nil) (not (.interrupted c)))
+    (fmt/Fprintln os/Stderr "crt: deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)")
+    (set! (values (.-Done c) (.-Code c)) (values true 134))
+    (return true))
+  (when (.-threaded c)
+    (.Yield (.-Sys (.-K c))))
+  (time/Sleep (* 100 time/Microsecond))
+  false)
+
+
+(go/method sigsuspend "sigsuspend is rt_sigsuspend(set, sigsetsize): the thread's mask the set (SIGKILL and SIGSTOP never in it) until a signal it does\nnot block is pending, then EINTR, the old mask the handler's frame's or back at the delivery's end (a64i-signals-1225: ENOSYS before).\n" ^int64 [^{:tag (* CPU)} c ^uint64 set ^uint64 setsize]
+  (when (!= setsize 8)
+    (return (- eINVAL)))
+  (let [(values v ok) (.Read (.-AS c) set 8)]
+    (when (not ok)
+      (return (- eFAULT)))
+    (set! (values (.-suspMask c) (.-suspended c)) (values (.-SigMask c) true))
+    (set! (.-SigMask c) (bit-and-not v (bit-or (sigBit sigKILL) (sigBit sigSTOP))))
+    (while (not (.interrupted c))
+      (when (.sigWait c false)
+        (return 0)))
+    -514)) ; -ERESTARTNOHAND, EINTR once a handler runs (Linux's sigsuspend)
+
+
+(go/method sigtimedwait "sigtimedwait is rt_sigtimedwait(set, info, timeout, sigsetsize): the lowest of the set's signals pending taken, its siginfo\nwritten (EFAULT after it is taken, as Linux), else EAGAIN at the timeout (null: none), EINTR at a signal outside the set the thread\ndoes not block (a64i-signals-1225: ENOSYS before).\n" ^int64 [^{:tag (* CPU)} c ^uint64 set ^uint64 info ^uint64 ts ^uint64 setsize]
+  (when (!= setsize 8)
+    (return (- eINVAL)))
+  (let [(values v ok) (.Read (.-AS c) set 8)
+        deadline (time/Now)]
+    (when (not ok)
+      (return (- eFAULT)))
+    (when (!= ts 0)
+      (let [(values sec ok1) (.Read (.-AS c) ts 8)
+            (values ns ok2) (.Read (.-AS c) (+ ts 8) 8)]
+        (when (not (and ok1 ok2))
+          (return (- eFAULT)))
+        (when (or (< (conv int64 sec) 0) (>= ns 1000000000))
+          (return (- eINVAL)))
+        (when (> sec (<< 1 32)) ; as crt's timespecs: 136 years, never the nanoseconds' overflow (crt-dirfd-1225: INT64_MAX's EAGAIN at once)
+          (set! sec (<< 1 32)))
+        (set! deadline (.Add deadline (+ (* (conv time/Duration sec) time/Second) (conv time/Duration ns))))))
+    (set! v bit-and-not (bit-or (sigBit sigKILL) (sigBit sigSTOP)))
+    (while true
+      (when [d (bit-and (.-Pending c) v)] (!= d 0)
+        (let [sig (.nextSig c d)
+              i (.take c sig)
+              ^bool w true]
+          (when (!= info 0)
+            (for [o (conv uint64 0)] (< o 128) (set! o + 8)
+              (set! w (and (.Write (.-AS c) (+ info o) 8 0) w)))
+            (set! w (and w (.Write (.-AS c) info 4 (conv uint64 sig)) (.Write (.-AS c) (+ info 8) 4 (conv uint64 (conv uint32 (.-code i))))
+                         (.Write (.-AS c) (+ info 16) 4 (conv uint64 (conv uint32 (.-pid i)))) (.Write (.-AS c) (+ info 20) 4 (conv uint64 (.-uid i)))
+                         (.Write (.-AS c) (+ info 24) 4 (conv uint64 (conv uint32 (.-status i)))))))
+          (when (not w)
+            (return (- eFAULT)))
+          (return (conv int64 sig))))
+      (when (and (!= ts 0) (not (.Before (time/Now) deadline)))
+        (return (- eAGAIN)))
+      (when (.interrupted c)
+        (return (- eINTR)))
+      (when (.sigWait c (!= ts 0))
+        (return 0)))
+    0))
+
+
+(go/method sigpending "sigpending is rt_sigpending(set, sigsetsize): the signals pending for the thread that it blocks, the set's first sigsetsize\nbytes (a size above 8 EINVAL, 0 none written), as Linux's do_sigpending (a64i-calls-1225: the call was ENOSYS).\n" ^int64 [^{:tag (* CPU)} c ^uint64 set ^uint64 setsize]
+  (when (> setsize 8)
+    (return (- eINVAL)))
+  (when (and (> setsize 0) (not (.Write (.-AS c) set (conv int setsize) (bit-and (.-Pending c) (.-SigMask c)))))
+    (return (- eFAULT)))
+  0)
+
+
 ^{:go/breaks [6] :go/end 187} (go/method sigaltstack "sigaltstack is sigaltstack(ss, old_ss) for the thread (stack_t: ss_sp, ss_flags, ss_size): SS_ONSTACK reported while\nthe thread runs on it, and no change made then (EPERM), as Linux (AR20).\n" ^int64 [^{:tag (* CPU)} c ^uint64 ss ^uint64 old]
   (when (!= old 0)
     (let [^uint64 flags 0]
@@ -194,6 +282,10 @@
 
 ^{:go/end 240} (go/method kill "kill is kill(pid, sig), tkill(tid, sig) and tgkill(tgid, tid, sig) within the process: a signal blocked by the calling\nthread, ignored (SIG_IGN, or by default: SIGCHLD, SIGCONT, SIGURG, SIGWINCH and the stop signals, which have no job control\nhere) or with a handler is dropped; the others end the process. Any other process: ESRCH.\n" ^int64 [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args]
   (let [(values target sig) (values (conv int (conv int32 (aget args 0))) (conv int (aget args 1)))]
+    ;; a thread id (and a group id) not above 0 is EINVAL before any lookup, as Linux's tkill and tgkill (a64i-calls-1225: ESRCH)
+    (when (and (!= name "kill") ^:go/paren (or (<= target 0) (and (== name "tgkill") (<= (conv int (conv int32 (aget args 1))) 0))))
+      (return (- eINVAL)))
+
     (when (== name "tgkill")
       (when (!= target (.-Pid c))
         (return (- eSRCH)))
@@ -241,7 +333,7 @@
           (when [o (aget (.-cpus (.-P c)) target)] (!= o nil)
             (set! x o)))
 
-        (.pend c x sig (lit sigInfo code (conv int32 (.-Pid c)) (conv uint32 (os/Getuid)))) 0))))
+        (.pend c x sig (lit sigInfo :code code :pid (conv int32 (.-Pid c)) :uid (conv uint32 (os/Getuid)))) 0))))
 
 
 
@@ -249,8 +341,11 @@
 
 
 
-  (when (== (bit-and (.-Pending x) (sigBit sig)) 0) ; one pending already is kept as it was sent (legacy_queue)
-    (aset (.-pendInfo x) sig info))
+  (cond
+    (== (bit-and (.-Pending x) (sigBit sig)) 0) ; one pending already is kept as it was sent (legacy_queue)
+    (aset (.-pendInfo x) sig info)
+    (>= sig 32) ; a real-time one's each sending queued behind it (crt-dirfd-1225: kept once)
+    (aset (.-rtq x) sig (append (aget (.-rtq x) sig) info)))
   (set! (.-Pending x) bit-or (sigBit sig))
   (when strace
     (fmt/Fprintf os/Stderr "a64i: [%d] signal %d pending in thread %d\n" (.tid c) sig (.tid x)))
@@ -339,6 +434,7 @@
       (set! (values (.-Tid n) (.-task n) (.-Last n) (.-Steps n) (.-SysHook n) (.-AltSP n) (.-AltSize n)) (values (.-Tid task) task nil 0 nil 0 0))
       ;; AR20: a new thread's alternate stack is disabled, nothing pending (Linux's sas_ss_reset)
       (set! (values (.-AltFlags n) (.-Pending n) (.-Delivered n)) (values ssDisable 0 nil))
+      (set! (.-rtq n) (lit (array 65 (slice sigInfo))))
       (aset (.-X n) 0 0)
       (when (!= stack 0)
         (aset (.-X n) 31 stack))
