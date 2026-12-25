@@ -1019,6 +1019,12 @@
     (when-not (= 2 type) (no (get {1 "an object" 3 "ET_DYN, a static-pie or a shared object (linked with -no-pie it is ET_EXEC)"} type (str "a file of type " type))))
     (when-not (= 56 (.getShort b 54)) (no (str "program headers of " (.getShort b 54) " bytes")))
     (when (some #(= 3 (.getInt b (int (+ (.getLong b 32) (* 56 (long %)))))) (range (.getShort b 56))) (no "PT_INTERP, a program for the dynamic linker"))
+    ;; crt's own static data begins at 0x8000000 (crt.Data: the state's, the segments' bytes before they are copied), which a segment
+    ;; mapped over would replace (riscv-gcc-1225)
+    (when-let [e (first (for [i (range (.getShort b 56)) :let [p (int (+ (.getLong b 32) (* 56 (long i))))]
+                              :when (and (= 1 (.getInt b p)) (> (+ (.getLong b (+ p 16)) (.getLong b (+ p 40))) 0x8000000))]
+                          (+ (.getLong b (+ p 16)) (.getLong b (+ p 40)))))]
+      (no (str "a segment that ends at 0x" (Long/toHexString e) ", past 0x8000000 where the evaluator keeps its own data")))
     h))
 
 (defn commands
@@ -1079,7 +1085,10 @@
            ;; streamed (flat/*streamed*), :codes stands where the functions' code commands go, :codes of the result makes them
            (counted (sort-by (fn [c] (if (keyword? c) [2 0] (let [[h n] c] (case h (static data) [0 n] fn [1 n] [2 0])))) (concat
                  (:commands p)
-                 (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
+                 ;; the segments' bytes in crt's static data (from 0x8000000), not its read-only data: that is from 0x1000000, where a
+                 ;; segment of 16 MiB or more from the usual 0x10000 or 0x400000 is mapped over it before its bytes are copied, and they
+                 ;; were zeros (mini.c's 48 MiB arena, riscv-gcc-1225); the controls' :statics-read-only
+                 (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 (if (= flat/*mutant* :statics-read-only) 1 0)) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
                  (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
                  (when signals [(list 'static sig (if (:alt-stack p) 5472 5440) 16 0) (list 'fn t-fn (if (= flat/*mutant* :signal-not-framed) "mach$ran" "mach$signal")) (list 'fn d-fn "mach$deliver")])
