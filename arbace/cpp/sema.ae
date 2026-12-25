@@ -10327,7 +10327,7 @@
                                           (let [c (::cell r)]
                                             (swap! *ce-temps* (fn [ts] (filterv #(not (identical? % c)) ts)))
                                             ;; (cpp-ce2: an extended temporary ends its life with the block, [class.temporary]/6)
-                                            (when (or (checking?) *ce-manifest*) (swap! ext conj c))))
+                                            (when (or (checking?) *ce-manifest*) (swap! ext conj c) (swap! order conj [::ext c]))))
                                         r)
                                       (catch arbace.lang.ExceptionInfo x
                                         (if (:codegen/not-constant (ex-data x))
@@ -10349,15 +10349,18 @@
              (when (or (checking?) *ce-manifest*)
                (let [at (when (:cx-end s) {:cx-at (:cx-end s)})]
                  (doseq [[vid c] (rseq @order)]
-                   (if (and *ce-dead* (contains? @*ce-dead* c))
+                   (cond
+                     ;; (cx2-assert-1225: a temporary a reference of the block extends, among the locals, [class.temporary]/6: it had ended after them all)
+                     (= ::ext vid) (ce-destroy-cells! [c])
+                     (and *ce-dead* (contains? @*ce-dead* c))
                      (if at (ub! at "destroying '" (:name (var* vid)) "' outside its lifetime") (ce-sure! "destroying '" (:name (var* vid)) "' outside its lifetime"))
-                     (let [u (abi/unq (:ty (var* vid)))]
+                     :else (let [u (abi/unq (:ty (var* vid)))]
                        (when (and (abi/class? u) (not= ::empty @c) (not (trivial-dtor? (:id u))))
                          (ce-destroy! (or at s) (:id u) {::cell c ::path []}))
                        ;; (an array's elements in the reverse order, [class.dtor]/13)
                        (when (and (abi/arr? u) (vector? @c) (>= (long *cxx-year*) 20))
                          (ce-destroy-elements! (or at s) @c {::cell c ::path []})))))))
-             (when (seq @ext) (ce-destroy-cells! (rseq @ext)) (ce-kill! @ext))
+             (when (seq @ext) (ce-kill! @ext))
              ;; (h-cpp-consteval: the block's locals end their lifetimes)
              (when *ce-dead* (ce-kill! (for [[k c] @env :when (and (not (contains? env0 k)) (not (keyword? k)))] c)))
              r)
