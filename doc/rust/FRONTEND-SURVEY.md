@@ -9788,9 +9788,8 @@ The predicate has one reader for attributes, `cfg!`, cfg_if! and cfg_select!. A 
 on an expression that can't be left out is E0658 without stmt_expr_attributes, and an error if its cfg does not hold. Expansion stops at the first of
 these errors, so one is told a run.
 
-Left: an attribute that does not exist is taken, plain or by cfg_attr (rustc: an error; E0433 for `#[nosuch::x]`); `#[no_implicit_prelude]` has no
-effect, so a name of the prelude is found in such a module (rustc: E0425); an attribute on the expression a macro gives as a whole is not looked at; a
-binary crate without `main` is no E0601; a call of a `#[target_feature]` function outside `unsafe` is taken (unsafety.ae's list).
+Left: an attribute on the expression a macro gives as a whole is not looked at; a binary crate without `main` is no E0601. (Attributes that do not exist,
+`#![no_implicit_prelude]` and calls of `#[target_feature]` functions, left here then, are rust-leads-1225's, below.)
 
 A pattern type (`pattern_type!(u32 is 1..)`) is Copy and Clone as its base is; it was refused with E0204 (21 times in core's own modules; fault
 rf-pat-copy, not in a row yet).
@@ -9902,7 +9901,26 @@ and 15 adapters, option, result, pin, ops::arith and deref; 1,850 bodies) the ty
 core-check judges a module at a time, where the crate's own Iterator is a number and the one behind DoubleEndedIterator a path, so the bound's
 `Item = &mut T` is not found; no program has a trait under two names.
 Left: a method not found on a built-in type stops without rustc's code; `x *= y` of a u32 and a u8 is told once, E0308, where rustc adds E0277; and
-`unify` normalizes a projection before it compares, so a clause within two opaque types could lose its term there (by reading; no program shows it).
+`unify` normalizes a projection before it compares, so a clause within two opaque types could lose its term there (by reading; no program showed it, and rust-leads-1225 has the answer).
+
+### Attributes, preludes and features (rust-leads-1225, 2026-12-25)
+
+Wrong programs that were taken, and one right program that did something else (dup/attributes.rs, rustc 1.99.1's answers; each rule with its
+planted fault there):
+
+- `#[cfg(any())] $e;`, `$e` a macro's expression fragment: the fragment took the expression's place and its attributes were lost, so what a false cfg
+  removes was run, or refused as one argument too many. They are the fragment's expression's now (expand's cout; rf-frag-attrs).
+- An attribute nothing knows (`#[inlin]`, `#[serde(skip)]` without its derive) is rustc's error without a code, `#[my::tool]` E0433 (check-attributes!,
+  rf-attr-any). What is known: rustc's BUILTIN_ATTRIBUTES (rustc_feature/src/builtin_attrs.rs, 1.99.1), std's attribute macros, the tools' names, and any
+  name that the crate itself imports or defines, which is let through.
+- `#![no_implicit_prelude]` had no effect on names: `Option` and `drop` in such a crate or module, or one within it, were std's prelude's; E0425
+  (collect's no-prelude?, rf-implicit-prelude).
+- `#[target_feature]` (RFC 2396; collect's target-features, with what each feature implies; rf-target-feature): a call is E0133 where the caller's body, a
+  closure's outermost function, has not all the callee's features; such a function is no `fn()` there (E0308) and never `Fn` (E0277).
+- E0106 of a returned borrow counted no lifetime of a trait object among the parameters (`Box<dyn Ga<'_, i32> + '_>`): its bound's and its traits'
+  arguments count, not what its own `for<'x>` or an Fn sugar names (items' lifetime-errors, rf-object-lends).
+
+Left: LIMITS.md's row. And `match x { Some(a) => .. }` under `#![no_implicit_prelude]` stops by name (rustc: E0531), as any constructor nothing has does.
 
 A function without a body (the coordinator's request, 2026-12-25): back/check.ae's emit-mono gave every function a no_std module calls and nothing
 defines a stub that aborted in silence. It writes `rust: PATH has no body here` on standard error first, the path as the callee has it, else the
