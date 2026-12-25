@@ -143,7 +143,7 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 | function pointers: `f == g`; `dbl as *const ()`; that of a `#[track_caller]` function in a constant; a constant that is `add::<K>` in a generic impl, a trait's default `Self::me`, a const fn's result; a constant `&dyn Tr` or `&'static VT = &VT { .. }`; a static `RawWakerVTable::new(..)` | refused by name in a run without a record, though right | doc/rust/FRONTEND-SURVEY.md, "a tuple constructor as a function pointer" | none | built |
 | an inline const in a generic function: `fn il<const K: i32>() -> i32 { const { K + 1 } }`, a closure in it | refused by name, "no body for il::<..>", in a run without a record, though right | doc/rust/FRONTEND-SURVEY.md, "a tuple constructor as a function pointer" | none | built |
 | a function of core that has no body in a no_std program (`(a, b) != (c, d)`, `(0..n).map(f)`) | the run stops, 134, `rust: PATH has no body here`; the bare abort if the program has a `write` of its own | doc/rust/FRONTEND-SURVEY.md, "The types operators, indexing and `*` see" | probes t65, t66 | built |
-| an index of a type a trait object's `Index` does not take (`x["a"]` of a `&dyn Index<u8>`); a method a built-in type does not have | refused by name, without rustc's code (E0308, E0599) | the same | none | built |
+| a method a built-in type does not have | refused by name, without rustc's code (E0599) | the same | none | built |
 | `RUST_BACKTRACE=1` | other: the heading and no frames | pilot §34 | none | built |
 | weak functions of its own that nothing defines | refused by its name | pilot §34.8 | none | built |
 

@@ -1,5 +1,5 @@
 // rust-deref-item-1225: the types operators, indexing and `*` see: an associated type an opaque type, a bound or a trait object tells; an operator owed by
-// the body's end; a write through a type without DerefMut or IndexMut; a bound's other arguments; rustc 1.99.1's answers
+// the body's end; a write through a type without DerefMut or IndexMut; a bound's other arguments; a parameter's associated type; rustc 1.99.1's answers
 //# operators-accepted
 // rf: bodies
 // rf: lines
@@ -117,6 +117,37 @@ fn c(mut b: Box<dyn IndexMut<u8, Output = u8>>, mut d: Box<dyn DerefMut<Target =
 trait Sup: Deref<Target = String> + Index<u16, Output = u8> { fn s(&self) -> u8; } fn d(x: &dyn Sup, y: Box<dyn Sup>) -> usize { x.len() + (**x).len() + x[1] as usize + y[2] as usize + y.s() as usize + y.is_empty() as usize }
 fn e(v: Vec<Box<dyn Deref<Target = str>>>) -> usize { let mut t = 0; for x in &v { t += x.len(); if ***x == *"a" { t += 1; } } for x in v { t += (**x).len(); } t }
 }
+mod param_items {
+use std::{ops::*, fmt::Debug, collections::HashMap, rc::Rc, cell::RefCell, pin::Pin};
+fn a<T: Add<Output = T>>(x: T, y: T) -> T { x + y }
+fn b<T: Add>(x: T, y: T) -> T::Output { x + y }
+fn c<T: Iterator>(mut x: T) -> Option<T::Item> { let y: Option<T::Item> = x.next(); y }
+trait Num: Add<Output = Self> + Neg<Output = Self> + Copy {} fn d<T: Num>(x: T) -> T { -(x + x) + x }
+fn e<T>(x: T, y: T) -> T where T: Add<T, Output = T> + Mul<Output = T> + Copy { x * y + x }
+fn f<'a, T>(x: &'a T, y: &'a T) -> T where &'a T: Add<&'a T, Output = T> { x + y }
+fn g<T>(x: &T, y: &T) -> T where for<'a> &'a T: Add<&'a T, Output = T> { x + y }
+fn h<I: Iterator<Item = (K, V)>, K: Eq + std::hash::Hash, V>(i: I) -> HashMap<K, V> { let mut m = HashMap::new(); for (k, v) in i { m.insert(k, v); } m }
+fn i<I>(i: I) -> Vec<I::Item> where I: IntoIterator, I::Item: Clone { let mut v = vec![]; for x in i { v.push(x.clone()); } v }
+trait Tr { type O; type P: From<u8>; fn o(&self) -> Self::O; fn p(&self) -> Self::P { 1u8.into() } fn q(&self) -> (Self::O, Self::P) { (self.o(), self.p()) } }
+impl Tr for u8 { type O = String; type P = u32; fn o(&self) -> String { String::new() } fn p(&self) -> u32 { let x: Self::P = 1; x } } fn j<T: Tr<O = u8>>(x: T) -> u8 { let (a, b) = x.q(); a }
+trait Sup: Tr<O = i32> { fn s(&self) -> i32 { self.o() + 1 } } fn k<T: Sup>(x: &T) -> i32 { x.o() + x.s() } fn l(x: &dyn Tr<O = u8, P = u8>) -> u8 { x.o() + x.p() }
+struct W<I: Iterator> { i: I, n: Option<I::Item> } impl<I: Iterator> Iterator for W<I> { type Item = I::Item; fn next(&mut self) -> Option<I::Item> { let r = self.n.take(); self.n = self.i.next(); r } }
+impl<I: Iterator> W<I> { fn n(mut i: I) -> Self { let n = i.next(); W { i, n } } fn peek(&self) -> Option<&I::Item> { self.n.as_ref() } fn t(&mut self) -> Option<<Self as Iterator>::Item> { let x: Option<I::Item> = self.next(); x } }
+fn m<T: Tr>(x: T) -> T::O where T::O: Default { if true { x.o() } else { T::O::default() } } fn n<T: Deref<Target = U>, U: Copy>(x: T) -> U { *x } fn o<T: Deref>(x: &T) -> &T::Target { &**x }
+fn p<T, U>(x: T) -> U where T: Into<U>, U: Tr<O = T> { x.into() } fn q<T: Tr<O = U>, U: Tr<O = T>>(x: T) -> T { x.o().o() } fn r<A: Tr, B: Tr<O = A::O>>(a: A, b: B) -> A::O { if true { a.o() } else { b.o() } }
+fn s<F: Fn(i32) -> R, R>(f: F) -> R { f(1) } fn u<T: Index<usize>>(x: &T) -> &T::Output { &x[1] } fn v<T: Not<Output = bool> + Copy>(x: T) -> bool { !x || !!x }
+fn w(x: impl Iterator<Item = impl Add<Output = u8>>) -> u8 { let mut n = 0; for y in x { n = n; } n } fn x(v: &[i32], w: &str, m: &HashMap<String, i32>, i: usize) -> i32 { let c = w[1..].len(); v[i] + v[..i][0] + m["a"] + m[&String::new()] }
+fn y(mut p: Pin<Box<i32>>, mut q: Pin<&mut i32>, mut r: Pin<&mut Vec<u8>>) { *p = 1; *q += 1; r.push(1); r[0] = 1; p.as_mut().set(3); } fn z<T: Unpin>(mut p: Pin<&mut T>, x: T) { *p = x; }
+}
+mod literal_outputs {
+use std::{ops::*, rc::Rc, collections::HashMap};
+#[derive(Clone, Copy)] struct W<T>(T); impl<T: Add<U>, U> Add<W<U>> for W<T> { type Output = W<T::Output>; fn add(self, o: W<U>) -> Self::Output { W(self.0 + o.0) } }
+impl<T: Neg> Neg for W<T> { type Output = W<T::Output>; fn neg(self) -> Self::Output { W(-self.0) } } impl<T> Deref for W<T> { type Target = T; fn deref(&self) -> &T { &self.0 } }
+impl<T: Mul<U>, U: Copy> Mul<U> for W<T> { type Output = Vec<T::Output>; fn mul(self, o: U) -> Self::Output { vec![self.0 * o] } }
+fn a() -> i32 { (W(1) + W(2)).0 } fn b() { let w = W(1) + W(2); let x = w.0; } fn c() { let w = W(1i32) + W(&3); let x: i32 = w.0; } fn d() -> i32 { (W(W(1)) + W(W(2))).0.0 }
+fn e() -> u8 { (-W(1i8)).0 as u8 } fn f() -> i32 { *(W(1) + W(2)) } fn g() -> i32 { (W(2) * 3)[0] } fn g2() -> i32 { (-(W(1) + W(2))).0 } fn g3() -> usize { (W(2) * 3).len() } fn h() -> f64 { (W(1.5) + W(2.5)).0 * 2.0 }
+fn i(v: &[u8]) -> u32 { let s = v.iter().map(|&x| W(x as u32)).fold(W(0), |a, b| a + b); s.0 }
+}
 fn main() {}
 //# operators-refused
 // rf: bodies
@@ -167,6 +198,19 @@ fn b<I: IntoIterator>(i: I) -> i32 { let mut t = 0; for x in i { t += x; } t } /
 fn c<I: IntoIterator<Item = String>>(i: I) -> usize { let mut t = 0; for x in i { t += x; } t } //~ E0277
 fn d(b: Box<dyn Iterator<Item = u8>>) -> char { for x in b { return x; } 'a' } //~ E0308
 }
+mod codes_wrong {
+use std::ops::*;
+fn a(mut x: f32) { x += 1; } //~ E0277
+fn b(mut x: i32) { x += 1.0; } //~ E0277
+fn c(x: &i32, y: i32) -> bool { x < y } //~ E0308
+fn d(x: &i32, y: i32) -> bool { x == y } //~ E0277
+fn e(mut x: f64) { x <<= 1; } //~ E0368
+fn f(x: f64) -> f64 { x & 1.0 } //~ E0369
+fn g(mut x: bool) { x += 1; } //~ E0368
+fn i(x: &str, y: String) -> bool { x < y } //~ E0308
+fn j(x: Vec<i32>, y: i32) -> bool { x == y } //~ E0277
+fn k(x: &mut i32, y: i32) -> bool { x >= y } //~ E0308
+}
 fn main() {}
 //# places-refused
 // rf: bodies
@@ -206,5 +250,32 @@ fn a(x: &dyn Debug) { **x; } //~ E0614
 fn b(x: &mut dyn Deref<Target = i32>) { **x = 1; } //~ E0594
 fn c(x: &mut dyn Index<u8, Output = i32>) { x[1] = 1; } //~ E0594
 fn e(x: Box<dyn Deref<Target = i32>>) -> u8 { **x } //~ E0308
+fn d(x: &dyn Index<u8, Output = i32>) -> i32 { x["a"] } //~ E0308
+}
+mod param_items_wrong {
+use std::{ops::*, rc::Rc, pin::Pin, marker::PhantomPinned, collections::HashMap};
+fn a<T: Add>(x: T, y: T) -> T { x + y } //~ E0308
+fn b<T: Iterator>(mut x: T) -> T { x.next().unwrap() } //~ E0308
+fn c<T: Neg>(x: T) -> T { -x } //~ E0308
+fn d<T: Index<usize>>(x: &T) -> &T { &x[1] } //~ E0308
+fn e<T: Add>(x: T, y: T) -> i32 { x + y } //~ E0308
+fn f<T: Add>(x: T, y: T) -> u8 { let z: <T as Add>::Output = x + y; z } //~ E0308
+fn g<T: Add + Sub + Copy>(x: T, y: T) -> <T as Add>::Output { x - y } //~ E0308
+fn h<I: Iterator, J: Iterator>(mut i: I, mut j: J) { let mut x = i.next(); x = j.next(); } //~ E0308
+fn i<T: Iterator>(mut x: T) -> Vec<T> { vec![x.next().unwrap()] } //~ E0308
+trait Tr { type O; fn o_(&self) -> Self::O; fn p_(&self) -> u8 { self.o_() } } //~ E0308
+fn j<T: Tr>(x: T) -> String { x.o_() } //~ E0308
+fn k<T: Deref>(x: T) -> T { *x } //~ E0308
+fn l(mut p: Pin<Rc<i32>>) { *p = 1; } //~ E0594
+fn m(mut p: Pin<&mut PhantomPinned>, mut q: Pin<&i32>) { *p = PhantomPinned; } //~ E0594
+fn n(mut q: Pin<&i32>) { *q = 1; } //~ E0594
+fn o(v: &Vec<i32>, i: i32) -> i32 { v[i] } //~ E0277
+fn p(v: &[i32], i: u8) -> i32 { v[i] } //~ E0277
+fn q(v: [i32; 2], i: i64) -> i32 { v[i] } //~ E0277
+fn r(v: i32) -> i32 { v[0] } //~ E0608
+fn s(v: (i32, i32)) { v[0]; } //~ E0608
+fn s2(w: String) { w[0]; } //~ E0277
+fn t(m: &HashMap<String, i32>) -> i32 { m[1] } //~ E0308
+fn u<T>(v: T) { v["a"]; } //~ E0608
 }
 fn main() {}

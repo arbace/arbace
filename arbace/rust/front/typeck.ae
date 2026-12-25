@@ -1914,6 +1914,15 @@
             (concat (param-env)
                     (for [cl bounds :when (= :trait (first cl))] (let [[tr as] (second cl)] [:trait [tr (vec (cons st (rest as)))]])))))))
 
+(defn- pin-clauses
+  "rust-deref-item-1225: `Pin<P>: DerefMut` is `P: DerefMut<Target: Unpin>` by a private helper trait (core::pin's PinDerefMutHelper) that the
+  solver leaves undecided: the clause C as these two. The planted fault rf-pin-helper"
+  [[tr as :as c]]
+  (let [s (when (and (= tr "core::ops::deref::DerefMut") (not= *fault* "rf-pin-helper")) (shallow (first as)))]
+    (if-not (and (= :adt (first s)) (= "core::pin::Pin" (second s))) [c]
+      (let [p (first (nth s 2))]
+        [[tr [p]] ["core::marker::Unpin" [[:proj "core::ops::deref::Deref::Target" [p]]]]]))))
+
 (defn- clauses-may-hold?
   "Whether not one of the clauses CS, impl-clauses' ([TRAIT ARGS], [:proj ALIAS ARGS TERM]), surely fails (a type that is not known yet, a
   goal the front does not decide, may hold); UNMET, an atom, told the one that does"
@@ -1935,7 +1944,7 @@
                                    (and (#{:opaque :ext-opaque} (first (shallow (first as)))) (auto-trait-paths (or (c/ext-of-local tr) tr)))
                                    (holds? [tr as]))))
                            (do (when unmet (reset! unmet (if (= :proj (first c)) (let [[_ ad as term] c] [:proj ad (deep as) (deep term)]) (deep c)))) false)))
-                     cs))]
+                     (mapcat pin-clauses cs)))]
     (rollback! s)
     (or ok @over)))
 
@@ -1948,6 +1957,13 @@
 (defn has-feature? "Whether the crate has any #![feature(..)], or NM" ([] (boolean (some #(some-> (:parsed %) (str/starts-with? "Feature(")) c/*crate-attrs*))) ([nm] (feature-on? nm)))
 
 (defn clause-may-hold? "Whether the clause [TRAIT ARGS] may hold, within with-solver" [cl] (binding [*call-scope* {}] (clauses-may-hold? [cl])))
+
+(defn alias-differs?
+  "rust-deref-item-1225: whether the projection P surely is not the type X (a projection too), within with-solver: P is a parameter's associated
+  type that no bound tells, so itself alone (`fn f<T: Add>(x: T, y: T) -> T { x + y }`). The planted fault rf-alias-any"
+  [p x]
+  (let [is-not? (fn [a b] (not (clause-may-hold? [:proj (second a) (vec (nth a 2)) b])))]
+    (and (not= *fault* "rf-alias-any") (= :proj (first p)) (is-not? p x) (or (not= :proj (first x)) (is-not? x p)))))
 
 (def ^:private ^:dynamic *needs* "The unsizings' clauses of the body being checked, impl-clauses' (unmet-bounds!); an atom" nil)
 
@@ -2066,7 +2082,7 @@
   (when-not (clauses-may-hold? [[tr [l r]]])
     (let [ty #(print-fact-ty (erase-all (deep %))) any? (clauses-may-hold? [[tr [l (fresh :ty)]]])
           ;; (the one right side L's impls or bounds leave, to which the operand was coerced: E0308)
-          one (let [s (snapshot) v (fresh :ty) i (impls-for (shallow l) tr [v]) t (deep v)] (rollback! s) (when (and (vector? i) (not (has-var? t))) t))]
+          one (let [s (snapshot) v (fresh :ty) i (impls-for (shallow l) tr [v]) t (deep v)] (rollback! s) (when (and (vector? i) (if any? (not (tvar? (shallow t))) (not (has-var? t)))) t))]
       (refuse-call! (cond one (str "E0308: mismatched types: the right side of `" op "`: expected `" (ty one) "`, found `" (ty r) "`")
                           any? (str "E0277: no implementation for `" (ty l) " " op " " (ty r) "`")
                           (str/ends-with? (trait-name tr) "Assign") (str "E0368: binary assignment operation `" op "` cannot be applied to type `" (ty l) "`")
@@ -3346,6 +3362,13 @@
         (every? #(seen-def? (:id %)) (filter #(and (= adt (:parent %)) (= "Field" (:kind %)) (= nm (second (:data %)))) (c/defs)))
         (or (some? c/*local-paths*) (contains? (std-hidden/public-fields adt) nm)))))
 
+(defn- resolved!
+  "structurally_resolve_type: the type T of a place's base, the pending obligations selected first where it is still a variable:
+  `(W(1) + W(2)).0`, whose output waits for the literals (rust-deref-item-1225; a method's receiver was so before). The planted fault rf-base-open"
+  [t]
+  (when (and *obligations* (tvar? (shallow t)) (= :ty (second (shallow t))) (not= *fault* "rf-base-open")) (solve-obligations!))
+  t)
+
 (defn- field-of
   "check_field: the base's autoderef steps until one has the field (a struct's named or positional field, a tuple's), one that is
   private here passed over (rust-silent-1224: `b.0` of a Box<(A, B)> was the Box's own pointer), E0616 where no step has another"
@@ -4375,7 +4398,7 @@
                       :else (overloaded-binop e op lt rt)))
           :unary (let [t (binding [*mutable-place* (and *mutable-place* (= "*" (:op e)) (#{:unary :field :index :path} (:kind (:expr e))))]
                            (check-expr (:expr e) (when (#{"-" "!"} (:op e)) expected)))
-                       s (shallow t)]
+                       s (shallow (resolved! t))]
                    (case (:op e)
                      ;; a builtin deref of a reference or pointer, else an overloaded one (Deref, DerefMut on an assigned
                      ;; place), the operand autoref'd
@@ -4433,8 +4456,8 @@
                   (when *casts* (swap! *casts* conj [(:expr e) x t]))
                   t)
           :type (let [t (body-ty (:ty e))] (let [x (check-expr (:expr e) t)] (coerce! (:expr e) x t)) t)
-          :field (let [bt (check-expr (:expr e) nil)] (field-of e bt (:ident e)))
-          :index (let [bt (check-expr (:expr e) nil)
+          :field (let [bt (resolved! (check-expr (:expr e) nil))] (field-of e bt (:ident e)))
+          :index (let [bt (resolved! (check-expr (:expr e) nil))
                        it (check-expr (:index e) nil)
                        steps (autoderef-steps bt)
                        hit (first (keep-indexed (fn [i t] (when (#{:array :slice} (first t)) [i t])) steps))
@@ -4479,7 +4502,23 @@
                            ;; queue 600c (slice 23c): writeback's fix_index_builtin_expr, at the body's end
                            (when *scalar-fixes* (swap! *scalar-fixes* conj [:index (:expr e) st it out]))
                            out)
-                         [:unknown])))))
+                         ;; (rust-deref-item-1225: `v[1i32]` of a Vec: every type but a variable is known here)
+                         (do (when (and *refuse-calls* (not= *fault* "rf-index-any") (not (some #(#{:infer :unknown :err} (first (shallow %))) steps)))
+                               (let [ty #(print-fact-ty (erase-all (deep %))) i (shallow it)
+                                     ;; (the base's step that can be indexed, and by what, where one impl alone tells: HashMap's `&_`)
+                                     [fit by] (some (fn [st] (cond
+                                                                 (#{:array :slice} (first (shallow st))) [st nil]
+                                                                 (= :dyn (first (shallow st))) (some (fn [[t as]] (when (= t tr) [st (second as)])) (object-clauses (shallow st)))
+                                                                 :else
+                                                                 (let [v (fresh :ty) sn (snapshot) m (impls-for st tr [v]) t (deep v)]
+                                                                   (rollback! sn)
+                                                                   (when m [st (when (and (vector? m) (not (tvar? (shallow t)))) t)]))))
+                                                    steps)]
+                                 (cond (nil? fit) (refuse-call! (str "E0608: cannot index into a value of type `" (ty bt) "`"))
+                                       (or (#{:unknown :err} (first i)) (and (tvar? i) (= :ty (second i)))) nil
+                                       by (refuse-call! (str "E0308: mismatched types: an index: expected `" (ty by) "`, found `" (ty it) "`"))
+                                       :else (refuse-call! (str "E0277: the type `" (ty fit) "` cannot be indexed by `" (ty it) "`")))))
+                             [:unknown]))))))
           ;; check_expr_tuple: an element with an expected type is coerced to it (and has its type)
           :tup (let [ex (some-> expected shallow)
                      exs (when (= :tuple (first ex)) (second ex))]
@@ -4920,6 +4959,17 @@
           (vector? t) (boolean (some has-var? t))
           :else false)))
 
+(defn- waiting-parts
+  "rust-deref-item-1225: the normalized type T with each projection in it that still waits for a variable (`W<T::Output>` of T a literal's) a
+  fresh variable with its own obligation, as rustc normalizes: `(-(W(1) + W(2))).0`"
+  [t]
+  (cond (or (= *fault* "rf-base-open") (nil? *obligations*) (not (mentions-proj? t))) t
+        (and (vector? t) (= :proj (first t)))
+        (if (has-var? t) (let [v (fresh :ty)] (swap! *obligations* conj [:proj (second t) (vec (nth t 2)) v]) v) t)
+        (and (vector? t) (#{:adt} (first t))) (assoc t 2 (mapv #(if (vector? %) (waiting-parts (shallow %)) %) (nth t 2)))
+        (and (vector? t) (= :tuple (first t))) [:tuple (mapv #(waiting-parts (shallow %)) (second t))]
+        :else t))
+
 (defn solve-obligations!
   "select_obligations_where_possible: each pending trait obligation whose self type is known selects its impl (binding
   the other arguments' variables, a FromIterator's element), each projection obligation's term unified with the
@@ -4966,7 +5016,7 @@
                              :keep
                              (let [nv (normalize [:proj ad args])]
                                (if (not= :proj (first nv))
-                                 (let [sn (snapshot)] (when-not (unify nv term) (rollback! sn)) nil)
+                                 (let [sn (snapshot)] (when-not (unify (waiting-parts nv) term) (rollback! sn)) nil)
                                  (when (some has-var? args) :keep)))))
                    nil))]
       (when *obligations*

@@ -9871,7 +9871,7 @@ of a body apart from its inline consts (`body-const-order`, build-check's `anon-
 
 ## The types operators, indexing and `*` see (rust-deref-item-1225, 2026-12-25)
 
-`for x in i(v) { t += *x; }` with `i` an `impl IntoIterator<Item = &i32>`, a right program, threw while its MIR was built. Seven causes, each with a
+`for x in i(v) { t += *x; }` with `i` an `impl IntoIterator<Item = &i32>`, a right program, threw while its MIR was built. Eleven causes, each with a
 planted fault that the control in dup_check.ae shows (`operators-told?`); the programs are test/rust/front/dup/operators.rs, rustc 1.99.1's answers.
 
 - An opaque type holds its bounds as clauses, `[:proj AD ARGS TERM]`, and `shallow`, `deep` and `deep-normalize` took one for a type: `<impl as
@@ -9887,13 +9887,20 @@ planted fault that the control in dup_check.ae shows (`operators-told?`); the pr
   PartialEq, Ord, Hash and Debug.
 - A trait object neither dereferenced nor indexed: `**x` of a `&dyn Deref<Target = i32>`, `b[1] = 2` of a `Box<dyn IndexMut<u8, Output = u8>>`; it does by its
   own clauses (rf-object-operators).
+- acd00's reading: a parameter's associated type was any type to the types check, `fn f<T: Add>(x: T, y: T) -> T { x + y }` taken in silence; where no
+  bound tells it, it is itself alone, as the solver had it (alias-differs?, rf-alias-any).
+- `*p = 1` of a `Pin<Rc<i32>>`: Pin's DerefMut goes through a private helper trait, which the solver left undecided (pin-clauses, rf-pin-helper).
+- An index no impl takes stopped by name: E0277, E0308 where one impl leaves one type, E0608 (rf-index-any).
+- `(W(1) + W(2)).0`: the base's type waits for its obligations, and an output's inner projection is a variable (resolved!, waiting-parts, rf-base-open).
 
 The asks: a grep of typeck.ae's `(first T)` on a type's head was read; the others there ask a type already made shallow, and build.ae's the types of
 the facts, which are normalized. The judge of right programs: 36 of rust-run-takes-1224's, joined by modules, 32 accepted and 4 stopped by
 name as before; they found one wrong refusal of the first cure, `*const {integer} == *mut {integer}`.
-Left: an index of another type (`x["a"]` of a `dyn Index<u8>`) stops without rustc's code; a method not found on a built-in type too.
+Left: a method not found on a built-in type stops without rustc's code; `x *= y` of a u32 and a u8 is told once, E0308, where rustc adds E0277; and
+`unify` normalizes a projection before it compares, so a clause within two opaque types could lose its term there (by reading; no program shows it).
 
 A function without a body (the coordinator's request, 2026-12-25): back/check.ae's emit-mono gave every function a no_std module calls and nothing
 defines a stub that aborted in silence. It writes `rust: PATH has no body here` on standard error first, the path as the callee has it, else the
 symbol; status 134 as before (named-stubs; rf-stub-unnamed, t65 and t66). A module with a `write` of its own keeps the bare abort, since the stub
-would call that. A std program is refused at the link by the symbol, and the core's and the native emission write "was not emitted".
+would call that; so a module with a stub needs `write` beside `abort` at its link, which a freestanding program without a libc has not. A std program is
+refused at the link by the symbol, and the core's and the native emission write "was not emitted".
