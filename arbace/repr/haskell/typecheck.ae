@@ -714,13 +714,15 @@
       tycon (let [info (nth t 6 {}) tn (strs (nth t 1))]
               ;; HF10-P41 (a): its kind, for Typeable's kind arguments
               (when (and *tc-kinds* (some? (nth t 5 nil))) (swap! *tc-kinds* assoc tn (nth t 5)))
+              ;; (haskell-right-1224: the roles without its invisible kind arguments', as its arguments are: Proxy's [nominal phantom] is
+              ;; [phantom] here; coerce (Proxy :: Proxy Int) :: Proxy Bool was refused. A primitive's too, State#'s [nominal]; an unknown
+              ;; one is nil)
+              (when (and *tycons* (:roles info))
+                (let [ps (or (some-> *kind-arity* deref (get [tn :pos])) (set (range (or (some-> *kind-arity* deref (get tn)) 0))))]
+                  (alter-meta! *tycons* assoc-in [::roles tn]
+                               (vec (for [[i r] (map-indexed vector (:roles info)) :when (not (contains? ps i))] (when r (name r)))))))
               (when (and *tycons* (contains? '#{data newtype} (nth t 3)))
-                (swap! *tycons* assoc tn {:flavour (nth t 3) :cons (mapv strs (nth t 4))
-                                          ;; (haskell-right-1224: without its invisible kind arguments', as its arguments are: Proxy's [nominal phantom]
-                                          ;; is [phantom] here; coerce (Proxy :: Proxy Int) :: Proxy Bool was refused)
-                                          :roles (when (:roles info)
-                                                   (let [ps (or (some-> *kind-arity* deref (get [tn :pos])) (set (range (or (some-> *kind-arity* deref (get tn)) 0))))]
-                                                     (vec (keep-indexed (fn [i r] (when-not (contains? ps i) (name r))) (:roles info)))))})
+                (swap! *tycons* assoc tn {:flavour (nth t 3) :cons (mapv strs (nth t 4)) :roles (get-in (meta *tycons*) [::roles tn])})
                 (doseq [[i c] (map-indexed vector (nth t 4))]
                   (swap! *cons* update (strs c) assoc :tycon tn :tag (inc i))))
               (when-let [[tvs rhs] (:synonym info)]
@@ -960,7 +962,7 @@
 (defn- role-of
   "The roles of a type constructor's parameters where known, else nil"
   [tn]
-  (:roles (get @*tycons* tn)))
+  (or (:roles (get @*tycons* tn)) (get-in (meta *tycons*) [::roles tn])))
 
 (defn- con-args-result
   "A constructor's type: [its arguments its result]"
@@ -972,7 +974,7 @@
 
 (defn- infer-roles
   "GHC.Tc.TyCl.Utils' inferRoles over the module's own data and newtype declarations tns: from phantom (or the annotation) up,
-  to a fixpoint. Under a constructor whose roles are not known nothing is raised: a role is never stronger here than GHC's.
+  to a fixpoint. A parameter under a constructor whose roles are not known, not nominal by another use, has no role that is known, nil.
   (haskell-right-1224) A constructor of GADT syntax that says what a parameter is, by its result (GI :: G Int, T :: a -> T a a)
   or an equality, makes it nominal: rejigConRes' equalities; coerce GI :: G Age was taken (a1dc)"
   [tns annots]
@@ -981,7 +983,7 @@
                                        (range (apply max (count (:tvs (get @*tycons* tn)))
                                                      ;; (data G :: Type -> Type where: its constructors' results say how many)
                                                      (for [c (:cons (get @*tycons* tn))] (count (nth (second (con-args-result (get @*genv* c))) 2 nil))))))])))
-        changed (atom true)
+        changed (atom true) dim (atom #{})   ; dim: [TYCON i], the parameters whose role is not known
         roles (fn [tn] (or (get @env tn) (role-of tn)))]
     (letfn [(mark [tn pos v role]
               (when-let [i (get pos v)]
@@ -989,6 +991,9 @@
                            (< (role-rank (nth (get @env tn) i)) (role-rank role)))
                   (swap! env assoc-in [tn i] role)
                   (reset! changed true))))
+            (darken [tn pos t]
+              (doseq [v (free-tvs t) :let [i (get pos v)] :when (and i (not (contains? @dim [tn i])))]
+                (swap! dim conj [tn i]) (reset! changed true)))
             (nominal [tn pos t]
               (doseq [v (free-tvs t)] (mark tn pos v "nominal")))
             (walk [tn pos t]
@@ -1003,6 +1008,7 @@
                           (or (some-> *families* deref (get c)) (some-> *classes* deref (get c))) (doseq [a as] (nominal tn pos a))
                           :else (let [rs (roles c)]
                                   (doseq [[i a] (map-indexed vector as)]
+                                    (when (or (nil? (nth rs i nil)) (contains? @dim [c i])) (darken tn pos a))
                                     (case (nth rs i nil)
                                       "representational" (walk tn pos a)
                                       "nominal" (nominal tn pos a)
@@ -1022,9 +1028,10 @@
               (mark tn {i i} i "nominal")
               (nominal tn pos r))
             (doseq [a args] (walk tn pos a))
-            ;; (a constraint variable's application as a type's: irType)
-            (doseq [[k ts] ctx t ts] (if (= :cvar k) (walk tn pos t) (nominal tn pos t)))))))
-    @env))
+            ;; (a constraint variable's application as a type's: irType; Coercible's roles are representational)
+            (doseq [[k ts] ctx t ts] (if (or (= :cvar k) (= "Coercible" (occ k))) (walk tn pos t) (nominal tn pos t)))))))
+    (into {} (for [[tn rs] @env]
+               [tn (vec (map-indexed (fn [i r] (when-not (and (contains? @dim [tn i]) (not= "nominal" r) (not (role-rank (nth (get annots tn) i nil)))) r)) rs))]))))
 
 (defn- roles!
   "The own declarations' roles into *tycons*, their annotations checked against what is inferred (checkValidRoles)"
@@ -1037,7 +1044,7 @@
     (doseq [[tn rs] annots
             :let [inferred (get bare tn)]
             :when inferred]
-      (when (some (fn [[a i]] (and (role-rank a) (< (role-rank a) (role-rank i)))) (map vector rs inferred))
+      (when (some (fn [[a i]] (and (role-rank a) (role-rank i) (< (role-rank a) (role-rank i)))) (map vector rs inferred))
         (error! "role mismatch on a type parameter of ‘" (occ tn) "’: the annotation is weaker than its use")))
     (doseq [[tn rs] full] (swap! *tycons* assoc-in [tn :roles] rs))))
 
