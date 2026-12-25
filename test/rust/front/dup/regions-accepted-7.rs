@@ -19,7 +19,7 @@ mod named_inside {
     trait Ga<'a> { fn n(&self) -> &'a str; } trait Ev<E> { fn e(&self, e: E); } trait Pp<'a, 'b> { fn p(&self, x: &'a str) -> &'b str; }
     struct Hs<'h, 'c> { g: Box<dyn Ga<'h> + 'c>, f: fn(&'h str) -> &'h str, c: &'c Cell<u8> }
     impl<'h, 'c> Hs<'h, 'c> { fn nw(g: Box<dyn Ga<'h> + 'c>, c: &'c Cell<u8>) -> Self { Hs { g, f: |x| x, c } } fn go(&self) -> &'h str { (self.f)(self.g.n()) } fn tk(self) -> Box<dyn Ga<'h> + 'c> { self.g } fn mx<'x>(&'x self, o: &'x dyn Ga<'x>, k: bool) -> &'x str { if k { o.n() } else { self.g.n() } } fn sw(&mut self, g: Box<dyn Ga<'h> + 'c>) -> Box<dyn Ga<'h> + 'c> { std::mem::replace(&mut self.g, g) } }
-    fn a1(x: Box<dyn Ga<'_>>) -> usize { x.n().len() } fn a2(x: Box<dyn Ga<'_>>) -> &str { x.n() } fn a3<'a>(x: &dyn Ga<'a>) -> &'a str { x.n() } fn a4<'a>(x: &'a dyn Ga<'_>) -> &'a str { x.n() }
+    fn a1(x: Box<dyn Ga<'_>>) -> usize { x.n().len() } fn a2(x: Box<dyn Ga<'_>>) -> &str { let r = x.n(); r } fn a3<'a>(x: &dyn Ga<'a>) -> &'a str { x.n() } fn a4<'a>(x: &'a dyn Ga<'_>) -> &'a str { x.n() }
     fn a5<'a, 'b>(x: &'a (dyn Pp<'a, 'b> + 'a), s: &'a str) -> &'b str { x.p(s) } fn a6<'a, 'b>(f: Rc<dyn Fn(&'a u8, &'b u8) -> &'a u8>, x: &'a u8, y: &'b u8) -> &'a u8 { f(x, y) }
     fn a7(f: for<'x> fn(&'x u8) -> &'x u8, y: &u8) -> u8 { *f(y) } fn a8<'x>(f: for<'y> fn(&'y u8) -> &'y u8, y: &'x u8) -> &'x u8 { f(y) } fn a9<'a>(f: &dyn for<'q> Fn(&'q str, &'a str) -> &'a str, a: &'a str) -> &'a str { let s = String::from("a"); f(&s, a) }
     fn b1<'a>(f: fn(&'a u8, &u8) -> &'a u8, x: &'a u8) -> &'a u8 { let y = 1; f(x, &y) } fn b2<'a, 'b>(l: &mut Vec<Box<dyn Ev<&'b str> + 'a>>, x: Box<dyn Ev<&'b str> + 'a>) { l.push(x) } fn b3<'b>(l: &[Rc<dyn Ev<&'b str>>], s: &'b str) { for x in l { x.e(s) } }

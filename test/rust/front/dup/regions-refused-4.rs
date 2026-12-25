@@ -63,7 +63,7 @@ fn t9<'b>(v: &[String]) -> Option<&'b str> { nest(v).next()?.next() } //~ E0621
 fn ta<'a, 'b>(v: &'a [String], w: &'b [u8]) -> Option<&'b str> { let x = both(v, w).next()?; Some(x.0) } //~ codeless
 fn tb<'a, 'b>(v: &'a [String], w: &'b [u8]) -> Option<(&'a str, &'a u8)> { both(v, w).next() } //~ codeless
 // a lifetime left out is the only one that the inputs name, a trait object's argument too
-fn sole(x: Box<dyn Ga<'_>>) -> &str { x.n() }
+fn sole(x: Box<dyn Ga<'_>>) -> &str { let r = x.n(); r }
 fn twice<'a>(x: (&'a str, &'a str)) -> &str { x.0 }
 fn ua<'a>(x: Box<dyn Ga<'a>>) -> &'static str { sole(x) } //~ codeless
 fn ub<'a>(x: &'a str) -> &'static str { twice((x, x)) } //~ codeless

@@ -119,7 +119,7 @@ mod inner_bounds {
     fn k2(f: fn(&dyn Display) -> usize) -> usize { let mut s = String::from("a"); let n = f(&s); s.push('b'); n + f(&s) }
     fn k3(f: impl Fn(&mut dyn FnMut(u8))) -> u8 { let mut n = 0; f(&mut |x| n += x); n += 1; f(&mut |x| n += x); n }
     fn k4<'a>((x, y): (&'a str, &'a str), n: usize) -> &str { if x.len() > n { x } else { y } }
-    fn k5<'a>(x: Box<dyn Ga<'a>>) -> &str { x.n() }
+    fn k5<'a>(x: Box<dyn Ga<'a>>) -> &str { let r = x.n(); r }
     fn k6(x: Box<dyn Ga<'_>>) -> &str { let r = x.n(); drop(x); r }
     fn k7<'a>(x: Box<dyn Iterator<Item = &'a str> + 'a>) -> Option<&str> { x.last() }
 }
