@@ -39,4 +39,7 @@ fn g5<'a>(m: &'a HashMap<String, i32>, d: &i32) -> impl Fn(&str) -> &'a i32 { mo
 trait Mk { type O; fn mk(&self) -> Self::O; }
 fn h1<T: Mk>(t: T) { let f = || { let b: Box<dyn std::any::Any> = Box::new(t.mk()); }; } //~ E0310
 fn h2<'a>(f: fn(&'a u8)) { let g = || { let h: for<'x> fn(&'x u8) = f; }; } //~ E0308
+// a cast to an object whose lifetime is written
+fn h3(x: &i32) { let y = Box::new(x) as Box<dyn std::fmt::Debug + 'static>; } //~ codeless
+fn h4<'a>(v: &'a [i32]) { let l: Vec<_> = v.iter().map(|x| Box::new(x) as Box<dyn std::fmt::Debug + 'static>).collect(); } //~ codeless
 fn main() {}

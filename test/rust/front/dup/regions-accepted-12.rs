@@ -62,4 +62,5 @@ fn h4<'a, I: Iterator + 'a>(i: I) -> Box<dyn FnOnce() -> Box<dyn Iterator<Item =
 fn h5(f: for<'x> fn(&'x u8) -> &'x u8) { let g = |k: u8| { let h: fn(&'static u8) -> &'static u8 = f; let i: for<'x> fn(&'x u8) -> &'x u8 = f; *i(&k) }; g(1); }
 fn h6<'a>(m: &HashMap<&'a str, for<'x> fn(&'x [&'a str]) -> Option<&'x &'a str>>, a: &[&'a str]) -> Option<&'a str> { m.get("k").and_then(|f| f(a)).copied() }
 fn h7<'a>(m: Option<fn(&&'a str) -> &'a str>, a: &&'a str) -> &'a str { let g = |f: for<'x> fn(&'x &'a str) -> &'x &'a str| *f(a); g(|x| x); m.map(|f| f(a)).unwrap() }
+fn h8<'a>(v: &'a [i32]) -> Vec<Box<dyn Debug + 'a>> { let b = Box::new(1) as Box<dyn Debug + 'static>; let c = Box::new(&b) as Box<dyn Debug + '_>; eat(c); let mut l: Vec<_> = v.iter().map(|x| Box::new(x) as Box<dyn Debug + 'a>).collect(); l.push(b); l }
 fn main() {}
