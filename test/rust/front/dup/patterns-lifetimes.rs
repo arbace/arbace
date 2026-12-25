@@ -56,7 +56,7 @@ fn f<'a>(x: &'a dyn for<'a> Fn(&'a u8)) {} fn main() { } //~ E0496
 //# e31_lt_closure
 fn f<'a>(x: &'a u8) { let c = for<'b> |y: &'b u8| -> () { }; c(&1); let d: for<'a> fn(&'a u8) = |_| {}; } fn main() { } //~ E0496
 //# e33_for_for_same
-fn f<F>(g: F) where for<'a> F: for<'a> Fn(&'a u8) {} fn main() { } //~ E0496
+fn f<F>(g: F) where for<'a> F: for<'a> Fn(&'a u8) {} fn main() { } //~ E0316 E0496
 //# e34_label_shadow
 fn f<'a>(x: &'a u8) { 'a: loop { break 'a; } } fn main() { }
 //# e35_impl_trait

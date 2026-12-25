@@ -456,6 +456,13 @@
   "sa_flags' bits (asm-generic/signal-defs.h, arch/x86/include/uapi/asm/signal.h): SA_SIGINFO, SA_RESTORER, SA_ONSTACK, SA_NODEFER, SA_RESETHAND."
   {:siginfo 4 :onstack 0x08000000 :restorer 0x04000000 :nodefer 0x40000000 :resethand 0x80000000})
 
+(defn- known-flags
+  "The sa_flags Linux keeps of an action (include/linux/signal_types.h's UAPI_SA_FLAGS, since 5.11): SA_NOCLDSTOP, SA_NOCLDWAIT, SA_SIGINFO,
+  SA_EXPOSE_TAGBITS (0x800), SA_ONSTACK, SA_RESTART, SA_NODEFER, SA_RESETHAND, and SA_RESTORER where the instruction set defines it (amd64,
+  arm64; riscv64's asm-generic flags do not): `act` is signal-machines' :act. Not SA_UNSUPPORTED (0x400), the bit a program asks with."
+  ^long [act]
+  (bit-or 0xd8000807 (if (:restorer act) 0x04000000 0)))
+
 (def ^:private x87-words "The x87 cells and MXCSR's in FXSAVE's words: [CELL BIT] of the status word, and of MXCSR."
   {:status '[[FEX 0] [FC0 8] [FC1 9] [FC2 10] [TOP 11] [FC3 14]] :mxcsr '[[MXCSR 0] [MXE 0]]})
 (defn- joined "The cells of CS, [CELL BIT] each, in one word." [cell cs]
@@ -753,7 +760,11 @@
                (insys 0)
                (when-do '(cmp "eq" "i64" (il 5) (i 0))
                         (when-do '(cmp "ne" "u64" (il 3) (i 0))
-                                 (cp (tab '(il 2)) '(il 3) 16)
+                                 (cp (tab '(il 2)) '(il 3) 8)
+                                 ;; the flags Linux keeps (do_sigaction: sa_flags &= UAPI_SA_FLAGS, since 5.11), by which a program finds out which it
+                                 ;; has: the old action gives back no other (riscv-ordinary-1225; the controls' :signal-flags-unknown keep them all)
+                                 (st (plus (tab '(il 2)) 8) (if (= flat/*mutant* :signal-flags-unknown) (ld (plus '(il 3) 8))
+                                                              (u64 "and" (ld (plus '(il 3) 8)) (list 'i (known-flags act)))))
                                  (st (plus (tab '(il 2)) 16) (if (:restorer act) (ld (plus '(il 3) (:restorer act))) '(i 0)))
                                  (st (plus (tab '(il 2)) 24) (ld (plus '(il 3) (:mask act)))))
                         (apply when-do '(cmp "ne" "u64" (il 4) (i 0)) (remove nil? [

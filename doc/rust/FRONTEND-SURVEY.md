@@ -9692,7 +9692,7 @@ stub that build-run makes of its declaration (t50).
 
 **The judge of right programs** is std's own sources through `items/errors`, module by module, with the whole interface for what a module does
 not see. Judged on 2026-12-24: alloc's 84 modules (6119 definitions; only its string module again after the cures), std's 230 with hashbrown and unwind
-(10131 definitions). NOT judged as of that date: core's own sources, and libc. Of the new rules one was wrong there (`Pointee`), and is cured. What stays is no rule of this round: features not
+(10131 definitions). core's own sources were judged later that day, in the state of rust-lifetime-names-1224 (cde6b58b78), as told below. NOT judged: libc. Of the new rules one was wrong there (`Pointee`), and is cured. What stays is no rule of this round: features not
 switched on, impls and private items that only std itself may write or name, and libc's names, which the run left out for their time (a type
 that names one is asked nothing). A dev run; no check runs it. The 456 modules of rust-run-takes-1224's right programs (many of them the
 same in several files): none refused by a rule of this round. Five stop by name for older reasons and are not judged: async (three), `f32::INFINITY`
@@ -9714,6 +9714,113 @@ Left:
 - An associated function that a library's or a built-in type or a parameter has nowhere (`Vec::<u8>::nope()`, `T::nope()`; rustc's E0599) is refused by
   name, without the code: the interface may lack it, as it lacks alloc's `io::Error::new`, a right program that is refused so too (t51).
 - A blanket impl's clause that fails is told by the impl's bound, not by the clause.
+
+### As built: a tuple constructor as a function pointer (rust-ctor-cast-1224)
+
+`let f: fn(i32) -> Tp = Tp;` ended a run without a record in a NullPointerException, and so did `Tp as usize`, once rust-silent-5-1224 let a
+function item be cast (found by its reader). The collector took the constructor as an item of the program with a body; it has none. rustc makes its body
+as a shim (build_ctor), instantiated where it is used. Ours had that shim for a constructor that core calls (`map(Tp)`) alone.
+
+- mono's collector leaves a constructor out of its items and tells those that the bodies of the items, the statics and the constants make
+  pointers (`:ctors`), the program's and the libraries' (`Some`); build-run adds the shim of each, once a symbol. Fault rf-ctor-item (t54).
+- `K(3)` of a `const K: fn(i32) -> E` is a call through a pointer: the constant was taken for a function item and had no callee, whatever it
+  pointed to.
+- A function that only a constant points to (`const K: fn(i32) -> i32 = dbl;`) had no body in a run without a record. The run said "ready", and
+  the call ended in codegen's stub, which aborts. The collector follows the constants' pointers now, as the statics': functions, a generic
+  one's instance, a trait's method, a closure. Fault rf-const-pointers (t55).
+- What a constant's value points to is known for certain once it is evaluated, a generic item's constant at its instance too. So the run keeps
+  each pointer the evaluation gave: a constructor still without a shim gets it, any other function without a body stops the run by its
+  name ("no body for dbl, which a constant points to"). An item without a body's name stops by name too, no longer in an exception of the reader's.
+
+- A generic item's constant is known at its instance alone (`impl<const K: i32> N<K> { const C: fn(i32) -> i32 = |x| x * K; }`, a trait's default
+  one): its closure had no body, and the program aborted (a1dc's finding). The collector evaluates each constant a body names at the arguments it
+  names, as rustc's does, and gives its closures' shims to the build. Fault rf-const-instances (t57). A closure without a body stops the run by name.
+- A pointer within what a static points to, `static U: &fn(i32) -> i32 = &(dbl as fn(i32) -> i32);`, a table of handlers, `&[&A, &7]`: the nested
+  allocation was laid out without bytes and the call went to the address 1. It is laid out as the static's own pointers are; what is neither a
+  function, a static nor bytes stops the run by name. Fault rf-nested-pointers (t58).
+
+- Two instances of one closure print alike, `{closure@FILE:L:C: L:C}`, and what the build kept by a text (callees, symbols, layouts, the names of
+  the instances' bodies) was the last one's: `N::<6>::C` called `N::<-3>`'s closure, in silence, and so did any closure in a generic function
+  that is reified or given to a generic function at two instances, constants apart. In a run without a record a closure's type now prints its
+  item's arguments after its text, `{closure@..}::<A>`: the key is the definition with its parent's arguments, whether or not a text is double
+  (c/*closure-args*); two expansions of one macro_rules closure have two places in such a run already. In every run, calls and reified
+  functions take their facts by the instance's type (mono/instance-key), the text only where no type is told; a closure's upvars are at its
+  item's arguments for its drop too. A run with rustc's record keeps rustc's texts, two instances of one body's name there the record's. Fault
+  rf-callee-text (t61); t59, t60. Not ruled: the suffix, which no text of rustc's has; it is seen in the run's lines alone.
+- A type hidden behind `impl Trait` kept its function's const parameters (passes/subst-map replaced types and lifetimes only): `mk::<3>(1)(c)` of
+  `fn mk<const K: i32>(a: i32) -> impl Fn(i32) -> i32` called a closure of no instance, without a body, and the program aborted (a1dc's finding).
+  Fault rf-hidden-const (t63); t62.
+- A closure that captures a value of a type hidden behind `impl Trait` (`let g = mk(a); move |x| g(x)`) was refused by name, "no layout for": the
+  captures' types were not revealed as the body's locals are. Fault rf-opaque-capture (t64); t62's `both`.
+
+The judge: t53, fifteen checks, t56, eleven, t59, fourteen, t60, ten, and t62, fifteen, each check its own status; rustc 1.99.1's programs end in 0 (t53's at -O0 and at -O3).
+
+Refused by name although right: doc/core/LIMITS.md §4's row of function pointers (a1dc's programs). A static that reads another (`static X: &&i32 = &V;`) too. And an inline
+const in a generic function (acd00 and a1dc; older).
+
+Left: a run with rustc's record adds the constructors' shims, but neither follows the constants' pointers nor stops for one without a body.
+
+### As built: the front's cfg (rust-cfg-1224)
+
+Three tables answered `cfg`: a program's (expand_derive.ae), the crates' of core-check and mono's for the attributes of the library. The first
+said no to `target_feature = "sse2"`, where rustc says yes, and to every key it did not have. There is one now, arbace.rust.front.cfg: each cfg and
+the set of its values, under the settings of the crate (a stable or a nightly compiler's, panic, debug assertions, overflow checks).
+
+- A program is expanded under the stable compiler's cfgs, or a nightly's once it has a feature, by `#![feature(..)]` or a `#![cfg_attr(..)]` that
+  holds. DECISION (not ruled): with RUSTC_BOOTSTRAP=1 rustc also gives a program without a feature the nightly's `target_feature = "x87"` and the
+  bare `target_has_atomic`; the front answers as the stable compiler.
+- A no_std program without a personality of its own is built with -C panic=abort, so its `cfg(panic = "abort")` holds; it answered "unwind".
+  `cfg(overflow_checks)` holds where the program is built with the checks (`// rf: overflow-checks`, build-check's setting), as `run` builds it.
+- A cfg behind a feature (rustc's GATED_CFGS: `ub_checks`, `overflow_checks`, `target_has_atomic_load_store` and others) is E0658 in a program
+  without that feature, in the program's own macros too, at the place where it is written; a macro of the library's may ask them all.
+- `#![cfg(..)]` on the crate is asked: one that does not hold leaves the crate empty.
+- core's crates are built with debug assertions and without overflow checks, as before. The library that a program is linked with has neither:
+  mono reads its attributes so (`#[cfg_attr(debug_assertions, track_caller)]` is not in force there).
+
+**An attribute given by a cfg_attr lost its arguments**, but for derive's and inline's, in silence: `cfg_attr(all(), repr(align(16)))` had the size 1.
+Such an attribute is read by the parser of a plain one now, `#[..]` before an item, and a cfg or a cfg_attr among them is processed in turn. The
+control, in each dup-check: 72 attributes, those that a stage of the front was found to read, written plainly and within a cfg_attr (and one
+within another), give the same form; with the fault rf-attr-args 37 differ.
+
+The predicate has one reader for attributes, `cfg!`, cfg_if! and cfg_select!. A malformed one has rustc's code: E0805 (not one predicate), E0539
+(no list, a value that is no string), E0565 (a literal or a path for a name), or none; it was taken. A string's escapes are read.
+`cfg(version(..))` and `cfg(target(..))` are E0658, and with their feature refused by name; no source of the library writes them. An attribute
+on an expression that can't be left out is E0658 without stmt_expr_attributes, and an error if its cfg does not hold. Expansion stops at the first of
+these errors, so one is told a run.
+
+Left: an attribute that does not exist is taken, plain or by cfg_attr (rustc: an error; E0433 for `#[nosuch::x]`); `#[no_implicit_prelude]` has no
+effect, so a name of the prelude is found in such a module (rustc: E0425); an attribute on the expression a macro gives as a whole is not looked at; a
+binary crate without `main` is no E0601; a call of a `#[target_feature]` function outside `unsafe` is taken (unsafety.ae's list).
+
+A pattern type (`pattern_type!(u32 is 1..)`) is Copy and Clone as its base is; it was refused with E0204 (21 times in core's own modules; fault
+rf-pat-copy, not in a row yet).
+
+**core's own sources under the items' checks** (2026-12-24, the tree of rust-lifetime-names-1224 at cde6b58b78 with resolution's lifetime checks not left
+out for a library): 275 modules, 33,800 definitions, 167,315 lines. core::num was judged cut to four integer types. Each module is judged alone and
+sees the rest of core as another crate, which most refusals come from. 95 modules have no refusal at all. No lifetime check refuses anything (E0261,
+E0262, E0637, E0726, E0106, E0496; a control with four errors planted tells them), nor in alloc's 83 modules judged. rustc takes all of core, so each
+refusal is this run's or a fault of the front:
+
+| code | times | cause |
+| --- | --- | --- |
+| E0658 | 2020 | core's crate features, which a module's run is not given |
+| E0117, E0210, E0116, E0390 | 909 | the coherence rules: a type or trait of another module counts as another crate's |
+| E0603 | 92 | private items of the parent module |
+| E0046 | 24 | an impl that specializes another leaves its items out: asks core's feature |
+| E0204 | 21 | a pattern type was not Copy: a fault of the front, cured here |
+| E0277 | 7 | `Self: Iterator` within the trait's own module (6), `?Sized` of a feature (1) |
+| E0107 | 4 | `ChangeOutputType`, an alias private to core, is not in the interface |
+| E0405 | 2 | `Thin`, a trait alias: asks a feature |
+| E0206, E0392 | 2 | `Copy` for an array, and PhantomData's parameter: core's own privileges |
+
+std's 250 modules, with hashbrown and unwind, in the same tree: no lifetime check refuses anything. 246 E0220, 147 E0425 and 2 E0576 name libc's items, which the run
+leaves out; E0107 (18) and E0603 (25) private items; E0658 (907) features; E0117, E0116, E0390 (80) coherence as above. The one E0204 was a fault of the
+front, and any program had it: `#[derive(Clone, Copy)] struct G(__m128i);` was refused, for the interface tells nothing of core::arch's types. A clause
+about a library's type that the interface does not tell of may hold now (fault rf-untold-type). A call of their functions still stops by name.
+
+The check, `bin/rust-front cfg-check` (seconds, in essential): the table against rustc's own `--print cfg` under seven settings
+(test/rust/front/cfg-rustc-1.99.1.txt), either way, with three controls; `--rustc` prints the record again and compares. The one difference on
+purpose, `target_vendor`, stands in doc/rust/SPEC.md. The 46 programs of test/rust/front/dup/cfg.rs are judged by rustc.
 
 ### As built: the numbers of definitions (rust-numbering-1224)
 

@@ -111,6 +111,8 @@
         :else #{}))
 (defn- sets "The cells a statement may set, or a part of; an `undef` sets its cells to no value." [x]
   (case (first x) (set put) #{(second x)} undef (set (rest x)) (when while) (reduce into #{} (map sets (nnext x))) #{}))
+(defn- lets-in "The numbers of the names that the statements SS make, those within a `when` or a `while` among them." [ss]
+  (mapcat (fn [[h a :as s]] (case h let [(second a)] (when while) (lets-in (nnext s)) nil)) ss))
 (defn- tree [x] (tree-seq seq? seq x))
 (defn- temps [x] (set (filter #(and (seq? %) (= 'tmp (first %))) (tree x))))
 (def ^:private effects '#{ld atomic-load rmw cas reserve-load reserve-store})
@@ -215,6 +217,9 @@
                                          set [(if-let [n (known-number ls (nth s 2))] (assoc m (second s) n) m) ls]
                                          put (let [[_ c at w e] s p (get prev c) n (known-number ls e)]
                                                [(if (and p n (integer? at) (integer? w) (not= *mutant* :put-unknown)) (assoc m c (put-bits p at w n)) m) ls])
+                                         ;; a name that a loop or a condition makes again is no longer the number it was (asm-ordinary-1225: after
+                                         ;; `movl $2, %ecx`, `rep stosq` left RDI at its first address, and `repne scasb` RCX at its first count)
+                                         (when while) [m (if (= *mutant* :loop-names-kept) ls (reduce dissoc ls (map #(list 'tmp %) (lets-in (nnext s)))))]
                                          [m ls])))
                                    [known {}] ss)))))
         cache (atom {})
@@ -761,7 +766,6 @@
   [a use u ss]
   (let [one-sided (settable ss)
         cell (fn [c] (get u c {}))
-        lets (fn lets [ss] (mapcat (fn [[h a :as s]] (case h let [(second a)] (when while) (lets (nnext s)) nil)) ss))
         joined (fn [a b] (merge-with union a b))]
     (letfn [(step [top? {:keys [u tmps known] :as s} [h x y z w :as stm]]
               (let [ev #(undefined-bits cell tmps known use %)]
@@ -781,8 +785,8 @@
                            (let [_ (when-not n (use (ev x))) v (reduce #(step false %1 %2) s (nnext stm))]
                              (if n v
                                  (let [kept (if top? (reduce (fn [u c] (if (get u c) (update u c (fn [v] (reduce-kv (fn [m o x] (let [o' [[a c] (base-of o)]] (if (= *mutant* :origin-lost) (assoc m o' x) (union m {o' x})))) {} v))) u)) u (filter one-sided (sets stm))) u)]
-                                   {:u (joined kept (:u v)) :tmps (joined tmps (:tmps v)) :known (reduce dissoc known (lets (nnext stm)))})))))
-                  while (let [known (reduce dissoc known (lets (nnext stm)))]
+                                   {:u (joined kept (:u v)) :tmps (joined tmps (:tmps v)) :known (reduce dissoc known (lets-in (nnext stm)))})))))
+                  while (let [known (reduce dissoc known (lets-in (nnext stm)))]
                           (loop [s (assoc s :known known)]
                             (use (undefined-bits cell (:tmps s) known use x))
                             (let [v (reduce #(step false %1 %2) s (nnext stm)) s' {:u (joined (:u s) (:u v)) :tmps (joined (:tmps s) (:tmps v)) :known known}]
