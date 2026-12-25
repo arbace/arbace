@@ -30,7 +30,7 @@ fn uf(c: Rc<dyn Fn(&mut i32)>, v: &mut i32) { let c: Rc<dyn Fn(&mut i32)> = c; c
 trait T<'a> { fn t(&self, x: &'a mut i32); } fn ug(c: Rc<dyn for<'a> T<'a>>, v: &mut i32) { let c = c; c.t(v); c.t(v); }
 fn uh(c: Option<&dyn Fn(&mut i32)>, v: &mut i32) { if let Some(c) = c { c(v); c(v); } }
 fn ui(c: Rc<dyn Fn(&str) -> usize>) -> usize { let c = c; let n = { let t = String::new(); c(&t) }; let u = String::new(); n + c(&u) }
-fn wa(m: &HashMap<u8, Box<dyn Fn(&mut i32)>>, v: &mut i32) { for f in m.values() { f(v); f(v); } let f = &m[&1]; f(v); f(v); if let Some(f) = m.get(&2) { f(v); f(v); } }
+fn wa(m: &HashMap<u8, Box<dyn Fn(&mut i32)>>, l: &[Box<dyn Fn(&mut i32)>], v: &mut i32) { for f in l { f(v); f(v); } let f = &m[&1]; f(v); f(v); if let Some(f) = m.get(&2) { f(v); f(v); } }
 struct Bus { on: Vec<Box<dyn Fn(&mut Vec<String>, &str)>> } impl Bus { fn send(&self, log: &mut Vec<String>) { for h in self.on.iter() { let t = String::from("a"); h(log, &t); } let h = &self.on[0]; h(log, "b"); h(log, "c"); } }
 fn wb(b: bool, x: &dyn Fn(&mut i32), y: &dyn Fn(&mut i32), v: &mut i32) { let c = if b { x } else { y }; c(v); c(v); let d = match b { true => y, false => x }; d(v); d(v); }
 fn wc(f: impl Fn(&mut i32), v: &mut i32) { let g = f; g(v); g(v); let h = &g; h(v); h(v); }
