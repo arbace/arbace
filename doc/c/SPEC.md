@@ -2730,9 +2730,12 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   a buffer of at most 64 KiB a turn, turn after turn while the descriptor's read cannot block (read-across-turns-run). With
   several threads a read that may block waits first and looks at its buffer after, as Linux's pipe_read copies at the copy: a
   buffer another thread unmapped meanwhile is EFAULT, a page mapped afresh there gets the bytes (read-wait-unmap-run,
-  read-wait-remap-run); its memory bounded too (read-big-count-thread-run). The limits: Linux's pipe moves all of a chunk or
-  none (a small write joins the last chunk: two writes of 4 are one of 8), its partial chunk `EFAULT` (one chunk across two
-  iovecs, the second not mapped, too: `-1`, `EFAULT` on Linux), where crt answers the short count; and a read from a
+  read-wait-remap-run); its memory bounded too (read-big-count-thread-run). Linux's pipe moves all of a chunk or none (a
+  small write joins the last chunk: two writes of 4 are one of 8), its partial chunk `EFAULT`, the bytes left for the next
+  read, one chunk across two iovecs too (page-protect.c, chunkRoom), a socket's alike; a device (`/dev/zero`, `/dev/urandom`)
+  and a terminal give the part before the fault. The limits: crt does not know where the pipe's or the socket's chunks end;
+  it takes a pipe's whole pages before the fault, right for one long write read from its start, and answers `EFAULT` for a
+  socket's bytes that do not fit whole, where Linux gives the chunks before the fault; and a read from a
   descriptor whose read may block (a pipe, a terminal, a socket, a device) across adjacent mappings, with several threads, or
   by `readv` answers at most 64 KiB, crt's turn, where Linux may give more: a device, a socket, and a pipe past its default 64
   KiB (`F_SETPIPE_SZ` raises it to 1 MiB). A `write` or `writev` whose host write may block (a pipe, a socket) and whose
