@@ -82,9 +82,19 @@
         0)))
 
 (defn keywords
-  "The keyword set cc's configuration gives for `predefined` (go-whim's presetConfig)."
+  "The keyword set cc's configuration gives for `predefined` (go-whim's presetConfig). c-options-1224 (main's ruling, built as main
+  ruled, not ruled by the user): before C99 `restrict` is no keyword, and `inline` none in C90's and C94's ISO modes (__STRICT_ANSI__
+  defined; gnu90 has it), as gcc's c-common.cc's D_C99 and D_EXT89: `int inline = 3;` is a declaration there. In every ISO mode
+  (__STRICT_ANSI__) `asm` is no keyword, and `typeof` none before C23 (gcc's D_ASM and D_EXT11, gcc 15.2's answers: `int asm = 1;`
+  taken by -std=c90 to c23, `int typeof = 1;` by -std=c90 to c17, both refused by every gnuNN); `__asm__` and `__typeof__` stay."
   [^String predefined]
-  (if (>= (stdc-version predefined) 202000) (merge default-keywords c23-keywords) default-keywords))
+  (let [v (stdc-version predefined)
+        strict (str/includes? predefined "#define __STRICT_ANSI__ ")]
+    (cond-> (if (>= v 202000) (merge default-keywords c23-keywords) default-keywords)
+      (< v 199901) (dissoc "restrict")
+      (and strict (< v 199901)) (dissoc "inline")
+      strict (dissoc "asm")
+      (and strict (< v 202000)) (dissoc "typeof"))))
 
 ;; cc.go's Builtin, the second source of every parse (go-whim's users and tools/ccdump pass it). Queue 874: without its macros
 ;; that changed a program's types or spellings, each line kept as a directive that does nothing (cc's dumps hold the lines of the
@@ -323,7 +333,7 @@ void __builtin_unreachable();
 int __darwin_check_fd_set_overflow(int, void *, int);
 #endif
 
-// stdatomic.h
+/* stdatomic.h (a block comment: C90 has no // comment, c-options-1224) */
 void __atomic_exchange();
 void __atomic_load();
 void __atomic_store();
@@ -2928,6 +2938,9 @@ void __atomic_store();
            (cond
              (std-attr-at? p 0) (recur (suffix-attrs! p r)) ; CS144: attributes after a suffix of an abstract declarator
              (= c \]) (recur (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :DirectAbstractDeclarator r :Token (sh p) :Token2 (must p \])))
+             ;; `(*)[*]` (c-constraints-1224)
+             (and (= c \*) (= (pkc p 2) \]))
+             (recur (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArrStar :DirectAbstractDeclarator r :Token (sh p) :Token2 (sh p) :Token3 (sh p)))
              (expression? c) (recur (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorArr :DirectAbstractDeclarator r :Token (sh p)
                                           :AssignmentExpression (assignment-expression p true) :Token2 (must p \])))
              :else (do (dad-unexpected p) (recur r))))
@@ -2988,7 +3001,7 @@ void __atomic_store();
   `cfg` (arbace.repr.c.host/config's): {:tree TranslationUnit-or-nil :errors [...] :notree bool},
   or {:panic msg} where cc would panic."
   [cfg sources ^String main]
-  (let [{:keys [errors next layer entry pragmas]} (pp/stream cfg sources main)
+  (let [{:keys [errors next layer kept entry pragmas cut?]} (pp/stream cfg sources main)
         st (object-array 19)
         _ (do (aset st SCOPE (new-scope* nil)) (aset st SEQ (Long/valueOf 0)) (aset st LDOK false) (aset st ENTRY entry) (aset st ENTRIES (ArrayList.))
               (aset st PRAGFN pragmas) (aset st PRAGMAS (ArrayList.))
@@ -3003,11 +3016,15 @@ void __atomic_store();
                      (let [x (first a)] (when (= (.get ^HashMap x :node) "Declarator") x)))
                 errs (dedupe-errors errors (aget st PERRS) (aget st SOFTS))
                 errs (if pd errs (conj errs "<bultin>: missing definition of '__predefined_declarator'"))]
-            (cond-> {:tree tu :errors errs :layer layer :entries (vec (aget st ENTRIES)) :pragmas (vec (aget st PRAGMAS))}
-              (and (pos? (long (or (aget st SOFT) 0))) (zero? (long (or (aget st HARD) 0)))) (assoc :recovered true)))
+            (cond-> {:tree tu :errors errs :layer layer :kept kept :entries (vec (aget st ENTRIES)) :pragmas (vec (aget st PRAGMAS))}
+              (and (pos? (long (or (aget st SOFT) 0))) (zero? (long (or (aget st HARD) 0)))) (assoc :recovered true)
+              ;; the preprocessor's errors alone (an #if's, #error, a missing #endif): gcc parses on and gives the rest of its errors
+              ;; (c-pp-context-1224: gcc.dg/cpp/c23-ucn-1.c, whose literals' errors are the converter's;
+              ;; not after a missing file: gcc ends there)
+              (and *recover* (seq errs) (not (cut?)) (zero? (long (or (aget st SOFT) 0))) (zero? (long (or (aget st HARD) 0)))) (assoc :recovered :pp)))
           (let [t (sh p)]
             (eh p (str (tpos t) ": unexpected " (rname (ch t)) ", expected EOF"))
-            {:tree tu :errors (dedupe-errors errors (aget st PERRS) (aget st SOFTS)) :notree true :layer layer :entries (vec (aget st ENTRIES)) :pragmas (vec (aget st PRAGMAS))})))
+            {:tree tu :errors (dedupe-errors errors (aget st PERRS) (aget st SOFTS)) :notree true :layer layer :kept kept :entries (vec (aget st ENTRIES)) :pragmas (vec (aget st PRAGMAS))})))
       (catch StackOverflowError _ {:panic "stack overflow"})
       (catch Exception e
         (if (:panic (ex-data e)) {:panic (ex-message e)} (throw e))))))

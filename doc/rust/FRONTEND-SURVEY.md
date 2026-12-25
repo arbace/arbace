@@ -9649,6 +9649,72 @@ Left: `n * f()` with n a u8, where f's result proves to be a u32 later, is E0308
 an array in a loop with calls of a const fn, and a static's array length by another constant's `len()`, are refused by name on the running
 road (found by rust-run-takes-1224, with rustc's record; not looked into).
 
+### As built: well-formed declarations, and the types of a body (rust-silent-5-1224)
+
+`trait Su: Da {}` with `trait Da<A = Self>` was taken; rustc asks Self to be Sized there (E0277). A table of its neighbours, by the pinned
+rustc, showed that the front asked a type's own clauses in fields and signatures alone, and only of the crate's own types. The programs are
+in test/rust/front/dup/silent.rs (`silent5-*`: 209 lines that rustc refuses, 4 files of right ones), the probes b192 to b199x and t50 to t52.
+
+- **What a type written in a declaration asks** (WfPredicates, typeck's `wf-needs`): an ADT's clauses, Sized of a slice's, an array's and a
+  tuple's elements, the trait of an associated type; now in a bound, an impl's header, a supertrait, an associated type's bound, default and
+  value, a const and a static, a parameter's default, and a clause that names no parameter (`where N: Copy`). E0277, fault rf-wf-bounds. A
+  clause that names a lifetime bound around it is not asked, as rustc's is not: `impl Fn(&Q<N>)` is right, `impl Fn(Q<N>)` is not.
+- **A type of no known size** as a parameter or an output of a function with a body, a field but a struct's last, a static, a constant.
+  Fault rf-wf-sized. A struct whose last field has none has none either (`Path`, `RefCell<str>`): the solver took each struct as Sized.
+- **A library's types** were not asked at all, as std's interface leaves out what they say of their parameters. tools/rshidden writes it now,
+  from rustc's metadata, into std_hidden.ae: the parameters that need not be Sized (62 types), a bound by a trait without arguments (146),
+  and the parameter whose size is the type's (28).
+- **The types of a body**: each expression's and pattern's type and its functions' arguments, by the same rules; a name bound by value and a
+  closure's parameters and output are Sized; `*p;` of a `&str` is E0161; `Vec::<str>::new()` is E0599. Faults rf-wf-bodies, rf-wf-locals.
+- **A const argument, or default, of another type** (`C<true>` of a usize): E0308; another parameter's, an error without a code. Fault
+  rf-const-arg.
+
+- **An associated function or constant that the crate's own type has nowhere** (`S::nope()`, `E::Nope`, `<S>::nope()`): it ended in an exception, and
+  is E0599. Fault rf-no-such-item (t52).
+
+Right programs that were refused, found by the table, by the reader of rust-silent-4-1224 and by std's own sources:
+
+- `S { a, .. } = v` (E0027): the `..` of a destructuring assignment was not read. `S { a: 1, .. }` as a value is E0797, not E0063.
+- `|| { let _ = z[1]; }` of an array had no place for z. An array's or a slice's own index reads its length, so it borrows it. Fault
+  rf-index-borrow.
+- `f as usize`, `puts as *const u8`: a function item is made a function pointer first. Fault rf-item-cast. To a bool E0054, to a char E0604,
+  as every scalar.
+- `impl Fn(&dyn NotAnObjects)`: E0038 is not asked there either.
+- `struct D<K, I: Iterator<Item = K>>(I)`: K is constrained by I (E0392 before).
+- `<T as Pointee>::Metadata` of a `T: ?Sized`: each type has the builtin traits. An impl that specializes another may leave its items out.
+
+The MIR of 41 of the 42 bodies of `silent5-bodies-right` is rustc's, byte for byte; the last differs in how `swap::<u8>`'s late-bound
+lifetimes are written.
+
+Two more that stopped by name. `thread_local! { static T: .. = const { .. } }` in a function: its inline consts were sought in the items declared
+in its body too, whose own they are (fault rf-inner-items). A program that is not std-linked and names a variadic function (printf): the
+stub that build-run makes of its declaration (t50).
+
+**The judge of right programs** is std's own sources through `items/errors`, module by module, with the whole interface for what a module does
+not see. Judged on 2026-12-24: alloc's 84 modules (6119 definitions; only its string module again after the cures), std's 230 with hashbrown and unwind
+(10131 definitions). NOT judged as of that date: core's own sources, and libc. Of the new rules one was wrong there (`Pointee`), and is cured. What stays is no rule of this round: features not
+switched on, impls and private items that only std itself may write or name, and libc's names, which the run left out for their time (a type
+that names one is asked nothing). A dev run; no check runs it. The 456 modules of rust-run-takes-1224's right programs (many of them the
+same in several files): none refused by a rule of this round. Five stop by name for older reasons and are not judged: async (three), `f32::INFINITY`
+as a pattern, a method call without its callee.
+
+**Their time** has to grow with the crate, not with its square. The item checks open several solvers for each definition, and each solver looked
+through all definitions twice, for the uses in blocks and for the traits in scope; core::num showed it. Both are made once a crate now
+(`block-uses`, `*scope-traits*` in items/errors). One macro over six types, 750 definitions, the item checks: 16.9 s before, 5.6 s after, main's 5.55 s;
+no check watches it.
+
+DECISIONS (not ruled):
+- std_hidden.ae holds a library type's bounds by a trait without arguments alone; a clause with arguments or on a projection is not told of.
+- A method of a library whose own bounds the written type fails is E0599 only for an inherent impl's function by its path (`Vec::<str>::new()`).
+- Where rustc gives a line two codes (E0161 and E0507 of `*p;`, E0277 and E0599 of `Vec::<str>::new()`), one is given.
+
+Left:
+- Two programs of captures that do not live as long as `'static` are still taken; they are the lifetime checks' (rust-regions-1224):
+  `let s = String::from("a"); let r = &s; std::thread::spawn(move || r.len());` (E0597) and `std::thread::spawn(|| s.len());` (E0373).
+- An associated function that a library's or a built-in type or a parameter has nowhere (`Vec::<u8>::nope()`, `T::nope()`; rustc's E0599) is refused by
+  name, without the code: the interface may lack it, as it lacks alloc's `io::Error::new`, a right program that is refused so too (t51).
+- A blanket impl's clause that fails is told by the impl's bound, not by the clause.
+
 ### As built: the numbers of definitions (rust-numbering-1224)
 
 A definition's path has a number wherever the name alone does not tell it: `{impl#3}`, `{closure#1}`, `{constant#0}`, a second `struct S` of one function,

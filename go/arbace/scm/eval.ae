@@ -68,6 +68,7 @@ of locations, psyntax's primitive locations, and the barriers of nested runs (in
           ^{:tag (map (* Symbol) (* Loc))} Store
           ^any primLocs ^{:tag (map (* Symbol) any)} primLocCache
           ^{:tag (slice (* K))} barriers
+          ^bool Held
           ^int pendKind ^any pendObj ^bool pendCont ^{:tag (* Cont)} pendC ^{:tag (slice any)} pendArgs
           ^int depth))
 
@@ -159,8 +160,9 @@ of locations, psyntax's primitive locations, and the barriers of nested runs (in
 ;; ---------------------------------------------------------------------------------------
 ;; Running: the loop, nested runs, raises and escapes
 
-(go/type Uncaught "Uncaught is the panic of a raise no handler takes: the program ends (Chez's status 255).\n"
-  (struct ^any Obj))
+(go/type Uncaught "Uncaught is the panic of a raise no handler takes: the program ends (Chez's status 255). Reported: its report is
+written already.\n"
+  (struct ^any Obj ^bool Reported))
 
 (go/type ExitPanic "ExitPanic is the panic of (exit n).\n" (struct ^int Code))
 
@@ -466,6 +468,25 @@ for a negative control (bin/core-kernel managed-sample's grid: a resumed copy's 
   (set! (.-H m) (addr (lit Hs :H h :Up (.-H m))))
   (return (.Apply m thunk nil)))
 
+(go/method uncaught
+  "uncaught ends the program by the raise of obj no handler takes, as Chez does (SC223 (b)): a serious condition's report is made once
+the after thunks of the dynamic-winds and parameterizes the raise is in have run (windTo nil), so under the outer values; another
+object's (inside) is written first. An after thunk that raises, exits or invokes a continuation goes its own way, the winds left
+already gone. Held (a report's formatter runs, formatCondition): the raise is its Go caller's to recover, no wind left.\n"
+  [^{:tag (* M)} m ^any obj ^bool inside] :results [any bool]
+  (when (.-Held m)
+    (panic (addr (lit Uncaught :Obj obj))))
+  (when inside
+    (reportRaise obj))
+  (return (.windTo m nil (fn [^{:tag (* M)} m2] :results [any bool]
+                           (panic (addr (lit Uncaught :Obj obj :Reported inside)))))))
+
+(go/method Exit "Exit is (exit code): the after thunks run (SC223 (b)), then the program ends.\n"
+  [^{:tag (* M)} m ^int code] :results [any bool]
+  (return (.windTo m nil (fn [^{:tag (* M)} m2] :results [any bool]
+                           (FlushAll)
+                           (panic (addr (lit ExitPanic :Code code)))))))
+
 (go/method Raise
   "Raise raises obj: the current handler is called with obj in the dynamic environment of the raise
 minus itself; for a non-continuable raise, its return raises a &non-continuable in turn; for a
@@ -480,14 +501,14 @@ continuable one, its value is the raise's.\n"
         (FlushAll) ; SFR1: what a formatter wrote, before the report
         (fmt/Fprintln os/Stderr s))
       (when (not continuable)
-        (panic (addr (lit Uncaught :Obj (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondNonContinuable))))))))
+        (return (.uncaught m (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondNonContinuable)))) true)))
       (return Unspec true))
     (when (== h nil)
-      (panic (addr (lit Uncaught :Obj obj))))
+      (return (.uncaught m obj (not (and (IsCondition obj) (!= (CondPart obj CondSerious) nil))))))
     (if continuable
       (.pushRestoreH m h)
       (.PushGo m (fn [^{:tag (* M)} m2 ^any _] :results [any bool]
-                   (return (.Raise m2 (MakeViolation CondNonContinuable "raise" "handler returned from non-continuable" (lit (slice any))) false)))))
+                   (return (.Raise m2 (addr (lit Compound :Parts (lit (slice (* Record)) (MakeSimple CondNonContinuable)))) false)))))
     (set! (.-H m) (.-Up h))
     (return (.Apply m (.-H h) (lit (slice any) obj)))))
 

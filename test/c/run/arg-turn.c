@@ -20,4 +20,11 @@ static void p1(void) { R(f11(P(1), at)); R(f12(P(1), ld)); R(f13(P(1), i128)); R
 static void p2(void) { R(f7(P(1), t ? u : w)); R(f7(P(1), 1 ? u : w)); R(f7(P(1), ({ u; }))); R(f7(P(1), ({ int k = 1; u; }))); R(f7(P(1), (t, u))); R(f7(P(1), (P(2), u))); R(f7(P(1), u = w)); R(f7(P(1), ar[t])); R(f4(P(1), t ? gv : gv + 1)); R(f7(P(1), (t ? u : w))); R(f7((u.a = 5, 1), u)); R(f7(({ int z = P(1); z + 1; }), u)); R(f7(P(1), (struct s){ u.a, 2, 3 })); R(f4(P(1), sv.x)); R(f1(P(1), (0, gz))); }
 /* the effect is the place's alone */
 static void p3(void) { R(f1(1, gz)); R(f2(1, gf)); R(f3(1, gi)); R(f4(1, gv)); R(f5(1, gw)); R(f6(1, gg)); R(f7(1, u)); R(f8(1, o1)); R(f9(1, sv)); R(f10(1, un)); R(f12(1, ld)); R(f13(1, i128)); R(f15(1, bi)); R(f4(1, vv)); R(f1(1, vz)); R(f7(1, t ? u : w)); R(f4(1, t ? gv : gv + 1)); R(f4(1, sv.x)); }
-int main(void) { p0(); p1(); p2(); p3(); return 0; }
+/* a call with a volatile structure right of an effect, by what it gives */
+static volatile struct s vs; static int Q(int n) { P(n); vs.a = vs.b = vs.c = 7; return n; }
+static long double g1(int r, struct s x) { return r * 100 + x.a; } static __int128 g2(int r, struct s x) { return r * 100 + x.a; } static _Complex double g3(int r, struct s x) { return r * 100 + x.a; }
+static v4 g4(int r, struct s x) { return (v4){r * 100 + x.a}; } static _Complex float g5(int r, struct s x) { return r * 100 + x.a; } static unsigned _BitInt(100) g6(int r, struct s x) { return r * 100 + x.a; }
+static struct s g7(int r, struct s x) { return x; } static _Bool g8(int r, struct s x) { return x.a == 7; } static void g9(int r, struct s x) { t = r * 100 + x.a; } static vf g10(int r, struct s x) { return (vf){r * 100 + x.a}; }
+#define Z(e) R((vs.a = 1, (int)(e)))
+static void p4(void) { Z(g1(Q(1), vs)); Z(g2(Q(1), vs)); Z(__real__ g3(Q(1), vs)); Z(g4(Q(1), vs)[0]); Z(__real__ g5(Q(1), vs)); Z(g6(Q(1), vs)); Z(g7(Q(1), vs).a); Z(g8(Q(1), vs)); Z((g9(Q(1), vs), t)); Z(g10(Q(1), vs)[0]); }
+int main(void) { p0(); p1(); p2(); p3(); p4(); return 0; }

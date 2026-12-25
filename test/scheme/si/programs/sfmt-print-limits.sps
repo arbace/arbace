@@ -1,5 +1,5 @@
-;; scheme-format-1223: the condition text's print limits and errorf's family's checks (sfmt-print-limits.chez, Chez 10.3.0); si's line
-;; for a box, written as the record it is (SPEC §14's named limit)
+;; scheme-format-1223: the condition text's print limits and errorf's family's checks (sfmt-print-limits.chez, Chez 10.3.0's
+;; output, whole since scheme-params-1224: a box is written #&v and cut at the report's level)
 (import (chezscheme))
 (define-syntax t (syntax-rules () [(_ e) (begin (write 'e) (display " | ")
   (call/cc (lambda (k) (with-exception-handler (lambda (c) (display-condition c) (newline) (k 0)) (lambda () e (display "none") (newline))))))]))

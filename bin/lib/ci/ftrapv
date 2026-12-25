@@ -1,0 +1,43 @@
+#!/bin/bash
+# ftrapv-1224 (the user's decision of 16:05 UTC, relayed by main; doc/c/SPEC.md §13.2): the rows of test/c/ftrapv/rows.tsv, each
+# program built with its options by arbace.c.run's nodes-list (one process for all, the judge's -O0 -fno-stack-protector after
+# them) and run by tools/cirun, its status and output held to the row's (gcc 15.2's at -O0). Prints a line a row and a total; status
+# 1 when any row differs. FTRAPV_ONLY=NAME,...: those programs' rows alone. Writes only under TMPDIR.
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+d=$root/test/c/ftrapv
+work=$(mktemp -d "${TMPDIR:-/tmp}/ftrapv.XXXXXX")
+cirun=${CIRUN:-$root/.tmp/ci/cirun}
+{ [ -n "${CIRUN:-}" ] && [ -x "$cirun" ]; } || "$root/bin/ci" cirun-build --ensure > "$work/cirun-build.log" 2>&1 || { cat "$work/cirun-build.log" >&2; exit 1; }
+"$root/bin/ci" musl prepare || exit 1
+only=",${FTRAPV_ONLY:-},"
+opts_of() { case $1 in t) echo "-ftrapv" ;; wt) echo "-fwrapv -ftrapv" ;; tw) echo "-ftrapv -fwrapv" ;; n) echo "" ;; *) return 1 ;; esac; }
+: > "$work/list"
+while IFS=$'\t' read -r name k st out src; do
+  case $name in ''|'#'*) continue ;; esac
+  [ "$only" = ",," ] || case $only in *",$name,"*) ;; *) continue ;; esac
+  o=$(opts_of "$k") || { echo "ftrapv: row $name: options $k unknown" >&2; exit 1; }
+  printf '%s\t%s\t%s\t%s\t%s\n' "$name.$k" "$d" gnu17 "$o" "$name.c" >> "$work/list"
+done < "$d/rows.tsv"
+[ -s "$work/list" ] || { echo "ftrapv: FAILED: no row in $d/rows.tsv${FTRAPV_ONLY:+ for $FTRAPV_ONLY}" >&2; exit 1; }
+(cd "$root" && arbace_tool -m arbace.c.run test/c/host nodes-list "$work" "$work/list" "${FTRAPV_THREADS:-2}") > "$work/nodes.log" 2>&1 \
+  || { tail -5 "$work/nodes.log" >&2; exit 1; }
+n=0 bad=0
+while IFS=$'\t' read -r name k st out src; do
+  case $name in ''|'#'*) continue ;; esac
+  [ "$only" = ",," ] || case $only in *",$name,"*) ;; *) continue ;; esac
+  n=$((n + 1)); id=$name.$k
+  if [ -f "$work/$id.nodes" ]; then
+    "$cirun" "$work/$id.nodes" > "$work/$id.out" 2> "$work/$id.err"; gst=$?
+    got=$(tr '\n' '|' < "$work/$id.out"); got=${got%|}
+  else
+    gst=build; got=$(awk -F'\t' -v i="$id" '$1 == i { print $2 ": " $4 }' "$work/nodes.tsv")
+  fi
+  if [ "$gst" = "$st" ] && [ "$got" = "$out" ]; then echo "pass $id"
+  else bad=$((bad + 1)); echo "FAIL $id: got $gst $(printf '%s' "$got" | cut -c1-160), want $st $out ($src)"; fi
+done < "$d/rows.tsv"
+echo "ftrapv: $((n - bad)) of $n rows hold"
+rm -rf "$work"
+[ "$bad" = 0 ]

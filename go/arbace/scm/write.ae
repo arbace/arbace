@@ -9,7 +9,7 @@
 (in-ns 'go.arbace.scm)
 
 (go/file "write.go"
-  :imports [[fmt "fmt"] [big "math/big"] [strconv "strconv"] [strings "strings"]])
+  :imports [[fmt "fmt"] [big "math/big"] [math "math"] [strconv "strconv"] [strings "strings"]])
 
 (go/func quoteAbbrev "quoteAbbrev is display's abbreviation of x (Chez's display and format's ~a, scheme-display-1223's display-probe.chez): a proper list of two elements whose first is quote, quasiquote, unquote, unquote-splicing, syntax, quasisyntax, unsyntax or unsyntax-splicing is its prefix and the second element; write and ~s never abbreviate.\n"
   [^{:tag (* Pair)} x] :results [string any bool]
@@ -59,13 +59,52 @@
     (return true))
   false)
 
+;; scheme-params-1224: Chez's printer parameters that (chezscheme) keeps here ($print-check!'s two-argument form, prim_io)
+(go/var ^{:tag int :doc "PrintRadix is print-radix: the radix numbers are printed in.\n"} PrintRadix 10)
+(go/var ^{:tag bool :doc "PrintVectorLength is print-vector-length: a written vector shows its length and its last run once (#3(1)).\n"} PrintVectorLength false)
+(go/var ^{:tag (* RTD) :doc "BoxRTD is the record type of (chezscheme)'s boxes (nil: none yet): a box prints as #&v, equal? compares what it holds, and it is no record.\n"} BoxRTD)
+
+(go/func boxed "boxed is what v holds when it is a box.\n" [^any v] :results [any bool]
+  (let [(values r ok) (assert (* Record) v)]
+    (when (and ok (!= BoxRTD nil) (== (.-RTD r) BoxRTD))
+      (return (aget (.-F r) 0) true)))
+  (return nil false))
+
+(go/func writeNumber "writeNumber writes the number v in PrintRadix, as write does with Chez's prefix (#x, #b, #o, #36r; none on +inf.0 and +nan.0, nor on a complex number that begins with one).\n"
+  [^{:tag (* strings/Builder)} b ^any v ^bool display]
+  (when (and (!= PrintRadix 10) (not display))
+    (let [lead v (values c isC) (assert (* Complex) v)]
+      (when isC (set! lead (.-Re c)))
+      (let [(values f isF) (assert float64 lead)]
+      (when (not (and isF (or (math/IsInf f 0) (math/IsNaN f))))
+        (switch PrintRadix
+          (case [2] (.WriteString b "#b"))
+          (case [8] (.WriteString b "#o"))
+          (case [16] (.WriteString b "#x"))
+          (default (.WriteString b (+ "#" (strconv/Itoa PrintRadix) "r"))))))))
+  (.WriteString b (NumberToString v PrintRadix)))
+
+(go/func vectorOpen "vectorOpen is the text before the elements of a vector of the kind (\"\", vu8, vfx, vfl) and n elements.\n"
+  ^string [^string kind ^int n ^bool display]
+  (when (and PrintVectorLength (not display))
+    (return (+ "#" (strconv/Itoa n) kind "(")))
+  (+ "#" kind "("))
+
+(go/func vectorHead "vectorHead opens a vector of the kind (\"\", vu8, vfx, vfl) and n elements, and is how many of them are written: all, or under\nPrintVectorLength those before the last run of one element, and one of it.\n"
+  ^int [^{:tag (* strings/Builder)} b ^string kind ^int n ^bool display ^{:tag (func [int] [any])} at]
+  (.WriteString b (vectorOpen kind n display))
+  (when (and PrintVectorLength (not display))
+    (while (and (> n 1) (Eqv (at (- n 1)) (at (- n 2))))
+      (dec! n)))
+  n)
+
 (go/func WriteTo "WriteTo writes v to b as write does (display: as display does).\n"
   [^{:tag (* strings/Builder)} b ^any v ^bool display]
   (type-switch [x v]
     (case [nil] (.WriteString b "#<nil>"))
     (case [bool]
       (if x (.WriteString b "#t") (.WriteString b "#f")))
-    (case [int64 float64 (* big/Int) (* big/Rat)] (.WriteString b (NumberToString v 10)))
+    (case [int64 float64 (* big/Int) (* big/Rat) (* Complex)] (writeNumber b v display))
     (case [Char]
       (if display (.WriteRune b (conv rune x)) (writeChar b (conv rune x))))
     (case [(* String)]
@@ -105,10 +144,9 @@
       (.WriteString b ")")
       (condLeave display))
     (case [(* Vector)]
-      (when (not (condEnter b display "#(" ")"))
+      (when (not (condEnter b display (vectorOpen "" (len (.-V x)) display) ")"))
         (return))
-      (.WriteString b "#(")
-      (range [i e (.-V x)]
+      (range [i e (subslice (.-V x) 0 (vectorHead b "" (len (.-V x)) display (fn ^any [^int i] (aget (.-V x) i))))]
         (when (condCut b display i)
           (break))
         (when (> i 0) (.WriteString b " "))
@@ -116,27 +154,26 @@
       (.WriteString b ")")
       (condLeave display))
     (case [(* Bytevector)]
-      (.WriteString b "#vu8(")
-      (range [i e (.-B x)]
+      (range [i e (subslice (.-B x) 0 (vectorHead b "vu8" (len (.-B x)) display (fn ^any [^int i] (conv any (conv int64 (aget (.-B x) i))))))]
         ;; a condition's text cuts a bytevector as a list (sfmt-cure.chez, #vu8(7 7 7 7 7 7 ...))
         (when (condCut b display i)
           (break))
         (when (> i 0) (.WriteString b " "))
-        (.WriteString b (strconv/Itoa (conv int e))))
+        (if (== PrintRadix 10)
+          (.WriteString b (strconv/Itoa (conv int e)))
+          (writeNumber b (conv any (conv int64 e)) display)))
       (.WriteString b ")"))
     (case [(* Fxvector)]
       ;; Chez's #vfx( (6.ms's print-vector-length mats, print-vector-length #f)
-      (.WriteString b "#vfx(")
-      (range [i e (.-V x)]
+      (range [i e (subslice (.-V x) 0 (vectorHead b "vfx" (len (.-V x)) display (fn ^any [^int i] (conv any (aget (.-V x) i)))))]
         (when (> i 0) (.WriteString b " "))
-        (.WriteString b (strconv/FormatInt e 10)))
+        (writeNumber b (conv any e) display))
       (.WriteString b ")"))
     (case [(* Flvector)]
       ;; Chez's #vfl( (scheme-display-1223, flvector-probe.chez), each element as write writes a flonum
-      (.WriteString b "#vfl(")
-      (range [i e (.-V x)]
+      (range [i e (subslice (.-V x) 0 (vectorHead b "vfl" (len (.-V x)) display (fn ^any [^int i] (conv any (aget (.-V x) i)))))]
         (when (> i 0) (.WriteString b " "))
-        (.WriteString b (NumberToString e 10)))
+        (writeNumber b (conv any e) display))
       (.WriteString b ")"))
     (case [(* Values)]
       (range [i e (.-V x)]
@@ -158,6 +195,13 @@
     (case [(* RCD)] (.WriteString b "#<record constructor descriptor>"))
     (case [(* Compound)] (.WriteString b "#<compound condition>"))
     (case [(* Record)]
+      (let [(values v isBox) (boxed x)]
+        (when isBox
+          (when (condEnter b display "#&" "")
+            (.WriteString b "#&")
+            (WriteTo b v display)
+            (condLeave display))
+          (return)))
       (cond
         (.Is (.-RTD x) CondCondition)
         (do (.WriteString b "#<condition ") (.WriteString b (.-Name (.-Name (.-RTD x)))) (.WriteString b ">"))

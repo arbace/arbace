@@ -32,6 +32,7 @@
   (:require [arbace.string :as str]
             [arbace.java.io :as io]
             [arbace.build.running :as running]
+            [arbace.datafile :as df]
             [arbace.kernel :as k])
   (:import (java.io File)
            (java.nio.file CopyOption Files StandardCopyOption)))
@@ -371,9 +372,14 @@
   (let [f (entry-file st key i)]
     (when-let [b (try (Files/readAllBytes (.toPath f)) (catch java.io.IOException _ nil))]
       (let [s (String. ^bytes b "UTF-8") a (.indexOf s "\n") body (when (pos? a) (subs s (inc a)))]
+        ;; (reader-guard-1224: a body whose header holds but whose parts do not parse, no empty line or a part not LABEL TAB DIGEST,
+        ;; is broken as one whose header does not: counted and made again, never an exception)
         (if (and body (= (subs s 0 a) (str "arbace-unit 1 " (:stage st) " " key " " (sha body))))
-          (let [e (.indexOf ^String body "\n\n")]
-            {:parts (mapv #(str/split % #"\t" -1) (str/split-lines (subs body 0 e))) :value (subs body (+ e 2))})
+          (let [e (.indexOf ^String body "\n\n")
+                parts (when (pos? e) (mapv #(str/split % #"\t" -1) (str/split-lines (subs body 0 e))))]
+            (cond (not df/*guard*) {:parts (mapv #(str/split % #"\t" -1) (str/split-lines (subs body 0 e))) :value (subs body (+ e 2))} ; the mutant
+                  (and parts (every? #(= 2 (count %)) parts)) {:parts parts :value (subs body (+ e 2))}
+                  :else :broken))
           :broken)))))
 
 (defn- stopped
@@ -487,12 +493,18 @@
                  (when (< i (long (if answers max-answers 1)))
                    (let [e (read-entry st key i)]
                      (cond (nil? e) (do (when-not @free (vreset! free i)) nil)
-                           (= :broken e) (do (vreset! broken true) (when-not @free (vreset! free i)) (recur (inc i)))
+                           (or (= :broken e) (and df/*guard* (< (count (:parts e)) fixed))) (do (vreset! broken true) (when-not @free (vreset! free i)) (recur (inc i)))
                            (every? (fn [[l d]] (or (= cut "answers") (= d (answers l)))) (subvec (:parts e) fixed)) [i e]
                            :else (recur (inc i))))))
-           made (fn [] (if answers (emit) [(emit) nil]))]
+           made (fn [] (if answers (emit) [(emit) nil]))
+           ;; a value that does not read (reader-guard-1224: cut, foreign, or one *read-eval* false refuses) makes its entry broken:
+           ;; counted and made again in its place
+           v (when-let [[i e] hit]
+               (try (text-value (:value e))
+                    (catch Exception x (when-not df/*guard* (throw x)) (vreset! broken true) (when-not @free (vreset! free i)) ::broken)))
+           hit (when-not (= ::broken v) hit)]
        (if hit
-         (let [[i e] hit v (text-value (:value e))]
+         (let [[i e] hit]
            (.setLastModified (entry-file st key i) (System/currentTimeMillis)) ; the one taken last goes last (oldest)
            (when (:check st)
              (let [a (text v) b (text (bare (first (made))))] (when-not (= a b) (wrong! st nm key i a b))))
