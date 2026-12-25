@@ -7,7 +7,7 @@ target triple = "x86_64-unknown-linux-gnu"
 
 %V = type { i32, i32, ptr, ptr }
 
-@f = private constant [22 x i8] c"%ld %g %g %g %g %g %d\00"
+@f = private constant [22 x i8] c"%ld %g %g %g %g %g %d\00", align 16
 @n = private constant [2 x i8] c"\0A\00"
 
 define void @g(i32 %z, ...) {
