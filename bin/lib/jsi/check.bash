@@ -267,15 +267,20 @@ jsi_check() {
   # jsi's own run cases: each file's output (print's lines and the outcome) against its .out; with them jsi run's own host's
   # cases (test/js/jsi/run/host/NAME.js, ID own:host/NAME, doc/js/SPEC.md §11.7.1's "jsi run's host": console, queueMicrotask,
   # setInterval, clearInterval and clearTimeout, standard error read with standard output, in order), which the AOT and page levels leave out
+  # each own run bounded at jsi_own_bound seconds (a run whose cleared timer still held it would idle, its wall limit lifted
+  # by its first timer): one that outlives the bound is ended and fails, its line naming the bound
+  local jsi_own_bound=10 late
   : > "$work/own.tsv"
   for f in "$root"/test/js/jsi/run/*.js "$root"/test/js/jsi/run/host/*.js; do
     [ -f "$f" ] || continue
     local name got
     name=${f#"$root"/test/js/jsi/run/}; name=${name%.js}
     [ -z "$essential" ] || grep -qx "own:$name" "$work/essential.txt" || continue
-    got=$( (cd "$root" && ulimit -v 4194304 && "$exe" run --zone utc "test/js/jsi/run/$name.js") 2>&1 || true)
-    if [ "$got" = "$(cat "${f%.js}.out")" ]; then printf 'own:%s\tpass\t\n' "$name"
-    else printf 'own:%s\tfail\tgot %s\n' "$name" "$(printf '%s' "$got" | tr '\n\t' '| ' | cut -c1-300)"; fi >> "$work/own.tsv"
+    got=$( (cd "$root" && ulimit -v 4194304 && exec timeout -k 5 "$jsi_own_bound" "$exe" run --zone utc "test/js/jsi/run/$name.js") 2>&1
+      echo $? > "$work/own.st")
+    late=; case $(cat "$work/own.st") in 124|137) late="timed out past ${jsi_own_bound} s; " ;; esac
+    if [ -z "$late" ] && [ "$got" = "$(cat "${f%.js}.out")" ]; then printf 'own:%s\tpass\t\n' "$name"
+    else printf 'own:%s\tfail\t%sgot %s\n' "$name" "$late" "$(printf '%s' "$got" | tr '\n\t' '| ' | cut -c1-300)"; fi >> "$work/own.tsv"
   done
   # the own cases' negative controls (test/js/controls-eval.txt's lines whose subject is own:NAME): self, the case's run must
   # equal its .out; fault=NAME, its run with jsi run's --fault NAME (go/arbace/jsi/webhost.ae), must differ; WORK/own-ctl.tsv
@@ -292,9 +297,11 @@ jsi_check() {
       *) printf '%s\tno\t%s: unknown mode %s\n' "$cid" "$csubj" "$cmode" >> "$work/own-ctl.tsv"; continue ;;
     esac
     if [ ! -f "$root/test/js/jsi/run/$cn.js" ]; then printf '%s\tno\t%s: no such case\n' "$cid" "$csubj" >> "$work/own-ctl.tsv"; continue; fi
-    got=$( (cd "$root" && ulimit -v 4194304 && "$exe" run --zone utc "${cflags[@]}" "test/js/jsi/run/$cn.js") 2>&1 || true)
-    cgot=fail; [ "$got" = "$(cat "$root/test/js/jsi/run/$cn.out")" ] && cgot=pass
-    printf '%s\t%s\t%s %s judged %s, must %s\n' "$cid" "$([ $cgot = $cwant ] && echo yes || echo no)" "$csubj" "$cmode" "$cgot" "$cwant" >> "$work/own-ctl.tsv"
+    got=$( (cd "$root" && ulimit -v 4194304 && exec timeout -k 5 "$jsi_own_bound" "$exe" run --zone utc "${cflags[@]}" "test/js/jsi/run/$cn.js") 2>&1
+      echo $? > "$work/own.st")
+    late=; case $(cat "$work/own.st") in 124|137) late=" (timed out past ${jsi_own_bound} s)" ;; esac
+    cgot=fail; [ -z "$late" ] && [ "$got" = "$(cat "$root/test/js/jsi/run/$cn.out")" ] && cgot=pass
+    printf '%s\t%s\t%s %s judged %s%s, must %s\n' "$cid" "$([ $cgot = $cwant ] && echo yes || echo no)" "$csubj" "$cmode" "$cgot" "$late" "$cwant" >> "$work/own-ctl.tsv"
   done < <(grep -v '^#' "$root/test/js/controls-eval.txt" | awk 'NF >= 3')
   # the judgment on stage 0
   local mode=check

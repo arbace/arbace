@@ -1179,7 +1179,10 @@ controls' way).
     any run; standard error read with standard output), run by `bin/jsi check` with jsi's own run cases and not by the AOT and
     page levels (jsi.wasm's page host has its own console and no microtasks or intervals); their controls in
     test/js/controls-eval.txt (`fault=microtask-as-timer`: jsi run's `--fault`, queueMicrotask's callback a timer of no delay,
-    must fail).
+    must fail; `fault=cleared-timer-holds` on `own:host/clear-timeout`: a cleared timer's handle leaves the map but the timer
+    stays armed, holding the run with a function that runs nothing, must fail). Each own run is bounded at 10 s
+    (`bin/lib/jsi/check.bash`'s `jsi_own_bound`, the run's own wall limit lifted by its first timer): a run that outlives it is
+    ended and fails, its line naming the bound.
 - **Flags**: no flag, two runs (sloppy, then strict: the text unchanged, the strictness the front end's option, §7's `--strict`, so
   positions stay); `onlyStrict` the strict run only; `noStrict` the sloppy run only; `raw` one sloppy run of the text alone, no
   harness; `module` and `async` (JS5's) not run; `CanBlockIsFalse`, `CanBlockIsTrue` (JS5's agents) not run.
