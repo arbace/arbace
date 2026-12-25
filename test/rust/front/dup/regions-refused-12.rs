@@ -23,9 +23,12 @@ fn w7() { j6(|v| { let mut n = 0; Box::new(|i| n = i) }); } //~ E0373
 fn v1(f: impl FnMut(&str, &dyn Debug)) {}
 fn v2(f: &mut dyn FnMut(&str, &dyn Debug)) {}
 fn v3<F>(f: F) where F: FnMut(&str, &mut dyn FnMut(&str)) {}
-fn v4<'a>(f: Box<dyn FnMut(&str, &dyn Debug) + 'a>) {}
 fn x1(k: &str) { let mut l = vec![k]; v1(|s, _| l.push(s)); } //~ E0521
 fn x2(k: &str) { let mut l = vec![k]; v2(&mut |s, _| l.push(s)); } //~ E0521
 fn x3(k: &str) { let mut l = vec![k]; v3(|s, _| l.push(s)); } //~ E0521
-fn x4(k: &str) { let mut l = vec![k]; v4(Box::new(|s, _| l.push(s))); } //~ E0521
+trait Tr { fn n(&self) -> u8; }
+fn v5(f: impl for<'x> FnMut(&'x dyn Tr, &mut Vec<Box<dyn Tr + 'x>>)) {}
+fn hs(d: &(dyn Tr + 'static)) {}
+fn v6(f: impl FnMut(&dyn Tr)) {}
+fn x5() { v6(|d| hs(d)); } //~ E0521
 fn main() {}

@@ -70,6 +70,17 @@ mod d { use std::fmt::Debug;
 fn v1(f: impl FnMut(&str, &dyn Debug)) {} fn v2(f: &mut dyn FnMut(&str, &dyn Debug)) {} fn v3<F>(f: F) where F: FnMut(&str, &mut dyn FnMut(&str)) {}
 fn v5(f: impl for<'x> Fn(&'x dyn Debug) -> &'x dyn Debug) {} fn v6(f: impl for<'x> Fn(&'x (dyn Debug + 'x)) -> Box<dyn Debug + 'x>) {} fn v7(f: impl for<'x> Fn(&'x (dyn Debug + 'static)) -> &'x (dyn Debug + 'static)) {}
 fn x1<'k>(k: &'k str) { let mut l = vec![k]; let mut n = vec![]; v1(|s, d| { l.push(k); n.push(format!("{s}{d:?}")) }); v2(&mut |s, d| l.push(&k[s.len()..])); v3(|s, g| { g(s); g(k) }); }
+trait Tr { fn n(&self) -> u8; } fn hm<'a>(d: &mut (dyn Tr + 'a), l: &mut Vec<&'a str>) {} fn v8<'a>(f: &mut dyn FnMut(&mut (dyn Tr + 'a), &mut Vec<&'a str>)) {} fn v9<'a>(f: impl FnMut(&mut (dyn Tr + 'a), &mut Vec<&'a str>)) {}
+fn va(f: impl FnMut(&mut (dyn Tr + '_), &dyn Tr)) {} fn hn(d: &mut (dyn Tr + '_)) {}
+fn x6<'a>(k: &'a str) { v8(&mut |d, l| { l.push(k); hm(d, l) }); v8(&mut |d: &mut (dyn Tr + 'a), l| hm(d, l)); v9(|d, l| { l.push(k); hm(d, l) }); va(|d, e| { hn(d); hn(d); e.n(); }); }
 fn x5() { v5(|d| d); v6(|d| Box::new(d)); v7(|d| d); }
+}
+// (a boxed closure's parameter whose object has the called function's lifetime, a variable there)
+mod e { trait Tr { fn n(&self) -> u8; } fn tag<'a>(d: &(dyn Tr + 'a)) -> &'a str { "" } type C<'a, 'c> = Box<dyn FnMut(&(dyn Tr + 'a)) + 'c>;
+struct S<'a> { f: C<'a, 'a> }
+fn b1<'a, 'c>(f: C<'a, 'c>) {}
+fn a1<'a>(l: &mut Vec<&'a str>) { b1(Box::new(|d| l.push(tag(d)))); }
+fn a2<'a>(l: &'a mut Vec<&'a str>) -> S<'a> { S { f: Box::new(move |d| l.push(tag(d))) } }
+fn a3<'a>(l: &'a mut Vec<&'a str>) -> C<'a, 'a> { Box::new(move |d| l.push(tag(d))) }
 }
 fn main() {}

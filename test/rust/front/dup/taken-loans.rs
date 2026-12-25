@@ -18,4 +18,7 @@ fn o4(k: String) { i4(move |b| Box::new(&k)); } //~ codeless
 fn o5(k: String) { i1(move |b| Box::new(k.split(','))); } //~ codeless
 fn i5<'a, F>(f: F) where F: Fn(&str) -> Box<dyn Debug + 'a> {}
 fn o6<'a>(k: &'a str) { i5::<'a, _>(|s| Box::new(s)); } //~ codeless
+// (and where inference has a variable for the bound that `&dyn Tr` leaves out among the parameters)
+fn i6<'a>(f: Box<dyn FnMut(&str, &dyn Debug) + 'a>) {}
+fn o7(k: &str) { let mut l = vec![k]; i6(Box::new(|s, _| l.push(s))); } //~ E0521
 fn main() {}
