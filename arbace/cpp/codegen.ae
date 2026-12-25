@@ -2771,7 +2771,7 @@
   "cpp-goto-1224: a constexpr variable's initializer, refused when it surely is no constant expression; one the folds below take too
   (cpp-static-assert-1224: `constexpr int a = 2147483647 + 1;` had been the wrapped sum)."
   [v init]
-  (when (and (or (:constexpr v) (:cg-constexpr v)) init (not (:tls v))
+  (when (and (or (:constexpr v) (:cg-constexpr v)) init ; (a thread-local one too, cpp-deleted-move-1224)
              (not (and (= :expr (:i init)) (#{:int :float :null} (:op (:e init))))))
     (when-let [m (sema/constexpr-refusal v init)] (fail :constexpr m))))
 
@@ -4544,7 +4544,7 @@
 
 (defn- spec-fn? "Whether the function `f` is a specialization or a member of one." [f]
   (boolean (or (:tinst f) (loop [c (some-> (:cls f) abi/cls)]
-                            (when c (or (and (:targs c) (not (:espec c)) (not (:explicit-inst-pos c))) (recur (some-> (:cls (:outer c)) abi/cls))))))))
+                            (when (and c (not (:espec-member c))) (or (and (:targs c) (not (:espec c)) (not (:explicit-inst-pos c))) (recur (some-> (:cls (:outer c)) abi/cls))))))))
 
 (defn- template-statics-first
   "cpp-loud-1224: the dynamic initializations `dyn` of the program, a linkonce variable's (a template's specialization) moved before that of the
@@ -4941,6 +4941,27 @@
                      false))
                  ns)))
 
+;; cpp-checker-road-1224: whether a build asks Arbace's C++ checker first (arbace.repr.cpp.diag/road-diagnoses, the wrong programs the
+;; generator builds without a word). CPP_GEN_CHECK=0 leaves the question out, and gen-one says so in the output.
+(def ^:dynamic *road-check* (not= "0" (System/getenv "CPP_GEN_CHECK")))
+
+(defn- road-check!
+  "Fails, class :checker, when the checker finds an error of its road's list in the file parsed as `u`, or fails itself, which the message
+  says (a75a's reading: `crash: nil here` had read as the program's fault); one line in the output when it did not judge the whole file."
+  [^String path ^String std args u]
+  (when *road-check*
+    (let [main (.getName (java.io.File. path))]
+      (let [{:keys [error unchecked]}
+            ;; (its own notes of dropped header declarations and explicit-specifiers, not the build's)
+            (try (binding [sema/*header-drops* (atom {}) sema/*explicit-unknown* (atom {})]
+                   ((requiring-resolve 'arbace.repr.cpp.diag/road-error) path main std (vec args) u))
+                 (catch Throwable e
+                   {:error (str main ": the checker itself failed, which says nothing of the program: " (or (.getMessage e) (.getName (class e)))
+                                " (CPP_GEN_CHECK=0 builds it without the checker)")}))]
+        (when error (fail :checker error))
+        (when unchecked
+          (binding [*out* *err*] (println (str path ": NOT ALL CHECKED: " unchecked ": a wrong program the code generator does not see there is built without a word"))))))))
+
 (defn gen-file
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
@@ -4979,6 +5000,7 @@
           _ (doseq [t (:link-pragmas u) :let [[_ verb nm more] (re-find #"^(\w+)\s*(\S*)\s*(.*)$" t)]]
               (when-not (and (= verb "weak") (= more "") (defines? (:nodes u) nm))
                 (fail :pragma "#pragma " t)))
+          _ (road-check! path std args u)
           src (llvm/latin1 path)
           ;; (cpp-headers-8-1224: the header declarations the parser could not read, with those the analysis drops)
           _ (when sema/*header-drops*
@@ -5023,6 +5045,8 @@
   OUT/sasserts.tsv (the static_asserts, write-sasserts); the class or nil."
   [^String path ^String std ^String out & [args]]
   (.mkdirs (java.io.File. out))
+  (when-not *road-check*
+    (binding [*out* *err*] (println (str path ": NOT CHECKED (CPP_GEN_CHECK=0): a wrong program the code generator does not see is built without a word"))))
   ;; (CPP_GEN_WHERE=1: a refusal's last analyzed node's place on stderr, sema's *at* bound for it)
   ;; (CP364 (a): the header declarations dropped, by cause, into OUT/drops.tsv)
   ;; (cpp-explicit-1216: the function template specializations' explicit-specifiers not evaluated after the substitution, counted
