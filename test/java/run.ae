@@ -275,10 +275,11 @@
         (recur)))))
 
 (defn- main-method
-  "Class c's main method as the java launcher finds it (JLS 12.1.4; jdk26u's jdk.internal.misc.MethodFinder): main(String[]), else
-  main(), the class's own, its superclass's or an interface's default, void and not private,
-  static or not; a public main(String[]) of a superclass makes the class startable, the nearest one is called (java.c's JNI lookup); nil when there is none."
-  ^java.lang.reflect.Method [^Class c]
+  "Class c's main method as the java launcher finds it, [M CALLED], arbace.jvm.run's (JLS 12.1.4). M, by which the launcher judges the class
+  (jdk26u's jdk.internal.misc.MethodFinder): main(String[]), else main(), the class's own, its superclass's or an interface's default,
+  void and not private, static or not. CALLED, the nearest of M's name and parameters whatever its access (java.c's JNI lookup).
+  nil when there is none."
+  [^Class c]
   (let [find (fn find [^Class x ps public? static?]
                (when x
                  (or (some (fn [^java.lang.reflect.Method m]
@@ -292,26 +293,75 @@
         ok (fn [^java.lang.reflect.Method m]
              (when (and m (= Void/TYPE (.getReturnType m)) (not (java.lang.reflect.Modifier/isPrivate (.getModifiers m)))) m))
         strings [(class (into-array String []))]]
-    (or (when (ok (or (find c strings true true) (find c strings false true))) (find c strings false true)) (ok (find c [] false true)))))
+    (if-let [m (ok (or (find c strings true true) (find c strings false true)))]
+      [m (find c strings false true)]
+      (when-let [m (ok (find c [] false true))] [m m]))))
+
+(defn- launch-error
+  "What the java launcher prints, its status 1, instead of launching class c, m its main method (main-method's M or nil): jdk26u's
+  LauncherHelper.validateMainMethod, with the texts of its launcher.properties (cls.error2, 8, 7 and 6), before c is initialized; nil when it launches c."
+  [^Class c ^java.lang.reflect.Method m]
+  (let [in (when m (.getName (.getDeclaringClass m)))
+        lines (fn [& ls] (apply str (interpose "\n" ls)))]
+    (cond
+      (nil? m) (lines (str "Error: Main method not found in class " (.getName c) ", please define the main method as:")
+                      "   public static void main(String[] args)"
+                      "or a JavaFX application class must extend javafx.application.Application")
+      (java.lang.reflect.Modifier/isStatic (.getModifiers m)) nil
+      (java.lang.reflect.Modifier/isAbstract (.getModifiers c))
+      (lines (str "Error: abstract class " in " can not be instantiated") "please use a concrete class")
+      (and (.isMemberClass c) (not (java.lang.reflect.Modifier/isStatic (.getModifiers c))))
+      (lines (str "Error: non-static inner class " in " constructor can not be invoked ")
+             "make inner class static or move inner class out to separate source file")
+      (try (java.lang.reflect.Modifier/isPrivate (.getModifiers (.getDeclaredConstructor c (into-array Class []))))
+           (catch Throwable _ true))
+      (lines (str "Error: no non-private zero argument constructor found in class " in)
+             "remove private from existing constructor or define as:"
+             (str "   public " in "()")))))
+
+(defn- call-main!
+  "Calls class c's main method, [m called] main-method's, with args, as java.c does: an instance one of an object that c's no-argument
+  constructor makes; then JNI's NoSuchMethodError when the method to call is not static as m is, or the other way. What the program
+  throws comes out as it is."
+  [^Class c [^java.lang.reflect.Method m ^java.lang.reflect.Method called] args]
+  (let [static? #(java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Method %))
+        strings? (= 1 (.getParameterCount m))]
+    (try
+      ;; JNI's lookup initializes c, also when the static main it finds is a superclass's
+      (Class/forName (.getName c) true (.getClassLoader c))
+      ;; JNI asks for no access: a constructor that is not public (a private one was refused, launch-error), a main that is not
+      (let [o (when-not (static? m)
+                (.newInstance (doto (.getDeclaredConstructor c (into-array Class [])) (.setAccessible true)) (object-array 0)))]
+        (when-not (= (static? m) (static? called))
+          (throw (doto (NoSuchMethodError. (str (when (static? m) "static ") "L" (.replace (.getName c) "." "/") ";.main"
+                                                (if strings? "([Ljava/lang/String;)V" "()V")))
+                   (.setStackTrace (make-array StackTraceElement 0)))))
+        (.setAccessible called true)
+        (.invoke called o (object-array (when strings? [(into-array String args)]))))
+      (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e))))))
 
 (defn- run-main!
-  "Calls main's main method with args: an instance one of an object that the class's no-argument constructor makes (JLS 12.1.4).
-  A class of the unnamed package is its namespace's, _."
+  "Calls main's main method with args (call-main!), or prints what the java launcher refuses it with and exits 1. A class of the
+  unnamed package is its namespace's, _."
   [^String main args]
   (let [unnamed (when-not (str/includes? main ".") (find-ns '_))
-        c (if unnamed (ns-resolve unnamed (symbol main)) (try (eval (symbol main)) (catch Throwable _ nil)))
-        ;; a class with a member of an absent type: its main by name, below
-        m (when (class? c) (try (main-method c) (catch LinkageError _ nil)))]
+        ;; by its name (a nested class, Outer$In, is no mapping of its namespace), not initialized yet: the launcher's checks come first
+        c (or (try (arbace.lang.RT/classForNameNonLoading main) (catch Throwable _ nil))
+              (if unnamed (ns-resolve unnamed (symbol main)) (try (eval (symbol main)) (catch Throwable _ nil))))
+        ;; a class with a member of an absent type (:absent): its main by name
+        [^java.lang.reflect.Method m :as mm] (if (class? c) (try (main-method c) (catch LinkageError _ [:absent])) [:absent])
+        absent? (= :absent m)]
+    (when-let [e (when-not absent? (launch-error c m))]
+      (.flush System/out)
+      (.println System/err ^String e)
+      (.flush System/err)
+      (System/exit 1))
     ;; its own public static main(String[]) by a call of the forms', the rest by reflection
-    (if (or (nil? m) (and (java.lang.reflect.Modifier/isStatic (.getModifiers m)) (java.lang.reflect.Modifier/isPublic (.getModifiers m))
-                          (= 1 (.getParameterCount m)) (identical? c (.getDeclaringClass m))))
+    (if (or absent?
+            (and (java.lang.reflect.Modifier/isStatic (.getModifiers m)) (java.lang.reflect.Modifier/isPublic (.getModifiers m))
+                 (= 1 (.getParameterCount m)) (identical? c (.getDeclaringClass m))))
       (binding [*ns* (or unnamed *ns*)] (eval (list (symbol main "main") (list 'into-array 'String (vec args)))))
-      (try
-        (let [o (when-not (java.lang.reflect.Modifier/isStatic (.getModifiers m))
-                  (.newInstance (doto (.getDeclaredConstructor ^Class c (into-array Class [])) (.setAccessible true)) (object-array 0)))]
-          (.setAccessible m true)
-          (.invoke m o (object-array (when (= 1 (.getParameterCount m)) [(into-array String args)]))))
-        (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))))
+      (call-main! c mm args))))
 
 (defn- core-refused!
   "The core level (CR9b, queue 709): a refusal of the lowering in e's causes printed as \"java-check: core-refused: KIND\"
