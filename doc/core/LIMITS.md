@@ -22,21 +22,20 @@ from the evaluator), *executable* (a program of its own on Linux, amd64 or arm64
 Go from C), *c2r* (Rust from C), *LLVM direct* and *composed* (IR to the flat dialect, or to C), *compiled* (managed languages to Go).
 An image leaves what it has no code for to the evaluator, so it has no limit of its own that changes an answer.
 
-## 1. The eleven to know first
+## 1. The ten to know first
 
 All but the depth are **unchecked** or **other**: no message will tell you.
 
 | limit | who meets it | see |
 |---|---|---|
 | Rust programs that rustc refuses are taken: no lifetime check, no "type annotations needed" | Rust | §4 |
-| OCaml programs that ocamlc refuses are taken: a type in a signature is not compared with the structure's | OCaml | §9 |
+| Some OCaml programs that ocamlc refuses are taken, most of them where it asks for an annotation | OCaml | §9 |
 | A destructor runs before an uncaught exception ends the program | C++ | §3 |
 | Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
 | Signed overflow wraps under `-ftrapv` | C, C++ | §2, §3 |
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
 | Two threads on one structure are not made safe | C to Rust | §2 |
-| A `char` is taken for a number, and a `^long` parameter converts what the JVM refuses | Clojure | §8 |
-| A class whose handler covers an `<init>` and initializes the object again is run; HotSpot refuses it, the JVMS does not | class files | §7 |
+| On the current seed's evaluator a `char` is taken for a number, and a `^long` parameter converts what the JVM refuses | Clojure | §8 |
 | Recursion ends earlier: 262,144 frames of C, 10,000 nestings of a class file's methods, 10,000 calls in flight between languages | all | §2, §7, §16 |
 | An unresumed continuation, a wasm exception, an MLIR tensor and a cycle across languages are never freed | OCaml, Wasm, MLIR, mixed | §9, §12, §13, §16 |
 
@@ -49,19 +48,19 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | an object, structure or union of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused in gcc's words | c/SPEC §13.1 | test/c/refused/sizes.c | built |
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
 | `<immintrin.h>`'s `_mm_rcp_ps`, `_mm_rsqrt_ps`, `_mm256_rsqrt_ps` (a processor's own table) | declared only: a call is refused, or stops: "undefined function _mm_rsqrt_ps"; other names not in c/include are not declared | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
-| C23's `roundeven`, `roundevenf`, `roundevenl` of a value that is no constant | the link refuses it by name, as gcc's does here: musl 1.2.6 neither declares nor defines it (gcc has it in line only with `-msse4.1`); a constant is folded | c/SPEC §7.9 | the link | built (gcc's answer) |
+| C23's `roundeven`, `roundevenf`, `roundevenl` of a value that is no constant | ci stops at the call, "undefined function roundeven"; an executable's link refuses it by name, as gcc's does here: musl 1.2.6 neither declares nor defines it (gcc has it in line only with `-msse4.1`); a constant is folded | c/SPEC §7.9 | the link | built (gcc's answer) |
 | `scalar_storage_order` big-endian, attribute or pragma | refused by name | c/SPEC §7.9, §14 | class `scalar-storage-order` | user 12-22 |
 | `ms_abi` and other calling conventions; address spaces; `weakref`, `ifunc`; `#pragma weak`, `redefine_extname`; options that change the layout | refused by name | c/SPEC §5.6, §14 | classes `by-design`, `abi`, `refused-option` | batch 12-22 |
 | `__bf16`, `_Float128x` arithmetic; integers of complex type past what gcc's tests use | refused by name | c/SPEC §14 | classes `by-design`, `complex-int` | batch 12-22 |
 | a builtin ci lacks | refused: "not implemented by ci" | c/SPEC §14 | class `missing-builtin` | built |
-| variable length arrays inside structures, a bit-field after one, `sizeof` of some | refused: "sizeof of a variably modified type" and its kin | c/SPEC §6.2 | class `vla` | batch 12-22 |
-| `__builtin_apply` and `__builtin_apply_args` beyond plain integer and double arguments; `#embed` inside an initializer; file-scope assembly with data or relocations | refused: "(not built)" | c/SPEC §14 (not `#embed`) | none | built |
+| a variable length array inside a structure works (CS106); not the offset of a member after one inside an anonymous member, a parameter of such a structure type, or a bit-field after one (refused from c-vla-bits-1225; before it, laid over the array in silence) | refused: "the offset of a member after one of variable size", "a parameter's place", "a bit-field after a member of variable size" | c/SPEC §6.2 | class `vla` | batch 12-22 |
+| `__builtin_apply` and `__builtin_apply_args` with an aggregate, a wide or a `long double`; file-scope assembly with data or relocations | refused: "(not built)" | c/SPEC §14 | none | built |
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
 | `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
 | a 32-bit parameter of a function called through a pointer of another type | **unchecked**: keeps the caller's 64 bits | c/SPEC §13.2 | test/c/call-types/r4a.c, `r4.limit` | asked |
 | other undefined behaviour: uninitialized objects, bounds, races, `i++ + i++` | **unchecked**: ci's memory decides; the checked mode reports bad addresses | c/SPEC §13.2 | class `ub` | batch 12-22 |
-| arithmetic of two NaN constants | other: the default NaN, gcc gives the first operand's payload | §61 | none | built |
+| arithmetic of two NaN constants in cgo and c2r | other: the default NaN, gcc gives the first operand's payload (ci gives gcc's) | §61 | none | built |
 
 ### By road
 
@@ -191,22 +190,22 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 
 ## 8. Clojure
 
-The evaluator, the core, c2j and the emitter agree with each other on each of the first four, so no comparison among them sees one.
+Cures that are in the source and not yet in the seed hold on the compiled roads first; the known file names each difference and its roads.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| a Character for a number, or a `^long`/`^double` parameter given another type | other: converted; the JVM throws ClassCastException | §33.15 | known.edn `char-as-number`, `parameter-checked` | user 12-22: match the JVM, after the goal |
+| a Character for a number, or a `^long`/`^double` parameter given another type | the evaluator of the current seed, and `eval` on it: converted, where the JVM throws ClassCastException; cured in the source (a new seed carries it) | §33.15 | known.edn `char-as-number`, `parameter-checked` | user 12-22: match the JVM |
 | a primitive hint on a fn of more than 4 arguments; a `try` in a primitive `loop` | other: taken; the JVM refuses both | §33.15 | known.edn `prims-over-4`, `jvm-try-branch` | built |
-| the evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other | §33.16 | known.edn (four ids) | asked (to tell) |
+| the current seed's evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other; cured in the source | §33.16 | known.edn (four ids) | asked (to tell) |
 | a method of a primitive signature the evaluator cannot set, of a deftype, a reify or a protocol | refused by name | §24, §33 | test/core/cljemit.edn | batch 12-22 |
 
-known.edn is test/core/clojure/cdiff/known.edn, 15 rows of 9 ids; the ninth, `line-a-long`, is the core's `:line` as a Long where the JVM has an Integer.
+known.edn is test/core/clojure/cdiff/known.edn, 25 rows of 16 ids; among the others `line-a-long` is the core's `:line` as a Long where the JVM has an Integer.
 
 ## 9. Scheme, OCaml, Haskell
 
 | language | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|---|
-| OCaml | the typer does not compare a structure's type declaration with its signature's, nor check variance or private rows | **unchecked**: a wrong program is taken and can crash | none | none | asked |
+| OCaml | the typer takes 22 of the 1,331 wrong programs cut from OCaml's type tests (21 where a branch's equation asks for an annotation, "ambiguous"; pr9603), a conjunction no value meets, and a unit's own weak variables without an interface; a few right programs it refuses | **unchecked**: taken (none seen to crash or print a wrong value) | TYPER §36 | test/ocaml/typer-repros | built |
 | OCaml | effects on the evaluator run on oi's machine unless `CORE_OCAML_FIBERS` is set; a continuation never resumed | other: its fiber is never freed | §23.13 | bin/core-kernel ocaml-o24-sample | batch 12-22 |
 | OCaml, compiled | a unit not given as a file; a capture in a shape the target has no rule for | refused by name | §32.12 | test/core/kernel/managed-refused.edn | built |
 | Haskell | 128 of base's 241 modules have no recorded interface (`Text.Read`, `Data.Bool`, ...) | refused: "no interface for Text.Read" | none | none | asked |
@@ -229,7 +228,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | compiled: a trace function set in the middle of an expression | other: the events of that line are missed | §32.20 | none | built |
 | an abandoned generator, a `__del__` | other: run when the collector comes, not at once | §32.60 | none | batch 12-22 |
 
-123 classes against CPython 3.15 in that file, 113 in test/python/divergences.edn; they are pyi's and the core inherits them.
+123 classes in test/python/divergences-315.edn (against CPython 3.15), 113 in test/python/divergences.edn (3.14); they are pyi's and the core inherits them.
 
 ## 11. JavaScript
 
@@ -361,4 +360,5 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
 - The journal's batch confirmations against five rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
-  uncaught exception, x86's order): the batch covers them by its words, and no one put them to the user singly. Open.
+  uncaught exception, x86's order): put to the user on 2026-12-24 (16:05 UTC): the first, second and fourth are to be built, and for
+  the other two no wrong answer was found (doc/JOURNAL.md, "The user's rulings of 16:05 UTC").
