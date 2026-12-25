@@ -199,8 +199,34 @@ the rows' `:cross`, the classes `test/asm/divergences-cross.edn`, the controls `
   symbols and relocations compared (`:canonical` when only the layout differs); rows `test/asm/object-results-amd64.edn`, classes
   `test/asm/divergences-object.edn`, controls `test/asm/controls-object.txt` (a file's object against another's record).
 
-Not yet: `.debug_line` (`.loc`), `.reloc`, macros and conditional assembly (AXS32), APX (the encoder's), `.symver`, `.weakref`,
-COMDAT groups beyond the one tested, x32 and i386 objects, the decoder (AX4's next slice; the linker is §8).
+### 7.1 What ordinary programs use (asm-ordinary-1225)
+
+80 programs of ordinary amd64 assembly, 40 in AT&T's syntax and 40 in Intel's, held to GNU as 2.45.1 and to llvm-mc 23.1.5; the rows are
+`test/asm/limits/data.tsv`'s, the run test `test/asm/run/assigned-again.s`. The shared assembler's, so arm64's and RISC-V's too:
+
+- **A symbol means the assignment in force where it is written.** `.set p, f; call p; .set p, g; call p` calls f, then g; a use before
+  any assignment takes the first; so does a constant beside a label (`.quad t+8*i` in a `.rept`). Before, every use had the last. A
+  symbol that is `.globl` or `.weak`, used and then assigned again is refused by name: gas refuses it, llvm-mc writes its name twice.
+- **Real numbers**: `.float`, `.single`, `.double` (decimal, `0x1.8p3`, `inf`, `nan`; a half rounded to even, where gas 2.45.1 is one off at
+  some) and `.octa`. `0x10` and `0b11` without an exponent are refused, as llvm-mc does; gas reads them as decimal and says nothing.
+- **`.uleb128` and `.sleb128`** of constants and of the distance of two labels of one section, the size found by the layout; a layout whose
+  sizes chase each other (`a: .fill 4-(b-a); b:`) is refused by name, as gas does. `.sleb128 0xffffffffffffffff` is -1, one byte, as
+  llvm-mc has it; gas writes ten.
+- **`.subsection N`, `.text N`** for amd64 and arm64 (RVS76). **`.org`, `.skip`, `.rept`, `.if`** of a distance known before the layout.
+- **Macros**: `.altmacro` (`local`, `<...>`, `%expr`, `&name`), `.exitm`, `.print`, `.warning`, `.error`, `.err`. Under `.altmacro` `"&a"` in a
+  string and `local` on its own line are gas's, which llvm-mc has not. Blanks beside an operator are dropped (`m 1 + 2` gives 1+2); `m 5 -2` is two
+  arguments, as in gas; llvm-mc takes 5-2.
+- **`. = . + 3`** moves the place as `.org` does.
+- In Intel's syntax a symbol set to a distance not known yet (`.set len, end - msg` before both labels) is memory in `mov eax, len`, read
+  at the value, as llvm-mc has it; gas takes the constant.
+
+Refused by name, as llvm-mc refuses them: gas's own `.struct`, `.tfloat`, `.string16`, the character without a closing quote (`$'-`),
+`\e` in a string, `&a` in an ordinary macro, a macro called in another case than it was defined; in Intel's syntax `[QWORD PTR x]`,
+`OFFSET (a-b)/4` and a symbol set to a register (`.set r, rbx`, which gas takes). An Intel jump or call through an immediate with a size (`jmp QWORD PTR 5`) is refused; elsewhere the size before a
+constant says nothing (`mov eax, DWORD PTR 5`), as llvm-mc has it. In arm64's assembler a symbol assigned a constant and named as a
+condition or a barrier (`.set eq, 5`) is refused where it stands as one; llvm-mc takes the condition.
+
+Not yet: APX (the encoder's), `.symver`, `.weakref`, COMDAT groups beyond the one tested, x32 and i386 objects.
 
 ## 8. The static linker and the runs (AX4, second slice)
 
@@ -251,7 +277,8 @@ AX4 (second slice)").
 loops, calls, data and `.bss`, commons, relocations across objects, GOT relaxation, weak symbols, COMDAT, merged strings, `.eh_frame`,
 TLS with `arch_prctl`, linker-defined symbols, musl 1.2.6's `crti`/`crtn`, `memcpy`/`memmove`/`memset` and `setjmp`/`longjmp` assembled
 from its tarball) states its verdict in its header (`# exit:`, `# stdout:`, `# with:` and `# before:` the other sources, `# link-error:`
-a refusal in lld's words); the sources are assembled (`arbace.asm.amd64.obj`) and linked by Arbace in one process, each program run by
+a refusal in lld's words, `# linked: FILE SHA256` an executable another toolchain made, kept as bytes and held to its digest, as
+the core's gcc-made riscv64 fixtures are, riscv-gcc-1225); the sources are assembled (`arbace.asm.amd64.obj`) and linked by Arbace in one process, each program run by
 the CPU under a time limit, and judged by its own verdict: no assembler, linker or compiler of the host at check time. Rows
 `test/asm/run-results-amd64.edn`, classes `test/asm/divergences-run.edn`, controls `test/asm/controls-run.txt` (a program's run judged
 by another test's verdict). `bin/repr-asm link OBJ... -o OUT` links by hand, `link-dump EXE` reads an executable back canonically,
@@ -388,17 +415,25 @@ oi's are (AXS51 (a)), out of every key (`arbace_crop_paths`): no Arbace build re
   APM's choice), tzcnt lzcnt popcnt; enter with its nesting levels; xlatb; movbe; rdtscp. cpuid answers x86i's model (AXS59): leaf 0 the
   vendor "ArbaceX86iVM" and the highest leaf 1, leaf 1's EDX `0x178bfbff` (AT_HWCAP) and ECX POPCNT and MOVBE, 0x80000001's LZCNT,
   SYSCALL, NX and LM; tzcnt runs as BMI1's though the model claims BMI1 only with its VEX forms (AX5.5).
-- **Signals with handlers** (`signal`): rt_sigaction, rt_sigprocmask and sigaltstack are x86i's own (crt's table and mask kept in step
-  through it, so crt's kill of the process itself reaches x86i's hook: pending, delivered at the next instruction's boundary);
+- **Signals with handlers** (`signal`; the split since emu-signals-1224): the actions, the masks, the queues and the order of delivery are
+  crt's (`Sys.Framed`: crt says which signal goes to its handler, with which siginfo and saved mask), the frames x86i's, made at the
+  call's end, one on the other when several come at once; a wait that a handler interrupts answers EINTR, or is made again after the handler
+  (SA_RESTART: the instruction taken back); while ITIMER_REAL runs, crt is looked at every 4,096 instructions (`tickSteps`). sigaltstack is
+  x86i's own;
   a fault with a handler, or a pending signal, gets the frame Linux builds on x86-64 (the restorer, the ucontext with uc_stack, the
   mcontext's 23 registers with ERR, TRAPNO, OLDMASK and CR2 (the thread's last trap's, CR2 the last page fault's: a later frame shows
   them stale, as Linux's), the fpstate's address, the mask, the siginfo with si_code and si_addr or a kill's sender, the fpstate an
   XSAVE image of the model's size, `XSaveModel`; RFLAGS saved with RF for a fault), below the red zone or on the alternate stack
   (SA_ONSTACK), 16-aligned less 8; RDI, RSI, RDX the signal, siginfo and ucontext, RAX 0, DF and TF cleared, the mask with sa_mask and
-  the signal (SA_NODEFER, SA_RESETHAND); rt_sigreturn restores the registers, the user flags, the mask, MXCSR and XMM, the alternate
+  the signal (SA_NODEFER, SA_RESETHAND), MXCSR 0x1f80 and the vector registers zero; the registers above XMM's 128 bits are in no frame of
+  the model's (its XSTATE_BV is 3) but come back at the return; rt_sigreturn restores the registers, the user flags, the mask, MXCSR and XMM, the alternate
   stack. A fault blocked or with no handler kills the process. The lockstep delivers the native first (single-stepped into the
   handler: its fpstate's address gives the host's XSAVE size, which x86i's frame then takes) and compares the frame byte for byte, the
   fpstate's MXCSR and XMM, the rest of it (the host's XSAVE components) copied.
+  A signal that ends the process is an end both must meet (the control `signal:end`). What the lockstep does not compare: a program whose
+  ITIMER_REAL signal comes while it computes (the native's comes at an instruction of its own) or that reads the time left of a wait: a
+  difference it reports. A wait nothing in the program can end ends it by name, 134 (`wait-forever`), where Linux waits for a signal from
+  outside. External signals to the driver, threads, ITIMER_VIRTUAL and ITIMER_PROF are not x86i's (crt's named refusals).
 - **The synthetic programs** (`test/asm/x86i/gen.ae`, AXS60 (a)): `bin/repr-asm x86i synth DIR [--record]` writes one program a family
   (bit, rotc, shiftd, cond: every setcc and cmovcc over the 32 combinations of CF PF ZF SF OF and after the lazily computed producers,
   misc: enter, xlatb, movbe, bswap, cmpxchg, xadd), seeded, into `.tmp`; their digests in `test/asm/x86i/synth-digests.edn`. x86i-check

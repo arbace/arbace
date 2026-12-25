@@ -398,6 +398,12 @@
     (dotimes [i (alength b)] (.append sb (format "%02x" (bit-and 0xff (aget b i)))))
     (str sb)))
 
+(defn- string-align
+  "A string literal's alignment, its array of n bytes, the NUL's with them: its code unit's, and 8 from 31 bytes on, as gcc on x86-64
+  but at -Os (ix86_constant_alignment; c-align16-1224). CI_ALIGN_MUTANT=string: its code unit's."
+  ^long [^long n ^long esize]
+  (max 1 esize (if (and (>= n 31) (not= "string" (System/getenv "CI_ALIGN_MUTANT"))) 8 1)))
+
 (defn- string-static
   "A string literal's array (its code units of `esize` bytes and the NUL) in read-only memory: its index."
   [^bytes bs ^long esize]
@@ -412,7 +418,7 @@
         (let [i (swap! (:nstatic *p*) inc)
               n (+ (alength bs) esize)]
           (.put ss k i)
-          (emit! (list 'static i n (max 1 esize) 1))
+          (emit! (list 'static i n (string-align n esize) 1))
           (when (pos? (alength bs)) (emit! (list 'data i 0 hx)))
           i)))))
 
@@ -1259,17 +1265,23 @@
 
 (declare flex-extra int-of)
 
+(defn- va-list?
+  "Whether t is va_list, x86-64's struct __va_list_tag[1] (the checker's va-list-forms)."
+  [t]
+  (let [t (under t) e (when (and (= :array (:k t)) (= 1 (:n t))) (under (:of t)))]
+    (boolean (and (= :struct (:k e)) (:rec e) (= "__va_list_tag" (str (.get ^HashMap (:rec e) :tag)))))))
+
 (defn- room-align
   "c-align16-1224: the alignment an array, a structure or a union has from its size, as gcc on x86-64 (1 for any other type). A
   static one (STATIC): 32 for 32 bytes or more, 16 for 16, 8 for 8 (ix86_data_alignment), but 16 at most in a thread's storage
-  (:tls). An automatic one: 16 for 16 or more (ix86_local_alignment). The psABI promises the arrays' 16 (3.1.2). ci's one layout is
-  both hosts'. CI_ALIGN_MUTANT=room: 1."
+  (:tls). An automatic one: 16 for 16 or more, but a va_list's its type's 8 (ix86_local_alignment). The psABI promises the arrays' 16 (3.1.2). ci's one layout is
+  both hosts'. CI_ALIGN_MUTANT=room: 1; va-list: a va_list as any array."
   ^long [t static]
   (if (or (not (contains? #{:array :struct :union} (:k (under t)))) (= "room" (System/getenv "CI_ALIGN_MUTANT")))
     1
     (let [n (long (or (try (size-of t) (catch Exception _ nil)) 1))]
       (cond (and static (not= :tls static) (>= n 32)) 32
-            (>= n 16) 16
+            (and (>= n 16) (or static (not (va-list? t)) (= "va-list" (System/getenv "CI_ALIGN_MUTANT")))) 16
             (and static (>= n 8)) 8
             :else 1))))
 
@@ -1819,9 +1831,11 @@
 
 (defn- elab
   "The type form tf of the checker's type t elaborated: [stmts rtt], the statements evaluating its arrays' sizes
-  in order. param: tf is a parameter's declared type, t its adjusted one: the array's own size is evaluated for its
-  effects (gcc evaluates `int b[a++]` at the function's entry) and its element elaborated as the pointer's target."
-  [tf t param]
+  in gcc's order, an array's elements' before its own. param: tf is a parameter's declared type, t its adjusted one: the array's own size is evaluated for its
+  effects (gcc evaluates `int b[a++]` at the function's entry) and its element elaborated as the pointer's target. again?: of a
+  declaration's second declarator or a later one, whose typeof of a type the first one evaluated: `typeof (int[f ()]) a, b;` calls
+  f once, `typeof (e) a, b;` evaluates e for each."
+  [tf t param & [again?]]
   (let [out (java.util.ArrayList.)
         stmt! (fn [n] (.add out (list 'x n)))
         tname (fn [tf] (cond (symbol? tf) (name tf) (and (seq? tf) (= 'c/id (first tf))) (second tf)))
@@ -1883,12 +1897,14 @@
                                nf (when-not (= '* nf) nf)]
                            (if (and param (ptr? t))
                              ;; a parameter's array: its size for its effects, its element the pointer's target
-                             (do (when (and nf (not (some? (:v (ex-res nf))))) (stmt! (effect (ex nf))))
-                                 (assoc t :to (go ef (:to (unq t)) false)))
+                             (let [el (go ef (:to (unq t)) false)]
+                               (when (and nf (not (some? (:v (ex-res nf))))) (stmt! (effect (ex nf))))
+                               (assoc t :to el))
                              (if-not (= :array (:k (unq t)))
                                t
-                               (let [ns (when nf (let [s (new-slot! :i)] (stmt! (list 'ei (list 'is s (:n (conv (ex nf) chk/t-ulong))))) s))
-                                     el (go ef (:of (unq t)) false)]
+                               ;; gcc takes a declarator from its type outwards: `int a[f ()][g ()]` calls g, then f (vla-order.c)
+                               (let [el (go ef (:of (unq t)) false)
+                                     ns (when nf (let [s (new-slot! :i)] (stmt! (list 'ei (list 'is s (:n (conv (ex nf) chk/t-ulong))))) s))]
                                  (if (nil? ns)
                                    (assoc t :of el)
                                    (let [vs (new-slot! :i)]
@@ -1898,7 +1914,10 @@
                    (typeof typeof-unqual)
                    (do (stmt! (effect (ex a)))
                        (let [rt (or (rtt-of a) t)] (if (= h 'typeof-unqual) (unq rt) rt)))
-                   (typeof-type typeof-unqual-type) (go a t false)
+                   (typeof-type typeof-unqual-type)
+                   (let [[tf0 rt0] (when again? (:spec-rtt @*f*)) rt (if (= tf0 tf) rt0 (go a t false))]
+                     (swap! *f* assoc :spec-rtt [tf rt])
+                     rt)
                    t))
                :else t))
         rt (go tf t param)]
@@ -2633,7 +2652,7 @@
                            c (if (char? c) (int (char c)) c)]
                        ;; (one of a constant is the arm it chooses)
                        (if (and (number? c) (= 4 (count g))) (recur (nth g (if (zero? c) 3 2))) true))
-            (= k 'stmt-expr) (or (> (count g) 2) (recur (second g)))
+            (= k 'stmt-expr) (or (> (count g) 2) (and (seq? (second g)) (= 'let (first (second g)))) (recur (second g)))
             (= k 'comma) (recur (last g))
             (= k 'c/expr) (recur (second g))
             :else (copied-member? g)))))
@@ -2761,6 +2780,25 @@
   (let [hidden? #(and (own? %) (hidden-local? % (:addressed scope)))
         hidden-too? #(or (hidden? %) (and (contains? (:captured scope) (:name %)) (own? %) (not= :m (kind (:t %)))))]
     (store-order res hidden-too? (binding [*u* (assoc *u* :results res)] (sight hidden? pl-f :place)) pt x)))
+
+(defn form-result "The checker's result of the form f, a literal's too." [res f] (binding [*u* (assoc *u* :results res)] (or (lit-res f) (ex-res f))))
+
+(defn form-sight "sight of the form f, a value, in a function whose body's addressed names (order-scope) these are: [EFFECT READS]." [res addressed f]
+  (binding [*u* (assoc *u* :results res)] (sight #(hidden-local? % addressed) f)))
+
+(defn form-late?
+  "Whether today's rule (reads-after?) reads the first operand of the operation f after its second one."
+  [res f]
+  (let [[h a b] f ra (form-result res a) rb (form-result res b)]
+    (boolean (and (variable-form? res a) (not (symbol? b)) (binding [*u* (assoc *u* :results res)] (effects? b))
+                  (reads-after? h (:t ra) (:t rb) #(chk/usual (promoted ra) (promoted rb)) (hoisted-form? res b) (order-facts res f))))))
+
+(defn form-early?
+  "Whether today's other rule (reads-before?) reads the second operand of the operation f before its first one."
+  [res f]
+  (let [[h a b] f ra (form-result res a) rb (form-result res b)]
+    (boolean (and (variable-form? res b) (not (symbol? a)) (binding [*u* (assoc *u* :results res)] (effects? a))
+                  (reads-before? h (:t ra) (:t rb) #(chk/usual (promoted ra) (promoted rb)))))))
 
 (defn- assign-order
   "store-order of the store of x into the place form pl-f (or, `aset`'s, the element [a i])."
@@ -3343,10 +3381,22 @@
   (let [t (unq (:t r))]
     (if (= :fn (:k t)) t (let [to (unq (:to (chk/decay t)))] (when (= :fn (:k to)) to)))))
 
+;; volatile-turn, a planted fault (CI_FAULT ci's, CGO_FAULT and C2R_FAULT the core's roads'): volatile-late? false, and turn-read? too
+(def ^:private volatile-turn-fault? (boolean (some #(= "volatile-turn" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+
+(defn- turn-read?
+  "Whether the argument a, built as x, a value in memory, is one gcc reads in its own turn among the arguments, not at the call: a complex
+  or a vector value, which gcc holds in a register, and an aggregate it copies first (copied-aggregate?). The rest are structures read at
+  the call, after every argument (test/c/run/arg-turn.c)."
+  [a x]
+  (and (= :m (:k x)) (not volatile-turn-fault?)
+       (or (complex? (:t x)) (= :vector (:k (unq (:t x)))) (copied-aggregate? a))))
+
 (defn- arg-node
   "An argument converted to the parameter type pt, or default-promoted (pt nil); early (a volatile), its evaluation left there, to be
-  made before the call (store-split). va?: a variadic callee's, its alignment beside it when past the named ones (c-va-align-1224)."
-  [a pt & [early va?]]
+  made before the call (store-split); turn?: an argument to its left has an effect, so that the turn it is read in can be seen.
+  va?: a variadic callee's, its alignment beside it when past the named ones (c-va-align-1224)."
+  [a pt & [early turn? va?]]
   (let [ra (res-of a)
         x (ex a)
         x (if (= :array (:k (unq (:t x)))) (assoc x :k :i :t (chk/decay (unq (:t x)))) x)
@@ -3357,7 +3407,8 @@
         x (conv x t)
         _ (when (and early (= :m (:k x)) (var-size? (:t x))) (refuse :vla "an argument of variable size beside a place of an effect"))
         ;; (an aggregate's address alone: gcc reads one passed by value at the call)
-        x (if early (let [[es x] ((cond (or (complex? (:t x)) (and (= :m (:k x)) (copied-aggregate? a))) held-value (= :m (:k x)) held-late :else held) x)] (vreset! early es) x) x)]
+        x (if early (let [[es x] ((cond (or (complex? (:t x)) (turn-read? a x) (and (= :m (:k x)) (copied-aggregate? a))) held-value (= :m (:k x)) held-late :else held) x)] (vreset! early es) x)
+              (if (and turn? (turn-read? a x) (not (var-size? (:t x)))) (let [[es x] (held-value x)] (assoc x :n (list 'seq (vec es) (:n x)))) x))]
     (case (if (and (= :m (:k x)) (var-size? (:t x))) :vm (:k x))
       ;; a structure of variable size: passed by reference to a copy, as gcc passes every type of variable size
       ;; (calls.cc's pass_by_reference; va_arg reads the pointer, CS106)
@@ -3761,6 +3812,10 @@
       (os-pointer (second f))
       :else nil)))
 
+(defn- os-str?
+  "c-words-roads-2-1224: whether x is a string literal's form, which os-pointer follows in a sum (CI_WORDS_MUTANT=osstr: not)."
+  [x] (and (string? x) (not= "osstr" (System/getenv "CI_WORDS_MUTANT"))))
+
 (defn- os-pointer
   "c-words-1224: os-place's answer for the pointer value a, when gcc -O0 knows its object: the address of a place os-place knows
   (`&x.m`, `&a[2]`, `&*p`), an array that decays, a string literal (its bytes), a pointer conversion of one, and one of these plus
@@ -3776,11 +3831,11 @@
       (and (seq? a) (= 'conv (first a)) (= 3 (count a)) (chk/int-type? (unq (:t (ex-res a)))) (= 8 (long (size-of (:t (ex-res a))))))
       (os-pointer (nth a 2))
       (and (seq? a) (= 'comma (first a)) (> (count a) 2)) (os-pointer (last a))
-      ;; (`1 + buf` is `buf + 1`)
-      (and (seq? a) (= '+ (first a)) (= 3 (count a)) (int-value (second a)) (#{:ptr :array} (:k (unq (:t (ex-res (nth a 2)))))))
+      ;; (`1 + buf` is `buf + 1`; c-words-roads-2-1224: a string literal's sum too, `"abc" + 1` gcc's 3 -1 3 0, CI_WORDS_MUTANT=osstr not)
+      (and (seq? a) (= '+ (first a)) (= 3 (count a)) (int-value (second a)) (or (os-str? (nth a 2)) (#{:ptr :array} (:k (unq (:t (ex-res (nth a 2))))))))
       (os-pointer (list '+ (nth a 2) (second a)))
       (and (seq? a) (#{'+ '-} (first a)) (= 3 (count a)) (int-value (nth a 2))
-           (#{:ptr :array} (:k (unq (:t (ex-res (second a)))))))
+           (or (os-str? (second a)) (#{:ptr :array} (:k (unq (:t (ex-res (second a))))))))
       (let [x (second a) tx (unq (:t (ex-res x)))
             es (long (max 1 (long (try (size-of (:of tx (:to tx))) (catch Exception _ 1)))))
             k (int-value (nth a 2)) d (os-step (if (= '- (first a)) (-' k) k) es)]
@@ -4582,9 +4637,6 @@
 
 (declare int-value)
 
-;; volatile-turn, a planted fault (CI_FAULT ci's, CGO_FAULT and C2R_FAULT the core's roads'): volatile-late? false
-(def ^:private volatile-turn-fault? (boolean (some #(= "volatile-turn" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
-
 (defn- volatile-read?
   "Whether the argument x is a whole volatile aggregate a call reads: named, or what a comma, a constant condition or a statement
   expression of one statement leaves (copied-aggregate?'s walk)."
@@ -4594,7 +4646,7 @@
     c/expr (recur (second x))
     stmt-expr (and (= 2 (count x)) (recur (second x)))
     ? (let [c (int-value (second x))] (and c (= 4 (count x)) (recur (nth x (if (zero? c) 3 2)))))
-    (and (names-volatile? x) (= :m (kind (unq (:t (ex-res x))))))))
+    (and (names-volatile? x) (contains? #{:struct :union} (:k (unq (:t (ex-res x))))))))
 
 (defn- volatile-late?
   "Whether a volatile structure stands to the right of an argument with an effect: gcc evaluates the arguments right to left and reads
@@ -4611,7 +4663,7 @@
     (binding [*split-call* nil]
       (if (and (nil? split) (volatile-late? args))
         ;; its callee and arguments held, as store-split holds them, the volatile ones their address alone
-        (let [k (volatile! nil) v (call-node* f h args r k)] (if (seq @k) (assoc v :n (list 'seq @k (:n v))) v))
+        (let [k (volatile! nil) v (call-node* f h args r k)] (seq-node @k v))
         (call-node* f h args r split)))))
 
 (defn- call-node* [f h args r split]
@@ -4715,9 +4767,10 @@
                                (let [x (first a)]
                                  (= "__builtin_va_arg_pack" (cond (symbol? x) (name x) (and (seq? x) (= 'c/id (first x))) (second x))))))
             early (when split (mapv (fn [_] (volatile! nil)) args))
+            lefts (if split (mapv (fn [_] false) args) (vec (reductions #(or %1 %2) false (map #(boolean (effects? %)) args))))
             argns (vec (map-indexed (fn [i a] (if (and (= i (dec (count args))) (pack? a))
                                                 '(apack)
-                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)) (:variadic ft))))
+                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)) (nth lefts i) (:variadic ft))))
                                     args))
             callee (or direct (list 'ei (:n (ex-as h :i))))
             callee (if direct callee (:n (ex-as h :i)))
@@ -4830,6 +4883,9 @@
                  (+ -) (every? init-const? (rest x))
                  (boolean (and (= :array (:k (unq (:t (res-of x))))) (static? x))))
       :else false)))
+
+(defn constant-form? "Whether the form f is a constant to gcc, the address of what is static too (init-const?). res: the results of f's unit." [res f]
+  (binding [*u* (assoc *u* :results res)] (boolean (init-const? f))))
 
 (defn build-init-stores
   "The effects that initialize the object of type t at the address node a from the initializer form
@@ -5058,7 +5114,7 @@
                           (add-init! (located (init-cmd fs stores) d))))
                       [])
                   (= :vla (:loc loc))
-                  (let [[es rt] (elab (:tag (meta nm)) t false)
+                  (let [[es rt] (elab (:tag (meta nm)) t false (:c/grouped (meta nm)))
                         _ (set-rtt! e rt)
                         v (or (:vsize rt) (refuse :vla "a VLA's size"))]
                     (cond-> (conj es (vla-alloc v loc))
@@ -5074,7 +5130,7 @@
                   ;; __auto_type take the initializer's rtt (queue 165)
                   (let [vmt (vm? t)
                         auto? (or (:auto (meta nm)) (:c/auto-type (meta nm)))
-                        [es rt] (if (and vmt (not auto?)) (elab (:tag (meta nm)) t false) [[] nil])
+                        [es rt] (if (and vmt (not auto?)) (elab (:tag (meta nm)) t false (:c/grouped (meta nm))) [[] nil])
                         _ (set-rtt! e rt)
                         init (first more)
                         ss (cond
@@ -7957,7 +8013,7 @@
                                                    (or (.get ss k)
                                                        (let [ix (next-static [:str esize hx])]
                                                          (.put ss k ix)
-                                                         (emit! (list 'static ix n (max 1 esize) 1))
+                                                         (emit! (list 'static ix n (string-align n esize) 1))
                                                          (when (pos? (count hx)) (emit! (list 'data ix 0 hx)))
                                                          ix)))))))))))
                      (let [d (ArrayList.) t (subst i (:text item) d)] (vreset! item-dropped d) t)))
@@ -8039,7 +8095,7 @@
       (doseq [a aliases] (emit! a))
       ;; param-width-1224: before the program's order, which reads the commands alone
       (narrow-taken! out inits (map (fn [[l c]] [l (:sig c)]) coded)
-                     (fn [l at n] (when-let [t (.get lines-from l)] (.put lines-from l (origins-with t at n))))
+                     (fn [l at n] (let [l (long l)] (when-let [t (.get lines-from l)] (.put lines-from l (origins-with t at n))))) ; its keys Longs, coded's an int's box
                      (when *link-trace* (fn [l] (when-let [[i _ j] (.get tr-items l)] (vswap! narrow update i (fnil conj (sorted-set)) (long j))))))
       (let [clear (init-flags inits @asks) order (init-schedule inits out aliases)
             base (.size out) at (zipmap order (range))]

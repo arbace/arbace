@@ -499,9 +499,13 @@ specialization's arguments, which are read from the main file's text at the node
    approximated: a function template's body sees the names declared before its definition (G1's cutoff), ADL at the
    call adds the arguments' namespaces' functions and function templates, and an unqualified name in a class
    specialization does not look into a base that was dependent in the pattern ([temp.dep]/4: `this->f()` and
-   qualified names do); nor does one in a member class or a local class of a template's specialization look into a base
-   dependent by an enclosing template, one naming its parameters (`B<T>`, `O<T>::K`) or a member class of the enclosing class
-   template (`K`, `O::K`, an alias of it), while `B<int>` is searched; and in code generation an implicit `this->m` the parser
+   qualified names do); nor does one in a class that a template's specialization encloses (a member class or member class template,
+   a class local to a templated function or a generic closure) look into a base dependent by the enclosing template: the base
+   specifier is resolved once more with each of its names that depends there standing for itself -- a parameter, a member or
+   local class, a member class template, an alias by its written type, a function's parameter in `decltype(x)`
+   (`enclosing-dependent-base?`) --, while `B<int>`, `O<int>::K` and everything within an explicit specialization are searched. The
+   bases of a finished specialization that is itself no dependent base are all searched (`struct D : X<int>` of `X<T> : B<T>`), but
+   those of the current instantiation (`struct L : O` in `O`) are not when dependent (cpp-dep-bases-1225); and in code generation an implicit `this->m` the parser
    made of such a name is the name declared outside the class (cpp-friends-2-1224).
 2. **A template's signature has its parameters as types.** For deduction, ordering and mangling, a function template's
    declared type is resolved in a scope where each parameter stands for itself: `{:k :tparam :i i :tid tid}` (a type),

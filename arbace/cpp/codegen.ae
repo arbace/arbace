@@ -15,6 +15,7 @@
             [arbace.cpp.inline :as inl]
             [arbace.repr.cpp.native :as native]
             [arbace.repr.cpp.parse :as ps]
+            [arbace.repr.cpp.sema :as rsema]
             [arbace.repr.llvm :as llvm]
             [arbace.cpp.lower :as lower]
             [arbace.string :as str]))
@@ -344,7 +345,7 @@
   "The place of field `i` of class `cid` in the object at `base`: its address, or a bit-field's marker."
   [base cid i]
   (let [f (or (get (:fields (abi/cls cid)) i) (fail :codegen "no field " i " of " (:name (abi/cls cid))))
-        l (abi/layout cid)
+        l (do (abi/needed! cid) (abi/layout cid))
         uoff (long (or (get (:fields l) i) (fail :codegen "no laid-out field " i " of " (:name (abi/cls cid)) " (" (count (:fields l)) " laid out)")))]
     (if (:bits f)
       {:bf (offset! base uoff) :shift (- (long (nth (:bitoffs l) i)) (* 8 uoff)) :w (:bits f) :ty (:ty f)}
@@ -640,9 +641,7 @@
             (swap! *top* update :queue conj [fid v]))
         (let [;; (cpp-headers-8-1224: a member of a class template defined outside it, whose definition the parser could not read: the
               ;; program had been left to the linker, "undefined reference")
-              _ (when-let [d (when (and (:cls f) (:targs (abi/cls (:cls f))) (not (:deleted f)) (not (extern-inst? f)) sema/*header-drops*)
-                               (some (fn [[_ k n m x]] (when (and (= "Declined" k) (= n (:name f)) (:qual x) (= (:qual x) (:name (abi/cls (:cls f))))) m))
-                                     (vals @sema/*header-drops*)))]
+              _ (when-let [d (when-not (or (:deleted f) (:spec-member f) (extern-inst? f)) (sema/dropped-member-definition (:cls f) (:name f)))]
                   (fail :parse "a member of " (:name (abi/cls (:cls f))) " without its definition, " (:name f) ": " d))
               [r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan) :weak (:weak f)))))
     (gsym nm)))
@@ -652,6 +651,7 @@
 
 (def ^:dynamic *temps* nil)  ; atom [cleanup ...] of the current full-expression, or nil
 (def ^:dynamic *cond* 0)     ; > 0 inside a conditional branch of the full-expression
+(def ^:dynamic *extended* nil)
 (def ^:dynamic *extend* nil) ; atom: a reference's temporary is lifetime-extended into these cleanups
 
 (def ^:dynamic *this-val* nil) ; an aggregate's default member initializer: [*f* the aggregate's address], its `this` in that function
@@ -678,7 +678,7 @@
 ;; cpp-diff-1223: the temporaries a declaration extends ([class.temporary]/6, [dcl.init.list]/6: a reference's, those bound by the
 ;; reference members of an aggregate initialized from a list, an initializer_list's array, and theirs), the initializer's and
 ;; expressions' maps by identity: no temporary of another full-expression, `int x = f(A{K(1)})`'s, which had lived as long as x
-(def ^:dynamic *extended* nil)
+;; (cpp-right-1225: :all, every temporary but a parameter's object: a range-based for's __range from C++23 on, [class.temporary]/6.10)
 
 ;; (cpp-small-1224: a parenthesized list extends nothing, the braced lists in it neither, as g++ and clang++ have it: `RR q(D0{5}, 6);`)
 (defn- extended-set [init]
@@ -703,7 +703,7 @@
       (walk init))
     m))
 
-(defn- extended? [x] (and *extend* (some? *extended*) (.containsKey ^java.util.IdentityHashMap *extended* x)))
+(defn- extended? [x] (and *extend* (some? *extended*) (or (= :all *extended*) (.containsKey ^java.util.IdentityHashMap *extended* x))))
 
 ;; cpp-diff-1223: of a variable of static storage duration, the temporaries it extends have it too ([class.temporary]/6), objects
 ;; named _ZGR... (Itanium §5.1.4.6): {:name the variable's mangled name :n atom :linkage :tls}. Before, they were the initializing
@@ -728,10 +728,10 @@
     (let [k (long @(:n *static*)) [s a] (abi/size-align ty)
           nm (str "_ZGR" (let [n (str (:name *static*))] (if (str/starts-with? n "_Z") (subs n 2) (str (count n) n)))
                   (when (pos? k) (str/upper-case (Long/toString (dec k) 36))) "_")]
-      (when (:tls *static*) (fail :tls "a temporary a thread-local variable extends"))
       (swap! (:n *static*) inc)
-      (add-top! (list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (first (zero-constant ty s)))
-                      (if (abi/scalar? (abi/unq ty)) (zero-mem ty) (second (zero-constant ty s))) :linkage (:linkage *static*) :align a))
+      (add-top! (apply list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (first (zero-constant ty s)))
+                       (if (abi/scalar? (abi/unq ty)) (zero-mem ty) (second (zero-constant ty s))) :linkage (:linkage *static*) :align a
+                       (when (:tls *static*) [:thread-local true]))) ; (cpp-thread-local-1224)
       (gsym nm))))
 
 (declare emit-rv emit-lv emit-into emit-init call-dtor! eh-typeinfo! dealloc-call!)
@@ -792,7 +792,7 @@
   registered in the arm (cpp-cond-temporary-1224)."
   [c]
   (cond (zero? (long *cond*)) (swap! *extend* conj c)
-        *static* (at-exit! c)
+        *static* (at-exit! c (:tls *static*))
         :else (swap! *extend* conj (flagged! c))))
 
 (defn- push-temp-cleanup!
@@ -818,7 +818,7 @@
   "Emits a full-expression: its temporaries destroyed at its end, in reverse."
   [& body]
   `(let [ts# (atom [])
-         r# (binding [*temps* ts# *cond* 0] ~@body)]
+         r# (binding [*temps* ts# *cond* 0 *extended* nil] ~@body)]
      (doseq [c# (reverse @ts#)] (run-cleanup! c#))
      r#))
 
@@ -1124,7 +1124,7 @@
                                    :bind (emit-lv (:e init))
                                    :bind-temp (let [t (slot! (:ty init))]
                                                 (emit-init t (:ty init) (:init init))
-                                                (push-temp-cleanup! (temp-key (:ty init)) t)
+                                                (push-temp-cleanup! (temp-key (:ty init)) t init)
                                                 (if (:to init) (base-addr! t (:id (:ty init)) (:to init)) t)))]
               (= :param-obj (:op (:e init))) ['ptr (emit-lv (:e (:e init)))] ; (a lambda's invoker: its own parameter, destroyed by its caller)
               (abi/class? (abi/unq p)) (let [t (slot! p)]
@@ -1449,6 +1449,8 @@
   (when (and (or (:extern v) (tls-wrapped-elsewhere? v nm)
                  (and (= :member-static (:storage v)) (not (:defined v)) (not (:pending-def v)) (not (:linkonce v))))
              (not (contains? (:declared @*top*) nm)))
+    (when-let [d (when (and (:cls v) (= :member-static (:storage v)) (not (:spec-member v)) (not (extern-inst? {:cls (:cls v)}))) (sema/dropped-member-definition (:cls v) (:name v)))]
+      (fail :parse "a member of " (:name (abi/cls (:cls v))) " without its definition, " (:name v) ": " d))
     ;; (CP373 (a): a reference's declaration is `ptr`, as clang's ConvertTypeForMem of a
     ;; reference type, `@r = external thread_local global ptr`; before, [8 x i8])
     (let [form (list 'llvm/global (gsym nm) (cond (abi/ref? (abi/unq (:ty v))) 'ptr
@@ -2165,6 +2167,16 @@
     (declare! nm lt [lt] :nounwind true)
     (val! (list 'call lt (gsym nm) [[lt x]]))))
 
+(declare emit-lv emit-into emit-rv)
+
+(defn- bit-cast-src!
+  "cpp-ordinary-cures-1225: the address of the bytes of `x`, the operand of __builtin_bit_cast (std::bit_cast, [bit.cast]): a glvalue's
+  object, a class prvalue made in a temporary, a scalar's value stored in one. The code generator had refused it."
+  [x]
+  (cond (#{:lv :xv} (:cat x)) (emit-lv x)
+        (abi/class? (abi/unq (:ty x))) (let [s (slot! (:ty x))] (emit-into x s) s)
+        :else (let [s (slot! (:ty x))] (store! (:ty x) (emit-rv x) s) s)))
+
 (defn emit-rv
   "The operand of the scalar prvalue `e`."
   [e]
@@ -2187,6 +2199,8 @@
                     (val! (list 'select ['i1 isnull] ['i64 -1] ['i64 a])))))
     :mcall (if (= :pr (:cat e)) (mcall! e nil) (load! (:ty e) (emit-lv e)))
     :zero-val (zero-of (:ty e))
+    ;; (cpp-ordinary-cures-1225: __builtin_bit_cast, the operand's bytes read as the type, through a slot of it: memcpy, as clang's CGExprScalar)
+    :bit-cast (let [d (slot! (:ty e))] (memcpy! d (bit-cast-src! (:e e)) (abi/size-of (:ty e))) (load! (:ty e) d))
     :load (let [x (:e e)
                 ;; a const scalar variable of static storage whose initializer folded (sema's global-init): its value, as clang's
                 ;; tryEmitAsConstant emits a DeclRefExpr to a constant-emittable variable (cpp-90; the variable then needs no
@@ -2630,6 +2644,7 @@
     :bind-opaque (bind-opaque! e #(emit-into % addr))
     :co-await (co-await! e #(emit-into % addr))
     :va-arg (memcpy! addr (va-arg-class! e) (abi/size-of (:ty e)))
+    :bit-cast (memcpy! addr (bit-cast-src! (:e e)) (abi/size-of (:ty e)))
     ;; <compare>'s orderings: one signed char ([cmp.categories]: libstdc++'s _M_value), a built-in three-way
     ;; comparison's -1, 0, 1 (partial_ordering's unordered 2) or a constant
     :ord (emit! (list 'store ['i8 (:v e)] ['ptr addr] :align 1))
@@ -2841,9 +2856,10 @@
       a)))
 
 (defn- constexpr-check!
-  "cpp-goto-1224: a constexpr variable whose initializer nothing folded, refused when it surely is no constant expression."
+  "cpp-goto-1224: a constexpr variable's initializer, refused when it surely is no constant expression; one the folds below take too
+  (cpp-static-assert-1224: `constexpr int a = 2147483647 + 1;` had been the wrapped sum)."
   [v init]
-  (when (and (or (:constexpr v) (:cg-constexpr v)) init (not (:tls v))
+  (when (and (or (:constexpr v) (:cg-constexpr v)) init ; (a thread-local one too, cpp-deleted-move-1224)
              (not (and (= :expr (:i init)) (#{:int :float :null} (:op (:e init))))))
     (when-let [m (sema/constexpr-refusal v init)] (fail :constexpr m))))
 
@@ -2866,10 +2882,10 @@
                 (swap! *f* assoc :nrvo-flag fl)
                 fl))]
     (swap! *f* assoc-in [:addr (:var s)] addr)
+    (constexpr-check! v (:init s))
     (when-not (and (not nrvo) (const-local! (:var s) addr t (:init s)))
-      (constexpr-check! v (:init s))
       (let [ext (atom [])]
-        (with-full (binding [*extend* ext *extended* (extended-set (:init s)) *static* nil] (emit-init addr t (:init s))))
+        (with-full (binding [*extend* ext *extended* (if (:extend-all s) :all (extended-set (:init s))) *static* nil] (emit-init addr t (:init s))))
         (doseq [c @ext] (push-cleanup! c))))
     (when dtor?
       (cond
@@ -2901,12 +2917,13 @@
     (gsym nm)))
 
 (defn- at-exit!
-  "Has __cxa_atexit destroy the cleanup `c`'s object of static storage duration, [basic.start.term]/1."
-  [c]
-  (declare! "__cxa_atexit" 'i32 '[ptr ptr ptr])
+  "Has __cxa_atexit destroy the cleanup `c`'s object of static storage duration, [basic.start.term]/1; __cxa_thread_atexit a thread-local
+  one's, `tls`, at its thread's end (cpp-thread-local-1224)."
+  [c & [tls]]
+  (declare! (if tls "__cxa_thread_atexit" "__cxa_atexit") 'i32 '[ptr ptr ptr])
   (swap! *top* assoc :dso true)
   (let [[f a] (if (:array c) [(array-dtor! (:array c) (:n c) (:cls c)) 'null] [(want-fn! (:dtor (abi/cls (:cls c))) 1) (:addr c)])]
-    (val! (list 'call 'i32 (gsym "__cxa_atexit") [['ptr f] ['ptr a] ['ptr (gsym "__dso_handle")]]))))
+    (val! (list 'call 'i32 (gsym (if tls "__cxa_thread_atexit" "__cxa_atexit")) [['ptr f] ['ptr a] ['ptr (gsym "__dso_handle")]]))))
 
 (defn- static-cleanup
   "The cleanup of the variable of type `t` at `addr`, a class's or an array's of classes (cpp-diff-1223: static arrays were never
@@ -2924,7 +2941,7 @@
   (let [ext (atom [])]
     (with-full (binding [*extend* ext *extended* (extended-set init) *static* {:name nm :n (atom 0) :linkage linkage :tls tls}]
                  (emit-init (gsym nm) t init)))
-    (run! at-exit! @ext)))
+    (run! #(at-exit! % tls) @ext)))
 
 (defn- ref-constant
   "cpp-loud-1224: the constant that the reference `nm` of static storage duration is initialized with, or nil: the address of a static object, a
@@ -2983,10 +3000,20 @@
         ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
         lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)]
     (when (and (:constinit v) (not (or zinit cexpr (and (not (abi/ref? t)) (const-leaves t init 0))))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
-    (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
     (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
-    (when-not (or cinit cexpr)
-      (constexpr-check! v init)
+    (constexpr-check! v init)
+    ;; (cpp-thread-local-1224: a thread's own object, its guard the thread's too and no lock, set after the initialization, so that one that
+    ;; throws runs again, [stmt.dcl]/3; destroyed at the thread's end)
+    (when (and (:tls v) (not (or cinit cexpr)))
+      (let [g (str "_ZGV" (subs nm 2)) l1 (new-label "init") l2 (new-label "init.end") al (if (= lk :internal) 1 8)]
+        (add-top! (list 'llvm/global (gsym g) (if (= lk :internal) 'i8 'i64) 0 :linkage lk :thread-local true :align al))
+        (condbr! (val! (list 'icmp :eq 'i8 (val! (list 'load 'i8 ['ptr (gsym g)] :align al)) 0)) l1 l2)
+        (begin! l1)
+        (static-init! nm t init lk true)
+        (some-> (static-cleanup t (gsym nm)) (at-exit! true))
+        (emit! (list 'store ['i8 1] ['ptr (gsym g)] :align al))
+        (begin! l2)))
+    (when-not (or cinit cexpr (:tls v))
       ;; the guard ([stmt.dcl]/3, Itanium §3.3.2)
       (let [g (str "_ZGV" (subs nm 2))
             l1 (new-label "init.check") l2 (new-label "init") l3 (new-label "init.end")]
@@ -4609,7 +4636,7 @@
 
 (defn- spec-fn? "Whether the function `f` is a specialization or a member of one." [f]
   (boolean (or (:tinst f) (loop [c (some-> (:cls f) abi/cls)]
-                            (when c (or (and (:targs c) (not (:espec c)) (not (:explicit-inst-pos c))) (recur (some-> (:cls (:outer c)) abi/cls))))))))
+                            (when (and c (not (:espec-member c))) (or (and (:targs c) (not (:espec c)) (not (:explicit-inst-pos c))) (recur (some-> (:cls (:outer c)) abi/cls))))))))
 
 (defn- template-statics-first
   "cpp-loud-1224: the dynamic initializations `dyn` of the program, a linkonce variable's (a template's specialization) moved before that of the
@@ -4686,12 +4713,13 @@
                     bt (abi/unq t)]
                 ;; a constant object with a destructor: registered with __cxa_atexit by the global constructor
                 (if (static-cleanup t (gsym nm))
-                  (do (when (:tls v) (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
-                      (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
+                  (do (when (and (:tls v) (:constinit v)) (fail :tls "a constinit thread-local variable with a destructor (" (:name v) ")"))
+                      (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))
+                      ;; (cpp-thread-local-1224: its destructor registered by __tls_init)
+                      (if (:tls v) (swap! *top* update :tls-dyn (fnil conj []) [id nm :dtor]) (swap! dyn conj [:dtor id])))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
-              (let [_ (constexpr-check! v (:ginit v))
-                    early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
+              (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
                   ;; (cpp-loud-1224: [dcl.constinit]/2, as the checker; had been filled at the program's start)
                   (when (:constinit v) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
                   (when (and (:tls v) (:linkonce v) (or (:tinst v) (:of-cls v) (some-> (:cx-cls v) abi/cls :targs))) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
@@ -4711,9 +4739,7 @@
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
                   ;; wrapper _ZTW (clang's ItaniumCXXABI::EmitThreadLocalInitFuncs), not by the global constructor
                   (if (:tls v)
-                    (do (when (static-cleanup t (gsym nm))
-                          (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
-                        (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
+                    (do (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
                     (if early (swap! dyn conj [:init-early id :early] [:dtor id]) (swap! dyn conj [:init id]))))))))))
     (let [late (:late-extern @*top*)]
       (swap! *top* dissoc :late-extern)
@@ -4783,7 +4809,7 @@
              (condbr! c l1 l2)
              (begin! l1)
              (emit! (list 'store ['i8 1] ['ptr (gsym "__tls_guard")] :align 1))
-             (doseq [[id nm] tv]
+             (doseq [[id nm how] tv]
                ;; (cpp-inline-vars-1224: an inline one is every unit's that has it, each with its __tls_init: once a thread, behind its own
                ;; thread-local guard, as clang)
                (let [v (sema/var* id)
@@ -4794,7 +4820,8 @@
                               (begin! l1)
                               (emit! (list 'store ['i8 1] ['ptr (gsym g)] :align 8))
                               l2))]
-                 (static-init! nm (:ty v) (:ginit v) (if (:linkonce v) :linkonce_odr :internal) true)
+                 (when-not (= how :dtor) (static-init! nm (:ty v) (:ginit v) (if (:linkonce v) :linkonce_odr :internal) true))
+                 (some-> (static-cleanup (:ty v) (gsym nm)) (at-exit! true))
                  (when done (begin! done))))
              (begin! l2))
            (emit! '(ret void))
@@ -4985,6 +5012,7 @@
                      (gsym (if (= :static-local (:storage v)) (abi/mangle-local-static (sema/fnd (:fn-of v)) (:name v) (long (:disc v 0))) (abi/mangle-var v)))))]
       (when (seq tls)
         (swap! *top* update :forms (fn [fs] (mapv #(if (and (seq? %) (= 'llvm/global (first %)) (tls (second %))) (apply list (concat % [:thread-local true])) %) fs)))))
+    (sema/late-sasserts! (map first (:wanted @*top*)))
     ;; clang's -O0 pipeline: the always-inline functions inlined and erased (LLVM's AlwaysInliner, P16 (a))
     (swap! *top* update :forms inl/always-inline)
     (vec (concat [(list 'llvm/source-filename file)
@@ -5005,15 +5033,37 @@
                      false))
                  ns)))
 
+;; cpp-checker-road-1224: whether a build asks Arbace's C++ checker first (arbace.repr.cpp.diag/road-diagnoses, the wrong programs the
+;; generator builds without a word). Off unless CPP_GEN_CHECK=1 asks for it (the user, 2026-12-25; on by default the day before): any
+;; value but 0 and the empty one does, so that a misspelt one checks.
+(def ^:dynamic *road-check* (not (contains? #{nil "" "0"} (System/getenv "CPP_GEN_CHECK"))))
+
+(defn- road-check!
+  "Fails, class :checker, when the checker finds an error of its road's list in the file parsed as `u`, or fails itself, which the message
+  says (a75a's reading: `crash: nil here` had read as the program's fault); one line in the output when it did not judge the whole file."
+  [^String path ^String std args u]
+  (when *road-check*
+    (let [main (.getName (java.io.File. path))]
+      (let [{:keys [error unchecked]}
+            ;; (its own notes of dropped header declarations and explicit-specifiers, not the build's)
+            (try (binding [sema/*header-drops* (atom {}) sema/*explicit-unknown* (atom {})]
+                   ((requiring-resolve 'arbace.repr.cpp.diag/road-error) path main std (vec args) u))
+                 (catch Throwable e
+                   {:error (str main ": the checker itself failed, which says nothing of the program: " (or (.getMessage e) (.getName (class e)))
+                                " (CPP_GEN_CHECK=0, the default, builds it without the checker)")}))]
+        (when error (fail :checker error))
+        (when unchecked
+          (binding [*out* *err*] (println (str path ": NOT ALL CHECKED: " unchecked ": a wrong program the code generator does not see there is built without a word"))))))))
+
 (defn gen-file
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
   ([^String path ^String std args]
   (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true
-            ;; -ftrapv (ftrapv-1224): its last spelling kept against -fwrapv's (read-options, a300's D3)
-            *trapv* (boolean (some #{"-ftrapv"} (:opts ((requiring-resolve (quote arbace.repr.cpp.host/read-options)) args std :run))))
             ;; (cpp-words-2-1224, ab0c's review: a unit that names a section's bounds, the linker's __start_s and __stop_s)
-            sema/*section-bounds* (boolean (re-find #"\b__(?:start|stop)_\w" (slurp path :encoding "ISO-8859-1")))]
+            sema/*section-bounds* (boolean (re-find #"\b__(?:start|stop)_\w" (slurp path :encoding "ISO-8859-1")))
+            ;; -ftrapv (ftrapv-1224): its last spelling kept against -fwrapv's (read-options, a300's D3)
+            *trapv* (boolean (some #{"-ftrapv"} (:opts ((requiring-resolve (quote arbace.repr.cpp.host/read-options)) args std :run))))]
     (let [;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention (C's read refuses them by
           ;; name, arbace.repr.c.host/unmodelled-options, its rows for :cpp) are refused here too: the native parser would drop them, and the program's
           ;; IR be laid out by x86-64's psABI without a word (the auto route gives such a program to clang, whose IR carries them).
@@ -5036,6 +5086,14 @@
                                                            (when (seq (:reasons u)) (str ": " (str/join "; " (for [[w n] (sort-by key (:reasons u))] (str w " x" n)))))))
           ;; (cpp-words-2-1224: a construct the native parser reads and the code generator would drop the meaning of, by name)
           _ (when-let [w (first (:gen-refusals u))] (fail :unsupported w))
+          ;; (cpp-param-shadow-1224: [temp.local]/6, a template parameter's name declared again within its scope, the checker's rule,
+          ;; arbace.repr.cpp.sema's tparam-redeclarations: both compilers refuse the program; before, generated as if the parameter
+          ;; were another name's)
+          _ (when-let [{:keys [off name kind of]} (first (rsema/tparam-redeclarations (:nodes u) (.getName (java.io.File. path))))]
+              (let [^String s (llvm/latin1 path)
+                    line (inc (count (re-seq #"\n" (subs s 0 (min (long off) (.length s))))))]
+                (fail :template "declaration of the " (rsema/tparam-redeclarers kind) " '" name "' shadows template parameter '" name "'"
+                      (when of (str " of " of)) " (line " line ")")))
           ;; G5c: a preprocessor error (an #error, an include not found) is the compile's failure, as clang's: a header
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)
@@ -5045,6 +5103,7 @@
           _ (doseq [t (:link-pragmas u) :let [[_ verb nm more] (re-find #"^(\w+)\s*(\S*)\s*(.*)$" t)]]
               (when-not (and (= verb "weak") (= more "") (defines? (:nodes u) nm))
                 (fail :pragma "#pragma " t)))
+          _ (road-check! path std args u)
           src (llvm/latin1 path)
           ;; (cpp-headers-8-1224: the header declarations the parser could not read, with those the analysis drops)
           _ (when sema/*header-drops*
@@ -5073,9 +5132,20 @@
                          (str (count ds) "\t" (name c) "\t" m "\t"
                               (str/join " " (take 3 (distinct (for [[_ k n] (sort-by #(str (nth % 2)) ds)] (str k ":" (or n "-")))))) "\n"))))))))
 
+(defn- write-sasserts
+  "cpp-static-assert-1224: OUT/sasserts.tsv, the number of static_asserts found true, and a line for each left undecided: its file and
+  line, the reason, its text; nothing when there was none."
+  [^String path {:keys [held open]}]
+  (let [f (java.io.File. path) flat #(let [t (str/replace (str %) #"\s+" " ")] (subs t 0 (min 200 (count t))))]
+    (if (and (nil? held) (empty? open))
+      (when (.exists f) (.delete f))
+      (spit f (apply str "held\t" (or held 0) "\n"
+                     (for [[file line why text] open] (str "open\t" file ":" (or line "-") "\t" (flat why) "\t" (flat text) "\n")))))))
+
 (defn gen-one
   "Writes OUT/forms.ae (the LLVM forms), OUT/gen.ll (their IR text) and OUT/gen.c (lowered by arbace.cpp.lower), or
-  OUT/gen.refused (the class and the message), and OUT/drops.tsv (the header declarations dropped, CP364 (a)); the class or nil."
+  OUT/gen.refused (the class and the message), and OUT/drops.tsv (the header declarations dropped, CP364 (a)) and
+  OUT/sasserts.tsv (the static_asserts, write-sasserts); the class or nil."
   [^String path ^String std ^String out & [args]]
   (.mkdirs (java.io.File. out))
   ;; (CPP_GEN_WHERE=1: a refusal's last analyzed node's place on stderr, sema's *at* bound for it)
@@ -5086,7 +5156,9 @@
             sema/*header-drops* (atom {})
             abi/*fail-note* sema/fail-note
             sema/*drop-choices* (atom {})
-            sema/*explicit-unknown* (atom {})]
+            sema/*explicit-unknown* (atom {})
+            ;; (cpp-static-assert-1224: the static_asserts found true and those left undecided, into OUT/sasserts.tsv)
+            sema/*sasserts* (atom {})]
   (try
    (try
     (let [forms (gen-file path std (or args []))]
@@ -5097,13 +5169,14 @@
           (do (spit (str out "/gen.refused") (str "lower-" (name (:refused r)) "\t" (str/replace (str (:message r)) #"[\t\n]" " ") "\n")) (:refused r))
           (do (llvm/spit-latin1 (str out "/gen.c") (:c r)) nil))))
     (catch Throwable e
-      (let [c (or (:codegen/refused (ex-data e)) :crash)]
+      (let [c (or (:codegen/refused (ex-data e)) (when (:codegen/not-constant (ex-data e)) :constexpr) :crash)]
         (spit (str out "/gen.refused") (str (name c) "\t" (str/replace (str (.getMessage e)) #"[\t\n]" " ") "\n"))
         (when (= c :crash) (binding [*out* *err*] (println path) (.printStackTrace e)))
         (when-let [a sema/*at*] (binding [*out* *err*] (println "refused at" (pr-str (:range @a)) (:kind @a))
                                                      (when (= "2" (System/getenv "CPP_GEN_WHERE")) (.printStackTrace e))))
         c)))
    (finally (write-drops (str out "/drops.tsv") @sema/*header-drops*)
+            (write-sasserts (str out "/sasserts.tsv") @sema/*sasserts*)
             (let [f (java.io.File. (str out "/explicit.tsv")) u @sema/*explicit-unknown*]
               (if (empty? u)
                 (when (.exists f) (.delete f))
@@ -5129,7 +5202,7 @@
 (defn judge
   "Each sample of WORK/list.tsv: the code generator's lowered run against clang's IR lowered (status and stdout
   equal), its IR run natively against the same, and the names it defines among clang's; the known file's names are
-  expected not to pass (their class given). Writes WORK/results.tsv and WORK/summary.edn; exit 1 on a failure."
+  expected not to pass (their class given); where clang gives no IR, the output kept beside the sample. Writes WORK/results.tsv and WORK/summary.edn; exit 1 on a failure."
   [^String work ^String known-path]
   (let [known (or (some-> (slurp? known-path) read-string) {})
         rows (for [l (str/split-lines (slurp (str work "/list.tsv"))) :when (seq l)] (str/split l #"\t"))
@@ -5141,7 +5214,8 @@
                          [rs ro] (run "ref") [gs go] (run "gen") [ns no] (run "nat")
                          missing (when (and ref-ll gen-ll) (sort (remove (defined-names ref-ll) (defined-names gen-ll))))
                          verdict (cond
-                                   (nil? ref-ll) "no-reference"
+                                   (and refused (contains? known n)) (str "refused:" (first (str/split refused #"\t")))
+                                   (and (nil? ref-ll) (nil? rs)) "no-reference" ; (a sample clang++ refuses has g++'s output, NAME.out, as its reference: ref.out)
                                    (nil? rs) "reference-failed"
                                    refused (str "refused:" (first (str/split refused #"\t")))
                                    (nil? gs) "gen-build-failed"
@@ -5150,14 +5224,16 @@
                                    (seq missing) "names-differ"
                                    :else "pass")]
                      {:name n :verdict verdict :status rs :missing (vec missing) :refused refused})))
-        bad (for [r res :when (not= "pass" (:verdict r)) :when (not (contains? known (:name r)))] r)
+        ;; (a known name's verdict is a refusal, `refused:CLASS`: one that builds and prints something else is a failure)
+        known? (fn [r] (and (contains? known (:name r)) (str/starts-with? (:verdict r) "refused:")))
+        bad (for [r res :when (not= "pass" (:verdict r)) :when (not (known? r))] r)
         stale (for [[k _] known :when (= "pass" (:verdict (first (filter #(= k (:name %)) res))))] k)]
     (spit (str work "/results.tsv") (apply str (for [r res] (str (:name r) "\t" (:verdict r) "\t" (str/join " " (:missing r)) "\n"))))
     (spit (str work "/summary.edn") (pr-str {:total (count res) :pass (count (filter #(= "pass" (:verdict %)) res))
-                                             :known (count (filter #(contains? known (:name %)) res)) :fail (count bad) :stale (vec stale)}))
+                                             :known (count (filter known? res)) :fail (count bad) :stale (vec stale)}))
     (doseq [r res] (println (format "%-28s %s%s" (:name r) (:verdict r) (if (seq (:missing r)) (str " " (str/join " " (:missing r))) ""))))
     (println (format "codegen-check: %d of %d pass, %d known, %d failing%s" (count (filter #(= "pass" (:verdict %)) res)) (count res)
-                     (count (filter #(contains? known (:name %)) res)) (count bad) (if (seq stale) (str ", known but passing: " (str/join " " stale)) "")))
+                     (count (filter known? res)) (count bad) (if (seq stale) (str ", known but passing: " (str/join " " stale)) "")))
     (when (or (seq bad) (seq stale)) (System/exit 1))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -5250,15 +5326,33 @@
     ;; lowering into OUT (gen.ll, or gen.refused), one process for the list; STD as g++ names it (gnu++17 read as c++17)
     ;; (CP336 (a), measured: P15 (b)'s full parse cache on in gen-batch read samples/io.cpp's headers back in 557 s against
     ;; 378 s parsing them, the forms the same; so off by default, CPP_GEN_FULL_CACHE=1 on: doc/cpp/CPP-SURVEY.md, CP341)
+    ;; (runtime-gen-1224: CPP_GEN_CLAIM=NAME, several processes of the build NAME over one list, each unit made by the one that makes
+    ;; OUT/claim.NAME, in a directory of its own, OUT/claim.NAME.d, whose files are then put into OUT. The list is NAME's while LIST.claim
+    ;; says so: a process that outlived its build stops, status 3, and puts nothing into the directories of the next)
     "gen-batch" (let [[lst] args]
                   (binding [ps/*full-cache* (= "1" (System/getenv "CPP_GEN_FULL_CACHE"))]
-                  (doseq [l (str/split-lines (slurp lst)) :when (seq l)]
-                    (let [[p std out a] (str/split l #"\t")
+                  (doseq [l (str/split-lines (slurp lst)) :when (seq l)
+                          :let [out (nth (str/split l #"\t") 2)
+                                build (System/getenv "CPP_GEN_CLAIM")
+                                held! (fn [] (let [f (java.io.File. (str lst ".claim"))]
+                                               (when-not (and (.exists f) (= build (str/trim (slurp f))))
+                                                 (binding [*out* *err*] (println (str "gen-batch: " lst " is no longer the build " build "'s: stopped")))
+                                                 (System/exit 3))))]
+                          :when (or (nil? build)
+                                    (do (held!) (.mkdirs (java.io.File. ^String out)) (.createNewFile (java.io.File. (str out "/claim." build)))))]
+                    (let [[p std to a] (str/split l #"\t")
+                          out (if build (str to "/claim." build ".d") to)
                           ;; (queue 411: CPP_GEN_GNU=1, the runtime's units, bin/cppi's runtime_ours: a GNU standard kept, as the oracle's
                           ;; IR was compiled: gnu++11's __GLIBCXX_TYPE_INT_N_0, limits.cc's numeric_limits<__int128>, no __STRICT_ANSI__)
                           c (gen-one p (if (= "1" (System/getenv "CPP_GEN_GNU")) (or std "c++23") (str/replace (or std "c++23") #"^gnu" "c"))
                                      out (vec (remove str/blank? (str/split (or a "") #"\s+"))))]
-                      (println (str out "\t" (if c (name c) "ok")))
+                      (when build
+                        (held!)
+                        (doseq [^java.io.File f (.listFiles (java.io.File. ^String out))]
+                          (when-not (.renameTo f (java.io.File. ^String to (.getName f)))
+                            (throw (java.io.IOException. (str f " is not put into " to)))))
+                        (.delete (java.io.File. ^String out)))
+                      (println (str to "\t" (if c (name c) "ok")))
                       (flush))))
                   (shutdown-agents) (System/exit 0))
     "judge" (let [[work known] args] (judge work known))

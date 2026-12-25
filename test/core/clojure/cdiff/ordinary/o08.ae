@@ -1,0 +1,36 @@
+;; refs, a bank: alter, commute, ensure, and an invariant kept by transactions
+(ns cdiff.o08)
+
+(defn account [id n] {:id id :balance (ref n :validator (fn [b] (<= 0 b))) :history (ref [])})
+
+(defn transfer! [from to amount]
+  (dosync
+    (when (< @(:balance from) amount)
+      (throw (ex-info "Insufficient funds" {:from (:id from) :need amount :have @(:balance from)})))
+    (alter (:balance from) - amount)
+    (alter (:balance to) + amount)
+    (commute (:history from) conj [:out amount (:id to)])
+    (commute (:history to) conj [:in amount (:id from)])
+    :ok))
+
+(defn total [accounts] (dosync (reduce + (map (comp deref :balance) accounts))))
+
+(defn -main [& args]
+  (let [a (account :a 100) b (account :b 50) c (account :c 0) all [a b c]]
+    (prn (transfer! a b 30) (transfer! b c 80))
+    (prn (map (comp deref :balance) all))
+    (prn (try (transfer! c a 1000) (catch arbace.lang.ExceptionInfo e [(ex-message e) (ex-data e)])))
+    (prn (map (comp deref :balance) all) (total all))
+    (doseq [x all] (println (:id x) @(:history x)))
+    (let [ts (doall (for [i (range 6)]
+                      (future (dotimes [_ 20]
+                                (try (transfer! (nth all (mod i 3)) (nth all (mod (inc i) 3)) 5)
+                                     (catch arbace.lang.ExceptionInfo _ nil))))))]
+      (run! deref ts)
+      (prn (total all) (every? #(>= % 0) (map (comp deref :balance) all))))
+    (prn (try (dosync (ref-set (:balance a) -1)) (catch IllegalStateException e (.getMessage e))))
+    (let [r (ref 1)]
+      (add-watch r :w (fn [_ _ o n] (println "watch" o n)))
+      (dosync (ref-set r 5) (alter r * 2))
+      (prn (try (ref-set r 1) (catch IllegalStateException e (.getMessage e)))
+           (dosync (ensure r)) @r))))

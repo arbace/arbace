@@ -1,0 +1,2 @@
+extern "C" int printf(const char*,...);struct T{int n;T(int n):n(n){printf("T%d ",n);}~T(){printf("~T%d ",n);}};struct R{int a[2]{1,2};R(){printf("R ");}~R(){printf("~R ");}R&thr(const T&){throw 5;}R&ok(const T&){return*this;}int*begin(){return a;}int*end(){return a+2;}};
+int main(){try{for(int x:R().thr(T(1)))printf("%d",x);}catch(int){printf("c\n");}try{for(int x:R().ok(T(2))){printf("[%d] ",x);throw x;}}catch(int){printf("d\n");}}

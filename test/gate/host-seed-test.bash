@@ -54,6 +54,9 @@ else bad "stage0 to build: lock [$(cat "$s/build.lock")], $(cat "$s/build.log" "
 mkdir -p "$s/target/seed/$a"; printf '#!/bin/bash\n' > "$s/target/seed/$a/arbace"; chmod +x "$s/target/seed/$a/arbace"
 cut -d' ' -f1 "$s/seed/arbace-seed-go.tar.xz.sha256" > "$s/target/seed/seed.sha256"
 "$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"
+# (and its executable's digest beside them, seed-audit-1223)
+digests() { root=$1 bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$root/target/seed" "$(cat "$root/target/seed/pins")" "$1"' d "$a/arbace"; }
+digests "$s"
 "$s/bin/seed" --kept "$s/target/seed" > "$s/kept.txt" 2>&1 || bad "the fabricated stage 0 is not kept: $(cat "$s/kept.txt")"
 s0run kept
 if [ ! -s "$s/kept.lock" ] && grep -q 'held= mem= force=$' "$s/logs-kept/stage0.log" && ! grep -q 'stage0 builds' "$s/kept.log"; then
@@ -62,7 +65,7 @@ else bad "stage0 kept: lock [$(cat "$s/kept.lock")], $(cat "$s/kept.log" "$s/log
 # kept by its pins, its executable other bytes than it was made with (bin/lib/seed-go.bash's seed_go_exes_whole, here one that says
 # so, seed-audit-1223's in the tree): built again under the lock, ARBACE_SEED_FORCE=1 for the build; whole: kept as above
 cp "$s/bin/lib/seed-go.bash" "$s/seed-go.keep"
-repin() { rm -f "$s/target/seed/pins"; "$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"; } # (the pins hold seed-go.bash's digest)
+repin() { rm -f "$s/target/seed/pins"; "$s/bin/seed" --kept "$s/target/seed" | sed -n 's/.*built from other pins (none; here: \(.*\))$/\1/p' > "$s/target/seed/pins"; digests "$s"; } # (the pins hold seed-go.bash's digest, and the executables' digests name the pins line)
 printf 'seed_go_exes_whole() { echo "$1/x is not the executable that was made there"; return 1; }\n' >> "$s/bin/lib/seed-go.bash"
 repin; s0run damaged
 if [ "$(cat "$s/damaged.lock")" = "lock HEAVY_MEM_GIB=32" ] && grep -q 'held=1 mem=32 force=1' "$s/logs-damaged/stage0.log" \
@@ -95,6 +98,8 @@ m_tab=$(awk '/\{:name stage0 / {f = 1} f && /\{:name / && !/\{:name stage0 / {ex
 # 10. the host reads bin/seed's variable, ARBACE_SEED_GO (relative to the checkout like bin/seed's)
 mkdir -p "$r/target/seed/$a"; printf '#!/bin/bash\n' > "$r/target/seed/$a/arbace"; chmod +x "$r/target/seed/$a/arbace"
 echo abc > "$r/target/seed/seed.sha256"; : > "$r/alt.tar.xz"; echo "abc  alt.tar.xz" > "$r/alt.tar.xz.sha256"
+# (of this checkout's Go pin, its executable's digest beside it: seed-audit-1223; the other cases are seed-build-test's)
+mkdir -p "$r/seed"; cp "$here/seed/goroot.sha256" "$r/seed/"; echo "abc $(sha256sum < "$r/seed/goroot.sha256" | cut -c1-64) scripts /goroot $a" > "$r/target/seed/pins"; digests "$r"
 # without the caller's ARBACE_HOST_EXE (the gate's steps have one): the case is the seed's choice
 got=$(env -u ARBACE_HOST_EXE root=$r ARBACE_SEED_GO=alt.tar.xz bash -c ". '$r/bin/lib/host.bash'; arbace_host_exe" 2>&1)
 [ "$got" = "$r/target/seed/$a/arbace" ] && ok "host.bash: ARBACE_SEED_GO names the seed" || bad "host.bash gave: $got"
@@ -154,5 +159,29 @@ sed -n '/^make_overlay()/,/^}/p' "$here/bin/jrt" > "$o/fn"
 st=0; (cd "$o" && bash -c 'set -euo pipefail; . ./fn; overlay_key() { echo k; }; work=$PWD/w overlay_pkgs="runtime reflect" goroot=/g; ovl=$(make_overlay); echo "went on with $ovl"') > "$o/out" 2>&1 || st=$?
 [ -s "$o/fn" ] && [ "$st" != 0 ] && grep -q 'runtime does not print' "$o/out" && [ ! -e "$o/w/overlay/overlay.json" ] && [ ! -e "$o/w/overlay/overlay.key" ] \
   && ok "bin/jrt: a package that does not print keeps no overlay" || bad "bin/jrt's failed overlay: status $st, $(tail -3 "$o/out" | tr '\n' ' '), $(ls "$o/w/overlay" 2>&1 | tr '\n' ' ')"
+
+# 16. host-link-1224: a tool's host (repr/go's, j2g's) is a hard link of the executable, one inode, not a copy of 0.85 GB a worktree;
+# another executable in the seed's place (its directory removed and written again, as bin/seed --build does, or renamed over, as go
+# build does) leaves the old link's file whole, and running, until the next call links the new one; a copy of a time before is made a link;
+# where no link can be, a copy, not written again while it is the executable's; and no tool copies its host by itself
+k=$T/link; rm -rf "$k"; mkdir -p "$k/seed" "$k/w"
+printf '#!/bin/sh\necho one; read x; echo "one $x"\n' > "$k/seed/arbace"; chmod +x "$k/seed/arbace"
+held() { root=$T PATH=$1$PATH bash -c 'set -euo pipefail; . "$root/bin/lib/host.bash"; arbace_host_held "$1" "$2"' - "$k/seed/arbace" "$k/w/h" 2>&1; }
+ino() { stat -c %i "$1"; }
+held "" && [ "$(ino "$k/w/h/arbace")" = "$(ino "$k/seed/arbace")" ] && ok "a host is the executable's inode" || bad "a host is not the executable's inode"
+i=$(ino "$k/w/h/arbace"); mkfifo "$k/in"; "$k/w/h/arbace" < "$k/in" > "$k/out" & lp=$!; exec 7> "$k/in"
+rm -rf "$k/seed"; mkdir "$k/seed"; printf '#!/bin/sh\necho two\n' > "$k/seed/arbace"; chmod +x "$k/seed/arbace"
+[ "$(ino "$k/w/h/arbace")" = "$i" ] && grep -q 'echo one' "$k/w/h/arbace" && ok "a new seed leaves the old link alone" || bad "a new seed changed the old link"
+held "" && [ "$("$k/w/h/arbace")" = two ] && [ "$(ino "$k/w/h/arbace")" = "$(ino "$k/seed/arbace")" ] && ok "the next call links the new seed" || bad "the next call did not link the new seed"
+echo on >&7; exec 7>&-; wait $lp; [ "$(tr '\n' ' ' < "$k/out")" = "one one on " ] && ok "a run of the old link ends as it began" || bad "a run of the old link: $(tr '\n' ' ' < "$k/out")"
+printf '#!/bin/sh\necho three\n' > "$k/seed/new"; chmod +x "$k/seed/new"; mv -f "$k/seed/new" "$k/seed/arbace"
+[ "$("$k/w/h/arbace")" = two ] && held "" && [ "$("$k/w/h/arbace")" = three ] && ok "a rename over the executable: the same" || bad "a rename over the executable"
+rm "$k/w/h/arbace"; cp "$k/seed/arbace" "$k/w/h/arbace"; held "" && [ "$(ino "$k/w/h/arbace")" = "$(ino "$k/seed/arbace")" ] && ok "a copy of before made a link" || bad "a copy of before is not made a link"
+mkdir -p "$k/noln"; printf '#!/bin/sh\nexit 1\n' > "$k/noln/ln"; chmod +x "$k/noln/ln"; rm "$k/w/h/arbace"
+held "$k/noln:" && i=$(ino "$k/w/h/arbace") && [ "$i" != "$(ino "$k/seed/arbace")" ] && cmp -s "$k/w/h/arbace" "$k/seed/arbace" && held "$k/noln:" && [ "$(ino "$k/w/h/arbace")" = "$i" ] \
+  && ok "no link possible: a copy, kept at the next call" || bad "no link possible: no copy, or one written again"
+[ "$(ls "$k/w/h" | tr '\n' ' ')" = "arbace lock " ] && ok "nothing else left beside it" || bad "left beside it: $(ls "$k/w/h" | tr '\n' ' ')"
+l=$(cd "$here" && grep -nE '\bcp [^|;]*"\$(exe|host)" ' bin/j2g bin/lib/repr-go-host.bash bin/repr-go bin/goi bin/jrt)
+[ -z "$l" ] && ok "no tool copies its host by itself" || bad "a tool copies its host: $l"
 
 exit $fail

@@ -2096,6 +2096,34 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; The module
 
+;; A global's alignment (c-align16-1224, doc/core/SPEC.md §13.9): both roads take global-align's, the direct emission as its static's, the
+;; lowered C as a word of its own where C's builder would give the object another by its size.
+(defn- pref-align
+  "The data layout's preferred alignment of an LLVM type, x86-64's: a structure's at least 8 (a:0:64), an array's its element's."
+  ^long [t]
+  (let [t (resolve-type t)]
+    (cond (and (seq? t) (= 'array (first t))) (pref-align (nth t 2))
+          (and (seq? t) (#{'struct 'packed} (first t))) (max 8 (long (second (size-align t))))
+          :else (long (second (size-align t))))))
+
+(defn global-align
+  "The alignment LLVM gives the global of type t whose `align` is al (nil: none; DataLayout::getPreferredAlign, llvm/lib/IR/DataLayout.cpp
+  at llvmorg-23.1.5): the stated one, no less than the type's; none stated, the type's preferred, and 16 for a defined one of more
+  than 128 bits. LOWER_ALIGN_MUTANT=preferred: the type's alone."
+  ^long [t al defined?]
+  (let [[sz nat] (size-align t)]
+    (cond al (max (long al) (long nat))
+          (= "preferred" (System/getenv "LOWER_ALIGN_MUTANT")) (long nat)
+          (and defined? (> (long sz) 16)) (max 16 (pref-align t))
+          :else (pref-align t))))
+
+(defn- builder-align
+  "The alignment C's builder gives a static object of C type form ct, LLVM type t, that states none (arbace.c.build's obj-align,
+  room-align): the type's, an aggregate's raised by its size, as gcc's; a _BitInt's past 128 bits its limbs' 8, where LLVM's is 16."
+  ^long [t ct tls?]
+  (let [[sz nat] (size-align t) sz (long sz) nat (if (> (long (or (int-bits (resolve-type t)) 0)) 128) 8 nat)]
+    (max (long nat) (if (and (seq? ct) (#{'struct 'union} (first ct))) (cond (and (not tls?) (>= sz 32)) 32 (>= sz 16) 16 (>= sz 8) 8 :else 1) 1))))
+
 (defn- linkage-meta
   "The C name's metadata for a global's linkage, visibility and asm label."
   [o asm-name & [extra-attrs]]
@@ -2500,10 +2528,17 @@
                           ;; took 8; since queue 522 ci's takes 16 as the IR's, and a store writes the IR's 10: the store above)
                           f80g (and *ci* (= t 'x86_fp80))
                           ct (if f80g (slot-union t) (ctype t))
-                          nat (if (:align o) (try (second (size-align t)) (catch Exception _ 1)) 1)
+                          ;; (a type of no size here, an external opaque one's: its `align` as it stands)
+                          sized? (some? (try (size-align t) (catch Exception _ nil)))
+                          al (if sized? (when (or (:align o) (some? init)) (global-align t (:align o) (some? init))) (:align o))
+                          own (cond (not sized?) 1 ; what C gives it unasked; an external's size raises nothing
+                                    (some? init) (builder-align t ct (:thread-local o))
+                                    :else (second (size-align t)))
                           m (merge (linkage-meta o (:asm info))
                                    {:tag ct}
-                                   (when (and (:align o) (> (long (:align o)) (long nat))) {:c/alignas (:align o)})
+                                   ;; (LOWER_ALIGN_MUTANT=size: a smaller one than the builder's left unsaid)
+                                   (when (and al (if (= "size" (System/getenv "LOWER_ALIGN_MUTANT")) (> (long al) (long own)) (not= (long al) (long own))))
+                                     {:c/alignas al})
                                    (when (:thread-local o) {:thread_local true}))]
                       (when (:section o) (when-not (#{"llvm.metadata"} (:section o)) nil))
                       [(list 'c/var (with-meta (:c info) (if (nil? init) (assoc (dissoc m :static) :extern true) (dissoc m :c/decl-attrs))))

@@ -382,6 +382,97 @@ the bridges only when nothing else matches; for an interface, Object's too.\n"
     (when (or (== a b) (not (.Equals_O__Z a b)) (!= (.HashCode__I a) (.HashCode__I b)))
       (.Error t "Method.equals, hashCode"))))
 
+;; java-bridges-1224: test.Cov, a class as j2g writes its table, by descriptor: the bridge get()Object before
+;; get()String; and test.MyDate, a class of ours extending jrt's hand-written Date, whose class file holds the bridge
+;; compareTo(Object)
+(go/type testCov (struct Object))
+(go/var testCov_class
+  (Define (addr (lit ClassInfo :Name "test.Cov" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                     :Go "arbace/jrt.testCov"
+                     :Methods (lit (slice MethodInfo)
+                                   (lit MethodInfo :Name "get" :Return Object_class :Modifiers (bit-or AccPublic AccBridge AccSynthetic)
+                                        :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (Intern "cov")))
+                                   (lit MethodInfo :Name "get" :Return String_class :Modifiers AccPublic
+                                        :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (Intern "cov"))))))))
+(go/type testMyDate (struct Date))
+(go/var testMyDate_class
+  (Define (addr (lit ClassInfo :Name "test.MyDate" :Kind KindClass :Modifiers AccPublic :Super Date_class
+                     :Go "arbace/jrt.testMyDate"))))
+
+(go/func TestDeclaredMethodCovariant
+  "TestDeclaredMethodCovariant: of the methods with one name and parameter list, getDeclaredMethod and getMethod answer
+the one whose return type is most specific (Class.searchMethods and getMethod, JDK 26), whatever their order in the
+table (test.Cov's). And the bridges of jrt's hand-written classes from java 26's class files: StringBuilder's
+append(char) and ForkJoinPool's submit(Callable), declared twice, one of them the bridge, which Method.invoke runs
+through to the covariant method; a subclass of Date inherits its compareTo(Object).\n"
+  [^{:tag (* testing/T)} t]
+  (range [_ m (lit (slice (* Method)) (.GetDeclaredMethod_String_Class1__Method testCov_class (Str "get") nil)
+                   (.GetMethod_String_Class1__Method testCov_class (Str "get") nil))]
+    (when (or (!= (.GetReturnType__Class m) String_class) (.IsBridge__Z m))
+      (.Errorf t "test.Cov, the bridge first in its table: %s" (.String (.ToString__String m)))))
+  (range [_ c (lit (slice (slice any))
+                   (lit (slice any) StringBuilder_class "append" Prim_char StringBuilder_class Appendable_class)
+                   (lit (slice any) ForkJoinPool_class "submit" Callable_class ForkJoinTask_class Future_class))]
+    (let [k (assert (* Class) (aget c 0))
+          n (assert string (aget c 1))
+          p (assert (* Class) (aget c 2))
+          want (assert (* Class) (aget c 3))
+          bret (assert (* Class) (aget c 4))
+          what (+ (.-Name (.-info k)) "." n)]
+      (range [_ m (lit (slice (* Method)) (.GetMethod_String_Class1__Method k (Str n) (classArgs p))
+                       (.GetDeclaredMethod_String_Class1__Method k (Str n) (classArgs p)))]
+        (when (or (!= (.GetReturnType__Class m) want) (.IsBridge__Z m) (.IsSynthetic__Z m))
+          (.Errorf t "%s: getMethod or getDeclaredMethod answers %s" what (.String (.ToString__String m)))))
+      (let [found ""]
+        (range [_ x (.-A (.GetDeclaredMethods__Method1 k))]
+          (let [m (assert (* Method) x)]
+            (when (and (== (.String (.GetName__String m)) n) (== (len (.-params m)) 1) (== (aget (.-params m) 0) p))
+              (set! found (+ found " " (.-Name (.-info (.GetReturnType__Class m))) ":"
+                             (strconv/FormatBool (.IsBridge__Z m)) ":" (strconv/FormatInt (conv int64 (.GetModifiers__I m)) 16))))))
+        (when [w (+ " " (.-Name (.-info want)) ":false:1 " (.-Name (.-info bret)) ":true:1041")] (!= found w)
+          (.Errorf t "%s: getDeclaredMethods lists%s, java 26%s" what found w)))))
+  ;; Method.invoke on StringBuilder's bridge append(char)Appendable runs append(char)StringBuilder
+  (let [sb (StringBuilder_New)
+        ^{:tag (* Method)} b nil]
+    (range [_ x (.-A (.GetDeclaredMethods__Method1 StringBuilder_class))]
+      (let [m (assert (* Method) x)]
+        (when (and (== (.String (.GetName__String m)) "append") (.IsBridge__Z m) (== (len (.-params m)) 1)
+                   (== (aget (.-params m) 0) Prim_char))
+          (set! b m))))
+    (if (== b nil)
+      (.Error t "StringBuilder: no bridge append(char)")
+      (let [r (.Invoke_O_O1__O b sb (objArgs (Character_ValueOf_C__Character \x)))]
+        (when (or (!= r (any sb)) (!= (.String (.ToString__String sb)) "x"))
+          (.Errorf t "invoke of the bridge append(char): %s" (.String (.ToString__String sb)))))))
+  ;; getMethods of a class of ours extending Date: Date's compareTo(Date) and its bridge compareTo(Object)
+  (let [ks (strings/Fields (methodKeys testMyDate_class))
+        ^{:tag (slice string)} cs nil]
+    (range [_ k ks]
+      (when (strings/Contains k ".compareTo(")
+        (set! cs (append cs k))))
+    (when [got (strings/Join cs " ")] (!= got "java.util.Date.compareTo(java.lang.Object)int java.util.Date.compareTo(java.util.Date)int")
+      (.Errorf t "getMethods(test.MyDate)'s compareTo: %s" got))
+    (let [m (.GetMethod_String_Class1__Method testMyDate_class (Str "compareTo") (classArgs Object_class))]
+      (when (or (not (.IsBridge__Z m)) (!= (.GetDeclaringClass__Class m) Date_class))
+        (.Errorf t "getMethod(test.MyDate, compareTo(Object)): %s" (.String (.ToString__String m)))))))
+
+;; java-bridges-1224 (aa590's Br.P0): an enum of ours, whose getMethod compareTo(Object) is Enum's bridge
+(go/type testP0 (struct Enum))
+(go/var testP0_class
+  (Define (addr (lit ClassInfo :Name "test.P0" :Kind KindEnum :Modifiers (bit-or AccPublic AccFinal AccEnum)
+                     :Super Enum_class :Go "arbace/jrt.testP0"))))
+
+(go/func TestEnumBridgeLookup
+  "TestEnumBridgeLookup: P0.class.getMethod(\"compareTo\", Object.class) is Enum's bridge, as java 26 answers (Br's
+P0refl: public int java.lang.Enum.compareTo(java.lang.Object)), not Comparable's abstract method: of the two of one
+name, parameters and return, getMethods keeps the class's over the interface's.\n"
+  [^{:tag (* testing/T)} t]
+  (let [m (.GetMethod_String_Class1__Method testP0_class (Str "compareTo") (classArgs Object_class))]
+    (when [got (.String (.ToString__String m))] (!= got "public int java.lang.Enum.compareTo(java.lang.Object)")
+      (.Errorf t "getMethod(test.P0, compareTo(Object)): %s, java 26 public int java.lang.Enum.compareTo(java.lang.Object)" got))
+    (when (not (.IsBridge__Z m))
+      (.Error t "getMethod(test.P0, compareTo(Object)) is no bridge"))))
+
 (go/func TestReflectInvoke [^{:tag (* testing/T)} t]
   (let [sq (testSquare_New_D 3.0)
         cases (lit (slice (struct ^string name ^{:tag (func [] [any])} f ^string want))
@@ -767,6 +858,7 @@ want of that kind matches the bare class.\n"
     (case ["set int null"] (Array_Set_O_I_O__V (NewIntArray 3) 0 nil) (return nil))
     (case ["set int short"] (let [a (NewIntArray 3)] (Array_Set_O_I_O__V a 0 (Short_ValueOf_S__Short 5)) (return (vecText a))))
     (case ["set int long"] (Array_Set_O_I_O__V (NewIntArray 3) 0 (Long_ValueOf_J__Long 5)) (return nil))
+    (case ["set int str"] (Array_Set_O_I_O__V (NewIntArray 3) 0 (Str "x")) (return nil))
     (case ["set int oob mismatch"] (Array_Set_O_I_O__V (NewIntArray 3) 5 (Str "x")) (return nil))
     (case ["set str oob mismatch"] (Array_Set_O_I_O__V (NewRefArray String_class 3) 5 (Long_ValueOf_J__Long 1)) (return nil))
     (case ["set str mismatch"] (Array_Set_O_I_O__V (NewRefArray String_class 3) 0 (Long_ValueOf_J__Long 1)) (return nil))
@@ -1537,3 +1629,95 @@ never routed.\n"
                     o 7 "the class's own")
       (testCheck801 t "InvokeTypedJ0 of C.size" "a C" (fn ^int64 [^any x] (Compiler_Evaluator_InvokeTypedJ0_Method_O__J_native mc x))
                     o 7 "the class's own"))))
+
+;; ---------------------------------------------------------------------------------------
+;; getMethod among two unrelated interfaces' defaults of one signature (window-getmethod-1224; jvm-handle-link-1224's
+;; SlR4, java 26's answer the first, test.GmA's: PublicMethods.MethodList.getMostSpecific replaces only on a return type
+;; more specific, not an equal one):
+;;
+;;   public interface GmA { default String dm() { return "A"; } }
+;;   public interface GmB { default String dm() { return "B"; } }
+;;   public class GmC implements GmA, GmB { }   // javac refuses it (two defaults of dm), a class file holds it
+
+(go/type testGmA (interface Object_I (Is_testGmA [])))
+(go/type testGmB (interface Object_I (Is_testGmB [])))
+(go/var testGmA_class
+  (Define (addr (lit ClassInfo :Name "test.GmA" :Kind KindInterface
+                     :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.testGmA"))))
+(go/var testGmB_class
+  (Define (addr (lit ClassInfo :Name "test.GmB" :Kind KindInterface
+                     :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Go "arbace/jrt.testGmB"))))
+(go/type testGmC (struct Object))
+(go/var testGmC_class
+  (Define (addr (lit ClassInfo :Name "test.GmC" :Kind KindClass :Modifiers AccPublic
+                     :Super Object_class :Interfaces (lit (slice (* Class)) testGmA_class testGmB_class)
+                     :Go "arbace/jrt.testGmC"))))
+
+(go/func init []
+  (set! (.-Methods (.Info testGmA_class))
+        (lit (slice MethodInfo)
+             (lit MethodInfo :Name "dm" :Return String_class :Modifiers AccPublic
+                  :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (Intern "A")))))
+  (set! (.-Methods (.Info testGmB_class))
+        (lit (slice MethodInfo)
+             (lit MethodInfo :Name "dm" :Return String_class :Modifiers AccPublic
+                  :Invoke (fn ^any [^any this ^{:tag (slice any)} args] (Intern "B"))))))
+
+(go/func TestGetMethodFirstOfEqual [^{:tag (* testing/T)} t]
+  ;; getMethods lists both (unrelated interfaces' are kept), GmA's first
+  (let [want "test.GmA.dm()java.lang.String test.GmB.dm()java.lang.String"]
+    (when [got (methodKeys testGmC_class)] (not (strings/Contains got want))
+      (.Errorf t "getMethods(GmC): got %s" got)))
+  (when [got (.String (.ToString__String (.GetMethod_String_Class1__Method testGmC_class (Str "dm") nil)))]
+        (!= got "public default java.lang.String test.GmA.dm()")
+    (.Errorf t "getMethod(dm) on GmC: %s, want GmA's (the first of an equal return type)" got)))
+
+;; SelectDefault (clj-jvm-match-1224): an interface's method that an object of a class made at run time inherits, JVMS 5.4.6.
+
+(go/func TestSelectDefault
+  "TestSelectDefault: A and A2 declare m with a body, B extends A declares it again without one, A3 extends A with one, M has
+none; what each class's object selects, and HotSpot's texts (test/j2g/fixtures/java/FxSelect.out has the JVM's own). The
+negative control is each row's own: no two of the errors' texts are alike.\n"
+  [^{:tag (* testing/T)} t]
+  (let [iface (fn ^{:tag (* Class)} [^string name & ^{:tag (slice (* Class))} supers]
+                (return (Define (addr (lit ClassInfo :Name (+ "test.sel." name) :Kind KindInterface
+                                           :Modifiers (bit-or AccPublic AccInterface AccAbstract) :Interfaces supers :Go (+ "test.sel." name))))))
+        a (iface "A") a2 (iface "A2") b (iface "B" a) a3 (iface "A3" a) m (iface "M")
+        decls (lit (slice (* Class)) a a2 a3 b m)
+        call (fn ^string [^{:tag (* Class)} super & ^{:tag (slice (* Class))} is]
+               (let [c (DefineDynamic (addr (lit ClassInfo :Name "test.sel.C" :Kind KindClass :Modifiers AccPublic :Super super :Interfaces is :Go "test.sel.C")))
+                     o (addr (lit testDyn765 :cls c :ifaces (make (map (* Class) bool))))
+                     ^string r ""]
+                 (range [_ d decls]
+                   (when (.IsAssignableFrom_Class__Z d c)
+                     (aset (.-ifaces o) d true)))
+                 ((fn []
+                    (defer ((fn []
+                              (let [e (recover)]
+                                (when (!= e nil)
+                                  (set! r (.String (.ToString__String (assert Throwable_I e)))))))))
+                    (let [i (SelectDefault o c "m" "()V" 3 decls)]
+                      (set! r "none")
+                      (when (>= i 0)
+                        (set! r (.-Name (.Info (aget decls i))))))))
+                 (return r)))
+        want (fn [^string what ^string got ^string w]
+               (when (!= got w)
+                 (.Errorf t "%s: %q, not %q" what got w)))
+        again "java.lang.AbstractMethodError: Method test/sel/C.m()V is abstract"
+        two "java.lang.IncompatibleClassChangeError: Conflicting default methods:"]
+    (want "A" (call Object_class a) "test.sel.A")
+    (want "M" (call Object_class m) "none")
+    (want "A M" (call Object_class a m) "test.sel.A")
+    (want "B" (call Object_class b) again)
+    (want "A B" (call Object_class a b) again)
+    (want "B A2" (call Object_class b a2) "test.sel.A2")
+    (want "B A3" (call Object_class b a3) "test.sel.A3")
+    (want "A3 A" (call Object_class a3 a) "test.sel.A3")
+    (want "A A2" (call Object_class a a2) (+ two " test/sel/A.m test/sel/A2.m"))
+    (want "A2 A3" (call Object_class a2 a3) (+ two " test/sel/A2.m test/sel/A3.m test/sel/A.m"))
+    (want "a superclass's A2, then A"
+          (call (DefineDynamic (addr (lit ClassInfo :Name "test.sel.S" :Kind KindClass :Modifiers AccPublic :Super Object_class
+                                          :Interfaces (lit (slice (* Class)) a2) :Go "test.sel.S")))
+                a)
+          (+ two " test/sel/A2.m test/sel/A.m"))))

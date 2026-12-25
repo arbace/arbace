@@ -5150,3 +5150,82 @@ name the module declares twice, fields of two types among them but for Duplicate
 a variable bound twice by one match's or one statement's patterns, puns and wildcards among them, by two statements of a parallel
 comprehension's branches (GHC-81232), by two statements of one `rec` or `mdo`, or by one `let`, `where` or instance (GHC-10498); a definition in an instance that is no
 method of its class (GHC-54721).
+
+**Extensions taken and not followed** (haskell-words-1224; rows `test/haskell/eval/front/`, their answers GHC 9.14.1's, and `managed-diff host haskell`'s r84 to
+r87). RebindableSyntax: a literal, its pattern, n+k, a minus and an `if` stand for the `fromInteger`, `fromRational`, `fromString`, `negate`, `(==)`, `(>=)`, `(-)`
+and `ifThenElse` in scope, as `do`'s operators did; one not in scope is an error (GHC-76037), and a conversion that is the standard one keeps the short cuts
+(`ol_rebindable`). NoMonomorphismRestriction: a binding without arguments or signature is general, a pattern's
+variables too; a banged pattern whose group takes dictionaries is not forced, as GHC's. Not refused: a pattern binding whose one variable's constraint
+another variable leaves ambiguous, `(p, q) = (\x -> x + 1, show)` (GHC-39999). Strict implies StrictData. A `-0.0` lexed as one literal is
+`negate 0.0` (it was negated twice). OverloadedLists under RebindableSyntax is refused by name (it gave plain lists). OverloadedStrings: a literal's type
+left open defaults to `String` after `Integer` and `Double`, unless a `default` declaration names the types (haskell-ostr-1224; r88 to r90, `StringDefaults`).
+
+**A wanted that a binding's givens solve in part** (haskell-join-1224; row `GivenParts`): `k :: Show a => a -> String; k a = show (a, 1)` was refused, the whole
+`Show (a, ?t)` deferred to where `Show a` is not given. It is reduced by its instance now, as GHC does, and only `Show ?t` is deferred (`split-by-givens!`);
+a wanted of which no part needs a given is deferred whole, as before.
+
+**Type applications take the binders as written** (haskell-join-1224; row `TypeArguments`): `h :: forall a b. (Show b, Read b) => String -> String` applied `@Int
+@Double` gave Int to `b`, since `a` occurs in no type (`h "2"` printed 2, GHC 2.0), in silence; `forall k (a :: k).` lost its `k`, and `forall {a} b.` took an
+argument for `a`. A signature's type carries what its explicit forall says of each binder (`sig-type`'s `:spec`); the elaborator and the kind check (haskell-kinds-2-1224)
+read it. An imported name's type has no such mark: a binder it does not use is skipped there, as before.
+
+**A local binding's type waits for the outside** (haskell-locals-1224; row `LocalGADT`, `managed-diff host haskell`'s r95 to r97). In a signed binding,
+`let go = case e of I n -> n; B b -> b in go` was refused, "cannot unify Bool with Int": the first branch bound go's type to Int. A meta made outside a pattern that
+gives an equality is GHC's untouchable there now: the equality on it waits (`*implic-eqs*`) until the binding ends, when the outside has fixed it, and the waiting
+meta is not generalised (MonoLocalBinds). Still taken where GHC refuses, as before: an equality the outside never fixes is bound when the module ends, so
+`show (case e of I n -> n)` passes (two branches that differ are refused); an existential that escapes, `let go = case s of S x -> x in 1` or `in show go`.
+
+**Right programs refused, looked for on purpose** (haskell-right-1224). 80 small programs in the style people write, each taken by GHC 9.14.1 first (its -O0 run
+the answer), then by the front: what was refused or ran otherwise, cured in the front. Rows in `eval/front`; `managed-diff host haskell`'s r98 to r114 are the refusals beside.
+
+- *coerce where nothing says a side's type* (`CoerceDefaults`): `print (coerce (Pair (Sum 1) 'c') :: Pair Int Char)` took the literal for an Integer and showed it as an
+  Int: **a wrong run**. A representational equality left at the module's end makes its sides one, before the classes' defaulting (defaultEquality); a wanted deferred
+  from a binding keeps the binding's givens for it (`:dgivens`), so `sd xs = coerce (ins (coerce xs))` finds its `Ord a`.
+- *`Refl` as an argument* (`EqualityGiven`): `castWith Refl 'x'` passed the library's worker, a function of the coercion: **a dead run**; and `f :: (a ~ [b], Show b) => ..`
+  ran out of stack in the occurs check, since the given makes a's rewriting mention itself by way of b (`occurs-in`).
+  The newtypes whose constructors are in scope are opened before a variable is made the other side (`CoerceOpens`, a1dc): `coerce (Sum 3) + 1` is 4, not `Sum {getSum = 4}`.
+- *A pattern's dictionary is its alternative's* (`DictScope`, r108 to r110): the module's list of them had no scopes, so `case (foo :: Dict (Show Bool)) of Dict -> ..` gave foo its own
+  pattern's dictionary: **a dead run**, and a wrong program taken. A wanted carries the scope it was made in and its number; a given solves it from a scope around it, made before.
+  A lazy pattern gives none (r111, GHC's *Hopping the LIE in lazy patterns*).
+- *A lazy pattern after another* (`LazyDict`): `g Dict ~(show -> s) = s` and `f h ~(h -> a, b)` were **dead runs**, older than the branch: what its variables select kept the names of
+  the variables bound before it, which the match had renamed.
+- *Roles of imported types* (`ImportedRoles`; lib-check of ghc-internal found it, at ConstPtr): the own interfaces wrote `representational` for every parameter, so an own module's phantom was
+  refused above it and its nominal lost; they write the inferred or annotated roles now. GHC's roles count the invisible kind arguments, which were not taken
+  off: `coerce (Proxy :: Proxy Int) :: Proxy Bool` was refused, since the week's check of Coercible (8e680d69d6). `coerce (Proxy :: Proxy Int) :: Proxy Maybe` is refused by the kinds (r113).
+- *Roles in GADT syntax* (`GadtRoles`, r112; a1dc): inferred too. A parameter that a constructor's result or an equality fixes is nominal: `coerce GI :: G Age` was taken.
+- *Roles under a primitive* (`ImportedRoles`' Act and Co, r114; found by comparing the own interfaces' roles with GHC's over ghc-internal): State#'s and MutVar#'s were not read, so
+  `newtype ST s a` was written phantom in both. They are read; a parameter under a type whose roles are not known is written nil, in its place. Coercible's arguments are representational. The own
+  interface of GHC.Internal.Types wrote its unboxed tuples' roles without their kind arguments', which the reader takes off: ST's second role was lost in the library's
+  own pool. Shown there only (lib-check --ifaces own of Types, ST and IO.Encoding.Types: ST [nominal representational]), no fixture has it.
+- *Dictionaries that need themselves* (`RecursiveShow`): `print (Roll [Ret 1])`, `Show (f (Free f a)) => Show (Free f a)`, **never ended**: an instance's context reduced
+  under a meta came round to its own predicate. It is the dictionary being made, bound by a letrec, as a closed one was already.
+- *The type of a poly-kinded type* (`KindArguments`): `typeRep` of an own one died: `KindRepVar`'s strict field is unpacked through a synonym (`KindBndr`), and its wrapper was not
+  called. `nm @_ @f`, `MkT @_ @Maybe`: the kind variables a class's or type's parameters, or its standalone signature, are written with are specified, and take an
+  argument, which is compared with the kind it names.
+- *Types by kind* (`KindedSynonyms`): `3 <=? 9` was never expanded (three parameters, two arguments); the imported instances of `Compare` were chosen without their kinds, Char's first.
+- *Constraints that are variables or tuples* (`GivenVariable`): `Some c`, `Dict (Show a, Eq a)`, a constraint synonym in a constructor's context.
+- `RecordUpdateTypes`, `UpdatePhantom` (an update that changes the type), `AssocDefaults` (an associated type's default; an imported class's is not looked at), `EmptyDeriving`, `GadtDeriving` (deriving for GADT
+  syntax and for the parameters of a kind signature), `PunsInLet`, `GadtSynonyms` (a synonym without a signature over a GADT constructor provides its equalities),
+  `ImpredicativeLook` (a variable's polytype met before a lambda beside it is checked), `RecordDot` (`OverloadedRecordDot`, by the type's own fields: `GHC.Records` has no recorded interface,
+  so a `HasField` of the program's own is not possible).
+- *The runner* (`bin/hsi stdio`, `test/haskell/stdio/`): `hsi run` held a program's stdout in a buffer of its own, 64 KiB or to the end, so `hFlush`, LineBuffering and
+  NoBuffering did nothing: **a prompt was never seen before its answer was read**, and stdout stood after stderr in one pipe. It is written as the program's handles write it, `hsi repl`'s
+  too. `isatty` was always no: a terminal's stdout is now line buffered by itself, `hSetEcho` works, and what a program set is put back at its end.
+- *Left:* `proc` (Arrows) and a required type argument (`forall a ->`) are refused by their names; a program that imports a module of base without a recorded interface.
+
+**Right programs the new checks refused** (haskell-join-1224). lib-check on ghc-internal at 6fd71b32b9 found six modules worse than their record: Data.Type.Ord,
+Data.Dynamic, Data.Typeable, Data.Typeable.Internal, Generics, TypeError; small right programs beside GHC found more of the same kind. Rows: DataFamilyKinds,
+FamilyKinds, InstanceKinds, InstanceSigs, KindFixes, KindOfIndex, SameFieldForall; r94 is a conflict that stays refused.
+
+- *Kinds are arguments, and unwritten.* `Compare (a :: Natural) b` and `Compare (a :: Symbol) b` were a conflict, two such instances of a class one too. Two equations
+  of a family are compared when its declaration shows that no kind can vary, else only when every argument's kind is known in both and equal (`check-fam-insts!`, once
+  the module's kinds are inferred). The choice looks at the kinds written on a variable too, for a family's equation, an instance and a functional dependency
+  (`kinds-fit`): before the checks, the first equation was taken for any kind, in silence. Where the kinds are not known and the equations differ in them, the
+  application is stuck.
+- *A GADT match without a signature* is judged only in a binding that has none, and not where the index is a kind: there a meta can stay open because the elaborator
+  does not know a kind.
+- *Ambiguity*: a variable's kind is fixed with it (`fromSing :: Sing (a :: k) -> DemoteRep k`); a type with an `Unsatisfiable` constraint is not judged.
+- Bound names do not count when two types are compared (one field in two constructors, an instance signature); an instance signature's type families are reduced.
+- `type family Res :: k` and `data W :: k -> Type`: the result kind's variables are in scope, and the kind check reads a data declaration's result kind.
+
+lib-check has closures for ghc-internal alone: these checks have met no other package's modules.

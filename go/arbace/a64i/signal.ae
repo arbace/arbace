@@ -21,9 +21,10 @@
 ;; EINTR whatever SA_RESTART says, an untimed futex wait, a read and an eventfd read are restarted after a handler with SA_RESTART (pc
 ;; back at the svc, x0 its first argument), else EINTR, and restarted at once when no handler runs. (Before, the comment here called
 ;; the wait to its end "a delay, which Linux allows": wrong for a wait with no timeout, which never ends: review 612 F2.)
-;; Not modelled: the real-time signals' queue (one pending each), SVE, SME and the extra context records.
+;; Not modelled: SVE, SME and the extra context records (the real-time signals queue each sending since crt-dirfd-1225: rtq).
 (go/const "Linux's arm64 numbers of the signal frame: sa_flags, the frame's size and offsets, the records' magics, si_codes.\n"
   ^{:line 26} [^{:tag uint64 :val 4} saSiginfo 4]
+  [^{:tag uint64 :val 2} saNocldwait 2]
   ^{:line 27} [^{:tag uint64 :val 134217728} saOnstack 0x08000000]
   ^{:line 28} [^{:tag uint64 :val 67108864} saRestorer 0x04000000]
   ^{:line 29} [^{:tag uint64 :val 1073741824} saNodefer 0x40000000]
@@ -39,7 +40,7 @@
   ^{:line 39} [^{:val 139} sysRtSigreturn 139])
 
 
-(go/type sigInfo "sigInfo is a pending signal's siginfo: si_code and the sender's pid and uid (kill, tkill, tgkill).\n" (struct ^int32 code ^int32 pid ^uint32 uid))
+(go/type sigInfo "sigInfo is a pending signal's siginfo: si_code and the sender's pid and uid (kill, tkill, tgkill), a child's si_status (SIGCHLD's).\n" (struct ^int32 code ^int32 pid ^uint32 uid ^int32 status))
 
 
 
@@ -136,22 +137,16 @@
     (.ClearInterrupt (.-Sys (.-K c)) (.-task c)))
 
   (defer (^{:go/end 142} (fn []
+        ;; rt_sigsuspend's mask back when no handler's frame took it (a64i-signals-1225)
+        (when (.-suspended c)
+          (set! (values (.-SigMask c) (.-suspended c)) (values (.-suspMask c) false)))
             ;; an interrupted call whose signals were all ignored, or ended the process: restarted, as Linux restarts it
         (when (and (.-restart c) (not (.-Done c)))
           (.restartCall c (.-restartX0 c))))))
 
   (while (and (not (.-Done c)) (!= (bit-and-not (.-Pending c) (.-SigMask c)) 0))
-    (let [d (bit-and-not (.-Pending c) (.-SigMask c))
-        ^{:line 145 :tag int} sig 0]
-      (for [s 1] (<= s 64) (inc! s)
-        (when (and (!= (bit-and d (sigBit s)) 0) (syncSig s))
-          (set! sig s)
-          (break)))
-
-      (when (== sig 0)
-        (set! sig (+ (bits/TrailingZeros64 d) 1)))
-
-      (set! (.-Pending c) bit-and-not (sigBit sig))
+    (let [sig (.nextSig c (bit-and-not (.-Pending c) (.-SigMask c)))
+          info (.take c sig)]
       (let [act (.handler c sig)]
         (cond
           (or (== (aget act 0) 1) ^:go/paren (and (== (aget act 0) 0) (defaultIgnored sig))) (do
@@ -162,15 +157,41 @@
           (== (aget act 0) 0)
           (.raise c sig (fmt/Sprintf ":signal %d" sig)) :else
 
-          (.deliver c sig (aget (.-pendInfo c) sig) 0 0 0 0))))))
+          (.deliver c sig info 0 0 0 0))))))
+
+
+(go/method nextSig "nextSig is the signal of d (pending, bit sig-1) Linux's dequeue_signal takes first: a synchronous one, then the lowest of the
+thread's own (tkill's, tgkill's), then the lowest of the process's (crt-dirfd-1225: the lowest of all).
+" ^int [^{:tag (* CPU)} c ^uint64 d]
+  (for [s 1] (<= s 64) (inc! s)
+    (when (and (!= (bit-and d (sigBit s)) 0) (syncSig s))
+      (return s)))
+  (for [s 1] (<= s 64) (inc! s)
+    (when (and (!= (bit-and d (sigBit s)) 0) (== (.-code (aget (.-pendInfo c) s)) -6))
+      (return s)))
+  (+ (bits/TrailingZeros64 d) 1))
+
+
+(go/method take "take takes sig's pending siginfo: a real-time signal's next sending queued behind it (rtq) then pending in its place, as Linux
+queues each (crt-dirfd-1225: one was kept).
+" ^sigInfo [^{:tag (* CPU)} c ^int sig]
+  (let [i (aget (.-pendInfo c) sig)]
+    (if [q (aget (.-rtq c) sig)] (> (len q) 0)
+      (do
+        (aset (.-pendInfo c) sig (aget q 0))
+        (aset (.-rtq c) sig (subslice q 1)))
+      (set! (.-Pending c) bit-and-not (sigBit sig)))
+    i))
 
 
 ^{:go/end 280} (go/method deliver "deliver builds the signal's frame and starts its handler (Linux's setup_rt_frame and setup_return on arm64); a frame that\ncannot be written ends the process with SIGSEGV (Linux's force_sigsegv).\n" [^{:tag (* CPU)} c ^int sig ^sigInfo info ^uint64 addr ^uint64 fa ^uint64 esr ^uint64 btype]
   (let [act (.handler c sig)
-      ^{:line 170} flags (aget act 1)]
+      ^{:line 170} flags (aget act 1)
+      at (.-PC c)]
     ;; RV7 (review 612 F2): the system call the signal interrupted, restarted after the handler (SA_RESTART) or -EINTR
     (when (.-restart c)
-      (if (!= (bit-and flags saRestart) 0)
+      (set! at - 4) ; the svc's own address, where Linux's arm64 do_signal stops for the signal before the restart's end (a64i-signals-1225)
+      (if (and (!= (bit-and flags saRestart) 0) (not (.-nohand c)))
         (.restartCall c (.-restartX0 c)) (do
 
           (set! (.-restart c) false)
@@ -201,14 +222,15 @@
             (w 16 8 addr) (do
 
               (w 16 4 (conv uint64 (conv uint32 (.-pid info))))
-              (w 20 4 (conv uint64 (.-uid info))))))
+              (w 20 4 (conv uint64 (.-uid info)))
+              (w 24 4 (conv uint64 (conv uint32 (.-status info)))))))
 
         (w ucOff 8 0) ; uc_flags
         (w (+ ucOff 8) 8 0) ; uc_link
         (w (+ ucOff 16) 8 (.-AltSP c)) ; uc_stack: ss_sp, ss_flags (the flags sigaltstack was given), ss_size
         (w (+ ucOff 24) 4 (.-AltFlags c))
         (w (+ ucOff 32) 8 (.-AltSize c))
-        (w (+ ucOff 40) 8 (.-SigMask c))
+        (w (+ ucOff 40) 8 (.frameMask c))
         (w mcOff 8 fa)
         (for [i 0] (< i 31) (inc! i)
           (w (+ mcOff 8 (conv uint64 (* 8 i))) 8 (aget (.-X c) i)))
@@ -251,7 +273,7 @@
             (when strace
               (fmt/Fprintf os/Stderr "a64i: [%d] signal %d delivered at %#x to %#x (frame %#x)\n" (.tid c) sig (.-PC c) (aget act 0) frame))
 
-            (set! (.-Delivered c) (append (.-Delivered c) (lit Delivery sig (.-PC c) frame esrAt)))))
+            (set! (.-Delivered c) (append (.-Delivered c) (lit Delivery sig at frame esrAt)))))
 
         (aset (.-X c) 0 (conv uint64 sig))
         (when (!= (bit-and flags saSiginfo) 0)

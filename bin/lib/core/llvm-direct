@@ -22,7 +22,7 @@
 set -uo pipefail
 # the controls' mutant is set only by the control loop below, for its own runs (820's review, L2): an exported one never reaches
 # the corpus's emission or the fixtures'
-unset DIRECT_EH_MUTANT DIRECT_BAR_KNOWN DIRECT_BAR_WHOLE
+unset LOWER_ALIGN_MUTANT DIRECT_EH_MUTANT DIRECT_BAR_KNOWN DIRECT_BAR_WHOLE
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
@@ -181,6 +181,9 @@ fx867="$fx867 llvm-fp80-edge"
 # c-va-align-1224: variadic arguments aligned at 16 bytes or more, each at the next multiple of it, on all three: llvm-va-align-ok.ll (none
 # padded), llvm-va-align.ll (one after an int, refused by name before) and llvm-va-arg-align.ll (the va_arg instruction, a byval aligned at 32)
 fx867="$fx867 llvm-va-align-ok llvm-va-align llvm-va-arg-align llvm-va-float"
+# c-align16-1224: llvm-align.ll (globals whose `align` is under or over what C's builder gives by the size, and globals that state
+# none), on all three; its `align` lines, llc's, held below (fx_align)
+fx867="$fx867 llvm-align"
 # llvm-silent-1224 (R1, R2): llvm-prefix.ll (prefix data) and llvm-bundle.ll (clang.arc.attachedcall), which both roads had taken
 # dropping them, refused by name: direct/prefix and direct/bundle, and by the composed path's lowering prefix and bundle; its
 # review's F1: llvm-bundle-kcfi.ll (kcfi, which traps on a mismatch), refused bundle on both
@@ -224,7 +227,38 @@ for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867; do
   fx_run $f ci "$flat_exe" --nodes "$fx/nodes/$f.nodes" || rc=1
   fx_run $f eval "$flat_exe" "$fx/nodes/$f.core" || rc=1
 done
-for f in llvm-wide $ehfx $fx833 llvm-va llvm-misc llvm-dl32 llvm-init-array llvm-bitcast-const llvm-fp80-nan llvm-fp-spell llvm-fp-float-dec llvm-dl-neutral llvm-sext-va llvm-hex llvm-bundle-ok llvm-fp80-classify llvm-fp80-edge llvm-va-align-ok llvm-va-align llvm-va-arg-align llvm-va-float; do fx_run $f composed "$flat_exe" --nodes "$fx/composed/$f.nodes" || rc=1; done
+for f in llvm-wide $ehfx $fx833 llvm-va llvm-misc llvm-dl32 llvm-init-array llvm-bitcast-const llvm-fp80-nan llvm-fp-spell llvm-fp-float-dec llvm-dl-neutral llvm-sext-va llvm-hex llvm-bundle-ok llvm-fp80-classify llvm-fp80-edge llvm-align llvm-va-align-ok llvm-va-align llvm-va-arg-align llvm-va-float; do fx_run $f composed "$flat_exe" --nodes "$fx/composed/$f.nodes" || rc=1; done
+# fx_align DIR: the globals of llvm-align.ll whose alignment in the direct fragment is not its `align` line's (the bar holds the
+# composed path's objects to the direct one's), each named; status 0 when there are none and every line was compared
+fx_align() {
+  cat > "$1/align.clj" <<EOC
+(require 'arbace.kernel 'arbace.kernel.llvm)
+(let [al (into {} (for [o (:objs (arbace.kernel.llvm/fragment-lower (arbace.kernel/read-unit (slurp "$1/units/llvm-align.frag.core"))))] [(:k o) (:align o)]))]
+  (doseq [[k a] (sort-by pr-str al)] (when (string? k) (println (str "align " k " " a)))))
+EOC
+  (cd "$root" && arbace_tool -p "$root/test" "$1/align.clj" 2> "$1/align.err" | grep '^align ' | sort) > "$1/align.got"
+  sed -n 's/^; align /align /p' "$root/test/core/kernel/llvm-align.ll" | sort > "$1/align.want"
+  [ -s "$1/align.want" ] && [ -s "$1/align.got" ] || { echo "no alignments read"; return 1; }
+  comm -13 "$1/align.want" "$1/align.got" | tr '\n' ';'
+  cmp -s "$1/align.want" "$1/align.got"
+}
+if out=$(fx_align "$fx"); then echo "   ok   the fixture llvm-align.ll: $(wc -l < "$fx/align.want") globals aligned as llc aligns them"
+else echo "   FAIL the fixture llvm-align.ll: not llc's alignments: $out"; rc=1; fi
+# its controls (LOWER_ALIGN_MUTANT): size, a smaller alignment than C's builder's left unsaid by the lowering, which the bar refuses;
+# preferred, no 16 past 128 bits and no preferred alignment on either road, which only the `align` lines show
+for mu in size preferred; do
+  mx=$lw/align-$mu; mkdir -p "$mx"; printf 'llvm-align\t%s\n' "$root/test/core/kernel/llvm-align.ll" > "$mx/list.tsv"
+  (cd "$root" && LOWER_ALIGN_MUTANT=$mu arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$mx" "$mx/list.tsv" 1) > "$mx/direct.log" 2>&1
+  bp=$(awk -F'\t' '$1 == "llvm-align" && $2 == "pass" { print $4 }' "$mx/direct.tsv" 2>/dev/null)
+  if [ -z "$bp" ]; then echo "   FAIL the control align-$mu on llvm-align.ll: not emitted ($(grep -v warning "$mx/direct.log" | tail -1 | cut -c1-120))"; rc=1
+  elif [ $mu = size ]; then
+    case $bp in *'object "c40": align 1 / 32'*) echo "   ok   the control align-size on llvm-align.ll: rejected by the bar ($(cut -c1-80 <<< "$bp"))" ;;
+      *) echo "   FAIL the control align-size on llvm-align.ll: the bar has $(cut -c1-120 <<< "$bp")"; rc=1 ;; esac
+  elif out=$(fx_align "$mx"); then echo "   FAIL the control align-$mu on llvm-align.ll: llc's alignments all the same"; rc=1
+  else case $out in *"align n40 1;"*) echo "   ok   the control align-$mu on llvm-align.ll: rejected ($out)" ;;
+         *) echo "   FAIL the control align-$mu on llvm-align.ll: $out"; rc=1 ;; esac
+  fi
+done
 for f in llvm-dl32-ptr llvm-dl-index32 llvm-dl-index-last llvm-dl-index-as1 llvm-as270-gep llvm-as270-load llvm-as270-attr $dlsil; do  # llvm-dl-index32.ll since llvm-direct-real-1223 (a300's D2): an index width of 32 bits;
   # llvm-dl-index-last.ll (D2a: the last of two specs) and llvm-dl-index-as1.ll (D2c: address space 1's, a gep there) since its review;
   # llvm-as270-gep.ll and llvm-as270-load.ll (a reader's AS1: address space 270's 32-bit pointers, clang's own layout) since its

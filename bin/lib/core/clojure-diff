@@ -1,5 +1,5 @@
 #!/bin/bash
-# bin/core-kernel clojure-diff [--seeds LO HI | --more LO HI [--family F] | --record | --shrink ROAD,ROAD DIR NAME ...] [--roads ROAD,...] [--jvm] [--keep DIR]: random Clojure
+# bin/core-kernel clojure-diff [--seeds LO HI | --more LO HI [--family F] | --record | --programs DIR [NAME ...] | --shrink ROAD,ROAD DIR NAME ...] [--roads ROAD,...] [--jvm] [--keep DIR]: random Clojure
 # programs over every road Arbace has for Clojure on the tools' host, their answers held to each other and to the frozen JVM Arbace's
 # (doc/core/SPEC.md §33.15). The roads: eval (the executable's evaluator), core (the core's evaluator over the lowered unit), c2j and emit (the
 # Java forms of c2j and of the core's emitter, run by the interpreter of the Java forms: no j2g, no Go build).
@@ -9,6 +9,8 @@
 #                      hand only. About 15 s a program on the four roads; --roads eval --jvm: 0.4 s
 #   --more LO HI       the same of the second set (cdiff/gen2.ae, §33.16): protocols, lazy sequences, transients, bindings, ...; --family F: of one
 #   --record           the kept programs' lines from the frozen jar (by hand, Java 26)
+#   --programs DIR [NAME ...]  the programs of DIR (test/core/clojure/cdiff/ordinary: as people write them, each printing what it finds), judged by
+#                      the frozen jar on Java 26: by hand
 #   --shrink A,B DIR NAME ...  programs of a kept DIR on which two roads (jvm is one, too) differ, made small
 #                      Without --jvm the evaluator is the reference, and known.edn is by the JVM's rows: a fault of the evaluator's own comes as the other road's
 # --keep DIR: the run's directory (src/, out/ROAD/, java/, counts.edn: how often each feature was made), else a scratch one, removed when it passes.
@@ -20,7 +22,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/host.bash"
 export GOMAXPROCS=${GOMAXPROCS:-3} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} ARBACE_AOT_ROOT=$root
 here=$root/test/core/clojure/cdiff
-usage() { echo "usage: bin/core-kernel clojure-diff [--seeds LO HI | --more LO HI [--family F] | --record | --shrink ROAD,ROAD DIR NAME ...] [--roads ROAD,...] [--jvm] [--keep DIR]" >&2; exit 2; }
+usage() { echo "usage: bin/core-kernel clojure-diff [--seeds LO HI | --more LO HI [--family F] | --record | --programs DIR [NAME ...] | --shrink ROAD,ROAD DIR NAME ...] [--roads ROAD,...] [--jvm] [--keep DIR]" >&2; exit 2; }
 mode=kept roads=eval,core,c2j,emit jvm= keep= seeds= set=s names=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -28,6 +30,7 @@ while [ $# -gt 0 ]; do
     --more) [ $# -ge 3 ] || usage; mode=seeds seeds="$2 $3" set=t; shift 3 ;;
     --family) [ $# -ge 2 ] || usage; export CDIFF_FAMILY=$2; shift 2 ;;
     --record) mode=record jvm=1; shift ;;
+    --programs) [ $# -ge 2 ] || usage; mode=programs jvm=1 dir=$2; shift 2; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do names+=("$1"); shift; done ;;
     --shrink) [ $# -ge 4 ] || usage; mode=shrink pair=$2 dir=$3; shift 3; names=("$@"); shift $# ;;
     --roads) [ $# -ge 2 ] || usage; roads=$2; shift 2 ;;
     --jvm) jvm=1; shift ;;
@@ -73,6 +76,11 @@ export CDIFF_DIR=$d CDIFF_ROADS=$roads CDIFF_NAMES= CDIFF_SEEDS=$seeds CDIFF_SET
 if [ $mode = seeds ]; then
   CDIFF_WRITE=1; [ -z "$jvm" ] || CDIFF_REF=jvm
   read -r lo hi <<< "$seeds"; mapfile -t names < <(seq -f "$set%.0f" "$lo" $((hi - 1)))
+elif [ $mode = programs ]; then
+  CDIFF_REF=jvm
+  [ ${#names[@]} -gt 0 ] || mapfile -t names < <(cd "$dir" && ls | sed 's/\.ae$//' | LC_ALL=C sort)
+  for n in "${names[@]}"; do cp "$dir/$n.ae" "$d/src/cdiff/" || exit 1; done
+  CDIFF_NAMES="${names[*]}"
 else
   cp "$here"/kept/src/cdiff/*.ae "$d/src/cdiff/" || exit 1
   mapfile -t names < <(cd "$here/kept/src/cdiff" && ls | sed 's/\.ae$//' | LC_ALL=C sort)
@@ -87,7 +95,7 @@ if [ $mode != record ]; then
     CDIFF_WRITE= ;;
   esac
 fi
-if [ $mode = record ] || { [ $mode = seeds ] && [ -n "$jvm" ]; }; then
+if [ $mode = record ] || [ $mode = programs ] || { [ $mode = seeds ] && [ -n "$jvm" ]; }; then
   if [ -n "$CDIFF_WRITE" ]; then # no process has written the programs yet
     CDIFF_PHASE=write CDIFF_ROADS=eval host "$d" "$here/start.ae" || exit 1
     CDIFF_WRITE=

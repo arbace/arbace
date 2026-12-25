@@ -9859,3 +9859,36 @@ last digits in silence. pyi now computes it as CPython does. The choice is the c
 - **Its kin** needed no change. By reading, `math.fsum`, `hypot`, `dist` (`vector_norm`) and `sumprod` follow Modules/mathmodule.c step by step, and
   `round(x, n)` rounds the exact decimal value half to even, as dtoa does; `statistics` is CPython's own Lib over them. 300 drawn lists through
   all of them (`f-sum.py`'s last lines) give CPython's digits.
+
+### As built: the caller's future features (2026-12-24, branch `python-future-1224`)
+
+`exec`, `eval` and `compile()` of a text take the future features of the code that calls them (`PyEval_MergeCompilerFlags`): under
+`from __future__ import annotations` an `exec`'d function's annotations are strings, and a code object's `co_flags` say so. They were dropped in
+silence. `compile()`'s `dont_inherit` was tested for its truth's exceptions and then not used; it stops the inheritance now. The runtime reads the
+features from the calling frame's code (`callerFutures`, go/arbace/py/code.ae). Row: `test/python/pyi/f-future-inherit.py`, CPython 3.14.10's
+answers recorded. Left: `compile(.., optimize=1)`'s `__debug__` is `False` in `co_consts`, where CPython's has none.
+
+### As built: ordinary programs (2026-12-25, branch `python-ordinary-1225`)
+
+80 programs as people write them (classes, dataclasses, enums, typing, matching, generators, decorators, collections, re, formatting, json, csv,
+argparse, datetime, decimal, statistics, random, pathlib, sqlite3, threads, asyncio, unittest, doctest, logging, small interpreters and games) and
+seven probes of wrong calls, printing by printing against CPython 3.14.10, on pyi's loop and on the core's evaluator. The answers of the
+programs were right; what differed was mostly what a wrong call says, and all of it is in the runtime both roads share (go/arbace/py):
+
+- **A type's name.** An error names a built-in type by its `tp_name`, the module with it (`datetime.date`, `re.Match`, `collections.deque`), where ours
+  had the bare name (`TpName`, abstract.ae).
+- **An unknown keyword** gets CPython's suggestion (`Did you mean 'sep'?`, `UnexpectedKw`), and the errors of a call come in `getargs.c`'s order.
+- **A method's own name** in them: `str.find() takes no keyword arguments`, `deque.append() takes exactly one argument (0 given)`, `strip expected at most 1
+  argument, got 2` (`methodName`: the class that holds the method).
+- **Methods that took any arguments in silence**: `conjugate`, `is_integer`, `as_integer_ratio`, `hex`, `defaultdict.copy`, `slice.indices`, `add_note`, a
+  mappingproxy's; `with_traceback()` without its argument was a Go panic.
+- **Behaviour**: a `re.Match` was iterable; `{}.pop([])` of an empty dict is a `KeyError`; `_collections._count_elements` is native; `copyright`,
+  `credits` and `license` are there.
+- **Speed**: every call into the C accelerators through ci (`_datetime`, `_decimal`) walked all the mirrors of the runtime's objects twice, 942 of them in a
+  program with dates. Only those that C can change are walked now (`walked`, go/arbace/pyctypes/capi_mirror.ae): `date(2024, 1, 2)` 360 to 75
+  microseconds, `Decimal(1)` 776 to 117. A full tuple is not among them, but what it holds may be: the walk goes through it to a list that C fills in
+  place (`TestNestedMirrors`, `TestTouchedItems`). C that writes an item of a full tuple itself is seen when a native takes the tuple, not by Python code holding it.
+
+Rows: `test/python/pyi/f-ordinary-errors.py` (CPython's answers recorded) and `TestOwnMessages`. Left: the C accelerators are still 5 to 70 times slower than
+`_pydatetime` and `_pydecimal` on the same loops; a dunder method called by name takes extra arguments (`(1).__eq__(2, 3)`); the module functions of
+struct say one text otherwise (`unpack_from`'s position), as does `array.extend` of a keyword alone; a method taken by `getattr` is named by the class that holds it, not by the object's.

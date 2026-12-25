@@ -54,10 +54,21 @@
     (loop [nm (str "val$" (name (:sym b)))]
       (if (contains? own nm) (recur (str nm "$")) nm))))
 
-(defn this0-name
-  "javac's name of class n's outer instance field: this$N, N the outer class's nesting level."
+(defn this0-param-name
+  "javac's name of the outer instance parameter of class n's constructors: this$N, N the outer class's nesting level
+  (Lower.outerThisName of a method, which appends nothing)."
   [n]
   (str "this$" (outer-level (:outer (decl! n)))))
+
+(defn this0-name
+  "javac's name of class n's outer instance field: this$N, N the outer class's nesting level, a $ appended while the
+  class declares a member of that name, a field, a method or a member class (jdk26u's Lower.outerThisName of a class:
+  members().findFirst; java-bridges-1224)."
+  [n]
+  (let [d (decl! n)
+        own (set (concat (map :name (:fields d)) (map :name (:methods d)) (map str (keys (:member-classes d)))))]
+    (loop [nm (this0-param-name n)]
+      (if (contains? own nm) (recur (str nm "$")) nm))))
 
 (defn ctor-real-desc
   "The descriptor of a constructor of class cn with all implicit parameters."
@@ -1311,7 +1322,7 @@
   (boolean (some-> (decl n) :state deref :prologue)))
 
 (defn outer-this-node
-  "Java's T.this from actx: the path of this$0 hops from the current class to class T. In a
+  "Java's T.this from actx: the path of this$N hops from the current class to class T. In a
   lambda in a constructor of an inner class, the constructor's outer instance parameter
   captured by the lambda, as javac's Lower makes it before LambdaToMethod; likewise in a local or
   anonymous class declared in the constructor's prologue (javac's Attr.RecoveryInfo: its check
@@ -1347,7 +1358,7 @@
                                                             (prologue-ctor (:creation-frame @(:state d))))]
                                          ;; which captures it itself, as javac's Lower gives
                                          ;; it a proxy: the classes nested in it read it
-                                         ;; through their enclosing instances (this$0.val$x;
+                                         ;; through their enclosing instances (this$N.val$x;
                                          ;; JCS113 (a), "As built: JC4c")
                                          (do (add-capture! {:kind :class :class o} b2)
                                              (recur b2 (:outer (decl! (:class f2))) []))
@@ -1375,7 +1386,7 @@
       (let [d (decl! (:class f))]
         (when-not (:outer-instance? d)
           (fail (str "No enclosing instance of type " (str/replace target "/" ".") " in scope")))
-        ;; a constructor body reads its outer instance parameter, which needs no this$0 field
+        ;; a constructor body reads its outer instance parameter, which needs no this$N field
         (when-not (and (:ctor f) (empty? path) (not via-lambda))
           (swap! (:state d) assoc :uses-this0 true))
         (recur (:parent f) (conj path (:class f)) via-lambda)))))
@@ -2239,6 +2250,8 @@
   (let [en (analyze actx e)
         thr "Ljava/lang/Throwable;"
         en (cond
+             ;; the throw of a throw: the inner one
+             (= :none (:type en)) en
              (and (t/ref? (:type en)) (or (= :null (:type en)) (env/assignable? (:type en) thr))) en
              ;; Clojure throws any expression, checked at run time
              (and (t/class-desc? (value-type (:type en)))
@@ -2246,7 +2259,7 @@
                       (env/interface? (t/desc->internal (value-type (:type en))))))
              {:op :cast :class thr :expr en :type thr}
              :else (fail (str "throw of a non-Throwable: " (pr-str (:type en)))))]
-    {:op :throw :expr en :type :none}))
+    (if (= :none (:type en)) en {:op :throw :expr en :type :none})))
 
 (defn- analyze-try [actx [_ & forms]]
   (let [catch? #(and (seq? %) (= 'catch (first %)))
@@ -2840,8 +2853,10 @@
       :else {:op :cast :class ret :expr node :type ret})))
 
 (defn analyze-method-call
-  "(.name target args) where target is a node of static type `tt`."
+  "(.name target args) where target is a node of static type `tt`. A target that does not return (a throw) is the whole call."
   [actx target mname args & {:keys [special param-tags owner-override ret-tag type-args] :as opts}]
+  (if (= :none (:type target))
+    target
   (if type-args
     (let [node (apply analyze-method-call actx target mname args (mapcat identity (dissoc opts :type-args)))]
       (cond-> node (= :invoke (:op node)) (assoc :type-arg-anns (type-arg-anns actx type-args))))
@@ -2852,7 +2867,7 @@
                                          :ret-tag ret-tag :arg-nodes arg-nodes)
                   #(reflective-call actx target mname arg-nodes %)))
     (analyze-method-call* actx target mname args :special special :param-tags param-tags
-                          :owner-override owner-override :ret-tag ret-tag))))
+                          :owner-override owner-override :ret-tag ret-tag)))))
 
 (defn analyze-method-call*
   [actx target mname args & {:keys [special param-tags owner-override ret-tag arg-nodes]}]
@@ -3049,7 +3064,7 @@
             (fail (str (str/replace cn "/" ".") " is not an inner class"))))
         (ctor-call-node actx cn (rest args) :new
                         :outer (if (and (= :this-path (:op on)) (empty? (:path on)))
-                                 ;; javac checks o unless it is this: an outer this is this$0 by then (Lower)
+                                 ;; javac checks o unless it is this: an outer this is this$N by then (Lower)
                                  on
                                  {:op :null-checked :expr on :type ot})
                         :param-tags param-tags))
@@ -3249,8 +3264,10 @@
   (let [cd (actx-desc actx cls)
         xn (analyze actx x)]
     (when-not (t/ref? cd) (fail "instance? needs a class"))
-    (when-not (t/ref? (value-type (:type xn))) (fail "instance? of a primitive"))
-    {:op :instance? :class cd :expr xn :type "Z" :type-anns (code-type-anns actx cls)}))
+    (if (= :none (:type xn))
+      xn ; a throw: nothing is asked of its value
+      (do (when-not (t/ref? (value-type (:type xn))) (fail "instance? of a primitive"))
+          {:op :instance? :class cd :expr xn :type "Z" :type-anns (code-type-anns actx cls)}))))
 
 (defn- analyze-cast [actx [_ cls x]]
   (let [xn (analyze actx x)
@@ -3551,10 +3568,12 @@
                 ;; an array creation keeps its own type (its node builds the array from it, the interpreter's
                 ;; :new-array): a supertype's owner is a cast, as coerce-hint's (jls-jb5-1211: b2j's
                 ;; (java.lang.Object/.getClass (new java.lang.String/1 0)), "Class not found: java.lang.Object;")
-                (analyze-method-call actx (if (and (env/assignable? (value-type (:type tn)) (t/internal->desc cn))
-                                                   (not (#{:new-array :array-init} (:op tn))))
+                (analyze-method-call actx (cond
+                                            (= :none (:type tn)) tn ; a throw
+                                            (and (env/assignable? (value-type (:type tn)) (t/internal->desc cn))
+                                                 (not (#{:new-array :array-init} (:op tn))))
                                             (assoc tn :type (t/internal->desc cn))
-                                            {:op :cast :class (t/internal->desc cn) :expr tn :type (t/internal->desc cn)})
+                                            :else {:op :cast :class (t/internal->desc cn) :expr tn :type (t/internal->desc cn)})
                                      (name mname) margs :param-tags (:param-tags (meta mname))
                                      :special (= 'super tgt)
                                      :ret-tag (:tag (meta form))
@@ -3829,7 +3848,7 @@
                  (assoc-in [:frame :outer-param] (atom nil)))
         ;; the outer instance parameter, for lambdas in the body (outer-this-node)
         outer-b (when (:outer-instance? (decl! n))
-                  (let [b (make-binding actx (symbol "this$0") (t/internal->desc (:outer (decl! n)))
+                  (let [b (make-binding actx (symbol (this0-param-name n)) (t/internal->desc (:outer (decl! n)))
                                         :outer-param true)]
                     (reset! (get-in actx [:frame :outer-param]) b)
                     b))
@@ -4088,7 +4107,21 @@
             gens (memoize class-generics)
             members (fn [c] (:methods (gens c)))
             bridges (atom [])
-            present? (fn [name desc impl-owner]
+            ;; the supertypes of class c, by name (class-generics' :supers, as supertype-envs walks them)
+            supers-of (memoize (fn [c] (loop [q (:supers (gens c)) out #{}]
+                                         (if-let [[st & more] (seq q)]
+                                           (let [x (:name st)]
+                                             (if (or (nil? x) (contains? out x)) (recur more out)
+                                                 (recur (concat more (:supers (gens x))) (conj out x))))
+                                           out))))
+            ;; java-bridges-1224: a class of the library, compiled by javac (no declaration of the compilation, not a class
+            ;; the interpreter defined earlier), has the bridge its own compilation gave it when it is a subtype of the
+            ;; method's owner s and implements it with another erasure (impl-owner is that class): javac's
+            ;; binaryImplementation finds that bridge and adds none (TransTypes.addBridgeIfNeeded). The class's own
+            ;; bridges are not all in its generic view: jrt's Enum, hand-written, has no compareTo(Object), which the
+            ;; class file of java 26's has, so every enum had one of its own (p5k.Kinds's Op, Op$1, 1Dir)
+            library-bridge? (fn [c s] (and (nil? (decl c)) (nil? (get @env/defined c)) (contains? (supers-of c) s)))
+            present? (fn [name desc impl-owner s]
                        (loop [[c & more] chain]
                          (cond
                            (nil? c) false
@@ -4096,8 +4129,11 @@
                                        (not (and (enclosing c) (:bridge-of %))))
                                  (concat (if (= c n) (concat (:methods d) @bridges) (:methods (or (decl c) (gens c))))))
                            true
-                           (= c impl-owner) false
-                           :else (recur more))))]
+                           (= c impl-owner) (when (library-bridge? c s) :library)
+                           :else (recur more))))
+            ;; the methods whose bridge is the library class's (present?'s :library): their implementation is there, for
+            ;; mark-enum-abstract!, which sees the class's own methods by their erasures
+            library (atom #{})]
         (doseq [[s env] envs
                 meth (members s)
                 :when (not= "<init>" (:name meth))
@@ -4121,7 +4157,8 @@
                                  chain)]
                 :when impl
                 :when (not= (:desc impl) (:desc meth))
-                :when (not (present? (:name meth) (:desc meth) (:impl-owner impl)))]
+                :let [p (present? (:name meth) (:desc meth) (:impl-owner impl) s)]
+                :when (do (when (= :library p) (swap! library conj [(:name meth) (:desc meth)])) (not p))]
           (let [[bps _] (t/parse-method-desc (:desc meth))]
             (when (and (= n (:impl-owner impl)) (has? (:flags meth) Opcodes/ACC_FINAL)) (fail (overrides-final n s meth)))
             (swap! bridges conj
@@ -4168,6 +4205,8 @@
                       :ret (second (t/parse-method-desc (:desc mm)))
                       :params (mapv (fn [pd] {:desc pd :flags 0}) bps)
                       :flags (bit-or Opcodes/ACC_PUBLIC Opcodes/ACC_SYNTHETIC Opcodes/ACC_BRIDGE)}))))
+        (when (seq @library)
+          (update-decl! n assoc :library-bridges @library))
         (when (seq @bridges)
           (update-decl! n update :methods into @bridges))))))
 
@@ -4186,17 +4225,22 @@
 
 (defn- mark-enum-abstract!
   "An enum with constant bodies that leaves an interface method unimplemented is abstract
-  (javac's markAbstractIfNeeded)."
+  (javac's markAbstractIfNeeded). A method whose bridge is a library class's (add-bridges!'s :library-bridges,
+  java-bridges-1224) is implemented there: Comparable.compareTo(Object) by Enum's, which jrt's hand-written Enum does
+  not reflect."
   [n]
   (let [d (decl n)]
     (when (and (= :enum (:kind d)) (not (has? (:flags d) (bit-or Opcodes/ACC_FINAL Opcodes/ACC_ABSTRACT))))
       (let [pk (fn [m] (subs (:desc m) 0 (inc (.indexOf ^String (:desc m) ")"))))
             sups (env/all-supertypes n)
-            impl? (fn [m] (some (fn [c] (some #(and (= (:name m) (:name %)) (= (pk m) (pk %))
+            ;; a method whose bridge is a library class's (add-bridges!'s :library-bridges) is implemented there
+            lib (set (for [[nm desc] (:library-bridges d)] [nm (pk {:desc desc})]))
+            impl? (fn [m] (or (contains? lib [(:name m) (pk m)])
+                     (some (fn [c] (some #(and (= (:name m) (:name %)) (= (pk m) (pk %))
                                                     (not (has? (:flags %) Opcodes/ACC_ABSTRACT))
                                                     (not (has? (:flags %) Opcodes/ACC_STATIC)))
                                               (:methods (env/info! c))))
-                                sups))
+                                sups)))
             unimplemented (some (fn [c] (some #(and (has? (:flags %) Opcodes/ACC_ABSTRACT)
                                                     (not (impl? %)))
                                               (:methods (env/info! c))))
@@ -4814,7 +4858,7 @@
         (assoc base :kind :bound :owner (ref-owner cn m) :name mn :desc (:desc m)
                :itf (env/interface? (ref-owner cn m)) :recv rn
                ;; javac checks the receiver unless it is this or a constant (Gen loads constants);
-               ;; an outer this is this$0 by then (Lower)
+               ;; an outer this is this$N by then (Lower)
                :null-check (not (or (and (= :this-path (:op rn)) (empty? (:path rn))) (= :const (:op rn)))))))
 
       (str/starts-with? mname ".")

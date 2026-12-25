@@ -1117,6 +1117,44 @@ Read and printed (the whole language but named-module interfaces, CP1) and not e
 
 ### 15.1 Answered wrongly in compiled C++, without a word
 
+**The checker's part in a build** (cpp-checker-road-1224). The code generator does not make every diagnosis: of 24 small wrong programs (g++ 15.2
+refuses all) it built 16 without a word. With `CPP_GEN_CHECK=1` a build asks Arbace's checker (`arbace.repr.cpp.diag`) before it
+generates, over the same parse, for the diagnoses of one list, `road-diagnoses`, and an error among them refuses the program, class `:checker`, with its place:
+a private or protected member or destructor, an explicit constructor in copy-initialization, a final base, `override` and `final` that do
+not hold, an overrider's other return type, a const or reference member left without an initializer, functions that differ in their return
+type alone, a default argument given twice, a static assertion that fails.
+
+The list is short because the checker had also refused right programs. A diagnosis enters it only when it was wrong for none of the right
+programs measured; the others, "cannot convert", "call is ambiguous", an abstract class's object, a private base among them, remain
+`bin/repr-cpp check`'s alone, and a program wrong in that way alone may still be built. That whole check refuses 8 of the 136 oldest samples
+without a header (37 of 139 on main `feb96a3116`); the build's list refused none of 214 without a header and of 421 with
+headers or a silent row, once the three it had were cured (2026-12-25).
+It runs the semantic analysis and the two tree checks its list needs, not the 130 others. **The check is off by default** (the user, 2026-12-25; for
+one day it had been on), for every verb that generates: programs, the corpora and the runtime's own units. `CPP_GEN_CHECK=1` turns it on for any of them, and
+`bin/cppi codegen --check` is the same. Without it a wrong program may be built without a message; what the reader and the code generator refuse
+themselves, by name, they refuse either way. The cost, which was in the question: it is a second semantic analysis, 31 % more processor time over four programs with large headers, the sources interpreted on stage 0
+(15algorithm 331 s to 472 s, 17memory 637 to 694, 21map 537 to 751, hdr-functional 230 to 354), the same code byte for byte; the file is read
+once for both. That was before a build stopped asking for the undeclared and the ambiguous names, which it refuses no program for
+(`sema/*cx-lookup-diags*`), and before the covariant check left the headers alone where the main file derives from no class; the four
+then took, on a busier host, 368 s to 483 s, 468 to 591, 423 to 589 and 167 to 204: from 22 % to 39 % by program, together 31 % again.
+The checks that judge refusals ask for the checker by that name, whatever the default: `test/cpp/selftest/road-check.sh`, which holds the
+list and the default itself, `silent-defaults.sh` (through `lib.bash`'s `cpp_gen`) and `bin/cppi codegen-gen`, whose right samples hold the checker to
+no false refusal. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
+The checker does not judge everything: where it gives up on a place of the program's own file, or refuses the file whole, the build goes on
+and says so in one line, `NOT ALL CHECKED`, with the count, the first place and the reason (40 of 184 samples without a header have such a
+place). Where the checker itself fails, the build fails too, and the message says that it was the checker, not the program, and names the
+switch.
+
+*Left, a proposal: one analysis for both.* The checker and the code generator run the same `analyze-program` over the same tree, one after
+the other; 1916 places in `sema.ae` and `template.ae` ask `(checking?)`, which of the two is running.
+Shared would be the declarations, the classes' layouts, name lookup, deduction, overload resolution, the constraints' answers and the
+instantiated bodies: all but what the checker adds. Saved would be at most what the check costs now, 115 s of 483 over 15algorithm.
+In the way: the checker goes on after an error and drops the declaration, the generator stops; the checker leaves undecided what it does not
+know, the generator refuses it; and some places answer differently on purpose, so that a table kept for one is wrong for the other.
+A first step: sort those places into three kinds, a diagnosis added (it may run in the generator too), a recovery after an error (only once
+there is one), another answer (each a fault of one of the two, or a reason written there). When the third kind is empty, the generator's
+analysis makes the list's nine diagnoses itself, and the checker runs only for a program already refused, for its words.
+
 **Access in a substitution** ([temp.deduct.general]/8, [class.access.general]/4). A private or protected member that a substitution names
 counts as not usable, in the checker and in the code generator, by the friends and members of whoever asks
 (`test/cpp/codegen/access-askers.cpp`, `test/cpp/selftest/silent/friend-*`). So this program prints 8, as g++ 15.2's; before, 1:
@@ -1171,8 +1209,14 @@ A constant object's initializer is evaluated with class objects assigned by thei
 that a table of functions made by a constexpr function is a constant, std::visit's among them (`constexpr-function-table.cpp`, `hdr-visit.cpp`). An implicit copy or move of
 a class whose subobjects have operators of their own runs them (`constexpr-implicit-copies.cpp`).
 A judgement kept for the next question -- a concept's satisfaction, a partial specialization's constraints, a conversion through a
-constructor or conversion template -- is final: one about a class not finished yet is given and asked again, and a template's own signature
-that does not analyze is no failure of whoever asks first (`asked-early.cpp`, `hdr-iterator-concepts.cpp` and its questions reversed).
+constructor or conversion template -- is final, and a template's own signature that does not analyze is no failure of whoever asks first
+(`asked-early.cpp`, `hdr-iterator-concepts.cpp` and its questions reversed). One that looked at a class not finished yet does not outlive
+the class's completion (cpp-slow-1225): the checker gives it and asks again; the code generator keeps it with every unfinished class it
+looked at, each with its record and with whether the point of evaluation stands before the class, within it or after it. A member or a
+friend declared and the completion each make another record, and an answer holds only while every record and place is the same. An answer
+that looked at a specialization only named is not kept: its template's definition further on does not change its record. Before,
+`std::span`'s iterator, which names a member class never defined, had 8984 questions evaluated 3274 times for 309 answers
+(test/cpp/selftest/constraint-atoms-count.sh counts them).
 `CPP_NO_MEMO=1` keeps none, the control: the forms are the same with and without. `sizeof` and `alignof` of a class not defined yet are
 ill-formed, a substitution's failure.
 An array declared without a bound has the one its completing declaration, its definition outside the class template or its explicit
@@ -1339,7 +1383,27 @@ between functions, members and conversion functions, deduction through a value's
 another expansion, a lambda's capture of a structured binding or a pack, access through using-declarations and a friend's signature, member
 functions of volatile objects, traits and requirements over deleted members and abstract classes (the answer "no"), the conditional
 operator's operands and the built-in operators' choice of a conversion function. New in the checker: a template parameter's name declared
-again in its scope, [temp.local]/6. The explanations of a refused call are compared by their words and place, never hashed: a node of theirs
+again in its scope, [temp.local]/6. Since cpp-param-shadow-1224 that rule is one, `arbace.repr.cpp.sema/tparam-redeclarations`, the
+checker's and the code generator's, which had generated such a program as if the parameter were another name (`template <class T> void
+g() { int T; }`, a member template's header `template <class T>` inside `template <class T> struct A`): refused, "declaration of the
+variable 'T' shadows template parameter 'T' of g (line 1)". It judges a function's or a lambda's parameter, a block's declaration (a
+variable, a structured binding, a typedef or an alias, a class, an enumerator, a function, a namespace alias), a member of the class or
+of a class nested in it (a using-declarator among them), local to it or defined outside it, and an inner template header's parameters
+(a member template's, one defined outside its class, a friend's, a lambda's, a template template parameter's own list after an
+enclosing parameter). It leaves alone, as [temp.local]/7 wants, a parameter a member of the class hides in a definition outside the
+class (`template <class U> void A<U>::f() { int U; }` with a member U of A), and a friend's name (no name the scope binds). We refuse
+only what both g++ 15.2 and clang++ 23 refuse (main's runs), so it also takes: a block's using-declarator (`using N::T;`, both take
+it), a redeclaration in a class whose non-dependent base has a member or the name of the parameter's ([temp.local]/8 hides the
+parameter there, the parser's `:_bhidden`; g++ takes `int T;` and `using B::T;` there, clang++ refuses them), an init-capture (`[T =
+2]`, g++ refuses it, clang++ takes it), and a parameter inside another parameter's declarator. A type's entities in the parser's tree
+(their template headers) are not walked: the checker had judged a non-type parameter seen through a member function's type
+(`test/cpp/codegen/constexpr-function-table.cpp`). The rows: `test/cpp/selftest/silent/tparam-shadow-*.cpp` (refused by name) and
+`tparam-ok-*.cpp` (run), `checker-right/tparam-*.cpp` and its `wrong/tparam-*.cpp`. Open, found there: the code generator's lookup
+does not apply /7, a member of the class hiding the parameter in a member's definition outside the class (it takes the parameter:
+`template <class U> void A<U>::f() { U u = 300; }` with `typedef int U;` in A prints 44 for `A<char>`; a member template's `template
+<class B> template <class C> void A<B>::g(C)` with A's member class B prints "8 8" for clang++'s "3 8", g++ refusing it), silently
+wrong code the checker takes as it must (`checker-right/tparam-hidden-ool*.cpp`); cpp-macro-heads-1225 replaces the header's scope, which
+cures it there. The explanations of a refused call are compared by their words and place, never hashed: a node of theirs
 may reach a scope that holds itself.
 
 **Who names a private member in a substitution (cpp-checker-five-1224; `checker-right/partial-friend-*`, `silent/partial-friends`).** The innermost

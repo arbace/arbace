@@ -294,7 +294,10 @@ The frame is doc/asm/SPEC.md's: `(asm/unit {:arch :riscv64 :syntax :gnu})` (and 
 - **Directives**: GNU's generic set as the other crops have it, with RISC-V's `.option {push, pop, rvc, norvc, relax, norelax, pic,
   nopic, arch, exact, noexact}`, `.attribute`, `.insn` (raw encodings by format: `insn.s`, `insn_c.s`), `.variant_cc`, `.reloc`.
 - **The ISA string** is the reader's state: the file's (`-mattr`, `-march`, `.attribute arch`), changed by `.option arch` within
-  push/pop scopes. The acceptance of an instruction is a function of the state.
+  push/pop scopes. The acceptance of an instruction is a function of the state. `.option arch, -c` after `+c` takes `c` away but
+  leaves `zca`, which `c` implied, so `addi a0, a0, 1` is still emitted as c.addi (the mapping symbol `$xrv64i2p1_zca1p0`): llvm-mc's
+  answer, which ours keeps. gas 16.2 refuses the line ("deprecated - extension `c' in .option arch `-c'"), main's oracle run of
+  2026-12-24 (dropped-words-2-1224). No cure. Built as main ruled, not ruled by the user.
 
 ### 4.2 The reader's acceptance and its messages
 
@@ -324,6 +327,12 @@ The encoder: an instruction's forms to its 32-bit word (or 48-bit, Xqci's), then
 matches (the order of the patterns is LLVM's), then fixups for symbolic operands. Pseudo expansion: `li` by a port of
 `RISCVMatInt` (the stated encodings fix its choices; gas's choices, P2, are not the reference), `call`/`tail`/`la`/`lla` by the
 psABI's sequences, branch relaxation for far or unknown targets as llvm-mc does (P2).
+
+- **`li` follows llvm-mc, not gas** (measured 2026-12-25, riscv-ordinary-1225): ours expands it as `RISCVMatInt` does, closing with
+  `addi`, or with a shorter `lui`/`slli` pair where one exists; gas 16.2 closes with `addiw` (or `c.addiw`). The values are the same.
+  On the probe's 80 ordinary programs (its `.tmp/for-main-gas/`, `li` of every width among them) main's llvm-mc 23.1.5 gave the same
+  bytes and relocations as ours for all 80, plain and with `+relax`; gas 16.2 gave the same linked image for 59 of the 80 built
+  `--no-relax`, and the other 19 differ only by `li`'s expansion.
 
 ### 5.2 Objects
 
@@ -2170,6 +2179,7 @@ files; no recorded line shows it); and ld.lld keeps a ZERO terminator after a st
   (the brief: amd64's and arm64's results kept). (a) enable it for both at their next object round, their checks rerun (MC/X86's
   and MC/AArch64's ELF tests with `.text N` would move only toward met); (b) RISC-V's alone. *Recommended: (a)*: it is
   MCObjectStreamer's, not RISC-V's.
+  Built as (a) by asm-ordinary-1225 (doc/asm/AMD64.md §7.1).
 - **RVS77 The two divergences found.** (a) fix both: `.uleb128`'s symbols registered at their labels and relocations only (the
   object assembler, RISC-V's directive), the static link's .eh_frame terminator as ld.lld writes it (`arbace/asm/link.ae`, after
   rv9-ifunc merges); (b) leave them until a test's line shows them. *Recommended: (a)*: both are small and the probes give their

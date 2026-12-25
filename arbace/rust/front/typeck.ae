@@ -1437,6 +1437,11 @@
                    (for [c (try (c/explicit-clauses d) (catch Exception _ [])) :when (= :trait (first c))] (second c))
                    (for [p (:predicates (get (:traits c/*si*) d)) :when (= 'trait (head p))] [(nth p 1) (mapv c/sty->ty (nth p 2))])))))
 
+(defn- arch-vector?
+  "Whether T is one of core::arch's vectors, `__m128i`, that the library's interface does not tell of: stdarch's types! derives Copy and Clone"
+  [t]
+  (and (= :adt (first t)) (string? (second t)) (re-find #"^core::core_arch::.*::__m\d+[a-z]*$" (second t)) (nil? (get (:adts c/*si*) (second t))) (not= *fault* "rf-untold-type")))
+
 (defn holds?
   "Selection of a trait clause [TRAIT ARGS] (the solver's slice, RF8): Sized by the self type, a variable or a parameter
   assumed (an accepted program's obligation), else an impl whose header unifies and whose own clauses hold"
@@ -1505,9 +1510,11 @@
       (cond (and *closure-copy* (= :closure (first self)) (= "core::marker::Copy" tr)) (boolean (*closure-copy* self))
             (and *closure-caps* (= :closure (first self))) (every? #(holds? [tr [%]]) (:tys (*closure-caps* self)))
             :else true)
+      (and (#{"core::clone::Clone" "core::marker::Copy"} tr) (arch-vector? self)) true
       ;; RF13e: the builtin Copy and Clone of tuples and arrays (builtin_copy_clone_conditions: their elements'), `()`
       ;; among them (`Result<(), fmt::Error>: Copy`)
-      (and (#{:tuple :array} (first self)) (#{"core::clone::Clone" "core::marker::Copy"} (or (c/ext-of-local tr) tr)))
+      ;; (rust-core-modules-1224: a pattern type's too, its base's; fault rf-pat-copy)
+      (and (or (#{:tuple :array} (first self)) (and (= :pat (first self)) (not= *fault* "rf-pat-copy"))) (#{"core::clone::Clone" "core::marker::Copy"} (or (c/ext-of-local tr) tr)))
       (every? #(holds? [tr [%]]) (if (= :tuple (first self)) (second self) [(second self)]))
       ;; an integer or float variable: the one impl among the integral (floating) ones that unifies, selected (the index
       ;; `v[0]`'s `{integer}: SliceIndex<[T]>` makes it usize)
@@ -1893,6 +1900,10 @@
                                (or (and self (or (has-var? self) (not (mentions-param? self)))) (unify n (deep-normalize term))))
                              (let [[tr as] c as (mapv deep-normalize as)]
                                (or (any-part? #{:unknown :err} (deep as))
+                                   ;; (rust-core-modules-1224: a library's type its interface does not tell of, core::arch's `__m128i`,
+                                   ;; whose impls it does not tell either; fault rf-untold-type)
+                                   (and (not= *fault* "rf-untold-type") c/*si*
+                                        (some #(and (vector? %) (= :adt (first %)) (string? (second %)) (nil? (get (:adts c/*si*) (second %)))) (tree-seq coll? seq (deep as))))
                                    ;; (an opaque type's auto traits are its hidden type's)
                                    (and (#{:opaque :ext-opaque} (first (shallow (first as)))) (auto-trait-paths (or (c/ext-of-local tr) tr)))
                                    (holds? [tr as]))))
@@ -3780,8 +3791,10 @@
       ;; RF12: the impl's clauses on a parameter by the parameter environment (`impl<T: Copy> Copy for MaybeUninit<T>` is not
       ;; MaybeUninit<T>'s for a T without Copy), not assumed as an accepted program's obligations are
       ;; (RF13c: in marker.rs Copy is the root file's own trait, its impls the crate's: `impl Copy for PhantomData<T>`)
-      :adt (boolean (some (fn [tr] (let [s (snapshot) r (binding [*strict-params* true] (impls-for t tr []))] (rollback! s) (vector? r)))
-                          (distinct (remove nil? [(c/lang "copy") (c/local-def-of-ext (c/lang "copy"))]))))
+      ;; (rust-core-modules-1224: core::arch's vectors, `__m128i`, which the interface does not tell of: stdarch's types! derives it)
+      :adt (boolean (or (arch-vector? t)
+                        (some (fn [tr] (let [s (snapshot) r (binding [*strict-params* true] (impls-for t tr []))] (rollback! s) (vector? r)))
+                              (distinct (remove nil? [(c/lang "copy") (c/local-def-of-ext (c/lang "copy"))])))))
       ;; RF13b: a rigid projection by its where clauses, then its item bounds (`<T as Pointee>::Metadata: Copy`)
       :proj (boolean (or (some (fn [cl] (and (= :trait (first cl)) (= (c/lang "copy") (first (second cl))) (= t (shallow (first (second (second cl))))))) (param-env))
                          (alias-implements? t (c/lang "copy"))))

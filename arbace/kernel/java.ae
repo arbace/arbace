@@ -51,6 +51,7 @@
             [arbace.classes.analyze :as a]
             [arbace.classes.annot :as annot]
             [arbace.classes.suid :as suid]
+            [arbace.classes.go :as cgo]
             [arbace.classes.interp :as interp])
   (:import (arbace.lang Compiler$CF$Klass Compiler$CF$Meth Compiler$CF$Node Compiler$CF$Local Compiler$CF$VarInvoke
                         Compiler$CF$Rt Compiler$CF$Host Compiler$CF$CallI)))
@@ -129,6 +130,12 @@
 ;;             path for a protected method of the world: AbstractMethodError, t04334 t04341 t04383 t04418 t04436 t04437)
 ;;   super-unsupported  such a method's own UnsupportedOperationException taken for its absence, as before
 ;;             jvm-super-unsupported-1224 (AbstractMethodError: p738's Unsup, b2j's fixture protected-world)
+;;   super-default  super.m() of a default: the first interface's that has one, not the most specific, and before a world
+;;             superclass's method, as before interp-super-default-1224 (p738's SuperDefault)
+;;   super-owner  super.m() of a default a world superclass only inherits: that superclass's, not the most specific of the
+;;             program class's interfaces of the world, as before world-default-1224 (p738's WorldDefault)
+;;   world-abstract  a protected method a world superclass leaves abstract resolved to none, as before the same change
+;;             (NoSuchMethodError: b2j's fixture abstract-world)
 ;;   outer-pats  a lambda's body sees no pattern binding of the function it is made in (t06349, t06357 core-refused)
 ;;   serial-refuse  a serializable lambda or method reference made as any lambda, its writeReplace refusing at run time
 ;;             (CR9b-24 (a), the phase 2's: t04763 t04769 t04775 t05964 t06159 t06200 t06256 t06257 t06258 core-refused)
@@ -417,6 +424,15 @@
 
 (defn- class-info [n] (or (get *layouts* n) (some-> (interp/klass n) .-info)))
 
+(defn- this0
+  "The name of the outer instance field of crop class n, of its info (javac's this$N, analyze/this0-name, recorded as
+  :this0 where the class is laid out: java-bridges-1224, point 5), nil without one."
+  [n]
+  (:this0 (class-info n)))
+
+(defn- this0-index "The index of the outer instance field in class info, nil without one." [info]
+  (some->> (:this0 info) (get (:field-index info))))
+
 (defn- field-name
   "The name of class n's field at index idx (interp's: its superclasses' fields first, so idx counts from their number;
   queue 718: the index of a capture of a class whose superclass has fields, t06155, t06197)."
@@ -425,7 +441,7 @@
     (:name (nth (:fields (class-info n)) idx))
     (or (some (fn [[nm i]] (when (= i idx) nm)) (:field-index (class-info n)))
         ;; queue 738: a field no name finds, interp's by its index alone: two captures of one name (two enclosing
-        ;; instances captured as this$0 by a class in a constructor's prologue, val$this$0 twice: t05950), the
+        ;; instances captured as this$N by a class in a constructor's prologue, val$this$N twice: t05950), the
         ;; member "C/#I", which the world reads and writes by the index
         (if (ctl? "field-by-name") (refuse :local "no field " idx " in " n) (str "#" idx)))))
 
@@ -433,7 +449,7 @@
 
 (defn- local-val
   "Binding b's value in env: its value, its place read, the receiver, or a captured value read from the receiver's
-  fields (a local or anonymous class's val$x, an outer instance's this$0, through the enclosing instances)."
+  fields (a local or anonymous class's val$x, an outer instance's this$N, through the enclosing instances)."
   [env b]
   (let [e (or (get-in env [:locals (:id b)]) (some-> (pat-of env (:id b)) (#(hash-map :place %))))]
     (cond
@@ -446,16 +462,16 @@
             i (get (:capture-index info) (:id b))]
         (cond
           (and i (:this env)) (emit! 'obj.get [(:this env)] :attrs {:member (member n (field-name n i))})
-          (and (:outer-param b) (:this env) (get (:field-index info) "this$0")
+          (and (:outer-param b) (:this env) (this0-index info)
                (let [fc (some-> (:frame b) :class)] (or (nil? fc) (= fc n))))
-          (emit! 'obj.get [(:this env)] :attrs {:member (member n "this$0")})
+          (emit! 'obj.get [(:this env)] :attrs {:member (member n (this0 n))})
           :else
           (or (when (:this env)
                 (loop [c n v (:this env)]
                   (let [o (:outer (a/decl c))
                         oinfo (some-> o class-info)]
-                    (when (and oinfo (get (:field-index (class-info c)) "this$0"))
-                      (let [v (emit! 'obj.get [v] :attrs {:member (member c "this$0")})]
+                    (when (and oinfo (this0-index (class-info c)))
+                      (let [v (emit! 'obj.get [v] :attrs {:member (member c (this0 c))})]
                         (if-let [j (get (:capture-index oinfo) (:id b))]
                           (emit! 'obj.get [v] :attrs {:member (member o (field-name o j))})
                           (recur o v)))))))
@@ -473,10 +489,10 @@
       (emit! 'place.set [p v]))))
 
 (defmethod lower* :this-path [env an]
-  (reduce (fn [v c] (emit! 'obj.get [v] :attrs {:member (member c "this$0")})) (this-val env) (:path an)))
+  (reduce (fn [v c] (emit! 'obj.get [v] :attrs {:member (member c (this0 c))})) (this-val env) (:path an)))
 
 (defmethod lower* :outer-param-path [env an]
-  (reduce (fn [v c] (emit! 'obj.get [v] :attrs {:member (member c "this$0")})) (lower env (:base an)) (:path an)))
+  (reduce (fn [v c] (emit! 'obj.get [v] :attrs {:member (member c (this0 c))})) (lower env (:base an)) (:path an)))
 
 (defmethod lower* :class-lit [env an] (emit! 'core.const [] :attrs {:class (desc-cname (:class an))}))
 
@@ -720,21 +736,21 @@
   [env o cn an]
   (let [info (class-info cn)
         d (a/decl cn)]
-    (when-let [_ (get (:field-index info) "this$0")]
-      (when (:outer an) (emit! 'obj.set [o (lower env (:outer an))] :attrs {:member (member cn "this$0")})))
+    (when-let [_ (this0-index info)]
+      (when (:outer an) (emit! 'obj.set [o (lower env (:outer an))] :attrs {:member (member cn (:this0 info))})))
     (doseq [b (:captures info)]
       (emit! 'obj.set [o (local-val env b)] :attrs {:member (member cn (field-name cn (get (:capture-index info) (:id b))))}))
     (let [sup (:super d)
           sinfo (some-> sup class-info)]
-      (when (and sinfo (get (:field-index sinfo) "this$0"))
+      (when (and sinfo (this0-index sinfo))
         (let [v (cond
                   (:super-outer an) (lower env (:super-outer an))
                   (:super-outer-is-outer d) (when (:outer an) (lower env (:outer an)))
                   (:super-outer-path d) (when (:outer an)
-                                          (reduce (fn [v c] (emit! 'obj.get [v] :attrs {:member (member c "this$0")}))
+                                          (reduce (fn [v c] (emit! 'obj.get [v] :attrs {:member (member c (this0 c))}))
                                                   (lower env (:outer an)) (:super-outer-path d)))
                   :else nil)]
-          (when (val? v) (emit! 'obj.set [o v] :attrs {:member (member sup "this$0")})))))))
+          (when (val? v) (emit! 'obj.set [o v] :attrs {:member (member sup (:this0 sinfo))})))))))
 
 (defmethod lower* :new [env an]
   (let [cn (:class an) m (:ctor an)]
@@ -1378,8 +1394,8 @@
                   crop (crop-class? cn)]
               (when crop
                 (let [sinfo (class-info cn)]
-                  (when (and (:outer call) (get (:field-index sinfo) "this$0"))
-                    (emit! 'obj.set [this (lower env (:outer call))] :attrs {:member (member cn "this$0")}))
+                  (when (and (:outer call) (this0-index sinfo))
+                    (emit! 'obj.set [this (lower env (:outer call))] :attrs {:member (member cn (:this0 sinfo))}))
                   (when (= :local (:nesting (a/decl cn)))
                     (doseq [b (:captures sinfo) :let [i (get (:capture-index sinfo) (:id b))] :when i]
                       (emit! 'obj.set [this (local-val env b)] :attrs {:member (member cn (field-name cn i))})))))
@@ -1581,6 +1597,32 @@
         @host-super-has (.superHas (host) c key)
         :else (super-probe c key)))
 
+(defn world-abstract
+  "The class (a Class) that declares method key where world class c leaves it abstract and protected, or nil: what resolution
+  finds of RecursiveAction's compute, which reflection does not list and superCall has no implementation of
+  (interp-super-default-1224; the world's signatures, arbace.classes.go/protected-members, as the loader's superAbstract).
+  The control world-abstract: nil, as before."
+  [^Class c ^String key]
+  (when-not (or (ctl? "world-abstract") (.isInterface c))
+    (loop [^Class c c]
+      (when (and c (not (identical? c Object)))
+        (if-let [[_ _ fl] (some (fn [[nm d :as m]] (when (= key (str nm d)) m)) (:methods (cgo/protected-members (iname (.getName c)))))]
+          (when (= 0x0404 (bit-and (long fl) 0x0404)) c)
+          (recur (.getSuperclass c)))))))
+
+(defn- method-text
+  "HotSpot's 'RET OWNER.NAME(PARAMS)' of method key of class owner (internal or binary)."
+  [owner ^String key]
+  (let [i (.indexOf key "(") [ps r] (t/parse-method-desc (subs key i)) nm (fn [x] (.getTypeName (interp/desc->class x)))]
+    (str "'" (nm r) " " (str/replace owner "/" ".") "." (subs key 0 i) "(" (str/join ", " (map nm ps)) ")'")))
+
+(defn- abstract-text
+  "HotSpot's message of the AbstractMethodError of method key, which world class d leaves abstract, on o."
+  [o ^String key ^Class d]
+  (let [i (.indexOf key "(") [ps r] (t/parse-method-desc (subs key i)) nm (fn [x] (.getTypeName (interp/desc->class x)))]
+    (str "Receiver class " (.getName (class o)) " does not define or inherit an implementation of the resolved method 'abstract "
+         (nm r) " " (subs key 0 i) "(" (str/join ", " (map nm ps)) ")' of abstract class " (.getName d) ".")))
+
 (defn- world-method-of
   "A call of method key, which no reflective method of the owner names, on o (interp's CallV/reflect, its rm nil): a
   protected method of the nearest world superclass of o's crop class (its superCall; queue 738: PrintStream's
@@ -1601,7 +1643,15 @@
         (if-let [pm (when (java.lang.reflect.Proxy/isProxyClass (class o)) (Compiler$CF$Rt/proxyMethod o key))]
           (try (.invoke (java.lang.reflect.Proxy/getInvocationHandler o) o pm args)
                (catch Throwable e (throw (Compiler$CF$Rt/unwrap e))))
-          (throw (AbstractMethodError. (str (.getName (class o)) "." key))))))))
+          (throw (AbstractMethodError. (if-let [d (when c (world-abstract c key))]
+                                         (abstract-text o key d)
+                                         (str (.getName (class o)) "." key)))))))))
+
+(defn- first-method-of
+  "The control super-default's interp/method-of: k's own method of key, its superclass's, its first interface's that has one."
+  [^Compiler$CF$Klass k key]
+  (when k
+    (or (.declared k key) (first-method-of (.-sup k) key) (some #(first-method-of % key) (seq (.-ifaces k))))))
 
 (defn- world-call [a nargs]
   (let [[owner nm] (split-member (:member a)) desc (:desc a) key (str nm desc) h (host)
@@ -1621,8 +1671,13 @@
             (fn [^objects vs] (.invoke ^Compiler$CF$Meth ctor (aget vs 0) (rest-args vs)) nil))
           (let [c (interp/internal->class owner)]
             (fn [^objects vs] (.superCtor h (aget vs 0) c desc (rest-args vs)) nil)))
-        (if-let [mt (and k (interp/method-of k key))]
-          (fn [^objects vs] (.invoke ^Compiler$CF$Meth mt (null-check (aget vs 0)) (rest-args vs)))
+        (if-let [mt (and k (if (ctl? "super-default") (first-method-of k key) (interp/method-of k key)))]
+          (fn [^objects vs]
+            (let [o (null-check (aget vs 0))]
+              ;; invokespecial's method selected is abstract (JVMS 6.5; classes compiled apart): HotSpot's message
+              (if (pos? (bit-and (.-flags ^Compiler$CF$Meth mt) 0x0400))
+                (throw (AbstractMethodError. (method-text owner key)))
+                (.invoke ^Compiler$CF$Meth mt o (rest-args vs)))))
           (if (and (#{"toString" "hashCode" "equals" "clone"} nm)
                    (= (interp/real-method owner nm desc) (interp/find-method Object nm desc)))
             (if (and (= nm "clone") (not (ctl? "super-clone")))
@@ -1632,7 +1687,12 @@
                                   (or (Compiler$CF$Rt/cloneOf o) (.superCall h o Object "clone()Ljava/lang/Object;" (object-array 0)))))
               (fn [^objects vs] (.objectMethod h nm (null-check (aget vs 0)) (when (> (alength vs) 1) (aget vs 1)))))
             (let [c (loop [kk k] (if kk (if (.-sup kk) (recur (.-sup kk)) (.-superClass kk)) (interp/internal->class owner)))]
-              (fn [^objects vs] (.superCall h (null-check (aget vs 0)) c key (rest-args vs)))))))
+              ;; the control super-owner: the world superclass's own answer (Map's default, where the class implements ConcurrentMap)
+              (let [c (if (ctl? "super-owner") c (interp/super-owner k c key))]
+                (if (vector? c)
+                  (fn [^objects vs] (null-check (aget vs 0))
+                    (throw (if (= AbstractMethodError (c 0)) (AbstractMethodError. ^String (c 1)) (IncompatibleClassChangeError. ^String (c 1)))))
+                  (fn [^objects vs] (.superCall h (null-check (aget vs 0)) c key (rest-args vs)))))))))
 
       (:virtual :interface)
       (if (:array a)
@@ -1646,8 +1706,9 @@
             (let [o (null-check (aget vs 0)) args (rest-args vs)]
               (if pm
                 (.invoke ^Compiler$CF$Meth pm o args)
-                (if-let [m (when-let [ok (.klassOf h o)] (jk/select ok key @rk))]
-                  (.invoke ^Compiler$CF$Meth m o args)
+                (if-let [^Compiler$CF$Meth m (when-let [ok (.klassOf h o)] (jk/select ok key @rk))]
+                  (do (when (jk/abstract? m) (throw (AbstractMethodError. (jk/abstract-text o k rm m))))
+                      (.invoke m o args))
                   (cond
                     (nil? rm) (world-method-of o key args)
                     obj-clone (or (Compiler$CF$Rt/cloneOf o) (.invoke h rm o args))
@@ -1888,8 +1949,9 @@
 (defonce ^:private originals (atom nil))
 
 (defn- layouts
-  "The field layouts of classes ns (supertypes first): {NAME {:fields :field-index :captures :capture-index :nfields}}, an
-  object's fields the superclasses' first, then the declared, this$0 and the captured values' (interp's layout!)."
+  "The field layouts of classes ns (supertypes first): {NAME {:this0 :fields :field-index :captures :capture-index
+  :nfields}}, an object's fields the superclasses' first, then the declared, the outer instance's (this$N, :this0) and the
+  captured values' (interp's layout!)."
   [ns decls]
   (reduce (fn [acc n]
             (let [d (a/decl n) sup (:super d)
@@ -1897,7 +1959,8 @@
                   caps (when (#{:local :anon} (:nesting d)) (vec (:captures @(:state d))))
                   fs (jk/instance-fields (decls n))
                   own (- (count fs) (count caps))]
-              (assoc acc n {:fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs)
+              (assoc acc n {:this0 (:outer-field (decls n))
+                            :fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs)
                             :field-index (into {} (map-indexed (fn [i [nm _]] [nm (+ base i)]) fs))
                             :captures caps
                             :capture-index (into {} (map-indexed (fn [i b] [(:id b) (+ base own i)]) caps))
@@ -1938,7 +2001,7 @@
                            (:fields d))
              :methods (mapv (fn [m] {:name (:name m) :desc (:desc m) :flags (long (:flags m))}) (:methods d))}
       (:super d) (assoc :super (cname (:super d)))
-      (:outer-instance? d) (assoc :outer-instance (t/internal->desc (:outer d)))
+      (:outer-instance? d) (assoc :outer-instance (t/internal->desc (:outer d)) :outer-field (a/this0-name n))
       (seq caps) (assoc :captures (mapv (fn [b] [(a/capture-field-name n b) (:type b)]) caps))
       (:enum-body d) (assoc :enum-body true)
       (fn-class? d) (assoc :fn true)
@@ -2003,7 +2066,7 @@
         fields (fn [n] {:fields (mapv (fn [f] {:name (:name f) :desc (:desc f) :flags (long (:flags f))}) (:fields (a/decl n)))})
         d (fn [n] (let [d (a/decl n)]
                     (cond-> (fields n)
-                      (:outer-instance? d) (assoc :outer-instance (t/internal->desc (:outer d)))
+                      (:outer-instance? d) (assoc :outer-instance (t/internal->desc (:outer d)) :outer-field (a/this0-name n))
                       (#{:local :anon} (:nesting d)) (assoc :captures (mapv (fn [b] [(a/capture-field-name n b) (:type b)]) (:captures @(:state d)))))))
         units (atom (sorted-map)) lambdas (atom []) refused (atom {})]
     (binding [*root* root *refused* refused *place* [true nil] *layouts* (layouts laid (into {} (map (juxt identity d)) laid)) *units* units *lambdas* lambdas]
@@ -2033,6 +2096,7 @@
       (binding [a/*accessors* false]
         (let [names (interp/analyze-forms ns forms siblings)
               order (vec (remove #(or (:declared-only (a/decl %)) (:switch-holder (a/decl %))) @(:order a/*unit*)))
+              _ (interp/check-sealed! order)
               no (vec (keep (fn [n] (when-let [u (unbuilt n)] [n u])) order))]
           (if (seq no)
             {:unbuilt no}
@@ -2052,7 +2116,8 @@
                     {:keys [ks lambda]} (load-units! ts (resolver @env/*compile-set*))]
                 (doseq [c order]
                   (count! [:klass (klass-kind c)] :core)
-                  (swap! env/defined assoc c (assoc (a/decl c) :class (.-cls ^Compiler$CF$Klass (ks c)) :loader nil)))
+                  (swap! env/defined assoc c (assoc (a/decl c) :class (.-cls ^Compiler$CF$Klass (ks c)) :loader nil
+                                                    :permitted (#'interp/permits-of c order))))
                 (jk/republish! ks)
                 (doseq [c order] (#'interp/republish! c ks))
                 (when-let [j @judge] ((:classes j) (mapv (fn [c] [(klass-kind c) (decls c) (ks c)]) order) @lambdas lambda))

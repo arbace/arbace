@@ -1,0 +1,75 @@
+;; ex-info's stack trace (exinfo-lazy-1224; doc/VENDOR-NOTES.md): Clojure's ex-info takes its own frames off the new exception's trace
+;; (elide-top-frames); here the trace is made without them when it is first asked for. So a trace of ex-info is, frame for frame, the one
+;; of a RuntimeException made in the same place, each way it is asked for. Run by bin/arbace-go's smoke; the same answers from the
+;; executables before the change, which made each trace at once.
+(ns ex-info-trace
+  (:require [arbace.string :as str] [arbace.walk :as walk])
+  (:import [arbace.lang ExceptionInfo] [java.io ByteArrayInputStream ByteArrayOutputStream ObjectInputStream ObjectOutputStream PrintWriter StringWriter]))
+
+(def results (atom []))
+(defn check [what ok] (swap! results conj (boolean ok)) (when-not ok (println "FAIL" what)))
+
+(defn trace [^Throwable e] (vec (.getStackTrace e)))
+(defn cls [^StackTraceElement f] (.getClassName f))
+(defn own? [f] (= "arbace.core$ex_info" (cls f)))
+(defn text [^Throwable e] (let [w (StringWriter.)] (.printStackTrace e (PrintWriter. w true)) (str w)))
+(defn lines [e] (vec (rest (str/split-lines (text e)))))
+
+;; the two, made on one line
+(defn both [] [(ex-info "x" {:a 1}) (RuntimeException. "x")])
+(defn both-cause [c] [(ex-info "x" {:a 1} c) (RuntimeException. "x" c)])
+(defn deep [n f] (if (zero? n) (f) (let [r (deep (dec n) f)] (if (nil? r) nil r))))
+
+(doseq [n [0 1 10 100]]
+  (let [[a b] (deep n both)]
+    (check (str "the frames at depth " n) (= (trace a) (trace b)))
+    (check (str "the first at depth " n) (= "ex_info_trace$both" (cls (first (trace a)))))
+    (check (str "asked twice at depth " n) (= (trace a) (trace a)))
+    (check (str "at least the depth " n) (< n (count (trace a)))))
+  (let [[a b] (deep n both)] (check (str "printed at depth " n) (= (lines a) (lines b)))))
+
+(let [[a b] (both-cause (first (both)))]
+  (check "with a cause" (= (trace a) (trace b)))
+  (check "with a cause, printed" (and (= (lines a) (lines b)) (str/includes? (text a) "Caused by: arbace.lang.ExceptionInfo: x {:a 1}")))
+  (check "the cause's own" (= "ex_info_trace$both" (cls (first (trace (.getCause ^Throwable a)))))))
+
+;; made by compiled code: by apply, by walk's fn, by map
+(let [a (apply ex-info ["x" {}])] (check "by apply" (not (own? (first (trace a))))))
+(let [a (walk/postwalk (fn [x] (if (= x 1) (ex-info "x" {}) x)) [[[1]]])]
+  (check "under compiled frames" (let [t (trace (get-in a [0 0 0]))] (and (str/starts-with? (cls (first t)) "ex_info_trace$") (some #(= "arbace.walk$postwalk" (cls %)) t)))))
+(let [a (first (map ex-info ["x"] [{}]))] (check "called by map itself" (= "arbace.core$map" (first (str/split (cls (first (trace a))) #"\$fn")))))
+
+;; thrown and caught; the same trace, made where it was made
+(let [e (try (deep 3 #(throw (first (both)))) (catch ExceptionInfo e e))]
+  (check "thrown" (= "ex_info_trace$both" (cls (first (trace e))))))
+
+;; an exception that ex-info's call raises keeps ex-info's frame
+(let [e (try (ex-info "x" 1) (catch ClassCastException e e))]
+  (check "a wrong map" (some own? (trace e))))
+
+;; ExceptionInfo's own constructor (a subclass, whose constructor calls it, neither proxy nor a class of Java forms makes here: refused)
+(let [[a b] [(ExceptionInfo. "x" {}) (RuntimeException. "x")]] (check "the constructor" (= (trace a) (trace b))))
+
+;; a trace set before the first use, after it; filled in again; asked for by another thread first
+(let [t (into-array StackTraceElement [(StackTraceElement. "arbace.core$ex_info" "invoke" "f" 1) (StackTraceElement. "b.C" "m" "f" 2)])
+      a (first (both)) b (first (both))]
+  (.setStackTrace ^Throwable a t) (trace b) (.setStackTrace ^Throwable b t)
+  (check "set" (= (vec t) (trace a) (trace b))))
+(let [a (first (both)) b (RuntimeException. "y")]
+  (doseq [^Throwable e [a b]] (.fillInStackTrace e))
+  (check "filled in again" (and (= (trace a) (trace b)) (not= "ex_info_trace$both" (cls (first (trace a)))))))
+(let [[a b] (deep 20 both)
+      ts (mapv deref (mapv (fn [_] (future (trace a))) (range 8)))]
+  (check "from other threads" (and (apply = ts) (= (first ts) (trace b)))))
+
+;; as data, and written and read
+(let [m (Throwable->map (first (both)))]
+  (check "Throwable->map" (and (= 'ex_info_trace$both (ffirst (:trace m))) (= (first (:trace m)) (:at (first (:via m)))) (= {:a 1} (:data m)))))
+(let [[a b] (both) o (ByteArrayOutputStream.)]
+  (with-open [s (ObjectOutputStream. o)] (.writeObject s a))
+  (let [r (with-open [s (ObjectInputStream. (ByteArrayInputStream. (.toByteArray o)))] (.readObject s))]
+    (check "written and read" (and (= (trace r) (trace a) (trace b)) (= {:a 1} (ex-data r))))))
+
+(println (str "ex-info-trace: " (count (filter true? @results)) " passed, " (count (remove true? @results)) " failed"))
+(shutdown-agents)
+(System/exit (if (every? true? @results) 0 1))

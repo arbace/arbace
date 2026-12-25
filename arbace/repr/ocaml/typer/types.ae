@@ -31,6 +31,7 @@
 ;; Identifiers and paths (typing/ident.ml, typing/path.ml)
 
 (def stamp (atom 1000))
+(declare nodes)
 (declare abbrev-memo self-memo unify)
 (def scope-windows
   "Identifiers' scopes (Ident.create_scoped): [first-stamp last-stamp-or-nil scope] of each local structure item of an
@@ -112,6 +113,7 @@
             (if (:unify (ex-data e#))
               (do (doseq [[a# v#] @trail#] (reset! a# v#)) false)
               (throw e#))))))
+(declare tvar? repr)
 (defn set-level! [t l] (log-change! t) (swap! t assoc :level l))
 (defn link!
   "Btype.link_type: a variable's name passed to the unnamed variable it is linked to; nothing for two nodes already one (update_level
@@ -247,14 +249,15 @@
     (vec (concat ts (when-let [[_ args] (:name row)] args) [(:more row)]))))
 
 (defn map-row
-  "Ctype.copy_row: the row's types mapped by f, keep sharing the undecided fields' cells, more the new row variable"
+  "Ctype.copy_row: the row's types mapped by f, keep sharing the undecided fields' cells, more the new row variable; the undecided tags
+  of a fixed row are matched ones, which no closed row drops (`WrapPoly _ -> intA`, a GADT's row [< `TagA of int | `TagB ])"
   [f row keep more]
-  (let [row (row-repr row)]
+  (let [fixed? (some? (fixed-explanation row)) row (row-repr row)]
     (create-row (mapv (fn [[l fi]]
                         [l (let [v (field-view fi)]
                              (case (v 0)
                                :Rpresent (rf-present (some-> (v 1) f))
-                               :Reither (rf-either (mapv f (v 2)) (v 1) (v 3) (when keep fi))
+                               :Reither (rf-either (mapv f (v 2)) (v 1) (or fixed? (v 3)) (when keep fi))
                                rf-absent))])
                       (:fields row))
                 more (:closed row) (:fixed row)
@@ -299,7 +302,6 @@
 (defn opened-object [t] (#{:Tvar :Tunivar} ((desc (object-row t)) 0)))
 
 (defn begin-def [] (swap! current-level inc))
-(defn end-def [] (swap! current-level dec))
 (def nongen-level
   "Ctype.nongen_level: the level a non-generalizable variable is lowered to, or nil for the current one; a class's definition raises
   the current level alone (begin_class_def), so that a weak variable of its `let` or of an instance variable stays outside of it"
@@ -309,14 +311,14 @@
 (defmacro with-local-level
   "Ctype.with_local_level: body at a fresh level"
   [& body]
-  `(do (begin-def) (try (with-raised-nongen-level (fn [] ~@body)) (finally (end-def)))))
+  `(let [l# @current-level] (begin-def) (try (with-raised-nongen-level (fn [] ~@body)) (finally (reset! current-level l#)))))
 (defmacro with-local-level-for-class
   "Ctype.with_local_level_for_class: body at a fresh level, the nongen level as it was"
   [& body]
-  `(let [n# @nongen-level]
+  `(let [n# @nongen-level l# @current-level]
      (reset! nongen-level (or n# @current-level))
      (begin-def)
-     (try (do ~@body) (finally (end-def) (reset! nongen-level n#)))))
+     (try (do ~@body) (finally (reset! current-level l#) (reset! nongen-level n#)))))
 
 (defn children [d]
   (case (d 0)
@@ -333,10 +335,25 @@
     :Tfield [(d 3) (d 4)]
     []))
 
+(defn commu-ok?
+  "Types.is_commu_ok: an arrow whose arguments may be given in another order than its own: any but one that an application of a function not
+  yet known made (type-application's [:Tarrow l a r cell]), until it meets such an arrow"
+  [d]
+  (loop [c (get d 4)] (cond (nil? c) true (= :ok c) true (nil? @c) false :else (recur @c))))
+(defn- link-commu!
+  "Ctype.unify3's commutation marks of two arrows"
+  [d1 d2]
+  (let [end (fn [c] (if (and c (not= :ok c) @c) (recur @c) c)) c1 (end (get d1 4)) c2 (end (get d2 4))
+        cell? #(and % (not= :ok %)) put! (fn [c v] (log-change! c) (reset! c v))]
+    (cond (and (cell? c1) (cell? c2)) (when-not (identical? c1 c2) (put! c1 c2))
+          (cell? c1) (put! c1 :ok)
+          (cell? c2) (put! c2 :ok))))
+(defn arrow-known! "The arrow of description d made one whose order is known (an abstraction's)" [d] (link-commu! d nil))
+
 (defn map-desc [f d]
   (case (d 0)
     :Tvar d
-    :Tarrow [:Tarrow (d 1) (f (d 2)) (f (d 3))]
+    :Tarrow (cond-> [:Tarrow (d 1) (f (d 2)) (f (d 3))] (not (commu-ok? d)) (conj (atom nil)))
     :Ttuple [:Ttuple (mapv (fn [[l t]] [l (f t)]) (d 1))]
     :Tconstr [:Tconstr (d 1) (mapv f (d 2))]
     :Tpoly [:Tpoly (f (d 1)) (mapv f (d 2))]
@@ -403,8 +420,39 @@
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Type declarations: {:path :params [t] :kind [:abstract] | [:variant [cdecl]] | [:record [ldecl] repr] | [:open]
-;;   :manifest t-or-nil :immediate bool :variance [:co|:inv ...]} with descriptions built by `constructors-of` and
+;;   :manifest t-or-nil :private bool :immediate bool :variance [Variance.t ...]} with descriptions built by `constructors-of` and
 ;;   `labels-of` (datarepr.ml)
+
+;; types.ml's Variance.t: seven bits, as its `single` gives them
+(def may-pos 1) (def may-neg 6) (def may-weak 4) (def v-inj 8) (def v-pos 25) (def v-neg 46) (def v-full 63)
+(def v-unknown 7) (def v-covariant v-pos) (def v-contravariant v-neg)
+(defn vmem? "Variance.mem" [f v] (= f (bit-and f v)))
+(defn v-conjugate "Variance.conjugate" [v]
+  (reduce (fn [r [a b]] (if (vmem? a v) (bit-or r b) r)) (bit-and v (bit-or v-inj may-weak)) [[may-pos may-neg] [may-neg may-pos] [v-pos v-neg] [v-neg v-pos]]))
+(defn v-compose "Variance.compose" [v1 v2]
+  (let [m (fn [a b] (and (vmem? a v1) (vmem? b v2)))]
+    (if (m v-full v-inj)
+      v-full
+      (reduce (fn [r [c f]] (if c (bit-or r f) r)) 0
+              [[(or (m may-pos may-pos) (m may-neg may-neg)) may-pos] [(or (m may-pos may-neg) (m may-neg may-pos)) may-neg]
+               [(or (and (vmem? may-weak v1) (not= 0 v2)) (and (not= 0 v1) (vmem? may-weak v2))) may-weak] [(m v-inj v-inj) v-inj]
+               [(or (m v-pos v-pos) (m v-neg v-neg)) v-pos] [(or (m v-pos v-neg) (m v-neg v-pos)) v-neg]]))))
+(defn decl-variance
+  "The variances of a declaration's n parameters: unknown (Variance.unknown_signature) where it has none"
+  [decl n]
+  (vec (take n (concat (:variance decl) (repeat v-unknown)))))
+
+(defn row-name? "Btype.is_row_name: the name `t#row` of a private row type's row" [s] (str/ends-with? s "#row"))
+(defn constr-row?
+  "Btype.is_constr_row: a private row, `t#row`"
+  [t] (let [d (desc t)] (and (= :Tconstr (d 0)) (row-name? (path-last (d 1))))))
+(defn has-constr-row? "Btype.has_constr_row" [t]
+  (let [t (repr t) d (desc t)] (constr-row? (case (d 0) :Tobject (object-row t) :Tvariant (row-more (d 1)) t))))
+(defn expansion?
+  "Env.find_type_expansion: a declaration's manifest is known to the type system, not that of a private abbreviation (`type t = private
+  int`: find_type_expansion_opt's alone) but a private row's"
+  [decl]
+  (boolean (and decl (:manifest decl) (or (not (:private decl)) (not= :abstract ((:kind decl) 0)) (has-constr-row? (:manifest decl))))))
 
 (defn constructors-of
   "Datarepr.constructor_descrs: each constructor's description, tags numbered among the constant and the block
@@ -470,6 +518,7 @@
               n)))))))
 
 (defn instance [t] (copy-with t (atom {})))
+(defn instance-with "An instance over memo, an atom of a map, so that what several types share stays shared" [memo t] (copy-with t memo))
 (declare subst)
 (defn instance-univars
   "Ctype.copy_sep: the body t of a polytype with its universal variables univs replaced by ts; only the nodes that have one of them
@@ -492,13 +541,17 @@
                             t
                             (let [n (newty [:Tvar nil])]
                               (swap! m assoc t n)
-                              (let [d (desc t) d' (map-desc go d) u (when (and fixed (= :Tvariant (d 0))) (row-more (d 1)))]
+                              (let [d (desc t) d' (map-desc go d) u (when (= :Tvariant (d 0)) (row-more (d 1)))]
                                 (swap! n assoc :desc
-                                       (if (and u (contains? @m u) (= :Tunivar ((desc u) 0)))
+                                       (if (and fixed u (contains? @m u) (= :Tunivar ((desc u) 0)))
                                          [:Tvariant (assoc (d' 1) :fixed [:Univar u]
                                                            :fields (mapv (fn [[l f]] [l (if (= :RFeither (f 0)) [(f 0) (assoc (f 1) :matched true)] f)])
                                                                          (:fields (d' 1))))]
-                                         d')))
+                                         ;; (an instance's own: its tags undecided as a variable's are)
+                                         (if (and u (contains? @m u))
+                                           [:Tvariant (assoc (d' 1) :fixed nil
+                                                             :fields (mapv (fn [[l f]] [l (if (= :RFeither (f 0)) [(f 0) (assoc (f 1) :matched false)] f)]) (:fields (d' 1))))]
+                                           d'))))
                               n)))))]
       (visit nil t)
       (doseq [u (vec (keys @m)) :when (.containsKey parents u)] (mark u))
@@ -509,6 +562,14 @@
   [t]
   (let [t (repr t) d (desc t)]
     (if (= :Tpoly (d 0)) (instance-univars (d 2) (vec (repeatedly (count (d 2)) #(newvar))) (d 1)) t)))
+(defn poly-scheme
+  "A polytype's body with its universal variables generic, a value's scheme: itself when t is none"
+  [t]
+  (let [t (repr t) d (desc t) saved @current-level]
+    (if (not= :Tpoly (d 0)) t
+      (try (reset! current-level generic-level)
+           (instance-univars (d 2) (mapv (fn [u] (newvar ((desc u) 1))) (d 2)) (d 1))
+           (finally (reset! current-level saved))))))
 (defn instance-list [ts] (let [m (atom {})] (mapv #(copy-with % m) ts)))
 
 (defn subst
@@ -534,11 +595,12 @@
 
 (def ^:dynamic *find-type* (fn [p] nil))
 
+(def ^:dynamic *reify* "Ctype.reify for a GADT pattern's unification: (fn [t]), or nil" nil)
 (def ^:dynamic *gadt-equation*
   "In a GADT pattern: (fn [t1 t2] added?) adds a local equation for a locally abstract type (Ctype's pattern mode)"
   nil)
 
-(def ^:private ^:dynamic *expanding*
+(def ^:dynamic *expanding*
   "The expansions under way of declarations with constrained parameters, [decl args body]: Ctype.subst memorizes the body before it
   unifies the parameters with the arguments, so the same abbreviation met inside that unification is that body" nil)
 
@@ -622,12 +684,12 @@
   "Ctype.try_expand_head, its step an abbreviation's expansion by (expand decl args level), nil when it cannot be expanded: the type
   with its head abbreviations expanded; Ctype's memorized abbreviations (a path applied to the same argument nodes expands to one
   node, a local equation's afresh), a memorized expansion that unification has linked back into the chain expanded afresh"
-  [expand t]
+  [expand t & [private?]]
   (loop [t (repr t) seen #{}]
     (let [d (desc t)]
       (if (= :Tconstr (d 0))
         (let [decl (*find-type* (d 1))]
-          (if (and decl (:manifest decl))
+          (if (and decl (if private? (:manifest decl) (expansion? decl)))
             (let [fresh #(expand decl (d 2) (level t))
                   ;; (queue 546) a declaration with constrained parameters expands afresh: its expansion unifies, so a memorized one
                   ;; would carry another context's bindings (a GADT branch's local equations)
@@ -665,7 +727,9 @@
 (defn expand-head
   "Ctype.expand_head: the type with its head abbreviations expanded; never fails, an abbreviation that cannot be expanded kept"
   [t] (expand-head-with try-expand-decl t))
-(def expand-head-opt expand-head)
+(defn expand-head-opt
+  "Ctype.expand_head_opt: private abbreviations expanded too, for what a type is at run time (Typeopt)"
+  [t] (expand-head-with try-expand-decl t true))
 
 (defn- expand-head-unif
   "Ctype.expand_head_unif: expand-head for unify, raising :unify where an abbreviation's constraint fails"
@@ -704,8 +768,9 @@
 
 (defn subst-module-ident
   "Ctype.instance_funct ~id_in ~p_out: t copied where a path names the module identifier id, that identifier replaced
-  by the path p (the nodes that mention none shared)"
-  [id p t]
+  by the path p (the nodes that mention none shared); level: an application's result, whose nodes with p are of the level of
+  the application, not of the function's (`fun f (module M : T) x -> r := f (module M) x`, M.t of a level under M's)"
+  [id p t & [level']]
   (let [sp (fn sp [q] (case (q 0) :Pident (if (= (q 1) id) p q) :Pdot [:Pdot (sp (q 1)) (q 2)] :Papply [:Papply (sp (q 1)) (sp (q 2))]))
         memo (atom {})]
     (letfn [(go [t]
@@ -713,7 +778,7 @@
                 (cond
                   (contains? @memo t) (@memo t)
                   (not (type-mentions? id t)) t
-                  :else (let [n (newty2 (level t) [:Tvar nil])]
+                  :else (let [n (newty2 (if level' (max level' (level t)) (level t)) [:Tvar nil])]
                           (swap! memo assoc t n)
                           (swap! n assoc :desc (let [d (map-desc go (desc t))]
                                                  (case (d 0)
@@ -770,17 +835,37 @@
   (when-let [st (:stamp id)]
     (when (and (not (:global id)) (not (:predef id)) (< st unit-stamp-base))
       (some (fn [[s0 s1 sc]] (when (and (< s0 st) (or (nil? s1) (<= st s1))) sc)) (rseq @scope-windows)))))
+(defn- local-ident?
+  "Whether an identifier is stamped in an expression's scope (with-scope), not only in a structure item's"
+  [id]
+  (let [st (:stamp id)]
+    (when (and st (not (:global id)) (not (:predef id)) (< st unit-stamp-base))
+      (some (fn [[s0 s1 _ item?]] (and (not item?) (< s0 st) (or (nil? s1) (<= st s1)))) @scope-windows))))
 
+(defn close-scopes! "The scope windows from the ith on end here" [i]
+  (let [st @stamp] (swap! scope-windows (fn [ws] (into (subvec ws 0 i) (map (fn [w] (update w 1 #(or % st)))) (subvec ws i))))))
 (defmacro with-scope
   "body with the identifiers it creates scoped at the current level (Ctype.create_scope)"
   [& body]
   `(let [i# (count @scope-windows)]
      (swap! scope-windows conj [@stamp nil @current-level])
-     (try (do ~@body) (finally (swap! scope-windows assoc-in [i# 1] @stamp)))))
+     (try (do ~@body) (finally (close-scopes! i#)))))
+
+(defn create-scope!
+  "Ctype.create_scope: the level raised for good (until an enclosing with-local-level ends), the identifiers created from here on scoped there:
+  a weak variable met before does not take a type of theirs"
+  []
+  (swap! current-level inc)
+  (when @nongen-level (reset! nongen-level @current-level))
+  (swap! scope-windows conj [@stamp nil @current-level :item]))
 
 (declare expand-head)
 
 (defn- escape-error [p] (throw (ex-info "Unify" {:unify :escape :path p})))
+
+(def ^:dynamic *normalize-modtype-path*
+  "Env.normalize_modtype_path: a module type path through module type abbreviations is its definition's (set by the
+  environment)" identity)
 
 (defn update-level
   "Ctype.update_level: the levels of t's nodes lowered to lv; an abbreviation whose path is scoped deeper than lv
@@ -803,6 +888,13 @@
           (throw (ex-info "Unify" {:unify :escape-self}))
           (and (= :Tunivar (d 0)) (< lv (:scope @t lv))) (throw (ex-info "Unify" {:unify :escape-univar}))
           (and sc (< lv sc)) (escape-error (d 1))
+          ;; a package's module type scoped deeper: by its normalized path, or it escapes
+          (and (= :Tpackage (d 0)) (let [h (path-head (d 1)) s (or (:scope h) (ident-scope h))] (and s (< lv s))))
+          (let [q (*normalize-modtype-path* (d 1))]
+            (when (= q (d 1)) (escape-error (d 1)))
+            (log-change! t)
+            (swap! t assoc :desc (assoc d 1 q))
+            (update-level lv t))
           (and con? (seq (d 2)))
           ;; its level first, as set_level (): `'a it as 'a` is among its own arguments
           (let [lt (level t)]
@@ -822,15 +914,16 @@
           :else (do (set-level! t lv)
                     (run! #(update-level lv %) (children d))))))))
 
-(def ^:dynamic *normalize-modtype-path*
-  "Env.normalize_modtype_path: a module type path through module type abbreviations is its definition's (set by the
-  environment)" identity)
-
 (def ^:dynamic *normalize-type-path*
   "Env.normalize_type_path: a type path through an alias is its target's (set by the environment)" identity)
 
 (def ^:dynamic *classic*
   "-nolabels (Clflags.classic): labelled and unlabelled arrows unify (but optional ones)" false)
+(declare is-optional)
+(defn- compatible-labels?
+  "Ctype.compatible_labels, out of pattern mode: equal, or under -nolabels neither optional"
+  [a b]
+  (or (= a b) (and *classic* (not (is-optional a)) (not (is-optional b)))))
 
 ;; Ctype.identifier_escape (queue 534): a dependent arrow's result unified with an arrow's, its parameter's identifier id
 ;; erased first: each type whose path names id expanded in place (try_expand_safe, the node linked to its expansion) with id
@@ -839,10 +932,39 @@
 (def package-subtype
   "(fn [p1 constraints1 p2 constraints2]): Typemod's package_subtype, true when the first package's module type is included in the
   second's (set by the typemod namespace)" (atom nil))
+(def package-type
+  "(fn [p names]): the definition of the type names in the module type p, :absent, :abstract, or :no for one that is no plain
+  abbreviation or cannot be said outside of it (set by the env namespace)" (atom nil))
+(defn- complete-package
+  "Ctype.complete_type_list: the constraints cs of a package of module type p, with those of ds it lacks as p defines them; nil when
+  p defines one not or not so (absent?: left out)"
+  [p cs ds & [absent?]]
+  (let [have (set (map first cs))
+        more (map (fn [[n]] [n (if @package-type (@package-type p n) :no)]) (remove #(have (first %)) ds))]
+    (if (empty? more)
+      cs
+      (when-not (some (fn [[_ t]] (or (= :no t) (and (keyword? t) (not absent?)))) more)
+        (vec (sort-by first (concat cs (remove #(keyword? (second %)) more))))))))
 (def bind-functor-param "(fn [id pack-path constraints f]): f called with id bound to a module of the package's type, then id's entry restored" (atom nil))
 
 (declare unify-error)
-(defn- identifier-escape! [id t err]
+(defn arrow-modules
+  "The identifiers of dependent arrows (env's tfunctor-ident) that t names out of their arrows"
+  [t]
+  (let [seen (atom #{}) out (atom #{})]
+    (letfn [(go [bound t]
+              (let [t (repr t) d (desc t)]
+                (when-not (@seen [t bound])
+                  (swap! seen conj [t bound])
+                  (when (#{:Tconstr :Tpackage} (d 0))
+                    (let [h (path-head (d 1))] (when (and (:arrow h) (not (bound h))) (swap! out conj h))))
+                  (run! #(go (if (= :Tfunctor (d 0)) (conj bound (d 2)) bound) %) (children d)))))]
+      (go #{} t))
+    @out))
+
+(defn identifier-escape!
+  "Ctype.identifier_escape: the types of t through the module identifier id expanded in place, (err) for one that has no expansion"
+  [id t err]
   (let [seen (atom #{})]
     (letfn [(go [t] (let [t (repr t)]
                       (when-not (@seen t)
@@ -859,6 +981,19 @@
                                 (err)))
                             (doseq [c (children d)] (go c)))))))]
       (go t))))
+
+(defn- functor-as-arrow
+  "A dependent arrow against an arrow (Ctype.moregen's and eqtype's Tfunctor against Tarrow): [its argument's type its result], the parameter
+  erased from the result by identifier_escape, else (err)"
+  [[_ _ id p cs body] err]
+  (let [pack (newty [:Tpackage p cs])]
+    (if-not (type-mentions? id body)
+      [pack body]
+      (if-let [r (nondep-package id cs body)]
+        [pack r]
+        (do (when-not @bind-functor-param (err))
+            (@bind-functor-param id p cs #(identifier-escape! id body err))
+            [pack body])))))
 
 (defn unify-error [t1 t2]
   (when-not (and *gadt-equation* t1 t2 (*gadt-equation* t1 t2))
@@ -881,6 +1016,13 @@
          [(side 1 t1 d1) (side 2 t2 d2)]
          (finally (reset! current-level saved)))))
 
+(defn- param-pair
+  "The two parameters of arrows, or types of methods, to compare: where one is a polytype and the other not, their bodies (OCaml's every parameter and method is a Tpoly
+  node: a variable does not stand for a polytype)"
+  [a b]
+  (let [a (repr a) b (repr b) p? (= :Tpoly ((desc a) 0)) q? (= :Tpoly ((desc b) 0))]
+    (if (= p? q?) [a b] (enter-poly a (desc a) b (desc b)))))
+
 (defn- unify-univar
   "Ctype.unify_univar over enter-poly's copies: two universal variables of one binder, a side each, neither paired yet, are one from now on
   (linked); any other two are distinct"
@@ -898,7 +1040,7 @@
   "An abbreviation some of whose parameters its manifest does not mention"
   [p]
   (let [decl (*find-type* p)]
-    (when (and decl (:manifest decl) (seq (:params decl)))
+    (when (and (expansion? decl) (seq (:params decl)))
       (let [seen (atom #{}) found (atom #{})]
         (letfn [(go [t] (let [t (repr t)]
                           (when-not (@seen t)
@@ -936,12 +1078,23 @@
           ;; Ctype.unify2: the heads expanded, so an abbreviation's parameters its expansion drops stay apart
           (unify (expand-head-unif t1) (expand-head-unif t2))
           (and (= :Tconstr (d1 0) (d2 0)) (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1)))))
+          (if (and *reify* *gadt-equation* (= :Pdot ((d1 1) 0)) (seq (d1 2))
+                   (or (not (identical? t1 (repr (expand-head-unif t1))))
+                       (let [decl (*find-type* (d1 1))] (or (nil? decl) (= :abstract ((:kind decl) 0))))))
+            ;; Ctype.unify3 in pattern mode: an abstract type of a module's keeps a parameter apart unless it is injective; the variables
+            ;; in it are reified all the same (#13579: `type 'a t = unit` behind a functor's parameter)
+            (let [e1 (expand-head-unif t1) e2 (expand-head-unif t2)]
+              (if-not (and (identical? (repr e1) t1) (identical? (repr e2) t2))
+                (unify e1 e2)
+                (let [decl (*find-type* (d1 1)) n (count (d1 2))]
+                  (doseq [[i a b] (map vector (if decl (map #(vmem? v-inj %) (decl-variance decl n)) (repeat n false)) (d1 2) (d2 2))]
+                    (if i (unify a b) (do (*reify* a) (*reify* b)))))))
           ;; Ctype.unify3 links the first to the second before their arguments, so that two recursive ones (`'a it as 'a`) end: here
           ;; a pair met again inside its own arguments' unification is taken as equal
           (when-not (some (fn [[a b]] (and (identical? a t1) (identical? b t2))) @unifying)
             (let [saved @unifying]
               (reset! unifying (cons [t1 t2] saved))
-              (try (unify-list (d1 2) (d2 2)) (finally (reset! unifying saved)))))
+              (try (unify-list (d1 2) (d2 2)) (finally (reset! unifying saved))))))
           ;; Ctype.unify3: an object linked to the abbreviation it is unified with (not to its expansion)
           (and (= :Tconstr (d1 0)) (identical? (repr (expand-head-unif t1)) t2)) nil
           (and (= :Tconstr (d2 0)) (identical? (repr (expand-head-unif t2)) t1)) nil
@@ -952,7 +1105,7 @@
           ;; (queue 546) an abbreviation of a scoped module (an unpacked `(module A)`'s A.types) first and the object second:
           ;; the object (an annotation's, a newtype's result) not linked to it, as unify3 links t1's expansion to t2 (linked, the
           ;; function's result named its own A, which then leaked its locally abstract types; ppxlib's versions.ml)
-          (and (= :Tconstr (d1 0)) (= :Tobject (d2 0)) (ident-scope (path-head (d1 1))) (= :Tobject ((desc (expand-head-unif t1)) 0)))
+          (and (= :Tconstr (d1 0)) (= :Tobject (d2 0)) (local-ident? (path-head (d1 1))) (= :Tobject ((desc (expand-head-unif t1)) 0)))
           (unify-fields ((desc (expand-head-unif t1)) 1) (d2 1))
           (and (= :Tconstr (d1 0)) (= :Tobject (d2 0)) (= :Tobject ((desc (expand-head-unif t1)) 0)))
           (let [saved @t2 e (expand-head-unif t1)]
@@ -968,24 +1121,27 @@
           (and (= :Tarrow (d1 0) (d2 0))
                (or (= (d1 1) (d2 1))
                    (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
-          (do (unify (d1 2) (d2 2)) (unify (d1 3) (d2 3)))
-          ;; Ctype.compare_package's eq_package_path: the paths equal, or equal once normalized
-          (and (= :Tpackage (d1 0) (d2 0)) (= (map first (d1 2)) (map first (d2 2)))
-               (or (= (d1 1) (d2 1)) (= (*normalize-modtype-path* (d1 1)) (*normalize-modtype-path* (d2 1)))))
-          (unify-list (mapv second (d1 2)) (mapv second (d2 2)))
-          ;; (queue 547) Ctype.unify_package otherwise: the constraints unified, then each package's module type included in the
-          ;; other's (!package_subtype, Typemod's: two module types alike under different paths, base's Hashtbl_intf.Key.S and
-          ;; Hashable_intf.Key)
-          (and (= :Tpackage (d1 0) (d2 0)) (= (map first (d1 2)) (map first (d2 2))) @package-subtype)
-          (do (unify-list (mapv second (d1 2)) (mapv second (d2 2)))
-              (when-not (and (@package-subtype (d1 1) (d1 2) (d2 1) (d2 2)) (@package-subtype (d2 1) (d2 2) (d1 1) (d1 2)))
-                (unify-error t1 t2)))
-          ;; Ctype.unify3's Tfunctor pair: the labels and packages equal, the results with the second's parameter
-          ;; renamed to the first's
-          (and (= :Tfunctor (d1 0) (d2 0)) (= (d1 1) (d2 1)) (= (map first (d1 4)) (map first (d2 4)))
-               (or (= (d1 3) (d2 3)) (= (*normalize-modtype-path* (d1 3)) (*normalize-modtype-path* (d2 3)))))
-          (do (unify-list (mapv second (d1 4)) (mapv second (d2 4)))
-              (unify (d1 5) (subst-module-ident (d2 2) [:Pident (d1 2)] (d2 5))))
+          (do (let [[a b] (param-pair (d1 2) (d2 2))] (unify a b)) (unify (d1 3) (d2 3)) (link-commu! d1 d2))
+          ;; Ctype.unify_package (compare_package): the constraints unified, those of one package alone against the other's own
+          ;; definitions, then the paths equal once normalized or each package's module type included in the other's
+          ;; (!package_subtype, Typemod's: two module types alike under different paths, base's Hashtbl_intf.Key.S and Hashable_intf.Key)
+          (= :Tpackage (d1 0) (d2 0))
+          (let [c1 (complete-package (d1 1) (d1 2) (d2 2)) c2 (complete-package (d2 1) (d2 2) (d1 2))]
+            (when-not (and c1 c2) (unify-error t1 t2))
+            (unify-list (mapv second c1) (mapv second c2))
+            (when-not (or (= (d1 1) (d2 1)) (= (*normalize-modtype-path* (d1 1)) (*normalize-modtype-path* (d2 1)))
+                          (and @package-subtype (@package-subtype (d1 1) (d1 2) (d2 1) (d2 2)) (@package-subtype (d2 1) (d2 2) (d1 1) (d1 2))))
+              (unify-error t1 t2)))
+          ;; Ctype.unify3's Tfunctor pair: the labels equal, the packages unified (unify_package), then the results with the second's
+          ;; parameter renamed to the first's; a variable of theirs may not become a type of the parameter (its scope is the arrow's:
+          ;; occur_univar_or_unscoped)
+          (and (= :Tfunctor (d1 0) (d2 0)) (= (d1 1) (d2 1)))
+          (let [id (d1 2) r2 (subst-module-ident (d2 2) [:Pident id] (d2 5))
+                vs (filterv tvar? (nodes [(d1 5) r2]))]
+            (unify (newty [:Tpackage (d1 3) (d1 4)]) (newty [:Tpackage (d2 3) (d2 4)]))
+            ;; where the parameter is a module of the package (its constraints: Z.t is int of `(module Z : T with type t = int) -> Z.t`)
+            (if @bind-functor-param (@bind-functor-param id (d1 3) (d1 4) #(unify (d1 5) r2)) (unify (d1 5) r2))
+            (when (some #(type-mentions? id %) vs) (unify-error t1 t2)))
           ;; a Tfunctor against an arrow: equal when its result does not depend on its parameter (the package the
           ;; arrow's argument)
           ;; (queue 531) its result's S.n taken as the package's constraint for n, as identifier_escape_for expands them, when
@@ -1092,7 +1248,7 @@
     (try
       (unify (build-fields l1 miss1 va) rest2)
       (unify rest1 (build-fields l2 miss2 va))
-      (doseq [[_ k1 t1 k2 t2] pairs] (unify-kind k1 k2) (unify t1 t2))
+      (doseq [[_ k1 t1 k2 t2] pairs] (unify-kind k1 k2) (let [[a b] (param-pair t1 t2)] (unify a b)))
       (catch arbace.lang.ExceptionInfo e (reset! rest1 s1) (reset! rest2 s2) (throw e)))))
 
 (defn- unify-row-field
@@ -1197,7 +1353,7 @@
 (defn- expand-abbrev-once
   "Ctype.expand_abbrev after safe_abbrev: t's abbreviation expanded once, nil when it cannot be"
   [t]
-  (let [d (desc t) decl (*find-type* (d 1))] (try-expand-decl decl (d 2) (level t))))
+  (let [d (desc t) decl (*find-type* (d 1))] (when (:manifest decl) (try-expand-decl decl (d 2) (level t)))))
 
 (defn- deep-occur? [t ts] (some #(deep-occur t %) ts))
 
@@ -1231,6 +1387,10 @@
                       [t2 c2] (build-subtype v loops posi level (d 3))
                       c (max c1 c2)]
                   (if (pos? c) [(newty [:Tarrow (d 1) t1 t2]) c] [t 0])))
+      :Tfunctor (if (or seen? (not @bind-functor-param))
+                  [t 0]
+                  (let [[r c] (@bind-functor-param (d 2) (d 3) (d 4) #(build-subtype (cons t visited) loops posi level (d 5)))]
+                    (if (pos? c) [(newty (assoc d 5 r)) c] [t 0])))
       :Ttuple (if seen?
                 [t 0]
                 (let [v (cons t visited)
@@ -1239,7 +1399,7 @@
                   (if (pos? c) [(newty [:Ttuple (mapv (fn [[l _] [x _]] [l x]) (d 1) rs)]) c] [t 0])))
       :Tconstr
       (let [decl (*find-type* (d 1))
-            t' (when (and (pos? level) decl (:manifest decl)) (some-> (expand-abbrev-once t) repr))]
+            t' (when (and (pos? level) (expansion? decl)) (when-let [e (expand-abbrev-once t)] (when-not (has-constr-row? e) (repr e))))]
         (cond
           t'
           (let [level' (pred-expand level)
@@ -1257,8 +1417,11 @@
           (or seen? (nil? decl)) [t 0]
           :else
           (let [v (cons t visited)
-                rs (mapv (fn [var a] (if (= var :co) (build-subtype v loops posi level a) [a 0]))
-                         (or (:variance decl) (repeat :inv)) (d 2))
+                rs (mapv (fn [var a]
+                           (case [(vmem? may-pos var) (vmem? may-neg var)]
+                             [true true] [a 0] [false true] (build-subtype v loops (not posi) level a) [true false] (build-subtype v loops posi level a)
+                             [(newvar) 2]))
+                         (decl-variance decl (count (d 2))) (d 2))
                 c (reduce max 0 (map second rs))]
             (if (pos? c) [(newty [:Tconstr (d 1) (mapv first rs)]) c] [t 0]))))
       :Tvariant (let [row (d 1)]
@@ -1311,7 +1474,7 @@
                     (swap! seen conj [t1 t2])
                     (let [d1 (desc t1) d2 (desc t2)
                           ;; generic_abbrev and safe_abbrev: one that cannot be expanded goes on below
-                          abbrev? (fn [t d] (and (= :Tconstr (d 0)) (:manifest (*find-type* (d 1)))
+                          abbrev? (fn [t d] (and (= :Tconstr (d 0)) (expansion? (*find-type* (d 1)))
                                                  (not (identical? t (repr (expand-head t))))))
                           same-path? (fn [] (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1)))))]
                       (cond
@@ -1332,11 +1495,17 @@
                         (and (= :Tconstr (d1 0) (d2 0)) (same-path?))
                         (if-let [decl (*find-type* (d1 1))]
                           (reduce (fn [cs [v a b]]
-                                    (case v
-                                      :co (sub a b cs)
-                                      (conj cs [(newty2 (level a) [:Ttuple [[nil a]]]) (newty2 (level b) [:Ttuple [[nil b]]])])))
-                                  cs (map vector (or (:variance decl) (repeat :inv)) (d1 2) (d2 2)))
+                                    (case [(vmem? may-pos v) (vmem? may-neg v)]
+                                      [true true] (conj cs [(newty2 (level a) [:Ttuple [[nil a]]]) (newty2 (level b) [:Ttuple [[nil b]]])])
+                                      [true false] (sub a b cs)
+                                      [false true] (sub b a cs)
+                                      cs))
+                                  cs (map vector (decl-variance decl (count (d1 2))) (d1 2) (d2 2)))
                           (conj cs [t1 t2]))
+                        ;; a private abbreviation is a subtype of what it abbreviates (generic_private_abbrev)
+                        (and (= :Tconstr (d1 0)) (let [x (*find-type* (d1 1))] (and (:private x) (:manifest x) (= :abstract ((:kind x) 0))))
+                             (expand-abbrev-once t1))
+                        (sub (expand-abbrev-once t1) t2 cs)
                         (= :Tvariant (d1 0) (d2 0))
                         (or (sub-row (d1 1) (d2 1) cs) (conj cs [t1 t2]))
                         (= :Tobject (d1 0) (d2 0))
@@ -1344,7 +1513,53 @@
                           (conj cs [t1 t2])
                           (sub-fields (d1 1) (d2 1) cs))
                         (= :Tpoly (d2 0)) (let [[b1 b2] (enter-poly t1 d1 t2 d2)] (sub b1 b2 cs))
+                        ;; Ctype.subtype_package
+                        (= :Tpackage (d1 0) (d2 0))
+                        (let [c1 (complete-package (d1 1) (d1 2) (d2 2)) c2 (complete-package (d2 1) (d2 2) (d1 2) true) m1 (into {} c1)
+                              more (when (and c1 c2 (every? #(m1 (first %)) c2)) (mapv (fn [[n b]] [(m1 n) b]) c2))]
+                          (cond
+                            (nil? more) (conj cs [t1 t2])
+                            (or (= (d1 1) (d2 1)) (= (*normalize-modtype-path* (d1 1)) (*normalize-modtype-path* (d2 1)))) (into cs more)
+                            (let [ok (volatile! false)]
+                              ;; need to check module subtyping, with the constraints, undone
+                              (try-unify (doseq [[a b] more] (unify a b))
+                                         (vreset! ok (@package-subtype (d1 1) (d1 2) (d2 1) (d2 2)))
+                                         (throw (ex-info "Unify" {:unify :undo})))
+                              @ok) (into cs more)
+                            :else (conj cs [t1 t2])))
+                        ;; two dependent arrows (subtype_rec's Tfunctor pair): the second's package a subtype of the first's, the results
+                        ;; compared where the parameter is a module of the second's; a constraint left that names it would leave its
+                        ;; scope, so the two are unified instead, as on OCaml's Escape
+                        (and (= :Tfunctor (d1 0) (d2 0)) @bind-functor-param
+                             (or (= (d1 1) (d2 1)) (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
+                        (let [id (d1 2)]
+                          (or (sub-functor id (d2 3) (d2 4) (d1 5) (subst-module-ident (d2 2) [:Pident id] (d2 5))
+                                           (sub (newty [:Tpackage (d2 3) (d2 4)]) (newty [:Tpackage (d1 3) (d1 4)]) cs))
+                              (conj cs [t1 t2])))
+                        ;; one against an arrow from a package, the smaller package the parameter's
+                        (and (= :Tfunctor (d1 0)) (= :Tarrow (d2 0)) @bind-functor-param
+                             (or (= (d1 1) (d2 1)) (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1)))))
+                             (package-of (d2 2)))
+                        (let [pk (desc (package-of (d2 2)))]
+                          (or (sub-functor (d1 2) (pk 1) (pk 2) (d1 5) (d2 3) (sub (d2 2) (newty [:Tpackage (d1 3) (d1 4)]) cs))
+                              (conj cs [t1 t2])))
+                        (and (= :Tarrow (d1 0)) (= :Tfunctor (d2 0)) @bind-functor-param
+                             (or (= (d1 1) (d2 1)) (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
+                        (or (sub-functor (d2 2) (d2 3) (d2 4) (d1 3) (d2 5) (sub (newty [:Tpackage (d2 3) (d2 4)]) (d1 2) cs))
+                            (conj cs [t1 t2]))
                         :else (conj cs [t1 t2])))))))
+            (package-of [t]
+              ;; Ctype.extract_package_modulo_subtype: the package type t is, through private abbreviations too; nil for another type
+              (let [t (repr (expand-head t)) d (desc t)]
+                (case (d 0)
+                  :Tpackage t
+                  :Tconstr (when-let [e (expand-abbrev-once t)] (package-of e))
+                  nil)))
+            (sub-functor [id p pcs r1 r2 cs]
+              ;; Ctype.subtype_functor: cs and what makes r1 a subtype of r2 where the module id is one of the package p with pcs; nil when
+              ;; that names the module, which it would leave
+              (let [rs (@bind-functor-param id p pcs #(sub r1 r2 []))]
+                (when-not (some (fn [[a b]] (or (type-mentions? id a) (type-mentions? id b))) rs) (into cs rs))))
             (sub-fields [ty1 ty2 cs]
               ;; Ctype.subtype_fields
               (let [[f1 rest1] (flatten-fields ty1) [f2 rest2] (flatten-fields ty2)
@@ -1353,7 +1568,7 @@
                              (empty? miss1) (sub rest1 rest2 cs)
                              :else (conj cs [(build-fields (level ty1) miss1 rest1) rest2]))
                     cs (if (empty? miss2) cs (conj cs [rest1 (build-fields (level ty2) miss2 (newvar))]))]
-                (reduce (fn [cs [_ _ a _ b]] (sub a b cs)) cs pairs)))
+                (reduce (fn [cs [_ _ a _ b]] (let [[a b] (if (tvar? b) (param-pair a b) [a b])] (sub a b cs))) cs pairs)))
             (sub-row [row1 row2 cs]
               ;; Ctype.subtype_row: nil for its Exit
               (let [r1row (row-repr row1) r2row (row-repr row2)
@@ -1434,6 +1649,37 @@
                         (if (tvar? t) (swap! r conj t) (run! go (children (desc t)))))))]
       (go t))
     @r))
+
+(defn- rigidify!
+  "Ctype.rigidify: the variables of ts, the row variable of a row that is not fixed made a fixed row's first"
+  [ts]
+  (let [seen (java.util.IdentityHashMap.) r (atom [])]
+    (letfn [(go [t] (let [t (repr t)]
+                      (when-not (.containsKey seen t)
+                        (.put seen t true)
+                        (let [d (desc t)]
+                          (case (d 0)
+                            :Tvar (swap! r conj t)
+                            :Tvariant (let [row (d 1) more (repr (row-more row))]
+                                        (when (and (tvar? more) (not (fixed-explanation row)))
+                                          (link! more (newty2 (level t) [:Tvariant (create-row [] (newty2 (level more) (desc more)) (row-closed row) [:Rigid] (row-name row))])))
+                                        (doseq [[_ f] (row-fields row)]
+                                          (let [v (field-view f)] (case (v 0) :Rpresent (some-> (v 1) go) :Reither (run! go (v 2)) nil)))
+                                        (when-not (static-row row) (go (row-more row))))
+                            (run! go (children d)))))))]
+      (run! go ts))
+    @r))
+
+(defn matches?
+  "Ctype.matches: whether f, a unification of ts with others, succeeds and leaves the variables of ts distinct variables; undone"
+  [f ts]
+  (let [trail (atom ())]
+    (try (binding [*trail* trail]
+           (let [vs (rigidify! ts)]
+             (f)
+             (let [rs (map #(repr (expand-head %)) vs)] (and (every? tvar? rs) (= (count rs) (count (distinct rs)))))))
+         (catch arbace.lang.ExceptionInfo e (if (:unify (ex-data e)) false (throw e)))
+         (finally (doseq [[a v] @trail] (reset! a v))))))
 
 (defn- path-equiv [p1 p2] (or (= p1 p2) (= (*normalize-type-path* p1) (*normalize-type-path* p2))))
 
@@ -1525,8 +1771,7 @@
 
 (defn lower-contravariant
   "Ctype.lower_contravariant: the variables at contravariant or invariant positions lowered to the current level, so
-  that the relaxed value restriction generalizes only the covariant ones; a declaration's :variance gives its
-  parameters' (:co or :inv; an abstract type's are invariant)"
+  that the relaxed value restriction generalizes only the covariant ones; a declaration's :variance gives its parameters'"
   [t]
   (let [lv (or @nongen-level @current-level)
         visited (atom #{})]
@@ -1540,13 +1785,15 @@
                     (case (d 0)
                       :Tarrow (do (go false (d 2)) (go co (d 3)))
                       :Ttuple (run! #(go co (second %)) (d 1))
-                      :Tconstr (let [decl (*find-type* (d 1))]
-                                 (if (:manifest decl)
-                                   (go co (expand-head t))
-                                   (let [vs (or (:variance decl) (repeat :inv))]
-                                     (dorun (map (fn [v a] (go (and co (= v :co)) a)) vs (d 2))))))
-                      (:Tvariant :Tobject :Tfield) (run! #(go co %) (children d))
-                      nil)))))]
+                      :Tconstr (let [decl (*find-type* (d 1)) vs (decl-variance decl (count (d 2)))]
+                                 (when-not (every? zero? vs)
+                                   (let [e (if (= :abstract (some-> (:kind decl) first)) (repr (expand-head t)) t)]
+                                     (if (identical? e t)
+                                       (dorun (map (fn [v a] (when-not (zero? v) (go (and co (not (vmem? may-weak v))) a))) vs (d 2)))
+                                       (go co e)))))
+                      :Tpackage (run! #(go false %) (children d))
+                      :Tfunctor (do (run! (fn [[_ a]] (go false a)) (d 4)) (go co (d 5)))
+                      (run! #(go co %) (children d)))))))]
       (go true t))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1555,7 +1802,7 @@
 (defn immediate?
   "Ctype.immediacy: an int, a char, or a variant whose constructors are all constant"
   [t]
-  (let [t (expand-head t) d (desc t)]
+  (let [t (expand-head-opt t) d (desc t)]
     (case (d 0)
       :Tconstr (let [decl (*find-type* (d 1))]
                  (boolean (:immediate decl)))
@@ -1567,6 +1814,45 @@
                                   (row-fields row)))))
       false)))
 
+;; Typedecl_immediacy as the attributes promise it, 2 an integer everywhere (Always), 1 on 64 bits (Always_on_64bits), 0 unknown;
+;; apart from :immediate, which says how a value lies here: a record marked [@@unboxed] is boxed by us
+(declare immediacy-of unboxed-representation)
+(def ^:dynamic *immediacy-of* "The types whose immediacy is being asked" #{})
+(defn declared-immediacy
+  "Typedecl_immediacy.compute_decl"
+  [{:keys [kind manifest immediate immediate-attr unboxed]}]
+  (case (kind 0)
+    :variant (let [c (first (kind 1))]
+               (cond (or unboxed (:unboxed c)) (or (some-> (unboxed-representation (if (:inlined c) (:type (first (:inlined c))) (first (:args c)))) immediacy-of) 0)
+                     (every? #(empty? (:args %)) (kind 1)) 2
+                     :else 0))
+    :record (if unboxed (or (some-> (unboxed-representation (:type (first (kind 1)))) immediacy-of) 0) 0)
+    :abstract (cond manifest (immediacy-of manifest) (= :immediate64 immediate-attr) 1 (or immediate-attr immediate) 2 :else 0)
+    0))
+
+(defn immediacy-of
+  "Ctype.immediacy: its declaration's, whatever the arguments"
+  [t]
+  (let [t (expand-head-opt t) d (desc t)]
+    (cond (not= :Tconstr (d 0)) (if (immediate? t) 2 0)
+          (contains? *immediacy-of* (d 1)) 0
+          :else (binding [*immediacy-of* (conj *immediacy-of* (d 1))] (or (some-> (*find-type* (d 1)) declared-immediacy) 0)))))
+
+(defn- unboxed-representation
+  "Typedecl_unboxed.get_unboxed_type_representation: a type marked [@@unboxed] is its argument, at the parameters' instances; nil after 100 steps"
+  [t]
+  (loop [t t fuel 100]
+    (let [t (expand-head-opt t) d (desc t) decl (when (= :Tconstr (d 0)) (*find-type* (d 1))) c (when (:unboxed decl) (first ((:kind decl) 1)))]
+      (cond (nil? c) t
+            (zero? fuel) nil
+            :else (recur (let [m (atom {}) ps (mapv #(instance-with m %) (:params decl))
+                               a (instance-with m (cond (:inlined c) (:type (first (:inlined c))) (= :record ((:kind decl) 0)) (:type c) :else (first (:args c))))]
+                           (when (= (count ps) (count (d 2))) (dorun (map (fn [p i] (when (= :Tvar ((desc p) 0)) (try-unify (unify p i)))) ps (d 2))))
+                           a)
+                         (dec fuel))))))
+
+(defn attr-immediacy [attr] (case attr nil 0 false 0 :immediate64 1 2))
+
 (declare value-kind*)
 
 (defn value-kind
@@ -1576,7 +1862,7 @@
 
 (defn value-kind*
   [t]
-  (let [t (expand-head t) d (desc t)]
+  (let [t (expand-head-opt t) d (desc t)]
     (cond
       (immediate? t) "[int]"
       (not= :Tconstr (d 0)) ""
@@ -1593,7 +1879,7 @@
 (defn classify
   "Typeopt.classify: :int :float :lazy :addr :any"
   [t]
-  (let [t (expand-head t) d (desc t)]
+  (let [t (expand-head-opt t) d (desc t)]
     (cond
       (immediate? t) :int
       (= :Tvar (d 0)) :any
@@ -1760,8 +2046,9 @@
                     arg (if (is-optional l)
                           (let [a (expand-head (d 2)) ad (desc a)]
                             (if (and (= :Tconstr (ad 0)) (= (ad 1) path-option)) (first (ad 2)) (d 2)))
-                          (d 2))]
-                (paren 0 (str lab (type-text names arg 1) " -> " (type-text names (d 3) 0))))
+                          (d 2))
+                    poly? (= :Tpoly ((desc arg) 0))]
+                (paren 0 (str lab (when poly? "(") (type-text names arg 1) (when poly? ")") " -> " (type-text names (d 3) 0))))
       :Ttuple (paren 1 (str/join " * " (map (fn [[l x]] (str (when l (str l ":")) (type-text names x 2))) (d 1))))
       :Tconstr (let [args (d 2) n (*path-name* (d 1))]
                  (case (count args)
@@ -1783,6 +2070,9 @@
                      open (not= :Tnil ((desc r) 0))]
                  (str "< " (str/join "; " (concat (map (fn [[n _ x]] (str n " : " (type-text names x 0))) fs) (when open [".."]))) " >"))
       :Tpoly (str (str/join " " (map #(names (repr %) "_") (d 2))) ". " (type-text names (d 1) 0))
+      :Tpackage (str "(module " (*path-name* (d 1))
+                     (when (seq (d 2)) (str " with " (str/join " and " (map (fn [[n x]] (str "type " (str/join "." n) " = " (type-text names x 0))) (d 2)))))
+                     ")")
       "?")))
 
 (defn type-scheme-text
@@ -1883,6 +2173,7 @@
   [p decl]
   (let [k ((:kind decl) 0)]
     (if (and (= :abstract k) (= :Pident (p 0)) (:predef (p 1))) :external k)))
+(defn- external-name [p decl] (let [k (:kind decl)] (if (= :external (k 0)) (k 1) (path-last p))))
 
 (defn datatype-decl?
   "Ctype.is_datatype: a variant, a record, an extensible type or an external (a predefined abstract type)"
@@ -1890,13 +2181,9 @@
   (boolean (and decl (#{:variant :record :open :external} (decl-kind p decl)))))
 
 (defn- injective-params
-  "The injectivity of a declaration's parameters (Variance.Inj): a datatype's are; an abstract type's when annotated
-  `!`; an abbreviation's are not assumed; the predefined types' are (Variance.full)"
-  [p decl n]
-  (cond (nil? decl) (repeat n false)
-        (datatype-decl? p decl) (repeat n true)
-        (:param-annots decl) (map (fn [[_ i]] (= :Injective i)) (:param-annots decl))
-        :else (repeat n false)))
+  "The injectivity of a declaration's parameters (Variance.Inj)"
+  [_p decl n]
+  (map #(vmem? v-inj %) (decl-variance decl n)))
 
 (defn instantiable
   "Ctype.is_instantiable: a nullary abstract public type without a manifest ([path declaration]), which a GADT pattern
@@ -1930,9 +2217,26 @@
             (do (mcomp-list pairs nil tl1 tl2)
                 (mcomp-variant-description pairs ((:kind decl) 1) ((:kind decl') 1)))
             (= :open k k') (mcomp-list pairs nil tl1 tl2)
-            (and (= :external k k') (= (path-head p1) (path-head p2))) (mcomp-list pairs nil tl1 tl2)
+            (and (= :external k k') (= (external-name p1 decl) (external-name p2 decl'))) (mcomp-list pairs nil tl1 tl2)
             (or (= :abstract k) (= :abstract k')) nil
             :else (mcomp-incompatible)))))))
+
+(defn- injective-univar?
+  "Ctype.has_injective_univars: a universal variable free in t, met through injective parameters alone"
+  [t]
+  (let [seen (java.util.IdentityHashMap.)]
+    (letfn [(go [bound t]
+              (let [t (repr t)]
+                (when-not (.containsKey seen t)
+                  (.put seen t true)
+                  (let [d (desc t)]
+                    (case (d 0)
+                      :Tunivar (not (contains? bound t))
+                      :Tpoly (go (into bound (map repr) (d 2)) (d 1))
+                      :Tconstr (let [decl (*find-type* (d 1))]
+                                 (some true? (map (fn [i a] (boolean (and i (go bound a)))) (if decl (injective-params (d 1) decl (count (d 2))) (repeat true)) (d 2))))
+                      (some #(go bound %) (children d)))))))]
+      (boolean (go #{} t)))))
 
 (defn- mcomp* [pairs t1 t2]
   (let [t1 (repr t1) t2 (repr t2)]
@@ -1956,7 +2260,9 @@
                         (when-not (= l1 l2) (mcomp-incompatible))
                         (mcomp* pairs a b)))
                   (= :Tconstr k1 k2) (mcomp-type-decl pairs (d1 1) (d2 1) (d1 2) (d2 2))
-                  ;; has_injective_univars is not modelled: a universal variable is taken as compatible
+                  ;; a constructor without arguments names no universal variable (PR#10189)
+                  (or (and (= :Tconstr k1) (empty? (d1 2)) (injective-univar? t2'))
+                      (and (= :Tconstr k2) (empty? (d2 2)) (injective-univar? t1'))) (mcomp-incompatible)
                   (or (= :Tconstr k1) (= :Tconstr k2))
                   (let [p (if (= :Tconstr k1) (d1 1) (d2 1))] (when (datatype-decl? p (*find-type* p)) (mcomp-incompatible)))
                   (and (= :Tfunctor k1 k2) (= (d1 1) (d2 1))) (mcomp* pairs (d1 5) (d2 5))
@@ -1970,16 +2276,227 @@
                   (= :Tfield k1 k2) (mcomp-fields pairs t1' t2')
                   (= :Tnil k1 k2) nil
                   (and (= :Tpoly k1 k2) (empty? (d1 2)) (empty? (d2 2))) (mcomp* pairs (d1 1) (d2 1))
-                  ;; enter_poly: the universal variables paired as fresh variables of both bodies
-                  (= :Tpoly k1 k2)
-                  (if (= (count (d1 2)) (count (d2 2)))
-                    (let [vs (vec (repeatedly (count (d1 2)) newvar))]
-                      (mcomp* pairs (instance-univars (d1 2) vs (d1 1)) (instance-univars (d2 2) vs (d2 1))))
-                    (mcomp-incompatible))
-                  (= :Tunivar k1 k2) nil
+                  (= :Tpoly k1 k2) (let [[b1 b2] (enter-poly t1' d1 t2' d2)] (mcomp* pairs b1 b2))
+                  (= :Tunivar k1 k2)
+                  ;; (two that no polytype on the way binds, a declaration's parameters: compatible, Out_of_scope_universal_variable)
+                  (when (or (:binder @t1') (:binder @t2')) (when-not (try-unify (unify-univar t1' t2')) (mcomp-incompatible)))
                   :else (mcomp-incompatible))))))))))
 
 (defn mcomp
   "Ctype.mcomp: throws {:unify :incompatible} when t1 and t2 can surely not be equal"
   [t1 t2]
   (mcomp* (atom #{}) t1 t2))
+
+;; ---------------------------------------------------------------------------------------------
+;; Equality of types without unification (Ctype.eqtype)
+
+(defn equal?
+  "Ctype.equal env rename ts us: the types ts and us the same, their abbreviations expanded; rename: up to a one-to-one renaming of
+  their variables, else each variable itself. Nothing is changed (the universal variables that enter-poly's copies pair are its own,
+  their links undone). false for Equality"
+  [rename ts us]
+  (let [subst (atom []) seen (atom #{}) trail (atom ())
+        no #(throw (ex-info "Equality" {:equality true}))
+        need #(when-not % (no))]
+    (letfn [(phys? [t u] (and (not rename) (identical? (repr t) (repr u))))
+            (var-pair [t u]
+              (when-not (some (fn [[t' u']] (let [a (identical? t t') b (identical? u u')] (when (or a b) (need (and a b)) true))) @subst)
+                (swap! subst conj [t u])))
+            (same-path? [p q] (path-equiv p q))
+            (eqs [ts us] (need (= (count ts) (count us))) (dorun (map eq ts us)))
+            (eq [t u]
+              (let [t (repr t) u (repr u)]
+                (when-not (phys? t u)
+                  (let [d (desc t) e (desc u)]
+                    (cond
+                      (and rename (= :Tvar (d 0) (e 0))) (var-pair t u)
+                      (and (= :Tconstr (d 0) (e 0)) (empty? (d 2)) (empty? (e 2)) (same-path? (d 1) (e 1))) nil
+                      :else
+                      (let [t (repr (expand-head t)) u (repr (expand-head u))]
+                        (when-not (or (phys? t u) (contains? @seen [t u]))
+                          (swap! seen conj [t u])
+                          (eq* t (desc t) u (desc u)))))))))
+            (package [p cs q ds]
+              (let [c1 (complete-package p cs ds) c2 (complete-package q ds cs)]
+                (need (and c1 c2))
+                (eqs (map second c1) (map second c2)))
+              (need (or (= p q) (= (*normalize-modtype-path* p) (*normalize-modtype-path* q))
+                        (and @package-subtype (@package-subtype p cs q ds) (@package-subtype q ds p cs)))))
+            (eq* [t d u e]
+              (let [k (d 0) k' (e 0)]
+                (cond
+                  (and rename (= :Tvar k k')) (var-pair t u)
+                  (= :Tarrow k k') (do (need (compatible-labels? (d 1) (e 1))) (let [[a b] (param-pair (d 2) (e 2))] (eq a b)) (eq (d 3) (e 3)))
+                  (= :Tfunctor k k') (do (need (= (d 1) (e 1))) (package (d 3) (d 4) (e 3) (e 4))
+                                         (eq (d 5) (subst-module-ident (e 2) [:Pident (d 2)] (e 5))))
+                  (and (= :Tfunctor k) (= :Tarrow k'))
+                  (let [_ (need (= (d 1) (e 1))) [a r] (functor-as-arrow d no)] (eq a (e 2)) (eq r (e 3)))
+                  (and (= :Tarrow k) (= :Tfunctor k'))
+                  (let [_ (need (= (d 1) (e 1))) [a r] (functor-as-arrow e no)] (eq (d 2) a) (eq (d 3) r))
+                  (= :Ttuple k k') (do (need (= (map first (d 1)) (map first (e 1)))) (eqs (map second (d 1)) (map second (e 1))))
+                  (= :Tconstr k k') (do (need (same-path? (d 1) (e 1))) (eqs (d 2) (e 2)))
+                  (= :Tpackage k k') (package (d 1) (d 2) (e 1) (e 2))
+                  (= :Tvariant k k') (row (d 1) (e 1))
+                  (= :Tobject k k') (fields (d 1) (e 1))
+                  (= :Tfield k k') (fields t u)
+                  (= :Tnil k k') nil
+                  (= :Tpoly k k') (if (and (empty? (d 2)) (empty? (e 2)))
+                                    (eq (d 1) (e 1))
+                                    (let [[b1 b2] (enter-poly t d u e)] (eq b1 b2)))
+                  (= :Tunivar k k') (when-not (identical? t u) (binding [*gadt-equation* nil] (unify-univar t u)))
+                  :else (no))))
+            (fields [t u]
+              (let [[f1 r1] (flatten-fields t) [f2 r2] (flatten-fields u)]
+                (when-not (or (phys? r1 r2) (contains? @seen [r1 r2]))
+                  (let [e2 (desc (expand-head r2))]
+                    (if (= :Tobject (e2 0))
+                      (fields t (e2 1))
+                      (let [[pairs miss1 miss2] (associate-fields f1 f2)]
+                        (eq r1 r2)
+                        (need (and (empty? miss1) (empty? miss2)))
+                        (doseq [[_ k t k' u] pairs] (need (= (field-kind-repr k) (field-kind-repr k'))) (let [[a b] (param-pair t u)] (eq a b)))))))))
+            (row [row1 row2]
+              (let [e2 (desc (expand-head (row-more row2)))]
+                (if (= :Tvariant (e2 0))
+                  (row row1 (e2 1))
+                  (let [[r1 r2 pairs] (merge-row-fields (row-fields row1) (row-fields row2)) c (boolean (row-closed row1))]
+                    (need (= c (boolean (row-closed row2))))
+                    (when-not c (need (and (empty? r1) (empty? r2))))
+                    (need (and (empty? (filter-row-fields false r1)) (empty? (filter-row-fields false r2))))
+                    (when-not (static-row row1) (eq (row-more row1) (row-more row2)))
+                    (doseq [[_ f g] pairs :when (not (identical? f g))
+                            :let [[k a ts] (field-view f) [k' b us] (field-view g)]]
+                      (need (= k k'))
+                      (case k
+                        :Rpresent (do (need (= (nil? a) (nil? b))) (when a (eq a b)))
+                        :Reither (do (need (and (= (boolean a) (boolean b)) (= (empty? ts) (empty? us))))
+                                     (when (seq ts)
+                                       (eq (first ts) (first us))
+                                       (if (= (count ts) (count us))
+                                         (eqs (rest ts) (rest us))
+                                         (do (run! #(eq (first ts) %) (rest us)) (run! #(eq % (first us)) (rest ts))))))
+                        nil))))))]
+      (try (binding [*trail* trail] (eqs ts us)) true
+           (catch arbace.lang.ExceptionInfo e (if (or (:equality (ex-data e)) (:unify (ex-data e))) false (throw e)))
+           (finally (doseq [[a v] @trail] (reset! a v)))))))
+
+(defn moregeneral?
+  "Ctype.moregeneral: whether the type scheme patt can be instantiated to subj's, subj's generic variables distinct variables that
+  nothing is bound to. A variable of patt that is not generic (a weak one) is bound for good when it can"
+  [patt subj]
+  (let [saved @current-level subject (dec (long generic-level)) seen (atom #{})
+        no #(throw (ex-info "Unify" {:unify :moregen}))
+        need #(when-not % (no))
+        flexible? (fn [t] (and (tvar? t) (not= subject (level t))))
+        bind (fn [t u]
+               (let [lv (level t) met (java.util.IdentityHashMap.)]
+                 (letfn [(rigid [u] (let [u (repr u)]
+                                      (when (and (> (level u) lv) (not (.containsKey met u)))
+                                        (.put met u true)
+                                        (need (not (and (tvar? u) (>= (level u) subject))))
+                                        (run! rigid (children (desc u))))))]
+                   (rigid u))
+                 (need (not (free-univar u)))
+                 (occur t u)
+                 (update-level lv u)
+                 (link! t u)))]
+    (letfn [(gens [ts us] (need (= (count ts) (count us))) (dorun (map gen ts us)))
+            (gen [t u]
+              (let [t (repr t) u (repr u)]
+                (when-not (identical? t u)
+                  (let [d (desc t) e (desc u)]
+                    (cond
+                      (flexible? t) (bind t u)
+                      (and (= :Tconstr (d 0) (e 0)) (empty? (d 2)) (empty? (e 2)) (path-equiv (d 1) (e 1))) nil
+                      :else
+                      (let [t (repr (expand-head t)) u (repr (expand-head u))]
+                        (when-not (or (identical? t u) (contains? @seen [t u]))
+                          (swap! seen conj [t u])
+                          (gen* t (desc t) u (desc u)))))))))
+            (package [p cs q ds]
+              (let [c1 (complete-package p cs ds) c2 (complete-package q ds cs)]
+                (need (and c1 c2))
+                (gens (map second c1) (map second c2)))
+              (need (or (= p q) (= (*normalize-modtype-path* p) (*normalize-modtype-path* q))
+                        (and @package-subtype (@package-subtype p cs q ds) (@package-subtype q ds p cs)))))
+            (gen* [t d u e]
+              (let [k (d 0) k' (e 0)]
+                (cond
+                  (flexible? t) (bind t u)
+                  (= :Tarrow k k') (do (need (compatible-labels? (d 1) (e 1))) (let [[a b] (param-pair (d 2) (e 2))] (gen a b)) (gen (d 3) (e 3)))
+                  (= :Tfunctor k k') (do (need (= (d 1) (e 1))) (package (d 3) (d 4) (e 3) (e 4))
+                                         (gen (d 5) (subst-module-ident (e 2) [:Pident (d 2)] (e 5))))
+                  (and (= :Tfunctor k) (= :Tarrow k'))
+                  (let [_ (need (= (d 1) (e 1))) [a r] (functor-as-arrow d no)] (gen a (e 2)) (gen r (e 3)))
+                  (and (= :Tarrow k) (= :Tfunctor k'))
+                  (let [_ (need (= (d 1) (e 1))) [a r] (functor-as-arrow e no)] (gen (d 2) a) (gen (d 3) r))
+                  (= :Ttuple k k') (do (need (= (map first (d 1)) (map first (e 1)))) (gens (map second (d 1)) (map second (e 1))))
+                  (= :Tconstr k k') (do (need (path-equiv (d 1) (e 1))) (gens (d 2) (e 2)))
+                  (= :Tpackage k k') (package (d 1) (d 2) (e 1) (e 2))
+                  (= :Tvariant k k') (row (d 1) (e 1))
+                  (= :Tobject k k') (fields (d 1) (e 1))
+                  (= :Tfield k k') (fields t u)
+                  (= :Tnil k k') nil
+                  (= :Tpoly k k') (if (and (empty? (d 2)) (empty? (e 2)))
+                                    (gen (d 1) (e 1))
+                                    (let [[b1 b2] (enter-poly t d u e)] (gen b1 b2)))
+                  (= :Tunivar k k') (binding [*gadt-equation* nil] (unify-univar t u))
+                  :else (no))))
+            (fields [t u]
+              (let [[f1 r1] (flatten-fields t) [f2 r2] (flatten-fields u) [pairs miss1 miss2] (associate-fields f1 f2)]
+                (need (empty? miss1))
+                (gen r1 (build-fields (level u) miss2 r2))
+                (doseq [[_ k t k' u] pairs]
+                  (case [(field-kind-repr k) (field-kind-repr k')]
+                    ([:private :private] [:private :public]) (link-kind! k k')
+                    [:public :public] nil
+                    (no))
+                  (let [[a b] (param-pair t u)] (gen a b)))))
+            (row [row1 row2]
+              (let [rm1 (repr (row-more row1)) rm2 (repr (row-more row2)) c1 (row-closed row1) c2 (row-closed row2)]
+                (when-not (identical? rm1 rm2)
+                  (let [k ((desc rm1) 0) k' ((desc rm2) 0)
+                        may (or (flexible? rm1) (= :Tnil k))
+                        [r1 r2 pairs] (merge-row-fields (row-fields row1) (row-fields row2))
+                        [r1 r2] (if c2 [(filter-row-fields may r1) (filter-row-fields false r2)] [r1 r2])]
+                    (need (empty? r1))
+                    (when c1 (need (and c2 (empty? r2))))
+                    (cond
+                      (= :Tunivar k k') (binding [*gadt-equation* nil] (unify-univar rm1 rm2))
+                      (or (= :Tunivar k) (= :Tunivar k')) (no)
+                      (static-row row1) nil
+                      may (let [t (newgenty [:Tvariant (create-row r2 rm2 c2 (row-fixed row2) nil)])]
+                            (if (= :Tnil k) (link! rm1 t) (bind rm1 t)))
+                      (= :Tconstr k k') (gen rm1 rm2)
+                      :else (no))
+                    (doseq [[_ f g] pairs :when (not (identical? f g))
+                            :let [[k a ts _] (field-view f) [k' b us m] (field-view g)]]
+                      (cond
+                        (= :Rpresent k k') (do (need (= (nil? a) (nil? b))) (when a (gen a b)))
+                        (= :Reither k k') (when-not (eq-row-field-ext f g)
+                                            (need (not (and a (not b))))
+                                            (link-row-field-ext! f (rf-either [] b m g))
+                                            (cond (= (count ts) (count us)) (dorun (map gen ts us))
+                                                  (seq us) (run! #(gen % (first us)) ts)
+                                                  :else (need (empty? ts))))
+                        (and may (= :Reither k) (not a) (= :Rpresent k') b) (do (link-row-field-ext! f g) (run! #(gen % b) ts))
+                        (and may (= :Reither k) a (empty? ts) (= :Rpresent k') (nil? b)) (link-row-field-ext! f g)
+                        (and may (= :Reither k) (= :Rabsent k')) (link-row-field-ext! f g)
+                        (= :Rabsent k k') nil
+                        :else (no)))))))]
+      (try (reset! current-level subject)
+           (let [u (instance subj)]
+             (reset! current-level generic-level)
+             (let [t (instance patt)]
+               (reset! current-level subject)
+               (try-unify (gen t u))))
+           (finally (reset! current-level saved))))))
+
+(defn equal-private?
+  "Ctype.equal_private: equal?, or t1's private abbreviations expanded further"
+  [params1 t1 params2 t2]
+  (loop [t1 t1]
+    (or (equal? true (conj (vec params1) t1) (conj (vec params2) t2))
+        (let [t (repr (expand-head t1)) d (desc t) decl (when (= :Tconstr (d 0)) (*find-type* (d 1)))
+              e (when (:manifest decl) (try-expand-decl decl (d 2) (level t)))]
+          (when e (recur e))))))

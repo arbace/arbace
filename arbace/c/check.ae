@@ -1423,7 +1423,12 @@
       (err! (str "type '" (tstr {:k kind :rec r}) "' is too large"))
       (.put r :size (long (.get r :align))))
     ;; (a member's line was duplicate-members!'s alone: a raiser writes metadata into its datum, and c2r reads members as maps)
-    (.put r :members (mapv #(with-meta % nil) out))
+    ;; a bit-field after a member of variable size is the run time's too, :voff, which the builder refuses (c-vla-bits-1225:
+    ;; laid at its offset of an empty member, over the array; gcc's at the next unit after it)
+    (.put r :members (second (reduce (fn [[vseen ms] m]
+                                       [(or vseen (boolean (var-size? (:t m))))
+                                        (conj ms (with-meta (if (and vseen (:bits m) (not= kind :union)) (assoc m :voff true) m) nil))])
+                                     [false []] out)))
     ;; GNU's structures of variable size (CS106): a member of variable size makes the record's size the run time's;
     ;; the builder lays it out again at run time with the members' alignments (member-align: packed, #pragma pack)
     (.put r :var-size (boolean (some #(var-size? (:t %)) members)))
@@ -2279,7 +2284,8 @@
         fm (meta f)
         _ (tag-attrs! (:c/attrs fm) false)]
     (keyword-name! tag :tag)
-    (when (and body *auto-init*) ; c-tails: c-decl.cc's start_struct
+    ;; c-tails: c-decl.cc's start_struct; a bit-field's temporary (arbace.c.reorder) is not the program's
+    (when (and body *auto-init* (not (:c/order fm)))
       (err! (str "'" (name kind) " " (or tag "<anonymous>") "' defined in underspecified object initializer")))
     (when (and body *tag-context*) (err! (str "'" (name kind) " " (or tag "<anonymous>") "' defined in " *tag-context*)))
     (if (nil? body)
@@ -3769,6 +3775,10 @@
   each narrower than the one before, and the width of the conversion as by assignment that does, or nil."
   :arbace.c.check/narrow)
 
+;; the type an operation's value is converted to as by assignment, for the model of gcc's order (arbace.c.order, c-order-rest-1224): an
+;; IdentityHashMap from the form to [TYPE BITS], BITS a bit-field's width
+(def target-key :arbace.c.check/target)
+
 (defn order-class
   "[bits signed] of an integer type, a bool's [1 false], a wide bit-field's its own, nil of a _BitInt (whose operations gcc orders by rules not
   measured here)."
@@ -3829,6 +3839,8 @@
   the machine's next): the operations it computes narrower are marked (narrow!)."
   [f t bits assign?]
   (when-let [^IdentityHashMap rs (cx :results)]
+    (when (and assign? (seq? f))
+      (.put ^IdentityHashMap (or (.get rs target-key) (let [m (IdentityHashMap.)] (.put rs target-key m) m)) f [t (when (integer? bits) bits)]))
     (let [r (when (seq? f) (.get rs f)) from (when r (order-class (value-type r))) to (order-class t)]
       (when (and from to (not (bool-type? t)))
         (let [p (long (if (integer? bits) (or (first (filter #(<= (long bits) (long %)) [8 16 32 64])) (first to)) (first to)))]
@@ -6617,7 +6629,9 @@
                     (when-not (:def (get (:fns (some-> (cx :fn-attrs) deref)) k)) k))
                   (Object.)))
         e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
-           :inline-as inl :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :oalign oal :nfn nfn}
+           :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :oalign oal :nfn nfn}
+        ;; no entry where it has none: a nil one is in every raised unit's text (cstruct-sample)
+        e (if inl (assoc e :inline-as inl) e)
         ;; `extern const int v;` after `constexpr int v = 1;`, in its scope or a block's, leaves it a constexpr object (c23-constexpr-1.c)
         cxp (or prev (when linked (lookup n)))
         e (if (and cxp (not param) (= :obj kind (:kind cxp)) (:constexpr (:m cxp)) (not (:constexpr m)))
@@ -6645,6 +6659,13 @@
     (when (and fn? (not param) (lookup (str "__builtin_" n))) (feat! :cc-builtin-types))
     (ann! (str "d " n " " (lname lk) " " (tstr (if param (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t) t))))
     (declare! n e)
+    (when (and linked (not (file-scope?)) (not param) (:dalign e) (not= "alignblock" (System/getenv "CI_WORDS_MUTANT")))
+      ;; c-words-roads-2-1224: an `aligned` that a block's declaration of a name with linkage gives is the symbol's (gcc merges it
+      ;; with the external binding's: `int use (void) { extern int o __attribute__ ((aligned (1024))); ... }`, abf570's la.c): the
+      ;; file scope's entry takes it, and late-aligns! every earlier one's. CI_WORDS_MUTANT=alignblock: the block's alone.
+      (let [^HashMap fo (:ord (.get ^ArrayList (cx :scopes) 1)) p (.get fo n)]
+        (when (and (map? p) (= kind (:kind p)) (#{:x :i} (:linkage p)) (< (long (or (:dalign p) 0)) (long (:dalign e))))
+          (.put fo n (assoc p :dalign (:dalign e))))))
     (when (and (:extern m) (not (file-scope?)))
       ;; a block-scope extern: the file scope's identifier too
       (let [^ArrayList s (cx :scopes)]
@@ -6782,6 +6803,34 @@
         hi (.shiftLeft java.math.BigInteger/ONE (if sg (dec b) b))]
     (and (>= v lo) (< v hi))))
 
+(defn- constexpr-bad-op
+  "c-words-roads-2-1224: the first operation of a constexpr object's initializer form e, through its arithmetic alone, that gcc
+  15.2 refuses though ci's fold takes it (main's runs, -std=c23): [:overflow F] a signed +, -, * or / whose exact value its type
+  cannot hold (`2147483647 + 1`, which wrapped: gcc's \"'constexpr' integer initializer is not an integer constant expression\"),
+  [:not-constant F] a division by 0 (`1 / 0`, which faulted at run time) or a negative shift count (`1 << -1`): gcc's
+  \"initializer element is not constant\"; nil else. A shift past the width and a left shift of a negative value stay taken, as
+  gcc's (a warning alone). CI_WORDS_MUTANT=cxops: nil."
+  [e]
+  (when-not (= "cxops" (System/getenv "CI_WORDS_MUTANT"))
+    (letfn [(val [x] (let [w (if (number? x) x (:v (res-of x)))] (when (integer? w) w)))
+            (walk [f d]
+              (when (and (seq? f) (< (long d) 64) (#{'+ '- '* '/ '% '<< '>> 'conv 'bit-and 'bit-or 'bit-xor 'bit-not} (first f)))
+                (if (= 'conv (first f))
+                  (walk (nth f 2 nil) (inc (long d))) ; a cast's operand, never its type
+                  (or (some #(walk % (inc (long d))) (rest f))
+                      (when (= 3 (count f))
+                        (let [[h a b] f va (val a) vb (val b) t (unq (:t (res-of f)))]
+                          (cond
+                            (and (#{'/ '%} h) (int-type? t) vb (zero? vb)) [:not-constant f]
+                            (and (#{'<< '>>} h) vb (neg? vb)) [:not-constant f]
+                            (and (#{'+ '- '*} h) (int-type? t) (not (bool-type? t)) (second (int-bits t)) va vb
+                                 (not (int-fits? (case h + (+' va vb) - (-' va vb) * (*' va vb)) t)))
+                            [:overflow f]
+                            ;; the least value by -1, its quotient past the type (gcc 15.2 refuses the remainder with the same words)
+                            (and (#{'/ '%} h) (int-type? t) (second (int-bits t)) va (= -1 vb) (not (int-fits? (-' va) t)))
+                            [:overflow f])))))))]
+      (walk e 0))))
+
 (defn- constexpr-scalar!
   "c-tails: c-typeck.cc's check_constexpr_init (and digest_init's constant checks) for one scalar element `e` (its result `r`,
   nil when unknown) of a constexpr object's initializer whose type is `dt`."
@@ -6794,6 +6843,11 @@
         mem (when (and (seq? e) (symbol? (first e)) (str/starts-with? (name (first e)) ".-") (= 2 (count e)) (symbol? (second e)))
               [(subs (name (first e)) 2) (lookup (name (second e)))])]
     (cond
+      ;; c-words-roads-2-1224: an overflow, a division by 0 or a negative shift count in its arithmetic (constexpr-bad-op)
+      (and (int-type? ut) (constexpr-bad-op e))
+      (err! (if (= :overflow (first (constexpr-bad-op e)))
+              "'constexpr' integer initializer is not an integer constant expression"
+              "initializer element is not constant"))
       ;; an object's value (a constexpr object's is a named constant)
       (and obj (= :obj (:kind obj)) (nil? (:v obj)) (not (:constexpr (:m obj)))) (err! "initializer element is not constant")
       ;; a constexpr union's member that is not the initialized one; an array member (its address)

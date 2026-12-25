@@ -12,7 +12,7 @@ t=$(mktemp -d "$TMPDIR/cirun-key-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/bin/lib/ci" "$t/go/arbace/ci" "$t/go/arbace/crt" "$t/tools/cirun" "$t/arbace/repr/go" "$t/goroot/bin"
 cp "$src/bin/lib/ci/cirun-build" "$t/bin/lib/ci/"; cp "$src/bin/lib/tmpdir.bash" "$t/bin/lib/"
 cp "$src/bin/lib/root-guard.bash" "$t/bin/lib/"; mkdir -p "$t/.git" # queue 638: the libraries load in a checkout (bin/lib/root-guard.bash)
-: > "$t/bin/lib/repr-go-host.bash"
+cp "$src/bin/lib/repr-go-host.bash" "$t/bin/lib/" # build_key_held
 printf '#!/bin/bash\n# print ... FILE DIR\nfor a; do :; done; echo "package x" > "$a/x.go"\n' > "$t/bin/repr-go"; chmod +x "$t/bin/repr-go"
 printf '#!/bin/bash\necho build >> %s/builds\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { printf "#!/bin/bash\\n" > "$2"; chmod +x "$2"; }; shift; done\n' "$t" > "$t/goroot/bin/go"
 chmod +x "$t/goroot/bin/go"; echo go1.27.1 > "$t/goroot/VERSION"

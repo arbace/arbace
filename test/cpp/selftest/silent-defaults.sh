@@ -15,11 +15,23 @@
 # inherit-virtual-va (refused by name), constructors inherited through a virtual base; inherit-virtual-2 (the branch's probe), -byvalue (a
 # class parameter by value handed on as the same object, N's without a virtual base too), -dropped (the arguments a base's call drops),
 # -vbvb, -vbvb-nodef and -two (a58e's reading: a virtual base's virtual base, a double diamond).
+# A program that throws at run time belongs to test/cpp/codegen, not here: the stub's __cxa_throw is abort() (cpp-goto-1224's three went there
+# as goto-throw-*, what does not throw stayed).
 # NAME.std: the standard the program is generated at (default c++23); one that defines operator new itself runs without the stub's
 # (options-silent-1224: std-alloc-*, the allocation functions a standard has).
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
 # cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
+# cpp-macro-heads-1225: dropped-definition, a member whose definition the header lost, refused by name at its use; -unused, the same header, taken.
+# cpp-macro-heads-1225: tparam-ok-hidden-ool, -class, -tmpl and -local, a member's name against the parameter of a definition's header outside the class (300 was 44).
+# And member-init-names, a default member initializer against the constructor's parameters (3 was 10).
+# cpp-ordinary-cures-1225: constexpr-if-this, an if constexpr's condition in a member function, a member template and a lambda (requires { this->n; } had been
+# false, its this unknown); bit-cast and bit-cast-std, __builtin_bit_cast and std::bit_cast in constants and at run time (refused before);
+# bit-cast-ptr-const, a pointer's bit_cast in a constant expression, refused by [bit.cast]/3's reason.
+# And constexpr-if-lambda-copy, -ref, -member, -this, -template and -nested, an if constexpr's condition in a lambda naming a constexpr local of the
+# enclosing function: no odr-use, not captured, read as its constant (refused: read through the closure's this; with [this], "a variable the lambda does not capture").
+# outside-default-*, specialization-default-argument and member-enum-underlying, a default argument or an underlying type no definition outside may have, refused;
+# member-enum-nested, a member class's enumeration and a partial specialization's defined outside (clang++'s output; g++ refuses the program).
 # cpp-this-param-1224: this-param-qualified and -override, an explicit object parameter where none may be, refused by name.
 # cpp-this-param-1224: param-dtor, a by-value parameter's destructor where the argument is a braced list, its class from a header.
 # cpp-this-param-1224: local-names and -2, names of entities local to qualified functions, NAME.names as g++ 15.2 and clang++ 23 write them.
@@ -34,9 +46,17 @@
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
+# cpp-param-shadow-1224: tparam-shadow-*, a template parameter's name declared again within its scope ([temp.local]/6), refused by name
+# (generated silently before; refused by both g++ 15.2 and clang++ 23, main's runs); tparam-ok-*, the right neighbours ([temp.local]/7,
+# /8, siblings, a friend's name) with their output by both compilers, and those the compilers differ on, which we take (using-nondep-base,
+# member-nondep-base, init-capture) or both take (using-block). Not here: /7 in a member's definition outside its class, whose member
+# hides the parameter of its name, which the generator gets wrong (it takes the parameter; checker-right/tparam-hidden-ool*).
 # cpp-checker-five-1224: partial-friends, a friend class template's partial specializations, whose arguments name private members.
+# cpp-checker-road-1224: noexcept-class-operand, a noexcept-specifier's operand of class type.
 # cpp-explicit-inst-1224: explicit-inst, -2, -3 with NAME.names and NAME.vars, what explicit instantiations define; explicit-inst-no-*, one that
 # defines nothing; static-local-dtor, static-scope-dtor.
+# cpp-dep-bases-1225: dep-bases-*, which bases unqualified names are looked up in, and member classes explicitly specialized.
+# cpp-dep-bases-1225: surrogate-or-member, an operator() beside a conversion to a pointer to function; -ambiguous, refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

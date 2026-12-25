@@ -139,6 +139,8 @@
 #                          (test/rust/front/type_id_check.ae), light
 #   bin/rust-front const-eval    float constants' values, rounded once and by IEEE's rules (test/rust/front/const_eval_test.ae);
 #                          seconds, run by essential
+#   bin/rust-front cfg-check [--rustc]   what `cfg` answers (arbace.rust.front.cfg) against the recorded --print cfg of the pinned
+#                          rustc (test/rust/front/cfg_test.ae); seconds, run by essential; --rustc: the record against rustc itself
 #   bin/rust-front json-bounds   queue 847: cargo-meta's read-json nesting bound (test/rust/front/json_bounds_test.ae: 50 deep
 #                          read and 51 refused under a bound of 50 per kind, 600 siblings, 1,000,000 refused by name,
 #                          REPR_RUST_JSON_MAX_NEST validated, the bound lifted the control); seconds, run by essential
@@ -168,8 +170,14 @@
 #                          expansion, resolution and, if these refuse nothing, collection, against its `//~ CODE` annotations (default test/rust/front/dup/*.rs; a file
 #                          with none must be accepted; a `// rf: bodies` line: the bodies built and checked too, rust-refuse-2-1223, `codeless`
 #                          rustc's error without a code; `// rf: lines`: with --rustc by line and code alone; `//@ L:C PATH` lines: the
-#                          definitions' names, rustc's, in its order, rust-numbering-1224), seconds; --rustc (the oracle tier, by hand): rustc 1.99.1's errors of these codes
+#                          definitions' names, rustc's, in its order, rust-numbering-1224; `// rf: fault NAME`: judged with that planted fault, a control, passed by with --rustc, rust-lifetime-names-1224), seconds; --rustc (the oracle tier, by hand): rustc 1.99.1's errors of these codes
 #                          too, their lines, columns and words equal to the front's
+#   bin/rust-front nll-check [--rustc] [FILE.rs...]
+#                          rust-regions-1224 (doc/core/SPEC.md §15.5): the loans of arbace.rust.front.nll, where each is issued and the points of its
+#                          region, against rustc 1.99.1's (test/rust/front/nll/NAME.loans, of test/rust/front/dup/regions-*.rs): none longer, the
+#                          shorter ones by name (known.txt), each rule of it left out seen; --rustc (the oracle tier, by hand): the record
+#                          against the pinned rustc's -Zdump-mir=nll (NLL_RECORD=1: made from it); and nll's table of hashbrown's types against the pinned
+#                          rust-src (hashbrown.txt)
 #   bin/rust-front rust-diff [--bare | --shrink FILE.rs] [--seeds LO-HI] [--families F,...] [--per N] [--roads R,...]
 #                          rust-diff-1223: random Rust programs of one right answer against the pinned rustc (by hand; bin/lib/repr-rust/rust-diff):
 #                          the roads front and lower with std's record; --bare: programs without std through the front with no record
@@ -394,8 +402,10 @@ case ${1:-} in
       : > "$d/rustc.raw"
       for f in "${fs[@]}"; do
         n=$(basename "$f"); ed=$(sed -n 's|^// rf: edition ||p' "$f")
-        pf=""; grep -q '^#!\[no_std\]' "$f" && pf="-C panic=abort"
-        (ulimit -v 8000000; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
+        # (rust-lifetime-names-1224: a planted fault's program is annotated by what the fault leaves, not by rustc)
+        if grep -q '^// rf: fault ' "$f"; then sed -i "/^$n /d" "$d/ours.txt"; echo "dup-check: $n: a planted fault's control, not rustc's"; continue; fi
+        pf="-C overflow-checks=off"; grep -q '^// rf: overflow-checks' "$f" && pf="-C overflow-checks=on"; grep -q '^#!\[no_std\]' "$f" && pf="$pf -C panic=abort"
+        (ulimit -v 8000000; grep -q "^#!\[.*feature(" "$f" || unset RUSTC_BOOTSTRAP; "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -A warnings $pf --error-format=json -o "$d/$n.rmeta" "$f") > "$d/$n.rustc.json" 2>&1
         if [ -s "$d/$n.rustc.json" ] && ! grep -q "//~" "$f"; then echo "   FAIL dup $n: rustc refuses it: $(head -c 300 "$d/$n.rustc.json")"; exit 1; fi
         # (rust-refuse-2-1223: a `// rf: lines` program, one error a line: rustc's lines and codes against the annotations, its words its own)
         if grep -q '^// rf: lines$' "$f"; then
@@ -424,6 +434,31 @@ case ${1:-} in
       if diff <(norm "$d/ours.txt") <(norm "$d/rustc.raw") > "$d/diff.txt"; then echo "dup-check: rustc's $(wc -l < "$d/rustc.raw") errors of these codes, each at its place and in its words"
       else echo "   FAIL dup: ours (<) against rustc's (>)"; cat "$d/diff.txt"; exit 1; fi
     fi ;;
+  nll-check)
+    # rust-regions-1224: arbace.rust.front.nll's loans of test/rust/front/dup/regions-*.rs against rustc's own, recorded, and its rules left out one by one
+    shift
+    orc=0; [ "${1:-}" = --rustc ] && { orc=1; shift; }
+    [ $# -gt 0 ] || set -- "$root"/test/rust/front/dup/regions-*.rs
+    fd=$(records_front) || exit 1; d=$work/nll; rm -rf "$d"; mkdir -p "$d"; fs=(); for f in "$@"; do fs+=("$(realpath "$f")"); done
+    if [ "$orc" = 1 ]; then
+      [ "$ARBACE_RUSTC" != "$rustc_pin_absent" ] || { echo "rust-front nll-check: no rustc at its pin" >&2; exit 1; }
+      for f in "${fs[@]}"; do
+        n=$(basename "$f" .rs); ed=$(sed -n 's|^// rf: edition ||p' "$f"); mkdir -p "$d/$n"
+        (ulimit -v 8000000; cd "$d/$n" && RUSTC_BOOTSTRAP=1 "$ARBACE_RUSTC" --edition "${ed:-2024}" --crate-type bin --emit=metadata -Coverflow-checks=off -A warnings -Zdump-mir=nll -Zdump-mir-dir=d "$f" -o x.rmeta) > "$d/$n/rustc.log" 2>&1
+        [ -d "$d/$n/d" ] || { echo "rust-front nll-check: no dump of $n: $(head -c 300 "$d/$n/rustc.log")" >&2; exit 1; }
+        (cd "$root" && arbace_tool -m arbace.rust.front.nll-check --record "$d/$n/d") 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' > "$d/$n.loans"
+        [ "${PIPESTATUS[0]}" = 0 ] || { echo "rust-front nll-check: $n's dump not read: $(head -c 300 "$d/$n.loans")" >&2; exit 1; }
+        if [ "${NLL_RECORD:-0}" = 1 ]; then cp "$d/$n.loans" "$root/test/rust/front/nll/$n.loans"; echo "nll-check: $n: $(grep -c '^bw' "$d/$n.loans") loans recorded"
+        else cmp "$d/$n.loans" "$root/test/rust/front/nll/$n.loans" || { echo "   FAIL nll $n: the record is not the pinned rustc's"; exit 1; }; echo "nll-check: $n: the record is the pinned rustc's"; fi
+      done
+      exit 0
+    fi
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}; rf_libsrc_take || { echo "rust-front nll-check: no rust-src at its pin" >&2; exit 1; }
+    hb=("$libsrc"/vendor/hashbrown-*/src); [ ${#hb[@]} = 1 ] && [ -d "${hb[0]}" ] || { echo "rust-front nll-check: not one hashbrown in $libsrc/vendor" >&2; exit 1; }
+    (cd "$root" && arbace_tool -m arbace.rust.front.nll-check --hashbrown "${hb[0]}" "$root/test/rust/front/nll/hashbrown.txt") 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    [ "${PIPESTATUS[0]}" = 0 ] || exit 1
+    cd "$root" && RF_SRC_DIR=$root/test/rust/front/dup RF_CHECK_TYPES=1 RF_OVERFLOW_CHECKS=0 GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.rust.front.nll-check "$fd" "$root/test/rust/front/nll" "${fs[@]}" 2>&1 |
+      grep -v -E '^Reflection warning|recur arg|^Auto-boxing'; exit "${PIPESTATUS[0]}" ;;   # the check's own status, not grep's
   resolve-check)
     # RF5: arbace.rust.front.resolve over the helper's expanded crates against its HIR paths (front-oracles first)
     shift
@@ -1053,6 +1088,22 @@ case ${1:-} in
     shift
     fd=$(records_front) || exit 1
     cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.auto-test "$fd" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$|lex.ae|expand_format' ; exit "${PIPESTATUS[0]}" ;;   # the check's own status, not grep's
+  cfg-check)
+    # rust-cfg-1224: arbace.rust.front.cfg's table against what rustc prints, test/rust/front/cfg_test.ae; no pack, no toolchain.
+    # --rustc: the record itself against the pinned rustc's --print cfg, section by section
+    shift; rec=$root/test/rust/front/cfg-rustc-1.99.1.txt
+    if [ "${1:-}" = --rustc ]; then
+      . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path || exit 1
+      mkdir -p "$work"; got=$work/cfg-rustc.txt; : > "$got"
+      while read -r _ how flags; do
+        echo "== $how${flags:+ $flags}"
+        # shellcheck disable=SC2086
+        if [ "$how" = nightly ]; then RUSTC_BOOTSTRAP=1 rustc --edition 2024 $flags --print cfg; else env -u RUSTC_BOOTSTRAP rustc --edition 2024 $flags --print cfg; fi | LC_ALL=C sort
+      done < <(grep '^== ' "$rec") > "$got"
+      diff "$rec" "$got" && echo "cfg-check: the record is as rustc prints it, $(grep -c '^== ' "$got") sections"; exit $?
+    fi
+    cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.cfg-test "$rec" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
+    exit "${PIPESTATUS[0]}" ;;
   json-bounds)
     # queue 847 (after-tag 74, 152): read-json's bound, test/rust/front/json_bounds_test.ae; no pack, no toolchain
     cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.json-bounds-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing'
@@ -1159,6 +1210,9 @@ case ${1:-} in
     # queue 847: cargo-meta's read-json bound (its own line, outside the summary held to essential-known.txt)
     if "$0" const-eval > "$ess/const-eval.log" 2>&1; then echo "rust-front essential: $(grep '^const-eval: ' "$ess/const-eval.log")"
     else echo "rust-front essential: FAIL: const-eval ($ess/const-eval.log): $(grep '^FAIL\|^const-eval: ' "$ess/const-eval.log" | head -3 | tr '\n' ' ')"; st=1; fi
+    # rust-cfg-1224: what cfg answers (likewise)
+    if "$0" cfg-check > "$ess/cfg.log" 2>&1; then echo "rust-front essential: $(grep '^cfg-check: ' "$ess/cfg.log")"
+    else echo "rust-front essential: FAIL: cfg-check ($ess/cfg.log): $(grep '^FAIL\|^cfg-check: ' "$ess/cfg.log" | head -3 | tr '\n' ' ')"; st=1; fi
     if "$0" json-bounds > "$ess/json-bounds.log" 2>&1; then echo "rust-front essential: $(grep '^json-bounds: ' "$ess/json-bounds.log" | tr '\n' ' ')"
     else echo "rust-front essential: FAIL: json-bounds ($ess/json-bounds.log): $(grep '^FAIL\|^json-bounds: ' "$ess/json-bounds.log" | head -3 | tr '\n' ' ')"; st=1; fi
     # rust-dup-1222: the names given twice (its own line, likewise)
