@@ -5175,6 +5175,27 @@ gives an equality is GHC's untouchable there now: the equality on it waits (`*im
 meta is not generalised (MonoLocalBinds). Still taken where GHC refuses, as before: an equality the outside never fixes is bound when the module ends, so
 `show (case e of I n -> n)` passes (two branches that differ are refused); an existential that escapes, `let go = case s of S x -> x in 1` or `in show go`.
 
+**Right programs refused, looked for on purpose** (haskell-right-1224). 80 small programs in the style people write, each taken by GHC 9.14.1 first (its -O0 run
+the answer), then by the front: what was refused or ran otherwise, cured in the front. Rows in `eval/front`; `managed-diff host haskell`'s r98 to r107 are the refusals beside.
+
+- *coerce where nothing says a side's type* (`CoerceDefaults`): `print (coerce (Pair (Sum 1) 'c') :: Pair Int Char)` took the literal for an Integer and showed it as an
+  Int: **a wrong run**. A representational equality left at the module's end makes its sides one, before the classes' defaulting (defaultEquality); a wanted deferred
+  from a binding keeps the binding's givens for it (`:dgivens`), so `sd xs = coerce (ins (coerce xs))` finds its `Ord a`.
+- *`Refl` as an argument* (`EqualityGiven`): `castWith Refl 'x'` passed the library's worker, a function of the coercion: **a dead run**; and `f :: (a ~ [b], Show b) => ..`
+  ran out of stack in the occurs check, since the given makes a's rewriting mention itself by way of b (`occurs-in`).
+- *Dictionaries that need themselves* (`RecursiveShow`): `print (Roll [Ret 1])`, `Show (f (Free f a)) => Show (Free f a)`, **never ended**: an instance's context reduced
+  under a meta came round to its own predicate. It is the dictionary being made, bound by a letrec, as a closed one was already.
+- *The type of a poly-kinded type* (`KindArguments`): `typeRep` of an own one died: `KindRepVar`'s strict field is unpacked through a synonym (`KindBndr`), and its wrapper was not
+  called. `nm @_ @f`, `MkT @_ @Maybe`: the kind variables a class's or type's parameters, or its standalone signature, are written with are specified, and take an
+  argument, which is compared with the kind it names.
+- *Types by kind* (`KindedSynonyms`): `3 <=? 9` was never expanded (three parameters, two arguments); the imported instances of `Compare` were chosen without their kinds, Char's first.
+- *Constraints that are variables or tuples* (`GivenVariable`): `Some c`, `Dict (Show a, Eq a)`, a constraint synonym in a constructor's context.
+- `RecordUpdateTypes` (an update that changes the type), `AssocDefaults` (an associated type's default; an imported class's is not looked at), `EmptyDeriving`, `GadtDeriving` (deriving for GADT
+  syntax and for the parameters of a kind signature), `PunsInLet`, `GadtSynonyms` (a synonym without a signature over a GADT constructor provides its equalities),
+  `ImpredicativeLook` (a variable's polytype met before a lambda beside it is checked), `RecordDot` (`OverloadedRecordDot`, by the type's own fields: `GHC.Records` has no recorded interface,
+  so a `HasField` of the program's own is not possible).
+- *Left:* `proc` (Arrows) and a required type argument (`forall a ->`) are refused by their names; a program that imports a module of base without a recorded interface.
+
 **Right programs the new checks refused** (haskell-join-1224). lib-check on ghc-internal at 6fd71b32b9 found six modules worse than their record: Data.Type.Ord,
 Data.Dynamic, Data.Typeable, Data.Typeable.Internal, Generics, TypeError; small right programs beside GHC found more of the same kind. Rows: DataFamilyKinds,
 FamilyKinds, InstanceKinds, InstanceSigs, KindFixes, KindOfIndex, SameFieldForall; r94 is a conflict that stays refused.
