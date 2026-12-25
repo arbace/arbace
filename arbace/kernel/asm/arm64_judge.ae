@@ -59,20 +59,29 @@
 (defn- ldr [x off] (enc "LDRXui" x 'X28 (quot (long off) 8)))
 (defn- str' [x off] (enc "STRXui" x 'X28 (quot (long off) 8)))
 
-(defn- head "The block's start: X28 the slot, memory, NZCV, TPIDR_EL0, SP and the registers in place." [slot]
+(defn- head* "The block's start: X28 the slot, memory, NZCV, TPIDR_EL0, SP and the registers in place." [slot]
   (words (mov-wide 'X28 slot) (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (ldr 'X0 (+ (long mem-at) (* 8 i))) (enc "STRXui" 'X0 'X1 i))))
          (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 fpsr-at) (enc "MSR" FPSR 'X0) (ldr 'X0 fpcr-at) (enc "MSR" FPCR 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0)
          (apply concat (for [[i q] (map-indexed vector qs)] (enc "LDRQui" q 'X28 (+ (quot (long q-at) 16) (long i)))))
          (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (ldr x (* 8 i))))))
-(defn- stay "What runs only when control did not go to the target." [] (str' 'XZR goes-at))
-(defn- tail "The state saved into the slot." []
+(defn- stay* "What runs only when control did not go to the target." [] (str' 'XZR goes-at))
+(defn- tail* "The state saved into the slot." []
   (words (apply concat (for [[i q] (map-indexed vector qs)] (enc "STRQui" q 'X28 (+ (quot (long q-at) 16) (long i)))))
          (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (str' x (* 8 i))))
          (enc "MRS" 'X0 NZCV) (str' 'X0 nzcv-at) (enc "MRS" 'X0 FPSR) (str' 'X0 fpsr-at) (enc "MRS" 'X0 FPCR) (str' 'X0 fpcr-at) (enc "MSR" FPCR 'XZR) (enc "MRS" 'X0 TPIDR) (str' 'X0 tpidr-at) (enc "ADDXri" 'X0 'SP 0) (str' 'X0 sp-at)
          (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (enc "LDRXui" 'X0 'X1 i) (str' 'X0 (+ (long mem-at) (* 8 i))))))))
-(def ^:private lead-size (delay (count (head 0))))
+;; the block's constant parts encoded once (arm64-lists-1225: encoded again for each state and each call of block-size before): the
+;; head but its first two instructions, X28's slot, and the stay and the tail whole, as bytes
+(defn- as-bytes ^bytes [xs] (byte-array (map unchecked-byte xs)))
+(def ^:private head-rest (delay (as-bytes (drop 8 (head* 0)))))
+(def ^:private stay-bytes (delay (as-bytes (stay*))))
+(def ^:private tail-bytes (delay (as-bytes (tail*))))
+(defn- head [slot] (concat (mov-wide 'X28 slot) @head-rest))
+(defn- stay [] @stay-bytes)
+(defn- tail [] @tail-bytes)
+(def ^:private lead-size (delay (count (head* 0))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; an instruction's operands, from a seed
@@ -108,6 +117,12 @@
 (def ^:private lane-edges
   [0 -1 (unchecked-long 0x8080808080808080) (unchecked-long 0x8000800080008000) (unchecked-long 0x8000000080000000) Long/MIN_VALUE
    0x7f7f7f7f7f7f7f7f 0x7fff7fff7fff7fff 0x7fffffff7fffffff Long/MAX_VALUE 0x0101010101010101 0x4040404040404040])
+(defn- least-lanes
+  "An integer vector record's Q register with every lane the least of its width (the record's vNiW), or nil for any other record."
+  [insn]
+  (when-let [[_ w] (re-find #"v\d+i(8|16|32|64)" insn)]
+    (let [h (u64 (case w "8" (unchecked-long 0x8080808080808080) "16" (unchecked-long 0x8000800080008000) "32" (unchecked-long 0x8000000080000000) Long/MIN_VALUE))]
+      (.or (.shiftLeft ^BigInteger h 64) ^BigInteger h))))
 (defn- directed-vector
   "The I-th read vector cell's 128 bits in the directed state G: both halves one of lane-edges."
   [^long g ^long i]
@@ -124,6 +139,9 @@
 (defn- to-place?
   "The records whose operand 1 is a place, given whole as a branch's (§47.2): adr's, in bytes from the instruction, and the literals', in words."
   [insn] (or (= "ADR" insn) (literal? insn)))
+(def ^:private pc-types #{"adrplabel" "adrlabel" "am_b_target" "am_bl_target" "am_brcond" "am_tbrcond" "am_ldrlit"})
+(defn- pc-relative? "Records whose statements hold their place: adrp's page among them, the same at two places of one page (arm64-lists-1225)." [insn]
+  (boolean (or (to-place? insn) (some #(pc-types (:type %)) (d/slots-of insn)))))
 (defn- exclusive? "The exclusive accesses, which no state of one instruction judges but an alignment fault's (§47.1); in pairs, §47.7." [insn] (boolean (re-find #"^(LDXR|LDAXR|STXR|STLXR|LDXP|LDAXP|STXP|STLXP)[BHWX]$" insn)))
 (defn- exact-place? "Accesses that must be aligned to their size: the atomic ones and the exclusive ones." [insn]
   (or (exclusive? insn) (boolean (re-find #"^(LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)" insn))))
@@ -310,14 +328,24 @@
 (defn- read-cells
   "The cells of RS the statements SS read, in the order they first do: not a destination of set or put."
   [rs ss]
-  (distinct (filter #(contains? rs %)
-                    (mapcat (fn [s] (tree-seq coll? #(if (and (seq? %) ('#{set put} (first %))) (nnext %) (seq %)) s)) ss))))
+  ;; a walk that asks RS of the symbols alone (arm64-lists-1225): asked of every subtree, a vector row's hashed its whole tree at each node
+  (let [seen (atom #{}) out (atom [])
+        walk (fn walk [x]
+               (cond (symbol? x) (when (and (contains? rs x) (not (contains? @seen x))) (swap! seen conj x) (swap! out conj x))
+                     (and (seq? x) ('#{set put} (first x))) (run! walk (nnext x))
+                     (coll? x) (run! walk x)))]
+    (run! walk ss)
+    @out))
+;; read-cells of the statements a choice's states share (arm64-lists-1225): one walk of them, not one a state; the cells RS names are the
+;; same at every call (the registers and the Q registers)
+(def ^:private last-reads (atom nil))
+(defn- reads-of [rs ss] (let [[s0 r0] @last-reads] (if (identical? s0 ss) r0 (let [v (read-cells rs ss)] (reset! last-reads [ss v]) v))))
 
 (defn- state
   "A state for the instruction placed P: its registers' numbers, its memory operand's base and index set so that it reads and writes memory
   of the state (SP 16-aligned when it is the base, an atomic access aligned to its size), a register a branch goes by the tail's address.
   nil when its operands allow none."
-  [t ^Random r {:keys [insn ops to directed g ss]}]
+  [t ^Random r {:keys [insn ops to directed g ss k]}]
   (let [named (slot-of insn ops)
         rs (into {} (for [x kept] [x (number r)]))
         ws (set (keep #(cond (re-find #"^FPR32" (str (class-of (:type %)))) 32 (re-find #"^FPR64" (str (class-of (:type %)))) 64) (d/slots-of insn)))
@@ -336,13 +364,17 @@
                            (and (re-find lane-edged insn) (re-matches #"Q\d+" (str c)))
                            ;; a lane-edged record's vector cell, whatever its operand names (B H S D Q): lanes at their edges
                            (assoc rs c (directed-vector g i))
+                           ;; an integer vector record's first directed state (arm64-lists-1225): every lane the least of its width,
+                           ;; which 256 of 525 records' random lanes never were
+                           (and (= 0 k) (re-matches #"Q\d+" (str c)) (least-lanes insn))
+                           (assoc rs c (least-lanes insn))
                            :else (case (named-as c)
                              "W" (assoc rs c (directed-number 32 g i))
                              ("S" "D") (let [w (if (= "S" (named-as c)) 32 64)]
                                          (assoc rs c (with-low (get rs c) w (directed-float w g i))))
                              "Q" rs
                              (assoc rs c (directed-number 64 g i)))))
-                       rs (map-indexed vector (read-cells rs ss))))
+                       rs (map-indexed vector (reads-of rs ss))))
              rs)
         ;; an edge turn's state (§47.6): each read S or D float the edge turn's, the other operands as drawn
         rs (if *edge*
@@ -352,7 +384,7 @@
                            ("S" "D") (let [w (if (= "S" (named-as c)) 32 64) xs (edge-turn w)]
                                        (assoc rs c (with-low (get rs c) w (nth xs (mod (+ (long *edge*) (long g) (long i)) (count xs))))))
                            rs))
-                       rs (map-indexed vector (read-cells rs ss))))
+                       rs (map-indexed vector (reads-of rs ss))))
              rs)
         rs (assoc rs 'SP (+ (long scratch) 128) 'TPIDR_EL0 (number r))
         bs (byte-array mem-size)
@@ -403,6 +435,15 @@
   [ss s]
   (try (m/run ss (assoc (dissoc s :memory) :bytes (byte-map (:memory s))))
        (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) {:refused (.getMessage e)} (throw e)))))
+;; what a state's statements leave, kept to what differs compares (arm64-lists-1225): the registers, flags and Q registers compared, and the
+;; memory as its bytes, not a map of 256 numbers; a run refused, or a byte not a number, as it is
+(defn- compact [e]
+  (let [bs (:bytes e)]
+    (if (or (nil? e) (:refused e) (not (every? #(integer? (get bs (+ (long scratch) (long %)))) (range mem-size))))
+      e
+      (let [a (byte-array mem-size)]
+        (dotimes [i mem-size] (aset a i (unchecked-byte (long (get bs (+ (long scratch) i))))))
+        (assoc (select-keys e (concat kept '[SP TPIDR_EL0 FPCR :goes] flags fpsr-cells qs)) :bytes a)))))
 
 (def ^:private paired "The exclusive records, judged in pairs (§47.7)." #"^(LDXR|LDAXR|STXR|STLXR|LDXP|LDAXP|STXP|STLXP|CLREX)")
 (def ^:private unjudged
@@ -440,15 +481,28 @@
           (let [res (try
                       (let [ops (or fixed (operands r insn (when directed (quot (long directed) 2))))
                             _ (when (some #{'X28 'W28} ops) (throw (ex-info "X28 holds the slot" {:asm/class :judge})))
-                            p0 (placed t r insn ops (at 0))]
+                            c0 (atom {})
+                            p0 (binding [m/*corners* c0] (placed t r insn ops (at 0)))]
                         (when-let [[_ why] (some #(when (= 'refuse (first %)) %) (:ss p0))] (throw (ex-info why {:asm/class :judge})))
-                        (loop [k 0 out []]
+                        ;; SEEN: the first state's placing and the corners its instance met, which a state at its place reuses; from the
+                        ;; third state on it stands for the others' when the second's statements and bytes, placed elsewhere, were the same
+                        ;; (arm64-lists-1225), never for a record of its place (adr, adrp, a literal, a branch): the same states and corners, two
+                        ;; instances a choice in place of one a state and one more
+                        (loop [k 0 out [] seen (when-not (pc-relative? insn) {:p p0 :cm @c0})]
                           (cond (= (count out) n) {:insn insn :ops (:ops p0) :states out}
                                 (= k (* 20 (long n))) (str (count out) " states of " n)
-                                :else (let [cm (atom {})
-                                            p (binding [m/*corners* cm] (placed t r insn ops (at (count out))))
-                                            s (state t r (assoc p :insn insn :directed directed :g (+ (* (long (or directed 0)) (long n)) (count out)))) e (when s (binding [m/*corners* cm] (run-state (:ss p) s)))]
-                                        (recur (inc k) (if (and s (not (:trap e))) (conj out [s e (:bytes p) @cm]) out))))))
+                                :else (let [here (at (count out))
+                                            again (cond (and seen (= here (:here (:p seen)))) :here (:same seen) :moved)
+                                            cm (atom (if again (:cm seen) {}))
+                                            p (case again
+                                                :here (:p seen)
+                                                :moved (assoc (:p seen) :here here :to (+ (long here) 4 (count (stay))))
+                                                (binding [m/*corners* cm] (placed t r insn ops here)))
+                                            seen (cond (nil? seen) (when-not (pc-relative? insn) {:p p :cm @cm})
+                                                       (or again (contains? seen :same)) seen
+                                                       :else (assoc seen :same (and (= (:ss p) (:ss (:p seen))) (= (vec (:bytes p)) (vec (:bytes (:p seen)))))))
+                                            s (state t r (assoc p :insn insn :directed directed :k (count out) :g (+ (* (long (or directed 0)) (long n)) (count out)))) e (when s (binding [m/*corners* cm] (run-state (:ss p) s)))]
+                                        (recur (inc k) (if (and s (not (:trap e))) (conj out [s (compact e) (:bytes p) @cm]) out) seen)))))
                       (catch arbace.lang.ExceptionInfo e
                         (cond (:none (ex-data e)) [(.getMessage e)] (:asm/class (ex-data e)) (.getMessage e) :else (throw e))))]
             (cond (string? res) (recur (inc tries) res) (vector? res) (first res) :else res))))))
@@ -461,9 +515,25 @@
    (sort-by str (for [[[kind :as key] vs] cm
                       :when (if static
                               (and (= kind :static) (not (and (contains? vs true) (contains? vs false))))
-                              (case kind (:static :case) false :dest (not (contains? vs :register)) (not (and (contains? vs true) (contains? vs false)))))]
+                              (case kind (:static :case) false :dest (not (contains? vs :register)) :row (not (contains? vs :chosen))
+                                    (not (and (contains? vs true) (contains? vs false)))))]
                   key))))
 (defn- corners-of [cs] (apply merge-with into {} (for [c cs [_ _ _ cm] (:states c)] cm)))
+;; a record's rows as corners (arm64-lists-1225): with more than one row, each row some choice's operands match, else unmet; a row never
+;; chosen (the post-index by the size, Xm the zero register, reached in one of twenty _POST records) is no longer judged without a word
+(def ^:private row-match (delay @#'m/matches))
+(defn- row-ops "OPS with row I's own operands in their places: its zero registers, its numbers." [t insn i ops]
+  (let [pat (:ops (nth (vec (get (:rows t) insn)) i))]
+    (if (= (count pat) (count ops))
+      (mapv (fn [p o] (if (or (number? p) (contains? (:views t) p) (contains? (:cells t) p)) p o)) pat ops)
+      ops)))
+(defn- rows-met [t insn cs]
+  (let [rs (vec (get (:rows t) insn))]
+    (if (or (< (count rs) 2) (to-place? insn))
+      {}
+      (let [hit (fn [ops] (first (keep-indexed (fn [i r] (when (and (empty? (:mods r)) (@row-match t (:ops r) ops)) i)) rs)))
+            got (set (keep #(hit (:ops %)) cs))]
+        (into {} (for [i (range (count rs))] [[:row (str i ": " (k/pr-data (:ops (nth rs i))))] (if (got i) #{:chosen} #{})]))))))
 
 (def ^:private directed-choices "At most this many directed choices a record, after its V at random; at most 4 for its static corners." 16)
 
@@ -472,49 +542,57 @@
   not met: [[CHOICE ...] {INSTRUCTION WHY-NONE} {INSTRUCTION [CORNER ...]}], the last the corners still not met (§47.3)."
   [t insns v n seed ps]
   (let [insns (concat (filter literal? insns) (remove literal? insns)) per (* (long n) (long (block-size)))]
-    (loop [todo insns place (long code-at) out [] none (sorted-map) gaps (sorted-map)]
+    (loop [todo insns place (long code-at) out [] none (sorted-map) gaps (sorted-map) dropped (sorted-map)]
       (if-let [[insn & more] (seq todo)]
         (if (re-find unjudged insn)
-          (recur more place out (assoc none insn (if (re-find paired insn) "an exclusive access: judged in pairs (§47.7)" "not judged by states (a system call or a trap)")) gaps)
-          (let [[cs place why]
-                (loop [i 0 place place cs [] why nil]
-                  (let [pcs (get ps insn) cm (corners-of (concat pcs cs)) directed (when (>= i (long v)) (- i (long v)))
-                        go? (or (< i (long v))
+          (recur more place out (assoc none insn (if (re-find paired insn) "an exclusive access: judged in pairs (§47.7)" "not judged by states (a system call or a trap)")) gaps dropped)
+          (let [[cs place why whys]
+                (loop [i 0 place place cs [] why nil whys []]
+                  (let [pcs (get ps insn) cm (merge (corners-of (concat pcs cs)) (rows-met t insn cs)) directed (when (>= i (long v)) (- i (long v)))
+                        ;; a directed choice at least, the second of a record of V 1 (arm64-lists-1225: 213 of 600 records were judged on
+                        ;; one choice of operands, one shift amount)
+                        go? (or (< i (long v)) (and (seq cs) (zero? (long directed)))
                                 (and (seq cs) (or (and (< (long directed) (long directed-choices)) (seq (unmet cm)))
                                                   (and (< (long directed) 4) (seq (unmet cm true))))))]
                     (if-not go?
-                      [cs place why]
+                      [cs place why whys]
                       ;; an even directed choice draws directed operands; an odd one takes again those of a choice that met an unmet corner
-                      ;; one way (else a random choice's), its states directed
+                      ;; one way (else a random choice's), its states directed; a row never chosen (arm64-lists-1225) a choice's operands
+                      ;; with the row's own (its zero register, its number) in their places
                       (let [u (set (unmet cm))
                             ;; a probe's operands first (SP a base: its fault's other way, an aligned SP, is a state's)
                             pc (first (filter (fn [c] (some u (keys (corners-of [c])))) pcs))
+                            row (when (and directed (seq cs)) (first (sort (keep (fn [[kind s]] (when (= kind :row) (parse-long (first (str/split s #":"))))) u))))
                             at (cond (and directed pc) pc
+                                     (and row (not= (row-ops t insn row (:ops (first cs))) (:ops (first cs)))) {:ops (row-ops t insn row (:ops (nth cs (mod (long directed) (count cs)))))}
                                      (and directed (odd? (long directed)))
                                      (let [xs (vec (or (seq (filter (fn [c] (some u (keys (corners-of [c])))) cs)) (take v cs)))]
                                        (nth xs (mod (quot (long directed) 2) (count xs)))))
                             fixed (:ops at)
                             c (choice t (Random. (hash (if directed [seed insn :directed directed] [seed insn i]))) insn place n directed fixed)]
-                        (if (map? c) (recur (inc i) (+ place per) (conj cs c) why) (recur (inc i) place cs c))))))
+                        (if (map? c) (recur (inc i) (+ place per) (conj cs c) why whys) (recur (inc i) place cs c (conj whys c)))))))
                 ;; then the edge turn (§47.6) of a record with an S or D operand: choices of N states until every edge float was read
-                [cs place] (if (and (seq cs) (reads-float? insn))
-                             (loop [j 0 cs cs place place]
+                [cs place whys] (if (and (seq cs) (reads-float? insn))
+                             (loop [j 0 cs cs place place whys whys]
                                (if (>= (* j (long n)) (count (edge-turn 64)))
-                                 [cs place]
+                                 [cs place whys]
                                  (let [c (binding [*edge* (* j (long n))] (choice t (Random. (hash [seed insn :edge j])) insn place n nil nil))]
-                                   (if (map? c) (recur (inc j) (conj cs c) (+ (long place) (long per))) (recur (inc j) cs place)))))
-                             [cs place])]
+                                   (if (map? c) (recur (inc j) (conj cs c) (+ (long place) (long per)) whys) (recur (inc j) cs place (conj whys c))))))
+                             [cs place whys])]
             (if (seq cs)
-              (let [u (unmet (corners-of (concat (get ps insn) cs)))]
-                (recur more place (into out cs) none (if (seq u) (assoc gaps insn (vec u)) gaps)))
-              (recur more place out (assoc none insn why) gaps))))
-        [out none gaps]))))
+              (let [u (unmet (merge (corners-of (concat (get ps insn) cs)) (rows-met t insn cs)))]
+                ;; a record done, its states' corners are dropped (arm64-lists-1225): only its own choices ask them; a choice it
+                ;; found none for beside those it made, named (arm64-lists-1225: dropped without a word before)
+                (recur more place (into out (map (fn [c] (update c :states (fn [xs] (mapv #(assoc % 3 nil) xs)))) cs)) none
+                       (if (seq u) (assoc gaps insn (vec u)) gaps) (if (seq whys) (assoc dropped insn whys) dropped)))
+              (recur more place out (assoc none insn why) gaps dropped))))
+        [out none gaps dropped]))))
 
 (defn- code "The code: a block for each state of each choice, then the slots written and the end." [cs]
-  (let [out (java.io.ByteArrayOutputStream.) put (fn [bs] (doseq [b bs] (.write out (int b))))
+  (let [out (java.io.ByteArrayOutputStream.) put (fn [bs] (let [^bytes a (if (bytes? bs) bs (as-bytes bs))] (.write out a 0 (alength a))))
         all (for [c cs [_ _ bs] (:states c)] bs)]
     (doseq [[k bs] (map-indexed vector all)]
-      (put (head (+ (long data-at) (* (long slot-size) (long k))))) (put bs) (put (stay)) (put (tail)))
+      (put (mov-wide 'X28 (+ (long data-at) (* (long slot-size) (long k))))) (put @head-rest) (put bs) (put (stay)) (put (tail)))
     (put (words (mov-wide 'X1 data-at) (mov-wide 'X2 (* (long slot-size) (count all))) (enc "MOVZXi" 'X0 1 0) (enc "MOVZXi" 'X8 64 0) (enc "SVC" 0)
                 (enc "MOVZXi" 'X0 0 0) (enc "MOVZXi" 'X8 93 0) (enc "SVC" 0)))
     (.toByteArray out)))
@@ -579,7 +657,7 @@
                      (for [q qs :let [w (get e q)] :when (not (or (= :undefined w) (= (bits128 w) (bits128 (get got q)))))] [q (hex128 w) (hex128 (get got q))])
                      (when (not= (boolean (:goes e)) (:goes got)) [[:goes (boolean (:goes e)) (:goes got)]])
                      (when-not (zero? (long (:fpsr-rest got 0))) [[:fpsr-rest 0 (:fpsr-rest got)]])
-                     (take 2 (for [i (range mem-size) :let [w (get bs (+ (long scratch) (long i))) g (bit-and 0xff (aget mm i))] :when (not= w g)]
+                     (take 2 (for [i (range mem-size) :let [w (if (bytes? bs) (bit-and 0xff (aget ^bytes bs i)) (get bs (+ (long scratch) (long i)))) g (bit-and 0xff (aget mm i))] :when (not= w g)]
                                [(+ (long scratch) (long i)) w g])))))))
 (defn- buffer [f] (let [b (java.nio.file.Files/readAllBytes (.toPath (File. (str f))))] (.order (ByteBuffer/wrap b) ByteOrder/LITTLE_ENDIAN)))
 
@@ -780,7 +858,7 @@
   ;; the table's tininess (arm64's before rounding, crs23-fpsr) for every statement run here
   (binding [fl/*tiny-before* (= :before (:tininess (:float t)))]
   (let [names (remove #(str/includes? % "+") (or insns (sort (keys (:rows t))))) ps (if faults? (probes t names seed) {})
-        [cs none gaps] (choices t names v n seed ps) exe (str work "/states")
+        [cs none gaps dropped] (choices t names v n seed ps) exe (str work "/states")
         ;; the exclusive records are judged in pairs, not one state of one instruction each
         none (if pairs? (into (sorted-map) (remove #(re-find paired (key %)) none)) none)]
     (when (seq cs) (write-executable exe cs))
@@ -792,7 +870,7 @@
           [tbad traps] (if traps? (trapping t names seed work a64i) [[] 0])
           all (mapcat val ps) fbad (faulting all work a64i)
           pj (when pairs? (pairs-judged t insns n seed work a64i))]
-      {:choices (count cs) :states (reduce + (map (comp count :states) cs)) :traps traps :none none :gaps gaps :status (into [s1 s2] (:status pj))
+      {:choices (count cs) :states (reduce + (map (comp count :states) cs)) :traps traps :none none :gaps gaps :dropped dropped :status (into [s1 s2] (:status pj))
        :faults [(count (remove #(nil? (get faults (:trap (second (first (:states %)))) 0)) all)) (count all)]
        :pairs (dissoc pj :bad :status :judged)
        :judged (set (concat (map :insn cs) (when traps? (filter #{"BRK" "UDF"} names)) (keys ps) (:judged pj)))
@@ -995,7 +1073,9 @@
      ["tbx-zero" "tbx of 16b zeroing where the index is out of the table" ["TBXv16i8One"] #(replaced % "TBXv16i8One" '[set x] '(set x (join (tbl8 t (hi i)) (tbl8 t (lo i))))) nil]
      ["fmaxnm-as-fmax" "fmaxnm of 4s propagating a quiet NaN" ["FMAXNMv4f32"] #(replaced % "FMAXNMv4f32" '[set d] '(set d (vq f-two fv-max 32 2 n m))) nil]
      ["crc32c-poly" "crc32cx by crc32's polynomial" ["CRC32CXrr"] #(replaced % "CRC32CXrr" '[set d] '(set d (cv u32 (crc32-of x)))) nil]
-     ["ld1r-4s-half" "ld1r of 4s into the lower half alone" ["LD1Rv4s"] #(replaced % "LD1Rv4s" '[set t] '(set t (join 0 v))) nil]]))
+     ["ld1r-4s-half" "ld1r of 4s into the lower half alone" ["LD1Rv4s"] #(replaced % "LD1Rv4s" '[set t] '(set t (join 0 v))) nil]
+     ;; arm64-lists-1225: a row of its own, the post-index by the size (Xm the zero register), chosen since a row never chosen is a corner
+     ["ld1-post-size" "ld1 of 16b post-indexed by 8, not its 16 bytes" ["LD1Onev16b_POST"] #(replaced % "LD1Onev16b_POST" '[set w] '(set w (add u64 b 8))) nil]]))
 
 (defn aimed-elsewhere
   "The statements of the records INSNS a mutant changed into another operation, T the table and T' the mutant's: [[RECORD WAS NOW] ...].
@@ -1069,7 +1149,7 @@
   [t root work a64i v n seed more]
   (let [controls? (= "controls" (first more)) insns (if controls? (rest more) more)
         opts {:insns (seq insns) :v (parse-long v) :n (parse-long n) :seed (parse-long seed) :work work :a64i (when-not (= a64i "-") a64i) :traps? true :faults? true :pairs? true}
-        {:keys [choices states traps none gaps status bad records pairs judged] [asked probed] :faults} (judge t opts)
+        {:keys [choices states traps none gaps dropped status bad records pairs judged] [asked probed] :faults} (judge t opts)
         ;; a run that names records fails for every name it did not judge, by that name (judges-named-1223)
         unnamed (when (seq insns) (named-unjudged t insns judged none))
         stopped (remove nil? (map (fn [who st] (when-not (contains? #{0 nil} st) (str who " ended with " st))) ["the processor" "a64i" "the processor (the pairs)" "a64i (the pairs)"] status))
@@ -1081,6 +1161,8 @@
         cs (when controls? (-> (controls t opts) (into (named-controls t opts)) (into (main-controls t root work)) (into (for [[nm ok got] (wide-run)] ["wide-run" nm ok got]))))
         failed? (or (seq bad) (seq stopped) (seq fresh) (seq refused-bad) (seq unnamed) (some #(not (nth % 2)) cs))]
     (doseq [[why xs] (sort-by (comp - count val) (group-by val none))] (println "   not judged:" (count xs) why (k/pr-data (vec (take 8 (map key xs))))))
+    ;; a choice a record found none for beside those it made (arm64-lists-1225), a line a record
+    (doseq [[insn ws] dropped] (println "   choices dropped:" insn (count ws) (k/pr-data (vec (distinct ws)))))
     (println "   alignment faults:" probed "states, of which" asked "asked of the processor and" (- (long probed) (long asked)) "by name (§47.1)")
     (println "   corners not met:" (count (mapcat val gaps)) "in" (count gaps) "records, every one pinned but" (count fresh))
     (doseq [[kind r c] fresh] (println "   FAIL" (if (= kind :none) "not judged, and not pinned:" "a corner not met, and not pinned:") r c))
