@@ -5458,6 +5458,9 @@
                     facts (cond-> facts core-f (-> (update :callees merge (:callees core-f)) (update :callees-of merge (:callees-of core-f)) (update :fsyms-of merge (:fsyms-of core-f))
                                                    (update :texts #(merge-with into % (:texts core-f))) (update :fsyms merge (:fsyms core-f))
                                                    (assoc :native-core-syms native-syms)))
+                    ;; a type's layout with the program's closures' upvars bound, as :drop-glue's: what follows runs outside build-program's bindings, so a
+                    ;; promoted constant's layout was refused for a closure in it (b82, b211); a text that closures of different captures share stays refused
+                    prog-layout (fn [tyf] (binding [mono/*closure-upvars* (apply dissoc (merge mono/*closure-upvars* (:closure-upvars facts)) (:closure-twins facts))] (mono/type-layout-form n tyf)))
                     _ (reset! judged (vec (for [[rn rforms] judge] [rn (mc/judge n bodies facts (mc/record-entries rforms) rforms)])))
                     _ (mem-mark (str n " judged"))
                     root-file (or *loc-file* build/*root-file*)
@@ -5485,7 +5488,7 @@
                                              [t (into {} (for [[_ id b] bs] [id b]))]))
                     const-vals (atom {})
                     unit-variant (fn [tyf vidx fields]
-                                   (let [l (try (mono/type-layout-form n tyf)
+                                   (let [l (try (prog-layout tyf)
                                                 ;; a layout mono refuses: the record's, as the module's table takes it
                                                 (catch Throwable e (or (get rec-layouts (second tyf))
                                                                        (throw (ex-info (str "the variant " vidx " of " (second tyf) ": " (.getMessage e)) {})))))]
@@ -5539,7 +5542,7 @@
                                                          (try (let [as (vec (remove c/region? targs))]
                                                                 (binding [*arg-values* vals]
                                                                   (eval-promoted (if (empty? as) fb (mono/instantiate-runtime n fb as)) nil nil unit-variant nil nil
-                                                                                 (fn [tyf] (mono/type-layout-form n tyf)) local-const true)))
+                                                                                 prog-layout local-const true)))
                                                               (catch Throwable x
                                                                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" id (.getMessage x))))
                                                                 nil)
@@ -5554,7 +5557,7 @@
                                                                                                                           [(da {:bytes bs :align 1 :relocs []}) (count bs)])))
                                                                                                          *data-alloc* unit-variant
                                                                                                          (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
-                                                                                                         (when (or record-less? (not (contains? const-bodies text))) (fn [tyf] (mono/type-layout-form n tyf)))
+                                                                                                         (when (or record-less? (not (contains? const-bodies text))) prog-layout)
                                                                                                          local-const true))]
                                                      (cond (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes))
                                                            (list 'scalar (bytes->int bytes) (count bytes))
@@ -5592,7 +5595,7 @@
                     _ (doseq [[nm b _] bodies
                               :when (and b (= :const (:kind b)) (str/starts-with? (str (:kind (:def b))) "Const ") (not (contains? @const-vals (str "const " nm))))]
                         (when-let [why (try (binding [*const-call* nil *arg-values* nil *const-owner* (:id (:def b))]
-                                              (eval-promoted b nil nil unit-variant nil nil (fn [tyf] (mono/type-layout-form n tyf)) local-const true)
+                                              (eval-promoted b nil nil unit-variant nil nil prog-layout local-const true)
                                               nil)
                                             (catch Throwable e
                                               (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "free const" nm (.getMessage e))))
@@ -5692,7 +5695,7 @@
                                 (or (local-const text tyf v)
                                     (let [[d as] (:nc (meta v))]
                                       (when (and (string? d) (empty? as))
-                                        (binding [*type-layout* (fn [t] (mono/type-layout-form n (with-meta (list 'ty "?") {:tc t})))
+                                        (binding [*type-layout* (fn [t] (prog-layout (with-meta (list 'ty "?") {:tc t})))
                                                   *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                                   *resolve-call* (fn [d args] (mono/resolve-call n d args))
                                                   *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
@@ -5739,7 +5742,7 @@
                                                                                             (swap! depth inc)
                                                                                             (try (binding [*arg-values* vals]
                                                                                                    (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil unit-variant nil nil
-                                                                                                                  (fn [tyf] (mono/type-layout-form n tyf)) lib-const true))
+                                                                                                                  prog-layout lib-const true))
                                                                                                  (catch Throwable _ nil)
                                                                                                  (finally (swap! depth dec))))))
                                                                          ;; (the program's own const fn, c2r_rt::chars of a string: its body
@@ -5751,12 +5754,12 @@
                                                                                (swap! depth inc)
                                                                                (try (let [as (vec (remove c/region? targs)) b (if (seq as) (mono/instantiate-runtime n b as) b)]
                                                                                       (binding [*arg-values* vals]
-                                                                                        (eval-promoted b nil nil unit-variant nil nil (fn [tyf] (mono/type-layout-form n tyf)) lib-const true)))
+                                                                                        (eval-promoted b nil nil unit-variant nil nil prog-layout lib-const true)))
                                                                                     (finally (swap! depth dec))))))
                                                                          *arg-values* nil]
                                                                  (eval-promoted sb raw-alloc nest unit-variant
                                                                                 (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
-                                                                                nil (fn [tyf] (mono/type-layout-form n tyf)) lib-const true)))
+                                                                                nil prog-layout lib-const true)))
                                                              (catch Throwable e
                                                                (swap! lines conj (str "static refused " p ": " (.getMessage e)
                                                                                       (when (System/getenv "RF_PROMOTED_TRACE") (str " " (pr-str (:x (ex-data e)))))))
@@ -5785,7 +5788,7 @@
                         ;; RF15: a promoted ADT value's bytes (an enum's variant: `&Color::Blue`, `&Some(1.5)`) from mono's layout
                         :anon-discr (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))
                         ;; RF16: a type's layout, mono's (a promoted `size_of::<T>()`)
-                        :layout-of (fn [tyf] (mono/type-layout-form n tyf))
+                        :layout-of prog-layout
                         :unsizing (fn [st tt] (mono/unsizing-in n st tt))
                         ;; RF17: a local constant (`const LIMIT: usize = 4`) evaluated as codegen's eval_mir_constant evaluates it:
                         ;; its built body (construct_const's) interpreted by eval-promoted, a scalar's bytes its (scalar BITS SIZE)

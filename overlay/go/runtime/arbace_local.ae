@@ -14,8 +14,12 @@
 ;; host sets (arbace_setMaxProcs: the board's vCPUs) gives that many Ps. TamaGo's runtime binds an
 ;; M to each P and never drops one, and the board has one M per vCPU (arbace-2026's box/go/arbace/box/board,
 ;; smp.go's task), so a P more would end the guest (task: no idle vCPU). On Linux no bound is set.
+;;
+;; And gc for arm64's bounds records (go1.27.1, window-getmethod-1224): with panicBounds64's one line
+;; marked Arbace (panic.go), a constant index or slice bound outside 0..31 against a length in a
+;; register is read back from the register the compiler moved it into (arbaceBoundsFix).
 
-(in-ns 'go.runtime) (go/file "arbace_local.go" :imports [[atomic "internal/runtime/atomic"] [unsafe "unsafe"]])
+(in-ns 'go.runtime) (go/file "arbace_local.go" :imports [[abi "internal/abi"] [goarch "internal/goarch"] [atomic "internal/runtime/atomic"] [unsafe "unsafe"]])
 
 (go/func ^:go/nosplit ^{:go/linkname "arbace_getLocal"} arbace_getLocal
   "arbace_getLocal returns the current goroutine's slot: nil in a new goroutine.\n"
@@ -75,3 +79,27 @@ pointer field of g, and gdestroy clears it.\n"
       (let [gp (.ptr (conv guintptr p))]
         (casgstatus gp _Gwaiting _Grunnable)
         gp))))
+
+(go/func arbaceBoundsFix
+  "arbaceBoundsFix mends e, the bounds error panicBounds64 decoded, where gc for arm64 (go1.27.1)
+recorded it wrong: for a constant x outside 0..BoundsMaxConst against a y in a register
+(cmd/compile/internal/arm64/ssa.go, LoweredPanicBoundsCR), the compiler moves x into register
+xVal (0, or 1 when y is in register 0) but does not set xIsReg, so the record says x is the
+constant xVal (amd64's same case sets it). The record is that fault, exactly, when x = xVal could
+not have failed the check against y (an index x < y, a slice bound or conversion x <= y): then x
+is regs[xVal], signed when negative (an unsigned constant x of 2^63 or more is shown negative).
+Still ambiguous, and left as recorded: an index with x 0 and y 0, or x 1 and y 0 or 1, and a
+slice bound with x 1 and y 0 (a constant 0 or 1 that failed, or a moved constant: an empty
+array's index -1 is reported as 0). Other architectures: nothing.\n"
+  [^{:tag (* boundsError)} e ^{:tag (* (array 16 int64))} regs ^bool xIsReg ^bool yIsReg ^int xVal ^int yVal]
+  (when (or (== goarch/IsArm64 0) xIsReg (not yIsReg)
+            (not (or (and (== xVal 0) (!= yVal 0)) (and (== xVal 1) (== yVal 0)))))
+    (return))
+  (let [x (conv int64 xVal)
+        y (conv int64 (.-y e))]
+    (when (and (== (.-code e) abi/BoundsIndex) (>= x y))
+      (return))
+    (when (and (!= (.-code e) abi/BoundsIndex) (> x y))
+      (return)))
+  (set! (.-x e) (aget regs xVal))
+  (set! (.-signed e) (< (.-x e) 0)))
