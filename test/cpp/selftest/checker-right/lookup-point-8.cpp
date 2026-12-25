@@ -1,0 +1,2 @@
+// cpp-lookup-late-1225: names and argument-dependent lookup see what is declared before the place that asks; refused before
+struct P { int p; }; int h(long); int a = h(1); class V { friend int fr(V); int q; }; int h(int, int = 0) = delete; struct B { virtual int f() const; }; constexpr int w(long) { return 1; } struct C { static constexpr int n = w(1); int ar[w(1)]; }; constexpr int w(int) { return 2; } static_assert(C::n == 1); static_assert(sizeof(C) == 4);

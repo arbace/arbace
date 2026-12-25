@@ -1,0 +1,5 @@
+// cpp-lookup-late-1225: a lambda's parameters named in the decltypes of its later parameters and its trailing return type, in a template
+extern "C" int printf(const char*,...);struct A{int v=3;int zz(){return v;}int operator()(int k){return k+v;}};template<class T>T&&dv();template<class X>int f(X t){int n=2;auto a=[](X&u)->decltype(u.zz()){return u.zz();};auto b=[n](X&u,int k)mutable->decltype(u(k)+n){return u(k)+n;};auto c=[&](X&u)->decltype((n)){n+=u.zz();return n;};auto d=[=](X u,decltype(u.zz()) w)->decltype(dv<X>().zz()+w){return u.zz()+w;};c(t)=9;auto e=[](X&u)->decltype(auto){return u.v;};auto g=[](X&u)->decltype((u.v)){return u.v;};g(t)=4;return a(t)*10000+b(t,1)*1000+n*100+d(t,2)*10+(int)sizeof(e(t));}
+template<class X>concept N=requires(X t){[](X&u)->decltype(u.nope()){}(t);};
+template<class X>struct S{X x;int m(){return [this](X&u)->decltype(u.zz()+this->x.v){return u.zz()+x.v;}(x);}};struct P{int a;};
+int main(){printf("%d %d %d%d %d\n",f(A{}),6,N<A>,N<int>,S<A>{}.m());P t{1};printf("%d\n",[](P&u)->decltype(u.a){return u.a;}(t));}
