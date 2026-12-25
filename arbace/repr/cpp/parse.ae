@@ -974,6 +974,16 @@
   (when-let [^HashMap byargs (when (and (:tmpl qe) (:class qe) (:scope qe)) (some-> ^java.util.IdentityHashMap (stv p SPECS) (.get (:scope qe))))]
     (some (fn [e] (when (:scope e) (some #(when (tmpl-ent? %) %) [(sc/find-in (:scope e) s) (sc/find-in (:scope e) s true)]))) (vec (.values byargs)))))
 
+(defn- spec-member
+  "cpp-owed-3-1225: the entity `s`, no member of the class template `qe`, of the specialization whose arguments the tokens after `ab` to before `lt`
+  write, else of the first specialization that has it: `sizeof(A<long>::C)`, scanned, C a class of `template <> struct A<long>` alone; or nil."
+  [^P p qe s ab lt]
+  (when-let [^HashMap byargs (when (and (:tmpl qe) (:class qe) (:scope qe)) (some-> ^java.util.IdentityHashMap (stv p SPECS) (.get (:scope qe))))]
+    (let [bare #(str/replace (str %) #"\s+" "") at (when (and ab lt (< (inc (long ab)) (long lt))) (bare (tok-text p (inc (long ab)) (dec (long lt)))))
+          of (fn [e] (when (:scope e) (sc/find-in (:scope e) s)))]
+      (or (some (fn [^java.util.Map$Entry en] (when (and at (vector? (.getKey en)) (= at (bare (str/join "," (.getKey en))))) (of (.getValue en)))) (vec (.entrySet byargs)))
+          (some of (vec (.values byargs)))))))
+
 (defn parse-name
   "A possibly qualified name at the cursor: the name map with the cursor after it, or nil (the cursor unmoved) when
   none starts there. `mode` :parse parses template arguments, :scan skips them; `member` (a name after . or ->): its
@@ -1007,7 +1017,8 @@
                          ;; specialization's member, spec-of-qualifier: `template <> void A<char>::g<int>()` of A<char>'s member
                          ;; template g, the primary's g no template; template/memfriend7.C)
                          :else (or (find-member (if (and (= mode :parse) (:args (peek parts))) (spec-of-qualifier p {:parts [(peek parts) nil]} qe) qe) s)
-                                   (when (is-at? p 1 "<") (spec-member-template p qe s))))]
+                                   (when (is-at? p 1 "<") (spec-member-template p qe s))
+                                   (when (:ab (peek parts)) (spec-member p qe s (:ab (peek parts)) (:ae (peek parts))))))]
              (adv! p)
              ;; cpp-read (2026-11-22): a name after the template keyword followed by no template argument list where a type is
              ;; declared, a declarator or ; after it ([temp.names]/5: a template-id, or a class or alias template as a template
@@ -6415,8 +6426,11 @@
               ;; enclosing class's scope first ([class.nest]/3, [basic.lookup.unqual]/9; G5), a lookup scope standing for it
               qent (when (and qn (> (count (:parts qn)) 1))
                      (let [ps (butlast (:parts qn))]
-                       (reduce (fn [e part] (when (:scope e) (sc/find-in (:scope e) (:s part))))
-                               (lookup (scope p) (:s (first ps))) (rest ps))))
+                       ;; (cpp-owed-3-1225: an explicit specialization defined that a template-id names, `struct A<long>::C::D { int z[5]; int f(); };`:
+                       ;; D had been no class of A's, z unknown in `int A<long>::C::D::f() { return z[1]; }`)
+                       (let [own (fn [e part] (if (and (:args part) (map? e)) (spec-of-qualifier p {:parts [part nil]} e) e))]
+                         (reduce (fn [e part] (when (:scope e) (own (sc/find-in (:scope e) (:s part)) part)))
+                                 (own (lookup (scope p) (:s (first ps))) (first ps)) (rest ps)))))
               ;; (round 54, third pass: a member class defined out of its class template, [temp.mem]/1 and [temp.class.general]/3:
               ;; its template-head the class template's, or the member template's own after it, and as many parameters, GCC's
               ;; "redeclared with N template parameters" ([temp.over.link]/6); and no default template argument there,

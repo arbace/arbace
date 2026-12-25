@@ -1,0 +1,7 @@
+// cpp-owed-3-1225: requirements that ask for casts within one hierarchy
+extern "C" int printf(const char *, ...);
+struct B { int b; }; struct D : B { }; struct Pr : private B { }; struct Vb : virtual B { }; struct B1 : B { }; struct B2 : B { }; struct Am : B1, B2 { }; template <class T> T &&dv();
+template <class T, class U> concept sc = requires { static_cast<T>(dv<U>()); }; template <class T, class U> concept cc = requires { (T)dv<U>(); }; template <class T, class U> concept rc = requires { reinterpret_cast<T>(dv<U>()); }; template <class T, class U> concept kc = requires { const_cast<T>(dv<U>()); }; template <class T, class U> concept dc = requires { dynamic_cast<T>(dv<U>()); };
+template <class T, class U> void p(const char *s) { printf("%-24s %d %d %d %d %d\n", s, sc<T, U>, cc<T, U>, rc<T, U>, kc<T, U>, dc<T, U>); }
+#define P(...) p<__VA_ARGS__>(#__VA_ARGS__)
+int main() { P(B &, D &); P(B &, const D &); P(const B &, D &); P(B &, D); P(B &&, D); P(B &&, D &); P(D &, B &); P(D &, const B &); P(D &, B); P(D &&, B); P(D &&, B &); P(B &, Pr &); P(Pr &, B &); P(B *, Pr *); P(Pr *, B *); P(B &, Vb &); P(Vb &, B &); P(Vb *, B *); P(B &, Am &); P(Am &, B &); P(B *, Am *); P(Am *, B *); P(B *, const D *); P(D *, const B *); P(B &, B); P(B &, const B &); P(B &&, B &); P(B &&, const B &); P(int &, int); P(int &&, int &); P(int &, const int &); P(const int &, int); P(int *, const int *); P(D, B); P(B, D); P(B, Pr); P(B, Am); P(Pr &&, B); P(void *, const B *); P(D *, void *); P(D *, const void *); P(volatile B &, const D &); }
