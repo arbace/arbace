@@ -4181,7 +4181,7 @@ text below is the record; proposals for the user are GC145-GC151.
 |---|---|---|
 | the list | `go/arbace/gotable.edn` | `:overrides` gains reflect's six: `Value.Method`, `Value.MethodByName`, `Value.NumMethod`, `Type.Method`, `Type.MethodByName`, `Type.NumMethod`, each goi's function of the same signature (`goi.ValueMethod` ...); `:exclude` keeps only the iterators `Value.Methods`, `Type.Methods` (GC150) |
 | the generator | `arbace/go/table.ae` (`package-members`, `package-table-forms`) | a method member's override (`:override`): its table entry is goi's function in place of the method expression, so the table writes no `reflect.Type.Method` (an interface's method expression is a wrapper calling it, which the compiler marks ReflectMethod: cmd/compile's `usemethod`, the linker's `reflectSeen`) |
-| the overrides | `go/arbace/goi/reflect.ae` | an **interpreted type** (`interpType`: `descOfRT`, neither compiled nor an interface: GC71's interfaces are `any`): its descriptor's method set, the exported keys sorted (reflect's order, cached per descriptor by its method set's version `mver`); `Value.Method`/`MethodByName` a method value (`Bound`, its Go func by `goFunc`: the table's typed adapter or `MakeFunc`, recorded in `adapters`, so interpreted code calling it gets the `Bound` back); `Type.Method`/`MethodByName` a `reflect.Method` of type `FuncOf(t, params...)`, its `Func` the new target `MethodExpr`. A **compiled type**: the table's method expressions by their receiver type (`tableMethods`: a type's own, a pointer type's with its element's value methods, an interface's), sorted by name, all of them when their count is the type's `NumMethod`; a method value is `MakeFunc` around the method expression with the receiver bound (GC146), `Type.Method`'s `Func` the expression itself (a value method of a pointer type: dereferenced, gc's panicwrap message for nil), an interface's without `Func`, as reflect's; an interface value's method is its dynamic value's. A compiled type whose methods the table does not hold (GC145): `MethodByName` asks reflect's own `Value.MethodByName` only whether a method of that name exists (its result is never called) and answers the zero `Value` (or `false`) when none does, else goi's unsupported (`not supported by goi yet: reflect.Value.MethodByName of T: its methods are not in the table of compiled packages (GR8b)`), as `Method(i)` and `Type.Method(i)` of such a type with methods; reflect's panics (`reflect: Method index out of range`, the nil interface's, the invalid `Value`'s `ValueError`) as reflect's |
+| the overrides | `go/arbace/goi/reflect.ae` | an **interpreted type** (`interpType`: `descOfRT`, neither compiled nor an interface: GC71's interfaces are `any`): its descriptor's method set, the exported keys sorted (reflect's order, cached per descriptor by its method set's version `mver`); `Value.Method`/`MethodByName` a method value (`Bound`, its Go func by `goFunc`: the table's typed adapter or `MakeFunc`, recorded in `adapters`, so interpreted code calling it gets the `Bound` back); `Type.Method`/`MethodByName` a `reflect.Method` of type `FuncOf(t, params...)`, its `Func` the new target `MethodExpr`. A **compiled type**: the table's method expressions by their receiver type (`tableMethods`: a type's own, a pointer type's with its element's value methods, an interface's), sorted by name, all of them when their count is the type's `NumMethod`; a method value is `MakeFunc` around the method expression with the receiver bound (GC146), `Type.Method`'s `Func` the expression itself (a value method of a pointer type: dereferenced, gc's panicwrap message for nil), an interface's without `Func`, as reflect's; an interface value's method is its dynamic value's. A compiled type whose methods the table does not hold (GC145): `MethodByName` asks reflect's own `Value.MethodByName` only whether a method of that name exists (its result is never called) and answers the zero `Value` (or `false`) when none does (goi's refusal by name when that lookup panics, a method the linker dropped with its func type: `methodValueOf`, "Since v1: a compiled type the table does not list"), else goi's unsupported (`not supported by goi yet: reflect.Value.MethodByName of T: its methods are not in the table of compiled packages (GR8b)`), as `Method(i)` and `Type.Method(i)` of such a type with methods; reflect's panics (`reflect: Method index out of range`, the nil interface's, the invalid `Value`'s `ValueError`) as reflect's |
 | method expressions | `reflect.ae` (`MethodExpr`), `func.ae` (`callValue`), `types.ae` (`toMem`) | an interpreted method as a function of its receiver first (GC147): an interpreted call runs the method in its own frame, the arguments written in the expression's layout and moved to the method's (the receiver to its slot after the results), its results moved back, the deferred call's panic given to it (`rec`), so that a deferred `Func` recovers (`recover.go`); compiled code calls its Go func (`MakeFunc`, recorded in `adapters`) |
 | deferred compiled funcs | `func.ae` (`callDeferredCompiled`), `adapt.ae` (`takePendRec`), `frame.ae` (`Thread.pendRec`) | a deferred call of a compiled func (interpreted `defer f()` of a `reflect.MakeFunc`'s) runs with the thread's `pendRec` the panic it runs in; the first interpreted function compiled code then enters (a typed adapter's or `MakeFunc`'s `Enter`) takes it as its `rec`, once (GC148): `recover.go`'s test15 recovers, test16's nested call does not |
 | dispatch | `go/arbace/goi/method.ae` (`ifaceOfPkg`, `compiledMethodCall`, `IfaceMethodValue`) | a method of a compiled dynamic type the table does not name, through an interpreted interface: a listed interface of the type's package (its element's, for an unnamed pointer) that it implements and that has the method, at run time (GC149; the builder's `via-iface` of GR8a is static): `reflect`'s `*rtype` through `reflect.Type` (`reflectmethod2`, `3`) |
@@ -6041,15 +6041,38 @@ interfaces of its package and error's and Stringer's (go/arbace/goi/method.ae):
   func of the receiver first (an `any`) and the method's parameters (`reflect.MakeFunc`), which calls the receiver's method value; given
   to `CallCompiledValue` as the table's method expressions are.
 
-What it does not reach: a method the linker dropped, one no compiled interface of its signature names and no compiled code calls. Its
-entry is still reflect's, so the assertion is true, and its call ends the run with Go's fatal error (`runtime.unreachableMethod`): loud,
-never silent. The standard library's error types are kept by its own assertions (errors' `Unwrap() []error`, `Unwrap() error`, `Is`,
-`As`).
+What it does not reach: a method the linker dropped, one no compiled interface of its signature names and no compiled code calls.
+While its func type is linked, its entry is still reflect's, so the assertion is true, and its call ends the run with Go's fatal error
+(`runtime.unreachableMethod`): loud, never silent. **The exception** (main's reader, 2026-12-25): dropped with its func type, the
+entry's offsets are all -1 (cmd/link/internal/ld/data.go's `R_METHODOFF`, the pinned toolchain's src), the runtime resolves the type to
+nil, and reflect's `MethodByName` dereferences it. That was a runtime error of the user's program, recoverable (`x.(interface{ Lost() })`
+of an unexported type's never-called `Lost(P1, map[P1]chan uint16) (complex64, [7]P1)`), where it had been false. Every one of goi's
+lookups by reflect's own `MethodByName` (`reflectSig` and `reflectMethodExpr`, and reflect.ae's `ValueMethodByName` and
+`TypeMethodByName` for a type the table does not hold) now goes through `methodValueOf`, whose recover ends in goi's refusal by name
+(`lostMethod`: `not supported by goi yet: the method Lost of main.lost: the linker dropped it and its type ...`). The standard
+library's error types are kept by its own assertions (errors' `Unwrap() []error`, `Unwrap() error`, `Is`, `As`).
+
+Two corrections, with it:
+
+- **Error and String of another signature.** `IfaceMethodValue` (a method value) took the names Error and String as error's and
+  Stringer's whatever their signature, where `compiledMethodCall` (a call) asks `Implements` first: an unlisted type's `String(int)
+  string` could be called but its method value was `fmt.Stringer.String`. Both now ask `Implements`, then reflect's.
+- **A signature naming an interpreted interface.** Such a type's RT is `any` (GC71), so the signatures' RTs compared equal where Go's
+  types differ: `interface{ Store(k, v my) }`, `my` an interpreted interface, was satisfied by a compiled `Store(any, any)` (and
+  `Put([]my)` by `Put([]any)`), by the table's path and reflect's alike. Both are `compiledHas`, the one place: it now says false when
+  the interface method's signature names an interpreted interface, itself or in a part of an unnamed composite (`namesIface`), as no
+  compiled method's signature can. (The other direction stays GC71's: a compiled method naming an unnamed interface with methods,
+  `interface{ M() }`, is not taken for the interpreted literal of the same method set, whose RT is `any`.)
 
 **The proofs, without a build of the executable** (no go-build was made): the package printed (`bin/repr-go print --layout gofmt
-go/arbace/goi.ae`) and parsed by the pinned toolchain's `gofmt -e -l` (no file named); the printed `compiledHas`, `reflectSig`,
-`reflectHas` and `reflectMethodExpr`, with stubs of what they use of goi's own, type-checked by the pinned `go vet` and run by `go test`
-beside the printed method_test.go: both tests pass, and `TestReflectHas` fails with `compiledHas`'s old `return false`. The package's
-own test, `go/arbace/goi/method_test.ae` (`:test-files`), and the interpreter's row `test/goi/run/go/t/unlisted.ae` (gc's output
-beside it) are the back end's: **their run is owed at the proofs' build**. On stage 0's back end the row differs from its first line
+go/arbace/goi.ae`) and parsed by the pinned toolchain's `gofmt -e -l` (no file named); the printed `methodValueOf`, `lostMethod`,
+`namesIface`, `compiledHas`, `reflectSig`, `reflectHas`, `reflectMethodExpr` and `IfaceMethodValue`, with stubs of what they use of
+goi's own and of jrt, type-checked by the pinned `go vet` and run by `go test` beside the printed method_test.go: its five tests pass.
+Each fails with the old code: `TestReflectHas` with `compiledHas`'s old `return false`, `TestLostMethod` with `reflectSig`'s direct
+`valueMethodByName` (`panicked with runtime error: invalid memory address or nil pointer dereference, not goi's refusal`),
+`TestNamesIface` without `namesIface` (`Store(my, my) = true`, `Put([]my) = true`), `TestStringMethodValue` with the old
+`IfaceMethodValue` (`a func(fmt.Stringer) string`). Through the real linker, a program of the type above built by the pinned go and run
+once: `panic: runtime error: invalid memory address or nil pointer dereference` before, goi's refusal after. The package's own test,
+`go/arbace/goi/method_test.ae` (`:test-files`), and the interpreter's row `test/goi/run/go/t/unlisted.ae` (gc's output beside it) are
+the back end's: **their run is owed at the proofs' build**. On stage 0's back end the row differs from its first line
 (`join as multi: false`).
