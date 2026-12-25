@@ -2481,7 +2481,8 @@
              (not (and (checking?) (< (long *cxx-year*) 17) *cx-decl-qt*
                        (when-let [nm (last (remove #{"const" "volatile"} (re-seq #"[A-Za-z_]\w*" s)))]
                          (re-find (cx-word-re nm) (str *cx-decl-qt*))))))
-    (let [f (try (ct/parse-type (strip-type-attrs s)) (catch Exception _ nil))
+    (let [s (str/replace s #"<\(lambda at [^()]*\)>$" "") ; (cpp-small-loud-1225: the reader's mark of a closure among the arguments, `FV(V{2}, [](int x) { ... })`)
+          f (try (ct/parse-type (strip-type-attrs s)) (catch Exception _ nil))
           [f cv] (loop [f f cv #{}] (if (and (seq? f) (#{'const 'volatile} (first f))) (recur (second f) (conj cv (first f))) [f cv]))]
       ;; (CP327 (a): a member template named through a class, `T<double>::AFoo`, [temp.res.general]/1 and
       ;; [dcl.type.simple]/3: the nested-name-specifier's class resolved, then its member found by class member lookup)
@@ -13312,6 +13313,11 @@
 
 (def ^:private ^:dynamic *ref-explicit* "cpp-ref-cast-1224: whether ref-conv-for takes explicit conversion functions, a cast's, [over.match.ref]/1.1." false)
 
+(defn- ret-cat
+  "The value category of a call whose function returns `r`, [expr.call]/13: an rvalue reference to a function type's is an lvalue
+  (cpp-small-loud-1225: o(r()) had taken o(F &&) before o(F &))."
+  [r]
+  (case (:k r) :ref :lv :rref (if (abi/fn? (abi/unq (:to r))) :lv :xv) :pr))
 (defn- ref-conv-for
   "cpp-s14: the conversion function of class `id` whose result the reference type `t` binds to directly ([dcl.init.ref]
   /5.1.2 for an lvalue reference: an lvalue of a type `t` is reference-compatible with; /5.3.2 for an rvalue reference:
@@ -13673,6 +13679,8 @@
           (and (= :ref (:k p)) (lv? e) (not (:c pt))) nil
           (and (= :ref (:k p)) (not (:c pt))) nil
           ;; a const lvalue reference or an rvalue reference to a temporary
+          ;; (cpp-small-loud-1225: but a function's, an lvalue whatever names it, [dcl.init.ref]/5.3.1, behind the lvalue reference, [over.ics.rank]/3.2.4)
+          (and (= :rref (:k p)) (= :lv (:cat e)) same (abi/fn? (abi/unq pt))) {:rank 0 :sub 1}
           (and (= :rref (:k p)) (= :lv (:cat e)) (or same derived)) nil
           ;; (queue 602, the checker: or a similar pointer type, reference-related since CWG 2352, [dcl.init.ref]/5.4.4 with
           ;; [over.ics.ref]/3: cpp0x/pr33930.C's foo (type&&) for an int* lvalue no candidate)
@@ -13765,7 +13773,7 @@
                               ;; (cpp-diff-1223, the code generator: with the conversion function and the standard conversion after it,
                               ;; [over.ics.rank]/3.3: f(int) before f(long) for an object of `operator int`)
                               :else (let [u (conv-for (class-id at) pt false (obj-q at) (gen-cat e)) rt (:ret (:ty (fnd u)))]
-                                      {:rank 3 :by u :then (ics {:op :call :ty (abi/non-ref rt) :cat (case (:k rt) :ref :lv :rref :xv :pr)} pt)})))
+                                      {:rank 3 :by u :then (ics {:op :call :ty (abi/non-ref rt) :cat (ret-cat rt)} pt)})))
       (= :fnset (:op e)) (when (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))))
                            (when-let [g (fn-matching e (:to (abi/unq pt)))]
                              (cond-> {:rank 0} (and (:nx (:ty (fnd g))) (not (:nx (:to (abi/unq pt))))) (assoc :fnptr true))))
@@ -16668,7 +16676,7 @@
           (do (when (or (and (= :ref (:k t)) (or (not (:c pt)) (:v pt))) (and (= :rref (:k t)) (= :lv (:cat e)))) (fail :init "cannot bind a bit-field to this reference"))
               {:i :bind-temp :init {:i :expr :e (rv e)} :ty (abi/unq pt)})
           (and (lv? e) (or same derived) (or (= :lv (:cat e)) (= :rref (:k t)) (:c pt))
-               (or (not= :rref (:k t)) (not= :lv (:cat e))))
+               (or (not= :rref (:k t)) (not= :lv (:cat e)) (abi/fn? (abi/unq pt))))
           (do ;; (queue 602, the checker: [dcl.init.ref]/5.1, a reference binds directly an lvalue that is no bit-field; a
               ;; const non-volatile lvalue reference binds a temporary, any other a bit-field not at all, GCC's "cannot bind
               ;; bit-field" -- also after overload resolution chose it, [over.ics.ref]/4: conversion/bitfield7.C's foo (s.bar)
@@ -19105,7 +19113,7 @@
     ;; cpp2a/consteval-memfn1.C's `s.size(-1)` whose body throws)
     (cx-immediate-eval! ctx f
       {:op :call :fn fid :obj o :args (call-args f args ctx) :virtual (and virtual-ok (:virtual f) (not (:static f)))
-       :ty (abi/non-ref (:ret (:ty f))) :cat (let [r (:ret (:ty f))] (case (:k r) :ref :lv :rref :xv :pr))}))))
+       :ty (abi/non-ref (:ret (:ty f))) :cat (ret-cat (:ret (:ty f)))}))))
 
 (defn- cx-immediate-call!
   "CP310 (b), the checker: an immediate invocation ([expr.const]/16: a call of an immediate function outside one) is a
@@ -19171,7 +19179,7 @@
     (imm-fold ctx
               (cx-immediate-eval! ctx f
                 {:op :call :fn fid :args (call-args f args ctx)
-                 :ty (abi/non-ref (:ret (:ty f))) :cat (let [r (:ret (:ty f))] (case (:k r) :ref :lv :rref :xv :pr))})
+                 :ty (abi/non-ref (:ret (:ty f))) :cat (ret-cat (:ret (:ty f)))})
               f)))
 
 (defn adl-nss
@@ -19735,7 +19743,7 @@
                       (fail :nomatch "a call through a pointer to member of " (count args) " arguments"))]
               {:op :mcall :obj (:obj callee) :m (:m callee) :fty ft
                :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (do (asked-dtor! ctx (nth (:ps ft) i)) (init-for (nth (:ps ft) i) a ctx :copy)) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
-               :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})
+               :ty (abi/non-ref (:ret ft)) :cat (ret-cat (:ret ft))})
     :fnset (let [;; (cpp-sema-rest, the checker: an explicit object member function named with no object -- no class member
                  ;; access and no implicit (*this) of the class or a class derived from it, [class.mfct.non.static]/2 (C++23
                  ;; [expr.prim.id.general]/2) -- has no object parameter's argument, [over.call.func]/3: GCC's "cannot call member
@@ -19955,7 +19963,7 @@
        ;; (cpp-abi-2-1224, a7ac's review: an argument through the ellipsis as call-args passes it, ellipsis-init, for the code
        ;; generator: a class had crashed it, "value: nil", and a float had not been promoted to double)
        :args (vec (map-indexed (fn [i a] (if (< i (count (:ps ft))) (do (asked-dtor! ctx (nth (:ps ft) i)) (init-for (nth (:ps ft) i) a ctx :copy)) (if (checking?) {:i :expr :e (rv a)} (ellipsis-init a ctx)))) args))
-       :ty (abi/non-ref (:ret ft)) :cat (case (:k (:ret ft)) :ref :lv :rref :xv :pr)})))
+       :ty (abi/non-ref (:ret ft)) :cat (ret-cat (:ret ft))})))
 
 (defn analyze-call [ctx callee args]
   (binding [*block-defaults* (:block-defaults callee)] (analyze-call* ctx callee args)))
@@ -26605,10 +26613,14 @@
     "SwitchStmt" (let [c (block-ctx ctx) ks (vec (:inner n))
                        [init ks] (if (:hasInit n) [(first ks) (subvec ks 1)] [nil ks])
                        _ (when (:hasVar n) (cx-decomp-condition! c (first ks) :switch))
-                       _ (when (:hasVar n) (fail :stmt "a switch condition's declaration"))
                        ;; (fault-classes-1223: before the condition, which names what it declares ([stmt.switch]/7): analyzed after
                        ;; it, `switch (int s = 2; s)` read and wrote an outer s without a word)
                        init (when init (stmt c init))
+                       ;; (cpp-small-loud-1225: a declaration as the condition, [stmt.pre]/4, an if's: [the declaration, its variable, the body])
+                       [cvar ks] (if (:hasVar n) [(first ks) (subvec ks 1)] [nil ks])
+                       cvar-s (when cvar (stmt c cvar))
+                       ks (if (and cvar (nil? (get-in (first ks) [:referencedDecl :name])))
+                            (assoc-in ks [0 :referencedDecl] {:name (or (:name (first (kids cvar))) (fail :stmt "a switch condition's structured binding"))}) ks)
                        e (rv (let [x (analyze c (first ks))] (binding [*scalar-integral* true] (class->scalar c x)))) ; (cpp-checker-cond-1224: [stmt.switch]/2, an integral or enumeration type's conversion)
                        ;; (queue 602, the checker: [stmt.switch]/2, a condition of class type is contextually implicitly converted
                        ;; to an integral or enumeration type: no explicit conversion function takes part, cpp0x/explicit3.C's
@@ -26621,7 +26633,7 @@
                        body (stmt (assoc (block-ctx c) :cx-switch (let [u (abi/unq (:ty e))] (if (and (abi/enum? u) (:scoped (abi/enm (:id u)))) u pt))) (second ks))
                        _ (when-not (checking?)
                            (when-let [w (overlapping-case (switch-labels body))] (fail :stmt w)))]
-                   {:s :block :items (vec (concat (when init [init])
+                   {:s :block :items (vec (concat (when init [init]) (when cvar-s [cvar-s])
                                                   [{:s :switch :e (convert-scalar e pt false) :ty pt :body body}]))})
     ;; (cpp-silent-1224: GNU's case range `case LO ... HI:`, the parser's [LO HI STMT], :hi its upper bound; before, HI was taken
     ;; for the statement and the statement dropped -- the GCC 15.2 manual's "Case Ranges", every value from LO to HI)
