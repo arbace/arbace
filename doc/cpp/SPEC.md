@@ -1138,6 +1138,16 @@ then took 368 s without and 483 s with it (42 % more had become 31 %), the host 
 `CPP_GEN_CHECK=0` (`bin/cppi codegen --no-check`) leaves the checker out; the output then says `NOT CHECKED` for each file. Held by
 `test/cpp/selftest/road-check.sh`. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
 
+*Left, a proposal: one analysis for both.* The checker and the code generator run the same `analyze-program` over the same tree, one after
+the other; 1916 places in `sema.ae` and `template.ae` ask `(checking?)`, which of the two is running.
+Shared would be the declarations, the classes' layouts, name lookup, deduction, overload resolution, the constraints' answers and the
+instantiated bodies: all but what the checker adds. Saved would be at most what the check costs now, 115 s of 483 over 15algorithm.
+In the way: the checker goes on after an error and drops the declaration, the generator stops; the checker leaves undecided what it does not
+know, the generator refuses it; and some places answer differently on purpose, so that a table kept for one is wrong for the other.
+A first step: sort those places into three kinds, a diagnosis added (it may run in the generator too), a recovery after an error (only once
+there is one), another answer (each a fault of one of the two, or a reason written there). When the third kind is empty, the generator's
+analysis makes the list's nine diagnoses itself, and the checker runs only for a program already refused, for its words.
+
 **Access in a substitution** ([temp.deduct.general]/8, [class.access.general]/4). A private or protected member that a substitution names
 counts as not usable, in the checker and in the code generator, by the friends and members of whoever asks
 (`test/cpp/codegen/access-askers.cpp`, `test/cpp/selftest/silent/friend-*`). So this program prints 8, as g++ 15.2's; before, 1:
