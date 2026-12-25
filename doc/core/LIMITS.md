@@ -22,7 +22,7 @@ from the evaluator), *executable* (a program of its own on Linux, amd64 or arm64
 Go from C), *c2r* (Rust from C), *LLVM direct* and *composed* (IR to the flat dialect, or to C), *compiled* (managed languages to Go).
 An image leaves what it has no code for to the evaluator, so it has no limit of its own that changes an answer.
 
-## 1. The ten to know first
+## 1. The first to know
 
 All but the depth are **unchecked** or **other**: no message will tell you.
 
@@ -30,9 +30,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 |---|---|---|
 | Some Rust programs that rustc refuses are taken: lifetimes in closures, no "type annotations needed" | Rust | §4 |
 | Some OCaml programs that ocamlc refuses are taken, most of them where it asks for an annotation | OCaml | §9 |
-| A destructor runs before an uncaught exception ends the program | C++ | §3 |
 | Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
-| Signed overflow wraps under `-ftrapv` | C, C++ | §2, §3 |
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
 | Two threads on one structure are not made safe | C to Rust | §2 |
 | On the current seed's evaluator a `char` is taken for a number, and a `^long` parameter converts what the JVM refuses | Clojure | §8 |
@@ -61,7 +59,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
 | the order of operands in an expression gcc rewrites first, by a rewrite our model lacks | other: an order C leaves open, the same on every road. The rewrites known are modelled. The last fresh random rows had 5 of 2,084 with products by constants and 2 of 2,178 of the other integer kinds in another order, 0 of 1,100 with pointers and casts; the seven are cured. A reader's 3,500 fresh rows after them had one, cured, and 1,200 of an earlier set four, of which three stay: a product by a factor that has a constant factor of its own, cut to a narrower type (`(f () * g - 4) * (8 - h * 4)`, gcc reads h first), and a sum of two scaled pointer differences with a condition in one, `~(~g + (7 ^ f ()))` cut to a narrower type, and a doubled operand under a cast of its own on the right of a product cut again, `(f () + g) * (unsigned) (h * 2)`. Named and not modelled: more than 256 operands in one expression, a variable array's length in a function's parameter, the place of a compound assignment gcc reads twice (`p[f ()] += g`, f moving p). A `typeof` of a variably modified type may call its sizes once more than gcc: `typeof (*(int (*)[f ()]) 0) p, q`, `typedef typeof (int[f ()]) B, C`, and one with another such `typeof` inside a later declarator's size | c/SPEC §13.3 | test/core/diff/order_rest.py; test/c/run/order-rest.c, order-rest-shapes.c | user 12-24 |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
-| `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
+| `-ftrapv`: an overflow in an expression that gcc folds even at -O0 (`i + one - one`, `-(-m)`, `(i + one) * 0`, `(unsigned char) (i + one)`); a GNU vector's lanes, `abs` | other: ends by abort as the source says it, where gcc's code no longer has the operation; the lanes and `abs` are not checked, and gcc's answer to them is not measured. Every other signed `+`, `-`, `*` that overflows ends as gcc's (134) | c/SPEC §13.2 | none (what is checked: test/c/ftrapv/rows.tsv) | user 12-24 (the option) |
 | other undefined behaviour: uninitialized objects, bounds, races, `i++ + i++` | **unchecked**: ci's memory decides; the checked mode reports bad addresses | c/SPEC §13.2 | class `ub` | batch 12-22 |
 | arithmetic of two NaN constants in cgo and c2r | other: the default NaN, gcc gives the first operand's payload (ci gives gcc's) | §61 | none | built |
 
@@ -105,7 +103,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | executable | more than 48 MiB of code or 64 MiB of read-only data; a processor without SSE3 | refused, or stops at the start | pilot §29 | none | built |
 | executable | an overflowed stack | other: SIGSEGV with `si_addr` 0; the depth is `RLIMIT_STACK`'s, at most 8 MiB | pilot §29.1 | none | batch 12-22 |
 | cgo | an index out of a Go array's bounds, a loop past the end | other: Go panics | §14 | class `cgo-bounds` | user 12-16 |
-| cgo, c2r | a program that asks for the floating exceptions (`fetestexcept`, `fegetenv`, ...) | refused: "the program asks for the floating exceptions" | §12.4 | class `c2r-symbol` | asked (c2r keeps it) |
+| cgo, c2r | a program that asks for the floating exceptions (`fetestexcept`, `fegetenv`, ...) | refused: "the program asks for the floating exceptions" | §12.4 | class `c2r-symbol` | user 12-24 (c2r keeps it) |
 | cgo | `goto *` to a value that is no taken label | other: panics | §14 | class `cgo-goto-no-label` | batch 12-22 |
 | cgo | setjmp, some variable length arrays, thread-local objects and about 150 shapes more | none: the function is printed in its machine form, by name, and answers the same | §14.15 | test/core/kernel/cgo-census.edn | batch 12-22 |
 | c2r | `setjmp`: so Lua and every interpreter built on it | refused `c2r-setjmp` | §15.2, §61 | class `c2r-setjmp` | user (K2-Q4 (a)) |
@@ -117,7 +115,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | c2r | an alias of an object, a weak object, `.preinit_array`, `.ctors` | refused `c2r-symbol`, "not yet" | §15.15, §15.22 | test/core/kernel/c2r-ctor-refusals.c | user 12-21, built |
 | c2r | two threads on one structure | **unchecked**: Rust's rules for shared memory are not met | §15.27 | none | user 12-23 |
 | c2r | an object of thread storage (`_Thread_local`) | refused: "the object of thread storage" | §15.27 | test/core/kernel/c2r-tls-refusals.c | built |
-| c2r | a volatile member of a packed structure, misaligned | right as measured, not promised: one access by the pinned rustc on x86-64, as gcc's; Rust gives no promise of it | §12.11 | test/core/kernel/object-volatile-packed.c (the oracle tier) | asked |
+| c2r | a volatile member of a packed structure, misaligned | right as measured, not promised: one access by the pinned rustc on x86-64, as gcc's; Rust gives no promise of it | §12.11 | test/core/kernel/object-volatile-packed.c (the oracle tier) | user 12-24 (told: no wrong answer found) |
 | c2r | an address printed; the last bit of `cbrt`, the sign of `fmin(0, -0)` | other: Rust's own | §15.4 | class `c2r-address` | batch 12-22 |
 
 **The kernel's C** (c2r objects): as above, and the kernel profile has no heap, so `alloca` and variable length arrays are refused
@@ -133,23 +131,78 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| a wrong program, on the way to an executable | **unchecked**: neither road asks the front end's checker (arbace.repr.cpp.dg, the conformance tests'), only the generator refuses. Of 22 one-line programs g++ 15.2 and clang++ both refuse, 16 are built; the checker refuses 13 of the 16 | none | none | built (silent-left-1224; its wiring is cpp-checker-road-1224's) |
 | a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class template's specialization's alignment where the class is needed complete | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
 | the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
 | an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
-| an exception nothing catches, or only handlers of another type | other: the cleanups run, then the program ends with 134; g++ runs none. Through a `noexcept` function both run those below it | pilot §34.8, §34.9 | class `uncaught-cleanups` | asked |
-| `-ftrapv` | **unchecked**: our generator takes it and overflow wraps; `cppi check` leaves it out for both routes; `cppi run` gives it to clang, whose IR traps | doc/cpp/SPEC.md §15 | none | asked |
+| wrong programs g++ refuses: a private base's use, an abstract class's object, a scoped enumeration used as an int, and other diagnoses outside the build's list | **unchecked** in a build, unless the code generator refuses them itself; `bin/repr-cpp check` tells | doc/cpp/SPEC.md §15.1 | test/cpp/selftest/road-check.sh (what is refused) | built |
+| a wrong program that the code generator itself does not refuse (a private member used, `override` that overrides nothing, a false `static_assert` the generator leaves undecided) | **built without a message**: a build asks the checker only with `CPP_GEN_CHECK=1` (31 % more processor time over four programs with large headers) | doc/cpp/SPEC.md §15.1 | test/cpp/selftest/road-check.sh | user 12-25 |
+| a wrong program inside a place that the checker gives up on (a lambda whose init-capture is a pack) | **unchecked** in a build with `CPP_GEN_CHECK=1`, which says so: `NOT ALL CHECKED`, the count, the first place | doc/cpp/SPEC.md §15.1 | test/cpp/selftest/road-check.sh | built |
+| an overrider's other return type (`long f()` over `virtual int f()`) in a class template, an explicit specialization or a class local to a function template | **unchecked** in a build and by the checker; g++ and clang++ refuse it | doc/cpp/SPEC.md §15.1 | none | built |
+| `bin/repr-cpp check` refuses right programs: 8 of 136 samples without a header (37 of 139 on main `feb96a3116`); those with headers not counted again | a false error, loud; no build uses those diagnoses | doc/cpp/SPEC.md §15.1 | none | built |
+| an exception thrown out of a `noexcept` function | other: the function's objects made inside a `try` that does not take the exception are destroyed before `std::terminate`, as in clang's program; g++'s destroys only those of the functions below it | doc/llvm/LOWER.md §8 | class `uncaught-cleanups` | built |
+| `-ftrapv` | our generator's code ends by abort (134), as g++'s; what gcc folds at -O0, vectors and `abs` as in C (§2). A GNU complex integer is refused, with the option or without; a program ours refuses and clang takes ends at clang's trap, not an abort | doc/cpp/SPEC.md §15.1, c/SPEC §13.2 | test/cpp/ftrapv/rows.tsv, refused.tsv | user 12-24 (the option) |
 | an exception thrown through a C library function (`qsort`'s comparator) | other: caught, after `qsort` has made all its comparisons (`call_once` and thread keys alike); g++'s program ends in `std::terminate` | pilot §34.8 | class `native-callback-throw` | batch 12-23 |
-| a variable's initializer at namespace scope that asks about a class defined after it: `struct B; constexpr int k = a((B *)0); struct B { int i; };`, `a` asking `sizeof(T)` | **unchecked**: B counts as complete (1 for g++'s 2); a static data member's is refused | §51 | none | built |
-| `if constexpr` with a new-expression; a goto out of a scope with destructors; init-capture packs (`[...u = t]`); an object called through its conversion to a pointer to function; template arguments of a class that holds a union or a pointer to a function | refused by name | §51 | none | built |
+| a virtual call in a demanded constant; a member template of a member template's partial specialization, defined outside; template arguments of a class that holds a union or a pointer to a function; a template argument that reads a scalar through a reference, `il<cr>` of `const int &cr = ci;` | refused by name | §51 | none | built |
+| `[=] { (void)k; }` of a constant k captures it: the closure's size is 4; g++ and the standard say 1, clang++ 4 | other | §51 | none | built |
+| a type trait of a class that is incomplete there, `static_assert(__is_trivially_copyable(A))` before A's definition | **unchecked**: judged by the later definition; g++ and clang++ refuse | "The generator judges what must be a constant expression" | none | built |
+| an array bound or a case label that is an object of a class, `int a[Lit(3)]`, `case Lit(2):` | refused by name where g++ and clang++ convert it | "The generator judges what must be a constant expression" | none | built |
+| the checker's: `int o(int); static int o(int);`, declared extern and later static | **unchecked**: taken | §51 | none | built |
+| the checker's: `void (*p)(int, char) = &f<int>;` of a function template with a parameter pack that the target extends | refused; g++ takes it, and the code generator does | §51 | none | built |
+| the checker's: `decltype(T::k)` of a private static data member `k` in a function template's signature | **unchecked**: taken as well-formed; a partial specialization's arguments are judged, and the code generator judges both | doc/cpp/SPEC.md §15.1 | none | built |
+| an explicit specialization defined twice, its arguments once deduced and once written (`template <> int S::n(int) {}`, `template <> int S::n<int>(int) {}`) | **unchecked**: taken by the checker, the code generator takes any two | doc/cpp/SPEC.md §15.1 | none | built |
+| the checker's: `int (*p)(int) noexcept = M::g;` of a static member set with a template, without `&` | refused; both compilers take it, and `&M::g` is taken here | doc/cpp/SPEC.md §15.1 | none | built |
+| bit-fields in an `ms_struct` class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
+| a class template's static member template: its partial or explicit specialization outside the class (`template <> template <> int X<int>::d<int> = 3;`), its definition when it is a member class's (`int X<T>::Y::d = 1;`) | refused by name | §51 | none | cpp-loud-1224 |
+| an enumerator of an unscoped member enumeration asked of a specialization that was instantiated before the enumeration's definition outside the class template | taken; both compilers refuse it | §51 | none | cpp-macro-heads-1225 |
+| a member class whose base is a member template defined only further on (its base is asked for with the class) | refused by name | §51 | none | cpp-macro-heads-1225 |
+| an explicit specialization of a member template of one specialization, `template <> template <> struct Q<int>::M<char> {...};`, `template <> template <class U> struct Q<int>::M {...};` | refused by name | §51 | none | built |
+| a static data member of a member class of an explicit specialization, defined outside, `int Q<int>::C::s = 5;` | refused by name; its functions are taken | §51 | none | built |
+| a base by an alias template that does not use its parameter, `struct D : Al<T>` of `template <class> using Al = B<int>;` | searched by unqualified names, as clang++ and CWG 1558's direction; g++ takes it for a dependent base | doc/cpp/CODEGEN.md | none | built |
+| a call of an object whose operator() takes the arguments by standard conversions, a surrogate call function (a conversion to a pointer to function) one of them by a better one: `operator()(long)` beside `operator int (*)(int)()`, `f(1)` | the member called, as g++ 15.2; ambiguous by the standard and to clang++ | §51 | test/cpp/selftest/silent/surrogate-or-member | built |
+| a template's static member that a default argument alone names, `int d(int x = S<int>::v)` | initialized where the first call stands, g++ before the function; the order is not specified | §51 | none | cpp-loud-1224 |
+| a declaration as a `switch`'s condition | refused by name | §51 | none | cpp-loud-1224 |
+| `auto a = 1, b = 2.5;` of namespace or class scope: two types for one `auto` | taken; both compilers refuse the first, clang++ the second; within a function refused | SPEC, cpp-part-address-1225 | none | built |
+| a constexpr closure that captures an automatic variable by reference; a constexpr pointer from a reference that is not usable in constant expressions, `int &r = l; constexpr int *p = &r;` | taken; both compilers refuse | SPEC, cpp-part-address-1225 | none | built |
+| `<ranges>`, `<functional>`, `<format>`, `<bits/stdc++.h>` in a compiled program | built, but slowly: a time, not a refusal. The front end reads and instantiates the headers anew for each program, interpreted from its source: `<span>` about 1 minute, `<functional>` about 2, `<ranges>` 6 to 8 (`<format>` and `<bits/stdc++.h>` not timed since the cure) | doc/cpp/SPEC.md | none | cpp-slow-1225 |
+| class template argument deduction for a class template with a constraint, by a deduction guide written for it: `template <class V> requires view<V> class transform_view` with `transform_view(R &&, F) -> transform_view<all_t<R>, F>` (<ranges> 1890 and 2244) | the guide is dropped: refused when no other fits (`a \| std::views::transform(f)`, "arithmetic on" a pointer and a class); **other**, without a word, when a constructor fits (its type is taken), and inside a concept (false) | doc/cpp/SPEC.md | none | open (cpp-slow-1225) |
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
-| bit-fields in an `ms_struct` class; `va_arg` of a class aligned over 16; a member of a partial specialization of a member template defined outside its class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
-| `requires { H(); }` of a class H with a member whose destructor is private | **unchecked**: true, g++'s false; access takes no implicit member away | §51 | none | asked (to tell) |
-| a private destructor of a by-value argument, of `new T(T::mk())`, inside `noexcept(e)` or left of a comma in `decltype(e)`, asked by a requirement | **unchecked**: true, g++'s false | §51 | none | asked (to tell) |
+| a const object made by a constexpr function that holds an object's address or a table pointer, read through `extern const` by an earlier initializer | **unchecked**: initialized at run time, the earlier reader sees 0 | §51 | none | built |
+| a static member's initializer in its class, in a class template's instance or in a generic closure's body, that names a member declared after it: `template <class U> struct P { static inline int x = a; static inline int a = 8; };` beside a global `a` | **unchecked**: the later member taken, g++ and clang++ take the global one; right in a plain class | §51 | none | built |
+| a `constinit thread_local` variable of namespace scope or a class, with a destructor; an explicit specialization of a class's variable template, `template <> int S::v<int> = f();` | refused by name | §51 | none | built |
+| a structured binding of namespace scope; a header's variable the analysis cannot declare | refused by name, used or not; a header's variable the parser cannot read is **unchecked**: its initialization is lost when nothing names it | §51 | test/cpp/selftest/silent/dropped-variable | built |
+| `template <> struct Q<int>::C {...};` after only Q's own constants asked C's size or a constant of it, `enum { e = sizeof(C) };` | **unchecked**: taken; an error in g++ and clang++ | §51 | none | built |
+| the same after a member class of Q that nothing used holds a C, `struct D { C c; }; D *d;` | refused by name, "after instantiation": D is made with Q<int> here | §51 | none | built |
+| a base named by a constant of the current instantiation, `BN<...::a>`, spelled otherwise than `a`, `O::a` or O with the primary template's parameters: `O<T *>::a` in O<T *>, `n::O<T>::a`, `O<A, M>::a` in a member class defined outside under other names | **unchecked**: taken as dependent, an unqualified name found outside the base; g++ and clang++ search the base | §51 | none | built |
+| a specialization declared after its first use | **unchecked**: taken at the earlier use too; an error in g++ and clang++ | §51 | none | built |
+| linked with g++'s objects: a closure in a variable template's initializer, in a constructor's default argument, in the default argument of a closure's own parameter, or with another in its init-captures | **unchecked**: an entity beside g++'s, whose name differs from clang's (`2vtIiEUl` for `2vtIiEMUl`, C4 for C1); a static in it is not shared | §51 | none | built |
+| the address of an object under construction, compared in a constant evaluation with the variable's own, `NR x(&x);` | **unchecked**: unequal, g++ and clang++ say equal | §51 | none | built |
+| a call in a template's body that depends on no parameter and asks about a class defined after the template: `struct B; template <class T> int g() { return a((B *)0); } struct B { int i; };`, `a` asking `sizeof(T)` | **unchecked**: judged at the instantiation, B complete (1 for g++'s 2) | §51 | none | built |
+| a header's declaration the code generator cannot read or analyze | dropped; what asks for it is refused with its reason, a member of a class template whose definition outside the class was dropped at its use, and so is a call that a dropped overload of the name, taking as many arguments, might have won, in a requirement or a substitution too; only the arguments are counted, so a right call is refused when the dropped overload's types would not have fitted | §51 | test/cpp/selftest/silent/dropped-overload | built |
+| `#include <bits/stdc++.h>` | taken, slow: 33 minutes to the forms of `int main() { return 0; }` at 5 GiB on stage 0 (2026-12-24, e30ac75297) | §51 | none | built |
+| a dropped declaration that is no overload of a function chosen by a call: a function template whose substitution our own refusal ends, an operator on an enumeration (the built-in one is taken), a virtual function's overrider, a conversion function, a name that hides an outer one (a variable, a typedef), a member a requirement asks for (`requires { t.zz(1); }` is false) | **unchecked**: the program goes on without it | §51 | none | built |
+| two partial specializations with the same arguments, told apart by their constraints, a member of either defined outside | refused by name in the program's own file; a header's is declined, and refused where it is wanted | §51 | none | built |
+| a conversion function template with an explicit object parameter, `template <class S> explicit operator bool(this S &)` | refused by name ("no conversion function") | §51 | none | built |
+| the order of a call's object and arguments when the function has an explicit object parameter | the object first, clang++'s; g++ 15.2 evaluates it as the first argument, after the others | §51 | none | built |
+| `mutable` on a lambda with an explicit object parameter; a constructor's | **unchecked**: accepted, both compilers refuse; a static, virtual, overriding or cv-/ref-qualified member function and a default argument are refused by name | §51 | none | built |
+| a definition outside its class that lacks the `this` of its declaration, `int S::f(S &s) {...}`; `S::f(s)` of a function with an explicit object parameter | **unchecked**: accepted, both compilers refuse | §51 | none | built |
+| the checker (not the code generator): a conversion function with `this`, `&S::f` to a pointer to function, a default argument beside `this`, `[this](this auto self)` reading a member, a class that cannot be copied | valid, refused | §51 | none | asked (to tell) |
+| a private destructor in `new T(T::mk())`, asked by a requirement, or left of a comma in `decltype(e)` | **unchecked**: true, g++'s false | §51 | none | asked (to tell) |
 | requirements on two pointers: `t ? 1 : 0` of a class of several conversions to pointers; `t == nullptr` of a const and a non-const one | **unchecked**: true for the first, false for the second, g++'s the reverse | §51 | none | asked (to tell) |
-| list-initialization of a class that is no aggregate from a prvalue of itself, `R r{mk()}` | **other**: an extra move, elided by g++ and clang++ | §51 | none | asked (to tell) |
 | a static member function's pointer by a target type through an object expression, `int (*f)(int) = mk().s;` of an overloaded `s` | **unchecked**: `mk()` is not evaluated; of one `s` it is | §51 | none | asked (to tell) |
 | a defaulted `<=>` over an array member, or over a member with `<` and `==` alone | refused: "<=> of these operands" | §51 | none | asked (to tell) |
+| a cast to a reference by an explicit conversion function to a prvalue, `explicit operator int()` | g++'s: `static_cast<const int &>(o)` refused, `(const int &)o` reads o's own bytes; clang++ converts, which [over.match.ref] says | §51 | none | built |
+| a requirement or SFINAE that asks for a cast within one class hierarchy or one type that is ill-formed (const lost, a private base, a prvalue to an lvalue reference, down from a virtual base) | **unchecked**: the answer is yes, g++'s no | §51 | none | asked (to tell) |
+| a fold over `sizeof(T)` in an alias template's argument in a function's signature, `K<(sizeof(T) + ...)>`; a member template's `requires (sizeof(A) == 4)` of its class's parameter | **unchecked**: mangled `1KIXstDpT_EE` for both compilers' `1KIXfrplstT_EE`, and A as `S2_` for their `T_`: the program runs, a unit of theirs naming it does not link | doc/cpp/SPEC.md §15.1 | none | built |
+| `sizeof...(T) == 2` in an alias template's argument; an aggregate's reference member bound to an array's braced cast, `H h{I3{1, 2, 3}, 4}`; an init-capture in a lambda's trailing `decltype`, `[x = x * 2](auto t) -> decltype(x + t)` | refused by name | doc/cpp/SPEC.md §15.1 | none | built |
+| a base or member whose move a deleted constructor template takes, `template <class T> Tt(T &&) = delete;` beside a copy constructor | refused by name ("call to a deleted function"); both compilers copy the owner | §51 | none | asked (to tell) |
+| a template's thread-local static member with a dynamic initialization, `template <class X> thread_local X H<X>::x(c());` | refused by name | §51 | none | built |
+| a defaulted == over an array of arrays in a constant expression | every element compared, as clang++ 23; g++ 15.2 compares the first row only there (at run time all) | §51 | none (checker-right/defaulted-equality-arrays differs in the first row) | asked (to tell) |
+| a function whose return statements do not all name one local, `if (c) { A a; return a; } A b; return b;` | the local is moved and destroyed: copy elision is a compiler's choice, [class.copy.elision]/1; g++ 15.2 and clang++ 23 build a local in place that every return of its own scope names | §51 | none (doc/cpp/CODEGEN.md) | built |
+| an array bound that compares class objects written in it, `int a[K{1, 2} <= K{1, 2} ? 5 : -1]` | refused by name (not a constant); a constexpr variable of it is taken | §51 | none | built |
+| a by-value parameter's object in a range-based for's initializer, `for (int x : r.f(T()))`, C++23 | destroyed when the initializer ends, by [class.temporary] and as clang++ 23; g++ 15.2 keeps it to the loop's end | §51 | silent/range-for-temporaries-2 | asked (to tell) |
+| `"abc"_f` with a string literal operator template and an operator of (str, len) | the template, by [lex.ext]/5 and as clang++ 23; g++ 15.2 calls the operator of (str, len) | §51 | silent/udl-string-template | asked (to tell) |
+| `V v = r;`, by value from a function that gives a class derived from V | refused by name | §51 | none | asked (to tell) |
+| a cast to a base's reference where a converting constructor and a conversion function to a derived class both serve | g++'s: it chooses one; clang++ says ambiguous | §51 | none | built |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
@@ -158,8 +211,8 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| lifetimes: a loan that only a closure's result keeps, or that a closure's body asks; a projection that holds one within what an `impl` type hides; a `fn` pointer or an object within a `for<'x> fn(..)`'s own binder; a coroutine's | **unchecked**: runs, and may read freed memory. A right program is not affected. The rest of rustc's lifetime errors are refused (E0499, E0502, E0505, E0506, E0515, E0597 and more) | §15.5 | test/rust/front/dup/taken-loans.rs (what is taken), regions-refused-1.rs to -9 (what is refused) | asked |
-| types nothing tells (E0282, E0283), some imports, unused constants, the lints that deny | **unchecked**: taken | §15.5 | the same | asked |
+| lifetimes: a loan that only a closure's result keeps, or that a closure's body asks; a projection that holds one within what an `impl` type hides; a `fn` pointer or an object within a `for<'x> fn(..)`'s own binder; a coroutine's | **unchecked**: runs, and may read freed memory. A right program is not affected. The rest of rustc's lifetime errors are refused (E0499, E0502, E0505, E0506, E0515, E0597 and more) | §15.5 | test/rust/front/dup/taken-loans.rs (what is taken), regions-refused-1.rs to -9 (what is refused) | user 12-24: checked in this goal |
+| types nothing tells (E0282, E0283), some imports, unused constants, the lints that deny | **unchecked**: taken | §15.5 | test/rust/front/dup/refused-class.rs (what is refused) | asked |
 | `println!`, `std::..` and other names of std's macros and crates under `#![no_implicit_prelude]` (rustc: not found, E0433); an attribute on the expression a macro gives as a whole (E0658); a returned borrow beside an alias that hides a lifetime, `&Al<'_>` (E0106); an unsafe call of a library's `#[target_feature]` function (E0133) | **unchecked**: taken | doc/rust/FRONTEND-SURVEY.md, "Attributes, preludes and features" | test/rust/front/dup/attributes.rs (what is refused) | built |
 | a panic out of an `extern "C"` function | the drops run, then 134, as rustc's program at opt-level 3; unoptimized, rustc's drops nothing in some callers (other) | pilot §34.8 | class `uncaught-cleanups` | asked |
 | inline assembly, SIMD intrinsics, `f16` and `f128`, C-variadic definitions | refused by name | doc/rust/EVAL.md | test/rust/divergences-lower.edn | batch 12-22 |
@@ -172,6 +225,13 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 | a method a built-in type does not have | refused by name, without rustc's code (E0599) | the same | none | built |
 | `RUST_BACKTRACE=1` | other: the heading and no frames | pilot §34 | none | built |
 | weak functions of its own that nothing defines | refused by its name | pilot §34.8 | none | built |
+| a section's bounds, ld's `__start_S` and `__stop_S`, asked for in a module that the core lowers (Rust's `#[link_section]`, C++, LLVM's IR) | refused by name: "__start_S, the linker's bound of the section S", also where the program defines that name itself in another module. The lowering to C carries no section; it can once C's own sections are in (c-words-1224) | core §15.22 | test/core/k2/probes/t56, t58 to t60 | built |
+| `#[unsafe(naked)]`, its body `core::arch::naked_asm!` by its path | refused: "cannot find macro `naked_asm` in this scope" | none | none | built |
+| `cfg_attr` in a `cfg_attr`, or with several attributes, that gives a `repr` | refused in the reader's words: "Don't know how to create ISeq from: arbace.lang.Symbol" | none | none | built |
+| `cfg_attr(unix, derive(Clone, Copy))` | refused with another error: E0382, "borrow of moved value", the derive not seen | none | none | built |
+| `#[path = "f.rs"] mod m;` | refused with another error: E0425, "cannot find value `V` in `m`" | none | none | built |
+| a constant function's value as an array's length, `[u8; k(10) as usize]` | refused: "mono: an array's length" | none | none | built |
+| in a run without rustc's record (c2r's road): a body of core outside its vocabulary, `core::mem::drop` | refused: "a local instance not collected"; the road's limit, not the front's: with a record the body is the pack's | core §15.5 | test/core/k2/c2r-core-keys.txt | user (K2-Q2 (a)) |
 
 54 of 355 wrong programs of rustc's own tests are still taken.
 
@@ -240,7 +300,7 @@ Cures that are in the source and not yet in the seed hold on the compiled roads 
 |---|---|---|---|---|
 | a Character for a number, or a `^long`/`^double` parameter given another type | the evaluator of the current seed, and `eval` on it: converted, where the JVM throws ClassCastException; cured in the source (a new seed carries it) | §33.15 | known.edn `char-as-number`, `parameter-checked` | user 12-22: match the JVM |
 | a primitive hint on a fn of more than 4 arguments; a `try` in a primitive `loop` | other: taken; the JVM refuses both | §33.15 | known.edn `prims-over-4`, `jvm-try-branch` | built |
-| the current seed's evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other; cured in the source | §33.16 | known.edn (four ids) | asked (to tell) |
+| the current seed's evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other; cured in the source | §33.16 | known.edn (four ids) | user 12-24: match the JVM |
 | a method of a primitive signature the evaluator cannot set, of a deftype, a reify or a protocol | refused by name | §24, §33 | test/core/cljemit.edn | batch 12-22 |
 
 known.edn is test/core/clojure/cdiff/known.edn, 25 rows of 16 ids; among the others `line-a-long` is the core's `:line` as a Long where the JVM has an Integer.
@@ -252,7 +312,7 @@ known.edn is test/core/clojure/cdiff/known.edn, 25 rows of 16 ids; among the oth
 | OCaml | the typer takes 22 of the 1,331 wrong programs cut from OCaml's type tests (21 where a branch's equation asks for an annotation, "ambiguous"; pr9603), a conjunction no value meets, and a unit's own weak variables without an interface; a few right programs it refuses | **unchecked**: taken (none seen to crash or print a wrong value) | TYPER §36 | test/ocaml/typer-repros | built |
 | OCaml | effects on the evaluator run on oi's machine unless `CORE_OCAML_FIBERS` is set; a continuation never resumed | other: its fiber is never freed | §23.13 | bin/core-kernel ocaml-o24-sample | batch 12-22 |
 | OCaml, compiled | a unit not given as a file; a capture in a shape the target has no rule for | refused by name | §32.12 | test/core/kernel/managed-refused.edn | built |
-| Haskell | 128 of base's 241 modules have no recorded interface (`Text.Read`, `Data.Bool`, ...) | refused: "no interface for Text.Read" | none | none | asked |
+| Haskell | 128 of base's 241 modules have no recorded interface (`Text.Read`, `Data.Bool`, ...) | refused: "no interface for Text.Read" | none | none | user 12-24: recorded after the goal |
 | Haskell | `proc` (Arrows); a required type argument, `f :: forall a -> ..` (RequiredTypeArguments) | refused by name | none | none | built |
 | Haskell | `ApplicativeDo`: a `do` block whose statements GHC would rearrange into `<*>` and `join` | refused by name | none | none | built |
 | Haskell | `HasField` as a constraint a program writes, `getField @"x" r`; an own instance of it (`r.x`, `(.x)` run) | refused: "no interface for GHC.Records" | none | none | built |
@@ -312,6 +372,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 
 | road | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|---|
+| LLVM, both, and C++ by clang's IR | a class aligned at 16 bytes that travels in registers, `struct alignas(16) E { long a, b; }`, given to a variadic function at an odd slot, or one of a single double | **unchecked**: va_arg reads the wrong bytes (1340 for 1234). The IR passes plain i64s and doubles, and the callee places its cursor by the very code it has for `struct { __int128 v; }` (the two differ only in how a member is then loaded), which is right, so a refusal there would take right programs. The callee alone cannot be right either: only a register save area, filled from the call by each argument's class as the psABI has it, would give it the parts without the caller's mark, and ci and the native code have none. Our own C++ generator marks such an argument and is right (`abi-va-registers-odd`, `-half`) | §51 | test/cpp/selftest/silent/abi-va-registers-odd.cpp (ours) | built (c-va-align-1224, va-closures-1225) |
 | native executable | `__builtin_va_arg_pack ()` behind own arguments whose size is no multiple of the greatest alignment, 16 or more, of any variadic argument of the program | refused by name | c/SPEC §7.9 | none | built (c-va-align-1224) |
 | MLIR | the target's own operations (AMX, AVX-512, `llvm.inline_asm`), variadic calls | refused `amx`, `lli-x86`, `asm`, `varargs` | §35.12 | test/core/kernel/mlir-flat-census.edn | built |
 | MLIR | operations outside §35.2's list, and shapes of the listed ones it does not take: a scalable vector whose length changes under a condition, unranked memrefs in loops, an i128 as a number, sparse kernels' rarer forms, `affine.parallel` with reductions, `affine.delinearize_index` and `affine.linearize_index`, an affine-map layout that is not strided | refused by the class's name (`op:NAME`, `layout`, ...) | §35.2 to §35.12 | the same; test/core/kernel/mlir-flat/refused-affine-parallel-reduce.mlir, refused-layout-map.mlir | built |
@@ -352,7 +413,7 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 | a plain load or store, or a system call that reads its buffer (`write`), at 0x8000000 and the MiB or more after it, where the program has nothing mapped and the evaluator keeps its own data | **unchecked**: it reads or changes that data, the program's registers among it, where Linux gives SIGSEGV or EFAULT; `mmap` with 0x8000000 as a hint gives another place, as Linux may | §46.10 | none | built (asm-statics-2-1225) |
 | riscv64: a coroutine's switch (ra and sp loaded from a saved context, then `ret`) | stops at the `ret`, by name: "the return address is not the call's" (riscv-ordinary-1225: coroutine, a generator resumed six times) | §44.6 | none | built |
 | riscv64: a handler that ends by its own `rt_sigreturn` (the restorer as x86's sa_restorer would be, riscv64 having none) | stops, by name: "rt_sigreturn, which here only a handler's return to its restorer makes" | §44.10 | none | built |
-| threads: a plain load or store | carries no x86 order; nothing shows it, as one thread runs at a time on the evaluator and in an image, and an executable refuses the program by name. Plain accesses side by side on arm64 do show it (measured 2026-12-24) | §44.11, §46.1 | the executable's refusal | asked (CRS23-A7-B5) |
+| threads: a plain load or store | carries no x86 order; nothing shows it, as one thread runs at a time on the evaluator and in an image, and an executable refuses the program by name. Plain accesses side by side on arm64 do show it (measured 2026-12-24) | §44.11, §46.1 | the executable's refusal | user 12-24 (told: no wrong answer found; CRS23-A7-B5) |
 | a value the manual leaves undefined that the program reads (`OF` after a shift, a register after a system call) | stops: "is read, and has no defined value" | §46.8 | test/core/kernel/mach-amd64-undef-asks.s and kin | built |
 | `fork`, a clone of the process, `clone3`; a system call outside the list | stops: "a clone of the process: ci runs one", "a system call this judge does not pass on" | §44.7, §44.11 | test/core/kernel/mach-arm64-clonenum.s | built |
 | a function that changes to another stack by hand and returns there (a coroutine in assembly) | stops: "the return address is not the call's" | §44.14 | none | not ruled |
@@ -421,14 +482,14 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
   resources always has a catch of Throwable around the body. Held by FxVarRef, FxWithRes and the control `variable-arity` of
   `bin/j2g-check order-interp`;
 - MLIR: "a memref of memrefs", "an encoding of more than 16 levels" and about 40 more, each under a class the SPEC has;
-- OCaml's typer and Haskell's missing interfaces: the two rows marked asked in §9 stand in no SPEC.
+- OCaml's typer (now TYPER §36) and Haskell's missing interfaces (§9), in no SPEC section.
 
 ### Two places that disagree
 
 - §44.10 against §44.9 and §44.11, on threads: corrected, above.
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
-- The journal's batch confirmations against five rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
-  uncaught exception, x86's order): put to the user on 2026-12-24 (16:05 UTC): the first, second and fourth are to be built, and for
-  the other two no wrong answer was found (doc/JOURNAL.md, "The user's rulings of 16:05 UTC").
-  The second is built (c/SPEC §13.2), its row gone.
+- The journal's batch confirmations against five rows then marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
+  uncaught exception, x86's order): put to the user on 2026-12-24 (16:05 UTC). The first, second and fourth were to be built, and
+  are: `-ftrapv` (c/SPEC §13.2; what stays of it, §2 and §3), the 32-bit parameter (c/SPEC §13.2) and the uncaught exception (§3),
+  the rows of the last two gone. For the other two no wrong answer was found (doc/JOURNAL.md, "The user's rulings of 16:05 UTC").

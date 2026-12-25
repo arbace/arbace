@@ -1,0 +1,3 @@
+// cpp-words-2-1224 (the dropped words' rest): __restrict in an alias declaration's type, a template argument or decltype of a restrict variable, refused by name (before, dropped: Same<> 1 for 0)
+extern "C" int printf(const char *, ...); typedef unsigned long ul; typedef decltype(nullptr) np;
+template <class A, class B> struct Same { static const int v = 0; }; template <class A> struct Same<A, A> { static const int v = 1; }; int main() { int a; int *__restrict q = &a; using P = int *__restrict; int &__restrict rr = a; printf("%d %d %d %d\n", Same<decltype(q), int *>::v, Same<P, int *>::v, Same<P *, int **>::v, Same<int *const __restrict, int *const>::v); }

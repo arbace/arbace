@@ -1,0 +1,1 @@
+template <class T> concept S = sizeof(T) < 4; struct A { template <class T> int f(T) { return 1; } }; struct D : A { using A::f; template <S T> int f(T) { return 2; } }; int main() { D d; return d.f((char)1); }

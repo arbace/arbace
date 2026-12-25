@@ -1,0 +1,1 @@
+template <class T> struct A { template <class U> void f(U); void g(); int h(int); template <T t> void j(); }; class C { template <class U> friend void A<U>::g(); template <class U> friend int A<U>::h(int); template <class U> template <class V> friend void A<U>::f(V); template <class U> template <U t> friend void A<U>::j(); }; int main() { }

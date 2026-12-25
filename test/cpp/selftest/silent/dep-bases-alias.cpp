@@ -1,0 +1,8 @@
+// cpp-dep-bases-1225: aliases, enumerations and constants of the enclosing template, O::Y among them; [temp.dep.general]/3, unqualified lookup skips a dependent base
+extern "C" int printf(const char *, ...);
+int v = 1; struct F { static int g() { return 1; } }; int h() { return 1; } int h(int) { return 1; } enum { en = 1 }; template <class T> int tf() { return 1; } constexpr int cv = 1; int *pv = &v;
+template <class T> struct B { int v = 2; struct F { static int g() { return 2; } }; int h() { return 2; } int h(int) { return 2; } enum { en = 2 }; template <class U> int tf() { return 2; } static constexpr int cv = 2; };
+#define ALL int a() { return v; } int b() { return F::g(); } int c() { return h(); } int d() { return this->v; } int e() { return h(1) * 10 + en; } int f() { return cv; }
+#define P(X) { X x; printf("%d %d %d %d %d %d\n", x.a(), x.b(), x.c(), x.d(), x.e(), x.f()); }
+template <class T> struct O { struct K : B<int> {}; enum En { q = 3 }; static constexpr int N = 2; using Z = B<T>; using Y = B<int>; using W = Y; typedef Z V; struct C1 : Z { ALL }; struct C2 : Y { ALL }; struct C3 : W { ALL }; struct C4 : V { ALL }; struct C5 : B<En> { ALL }; struct C6 : B<int[N]> { ALL }; struct C7 : B<K> { ALL }; struct C8 : O::Z { ALL }; struct C9 : O::Y { ALL }; struct C10 : B<int (*)(T)> { ALL }; struct C11 : B<const T *> { ALL }; struct C12 : B<decltype(T())> { ALL }; struct C13 : B<char[sizeof(T)]> { ALL }; struct C14 : B<char[sizeof(int)]> { ALL }; };
+int main() { using O = O<int>; P(O::C1); P(O::C2); P(O::C3); P(O::C4); P(O::C5); P(O::C6); P(O::C7); P(O::C8); P(O::C9); P(O::C10); P(O::C11); P(O::C12); P(O::C13); P(O::C14); }

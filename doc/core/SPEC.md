@@ -1602,6 +1602,14 @@ complex object one `copy`, read once; an initializer's zeroing and each of its s
 **LLVM IR.** `load volatile` and `store volatile` are the same marks on the direct path (`arbace.kernel.llvm.emit/as-volatile`); the
 composed path's C has the qualifier, so both mark the same accesses. A volatile `llvm.memcpy` or `llvm.memset` is a call, which no pass drops.
 
+**C++** (cpp-words-1224, 2026-12-24). The front end (arbace.cpp.sema, arbace.cpp.codegen) writes the same `load volatile` and `store volatile` for an access through a
+volatile glvalue; until then it wrote none, and `while (!flag) ;` never ended at -O2. The type carries it: a member, a base, `x.*p` and a structured binding of a
+volatile object, `this` in a volatile member function, a reference's or a deduced type. A statement `v;`, `(void) v`, a comma's left operand and a `for`'s third
+expression read a scalar ([expr.context]/2, as clang++; g++ does not for a reference's name), a class not. `a = v = 2` reads v again, [expr.assign]/1 with
+[conv.lval], as clang++; g++ and C do not; `++v`'s value is the stored one in all. `v ?: 3` reads twice, as g++. A bit-field is accessed by its declared type's
+unit. Copying an object with a volatile member is a volatile `llvm.memcpy`; the `__atomic` builtins on one are volatile (`volatile-objects.cpp`, `volatile-reads.cpp`).
+An asm statement with outputs stays refused.
+
 **Rust (c2r).** In a program as in a module (the kernel profile) `core::ptr::read_volatile` and `write_volatile` for every volatile lvalue,
 READ_ONCE's and WRITE_ONCE's casts among them: the lvalue's C type says so, no macro is known by name (CS-volatile-6). A bit-field is read and written by its
 unit, one integer (CS-volatile-7), through accessors of its own, `S_vget_f(w: U)` and `S_vset_f(v, w: U)`: the run's bytes, an array,
@@ -2268,6 +2276,13 @@ The constructs:
   invoke of a nounwind callee while the flag is set, an empty inline asm, and a throw whose raise is an external call.
 - **rets:** the dummy return of every result class (a struct, a small struct, an array, i128, i256, double, float, ptr,
   x86_fp80, i1, i16), each seen through a call site marked nounwind.
+- **A handler above each throw** (eh-search-fix-1225). Since eh-search-1224 a raise nothing takes returns, and `__cxa_throw` terminates,
+  as with libgcc's unwinder; four of the eight had thrown with no taker and read the one-phase protocol. filter's f2 and
+  clauses' m(D), each let through by its clauses to a cleanup, are now invoked by main with a catch-all; calls and rets, whose throws at
+  nounwind call sites leave the flag set, run in `body`, invoked by main with one. Judged by llc 23.1.5 with libstdc++ 15.2's
+  `__gxx_personality_v0` and libgcc: the four's former texts print `terminate`, status 3, where ours did, and filter and clauses now their
+  headers' lines, `report` and `early` inlined first (LLVM's `llvm.eh.typeid.for` numbers are a function's own; ours are a
+  module's). calls and rets now have no such judge: an exception thrown at a nounwind call is undefined, their lines are the protocol's.
 
 How they are run and judged:
 - `llvm-direct` runs each on ci, on CR3's evaluator and by the composed path. Each run's status is 0, its error output empty,
@@ -2712,7 +2727,7 @@ arbace.cpp.lower lowers it for ci (llvmi's `*ci*`), its node program the same co
   ci: gp_offset 48 and fp_offset 176 (every register used, so clang's inline va_arg code takes the overflow path),
   overflow_arg_area ci's own va_list (`vastart` at offset 8: the frame's first variadic slot) and reg_save_area none;
   `llvm.va_copy` copies its 24 bytes; `llvm.va_end` is nothing. The `va_arg` instruction is `vaarg` at the overflow area (the
-  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions
+  next slot, at the next multiple of an alignment of 16 or more, the area advanced by the size rounded to 8). A va_list given to libc's v* functions
   is passed as its address, ci's va_list being the same struct since after-tag 276 (native-runtime-1222; its overflow area was
   passed before, which C's `vsnprintf` then read as the struct). A place given to va_start or va_copy takes at least 24 bytes
   aligned 8 (the lowering's small-tails: IR written for lli's interpreter allocates one pointer).
@@ -7993,8 +8008,12 @@ that the judges refuse.
      - An entry that is null, is no function, or takes parameters is refused by name (`:init-array`).
    - `.preinit_array`, `.ctors` and `.dtors` are refused by name: musl's static start code does not run them as ld lays
      them out.
-   - Any other section changes nothing that ci runs: ci places no object by section and defines no `__start_` or `__stop_`
-     symbol, so a program that walks a section has its link refused.
+   - Any other section changes nothing that ci runs: the C text carries none. A module that declares and does not define a
+     section's bound, `__start_S` or `__stop_S` (S a C identifier), as an object or a function, weak or not, is refused by name
+     (`:section-bounds`; link-section-1224), wherever the section's objects are. The price is loud: a weak probe of a section
+     that nobody has, and an object of that name that another module defines, are refused too. This text said that the link
+     refuses such a program, which was wrong: ci's link gave each bound an empty object, and a walk found nothing.
+     rust-front's road without std, which gives a function that nothing defines a body that aborts, leaves a bound undefined.
    - In the cpp crop's and Rust's IR on this host (the oracle packs' cpp-ir-samples and cpp-ir-gxx-dg-run, rsi's, llvm/test's
      ExecutionEngine), no global stands in any of these sections, so no lowered text of theirs changes.
 5. *The judge's driver* (bin/lib/core/c2r's driver.c) defines the exit-time handlers under the names the lowering gives them
@@ -37628,9 +37647,10 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 (`native`). `own-host`, our IR compiled by the pinned clang, is no road of the core: it judges the front end alone, cheaply.
 
 - **The generator** (`test/core/diff/gen_cpp.py`; ours): a seed is a program whose behaviour the standard defines and specifies, its
-  events (each constructor, destructor, chosen overload and value) folded into a checksum a line. Fifteen families: life (objects,
+  events (each constructor, destructor, chosen overload and value) folded into a checksum a line. Sixteen families: life (objects,
   temporaries, guaranteed elision), eh, virt, mptr, tmpl, ovl, conv, cexpr (one computation as a constant and at run time), lambda,
-  bind, inits, order (C++17's), ops, statics, mix. `gaps` in it names what the front end refuses by name, made in few programs.
+  bind, inits, order (C++17's), ops, statics, mix, closure (lambdas two to four deep with every
+  capture form, stored, copied, returned and called later). `gaps` in it names what the front end refuses by name, made in few programs.
 - **The oracle**: g++ 15.2.0 at -O0, -O2 and under `-fsanitize=undefined`, and clang at -O0, must agree and end with 0; else the program
   is dropped and counted. Each refusal is by the program, not by the file it was bundled in.
 - **The wide run, by hand** (`bin/core-kernel cpp-diff`): judged as §50's, with its two controls. `--prepare` does the light half (g++'s
@@ -37692,18 +37712,122 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   (`member-template-address.cpp`); `decltype(&T::f)` of an overloaded f fails.
 - **A static object with bit-fields and pointers to members is constant** (cpp-diff-6-1224), and so is one with a pointer to member function: it had been filled at the program's start, after
   what an earlier initializer read (`static-member-pointers.cpp`).
+- **The generator's judgement in the checker** (cpp-checker-shared-1224): a trait's or a requirement's question of a deleted implicit member or
+  of an object of an abstract class is answered "no" and is no error (`*cx-requirement*`); a lambda's static invoker hands its parameter on
+  without a copy, [expr.prim.lambda.closure]/9; a list of one object of a derived class copies it into the aggregate, [dcl.init.list]/3.2; a
+  constexpr object with no conversion function in a bound (`int z[s.g()]`) is a member's object; a defaulted `<=>` over an enumeration takes
+  the built-in one; `if consteval`'s other branch is kept, so that `std::is_constant_evaluated()` answers yes where a constant is
+  demanded. An ambiguous base is refused in that list, a defaulted `<=>` that returns bool over an enumeration is deleted, and a scoped
+  enumeration compares with its own type alone (`A::a < B::b`, `A::a <=> 1` had been taken; [expr.rel], [expr.eq], [conv.prom]/3-4).
+  Rows: test/cpp/selftest/checker-right.sh. Not judged: a negative bound that is no literal (`int z[N - 7]` in a template).
 - **An expansion over parameters before the pack**, `u<tp<pr<A, T>...>>` of `template <class A, class... T> struct tp`, matches; and `template <T... V>` of a class template's
   `T...` has one parameter for each element (`pack-over-parameters.cpp`; of a function template too, which g++ 15.2 refuses to call and clang++ takes).
+- **A static object is a constant when every part of it has a value** (cpp-diff-6-1224, cpp-loud-1224), [basic.start.static] with [expr.const]/2: `struct B { int x = 1; int c; };` leaves c
+  without one and is filled at the program's start, as g++ and clang++ do, where it had been a constant; one whose constructor sets nothing is zeros (`partly-set-objects.cpp`).
+  `~0ul` and `!0` in one are constants. A static data member is initialized in the place of its definition, not of its class (`static-member-order.cpp`).
+- **A reference of static storage is constant-initialized** (cpp-loud-1224), [basic.start.static]/2 with [expr.const]/4, when it is bound to a static object, a part of one, a function, what a
+  constexpr pointer or another such reference names (`static-references.cpp`), or a temporary with a constant value, static too (`static-reference-temporaries.cpp`): `extern int &r; int e = r;
+  int &r = m;` had read through null. A base part of a temporary too (`static-reference-bases.cpp`), and one with a destructor, whose value
+  is there from the start and whose destructor is registered where the variable stands, as g++ does; clang++ 23 fills it at the start (`static-reference-destructors.cpp`). The base part of a
+  temporary with virtual bases is filled at the start, as in g++. A thread-local variable's address is no constant; one that names a template's or an inline variable
+  has it written, and a block's static names another's (`static-constant-names.cpp`). A template argument reads a constexpr object through such a reference, `il<sr.z>` (`reference-arguments.cpp`), a scalar not.
+- **What a constant's evaluation leaves out** (cpp-loud-1224): a temporary in it is destroyed, so one whose destructor is not constexpr makes it none: `int e = D(5).k;`
+  had never called ~D(), nor `(D(1), 2)`, nor `f(1)` of a constexpr `f(const D &)`. A class prvalue left of a comma is a temporary, a call's too, `(f(), 3)`, which had been refused. An object of a dynamic class whose constexpr constructor has parameters or a body is a constant, its vptrs too: `extern const C c1; int e = c1.c;
+  const C c1(10);` had read 0 (`static-temporaries-destroyed.cpp`). A reference compared by address with an object it may be bound to is not known to the evaluator, `&r == &m`
+  had been 0; `decltype(auto) v = (x);` is a reference, and `v = cs.k;` of a const cs has the member's declared type, `v = x;` in a closure that captures x that of x, a
+  structured binding's the referenced type, [dcl.struct.bind]/5 and /7 (`reference-address-compare.cpp`): `auto [k, v] = pair<int, int>(1, 2); decltype(k)` had been int &. In a
+  closure that captures one by reference g++ 15.2 has int & for a tuple-like int, and int for a member int &; the text and clang++ not, nor we. A reference binds an object of a similar type directly, `const int *const &c = pi;`
+  (`reference-similar-types.cpp`).
+- **The generator judges what must be a constant expression** (cpp-static-assert-1224; built as recommended, not ruled by the user). It had
+  never evaluated a static_assert, and it had folded or run at the start what no constant expression is: `constexpr int a = 2147483647 + 1;`
+  was the wrapped sum. Now a static_assert, a constexpr variable, an array bound, a case label, an enumerator, a bit-field's width, a
+  template argument and a noexcept operand are judged by one evaluator ([expr.const]/4, /13; [dcl.constexpr]/6). It refuses by name what is
+  surely false or surely no constant: an undefined operation, a local's value or address, a constructor or destructor that is not
+  constexpr. An unused inline variable, a header's too, is judged at the unit's end. A static_assert in a template is judged in each
+  specialization that is used, a class's when its definition is needed ([temp.inst]/2); `static_assert(false)` in a template never
+  instantiated is taken in every -std=, as g++ 15.2 takes it (CWG 2518).
+  What the evaluator cannot tell is no refusal: OUT/sasserts.tsv has the number found true and a line, with the reason, for each one left
+  undecided. A member static_assert is judged at its own place: its class, the enclosing ones and those defined later are incomplete there
+  ([class.mem.general]/7), so `static_assert(!Complete<Later>)` holds and `static_assert(sizeof(M) == 4)` within M is refused. Known undecided:
+  a specialization whose failing assertion only its static member's use reaches (`Never<int>::v`). Rows: silent/static-assert*, silent/constant-*.
+  A requirement in a static_assert is false only when it surely fails, so what the generator had taken wrongly made `static_assert(!K<A>)`
+  fail. Refused by name since: a dynamic_cast that [expr.dynamic.cast]/1-6 does not allow (a downcast from a class without a virtual
+  function had ended with 139), a member or a destructor named by a class that is no base of the object's, and a non-static member function
+  called by its qualified name with no object. Rows: `dynamic-cast-*.cpp`, `member-of-unrelated-class.cpp`,
+  `destructor-of-unrelated-class.cpp`, `method-without-object.cpp`.
+- **A constant scalar initialized by an object of a class** (cpp-variant-visit-1224): `constexpr size_t j = i;` of an `integral_constant<size_t, 0>` i is read by the class's conversion
+  function, [dcl.init.general]/16.7, in the evaluator, as a template argument (`__get<j>(*this)`) and in a closure that names it without a capture. It had been refused, and inside a
+  `decltype` the refusal had dropped the function: every move of a `std::variant` with a non-trivial alternative was "no viable function among 0" in `<variant>`'s visitors. Rows:
+  `class-initialized-constant.cpp`, `class-initialized-argument.cpp`, `hdr-variant-move.cpp`. In `int j(e)` and `int j{e}` an explicit conversion function takes part ([over.match.conv]/1),
+  in `int j = e` and `int j = {e}` it does not (`class-initialized-form.cpp`, each form at each place that reads one).
+- **`auto t(m);`** (cpp-deleted-move-1224): in a template and a closure the parser has no type for it; `t`, `auto *p(q)`, `const auto &r(x)`, `auto &&f(x)`, `decltype(auto) d(e)` and
+  `d{e}` are deduced from the one expression, [dcl.type.auto.deduct]/4, and `t` is direct-initialized. It had been "conversion from int to auto", and `<variant>`'s swap was refused
+  with it. Rows: `auto-parenthesized.cpp`, `auto-direct.cpp`.
+- **A thread_local constexpr variable is judged as another** (cpp-deleted-move-1224), [dcl.constexpr]/6, at block, namespace and class scope: it had been left out of the check, and its
+  initializer ran in silence. The address of a thread's object is no constant, [expr.const]/13. Rows: `thread-constexpr-*.cpp`, `thread-address-constexpr.cpp`, `thread-constinit.cpp`.
+- **An address in a constexpr variable's value** (cpp-part-address-1225), [expr.const]/13: one of an automatic or a thread's object, of a part of it, or held by a member, an element or through a
+  constructor, refuses the variable; compared or subtracted within the evaluation it is right. Rows: `constexpr-address*.cpp`. The declarators of one `auto` declaration deduce one type,
+  [dcl.spec.auto.general]/9: `auto a(1), b(2.5);` is refused, in a template's specialization too, as clang++ does (g++ takes a dependent one). Rows: `auto-two-types.cpp`, `auto-several.cpp`.
+- **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
+  where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
+  read 0. Names in a closure written there, in a default member initializer and in a block's static's initializer count; those in a specialization's body do not, its statics then follow, as in
+  g++. An inline variable or a header's that nothing names is initialized too, `inline int in = f();`, which had been left out, and an explicit
+  instantiation's or specialization's (`template-statics-ready.cpp`). An inline object's destructor is registered with its initialization, once for all
+  files, a constant object's too ([basic.start.term]/3): it had run once for each.
+- **A variable template's definitions elsewhere** (cpp-loud-1224): an explicit or partial specialization by a qualified name, `template <> int N::tv<int> = 3;`, had been
+  dropped, and a static member template's definition outside its class, `template <class T> int S::d = 4;`, had left every S::d<T> 0;
+  a class template's member template too, `template <class T> template <class U> int X<T>::d = 1;`. One without an initializer keeps that of the class
+  (`variable-template-definitions.cpp`). `template <> template <class U> int X<int>::d = 2;` is X<int>'s, [temp.expl.spec]/16, as in clang++; g++ 15.2 ignores it. One declared and not defined in the unit is another unit's.
+- **Default arguments** ([dcl.fct.default]/4). The declarations of a function in one scope give one set, a member's definition outside its class included
+  (`default-argument-declarations.cpp`): the later declaration's had replaced the earlier's. A block's declaration has a set of its own; it had changed the
+  namespace's for the rest of the unit, `int b() { int g(int, int = 7); ... }`, a wrong value with no message (`default-argument-scopes.cpp`). One given twice in
+  a scope, a parameter without one after one with, and a friend declaration with one that is no definition or not the only declaration are refused.
+  A constructor made the default one so is taken, as by g++; clang++ refuses it. A constinit variable whose initializer is not constant is refused too.
+- **`this` in an unevaluated operand** (cpp-words-1224), [expr.prim.this]/1 with /3: in a const or volatile member function `decltype((x))` and `decltype(this)` have its
+  qualifiers, in the body, a trailing return type and a noexcept-specifier; they had been those of a function without any (`this-qualifiers.cpp`).
+- **`decltype`** of a member access is the member's declared type whatever the object's const, a static member's through an object too; `decltype((x))` of a variable that a
+  lambda captures by copy is the closure's member's, const where the call operator is; of a call that returns `const int`, int (`decltype-members.cpp`).
+- **A string literal among elided braces** initializes one element of an array of classes, an array of characters whole (`string-elements.cpp`).
+- **An array member of a const or volatile object** (cpp-member-array-const-1224) has const or volatile elements, [basic.type.qualifier]/3 with [expr.ref]/7: `ov(s.a[0])` of a
+  const s chose ov(int &) before ov(const int &), the array alone being const; `T (&)[N]`, `for (auto &x : a)` in a const member function, `(s.*pa)[0]` and arrays of
+  arrays too. A mutable member's are not const. A member of a volatile object, by a base or a pointer to member too, is volatile to overload resolution (`member-array-const.cpp`).
 - **A `<` after a name that is no template is the operator**, [temp.names]/3: `il<N < 5>`, `il<ns::k < N, T::v < 5>` (`less-than-arguments.cpp`). The parser, which knows the names, writes such an
-  argument in parentheses in the texts that its readers evaluate.
+  argument in parentheses in the texts that its readers evaluate. After `so.z`, `sp->z`, `ar[1]`, `'x'`, `true` too, and in `il<(int)a < 9>` (cpp-loud-1224,
+  `less-than-operands.cpp`).
 - **A lambda in an expansion** captures the pack's element, the whole pack that an expansion of its own names, or both (`lambda-whole-pack.cpp`; g++ 15.2 has an internal error on `[a...]` there).
   A non-member `operator co_await` is found and named, `aw` (`co-await-operator.cpp`).
+- **What a closure captures** (cpp-loud-1224), [expr.prim.lambda.capture]: an init-capture that a nested lambda names is captured by it, where the inner closure's own field had been
+  read (`nested-init-captures.cpp`: 99 for 95, silently); a constant that a lambda with a capture-default names for its value alone is not captured, [basic.def.odr]/5
+  (`constant-captures.cpp`: `sizeof([=] { return k; })` had been 4 for 1, silently); a nested lambda captures through a generic one what its body names, minus what that body declares
+  (`lambda-declarators.cpp`); `[...u = t]` and `[&...u = t]` have a member for each element (`init-capture-packs.cpp`); a lambda in an unevaluated operand has a type and captures as usual.
+- **An explicit object parameter** (`explicit-object-parameters.cpp`), `this auto self`, `this S s`, `this S &&s`: the function has no `this`, the object is its first argument, converted
+  or copied as any is, in members, operators and lambdas; a lambda's captures are reached through it, by value from the copy.
+- **A call of an object that converts to a pointer to function** takes that function's surrogate, [over.call.object]/2, ranked beside its operator() (`surrogate-calls.cpp`).
+- **The name of overloaded functions or of a function template** converts to a class by its constructor from a pointer to function (cpp-loud-1224), whose parameter chooses,
+  [over.over]/1 (`function-set-to-class.cpp`); by one user-defined conversion, none explicit, and not to an ellipsis (`function-set-viability.cpp`).
+- **A goto out of scopes with destructors** runs them, innermost first, and a goto back over a declaration too, [stmt.jump]/2 (`goto-out-of-scopes.cpp`).
+- **A demanded constant may allocate and destroy**, [expr.const]/5: `new`, `delete`, arrays of them, the destructors of locals, parameters, temporaries and members in their order
+  (`constant-new.cpp`); what is not freed, or freed by the wrong form, is no constant.
+- **An inherited constructor** (cpp-loud-1224) is deleted where another base or a member has no default constructor, [class.inhctor.init]/1 with [class.default.ctor]/2, and hidden by
+  a constructor of the same parameters of each class on its way, not of the last alone (`inherited-constructor-rules.cpp`). It is noexcept when the base's is and the initializations of the other
+  bases and members are, [except.spec]/8 (`inheriting-noexcept.cpp`).
+- **A member of a member template's partial specialization** is defined outside its class by the arguments it writes (`partial-specialization-members.cpp`); an inline static member without
+  an initializer is defined and default-initialized, and one defined `inline` outside its class is one object over the files,
+  `inline constexpr partial_ordering partial_ordering::less(...)`, where two files that name it had not linked (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`), and
+  the C that the IR is lowered to gives an argument on the stack its alignment and keeps one of 16 bytes or less there (`va-arg-overaligned.cpp`, right through gcc and,
+  since c-va-align-1224, on the core's roads, which lay a variadic argument aligned at 16 bytes or more at the next multiple of it, c/SPEC §7.9: `llvm-va-align.ll`, `llvm-va-align-ok.ll`,
+  `llvm-va-arg-align.ll`. A class aligned at 16 that travels in registers, `struct alignas(16) E { long a, b; }`, is plain i64s in the IR: ci has no register save area, so the code generator
+  marks its first part (`"arbace-va-class"`, va-closures-1225; a call that would lay it at an odd slot or by less than its size was refused before), which the lowering passes as one struct and the direct emission at its place, silent/abi-va-registers-odd and -half; clang's IR of one is taken, LIMITS. An eightbyte of one float, `struct { long a; float b; }`,
+  is a `float` among the IR's variadic arguments, its four bytes on every road since c-va-align-cx-1224, `llvm-va-float.ll`, silent/abi-va-float: a double had been in its place); a class
+  with a reference member has a deleted assignment operator, a reference to a function's too (`function-references.cpp`).
 
-Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a goto out of a scope with destructors; a template argument of class type that
-holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+Limits, each refused by name: a virtual call in a demanded constant; a member template of such a partial specialization defined outside; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; one that reads a scalar through a reference, `il<cr>` of `const int &cr = ci;`; one of a 16-bit or 128-bit floating type; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
+
+One difference in a closure's size: `[=] { (void)k; }` of a constant k captures it (4, as clang++; g++ and [basic.def.odr]/5 say 1).
 
 Two questions on a placeholder that the compilers answer differently, and the text that decides. `template <int X> struct A<X>` of
 `template <auto X> struct A` does not take `A<'c'>`: the argument's type is the one its expression gives, char ([temp.arg.nontype]/1), and a deduction
@@ -37713,10 +37837,100 @@ whose value has another type than its parameter fails ([temp.deduct.type]/20). `
 A limit of the mangling: a template template argument whose template's parameters differ from the parameter's (`template <int> class Q` given a
 template of an `auto` parameter) is written by its name alone; clang 23 adds the parameter's own list, `TtTniE`.
 
-**One limit is silent**: the initializer of a variable at namespace scope, and of a static data member, is analyzed after the whole file, so
-that a class defined after the variable counts as complete in it. `struct B; constexpr int k = a((B *)0); struct B { int i; };` with an `a` that
-asks `sizeof(T)` in a default template argument gives the answer of a complete B (1 for g++'s 2); the member is refused by name. To analyze
-each at its declaration changes the order of instantiation in every module.
+**A local class's name** (cpp-list-elision-1224; `local-class-names.cpp`, `local-class-numbers.cpp`): one declared in a closure's body is local to its `operator()`, and the
+second of a name in one function has Itanium's discriminator, `_ZZ1fvEN1Q1gE_0v`. Without them `struct Q` of two closures or two blocks was one name,
+and the linker kept one's functions. An unnamed one that a typedef names is numbered by that name, as g++ does; clang 23 numbers it among the unnamed.
+
+**A closure in an initializer** (cpp-closure-names-1224; `closure-homes.cpp`, `closure-names.cpp`): a default argument is analyzed at each call and a default
+member initializer in each constructor, and each analysis had made a closure of its own, so that a static in its body began again. Such an initializer has a home,
+the context's `:closure-home`, and a lambda-expression in it is analyzed once for its place there. A default argument written in a class is named by its parameter,
+`_ZZN1S1mEiEd_NKUlvE_clEv`, a default member initializer by its member and an inline variable by itself, `_ZNK2v5MUlvE_clEv`: one entity over files. Elsewhere a
+closure stays the file's own, `$_N`. A variable template's keeps the ABI's M after the arguments, as clang writes it.
+
+**The point of evaluation** (cpp-late-init-1224; `point-of-evaluation.cpp`). Bodies and initializers are analyzed after the file's declarations, so
+they had seen every class of the file as complete: `struct B; int k = a((B *)0); struct B { int i; };` with an `a` that asks `sizeof(T)` in a
+default template argument gave 1 for 2. The order stays; the analysis carries the position it is at, abi's `*point*`, and a class whose definition
+ends after it is only declared there. An initializer's position is its own, a static member's in the class too, a body's where it is written; a
+complete-class context's (a member's body, a friend's, a default member initializer, a member's default argument) is after the last of the classes around it,
+through functions and closures; a class local to a function or a closure has the point its declaration is analyzed at, for its members' bodies, default member
+initializers and default arguments alike (`point-of-evaluation-5.cpp`); a template's instance has none, but a constexpr or `auto` function's, which is instantiated where it is asked and
+keeps that position. A class only declared at the place has no layout there, refused as incomplete; one whose definition is under way there, at a
+static member's initializer in it, is incomplete too, but has its bases and the members declared before it (`point-of-evaluation-6.cpp`, `members-before.cpp`). **One limit is silent**: a call in a template's body that depends on none of its parameters is judged at the
+instantiation, not at the definition: `template <class T> int g() { return a((B *)0); }` before B's definition gives 1 for 2.
+
+**A header's declaration that is lost** (cpp-headers-8-1224; `header-shapes.cpp`, `hdr-unordered.cpp`, silent/dropped-overload). A header's
+declaration that the parser declines or the analysis refuses is dropped, so that a program that does not ask for it goes through. The list of the
+dropped ones, with their reasons, is now asked: a refusal of an unknown type, name or member, or of a call with no viable function, says that a
+declaration of the name was dropped and why; a member of a class template whose definition was declined is refused where it is wanted (it had
+been an undefined reference at the link). And the silent case: a call decided among the candidates left, while a dropped one of the name in the
+same class or namespace takes that many arguments, refuses the program by name, if the declaration is still dropped at the analysis's end. In a
+requirement or a substitution a refusal would be an answer, so the choice is recorded there and refused after. The rule covers a call's choice alone;
+LIMITS.md lists the uses it does not see (a template, an enumeration's operator, an overrider, a conversion, a hidden name, a member asked for by a requirement). Built as recommended, not
+ruled by the user. No program of the census of headers and no sample tried meets it. Four causes of drops in `<unordered_map>` are cured: a name of three parts in a
+constant expression (`A::B::v`, split at its first `::`), a member of a partial specialization defined outside it, a friend class template named
+with its namespace, a condition that is a type and a braced list (`if constexpr (typename A::is_always_equal{})`, [expr.type.conv]).
+
+**A cast to a reference of an unrelated type** (cpp-ref-cast-1224; `ref-cast.cpp`, `hdr-invoke.cpp`, silent/ref-cast-ambiguous): static_cast binds the
+reference as `T r(a);` does ([expr.static.cast]/4), by a conversion function, an explicit one too, or to a temporary of the converted value, and
+its result has the reference's const. It had been taken for reinterpret_cast: `static_cast<M &>(r)` of a class with `operator M &()` read r's own
+bytes, so std::invoke of a member on std::ref(x) wrote into the wrapper, and `static_cast<const long &>(i)` of an int read eight. A C-style or
+functional cast is tried as static_cast first; one that binds nothing is reinterpret_cast's still, `(int &)f` of a float. An ambiguous one is refused.
+The temporary is copy-initialized ([dcl.init.ref]/5.4.1; cpp-ref-cast-2-1224, `ref-cast-2.cpp`, silent/ref-cast-unbound): an explicit constructor makes
+none, so `(const Q &)i` reads i's bytes and `static_cast<const Q &>(i)` is refused, as in both compilers. A conversion function to a reference to
+function binds too, and the object's volatile counts in the choice: `operator int() const` before `const volatile`'s, std::atomic's two.
+A conversion function's object of a class derived from the reference's is bound as its base ([dcl.init.ref]/5.3.2, `ref-cast-derived.cpp`), in declarations and calls too.
+
+**An element of an array that is no lvalue is an xvalue** (cpp-subscript-xvalue-1224, `subscript-xvalue.cpp`; [expr.sub]/2, CWG 1213, from C++17 on, as g++ and clang++): of a prvalue's member
+array, a moved one's, an array prvalue. The checker knew it; the code generator had an lvalue, so `f(mk().a[1])` chose f(T &) over f(T &&) and `T v = mk().a[0];` copied, in silence.
+
+**A temporary bound through `?:`** (cpp-cond-temporary-1224; silent/cond-temporary, -2, -list, -const, `cond-temporary-throw.cpp`): each arm whose value can become the
+result gives its temporary the life of the reference ([class.temporary]/6), through parentheses, casts, a comma's right side, members, `.*` and
+nested `?:`. Only one arm runs, so its destructor stands under a flag that the arm sets; a static reference's is registered in the arm. A braced
+list's array likewise. clang++ does the same; g++ 15.2 ends some of them with the declaration, against the text.
+
+**A closure in an unevaluated operand** (cpp-headers-8-1224; `lambda-unevaluated.cpp`) captures what its body names, as one evaluated does, and an
+enclosing lambda with it: `sizeof([=] { return x; })` had been 1.
+
+**An explicit object parameter** (`this S &s`, cpp-this-param-1224; `this-param.cpp`, `this-param-lambda.cpp`, `this-param-names.cpp`): the function
+keeps all its parameters and is called as a static one on its object as the first argument, matched by an ordinary implicit conversion and
+deduced as any argument; `&C::f` is a pointer to function; the name has `H` in place of the qualifiers. An `operator=` so written is the
+class's copy or move assignment, a conversion function is chosen by its object parameter's constness and category, and a lambda's captures
+are reached through the parameter, as the closure's subobject when it is a derived class. A defaulted comparison or assignment stays as one
+with the implicit object. Beside it: an `int operator<=>`'s result is compared with 0 by the built-in operator.
+An entity local to a function carries that function's qualifiers and `H` in its name, and a closure that its own operator() takes is a substitution
+there (silent/local-names, -2, NAME.names). A prvalue object is the by-value parameter itself, no move (silent/this-param-object); the qualifiers of a
+conversion function defined outside its class are its object parameter's (silent/this-param-conversion). A class template's explicit instantiation in
+the program itself that fails is refused by name.
+
+**An explicit instantiation** (cpp-explicit-inst-1224; silent/explicit-inst, -2, -3 with NAME.names and NAME.vars) defines what it names,
+weak_odr as clang++ writes it: a function template through its namespace, operator templates too, constructor, conversion function and call
+operator templates, members by their qualifiers, and static members and variable templates that are inline, constexpr or const. Of an explicit
+specialization it does nothing. One that matches no template is refused by name in the program's own text (silent/explicit-inst-no-*).
+
+**A defaulted comparison over an array member** (cpp-right-1225; silent/defaulted-equality-arrays, `defaulted-spaceship-arrays.cpp`) compares the elements
+in order, arrays of arrays and of classes too, [class.compare.default]/6: a loop for each array. Before, the arrays were compared as pointers, silently. It is defined as
+deleted where a subobject has no usable comparison (none, deleted or not accessible), or for a reference or variant member, and a requirement that asks
+for it is not satisfied (silent/comparison-deleted, `defaulted-comparison-deleted.cpp`). A declared comparison category compares a subobject without a
+<=> by its == and < ([class.spaceship]/1, `spaceship-from-less.cpp`).
+
+**The temporaries of a range-based for's initializer** (cpp-right-1225; silent/range-for-temporaries, -2) live to the loop's end from C++23 on (P2718R0), all but
+a by-value parameter's object, as clang++ has it (g++ 15.2 keeps that one too); before C++23 only the bound one does (silent/range-for-temporaries-20).
+
+**A string literal operator template** (cpp-right-1225; silent/udl-string-template): `"abc"_f` is `operator""_f<"abc">()` when a template of that name has one
+non-type parameter that the literal is an argument for, before an operator of (str, len), [lex.ext]/5 and clang++ (g++ 15.2 calls the latter).
+
+**The name of an internal entity** has its `L` in every namespace, and none before an operator's (cpp-right-1225; silent/internal-names).
+
+**A function's static of a class with a destructor** (silent/static-local-dtor) keeps its guard however it is initialized: the guard registers
+the destructor.
+
+**A thread-local object** (cpp-thread-local-1224; `thread-local.cpp`) with a destructor or a dynamic initialization: one of a function has a guard of
+its own for each thread, set after the initialization, so that one that throws runs again; one of namespace scope or a class is
+initialized by its unit's __tls_init, or has only its destructor registered there when its value is constant. __cxa_thread_atexit destroys each at its
+thread's end, and the temporaries that a thread-local reference extends with it.
+
+**An unnamed class with several typedef names** (cpp-headers-8-1224; `typedef-unnamed.cpp`): `typedef struct { } *P, Q, R;` is one class, named Q, the
+first name declared to be that class ([dcl.typedef]/9); a const one, `typedef const struct { } A;`, has no name for linkage, as in g++ and clang++.
 
 **Requirements answer as g++'s** (cpp-requires-1224; `requirements-answered.cpp`, `requirements-answered-2.cpp`, `requirements-answered-3.cpp`, `noexcept-specifications.cpp`): a private member asked for by a
 function template of a friend function's name, or in a local class; too many initializers for `new T[n]{...}`, and its bound's conversion; a prvalue cast to
@@ -37775,15 +37989,22 @@ output, clang++ 23's too). Not judged: the checker takes a static_cast to a refe
 member it names, by being a template or not, by its parameter types, or for a template its function type with the template parameters by
 position ([temp.over.link]/7), resolved where each is declared, so that `Q` and `A::Q`, `size_t` and `std::size_t`, a typedef, `X` and `n::X`,
 `auto f(T) -> bool` and `bool f(T)`, `-> decltype(t.x)` and `-> decltype(u.x)` (the function's parameters by position too), and in a class
-template's specialization `V` and `int`, are one (the text where a type does not resolve), and by
+template's specialization `V` and `int`, are one (the text where a type does not resolve), with the same template-head by
+position, [temp.over.link]/6 (cpp-friends-2-1224: `template<class T>` is not `template<int N, class U>` nor `template<class T, class U>`, nor
+`template<K T>` nor one with a requires-clause, their constraints compared as written with the parameters by position; a non-type
+parameter's type by its identity, `sz N` of a typedef and `unsigned long N` one), and by
 the specialization a template-id names (`friend bool z<>(A)`, whose `<>` the tree does not keep, read from the text). A friend constructor,
 destructor or conversion function is that member alone. A friend defined in the class is that definition's function, of a class template's
 specialization that specialization's ([temp.friend]/4). A friend class is the class its name names at the friend declaration: a class template's
 specialization, `friend struct D<int>`, and in B<int> `friend struct M<T>`, that one alone; `friend F;` of a template parameter, the argument's
-class; `friend GG;` of a typedef, its class. An unqualified elaborated name is looked up in the innermost enclosing namespace alone, with its
+class; `friend GG;` of a typedef, its class; `friend F;` of a type that is no class, int or an enumeration, nothing ([class.friend]/3), no
+class called F. An unqualified elaborated name is looked up as declared so far in the classes from the befriending one out, each with its
+bases (`friend class F;` in O::C names O::F, or B::F of O's base B, declared before it, not ::F; a member template's instance takes
+O's members declared before the friend declaration alone, not an O::F after the template), then in the innermost enclosing namespace, with its
 inline namespaces, never past it ([basic.lookup.elab]): `class F; namespace n { class C { friend class F; }; class F ... }` befriends n::F, not ::F;
 one that names no class there yet declares one of the innermost enclosing
-namespace ([namespace.memdef]/3), never `m::S` and never an S declared later in an inline namespace of it, which both compilers deny; one that names
+namespace ([namespace.memdef]/3), never a class's member declared later (O::F), never `m::S` and never an S declared later in an inline
+namespace of it, which both compilers deny; one that names
 a class already declared in such an inline namespace is that class (clang++ 23 says yes there, g++ 15.2 no; Arbace as clang++, a32a's b/h2). A
 friend qualified by `::` alone, `friend int ::is(T)`, `friend bool (::is)(T)` or with a comment after the qualifier, which the tree does not keep, is
 read from the text: the global namespace's `is`. A requirement in a default argument is asked for the function it belongs to ([class.access]/8), not
@@ -37825,6 +38046,43 @@ level, references and pointers to members too), and no conversion takes a pointe
 The checker had kept a narrower rule, so that its records stayed as they were, and erred on ten of fifty calls that g++ and clang++ resolve
 alike; the fifty are test/cpp/selftest/concepts/r30-pointer-overloads.C. Not judged, said by name: a requirement that calls an object
 whose one `operator()` takes another pointer type.
+
+**One judgement makes the conditional operator's type and value category** (cpp-checker-cond-1224), cond-node's, the checker's and
+the code generator's alike: the arms the code generator alone had ([expr.cond]/4.1's glvalue of the operand the other binds, /4.3's class
+and its base, two unrelated classes, /5's value category, /7's unscoped enumeration and composite pointer type, a function lvalue) and the
+checker's alone (/6's built-in candidates, a null pointer constant beside a pointer to member, the composite pointer to member) are one
+set. The checker had refused right programs its code generator takes: `const M &w = y ? static_cast<const M &>(a.m) : a.m;` of a deleted
+copy constructor, `S &&x = b ? mv(s) : mv(t);`, `(t ? k : vk) = 0;`, `const A &r = n ? a : b;` of a base and a derived class, and a
+function lvalue (main's m4.cpp, m5.cpp and a32a's a04 to a07); with them a const&& member's rank beside a && one, [over.ics.rank]/3.2.6,
+is the checker's too. Two unrelated classes neither or each of which converts to the other are refused in the checker's words of a
+conversion (expr/cond11.C and cond13.C). So are the class operands of the comma, the unary operators and the subscript (a32a's A2 to
+A4): the comma's right operand is taken as it is ([expr.comma]/1, `(k, p).v = 9;` of a P with `operator int`), a class with a
+conversion function is a built-in unary operator's or subscript's operand by it ([over.match.oper]/7, [over.built]: `-p`, `c[1]`,
+`*c`), and an overloaded `operator,` or unary `operator&` is looked for ([over.match.oper]/3). The refusals of ill-formed operands stay
+each mode's own: the checker's distinct pointer types, the code generator's operands in a requirement. Two refusals the built-in
+operators had made in the checker's stead are its own now: before C++11 an enumeration names no scope (`&E::A` of an `operator&`, C++03
+3.4.3/1; cpp0x/enum43.C), and before C++17 a closure's conversion function is no constexpr one (`constexpr auto fp = +[]{};`, P0170R1;
+cpp0x/lambda/lambda-conv15.C). Rows: test/cpp/selftest/checker-right/a1- to a4- (checker-right.sh; the wrong ones' refusals the
+standard's, read by hand), silent/cond-glvalue and silent/operands-convert. Of the 139 right programs without headers (a32a's
+road), the checker refused 37 and refuses 33: codegen's conditional-operator, class-operands,
+comma-address and effects-order pass, core-kept and pointer-ranking keep other causes only; a7ac's 24 wrong programs are refused as
+before. a32a's review of 113 programs beside g++ 15.2 and clang++ 23 found ten wrong ones the checker had come to take in silence, each
+refusal's words no diagnostic's: `n ? cd : a` of a const D and a B (lvalues, xvalues, prvalues, volatile too), `b ? z : a` of a private
+base, `-c` of operator int and operator long, `-c` of a const C whose operator int is not const, `*c` of operator void *, `c[1]` of
+operator int * and operator long *. They are refused again in the checker's words of a conversion, an access, an ambiguous call, a
+unary operand and an indirection ([expr.cond]/4.1-4.3, [class.access.base]/4, [over.match.oper]/7, [over.match.funcs]/4,
+[expr.unary.op]/1); a non-const object's non-const conversion function beside a const one is its operand's ([over.ics.rank]/3.2.6:
+`c[1]` of `operator int *()` and `operator const int *() const`). Near them: a class operand whose conversion function returns a
+reference to the other glvalue's type binds it directly and the result is that glvalue ([expr.cond]/4.1: `(b ? c : k).v = 9` of `operator
+X &()` had assigned a copy, a silent wrong value); two classes each with a conversion to a pointer meet at [over.built]/27's candidate,
+`(b ? [] { return 3; } : [] { return 4; })()`; a scoped enumeration beside another type, pointers to functions of two types, an
+overloaded function's name and a braced-init-list as an operand are refused ([expr.cond]/7, [over.over]/1, [expr.cond]/1). Rows:
+checker-right/a1- and a3- (the review's programs) and silent/cond-conversions. The checker's result names what it drops: :unmatched,
+beside :unjudged, the main file's refusals no rule of sema-rules words (arbace.repr.cpp.diag/*unmatched*), so a program whose error
+moved to such words shows it. Among several conversion functions g++ 15.2's choice is the crop's: the integral operators' operand (~, %, <<, >>,
+&, |, ^) and a switch's condition take the integral or unscoped enumeration one alone (`~c` of operator int beside operator double, which
+clang++ 23 refuses as ambiguous), a conversion to a class is no built-in operator's operand, and `+c` stays ambiguous (rows checker-right/a3-
+and silent/integral-conversions).
 
 **A constraint's atoms answer one by one** (cpp-iter-concepts-1223). A constraint's satisfaction is its own answer, [temp.constr.atomic]/3: a
 `decltype` that fails in an atom makes that atom false and fails no signature around it, and `&&` and `||` are short-circuited, the second
@@ -37921,6 +38179,24 @@ requirement asks about (`*cx-requirement*`, bound by template.ae's works?) is an
 the implicit copy `C(C &)`: unused it is no error, from a const object it is refused, and it runs each member's own constructor. Rows:
 checker-right/packed-copy-unused with wrong/packed-copy-used, -copy-of-member and copy-nonconst-from-const; silent/implicit-copy-nonconst.
 
+**A copy that is there but not to be used** (cpp-implicit-copies-2-1224; built as recommended, not ruled by the user; the code generator). An
+implicit copy or move of a class with a member or base whose own is deleted, private or, for a member, protected is deleted
+([class.copy.ctor]/10). So such a class whose move is trivial is passed in registers, as clang++ and g++ pass it: it had gone by address, and
+an object file of theirs read other values. `__is_constructible(P, const P &)` of a private defaulted copy is false, a requirement's `T(t);`
+too, and also when only the temporary's destructor is private or deleted ([class.temporary]/4). `__is_trivially_constructible(T, T &)` is
+false where a constructor template is the better match. A class with a deleted destructor that is not virtual is trivially copyable, as for
+both compilers, though [class.prop]/1 asks for one not deleted. Rows silent/abi-deleted-copy, implicit-access, requirement-temporary,
+deleted-destructor-traits, private-destructor. A requirement asks for the destructor of a by-value parameter too (`g(t)`), and a member
+or base whose destructor is private but defaulted leaves a class trivial, though its default constructor is deleted, as for both compilers.
+A move calls what overload resolution chooses for each base, member and array element (cpp-implicit-move-1224): of a class that declares
+`X(const X &)` and `template <class T> X(T &&)` alone, the template's specialization, so the owner's move is not trivial and its class is
+passed by address; the same for operator=, and for the copy of a mutable member. A union with such
+a member has its move deleted and ignored, so its copy stands, trivial, and it is passed in a register. Row silent/template-move.
+An implicit or defaulted move that is defined as deleted, a base's or member's being deleted, inaccessible or a variant's not trivial, is no
+candidate: the class is copied and passed as its copy says. A move assignment is trivial by each member's own, at any depth. Row silent/deleted-move.
+So is one for which a member's deleted constructor or assignment template is the better match, `template <class T> X(T &&) = delete;`: row
+silent/deleted-move-template.
+
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
 rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an
@@ -37939,8 +38215,19 @@ initializer reaches `__builtin_is_constant_evaluated()` or `if consteval`, in it
 answer at run time is not the constant evaluation's (review CT3, row constexpr-consteval-refused). Limits: a unit's own
 `__attribute__((constructor(N)))` or init_priority at 100 or under, both reserved to the implementation, may still run
 before such a variable is initialized; a call through a pointer or a virtual call is not followed in looking for
-`if consteval`; and a constinit variable whose initializer is not folded is initialized at run time in its place in the
-order, not first.
+`if consteval`. (A constinit variable whose initializer is not folded was initialized at run time in its place in the order; since
+cpp-loud-1224 it is refused by name, §51.)
+
+**A variable nobody names is made when it does something** (cpp-loud-1224 and cpp-inline-vars-1224, one mechanism; `inline-vars-run.cpp`, `inline-vars-effects.cpp`,
+silent/header-vars, silent/two-units-vars). An inline variable, a static data member declared inline, and a variable a header defines were defined only
+when a function that is generated names them, so a registration, `static inline Reg r{"name"};`, did not run, without a word. Each is analyzed (template.ae
+`pending`), so what its initialization uses is used, and the module leaves out those written as constants that nothing names. A constexpr variable and a
+template's instance or a member of one stay out until used ([temp.inst]/3); an explicit specialization, of a variable template too, is a definition of its
+own. An initializer we refuse refuses the program, and so does a header's variable we cannot declare at all (silent/dropped-variable: `static auto [a, b] =
+f();`, a structured binding of namespace scope, is not built), whose initialization would be lost with it; built, not ruled. A thread-local variable runs with
+the first use of any of its unit whose initialization runs, inline ones too, each once a thread behind a thread-local guard; it is defined when the unit
+defines another. A static data member's place is its definition's, a header's too: `int S::d = f(4);` runs after S's inline members. The order is g++'s, the
+declarations'; clang runs the inline variables ahead of the ordered ones, which [basic.start.dynamic] allows.
 
 **Two more of the review's findings** (cpp-concepts-table-1223, review CT1 and CT2; built as recommended, not ruled by the
 user). A zero array bound formed while a function template's signature is substituted is a deduction failure in the code

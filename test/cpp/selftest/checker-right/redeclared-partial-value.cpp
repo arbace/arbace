@@ -1,0 +1,1 @@
+struct S { int d; int c() const { return 1; } int m() { return 2; } }; template <auto M> struct mo { }; template <class R, class C, R (C::*M)() const> struct mo<M> { int l; }; template <class R, class C, R (C::*M)()> struct mo<M> { int m; }; int main() { return sizeof(mo<&S::m>) + sizeof(mo<&S::c>) - 8; }

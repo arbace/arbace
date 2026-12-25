@@ -1,0 +1,1 @@
+template <class T, class U> auto g(T t, U u) -> decltype(t.v); template <class U, class T> auto g(U t, T u) -> decltype(u.v) { return u.v; } struct V { int v; }; int main() { return g(V{9}, V{1}); } // error: ambiguous

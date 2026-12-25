@@ -1,0 +1,1 @@
+template <class T, class G = int> struct D { int f(); }; template <class T> struct D<T *, int> { int k; int f(); struct I { int h(); }; }; template <class T> int D<T *, int>::f() { return kk; } int main() { } // error: undeclared identifier 'kk'

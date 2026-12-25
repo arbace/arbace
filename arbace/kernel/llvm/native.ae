@@ -9,7 +9,7 @@
   program and the small std of the fixtures); a MUTANT (units) is a control of arbace.kernel.native emit's by its keyword
   (bits-smear), the module's own functions emitted with it into nodes/ID.MUTANT.img, every other function the evaluator's; or
   emit:NAME[+NAME...], the module's direct emission with those of emit/*rust-mutants*, its unit nodes/ID.mutant.core; or
-  link:swap=A=B, link:no-ctors, link:eh=MUTANT, link:c-name-1 (*link-mutant*), its unit and image nodes/ID.swap.core and .img (no-ctors, eh).
+  link:swap=A=B, link:no-ctors, link:eh=MUTANT, link:c-name-1 (*link-mutant*), its unit and image nodes/ID.swap.core and .img (no-ctors, eh, and link:eh=eh-X's own name).
 
   -main units ROOT WORK LIST THREADS ISA [KIND=UNITS,...]
         KIND cxx or rust, UNITS the runtime's units of IR (UNIT PATH a line): a module that names it is linked with it.
@@ -25,6 +25,7 @@
         step), call (a call with no native path, WHY its construct: arbace.kernel.native.census) or cut"
   (:require [arbace.kernel :as k]
             [arbace.kernel.c :as c]
+            [arbace.cpp.lower :as lower]
             [arbace.kernel.llvm.emit :as emit]
             [arbace.kernel.llvm.rtlib :as rtlib]
             [arbace.kernel.native :as n]
@@ -123,10 +124,10 @@
   (try
     (let [mods (mapv read-forms paths)
           eh (boolean (some emit/unwinds? mods))
-          emitted (fn [all] (binding [emit/*personalities* (conj emit/*personalities* "rust_eh_personality") emit/*eh-dyn* (boolean (seq rts))
-                                      emit/*unwind-all* all emit/*eh-mutant* (:eh *link-mutant*)]
+          emitted (fn [all cxx] (binding [emit/*personalities* (conj emit/*personalities* "rust_eh_personality") emit/*eh-dyn* (boolean (seq rts))
+                                      emit/*unwind-all* all lower/*cxx-link* cxx emit/*eh-mutant* (:eh *link-mutant*)]
                               (mapv emit/emit-module mods)))
-          frs (emitted false)
+          frs (emitted false (boolean (some #(some #{'g/__gxx_personality_v0} (tree-seq coll? seq %)) mods)))
           {:keys [lib]} ctx
           [layer-frag layer-defs layer-refs] (map ctx (if eh [:eh-layer-frag :eh-layer-defs :eh-layer-refs] [:layer-frag :layer-defs :layer-refs]))
           names (map frag-names frs)
@@ -142,7 +143,7 @@
           own (set (for [fr frs :let [nms (into {} (:fns fr))] c (:fcands fr) :when (:item c)] (or (get nms (:k c)) (str (:k c)))))]
       (if rt
         ;; with a runtime an exception may pass through a module that has no landing pad: its calls tested too
-        (let [r (runtime-link ctx @rt (if (every? emit/unwinds? mods) frs (emitted true)))] (assoc r :nodes (norm-objs (:nodes r)) :own own :left (:undefined r) :rt kind))
+        (let [r (runtime-link ctx @rt (if (every? emit/unwinds? mods) frs (emitted true (= :cxx kind))))] (assoc r :nodes (norm-objs (:nodes r)) :own own :left (:undefined r) :rt kind))
         {:nodes (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
                             (into (conj (if bare (mapv #(dissoc % :cdtors) frs) frs) layer-frag) (when-not bare (map #(lib-fragment lib %) srcs))) :libc-start (not bare)))
          :own own :left left :srcs srcs}))
@@ -209,12 +210,13 @@
             (cond
               (str/starts-with? m "link:")
               (let [[what a b] (str/split (subs m 5) #"=")
+                    label (if (and a (str/starts-with? a "eh-")) a what) ; (the search phase's mutants: a unit has several)
                     {:keys [refused nodes left]} (binding [*link-mutant* (case what "swap" {:swap [a b]} "no-ctors" {:no-ctors true} "eh" {:eh (keyword a)} "c-name-1" {:c-name-1 true})]
                                                    (module-link ctx paths false rts))]
                 (when (or refused (seq left)) (throw (ex-info (str "the control " m ": " (or refused (left-class left))) {})))
                 (let [t (flat-text nodes id)]
-                  (spit (str f "." what ".core") t)
-                  (spit (str f "." what ".img") (first (n/emit-unit (c/read-flat t))))))
+                  (spit (str f "." label ".core") t)
+                  (spit (str f "." label ".img") (first (n/emit-unit (c/read-flat t))))))
               (str/starts-with? m "emit:")
               (binding [emit/*rust-mutants* (set (map keyword (str/split (subs m 5) #"\+")))]
                 (spit (str f ".mutant.core") (flat-text (:nodes (module-link ctx paths false rts)) id)))
