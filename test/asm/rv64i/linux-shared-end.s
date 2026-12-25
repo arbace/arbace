@@ -2,7 +2,7 @@
 # and no munmap. The program starts itself again (clone CLONE_VM|CLONE_VFORK, execve) with a letter: e maps the file, closes it, stores a byte at
 # 0 and exits; s stores one at 1 and dies of SIGSEGV; x stores one at 2 and execs itself with r, which reads it from the file and stores another
 # over it. The parent waits for each and reads the file. The exit status 0, or the number of the failing step (a child's own steps from 40). Its control
-# (linux_programs.bash) runs it with EMU_INJECT=eio, no byte of a mapping written: the first child must end by SIGBUS, step 4.
+# (linux_programs.bash) runs it with EMU_INJECT=private, the file mapped MAP_PRIVATE: the first child's byte is not in the file, step 5.
 # exit: 0
 	.text
 	.globl	_start

@@ -243,6 +243,8 @@
       (let [(values fin sig r) (.Fetch c pc)]
         (when (== fin nil)
           (set! (.-FaultAddr c) pc)
+          (when (and (== r ":fetch") (.Bus (.-AS c) pc false))
+            (set! (values sig r) (values SIGBUS ":bus-fetch")))
           (.raise c sig r)
           (.signalled c pc true)
           (return (not (.-Done c))))
@@ -268,8 +270,7 @@
 
 
 
-^{:go/end 272} (go/method Run "Run executes until the process ends (AR19: its threads run in turn; another thread's end of the process raised\nwhere the main thread waits is taken here; AR23: then the kernel's End, the shared file mappings written back).\n" [^{:tag (* CPU)} c]
-  (defer (.end c))
+^{:go/end 272} (go/method Run "Run executes until the process ends (AR19: its threads run in turn; another thread's end of the process raised\nwhere the main thread waits is taken here).\n" [^{:tag (* CPU)} c]
   (defer (^{:go/end 271} (fn []
         (when [r (recover)] (!= r nil)
           (.ended c r)))))
@@ -277,13 +278,6 @@
   (.run c))
 
 
-
-
-(go/method end "end is the kernel's End: bytes that did not reach their file end the process by SIGBUS, or are said beside the signal that ended it.\n" [^{:tag (* CPU)} c]
-  (when [lost (.End (.-K c))] (!= lost "")
-    (if (== (.-Signal c) 0)
-      (.raise c SIGBUS lost)
-      (set! (.-Reason c) + (+ "; " lost)))))
 
 
 ^{:go/breaks [6] :go/end 282} (go/method RunToSys "RunToSys executes until a system call has been made (true) or the process ended (false).\n" ^bool [^{:tag (* CPU)} c]
@@ -328,12 +322,19 @@
 ;; memory
 
 ^{:go/end 320} (go/method segv [^{:tag (* CPU)} c ^uint64 addr]
+  (.memFault c addr false))
+
+
+(go/method memFault "memFault is an access's fault at addr: SIGSEGV, or SIGBUS past the end of the file mapped there (emu-host-map-1225).\n" [^{:tag (* CPU)} c ^uint64 addr ^bool write]
   (set! (values (.-FaultAddr c) (.-faultISS c)) (values addr 0))
+  (when (.Bus (.-AS c) addr write)
+    (.raise c SIGBUS (fmt/Sprintf ":bus %#x" addr))
+    (return))
   (.raise c SIGSEGV (fmt/Sprintf ":segv %#x" addr)))
 
 
 ^{:go/end 326} (go/method segvW "segvW is segv for a write (the ESR's WnR; AR20)\n" [^{:tag (* CPU)} c ^uint64 addr]
-  (.segv c addr)
+  (.memFault c addr true)
   (set! (.-faultISS c) 0x40))
 
 

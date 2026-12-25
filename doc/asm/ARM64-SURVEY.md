@@ -2938,6 +2938,27 @@ writing: x86i, a64i and rv64i wrote nothing back, and said nothing. ARS93 (a) st
   killed from outside loses those since the last write-back. Since queue 550 crt has a road that would end all three: the host's own mapping
   of the file (`Mem.MapFile`, C's roads), which was no option when ARS93 was ruled. Not taken here: it is the user's to reopen.
 
+## As built: emu-host-map-1225 (2026-12-25; branch `emu-host-map-1225`, from `crt-sigchld-2-1225`): a shared mapping is the file
+
+The user's ruling of 2026-12-25 changes ARS93 (a): in x86i, a64i and rv64i a MAP_SHARED mapping of a file is the host's own shared mapping,
+crt's (`Mem.MapFile`), at the address emu's kernel chooses (`Kernel.hostMap`). The copy, its write-back at msync, munmap, execve and the end, and
+crt's `Again` and `WriteBack` are gone.
+
+- **What it cures**: a store followed by a truncation, shorter then longer, came back; a store followed by a write(2) over it was put over the
+  write's bytes; two mappings of a file did not show each other's stores; a run killed from outside lost them. Before, `linux-host-map.s` failed
+  at its step 5 on the three machines; a program of 72 lines of the same kind differed from the CPU in 27, now in none.
+- **Past the file's end** a load, a store or a fetch raises SIGBUS, `BUS_ADRERR` with the address (a64: ESR's translation fault of level 3),
+  asked of crt at the fault (`AS.Bus`, `Mem.PastFile`): the TLB keeps no entry of such a page, and one the file has grown to is there again. A
+  system call's buffer there is EFAULT. mprotect to writable asks the host (`Mem.MayWrite`): EACCES for a descriptor not open for writing.
+- x86i's SIGSEGV on a mapped page of PROT_NONE has si_code SEGV_ACCERR, as the CPU's (it said SEGV_MAPERR).
+- **The lockstep** runs both machines, so a store of each into the one file would be made twice: there the emulator keeps a copy, refreshed from
+  the CPU's after the calls that change a file (`Kernel.Apart`), and the output says how many mappings were so and that they are not judged. A
+  program whose header states `# lockstep: none (WHY)` has no lockstep row.
+- **Programs**: `linux-host-map.s` of each machine (a64i's and rv64i's with a child that stores and is killed), its control EMU_INJECT=private
+  (the mapping made MAP_PRIVATE: step 7), which took the place of `eio`'s in linux-shared-end.s (step 5).
+- **Left** (doc/core/LIMITS.md): another process that shortens the file ends the run by Go's fault, as crt's; atomic instructions of two
+  processes on one mapping are not atomic between them, and a futex is not woken by another process.
+
 ## As built: queue 311 (2026-11-15; branch `311-asm-emu-uname-mmap-signals`, from eb933b551; review 306's findings 5-7, the Mac VM)
 
 - **uname** (F5): crt's Sys has a `Machine` (uname's machine field; empty: `x86_64`), which `emu.NewKernelA64` sets to `aarch64`.

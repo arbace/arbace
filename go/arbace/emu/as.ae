@@ -72,6 +72,12 @@
     (aset (.-tlb a) i (lit tlbEntry))))
 
 
+(go/method Bus "Bus is whether the fault at addr, a write's or not, is a page past the end of the file mapped there, which the mapping's protection
+allows: SIGBUS, BUS_ADRERR, where every other is SIGSEGV (emu-host-map-1225).
+" ^bool [^{:tag (* AS)} a ^uint64 addr ^bool write]
+  (.PastFile (.-M a) addr write))
+
+
 (go/method Sync "Sync empties the TLB when crt's slabs changed since it was last emptied (crt's Gen: a system call passed on to crt that\nmapped, unmapped or protected; emu-protect-1223), so that its answers stay crt's.\n" [^{:tag (* AS)} a]
   (when (!= (.-mgen a) (.-Gen (.-M a)))
     (.flush a)))
@@ -262,6 +268,8 @@
 
 ^{:go/end 223} (go/method Allow "Allow makes [base, base+size) (page-aligned) the machine's over the bytes M already holds there, nothing reserved or\nzeroed, their permissions M's slabs' (queue 522c: ci's machine-code calls, cix86, over ci's own memory: a page M has no slab for\nstays unmapped to the machine; emu-protect-1223: crt's protection, read-only data read-only, what the C program protected so);\nthe decoded instructions there dropped and the TLB flushed (M's slabs may have moved since).\n" [^{:tag (* AS)} a ^uint64 base ^uint64 size]
   (range [_ p (.codeIn a base (+ base size))]
+    (when (!= (.-OnCode a) nil) ; what lay there may have been code (hostMap's MAP_FIXED)
+      ((.-OnCode a) p))
     (delete (.-code a) p))
   (.set a base (+ base size))
   (.flush a))
@@ -317,6 +325,10 @@
 
 (go/method fill "fill makes e the TLB entry of the page p from crt's slab (slab: its bytes and its permissions), nil when unmapped.\n" ^{:tag (* tlbEntry)} [^{:tag (* AS)} a ^uint64 p ^{:tag (* tlbEntry)} e]
   (let [(values s pr) (.slab a p)]
+    (when (and (!= s nil) (.-Bus s)) ; past its file's end, unless the file has the page by now: no entry kept, each access looks (emu-host-map-1225)
+      (when (.PastFile (.-M a) p false)
+        (return nil))
+      (set! (values s pr) (.slab a p)))
     (when (== s nil)
       (return nil))
 
