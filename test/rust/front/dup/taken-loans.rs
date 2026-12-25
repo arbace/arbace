@@ -16,4 +16,6 @@ fn o2(k: String) { i2(move |b| Box::new(&k)); } //~ codeless
 fn o3(k: String) { i3(&move |b| Box::new(&k)); } //~ codeless
 fn o4(k: String) { i4(move |b| Box::new(&k)); } //~ codeless
 fn o5(k: String) { i1(move |b| Box::new(k.split(','))); } //~ codeless
+fn i5<'a, F>(f: F) where F: Fn(&str) -> Box<dyn Debug + 'a> {}
+fn o6<'a>(k: &'a str) { i5::<'a, _>(|s| Box::new(s)); } //~ codeless
 fn main() {}

@@ -66,4 +66,10 @@ fn p5() { e9(|b| or(b, || b)); }
 fn p6<'y>(b: &'y str) -> (&'y str, Box<dyn FnOnce() -> &'y str + 'y>) { or(b, || b) }
 fn p7() { n9(|_, mut b| { let r = b; b = "z"; (r, Box::new(move || b)) }); n6(|a, b| { let k = b; let g = || k; g() }); n6(|a, b| { let g = |n: usize| &b[n..]; g(a.len()) }); }
 }
+mod d { use std::fmt::Debug;
+fn v1(f: impl FnMut(&str, &dyn Debug)) {} fn v2(f: &mut dyn FnMut(&str, &dyn Debug)) {} fn v3<F>(f: F) where F: FnMut(&str, &mut dyn FnMut(&str)) {}
+fn v5(f: impl for<'x> Fn(&'x dyn Debug) -> &'x dyn Debug) {} fn v6(f: impl for<'x> Fn(&'x (dyn Debug + 'x)) -> Box<dyn Debug + 'x>) {} fn v7(f: impl for<'x> Fn(&'x (dyn Debug + 'static)) -> &'x (dyn Debug + 'static)) {}
+fn x1<'k>(k: &'k str) { let mut l = vec![k]; let mut n = vec![]; v1(|s, d| { l.push(k); n.push(format!("{s}{d:?}")) }); v2(&mut |s, d| l.push(&k[s.len()..])); v3(|s, g| { g(s); g(k) }); }
+fn x5() { v5(|d| d); v6(|d| Box::new(d)); v7(|d| d); }
+}
 fn main() {}

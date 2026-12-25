@@ -19,4 +19,13 @@ fn w4() { i4(|b| { let v = b.to_vec(); Box::new(v.iter()) }); } //~ E0515
 fn w5() { i7(|b| { let s = b.to_string(); (b, Box::new(s.lines())) }); } //~ E0515
 fn w6() { j3(|b| Box::new(b)); } //~ codeless
 fn w7() { j6(|v| { let mut n = 0; Box::new(|i| n = i) }); } //~ E0373
+// (a29f's) `&dyn Tr` among the parameters: its object's bound is the reference's lifetime, so the signature is known
+fn v1(f: impl FnMut(&str, &dyn Debug)) {}
+fn v2(f: &mut dyn FnMut(&str, &dyn Debug)) {}
+fn v3<F>(f: F) where F: FnMut(&str, &mut dyn FnMut(&str)) {}
+fn v4<'a>(f: Box<dyn FnMut(&str, &dyn Debug) + 'a>) {}
+fn x1(k: &str) { let mut l = vec![k]; v1(|s, _| l.push(s)); } //~ E0521
+fn x2(k: &str) { let mut l = vec![k]; v2(&mut |s, _| l.push(s)); } //~ E0521
+fn x3(k: &str) { let mut l = vec![k]; v3(|s, _| l.push(s)); } //~ E0521
+fn x4(k: &str) { let mut l = vec![k]; v4(Box::new(|s, _| l.push(s))); } //~ E0521
 fn main() {}
