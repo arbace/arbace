@@ -32,4 +32,5 @@ console.warn("to stderr", 1);
 console.error({ k: "v" });
 console.log("after");
 console.log();
-console.log("%d %d %d", 1e21, 5e-7, NaN);
+// %d below 1e-6 or from 1e21 is Bun's ConsoleObject.rs (bun a7733435, src/jsc/ConsoleObject.rs 2462-2478): times or over 10 to one digit, floored
+console.log("%d %d %d %d %d %d", 1e21, 5e-7, 5e-324, -8.5e-12, 1.5e300, NaN);
