@@ -1670,7 +1670,7 @@
       (fail :type "using typedef-name '" (str/replace (str (nth f 2)) "/" "::") "' after 'enum' (it does not name an enumeration)")))
   t)
 
-(declare resolve-type-form cx-ondemand-complete!)
+(declare resolve-type-form cx-ondemand-complete! cx-needed!)
 
 (defn- cx-scope-qualifier-type
   "A qualified type name's nested-name-specifier `q` resolved; cpp-read-tail3 (the checker): one naming a class template's
@@ -1833,7 +1833,7 @@
                           (do (when-not (:cx-sinit v) (cx-static-ice-use! (:id e)))
                               (:cx-bad (var* (:id e)))))))))))
 
-(declare resolve-type-form cx-ondemand-complete!)
+(declare resolve-type-form cx-ondemand-complete! cx-needed!)
 
 (defn cx-runtime-bound?
   "queue 570: the array bound's form `b` (a name, a qualified name, or (cpp/text s), as the type parser keeps it) surely is no
@@ -2279,6 +2279,7 @@
                     ;; (a qualified name: the class's members and its bases', dependent ones in the pattern too,
                     ;; [class.member.lookup]; G5: move_iterator<It>::iterator_category from __move_iter_cat)
                     (let [_ (cx-ondemand-complete! (:id (abi/unq t))) ; (cpp-last-i: [temp.inst]/4)
+                          _ (cx-needed! (:id (abi/unq t)))
                           es0 (seq (map second (class-lookup (:id (abi/unq t)) (name p) false)))
                           ;; (cpp-sema-tmpl, the checker: [temp.res.general]/4 with [class.member.lookup]/? and [basic.scope.hiding]/2,
                           ;; a typename-specifier's last name looked up as a qualified name: a class's data member, function or
@@ -2920,6 +2921,21 @@
     (when-let [as (:explicitTemplateArgs n)] (str nm "<" (str/join ", " as) ">"))
     (let [t (node-text n)] (when (and t (str/includes? t "<")) t))))
 
+(def ^:dynamic *cx-needing*
+  "cx2-assert-1225, the checker's: the class template's specialization whose implicit member function is analyzed (the analysis makes them all,
+  [class.default.ctor]/4 one that is used), or nil."
+  nil)
+
+(defn- cx-needed!
+  "cx2-assert-1225 (the checker): the definition of the class `id` is needed here, :cx-needed, read of an implicit instantiation (sassert-needed?);
+  not by its own members, while it is being defined; by an implicit member function of a specialization, *cx-needing*, when that one is needed
+  (:cx-needed-by)."
+  [id]
+  (when (and id (checking?))
+    (let [c (abi/cls id) by *cx-needing*]
+      (when (and c (not (:cx-needed c)) (not (:defining c)) (not= id by))
+        (if by (abi/update-cls! id update :cx-needed-by (fnil conj #{}) by) (abi/update-cls! id assoc :cx-needed true))))))
+
 (defn lookup-qualified
   "The entities of a qualified name's last part, its qualifiers looked up from `scope` (the first unqualified)."
   ([scope parts] (lookup-qualified scope parts false))
@@ -2964,6 +2980,7 @@
                        (throw (ex-info (str "codegen: an incomplete class template " (:name c)) {:codegen/refused :template :cx/sure-incomplete (:name c)}))))
                  s2 (cond (= :ns (:e e)) (:scope e)
                           (abi/class? (:ty e)) (do (cx-ondemand-complete! (:id (abi/unq (:ty e)))) ; (cpp-last-i: [temp.inst]/4)
+                                                   (cx-needed! (:id (abi/unq (:ty e))))
                                                    (:scope (abi/cls-of (:ty e))))
                           (abi/enum? (:ty e))
                           ;; (cpp-checker-cond-1224, the checker: before C++11 an enumeration names no scope, [basic.lookup.qual]/1
@@ -8878,6 +8895,19 @@
     ;; operand is a temporary of its value, a99929's c1.C's f18 and f5)
     (:derived-lv :reinterpret-lv) (recur (:e e))
     false))
+(defn- ce-extended-arm?
+  "cx2-assert-1225: whether the glvalue `e` is, by an arm of ?:, the right operand of a comma or an element of an array member, a temporary
+  object or a subobject of one, whose lifetime the reference extends too ([class.temporary]/6.2, /6.8, /6.9), as codegen's extend-roots:
+  `const T &k = b ? static_cast<const T &>(T(2)) : c;`, whose T(2) had ended with the declaration. The arm that ran may be no temporary:
+  the caller extends one of this evaluation's alone."
+  [e]
+  (case (:op e)
+    :cond (or (ce-extended-arm? (:then e)) (ce-extended-arm? (:else e)))
+    :comma (recur (:r e))
+    :field (recur (:obj e))
+    (:base-lv :derived-lv :reinterpret-lv :decay) (recur (:e e))
+    :deref (let [p (:e e)] (and (= :ptradd (:op p)) (ce-extended-arm? (:p p))))
+    (ce-extended-temp? e)))
 
 (defmacro ^:private ce-full-expr
   "The body evaluated as a full-expression: the temporaries it makes die at its end."
@@ -10271,7 +10301,9 @@
                                         ;; temporary's lifetime to the reference's, [class.temporary]/6, `const int& r = S{}.x;`:
                                         ;; its cell kept out of the full-expression's temporaries; not through a call's result)
                                         (when (and *ce-temps* (abi/ref? (:ty v)) (or (and (= :bind (:i init)) (ce-extended-temp? (:e init)))
-                                                                                     (and (or (checking?) *ce-manifest*) (= :bind-temp (:i init))))
+                                                                                     (and (or (checking?) *ce-manifest*) (= :bind-temp (:i init)))
+                                                                                     (and (= :bind (:i init)) (ce-loc? r) (ce-extended-arm? (:e init))
+                                                                                          (some #(identical? (::cell r) %) @*ce-temps*)))
                                                    (ce-loc? r))
                                           (let [c (::cell r)]
                                             (swap! *ce-temps* (fn [ts] (filterv #(not (identical? % c)) ts)))
@@ -15626,6 +15658,7 @@
   ;; type")
   (when-let [c (and (checking?) (cx-incomplete-cls t))]
     (fail :incomplete "invalid use of incomplete type '" (:name c) "'"))
+  (cx-needed! (:id (abi/unq t)))
   (let [id (:id (abi/unq t))]
     (cx-ctor-access! ctx
     (cond
@@ -17992,6 +18025,7 @@
     (when (and (checking?) (#{"+" "-"} o))
       (doseq [t [lt rt] :let [u (abi/unq t)]
               :when (and (abi/ptr? u) (abi/class? (abi/unq (:to u))))
+              :let [_ (cx-needed! (:id (abi/unq (:to u))))]
               :let [c (abi/cls (:id (abi/unq (:to u))))]
               :when (and c (not (:complete c)) (not (:defining c)) (not (:tmpl c)) (not (:header c)))]
         (fail :incomplete "invalid use of incomplete type '" (:name c) "'")))
@@ -18859,6 +18893,7 @@
     ;; partial specialization had been dropped as surely ill-formed, or its operand reported when a macro wrote it)
     (when (and (not cid) (checking?) (dt-dependent? (abi/non-ref (:ty obj)))) (fail :member "member of an operand of a dependent type"))
     (when-not cid (fail :member "member of a non-class"))
+    (cx-needed! cid)
     ;; (cpp-read-tail3: o._ of a class with name-independent members _, cx-name-independent-ambiguous!)
     (cx-name-independent-ambiguous! (or qcid cid) nm)
     (if capf
@@ -19029,7 +19064,9 @@
   nil)
 
 (defn- cx-odr-called! [fid]
-  (when (and *cx-odr-fns* (not *unevaluated*) fid) (swap! *cx-odr-fns* conj fid)))
+  (when (and *cx-odr-fns* (not *unevaluated*) fid)
+    (cx-needed! (:cls (fnd fid)))
+    (swap! *cx-odr-fns* conj fid)))
 
 (defn- xobj-arg
   "The object argument of `f`, whose explicit object parameter is by value: a prvalue initializes the parameter itself ([dcl.init.general]/16.6.1),
@@ -19200,6 +19237,12 @@
   "cpp-s8: the classes associated with the arguments `args`, as a set of ids."
   [args]
   (first (assoc-entities (adl-types args))))
+
+(defn- cx-adl-needed!
+  "cx2-assert-1225 (the checker): an argument-dependent lookup for the arguments `args` instantiates the classes associated with them, whose
+  friends it asks for ([temp.inst]/2; as g++ and clang++): `Never<int> *q; g(q);`."
+  [args]
+  (when (checking?) (run! cx-needed! (adl-classes args))))
 
 (defn- friend-fid!
   "The function that the `i`th friend declaration of the name `nm` in the class `a` declares, or nil. One declared alone, kept with its
@@ -19739,6 +19782,7 @@
                                        (and (#{:block :fn} (:kind sc))
                                             (some #(and (= :fn (:e %)) (not (:cx-using %)) (not (:ucls %))) es))
                                        (recur (:parent sc))))))))
+                 _ (when-not (or no-adl (:qualified callee) (:obj callee) (:cx-paren callee) any-method) (cx-adl-needed! args))
                  cands (concat (let [acls (if (and (checking?) (or no-adl (:qualified callee))) #{} (adl-classes args))] (filter #(friend-visible? acls (fnd %)) own-fns)) tcands (when (and (not (:obj callee)) (not any-method) (not (and (:qualified callee) (not (checking?)))))
                                  (cond->> (if no-adl [] (adl-fns args (or (:name callee) (:name (first ms)))))
                                    (and (checking?) (:qualified callee)) (remove #(:friend-cls (fnd %)))
@@ -20119,6 +20163,7 @@
               (class-lookup cid "operator<=>")))
         ;; (cpp-sema-inst (6): a class scope's ambiguity among its bases' members ([class.member.lookup]/6) is none of it:
         ;; cpp0x/lambda/lambda-template17.C's `+x` in C3 : C1, C2)
+        _ (cx-adl-needed! args)
         found (let [acls (adl-classes args)] (filter #(friend-visible? acls %) (operator-lookup (:scope ctx) o nm)))
         ;; the operator function templates found by lookup and ADL, their specializations deduced from the operands
         ;; (G4: <bits/stl_iterator.h>'s operator- of two __normal_iterators)
@@ -23329,7 +23374,8 @@
     "AddrLabelExpr" (if (checking?) {:op :addr-label :label (:_label n) :ty (abi/ptr abi/void) :cat :pr} (fail :expr "expression AddrLabelExpr"))
     "ImaginaryLiteral" (if (checking?) {:op :imag-lit :ty {:k :complex :of abi/double*} :cat :pr} (fail :expr "expression ImaginaryLiteral"))
     "GNUNullExpr" {:op :int :v 0 :ty abi/long* :cat :pr}
-    "ParenExpr" (analyze ctx (first (kids n)))
+    ;; (cx2-assert-1225: a function's name in parentheses, which no argument-dependent lookup follows, [basic.lookup.argdep]/1: cx-adl-needed!)
+    "ParenExpr" (let [x (analyze ctx (first (kids n)))] (if (and (checking?) (= :fnset (:op x))) (assoc x :cx-paren true) x))
     "DeclRefExpr" (let [x (name-expr ctx n)]
                     ;; (cpp-sema-types, the checker: [class.access]/1-2 with [temp.arg.type], a template-id's type argument in a
                     ;; qualified name's nested-name-specifier names its member types where it appears: `A<B::X>::i` with B's X
@@ -23507,6 +23553,8 @@
                                 (when (or (abi/enum? t) (abi/class? t) (= :nullptr (abi/bn t)) (and (= :bool (abi/bn t)) (or (= o "--") (>= (long *cxx-year*) 17)))
                                           (and *in-requirement* (:c (:ty e))))
                                   (fail :type "wrong type argument to " o))))
+                            ;; (cx2-assert-1225: [expr.pre.incr]/1 with [expr.add]/1, a pointer to a completely-defined object type)
+                            (when (abi/ptr? (abi/unq (:ty e))) (let [t (abi/unq (:to (abi/unq (:ty e))))] (when (abi/class? t) (cx-needed! (:id t)))))
                             {:op :incdec :o o :post (boolean (:isPostfix n)) :e e :ty (if (or (checking?) (:isPostfix n)) (abi/unq (:ty e)) (:ty e)) :cat (if (:isPostfix n) :pr :lv)})
             "!" {:op :not :e (to-bool e) :ty abi/bool* :cat :pr}
             ;; GNU's __real__ and __imag__ of a complex glvalue: the part's glvalue (cpp-s3); of a real operand, the
@@ -24685,7 +24733,8 @@
               (fail :expr "invalid use of non-static member function '" (:name (fnd (first (:fns e)))) "'"))
           ref (abi/ref? t)
           src (if ref e (rv e))
-          _ (when-not (checking?) (dyncast-wellformed! t ref src))
+          ;; (cx2-assert-1225: the checker's in a requirement, where the answer is the constraint's: `requires { dynamic_cast<D *>(b); }` had held)
+          _ (when (or (not (checking?)) *cx-requirement*) (dyncast-wellformed! t ref src))
           sc (if ref (class-id (:ty src)) (class-id (:to (abi/unq (:ty src)))))
           dt (if ref (abi/unq (:to t)) (:to (abi/unq t)))
           dc (class-id dt)]
@@ -25293,7 +25342,7 @@
   ;; (cpp-extern-local-1224, the checker: a block-scope extern declaration defines no variable, [basic.def]/2.3, so none is
   ;; initialized: its reference had been default-initialized, refused as "a non-const reference to a temporary" -- `extern int &zz;`)
   (if (and (checking?) (= "extern" (:storageClass n)) (nil? (init-kid n)) (#{:local :static-local} (:storage (var* id))))
-    nil
+    (do (upd-var! id assoc :cx-block-extern true) nil) ; (cx2-assert-1225: it makes no object, cx-late-sasserts!)
   (let [t (:ty (var* id))
         init (init-kid n)
         ;; (cpp-sema-inst: not a parenthesized pack expansion, which sizes no array: the branch below judges it)
@@ -27757,12 +27806,14 @@
   [fid]
   ;; (cpp-read-tail3: a class template's specialization's default member initializers, its default constructor used,
   ;; cx-nsdmi-check!)
+  ;; (cx2-assert-1225: a specialization's, made whether or not it is used: what it needs, that class's need, cx-needed!)
+  (binding [*cx-needing* (when (checking?) (let [k (:cls (fnd fid))] (when (and k (abi/implicit-inst? k)) k)))]
   (when (checking?)
     (let [f (fnd fid)]
       (when (and f (= :ctor (:kind f)) (empty? (:ps (:ty f))) (:cls f) (:tmpl (abi/cls (:cls f))))
         (cx-nsdmi-check! (:cls f)))))
   (binding [*cx-in-implicit* fid] (analyze-implicit*! fid))
-  (cx-addr-escalation! fid))
+  (cx-addr-escalation! fid)))
 
 (defn- immediate-address
   "CP310 (b): the immediate function whose address the typed expression `e` is (a pointer to it, a pointer to member
@@ -28398,20 +28449,47 @@
   specialization, judged at the end (late-sasserts!)."
   nil)
 
+(def ^:dynamic *cx-late-sasserts*
+  "cx2-assert-1225, the checker's: an atom of [CLASS REFUSAL NODE], the false static_asserts of implicit instantiations, judged at the unit's
+  end (cx-late-sasserts!), or nil."
+  nil)
+
+(defn- sassert-needed?
+  "Whether the definition of the class `cid`, a class template's specialization with a false static_assert, was needed ([temp.inst]/2): its size
+  asked (:sized), a member looked up in it or an object of it made (the checker's :cx-needed), an explicit instantiation, a member function called
+  (`called`, the classes of the functions called), or the same of a class with such a member or base."
+  [called cid]
+  (let [holds (fn [c id] (or (some #(= id (:cls %)) (:bases c))
+                             (some #(= id (:id (loop [t (abi/unq (:ty %))] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))) (remove :static (:fields c)))))]
+    ((fn needed? [id seen]
+       (or (:sized (abi/cls id)) (:cx-needed (abi/cls id)) (:explicit-inst-def (abi/cls id)) (contains? called id)
+           (some #(and (not (seen %)) (needed? % (conj seen id %))) (:cx-needed-by (abi/cls id)))
+           (some (fn [[k c]] (and (not (seen k)) (holds c id) (or (not (abi/implicit-inst? k)) (needed? k (conj seen k))))) @abi/*classes*)))
+     cid #{cid})))
+
+(defn- cx-late-sasserts!
+  "cx2-assert-1225 (the checker): the false static_asserts of implicit instantiations, at the unit's end. The analysis instantiates a class where
+  it is named, [temp.inst]/2 only where its definition is needed: `Never<int> *p;` had been refused. One that is needed is the error it was; the
+  others are named in *unjudged*, no error."
+  []
+  (when-let [late (seq (some-> *cx-late-sasserts* deref))]
+    (let [bare (fn [t] (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))
+          ;; (an object of it: a variable defined, a parameter or a result by value of a function defined)
+          objs (into #{} (keep (fn [t] (when (map? t) (let [u (bare t)] (when (abi/class? u) (:id u))))))
+                     (concat (for [[_ v] @*vars* :when (or (:defined v) (and (:fn v) (not (:cx-block-extern v)) (contains? #{:local :param :static-local} (:storage v)) (:body (fnd (:fn v)))))] (:ty v))
+                             (for [[_ f] @*fns* :when (:body f) t (cons (:ret (:ty f)) (:ps (:ty f)))] t)))]
+      (doseq [[cid e n] late]
+        (if (sassert-needed? objs cid)
+          (*on-refusal* e n)
+          (when (and *unjudged* (not (header-node? n))) (swap! *unjudged* conj [n "false, in a specialization that is only named"])))))))
+
 (defn late-sasserts!
-  "The false static_asserts of class templates' specializations, once the unit is generated: refused where the class's definition was needed,
-  its size asked (:sized), or that of a class with such a member or base, or a member function of it called (`fns`, the functions
-  written). The slice instantiates a specialization where it is named, [temp.inst]/2 only where its definition is needed (`Never<int> *p;` is
-  right): another one is left undecided."
+  "The false static_asserts of class templates' implicit instantiations, once the unit is generated: refused where the class's definition was needed
+  (sassert-needed?; `fns`, the functions written, the called ones). The slice instantiates a specialization where it is named, [temp.inst]/2 only
+  where its definition is needed (`Never<int> *p;` is right): another one is left undecided."
   [fns]
-  (doseq [[cid m entry] (:late (some-> *sasserts* deref))
-          :let [called (set (keep #(:cls (fnd %)) (filter integer? fns)))
-                holds (fn [c id] (or (some #(= id (:cls %)) (:bases c))
-                                     (some #(= id (:id (loop [t (abi/unq (:ty %))] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))) (remove :static (:fields c)))))
-                needed? (fn needed? [id seen]
-                          (or (:sized (abi/cls id)) (:explicit-inst-def (abi/cls id)) (contains? called id)
-                              (some (fn [[k c]] (and (not (seen k)) (holds c id) (or (not (abi/of-template? k)) (needed? k (conj seen k))))) @abi/*classes*)))]]
-    (if (needed? cid #{cid}) (fail :sassert m)
+  (doseq [[cid m entry] (:late (some-> *sasserts* deref))]
+    (if (sassert-needed? (into #{} (keep #(:cls (fnd %))) (filter integer? fns)) cid) (fail :sassert m)
         (swap! *sasserts* update :open (fnil conj []) (assoc entry 2 "false, in a specialization that may be only named")))))
 
 (defn- dependent-instance?
@@ -28479,7 +28557,8 @@
             @d (open! "a constraint of its condition is judged with a doubt")
             :else (let [m (str "static assertion failed" (when-let [m (msg)] (str ": " m))) cid (:cls ctx)]
                     (when *at* (reset! *at* n))
-                    (if (and *sasserts* cid (abi/of-template? cid))
+                    ;; (cx2-assert-1225: an explicit specialization's at once: nothing instantiates it, and a false one had been left undecided)
+                    (if (and *sasserts* cid (abi/implicit-inst? cid))
                       (do (abi/update-cls! cid assoc :late-sassert true)
                           (swap! *sasserts* update :late (fnil conj []) [cid m (entry nil)]) nil)
                       (fail :sassert m)))))))
@@ -29008,7 +29087,8 @@ protected:
             *cx-consteval-unit* (boolean (and (checking?) (re-find #"\bconsteval\b" src)))
             *cx-auto-decls* (atom {})
             *cx-odr-fns* (when (checking?) (atom #{}))
-            *cx-odr-vars* (when (checking?) (atom #{}))]
+            *cx-odr-vars* (when (checking?) (atom #{}))
+            *cx-late-sasserts* (when (checking?) (atom []))]
     (do
       ((or (:wrap @hooks) (fn [f] (f)))
        (fn []
@@ -29208,6 +29288,10 @@ protected:
                                             (cond (not (or (:codegen/refused (ex-data e))
                                                            (and *cx-dropped* (cx-recoverable? e) (some-> (:node id) header-node? not))))
                                                   (throw e)
+                                                  ;; (cx2-assert-1225: an implicit instantiation's, at the unit's end)
+                                                  (and (:member id) *cx-late-sasserts* (= "codegen: static assertion failed" (.getMessage e))
+                                                       (abi/implicit-inst? (:cls (:scope id))))
+                                                  (swap! *cx-late-sasserts* conj [(:cls (:scope id)) e (or (:cx/node (ex-data e)) (some-> *at* deref))])
                                                   ;; (a member's: its failure alone, any other refusal the slice's)
                                                   ;; (cpp-read-tail: but a reinterpret_cast's, no constant expression whatever the class's
                                                   ;; completeness, cpp0x/ptrmem-cst1.C)
@@ -29266,6 +29350,7 @@ protected:
              (doseq [[cid c] (sort-by key @abi/*classes*)
                      :when (and (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (some (comp map? :init) (:fields c)))]
                (cx-nsdmi-check! cid))
+             (cx-late-sasserts!)
              ;; (cpp-sema-rest4, the checker: [cmp.categories.pre]/1, a comparison category type used without <compare> -- "even an
              ;; implicit use in which the type is not named (e.g., via the auto specifier in a defaulted three-way comparison ...)" --
              ;; is ill-formed: a main-file class's member operator<=> defaulted with the declared return type auto, its subobjects
