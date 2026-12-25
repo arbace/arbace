@@ -1,0 +1,8 @@
+// Copies, moves, assignments and constructors that their requires-clauses drop are declared all the same: no implicit one in their place, and no aggregate.
+extern "C" int printf(const char *, ...); template <class T> concept C1 = sizeof(T) > 1000;
+template <int I> struct A { int i; int j; A(int) requires (I == 1) : i(9), j(9) {} }; template <int I> struct Cp { int i; Cp(int i) : i(i) {} Cp(const Cp &o) requires (I == 1) : i(o.i + 1) {} Cp(const Cp &o, int k = 5) requires (I == 0) : i(o.i + k) {} };
+template <int I> struct As { int i; As &operator=(const As &o) requires (I == 1) { i = o.i + 1; return *this; } As &operator=(const As &o) requires (I == 0) { i = o.i + 2; return *this; } }; template <int I> struct M { int i; M(int i) : i(i) {} M(const M &) requires (I == 1) = default; M(M &&o) requires (I == 0) : i(o.i + 7) {} };
+template <class T> void f(const char *n) { printf("%s %d%d%d%d%d|", n, __is_aggregate(T), __is_constructible(T, const T &), __is_constructible(T, T &&), __is_assignable(T &, const T &), __is_assignable(T &, T &&)); }
+template <class T> struct Mb { T t; };
+int main() { Cp<0> a(1), b(a); Cp<1> c(1), d(c); printf("%d %d|", b.i, d.i); As<0> e{1}, g{2}; e = g; As<1> h{1}, k{2}; h = k; printf("%d %d|", e.i, h.i); M<0> m(1); M<0> n(static_cast<M<0> &&>(m)); M<1> o(1), p(static_cast<M<1> &&>(o)); printf("%d %d\n", n.i, p.i);
+  f<A<0>>("A0"); f<A<1>>("A1"); f<Cp<0>>("Cp0"); f<Cp<1>>("Cp1"); f<As<0>>("As0"); f<As<1>>("As1"); f<As<2>>("As2"); f<M<0>>("M0"); f<M<1>>("M1"); f<M<2>>("M2"); f<Cp<2>>("Cp2"); f<Mb<M<1>>>("MbM1"); f<Mb<M<2>>>("MbM2"); f<Mb<Cp<2>>>("MbCp2"); printf("\n"); }
