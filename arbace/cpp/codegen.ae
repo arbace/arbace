@@ -1086,14 +1086,18 @@
 
 (defn- dtor-nothrow?
   "Whether the destructor `f` throws nothing. Since C++11 one without noexcept(false) ([except.spec]/8: a destructor's is
-  noexcept unless it says otherwise, or a subobject's is potentially-throwing; the slice takes the first). queue 382: before
+  noexcept unless it says otherwise, or a subobject's is potentially-throwing: sema's dtor-nx?). queue 382: before
   C++11 a declared destructor without a throw() may throw, and an implicit or defaulted one allows what its subobjects'
   destructors allow (C++03 [except.spec]/13), as clang computes it: gnu++98's COW basic_string's ~basic_string()
   _GLIBCXX_NOEXCEPT (empty) and numpunct<char>::~numpunct() unwind, their cleanups' calls under a terminate pad."
   [f]
   (cond
     (:noexcept-false f) false
-    (>= (long sema/*cxx-year*) 11) true
+    ;; (cpp-vector-order-1225, acd00's reading: its specifier's value, `~Hold() noexcept(noexcept(t.~T()))`, else its subobjects' destructors,
+    ;; [except.spec]/8: an exception out of a member's noexcept(false) destructor had ended the program)
+    (>= (long sema/*cxx-year*) 11)
+    (let [v (get-in @*top* [:dtor-nx (:id f)])]
+      (if (some? v) v (let [v (boolean (sema/dtor-nx? f))] (swap! *top* assoc-in [:dtor-nx (:id f)] v) v)))
     (contains? (:nothrow-inferred @*top*) (:id f)) true
     (or (:implicit f) (:defaulted f))
     (let [c (abi/cls (:cls f))
@@ -3854,7 +3858,7 @@
             vttp (when vtt? (let [p (nth pnames @k)] (swap! k inc) p))]
         (swap! *f* assoc :sret sret :vtt vttp)
         ;; (cpp-vector-order-1225: a body whose noexcept-specifier was not evaluated: whether an exception leaves it or ends the program)
-        (when (:nx-doubt f) (fail :noexcept "the noexcept-specifier of " (:name f) " not evaluated, " (:nx-doubt f)))
+        (when (:nx-doubt (sema/settle-noexcept! f)) (fail :noexcept "the noexcept-specifier of " (:name f) " not evaluated, " (:nx-doubt f)))
         (when (nothrow-fn? f) (push-cleanup! (if (and (:dynamic-none f) (< (long sema/*cxx-year*) 17)) {:filter true} {:terminate true})))
         (when this
           (let [s (alloca! 'ptr 8)]

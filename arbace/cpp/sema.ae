@@ -30,7 +30,7 @@
 ;; {var value}, analysis-state's).
 (def hooks (atom {}))
 (declare cx-sure-incomplete-check!)
-(declare surely-not-constant check-jumps!)
+(declare nx-typed surely-not-constant check-jumps!)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; State
@@ -1601,7 +1601,7 @@
         ;; (cpp-s14: a function's name, an overload set of one function and no template: the function's type
         ;; ([dcl.type.decltype]/1.3, [over.over]/1's set of one: `decltype(f)`, <refwrap.h>'s users); several, ill-formed)
         (and (= :fnset (:op x)) (not (:obj x)) (empty? (:tmpls x)) (= 1 (count (distinct (:fns x)))))
-        (let [f (fnd (first (:fns x)))]
+        (let [f (fnd (nx-typed (first (:fns x))))]
           ;; (cpp-requires-1224, the code generator: in parentheses no id-expression, [dcl.type.decltype]/1.5: an lvalue's type, `void (&)()`)
           (if (and (not (checking?)) (= "ParenExpr" (:kind n)) (or (not (:cls f)) (:static f)))
             (abi/lref (cond-> (:ty f) (and (:noexcept f) (>= (long *cxx-year*) 17)) (assoc :nx true)))
@@ -2644,16 +2644,35 @@
              (when (= :ctad (:codegen/refused (ex-data e)))
                {:ty {:k :dep :name "<deduction failed>"} :ctad-error (ex-info (.getMessage e) (assoc (ex-data e) :cx/node n))}))))))
 
+(defn- mask-template-args
+  "cpp-vector-order-1225 (acd00's reading): a function type's text with the template argument lists outside its parentheses blanked, each index
+  kept: `Sel<noexcept(T(dv<T>())), T &&>::t (T &) noexcept`'s own noexcept is the last."
+  ^String [^String qt]
+  (if (neg? (.indexOf qt "<")) qt
+    (let [n (count qt) sb (StringBuilder. qt)]
+      ;; (`d` the parentheses open outside a list, `o` where the list under way begins, `a` the lists open, `p` its parentheses)
+      (loop [i 0 d 0 o nil a 0 p 0]
+        (if (>= i n) (if o qt (str sb))
+          (let [c (.charAt qt i) d (long d) a (long a) p (long p)]
+            (cond (nil? o) (case c (\( \[) (recur (inc i) (inc d) nil 0 0) (\) \]) (recur (inc i) (dec d) nil 0 0)
+                             \< (if (zero? d) (recur (inc i) d i 1 0) (recur (inc i) d nil 0 0)) (recur (inc i) d nil 0 0))
+                  :else (case c (\( \[) (recur (inc i) d o a (inc p)) (\) \]) (recur (inc i) d o a (dec p))
+                          \< (recur (inc i) d o (if (zero? p) (inc a) a) p)
+                          \> (cond (or (pos? p) (= \- (.charAt qt (dec i)))) (recur (inc i) d o a p)
+                                   (> a 1) (recur (inc i) d o (dec a) p)
+                                   :else (do (doseq [j (range (inc (long o)) i)] (.setCharAt sb (int j) \space)) (recur (inc i) d nil 0 0)))
+                          (recur (inc i) d o a p)))))))))
+
 (defn- before-exception-spec
   "cpp-rt-own: a function type's spelling up to its exception specification or trailing return type (`noexcept`, `throw`
   or `->` outside parentheses), where its cv- and ref-qualifiers end: a noexcept's operand holds parentheses and `&&` --
   <span>'s `span(_Range&& __range) noexcept(noexcept(ranges::data(__range)) && noexcept(ranges::size(__range)))` had been
   read as a constructor with the ref-qualifier &&, mangled _ZNOSt4span...C2 (print.cc)."
-  ^String [^String qt]
-  (let [n (count qt)]
+  ^String [^String full]
+  (let [qt (mask-template-args full) n (count qt)]
     (loop [i 0 d 0]
       (if (>= i n)
-        qt
+        full
         (let [c (.charAt qt i)]
           (cond
             (= c \() (recur (inc i) (inc d))
@@ -2664,7 +2683,7 @@
                                                 (let [j (+ i (count w))] (or (>= j n) (not (Character/isJavaIdentifierPart (.charAt qt j)))))))
                            ["noexcept" "throw"]))
                  (or (zero? i) (not (Character/isJavaIdentifierPart (.charAt qt (dec i))))))
-            (subs qt 0 i)
+            (subs full 0 i)
             :else (recur (inc i) d)))))))
 
 (defn- past-nested-name
@@ -2685,7 +2704,7 @@
   `int (*(int) const)(int)`, reduced to them, `() const`; else as it is. The qualifiers there were not seen: a const member function
   returning a reference to an array was none for a const object."
   ^String [^String qt]
-  (let [i (.indexOf qt "(")
+  (let [i (.indexOf (mask-template-args qt) "(")
         e (when (nat-int? i) (loop [j i d 0] (when (< j (count qt)) (let [c (.charAt qt j) d (case c \( (inc d) \) (dec d) d)] (if (zero? d) j (recur (inc j) d))))))
         in (when e (subs qt (inc i) e))
         [_ in] (when e (re-matches #"(?s)\s*[*&](?:[*&\s]|const\b|volatile\b)*(\(.*)" (subs in (past-nested-name in))))]
@@ -3637,6 +3656,7 @@
   (let [doubt *nx-doubt*]
   (binding [*nx-strict* (if (identical? ::own *nx-strict*) ::own false) *nx-doubt* nil *judging-nx* true]
   (let [qt (own-declarator (or qt "")) ; (cpp-right-1225: `int (*a() const noexcept)(int)`'s own is within its return type's parentheses)
+        qt (mask-template-args qt)
         m (re-matcher #"\bnoexcept\b" qt)
         ;; (review N3: the function's own noexcept-specifier, at parenthesis depth 0 -- a parameter's `void (*)() noexcept`
         ;; is none: a generic lambda's pattern `auto (void (*)() noexcept, T) const` had made its specializations noexcept)
@@ -4733,7 +4753,7 @@
            :noexcept (or nx-v (and (linkage-c? home) (not cid) (or (contains? #{"abort" "exit" "_Exit" "quick_exit"} nm)
                                                                                        (contains? clang-nothrow-libc nm))))
            :noexcept-false (boolean (re-find #"\bnoexcept\s*\(\s*false" (or qt "")))
-           :nx-doubt @nx-d
+           :nx-doubt @nx-d :nx-src (when @nx-d [(sig-scope tscope cid n qt) qt])
            ;; queue 351: `throw()`, clang's EST_DynamicNone: before C++17 an exception filter, not noexcept's terminate scope
            :dynamic-none (boolean (and (not (re-find #"\bnoexcept\b" (or qt ""))) (re-find #"\bthrow\s*\(\s*\)" (or qt ""))))
            :linkage (if (linkage-c? home) :c :cpp)
@@ -8119,15 +8139,33 @@
 (defn- undoubt! "The specifier of the function `fid` evaluated after all: what asked for it before is no refusal." [fid]
   (when *drop-choices* (swap! *drop-choices* dissoc [::nx fid])))
 
-(defn- nx-doubted!
-  "cpp-vector-order-1225: whether the function `f` throws is asked, and its noexcept-specifier was not evaluated: never a guessed false. Within
-  another noexcept-specifier that one is in doubt too; else the program is refused by name when it is analyzed, as for a dropped declaration
-  (a constraint or a trait that asked would have made a plain refusal its false)."
+(def ^:dynamic *settling-nx* #{})
+
+(defn settle-noexcept!
+  "The function `f`, its noexcept-specifier evaluated now that it is needed, [except.spec]/13, if it could not be where `f` was declared, in the
+  middle of a class's instantiation: `static void r() noexcept(noexcept(Rec<N - 1>::r()))`; still :nx-doubt when it can not be."
   [f]
-  (when (and (:nx-doubt f) (not (checking?)))
-    (let [m (str "whether " (:name f) " is noexcept, its noexcept-specifier not evaluated, " (:nx-doubt f))]
-      (when *judging-nx* (fail :noexcept m))
-      (drop-choice! [::nx (:id f)] m))))
+  (if-not (and (:nx-doubt f) (:nx-src f) (not (checking?)) (not (*settling-nx* (:id f)))) f
+    (let [[sc qt] (:nx-src f) d (atom nil)
+          v (boolean (binding [*nx-doubt* d *in-signature* false *settling-nx* (conj *settling-nx* (:id f))] (noexcept-of sc qt)))]
+      (upd-fn! (:id f) assoc :nx-doubt @d)
+      (when-not @d
+        (undoubt! (:id f))
+        (upd-fn! (:id f) assoc :noexcept v)
+        (when (and v (:static f) (:cls f) (>= (long *cxx-year*) 17)) (upd-fn! (:id f) update :ty assoc :nx true)))
+      (fnd (:id f)))))
+
+(defn- nx-doubted!
+  "cpp-vector-order-1225: the function `f`, whether it throws asked. Its noexcept-specifier evaluated or, when that can not be, never a guessed
+  false: within another noexcept-specifier that one is in doubt too; else the program is refused by name when it is analyzed, as for a dropped
+  declaration (a constraint or a trait that asked would have made a plain refusal its false)."
+  [f]
+  (let [f (settle-noexcept! f)]
+    (when (and (:nx-doubt f) (not (checking?)))
+      (let [m (str "whether " (:name f) " is noexcept, its noexcept-specifier not evaluated, " (:nx-doubt f))]
+        (when *judging-nx* (fail :noexcept m))
+        (drop-choice! [::nx (:id f)] m)))
+    f))
 
 (defn- late-noexcept!
   "cpp-requires-1224, the code generator: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, of
@@ -11860,6 +11898,15 @@
   [e]
   (if (and (not (checking?)) (:targs-text e) (seq (:tmpls e))) (filterv #(:tinst (fnd %)) (:fns e)) (:fns e)))
 
+(declare nx-doubted!)
+
+(defn- nx-typed
+  "cpp-vector-order-1225 (the code generator): the function `fid`, its type asked: since C++17 its noexcept is a part of that, [except.spec]/1, so
+  one whose specifier could not be evaluated is asked now (nx-doubted!)."
+  [fid]
+  (when (and fid (not (checking?)) (>= (long *cxx-year*) 17) (:nx-doubt (fnd fid))) (nx-doubted! (fnd fid)))
+  fid)
+
 (defn- fn-matching
   "The function of the overload set `e` whose type is the function type `ft` (the address of an overloaded function,
   [over.over]), or its only one when `ft` is nil."
@@ -11869,15 +11916,15 @@
                                      (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps ft))) (= (abi/unq (:ret (:ty g))) (abi/unq (:ret ft)))
                                      ;; (cpp-sema-ovl, the checker: [over.over]/1 of C++17, the function's type the target's or one a
                                      ;; function pointer conversion takes to it: a target noexcept, the function noexcept, :nx)
-                                     (or (not (:nx ft)) (:nx (:ty g)))))]
-    (if ft
+                                     (or (not (:nx ft)) (:nx (:ty (fnd (nx-typed %)))))))]
+    (nx-typed (if ft
       (or (first (filter same? fs))
           ;; the templates' specializations deduced from the target type ([over.over]/2: a non-template preferred)
           (when-let [h (and (seq (:tmpls e)) (:fnaddr-specs @hooks))] (first (filter same? (h e ft)))))
       (or (when (= 1 (count fs)) (first fs))
           ;; (cpp-p2564, the checker: a template-id naming one specialization with no target type, `auto p = &f0<int>;`)
           (when-let [h (and (empty? fs) (or (= 1 (count (:tmpls e))) (not (checking?))) (:targs-text e) (or (not (checking?)) (cx-p2564?)) (:fnaddr-explicit-specs @hooks))]
-            (let [r (distinct (h e))] (when (= 1 (count r)) (first r))))))))
+            (let [r (distinct (h e))] (when (= 1 (count r)) (first r)))))))))
 
 (declare mptr-fn-node)
 
@@ -11905,7 +11952,7 @@
       (if (abi/mptr? mt) (mptr-fn-node f) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}))))
 
 (defn mptr-fn-node [fid]
-  (let [f (fnd fid)]
+  (let [f (fnd (nx-typed fid))]
     {:op :mptr-fn :fn fid :ty {:k :mptr :cls (:cls f) :to (cond-> (:ty f) (:cq f) (assoc :cq true) (:vq f) (assoc :vq true)
                                                               (:refq f) (assoc :refq (:refq f))
                                                               ;; (cpp-rt-own4, the code generator: a noexcept member function's type is
@@ -20924,10 +20971,10 @@
         ;; placement new over construct_at.h's operator new declared after it)
         ;; (cpp-vector-order-1225, acd00's reading: the code generator's too, and a class template's instance, up to its point of
         ;; instantiation, as g++ and clang++: libstdc++'s __is_nothrow_new_constructible_impl, written before <new>'s placement form)
-        [scope ids] (binding [*cutoff* (cond (some-> (:fn-id ctx) fnd :tinst) Long/MAX_VALUE
-                                             (loop [s (:scope ctx) k 0] (when (and s (< k 64)) (or (= :tparams (:kind s)) (boolean (some-> (:cls s) abi/cls-peek :targs)) (recur (:parent s) (inc k)))))
-                                             (max (long *cutoff*) (long (adl-cutoff)))
-                                             :else *cutoff*)]
+        ;; (a function's: the unit's end, or the place that needs its value or its deduced type; an explicit specialization's: where it is written)
+        [scope ids] (binding [*cutoff* (if (or (some-> (:fn-id ctx) fnd :tinst)
+                                               (loop [s (:scope ctx) k 0] (when (and s (< k 64)) (or (= :tparams (:kind s)) (boolean (some-> (:cls s) abi/cls-peek :targs)) (recur (:parent s) (inc k))))))
+                                         (max (long *cutoff*) (long (adl-cutoff))) *cutoff*)]
                       (alloc-lookup cid nm global?))
         try-res (fn [args] (try (resolve-overload ids args nil) (catch arbace.lang.ExceptionInfo x (if (= :overload (:codegen/refused (ex-data x))) nil (throw x)))))
         ;; (the implicit global declarations are always there, [basic.stc.dynamic]/2: a program's own global placement
@@ -23389,8 +23436,8 @@
 (defn fn-nothrow?
   "Whether the function `f` is declared non-throwing, or is so implicitly ([except.spec]/7-11)."
   [f]
-  (nx-doubted! f)
-  (let [own? (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f))))]
+  (let [f (nx-doubted! f)
+        own? (and (or (:implicit f) (:defaulted f)) (not (#{"operator new" "operator new[]"} (:name f))))]
     (cond (or (:noexcept f) (:lambda-nx f)) true
           (or (checking?) (nil? (:cls f))) (boolean own?)
           (= :dtor (:kind f)) (dtor-nx? f)
@@ -23870,7 +23917,7 @@
                            (every? #(let [f (fnd %)] (and f (:cls f) (or (not (:static f)) (:xobj-static f)) (#{:method :conv} (:kind f)))) (:fns e))
                            (some #(let [f (fnd %)] (or (:xobj-static f) (:xobj f))) (:fns e)))
                       (fail :addr "ISO C++ forbids taking the address of a bound member function to form a pointer to explicit object member function")
-                      (= :fnset (:op e)) (let [f (or (first (set-fns e))
+                      (= :fnset (:op e)) (let [f (nx-typed (or (first (set-fns e))
                                                      ;; (cpp-p2564, the checker: a template-id naming one specialization, fn-matching)
                                                      (when (and (empty? (:fns e)) (cx-p2564?)) (fn-matching e nil))
                                                      ;; (cpp-sema-tmpl, the checker: [temp.arg.explicit]/4 (DR 115), the same in every
@@ -23881,7 +23928,7 @@
                                                        (let [r (distinct (h e))]
                                                          ;; (a function no non-static member: `&S::f<int>` of a member template is a
                                                          ;; pointer to member, its own path)
-                                                         (when (and (= 1 (count r)) (let [g (fnd (first r))] (or (not (:cls g)) (:static g)))) (first r)))))]
+                                                         (when (and (= 1 (count r)) (let [g (fnd (first r))] (or (not (:cls g)) (:static g)))) (first r))))))]
                                            ;; (queue 380, W3d: the address of an overloaded name keeps its set, :set, for the
                                            ;; target type to choose from, [over.over]/1: debug.cc's `pretty_print(ctx, s,
                                            ;; &print_string)` of print_string's two overloads; the first stands alone)
@@ -27510,7 +27557,8 @@
       (cond (and (nil? c) (nil? s)) d
             (nil? c) (if (= :class (:kind s)) (if (:cls s) (recur (:cls s) nil d) (recur nil (:parent s) d)) (recur nil (:parent s) d))
             (contains? c :at-point) (if-let [p (:at-point c)] (max (long p) (long (or d 0))) ::instance)
-            (or (:targs c) (:tmpl c)) ::instance
+            ;; (an explicit specialization is an ordinary class, where it is written: cpp-vector-order-1225, acd00's reading)
+            (and (or (:targs c) (:tmpl c)) (not (:espec c))) ::instance
             :else (recur nil (or (:outer c) (:parent (:scope c))) (if (:done-at c) (max (long (or d 0)) (inc (long (:done-at c)))) d))))))
 
 (defn- fn-point
@@ -27523,8 +27571,9 @@
                 (some (fn [s] (loop [s s] (case (:kind s) :class (:cls s) :tparams (recur (:parent s)) nil))) [(:def-scope f) (:scope f)]))
         c (when cid (abi/cls-peek cid))]
     (cond (:lambda c) abi/*point*
-          ;; (one the evaluation or a deduced return type needs is instantiated where it is asked, [temp.inst]/5)
-          (and (:tinst f) (or (:constexpr f) (has-auto? (or (:ret (:ty f)) {})))) abi/*point*
+          (and b (or (:cx-espec f) (:spec-member f))) b ; (an explicit specialization, where it is written)
+          ;; (one the evaluation or a deduced return type needs is instantiated where it is asked, [temp.inst]/5, a class template's member too)
+          (and (or (:tinst f) (and b c (= ::instance (class-context-point cid)))) (or (:constexpr f) (has-auto? (or (:ret (:ty f)) {})))) abi/*point*
           (or (nil? b) (:tinst f)) nil
           (nil? c) b
           :else (let [k (class-context-point cid)] (cond (= ::instance k) nil k (max (long b) (long k)) :else b)))))
