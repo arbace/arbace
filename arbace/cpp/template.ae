@@ -6026,7 +6026,7 @@
                                           (merge {:codegen/refused :template} (binding [*cx-selecting* sel] (cx-sure-incomplete-instance t args [] nil))))))
                         (cx-known-instance! t args nil #(declare-instance! t args (:pattern t) (:params t) args false cid0)))
         (= 1 (count best)) (let [[pt b] (first best)
-                                 c (cx-mark-sure-incomplete! (cx-known-instance! t args pt #(declare-instance! t args (:node pt) (:params pt) b false cid0))
+                                 c (cx-mark-sure-incomplete! (cx-known-instance! t args pt #(declare-instance! (if-let [s (:own-scope pt)] (assoc t :scope s) t) args (:node pt) (:params pt) b false cid0))
                                                              (binding [*cx-selecting* sel] (cx-sure-incomplete-instance t args (mapv first ms) pt)))]
                              ;; its out-of-line members
                              (abi/update-cls! (:id c) assoc :from-partial [(:id pt) (:params pt) b])
@@ -6678,7 +6678,8 @@
         ;; (cpp-read-tail4, the checker: a qualifier naming a class template's specialization of non-dependent arguments,
         ;; `template <> template <> struct A<int>::B<int>;` -- an explicit specialization of a member template of the
         ;; specialization A<int>, [temp.expl.spec]/1 and /17 --: that specialization's scope, A<int> instantiated)
-        mt (when (and t (not m) (sema/checking?))
+        ;; (cpp-owed-3-1225: the code generator's too)
+        mt (when (and t (not m))
              (second (re-find #"\b(?:class|struct|union)\s+((?:[A-Za-z_][A-Za-z_0-9]*\s*(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>)?\s*::\s*)+)$" t)))
         mc (when (and mt (str/includes? mt "<"))
              (let [ty (try (abi/unq (sema/resolve-type scope (str/replace (str/trim mt) #"\s*::\s*$" ""))) (catch arbace.lang.ExceptionInfo _ nil))]
@@ -6735,6 +6736,11 @@
                         (assoc s :names m :parent (:parent t)))
                       :else (assoc s :parent (up (:parent s) hs))))]
         (assoc (up sc heads) :header-scoped true)))))
+
+(declare declare-template)
+(def ^:dynamic *partial-scope*
+  "cpp-owed-3-1225: the scope a member template's partial specialization defined outside its class template is read in, the header's names bound." nil)
+(def ^:dynamic *cx-espec-member* false)
 
 (defn- attach-one!
   "An out-of-line member definition `o` given to the class `cid`, made from the primary (its arguments bound to the
@@ -6794,6 +6800,13 @@
                                        (assoc (strip-tparam-kids n) :kind "CXXRecordDecl")))
                  (doseq [[id f] (fns-since first-fn) :when (and (= ncid (:cls f)) (:body f) (not (:implicit f)))]
                    (upd-fn! id assoc :lazy true :inline true)))))
+      ;; (cpp-owed-3-1225: a partial specialization of a member template defined outside its class template, `template <class T> template <class P>
+      ;; struct A<T>::B<P *> {...}`, [temp.spec.partial.general]/7: the specialization's own member template is given it)
+      :partial (let [mt (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (.get ^java.util.HashMap (:names (:scope c)) (:name n)))
+                     _ (when-not mt (fail :template "no primary template " (:name n) " in " (:name c)))
+                     ms (or (header-scope (:scope (tmpl mt)) heads)
+                            (bind-scope (:scope (tmpl mt)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil))]
+                 (binding [*cx-espec-member* true *partial-scope* ms sema/*cutoff* Long/MAX_VALUE] (declare-template (:scope c) n)))
       ;; (cpp-read-tail4: a member enumeration defined outside its class template, [temp.mem.enum]: the specialization's own
       ;; enumeration, declared in its class, given the definition's enumerators -- unless the specialization's was explicitly
       ;; specialized (cx-member-enum!'s :cx-espec-enums), whose enumerators' names it then lacks, :cx-undeclared-names)
@@ -6891,12 +6904,16 @@
              (let [t (tmpl mt)
                    t (if (sema/checking?) t
                          (assoc t :scope (bind-scope (:scope t) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:outer-pnames o) oparams) oargs nil)))]
-               (ool-partial t (:pnames o) pforms (or (:text o) (heads-text (:node o)) ""))))
-        _ (when (and pt (:tmpl? o)) (fail :template "a member template of a partial specialization of the member template " (:mt o) ", defined outside"))]
+               (ool-partial t (:pnames o) pforms (or (:text o) (heads-text (:node o)) ""))))]
     (if (or pt (:pforms o))
       ;; (cpp-checker-own-1224: a member of a partial specialization of the member template, `A<T>::M<U *>::g`)
       (let [o2 (assoc (dissoc o :mt :outer-pnames :pforms :forms :text) :outer [(:outer-pnames o) oparams oargs])]
         (cond
+          ;; (cpp-owed-3-1225: a member template of it too, `template <class T> template <class P> template <class Q> int A<T>::B<P *>::g(Q)`)
+          (and pt (:tmpl? o))
+          (do (upd-tmpl! mt update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool-tmpls (fnil conj []) o2) %) ps)))
+              (doseq [[_ icid] (:insts (tmpl mt))]
+                (when-let [pb (:from-partial (abi/cls icid))] (when (= (:id pt) (first pb)) (attach-member-template! icid o2 (second pb) (nth pb 2))))))
           pt (do (upd-tmpl! mt update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o2) %) ps)))
                  (doseq [[_ icid] (:insts (tmpl mt))]
                    (when-let [pb (:from-partial (abi/cls icid))] (when (= (:id pt) (first pb)) (attach-one! mt icid o2 (rest pb))))))
@@ -6953,6 +6970,7 @@
             (fail :template what ", more than one class template deep"))
         otid (ool-class-template scope on outer)
         ot (tmpl otid)
+        rec (when (= "ClassTemplateDecl" (:kind n)) (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n))))
         [h1 h2 :as hs] (header-param-lists text)
         _ (when-not (= (count hs) (if tmpl? 3 2)) (fail :template what " with other template-heads than its class templates'"))
         args (fn [q] (let [f (ct/parse-type q)] (when (and (seq? f) (= '<> (first f))) (nnext f))))
@@ -6961,8 +6979,8 @@
         _ (ool-unmatched! ot pt h1 forms on outer)
         o (when-let [fs (nested-forms qt h2)] {:pforms fs})
         ;; (the parser's mark: such a partial specialization is declared)
-        _ (when (and o (not (some :_pspec (cons n (kids n))))) (fail :template what ", a specialization of the member template " cn " not declared before"))
-        o (merge o {:k (if (= "VarDecl" (:kind n)) :var :fn) :node n :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested :tmpl? tmpl?
+        _ (when (and o (not rec) (not (some :_pspec (cons n (kids n))))) (fail :template what ", a specialization of the member template " cn " not declared before"))
+        o (merge o {:k (cond rec :class (= "VarDecl" (:kind n)) :var :else :fn) :node (or rec n) :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested :tmpl? tmpl?
                     :forms (args (subs qt (+ 2 (count outer)))) :text (after-head text)})]
     (if pt
       (upd-tmpl! otid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool-nested (fnil conj []) o) %) ps)))
@@ -9619,18 +9637,32 @@
               (sema/declare-node! (:scope (abi/cls q)) (assoc (strip-tparam-kids n) :kind "CXXRecordDecl"))))
           true)))))
 
-(def ^:dynamic *cx-espec-member* false)
 (defn- cx-espec-member-class
   "cpp-read-tail4 (the checker): the class a ClassTemplateDecl `n` defined outside its class names by a qualifier of
   non-dependent template arguments, `template <> template <class U> struct A<int>::B {...}` (an explicit specialization of the
   member template B of A<int>, [temp.expl.spec]/17): A<int> ({:k :class}), else nil."
   [n scope]
-  (when (and (sema/checking?) (not *cx-espec-member*) (:completeDefinition (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))))
+  (when (and (not *cx-espec-member*) (:completeDefinition (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))))
     (when-let [t (sema/text-before-name n)]
       (when-let [mt (second (re-find #"\b(?:class|struct|union)\s+((?:[A-Za-z_][A-Za-z_0-9]*\s*(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>)?\s*::\s*)+)$" t))]
         (when (str/includes? mt "<")
           (let [ty (try (abi/unq (sema/resolve-type scope (str/replace (str/trim mt) #"\s*::\s*$" ""))) (catch arbace.lang.ExceptionInfo _ nil))]
             (when (and (map? ty) (abi/class? ty) (not (dependent? ty))) ty)))))))
+
+(defn- ool-member-partial!
+  "cpp-owed-3-1225: the partial specialization `n` of a member template, defined outside its class: kept with the class template that its
+  first template-head's parameters are of, attach-one!'s :partial, true then; else nil: one of no such class, or of an explicit specialization's
+  (`template <> template <class P> struct A<char>::B<P *>`), class-key-scope's."
+  [scope n]
+  (when-not *cx-espec-member*
+    (when-let [[cn qt nested] (ool-qualifier n)]
+      (let [text (or (heads-text n) "") hs (header-param-lists text)]
+        (when (and (< 1 (count hs)) (some #(and % (not (str/blank? (str %)))) (first hs)))
+          (when (or (< 2 (count hs)) (split-qualifier qt)) (fail :template "a partial specialization of a member template more than one class template deep, " qt))
+          (let [tid (ool-class-template scope cn qt)
+                o {:k :partial :node n :pnames (vec (first hs)) :nested nested}]
+            (keep-member! tid o (qualified-partial tid o cn qt text))
+            true))))))
 
 (defn declare-template
   "The :declare hook: a template's declaration node entered (nil when the node is not one of a template's)."
@@ -9659,7 +9691,10 @@
         (when (or (nil? old) (= (map (juxt :kind :pack) (tparams n)) (map (juxt :kind :pack) (:params (tmpl old)))))
           (binding [*cx-espec-member* true] (declare-template cs n)))
         :template)
-    (if-let [[cn qt nested] (when (and (not *cx-espec-member*) (:completeDefinition (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n))))) (ool-qualifier n))]
+    (if-let [[cn qt nested :as q] (when (and (not *cx-espec-member*) (:completeDefinition (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n))))) (ool-qualifier n))]
+      ;; (cpp-owed-3-1225, the code generator: a member class of a member template, `template <class T> template <class U> struct A<T>::M<U *>::In {...}`)
+      (if (and (not (sema/checking?)) (split-qualifier qt))
+      (ool-nested-def! scope n (heads-text (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))) q false)
       ;; a member class of a class template defined outside it (G5: basic_ostream<_CharT, _Traits>::sentry)
       (let [tid (ool-class-template scope cn qt)
             _ (ool-head-check! (tmpl tid) n)
@@ -9682,7 +9717,7 @@
             ;; (cpp-owed-2-1225: the checker's too, `A<char *, 2>::K<int>` incomplete before)
             pt (qualified-partial tid o cn qt (or (heads-text rec) ""))]
         (keep-member! tid o pt)
-        :template)
+        :template))
     (let [pattern (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))
           scope0 (class-key-scope scope n)
           old0 (find-template scope0 (:name n) :class)
@@ -10253,6 +10288,7 @@
       (upd-tmpl! tid update :partials (fnil conj []) pt)
       :template)
     "ClassTemplatePartialSpecializationDecl"
+    (if (ool-member-partial! scope n) :template
     (let [tid (or (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (sema/lookup (class-key-scope scope n) (:name n))) (fail :template "no primary template " (:name n)))
           t (tmpl tid)
           pid (next-id)
@@ -10276,7 +10312,8 @@
                   (sema/*on-refusal* (ex-info (str "codegen: a template template argument whose parameters do not match " (or (:name pp) "the parameter") " (a partial specialization's)")
                                               {:codegen/refused :template})
                                      n))))
-          ss (bind-scope (:scope t) params nil pid)
+          ps0 (or *partial-scope* (:scope t))
+          ss (bind-scope ps0 params nil pid)
           ;; (cpp-last-e, the checker: a decltype of its arguments whose operand, naming none of its parameters, surely fails is
           ;; the declaration's error (sema's decltype-of, *cx-partial-reg*), the partial specialization then ill-formed and not
           ;; declared, as GCC drops it ("template argument 2 is invalid"): two such no redefinition of each other;
@@ -10343,8 +10380,9 @@
             _ (when (and same (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (:completeDefinition n)
                          (:completeDefinition (:node same)) (not (identical? n (:node same))))
                 (sema/*on-refusal* (ex-info (str "codegen: redefinition of the partial specialization of '" (:name t) "'") {:codegen/refused :redefinition :cx/node n}) n))
-            pt (cond-> {:id pid :params params :args args :node n :constraint (:requiresClause n) :scope (:scope t)
+            pt (cond-> {:id pid :params params :args args :node n :constraint (:requiresClause n) :scope ps0
                         :forms (template-text-args n) :tmpl t}
+                 *partial-scope* (assoc :own-scope *partial-scope*)
                  (seq nx) (assoc :nx nx))]
         ;; (cpp-indep2: a partial specialization its pack expansions make ill-formed is reported and not declared, as GCC drops
         ;; it: cpp0x/pr32128.C's `A<int>` then of the primary, incomplete)
@@ -10360,7 +10398,7 @@
             (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (identical? % same) pt %) ps))))
           :else
           (upd-tmpl! tid update :partials conj pt))))))
-      :template)
+      :template))
     "ClassTemplateSpecializationDecl"
     (if (espec-member-class! scope n) :template
     (let [tid (or (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (sema/lookup (class-key-scope scope n) (:name n))) (fail :template "no primary template " (:name n)))
