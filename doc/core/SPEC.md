@@ -15565,7 +15565,7 @@ arbace.math runs on the evaluator over jrt's machine with the same verdicts. Wha
   (`Compiler$AOT/strConcat`), fn (multiple arities, a rest parameter, its own name), and the top-level forms that are no def
   (their values yielded). A def's metadata is lowered with it (CR9-23). It refuses, naming the kind: case, letfn, set! of a
   field, monitor-enter and -exit, new-instance (deftype, reify), qualified-method, import, a def inside a fn, a fn argument
-  adapted to a functional interface; none of them is in these namespaces. The order in which compiled code checks things is
+  adapted to a functional interface (the last and qualified-method lowered since §33.17); none of them is in these namespaces. The order in which compiled code checks things is
   kept (CR9-19): a receiver, an argument of a reference type and an invoked fn are cast before a later argument's code runs
   (`obj.cast`), as c2j's code does.
 - **The tables** (dialect versions raised by `bin/core-kernel enc`'s SHA-256): managed.edn gains `obj.call`, `obj.cast`,
@@ -15846,7 +15846,7 @@ arbace.instant, arbace.uuid, arbace.java.io, arbace.template, arbace.stacktrace,
   default, the default when no key is the value's (arbace.test's do-report).
 - A form it refuses is left out of the unit, its var the runtime's, and recorded in `unit.clojure`'s `:refused` as [INDEX HEAD
   CLASS] (CR9-32): the class the kind not lowered (`case`, `letfn`, `monitor-enter`, `new-instance`, ...) or what cannot be kept
-  (`fi-adapt`, `constant`, `reflective-field`). None of the seven namespaces has one.
+  (`constant`, `reflective-field`; `fi-adapt` until §33.17). None of the seven namespaces has one.
 - A member c2j's code reaches by reflection (CR9-36): a class the program does not register by name (java.net.URLClassLoader's,
   java.sql's), or a method jrt has not in Go (arbace.c2j.emit's `registered?` and `jrt-lacks?`, its scan of go/arbace/jrt), is
   lowered as c2j emits it: `Reflector.invokeInstanceMethodOfClass` (a method resolved), `invokeStaticMethod`, `invokeConstructor`,
@@ -27910,6 +27910,26 @@ refused it by another error, a later form's: named by itself now.
 3. *The harness*: the core's lowering names no evalN, so `fn--N` was cut from its names where the JVM's kept it; every unnamed fn before the first name is
    cut on each road now (`cdiff.rt/clean`). An AbstractMethodError's and a module's wording are the host's. `Math/cbrt` and `Math/pow` are HotSpot's
    intrinsics on amd64, whose last digit is not `StrictMath`'s, which jrt gives (doc/go/JRT-NOTES.md): the generator draws `StrictMath`'s.
+
+### 33.17 Programs as people write them (clojure-ordinary-1225)
+
+93 programs in `test/core/clojure/cdiff/ordinary/`, 80 by a list of what people use (sequences, transducers, multimethods, protocols, refs, agents, macros,
+Java's collections, a bank, an interpreter, a tokenizer, ...) and 13 more on what the 80 brought up. Each prints what it finds. By hand:
+`bin/core-kernel clojure-diff --programs DIR [NAME ...]`, the reference the frozen jar on Java 26. What the four roads and the JVM differed in:
+
+1. *The core refused two things people write*: a fn given where Java wants a functional interface (`(.filter s even?)`, a let local hinted by one) and a
+   method as a value (`(map String/.trim xs)`). Both are lowered now, as c2j has them: `Evaluator.fiAdapt` called with the interface's class, and
+   the fn c2j makes of the method (`qualified-method-expr`). Kept program `methodvalues`, two mutants.
+2. *A fn's value where the interface's method answers a boolean* (Predicate, BooleanSupplier): compiled code on the JVM casts it to Boolean, so
+   `(.removeIf l #{1})` throws; every road of ours took its truth, as the JVM does in a call by reflection only. Cured in `Evaluator.fiAdapt`
+   (`FIFn`), with the words of its cast of an object that is no fn. The JVM calls the fn's `invoke`, so a `reify` of IFn with an invoke alone will do; ours called
+   `applyTo`, an AbstractMethodError (the reader's find). Cured there too, for a site compiled code or the evaluator resolves; a call by reflection
+   still goes by `applyTo` (arbace.j2g.fromfn). Kept program `fibool`; known.edn has stage 0's lines until a seed.
+3. *A let local hinted by a class that is not imported, the hint never needed* (`(let [^Comparator c >] (sort c xs))`): the JVM and the evaluator take it; c2j,
+   the core and the emitter stopped, for `AST/node` asked for the binding's class, which nothing read. It asks no more. `ordinary/o93`, not kept:
+   a road that throws cannot be a known difference, so it is to be kept with the seed that has the cure.
+4. *Not cured*: `proxy` of a class the Go build has no proxy of is refused by name (`java.io.FilterReader`; doc/go/EVAL-NOTES.md); `Math/exp`'s last
+   digit, as `Math/cbrt`'s above.
 
 ## 34. The passes over the flat dialect
 

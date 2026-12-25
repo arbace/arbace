@@ -1,0 +1,52 @@
+;; exceptions: ex-info, ex-data, causes, finally order, custom handling
+(ns cdiff.o23)
+
+(defn risky [n]
+  (cond (= n 0) (throw (ex-info "zero" {:code 0 :retry? true}))
+        (= n 1) (throw (IllegalArgumentException. "one"))
+        (= n 2) (/ 1 0)
+        (= n 3) (nth [1 2] 9)
+        (= n 4) (Long/parseLong "x1")
+        (= n 5) (try (risky 0) (catch Exception e (throw (ex-info "wrapped" {:level 2} e))))
+        (= n 6) (.length ^String (identity 5))
+        (= n 7) (assert (= 1 2) "math works")
+        (= n 8) ({:a 1} 1 2 3)
+        (= n 9) (apply (fn [a b] a) [1])
+        (= n 10) (first 5)
+        (= n 11) (get-in {:a 1} [:a :b])
+        (= n 12) (+ 1 "a")
+        (= n 13) (throw (Error. "err"))
+        :else n))
+
+(defn attempt [n]
+  (try (risky n)
+       (catch arbace.lang.ExceptionInfo e [:info (ex-message e) (ex-data e) (some-> (ex-cause e) ex-data)])
+       (catch ArithmeticException e [:arith (.getMessage e)])
+       (catch IndexOutOfBoundsException e [:index (class e)])
+       (catch NumberFormatException e [:number (.getMessage e)])
+       (catch IllegalArgumentException e [:illegal (class e) (.getMessage e)])
+       (catch ClassCastException e [:cast])
+       (catch AssertionError e [:assert (.getMessage e)])
+       (catch Throwable e [:other (class e) (.getMessage e)])))
+
+(defn ordered [throw?]
+  (let [log (atom [])]
+    (try (try (swap! log conj :body) (when throw? (throw (Exception. "x")))
+              (catch Exception _ (swap! log conj :catch) (throw (RuntimeException. "y")))
+              (finally (swap! log conj :finally)))
+         (catch RuntimeException e (swap! log conj (.getMessage e))))
+    @log))
+
+(defn pre [x] {:pre [(pos? x) (even? x)] :post [(> % 10)]} (* 3 x))
+
+(defn retry [n f] (loop [i 1] (let [r (try {:v (f i)} (catch Exception e (when (= i n) (throw e))))] (if r [(:v r) i] (recur (inc i))))))
+
+(defn -main [& args]
+  (doseq [n (range 15)] (prn n (attempt n)))
+  (prn (ordered true) (ordered false))
+  (prn (pre 4) (try (pre 3) (catch AssertionError e (.getMessage e))) (try (pre 2) (catch AssertionError e (.getMessage e))))
+  (prn (retry 3 (fn [i] (if (< i 3) (throw (Exception. "again")) :got))) (try (retry 2 (fn [_] (throw (Exception. "never")))) (catch Exception e (.getMessage e))))
+  (let [e (ex-info "top" {:a 1} (ex-info "mid" {:b 2} (Exception. "root")))]
+    (prn (map ex-message (take-while some? (iterate ex-cause e))) (:cause (Throwable->map e)) (map :message (:via (Throwable->map e)))))
+  (prn (try (throw (java.io.FileNotFoundException. "f")) (catch java.io.IOException e (class e))))
+  (prn (try 1 (finally 2)) (ex-data (Exception.)) (ex-message (Exception.))))
