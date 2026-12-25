@@ -1,0 +1,50 @@
+;; a tokenizer and a recursive-descent parser with precedence
+(ns cdiff.o38
+  (:require [arbace.string :as str]))
+
+(def token-res [[:ws #"^\s+"] [:num #"^\d+(\.\d+)?"] [:id #"^[A-Za-z_]\w*"] [:op #"^(?:==|<=|>=|[-+*/()<>=,^])"]])
+
+(defn tokenize [s]
+  (loop [s s pos 0 out []]
+    (if (empty? s)
+      out
+      (if-let [[k t] (some (fn [[k re]] (when-let [m (re-find re s)] [k (if (vector? m) (first m) m)])) token-res)]
+        (recur (subs s (count t)) (+ pos (count t)) (if (= k :ws) out (conj out {:kind k :text t :pos pos})))
+        (throw (ex-info "bad character" {:char (first s) :pos pos}))))))
+
+(def prec {"==" 1 "<" 2 ">" 2 "+" 3 "-" 3 "*" 4 "/" 4 "^" 5})
+(def ops {"+" + "-" - "*" * "/" / "neg" - "==" = "<" < ">" > "^" #(reduce * (repeat %2 %1))})
+(def right-assoc? #{"^"})
+
+(declare parse-expr)
+(defn parse-args [ts]
+  (if (= ")" (:text (first ts))) [[] (rest ts)]
+    (loop [args [] ts ts]
+      (let [[a [t & ts]] (parse-expr ts 0)]
+        (case (:text t) "," (recur (conj args a) ts) ")" [(conj args a) ts] (throw (ex-info "expected , or )" {:got t})))))))
+(defn parse-atom [[{:keys [kind text] :as t} & ts]]
+  (cond (nil? t) (throw (ex-info "unexpected end" {}))
+        (= kind :num) [(if (str/includes? text ".") (parse-double text) (parse-long text)) ts]
+        (and (= kind :id) (= "(" (:text (first ts)))) (let [[args ts] (parse-args (rest ts))] [(into [:call (keyword text)] args) ts])
+        (= kind :id) [(symbol text) ts]
+        (= text "(") (let [[e [c & ts]] (parse-expr ts 0)] (if (= ")" (:text c)) [e ts] (throw (ex-info "expected )" {:got (:text c)}))))
+        (= text "-") (let [[e ts] (parse-atom ts)] [[:neg e] ts])
+        :else (throw (ex-info "unexpected token" {:token text}))))
+(defn parse-expr [ts min-prec]
+  (loop [[lhs ts] (parse-atom ts)]
+    (let [op (:text (first ts)) p (prec op)]
+      (if (and p (>= p min-prec))
+        (let [[rhs ts] (parse-expr (rest ts) (if (right-assoc? op) p (inc p)))] (recur [[(keyword op) lhs rhs] ts]))
+        [lhs ts]))))
+(defn parse [s] (let [[e ts] (parse-expr (tokenize s) 0)] (if (seq ts) (throw (ex-info "trailing" {:at (:pos (first ts))})) e)))
+
+(defn evaluate [e env]
+  (cond (number? e) e (symbol? e) (get env (keyword e) 0)
+        :else (let [[op & args] e]
+                (if (= op :call) (apply ({:max max :min min :sq #(* % %)} (first args)) (map #(evaluate % env) (rest args)))
+                    (apply (ops (name op)) (map #(evaluate % env) args))))))
+
+(defn -main [& args]
+  (run! prn (tokenize "x1 + 3.5*(y-2)"))
+  (doseq [s ["1+2*3" "(1+2)*3" "2^3^2" "10-4-3" "-x*2" "max(1, sq(5), 3) / 4" "a < b == 1 < 2" "1 +" "(1" "1 $ 2" "f(1 2)" "3 4"]]
+    (println (format "%-22s" s) (try (let [e (parse s)] (str (pr-str e) " = " (evaluate e {:x 7 :a 1 :b 2}))) (catch arbace.lang.ExceptionInfo e (str (.getMessage e) " " (ex-data e)))))))

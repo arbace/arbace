@@ -132,12 +132,12 @@ one; F_SETLKW waits).
   (when [(values fd err) (syscall/Dup (hostFd f))] (== err nil)
     (syscall/Close fd)))
 
-(go/func hostGetLk "hostGetLk is fcntl's F_GETLK on f's host description (queue 550): lk struct flock's l_type, l_whence, l_start, l_len
+(go/func hostGetLk "hostGetLk is fcntl's F_GETLK (cmd 5) or F_OFD_GETLK (36, a64i-calls-1225) on f's host description (queue 550): lk struct flock's l_type, l_whence, l_start, l_len
 and l_pid in and out, as Linux answers it: F_UNLCK when no other process holds a conflicting lock (the program's own never conflict),
 else that lock's type, range and holder.
-" ^error [^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk]
+" ^error [^{:tag (* os/File)} f ^int cmd ^{:tag (* (array 5 int64))} lk]
   (let [fl (lit syscall/Flock_t :Type (conv int16 (aget lk 0)) :Whence (conv int16 (aget lk 1)) :Start (aget lk 2) :Len (aget lk 3))]
-    (when [err (syscall/FcntlFlock (conv uintptr (hostFd f)) syscall/F_GETLK (addr fl))] (!= err nil)
+    (when [err (syscall/FcntlFlock (conv uintptr (hostFd f)) cmd (addr fl))] (!= err nil)
       (return err))
 
     (aset lk 0 (conv int64 (.-Type fl)))
@@ -459,6 +459,22 @@ and true; false where the host gives no answer. A poll the host interrupted (EIN
       (return 0 0 e))
 
     (return (conv int64 (.-Sec ts)) (conv int64 (.-Nsec ts)) nil)))
+
+(go/func hostFcntl "hostFcntl is the host's fcntl cmd of f's own descriptor (RawConn) with an integer argument: its result (a64i-calls-1225:\nF_GETPIPE_SZ, F_SETPIPE_SZ, F_GETLEASE).\n" [^{:tag (* os/File)} f ^int cmd ^uintptr arg] :results [int error]
+  (let [(values rc err) (.SyscallConn f)]
+    (when (!= err nil)
+      (return 0 err))
+
+    (let [^int r 0
+          ^error res nil]
+      (when [cerr (.Control rc (fn [^uintptr fd]
+                                 (let [(values v _ e) (syscall/Syscall syscall/SYS_FCNTL fd (conv uintptr cmd) arg)]
+                                   (set! r (conv int v))
+                                   (when (!= e 0)
+                                     (set! res e)))))] (!= cerr nil)
+        (return 0 cerr))
+
+      (return r res))))
 
 (go/func hostIoctl "hostIoctl is the host's ioctl req of f's own descriptor (RawConn) with b's bytes its argument.\n" ^error [^{:tag (* os/File)} f ^uintptr req ^{:tag (slice byte)} b]
   (let [(values rc err) (.SyscallConn f)]
