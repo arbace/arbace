@@ -251,7 +251,8 @@ AX4 (second slice)").
 loops, calls, data and `.bss`, commons, relocations across objects, GOT relaxation, weak symbols, COMDAT, merged strings, `.eh_frame`,
 TLS with `arch_prctl`, linker-defined symbols, musl 1.2.6's `crti`/`crtn`, `memcpy`/`memmove`/`memset` and `setjmp`/`longjmp` assembled
 from its tarball) states its verdict in its header (`# exit:`, `# stdout:`, `# with:` and `# before:` the other sources, `# link-error:`
-a refusal in lld's words); the sources are assembled (`arbace.asm.amd64.obj`) and linked by Arbace in one process, each program run by
+a refusal in lld's words, `# linked: FILE SHA256` an executable another toolchain made, kept as bytes and held to its digest, as
+the core's gcc-made riscv64 fixtures are, riscv-gcc-1225); the sources are assembled (`arbace.asm.amd64.obj`) and linked by Arbace in one process, each program run by
 the CPU under a time limit, and judged by its own verdict: no assembler, linker or compiler of the host at check time. Rows
 `test/asm/run-results-amd64.edn`, classes `test/asm/divergences-run.edn`, controls `test/asm/controls-run.txt` (a program's run judged
 by another test's verdict). `bin/repr-asm link OBJ... -o OUT` links by hand, `link-dump EXE` reads an executable back canonically,

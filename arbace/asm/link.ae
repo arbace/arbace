@@ -1419,15 +1419,18 @@
   "A test's own verdict from its header lines: `# exit: N`, `# stdout: \"...\"` (a string as the reader reads it, the lines
   joined), `# with: FILE...` (the other sources linked after it: relative to the test's directory, or `musl:PATH` in musl
   1.2.6's tree), `# before: FILE...` (linked before it, as crti is), `# link-error: TEXT` (the link must fail with an error
-  that holds TEXT, lld's words). {:exit N :stdout S :with [...] :before [...] :link-error TEXT}."
+  that holds TEXT, lld's words), `# linked: FILE SHA256` (no sources: the executable FILE, relative to the test's directory, that another
+  toolchain linked, whose bytes must have the digest SHA256; riscv-gcc-1225). {:exit N :stdout S :with [...] :before [...] :link-error TEXT
+  :linked [FILE SHA256]}."
   [^String text]
   (reduce (fn [m l]
-            (if-let [[_ k v] (re-matches #"#\s*(exit|stdout|with|before|link-error):\s*(.*)" l)]
+            (if-let [[_ k v] (re-matches #"#\s*(exit|stdout|with|before|link-error|linked):\s*(.*)" l)]
               (case k
                 "exit" (assoc m :exit (Long/parseLong (str/trim v)))
                 "stdout" (update m :stdout str (read-string v))
                 "with" (update m :with into (remove empty? (str/split (str/trim v) #"\s+")))
                 "link-error" (assoc m :link-error (str/trim v))
+                "linked" (assoc m :linked (vec (remove empty? (str/split (str/trim v) #"\s+"))))
                 "before" (update m :before into (remove empty? (str/split (str/trim v) #"\s+"))))
               m))
           {:exit 0 :stdout "" :with [] :before []}
@@ -1458,14 +1461,22 @@
                          dir (.getParent (java.io.File. ^String p))
                          src (fn [w] (if (str/starts-with? w "musl:") (str musl "/" (subs w 5)) (str dir "/" w)))
                          srcs (concat (map src (:before v)) [p] (map src (:with v)))
-                         objs (reduce (fn [acc s]
+                         ;; an executable another toolchain linked, by its digest (riscv-gcc-1225: gcc's and ld's, which no check runs)
+                         prebuilt (when-let [[file sum] (:linked v)]
+                                    (let [b (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str dir "/" file))))
+                                          d (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest (java.security.MessageDigest/getInstance "SHA-256") b)))]
+                                      (if (= d sum) b {:class :linked-digest :what (str file " has the digest " d ", stated " sum)})))
+                         objs (if prebuilt [] (reduce (fn [acc s]
                                         (if (map? acc) acc
                                             (let [r (try (assemble s) (catch Throwable e {:unsupported :crash :what (str e)}))]
                                               (cond (:bytes r) (conj acc [s (:bytes r)])
                                                     (:error r) {:class :assemble-error :what (str s ": " (:error r))}
                                                     :else {:class (keyword (str "assemble-" (name (:unsupported r)))) :what (str s ": " (:what r))}))))
-                                      [] srcs)
-                         r (if (map? objs) objs
+                                      [] srcs))
+                         r (cond (map? prebuilt) prebuilt
+                                 prebuilt (do (write-bytes (str work "/" n) prebuilt) {:class :built :what ""})
+                                 (map? objs) objs
+                                 :else
                                (let [l (try (link objs) (catch Throwable e {:unsupported :crash :what (str e)}))]
                                  (cond (and (:link-error v) (:error l) (str/includes? (:error l) (:link-error v))) {:class :pass :what (str "refused: " (:error l))}
                                        (and (:link-error v) (:bytes l)) {:class :link-accepted :what (str "linked, stated: " (:link-error v))}
