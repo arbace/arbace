@@ -23,6 +23,20 @@ void *_ZTVN10__cxxabiv117__class_type_infoE[10];
 void *_ZTVN10__cxxabiv120__si_class_type_infoE[10];
 void *_ZTVN10__cxxabiv121__vmi_class_type_infoE[10];
 void __cxa_pure_virtual(void) { abort(); }
+// what a program names and does not run, or only passes on, C's link asking for each (cx2-assert-1225): the unit's handle, a downcast's calls, the throws' of the headers
+void *__dso_handle;
+void __cxa_deleted_virtual(void) { abort(); }
+void __cxa_bad_cast(void) { abort(); }
+void *__dynamic_cast(const void *p, const void *from, const void *to, long hint) { abort(); }
+void __cxa_free_exception(void *p) { abort(); }
+void _ZSt17__throw_bad_allocv(void) { abort(); }
+void _ZSt20__throw_length_errorPKc(const char *m) { abort(); }
+void _ZSt19__throw_logic_errorPKc(const char *m) { abort(); }
+void _ZSt28__throw_bad_array_new_lengthv(void) { abort(); }
+void *_ZTVSt9exception[5];
+void *_ZTISt9exception[2];
+void _ZNSt9exceptionD2Ev(void *p) { }
+void _ZSt21__glibcxx_assert_failPKciS0_S0_(const char *f, int l, const char *g, const char *c) { abort(); }
 // a thread's thread-local objects, destroyed last first at its end, main's by exit: as libsupc++'s atexit_thread.cc has it on musl
 #include <pthread.h>
 static _Thread_local struct el { void (*f)(void *); void *a; struct el *next; } *els;
