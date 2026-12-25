@@ -4395,9 +4395,14 @@
               ;; is still deduced, [temp.arg.explicit]/9: the pack's explicit arguments may be extended; deduced without them,
               ;; a failure there the template's (cpp0x/variadic148.C's `test<X, int>(0)` for `D<U...>*`), a pack deduced longer
               ;; whose first elements are the explicit ones extended (`k<int>(tup<int, char>())` for `tup<U...>`))
-              (or (not (sema/checking?))
+              ;; (cpp-guides-1225: the code generator's too: `h<int, int>(0)` had been viable for `template <class... T> int h(Tp<T...> *)`)
+              (or (every? #(not (:pack (nth (vec (:params t)) % nil))) (keys explicit-b))
                   (let [side (vec (for [[P e] (map vector ps args)
-                                        :let [is (tparams-in P tid)
+                                        ;; (and a name of one function is its lvalue, as below: `p<int>(f2)` for `int (*)(T...)`)
+                                        :let [g (when (and (not (sema/checking?)) (= :fnset (:op e)) (empty? (:tmpls e)) (not (:obj e)) (= 1 (count (distinct (:fns e)))))
+                                                  (sema/fnd (first (:fns e))))
+                                              e (if (and g (abi/fn? (:ty g)) (or (not (:cls g)) (:static g))) {:op :fnref :ty (:ty g) :cat :lv} e)
+                                              is (tparams-in P tid)
                                               pidx (filter #(:pack (nth (vec (:params t)) % nil)) is)]
                                         :when (and (dependent? P) (seq is) (seq pidx) (every? (set (keys explicit-b)) is)
                                                    (seq (deducible-tparams P tid)) (not (#{:fnset :mptr-fnset :init-list} (:op e))))
@@ -11080,6 +11085,17 @@
   (let [ps (:ps (:sig g)) np (count (remove #(= :pack-exp (:k %)) ps))]
     (- np (count (filter some? (take-last np (:defaults g)))))))
 
+(defn- guide-type-constraints?
+  "cpp-guides-1225: whether the guide `g`'s own type-constraints, `template <Int T> V(T, T) -> V<long>;`, hold for its arguments `a` bound
+  in the scope `s` ([temp.param]/4, [over.match.viable]/3), an alias template's guide's in the guide it is made of; one that cannot be told marks `u`."
+  [g s a u]
+  (if-let [f (when (:tc-of g) (:fscope g))]
+    (let [[fs fargs] (f s)] (guide-type-constraints? (:tc-of g) fs fargs u))
+    (or (not-any? :tc (:params g))
+        (let [d (atom false)
+              v (binding [sema/*constraint-doubt* d] (type-constraints-satisfied? g a s))]
+          (or v (do (when @d (reset! u true)) false))))))
+
 (defn- guide-candidate!
   "The guide `g` deduced from the arguments `args` (`il`: its first parameter an initializer_list<E> deduced from the
   list's elements, [temp.deduct.call]/1), its specialization registered as a function, or nil (a drop, counted in `drops`)."
@@ -11161,7 +11177,7 @@
                       ;; (cpp-guides-1225: the class template's constraint is the implicit guides' alone, [over.match.class.deduct]/1.1.3; a
                       ;; guide written has its own. Asked of it, whose scope has none of the class's parameters, it was unsure and the
                       ;; guide dropped: the constructor's type taken, 4 bytes for 8, <ranges>'s transform_view none)
-                      (when (and (or (= :user (:kind g)) (ok (:class-constraint (tmpl (:ctid g))))) (ok (:constraint g)) (ok-t (:trailing g)))
+                      (when (and (guide-type-constraints? g cs a u) (or (= :user (:kind g)) (ok (:class-constraint (tmpl (:ctid g))))) (ok (:constraint g)) (ok-t (:trailing g)))
                         (let [;; (and a decltype of its types that fails with the arguments bound, a substitution's failure as a function template's)
                               failed (when-not (sema/checking?) (atom false))
                               ft (binding [sema/*cutoff* Long/MAX_VALUE sema/*decltype-failed* (or failed sema/*decltype-failed*)] ((:mk g) cs))
@@ -11358,7 +11374,7 @@
             g2id (next-id)
             g2 (cond-> (assoc (dissoc g :sig) :id g2id :params params :pattern-of nil :insts {}
                               :mk (fn [s] ((:mk g) (first (fscope s))))
-                              :fscope fscope :result result :alias (:id at))
+                              :fscope fscope :tc-of g :result result :alias (:id at))
                  true (dissoc :user-node))
             sig (when-not unsure?
                   (try (binding [sema/*cutoff* Long/MAX_VALUE]
@@ -11628,7 +11644,8 @@
          (catch arbace.lang.ExceptionInfo _ nil))))
 
 (reset! sema/hooks
-        {:declare declare-template
+        {:ctad-placeholder cx-ctad-placeholder
+         :declare declare-template
          :tmpl-head tmpl-head
          ;; (cpp-sema-rest5: a template's pattern node, a member function template's static-ness for sema's rv)
          :tmpl-pattern (fn [tid] (:pattern (tmpl tid)))

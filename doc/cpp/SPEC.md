@@ -1182,6 +1182,8 @@ A class, alias or variable template with a constraint, named with arguments that
 the code generator too since cpp-guides-1225: a substitution's failure in a signature, a partial specialization, a requirement or a
 deduction guide's type (`constrained-names.cpp`, `constrained-names-2.cpp`). A deduction guide written for a constrained class template has its own
 constraints; the template's are asked for the guides made from its constructors ([over.match.class.deduct]/1; `guides-*.cpp`).
+A guide's own type-constraints count too, those of its template-head and of an abbreviated parameter (`guides-type-constraints.cpp`). A template
+parameter pack given in part is still deduced from the parameters that name it ([temp.arg.explicit]/9, `explicit-packs-extended.cpp`).
 `CPP_NO_MEMO=1` keeps none, the control: the forms are the same with and without. `sizeof` and `alignof` of a class not defined yet are
 ill-formed, a substitution's failure.
 An array declared without a bound has the one its completing declaration, its definition outside the class template or its explicit
