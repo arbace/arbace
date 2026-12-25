@@ -301,9 +301,11 @@
       [next])))
 
 (defn- reserved
-  "Where a reservation made before may still be used (§44.11): the places from which a store-conditional is reached with no load-reserved, clear
-  or system call first, as a set; :all when a call stands between such a pair somewhere, the place one of a function's entry, a landing or
-  what follows a call, since every function may then run with a reservation held. FS the program's functions."
+  "Whether some place where a thread can resume may stand between a load-reserved and the store-conditional that uses it (§44.11): :all, the mark then
+  at every such place of the program, else nil. Such a place is one from which a store-conditional is reached with no load-reserved, clear or system call
+  (which clears) first, and that is a function's entry, a landing, what follows a call, or gone to from itself or from after it in the text. Every place of
+  the program, not these alone: the mark finds that another thread has run by what that thread's own marks have written, so a loop that only stores needs
+  its mark for another's pair. FS the program's functions, each one's places in the text's order."
   [insn {:keys [bodies landings]}]
   (let [has (fn [a ws] (some (fn [s] (some #(and (seq? %) (ws (first %))) (tree-seq seq? seq s))) (:ss (insn a))))
         needs (reduce into #{}
@@ -315,9 +317,11 @@
                         (let [as (remove #(or (seen %) (ends? %)) (before g))] (recur (into seen as) (into (pop todo) as)))
                         seen)))))
         through (or (some needs (keys bodies)) (some needs (mapcat val landings))
-                    (some (fn [[_ b]] (some #(let [x (insn %)] (and (= 'call (first (:end x))) (needs (:next x)))) b)) (when (seq needs) bodies)))]
-    ;; the controls: :reserved-local the calls between a pair not seen, :reserved-calls the places of a function without one not
-    (cond (and through (not= *mutant* :reserved-local)) :all (= *mutant* :reserved-calls) #{} :else needs)))
+                    (some (fn [[_ b]] (some #(let [x (insn %)] (and (= 'call (first (:end x))) (needs (:next x)))) b)) (when (seq needs) bodies)))
+        back (some (fn [[_ b]] (let [at (zipmap b (range))]
+                                 (some (fn [a] (some #(and (needs %) (at %) (<= (long (at %)) (long (at a)))) (goes-to (insn a)))) b))) (when (seq needs) bodies))]
+    ;; the controls: :reserved-local and :edge-own the marks at the places themselves alone, :reserved-calls a pair with no call between not seen
+    (cond (#{:reserved-local :edge-own} *mutant*) needs (or through (and back (not= *mutant* :reserved-calls))) :all :else nil)))
 
 (defn- elsewhere? "Whether going to A from the function of ENTRY is going to another function." [{:keys [entries]} entry a]
   (and (entries a) (not= a entry)))
@@ -998,8 +1002,8 @@
                                 [(list 'x (list 'ei (list 'st "u64" (list 'g shared) (list 'g state))))]))))])
 (defn- switched "switch-check of the program being lowered, nothing in one that makes no thread." []
   (when (:threads *g*) (switch-check (:state *g*) (:shared *g*) (get (:offset *g*) :resv-size))))
-(defn- edge-switched "`switched` at the place A a backward branch goes to, where ci has let the others run every 20000 of them and calls (§44.11), when a
-  reservation may still be used there (`reserved`). The controls' :edge-kept leaves it out." [a]
+(defn- edge-switched "`switched` at the place A a backward branch goes to, where ci has let the others run every 20000 of them and calls (§44.11), in a
+  program where such a place may stand between a pair (`reserved`). The controls' :edge-kept leaves it out." [a]
   (let [r (:reserved *g*)] (when (and (or (= :all r) (contains? r a)) (not= *mutant* :edge-kept)) (switched))))
 
 (declare node holed made-function)
@@ -1553,7 +1557,7 @@
                                (list 'do [(trap (str "a jump by a buffer older than the last one filled at " (hex a) ", at another stack pointer"))])))
                        (give mine) ['(ret)])))
         go (fn [from a next-in-text] (cond (elsewhere? fs entry a) (tail a nil) (= a next-in-text) []
-                                           :else (concat (when (and (:threads *g*) (<= (long a) (long from)) (not= *mutant* :no-yield)) (tick)) [(list 'jmp (label a))])))
+                                           :else (concat (when (and (:threads *g*) (<= (long a) (long from)) (not (#{:no-yield :edge-own} *mutant*))) (tick)) [(list 'jmp (label a))])))
         ;; a call through a register: a trap by name at each target that reads a cell with no defined value here (undef-any-1223,
         ;; `undefined-at`'s :targets), before the jump that the candidates are compared with
         traps-at (fn [a x x1] (for [[g cs] (get-in fs [:targets a])]

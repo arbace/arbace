@@ -34003,10 +34003,13 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   hands, each with its mark (a9a3's reading, 2026-12-23):
   - preemption at a backward branch (mach-thread-controls-1226): ci counts a statement list's jumps to a label at or before the statement they leave
     (a838730ba7; flatc's Go and the native emitter's polls count them too) and preempts between the jump and the label, so the mark stands right after the label
-    of each place gone to from itself or from after it, and of each landing (§44.14), before anything of its instruction. It stands only where a reservation
-    can still be used (`reserved`): where a store-conditional is reached with no load-reserved, `clrex` or system call first; and at every such label of the program
-    when that holds at a function's entry, at a landing or after a call, since a function may then run between a pair. So a loop that begins with its load-reserved
-    has none, amd64's units have none, and a real program's unit, `spin-leaf.arm64` (musl's threads, 86 functions), is the one it was, byte for byte. Without the mark (12-25 08:19 UTC to this cure) **a store-conditional passed over another thread's store**: the reservation
+    of each place gone to from itself or from after it, and of each landing (§44.14), before anything of its instruction. It stands at every such label of
+    the program or at none (`reserved`): at every one when some place where a thread can resume, such a label, a function's entry, a landing or what follows a
+    call, may stand between a pair, a store-conditional reached from it with no load-reserved, `clrex` or system call (which clears) first. Not at the pair's own
+    places alone, as it was first built (872951af66): the mark learns that another thread has run from what that thread's marks have written, so another thread's loop
+    that only stores, with no mark, let the pair's store pass. The text's own yield, which marks, hid that on the evaluator, as it comes before ci's count has handed
+    over twice in a row; on the native road, where what leaves the image counts besides, it did not (161 of 200 pairs passed in a program whose loops read eight mapped pages,
+    by hand, 2026-12-25; 0 since). A program each of whose loops begins with its load-reserved has none, amd64's units have none, and a real program's unit, `spin-leaf.arm64` (musl's threads, 86 functions), is the one it was, byte for byte. Without the mark (12-25 08:19 UTC to this cure) **a store-conditional passed over another thread's store**: the reservation
     made, a loop that waits, the other thread run at ci's count and back at the label with no mark, then the store. `mach-*-threads-pair` ended with 4 on both
     instruction sets, where arm64's processor ends with 0, and no row had seen it. ci's structured loops are counted too, and need no mark: `mach$holes`' take at most 64 turns, under the 1,024 at which ci
     looks, the iovecs' in `mach$ecall` end in its mark, and amd64's rows' (`rep`) are in programs that have no reservation;
@@ -34067,7 +34070,9 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
     sum of the ways that failed, 1, 2 and 4. Nothing is bounded and no clock is asked. `:resv-kept` (never dropped at a yield or a switch) ends with 7, `:switch-kept` (not
     at a switch) with 5, since a yield drops it by itself, and `:edge-kept` (no mark at a backward branch's label) and `:reserved-local` (a call between a pair not
     seen, so no mark in the function called) with 4. `mach-arm64-threads-loop` and `mach-riscv64-threads-loop`: the loop alone, in one function with no call between
-    any pair; `:edge-kept` and `:reserved-calls` (no mark where the pair is one function's own) end with 1. In 24 copies of each of arm64's two with 37 to 20,898 calls and
+    any pair; `:edge-kept` and `:reserved-calls` (no mark where the pair is one function's own) end with 1. `mach-*-threads-store`: the same with a child that waits by a loop
+    of no call and only stores. With the text's yield off (`:no-yield`) it must still be right (`:holds true`, a control's entry that is a row), and with the marks
+    at the parent's places alone besides (`:edge-own`) it ends with 1. In 24 copies of each of arm64's two with 37 to 20,898 calls and
     as many branches more before the loops (by hand, 2026-12-25) the right program ended with 0 and `:switch-kept` and `:edge-kept` as above, so the answers don't hang on
     where ci's count stands.
   - No yield at a backward branch (`:no-yield`, on the three `mach-*-threads`: the child waits for ping with no bound). With ci's count on, ci lets the parent run
@@ -34077,7 +34082,7 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   - What hid `:switch-kept` on `mach-*-threads-llsccall`: a turn there is 9 calls and a branch, so ci's count, with 1,024 branches taken at once, always ran out at the
     branch, where no reservation stands, never at a call between the pair. The two rows stay, passing: a reservation outlives calls when no other thread ran.
   - `bin/core-kernel asm-flat[-sample|-amd64|-arm64] --only NAME,...` judges the named programs and the controls that stand on them alone.
-  - **Is the text's own yield still needed?** To let a waiting loop's other thread run, on none of today's roads while they count: the evaluator and ci's nodes, the native image run in
+  - **Is the text's own yield still needed?** For the reservation, no: the marks hold without it (`mach-*-threads-store` under `:no-yield`). To let a waiting loop's other thread run, on none of today's roads while they count: the evaluator and ci's nodes, the native image run in
     the evaluator (`--native`, `mach-arm64-threads` with `:no-yield` ends with 0), and by reading flatc's Go each count backward branches, and the native executable refuses threads. It is
     what a road that counts none would lean on, and it keeps the text's meaning its own. Kept, as recommended, not ruled by the user; the store-conditional's count and the
     hints' yield are apart from it. The mark, where it stands, costs the tightest loop, 20,000,000 turns of `subs` and `b.ne`, 3.07 s
