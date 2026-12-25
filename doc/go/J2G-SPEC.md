@@ -1378,7 +1378,9 @@ methods and each call dispatches by Java's rule. RTA reaches, for an instantiate
 package-private implementations above its own that it does not override (`reach/pp-hidden`). A
 family j2g cannot rename stays the error: one holding an interface's method or a jrt class's
 (their Go names are fixed), or a declaration that overrides both sides (`p.T extends q.S extends
-p.A`, T's method overriding A's package-private one and S's public one). A world without a pair,
+p.A`, T's method overriding A's package-private one and S's public one). A class between them that makes the method public
+in its own package opens it: a subclass's in any package overrides both, one family, no pair and no error
+(java-interp-private-1225; refused before). A world without a pair,
 the shipped program's, names everything as before. **As built (2026-12-06, the Ghidra demo's G4: gson's
 `JsonTreeReader.locationString`, private, over `JsonReader`'s package-private one)**: a private instance
 method of a subclass in another package is a pair's other side too: it overrides nothing, and Java allows it
