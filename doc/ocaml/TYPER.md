@@ -1151,12 +1151,13 @@ refused, and two have no end (below).
   give a type of it to a type outside. A name first given within the arrow (`(module M : T) -> (M.t as 'a)`) is the arrow's own where M.t has
   no meaning outside, and a later `'a` another variable (`globalize!`).
 - A definition's recursive uses are unified with an instance of it (`update_type`): its own variables are not bound by that, so one that is
-  no parameter's is unbound (`type 'a t = 'a * 'b constraint _ * 'a = 'b t`).
+  no parameter's is unbound (`type 'a t = 'a * 'b constraint _ * 'a = 'b t`). A parameter constrained to a type of the definition applied to it
+  is a cycle, below an object or an abbreviation a use that is not regular (`constraint 'a = 'a list t`, `constraint 'a = < m : 'a > t`).
 - `rewrite-items` goes into module types: a local substitution (`type 'a e := 'a t`) or a destructive constraint left its type in a nested
   `module type L = sig val v : int e end`, a right program refused.
 
 Rows: `test/ocaml/typer-repros/sound.txt` and `sound.tsv`, small programs of our own, wrong ones and right ones beside them, as
-`classes.txt`'s; `run.bash` compares both.
+`classes.txt`'s, and `ends.txt`, definitions that had no end here, under a time limit; `run.bash` compares the three.
 
 Named limits; none of these was seen to crash or to print a wrong value:
 
@@ -1168,7 +1169,8 @@ Named limits; none of these was seen to crash or to print a wrong value:
 - without an end here: a program that `ocamlc -i` itself ends with a stack overflow on (typing-modules' merge_constraint.009), and a right one
   of many matches (typing-warnings' fragile_matching, over the 40 s given here as it was before);
 - **right programs refused**: an abbreviation that is its own argument without a constructor between (typing-misc's occur_check: a hole of
-  OCaml's by its own comment);
+  OCaml's by its own comment); a refutation case (`_ -> .`) of an equation between two dependent functions, `(module M : T) -> M.t` and
+  `(module M : T) -> a`, which OCaml finds impossible;
 - printed otherwise than `ocamlc -i`, the verdicts right: the variable of a polytype in a type declaration (`'_`), the `!` of a private row's
   parameter, and `[> `A ] -> int` for `M.t -> int` of a match on a private row's tag;
 - a record of floats or a constructor marked `[@@unboxed]` is a block all the same: only `Obj.tag` and `Obj.size` see it.

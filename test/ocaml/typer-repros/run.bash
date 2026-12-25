@@ -46,16 +46,24 @@ done
 # error, and the typer's own signature or error where its words differ (= where not). A crash is an answer of its own, so never a recorded one
 # sound.txt and sound.tsv, the same (oi-sound-1224, section 36): programs of what a type system must refuse, and right ones beside them
 flat() { cat "$1" 2>/dev/null | tr '\n' ' ' | sed "s/  */ /g; s/ *$//; s/'_weak[0-9]*/'_weak/g"; }
-for set in classes sound; do
+# each set within its time: ends holds definitions the typer once had no end on, so its limit is short. A set stopped by it fails by the name
+# of the program it stopped on, the first without a verdict
+for set in classes sound ends; do
   C=$W/$set; mkdir -p "$C/p"
   awk -v d="$C/p" '/^\(\*\*\* .* \*\*\*\)$/ {n = $2; next} {print > (d "/" n ".ml")}' "$D/$set.txt"
   cut -f1 "$D/$set.tsv" | sed 's/$/.ml/' > "$C/list"
   [ "$(sort "$C/list")" = "$(ls "$C/p" | LC_ALL=C sort | sort)" ] || { echo "FAIL $set: the programs are not $set.tsv's"; fail=1; }
-  (cd "$C" && ARBACE_PATH=$ROOT "$ARBACE_HOST_EXE" -m arbace.repr.ocaml.typer sigs --root p --list list --out out --stdlib "$L" > log 2>&1) || { echo "FAIL $set: $(tail -1 "$C/log" | cut -c1-160)"; fail=1; }
+  limit=${REPROS_LIMIT:-3600}; [ $set = ends ] && limit=${REPROS_ENDS_LIMIT:-300}
+  (cd "$C" && ARBACE_PATH=$ROOT timeout -k 10 "$limit" "$ARBACE_HOST_EXE" -m arbace.repr.ocaml.typer sigs --root p --list list --out out --stdlib "$L" > log 2>&1); rc=$?
+  [ $rc != 124 ] && [ $rc != 137 ] || { while read -r f; do [ -e "$C/out/$f.err" ] || [ -e "$C/out/$f.sig" ] || break; done < "$C/list"
+    echo "FAIL $set: stopped after $limit s, no end on $f"; fail=1; }
+  [ $rc = 0 ] || [ $rc = 124 ] || [ $rc = 137 ] || { echo "FAIL $set: $(tail -1 "$C/log" | cut -c1-160)"; fail=1; }
   n=0; bad=0
   while IFS=$'\t' read -r name verdict theirs ours; do
     n=$((n+1)); [ "$ours" = = ] && ours=$theirs
-    if [ -s "$C/out/$name.ml.err" ]; then got="no $(flat "$C/out/$name.ml.err")"; else got="ok $(flat "$C/out/$name.ml.sig")"; fi
+    if [ -s "$C/out/$name.ml.err" ]; then got="no $(flat "$C/out/$name.ml.err")"
+    elif [ ! -e "$C/out/$name.ml.sig" ]; then got="no verdict"
+    else got="ok $(flat "$C/out/$name.ml.sig")"; fi
     [ "$got" = "$verdict $ours" ] || { echo "FAIL $set/$name: want $verdict $ours"; echo "  got $got" | cut -c1-400; bad=$((bad+1)); fail=1; }
   done < "$D/$set.tsv"
   echo "$set: $((n-bad)) of $n"
