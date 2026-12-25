@@ -327,7 +327,7 @@
 (defn- region [f]
   (region-of (fn [^ArrayList ops] (binding [*ops* ops] (f)))))
 
-(declare raise-e raise-s raise-def raise-items rv conv-to)
+(declare raise-e raise-s raise-def raise-items rv conv-to vla-sizes)
 
 (defn- vregion
   "A region holding x's operations, its value yielded; converted to t where t is a bit-field's own type (a branch of `c ? s.b : -1`)."
@@ -582,6 +582,11 @@
       (let [p (place) v (conv-to (value-of x) ct)]
         [(emit! 'flat.store [p (first v)] (form-attrs f kids) t) :value t]))))
 
+(def ^:private ^:dynamic *params*
+  "While a parameter's array sizes are raised (raise-def): the places of the parameters before it, by name. The checker gives a
+  parameter named in another's type an entry of the prototype's, with no name (arbace.c.build's :param-names)."
+  nil)
+
 (defn- place-of
   "x raised as a place where C wants one (an lvalue), or as a value (a struct returned, a compound literal's ...)."
   [x]
@@ -665,7 +670,7 @@
           (and (nil? e) (not (:builtin r)) (not (:lv r)) (contains? r :v))
           [(emit! 'core.enum-ref [] (leaf-attrs f) t) :value t]
           (:builtin r) [(emit! 'core.lit [] (assoc (leaf-attrs f) :c.builtin true) t) :value t]
-          :else (let [d (when e (.get *env* (:id e)))]
+          :else (let [d (when e (or (.get *env* (:id e)) (when-not (:file-scope e) (get *params* (str (if (symbol? f) f (second f)))))))]
                   ;; an identifier the checker gave neither an entry nor an lvalue is no place: counted, to be seen
                   (when-not (or e (:lv r)) (count! :ref-no-entry))
                   [(emit! 'place.ref (if d [d] []) (leaf-attrs f) :place) :place t])))
@@ -726,7 +731,9 @@
           (sizeof alignof) (if (data-pos? (nth f 1))
                              [(emit! 'core.query [] (leaf-attrs f) t) :value t]
                              [(emit! 'core.query [] (form-attrs f [1]) t #(vector (vregion (nth f 1)))) :value t])
-          (sizeof-type alignof-type offsetof types-compatible?) [(emit! 'core.query [] (leaf-attrs f) t) :value t]
+          sizeof-type (let [ty (nth f 1) zs (when (and (nil? (:v (raw-of f))) (:tt (raw-of f))) (vla-sizes ty (:tt (raw-of f))))]
+                        [(emit! 'core.query [] (leaf-attrs f) t (when (seq zs) #(mapv vregion zs))) :value t])
+          (alignof-type offsetof types-compatible?) [(emit! 'core.query [] (leaf-attrs f) t) :value t]
           label-addr [(emit! 'core.label-addr [] (leaf-attrs f) t) :value t]
           (real imag) (let [[v kind] (raise-e (nth f 1))]
                         [(emit! 'num.part [v] (form-attrs f [1]) (if (= kind :place) :place t)) kind t])
@@ -821,13 +828,21 @@
   "A variable length array's sizes as its declarator writes them (queue 799): the size form of its tag (array SIZE ELEM) at each
   level its type is variable (:vla, no :n), outermost first; none when the declarator's tag does not spell the type (a typedef
   of a VLA's: its size evaluated at the typedef)."
-  [sym t]
-  (loop [tag (:tag (meta sym)) t (some-> t chk/unq) out []]
+  [tag t]
+  (loop [tag tag t (some-> t chk/unq) out []]
     (cond
       (not (and (map? t) (= :array (:k t)))) out
       (and (seq? tag) (= 'array (first tag)) (= 3 (count tag)))
       (recur (nth tag 2) (some-> (:of t) chk/unq) (if (and (:vla t) (nil? (:n t))) (conj out (second tag)) out))
       :else [])))
+
+(defn- row-sizes
+  "The sizes of the variable length array a pointer leads to, as its declarator writes them (c2r-vla-params-1225): a parameter's
+  `double a[n][m]`, whose first size is no part of its type, an object's `int (*t)[n + 1]`; none for any other."
+  [sym t]
+  (let [tag (:tag (meta sym)) t (some-> t chk/unq) to (when (= :ptr (:k t)) (some-> (:to t) chk/unq))]
+    (when (and (= :array (:k to)) (:vla to) (seq? tag) (or (and (= 'array (first tag)) (<= 2 (count tag) 3)) (and (= '* (first tag)) (= 2 (count tag)))))
+      (vla-sizes (last tag) to))))
 
 (defn- local!
   "A block's object: place.local for its declarator (a pair's symbol, or a c/var's), its initializer stored after it. A
@@ -841,7 +856,7 @@
                 (:cleanup r) (update :c.res dissoc :cleanup)
                 wrapper (assoc :c.var (form-attrs wrapper (if has-init [1 2] [1])))
                 (not wrapper) (assoc :c.pair true))
-        sizes (when (and r (:t r) (:vla (chk/unq (:t r)))) (vla-sizes sym (:t r)))
+        sizes (when (and r (:t r)) (if (:vla (chk/unq (:t r))) (vla-sizes (:tag (meta sym)) (:t r)) (row-sizes sym (:t r))))
         p (emit! 'place.local [] attrs :place (when (seq sizes) #(mapv vregion sizes)))]
     (when (and e (:id e)) (.put *env* (:id e) p))
     (when has-init
@@ -868,8 +883,15 @@
                           outer (java.util.HashSet. (.keySet *env*))]
                       (emit! 'unit.defn [] (form-attrs f (range 3 (count f))) nil
                              #(vector (region (fn []
-                                                (doseq [p ps :when (symbol? p) :let [e (res-of p)] :when (and e (:id e))]
-                                                  (.put *env* (:id e) (emit! 'place.param [] {:c.name (name p) :c.type (enc (:t e))} :place)))
+                                                (reduce (fn [seen p]
+                                                          (let [e (when (symbol? p) (res-of p))]
+                                                            (if-not (and e (:id e)) seen
+                                                              (let [zs (seq (row-sizes p (:t e)))
+                                                                    v (emit! 'place.param [] {:c.name (name p) :c.type (enc (:t e))} :place
+                                                                             (when zs (fn [] (binding [*params* seen] (mapv vregion zs)))))]
+                                                                (.put *env* (:id e) v)
+                                                                (assoc seen (name p) v)))))
+                                                        {} ps)
                                                 (binding [*ret* rt
                                                           *scope* (assoc (build/order-scope body)
                                                                          :outer (if *scope* outer (java.util.HashSet.)))]
@@ -1204,6 +1226,8 @@
                       (and (= 'scf.for nm) (= 'for (undatum (:c.head a))))
                       (build a (concat [(vec-of a (entries (ritems 0)))] (ritems 1) (ritems 2) (ritems 3)))
                       (= 'scf.for nm) (build a (concat (ritems 1) (ritems 3)))
+                      ;; a type's sizes (sizeof (int[n][m])) are in its form
+                      (and (= 'core.query nm) (contains? a :c.form)) (build a [])
                       :else (build a (concat (when-not (= 'place.ref nm) (args 0)) (all-ritems))))
                   _ (when-not (or (:implicit a) (part? f)) (made-by! f op))
                   f (wrap a f)
