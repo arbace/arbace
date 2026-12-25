@@ -833,6 +833,11 @@
   CPUID.1's EDX, FPU (0), CX8 (8), CMOV (15), SSE (25), SSE2 (26)."
   {:asm-arm64 0x103 :asm-riscv64 0x112d :asm-amd64 0x6008101})
 
+(def ^:private stack-top
+  "The top of the program's stack (asm-large-1225): above crt's MapBase (0x7f0000000000), from which its small mappings go up, by 960 GiB, and
+  below crt's own stack (StackTop, 0x7fffff000000) by about 64 GiB: nothing is mapped below it but at the program's own asking."
+  0x7ff000000000)
+
 (def ^:private random-bytes "AT_RANDOM's 16 bytes, fixed (a judged run must repeat): \"arbace-at-random\"." (map long (.getBytes "arbace-at-random" "ISO-8859-1")))
 
 (defn- phdr-address
@@ -1230,7 +1235,13 @@
                                         (for [{:keys [from to]} loaded]
                                           (eff (call sys '(i 9) (list 'i from) (list 'i (- (long to) (long from))) '(i 3) '(i 50) '(i -1) '(i 0))))
                                         (for [[i s] statics] (eff (list 'copy (list 'i (:from s)) (list 'g i) (count (:data s)))))
-                                        [(eff (list 'is 0 (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))))]
+                                        ;; the stack at a place of its own, with nothing mapped below it (asm-large-1225): at crt's next free
+                                        ;; address, MapBase, it had a mapping of 1 GiB or more right under it (crt.PlaceLarge's, the highest
+                                        ;; room below MapBase), and a frame past its 8 MiB wrote there where Linux, whose mappings lie 128 MiB
+                                        ;; or more below the stack's limit, faults; the controls' :stack-anywhere
+                                        [(eff (list 'is 0 (if (= flat/*mutant* :stack-anywhere)
+                                                            (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))
+                                                            (call sys '(i 9) (list 'i (- stack-top (long stack-size))) (list 'i stack-size) '(i 3) '(i 50) '(i -1) '(i 0)))))]
                                         (if *arguments*
                                           ;; argc; each argument's string copied (3 the index, 4 where it goes, 5 where it comes from, 6 its byte), its
                                           ;; pointer after argc; argv's end and the environment's stay the mapping's zeros, the auxiliary vector after them
