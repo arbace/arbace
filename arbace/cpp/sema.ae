@@ -19384,9 +19384,13 @@
   "Whether the expression or type of the text `t`, written in `scope` of an instantiated body, surely depends on no template parameter,
   [temp.dep]: each name in it is a namespace's, or a local variable's whose declared type is such; no placeholder, `this` or closure."
   [scope ^String t nm ^long depth]
-  (let [ts (loop [ts (mapv second (ct/tokens t)) out []] ; (sizeof (...) has a type that depends on nothing)
+  (let [ts (mapv second (ct/tokens t))
+        ;; (a value of a type that names no parameter, N or sizeof (T), makes a call's argument depend on nothing; within a type, Arr<N> or
+        ;; int[N], it does: acd00's reading)
+        value? (and (zero? depth) (not-any? #{"<"} ts))
+        ts (loop [ts ts out []]
              (cond (empty? ts) out
-                   (and (= "sizeof" (first ts)) (= "(" (second ts)))
+                   (and value? (= "sizeof" (first ts)) (= "(" (second ts)))
                    (recur (loop [r (nnext ts) d 1] (if (or (empty? r) (zero? d)) r (recur (next r) (long (case (first r) "(" (inc d) ")" (dec d) d))))) (conj out "0"))
                    :else (recur (next ts) (conj out (first ts)))))
         id? #(re-matches #"[A-Za-z_]\w*" (str %))
@@ -19400,7 +19404,7 @@
                            (or (#{"::" "." "->"} p) (plain? x)) true
                            :else (let [[s e] (loop [s scope] (when s (if-let [es (seq (.get ^java.util.HashMap (:names s) (ucn-name x)))] [s (peek (vec es))] (recur (:parent s)))))]
                                    (cond (nil? s) (= x nm) ; (found by its arguments alone; another is a macro's)
-                                         (or (= :ns (:kind s)) (:plain-type e)) true
+                                         (or (= :ns (:kind s)) (and value? (:plain-type e))) true
                                          (and (= :var (:e e)) (#{:block :fn} (:kind s)))
                                          (when-let [qt (:written-type (var* (:id e)))] (nondependent-text? s qt nil (inc depth)))
                                          (= :field (:e e)) (when-let [qt (:written-type (nth (:fields (abi/cls-peek (:cls e))) (:i e) nil))] (nondependent-text? s qt nil (inc depth)))
