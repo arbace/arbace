@@ -1,4 +1,4 @@
-// cpp-census-2-1225: __builtin_bit_cast at run time, std::bit_cast's and std::endian programs' (<bit>); refused by name before
+// cpp-census-2-1225: __builtin_bit_cast at run time, std::bit_cast's; refused by name before
 extern "C" int printf(const char*,...); extern "C" void*memcpy(void*,const void*,unsigned long);
 template<class T,class F>constexpr T bc(const F&f)noexcept{return __builtin_bit_cast(T,f);}
 struct A{int a,b;};struct C8{unsigned char c[8];};struct alignas(16)Q{long x,y;};struct C16{char c[16];};struct E{};struct E2{};enum class En:short{a=4};struct B{bool b;};struct M{float f;int:0;};struct F2{float x,y;};struct D3{double a;char*p;int k;};
