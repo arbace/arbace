@@ -8595,6 +8595,12 @@
 ;; (cpp-rt-own2: an atom while ce-object evaluates a namespace-scope object's initializer, which may then take the address of an
 ;; object of static storage duration, [expr.const]/13's address constant: ce-global-addr; it holds true once one was taken)
 (def ^:dynamic *ce-gaddr* nil)
+;; (cpp-owed-3-1225: true while static-object evaluates the initializer of an object of static storage duration, every address kept as a location, the
+;; object's own among them; *ce-self* its cell, the variable and its type)
+(def ^:dynamic *ce-static* false)
+(def ^:dynamic *ce-self* nil)
+;; (the temporaries that the variable extends, [class.temporary]/6: {:in? a predicate of their nodes, :n a counter}; their cells marked ::tmp)
+(def ^:dynamic *ce-extended* nil)
 (def ^:dynamic *ce-refusing* false) ; constexpr-refusal's evaluation (cpp-part-address-1225)
 
 (def ^:dynamic *vci-active*
@@ -8898,11 +8904,11 @@
   nil)
 
 (def ^:private ce-from ::from)
-(defn- ce-made [v cell] (if (and (map? v) (checking?)) (vary-meta v assoc ::from cell) v))
+(defn- ce-made [v cell] (if (and (map? v) (or *ce-static* (checking?))) (vary-meta v assoc ::from cell) v))
 (defn- ce-adopt!
   "The objects made in cells of their own within the value `v`, now at `path` of `cell`, aliased there (the first placing alone)."
   [cell path v]
-  (when (and *ce-moved* (checking?))
+  (when (and *ce-moved* (or *ce-static* (checking?)))
     (letfn [(walk [path v]
               (cond (map? v) (do (when-let [x (::from (meta v))]
                                    (when-not (or (identical? x cell) (contains? @*ce-moved* x))
@@ -9027,7 +9033,7 @@
   [v]
   (and (map? v) (contains? v ::base)))
 
-(declare ce-get ce-loc?)
+(declare ce-get ce-loc? ce-gaddr? ce-null? ce-global-addr ce-fn-addr)
 
 ;; (h-cpp-consteval: a base may also be the location of an array subobject, {::cell ::path}: a member array's elements)
 (defn- ce-elems [p] (let [b (::base p)] (cond (vector? b) b (ce-loc? b) (let [v (ce-get b)] (if (vector? v) v (not-constant "a pointer into a non-array"))) :else @b)))
@@ -9037,6 +9043,68 @@
   [p ^long n]
   (let [i (+ (long (::i p)) n)]
     (if (<= 0 i (long (or (::n p) (count (ce-elems p))))) (assoc p ::i i) (ce-sure! "pointer arithmetic outside the bounds of its array (index " i ")"))))
+
+(defn ce-mptr "cpp-owed-3-1225: the expression of the pointer to member that the evaluator's value is, or nil." [v] (when (map? v) (::mpv v)))
+
+(defn- ce-path-type
+  "cpp-owed-3-1225: [offset type] of the subobject at `path` of an object of type `t`; nil for a bit-field or a path that isn't there."
+  [t path]
+  (loop [t (abi/unq t) off 0 ks (seq path)]
+    (if-let [[k & more] ks]
+      (cond (and (abi/class? t) (integer? k))
+            (when-let [fd (nth (:fields (abi/cls (:id t))) k nil)] (when-not (:bits fd) (recur (abi/unq (:ty fd)) (+ off (long (abi/field-offset (:id t) k))) more)))
+            (abi/class? t)
+            (when-let [i (first (keep-indexed (fn [i b] (when (= [:b (:cls b)] k) i)) (:bases (abi/cls (:id t)))))]
+              (recur {:k :class :id (second k)} (+ off (long (nth (:bases (abi/layout (:id t))) i))) more))
+            (or (abi/arr? t) (= :vec (:k t))) (recur (abi/unq (:of t)) (+ off (* (long k) (long (abi/size-of (:of t))))) more)
+            :else nil)
+      [off t])))
+
+(defn- ce-root-type
+  "cpp-owed-3-1225: the type of the object that the cell `c` holds, a static variable's or static-object's own; nil for any other."
+  [c]
+  (cond (and *ce-self* (identical? c (:cell *ce-self*))) (:ty *ce-self*)
+        (::var (meta c)) (:ty (var-def (var* (::var (meta c)))))
+        (::tmp (meta c)) (:ty (::tmp (meta c)))
+        :else nil))
+
+(defn- ce-element-ptr
+  "cpp-owed-3-1225: the pointer to an element, `&a[i]`, as one into its array, which moves within it."
+  [p]
+  (let [l (ce-res p) path (vec (::path l))]
+    (or (when (integer? (peek path))
+          (let [up (pop path) v @(::cell l) x (when-not (= ::unknown v) (if (seq up) (get-in v up) v))
+                [_ t] (when-let [r (ce-root-type (::cell l))] (ce-path-type r up))
+                n (cond (vector? x) (count x) (and t (abi/arr? t)) (:n t (bit-shift-left 1 40)))]
+            (when n {::base (assoc l ::path up) ::i (peek path) ::n n})))
+        p)))
+
+(defn- ce-element-loc
+  "cpp-owed-3-1225: the location of the element that the pointer `p` into an array points to."
+  [p]
+  (let [b (::base p)]
+    (cond (ce-loc? b) (update b ::path conj (::i p)) (vector? b) p :else {::cell b ::path [(::i p)]})))
+
+(defn ce-place
+  "cpp-owed-3-1225: where the pointer or reference `v` of static-object's value points: [:null], [:fn id], [:var id offset], [:self offset],
+  [:str literal offset] or [:tmp cell offset], ce-extended's; nil when it is no address constant, [expr.const]/13."
+  [v]
+  (letfn [(at [l path]
+            (let [l (ce-res l) c (::cell l) m (meta c) path (into (vec (::path l)) path)]
+              (if-let [lit (::str m)]
+                (when-let [[off _] (ce-path-type (:ty lit) path)] [:str lit off])
+                (when-let [[off _] (when-let [r (ce-root-type c)] (ce-path-type r path))]
+                  (cond (and *ce-self* (identical? c (:cell *ce-self*))) [:self off] (::tmp m) [:tmp c off] :else [:var (::var m) off])))))]
+    (cond (and (number? v) (zero? (double v))) [:null]
+          (ce-null? v) [:null]
+          (ce-gaddr? v) (into [:var] (ce-global-addr v))
+          (ce-fn-addr v) [:fn (ce-fn-addr v)]
+          (ce-ptr? v) (let [b (::base v) i (long (::i v))]
+                        (cond (vector? b) (when-let [a (::lit v)] [:str a (* i (long (abi/size-of (:of (abi/unq (:ty a))))))])
+                              (ce-loc? b) (at b [i])
+                              :else (at {::cell b ::path []} [i])))
+          (ce-loc? v) (at v [])
+          :else nil)))
 
 (defn- ce-same-base? [a b]
   (let [x (::base a) y (::base b)]
@@ -9210,9 +9278,13 @@
 (def ^:dynamic *ce-unknown* nil) ; atom {key cell}
 
 (defn- ce-unknown-loc [k]
-  (if-let [a *ce-unknown*]
-    {::cell (or (get @a k) (let [c (atom ::unknown)] (swap! a assoc k c) c)) ::path []}
-    {::cell (atom ::unknown) ::path []}))
+  ;; (cpp-owed-3-1225: a static variable's cell marked with the variable, ce-place's)
+  (let [fresh #(atom ::unknown :meta (when (and *ce-static* (= :var (first k)))
+                                     (let [v (var* (second k))]
+                                       (when (and (#{:global :member-static :static-local} (:storage v)) (not (:tls v)) (or (not= :static-local (:storage v)) (:fn-of v))) {::var (:id v)}))))]
+    (if-let [a *ce-unknown*]
+      {::cell (or (get @a k) (let [c (fresh)] (swap! a assoc k c) c)) ::path []}
+      {::cell (fresh) ::path []})))
 
 ;; h-cpp-consteval: the cells of the complete const objects of an evaluation (an atom of a set of cells, compared by identity):
 ;; a const or constexpr local once its initialization is complete ([dcl.type.cv]/4, [expr.const]/5.16: a modification of a const
@@ -9241,6 +9313,13 @@
         (when rc (ub! e "modifying a const object")))))))
 
 (defn- ce-cell-loc [v] (let [c (atom v)] (ce-adopt! c [] v) {::cell c ::path []}))
+(defn- ce-extends!
+  "cpp-owed-3-1225: the number of the temporary of the node `x`, one of static-object's variable's own, in the order that they are made; else nil."
+  [x]
+  (when (and *ce-static* *ce-extended* ((:in? *ce-extended*) x)) (dec (long (swap! (:n *ce-extended*) inc)))))
+(defn- ce-extended-loc "The location of such a temporary, of type `t` and value `v`." [n t v]
+  (let [l (ce-cell-loc v)] (alter-meta! (::cell l) assoc ::tmp {:n n :ty t}) l))
+(defn ce-extended "Its {:n :ty :v}, of its cell." [c] (assoc (::tmp (meta c)) :v @c))
 
 (defn- ce-static-addr
   "cpp-rt-own2: the address of the glvalue `e` as ce-gaddr? holds it when `e` names an object of static storage duration (a
@@ -9363,6 +9442,7 @@
       (ce-loc? v) (if (abi/ptr? t) v (if (= :bool (abi/bn t)) 1 (not-constant "a pointer as " (pr-str t))))
       ;; (cpp-ce2: a pointer to data member's value)
       (and (map? v) (contains? v ::mdata)) (if (abi/mptr? t) v (not-constant "a pointer to member as " (pr-str t)))
+      (ce-mptr v) (cond (abi/mptr? t) v (= :bool (abi/bn t)) 1 :else (not-constant "a pointer to member as " (pr-str t)))
       ;; (cpp-p2564: a function's address, *ce-fnptr*'s)
       (and (map? v) (contains? v ::fnp)) (if (abi/ptr? t) v (not-constant "a function's address as " (pr-str t)))
       ;; (cpp-rt-own2: the address of an object of static storage duration, ce-object's: a pointer's value alone)
@@ -9533,7 +9613,7 @@
                                                                     (let [r (bigint (.toBigInteger (java.math.BigDecimal. d)))] (or (< r lo) (> r hi))))
                                                             (surely-not-constant e "overflow in constant expression"))))
                                                       (ce-wrap t (if (and (= :fp->int (:ck e))) (fp->long v) (from-src (:ty (:e e)) t v)))))
-                 :to-bool (if (or (ce-ptr? v) (ce-loc? v) (ce-gaddr? v) (and (map? v) (contains? v ::fnp)))
+                 :to-bool (if (or (ce-ptr? v) (ce-loc? v) (ce-gaddr? v) (ce-mptr v) (and (map? v) (contains? v ::fnp)))
                             (if (and (map? v) (::weak v))
                               ;; (no place of its own: at the variable the evaluation is for)
                               (throw (ex-info (str "not a constant: the address of '" (::weak v) "' may be null (a weak symbol)")
@@ -9542,7 +9622,7 @@
                             (if (zero? (double v)) 0 1))
                  ;; (cpp-rt-own2: a derived class's address of static storage duration to its non-virtual base's, offset by its place)
                  ;; (cpp-ce2, the checker: a pointer to an object, its base subobject's location, [conv.ptr]/3; a null pointer null)
-                 :base (cond
+                 :base (let [v (if (and *ce-static* (ce-ptr? v)) (ce-element-loc v) v)] (cond
                          (and (or (checking?) *ce-manifest*) (number? v) (zero? (double v))) 0
                          (and (or (checking?) *ce-manifest*) (ce-loc? v))
                          (let [fc (some-> (:ty (:e e)) abi/unq :to abi/unq :id) tc (some-> t abi/unq :to abi/unq :id)
@@ -9553,7 +9633,7 @@
                          (let [fc (some-> (:ty (:e e)) abi/unq :to abi/unq :id) tc (some-> t abi/unq :to abi/unq :id)
                                [_ off vb] (when (and fc tc) (abi/base-path fc tc))]
                            (if (and off (nil? vb)) (update v ::off + (long off)) (not-constant "an address to a virtual base")))
-                         (not-constant "cast :base")))
+                         (not-constant "cast :base"))))
                  ;; (cpp-ce2, the checker: static_cast of a pointer to a base to its derived class's, [expr.static.cast]/11: the
                  ;; derived object the base subobject is in; one it is not in, undefined, no constant)
                  :derived (cond
@@ -10125,6 +10205,10 @@
                        (let [v (var* (:id a))] (and v (not (abi/ref? (:ty v))) (abi/arr? (abi/unq (:ty v))) (#{:global :member-static} (:storage v)))))
                   (let [n (long (or (:n (abi/unq (:ty (var* (:id a))))) 0))]
                     {::base (assoc (ce-unknown-loc [:var (:id a)]) ::uvar (:id a) ::arr-n n) ::i 0 ::n n})
+                  ;; (cpp-owed-3-1225: a static array's address, its elements' formed and none read; one of unknown bound taken as it comes)
+                  (and *ce-static* (= :var (:op a)) (not (contains? env (:id a)))
+                       (let [v (var* (:id a))] (and v (abi/arr? (abi/unq (:ty v))) (#{:global :member-static :static-local} (:storage v)))))
+                  {::base (ce-lv a env) ::i 0 ::n (long (or (:n (abi/unq (:ty (var-def (var* (:id a)))))) (bit-shift-left 1 40)))}
                   ;; (cpp-part-address-1225: an automatic or a thread's array of known bound, marked as ce-lv's, for constexpr-refusal alone)
                   (and *ce-refusing* (= :var (:op a)) (not (contains? env (:id a)))
                        (let [v (var* (:id a))] (and v (:n (abi/unq (:ty v))) (or (:tls v) (#{:local :param} (:storage v))))))
@@ -10144,6 +10228,7 @@
        ;; [expr.sub]/1. Before, the pointer first; the index's value now one binding for its uses, which had called ev on it again
        ;; (no effect seen twice: `a[i++]` and `a + i++` were 22 before as well, subscript-order's control))
        :ptradd (let [[p nv] (if (:n-first e) (let [nv (ev (:n e))] [(ev (:p e)) nv]) (let [p (ev (:p e))] [p (ev (:n e))]))
+                     p (if (and *ce-static* (ce-loc? p)) (ce-element-ptr p) p)
                      ;; (cpp-vec, 2026-11-25, the checker: a location that is an array's element, `&"test"[q]`, moved within the
                      ;; array, [expr.add]/4.2: its index moved, 0 to one past the last element; outside them undefined)
                      arr-el (when (and (checking?) (ce-loc? p) (integer? (peek (vec (::path p)))))
@@ -10206,7 +10291,19 @@
                     (let [qc (:cls (abi/unq t))
                           bp (or (ce-base-path qc fc) (not-constant "a pointer to member of a virtual or ambiguous base"))]
                       {::mdata [qc (conj bp (:cx-i e))]})
-                    (not-constant "the expression :mptr-data"))
+                    (if *ce-static* {::mpv e} (not-constant "the expression :mptr-data")))
+       ;; (cpp-owed-3-1225: std::initializer_list's object, its first element's address and the count, [dcl.init.list]/5-6)
+       :std-init-list (if (and *ce-static* (not (when (abi/class? (abi/unq (:elem e))) (not (trivial-dtor? (:id (abi/unq (:elem e))))))))
+                        (let [n (ce-extends! e) k (long (:n e)) el (:elem e)
+                              v (mapv #(ce-store el (ce-init el % env)) (:items e))
+                              l (if n (ce-extended-loc n {:k :arr :n (max k 1) :of el} v) (let [l (ce-cell-loc v)] (ce-temp! (::cell l)) l))]
+                          {::cls (:id (abi/unq t)) 0 {::base l ::i 0 ::n k} 1 k})
+                        (not-constant "the expression :std-init-list"))
+       ;; (cpp-owed-3-1225: a pointer to member as the expression that the code generator writes; not applied nor compared here)
+       :mptr-fn (if *ce-static* {::mpv e} (not-constant "the expression :mptr-fn"))
+       :mptr-adj (if *ce-static* (let [m (ev (:e e))] (cond (= :mptr-data (:op (ce-mptr m))) {::mpv (assoc (ce-mptr m) :ty (:ty e) :off (+ (long (:off (ce-mptr m))) (long (:off e))))}
+                                                                    (ce-mptr m) {::mpv (assoc e :e (ce-mptr m))} (and (number? m) (zero? (long m))) 0 :else (not-constant "a pointer to member converted")))
+                     (not-constant "the expression :mptr-adj"))
        ;; (cpp-ce2, the checker: dynamic_cast, ce-dyncast)
        :dyncast (if (checking?) (ce-dyncast e env) (not-constant "the expression :dyncast"))
        ;; (cpp-ce2: __builtin_bit_cast, the checker's: ce-bit-cast)
@@ -10765,6 +10862,15 @@
 
 (declare global-init)
 
+(defn- ce-settled
+  "cpp-owed-3-1225: the value `v` with every location in it where its object lives now, ce-res's."
+  [v]
+  (cond (ce-loc? v) (ce-res v)
+        (ce-ptr? v) (if (ce-loc? (::base v)) (update v ::base ce-res) v)
+        (and (map? v) (::cls v)) (reduce-kv (fn [m k x] (if (keyword? k) m (assoc m k (ce-settled x)))) v v)
+        (vector? v) (mapv ce-settled v)
+        :else v))
+
 (defn- ce-const-object
   "cpp-diff-5-1224 (the code generator, a manifestly constant-evaluated expression): the cell of the constexpr array or class object `id` ([expr.const]/4: usable in constant expressions), its initializer's value, or nil. One cell a variable, so
   that two pointers into it are into one object; it is ::shared: never written, nor a mutable member of it read (ce-put!, ce-get)."
@@ -10775,10 +10881,15 @@
                  (or (:ce-linit v) (and (or (:constexpr v) (:cg-constexpr v)) (map? (:sinit v)) (not= :none (:i (:sinit v))))
                      (and (:cg-constexpr v) (#{:global :member-static} (:storage v)) (or (:ginit v) (:init v)) (not= :none (:i (:ginit v)))))
                  (let [u (abi/unq (:ty v))] (or (and (abi/arr? u) (:n u)) (abi/class? u))) (not (contains? *vci-active* id)))
-        (let [c (or (:ce-cell v)
+        ;; (cpp-owed-3-1225: static-object's a cell apart, the pointers into the object itself resolved to it)
+        (let [ck (if *ce-static* :ce-static-cell :ce-cell)
+              c (or (get v ck)
                     (let [i (binding [*vci-active* (conj *vci-active* id)] (or (:ce-linit v) (:sinit v) (:ginit v) (global-init id)))
-                          c (atom (binding [*ce-in-call* true *vci-active* (conj *vci-active* id)] (ce-init (:ty (var* id)) i {})) :meta {::shared true})]
-                      (upd-var! id assoc :ce-cell c)
+                          mv (if *ce-static* (atom {}) *ce-moved*)
+                          x (binding [*ce-in-call* true *vci-active* (conj *vci-active* id) *ce-moved* mv] (ce-init (:ty (var* id)) i {}))
+                          c (atom x :meta (cond-> {::shared true} (not (:tls v)) (assoc ::var id)))]
+                      (when *ce-static* (reset! c (binding [*ce-moved* mv] (ce-adopt! c [] x) (ce-settled x))))
+                      (upd-var! id assoc ck c)
                       c))]
           (when *ce-const* (swap! *ce-const* conj c))
           c)))))
@@ -10791,7 +10902,7 @@
       (binding [*vci-active* (conj *vci-active* id)]
         (let [i (or (:sinit v) (:ginit v) (when (and (or (:init v) (:init-node v)) (not= :static-local (:storage v))) (global-init id)))]
           (when (and (= :bind (:i i)) (map? (:e i)))
-            (try (let [l (ce-lv (:e i) {})] (when (::shared (meta (::cell l))) l)) (catch arbace.lang.ExceptionInfo _ nil))))))))
+            (try (let [l (ce-lv (:e i) {})] (when (or (::shared (meta (::cell l))) (and *ce-static* (::var (meta (::cell l))))) l)) (catch arbace.lang.ExceptionInfo _ nil))))))))
 
 (defn- ce-lv
   "CP378 (a): the location of the glvalue `e` (a local, a member, a base subobject, an object through a pointer or a
@@ -10875,7 +10986,7 @@
                    ;; a reference bound to one, char_traits' eq(const char_type&, const char_type&))
                    (ce-ptr? p) (let [b (::base p)]
                                  (if (ce-loc? b) (update b ::path conj (::i p))
-                                     (cond-> {::cell (if (vector? b) (atom b) b) ::path [(::i p)]}
+                                     (cond-> {::cell (if (vector? b) (atom b :meta (when (::lit p) {::str (::lit p)})) b) ::path [(::i p)]}
                                        ;; (cpp-def: a string literal's characters, for the overlap rule of :cmp)
                                        (and (vector? b) (::lit p)) (assoc ::lit-chars b))))
                    :else (not-constant "an object through a pointer")))
@@ -10893,8 +11004,8 @@
                    p (when from (ce-base-path from (:to e)))]
                (when-not p (not-constant "a base subobject"))
                (update (ce-lv (:e e) env) ::path into p))
-    :temp (let [l (ce-cell-loc (ce-init (:ty e) (:init e) env))] (ce-temp! (::cell l)) l)
-    :temp-obj (let [l (ce-cell-loc (ce-eval e env))] (ce-temp! (::cell l)) l)
+    (:temp :temp-obj) (let [n (ce-extends! e) v (if (= :temp (:op e)) (ce-init (:ty e) (:init e) env) (ce-eval e env))]
+                        (if n (ce-extended-loc n (:ty e) v) (let [l (ce-cell-loc v)] (ce-temp! (::cell l)) l)))
     :cond (if (zero? (ce-num (ce-eval (:c e) env))) (ce-lv (:else e) env) (ce-lv (:then e) env))
     :comma (do (ce-discard (comma-left (:l e)) env) (ce-lv (:r e) env))
     :call (let [v (ce-eval e env)] (if (ce-loc? v) v (let [l (ce-cell-loc v)] (ce-temp! (::cell l)) l)))
@@ -10918,7 +11029,7 @@
     :str (if (checking?)
            (not-constant "the object of :str")
            (let [us (str-units e) t (abi/unq (:ty e)) n (long (or (:n t) (inc (count us)))) cs (mapv #(ce-wrap (:of t) %) us)]
-             (ce-cell-loc (into cs (repeat (max 0 (- n (count cs))) 0)))))
+             (let [l (ce-cell-loc (into cs (repeat (max 0 (- n (count cs))) 0)))] (alter-meta! (::cell l) assoc ::str e) l)))
     ;; (cpp-goto-1224: `x > 2 ? throw 1 : x`, an lvalue)
     :throw (surely-not-constant e "'<throw-expression>' is not a constant expression")
     (not-constant "the object of " (:op e))))
@@ -11360,7 +11471,8 @@
       :bind (ce-lv (:e i) env)
       ;; (cpp-ce2, the checker: the temporary a full-expression's, [class.temporary]/4 -- a reference variable's declaration takes it
       ;; out, ce-exec's lifetime extension; a return statement's dies at its end, [class.temporary]/6.11)
-      :bind-temp (let [l (ce-cell-loc (ce-init (:ty i) (:init i) env))
+      :bind-temp (let [n (ce-extends! i) v (ce-init (:ty i) (:init i) env)
+                       l (if n (ce-extended-loc n (:ty i) v) (ce-cell-loc v))
                        _ (when (checking?) (ce-temp! (::cell l)))]
                    (if (:to i) (update l ::path into (or (ce-base-path (:id (abi/unq (:ty i))) (:to i)) (not-constant "a base subobject"))) l))
       :ctor (if cls? (ce-construct (:id u) (:fn i) (:args i) env nil) (not-constant "a constructor's call for " (pr-str t)))
@@ -11486,6 +11598,26 @@
              (when (map? v) v))))
        (catch arbace.lang.ExceptionInfo x (when-not (or (:codegen/not-constant (ex-data x)) (:codegen/refused (ex-data x))) (throw x)) nil)
        (catch RuntimeException x (if @ga nil (throw x))))))
+
+(defn static-object
+  "cpp-owed-3-1225, the code generator: `f` of the value that the initializer `i` gives an object of static storage duration or a reference, of type
+  `t`, when it is a constant initializer, [basic.start.static]/2, else nil. The addresses in it are locations, ce-place's, the object's own too: a
+  constexpr function's result `S{&g[1]}`, `L(int n) : self(this)`, a literal's character, a temporary that it extends (`extended?` of its node).
+  `f` is called within the evaluation."
+  [t i extended? f]
+  (when-not (checking?)
+    (try (binding [*ce-static* true *ce-gaddr* nil *ce-manifest* true *ce-fnptr* true *ce-steps* (atom 0) *ce-const* (atom #{}) *ce-pos* (atom nil) *ce-dead* (atom #{})
+                   *ce-temps* (atom []) *ce-unknown* (atom {}) *ce-heap* (atom {}) *ce-moved* (atom {}) *ce-heap-top* nil
+                   *ce-extended* {:in? extended? :n (atom 0)}]
+           ;; (`N g;` of `struct N { int x = 1; int y; }`: y left without a value, no constant for g++ 15.2 and clang++ 23, nor, as g++ has it, `N g = N();`)
+           (let [i ((fn own [i] (cond (= :zero-then (:i i)) (:then i) (and (= :list (:i i)) (empty? (:items i)) (:fill i)) (update i :fill own) :else i)) i)
+                 v (binding [*ce-heap-top* true] (ce-full-expr (ce-init t i {}))) c (atom v)]
+             (ce-adopt! c [] v)
+             (ce-heap-end! v)
+             (binding [*ce-self* {:cell c :ty t}] (f v))))
+         (catch arbace.lang.ExceptionInfo x (when-not (or (:codegen/not-constant (ex-data x)) (:codegen/refused (ex-data x))) (throw x)) nil)
+         ;; (an address in a computation that holds numbers alone: no constant, as ce-object)
+         (catch ClassCastException _ nil))))
 
 (declare static-address)
 
@@ -12525,7 +12657,8 @@
   (when (and (checking?) (= :fnaddr (:op e)) (= :fnset (:op (:set e)))) (cx-fnaddr-ambiguous! (:set e) t))
   (let [e (if (and (= :fnset (:op e)) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
             (if-let [f (fn-matching e (:to (abi/unq t)))]
-              {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+              ;; (cpp-owed-3-1225: `int (*f)(int) = mk().s;` of two s evaluates mk() too, as of one, rv's)
+              (after-object (:obj e) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
               (do (cx-fnaddr-sure-miss! e (:to (abi/unq t)))
                   ;; (cpp-tmpl-c, the checker: a template-id whose written arguments surely fail every template of the set,
                   ;; [temp.arg.explicit]/2-3 with [over.over]/2: GCC's "no matches converting function 'bar' to type ...", its
@@ -13339,6 +13472,10 @@
                                     ;; (cpp-requires-1224, the code generator: two pointers to void *, `operator int *` and `operator long *`)
                                     (and (not (checking?)) (map? rt) (abi/ptr? (abi/unq rt)) (abi/ptr? (abi/unq t)) (abi/void? (abi/unq (:to (abi/unq t)))))
                                     (std-rank {:op :call :ty rt} rt t)
+                                    ;; (cpp-owed-3-1225, the code generator: a pointer to bool, no better than another's and worse than an arithmetic type's,
+                                    ;; [over.ics.rank]/4.1: `t ? 1 : 0` of `operator int *` and `operator const char *` took the first)
+                                    (and (not (checking?)) (map? rt) (= :bool (abi/bn (abi/unq t)))
+                                         (or (abi/ptr? (abi/unq rt)) (abi/mptr? (abi/unq rt)) (= :nullptr (abi/bn (abi/unq rt))))) 3
                                     :else nil)]
                       :when r]
                   [r fid (boolean (or (:cq f) (:cq (:ty f))))])
@@ -15391,6 +15528,35 @@
           a (c x) b (c y)]
       (when (and a b (not= a b)) (if (abi/derived-from? a b) (asked-base! a b) (asked-base! b a))))))
 
+(defn- asked-static-ref!
+  "cpp-owed-3-1225, the code generator: a requirement or a substitution that asks for the cast of `e`, a static_cast or by `c-style?`, to the reference
+  type `t`, of its own type or of a class in one hierarchy with its: refused where [expr.static.cast]/2 to /4 with [dcl.init.ref]/5 give none, a const or
+  volatile lost, an rvalue to an lvalue reference that is not const, or down from a base that is virtual, ambiguous (a C-style cast's too,
+  [expr.cast]/4) or of an rvalue to an lvalue reference. One that a conversion function or a converting constructor may make is not judged."
+  [t e c-style?]
+  (when (and *in-requirement* (not (checking?)) (abi/ref? t) (map? (:ty e)) (map? (:to t)))
+    (let [f (abi/non-ref (:ty e)) to (:to t) a (class-id to) b (class-id f) lv? (= :lv (:cat e)) lref? (= :ref (:k t))
+          bare (fn [t] (loop [t t d []] (if (abi/arr? t) (recur (:of t) (conj d (:n t))) [t d])))
+          [fe fd] (bare f) [te td] (bare to) q (fn [k x y] (or (k x) (k y)))
+          up? (and a b (not= a b) (abi/derived-from? b a)) down? (and a b (not= a b) (abi/derived-from? a b))
+          same? (and (= fd td) (= (abi/unq te) (abi/unq fe)) (or (abi/class? (abi/unq te)) (abi/scalar? (abi/unq te))))
+          lost? (and (or b (not= :pr (:cat e))) (or (and (q :c f fe) (not (q :c to te))) (and (q :v f fe) (not (q :v to te)))))
+          obj-ptr? #(and (abi/ptr? (abi/unq %)) (not (abi/fn? (abi/unq (:to (abi/unq %))))))
+          makes? (fn [g] (let [p (first (:ps (:ty g))) c (when p (class-id (abi/non-ref p)))]
+                           (and c (not (:explicit g)) (not (copy-ctor? g a)) (not (move-ctor? g a)) (or (= c b) (abi/derived-from? b c)))))
+          no! #(fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname t) " (static_cast: " % ")")]
+      (when (and down? (or (not= 1 (count (base-subobjects a b))) (nth (abi/base-path a b) 2 nil))
+                 (or lref? (empty? (:ctors (abi/cls a)))) (empty? (conv-fns b)) (empty? (conv-tmpls b)) (not (and lref? (:c to))))
+        (no! "from a virtual or ambiguous base"))
+      (when-not c-style?
+        (when (and lref? (not (:c to)) (obj-ptr? to) (obj-ptr? f) (not= (abi/unq to) (abi/unq f))) (no! "a reference to another pointer type"))
+        (when (and (or up? down? same?)
+                   (not (and down? (or (seq (conv-fns b)) (seq (conv-tmpls b))
+                                       (and (or (not lref?) (:c to)) (or (seq (:ctor-tmpls (abi/cls a))) (some #(makes? (fnd %)) (:ctors (abi/cls a)))))))))
+          (when lost? (no! "it casts away qualifiers"))
+          (when (and lref? (not lv?) (or down? (not (q :c to te)) (:v to))) (no! "an rvalue to an lvalue reference"))
+          (when (and down? (or (not= 1 (count (base-subobjects a b))) (nth (abi/base-path a b) 2 nil))) (no! "from a virtual or ambiguous base")))))))
+
 (defn- cx-cast-base!
   "cpp-owed-1224, the checker: a static_cast from `x` to `y`, a class's glvalue to a reference or a pointer to a pointer, between a class
   and its base, whichever derives from the other: the base accessible where the cast stands ([expr.static.cast]/2, /4 and /11 with
@@ -16703,7 +16869,7 @@
           ;; [over.over]: `int (&f)(int) = twice;`, a conversion function template's `return twice;`)
           (and (= :fnset (:op e)) (abi/fn? (abi/unq pt)))
           (if-let [f (fn-matching e (abi/unq pt))]
-            {:i :bind :e {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}}
+            {:i :bind :e {:op :deref :e (after-object (:obj e) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}) :ty (:ty (fnd f)) :cat :lv}}
             (fail :init "no function of the set matches the reference"))
           ;; (cpp-packed-ref-1224: a packed field, packed-lv?, bound directly only by a reference to a packed class; another
           ;; reference refused or bound to a temporary of its value, as g++ 15.2 makes it, in both modes: packed-bind)
@@ -17801,11 +17967,55 @@
   alone (~, %, <<, >>, &, |, ^): class->scalar's conversion functions narrowed to those yielding such a type, as g++ 15.2 takes
   `~c` of operator int beside operator double (clang++ 23 refuses it as ambiguous; g++ is this crop's reference)."
   false)
+(def ^:private ^:dynamic *scalar-side*
+  "cpp-owed-3-1225, the code generator: [operator other-operand left?] of a binary built-in operator's operand; [\"*\"] a dereference's, [\"[]\"] a
+  subscript's array: class->scalar's conversion functions narrowed by builtin-side to those whose candidates may win."
+  nil)
+(defn- builtin-side
+  "cpp-owed-3-1225: the conversion functions' result types `ts`, two or more, of a class operand that a candidate of [over.built] may take beside the
+  other operand, *scalar-side*'s: `b == nullptr` of `operator bool()` and `operator int *()` the pointer, `b == 0` and `b + 1` the bool, whose other
+  operand converts by an identity. All of `ts` where none is told apart; what is left with two is ambiguous."
+  [ts [o other left? :as side]]
+  (let [arith? #(or (abi/arith? %) (and (abi/enum? %) (not (:scoped (abi/enm (:id %))))))
+        ptr? #(or (abi/ptr? %) (abi/mptr? %) (= :nullptr (abi/bn %)))
+        obj? #(and (abi/ptr? %) (not (abi/fn? (abi/unq (:to %)))) (not (abi/void? (abi/unq (:to %)))))
+        ot (when other (abi/unq (abi/non-ref (:ty other))))
+        ot (cond (nil? ot) nil
+                 (abi/arr? ot) (abi/ptr (:of ot))
+                 (abi/class? ot) (let [os (distinct (map #(abi/unq (abi/non-ref (:ret (:ty (fnd %))))) (remove #(:explicit (fnd %)) (conv-fns (:id ot)))))]
+                                   (if (= 1 (count os)) (first os) (if (some #(= :long (abi/bn %)) os) :several-long :several)))
+                 :else ot)
+        near (fn [t] (and (ptr? t) (abi/ptr? ot) (or (not (abi/ptr? t)) (let [a (abi/unq (:to t)) b (abi/unq (:to ot))]
+                                                                          (or (= a b) (abi/void? a) (abi/void? b)
+                                                                              (and (abi/class? a) (abi/class? b) (or (abi/derived-from? (:id a) (:id b)) (abi/derived-from? (:id b) (:id a)))))))))
+        long? #(= :long (abi/bn %))
+        same (fn [t] (and (abi/ptr? t) (abi/ptr? ot) (= (abi/unq (:to t)) (abi/unq (:to ot)))))
+        keep-first (fn [& ps] (or (some (fn [p] (seq (filter p ts))) ps) ts))]
+    (cond
+      (nil? side) ts
+      (#{"*" "[]"} (when (nil? other) o)) (keep-first obj?)
+      (nil? ot) ts
+      (#{"*" "/"} o) (keep-first arith?)
+      (#{:several :several-long} ot) (if (and (= o "+") (= ot :several)) (keep-first arith?) ts)
+      (#{"==" "!=" "<" ">" "<=" ">=" "<=>"} o)
+      (cond (arith? ot) (keep-first arith? ptr?)
+            (= :nullptr (abi/bn ot)) (keep-first ptr?)
+            (abi/ptr? ot) (keep-first same near)
+            (abi/mptr? ot) (keep-first #(= % ot) abi/mptr?)
+            :else ts)
+      (#{"+" "-"} o)
+      (cond (and (arith? ot) (= o "-") (not left?)) (keep-first arith?)
+            (= :long (abi/bn ot)) (keep-first #(or (arith? %) (obj? %)))
+            (arith? ot) (keep-first arith? obj?)
+            (and (abi/ptr? ot) (= o "+")) (keep-first long? #(and (arith? %) (not (abi/floating? %))))
+            (abi/ptr? ot) (if left? (keep-first same near) (if (some same ts) (keep-first #(or (arith? %) (same %))) (keep-first long? arith? near)))
+            :else ts)
+      :else ts)))
 (defn- class->scalar
   "A class operand of a built-in operator by its conversion function (the one non-explicit, [over.built]'s candidates
   narrowed to it); another operand unchanged."
   [ctx e]
-  (let [ig *scalar-integral* bl *scalar-bool*] (binding [*scalar-integral* false *scalar-bool* false] ; (read once: the conversion's own analysis not under it)
+  (let [ig *scalar-integral* bl *scalar-bool* side *scalar-side*] (binding [*scalar-integral* false *scalar-bool* false *scalar-side* nil] ; (read once: the conversion's own analysis not under it)
   (if (abi/class? (abi/unq (:ty e)))
     ;; (cpp-checker-cond-1224, review: a const object's candidates its const member conversion functions alone, [over.match.funcs]/4: `-c`
     ;; of a const C whose operator int is not const has none, GCC's "no match for 'operator-'"; a volatile object's its volatile
@@ -17830,7 +18040,11 @@
           ;; (and among them the ones of a promoted type, their candidate's operand by an identity, [over.match.best.general]/2.2:
           ;; `c | 1` of an unscoped enumeration's beside operator int the int's, g++'s (a32a's z08))
           pro? #(let [t (ret %)] (and (int? %) (= t (abi/unq (promote-type t)))))
-          fs (if (and ig (< 1 (count fs)) (some pro? fs)) (filter pro? fs) fs)
+          ;; (cpp-owed-3-1225, the code generator: of a type that promotes to another's, of any arithmetic operand: `b & 1` of operator bool beside
+          ;; operator long is ambiguous, `b == 1` beside operator int the int's, as g++ 15.2)
+          fs (if (checking?) (if (and ig (< 1 (count fs)) (some pro? fs)) (filter pro? fs) fs)
+                 (let [ps (set (map ret (filter pro? fs)))]
+                   (if (and (not bl) (< 1 (count fs))) (remove #(and (int? %) (not (pro? %)) (ps (abi/unq (promote-type (ret %))))) fs) fs)))
           ;; (an operand of && or ||, contextually converted to bool, [expr.log.and]/1 with [over.match.conv]: the conversion
           ;; function to bool the best, its return type's conversion an identity, [over.match.best.general]/2.2: `c && true` of
           ;; operator bool beside operator int * (z05), *scalar-bool*)
@@ -17839,10 +18053,12 @@
           ;; (and of any built-in operator the conversion functions to class types are no candidate's operands, [over.built]: `-c` of
           ;; operator int beside operator S, g++'s and clang++'s int)
           cls? #(abi/class? (ret %))
-          fs (if (and (< 1 (count fs)) (some cls? fs) (not-every? cls? fs)) (remove cls? fs) fs)]
+          fs (if (and (< 1 (count fs)) (some cls? fs) (not-every? cls? fs)) (remove cls? fs) fs)
+          fs (if (and side (not (checking?)) (< 1 (count fs))) (let [ts (set (builtin-side (distinct (map ret fs)) side))] (filter #(ts (ret %)) fs)) fs)]
       (case (count fs)
         1 (binding [*scalar-cat* true] (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false))
         0 e ; contextually converted later (&&, ||) or refused there
+        (if (and bl (not (checking?))) e ; (cpp-owed-3-1225: contextually, to-bool's: `t && true` of operator int beside operator int * the int's)
         ;; (cpp-diff-1223, the code generator: several to one type, `operator int() &` beside `operator int() const &`, the one the
         ;; object binds best)
         (if (and (not (checking?)) (= 1 (count (distinct (map #(abi/unq (abi/non-ref (:ret (:ty (fnd %))))) fs)))))
@@ -17859,7 +18075,7 @@
             ;; (cpp-checker-cond-1224, review: conversion functions to different types, each a built-in candidate's operand by its own
             ;; user-defined conversion, none better, [over.match.oper]/7 with [over.ics.rank]/3.3: `-c` of operator int and operator
             ;; long, `c[1]` of operator int * and operator long *, GCC's "ambiguous overload"; the words had been no diagnostic's)
-            (fail :overload "ambiguous call (a class operand of a built-in operator with " (count fs) " conversion functions)")))))
+            (fail :overload "ambiguous call (a class operand of a built-in operator with " (count fs) " conversion functions)"))))))
     e))))
 
 (defn- class-operand? [e] (or (abi/class? (abi/unq (:ty e))) (abi/enum? (abi/unq (:ty e)))))
@@ -23422,7 +23638,7 @@
           (when (class-operand? e) (no-operator! ctx o [e]))
           ;; (cpp-diff-1223, the code generator: a class operand by its one conversion function, [over.built]: `+[](int x) { ... }`)
           (when (and (#{"+" "-" "~" "*"} o) (abi/class? (abi/unq (:ty e))))
-            (let [x (binding [*scalar-integral* (= o "~")] (class->scalar ctx e))]
+            (let [x (binding [*scalar-integral* (= o "~") *scalar-side* (when (= o "*") ["*"])] (class->scalar ctx e))]
               ;; (cpp-checker-cond-1224, review: no conversion function makes it a built-in candidate's operand, [over.match.oper]/3.3
               ;; and /7: GCC's "no match for 'operator-'", as the checker's words for a class operand of no built-in operator;
               ;; before, the checker had gone on to the built-in operator, where a class operand was no judgement's)
@@ -23576,7 +23792,8 @@
             ;; (cpp-diff-1223: the comma's operands as they are, [expr.comma]/1: `(f(), S())` had been converted by S's conversion function)
             (if (= o ",") (builtin-binop o (if (checking?) l (discarded ln l)) r)
               (let [ig (contains? #{"%" "<<" ">>" "&" "|" "^"} o) bl (contains? #{"&&" "||"} o)]
-                (builtin-binop o (binding [*scalar-integral* ig *scalar-bool* bl] (class->scalar ctx l)) (binding [*scalar-integral* ig *scalar-bool* bl] (class->scalar ctx r))))))))
+                (builtin-binop o (binding [*scalar-integral* ig *scalar-bool* bl *scalar-side* [o r true]] (class->scalar ctx l))
+                               (binding [*scalar-integral* ig *scalar-bool* bl *scalar-side* [o l false]] (class->scalar ctx r))))))))
     "CompoundAssignOperator"
     (let [o (:opcode n) [ln rn] (kids n) l (analyze ctx ln) r (analyze ctx rn)]
       (when (and (checking?) (not (class-operand? l)) (abi/void? (abi/unq (:ty r))))
@@ -24116,7 +24333,7 @@
           (when (and (checking?) (= :vec (:k (abi/unq (:ty a)))))
             {:op :vec-elem :e a :n (convert-scalar (rv (class->scalar ctx i)) abi/long* false) :ty (:of (abi/unq (:ty a)))
              :cat (if (= :pr (:cat a)) :xv :lv)})
-          (let [i (class->scalar ctx i) a (class->scalar ctx a)] ; (cpp-diff-1223: an object converting to a pointer too)
+          (let [i (class->scalar ctx i) a (binding [*scalar-side* ["[]"]] (class->scalar ctx a))] ; (cpp-diff-1223: an object converting to a pointer too)
           (let [[p ix] (if (abi/ptr? (:ty (rv a))) [(rv a) (rv i)] [(rv i) (rv a)])]
             (when *in-requirement*
               (when (and (not (checking?)) (abi/scalar? (abi/unq (:ty p))) (not (abi/ptr? (abi/unq (:ty p))))) (fail :subscript "a subscript of no pointer"))
@@ -24213,6 +24430,7 @@
                     _ (cx-named-cast! (:kind n) t a)
                     _ (requirement-cast! (:kind n) t a)
                     _ (when (= "CXXStaticCastExpr" (:kind n)) (asked-bases! (:ty a) t))
+                    _ (when (#{"CXXStaticCastExpr" "CStyleCastExpr"} (:kind n)) (asked-static-ref! t a (= "CStyleCastExpr" (:kind n))))
                     _ (when (and (checking?) (= "CXXStaticCastExpr" (:kind n))) (cx-cast-base! ctx (:ty a) t))
                     ;; (cpp-packed-ref-1224: static_cast to a reference type binds it as a declaration would, [expr.static.cast]/4,
                     ;; so a packed field's lvalue only to a const one: `static_cast<int &>(s.i)` is GCC's "cannot bind packed field";
@@ -24678,7 +24896,11 @@
               (fail :expr "invalid use of non-static member function '" (:name (fnd (first (:fns e)))) "'"))
           ref (abi/ref? t)
           src (if ref e (rv e))
-          _ (when-not (checking?) (dyncast-wellformed! t ref src))
+          _ (when-not (checking?) (dyncast-wellformed! t ref src)
+                  ;; (cpp-owed-3-1225: up to a base, [expr.dynamic.cast]/5, accessible)
+                  (when (if ref (and (class-id (:ty src)) (class-id (:to t)) (abi/derived-from? (class-id (:ty src)) (class-id (:to t))))
+                            (let [x (abi/unq (:ty src)) y (abi/unq t)] (and (abi/ptr? x) (abi/ptr? y) (class-id (:to x)) (class-id (:to y)) (abi/derived-from? (class-id (:to x)) (class-id (:to y))))))
+                    (asked-bases! (:ty src) t)))
           sc (if ref (class-id (:ty src)) (class-id (:to (abi/unq (:ty src)))))
           dt (if ref (abi/unq (:to t)) (:to (abi/unq t)))
           dc (class-id dt)]

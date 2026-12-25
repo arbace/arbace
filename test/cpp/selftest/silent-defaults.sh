@@ -50,6 +50,10 @@
 # defines nothing; static-local-dtor, static-scope-dtor.
 # cpp-dep-bases-1225: dep-bases-*, which bases unqualified names are looked up in, and member classes explicitly specialized.
 # cpp-dep-bases-1225: surrogate-or-member, an operator() beside a conversion to a pointer to function; -ambiguous, refused by name.
+# cpp-owed-3-1225: constant-addresses*, constant-self-address, constant-temporaries*, forward-internal, objects whose initializers are constant
+# expressions that hold addresses, read by an earlier dynamic initialization ([basic.start.static]/2: 0 before); static-member-through-object;
+# asked-pointer-conversions, operand-conversions (-ambiguous, refused), the conversion function a built-in operator's operand takes ([over.built]);
+# asked-hierarchy-casts*, casts within a hierarchy that a requirement asks for.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

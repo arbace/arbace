@@ -2674,7 +2674,7 @@
 
 (declare emit-stmt emit-d0! emit-try! emit-if-branches! gotos-into! flags-off! goto-scope!)
 
-(declare const-leaves leaves-constant array-constant reaches-consteval?)
+(declare const-leaves static-leaves place-const leaves-constant array-constant reaches-consteval?)
 (def ^:private ^:dynamic *const-top* true) ; the complete object's constant (its vptrs written), not a base's
 
 (defn- pod-default?
@@ -2864,11 +2864,14 @@
   [nm init linkage tls & [at-end!]]
   (case (:i init)
     :bind (let [e (:e init)]
-            (nth (first (binding [*const-top* true] (const-leaves (abi/ptr abi/void) {:i :expr :e (if (= :fnaddr (:op e)) e {:op :addr :e e :ty (abi/ptr (abi/unq (:ty e))) :cat :pr})} 0))) 2 nil))
+           (or
+            (nth (first (binding [*const-top* true] (const-leaves (abi/ptr abi/void) {:i :expr :e (if (= :fnaddr (:op e)) e {:op :addr :e e :ty (abi/ptr (abi/unq (:ty e))) :cat :pr})} 0))) 2 nil)
+            ;; (cpp-owed-3-1225: `const int &r = ref(g);` of a constexpr function)
+            (when-not (= :fnaddr (:op e)) (nth (first (static-leaves {:k :ref :to (:ty e)} init nm tls linkage at-end!)) 2 nil))))
     :bind-temp (let [ty (:ty init) tu (abi/unq ty) [s a] (abi/size-align ty)]
                  ;; (converted to its base, the base part's address; a virtual base's place is the program's to find)
                  (when-not (or tls (and (:to init) (vb-class? (:id tu))) (and (nil? at-end!) (static-cleanup ty nil)))
-                   (when-let [ls (binding [*const-top* true]
+                   (if-let [ls (binding [*const-top* true]
                                    ;; (a prvalue that initializes the temporary is the temporary, [dcl.init.general]/16.6.1)
                                    (const-leaves ty (loop [i (:init init)] (if (and (= :expr (:i i)) (#{:temp :temp-obj} (:op (:e i))) (= tu (abi/unq (:ty (:e i))))) (recur (:init (:e i))) i)) 0))]
                      (let [g (str "_ZGR" (if (str/starts-with? (str nm) "_Z") (subs (str nm) 2) (str (count (str nm)) nm)) "_")
@@ -2879,7 +2882,9 @@
                        ;; (its destructor at the program's end, registered where the variable stands, `at-end!`)
                        (when-let [c (static-cleanup ty (gsym g))] (at-end! c))
                        (let [o (if (:to init) (long (base-offset (:id tu) (:to init))) 0)]
-                         (if (zero? o) (gsym g) (list 'getelementptr :inbounds 'i8 ['ptr (gsym g)] ['i64 o])))))))
+                         (if (zero? o) (gsym g) (list 'getelementptr :inbounds 'i8 ['ptr (gsym g)] ['i64 o]))))
+                     ;; (cpp-owed-3-1225: one that holds an address, `const S &r = mk(&g);`)
+                     (nth (first (static-leaves {:k :ref :to ty} init nm tls linkage at-end!)) 2 nil))))
     nil))
 
 (defn- static-local! [vid]
@@ -2889,6 +2894,11 @@
         t (:ty v)
         [s _] (abi/size-align t) a (abi/var-align v)
         init (:sinit v)
+        ;; queue 392: a static local of an inline function (or a template's specialization) with external linkage is one
+        ;; object for the program, linkonce_odr with its guard (clang's GetGVALinkageForVariable: the enclosing function's
+        ;; linkage, GVA_StrongODR downgraded to GVA_DiscardableODR); of any other function, internal: <ext/bitmap_allocator.h>'s
+        ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
+        lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)
         zinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s))))
         ;; (cpp-explicit-inst-1224: one with a non-trivial destructor keeps its guard, which registers it: `static F f;` of a class with a trivial
         ;; constructor was never destroyed, libstdc++'s mt_allocator.cc's freelist)
@@ -2901,19 +2911,14 @@
         ;; does; a class with a non-trivial destructor keeps its guard, which registers the destructor)
         leaves (when-not (or cinit cexpr (abi/ref? t) (let [bt (loop [x (abi/unq t)] (if (abi/arr? x) (recur (abi/unq (:of x))) x))]
                                                          (and (abi/class? bt) (nontrivial-dtor? (:id bt)))))
-                 (const-leaves t init 0))
+                 (static-leaves t init nm (:tls v) lk))
         [ltype lval] (cond (nil? leaves) [nil nil]
                            (abi/scalar? (abi/unq t)) (when (<= (count leaves) 1) [nil (if (seq leaves) (nth (first leaves) 2) (zero-mem t))])
                            (empty? leaves) [nil 'zeroinitializer]
                            :else (or (array-constant t leaves s) (leaves-constant leaves s)))
         cexpr (or cexpr lval)
-        ltype (or ltype (when (and cexpr (abi/ref? t)) 'ptr) (if (abi/scalar? (abi/unq t)) (abi/llvm-type t) (first (zero-constant t s))))
-        ;; queue 392: a static local of an inline function (or a template's specialization) with external linkage is one
-        ;; object for the program, linkonce_odr with its guard (clang's GetGVALinkageForVariable: the enclosing function's
-        ;; linkage, GVA_StrongODR downgraded to GVA_DiscardableODR); of any other function, internal: <ext/bitmap_allocator.h>'s
-        ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
-        lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)]
-    (when (and (:constinit v) (not (or zinit cexpr (and (not (abi/ref? t)) (const-leaves t init 0))))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
+        ltype (or ltype (when (and cexpr (abi/ref? t)) 'ptr) (if (abi/scalar? (abi/unq t)) (abi/llvm-type t) (first (zero-constant t s))))]
+    (when (and (:constinit v) (not (or zinit cexpr (and (not (abi/ref? t)) (static-leaves t init nm (:tls v) lk))))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
     (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
     (constexpr-check! v init)
     ;; (cpp-thread-local-1224: a thread's own object, its guard the thread's too and no lock, set after the initialization, so that one that
@@ -4216,6 +4221,46 @@
       (declare-extern-var! v nm)
       (if (zero? off) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 off])))))
 
+(defn- static-addr-const
+  "cpp-owed-3-1225: global-addr-const, or the variable's symbol where its definition comes later in the unit (one of internal linkage is written
+  there then, though nothing else names it: emit-globals!, by :late-extern)."
+  [id ^long off]
+  (let [v (sema/var* id) nm (static-name v)]
+    (or (global-addr-const id off)
+        (when-not (or (:tls v) (and (:internal v) (not (:late-extern @*top*))))
+          (when (:internal v) (swap! *top* update :late-extern #(if (contains? % nm) % (assoc % nm nil))))
+          (if (zero? off) (gsym nm) (list 'getelementptr :inbounds 'i8 ['ptr (gsym nm)] ['i64 off]))))))
+
+(def ^:dynamic ^:private *base-part* "Whether object-leaves is at a base subobject, its vptrs the complete object's (cpp-loud-1224)." false)
+(declare object-leaves const-leaves)
+(def ^:dynamic ^:private *self-name* "The symbol of the variable that static-leaves writes." nil)
+(def ^:dynamic ^:private *static-tmps* "The temporaries that it extends: an atom {:names {cell symbol} :forms [global] :ends [[n cleanup]]}." nil)
+(def ^:dynamic ^:private *static-tmps-linkage* nil)
+(defn- static-tmp!
+  "cpp-owed-3-1225: the symbol of the temporary in the evaluator's cell `c`, extended-slot!'s name, its definition kept for static-leaves; nil when its
+  value is no constant."
+  [c]
+  (or (get-in @*static-tmps* [:names c])
+      (let [{:keys [n ty v]} (sema/ce-extended c) k (long n) [s a] (abi/size-align ty)
+            g (gsym (str "_ZGR" (let [m (str *self-name*)] (if (str/starts-with? m "_Z") (subs m 2) (str (count m) m)))
+                         (when (pos? k) (str/upper-case (Long/toString (dec k) 36))) "_"))]
+        (swap! *static-tmps* assoc-in [:names c] g)
+        (if-let [ls (binding [*base-part* false] (object-leaves ty v 0))]
+          (let [[lt lv] (cond (abi/scalar? (abi/unq ty)) [(abi/llvm-type ty) (if (seq ls) (nth (first ls) 2) (zero-mem ty))]
+                              (empty? ls) [(list 'array s 'i8) 'zeroinitializer]
+                              :else (or (array-constant ty ls s) (leaves-constant ls s)))]
+            (swap! *static-tmps* update :forms (fnil conj []) (list 'llvm/global g lt lv :linkage *static-tmps-linkage* :align a))
+            (when-let [e (static-cleanup ty g)] (swap! *static-tmps* update :ends (fnil conj []) [k e]))
+            g)
+          (do (swap! *static-tmps* assoc-in [:names c] nil) nil)))))
+(defn- place-const
+  "cpp-owed-3-1225: the constant of the address `v`, sema's ce-place, or nil."
+  [v]
+  (when-let [[k x o] (sema/ce-place v)]
+    (let [at (fn [g ^long o] (if (zero? o) g (list 'getelementptr :inbounds 'i8 ['ptr g] ['i64 o])))]
+      (case k :null 'null :fn (want-fn! x) :var (static-addr-const x o) :self (when *self-name* (at (gsym *self-name*) x))
+              :tmp (when *self-name* (when-let [g (static-tmp! x)] (at g o))) :str (at (gsym (str-global x)) o)))))
+
 (defn- bit-leaves
   "The bit-fields `bfs` of a class of the layout `l` as i8 leaves at `off`, each one's value (value-of field); nil when one is unknown, but an
   unnamed one's, zero."
@@ -4235,8 +4280,6 @@
                       {} bfs)]
     (when bytes (mapv (fn [[i x]] [(+ off (long i)) 'i8 (if (> (long x) 127) (- (long x) 256) (long x))]) (sort bytes)))))
 
-(def ^:dynamic ^:private *base-part* "Whether object-leaves is at a base subobject, its vptrs the complete object's (cpp-loud-1224)." false)
-(declare object-leaves)
 (defn- base-leaves "object-leaves of a base subobject." [t v ^long off] (binding [*base-part* true] (object-leaves t v off)))
 
 (defn- object-leaves
@@ -4252,14 +4295,18 @@
       (abi/ptr? u) (if (sema/ce-null? v)
                      [[off 'ptr 'null]]
                      (if-let [fid (sema/ce-fn-addr v)] [[off 'ptr (want-fn! fid)]]
-                       (when-let [[id o] (sema/ce-global-addr v)] (when-let [c (global-addr-const id (long o))] [[off 'ptr c]]))))
-      (abi/mptr? u) (when (sema/ce-null? v) (with-null-slots u [] off))
+                       (if-let [[id o] (sema/ce-global-addr v)] (when-let [c (global-addr-const id (long o))] [[off 'ptr c]])
+                         (when-let [c (when sema/*ce-static* (place-const v))] [[off 'ptr c]]))))
+      (abi/ref? u) (when-let [c (when sema/*ce-static* (place-const v))] [[off 'ptr c]])
+      (and (abi/mptr? u) (sema/ce-mptr v)) (const-leaves u {:i :expr :e (sema/ce-mptr v)} off)
+      (abi/mptr? u) (when (or (sema/ce-null? v) (and sema/*ce-static* (= 0 v))) (with-null-slots u [] off))
       (and (abi/class? u) (:union (abi/cls (:id u))))
       (when (and (map? v) (not (abi/dynamic? (:id u))))
         (if-let [k (sema/ce-union-member v)]
           (let [fd (nth (:fields (abi/cls (:id u))) k nil)]
             (when (and fd (not (:bits fd))) (object-leaves (:ty fd) (get v k) (+ off (long (nth (:fields (abi/layout (:id u))) k))))))
-          []))
+          ;; (cpp-owed-3-1225: a union left without a member, no constant for g++ 15.2 and clang++ 23)
+          (when-not (and sema/*ce-static* (seq (:fields (abi/cls (:id u))))) [])))
       (abi/arr? u) (when (vector? v)
                      (let [et (:of u) es (abi/size-of et)
                            ls (map-indexed (fn [i x] (object-leaves et x (+ off (* (long i) (long es))))) v)]
@@ -4476,6 +4523,21 @@
                 (when-let [v (sema/ce-object t init)] (object-leaves t v off)))))))
       nil)))
 
+(defn- static-leaves
+  "cpp-owed-3-1225: const-leaves of the variable `nm` of static storage duration, or by sema's static-object, its addresses kept: constant
+  initialization comes before every dynamic one, [basic.start.static]/2. `const S s = mk(&g[1]);` was filled at the program's start, after what an
+  earlier initializer read. The temporaries that it extends are written with it, their destructors given to `at-end!`; without one it has none."
+  [t init nm tls linkage & [at-end!]]
+  (or (when-not (abi/ref? t) (const-leaves t init 0))
+      (when-not (#{:none :zero nil} (:i init))
+        (let [tmps (atom {}) ext (extended-set init)
+              ls (binding [*self-name* (when-not tls nm) *static-tmps* tmps *static-tmps-linkage* linkage]
+                   (sema/static-object t init (fn [x] (.containsKey ^java.util.IdentityHashMap ext x)) (fn [v] (object-leaves t v 0))))]
+          (when (and ls (or at-end! (empty? (:ends @tmps))))
+            (run! add-top! (:forms @tmps))
+            (doseq [[_ e] (sort-by first (:ends @tmps))] (at-end! e))
+            ls)))))
+
 (defn- array-constant
   "cpp-rt-own: [type value] of an array (nested arrays flattened) whose leaves are its elements', as clang writes one: an LLVM
   array, `[N x i8] c\"...\"` for bytes, `[N x iK] [...]` for other scalars (an element without a leaf zero), `[N x T] [...]`
@@ -4605,7 +4667,8 @@
                 init (:ginit v)
                 leaves (if (abi/ref? t)
                          (when-let [c (ref-constant nm init (if (:linkonce v) :linkonce_odr :internal) (:tls v) #(swap! dyn conj [:dtor-temp id nil %]))] [[0 'ptr c]])
-                         (const-leaves t init 0))
+                         (static-leaves t init nm (:tls v) (if (:linkonce v) :linkonce_odr :internal) #(swap! dyn conj [:dtor-temp id nil %])))
+                put! (if (and (:internal v) (not (contains? (:late-extern @*top*) nm))) #(swap! *top* assoc-in [:lazy nm] %) add-top!)
                 link (cond (:internal v) [:linkage :internal] (:explicit-inst v) [:linkage :weak_odr] (:linkonce v) [:linkage :linkonce_odr]
                            (:weak v) [:linkage :weak] :else [])]
             ;; a use through an earlier `extern` declaration of the same object needs no declaration of its own
@@ -4616,7 +4679,7 @@
                                                                      (#{:external :extern_weak} (:linkage (apply hash-map (drop-while (complement keyword?) (drop 3 %))))))) fs)))
             (cond
               (and leaves (or (abi/ref? t) (abi/scalar? (abi/unq t))) (<= (count leaves) 1))
-              ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!)
+              (put!
                (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (abi/llvm-type t)) (if (seq leaves) (nth (first leaves) 2) (zero-mem t)) (concat link [:align a])))
               leaves
               (let [[ct cv] (or (array-constant t leaves s) (leaves-constant leaves s))
@@ -4627,7 +4690,7 @@
                       (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))
                       ;; (cpp-thread-local-1224: its destructor registered by __tls_init)
                       (if (:tls v) (swap! *top* update :tls-dyn (fnil conj []) [id nm :dtor]) (swap! dyn conj [:dtor id])))
-                  ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
+                  (put! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
               (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
                   ;; (cpp-loud-1224: [dcl.constinit]/2, as the checker; had been filled at the program's start)
@@ -4653,7 +4716,7 @@
                     (if early (swap! dyn conj [:init-early id :early] [:dtor id]) (swap! dyn conj [:init id]))))))))))
     (let [late (:late-extern @*top*)]
       (swap! *top* dissoc :late-extern)
-      (doseq [[nm form] (sort-by key late) :when (not (contains? (:declared @*top*) nm))]
+      (doseq [[nm form] (sort-by key late) :when (and form (not (contains? (:declared @*top*) nm)))]
         (swap! *top* update :declared conj nm)
         (add-top! form)))
     ;; the dynamic initializations by priority (init_priority(N): a function _GLOBAL__I_00000N of its own, clang's), then
