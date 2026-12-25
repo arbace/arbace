@@ -1226,7 +1226,6 @@
 ;; class type or a temporary; the method called its final overrider in that class when that class or the object's declares it,
 ;; else the call stays virtual (a covariant return, a pure overrider, an overrider in a class between the two). ios_init.cc's
 ;; `buf_cout_sync.~stdio_sync_filebuf<char>()`, whose stdio_sync_filebuf<char>::~stdio_sync_filebuf (D2) clang defines there
-(declare overrides-fn?)
 
 (defn- devirtualized
   "[fid obj] of the call node `e` (:virtual) made direct, or nil."
@@ -1241,7 +1240,7 @@
         d (when known (:id (abi/unq (:ty inner))))
         cf (:cls f)]
     (when (and d (or (= d cf) (abi/derived-from? d cf)))
-      (let [own (fn [c] (first (filter #(let [g (sema/fnd %)] (and (:virtual g) (overrides-fn? f g)))
+      (let [own (fn [c] (first (filter #(let [g (sema/fnd %)] (and (:virtual g) (sema/overrides? f g)))
                                        (if (= :dtor (:kind f)) (keep identity [(:dtor (abi/cls c))]) (:methods (abi/cls c))))))
             ;; (the final overrider in d: d's own, else f's unless a class between them overrides it)
             between (fn between [c] (some (fn [b] (let [bc (:cls b)]
@@ -3325,11 +3324,6 @@
 ;; with virtual bases has a VTT (§2.6.2) and construction vtables (§2.6.4) for its bases that have virtual bases; its
 ;; base-object constructor and destructor take a VTT and set the vptrs from it.
 
-(defn- overrides-fn? [f g]
-  (and (= (:kind g) (:kind f))
-       (or (= :dtor (:kind f))
-           (and (= (:name g) (:name f)) (sema/same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f))) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f))))))))
-
 (defn- subobjects
   "The subobjects of class `m` placed at `moff` in the layout class `lid`: [{:cls :off (in lid) :vroot (the virtual
   base it lies in, or nil) :anc #{[cls off] of its non-virtual ancestors}} ...]."
@@ -3359,7 +3353,7 @@
         cands (keep (fn [x] (when (contains-sub? x s)
                               (if (and (= (:cls x) (:cls g)) (= (:off x) (:off s)))
                                 [gid x]
-                                (when-let [o (first (filter #(overrides-fn? (sema/fnd %) g) (:virtuals (abi/cls (:cls x)))))] [o x]))))
+                                (when-let [o (first (filter #(sema/overrides? (sema/fnd %) g) (:virtuals (abi/cls (:cls x)))))] [o x]))))
                     subs)]
     (or (first (filter (fn [[_ x]] (every? (fn [[_ y]] (contains-sub? x y)) cands)) cands))
         (first cands)
@@ -3383,7 +3377,7 @@
               (let [l (abi/layout x) pb (:primary l)]
                 (when (and pb (not (:virtual pb))) (vcall-offsets (:cls pb) xoff vboff))
                 (doseq [mid (:methods (abi/cls x)) :let [g (sema/fnd mid)] :when (:virtual g)
-                        :when (not-any? #(overrides-fn? g (sema/fnd (first %))) @vcalls)]
+                        :when (not-any? #(sema/overrides? g (sema/fnd (first %))) @vcalls)]
                   (let [oo (cur)
                         val (if subs (- (long (:off (second (final-overrider subs mid (find-sub subs x xoff))))) vboff) 0)]
                     (swap! vcalls conj [mid oo])
@@ -3416,7 +3410,7 @@
   "The place of `gid`'s vcall offset in the vtable of the virtual base `vb`."
   [vb gid]
   (let [g (sema/fnd gid)]
-    (or (some (fn [[fid oo]] (when (overrides-fn? g (sema/fnd fid)) oo)) (:vcalls (offset-comps nil vb {:cls vb :off 0} true)))
+    (or (some (fn [[fid oo]] (when (sema/overrides? g (sema/fnd fid)) oo)) (:vcalls (offset-comps nil vb {:cls vb :off 0} true)))
         (fail :codegen "no vcall offset"))))
 
 (defn- primary-chain [x] (cons x (when-let [pb (:primary (abi/layout x))] (primary-chain (:cls pb)))))
@@ -3464,7 +3458,7 @@
                                   beyond (not (in-chain? (:cls g)))
                                   [ofid ox] (final-overrider subs gid (find-sub subs (:cls g) (if beyond cut-off xoff)))
                                   of (sema/fnd ofid)
-                                  overridden (fn [] (filter #(overrides-fn? (sema/fnd ofid) (sema/fnd %))
+                                  overridden (fn [] (filter #(sema/overrides? (sema/fnd ofid) (sema/fnd %))
                                                             (mapcat #(:virtuals (abi/cls %)) chain)))]
                               (cond
                                 ;; clang's IsOverriderUsed: a slot of a primary base this layout does not share holds

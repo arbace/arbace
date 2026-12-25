@@ -38212,6 +38212,9 @@ refused. A volatile one is copied, by a throw and by a return. `X(const X &) = d
 deleted from C++20 ([dcl.fct.def.default]/2), the assignment too; it had copied the member of the const object. Before C++20 the checker refuses the
 declaration, the code generator its use. Rows silent/throw-moves, -years, -17, -20, throw-parenthesized, virtual-implicit-assign, virtual-assign-*,
 virtual-slots, defaulted-const-copy; checker-right/wrong/virtual-assign-*.
+One predicate says what overrides what (cpp-override-ref-1225; sema.ae's overrides?): the name, the parameters, const, volatile and the ref-qualifier, or both without
+one. `int r() && override` had taken the slot of `virtual int r() &` too, a call on an lvalue ran it without a word, and the checker took an `override` that
+overrides nothing. Rows silent/override-ref, override-ref-none (g++'s; clang++ 23 refuses its class); checker-right/wrong/override-*.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
