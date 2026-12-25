@@ -4,5 +4,5 @@ int v = 1; struct F { static int g() { return 1; } }; int h() { return 1; } int 
 template <class T> struct B { int v = 2; struct F { static int g() { return 2; } }; int h() { return 2; } int h(int) { return 2; } enum { en = 2 }; template <class U> int tf() { return 2; } static constexpr int cv = 2; };
 #define ALL int a() { return v; } int b() { return F::g(); } int c() { return h(); } int d() { return this->v; } int e() { return h(1) * 10 + en; } int f() { return cv; }
 #define P(X) { X x; printf("%d %d %d %d %d %d\n", x.a(), x.b(), x.c(), x.d(), x.e(), x.f()); }
-template <class T> struct O { template <class U> struct M : B<int> { }; struct C : M<int> { ALL }; struct D : M<O<int>> { ALL }; struct E : M<T> { ALL }; struct G : B<O<int>> { ALL }; struct I : B<O> { ALL }; };
-int main() { P(O<int>::C); P(O<int>::D); P(O<int>::E); P(O<int>::G); P(O<int>::I); }
+template <class T> struct O { template <class U> struct M : B<int> { }; struct C : M<int> { ALL }; struct D : M<O<int>> { ALL }; struct E : M<T> { ALL }; struct G : B<O<int>> { ALL }; struct I : B<O> { ALL }; template <class U> struct N : B<T> { ALL }; template <class U> struct R : B<U> { ALL }; };
+int main() { P(O<int>::C); P(O<int>::D); P(O<int>::E); P(O<int>::G); P(O<int>::I); P(O<int>::N<char>); P(O<int>::R<char>); }
