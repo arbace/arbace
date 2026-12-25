@@ -1,0 +1,50 @@
+alliin 6b82f937's decompiler, Arbace's patch 0054 (2026-12-25: two texts that compile and read something else, older than the
+series' patches of the day and found by the review of 0050-0053: t ? (Object)i.v : (Object)d, i a Cell<Integer>, unboxed to one
+number; ((A)this).s and ((A)c).s, s static, written this.s and c.s where the class declares an s of its own; bin/javad applies the
+series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+- FunctionExprent.numericBox: an arm that is a field has the type its instance's type arguments give it, not the erased one;
+  a cast that is not printed, the checkcast javac writes for (Number)i.v, is looked through.
+  The arm's inferred type is asked of a copy: the question clears what an earlier one, with the target's type, left in a call.
+- FieldExprent.toJava: a static field reached through an instance asks isHiddenBelow (0052) as an instance's field does.
+  Its repros are GenericFieldArms and HiddenStaticField, each with its control.
+
+The series' text is in the decompiler's normal form (as patch 0046's note says): the tree it makes is the patched decompiler's own
+output for that tree's class files (javac -g).
+--- a/decompiler/modules/decompiler/exps/FieldExprent.java
++++ b/decompiler/modules/decompiler/exps/FieldExprent.java
+@@ -275,8 +275,11 @@
+ 
+             if (this.instance != null) {
+                 this.instance.setIsQualifier();
+-                TextBuffer qual = this.instance.toJava(indent);
+-                if (this.instance.getPrecedence() > this.getPrecedence()) {
++                TextBuffer qual = new TextBuffer();
++                VarType instType = this.instance.getInferredExprType(null);
++                boolean hidden = instType != null && instType.type == CodeType.OBJECT && instType.arrayDim == 0 && this.isHiddenBelow(instType.value);
++                boolean casted = ExprProcessor.getCastedExprent(this.instance, new VarType(CodeType.OBJECT, 0, this.classname), qual, indent, ExprProcessor.NullCastType.CAST, hidden, false, false);
++                if (casted || this.instance.getPrecedence() > this.getPrecedence()) {
+                     qual.encloseWithParens();
+                 }
+ 
+--- a/decompiler/modules/decompiler/exps/FunctionExprent.java
++++ b/decompiler/modules/decompiler/exps/FunctionExprent.java
+@@ -86,11 +86,15 @@
+     }
+ 
+     private static VarType numericBox(Exprent arm) {
++        if (arm instanceof FunctionExprent cast && cast.getFuncType() == FunctionExprent.FunctionType.CAST && !cast.doesCast()) {
++            return numericBox(cast.getLstOperands().get(0));
++        }
++
+         VarType type = arm.getExprType();
+-        if (arm instanceof InvocationExprent invocation && !invocation.isBoxingCall()) {
+-            type = invocation.getInferredExprType(null);
+-        } else if (arm instanceof VarExprent variable) {
++        if (arm instanceof VarExprent variable) {
+             type = variable.getDeclaredType();
++        } else if (arm instanceof FieldExprent || arm instanceof InvocationExprent invocation && !invocation.isBoxingCall()) {
++            type = arm.copy().getInferredExprType(null);
+         }
+ 
+         return type != null && type.type == CodeType.OBJECT && type.arrayDim == 0 && NUMERIC_BOXES.contains(type.value) ? type : null;

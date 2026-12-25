@@ -1174,8 +1174,9 @@ build constraints.
   number freed, the non-daemon count decremented).
 - **`RunMain(run) int`**: the program's main as the JVM runs it. The calling goroutine becomes
   the thread `main` (#1 when first); an uncaught exception is reported and makes the status 1;
-  then it waits for the non-daemon threads and returns the status (`System.exit` ends the
-  process before). `Go(name, f)` starts a Go function as a daemon jrt thread; `RunnableOf(f)` is
+  then the thread `main` ends, so that a `join` of it returns, and the goroutine is the thread
+  `DestroyJavaVM` while it waits for the non-daemon threads and returns the status (`System.exit`
+  ends the process before). `Go(name, f)` starts a Go function as a daemon jrt thread; `RunnableOf(f)` is
   a `Runnable` of a Go function.
 - **Start, join, sleep, yield**: `start` copies the `InheritableThreadLocal` values (through
   `childValue`) and starts the goroutine; a second `start` throws
@@ -1332,7 +1333,8 @@ streams over the host's, one lock each, with `Write`, `WriteString`, `Read`. `Sy
 `out` and `err` are `InputStream` and `PrintStream` fields, classes that are translated (or are
 2b's shims): when they exist, `System_err` and the others are defined over these streams, and
 `StderrPrint` (now writing to `Stderr`) goes through `System.err`, so that `setErr` redirects
-`printStackTrace`.
+`printStackTrace`. (Until java-main-aot-1225 it did not: an `init` of `system.go`, run after
+`j2g_support.go`'s, set it to the host's again. Its first value is the host's now, and no `init` sets it.)
 
 **`System`**: `nanoTime` (the host's monotonic clock), `currentTimeMillis`, `getenv(String)`,
 `exit` (runs the `Runtime` shutdown hooks, then the host's `Exit`), `gc`, `lineSeparator`,
@@ -1389,6 +1391,9 @@ writes (`Lock`, `Condition`, `Executor`, `ExecutorService`, `Future`, `ThreadFac
 | `TestInterrupts` | interrupted `sleep`, `Object.wait`, `join` and `park`; the status set, read, cleared by `interrupted()` and by the exception |
 | `TestUncaughtExceptions` | the message without a handler (through a captured host), the thread's and the default handler, `printStackTrace` on the standard error |
 | `TestRunMain` | status 1 after an uncaught exception, the message, waiting for a non-daemon thread |
+| `TestRunMainEnd` | a thread that joins `main` goes on once main returned; `main` is terminated, its handler null |
+| `TestMainNumberFreedOnce` | `main`'s thread number is freed when it ends, not again when its `Thread` is collected |
+| `TestHandlerThrows` | an uncaught exception handler that throws: HotSpot's line on the standard error |
 | `TestThreadNumbersRecycled` | 2,000 sequential threads keep their numbers below 1,000 |
 | `TestVirtualThreads` | the builder's counted names, `isVirtual`, daemon only, a started virtual thread |
 | `TestAtomics` | 8 threads × 5,000: `incrementAndGet`, a `compareAndSet` loop on a long and on a reference (boxes), `AtomicBoolean` as a spin lock around a plain counter; identity CAS (an equal but different `String` does not match) |

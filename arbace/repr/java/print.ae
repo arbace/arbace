@@ -2522,11 +2522,17 @@
 ;; [^String s (set! held-1 (next))] nil (do ... (recur)))) (if-instance [^String s held-1] REST (throw (MatchException. nil nil)))).
 (defn- held? [x] (and (symbol? x) (nil? (namespace x)) (some? (re-matches #"held-\d+" (name x)))))
 
+(def ^:dynamic *keep-intact*
+  "True while the full layout's forms lose their holders: a member that is the one recorded is its record's text, so it is left as
+  it is (without its holders it would not be the one recorded, and be printed anew)."
+  false)
+
 (defn- unheld
   "Form `x` without the converter's holders: no binding, the value tested where it was kept; the tests made again keep the name."
   [x]
   (let [keep-meta (fn [y] (if (meta x) (with-meta y (merge (meta x) (meta y))) y))]
     (cond
+      (and *keep-intact* (full/span x) (not (full/class-form? x)) (full/intact? x)) x
       (and (is? x 'set!) (held? (second x))) (unheld (nth x 2))
       (and (is? x 'let) (vector? (second x)) (some held? (take-nth 2 (second x))))
       (let [bv (vec (mapcat (fn [[s i]] (when-not (held? s) [s (unheld i)])) (partition 2 (second x))))
@@ -4806,6 +4812,8 @@
                                 (cons (first (second y)) (gbs (nth y 2)))
                                 ;; (and a b ...): the bindings of each operand (Guards)
                                 (is? y 'and) (mapcat gbs (rest y))
+                                ;; (if a b false): a && b, b a pattern's test and more (l.get(1) instanceof Integer i && i > 2)
+                                (and (is? y 'if) (false? (nth y 3 nil))) (mapcat gbs [(second y) (nth y 2)])
                                 :else nil))
                             g))
                       benv (reduce (fn [e b] (:env (pattern-text e b))) env' gb)]
@@ -5546,7 +5554,7 @@
     (and (= 1 (count xs)) (full/class-form? (first xs))) (class-text-full env (first xs) :member)
     (every? full-intact? xs) (subs (:text *full*) s e)
     :else (let [;; an enum's ; and the constants' last ; are in the record's text
-                ls (binding [*full* nil *javadoc?* false] (member-lines env xs (if (= ckind :enum) :class ckind)))
+                ls (binding [*full* nil *javadoc?* false] (member-lines env (map unheld xs) (if (= ckind :enum) :class ckind)))
                 ls (if (is? (last xs) 'constants) (conj (pop ls) (str/replace (peek ls) #";$" "")) ls)]
             (lines-at ls s))))
 
@@ -5653,7 +5661,9 @@
       (let [results (doall
                      (for [u units]
                        (try
-                         (let [u (assoc u :forms (with-meta (mapv unheld (:forms u)) (meta (:forms u))))
+                         (let [u (assoc u :forms (with-meta (binding [*keep-intact* (and (= "full" layout) (not anew))]
+                                                              (mapv unheld (:forms u)))
+                                                   (meta (:forms u))))
                                text (cond
                                       (and (= "full" layout) (or (:java/file (meta (first (:forms u)))) (:file-record u)))
                                       (binding [*anew* anew] (java-text-full u))
