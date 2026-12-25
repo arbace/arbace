@@ -718,11 +718,12 @@
     :impl-fresh (let [i (swap! *binder-counter* inc)] [:re-early (dec (long i)) "'_"])
     [:re-erased]))
 
-(def ^:dynamic *ptr-names* "rust-regions-4-1225: the lifetimes that the `fn` pointer type being lowered binds, `for<'x> fn(&'x u8)`, none of one around it" #{})
+(def ^:dynamic *ptr-names* "rust-regions-4-1225: the lifetimes that the `fn` pointer type being lowered binds, `for<'x> fn(&'x u8)`, none of one around it:
+  an atom {NAME REGION}, each a bound region as an elided one is, by its first use, so that `for<'x> fn(&'x u8)` and `fn(&u8)` are one type, printed as rustc prints them" (atom {}))
 
 (defn- lower-region [nm]
   (cond (= "'static" nm) [:re-static]
-        (contains? *ptr-names* nm) [:re-bound nm :inner]   ; (bound within the type, as an elided one is: `:fn-binder`)
+        (contains? @*ptr-names* nm) (or (get @*ptr-names* nm) (when *binder-counter* (let [r (binding [*elided* :fn-binder] (elided-region))] (swap! *ptr-names* assoc nm r) r)) [:re-bound nm :inner])
         (or (nil? nm) (= "'_" nm)) (elided-region)
         (contains? *for-names* nm) [:re-bound nm :for]
         (contains? *late* nm) [:re-bound nm]
@@ -2156,7 +2157,7 @@
     :tup [:tuple (mapv lower-ty (:elts t))]
     :never [:never]
     :infer [:err "_"]
-    :dyn (binding [*ptr-names* #{}] (lower-dyn t))
+    :dyn (binding [*ptr-names* (atom {})] (lower-dyn t))
     :impl (let [self [:param -2 "impl"]
                 ;; RFP33 (a): the opaque type's identity, its OpaqueTy definition (collect-opaques!, by its node's span)
                 id (when (vector? (:span t))
@@ -2171,11 +2172,12 @@
                        p (or (some (fn [g] (some #(when (and (= nm (:name %)) (= (:bounds t) (:synthetic (:hir %)))) %) (all-params g))) *scope*) (scope-param nm))]
                    (if p [:param (:index p) nm] [:err nm]))
     ;; a fn pointer's elided lifetimes are its own binder's variables
-    :fnptr [:fnptr (let [ins (binding [*elided* :fn-binder *binder-counter* (atom 0) *ptr-names* (ptr-names t)] (mapv lower-ty (:inputs t)))]
+    :fnptr [:fnptr (let [names (atom (zipmap (ptr-names t) (repeat nil)))
+                         ins (binding [*elided* :fn-binder *binder-counter* (atom 0) *ptr-names* names] (mapv lower-ty (:inputs t)))]
                    {:inputs ins
                     :c-variadic (true? (:c-variadic t))
                     ;; (rust-regions-4-1225: a result that leaves out its lifetime has the parameters' only one, `fn(&u8) -> &u8`)
-                    :output (binding [*elided* (or (when-not (= *fault* "rf-ptr-names") (lone-region ins)) :erased) *ptr-names* (ptr-names t)] (if (:output t) (lower-ty (:output t)) unit))
+                    :output (binding [*elided* (or (when-not (= *fault* "rf-ptr-names") (lone-region ins)) :erased) *binder-counter* nil *ptr-names* names] (if (:output t) (lower-ty (:output t)) unit))
                     :safety (when (and (seq? (:safety t)) (= 'Unsafe (first (:safety t)))) :unsafe)
                     :abi (let [x (:ext t)] (cond (= 'Implicit (head x)) "C"
                                                  (= 'Explicit (head x)) (let [l (second x)] (str (second (drop-while #(not= :symbol_unescaped %) l))))

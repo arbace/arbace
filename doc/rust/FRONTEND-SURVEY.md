@@ -10008,14 +10008,17 @@ or, for the reader's, by dup/fault-ptr-names.rs.
 - *A `let`'s type and what its pattern matches* (rf-nll-ascribed; regions-refused-10, regions-accepted-15): the type of `let Some(x): Option<&'a str> = ..`, of a
   struct's pattern and of `let _: &'static u8 = ..` was asked only through tuples. rustc ascribes it to the matched place, and so does build now.
 - *A `fn` pointer's `for<'x>`* (collect's `*ptr-names*`; rf-ptr-names): typeck's erasure had lost the mark, so a crate that writes one had none of its
-  pointers asked. The names are the binder's now, and an output that leaves out its lifetime has the inputs' only one. nll opens the wanted
+  pointers asked. A name is now a region of the binder as an elided one is, by its first use, so `for<'x> fn(&'x u8)` and `fn(&u8)` are one type, printed
+  `for<'a> fn(&'a u8)` as rustc prints it (it was `fn(&u8)`); an output that leaves out its lifetime has the inputs' only one. nll opens the wanted
   type's binder with lifetimes that nothing is known of, and the given type's with free ones (rf-nll-higher): E0308 where one of the former must outlive another, 'static or
-  the function's own. Only a pointer or object within another's binder still turns the asking off (rf-nll-binders).
+  the function's own. Only a pointer or object within another's binder still turns the asking off (rf-nll-binders), and is still printed without the outer name.
 - *An object made its trait's supertrait's* has the arguments that the trait's clauses say (rf-nll-up-args).
 - *A type parameter's own clause* says what a call of it gives back (given-term; rf-nll-given-term), where exactly one clause is of that parameter.
 
 An opaque type's rule (rf-nll-held-projection) was seen only in programs whose projection a clause now gives; regions-accepted-13's y1 shows it again.
 
-No unit of the library writes `for<'x> fn(..)` or `fn(&T) -> &T`, so the change of what is printed can touch no library MIR.
+No unit of the library writes `for<'x> fn(..)` or `fn(&T) -> &T`, so the change of what is printed can touch no library MIR. A program of seven such types against
+rustc's MIR (`bin/rust-front mir-diff`): 15 of 19 bodies equal, 13 before; of the four, two are a binder within a binder, one a closure's argument reborrowed
+where rustc copies it, one a trait's default argument that rustc leaves out.
 
 DECISION, not ruled: one error a function is told, as before, where rustc may tell several. Left: LIMITS.md's row and SPEC.md §15.5's list.
