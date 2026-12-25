@@ -92,7 +92,7 @@
     ^{:line 62 :tag bool} loaded
     ^{:line 63 :tag int} pos
     ^{:tag int8 :doc "kind is whether a host read or write of the description may block (RV7, review 612 F1): 0 not known yet, 1 no (a regular
-file, a directory, a stream in memory), 2 yes (a pipe, a terminal, a socket: mayBlock); pend a read a signal interrupted, its bytes
+file, a directory, a stream in memory), 2 a pipe, 3 a socket, 4 another (a terminal, a device: mayBlock); pend a read a signal interrupted, its bytes
 given to the next read.
 "} kind
     ^{:tag (* ioOp)} pend
@@ -1509,9 +1509,12 @@ stream's when it is one) neither regular nor a directory: a pipe, a terminal, a 
           (set! f x)))
       (when (and (!= f nil) (not (.-dir of)))
         (when [(values fi err) (.Stat f)] (and (== err nil) (not (.IsRegular (.Mode fi))) (not (.IsDir fi)))
-          (set! (.-kind of) 2)))))
+          (cond
+            (!= (bit-and (.Mode fi) fs/ModeNamedPipe) 0) (set! (.-kind of) 2)
+            (!= (bit-and (.Mode fi) fs/ModeSocket) 0) (set! (.-kind of) 3)
+            :else (set! (.-kind of) 4))))))
 
-  (== (.-kind of) 2))
+  (>= (.-kind of) 2))
 
 
 (go/method startIO "startIO starts a host read (into buf) or write (of buf) of the description on a goroutine of its own, after the last op
@@ -1742,6 +1745,25 @@ copy): the short count of a write whose buffer runs into an unmapped page, EFAUL
       (return nil false))
     (return (.R (.-M s) a k) true)))
 
+(go/method chunkRoom "chunkRoom is the bytes a read of n may take whose buffer has w writable ones before a fault, or -EFAULT. A pipe's and a socket's
+chunk is taken whole or not at all, its bytes left for the next read (Linux's pipe_read, skb_copy_datagram_msg; crt-dirfd-1225: the
+writable part's count, the rest of the chunk lost): of bytes that do not fit, a pipe's whole pages before the fault (a long write's
+chunks: 5000 bytes into 4096, 4096), else EFAULT. Which writes made the chunks the host does not say: the limits of doc/c/SPEC.md
+§12. A device and a terminal give the part (read_iter_zero, get_random_bytes_user: crt-devread-1225, EFAULT for /dev/zero's 4).
+" ^int64 [^{:tag (* sysFile)} of ^uint64 w ^uint64 n]
+  (when (or (== w 0) (>= w n) (not (.mayBlock of)) (== (.-kind of) 4))
+    (return (conv int64 w)))
+  (when (== (.-pend of) nil)
+    (let [b (make (slice byte) (min n readTurn))
+          (values k err) (.read of b)]
+      (set! (.-pend of) (doneOp b k err))))
+  (when [op (.-pend of)] (or (not (ioDone op)) (<= (- (.-n op) (.-off op)) (conv int w)))
+    (return (conv int64 w)))
+  (when (and (== (.-kind of) 2) (>= w 4096))
+    (return (conv int64 (- w (% w 4096)))))
+  (- eFAULT))
+
+
 (go/method readInto "readInto is read(2) of n bytes at a from the description (fillTo: straight into one slab's bytes, or in turns across
 adjacent ones while the description's read never blocks), after readyRead (O_NONBLOCK's EAGAIN; with several threads the wait first,
 so that the buffer is looked at after it, as Linux's pipe_read copies at the copy: the re-check of round 3); a buffer with no
@@ -1749,15 +1771,11 @@ writable byte is readNoRoom's (0 at end of file).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
   (when [e (.readyRead s of n)] (!= e 0)
     (return e))
-  ;; a buffer whose end is not writable takes a pipe's bytes whole or not at all: EFAULT, the bytes left where they were (Linux's pipe_read
-  ;; copies a chunk or nothing; crt-dirfd-1225: the writable part's count, the rest of the chunk lost to the next read)
-  (when [w (.Writable (.-M s) a n)] (and (> w 0) (< w n) (.mayBlock of))
-    (when (== (.-pend of) nil)
-      (let [b (make (slice byte) (min n readTurn))
-            (values k err) (.read of b)]
-        (set! (.-pend of) (doneOp b k err))))
-    (when [op (.-pend of)] (and (ioDone op) (> (- (.-n op) (.-off op)) (conv int w)))
-      (return (- eFAULT))))
+  (when [w (.Writable (.-M s) a n)] (and (> w 0) (< w n))
+    (let [r (.chunkRoom of w n)]
+      (when (< r 0)
+        (return r))
+      (set! n (conv uint64 r))))
   (when (and (!= n 0) (== (.Writable (.-M s) a n) 0))
     (return (.readNoRoom s of n)))
   (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
@@ -2259,6 +2277,11 @@ after the wait with several threads, as readInto), put across them in order (Mem
 
       (when (== room 0) ; 0 at end of file, else EFAULT (readInto's)
         (return (.readNoRoom s of want)))
+
+      (let [r (.chunkRoom of room want)] ; the fault within a pipe's chunk (crt-devread-1225: the part's count)
+        (when (< r 0)
+          (return r))
+        (set! room (conv uint64 r)))
 
       (let [buf (make (slice byte) (min room readTurn))
             r (.doRead s of buf)
