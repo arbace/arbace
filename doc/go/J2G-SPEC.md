@@ -2176,7 +2176,7 @@ final; a translated one is non-leaf by being listed, amendment Z1), j2g writes a
 `Object`, with one private field, the fn map, and a no-argument constructor; else over
 `DynSub_C`, with `C`'s constructors), `superMarker()` and `fillProxySlots(class, factory)`
 (gives the superclass's methods reflection does not list, the protected ones of jrt's classes
-such as `ThreadLocal.initialValue`, the fn `(factory name)`). `setMethod` on a proxy's method
+such as `ThreadLocal.initialValue`, no final or package-private one, the fn `(factory name)`). `setMethod` on a proxy's method
 that has a slot sets only the slot, so reflection through `C`'s member reaches the Go method
 and `proxy-super`'s reflective call runs `C`'s implementation. The natives work on both kinds of
 object through the Go interface `dynObject`. A proxy of a class outside the list, or of a leaf
@@ -2241,6 +2241,14 @@ A protected method C leaves abstract (`RecursiveAction.compute`, which a program
 may call) is in `dynCfAbstract_C`, with the class that declares it, and the native `superAbstract`
 gives that class: the loader's resolution finds such a method, and AbstractMethodError is left for the
 receiver's class without a body (interp-super-default-1224; the fixture `abstract-world`).
+C's package-private virtual methods, final ones too, are in `dynCfPrivate_C` with the package that declares each
+(java-pkg-private-1225): a class of another package that declares the name and types of one overrides nothing (JVMS 5.4.5; §4.4 for
+compiled classes), so `setMethod` leaves such a slot alone. The host asks `privateSlots` for them and gives a slot (`setSlot`) to the
+method that does override it, `Compiler$CF$Klass.overrider`'s: the last declaration of the key in that package, or below a public or
+protected one of it. Until then `HashMap.put` called a program's own `afterNodeInsertion(boolean)`, and a `LinkedHashMap` lost its
+eviction to it. `dynOwn_C`, the methods a proxy of C overrides, leaves out the package-private and the final ones, as Clojure's
+`generate-proxy` does. Where an interface the class implements declares the key too, the slot is shared and the class's method
+takes it (doc/core/LIMITS.md).
 
 Functions (`fn*`) need no dynamic type: they are instances of ordinary evaluator classes (§10.2).
 

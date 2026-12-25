@@ -3314,6 +3314,42 @@
            (every? #(contains? (entries "dynCfSupers_" "da/Whole") %) ["toString()Ljava/lang/String;" "hashCode()I" "equals(Ljava/lang/Object;)Z"])
            (pr-str (keys (entries "dynCfSupers_" "da/Whole"))))))
 
+;; java-pkg-private-1225: the package-private methods of a superclass of the world (dyncf's dynCfPrivate, which setMethod's slots leave
+;; alone: a run-time class of another package overrides none, JVMS 5.4.5), and dynOwn, the methods a proxy overrides (neither these
+;; nor the final ones). HashMap.put called a program's own afterNodeInsertion(boolean). The fixture test/j2g/unit/dynprivate
+(defn test-dynsub-private []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/dynprivate" :tree true}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        var-of (fn [v f]
+                 (let [fs (w/with-world world
+                            (binding [m/*w* mw env/*declared* (:classes e)
+                                      code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                              (try (doall (f)) (catch Throwable t [(str "threw: " t)]))))]
+                   (or (first (filter #(and (seq? %) (= 'go/var (first %)) (str/starts-with? (name (second %)) v)) fs)) fs)))
+        rows (fn [cls]
+               (let [x (var-of "dynCfPrivate_" #(#'dyncf/sub-forms cls))]
+                 (into {} (for [r (drop 2 (nth x 2 nil)) :let [r (apply hash-map (drop 2 r))]]
+                            [(:Key r) [(:Slot r) (:Pkg r) (count (drop 2 (:Ifaces r)))]]))))
+        own (fn [cls] (set (map first (filter vector? (drop 2 (nth (var-of "dynOwn_" #(#'dyn/sub-forms cls [] dyn/object-slots)) 2 nil))))))
+        base (rows "dp/Base") low (rows "dp/Low") mid (rows "dq/Mid")]
+    (check "dynsub-private: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "dynsub-private: Base's are its five package-private instance methods, the final one too"
+           (= #{"plain(Z)I" "fin()I" "opened()I" "split()I" "shared(I)I"} (set (keys base))) (pr-str base))
+    (check "dynsub-private: control: a protected, a public, a static and a private one are none"
+           (and (seq base) (not-any? base ["prot()I" "pub()I" "pubfin()I" "st()I" "pr()I"])) (pr-str base))
+    (check "dynsub-private: each with its slot and its package" (= ["plain(Z)I" "dp" 0] (base "plain(Z)I")) (pr-str base))
+    (check "dynsub-private: the interface Shared shares shared's slot" (= ["shared(I)I" "dp" 1] (base "shared(I)I")) (pr-str base))
+    (check "dynsub-private: Low's opened is public: none; plain is inherited"
+           (and (contains? low "plain(Z)I") (not (contains? low "opened()I"))) (pr-str low))
+    (check "dynsub-private: in Mid, of another package, plain is dp's still" (= ["plain(Z)I" "dp" 0] (mid "plain(Z)I")) (pr-str mid))
+    (check "dynsub-private: Base's split, renamed apart from Mid's, has its family's slot"
+           (= ["split-pp-dp()I" "dp" 0] (base "split()I")) (pr-str base))
+    (check "dynsub-private: a proxy of Base overrides the protected and the public method, no package-private or final one"
+           (= #{"prot()I" "pub()I"} (own "dp/Base")) (pr-str (own "dp/Base")))))
+
 ;; java-small-1128 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128"): Outer.super.m() from an inner class
 ;; where no class of the outer class's superclass chain below Object declares m is Object's m (NonDirectSuper, t06072: Go's
 ;; "J_base_Base_J.Impl_ToString__String undefined"). The fixture test/j2g/unit/outersuper: zo.Outer extends zb.Base (which
@@ -4868,6 +4904,7 @@
   (test-super-default)
   (test-none-operand)
   (test-dynsub-abstract)
+  (test-dynsub-private)
   (test-dynsub-iface)
   (test-arch-collisions)
   (test-derived-name-collisions)
