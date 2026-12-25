@@ -17,7 +17,9 @@
 #     Go's own executables changed: the gate fails before a step; a step sees one list of names and what it declares, whatever the caller
 #     set (BASH_ENV, an exported function, LD_PRELOAD, MAKEFLAGS, a name another step declares), which is named, and refused by --steps;
 #     a GATE_HEAVY_CMD that runs nothing refused; two runs in a checkout refused; an input changed and put back while the step ran: no pass
-#  7. mutants: each rule taken out of a copy of bin/gate, the runner or the planner, and its control must fail there
+#  7. no process of a toy gate left: its logs removed under it, the gate killed with no EXIT trap, this test ended early
+#     (gate-leaks-1225)
+#  8. mutants: each rule taken out of a copy of bin/gate, the runner or the planner, and its control must fail there
 # About 8 minutes (a bin/gate start takes 3-4 s), one process. Usage: test/gate/steps-test.bash [GATE-SCRIPT]   (another bin/gate, the mutants')
 # STEPS_TEST_ONLY=NAME: one control; STEPS_TEST_SED=FILE:::EXPRESSION: the toy's copy of FILE edited first (the mutants of the runner and planner)
 # needs: exe (the planner on stage 0)
@@ -28,7 +30,14 @@ exe=$ARBACE_HOST_EXE gate=${1:-$here/bin/gate}
 case $gate in /*) ;; *) gate=$PWD/$gate ;; esac
 mkdir -p "${TMPDIR:-$here/.tmp/tmp}"
 t=$(mktemp -d "${TMPDIR:-$here/.tmp/tmp}/steps-test.XXXXXX") || exit 2
-[ -n "${KEEP:-}" ] || trap 'rm -rf "${t:?}"' EXIT
+# (gate-leaks-1225: a toy gate runs under timeout, in a process group of its own, which a signal to this test does not reach: it
+# runs beside the test, which waits for it, and a test that ends early ends it by its PID, timeout passing the signal to its group,
+# before the scratch is removed)
+gpid=
+run() { "$@" & gpid=$!; wait "$gpid"; local s=$?; gpid=; return "$s"; }   # a child waited for beside this shell, so that a signal is acted on
+end() { [ -z "$gpid" ] || { kill "$gpid" 2>/dev/null; wait "$gpid"; }; [ -n "${KEEP:-}" ] || rm -rf "${t:?}"; }
+trap end EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
 n=0 bad=0
 ok() { n=$((n + 1)); echo "ok   $*"; }
 no() { n=$((n + 1)); bad=$((bad + 1)); echo "FAIL $*"; }
@@ -94,9 +103,9 @@ echo 104857600 > "$t/free"   # 100 GiB free
 G() {  # G [VAR=V...] -- ARG...: the toy's gate
   local ev=(); while [ "$1" != -- ]; do ev+=("$1"); shift; done; shift
   : > "$t/ran/log"
-  (cd "$r" && env -i PATH="$PATH" HOME="$HOME" TMPDIR="$r/.tmp/tmp" GOCACHE="$r/.tmp/gocache" ARBACE_GOROOT="$t/goroot" JDK="$t/jdk" \
+  (cd "$r" && exec env -i PATH="$PATH" HOME="$HOME" TMPDIR="$r/.tmp/tmp" GOCACHE="$r/.tmp/gocache" ARBACE_GOROOT="$t/goroot" JDK="$t/jdk" \
      ARBACE_GATE_STORE="$store" GATE_HEAVY_CMD=env GATE_DISK_FREE_FILE="$t/free" GATE_DISK_WAIT=0 GATE_LANE_POLL=1 GATE_LANE_MEMAVAIL_KIB=52428800 \
-     ${ev[@]+"${ev[@]}"} timeout 300 bin/gate "$@") > "$t/out" 2>&1; st=$?; }
+     ${ev[@]+"${ev[@]}"} timeout 300 bin/gate "$@") > "$t/out" 2>&1 & gpid=$!; wait "$gpid"; st=$?; gpid=; }
 ran() { LC_ALL=C sort "$t/ran/log" | tr '\n' ' ' | sed 's/ $//'; }
 passes() { (cd "$store" 2>/dev/null && ls -d */*.edn 2>/dev/null | cut -d/ -f1 | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//'); }
 fresh() { rm -rf "${store:?}" "${t:?}/hook"; mkdir -p "$t/hook"; echo 104857600 > "$t/free"; (cd "$r" && rm -f .tmp/silent && git reset -q --hard "${1:-main}" && git clean -qfd && rm -f core/a.o); }
@@ -270,14 +279,46 @@ if go hidden; then
   is 2 "" "" 'told to not look.*doc.txt' "refused: a changed file git is told not to look at"; git -C "$r" update-index --no-assume-unchanged doc.txt
 fi
 
-# ---- 7. the mutants (of this checkout's bin/gate, runner and planner alone)
+# (gate-leaks-1225) the processes whose directory lies under $1, a directory gone too: what a gate of a made-up root left
+left() { local p c; for p in /proc/[0-9]*; do c=$(readlink "$p/cwd" 2>/dev/null); case $c in "$1"|"$1"/*|"$1 (deleted)") echo "${p#/proc/}" ;; esac; done; }
+# (a control's own leftovers are ended by their PIDs, so that a failing one leaves nothing either)
+none_left() { local l; sleep 7; l=$(left "$1" | tr '\n' ' '); if [ -z "$l" ]; then ok "$2"; else no "$2: left, PIDs $l"; kill $l 2>/dev/null; fi; }
+if go leak; then
+  fresh; echo 'rm -rf .tmp/gate-steps; : > .tmp/gate-steps' > "$t/hook/e1"; G -- --steps e1   # (no directory there again)
+  none_left "$r" "the run's logs gone under it: the gate ends and no process of its root is left"
+  # (the gate's own process killed with no EXIT trap: the hook ends the topmost bin/gate under the toy's timeout, and climbs no
+  # further: above it are this test's caller's processes, one of which may name bin/gate in its arguments)
+  fresh; cat > "$t/hook/e1" <<'EOH'
+p=$$ g=
+while [ "$p" -gt 1 ]; do
+  c=$(tr '\0' ' ' < "/proc/$p/cmdline")
+  case $c in "timeout "*) break ;; *"bash bin/gate "*) g=$p ;; esac
+  p=$(awk '{ sub(/^.*\) /, ""); print $2 }' "/proc/$p/stat")
+done
+[ "$p" -le 1 ] || [ -z "$g" ] || kill -9 "$g"
+EOH
+  G -- --steps e1
+  [ "$st" != 0 ] && ok "the gate killed: status $st" || no "the gate not killed by the control's hook: status $st"
+  none_left "$r" "a gate killed with no EXIT trap: no process of its root is left"
+  # (this test ended early: an inner one, held in a step, ended by its PID)
+  env STEPS_TEST_ONLY=held TMPDIR="$t" "$0" "$gate" > "$t/held.out" 2>&1 & gpid=$!
+  for i in $(seq 1 300); do ls "$t"/steps-test.*/held > /dev/null 2>&1 && break; sleep 0.2; done
+  ls "$t"/steps-test.*/held > /dev/null 2>&1 && ok "the inner test holds its gate in a step" || { no "the inner test reached no step"; sed 's/^/     | /' "$t/held.out" | tail -5; }
+  inner=$(ls -d "$t"/steps-test.* 2>/dev/null | head -1)
+  kill "$gpid" 2>/dev/null; wait "$gpid"; gpid=
+  none_left "${inner:-$t/none}/root" "the test ended early: no process of its root is left"
+fi
+if [ "$only" = held ]; then
+  fresh; echo ": > \"$t/held\"; sleep 60" > "$t/hook/e1"; G -- --steps e1
+fi
+# ---- 8. the mutants (of this checkout's bin/gate, runner and planner alone)
 if [ -z "$only" ] && [ $# = 0 ]; then
   mutant() {  # mutant CONTROL SED-EXPR WHAT: bin/gate with SED-EXPR applied must fail CONTROL
     sed -E "$2" "$gate" > "$t/mutant" && chmod +x "$t/mutant"
     if cmp -s "$gate" "$t/mutant"; then no "mutant ($3): the expression changes nothing"; return; fi
-    if STEPS_TEST_ONLY=$1 TMPDIR=$t "$0" "$t/mutant" > "$t/mutant.out" 2>&1; then no "mutant survives ($3): the control $1 passes"; else ok "mutant caught by $1: $3 ($(grep -c '^FAIL' "$t/mutant.out") failed)"; fi; }
+    if run env STEPS_TEST_ONLY=$1 TMPDIR="$t" "$0" "$t/mutant" > "$t/mutant.out" 2>&1; then no "mutant survives ($3): the control $1 passes"; else ok "mutant caught by $1: $3 ($(grep -c '^FAIL' "$t/mutant.out") failed)"; fi; }
   mutant2() {  # mutant2 CONTROL FILE SED-EXPR WHAT: the toy's FILE with SED-EXPR applied must fail CONTROL
-    if STEPS_TEST_SED="$2:::$3" STEPS_TEST_ONLY=$1 TMPDIR=$t "$0" "$gate" > "$t/mutant.out" 2>&1; then no "mutant survives ($4): $(tail -1 "$t/mutant.out")"
+    if run env STEPS_TEST_SED="$2:::$3" STEPS_TEST_ONLY=$1 TMPDIR="$t" "$0" "$gate" > "$t/mutant.out" 2>&1; then no "mutant survives ($4): $(tail -1 "$t/mutant.out")"
     else ok "mutant caught by $1: $4 ($(grep -c '^FAIL' "$t/mutant.out") failed)"; fi; }
   mutant2 added bin/lib/gate-run.bash '/MUTANT:added/d' "an added file not looked for"
   mutant2 outs test/gate/plan.ae 's/^( +)bad-out \(when .*MUTANT:out-plan$/\1bad-out nil/' "a kept output's digest not asked by the plan"
@@ -298,9 +339,11 @@ if [ -z "$only" ] && [ $# = 0 ]; then
   mutant head '/MUTANT:head-at-record/d' "HEAD not looked at again"
   mutant failed '/MUTANT:verdict/d' "a step without a pass not said"
   mutant changed '/MUTANT:verdict/d' "a pass not recorded taken for one"
+  mutant2 leak bin/lib/gate-run.bash 's|^  while kill -0 "\$\$" .*; do$|  while :; do|' "a sampler that does not end with its gate"
   mutant more 's|GATE_SUBSUME=0 GATE_CANARY=0 run_plan|GATE_CANARY=0 run_plan|' "the cover left on: a named essential step may be covered"
   mutant refuse-name '/MUTANT:absent/d' "an absent step let through"
   mutant named '/MUTANT:needs/d' "the needs not followed"
 fi
+[ -n "$only" ] || none_left "$r" "no process of the made-up root is left at the test's end"
 echo "steps-test: $n checks, $bad failed"
 [ $bad = 0 ]
