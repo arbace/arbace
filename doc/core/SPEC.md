@@ -7139,7 +7139,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    - *c2r-vla:* a VLA parameter or a pointer to a VLA (pr22061-1, -3, -4: the stride a length evaluated at the function's
      entry; cstruct's place.param keeps the length only in the declarator's tag, so cstruct must raise it as place.local's
      regions first, a change of its own commit whose judges are cstruct's (the lowered node programs byte for byte), cgo's
-     (cgo-sample's packages byte for byte) and c2r's (every print), not made this round); a typedef's VLA (its length
+     (cgo-sample's packages byte for byte) and c2r's (every print), not made this round; *built since, §15.30*); a typedef's VLA (its length
      evaluated at the typedef: type.typedef's region, cstruct's likewise); a VLA member of a structure (20020412-1).
    - *c2r-va:* a va_list in a structure, a static or the heap (stdarg-1, va-arg-13, -14, -21, va-arg-trap-1): 818-D4's (a),
      the VaList's bytes kept in the object, needs VaList's layout pinned.
@@ -8453,7 +8453,8 @@ the left operand itself; it now looks at the operand's right end too (`cast-edge
   refused c2r-vla by name. A conversion to a declared object takes that object's sizes.
 
 An array of several variable lengths is one block of c2r_rt::vla, its length their product. Fixture c2r-vla-rows.c; controls `vla-stride`
-(a row taken for one element) and `vla-rows` (no such type); c2r-vla-refusals.c's `stride` is a cast's now.
+(a row taken for one element) and `vla-rows` (no such type); c2r-vla-refusals.c's `stride` is a cast's now. cstruct's judge over the 25 corpus programs
+and fixtures that hold such types: every lowered node program byte for byte as before; cgo's packages of six of them unchanged.
 
 ## 16. CR6: the binary encoding and keys per unit
 
