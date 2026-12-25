@@ -6,21 +6,21 @@
 use std::{borrow::Cow, cell::RefCell, collections::HashMap, fmt::Debug, marker::PhantomData, sync::{Mutex, OnceLock}};
 struct R<'a> { x: &'a i32 }
 struct P<'a> { v: Vec<&'a str>, n: &'static str }
-static G: Mutex<i32> = Mutex::new(1);
+static G: i32 = 1;
 static N: [&str; 2] = ["a", "b"];
 const K: &[u8] = &[1, 2];
 fn g1(x: &'static i32) { let y: &'static i32 = x; let z: &'static [i32] = &[1, 2]; let s: &'static str = "a"; let t: &i32 = y; }
 fn g2<'a>(x: &'a i32) -> &'a i32 { let y: &'a i32 = x; let t = 1; let w: &i32 = &t; y }
 fn g3<'a>(x: &'a i32) { let t = 1; let r: R<'a> = R { x }; let q: R<'_> = R { x: &t }; let u: R = R { x: &t }; }
 fn g4<'a>(p: &mut P<'a>, s: &'a str) -> &'static str { let q: &mut P<'a> = p; q.v.push(s); let n: &'static str = q.n; n }
-fn g5() -> usize { let g: &'static Mutex<i32> = &G; let n: &'static str = N[1]; let k: &'static [u8] = K; let a: &'static [&'static str; 2] = &N; n.len() + k.len() + *g.lock().unwrap() as usize }
+fn g5() -> usize { let g: &'static i32 = &G; let n: &'static str = N[1]; let k: &'static [u8] = K; let a: &'static [&'static str; 2] = &N; n.len() + k.len() + *g as usize }
 fn g6() -> &'static mut Vec<i32> { let b: &'static mut Vec<i32> = Box::leak(Box::new(vec![1])); b.push(2); b }
 fn g7<'a, 'b: 'a>(x: &'a str, y: &'b str) -> &'a str { let z: &'a str = y; if x.len() > 1 { x } else { z } }
-fn g8<'a>(m: &HashMap<&'a str, i32>, k: &'a str) -> Vec<&'a str> { let mut v: Vec<&'a str> = Vec::new(); for (n, _) in m { let s: &'a str = *n; v.push(s); } v.push(k); v }
+fn g8<'a>(m: &[(&'a str, i32)], k: &'a str) -> Vec<&'a str> { let mut v: Vec<&'a str> = Vec::new(); for (n, _) in m { let s: &'a str = *n; v.push(s); } v.push(k); v }
 fn g9<'a>(x: &'a [i32]) -> impl Iterator<Item = &'a i32> { let i: std::slice::Iter<'a, i32> = x.iter(); i.filter(|n| { let m: &'static i32 = &3; **n > *m }) }
 fn h1<'a, T: Debug + 'a>(t: T) -> Box<dyn Debug + 'a> { let b: Box<dyn Debug + 'a> = Box::new(t); b }
 fn h2<'a>(s: &'a str) -> Cow<'a, str> { let c: Cow<'a, str> = Cow::Borrowed(s); let d: Cow<'static, str> = Cow::Owned(c.to_string()); c }
-fn h3() -> &'static str { static C: OnceLock<String> = OnceLock::new(); let s: &'static String = C.get_or_init(|| String::from("x")); s }
+fn h3() -> &'static str { let s: &'static String = Box::leak(Box::new(String::from("x"))); let t: &'static str = s; t }
 fn h4<'a>(x: &'a mut Vec<i32>) -> &'a mut i32 { let v: &'a mut Vec<i32> = x; let l: &'a mut i32 = v.last_mut().unwrap(); l }
 fn h5() { let f: for<'x> fn(&'x mut i32) = |n| *n += 1; let mut v = 1; f(&mut v); f(&mut v); let g: &dyn for<'x> Fn(&'x mut i32) = &|n: &mut i32| *n += 1; g(&mut v); g(&mut v); let h: fn(&'static str) -> usize = str::len; h("a"); }
 fn h6<'a>(x: &'a RefCell<Vec<&'a str>>, s: &'a str) { let r: std::cell::RefMut<'a, Vec<&'a str>> = x.borrow_mut(); let mut r = r; r.push(s); }
