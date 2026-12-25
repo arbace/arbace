@@ -27887,12 +27887,13 @@ addresses. No locale beyond ROOT and US. 38 are `test/core/clojure/cdiff/jdk/` (
 Hijrah calendars), names classes stage 0 has not and runs with an executable of today as `ARBACE_HOST_EXE`, on the evaluator's road. The four roads give one answer in every row; what they and the JVM differed in:
 
 1. *A method given twice to an interface* (`(definterface I (m []) (m []))`, `gen-interface`, two names of a `defprotocol` that munge alike): the JVM's ClassFormatError, every road of
-   ours made the interface. `Compiler$Image.addInterfaceMethod` refuses it in the JVM's words. Kept program `imeths`; known.edn has stage 0's lines until a seed.
+   ours made the interface. `Compiler$Image.addInterfaceMethod` refuses it in the JVM's words (the interface's name still resolves after the error, as it does not there). Kept program `imeths`; known.edn has stage 0's lines until a seed.
 2. *A throw as a receiver or an argument* (`(.length (throw e))`, `(f (throw e))`): the core's lowering stopped on it (`then` went on after an operation that does not
    return), and c2j's form of three such rows (the call of a throw, `instance?` of one, the throw of one) was refused by `arbace.classes.analyze`. A throw there is the whole expression now. Kept
    program `throws`; `bin/j2g-unit`'s `test-none-operand` holds the second, which no seed has.
 3. *`(proxy [RecursiveTask] ...)` threw UnsupportedOperationException "exec"*, as any protected abstract method whose body is in a class between the declaring one and
-   the proxied one: `define-proxy` calls the superclass's now. Kept program `protabs`.
+   the proxied one: `define-proxy` calls the superclass's now. Kept program `protabs`. Without a body
+   anywhere (`(proxy [RecursiveTask] [])`, no `compute`) the call is an AbstractMethodError here, UnsupportedOperationException on the JVM.
 4. *`Array.set` of a wrong value into a primitive array* had no message. Cured in jrt (its golden case is new, its Go test not run).
 5. *By design or known* (known.edn): `Stream.toList`'s class name; no generic text, type arguments or declared exceptions in the reflection of the JDK's own
    methods, so a Proxy does not wrap a checked exception (JCS240); the words of a cast of a Proxy's result; no NoSuchMethodError as the cause of a failed
