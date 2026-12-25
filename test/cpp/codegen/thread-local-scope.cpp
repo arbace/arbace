@@ -1,0 +1,7 @@
+// cpp-thread-local-1224: thread-local objects of namespace scope and of classes with destructors, constant or not
+extern "C" int printf(const char*,...);extern "C" int pthread_create(unsigned long*,const void*,void*(*)(void*),void*);extern "C" int pthread_join(unsigned long,void**);
+struct F{int k;~F(){printf("~F%d ",k);}};struct D{int k;D(int k):k(k){printf("D%d ",k);}~D(){printf("~D%d ",k);}};struct C{int k;constexpr C(int k):k(k){}~C(){printf("~C%d ",k);}};
+static thread_local C si(1);inline thread_local C in(2);namespace{thread_local C an(3);thread_local D ad(4);thread_local F af;}thread_local const C co(5);inline thread_local D id(6);struct S{static thread_local C m;static inline thread_local D i{8};static thread_local F f;};thread_local C S::m(7);thread_local F S::f;thread_local C ar[2]={9,10};thread_local int plain=11;extern thread_local C ex;C*late(){return&ex;}thread_local C ex(12);
+struct R{int n;R(int n):n(n){}~R(){printf("~R%d ",n);}};R&rec(int n){if(n>0)rec(n-1);thread_local R r(n);return r;}int un(int n){if(n==0)return 0;thread_local D d(n+60);return d.k;}
+void*run(void*p){int n=*(int*)p;si.k+=n;printf("%d %d %d %d %d ",in.k,an.k,ad.k,co.k,id.k);af.k=n;S::m.k+=n;S::f.k=n+1;ar[1].k+=n;plain+=n;late()->k+=n;rec(3);un(0);un(n);printf("%d %d %d | ",S::i.k,plain,rec(1).n);return 0;}
+const D&tr(){thread_local const D&r=D(70);return r;}int main(){tr();tr();int a=100,b=200;unsigned long h;pthread_create(&h,0,run,&a);pthread_join(h,0);printf("\n");pthread_create(&h,0,run,&b);pthread_join(h,0);printf("\n%d main\n",plain);}

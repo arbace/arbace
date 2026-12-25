@@ -1,0 +1,8 @@
+// cpp-explicit-inst-1224: explicit instantiations of every kind define what they name: the names as clang++ 23's
+template<class T>struct Q{T t;static T s;int f(){return 1;}template<class U>int m(U);struct In{T q;int g(){return 2;}};template<class U>struct Mt{int h(){return 3;}};Q(T a):t(a){}Q():t(){}~Q(){}template<class U>Q(U*,int){}operator T(){return t;}bool operator==(const Q&)const{return true;}int operator()(int)const&{return 4;}};
+template<class T>T Q<T>::s=5;template<class T>template<class U>int Q<T>::m(U){return 6;}
+template<class T>T ft(T a){return a;}template<class T>int ft(T*a){return 7;}template<class T,int N>int fn(){return N;}template<class...A>int fv(A...){return sizeof...(A);}template<class T>auto fa(T a){return a;}template<class T>requires(sizeof(T)>1)int fr(T){return 1;}
+template<class T>constexpr T vt=T(8);template<class T>T vn=T(9);template<class T>struct Q<T*>{int p(){return 10;}};template<class T>struct W{static constexpr int c=3;static inline int i=4;int v(){return c;}virtual int w(){return 1;}};
+template struct Q<int>;template int Q<char>::f();template int Q<char>::m(short);template char Q<char>::s;template struct Q<long>::In;template struct Q<char>::Mt<int>;template Q<short>::Q(short);template Q<short>::~Q();template Q<short>::Q(int*,int);template Q<short>::operator short();template bool Q<short>::operator==(const Q<short>&)const;template int Q<short>::operator()(int)const&;
+template int ft(int);template int ft<char>(char*);template int fn<int,3>();template int fv(int,char);template int fv<>();template auto fa(int);template int fr(int);template const double vt<double>;template int vn<int>;template struct Q<int*>;template struct W<int>;
+int main(){return 0;}

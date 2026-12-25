@@ -485,7 +485,10 @@ specialization's arguments, which are read from the main file's text at the node
    approximated: a function template's body sees the names declared before its definition (G1's cutoff), ADL at the
    call adds the arguments' namespaces' functions and function templates, and an unqualified name in a class
    specialization does not look into a base that was dependent in the pattern ([temp.dep]/4: `this->f()` and
-   qualified names do).
+   qualified names do); nor does one in a member class or a local class of a template's specialization look into a base
+   dependent by an enclosing template, one naming its parameters (`B<T>`, `O<T>::K`) or a member class of the enclosing class
+   template (`K`, `O::K`, an alias of it), while `B<int>` is searched; and in code generation an implicit `this->m` the parser
+   made of such a name is the name declared outside the class (cpp-friends-2-1224).
 2. **A template's signature has its parameters as types.** For deduction, ordering and mangling, a function template's
    declared type is resolved in a scope where each parameter stands for itself: `{:k :tparam :i i :tid tid}` (a type),
    `{:k :tparam-v ...}` (a value: an array bound, an argument), `{:k :ttp ...}` (a template), and the dependent forms
