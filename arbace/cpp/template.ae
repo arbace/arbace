@@ -922,6 +922,50 @@
                  (>= y 17) (not-any? #(or (provided? %) (:explicit (sema/fnd %))) user)
                  :else (not-any? provided? user))))))
 
+(defn- unique-bits
+  "cpp-small-loud-1225: the value bits of an object of type `t` when any two with the same value have the same bytes
+  ([meta.unary.prop]/10), else nil: false for every class before. No reference member and no [[no_unique_address]] empty one, as g++ (clang++: unique)."
+  [t]
+  (let [u (abi/unq t) c (when (abi/class? u) (abi/cls (:id u)))]
+    (cond
+      (abi/arr? u) (when-let [b (unique-bits (:of u))] (* (long b) (long (or (:n u) 1))))
+      (= :vec (:k u)) (when (unique-bits (:of u)) (* 8 (long (abi/size-of u))))
+      (or (contains? abi/int-ranks (abi/bn u)) (abi/ptr? u) (abi/enum? u) (abi/mptr? u)) (* 8 (long (abi/size-of u)))
+      (and c (or (:complete c) (:lambda c)) (sema/trivially-copyable? (:id u)) (not (abi/dynamic? (:id u))))
+      (let [size (* 8 (long (abi/size-of u)))
+            bits (concat (when-not (:union c) (map #(if (abi/empty-class? (:cls %)) 0 (unique-bits {:k :class :id (:cls %)})) (:bases c)))
+                         (map (fn [f] (cond (and (:bits f) (nil? (:name f))) (when (zero? (long (:bits f))) 0)
+                                            (:bits f) (when (<= (long (:bits f)) (* 8 (long (abi/size-of (:ty f))))) (:bits f))
+                                            (abi/ref? (:ty f)) nil
+                                            :else (unique-bits (:ty f))))
+                              (remove :static (:fields c))))]
+        (when (and (seq bits) (every? some? bits)
+                   (if (:union c) (every? #(= size (long %)) bits) (= size (long (reduce + 0 bits)))))
+          size))
+      :else nil)))
+
+(defn- literal-type?
+  "cpp-small-loud-1225: [basic.types.general]/10: every class with a trivial destructor had been one."
+  [t]
+  (let [u (abi/unq t) c (when (abi/class? u) (abi/cls (:id u)))]
+    (cond
+      (abi/arr? u) (literal-type? (:of u))
+      (or (abi/void? u) (abi/scalar? u) (abi/ref? u) (#{:vec :complex} (:k u))) true
+      (nil? c) false
+      :else
+      (let [id (:id u) fs (remove :static (:fields c)) d (some-> (:dtor c) sema/fnd)
+            ok (fn [f] (and (not (:v (loop [t (:ty f)] (if (abi/arr? t) (recur (:of t)) t)))) (literal-type? (:ty f))))]
+        (boolean
+          (and (if (and d (>= (long sema/*cxx-year*) 20)) (or (:constexpr d) (:implicit d) (:defaulted d)) (sema/trivial-dtor? id))
+               (every? #(and (not (:virtual %)) (literal-type? {:k :class :id (:cls %)})) (:bases c))
+               (if (and (:union c) (seq fs)) (some ok fs) (every? ok fs))
+               (or (:lambda c) (sema/aggregate? u)
+                   (some #(let [f (sema/fnd %)] (and (not (#'sema/copy-ctor? f id)) (not (#'sema/move-ctor? f id))
+                                                     (or (:constexpr f) (:consteval f) (and (empty? (:ps (:ty f))) (or (:implicit f) (:defaulted f))))))
+                         (:ctors c))
+                   (some #(boolean (re-find #"\bconst(expr|eval)\b" (str (heads-text (:pattern (tmpl %))) " " (when (or (:constexpr (:pattern (tmpl %))) (:consteval (:pattern (tmpl %)))) "constexpr"))))
+                         (:ctor-tmpls c)))))))))
+
 (def ^:private value-traits
   {"__is_same" (fn [_ [a b]] (= a b))
    ;; (clang's alias of __is_same, TokenKinds.def's ALIAS("__is_same_as", __is_same, KEYCXX))
@@ -975,7 +1019,8 @@
      (and (trait-constructible? scope t as)
           (let [u (abi/unq (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))]
             (cond (not (abi/class? u)) true
-                  (empty? as) (trivially-default? (:id u))
+                  ;; (cpp-small-loud-1225: and its destructor's, [meta.unary.prop]/9's variable: true of `struct B { ~B() {} }` before)
+                  (empty? as) (and (trivially-default? (:id u)) (sema/trivial-dtor? (:id u)))
                   ;; (cpp-implicit-copies-2-1224: a constructor template the better match, `template <class T> Tm(T &&)` for a Tm &, is no
                   ;; trivial one)
                   (and (= 1 (count as)) (seq (:ctor-tmpls (abi/cls (:id u))))
@@ -1007,7 +1052,15 @@
    ;; (cpp-tzdb: GNU's, a trivial default constructor, clang's HasTrivialDefaultConstructor: <bits/stl_tempbuf.h>'s
    ;; __uninitialized_construct_buf_dispatch<__has_trivial_constructor(_Tp)>, tzdb.cc's ranges::stable_sort)
    "__has_trivial_constructor" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
-                                             (or (abi/scalar? u) (and (abi/class? u) (boolean (trivially-default? (:id u)))))))
+                                             (or (abi/scalar? u) (and (abi/class? u) (boolean (or (trivially-default? (:id u))
+                                                                                                  ;; (cpp-small-loud-1225: a deleted one is trivial for it)
+                                                                                                  (and (some #(let [f (sema/fnd %)] (and (empty? (:ps (:ty f))) (map? (:node f)) (:explicitlyDeleted (:node f)))) (:ctors (abi/cls (:id u))))
+                                                                                                       (not-any? #'sema/default-ctor-nontrivial? (#'sema/class-like-members (:id u))))))))))
+   ;; (cpp-small-loud-1225: GNU's older two, asked by code before C++11: a deleted one is trivial)
+   "__has_trivial_copy" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
+                                      (or (abi/ref? a) (abi/scalar? u) (and (abi/class? u) (not (sema/nontrivial-member? :copy (:id u)))))))
+   "__has_trivial_assign" (fn [_ [a]] (let [e (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) u (abi/unq e)]
+                                        (and (not (:c e)) (or (abi/scalar? u) (and (abi/class? u) (not (sema/nontrivial-member? :assign (:id u))))))))
    "__is_trivially_copyable" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
                                            (or (abi/scalar? u) (and (abi/class? u) (sema/trivially-copyable? (:id u))))))
    "__is_trivial" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
@@ -1020,8 +1073,8 @@
    "__is_pod" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
                             (or (abi/scalar? u) (and (abi/class? u) (standard-layout? (:id u)) (default-usable? (:id u)) (sema/trivially-copyable? (:id u))
                                                      (trivially-default? (:id u))))))
-   "__is_literal_type" (fn [_ [a]] (let [u (abi/unq a)] (or (abi/scalar? u) (abi/ref? a) (abi/void? u) (and (abi/class? u) (sema/trivial-dtor? (:id u))))))
-   "__has_unique_object_representations" (fn [_ [a]] (let [u (abi/unq a)] (or (contains? abi/int-ranks (abi/bn u)) (abi/ptr? u) (abi/enum? u))))
+   "__is_literal_type" (fn [_ [a]] (literal-type? a))
+   "__has_unique_object_representations" (fn [_ [a]] (some? (unique-bits a)))
    "__reference_binds_to_temporary" (fn [_ _] false)
    "__reference_constructs_from_temporary"
    (fn [_ [t u]] (and (abi/ref? t) (not (abi/ref? u)) (or (= :rref (:k t)) (:c (:to t))) (= (abi/unq (:to t)) (abi/unq u))))
