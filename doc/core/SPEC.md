@@ -29183,6 +29183,23 @@ managed worlds, designed first and then piloted by one program, `test/core/bound
 §19.8) and OCaml (CR11's evaluator, §23.7) call each other, with C (CR3's evaluator) as the third world. Rulings it builds on: CRS4
 (b), CRS5 (b), CRS6 (a), CRS7 (b), CRS10 (b), CRS11 (a). Decisions CR8-M12 on (§36.11), none ruled.
 
+### 36.0 Writing such a program (bound-ordinary-1225)
+
+What a reader needs before the design below, as it is today:
+
+- **The sides** are C (the flat world), Scheme, OCaml, JavaScript, Python and Haskell (its STG dumps made by the pinned GHC, §36.25). Clojure,
+  Java, Go, Rust and C++ are no sides of this boundary.
+- **No command takes a user's files.** The programs are the named ones of test/core/bound (`bin/core-kernel bound-build`, `bound-sample`) and
+  the random ones of §53, which `bin/core-kernel bound-diff` makes; a program is a side's file each, and a boundary unit, `NAME.core`, of one
+  `bound.world` a side and one `bound.import` a function and caller, each with its `:sig` and the adapter's name, which
+  `arbace.kernel.bound/managed-adapter-name` gives.
+- **Scheme** is written in si's core forms (no macro, every primitive `(primitive NAME)`).
+- **OCaml** has no standard library: it is typed against test/core/bound/duo-stdlib/stdlib.mli, so the file declares what else it uses, `&&`,
+  `<`, `<=` and the types `result` among them, and an external that oi does not implement stops the run.
+- **JavaScript** has no `console`: a side prints by an import.
+- **Python** imports pyi's built-in modules only (`math`, `itertools`, `sys`, ...), no module of the library's in Python (`json`, `re`,
+  `collections`, `functools`); its `print` is buffered as CPython's is, so to a pipe its lines come after another side's.
+
 ### 36.1 What is different
 
 Three facts separate this boundary from §20's:
