@@ -8439,6 +8439,31 @@ types from the unit (nbit-types) and cgo's refusal of most uses (nbit-uses!) are
 in a generated program (`c-diff --family fnptr`, seeds 3004 to 3010). repr/rust's printer, as rustc_ast_pretty, looked at a cast that is
 the left operand itself; it now looks at the operand's right end too (`cast-edge?`), for `<` and `<<` and within a chain of `<<`.
 
+### 15.29 Refusals of ordinary programs, and one wrong answer (c-ordinary-1224)
+
+80 small programs as people write them (a hash table, a tokenizer, SHA-1, a JSON printer, ...), gcc 15.2.0's answers beside c2r's at
+058ad3813b: 73 translated and equal, 7 refused by name. Two of the seven are cured:
+
+- **The arm that is never evaluated.** musl's `isnan`, `isinf`, `isfinite`, `isnormal`, `signbit` and `fpclassify` choose by `sizeof (x)`, and
+  the last arm calls a `long double` function. So every program that asked `isnan` of a double was refused c2r-wide, for `__fpclassifyl`.
+  Where the condition is a constant and the arm it does not choose calls such a C function, that arm is now left out (`unsaid-arm`), as
+  C to Go leaves out a constant condition's (`const-branch`). Any other constant condition is printed with both arms, as before; so is
+  one whose dropped arm holds a label. A long double's own `isnan` is still refused. Fixture c2r-dead-arm.c, control `dead-arm`.
+- **C23's `nullptr`** had no type (not yet). It is a void pointer's null. Fixture c2r-nullptr.c, control `nullptr`.
+
+**The wrong answer.** `long double (*g) (long double) = sqrtl; g (16)` was translated and answered garbage: only the call by name was
+refused, and the pointer's type passes a long double's bits as a `u128`. The address of a C function of long double (or of any value a
+call by name refuses) is now refused c2r-wide. Fixture c2r-ldouble-refusals.c's `pointed`, control `wide-address`.
+
+**A pin gone stale.** c-snan-conv.c was pinned equal, and since fp-flags-1224 (97f2c86063) it reads the flags, so it is refused c2r-symbol, as
+ruled. It is pinned so now; c-snan-conv-c2r.c, the same with no flag read, is pinned equal.
+
+The others are the limits stated above, met by plain programs: `setjmp`; a matrix parameter `double a[n][m]` and `int (*t)[n + 1]`
+(c2r-vla); `printf ("%Lf", x)` and `cabs (z)` (c2r-wide). The last was tried here. A complex value of double or float parts is passed as
+the structure of its two parts (the psABI §3.2.3), c2r's own type of it, and rustc's build of such a program is gcc's equal; but
+c2r's route, Arbace's Rust front linked with ci's musl, faulted on it, its extern ABI being SysV's where ci passes the structure (§15.12's
+817's M6). So it waits for that ABI and stays refused.
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
