@@ -9862,3 +9862,27 @@ Left: a length, a count and a discriminant are no definitions of ours, so an ite
 its function's child; it is evaluated and never linked. An inline const within one is not built. typeck's facts and MIR's texts number the lengths and counts
 of a body apart from its inline consts (`body-const-order`, build-check's `anon-consts`).
 `#[default]` on a variant is an invocation too: it moves DefIndexes, no path. `#[test]`, `#[global_allocator]` and `#[derive]` on what is no item are not measured.
+
+## The types operators, indexing and `*` see (rust-deref-item-1225, 2026-12-25)
+
+`for x in i(v) { t += *x; }` with `i` an `impl IntoIterator<Item = &i32>`, a right program, threw while its MIR was built. Seven causes, each with a
+planted fault that the control in dup_check.ae shows (`operators-told?`); the programs are test/rust/front/dup/operators.rs, rustc 1.99.1's answers.
+
+- An opaque type holds its bounds as clauses, `[:proj AD ARGS TERM]`, and `shallow`, `deep` and `deep-normalize` took one for a type: `<impl as
+  IntoIterator>::Item` went through the blanket impl of iterators and lost its term. A clause is no type (`clause?`, rf-clause-type).
+- `*` was overloaded for an ADT and a parameter alone: an opaque type and a projection too now, as autoderef had it (rf-deref-param); acd00's
+  `*A::mk(3u8)`, of `type P<T>: Deref<Target = T>`, is one. What gives no Deref::Target is E0614, where it threw.
+- `T::O::nm()` of `T: V<O = S>`: the path asked its prefix for a projection after the bound had told it (rf-prefix-proj).
+- An operator without its impl was taken in silence where its left side is an integer, a library's type, an opaque type or a projection: `t += x` of
+  an `I::Item`, `s += 1` of a String. It is owed by the body's end: E0277, E0369, E0368, or E0308 where the left side leaves one type (rf-operator-any).
+- A write through a type without DerefMut or IndexMut called a method that is not there: `*x = 5` of an Rc, `m[&1] = 1` of a HashMap. The place stays
+  Deref's or Index's, as rustc's does, and the borrow checker gives E0594 or E0596 (rf-place-mut).
+- A bound was judged by its trait alone: `T: PartialEq<u8>` met `T: PartialEq<u16>` (rf-param-args). And a function pointer is FnPtr, by which it is
+  PartialEq, Ord, Hash and Debug.
+- A trait object neither dereferenced nor indexed: `**x` of a `&dyn Deref<Target = i32>`, `b[1] = 2` of a `Box<dyn IndexMut<u8, Output = u8>>`; it does by its
+  own clauses (rf-object-operators).
+
+The asks: a grep of typeck.ae's `(first T)` on a type's head was read; the others there ask a type already made shallow, and build.ae's the types of
+the facts, which are normalized. The judge of right programs: 36 of rust-run-takes-1224's, joined by modules (456 of them), 32 accepted and 4 stopped by
+name as before; they found one wrong refusal of the first cure, `*const {integer} == *mut {integer}`.
+Left: an index of another type (`x["a"]` of a `dyn Index<u8>`) stops without rustc's code; a method not found on a built-in type too.
