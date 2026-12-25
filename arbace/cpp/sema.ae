@@ -8534,13 +8534,15 @@
 
 (defn- init-point
   "cpp-late-init-1224, the code generator: the point of evaluation of the initializer of the variable `v`, not a block's, written in the scope
-  `sc`: its own place; a template's, none."
+  `sc`: its own place; a template's, none, but a constant's the one that asks for its value (cpp-lookup-late-1225), as g++ and clang++."
   [v sc]
   (let [init (:init v)]
-    (when-not (or (checking?) (not (map? init)) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
-                  ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
-                  (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
-      (:_b init))))
+    (cond (or (checking?) (not (map? init))) nil
+          (or (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
+              ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
+              (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
+          (when (or (:constexpr v) (and (map? (:ty v)) (:c (:ty v)))) abi/*point*)
+          :else (:_b init))))
 
 (defn- var-const-int
   "A const integral variable's value, its initializer's constant (const-int in its definition's scope), kept on the variable
@@ -14364,7 +14366,7 @@
                                             (reset! *at* call-at)
                                             (throw x))
                                         (throw x))))))
-                     #(init-for (nth ps i) (binding [*cutoff* Long/MAX_VALUE abi/*point* (cond (or (checking?) (:tinst f) (:lambda (some-> (:cls f) abi/cls-peek))) abi/*point* (:cls f) (let [k (class-context-point (:cls f))] (when-not (= ::instance k) k)) :else (:_b d))
+                     #(init-for (nth ps i) (binding [*cutoff* Long/MAX_VALUE abi/*point* (cond (or (checking?) (:tinst f) (:lambda (some-> (:cls f) abi/cls-peek))) abi/*point* (:cls f) (let [k (class-context-point (:cls f))] (if (= ::instance k) abi/*point* k)) :else (:_b d))
                                                         *cx-no-imm* (if own *cx-no-imm* true) *cx-at-override* (if own at *cx-at-override*)]
                                            ;; (cpp-def, the checker: an error of the default argument's own expression is GCC's at the
                                            ;; default argument, in the declaration, not at the call that uses it ([dcl.fct.default]/5:
@@ -19139,6 +19141,14 @@
   [acls e]
   (let [c (:friend-cls e)] (or (nil? c) (contains? acls c) (boolean (befriended? acls e)))))
 
+(defn adl-cutoff
+  "cpp-lookup-late-1225: the place up to which argument-dependent lookup sees declarations, [temp.point]/1 with [temp.dep.candidate]/1: that of
+  the ordinary code which asks, itself or through a signature, a constraint, a class or a constexpr function it instantiates there; an
+  instantiated body's, analyzed later, is the end of the unit, as g++ and clang++ (a function declared after `int f() { return h(D{}, 1); }` had
+  been chosen in it, silently)."
+  []
+  (if-let [p abi/*point*] (long p) Long/MAX_VALUE))
+
 (defn- adl-fns
   "The functions named `nm` that argument-dependent lookup finds for the arguments `args` ([basic.lookup.argdep])."
   [args nm]
@@ -19146,7 +19156,7 @@
     (friend-fids! acls nm)
     (distinct
      (for [ns nss
-           e (binding [*cutoff* Long/MAX_VALUE] (own-names ns nm)) :when (and (= :fn (:e e)) (friend-visible? acls e))]
+           e (binding [*cutoff* (adl-cutoff)] (own-names ns nm)) :when (and (= :fn (:e e)) (friend-visible? acls e))]
        (:id e)))))
 
 (defn- sure-assoc-nss
@@ -22395,7 +22405,18 @@
                       (let [zs (filter (fn [f] (<= (count (:ps (:ty f))) (count (filter some? (:defaults f))))) (map fnd (:ctors c)))]
                         (when (and (seq zs) (every? gone? zs)) (no "a deleted default constructor"))))))))))))
 
+(declare analyze-at)
+
 (defn- analyze*
+  [ctx n]
+  ;; (cpp-lookup-late-1225, the code generator: a name of an expression means what was declared before it, [basic.lookup.unqual]/2, in a
+  ;; template too, [temp.nondep]: `int a = h(1);` between h(long) and h(int) had called h(int). What argument-dependent lookup finds in a
+  ;; template it finds by its own place, adl-cutoff)
+  (if-let [b (when (and (= Long/MAX_VALUE (long *cutoff*)) (not (checking?))) (:_b n))]
+    (binding [*cutoff* (long b)] (analyze-at ctx n))
+    (analyze-at ctx n)))
+
+(defn- analyze-at
   [ctx n]
   (when (and (or *cx-uneval-operand* (asks?))
              (#{"CXXScalarValueInitExpr" "CXXTemporaryObjectExpr" "CXXUnresolvedConstructExpr" "CXXFunctionalCastExpr" "CXXStaticCastExpr"
