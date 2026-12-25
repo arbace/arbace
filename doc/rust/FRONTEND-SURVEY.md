@@ -9972,7 +9972,8 @@ Wrong programs that were taken, and one right program that did something else (d
 planted fault there):
 
 - `#[cfg(any())] $e;`, `$e` a macro's expression fragment: the fragment took the expression's place and its attributes were lost, so what a false cfg
-  removes was run, or refused as one argument too many. They are the fragment's expression's now (expand's cout; rf-frag-attrs).
+  removes was run, or refused as one argument too many. They are the fragment's expression's now (expand's cout; rf-frag-attrs); so of `$s`, a statement
+  that is an expression (`st!(f())`), which abe5's reading found.
 - An attribute nothing knows (`#[inlin]`, `#[serde(skip)]` without its derive) is rustc's error without a code, `#[my::tool]` E0433 (check-attributes!,
   rf-attr-any). What is known: rustc's BUILTIN_ATTRIBUTES (rustc_feature/src/builtin_attrs.rs, 1.99.1), std's attribute macros, the tools' names, and any
   name that the crate itself imports or defines, which is let through.

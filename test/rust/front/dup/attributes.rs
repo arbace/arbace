@@ -64,6 +64,17 @@ macro_rules! j { ($e:expr) => { (#[cfg(any())] $e, 1,) }; } fn j() { let x: (i32
 macro_rules! k { ($e:expr) => { vec![#[cfg(any())] $e, 2u8] }; } fn k() { let x: Vec<u8> = k!("a"); }
 macro_rules! l { ($n:ident, $e:expr) => { L { #[cfg(any())] $n: $e, y: 1 } }; } struct L { y: i32 } fn l() -> L { l!(x, 2) }
 fn main() {}
+//# attr-fragment-statement
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+macro_rules! st { ($s:stmt) => { #[cfg(any())] $s; }; }
+macro_rules! on { ($s:stmt) => { #[cfg(all())] $s; }; }
+macro_rules! tail { ($s:stmt) => { { #[cfg(any())] $s; 3 } }; }
+fn a() { st!(nope()); st!(return 1); st!(let _q = nope()); st!({ nope(); }); st!(nope!(1)); let mut n = ""; st!(n += 5); }
+fn b() -> i32 { let mut n = 1; on!(n += 5); on!(let k = n); tail!(nope()) + k }
+fn c() { st!(if nope() { 1 } else { 2 }); st!(struct S(Nope);); }
+fn main() {}
 //# attr-fragment-cfg
 // rf: bodies
 // rf: lines
@@ -195,6 +206,14 @@ fn main() {}
 // rf: lines
 #![allow(warnings)]
 macro_rules! d { ($e:expr) => { d2(#[cfg(any())] $e, 2) }; } fn d2(x: i32) {} fn d() { d!(1) } //~ E0061
+fn main() {}
+//# fault-frag-statement
+// rf: fault rf-frag-attrs
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+macro_rules! st { ($s:stmt) => { #[cfg(any())] $s; }; }
+fn a() { st!(nope()); } //~ E0425
 fn main() {}
 //# fault-implicit-prelude
 // rf: fault rf-implicit-prelude
