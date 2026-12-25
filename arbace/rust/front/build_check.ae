@@ -7,8 +7,8 @@
 
     bin/rust-front build-check [NAME...]   (BUILD_VERBOSE=1: the first differing lines; BUILD_DUMP=DIR: our texts;
                                             BUILD_FORMS=DIR: our bodies as MIR forms, NAME.built.edn)"
-  (:require [arbace.rust.front.lower :as lower] [arbace.rust.front.collect :as collect] [arbace.rust.front.typeck :as tc] [arbace.rust.front.items :as items] [arbace.rust.front.borrowck :as borrowck] [arbace.rust.front.std-hidden :as std-hidden]
-            [arbace.rust.front.build :as build] [arbace.rust.front.passes :as passes] [arbace.rust.front.mir :as mir] [arbace.string :as str])
+  (:require [arbace.rust.front.lower :as lower] [arbace.rust.front.collect :as collect] [arbace.rust.front.typeck :as tc] [arbace.rust.front.items :as items] [arbace.rust.front.borrowck :as borrowck] [arbace.rust.front.nll :as nll] [arbace.rust.front.std-hidden :as std-hidden]
+            [arbace.rust.front.build :as build] [arbace.rust.front.passes :as passes] [arbace.rust.front.mir :as mir] [arbace.rust.front.cfg :as cfg] [arbace.string :as str])
   (:import [java.io File]))
 
 (declare ^:dynamic *file-name*)
@@ -137,6 +137,7 @@
         ;; (queue 827's fix round, L3: a `// rf: edition N` line, a probe's edition, as `// rf: overflow-checks` its flag)
         ed (or (:edition *program-opts*) (some-> (re-find #"(?m)^// rf: edition (\d+)$" src) second parse-long)
                (if (= n "edition2015") 2015 2024))
+        oc (if (contains? *program-opts* :overflow-checks) (boolean (:overflow-checks *program-opts*)) (cfg/overflow-checks? src))
         mc (atom {})
         sites (atom {})
         ;; (queue 600 H5: file!() the root file's name as rustc was given it, *file-name*)
@@ -144,7 +145,7 @@
         virtual (when *virtual-spans* (atom nil))
         in-virtual (fn [g] (if virtual (with-bindings {(ev "*virtual*") virtual (ev "*own-virtual*") true (ev "*fault*") tc/*fault*} (g)) (with-bindings {(ev "*fault*") tc/*fault*} (g))))
         crate (with-bindings {(resolve 'arbace.rust.front.expand/*mark-crates*) mc (resolve 'arbace.rust.front.expand/*sites*) sites
-                              (resolve 'arbace.rust.front.expand/*file-name*) *file-name*}
+                              (resolve 'arbace.rust.front.expand/*file-name*) *file-name* #'cfg/*overflow-checks* oc}
                 (in-virtual #((resolve 'arbace.rust.front.expand/expand-file) src-file ed (std-table (resolve 'arbace.rust.front.expand/load-std-macros) std-file))))
         src (if virtual (in-virtual #((ev "virtual-text"))) src)
         origin (when virtual (fn [sp] (in-virtual #((ev "virtual-origin") sp))))
@@ -157,8 +158,7 @@
         rorigin (resolve 'arbace.rust.front.resolve/*origin*)
         _ (with-bindings {rorigin origin} (refuse! ((resolve 'arbace.rust.front.resolve/dup-list) dups) (or *file-name* src-file)))
         res-map (into {} (for [[_ s rs] res] [s rs]))
-        hir (binding [lower/*fault* tc/*fault*] (lower/lower-crate crate res-map {:trait-scopes scopes :file src-file :mark-crates @mc :std-generics (std-table #'lower/load-std-generics std-file)}))
-        oc (if (contains? *program-opts* :overflow-checks) (boolean (:overflow-checks *program-opts*)) (boolean (re-find #"(?m)^// rf: overflow-checks" src)))]
+        hir (binding [lower/*fault* tc/*fault*] (lower/lower-crate crate res-map {:trait-scopes scopes :file src-file :mark-crates @mc :std-generics (std-table #'lower/load-std-generics std-file)}))]
     (binding [collect/*expansion-span?* (when virtual (fn [sp] (and (= 4 (count sp)) (some? (in-virtual #((ev "virtual-cause") sp))))))
               tc/*root-file* (or *file-name* src-file) build/*root-file* (or *file-name* src-file) build/*expn-sites* @sites
               build/*span-origin* (or origin build/*span-origin*) build/*span-cause* cause]
@@ -246,13 +246,15 @@
   false)
 
 (defn- held!
-  "A built body B as the borrow checker's moves leave it: refused by its first error (borrowck/check), in a run with no record alone.
+  "A built body B as the borrow checker leaves it: refused by its first error (borrowck/check's moves, then nll's loans), in a run with no record alone.
   rust-silent-4-1224: the check's body is mir_built's, whose LintAndRemoveUninhabited took the return edge of a call that gives `!`
   (`(match o { Some(g) => g, None => never() }) / 3`: no value came to the division over it, `use of moved value`)"
   [b]
   (when-let [e (when (and b build/*refuse-unresolved*)
                  (tc/with-solver (if (map? (:def b)) (:def b) (collect/def-of (:def b)))
-                   #(borrowck/check (if (= tc/*fault* "rf-return-edge") b (passes/lint-and-remove-uninhabited b (:local-tys b))))))]
+                   #(or (borrowck/check (if (= tc/*fault* "rf-return-edge") b (passes/lint-and-remove-uninhabited b (:local-tys b))))
+                         ;; (rust-regions-1224: then its loans, by its regions)
+                         (nll/error-of b))))]
     (throw (ex-info e {:what e :refused (keyword (str/lower-case (subs e 0 5)))})))
   b)
 
@@ -271,7 +273,7 @@
       ;; (queue 827's fix round, M1: the program's own bodies, never THEN's, the unit RF_UNSAFETY_REPORT's lines name)
       (binding [build/*unsafety-unit* n
                 build/*allocs* (atom {:next 1 :ids {}}) *macro-ranges* [] build/*after-finish* (when-not (= pass "built") after-pass) passes/*opaque-cache* (atom {})
-                passes/*panic-abort* (let [src (slurp (source-file n))] (boolean (and (re-find #"(?m)^#!\[no_std\]" src) (not (re-find #"eh_personality" src)))))]
+                passes/*panic-abort* (cfg/panic-abort? (slurp (source-file n)))]
       (let [build (fn []
         (let [rc (atom {}) const? (fn [d] (let [k (str (:kind d))] (and (or (str/starts-with? k "Const") (str/starts-with? k "Static") (str/starts-with? k "AssocConst"))
                                                              (:expr (:node d)))))

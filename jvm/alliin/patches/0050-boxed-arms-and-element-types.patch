@@ -1,0 +1,133 @@
+alliin 6b82f937's decompiler, Arbace's patch 0050 (2026-12-25: three programs that compiled and printed something else: a conditional
+of two boxes of different types, t ? (Object)i : (Object)d, unboxed to one number; "" + (int)c[0]++ of a char[] parameter printed as a
+char; "" + (int)(c[0] = 'q') the same (the review of patches 0047-0049 found them); bin/javad applies the
+series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+- FunctionExprent.mixedBoxedArms: an arm is written with a cast to the arms' common class whenever both are boxes of numbers of two
+  types (JLS 15.25 would make one number of them), not only when both are valueOf's calls: a local, a parameter (its declared type,
+  VarProcessor.getDeclaredParamType, when the class has no local variable table), a field, a call's result (numericBox). An arm the
+  class file unboxes is a primitive and gets none.
+- FunctionExprent.getStepType: the type of a step of an array's element is the element's; the step held the type of the
+  instruction, which baload and caload widen, and without a local variable table int r = q[0]++ became an Object.
+- ConcatenationHelper.asDeclared: an assignment used as an operand has its left side's type.
+  Its repros are BoxedConditionalArms and, on the route's way, ElementStepType, each with its control.
+
+The series' text is in the decompiler's normal form (as patch 0046's note says): the tree it makes is the patched decompiler's own
+output for that tree's class files (javac -g).
+--- a/decompiler/modules/decompiler/ConcatenationHelper.java
++++ b/decompiler/modules/decompiler/ConcatenationHelper.java
+@@ -1,5 +1,6 @@
+ package decompiler.modules.decompiler;
+ 
++import decompiler.modules.decompiler.exps.AssignmentExprent;
+ import decompiler.modules.decompiler.exps.ConstExprent;
+ import decompiler.modules.decompiler.exps.Exprent;
+ import decompiler.modules.decompiler.exps.FunctionExprent;
+@@ -345,7 +346,7 @@
+             widened.setNeedsCast(true);
+         }
+ 
+-        if (!(operand instanceof ConstExprent) && (widensWithoutInstruction(operand.getExprType(), declared) || declared.equals(VarType.VARTYPE_INT) && narrowsToArm(operand) || declared.equals(VarType.VARTYPE_CHAR) && isPastChar(operand))) {
++        if (!(operand instanceof ConstExprent) && (widensWithoutInstruction(operand instanceof AssignmentExprent stored ? stored.getLeft().getExprType() : operand.getExprType(), declared) || declared.equals(VarType.VARTYPE_INT) && narrowsToArm(operand) || declared.equals(VarType.VARTYPE_CHAR) && isPastChar(operand))) {
+             return new FunctionExprent(FunctionExprent.FunctionType.CAST, Arrays.asList(operand, new ConstExprent(declared, null, null)), operand.bytecode);
+         } else {
+             return operand;
+--- a/decompiler/modules/decompiler/exps/FunctionExprent.java
++++ b/decompiler/modules/decompiler/exps/FunctionExprent.java
+@@ -35,6 +35,7 @@
+     private static final CodeType[] TYPE_PRIMITIVES = new CodeType[]{CodeType.DOUBLE, CodeType.FLOAT, CodeType.LONG};
+     private static final VarType[] TYPES = new VarType[]{VarType.VARTYPE_DOUBLE, VarType.VARTYPE_FLOAT, VarType.VARTYPE_LONG};
+     private static final Set<FunctionExprent.FunctionType> ASSOCIATIVITY = new HashSet<>(Arrays.asList(FunctionExprent.FunctionType.BOOLEAN_AND, FunctionExprent.FunctionType.BOOLEAN_OR, FunctionExprent.FunctionType.STR_CONCAT));
++    private static final Set<String> NUMERIC_BOXES = Set.of("java/lang/Byte", "java/lang/Short", "java/lang/Character", "java/lang/Integer", "java/lang/Long", "java/lang/Float", "java/lang/Double");
+     private FunctionExprent.FunctionType funcType;
+     private VarType implicitType;
+     private VarType[] declaredTypes = null;
+@@ -74,14 +75,27 @@
+     }
+ 
+     private static VarType mixedBoxedArms(Exprent whenTrue, Exprent whenFalse) {
+-        if (whenTrue instanceof InvocationExprent trueArm && whenFalse instanceof InvocationExprent falseArm && trueArm.printsBoxed() && falseArm.printsBoxed() && !trueArm.getExprType().equals(falseArm.getExprType())) {
+-            VarType join = VarType.join(trueArm.getExprType(), falseArm.getExprType());
++        VarType trueBox = numericBox(whenTrue);
++        VarType falseBox = numericBox(whenFalse);
++        if (trueBox != null && falseBox != null && !trueBox.value.equals(falseBox.value)) {
++            VarType join = VarType.join(trueBox, falseBox);
+             return join != null && join.type == CodeType.OBJECT ? join : null;
+         } else {
+             return null;
+         }
+     }
+ 
++    private static VarType numericBox(Exprent arm) {
++        VarType type = arm.getExprType();
++        if (arm instanceof InvocationExprent invocation && !invocation.isBoxingCall()) {
++            type = invocation.getInferredExprType(null);
++        } else if (arm instanceof VarExprent variable) {
++            type = variable.getDeclaredType();
++        }
++
++        return type != null && type.type == CodeType.OBJECT && type.arrayDim == 0 && NUMERIC_BOXES.contains(type.value) ? type : null;
++    }
++
+     private TextBuffer armString(Exprent arm, VarType cast, int indent) {
+         TextBuffer buf = this.wrapOperandString(arm, true, indent);
+         if (cast != null) {
+@@ -167,7 +181,7 @@
+             case MMI:
+             case IPP:
+             case PPI:
+-                return this.implicitType;
++                return this.getStepType();
+             case TERNARY:
+                 Exprent param1 = this.lstOperands.get(1);
+                 Exprent param2 = this.lstOperands.get(2);
+@@ -458,8 +472,8 @@
+             case MMI:
+             case IPP:
+             case PPI:
+-                result.addExprLowerBound(param1, this.implicitType);
+-                result.addExprUpperBound(param1, this.implicitType);
++                result.addExprLowerBound(param1, this.getStepType());
++                result.addExprUpperBound(param1, this.getStepType());
+                 break;
+             case TERNARY: {
+                 VarType supertype = this.getExprType();
+@@ -1016,6 +1030,10 @@
+         return this.lstOperands;
+     }
+ 
++    private VarType getStepType() {
++        return this.lstOperands.get(0) instanceof ArrayExprent element ? element.getExprType() : this.implicitType;
++    }
++
+     public void setImplicitType(VarType implicitType) {
+         this.implicitType = implicitType;
+     }
+--- a/decompiler/modules/decompiler/exps/VarExprent.java
++++ b/decompiler/modules/decompiler/exps/VarExprent.java
+@@ -73,6 +73,11 @@
+         return this.getVarType();
+     }
+ 
++    public VarType getDeclaredType() {
++        VarType declared = this.lvt != null || this.processor == null ? null : this.processor.getDeclaredParamType(this.index);
++        return declared != null ? declared : this.getInferredExprType(null);
++    }
++
+     @Override
+     public VarType getInferredExprType(VarType upperBound) {
+         if (this.lvt == null || this.lvt.getSignature() == null) {
+--- a/decompiler/modules/decompiler/vars/VarProcessor.java
++++ b/decompiler/modules/decompiler/vars/VarProcessor.java
+@@ -320,6 +320,11 @@
+         return this.varVersions == null ? null : this.varVersions.getVarType(pair);
+     }
+ 
++    public VarType getDeclaredParamType(int index) {
++        this.getGenericParamType(index, null);
++        return this.declaredParams.get(Integer.valueOf(index));
++    }
++
+     public VarType getGenericParamType(int index, VarType erased) {
+         if (this.genericParams == null) {
+             this.genericParams = new HashMap<>();

@@ -377,6 +377,16 @@
         (.put ^java.util.concurrent.ConcurrentHashMap desc-types d ty)))
     d))
 
+(defn- any-named
+  "The descriptor of an interpreted interface type, its methods not given yet: its RT a runtime type of its own of any's
+  layout and no methods, its text nm (goi-iface-names-1225; GC71 (a) stands: compiled code asks it for none of its methods). So
+  []main.Sh is not []any: %T and reflect name it, a type switch tells the two apart. An interface literal's too, whose
+  reflect Name() is then its text, not empty."
+  [nm pkg gen]
+  (let [d (op "TNamed" nm pkg (long gen) 20 0 0 0)]
+    (op "TSetUnder" d (op "TBasic" "any") (oa []) (oa []) (oa []) (oa []) (oa []))
+    d))
+
 (defn- named-desc1 [ty]
   (let [i (t/info ty)
         pkg (:pkg i)
@@ -399,7 +409,7 @@
         d)
       (t/interface? ty)
       (let [gen (cond inst (inst-gen ty) (:local i) (local-gen-of ty) :else ((:gen *ctx*) ty))
-            d (op "TNamedIface" (inst-type-name ty) pkg (long gen))]
+            d (any-named (inst-type-name ty) pkg gen)]
         (.put types ty d)
         (set-iface-methods! d ty)
         d)
@@ -487,7 +497,7 @@
                     :struct (let [[ns ds ts ps es] (struct-parts ty)] (op "TStruct" ns ds ts ps es))
                     :interface (if (and (empty? (nth ty 1)) (nil? (nth ty 2)))
                                  (op "TBasic" "any")
-                                 (let [d (op "TIface" (iface-text ty))]
+                                 (let [d (any-named (iface-text ty) "" 0)]
                                    (.put types ty d)
                                    (set-iface-methods! d ty)
                                    d))
@@ -1355,6 +1365,17 @@ GR9a)."
                  :when (nil? (t/missing-method rty it false))]
              (str n "." mname)))))
 
+(def ^:private has-factory
+  "Whether the executable's back end has the factory HasInvoker (goi-invoker-query-1225; stage 0's predates it): asked once."
+  (delay (try (op "HasInvoker" "fmt" "Println") true
+              (catch Exception ex
+                (if (str/includes? (str (.getMessage ex)) "goi: no factory HasInvoker") false (throw ex))))))
+
+(defn- has-invoker
+  "Whether listed member path.nm has a typed invoker (the back end's HasInvoker, §6.4), or nil when the back end cannot say."
+  [path nm]
+  (when @has-factory (boolean (op "HasInvoker" path nm))))
+
 (defn- method-call [callee args mode]
   (let [m (:method callee)
         pkg (e/o m :pkg)]
@@ -1371,10 +1392,22 @@ GR9a)."
                     (or (via-iface pkg rty (e/o m :name) (:type callee))
                         (unsupported! (str "the method " tname "." (e/o m :name) " of an unexported compiled type: no listed interface of "
                                            pkg " has it") "GR8a")))]
-        ;; the receiver as the method expression takes it: an R holding its Go value
-        (compiled-call pkg mname (sig-of (:type callee)) args
-                       (if (= :R (first rn)) (second rn) (iface-content rn rty))
-                       mode))
+        ;; the receiver as the method expression takes it: an R holding its Go value (a typed invoker's receiver slot, §6.4).
+        ;; A method of no typed invoker is called by reflect.Value.Call, each argument by its parameter's kind, so a receiver
+        ;; of a basic kind (reflect.StructTag.Lookup's string) is wanted in its own kind. The back end's HasInvoker answers
+        ;; which (goi-invoker-query-1225); an executable whose back end predates it (stage 0) answers by the call node's
+        ;; build: it refuses the R, and the call is built again with the receiver as it is (goi-rest-1225)
+        (let [call (fn [recv] (compiled-call pkg mname (sig-of (:type callee)) args recv mode))]
+          (if (= :R (first rn))
+            (call (second rn))
+            (case (has-invoker pkg mname)
+              true (call (iface-content rn rty))
+              false (call (second rn))
+              (try (call (iface-content rn rty))
+                   (catch Exception ex
+                     (if (str/includes? (str (.getMessage ex)) "CallCompiled: interface conversion: interface {} is goi.R, not goi.")
+                       (call (second rn))
+                       (throw ex))))))))
       (interp-method-call callee args mode))))
 
 (defn- error-type? [ty] (and (t/named? ty) (nil? (:pkg (t/info ty))) (= "error" (:name (t/info ty)))))

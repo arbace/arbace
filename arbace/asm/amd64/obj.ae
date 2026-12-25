@@ -13,6 +13,7 @@
             [arbace.asm.amd64.asm :as x]
             [arbace.asm.amd64.lfi :as lfi]
             [arbace.asm.obj :as o]
+            [arbace.repr.asm.amd64.intel :as intel]
             [arbace.asm.elf :as elf]
             [arbace.datafile :as df]
             [arbace.string :as str]))
@@ -232,8 +233,17 @@
 ;; an LFI triple's run (x86_64_lfi; x86-print): each matched instruction through the LFI rewriter, its ABI note at the end
 (def ^:dynamic *lfi* false)
 
+(defn- consts-now
+  "o/subst-consts in an operand's expressions (asm-ordinary-1225): `lea t+8*i(%rip), %rax` with the i of now, relaxed or not."
+  [ctx op]
+  (case (when (seq? op) (first op))
+    imm (list 'imm (o/subst-consts ctx (second op)))
+    ind (list 'ind (consts-now ctx (second op)))
+    mem (let [[h m & r] op] (if (and (map? m) (seq? (:disp m))) (list* h (update m :disp #(o/subst-consts ctx %)) r) op))
+    op))
+
 (defn- emit-insn! [ctx f]
-  (let [f (o/resolve-expr ctx f)
+  (let [f (let [f (o/resolve-expr ctx f)] (apply list (first f) (map #(consts-now ctx %) (rest f))))
         mode @(:mode ctx)
         rs (binding [x/*intel* @(:intel ctx) x/*gcc* (boolean (:gcc @*st*))] (x/assemble-insn f mode @(:syms ctx)))
         ;; MCObjectStreamer::emitInstruction: the LFI rewriter's emissions in the instruction's place (instructions, its
@@ -512,6 +522,13 @@
       "code64" (do (vreset! (:mode ctx) 64) (swap! *st* assoc :gcc false))
       ;; .code16gcc: 16-bit mode, the instructions matched as 32-bit (X86AsmParser's Code16GCC; queue 337)
       "code16gcc" (do (vreset! (:mode ctx) 16) (swap! *st* assoc :gcc true))
+      ;; a register's name in Intel syntax: GNU as takes the symbol for the register, llvm-mc refuses it where it is used; it had been
+      ;; a symbol of the register's name, silently (asm-subsections-1225)
+      ("set" "equ" "=" "equiv")
+      (if (and @(:intel ctx) (some (fn [e] (and (symbol? e) (intel/reg-name? (name e)) (not (#{"flags" "mxcsr"} (str/lower-case (name e))))))
+                                 (tree-seq seq? rest (second args))))
+        (o/unsupported :expression (str "." h " of a register: " (pr-str (second args))))
+        :unhandled)
       "intel_syntax" (vreset! (:intel ctx) true) "att_syntax" (vreset! (:intel ctx) false)
       ;; .reloc OFFSET, TYPE[, EXPR] (AX11; X86AsmBackend::getFixupKind at ELF: R_X86_64_* by name, BFD_RELOC_NONE/8/16/32/64)
       "reloc" (let [[off t e] args
@@ -533,6 +550,8 @@
 (def arch
   "x86-64's part of arbace.asm.obj (its *arch*)."
   {:machine elf/EM_X86_64
+   ;; asm-ordinary-1225: numbered subsections, the shared assembler's (RVS76 (a))
+   :subsections true
    :wrap (fn [t] (binding [x/*t* (obj-table)] (t)))
    :emit-insn! emit-insn!
    :needs-relax? needs-relax?

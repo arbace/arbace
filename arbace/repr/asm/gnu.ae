@@ -279,6 +279,30 @@
         [e k])
       [e j])))
 
+(def ^:private real-directives #{"float" "single" "double"})
+
+(defn- real-toks
+  "The tokens of a `.float`, `.single` or `.double` from `i`, each number kept as spelled, a :float token of its text
+  (asm-ordinary-1225): the lexer's integer loses `-0`'s sign, reads `010` as 8 where GNU as and llvm-mc read 10, and
+  `0x10` as 16 where neither does; a plain decimal stays an integer. GNU as's prefixes (`0f1.5`, `0r`, `0d`, `0e`) are of the number."
+  [ts ^long i]
+  (let [^String src *src* n (count ts)]
+    (loop [k i out (subvec ts 0 (min i n))]
+      (if (>= k n)
+        out
+        (let [t (nth ts k) at (long (lex/start t))]
+          (if-let [^String m (when (#{:int :float :local} (lex/kind t)) ; (`0f` alone reads as a local label)
+                               (re-find #"^(?:0[xX][0-9a-fA-F]*(?:\.[0-9a-fA-F]*)?(?:[pP][+-]?[0-9]*)?|0[bB][01]*|0[rRfFdDeE][+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)?(?:[eE][+-]?[0-9]*)?|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]*)?)"
+                                        (subs src (int at) (int (lex/end (peek ts))))))]
+            (let [e (+ at (.length m))
+                  j (long (loop [j k] (if (and (< j n) (< (long (lex/start (nth ts j))) e)) (recur (inc j)) j)))]
+              (when (not= e (long (lex/end (nth ts (dec j))))) (fail "invalid floating point literal" {:at k}))
+              (recur j (conj out (if (and (= :int (lex/kind t)) (= j (inc k))
+                                          (or (re-matches #"[1-9][0-9]*" m) (and (= "0" m) (not (lex/punct? (peek out) "-")))))
+                                   t
+                                   [:float at e m (lex/ws? t)]))))
+            (recur (inc k) (conj out t))))))))
+
 (defn- parse-dir-args
   "The comma-separated arguments of a directive from `i` to the statement's end: each an expression, nil when empty, or
   a vector of space-separated expressions."
@@ -485,9 +509,11 @@
                 (let [form (if (raw d)
                              (if (= "" head) (list (symbol "asm" d)) (list (symbol "asm" d) head))
                              (if (re-matches #"[A-Za-z_][A-Za-z0-9_.$]*" d)
-                               (apply list (symbol "asm" d) (parse-dir-args ts (inc i)))
+                               (apply list (symbol "asm" d) (if (real-directives d)
+                                                              (parse-dir-args (real-toks ts (inc i)) (inc i))
+                                                              (parse-dir-args ts (inc i))))
                                (apply list 'asm/directive d (parse-dir-args ts (inc i)))))]
-                  (when (and (#{"set" "equ"} d) (seq? form) (= 3 (count form)) (symbol? (second form)))
+                  (when (and (#{"set" "equ" "equiv"} d) (seq? form) (= 3 (count form)) (symbol? (second form)))
                     (swap! state assoc-in [:equ (name (second form))] (nth form 2)))
                   (cond (#{"if" "ifne" "ifeq" "ifge" "ifgt" "ifle" "iflt" "ifdef" "ifndef" "ifnotdef" "ifb" "ifnb" "ifc" "ifnc" "ifeqs" "ifnes"} d)
                         (swap! state update :cond (fnil inc 0))
