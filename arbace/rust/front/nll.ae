@@ -42,6 +42,7 @@
    "rf-nll-let" "a type that a `let` writes says nothing of its lifetimes"
    "rf-nll-ascribed" "a type that a `let` writes says nothing of what a pattern matches"
    "rf-nll-path" "a path's written arguments say nothing of their lifetimes" "rf-nll-alias-outlives" "a projection is not asked to outlive a region"
+   "rf-nll-implied-alias" "a type's fields say nothing of a projection"
    "rf-nll-alias-parts" "a projection that holds a lifetime asks nothing of its arguments"
    "rf-nll-up-args" "an object made its supertrait's says nothing of the trait's arguments" "rf-nll-higher" "a `fn` pointer's own lifetimes are nobody's"
    "rf-nll-given-term" "what a type parameter's clause gives back says nothing"
@@ -245,7 +246,8 @@
 
 (declare outlives-of promised)
 (defn- wf
-  "What T's being well formed says, (F PART REGION) for each part that outlives a region; OF an ADT's own pairs [[INDEX INDEX or :static] ..]"
+  "What T's being well formed says, (F PART REGION) for each part that outlives a region; OF an ADT's own pairs [[INDEX INDEX or :static] ..], the first a
+  projection of its parameters too, which *aliases* alone asks"
   [t of f]
   (cond
     (map? t) (when-not (f? "rf-nll-inner") (doseq [x (vals t)] (wf x of f)))
@@ -258,12 +260,13 @@
              (wf (second t) of f))
       :ref (do (doseq [p (free-parts (nth t 3))] (f p (second t))) (wf (nth t 3) of f))
       :adt (let [args (nth t 2)]
-             (doseq [[i j] (of (second t)) :when (not= :static i) :let [a (nth args i nil) b (if (= :static j) [:rv 0] (nth args j nil))] :when (and a b) p (free-parts a)] (f p b))
+             (doseq [[i j] (of (second t)) :when (and (not= :static i) (or *aliases* (number? i))) :let [a (if (number? i) (nth args i nil) (by-args i (names-of (second t)) args [:rv 0])) b (if (= :static j) [:rv 0] (nth args j nil))] :when (and a b) p (free-parts a)] (f p b))
              (doseq [a args] (wf a of f)))
       (doseq [x t] (wf x of f)))))
 
 (defn- outlives-of
-  "The pairs [I J] of the ADT D's parameters where the I-th outlives the J-th, a region, or 'static (J is :static): from its fields' types, to the fixpoint, and what it writes"
+  "The pairs [I J] of the ADT D's parameters where the I-th outlives the J-th, a region, or 'static (J is :static): from its fields' types, to the fixpoint, and what it writes.
+  I may be a projection of its parameters (`struct H<'a, T: Tr> { x: &'a T::O }`), not one of many levels, which a type that holds itself at its own would give for ever"
   [d]
   (of-adt :outlives d
     (fn []
@@ -272,13 +275,13 @@
                       (if (contains? seen a) (recur (pop todo) seen)
                           (let [fs (fields-of a)] (recur (into (pop todo) (when (vector? fs) (mapcat adts-in (apply concat fs)))) (conj seen a))))
                       seen))
-            index (fn [names x] (case (first x) (:param :re-early) (second x) :re-bound (get names (second x)) (:re-static :rv) :static nil))   ; (the one :rv here is wf's 'static)
+            index (fn [names x] (case (first x) (:param :re-early) (second x) :re-bound (get names (second x)) (:re-static :rv) :static :proj (when (> 24 (count (filter keyword? (tree-seq coll? seq x)))) x) nil))   ; (the one :rv here is wf's 'static)
             step (fn [m] (into {} (for [a reach :let [fs (fields-of a) names (names-of a) acc (atom (get m a #{}))
                                                       add (fn [p r] (let [i (index names p) j (index names r)] (when (and i j (not= i j)) (swap! acc conj [i j]))))]]
                                     (do (doseq [[t r] (explicit-outlives a) p (free-parts t)] (add p r))
                                         (when (vector? fs) (doseq [vf fs t vf] (wf t m add)))
                                         [a @acc]))))
-            m (loop [m {}] (let [n (step m)] (if (= n m) m (recur n))))]
+            m (binding [*aliases* (not (f? "rf-nll-implied-alias"))] (loop [m {}] (let [n (step m)] (if (= n m) m (recur n)))))]
         (when *decls* (swap! *decls* into (for [[a v] m] [[:outlives a] v])))
         (get m d)))))
 

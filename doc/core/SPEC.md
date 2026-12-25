@@ -5077,7 +5077,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   writes one of a pointer or an object within another's binder (`for<'x> fn(fn(&'x u8))`) has none of its pointers' lifetimes asked. Where a pointer is given
   for one with a binder, each lifetime of that binder is some lifetime of which nothing is known: one that would have to outlive another, or 'static, is E0308.
   *Written lifetimes, projections, supertraits* (rust-regions-4-1225): what a path, a cast or a struct's name writes (`Vec::<&'static i32>::from`, `x as &'static i32`,
-  `R::<'a> { x }`) is asked as a `let`'s type is. `T::O: 'a` holds by the trait's bounds on O, by what the signature says or implies, or by all that T is; else E0309,
+  `R::<'a> { x }`) is asked as a `let`'s type is. `T::O: 'a` holds by the trait's bounds on O, by what the signature says or implies, a type's fields too, or by all that T is; else E0309,
   E0310 or E0311, "the associated type .. may not live long enough"; a projection that holds a lifetime, `T::G<'r>`, asks its arguments instead. An object made its
   trait's supertrait's says that one's arguments; a type parameter's own clause says what a call of it gives back (`K: Fn(&u8) -> &u8`).
   What an impl's associated type asks (`type O = &'a X`: `X: 'a`) must come from the impl's clauses, its own, or what its header's types imply: E0309, E0310,

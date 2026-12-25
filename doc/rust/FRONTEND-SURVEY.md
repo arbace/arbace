@@ -9995,7 +9995,7 @@ refused at the link by the symbol, and the core's and the native emission write 
 ### Written lifetimes, projections, binders of `fn` pointers (rust-regions-4-1225, 2026-12-25)
 
 After rust-let-types-1225, on which it is built. Of the wrong programs in dup/taken-loans.rs that are not a closure's, ten are refused with rustc 1.99.1's codes and
-moved to dup/regions-refused-9.rs; the right programs beside them are regions-accepted-13, -14 and -16 and lifetimes-ordinary.rs. Each rule has its planted fault, seen by nll-check
+moved to dup/regions-refused-9.rs; the right programs beside them are regions-accepted-13, -14, -16 and -17 and lifetimes-ordinary.rs. Each rule has its planted fault, seen by nll-check
 or, for the reader's, by dup/fault-ptr-names.rs.
 
 - *Lifetimes that a path, a cast or a struct's name writes.* typeck keeps what is written (user-path!, `:user-args`; the cast's and the struct's
@@ -10003,6 +10003,8 @@ or, for the reader's, by dup/fault-ptr-names.rs.
 - *A projection that must outlive a lifetime* (alias-short; rf-nll-alias-outlives): the three ways of rustc's alias_ty_must_outlive, the trait's bounds,
   the function's own clauses, all that the arguments hold. It is silent where one of them is not known. A projection that holds a lifetime
   (`T::G<'r>`) asks its arguments (rf-nll-alias-parts): judged afterwards like the others, `Box::new(t.g()) as Box<dyn Debug + 'a>` was refused though right.
+  What a type's fields imply counts, `struct Hd<'a, T: Mk> { x: &'a T::O }` in a signature (outlives-of; rf-nll-implied-alias, regions-accepted-17): abe5's
+  reading found those right programs refused.
 - *A `let`'s type and what its pattern matches* (rf-nll-ascribed; regions-refused-10, regions-accepted-15): the type of `let Some(x): Option<&'a str> = ..`, of a
   struct's pattern and of `let _: &'static u8 = ..` was asked only through tuples. rustc ascribes it to the matched place, and so does build now.
 - *A `fn` pointer's `for<'x>`* (collect's `*ptr-names*`; rf-ptr-names): typeck's erasure had lost the mark, so a crate that writes one had none of its
