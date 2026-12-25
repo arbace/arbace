@@ -1,0 +1,34 @@
+;; agents: send, send-off, await, errors
+(ns cdiff.o09)
+
+(def counter (agent 0))
+(def lines (agent []))
+
+(defn -main [& args]
+  (dotimes [i 10] (send counter + i))
+  (await counter)
+  (prn @counter)
+  (doseq [l ["a" "b" "c"]] (send-off lines conj l))
+  (await lines)
+  (prn @lines)
+  (let [seen (promise)]
+    (add-watch counter :w (fn [_ _ o n] (deliver seen [o n])))
+    (send counter * 2)
+    (prn (deref seen 5000 :timeout)))
+  (let [bad (agent 1)]
+    (send bad (fn [_] (throw (ex-info "boom" {:x 1}))))
+    (loop [i 0] (when (and (nil? (agent-error bad)) (< i 500)) (Thread/sleep 10) (recur (inc i))))
+    (prn (ex-message (agent-error bad)) @bad)
+    (prn (try (send bad inc) (catch Exception e (ex-message e))))
+    (prn (restart-agent bad 10) (agent-error bad))
+    (send bad inc) (await bad) (prn @bad))
+  (let [c (agent 1 :error-mode :continue :error-handler (fn [a e] (println "handled" (ex-message e))))]
+    (send c (fn [_] (throw (Exception. "ignored"))))
+    (send c + 5)
+    (await c)
+    (prn @c (error-mode c)))
+  (let [chain (agent 0) done (promise)]
+    (letfn [(step [n] (if (< n 5) (do (send *agent* step) (inc n)) (do (deliver done n) n)))]
+      (send chain step)
+      (prn (deref done 5000 :timeout))))
+  (prn (try (await-for 1000 counter) (catch Exception e e))))
