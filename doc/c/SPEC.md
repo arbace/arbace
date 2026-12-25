@@ -2866,7 +2866,14 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   budget every 1024 (ci's `EdgeTurns`): a tight loop of 2e7 turns on the interpreter, 10 runs each on a host at load 11, took
   43.6 ns a turn before and 45.7 after with no thread or timer, 44.4 and 46.7 with `Watch` set (+5% both; counting each turn
   against the budget had cost +17%), accepted for the interpreter (the coordinator, 2026-12-23); compiled by cf2g with a
-  thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). The native code
+  thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). A loop made of jumps, C's
+  `goto`s or LLVM IR's branches between blocks (whichever road made the nodes), counts in the same way since llvm-loop-switch-1225:
+  the statement list that takes a jump counts it, in a local, when its label stands at or before the statement left, a loop's or a
+  switch's body when it takes a jump itself; cf2g counts before a `goto` whose label it has already written, and before each computed one. A `longjmp` counts as one back edge.
+  Until then such a loop with no other call in it, `again: if (!flag) goto again;` or `while (!flag) ;` compiled by Clang, never let the handler or
+  the thread run that sets its flag, on the evaluator, on ci and in cf2g's Go (goto-spin-run; test/core/kernel/llvm-loop-switch.ll). Its
+  price on the evaluator, 8 runs each in turn at load 31: a block of 2e7 turns 2.86 s before and 2.81 after, 5e6 turns over three
+  blocks 1.42 and 1.45 (the noise is as large). The native code
   of the core's emitter (flatrun --native) counts too: a back edge's poll that runs out yields to Go (CR12-P9), and that yield is
   its `pollBudget` back edges (16384), each counted against the budget as the interpreter counts its own (`ci.BackEdges`), so a
   native spin is preempted after as many back edges as an interpreted one (atomic-spin-1223: a C11 spin on `atomic_load` and an
@@ -2884,8 +2891,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   leaf's spin has its call, an uncontended CAS loop nothing to wait for), and the two that leave the image also with their exits uncounted (`--native-yield-state exits`). The limits:
   `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux
   keeps them); a signal reaches a
-  computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
-  (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
+  computing thread within a budget's turn, not at once; a library unit's loops compiled once
+  (arbace.c.aotlib) count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
   armed and no child; several, the scheduler's; wait-forever-run: until crt-wait-forever-1224 the call answered `EFAULT` and the program ran on),
   where Linux waits for a signal from outside, and with a child it waits on. `wait4`
   without `WNOHANG` waits for the host's wait on a goroutine of its own, as a pipe's read does: the other threads run, a

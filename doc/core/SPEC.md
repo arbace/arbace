@@ -28584,8 +28584,9 @@ empty list. For each route it prints a row with the operations, the milliseconds
 - **What this guarantees:** after inline, a loop that could give way to another thread before still does.
 - **Where the rule matters.** Since crt-signals-1223, the evaluator, ci and cf2g count a loop's back edges against the preemption
   budget, and since atomic-spin-1223 native code does too (`ci.BackEdges`). So on those routes an `scf.loop` that loses its call
-  still switches threads. Rule (ii) still guards the routes where calls are the only switch points: loops built of `goto`s and the
-  loops of a library unit compiled once (doc/c/SPEC.md's limits), and any route that counts no back edges. `CI_BACKEDGES=off` is
+  still switches threads, and since llvm-loop-switch-1225 a loop built of `goto`s too. Rule (ii) still guards the routes where calls are
+  the only switch points: the loops of a library unit compiled once (doc/c/SPEC.md's limits), and any route that counts no back edges.
+  `CI_BACKEDGES=off` is
   that semantics, and the kept check runs under it.
 - **Mutants:**
   - `loop-inline` drops (ii);
@@ -28600,9 +28601,9 @@ empty list. For each route it prints a row with the operations, the milliseconds
 - **Under `CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000`:**
   - the fixed routes end on all four;
   - `loop-inline` and `clone-unreached` end by the named fault (142) on a, b and c;
-  - `loop-other-call` ends that way on b alone.
-- **d needs no setting.** ci takes a `goto`'s back edge without `BackEdge` (go/arbace/ci/stmt.ae, `Seq`'s jump), so d is held with
-  the count on. Under `label-inline` d never ends, and its run's budget ends it (status `timeout`).
+  - `loop-other-call` ends that way on b alone;
+  - `label-inline` ends that way on d. (Until llvm-loop-switch-1225 ci took a `goto`'s back edge without `BackEdge`, and d was held with
+    the count on, by its run's budget.)
 
 **The kept check** is part of `passes-sample` (bin/lib/core/passes):
 - test/core/kernel/passes-diff.list (pass2-sample, frame-sample, each with its WANT) through every pass alone, `all` and `lla`, with
@@ -28612,8 +28613,7 @@ empty list. For each route it prints a row with the operations, the milliseconds
 - Then the slower row, named as such:
   - pass-spin.c is built (about 30 s);
   - its four spins are run after inline, inline-untraced and `all` under the control's semantics;
-  - a, b and c must catch the three call mutants with status 142 (`--plant-status 142`);
-  - d must catch `label-inline` with the count on, with status `timeout`.
+  - a, b and c must catch the three call mutants, and d `label-inline`, with status 142 (`--plant-status 142`).
 
 The families' runs, plants and measures (2026-12-23, arm64, a shared host):
 - **The families.** Every row of every route was equal. The bytes are those of reference compared, stdout and stderr together. Texts
