@@ -678,7 +678,7 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Types from clang's qualType strings
 
-(declare resolve-type-form resolve-type lookup-qualified const-int cx-typedef-redecl! cx-incomplete-cls cx-type-key)
+(declare resolve-type-form form-str resolve-type lookup-qualified const-int cx-typedef-redecl! cx-incomplete-cls cx-type-key)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The headers' declarations: the native parser skims them into its scopes (arbace.repr.cpp.scope); a C function
@@ -987,6 +987,33 @@
         (or (some #(some pk? (:elems (es %))) bound) (nil? (:pack-scopes @hooks))) :mixed
         :else {:expand (vec ((:pack-scopes @hooks) scope bound))}))))
 
+(declare dt-operand-dependent? analyze fnd)
+(def ^:dynamic ^:private *dt-resolving* "The calls dt-resolved-callee is asking, by identity." nil)
+
+(defn- dt-resolved-callee
+  "cpp-owed-2-1225, the code generator: the function that the call `n` within a dependent expression names where nothing of it is
+  type-dependent ([temp.dep.expr]/3: neither the callee's template arguments nor an argument's type): `ns::q<int>(sizeof(T))`, or `hf<T>(0)`
+  with T the enclosing class's argument. It is found at the template's definition, and mangled L <mangled-name> E, g++'s and clang++'s
+  clL_ZN2ns1qIiEEiT_EstT_E; the name as written, cl 1q ..., had been another symbol. Nil for a call that is dependent, a member function's
+  with an object, or one the analysis does not take."
+  [scope n]
+  (let [[c & as] (filter map? (:inner n))]
+    (when (and (not (checking?)) (#{"DeclRefExpr" "UnresolvedLookupExpr"} (:kind c)) (not (:_this c)) (not-any? #(identical? n %) *dt-resolving*)
+               (not-any? #(= "PackExpansionExpr" (:kind %)) as)
+               (every? #(let [t (try (dt-targ scope %) (catch arbace.lang.ExceptionInfo _ nil))] (and t (not (:x t)) (not (dt-dependent? t)))) (:explicitTemplateArgs c)))
+      (binding [*dt-resolving* (cons n *dt-resolving*) *unevaluated* true *decltype-failed* nil]
+        (let [ask #(try (analyze {:scope scope :statics (atom [])} %) (catch arbace.lang.ExceptionInfo _ nil))]
+          (when (every? #(let [x (ask %)] (and x (map? (:ty x)) (not (dt-dependent? (:ty x))) (not (dt-operand-dependent? x)))) as)
+            (let [r (ask n) f (when (= :call (:op r)) (some-> (:fn r) fnd))]
+              (when (and f (not (dt-dependent? (:ty r))) (or (nil? (:cls f)) (:static f))) (:id f)))))))))
+
+(defn- dt-var
+  "What names the variable `v` in a dependent expression's data: its record without its scope, which refers to itself, and a type's data is
+  a table's key (cpp-owed-2-1225: <memory>'s and <functional>'s hash of one had no end; cpp-slow-1225: nor <ranges>'s
+  `views::all(declval<_Range>())`, printed by cx-formed!)."
+  [v]
+  (select-keys v [:id :name :path :tinst :linkage :internal-l :static-l :asm-label :storage :abi-tags]))
+
 (defn- dt-ir
   "The operand `n` (the native parser's node) of a dependent decltype as the mangler's data, its names resolved in `scope`."
   [scope n]
@@ -1004,13 +1031,23 @@
                          :else {:x :mem :arrow (boolean (:isArrow n)) :base (ir base) :n nm :targs (targs n)})))]
     (case (:kind n)
       ("ParenExpr" "ImplicitCastExpr") (ir (first in))
-      ("CallExpr" "CXXMemberCallExpr") {:x :call :f (ir (first in)) :args (mapv ir (rest in))}
+      ("CallExpr" "CXXMemberCallExpr") {:x :call :f (or (when-let [f (dt-resolved-callee scope n)] {:x :fnl :fn f}) (ir (first in))) :args (mapv ir (rest in))}
       ("MemberExpr" "CXXDependentScopeMemberExpr") (member n (first in))
       "UnresolvedMemberExpr" (member n (first in))
       ("DeclRefExpr" "UnresolvedLookupExpr")
-      (let [nm (get-in n [:referencedDecl :name]) q (:qualifier n)]
+      (let [nm (get-in n [:referencedDecl :name]) q (:qualifier n)
+            ;; (cpp-owed-2-1225: a variable, or a static member, that a qualified name of no template parameter names: L <mangled> E as an
+            ;; unqualified one's, both compilers' `DTplfp_L_ZN1a1bL1lEE` of `decltype(t + b::l)`; it had been the unresolved name sr1bE1l,
+            ;; another symbol)
+            qv (when (and (or (seq q) (:globalQualifier n)) (string? nm) (not (:_this n)) (empty? (:explicitTemplateArgs n))
+                          (every? #(re-matches #"\s*[A-Za-z_]\w*\s*" (str %)) q)
+                          (not (and (seq q) (not (:globalQualifier n)) (dt-dependent? (:ty (type-entity (lookup scope (str/trim (first q)))))))))
+                 (let [es (try (lookup-qualified scope (conj (mapv str/trim q) nm) (boolean (:globalQualifier n))) (catch arbace.lang.ExceptionInfo _ nil))
+                       v (when (= :var (:e (first es))) (var* (:id (first es))))]
+                   (when (#{:global :member-static} (:storage v)) v)))]
         (cond
           (:_this n) (member n nil)
+          qv {:x :var :v (dt-var qv)}
           (:globalQualifier n) {:x :fail :what "a ::-qualified name"}
           (map? (simple nm)) (simple nm)
           (seq q)
@@ -1036,9 +1073,7 @@
               (= :field (:e e)) (member n nil)
               ;; (a variable not a parameter: clang's L <mangled> E, a namespace-scope or static member's alone -- cpp-null-const-1224:
               ;; `-> decltype(p == N, 1)` of a constexpr N, refused before; a local's still not written)
-              ;; (cpp-slow-1225: of its record what its name is made of alone, mangle-var's; with its scope in the type, a print of the
-              ;; type, cx-formed!'s, printed all of std and did not end: <ranges>'s `views::all(declval<_Range>())`)
-              (and v (#{:global :member-static} (:storage v))) {:x :var :v (select-keys v [:id :name :path :linkage :internal-l :asm-label :tinst :abi-tags])}
+              (and v (#{:global :member-static} (:storage v))) {:x :var :v (dt-var v)}
               v {:x :fail :what (str "variable " nm)}
               ;; a function's or template's name, or nothing found: an unresolved name (the call's ADL)
               :else {:x :name :n nm :targs (targs n)}))))
@@ -1700,7 +1735,7 @@
         (cx-subst-fail! "no type named '" nm "' in '" (:name c) "'")
         ;; (cpp-last-g: the class by its qualified name, GCC's 'struct N::C', so a dropped class of its unqualified name elsewhere,
         ;; cx-poisoned?'s, is not it: parse/error15.C's N::C beside the template C)
-        (fail :type "unknown type " (pr-str f) ": no type named '" nm "' in the complete class '"
+        (fail :type "unknown type " (form-str f) ": no type named '" nm "' in the complete class '"
               (or (try (gcc-type-str (abi/unq t)) (catch Exception _ nil)) (:name c)) "'")))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1881,6 +1916,12 @@
                   (number? v) (when-not (zero? (long v)) true)
                   :else (when (noexcept-of scope (str "() noexcept(" x ")")) true)))
           :else nil)))
+
+(defn- form-str
+  "The type form `f` as a message shows it: a template's name found in a scope, {:name :root}, by its name alone (cpp-owed-2-1225: the whole
+  scope had been the message, and the checker's stack ran over with it)."
+  ^String [f]
+  (pr-str ((fn w [x] (cond (and (map? x) (or (contains? x :root) (contains? x :in))) (symbol (str (:name x))) (seq? x) (doall (map w x)) (vector? x) (mapv w x) :else x)) f)))
 
 (defn resolve-type-form [scope f]
   (cond
@@ -2168,7 +2209,7 @@
       ;; (cpp-diff-3-1223: but for a non-type template parameter's, *nttp-type*, checked by template.ae's nttp-arg)
       constrained (if (and (or (checking?) *nttp-type*) (:tc-text (meta f)) (#{'auto 'decltype-auto} (nth f 2 nil)))
                     (assoc (resolve-type-form scope (nth f 2)) :tc (:tc-text (meta f)))
-                    (fail :type "type form " (pr-str f)))
+                    (fail :type "type form " (form-str f)))
       typename (binding [*cx-typename* (checking?)] (resolve-type-form scope (second f)))
       ;; decltype of the two forms headers name types by (typedef decltype(nullptr) nullptr_t; ... decltype(sizeof 0)
       ;; size_t;): the others wait for decltype proper
@@ -2196,13 +2237,14 @@
                                  (and (= 1 (count es)) (= :fn (:e (first es))) (some-> (fnd (:id (first es))) :ty abi/fn?)
                                       (not (:cls (fnd (:id (first es))))))))
                           (:ty (fnd (:id (first (lookup scope t)))))
-                          :else (fail :type "type form " (pr-str f))))
-      <> (if-let [h (:template-id @hooks)] (h scope f) (fail :template "template-id " (pr-str f)))
+                          :else (fail :type "type form " (form-str f))))
+      <> (if-let [h (:template-id @hooks)] (h scope f) (fail :template "template-id " (form-str f)))
       cpp/scope (loop [t (cx-scope-qualifier-type scope (second f))
                        ;; X::template Y<A>::Z: the parts after `template` (G4: __alloc_traits<_Alloc>::template rebind<_Tp>::other)
-                       [p & more] (mapcat (fn [x] (if (and (seq? x) (= 'template (first x)))
-                                                    (let [y (second x)] (if (and (seq? y) (= 'cpp/scope (first y))) (rest y) [y]))
-                                                    [x]))
+                       ;; (and of several, one within the other: cpp-owed-2-1225, `A<loc>::template B<loc>::template C<loc>::f`)
+                       [p & more] (mapcat (fn parts [x] (if (and (seq? x) (= 'template (first x)))
+                                                          (let [y (second x)] (if (and (seq? y) (= 'cpp/scope (first y))) (mapcat parts (rest y)) [y]))
+                                                          [x]))
                                           (nnext f))]
                   (cond
                     (nil? p) t
@@ -2212,7 +2254,7 @@
                     {:k :tdep :base t :names (mapv #(cond (symbol? %) (name %)
                                                           (and (seq? %) (= '<> (first %)) (symbol? (second %)))
                                                           {:name (name (second %)) :args (mapv (fn [a] (resolve-type-form scope a)) (nnext %))}
-                                                          :else (fail :type "type form " (pr-str f)))
+                                                          :else (fail :type "type form " (form-str f)))
                                                    (cons p more))}
                     ;; (cpp-tpl2, the checker: a substituted nested-name-specifier's type that is no class, [temp.deduct.general]/11's
                     ;; "attempting to use a type that is not a class or enumeration type in a qualified name"; GCC's words)
@@ -2228,7 +2270,7 @@
                                                     (or (not (abi/void? (abi/unq t))) *cx-class-inst*)
                                                     (not (abi/enum? (abi/unq t))) (not (re-find #":k :(auto|dep|tparam|tdep|tspec)" (pr-str t))))
                                              (fail :name "'" (or (try (gcc-type-str (abi/unq t)) (catch Exception _ nil)) (pr-str (abi/unq t))) "' is not a class, struct, or union type")
-                                             (fail :type "a scope of a non-class " (pr-str f))))
+                                             (fail :type "a scope of a non-class " (form-str f))))
                     ;; a member template's specialization (Outer<int>::Inner<double>): its name found in the class, its
                     ;; arguments resolved here
                     (and (seq? p) (= '<> (first p)))
@@ -2269,8 +2311,8 @@
                                  (when (and (checking?) (< (long *cxx-year*) 17)
                                             (some #(and (= :tmpl (:e (second %))) (= :class (:tk (second %)))) (class-lookup (:id (abi/unq t)) (name p) false)))
                                    (fail :name "'" (name p) "' names a template, which is not a type"))
-                                 (fail :type "unknown type " (pr-str f))) more))
-                    :else (fail :type "type form " (pr-str f))))
+                                 (fail :type "unknown type " (form-str f))) more))
+                    :else (fail :type "type form " (form-str f))))
       member-ptr (let [c (resolve-type-form scope (second f))
                        u (resolve-type-form scope (nth f 2))
                        u (if (and (abi/fn? u) (or (:c u) (:const (meta (nth f 2))))) (-> u (dissoc :c) (assoc :cq true)) u)
@@ -2298,8 +2340,8 @@
                                 (cond (and (seq? x) (= '<> (first x)) (symbol? (second x))) (list* '<> {:name (second x) :root root} (nnext x))
                                       (and (seq? x) (= 'cpp/scope (first x))) (when-let [y (rooted (second x))] (list* 'cpp/scope y (nnext x)))))]
                    (if-let [x (rooted (second f))] (resolve-type-form scope x) (resolve-type-form root (second f))))
-      (fail :type "type form " (pr-str f)))
-    :else (fail :type "type form " (pr-str f))))
+      (fail :type "type form " (form-str f)))
+    :else (fail :type "type form " (form-str f))))
 
 (defn- strip-type-attrs
   "A spelling without its GNU attributes (`void () noexcept __attribute__((noreturn))`): none of them changes the type
@@ -2884,8 +2926,10 @@
   ([scope parts global?]
    (let [root (loop [s scope] (if (:parent s) (recur (:parent s)) s))]
      (loop [s (if global? root nil) [p & more] parts done []]
-       (let [_ (when (and s (checking?) (not (str/includes? p "<"))) (cx-qualified-ambiguous! s p))
-             es (when-not (or (str/includes? p "<") (str/starts-with? (str/trim p) "decltype")) (if s (find-here s p) (lookup scope p)))
+       (let [;; (cpp-owed-2-1225: a conversion function's name, `operator n::Tm<int>`, is no template-id)
+             tid? (and (str/includes? p "<") (not (re-find #"^\s*operator\s+[A-Za-z_:]" p)))
+             _ (when (and s (checking?) (not tid?)) (cx-qualified-ambiguous! s p))
+             es (when-not (or tid? (str/starts-with? (str/trim p) "decltype")) (if s (find-here s p) (lookup scope p)))
              ;; a template-id after a qualifier: its arguments resolved where the name is written, its template
              ;; through the qualifier (ns::X<T>::v in a template's body; cpp-owed-1224: `::Gt<loc>::m(1)` too, whose loc the
              ;; global scope had been asked for)
@@ -2899,7 +2943,7 @@
            (when (and (#{:private :protected} acc) (not (cx-subst-friend? scope (:cls s) acc p)))
              (cx-subst-fail! "'" p "' is a " (name acc) " member of '" (:name (abi/cls (:cls s))) "' within this context")))
          (if (empty? more)
-           (if (str/includes? p "<")
+           (if tid?
              [{:e :type :ty (tid-type) :pos -1}] ; a template-id names a type (A<int>)
              (or (seq es) (when (and (nil? s) (= :ns (:kind scope))) nil) (header-entities parts)))
            (let [e (cond
@@ -2907,7 +2951,7 @@
                      ;; `decltype(g(0))::v`, its type's scope; a reference's referred class)
                      (and (nil? s) (empty? done) (re-matches #"(?s)\s*decltype\s*\(.*\)\s*" p))
                      {:e :type :ty (abi/unq (abi/non-ref (decltype-of scope (second (re-matches #"(?s)\s*decltype\s*\((.*)\)\s*" p)))))}
-                     (str/includes? p "<") {:e :type :ty (tid-type)} ; a template-id (Box<int>::count)
+                     tid? {:e :type :ty (tid-type)} ; a template-id (Box<int>::count)
                      :else (let [e (first (filter #(#{:ns :type} (:e %)) es))]
                              ;; (cpp-diff-4-1224: a member type that qualifies, `T::S::c`, is named through its class too)
                              (when (and (or *in-requirement* *asker-fn*) (:cls s) (= :type (:e e))) (asked-type-access! scope (:cls s) p e))
@@ -3227,6 +3271,16 @@
 ;; alias's type), so a class template's specialization it names is not instantiated yet (template.ae's cx-lazy-instance!)
 (def ^:dynamic *cx-lazy-name* false)
 (def ^:dynamic *lazy-typedef* "cpp-diff-3-1223 (the code generator): true while a class's member typedef's type is resolved (template.ae's instantiate-class*), :friend a friend class's." false)
+
+(defn- points?
+  "Whether the data member `k` is a pointer, a reference, an array of pointers or a pointer to a function, by its type as written: no complete
+  type is needed of what it names. A pointer to member's class is one a nested name looks into."
+  [k]
+  (boolean
+    (when (= "FieldDecl" (:kind k))
+      (let [t (loop [t (str (get-in k [:type :qualType])) n 0] (let [u (str/replace t #"<[^<>]*>" "")] (if (or (= u t) (> n 64)) t (recur u (inc n)))))]
+        (and (not (re-find #"::\s*\*" t))
+             (re-find #"[*&]\s*(?:const|volatile|\s)*(?:\[[^\]]*\]\s*)*$|\(\s*[*&][^()]*\)\s*\(.*\)\s*$" t))))))
 
 (defn- cx-member-recover!
   "Queue 526 (the checker): runs `f`, the declaration of the member node `k` of the class `id` (its scope `cs`); a recoverable
@@ -3639,6 +3693,10 @@
                       ;; (cpp-checker-right-2-1224, the checker: `->` of a complete class's object with no operator->, member-expr's
                       ;; :arrow-op, [over.ref]/1: a requirement's `dv<A>()->x` of A = S had matched, its failure not sure)
                       (= :arrow-op (:codegen/refused (ex-data e)))
+                      ;; (cpp-owed-2-1225, the checker: a named cast between types it does not take, cx-named-cast!'s, and a base that is ambiguous,
+                      ;; virtual or inaccessible, [expr.static.cast]: `vt<decltype(static_cast<T>(dv<F>()))>` of an ambiguous base had answered yes)
+                      (and (checking?) (#{:named-cast :mptr-base} (:codegen/refused (ex-data e))))
+                      (and (checking?) (re-find #"^codegen: ambiguous conversion from derived class " m))
                       ;; (fault-classes-1223: asked-type!'s, and operands of void or of no object type)
                       (re-find #"^codegen: (not well-formed: |void value not ignored as it ought to be|no size for :void|cannot delete a function|invalid cast from type .*: casts away qualifiers|conversion from \{.*\} to \{:k :fn,)" m)
                       (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|'[^']*' is not a base of|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor|invalid use of incomplete type)" m))
@@ -4145,6 +4203,12 @@
 (def ^:dynamic *in-signature* false)
 
 (declare cx-abstract!)
+(defn- cx-abstract-sig!
+  "[class.abstract]/3 at the definition `n` of the function `f`, its parameters' nodes `pn`: none of a parameter's or the return type is
+  an abstract class."
+  [f n pn]
+  (doseq [[pt pnode] (map vector (:ps (:ty f)) pn) :when (map? pt)] (cx-abstract! pt pnode "parameter"))
+  (when-not (#{:ctor :dtor :conv} (:kind f)) (cx-abstract! (:ret (:ty f)) n "return type")))
 
 ;; (cpp-read-indep, the checker: [dcl.fct.default]/5, a default argument's names are bound and its semantic constraints
 ;; checked where it appears, not only at the calls that use it: a function of namespace or block scope that is no template's,
@@ -4592,12 +4656,17 @@
         ;; (cpp-sema-rest3: its body analyzed but its return statements, which the erroneous return type leaves unjudged:
         ;; expr/return1.C's `A a;` in `A foo()` of an incomplete A, GCC's error at it; ReturnStmt's :cx-inc-ret)
         f (cond-> f inc-ret (assoc :cx-inc-ret true))
+        ;; (cpp-owed-2-1225: a member or a friend defined in a class still being defined, its body a complete-class context,
+        ;; [class.mem.general]/7: a specialization its type names is not instantiated here, `struct X { friend int f(Box<X>) {...} };` of a
+        ;; Box with an X in it; it is judged at the body's analysis, :cx-late-sig)
+        in-def? (boolean (and (checking?) body (loop [s scope] (when s (if (:cls s) (:defining (abi/cls-peek (:cls s))) (recur (:parent s)))))))
         ;; (queue 484, the checker: and a parameter's type, the same paragraph, other/crash-2.C's `void foo(A a) {}` before A's
         ;; definition; not a function template's specialization, nor a deleted function)
         _ (when (and (checking?) body (not (:explicitlyDeleted n)) (nil? *instantiating*) (not (header-node? n))
                      (not (when cid (let [c (abi/cls cid)] (or (:tmpl c) (:targs c))))))
-            (run! late-refusal! (cons (:ret (:ty f)) (:ps (:ty f))))
-            (when-let [c (some cx-incomplete-cls (:ps (:ty f)))]
+            (when-let [c (binding [abi/*peek* (or abi/*peek* in-def?)]
+                           (run! late-refusal! (cons (:ret (:ty f)) (:ps (:ty f))))
+                           (some cx-incomplete-cls (:ps (:ty f))))]
               (*on-refusal* (ex-info (str "codegen: parameter has incomplete type '" (:name c) "'") {:codegen/refused :incomplete}) n)))
         ;; (queue 518, the checker: [dcl.fct]/2, a parameter of type cv void other than a lone unnamed `(void)` without a default
         ;; argument: GCC's "invalid use of type 'void' in parameter declaration", other/main1.C's `int main(void, char**)`,
@@ -4715,10 +4784,9 @@
         _ (when (and old (:friend-default (fnd old)) (not (header-node? n)))
             (throw (ex-info (str "codegen: friend declaration of '" (:name n) "' specifies default arguments and isn't the only declaration") {:codegen/refused :redecl :cx/node n})))
         ;; (cpp-1123, the checker: a function definition's parameter or return type an abstract class, [class.abstract]/3)
-        _ (when (and (checking?) body (not (header-node? n)) (not (:explicitlyDeleted n)))
-            (doseq [[pt pnode] (map vector (:ps ty) pn) :when (map? pt)]
-              (cx-abstract! pt pnode "parameter"))
-            (when-not (#{:ctor :dtor :conv} k) (cx-abstract! (:ret ty) n "return type")))
+        abstract? (and (checking?) body (not (header-node? n)) (not (:explicitlyDeleted n)))
+        pinfo (if (and in-def? abstract?) (assoc pinfo :cx-late-sig {:n n :pn pn}) pinfo)
+        _ (when (and abstract? (not in-def?)) (cx-abstract-sig! (assoc f :ty ty) n pn))
         ;; (cpp-decl2, the checker: a default argument `{...}` for a reference to an abstract class creates a temporary of
         ;; that type, [dcl.init.list]/3.10 with [class.abstract]/3: GCC's "cannot declare ... to be of abstract type" at the
         ;; declaration, cpp0x/abstract-default1.C; its uses' at the call, call-args)
@@ -6261,12 +6329,15 @@
                                                *cx-members-in-progress*)
                     ;; (cpp-checker-five-1224: a friend class names its type and needs no definition, [temp.inst]/2: `friend struct tx<B>;` in B
                     ;; had chosen tx<B>'s partial specialization with B not complete)
-                    *cx-lazy-name* (if (and (checking?) (= "FriendDecl" (:kind k)) (get-in k [:type :qualType])) (not (System/getenv "CPP_NO_LAZY")) *cx-lazy-name*)
+                    ;; (cpp-owed-2-1225: nor does a member function's type, or a friend function's: `X *begin(Box<X> &);` in X had instantiated
+                    ;; Box<X>, its member `X a[3]` of the class X not complete; nor a data member's that points or refers to one, `Box<X> *q;`)
+                    *cx-lazy-name* (if (and (checking?) (or (#{"FriendDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind k)) (points? k)))
+                                     (not (System/getenv "CPP_NO_LAZY")) *cx-lazy-name*)
                     *lazy-typedef* (if (and (not (checking?)) (= "FriendDecl" (:kind k)) (get-in k [:type :qualType])) :friend *lazy-typedef*)]
           (when-not (checking?) (abi/step! id)) ; (cpp-slow-1225)
           (cx-member-recover! cs id k (fn []
           (when (and (checking?) (#{"FieldDecl" "TypedefDecl" "TypeAliasDecl"} (:kind k)))
-           (binding [*cx-lazy-name* (and (not= "FieldDecl" (:kind k)) (not (System/getenv "CPP_NO_LAZY")))]
+           (binding [*cx-lazy-name* (and (or (not= "FieldDecl" (:kind k)) (points? k)) (not (System/getenv "CPP_NO_LAZY")))]
             (cx-member-type-access! cs id k)
             (cx-tinst-member-type-access! cs id k) ; (queue 506: T::X's access in a class template's specialization)
             (cx-alias-member-access! cs k)))       ; (queue 506: an alias template's T::X in its own context)
@@ -7221,13 +7292,14 @@
                       ;; (cpp-sema-rest (2): a conversion-function-id's conversion-type-id is one name however many `::` it
                       ;; holds, `using S<T>::operator typename S<T>::I*;`: the qualifier's parts and the whole id; not a pack expansion's,
                       ;; whose packs the parts name, cpp1z/using-variadic2.C)
-                      parts (if-let [[_ qs tt] (and (not pack?) (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s+([A-Za-z_].*?)\s*" (str target)))]
-                              (conj (vec (map str/trim (remove str/blank? (split-scope qs)))) (str "operator " tt))
+                      ;; (cpp-owed-2-1225: and one that begins at the global scope, `using A::operator ::n::ec;`)
+                      parts (if-let [[_ qs tt] (and (not pack?) (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s*((?:\s[A-Za-z_]|::).*?)\s*" (str target)))]
+                              (conj (vec (map str/trim (remove str/blank? (split-scope qs)))) (str "operator " (str/trim tt)))
                               parts)
                       ;; (cpp-read-tail3, kept beside cpp-sema-rest (2)'s rule above, cpp-int2-1129: an operator function's name as the declarations spell it, `operator !=` of the tokens'
                       ;; text `operator!=`, so that unqualified lookup finds the using-declaration's synonym: [over.match.oper]/4's
                       ;; search for operator!=, cpp2a/spaceship-eq15.C's `using U1::operator!=;`)
-                      parts (if-let [[_ op] (some->> (peek parts) (re-matches #"operator\s+([^\w\s].*)"))]
+                      parts (if-let [[_ op] (some->> (peek parts) (re-matches #"operator\s+((?!::)[^\w\s].*)"))]
                               (conj (pop parts) (str "operator" (str/replace op #"\s+" "")))
                               parts)
                       gq? (str/starts-with? (str/trim target) "::")
@@ -7272,7 +7344,18 @@
                                     (if (= :type (:codegen/refused (ex-data x)))
                                       []
                                       (throw x))))
-                             (lookup-qualified scope parts gq?)))]
+                             (lookup-qualified scope parts gq?)))
+                      ;; (cpp-owed-2-1225: a conversion-function-id is its type, not its spelling, [class.conv.fct]/1 with [class.qual]: where
+                      ;; the name as written finds none, the nominated class's conversion functions to that type, `using A::operator
+                      ;; Tm<int>` of its `operator n::Tm<int>`)
+                      es (or (seq es)
+                             (when-let [[_ tt] (and (:cls scope) (not pack?) (not (header-node? n)) (>= (count parts) 2)
+                                                    (re-matches #"(?s)operator\s+(?:typename\s+)?([A-Za-z_:].*)" (str (peek parts))))]
+                               (let [ty #(try (abi/unq (resolve-type scope %)) (catch arbace.lang.ExceptionInfo _ nil))
+                                     q (ty (str (when gq? "::") (str/join "::" (butlast parts)))) t (try (resolve-type scope tt) (catch arbace.lang.ExceptionInfo _ nil))]
+                                 (when (and (map? t) (not (dt-dependent? t)) (abi/class? q) (:id q))
+                                   (seq (for [c (conv-fns (:id q)) :when (= t (some-> (fnd c) :ty :ret))] {:e :fn :id c})))))
+                             es)]
                   ;; (cpp-singles, the checker: [namespace.udecl]/3, in a class template's specialization a using-declaration's (or an
                   ;; access declaration's) nested-name-specifier names a base class: one naming another class is GCC's "type 'X' is
                   ;; not a base type for type 'C<void>'", at the declaration, as at its instantiation -- template/crash13.C's `X::Y;`
@@ -11825,6 +11908,81 @@
 
 (declare cx-tyname cx-qual-levels cx-mptr-base! base-subobjects mptr-fn-node)
 
+(declare conv-tmpls ics similar-types? conv-fns cx-incomplete-cls base-subobjects)
+(defn- cx-static-ptr!
+  "cpp-owed-2-1225 (the checker): the conversion of a pointer of type `f` to `to`, a base's or its member's, whose base is ambiguous, a
+  pointer to member's virtual or inaccessible too ([conv.ptr]/3, [conv.mem]/2)."
+  [to f]
+  (when (and (abi/mptr? to) (abi/mptr? f) (integer? (:cls to)) (integer? (:cls f)) (abi/derived-from? (:cls to) (:cls f)))
+    (cx-mptr-base! (:cls to) (:cls f) true))
+  (let [[d b] (cond (and (abi/ptr? to) (abi/ptr? f)) [(class-id (:to f)) (class-id (:to to))]
+                    (and (abi/mptr? to) (abi/mptr? f)) [(:cls to) (:cls f)])]
+    (when (and (integer? d) (integer? b) (not= d b) (abi/derived-from? d b) (< 1 (count (base-subobjects d b))))
+      (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls d)) "' to base class '" (:name (abi/cls b)) "'"))))
+
+(defn- cx-static-ref!
+  "cpp-owed-2-1225 (the checker): a static_cast of `e` to the reference type `t` that no paragraph of [expr.static.cast] gives a meaning: an
+  rvalue to an lvalue reference to non-const, or to a base's derived class by one (/2, /3); a qualifier cast away; an object of an unrelated
+  type that `T r(e);` does not bind (/4 with [dcl.init.ref]/5). It had been taken as a reinterpret_cast without a word, and a substitution
+  that asks answered yes. Nothing is said of a dependent type, of a function, of two arrays, of a class still being defined, nor where a
+  conversion of the program's was not weighed."
+  [t e]
+  (when (and (checking?) (abi/ref? t) (map? (:ty e)) (not (#{:fnset :mptr-fnset :init-list} (:op e))))
+    (let [pt (:to t) pu (abi/unq pt) ft (abi/non-ref (:ty e)) f (abi/unq ft) tc (class-id pu) fc (class-id f)
+          one? (fn [x] (and (map? x) (not (dt-dependent? x)) (not= :auto (:k x)) (not (abi/fn? x)) (not (abi/void? x))))
+          whole? (fn [x] (and (one? x) (or (not (abi/class? x)) (cx-incomplete-cls x) (let [c (abi/cls (class-id x))] (and (:complete c) (not (:defining c)) (empty? (:dep-bases c)))))))
+          bad (fn [why] (fail :named-cast "invalid cast from type " (cx-tyname ft) " to type " (cx-tyname t) " (static_cast: " why ")"))
+          down? (and tc fc (not= tc fc) (abi/derived-from? tc fc))
+          related? (if (and tc fc) (or (= tc fc) down? (abi/derived-from? fc tc)) (= pu f))
+          rvalue? (not= :lv (:cat e)) lref? (= :ref (:k t)) plain? (or (not (:c pt)) (:v pt))]
+      (when (and (whole? f) (or (whole? pu) (and lref? plain? (not fc) (one? pu))) (not (and (abi/arr? pu) (abi/arr? f))))
+        (cond
+          (and related? rvalue? lref? plain?) (bad "an rvalue to an lvalue reference")
+          (and related? (not= :pr (:cat e)) (or (and (:c ft) (not (:c pt))) (and (:v ft) (not (:v pt))))) (bad "casts away qualifiers")
+          (and related? (not (and down? rvalue? lref?))) nil
+          ;; (a pointer to const, reference-related since CWG 2352, [dcl.init.ref]/5.4: `static_cast<const int *&&>(p)` of an int *)
+          (and (= :rref (:k t)) (not (:c pt)) (similar-types? pu f)) (bad "a similar type, no compatible one")
+          ;; (an lvalue conversion functions alone give, [dcl.init.ref]/5.4.1: `static_cast<int &&>(x)` of an `operator int &`)
+          (and fc (= :rref (:k t)) (empty? (conv-tmpls fc)) (seq (conv-fns fc))
+               (every? #(let [r (:ret (:ty (fnd %))) c (class-id (abi/non-ref r))]
+                          (and (= :ref (:k r)) (or (= pu (abi/unq (:to r))) (and c tc (or (= c tc) (abi/derived-from? c tc)))))) (conv-fns fc))
+               (or (abi/scalar? pu) (and tc (not (abi/derived-from? fc tc)))))
+          (bad "an lvalue to an rvalue reference")
+          (and fc (or (seq (conv-tmpls fc))
+                      (some #(let [g (fnd %) r (abi/unq (abi/non-ref (:ret (:ty g)))) rc (class-id r)]
+                               (and (:explicit g) (or (= r pu) (and rc tc (abi/derived-from? rc tc)))))
+                            (conv-fns fc)))) nil
+          :else (let [r (try (or (ics e t) ::none) (catch arbace.lang.ExceptionInfo x (when (sure-failure? x) ::none)))]
+                  (when (= ::none r) (bad "nothing binds the reference"))
+                  ;; (a temporary of a pointer, its own conversion's rules: `static_cast<P *const &>(p)` of an ambiguous base)
+                  (when (and (not fc) (abi/scalar? pu)) (cx-static-ptr! pu f))))))))
+
+(defn- cx-static-scalar!
+  "cpp-owed-2-1225 (the checker): a static_cast of `e` to the scalar type `t` that is neither an initialization `T x(e);` ([expr.static.cast]/4)
+  nor an inverse of a standard conversion (/8 to /13: an enumeration from a number or an enumeration, a number from a scoped one, a
+  pointer from void *; between pointers to classes and pointers to members cx-named-cast!'s own rules). It had been any scalar's."
+  [t e]
+  (when (and (checking?) (map? t) (map? (:ty e)) (not (#{:fnset :mptr-fnset :init-list} (:op e))))
+    (let [tu (abi/unq t) ft (abi/non-ref (:ty e)) f0 (abi/unq ft) f (if (abi/arr? f0) (abi/ptr (:of f0)) f0) fc (class-id f0)
+          num? #(or (abi/arith? %) (abi/enum? %)) null? #(= % (abi/unq abi/nullptr-t))
+          scalar? #(or (num? %) (abi/ptr? %) (abi/mptr? %) (null? %)) obj? #(not (abi/fn? (abi/unq (:to %))))]
+      (when (and (scalar? tu) (not (dt-dependent? tu)) (not (dt-dependent? f))
+                 (if fc
+                   (or (cx-incomplete-cls f) (let [c (abi/cls fc)] (and (:complete c) (not (:defining c)) (empty? (:dep-bases c)) (not (:glam-conv c)) (empty? (conv-tmpls fc)))))
+                   (scalar? f))
+                 (not (and (null? tu) (null-constant? e)))
+                 (not (and (num? tu) (num? f) (or (abi/enum? tu) (abi/enum? f))))
+                 (not (and (abi/ptr? tu) (abi/ptr? f) (obj? tu) (obj? f)
+                           (or (and (abi/void? (abi/unq (:to f))) (not (abi/void? (abi/unq (:to tu))))) (and (class-id (abi/unq (:to tu))) (class-id (abi/unq (:to f)))))))
+                 (not (and (abi/mptr? tu) (abi/mptr? f) (= (abi/unq (:to tu)) (abi/unq (:to f)))
+                           (or (not (integer? (:cls tu))) (not (integer? (:cls f))) (abi/derived-from? (:cls tu) (:cls f)) (abi/derived-from? (:cls f) (:cls tu)))
+                           (not= (:cls tu) (:cls f))))
+                 ;; (an explicit conversion function's result, direct-initialization's, [over.match.conv]/1)
+                 (not (and fc (some #(let [g (fnd %) r (abi/unq (abi/non-ref (:ret (:ty g))))]
+                                       (and (:explicit g) (or (= r tu) (std-rank {:op :call :ty r :cat :pr} r tu)))) (conv-fns fc)))))
+        (when (= ::none (try (or (ics e t) (when (and (= :bool (:n tu)) (null? f)) 0) ::none) (catch arbace.lang.ExceptionInfo x (when (sure-failure? x) ::none))))
+          (fail :named-cast "invalid cast from type " (cx-tyname ft) " to type " (cx-tyname t) " (static_cast: no conversion)"))))))
+
 (defn- cx-named-cast!
   "cpp-diag-b (2026-11-22), the checker: the conversions reinterpret_cast and const_cast make to a type that is no reference,
   [expr.reinterpret.cast]/2-10 (no class, array or floating target; an integer from a pointer, its own type or std::nullptr_t; a
@@ -11894,6 +12052,13 @@
                     (empty? (conv-fns (class-id f))) (empty? (conv-tmpls (class-id f))))))
         (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname tu) " (static_cast: no conversion function)")
         :else nil)))
+  ;; (cpp-owed-2-1225: a class's own object from one with several of it, [class.member.lookup]: `static_cast<P>(am)`)
+  (when (and (checking?) (= "CXXStaticCastExpr" kind) (abi/class? (abi/unq t)))
+    (let [b (class-id t) d (class-id (abi/non-ref (:ty e)))]
+      (when (and b d (not= b d) (abi/derived-from? d b) (empty? (conv-fns d)) (empty? (conv-tmpls d)) (every? #(let [f (fnd %)] (or (empty? (:ps (:ty f))) (copy-ctor? f b) (move-ctor? f b))) (:ctors (abi/cls b)))
+                 (empty? (:ctor-tmpls (abi/cls b))) (< 1 (count (base-subobjects d b))))
+        (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls d)) "' to base class '" (:name (abi/cls b)) "'"))))
+  (when (= "CXXStaticCastExpr" kind) (if (abi/ref? t) (cx-static-ref! t e) (cx-static-scalar! t e)))
   (when (and (checking?) (#{"CXXStaticCastExpr" "CStyleCastExpr"} kind) (some? (:ty e)))
     ;; ([expr.static.cast]/11: a pointer or reference to a base cast to its derived class's, the base neither virtual nor ambiguous:
     ;; GCC's "cannot convert from pointer to base class 'A' to pointer to derived class 'B' because the base is virtual")
@@ -15517,7 +15682,9 @@
       ;; (an element of several from a braced list too, `A a({1}, 2)`, cpp-small-1224)
       (and (= style :direct) (seq args) (>= (long *cxx-year*) 20) (aggregate? (abi/unq t))
            (or (next args) (not= :init-list (:op (first args)))))
-      (try (ctor-init id args ctx)
+      ;; (cpp-owed-2-1225, the checker: from one argument of another class its explicit conversion functions too, as below: `P(oe)` of an
+      ;; aggregate P by `explicit operator P &()` had been the list's int from oe)
+      (try (binding [*cx-direct-conv* (if (and (checking?) (= 1 (count args)) (cx-other-class-arg? id (first args))) id *cx-direct-conv*)] (ctor-init id args ctx))
            (catch arbace.lang.ExceptionInfo x
              (if (and (= :overload (:codegen/refused (ex-data x))) (re-find #"no viable" (str (.getMessage x))))
                (let [subs (aggr-subs (abi/unq t) (count args))]
@@ -17997,13 +18164,16 @@
       :reinterpret-lv (unrelated? (:ty r) (abi/non-ref (:ty (:e r))))
       false)))
 
-(defn- similar-types?
-  "[conv.qual]/2: the types `a` and `b` the same but for the cv-qualifiers at every level of pointers and arrays."
+(defn- same-but-cv?
+  "[conv.qual]/2: the types `a` and `b` the same but for the cv-qualifiers at every level of pointers, pointers to members and arrays.
+  (cpp-owed-2-1225: it had been a second similar-types?, which took the first's place for its callers above, any two pointers to members
+  the same to it.)"
   [a b]
   (let [a (abi/unq a) b (abi/unq b)]
     (cond (and (abi/ptr? a) (abi/ptr? b)) (recur (:to a) (:to b))
+          (and (abi/mptr? a) (abi/mptr? b) (= (:cls a) (:cls b))) (recur (:to a) (:to b))
           (and (abi/arr? a) (abi/arr? b)) (recur (:of a) (:of b))
-          :else (or (= a b) (and (abi/mptr? a) (abi/mptr? b))))))
+          :else (= a b))))
 
 (defn- cast-ref-operand
   "cpp-implicit-copies-1224: what a static_cast or a C-style cast of `e` to the reference type `t` binds, when that is not the object of `e`:
@@ -18017,7 +18187,7 @@
       (when (and (or (= :rref (:k t)) (and (:c pt) (not (:v pt))))
                  (or (abi/scalar? pu) tc) (or (abi/scalar? at) (abi/arr? at) ac)
                  (if (and tc ac) (not (or (= tc ac) (abi/derived-from? tc ac) (abi/derived-from? ac tc)))
-                     (or (not (similar-types? pt (:ty e))) (and (not (checking?)) (lv? e) (cx-bitfield-lv? e)))))
+                     (or (not (same-but-cv? pt (:ty e))) (and (not (checking?)) (lv? e) (cx-bitfield-lv? e)))))
         (when-let [b (try (when (ics e t) (init-for t e ctx :copy)) (catch arbace.lang.ExceptionInfo _ nil))]
           (case (:i b)
             :bind-temp (when-not (:to b) {:op :temp :init (:init b) :ty (:ty b) :cat :xv})
@@ -18854,56 +19024,97 @@
       (concat (when ns (map (fn [n] [:ns n]) (adl-nss ns)))
               (when-let [c (:cls ds)] [[:cls c]])))))
 
-(defn adl-class-nss
-  "cpp-s3: the namespaces associated with the class `cid` ([basic.lookup.argdep]/3): its innermost enclosing namespace's
-  (adl-nss), its bases', and for a class template's specialization its template type arguments' (classes, and the classes
-  pointers, references and arrays name), each class once; pr77550.C's distance(begin, end), std::distance found through an
-  iterator adaptor's argument std::F<...>. Scopes by identity."
-  [cid]
-  (let [seen (java.util.HashSet.) out (java.util.ArrayList.) nss (java.util.IdentityHashMap.)]
-    (letfn [(ty! [t]
-              (cond (map? t) (let [t (abi/unq t)]
-                               (cond (abi/class? t) (cls! (:id t))
-                                     ;; (cpp-s11: an enumeration's namespace and class, [basic.lookup.argdep]/3.3, also as
-                                     ;; a template argument's, /3.2)
-                                     (abi/enum? t) (doseq [[k x] (enum-assoc (:id t))]
-                                                     (if (= :cls k) (cls! x) (when-not (.containsKey nss x) (.put nss x true) (.add out x))))
-                                     (#{:ptr :ref :rref :arr} (:k t)) (ty! (or (:to t) (:of t)))
-                                     (:pack t) (doseq [x (:pack t)] (ty! x))
-                                     :else nil))
-                    :else nil))
-            (cls! [cid]
-              (when (and cid (.add seen cid))
-                (let [c (abi/cls cid)]
-                  (when-let [o (:outer c)]
-                    (doseq [n (adl-nss (loop [s o] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s)))))]
-                      (when (and n (not (.containsKey nss n))) (.put nss n true) (.add out n))))
-                  (doseq [b (:bases c)] (cls! (:cls b)))
-                  (doseq [a (:targs c)] (ty! a)))))]
-      (if (map? cid) (ty! cid) (cls! cid))
-      (vec out))))
-
-(defn- adl-classes
-  "cpp-s8: the classes associated with the arguments `args` ([basic.lookup.argdep]/3: each class argument's class, its
-  bases, a specialization's template type arguments' classes; a pointer's or reference's pointee's), as a set of ids."
-  [args]
-  (let [seen (java.util.HashSet.)]
-    (letfn [(ty! [t]
+(defn- assoc-entities
+  "The associated entities of the types `ts` ([basic.lookup.argdep]/3): the classes, a set of ids, and the namespaces, scopes by identity,
+  each once. A class's: itself, the class it is a member of, its bases (themselves alone, not their template arguments'), and of a template's
+  specialization those of its type arguments and the places of its template template arguments; an enumeration's place (cpp-s11:
+  <system_error>'s error_condition(errc)); of a pointer, a reference and an array those of what it is made of, of a function type its
+  parameters' and its result's, of a pointer to member its class's and the member's type's. A value adds nothing. (cpp-s3, cpp-s8:
+  pr77550.C's distance(begin, end), std::distance found through an iterator adaptor's argument std::F<...>. cpp-owed-2-1225: a base's
+  template arguments had added theirs; function types, pointers to members, enclosing classes and template template arguments had added
+  nothing; and one walk for the classes and the namespaces, which had been two that differed.)"
+  [ts]
+  (let [seen (java.util.HashSet.) alone (java.util.HashSet.) bases (java.util.HashSet.) out (java.util.ArrayList.) nss (java.util.IdentityHashMap.)]
+    (letfn [(ns! [n] (when (and n (not (.containsKey nss n))) (.put nss n true) (.add out n)))
+            (in-ns! [o] ; (the innermost enclosing namespace of the scope `o`)
+              (when o (doseq [n (adl-nss (loop [s o] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s)))))] (ns! n))))
+            (place! [o] (when (:cls o) (.add alone (:cls o))) (in-ns! o)) ; (and the class whose member is declared there)
+            (base! [cid] (when (and (integer? cid) (.add bases cid)) (let [c (abi/cls cid)] (in-ns! (:outer c)) (doseq [b (:bases c)] (base! (:cls b))))))
+            (ty! [t]
               (when (map? t)
                 (let [t (abi/unq t)]
                   (cond (abi/class? t) (cls! (:id t))
-                        ;; (cpp-s11: a member enumeration's class, [basic.lookup.argdep]/3.3)
-                        (abi/enum? t) (doseq [[k x] (enum-assoc (:id t)) :when (= :cls k)] (cls! x))
+                        (abi/enum? t) (doseq [[k x] (enum-assoc (:id t))] (if (= :cls k) (.add alone x) (ns! x)))
+                        (abi/mptr? t) (do (if (map? (:cls t)) (ty! (:cls t)) (cls! (:cls t))) (ty! (:to t)))
                         (#{:ptr :ref :rref :arr} (:k t)) (ty! (or (:to t) (:of t)))
+                        (abi/fn? t) (do (ty! (:ret t)) (doseq [p (:ps t)] (ty! p)))
                         (sequential? (:pack t)) (doseq [x (:pack t)] (ty! x))
+                        (and (nil? (:k t)) (:tmpl t)) (when-let [h (:tmpl-scope @hooks)] (place! (h (:tmpl t))))
                         :else nil))))
             (cls! [cid]
-              (when (and cid (.add seen cid))
+              (when (and (integer? cid) (.add seen cid))
                 (let [c (abi/cls cid)]
-                  (doseq [b (:bases c)] (cls! (:cls b)))
+                  (place! (:outer c))
+                  (doseq [b (:bases c)] (base! (:cls b)))
                   (doseq [a (:targs c)] (ty! a)))))]
-      (doseq [a args] (ty! (:ty a)))
-      (set seen))))
+      (doseq [t ts] (ty! t))
+      (.addAll seen alone) (.addAll seen bases)
+      [(set seen) (vec out)])))
+
+(defn- adl-types
+  "The types whose entities the arguments `args` associate: each one's, and of a set of overloaded functions each function's
+  ([basic.lookup.argdep]/3, its last sentence)."
+  [args]
+  (mapcat #(cons (:ty %) (when (#{:fnset :mptr-fnset} (:op %)) (map (fn [f] (:ty (fnd f))) (:fns %)))) args))
+
+(defn adl-class-nss
+  "The namespaces associated with the class `cid` (or the type)."
+  [cid]
+  (second (assoc-entities [(if (map? cid) cid {:k :class :id cid})])))
+
+(defn adl-args-nss "The namespaces associated with the arguments `args`." [args] (second (assoc-entities (adl-types args))))
+
+(defn- adl-classes
+  "cpp-s8: the classes associated with the arguments `args`, as a set of ids."
+  [args]
+  (first (assoc-entities (adl-types args))))
+
+(defn- friend-fid!
+  "The function that the `i`th friend declaration of the name `nm` in the class `a` declares, or nil. One declared alone, kept with its
+  class by template.ae's friend!, is declared here, on the first lookup that asks: the namespace's function of its signature, or else one
+  that argument-dependent lookup alone finds ([class.friend]/4, [basic.lookup.argdep]/4.3), entered so until the namespace declares it.
+  (cpp-owed-2-1225: `struct S { friend char g(It<S>); };` alone had been no candidate, and g(It<S>{}) called `long g(...)`.)"
+  [a nm i]
+  (let [d (get-in (abi/cls a) [:friend-decls nm i])]
+    (if (contains? d :fid)
+      (:fid d)
+      (let [keep! (fn [id] (abi/update-cls! a assoc-in [:friend-decls nm i :fid] id) id)
+            _ (keep! nil) ; (a type that asks for the name again)
+            fid (try (binding [*cx-lazy-name* (checking?)] (declare-fn! (:fs d) (:k d))) (catch Exception _ nil))
+            f (when fid (fnd fid))]
+        (when (and f (not (and (checking?) (dt-dependent? (:ty f)))))
+          (let [ns (loop [s (:fs d)] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))
+                old (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f)) (:id e))) (when ns (.get ^java.util.HashMap (:names ns) nm)))]
+            (when (and ns (not old) (:plain d))
+              (enter! ns nm {:e :fn :id fid :pos (long (or (:_b (:k d)) 0)) :friend-cls a})
+              (upd-fn! fid assoc :friend-cls a :cx-friend-decl true))
+            (keep! (or old fid))))))))
+
+(defn- friend-fids! "friend-fid! of every friend declaration of `nm` in the classes `acls`." [acls nm]
+  (doseq [a acls i (range (count (get (:friend-decls (abi/cls a)) nm)))] (friend-fid! a nm i)))
+
+(defn- befriended?
+  "cpp-rt-own4: whether the hidden friend `e` (a lookup's entry, a function or a function template) is declared a friend by one of the
+  associated classes `acls` too ([basic.lookup.argdep]/4.3: a friend declared in an associated class is visible, wherever it is defined).
+  (cpp-owed-2-1225: the checker's too, and a template's.)"
+  [acls e]
+  (if (or (= :tmpl (:e e)) (:tk e))
+    (some #(contains? (:friend-tids (abi/cls %)) (:id e)) acls)
+    (let [g (fnd (:id e)) nm (:name g)]
+      (some (fn [a]
+              (some (fn [i] (when-let [fid (friend-fid! a nm i)] (or (= fid (:id e)) (same-sig? (fnd fid) g))))
+                    (range (count (get (:friend-decls (abi/cls a)) nm)))))
+            acls))))
 
 (defn- friend-visible?
   "cpp-s8: whether the entity `e` (a lookup's entry) is visible to a call with arguments of the associated classes `acls`:
@@ -18913,45 +19124,17 @@
   const _It&)` had been a candidate for every `a == b`, and its constraint's satisfaction for a __normal_iterator recursed
   through iterator_traits into itself."
   [acls e]
-  (let [c (:friend-cls e)] (or (nil? c) (contains? acls c))))
-
-(defn- befriended?
-  "cpp-rt-own4 (the code generator): whether the hidden friend `e` named `nm` is declared a friend by one of the associated
-  classes `acls` ([basic.lookup.argdep]/4.3: a friend declared in an associated class is visible, wherever it is defined);
-  each class's friend declarations alone (template.ae's friend!) declared here once, on the first lookup that asks, and
-  matched by signature."
-  [acls e nm]
-  (and (not (checking?)) (:friend-cls e)
-       (let [g (fnd (:id e))]
-         (some (fn [a]
-                 (let [ds (get (:friend-decls (abi/cls a)) nm)]
-                   (some (fn [i]
-                           (let [d (nth ds i)
-                                 fid (if (contains? d :fid)
-                                       (:fid d)
-                                       (let [fid (try (declare-fn! (:fs d) (:k d)) (catch Exception _ nil))]
-                                         (abi/update-cls! a assoc-in [:friend-decls nm i :fid] fid)
-                                         fid))]
-                             (and fid (same-sig? (fnd fid) g))))
-                         (range (count ds)))))
-               acls))))
+  (let [c (:friend-cls e)] (or (nil? c) (contains? acls c) (boolean (befriended? acls e)))))
 
 (defn- adl-fns
-  "The functions named `nm` in the namespaces of the class arguments' classes ([basic.lookup.argdep], for classes)."
+  "The functions named `nm` that argument-dependent lookup finds for the arguments `args` ([basic.lookup.argdep])."
   [args nm]
-  (distinct
-   (for [a args
-         ;; (cpp-s4: a pointer's, [basic.lookup.argdep]/3.4, its pointee's)
-         :let [pt (loop [t (abi/unq (abi/non-ref (:ty a)))] (if (abi/ptr? t) (recur (abi/unq (:to t))) t))
-               ;; (cpp-s11: an enumeration's too, [basic.lookup.argdep]/3.3: <system_error>'s error_condition(errc) calls
-               ;; make_error_condition(__e) after `using __adl_only::make_error_condition;`, a deleted nullary function,
-               ;; and std::make_error_condition(errc) is found by the enumeration errc's namespace alone; it had been
-               ;; "no viable function among 1 for 1 arguments")
-               cid (or (class-id pt) (when (abi/enum? pt) pt))] :when cid
-         :let [acls (adl-classes args)]
-         ns (adl-class-nss cid)
-         e (binding [*cutoff* Long/MAX_VALUE] (own-names ns nm)) :when (and (= :fn (:e e)) (or (friend-visible? acls e) (befriended? acls e nm)))]
-     (:id e))))
+  (let [[acls nss] (assoc-entities (adl-types args))]
+    (friend-fids! acls nm)
+    (distinct
+     (for [ns nss
+           e (binding [*cutoff* Long/MAX_VALUE] (own-names ns nm)) :when (and (= :fn (:e e)) (friend-visible? acls e))]
+       (:id e)))))
 
 (defn- sure-assoc-nss
   "CX12 (the checker): the associated namespaces of the arguments `args` ([basic.lookup.argdep]/3) when the slice knows
@@ -19451,6 +19634,12 @@
                  _ (when (and (empty? cands) (empty? (:tmpls callee)) (empty? nontmpl)
                               (not (and (checking?) (pos? (+ (long (or (:sure-drops (meta tcands)) 0)) (long (or (:unsure-drops (meta tcands)) 0)))))))
                      (adl-not-found! ctx callee args) (undeclared-call! ctx callee args)
+                      ;; (cpp-owed-2-1225, the checker: a name that only friends of classes no argument is associated with declare, as
+                      ;; call-candidates' for templates: `g(It<int>{})` of S's `friend char g(It<S>)` had been passed over)
+                      (when (and (checking?) (not (:qualified callee)) (not (:obj callee)) (seq (:fns callee)) (empty? (:tmpls callee))
+                                 (every? #(and (map? (:ty %)) (not (dt-dependent? (:ty %)))) args)
+                                 (let [acls (adl-classes args)] (not-any? #(friend-visible? acls (fnd %)) (:fns callee))))
+                        (fail :undecl "use of undeclared identifier '" (:name callee) "' (only hidden friends declare it)"))
                       ;; (queue 492, the checker: a literal operator's name no lookup finds, called or a user-defined
                       ;; literal's, [over.literal], [lex.ext]/2-8, its arguments of no class type (no ADL candidate either);
                       ;; GCC's "'operator\"\"_X' was not declared in this scope", "unable to find ... literal operator")
@@ -21227,9 +21416,23 @@
         mutable (boolean (if (checking?) (re-find #"\)\s*mutable\b" head) (re-find #"\bmutable\b" specs)))
         ;; (cpp-loud-1224, the code generator: a static call operator, [expr.prim.lambda.closure]/5 of C++23, has no object)
         static? (boolean (and specs (re-find #"\bstatic\b" specs)))
-        pn (param-nodes md)
+        ;; (cpp-owed-2-1225: a parameter pack of the enclosing template, `[](A... a)`, its parameters by the expanded parameter list, its name
+        ;; standing for them below, as a function's :param-packs; refused before, "type A...")
+        [pn packs] (reduce (fn [[out packs] p]
+                             (let [qt (str (get-in p [:type :qualType]))
+                                   fty (when (and (re-find #"\.\.\.\s*$" qt) (not (re-find #"\bauto\b" qt)))
+                                         (try (resolve-type (:scope ctx) (str "void (" qt ")"))
+                                              (catch arbace.lang.ExceptionInfo x (when-not (and (checking?) (not (own-error? x))) (throw x)))))
+                                   whole? (and (= :fn (:k fty)) (not (:va fty)) (not-any? #(= :pack-exp (:k %)) (:ps fty)) (not (and (checking?) (dt-dependent? fty))))]
+                               (when (and fty (not whole?) (not (checking?)))
+                                 (fail :lambda "a lambda's parameter pack " qt " that is not expanded"))
+                               (if (and fty whole?)
+                                 [(into out (map (fn [t] (if (checking?) (assoc (dissoc p :name) :_pty t) {:kind "ParmVarDecl" :_pty t :_const (:_const p)})) (:ps fty)))
+                                  (cond-> packs (:name p) (conj [(:name p) (range (count out) (+ (count out) (count (:ps fty))))]))]
+                                 [(conj out p) packs])))
+                           [[] []] (param-nodes md))
         _ (when (some #(re-find #"\bauto\b" (get-in % [:type :qualType] "")) pn) (fail :generic-lambda "a generic lambda"))
-        ps (mapv #(resolve-type (:scope ctx) (get-in % [:type :qualType])) pn)
+        ps (mapv #(or (:_pty %) (resolve-type (:scope ctx) (get-in % [:type :qualType]))) pn)
         qt (get-in md [:type :qualType])
         ret (if (re-find #"^auto\s*\(" qt)
               (if-let [[_ r] (if (checking?) (re-find #"->\s*(.+?)\s*$" head) (when trail [nil trail]))] (resolve-type (:scope ctx) r) {:k :auto})
@@ -21307,6 +21510,7 @@
                                             (when nm (enter! fs nm {:e :var :id pid}))
                                             pid))
                                ps))
+        _ (doseq [[nm idxs] packs] (enter! fs nm {:e :varpack :ids (mapv #(nth pids %) idxs)}))
         ;; (review N2a: the lambda-declarator's noexcept judged with its parameters in scope, noexcept(noexcept(sq(x))))
         _ (upd-fn! fid assoc :lambda-nx (lambda-nx? fs head))
         lctx {:scope fs :fn-id fid :this-type (when-not static? (abi/ptr (cond-> t (not mutable) (assoc :c true)))) :statics (atom []) :lambda lam}
@@ -26773,6 +26977,9 @@
 (defn- analyze-fn!*
   [fid]
   (let [f (fnd fid)
+        _ (when-let [{:keys [n pn]} (:cx-late-sig f)]
+            (run! late-refusal! (cons (:ret (:ty f)) (:ps (:ty f))))
+            (cx-abstract-sig! f n pn))
         cls (:cls f)
         ;; a namespace member defined outside its namespace by a qualified name (`void std::terminate() { get_terminate(); }`,
         ;; libsupc++'s eh_terminate.cc): its body's names are looked up in the namespace, then the enclosing ones
