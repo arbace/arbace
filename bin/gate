@@ -1904,17 +1904,19 @@ gate_prune --cheap | tail -1 | sed 's/^/   /'
 sampler &
 sampler_pid=$!
 # a PID's process tree, children first (strace -f detaches its tracees on SIGTERM, so a parent is killed after them)
-tree_pids() { local c; for c in $(ps -o pid= --ppid "$1" 2>"$logs/tree.err"); do tree_pids "$c"; done; echo "$1"; }
+# (gate-leaks-1225: what the EXIT trap runs sends no message into $logs: a redirection into a directory gone fails, and bash then
+# does not run the command, so that the sampler was never stopped)
+tree_pids() { local c; for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do tree_pids "$c"; done; echo "$1"; }
 # at the gate's exit the sampler stops, and so do the builds beside the others (build.bg) when they were not waited for: a
 # run that failed before them (2026-12-20's final run: go-build failed, and cpp-runtime ran on in its cgroup, holding the
 # host's big lock, until it was killed by hand); then clean_stop writes a stopped clean run's record (gate-mem-1217)
 stop_bg() {
-  if kill -0 "$bgpid" 2>"$logs/tree.err"; then
+  if kill -0 "$bgpid" 2>/dev/null; then
     echo "   gate: the builds beside the others stopped (${bgb[*]-}): the run ends before them"
-    kill $(tree_pids "$bgpid") 2>"$logs/tree.err"
+    kill $(tree_pids "$bgpid") 2>/dev/null
   fi
 }
-trap 'st=$?; kill "$sampler_pid" 2>"$logs/sampler.err"; [ -z "${bgpid:-}" ] || stop_bg; clean_stop "$st"; [ -z "${run_lock:-}" ] || flock -u "$run_lock"' EXIT
+trap 'st=$?; kill "$sampler_pid" 2>/dev/null; [ -z "${bgpid:-}" ] || stop_bg; clean_stop "$st"; [ -z "${run_lock:-}" ] || flock -u "$run_lock"' EXIT
 
 # GT7's fix round: a reducer's watchdog that found it stalled (tools/gateaudit/watch.go) left NAME.reduce.stalled
 # beside the step's FIFO and killed the step: said loudly in the summary, and the gate fails

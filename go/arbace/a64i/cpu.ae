@@ -34,6 +34,7 @@
     ^{:line 34 :tag time/Time :doc "t0 is the counter's origin (CNTVCT_EL0, AR19)\n"} t0 ^{:tag (* emu/AS)} AS
     ^{:line 35 :tag (* emu/Kernel)} K
 
+    ^{:tag uint64 :doc "the value the load-exclusive read, of at most 8 bytes: AS.Swap's old\n"} exclVal
     ^{:line 37 :tag bool :doc "the exclusive monitor: an address and size marked by a load-exclusive\n"} exclValid
     ^{:line 38 :tag uint64} exclAddr
     ^{:line 39 :tag uint64} exclSize
@@ -66,6 +67,7 @@
     ^{:line 66 :tag uint64 :doc "the thread's pending signals and their siginfo (AR20, signal.go)\n"} Pending
     ^{:line 67 :tag (array 65 sigInfo)} pendInfo
     ^{:tag (array 65 (slice sigInfo)) :doc "rtq is each real-time signal's sendings pending behind pendInfo's, in their order (crt-dirfd-1225).\n"} rtq
+    ^{:tag uint64 :doc "waitSet is the set rt_sigtimedwait waits for while it waits, 0 else: where a process signal all threads block goes (crt-sigchld-1225).\n"} waitSet
 
     ^{:line 69 :tag uint64 :doc "faultISS is the faulting access's ESR bits beyond the fault status: WnR (a write), CM (cache maintenance) (AR20)\n"} faultISS
 
@@ -242,6 +244,8 @@
       (let [(values fin sig r) (.Fetch c pc)]
         (when (== fin nil)
           (set! (.-FaultAddr c) pc)
+          (when (and (== r ":fetch") (.Bus (.-AS c) pc false))
+            (set! (values sig r) (values SIGBUS ":bus-fetch")))
           (.raise c sig r)
           (.signalled c pc true)
           (return (not (.-Done c))))
@@ -267,8 +271,7 @@
 
 
 
-^{:go/end 272} (go/method Run "Run executes until the process ends (AR19: its threads run in turn; another thread's end of the process raised\nwhere the main thread waits is taken here; AR23: then the kernel's End, the shared file mappings written back).\n" [^{:tag (* CPU)} c]
-  (defer (.end c))
+^{:go/end 272} (go/method Run "Run executes until the process ends (AR19: its threads run in turn; another thread's end of the process raised\nwhere the main thread waits is taken here).\n" [^{:tag (* CPU)} c]
   (defer (^{:go/end 271} (fn []
         (when [r (recover)] (!= r nil)
           (.ended c r)))))
@@ -276,13 +279,6 @@
   (.run c))
 
 
-
-
-(go/method end "end is the kernel's End: bytes that did not reach their file end the process by SIGBUS, or are said beside the signal that ended it.\n" [^{:tag (* CPU)} c]
-  (when [lost (.End (.-K c))] (!= lost "")
-    (if (== (.-Signal c) 0)
-      (.raise c SIGBUS lost)
-      (set! (.-Reason c) + (+ "; " lost)))))
 
 
 ^{:go/breaks [6] :go/end 282} (go/method RunToSys "RunToSys executes until a system call has been made (true) or the process ended (false).\n" ^bool [^{:tag (* CPU)} c]
@@ -327,12 +323,19 @@
 ;; memory
 
 ^{:go/end 320} (go/method segv [^{:tag (* CPU)} c ^uint64 addr]
+  (.memFault c addr false))
+
+
+(go/method memFault "memFault is an access's fault at addr: SIGSEGV, or SIGBUS past the end of the file mapped there (emu-host-map-1225).\n" [^{:tag (* CPU)} c ^uint64 addr ^bool write]
   (set! (values (.-FaultAddr c) (.-faultISS c)) (values addr 0))
+  (when (.Bus (.-AS c) addr write)
+    (.raise c SIGBUS (fmt/Sprintf ":bus %#x" addr))
+    (return))
   (.raise c SIGSEGV (fmt/Sprintf ":segv %#x" addr)))
 
 
 ^{:go/end 326} (go/method segvW "segvW is segv for a write (the ESR's WnR; AR20)\n" [^{:tag (* CPU)} c ^uint64 addr]
-  (.segv c addr)
+  (.memFault c addr true)
   (set! (.-faultISS c) 0x40))
 
 
@@ -358,6 +361,17 @@
   (when (and (.-exclValid c) (< addr (+ (.-exclAddr c) (.-exclSize c))) (< (.-exclAddr c) (+ addr ^uint64 (<< 1 size))))
     (set! (.-exclValid c) false))
   true)
+
+
+
+(go/method swap "swap is store, if addr still holds the n bytes old: an atomic instruction's (AS.Swap); done is whether it did, ok false for a fault.\n" [^{:tag (* CPU)} c ^uint64 addr ^uint64 n ^uint64 old ^uint64 v] :results [^bool done ^bool ok]
+  (set! (values done ok) (.Swap (.-AS c) addr (conv int n) old v))
+  (when (not ok)
+    (.segvW c (.-FaultAddr (.-AS c)))
+    (return false false))
+  (when (and done (.-exclValid c) (< addr (+ (.-exclAddr c) (.-exclSize c))) (< (.-exclAddr c) (+ addr n)))
+    (set! (.-exclValid c) false))
+  (return done true))
 
 
 
@@ -537,6 +551,7 @@
           ;; RV7 (review 612 F3): the process's timers (emu's Timers; thread.go's timers)
           (let [(values r _) (.Syscall (.timers c) (.-AS c) (.-Name s) (.tid c) args)]
             (aset (.-X c) 0 (conv uint64 r))
+            (.timerLook c)
             (return)))
         (case ["getpid"]
           (aset (.-X c) 0 (conv uint64 (.-Pid c)))

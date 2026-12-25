@@ -149,6 +149,7 @@
             (when (not ok)
               (return))
 
+            (set! (.-resVal c) v)
             (when (== n 4)
               (set! v (sx32 v)))
 
@@ -165,10 +166,14 @@
           (let [ok (and (.-resValid c) (== (.-resAddr c) x1) (== (.-resSize c) n) (!= injFlag "r"))]
             (set! (.-resValid c) false)
             (if ok (do
-                (when (not (.store c x1 (conv int n) x2))
-                  (return))
-
-                (.setX c (.-Rd in) 0)) (do
+                ;; the value LR read still there, else it fails (AS.Swap: another process's store on a shared file mapping)
+                (let [(values done ok) (.Swap (.-AS c) x1 (conv int n) (.-resVal c) x2)]
+                  (when (not ok)
+                    (.segvW c (.-FaultAddr (.-AS c)))
+                    (return))
+                  (if done
+                    (.setX c (.-Rd in) 0)
+                    (.setX c (.-Rd in) 1)))) (do
 
                 ;; an SC that fails still needs a store's permission: a fault is the access's
                 (when (not (.Probe (.-AS c) x1 (conv int n)))
@@ -402,8 +407,13 @@
                 (set! r b))))
 
 
-          (when (not (.store c addr (conv int n) r))
-            (return))
+          (let [(values done ok) (.Swap (.-AS c) addr (conv int n) old r)]
+            (when (not ok)
+              (.segvW c (.-FaultAddr (.-AS c)))
+              (return))
+            (when (not done) ; another process's store came between: again
+              (.amo c in addr src)
+              (return)))
 
           (.setX c (.-Rd in) a))))))
 

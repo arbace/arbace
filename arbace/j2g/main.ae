@@ -30,8 +30,10 @@
                        calling goroutine the thread main (jrt.RunMain) and calls
                        arbace.lang.Main.main(args) (RT's initialization first); build it with
                        bin/build-go --line-file DIR/prog
-    --entry CLASS      with --program, the main package's main calls CLASS's static
-                       main(String[]) (a root) in place of arbace.lang.Main's: a Java forms
+    --entry CLASS      with --program, the main package's main starts CLASS as the java
+                       launcher does (JLS 12.1.4: main(String[]) or main(), static or on an
+                       instance, inherited too; a class it refuses, its text and status 1), a root,
+                       in place of arbace.lang.Main's main: a Java forms
                        program (bin/arbace-go --build-program, REAP7); no rlwrap
     --entry-arg ARG    with --program, ARG put before the command line's arguments
                        (repeated, in order): -m NS for a namespace's -main; no rlwrap
@@ -560,16 +562,140 @@
                    _ (when-not (.isFile f) (throw (ex-info (str "j2g: --package-manifest " spec ": no file " f) {})))]]
          [(slurp f) (meta/tree-class-names d) (str/replace (.getName f) #"\.MF$" "")])))
 
+;; how a program starts: the main method of --entry's class, chosen when the program is translated (java-main-aot-1225)
+
+(defn- own-method
+  "The method main of parameters ps (descriptors) that class n declares, [n method], when it answers ok?; nil when none does."
+  [n ps ok?]
+  (some (fn [mm] (when (and (= "main" (:name mm)) (= ps (first (t/parse-method-desc (:desc mm)))) (ok? mm)) [n mm]))
+        (:methods (a/decl n))))
+
+(defn- find-main
+  "The method main of parameters ps of class n as jdk26u's Class.findMethod finds it: n's own, its superclass's, a method of its
+  interfaces that is not static; with public?, public ones alone. [CLASS method] or nil."
+  [n ps public?]
+  (letfn [(find-in [n static?]
+            (when-let [dd (and n (a/decl n))]
+              (or (own-method n ps #(and (or static? (not (m/static? %))) (or (not public?) (m/has? (:flags %) 1))))
+                  (find-in (:super dd) static?)
+                  (some #(find-in % false) (:interfaces dd)))))]
+    (find-in n true)))
+
+(defn launch-plan
+  "How the java launcher starts class n (an internal name of the world), arbace.jvm.run's rule (main-method, launch-error and
+  call-main!; JLS 12.1.4) at translation: {:refuse TEXT}, what it prints instead, with status 1, before n is initialized (jdk26u's
+  LauncherHelper.validateMainMethod); else {:class n :new? :owner :desc :static? :private?}, the main method to call, its class,
+  :new? whether on an instance that n's no-argument constructor makes; or {:class n :new? :missing TEXT}, JNI's
+  NoSuchMethodError, when the nearest main of those parameters is static and the one n was judged by is not, or the other way."
+  [n]
+  (let [ok (fn [[_ mm :as f]] (when (and f (str/ends-with? (:desc mm) ")V") (not (m/private? mm))) f))
+        strings ["[Ljava/lang/String;"]
+        judged (or (ok (or (find-main n strings true) (find-main n strings false))) (ok (find-main n [] false)))
+        [in jm] judged
+        java-name #(str/replace % "/" ".")
+        lines (fn [& ls] (str/join "\n" ls))
+        dd (a/decl n)
+        flags (or (if (= :top (:nesting dd)) (:flags dd) (:inner-flags dd)) 0)
+        ctor (some #(when (and (= "<init>" (:name %)) (= "()V" (a/ctor-real-desc n %))) %) (:methods dd))]
+    (cond
+      (nil? judged)
+      {:refuse (lines (str "Error: Main method not found in class " (java-name n) ", please define the main method as:")
+                      "   public static void main(String[] args)"
+                      "or a JavaFX application class must extend javafx.application.Application")}
+      (and (not (m/static? jm)) (or (m/has? flags 0x400) (m/interface? n)))
+      {:refuse (lines (str "Error: abstract class " (java-name in) " can not be instantiated") "please use a concrete class")}
+      (and (not (m/static? jm)) (= :member (:nesting dd)) (m/outer-instance-of n))
+      {:refuse (lines (str "Error: non-static inner class " (java-name in) " constructor can not be invoked ")
+                      "make inner class static or move inner class out to separate source file")}
+      (and (not (m/static? jm)) (or (nil? ctor) (m/private? ctor)))
+      {:refuse (lines (str "Error: no non-private zero argument constructor found in class " (java-name in))
+                      "remove private from existing constructor or define as:"
+                      (str "   public " (java-name in) "()"))}
+      :else
+      (let [ps (first (t/parse-method-desc (:desc jm)))
+            ;; JNI's lookup asks for no access (java.c): the nearest one, a private one too
+            [owner mm] (if (seq ps) (find-main n ps false) judged)
+            static? (m/static? jm)]
+        (if (not= static? (m/static? mm))
+          {:class n :new? (not static?) :missing (str (when static? "static ") "L" n ";.main" (:desc jm))}
+          {:class n :new? (not static?) :owner owner :desc (:desc mm) :static? static? :private? (m/private? mm)})))))
+
+(def ^:private no-such-method "java/lang/NoSuchMethodError")
+
+(defn- entry-plan
+  "launch-plan of --entry's class, with failed the world's failures ([class message]): a class of its line of superclasses
+  whose members were not read has no main to find, a failure of the build, not the launcher's refusal."
+  [entry failed]
+  (let [n (internal entry)
+        why (into {} (for [[c msg] failed :when (str/starts-with? (str msg) "members: ")] [c msg]))]
+    (when-let [c (some #(when (why %) %) (when (a/decl n) (env/all-supertypes n)))]
+      (throw (ex-info (str "j2g: --entry " entry ": class " c ": " (why c)) {})))
+    (launch-plan n)))
+
+(defn launch-roots
+  "The methods a launch-plan's start calls, as reach's roots."
+  [{:keys [class new? owner desc missing]}]
+  (concat (when class [[class "<clinit>" "()V"]])
+          (when new? [[class "<init>" "()V"]])
+          (when owner [[owner "<clinit>" "()V"] [owner "main" desc]])
+          (when missing [[no-such-method "<init>" "(Ljava/lang/String;)V"]])))
+
+(defn- launch-forms
+  "The Go statements of a launch-plan's start in the main package: n initialized (JNI's lookup of the method does, also when the
+  static main is a superclass's), an instance made, main called with args."
+  [{:keys [class new? owner desc static? private? missing]}]
+  (let [from ::main                     ; a package of its own: every name qualified
+        make (list (m/class-sym from class (nm/new-name "" "()V")))
+        strings? (= "([Ljava/lang/String;)V" desc)
+        args (when strings? ['args])]
+    (concat
+      (when-not (or new? (= class owner) (m/trivial-init? class)) [(list (m/class-sym from class "_Init"))])
+      (cond
+        missing
+        (concat (when new? [make])
+                [(list 'let ['e (list (m/jrt-sym from "NoSuchMethodError_New_String") (list 'jrt/Str missing))]
+                       '(.SetStackTrace_StackTraceElement1__V e (jrt/NewRefArray jrt/StackTraceElement_class 0))
+                       '(panic (jrt/Thrown e)))])
+        static? [(apply list (m/class-sym from owner (str "_" (nm/method-base "main" desc))) args)]
+        (and private? (m/interface? owner))
+        [(apply list (m/class-sym from owner (str "_" (nm/method-base (m/go-mname owner "main" desc) desc))) make args)]
+        ;; a private method is not virtual: a non-leaf class's Impl_, on its struct and the instance (code/invoke-val)
+        (and private? (not (m/leaf? owner)))
+        [(list 'let ['o make]
+               (apply list (symbol (str ".Impl_" (nm/method-base (m/go-mname owner "main" desc) desc)))
+                      (list (symbol (str ".Self_" (m/go-name owner))) 'o) 'o args))]
+        :else [(apply list (symbol (str "." (m/vbase class "main" desc))) make args)]))))
+
+(defn- launch-start
+  "launch-plan of the entry, the program's forms of it: {:refuse TEXT} or {:strings? :body}."
+  [entry]
+  (let [plan (launch-plan (internal entry))]
+    (if (:refuse plan)
+      plan
+      {:strings? (= "([Ljava/lang/String;)V" (:desc plan)) :body (vec (launch-forms plan))})))
+
+(defn- command-forms
+  "The system property sun.java.command as java.c sets it (SetJavaCommandLineProp): the main class's name and the program's
+  arguments, a blank between. After the properties of --property, as the launcher's own replaces a -Dsun.java.command."
+  [entry entry-args]
+  [(list 'let ['command (str/join " " (cons entry entry-args))]
+         '(range [_ a (subslice os/Args 1)]
+            (set! command (+ command " " a)))
+         '(jrt/System_SetProperty_String_String__String (jrt/Str "sun.java.command") (jrt/Str command)))])
+
 (defn- program-entry-main
   "A user's program's main (program-main-forms with an entry): Main's start but rlwrap, the
-  command line after entry-args, entry's main (default arbace.lang.Main's)."
-  [entry entry-args properties & [packages]]
+  command line after entry-args, entry's main (default arbace.lang.Main's): start's (launch-start) when given, else its static
+  main(String[])."
+  [entry entry-args properties & [packages start]]
   (let [internal (str/replace (or entry "arbace.lang.Main") "." "/")
         pkg (nm/pkg-of internal)
         _ (when-not (or (= :lang pkg) (nm/program-pkg? pkg))
             (throw (ex-info (str "j2g: --entry " entry ": not a class of the program's Java forms") {})))
         ;; in lang, or a split program's package (arbace/jp)
-        call (symbol (nm/pkg-name pkg) (nm/static-method-name (nm/go-class-name internal) "main" "([Ljava/lang/String;)V"))
+        start (or start {:strings? true
+                         :body [(list (symbol (nm/pkg-name pkg) (nm/static-method-name (nm/go-class-name internal) "main" "([Ljava/lang/String;)V"))
+                                      'args)]})
         n (count entry-args)]
     (apply list
      (concat
@@ -577,21 +703,29 @@
           '(when (!= arbaceVersion "")
              (jrt/System_SetProperty_String_String__String (jrt/Str "arbace.version") (jrt/Str arbaceVersion))))
      (property-forms properties)
+     (when (and entry (not (:refuse start)))
+       (command-forms entry entry-args))
      (package-forms packages)
      (list
           '(let [(values sub err) (fs/Sub resources "res")]
              (when (== err nil)
                (jrt/SetHost (jrt/ProgramHost sub))))
-          '(setupImage imageData)
-          (concat
+          '(setupImage imageData))
+     (let [run (list 'let ['status (list 'jrt/RunMain (list* 'fn [] (:body start)))]
+                     '(finishImage)
+                     '(os/Exit status))]
+       (cond
+         ;; what the java launcher prints instead of starting the program
+         (:refuse start) [(list '.WriteString 'os/Stderr (str (:refuse start) "\n")) '(os/Exit 1)]
+         (not (:strings? start)) [run]
+         :else
+         [(concat
             (list 'let ['args (list 'jrt/NewRefArray 'jrt/String_class (list 'conv 'int32 (list '+ n '(- (len os/Args) 1))))])
             (for [[i a] (map-indexed vector entry-args)]
               (list 'aset '(.-A args) i (list 'jrt/Str a)))
             [(list 'range '[i a (subslice os/Args 1)]
                    (list 'aset '(.-A args) (list '+ 'i n) '(jrt/Str a)))
-             (list 'let ['status (list 'jrt/RunMain (list 'fn [] (list call 'args)))]
-                   '(finishImage)
-                   '(os/Exit status))]))))))
+             run])]))))))
 
 (defn- program-main-forms
   "main: first rlwrap for an interactive REPL (execRlwrap, which replaces the process when it
@@ -601,26 +735,30 @@
   then the command line as a String[], then arbace.lang.Main.main inside jrt.RunMain
   (the thread main, uncaught exceptions printed as the JVM prints them, status 1), its status
   the process's. With gotable?, the main package imports goi's table (its registration).
-  With entry (a class's binary name) its static main(String[]) is called in place of Main's,
+  With entry (a class's binary name) its main method is called in place of Main's, as start has it (launch-start's: the
+  method the java launcher takes, or what it prints instead; none: the class's static main(String[])),
   with entry-args (strings) those arguments put before the command line's: a user's program
   (bin/arbace-go --build-program, REAP7), whose command line is its own (no rlwrap). properties
   ([K V] pairs, j2g --property) are set after arbace.version, then the packages the jars define
   (package-forms of packages, j2g --package-manifest)."
-  [gotable? & [entry entry-args properties packages]]
+  [gotable? & [entry entry-args properties packages start]]
+  (let [ep (when entry (nm/pkg-of (str/replace entry "." "/")))
+        ;; the packages main calls into: start's own, else the entry's, Main's lang without one
+        called (if start
+                 (set (keep #(when (symbol? %) (namespace %)) (tree-seq coll? seq (:body start))))
+                 #{(if (and ep (nm/program-pkg? ep)) (nm/pkg-name ep) "lang")})]
   [(list 'go/file "main.go" :imports (vec (concat '[[embed "embed"] [fs "io/fs"] [os "os"] [jrt "arbace/jrt"]]
-                                                 ;; lang by name, but blank when the entry is a split program's (its
-                                                 ;; package's main is called, lang's is not)
-                                                 [[(if (and entry (nm/program-pkg? (nm/pkg-of (str/replace entry "." "/")))) '_ 'lang)
-                                                   "arbace/lang"]]
+                                                 ;; lang by name, but blank when main calls nothing of it (the entry is
+                                                 ;; a split program's, or the launcher refuses it)
+                                                 [[(if (called "lang") 'lang '_) "arbace/lang"]]
                                                  (when gotable? '[[_ "arbace/gotable"]])
                                                  ;; the compiled namespaces' packages, for their classes' registration (S6)
                                                  (for [p (sort (distinct (vals @nm/compiled-packages)))]
                                                    ['_ (nm/pkg-path (keyword p))])
-                                                 ;; a split program's packages (J2G-SPEC §4.2): the entry's by name, the
-                                                 ;; others for their registration
-                                                 (let [ep (when entry (nm/pkg-of (str/replace entry "." "/")))]
-                                                   (for [p (sort-by name @nm/program-pkgs)]
-                                                     [(if (= p ep) (symbol (nm/pkg-name p)) '_) (nm/pkg-path p)])))))
+                                                 ;; a split program's packages (J2G-SPEC §4.2): those main calls
+                                                 ;; into by name, the others for their registration
+                                                 (for [p (sort-by name @nm/program-pkgs)]
+                                                   [(if (called (nm/pkg-name p)) (symbol (nm/pkg-name p)) '_) (nm/pkg-path p)]))))
    '(go/var ^{:go/embed ["res"] :tag embed/FS
               :doc "resources are the namespaces' sources RT.load reads (EVAL-NOTES.md, \"Loading\").\n"}
       resources)
@@ -631,7 +769,7 @@
               :doc "arbaceVersion is Arbace's version, the map *arbace-version* reads from the system property arbace.version: empty in j2g's output, set by bin/arbace-go's link (go build -ldflags -X main.arbaceVersion=...).\n"}
       arbaceVersion)
    (if (or entry (seq entry-args))
-     (program-entry-main entry entry-args properties packages)
+     (program-entry-main entry entry-args properties packages start)
      (let [[f nm params rlwrap version & body]
            '(go/func main []
               (execRlwrap)
@@ -647,7 +785,7 @@
                 (let [status (jrt/RunMain (fn [] (lang/Main_Main_String1__V args)))]
                   (finishImage)
                   (os/Exit status))))]
-       (apply list (concat [f nm params rlwrap version] (property-forms properties) (package-forms packages) body))))])
+       (apply list (concat [f nm params rlwrap version] (property-forms properties) (package-forms packages) body))))]))
 
 (defn- source-top
   "The name a Go file is named after (§4.3): in arbace/lang the Java forms file of top-level
@@ -1489,7 +1627,9 @@
             t1 (now)
             ;; the program's metadata (arbace.j2g.meta; J2G-SPEC §4.1, "Roots from a program's metadata")
             mr (when (:program-meta opts) (meta-roots opts))
-            roots (vec (concat (mapcat root-keys (concat (:roots opts) (when-let [f (:root-fn opts)] (f))
+            roots (vec (concat (when (and (:program opts) (:entry opts))
+                                 (binding [m/*w* wst] (vec (launch-roots (entry-plan (:entry opts) (:failed world))))))
+                               (mapcat root-keys (concat (:roots opts) (when-let [f (:root-fn opts)] (f))
                                                          (:roots mr)
                                                          ;; --program: the REPL's world, every public
                                                          ;; member of every class with Java forms
@@ -1702,9 +1842,10 @@
                                   ["java/util/ArrayList" "add" "(Ljava/lang/Object;)Z"]
                                   ["java/util/Collection" "stream" "()Ljava/util/stream/Stream;"]])
                                (when (contains? @(:compile-set world) "java/io/PrintWriter")
-                                 [["java/io/PrintWriter" "print" "(Ljava/lang/String;)V"]])
+                                 [["java/io/PrintWriter" "println" "(Ljava/lang/Object;)V"]])
                                (when (contains? @(:compile-set world) "java/io/PrintStream")
-                                 [["java/io/PrintStream" "print" "(Ljava/lang/String;)V"]])
+                                 [["java/io/PrintStream" "print" "(Ljava/lang/String;)V"]
+                                  ["java/io/PrintStream" "println" "(Ljava/lang/Object;)V"]])
                                (when (and (contains? @(:compile-set world) "java/util/HashMap")
                                           (contains? @(:compile-set world) "java/util/Collections"))
                                  [["java/util/HashMap" "<init>" "()V"]
@@ -2210,7 +2351,8 @@
               (write! (str prog-dir "/go/arbace/cmd/arbace/main.ae")
                       (str ";; Generated by j2g --program (J2G-SPEC §10.6).\n(in-ns 'go.arbace.cmd.arbace)\n\n"
                            (str/join "\n\n" (map out/form-text (program-main-forms (some? (:gotable opts)) (:entry opts) (:entry-args opts) (:properties opts)
-                                                                                (:manifest-packages opts)))) "\n"))
+                                                                                (:manifest-packages opts)
+                                                                                (when (:entry opts) (launch-start (:entry opts)))))) "\n"))
               ;; the image of prepared namespaces (EXEC-NOTES.md): its encoding (hand-written
               ;; forms of the main package), the program's types, and an empty image, which
               ;; bin/arbace-go --build replaces

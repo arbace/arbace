@@ -48,6 +48,34 @@
                        (differs (expanded f nm std) (toks (rc/print-cpp (:file-form r) (mapv strip (:forms r)))))))
                    (catch Throwable x (str "crash: " x)))]
       (check (nil? msg) nm msg)))
+  ;; c-pp-context-1224: the spellings themselves, which no round trip holds (a print without them has the same tokens): the last form of each
+  ;; text, its metadata printed. An expansion that ends in the middle of the syntax around it, one of a macro named in its own expansion, and a
+  ;; name a directive keeps from its `(`
+  (let [f (str (System/getenv "TMPDIR") "/macro-expanded-" (System/nanoTime) ".cpp")]
+    (doseq [[nm src want] [["comma" "#define A(x) x,\nint a[] = { A(1)\n2 };\n" "(cpp/brace ^{:cpp/nosep true} (cpp/macro \"A(1)\" 1) 2)"]
+                           ["parens-comma" "#define A(x) (x),\nint a[] = { A(1)\n2 };\n" "(cpp/macro \"A(1)\" 1)"]
+                           ["argument" "void f (int, int);\n#define A(x) x,\nvoid g () { f (A(1) 2); }\n" "(cpp/macro \"A(1)\" 1)"]
+                           ["itself" "int x;\n#define x x\nint g () { return x + 1; }\n" ":cpp/macro \"x + 1\""]
+                           ["statement" "void f (int);\n#define S(a) f (a);\nvoid g () { S (1) }\n" ":cpp/macro \"S (1)\""]
+                           ["name-directive" "int W (int);\n#define W(x) x\nint a = W\n#if 1\n(4);\n#endif\n" "(^{:c/paren true} W 4)"]
+                           ["macro-name-directive" "int W (int);\n#define W(x) x\n#define G W\nint a = G\n#if 1\n(4);\n#endif\n" ":cpp/macro \"(G)\\n\\n(4)\""]
+                           ;; the macro a header's; its #undef in a group not taken; its #define over two lines
+                           ["header-macro" "#include \"HEADER\"\nint a = W\n#if 1\n(4);\n#endif\n" "(^{:c/paren true} W 4)"]
+                           ["undef-not-taken" "int W (int);\n#define W(x) x\n#if 0\n#undef W\n#endif\nint a = W\n#if 1\n(4);\n#endif\n" "(^{:c/paren true} W 4)"]
+                           ["define-spliced" "int W (int);\n#define W\\\n(x) x\nint a = W\n#if 1\n(4);\n#endif\n" "(^{:c/paren true} W 4)"]
+                           ["undef-taken" "int W (int);\n#define W(x) x\n#undef W\nint a = W\n#if 1\n(4);\n#endif\n" "a (W 4)"]
+                           ;; a member's name, a qualified one: the whole callee; a class's: the declaration's text
+                           ["member" "struct S { int W (int); } s;\n#define W(x) x\nint a = s.W\n#if 1\n(4);\n#endif\n" "(^{:c/paren true} (.-W s) 4)"]
+                           ["qualified" "namespace n { int W (int); }\n#define W(x) x\nint a = n::W\n#if 1\n(4);\n#endif\n" ":c/paren true"]
+                           ["class-name" "struct W { W (int); };\n#define W(x) x\nauto a = W\n#if 1\n(4);\n#endif\n" "auto a = (W)\\n\\n(4)"]
+                           ["declared" "#define W(x) x\nint W\n#if 1\n(int);\n#endif\n" "int (W)\\n\\n(int)"]]]
+      (spit (str f ".h") "int W (int);\n#define W(x) x\n")
+      (spit f (str/replace src "HEADER" (str (.getName (java.io.File. f)) ".h")))
+      (let [got (try (binding [*print-meta* true *print-namespace-maps* false] (let [r (rc/read-cpp-native f "row.cpp" "gnu++20" [])] (pr-str (or (:forms r) r))))
+                     (catch Throwable x (str "crash: " x)))]
+        (check (str/includes? got want) (str "spelling " nm) (when-not (str/includes? got want) got))))
+    (.delete (java.io.File. f))
+    (.delete (java.io.File. (str f ".h"))))
   ;; the judge itself: a lost qualifier, template argument list or spelling left in place is a difference
   (check (some? (differs (toks "x = q::g;") (toks "x = g;"))) "control" "a lost qualifier is seen")
   (check (some? (differs (toks "x = y<int>();") (toks "x = y();"))) "control" "lost template arguments are seen")

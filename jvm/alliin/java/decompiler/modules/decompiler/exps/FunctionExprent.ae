@@ -1,10 +1,10 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/FunctionExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0024-concat-object-operand.patch by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/FunctionExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0024-concat-object-operand.patch jvm/alliin/patches/0048-declared-operand-types.patch jvm/alliin/patches/0050-boxed-arms-and-element-types.patch jvm/alliin/patches/0054-generic-and-static-fields.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler.exps)
 
 (import '(decompiler.main DecompilerContext)
         '(decompiler.main.plugins PluginImplementationException)
-        '(decompiler.modules.decompiler ExprProcessor IfPatternMatchProcessor)
+        '(decompiler.modules.decompiler ConcatenationHelper ExprProcessor IfPatternMatchProcessor)
         '(decompiler.modules.decompiler.sforms SFormsConstructor VarMapHolder)
         '(decompiler.modules.decompiler.stats Statement)
         '(decompiler.modules.decompiler.vars CheckTypesResult)
@@ -31,9 +31,20 @@
         (new FunctionType/1
              [FunctionType/BOOLEAN_AND FunctionType/BOOLEAN_OR FunctionType/STR_CONCAT]))))
 
+  (field ^:private ^:static ^:final ^{:tag (Set String)} NUMERIC_BOXES
+    (Set/of "java/lang/Byte"
+            "java/lang/Short"
+            "java/lang/Character"
+            "java/lang/Integer"
+            "java/lang/Long"
+            "java/lang/Float"
+            "java/lang/Double"))
+
   (field ^:private ^FunctionType funcType)
 
   (field ^:private ^VarType implicitType)
+
+  (field ^:private ^VarType/1 declaredTypes nil)
 
   (field ^:private ^:final ^{:tag (List Exprent)} lstOperands)
 
@@ -74,13 +85,31 @@
     (.add (.-lstOperands this) operand))
 
   (method ^:private ^:static mixedBoxedArms ^VarType [^Exprent whenTrue ^Exprent whenFalse]
-    (when-instance [^InvocationExprent trueArm whenTrue]
-      (when-instance [^InvocationExprent falseArm whenFalse]
-        (when (.printsBoxed trueArm)
-          (when (.printsBoxed falseArm)
-            (when-not (.equals (.getExprType trueArm) (.getExprType falseArm))
-              (let [join (VarType/join (.getExprType trueArm) (.getExprType falseArm))]
-                (when (and (some? join) (identical? (.-type join) CodeType/OBJECT)) join))))))))
+    (let [trueBox (FunctionExprent/numericBox whenTrue)
+          falseBox (FunctionExprent/numericBox whenFalse)]
+      (when (and (and (some? trueBox) (some? falseBox))
+                 (not (.equals (.-value trueBox) (.-value falseBox))))
+        (let [join (VarType/join trueBox falseBox)]
+          (when (and (some? join) (identical? (.-type join) CodeType/OBJECT)) join)))))
+
+  (method ^:private ^:static numericBox ^VarType [^Exprent arm]
+    (when-instance [^FunctionExprent cast arm]
+      (when (identical? (.getFuncType cast) FunctionType/CAST)
+        (when-not (.doesCast cast)
+          (return (FunctionExprent/numericBox
+                    (arbace.core/cast Exprent (.get (.getLstOperands cast) 0)))))))
+    (let [^:mutable type (.getExprType arm)]
+      (if-instance [^VarExprent variable arm]
+        (set! type (.getDeclaredType variable))
+        (if (instance? FieldExprent arm)
+            (set! type (.getInferredExprType (.copy arm) nil))
+            (when-instance [^InvocationExprent invocation arm]
+              (when-not (.isBoxingCall invocation)
+                (set! type (.getInferredExprType (.copy arm) nil))))))
+      (when (and (and (and (some? type) (identical? (.-type type) CodeType/OBJECT))
+                      (== (.-arrayDim type) 0))
+                 (.contains NUMERIC_BOXES (.-value type)))
+        type)))
 
   (method ^:private armString ^TextBuffer [this ^Exprent arm ^VarType cast ^int indent]
     (let [buf (.wrapOperandString this arm true indent)]
@@ -116,7 +145,7 @@
               (FunctionExprent/getMaxVarType
                 (.getExprType (cast Exprent (.get (.-lstOperands this) 0))))
             CAST (.getExprType (cast Exprent (.get (.-lstOperands this) 1)))
-            (IMM MMI IPP PPI) (.-implicitType this)
+            (IMM MMI IPP PPI) (.getStepType this)
             TERNARY
               (let [param1 (cast Exprent (.get (.-lstOperands this) 1))
                     param2 (cast Exprent (.get (.-lstOperands this) 2))
@@ -496,8 +525,8 @@
                                   (.getExprType (cast Exprent (.get (.-lstOperands this) 1))))))
         (IMM MMI IPP PPI)
           (do
-            (.addExprLowerBound result param1 (.-implicitType this))
-            (.addExprUpperBound result param1 (.-implicitType this)))
+            (.addExprLowerBound result param1 (.getStepType this))
+            (.addExprUpperBound result param1 (.getStepType this)))
         TERNARY
           (let [supertype (.getExprType this)]
             (.addExprLowerBound result param1 VarType/VARTYPE_BOOLEAN)
@@ -511,12 +540,20 @@
         STR_CONCAT
           (let [^VarType type (if (nil? (.-implicitType this))
                                   VarType/VARTYPE_STRING
-                                  (.-implicitType this))]
-            (when (and (identical? (.-typeFamily type1) (.-typeFamily type))
+                                  (.-implicitType this))
+                bound1 (ConcatenationHelper/addDeclaredBounds
+                         result
+                         param1
+                         (.getDeclaredType this 0))
+                bound2 (ConcatenationHelper/addDeclaredBounds
+                         result
+                         param2
+                         (.getDeclaredType this 1))]
+            (when (and (and (not bound1) (identical? (.-typeFamily type1) (.-typeFamily type)))
                        (or (not (identical? (.-typeFamily type) TypeFamily/OBJECT))
                            (.equals type type1)))
               (.addExprLowerBound result param1 type))
-            (when (and (identical? (.-typeFamily type2) (.-typeFamily type))
+            (when (and (and (not bound2) (identical? (.-typeFamily type2) (.-typeFamily type)))
                        (or (not (identical? (.-typeFamily type) TypeFamily/OBJECT))
                            (.equals type type2)))
               (.addExprLowerBound result param2 type)))
@@ -533,6 +570,7 @@
       (for-each [^Exprent expr (.-lstOperands this)] (.add lst (.copy expr)))
       (let [func (FunctionExprent. (.-funcType this) lst (.-bytecode this))]
         (.setImplicitType func (.-implicitType this))
+        (set! (.-declaredTypes func) (.-declaredTypes this))
         func)))
 
   (method ^:public equals ^boolean [this o]
@@ -626,6 +664,14 @@
   (method ^:public toJava ^TextBuffer [this ^int indent]
     (when (identical? (.-funcType this) FunctionType/OTHER)
       (throw (PluginImplementationException.)))
+    (when (some? (.-declaredTypes this))
+      (loop [^int i 0]
+        (when (< i 2)
+          (.set (.-lstOperands this)
+                i
+                (ConcatenationHelper/asDeclared (cast Exprent (.get (.-lstOperands this) i))
+                                                (aget (.-declaredTypes this) i)))
+          (recur (unchecked-inc-int i)))))
     (let [buf (TextBuffer.)]
       (.addBytecodeMapping buf (.-bytecode this))
       (arbace.core/cond
@@ -1058,8 +1104,19 @@
   (method ^:public getLstOperands ^{:tag (List Exprent)} [this]
     (.-lstOperands this))
 
+  (method ^:private getStepType ^VarType [this]
+    (if-instance [^ArrayExprent element (.get (.-lstOperands this) 0)]
+      (.getExprType element)
+      (.-implicitType this)))
+
   (method ^:public setImplicitType ^void [this ^VarType implicitType]
     (set! (.-implicitType this) implicitType))
+
+  (method ^:public setDeclaredTypes ^void [this ^VarType left ^VarType right]
+    (set! (.-declaredTypes this) (new VarType/1 [left right])))
+
+  (method ^:public getDeclaredType ^VarType [this ^int operand]
+    (when (some? (.-declaredTypes this)) (aget (.-declaredTypes this) operand)))
 
   (method ^:public doesCast ^boolean [this] (.-needsCast this))
 

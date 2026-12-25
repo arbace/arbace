@@ -855,7 +855,8 @@ carry the notice where they port code):
     `rustc_hir_analysis/src/coherence/inherent_impls_overlap.rs`; judge `dup_check.ae`, samples `test/rust/front/dup/`. The
     ambiguous names there and, in `typeck.ae`, the statics not Sync and the impls that overlap (rust-refuse-1223):
     `rustc_resolve/src/lib.rs`, `rustc_hir_analysis/src/check/wfcheck.rs`, `rustc_trait_selection/src/traits/coherence.rs` too. A macro's name by its scopes in `expand.ae` (rust-front-left-1223):
-    `rustc_resolve/src/{macros,ident}.rs`.
+    `rustc_resolve/src/{macros,ident}.rs`. The attributes' names in `resolve.ae` (rust-leads-1225): `rustc_feature/src/builtin_attrs.rs`; the target
+    features that imply others in `collect.ae`: `rustc_target/src/target_features.rs`.
   - `arbace/rust/front/pp.ae`, `lower.ae`, `hir_pretty.ae`, `ast_pretty.ae`: `rustc_ast_pretty/src/` (`pp.rs`, `pp/ring.rs`,
     `pprust/state.rs`, `pprust/state/{expr,fixup,item}.rs`), `rustc_ast/src/util/{classify,parser}.rs`,
     `rustc_ast_lowering/src/`, `rustc_hir_pretty/src/lib.rs`, `rustc_hir/src/hir.rs`, `rustc_ast/src/util/literal.rs`,

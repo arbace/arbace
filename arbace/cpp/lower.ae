@@ -1490,6 +1490,15 @@
     ;; rustc's (RE4-RE6): the saturating arithmetic and float-to-int casts, bitreverse, ptrmask, powi, minimumnum and maximumnum
     "sadd" "uadd" "ssub" "usub" "fptosi" "fptoui" "bitreverse" "ptrmask" "powi" "minimumnum" "maximumnum"})
 
+(defn lane-scalar
+  "The scalar intrinsic whose meaning an elementwise intrinsic nm on vectors has lane by lane (`lane-intrinsics`: the name's
+  vector types .vN<et> each .<et>, llvm.smax.v4i32 llvm.smax.i32), or nil when nm is none of them. The one table of both roads
+  (llvm-vec-elementwise-1225): this lowering's `intrinsic` and arbace.kernel.llvm.emit's vector-stmts, each the lanes taken
+  apart, its own scalar form of sc a lane, the lanes put together."
+  [^String nm]
+  (when (and (re-find #"\.v\d+([if]\d+|p0)" nm) (lane-intrinsics (nth (str/split nm #"\.") 1 nil)))
+    (str/replace nm #"\.v\d+([if]\d+|p0)" ".$1")))
+
 (defn- reduce-stmts
   "llvm.vector.reduce.OP: the lanes folded in order into res."
   [^String nm args res]
@@ -1518,13 +1527,39 @@
         vec-arg (some #(when (vec-type? (first %)) %) args)]
     (cond
       (re-matches #"llvm\.vector\.reduce\.[a-z]+\.v.*" nm) (reduce-stmts nm args res)
+      ;; llvm-ordinary-1225: llvm.vector.partial.reduce.add (clang's AArch64 dot products and widened sums at -O3): the input split
+      ;; into sub-vectors of the accumulator's lanes, each added to it lane by lane, as LLVM's own expansion does it (TargetLowering's
+      ;; expandPartialReduceMLA); LangRef leaves which input lane goes into which result lane open, only the whole sum is the reduction's
+      (re-matches #"llvm\.vector\.partial\.reduce\.add\..*" nm)
+      (let [[[at av] [it iv]] (map (juxt first peek) args) n (vec-n at) m (vec-n it) et (vec-et at) ea (value av at) ei (value iv it)]
+        (when (or (not (int-bits et)) (zero? n) (not (zero? (rem m n)))) (refuse :intrinsic nm))
+        (if-not res []
+          (vec (for [i (range n)]
+                 (list 'set! (lane res i) (reduce (fn [acc k] (binop 'add et acc (lane ei (+ i (* k n))))) (lane ea i) (range (quot m n))))))))
+      ;; llvm-ordinary-1225: llvm.masked.load (x86-64-v3's -O3 for an unrolled loop with a hole): each lane its mask names read at
+      ;; its offset, element i at i times the element's bytes, the others the pass-through's, never read (they may lie past the
+      ;; object); LLVM 23's three operands (the pointer, the mask, the pass-through), the alignment the pointer's attribute
+      (re-matches #"llvm\.masked\.load\.v\d+.*" nm)
+      (let [[[pt pv] [mt mv] [st sv]] (map (juxt first peek) (if (= 4 (count args)) [(nth args 0) (nth args 2) (nth args 3)] args))
+            et (vec-et rt) b (some-> (int-bits et) long (quot 8))
+            sz (cond (and (int-bits et) (#{1 2 4 8} b) (= (* 8 b) (int-bits et))) b
+                     (ptr-type? et) 8
+                     (and (symbol? et) (#{"float" "double"} (name et))) (if (= "float" (name et)) 4 8)
+                     :else (refuse :intrinsic nm " of " (pr-str et)))
+            p (value pv pt) em (value mv mt) es (value sv st)]
+        (if-not res []
+          (vec (for [i (lanes rt)]
+                 (list 'set! (lane res i)
+                       (list '? (list '!= (lane em i) 0)
+                             (list 'deref (list 'conv (list '* (ctype et)) (list '+ (list 'conv '(* char) p) (* (long i) (long sz)))))
+                             (lane es i)))))))
       ;; n-llvm-indep: llvm.experimental.cttz.elts (LangRef): the index of the first true lane, the lane count when none is
       ;; (the second argument, zero-is-poison, lets the optimizer leave that case undefined: the count is one meaning of it)
       (re-matches #"llvm\.experimental\.cttz\.elts\.i\d+\.v\d+i1" nm)
       (let [[vt v] (first args) e (value v vt) ls (lanes vt)]
         [(list 'set! res (reduce (fn [acc i] (list '? (list '!= (lane e i) 0) i acc)) (count ls) (reverse ls)))])
-      (and (vec-type? rt) (re-find #"\.v\d+([if]\d+|p0)" nm) (lane-intrinsics (nth parts 1)))
-      (let [sc (str/replace nm #"\.v\d+([if]\d+|p0)" ".$1") et (vec-et rt)]
+      (and (vec-type? rt) (lane-scalar nm))
+      (let [sc (lane-scalar nm) et (vec-et rt)]
         (vec (mapcat (fn [i]
                        (intrinsic* sc (mapv (fn [x] (if (vec-type? (first x)) [(vec-et (first x)) (list 'c-expr (lane (value (peek x) (first x)) i))] x)) args)
                                    (when res (lane res i)) et))
@@ -1575,19 +1610,65 @@
   [bundles]
   (some (fn [b] (let [t (first b)] (when-not (harmless-bundles t) t))) bundles))
 
-(defn va-misplaced
-  "cpp-loud-1224: the alignment of the first of `args`, a call's arguments past its named parameters, that ci misplaces, else nil. The IR's va_arg
-  finds an argument aligned at 16 bytes or more at the next multiple of its alignment (x86-64 psABI 3.5.7); ci lays them one after another every 8
-  bytes, from a multiple of 16. None where `form`, the callee's definition or declaration (nil: through a pointer), is outside the module (musl's,
-  whose C reads ci's own layout) or of a function that is not variadic. `size-align`: this one's, or the direct emission's."
-  [size-align form args]
-  (loop [args (when-not (or (= 'llvm/declare (first form)) (and (= 'llvm/define (first form)) (not (nth (fn-sig form) 2)))) (seq args)) at 0]
-    (when args
-      (let [a (first args) bt (param-attr a :byval) [n al] (size-align (or bt (first a)))
-            al (max (long al) (long (if bt (or (param-attr a :align) 1) 1)))]
-        (if (and (>= al 16) (or (> al 16) (not (zero? (rem at 16)))))
-          al
-          (recur (next args) (+ at (* 8 (quot (+ (long n) 7) 8)))))))))
+(defn va-boundary
+  "What a variadic argument of the IR starts at a multiple of among the others, nil for the 8 bytes of a slot (c-va-align-1224; x86-64's psABI
+  3.5.7; arbace.c.build/va-boundary for C's types): from 16 bytes on, its type's alignment by `size-align` (this one's, or the direct emission's),
+  or its byval's own. `a` is an argument, [TYPE ATTRIBUTE... VALUE], or [TYPE], va_arg's."
+  [size-align a]
+  (let [bt (param-attr a :byval) [_ al] (size-align (or bt (first a)))
+        al (if bt (max (long al) (long (or (param-attr a :align) 1))) (long al))]
+    (when (>= al 16) al)))
+
+(defn va-class
+  "The mark of the first of the n arguments, 1 or 2, that are one class aligned at 16 bytes in registers, in our own C++'s variadic call
+  (arbace.cpp.codegen/va-class?): a string attribute, which means nothing to LLVM."
+  [n]
+  ["arbace-va-class" (str n)])
+
+(defn- va-class-n "The n of an argument's va-class mark, else nil." [a]
+  (some (fn [x] (when (and (vector? x) (= "arbace-va-class" (first x))) (Long/parseLong (second x)))) (butlast (rest a))))
+
+(defn va-filled
+  "The arguments of a variadic call of `fixed` parameters as the direct emission lays them, slot after slot, with a zero of eight bytes before a
+  va-class at an odd slot and after one of a single part (va-closures-1225): ci and the native code read them all as memory."
+  [size-align fixed args]
+  (if-not (some va-class-n args)
+    args
+    (loop [as (seq (drop fixed args)) q 0 out (vec (take fixed args))]
+      (if-not as
+        out
+        (let [a (first as)]
+          (if-let [n (va-class-n a)]
+            (let [odd? (= 8 (rem q 16)) out (into (if odd? (conj out ['i64 0]) out) (take n as))]
+              (recur (seq (drop n as)) (+ q (if odd? 24 16)) (if (= 1 (long n)) (conj out ['i64 0]) out)))
+            (let [al (long (or (va-boundary size-align a) 8)) n (long (first (size-align (or (param-attr a :byval) (first a)))))]
+              (recur (next as) (+ (* al (quot (+ q (dec al)) al)) (* 8 (quot (+ n 7) 8))) (conj out a)))))))))
+
+(defn- va-class-ctype
+  "The C struct of a va-class of parts of the LLVM types ts, its first member aligned at 16 bytes, the second in the second eightbyte: gcc passes it
+  in the registers of its parts, ci at a multiple of 16, all of its size (its vaPlace)."
+  [ts]
+  (let [cts (mapv ctype ts) tag (symbol (str "vc$" (str/join "$" (map #(str/replace (pr-str %) #"[^A-Za-z0-9]" "_") ts))))]
+    (when-not (get-in @*structs* [:unions tag])
+      (swap! *structs* assoc-in [:unions tag] true)
+      (swap! *structs* update :defs conj
+             (list 'c/struct tag (vec (map-indexed (fn [i t] (with-meta (symbol (str "f" i)) {:tag t :c/alignas (if (= 0 (long i)) 16 8)})) cts)))
+             (list 'c/static-assert (list '== (list 'sizeof-type (list 'struct tag)) 16))))
+    (list 'struct tag)))
+
+(defn- va-classes
+  "The C arguments `es` of a call's `args`, the parts of each va-class one struct (va-class-ctype)."
+  [args es]
+  (if-not (some va-class-n args)
+    es
+    (loop [as (seq args) es (seq es) out []]
+      (if-not as
+        out
+        (if-let [n (va-class-n (first as))]
+          (let [ps (take n as)]
+            (recur (seq (drop n as)) (seq (drop n es))
+                   (conj out (apply list 'compound-lit (va-class-ctype (map first ps)) (map (fn [a] (typed-value [(first a) (peek a)])) ps)))))
+          (recur (next as) (next es) (conj out (first es))))))))
 
 (defn- call-stmts
   "A call's or an invoke's statements."
@@ -1645,12 +1726,14 @@
             arg-exprs (if variadic
                         (let [fixed (count (remove #{'&} (nth ty 2)))]
                           (vec (map-indexed (fn [i e] (let [a (nth args i) w (int-bits (first a))]
-                                                        (if (and (>= i fixed) w (< (long w) 32) (some #{:signext} a)) (list 'conv 'int (sval e w)) e)))
+                                                        (cond (< (long i) (long fixed)) e
+                                                              (and w (< (long w) 32) (some #{:signext} a)) (list 'conv 'int (sval e w))
+                                                              ;; c-va-align-cx-1224: the IR's float is four bytes (a class's eightbyte,
+                                                              ;; `struct { long a; float b; }`), which C would promote to a double: in a struct
+                                                              (= 'float (first a)) (list 'compound-lit (ctype '(struct float)) e)
+                                                              :else e)))
                                             arg-exprs)))
                         arg-exprs)
-            _ (when (and *ci* variadic)
-                (when-let [al (va-misplaced size-align (:form info) (drop (count (remove #{'&} (nth ty 2))) args))]
-                  (refuse :va-align "a variadic argument aligned at " al " bytes (ci lays them every 8)")))
             fexpr (if direct
                     (:c info)
                     (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))
@@ -1658,6 +1741,7 @@
                           pts (if (seq sx) (vec (map-indexed (fn [i p] (if (sx i) 'int p)) pts)) pts)
                           fty (list 'fn (if (empty? pts) (if variadic ['&] ['void]) (if variadic (conj pts '&) pts)) (ctype rt))]
                       (list 'conv (list '* fty) (value callee 'ptr))))
+            arg-exprs (if variadic (va-classes args arg-exprs) arg-exprs)
             reserved '#{init lit conv at sizeof alignof generic real imag comma addr aget aset not and or label-addr bit-cast offsetof deref}
             call (if (and (symbol? fexpr) (reserved fexpr)) (apply list 'c/call fexpr arg-exprs) (apply list fexpr arg-exprs))
             stmt (if cres (list 'set! cres call) call)
@@ -1960,11 +2044,13 @@
                  (refuse :callbr "callbr (asm goto) of " (pr-str callee))))
       ;; Windows EH's funclets: the target is x86-64 Linux, whose clang writes landingpads only
       (catchswitch catchpad cleanuppad catchret cleanupret) (refuse :windows-eh "Windows EH's " h)
-      ;; va_arg (LL6): from the overflow area, the next slot of size rounded to 8 (ci's layout, no 16-byte alignment); natively gcc's
+      ;; va_arg (LL6): from the overflow area, the next slot of size rounded to 8, one aligned at 16 bytes or more at the next multiple of
+      ;; it (c-va-align-1224, ci's vaPlace); natively gcc's
       va_arg (let [[_ [pt p] t] x]
                (if *ci*
-                 (let [ap (value p pt) [s _] (size-align t)]
-                   (set (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$vp {:tag '(* void)}) (va-overflow ap))]
+                 (let [ap (value p pt) [s _] (size-align t) al (va-boundary size-align [t])
+                       at (if al (list 'conv '(* void) (list 'bit-and (list '+ (list 'conv 'unsigned-long (va-overflow ap)) (dec (long al))) (- (long al)))) (va-overflow ap))]
+                   (set (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$vp {:tag '(* void)}) at)]
                                                (list 'set! (va-overflow ap) (list 'conv '(* void) (list '+ '(conv (* char) cx$vp) (* 8 (quot (+ (long s) 7) 8)))))
                                                (list 'deref (list 'conv (list '* (ctype t)) 'cx$vp))))))
                  (set (list 'va-arg (list 'deref (list 'conv '(* __builtin_va_list) (value p pt))) (ctype t)))))
@@ -2096,6 +2182,34 @@
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The module
+
+;; A global's alignment (c-align16-1224, doc/core/SPEC.md §13.9): both roads take global-align's, the direct emission as its static's, the
+;; lowered C as a word of its own where C's builder would give the object another by its size.
+(defn- pref-align
+  "The data layout's preferred alignment of an LLVM type, x86-64's: a structure's at least 8 (a:0:64), an array's its element's."
+  ^long [t]
+  (let [t (resolve-type t)]
+    (cond (and (seq? t) (= 'array (first t))) (pref-align (nth t 2))
+          (and (seq? t) (#{'struct 'packed} (first t))) (max 8 (long (second (size-align t))))
+          :else (long (second (size-align t))))))
+
+(defn global-align
+  "The alignment LLVM gives the global of type t whose `align` is al (nil: none; DataLayout::getPreferredAlign, llvm/lib/IR/DataLayout.cpp
+  at llvmorg-23.1.5): the stated one, no less than the type's; none stated, the type's preferred, and 16 for a defined one of more
+  than 128 bits. LOWER_ALIGN_MUTANT=preferred: the type's alone."
+  ^long [t al defined?]
+  (let [[sz nat] (size-align t)]
+    (cond al (max (long al) (long nat))
+          (= "preferred" (System/getenv "LOWER_ALIGN_MUTANT")) (long nat)
+          (and defined? (> (long sz) 16)) (max 16 (pref-align t))
+          :else (pref-align t))))
+
+(defn- builder-align
+  "The alignment C's builder gives a static object of C type form ct, LLVM type t, that states none (arbace.c.build's obj-align,
+  room-align): the type's, an aggregate's raised by its size, as gcc's; a _BitInt's past 128 bits its limbs' 8, where LLVM's is 16."
+  ^long [t ct tls?]
+  (let [[sz nat] (size-align t) sz (long sz) nat (if (> (long (or (int-bits (resolve-type t)) 0)) 128) 8 nat)]
+    (max (long nat) (if (and (seq? ct) (#{'struct 'union} (first ct))) (cond (and (not tls?) (>= sz 32)) 32 (>= sz 16) 16 (>= sz 8) 8 :else 1) 1))))
 
 (defn- linkage-meta
   "The C name's metadata for a global's linkage, visibility and asm label."
@@ -2338,6 +2452,22 @@
       (when-not (re-matches #"x86_64-.*" (str tr))
         (str "no data layout for the triple " tr " (x86-64's taken only for x86_64's)")))))
 
+(defn foreign-va-list
+  "Another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's 24 bytes
+  (gp_offset 48, fp_offset 176, the overflow area, the save area), which no type shows, so a module of another triple that starts,
+  copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads the stack pointer at 0, gr_offs
+  at 24, vr_offs at 28, inline), would read bytes nobody wrote: why it is refused, else nil. Both roads ask it (llvm-ordinary-1225:
+  the direct emission had taken such a module, and its runs faulted)."
+  [forms]
+  (let [tr (some #(when (= (first %) 'llvm/triple) (second %)) forms)]
+    (when (and tr (not (re-matches #"x86_64-.*" (str tr))))
+      (when-let [why (or (some #(when (and (= 'llvm/declare (first %)) (re-matches #"llvm\.va_(start|copy).*" (gname-str (second %))))
+                                  (gname-str (second %)))
+                               forms)
+                         (some #(when (and (seq? %) (= 'va_arg (first %))) "the va_arg instruction") (tree-seq coll? seq forms))
+                         (some #(when (and (= 'llvm/type (first %)) (= "%struct.__va_list" (str (second %)))) "its va_list type") forms))]
+        (str "a va_list of " tr " (" why "): ci's is x86-64's")))))
+
 (defn- module-asm-symbols
   "queue 831 (K3-S5): a module's `module asm` lines when each is a symbol directive an assembler applies to the module's own
   definitions (c2r's weak and alias, KDS §4.7, through Rust's global_asm!): `.weak X` X's definition weak linkage, `.globl A`
@@ -2438,19 +2568,8 @@
         ;; (llvm-composed-layout-1224: an address space's pointer size or index width, whatever the layout, clang's own included,
         ;; as the direct road asks it; the lowering had taken them, ci computing at 64 bits)
         _ (when-let [why (space-differs forms dl)] (refuse :datalayout why))
-        ;; another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's
-        ;; 24 bytes (gp_offset 48, fp_offset 176, the overflow area, the save area; above), which no type shows, so a module of another
-        ;; triple that starts, copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads
-        ;; the stack pointer at 0, gr_offs at 24, vr_offs at 28, inline), would read bytes nobody wrote: refused by name
-        _ (when *ci*
-            (let [tr (some #(when (= (first %) 'llvm/triple) (second %)) forms)]
-              (when (and tr (not (re-matches #"x86_64-.*" tr)))
-                (when-let [why (or (some #(when (and (= 'llvm/declare (first %)) (re-matches #"llvm\.va_(start|copy).*" (gname-str (second %))))
-                                            (gname-str (second %)))
-                                         forms)
-                                   (some #(when (and (seq? %) (= 'va_arg (first %))) "the va_arg instruction") (tree-seq coll? seq forms))
-                                   (some #(when (and (= 'llvm/type (first %)) (= "%struct.__va_list" (str (second %)))) "its va_list type") forms))]
-                  (refuse :target "a va_list of " tr " (" why "): ci's is x86-64's")))))
+        ;; another target's va_list, refused by name (foreign-va-list, both roads')
+        _ (when *ci* (when-let [why (foreign-va-list forms)] (refuse :target why)))
         special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"}
         globals (into {} (for [f forms
                                :when (#{'llvm/global 'llvm/declare 'llvm/define 'llvm/alias} (first f))
@@ -2501,10 +2620,17 @@
                           ;; took 8; since queue 522 ci's takes 16 as the IR's, and a store writes the IR's 10: the store above)
                           f80g (and *ci* (= t 'x86_fp80))
                           ct (if f80g (slot-union t) (ctype t))
-                          nat (if (:align o) (try (second (size-align t)) (catch Exception _ 1)) 1)
+                          ;; (a type of no size here, an external opaque one's: its `align` as it stands)
+                          sized? (some? (try (size-align t) (catch Exception _ nil)))
+                          al (if sized? (when (or (:align o) (some? init)) (global-align t (:align o) (some? init))) (:align o))
+                          own (cond (not sized?) 1 ; what C gives it unasked; an external's size raises nothing
+                                    (some? init) (builder-align t ct (:thread-local o))
+                                    :else (second (size-align t)))
                           m (merge (linkage-meta o (:asm info))
                                    {:tag ct}
-                                   (when (and (:align o) (> (long (:align o)) (long nat))) {:c/alignas (:align o)})
+                                   ;; (LOWER_ALIGN_MUTANT=size: a smaller one than the builder's left unsaid)
+                                   (when (and al (if (= "size" (System/getenv "LOWER_ALIGN_MUTANT")) (> (long al) (long own)) (not= (long al) (long own))))
+                                     {:c/alignas al})
                                    (when (:thread-local o) {:thread_local true}))]
                       (when (:section o) (when-not (#{"llvm.metadata"} (:section o)) nil))
                       [(list 'c/var (with-meta (:c info) (if (nil? init) (assoc (dissoc m :static) :extern true) (dissoc m :c/decl-attrs))))

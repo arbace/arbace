@@ -34,6 +34,8 @@
          H0 [Q0 0 16 :zero] H1 [Q1 0 16 :zero] H2 [Q2 0 16 :zero] H3 [Q3 0 16 :zero] H4 [Q4 0 16 :zero] H5 [Q5 0 16 :zero] H6 [Q6 0 16 :zero] H7 [Q7 0 16 :zero] H8 [Q8 0 16 :zero] H9 [Q9 0 16 :zero] H10 [Q10 0 16 :zero] H11 [Q11 0 16 :zero] H12 [Q12 0 16 :zero] H13 [Q13 0 16 :zero] H14 [Q14 0 16 :zero] H15 [Q15 0 16 :zero]
          H16 [Q16 0 16 :zero] H17 [Q17 0 16 :zero] H18 [Q18 0 16 :zero] H19 [Q19 0 16 :zero] H20 [Q20 0 16 :zero] H21 [Q21 0 16 :zero] H22 [Q22 0 16 :zero] H23 [Q23 0 16 :zero] H24 [Q24 0 16 :zero] H25 [Q25 0 16 :zero] H26 [Q26 0 16 :zero] H27 [Q27 0 16 :zero] H28 [Q28 0 16 :zero] H29 [Q29 0 16 :zero] H30 [Q30 0 16 :zero] H31 [Q31 0 16 :zero]}
  :calls {:stack SP}
+ ;; the Q registers by number: a register list's (§47.14), its first register a number
+ :arrays {QV [Q0 Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 Q14 Q15 Q16 Q17 Q18 Q19 Q20 Q21 Q22 Q23 Q24 Q25 Q26 Q27 Q28 Q29 Q30 Q31]}
  ;; floats: FPCR as Linux starts a program, 0, known where nothing writes it (MSR, or a handler through its frame), a cell where
  ;; something does, the state holding it only there (:apart, crs23-fpcr-1223); FPSR's exceptions accrue,
  ;; underflow detected before rounding (the Arm ARM's FPRound: tininess before rounding; x86's and RISC-V's after)
@@ -487,6 +489,58 @@
                                    (c8 y 40 0xa541927e 0x4f6f520d 0x9edea41a 0x38513ec5 0x70a27d8a 0xe144fb14 0xc76580d9 0x8b277743))
                           (xor u64 (c8 y 48 0x13a29877 0x274530ee 0x4e8a61dc 0x9d14c3b8 0x3fc5f181 0x7f8be302 0xff17c604 0xfbc3faf9)
                                    (c8 y 56 0xf26b8303 0xe13b70f7 0xc79a971f 0x8ad958cf 0x105ec76f 0x20bd8ede 0x417b1dbc 0x82f63b78))))
+  ;; ---- arm64-lists-1225's families. A lane widened by an immediate (sshll, ushll, shll: the 2W-bit lane F of the lane and K); ushl and
+  ;; sshl of a lane by the signed low byte of Y's (left below the width, else 0; right by 1 to the width, beyond it 0 or the sign); the
+  ;; rev forms of 16-bit lanes in a word and of 16- and 32-bit lanes in a D; fsqrt of a float lane
+  (v-widei s f W a b j) (shl u64 (and u64 (f W (vl a W j) b) (vm (mul u32 2 W))) (mul u32 j (mul u32 2 W)))
+  (vwidei f W C a k) (join (q-each C v-widei 0 f W (shr u64 a 32) k) (q-each C v-widei 0 f W a k))
+  (i-sshl W x k) (shl u64 (vsx W x) k)
+  (e-ushl W x y) (if (lt i64 (cv i8 y) 0) (if (lt i64 (cv i8 y) (sub i64 0 W)) 0 (shr u64 (shr u64 x 1) (sub u64 (sub u64 0 (cv i8 y)) 1)))
+                     (if (lt i64 (cv i8 y) W) (shl u64 x (cv i8 y)) 0))
+  (e-sshl W x y) (if (lt i64 (cv i8 y) 0)
+                   (if (lt i64 (cv i8 y) (sub i64 0 W)) (shr i64 (vsx W x) 63) (shr i64 (shr i64 (vsx W x) 1) (sub u64 (sub u64 0 (cv i8 y)) 1)))
+                   (if (lt i64 (cv i8 y) W) (shl u64 x (cv i8 y)) 0))
+  (r16 x) (rev16 u64 x)
+  (r32h x) (swap u64 x 16 0x0000FFFF0000FFFF)
+  (r64h x) (swap u64 (swap u64 x 16 0x0000FFFF0000FFFF) 32 0x00000000FFFFFFFF)
+  (r64w x) (swap u64 x 32 0x00000000FFFFFFFF)
+  (fv-sqrt s F U a b) (case s 0 (if (nan? F a) (quiet U a) (dn F U (round (fpm) (fsqrt F a)))) 1 (exc (round (fpm) (fsqrt F a))))
+  ;; fcmle and fcmlt as fcmge and fcmgt turned round (the comparisons with 0: B 0)
+  (fv-le s F U a b) (fv-ge s F U b a)
+  (fv-lt s F U a b) (fv-gt s F U b a)
+  ;; the register lists (§47.14): T the first register's number, QV the Q registers by number, the K-th after T wrapping at 31; a D list's
+  ;; registers the low halves. An access of a list of N by elements of W: register R's lane G memory's element N G + R, the chunks of L
+  ;; lanes A0 to A3 (ldn); memory's element E register E mod N's lane E / N (stn); H a half's first lane, C its lanes
+  (qi t k) (and u32 (add u32 t k) 31)
+  (qv t k) (nth QV (qi t k))
+  (ch k a0 a1 a2 a3) (case k 0 a0 1 a1 2 a2 3 a3)
+  (lg N r L W a0 a1 a2 a3 g h) (shl u64 (lane-get (ch (div u32 (add u32 (mul u32 N g) r) L) a0 a1 a2 a3) W (vm W) (rem u32 (add u32 (mul u32 N g) r) L))
+                                     (mul u32 (sub u32 g h) W))
+  (lg2 N r L W a0 a1 a2 a3 g h) (or u64 (lg N r L W a0 a1 a2 a3 g h) (lg N r L W a0 a1 a2 a3 (add u32 g 1) h))
+  (lg4 N r L W a0 a1 a2 a3 g h) (or u64 (lg2 N r L W a0 a1 a2 a3 g h) (lg2 N r L W a0 a1 a2 a3 (add u32 g 2) h))
+  (lg8 N r L W a0 a1 a2 a3 g h) (or u64 (lg4 N r L W a0 a1 a2 a3 g h) (lg4 N r L W a0 a1 a2 a3 (add u32 g 4) h))
+  (lgh C N r L W a0 a1 a2 a3 h) (case C 1 (lg N r L W a0 a1 a2 a3 h h) 2 (lg2 N r L W a0 a1 a2 a3 h h) 4 (lg4 N r L W a0 a1 a2 a3 h h)
+                                         8 (lg8 N r L W a0 a1 a2 a3 h h))
+  (ldn Q C N r W a0 a1 a2 a3) (case Q 0 (join 0 (lgh C N r C W a0 a1 a2 a3 0))
+                                       1 (join (lgh C N r (mul u32 2 C) W a0 a1 a2 a3 C) (lgh C N r (mul u32 2 C) W a0 a1 a2 a3 0)))
+  (se N t k L W g h) (shl u64 (lane-get (qv t (rem u32 (add u32 (mul u32 k L) g) N)) W (vm W) (div u32 (add u32 (mul u32 k L) g) N)) (mul u32 (sub u32 g h) W))
+  (se2 N t k L W g h) (or u64 (se N t k L W g h) (se N t k L W (add u32 g 1) h))
+  (se4 N t k L W g h) (or u64 (se2 N t k L W g h) (se2 N t k L W (add u32 g 2) h))
+  (se8 N t k L W g h) (or u64 (se4 N t k L W g h) (se4 N t k L W (add u32 g 4) h))
+  (seh C N t k L W h) (case C 1 (se N t k L W h h) 2 (se2 N t k L W h h) 4 (se4 N t k L W h h) 8 (se8 N t k L W h h))
+  (stc Q C N t k W) (case Q 0 (seh C N t k C W 0) 1 (join (seh C N t k (mul u32 2 C) W C) (seh C N t k (mul u32 2 C) W 0)))
+  ;; a list's chunk K loaded, a D's or a Q's (Q 0 or 1, B the address), and stored
+  (ldk Q b k) (case Q 0 (join 0 (ld u64 (add u64 b (mul u64 k 8)))) 1 (ld u128 (add u64 b (mul u64 k 16))))
+  (stk Q b k v) (case Q 0 (st u64 (add u64 b (mul u64 k 8)) v) 1 (st u128 (add u64 b (mul u64 k 16)) v))
+  (stq Q t k) (case Q 0 (lo (qv t k)) 1 (qv t k))
+  ;; tbl and tbx of a list of 2, 3 or 4: byte V below 16 K the table's, else O (tbx: Rd's byte; tbl: 0)
+  (tl t k v) (lane-get (qv t k) 8 0xff (cv u32 (and u64 v 15)))
+  (tb2 t v o) (if (lt u64 v 16) (tl t 0 v) (if (lt u64 v 32) (tl t 1 v) o))
+  (tb3 t v o) (if (lt u64 v 16) (tl t 0 v) (if (lt u64 v 32) (tl t 1 v) (if (lt u64 v 48) (tl t 2 v) o)))
+  (tb4 t v o) (if (lt u64 v 16) (tl t 0 v) (if (lt u64 v 32) (tl t 1 v) (if (lt u64 v 48) (tl t 2 v) (if (lt u64 v 64) (tl t 3 v) o))))
+  (tbk f t q x k) (shl u64 (f t (and u64 (shr u64 x k) 0xff) (and u64 (shr u64 q k) 0xff)) k)
+  (tbn f t q x) (or u64 (or u64 (or u64 (tbk f t q x 0) (tbk f t q x 8)) (or u64 (tbk f t q x 16) (tbk f t q x 24)))
+                        (or u64 (or u64 (tbk f t q x 32) (tbk f t q x 40)) (or u64 (tbk f t q x 48) (tbk f t q x 56))))
  }
 
  :rows
@@ -1363,6 +1417,163 @@
   (rows [T n] {"STPSpre" [u32 4] "STPDpre" [u64 8]} [w v x b k] (sp-base b)
         (let p (add u64 b (mul u64 k n))) (st T p v) (st T (add u64 p n) x) (set w p))
   (rows [T n] {"STPSpost" [u32 4] "STPDpost" [u64 8]} [w v x b k] (sp-base b) (st T b v) (st T (add u64 b n) x) (set w (add u64 b (mul u64 k n))))
+  ;; ---- arm64-lists-1225: the families of llc 23.1.5's opcodes at -O3 without a row (§47.14), in every arrangement. not; rev16, rev32
+  ;; and rev64 of the lanes their names give
+  (row ["NOTv8i8"] [d n] (set d (not u64 n)))
+  (row ["NOTv16i8"] [d n] (set d (join (not u64 (hi n)) (not u64 (lo n)))))
+  (rows [f] {"REV16v8i8" [r16] "REV32v4i16" [r32h] "REV64v2i32" [r64w]} [d n] (set d (f n)))
+  (rows [f] {"REV16v16i8" [r16] "REV32v8i16" [r32h] "REV64v8i16" [r64h] "REV64v4i32" [r64w] "REV64v16i8" [rev64]} [d n]
+        (set d (join (f (hi n)) (f (lo n)))))
+  ;; sshll and ushll by an immediate, shll by the lane's width; the 2 forms of Rn's upper half
+  (rows [f W C] {"SSHLLv4i16_shift" [i-sshl 16 2]} [d n k]
+        (set d (vwidei f W C n k)))
+  (rows [f W C] {"SSHLLv8i16_shift" [i-sshl 16 2] "SSHLLv4i32_shift" [i-sshl 32 1] "USHLLv4i32_shift" [i-shl 32 1]} [d n k]
+        (set d (vwidei f W C (hi n) k)))
+  (rows [W C] {"SHLLv8i8" [8 4] "SHLLv4i16" [16 2] "SHLLv2i32" [32 1]} [d n] (set d (vwidei i-shl W C n W)))
+  (rows [W C] {"SHLLv16i8" [8 4] "SHLLv8i16" [16 2] "SHLLv4i32" [32 1]} [d n] (set d (vwidei i-shl W C (hi n) W)))
+  ;; ushl and sshl by register
+  (rows [f W C] {"USHLv8i8" [e-ushl 8 8] "USHLv4i16" [e-ushl 16 4] "USHLv2i32" [e-ushl 32 2] "SSHLv8i8" [e-sshl 8 8]
+                 "SSHLv4i16" [e-sshl 16 4] "SSHLv2i32" [e-sshl 32 2]} [d n m]
+        (set d (q-each C v-two 0 f W n m)))
+  (rows [f W C] {"USHLv16i8" [e-ushl 8 8] "USHLv8i16" [e-ushl 16 4] "USHLv4i32" [e-ushl 32 2] "SSHLv16i8" [e-sshl 8 8]
+                 "SSHLv8i16" [e-sshl 16 4] "SSHLv4i32" [e-sshl 32 2]} [d n m]
+        (set d (vq v-two f W C n m)))
+  ;; bic and orr of an immediate, the byte K shifted left by S in each lane of W; bif and bit of a D
+  (rows [W] {"BICv2i32" [32] "BICv4i16" [16]} [x q k s] (set x (and u64 q (not u64 (q-bc W (shl u64 k s))))))
+  (rows [W] {"BICv4i32" [32] "BICv8i16" [16]} [x q k s] (set x (join (and u64 (hi q) (not u64 (q-bc W (shl u64 k s)))) (and u64 (lo q) (not u64 (q-bc W (shl u64 k s)))))))
+  (rows [W] {"ORRv2i32" [32] "ORRv4i16" [16]} [x q k s] (set x (or u64 q (q-bc W (shl u64 k s)))))
+  (rows [W] {"ORRv4i32" [32] "ORRv8i16" [16]} [x q k s] (set x (join (or u64 (hi q) (q-bc W (shl u64 k s))) (or u64 (lo q) (q-bc W (shl u64 k s))))))
+  (row ["BIFv8i8"] [x q n m] (set x (xor u64 q (and u64 (xor u64 q n) (not u64 m)))))
+  (row ["BITv8i8"] [x q n m] (set x (xor u64 q (and u64 (xor u64 q n) m))))
+  ;; mul, mla and mls by element: Rm's lane I in every lane
+  (rows [f W C M] {"MULv4i16_indexed" [e-mul 16 4 0xffff] "MULv2i32_indexed" [e-mul 32 2 0xffffffff]} [d n m i]
+        (set d (q-each C v-two 0 f W n (q-bc W (lane-get m W M i)))))
+  (rows [f W C M] {"MULv8i16_indexed" [e-mul 16 4 0xffff] "MULv4i32_indexed" [e-mul 32 2 0xffffffff]} [d n m i]
+        (set d (vq v-two f W C n (join (q-bc W (lane-get m W M i)) (q-bc W (lane-get m W M i))))))
+  (rows [g W C M] {"MLAv4i16_indexed" [e-add 16 4 0xffff] "MLAv2i32_indexed" [e-add 32 2 0xffffffff] "MLSv4i16_indexed" [e-sub 16 4 0xffff]
+                   "MLSv2i32_indexed" [e-sub 32 2 0xffffffff]} [x q n m i]
+        (set x (q-each C v-two 0 g W q (q-each C v-two 0 e-mul W n (q-bc W (lane-get m W M i))))))
+  (rows [g W C M] {"MLAv8i16_indexed" [e-add 16 4 0xffff] "MLAv4i32_indexed" [e-add 32 2 0xffffffff] "MLSv8i16_indexed" [e-sub 16 4 0xffff]
+                   "MLSv4i32_indexed" [e-sub 32 2 0xffffffff]} [x q n m i]
+        (let b (q-bc W (lane-get m W M i))) (set x (vq v-two g W C q (vq v-two e-mul W C n (join b b)))))
+  ;; ld1 and st1 of one lane, and their post-indexed forms: by the element's bytes (Xm the zero register) or by Xm
+  (rows [T W M] {"LD1i16" [u16 16 0xffff] "LD1i32" [u32 32 0xffffffff] "LD1i64" [u64 64 -1]} [d q i b]
+        (sp-base b) (let v (ld T b)) (set d (lane-set q W M i v)))
+  (rows [T W M n] {"LD1i8_POST" [u8 8 0xff 1] "LD1i16_POST" [u16 16 0xffff 2] "LD1i32_POST" [u32 32 0xffffffff 4] "LD1i64_POST" [u64 64 -1 8]} [w d q i b XZR]
+        (sp-base b) (let v (ld T b)) (set d (lane-set q W M i v)) (set w (add u64 b n)))
+  (rows [T W M] {"LD1i8_POST" [u8 8 0xff] "LD1i16_POST" [u16 16 0xffff] "LD1i32_POST" [u32 32 0xffffffff] "LD1i64_POST" [u64 64 -1]} [w d q i b m]
+        (sp-base b) (let v (ld T b)) (set d (lane-set q W M i v)) (set w (add u64 b m)))
+  (rows [T W M] {"ST1i8" [u8 8 0xff] "ST1i16" [u16 16 0xffff] "ST1i32" [u32 32 0xffffffff] "ST1i64" [u64 64 -1]} [v i b]
+        (sp-base b) (st T b (lane-get v W M i)))
+  (rows [T W M n] {"ST1i8_POST" [u8 8 0xff 1] "ST1i16_POST" [u16 16 0xffff 2] "ST1i32_POST" [u32 32 0xffffffff 4] "ST1i64_POST" [u64 64 -1 8]} [w v i b XZR]
+        (sp-base b) (st T b (lane-get v W M i)) (set w (add u64 b n)))
+  (rows [T W M] {"ST1i8_POST" [u8 8 0xff] "ST1i16_POST" [u16 16 0xffff] "ST1i32_POST" [u32 32 0xffffffff] "ST1i64_POST" [u64 64 -1]} [w v i b m]
+        (sp-base b) (st T b (lane-get v W M i)) (set w (add u64 b m)))
+  ;; the H register's loads and stores, as the S register's
+  (row ["LDRHui"] [t b k] (sp-base b) (set t (ld u16 (add u64 b (mul u64 k 2)))))
+  (row ["STRHui"] [v b k] (sp-base b) (st u16 (add u64 b (mul u64 k 2)) v))
+  (row ["LDURHi"] [t b k] (sp-base b) (set t (ld u16 (add u64 b k))))
+  (row ["STURHi"] [v b k] (sp-base b) (st u16 (add u64 b k) v))
+  (row ["LDRHroX"] [t b m e] (sp-base b) (set t (ld u16 (add u64 b (index-x m e 1)))))
+  (row ["LDRHroW"] [t b m e] (sp-base b) (set t (ld u16 (add u64 b (index-w m e 1)))))
+  (row ["STRHroX"] [v b m e] (sp-base b) (st u16 (add u64 b (index-x m e 1)) v))
+  (row ["STRHroW"] [v b m e] (sp-base b) (st u16 (add u64 b (index-w m e 1)) v))
+  (row ["LDRHpre"] [w t b k] (sp-base b) (set t (ld u16 (add u64 b k))) (set w (add u64 b k)))
+  (row ["LDRHpost"] [w t b k] (sp-base b) (set t (ld u16 b)) (set w (add u64 b k)))
+  (row ["STRHpre"] [w v b k] (sp-base b) (st u16 (add u64 b k) v) (set w (add u64 b k)))
+  (row ["STRHpost"] [w v b k] (sp-base b) (st u16 b v) (set w (add u64 b k)))
+  ;; the float comparisons with 0, and fsqrt, lane by lane (§47.6)
+  (rows [f W C] {"FCMEQv2i32rz" [fv-eq 32 2] "FCMGEv2i32rz" [fv-ge 32 2] "FCMGTv2i32rz" [fv-gt 32 2] "FCMLEv2i32rz" [fv-le 32 2]
+                 "FCMLTv2i32rz" [fv-lt 32 2] "FSQRTv2f32" [fv-sqrt 32 2]} [d n]
+        (set d (q-each C f-two 0 f W n 0)) (accrue (q-each C f-two 1 f W n 0)))
+  (rows [f W C] {"FCMEQv4i32rz" [fv-eq 32 2] "FCMGEv4i32rz" [fv-ge 32 2] "FCMGTv4i32rz" [fv-gt 32 2] "FCMLEv4i32rz" [fv-le 32 2]
+                 "FCMLTv4i32rz" [fv-lt 32 2] "FSQRTv4f32" [fv-sqrt 32 2] "FCMEQv2i64rz" [fv-eq 64 1] "FCMGEv2i64rz" [fv-ge 64 1]
+                 "FCMGTv2i64rz" [fv-gt 64 1] "FCMLEv2i64rz" [fv-le 64 1] "FCMLTv2i64rz" [fv-lt 64 1] "FSQRTv2f64" [fv-sqrt 64 1]} [d n]
+        (set d (vq1 f-two f W C n)) (accrue (or u64 (q-each C f-two 1 f W (hi n) 0) (q-each C f-two 1 f W (lo n) 0))))
+  ;; the register lists (§47.14; the decoder's QQ, DD, ... classes: the first register's number). ld1 and st1 of 2, 3 and 4 registers, a
+  ;; chunk each; Q 0 a D's arrangement, 1 a Q's
+  (rows [Q] {"LD1Twov8b" [0] "LD1Twov4h" [0] "LD1Twov2s" [0] "LD1Twov1d" [0] "LD1Twov16b" [1] "LD1Twov8h" [1] "LD1Twov4s" [1] "LD1Twov2d" [1]} [t b]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1)) (set (nth QV (qi t 0)) a0) (set (nth QV (qi t 1)) a1))
+  (rows [Q] {"LD1Threev8b" [0] "LD1Threev4h" [0] "LD1Threev2s" [0] "LD1Threev1d" [0] "LD1Threev16b" [1] "LD1Threev8h" [1] "LD1Threev4s" [1]
+             "LD1Threev2d" [1]} [t b]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1)) (let a2 (ldk Q b 2)) (set (nth QV (qi t 0)) a0) (set (nth QV (qi t 1)) a1) (set (nth QV (qi t 2)) a2))
+  (rows [Q] {"LD1Fourv8b" [0] "LD1Fourv4h" [0] "LD1Fourv2s" [0] "LD1Fourv1d" [0] "LD1Fourv16b" [1] "LD1Fourv8h" [1] "LD1Fourv4s" [1]
+             "LD1Fourv2d" [1]} [t b]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1)) (let a2 (ldk Q b 2)) (let a3 (ldk Q b 3))
+        (set (nth QV (qi t 0)) a0) (set (nth QV (qi t 1)) a1) (set (nth QV (qi t 2)) a2) (set (nth QV (qi t 3)) a3))
+  (rows [Q] {"ST1Twov8b" [0] "ST1Twov4h" [0] "ST1Twov2s" [0] "ST1Twov1d" [0] "ST1Twov16b" [1] "ST1Twov8h" [1] "ST1Twov4s" [1] "ST1Twov2d" [1]} [t b]
+        (sp-base b) (stk Q b 0 (stq Q t 0)) (stk Q b 1 (stq Q t 1)))
+  (rows [Q] {"ST1Threev8b" [0] "ST1Threev4h" [0] "ST1Threev2s" [0] "ST1Threev1d" [0] "ST1Threev16b" [1] "ST1Threev8h" [1] "ST1Threev4s" [1]
+             "ST1Threev2d" [1]} [t b]
+        (sp-base b) (stk Q b 0 (stq Q t 0)) (stk Q b 1 (stq Q t 1)) (stk Q b 2 (stq Q t 2)))
+  (rows [Q] {"ST1Fourv8b" [0] "ST1Fourv4h" [0] "ST1Fourv2s" [0] "ST1Fourv1d" [0] "ST1Fourv16b" [1] "ST1Fourv8h" [1] "ST1Fourv4s" [1]
+             "ST1Fourv2d" [1]} [t b]
+        (sp-base b) (stk Q b 0 (stq Q t 0)) (stk Q b 1 (stq Q t 1)) (stk Q b 2 (stq Q t 2)) (stk Q b 3 (stq Q t 3)))
+  ;; ld2, ld3 and ld4: register R's lane G memory's element N G + R; st2, st3 and st4 the other way
+  (rows [Q C W] {"LD2Twov8b" [0 8 8] "LD2Twov4h" [0 4 16] "LD2Twov2s" [0 2 32] "LD2Twov16b" [1 8 8] "LD2Twov8h" [1 4 16] "LD2Twov4s" [1 2 32]
+                 "LD2Twov2d" [1 1 64]} [t b]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1))
+        (set (nth QV (qi t 0)) (ldn Q C 2 0 W a0 a1 0 0)) (set (nth QV (qi t 1)) (ldn Q C 2 1 W a0 a1 0 0)))
+  (rows [Q C W] {"LD3Threev8b" [0 8 8] "LD3Threev4h" [0 4 16] "LD3Threev2s" [0 2 32] "LD3Threev16b" [1 8 8] "LD3Threev8h" [1 4 16]
+                 "LD3Threev4s" [1 2 32] "LD3Threev2d" [1 1 64]} [t b]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1)) (let a2 (ldk Q b 2))
+        (set (nth QV (qi t 0)) (ldn Q C 3 0 W a0 a1 a2 0)) (set (nth QV (qi t 1)) (ldn Q C 3 1 W a0 a1 a2 0)) (set (nth QV (qi t 2)) (ldn Q C 3 2 W a0 a1 a2 0)))
+  (rows [Q C W] {"LD4Fourv8b" [0 8 8] "LD4Fourv4h" [0 4 16] "LD4Fourv2s" [0 2 32] "LD4Fourv16b" [1 8 8] "LD4Fourv8h" [1 4 16]
+                 "LD4Fourv4s" [1 2 32] "LD4Fourv2d" [1 1 64]} [t b]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1)) (let a2 (ldk Q b 2)) (let a3 (ldk Q b 3))
+        (set (nth QV (qi t 0)) (ldn Q C 4 0 W a0 a1 a2 a3)) (set (nth QV (qi t 1)) (ldn Q C 4 1 W a0 a1 a2 a3)) (set (nth QV (qi t 2)) (ldn Q C 4 2 W a0 a1 a2 a3))
+        (set (nth QV (qi t 3)) (ldn Q C 4 3 W a0 a1 a2 a3)))
+  (rows [Q C W] {"ST2Twov8b" [0 8 8] "ST2Twov4h" [0 4 16] "ST2Twov2s" [0 2 32] "ST2Twov16b" [1 8 8] "ST2Twov8h" [1 4 16] "ST2Twov4s" [1 2 32]
+                 "ST2Twov2d" [1 1 64]} [t b]
+        (sp-base b) (stk Q b 0 (stc Q C 2 t 0 W)) (stk Q b 1 (stc Q C 2 t 1 W)))
+  (rows [Q C W] {"ST3Threev8b" [0 8 8] "ST3Threev4h" [0 4 16] "ST3Threev2s" [0 2 32] "ST3Threev16b" [1 8 8] "ST3Threev8h" [1 4 16]
+                 "ST3Threev4s" [1 2 32] "ST3Threev2d" [1 1 64]} [t b]
+        (sp-base b) (stk Q b 0 (stc Q C 3 t 0 W)) (stk Q b 1 (stc Q C 3 t 1 W)) (stk Q b 2 (stc Q C 3 t 2 W)))
+  (rows [Q C W] {"ST4Fourv8b" [0 8 8] "ST4Fourv4h" [0 4 16] "ST4Fourv2s" [0 2 32] "ST4Fourv16b" [1 8 8] "ST4Fourv8h" [1 4 16]
+                 "ST4Fourv4s" [1 2 32] "ST4Fourv2d" [1 1 64]} [t b]
+        (sp-base b) (stk Q b 0 (stc Q C 4 t 0 W)) (stk Q b 1 (stc Q C 4 t 1 W)) (stk Q b 2 (stc Q C 4 t 2 W)) (stk Q b 3 (stc Q C 4 t 3 W)))
+  ;; their post-indexed forms (llc's ld2 of 4s): by the list's bytes (Xm the zero register) or by Xm
+  (rows [Q C W n] {"LD2Twov8b_POST" [0 8 8 16] "LD2Twov4h_POST" [0 4 16 16] "LD2Twov2s_POST" [0 2 32 16] "LD2Twov16b_POST" [1 8 8 32]
+                   "LD2Twov8h_POST" [1 4 16 32] "LD2Twov4s_POST" [1 2 32 32] "LD2Twov2d_POST" [1 1 64 32]} [w t b XZR]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1))
+        (set (nth QV (qi t 0)) (ldn Q C 2 0 W a0 a1 0 0)) (set (nth QV (qi t 1)) (ldn Q C 2 1 W a0 a1 0 0)) (set w (add u64 b n)))
+  (rows [Q C W] {"LD2Twov8b_POST" [0 8 8] "LD2Twov4h_POST" [0 4 16] "LD2Twov2s_POST" [0 2 32] "LD2Twov16b_POST" [1 8 8] "LD2Twov8h_POST" [1 4 16]
+                 "LD2Twov4s_POST" [1 2 32] "LD2Twov2d_POST" [1 1 64]} [w t b m]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1))
+        (set (nth QV (qi t 0)) (ldn Q C 2 0 W a0 a1 0 0)) (set (nth QV (qi t 1)) (ldn Q C 2 1 W a0 a1 0 0)) (set w (add u64 b m)))
+  (rows [Q C W n] {"LD4Fourv8b_POST" [0 8 8 32] "LD4Fourv4h_POST" [0 4 16 32] "LD4Fourv2s_POST" [0 2 32 32] "LD4Fourv16b_POST" [1 8 8 64]
+                   "LD4Fourv8h_POST" [1 4 16 64] "LD4Fourv4s_POST" [1 2 32 64] "LD4Fourv2d_POST" [1 1 64 64]} [w t b XZR]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1)) (let a2 (ldk Q b 2)) (let a3 (ldk Q b 3))
+        (set (nth QV (qi t 0)) (ldn Q C 4 0 W a0 a1 a2 a3)) (set (nth QV (qi t 1)) (ldn Q C 4 1 W a0 a1 a2 a3)) (set (nth QV (qi t 2)) (ldn Q C 4 2 W a0 a1 a2 a3))
+        (set (nth QV (qi t 3)) (ldn Q C 4 3 W a0 a1 a2 a3)) (set w (add u64 b n)))
+  (rows [Q C W] {"LD4Fourv8b_POST" [0 8 8] "LD4Fourv4h_POST" [0 4 16] "LD4Fourv2s_POST" [0 2 32] "LD4Fourv16b_POST" [1 8 8] "LD4Fourv8h_POST" [1 4 16]
+                 "LD4Fourv4s_POST" [1 2 32] "LD4Fourv2d_POST" [1 1 64]} [w t b m]
+        (sp-base b) (let a0 (ldk Q b 0)) (let a1 (ldk Q b 1)) (let a2 (ldk Q b 2)) (let a3 (ldk Q b 3))
+        (set (nth QV (qi t 0)) (ldn Q C 4 0 W a0 a1 a2 a3)) (set (nth QV (qi t 1)) (ldn Q C 4 1 W a0 a1 a2 a3)) (set (nth QV (qi t 2)) (ldn Q C 4 2 W a0 a1 a2 a3))
+        (set (nth QV (qi t 3)) (ldn Q C 4 3 W a0 a1 a2 a3)) (set w (add u64 b m)))
+  (rows [Q C W n] {"ST2Twov8b_POST" [0 8 8 16] "ST2Twov4h_POST" [0 4 16 16] "ST2Twov2s_POST" [0 2 32 16] "ST2Twov16b_POST" [1 8 8 32]
+                   "ST2Twov8h_POST" [1 4 16 32] "ST2Twov4s_POST" [1 2 32 32] "ST2Twov2d_POST" [1 1 64 32]} [w t b XZR]
+        (sp-base b) (stk Q b 0 (stc Q C 2 t 0 W)) (stk Q b 1 (stc Q C 2 t 1 W)) (set w (add u64 b n)))
+  (rows [Q C W] {"ST2Twov8b_POST" [0 8 8] "ST2Twov4h_POST" [0 4 16] "ST2Twov2s_POST" [0 2 32] "ST2Twov16b_POST" [1 8 8] "ST2Twov8h_POST" [1 4 16]
+                 "ST2Twov4s_POST" [1 2 32] "ST2Twov2d_POST" [1 1 64]} [w t b m]
+        (sp-base b) (stk Q b 0 (stc Q C 2 t 0 W)) (stk Q b 1 (stc Q C 2 t 1 W)) (set w (add u64 b m)))
+  (rows [Q C W n] {"ST4Fourv8b_POST" [0 8 8 32] "ST4Fourv4h_POST" [0 4 16 32] "ST4Fourv2s_POST" [0 2 32 32] "ST4Fourv16b_POST" [1 8 8 64]
+                   "ST4Fourv8h_POST" [1 4 16 64] "ST4Fourv4s_POST" [1 2 32 64] "ST4Fourv2d_POST" [1 1 64 64]} [w t b XZR]
+        (sp-base b) (stk Q b 0 (stc Q C 4 t 0 W)) (stk Q b 1 (stc Q C 4 t 1 W)) (stk Q b 2 (stc Q C 4 t 2 W)) (stk Q b 3 (stc Q C 4 t 3 W))
+        (set w (add u64 b n)))
+  (rows [Q C W] {"ST4Fourv8b_POST" [0 8 8] "ST4Fourv4h_POST" [0 4 16] "ST4Fourv2s_POST" [0 2 32] "ST4Fourv16b_POST" [1 8 8] "ST4Fourv8h_POST" [1 4 16]
+                 "ST4Fourv4s_POST" [1 2 32] "ST4Fourv2d_POST" [1 1 64]} [w t b m]
+        (sp-base b) (stk Q b 0 (stc Q C 4 t 0 W)) (stk Q b 1 (stc Q C 4 t 1 W)) (stk Q b 2 (stc Q C 4 t 2 W)) (stk Q b 3 (stc Q C 4 t 3 W))
+        (set w (add u64 b m)))
+  ;; the packs' own (musl's libc.a and libgcc.a, §47.14): ushr and sshr of a D by 1 to 64, add and sub of D
+  (rows [f] {"USHRd" [i-ushr] "SSHRd" [i-sshr]} [d n k] (set d (f 64 n k)))
+  (row ["ADDv1i64"] [d n m] (set d (add u64 n m)))
+  (row ["SUBv1i64"] [d n m] (set d (sub u64 n m)))
+  ;; tbl and tbx of 2, 3 and 4 registers
+  (rows [f] {"TBLv8i8Two" [tb2] "TBLv8i8Three" [tb3] "TBLv8i8Four" [tb4]} [d t i] (set d (tbn f t 0 i)))
+  (rows [f] {"TBLv16i8Two" [tb2] "TBLv16i8Three" [tb3] "TBLv16i8Four" [tb4]} [d t i] (set d (join (tbn f t 0 (hi i)) (tbn f t 0 (lo i)))))
+  (rows [f] {"TBXv8i8Two" [tb2] "TBXv8i8Three" [tb3] "TBXv8i8Four" [tb4]} [x q t i] (set x (tbn f t q i)))
+  (rows [f] {"TBXv16i8Two" [tb2] "TBXv16i8Three" [tb3] "TBXv16i8Four" [tb4]} [x q t i] (set x (join (tbn f t (hi q) (hi i)) (tbn f t (lo q) (lo i)))))
 
   ;; FPSR (CRS23 crs23-fpsr, amending A8-B23): its exceptions' bits are cells, read and written whole; its other bits read 0, a write of them lost
   (row ["MRS"] [d 55841] (set d (fpsr)))

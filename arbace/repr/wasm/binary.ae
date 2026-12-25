@@ -438,8 +438,9 @@
 
 (defn- data-flags ^long [m] (if (:passive m) 1 (if (zero? (long (get-in m [:active :memory]))) 0 2)))
 
-;; the name section (the spec's appendix, its subsections 0 module, 1 functions, 2 locals): decoded when its canonical
-;; encoding is the original's (else kept as raw bytes)
+;; the name section (the spec's appendix, its subsections 0 module, 1 functions, 2 locals; and the extended name section's 7
+;; globals and 9 data segments, which LLVM's wasm-ld writes: wasm-clang-1225): decoded when its canonical encoding is the
+;; original's (else kept as raw bytes)
 (declare encode-names names-of kind-of widths-of)
 
 (defn- decode-names [^bytes payload]
@@ -448,19 +449,20 @@
           subs (loop [out [] last -1]
                  (if (neg? (peek8 r)) out
                    (let [id (u8 r) n (u32 r) e (+ (pos r) n)]
-                     (when (or (<= id last) (> id 2) (> e (end r))) (throw (ex-info "names" {})))
+                     (when (or (<= id last) (not (#{0 1 2 7 9} id)) (> e (end r))) (throw (ex-info "names" {})))
                      (let [saved (end r)]
                        (set-end! r e)
                        (let [v (case id
                                  0 (wname r)
                                  1 (vec-of r (fn [r] [(u32 r) (wname r)]))
-                                 2 (vec-of r (fn [r] [(u32 r) (vec-of r (fn [r] [(u32 r) (wname r)]))])))]
+                                 2 (vec-of r (fn [r] [(u32 r) (vec-of r (fn [r] [(u32 r) (wname r)]))]))
+                                 (7 9) (vec-of r (fn [r] [(u32 r) (wname r)])))]
                          (when-not (= (pos r) e) (throw (ex-info "names" {})))
                          (set-end! r saved)
                          (recur (conj out [id v]) id))))))
           _ (when (some (fn [[_ v]] (and (vector? v) (empty? v))) subs) (throw (ex-info "names" {})))
           m (into {} subs)
-          names {:module (m 0) :funcs (m 1) :locals (m 2)}
+          names (cond-> {:module (m 0) :funcs (m 1) :locals (m 2)} (m 7) (assoc :globals (m 7)) (m 9) (assoc :datas (m 9)))
           ws (widths-of r)]
       (when (java.util.Arrays/equals payload ^bytes (encode-names names (contains? m 0) ws))
         [names ws]))
@@ -564,9 +566,11 @@
   ([cmp m] (apply array-map (mapcat identity (sort-by key cmp m)))))
 
 (defn- apply-names
-  "The items with the name section's names on the functions (imported and defined): :name, :local-names."
-  [items {:keys [funcs locals]}]
-  (let [fnames (into {} funcs) lnames (into {} (map (fn [[i ls]] [i (ordered-map (into {} ls))]) locals))]
+  "The items with the name section's names on the functions (imported and defined): :name, :local-names; on the globals
+  (imported and defined) and the data segments: :name."
+  [items {:keys [funcs locals globals datas]}]
+  (let [fnames (into {} funcs) lnames (into {} (map (fn [[i ls]] [i (ordered-map (into {} ls))]) locals))
+        gnames (into {} globals) dnames (into {} datas)]
     (mapv (fn [it]
             (cond
               (and (seq? it) (= 'wasm/func (first it)))
@@ -577,6 +581,12 @@
               (let [[_ m nm [_ i d]] it
                     d (cond-> d (fnames i) (assoc :name (fnames i)) (lnames i) (assoc :local-names (lnames i)))]
                 (list 'wasm/import m nm (list 'func i d)))
+              (and (seq? it) (= 'wasm/import (first it)) (= 'global (first (nth it 3))) (map? (nth (nth it 3) 2)) (gnames (second (nth it 3))))
+              (let [[_ m nm [_ i d]] it] (list 'wasm/import m nm (list 'global i (assoc d :name (gnames i)))))
+              (and (seq? it) (= 'wasm/global (first it)) (gnames (second it)))
+              (apply list 'wasm/global (second it) (assoc (nth it 2) :name (gnames (second it))) (drop 3 it))
+              (and (seq? it) (= 'wasm/data (first it)) (dnames (second it)))
+              (apply list 'wasm/data (second it) (assoc (nth it 2) :name (dnames (second it))) (drop 3 it))
               :else it))
           items)))
 
@@ -817,13 +827,15 @@
 (defn- wexpr [w xs] (winstrs w xs) (w8 w 0x0b))
 
 (defn encode-names
-  "The name section's payload of {:module :funcs :locals} (subsection 0 written when `module?`), its LEB128s of the widths
-  `ws` ({width [ordinal ...]}, the ordinals the payload's own)."
-  ^bytes [{:keys [module funcs locals]} module? ws]
+  "The name section's payload of {:module :funcs :locals :globals :datas} (subsection 0 written when `module?`), its LEB128s of
+  the widths `ws` ({width [ordinal ...]}, the ordinals the payload's own)."
+  ^bytes [{:keys [module funcs locals globals datas]} module? ws]
   (let [w (writer {:widths ws})]
     (when module? (write-section w 0 #(wname! % module)))
     (when (some? funcs) (write-section w 1 (fn [s] (wvec s funcs (fn [s [i n]] (wuleb s i) (wname! s n))))))
     (when (some? locals) (write-section w 2 (fn [s] (wvec s locals (fn [s [i ls]] (wuleb s i) (wvec s ls (fn [s [j n]] (wuleb s j) (wname! s n))))))))
+    (when (some? globals) (write-section w 7 (fn [s] (wvec s globals (fn [s [i n]] (wuleb s i) (wname! s n))))))
+    (when (some? datas) (write-section w 9 (fn [s] (wvec s datas (fn [s [i n]] (wuleb s i) (wname! s n))))))
     (.toByteArray (out w))))
 
 (defn- kind-of [it] (when (seq? it) (first it)))
@@ -843,8 +855,8 @@
   (sort-by key m))
 
 (defn- names-of
-  "The name section's {:module :funcs :locals} from the items' :name and :local-names (nil parts absent), each function's local
-  names in index order (index-order)."
+  "The name section's {:module :funcs :locals :globals :datas} from the items' :name and :local-names (nil parts absent), each
+  function's local names in index order (index-order)."
   [items module]
   (let [fs (for [it items
                  :let [k (kind-of it)
@@ -854,8 +866,16 @@
              [i m])
         fs (sort-by first fs)
         funcs (vec (for [[i m] fs :when (:name m)] [i (:name m)]))
-        locals (vec (for [[i m] fs :when (:local-names m)] [i (vec (index-order (:local-names m)))]))]
-    {:module module :funcs (when (seq funcs) funcs) :locals (when (seq locals) locals)}))
+        locals (vec (for [[i m] fs :when (:local-names m)] [i (vec (index-order (:local-names m)))]))
+        named (fn [kind sub] (vec (sort-by first (for [it items
+                                                       :let [k (kind-of it)
+                                                             [i m] (cond (= k kind) [(second it) (nth it 2)]
+                                                                         (and (= k 'wasm/import) (= sub (first (nth it 3)))) [(second (nth it 3)) (nth (nth it 3) 2)])]
+                                                       :when (and (map? m) (:name m))]
+                                                   [i (:name m)]))))
+        globals (named 'wasm/global 'global) datas (named 'wasm/data nil)]
+    (cond-> {:module module :funcs (when (seq funcs) funcs) :locals (when (seq locals) locals)}
+      (seq globals) (assoc :globals globals) (seq datas) (assoc :datas datas))))
 
 (defn- write-section [w id f]
   (w8 w id)

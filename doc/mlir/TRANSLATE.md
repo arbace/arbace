@@ -120,7 +120,7 @@ When a construct is not ported, the translation refuses with no verdict. Each re
 
 Q2 removed the classes `:data-layout`, `:debug-info`, `:folding` and `:intrinsics`: what they held is ported, and no row is left
 in them. `:llvm-constructs` stays, with no row, for what the port still refuses in the llvm dialect (an intrinsic op with a
-builder of its own not ported, a target intrinsic outside the table, the folding of vectors and floats, functions in a program
+builder of its own not ported, a target intrinsic outside the table, the folding of vectors and of floats' NaNs, functions in a program
 address space other than 0, and the like): a new section that meets one is classed, not lost.
 
 The alternative was to print what is translated and let FileCheck fail. That would mix "wrong" with "not done" and hide real
@@ -231,11 +231,20 @@ IRBuilder<TargetFolder>, as LLVM folds:
 - The binary operators: `ConstantFoldBinaryInstruction`'s identities, poison, absorbers and commuting. add, sub and xor
   (`isDesirableBinOp`) of a constant expression become a constant expression; `ConstantFoldBinaryOpOperands` drops its flags, and
   `SymbolicallyEvaluateBinop` folds the difference of two offsets from one global. The other operators keep the instruction.
-- Refused: vector GEPs, `and` with a constant expression (its known bits), a GEP index cast that is not a ConstantInt.
+- The float operators and casts of scalar constants (mlir-ops-1225; `arbace.mlir.llvm.ir`'s fold-fp-binop, fold-fneg, fold-fcmp,
+  fold-fp-cast): fadd, fsub, fmul, fdiv and frem (APFloat's mod, exact) to nearest, ties to even; fneg the sign flipped; fcmp by
+  IEEE's order, unordered with a NaN; fpext and fptrunc to nearest; fptosi and fptoui toward zero, poison out of range, for an
+  infinity or a NaN; sitofp and uitofp to nearest; bitcast between an integer and a float of one width. half, bfloat, float,
+  double, x86_fp80 and fp128, by `arbace.kernel.asm.float`'s exact IEEE operations (f16, bf16 and f128 added to its formats).
+- Refused: vector GEPs, `and` with a constant expression (its known bits), a GEP index cast that is not a ConstantInt; the
+  folding of vectors; of ppc_fp128; a float operator or cast of a NaN, or one whose result is a NaN (which NaN APFloat makes,
+  its sign and payload, is not ported).
 
 The oracle is by hand: `test/mlir/translate-fold.mlir` (15 GEPs, 6 operators) and `test/mlir/translate-fold.ll`, the same
 function in LLVM IR. `opt -passes=instsimplify` folds the .ll as the TargetFolder does, and its 21 store and instruction lines equal
-the translation's.
+the translation's. The floats': `test/mlir/translate-fold-fp.{mlir,ll}` (27 stores over the six types), their translation's
+lines in `test/mlir/translate-fold-fp.expected`, each worked by hand from IEEE 754 (the host's opt not yet run on the .ll: the
+oracle tier's); with `*broken*` holding `:fp-folding` (rounding toward zero) three lines differ.
 
 ### The llvm constructs
 

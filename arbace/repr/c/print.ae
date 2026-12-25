@@ -383,9 +383,13 @@
                                 (expr-str (:c/bits mm) 15 nil nil))))]
         [s (join-sp (str d bits) (attrs-str (:c/after-attrs mm)))]))))
 
+(def ^:dynamic *indent* 0)
+
 (defn- members-str [ms indent]
   (let [pad (apply str (repeat (inc indent) "    "))]
     (str/join (map (fn [m]
+                     ;; c-print-macros-1225: a nested struct or union member's own members one level further in (struct-spec reads *indent*)
+                     (binding [*indent* (inc indent)]
                      (str pad
                           (cond
                             (and (seq? m) (= (first m) 'c/static-assert)) ((resolve 'arbace.repr.c.print/static-assert-str) m)
@@ -401,10 +405,8 @@
                             (let [mm (meta m)] (str (join-sp (decl-head (:c/spec mm)) (type-name (vary-meta m dissoc :c/spec :c/after-attrs)) (type-attrs-str (:c/spec mm)) (attrs-str (:c/after-attrs mm))) ";"))
                             :else
                             (let [mm (meta m) [s d] (member-str m nil)] (str (join-sp (decl-head mm) s (type-attrs-str mm) d) ";")))
-                          "\n"))
+                          "\n")))
                    ms))))
-
-(def ^:dynamic *indent* 0)
 
 (defn struct-spec ^String [t]
   (let [m (meta t)
@@ -478,6 +480,40 @@
     (str op " " operand)
     (str op operand)))
 
+;; c-print-macros-1225: member names an invocation's expansion made (the converter's :c/mmacro, :c/dmacro: `v.h` for `v.u.h` under
+;; `#define h u.h`) printed as the invocation, as a literal's :c/amacro; an expansion no invocation spells (:c/unprintable) refused
+;; by name: its text, read again where the #define stands, would expand once more
+
+(defn- unprintable! [x m] (when-let [why (:c/unprintable m)] (fail (str why " (its :lines print, read again, would expand it)") x)))
+
+(defn- peel-member
+  "[base op]: the selection `x` without its last member name, and the operator before that name."
+  [x]
+  (let [h (when (seq? x) (first x))]
+    (cond
+      (= h '->) (if (= 3 (count x)) [(nth x 1) "->"] [(apply list (butlast x)) "->"])
+      (and (symbol? h) (.startsWith (name h) ".-") (= 2 (count x))) [(second x) "."]
+      :else (fail "a member macro's selection" x))))
+
+(defn- member-macro-str
+  "The selection `x` whose last K member names TEXT's expansion made ([K TEXT], its :c/mmacro): the rest, then TEXT."
+  ^String [x [k text]]
+  (loop [b x op nil k (long k)]
+    (if (pos? k)
+      (let [[b2 op2] (peel-member b)] (recur b2 op2 (dec k)))
+      (let [[s p] (expr b)] (str (if (> (long p) 1) (str "(" s ")") s) op text)))))
+
+(defn- path-str
+  "A designation's or an offsetof's path `ds`: each member (SEG j d), the members j to E an invocation's expansion made
+  (`dm`, :c/dmacro's {j [E TEXT]}) as (MACRO j TEXT)."
+  ^String [ds dm seg macro]
+  (loop [j 0 b (StringBuilder.)]
+    (if (< j (count ds))
+      (if-let [[e text] (get dm j)]
+        (recur (inc (long e)) (.append b ^String (macro j text)))
+        (recur (inc j) (.append b ^String (seg j (ds j)))))
+      (str b))))
+
 (defn- designation-str [d]
   (cond
     (keyword? d) (str "." (name d))
@@ -495,8 +531,11 @@
           (cond
             (keyword? x) (recur (+ i 2) (conj out [:el (str "." (name x) " = " (expr-str (els (inc i)) 15 pm (+ off i 1)))]))
             (and (seq? x) (= (first x) 'at))
-            (recur (+ i 2) (conj out [:el (str (apply str (map-indexed (fn [j d] (if (and (seq? d) false) "" (designation-str d))) (rest x)))
-                                               " = " (expr-str (els (inc i)) 15 pm (+ off i 1)))]))
+            (let [xm (meta x) dm (:c/dmacro xm) ds (vec (rest x))]
+              (unprintable! x xm)
+              ;; c-print-macros-1225: designators I to J an invocation's expansion made (:c/dmacro {I [J TEXT]}): `.TEXT`
+              (recur (+ i 2) (conj out [:el (str (path-str ds dm (fn [_ d] (designation-str d)) (fn [_ text] (str "." text)))
+                                                 " = " (expr-str (els (inc i)) 15 pm (+ off i 1)))])))
             (and (seq? x) (= (first x) 'c/embed)) (fail "#embed in an initializer" x)
             (list-directive? x) (recur (inc i) (conj out [:dir x]))
             :else (recur (inc i) (conj out [:el (expr-str x 15 pm (+ off i))]))))
@@ -511,6 +550,8 @@
     (cond
       (and m (:c/macro m)) [(:c/macro m) 0]
       (and m (:c/paren m)) [(str "(" (first (expr (vary-meta x dissoc :c/paren))) ")") 0]
+      (and m (:c/unprintable m)) (unprintable! x m)
+      (and m (:c/mmacro m)) [(member-macro-str x (:c/mmacro m)) 1]
       :else
       (or (literal-text x)
           (cond
@@ -566,8 +607,11 @@
                                                   (drop 2 x)))
                               ")") 0]
                 va-arg [(str "__builtin_va_arg(" (a 1 15) ", " (type-name (nth x 2)) ")") 0]
-                offsetof [(str "__builtin_offsetof(" (type-name (nth x 1)) ", " (name (nth x 2))
-                               (apply str (map (fn [d] (if (keyword? d) (str "." (name d)) (str "[" (expr-str d 16 nil nil) "]"))) (drop 3 x)))
+                ;; c-print-macros-1225: the names I to J of the path TEXT's expansion (:c/dmacro {I [J TEXT]})
+                offsetof [(str "__builtin_offsetof(" (type-name (nth x 1)) ", "
+                               (path-str (vec (drop 2 x)) (:c/dmacro m)
+                                         (fn [j d] (if (keyword? d) (str (when (pos? (long j)) ".") (name d)) (str "[" (expr-str d 16 nil nil) "]")))
+                                         (fn [j text] (str (when (pos? (long j)) ".") text)))
                                ")") 0]
                 types-compatible? [(str "__builtin_types_compatible_p(" (type-name (nth x 1)) ", " (type-name (nth x 2)) ")") 0]
                 convertvector [(str "__builtin_convertvector(" (a 1 15) ", " (type-name (nth x 2)) ")") 0]
@@ -614,7 +658,10 @@
              (when (:inline m) "inline") (when (:noreturn m) "_Noreturn")
              (attrs-str (:c/list-attrs m)))))
 
-(defn- nm-str ^String [x] (if (seq? x) (second x) (name x)))
+(defn- nm-str
+  "A declared name's text, `(W)` for a function's that is a macro's too (:c/paren-name)."
+  ^String [x]
+  (let [s (if (seq? x) (second x) (name x))] (if (:c/paren-name (meta x)) (str "(" s ")") s)))
 
 (defn declarator-str
   "A declared name's [specifiers declarator] from its metadata (its :tag the type)."
@@ -921,6 +968,7 @@
       (loop [fs (seq forms) prev nil]
         (when fs
           (let [f (first fs)]
+            (unprintable! (when (seq? f) (apply list (take 2 f))) (meta f))
             (cond
               ;; CS274 (a): an item the invocation printed before it made (the first form's :c/macro-stmt)
               (:c/macro-part (meta f)) nil

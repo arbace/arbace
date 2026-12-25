@@ -99,7 +99,7 @@
                           not loaded after a call, --regs-no-reload after a step (--regs-mutant-fns F,... any of them in those functions alone),
                           --regs-no-freload the float ones not, --regs-no-step not stored before an operation that is always its step,
                           --regs-no-lend a call given no register of its loop's (it is refused: too few temporaries),
-                          --regs-share two slots in one register, --regs-edge a yield resuming past its loads, --regs-jump a goto
+                          --regs-share two slots in one register, --regs-dead-loads a value nothing reads loaded, --regs-edge a yield resuming past its loads, --regs-jump a goto
                           out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register,
                           --regs-no-leaf and --regs-no-leaf-edge the register only a loop without calls has (it is the arena's top elsewhere)
                           not loaded after a step and after a yield, --regs-retarget-any a value still read made in the variable's register
@@ -877,7 +877,7 @@
   [res f]
   (when-let [[cc] (f)] (swap! *pending* assoc res {:cc cc}) true))
 
-(defn- table-op! [op opts]
+(defn- table-op-emit! [op opts]
   (let [opname (k/op-name op)
         as (or (:attrs opts) {})
         [ocls rcls] (op-sig opts)
@@ -914,6 +914,18 @@
           (when-not (given a) (let-go! h))
           (swap! *pending* dissoc a))
         (finish-op! op)))))
+
+(defn- table-op!
+  "table-op-emit!, but for a frame slot's value nothing reads under the allocator (native-arm64-ordinary-1225): a (void) cast's, a
+  variably modified parameter's bound. It emits nothing: loaded into a temporary, such values make a run of loads that gives one
+  register two slots, which the loader's twoSlots refuses (c-ordinary's events.c, vlamat.c, editdist.c). The control
+  --regs-dead-loads loads them as before."
+  [op opts]
+  (let [as (or (:attrs opts) {}) [res] (nth op 1)]
+    (if (and (regs?) res (dead? res) (= 'place.get (k/op-name op)) (= [:slot] (keys as)) (not (:dead-loads *regs-mutants*))
+             (let [[ocls rcls] (op-sig opts)] (*accepted* (first (kind-of 'place.get ocls rcls as)))))
+      nil
+      (table-op-emit! op opts))))
 
 (defn spill-all!
   "Every held value into its slot, its register freed: before control, a label, a call, a return."
@@ -1371,11 +1383,24 @@
       scf.yield (refuse opname nil "outside the pilot")
       (if (seq rs) (refuse opname nil "regions") (table-or-step! op opts))))))
 
-(defn- argsize
-  "ci's argSize of a variadic argument of class k (an aggregate's mark [:m SIZE]): 8, or the aggregate's size rounded to 8."
-  [k m]
-  ;; emit --va-noround leaves the rounding out (a control: the next argument at the aggregate's end)
-  (if (vector? m) (if (:va-noround *abi-mutants*) (lng (second m)) (bit-and-not (+ (lng (second m)) 7) 7)) 8))
+(def ^:dynamic *va-most* 8) ; an executable's most aligned variadic argument (va-most of its functions' operations), what a pack passed on may hold
+
+(defn va-most
+  "The greatest alignment among the marks of the calls of ops ([:m SIZE ALIGN], [:w ALIGN]), 8 when none has one."
+  ^long [ops]
+  (reduce (fn [n o] (reduce (fn [n m] (max (long n) (long (or (when (vector? m) (nth m (if (= :w (first m)) 1 2) nil)) 8)))) n (:args (:attrs (k/op-opts o))))) 8 ops))
+
+(defn va-layout
+  "The layout of a variadic call's further arguments of the [SIZE ALIGN] xs in the native code, ci's vaPlace (c-va-align-1224; x86-64's
+  psABI 3.5.7): each in slots of 8 bytes, one aligned at 16 bytes or more at the next multiple of it. {:offs their offsets, :size the
+  area's, :align what the area's start is a multiple of}."
+  [xs]
+  (reduce (fn [{:keys [offs size align]} [n al]]
+            (let [al (long (or al 8))
+                  at (if (and (> al 8) (not (:va-unaligned *abi-mutants*))) (* al (quot (+ (long size) (dec al)) al)) (long size))]
+              ;; emit --va-noround leaves the rounding out (a control: the next argument at the aggregate's end)
+              {:offs (conj offs at) :size (+ at (if (:va-noround *abi-mutants*) (long n) (bit-and-not (+ (long n) 7) 7))) :align (max (long align) al)}))
+          {:offs [] :size 0 :align 16} xs))
 
 (defn call-plan
   "A call's arguments as the callee c's frame takes them natively, ci's Call's convention (queue 832, BACKEND-PILOT.md §21):
@@ -1383,9 +1408,9 @@
   integer slot 0, ci's CallSpec.SRet), then each parameter's argument by its kind (an integer or float slot, a wide value
   into the C frame, an aggregate's Size bytes copied into the C frame at its offset: the call's mark [:m SIZE] on an operand
   holding the aggregate's address), and a variadic callee's further arguments written above its frame (ci's writeVarArg: an
-  integer's or a double's 8 bytes, a wide value's limbs, an aggregate's bytes, each at its offset rounded to 8 from the
+  integer's or a double's 8 bytes, a wide value's limbs, an aggregate's bytes, each at its offset of va-layout from the
   area's start). A plan
-  [[KIND SLOT-OR-OFF X VALUE] ...] with :va the varargs area's size, or nil when the call cannot be native (a mark ci's Call
+  [[KIND SLOT-OR-OFF X VALUE] ...] with :va the varargs area's size and :va-align its start's alignment, or nil when the call cannot be native (a mark ci's Call
   reads otherwise: __builtin_va_arg_pack's :pack; a parameter's kind the argument's is not; a wide variadic argument of no
   known type or of more limbs than the area's registers)."
   [c as args ocls]
@@ -1402,33 +1427,39 @@
           (let [fixed (mapv (fn [[a m k] [pk po px]]
                               (cond
                                 (= k :sret) (when (= pk :i) [:sret po sret nil])
-                                (= pk :m) (when (and (vector? m) (= :i k)) [:m po px a])
+                                (= pk :m) (when (and (vector? m) (= :m (first m)) (= :i k)) [:m po px a])
                                 (some? m) nil
                                 (= pk :s) (when (= k (if (:f px) :f :i)) [:s po px a])
                                 (= pk :w) (when (and (= :w k) (contains? *wregs* a)) [:w po px a])
                                 (= pk k) [pk po px a]))
                             xs ps)
                 extra (when (:variadic c) (subvec xs (count ps)))
+                ;; each one's [KIND X VALUE SIZE ALIGN], its place va-layout's
                 vas (reduce (fn [acc [a m k]]
-                              (let [off (:va acc)]
                                 (cond
                                   (nil? acc) nil
-                                  (vector? m) (-> acc (update :plan conj [:vm off (lng (second m)) a]) (update :va + (argsize k m)))
-                                  (#{:i :f} k) (-> acc (update :plan conj [(if (= :i k) :vi :vf) off nil a]) (update :va + 8))
+                                  (and (vector? m) (= :m (first m))) (conj acc [:vm (lng (second m)) a (lng (second m)) (nth m 2 nil)])
+                                  (#{:i :f} k) (conj acc [(if (= :i k) :vi :vf) nil a 8 nil])
                                   ;; a wide one (CR12-P41 (b)): its limbs' words, of a type known (its operation's :ty, its
                                   ;; callee's return's, queue 862) of as many limbs as the area's registers have (queue 862:
                                   ;; CR12-P42 (b)), the caller's area holding it with that count (else the slow path)
                                   (= :w k) (let [t (some-> *wtys* deref (get a) wtype)]
                                              (when (and t (<= (:limbs t) (dec *wstride*)) (contains? *wregs* a))
-                                               (-> acc (update :plan conj [:vw off t a]) (update :va + (* 8 (:limbs t))))))
-                                  :else nil)))
-                            {:plan [] :va 0} extra)]
+                                               (conj acc [:vw t a (* 8 (:limbs t)) (when (vector? m) (second m))])))
+                                  :else nil))
+                            [] extra)
+                {:keys [offs size align]} (va-layout (map #(subvec % 3) vas))
+                vas (when vas {:plan (mapv (fn [[kd x a] off] [kd off x a]) vas offs) :va size})]
+            ;; the caller's own further arguments are copied behind these as they lie (§29.4): in their places when these end at a
+            ;; multiple of the most aligned one's alignment (c-va-align-1224)
+            (when (and pack vas (> (long *va-most*) 8) (pos? (rem (long (:va vas)) (long *va-most*))))
+              (refuse "core.call" nil "__builtin_va_arg_pack() behind " (:va vas) " bytes of arguments, in a program with a variadic argument aligned to " *va-most*))
             (when (and (every? some? fixed) vas (<= (:va vas) (max-aggregate)))
               ;; native-calls-1223's control (emit --plan-swap): the first two integer parameters each given the other's
               ;; register, a plan whose every check passes and whose callee reads the wrong argument
               (let [[i j] (when (:plan-swap *abi-mutants*) (keep-indexed #(when (= :i (first %2)) %1) fixed))
                     fixed (if j (-> fixed (assoc-in [i 3] (get-in fixed [j 3])) (assoc-in [j 3] (get-in fixed [i 3]))) fixed)]
-                {:plan (into fixed (:plan vas)) :va (:va vas) :vn (count extra) :pack-arg pack}))))))))
+                {:plan (into fixed (:plan vas)) :va (:va vas) :va-align (max (long align) (if pack (long *va-most*) 16)) :vn (count extra) :pack-arg pack}))))))))
 
 ;; ci's bit natives (go/arbace/ci/builtins.ae: __builtin_clz, ctz, popcount and parity of 32 and 64 bits, bswap; musl's
 ;; a_ctz_64 and a_clz_64) as expressions of the table's body language, so every ISA's reading takes them (CR12-P57): no
@@ -2235,7 +2266,7 @@
    "--sret-off" :sret-off "--ret-nocopy" :ret-nocopy "--va-skew" :va-skew
    "--icall-first" :icall-first "--ret-step" :ret-step
    "--wide-notop" :wide-notop "--rets-any" :rets-any
-   "--shape-any" :shape-any "--va-noround" :va-noround
+   "--shape-any" :shape-any "--va-noround" :va-noround "--va-unaligned" :va-unaligned "--va-base16" :va-base16
    "--vargs-any" :vargs-any "--sret-skew" :sret-skew
    "--ro-any" :ro-any "--no-wrets" :no-wrets "--range-first" :range-first "--icall-near" :icall-near "--icall-step" :icall-step "--scalar-half" :scalar-half
    "--icall-max8" :icall-max8 "--alias-name" :alias-name "--wret-short" :wret-short
@@ -2274,7 +2305,9 @@
    "--regs-no-freload" :no-freload "--regs-no-step" :no-step
    "--regs-no-leaf" :no-leaf "--regs-no-leaf-edge" :no-leaf-edge "--regs-retarget-any" :retarget-any "--regs-fuse-far" :fuse-far
    ;; unwind-loops-1224: the mapping's lists cut to their first register each (the premise of a row that needs a loop's registers mapped)
-   "--regs-narrow" :narrow})
+   "--regs-narrow" :narrow
+   ;; native-arm64-ordinary-1225: a frame slot's value nothing reads loaded as before (the loader's twoSlots must refuse it)
+   "--regs-dead-loads" :dead-loads})
 (def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs" "--known-out" "--regs-mutant-fns"})
 (def ^:private emit-flags (into switch-flags (mapcat keys) [control-flags abi-flags regs-flags]))
 

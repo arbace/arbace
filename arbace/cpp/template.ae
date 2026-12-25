@@ -5541,6 +5541,32 @@
              n))
         true))))
 
+;; cpp-partial-back-1225 (the checker): [temp.spec.partial.general]/9.2 with [temp.deduct.type]/14: a non-type argument that is a parameter of
+;; the specialization whose type names another one, named by no argument, `template <class T, class U, U v> struct Y<T, v>` of `template <class T,
+;; typename T::foo V> struct Y`: since C++17 the type is deduced from the value, but it is the type of no parameter of the primary template except
+;; a placeholder's. GCC's pedwarn "partial specialization ... is not more specialized than", an error under -pedantic-errors;
+;; template/partial5.C. (Before C++17 the parameter is not deducible, cx-partial-undeducible!.)
+(defn- cx-partial-value-type!
+  [t forms params n]
+  (when-let [h (when (and (sema/checking?) sema/*pedantic-errors* (>= (long sema/*cxx-year*) 17) (not (sema/header-node? n))) sema/*on-refusal*)]
+    (let [tps (vec (:params t)) forms (vec forms)
+          words (fn [x] (set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str x))))
+          pack? (fn [f] (and (seq? f) (= 'pack-expand (first f))))
+          nm (fn [f] (cond (symbol? f) (str f) (and (pack? f) (symbol? (second f))) (str (second f))))
+          named (reduce into #{} (map (comp words pr-str) forms))
+          free (set (remove named (keep #(when (= :type (:kind %)) (not-empty (str (:name %)))) params)))
+          bad (when (and (seq tps) (seq free) (not-any? pack? (butlast forms)))
+                (some (fn [[i f]]
+                        (let [q (get tps i (when (:pack (peek tps)) (peek tps)))
+                              v (when-let [s (nm f)] (first (filter #(and (= :value (:kind %)) (= s (str (:name %)))) params)))]
+                          (and q v (= :value (:kind q)) (not (some #{"auto"} (words (:qt q)))) (some free (words (:qt v))))))
+                      (map-indexed vector forms)))]
+      (when bad
+        (let [at (let [l (:loc n) l (if (:expansionLoc l) (:expansionLoc l) l)] (if (:offset l) {:range {:begin l}} n))]
+          (h (ex-info (str "codegen: partial specialization of '" (:name t) "' is not more specialized than primary template")
+                      {:codegen/refused :template :cx/node at}) n))
+        true))))
+
 (declare partial-match)
 
 (defn- cx-partial-after-instantiation!
@@ -7475,12 +7501,15 @@
     (let [pat (first (filter #(= "FunctionDecl" (:kind %)) (kids k)))
           ns (loop [s fs] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))
           tid (next-id)
-          ps (fn [id] (try (when-let [g (sym-sig (tmpl id))] (unspelled (canonical (:ps g)))) (catch arbace.lang.ExceptionInfo _ nil)))
+          ;; (cx2-friend-decltype-1225: [temp.over.link]/6-7, by position: `f(T t, decltype(t) *)` defined as `f(U u, decltype(u) *)`, `W<T>`
+          ;; as `Z<Y>`, had been two templates, "ambiguous call (2 viable)")
+          sg (fn [id] (when-let [g (tmpl-sig-by-position (tmpl id))]
+                        [(unspelled (canonical g)) (try (tmpl-head-by-position (tmpl id)) (catch arbace.lang.ExceptionInfo _ nil))]))
           _ (swap! *tmpls* assoc tid (cond-> {:id tid :tk :fn :name nm :scope fs :path (:path ns) :params (tparams k) :pattern pat :pos (:_b k) :insts {} :friend-cls a}
                                        constraint (assoc :constraint constraint)))
-          mine (ps tid)
+          mine (sg tid)
           old (when mine
-                (some #(when (and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (:params (tmpl (:id %)))) (count (:params (tmpl tid)))) (= mine (ps (:id %)))) (:id %))
+                (some #(when (and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (:params (tmpl (:id %)))) (count (:params (tmpl tid)))) (= mine (sg (:id %)))) (:id %))
                       (.get ^java.util.HashMap (:names ns) nm)))]
       (if (or old (nil? mine))
         (swap! *tmpls* dissoc tid)
@@ -8310,11 +8339,15 @@
           (if-let [old (some #(when (and (= :tmpl (:e %)) (= :fn (:tk %))
                                          (let [o (tmpl (:id %))]
                                            (and (not (sema/body-of (:pattern o)))
-                                                (= (get-in pat [:type :qualType]) (get-in (:pattern o) [:type :qualType]))
-                                                (= (count (tparams k)) (count (:params o))))))
+                                                (= (count (tparams k)) (count (:params o)))
+                                                (or (= (get-in pat [:type :qualType]) (get-in (:pattern o) [:type :qualType]))
+                                                    ;; (cx2-friend-decltype-1225: its parameters named otherwise, friend-tids!'s comparison)
+                                                    (let [a (friend-tmpl-type fs k) b (when a (tmpl-sig-by-position o))]
+                                                      (and a b (= (unspelled (canonical a)) (unspelled (canonical b))))))
+                                                (= (friend-tmpl-head fs k n) (tmpl-head-by-position o)))))
                                (:id %))
                              (.get ^java.util.HashMap (:names ns) (:name k)))]
-            (do (upd-tmpl! old assoc :pattern pat :params (tparams k) :scope fs :sig nil)
+            (do (upd-tmpl! old assoc :pattern pat :params (tparams k) :scope fs :sig nil :constraint (or (:requiresClause k) (:requiresClause n)))
                 (when (:cls scope) (abi/update-cls! (:cls scope) update :friend-tids (fnil conj #{}) old)))
             (let [tid (next-id)]
               (swap! *tmpls* assoc tid (cond-> {:id tid :tk :fn :name (:name k) :scope fs :path (:path ns) :params (tparams k) :pattern pat
@@ -8460,7 +8493,7 @@
               ;; `template<> const char* __timepunct_cache<char>::_S_timezones[14] = {...};`, never written before)
               ;; (cpp-inline-vars-1224: at its place, not the template's definition's or the instance's)
               (if (sema/checking?)
-                (when-not (some #{[:var vid]} @sema/*order*) (swap! sema/*order* conj [:var vid]))
+                (when-not (some #(= [:var vid] %) @sema/*order*) (swap! sema/*order* conj [:var vid]))
                 (swap! sema/*order* (fn [o] (conj (filterv #(not= [:var vid] %) o) [:var vid])))))
           ;; without an initializer a declaration, not a definition ([temp.expl.spec]/14): defined elsewhere (G5:
           ;; <locale_facets_nonio.h>'s template<> const char* __timepunct_cache<char>::_S_timezones[14];)
@@ -10138,7 +10171,7 @@
           forms (var-text-args n)
           ;; (cpp-indep3: a variable template's partial specialization whose arguments name a parameter nowhere is as a class
           ;; template's, [temp.spec.partial.match]/3: cpp1y/var-templ32.C's `template<typename T> bool V1<int>`, var-templ35.C)
-          _ (when (sema/checking?) (cx-partial-undeducible! t {:params params :forms forms} n))
+          _ (when (sema/checking?) (or (cx-partial-undeducible! t {:params params :forms forms} n) (cx-partial-value-type! t forms params n)))
           args (resolve-args ss t forms true)
           pt {:id pid :params params :args args :node n :constraint (:requiresClause n) :scope (:scope t) :forms forms :tmpl t}]
       ;; (cpp-def3, the checker: a variable template's partial specialization judged as a class template's, [temp.spec.partial]:
@@ -10273,7 +10306,7 @@
         (let [bad (and (not same) (cx-partial-pack-checks! t (:forms pt) n))]
         (when-not (or same bad) (identity-partial-check! t pt n) (cx-partial-nontype-involves! t (:forms pt) params n)
                        (cx-partial-nontype-type-dependent! t (:forms pt) params n)
-                       (cx-partial-after-instantiation! t pt n))
+                       (cx-partial-value-type! t (:forms pt) params n) (cx-partial-after-instantiation! t pt n))
         (let [pt (if (and (not same) (not bad) (cx-partial-undeducible! t pt n)) (assoc pt :node (dissoc n :completeDefinition) :cx-undeducible true) pt)]
         (cond
           (= :drop bad) nil

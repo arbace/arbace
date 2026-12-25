@@ -3,10 +3,10 @@
    integer constant expression in C (a literal, an enumerator, sizeof, a cast or conditional of constants), else 0 (a
    variable, a const-qualified object, an inlined parameter), the operand never evaluated. Where gcc's inlining at -Os folds
    an inlined argument to 1 (KDS R8: pick's `__builtin_constant_p(n)` called with 3) ci and c2r answer 0: the kernel's two
-   arms agree by contract, so only code size differs. __builtin_object_size as ci's builder answers with FORTIFY off: -1 for
-   types 0 and 1, 0 for 2 and 3. A string literal's address is 1 too, gcc's front end's fold at every level (queue 817's
-   review, M5: gcc 15.2's fold_builtin_constant_p, gcc/builtins.cc:9156-9163; decision 51, ruled by the user 2026-12-19,
-   refining K3-D4 (a)). Arbace's own, EPL-1.0. */
+   arms agree by contract, so only code size differs. __builtin_object_size of a pointer's object as ci's builder answers with
+   FORTIFY off: -1 for types 0 and 1, 0 for 2 and 3. A string literal's address is 1 too, gcc's front end's fold at every
+   level (queue 817's review, M5: gcc 15.2's fold_builtin_constant_p, gcc/builtins.cc:9156-9163; decision 51, ruled by the user
+   2026-12-19, refining K3-D4 (a)). Arbace's own, EPL-1.0. */
 #include <stdio.h>
 #include <stddef.h>
 
@@ -46,7 +46,11 @@ int main(void) {
   enum { FOLDED = __builtin_constant_p(LARGE) ? 1 : 2 };
   static const int table[] = { __builtin_constant_p(4) * 10, __builtin_constant_p(SMALL) + 5 };
   printf("folded %d table %d %d\n", FOLDED, table[0], table[1]);
-  printf("objsize %zu %zu %zu %zu %d\n", __builtin_object_size(buf, 0), __builtin_object_size(&s, 1), __builtin_object_size(s.t, 2),
-         __builtin_object_size(buf + 2, 3), __builtin_object_size(buf, 0) == (size_t)-1);
+  /* a pointer's object, the unknown at -O0 (c-words-roads-1224: an object's own address ci's builder folds since c-words-1224,
+     as gcc -O0 does, which c2r refuses by name: test/core/kernel/c2r-object-size.c) */
+  char *bp = buf, *tp = s.t;
+  void *sp = &s;
+  printf("objsize %zu %zu %zu %zu %d\n", __builtin_object_size(bp, 0), __builtin_object_size(sp, 1), __builtin_object_size(tp, 2),
+         __builtin_object_size(bp + 2, 3), __builtin_object_size(bp, 0) == (size_t)-1);
   return 0;
 }

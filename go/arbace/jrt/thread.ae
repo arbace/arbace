@@ -40,7 +40,7 @@ arbace_local.go): the box's vCPUs.\n"
 ;; ---------------------------------------------------------------------------------------
 ;; Thread numbers: the owner field of thin locks (monitor.go) holds 22 bits, so numbers are
 ;; recycled: a jrt thread's number is freed when its run ends, an adopted goroutine's when
-;; its Thread is collected (runtime.AddCleanup). 0 is no thread.
+;; its Thread is collected (runtime.AddCleanup), or when main ends (RunMain's terminate). 0 is no thread.
 
 (go/var ^{:tag sync/Mutex} numMu)
 (go/var ^{:tag (slice uint64)} numFree)
@@ -180,13 +180,16 @@ the thread is blocked on (AbstractInterruptibleChannel.blockedOn), or nil (JCS16
 system class loader, as the JVM's main thread's\n"} cclSet
           ^{:tag bool :doc "made with inheritInheritableThreadLocals false: start copies no inheritable values\n"} noInherit
           ^{:tag (* ThreadGroup) :doc "jdk26u's holder.threadGroup (JCS322 (a), threadgroup.ae): the creating thread's
-group or the constructor's; an adopted thread's the main group\n"} group))
+group or the constructor's; an adopted thread's the main group\n"} group
+          ^{:tag bool :doc "made by adopt; numCleanup frees its number when it is collected\n"} adopted
+          ^{:tag runtime/Cleanup} numCleanup))
 
 (go/var Thread_class
   (Define (addr (lit ClassInfo :Name "java.lang.Thread" :Kind KindClass :Modifiers AccPublic
                      :Super Object_class :Interfaces (lit (slice (* Class)) Runnable_class)
                      :Go "arbace/jrt.Thread"))))
 
+;; the thread ids given: the first is 3, main's, as HotSpot's (ThreadIdentifier::initial, jdk26u)
 (go/var ^{:tag atomic/Int64} threadIDs)
 (go/var ^{:tag atomic/Int64} threadNames)
 (go/var ^{:doc "Thread_defaultHandler is the default uncaught-exception handler.\n"
@@ -195,7 +198,7 @@ group or the constructor's; an adopted thread's the main group\n"} group))
 (go/func newThreadStruct "newThreadStruct initializes the fields every Thread has.\n"
   [^{:tag (* Thread)} t ^Thread_I this]
   (set! (.-self t) this)
-  (set! (.-tid t) (.Add threadIDs 1))
+  (set! (.-tid t) (+ (.Add threadIDs 1) 2))
   (.Store (.-priority t) 5)
   (set! (.-done t) (make (chan (struct))))
   (set! (.-intr t) (make (chan (struct)) 1))
@@ -360,22 +363,27 @@ end (added by start already, Impl_Start__V).\n"
   (.Store (.-state t) threadTerminated)
   (close (.-done t))
   (setLocal nil)
+  ;; an adopted thread that ends (main): its number is freed here, so not again when its Thread is collected, by when another
+  ;; thread has the number, whose monitors a third would then share (t is reachable past Stop: used below)
+  (when (.-adopted t)
+    (.Stop (.-numCleanup t))
+    (adoptedRemove (.Load (.-num t))))
   (freeNum (.Swap (.-num t) 0))
   (liveRemove t)
   (when (not (.Load (.-daemon t)))
     (nonDaemonAdd -1)))
 
 (go/method dispatchUncaught
-  "dispatchUncaught is the JVM's dispatchUncaughtException: the thread's handler, else the
-default handler, else the message on the standard error. An exception thrown by a handler is
-ignored, as the JVM ignores it.\n"
+  "dispatchUncaught is jdk26u's Thread.dispatchUncaughtException: the thread's handler (getUncaughtExceptionHandler),
+its group without one of its own, which asks the default handler, else prints the message on the standard error. Of an
+exception a handler throws the JVM prints its class alone (hotspot's JavaThread::exit), on the process's standard error.\n"
   [^{:tag (* Thread)} t ^Throwable_I e]
-  (let [h (.Load (.-ueh t))]
-    (when (== h nil)
-      (set! h (.Load Thread_defaultHandler)))
-    (if (!= h nil)
-      (runCatching (fn [] (.UncaughtException_Thread_Throwable__V h (.-self t) e)))
-      (runCatching (fn [] (Uncaught (.String (.Load (.-name t))) e))))))
+  (let [exc (runCatching (fn []
+                           (.UncaughtException_Thread_Throwable__V
+                             (.GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler (.-self t)) (.-self t) e)))]
+    (when (!= exc nil)
+      (.WriteString Stderr (+ "\nException: " (.GoName (.GetClass__Class exc)) " thrown from the UncaughtExceptionHandler in thread \""
+                              (.String (.Load (.-name t))) "\"\n")))))
 
 (go/type nioInterruptible
   "nioInterruptible is sun.nio.ch.Interruptible's Go method set, as j2g names it: jrt's hand-written Go cannot
@@ -575,8 +583,18 @@ RUNNABLE.\n"
 (go/func Thread_State_InstanceOf ^bool [^any x] (let [(values _ ok) (assert (* Thread_State) x)] ok))
 
 (go/method Impl_GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler
+  "Impl_GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler is jdk26u's getUncaughtExceptionHandler(): the
+thread's own handler, else its group; null of a thread that has ended.\n"
   ^Thread_UncaughtExceptionHandler [^{:tag (* Thread)} t ^Thread_I this]
-  (.Load (.-ueh t)))
+  (when (== (.Load (.-state t)) threadTerminated)
+    (return nil))
+  (let [h (.Load (.-ueh t))]
+    (when (!= h nil)
+      (return h)))
+  (let [g (.GetThreadGroup__ThreadGroup this)]
+    (when (== g nil)
+      (return nil))
+    g))
 
 (go/method Impl_SetUncaughtExceptionHandler_Thread_UncaughtExceptionHandler__V
   [^{:tag (* Thread)} t ^Thread_I this ^Thread_UncaughtExceptionHandler h]
@@ -706,7 +724,8 @@ the goroutine ends).\n"
     (setLocal (conv unsafe/Pointer t))
     ;; management.ae: an adopted thread is no live thread of the counts, but can own a monitor
     (adoptedAdd n t)
-    (runtime/AddCleanup t freeAdopted n)
+    (set! (.-numCleanup t) (runtime/AddCleanup t freeAdopted n))
+    (set! (.-adopted t) true)
     t))
 
 (go/func Thread_CurrentThread__Thread "Thread_CurrentThread__Thread is Thread.currentThread().\n"
@@ -865,10 +884,10 @@ the ticker fires once an hour.\n"
 
 (go/func RunMain
   "RunMain runs a program's main as the JVM runs it: on the calling goroutine, made the
-thread main (#1 when called first, non-daemon); an uncaught exception goes to the handlers
-(Exception in thread \"main\" ...) and makes the status 1; then it waits for the non-daemon
-threads, runs the shutdown hooks (as the JVM's DestroyJavaVM does) and returns the exit status
-(System.exit ends the process before).\n"
+thread main (#3 when called first, non-daemon); an uncaught exception goes to the handlers
+(Exception in thread \"main\" ...) and makes the status 1; then the thread main ends (who joins it goes on), as
+the launcher detaches it, and a thread DestroyJavaVM waits for the non-daemon threads, runs the shutdown hooks and
+returns the exit status (System.exit ends the process before).\n"
   ^int [^{:tag (func [])} run]
   (StartRuntime)
   (let [^{:tag (* Thread)} t nil]
@@ -878,6 +897,8 @@ threads, runs the shutdown hooks (as the JVM's DestroyJavaVM does) and returns t
         (set! t (CurrentThread))
         (.Store (.-name t) (Str "main"))))
     (.Store (.-daemon t) false)
+    ;; counted until it ends (terminate)
+    (nonDaemonAdd 1)
     ;; the main thread is live from here (management.ae), as the JVM's from its start
     (liveAdd t)
     ;; the thread "Reference Handler" alive from the start, as the JVM's (reference.ae, F17)
@@ -890,6 +911,10 @@ threads, runs the shutdown hooks (as the JVM's DestroyJavaVM does) and returns t
       (when (!= exc nil)
         (.dispatchUncaught t exc)
         (set! status 1))
+      (.terminate t)
+      (let [d (adopt (Str "DestroyJavaVM"))]
+        (.Store (.-daemon d) false)
+        (liveAdd d))
       (WaitNonDaemon)
       (runShutdownHooks)
       (StopProfile)

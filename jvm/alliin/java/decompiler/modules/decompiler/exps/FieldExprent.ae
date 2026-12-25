@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/FieldExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0013-dropped-static-qualifier.patch by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/exps/FieldExprent.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0013-dropped-static-qualifier.patch jvm/alliin/patches/0052-hidden-field.patch jvm/alliin/patches/0054-generic-and-static-fields.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler.exps)
 
@@ -68,17 +68,35 @@
   (method ^:public getExprType ^VarType [this]
     (.-type (.-descriptor this)))
 
+  (method ^:private isHiddenBetween ^boolean [this ^String from]
+    (let [cls (.getClass (DecompilerContext/getStructContext) from)]
+      (and (and (some? cls) (some? (.-superClass cls)))
+           (.isHiddenBelow this (.getString (.-superClass cls))))))
+
+  (method ^:private isHiddenBelow ^boolean [this ^String from]
+    (let [^:mutable cls (.getClass (DecompilerContext/getStructContext) from)]
+      (while (and (some? cls) (not (.equals (.-qualifiedName cls) (.-classname this))))
+        (for-each [^StructField field (.getFields cls)]
+          (when (.equals (.getName field) (.-name this)) (return true)))
+        (set! cls
+              (when (some? (.-superClass cls))
+                (.getClass (DecompilerContext/getStructContext) (.getString (.-superClass cls))))))
+      false))
+
   (method ^:private needsDeclaringClassCast ^boolean [this]
     (if (or (nil? (.-instance this)) (.-isStatic this))
         false
         (let [instType (.getInferredExprType (.-instance this) nil)]
-          (if (or (or (or (or (nil? instType) (not (identical? (.-type instType) CodeType/OBJECT)))
-                          (not (== (.-arrayDim instType) 0)))
-                      (.equals (.-classname this) (.-value instType)))
-                  (not (.instanceOf (DecompilerContext/getStructContext)
-                                    (.-value instType)
-                                    (.-classname this))))
+          (cond
+            (or (or (or (or (nil? instType) (not (identical? (.-type instType) CodeType/OBJECT)))
+                        (not (== (.-arrayDim instType) 0)))
+                    (.equals (.-classname this) (.-value instType)))
+                (not (.instanceOf (DecompilerContext/getStructContext)
+                                  (.-value instType)
+                                  (.-classname this))))
               false
+            (.isHiddenBelow this (.-value instType)) true
+            :else
               (let [cls (.getClass (DecompilerContext/getStructContext) (.-classname this))
                     ^StructField field (when (some? cls)
                                          (.getField
@@ -251,8 +269,22 @@
             (if (some? (.-instance this))
                 (do
                   (.setIsQualifier (.-instance this))
-                  (let [qual (.toJava (.-instance this) indent)]
-                    (when (> (.getPrecedence (.-instance this)) (.getPrecedence this))
+                  (let [qual (TextBuffer.)
+                        instType (.getInferredExprType (.-instance this) nil)
+                        hidden (and (and (and (some? instType)
+                                              (identical? (.-type instType) CodeType/OBJECT))
+                                         (== (.-arrayDim instType) 0))
+                                    (.isHiddenBelow this (.-value instType)))
+                        casted (ExprProcessor/getCastedExprent
+                                 (.-instance this)
+                                 (VarType. CodeType/OBJECT 0 (.-classname this))
+                                 qual
+                                 indent
+                                 ExprProcessor$NullCastType/CAST
+                                 hidden
+                                 false
+                                 false)]
+                    (when (or casted (> (.getPrecedence (.-instance this)) (.getPrecedence this)))
                       (.encloseWithParens qual))
                     (.append (.append buf qual) ".")))
                 (when (.useQualifiedStatic this)
@@ -277,8 +309,9 @@
                                              (.-qualifiedName (.-classStruct current))))))
                   (let [this_classname (cast String
                                              (.get (.getThisVars (.-varproc currentMethod)) pair))]
-                    (when (and (some? this_classname)
-                               (not (.equals (.-classname this) this_classname)))
+                    (when (and (and (some? this_classname)
+                                    (not (.equals (.-classname this) this_classname)))
+                               (not (.isHiddenBetween this this_classname)))
                       (set! super_qualifier this_classname))))))
             (if (nil? super_qualifier)
                 (do
