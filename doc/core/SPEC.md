@@ -33371,7 +33371,8 @@ threads are involved: one thread's state, the threads a program makes are §44.1
   and taken back after it (a call's cost), and the address after the call is kept in the state (`:pc`).
 - **rt_sigaction**: the judge keeps the program's handler, flags, restorer and mask of each signal in a table of its own, and tells crt one handler
   for all, `mach$signal`, by rt_sigaction's struct as crt takes it (riscv64's has no restorer and its mask at 16). The old action is the program's,
-  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
+  in its instruction set's struct, its flags those Linux keeps (since 5.11, `UAPI_SA_FLAGS`: SA_RESTORER only where the instruction set defines it, not on
+  riscv64; never SA_UNSUPPORTED), as a program that asks which it has finds them (riscv-ordinary-1225: `mach-riscv64-sigflags`, control `:signal-flags-unknown`). `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
   `prlimit64` (for `RLIMIT_SIGPENDING`) are handed on besides; `rt_sigreturn` itself traps by
   name, since only a handler's return to its restorer makes it here.
 - **When**: crt calls `mach$signal` where it delivers (CS11): inside a system call, before its result. `mach$signal` keeps the signal and its
