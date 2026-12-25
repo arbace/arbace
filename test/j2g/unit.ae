@@ -284,6 +284,37 @@
     (check "this0 names: the constructor's parameter appends nothing"
            (= ["this$0" "this$1" "this$0"] (names a/this0-param-name)) (pr-str (names a/this0-param-name)))))
 
+(defn test-hidden-names
+  "java-interp-private-1225: a class's outer instance (this$0) and captured value (val$x) hide no field of that name a superclass
+  declares in the source: code.ae's struct-of reads it in the superclass's struct."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/this0n" :tree true}] :variant-files []))
+        own (set (keys @(:compile-set world)))
+        mw (let [mw {:T own :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        forms (fn [n] (w/with-world world
+                        (binding [m/*w* mw env/*declared* (:classes e)
+                                  code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}
+                                  decls/*reached* (set (for [c own mm (:methods (a/decl c))] [c (:name mm) (:desc mm)]))]
+                          (try (doall (decls/class-forms n)) (catch Throwable t [(str "threw: " t)])))))
+        ;; the places of the methods whose Go name has part, by their text
+        places (fn [n part] (set (for [f (forms n) :when (and (seq? f) (= 'go/method (first f)) (str/includes? (str (second f)) part))
+                                       x (tree-seq coll? seq f) :when (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-F_"))]
+                                   (pr-str x))))
+        local (some #(when (str/includes? % "L") %) (sort (filter #(str/starts-with? % "q/Hid$1") own)))
+        in-super? (fn [ps fld] (and (= 1 (count ps)) (str/starts-with? (first ps) (str "(.-" fld " (.-")) (str/includes? (first ps) "Named")))]
+    (when (System/getenv "J2G_UNIT_SHOW") (run! prn (forms "q/Hid$In")) (run! prn (forms local)))
+    (check "hidden names: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "hidden names: this$0 of the superclass, read" (in-super? (places "q/Hid$In" "Inherited") "F_this_0") (pr-str (places "q/Hid$In" "Inherited")))
+    (check "hidden names: this$0 of the superclass, written" (in-super? (places "q/Hid$In" "Write") "F_this_0") (pr-str (places "q/Hid$In" "Write")))
+    (check "hidden names: val$x of the superclass, read" (in-super? (places local "Inherited") "F_val_x") (pr-str (places local "Inherited")))
+    (check "hidden names: control: the enclosing instance is the class's own field"
+           (contains? (places "q/Hid$In" "Outer") "(.-F_this_0 t)") (pr-str (places "q/Hid$In" "Outer")))
+    (check "hidden names: control: the captured value is the class's own field"
+           (= #{"(.-F_val_x t)"} (places local "Captured")) (pr-str (places local "Captured")))))
+
 (defn test-bridge-members
   "java-bridges-1224 (aa590's reading at cd653529b6): a bridge is a member when no class of the supertypes declares a
   method of its name and parameters that is not synthetic. jrt's StringBuilder has java 26's visibility bridges
@@ -3442,6 +3473,11 @@
     (check "pp-override: the check refuses only the negative control's pair (A2 and S2: T2 overrides both)"
            (= [["p/A2.ppm()I" "q/S2"]] (mapv (juxt :method :hidden-by) overrides))
            (pr-str overrides))
+    ;; java-interp-private-1225: before, the check refused (V, V3) with "no family renamed apart"
+    (check "pp-override: opened: V's ppo, made public by V2, is one family with q/V3's: neither refused nor renamed"
+           (and (in-w #(some? (m/find-method "q/V3" "ppo" "()I"))) (not-any? #(= "q/V3" (:hidden-by %)) overrides)
+                (not-any? #(= "ppo" (second %)) (keys (:renames fam))))
+           (pr-str overrides fam))
     (check "pp-override: control: the error names its reason, a declaration overriding both sides (T2)"
            (some-> (first overrides) :reason (str/includes? "overrides both sides"))
            (pr-str overrides))
@@ -5122,6 +5158,7 @@
   (test-ctor-signatures)
   (test-bridge-members)
   (test-this0-names)
+  (test-hidden-names)
   (test-generics-hand-written)
   (test-mxbean-signatures)
   (test-annotation-gaps)

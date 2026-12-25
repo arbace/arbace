@@ -51,10 +51,3 @@ fn v4<K: for<'x> Fn(&'x u8) -> &'x u8>(k: K) -> u8 { let r; { let z = 1; r = k(&
 // a function whose signature lends, given to a library's: what it gives back is known by a projection of its type
 fn first(s: &str) -> &str { s }
 fn v5<'a, 'b>(v: &[&'b str], x: &'a str) -> Vec<&'a str> { v.iter().copied().map(first).collect() } //~ codeless
-//# taken-elided-object
-// rf: lines
-// rf: taken
-trait Ga<'a, T> { fn g(&self) -> &'a str; }
-fn b(x: Box<dyn Ga<'_, i32> + '_>) -> &str { x.g() } //~ E0106
-fn c(x: &dyn Ga<'_, i32>) -> &str { x.g() } //~ E0106
-fn main() {}

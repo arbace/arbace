@@ -28,7 +28,7 @@ for (const v of values) console.log(Bun.inspect(v));
 console.log("depth", Bun.inspect({ a: { b: { c: { d: 1 } } } }, { depth: 0 }), Bun.inspect({ a: { b: { c: { d: 1 } } } }, { depth: Infinity }));
 console.log("top-level string", "raw", 1, "two");
 console.log("%s|%d|%i|%f|%j|%o|%O|%c|%%|%x", "s", "42.9", -0.5, "1.5", { j: [1] }, [1], { o: 1 }, "css");
-console.log("%d %d %i %d %i %d %d", 1n, Infinity, 4.127888538432189e22, 5e-7, 5e-324, -8.5e-12, Number.MAX_VALUE); // Bun's src/jsc/ConsoleObject.rs 2462-2478
+console.log("%d %d %i %d %i %d %d %d %i %d", 1n, Infinity, 4.127888538432189e22, 5e-7, 5e-324, -8.5e-12, Number.MAX_VALUE, 2 ** 60, 1e20, -1e20); // Bun's src/jsc/ConsoleObject.rs 2462-2481
 console.log("%s %s", "only one");
 console.log("100%", "not a format");
 console.dir({ a: { b: { c: {} } } }, { depth: 0 });
