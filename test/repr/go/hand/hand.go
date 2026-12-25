@@ -78,7 +78,7 @@ func pick(r reader, ch chan int) (n int) {
 	default:
 	}
 	x, y := 1, 2; n = x
-	n += y
+	n += y; n = -3;
 	var z int
 	func() { z++; n += z }()
 	defer func() { a = 0 }()
