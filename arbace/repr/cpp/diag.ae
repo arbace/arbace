@@ -272,7 +272,8 @@
         ;; (cpp-last-h: the nodes f acts at, those the parser marked undeclared, kind-index's pseudo-kind)
         reach? (reaches-fn #{"_undecl"})
         cls-stack (java.util.ArrayDeque.)
-        in-parm (atom 0)]
+        in-parm (atom 0)
+        in-req (atom 0)] ; (the requires-expressions around)
     ;; (round 54, third pass: GCC's suppression of a repeated error, its unqualified_name_lookup_error's declaration of the
     ;; name in the innermost block scope: an undeclared name is reported once in a block and the blocks it encloses, a later
     ;; use there found; a compound statement, a selection or iteration statement's own scope, a handler and a function each a
@@ -290,6 +291,7 @@
                                _ (when (and (= "CXXRecordDecl" (:kind x)) (vector? (:inner x)))
                                    (.push ^java.util.ArrayDeque cls-stack (set (keep #(when (string? (:name %)) (:name %)) (:inner x)))))
                                _ (when (= "ParmVarDecl" (:kind x)) (swap! in-parm inc))
+                               _ (when (= "RequiresExpr" (:kind x)) (swap! in-req inc))
                                _ (when (:kind x) (f x parent levels))
                                p (if (:kind x) x parent)
                                inner (:inner x)
@@ -297,6 +299,7 @@
                                go (fn [] (reduce-kv (fn [_ k v] (when (and (not (identical? k :_ent)) (or (map? v) (vector? v) (seq? v))) (w v p levels)) nil) nil x))]
                            (if ps (binding [*params* (into *params* ps)] (go)) (go))
                            (when (= "ParmVarDecl" (:kind x)) (swap! in-parm dec))
+                           (when (= "RequiresExpr" (:kind x)) (swap! in-req dec))
                            (when (and (= "CXXRecordDecl" (:kind x)) (vector? (:inner x))) (.pop ^java.util.ArrayDeque cls-stack)))
                 (vector? x) (reduce (fn [_ y] (w y parent levels) nil) nil x)
                 (seq? x) (doseq [y x] (w y parent levels))
@@ -317,7 +320,11 @@
                       ;; at the instantiation alone, [temp.dep.general]/2 with [temp.dep.candidate], and GCC leaves an uninstantiated
                       ;; template's such call alone: cpp0x/variadic-ex13.C's `h(args...)`)
                       (when (and (or (not callee?) (adl-free? parent) (and (not (.contains ^java.util.HashSet @declared nm))
-                                                                           (not-any? #(= "PackExpansionExpr" (:kind %)) (rest (:inner parent)))))
+                                                                           (not-any? #(= "PackExpansionExpr" (:kind %)) (rest (:inner parent)))
+                                                                           ;; (cpp-concepts-back-1225: in a template's requires-expression
+                                                                           ;; the name found nowhere is the answer no, [expr.prim.req.general]/5:
+                                                                           ;; `requires(T t) { foo(t); }` had been refused)
+                                                                           (or (zero? (long @in-req)) (and (:_undecl n) (not (nth (:_undecl n) 2))))))
                                  (not (contains? *params* nm)) (dunder-ok? nm)
                                  (not (and (pos? (long @in-parm)) (some #(contains? % nm) cls-stack)))
                                  ;; (a braced list's element still: its auto deduction fails on the error, GCC's "unable to
