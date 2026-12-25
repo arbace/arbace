@@ -24227,6 +24227,26 @@ function's own and ran.
   test `bigmap` (`map[T]V` of local types of two blocks, left refused `type` in §28.11 and §28.12) may now be taken; it is not
   rerun on this branch.
 
+### 28.18 As built: a local spelled as a predeclared name (2026-12-25, branch go-ordinary-2-1225)
+
+`true := false`, `nil := 3`: the forms name such a local `(go/id "true")` (doc/go/SPEC.md §4.4). §28.11 took the package-level
+ones. A local was refused where it was bound (`shape`, `a binding target of no name: (go/id "true")`), and that refusal is the
+whole program's. go-ordinary-2-1225's scopes_shadow found it.
+
+- **The cure:** a binding target `(go/id S)` binds the local named S (`place.cell :name S`), and `local` looks such a form up by S.
+  So a read of it is the local's `place.cell-get`, as a symbol's is. The checker's node gives its type.
+- **Row:** go_diff_sample's `shadowTrue` (`true := false`, `false := !true`, `nil := 3`, an inner block's `true := "inner"`).
+  - The merged sample, lowered by 8b9d5e9b26's go.ae (no cure): `shape a binding target of no name: (go/id "true")`, the whole
+    sample refused.
+  - With the cure, its 35 functions are all on the evaluator and the output is Go's.
+  - Control `shadow-true-cell` reads the local `false`'s cell for a read of `true`; the output differs (`true true 3 false`).
+  - With shadowTrue before varLines in the unit, `two-types-order` is at `:id 1034` and `refused-var-lines-order` at `%1136`.
+- **Still refused:** a parameter named by go/id (§28.11). Not tried here: an assignment to such a local (`true = x`), whose place
+  the lowering looks up for symbols.
+- **Found beside it:** scopes_shadow now lowers. Its main stays goi's, with the right output, for a local alias spelled as
+  a predeclared type (`type int = string`; `var s int`): `type op 43 core.const: two types of the package spelled int`. The
+  alias prints as its name, and the core's table finds both types under that name. Not cured here.
+
 ### 28.19 As built: a let's binding pairs of several lines (2026-12-25, branch core-go-locals-1225)
 
 The forms make consecutive declarations one `let`: `var v, w any = 1, 1` then `var c, d small = 1, 1`, and the specs of a

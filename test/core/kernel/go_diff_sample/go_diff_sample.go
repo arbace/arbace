@@ -1,7 +1,7 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
 // nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225, core-go-locals-1225):
-// for-ever, errors-as, two-types, index-value, local-names, var-lines.
+// for-ever, errors-as, two-types, index-value, local-names, var-lines; go-ordinary-2-1225: shadow-true.
 package main
 
 import (
@@ -191,6 +191,7 @@ func main() {
 	indexValue()
 	localNames()
 	localIfaces()
+	shadowTrue()
 	varLines()
 }
 
@@ -362,6 +363,19 @@ func localIfaces() {
 		_, ok2 := s.(named)
 		fmt.Println("int as String:", ok, ok2)
 	}
+}
+
+// a local spelled as the predeclared name it shadows (true := false, (go/id "true") in the forms): bound and read as a local
+func shadowTrue() {
+	true := false
+	false := !true
+	nil := 3
+	fmt.Println(true, false, nil, true == false)
+	{
+		true := "inner"
+		fmt.Println(true)
+	}
+	fmt.Println(true)
 }
 
 // one literal in consecutive var lines of two types, the same literal earlier in the function (the lines one let of the

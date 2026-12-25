@@ -369,7 +369,12 @@
 ;; environments: a Go variable's cell by its name
 
 (defn- bind-var [env sym cell] (assoc env (str sym) {:cell cell}))
-(defn- local [env sym] (when (and (symbol? sym) (nil? (namespace sym))) (get env (str sym))))
+(defn- go-id-local?
+  "(go/id \"true\") as a local's name: a variable spelled as the predeclared name it shadows (true := false)."
+  [x] (and (seq? x) (= "go/id" (str (first x))) (string? (second x))))
+(defn- local [env sym]
+  (cond (and (symbol? sym) (nil? (namespace sym))) (get env (str sym))
+        (go-id-local? sym) (get env (second sym))))
 (defn- blank? [x] (and (symbol? x) (= "_" (name x)) (nil? (namespace x))))
 
 (declare lower-expr lower-place lower-stmts lower-stmt fn-region)
@@ -712,7 +717,7 @@
   [f] (if (and (seq? f) (= "go/id" (str (first f)))) (str (second f)) (str f)))
 
 (defn- symbol-op [env f]
-  (if-let [l (when (symbol? f) (local env f))]
+  (if-let [l (local env f)]
     (let [r (fresh)] [[(mk-op [r] 'place.cell-get [(:cell l)] (merge (tattrs (vnode f)) {:form (enc f)}))] [r]])
     (let [n (vnode f) r (fresh) at (merge (tattrs n) {:form (enc f)})]
       (case (:op n)
@@ -777,8 +782,8 @@
                                                                                  (targs-attrs n)))))] [r]])
       (= "zero" h) (let [rs (freshes (if (number? want) want 1))] [[(mk-op rs 'core.const [] (merge {:zero true :form (enc f)} (tattrs n)))] rs])
       (and (#{"make" "new"} h) (builtin-node? n)) (make-or-new env f n)
-      ;; (go/id "true"): a package-level name spelled as a predeclared one (a local's is refused where it is bound)
-      (and (= "go/id" (str (head f))) (string? (second f)) (#{:func :global :place-global :const} (:op n))) (symbol-op env f)
+      ;; (go/id "true"): a name spelled as a predeclared one it shadows, a package-level one's or a local's (true := false)
+      (and (= "go/id" (str (head f))) (string? (second f)) (or (local env f) (#{:func :global :place-global :const} (:op n)))) (symbol-op env f)
       (#{"values" "spread" "go/id"} (str (head f))) (refuse :shape "(" (head f) " ...) here")
       (stmt-heads h) (refuse :shape "the statement " h " as an expression")
       (= :call (:op n))
@@ -944,6 +949,9 @@
                                   (symbol? s) (let [c (fresh)]
                                                 [(conj acc (mk-op [c] 'place.cell [v] (cond-> (assoc at :name (str s)) (:const (meta s)) (assoc :const true))))
                                                  (bind-var en s c)])
+                                  (go-id-local? s) (let [c (fresh)]
+                                                     [(conj acc (mk-op [c] 'place.cell [v] (assoc at :name (second s))))
+                                                      (bind-var en (second s) c)])
                                   :else (refuse :shape "a binding target of no name: " (pr-str s)))))
                             [[] env] (map vector (range) tgs vs))]
     [(into ops tops) env']))
