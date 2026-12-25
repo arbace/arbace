@@ -365,7 +365,8 @@ How they are computed:
 - **Fusion.** Every fusable product goes through `fmul`, an explicit `float64` conversion.
 - **Results.** jrt equals `StrictMath` bit for bit. HotSpot's `Math.log`, `pow` and `cbrt`
   intrinsics differ from `StrictMath` by one ulp in 34, 92 and 226 of the tested cases; the
-  tests accept that and fail on a larger difference.
+  tests accept that and fail on a larger difference. `exp` differs so too (`Math.exp(1)` is
+  2.718281828459045 on HotSpot, `StrictMath`'s and jrt's 2.7182818284590455).
 - **Decided (the user, 2026-12-03):** jrt keeps `StrictMath` for `Math`. HotSpot's amd64 stubs
   (Intel LIBM's, `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp` and the rest) are GPLv2
   only, without the Classpath Exception, and arm64's HotSpot computes other bits again. A
