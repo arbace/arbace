@@ -1211,9 +1211,9 @@
 (defn va-align
   "The alignment of an argument of type t in the area of the variadic arguments, nil for the 8 bytes of most (c-va-align-1224; x86-64's
   psABI 3.5.7): 16 for long double, __int128 and __float128, an aggregate's or a vector's own when 16 or more; a typedef's aligned attribute
-  does not count (gcc's ix86_function_arg_boundary asks the main variant)."
+  does not count (gcc's ix86_function_arg_boundary asks the main variant). One of no size takes no slot and moves nothing."
   [t]
-  (let [t (dissoc (unq t) :talign)] (va-boundary (if (var-size? t) 8 (align-of t)))))
+  (let [t (dissoc (unq t) :talign)] (va-boundary (if (or (var-size? t) (zero? (size-of t))) 8 (align-of t)))))
 
 (defn- va-cursor
   "The address of a va_list's cursor, its tag's overflow_arg_area, given the tag's address node (after-tag 276)."
@@ -3345,8 +3345,8 @@
 
 (defn- arg-node
   "An argument converted to the parameter type pt, or default-promoted (pt nil); early (a volatile), its evaluation left there, to be
-  made before the call (store-split)."
-  [a pt & [early]]
+  made before the call (store-split). va?: a variadic callee's, its alignment beside it when past the named ones (c-va-align-1224)."
+  [a pt & [early va?]]
   (let [ra (res-of a)
         x (ex a)
         x (if (= :array (:k (unq (:t x)))) (assoc x :k :i :t (chk/decay (unq (:t x)))) x)
@@ -3365,9 +3365,8 @@
             (list 'ai (dyn-copy (list 'alloca vs) (:n x) vs)))
       :i (list 'ai (:n x))
       :f (list 'af (:n x))
-      ;; c-va-align-1224: a variadic one's alignment beside it
-      :w (if-let [al (when-not pt (va-align (:t x)))] (list 'aw (:n x) al) (list 'aw (:n x)))
-      :m (if-let [al (when-not pt (va-align (:t x)))] (list 'am (:n x) (size-of (:t x)) al) (list 'am (:n x) (size-of (:t x)))))))
+      :w (if-let [al (when (and va? (nil? pt)) (va-align (:t x)))] (list 'aw (:n x) al) (list 'aw (:n x)))
+      :m (if-let [al (when (and va? (nil? pt)) (va-align (:t x)))] (list 'am (:n x) (size-of (:t x)) al) (list 'am (:n x) (size-of (:t x)))))))
 
 ;; __builtin_clear_padding (gcc 11; queue 126): the padding bits of the object p points to set to zero, as gcc's
 ;; clear_padding_type finds them in the pointed-to type's layout (the checker's, gcc 15.2's on x86-64)
@@ -4718,7 +4717,7 @@
             early (when split (mapv (fn [_] (volatile! nil)) args))
             argns (vec (map-indexed (fn [i a] (if (and (= i (dec (count args))) (pack? a))
                                                 '(apack)
-                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)))))
+                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)) (:variadic ft))))
                                     args))
             callee (or direct (list 'ei (:n (ex-as h :i))))
             callee (if direct callee (:n (ex-as h :i)))

@@ -1499,13 +1499,13 @@
                       :else (conv v g))))
             vs (:params ft)))))
 
-;; c-va-align-1224: the alignment of the arguments past the callee's n parameters in the area of the variadic ones, beside each value
+;; c-va-align-1224: the alignment of the arguments past the parameters of a variadic callee, of type ft, in the area of the variadic ones, beside each value
 ;; (:va-al, ci.Arg's Align: vaPlace), the builder's va-align of a type as this dialect has it (its tags in :recs). Fault (test/c/run/va-align.c): va-align, none given.
 (defn- va-align-of [t]
-  (let [t (dissoc (chk/unq t) :talign)] (build/va-boundary (if (dyn-type? t) 8 (calign t)))))
-(defn- va-marked [vs n]
+  (let [t (dissoc (chk/unq t) :talign)] (build/va-boundary (if (or (dyn-type? t) (zero? (long (csize t)))) 8 (calign t)))))
+(defn- va-marked [vs ft]
   (vec (map-indexed (fn [i v]
-                      (if (and (>= i (long n)) (map? v) (or (wide-g? (:g v)) (agg-named (:g v))) (not (fault? "va-align")))
+                      (if (and (:variadic ft) (>= i (count (:params ft))) (map? v) (or (wide-g? (:g v)) (agg-named (:g v))) (not (fault? "va-align")))
                         (if-let [al (va-align-of (or (:ct v) (machine! "a variadic argument of no type")))] (assoc v :va-al al) v)
                         v))
                     vs)))
@@ -2063,7 +2063,7 @@
             ft (let [t (get-in a [:c.sub [0] :t])] (when (= :fn (:k t)) t))
             ps (when (:proto ft) (:params ft))]
         (when (some :init-list vs) (machine! "an aggregate argument"))
-        (call-value lib (vec (map-indexed (fn [i v] (if (< i (count ps)) (conv v (gtype (nth ps i))) (promoted v))) (va-marked vs (count ps)))) g))
+        (call-value lib (vec (map-indexed (fn [i v] (if (< i (count ps)) (conv v (gtype (nth ps i))) (promoted v))) (va-marked vs ft))) g))
       ;; its other arguments evaluated too (pr85156; assume_aligned's offset, c2r-silent-1224), right after the first's value.
       ;; Fault (test/c/run/builtin-operands.c): assume-offset, the offset dropped
       (#{"__builtin_expect" "__builtin_expect_with_probability" "__builtin_assume_aligned"} nm)
@@ -2620,7 +2620,7 @@
                                ft (:to (ctype (:ct c)))
                                ret (:ret ft)]
                            (when (some #(:init-list %) as) (machine! "an aggregate argument"))
-                           (call-value nil (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked as (count (:params ft)))))
+                           (call-value nil (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked as ft)))
                                        (when-not (= :void (:k (chk/unq ret))) (value-g ret)) c))
       core.call (let [bn (get-in a [:c.sub [0] :builtin])
                       nm (if bn
@@ -2639,7 +2639,7 @@
                       rg (when-not (= :void (:k (chk/unq ret))) (value-g ret))]
                   (cond
                     ;; a varargs one takes its arguments as ci.Args: through its address
-                    (and nf (:variadic (:t nf))) (call-value nil (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked vs (count (:params (:t nf))))) rg (fn-addr {:nested nf}))
+                    (and nf (:variadic (:t nf))) (call-value nil (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked vs (:t nf))) rg (fn-addr {:nested nf}))
                     nf (do (when (not= (count vs) (count (:params (:t nf)))) (machine! "a call of " nm " with another number of arguments"))
                            (call-value nm (as-params nm (:t nf) (union-args (:t nf) (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs))) rg nil nf))
                     ;; alloca declared (alloca.h, a prototype): the builder's builtin all the same (build.ae's call-node)
@@ -2655,7 +2655,7 @@
                     (do
                   (when (and (contains? (:plain *ctx*) nm) (not (:variadic ft)) (not= (count vs) (count (:params ft))))
                     (machine! "a call of " nm " with another number of arguments"))
-                  (call-value nm (let [vs (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked vs (count (:params ft)))))
+                  (call-value nm (let [vs (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked vs ft)))
                                        vs (if (:refs *ctx*) (ref-args nm vs) vs)]
                                    (if (contains? (:plain *ctx*) nm) (as-params nm ft vs) vs)) rg))))
       flat.store (let [[p v] vs]
