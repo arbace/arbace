@@ -566,6 +566,11 @@
   #{"char" "short" "int" "long" "signed" "unsigned" "float" "double" "__int128" "_Complex" "__signed" "__signed__" "bool" "void"
     "wchar_t" "char8_t" "char16_t" "char32_t"})
 
+(defn- one-macro?
+  "Whether a macro writes tokens of b..e: they stand at its invocation, not each after the one before (T's :mac is the main file's alone)."
+  [^P p b e]
+  (boolean (some #(let [^T t (tok-at p %) ^T u (tok-at p (inc (long %)))] (and (= (.-f t) (.-f u)) (>= (.-o t) (.-o u)))) (range (long b) (long e)))))
+
 (defn- tok-text
   "The tokens' texts from b to e (included), a space between: a printed name's or expression's text, its integer
   literals and builtin types' words as clang's StmtPrinter writes them."
@@ -1721,6 +1726,13 @@
 
 (def ^:private ^:dynamic *heads*
   "cpp-checker-own-1224: the token ranges [b e] of the template-heads before the declaration being parsed, the outermost first." [])
+
+(defn- macro-heads
+  "cpp-macro-heads-1225, the code generator's: the text of the template-heads `hs` ([b e] each) after macro expansion when a macro writes a token
+  of them, or nil: the source's text there is the invocation, <valarray>'s `_DEFINE_VALARRAY_AUGMENTED_ASSIGNMENT(+, __plus)`."
+  [^P p hs]
+  (let [is (mapcat (fn [[b e]] (range b (inc (long e)))) hs)]
+    (when (some (fn [[b e]] (one-macro? p b e)) hs) (str/join " " (map #(ts (tok-at p %)) is)))))
 
 (declare partial-key partial-of spec-of-qualifier tp-declarator! tp-param-clause! is-type-id? is-function-declarator?)
 
@@ -6570,6 +6582,9 @@
                         ;; that class hides, [temp.local]/7, for the checker's [temp.local]/6; the key's presence, a qualified name)
                         (and *full-headers* hdr (> (count (:parts qn)) 1))
                         (assoc :_ohidden (vec (when-let [oc (:scope (:q qn))] (filter #(sc/member-of-class? oc %) (keep #(some-> % (str/replace "..." "")) (:names hdr))))))
+                        ;; (cpp-macro-heads-1225, the code generator's: a macro's `struct V<T>::In {...}`, its qualifier's tokens)
+                        (and *full-headers* (> (count (:parts qn)) 1) (:i (first (:parts qn))) (one-macro? p (:i (first (:parts qn))) (:i lp)))
+                        (assoc :_rqual (tok-text p (long (:i (first (:parts qn)))) (dec (long (:i lp)))))
                         (:args lp) (assoc :_args (:args lp) :_qn qn)))
               ;; (cpp-sema-inst (4): a class template's specialization defined at namespace scope without `template <>` -- GCC's
               ;; "explicit specialization ... must be preceded by 'template <>'" above ([temp.expl.spec]/1's syntax) -- taken as
@@ -9438,9 +9453,13 @@
             (do (soft-diag! p (ix p) "expected unqualified-id before ';' token") (adv! p) [])
             :else
             (do (st! p THDR {:names (vec (remove nil? names)) :n (count names) :params ps :depth depth :hb hb :he (ix p)})
-                (let [ns (try (binding [*heads* (conj (if (= depth 1) [] *heads*) [hb (last-ix p)])]
+                (let [hd (last-ix p)
+                      ns (try (binding [*heads* (conj (if (= depth 1) [] *heads*) [hb (last-ix p)])]
                                 (parse-external-decl p (if (= ctx :member) :member :top)))
                               (finally (st! p THDR nil)))
+                      ns (if-let [h (when *full-headers* (macro-heads p (conj (if (= depth 1) [] *heads*) [hb hd])))]
+                           (mapv #(if (map? %) (assoc % :_heads h) %) ns)
+                           ns)
                       ws (mapv #(cond-> (wrap-template p % hb ob ps names depth) rc (assoc :requiresClause rc)) ns)
                       ;; (queue 855's review, M2: the enumeration's header has a requires-clause, which its form does not hold)
                       ws (if rq (mapv #(cond-> % (:_tbegin %) (assoc :_treq true)) ws) ws)

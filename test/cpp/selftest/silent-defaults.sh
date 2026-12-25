@@ -20,6 +20,7 @@
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
 # cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
+# cpp-macro-heads-1225: dropped-definition, a member whose definition the header lost, refused by name at its use; -unused, the same header, taken.
 # cpp-this-param-1224: this-param-qualified and -override, an explicit object parameter where none may be, refused by name.
 # cpp-this-param-1224: param-dtor, a by-value parameter's destructor where the argument is a braced list, its class from a header.
 # cpp-this-param-1224: local-names and -2, names of entities local to qualified functions, NAME.names as g++ 15.2 and clang++ 23 write them.
