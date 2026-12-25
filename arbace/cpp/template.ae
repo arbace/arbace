@@ -7409,19 +7409,39 @@
         (upd-tmpl! tid assoc-in [:insts args] fid)
         fid)))
 
+(defn- friend-tids!
+  "cpp-owed-2-1225: the function templates that the classes `acls` declare friends by the name `nm` alone, kept by friend!, declared on the
+  first lookup that asks: the namespace's template of that signature, or else one that argument-dependent lookup alone finds
+  ([basic.lookup.argdep]/4.3)."
+  [acls nm]
+  (doseq [a acls i (range (count (get (:friend-tmpls (abi/cls a)) nm)))
+          :let [{:keys [fs k constraint done]} (get-in (abi/cls a) [:friend-tmpls nm i])] :when (not done)]
+    (abi/update-cls! a assoc-in [:friend-tmpls nm i :done] true)
+    (let [pat (first (filter #(= "FunctionDecl" (:kind %)) (kids k)))
+          ns (loop [s fs] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))
+          tid (next-id)
+          ps (fn [id] (try (when-let [g (sym-sig (tmpl id))] (unspelled (canonical (:ps g)))) (catch arbace.lang.ExceptionInfo _ nil)))
+          _ (swap! *tmpls* assoc tid (cond-> {:id tid :tk :fn :name nm :scope fs :path (:path ns) :params (tparams k) :pattern pat :pos (:_b k) :insts {} :friend-cls a}
+                                       constraint (assoc :constraint constraint)))
+          mine (ps tid)
+          old (when mine
+                (some #(when (and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (:params (tmpl (:id %)))) (count (:params (tmpl tid)))) (= mine (ps (:id %)))) (:id %))
+                      (.get ^java.util.HashMap (:names ns) nm)))]
+      (if (or old (nil? mine))
+        (swap! *tmpls* dissoc tid)
+        (enter! ns nm {:e :tmpl :tk :fn :id tid :pos (long (or (:_b k) 0)) :friend-cls a}))
+      (when mine (abi/update-cls! a update :friend-tids (fnil conj #{}) (or old tid))))))
+
 (defn- adl-templates
-  "The function templates named `nm` in the namespaces of the class arguments ([basic.lookup.argdep])."
+  "The function templates named `nm` that argument-dependent lookup finds for the arguments `args` ([basic.lookup.argdep])."
   [args nm]
-  (distinct
-   (for [a args
-         ;; (cpp-s4: a pointer's, [basic.lookup.argdep]/3.4, its pointee's: any's `any_cast<_Up>(&__any)` finds the
-         ;; pointer overloads declared after it)
-         :let [t (loop [t (abi/unq (abi/non-ref (:ty a)))] (if (abi/ptr? t) (recur (abi/unq (:to t))) t))] :when (abi/class? t)
-         :let [acls (#'sema/adl-classes args)]
-         ns (sema/adl-class-nss (:id t))
-         e (binding [sema/*cutoff* Long/MAX_VALUE] (#'sema/own-names ns nm))
-         :when (and (= :tmpl (:e e)) (= :fn (:tk e)) (#'sema/friend-visible? acls e))]
-     (:id e))))
+  (let [acls (#'sema/adl-classes args)]
+    (friend-tids! acls nm)
+    (distinct
+     (for [ns (sema/adl-args-nss args)
+           e (binding [sema/*cutoff* Long/MAX_VALUE] (#'sema/own-names ns nm))
+           :when (and (= :tmpl (:e e)) (= :fn (:tk e)) (#'sema/friend-visible? acls e))]
+       (:id e)))))
 
 (defn- too-few-args?
   "CX12 (the checker): the call's arguments fewer than the function template's parameters that are no pack and have no
@@ -7618,7 +7638,7 @@
     (when (and (sema/checking?) (empty? tids) (seq (:tmpls callee)) (not (:obj callee)) (not (:qualified callee)) (string? (:name callee))
                (nil? (:targs-text callee))
                (every? #(some? (:friend-cls (tmpl %))) (:tmpls callee))
-               (every? #(when-let [f (sema/fnd %)] (and (:friend-cls f) (not (contains? acls (:friend-cls f))))) (:fns callee)))
+               (every? #(when-let [f (sema/fnd %)] (not (#'sema/friend-visible? acls f))) (:fns callee)))
       (throw (ex-info (str "codegen: use of undeclared identifier '" (:name callee) "' (only hidden friends declare it)") {:codegen/refused :undecl})))
     (let [sure (atom 0) doubt (atom 0)
           ;; (cpp-tpl2, the checker: each sure drop's substitution failure, cx-subst-fail!'s, with the node the analysis was at:
@@ -8058,6 +8078,16 @@
                                               {:codegen/refused :redecl :cx/node pat})
                                      pat))))))))))
 
+(defn- plain-friend?
+  "cpp-owed-2-1225: whether the friend function declaration `k` in the class of `scope` names a function of its innermost enclosing
+  namespace by an unqualified name that is no template-id, the class no local one ([class.friend]/4, /9, [temp.friend]/1)."
+  [scope k]
+  (boolean
+    (and (loop [s scope] (cond (nil? s) false (= :ns (:kind s)) true (or (:cls s) (= :tparams (:kind s))) (recur (:parent s)) :else false))
+         (empty? (#'sema/qualifier-before k)) (not (pos? (long (or (:_qtmpl k) 0))))
+         (not-any? #(= "TemplateArgument" (:kind %)) (:inner k))
+         (not (re-find (re-pattern (str "\\b" (java.util.regex.Pattern/quote (:name k)) "\\s*<[^()]*>\\s*\\(")) (str (#'sema/node-text k)))))))
+
 (defn- friend!
   "A friend declaration in a class: a function (or function template) defined there is a member of the innermost
   enclosing namespace ([class.friend]/6-7), inline, its body's names those of the class; a declaration alone or a
@@ -8083,9 +8113,11 @@
         ;; argument-dependent lookup asks, sema's befriended?: [basic.lookup.argdep]/4.3, a namespace-scope friend declared in an
         ;; associated class is visible though another class defines it; <chrono>'s month declares `friend year_month
         ;; operator/(const year&, const month&)`, year_month defines it, and tzdb.cc's `year::min()/January` found none)
+        ;; (cpp-owed-2-1225: the checker's too, where the queue 602's below does not declare it at once; :plain, an unqualified name of
+        ;; no template-id in a class of a namespace, the friend declaration then the function's own where the namespace has none)
         (do
-        (when (and (not (sema/checking?)) (:cls scope) (string? (:name k)) (seq (:name k)))
-          (abi/update-cls! (:cls scope) update-in [:friend-decls (:name k)] (fnil conj []) {:fs fs :k k}))
+        (when (and (:cls scope) (string? (:name k)) (seq (:name k)))
+          (abi/update-cls! (:cls scope) update-in [:friend-decls (:name k)] (fnil conj []) {:fs fs :k k :plain (plain-friend? scope k)}))
         ;; (cpp-sema-misc, the checker: [temp.inst]/3 with [temp.friend]/1, a friend function's declaration in a class template's
         ;; specialization is instantiated with it: its type's substitution error the program's, at the friend, as a member's;
         ;; template/friend43.C's `friend void foo<>(typename T::X);` of A<int>)
@@ -8154,6 +8186,7 @@
           (when-let [fid (try (#'sema/declare-fn! fs k) (catch arbace.lang.ExceptionInfo _ nil))]
             (let [f (sema/fnd fid)
                   old (some (fn [e] (when (and (= :fn (:e e)) (#'sema/same-sig? (sema/fnd (:id e)) f)) (:id e))) (.get ^java.util.HashMap (:names ns) (:name k)))]
+              (abi/update-cls! (:cls scope) update-in [:friend-decls (:name k)] (fn [ds] (conj (pop ds) (assoc (peek ds) :fid (or old fid)))))
               (when-not old
                 (enter! ns (:name k) {:e :fn :id fid :pos (long (or (:_b k) 0)) :friend-cls (:cls scope)})
                 (upd-fn! fid assoc :friend-cls (:cls scope) :cx-friend-decl true))))))
@@ -8166,6 +8199,7 @@
         (let [f (sema/fnd fid)
               old (some (fn [e] (when (and (= :fn (:e e)) (#'sema/same-sig? (sema/fnd (:id e)) f)) (:id e))) (.get ^java.util.HashMap (:names ns) (:name k)))
               id (or old fid)]
+          (when (:cls scope) (abi/update-cls! (:cls scope) update-in [:friend-decls (:name k)] (fnil conj []) {:fid id}))
           (when dflt? (alone! (nil? old)) (upd-fn! id assoc :friend-default true))
           ;; (cpp-sema-types, the checker: [temp.inst]/3 with [basic.def.odr]/1, a friend function defined in a class template is
           ;; defined by each specialization instantiated: a function another specialization (or a namespace-scope definition)
@@ -8208,6 +8242,10 @@
                    (not-any? #(and (map? %) (#{:ttp :ttdep} (:k %))) (tree-seq coll? seq (:targs (abi/cls (:cls scope)))))
                    (not (sema/header-node? k)))
           (binding [*cx-friend-exc* true] (cx-friend-exc-spec! fs ns k pat)))
+        ;; (cpp-owed-2-1225: one declared alone, kept for the lookup that asks, friend-tids!)
+        (when (and pat (not (sema/body-of pat)) (:cls scope) (string? (:name k)) (plain-friend? scope pat))
+          (abi/update-cls! (:cls scope) update-in [:friend-tmpls (:name k)] (fnil conj [])
+                           {:fs fs :k k :constraint (or (:requiresClause k) (:requiresClause n))}))
         ;; each class specialization's friend template is a template of its own (its signature names the class)
         (when (sema/body-of pat)
           ;; or the definition of the namespace's earlier declaration of the template
@@ -8218,7 +8256,8 @@
                                                 (= (count (tparams k)) (count (:params o))))))
                                (:id %))
                              (.get ^java.util.HashMap (:names ns) (:name k)))]
-            (upd-tmpl! old assoc :pattern pat :params (tparams k) :scope fs :sig nil)
+            (do (upd-tmpl! old assoc :pattern pat :params (tparams k) :scope fs :sig nil)
+                (when (:cls scope) (abi/update-cls! (:cls scope) update :friend-tids (fnil conj #{}) old)))
             (let [tid (next-id)]
               (swap! *tmpls* assoc tid (cond-> {:id tid :tk :fn :name (:name k) :scope fs :path (:path ns) :params (tparams k) :pattern pat
                                                 :pos (:_b k) :insts {}}
@@ -9702,7 +9741,8 @@
       ;; (cpp-sema-inst (5), the checker: [namespace.memdef]/3 of C++17 ([dcl.meaning.general]/2.3 since C++20), a friend function
       ;; template declared in a class first is visible to ordinary lookup once its namespace declares it: no hidden friend any more,
       ;; as sema's redeclared function; template/friend57.C's `template<typename T> void h(T);` after S's friend h)
-      (when (and old (sema/checking?) (= :ns (:kind scope)) (:friend-cls (tmpl old)) (empty? (#'sema/qualifier-before pattern)))
+      ;; (cpp-owed-2-1225: the code generator's too)
+      (when (and old (= :ns (:kind scope)) (:friend-cls (tmpl old)) (empty? (#'sema/qualifier-before pattern)))
         (upd-tmpl! old dissoc :friend-cls)
         (let [^java.util.HashMap m (:names scope)]
           (when-let [es (.get m (:name n))]
@@ -11798,6 +11838,7 @@
          ;; packs its names name to each element, nil when it names none)
          :pack-scopes (fn [scope nms] (let [packs (packs-named scope nms)] (when (seq packs) (elementwise scope packs))))
          :var-template var-template
+         :tmpl-scope (fn [tid] (:scope (tmpl tid))) ; (sema's assoc-entities, a template template argument's place: cpp-owed-2-1225)
          :dependent-name (fn [scope parts]
                            (let [es (sema/lookup scope (first parts)) e (first (filter #(= :type (:e %)) es))]
                              (when (and e (#{:tparam :tdep :tspec} (:k (:ty e))))

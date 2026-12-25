@@ -18948,56 +18948,97 @@
       (concat (when ns (map (fn [n] [:ns n]) (adl-nss ns)))
               (when-let [c (:cls ds)] [[:cls c]])))))
 
-(defn adl-class-nss
-  "cpp-s3: the namespaces associated with the class `cid` ([basic.lookup.argdep]/3): its innermost enclosing namespace's
-  (adl-nss), its bases', and for a class template's specialization its template type arguments' (classes, and the classes
-  pointers, references and arrays name), each class once; pr77550.C's distance(begin, end), std::distance found through an
-  iterator adaptor's argument std::F<...>. Scopes by identity."
-  [cid]
-  (let [seen (java.util.HashSet.) out (java.util.ArrayList.) nss (java.util.IdentityHashMap.)]
-    (letfn [(ty! [t]
-              (cond (map? t) (let [t (abi/unq t)]
-                               (cond (abi/class? t) (cls! (:id t))
-                                     ;; (cpp-s11: an enumeration's namespace and class, [basic.lookup.argdep]/3.3, also as
-                                     ;; a template argument's, /3.2)
-                                     (abi/enum? t) (doseq [[k x] (enum-assoc (:id t))]
-                                                     (if (= :cls k) (cls! x) (when-not (.containsKey nss x) (.put nss x true) (.add out x))))
-                                     (#{:ptr :ref :rref :arr} (:k t)) (ty! (or (:to t) (:of t)))
-                                     (:pack t) (doseq [x (:pack t)] (ty! x))
-                                     :else nil))
-                    :else nil))
-            (cls! [cid]
-              (when (and cid (.add seen cid))
-                (let [c (abi/cls cid)]
-                  (when-let [o (:outer c)]
-                    (doseq [n (adl-nss (loop [s o] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s)))))]
-                      (when (and n (not (.containsKey nss n))) (.put nss n true) (.add out n))))
-                  (doseq [b (:bases c)] (cls! (:cls b)))
-                  (doseq [a (:targs c)] (ty! a)))))]
-      (if (map? cid) (ty! cid) (cls! cid))
-      (vec out))))
-
-(defn- adl-classes
-  "cpp-s8: the classes associated with the arguments `args` ([basic.lookup.argdep]/3: each class argument's class, its
-  bases, a specialization's template type arguments' classes; a pointer's or reference's pointee's), as a set of ids."
-  [args]
-  (let [seen (java.util.HashSet.)]
-    (letfn [(ty! [t]
+(defn- assoc-entities
+  "The associated entities of the types `ts` ([basic.lookup.argdep]/3): the classes, a set of ids, and the namespaces, scopes by identity,
+  each once. A class's: itself, the class it is a member of, its bases (themselves alone, not their template arguments'), and of a template's
+  specialization those of its type arguments and the places of its template template arguments; an enumeration's place (cpp-s11:
+  <system_error>'s error_condition(errc)); of a pointer, a reference and an array those of what it is made of, of a function type its
+  parameters' and its result's, of a pointer to member its class's and the member's type's. A value adds nothing. (cpp-s3, cpp-s8:
+  pr77550.C's distance(begin, end), std::distance found through an iterator adaptor's argument std::F<...>. cpp-owed-2-1225: a base's
+  template arguments had added theirs; function types, pointers to members, enclosing classes and template template arguments had added
+  nothing; and one walk for the classes and the namespaces, which had been two that differed.)"
+  [ts]
+  (let [seen (java.util.HashSet.) alone (java.util.HashSet.) bases (java.util.HashSet.) out (java.util.ArrayList.) nss (java.util.IdentityHashMap.)]
+    (letfn [(ns! [n] (when (and n (not (.containsKey nss n))) (.put nss n true) (.add out n)))
+            (in-ns! [o] ; (the innermost enclosing namespace of the scope `o`)
+              (when o (doseq [n (adl-nss (loop [s o] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s)))))] (ns! n))))
+            (place! [o] (when (:cls o) (.add alone (:cls o))) (in-ns! o)) ; (and the class whose member is declared there)
+            (base! [cid] (when (and (integer? cid) (.add bases cid)) (let [c (abi/cls cid)] (in-ns! (:outer c)) (doseq [b (:bases c)] (base! (:cls b))))))
+            (ty! [t]
               (when (map? t)
                 (let [t (abi/unq t)]
                   (cond (abi/class? t) (cls! (:id t))
-                        ;; (cpp-s11: a member enumeration's class, [basic.lookup.argdep]/3.3)
-                        (abi/enum? t) (doseq [[k x] (enum-assoc (:id t)) :when (= :cls k)] (cls! x))
+                        (abi/enum? t) (doseq [[k x] (enum-assoc (:id t))] (if (= :cls k) (.add alone x) (ns! x)))
+                        (abi/mptr? t) (do (if (map? (:cls t)) (ty! (:cls t)) (cls! (:cls t))) (ty! (:to t)))
                         (#{:ptr :ref :rref :arr} (:k t)) (ty! (or (:to t) (:of t)))
+                        (abi/fn? t) (do (ty! (:ret t)) (doseq [p (:ps t)] (ty! p)))
                         (sequential? (:pack t)) (doseq [x (:pack t)] (ty! x))
+                        (and (nil? (:k t)) (:tmpl t)) (when-let [h (:tmpl-scope @hooks)] (place! (h (:tmpl t))))
                         :else nil))))
             (cls! [cid]
-              (when (and cid (.add seen cid))
+              (when (and (integer? cid) (.add seen cid))
                 (let [c (abi/cls cid)]
-                  (doseq [b (:bases c)] (cls! (:cls b)))
+                  (place! (:outer c))
+                  (doseq [b (:bases c)] (base! (:cls b)))
                   (doseq [a (:targs c)] (ty! a)))))]
-      (doseq [a args] (ty! (:ty a)))
-      (set seen))))
+      (doseq [t ts] (ty! t))
+      (.addAll seen alone) (.addAll seen bases)
+      [(set seen) (vec out)])))
+
+(defn- adl-types
+  "The types whose entities the arguments `args` associate: each one's, and of a set of overloaded functions each function's
+  ([basic.lookup.argdep]/3, its last sentence)."
+  [args]
+  (mapcat #(cons (:ty %) (when (#{:fnset :mptr-fnset} (:op %)) (map (fn [f] (:ty (fnd f))) (:fns %)))) args))
+
+(defn adl-class-nss
+  "The namespaces associated with the class `cid` (or the type)."
+  [cid]
+  (second (assoc-entities [(if (map? cid) cid {:k :class :id cid})])))
+
+(defn adl-args-nss "The namespaces associated with the arguments `args`." [args] (second (assoc-entities (adl-types args))))
+
+(defn- adl-classes
+  "cpp-s8: the classes associated with the arguments `args`, as a set of ids."
+  [args]
+  (first (assoc-entities (adl-types args))))
+
+(defn- friend-fid!
+  "The function that the `i`th friend declaration of the name `nm` in the class `a` declares, or nil. One declared alone, kept with its
+  class by template.ae's friend!, is declared here, on the first lookup that asks: the namespace's function of its signature, or else one
+  that argument-dependent lookup alone finds ([class.friend]/4, [basic.lookup.argdep]/4.3), entered so until the namespace declares it.
+  (cpp-owed-2-1225: `struct S { friend char g(It<S>); };` alone had been no candidate, and g(It<S>{}) called `long g(...)`.)"
+  [a nm i]
+  (let [d (get-in (abi/cls a) [:friend-decls nm i])]
+    (if (contains? d :fid)
+      (:fid d)
+      (let [keep! (fn [id] (abi/update-cls! a assoc-in [:friend-decls nm i :fid] id) id)
+            _ (keep! nil) ; (a type that asks for the name again)
+            fid (try (declare-fn! (:fs d) (:k d)) (catch Exception _ nil))
+            f (when fid (fnd fid))]
+        (when (and f (not (and (checking?) (dt-dependent? (:ty f)))))
+          (let [ns (loop [s (:fs d)] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))
+                old (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f)) (:id e))) (when ns (.get ^java.util.HashMap (:names ns) nm)))]
+            (when (and ns (not old) (:plain d))
+              (enter! ns nm {:e :fn :id fid :pos (long (or (:_b (:k d)) 0)) :friend-cls a})
+              (upd-fn! fid assoc :friend-cls a :cx-friend-decl true))
+            (keep! (or old fid))))))))
+
+(defn- friend-fids! "friend-fid! of every friend declaration of `nm` in the classes `acls`." [acls nm]
+  (doseq [a acls i (range (count (get (:friend-decls (abi/cls a)) nm)))] (friend-fid! a nm i)))
+
+(defn- befriended?
+  "cpp-rt-own4: whether the hidden friend `e` (a lookup's entry, a function or a function template) is declared a friend by one of the
+  associated classes `acls` too ([basic.lookup.argdep]/4.3: a friend declared in an associated class is visible, wherever it is defined).
+  (cpp-owed-2-1225: the checker's too, and a template's.)"
+  [acls e]
+  (if (or (= :tmpl (:e e)) (:tk e))
+    (some #(contains? (:friend-tids (abi/cls %)) (:id e)) acls)
+    (let [g (fnd (:id e)) nm (:name g)]
+      (some (fn [a]
+              (some (fn [i] (when-let [fid (friend-fid! a nm i)] (or (= fid (:id e)) (same-sig? (fnd fid) g))))
+                    (range (count (get (:friend-decls (abi/cls a)) nm)))))
+            acls))))
 
 (defn- friend-visible?
   "cpp-s8: whether the entity `e` (a lookup's entry) is visible to a call with arguments of the associated classes `acls`:
@@ -19007,45 +19048,17 @@
   const _It&)` had been a candidate for every `a == b`, and its constraint's satisfaction for a __normal_iterator recursed
   through iterator_traits into itself."
   [acls e]
-  (let [c (:friend-cls e)] (or (nil? c) (contains? acls c))))
-
-(defn- befriended?
-  "cpp-rt-own4 (the code generator): whether the hidden friend `e` named `nm` is declared a friend by one of the associated
-  classes `acls` ([basic.lookup.argdep]/4.3: a friend declared in an associated class is visible, wherever it is defined);
-  each class's friend declarations alone (template.ae's friend!) declared here once, on the first lookup that asks, and
-  matched by signature."
-  [acls e nm]
-  (and (not (checking?)) (:friend-cls e)
-       (let [g (fnd (:id e))]
-         (some (fn [a]
-                 (let [ds (get (:friend-decls (abi/cls a)) nm)]
-                   (some (fn [i]
-                           (let [d (nth ds i)
-                                 fid (if (contains? d :fid)
-                                       (:fid d)
-                                       (let [fid (try (declare-fn! (:fs d) (:k d)) (catch Exception _ nil))]
-                                         (abi/update-cls! a assoc-in [:friend-decls nm i :fid] fid)
-                                         fid))]
-                             (and fid (same-sig? (fnd fid) g))))
-                         (range (count ds)))))
-               acls))))
+  (let [c (:friend-cls e)] (or (nil? c) (contains? acls c) (boolean (befriended? acls e)))))
 
 (defn- adl-fns
-  "The functions named `nm` in the namespaces of the class arguments' classes ([basic.lookup.argdep], for classes)."
+  "The functions named `nm` that argument-dependent lookup finds for the arguments `args` ([basic.lookup.argdep])."
   [args nm]
-  (distinct
-   (for [a args
-         ;; (cpp-s4: a pointer's, [basic.lookup.argdep]/3.4, its pointee's)
-         :let [pt (loop [t (abi/unq (abi/non-ref (:ty a)))] (if (abi/ptr? t) (recur (abi/unq (:to t))) t))
-               ;; (cpp-s11: an enumeration's too, [basic.lookup.argdep]/3.3: <system_error>'s error_condition(errc) calls
-               ;; make_error_condition(__e) after `using __adl_only::make_error_condition;`, a deleted nullary function,
-               ;; and std::make_error_condition(errc) is found by the enumeration errc's namespace alone; it had been
-               ;; "no viable function among 1 for 1 arguments")
-               cid (or (class-id pt) (when (abi/enum? pt) pt))] :when cid
-         :let [acls (adl-classes args)]
-         ns (adl-class-nss cid)
-         e (binding [*cutoff* Long/MAX_VALUE] (own-names ns nm)) :when (and (= :fn (:e e)) (or (friend-visible? acls e) (befriended? acls e nm)))]
-     (:id e))))
+  (let [[acls nss] (assoc-entities (adl-types args))]
+    (friend-fids! acls nm)
+    (distinct
+     (for [ns nss
+           e (binding [*cutoff* Long/MAX_VALUE] (own-names ns nm)) :when (and (= :fn (:e e)) (friend-visible? acls e))]
+       (:id e)))))
 
 (defn- sure-assoc-nss
   "CX12 (the checker): the associated namespaces of the arguments `args` ([basic.lookup.argdep]/3) when the slice knows
