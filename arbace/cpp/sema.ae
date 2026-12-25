@@ -2926,6 +2926,13 @@
   [class.default.ctor]/4 one that is used), or nil."
   nil)
 
+(defn- cx-addressed!
+  "cpp-adl-off-1225 (the checker): the address of the function `fid` is taken, :cx-addressed: a template's is instantiated ([temp.inst]/4)."
+  [fid]
+  (when (and fid (checking?) (not *unevaluated*)) (let [f (fnd fid)] (when (and f (not (:cx-addressed f))) (upd-fn! fid assoc :cx-addressed true)))))
+
+(defn- fnaddr-node "The pointer to the function `f`." [f] (cx-addressed! f) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
+
 (defn- cx-needed!
   "cx2-assert-1225 (the checker): the definition of the class `id` is needed here, :cx-needed, read of an implicit instantiation (sassert-needed?);
   not by its own members, while it is being defined; by an implicit member function of a specialization, *cx-needing*, when that one is needed
@@ -11632,10 +11639,11 @@
                                      (if (abi/mptr? mt) (let [to (:to (:ty (mptr-fn-node %)))] (or (= to (:to mt)) (= (dissoc to :nx) (:to mt)))) (= (:ty g) ft))))]
     (when-let [f (or (first (filter same? (concat (:fns e) (:cx-statics e))))
                      (when-let [h (and (:tset e) (:fnaddr-specs @hooks))] (first (filter same? (h (:tset e) ft)))))]
-      (if (abi/mptr? mt) (mptr-fn-node f) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}))))
+      (if (abi/mptr? mt) (mptr-fn-node f) (fnaddr-node f)))))
 
 (defn mptr-fn-node [fid]
   (let [f (fnd fid)]
+    (cx-addressed! fid)
     {:op :mptr-fn :fn fid :ty {:k :mptr :cls (:cls f) :to (cond-> (:ty f) (:cq f) (assoc :cq true) (:vq f) (assoc :vq true)
                                                               (:refq f) (assoc :refq (:refq f))
                                                               ;; (cpp-rt-own4, the code generator: a noexcept member function's type is
@@ -11758,7 +11766,7 @@
       ;; (cpp-diff-6-1224, the code generator: the set kept beside its function for the target type to choose from: `int (*p)(int) = s` of
       ;; `int s(char)` and `template <class T> int s(T)` was s(char); cpp-checker-right-2-1224: the checker's too, which had refused it)
       (= :fnset (:op e)) (if-let [f (fn-matching e nil)]
-                           (after-object (:obj e) (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+                           (after-object (:obj e) (cond-> (fnaddr-node f)
                              (and (seq (:tmpls e)) (not (:obj e))) (assoc :set e)))
                            e)
       (= :mptr-fnset (:op e)) (if (and (= 1 (count (:fns e))) (not (:open e)))
@@ -12484,7 +12492,7 @@
   (when (and (checking?) (= :fnaddr (:op e)) (= :fnset (:op (:set e)))) (cx-fnaddr-ambiguous! (:set e) t))
   (let [e (if (and (= :fnset (:op e)) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
             (if-let [f (fn-matching e (:to (abi/unq t)))]
-              {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+              (fnaddr-node f)
               (do (cx-fnaddr-sure-miss! e (:to (abi/unq t)))
                   ;; (cpp-tmpl-c, the checker: a template-id whose written arguments surely fail every template of the set,
                   ;; [temp.arg.explicit]/2-3 with [over.over]/2: GCC's "no matches converting function 'bar' to type ...", its
@@ -12517,7 +12525,7 @@
                                           (when-let [h (:fnaddr-sure-none? @hooks)] (h (:set e) (:to (abi/unq t)))))
                                  (fail :overload "no matches converting function '" (or (:name (:set e)) "") "' to the pointer's function type"))
                                nil)))]
-            {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+            (fnaddr-node f)
             e)
         ;; (cpp-sema-inst (5): `&f<int>` of templates alone, its specializations all surely without the target's type or their
         ;; constraints satisfied: GCC's "no matches converting function", [over.over]/2 and /5; cpp2a/concepts-fn1.C's
@@ -16656,7 +16664,7 @@
           ;; [over.over]: `int (&f)(int) = twice;`, a conversion function template's `return twice;`)
           (and (= :fnset (:op e)) (abi/fn? (abi/unq pt)))
           (if-let [f (fn-matching e (abi/unq pt))]
-            {:i :bind :e {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}}
+            {:i :bind :e {:op :deref :e (fnaddr-node f) :ty (:ty (fnd f)) :cat :lv}}
             (fail :init "no function of the set matches the reference"))
           ;; (cpp-packed-ref-1224: a packed field, packed-lv?, bound directly only by a reference to a packed class; another
           ;; reference refused or bound to a temporary of its value, as g++ 15.2 makes it, in both modes: packed-bind)
@@ -23531,7 +23539,7 @@
                                            ;; (queue 514, the checker: the address of a name that is one function and no template
                                            ;; is typed by it exactly, :one, so a deduction from it may fail surely)
                                            ;; (cpp-requires-1224, the code generator: the object expression evaluated, `&gr().g<3>`)
-                                           (cond->> (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+                                           (cond->> (cond-> (fnaddr-node f)
                                              (and (empty? (:tmpls e)) (< 1 (count (distinct (:fns e))))) (assoc :set e)
                                              ;; (cpp-diff-6-1224, the code generator: a set with function templates, `&s` for an int (*)(int);
                                              ;; cpp-checker-right-2-1224: the checker's too)
@@ -25193,7 +25201,7 @@
                    (let [f (first (:fns e)) g (fnd f)] (when (and g (not (and (:cls g) (not (:static g))))) f)))
                  (when (and (not (checking?)) (= :fnset (:op e)) (empty? (:fns e)) (not (:obj e))) ; (cpp-loud-1224: `auto &r = tf<short>;`)
                    (when-let [h (:single-spec @hooks)] (h e))))]
-    {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}
+    {:op :deref :e (fnaddr-node f) :ty (:ty (fnd f)) :cat :lv}
     e))
 
 (defn implicit-inst?
@@ -25301,7 +25309,7 @@
                 ;; (an overload set's type before))
                 e (if-let [f (when (and (= :fnset (:op e)) (nil? (fn-matching e nil)) (empty? (:fns e)))
                                (when-let [h (:single-spec @hooks)] (h e)))]
-                    (if (and (:cls (fnd f)) (not (:static (fnd f)))) e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
+                    (if (and (:cls (fnd f)) (not (:static (fnd f)))) e (fnaddr-node f))
                     e)
                 et (if (abi/class? (abi/unq (:ty e))) (abi/unq (:ty e)) (abi/unq (:ty (rv e))))]
             (cond-> et (:c t) (assoc :c true) (:v t) (assoc :v true)))
@@ -28498,10 +28506,15 @@
   []
   (when-let [late (seq (some-> *cx-late-sasserts* deref))]
     (let [bare (fn [t] (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))
+          ;; (cpp-adl-off-1225, a32a's y4.cpp: a function's definition; a template's that nothing calls is not instantiated, [temp.inst]/4-5:
+          ;; `Never<T> body() { throw 1; }` of a class template; a virtual one may be, and g++ and clang++ do)
+          defined? (fn [f] (and (:body f)
+                                (or (not (or (:tinst f) (and (:cls f) (abi/implicit-inst? (:cls f))))) (:virtual f)
+                                    (:cx-addressed f) (contains? (some-> *cx-odr-fns* deref) (:id f)) (some-> (:cls f) abi/cls :explicit-inst-def))))
           ;; (an object of it: a variable defined, a parameter or a result by value of a function defined)
           objs (into #{} (keep (fn [t] (when (map? t) (let [u (bare t)] (when (abi/class? u) (:id u))))))
-                     (concat (for [[_ v] @*vars* :when (or (:defined v) (and (:fn v) (not (:cx-block-extern v)) (contains? #{:local :param :static-local} (:storage v)) (:body (fnd (:fn v)))))] (:ty v))
-                             (for [[_ f] @*fns* :when (:body f) t (cons (:ret (:ty f)) (:ps (:ty f)))] t)))]
+                     (concat (for [[_ v] @*vars* :when (or (:defined v) (and (:fn v) (not (:cx-block-extern v)) (contains? #{:local :param :static-local} (:storage v)) (defined? (fnd (:fn v)))))] (:ty v))
+                             (for [[_ f] @*fns* :when (defined? f) t (cons (:ret (:ty f)) (:ps (:ty f)))] t)))]
       (doseq [[cid e n] late]
         (if (sassert-needed? objs cid)
           (*on-refusal* e n)
