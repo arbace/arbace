@@ -1,4 +1,5 @@
-// c-va-align-1224: a class aligned at 16 bytes that travels in registers, after one long (abi-va-registers): ci's va_arg read 1340 for 1234
+// c-va-align-1224: a class aligned at 16 bytes that travels in registers, after one long (abi-va-registers): ci's va_arg read 1340 for 1234, then it was
+// refused by name; va-closures-1225 leaves the slot before it empty
 #include <stdarg.h>
 #include <stdio.h>
 struct alignas(16) E { long a, b; };

@@ -1,5 +1,5 @@
 // c-va-align-1224: classes aligned at 16 bytes that travel in registers, where ci lays their parts as va_arg looks for them: at a multiple of 16, whole
-// (abi-va-registers-odd, -half: where it does not, refused by name; the psABI's va_arg finds them in the register save area, which ci has not).
+// (abi-va-registers-odd, -half: where they must be moved there; the psABI's va_arg finds them in the register save area, which ci has not).
 #include <stdarg.h>
 #include <stdio.h>
 struct alignas(16) E { long a, b; };

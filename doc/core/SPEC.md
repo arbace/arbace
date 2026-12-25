@@ -37695,7 +37695,7 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   the C that the IR is lowered to gives an argument on the stack its alignment and keeps one of 16 bytes or less there (`va-arg-overaligned.cpp`, right through gcc and,
   since c-va-align-1224, on the core's roads, which lay a variadic argument aligned at 16 bytes or more at the next multiple of it, c/SPEC §7.9: `llvm-va-align.ll`, `llvm-va-align-ok.ll`,
   `llvm-va-arg-align.ll`. A class aligned at 16 that travels in registers, `struct alignas(16) E { long a, b; }`, is plain i64s in the IR: ci has no register save area, so the code generator
-  refuses by name, class `va-align`, a call that would lay it at an odd slot or by less than its size, silent/abi-va-registers; clang's IR of one is taken, LIMITS. An eightbyte of one float, `struct { long a; float b; }`,
+  marks its first part (`"arbace-va-class"`, va-closures-1225; a call that would lay it at an odd slot or by less than its size was refused before), which the lowering passes as one struct and the direct emission at its place, silent/abi-va-registers-odd and -half; clang's IR of one is taken, LIMITS. An eightbyte of one float, `struct { long a; float b; }`,
   is a `float` among the IR's variadic arguments, its four bytes on every road since c-va-align-cx-1224, `llvm-va-float.ll`, silent/abi-va-float: a double had been in its place); a class
   with a reference member has a deleted assignment operator, a reference to a function's too (`function-references.cpp`).
 
