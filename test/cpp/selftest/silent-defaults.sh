@@ -25,6 +25,11 @@
 # cpp-macro-heads-1225: dropped-definition, a member whose definition the header lost, refused by name at its use; -unused, the same header, taken.
 # cpp-macro-heads-1225: tparam-ok-hidden-ool, -class, -tmpl and -local, a member's name against the parameter of a definition's header outside the class (300 was 44).
 # And member-init-names, a default member initializer against the constructor's parameters (3 was 10).
+# cpp-ordinary-cures-1225: constexpr-if-this, an if constexpr's condition in a member function, a member template and a lambda (requires { this->n; } had been
+# false, its this unknown); bit-cast and bit-cast-std, __builtin_bit_cast and std::bit_cast in constants and at run time (refused before);
+# bit-cast-ptr-const, a pointer's bit_cast in a constant expression, refused by [bit.cast]/3's reason.
+# And constexpr-if-lambda-copy, -ref, -member, -this, -template and -nested, an if constexpr's condition in a lambda naming a constexpr local of the
+# enclosing function: no odr-use, not captured, read as its constant (refused: read through the closure's this; with [this], "a variable the lambda does not capture").
 # outside-default-*, specialization-default-argument and member-enum-underlying, a default argument or an underlying type no definition outside may have, refused;
 # member-enum-nested, a member class's enumeration and a partial specialization's defined outside (clang++'s output; g++ refuses the program).
 # cpp-this-param-1224: this-param-qualified and -override, an explicit object parameter where none may be, refused by name.

@@ -8659,16 +8659,10 @@
     (let [i (init-for (abi/unq vt) e {:scope scope :statics (atom [])} (if (#{"call" "list"} form) :direct :copy))] (if (= :expr (:i i)) (rv (:e i)) e))
     e))
 
-(defn const-int
-  "The value of the integral constant expression `n`; with a variable's type `vt`, its initializer's converted to it ([dcl.init]:
-  fault-classes-1223, `const unsigned char c = 300;` had been read as 300, `const unsigned u = -1;` as -1), by the variable's `form`,
-  converted-init's."
-  [scope n & [vt form]]
-  (tick!)
-  ;; (queue 588: a main file's concept's constraint at its definition's cutoff, the scope's :cx-cutoff, template.ae's
-  ;; concept-satisfied?)
-  (let [e (binding [*cutoff* (long (or (:cx-cutoff scope) Long/MAX_VALUE))] (rv (analyze {:scope scope} n)))
-        ;; (queue 518: a variable's braced initializer of one element, the scalar it initializes, [dcl.init.list]/3.9:
+(defn- const-int-of
+  "const-int's value of the analyzed expression `e` (cpp-ordinary-cures-1225: constexpr-if-value's too, analyzed in its function's context)."
+  [scope e vt form]
+  (let [;; (queue 518: a variable's braced initializer of one element, the scalar it initializes, [dcl.init.list]/3.9:
         ;; integral_constant's `static constexpr T value {Value};` read by var-const-int in a constraint, cpp2a/concepts-pr67148.C's,
         ;; had been "not a constant: the expression :init-list")
         e (if (and (= :init-list (:op e)) (= 1 (count (:items e)))) (rv (first (:items e))) e)
@@ -8738,6 +8732,16 @@
         (if *ce-wide*
           (binding [*ce-manifest* true] (ev e))
           (narrow-out (binding [*ce-manifest* true *ce-wide* true] (ev e))))))))
+
+(defn const-int
+  "The value of the integral constant expression `n`; with a variable's type `vt`, its initializer's converted to it ([dcl.init]:
+  fault-classes-1223, `const unsigned char c = 300;` had been read as 300, `const unsigned u = -1;` as -1), by the variable's `form`,
+  converted-init's."
+  [scope n & [vt form]]
+  (tick!)
+  ;; (queue 588: a main file's concept's constraint at its definition's cutoff, the scope's :cx-cutoff, template.ae's
+  ;; concept-satisfied?)
+  (const-int-of scope (binding [*cutoff* (long (or (:cx-cutoff scope) Long/MAX_VALUE))] (rv (analyze {:scope scope} n))) vt form))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Constant evaluation ([expr.const]): the typed expressions of integral and floating values, calls of constexpr
@@ -10953,7 +10957,7 @@
         _ (bc-type-check! e (abi/non-ref (:ty x)) (abi/non-ref (:ty x)))
         n (* 8 (abi/size-of (abi/unq t)))
         _ (when (> n 65536) (not-constant "__builtin_bit_cast of a large object"))
-        v (if (abi/class? st) (ce-glvalue x env) (ce-eval x env))
+        v (if (or (abi/class? st) (abi/arr? st)) (ce-glvalue x env) (ce-eval x env))
         a (object-array n)]
     (bc-ser! a st v 0)
     (bc-de e a t 0)))
@@ -11584,7 +11588,8 @@
 
 ;; cpp-ce2 (the checker): __builtin_bit_cast(T, e), std::bit_cast's ([bit.cast]/1; clang's BuiltinBitCastExpr, GCC's
 ;; cp_build_bit_cast): T and e's type complete, trivially copyable, of one size, T no array (GCC's diagnostics); the value the
-;; constant evaluator's ce-bit-cast. The code generator's mode refuses it as before (no lowering yet).
+;; constant evaluator's ce-bit-cast. The code generator's too since cpp-ordinary-cures-1225: at run time the operand's bytes copied
+;; (codegen's bit-cast-src!), an array's from the array itself (not its decayed pointer); "a builtin expression __builtin_bit_cast" before.
 (declare trivially-copyable?)
 (defn- bc-trivially-copyable? [t]
   (let [u (abi/unq (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))]
@@ -11592,7 +11597,6 @@
          (or (abi/scalar? u) (and (abi/class? u) (trivially-copyable? (:id u)))))))
 
 (defn- bit-cast-expr [ctx t e]
-  (when-not (checking?) (fail :expr "a builtin expression __builtin_bit_cast"))
   (let [st (:ty e)
         ;; (a variable of incomplete type as the operand: GCC's "'v' has incomplete type" at the variable's declaration)
         bad-var (when (and (= :var (:op e)) (cx-incomplete-cls st) (not (cx-incomplete-cls t)))
@@ -11611,7 +11615,8 @@
         sz (if bad-var 0 (abi/size-of (abi/unq t))) ssz (if bad-var 0 (abi/size-of (abi/unq (abi/non-ref st))))]
     (when (not= sz ssz)
       (fail :bit-cast "'__builtin_bit_cast' source size '" ssz "' not equal to destination type size '" sz "'"))
-    (cond-> {:op :bit-cast :e (if (abi/class? (abi/unq st)) e (rv e)) :ty (abi/unq t) :cat :pr} bad-var (assoc :bad true))))
+    (cond-> {:op :bit-cast :e (if (or (abi/class? (abi/unq st)) (and (not (checking?)) (abi/arr? (abi/unq (abi/non-ref st))))) e (rv e)) :ty (abi/unq t) :cat :pr}
+      bad-var (assoc :bad true))))
 
 (declare materialize)
 
@@ -25942,9 +25947,18 @@
   "An if constexpr's condition's value ([stmt.if]/2: a contextually converted constant expression of type bool): an
   integral constant (const-int), or an object of class type converted to bool as a condition is (to-bool: its conversion
   function, explicit ones too, [conv]/4) and evaluated (`if constexpr (__is_invocable<...>{})`, std::map's
-  _Rb_tree::_S_key; CP332 (a))."
-  [scope cn]
-  (let [e (binding [*cutoff* Long/MAX_VALUE] (rv (analyze {:scope scope} cn)))
+  _Rb_tree::_S_key; CP332 (a)). Analyzed in the statement's context `ctx`, its function's: `requires { this->n; }` had been false
+  in a member function, `this` unknown there (cpp-ordinary-cures-1225). In a lambda, the context of its outermost enclosing
+  function's `this` and no closure: a constant expression odr-uses no variable it reads ([basic.def.odr]/5), so names none that a
+  lambda must capture ([expr.prim.lambda.capture]/7), nor `this` in an unevaluated operand: `constexpr int k = 3; [=] { if
+  constexpr (k == 3) ... }` reads k, its closure's sizeof 1 (refused, k read through the closure's `this`)."
+  [ctx cn]
+  (let [ctx (if-let [lam (:lambda ctx)]
+              (let [tt (loop [c (:encl lam)] (if-let [l (:lambda c)] (recur (:encl l)) (:this-type c)))]
+                (cond-> (dissoc ctx :lambda :xobj-self :this-type) tt (assoc :this-type tt)))
+              ctx)
+        scope (:scope ctx)
+        e (binding [*cutoff* Long/MAX_VALUE] (rv (analyze ctx cn)))
         _ (when-let [x (when-not (header-node? cn) (cce-fault {:scope scope :statics (atom [])} e abi/bool* "an if constexpr's condition" {:cond? true :any? true}))]
             (throw (ex-info (ex-message x) (assoc (ex-data x) :cx/node cn))))]
     (when (System/getenv "CPP_CONSTEXPR_IF_TRACE")
@@ -25956,7 +25970,7 @@
       (if (abi/class? (abi/unq (:ty e)))
         (let [v (binding [*cutoff* Long/MAX_VALUE *ce-manifest* true] (ce-eval (to-bool e)))]
           (if (number? v) v (if v 1 0)))
-        (const-int scope cn))
+        (const-int-of scope e nil nil))
       (catch arbace.lang.ExceptionInfo x
         (if (and (:codegen/not-constant (ex-data x)) (not (checking?)))
           (fail :constexpr-if "an if constexpr's condition not evaluated (" (.getMessage x) ")")
@@ -26211,7 +26225,7 @@
                                                 ;; if constexpr ([stmt.if]/2): the condition a constant, the discarded branch not analyzed
                                                 ;; (CX12, the checker: a condition [expr.const]/5 makes surely not constant, clang's
                                                 ;; err_constexpr_if_condition_expression_is_not_constant, at the condition)
-                                                [(let [cv-if (long (try (constexpr-if-value (:scope c) cn)
+                                                [(let [cv-if (long (try (constexpr-if-value c cn)
                                                                         (catch arbace.lang.ExceptionInfo x
                                                                           (if (and (checking?) (:cx/sure (ex-data x)))
                                                                             (throw (ex-info (str "codegen: constexpr if condition is not a constant expression ("
