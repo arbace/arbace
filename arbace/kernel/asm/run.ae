@@ -191,17 +191,16 @@
           :when (or (zero? (rem (+ at (long i)) 8)) (and (<= low w high) (begins w)))]
       w)))
 
-(defn- amd64-differences
-  "The cases of O's tables of differences, as places of its CODE: from each address in data that is not written and that an instruction
-  names, the words of 32 bits, each a distance from that address, or from an address of the same function's code that it names too (labels' addresses
-  that a program subtracts), as long as they lead to instructions and up to the next address so named; of them those in the
-  function that names the table. What lies there may be no table: a place too many is one more that a jump is compared with."
-  [o {:keys [insns]}]
-  (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
+(defn- table-cases
+  "The cases of O's tables of differences, as places of the instructions INSNS (CODE's :insns): from each address that an instruction names
+  (SAID, [[ADDRESS FUNCTION] ...]) in data that is not written, the words of 32 bits, each a distance from that address, or from an address of the
+  same function's code that it names too (labels' addresses that a program subtracts), as long as they lead to instructions and up to the next
+  address so named; of them those in the function that names the table. TEXT?, that a table may stand among instructions too (an assembler's
+  `.word .La - .Ltab` in .text). What lies there may be no table: a place too many is one more that a jump is compared with."
+  [o insns said text?]
+  (let [data (for [s (:sections o) :when (and (= 2 (bit-and (if text? 3 7) (long (:flags s)))) (pos? (count (:data s))))]
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
         word (fn [^long a] (some (fn [[^long from ^long n ^java.nio.ByteBuffer b]] (when (<= from a (+ from n -4)) (long (.getInt b (int (- a from)))))) data))
-        ;; [ADDRESS FUNCTION] of every number and address that an instruction names, where a jump or a call goes left out
-        said (for [[_ {:keys [insn ops to in]}] insns n (if (re-find #"^(J|CALL|TAILJ)" insn) [] (cons to ops)) :when (integer? n)] [(long n) in])
         named (reduce (fn [m [n in]] (if (word n) (update m n (fnil conj #{}) in) m)) (sorted-map) said)
         labels (when-not (= flat/*mutant* :labels-unread)
                  (reduce (fn [m [n in]] (if (= in (:in (get insns n))) (update m in (fnil conj #{}) n) m)) {} said))]
@@ -212,6 +211,35 @@
           :while x
           :when (in (:in x))]
       to)))
+
+(defn- amd64-differences
+  "The cases of O's tables of differences on amd64, as places of its CODE (`table-cases`): from the numbers and addresses that its instructions
+  name, a jump's or a call's left out, tables in data alone."
+  [o {:keys [insns]}]
+  (table-cases o insns (for [[_ {:keys [insn ops to in]}] insns n (if (re-find #"^(J|CALL|TAILJ)" insn) [] (cons to ops)) :when (integer? n)] [(long n) in]) false))
+
+(defn- riscv64-taken
+  "The addresses that CODE's instructions make on riscv64 (asm-indirect-1225): auipc and the addi after it that adds its low 12 bits (la, lla):
+  [[ADDRESS FUNCTION] ...]. Not lui's (medlow's %hi and %lo): their relocations keep the names in ours."
+  [{:keys [insns]}]
+  (for [[a {:keys [insn ops next in]}] insns :when (= "AUIPC" insn)
+        :let [{i :insn [_ r lo] :ops} (get insns next)]
+        :when (and (#{"ADDI" "C_ADDI"} i) (= r (first ops)))
+        :let [hi (long (second ops)) hi (if (>= hi 0x80000) (- hi 0x100000) hi)]]
+    [(+ (long a) (* 4096 hi) (long lo)) in]))
+
+(defn- riscv64-differences
+  "The cases of O's tables on riscv64, as places of its CODE (`table-cases`, asm-indirect-1225): at the addresses its instructions make
+  (`riscv64-taken`), in .text too. A linked file keeps no assembler's .L symbol that no relocation needed, so a case no table read finds traps
+  where it is jumped to; a table of 32-bit addresses (`.word .La`) has its cases by their names, which its relocations keep in ours."
+  [o {:keys [insns] :as code}]
+  (table-cases o insns (riscv64-taken code) true))
+
+(def ^:private taken
+  "The places whose addresses a program's instructions take, by the instruction set's directory: (fn [CODE]) [ADDRESS ...]. riscv64's, each
+  that is an instruction of the function that makes it: a jump through a register by a shift from it (cases of a fixed size) has the cases
+  whose addresses the program takes. amd64 and arm64 have none: flat/functions' candidates take the symbols that lea, adr, or adrp and add name."
+  {"riscv64" (fn [code] (for [[n in] (riscv64-taken code) :when (= in (:in (get (:insns code) n)))] n))})
 
 (def ^:private arm64-loads
   "The indexed loads of a switch's table on arm64, by record: [BYTES SIGNED?]."
@@ -360,13 +388,16 @@
   "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
   differences may lead to, O the linked file read, CODE flat/code-of's {:insns {ADDRESS {:insn :ops :to :next :prev :in}} ...}. Each is a place
   that a jump through a register is compared with, so one too many is harmless and one that is not found traps."
-  {"amd64" amd64-differences "arm64" arm64-differences})
+  {"amd64" amd64-differences "arm64" arm64-differences "riscv64" riscv64-differences})
 
 (defn- places-of
-  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits (`words-of`), and
-  those of its `differences`."
+  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits (`words-of`),
+  those of its `differences`, and those it has `taken`; with the metadata :tables, the differences' (flat/program's :places)."
   [isa o code]
-  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (when-not (= flat/*mutant* :words-unread) (words-of o code))))
+  (let [tables (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (vec (f o code)))]
+    (with-meta (vec (concat tables (when-let [f (when-not (= flat/*mutant* :taken-unread) (taken (:arch-dir isa)))] (f code))
+                            (when-not (= flat/*mutant* :words-unread) (words-of o code))))
+      {:tables (set tables)})))
 
 (defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
 (defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
