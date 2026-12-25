@@ -224,6 +224,10 @@
          (lit _ "arbace/jrt.traceNil" "test.Tracer" "nilDeref" 0)
          (lit _ "arbace/jrt.traceHidden" "test.Tracer" "hidden" FrameElide)
          (lit _ "arbace/jrt.TestStackTraces" "test.Tracer" "main" 0)
+         (lit _ "arbace/jrt.TestElideTop" "test.Tracer" "main" 0)
+         (lit _ "arbace/jrt.elideMake" "test.Maker" "make0" 0)
+         (lit _ "arbace/jrt.elideInner" "test.Maker" "make" 0)
+         (lit _ "arbace/jrt.elideOuter" "test.Maker" "make" 0)
          (lit _ "arbace/jrt.TestPrintStackTrace" "test.Tracer" "main" 0)
          (lit _ "arbace/jrt.tracePair" "test.Tracer" "pair" 0))))
 
@@ -297,6 +301,80 @@ suppression; one suppressed gives a new array each time.\n"
         top (assert (* StackTraceElement) (aget (.-A st) 0))]
     (when (or (!= (.String (.GetFileName__String top)) "throwable_test.go") (<= (.GetLineNumber__I top) 0))
       (.Errorf t "file and line: %s" (.String (StrOfObj top))))))
+
+(go/func TestElideTop
+  "TestElideTop: a trace leaves out its leading frames of the class ElideTop names, each way it is asked for, and is the trace of
+the same exception otherwise; setStackTrace and fillInStackTrace go past it; one array for every thread.\n"
+  [^{:tag (* testing/T)} t]
+  (let [all "test.Tracer.level2 test.Tracer.level1 test.Tracer.main"
+        made (fn ^Throwable_I [^string cls] (let [e (traceLevel1)] (.ElideTop (.Self_Throwable e) cls) (return e)))]
+    (when (!= (frames (made "test.Other")) all)
+      (.Errorf t "another class: %q" (frames (made "test.Other"))))
+    (when (!= (frames (made "test.Tracer")) "")
+      (.Errorf t "every frame's class: %q" (frames (made "test.Tracer"))))
+    ;; not a frame further down
+    (let [f (frames (elideOuter))]
+      (when (!= f "test.Tracer.level2 test.Tracer.level1 test.Maker.make test.Tracer.main")
+        (.Errorf t "a class below another's: %q" f)))
+    (let [e (elideInner)
+          want "test.Tracer.main"]
+      (when (or (!= (frames e) want) (!= (frames e) want))
+        (.Errorf t "the leading ones: %q" (frames e)))
+      (when (not (strings/HasPrefix (.String (StackTraceString e)) "java.lang.IllegalStateException: made\n\tat test.Tracer.main("))
+        (.Errorf t "printed: %s" (.String (StackTraceString e))))
+      ;; a trace set after the first use or before it is that one, whatever its classes
+      (let [st (.GetStackTrace__StackTraceElement1 (traceLevel1))
+            n (elideInner)]
+        (.ElideTop (.Self_Throwable e) "test.Tracer")
+        (.SetStackTrace_StackTraceElement1__V e st)
+        (.ElideTop (.Self_Throwable n) "test.Tracer")
+        (.SetStackTrace_StackTraceElement1__V n st)
+        (when (or (!= (frames e) all) (!= (frames n) all))
+          (.Errorf t "set: %q, %q" (frames e) (frames n))))
+      (.FillInStackTrace__Throwable e)
+      (when (!= (frames e) "test.Tracer.main")
+        (.Errorf t "filled in again: %q" (frames e))))
+    ;; asked for by many threads at once
+    (let [e (elideInner)
+          n 16
+          got (make (chan (* RefArray)) n)]
+      (for [i 0] (< i n) (inc! i)
+        (go ((fn [] (>! got (.ourStackTrace (.Self_Throwable e)))))))
+      (let [one (<! got)]
+        (for [i 1] (< i n) (inc! i)
+          (when (!= (<! got) one)
+            (.Error t "two threads, two traces")))
+        (when (!= (len (.-A one)) 1)
+          (.Errorf t "from other threads: %d frames" (len (.-A one))))))
+    ;; filled in again while its trace is made (here by the interpreted frames' snapshot): the trace from before is not kept
+    (let [x (.Self_Throwable (elideInner))]
+      (set! (.-interpTrace x) (supplierOf (fn ^any [] (.FillInStackTrace__Throwable x) nil)))
+      (let [before (.ourStackTrace x)]
+        (when (== before (.ourStackTrace x))
+          (.Error t "the trace made before fillInStackTrace is kept after it"))
+        (when (!= (.ourStackTrace x) (.ourStackTrace x))
+          (.Error t "filled in again: two traces"))))
+    ;; a nil one panics without the lock held: the next trace is made
+    (when (not (nilTracePanics nil))
+      (.Error t "a nil Throwable's trace"))
+    (.ourStackTrace (.Self_Throwable (elideInner)))))
+
+(go/func nilTracePanics "nilTracePanics tells whether the trace of the Throwable x panics.\n"
+  [^{:tag (* Throwable)} x]
+  :results [^bool panics]
+  (defer ((fn [] (set! panics (!= (recover) nil)))))
+  (.ourStackTrace x)
+  (return false))
+
+(go/func elideMake "an exception made by the class its trace leaves out\n" ^Throwable_I []
+  (let [e (IllegalStateException_New_String (Str "made"))]
+    (.ElideTop (.Self_Throwable e) "test.Maker")
+    e))
+(go/func elideInner ^Throwable_I [] (elideMake))
+(go/func elideOuter ^Throwable_I []
+  (let [e (traceLevel1)]
+    (.ElideTop (.Self_Throwable e) "test.Maker")
+    e))
 
 (go/func TestPrintStackTrace [^{:tag (* testing/T)} t]
   (let [outer (tracePair)]
