@@ -58,6 +58,8 @@
 (defn- mg* [matches] (list 'MG nil (L* (vec matches))))
 (defn- hcase [e alts] (L* (list 'HsCase nil e (mg* (map (fn [[p b]] (match* [p] b)) alts)))))
 (defn- funbind [name clauses] (L* (list 'FunBind nil (nmx name) (mg* (map (fn [[ps e]] (match* ps e)) clauses)))))
+;; (haskell-right-1224: a type without constructors: GHC's catch-all clause \_ z -> case z of {}; it was no clause, no program)
+(defn- empty-case [n wrap] [[[(vp n) (vp "z")] (wrap (hcase (v* (lname "z")) []))]])
 (defn- do* [stmts] (L* (list 'HsDo nil 'DoExpr (L* (vec stmts)))))
 (defn- bind* [p e] (L* (list 'BindStmt nil p e)))
 (defn- body* [e] (L* (list 'BodyStmt nil e)))
@@ -311,7 +313,7 @@
               [[wp (con-pat c [])] (mk-showstring op-con-str)]
               [[(vp "a") (con-pat c bs)]
                (ap* (v* show-paren) (op* (v* (lname "a")) ge-rdr (int* prec1)) nested)])))]
-    [(funbind showsprec (map (fn [c] (let [[ps e] (pats-etc c)] [ps e])) cons))]))
+    [(funbind showsprec (if (empty? cons) (empty-case "a" identity) (map (fn [c] (let [[ps e] (pats-etc c)] [ps e])) cons)))]))
 
 ;;; Bounded -----------------------------------------------------------------------------------
 
@@ -537,7 +539,9 @@
                                                   (ap* (v* fmap) (lam* [(vp (nth y 2))] (go a (v* y))) x)))))))
                          args (map (fn [t b] (go t (v* b))) (:tys c) (as-names "b" (:arity c)))]
                      [[(vp (if replace? "z" "f")) (bs-pat c)] (apply ap* (v* (:name c)) args)])))]
-        [(funbind fmap (map (mk false) cons)) (funbind repl (map (mk true) cons))]))))
+        (if (empty? cons)
+          [(funbind fmap (empty-case "f" identity)) (funbind repl (empty-case "a" identity))]
+          [(funbind fmap (map (mk false) cons)) (funbind repl (map (mk true) cons))])))))
 
 (defn- fold-part
   "A field's Foldable/Traversable part: nil (trivial) or a function expression taking the variable's function"
@@ -551,7 +555,9 @@
   (let [foldr-r (gv foldable-m "foldr") foldmap-r (gv foldable-m "foldMap") null-r (gv foldable-m "null") all-r (gv foldable-m "all")
         mempty (gv base "mempty") mappend (gv base "mappend")
         f (v* (lname "f")) z (v* (lname "z"))]
-    (when (and (seq cons) (every? (fn [c] (every? #(ok? var %) (:tys c))) cons))
+    (if (empty? cons)
+      [(funbind foldmap-r [[[wp wp] (v* mempty)]])]
+    (when (every? (fn [c] (every? #(ok? var %) (:tys c))) cons)
       (let [fresh (supply)
             ;; foldr: parts are \x z -> ...
             fr-part (fn fr [t]
@@ -603,7 +609,7 @@
                                       [[(bs-pat c)] (if (empty? xs) true-e (reduce (fn [acc x] (op* x and-rdr acc)) (last xs) (reverse (butlast xs))))]))))]
         [(funbind foldr-r (map foldr-clause cons))
          (funbind foldmap-r (map foldmap-clause cons))
-         (funbind null-r (map null-clause cons))]))))
+         (funbind null-r (map null-clause cons))])))))
 
 (defn gen-traversable [{:keys [cons var]}]
   (let [trav (gv trav-m "traverse") pure (gv base "pure") fmap (gv base "fmap") liftA2 (gv base "liftA2") ap (gv base "<*>")
@@ -634,7 +640,7 @@
                      (let [as (as-names "a" (:arity c))]
                        [[(vp "f") (con-pat c as)]
                         (ap-con (map v* as) (map part (:tys c)) #(apply ap* (v* (:name c)) %))]))]
-        [(funbind trav (map clause cons))]))))
+        [(funbind trav (if (empty? cons) (empty-case "f" #(ap* (v* pure) %)) (map clause cons)))]))))
 
 ;;; Generic, Generic1 (HF10-P34) -----------------------------------------------------------------
 ;;; GHC.Tc.Deriv.Generics: mkBindsRep's from and to (from x = M1 (case x of ...), to (M1 x) = case x of ...; the sum's
