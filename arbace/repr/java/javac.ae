@@ -7,6 +7,7 @@
   JN6 also the frozen JVM's, with its standard file manager against the running JDK (\"As built:
   JN6\": that branch left with the JVM's read)."
   (:require [arbace.string :as str]
+            [arbace.repr.java.parse :as parse]
             ;; JN10: javac's half of the tree interface installs itself (javac-hook) wherever javac reads
             [arbace.repr.java.javac-tree])
   (:import [com.sun.tools.javac.api JavacTool JavacTaskImpl]
@@ -58,6 +59,16 @@
     (doseq [[m p] patches] (.addPatch fm m (path-list p)))
     (.getTask tool nil fm dc others nil (List/copyOf (map #(.source fm (File. ^String %)) paths)))))
 
+(defn- nest-check!
+  "Queue 846 (after-tag 73): every file of `paths` parsed by the native parser for its nesting before javac's parser
+  reads it (arbace.repr.java.parse/nest-check): javac's parser recurses as the native one does, method by method, and on
+  javac's tool executable a Go stack overflow is fatal, so a text nesting past MAX-NEST is refused here by name, the tool
+  alive. A file the native parser cannot read for another reason is javac's to report."
+  [paths]
+  (doseq [p paths]
+    (when-let [text (try (slurp p :encoding "UTF-8") (catch Throwable _ nil))]
+      (parse/nest-check text p))))
+
 (defn analyze
   "Parse and attribute the Java files `paths` together with the javac options `opts`.
   Returns {:units [JCCompilationUnit ...], :context Context, :errors [..]}. The trees are
@@ -69,6 +80,7 @@
         _ (when-not file-manager-class
             (throw (ex-info (str "repr/java reads on javac's tool executable only (bin/repr-java; no "
                                  "jdk.internal.jrt.javac.FileManager here)") {})))
+        _ (nest-check! paths)
         task ^JavacTaskImpl (arbace-task tool dc paths opts)
         units (vec (.parse task))]
     (.analyze task)
@@ -86,6 +98,7 @@
         _ (when-not file-manager-class
             (throw (ex-info (str "repr/java parses with javac on javac's tool executable only (bin/repr-java; no "
                                  "jdk.internal.jrt.javac.FileManager here)") {})))
+        _ (nest-check! paths)
         task ^JavacTaskImpl (arbace-task tool dc paths opts)
         units (vec (.parse task))]
     {:units units :errors (diagnostics->errors dc)}))
