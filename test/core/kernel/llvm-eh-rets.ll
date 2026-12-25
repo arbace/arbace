@@ -2,6 +2,8 @@
 ; the dummy return of every result class: a struct, a small struct, an array, i128, i256, double, float, ptr, x86_fp80, i1, i16.
 ; Each function throws through a plain call and would return a nonzero value: unwound (an invoke into a catch) and, through a
 ; call site marked nounwind (no test: the protocol's dummy value seen; the flag then lowered by an invoke into a catch-all).
+; Everything runs in body, called by main's invoke with a catch-all: the search phase raises the flag only for an exception that
+; something takes (eh-search-1224), so those thrown at the nounwind call sites need a handler above; main's landing pad is never entered.
 ; Each runs on ci and on CR3's evaluator (bin/core-kernel llvm-direct's fixtures, the direct emission linked with
 ; arbace/cpp/rt/eh.c.ae's fragment and musl's) and by the composed path (arbace.llvm.run's lowering, C++'s check route, linked
 ; with the same layer as a unit of its own); each run's status 0, its error output empty and its output its header's lines.
@@ -283,7 +285,7 @@ define void @w_r16() {
   ret void
 }
 
-define i32 @main() personality ptr @__gxx_personality_v0 {
+define i32 @body() personality ptr @__gxx_personality_v0 {
 entry:
   %c0 = call i32 (ptr, ...) @printf(ptr @.cau)
   call void @inv(ptr @w_rs)
@@ -345,4 +347,15 @@ lp:
   br label %done
 done:
   ret i32 0
+}
+
+define i32 @main() personality ptr @__gxx_personality_v0 {
+entry:
+  %r = invoke i32 @body() to label %ok unwind label %lp
+ok:
+  ret i32 %r
+lp:
+  %p = landingpad { ptr, i32 } catch ptr null
+  %w = call i32 @puts(ptr @.wrong)
+  ret i32 3
 }
