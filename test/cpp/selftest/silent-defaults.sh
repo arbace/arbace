@@ -20,6 +20,11 @@
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
 # cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
+# cpp-macro-heads-1225: dropped-definition, a member whose definition the header lost, refused by name at its use; -unused, the same header, taken.
+# cpp-macro-heads-1225: tparam-ok-hidden-ool, -class, -tmpl and -local, a member's name against the parameter of a definition's header outside the class (300 was 44).
+# And member-init-names, a default member initializer against the constructor's parameters (3 was 10).
+# outside-default-*, specialization-default-argument and member-enum-underlying, a default argument or an underlying type no definition outside may have, refused;
+# member-enum-nested, a member class's enumeration and a partial specialization's defined outside (clang++'s output; g++ refuses the program).
 # cpp-this-param-1224: this-param-qualified and -override, an explicit object parameter where none may be, refused by name.
 # cpp-this-param-1224: param-dtor, a by-value parameter's destructor where the argument is a braced list, its class from a header.
 # cpp-this-param-1224: local-names and -2, names of entities local to qualified functions, NAME.names as g++ 15.2 and clang++ 23 write them.
@@ -32,6 +37,11 @@
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
+# cpp-param-shadow-1224: tparam-shadow-*, a template parameter's name declared again within its scope ([temp.local]/6), refused by name
+# (generated silently before; refused by both g++ 15.2 and clang++ 23, main's runs); tparam-ok-*, the right neighbours ([temp.local]/7,
+# /8, siblings, a friend's name) with their output by both compilers, and those the compilers differ on, which we take (using-nondep-base,
+# member-nondep-base, init-capture) or both take (using-block). Not here: /7 in a member's definition outside its class, whose member
+# hides the parameter of its name, which the generator gets wrong (it takes the parameter; checker-right/tparam-hidden-ool*).
 # cpp-checker-five-1224: partial-friends, a friend class template's partial specializations, whose arguments name private members.
 # cpp-checker-road-1224: noexcept-class-operand, a noexcept-specifier's operand of class type.
 # cpp-explicit-inst-1224: explicit-inst, -2, -3 with NAME.names and NAME.vars, what explicit instantiations define; explicit-inst-no-*, one that

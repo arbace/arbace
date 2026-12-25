@@ -1,0 +1,62 @@
+;; reify and deftype, mutable fields, Object's methods, Comparable, Iterable
+(ns cdiff.o06
+  (:import (java.util Iterator ArrayList Collections)))
+
+(defprotocol Counter (tick! [c]) (value [c]) (reset-to! [c n]))
+
+(deftype MutableCounter [^:unsynchronized-mutable n ^:volatile-mutable ticks]
+  Counter
+  (tick! [this] (set! n (inc n)) (set! ticks (inc ticks)) this)
+  (value [_] n)
+  (reset-to! [this k] (set! n k) this)
+  Object
+  (toString [_] (str "<counter " n " after " ticks ">")))
+
+(deftype Version [major minor]
+  Comparable
+  (compareTo [_ o]
+    (let [^Version o o c (compare major (.-major o))]
+      (if (zero? c) (compare minor (.-minor o)) c)))
+  Object
+  (equals [_ o] (and (instance? Version o) (= major (.-major ^Version o)) (= minor (.-minor ^Version o))))
+  (hashCode [_] (+ (* 31 major) minor))
+  (toString [_] (str major "." minor)))
+
+(deftype Countdown [n]
+  Iterable
+  (iterator [_]
+    (let [left (atom n)]
+      (reify Iterator
+        (hasNext [_] (pos? @left))
+        (next [_] (let [x @left] (swap! left dec) x)))))
+  arbace.lang.Seqable
+  (seq [_] (seq (range n 0 -1)))
+  arbace.lang.Counted
+  (count [_] n)
+  arbace.lang.ILookup
+  (valAt [this k] (.valAt this k nil))
+  (valAt [_ k d] (if (and (integer? k) (< -1 k n)) (- n k) d))
+  arbace.lang.IFn
+  (invoke [this k] (get this k)))
+
+(defn -main [& args]
+  (let [c (MutableCounter. 0 0)]
+    (dotimes [_ 5] (tick! c))
+    (println (value c) (str c))
+    (reset-to! c 100)
+    (tick! c)
+    (println (str c)))
+  (let [vs [(Version. 1 10) (Version. 1 2) (Version. 0 9)]]
+    (println (map str (sort vs)))
+    (println (compare (first vs) (second vs)) (= (Version. 1 2) (second vs)) (contains? (set vs) (Version. 0 9)))
+    (let [l (ArrayList. ^java.util.Collection vs)] (Collections/sort l) (println (mapv str l))))
+  (let [d (Countdown. 4)]
+    (println (seq d) (count d) (get d 1) (get d 9 :none) (d 0) (map inc d) (reduce + d))
+    (println (loop [it (.iterator ^Iterable d) acc []] (if (.hasNext it) (recur it (conj acc (.next it))) acc))))
+  (let [r (reify
+            Counter (value [_] 42)
+            Runnable (run [_] (println "running"))
+            java.util.concurrent.Callable (call [this] (value this)))]
+    (.run r)
+    (println (.call r) (instance? Runnable r) (satisfies? Counter r))
+    (println (try (tick! r) (catch AbstractMethodError e "no tick!")))))

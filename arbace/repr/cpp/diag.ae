@@ -25,6 +25,7 @@
             [arbace.repr.cpp.native :as native]
             [arbace.repr.cpp.convert :as convert]
             [arbace.repr.cpp.parse :as ps]
+            [arbace.repr.cpp.sema :as rsema]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -2425,7 +2426,9 @@
        (when (= "ClassTemplateDecl" (:kind n))
          (let [ps (filter #(tparam-kinds (:kind %)) (:inner n))
                rec (last (:inner n))
-               names (reduce disj (set (keep :name ps)) (:_ohidden rec))] ; (cpp-checker-share-1224: [temp.local]/7)
+               ;; (cpp-checker-share-1224: [temp.local]/7; cpp-param-shadow-1224: and /8, a non-dependent base's member hiding it,
+               ;; the parser's :_bhidden, where g++ takes the member and clang++ refuses it)
+               names (reduce disj (set (keep :name ps)) (concat (:_ohidden rec) (:_bhidden rec)))]
            (when (and (seq names) (= "CXXRecordDecl" (:kind rec)) (= main (get-in rec [:loc :file])))
              (let [head (str (:name rec) "<" (str/join ", " (map #(or (:name %) "") ps)) ">")]
                (doseq [m (:inner rec)
@@ -2442,63 +2445,21 @@
      (:nodes u) nil)
     (vec out)))
 
-;; cpp-checker-share-1224 (A25): the same rule in the rest of the parameter's scope, the main file's declarations alone: a function's
-;; parameter, a block's declaration (a variable, a structured binding, a type, a class, an enumerator, a function), a nested or local
-;; class's member, a partial specialization's, a lambda's, a member's defined outside its class (:_ohead, the parser's), an inner
-;; header's non-type and template template parameters. Not judged: the name a friend declaration names (no declaration of the scope,
-;; [temp.local]/6 with g++'s template/friend84.C), a definition's own qualified name, a label, a using-declaration and an init-capture
-;; (g++ and clang++ differ), a parameter inside another parameter's declarator (not in the tree).
+;; cpp-checker-share-1224 (A25): the same rule in the rest of the parameter's scope, the main file's declarations alone; since
+;; cpp-param-shadow-1224 the rule is arbace.repr.cpp.sema's tparam-redeclarations, which the code generator refuses by too (its
+;; docstring: what it judges and what it leaves alone, [temp.local]/7 and /8), and here also a using-declaration, a namespace alias
+;; and an inner header's type parameter the parser did not report itself ("declaration of template parameter 'T' shadows template
+;; parameter", the parser's word at the same name, is not said twice).
 (defn tparam-shadows-within
   "tparam-shadows of the declarations inside a template's scope (see above), those it reports itself left out."
   [u starts ^String src ^String main]
-  (let [out (java.util.ArrayList.)
-        done (into #{} (map (juxt :line :col)) (tparam-shadows u starts src main))
-        tparam-kinds #{"TemplateTypeParmDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"}
-        heads #{"ClassTemplateDecl" "TypeAliasTemplateDecl" "VarTemplateDecl" "FunctionTemplateDecl" "VarTemplatePartialSpecializationDecl"
-                "ClassTemplatePartialSpecializationDecl" "ConceptDecl"}
-        judged #{"VarDecl" "ParmVarDecl" "FieldDecl" "BindingDecl" "TypedefDecl" "TypeAliasDecl" "CXXRecordDecl" "EnumDecl" "EnumConstantDecl"
-                 "FunctionDecl" "CXXMethodDecl" "NonTypeTemplateParmDecl" "TemplateTemplateParmDecl"}
-        param-names (fn [ps] (keep #(when (tparam-kinds (:kind %)) (:name %)) ps))
-        report! (fn [n]
-                  (let [lc (or (:loc n) (:_loc n))]
-                    (when (and (:offset lc) (= main (:file lc main)))
-                      (let [[l c] (line-col starts (long (:offset lc)))]
-                        (when-not (done [l c])
-                          (.add out {:line l :col c :kind :error :rule :tparam-shadow
-                                     :msg (str "declaration of '" (:name n) "' shadows template parameter")}))))))]
-    ;; env: the template parameters' names in scope; own?: whether a node's own name is judged (not a friend declaration's).
-    ;; A type's entity (:_t, :_ent, :_qn) holds other templates' headers and is not walked (template/friend87.C)
-    (letfn [(kids [x env own?]
-              (reduce-kv (fn [_ k v] (when (and (coll? v) (not (#{:_ent :_t :referencedDecl :_qn} k))) (go v env own?)) nil) nil x))
-            (go [x env own?]
-              (cond
-                (and (map? x) (:kind x))
-                (let [k (:kind x)]
-                  (when (and own? (judged k) (contains? env (:name x)) (not (:isImplicit x)) (not (:_qn x)) (not (:_ohidden x))) (report! x))
-                  (cond
-                    (= "FriendDecl" k) (kids x env false)
-                    (heads k)
-                    (let [d (peek (vec (:inner x)))
-                          ;; (a class defined outside its class: less the parameters a member of that class hides, [temp.local]/7)
-                          env2 (into env (remove (set (:_ohidden d)) (param-names (:inner x))))]
-                      ;; (its own parameters under the names outside it; the templated declaration under them too)
-                      (doseq [y (:inner x)] (if (tparam-kinds (:kind y)) (go y env true) (go y env2 own?)))
-                      (kids (dissoc x :inner) env2 true))
-                    ;; (a lambda's parameters and body under its own parameters; its header's clash with a parameter, the parser's word)
-                    (= "LambdaExpr" k)
-                    (let [own (mapcat #(param-names (:tparams (:_glam %))) (filter map? (:inner x)))]
-                      (doseq [y (:inner x)] (go y (if (= "CXXRecordDecl" (:kind y)) env (into env own)) true))
-                      (kids (dissoc x :inner) env true))
-                    :else (kids x (into env (:_ohead x)) true)))
-                (map? x) (kids x env own?)
-                (coll? x) (doseq [y x] (when (coll? y) (go y env own?)))
-                :else nil))
-            ;; (the main file's declarations: a header's are not walked)
-            (top [n]
-              (when (and (map? n) (= main (get-in n [:loc :file] main)))
-                (if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind n)) (run! top (:inner n)) (go n #{} true))))]
-      (run! top (:nodes u)))
-    (vec out)))
+  (let [done (into #{} (map (juxt :line :col)) (tparam-shadows u starts src main))
+        said (into #{} (keep (fn [[off why]] (when (str/includes? (str why) "shadows template") (long off)))) (:syntax u))]
+    (vec (for [{:keys [off name]} (rsema/tparam-redeclarations (:nodes u) main)
+               :when (not (said off))
+               :let [[l c] (line-col starts (long off))]
+               :when (not (done [l c]))]
+           {:line l :col c :kind :error :rule :tparam-shadow :msg (str "declaration of '" name "' shadows template parameter")}))))
 
 ;; (round 54, fifth pass) [dcl.spec.auto.general]/11 (C++14 [dcl.spec.auto]/11): a function whose declared return type
 ;; holds an undeduced placeholder cannot be named by an expression until a return statement of its definition deduced it:
@@ -10641,9 +10602,14 @@
                   "ClassTemplateDecl" (region! path (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)))
                   "EnumDecl" (when (and (string? (:name n)) (seq (:name n)) (= main (get-in n [:loc :file])))
                                (let [q (:_equal n)
-                                     k (if q
-                                         (let [nested (str path (str/join "::" q) "::" (:name n))
-                                               glob (str (str/join "::" q) "::" (:name n))]
+                                     ;; (cpp-macro-heads-1225: `enum V<A>::E : int {...}`, V's E, not a namespace's; its header's parameters by place,
+                                     ;; `<$0, $1>`, the class template's own, left out; "multiple definition of 'enum E'" for two templates' before)
+                                     tq (when-let [t (:_tqual n)]
+                                          (let [nms (vec (:_tnames n)) at (zipmap nms (map #(str "$" %) (range)))
+                                                t (str/replace (str/replace (str t) #"[A-Za-z_]\w*" (fn [w] (get at w w))) #"\s+" "")]
+                                            (if (seq nms) (str/replace t (str "<" (str/join "," (map at nms)) ">") "") t)))
+                                     k (if (or q tq)
+                                         (let [qs (or tq (str/join "::" q)) nested (str path qs "::" (:name n)) glob (str qs "::" (:name n))]
                                            (cond (.containsKey seen nested) nested
                                                  (.containsKey seen glob) glob
                                                  :else nested))
@@ -10660,7 +10626,9 @@
                                      (cond
                                        (not= (boolean (:scopedEnumTag o)) (boolean (:scopedEnumTag n)))
                                        (report! n (str "scoped/unscoped mismatch in enum '" (:name n) "'"))
-                                       (and (ut o) (ut n) (not= (ut o) (ut n)))
+                                       (and (ut o) (ut n) (not= (ut o) (ut n))
+                                            ;; (a type of the header's parameters is written with other names)
+                                            (not-any? (set (:_tnames n)) (re-seq #"[A-Za-z_]\w*" (ut n))))
                                        (report! n (str "different underlying type in enum '" (:name n) "'"))
                                        (and (:_body o) (:_body n) (or (not q) (str/starts-with? k path)))
                                        (report! n (str "multiple definition of 'enum " (:name n) "'"))

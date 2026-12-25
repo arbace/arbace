@@ -1,0 +1,102 @@
+(ns jrt.bridges
+  "The bridges of jrt's hand-written classes held to java 26's class files (java-bridges-1224): test/jrt/bridges-java26.tsv
+  holds the rows of those classes from java-base-bridges.tsv, every method with ACC_BRIDGE in the class files of
+  java.base's java.* packages, by javap -p -v over jdk26u's image (main's run of 2026-12-24; each row the class's header
+  line, the method's line and its descriptor, tab-separated). Each row is one of three:
+
+    :entry       a member of go/arbace/jrt/manifest.edn with the flags :bridge and :synthetic, as jrt.manifest/members
+                 writes it from the class file (jrt's Go defines it; its member table has it with the flags 0x1041);
+    :not-public  a bridge not public (getRoot of Method, Constructor and Field, Method.getGenericInfo,
+                 StringBuffer.append(AbstractStringBuilder)): the member tables hold the public members alone
+                 (J2G-SPEC §5.11);
+    :no-go       public, and jrt's Go defines no method of the bridge (append(char)AbstractStringBuilder ...): its types
+                 are outside jrt's own build (jrt.tables' known-type?), doc/core/LIMITS.md's row.
+
+  And the manifest has no bridge the table lacks. The counts are expected's, which LIMITS.md's row cites. bin/jrt
+  bridges runs it with its negative controls, on the tools' host."
+  (:require [jrt.manifest :as m]
+            [jrt.manifest-api :as api]
+            [arbace.string :as str]))
+
+(def table "test/jrt/bridges-java26.tsv")
+
+(def expected
+  "The rows of each kind: 116 bridges in the class files of the hand-written classes."
+  {:entry 40 :not-public 5 :no-go 71})
+
+(defn- class-name
+  "The binary name in a javap header line (public final class java.lang.StringBuilder extends ...), its type
+  parameters dropped."
+  [^String header]
+  (let [ws (str/split (loop [h header] (let [h2 (str/replace h #"<[^<>]*>" "")] (if (= h h2) h (recur h2)))) #"\s+")
+        i (some #(when (#{"class" "interface"} (nth ws %)) %) (range (count ws)))]
+    (nth ws (inc i))))
+
+(defn rows
+  "The table's rows: {:class :name :desc :public}."
+  [text]
+  (for [l (str/split-lines text) :when (not (str/blank? l))
+        :let [[h ml d] (str/split l #"\t")
+              ml (str/trim ml)
+              pre (subs ml 0 (.indexOf ml "("))]]
+    {:class (class-name h) :name (last (str/split pre #"\s+")) :desc d :public (str/starts-with? ml "public ")}))
+
+(defn- go-defined?
+  "Does jrt's Go define the method name+desc of class cname: on its struct or a superclass's, or as its Impl_?"
+  [src defs cname name desc]
+  (let [g (m/method-go-name name desc)
+        chain (take-while some? (iterate #(:super ((:class src) %)) cname))]
+    (or (some #(contains? (:methods defs) [(m/go-type-name %) g]) chain)
+        (contains? (:methods defs) [(m/go-type-name cname) (str "Impl_" g)]))))
+
+(defn check
+  "The problems of manifest (manifest.edn's data) against the table's rows rs, and the count of each kind."
+  [src defs manifest rs]
+  (let [entry (fn [{:keys [class name desc]}]
+                (some #(when (and (= :method (first %)) (= name (second %)) (= desc (nth % 2))) %)
+                      (get-in manifest [(symbol class) :members])))
+        kinds (for [r rs :when (contains? manifest (symbol (:class r)))]
+                (let [e (entry r)]
+                  (cond
+                    (and e (:public r) (contains? (last e) :bridge) (contains? (last e) :synthetic)) [:entry]
+                    e [:problem (str "a member without the flags :bridge :synthetic, or not public in the class file: "
+                                     (:class r) "." (:name r) (:desc r) " " (pr-str (last e)))]
+                    (not (:public r)) [:not-public]
+                    (go-defined? src defs (:class r) (:name r) (:desc r))
+                    [:problem (str "jrt's Go defines the public bridge and the manifest lacks it: " (:class r) "." (:name r) (:desc r))]
+                    :else [:no-go])))
+        in-table (set (for [r rs] [(:class r) (:name r) (:desc r)]))
+        extra (for [[c v] manifest
+                    [k n d fl] (:members v)
+                    :when (and (= :method k) (contains? fl :bridge) (not (in-table [(str c) n d])))]
+                (str "a bridge of the manifest the table lacks: " c "." n d))
+        counts (dissoc (frequencies (map first kinds)) :problem)]
+    {:problems (concat (keep second kinds) extra
+                       (when (not= expected counts)
+                         [(str "the counts " (pr-str (into (sorted-map) counts)) ", expected " (pr-str (into (sorted-map) expected)))]))
+     :counts counts}))
+
+(defn -main [& _]
+  (let [manifest (binding [*read-eval* false] (read-string (slurp "go/arbace/jrt/manifest.edn")))
+        rs (rows (slurp table))
+        defs (m/defined "go/arbace/jrt.ae")
+        src (api/source)
+        fail (atom false)
+        run (fn [what man rs want-fail?]
+              (let [{:keys [problems counts]} (check src defs man rs)]
+                (cond
+                  (and (not want-fail?) (empty? problems))
+                  (println (str "ok   " what ": " (count rs) " rows, " (pr-str (into (sorted-map) counts))))
+                  (and want-fail? (seq problems))
+                  (println (str "ok   control " what ": fails (" (first problems) ")"))
+                  :else (do (reset! fail true)
+                            (println (str "FAIL " what ": " (if want-fail? "passes" (str/join "\n     " problems))))))))
+        [bc be] (some (fn [[c v]] (some #(when (contains? (last %) :bridge) [c %]) (:members v))) manifest)
+        without (fn [ms] (vec (remove #(= % be) ms)))]
+    (run "the manifest's bridges against java 26's class files" manifest rs false)
+    ;; the controls: a bridge's flags dropped (the manifest before java-bridges-1224 wrote StringBuilder's length()
+    ;; with #{:public}); its row taken out of the table; the bridge left out of the manifest
+    (run "a bridge's flags dropped" (update-in manifest [bc :members] (fn [ms] (mapv #(if (= % be) (assoc % 3 #{:public}) %) ms))) rs true)
+    (run "its row taken out" manifest (remove #(and (= (str bc) (:class %)) (= (second be) (:name %)) (= (nth be 2) (:desc %))) rs) true)
+    (run "the bridge left out" (update-in manifest [bc :members] without) rs true)
+    (when @fail (System/exit 1))))

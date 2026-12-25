@@ -100,6 +100,31 @@
       (conv int64 pid))))
 
 
+(go/method pendText "pendText is the signals pending over the thread's execve (emu.PendText): its own, and those another thread holds that were sent
+to the process (kill's).\n" ^string [^{:tag (* CPU)} c]
+  (let [^{:tag (slice emu/Pending)} out nil]
+    (for [sig 1] (<= sig 64) (inc! sig)
+      (let [^{:tag (* CPU)} x nil]
+        (if (!= (bit-and (.-Pending c) (sigBit sig)) 0)
+          (set! x c)
+          (when (== (.-child c) nil)
+            (range [_ o (.-cpus (.p c))]
+              (when (and (!= (bit-and (.-Pending o) (sigBit sig)) 0) (== (.-code (aget (.-pendInfo o) sig)) 0))
+                (set! x o)))))
+        (when (!= x nil)
+          (let [i (aget (.-pendInfo x) sig)]
+            (set! out (append out (lit emu/Pending :Sig sig :Code (.-code i) :Pid (.-pid i) :Uid (.-uid i))))))))
+    (emu/PendText out)))
+
+
+(go/method StartWith "StartWith gives the process, before it runs, the signal mask and the pending signals its execve left (the driver's --sigmask and
+--sigpend).\n" [^{:tag (* CPU)} c ^uint64 mask ^{:tag (slice emu/Pending)} ps]
+  (set! (.-SigMask c) mask)
+  (range [_ p ps]
+    (set! (.-Pending c) bit-or (sigBit (.-Sig p)))
+    (aset (.-pendInfo c) (.-Sig p) (lit sigInfo :code (.-Code p) :pid (.-Pid p) :uid (.-Uid p)))))
+
+
 ^{:go/end 109} (go/method ignoredMask "ignoredMask is the signals the process ignores (bit sig-1): SIG_IGN's, which execve keeps.\n" ^uint64 [^{:tag (* CPU)} c]
   (let [p (.p c)
       ^{:line 105 :tag uint64} m 0]
@@ -129,6 +154,8 @@
           (set! attr (.-attr (.-child c))))
 
         (set! (.-Ignored attr) (.ignoredMask c))
+        (set! (values (.-Mask attr) (.-Pending attr)) (values (.-SigMask c) (.pendText c)))
+        (.Flush k)
         (when (!= (.-child c) nil)
           (let [(values pid e) (.Exec (.-Procs k) (.-Sys k) path argv envp attr)]
             (when (!= e 0)

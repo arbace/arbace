@@ -158,7 +158,58 @@
         (if (zero? @renamed) -1 (count bad)))
       (finally (alter-var-root load-unit (constantly load-unit0)) (alter-var-root end (constantly end0))))))
 
+(def ^:private sealed-forms
+  "js-java-words-1224: sealed classes and the classes derived from them, by hand, each form a compilation of its own, in
+  order: [FORM WORDS], WORDS nil for a form that must define, else the words the definition must fail with, the JVM's when it
+  refuses to derive such a class at load (JVMS 5.3.5, IncompatibleClassChangeError, HotSpot's message). javac rejects
+  such sources; the forms come from a read that assumes compiling code (nread, JFS127 (a)) or from classes read apart."
+  '[[(defclasses
+       (defclass ^:public ^:sealed SlBase :permits [SlOk SlOpen])
+       (defclass ^:public ^:final SlOk :extends SlBase)
+       (defclass ^:public ^:non-sealed SlOpen :extends SlBase)
+       (defclass ^:sealed ^:interface SlShape)
+       (defclass ^:sealed ^:interface SlForm)
+       (defclass ^:final SlSquare :implements [SlShape SlForm]))
+     nil]
+    ;; a later compilation below a non-sealed one: open
+    [(defclass ^:public ^:final SlBelow :extends j2g.fixtures.SlOpen) nil]
+    [(defclass ^:public ^:final SlIntruder :extends j2g.fixtures.SlBase)
+     "java.lang.IncompatibleClassChangeError: Failed listed permitted subclass check: class j2g.fixtures.SlIntruder is not a permitted subclass of j2g.fixtures.SlBase"]
+    ;; no permits clause: its compilation's direct subtypes, SlSquare alone
+    [(defclass ^:final SlCircle :implements [j2g.fixtures.SlShape])
+     "java.lang.IncompatibleClassChangeError: Failed listed permitted subclass check: class j2g.fixtures.SlCircle is not a permitted subclass of j2g.fixtures.SlShape"]
+    ;; the last interface first (classFileParser.cpp's check_super_interface_access)
+    [(defclass ^:final SlBoth :implements [j2g.fixtures.SlShape j2g.fixtures.SlForm])
+     "java.lang.IncompatibleClassChangeError: Failed listed permitted subclass check: class j2g.fixtures.SlBoth is not a permitted subclass of j2g.fixtures.SlForm"]
+    ;; within one compilation
+    [(defclasses
+       (defclass ^:sealed ^:abstract SlNode :permits [SlLeaf])
+       (defclass ^:final SlLeaf :extends SlNode)
+       (defclass ^:final SlStray :extends SlNode))
+     "java.lang.IncompatibleClassChangeError: Failed listed permitted subclass check: class j2g.fixtures.SlStray is not a permitted subclass of j2g.fixtures.SlNode"]])
+
+(defn- last-cause [^Throwable e]
+  (let [^Throwable c (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e))))]
+    (str (.getName (class c)) (when-let [m (.getMessage c)] (str ": " m)))))
+
+(defn run-sealed
+  "sealed-forms on the interpreter (on \"core\", the core's evaluator installed first): the number of forms whose outcome is
+  not the one stated."
+  [root on]
+  (when (= on "core")
+    (require 'arbace.kernel.java)
+    ((resolve 'arbace.kernel.java/install!) root))
+  (let [ns' (create-ns 'j2g.fixtures)
+        bad (count (for [[form want] sealed-forms
+                         :let [got (try (binding [*ns* ns'] (refer 'arbace.core) (eval form) nil) (catch Throwable t (last-cause t)))]
+                         :when (not= got want)]
+                     (println (str "FAIL sealed " on " " (pr-str (take 2 form)) ": " (pr-str got) ", the JVM " (pr-str (or want "defines it"))))))]
+    (println (str "order-interp: sealed " on ": " (- (count sealed-forms) bad) " of " (count sealed-forms) " definitions as the JVM's"))
+    bad))
+
 (defn -main [root & on]
-  (let [rs (mapv #(case % "controls" (run-controls root) "refused" (run-refused root) (run root %)) (or (seq on) ["interp" "core" "core-plain" "controls" "refused"]))]
+  (let [rs (mapv #(case % "controls" (run-controls root) "refused" (run-refused root)
+                        "sealed-interp" (run-sealed root "interp") "sealed-core" (run-sealed root "core") (run root %))
+                 (or (seq on) ["interp" "sealed-interp" "core" "core-plain" "controls" "refused" "sealed-core"]))]
     (flush)
     (System/exit (if (every? zero? rs) 0 1))))

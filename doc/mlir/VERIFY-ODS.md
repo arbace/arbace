@@ -304,3 +304,19 @@ without the hook (the coordinator, 2026-12-09; doc/mlir/OPS-P.md, "P9").
   none are in the tier's A set.
 - The C++ `verify()` methods: they are not ODS's, and run after `verifyInvariantsImpl`.
 - The parse-time checks of attribute and type kinds (D's).
+
+## 6. A format's own attribute written in the attr-dict (mlir-words-1224)
+
+Built as main ruled, not ruled by the user. `arith.addf %a, %b {roundingmode = 9 : i32} : f32` verified, though 9 is no case of
+Arith_RoundingModeAttr (ArithBase.td:180-195). The declarative parser checks all of `result.attributes`, the attr-dict's entries,
+with `verifyInherentAttrs`, at the attr-dict (OpFormatGen.cpp:1630-1643). A format's own attribute is among them when the
+attr-dict names it. `written-dict` left out every attribute the format reads, because the forms keep both kinds in `:props`. The
+reader now records the names the attr-dict wrote (`asm/note-attr-dict-names!`, the form's `:mlir/attr-dict-names`), and
+`written-dict` keeps those. The cases are test/mlir/verify_unit.ae's `ods-inherent-format-attr` (refused: `'arith.addf' op
+attribute 'roundingmode' failed to satisfy constraint: Floating point rounding mode`, at 2:26) and
+`ods-inherent-format-attr-case` (2 : i32, upward: verifies). Limit: when the format and the attr-dict both give the attribute,
+the forms keep one value, and that value is the one checked.
+
+The census page's other verifier row, sparse_tensor's `posWidth = 7`, is no gap. The type's parse refuses it ("unexpected
+position bitwidth: 7", `attrs/sparse_tensor.ae`'s verify-encoding, as SparseTensorDialect.cpp:795-803). The page's probe had read
+past the read's error.

@@ -15,6 +15,7 @@
             [arbace.cpp.inline :as inl]
             [arbace.repr.cpp.native :as native]
             [arbace.repr.cpp.parse :as ps]
+            [arbace.repr.cpp.sema :as rsema]
             [arbace.repr.llvm :as llvm]
             [arbace.cpp.lower :as lower]
             [arbace.string :as str]))
@@ -634,9 +635,7 @@
             (swap! *top* update :queue conj [fid v]))
         (let [;; (cpp-headers-8-1224: a member of a class template defined outside it, whose definition the parser could not read: the
               ;; program had been left to the linker, "undefined reference")
-              _ (when-let [d (when (and (:cls f) (:targs (abi/cls (:cls f))) (not (:deleted f)) (not (extern-inst? f)) sema/*header-drops*)
-                               (some (fn [[_ k n m x]] (when (and (= "Declined" k) (= n (:name f)) (:qual x) (= (:qual x) (:name (abi/cls (:cls f))))) m))
-                                     (vals @sema/*header-drops*)))]
+              _ (when-let [d (when-not (or (:deleted f) (:spec-member f) (extern-inst? f)) (sema/dropped-member-definition (:cls f) (:name f)))]
                   (fail :parse "a member of " (:name (abi/cls (:cls f))) " without its definition, " (:name f) ": " d))
               [r ps va plan] (fn-sig f v)] (declare! nm r ps :va va :nounwind (nothrow-fn? f) :pattrs (:pattrs plan) :weak (:weak f)))))
     (gsym nm)))
@@ -1416,6 +1415,8 @@
   (when (and (or (:extern v) (tls-wrapped-elsewhere? v nm)
                  (and (= :member-static (:storage v)) (not (:defined v)) (not (:pending-def v)) (not (:linkonce v))))
              (not (contains? (:declared @*top*) nm)))
+    (when-let [d (when (and (:cls v) (= :member-static (:storage v)) (not (:spec-member v)) (not (extern-inst? {:cls (:cls v)}))) (sema/dropped-member-definition (:cls v) (:name v)))]
+      (fail :parse "a member of " (:name (abi/cls (:cls v))) " without its definition, " (:name v) ": " d))
     ;; (CP373 (a): a reference's declaration is `ptr`, as clang's ConvertTypeForMem of a
     ;; reference type, `@r = external thread_local global ptr`; before, [8 x i8])
     (let [form (list 'llvm/global (gsym nm) (cond (abi/ref? (abi/unq (:ty v))) 'ptr
@@ -4991,6 +4992,14 @@
                                                            (when (seq (:reasons u)) (str ": " (str/join "; " (for [[w n] (sort-by key (:reasons u))] (str w " x" n)))))))
           ;; (cpp-words-2-1224: a construct the native parser reads and the code generator would drop the meaning of, by name)
           _ (when-let [w (first (:gen-refusals u))] (fail :unsupported w))
+          ;; (cpp-param-shadow-1224: [temp.local]/6, a template parameter's name declared again within its scope, the checker's rule,
+          ;; arbace.repr.cpp.sema's tparam-redeclarations: both compilers refuse the program; before, generated as if the parameter
+          ;; were another name's)
+          _ (when-let [{:keys [off name kind of]} (first (rsema/tparam-redeclarations (:nodes u) (.getName (java.io.File. path))))]
+              (let [^String s (llvm/latin1 path)
+                    line (inc (count (re-seq #"\n" (subs s 0 (min (long off) (.length s))))))]
+                (fail :template "declaration of the " (rsema/tparam-redeclarers kind) " '" name "' shadows template parameter '" name "'"
+                      (when of (str " of " of)) " (line " line ")")))
           ;; G5c: a preprocessor error (an #error, an include not found) is the compile's failure, as clang's: a header
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)
@@ -5222,15 +5231,33 @@
     ;; lowering into OUT (gen.ll, or gen.refused), one process for the list; STD as g++ names it (gnu++17 read as c++17)
     ;; (CP336 (a), measured: P15 (b)'s full parse cache on in gen-batch read samples/io.cpp's headers back in 557 s against
     ;; 378 s parsing them, the forms the same; so off by default, CPP_GEN_FULL_CACHE=1 on: doc/cpp/CPP-SURVEY.md, CP341)
+    ;; (runtime-gen-1224: CPP_GEN_CLAIM=NAME, several processes of the build NAME over one list, each unit made by the one that makes
+    ;; OUT/claim.NAME, in a directory of its own, OUT/claim.NAME.d, whose files are then put into OUT. The list is NAME's while LIST.claim
+    ;; says so: a process that outlived its build stops, status 3, and puts nothing into the directories of the next)
     "gen-batch" (let [[lst] args]
                   (binding [ps/*full-cache* (= "1" (System/getenv "CPP_GEN_FULL_CACHE"))]
-                  (doseq [l (str/split-lines (slurp lst)) :when (seq l)]
-                    (let [[p std out a] (str/split l #"\t")
+                  (doseq [l (str/split-lines (slurp lst)) :when (seq l)
+                          :let [out (nth (str/split l #"\t") 2)
+                                build (System/getenv "CPP_GEN_CLAIM")
+                                held! (fn [] (let [f (java.io.File. (str lst ".claim"))]
+                                               (when-not (and (.exists f) (= build (str/trim (slurp f))))
+                                                 (binding [*out* *err*] (println (str "gen-batch: " lst " is no longer the build " build "'s: stopped")))
+                                                 (System/exit 3))))]
+                          :when (or (nil? build)
+                                    (do (held!) (.mkdirs (java.io.File. ^String out)) (.createNewFile (java.io.File. (str out "/claim." build)))))]
+                    (let [[p std to a] (str/split l #"\t")
+                          out (if build (str to "/claim." build ".d") to)
                           ;; (queue 411: CPP_GEN_GNU=1, the runtime's units, bin/cppi's runtime_ours: a GNU standard kept, as the oracle's
                           ;; IR was compiled: gnu++11's __GLIBCXX_TYPE_INT_N_0, limits.cc's numeric_limits<__int128>, no __STRICT_ANSI__)
                           c (gen-one p (if (= "1" (System/getenv "CPP_GEN_GNU")) (or std "c++23") (str/replace (or std "c++23") #"^gnu" "c"))
                                      out (vec (remove str/blank? (str/split (or a "") #"\s+"))))]
-                      (println (str out "\t" (if c (name c) "ok")))
+                      (when build
+                        (held!)
+                        (doseq [^java.io.File f (.listFiles (java.io.File. ^String out))]
+                          (when-not (.renameTo f (java.io.File. ^String to (.getName f)))
+                            (throw (java.io.IOException. (str f " is not put into " to)))))
+                        (.delete (java.io.File. ^String out)))
+                      (println (str to "\t" (if c (name c) "ok")))
                       (flush))))
                   (shutdown-agents) (System/exit 0))
     "judge" (let [[work known] args] (judge work known))

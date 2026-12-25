@@ -1,0 +1,51 @@
+#!/bin/bash
+# The print cache's digests (doc/go/BUILD.md, "The print cache"; seed-audit-1223): on test/build/go/multi printed as bin/build-go
+# prints a build (arbace.build.go --go-cmd: go build's command written, not run) with a cache of its own, on the tools' host:
+#   an entry sound is taken (nothing written again), and gives the module printed without a cache, byte for byte;
+#   a printed file edited at its size, one cut, one removed, a names file cut, an entry emptied, and a collect index edited are each
+#   not taken: that is said, the module is the sound one, and the entry is made again (the next run is silent). Until then the
+#   damaged file went into the module without a word, and into every build that shares the cache: G2 and G3 of the fixpoint alike.
+#
+# Usage: bin/build-go print-cache-test
+# Work in .tmp/build-go-print-cache/.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+[ $# = 0 ] || { sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+w=$root/.tmp/build-go-print-cache; c=$w/cache
+rm -rf "${w:?}"; mkdir -p "$w"
+fails=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fails=$((fails + 1)); }
+. "$root/bin/lib/repr-go-host.bash"
+print() { # print OUT [OPTION...]: the module into $w/OUT/mod
+  local o=$1; shift
+  rm -rf "${w:?}/$o"; repr_go_run arbace.build.go --go-cmd "$w/plan" -o "$w/exe" --work "$w/$o" "$@" "$root/test/build/go/multi" > "$w/$o.log" 2>&1
+}
+print fresh || { cat "$w/fresh.log"; echo "FAIL the module does not print"; exit 1; }
+print first --print-cache "$c" || bad "the first print: $(tail -2 "$w/first.log")"
+files() { find "$c" -path "$c/collect" -prune -o -name 'f-*' -print | LC_ALL=C sort; }
+[ "$(files | wc -l)" -ge 2 ] || { cat "$w/first.log"; echo "FAIL the cache holds no printed file: the cases below show nothing"; exit 1; }
+inodes() { find "$c" -type f ! -name .lock -printf '%i %p\n' | LC_ALL=C sort -k2; }
+index() { find "$c/collect" -type f | head -1; }
+[ -n "$(index)" ] || { echo "FAIL no collect index: the last case shows nothing"; exit 1; }
+same() { diff -r "$w/fresh/mod" "$w/$1/mod" > "$w/diff" 2>&1; }
+i0=$(files | wc -l); inodes > "$w/inodes"
+print again --print-cache "$c" && same again && ! grep -q damaged "$w/again.log" && [ "$(find "$c" -name 'f-*' -newer "$w/inodes" | wc -l)" = 0 ] \
+  && ok "a sound cache: taken, the module as without one" || bad "a sound cache: $(tail -2 "$w/again.log") $(head -3 "$w/diff")"
+damaged() { # damaged NAME: the next print says so and gives the sound module, the one after is silent and gives it too
+  print d --print-cache "$c" || bad "$1: the print failed: $(tail -2 "$w/d.log")"
+  grep -q 'the print cache.* is damaged' "$w/d.log" && ok "$1: said" || bad "$1: not a word"
+  same d && ok "$1: the module is the sound one" || bad "$1: in the module: $(head -3 "$w/diff")"
+  print d2 --print-cache "$c"; same d2 && ! grep -q damaged "$w/d2.log" && [ "$(files | wc -l)" = "$i0" ] && ok "$1: made again" || bad "$1: not made again: $(tail -2 "$w/d2.log")"
+}
+f=$(files | head -1)
+sed -i '1,/package/s/package/packagE/' "$f"; damaged "a printed file edited at its size"
+f=$(files | head -1); head -c 20 "$f" > "$w/cut"; cat "$w/cut" > "$f"; damaged "a printed file cut"
+rm "$(files | head -1)"; damaged "a printed file removed"
+n=$(dirname "$(files | head -1)")/names; head -c 30 "$n" > "$w/cut"; cat "$w/cut" > "$n"; damaged "an entry's names cut"
+rm "$(dirname "$(files | head -1)")"/*; damaged "an entry emptied"
+x=$(index); sed -i '2,$s/true/false/' "$x"; cmp -s <(tail -n +2 "$x" | sha256sum | cut -c1-64) <(sed -n '1s/;; sha256 //p' "$x") && bad "the index is not edited"
+damaged "the collect index edited"
+[ $fails = 0 ] && echo "PASS print-cache-test" || echo "FAIL print-cache-test ($fails)"
+[ $fails = 0 ]

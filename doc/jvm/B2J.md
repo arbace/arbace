@@ -315,7 +315,9 @@ the instruction runs:
   jvm-link-loader-1224's table 235 are java 26's (98 of 222 before; of the others 48 were the forms' compile errors, 15 refused by name, 61 answered or another error). The
   forms of commons-codec, commons-io and junit (827 classes) are the same as before but for source positions (`lift -o`). **Not java 26's**:
   Q68's `VerifyError`, of another text; a member the world has but reflection does not list (F27, Q53: missing, not out of reach);
-  handles of kind 7 whose message names another class (X8, Xb, C14); an array's method by a handle (A26, A27), refused.
+  handles of kind 7 whose message names another class (X8, Xb, C14); an array's method by a handle (A26, A27), refused;
+  a lambda's frame, twice in a stack trace, and once for a method reference where java 26 has none (the forms' lambda
+  calls the class file's `lambda$..`); an AbstractMethodError's text of a method the world leaves abstract (`abstract-world`).
 - **Classes** (`missing-class`): `new`, `checkcast`, `instanceof`, `anewarray`, `multianewarray`, `ldc` of a class and the
   owner of a field or method instruction naming a class neither the class path nor the world has: `NoClassDefFoundError`
   naming it (HotSpot's internal name, `Rt/link`); `checkcast` and `instanceof` of null resolve nothing (HotSpot's interpreter

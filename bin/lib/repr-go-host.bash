@@ -9,10 +9,11 @@
 #                   source of it in the checkout that differs from the embedded copy is loaded
 #                   from the checkout instead, evaluated (RT.toolSource; until S6 all of it loaded
 #                   from the checkout). The executable is REPR_GO_EXE, else the tools' host
-#                   (bin/lib/host.bash: ARBACE_HOST_EXE, else stage 0 built from the Go seed), run from a copy in
-#                   .tmp/repr-go-host/ refreshed when it differs: a build of the executable
+#                   (bin/lib/host.bash: ARBACE_HOST_EXE, else stage 0 built from the Go seed), run from a hard link in
+#                   .tmp/repr-go-host/ (a copy where none can be: bin/lib/host.bash, arbace_host_held), made again
+#                   when the executable is another: a build of the executable
 #                   (bin/arbace-go --build, REPR_GO_EXE=target/arbace-go/<arch>/arbace) may
-#                   replace it while the copy runs. The collector's settings are the
+#                   replace it while the link runs. The collector's settings are the
 #                   executable's (GOGC 200 unless set: GOGC=400 saves about 13% of the CPU
 #                   time, not of the wall time, for a third more memory; doc/STANDALONE-NOTES.md).
 #   repr_go_run NS ARG...   the same, as a command of the shell (not replacing it)
@@ -23,8 +24,12 @@
 #                   driver printed by an older printer was kept, and judged as today's. Not in it: the executable that
 #                   evaluates the printer, and bin/repr-go and bin/build-go, which only pass their arguments on to it.
 #                   A key function sources this script itself, in its subshell: a run that asks no such key does not read it
+#   build_key_held NAME KEY NOW [PROGRAM]   for the builds of printed Go that keep their program by a key (bin/lib/core/*-build,
+#                   bin/lib/ci/cirun-build): status 0 when NOW, the key asked again after the build, is KEY, the one asked before
+#                   the sources were printed. Else a source was written meanwhile, and the program may be of the new text under the
+#                   older one's key: PROGRAM is removed, said, status 1; the caller then writes no key
 
-# repr_go_host_exe: prints the path of the copy of the Go executable to run (made or refreshed)
+# repr_go_host_exe: prints the path of the Go executable to run, its link (made or refreshed)
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 repr_go_host_exe() {
   local exe dir=$root/.tmp/repr-go-host
@@ -34,15 +39,7 @@ repr_go_host_exe() {
     echo "repr/go: no executable $exe (REPR_GO_EXE)" >&2
     return 1
   fi
-  mkdir -p "$dir"
-  (
-    # one refresh at a time (concurrent printings share the copy); a running copy is replaced
-    # by a rename, never written in place
-    flock 9
-    if ! cmp -s "$exe" "$dir/arbace"; then
-      cp "$exe" "$dir/arbace.new.$$" && mv -f "$dir/arbace.new.$$" "$dir/arbace"
-    fi
-  ) 9> "$dir/lock" || return 1
+  arbace_host_held "$exe" "$dir" || return 1 # a hard link of it (host-link-1224), shared by concurrent printings
   echo "$dir/arbace"
 }
 
@@ -79,4 +76,11 @@ repr_go_exec() {
   local s=0
   repr_go_run "$@" || s=$?
   exit $s
+}
+
+build_key_held() {
+  [ "$2" = "$3" ] && return 0
+  [ -z "${4:-}" ] || rm -f "$4"
+  echo "$1: a source changed during the build: nothing kept, build again" >&2
+  return 1
 }

@@ -1,0 +1,36 @@
+;; with-open, readers and writers of strings, line-seq
+(ns cdiff.o24
+  (:require [arbace.java.io :as io] [arbace.string :as str])
+  (:import (java.io StringReader StringWriter BufferedReader PushbackReader Closeable ByteArrayInputStream ByteArrayOutputStream)))
+
+(def csv "name,qty,price\nnut,10,0.5\nbolt,3,1.25\n\"wing, nut\",1,9\n")
+
+(defn split-csv [line] (mapv (fn [[_ q p]] (or q p)) (re-seq #"\"([^\"]*)\"|([^,]+)" line)))
+
+(defn read-table [r]
+  (let [[h & rows] (map split-csv (line-seq r)) ks (map keyword h)]
+    (mapv #(zipmap ks %) rows)))
+
+(deftype Resource [name log] Closeable (close [_] (swap! log conj [:closed name])))
+
+(defn -main [& args]
+  (with-open [r (BufferedReader. (StringReader. csv))]
+    (let [t (read-table r)]
+      (run! prn t)
+      (println (format "%.2f" (reduce + (map #(* (parse-long (:qty %)) (parse-double (:price %))) t))))))
+  (let [log (atom [])]
+    (with-open [a (Resource. :a log) b (Resource. :b log)] (swap! log conj :using))
+    (prn @log)
+    (prn (try (with-open [a (Resource. :c log)] (throw (Exception. "in body"))) (catch Exception e (.getMessage e))) (last @log)))
+  (let [w (StringWriter.)]
+    (binding [*out* w] (println "to a string") (pr {:a 1}) (flush))
+    (.write w " end") (.append w \!)
+    (prn (str w)))
+  (with-open [r (PushbackReader. (StringReader. "(+ 1 2) [3] foo"))]
+    (prn (repeatedly 3 #(read r)) (read r false :eof)))
+  (let [b (ByteArrayOutputStream.)]
+    (with-open [o (io/output-stream b)] (.write o (.getBytes "héllo" "UTF-8")))
+    (prn (count (.toByteArray b)) (slurp (ByteArrayInputStream. (.toByteArray b)) :encoding "UTF-8")))
+  (prn (slurp (StringReader. "abc")) (with-in-str "line one\nline two" [(read-line) (read-line) (read-line)]))
+  (let [w (StringWriter.)] (io/copy (StringReader. "copied") w) (prn (str w)))
+  (prn (with-open [r (io/reader (char-array "x\ny"))] (doall (map str/upper-case (line-seq r))))))
