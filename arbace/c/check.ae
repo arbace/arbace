@@ -1432,6 +1432,7 @@
     ;; GNU's structures of variable size (CS106): a member of variable size makes the record's size the run time's;
     ;; the builder lays it out again at run time with the members' alignments (member-align: packed, #pragma pack)
     (.put r :var-size (boolean (some #(var-size? (:t %)) members)))
+    (when (some #(vm-type? (:t %)) members) (.put r :vm true))
     (.put r :packed packed)
     (.put r :max-align max-align)
     (.put r :complete true)))
@@ -2227,15 +2228,17 @@
 
 (defn- vm-type?
   "Whether a type is variably modified: a variable-length array, a pointer to or array of one (a struct with such a member
-  too, to a depth)."
+  too: layout!'s :vm, however deep; one not laid out yet to a depth, by which a self-reference ends). By the depth alone an array
+  four structures down was missed, a pointer to the outermost stepping by its size without the array (c-vla-anon-2-1225)."
   ([t] (vm-type? t 0))
   ([t depth]
    (case (:k t)
      :array (boolean (or (:vla t) (vm-type? (:of t) depth)))
      :ptr (vm-type? (:to t) depth)
      :fn (vm-type? (:ret t) depth) ; a function returning a variably modified type (gcc's variably_modified_type_p)
-     (:struct :union) (and (< (long depth) 3)
-                           (boolean (some #(vm-type? (:t %) (inc (long depth))) (.get ^HashMap (:rec t) :members))))
+     (:struct :union) (or (boolean (.get ^HashMap (:rec t) :vm))
+                          (and (< (long depth) 3)
+                           (boolean (some #(vm-type? (:t %) (inc (long depth))) (.get ^HashMap (:rec t) :members)))))
      false)))
 
 (defn- vm-recover
@@ -6665,7 +6668,8 @@
       ;; c-words-roads-2-1224: an `aligned` that a block's declaration of a name with linkage gives is the symbol's (gcc merges it
       ;; with the external binding's: `int use (void) { extern int o __attribute__ ((aligned (1024))); ... }`, abf570's la.c): the
       ;; file scope's entry takes it, and late-aligns! every earlier one's. CI_WORDS_MUTANT=alignblock: the block's alone.
-      (let [^HashMap fo (:ord (.get ^ArrayList (cx :scopes) 1)) p (.get fo n)]
+      ;; The blocks between too, whose own `extern int o;` stands for the same object (c-vla-anon-2-1225: 4 for gcc's 128)
+      (doseq [s (next (cx :scopes)) :let [^HashMap fo (:ord s) p (when fo (.get fo n))]]
         (when (and (map? p) (= kind (:kind p)) (#{:x :i} (:linkage p)) (< (long (or (:dalign p) 0)) (long (:dalign e))))
           ;; :oalign, which __alignof__ of an object's name reads (c-vla-anon-1225: 4 for gcc's 512)
           (.put fo n (cond-> (assoc p :dalign (:dalign e)) (:oalign p) (update :oalign max (long (:dalign e))))))))

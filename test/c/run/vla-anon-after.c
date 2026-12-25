@@ -1,11 +1,21 @@
 /* c-vla-anon-1225: an anonymous structure or union in a structure with a member of variable size (GNU's), its members after the
    array: ci laid them at the offsets that an array of no bytes leaves, over the array, with no message. Each line is gcc 15.2's.
    One within a union, one that holds the array itself, one in another, bit-fields in one, through a pointer, a call, offsetof,
-   sizeof, an address, an assignment of the whole. */
+   sizeof, an address, an assignment of the whole. c-vla-anon-2-1225: an array four structures deep, where a pointer's step missed the
+   array (24 for 32), a pointer to one as deep, and a packed union whose bit-field had its type's size (8 for 2). */
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
 static int three (void) { return 3; }
+struct Q { int x, y; };
+/* one arrow's step a pointer after the array: cgo's raiser read it over the array (a segmentation fault) */
+static int arrow (int n, struct Q *z)
+{
+  struct S { char a[n]; struct { struct Q *o; int k; }; int t; } s, *p = &s;
+  memset (&s, 0, sizeof s);
+  memcpy ((char *) &s + 8, &z, sizeof z);
+  return p->o->y;
+}
 int main (void)
 {
   int n = three ();
@@ -35,5 +45,21 @@ int main (void)
       memset (&e, i, sizeof e); e.a[i - 1] = -1; e.b[1] = i;
       printf ("%ld %d %d %d %d\n", e.a[i - 1], e.b[0] == i * 0x1010101, e.b[1], e.in.c, (int) sizeof e);
     }
+  static long buf[16];
+  struct F { struct { union { union { int a[n]; long b; }; double d; }; int e; }; int f; } *g = (void *) buf;
+  struct G { struct { struct { struct { struct { int (*r)[n]; }; }; }; }; } h;
+  h.r = (void *) buf;
+  g[1].f = 8; g[1].e = 9; g++; g->a[2] = 10; h.r++;
+  printf ("%d %d | %d %d %d | %d\n", (int) ((char *) g - (char *) buf), (int) sizeof (struct F), ((int *) buf)[14], ((int *) buf)[12],
+          ((int *) buf)[10], (int) ((char *) h.r - (char *) buf));
+  for (int i = 1; i < 12; i += 3)
+    {
+      struct H { char c; union { char a[i]; long b:10; } __attribute__ ((packed)) u; char y; struct { char z; }; } j;
+      union I { char a[i]; int b:20; int :0; } __attribute__ ((packed)) k;
+      j.y = 1; j.u.b = -3; j.z = i;
+      printf ("%d %d %d %d %d %d\n", (int) sizeof j, (int) sizeof j.u, (int) ((char *) &j.y - (char *) &j), (int) sizeof k, j.u.b, j.z);
+    }
+  struct Q qq = { 1, 2 };
+  printf ("%d\n", arrow (n, &qq));
   return 0;
 }
