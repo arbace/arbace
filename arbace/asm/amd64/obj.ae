@@ -231,8 +231,17 @@
 ;; an LFI triple's run (x86_64_lfi; x86-print): each matched instruction through the LFI rewriter, its ABI note at the end
 (def ^:dynamic *lfi* false)
 
+(defn- consts-now
+  "o/subst-consts in an operand's expressions (asm-ordinary-1225): `lea t+8*i(%rip), %rax` with the i of now, relaxed or not."
+  [ctx op]
+  (case (when (seq? op) (first op))
+    imm (list 'imm (o/subst-consts ctx (second op)))
+    ind (list 'ind (consts-now ctx (second op)))
+    mem (let [[h m & r] op] (if (and (map? m) (seq? (:disp m))) (list* h (update m :disp #(o/subst-consts ctx %)) r) op))
+    op))
+
 (defn- emit-insn! [ctx f]
-  (let [f (o/resolve-expr ctx f)
+  (let [f (let [f (o/resolve-expr ctx f)] (apply list (first f) (map #(consts-now ctx %) (rest f))))
         mode @(:mode ctx)
         rs (binding [x/*intel* @(:intel ctx) x/*gcc* (boolean (:gcc @*st*))] (x/assemble-insn f mode @(:syms ctx)))
         ;; MCObjectStreamer::emitInstruction: the LFI rewriter's emissions in the instruction's place (instructions, its
@@ -532,6 +541,8 @@
 (def arch
   "x86-64's part of arbace.asm.obj (its *arch*)."
   {:machine elf/EM_X86_64
+   ;; asm-ordinary-1225: numbered subsections, the shared assembler's (RVS76 (a))
+   :subsections true
    :wrap (fn [t] (binding [x/*t* (obj-table)] (t)))
    :emit-insn! emit-insn!
    :needs-relax? needs-relax?
