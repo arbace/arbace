@@ -20,9 +20,9 @@ openssh-sftp-server, python3, rlwrap, rust, tar, tzdata, unzip), which leaves 67
 apk add alpine-base alpine-sdk atop bash bat bison chrony cloud-init coreutils cpio curl dhcpcd \
   diffutils doas dosfstools e2fsprogs-extra elfutils-dev fastfetch ffmpeg findutils flex \
   github-cli gmp-dev grep grub-efi htop hyperfine ifupdown-ng libffi-dev libssh2 linux-virt \
-  mkinitfs mosh mount nvme-cli openssh openssh-client-default openssh-server-pam pigz procps \
-  py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap rsync sed strace tmux tree \
-  util-linux-misc vim wabt wasmtime wget zip
+  mkinitfs mosh mount mpc1-dev mpfr-dev nvme-cli openssh openssh-client-default openssh-server-pam \
+  openssl-dev pahole pigz procps py3-pip qemu-aarch64 qemu-guest-agent qemu-system-aarch64 rlwrap \
+  rsync sed strace tmux tree util-linux-misc vim wabt wasmtime wget zip
 ```
 
 `util-linux-misc` (taskset) was installed on 2026-11-27 for `bin/java-check`'s interp level (the Mac's queue 612, the user's
@@ -93,6 +93,12 @@ installed); with no system ghc the pinned one compiles, and `bin/repr-haskell re
 equal, in the namespace below. Then `apk del ugrep` (the user, 2026-12-21: no script calls `ug` or `ugrep`, and `/bin/grep` is GNU
 grep; `bzip3-libs`, its only dependent library, purged with it, linked by nothing else): the line above holds 56 (world 81 entries, the
 489 installed).
+
+On 2026-12-25 the user installed `pahole`, `openssl-dev`, `mpc1-dev` and `mpfr-dev` on both hosts, for the plain C build of Alpine's own kernel (linux-virt 7.3.11,
+the kernel demo's aim): `pahole` (1.32) makes the type data BTF from the debug information, `openssl-dev`'s headers build `certs/extract-cert` and
+`scripts/sign-file`, which sign the modules, `mpc1-dev`'s and `mpfr-dev`'s headers gcc's plugin `latent_entropy`. `musl-obstack` came with pahole. No check and no
+crop of Arbace's uses them. The recipe names `mawk` and `bpftool` too: busybox's `awk` serves, and `vmlinux.h`, bpftool's output, isn't made. The line above holds 60
+(world 85 entries, the 494 installed; `bin/alpine-env check`, that day).
 
 None of the line's names is implied by the others, so no shorter list of world's names gives the same
 installation. The line's dependency closure is 431 packages, and the other 68 come by
@@ -316,23 +322,24 @@ packages there), and `ghc` (with `gmp-dev` and `libffi-dev` named), above; the p
 and run there (GHC's aarch64 apk, `:ghc` 1a4bb7ba there, the records' b9908216 x86_64's); no Chez there at all: Chez's pin is x86_64's alone, the reference's machine
 ta6le, so the host `:chez` is this host's; each removal made there too; the pinned LLVM tree alone compiles, links and runs
 FileCheck there; then `apk del ugrep` (the user, 2026-12-21, on both hosts: nothing of Arbace's calls it; `bzip3-libs`, which
-only it needed, went with it; 49 names, 348 installed there):
+only it needed, went with it; 49 names, 348 installed there); then `apk add pahole openssl-dev mpc1-dev mpfr-dev` (the user, 2026-12-25, on both
+hosts, for the C build of Alpine's kernel, above; `libbpf` and `musl-obstack` came with them; 53 names, world 74 entries, the 354 installed):
 
 ```sh
 apk add alpine-base alpine-sdk atop bash bat bison chrony coreutils cpio curl diffutils doas e2fsprogs elfutils-dev fastfetch \
-  ffmpeg findutils flex github-cli gmp-dev grep grub-efi htop hyperfine ifupdown-ng libffi-dev libssh2 linux-virt=7.3.8-r0 \
-  mkinitfs mosh openssh openssh-client-default pigz procps py3-pip rlwrap rsync sed shadow strace tmux tree tzdata \
-  util-linux-misc vim wabt wasmtime wget zip
+  ffmpeg findutils flex github-cli gmp-dev grep grub-efi htop hyperfine ifupdown-ng libffi-dev libssh2 linux-virt=7.3.11-r0 \
+  mkinitfs mosh mpc1-dev mpfr-dev openssh openssh-client-default openssl-dev pahole pigz procps py3-pip rlwrap rsync sed shadow \
+  strace tmux tree tzdata util-linux-misc vim wabt wasmtime wget zip
 ```
 
-45 names are the two lines'. The differences, each accepted:
+49 names are the two lines'. The differences, each accepted:
 
 - this host's alone (11): its cloud provisioning, `cloud-init` (with its 30 datasources and 17 Python libraries), `dhcpcd`,
   `dosfstools`, `e2fsprogs-extra`, `mount`, `nvme-cli`, `openssh-server-pam` and `qemu-guest-agent`, which the Mac's VM, booted
   directly (`console=hvc0 root=/dev/vda`), does not use; amd64's `qemu-aarch64` and `qemu-system-aarch64` (the arm64 box's emulated
   checks, `bin/box-arm64-vm`; an arm64 host runs arm64 natively); `linux-virt`
   unpinned;
-- the Mac's alone (4): `linux-virt=7.3.8-r0` (its direct boot needs the kernel and its modules in step), and `e2fsprogs`, `shadow`
+- the Mac's alone (4): `linux-virt=7.3.11-r0` (its direct boot needs the kernel and its modules in step), and `e2fsprogs`, `shadow`
   and `tzdata`, which this host's line leaves out because `e2fsprogs-extra` and `cloud-init` imply them (installed on both).
 
 Installed, at the sync (before the removal above), the hosts shared 499 package names at one version each (since it, this host 636, the Mac 499); this host's other 148 are cloud-init's and the provisioning's
@@ -344,6 +351,8 @@ mkinitfs openssh-client-default`, `apk del gawk binwalk sudo openssl-dev readlin
 nothing of the repo's), then `apk add icu-data-en file ghc linux-headers make openssh-sftp-server rust unzip efibootmgr` (names
 only, as this host's world names them). Compare the two by `apk info -v | sort`, `/etc/apk/world` and `bin/alpine-env world` on
 each.
+(On 2026-12-25 the Mac's line was derived and checked on this host from copies of its `/lib/apk/db/installed`, world and index, by `ALPINE_ENV_DB`,
+`ALPINE_ENV_WORLD` and `ALPINE_ENV_INDEX`: python3, which the script runs, isn't used there.)
 
 ## What apk does not provide
 
