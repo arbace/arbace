@@ -331,6 +331,53 @@ non-daemon threads, not for daemons.\n"
     (when (not (strings/HasPrefix out "Exception in thread \"main\" java.lang.RuntimeException: main failed\n"))
       (.Errorf t "main's message: %q" out))))
 
+(go/func TestRunMainEnd
+  "The end of main (java-main-aot-1225; Java 26's answers): a thread that joins main goes on once main returned, main then
+terminated, without a group or a handler; the thread that runs the shutdown is DestroyJavaVM; a main without a handler of its
+own answers its group; what a handler throws is one line of the JVM's.\n"
+  [^{:tag (* testing/T)} t]
+  (let [^string seen ""
+        run (fn [^{:tag (func [])} body]
+              (let [done (make (chan (struct)))]
+                (go ((fn []
+                       (defer (close done))
+                       (RunMain body)
+                       (set! seen (+ seen " by " (.String (.GetName__String (CurrentThread))))))))
+                (<! done)))]
+    (run (fn []
+           (let [m (CurrentThread)
+                 th (Thread_New_Runnable
+                      (RunnableOf (fn []
+                                    (.Join__V m)
+                                    (set! seen (+ seen (.String (StrOfObj (.GetState__Thread_State m)))))
+                                    (when (and (== (.GetThreadGroup__ThreadGroup m) nil)
+                                               (== (.GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler m) nil))
+                                      (set! seen (+ seen ", no group"))))))]
+             (when (!= (.GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler m)
+                       (conv Thread_UncaughtExceptionHandler (.GetThreadGroup__ThreadGroup m)))
+               (.Error t "main's handler is not its group"))
+             (.SetDaemon_Z__V th false)
+             (.Start__V th))))
+    (when (!= seen "TERMINATED, no group by DestroyJavaVM")
+      (.Errorf t "main's end: %s" seen)))
+  ;; the program's start, Go's package main, is no Java frame
+  (when (or (not (.-elide (demangle "main.main"))) (not (.-elide (demangle "main.main.func1"))) (.-elide (demangle "tq.main")))
+    (.Error t "main.main's frame")))
+
+(go/func TestHandlerThrows
+  "An exception a handler throws: the JVM's one line, its class alone.\n"
+  [^{:tag (* testing/T)} t]
+  (let [h (addr (lit testHandler :f (fn [^Thread_I _ ^Throwable_I _]
+                                      (panic (Thrown (IllegalStateException_New_String (Str "ignored")))))))
+        th (Thread_New_Runnable_String (RunnableOf (fn [] (panic (Thrown (RuntimeException_New_String (Str "x")))))) (Str "tn"))
+        (values out _) (withCapturedHost
+                         (fn []
+                           (.SetUncaughtExceptionHandler_Thread_UncaughtExceptionHandler__V th h)
+                           (.Start__V th)
+                           (.Join__V th)))]
+    (when (!= out "\nException: java.lang.IllegalStateException thrown from the UncaughtExceptionHandler in thread \"tn\"\n")
+      (.Errorf t "a throwing handler: %q" out))))
+
 (go/func TestThreadNumbersRecycled
   "Thread numbers stay small however many threads come and go (the lock word's 22 bits).\n"
   [^{:tag (* testing/T)} t]
