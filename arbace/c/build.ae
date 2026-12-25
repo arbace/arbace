@@ -2633,7 +2633,7 @@
                            c (if (char? c) (int (char c)) c)]
                        ;; (one of a constant is the arm it chooses)
                        (if (and (number? c) (= 4 (count g))) (recur (nth g (if (zero? c) 3 2))) true))
-            (= k 'stmt-expr) (or (> (count g) 2) (recur (second g)))
+            (= k 'stmt-expr) (or (> (count g) 2) (and (seq? (second g)) (= 'let (first (second g)))) (recur (second g)))
             (= k 'comma) (recur (last g))
             (= k 'c/expr) (recur (second g))
             :else (copied-member? g)))))
@@ -3337,10 +3337,21 @@
   (let [t (unq (:t r))]
     (if (= :fn (:k t)) t (let [to (unq (:to (chk/decay t)))] (when (= :fn (:k to)) to)))))
 
+;; volatile-turn, a planted fault (CI_FAULT ci's, CGO_FAULT and C2R_FAULT the core's roads'): volatile-late? false, and turn-read? too
+(def ^:private volatile-turn-fault? (boolean (some #(= "volatile-turn" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+
+(defn- turn-read?
+  "Whether the argument a, built as x, a value in memory, is one gcc reads in its own turn among the arguments, not at the call: a complex
+  or a vector value, which gcc holds in a register, and an aggregate it copies first (copied-aggregate?). The rest are structures read at
+  the call, after every argument (test/c/run/arg-turn.c)."
+  [a x]
+  (and (= :m (:k x)) (not volatile-turn-fault?)
+       (or (complex? (:t x)) (= :vector (:k (unq (:t x)))) (copied-aggregate? a))))
+
 (defn- arg-node
   "An argument converted to the parameter type pt, or default-promoted (pt nil); early (a volatile), its evaluation left there, to be
-  made before the call (store-split)."
-  [a pt & [early]]
+  made before the call (store-split); turn?: an argument to its left has an effect, so that the turn it is read in can be seen."
+  [a pt & [early turn?]]
   (let [ra (res-of a)
         x (ex a)
         x (if (= :array (:k (unq (:t x)))) (assoc x :k :i :t (chk/decay (unq (:t x)))) x)
@@ -3351,7 +3362,8 @@
         x (conv x t)
         _ (when (and early (= :m (:k x)) (var-size? (:t x))) (refuse :vla "an argument of variable size beside a place of an effect"))
         ;; (an aggregate's address alone: gcc reads one passed by value at the call)
-        x (if early (let [[es x] ((cond (or (complex? (:t x)) (and (= :m (:k x)) (copied-aggregate? a))) held-value (= :m (:k x)) held-late :else held) x)] (vreset! early es) x) x)]
+        x (if early (let [[es x] ((cond (or (complex? (:t x)) (turn-read? a x) (and (= :m (:k x)) (copied-aggregate? a))) held-value (= :m (:k x)) held-late :else held) x)] (vreset! early es) x)
+              (if (and turn? (turn-read? a x) (not (var-size? (:t x)))) (let [[es x] (held-value x)] (assoc x :n (list 'seq (vec es) (:n x)))) x))]
     (case (if (and (= :m (:k x)) (var-size? (:t x))) :vm (:k x))
       ;; a structure of variable size: passed by reference to a copy, as gcc passes every type of variable size
       ;; (calls.cc's pass_by_reference; va_arg reads the pointer, CS106)
@@ -4580,9 +4592,6 @@
 
 (declare int-value)
 
-;; volatile-turn, a planted fault (CI_FAULT ci's, CGO_FAULT and C2R_FAULT the core's roads'): volatile-late? false
-(def ^:private volatile-turn-fault? (boolean (some #(= "volatile-turn" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
-
 (defn- volatile-read?
   "Whether the argument x is a whole volatile aggregate a call reads: named, or what a comma, a constant condition or a statement
   expression of one statement leaves (copied-aggregate?'s walk)."
@@ -4592,7 +4601,7 @@
     c/expr (recur (second x))
     stmt-expr (and (= 2 (count x)) (recur (second x)))
     ? (let [c (int-value (second x))] (and c (= 4 (count x)) (recur (nth x (if (zero? c) 3 2)))))
-    (and (names-volatile? x) (= :m (kind (unq (:t (ex-res x))))))))
+    (and (names-volatile? x) (contains? #{:struct :union} (:k (unq (:t (ex-res x))))))))
 
 (defn- volatile-late?
   "Whether a volatile structure stands to the right of an argument with an effect: gcc evaluates the arguments right to left and reads
@@ -4609,7 +4618,7 @@
     (binding [*split-call* nil]
       (if (and (nil? split) (volatile-late? args))
         ;; its callee and arguments held, as store-split holds them, the volatile ones their address alone
-        (let [k (volatile! nil) v (call-node* f h args r k)] (if (seq @k) (assoc v :n (list 'seq @k (:n v))) v))
+        (let [k (volatile! nil) v (call-node* f h args r k)] (seq-node @k v))
         (call-node* f h args r split)))))
 
 (defn- call-node* [f h args r split]
@@ -4713,9 +4722,10 @@
                                (let [x (first a)]
                                  (= "__builtin_va_arg_pack" (cond (symbol? x) (name x) (and (seq? x) (= 'c/id (first x))) (second x))))))
             early (when split (mapv (fn [_] (volatile! nil)) args))
+            lefts (if split (mapv (fn [_] false) args) (vec (reductions #(or %1 %2) false (map #(boolean (effects? %)) args))))
             argns (vec (map-indexed (fn [i a] (if (and (= i (dec (count args))) (pack? a))
                                                 '(apack)
-                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)))))
+                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)) (nth lefts i))))
                                     args))
             callee (or direct (list 'ei (:n (ex-as h :i))))
             callee (if direct callee (:n (ex-as h :i)))
