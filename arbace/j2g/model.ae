@@ -731,7 +731,7 @@
     (and (mdesc-in-world? (:desc m)) (hw-method-exists? n m))
     (member-mdesc? n (:desc m))))
 
-(declare go-mname find-vmethod superclass-chain iface-declarers)
+(declare go-mname find-vmethod superclass-chain iface-declarers support-super-helpers throwable-print-helper)
 
 (defn declared-vmethods
   "The virtual methods n declares that exist in Go, by [name desc]."
@@ -793,14 +793,15 @@
 
 (door/defask iface-declarers
   "The interfaces of class or interface n that declare method [name desc], neither static nor private, in HotSpot's order (n when it is
-  one, its superclass's, its interfaces', each once: classfile/defaultMethods.cpp's walk), as [interface abstract?]."
+  one, its superclass's, its interfaces', each once: classfile/defaultMethods.cpp's walk), as [interface abstract?]. One reached only
+  through an interface outside the world counts, as all-supertypes'."
   [n name desc]
   (let [seen (volatile! #{})]
     (letfn [(walk [acc c]
-              (if (or (nil? c) (@seen c) (not (in-world? c)))
+              (if (or (nil? c) (@seen c))
                 acc
                 (let [_ (vswap! seen conj c)
-                      m (when (interface? c) (find-vmethod c name desc))
+                      m (when (and (in-world? c) (interface? c)) (find-vmethod c name desc))
                       acc (if (and m (not (static? m)) (not (private? m))) (conj acc [c (abstract-m? m)]) acc)
                       i (info c)]
                   (reduce walk (walk acc (:super i)) (:interfaces i)))))]
@@ -814,7 +815,8 @@
 (door/defask ^{:shape impl-facts} impl-of
   "The implementation of virtual method k = [name desc] for class n: {:kind :class :owner c
   :method m} for a method with a body in n or a superclass (a jrt class's: :jrt-impl when jrt
-  has Impl_, :promoted when the method itself is on its struct), {:kind :default :owner j
+  has Impl_, :promoted when the method itself is on its struct), {:kind :support :owner c :method m :fn f} for a jrt class's
+  that is j2g's support function f (support-super-helpers: Throwable's printStackTrace(PrintStream)), {:kind :default :owner j
   :method m} for an interface's default method, {:kind :conflict :owners [j ...]} for unrelated defaults of
   several (IncompatibleClassChangeError), or nil (abstract): the JVM's selection (JVMS 5.4.6): a class's method, an abstract
   one too, hides the interfaces'; of these the maximally specific ones are weighed, abstract ones among them
@@ -848,7 +850,14 @@
                     (cond (contains? ms (nm/impl-name base)) {:kind :jrt-impl :owner c :method m}
                           (contains? ms base) {:kind :promoted :owner c :method m}
                           :else nil)))))
-            (superclass-chain n))]
+            (superclass-chain n))
+        ;; no Go method has a support function's body, but the class's method it is hides an interface's default
+        found (or found
+                  (some (fn [c]
+                          (when-let [f (get support-super-helpers [c name desc])]
+                            (when (throwable-print-helper c name desc)
+                              {:kind :support :owner c :fn f :method {:name name :desc desc :flags Opcodes/ACC_PUBLIC :owner c}})))
+                        (superclass-chain n)))]
     (cond
       (= found :abstract) nil
       found found
@@ -1630,7 +1639,10 @@ super.m() does not call itself (jrt-gaps-1202)."
    ["java/lang/ClassLoader" "getResource" "(Ljava/lang/String;)Ljava/net/URL;"] "J2g_ClassLoaderGetResourceSuper"
    ["java/lang/ClassLoader" "getResources" "(Ljava/lang/String;)Ljava/util/Enumeration;"] "J2g_ClassLoaderGetResourcesSuper"
    ["java/lang/ClassLoader" "getResourceAsStream" "(Ljava/lang/String;)Ljava/io/InputStream;"] "J2g_ClassLoaderGetResourceAsStreamSuper"
-   ["java/lang/ClassLoader" "resources" "(Ljava/lang/String;)Ljava/util/stream/Stream;"] "J2g_ClassLoaderResourcesSuper"})
+   ["java/lang/ClassLoader" "resources" "(Ljava/lang/String;)Ljava/util/stream/Stream;"] "J2g_ClassLoaderResourcesSuper"
+   ;; java-throwable-1225: an exception's own printStackTrace(PrintStream) is what printStackTrace() and an uncaught one call
+   ["java/lang/Throwable" "printStackTrace" "(Ljava/io/PrintStream;)V"] "J2g_PrintStackTraceStreamSuper"
+   ["java/lang/Throwable" "printStackTrace" "(Ljava/io/PrintWriter;)V"] "J2g_PrintStackTraceWriterSuper"})
 
 (door/defask throwable-print-helper
   "The support function of a call of a member of support-call-helpers declared by its owner
@@ -1661,16 +1673,19 @@ throwable-print-helper's, or for a super call of a dispatching one its support-s
 
 (defn support-virtuals
   "The virtual methods of class n that are j2g's support functions, {[name desc] function}: a class loader's resource
-  methods (class-loader-overridable) no class of n's chain has in Go, each to its owner's body alone (support-super-helpers).
-  A DynSub_C defines them (dyn/sub-forms, dyncf/sub-forms), so that what asks a loader, compiled or by reflection,
-  reaches an interpreted class's override, and the override's super.m() the body (jvm-resources-1224)."
+  methods (class-loader-overridable) and an exception's printStackTrace to a stream or a writer, those no class of n's chain
+  has in Go, each to its owner's body alone (support-super-helpers).
+  A DynSub_C defines them (dyn/sub-forms, dyncf/sub-forms), so that what asks a loader or prints an exception, compiled or by
+  reflection, reaches an interpreted class's override, and the override's super.m() the body (jvm-resources-1224)."
   [n]
-  (if (some #{"java/lang/ClassLoader"} (superclass-chain n))
-    (let [own (vmethods n)]
-      (into {} (for [[nme desc :as k] class-loader-overridable
-                     :when (and (not (contains? own k)) (throwable-print-helper "java/lang/ClassLoader" nme desc))]
-                 [k (get support-super-helpers ["java/lang/ClassLoader" nme desc])])))
-    {}))
+  (let [chain (set (superclass-chain n))]
+    (into {} (for [[owner ks] [["java/lang/ClassLoader" class-loader-overridable]
+                               ["java/lang/Throwable" [["printStackTrace" "(Ljava/io/PrintStream;)V"] ["printStackTrace" "(Ljava/io/PrintWriter;)V"]]]]
+                   :when (chain owner)
+                   :let [own (vmethods n)]
+                   [nme desc :as k] ks
+                   :when (and (not (contains? own k)) (throwable-print-helper owner nme desc))]
+               [k (get support-super-helpers [owner nme desc])]))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; the questions a class's translation asks of another class's declaration, of the class environment and of jrt's Go
