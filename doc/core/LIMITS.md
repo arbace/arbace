@@ -346,7 +346,7 @@ every floating operation (§12.4).
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
 | Python's `print` beside another side's output, to a pipe or a file | other: Python's lines are buffered and come later than the other side's printed after them | §36.0 | none | built |
-| a side's library: OCaml's standard library, Python's modules written in Python, JavaScript's `console` | stops by name: "external caml_string_sub is not implemented" (an internal failure, status 70), "No module named 'json'", "console is not defined"; OCaml's unit is typed with no stdlib | §36.0 | none | built |
+| a side's library: OCaml's standard library, Python's modules, JavaScript's `console` | refused by name: an OCaml external the machine does not implement and a Python `import` of no built-in module by the check, `console` at the run ("console is not defined"); OCaml's unit is typed with no stdlib | §36.0 | `bin/core-kernel bound` (controls quartet-external, quartet-import) | built |
 | a program of one's own across languages | not offered: no command builds a user's files, only the programs of test/core/bound and §53's | §36.0 | none | built |
 | 10,000 calls in flight | stops: "nested N calls deep across the boundary: refused" | §36.8, §53.5 | test/core/bound/duo.expect | batch 12-22 |
 | an exception or exit that jumps over another language's frames; a continuation entered again after its call returned | refused at the place: `escape`, `reentry` | §36.6 | the same | batch 12-22 |

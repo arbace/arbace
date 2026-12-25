@@ -29294,10 +29294,21 @@ What a reader needs before the design below, as it is today:
   `arbace.kernel.bound/managed-adapter-name` gives.
 - **Scheme** is written in si's core forms (no macro, every primitive `(primitive NAME)`).
 - **OCaml** has no standard library: it is typed against test/core/bound/duo-stdlib/stdlib.mli, so the file declares what else it uses, `&&`,
-  `<`, `<=` and the types `result` among them, and an external that oi does not implement stops the run.
+  `<`, `<=` and the types `result` among them. A side brings no C: the check refuses an external the machine does not implement, by name.
 - **JavaScript** has no `console`: a side prints by an import.
-- **Python** imports pyi's built-in modules only (`math`, `itertools`, `sys`, ...), no module of the library's in Python (`json`, `re`,
-  `collections`, `functools`); its `print` is buffered as CPython's is, so to a pipe its lines come after another side's.
+- **Python** imports built-in modules only, the check's list (`_interpreters`, `_thread`, `atexit`, `bound`, `gc`, `sys`): no `math`, `itertools`,
+  `json` or `re`; its `print` is buffered as CPython's is, so to a pipe its lines come after another side's.
+
+The steps of `bin/lib/core/bound-diff`'s `do_batch`, which a person can borrow for a program P of their own, in a directory D of the checkout:
+
+1. `bin/core-kernel bound-build` (the base in .tmp/core-bound); D/P holds P.scm, P.ml, P.js, P.py, flat.c, P.core and a link duo-stdlib to
+   test/core/bound/duo-stdlib.
+2. `bin/ci nodes flat.c -o flat.nodes` in D/P (CI_NO_MUSL=1); `.tmp/core-bound/boundrun bdiff-dump D/P/P.core D/P/P.dump D/P/P.jsir`;
+   `bin/pyi ir D/P/P.py D/P/P.pyir`.
+3. After sourcing bin/lib/tools.bash, `arbace_tool -m arbace.kernel.bounddiff prep ROOT ROOT/test/core/bound/duo-stdlib D P`: the check
+   (its `problem` lines) and D/P/units.ae.
+4. Print the units and build boundrun with them, as `do_batch` does after its check (the copy of the base's Go tree and the unit's
+   registration in `bdiffUnits`); run `boundrun bdiff P D/P/P.core core` from the checkout.
 
 ### 36.1 What is different
 
