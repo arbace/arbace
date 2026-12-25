@@ -54,6 +54,8 @@
 # expressions that hold addresses, read by an earlier dynamic initialization ([basic.start.static]/2: 0 before); static-member-through-object;
 # asked-pointer-conversions, operand-conversions (-ambiguous, refused), the conversion function a built-in operator's operand takes ([over.built]);
 # asked-hierarchy-casts*, casts within a hierarchy that a requirement asks for.
+# cpp-owed-4-1225: mutable-members (1 for the 7 written since), mutable-read, -copy, -part and -assert, refused; operand-enumerations (-ambiguous, refused);
+# constant-long-double, what follows one in a constant (6 bytes on before); constant-named-results, right before too.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

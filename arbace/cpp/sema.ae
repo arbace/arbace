@@ -9173,12 +9173,15 @@
   (when (and (= ::unknown @(::cell l)) (checking?) (::utemp l))
     (ce-sure! "the value of '<temporary>' that '" (:name (var* (::utemp l))) "' binds is not usable in a constant expression"))
   (when (= ::unknown @(::cell l)) (not-constant "a read of an object of unknown value"))
-  (let [p (::path l) v @(::cell l) shared? (::shared (meta (::cell l)))
+  (let [p (::path l) v @(::cell l) shared? (::shared (meta (::cell l))) outer? (::outer (meta (::cell l)))
         x (loop [x v ks (seq p)]
             (if-let [[k & more] ks]
               (do ;; (cpp-diff-5-1224: [expr.const]/5.9, a mutable member of a constexpr object, whose lifetime began outside the evaluation)
                   (when (and shared? (integer? k) (map? x) (::cls x) (:mutable (nth (:fields (abi/cls (::cls x))) k nil)))
-                    (not-constant "a read of a constexpr object's mutable member"))
+                    (ce-sure! "a read of a constexpr object's mutable member"))
+                  ;; (cpp-owed-4-1225: the checker's word for it, from C++14 too)
+                  (when (and outer? (integer? k) (map? x) (::cls x) (:mutable (nth (:fields (abi/cls (::cls x))) k nil)))
+                    (ce-sure! "mutable '" (:name (abi/cls (::cls x))) "::" (:name (nth (:fields (abi/cls (::cls x))) k)) "' is not usable in a constant expression"))
                   (when (and (vector? x) (integer? k) (not (< -1 (long k) (count x))))
                     (ce-sure! "array subscript value '" k "' is outside the bounds of array"))
                   (when (and (integer? k) (ce-union? x) (not (contains? x k)))
@@ -9188,7 +9191,7 @@
                   (recur (get x k) more))
               x))]
     (when (and shared? (some #(and (map? %) (::cls %) (ce-mutable-member (::cls %) 0)) (tree-seq vector? seq x)))
-      (not-constant "a copy of a constexpr object with a mutable member"))
+      (ce-sure! "a copy of a constexpr object with a mutable member"))
     (when (nil? x)
       (when (System/getenv "CPP_CE_TRACE") (binding [*out* *err*] (println "ce-get" (pr-str p) (pr-str v))))
       (cond (and (seq p) (::cls v)) (ce-sure! "accessing uninitialized member")
@@ -10928,7 +10931,7 @@
                ;; (cpp-ce2: one cell a variable in an evaluation, so that two of its lvalues are one location: `&g == &g`)
                (if-let [c (some-> *ce-unknown* deref (get [:global (:id e)]))]
                  {::cell c ::path []}
-                 (let [c (atom (ce-keep-pos #(binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v) (:cx-linit v)) {}))))]
+                 (let [c (atom (ce-keep-pos #(binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v) (:cx-linit v)) {}))) :meta {::outer true})]
                    (ce-adopt! c [] @c)
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
@@ -10939,7 +10942,8 @@
                (ce-const-object (:id e)) {::cell (ce-const-object (:id e)) ::path []}
                (and (not (checking?)) (:cg-constexpr v) (#{:global :member-static} (:storage v)) (map? (:ginit v)) (not= :none (:i (:ginit v)))
                     (not (abi/ref? (:ty v))) (abi/class? (abi/unq (:ty v))))
-               (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (:ginit v) {})))]
+               ;; (cpp-owed-4-1225: ::shared too: `int r = n.m;` of a mutable m had been the initializer's 1, not the 7 written since)
+               (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (:ginit v) {})) :meta {::shared true})]
                  (when *ce-const* (swap! *ce-const* conj c))
                  {::cell c ::path []})
                ;; (cpp-ce, the checker: a scalar variable usable in constant expressions outside the evaluation -- constexpr,
@@ -17976,7 +17980,7 @@
   other operand, *scalar-side*'s: `b == nullptr` of `operator bool()` and `operator int *()` the pointer, `b == 0` and `b + 1` the bool, whose other
   operand converts by an identity. All of `ts` where none is told apart; what is left with two is ambiguous."
   [ts [o other left? :as side]]
-  (let [arith? #(or (abi/arith? %) (and (abi/enum? %) (not (:scoped (abi/enm (:id %))))))
+  (let [arith? #(if (abi/enum? %) (not (:scoped (abi/enm (:id %)))) (abi/arith? %))
         ptr? #(or (abi/ptr? %) (abi/mptr? %) (= :nullptr (abi/bn %)))
         obj? #(and (abi/ptr? %) (not (abi/fn? (abi/unq (:to %)))) (not (abi/void? (abi/unq (:to %)))))
         ot (when other (abi/unq (abi/non-ref (:ty other))))
@@ -17985,6 +17989,8 @@
                  (abi/class? ot) (let [os (distinct (map #(abi/unq (abi/non-ref (:ret (:ty (fnd %))))) (remove #(:explicit (fnd %)) (conv-fns (:id ot)))))]
                                    (if (= 1 (count os)) (first os) (if (some #(= :long (abi/bn %)) os) :several-long :several)))
                  :else ot)
+        ;; (cpp-owed-4-1225: two of one enumeration, bool operator==(E, E), [over.built]/16, before every arithmetic candidate)
+        enum-of (when (and (map? ot) (abi/enum? ot)) (seq (filter #(= % ot) ts)))
         near (fn [t] (and (ptr? t) (abi/ptr? ot) (or (not (abi/ptr? t)) (let [a (abi/unq (:to t)) b (abi/unq (:to ot))]
                                                                           (or (= a b) (abi/void? a) (abi/void? b)
                                                                               (and (abi/class? a) (abi/class? b) (or (abi/derived-from? (:id a) (:id b)) (abi/derived-from? (:id b) (:id a)))))))))
@@ -17995,6 +18001,7 @@
       (nil? side) ts
       (#{"*" "[]"} (when (nil? other) o)) (keep-first obj?)
       (nil? ot) ts
+      (and enum-of (#{"==" "!=" "<" ">" "<=" ">=" "<=>"} o)) enum-of
       (#{"*" "/"} o) (keep-first arith?)
       (#{:several :several-long} ot) (if (and (= o "+") (= ot :several)) (keep-first arith?) ts)
       (#{"==" "!=" "<" ">" "<=" ">=" "<=>"} o)
@@ -18035,16 +18042,21 @@
           ;; (an integral operator's operand: the conversion functions to integral or unscoped enumeration types alone, when
           ;; there are such, *scalar-integral*)
           int? #(let [t (ret %)]
-                  (and (map? t) (or (abi/integral? t) (and (abi/enum? t) (not (:scoped (abi/enm (:id t))))))))
+                  (and (map? t) (if (abi/enum? t) (not (:scoped (abi/enm (:id t)))) (abi/integral? t))))
           fs (if (and ig (< 1 (count fs)) (some int? fs)) (filter int? fs) fs)
           ;; (and among them the ones of a promoted type, their candidate's operand by an identity, [over.match.best.general]/2.2:
           ;; `c | 1` of an unscoped enumeration's beside operator int the int's, g++'s (a32a's z08))
           pro? #(let [t (ret %)] (and (int? %) (= t (abi/unq (promote-type t)))))
           ;; (cpp-owed-3-1225, the code generator: of a type that promotes to another's, of any arithmetic operand: `b & 1` of operator bool beside
           ;; operator long is ambiguous, `b == 1` beside operator int the int's, as g++ 15.2)
-          fs (if (checking?) (if (and ig (< 1 (count fs)) (some pro? fs)) (filter pro? fs) fs)
-                 (let [ps (set (map ret (filter pro? fs)))]
-                   (if (and (not bl) (< 1 (count fs))) (remove #(and (int? %) (not (pro? %)) (ps (abi/unq (promote-type (ret %))))) fs) fs)))
+          ;; (cpp-owed-4-1225: the checker too, which had refused `b == nullptr` of operator bool beside operator int *)
+          fs (if (and (checking?) (nil? side)) (if (and ig (< 1 (count fs)) (some pro? fs)) (filter pro? fs) fs)
+                 (let [ps (set (map ret (filter pro? fs)))
+                       ;; (cpp-owed-4-1225: but where both operands convert to one enumeration, whose own candidate is no worse: `x == x` ambiguous)
+                       ot (when (#{"==" "!=" "<" ">" "<=" ">=" "<=>"} (first side)) (some-> (second side) :ty abi/non-ref abi/unq))
+                       oc (when ot (class-id ot))
+                       es (cond oc (set (filter abi/enum? (map ret (remove #(:explicit (fnd %)) (conv-fns oc))))) ot #{ot})]
+                   (if (and (not bl) (< 1 (count fs))) (remove #(and (int? %) (not (pro? %)) (not (contains? es (ret %))) (ps (abi/unq (promote-type (ret %))))) fs) fs)))
           ;; (an operand of && or ||, contextually converted to bool, [expr.log.and]/1 with [over.match.conv]: the conversion
           ;; function to bool the best, its return type's conversion an identity, [over.match.best.general]/2.2: `c && true` of
           ;; operator bool beside operator int * (z05), *scalar-bool*)
@@ -18054,11 +18066,11 @@
           ;; operator int beside operator S, g++'s and clang++'s int)
           cls? #(abi/class? (ret %))
           fs (if (and (< 1 (count fs)) (some cls? fs) (not-every? cls? fs)) (remove cls? fs) fs)
-          fs (if (and side (not (checking?)) (< 1 (count fs))) (let [ts (set (builtin-side (distinct (map ret fs)) side))] (filter #(ts (ret %)) fs)) fs)]
+          fs (if (and side (< 1 (count fs))) (let [ts (set (builtin-side (distinct (map ret fs)) side))] (filter #(ts (ret %)) fs)) fs)]
       (case (count fs)
         1 (binding [*scalar-cat* true] (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false))
         0 e ; contextually converted later (&&, ||) or refused there
-        (if (and bl (not (checking?))) e ; (cpp-owed-3-1225: contextually, to-bool's: `t && true` of operator int beside operator int * the int's)
+        (if (and bl (or (not (checking?)) (= 1 (count (distinct (filter #(or (abi/arith? %) (abi/enum? %)) (map ret fs))))))) e ; (cpp-owed-3-1225: contextually, to-bool's: `t && true` of operator int beside operator int * the int's)
         ;; (cpp-diff-1223, the code generator: several to one type, `operator int() &` beside `operator int() const &`, the one the
         ;; object binds best)
         (if (and (not (checking?)) (= 1 (count (distinct (map #(abi/unq (abi/non-ref (:ret (:ty (fnd %))))) fs)))))
