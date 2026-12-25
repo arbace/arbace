@@ -33136,7 +33136,7 @@ arm64's `adds` of a shifted register; `W0 [X0 0 32 :zero]`, `WZR :zero`:
 | a memory operand's five parts | five names of the pattern and a definition `(ea base scale index disp)`, which cuts an address of 32-bit registers by `width`. A segment is matched by its name, with its base's cell, or by `nil` |
 | `lock add` | a row of its own with `{:mods [lock]}` and `rmw` |
 | `mul`, `div` through RDX:RAX | the cells by name, `(join RDX RAX)`; the division's error a `trap` before it |
-| `rep movs` | `while` over `let` names, the cells set after |
+| `rep movs` | `while` over `let` names, the cells set after (a name the loop makes again is no known number after it: mach-amd64-rep-known) |
 | `push`, `call`, `ret` | the stack's cell set, `st` and `ld`; `(ret (ld u64 RSP))` |
 | `movsd` | from a register `(join (hi a) (lo b))`, from memory `(wide u64 (ld u64 p))` |
 | an extended register, option and amount in one number | a `case` over `cv`: `(cv i8 x)` is a negative number for a byte's upper half, whatever reads it |
