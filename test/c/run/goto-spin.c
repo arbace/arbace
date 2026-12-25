@@ -1,7 +1,8 @@
-/* ci-run verdict: exit 0. Loops made of gotos, with no call in them, that wait for a flag which SIGALRM's handler or another thread sets:
+/* ci-run verdict: exit 0. Loops made of gotos, and one closed by longjmp, with no other call in them, that wait for a flag which SIGALRM's handler or another thread sets:
    only a structured loop's turns counted against ci's preemption budget, so each of these never ended, on the interpreter and in cf2g's Go
    (llvm-loop-switch-1225, which found the same in LLVM IR's branches between blocks). Checks itself (gcc's run on x86-64 to confirm). */
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/time.h>
@@ -66,6 +67,12 @@ spin:
 done:
   return flag;
 }
+static jmp_buf back;
+static int jumped(void) {
+  setjmp(back);
+  if (!flag) longjmp(back, 1);
+  return flag;
+}
 static int bad;
 static void show(const char *how, int k, int v) {
   printf("%s %d: %d\n", how, k, v);
@@ -78,20 +85,21 @@ static int run(int k) {
   case 2: return arms(1);
   case 3: return body();
   case 4: return cases();
-  default: return computed();
+  case 5: return computed();
+  default: return jumped();
   }
 }
-int main(int argc, char **argv) { /* an argument, 0 to 5: that loop alone */
+int main(int argc, char **argv) { /* an argument, 0 to 6: that loop alone */
   int one = argc > 1 ? argv[1][0] - '0' : -1;
   struct itimerval t = { { 0, 0 }, { 0, 2000 } };
   signal(SIGALRM, tick);
-  for (int k = 0; k < 6; k++) {
+  for (int k = 0; k < 7; k++) {
     if (one >= 0 && k != one) continue;
     flag = 0;
     setitimer(ITIMER_REAL, &t, 0);
     show("handler", k, run(k));
   }
-  for (int k = 0; k < 6; k++) {
+  for (int k = 0; k < 7; k++) {
     if (one >= 0 && k != one) continue;
     pthread_t h;
     flag = 0;

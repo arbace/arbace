@@ -2837,8 +2837,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). A loop made of jumps, C's
   `goto`s or LLVM IR's branches between blocks (whichever road made the nodes), counts in the same way since llvm-loop-switch-1225:
   the statement list that takes a jump counts it, in a local, when its label stands at or before the statement left, a loop's or a
-  switch's body when it takes a jump itself; cf2g counts before a `goto` whose label it has already written, and before each computed one.
-  Until then such a loop with no call in it, `again: if (!flag) goto again;` or `while (!flag) ;` compiled by Clang, never let the handler or
+  switch's body when it takes a jump itself; cf2g counts before a `goto` whose label it has already written, and before each computed one. A `longjmp` counts as one back edge.
+  Until then such a loop with no other call in it, `again: if (!flag) goto again;` or `while (!flag) ;` compiled by Clang, never let the handler or
   the thread run that sets its flag, on the evaluator, on ci and in cf2g's Go (goto-spin-run; test/core/kernel/llvm-loop-switch.ll). Its
   price on the evaluator, 8 runs each in turn at load 31: a block of 2e7 turns 2.86 s before and 2.81 after, 5e6 turns over three
   blocks 1.42 and 1.45 (the noise is as large). The native code
