@@ -123,7 +123,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | bit-fields in an `ms_struct` class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | a class template's static member template: its partial or explicit specialization outside the class (`template <> template <> int X<int>::d<int> = 3;`), its definition when it is a member class's (`int X<T>::Y::d = 1;`) | refused by name | §51 | none | cpp-loud-1224 |
 | a template's static member that a default argument alone names, `int d(int x = S<int>::v)` | initialized where the first call stands, g++ before the function; the order is not specified | §51 | none | cpp-loud-1224 |
-| `decltype(auto) r((x));`, a declaration as a `switch`'s condition | refused by name | §51 | none | cpp-loud-1224 |
+| a declaration as a `switch`'s condition | refused by name | §51 | none | cpp-loud-1224 |
+| `auto a = 1, b = 2.5;` of namespace or class scope: two types for one `auto` | taken; both compilers refuse the first, clang++ the second; within a function refused | SPEC, cpp-part-address-1225 | none | built |
+| a constexpr closure that captures an automatic variable by reference; a constexpr pointer from a reference that is not usable in constant expressions, `int &r = l; constexpr int *p = &r;` | taken; both compilers refuse | SPEC, cpp-part-address-1225 | none | built |
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
 | a const object made by a constexpr function that holds an object's address or a table pointer, read through `extern const` by an earlier initializer | **unchecked**: initialized at run time, the earlier reader sees 0 | §51 | none | built |
 | a static member's initializer in its class, in a class template's instance or in a generic closure's body, that names a member declared after it: `template <class U> struct P { static inline int x = a; static inline int a = 8; };` beside a global `a` | **unchecked**: the later member taken, g++ and clang++ take the global one; right in a plain class | §51 | none | built |
