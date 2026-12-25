@@ -30,6 +30,7 @@
 # could link to is silent here, the program's own calls naming it alike.
 # c-va-align-1224: abi-int128-va, abi-va-aligned, variadic arguments aligned at 16 bytes or more, each at the next multiple of it. abi-va-registers:
 # those that travel in registers instead (`struct alignas(16) E { long a, b; }`), right where ci lays them so, else refused by name (-odd, -half).
+# -vector (GNU vectors, classes of them, empty classes), -float (an eightbyte of one float), -complex-lambda, abi-vector-result; -vector-union and -lambda-pointer refused by name.
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.

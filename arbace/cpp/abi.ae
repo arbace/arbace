@@ -661,7 +661,7 @@
     ;; (cpp-rt-own2: a closure's Ul <parameters> E [n] _ mangled in the enclosing name's substitutions, its parameters' types
     ;; candidates as any (clang's mangleLambda): text_encoding.cc's __charset_alias_match's `[](char, bool&)`,
     ;; ...ENKUlcRbE_clEcS4_, the call operator's bool& the closure name's S4_; a fresh table had written clEcRb)
-    :cls (let [c (cls (second p))] (or (when-let [[ps k] (and *subs* (:ul c))] (str "Ul" (bare-params ps false) "E" (if (zero? (long k)) "" (dec (long k))) "_"))
+    :cls (let [c (cls (second p))] (or (when-let [[ps k va] (and *subs* (:ul c))] (str "Ul" (bare-params ps va) "E" (if (zero? (long k)) "" (dec (long k))) "_"))
                                        (:mname c) (when (:dollar-key c) (dollar-name! c))
                                        (if (and (nil? (:name c)) (not (:lambda c))) (unnamed-type-name (:path c) (second p)) (source-name (:name c)))))
     :enum (let [e (enm (second p))] (if (nil? (:name e)) (unnamed-type-name (:path e) (second p)) (source-name (:name e))))))
@@ -1191,8 +1191,8 @@
 (defn- bare-params ^String [ps va]
   (if (and (empty? ps) (not va)) "v" (str (apply str (map mangle-type* ps)) (when va "z"))))
 
-(defn mangle-params "A parameter list's mangling (v when empty), its own substitutions." ^String [ps]
-  (binding [*subs* (atom [])] (bare-params ps false)))
+(defn mangle-params "A parameter list's mangling (v when empty; `va`: with an ellipsis), its own substitutions." ^String [ps & [va]]
+  (binding [*subs* (atom [])] (bare-params ps va)))
 
 (declare unqualified-name*)
 
@@ -1631,8 +1631,14 @@
       ;; (a GNU complex member: its two parts, cpp-s3)
       (= :complex (:k t))
       (let [et (:of t)] (classify-into! acc et off) (classify-into! acc et (+ off (size-of et))))
-      ;; (a GNU vector member: the psABI's __m64/__m128 classes are not modelled, n-cpp-eval)
-      (= :vec (:k t)) (fail :type "a GNU vector type passed by value in a class")
+      ;; (c-va-align-cx-1224: a GNU vector as clang's X86_64ABIInfo::classify has it and gcc passes it: of up to four bytes INTEGER, of
+      ;; eight SSE but one double's, MEMORY, of sixteen SSE and SSEUP; a longer one is in a class of more than two eightbytes)
+      (= :vec (:k t))
+      (let [e (quot off 8) n (long (size-of t))]
+        (cond (<= n 4) (mark! acc e :integer (- (+ off n) (* 8 e)))
+              (and (= n 8) (not (and (= 1 (long (:n t))) (= :double (bn (unq (:of t))))))) (mark! acc e :sse 8)
+              (= n 16) (do (mark! acc e :sse 8) (mark! acc (inc e) :sseup 8))
+              :else (do (mark! acc 0 :memory 8) (mark! acc 1 :memory 8))))
       ;; (a32a3ed's review, g7/i128: a 128-bit integer member is INTEGER in both its eightbytes, the psABI's __int128; it had marked
       ;; the first alone, the class passed as one i64 and its upper half lost, between two objects of ours too)
       (and (= 16 (size-of t)) (integral? t))
@@ -1696,11 +1702,12 @@
   "cpp-abi-2-1224: how a GNU complex value of type `t` passes (`ret?`: is returned) by the SysV psABI (§3.2.3): its parts as a
   class of two members of its element type has them -- _Complex float one SSE eightbyte, _Complex double two -- but
   _Complex long double, COMPLEX_X87, in memory as an argument and in %st0 and %st1 as a result, [[:x87 16] [:x87 16]]; one
-  of more than 16 bytes (_Complex __float128) in memory. Before, an array of bytes, its parts in integer registers."
+  of more than 16 bytes (_Complex __float128) in memory. Before, an array of bytes, its parts in integer registers. And of a GNU
+  vector (c-va-align-cx-1224), by its class in classify-into!."
   [t ret?]
   (let [t (unq t) sz (size-of t)]
     (cond
-      (= :x87 (fp-format (bn (unq (:of t))))) (if ret? [[:x87 16] [:x87 16]] :memory)
+      (and (= :complex (:k t)) (= :x87 (fp-format (bn (unq (:of t)))))) (if ret? [[:x87 16] [:x87 16]] :memory)
       (> sz 16) :memory
       :else (let [acc (atom [:none :none 0 0])]
               (classify-into! acc t 0)

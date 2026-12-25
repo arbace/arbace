@@ -20846,15 +20846,18 @@
         ret (if (re-find #"^auto\s*\(" qt)
               (if-let [[_ r] (if (checking?) (re-find #"->\s*(.+?)\s*$" head) (when trail [nil trail]))] (resolve-type (:scope ctx) r) {:k :auto})
               (:ret (resolve-type (:scope ctx) qt)))
+        ;; (c-va-align-cx-1224, the code generator: `[](int n, ...) {...}`, its call operator variadic; every call with more arguments than
+        ;; parameters had been refused, "no operator()")
+        va? (boolean (and (not (checking?)) (or (:variadic md) (re-find #"\.\.\.\s*\)[^()]*$" (str (if-let [i (str/index-of (str qt) "->")] (subs qt 0 i) qt))))))
         home (:closure-home ctx)
         encl-f (when (and (:fn-id ctx) (not home)) (fnd (:fn-id ctx)))
         inline? (if home (:inline? home) (boolean (and encl-f (:inline encl-f) (not (:internal encl-f)))))
         ;; clang names a closure Ul...E_ in an inline function's body and in a closure's, $_N elsewhere
         ul? (if home (:ul? home) (or inline? (boolean (and encl-f (:cls encl-f) (:lambda (abi/cls (:cls encl-f)))))))
-        ckey [(if (and home ul?) (:key home) (when-not home (:fn-id ctx))) (if ul? (abi/mangle-params ps) :dollar)]
+        ckey [(if (and home ul?) (:key home) (when-not home (:fn-id ctx))) (if ul? (abi/mangle-params ps va?) :dollar)]
         k (long (or (get @*lambda-counts* ckey) 0))
         _ (swap! *lambda-counts* assoc ckey (inc k))
-        mname (when ul? (str "Ul" (abi/mangle-params ps) "E" (if (zero? k) "" (dec k)) "_"))
+        mname (when ul? (str "Ul" (abi/mangle-params ps va?) "E" (if (zero? k) "" (dec k)) "_"))
         path (cond home (:path home) encl-f [[:local (if (checking?) encl-f (fn-ident encl-f))]] :else (vec (:path (:scope ctx))))
         id (next-id)
         cs (new-scope :class (:scope ctx) :cls id :path (conj path [:cls id]))
@@ -20871,12 +20874,12 @@
                                                                       (some-> (:cls encl-f) abi/cls :cx-lam-tinst)))
                                           (assoc :cx-lam-tinst true :cx-lam-cutoff (long *cutoff*))
                                           ;; (cpp-rt-own2: the parameters, mangled in the enclosing name's substitutions, abi's part-name)
-                                          ul? (assoc :ul [ps k])))
+                                          ul? (assoc :ul [ps k va?])))
         fid (next-id)
         base-f {:cls id :inline inline? :internal (not inline?) :path (conj path [:cls id]) :scope cs :def-scope cs :linkage :cpp :defaults [] :pos -1}
         ;; (cpp-sema-ovl, the checker: a noexcept call operator's type noexcept since C++17, [except.spec]/1; its conversion's too)
         _ (swap! *fns* assoc fid (merge base-f {:id fid :name "operator()" :kind :method :op "()"
-                                                :ty (cond-> {:k :fn :ret ret :ps ps :va false}
+                                                :ty (cond-> {:k :fn :ret ret :ps ps :va va?}
                                                       ;; (the lambda-declarator's `noexcept` or `noexcept(true)`, its text before the body)
                                                       (and (checking?) (>= (long *cxx-year*) 17)
                                                            (re-find #"\)[^(){}\[\]]*\bnoexcept\b(?!\s*\()|\)[^(){}\[\]]*\bnoexcept\s*\(\s*true\s*\)" (str/replace head #"/\*.*?\*/|//[^\n]*" "")))
@@ -20981,7 +20984,7 @@
       ;; the conversion to a pointer to function and the static __invoke it returns
       ;; (cpp-sema-ovl, the checker: the function type of a noexcept call operator's conversion noexcept too,
       ;; [expr.prim.lambda.closure]/9 with [except.spec]/1: cpp1z/noexcept-type6.C)
-      (let [ivid (next-id) cvid (next-id) ft (cond-> {:k :fn :ret ret :ps ps :va false} (and (checking?) (>= (long *cxx-year*) 17) (or (:nx (:ty (fnd fid))) (:noexcept (fnd fid)))) (assoc :nx true)
+      (let [ivid (next-id) cvid (next-id) ft (cond-> {:k :fn :ret ret :ps ps :va va?} (and (checking?) (>= (long *cxx-year*) 17) (or (:nx (:ty (fnd fid))) (:noexcept (fnd fid)))) (assoc :nx true)
                                                                     ;; (cpp-noexcept-type-1224: the code generator's too, a noexcept lambda's, `+[]() noexcept {}` a
                                                                     ;; `void (*)() noexcept`, its conversion function g++'s `cvPDoFvvE`)
                                                                     (and (not (checking?)) (>= (long *cxx-year*) 17) (:lambda-nx (fnd fid))) (assoc :nx true))
@@ -20995,6 +20998,9 @@
         (upd-fn! ivid assoc :params ipids :tbody {:s :block :items [{:s :decl :var lv :init {:i :none}} ret-s]})
         (swap! *fns* assoc cvid (merge base-f {:id cvid :name "operator function" :kind :conv :cq true :ty {:k :fn :ret (abi/ptr ft) :ps [] :va false}
                                               :param-names [] :params [] :cx-callop fid
+                                              ;; (c-va-align-cx-1224: the invoker cannot pass its variadic arguments on; clang's CodeGen
+                                              ;; refuses it too, "lambda conversion to variadic function")
+                                              :packed-bad (when va? "the conversion of a variadic lambda to a pointer to function")
                                               :tbody {:s :block :items [{:s :return :init {:i :expr :e {:op :fnaddr :fn ivid :ty (abi/ptr ft) :cat :pr}}}]}}))
         (abi/update-cls! id update :methods (fnil conj []) cvid)))
     {:op :temp-obj :init {:i :list :cls id :items (mapv second inits) :fields-used (mapv first inits)} :ty t :cat :pr})))

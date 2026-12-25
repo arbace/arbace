@@ -249,10 +249,19 @@ names are kept, clang's IR the oracle.
     The tenth row, `sysvabi-union-long-double-sse`, is the one pair of the second pack cpp-abi-2b-1224, and it holds the merge
     rule's mutant. Main's answer: the six columns of ours and the foreign objects ok, and the two base columns differing
     (base.a+clang.b printed `f 255120336 0 512 6`, and clang.a+base.b segfaulted).
-  - va_arg of these types stays refused by name, and is left for a later pack. Every `_Complex` gives "va_arg of" the type
-    (`_Complex float` too, which had read the integer save area: row `sysvabi-va-arg-complex-float`), and
+  - va_arg of a `long double`, a `__float128` or an `__int128` alone stays refused by name. Every `_Complex` was, until
+    c-va-align-cx-1224 (`_Complex float` had read the integer save area: row `sysvabi-va-arg-complex-float`), and
     the classes aligned to 16 gave "va_arg of an over-aligned class" until cpp-loud-1224; ci lays them as the psABI's memory since
     c-va-align-1224, and a call that passes one in registers at a place ci cannot give it is refused by name (`va-registers!`).
+  - GNU's vectors, since c-va-align-cx-1224 (silent rows `abi-va-vector`, `abi-vector-result`): classified as clang and gcc do, INTEGER up to four
+    bytes, SSE at eight (but one double's, MEMORY), SSE with SSEUP at sixteen, longer ones byval at their own alignment, alone and as members of
+    classes (which had been refused). They had been `[N x i8]`, an integer argument a byte. A result of 32 bytes or more, or of one double, comes
+    back by a hidden address aligned as its type, as gcc returns it; clang returns one of up to 64 bytes in registers without AVX and warns
+    (`-Wpsabi`), so ours calls g++'s code there and not clang++'s. Not ruled by the user.
+  - An empty class through `...` takes no register and no slot, and a variadic lambda is called (silent row `abi-va-complex-lambda`); its conversion to a
+    pointer to function stays refused by name, as clang and gcc refuse it (`abi-va-lambda-pointer`).
+  - Refused by name, not built: a vector's subscript (`v[1]`) and its braced functional cast (`v2l{3, 4}`; the compound literal `(v2l){3, 4}` is taken),
+    and an imaginary literal (`4.5Li`).
   - Only SysV x86-64 is classified. The target is x86_64-alpine-linux-musl on every host, and AAPCS64 is not modelled.
   - Where clang++ and g++ differ, ours follows g++ (a7ac's review of b91a39bce2), so "as clang does" does not hold there:
     - unnamed bit-fields are INTEGER, where clang ignores them;

@@ -484,19 +484,25 @@
       (let [c (if (sema/call-memory? id) :memory (abi/classify-class id ret?))] (if (= :memory c) :ind c))
       :ind)))
 
+(defn- parts-value?
+  "Whether a value of type `t`, no class, passes by classify-complex's parts: GNU's complex, and (c-va-align-cx-1224) GNU's vectors, which
+  had been arrays of bytes, `[16 x i8]`: sixteen integer arguments of a byte each, where g++ and clang++ pass one in %xmm0."
+  [t]
+  (contains? #{:complex :vec} (:k (abi/unq t))))
+
 (defn- byval-class? [t] (let [id (:id (abi/unq t))] (sema/trivial-for-call? id)))
 
 (defn sig-plan
   "{:ret llvm-type :ret-k :sret|:regs|:ignore|:direct :ret-parts :ps [llvm-types] :params [{:k :direct|:regs|:ind|:ignore
   :parts}]} of a function type (`this?`: a method's object first; `vtt?`: a VTT after it)."
   [ret-t ps-t this? & [vtt?]]
-  (let [cx-ret (= :complex (:k (abi/unq ret-t)))
+  (let [cx-ret (parts-value? ret-t)
         rc (cond (abi/class? (abi/unq ret-t)) (class-pass ret-t true)
                  ;; (cpp-abi-2-1224: a GNU complex result in its registers, abi/classify-complex; before, an array of bytes. One
-                 ;; of the psABI's MEMORY, _Complex __float128, is refused)
-                 cx-ret (let [c (abi/classify-complex ret-t true)]
-                          (when (= :memory c) (fail :type "a _Complex of more than 16 bytes returned by value"))
-                          c))
+                 ;; of the psABI's MEMORY -- _Complex __float128, a vector of 32 bytes or more or of one double -- by a hidden address
+                 ;; aligned as its type (c-va-align-cx-1224), as gcc returns it, which writes there with movaps; it had been refused,
+                 ;; or an array of bytes, its hidden address aligned at one)
+                 cx-ret (let [c (abi/classify-complex ret-t true)] (if (= :memory c) :ind c)))
         ret-k (cond (nil? rc) :direct (= :ind rc) :sret (= :ignore rc) :ignore :else :regs)
         ints (atom (- 6 (if (= ret-k :sret) 1 0) (if this? 1 0) (if vtt? 1 0)))
         sses (atom 8)
@@ -520,7 +526,7 @@
                         ;; (cpp-abi-2-1224: a GNU complex value as a class of its two parts passes, abi/classify-complex: _Complex float
                         ;; one SSE register, _Complex double two, _Complex long double on the stack (byval); before, an array of
                         ;; bytes, its parts in integer registers one byte each)
-                        (= :complex (:k (abi/unq t)))
+                        (parts-value? t)
                         (let [c (abi/classify-complex t false)
                               mem {:k :ind :t 'ptr :cx true :attrs [(list :byval (list 'array (abi/size-of t) 'i8)) (list :align (max 8 (abi/align-of t)))]}]
                           (if (= :memory c)
@@ -1144,14 +1150,16 @@
   "c-va-align-1224: refuses, by name, a call that ci would lay otherwise than va_arg looks: a class aligned over 8 bytes, passed in registers among
   the variadic arguments, `struct alignas(16) E { long a, b; }`. va_arg finds it in the register save area, or in memory at a multiple of its
   alignment. ci has no save area: each part is a slot of 8 bytes, and the IR does not say that they belong together, so va_arg reads the wrong
-  bytes unless the class happens to lie at a multiple of its alignment, all of its size. `params`: the variadic arguments' (sig-plan's), `ts` their types."
+  bytes unless the class happens to lie at a multiple of its alignment, all of its size. A vector, or a class of one or of a __float128, is one
+  part of 16 bytes, which ci's own mark puts at a multiple of 16 (c-va-align-cx-1224). `params`: the variadic arguments' (sig-plan's), `ts` their types."
   [params ts]
   (reduce (fn [at [p t]]
             (let [put (fn [at n al] (let [at (* (long al) (quot (+ (long at) (dec (long al))) (long al)))] (+ at (* 8 (quot (+ (long n) 7) 8)))))
                   wide? #{'i128 'fp128 'x86_fp80}]
               (case (:k p)
                 :ignore at
-                :regs (let [end (reduce (fn [at part] (if (wide? (part-ltype part)) (put at 16 16) (+ (long at) 8))) at (:parts p))
+                :regs (let [at (if (wide? (part-ltype (first (:parts p)))) (put at 0 16) at)
+                            end (reduce (fn [at part] (if (wide? (part-ltype part)) (put at 16 16) (+ (long at) 8))) at (:parts p))
                             al (long (abi/align-of t))]
                         (when (and (> al 8) (or (pos? (rem (long at) al)) (not= end (+ (long at) (long (abi/size-of t))))))
                           (fail :va-align "a variadic argument of a class aligned at " al " bytes, passed in registers, " at " bytes into the others (ci has no register save area)"))
@@ -1172,12 +1180,14 @@
         xs (drop (count (:ps ft)) inits)
         ;; (cpp-abi-2-1224, a32a's and a7ac's reviews: and a GNU complex value, classified as a fixed parameter of its type is,
         ;; abi/classify-complex -- `f(1, c, 3, 4.0)` of a _Complex double c two doubles, as clang's; it had passed [16 x i8])
-        cx? (fn [x] (= :complex (some-> x :e :ty abi/unq :k)))
+        cx? (fn [x] (some-> x :e :ty parts-value?))
         aplan (if (some #(or (:va-ty %) (cx? %)) xs)
                 (sig-plan (:ret ft) (concat (:ps ft) (map #(or (:va-ty %) (:ty (:e %))) xs)) (some? obj) (some? vtt))
                 plan)
         aps (vec (concat (:ps ft) (map #(or (:va-ty %) (when (cx? %) (:ty (:e %)))) xs)))
         _ (when (seq xs) (va-registers! (drop (count (:ps ft)) (:params aplan)) (drop (count (:ps ft)) aps)))
+        cx-dest (when (and (:cx-ret plan) (= :sret (:ret-k plan))) (slot! (abi/unq (:ret ft))))
+        dest (or cx-dest dest)
         vals (arg-values aps inits)
         plan* plan
         plan aplan
@@ -1211,7 +1221,7 @@
                 (let [s (slot! (abi/unq (:ret ft)))] (coerce-in! vs parts s (abi/size-of (:ret ft))) (load! (:ret ft) s))
                 (do (coerce-in! vs parts dest (abi/size-of (:ret ft))) nil)))
       :ignore nil
-      r)))
+      (if cx-dest (load! (:ret ft) cx-dest) r))))
 
 ;; (cpp-silent-1224) whether the code being written is one no execution reaches though clang writes it (a while (false)'s body)
 (def ^:dynamic *dead-code* false)
@@ -1755,9 +1765,9 @@
   from the overflow area, which advances by its size rounded to eight."
   [e]
   (let [t (:ty e)
-        c (class-pass t)
-        _ (when (= :ignore c) (fail :va "va_arg of an empty class"))
-        _ (when (or (= :ind c) (> (long (abi/align-of t)) 8))
+        pv? (parts-value? t)
+        c (if pv? (let [c (abi/classify-complex t false)] (if (= :memory c) :ind c)) (class-pass t))
+        _ (when (and (not pv?) (or (= :ind c) (> (long (abi/align-of t)) 8)))
             (when-not (byval-class? t) (fail :va "va_arg of a non-trivial class")))
         ap (emit-rv (:e e))
         mem! (fn []
@@ -1772,8 +1782,10 @@
                      n (* 8 (quot (+ (long (abi/size-of t)) 7) 8))]
                  (emit! (list 'store ['ptr (val! (list 'getelementptr 'i8 ['ptr ov] ['i32 n]))] ['ptr oa] :align 8))
                  ov))]
-    (if (= :ind c)
-      (mem!)
+    (case c
+      :ind (mem!)
+      ;; (c-va-align-cx-1224: an empty class takes no register and no slot: nothing read, as clang's AI.isIgnore() and gcc)
+      :ignore (slot! t)
       (let [ni (count (filter #(= :integer (first %)) c)) ns (- (count c) ni)
             gpa (when (pos? ni) (va-field! ap 0))
             gp (when gpa (val! (list 'load 'i32 ['ptr gpa] :align 4)))
@@ -2388,12 +2400,15 @@
     :bitop (emit-bitop! e)
     :fmath (emit-fmath! e)
     ;; va_arg as clang's X86_64ABIInfo::EmitVAArg writes it for one INTEGER or SSE eightbyte: from the register save
-    ;; area while gp_offset <= 40 (fp_offset <= 160), else from the overflow area. (cpp-abi-2-1224, a7ac's review: a GNU complex
-    ;; refused by name, its parts in two eightbytes or one SSE one; `va_arg(ap, _Complex float)` had read the integer area)
-    :va-arg (let [t (:ty e)
+    ;; area while gp_offset <= 40 (fp_offset <= 160), else from the overflow area. (cpp-abi-2-1224, a7ac's review: `va_arg(ap,
+    ;; _Complex float)` had read the integer area)
+    :va-arg (if (parts-value? (:ty e))
+              ;; (c-va-align-cx-1224: a complex value or a vector where its class says)
+              (load! (:ty e) (va-arg-class! e))
+              (let [t (:ty e)
                   _ (when (abi/class? t) (fail :va "va_arg of a class as a scalar"))
                   sse (abi/floating? t)
-                  _ (when (or (abi/class? t) (= :ldouble (abi/bn t)) (= :complex (:k (abi/unq t))) (> (long (abi/size-of t)) 8)) (fail :va "va_arg of " (pr-str t)))
+                  _ (when (or (abi/class? t) (= :ldouble (abi/bn t)) (> (long (abi/size-of t)) 8)) (fail :va "va_arg of " (pr-str t)))
                   ap (emit-rv (:e e))
                   op (va-field! ap (if sse 1 0))
                   o (val! (list 'load 'i32 ['ptr op] :align 4))
@@ -2412,7 +2427,7 @@
                       fm (:label @*f*)]
                   (begin! le)
                   (let [a (val! (list 'phi 'ptr [ar fr] [ov fm]))]
-                    (load! t a)))))
+                    (load! t a))))))
     :va (let [nm (case (:which e) :va-start "llvm.va_start.p0" :va-end "llvm.va_end.p0" :va-copy "llvm.va_copy.p0")
               as (mapv (fn [a] ['ptr (emit-rv a)]) (:args e))]
           (declare! nm 'void (mapv first as) :nounwind true)
@@ -3843,7 +3858,7 @@
               (:mptr pp) (swap! *f* assoc-in [:addr pid] p)
               :else (let [s (slot! t)] (store! t p s) (swap! *f* assoc-in [:addr pid] s)))))
         ;; (cpp-abi-2-1224: a complex result in registers returned through its slot, the return statement's store there)
-        (when (and (:cx-ret plan) (= :regs (:ret-k plan))) (swap! *f* assoc :ret-slot sret :ret-ty (:ret (:ty f))))
+        (when (:cx-ret plan) (swap! *f* assoc :ret-slot sret :ret-ty (:ret (:ty f))))
         (when-not (or (= 'void ret) sret (= :regs (:ret-k plan)))
           (let [rt (if (abi/ref? (:ret (:ty f))) (abi/ptr abi/void) (:ret (:ty f)))]
             (swap! *f* assoc :ret-slot (slot! rt) :ret-ty rt)))
