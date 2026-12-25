@@ -1453,19 +1453,37 @@
          :w (if (and (chk/int-type? t) (= 16 (size-of t))) [:i2 off 16] [:m off 16])
          [:m off 1])])))
 
-(defn abi-of
-  "A function type's shape (arbace.c.bridge's), when it takes or gives back an aggregate that registers may hold, else nil."
+(defn- shape-of
+  "A function type's shape as arbace.c.bridge has it, [RET [PARAM ...]]; nil when a type of it is incomplete or its size the run time's."
   [ft]
   (let [ft (under ft)
         whole? (fn [t] (let [t (under t)] (or (not (#{:struct :union} (:k t))) (.get ^HashMap (:rec t) :complete))))
         sh (fn [t] (let [t (under t)]
                      (case (kind t)
                        :v "v" :i "i" :f (if (f32? t) "e" "f") :w "w"
-                       :m (let [n (size-of t)] (str "m" n (if (> n 16) "M" (bridge/classes (leaves-of t 0) n)))))))]
-    (when (= :fn (:k ft))
-      (let [ts (cons (:ret ft) (:params ft))]
-        (when (and (some #(= :m (kind %)) ts) (every? whole? ts) (not-any? var-size? ts))
-          (bridge/shape (sh (:ret ft)) (map sh (:params ft))))))))
+                       :m (let [n (size-of t)] (str "m" n (if (> n 16) "M" (bridge/classes (leaves-of t 0) n)))))))
+        ts (cons (:ret ft) (:params ft))]
+    (when (and (every? whole? ts) (not-any? var-size? ts)) [(sh (:ret ft)) (mapv sh (:params ft))])))
+
+(defn abi-of
+  "A function type's shape, when it gives back an aggregate or takes one that registers may hold, else nil."
+  [ft]
+  (let [ft (under ft)]
+    (when (and (= :fn (:k ft)) (some #(= :m (kind %)) (cons (:ret ft) (:params ft))))
+      (when-let [[ret ps] (shape-of ft)] (bridge/shape ret ps)))))
+
+(defn- site-of
+  "The pointer a call of a function type ft goes through, callee, as `(cv ?yN callee)` in a fragment: the call's shape recorded (:convs'
+  [nil :site SHAPE]), so that the link can ask the pointer which function it holds (arbace.c.bridge's picks); it drops the cv
+  elsewhere. Written where the type has an aggregate registers may hold, and in a unit lowered from LLVM IR (it declares cx$pending),
+  whose scalars may be an aggregate's registers; a type without a prototype or variadic is left."
+  [callee ft]
+  (or (when (and (:frag *p*) (:proto ft) (not (:variadic ft)))
+        (when-let [sh (or (abi-of ft) (when (and (seq (:params ft)) (.get ^HashMap (:entries *p*) [:self "cx$pending"])) (shape-of ft)))]
+          (let [^ArrayList cs (:convs *p*) n (.size cs)]
+            (.add cs [nil :site sh])
+            (list 'cv (symbol (str "?y" n)) callee))))
+      callee))
 
 (defn- fn-ref [e]
   (if-let [nf (nested-of e)]
@@ -4510,7 +4528,8 @@
   "A fragment's item text s with each `(cv ?yN X)` decided (call-width by (width N)): `(cv \"W\" X)`, or X alone where W is
   \"i64\". From the last to the first, so an inner one is decided before the one around it; X's end found by its parentheses,
   string literals skipped. `dropped` (an ArrayList, or nil): each list taken out added as [LINE INDEX] (list-places'), so that the
-  origins' tables of the text's lines lose them too (origins-without)."
+  origins' tables of the text's lines lose them too (origins-without). A W [:pick ID], a call through a pointer's (site-of): `(call
+  (fnref ID) [(ai X)])`, two lists more, added as [LINE INDEX 2]."
   ^String [^String s width & [^ArrayList dropped]]
   (let [m (re-matcher #"\(cv \?y(\d+) " s)
         found (loop [acc ()] (if (.find m) (recur (conj acc [(.start m) (.end m) (Integer/parseInt (.group m 1))])) acc))
@@ -4528,11 +4547,13 @@
         ws (mapv (fn [[_ _ n]] (width n)) found)]
     (when dropped
       ;; every place before a found one is the text's own still (from the last to the first): its place in s
-      (.addAll dropped (list-places s (vec (keep (fn [[[st] w]] (when (= "i64" w) st)) (map vector found ws))))))
+      (.addAll dropped (list-places s (vec (keep (fn [[[st] w]] (when (= "i64" w) st)) (map vector found ws)))))
+      (.addAll dropped (mapv #(conj % 2) (list-places s (vec (keep (fn [[[st] w]] (when (vector? w) st)) (map vector found ws)))))))
     (doseq [[[st en] w] (map vector found ws)]
-      (if (= "i64" w)
-        (let [e (close b en)] (.deleteCharAt b (int e)) (.delete b (int st) (int en)))
-        (.replace b (int st) (int en) (str "(cv " (pr-str w) " "))))
+      (cond
+        (= "i64" w) (let [e (close b en)] (.deleteCharAt b (int e)) (.delete b (int st) (int en)))
+        (vector? w) (let [e (close b en)] (.insert b (int (inc (long e))) "])") (.replace b (int st) (int en) (str "(call (fnref " (second w) ") [(ai ")))
+        :else (.replace b (int st) (int en) (str "(cv " (pr-str w) " "))))
     (str b)))
 
 ;; param-width-1224: a 32-bit parameter through a pointer of another type
@@ -4564,6 +4585,13 @@
     (cond (nil? r) out
           (< (long at) (+ seen (long (first r)))) (into (conj out (update r 0 + n)) more)
           :else (recur more (+ seen (long (first r))) (conj out r)))))
+
+(defn- origins-decided
+  "origins-of's table after conv-widths, by its line's entries: [INDEX] a list taken out, [INDEX N] N lists put in after that one."
+  [table es]
+  (let [in (sort-by (comp - long first) (filter next es))]
+    (origins-without (reduce (fn [t [at n]] (origins-with t at n)) table in)
+                     (for [[x n] es :when (nil? n)] (reduce + x (for [[at n] in :when (< (long at) (long x))] n))))))
 
 (defn- narrow-taken!
   "The functions of `coded` ([LINE SIG]: their code commands' places in `out`) whose address any command takes narrowed, in place, as text
@@ -4816,7 +4844,8 @@
                                             a)))
                                       argns))
                     argns)
-            argns (if nf (into [(list 'ai (chain-to (dec (long (:depth nf)))))] argns) argns)]
+            argns (if nf (into [(list 'ai (chain-to (dec (long (:depth nf)))))] argns) argns)
+            callee (if direct callee (site-of callee ft))]
         (case rk
           ;; LLS21 (a), abi-punning: a call through a function pointer reads the result at the pointer's return type, as the
           ;; register holds it (gcc's code reads eax whatever the callee's own type): the callee's wider or other-signed
@@ -7950,7 +7979,7 @@
   the program refers to weakly and does not define."
   ^String [frags & {:keys [libc-start prune roots own pulled weak]}]
   (binding [*p* (new-prog)]
-    (let [[frags own] (bridge/bridged frags own)
+    (let [[frags own picks] (bridge/bridged frags own prune)
           rk (fn [i k] (if (and (vector? k) (= :self (first k))) [i (second k)] k))
           fmaps (mapv #(object-array (count (:fns %))) frags)
           smaps (mapv #(object-array (count (:sts %))) frags)
@@ -7963,8 +7992,10 @@
           weak0 (mapv (fn [fr i] (delay (set (filter #(weak-undefined? (rk i (first ((:fns fr) %))) (fn [k] (.containsKey ^HashMap (:chosen *p*) k))) (:weak-fns fr)))))
                       frags (range))
           width (fn [i n]             ; ci-call-types-1223: fragment i's ?yN, a call's width (call-width), by the function the link takes
-                  (let [fr (frags i) [l slot decl] ((:convs fr) n) [k _] ((:fns fr) (int l))]
-                    (call-width (link-sig (rk i k)) slot decl)))
+                  (let [fr (frags i) [l slot decl] ((:convs fr) n)]
+                    (if (= :site slot)
+                      (if-let [nm (get picks [i n])] [:pick (fn-id nm nm)] "i64")
+                      (call-width (link-sig (rk i (first ((:fns fr) (int l))))) slot decl))))
           subst (fn [i ^String s & [dropped]]
                   (let [^objects fm (fmaps i) ^objects sm (smaps i)
                         w0 @(weak0 i)
@@ -7987,7 +8018,7 @@
           ;; each table counts the lists its line reads back with (attach-origins)
           less (fn [tables ^ArrayList d]
                  (if (or *origins-whole* (nil? d) (.isEmpty d)) tables
-                   (vec (map-indexed (fn [j t] (when t (origins-without t (keep (fn [[l x]] (when (= l j) x)) d)))) tables))))
+                   (vec (map-indexed (fn [j t] (when t (origins-decided t (keep (fn [[l & x]] (when (= l j) x)) d)))) tables))))
           quieted (volatile! nil)      ; quiet-consts' passes over the text quiet returned last
           quiet (fn [text own]         ; a command's text, the program's own in a program that asks for the floating exceptions quiet-consts'
                   (let [ps (when *link-from* (ArrayList.))]

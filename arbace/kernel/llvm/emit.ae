@@ -34,7 +34,7 @@
 (def ^:dynamic *fr* nil)     ; {:fkeys HashMap :fns ArrayList :skeys HashMap :sts ArrayList :weak-fns TreeSet}
 (def ^:dynamic *item* nil)   ; {:ev ArrayList :seen HashSet}: the item's references in the order first made
 
-(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.) :weak-fns (java.util.TreeSet.)})
+(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.) :convs (ArrayList.) :weak-fns (java.util.TreeSet.)})
 
 (defn- ref! [seen-key entry]
   (when-let [{:keys [^ArrayList ev ^HashSet seen]} *item*]
@@ -170,18 +170,20 @@
       (= 'array (first r)) (let [et (nth r 2) z (long (first (size-align et)))] (vec (mapcat #(leaves-of et (+ off (* (long %) z))) (range (nth r 1)))))
       :else (vec (mapcat (fn [ft o] (leaves-of ft (+ off (long o)))) (rest r) (struct-offs (rest r) (= 'packed (first r))))))))
 
-(defn- abi-of
-  "The shape (arbace.c.bridge's) of a declared or defined function's form, when it takes or gives back an aggregate that registers may
-  hold, else nil."
-  [[_ _ rt ps]]
+(defn- shape-of
+  "The shape (arbace.c.bridge's) of a function of the result rt and the parameters or arguments ps, each its type and attributes."
+  [rt ps]
   (let [bv (fn [p] (some #(when (and (seq? %) (= :byval (first %))) (second %)) p))
         sh (fn [t] (cond (= t 'void) "v" (= t 'float) "e"
                          (or (agg? t) (vec-t? t)) (let [n (long (first (size-align t)))] (str "m" n (if (> n 16) "M" (bridge/classes (leaves-of t 0) n))))
                          (or (ptr-t? t) (some-> (int-bits t) long (<= 64))) "i"
-                         (= 'double t) "f" :else "w"))
-        ps (remove #{'&} ps)]
-    (when (or (agg? rt) (vec-t? rt) (some (fn [p] (or (bv p) (agg? (first p)) (vec-t? (first p)))) ps))
-      (bridge/shape (sh rt) (map (fn [p] (if-let [t (bv p)] (str "m" (first (size-align t)) "M") (sh (first p)))) ps)))))
+                         (= 'double t) "f" :else "w"))]
+    [(sh rt) (mapv (fn [p] (if-let [t (bv p)] (str "m" (first (size-align t)) "M") (sh (first p)))) ps)]))
+
+(defn- abi-of
+  "The shape of a declared or defined function's form, when it gives back an aggregate or takes one that registers may hold, else nil."
+  [[_ _ rt ps]]
+  (let [[ret as] (shape-of rt (remove #{'&} ps))] (bridge/shape ret as)))
 
 (def ^:private two64 (.shiftLeft BigInteger/ONE 64))
 
@@ -1638,7 +1640,13 @@
       (let [cn (cond gn (let [info (get *globals* gn)]
                           (when-not (= :fn (:kind info)) (no :call "a call of the object " gn))
                           (list 'fnref (fn-ref gn)))
-                     (local? callee) (ival callee 'ptr)
+                     ;; a pointer: the call's shape beside it (:convs, `(cv ?yN X)`), by which the link asks it whether it holds a function
+                     ;; of another unit in another shape (arbace.c.bridge's picks); elsewhere the link drops the cv
+                     (local? callee) (let [ps args ^ArrayList cs (:convs *fr*) n (.size cs)]
+                                       (if (or (empty? ps) (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2))))
+                                         (ival callee 'ptr)
+                                         (do (.add cs [nil :site (shape-of rt ps)])
+                                             (list 'cv (symbol (str "?y" n)) (ival callee 'ptr)))))
                      :else (let [r (fold callee 'ptr)]
                              (if (= :fn (first r)) (list 'fnref (fn-ref (second r))) (no :call "a call of " (pr-str callee)))))
             as (mapv arg-node args)
@@ -2299,6 +2307,7 @@
             (with-meta
               (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
                                  :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
+                (pos? (.size ^ArrayList (:convs *fr*))) (assoc :convs (vec (:convs *fr*)))
                 (seq shapes) (assoc :abis shapes)
                 (seq (:weak-fns *fr*)) (assoc :weak-fns (vec (:weak-fns *fr*)))
                 (seq cdtors) (assoc :cdtors cdtors))
