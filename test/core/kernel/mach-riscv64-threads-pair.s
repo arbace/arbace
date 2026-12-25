@@ -3,7 +3,7 @@
 # waits for its store (done) between the pair, in one of three ways, each a way threads change hands on the evaluator:
 #   1: calls alone, 32767 of them in straight recursion: ci's own switch at a call (every 20000 calls); no backward branch, no system call
 #   2: a pause-like hint: the lowered text's yield
-#   4: a loop of no call, 32 times, 8191 calls before each pair: ci's switch at a backward branch (every 20000 calls and backward branches together) or the lowered
+#   4: a function of one loop of no call, 32 times, 8191 calls before each pair: ci's switch at a backward branch (every 20000 calls and backward branches together) or the lowered
 #      text's yield (every 10000 backward branches), whichever comes first; the calls before move the one against the other, so that each comes first in some
 # The exit status is the sum of the ways in which an SC passed, 8 besides when the child's stores are not all there. The child waits by
 # sched_yield, stores, and is done; nothing is bounded, and no order of the threads or their speed changes the answer.
@@ -52,14 +52,12 @@ _start:	li	t0, 2			# a backward branch: the first one or store-conditional of a 
 	ori	s0, s0, 2
 2:	addi	s1, s1, 1
 
-3:	li	a0, 12			# 4: a loop of no call
+3:	li	a0, 12			# 4: a loop of no call, in a function
 	jal	tree
 	lr.d.aqrl	t3, (s3)
 	addi	t3, t3, 1
 	sd	s1, 0(s4)
-1:	ld	t0, 0(s5)
-	fence	r, rw
-	bne	t0, s1, 1b
+	jal	spin
 	sc.d.aqrl	t4, t3, (s3)
 	bnez	t4, 2f
 	ori	s0, s0, 4
@@ -93,6 +91,12 @@ child:	ld	t0, 0(s4)
 	li	a0, 0
 	li	a7, 93
 	ecall
+
+# spin: until the child's store is there
+spin:	ld	t0, 0(s5)
+	fence	r, rw
+	bne	t0, s1, spin
+	ret
 
 # tree: 2^(a0+1)-1 calls, itself one, and no backward branch; a0 and ra alone are written
 tree:	beqz	a0, 1f

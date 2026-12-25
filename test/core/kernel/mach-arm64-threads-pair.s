@@ -3,7 +3,7 @@
 # waits for its store (done) between the pair, in one of three ways, each a way threads change hands on the evaluator:
 #   1: calls alone, 32767 of them in straight recursion: ci's own switch at a call (every 20000 calls); no backward branch, no system call
 #   2: a pause-like hint: the lowered text's yield
-#   4: a loop of no call, 32 times, 8191 calls before each pair: ci's switch at a backward branch (every 20000 calls and backward branches together) or the lowered
+#   4: a function of one loop of no call, 32 times, 8191 calls before each pair: ci's switch at a backward branch (every 20000 calls and backward branches together) or the lowered
 #      text's yield (every 10000 backward branches), whichever comes first; the calls before move the one against the other, so that each comes first in some
 # The exit status is the sum of the ways in which an STLXR passed, 8 besides when the child's stores are not all there. The child waits by
 # sched_yield, stores, and is done; nothing is bounded, and no order of the threads or their speed changes the answer.
@@ -57,14 +57,12 @@ _start:	mov	x9, #2			// a backward branch: the first one or store-conditional of
 	orr	x19, x19, #2
 2:	add	x20, x20, #1
 
-3:	mov	x0, #12			// 4: a loop of no call
+3:	mov	x0, #12			// 4: a loop of no call, in a function
 	bl	tree
 	ldaxr	x9, [x23]
 	add	x9, x9, #1
 	str	x20, [x24]
-1:	ldar	x10, [x25]
-	cmp	x10, x20
-	b.ne	1b
+	bl	spin
 	stlxr	w11, x9, [x23]
 	cbnz	w11, 2f
 	orr	x19, x19, #4
@@ -97,6 +95,12 @@ child:	ldar	x10, [x24]
 	mov	x0, #0
 	mov	x8, #93
 	svc	#0
+
+// spin: until the child's store is there
+spin:	ldar	x10, [x25]
+	cmp	x10, x20
+	b.ne	spin
+	ret
 
 // tree: 2^(x0+1)-1 calls, itself one, and no backward branch; x0, x29 and x30 alone are written
 tree:	cbz	x0, 1f
