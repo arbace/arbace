@@ -3594,8 +3594,10 @@ without a word.
   variadic. Where the program takes the address of a function another unit defines in another shape of the same registers, the
   pointer is asked at the call: `abi$pickN` answers the function between for that address and any other address itself, so a
   callback with a small struct by value works between C and C++ or Rust in either direction, and pointers stay equal.
-- **Left as it is:** a call through a pointer whose registers are not the function's (undefined in C too), a type without a
-  prototype or variadic, a pointer called inside a library's own units (musl's take no such aggregate), and `build-program-direct`,
+- **Left as it is:** a call through a pointer whose registers are not the function's: undefined in C too, but for one kind, which
+  is C's own and stops at a bad address here, not refused: a function of our C whose result of at most 16 bytes its builder gives
+  at an address (a struct of one `long double`, of one `int` aligned to 16, a union of a vector and four floats), called through a
+  pointer from IR, which reads it in a register. Also a type without a prototype or variadic, a pointer called inside a library's own units (musl's take no such aggregate), and `build-program-direct`,
   the builder's twin that links C's units alone.
 - **Rows**, in `test/c/call-types/`: shape-div (the C++ program alone), shape-cx (our C units and clang's C++), shape-rs (our C units
   and rustc's), shape-ir (clang's and rustc's), shape-ptr, shape-prs and shape-pir (callbacks both

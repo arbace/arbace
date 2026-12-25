@@ -319,6 +319,7 @@ every floating operation (§12.4).
 | a cycle through two languages' own handles | other: never collected | §36.4 | test/core/bound/duo.expect | batch 12-22 |
 | C++ and Rust in one program, each needing its own runtime (exceptions, the library) | refused at the link: it takes one runtime, and each has its own exception protocol under the same names. One of the two without its runtime links | §13, §34 | none | built as recommended by main 12-25, not ruled |
 | an assembly file beside C, C++ or Rust units | no road that joins them; the whole executable as machine code is one | §47 | none | built as recommended by main 12-25, not ruled |
+| our C's function that gives back at most 16 bytes at an address (a struct of one `long double`, of one `int` aligned to 16, a union of a vector and four floats), called from C++ or Rust | by its name: refused, `ci link: NAME is called as ...`; through a pointer: **a crash, not refused** | doc/c/SPEC.md §13.2 | test/c/call-types shape-x87 (by its name) | built as recommended by main 12-25, not ruled |
 | a Rust module that unwinds, by the composed road (`bin/llvmi`) | refused: "llvmi links C++'s runtime alone"; the direct road takes it | §13 | none | built as recommended by main 12-25, not ruled |
 
 ## 17. What the reading found
