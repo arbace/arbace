@@ -396,9 +396,9 @@ Direction:
     `--record-results`; the print, `bin/repr-cpp roundtrip-corpus gxx-dg-essential --judge own` and `samples --judge own`: a recorded list made by its
     key, `test/cpp/essential-print.txt` held to `roundtrip-results/own/gxx-dg-essential.edn`; since cpp-90 judged by the round trip's own levels 1 and 5 on the
     native parser, no clang, `--judge clang` the oracle tier's; the run checks by each test's own verdict, `test/cpp/selfref.ae`, `CPPI_JUDGE=gxx` g++'s runs; the lowering, `bin/cppi lower-essential`,
-    `test/cpp/essential-lower.txt`), about 2 minutes warm; `--full` `cpp-selftest`, `cpp-tokens`, `cpp-roundtrip` and `cpp-lower` (`bin/cppi
+    `test/cpp/essential-lower.txt`), about 2 minutes warm, and since 2026-12-24 `cpp-forms-loss` (`test/cpp/selftest/forms-loss.sh`: a program's print says what its source says); `--full` `cpp-selftest`, `cpp-tokens`, `cpp-roundtrip` and `cpp-lower` (`bin/cppi
     lower-corpus KEY`), a part a recorded list; `make cpp-essential`. Since cppi-check (2026-11-05; "As built: cppi-check") CX8's run checks too:
-    essential `cpp-check-essential` (`bin/cppi check --only test/cpp/essential-check.txt`; cppi-check's `cpp-aot-essential`, 4 GiB, is not a step: GTS215's 3 GiB), `--full` `cpp-check` and
+    (by hand `bin/cppi check --only test/cpp/essential-check.txt`, the essential `cpp-check-essential` until 2026-12-24), `--full` `cpp-check` and
     `cpp-aot`, parts the recorded corpora samples and runtime (`test/cpp/check{,-aot}-linux-amd64.edn`) and the sampling `--sample 25` of gxx-dg-run
     (`test/cpp/check{,-aot}-every-25-linux-amd64.edn`: a `--sample N` run is held to and `--record`ed into its own record), against g++ 15.2's runs
     `test/cpp/ref-gxx15.edn` (reap's `:ref-corpora`); CX9's `cpp-dg` (`bin/repr-cpp dg`), `cpp-runtime` (the lowered runtime, a build step), `cpp-roundtrip-dg` (rotated) and `cpp-c2j` with GT9's fragment.
@@ -726,8 +726,8 @@ Direction:
   `be3d7933`, 2026-12-08, the test build 4,696 s of it): the test build reuses the executable's compiled namespaces), then
   concurrently the smoke test, the per-form differential check (`bin/diffcheck`, Futamura F2, since
   2026-10-17 in the essential gate: the oracle's forms evaluated against compiled by c2j, the Java
-  forms interpreted against translated by j2g, against `test/diffcheck/known.edn`; about 5
-  minutes, 40 s cached; run by hand, `bin/diffcheck`, `bin/generated-check` without EXE and `bin/clojure-tests --aot` without
+  forms interpreted against translated by j2g, against `test/diffcheck/known.edn`; since
+  2026-12-24 the Java forms whole and a seventh of the oracle's files, which rotates, the whole in `--full`; run by hand, `bin/diffcheck`, `bin/generated-check` without EXE and `bin/clojure-tests --aot` without
   `CLOJURE_TESTS_AOT_EXES` call `bin/arbace-go --gate-build` themselves and take its executables from that same
   `ARBACE_GATE_EXES/KEY20`, a hit after a gate run of the checkout's key, else two Go-hosted builds), Clojure's suite on the test build (`test/arbace-go-results.edn`),
   the oracle against the frozen reference (its runner on stage 0 since 2026-11-30: no JVM), and goi's essential check (`bin/goi check
@@ -741,13 +741,14 @@ Direction:
   2026-11-30, since on stage 0: the gate build's two j2g runs' questions, `KEY20/amd64/{j2g,j2g-tests}/edge-asked.edn`, answered from
   the platform's class files, with its negative control; the JVM's record the oracle tier's `j2g-edge-jvm`; since queue 848 followed
   by `bin/j2g-unit`, j2g's unit tests, on the gate's executable and that platform, and since 2026-12-22 by `bin/j2g-check order --controls`,
-  Java's order of evaluation in j2g's Go, J2G-SPEC §7.2), and `bin/reap` (REAP1: the REAP matrix judged from the checks' recorded results, seconds), and since REAP8 the new levels' essential subsets (doc/FULL-SUPPORT-SURVEY.md, "As built: REAP8"): `bin/goi check --aot --essential` (`test/goi/essential-aot.txt`), `bin/java-check --essential-compiled` (the essential tests that pass compiled, one program cached by key) and `bin/clojure-tests --aot --essential` (`test/clojure/essential-aot.txt`'s namespaces compiled alone, cached by key), and since REAP7b `bin/arbace-go --build-program --check mixed` (a user's program of the three languages, its Go package compiled through its own goi table, built on the gate's executable, cached by key, and run; `--weekly` all of `test/programs/`), and since SM9 Scheme's essential subsets, about 1.5 minutes in two chains (`si-essential`: `bin/si unit`, `test --si`, `check --only test/scheme/essential-check.txt` with the negative controls, `r7rs`, `srfi`, then `check --aot --only test/scheme/essential-aot.txt`, si-aot-essential's before the crops tier; `scheme-read-essential`: repr/scheme's read check and round trip over every corpus but whimsical, `spec-check`, `bin/si corpora files`; on stage 0 and Go alone, Chez's dumps of the essential corpora from `test/scheme/records/essential/`, SCS2 (a); the hosts `:chez` and `:chibi`, `test/gate/steps.edn`'s `:host-ids`, the oracle tier's), and since O8 OCaml's essential subsets, about 1.5 minutes in two chains (`oi-essential`: `bin/oi test`, `repl-check`, `check --only-list test/ocaml/essential-check.txt`, OC67 (a), with the negative control, then the four judgments of the records, OC160 (a), oi-divergences' before the crops tier; `ocaml-read-essential`: `bin/repr-ocaml corpus check`, `roundtrip --text samples stdlib`, `menhir --check`, `embed-check`, `ocamllex-check`, `ocamlyacc-check`, `own-read --check`; no AOT step, OC95 (a); on stage 0 and Go alone, the host `:ocaml` the oracle tier's), the heavy steps, the whole-program j2g runs among them, one at a time under the heavy lock. Since the crops tier (the user, 2026-11-17;
+  Java's order of evaluation in j2g's Go, J2G-SPEC §7.2), and `bin/reap` (REAP1: the REAP matrix judged from the checks' recorded results, seconds), and since REAP8 the new levels' essential subsets (doc/FULL-SUPPORT-SURVEY.md, "As built: REAP8"): `bin/goi check --aot --essential` (`test/goi/essential-aot.txt`), `bin/java-check --essential-compiled` (the essential tests that pass compiled, one program cached by key) and `bin/clojure-tests --aot --essential` (`test/clojure/essential-aot.txt`'s namespaces compiled alone, cached by key), and since REAP7b, in `--full` since 2026-12-24, `bin/arbace-go --build-program --check mixed` (a user's program of the three languages, its Go package compiled through its own goi table, built on the gate's executable, cached by key, and run; `--weekly` all of `test/programs/`), and since SM9 Scheme's essential subsets, about 1.5 minutes in two chains (`si-essential`: `bin/si unit`, `test --si`, `check --only test/scheme/essential-check.txt` with the negative controls, `r7rs`, `srfi`, then `check --aot --only test/scheme/essential-aot.txt`, si-aot-essential's before the crops tier; `scheme-read-essential`: repr/scheme's read check and round trip over every corpus but whimsical, `spec-check`, `bin/si corpora files`; on stage 0 and Go alone, Chez's dumps of the essential corpora from `test/scheme/records/essential/`, SCS2 (a); the hosts `:chez` and `:chibi`, `test/gate/steps.edn`'s `:host-ids`, the oracle tier's), and since O8 OCaml's essential subsets, about 1.5 minutes in two chains (`oi-essential`: `bin/oi test`, `repl-check`, `check --only-list test/ocaml/essential-check.txt`, OC67 (a), with the negative control, then the four judgments of the records, OC160 (a), oi-divergences' before the crops tier; `ocaml-read-essential`: `bin/repr-ocaml corpus check`, `roundtrip --text samples stdlib`, `menhir --check`, `embed-check`, `ocamllex-check`, `ocamlyacc-check`, `own-read --check`; no AOT step, OC95 (a); on stage 0 and Go alone, the host `:ocaml` the oracle tier's), the heavy steps, the whole-program j2g runs among them, one at a time under the heavy lock. Since the crops tier (the user, 2026-11-17;
   doc/GATE-DIET-SURVEY.md, "As built: the crops tier") the essential gate is the core (makefile, markers, seed, stage0, go-build, go-smoke,
   diffcheck, suite-go, oracle-go, goi-check, goi-aot-essential, java-check, java-check-judge, java-compiled, suite-aot-essential,
-  programs, generated, jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md,
+  generated, jrt-deflate, jrt-derive, repr-java-closure, provenance, j2g-edge, reap, crops-score, records-check, claude-md,
   caches-table, arm64-host, repr-go-carry, core-control, core-scheme-sample, core-wasm-sample, core-ocaml-sample, core-go-sample,
   core-python-sample, core-js-sample, core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-flat-sample,
-  core-flat-compile-sample, core-kernel-llvm-sample, core-units-managed, gate-tests-light): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
+  core-flat-compile-sample, core-kernel-llvm-sample, core-units-managed, core-inventory, core-asm-sample,
+  core-native-template-meaning, gate-tests-light): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
   namespaces, Go forms, scripts, records, fragment) runs in it only when those paths, its declaration or its environment changed since
   its latest pass, else it is deferred to the night's gate (the plan's and the summary's `night`, "deferred: no change to the crop's
   paths"; no run, no failure, no pass; a step that runs wakes a deferred one it needs; `--rerun` and `GATE_CROP_DEFER=0` defer
@@ -757,13 +758,20 @@ Direction:
   `gate.crops check`: a new crop's essential check in the tier). Since the cover (GDS21-GDS26 (a), the user 2026-11-17; on next since the 11-20 audit;
   doc/GATE-DIET-SURVEY.md, "The cover and unit keys", "As built: the 11-20 audit") a full-tier check's `:subsumes [STEP ...]` (unkeyed) names
   checks of a lower tier it checks every case of (the essential goi-check, goi-aot-essential, suite-aot-essential, programs, java-compiled,
-  cpp-check-essential, c-aot-essential and c-dg-essential; the `:full` rsi-essential under the `:weekly` rsi-check; since GDS28 (a), the
+  diffcheck, c-aot-essential and c-dg-essential; the `:full` rsi-essential under the `:weekly` rsi-check; since GDS28 (a), the
   user 2026-11-20, the crops' subsets whose other checks moved into the full tier: si-essential, scheme-read-essential,
   ocaml-read-essential (the step ocaml-read), oi-essential (oi-unit) and llvm-essential): in
   `--full`, `--nightly` and `--weekly` such a check (each part of a parted one) is `covered` (no run, no failure, no pass; a need that
   holds) when every subsumer runs whole in that run (not skipped; a rotated subsumer only when its `:subsumes-cases` names the
   subsumed step's cases and its run's lists hold them all, the rotation's subsets keeping the essential lists); the essential gate,
-  `--rerun`, the clean run and `GATE_SUBSUME=0` run it; `bin/gate-unit-keys`
+  `--rerun`, the clean run and `GATE_SUBSUME=0` run it. Since gate-budget-2-1224 (the user, 2026-12-24) an essential check of many cases
+  runs a part of them that rotates, `:spread N` (diffcheck 7, java-compiled 3, c-check-essential and c-aot-essential 5): the planner
+  picks slice K of N (the one whose latest run failed, else one that never ran, else the least recently run; an empty store: by the
+  key), names it in the key (a line `spread K/N`: a pass holds for what ran) and in the plan, gives it to the command
+  (`"$GATE_SLICE"`; the scripts' `--slice K/N`, `bin/lib/slice.bash`), and the runner notes it in the store's `_rotation/`, so that N
+  keys that pass are the whole; the whole is also a full-tier step's (`test/gate/spread-test.bash`). Two limits: when a step's N
+  changes, a failure still open under the old N is forgotten, so whoever changes an N looks at the step's open failures first; and a
+  failure on a commit later amended or rebased, or on a dirty tree, does not count for the next choice. `bin/gate-unit-keys`
   measures which checks of a finished gate unit-level keys would have rerun (`test/gate/unitkeys.ae`, GDS26, GDS27). `bin/gate --full` adds, one after another (concurrently by chain with
   `GATE_FULL_PARALLEL=1`): javac's tool (`bin/javac-vendor tool`, built once per `arbace_javac_key`
   and kept by that key in `ARBACE_GATE_EXES/javac-KEY`, j2g on the gate's executable) and javac on Arbace (`bin/javac-vendor

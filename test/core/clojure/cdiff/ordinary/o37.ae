@@ -1,0 +1,39 @@
+;; a small interpreter: environments, closures, primitives, special forms
+(ns cdiff.o37)
+
+(declare ev)
+(def globals {'+ + '- - '* * '= = '< < 'list list 'first first 'rest rest 'cons cons 'null? empty?})
+
+(defn lookup [env s] (let [e (find env s)] (if e (val e) (throw (ex-info (str "unbound: " s) {:sym s})))))
+(defn ev-seq [xs env] (reduce (fn [_ x] (ev x env)) nil xs))
+
+(defmulti special (fn [[op] env] op))
+(defmethod special 'quote [[_ x] _] x)
+(defmethod special 'if [[_ t a b] env] (if (ev t env) (ev a env) (ev b env)))
+(defmethod special 'let [[_ bs & body] env] (ev-seq body (reduce (fn [e [n x]] (assoc e n (ev x e))) env (partition 2 bs))))
+(defmethod special 'fn [[_ ps & body] env] (fn [& args] (when (not= (count args) (count ps)) (throw (ex-info "arity" {:want (count ps) :got (count args)}))) (ev-seq body (merge env (zipmap ps args)))))
+(defmethod special 'letrec [[_ [n x] & body] env] (let [cell (volatile! nil) env (assoc env n (fn [& a] (apply @cell a)))] (vreset! cell (ev x env)) (ev-seq body env)))
+(defmethod special 'begin [[_ & xs] env] (ev-seq xs env))
+(defmethod special 'print [[_ x] env] (println "out:" (ev x env)))
+
+(defn ev [x env]
+  (cond (symbol? x) (lookup env x)
+        (and (seq? x) (contains? (methods special) (first x))) (special x env)
+        (seq? x) (let [[f & args] (map #(ev % env) x)] (apply f args))
+        (vector? x) (mapv #(ev % env) x)
+        :else x))
+
+(def programs
+  '[(+ 1 (* 2 3))
+    (let [x 5 y (+ x 1)] (* x y))
+    ((fn [x] (* x x)) 7)
+    (letrec [fact (fn [n] (if (= n 0) 1 (* n (fact (- n 1)))))] (fact 10))
+    (letrec [mapf (fn [f l] (if (null? l) (quote ()) (cons (f (first l)) (mapf f (rest l)))))] (mapf (fn [x] (+ x 1)) (list 1 2 3)))
+    (let [make (fn [n] (fn [x] (+ x n))) add5 (make 5)] [(add5 1) (add5 2)])
+    (begin (print "hi") (print [1 (+ 1 1)]) (quote done))
+    (undefined 1)
+    ((fn [a b] a) 1)])
+
+(defn -main [& args]
+  (doseq [p programs]
+    (println (pr-str p) "=>" (try (pr-str (ev p globals)) (catch arbace.lang.ExceptionInfo e (str "error " (.getMessage e) " " (ex-data e)))))))

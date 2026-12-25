@@ -2,6 +2,7 @@
 
     ^{:line 3} [crt "arbace/crt"]
     [fmt "fmt"]
+    [os "os"]
     [syscall "syscall"]])
 
 
@@ -151,7 +152,9 @@
         (return (- eNOMEM) nil))
 
       (return 0 nil))
-    (case [25] ; mremap
+    (case [25] ; mremap: no mapping at the old place EFAULT, as Linux's do_mremap looks it up first (crt-dirfd-1225), else no move offered
+      (when (and (== (% a1 4096) 0) (!= a3 0) (not (.Mapped (.-AS k) a1 1)))
+        (return (- eFAULT) nil))
       (return (- eNOMEM) nil))
     (case [109 112 121 124] ; setpgid, setsid, getpgid, getsid (RV9+): the host process's, which is the guest's own
       (return (hostProcCall n a1 a2) nil))
@@ -164,9 +167,9 @@
 
         (return (.spanned k n (lit (array 6 uint64) a1 a2 a3 a4 a5 a6) 1 2 oi))))
     (case [318] ; getrandom(buf, count, flags)
-      (return (.spanned k n (lit (array 6 uint64) a1 a2 a3 a4 a5 a6) 0 1 -1)))
-    (case [217] ; getdents64: its count cut at the buffer's first mapping (fewer entries, as Linux may give)
-      (return (.passthru k n a1 a2 (.within k a2 a3) a4 a5 a6))))
+      (return (.spanned k n (lit (array 6 uint64) a1 a2 a3 a4 a5 a6) 0 1 -1))))
+  ;; getdents64 is crt's own whole (crt-calls-1225): crt gives the entries a fault leaves room for, across adjacent mappings, so its count
+  ;; is no longer cut at the buffer's first mapping, which made one of 2^31 on the mapping's length (Linux: EINVAL)
 
   (.passthru k n a1 a2 a3 a4 a5 a6))
 
@@ -550,12 +553,16 @@
     (fmt/Sprintf ":write-back a shared mapping's bytes did not reach their file: %v" (conv syscall/Errno (- (.-lost k))))))
 
 
-^{:go/end 525} (go/method within "within is n, or less: the bytes from a that lie in a's mapping (crt's slab), so that crt sees one slab; n when a is\nunmapped (crt's EFAULT then).\n" ^uint64 [^{:tag (* Kernel)} k ^uint64 a ^uint64 n]
+^{:go/end 525} (go/method within "within is n, or less: the bytes from a that lie in a's mapping (crt's slab), so that crt sees one slab; n when a is\nunmapped (crt's EFAULT then), and n when the page at the slab's end is not mapped with need (PermR: a write's bytes are read, PermW: a\nread's are written): crt then meets the fault itself, as Linux does by the file's kind (a64i-calls-1225: a pipe's write across a fault was\nthe mapped part's count, Linux's EFAULT; crt-dirfd-1225: a PROT_NONE page's too).\n" ^uint64 [^{:tag (* Kernel)} k ^uint64 a ^uint64 n ^uint8 need]
   (let [s (.Slab (.-M (.-AS k)) a)]
     (when (or (== s nil) (<= n (- (.End s) a)))
       (return n))
 
+    (when (or (== (.Slab (.-M (.-AS k)) (.End s)) nil) (== (bit-and (.Perm (.-AS k) (.End s)) need) 0))
+      (return n))
+
     (- (.End s) a)))
+
 
 
 
@@ -564,9 +571,13 @@
   (when (not (.UserRange (.-M (.-AS k)) (aget args bi) (aget args ci)))
     (return (.passthru k n (aget args 0) (aget args 1) (aget args 2) (aget args 3) (aget args 4) (aget args 5))))
   (let [^int64 total 0
-      ^{:line 530} rem (aget args ci)] (while true
+      ^{:line 530} rem (aget args ci)
+      ^uint8 need PermW] ; a write's and a pwrite's bytes are read, the others' written (within)
+    (when (or (== n 1) (== n 18))
+      (set! need PermR))
+    (while true
 
-      (let [part (.within k (aget args bi) rem)
+      (let [part (.within k (aget args bi) rem need)
           ^{:line 533} a args]
         (aset a ci part)
         (let [(values r e) (.passthru k n (aget a 0) (aget a 1) (aget a 2) (aget a 3) (aget a 4) (aget a 5))]
@@ -590,11 +601,22 @@
 
 
 
+(go/func faulted "faulted is the end a crt fault that passed its system call gives the program (a wait nothing can end, a deadlock): its words on the
+standard error, 128 and its signal the status (crt-wait-forever-1224: the driver had ended with a Go trace and status 2); nil for another panic.
+" ^{:tag (* Exited)} [^any r]
+  (when [(values f ok) (assert (* crt/Fault) r)] ok
+    (fmt/Fprintln os/Stderr (+ "crt: " (.-Msg f)))
+    (return (addr (lit Exited (+ 128 (.-Sig f))))))
+  nil)
+
 ^{:go/end 566} (go/method passthru [^{:tag (* Kernel)} k ^uint64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [^int64 ret ^{:tag (* Exited)} exit]
   (defer (^{:go/end 563} (fn []
         (when [r (recover)] (!= r nil)
           (when [(values e ok) (assert (* crt/Exit) r)] ok
             (set! (values ret exit) (values 0 (addr (lit Exited (.-Code e)))))
+            (return))
+          (when [f (faulted r)] (!= f nil)
+            (set! (values ret exit) (values 0 f))
             (return))
 
           (panic r)))))
@@ -615,6 +637,9 @@ process, or nil.\n" [^{:tag (* Kernel)} k] :results [^{:tag (* Exited)} exit]
         (when [r (recover)] (!= r nil)
           (when [(values e ok) (assert (* crt/Exit) r)] ok
             (set! exit (addr (lit Exited (.-Code e))))
+            (return))
+          (when [f (faulted r)] (!= f nil)
+            (set! exit f)
             (return))
           (panic r)))))
   (.Tick (.-Sys k))

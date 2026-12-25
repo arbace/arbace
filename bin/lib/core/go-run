@@ -311,6 +311,24 @@ go_recorded() {
   echo "   ok   $2: goi's output is Go's own, $(wc -l < "$3") lines"
 }
 
+# go_unsupported_run W NAME FORMS NS UNIT: a program goi ends as unsupported (status 125, "goi: unsupported: ...") ended so by
+# the evaluator's run too, its output the same, the program's main the evaluator's (go-ordinary-1225, doc/core/SPEC.md §28.14:
+# iter.Pull's bodyless runtime function threw a NullPointerException in the evaluator's run, status 2)
+go_unsupported_run() {
+  local w=$1/$2 nm=$2 fr=$3 ns=$4 u=$5 r cs os
+  mkdir -p "$w"
+  r=$(go_one "$exe" "$fr" "$ns" "$u" "$w/core.out" 10); cs=${r%% *}
+  r=$(go_one "$exe" "$fr" "$ns" "" "$w/goi.out" 10); os=${r%% *}
+  if [ "$os" != 125 ] || ! grep -q '^goi: unsupported: ' "$w/goi.out"; then
+    echo "   FAIL $nm: goi's run is not unsupported (status $os): $(tail -1 "$w/goi.out" | cut -c1-120)"; return 1
+  elif [ "$cs" != 125 ] || ! cmp -s "$w/core.out" "$w/goi.out"; then
+    echo "   FAIL $nm: the evaluator's run (status $cs) ends otherwise than goi's (status 125): $(grep -m1 -v '^before' "$w/core.out" | cut -c1-120)"; return 1
+  elif ! grep -q '^core main ' "$w/core.out.log" 2>/dev/null; then
+    echo "   FAIL $nm: its main not on the evaluator: $(head -1 "$w/core.out.log" 2>/dev/null)"; return 1
+  fi
+  echo "   ok   $nm: unsupported on both, status 125, the output equal, main on the evaluator: $(tail -1 "$w/goi.out" | cut -c1-80)"
+}
+
 # go_lower_one W NAME FORMS [NAME FORMS]...: each NAME's unit lowered into W/NAME.core, all by one arbace.kernel.go lower-list (whose
 # loading is most of a small unit's time)
 go_lower_one() {
@@ -402,7 +420,8 @@ go_controls() {
 # generic sample (test/core/kernel/go_generic_sample, SPEC §28.9) and the box sample (test/core/kernel/go_box_sample, §28.10)
 # and the smaller classes' sample (test/core/kernel/go_more_sample, §28.11) on both, and their controls
 # (go-generic-controls.txt, go-box-controls.txt, go-more-controls.txt); the refusals' sample (test/core/kernel/go_refuse_sample:
-# the functions its refused.txt names goi's, logged with their class, the rest the evaluator's, the output goi's)
+# the functions its refused.txt names goi's, logged with their class, the rest the evaluator's, the output goi's); the unsupported
+# sample (test/core/kernel/go_pull_sample, SPEC §28.14): goi's refusal, status 125, the evaluator's run's too
 run_go_run_sample() {
   local w=$work/go-run-sample exe fails=0 r cs os nm find repl doc i s cbest= obest= load kd=$root/test/core/kernel fn
   local rf=$kd/go_run_sample/forms rns=go.test.go_run_sample sp=$kd/go_run_speed/forms
@@ -428,12 +447,14 @@ run_go_run_sample() {
   go_sample_run "$w" go_more_sample "$mf" "$mns" "$w/go_more_sample.core" || fails=$((fails + 1))
   go_controls "$w/control-more" "$kd/go-more-controls.txt" "$mf" "$mns" "$w/go_more_sample.core" "$w/go_more_sample/goi.out" || fails=$((fails + $?))
   # the refusals' sample (SPEC §28.11): programs the evaluator must refuse by name, the run goi's for those functions
-  go_lower_one "$w" go_refuse_sample "$ff" go_diff_sample "$kd/go_diff_sample/forms" || return 1
+  go_lower_one "$w" go_refuse_sample "$ff" go_diff_sample "$kd/go_diff_sample/forms" go_pull_sample "$kd/go_pull_sample/forms" || return 1
   go_sample_run "$w" go_refuse_sample "$ff" "$fns" "$w/go_refuse_sample.core" "$kd/go_refuse_sample/refused.txt" || fails=$((fails + 1))
   # random Go programs' faults, reduced (SPEC §28.13): the evaluator held to goi and goi to Go's own answer
   go_sample_run "$w" go_diff_sample "$kd/go_diff_sample/forms" go.test.go_diff_sample "$w/go_diff_sample.core" || fails=$((fails + 1))
   go_recorded "$w" go_diff_sample "$kd/go_diff_sample/go_diff_sample.out" || fails=$((fails + 1))
   go_controls "$w/control-diff" "$kd/go-diff-controls.txt" "$kd/go_diff_sample/forms" go.test.go_diff_sample "$w/go_diff_sample.core" "$w/go_diff_sample/goi.out" || fails=$((fails + $?))
+  # a program goi ends as unsupported (iter.Pull's bodyless runtime function), ended so on the evaluator too (SPEC §28.14)
+  go_unsupported_run "$w" go_pull_sample "$kd/go_pull_sample/forms" go.test.go_pull_sample "$w/go_pull_sample.core" || fails=$((fails + 1))
   # the speed (CR11-16 (a)): the speed program's unit lowered, then interleaved: the evaluator, goi, five times; the least of each
   go_lower_one "$w/speed" go_run_speed "$sp" || return 1
   load=$(cut -d' ' -f1-3 /proc/loadavg)
@@ -451,7 +472,7 @@ run_go_run_sample() {
     printf '   ok   speed: evaluator %.3f s, goi %.3f s (least of 5, interleaved), ratio %.2f; load %s\n' "$cbest" "$obest" "$(echo "$cbest / $obest" | bc -l)" "$load"
     [ "$(echo "$cbest > 3 * $obest" | bc)" = 1 ] && { echo "   FAIL speed: beyond CR11-16's factor 3"; fails=$((fails + 1)); }
   fi
-  echo "core.go run-sample: 7 programs, $(cat "$kd/go-run-controls.txt" "$kd/go-generic-controls.txt" "$kd/go-box-controls.txt" "$kd/go-more-controls.txt" "$kd/go-diff-controls.txt" | grep -vc '^;\|^$') controls; $fails failed"
+  echo "core.go run-sample: 8 programs, $(cat "$kd/go-run-controls.txt" "$kd/go-generic-controls.txt" "$kd/go-box-controls.txt" "$kd/go-more-controls.txt" "$kd/go-diff-controls.txt" | grep -vc '^;\|^$') controls; $fails failed"
   [ $fails = 0 ]
 }
 

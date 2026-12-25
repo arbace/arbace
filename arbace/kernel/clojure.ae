@@ -326,6 +326,12 @@
   [^Class p]
   (and (.isInterface p) (some? (arbace.lang.Compiler$AST/fiMethod p))))
 
+(defn- fi-adapted
+  "l, a reference, adapted to the functional interface c where it is given to one: Evaluator.fiAdapt, as c2j's code calls it (an
+  object of c as it is, a fn adapted, anything else cast)."
+  [l ^Class c]
+  (then l (fn [v] (let [[oc cv] (const c)] (tail oc (static-call "arbace.lang.Compiler$Evaluator/fiAdapt" "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;" [cv v]))))))
+
 (def ^:private widened #{[Integer/TYPE Long/TYPE] [Float/TYPE Double/TYPE]})
 
 (defn- taking
@@ -365,9 +371,8 @@
                          (and *facts* (#{Long/TYPE Double/TYPE} p) (= "invoke" (:op (node x))))
                          (update 0 (fn [ops] (let [ops (vec ops)] (conj (pop ops) (with-attr (peek ops) :clojure.taken true))))))
       :else (let [jc (:class (node x))]
-              (when (and (fi-param? p) (not (and jc (.isAssignableFrom p jc))))
-                (refuse "lower: a fn adapted to a functional interface (FISupport) for " (.getName p)))
-              (box l)))))
+              ;; (a qualified method tagged with the interface is a fn too, its thunk, as c2j's typed-args has it)
+              (cond-> (box l) (and (fi-param? p) (or (= "qualified-method" (:op (node x))) (not (and jc (.isAssignableFrom p jc))))) (fi-adapted p))))))
 
 (declare public? lower-object lower-class)
 
@@ -474,6 +479,7 @@
   (delay (do (require 'arbace.c2j.emit)
              {:dup-str @(ns-resolve 'arbace.c2j.emit 'dup-str) :meta-line @(ns-resolve 'arbace.c2j.emit 'meta-line)
               :var-prims @(ns-resolve 'arbace.c2j.emit 'var-prims) :final-set-error @(ns-resolve 'arbace.c2j.emit 'final-set-error)
+              :qualified-method-expr @(ns-resolve 'arbace.c2j.emit 'qualified-method-expr)
               :runtime @(ns-resolve 'arbace.c2j.emit 'runtime-class?)
               :registered @(ns-resolve 'arbace.c2j.emit 'registered?) :lacks @(ns-resolve 'arbace.c2j.emit 'jrt-lacks?)})))
 
@@ -593,11 +599,12 @@
   [env lb init]
   (let [b (node lb)
         p (:bindingPrim b)
-        _ (when (and (nil? p) (some? (arbace.lang.Compiler$Evaluator/fiTarget lb)))
-            (refuse "lower: a local adapted to a functional interface (FISupport)"))
+        ;; an object local tagged with a functional interface: its init adapted to it (c2j's emit-binding-init)
+        fi (when-not p (arbace.lang.Compiler$Evaluator/fiTarget lb))
         [ops v pc :as l] (lower (taking env init p) init)]
     (cond
       (terminated? v) l
+      fi (fi-adapted (box l) fi)
       (nil? p) (held (box l))
       (= p pc) l
       :else (refuse "lower: a binding of " p " initialized by " pc))))
@@ -1108,6 +1115,8 @@
       "def" (lower-def env n (identical? x (:top env)))
       "set!" (lower-assign env n)
       "case" (lower-case env n want)
+      ;; Class/method as a value: its field, or the fn that calls it, the expression c2j makes for it
+      "qualified-method" (lower env ((:qualified-method-expr @c2j-tests) n))
       (refuse "lower: no lowering yet of " (:op n) (when (:type n) (str " " (:type n)))))))
 
 (defn lower
@@ -1430,12 +1439,11 @@
 
 (defn refusal-class
   "A refusal's class, from its message: the kind not lowered (case, letfn, monitor-enter, new-instance, ...), or what the
-  lowering cannot keep (a fn adapted to a functional interface, a constant that does not read back, ...)."
+  lowering cannot keep (a constant that does not read back, ...)."
   ^String [^String msg]
   (let [m (re-find #"^lower: no lowering yet of ([^ ]+)" msg)]
     (cond
       m (second m)
-      (.contains msg "functional interface") "fi-adapt"
       (.contains msg "constant that does not read back") "constant"
       (.contains msg "by reflection") "reflective-field"
       (.contains msg "does not return") "no-return"

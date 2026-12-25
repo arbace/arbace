@@ -316,7 +316,9 @@ not thrown (the class stays failed: a first use throws `NoClassDefFoundError` wi
 **Stack traces** (§7.9.6, A4).
 
 - **Capture.** The constructor captures up to 1,024 program counters through
-  `fillInStackTrace` (64 first). `getStackTrace` maps them on first use.
+  `fillInStackTrace` (64 first). `getStackTrace` maps them on first use, one array for every thread (`traceMu`).
+- **`ElideTop`** (exinfo-lazy-1224): the trace leaves out its leading frames of one class when it is mapped: `ex-info`'s, asked for
+  by `ExceptionInfo`'s constructor (doc/VENDOR-NOTES.md, hand change 43). `setStackTrace` and `fillInStackTrace` go past it.
 - **The frame table.** j2g's `j2g_frames.go` calls `RegisterFrames([]FrameInfo{{Go, Class,
   Method, Flags}})`, where `Go` is `runtime.Frame.Function`'s name and `FrameElide` hides a
   frame.
@@ -363,7 +365,8 @@ How they are computed:
 - **Fusion.** Every fusable product goes through `fmul`, an explicit `float64` conversion.
 - **Results.** jrt equals `StrictMath` bit for bit. HotSpot's `Math.log`, `pow` and `cbrt`
   intrinsics differ from `StrictMath` by one ulp in 34, 92 and 226 of the tested cases; the
-  tests accept that and fail on a larger difference.
+  tests accept that and fail on a larger difference. `exp` differs so too (`Math.exp(1)` is
+  2.718281828459045 on HotSpot, `StrictMath`'s and jrt's 2.7182818284590455).
 - **Decided (the user, 2026-12-03):** jrt keeps `StrictMath` for `Math`. HotSpot's amd64 stubs
   (Intel LIBM's, `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp` and the rest) are GPLv2
   only, without the Classpath Exception, and arm64's HotSpot computes other bits again. A

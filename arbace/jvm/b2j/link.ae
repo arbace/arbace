@@ -233,6 +233,18 @@
               (and (:itf v) (some (fn [[nm _ f]] (not (or (has? f 0x040A) (= nm "<clinit>")))) (:methods v))) true
               :else (recur (into (pop todo) (remove nil? (cons (:super v) (:interfaces v)))) (conj seen x)))))))
 
+(defn- world-default?
+  "Whether class n has method name desc of an interface of the world with a body, by its superclasses or interfaces: a program's
+  interface that declares it again without one then leaves it abstract as a-default?'s do (world-conflict-1224)."
+  [look n name desc]
+  (loop [todo [n] seen #{}]
+    (when-let [x (peek todo)]
+      (let [v (when-not (seen x) (look x))]
+        (cond (nil? v) (recur (pop todo) (conj seen x))
+              (world? v) (let [[h f] ((:world v) :method name desc)]
+                           (if (and h (not (has? f 0x040A)) (:itf (look h))) true (recur (pop todo) (conj seen x))))
+              :else (recur (into (pop todo) (remove nil? (cons (:super v) (:interfaces v)))) (conj seen x)))))))
+
 (defn- abstract-text [n nm d] ["AbstractMethodError" (str "Method " n "." nm d " is abstract")])
 
 (defn- by-class
@@ -400,7 +412,7 @@
                     :when (nil? (by-class look n nm d))
                     :let [w (weigh n nm d)
                           w (cond (not (and concrete? (#{:abstract "AbstractMethodError"} (first w)))) w
-                                  (or (string? (first w)) (a-default? look n)) (abstract-text n nm d)
+                                  (or (string? (first w)) (a-default? look n) (world-default? look n nm d)) (abstract-text n nm d)
                                   :else (lacking (second w) nm d))
                           up (when (:super v) (weigh (:super v) nm d))]
                     :when (or (string? (first w)) (and (= :one (first w)) (string? (first up))))]
@@ -453,7 +465,7 @@
                   (cond (= k :conflict) ["IncompatibleClassChangeError" x]
                         ;; none of a class's: the defaults' error of the superclass, or the interface's method by its name
                         (and (= k :abstract) up? (not (ctl? "b2j-above")))
-                        (if (a-default? look (:super (look me))) (abstract-text (:super (look me)) name desc) ["AbstractMethodError" (method-text x name desc)])
+                        (if (or (a-default? look (:super (look me))) (world-default? look (:super (look me)) name desc)) (abstract-text (:super (look me)) name desc) ["AbstractMethodError" (method-text x name desc)])
                         (or (= k :abstract) (and s sf (has? sf 0x0400) (not (world? (look sh)))))
                         ["AbstractMethodError" (method-text owner name desc)]))))))))))
 
