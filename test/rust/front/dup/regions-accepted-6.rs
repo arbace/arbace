@@ -123,4 +123,14 @@ mod inner_bounds {
     fn k6(x: Box<dyn Ga<'_>>) -> &str { let r = x.n(); drop(x); r }
     fn k7<'a>(x: Box<dyn Iterator<Item = &'a str> + 'a>) -> Option<&str> { x.last() }
 }
+// a function whose result is an opaque type with a lifetime of its bound, given as a value (adb464)
+mod as_value {
+    trait Sh { fn area(&self) -> u32; } struct Sq<'a>(&'a u32); impl<'a> Sh for Sq<'a> { fn area(&self) -> u32 { self.0 * self.0 } }
+    fn mk<'a>(n: &'a u32) -> impl Sh + 'a { Sq(n) }
+    fn all<'b>(v: &'b [u32]) -> u32 { let shapes: Vec<_> = v.iter().map(mk).collect(); shapes.iter().map(|s| s.area()).sum() }
+    fn boxed<'b>(n: &'b u32) -> Box<dyn Sh + 'b> { Box::new(mk(n)) }
+    fn two<'b>(v: &'b [u32]) -> Vec<impl Sh + 'b> { v.iter().map(mk).collect() }
+    fn ap<T, R>(f: fn(T) -> R, t: T) -> R { f(t) }
+    fn thr<'b>(v: &'b u32) -> impl Sh + 'b { ap(mk, v) }
+}
 fn main() {}

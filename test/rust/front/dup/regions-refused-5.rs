@@ -16,7 +16,8 @@ fn w8<'b>(v: &'b [i32]) -> impl Iterator<Item = &'b i32> { let w = vec![1]; ev(v
 fn x4<'b>(v: &'b [i32]) -> impl Iterator<Item = &'b i32> { let w = vec![1]; Some(ev(&w)).into_iter().flatten() } //~ E0515
 fn x5<'b>(v: &'b [i32]) -> impl Iterator<Item = &'b i32> { let k = 1; Some(&k).into_iter() } //~ E0515
 struct S(Vec<i32>);
-impl S { fn i(&self) -> impl Iterator<Item = &i32> { self.0.iter() } fn a(&mut self) { for x in self.i() { self.0.push(*x); } } } //~ E0502
+impl S { fn i(&self) -> impl Iterator<Item = &i32> { self.0.iter() } }
+fn x7(s: &mut S) { for x in s.i() { s.0.push(*x); } } //~ E0502
 fn f(s: &str) -> impl Fn() -> usize { move || s.len() }
 fn x6() -> impl Fn() -> usize { let s = String::new(); f(&s) } //~ E0597
 fn main() {}
