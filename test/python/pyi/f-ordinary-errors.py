@@ -191,3 +191,22 @@ for row in ROWS.strip().splitlines():
     print(row if row.startswith("#") else row + "\n    " + tell(row))
 
 print(copyright.__class__, "Python Software Foundation" in str(copyright), str(credits).split()[0], str(license)[:15])
+
+# an OrderedDict hashes a key once for each operation
+
+
+class Counted:
+    calls = 0
+
+    def __hash__(self):
+        Counted.calls += 1
+        return 7
+
+
+from collections import OrderedDict
+
+od, k = OrderedDict(), Counted()
+for what, op in (("set", lambda: od.__setitem__(k, 1)), ("set again", lambda: od.__setitem__(k, 2)), ("get", lambda: od[k]), ("del", lambda: od.__delitem__(k))):
+    Counted.calls = 0
+    op()
+    print("OrderedDict", what, "hash calls:", Counted.calls)

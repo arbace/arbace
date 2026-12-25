@@ -9886,8 +9886,9 @@ programs were right; what differed was mostly what a wrong call says, and all of
   `credits` and `license` are there.
 - **Speed**: every call into the C accelerators through ci (`_datetime`, `_decimal`) walked all the mirrors of the runtime's objects twice, 942 of them in a
   program with dates. Only those that C can change are walked now (`walked`, go/arbace/pyctypes/capi_mirror.ae): `date(2024, 1, 2)` 360 to 75
-  microseconds, `Decimal(1)` 776 to 117.
+  microseconds, `Decimal(1)` 776 to 117. A full tuple is not among them, but what it holds may be: the walk goes through it to a list that C fills in
+  place (`TestNestedMirrors`, `TestTouchedItems`). C that writes an item of a full tuple itself is seen when a native takes the tuple, not by Python code holding it.
 
 Rows: `test/python/pyi/f-ordinary-errors.py` (CPython's answers recorded) and `TestOwnMessages`. Left: the C accelerators are still 5 to 70 times slower than
 `_pydatetime` and `_pydecimal` on the same loops; a dunder method called by name takes extra arguments (`(1).__eq__(2, 3)`); the module functions of
-struct say one text otherwise (`unpack_from`'s position); a method taken by `getattr` is named by the class that holds it, not by the object's.
+struct say one text otherwise (`unpack_from`'s position), as does `array.extend` of a keyword alone; a method taken by `getattr` is named by the class that holds it, not by the object's.
