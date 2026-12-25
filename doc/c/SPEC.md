@@ -3513,7 +3513,8 @@ drops, as gcc does:
   comparison of null pointers, an array's element, `!` over an overflow. A floating object takes these.
 
 Beside gcc's verdicts, 19 of 1,182 initializers written for it differ and 47 of 9,500 drawn at random. Still taken though gcc
-refuses: `__builtin_strlen ("abc") + 2147483647`, an overflow from a member of a constexpr compound literal, some comparisons of
+refuses: `__builtin_strlen ("abc") + 2147483647`, a member read through a constexpr array's element (`constexpr int v =
+deep[1].b[0].y;`), an overflow from a member of a constexpr compound literal, some comparisons of
 a division by 0 in an unsigned type (gcc drops others of them: `0u > 1 / 0`), an infinity cast to an integer in a floating
 object's initializer. Refused though gcc takes: where gcc's folding drops an operand with a division by 0 or a negative shift
 count (`(4 / 0) & (1 / 9223372036854775807L)`); `9223372036854775807L >> -1` to a narrower object; and, in a brace list, a few
