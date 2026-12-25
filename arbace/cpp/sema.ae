@@ -8351,7 +8351,8 @@
         cref (abi/lref (assoc t :c true))
         ;; overriders: a method of a base's virtual function's name and parameters is virtual
         base-virtuals (fn self [bid] (let [b (abi/cls bid)] (concat (:virtuals b) (mapcat #(self (:cls %)) (:bases b)))))
-        bv (mapcat #(base-virtuals (:cls %)) (:bases c))]
+        bv (mapcat #(base-virtuals (:cls %)) (:bases c))
+        overridden (fn [f] (filter #(let [g (fnd %)] (and (= (:kind g) (:kind f)) (= (:name g) (:name f)) (same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f))) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))) bv))]
     (doseq [mid (:methods c)]
       (let [f (fnd mid)]
         (when (and (not (checking?)) (:xobj-static f)
@@ -8574,6 +8575,18 @@
                              (class-like-members id)))
           ctor-p (if (non-const? copy-ctor? :ctors) (abi/lref t) cref)
           assign-p (if (non-const? copy-assign? :methods) (abi/lref t) cref)
+          ;; (cpp-implicit-three-1225: from C++20 a copy defaulted on its first declaration with `const X &` where the implicit one's
+          ;; parameter would be `X &` is defined as deleted, [dcl.fct.def.default]/2: before, `D(const D &) = default;` over a member whose
+          ;; copy constructor takes `M &` copied the member of the const object; before C++20 ill-formed, the checker's refusals below)
+          _ (when (or (not (checking?)) (>= (long *cxx-year*) 20))
+              (doseq [[copy? xs p] [[copy-ctor? (:ctors (abi/cls id)) ctor-p] [copy-assign? (:methods (abi/cls id)) assign-p]]
+                      :when (= p (abi/lref t))
+                      x xs
+                      :let [g (fnd x)]]
+                (when (and (:defaulted g) (not (:ool-defaulted g)) (not (:out-of-line-default g)) (not (:implicit g)) (copy? g id) (:c (:to (first (assign-ps g)))))
+                  (upd-fn! x merge (if (checking?)
+                                     {:deleted true :deleted-sure true :deleted-why "its declared type does not match the implicit one's"}
+                                     {:defined-deleted true})))))
           ;; (queue 602, the checker: [dcl.fct.def.default]/2 before C++20, a copy constructor defaulted on its first declaration
           ;; whose parameter is `const X&` where the implicit one's would be `X&` (above) is ill-formed -- deleted since C++20,
           ;; P0641 --: GCC's "'W::W(const W&)' is implicitly deleted because its declared type does not match the type of an
@@ -8650,6 +8663,29 @@
       ;; _ZNSt10filesystem11file_statusaSEOS0_ written)
       (let [g (fnd x)] (when (and (:defaulted g) (not (:ool-defaulted g)) (or (copy-assign? g id) (move-assign? g id)))
                        (upd-fn! x assoc :trivial (if (move-assign? g id) (massign-trivial? id) (trivial-assign? id))))))
+    ;; (cpp-implicit-three-1225: [class.virtual]/2, an implicit assignment operator overrides a base's virtual function of its name and
+    ;; parameter list, `virtual B &operator=(const D &)`, and is virtual then: the base's had been called. /16 (deleted or not alike),
+    ;; /4 and /8 are judged of it, and of a defaulted one the first)
+    (doseq [mid (when (seq bv) (:methods (abi/cls id)))
+            :let [f (fnd mid) implicit (and (:implicit f) (or (copy-assign? f id) (move-assign? f id)))]
+            :when (or implicit (and (:virtual f) (:defaulted f) (= "operator=" (:name f))))
+            :let [gs (map fnd (overridden f))]
+            :when (seq gs)]
+      (when implicit
+        (upd-fn! mid assoc :virtual true)
+        (abi/update-cls! id update :virtuals (fnil conj []) mid))
+      (let [del (gone? f)
+            covariant? (fn [g] (let [r (abi/unq (:ret (:ty g))) k (when (= :ref (:k r)) (class-id (abi/unq (:to r))))] (and k (or (= k id) (abi/derived-from? id k)))))
+            why (some (fn [g] (cond (not= del (gone? g)) (str (if del "deleted" "non-deleted") " function '" (:name c) "::operator=' overriding " (if del "non-deleted" "deleted") " function")
+                                    (and implicit (:cx-final g)) (str "virtual function '" (:name c) "::operator=' overriding final function")
+                                    (and implicit (not (covariant? g))) (str "conflicting return type specified for '" (:name c) "::operator='")))
+                      gs)]
+        (when (and del (not (checking?))) (upd-fn! mid assoc :deleted true))
+        (when why
+          (if (checking?)
+            (when-let [cn (and *on-refusal* (if implicit (:cx-node c) (:node f)))]
+              (when-not (header-node? cn) (*on-refusal* (ex-info (str "codegen: " why) {:codegen/refused :virtual :cx/node cn}) cn)))
+            (fail :virtual why)))))
     (abi/update-cls! id assoc :user-ctor (boolean (seq (filter #(not (:implicit (fnd %))) (:ctors (abi/cls id)))))
                      :user-dtor (boolean (let [d (:dtor (abi/cls id))] (and d (not (:implicit (fnd d))))))
                      ;; (what makes the class no POD for abi's layout: a constructor declared, a template's or a defaulted one too, and a
@@ -8664,11 +8700,14 @@
     (when (abi/dynamic? id)
       (let [pb (abi/primary-base id)
             inherited (if pb (:vtable (abi/cls (:cls pb))) [])
-            mine (map fnd (:virtuals (abi/cls id)))
+            ;; (cpp-implicit-three-1225: in the order of their declaration, an overrider written without `virtual` too, then the implicit
+            ;; ones, the copy assignment, the move assignment, the destructor: the Itanium C++ ABI 2.5.2, clang's order)
+            at (zipmap (:methods (abi/cls id)) (range))
+            mine (sort-by (fn [f] [(cond (not (:implicit f)) 0 (copy-assign? f id) 1 (move-assign? f id) 2 :else 3) (at (:id f) -1)]) (map fnd (:virtuals (abi/cls id))))
             overrides? (fn [f slot] (let [g (fnd (:fn slot))]
                                       (and (= (:kind g) (:kind f))
                                            (or (= :dtor (:kind f))
-                                               (and (= (:name g) (:name f)) (same-vq? f g) (= (:cq g) (:cq f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))))
+                                               (and (= (:name g) (:name f)) (same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f))) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))))
             ;; a covariant return that needs an adjustment (the base's offset is not 0 or is virtual) does not reuse the slot
             ;; of the nearest overridden function: the overrider gets a slot of its own and the old slot holds a thunk
             ;; (clang's AddMethods, ComputeReturnAdjustmentBaseOffset)
@@ -25674,7 +25713,8 @@
                          (*on-refusal* (ex-info "codegen: cannot throw expression of a variably modified type" {:codegen/refused :vla-type :cx/node k}) k))
                        ;; (queue 463, the checker: the exception object's destructor potentially invoked, [except.throw]/5)
                        ;; (queue 509, the checker: an implicitly movable entity's implicit move, [class.copy.elision]/3)
-                       (let [i (if (and (checking?) (abi/class? (abi/unq (:ty e))) (cx-movable-var ctx e))
+                       ;; (cpp-implicit-three-1225: the code generator's too: `throw h;` had copied, and a move-only h was refused)
+                       (let [i (if (and (abi/class? (abi/unq (:ty e))) (cx-movable-var ctx e))
                                  (cx-implicit-move-init t e ctx)
                                  (init-for t e ctx :copy))]
                          (cx-dtor-access! ctx t)
@@ -25701,7 +25741,7 @@
                 nil)
           v (when vid (var* vid))
           vt (:ty v)]
-      (if (and v (#{:local :param} (:storage v)) (not (:static v)) (not (:v (abi/unq (abi/non-ref vt))))
+      (if (and v (#{:local :param} (:storage v)) (not (:static v)) (not (:v (abi/non-ref vt)))
                (or (and (= :var (:op a)) (not (abi/ref? vt)))
                    (and (= :deref (:op a)) (= :rref (:k vt)) (not (abi/fn? (:to vt))))))
         (assoc a :cat :xv)
@@ -25719,7 +25759,7 @@
 ;; that is not an rvalue reference at all, cpp23/elision2.C's twelve); from C++23 (P2266) it is an xvalue alone.)
 
 (defn- cx-movable-var
-  "Queue 509 (the checker): the id of the implicitly movable entity the typed operand `a` of a throw-expression names (the
+  "Queue 509 (the checker; the code generator too since cpp-implicit-three-1225): the id of the implicitly movable entity the typed operand `a` of a throw-expression names (the
   expression context `ctx`), or nil."
   [ctx a]
   (let [y (long *cxx-year*)
@@ -25739,7 +25779,8 @@
                    ;; decltype(throw x, true){}`)
                    ;; (a default argument's parameters, cx-default-args!'s, belong to no function record)
                    (and *cx-uneval-operand* (nil? (:fn-id ctx)) (or (some? (:fn v)) (= :param (:storage v)))))
-               (not (:static v)) (not (:v (abi/unq (abi/non-ref vt))))
+               ;; (cpp-implicit-three-1225: volatile, which abi/unq had taken off before it was asked)
+               (not (:static v)) (not (:v (abi/non-ref vt)))
                (or (and (= :var (:op a)) (not (abi/ref? vt)))
                    (and (= :deref (:op a)) (= :rref (:k vt)) (not (abi/fn? (:to vt)))))
                (if (>= y 20)
@@ -25749,8 +25790,8 @@
       vid)))
 
 (defn- cx-implicit-move-init
-  "Queue 509 (the checker): the copy-initialization of an object of type `t` from the typed operand `a` naming an
-  implicitly movable entity (see above), as [class.copy.elision]/3 makes it by the standard's year."
+  "Queue 509: the copy-initialization of an object of type `t` from the typed operand `a` naming an implicitly movable entity (see
+  above), as [class.copy.elision]/3 makes it by the standard's year and GCC chooses; the code generator's too since cpp-implicit-three-1225."
   [t a ctx]
   (let [y (long *cxx-year*)
         axv (assoc a :cat :xv)
@@ -25764,7 +25805,11 @@
                               (boolean (and p (= :rref (:k p)) (or (>= y 20) (and sid (= sid (class-id (:to p)))))))))
             ;; (the first overload resolution's choice among the constructors: :lv when it chose one that takes no rvalue
             ;; reference, :rv when it did, or a deleted one that does is chosen, nil when it failed or was not done)
-            pre (when (seq cands)
+            ;; (the code generator: or a constructor template's specialization that takes one)
+            tmpl (when id (template-for :ctor id (abi/unq (:ty a)) :xv))
+            pre (cond
+                  (integer? tmpl) (if (rref? tmpl) :rv :lv)
+                  (seq cands)
                   (try (if (rref? (resolve-overload cands [axv] nil)) :rv :lv)
                        (catch arbace.lang.ExceptionInfo x
                          (when (re-find #"call to a deleted function" (str (.getMessage x)))
@@ -26013,7 +26058,7 @@
             ;; error_mark_node: template/error1.C's `make_pair(fps)`, no deduction from it)
             (and (checking?) (true? bad-inc)) (assoc :cx-erroneous true)
             ;; (queue 509: the innermost try-block it is declared in, for cx-movable-var)
-            (and (checking?) (:cx-try ctx)) (assoc :cx-try (:cx-try ctx))
+            (:cx-try ctx) (assoc :cx-try (:cx-try ctx))
             (and (checking?) (:constexpr n)) (assoc :cx-constexpr true :cx-range (:range n) :cx-init-range (:range (init-kid n)))
             ;; (cpp-silent-1224: GNU's cleanup(f) on an automatic variable, f called with its address when its scope is left -- the
             ;; code generator's cleanup, as clang's CodeGenFunction::EmitAutoVarCleanups; before, the checker's alone and no call made)
@@ -27248,14 +27293,14 @@
                              ;; too, a returned local of class type an rvalue first: <bits/fs_path.h>'s auto path::_S_convert's
                              ;; `return __str;` of its std::string, clang's move constructor, a copy before)
                              (let [a (if (and (not (checking?)) (= :var (:op pre)) (not (abi/ref? rt)) (abi/class? (abi/unq rt))
-                                              (#{:local :param} (:storage (var* (:id pre)))) (abi/class? (abi/unq (:ty pre))))
+                                              (#{:local :param} (:storage (var* (:id pre)))) (abi/class? (abi/unq (:ty pre))) (not (:v (:ty (var* (:id pre))))))
                                        (assoc pre :cat :xv)
                                        pre)]
                                {:s :return :init (init-for rt a ctx (if (= :init-list (:op a)) :list :copy))}))
                      (abi/void? rt) {:s :return :void-e (analyze ctx e)}
                      :else (let [a (analyze ctx e)
-                                 ;; [class.copy.elision]/3: a returned local is an rvalue first
-                                 a (if (and (= :var (:op a)) (#{:local :param} (:storage (var* (:id a)))) (abi/class? (abi/unq (:ty a))))
+                                 ;; [class.copy.elision]/3: a returned local is an rvalue first (a volatile one is copied; cpp-implicit-three-1225)
+                                 a (if (and (= :var (:op a)) (#{:local :param} (:storage (var* (:id a)))) (abi/class? (abi/unq (:ty a))) (not (:v (:ty (var* (:id a))))))
                                      (assoc a :cat :xv :nrvo-var (:id a)) a)
                                  a (p2266-xvalue a)]
                              {:s :return :init (if (and (checking?) (:nrvo-var a) (< (long *cxx-year*) 23))
@@ -27466,7 +27511,7 @@
                        (cond
                          (nil? x) {:s :co-return :call (coro-promise-call ctx "return_void" [])}
                          (abi/void? (:ty x)) {:s :co-return :pre x :call (coro-promise-call ctx "return_void" [])}
-                         :else (let [x (if (and (= :var (:op x)) (#{:local :param} (:storage (var* (:id x)))) (abi/class? (abi/unq (:ty x))))
+                         :else (let [x (if (and (= :var (:op x)) (#{:local :param} (:storage (var* (:id x)))) (abi/class? (abi/unq (:ty x))) (not (:v (:ty (var* (:id x))))))
                                          (assoc x :cat :xv) x)]
                                  {:s :co-return :call (coro-promise-call ctx "return_value" [x])})))
                      (fail :stmt "statement " (:kind n) (when (:_why n) (str ", the parser could not read it: " (:_why n)))))
@@ -27549,7 +27594,7 @@
                          r))
     "CXXTryStmt" (let [[body & hs] (kids n)]
                    ;; (queue 509: the try-block's compound statement marked, cx-movable-var; its handlers are not in it)
-                   {:s :try :body (stmt (if (checking?) (assoc ctx :cx-try (Object.)) ctx) body)
+                   {:s :try :body (stmt (assoc ctx :cx-try (Object.)) body)
                     :handlers (vec (for [h hs]
                                      (let [c (block-ctx ctx)
                                            ks (kids h)
@@ -27593,7 +27638,7 @@
                                                                     (ex-info (.getMessage x) (assoc (ex-data x) :cx/node h))
                                                                     x))))]
                                            (enter! (:scope c) (:name vd) {:e :var :id id})
-                                           (when (checking?) (swap! *vars* assoc-in [id :cx-handler] true))
+                                           (swap! *vars* assoc-in [id :cx-handler] true)
                                            {:ty ct :var id :init init :body (stmt c b)})
                                          {:body (stmt c b)}))))})
     (if (or (str/ends-with? (str (:kind n)) "Expr") (str/ends-with? (str (:kind n)) "Operator") (str/ends-with? (str (:kind n)) "Literal"))

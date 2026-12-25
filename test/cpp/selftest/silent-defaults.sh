@@ -64,6 +64,9 @@
 # cpp-owed-4-1225: mutable-members (1 for the 7 written since), mutable-read, -copy, -part and -assert, refused; operand-enumerations (-ambiguous, refused);
 # constant-long-double, what follows one in a constant (6 bytes on before); constant-named-results, right before too.
 # And constant-extended-both, a static object's temporaries beside those of a constexpr function's references; friend-declared-late, a friend's declaration seen before its namespace's.
+# cpp-implicit-three-1225: throw-moves, -years, -17, -20 (g++'s output, clang++'s too at C++23), throw-parenthesized (clang++'s), what a throw's operand is
+# copied or moved by; virtual-implicit-assign, virtual-assign-* (refused), an implicit operator= over a virtual one; virtual-slots (clang++'s, the ABI's
+# order); defaulted-const-copy, a `const X &` copy defaulted where the implicit one takes `X &`.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

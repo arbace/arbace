@@ -230,6 +230,9 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | `"abc"_f` with a string literal operator template and an operator of (str, len) | the template, by [lex.ext]/5 and as clang++ 23; g++ 15.2 calls the operator of (str, len) | §51 | silent/udl-string-template | asked (to tell) |
 | `V v = r;`, by value from a function that gives a class derived from V | refused by name | §51 | none | asked (to tell) |
 | a cast to a base's reference where a converting constructor and a conversion function to a derived class both serve | g++'s: it chooses one; clang++ says ambiguous | §51 | none | built |
+| `throw (h);`, the operand in parentheses | moved, by [class.copy.elision]/3 and as clang++ 23; g++ 15.2 copies | §51 | silent/throw-parenthesized | built |
+| the vtable slot of an implicit `operator=` that overrides a function of a base other than the primary one | after the declared virtual functions, the ABI's order and clang++ 23's; g++ 15.2 puts it first | §51 | silent/virtual-slots | built |
+| an implicit `operator=` that may throw over a virtual one declared noexcept | **unchecked**: taken; both compilers refuse it ([except.spec]/8) | §51 | none | built |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.

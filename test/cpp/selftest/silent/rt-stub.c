@@ -14,7 +14,7 @@ void _ZSt9terminatev(void) { abort(); }
 void _ZSt10unexpectedv(void) { abort(); }
 void *__cxa_begin_catch(void *p) { abort(); }
 void __cxa_end_catch(void) { abort(); }
-void *__cxa_allocate_exception(unsigned long n) { abort(); }
+void *__cxa_allocate_exception(unsigned long n) { return malloc(n); } // (its constructor runs: throw-moves)
 void __cxa_throw(void *a, void *b, void (*c)(void *)) { abort(); }
 void *_ZTVSt13bad_exception[5];
 void *_ZTISt13bad_exception[3];

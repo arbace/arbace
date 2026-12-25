@@ -38201,6 +38201,18 @@ candidate: the class is copied and passed as its copy says. A move assignment is
 So is one for which a member's deleted constructor or assignment template is the better match, `template <class T> X(T &&) = delete;`: row
 silent/deleted-move-template.
 
+**What an implicit member overrides, a throw moves and a defaulted copy may take** (cpp-implicit-three-1225; built as recommended, not ruled by
+the user; the checker and the code generator). An implicit assignment operator overrides a base's virtual function of its name and parameter
+list, `virtual B &operator=(const D &)` or `(D &&)`, and is virtual ([class.virtual]/2): a call through the base had run the base's. One deleted over
+one that is not, or the reverse, and another return type are refused by both, a final one by the checker. New virtual functions take their slots in the order of their
+declaration, `virtual` written or not, the implicit ones after them: copy assignment, move assignment, destructor (the Itanium C++ ABI 2.5.2).
+`throw h;` of a local variable or a parameter whose scope does not extend beyond the innermost enclosing try block moves h ([class.copy.elision]/3),
+by the standard's year as g++ 15.2 reads it, one function for the checker and the code generator (cx-implicit-move-init); it had copied, and a move-only h was
+refused. A volatile one is copied, by a throw and by a return. `X(const X &) = default;` where the implicit copy would take `X &`, a member's copy taking `M &` alone, is
+deleted from C++20 ([dcl.fct.def.default]/2), the assignment too; it had copied the member of the const object. Before C++20 the checker refuses the
+declaration, the code generator its use. Rows silent/throw-moves, -years, -17, -20, throw-parenthesized, virtual-implicit-assign, virtual-assign-*,
+virtual-slots, defaulted-const-copy; checker-right/wrong/virtual-assign-*.
+
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,
 rounded to x87's 64 bits and then to the target's ([conv.double]), so <numbers>' `pi = pi_v<double>` is a constant; an
