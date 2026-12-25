@@ -210,6 +210,7 @@ chldInfo is the pending SIGCHLD's SigInfo.
     ^{:tag (chan bool) :doc "ioWake is told each host op's end that a thread waits for (awaitIO): the scheduler's wait ends (napTo).\n"} ioWake
     ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL and the children's ends (hostWake: ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag bool :doc "IntrIO says a machine's Wake is to end a host read or write that may block (opIO): a64i's, when a child's end has SIGCHLD's handler\nto run (emu's WakeOn; crt-sigchld-1225: a pipe's read its handler wrote to never returned).\n"} IntrIO
+    ^{:tag (func [] [bool]) :doc "Look is a machine's look at its own sources of signals while a host op waits (awaitIO; crt-dir-share-1225): a64i's timers,\nwhich it otherwise looks at every quantum of a running thread, so a timer's signal ended no host wait. True when a signal\nthe waiting thread does not block is now pending. Not nil also makes a host read or write that may block go on an op (opIO).\n"} Look
     ^{:tag (map int (* childProc))} procs
     ^{:tag (slice int) :doc "kids is procs's pids in the order they were made (child), as Linux's children list (wait-both-ended-run).\n"} kids
     ^{:tag (chan bool) :doc "reaped is closed when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (under endMu).\n"} reaped
@@ -1490,9 +1491,9 @@ before.
 (go/method opIO "opIO is whether a host read or write that may block goes on a goroutine of its own (an ioOp) while the thread waits
 interruptibly: with several threads, with a child alive and a handler of SIGCHLD, or with ITIMER_REAL armed (its signal then
 interrupts the wait: rv-crt-four-2's ctl-intr1 and
-fw-intr1, a write into a full pipe that alarm's handler interrupts), or when the machine asks it (IntrIO).
+fw-intr1, a write into a full pipe that alarm's handler interrupts), or when the machine asks it (IntrIO, Look).
 " ^bool [^{:tag (* Sys)} s]
-  (or (.threaded s) (not (.IsZero (.-itEnd s))) (and (> (len (.-procs s)) 0) (> (aget (aget (.-actions s) SIGCHLD) 0) 1)) (.-IntrIO s)))
+  (or (.threaded s) (not (.IsZero (.-itEnd s))) (and (> (len (.-procs s)) 0) (> (aget (aget (.-actions s) SIGCHLD) 0) 1)) (.-IntrIO s) (!= (.-Look s) nil)))
 
 
 (go/method mayBlock "mayBlock is whether a host read or write of the description may block (RV7, review 612 F1): its host file (a standard
@@ -1547,6 +1548,8 @@ on the same host object (ioTail), so the host sees them in the order the threads
                (set! (values (.-n op) (.-err op)) (.read of (.-buf op)))
                (> (.-total op) 0)
                (set! (values (.-n op) (.-err op)) (hostWriteGuard (.hostFile of) (.-buf op) (.-total op) (not (.nonblock of))))
+               (and (not (.nonblock of)) (!= (.-f of) nil) (== (.-wr of) nil)) ; a blocking description's own host file: the wait Go's poller's, which waitWrite's deadline ends (crt-dir-share-1225)
+               (set! (values (.-n op) (.-err op)) (hostWriteWait (.-f of) (.-buf op)))
                :else
                (set! (values (.-n op) (.-err op)) (.write of (.-buf op))))
 
@@ -1655,7 +1658,7 @@ a thread that computed beside it stood still).
           (return true))
         (default))
 
-      (when (and intr (or (.interrupted s) (.woke s)))
+      (when (and intr (or (.interrupted s) (.woke s) (and (!= (.-Look s) nil) ((.-Look s))))) ; a machine's timer too (crt-dir-share-1225)
         (return false))
 
       (.Yield s)

@@ -791,3 +791,49 @@ their own (MREMAP_DONTUNMAP), and that one made longer.
 
 (go/func hostDirSeek "hostDirSeek is the host's lseek of the directory f (crt-dir-share-1225): the position its getdents64 goes on from.\n" [^{:tag (* os/File)} f ^int64 off ^int whence] :results [int64 error]
   (syscall/Seek (hostFd f) off whence))
+
+(go/func pwritev2Nr "pwritev2Nr is the host's number of pwritev2 (asm-generic's 287, x86-64's 328), which TamaGo's syscall does not name; 0 where crt does not know it.\n" ^uintptr []
+  (switch runtime/GOARCH
+    (case ["amd64"] (return 328))
+    (case ["arm64" "riscv64" "loong64"] (return 287)))
+  0)
+
+(go/func hostWriteWait "hostWriteWait is a write of the whole of b to f's host description that waits on Go's poller and never in the host's kernel
+(crt-dir-share-1225): each host write pwritev2 with RWF_NOWAIT at the description's place, its EAGAIN a wait for room (RawConn's
+Write), so a write deadline (waitWrite's, at a signal of the program's) ends the wait even when the description is blocking, as it
+is once the program cleared O_NONBLOCK or a child started (hostNonblock: Go's Fd made the host file blocking for good, and the write
+waited in the kernel, where no signal reached it). Bytes moved before the deadline are its count, as pipe_write's partial count. A
+file the host cannot write that way (no FMODE_NOWAIT: EOPNOTSUPP) is written as before.
+" [^{:tag (* os/File)} f ^{:tag (slice byte)} b] :results [int error]
+  (let [nr (pwritev2Nr)
+        (values rc err) (.SyscallConn f)]
+    (when (or (== nr 0) (!= err nil) (== (len b) 0))
+      (return (.Write f b)))
+    (let [^int n 0
+          ^error werr nil
+          plain false
+          ^int64 here -1]
+      (when [e (.Write rc (fn ^bool [^uintptr fd]
+                            (while (< n (len b))
+                              (let [iov (lit syscall/Iovec :Base (addr (aget b n)))]
+                                (.SetLen iov (- (len b) n))
+                                (let [(values r _ en) (syscall/Syscall6 nr fd (conv uintptr (conv unsafe/Pointer (addr iov))) 1 (conv uintptr here) 0 8)] ; RWF_NOWAIT
+                                  (cond
+                                    (== en 0)
+                                    (set! n + (conv int r))
+                                    (== en syscall/EINTR)
+                                    (continue)
+                                    (== en syscall/EAGAIN)
+                                    (return false)
+                                    (== en syscall/EOPNOTSUPP)
+                                    (do (set! plain true)
+                                        (return true))
+                                    :else
+                                    (do (set! werr en)
+                                        (return true))))))
+                            true))] (!= e nil)
+        (return n e))
+      (when plain
+        (let [(values k e) (.Write f (subslice b n))]
+          (return (+ n k) e)))
+      (return n werr))))
