@@ -9818,8 +9818,8 @@ as a shim (build_ctor), instantiated where it is used. Ours had that shim for a 
 
 The judge: t53, fifteen checks, t56, eleven, t59, fourteen, t60, ten, and t62, fifteen, each check its own status; rustc 1.99.1's programs end in 0 (t53's at -O0 and at -O3).
 
-Refused by name although right: doc/core/LIMITS.md §4's row of function pointers (a1dc's programs). A static that reads another (`static X: &&i32 = &V;`) too. And an inline
-const in a generic function (acd00 and a1dc; older).
+Refused by name although right: doc/core/LIMITS.md §4's row of function pointers (a1dc's programs). A static that reads another and an inline const in a generic function
+were too, until rust-small-consts-1225 (below).
 
 Left: a run with rustc's record adds the constructors' shims, but neither follows the constants' pointers nor stops for one without a body.
 
@@ -9964,7 +9964,7 @@ and 15 adapters, option, result, pin, ops::arith and deref; 1,850 bodies) the ty
 core-check judges a module at a time, where the crate's own Iterator is a number and the one behind DoubleEndedIterator a path, so the bound's
 `Item = &mut T` is not found; no program has a trait under two names.
 Left: a method not found on a built-in type stops without rustc's code; `x *= y` of a u32 and a u8 is told once, E0308, where rustc adds E0277; and
-`unify` normalizes a projection before it compares, so a clause within two opaque types could lose its term there (by reading; no program showed it, and rust-leads-1225 has the answer).
+`unify` normalizes a projection before it compares, so a clause within two opaque types could lose its term there (by reading; three programs tried in rust-leads-1225 and none shows it, so it is left).
 
 ### Attributes, preludes and features (rust-leads-1225, 2026-12-25)
 
@@ -9991,3 +9991,69 @@ defines a stub that aborted in silence. It writes `rust: PATH has no body here` 
 symbol; status 134 as before (named-stubs; rf-stub-unnamed, t65 and t66). A module with a `write` of its own keeps the bare abort, since the stub
 would call that; so a module with a stub needs `write` beside `abort` at its link, which a freestanding program without a libc has not. A std program is
 refused at the link by the symbol, and the core's and the native emission write "was not emitted".
+
+### Written lifetimes, projections, binders of `fn` pointers (rust-regions-4-1225, 2026-12-25)
+
+After rust-let-types-1225, on which it is built. Of the wrong programs in dup/taken-loans.rs that are not a closure's, ten are refused with rustc 1.99.1's codes and
+moved to dup/regions-refused-9.rs; the right programs beside them are regions-accepted-13, -14, -16 and -17 and lifetimes-ordinary.rs. Each rule has its planted fault, seen by nll-check
+or, for the reader's, by dup/fault-ptr-names.rs.
+
+- *Lifetimes that a path, a cast or a struct's name writes.* typeck keeps what is written (user-path!, `:user-args`; the cast's and the struct's
+  `:decl-ty`), build carries it as metadata of the function's type and of the aggregate, and nll relates it to the arguments (`written`; rf-nll-path).
+- *A projection that must outlive a lifetime* (alias-short; rf-nll-alias-outlives): the three ways of rustc's alias_ty_must_outlive, the trait's bounds,
+  the function's own clauses, all that the arguments hold. It is silent where one of them is not known. A projection that holds a lifetime
+  (`T::G<'r>`) asks its arguments (rf-nll-alias-parts): judged afterwards like the others, `Box::new(t.g()) as Box<dyn Debug + 'a>` was refused though right.
+  What a type's fields imply counts, `struct Hd<'a, T: Mk> { x: &'a T::O }` in a signature (outlives-of; rf-nll-implied-alias, regions-accepted-17): abe5's
+  reading found those right programs refused.
+- *A `let`'s type and what its pattern matches* (rf-nll-ascribed; regions-refused-10, regions-accepted-15): the type of `let Some(x): Option<&'a str> = ..`, of a
+  struct's pattern and of `let _: &'static u8 = ..` was asked only through tuples. rustc ascribes it to the matched place, and so does build now.
+- *A `fn` pointer's `for<'x>`* (collect's `*ptr-names*`; rf-ptr-names): typeck's erasure had lost the mark, so a crate that writes one had none of its
+  pointers asked. A name is now a region of the binder as an elided one is, by its first use, so `for<'x> fn(&'x u8)` and `fn(&u8)` are one type, printed
+  `for<'a> fn(&'a u8)` as rustc prints it (it was `fn(&u8)`); an output that leaves out its lifetime has the inputs' only one. nll opens the wanted
+  type's binder with lifetimes that nothing is known of, and the given type's with free ones (rf-nll-higher): E0308 where one of the former must outlive another, 'static or
+  the function's own. Only a pointer or object within another's binder still turns the asking off (rf-nll-binders), and is still printed without the outer name.
+- *An object made its trait's supertrait's* has the arguments that the trait's clauses say (rf-nll-up-args).
+- *A type parameter's own clause* says what a call of it gives back (given-term; rf-nll-given-term), where exactly one clause is of that parameter.
+
+What an opaque type hides holds the lifetimes of a projection in it too, as rustc's FreeRegionsVisitor has it: before, one still written so said nothing, and `wrap(r.it())` returned as another opaque type ended its loan early (rf-nll-held-projection, planted the other way round now; regions-accepted-13's y2 and y3).
+
+A struct pattern's lifetimes are the pattern's own (`let P(r, _): P<'a> = x; r`: rustc reborrows `r` for `&'a str`, ours copied it), and a std type's fields have its lifetimes at the type's arguments (Cow's `&'a B` was the caller's `'a` when both had one name). Shown by std-rows' pats::e1 and e3, faults rf-pattern-regions and rf-std-field-regions; it was regions-accepted-15's a1, one loan too few.
+
+No unit of the library writes `for<'x> fn(..)` or `fn(&T) -> &T`, so the change of what is printed can touch no library MIR. A program of seven such types against
+rustc's MIR (`bin/rust-front mir-diff`): 15 of 19 bodies equal, 13 before; of the four, two are a binder within a binder, one a closure's argument reborrowed
+where rustc copies it, one a trait's default argument that rustc leaves out.
+
+DECISION, not ruled: one error a function is told, as before, where rustc may tell several. Left: LIMITS.md's row and SPEC.md §15.5's list.
+
+## As built: a static that reads another, an inline const of a generic function, a length by an item's `len()` (rust-small-consts-1225)
+
+Three right programs were refused by name in a run without a record, each for one missing case. Judged beside rustc 1.99.1's output: probes b220, b221 and b222, each with
+its fault planted (b220x, b221x, b222x).
+
+- **A static that reads another** (`static B: i32 = A[1];`; rf-static-read). The initializer's MIR reads `(*_1)[_2]` through a pointer whose relocation names the other static;
+  eval-promoted had no bytes for it. It now asks for that static's own value (`*static-read*`) and follows the place from there: fields, elements, a pointer that the
+  static holds (`S.len()` of a `&str`), a borrow into it (`&A[2]`). A static that needs itself has no value, so rustc's E0391 is refused by name (b223), and so is a read past
+  the end, E0080 (b224). A `static mut` is read as it was at the start, as rustc does: no initializer may write it. Still refused by name though right: a static that copies out of
+  another a pointer to a third (`static R: &i32 = &A[0]; static Q: &i32 = R;`), because that pointer's number is of the other's body.
+- **An inline const of a generic function** (`const { size_of::<T>() }`; rf-inline-generic). Its body was built, but was looked up by its text at the instance's arguments, which
+  no body has. The operand now carries its owner, its place there and the owner's arguments (`:own-inline`), mono substitutes them, and the body is evaluated at them. A closure's own
+  three parameters are no arguments. One that panics at an instance is refused by name (b227; rustc: E0080).
+- **A length by an item's `len()`** (`[u8; K.len()]`; rf-array-len): the written length of the constant's or static's array type, or the literal's count where the type is a slice's.
+  A length by a parameter's constant (`X::A.len()`, `Self::K.len()` in a generic impl) has none, as before (b225, b226; rustc refuses both).
+
+Left, refused by name: a function pointer as an inline const's value (`const { ip::<T> as fn(i32) -> i32 }`: "no body for ip::<u64>, which a constant points to", LIMITS.md's row of
+function pointers); a static read through a cast of an atomic's address, since `AtomicI32::new(3)` has no body here (the row of core's const functions); `const W: usize = { let c = |x: i32| x; 2 };`
+as a length.
+
+The Mac's reading (20 programs, seven refused by name, three causes; rust-small-consts-2-1225):
+- **a length by a type's own constant**, `[0u8; K::C.len()]` (rf-array-len-assoc; b228): the constant of the one inherent impl that has it, of a type without parameters. A type that a
+  parameter is written in has none (`W::<N>::C.len()`, which rustc refuses; b232);
+- **a constant that reads a static**, `const C: usize = B + 1;` and `const { B }` in a generic function (rf-const-static; b229): the same reading as a static's, but only of one that cannot
+  change, since rustc refuses the others in a constant (E0080; rf-const-static-mut; b230). A constant and a static that need each other have no value (E0391; b231);
+- `static PART: &[i32] = A.split_at(1).1;` stays refused, and so does what reads it: `split_at` has no body here (LIMITS.md's row of core's const functions). No pointer to a third static.
+
+Left, refused by name though right, each run: a length by `<K as Tr>::C.len()`, `W::<2>::C.len()` and, within the impl, `Self::C.len()`; a constant that is a static's address
+(`const R: &i32 = &A;`).
+
+A projection that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: for<'x> Tr<'x>`) is refused since rust-regions-4-1225: regions-refused-11.rs.
+Where two returns differ, `if c { s } else { r }`, the code is E0515 where rustc says E0597.

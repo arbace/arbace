@@ -619,8 +619,12 @@
   [vid args]
   (if (string? vid)
     (let [a (get (:adts c/*si*) vid)
-          v (if a (first (:variants a)) (some #(when (= vid (:path %)) %) (:variants (get (:adts c/*si*) (c/path-parent vid)))))]
-      (vec (for [[n t] (:fields v)] [n (erase (c/subst (c/sty->ty t) (vec args)))])))
+          e (or a (get (:adts c/*si*) (c/path-parent vid)))
+          v (if a (first (:variants a)) (some #(when (= vid (:path %)) %) (:variants e)))
+          ;; (rust-regions-4-1225: the type's own lifetimes at ARGS too: Cow's `&'a B` was the caller's `'a` by its name)
+          own (when-not (= *fault* "rf-std-field-regions") (into {} (for [[i g] (map-indexed vector (:generics e)) :when (and (seq? g) (= 'lifetime (first g)) (c/region? (nth args i nil)))] [[:re-bound (second g)] (nth args i)])))
+          at (fn at [t] (cond (contains? own t) (own t) (vector? t) (mapv at t) (map? t) (into {} (for [[k x] t] [k (at x)])) :else t))]
+      (vec (for [[n t] (:fields v)] [n (erase (c/subst (let [t (c/sty->ty t)] (if (seq own) (at t) t)) (vec args)))])))
   (let [fs (filter #(and (= vid (:parent %)) (= "Field" (:kind %))) (c/defs))]
     (vec (for [f fs] [(second (:data f)) (erase (c/subst (c/type-of (:id f)) (vec args)))])))))
 
@@ -3169,6 +3173,19 @@
                         (binding [c/*in-value* false] (c/print-ty cself)) ">")))
                "), max_universe: U0, var_kinds: [" (str/join ", " @kinds) "] }"))))))
 
+(defn- lifetimes? "Whether the written X names a lifetime, 'static or another" [x]
+  (boolean (some #(or (= [:re-static] %) (and (c/region? %) (not= :inner (nth % 2 nil)) (some (fn [n] (and (string? n) (not= "'_" n))) %))) (tree-seq coll? (fn [y] (if (map? y) (vals y) (seq y))) x))))
+
+(defn- user-path!
+  "canonical-user-ty of the path E; and what E writes, where that names a lifetime (rust-regions-4-1225: `Vec::<&'static i32>::from([x])`), is kept for
+  the lifetimes' check: {:args ARGS :self [IMPL TYPE]}"
+  [e def args self & more]
+  (when (and *extra* *refuse-calls*)
+    (let [at (fn at [t] (cond (tvar? t) (let [x (shallow t)] (if (tvar? x) x (at x))) (map? t) (into {} (for [[k v] t] [k (at v)])) (vector? t) (mapv at t) :else t))   ; (a turbofish's are the variables', bound to them)
+          args (mapv at args) self (when self [(first self) (at (second self))])]
+      (when (or (lifetimes? args) (lifetimes? (second self))) (note! e :user-args {:args args :self self}))))
+  (apply canonical-user-ty def args self more))
+
 (defn canonical-user-ty-of
   "RF10: a written type's user type annotation, `Ty(T)` with its inference variables and regions canonical"
   [t]
@@ -3801,6 +3818,27 @@
 (defn- dv! [b] (when *dv* (reset! *dv* (boolean b))))
 (defn- dv [] (boolean (some-> *dv* deref)))
 
+(defn- written-regions
+  "The type T of a body as it is written where it writes a lifetime, else nil (rust-let-types-1225)" [t]
+  (let [w (binding [c/*object-unwritten* [:re-erased]] (erase (c/lower-ty t)))]   ; (body-ty's objects have a region of their own, a written one's too)
+    (when (some #(or (= [:re-static] %) (and (c/region? %) (some string? %))) (tree-seq coll? seq w)) w)))
+
+(defn unbound
+  "T, a type of a value in a body, with a binder's region that inference left outside the binder (a closure's parameter's, in what a call of it is given) a
+  region as any other"
+  [x]
+  (cond (and (vector? x) (= :re-bound (first x)) (let [n (nth x 2 nil)] (or (number? n) (= :for n) (= :inner n)))) [:re-erased]
+        (map? x) (into {} (for [[a b] x] [a (unbound b)])) (not (vector? x)) x
+        (#{:fnptr :dyn} (first x)) (if (= :dyn (first x)) (into [:dyn (second x)] (map unbound) (drop 2 x)) x)
+        (= :closure (first x)) x :else (mapv unbound x)))   ; (a closure's signature has its own binder)
+
+(defn- of-binder
+  "The type T that a closure's place expects, its variables' values in it: none of those has a region of the binder around it (`m.and_then(|f| f(a))` of a
+  pointer `for<'x> fn(&'x u8) -> Option<&'x u8>`)"
+  [t]
+  (deep-normalize ((fn at [x] (cond (tvar? x) (if (= *fault* "rf-closure-var") x (let [y (deep-normalize x)] (if (tvar? y) y (unbound y))))
+                                    (map? x) (into {} (for [[k v] x] [k (at v)])) (vector? x) (mapv at x) :else x)) t)))
+
 (declare check-coroutine)
 (defn- check-closure [e expected]
   (if (:coroutine e) (check-coroutine e expected)
@@ -3815,6 +3853,12 @@
         ;; are), which erasure keeps: std's Context::with `|cx: &Context| -> R { .. }`, `for<'a> extern "rust-call"
         ;; fn((&'a Context,)) -> R` in its type. With one, the expected signature binds them, as before)
         binder (atom 0)
+        ;; (rust-closure-regions-1225: the deduced signature, whose binder's regions an annotated parameter's type leaves out)
+        _ (when (and ins *extra* *refuse-calls*) (note! e :closure-ins {:ins (vec ins) :out out}))
+        ;; (and its written types that write a lifetime, by the locals that have them in its body)
+        _ (when (and *extra* *refuse-calls*)
+            (when-let [ws (seq (for [[l t] (cons [0 (:output e)] (map-indexed (fn [i p] [(+ 2 (long i)) (:ty p)]) (:params e))) :when (and t (not= :infer (:kind t))) :let [w (written-regions t)] :when w] [l w]))]
+              (note! e :closure-decl (into {} ws))))
         ptys (vec (map-indexed (fn [i p] (if (and (:ty p) (not= :infer (:kind (:ty p))))
                                            (if ins
                                              (body-ty (:ty p))
@@ -4252,7 +4296,7 @@
                              (when (and *extra* @ac (not= :fndef (first t))) (note! e :named-const @ac))
                              (when (and *extra* (= :fndef (first t)))
                                (let [ip (impl-item-of (second t))]
-                                 (when-let [u (canonical-user-ty (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
+                                 (when-let [u (user-path! e (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
                              t))
           ;; a qualified path `<T as Trait>::item`: the trait's item with Self the type (its other arguments fresh)
           ;; (a name past the item, `<u8 as Has>::E::V`, `<T as Tr>::I::f`: looked up in the item's type)
@@ -4280,16 +4324,16 @@
                            (when *obligations* (swap! *obligations* conj [:trait [tr targs]]))
                            (cond (= "AssocFn" (str k)) (let [t [:fndef def (into targs (drop (count targs) (fresh-args def)))]]
                                                          ;; RF12: the path's user type annotation (instantiate_value_path: TypeOf(def, args))
-                                                         (when *extra* (when-let [u (canonical-user-ty def (nth t 2) nil)] (note! e :user-ty u)))
+                                                         (when *extra* (when-let [u (user-path! e def (nth t 2) nil)] (note! e :user-ty u)))
                                                          t)
                                  (and (str/starts-with? (str k) "AssocConst") (number? def))
                                  (do (when *extra* (note! e :named-const [def targs])
-                                       (when-let [u (canonical-user-ty def targs nil)] (note! e :user-ty u)))
+                                       (when-let [u (user-path! e def targs nil)] (note! e :user-ty u)))
                                      (erase (c/subst (c/type-of def) targs)))
                                  ;; RF12: std's trait's constant (`<T as SizedTypeProperties>::ALIGN`), its type from core's own interface
                                  (and (str/starts-with? (str k) "AssocConst") (get (:consts c/*si*) def))
                                  (do (when *extra* (note! e :named-const [def targs])
-                                       (when-let [u (canonical-user-ty def targs nil)] (note! e :user-ty u)))
+                                       (when-let [u (user-path! e def targs nil)] (note! e :user-ty u)))
                                      (erase (c/subst (c/sty->ty (:ty (get (:consts c/*si*) def))) targs)))
                                  :else nil)))
                        ;; RF12: `<dyn Any + Send>::is::<T>` (no trait): the type's associated function, as a type-relative
@@ -4309,7 +4353,7 @@
                            (let [t (apply-turbofish {:kind :path :path {:segs segs}} t)]
                              (when (and *extra* (= :fndef (first t)))
                                (let [ip (impl-item-of (second t))]
-                                 (when-let [u (canonical-user-ty (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
+                                 (when-let [u (user-path! e (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
                              t))))
                        [:unknown])))
           :path (do (doseq [seg (:segs (:path e)) a (:args (:args seg)) :when (and (map? (:const a)) (not (:node a)))] (anon-const! (:const a) true))
@@ -4329,16 +4373,16 @@
                         (when (and *extra* @*assoc-const*) (note! e :named-const @*assoc-const*)
                           ;; RF13c: a trait's constant through a type-relative path: TypeOf(<T as Trait>::C)
                           (when (= :trait (nth @*assoc-const* 2 nil))
-                            (let [[d args] @*assoc-const*] (when-let [u (canonical-user-ty d args nil)] (note! e :user-ty u)))))
+                            (let [[d args] @*assoc-const*] (when-let [u (user-path! e d args nil)] (note! e :user-ty u)))))
                         ;; RF13d: `Self` as a unit struct's value (SelfCtor): TypeOf(the struct, the self type's arguments)
                         (when (and *extra* (= :adt (first t)) (= :self-alias (first (c/res-def (:path e)))))
-                          (when-let [u (canonical-user-ty (second t) (nth t 2) nil)] (note! e :user-ty u)))
+                          (when-let [u (user-path! e (second t) (nth t 2) nil)] (note! e :user-ty u)))
                         ;; RF10: the path's user type annotation (instantiate_value_path)
                         (when (and *extra* (#{:fndef} (first t)))
                           (let [[_ d args] t
                                 ip (impl-item-of d)
                                 self (when (and ip @*user-self*) [ip @*user-self*])]
-                            (when-let [u (canonical-user-ty d (cond self (user-impl-args ip args) @*user-args* @*user-args* :else args) self)] (note! e :user-ty u))))
+                            (when-let [u (user-path! e d (cond self (user-impl-args ip args) @*user-args* @*user-args* :else args) self)] (note! e :user-ty u))))
                         t)))
           :call (check-call e expected)
           :method (let [rt (check-expr (:receiver e) nil)
@@ -4383,7 +4427,7 @@
                                       ;; (the written arguments at their parameters' places, every other one fresh)
                                       uargs (reduce (fn [v [i w]] (if (< i (count v)) (assoc v i w) v)) fresh-parent (map vector idxs written))]
                                   ;; (instantiate_method_args writes it whenever it is not the identity)
-                                  (when-let [u (canonical-user-ty def uargs nil true)] (note! e :user-ty u))))
+                                  (when-let [u (user-path! e def uargs nil true)] (note! e :user-ty u))))
                               (doseq [[v a] (map vector own written)] (unify v a))))
                           (check-args! (map vector (:args e) (concat (rest (:inputs sig)) (repeat nil))))
                           (:output sig))
@@ -4464,6 +4508,7 @@
                                                                     (vector? x) (boolean (some #(cond (vector? %) (free? %) (map? %) (some free? (vals %)) :else false) x))
                                                                     :else false))]
                                              (free? t)))
+                          (when *refuse-calls* (when-let [w (written-regions (:ty e))] (note! e :decl-ty w)))   ; (as a `let`'s: rust-regions-4-1225; an object's too, which body-ty leaves out)
                           (note! e :cast-user-ty (canonical-user-ty-of t)))
                       _ (doseq [l (ty-consts (:ty e))] (anon-const! l true))
                       x (check-expr (:expr e) (when (castable-lit? (:expr e)) t))]
@@ -4677,9 +4722,13 @@
                               (when (and (vector? ex) (= :adt (first ex)) (vector? t) (= :adt (first t)) (= (second ex) (second t)))
                                 (let [sn (snapshot)] (when-not (try-unify t ex) (rollback! sn)))))
                           _ (when (and (= :adt (first t)) (number? (second t))) (register-obligations! (second t) (nth t 2)))]
+                      ;; (rust-regions-4-1225: `R::<'a> { x }`)
+                      (when (and *extra* *refuse-calls* (some (fn [s] (some :lifetime (:args (:args s)))) (:segs (:path e))))
+                        (let [w (try (erase (c/lower-ty {:kind :path :path (:path e)})) (catch Exception _ nil))]
+                          (when (and (= :adt (first w)) (= (second w) (second t)) (lifetimes? w)) (note! e :decl-ty w))))
                       ;; RF13d: `Self { .. }` (check_struct_path's user type): TypeOf(the struct, the self type's arguments)
                       (when (and *extra* (not (:lang (:path e))) (= :self-alias (first (c/res-def (:path e)))))
-                        (when-let [u (canonical-user-ty (second t) (nth t 2) nil)] (note! e :user-ty u)))
+                        (when-let [u (user-path! e (second t) (nth t 2) nil)] (note! e :user-ty u)))
                       (doseq [f (:fields e)]
                         (let [fty (get fs (:ident f))
                               x (check-expr (:expr f) fty)]
@@ -4721,6 +4770,8 @@
                decl (when (:ty s) (body-ty (:ty s)))
                ;; RF10: the let's user type annotation, `Ty(T)` canonicalized before any unification
                _ (when (and decl *extra*) (note! s :user-ty-text (canonical-user-ty-of decl)))
+               ;; (rust-let-types-1225: and the type itself where it writes a lifetime, for the lifetimes' check)
+               _ (when-let [w (when (and decl *extra* *refuse-calls*) (written-regions (:ty s)))] (note! s :decl-ty w))
                ;; check_decl_initializer: the initializer coerced to the local's type (a fresh variable without a type
                ;; annotation, which a block initializer takes as its coercion target)
                t (if-let [init (:init s)]
@@ -4916,7 +4967,8 @@
                           (str/starts-with? (str k) "Ctor") (if (:variant d) (:variant d) (or (:adt d) id))
                           :else id)
                 adt (or (:adt (c/def-of vid)) vid)
-                args (if (and (= :adt (first ex)) (= adt (second ex))) (nth ex 2) (let [a (fresh-args adt)] (unify ex [:adt adt a]) a))
+                ;; (rust-regions-4-1225: its lifetimes the pattern's own: `let P(r): P<'a> = ..; r` is reborrowed for `&'a str`)
+                args (if (and (= :adt (first ex)) (= adt (second ex))) (if (= *fault* "rf-pattern-regions") (nth ex 2) (mapv #(if (c/region? %) [:re-erased] %) (nth ex 2))) (let [a (fresh-args adt)] (unify ex [:adt adt a]) a))
                 ;; queue 600 H4: the path's written type arguments (`let Foo::<i32>(a, b) = Default::default()`, issue-22546.rs)
                 _ (when-not at (unify-written-args! (:path p) adt args))
                 fs (adt-fields vid args)]
@@ -5162,6 +5214,10 @@
           (swap! *extra* (fn [m] (into {} (for [[id x] m]
                                             [id (cond-> x
                                                   (:ty x) (update :ty rt)
+                                                  (:decl-ty x) (update :decl-ty deep-normalize)
+                                                  (:user-args x) (update :ty #(if (vector? %) (vary-meta % assoc :user (let [{:keys [args self]} (:user-args x)] {:args (mapv deep-normalize args) :self (when self [(first self) (deep-normalize (second self))])})) %))
+                                                  (:closure-decl x) (update :closure-decl (fn [m] (into {} (for [[l t] m] [l (deep-normalize t)]))))
+                                                  (:closure-ins x) (update :closure-ins (fn [{:keys [ins out] :as m}] (assoc m :ins (mapv of-binder ins) :out (some-> out of-binder))))
                                                   ;; (queue 600g: a Deref's mutability, deref-mut!'s third element, kept; queue 600h:
                                                   ;; and a Borrow's two-phase mark, the adjustment's metadata)
                                                   (:adj x) (update :adj (fn [as] (mapv (fn [[k t & more :as a]] (with-meta (into [k (rt t)] more) (meta a))) as)))

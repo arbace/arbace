@@ -3924,7 +3924,8 @@ checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gc
 **Refused by name still**, each with its reason: `setjmp` and its kin (a Go function's frame cannot be entered again); a VLA's size
 of an unsigned name or of a call (the unit holds no operation for it); a pointer to a VLA declared by the program, a parameter
 `int a[n][m]` among them (its size is not carried); a VLA of an inner block a goto enters or leaves; a bit-field after a VLA member
-(ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; a
+(ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; one
+given by value to a variadic function (its caller printed `int64(nil)` until cgo-vla-arg-1225: test/c/run/vla-struct.c, in the sample); a
 `goto *` in a nested function to its parent's label; a nested constructor (above); `_Generic` (`core.generic`) and
 a `_Float16` value, not taken up here.
 
@@ -3938,7 +3939,7 @@ check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since i
 |---|---|---|
 | `cgo-nested-live.c` | 15 / 17 (`longjumps`, `jumped`: `setjmp`) | `nested-stale`, `nested-keep` |
 | `cgo-nested-out.c` | 16 / 16 | `exit-label`, `exit-mark`, `nested-first` |
-| `cgo-var-struct.c` | 11 / 11 | `var-offset`, `var-copy`, `vla-align` |
+| `cgo-var-struct.c` | 11 / 17 (cgo-vla-arg-1225: a structure of variable size given or taken by value, a member of an assignment's value) | `var-offset`, `var-copy`, `vla-align` |
 | `cgo-effects.c` | 38 / 38 | `const-effect` |
 | `cgo-frame-room.c` | 14 / 14 (§14.14: 9 / 10) | `vla-value`, `var-elem` |
 | `cgo-complex.c` | 32 / 32 | §14.14's four, `cx-real` |
@@ -5099,7 +5100,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   what an assignment, a borrow, a call's signature and its clauses say of them, by variance; a region is the points where a local that holds
   it is live, and those of the regions it outlives; a loan is in scope through its region's points until its place is assigned; an access that
   conflicts with one is E0499, E0500 to E0503, E0505, E0506, E0510, E0515, E0524, E0597, E0373, E0713 or E0716. **What is not known says nothing**: a type
-  no interface tells, a projection none of the impls gives, what a closure gives back, a lifetime written inside a body. A projection or an opaque
+  no interface tells, a projection none of the impls gives. A projection or an opaque
   type is live by its bounds: by nothing where one is `'static`. So a loan may be found shorter
   than rustc's, and a wrong program taken, but none longer, and no right program refused. Judged by rustc's own dump of its loans
   (`bin/rust-front nll-check`: the record is `-Zdump-mir=nll`'s of the pinned rustc; none may be longer, the shorter ones are named in
@@ -5107,26 +5108,35 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   *What a signature promises* (the same solve): the regions that a function's signature names, and what its clauses, its traits' and its types' implied
   bounds say of them; one that reaches another without a promise is E0621, E0521 or rustc's "lifetime may not live long enough" (no code), a type
   parameter that must outlive one is E0310, E0309 or E0311, and before edition 2024 a lifetime that an opaque type hides and its bounds do not name is
-  E0700. A signature that holds what is not known is not asked. A closure's own body is not asked.
+  E0700. A signature that holds what is not known is not asked.
+  *Closures* (rust-closure-regions-1225; the shape of rustc's ClosureRegionRequirements, no text copied): a closure's body is solved before the function that makes
+  it. Its regions are its own (its parameters', a new one at each call, and its own borrow's) or from outside (its result's and its captures' types, the function's lifetimes). What the body
+  asks between two from outside is asked where the closure is made; what it asks of its own that nothing from outside can answer for is its error (no code, or
+  E0521). So a call's result holds what the closure captured, and so does what an iterator over it gives, an `impl Fn() -> &'a str` that hides it and a `fn` pointer made of it. A closure whose signature typeck does not
+  tell surely, or whose type's text two closures share (a macro's), asks nothing.
   The bounds that std's types write (`Ref<'b, T: 'b>`) are a table, `nll/std-bounds`, since std's interface does not tell them; nll-check holds it to the pinned rust-src.
   *Trait objects and `fn` pointers* (rust-regions-3-1224): two objects of one trait have the same arguments and associated types (invariant), an object says them where
   its own trait is asked, and the impl by which a type becomes an object says them too; of two `fn` pointers the parameters outlive the other way, and a function
   made a pointer or given as an argument says its signature. What an iterator gives (`impl Iterator<Item = &'a str>`, `v.iter().map(String::as_str)`) has the
   lifetimes that the opaque type's bound, or the clause of the impl that alone gives the parameter, says. A binder's own regions are nobody's: they are opened afresh where the value is used, and ask nothing
-  where one is wanted. A written `for<'x>` of a pointer loses its mark in typeck's erasure, so a crate that writes one has none of its pointers' lifetimes asked.
+  where one is wanted. A pointer's written `for<'x>` is such a binder, and a result that leaves out its lifetime has the parameters' only one; a crate that
+  writes one of a pointer or an object within another's binder (`for<'x> fn(fn(&'x u8))`) has none of its pointers' lifetimes asked. Where a pointer is given
+  for one with a binder, each lifetime of that binder is some lifetime of which nothing is known: one that would have to outlive another, or 'static, is E0308.
+  *Written lifetimes, projections, supertraits* (rust-regions-4-1225): what a path, a cast or a struct's name writes (`Vec::<&'static i32>::from`, `x as &'static i32`,
+  `R::<'a> { x }`) is asked as a `let`'s type is. `T::O: 'a` holds by the trait's bounds on O, by what the signature says or implies, a type's fields too, or by all that T is; else E0309,
+  E0310 or E0311, "the associated type .. may not live long enough"; a projection that holds a lifetime, `T::G<'r>`, asks its arguments instead. An object made its
+  trait's supertrait's says that one's arguments; a type parameter's own clause says what a call of it gives back (`K: Fn(&u8) -> &u8`).
   What an impl's associated type asks (`type O = &'a X`: `X: 'a`) must come from the impl's clauses, its own, or what its header's types imply: E0309, E0310,
   E0491, E0478 (`nll/unpromised`, `dup/assoc-outlives.rs`); a header or a value with a projection is not asked.
   *The lifetimes' names* (rust-lifetime-names-1224, no region): one not declared or not to be named there (E0261, E0262, E0401, E0496, E0637, E0770), a binder's
   (E0316, E0581, E0582), one left out where none is lent (E0106, E0726), a path's and an impl's (E0107, E0207, E0794), an object's (E0226 to E0228); E0195.
   What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
-  **Left, each taken in silence unless it says otherwise**: *of the lifetimes, six kinds, so the check is not complete*: a loan that only a closure's result keeps, and what a
-  closure's own body asks (`dup/taken-loans.rs`: 14 functions that rustc refuses, all taken); a lifetime written inside a body (`let y: &'static i32 = x`,
-  a turbofish, a cast; the same file: 9 functions, all taken); a projection that must outlive a lifetime (`T::O: 'static`; 2),
-  or that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: Tr<'x>`), and
+  **Left, each taken in silence unless it says otherwise**: *of the lifetimes, some kinds, so the check is not complete*: a closure's tail given to a type known before (`Box::new(|| b)` as `Box<dyn Fn() -> &'a str>`: rustc borrows the variable `b`, typeck
+  here what it points to; `dup/taken-loans.rs`: 1 function, E0373); a projection
+  that has a bound and holds a lifetime, and
   what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
-  an object made one of its trait's supertrait, whose arguments are not followed (1); a `fn` pointer whose own `for<'x>` must hold, or gives a loan back (3);
-  the result of a type parameter's own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 1); that of a function given to a library's, whose signature lends
-  (`.map(first)`; 1). A coroutine's too. One that an alias among the parameters hides is not counted for the result's
+  an array of functions of one lifetime given where another is wanted (E0308 of `&[tr, |x| x]` for `&[fn(&'a str) -> &'a str]`);
+  a coroutine's. One that an alias among the parameters hides is not counted for the result's
   (`&Al<'_>`; E0106). A program that
   breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
   items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside

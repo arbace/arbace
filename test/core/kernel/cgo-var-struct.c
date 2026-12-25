@@ -2,6 +2,7 @@
    align-nest and 20041218-2), a program of bin/core-kernel cgo-sample: its run is gcc 15.2's (cgo-var-struct.gcc). The sizes and
    the offsets after the VLA are evaluated where the definition stands. The raiser's faults var-offset, var-copy and var-elem break
    it or cgo-frame-room.c (cgo-controls). */
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -81,6 +82,26 @@ static int empty(int n) {
   return s;
 }
 
+/* given by value to a variadic function (cgo-vla-arg-1225): an object, an assignment's value and a comma's, by the function's name and by
+   its address; each such function is left to cf2g, as the Go had int64(nil) for it. A member of an assignment's value. Not here: a
+   conditional's, on which gcc 15.2 itself stops (force_constant_size), and a statement expression's, a nested function's parameter and
+   its result, which ci refuses by name */
+static long taken(int n, int k, ...) {
+  struct { char c; int v[n]; short t; } s;
+  long r = 0;
+  va_list ap;
+  va_start(ap, k);
+  while (k--) { s = va_arg(ap, typeof(s)); r = r * 7 + s.c + s.v[0] * 3 + s.v[n - 1] * 5 + s.t; }
+  va_end(ap);
+  return r;
+}
+#define VAR(n) struct S { char c; int v[n]; short t; } a = {}, b = {}; a.c = 1; a.v[0] = 20; a.v[n - 1] = 300; a.t = 4000; b.c = 2; b.v[n - 1] = 7
+static long given(int n) { VAR(n); return taken(n, 2, a, b); }
+static long given_ptr(int n) { VAR(n); long (*f)(int, int, ...) = n ? taken : 0; return f(n, 2, b, a); }
+static long given_set(int n) { VAR(n); return taken(n, 1, b = a) + b.t; }
+static long given_comma(int n) { VAR(n); int k = 0; long r = taken(n, 1, (k++, a)); return r + k; }
+static long member(int n) { VAR(n); int i = (b = a).t; long r = i + (b = a).v[n - 1]; long c = (i++, b).c; return r + c + i; }
+
 /* objects only sizeof names */
 static long only_sized(void *x, int n) {
   struct s { char w[n]; } *p = x, a, e[n];
@@ -122,6 +143,8 @@ int main(void) {
   printf("passes %d\n", passes(6));
   printf("empty %d\n", empty(9));
   { char room[8]; printf("only sized %ld\n", only_sized(room, 7)); }
+  for (int n = 2; n < 6; n += 3)
+    printf("given %ld %ld %ld %ld, member %ld\n", given(n), given_ptr(n), given_set(n), given_comma(n), member(n));
   printf("aligned"); for (int n = 1; n < 80; n += 13) printf(" %d", aligned(n)); puts("");
   return 0;
 }

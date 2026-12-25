@@ -865,10 +865,10 @@
       ;; RF13c: ExprKind::ConstBlock: the inline const unevaluated at the parent's identity arguments
       ;; (`const any::type_name::<T>::{constant#0}`)
       :const-block (if-let [d *body-def*]
-                     (mk e :named-const ty :text (str (binding [c/*in-value* true c/*erased-regions* true]
-                                                        (c/print-def-path d (c/identity-args (c/generics-of d))))
-                                                      ;; (RF13e: an inline const's own, `f::<T>::{constant#0}::{constant#0}`)
-                                                      (apply str (map #(str "::{constant#" % "}") (or (:index-path e) [(:index e)])))))
+                     (let [suffix (apply str (map #(str "::{constant#" % "}") (or (:index-path e) [(:index e)]))) as (c/identity-args (c/generics-of d))]
+                       ;; (RF13e: an inline const's own, `f::<T>::{constant#0}::{constant#0}`)
+                       (mk e :named-const ty :text (str (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path d as)) suffix)
+                           :own-inline [d suffix (vec as)]))
                      (unsupported "an inline const outside a body"))
       :path (mirror-path e ty)
       ;; RF13e: thir cx's OffsetOf: a call of the offset_of intrinsic (`offset_of::<C>(variant, field)`, not from HIR, its
@@ -964,7 +964,7 @@
                     :else (mk e :cast ty :source (mirror-expr src)))]
               ;; RF12: a cast's user-provided type (ValueTypeAscription over the cast; RF13b: over a coercion cast's Use too)
               (if-let [u (:cast-user-ty (r-of e))]
-                (mk e :value-type-ascription ty :source c :user-ty u :uspan (:span (:ty e)))
+                (mk e :value-type-ascription ty :source c :user-ty u :decl (:decl-ty (r-of e)) :uspan (:span (:ty e)))
                 c))
       :drop-temps (mk e :use ty :source (mirror-expr (:expr e)))
       :field (let [bt (let [x (r-of (:expr e)) t (:ty x)] (reduce (fn [_ [_ tt]] tt) t (:adj x)))
@@ -1024,7 +1024,7 @@
                   (do (check-variadic-args! f (:args e))
                       (mk e :call ty :fun (mirror-expr f) :args (mapv mirror-expr (:args e)) :from-hir true :fn-span (:span e))))))
       :method (let [[def args] (or (:callee (r-of e)) (unsupported (str "a method call without its callee: " (:ident (:seg e)))))
-                    fty [:fndef def args]]
+                    fty (with-meta [:fndef def args] (select-keys (meta (:ty (r-of e))) [:user]))]
                 (mk e :call ty :fun {:k :zst-literal :ty fty :span (or (method-ident-span e) (:span e)) :tsi (:hir-id e) :user-ty (:user-ty (r-of e))}
                     :args (into [(mirror-expr (:receiver e))] (map mirror-expr (:args e))) :from-hir true
                     ;; RF11: hir::ExprKind::MethodCall's span, the method's name to the call's end (rustc_hir_typeck's fn_span):
@@ -1034,7 +1034,7 @@
       :struct (let [_ (unqualified! e)
                     [adt vi vid] (or (ctor-info (:path e)) (unsupported "a struct expression" (:path e)))]
                 (check-fields! e vid)
-                (mk e :adt ty :adt adt :variant vi :vid vid :base (some-> (:base e) mirror-expr) :user-ty (:user-ty (r-of e))
+                (mk e :adt ty :adt adt :variant vi :vid vid :base (some-> (:base e) mirror-expr) :user-ty (:user-ty (r-of e)) :decl (:decl-ty (r-of e))
                     :fields (mapv (fn [f] [(field-index vid (:ident f)) (mirror-expr (:expr f))]) (:fields e))))
       :block (if (:label e)
                ;; (queue 571: a labeled block's breaks target the block's own scope, its breakable region (rustc_resolve's
@@ -1182,7 +1182,8 @@
                                                                                     field-span-of-ty)
                                                                             (:fspan s))))]
                                      (if-let [u (:user-ty-text (r-of s))]
-                                       {:text (str "user_ty: " u ", span: " (span-text tsp) ", inferred_ty: "
+                                       {:decl (:decl-ty (r-of s))
+                                        :text (str "user_ty: " u ", span: " (span-text tsp) ", inferred_ty: "
                                                    (binding [c/*in-value* false] (c/print-ty (:ty (r-of (:pat s))))))}
                                        {:span tsp :ty (:ty (r-of (:pat s)))}))
                           :else els :hir-id (:hir-id s) :span (:span s)})
@@ -2013,7 +2014,7 @@
                    (:ty x) (list 'static-ptr id)])
     :named-const [:const (str "const " (or (:text x) (binding [c/*in-value* true c/*erased-regions* true] (c/print-def-path (:def x) (:args x))))) (:ty x)
                   ;; RF12-P6: the constant's definition and arguments kept (a native core body instantiated in a program's run)
-                  (with-meta (list 'unevaluated (str (or (:def x) (:text x))) [] nil) {:nc [(:def x) (vec (:args x))]})]
+                  (with-meta (list 'unevaluated (str (or (:def x) (:text x))) [] nil) (cond-> {:nc [(:def x) (vec (:args x))]} (:own-inline x) (assoc :own-inline (:own-inline x))))]
     :const-op (:c x)
     :const-param [:const (str "const " (:name x)) (:ty x) (list 'const-param (:index x) (:name x))]
     (unsupported "a constant" (:k x))))
@@ -2408,6 +2409,7 @@
     :value-type-ascription
     (let [[bb t] (as-temp bb (temporary-scope (:tsi x)) (:source x) mutability)
           i (count (:user-types (st)))]
+      (when (:decl x) (upd! assoc-in [:decl-tys t] (:decl x)))
       (upd! update :user-types (fnil conj []) {:text (str "user_ty: " (:user-ty x) ", span: " (span-text (:uspan x)) ", inferred_ty: " (binding [c/*in-value* false] (c/print-ty (:ty x))))})
       (push! bb (list 'raw (str "AscribeUserType(" (mir/place (place-form (place t))) ", o, UserTypeProjection { base: UserType(" i "), projs: [] })")))
       [bb (place t)])
@@ -2628,7 +2630,7 @@
     ;; (:agg: what the passes' reveal-consts writes the name again from, an opaque type among the arguments revealed)
     (with-meta (list 'adt nm kind (mapv (comp str first) (tc/all-fields-of-variant vid))
                      (binding [c/*in-value* false] (c/print-def-path adt [])) (:variant x) (mapv arg-form args))
-      {:agg [vid args]})))
+      (cond-> {:agg [vid args]} (:decl x) (assoc :user (:decl x))))))
 
 (defn agg-name "The text an aggregate of the variant or struct VID at ARGS is written with" [vid args] (binding [c/*in-value* true] (c/print-def-path vid args)))
 
@@ -2886,6 +2888,11 @@
               ;; declare_binding's user type projections: the let's annotation, at the binding's field projections
               (when-let [projs (and user-ty (binding-projs pattern p))]
                 (upd! assoc-in [:locals l :user-ty] [(str "UserTypeProjection { base: UserType(" user-ty "), projs: [" (str/join ", " projs) "] }")]))
+              ;; (rust-let-types-1225: and the type itself at them, where it writes a lifetime)
+              (when-let [t (when-let [t (and user-ty (:decl (nth (:user-types (st)) user-ty)))]
+                             (when-let [projs (and (= :no (:by-ref p)) (binding-projs pattern p))]
+                               (reduce (fn [t i] (when (= :tuple (first t)) (nth (second t) i nil))) t (map #(parse-long (re-find #"\d+" %)) projs))))]
+                (upd! assoc-in [:decl-tys l] t))
               ;; (rust-silent-5-1224: a destructuring assignment's own `lhs` has none, is_assign_desugar)
               (when-not (str/starts-with? (str (:name p)) "lhs%") (upd! update :debug conj {:name (:name p) :scope vis :value (place-form (place l))}))
               (upd! assoc-in [:var-indices (:var p)] l)
@@ -3420,6 +3427,8 @@
   ;; ascribe_types: a let's annotation pushed again, ascribed to the matched place before the bindings
   (when (and ascription (not (uncaptured? pb)))
     (let [i (count (:user-types (st)))]
+      ;; (rust-regions-4-1225: for the lifetimes' check, `let Some(x): Option<&'a str> = ..`, `let _: &'static str = ..`)
+      (when-let [t (:decl (nth (:user-types (st)) ascription))] (upd! update :ascribed (fnil conj []) [(place-form pb) t]))
       (upd! update :user-types conj (nth (:user-types (st)) ascription))
       (push! bb (list 'raw (str "AscribeUserType(" (mir/place (place-form pb)) ", +, UserTypeProjection { base: UserType(" i "), projs: [] })"))))))
 
@@ -4093,6 +4102,8 @@
   [d name kind n-args ret]
   (let [s (st)]
     {:name name :kind kind :args n-args :ret (ty-form ret) :local-tys (mapv :ty (:locals s))
+     :decl-tys (merge (:decl-tys s) (when (= "Closure" (:kind d)) (:closure-decl (r-of (:node d))))) :ascribed (:ascribed s)
+     :closure-ins (when (= "Closure" (:kind d)) (:closure-ins (r-of (:node d))))
      :def d
      :const-kind (cond (#{:const :anon-const} kind) :const (#{:static :static-mut} kind) :static
                        (and (map? (:node d)) (= :const (get-in (:node d) [:header :constness]))) :const-fn

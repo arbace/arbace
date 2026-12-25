@@ -34,20 +34,32 @@
    "rf-nll-opaque" "what an opaque type hides may hold any region" "rf-nll-late" "a signature's late-bound regions are one" "rf-nll-fields" "a borrow of a field is one of its base"
    "rf-nll-captured" "a closure's own borrow is a variable's"
    "rf-nll-object" "an object's lifetime in a field is invariant" "rf-nll-opaque-through" "an opaque type that another hides has its regions in the same order"
-   "rf-nll-opaque-held" "an opaque type within what another hides holds nothing there" "rf-nll-held-projection" "a projection left in an opaque type's arguments holds its own"
+   "rf-nll-opaque-held" "an opaque type within what another hides holds nothing there" "rf-nll-held-projection" "a projection that what an opaque type hides holds has no regions"
    "rf-nll-into-iter" "an opaque iterator's IntoIter has regions of its own"
    "rf-nll-clause-regions" "an opaque type's clauses count among its regions"
    "rf-nll-alias" "a projection's and an opaque type's bounds say nothing"
    "rf-nll-captures" "an opaque type holds no lifetime bound late"
+   "rf-nll-closure-given" "the function's clauses are not known within its closures"
+   "rf-nll-closure-live" "a closure outlives a region where its signature does" "rf-nll-unbound" "a binder's region that inference left in a local is nobody's" "rf-nll-closure-item" "what an iterator gives by a closure is not known" "rf-nll-closure-hidden" "an opaque type's bound says nothing of what a closure within it gives back"
+   "rf-nll-closure-sig" "a closure's parameters' own lifetimes come from outside" "rf-nll-closure-asks" "what a closure's body asks is not asked where it is made"
+   "rf-nll-closure-result" "a call of a closure says nothing of what it gives back" "rf-nll-closure-own" "a closure's body may ask of its own lifetimes what it likes"
+   "rf-nll-let" "a type that a `let` writes says nothing of its lifetimes"
+   "rf-nll-ascribed" "a type that a `let` writes says nothing of what a pattern matches"
+   "rf-nll-path" "a path's written arguments say nothing of their lifetimes" "rf-nll-alias-outlives" "a projection is not asked to outlive a region"
+   "rf-nll-implied-alias" "a type's fields say nothing of a projection"
+   "rf-nll-alias-parts" "a projection that holds a lifetime asks nothing of its arguments"
+   "rf-nll-up-args" "an object made its supertrait's says nothing of the trait's arguments" "rf-nll-higher" "a `fn` pointer's own lifetimes are nobody's"
+   "rf-nll-place-object" "an object's written bound is the lifetime of the reference to it"
+   "rf-nll-given-term" "what a type parameter's clause gives back says nothing"
    "rf-nll-inner" "a `fn` pointer's and an object's arguments say nothing" "rf-nll-std-bounds" "the bounds std's types write say nothing"
    "rf-nll-closure" "a closure's signature asks as what it captures does" "rf-nll-upcast" "an object made another one asks its trait's arguments too" "rf-nll-fnptr" "two `fn` pointers' lifetimes are not related" "rf-nll-fnptr-params" "a `fn` pointer's parameters outlive as its result does"
-   "rf-nll-binders" "a `fn` pointer of a crate that writes `for<'x>` ones asks as any other"
+   "rf-nll-binders" "a `fn` pointer of a crate that writes `for<'x> fn(fn(&'x u8))` asks as any other"
    "rf-nll-given" "a type parameter's own clause says nothing where its trait is asked"
    "rf-nll-callee" "a call of a trait's function says nothing of its trait"
    "rf-nll-callable" "a function that is an argument says nothing of its own signature"
    "rf-nll-inner-bound" "an object under a binder's reference has a bound of its own, one for all calls"
    "rf-nll-item" "an opaque type's bound says nothing of an associated type's regions"
-   "rf-nll-open" "an impl's parameter that only its clauses give has regions of its own"
+   "rf-nll-open-within" "a parameter that a clause has within a type stays open" "rf-nll-open" "an impl's parameter that only its clauses give has regions of its own"
    "rf-nll-reify" "a function made a pointer says nothing" "rf-nll-dyn-args" "two objects' arguments are not one"
    "rf-nll-dyn-goal" "an object says nothing of its own trait" "rf-nll-dyn-impl" "the impl by which a type becomes an object says nothing" "rf-nll-tail" "a struct's last field unsizes in both directions" "rf-nll-cells" "a cell coerces its pointer in both directions" "rf-nll-member" "an opaque type may hide any lifetime" "rf-nll-promised" "a trait's own clauses say nothing" "rf-nll-promises" "a signature's lifetimes are not asked" "rf-nll-known" "a function's own clauses say nothing" "rf-nll-implied" "a signature's types say nothing of its lifetimes"})
 (defn- f? [n] (= n tc/*fault*))
@@ -219,10 +231,12 @@
 (defn- ups-of "A numbered closure type's upvars' types, or nil" [t]
   (when (and (= :closure (first t)) (vector? (peek t)) (= :ups (first (peek t)))) (second (peek t))))
 
+(def ^:private ^:dynamic *aliases* "Whether a projection is one of a type's parts, which promises alone knows" false)
 (defn- free-parts "T's parts whose regions a clause `T: 'a` binds, a `fn` pointer's and a trait object's arguments too (their binders' regions have no name
   that a function gives, E0496): not a projection's nor an opaque type's, which their own bounds may prove" [t]
   (cond (map? t) (when-not (f? "rf-nll-inner") (mapcat free-parts (vals t)))
         (not (vector? t)) nil
+        (and *aliases* (= :proj (first t))) [t]
         (#{:proj :opaque :ext-opaque} (first t)) nil
         ;; (of a closure what it captures alone, not its signature; a function item's arguments do count)
         (and (= :closure (first t)) (not (f? "rf-nll-closure"))) (mapcat free-parts (ups-of t))
@@ -237,7 +251,8 @@
 
 (declare outlives-of promised)
 (defn- wf
-  "What T's being well formed says, (F PART REGION) for each part that outlives a region; OF an ADT's own pairs [[INDEX INDEX or :static] ..]"
+  "What T's being well formed says, (F PART REGION) for each part that outlives a region; OF an ADT's own pairs [[INDEX INDEX or :static] ..], the first a
+  projection of its parameters too, which *aliases* alone asks"
   [t of f]
   (cond
     (map? t) (when-not (f? "rf-nll-inner") (doseq [x (vals t)] (wf x of f)))
@@ -250,12 +265,13 @@
              (wf (second t) of f))
       :ref (do (doseq [p (free-parts (nth t 3))] (f p (second t))) (wf (nth t 3) of f))
       :adt (let [args (nth t 2)]
-             (doseq [[i j] (of (second t)) :when (not= :static i) :let [a (nth args i nil) b (if (= :static j) [:rv 0] (nth args j nil))] :when (and a b) p (free-parts a)] (f p b))
+             (doseq [[i j] (of (second t)) :when (and (not= :static i) (or *aliases* (number? i))) :let [a (if (number? i) (nth args i nil) (by-args i (names-of (second t)) args [:rv 0])) b (if (= :static j) [:rv 0] (nth args j nil))] :when (and a b) p (free-parts a)] (f p b))
              (doseq [a args] (wf a of f)))
       (doseq [x t] (wf x of f)))))
 
 (defn- outlives-of
-  "The pairs [I J] of the ADT D's parameters where the I-th outlives the J-th, a region, or 'static (J is :static): from its fields' types, to the fixpoint, and what it writes"
+  "The pairs [I J] of the ADT D's parameters where the I-th outlives the J-th, a region, or 'static (J is :static): from its fields' types, to the fixpoint, and what it writes.
+  I may be a projection of its parameters (`struct H<'a, T: Tr> { x: &'a T::O }`), not one of many levels, which a type that holds itself at its own would give for ever"
   [d]
   (of-adt :outlives d
     (fn []
@@ -264,13 +280,13 @@
                       (if (contains? seen a) (recur (pop todo) seen)
                           (let [fs (fields-of a)] (recur (into (pop todo) (when (vector? fs) (mapcat adts-in (apply concat fs)))) (conj seen a))))
                       seen))
-            index (fn [names x] (case (first x) (:param :re-early) (second x) :re-bound (get names (second x)) (:re-static :rv) :static nil))   ; (the one :rv here is wf's 'static)
+            index (fn [names x] (case (first x) (:param :re-early) (second x) :re-bound (get names (second x)) (:re-static :rv) :static :proj (when (> 24 (count (filter keyword? (tree-seq coll? seq x)))) x) nil))   ; (the one :rv here is wf's 'static)
             step (fn [m] (into {} (for [a reach :let [fs (fields-of a) names (names-of a) acc (atom (get m a #{}))
                                                       add (fn [p r] (let [i (index names p) j (index names r)] (when (and i j (not= i j)) (swap! acc conj [i j]))))]]
                                     (do (doseq [[t r] (explicit-outlives a) p (free-parts t)] (add p r))
                                         (when (vector? fs) (doseq [vf fs t vf] (wf t m add)))
                                         [a @acc]))))
-            m (loop [m {}] (let [n (step m)] (if (= n m) m (recur n))))]
+            m (binding [*aliases* (not (f? "rf-nll-implied-alias"))] (loop [m {}] (let [n (step m)] (if (= n m) m (recur n)))))]
         (when *decls* (swap! *decls* into (for [[a v] m] [[:outlives a] v])))
         (get m d)))))
 
@@ -325,6 +341,7 @@
         (not (vector? t)) t
         (or (= :rv (first t)) (c/region? t)) [:re-erased]
         (= :opaque (first t)) [:opaque (nth t 2) (bare (nth t 3))]
+        (ups-of t) (bare (pop t))
         :else (mapv bare t)))
 
 (defn- captured
@@ -339,13 +356,11 @@
 ;; A trait object's and a `fn` pointer's own binder: its regions, by their numbers (Fn sugar's) or their names, are no region of the body
 (defn- inner? [x] (and (vector? x) (= :re-bound (first x)) (let [n (nth x 2 nil)] (or (number? n) (= :for n) (= :inner n)))))
 (defn- has-inner? [t] (cond (inner? t) true (map? t) (some has-inner? (vals t)) (vector? t) (some has-inner? t) :else false))
-
 (defn- binders?
-  "Whether the crate writes a `fn` pointer with a `for<'x>` of its own: typeck's erasure takes the mark from it, so a local's `fn(&u8)` may be one, and no
-  pointer's lifetimes are asked in that crate (an elided one, `fn(&u8)`, and std's keep theirs)" []
+  "Whether the crate writes a `fn` pointer whose own `for<'x>` names a lifetime of a pointer or an object within it: that one has no mark (collect's
+  *ptr-names*), so a local's `fn(&u8)` may be one, and no pointer's lifetimes are asked in that crate" []
   (= :yes (of-adt :binders :crate
-            #(if (some (fn [d] (some (fn [x] (and (map? x) (= :fnptr (:kind x)) (seq (:bound-names x))))
-                                     (tree-seq coll? (fn [x] (if (map? x) (vals (dissoc x :span :attrs)) (seq x))) (:node d)))) (c/defs)) :yes :no))))
+            #(if (some (fn [d] (c/nested-ptr-name? (:node d))) (c/defs)) :yes :no))))
 
 (defn- elided "T, whose `fn` pointers' results that leave out a lifetime have the only one of their parameters" [t]
   (cond (map? t) (into {} (for [[a b] t] [a (elided b)]))
@@ -360,19 +375,22 @@
 (defn- under "The trait object or `fn` pointer T with G at its parts, its binder's regions left as they are" [t g]
   (let [go (fn go [x] (cond (map? x) (into {} (for [[a b] x] [a (go b)]))
                             (or (not (vector? x)) (empty? x) (inner? x)) x
-                            ;; (`Fn(&dyn Tr)`: the object's own bound is the reference's lifetime, the binder's; typeck's erasure leaves it out)
+                            ;; (`Fn(&dyn Tr)`: the object's own bound is the reference's lifetime, the binder's; typeck's erasure leaves it out, and one written, `&'x (dyn Tr + 'static)`)
                             (and (= :ref (first x)) (inner? (second x)) (= :dyn (first (nth x 3))) (= [:re-erased] (peek (nth x 3))) (not (f? "rf-nll-inner-bound")))
-                            (go (assoc x 3 (conj (pop (nth x 3)) (second x))))
+                            (go (assoc x 3 (conj (pop (nth x 3)) (conj (second x) :object))))
+                            (= :closure (first x)) (g x)   ; (what its signature's binder has is its own)
                             (and (keyword? (first x)) (has-inner? x)) (into [(first x)] (map go) (rest x))
                             (keyword? (first x)) (g x)
                             :else (mapv go x)))]
     (if (and (= :fnptr (first t)) (not (f? "rf-nll-binders")) (binders?)) t (into [(first t)] (map go) (rest t)))))
 
-(defn- opened "T, out of its binder, the binder's regions by G, one for each; an object's or a `fn` pointer's within T may have a binder of its own: left but an object's bound" [t g]
+(defn- opened "T, out of its binder, the binder's regions by G, one for each; an object's or a `fn` pointer's within T may have a binder of its own: left but an object's bound.
+  With G2 an object's bound that `under` supplied is by it, not known to be the reference's" [t g & [g2]]
   (let [m (atom {}) go (fn go [x] (cond (map? x) (into {} (for [[a b] x] [a (go b)]))
                                         (or (not (vector? x)) (= :fnptr (first x))) x
                                         (= :dyn (first x)) (conj (pop x) (go (peek x)))
-                                        (inner? x) (or (get @m x) (let [r (g)] (swap! m assoc x r) r))
+                                        (= :closure (first x)) (if (ups-of x) (conj (pop x) (go (peek x))) x)
+                                        (inner? x) (let [x2 (if (= :object (peek x)) (pop x) x)] (if (and g2 (not= x x2)) (g2) (or (get @m x2) (let [r (g)] (swap! m assoc x2 r) r))))
                                         :else (mapv go x)))]
     (go t)))
 
@@ -401,21 +419,20 @@
 (defn- impl-clauses "An impl's clauses as data, the crate's or std's" [ip]
   (if (number? ip) (c/explicit-clauses ip) (of-adt :impl-clauses ip #(vec (keep std-clause (:predicates (get (:impls c/*si*) ip)))))))
 
-(defn- opaques "The opaque types within T, the outermost, but none within a projection" [t]
+(defn- opaques "The opaque types and the projections within T, the outermost" [t]
   (cond (map? t) (mapcat opaques (vals t))
         (not (vector? t)) nil
-        (= :proj (first t)) (when (f? "rf-nll-held-projection") [t])
+        (= :proj (first t)) (when-not (f? "rf-nll-held-projection") [t])
         (#{:opaque :ext-opaque} (first t)) [t]
         :else (mapcat opaques t)))
 
 (defn- held-in
-  "The regions that T, an opaque type's arguments, holds but in a projection: one that is still written so may be a type without them, by a
-  clause or an impl that norm doesn't follow, and then it says nothing"
+  "The regions that T, an opaque type's arguments, holds, a projection's too (rustc's FreeRegionsVisitor)"
   [t]
   (cond (map? t) (mapcat held-in (vals t))
         (not (vector? t)) nil
         (= :rv (first t)) [(second t)]
-        (= :proj (first t)) (when (f? "rf-nll-held-projection") (regions-in t))
+        (= :proj (first t)) (when-not (f? "rf-nll-held-projection") (regions-in t))
         :else (mapcat held-in t)))
 
 (defn- alias-bounds
@@ -451,6 +468,8 @@
                              (some #{[:rv 0]} bs) nil
                              (= 1 (count bs)) [(second (first bs))]
                              :else (mapcat go (drop (if (= :opaque (first t)) 3 2) t)))))
+                   ;; (a closure outlives a region where what it captures does: `Box<dyn Fn(&'b str)>` of a closure that captures none is 'static)
+                   (and outlives? (= :closure (first t)) (not (f? "rf-nll-closure-live"))) (mapcat go (ups-of t))
                    :else (mapcat go t)))]
     (go t)))
 
@@ -496,10 +515,64 @@
 (defn- root-fn "The function a body is of or within, or nil" [body]
   (let [d (:def body)] (loop [d (if (map? d) (:id d) d)] (when (number? d) (if (#{"Fn" "AssocFn"} (:kind (c/def-of d))) d (recur (:parent (c/def-of d))))))))
 
-(defn- user-var? [body l] (boolean (some (fn [d] (and (map? d) (= (list 'place l) (:value d)))) (:debug body))))
+(def ^:dynamic *asked*
+  "An atom: what each closure's body told, {TEXT {:sig SIGNATURE, its binder's regions marked, :asks [[A B KIND] ..]}}, A outlives B, each [:static],
+  [:pos I], the I-th region of the closure's type, or [:name FORM], a lifetime of the function's; A may be a type parameter. nil: nothing is told" nil)
+(defn- asked [t] (when *asked* (get @*asked* (second t))))
+
+(defn- own-closure "The closure whose body this is, its def, or nil: a coroutine's is not asked" [body]
+  (let [d (:def body) d (if (map? d) (:id d) d) t (nth (:local-tys body) 1 nil) t (if (= :ref (first t)) (nth t 3) t)]
+    (when (and (number? d) (not (:const-kind body)) (not (:promoted body)) (= "Closure" (:kind (c/def-of d))) (= :closure (first t)) (map? (nth t 2 nil)) (nil? (:coroutine (nth t 2)))) d)))
+
+(defn- marked
+  "The closure's parameter's type P with its binder's regions as the signature that its place expects has them, E; [:unsure] where E's is of another form"
+  [p e]
+  (cond (and (vector? e) (= :re-bound (first e))) (if (= :inner (nth e 2 nil)) (if (c/region? p) e [:unsure]) (if (or (= :anon (nth e 2 nil)) (number? (nth e 2 nil)) (= :for (nth e 2 nil)) (and (string? (second e)) (= 2 (count e)))) p [:unsure]))
+        (and (map? p) (map? e)) (into {} (for [[a b] p] [a (marked b (get e a))]))
+        (and (vector? p) (= :closure (first p))) p
+        (and (vector? p) (vector? e) (= (count p) (count e)) (or (not (keyword? (first p))) (= (first p) (first e)))) (mapv marked p e)
+        :else p))
+
+(defn- closure-sig
+  "The signature of the closure's body BODY, its binder's regions `:inner` and the others erased, or nil where that is not known"
+  [body]
+  (let [t (nth (:local-tys body) 1) [_ _ sig] (if (= :ref (first t)) (nth t 3) t) {:keys [ins out]} (:closure-ins body)
+        ;; (a region that inference carried from a parameter into another's type or the result's is none of the binder's there)
+        sig {:inputs (if ins (mapv #(marked (tc/unbound %1) %2) (:inputs sig) (concat ins (repeat nil))) (vec (:inputs sig))) :output (marked (tc/unbound (:output sig)) out)}
+        sure? (fn sure? [x] (cond (map? x) (every? sure? (vals x)) (vector? x) (and (not= [:unsure] x) (every? sure? x)) :else true))
+        all (fn all [x] (cond (and (f? "rf-nll-closure-sig") (inner? x)) [:re-erased] (map? x) (into {} (for [[a b] x] [a (all b)])) (vector? x) (mapv all x) :else x))]
+    (when (sure? sig) (all sig))))
 
 (defn- closure-ups [body t]
   (or (:upvars (get (into {} (:root-closures body)) (second t))) (try (build/closure-upvar-tys t) (catch Throwable _ nil))))
+
+(defn- closure-own
+  "What `own` is for a function, for the closure D's BODY: its type's regions, the lifetimes of the function around it, and its own, which its
+  binder binds; :outer those that are not its own, :at what each of them is where the closure is made"
+  [body d {:keys [fresh num norm universal]}]
+  (when-let [sig (when (closure-ups body (let [t (nth (:local-tys body) 1)] (if (= :ref (first t)) (nth t 3) t))) (closure-sig body))]
+    (let [root (root-fn body) names (atom {}) order (atom []) outer (atom []) at (atom {0 [:static]})
+          new! (fn [] (let [v (fresh)] (swap! universal conj (second v)) (swap! order conj (second v)) v))
+          name! (fn [x] (when-not (get @names x) (let [v (new!)] (swap! names assoc x v) (swap! outer conj (second v)) (swap! at assoc (second v) [:name x]))))
+          t0 (nth (:local-tys body) 1) ref? (= :ref (first t0)) t (if ref? (nth t0 3) t0)
+          _ (when root (doseq [p (c/all-params (c/generics-of root)) :when (= :lifetime (:kind p))] (name! [:re-early (:index p) (:name p)])))
+          held (fn [x] (doseq [r (regions-in x) :when (not= 0 r)] (swap! universal conj r) (swap! order conj r) (swap! outer conj r)) x)
+          each (fn each [x] (cond (= [:re-static] x) [:rv 0] (c/region? x) (let [v (new!)] (swap! outer conj (second v)) v) (map? x) (into {} (for [[a b] x] [a (each b)]))
+                                  (not (vector? x)) x (#{:fnptr :dyn} (first x)) (under x each) (#{:opaque :ext-opaque :closure} (first x)) (held (num x)) :else (mapv each x)))
+          s (second (under [:sig sig] each)) ups (mapv each (closure-ups body t)) t [:closure (second t) s [:ups ups]]
+          _ (doseq [[i r] (map-indexed vector (regions-in t))] (swap! at #(if (contains? % r) % (assoc % r [:pos i]))))
+          _ (when root
+              (let [mine (into {} (map-indexed (fn [i p] [(:name p) i])) (:params (:generics (:node (c/def-of root))))) fs (c/fn-sig root)]
+                ;; (those with a name first, in the order in which they are declared)
+                (doseq [r (sort-by (fn [r] (if (string? (second r)) (get mine (second r)) (count mine)))
+                                   (distinct (filter (fn [r] (and (c/region? r) (not= [:re-static] r) (or (not (string? (second r))) (contains? mine (second r)))))
+                                                     (mapcat free-parts (conj (:inputs fs) (:output fs))))))] (name! r))))
+          s (opened s new!) env (new!)]   ; (the closure's own borrow has one even where it is taken by value)
+      {:def d :closure true :root root :sig s :marked sig :names names :order order :outer (set @outer) :at @at :text (second t) :env env :type t
+         :inst (fn inst [x] (cond (= [:re-static] x) [:rv 0] (c/region? x) (or (get @names x) x) (map? x) (into {} (for [[a b] x] [a (inst b)])) (vector? x) (mapv inst x) :else x))
+        :raw (conj (into [(if ref? [:ref env (nth t0 2) t] t)] (:inputs s)) (:output s))})))
+
+(defn- user-var? [body l] (boolean (some (fn [d] (and (map? d) (= (list 'place l) (:value d)))) (:debug body))))
 
 (defn- solver
   "BODY's regions, and what is known of them: {:locals [TYPE ..] :loans [..] :edges #{[A B] ..} (A outlives B) :universal #{R ..} ..}"
@@ -521,22 +594,34 @@
                     :else
                     (case (first t)
                       (:fnptr :dyn) (under t num)
-                      :closure (if (or (ups-of t) (c/lib-closure? t)) t (conj t [:ups (mapv num (closure-ups body t))]))
+                      :closure (if (or (ups-of t) (c/lib-closure? t)) t (conj (if-let [s (:sig (asked t))] (assoc t 2 (second (under [:sig s] num))) t) [:ups (mapv num (closure-ups body t))]))
                       (:opaque :ext-opaque) (hidden t num nil)
                       (if (keyword? (first t)) (into [(first t)] (map num) (rest t)) (mapv num t)))))
-        out! (fn [a b] (when (and (= :rv (first a)) (= :rv (first b)) (not= a b)) (let [e [(second a) (second b)]] (swap! edges conj e) (swap! cats #(if (contains? % e) % (assoc % e [(count %) @cat]))))))
-        same (atom nil) below (atom nil)   ; two types that are one, and one a subtype of the other: relate's own, :inv and :co
-        part! (fn [p r] (case (first p) :rv (out! p r) :param (when (= :rv (first r)) (swap! tests conj [p r])) nil))
+        ;; (the lifetimes that a `fn` pointer's type binds, seen from within: PLACES, each some lifetime that nothing is known of, and what is asked of them)
+        places (atom #{}) owed (atom #{}) quiet (fn [] [:rv (swap! n inc)]) place! (fn [] (let [r (swap! n inc)] (swap! places conj r) [:rv r]))
+        out! (fn [a b] (when (and (= :rv (first a)) (= :rv (first b)) (not= a b)) (let [e [(second a) (second b)]] (if (or (@places (first e)) (@places (second e))) (swap! owed conj e) (do (swap! edges conj e) (swap! cats #(if (contains? % e) % (assoc % e [(count %) @cat]))))))))
+        hidden-closure (atom nil) same (atom nil) below (atom nil)   ; two types that are one, and one a subtype of the other: relate's own, :inv and :co
+        parts (fn [t] (if (f? "rf-nll-alias-outlives") (free-parts t) (binding [*aliases* true] (doall (free-parts t)))))
+        ;; (a projection that holds a region and has no bound outlives by its arguments, which are then asked, `T::G<'r>: 'a`; with a bound it isn't asked)
+        part! (fn part! [p r]
+                (case (first p)
+                  :rv (out! p r) :param (when (= :rv (first r)) (swap! tests conj [p r]))
+                  :proj (cond (not= :rv (first r)) nil (empty? (regions-in p)) (swap! tests conj [p r])
+                              (and (not (f? "rf-nll-alias-parts")) (empty? (alias-bounds p clauses))) (doseq [q (parts (nth p 2))] (part! q r)))
+                  nil))
         ;; two objects of one trait: its arguments and its associated types' values are the same (relate's ExistentialPredicate, invariant)
         object (fn [a b]
                  (let [[{[ta as] :principal pa :projections} {[tb bs] :principal pb :projections}] [(second a) (second b)] terms (into {} (map (juxt first peek)) pb)]
                    (cond (f? "rf-nll-dyn-args") nil
                          (= ta tb) (do (doseq [[x y] (map vector as bs)] (@same x y)) (doseq [[ad _ x] pa :let [y (get terms ad)] :when y] (@same x y)))
-                         (or (seq (regions-in (second a))) (seq (regions-in (second b)))) (unknown! [:upcast ta tb]))))
+                         (or (seq (regions-in (second a))) (seq (regions-in (second b))))
+                         ;; (the supertrait's arguments as the trait's own say them, `dyn Su<E>` for `dyn Ev<E>` of `trait Su<E>: Ev<E>`)
+                         (let [up (distinct (for [c (when-not (f? "rf-nll-up-args") (promised [[:trait [ta (into [[:never]] as)]]])) :when (and (= :trait (first c)) (= tb (first (second c))))] (second (second c))))]
+                           (if (= 1 (count up)) (doseq [[x y] (map vector (rest (first up)) bs)] (@same x y)) (unknown! [:upcast ta tb]))))))
         ;; the `fn` pointer A for B: B's parameters outlive A's, A's result B's; A's own binder at regions of its own, B's are nobody's
         fnptr (fn [a b]
                 (when-not (f? "rf-nll-fnptr")
-                  (let [s (opened (second a) fresh) t (second b) sub @below]
+                  (let [s (opened (second a) (if (f? "rf-nll-higher") fresh quiet)) t (if (f? "rf-nll-higher") (second b) (opened (second b) place! (when-not (f? "rf-nll-place-object") quiet))) sub @below]
                     (doseq [[x y] (map vector (:inputs s) (:inputs t))] (if (f? "rf-nll-fnptr-params") (sub x y) (sub y x)))
                     (sub (:output s) (:output t)))))
         relate (fn relate [a b v]    ; A a subtype of B at the variance V
@@ -550,6 +635,9 @@
                        (doseq [p (when-not (f? "rf-nll-opaque") (free-parts h))]
                        (when (= :rv (first p)) (swap! shown conj [(second p) (nth b 2)]) (out! p [:rv hides]))
                        (doseq [c (second b) :when (= :type-outlives (first c))] (part! p (nth c 2))))
+                       (doseq [p (parts h) :when (= :proj (first p)) c (second b) :when (= :type-outlives (first c))] (part! p (nth c 2)))
+                      ;; (a closure gives back what the opaque type's bound says, `impl Fn() -> &'a str`)
+                      (when (and (= :closure (first h)) (:sig (asked h)) (not (f? "rf-nll-closure-hidden"))) (@hidden-closure h (nth b 2)))
                       ;; (an opaque type within it: whatever that holds is hidden here too, and it outlives by its own bounds)
                       (doseq [x (when-not (f? "rf-nll-opaque-held") (opaques h))]
                         (doseq [n (mapcat held-in (drop (if (= :opaque (first x)) 3 2) x))] (swap! shown conj [n (nth b 2)]) (out! [:rv n] [:rv hides]))
@@ -563,7 +651,7 @@
                        :tuple (doseq [[x y] (map vector (second a) (second b))] (relate x y v))
                        :adt (when (and (= (second a) (second b)) (seq (regions-in a)))
                               (doseq [[x y w] (map vector (nth a 2) (nth b 2) (variances (second a)))] (relate x y (xform-var v w))))
-                       :closure (when (= (second a) (second b)) (doseq [[x y] (map vector (ups-of a) (ups-of b))] (relate x y :inv)))
+                       :closure (when (= (second a) (second b)) (doseq [[x y] (map vector (regions-in a) (regions-in b))] (relate [:rv x] [:rv y] :inv)))
                        :dyn (do (relate (nth a 2 nil) (nth b 2 nil) v) (object a b))
                        :fnptr (do (when (not= :contra v) (fnptr a b)) (when (not= :co v) (fnptr b a)))
                        ;; (one projection, one function or one opaque type on both sides, its regions in order; else they say nothing of each other)
@@ -611,9 +699,10 @@
                      :fnptr (opened (second t) fresh)
                      :fndef (let [sig (c/fndef-sig (second t)) inst (late-inst sig (atom {})) at (fn [x] (norm (num (by-args (inst x) {} (nth t 2 nil) [:rv 0])) 0))]
                               (when-not (= :err (first (:output sig))) {:inputs (mapv at (:inputs sig)) :output (at (:output sig))}))
+                     :closure (when (and (ups-of t) (:sig (asked t)) (not (f? "rf-nll-closure-result"))) (let [s (opened (nth t 2) fresh)] {:inputs (:inputs s) :output (num (:output s))}))
                      nil))
         called (fn [args norm]   ; ARGS, a function's type and its arguments' tuple, of a goal of `Fn`, `FnMut` or `FnOnce`: its result
-                 (when (and (#{:fnptr :fndef} (first (first args))) (not (f? "rf-nll-callable")))
+                 (when (and (#{:fnptr :fndef :closure} (first (first args))) (not (f? "rf-nll-callable")))
                    (when-let [s (callable (first args) norm)]
                      (when (= :tuple (first (second args))) (doseq [[x y] (map vector (:inputs s) (second (second args)))] (relate x y :inv)))
                      (:output s))))
@@ -629,14 +718,22 @@
                             cs (filter #(and (= :proj (first %)) (= ad (second %)) (= [[:param -2 "impl"]] (nth % 2))) (second (raw-opaque (:output sig) id)))]
                         (when (and (= 1 (count cs)) (= (count rs) (count held)))
                           (num (by-args ((late-inst sig (atom (zipmap rs held))) (nth (first cs) 3)) {} args [:rv 0]))))))))
-        ;; the impl HIT, each parameter that its header leaves open as its only projection clause gives it (`B` of `Map<I, F>`'s Iterator, F's result)
+        ;; the impl HIT, each parameter that its header leaves open as its only projection clause gives it (`B` of `Map<I, F>`'s Iterator, F's result; within it,
+        ;; `Option<B>` of `FilterMap`'s)
         filled (fn [hit norm depth]
                  (reduce (fn [{:keys [names args] :as hit} i]
-                           (let [cs (filter #(and (= :proj (first %)) (= [:param i] (take 2 (nth % 3)))) (impl-clauses (:impl hit)))
+                           (let [at (fn at [t v] (cond (not (vector? t)) nil (= [:param i] (take 2 t)) [v] (f? "rf-nll-open-within") nil
+                                                       (and (vector? v) (= (count t) (count v)) (or (not (keyword? (first t))) (= (first t) (first v)))) (mapcat at t v)))
+                                 cs (filter #(and (= :proj (first %)) (= 1 (count (at (nth % 3) (nth % 3))))) (impl-clauses (:impl hit)))
                                  as (when (= 1 (count cs)) (mapv #(norm (num (by-args % names args [:rv 0])) depth) (nth (first cs) 2)))
-                                 v (when (and as (not (#{:closure :param :proj} (first (first as))))) (norm [:proj (second (first cs)) as] depth))]
+                                 v (when (and as (not (#{:param :proj} (first (first as)))) (not (and (= :closure (first (first as))) (or (f? "rf-nll-closure-item") (nil? (:sig (asked (first as)))))))) (let [vs (at (nth (first cs) 3) (norm [:proj (second (first cs)) as] depth))] (when (= 1 (count vs)) (first vs))))]
                              (if (and v (= (plain v) (plain (nth args i)))) (assoc-in hit [:args i] v) hit)))
                          hit (when-not (f? "rf-nll-open") (:open hit))))
+        terms (atom nil)   ; what the function's own clauses say of its parameters' associated types, [[ASSOC ARGS TERM] ..]
+        given-term (fn [ad args]
+                     (let [cs (filter (fn [[a as]] (and (= a ad) (= (count as) (count args)) (= (mapv bare as) (mapv bare args)))) @terms)]
+                       (when (= 1 (count cs))
+                         (let [[as term] (opened (vec (rest (first cs))) fresh)] (doseq [[x y] (map vector (rest as) (rest args))] (relate x y :inv)) term))))
         norm (fn norm [t depth]
                (cond (or (not (vector? t)) (empty? t)) t
                      (#{:dyn :fnptr} (first t)) (under t #(norm % depth))
@@ -652,7 +749,7 @@
                            hit (when value (filled hit norm (inc (long depth))))]
                        (cond told told
                              value (norm (num (by-args value (:names hit) (:args hit) [:rv 0])) (inc (long depth)))
-                             (#{:param :proj} (first (first args))) [:proj ad args]
+                             (#{:param :proj} (first (first args))) (or (when-not (f? "rf-nll-given-term") (given-term ad args)) [:proj ad args])
                              :else (let [e (try (tc/normalize-deep [:proj ad (mapv plain args)]) (catch Throwable _ nil))]
                                      (when (seq (regions-in args)) (unknown! [:projection ad (first (first args)) (let [s (peek (first args))] (when (and (vector? s) (keyword? (first s))) (first s)))]))
                                      (cond (or (nil? e) (= :proj (first e))) [:proj ad args]
@@ -667,7 +764,7 @@
         prove! (fn prove! [c inst depth]    ; the clause C, instantiated by INST: what its holding says of regions
                  (when (< (long depth) 6)
                    (case (first c)
-                     (:type-outlives :region-outlives) (let [r (inst (nth c 2))] (doseq [p (free-parts (norm (inst (second c)) 0))] (part! p r)))
+                     (:type-outlives :region-outlives) (let [r (inst (nth c 2))] (doseq [p (parts (norm (inst (second c)) 0))] (part! p r)))
                      :proj (let [[_ ad args term] c] (relate (norm [:proj ad (inst args)] 0) (norm (inst term) 0) :inv))
                      :trait (let [[tr args] (second c) args (mapv #(norm % 0) (inst args))]
                               (when (and (= :dyn (first (first args))) (not (f? "rf-nll-dyn-goal")))
@@ -683,7 +780,8 @@
                                     (prove! c (fn [t] (num (by-args t names args [:rv 0]))) (inc (long depth)))))))
                      nil)))
         ;; a function's own signature: a region of its own for each lifetime it names or leaves out
-        own (when-let [d (own-fn body)]
+        own (if-let [c (own-closure body)] (closure-own body c {:fresh fresh :num num :norm norm :universal universal})
+             (when-let [d (own-fn body)]
               (let [names (atom {}) order (atom []) sig (c/fn-sig d)
                     reg (fn [x] (if (= [:re-static] x) [:rv 0]
                                     (or (get @names x) (let [v (fresh)] (swap! names assoc x v) (swap! order conj x) (swap! universal conj (second v)) v))))
@@ -698,18 +796,34 @@
                 ;; (and those that only a `fn` pointer's or an object's arguments name; a pointer's own `for<'x>` is none of them)
                 (let [mine (set (map :name (:params (:generics (:node (c/def-of d))))))]
                   (doseq [r (mapcat free-parts (conj (:inputs sig) (:output sig))) :when (and (c/region? r) (or (not (string? (second r))) (contains? mine (second r))))] (reg r)))
-                {:def d :sig sig :inst inst :names names :order order :raw (mapv inst (conj (:inputs sig) (:output sig)))}))
+                {:def d :sig sig :inst inst :names names :order order :raw (mapv inst (conj (:inputs sig) (:output sig)))})))
         own (when own (assoc own :tys (mapv #(norm % 0) (:raw own))))
-        _ (when own (reset! given (vec (distinct (for [c (promised (fn-clauses (:def own))) :when (= :trait (first c)) :let [[tr args] (second c)]]
-                                                   [tr (mapv (fn inst [t] (if (inner? t) t (if (and (vector? t) (has-inner? t)) (mapv inst t) ((:inst own) t)))) args)])))))
+        _ (when-let [d (when own (if (:closure own) (when-not (f? "rf-nll-closure-given") (:root own)) (:def own)))] (reset! given (vec (distinct (for [c (promised (fn-clauses d)) :when (= :trait (first c)) :let [[tr args] (second c)]]
+                                                   [tr (mapv (fn inst [t] (if (inner? t) t (if (and (vector? t) (has-inner? t)) (mapv inst t) ((:inst own) t)))) args)]))))
+                      (let [inst (fn inst [t] (if (inner? t) t (if (and (vector? t) (has-inner? t)) (mapv inst t) ((:inst own) t))))]
+                        (reset! terms (vec (distinct (for [c (fn-clauses d) :when (= :proj (first c)) :let [[_ ad args term] c]] [ad (mapv inst args) (inst term)]))))))
         ;; (an output's lifetime that no input has, left out: the elision is not known, the check says nothing)
-        sure (atom (boolean (and own (let [has (fn has [t] (cond (map? t) (mapcat has (vals t)) (not (vector? t)) nil (and (= :re-bound (first t)) (= :anon (nth t 2 nil))) [t] :else (mapcat has t)))]
-                                       (every? (set (has (:inputs (:sig own)))) (has (:output (:sig own))))))))
-        locals (vec (map-indexed (fn [i t] (let [t (num t) at (when own (if (= 0 i) (peek (:tys own)) (when (<= (long i) (long (:args body 0))) (nth (pop (:tys own)) (dec (long i)) nil))))]
+        sure (atom (boolean (and own (or (:closure own) (let [has (fn has [t] (cond (map? t) (mapcat has (vals t)) (not (vector? t)) nil (and (= :re-bound (first t)) (= :anon (nth t 2 nil))) [t] :else (mapcat has t)))]
+                                       (every? (set (has (:inputs (:sig own)))) (has (:output (:sig own)))))))))
+        locals (vec (map-indexed (fn [i t] (let [t (num (if (f? "rf-nll-unbound") t (tc/unbound t))) at (when own (if (= 0 i) (peek (:tys own)) (when (<= (long i) (long (:args body 0))) (nth (pop (:tys own)) (dec (long i)) nil))))]
                                              (cond (or (nil? own) (< (long (:args body 0)) (long i))) t
                                                    (and at (= (bare at) (bare t))) at
                                                    :else (do (reset! sure false) (unknown! [:own-signature (first t) (first at)]) t))))
                                  (:local-tys body)))
+        _ (reset! hidden-closure
+                  (fn [h id]
+                    (when (and own (not (:closure own)) (number? id) (= (:def own) (:parent (c/def-of id))))
+                      (doseq [c (second (raw-opaque (:output (:sig own)) id)) :when (= :proj (first c)) :let [[_ ad args term] c [args term] (opened [args term] fresh)]]
+                        (relate (norm [:proj ad (into [h] (map (:inst own)) (rest args))] 0) (norm ((:inst own) term) 0) :inv)))))
+        ;; a local whose `let` writes a lifetime has the type written: 'static, and the lifetimes the function names (one it does not is not asked)
+        written (let [mine (set (when own (map :name (filter #(= :lifetime (:kind %)) (:params (:generics (:node (c/def-of (:def own)))))))))
+                      named (fn [n] (or (some (fn [[x v]] (when (some #{n} x) v)) (when own @(:names own))) (when (contains? mine n) ((:inst own) [:re-bound n]))))]
+                  (fn at [t] (cond (map? t) (into {} (for [[a b] t] [a (at b)]))
+                                   (or (not (vector? t)) (inner? t)) t
+                                   (= [:re-static] t) [:rv 0]
+                                   (c/region? t) (or (some-> (first (filter string? t)) named) t)
+                                   :else (mapv at t))))
+        _ (when-not (f? "rf-nll-let") (doseq [[l t] (:decl-tys body)] (relate (written t) (nth locals l) :inv)))
         field-ty (fn [t vi i form]
                    (or (case (first t)
                          :tuple (nth (second t) i nil)
@@ -727,6 +841,8 @@
                                                 "downcast" [t (nth e 2)]
                                                 [t vi])))
                                         [(nth locals (local-of p)) nil] (proj-of p))))
+        ;; (and what is matched has the type written, `let Some(x): Option<&'a str> = ..`)
+        _ (when-not (f? "rf-nll-ascribed") (doseq [[p t] (:ascribed body)] (when-let [pt (place-ty p)] (relate pt (written t) :co))))
         op-ty (fn [o] (when (#{"copy" "move"} (k o)) (place-ty (second o))))
         ;; X: Unsize<Y>, a pointee: an array's, an object's, or by a struct's last field, whose own parameters alone may differ
         pointee (fn pointee [x y v]
@@ -739,7 +855,7 @@
                               (let [{[tr as] :principal ps :projections} (second y)]
                                 (when tr (prove! [:trait [tr (into [x] as)]] identity 0))
                                 (doseq [[ad as term] ps :when (not (has-inner? as))] (relate (norm [:proj ad (into [x] as)] 0) term :inv))))
-                            (doseq [r (live-in x clauses true)] (out! [:rv r] (nth y 2 nil))) (doseq [p (free-parts x) :when (= :param (first p))] (part! p (nth y 2 nil))))
+                            (doseq [r (live-in x clauses true)] (out! [:rv r] (nth y 2 nil))) (doseq [p (parts x) :when (#{:param :proj} (first p))] (part! p (nth y 2 nil))))
                         (and (= :adt (first x) (first y)) (= (second x) (second y)))
                         (let [fs (fields-of (second x)) fs (when (vector? fs) (first fs)) names (names-of (second x)) uses (fn [t] (let [u (atom #{})] (walk-var t names :co (constantly nil) (fn [i _] (swap! u conj i))) @u))
                               tail (when (seq fs) (reduce disj (uses (peek fs)) (mapcat uses (pop fs)))) at (fn [t] (norm (num (by-args (peek fs) names (nth t 2) [:rv 0])) 0))]
@@ -776,8 +892,14 @@
                               (recur (pop ps))))
                           (recur (pop ps)))))
                     (swap! loans conj {:region (second r) :loc loc :place p :kind kind :dest (when (empty? (proj-of dest)) (local-of dest)) :two (and two (not (f? "rf-nll-two-phase")))})))
+        hidden-type (fn [a]   ; the type of the closure that the aggregate A makes, with regions of its own; nil where its body told nothing
+                      (when-let [sig (:sig (asked [:closure (nth a 1)]))] (num [:closure (nth a 1) sig])))
         aggregate! (fn [dest a ops]
-                     (when-let [t (place-ty dest)]
+                     (when-let [dt (place-ty dest)]
+                       ;; (a closure made where an opaque type is due: its own type first, which that type then hides)
+                       (let [t (or (when (and (= "closure" (k a)) (= :opaque (first dt)) (not (f? "rf-nll-closure-hidden"))) (hidden-type a))
+                                (when-let [u (when-not (f? "rf-nll-path") (:user (meta a)))] (num (written u))) dt)]
+                       (when-not (= t dt) (relate t dt :co))
                        (doseq [[i o] (map-indexed vector ops)]
                          (when-let [ot (op-ty o)]
                            (when (= :opaque (first t)) (relate ot t :co))
@@ -787,7 +909,12 @@
                                         "closure" (nth (ups-of t) i nil)
                                         "adt" (when (= :adt (first t)) (field-ty t (nth a 5) i nil))
                                         nil)
-                                   :co)))))
+                                   :co)))
+                       (when (and (= "closure" (k a)) (= :closure (first t)) (not (f? "rf-nll-closure-asks")))
+                         (let [rs (vec (regions-in t)) at (fn [[w x]] (case w :static 0 :pos (nth rs x nil) :name (when own (second (get @(:names own) x)))))]
+                           (doseq [[a b c] (:asks (asked t)) :let [q (at b)] :when q]
+                             (reset! cat c)
+                             (if (#{:param :proj} (first a)) (part! a [:rv q]) (when-let [p (at a)] (out! [:rv p] [:rv q])))))))))
         cat-of (fn [p] (cond (seq (proj-of p)) :assign (= 0 (local-of p)) :return (user-var? body (local-of p)) :assign :else :boring))
         call! (fn [f args dest]
                 (let [ft (when (= "const" (k f)) (:tc (meta (nth f 2)))) pt (when-not ft (op-ty f))
@@ -795,6 +922,11 @@
                   (if (nil? sig)
                     (unknown! :call)
                     (let [d (second ft) fargs (mapv num (nth ft 2 nil))
+                          ;; (the lifetimes that the path writes, `Vec::<&'static i32>::from`: its arguments', its impl's type's)
+                          _ (when-let [{ua :args [ip st] :self} (when-not (f? "rf-nll-path") (:user (meta ft)))]
+                              (doseq [[a b] (map vector ua fargs)] (relate (written a) b :inv))
+                              (when-let [self (when ip (if (number? ip) (first (c/impl-header ip)) (some-> (get (:impls c/*si*) ip) :self c/sty->ty)))]
+                                (relate (written st) (norm (num (by-args self (adt-params ip) fargs [:rv 0])) 0) :inv)))
                           inst (fn [late] (late-inst sig late))
                           one (inst (atom {})) full (fn [i] (fn [t] (num (by-args (i t) {} fargs [:rv 0])))) at (fn [t] (norm ((full one) t) 0))
                           o (at (:output sig)) is (mapv at (:inputs sig))]
@@ -823,6 +955,7 @@
                    (cond (str/starts-with? (str (second r)) "PointerCoercion(ReifyFnPointer")
                          (when-let [sig (when-not (f? "rf-nll-reify") (callable (num t) norm))] (relate [:fnptr sig] (place-ty p) :co))
                          (str/starts-with? (str (second r)) "PointerCoercion(UnsafeFnPointer") (relate t (place-ty p) :co)
+                         (str/starts-with? (str (second r)) "PointerCoercion(ClosureFnPointer") (when (:sig (asked t)) (relate [:fnptr (nth t 2)] (place-ty p) :co))
                          (str/starts-with? (str (second r)) "PointerCoercion(Unsize") (let [to (again (place-ty p))] (reset! cat :cast) (unsize t to) (reset! cat (cat-of p)) (relate to (place-ty p) :co))
                          (str/starts-with? (str (second r)) "PointerCoercion(MutToConst") (relate (nth t 2) (nth (place-ty p) 2) :co)
                          :else nil))
@@ -830,7 +963,7 @@
           nil))
       (reset! now (pt bb (count stmts)))
       (when (= "call" (k term)) (call! (nth term 1) (nth term 2) (nth term 3))))
-    {:clauses clauses :own (when @sure (assoc own :names @(:names own) :order @(:order own))) :cats @cats :tests @tests :shown @shown :hides hides :body body :blocks blocks :reach reach :base base :pt pt :n-points (peek base) :locals locals :loans @loans :edges @edges :universal @universal :live-at @live-at
+    {:clauses clauses :own (when @sure (assoc own :names @(:names own) :order @(:order own))) :cats @cats :tests @tests :places @places :owed @owed :shown @shown :hides hides :body body :blocks blocks :reach reach :base base :pt pt :n-points (peek base) :locals locals :loans @loans :edges @edges :universal @universal :live-at @live-at
      :n (inc (long @n)) :norm (fn [t] (norm t 0))}))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1124,13 +1257,15 @@
 (defn- known
   "Of S's own signature: {:regions #{[A B] ..} (A outlives B), :params {PARAM #{R ..}}}: 'static, the clauses, the well-formedness of the inputs, the
   output and the impl's header"
-  [{{:keys [def inst raw tys names]} :own}]
-  (let [rs (conj (map second (vals names)) 0) pairs (atom (into #{} (mapcat (fn [r] [[r r] [0 r]])) rs)) params (atom {})
+  [{{:keys [inst raw tys names closure root order type] d :def} :own}]
+  (let [def (if closure root d) rs (conj (if closure order (map second (vals names))) 0) pairs (atom (into #{} (mapcat (fn [r] [[r r] [0 r]])) rs)) params (atom {})
         of-own (fn [r] (cond (= :rv (first r)) r (= [:re-static] r) [:rv 0] :else (get names r)))   ; (one within a `fn` pointer or an object has its written form)
-        add (fn [p0 r0] (when-let [r (of-own r0)] (when-let [p (if (= :param (first p0)) p0 (of-own p0))] (case (first p) :rv (swap! pairs conj [(second p) (second r)]) :param (swap! params update p (fnil conj #{}) (second r)) nil))))
-        p (:parent (c/def-of def)) header (when (and p (str/starts-with? (str (:kind (c/def-of p))) "Impl")) (let [[self tr] (c/impl-header p)] (cons (inst self) (map inst (rest (second tr))))))]
-    (doseq [c (when-not (f? "rf-nll-known") (promised (concat (fn-clauses def) (when (and p (= "Trait" (str (:kind (c/def-of p))))) (c/explicit-clauses p))))) :when (#{:type-outlives :region-outlives} (first c)) p (free-parts (inst (second c)))] (add p (inst (nth c 2))))
-    (doseq [t (when-not (f? "rf-nll-implied") (concat raw tys header))] (wf t outlives-of add))
+        add (fn [p0 r0] (when-let [r (of-own r0)] (when-let [p (if (#{:param :proj} (first p0)) p0 (of-own p0))] (case (first p) :rv (swap! pairs conj [(second p) (second r)]) (:param :proj) (swap! params update p (fnil conj #{}) (second r)) nil))))
+        _ (when closure (binding [*aliases* true] (doseq [t (ups-of type)] (wf t outlives-of add))))   ; (a closure is well formed where what it captures is)
+        p (when def (:parent (c/def-of def))) header (when (and p (not closure) (str/starts-with? (str (:kind (c/def-of p))) "Impl")) (let [[self tr] (c/impl-header p)] (cons (inst self) (map inst (rest (second tr))))))]
+    (binding [*aliases* true]
+    (doseq [c (when-not (f? "rf-nll-known") (promised (concat (when def (fn-clauses def)) (when (and p (= "Trait" (str (:kind (c/def-of p))))) (c/explicit-clauses p))))) :when (#{:type-outlives :region-outlives} (first c)) p (free-parts (inst (second c)))] (add p (inst (nth c 2))))
+    (doseq [t (when-not (f? "rf-nll-implied") (concat raw tys header))] (wf t outlives-of add)))
     {:params @params
      :regions (loop [m @pairs] (let [m2 (into m (for [[a b] m [c d] m :when (= b c)] [a d]))] (if (= m m2) m (recur m2))))}))
 
@@ -1165,10 +1300,29 @@
         path (loop [y b out []] (if-let [x (get from y)] (recur x (conj out (second (get cats [x y])))) out))]
     (first (sort-by {:return 0 :cast 2 :call-arg 2 :assign 2 :predicate 4 :boring 5} path))))
 
+(defn- alias-short
+  "rust-regions-4-1225: rustc's words where the projection P need not outlive the regions ES, or nil: by its trait's bounds on it, by what the signature says
+  or implies of it, or by all that its arguments hold (alias_ty_must_outlive's three ways); nil too where one of them is not known"
+  [{:keys [clauses own]} p es regions params nm]
+  (let [over? (fn [b] (every? #(contains? regions [b %]) es)) bs (alias-bounds p clauses)
+        parts (fn [x] (binding [*aliases* true] (doall (free-parts (nth x 2)))))
+        held? (fn held? [x] (case (first x) :param (boolean (some over? (get params x)))
+                                  :proj (or (some (fn [[k v]] (and (= :proj (first k)) (= (bare k) (bare x)) (some over? v))) params) (every? held? (parts x))) true))]
+    (when-not (or (empty? es) (some #{:unknown} bs) (some #(over? (second %)) bs) (held? p)
+                  (some #(and (= :proj (first %)) (= (second p) (second %))) (when-let [d (if (:closure own) (:root own) (:def own))] (fn-clauses d))))
+      (str (cond (some #{0} es) "E0310" (some nm es) "E0309" :else "E0311") ": the associated type `" (try (c/print-ty (plain p)) (catch Throwable _ "?")) "` may not live long enough"))))
+
+(defn- over-places "What a region outlives, with what is asked of the lifetimes that `fn` pointers bind" [{:keys [edges owed]}]
+  (let [subs (reduce (fn [m [a b]] (update m a (fnil conj []) b)) {} (concat edges owed))]
+    (fn [p] (loop [todo [p] seen #{}] (if-let [x (peek todo)] (if (contains? seen x) (recur (pop todo) seen) (recur (into (pop todo) (get subs x)) (conj seen x))) (disj seen p))))))
+
+(defn- general "rustc's words where a lifetime that a `fn` pointer binds outlives one of MINE, or another such one; or nil" [{:keys [places]} over mine]
+  (when (some (fn [p] (some #(or (mine %) (places %)) (over p))) places) "E0308: mismatched types: one type is more general than the other"))
+
 (defn- promises
   "The first region a function's body asks to outlive another that its signature does not say so of, in rustc's words, or nil"
   [{:keys [own edges tests shown] :as s}]
-  (when own
+  (when (and own (not (:closure own)))
     (let [subs (reduce (fn [m [a b]] (update m a (fnil conj []) b)) {} edges) names (:names own) by (into {[:rv 0] [:re-static]} (map (fn [[a b]] [b a])) names)
           mine (into #{0} (map second) (vals names))
           reach (memoize (fn [r] (loop [todo [r] seen #{}] (if-let [x (peek todo)] (if (contains? seen x) (recur (pop todo) seen) (recur (into (pop todo) (get subs x)) (conj seen x))) seen))))
@@ -1176,22 +1330,31 @@
           {:keys [regions params]} (known s) d (:def own) sig (:sig own) inputs (pop (:raw own)) p (:parent (c/def-of d))
           self? (:self (:node (c/def-of d)))
           form (fn [r] (get by [:rv r])) nm (fn [r] (let [x (form r) n (case (first x) :re-early (nth x 2) :re-bound (second x) nil)] (when (and (string? n) (not (str/starts-with? n "'^")) (not= "'_" n)) n)))
+          ;; (what an opaque type or a projection of the result holds isn't the result's own: rustc's collect_constrained_late_bound_regions)
+          constrained (fn constrained [t] (cond (map? t) (mapcat constrained (vals t)) (or (not (vector? t)) (#{:opaque :ext-opaque :proj} (first t))) nil
+                                                (= :rv (first t)) [(second t)] :else (mapcat constrained t)))
           arg (fn [r] (first (keep-indexed (fn [i t] (when (some #{r} (regions-in t)) i)) inputs)))
           of-param (fn [i] (str "`" (or (some (fn [d] (when (and (map? d) (= (list 'place (inc (long i))) (:value d))) (str (:name d)))) (:debug (:body s))) (str "argument " i)) "`"))]
-      (or (some (fn [x]
+      (or ;; (a `fn` pointer of one lifetime for one of any, `fn(&'a u8)` for `for<'x> fn(&'x u8)`: what it binds would outlive a lifetime it can't)
+          (let [over (over-places s)]
+            (or (general s over mine)
+                ;; (a lifetime of the function's that outlives any)
+                (when (some (fn [m] (and (not= 0 m) (not (contains? regions [m 0])) (some (:places s) (over m)))) mine) "error: lifetime may not live long enough")))
+          (some (fn [x]
                   (let [a (second (get names x))]
                     (some (fn [b]
                             (when-not (or (= a b) (contains? regions [a b]))
                               (let [[named anon] (cond (and (nm a) (nil? (nm b)) (not= 0 b)) [a b] (and (nm b) (nil? (nm a))) [b a]) i (when anon (arg anon))]
                                 (cond
-                                  (and i (not (and (= 0 i) self?)) (not (and p (= "Impl { of_trait: true }" (str (:kind (c/def-of p)))))) (not (some #{anon} (regions-in (peek (:raw own))))))
+                                  (and i (not (and (= 0 i) self?)) (not (and p (= "Impl { of_trait: true }" (str (:kind (c/def-of p)))))) (not (some #{anon} (constrained (peek (:raw own))))))
                                   (str "E0621: explicit lifetime required in the type of " (of-param i))
                                   (and (= 0 b) (arg a) (= :call-arg (blamed s a b))) (str "E0521: borrowed data escapes outside of " (cond self? "method" (= "AssocFn" (:kind (c/def-of d))) "associated function" :else "function"))
                                   :else "error: lifetime may not live long enough"))))
                           (sort (ends a)))))
                 (:order own))
+          (some (fn [[p r]] (when (= :proj (first p)) (alias-short s p (set (ends (second r))) regions params nm))) tests)
           (some (fn [[p r]]
-                  (let [es (ends (second r))]
+                  (let [es (when (= :param (first p)) (ends (second r)))]
                     (when (and (seq es) (not-any? (fn [k] (every? #(contains? regions [k %]) es)) (get params p)))
                       (str (cond (some #{0} es) "E0310" (some nm es) "E0309" :else "E0311") ": the parameter type `" (nth p 2) "` may not live long enough"))))
                 tests)
@@ -1208,6 +1371,46 @@
 
 ;; ---------------------------------------------------------------------------------------------
 
+(defn- asks
+  "What the body of a closure asks of the regions that are not its own (rustc's ClosureRegionRequirements), S's :own a closure's: {:asks [[A B KIND] ..]},
+  as *asked* has them; and :error, the words of the first that no region from outside can answer for, one of its own"
+  [{:keys [own edges tests] :as s}]
+  (let [{:keys [outer order at]} own subs (reduce (fn [m [a b]] (update m a (fnil conj []) b)) {} edges) mine (into #{0} order) outer (conj outer 0)
+        reach (memoize (fn [r] (loop [todo [r] seen #{}] (if-let [x (peek todo)] (if (contains? seen x) (recur (pop todo) seen) (recur (into (pop todo) (get subs x)) (conj seen x))) seen))))
+        {:keys [regions params]} (known s) over? (fn [a b] (contains? regions [a b]))
+        nearest (fn [rs past?] (remove (fn [r] (some #(and (not= r %) (past? % r) (not (past? r %))) rs)) rs))   ; the ones with no other between
+        below (memoize (fn [a] (if (contains? outer a) [a] (vec (nearest (filter #(over? a %) outer) (fn [x r] (over? x r)))))))
+        above (memoize (fn [b] (if (contains? outer b) [b] (vec (nearest (filter #(over? % b) outer) (fn [x r] (over? r x)))))))
+        found (for [a order b (sort (filter mine (reach a))) :when (not (or (= a b) (over? a b)))] [a b])
+        up (for [[a b] found :let [ps (for [x (below a) y (above b)] [x y]) near (filter (fn [[x y]] (contains? (reach x) y)) ps)] p (if (seq near) near ps)] (conj p (blamed s a b)))
+        held (fn [r] (or (some (fn [t] (some #{r} (regions-in t))) (butlast (:raw own)))))
+        ;; (what is known of a type parameter counts by the regions as they came to be, eval_verify_bound)
+        types (for [[p r] tests b (sort (filter mine (reach (second r))))
+                    :when (if (= :proj (first p)) (alias-short s p #{b} regions params (constantly nil)) true) :when (not-any? #(or (over? % b) (contains? (reach %) b)) (get params p)) y (above b)] [p y :predicate])]
+    {:asks (vec (distinct (concat (for [[a b c] up :when (not= a b)] [(at a) (at b) c]) (for [[p b c] types] [p (at b) c]))))
+     :error (or (general s (over-places s) mine)
+             (some (fn [[a b]] (when (empty? (below a))
+                                (if (and (#{:assign :call-arg} (blamed s a b)) (contains? outer b) (or (held a) (held b)))
+                                  "E0521: borrowed data escapes outside of closure" "error: lifetime may not live long enough")))
+                  found))}))
+
+(defn telling
+  "F of the places of BODIES in the order in which they are to be checked, a closure before each body that makes it or holds it; its body then tells what it
+  asks (*asked*). A closure whose type's text another has too tells nothing"
+  [bodies f]
+  (let [bodies (vec bodies) own (fn [b] (when (and b (own-closure b)) (let [t (nth (:local-tys b) 1)] (second (if (= :ref (first t)) (nth t 3) t)))))
+        texts (mapv own bodies) n (frequencies (remove nil? texts)) at (into {} (keep-indexed (fn [i t] (when t [t i]))) texts)
+        ;; (a function makes some that no local of its own has, where it returns them)
+        holds (fn [b] (let [me (own b)] (concat (when-not me (keys (into {} (:root-closures b)))) (for [x (tree-seq coll? seq [(:local-tys b) (when me (:upvars (get (into {} (:root-closures b)) me)))])
+                                              :when (and (vector? x) (= :closure (first x)) (not= me (second x)))] (second x)))))
+        order (loop [todo (vec (rseq (vec (range (count bodies))))) open #{} done #{} out []]   ; depth first
+                (if-let [i (peek todo)]
+                  (cond (contains? done i) (recur (pop todo) open done out)
+                        (contains? open i) (recur (pop todo) open (conj done i) (conj out i))
+                        :else (recur (into todo (remove #(or (contains? open %) (contains? done %))) (when-let [b (nth bodies i)] (distinct (keep at (holds b))))) (conj open i) done out))
+                  out))]
+    (binding [*asked* (atom (into {} (for [[t i] n :when (< 1 (long i))] [t {:twice true}])))] (f order))))
+
 (defn- coroutine? [body] (some #(= "yield" (k (:term %))) (:blocks body)))
 
 (defn check
@@ -1215,7 +1418,9 @@
   [body]
   (when-not (coroutine? body)
     (binding [*decls* (or *decls* (atom {}))]
-      (let [s (solver body)] (or (when (seq (:loans s)) (errors (solve s))) (when-not (f? "rf-nll-promises") (promises s)))))))
+      (let [s (solver body) {:keys [closure marked text]} (:own s) told (when closure (asks s))]
+        (when (and told *asked* (not (:twice (get @*asked* text)))) (swap! *asked* assoc text {:sig marked :asks (:asks told)}))
+        (or (when (seq (:loans s)) (errors (solve s))) (when-not (f? "rf-nll-promises") (promises s)) (when-not (f? "rf-nll-closure-own") (:error told)))))))
 
 (defn error-of
   "The first error of a body as MIR building leaves it, by the passes before the check (a promoted constant borrows for 'static), or nil"
@@ -1235,18 +1440,27 @@
            (str "bb" bb "[" (if (= a z) a (str a "..=" z)) "]")))
        "}"))
 
+(defn part-text "The text of a part in a closure's `asks`, one word: a projection's without its trait, `<T as Tr>::O` as `T::O`" [s]
+  (str/replace (str/replace (str/replace s #"^<(\S+) as .*>::(\w+)$" "$1::$2") " " "") ">" ")"))
+
 (defn own
   "What BODY's signature says of its own regions, `own N A>B ..` (A outlives B), numbered from 1 as rustc's dump has them: the early-bound ones, the
   named, the others in order; 0 is 'static. nil where the body has no signature or the check does not know it"
   [body]
   (when-not (coroutine? body)
     (binding [*decls* (or *decls* (atom {}))]
-      (let [{{:keys [def names order]} :own :as s} (solver body)]
+      (let [{{:keys [def names order closure outer]} :own :as s} (solver body)]
+        (if closure
+          (when (and (:own s) (not= "Closure" (:kind (c/def-of (:parent (c/def-of def))))))
+            (let [no (into {0 0} (map-indexed (fn [i r] [r (inc (long i))])) (concat (filter outer order) (remove outer order))) at (into {} (map (fn [[a b]] [b a])) (:at (:own s)))
+                  of (fn [x] (case (first x) :param (nth x 2) :proj (part-text (try (c/print-ty (plain x)) (catch Throwable _ "?"))) (get no (get at x))))]
+              (str "own " (count outer) "+" (- (count order) (count outer)) (str/join "" (for [[a b] (sort (keep (fn [[a b]] (when (and (not= a b) (not= 0 a)) [(get no a) (get no b)])) (:regions (known s))))] (str " " a ">" b)))
+                   " asks" (str/join "" (sort (for [[a b] (:asks (asks s))] (str " " (of a) ">" (of b))))))))
         (when (:own s)
           (let [at (into {} (map-indexed (fn [i p] [(:name p) i])) (:params (:generics (:node (c/def-of def)))))
                 place (fn [i x] (cond (= :re-early (first x)) [0 (second x)] (string? (second x)) [1 (get at (second x) i)] :else [2 i]))
                 no (into {0 0} (map-indexed (fn [i [_ x]] [(second (get names x)) (inc (long i))])) (sort-by first (map-indexed (fn [i x] [(place i x) x]) order)))]
-            (str "own " (count order) (str/join "" (for [[a b] (sort (keep (fn [[a b]] (when (and (not= a b) (not= 0 a)) [(get no a) (get no b)])) (:regions (known s))))] (str " " a ">" b))))))))))
+            (str "own " (count order) (str/join "" (for [[a b] (sort (keep (fn [[a b]] (when (and (not= a b) (not= 0 a)) [(get no a) (get no b)])) (:regions (known s))))] (str " " a ">" b)))))))))))
 
 (defn loans
   "BODY's loans in the dump's words, in the order of their places"

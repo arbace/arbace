@@ -718,8 +718,12 @@
     :impl-fresh (let [i (swap! *binder-counter* inc)] [:re-early (dec (long i)) "'_"])
     [:re-erased]))
 
+(def ^:dynamic *ptr-names* "rust-regions-4-1225: the lifetimes that the `fn` pointer type being lowered binds, `for<'x> fn(&'x u8)`, none of one around it:
+  an atom {NAME REGION}, each a bound region as an elided one is, by its first use, so that `for<'x> fn(&'x u8)` and `fn(&u8)` are one type, printed as rustc prints them" (atom {}))
+
 (defn- lower-region [nm]
   (cond (= "'static" nm) [:re-static]
+        (contains? @*ptr-names* nm) (or (get @*ptr-names* nm) (when *binder-counter* (let [r (binding [*elided* :fn-binder] (elided-region))] (swap! *ptr-names* assoc nm r) r)) [:re-bound nm :inner])
         (or (nil? nm) (= "'_" nm)) (elided-region)
         (contains? *for-names* nm) [:re-bound nm :for]
         (contains? *late* nm) [:re-bound nm]
@@ -1449,6 +1453,30 @@
     (try (let [[v t] (binding [*ct-fuel* (or *ct-fuel* (atom 200000))] (ct-eval x nil (atom {})))] (when (and (string? t) (not= "bool" t)) v))
          (catch arbace.lang.ExceptionInfo e (if (:ct (ex-data e)) nil (throw e))))))
 
+(defn- const-array-len
+  "rust-small-consts-1225: the length of the array that X, a constant's or a static's path, holds or borrows (`A.len()`), by the type written, or the
+  literal where that is a slice's; nil when it is neither"
+  [x]
+  (case (:kind x)
+    (:paren :group) (some-> (:expr x) const-array-len)
+    :addr-of (some-> (:expr x) const-array-len)
+    :array (when (:exprs x) (count (:exprs x)))
+    :path (when (< (long *const-depth*) 16)
+            (let [r (try (res-def (:path x)) (catch Throwable _ nil)) d (when (and (= :local (first r)) (re-matches #"(?:Const|Static)( \{.*\})?" (str (nth r 2)))) (def-of (second r)))
+                  ;; (rust-small-consts-2-1225: and the inherent constant of a type without parameters, `K::C.len()`)
+                  d (or d (when-not (or (= *fault* "rf-array-len-assoc") (< (count (:segs (:path x))) 2) (= "Self" (str (:ident (first (:segs (:path x)))))))
+                            (let [ds (inherent-const-defs (:path x)) st (when (= 1 (count ds)) (try (self-of (:parent (first ds))) (catch Throwable _ nil)))]
+                              (when (and (= :adt (first st)) (every? region? (nth st 2 nil))) (first ds)))))
+                  t (loop [t (:ty (:node d))] (if (= :ref (:kind t)) (recur (:ty (:mt t))) t))]
+              (when (and d (not= *fault* "rf-array-len"))
+                (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id d)) *module* (module-of (:id d)) *body* nil
+                          *self-ty* (if (str/starts-with? (str (:kind d)) "AssocConst") (self-of (:parent d)) *self-ty*)]
+                  (case (:kind t)
+                    :array (binding [*int-ty* "usize" *int-place* false] (eval-int* (:len t)))
+                    :slice (some-> (:expr (:node d)) const-array-len)
+                    nil)))))
+    nil))
+
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -1554,7 +1582,7 @@
                   (when (and v b (pos? v) (>= b 2))
                     (loop [k 0N p (bigint b)] (if (> p v) k (recur (inc k) (* p b))))))
                 (and (= "len" m) (empty? (:args x)))
-                (some-> (byte-str-len (:receiver x)) bigint)
+                (some-> (or (byte-str-len (:receiver x)) (const-array-len (:receiver x))) bigint)
                 ;; rust-takes-1224: core's other const methods of an integer whose type the expression says (`2usize.pow(3)`)
                 (int-methods m)
                 (let [rt (int-ty-of (:receiver x)) [n ret] (int-methods m)]
@@ -2071,6 +2099,23 @@
            :autos (vec (map (comp first :tr) autos))}
      (if static? [:re-static] (object-region t *object-default*))]))
 
+(defn- ptr-names [t] (if (= *fault* "rf-ptr-names") #{} (set (map str (:bound-names t)))))
+
+(defn- lone-region "The only region that a `fn` pointer's parameters INS write or leave out, or nil; with a trait object among them, nil" [ins]
+  (let [rs (fn rs [x] (cond (map? x) (mapcat rs (vals x)) (not (vector? x)) nil (region? x) [x] (= :fnptr (first x)) nil (#{:dyn :opaque} (first x)) [:none] :else (mapcat rs x)))
+        d (distinct (rs ins))]
+    (when (and (= 1 (count d)) (vector? (first d))) (first d))))
+
+(defn nested-ptr-name?
+  "Whether the HIR X has a `fn` pointer whose own `for<'x>` names a lifetime of another pointer or a trait object within it, `for<'x> fn(fn(&'x u8))`:
+  that one is not marked as bound"
+  [x]
+  (letfn [(uses [y names inside] (cond (map? y) (let [in (or inside (contains? #{:fnptr :dyn} (:kind y)))]
+                                                  (or (and inside (contains? names (:lifetime y))) (some (fn [[k v]] (when (and (coll? v) (not (#{:span :attrs :res} k))) (uses v names in))) y)))
+                                       (coll? y) (some #(uses % names inside) y)))]
+    (boolean (some (fn [y] (and (map? y) (= :fnptr (:kind y)) (seq (:bound-names y)) (uses [(:inputs y) (:output y)] (ptr-names y) false)))
+                   (tree-seq coll? (fn [y] (if (map? y) (vals (dissoc y :span :attrs)) (seq y))) x)))))
+
 (defn lower-ty [t]
   (case (:kind t)
     :path (let [r (res-def (:path t))]
@@ -2136,7 +2181,7 @@
     :tup [:tuple (mapv lower-ty (:elts t))]
     :never [:never]
     :infer [:err "_"]
-    :dyn (lower-dyn t)
+    :dyn (binding [*ptr-names* (atom {})] (lower-dyn t))
     :impl (let [self [:param -2 "impl"]
                 ;; RFP33 (a): the opaque type's identity, its OpaqueTy definition (collect-opaques!, by its node's span)
                 id (when (vector? (:span t))
@@ -2151,13 +2196,16 @@
                        p (or (some (fn [g] (some #(when (and (= nm (:name %)) (= (:bounds t) (:synthetic (:hir %)))) %) (all-params g))) *scope*) (scope-param nm))]
                    (if p [:param (:index p) nm] [:err nm]))
     ;; a fn pointer's elided lifetimes are its own binder's variables
-    :fnptr [:fnptr {:inputs (binding [*elided* :fn-binder *binder-counter* (atom 0)] (mapv lower-ty (:inputs t)))
+    :fnptr [:fnptr (let [names (atom (zipmap (ptr-names t) (repeat nil)))
+                         ins (binding [*elided* :fn-binder *binder-counter* (atom 0) *ptr-names* names] (mapv lower-ty (:inputs t)))]
+                   {:inputs ins
                     :c-variadic (true? (:c-variadic t))
-                    :output (binding [*elided* :erased] (if (:output t) (lower-ty (:output t)) unit))
+                    ;; (rust-regions-4-1225: a result that leaves out its lifetime has the parameters' only one, `fn(&u8) -> &u8`)
+                    :output (binding [*elided* (or (when-not (= *fault* "rf-ptr-names") (lone-region ins)) :erased) *binder-counter* nil *ptr-names* names] (if (:output t) (lower-ty (:output t)) unit))
                     :safety (when (and (seq? (:safety t)) (= 'Unsafe (first (:safety t)))) :unsafe)
                     :abi (let [x (:ext t)] (cond (= 'Implicit (head x)) "C"
                                                  (= 'Explicit (head x)) (let [l (second x)] (str (second (drop-while #(not= :symbol_unescaped %) l))))
-                                                 (= 'Implicit x) "C" :else nil))}]
+                                                 (= 'Implicit x) "C" :else nil))})]
     [:err (str "ty " (:kind t))]))
 
 ;; ---------------------------------------------------------------------------------------------
