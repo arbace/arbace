@@ -38215,6 +38215,12 @@ virtual-slots, defaulted-const-copy; checker-right/wrong/virtual-assign-*.
 One predicate says what overrides what (cpp-override-ref-1225; sema.ae's overrides?): the name, the parameters, const, volatile and the ref-qualifier, or both without
 one. `int r() && override` had taken the slot of `virtual int r() &` too, a call on an lvalue ran it without a word, and the checker took an `override` that
 overrides nothing. Rows silent/override-ref, override-ref-none (g++'s; clang++ 23 refuses its class); checker-right/wrong/override-*.
+A conversion function overrides a base's to the same type, however the type is written, `virtual` written or not (cpp-assign-value-1225): `operator int() override` alone had overridden
+none, and a call through the base ran the base's or aborted as pure. `__is_abstract` asks the final overriders in every base (abstract-class?), not the class's own vtable.
+`&C::operator int` is a pointer to member function; it was a pointer to function. Rows silent/conv-virtual, conv-memptr, abstract-bases; checker-right/wrong/conv-override-*.
+`X &operator=(X)` is a copy assignment operator too ([class.copy.assign]/1; cpp-assign-value-1225, the checker and the code generator): no implicit copy or move assignment is
+declared beside it, a class that holds or derives from X calls it, and neither is trivially copyable; `a = b` had been refused as ambiguous. A defaulted copy is judged by the member's
+copy that its source chooses, const or not: `N(N &) = default;` over `Dl(Dl &) = delete; Dl(const Dl &);` is deleted ([class.copy.ctor]/10). Row silent/assign-by-value.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,

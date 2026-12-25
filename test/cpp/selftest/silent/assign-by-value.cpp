@@ -1,0 +1,25 @@
+// cpp-assign-value-1225: `X &operator=(X)` is a copy assignment operator ([class.copy.assign]/1), so no implicit copy or move assignment is declared beside it: `a = b` was
+// ambiguous. The copies and moves of each assignment counted
+extern "C" int printf(const char *, ...);
+struct T { int k; T(int k = 0) : k(k) {} T(const T &o) : k(o.k) { printf("c"); } T(T &&o) : k(o.k) { o.k = 0; printf("m"); } T &operator=(const T &o) { k = o.k; printf("C"); return *this; } T &operator=(T &&o) { k = o.k; o.k = 0; printf("M"); return *this; } };
+struct Bv { T t{1}; Bv() {} Bv(int k) : t(k) {} Bv &operator=(Bv o) { int k = t.k; t.k = o.t.k; o.t.k = k; printf("="); return *this; } };
+struct Hold { Bv b; int i = 2; }; struct Der : Bv { int j = 3; using Bv::Bv; }; struct Arr { Bv b[2]; }; struct Vb : virtual Bv {}; struct Df { Bv b; Df() {} Df &operator=(const Df &) = default; Df &operator=(Df &&) = default; };
+struct Rv { int k = 4; Rv() {} Rv &operator=(Rv &) { printf("&"); return *this; } Rv &operator=(Rv &&) { printf("&&"); return *this; } }; struct Two { Bv b; Rv r; };
+struct Swap { int *p; Swap(int k = 0) : p(new int(k)) {} Swap(const Swap &o) : p(new int(*o.p)) { printf("copy "); } Swap(Swap &&o) noexcept : p(o.p) { o.p = nullptr; printf("move "); } ~Swap() { delete p; } Swap &operator=(Swap o) { int *q = p; p = o.p; o.p = q; return *this; } };
+struct Tm { int k = 5; template <class U> Tm &operator=(U) { printf("template "); return *this; } }; struct Cv { int k = 7; Cv &operator=(const Cv o) { k = o.k + 1; return *this; } };
+struct Tb { int k = 8; Tb &operator=(Tb o) { k = o.k + 1; return *this; } template <class U> Tb &operator=(U &&) { k = 80; return *this; } }; struct Cq { mutable int k = 9; const Cq &operator=(Cq o) const { k = o.k + 1; return *this; } };
+struct Mb { int k = 10; Mb &operator=(Mb); }; Mb &Mb::operator=(Mb o) { k = o.k + 1; return *this; } struct Pt { int k = 11; Pt(int = 0) {} Pt &operator=(Pt o) { k = o.k + 1; return *this; } }; template <class X> struct Tc { X x{}; Tc &operator=(Tc o) { x = o.x; printf("Tc "); return *this; } };
+union U { Bv m; int i; U() {} }; struct An { union { Bv m; int i; }; An() {} }; union Ud { Bv m; int i; Ud() {} Ud &operator=(const Ud &) = default; }; struct Pr { private: Pr &operator=(Pr); }; struct Hp { Pr p; }; struct Dd { Dd &operator=(Dd) = delete; }; struct Hd { Dd d; };
+struct Dl { Dl() {} Dl(Dl &) = delete; Dl(const Dl &) {} Dl &operator=(Dl &) = delete; Dl &operator=(const Dl &) { return *this; } }; struct N { Dl m; N() {} N(N &) = default; N &operator=(N &) = default; }; struct Nc { const Dl m; Nc() {} Nc(Nc &) = default; }; struct Nm { mutable Dl m; Nm() {} Nm(const Nm &) = default; }; struct Nb : Dl { Nb() {} Nb(const Nb &) = default; }; struct Ni { Dl m; };
+#define Y(X) printf(#X "%d ", __is_trivially_copyable(X))
+#define Q(X) printf(#X "%d%d%d%d%d%d%d ", __is_assignable(X &, const X &), __is_assignable(X &, X &), __is_assignable(X &, X), __is_trivially_assignable(X &, const X &), __is_trivially_assignable(X &, X), __is_constructible(X, X &), __is_constructible(X, const X &))
+int main() {
+  { Bv a, b(20); a = b; printf("%d %d ", a.t.k, b.t.k); a = static_cast<Bv &&>(b); printf("%d %d ", a.t.k, b.t.k); a = Bv(21); printf("%d ", a.t.k); a = {}; printf("%d ", a.t.k); a = {22}; printf("%d ", a.t.k); a = 23; printf("%d ", a.t.k); const Bv c(24); (a = c) = b; printf("%d\n", a.t.k); }
+  { Hold a, b; b.b.t.k = 30; b.i = 31; a = b; printf("%d%d ", a.b.t.k, a.i); a = static_cast<Hold &&>(b); printf("%d %d ", a.b.t.k, b.b.t.k); a = Hold(); printf("%d\n", a.b.t.k); }
+  { Der a, b(32); b.j = 33; a = b; printf("%d%d ", a.t.k, a.j); a = static_cast<Der &&>(b); printf("%d ", a.t.k); a = {}; printf("%d ", a.t.k); Bv &r = a; r = Bv(34); printf("%d\n", a.t.k); }
+  { Arr a, b; b.b[1].t.k = 35; a = b; printf("%d ", a.b[1].t.k); a = static_cast<Arr &&>(b); printf("%d ", a.b[1].t.k); Vb v, w; w.t.k = 36; v = w; printf("%d ", v.t.k); v = static_cast<Vb &&>(w); printf("%d\n", v.t.k); }
+  { Df a, b; b.b.t.k = 37; a = b; printf("%d ", a.b.t.k); a = static_cast<Df &&>(b); printf("%d ", a.b.t.k); Two s, t; s = t; s = static_cast<Two &&>(t); printf("\n"); }
+  { Swap a(38), b(39); a = b; printf("%d%d ", *a.p, *b.p); a = static_cast<Swap &&>(b); printf("%d%d ", *a.p, b.p == nullptr); a = Swap(40); a = {}; a = 41; printf("%d\n", *a.p); }
+  { Tm a, b; b.k = 42; a = b; a = static_cast<Tm &&>(b); a = 1; printf("%d ", a.k); Cv c, d; c = d; c = {}; printf("%d ", c.k); Tb e, f; f.k = 43; e = static_cast<const Tb &>(f); printf("%d ", e.k); e = f; printf("%d ", e.k); const Cq g; Cq h; h.k = 44; g = h; printf("%d ", g.k); Mb i, j; i = j; printf("%d ", i.k); Pt p; p = 5; printf("%d ", p.k); Tc<int> k, l; l.x = 45; k = l; Tc<Bv> m, n; n.x.t.k = 46; m = n; printf("%d%d\n", k.x, m.x.t.k); }
+  Y(Bv); Y(Hold); Y(Der); Y(Vb); Y(Df); Y(Two); Y(Tm); Y(Cv); Y(Cq); Y(Tc<int>); Y(T); Q(Bv); Q(Hold); Q(Der); Q(Vb); Q(Df); Q(Two); Q(Tm); Q(Cv); Q(Cq); printf("\n"); Q(U); Q(An); Q(Ud); Q(Pr); Q(Hp); Q(Dd); Q(Hd); Q(Tc<int>); printf("\n"); Q(Dl); Q(N); Q(Nc); Q(Nm); Q(Nb); Q(Ni); printf("%d%d\n", __is_constructible(Ni, Ni), __is_assignable(Ni &, Ni));
+}
