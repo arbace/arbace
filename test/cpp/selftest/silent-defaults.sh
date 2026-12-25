@@ -37,6 +37,7 @@
 # cpp-explicit-inst-1224: explicit-inst, -2, -3 with NAME.names and NAME.vars, what explicit instantiations define; explicit-inst-no-*, one that
 # defines nothing; static-local-dtor, static-scope-dtor.
 # cpp-dep-bases-1225: dep-bases-*, which bases unqualified names are looked up in, and member classes explicitly specialized.
+# cpp-dep-bases-1225: surrogate-or-member, an operator() beside a conversion to a pointer to function; -ambiguous, refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

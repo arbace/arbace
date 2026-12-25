@@ -22200,14 +22200,17 @@
   that no argument's conversion makes worse and one makes better than each other ([over.match.best]/2.1, the object's conversion
   by a conversion function alike in all) is called through the conversion's result, as `(F(o))(args)`. Nil for no class, an
   incomplete one or no conversion function; another refusal of its own when two are best or none is viable. Before, \"no
-  operator()\". (An operator() member that is viable is called as before: a surrogate's object converts by a conversion function,
-  never better than a member's implicit object parameter, so it is the best or the two are ambiguous, clang++'s answer for l1's
-  m(3), while g++ 15.2 takes the member, as ours does.)"
-  [ctx callee args]
+  operator()\". (With `member`, the call operator-call made of an operator() member: a surrogate's object converts by a conversion function,
+  never better than a member's implicit object parameter, so the member is the best or the two are ambiguous, when an argument converts
+  better to the surrogate's parameter (cpp-dep-bases-1225: `f(1)` of operator()(X) beside a surrogate int(long), X by X(int), had called
+  the member). Then g++'s rule beyond the standard's, joust's last: the one whose worst conversion is better, the object's own for the
+  surrogate a user-defined one -- the member when its arguments' are standard ones (l1's m(3); clang++ refuses it), the surrogate when the
+  member's is an ellipsis's; else ambiguous. Nil when the member is to be called.)"
+  [ctx callee args & [member]]
   ;; (the object's own qualifiers read, not dropped first: a const object's surrogates are its const conversion functions'
   ;; alone, `const C cc; cc(1)` of `operator F1()` beside `operator F2() const` F2's, a58e's reading of cpp-headers-6)
   (let [cid (class-id (:ty callee)) c (some-> cid abi/cls) q (obj-q (abi/non-ref (:ty callee)))]
-    (when (and c (:complete c) (not-any? #(#{:pack-exp :init-list} (:op %)) args))
+    (when (and c (:complete c) (not (and member (or (:lambda c) (not (:fn member))))) (not-any? #(#{:pack-exp :init-list} (:op %)) args))
       (let [fty (fn [g] (let [r (:ret (:ty g)) u (abi/unq (abi/non-ref r))]
                           (cond (and (abi/ref? r) (abi/fn? u)) u
                                 (and (abi/ptr? u) (abi/fn? (abi/unq (:to u)))) (abi/unq (:to u)))))
@@ -22224,8 +22227,18 @@
             best (filter (fn [[_ a]] (every? (fn [[_ b]] (or (identical? a b)
                                                             (and (every? true? (map #(not (better-ics? %2 %1)) a b)) (some true? (map better-ics? a b)))))
                                              viable))
-                         viable)]
-        (when (seq sur)
+                         viable)
+            worst (fn [cs] (reduce max 0 (map #(long (:rank %)) cs)))
+            ;; whether a surrogate is called: no member, or one that loses by g++'s rule
+            mine (when (seq sur)
+                  (or (nil? member)
+                     (let [ps (:ps (:ty (fnd (:fn member)))) ms (map-indexed (fn [i a] (if (< i (count ps)) (ics a (nth ps i)) {:rank 4})) args)
+                           over (when (every? some? ms) (filter (fn [[_ cs]] (some true? (map better-ics? cs ms))) viable))]
+                       (cond (or (empty? over) (< (long (worst ms)) 3)) nil
+                             (some #(>= (long (max 3 (long (worst (second %))))) (long (worst ms))) over)
+                             (fail :overload "ambiguous call (operator() and a surrogate call function of '" (:name c) "')")
+                             :else true))))]
+        (when mine
           (cond (empty? viable)
                 (fail :call-object "no match for call to an object of class '" (:name c) "' (no viable surrogate call function)")
                 (not= 1 (count best))
@@ -23409,7 +23422,8 @@
     (let [callee (binding [*cx-callee-node* cn *cx-call-callee* (when (checking?) cn)] (analyze ctx cn))
           args (analyze-args ctx an)]
       (if (and (abi/class? (abi/unq (:ty callee))) (not= :fnset (:op callee)))
-        (or (operator-call ctx "()" (into [callee] args))
+        (or (let [m (operator-call ctx "()" (into [callee] args))]
+              (or (when (and m (not (checking?))) (surrogate-call ctx callee args m)) m))
             (when-not (checking?) (surrogate-call ctx callee args))
             ;; (cpp-read-indep, the checker: [over.call.object]/1-2, a call of a class object whose class and bases declare no
             ;; operator() and no non-template conversion function (a conversion function template gives no surrogate call
