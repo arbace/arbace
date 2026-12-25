@@ -48,3 +48,13 @@ fn u3(f: for<'x, 'y> fn(&'x u8, &'y u8) -> &'x u8) -> for<'x, 'y> fn(&'x u8, &'y
 fn u4(f: fn(&u8) -> &u8) { let r; { let x = 1; r = f(&x); } eat(r); } //~ E0597
 // the result of a type parameter's own clause
 fn v4<K: for<'x> Fn(&'x u8) -> &'x u8>(k: K) -> u8 { let r; { let z = 1; r = k(&z); } *r } //~ E0597
+// a function whose signature lends, given to a library's: what it gives back is known by a projection of its type
+fn first(s: &str) -> &str { s }
+fn v5<'a, 'b>(v: &[&'b str], x: &'a str) -> Vec<&'a str> { v.iter().copied().map(first).collect() } //~ codeless
+//# taken-elided-object
+// rf: lines
+// rf: taken
+trait Ga<'a, T> { fn g(&self) -> &'a str; }
+fn b(x: Box<dyn Ga<'_, i32> + '_>) -> &str { x.g() } //~ E0106
+fn c(x: &dyn Ga<'_, i32>) -> &str { x.g() } //~ E0106
+fn main() {}
