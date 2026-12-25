@@ -42,6 +42,7 @@
    "rf-nll-closure-erased" "a lifetime that the expected signature has lost is one from outside the closure"
    "rf-nll-closure-object" "the bound that `&dyn Tr` leaves out makes a closure's signature unknown"
    "rf-nll-closure-outer" "an object's bound that is the called function's is the lifetime of the reference to it"
+   "rf-nll-closure-written" "an object's bound that a closure's parameter's written type names is the reference's lifetime"
    "rf-nll-closure-given" "the function's clauses are not known within its closures"
    "rf-nll-closure-live" "a closure outlives a region where its signature does" "rf-nll-unbound" "a binder's region that inference left in a local is nobody's" "rf-nll-closure-item" "what an iterator gives by a closure is not known" "rf-nll-closure-hidden" "an opaque type's bound says nothing of what a closure within it gives back"
    "rf-nll-closure-sig" "a closure's parameters' own lifetimes come from outside" "rf-nll-closure-asks" "what a closure's body asks is not asked where it is made"
@@ -529,30 +530,40 @@
 
 (defn- marked
   "The closure's parameter's type P with its binder's regions as the signature that its place expects has them, E; [:unsure] where E's is of another form,
-  erased or a variable (`Fn(&str) -> Box<dyn Debug + '_>`, an object's: it may be the binder's), or as the source's bound has the binder's (`[:re-bound nil N]`,
+  erased or a variable (`Fn(&str) -> Box<dyn Debug + '_>`, an object's, within its type alone: it may be the binder's), or as the source's bound has the binder's (`[:re-bound nil N]`,
   `[:re-bound \"'q\" :for]`: an object's in an object's signature), but where a signature within the type, IN?, has a binder of its own"
-  ([p e] (marked p e false))
-  ([p e in?]
+  ([p e] (marked p e false false))
+  ([p e in? obj?]   ; (OBJ?: within an object's type, the one place where a clause's own binder loses its marks)
    (let [k (when (vector? e) (nth e 2 nil)) lost? (not (f? "rf-nll-closure-erased"))]
-     (cond (and (vector? e) (#{:re-erased :re-var} (first e)) (c/region? p) lost?) [:unsure]
+     (cond (and (vector? e) (#{:re-erased :re-var} (first e)) (c/region? p) obj? lost?) [:unsure]
            (and (vector? e) (= :re-bound (first e)))
            (cond (= :inner k) (if (c/region? p) e [:unsure])
                  (and lost? (or (= :for k) (and (number? k) (not in?)))) [:unsure]
                  (or (= :anon k) (= :left k) (number? k) (= :for k) (and (string? (second e)) (= 2 (count e)))) p
                  :else [:unsure])
-           (and (map? p) (map? e)) (into {} (for [[a b] p] [a (marked b (get e a) in?)]))
+           (and (map? p) (map? e)) (into {} (for [[a b] p] [a (marked b (get e a) in? obj?)]))
            ;; (`&dyn Tr`: the object's own bound, left out, is the reference's lifetime, as `under` gives it: erased, or the same one as the source's bound
            ;; has it; a variable may be a written one of the called function's, `&mut (dyn Tr + 'a)`)
            (and (vector? p) (vector? e) (= :ref (first p) (first e)) (= :dyn (first (nth p 3)) (first (nth e 3))) (not (f? "rf-nll-closure-object"))
                 (let [[k nm n] (peek (nth e 3)) r (second e)]
                   (or (= :re-erased k) (and (= :re-bound k) (= r (cond (= :for n) [:re-bound nm :inner] (number? n) [:re-bound nil :inner (dec (long n))]))))))
-           (marked p (assoc e 3 (conj (pop (nth e 3)) [:re-bound nil :left])) in?)
+           (marked p (assoc e 3 (conj (pop (nth e 3)) [:re-bound nil :left])) in? obj?)
            (and (vector? p) (= :closure (first p))) p
            (and (vector? p) (vector? e) (= (count p) (count e)) (or (not (keyword? (first p))) (= (first p) (first e))))
            (let [own? (case (first p) :fnptr true :dyn (str/starts-with? (str (first (:principal (second e)))) "core::ops::function::Fn") in?)]
              ;; (an object's bound known to be from outside, `&mut (dyn Tr + 'a)`, says so: `under` gives the reference's to one that is erased)
-             (vec (map-indexed (fn [i x] (if (and (= :dyn (first p)) (= 2 i) (= [:re-erased] x) (not= :left (nth (nth e i) 2 nil)) (= x (marked x (nth e i) in?)) (not (f? "rf-nll-closure-outer"))) [:re-bound nil :anon] (marked x (nth e i) (if (and (= :dyn (first p)) (not= 1 i)) in? own?)))) p)))
+             (vec (map-indexed (fn [i x] (if (and (= :dyn (first p)) (= 2 i) (= [:re-erased] x) (not= :left (nth (nth e i) 2 nil)) (= x (marked x (nth e i) in? true)) (not (f? "rf-nll-closure-outer"))) [:re-bound nil :anon] (marked x (nth e i) (if (and (= :dyn (first p)) (not= 1 i)) in? own?) (or obj? (= :dyn (first p)))))) p)))
            :else p))))
+
+(defn- bounded
+  "The closure's parameter's type P, an object's bound that its written type W names (`|d: &(dyn Tr + 'a)|`, 'static) said to be from outside, as `marked` says one"
+  [p w]
+  (cond (and (map? p) (map? w)) (into {} (for [[a b] p] [a (bounded b (get w a))]))
+        (and (vector? p) (vector? w) (= (count p) (count w)) (= (first p) (first w)) (not (inner? p)))
+        (let [v (mapv bounded p w) b (peek w)]
+          (if (and (= :dyn (first p)) (= [:re-erased] (peek v)) (or (#{:re-static :re-early} (first b)) (and (= :re-bound (first b)) (string? (second b))))) (conj (pop v) [:re-bound nil :anon]) v))
+        (and (vector? p) (vector? w) (= (count p) (count w)) (not (keyword? (first p)))) (mapv bounded p w)
+        :else p))
 
 (defn- closure-sig
   "The signature of the closure's body BODY, its binder's regions `:inner` and the others erased, or nil where that is not known"
@@ -560,6 +571,7 @@
   (let [t (nth (:local-tys body) 1) [_ _ sig] (if (= :ref (first t)) (nth t 3) t) {:keys [ins out]} (:closure-ins body)
         ;; (a region that inference carried from a parameter into another's type or the result's is none of the binder's there)
         sig {:inputs (if ins (mapv #(marked (tc/unbound %1) %2) (:inputs sig) (concat ins (repeat nil))) (vec (:inputs sig))) :output (marked (tc/unbound (:output sig)) out)}
+        sig (if (f? "rf-nll-closure-written") sig (update sig :inputs #(vec (map-indexed (fn [i p] (bounded p (get (:decl-tys body) (+ 2 (long i))))) %))))
         sure? (fn sure? [x] (cond (map? x) (every? sure? (vals x)) (vector? x) (and (not= [:unsure] x) (every? sure? x)) :else true))
         all (fn all [x] (cond (and (f? "rf-nll-closure-sig") (inner? x)) [:re-erased] (map? x) (into {} (for [[a b] x] [a (all b)])) (vector? x) (mapv all x) :else x))]
     (when (sure? sig) (all sig))))

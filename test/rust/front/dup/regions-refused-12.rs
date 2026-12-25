@@ -31,4 +31,9 @@ fn v5(f: impl for<'x> FnMut(&'x dyn Tr, &mut Vec<Box<dyn Tr + 'x>>)) {}
 fn hs(d: &(dyn Tr + 'static)) {}
 fn v6(f: impl FnMut(&dyn Tr)) {}
 fn x5() { v6(|d| hs(d)); } //~ E0521
+// (a29f's: beside regions-accepted-18's closures that write their parameter's object's lifetime)
+fn tag<'a>(d: &(dyn Tr + 'a)) -> &'a str { "" }
+fn c1<'a>(l: &mut Vec<&'a (dyn Tr + 'a)>) { let mut g = |d: &(dyn Tr + 'a)| l.push(d); } //~ E0521
+fn c2<'a>(x: &(dyn Tr + 'a)) -> &'static str { let g = |d: &(dyn Tr + 'a)| -> &'static str { tag(d) }; g(x) } //~ codeless
+fn c4<'a>(l: &mut Vec<&'a str>) { let mut g = |d: &(dyn Tr + 'a), s: &str| l.push(s); } //~ E0521
 fn main() {}

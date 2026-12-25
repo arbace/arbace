@@ -21,4 +21,7 @@ fn o6<'a>(k: &'a str) { i5::<'a, _>(|s| Box::new(s)); } //~ codeless
 // (and where inference has a variable for the bound that `&dyn Tr` leaves out among the parameters)
 fn i6<'a>(f: Box<dyn FnMut(&str, &dyn Debug) + 'a>) {}
 fn o7(k: &str) { let mut l = vec![k]; i6(Box::new(|s, _| l.push(s))); } //~ E0521
+// (a29f's) a lifetime written in a call's turbofish is not asked
+fn g2<'a: 'a>(s: &'a str) {}
+fn o8() { let k = String::new(); g2::<'static>(&k); } //~ E0597
 fn main() {}

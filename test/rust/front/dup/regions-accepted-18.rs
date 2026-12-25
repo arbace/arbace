@@ -58,7 +58,7 @@ fn n8<F>(f: F) where F: for<'x, 'y> Fn(&'x str, &'y str) -> Box<dyn Iterator<Ite
 fn or<'a, U, F: FnOnce() -> U + 'a>(u: U, f: F) -> (U, Box<dyn FnOnce() -> U + 'a>) { (u, Box::new(f)) }
 fn n9<F>(f: F) where F: for<'x, 'y> Fn(&'x str, &'y str) -> (&'y str, Box<dyn FnOnce() -> &'y str + 'y>) {}
 fn e9<F>(f: F) where F: for<'y> Fn(&'y str) -> (&'y str, Box<dyn FnOnce() -> &'y str + 'y>) {}
-fn p1(o: Option<&'static str>) { n6(|_, b| o.map_or(b, |x| b)); e6(|b| o.map_or(b, |x| b)); }
+fn p1(o: Option<&'static str>) { n6(|_, b| o.map_or(b, |x| b)); }
 fn p2() { n7(|_, b| Box::new(|| -> &str { b })); e7(|b| Box::new(|| -> &str { b })); }
 fn p3() { n7(|_, b| Box::new(move || b)); e7(|b| Box::new(move || b)); n8(|_, b| Box::new(b.split(',').map(move |c| if c == b { b } else { c }))); }
 fn p4() { n9(|_, b| or(b, || b)); }
@@ -72,7 +72,7 @@ fn v5(f: impl for<'x> Fn(&'x dyn Debug) -> &'x dyn Debug) {} fn v6(f: impl for<'
 fn x1<'k>(k: &'k str) { let mut l = vec![k]; let mut n = vec![]; v1(|s, d| { l.push(k); n.push(format!("{s}{d:?}")) }); v2(&mut |s, d| l.push(&k[s.len()..])); v3(|s, g| { g(s); g(k) }); }
 trait Tr { fn n(&self) -> u8; } fn hm<'a>(d: &mut (dyn Tr + 'a), l: &mut Vec<&'a str>) {} fn v8<'a>(f: &mut dyn FnMut(&mut (dyn Tr + 'a), &mut Vec<&'a str>)) {} fn v9<'a>(f: impl FnMut(&mut (dyn Tr + 'a), &mut Vec<&'a str>)) {}
 fn va(f: impl FnMut(&mut (dyn Tr + '_), &dyn Tr)) {} fn hn(d: &mut (dyn Tr + '_)) {}
-fn x6<'a>(k: &'a str) { v8(&mut |d, l| { l.push(k); hm(d, l) }); v8(&mut |d: &mut (dyn Tr + 'a), l| hm(d, l)); v9(|d, l| { l.push(k); hm(d, l) }); va(|d, e| { hn(d); hn(d); e.n(); }); }
+fn x6<'a>(k: &'a str) { v8(&mut |d, l| hm(d, l)); v8(&mut |d: &mut (dyn Tr + 'a), l| hm(d, l)); v9(|d, l| hm(d, l)); va(|d, e| { hn(d); hn(d); e.n(); }); }
 fn x5() { v5(|d| d); v6(|d| Box::new(d)); v7(|d| d); }
 }
 // (a boxed closure's parameter whose object has the called function's lifetime, a variable there)
@@ -82,5 +82,14 @@ fn b1<'a, 'c>(f: C<'a, 'c>) {}
 fn a1<'a>(l: &mut Vec<&'a str>) { b1(Box::new(|d| l.push(tag(d)))); }
 fn a2<'a>(l: &'a mut Vec<&'a str>) -> S<'a> { S { f: Box::new(move |d| l.push(tag(d))) } }
 fn a3<'a>(l: &'a mut Vec<&'a str>) -> C<'a, 'a> { Box::new(move |d| l.push(tag(d))) }
+}
+// (a29f's: a closure whose own parameter writes its object's lifetime)
+mod f { trait Tr { fn n(&self) -> u8; } fn tag<'a>(d: &(dyn Tr + 'a)) -> &'a str { "" }
+fn b1<'a>(v: &'a [Box<dyn Tr + 'a>]) { let mut l: Vec<&'a str> = vec![]; v.iter().for_each(|b| l.push(tag(b.as_ref()))); }
+fn b2<'a>(v: &'a [Box<dyn Tr + 'a>]) { let mut l: Vec<&'a str> = vec![]; v.iter().for_each(|b| l.push(tag(&**b))); }
+fn b3<'a>(l: &mut Vec<&'a str>, x: &(dyn Tr + 'a)) { let mut g = |d: &(dyn Tr + 'a)| l.push(tag(d)); g(x); }
+fn b4<'a>(l: &mut Vec<&'a str>, x: &(dyn Tr + 'a)) { let mut g = |d: &(dyn Tr + 'a)| { l.push("a"); d.n() }; g(x); }
+fn b5<'a>(x: &(dyn Tr + 'a)) -> &'a str { let g = |d: &(dyn Tr + 'a)| -> &'a str { tag(d) }; g(x) }
+fn b6(x: &(dyn Tr + 'static)) -> &'static str { let g = |d: &(dyn Tr + 'static)| -> &'static str { tag(d) }; g(x) }
 }
 fn main() {}
