@@ -3909,7 +3909,8 @@ checker's `:cv`); an integer quotient's |c| < |d| in the part type; `z ?: w`; gc
 **Refused by name still**, each with its reason: `setjmp` and its kin (a Go function's frame cannot be entered again); a VLA's size
 of an unsigned name or of a call (the unit holds no operation for it); a pointer to a VLA declared by the program, a parameter
 `int a[n][m]` among them (its size is not carried); a VLA of an inner block a goto enters or leaves; a bit-field after a VLA member
-(ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; a
+(ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; one
+given by value to a variadic function (its caller printed `int64(nil)` until cgo-vla-arg-1225: test/c/run/vla-struct.c, in the sample); a
 `goto *` in a nested function to its parent's label; a nested constructor (above); `_Generic` (`core.generic`) and
 a `_Float16` value, not taken up here.
 
@@ -3923,7 +3924,7 @@ check gcc's bits themselves; `cgo-frame-room.c`'s two runs each other's, since i
 |---|---|---|
 | `cgo-nested-live.c` | 15 / 17 (`longjumps`, `jumped`: `setjmp`) | `nested-stale`, `nested-keep` |
 | `cgo-nested-out.c` | 16 / 16 | `exit-label`, `exit-mark`, `nested-first` |
-| `cgo-var-struct.c` | 11 / 11 | `var-offset`, `var-copy`, `vla-align` |
+| `cgo-var-struct.c` | 11 / 17 (cgo-vla-arg-1225: a structure of variable size given or taken by value, a member of an assignment's value) | `var-offset`, `var-copy`, `vla-align` |
 | `cgo-effects.c` | 38 / 38 | `const-effect` |
 | `cgo-frame-room.c` | 14 / 14 (§14.14: 9 / 10) | `vla-value`, `var-elem` |
 | `cgo-complex.c` | 32 / 32 | §14.14's four, `cx-real` |
