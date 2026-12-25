@@ -9282,23 +9282,24 @@
 (defn- espec-member-class!
   "cpp-dep-bases-1225, the code generator: `template <> struct Q<int>::C : B<int> {...};`, [temp.expl.spec]/1 (1.4), a member class of a class
   template explicitly specialized: \"no primary template C\" before. Q<int> is instantiated ([temp.expl.spec]/17) and its C made from `n`; a C the
-  template defines is made again in place, when Q<int> was named first by such a specialization: an implicit instantiation of C may have
-  been used otherwise, ill-formed ([temp.expl.spec]/7), and is refused. True when `n` is one."
+  template defines is made again in place, unless something needed it complete: a member, a base or a variable of its type, an
+  implicit instantiation then, ill-formed ([temp.expl.spec]/7), refused as both compilers do (its size asked for before is not seen, as an
+  earlier use of any specialization is not, doc/core/LIMITS.md). True when `n` is one."
   [scope n]
   (when-not (or (sema/checking?) (some #(= "TemplateArgument" (:kind %)) (kids n)))
-    (when-let [[cn qt nested] (ool-qualifier n)]
-      (let [tid (try (ool-class-template scope cn qt) (catch arbace.lang.ExceptionInfo _ nil))
-            before (set (vals (:insts (some-> tid tmpl))))
-            ty (abi/unq (sema/resolve-type scope qt))
+    (when-let [[_ qt nested] (ool-qualifier n)]
+      (let [ty (abi/unq (sema/resolve-type scope qt))
             member (fn [k nm] (some #(when (and (= :type (:e %)) (not (:typedef %)) (abi/class? (:ty %))) (:id (:ty %)))
                                     (.get ^java.util.HashMap (:names (:scope (abi/cls k))) nm)))
             q (when (abi/class? ty) (reduce (fn [k nm] (when k (member k nm))) (:id ty) nested))
             id (when q (member q (:name n)))]
         (when id
-          (when-not (contains? before (:id ty)) (abi/update-cls! (:id ty) assoc :espec-first true))
-          (let [c (abi/cls id)]
+          (let [c (abi/cls id)
+                its? (fn [t] (let [t (abi/unq t)] (if (abi/arr? t) (recur (:of t)) (and (abi/class? t) (= id (:id t))))))]
             (when (:complete c)
-              (when-not (and (:espec-first (abi/cls (:id ty))) (not (:espec-member c)))
+              (when (or (:espec-member c)
+                        (some (fn [[_ k]] (or (some #(= id (:cls %)) (:bases k)) (some #(and (:ty %) (its? (:ty %))) (:fields k)))) @abi/*classes*)
+                        (some (fn [[_ v]] (and (map? (:ty v)) (its? (:ty v)))) @sema/*vars*))
                 (fail :template "specialization of '" (:name c) "' after instantiation"))
               (swap! abi/*classes* assoc id (assoc (select-keys c [:id :name :path :outer :union :ldisc])
                                                    :scope (new-scope :class (:outer c) :cls id :path (conj (vec (:path c)) [:cls id])) :fields [] :bases []))

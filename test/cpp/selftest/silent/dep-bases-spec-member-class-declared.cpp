@@ -1,0 +1,3 @@
+// cpp-dep-bases-1225 (a99929's reading): a member class's specialization declared before it is defined
+extern "C" int printf(const char *, ...); int v() { return 1; } template <class T> struct B { int v() { return 2; } }; template <int N> struct BN { int v() { return 20 + N; } };
+template <class T> struct Q { struct C { T t; int g() { return 100; } }; struct D; template <class U> struct M { int g() { return 7; } }; C *p; int own() { return C().g(); } struct F { struct G { int g() { return 50; } }; }; static int h(C *c) { return c->g(); } }; template <> struct Q<short>::C; Q<short>::C *fw; template <> struct Q<short>::C { char big[40]; int g() { return sizeof(*this); } }; int main() { printf("%d %d\n", Q<short>::C().g(), (int)sizeof(Q<short>::C)); }

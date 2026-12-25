@@ -5895,12 +5895,14 @@
   - a member class of a class template's specialization and a class local to a templated function, K, O::K, B<K>, L2: a member of the current
     instantiation, or a type of a templated function, dependent and not the current instantiation itself; a member class template, M<int>;
   - an alias declared in such a scope, when the type written for it is dependent (:alias-text);
-  - a parameter of a templated function whose written type is dependent or has a placeholder, B<decltype(x)>.
+  - a parameter of a templated function whose written type is dependent or has a placeholder, B<decltype(x)>;
+  - an enumerator of an enumeration declared there, and a constant whose initializer names one of these, B<f> of `static const int f = sizeof(T);`.
+  A name after `::` is its qualifier's member, whatever a template there has by that word (a99929's reading).
   The class's own enclosing specialization is the current instantiation: no dependent base alone (`struct L : O`), dependent in an
   argument or a qualifier. O<int>::K, B<int> and a name declared outside of every template do not depend; nor does anything in an explicit
-  specialization, by it."
-  ([scope qt] (enclosing-dependent-base? scope qt 0))
-  ([scope qt ^long depth]
+  specialization, by it. With `names?`, whether the text `qt`, an initializer, has such a name."
+  ([scope qt] (enclosing-dependent-base? scope qt 0 false))
+  ([scope qt ^long depth names?]
    (let [qt (str/trim (str/replace (str qt) #"\s*\.\.\.\s*$" ""))]
      (boolean
        (when (and (< depth 16) (seq qt) (templated-scope? scope))
@@ -5919,19 +5921,24 @@
                              (or (:targ e) (and (= :tparams (:kind s)) (not= :type (:e e)))) [nm (case (:e e) :type (ph nm) (:tmpl :ttp) {:e :ttp :i 0 :tid -1 :pos -1} {:e :nttp :i 0 :tid -1 :ty (:ty e) :pos -1})]
                              (and (= :tmpl (:e e)) (= :class (:tk e)) (= :class (:kind s))) [nm {:e :ttp :i 0 :tid -1 :pos -1}]
                              (= :type (:e e))
-                             (cond (:alias-text e) (when (enclosing-dependent-base? s (:alias-text e) (inc depth)) [nm (ph nm)])
+                             (cond (:alias-text e) (when (enclosing-dependent-base? s (:alias-text e) (inc depth) false) [nm (ph nm)])
                                    (:typedef e) nil
                                    (contains? current id) (when-not (or (= nm qt) (re-find (re-pattern (str "(?:^|\\W)" nm "\\s*<")) qt)) [nm (ph nm)])
                                    :else [nm (ph nm)])
                              (and (= :var (:e e)) (= :param (:storage (var* (:id e)))))
                              (let [f (some-> (second (peek (vec (:path s)))) :id fnd)
                                    t (some #(when (and (= "ParmVarDecl" (:kind %)) (= nm (:name %))) (get-in % [:type :qualType])) (kids (:node f)))]
-                               (when (and t (or (re-find #"\bauto\b" t) (enclosing-dependent-base? (or (:def-scope f) (:scope f) s) (str/replace t #"[&*\s]+$" "") (inc depth))))
+                               (when (and t (or (re-find #"\bauto\b" t) (enclosing-dependent-base? (or (:def-scope f) (:scope f) s) (str/replace t #"[&*\s]+$" "") (inc depth) false)))
                                  ::dependent))
+                             (or (= :enumerator (:e e))
+                                 (and (= :var (:e e))
+                                      (let [v (var* (:id e)) i (or (:init v) (:init-node v)) t (when (and (map? i) (:range i)) (node-text i))]
+                                        (and t (enclosing-dependent-base? s t (inc depth) true)))))
+                             [nm {:e :nttp :i 0 :tid -1 :ty (or (:ty e) abi/int*) :pos -1}]
                              :else nil))))
-               ps (vec (keep stand (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" qt))))]
+               ps (vec (keep stand (distinct (re-seq #"(?<!::\s{0,4})(?<!::\s{0,4}template\s{1,4})\b[A-Za-z_][A-Za-z_0-9]*" qt))))]
            (cond (empty? ps) false
-                 (some #(= ::dependent %) ps) true
+                 (or names? (some #(= ::dependent %) ps)) true
                  :else (let [ss (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope) :extern-c (:extern-c scope))]
                          (doseq [[nm e] ps] (enter! ss nm e))
                          (try ((requiring-resolve 'arbace.cpp.template/dependent?)
@@ -5940,12 +5947,19 @@
 
 (defn- current-instantiation?
   "Whether the base specifier `qt` of a class declared in `scope`, the class `id`, names the current instantiation, [temp.dep.type]/1: an
-  enclosing class template's specialization by its injected-class-name, O, or with the template's own parameters, O<T>."
+  enclosing class template's specialization by its injected-class-name, O, with the template's own parameters, O<T>, or by an alias of one
+  of these declared within it. An alias from outside names a finished class, `typedef X<int> XI;`, X<int>'s own member class's base too."
   [scope qt id]
-  (boolean
-    (when (some #(and (= :class (:kind %)) (= id (:cls %))) (take-while some? (iterate :parent scope)))
-      (let [qt (str/trim (str qt)) i (.indexOf qt "<")]
-        (or (neg? i) (enclosing-dependent-base? scope qt))))))
+  (let [chain (vec (take-while some? (iterate :parent scope)))]
+    (boolean
+      (when (some #(and (= :class (:kind %)) (= id (:cls %))) chain)
+        (let [qt (str/trim (str/replace (str qt) #"\btypename\b" "")) nm (second (re-find #"^(?:[A-Za-z_]\w*\s*::\s*)?([A-Za-z_]\w*)$" qt))]
+          (cond (str/includes? qt "<") (enclosing-dependent-base? scope qt)
+                (nil? nm) false
+                :else (let [[s e] (some (fn [s] (when-let [es (seq (.get ^java.util.HashMap (:names s) (ucn-name nm)))] [s (peek (vec es))])) chain)]
+                        (if (:typedef e)
+                          (when-let [t (:alias-text e)] (current-instantiation? s t id))
+                          (some? e)))))))))
 
 (defn- declare-class! [scope0 n]
   (or (cx-lazy-member-class! scope0 n)
