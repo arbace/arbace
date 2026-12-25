@@ -1233,7 +1233,8 @@
 ;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
 ;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll; llvm-direct-cures-1223's :fpclass-quiets (a float stored for
 ;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll; llvm-silent-1224's
-;; :sext-held (a variadic argument marked signext passed as held, zero-extended), on llvm-sext-va.ll; x87-inf-1224's
+;; :sext-held (a variadic argument marked signext passed as held, zero-extended), on llvm-sext-va.ll;
+;; :va-float-double (a variadic float left to ci's slot of a double, c-va-align-cx-1224), on llvm-va-float.ll; x87-inf-1224's
 ;; :wide-native-as-is (a classification native given an x86_fp80 called as before, reading its double), on llvm-fp80-classify.ll
 (def ^:dynamic *eh-mutant* nil)
 
@@ -1582,15 +1583,25 @@
             ;; asks the caller (LangRef's "Parameter Attributes"; x86-64's ABI: to 32 bits) and the lowering's does; held
             ;; zero-extended, a printf's %d of i8 signext -1 had read 255
             fixed (when (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2))) (count (remove #{'&} (nth ty 2))))
-            ;; cpp-loud-1224: a misplaced variadic argument (lower/va-misplaced)
-            _ (when fixed
-                (when-let [al (lower/va-misplaced size-align (when gn (:form (get *globals* gn))) (drop fixed args))]
-                  (no :va-align "a variadic argument aligned at " al " bytes (ci lays them every 8)")))
+            ;; c-va-align-1224: a variadic argument aligned at 16 bytes or more has that beside it, where ci starts it (its vaPlace)
+            as (if (and fixed (not= *eh-mutant* :va-unaligned))
+                 (vec (map-indexed (fn [i an] (if-let [al (when (and (>= (long i) (long fixed)) (#{'aw 'am} (first an))) (lower/va-boundary size-align (nth args i)))]
+                                                (apply list (concat an [al]))
+                                                an))
+                                   as))
+                 as)
             as (if (and fixed (not= *eh-mutant* :sext-held))
                  (vec (map-indexed (fn [i an] (let [a (nth args i) w (int-bits (first a))]
                                                 (if (and (>= (long i) (long fixed)) w (< (long w) 32) (some #{:signext} a) (= 'ai (first an)))
                                                   (list 'ai (sx w (second an)))
                                                   an)))
+                                   as))
+                 as)
+            ;; c-va-align-cx-1224: a variadic float is its four bytes (a class's eightbyte), where ci's slot of an F argument holds a double
+            as (if (and fixed (not= *eh-mutant* :va-float-double))
+                 (vec (map-indexed (fn [i an] (if (and (>= (long i) (long fixed)) (= 'af (first an)) (= 'float (first (nth args i))))
+                                                (list 'ai (list 'ld "u32" (list 'seq [(list 'ef (list 'fst "f32" (list 'fp (scratch!)) (second an)))] (list 'fp (scratch!)))))
+                                                an))
                                    as))
                  as)
             ;; a va_list passed to libc's v* functions is its address, ci's va_list being x86-64's struct since after-tag 276, as the
@@ -1767,9 +1778,11 @@
       landingpad (landingpad-stmts res x)
       (extractelement insertelement shufflevector) (no :vector (str h))
       ;; va_arg (queue 867, the lowering's LL6 for ci): from the IR's SysV va_list's overflow_arg_area (ci's va_list, at 8), the
-      ;; next slot, the area advanced by the size rounded to 8 (ci's vaarg)
-      va_arg (let [[_ [pt p] t] x a (list 'vaarg (list 'adds (opnd p pt) '(i 8) 1) (if (agg? t) (first (size-align t)) (max 8 (long (first (size-align t))))))]
-               (setv (if (agg? t) a (load-node t a))))
+      ;; next slot, the area advanced by the size rounded to 8 (ci's vaarg), first to a multiple of an alignment of 16 or more (c-va-align-1224)
+      va_arg (let [[_ [pt p] t] x at (list 'adds (opnd p pt) '(i 8) 1) a (list 'vaarg at (if (agg? t) (first (size-align t)) (max 8 (long (first (size-align t))))))
+                   up (when-let [al (lower/va-boundary size-align [t])]
+                        [(list 'x (list 'ei (list 'st "p" at (list 'bin "and" "u64" (list 'adds (list 'ld "p" at) (list 'i (dec (long al))) 1) (list 'i (- (long al)))))))])]
+               (into (vec up) (setv (if (agg? t) a (load-node t a)))))
       (no :instruction "the instruction " h)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
