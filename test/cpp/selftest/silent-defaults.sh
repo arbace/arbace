@@ -32,6 +32,11 @@
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
+# cpp-param-shadow-1224: tparam-shadow-*, a template parameter's name declared again within its scope ([temp.local]/6), refused by name
+# (generated silently before; refused by both g++ 15.2 and clang++ 23, main's runs); tparam-ok-*, the right neighbours ([temp.local]/7,
+# /8, siblings, a friend's name) with their output by both compilers, and those the compilers differ on, which we take (using-nondep-base,
+# member-nondep-base, init-capture) or both take (using-block). Not here: /7 in a member's definition outside its class, whose member
+# hides the parameter of its name, which the generator gets wrong (it takes the parameter; checker-right/tparam-hidden-ool*).
 # cpp-checker-five-1224: partial-friends, a friend class template's partial specializations, whose arguments name private members.
 # cpp-checker-road-1224: noexcept-class-operand, a noexcept-specifier's operand of class type.
 # cpp-explicit-inst-1224: explicit-inst, -2, -3 with NAME.names and NAME.vars, what explicit instantiations define; explicit-inst-no-*, one that

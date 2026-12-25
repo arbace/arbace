@@ -5974,6 +5974,8 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Classes (clang's ParseClassSpecifier, ParseCXXMemberSpecification)
 
+(declare dependent-arg?)
+
 (defn- parse-bases
   "A base-clause after its :, the class scope `cs` given the bases' scopes: the :bases entries; each base's name (its
   last part's) and whether it is virtual added to `order`."
@@ -5990,6 +5992,7 @@
               (soft-diag! p (ix p) "keyword 'typename' not allowed in this context (the base class is implicitly a type)")
               (adv! p))
           drop (volatile! false)
+          nds (volatile! nil)
           sb (ix p)
           ty (if (is? p "decltype")
                (let [ds (parse-decl-specs p :type-id)] (ds-type ds))
@@ -6046,6 +6049,9 @@
                                           (some (fn [i] (let [^T t (tok-at p i)] (and (identical? :id (.-k t)) (:tparam (lookup (scope p) (.-s t))))))
                                                 (range (long (:ab lp)) (inc (long (:ae lp))))))
                                      (assoc :dep-base true))))
+                 (when (and (not (skim? p)) (:ent qn) (not (:tparam (:ent qn))) (instance? Scope (ent-scope (:ent qn)))
+                            (not (some (fn [part] (some #(dependent-arg? p %) (:args part))) (:parts qn))))
+                   (vreset! nds (ent-scope (:ent qn))))
                  (pack-indexed p {:t :n :s (name-str p qn)})))
           pk-i (ix p)
           pack (accept! p "...")
@@ -6058,7 +6064,9 @@
                                              (let [en (lookup (scope p) (.-s t))] (and (map? en) (= :type (:k en)) (not (:pack en)) (not (:tparam en)))))))
                                (range sb pk-i)))
               (soft-diag! p pk-i "expansion pattern contains no parameter packs"))
-          b (cond-> {:type {:qualType (qt ty)} :writtenAccess (or acc "none")} virt (assoc :isVirtual true) pack (assoc :isPackExpansion true))
+          b (cond-> {:type {:qualType (qt ty)} :writtenAccess (or acc "none")} virt (assoc :isVirtual true) pack (assoc :isPackExpansion true)
+              ;; (cpp-param-shadow-1224: a non-dependent base's scope, for [temp.local]/8 at the class's node, which drops the key)
+              @nds (assoc :_nds @nds))
           out (if @drop out (conj out b))]
       (if (accept! p ",") (recur out) out))))
 
@@ -6561,10 +6569,21 @@
               ;; GNU attributes after the closing brace appertain to the class
               post (when (or (is? p "__attribute__") (is? p "__attribute")) (attr-nodes p))
               fin-n (when fin [(node p "FinalAttr" fin fin {})])
+              ;; (cpp-param-shadow-1224, [temp.local]/8: the enclosing templates' parameters a non-dependent base's member or name hides
+              ;; in the class, :_bhidden, which the checker's [temp.local]/6 leaves alone there; g++ takes such a redeclaration)
+              bh (when-let [ss (seq (keep :_nds bases))]
+                   (vec (distinct (for [s (loop [s (scope p) out []] (cond (or (nil? s) (= :ns (sc/kind-of s))) out
+                                                                          (= :tparams (sc/kind-of s)) (recur (sc/parent-of s) (conj out s))
+                                                                          :else (recur (sc/parent-of s) out)))
+                                        [nm en] (sc/names-of s)
+                                        :when (and (:tparam en) (some #(or (sc/find-in % nm) (= nm (:name (sc/ent-of %)))) ss))]
+                                    nm))))
+              bases (if (some :_nds bases) (mapv #(dissoc % :_nds) bases) bases)
               n (node p "CXXRecordDecl" kb e
                       (cond-> {:tagUsed kw :completeDefinition true :bases bases :inner (vec (concat attrs post fin-n members))
                                :loc (loc p (if lp (long (:i lp)) kb))}
                         (seq cm-uses) (assoc :_cm-uses (into {} cm-uses))
+                        (seq bh) (assoc :_bhidden bh)
                         ;; g++ lays a class out under the limit in force at its `}`, a template's instances under its definition's
                         (pack-at e) (assoc :_pack (pack-at e))
                         nm (assoc :name nm)
@@ -6863,12 +6882,17 @@
                                                   (.get byargs (mapv #(arg-str p %) (:args part)))))))))))
                    (range (count ps))))))
 
+(declare dependent-arg?)
+
 (defn- outer-tparam-names
   "cpp-checker-share-1224 (A25, the checker's [temp.local]/6): the names of the template parameters of the headers a qualified
   declarator-id's qualifier takes (qtmpl-count), which wrap-template leaves out of the tree, less those a member of the class it names
-  hides ([temp.local]/7): what the definition's parameters and block declarations may not declare again."
+  hides ([temp.local]/7): what the definition's parameters and block declarations may not declare again. (cpp-param-shadow-1224: no
+  more headers than the qualifier has template-ids of dependent arguments: a friend's `template <class T> friend bool M<int>::ok(T);`
+  names a member of a specialization, its header ok's own, not one of M's.)"
   [^P p qn]
-  (let [k (long (qtmpl-count p qn))]
+  (let [k (min (long (qtmpl-count p qn))
+               (long (count (filter (fn [part] (some #(dependent-arg? p %) (:args part))) (butlast (:parts qn))))))]
     (when (and (pos? k) *full-headers* (not (skim? p)))
       (let [cs (:scope (:q qn))
             tss (loop [s (scope p) out ()] (cond (or (nil? s) (= :ns (sc/kind-of s))) out
@@ -9972,7 +9996,12 @@
                           ;; (cpp-s15, CP392 (a): the code generator's: the declaration's tokens as the preprocessor gave them, `using
                           ;; std :: vector` for <vector>'s `using _GLIBCXX_STD_C::vector;`, whose source text is the macro's name)
                           out (conj out (node p (cond (not dep) "UsingDecl" tn "UnresolvedUsingTypenameDecl" :else "UnresolvedUsingValueDecl") b e
-                                              (if *full-headers* {:_text (tok-text p b e)} {})))]
+                                              (cond-> (if *full-headers* {:_text (tok-text p b e)} {})
+                                                ;; (cpp-param-shadow-1224: the name it declares and its place, private keys no tree check
+                                                ;; reads, for [temp.local]/6, arbace.repr.cpp.sema's tparam-redeclarations; the main file's, a class's: a
+                                                ;; block's `using N::T;` in a template of a parameter T both compilers take)
+                                                (and (:s lp) (:i lp) (not (skim? p)) (main-tok? p (long (:i lp))) (= :class (sc/kind-of (sc/decl-scope (scope p)))))
+                                                (assoc :_uname (:s lp) :_uloc (loc p (long (:i lp)))))))]
                       (if (accept! p ",") (recur out) out))))]
         (expect! p ";")
         out)))))
