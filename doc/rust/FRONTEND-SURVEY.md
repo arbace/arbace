@@ -10045,5 +10045,15 @@ Left, refused by name: a function pointer as an inline const's value (`const { i
 function pointers); a static read through a cast of an atomic's address, since `AtomicI32::new(3)` has no body here (the row of core's const functions); `const W: usize = { let c = |x: i32| x; 2 };`
 as a length.
 
+The Mac's reading (20 programs, seven refused by name, three causes; rust-small-consts-2-1225):
+- **a length by a type's own constant**, `[0u8; K::C.len()]` (rf-array-len-assoc; b228): the constant of the one inherent impl that has it, of a type without parameters. A type that a
+  parameter is written in has none (`W::<N>::C.len()`, which rustc refuses; b232);
+- **a constant that reads a static**, `const C: usize = B + 1;` and `const { B }` in a generic function (rf-const-static; b229): the same reading as a static's, but only of one that cannot
+  change, since rustc refuses the others in a constant (E0080; rf-const-static-mut; b230). A constant and a static that need each other have no value (E0391; b231);
+- `static PART: &[i32] = A.split_at(1).1;` stays refused, and so does what reads it: `split_at` has no body here (LIMITS.md's row of core's const functions). No pointer to a third static.
+
+Left, refused by name though right, each run: a length by `<K as Tr>::C.len()`, `W::<2>::C.len()` and, within the impl, `Self::C.len()`; a constant that is a static's address
+(`const R: &i32 = &A;`).
+
 A projection that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: for<'x> Tr<'x>`) is refused since rust-regions-4-1225: regions-refused-11.rs.
 Where two returns differ, `if c { s } else { r }`, the code is E0515 where rustc says E0597.

@@ -5631,6 +5631,7 @@
                     inline-by-owner (into {} (for [[nm b _] bodies :let [id (when (and b (= :anon-const (:kind b)) (map? (:def b))) (:id (:def b))) sfx (re-find #"(?:::\{constant#\d+\})+$" (str nm))] :when (and (number? id) sfx)]
                                                [[id sfx] b]))
                     const-vals (atom {})
+                    static-of (atom nil)   ; (rust-small-consts-2-1225: :static-value's function below and what gives a static's body, for a constant that reads a static)
                     unit-variant (fn [tyf vidx fields]
                                    (let [l (try (prog-layout tyf)
                                                 ;; a layout mono refuses: the record's, as the module's table takes it
@@ -5702,7 +5703,16 @@
                                                                 (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" id (.getMessage x))))
                                                                 nil)
                                                               (finally (swap! depth dec)))))
-                                            v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *local-const-call* own-call *arg-values* nil]
+                                            ;; (rust-small-consts-2-1225: `const { B }`, B a static: its value where it can't change; rustc refuses the
+                                            ;; others in a constant, E0080. The address of one is no value here)
+                                            read (when (and @static-of (not= *fault* "rf-const-static"))
+                                                   (fn [{:keys [path name]}]
+                                                     (some (fn [q] (when-let [sb (when (and q (not (contains? *statics-read* q))) ((:body @static-of) q))]
+                                                                     (when (or (= *fault* "rf-const-static-mut") (and (= :static (:kind sb)) (passes/freeze? (:tc (meta (:ret sb)))))) ((:value @static-of) q))))
+                                                           [path name])))
+                                            own-ptr? *static-ptr-value*
+                                            v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *local-const-call* own-call *arg-values* nil
+                                                                                                    *static-ptr-value* (or *static-ptr-value* (some? read)) *static-read* (or read *static-read*)]
                                                                                           ;; K2 (G5): with no record, the types' layouts mono's (an
                                                                                           ;; inline const's size_of, offset_of)
                                                                                           ;; rust-diff-1223: a tuple's, a struct's or an enum's value too, and,
@@ -5714,7 +5724,8 @@
                                                                                                          (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil))) nil
                                                                                                          (when (or own-consts? (not (contains? const-bodies text))) prog-layout)
                                                                                                          local-const true))]
-                                                     (cond (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes))
+                                                     (cond (and read (not own-ptr?) (some (fn [[_ a]] (and (map? a) (:static-ptr a))) relocs)) nil
+                                                           (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes))
                                                            (list 'scalar (bytes->int bytes) (count bytes))
                                                            ;; queue 542: a value with pointers (a function's allocation, named in the
                                                            ;; evaluating body's data: not kept across bodies)
@@ -5874,12 +5885,11 @@
                         ;; struct) evaluated as CTFE evaluates it: its built body by eval-promoted, a static's address its
                         ;; relocation to that static's global (*static-ptr-value*), a function's its function allocation
                         :static-value (do
-                                        (let [memo (atom {})]
-                                          (fn static-value [p]
+                                        (let [memo (atom {}) body-of (fn [p] (some (fn [[nm b _]] (when (and b (= :static (:const-kind b)) (or (= (str nm) (str p)) (= (str nm) (get-in facts [:static-defs p :body-name])))) b)) bodies))]
+                                          (:value (reset! static-of {:body body-of :value (fn static-value [p]
                                             (if (contains? @memo p)
                                               (get @memo p)
-                                              (let [body-of (fn [p] (some (fn [[nm b _]] (when (and b (= :static (:const-kind b)) (or (= (str nm) (str p)) (= (str nm) (get-in facts [:static-defs p :body-name])))) b)) bodies))
-                                                    read (fn [{:keys [path name]}]
+                                              (let [read (fn [{:keys [path name]}]
                                                            (some (fn [q] (when (and q (body-of q))
                                                                            (when (and (not= *fault* "rf-static-read") (not (contains? *statics-read* q)))
                                                                              (static-value q))))
@@ -5929,7 +5939,7 @@
                                                     v (when (and v (vector? (:bytes v))) v)]
                                                 (when-not sb (swap! lines conj (str "static without its built body " p)))
                                                 (swap! memo assoc p v)
-                                                v)))))
+                                                v)))}))))
                         ;; queue 600c: the library statics the record's bodies point at (`static: core::..::WHITESPACE_MAP`), by
                         ;; their crate-qualified path and their path in their crate: runtime-body's static of another crate
                         :lib-statics (record-lib-statics rec-bodies)
