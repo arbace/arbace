@@ -27868,7 +27868,7 @@ the four roads and the JVM differed in:
 1. *A field given twice* (`(deftype T [a a])`, `(defrecord R [a b a])`, `[x-y x_y]`): the JVM refuses the class, every road of ours made it, the last field's
    value under the name. `NewInstanceExpr.compileStub` refuses it with the JVM's error now, by name and class of value as the JVM has them (a `^long a`
    beside an `a` is two fields). Kept program `twofields`; known.edn has stage 0's lines until a seed. A method given twice was refused already; one given twice
-   to `definterface` is still taken.
+   to `definterface` is §33.19's.
 2. *A macro called with a wrong number of arguments, on the core's road*: `Wrong number of args (2)` for none, the two hidden arguments counted.
    `macroexpand1` knows a macro's own error by the fn's name, and corejrt's ArityException had it demunged. Kept program `arities`.
 3. *By design, not judged*: `arbace.xml/parse` (RPS56: the Go build has no SAX; `emit` and the elements are judged); `:line` in a constant's metadata a long on the
@@ -27876,6 +27876,43 @@ the four roads and the JVM differed in:
 
 The check itself had two faults: c2j's road refused a deftype of a core protocol (`arbace.core.protocols/IKVReduce`), whose interface is evaluated here and a
 class of the program in a build (`arbace.lang`'s interfaces, `IProxy` among them, keep the emitter's own answer), and its stand-in of `AOTRestFn` computed one element more of `apply`'s sequence than AOTRestFn does.
+
+### 33.19 The JDK as people use it from Clojure (jdk-ordinary-1225)
+
+39 programs of 2,486 forms, each printed with its value or its exception's class, message and causes: java.time (4 programs), Formatter, MessageFormat and
+DecimalFormat, BigDecimal and BigInteger, regex, StringBuilder and code points, the collections and their views, streams, collectors and gatherers, Optional,
+Comparator, java.util.concurrent, virtual threads, java.nio's buffers and charsets, Base64, zip, Properties, Scanner, UUID, digests and providers, seeded
+randoms, reflection over records, enums, annotations and proxies, method handles, the messages of ordinary exceptions, Math and the boxes, java.io, files, net
+addresses. No locale beyond ROOT and US. 38 are `test/core/clojure/cdiff/jdk/` (by hand, as §33.17's); the 39th, `jdk-next/j05` (the Japanese, Minguo, Thai and
+Hijrah calendars), names classes stage 0 has not and runs with an executable of today as `ARBACE_HOST_EXE`, on the evaluator's road. The four roads give one answer in every row; what they and the JVM differed in:
+
+1. *A method given twice to an interface* (`(definterface I (m []) (m []))`, `gen-interface`, two names of a `defprotocol` that munge alike): the JVM's ClassFormatError, every road of
+   ours made the interface. `Compiler$Image.addInterfaceMethod` refuses it in the JVM's words. Kept program `imeths`; known.edn has stage 0's lines until a seed.
+2. *A throw as a receiver or an argument* (`(.length (throw e))`, `(f (throw e))`): the core's lowering stopped on it (`then` went on after an operation that does not
+   return), and c2j's form of three such rows (the call of a throw, `instance?` of one, the throw of one) was refused by `arbace.classes.analyze`. A throw there is the whole expression now. Kept
+   program `throws`; `bin/j2g-unit`'s `test-none-operand` holds the second, which no seed has.
+3. *`(proxy [RecursiveTask] ...)` threw UnsupportedOperationException "exec"*, as any protected abstract method whose body is in a class between the declaring one and
+   the proxied one: `define-proxy` calls the superclass's now. Kept program `protabs`.
+4. *`Array.set` of a wrong value into a primitive array* had no message. Cured in jrt (its golden case is new, its Go test not run).
+5. *By design or known* (known.edn): `Stream.toList`'s class name; no generic text, type arguments or declared exceptions in the reflection of the JDK's own
+   methods, so a Proxy does not wrap a checked exception (JCS240); the words of a cast of a Proxy's result; no NoSuchMethodError as the cause of a failed
+   `findVirtual`; a NullPointerException's helpful text (V11). Left out of the programs: the VM's name and vendor, the text of a resolver's failure, the list of providers.
+
+**What is not there, by name.** Every public class of the exported packages of the JVM's modules and every public member of each, 4,439 classes, asked of an executable of 21 December by reflection
+(`Class/forName`, `getMethods`, `getConstructors`, `getFields`), and the members its tables mark as absent read from the executable:
+
+| where | missing |
+|---|---|
+| java.base, classes: 17 of 1,634 | `StructuredTaskScope` and its 6 nested classes, `StructureViolationException`; `java.lang.foreign`'s `Linker`, `Linker$Option`, `SymbolLookup`, `FunctionDescriptor`; `PEMEncoder`, `PEMDecoder`; `SecureClassLoader`; `System$LoggerFinder`; `MethodHandles$Lookup$ClassOption` |
+| java.base, members of the others: 23 of about 35,000 | `System`: `getLogger` with a bundle, `getSecurityManager`, `setSecurityManager`; `Class.forName(Module, String)`; `Module`: `addOpens`, `addUses`, `canUse`, `isNativeAccessEnabled` and 4 of annotations; `ResourceBundle.getBundle` with a Module (2, also under its 2 subclasses); `MethodHandles.classData`, `classDataAt`; `Lookup.defineHiddenClass` with options, `defineHiddenClassWithClassData`; `ForkJoinTask`'s constructor by reflection |
+| java.base, there but refused by name when used | `Gatherers.mapConcurrent`; the constructors of about 50 abstract classes by reflection (the JVM refuses to make one too); the var handles' combinators; a proxy of a class the build has none for (stage 0: `ForkJoinTask`, `CountedCompleter`; the executable of 21 December: `NumberFormat`) |
+| java.xml: 170 of 194 | `DocumentBuilderFactory`, `org.w3c.dom`, `javax.xml.stream`, `transform`, `xpath`, `validation`, `catalog`; SAX's interfaces are there, the parser's members refused by name (RPS56) |
+| java.sql: 40 of 74 | `DataSource` and the rest of `javax.sql`, `Types`, `JDBCType`, the finer SQLExceptions (`SQLTimeoutException`, ...); `Timestamp`, `Date`, `Connection`, `DriverManager` are there; java.sql.rowset 27 of 30, java.transaction.xa 3 of 3 |
+| whole or nearly | java.prefs 7 of 9, java.instrument 6 of 6, java.compiler 145 of 146 and jdk.compiler (javac runs in a tool of its own), java.desktop 1,381 of 1,520, java.datatransfer, java.xml.crypto, jdk.jartool, jdk.xml.dom, jdk.incubator.vector |
+| some | java.management 48 of 190 (`modelmbean`, `monitor`, `relation`), jdk.management 7 of 13, jdk.httpserver's `SimpleFileServer`, java.rmi's `RMISecurityManager`, jdk.net's `jdk.nio.Channels`, jdk.unsupported's `ReflectionFactory`, `sun.misc.Signal` |
+| nothing missing | java.logging, java.net.http, java.naming, java.scripting, java.security.jgss, java.security.sasl, java.smartcardio |
+
+Stage 0, the seed, has 68 classes fewer (the calendars above, `java.lang.module`, `IO`, `SwitchPoint`, `ConstantBootstraps`, ...) and lacks `String.splitWithDelimiters`, `Thread.sleep(Duration)`, `Enum.describeConstable` and the var handles of `MethodHandles`.
 
 ## 34. The passes over the flat dialect
 
