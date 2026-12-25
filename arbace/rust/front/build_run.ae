@@ -496,10 +496,12 @@
         mem (atom {})
         ;; (queue 600k: or a nested allocation of the whole evaluation, *alloc-store*'s, a borrowed local's: TableLayout::new::<T>'s
         ;; `layout.size()` reads its Layout through `&layout`)
-        pointee-bytes (fn [v] (let [[[o a]] (:relocs v)]
+        ;; (rust-const-stale-1225: from the pointer's offset in it on: `let r = &s.1; *r` read `s` from its start)
+        offset (fn [v] (if (= *fault* "rf-const-offset") 0 (bytes->int (subvec (vec (:bytes v)) 0 8))))
+        pointee-bytes (fn [v] (let [[[o a]] (:relocs v) from (fn [bs] (when bs (let [k (offset v)] (if (<= k (count bs)) (subvec (vec bs) (int k)) (throw (ex-info "promoted: a pointer out of its allocation" {:x v}))))))]
                                 (when (and (= 8 (count (:bytes v))) (= 1 (count (:relocs v))) (= 0 o))
-                                  (or (get @mem a) (when (and (map? a) (vector? (:bytes a)) (empty? (:relocs a))) (:bytes a))
-                                      (when *alloc-store* (let [m (get @*alloc-store* a)] (when (and (map? m) (vector? (:bytes m)) (empty? (:relocs m))) (:bytes m))))))))
+                                  (from (or (get @mem a) (when (and (map? a) (vector? (:bytes a)) (empty? (:relocs a))) (:bytes a))
+                                      (when *alloc-store* (let [m (get @*alloc-store* a)] (when (and (map? m) (vector? (:bytes m)) (empty? (:relocs m))) (:bytes m)))))))))
         loc-of (fn [p] (if (and (seq? p) (= 'place (first p)) (= 2 (count p))) (second p) (no "a projected place" p)))
         ;; queue 600e (slice 24e): [lo hi elem-type] of array local L's element at the value of index local I
         array-elem (fn [l i]
@@ -513,6 +515,23 @@
                        [(* k stride) (* (inc k) stride) ety]))
         elem-ty (atom nil)
         local-ty (fn [l] (if (= l ::elem) @elem-ty (:ty (nth (:locals pb) l nil))))
+        ;; rust-const-stale-1225: a borrow's allocation is a copy of the local's value, so a write to the local is not seen through the pointer
+        ;; (`let p = &raw const x; x = 2; *p` gave 1). LENT: {LOCAL {ALLOC VALUE}}, KIDS every such ALLOC's VALUE. A write to a lent local, by
+        ;; statement I of block B (nil: its terminator), is refused where a local read later (MaybeLiveLocals) holds a pointer that reaches the copy
+        lent (atom {}) kids (atom {})
+        lend! (fn [of a v] (swap! kids assoc a v) (swap! lent update of (fnil conj #{}) a) a)
+        live-after (delay ((requiring-resolve 'arbace.rust.front.passes/live-after) (:blocks pb)))
+        reaches? (fn reaches? [v as]
+                   (some (fn [[_ a]] (or (contains? as a)
+                                         (when-let [m (or (get @kids a) (when (map? a) a) (when *alloc-store* (get @*alloc-store* a)))] (when (map? m) (reaches? m as)))))
+                         (concat (:relocs v) (mapcat :relocs (:parts v)))))
+        written! (fn [l b i]
+                   (when-let [as (get @lent l)]
+                     (when-not (= *fault* "rf-const-stale")
+                       (let [live (@live-after b i)]
+                         (when (or (contains? as ::result) (some (fn [[m v]] (and (not= m l) (contains? live m) (reaches? v as))) @env))
+                           (no "a local written again that a pointer still reaches" l))))
+                     (swap! lent dissoc l)))
         operand (fn [o]
                   (case (first o)
                     const (let [[_ text tyf v] o
@@ -572,7 +591,7 @@
                                         sz (or (when (and et *type-layout*) (:size (*type-layout* et))) (no "an element without its layout" o))
                                         iv (or (get @env (second (nth p 3))) (no "an index not assigned" o))
                                         i (long (bytes->int (:bytes iv)))
-                                        lo (* i (long sz)) hi (+ lo (long sz))]
+                                        lo (+ (offset v) (* i (long sz))) hi (+ lo (long sz))]
                                     (when (> hi (count (:bytes m))) (no "an index out of the allocation" o))
                                     {:bytes (subvec (vec (:bytes m)) lo hi) :align (:align m)
                                      :relocs (vec (for [[ro n] (:relocs m) :when (and (<= lo ro) (< ro hi))] [(- ro lo) n]))
@@ -582,7 +601,13 @@
                                   (and (seq? p) (= 3 (count p)) (= '(deref) (nth p 2))
                                        (some-> (get @env (second p)) pointee-bytes))
                                     ;; queue 600c: `*p` of a pointer to an allocation this evaluation knows (HEX_DIGITS' array)
-                                    {:bytes (vec (pointee-bytes (get @env (second p)))) :align 1}
+                                    ;; (rust-const-stale-1225: as much of it as the pointer's type says, at that type; where no layout is given, all of it)
+                                    (let [v (get @env (second p)) bs (vec (pointee-bytes v)) tf (local-ty (second p)) r (when (seq? tf) (nth tf 2 nil))
+                                          pt (when (and (seq? r) (#{"ref" "ptr"} (name (first r)))) (second r))
+                                          lf (when (and layout-of pt (not= *fault* "rf-const-offset")) (or (try (layout-of pt) (catch Throwable _ nil)) (no "a pointee without its layout" o)))]
+                                      (cond (nil? lf) (if (zero? (offset v)) {:bytes bs :align 1} (no "a read within an allocation without a layout" o))
+                                            (or (not (integer? (:size lf))) (> (long (:size lf)) (count bs))) (no "a read past the allocation" o)
+                                            :else {:bytes (subvec bs 0 (:size lf)) :align (:align lf) :ty pt}))
                                   ;; queue 600k: a field of that pointee (`(*_1).0`, Layout::size's `self.size` under
                                   ;; TableLayout::new::<T>, under hashbrown's `RawTable::<T, A>::TABLE_LAYOUT`): its bytes at the
                                   ;; field's offset in the pointee's layout, as CTFE reads the place
@@ -798,7 +823,7 @@
     (loop [bi 0 seen []]
       (when (> (count seen) 20000) (no "a loop" bi))
       (let [blk (nth (:blocks pb) bi)]
-        (doseq [st (:stmts blk)]
+        (doseq [[si st] (map-indexed vector (:stmts blk))]
           (case (first st)
             ;; (RF17: a constant's built body keeps its fake reads and user type ascriptions, which CTFE ignores)
             (storage-live storage-dead nop fake-read place-mention) nil
@@ -812,7 +837,8 @@
                          ;; replaced in the array's value, the rest of the statement's evaluation on a scratch local
                          elem (when (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'index (first (nth p 2)))) p)
                          l (if elem ::elem (loc-of p))
-                         _ (when elem (reset! elem-ty (nth (array-elem (second elem) (second (nth elem 2))) 2)))]
+                         _ (when elem (reset! elem-ty (nth (array-elem (second elem) (second (nth elem 2))) 2)))
+                         _ (written! (if elem (second elem) l) bi si)]
                      (case (first rv)
                        use (swap! env assoc l (operand (second rv)))
                        binop (swap! env assoc l (if (str/ends-with? (str (second rv)) "WithOverflow") (checked rv (local-ty l)) (binop rv (local-ty l))))
@@ -898,18 +924,18 @@
                                ;; borrowed value a nested allocation, _0 its pointer
                                (and (= l 0) value? nest-alloc (not deref?))
                                (let [v (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv))]
-                                 (swap! env assoc 0 {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (nest-alloc v)]] :ty (local-ty 0)}))
+                                 (swap! env assoc 0 {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v) v)]] :ty (local-ty 0)}))
                                ;; queue 566 (C6 L1): a constant's own body reborrowing into _0 (`_0 = &(*_1)`, io::const_error!'s
                                ;; inline const after its promoted): _0 the same pointer
                                (and (= l 0) value? deref?)
                                (swap! env assoc 0 (assoc (or (get @env (second tp)) (no "a reborrow of a local not assigned" rv)) :ty (local-ty 0)))
-                               (= l 0) (reset! result (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv)))
+                               (= l 0) (let [v (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv))] (lend! (loc-of tp) ::result v) (reset! result v))
                                ;; RF15: `&*p` of a pointer local: the same pointer (a reborrow)
                                deref? (swap! env assoc l (assoc (or (get @env (second tp)) (no "a reborrow of a local not assigned" rv)) :ty (local-ty l)))
                                ;; RF15: a borrow of another local: its value an allocation of its own (CTFE's intern, a nested allocation)
                                ;; (RF16: kept in the local, as the other borrows are)
                                nest-alloc (let [v (or (get @env (loc-of tp)) (no "a borrow of a local not assigned" rv))]
-                                            (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (nest-alloc v)]] :ty (local-ty l)}))
+                                            (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v) v)]] :ty (local-ty l)}))
                                :else (no "a borrow but _0's" rv)))
                        ;; queue 600: a raw borrow (`&raw const *p`, `m as *const _`): of a pointer's pointee the same
                        ;; pointer, as a reborrow; of another local its value a nested allocation, as a borrow's
@@ -919,7 +945,7 @@
                                   deref? (swap! env assoc l (assoc (or (get @env (second tp)) (no "a raw reborrow of a local not assigned" rv)) :ty (local-ty l)))
                                   (and nest-alloc (seq? tp) (= 2 (count tp)))
                                   (let [v (or (get @env (loc-of tp)) (no "a raw borrow of a local not assigned" rv))]
-                                    (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (nest-alloc v)]] :ty (local-ty l)}))
+                                    (swap! env assoc l {:bytes (vec (repeat 8 0)) :align 8 :relocs [[0 (lend! (loc-of tp) (nest-alloc v) v)]] :ty (local-ty l)}))
                                   :else (no "a raw borrow" rv)))
                        ;; queue 600g (slice 21g): an enum value's discriminant as CTFE reads it (read_discriminant): the tag at
                        ;; its offset, a direct encoding's variant the one whose discriminant it is, a niche encoding's the niche
@@ -981,6 +1007,7 @@
             ;; RF16: a call of core's `ptr::null::<T>()` or `ptr::null_mut::<T>()` (a thin T: library/core/src/ptr/mod.rs,
             ;; `without_provenance(0)`, the null pointer's 8 zero bytes), then its target; another call is the CTFE's
             call (let [[_ f cargs dest target] t
+                       _ (when (and (seq? dest) (= 2 (count dest))) (written! (second dest) bi nil))
                        txt (str (when (seq? f) (second f)))]
                    ;; (nested ifs: the tools' host refused this loop's recurs inside a cond as not in tail position)
                    ;; K2 (G8): a call of a panic entry, which never returns (assert!'s `panicking::panic`, panic!'s panic_fmt,
@@ -1087,7 +1114,7 @@
                                     (cond
                                       (and (re-find #"^core::array::ascii::\{impl#\d+\}::as_ascii$" fd) (= 1 (count cargs)))
                                       (let [v (operand (first cargs)) bs (pointee-bytes v)]
-                                        (when bs (if (every? #(< (long %) 128) bs) (select-keys v [:bytes :align :relocs]) {:bytes (vec (repeat 8 0)) :align 8})))
+                                        (when (and bs (zero? (offset v))) (if (every? #(< (long %) 128) bs) (select-keys v [:bytes :align :relocs]) {:bytes (vec (repeat 8 0)) :align 8})))
                                       (and (= fd "core::option::{impl#0}::unwrap") (= 1 (count cargs))
                                            (let [ta (first (nth ft 2 nil))] (and (vector? ta) (#{:ref :fnptr} (first ta)))))
                                       (let [v (operand (first cargs))]
