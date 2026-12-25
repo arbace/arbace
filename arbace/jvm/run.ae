@@ -6,7 +6,7 @@
 ;; A class path of directories and jars, the application class loader's (jrt's, go/arbace/jrt/classpath.ae: each entry
 ;; appended as the JVM's launcher's -cp, java.class.path set; the user's ruling of 2026-12-11), so that the system class
 ;; loader is the loader that defines the program's classes, as `java -cp` has it: the main class loaded through it and
-;; initialized, its public static main(String[]) called by reflection. The frozen jar's corpus (--child-first, --init) keeps a
+;; initialized, its main method, as the launcher finds it (main-method), called by reflection. The frozen jar's corpus (--child-first, --init) keeps a
 ;; Loader of its own (a ClassLoader whose findClass reads NAME.class, or a jar's entry, and defines it), its parent the system
 ;; class loader. jtreg's main action's rules, as test/java/run.ae gives them to the Java forms' run (the own verdict,
 ;; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JCV1"): an uncaught exception printed as the JVM's launcher prints it,
@@ -154,9 +154,31 @@
           (identical? g top) true
           :else (recur (.getParent g)))))
 
+(defn main-method
+  "Class c's main method as the java launcher finds it (JLS 12.1.4; jdk26u's jdk.internal.misc.MethodFinder): main(String[]), else
+  main(), the class's own, its superclass's or an interface's default, void and not private,
+  static or not; a public main(String[]) of a superclass makes the class startable, the nearest one is called (java.c's JNI lookup)."
+  ^java.lang.reflect.Method [^Class c]
+  (let [find (fn find [^Class x ps public? static?]
+               (when x
+                 (or (some (fn [^java.lang.reflect.Method m]
+                             (when (and (= "main" (.getName m)) (= ps (vec (.getParameterTypes m)))
+                                        (or static? (not (java.lang.reflect.Modifier/isStatic (.getModifiers m))))
+                                        (or (not public?) (java.lang.reflect.Modifier/isPublic (.getModifiers m))))
+                               m))
+                           (.getDeclaredMethods x))
+                     (find (.getSuperclass x) ps public? static?)
+                     (some #(find % ps public? false) (.getInterfaces x)))))
+        ok (fn [^java.lang.reflect.Method m]
+             (when (and m (= Void/TYPE (.getReturnType m)) (not (java.lang.reflect.Modifier/isPrivate (.getModifiers m)))) m))
+        strings [(class (into-array String []))]]
+    (or (when (ok (or (find c strings true true) (find c strings false true))) (find c strings false true))
+        (ok (find c [] false true))
+        (throw (NoSuchMethodException. (str (.getName c) ".main(String[])"))))))
+
 (defn run-main
-  "Loads class main through loader l, initializes it and calls its main(String[]) with args, under jtreg's rules; exits the
-  process with the run's status."
+  "Loads class main through loader l, initializes it and calls its main method (main-method; an instance one of an object that the
+  class's no-argument constructor makes) with args, under jtreg's rules; exits the process with the run's status."
   [^ClassLoader l ^String main args]
   (let [group (.getThreadGroup (Thread/currentThread))
         died (fn [^Throwable e]
@@ -171,9 +193,9 @@
             (let [c (Class/forName main false l)
                   bc (arbace.lang.Bytecode/ofClass c)
                   _ (when (some? bc) (arbace.lang.Bytecode/link bc))
-                  m (.getMethod c "main" (into-array Class [(class (into-array String []))]))]
-              (when-not (java.lang.reflect.Modifier/isStatic (.getModifiers m))
-                (throw (NoSuchMethodException. (str main ".main(String[]) is not static"))))
+                  m (main-method c)]
+              ;; the launcher asks for the constructor before it initializes the class
+              (when-not (java.lang.reflect.Modifier/isStatic (.getModifiers m)) (.getDeclaredConstructor c (into-array Class [])))
               m)
             (catch Throwable e
               (let [c (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e))))]
@@ -200,7 +222,11 @@
              (.flush System/err))))))
     (try
       (.setAccessible ^java.lang.reflect.Method m true)
-      (.invoke ^java.lang.reflect.Method m nil (object-array [(into-array String args)]))
+      (.invoke ^java.lang.reflect.Method m
+               (when-not (java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Method m))
+                 (.newInstance (doto (.getDeclaredConstructor (Class/forName main true l) (into-array Class [])) (.setAccessible true))
+                               (object-array 0)))
+               (object-array (when (= 1 (.getParameterCount ^java.lang.reflect.Method m)) [(into-array String args)])))
       (catch java.lang.reflect.InvocationTargetException e (died (.getCause e)))
       (catch Throwable e (died e)))
     (.flush System/out)

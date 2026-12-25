@@ -274,6 +274,44 @@
         (doseq [^Thread t ts] (.join t))
         (recur)))))
 
+(defn- main-method
+  "Class c's main method as the java launcher finds it (JLS 12.1.4; jdk26u's jdk.internal.misc.MethodFinder): main(String[]), else
+  main(), the class's own, its superclass's or an interface's default, void and not private,
+  static or not; a public main(String[]) of a superclass makes the class startable, the nearest one is called (java.c's JNI lookup); nil when there is none."
+  ^java.lang.reflect.Method [^Class c]
+  (let [find (fn find [^Class x ps public? static?]
+               (when x
+                 (or (some (fn [^java.lang.reflect.Method m]
+                             (when (and (= "main" (.getName m)) (= ps (vec (.getParameterTypes m)))
+                                        (or static? (not (java.lang.reflect.Modifier/isStatic (.getModifiers m))))
+                                        (or (not public?) (java.lang.reflect.Modifier/isPublic (.getModifiers m))))
+                               m))
+                           (.getDeclaredMethods x))
+                     (find (.getSuperclass x) ps public? static?)
+                     (some #(find % ps public? false) (.getInterfaces x)))))
+        ok (fn [^java.lang.reflect.Method m]
+             (when (and m (= Void/TYPE (.getReturnType m)) (not (java.lang.reflect.Modifier/isPrivate (.getModifiers m)))) m))
+        strings [(class (into-array String []))]]
+    (or (when (ok (or (find c strings true true) (find c strings false true))) (find c strings false true)) (ok (find c [] false true)))))
+
+(defn- run-main!
+  "Calls main's main method with args: an instance one of an object that the class's no-argument constructor makes (JLS 12.1.4).
+  A class of the unnamed package is its namespace's, _."
+  [^String main args]
+  (let [unnamed (when-not (str/includes? main ".") (find-ns '_))
+        c (if unnamed (ns-resolve unnamed (symbol main)) (try (eval (symbol main)) (catch Throwable _ nil)))
+        m (when (class? c) (main-method c))]
+    ;; its own public static main(String[]) by a call of the forms', the rest by reflection
+    (if (or (nil? m) (and (java.lang.reflect.Modifier/isStatic (.getModifiers m)) (java.lang.reflect.Modifier/isPublic (.getModifiers m))
+                          (= 1 (.getParameterCount m)) (identical? c (.getDeclaringClass m))))
+      (binding [*ns* (or unnamed *ns*)] (eval (list (symbol main "main") (list 'into-array 'String (vec args)))))
+      (try
+        (let [o (when-not (java.lang.reflect.Modifier/isStatic (.getModifiers m))
+                  (.newInstance (doto (.getDeclaredConstructor ^Class c (into-array Class [])) (.setAccessible true)) (object-array 0)))]
+          (.setAccessible m true)
+          (.invoke m o (object-array (when (= 1 (.getParameterCount m)) [(into-array String args)]))))
+        (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))))
+
 (defn- core-refused!
   "The core level (CR9b, queue 709): a refusal of the lowering in e's causes printed as \"java-check: core-refused: KIND\"
   (KIND its node kind), the status 125; else nothing."
@@ -318,7 +356,7 @@
              (.printStackTrace ^Throwable e)
              (.flush System/err))))))
     (try
-      (eval (list (symbol main "main") (list 'into-array 'String (vec args))))
+      (run-main! main args)
       (catch Throwable e
         (core-refused! e)
         (.flush System/out)

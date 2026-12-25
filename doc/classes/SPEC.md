@@ -1469,6 +1469,9 @@ the call's method symbol as `^{:type-args [...]}`), static and module imports, t
 `@Override`, unnamed variables, compact source files (an implicitly declared class is a final
 `defclass` with `:package ""` and its `main`), instance main methods, and `strictfp` leave
 nothing beyond what their translation shows.
+A run finds a program's main method as java 26's launcher does (JLS 12.1.4; java-right-1224: `test/java/run.ae`'s and
+`arbace.jvm.run`'s `main-method`): `main(String[])`, else `main()`, static or of an object that the class's no-argument
+constructor makes. A program compiled by j2g (`program-entry-main`) still needs a static `main(String[])`.
 
 A class instance creation's type arguments are recorded as the source wrote them (java-print-1129,
 2026-11-29: JFS75 (b)'s model for the class instance creation, DECISION 538-1), though they leave no
