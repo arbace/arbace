@@ -93,7 +93,8 @@ for v in java-klass java-emit bound-sample managed-sample; do
   then ok "$v --controls-list-only: its list and its planted control, status 0, no tool run"
   else bad "$v --controls-list-only: status $st: $(head -c 200 "$T/out")"; fi
 done
-rm -f "$T/ran"; ARBACE_HOST_EXE=$T/host REPR_MLIR_SRC=$T/none bash "$F/bin/core-kernel" all > "$T/out" 2>&1
+# (ARBACE_C_SYSROOT: `all` gives C's own headers to units' sample, c_own_headers, and the scratch tree has no bin/ci to make them; the stub reads none)
+rm -f "$T/ran"; ARBACE_HOST_EXE=$T/host REPR_MLIR_SRC=$T/none ARBACE_C_SYSROOT=$T/none bash "$F/bin/core-kernel" all > "$T/out" 2>&1
 [ "$(wc -l 2>&1 < "$T/ran")" = 4 ] && ok "all runs the whole check's tools (4 on the stub, MLIR's sources absent)" || bad "all: $(cat "$T/ran" "$T/out" 2>&1 | head -5)"
 
 rm -rf "$T"
