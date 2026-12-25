@@ -2826,6 +2826,30 @@
             (and (symbol? f) (nil? (namespace f)) (re-matches #"[A-Za-z_]\w*" (name f))) {:kind "DeclRefExpr" :referencedDecl {:name (name f)}}
             :else nil)))
 
+(defn- dependent-arg
+  "cpp-owed-2-1225, the code generator: the argument's form `f`, which the text's reader refuses, standing for itself where it names a
+  template parameter that has no argument yet: a partial specialization's `ei<hf<T>(0)>`, `vt<char[sizeof(gs<T, long>(1, 2))]>`, a function
+  template's `ei_t<!hf<T>(0), int> sf(T)`. A non-deduced context ([temp.deduct.type]/5.3); its value is asked where the arguments are
+  substituted, and it is mangled as a dependent decltype's operand is (sema's dt-ir). Nil for one that names no such parameter, or whose
+  expression the parser did not keep: refused, as before."
+  [scope f]
+  (when-let [n (get sema/*decltypes* (str "ntt:" (pr-str f)))]
+    (let [text (pr-str f)
+          own (fn [e] (case (:e e)
+                           :type (when (dependent? (:ty e)) (:ty e))
+                           :nttp {:k :tparam-v :i (:i e) :tid (:tid e)}
+                           :ttp {:k :ttp :i (:i e) :tid (:tid e)}
+                           :texpr (:x e)
+                           :pack (when (some dependent? (:elems e)) (vec (:elems e)))
+                           nil))
+          deps (vec (distinct (for [nm (distinct (re-seq #"[A-Za-z_]\w*" text))
+                                    :let [x (some own (try (sema/lookup scope nm) (catch arbace.lang.ExceptionInfo _ nil)))]
+                                    :when x] x)))]
+      (when (seq deps)
+        (let [ir (#'sema/dt-ir scope n)]
+          (cond-> {:k :texpr :o :expr :dt ir :deps deps}
+            (#'sema/dt-fails? ir) (assoc :text text))))))) ; (its spelling then what tells it from another)
+
 (defn- const-arg
   "const-form's value of a non-type template argument's form `f`; in the code generator, one its text's reader refuses is evaluated from the
   expression as the parser kept it (cpp-diff-5-1224: `il<sizeof((N + ...))>`, a call of a function template)."
@@ -2835,7 +2859,8 @@
     (try (const-form scope f)
          (catch arbace.lang.ExceptionInfo x
            (let [n (get sema/*decltypes* (str "ntt:" (pr-str f)))]
-             (or (when (and n (not (:cx/sure-drop (ex-data x))))
+             (or (dependent-arg scope f) ; (first: with T no type yet `hf<T>(0)` had an answer, the `hf(...)` it had left)
+                 (when (and n (not (:cx/sure-drop (ex-data x))))
                    (or (try (sema/const-int scope n) (catch arbace.lang.ExceptionInfo _ nil))
                        ;; (an element of a constexpr array, `k[2]`: the constant evaluator's)
                        (try (let [r (sema/ce-try (sema/rv (sema/analyze {:scope scope :statics (atom [])} n)) true)] (when (= :int (:op r)) (:v r)))
@@ -4199,7 +4224,9 @@
                   (= i n) out
                   (contains? b i)
                   (let [a (get b i)
-                        a (if (:bound a) (value-arg (:val a) (:name (nth ps i)) (param-type (sym-scope t) (nth ps i))) a)]
+                        ty (fn [a] (if (:bound a) (value-arg (:val a) (:name (nth ps i)) (param-type (sym-scope t) (nth ps i))) a))
+                        ;; (cpp-owed-2-1225: a pack's each, `template <int... N> f(int (&...a)[N])`: N of no type, `a[0] * N` refused)
+                        a (if (and (map? a) (vector? (:pack a)) (some #(and (map? %) (:bound %)) (:pack a))) (update a :pack #(mapv ty %)) (ty a))]
                     (recur (inc i) (conj out a)))
                   (and (:default (nth ps i)) (not (:pack (nth ps i))) (later? i))
                   (if-let [as (complete-args (assoc t :params (subvec (vec ps) 0 (inc i))) out)]
@@ -5213,7 +5240,8 @@
               ;; (cpp-diff-1223, the code generator: an array's bound typed by its parameter, as finish-deduction's, [temp.deduct.type]/18:
               ;; `struct id<T[N]> { static constexpr int v = N * 100; }` had been refused, N of no type)
               ded (if (sema/checking?) ded
-                      (mapv (fn [p a] (if (and (map? a) (:bound a)) (value-arg (:val a) (:name p) (let [t (param-type (sym-scope pt) p)] (if (= :auto (:k t)) (abi/b :ulong) t))) a)) (:params pt) ded))]
+                      (mapv (fn [p a] (let [ty (fn [a] (if (and (map? a) (:bound a)) (value-arg (:val a) (:name p) (let [t (param-type (sym-scope pt) p)] (if (= :auto (:k t)) (abi/b :ulong) t))) a))]
+                                        (if (and (map? a) (vector? (:pack a))) (update a :pack #(mapv ty %)) (ty a)))) (:params pt) ded))]
           ;; its associated constraints satisfied ([temp.spec.partial.match]/2; G4)
           (when (and ;; (cpp-sema-inst (5), the checker: a template template parameter's deduced class template matching it,
                      ;; [temp.arg.template]/3 (C++11's rule without P0522, cx-ttp-arg-mismatch?): a mismatch is no match of the
@@ -8405,6 +8433,11 @@
   class `cid`'s member template of its name: its pattern, parameters and a scope binding the outer names."
   [cid o outer-params & [bargs]]
   (let [n (:node o)
+        ;; (cpp-owed-2-1225: a member of a member class, `template <class T> template <class V> int A<T>::In::g(V)`: In of the
+        ;; specialization, as attach-one!'s; it had been looked for in A itself, and left undefined)
+        c0 (abi/cls cid)
+        cid (reduce (fn [k nm] (or (some #(when (and (= :type (:e %)) (abi/class? (:ty %))) (:id (:ty %))) (.get ^java.util.HashMap (:names (:scope (abi/cls k))) nm))
+                                   (fail :template "no member class " nm " of " (:name (abi/cls k))))) cid (:nested o))
         c (abi/cls cid)
         params (tparams n)
         ;; the scope of the definition: the class's with the outer names bound
@@ -8415,7 +8448,7 @@
                              ;; arguments `bargs`, not the instance's own, ool-member-template!)
                              (if bargs
                                (bind-scope in (mapv (fn [nm p] (cond-> {:name nm :kind (:kind p)} (:pack p) (assoc :pack true))) (:pnames o) outer-params) bargs nil)
-                               (bind-scope in (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c) nil))
+                               (bind-scope in (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c0) nil))
                              in))
         svar (when-not (sema/checking?) (first (filter #(= "VarDecl" (:kind %)) (kids n))))
         pat (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))
@@ -8575,7 +8608,7 @@
 (defn- ool-member-template!
   "template <class T> template <class U> R A<T>::f(U) {...}: the member template's definition for each specialization
   of the primary; template <> template <class U> R A<int>::f(U): for that specialization only."
-  [scope n [cn qt]]
+  [scope n [cn qt nested]]
   ;; the pattern's range starts at the outer template header (the FunctionTemplateDecl's at the inner one)
   (let [text (or (node-text (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl" "VarDecl"} (:kind %)) (kids n)))) "")]
     (if (and (not (sema/checking?)) (re-find #"^\s*template\s*<\s*[^>\s]" text) (split-qualifier qt))
@@ -8592,10 +8625,10 @@
                         (contains? (:specs (tmpl (:tmpl cc))) (:targs cc))))))
       (let [cls (sema/resolve-type scope qt)]
         (when-not (cx-member-tmpl-spec-miss! scope n cls)
-          (attach-member-template! (:id cls) {:node n :pnames []} [])))
+          (attach-member-template! (:id cls) {:node n :pnames [] :nested nested} [])))
       (let [tid (ool-class-template scope cn qt)
             _ (ool-head-check! (tmpl tid) n)
-            o {:node n :pnames (header-params text)}
+            o {:node n :pnames (header-params text) :nested nested}
             ;; (cpp-read-tail2: a partial specialization's member template, `template <class T> template <class U> void
             ;; A<T*>::g()`: the qualifier's arguments, the outer header's names standing for the partial's parameters, are the
             ;; partial's ([temp.spec.partial.member]/1: its members are unrelated to the primary's), given to the instances
@@ -10635,6 +10668,16 @@
       ;; (a variable not defined, a header's not used among them, uses no class's members: G4)
       (when-not (or (:pending-def v) (and (#{:global :member-static} (:storage v)) (not (:defined v))))
         (let [t (loop [t (abi/non-ref (:ty v))] (if (abi/arr? t) (recur (:of t)) t))] (when (abi/class? (abi/unq t)) (swap! acc update :classes conj (:id t))))))
+    ;; (cpp-owed-2-1225, the code generator: a closure's implicit copy or move, analyzed where the lambda is and never by a round, uses what its
+    ;; captures' constructors are once something uses it: a shared_ptr captured by a lambda moved into a std::function, its move constructor
+    ;; an undefined symbol)
+    (when-not (sema/checking?)
+      (loop []
+        (when-let [ids (seq (filter #(let [f (sema/fnd %)] (and (:implicit f) (or (:tinits f) (:tassign f)) (not (contains? @*scanned* [:fn %])))) (:fns @acc)))]
+          (doseq [id ids :let [f (sema/fnd id)]]
+            (swap! *scanned* conj [:fn id])
+            (walk-refs acc [(:tbody f) (:tinits f) (:tassign f)]))
+          (recur))))
     ;; (cpp-loud-1224, the code generator: an inline variable, a header's, or a member an explicit instantiation defines, initialized though nothing
     ;; names it, [basic.start.dynamic]: `inline int in = f();` had never called f; one with a constant initializer is left out by gen-module)
     ;; (cpp-inline-vars-1224: a thread-local one runs with the first use of any of its unit that runs, so beside another alone)

@@ -962,6 +962,13 @@
           (and (t= t ",") (zero? depth)) (recur (dec j) depth (inc commas))
           :else (recur (dec j) depth commas))))))
 
+(defn- spec-member-template?
+  "cpp-owed-2-1225: whether `s`, no member of the class template `qe`, is a member template of one of its partial or explicit
+  specializations: `A<char *, 2>::K<int>`, whose < is a template argument list's ([temp.names]/3), read as a less-than before."
+  [^P p qe s]
+  (when-let [^HashMap byargs (when (and (:tmpl qe) (:class qe) (:scope qe)) (some-> ^java.util.IdentityHashMap (stv p SPECS) (.get (:scope qe))))]
+    (boolean (some (fn [e] (tmpl-ent? (when (:scope e) (or (sc/find-in (:scope e) s) (sc/find-in (:scope e) s true))))) (vec (.values byargs))))))
+
 (defn parse-name
   "A possibly qualified name at the cursor: the name map with the cursor after it, or nil (the cursor unmoved) when
   none starts there. `mode` :parse parses template arguments, :scan skips them; `member` (a name after . or ->): its
@@ -1016,6 +1023,7 @@
              (let [lt (when (is? p "<") (angle-close p (ix p)))
                    tmpl? (and lt (or tkw (tmpl-ent? e)
                                      (and first? (not member) (assumed-template? p e))
+                                     (and (not first?) (nil? e) (spec-member-template? p qe s))
                                      ;; before C++20 too, as clang's extension (ext_adl_only_template_id): a call's template-id
                                      (and first? (not member) (or (nil? e) (and (= :fn (:k e)) (not (:tmpl e))))
                                           (t= (tok-at p (inc (long lt))) "("))
@@ -6248,6 +6256,8 @@
               ;; (cpp-read, 2026-11-22: [dcl.type.elab]/2, an elaborated-type-specifier naming an alias template's
               ;; specialization: GCC's "using alias template specialization 'X<int>' after 'struct'", at the name)
               _ (when (and lp (:args lp) e (= :type (:k e)) (:tmpl e) (not (:tag e)) (not (:class e)) (not (:tparam e)) (not (:inj e))
+                           ;; (cpp-owed-2-1225: nor the injected-class-name of a base, [temp.local]/1: `struct D : Cr<D> { friend struct Cr<D>; }`)
+                           (not (:inj-full e))
                            (not (skim? p)) (main-tok? p (long (:i lp))))
                   (soft-diag! p (long (:i lp)) (str "using alias template specialization '" tn "<...>' after '" kw "'")))
               ;; (cpp-rind: `struct A;` alone, no template-head, declaring again a class template of its scope: GCC's "'struct A'
@@ -6274,7 +6284,10 @@
                   (let [ns (sc/enclosing (scope p) #{:ns :block})]
                     (when (and ns (= :ns (sc/kind-of ns)))
                       (let [hidden (friend-class-of p ns nm)
-                            vis (sc/find-in ns nm true)]
+                            ;; (cpp-owed-2-1225: not the namespace's template where the lookup finds an injected-class-name before it, the
+                            ;; class's own or a base's: `struct D : Cr<D> { friend struct Cr; }` is Cr<D>, [temp.local]/1)
+                            own (when (:friend ds) (lookup (scope p) nm true))
+                            vis (when-not (and (map? own) (or (:inj own) (:inj-full own))) (sc/find-in ns nm true))]
                         (if (:friend ds)
                           (do (cond
                                 (and hdr (pos? (long (:n hdr))) (or (false? hidden) (and (map? vis) (:class vis) (not (:tmpl vis)) (not (:tparam vis)))))
@@ -6592,7 +6605,9 @@
     (adv! p)
     (let [scoped (cond (accept! p "class") "class" (accept! p "struct") "struct" :else nil)
           attrs (attr-nodes p)
-          qn (when (name-start? p) (parse-name p :parse))
+          ;; (cpp-owed-2-1225: `enum decltype(e)::En`, as a class's elaborated-type-specifier, cpp-owed-1224)
+          dq? (and (is? p "decltype") (is-at? p 1 "("))
+          qn (when (or (name-start? p) dq?) (parse-name p :parse))
           nm (when qn (:s (peek (:parts qn))))
           fixed (when (and (is? p ":") (not (is-at? p 1 ":")) (let [save (ix p)] (adv! p) (let [r (decl-spec-start? p)] (seek! p save) r)))
                   (adv! p)
@@ -6634,7 +6649,7 @@
               _ (when (and qn (map? e) (:class e) (:tag e) (not (:tparam e)) (not (:elab-enum e)) (not (skim? p)) (main-tok? p kb)
                            (not (some-> (:scope e) sc/kind-of (= :enum))))
                   (soft-diag! p (long (:i (peek (:parts qn)))) (str "'" (name-str p qn) "' referred to as enum")))]
-          (when (and nm (nil? e)) (sc/declare! (or (sc/enclosing (scope p) #{:ns :block}) (scope p)) {:k :type :name nm :tag true :elab-enum true :scope (sc/new-scope :enum (scope p) nil)}))
+          (when (and nm (nil? e) (not dq?)) (sc/declare! (or (sc/enclosing (scope p) #{:ns :block}) (scope p)) {:k :type :name nm :tag true :elab-enum true :scope (sc/new-scope :enum (scope p) nil)}))
           {:type {:t :elab :kw "enum" :s (if qn (name-str p qn) "") :ent e}
            ;; (cpp-read-tail4: `enum S<char>::E;` alone, a qualifier naming a class template's specialization: its node, for the
            ;; checker's member enumerations (template.ae's cx-member-enum!), [temp.mem.enum])
