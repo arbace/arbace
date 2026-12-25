@@ -70,6 +70,8 @@
 # cpp-adl-off-1225: adl-off-*, where argument-dependent lookup is off ([basic.lookup.argdep]/1, /3): a name in parentheses, a class's member, a
 # block's declaration (the associated namespace's function was called, 1 for 2); -wrong-*, a name nothing else finds, refused by name.
 # cpp-override-ref-1225: override-ref and -none (g++'s alone), which virtual function one with a ref-qualifier overrides.
+# cpp-assign-value-1225: assign-by-value, `X &operator=(X)` is a copy assignment, the copies counted, and which copy of a member a defaulted one calls;
+# conv-virtual, a conversion function that overrides; conv-memptr, its pointer to member; abstract-bases, __is_abstract by the final overriders of every base.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent

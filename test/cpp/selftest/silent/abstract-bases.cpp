@@ -1,0 +1,8 @@
+// cpp-assign-value-1225: __is_abstract asks the final overrider of each pure virtual function in each base ([class.abstract]/4); it had asked the class's own vtable alone
+extern "C" int printf(const char *, ...);
+struct X1 { virtual void m() = 0; virtual void n() = 0; }; struct X2 : virtual X1 { void m() override { printf("m"); } }; struct X3 : virtual X1 { void n() override { printf("n"); } }; struct X4 : X2, X3 {}; struct X5 : X2, X3 { void k() {} }; struct X6 : X2, virtual X1 {}; struct X7 : virtual X1, X4 {};
+struct N1 : X1 { void m() override {} void n() override {} }; struct N2 : X1 { void m() override {} }; struct N3 : N1, N2 {}; struct N4 : N1, N2 { void n() override {} }; struct Z { virtual void z() {} }; struct S : Z, X1 {}; struct S2 : Z, N1 {}; struct S3 : S { void m() override {} void n() override {} }; struct S4 : S3 { void m() override = 0; }; struct S5 : S4 { void m() override {} };
+struct Pd { virtual ~Pd() = 0; }; Pd::~Pd() {} struct Pe : Pd {}; struct Pf : Z, Pd { }; struct Pg : Z { void z() override = 0; }; struct Ph : Pg {}; union U { int i; }; struct K {}; struct K2 : virtual S {}; struct K3 : K2, virtual S { void m() {} void n() {} };
+struct R1 { virtual void m() & = 0; virtual void m() && = 0; }; struct R2 : virtual R1 { void m() & override {} }; struct R3 : virtual R1 { void m() && override {} }; struct R4 : R2, R3 {}; template <class T> struct Tp : T { void n() override {} };
+#define A(X) printf(#X "%d ", __is_abstract(X))
+int main() { A(X1); A(X2); A(X4); A(X5); A(X6); A(X7); A(N1); A(N2); A(N3); A(N4); A(S); A(S2); A(S3); A(S4); A(S5); A(Pd); A(Pe); A(Pf); A(Pg); A(Ph); A(U); A(K); A(K2); A(K3); A(R1); A(R2); A(R3); A(R4); A(Tp<X2>); A(Tp<X1>); X4 x; X1 &r = x; r.m(); r.n(); printf("\n"); }

@@ -234,8 +234,8 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | `throw (h);`, the operand in parentheses | moved, by [class.copy.elision]/3 and as clang++ 23; g++ 15.2 copies | §51 | silent/throw-parenthesized | built |
 | the vtable slot of an implicit `operator=` that overrides a function of a base other than the primary one | after the declared virtual functions, the ABI's order and clang++ 23's; g++ 15.2 puts it first, so such a class shared between our objects and g++'s calls a wrong function without a word (clang++'s with g++'s too) | §51 | silent/virtual-slots | built |
 | an implicit `operator=` that may throw over a virtual one declared noexcept | **unchecked**: taken; both compilers refuse it ([except.spec]/8) | §51 | none | built |
-| a class whose copy assignment takes its parameter by value, `Bv &operator=(Bv)` | an implicit one is declared beside it: `a = b`, `a = Bv()` and `a = {}` refused ("ambiguous call"); **unchecked** in a trait: `__is_assignable(U &, const U &)` of a union with such a member is true, false for both compilers, as in a class with an anonymous one | §51 | none | cpp-override-ref-1225 (to cure) |
-| `struct N { Dl m; N(N &) = default; }` over `Dl(Dl &) = delete; Dl(const Dl &);` | **unchecked** in a trait: `__is_constructible(N, N &)` is true; false for both compilers, the deleted one being chosen ([class.copy.ctor]/10) | §51 | none | cpp-override-ref-1225 (to cure) |
+| `const int &r = j;` of a `struct J { operator E(); operator int &&() const; }`, E an enumeration | **unchecked**: the `operator int &&` is called; g++ and clang++ call `operator E` for a non-const j | §51 | none | cpp-assign-value-1225 |
+| `X &operator=(X) = default;` | **unchecked**: the checker takes it; both compilers refuse it ([dcl.fct.def.default]/2) | §51 | none | cpp-assign-value-1225 |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.

@@ -3635,9 +3635,34 @@
 (defn overrides?
   "Whether the member function `f` of a class overrides the virtual function `g` of a base: the same name, parameters, cv-qualifiers and
   ref-qualifier, or both without one, [class.virtual]/2; a destructor a destructor. cpp-override-ref-1225: asked in six places, five of them
-  without the ref-qualifier, so `int r() &&` had taken the slot of `virtual int r() &`."
+  without the ref-qualifier, so `int r() &&` had taken the slot of `virtual int r() &`. A conversion function's name is the type it converts
+  to, however written ([class.conv.fct]/6): `using I = int; operator I()` overrides `operator int()`."
   [f g]
-  (and (= (:kind f) (:kind g)) (or (= :dtor (:kind f)) (same-sig? f g))))
+  (and (= (:kind f) (:kind g))
+       (case (:kind f)
+         :dtor true
+         :conv (and (= (:ret (:ty f)) (:ret (:ty g))) (same-sig? (assoc f :name nil) (assoc g :name nil)))
+         (same-sig? f g))))
+
+(defn abstract-class?
+  "Whether the finished class `id` is abstract, [class.abstract]/4: in some subobject of it a virtual function has a final overrider that is
+  pure. cpp-assign-value-1225: the class's own vtable alone does not tell, `struct X4 : X2, X3 {};` whose X2 and X3 each override one of the
+  two pure functions of their virtual base X1."
+  [id]
+  (let [subs (atom {}) ; (a subobject's path, a virtual base's its class alone, to its class and the paths of those that hold it)
+        _ ((fn walk [c path held]
+             (swap! subs update path (fn [s] {:cls c :held (into (or (:held s) #{}) held)}))
+             (doseq [b (:bases (abi/cls c))]
+               (walk (:cls b) (if (:virtual b) [(:cls b)] (conj path (:cls b))) (conj held path))))
+           id [:whole] #{})
+        subs @subs
+        own (fn [path g] (first (filter #(overrides? % g) (map fnd (:virtuals (abi/cls (:cls (subs path))))))))]
+    (boolean
+      (some (fn [[path {:keys [cls held]}]]
+              (some (fn [g] (let [os (filter #(own % g) (conj held path))]
+                              (some (fn [o] (and (:pure (own o g)) (not-any? #((:held (subs o)) %) os))) os)))
+                    (map fnd (:virtuals (abi/cls cls)))))
+            subs))))
 
 ;; queue 367-2 (a): the function template specialization being declared ({:tid :args}, template.ae's instantiate-fn): another
 ;; specialization of the same template with other arguments is no redeclaration of it though their types are equal
@@ -8097,8 +8122,15 @@
   program defines with `this S &s` had left the implicit one declared beside it)."
   [f]
   (if (and (:xobj-static f) (not (checking?))) (vec (rest (:ps (:ty f)))) (:ps (:ty f))))
-(defn- copy-assign? [f id]
-  (let [ps (assign-ps f)] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (= :ref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
+(defn- copy-assign?
+  "Whether `f` is a copy assignment operator of class `id`, [class.copy.assign]/1: its one parameter `X &`, const or volatile, or X itself
+  (cpp-assign-value-1225: beside `X &operator=(X)` an implicit one was declared, and `a = b` ambiguous)."
+  [f id]
+  (let [ps (assign-ps f)] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (not= :rref (:k (first ps))) (= id (:id (abi/unq (abi/non-ref (first ps))))))))
+(defn- takes-const?
+  "Whether the copy constructor or copy assignment operator `f` copies a const object: its parameter is `const X &`, or X itself."
+  [f]
+  (let [p (first (assign-ps f))] (boolean (or (not (abi/ref? p)) (:c (:to p))))))
 (defn- move-assign? [f id]
   (let [ps (assign-ps f)] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (= :rref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
 (defn- class-like-members [id]
@@ -8407,7 +8439,8 @@
         (when (and (not (checking?)) (:xobj-static f)
                    (some #(let [g (fnd %)] (and (= (:name g) (:name f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (rest (:ps (:ty f))))))) bv))
           (fail :xobj "'" (:name f) "' with an explicit object parameter overrides a virtual function"))
-        (when (and (not (:virtual f)) (#{:method :dtor} (:kind f))
+        ;; (cpp-assign-value-1225: a conversion function too: `operator int() override` without `virtual` had overridden nothing)
+        (when (and (not (:virtual f)) (#{:method :dtor :conv} (:kind f))
                    (seq (overridden f)))
           (upd-fn! mid assoc :virtual true)
           (abi/update-cls! id update :virtuals (fnil conj []) mid))))
@@ -8454,7 +8487,7 @@
     (when (and (checking?) *on-refusal*)
       (doseq [mid (:methods c)
               :let [f (fnd mid) nd (:node f)]
-              :when (and (#{:method :dtor} (:kind f)) (map? nd) (not (:implicit f)) (not (header-node? nd)))
+              :when (and (#{:method :dtor :conv} (:kind f)) (map? nd) (not (:implicit f)) (not (header-node? nd)))
               :let [ks (set (keep #(when (map? %) (:kind %)) (:inner nd)))
                     ov (contains? ks "OverrideAttr") fi (contains? ks "FinalAttr")
                     g (some-> (first (overridden f)) fnd)
@@ -8610,7 +8643,7 @@
     ;; of class type M has copy constructors none of which takes a const M&, else const X&; the copy assignment's alike)
     (let [non-const? (fn [pred sel]
                        (some (fn [m] (let [cs (filter #(pred (fnd %) m) (sel (abi/cls m)))]
-                                       (and (seq cs) (not-any? #(:c (:to (first (:ps (:ty (fnd %)))))) cs))))
+                                       (and (seq cs) (not-any? #(takes-const? (fnd %)) cs))))
                              (class-like-members id)))
           ctor-p (if (non-const? copy-ctor? :ctors) (abi/lref t) cref)
           assign-p (if (non-const? copy-assign? :methods) (abi/lref t) cref)
@@ -8622,7 +8655,7 @@
                       :when (= p (abi/lref t))
                       x xs
                       :let [g (fnd x)]]
-                (when (and (:defaulted g) (not (:ool-defaulted g)) (not (:out-of-line-default g)) (not (:implicit g)) (copy? g id) (:c (:to (first (assign-ps g)))))
+                (when (and (:defaulted g) (not (:ool-defaulted g)) (not (:out-of-line-default g)) (not (:implicit g)) (copy? g id) (takes-const? g))
                   (upd-fn! x merge (if (checking?)
                                      {:deleted true :deleted-sure true :deleted-why "its declared type does not match the implicit one's"}
                                      {:defined-deleted true})))))
@@ -13481,17 +13514,20 @@
         ;; (cpp-small-loud-1225: the class's copies, or moves, all dropped by their constraints: none is left to take it)
         dropped? (fn [k ctor? move?] (and (some #(dropped-as? k %) (if ctor? [copy-ctor? move-ctor?] [copy-assign? move-assign?]))
                                           (not (integer? (template-for (if ctor? :ctor :assign) k {:k :class :id k :c (not move?)} (if move? :xv :lv) true)))))
-        no-copy? (fn [k ctor?] (let [cs (copies k ctor?)] (and (or (seq cs) (dropped? k ctor? false)) (every? dead? cs))))
+        ;; (cpp-assign-value-1225: of the class's copies those that overload resolution chooses for the source, const or not: with
+        ;; `Dl(Dl &) = delete;` beside `Dl(const Dl &)` the copy `N(N &)` of a class with a Dl is deleted, `N(const N &)` is not)
+        no-copy? (fn [k ctor? const?] (let [cs (copies k ctor?) cs (or (seq (if const? (filter takes-const? cs) (remove takes-const? cs))) cs)] (and (or (seq cs) (dropped? k ctor? false)) (every? dead? cs))))
         ;; (a move that falls to a copy takes a const one: `P(P &)` alone binds no xvalue)
-        movers (fn [k ctor?] (or (seq (moves k ctor?)) (filter #(:c (:to (first (:ps (:ty %))))) (copies k ctor?))))
+        movers (fn [k ctor?] (or (seq (moves k ctor?)) (filter takes-const? (copies k ctor?))))
         no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?)) (dropped? k ctor? true)) (every? dead? ms))))
         no-default? (fn [k] (let [cs (filter #(<= (count (:ps (:ty %))) (count (filter some? (:defaults %)))) (ctors k))]
                               (if (seq cs) (every? dead? cs) (and (seq (ctors k)) (empty? (:ctor-tmpls (abi/cls k))) (empty? (:inherits-ctors (abi/cls k)))))))
         ;; (cpp-implicit-move-1224: `template <class T> Tt(T &&) = delete;` beside the copy alone takes the member's move)
         no-template? (fn [k ctor?] (= :deleted (template-for (if ctor? :ctor :assign) k {:k :class :id k} :xv)))
-        sub-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (boolean (when-let [d (dtor k)] (if dtor-ok? (gone? d) (dead? d)))))
-                             (case kind :default (no-default? k) :copy (no-copy? k true) :move (or (no-move? k true) (no-template? k true))
-                                   :assign (no-copy? k false) :massign (or (no-move? k false) (no-template? k false)) false)))
+        from-const? (and (#{:copy :assign} kind) (takes-const? f))
+        sub-bad? (fn [k & [mutable const]] (or (and (#{:dtor :default :copy :move} kind) (boolean (when-let [d (dtor k)] (if dtor-ok? (gone? d) (dead? d)))))
+                             (case kind :default (no-default? k) :copy (no-copy? k true (or const (and from-const? (not mutable)))) :move (or (no-move? k true) (no-template? k true))
+                                   :assign (no-copy? k false (or const (and from-const? (not mutable)))) :massign (or (no-move? k false) (no-template? k false)) false)))
         ;; a variant member whose own special member is not trivial ([class.copy.ctor]/10.3 and the others')
         variant-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (not (trivial-dtor? k)))
                                  (case kind :default (not-any? #(and (empty? (:ps (:ty %))) (:trivial %)) (ctors k))
@@ -13506,13 +13542,13 @@
                (some #(and (not (contains? inh (:cls %))) (sub-bad? (:cls %))) (:bases c))
                (some (fn [fl] (let [t (:ty fl) k (sub t) e (elem t)]
                                 (cond k (and (not (and (= :default kind) (:init fl)))
-                                             (or (sub-bad? k) (and (:union c) (not (and (= :default kind) (some :init fields))) (variant-bad? k))
+                                             (or (sub-bad? k (:mutable fl) (:c e)) (and (:union c) (not (and (= :default kind) (some :init fields))) (variant-bad? k))
                                                  ;; (cpp-implicit-copies-1224: a const member of a class with no const operator=)
                                                  (and (:c e) (#{:assign :massign} kind) (not-any? :cq (copies k false)))
                                                  ;; (and a const member no constructor of its class moves or copies: `const MO m` of a class with
                                                  ;; `MO(MO &&)` alone)
                                                  (and (:c e) (= :move kind) (empty? (:ctor-tmpls (abi/cls k))) (seq (concat (copies k true) (moves k true)))
-                                                      (every? #(or (gone? %) (not (:c (:to (first (:ps (:ty %))))))) (concat (copies k true) (moves k true))))))
+                                                      (every? #(or (gone? %) (not (takes-const? %))) (concat (copies k true) (moves k true))))))
                                       (abi/ref? t) (or (#{:assign :massign} kind) (and (= :default kind) (not (:init fl))) (and (= :copy kind) (= :rref (:k t))))
                                       (:c e) (or (#{:assign :massign} kind) (and (= :default kind) (not (:init fl)) (not (:union c))))
                                       :else false)))
@@ -24505,7 +24541,10 @@
                                (when (or (seq ms) (:sure-none (meta ss)))
                                  {:op :mptr-fnset :fns (vec ms) :ty {:k :overload} :cat :pr :cx-sure-none (boolean (:sure-none (meta ss)))}))
                              {:op :mptr-fnset :fns [] :ty {:k :overload} :cat :pr :cx-tset (dissoc x :obj)})))))
-               nil)))))
+               ;; (cpp-assign-value-1225: a conversion function is found by its type, [class.conv.fct]/6: `&C::operator int` was a pointer to function)
+               (when (and (nil? e) (str/blank? (str (get-in k [:referencedDecl :name])))) ; (the parser's name of one)
+                 (let [x (analyze ctx k) ms (when (and (= :fnset (:op x)) (empty? (:tmpls x))) (filterv #(= :conv (:kind (fnd %))) (:fns x)))]
+                   (when (seq ms) {:op :mptr-fnset :fns ms :ty {:k :overload} :cat :pr}))))))))
     (let [o (:opcode n) e (analyze ctx (first (kids n)))]
       (or ;; (cpp-diff-1223: an overloaded operator&, the built-in one when there is none, [over.match.oper]/9)
           (when (and (class-operand? e) (= o "&")) (operator-call ctx o [e]))
