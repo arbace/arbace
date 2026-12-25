@@ -43,6 +43,7 @@
             [arbace.kernel.java :as j]
             [arbace.kernel.javaklass :as jk]
             [arbace.kernel.clojure :as kc]
+            [arbace.classes.env :as env]
             [arbace.classes.interp :as interp]
             [arbace.classes.annot :as annot]
             [arbace.repr.jvm :as jvm]
@@ -3826,6 +3827,8 @@
    ;; jvm-core-link-1224: an abstract method selected, an interface's selection not public, a handle's declaring class out of
    ;; reach, a world method by its whole descriptor (sil-select.ae)
    "silent-select" {:fixture "sil-select.ae" :entry ["Zsel" "run" [] []]}
+   ;; world-conflict-1224: a program interface's default beside one of the JDK's (sil-mixed.ae)
+   "silent-mixed" {:fixture "sil-mixed.ae" :entry ["Zmx" "run" [] []] :b2j true}
    "silent-starter" {:fixture "sil-starter.ae" :entry ["Yst" "pStart" [] []] :leaves true}
    "silent-starter-next" {:fixture "sil-starter.ae" :entry ["Yst" "pNext" [] []]}
    "silent-leaves" {:fixture "sil-worker.ae" :entry ["Yxe" "pLeave" [] []] :leaves true}
@@ -4119,35 +4122,42 @@
   interfaces, depth first); for a class, none, an abstract one alone, AbstractMethodError \"Method C.KEY is abstract\" (an
   interface that makes a default abstract again). A call that selects by its receiver asks javaklass's conflicts (noted on
   the class, not a method of it: reflection sees none, aa590's reading of 29e0f60f8b); invokespecial selects from c itself
-  and asks this. Only the program's interfaces are asked: a world interface's default beside a program's not seen (SPEC
-  §49.15). The control jvm-default-conflict: none, as before."
+  and asks this. The world's interfaces are weighed beside the program's, for the keys that a program's declares (world-conflict-1224,
+  SPEC §49.15; arbace.classes.env/mixed-defaults is the same rule on classes already made). The control jvm-default-conflict: none, as before."
   [hier c]
   (when-not (ctl? "jvm-default-conflict")
     (let [iface? (:iface (get hier c))
           inst? (fn [fl] (zero? (bit-and (long fl) 0x000A)))
           default? (fn [fl] (and (inst? fl) (zero? (bit-and (long fl) 0x0400))))
+          ;; a program's class of hier, or one of the world by reflection, nil when it cannot be loaded
+          info (memoize (fn [k] (or (get hier k)
+                                    (when-let [^Class w (when k (try (Class/forName k false nil) (catch Throwable _ nil)))]
+                                      {:super (some-> (.getSuperclass w) .getName) :interfaces (mapv #(.getName ^Class %) (.getInterfaces w))
+                                       :iface (.isInterface w) :mflags (if (identical? w Object) {} (env/world-methods w))}))))
           ;; the walk: interfaces depth first, each once
           walk (loop [todo [c] seen #{} out []]
                  (if-let [[k & r] (seq todo)]
-                   (if (or (nil? k) (seen k) (not (get hier k)))
+                   (if (or (nil? k) (seen k) (not (info k)))
                      (recur r (conj seen k) out)
-                     (let [{:keys [super interfaces iface]} (get hier k)]
+                     (let [{:keys [super interfaces iface]} (info k)]
                        (recur (concat (when-not iface [super]) interfaces r) (conj seen k) (if iface (conj out k) out))))
                    out))
-          supers (fn sups [i] (let [is (:interfaces (get hier i))] (into (set is) (mapcat sups is))))
+          supers (fn sups [i] (let [is (:interfaces (info i))] (into (set is) (mapcat sups is))))
           class-has? (fn [k] (loop [x c]
                                (cond (nil? x) false
                                      (get hier x) (let [fl (get-in hier [x :mflags k])]
                                                     (if (and fl (inst? fl)) true (recur (:super (get hier x)))))
-                                     :else (world-declares? x k true))))
+                                     ;; a class of the world, not the interfaces above it
+                                     :else (or (contains? (:mflags (info x)) k) (contains? (env/world-methods Object) k)
+                                               (if (info x) (recur (:super (info x))) (world-declares? x k true))))))
           internal (fn [^String n] (.replace n "." "/"))]
-      (when (some (fn [i] (some (fn [[k fl]] (and (default? fl) (not (str/starts-with? k "<")))) (:mflags (get hier i)))) walk)
+      (let [own-default? (some (fn [i] (some (fn [[k fl]] (and (default? fl) (not (str/starts-with? k "<")))) (:mflags (get hier i)))) walk)]
         (into {}
               (for [k (distinct (for [i walk [k fl] (:mflags (get hier i)) :when (and (inst? fl) (not (str/starts-with? k "<")))] k))
-                    :let [ds (filterv #(some-> (get-in hier [% :mflags k]) inst?) walk)
+                    :let [ds (filterv #(some-> (get-in (info %) [:mflags k]) inst?) walk)
                           top (remove (fn [i] (some #(and (not= % i) (contains? (supers %) i)) ds)) ds)
-                          defaults (filter #(default? (get-in hier [% :mflags k])) top)]
-                    :when (and (not (class-has? k)) (not= 1 (count defaults)) (seq top) (or (not iface?) (< 1 (count defaults))))]
+                          defaults (filter #(default? (get-in (info %) [:mflags k])) top)]
+                    :when (and (or own-default? (some #(default? (get-in (info %) [:mflags k])) ds)) (not (class-has? k)) (not= 1 (count defaults)) (seq top) (or (not iface?) (< 1 (count defaults))))]
                 [k (if (< 1 (count defaults))
                      ["java.lang.IncompatibleClassChangeError"
                       (apply str "Conflicting default methods:" (map #(str " " (internal %) "." (subs k 0 (.indexOf ^String k "("))) ds))]
@@ -4314,12 +4324,16 @@
       ;; arbace.kernel.java's refuse-at-run! ends its run
       (let [uncaught (fn [x] (.println System/err (str "Exception in thread \"main\" " x))
                        (when (System/getenv "A10_TRACE") (.printStackTrace ^Throwable x e)) 1)
+            ;; the launcher's part (which main, what it refuses before the class is initialized) is the crop's runner's
+            _ (require 'arbace.jvm.run)
+            launch (fn [f & as] (apply (ns-resolve 'arbace.jvm.run f) as))
             run (begin-run! name)
-            [c st] (try [(Class/forName (cname main)) nil] (catch Throwable x [nil (uncaught x)]))
-            st (or st
-                   (let [m (.getDeclaredMethod ^Class c "main" (into-array Class [(class (into-array String []))]))]
-                     (try (.invoke m nil (object-array [(into-array String [])])) 0
-                          (catch java.lang.reflect.InvocationTargetException x (uncaught (.getCause x))))))
+            c (arbace.lang.RT/classForNameNonLoading (cname main))
+            m (launch 'main-method c)
+            st (if-let [e (launch 'launch-error c (first m))]
+                 (do (.println System/err ^String e) 1)
+                 (try (Class/forName (cname main)) (launch 'call-main! c m []) 0
+                      (catch Throwable x (uncaught x))))
             refused (end-run! run)]
         (restore)
         (if refused
@@ -4552,6 +4566,10 @@
    "klass:world-first" ["silent-link" "SlL1=42"]
    ;; javaklass: the defaults' walk through the class's direct interfaces alone (conflicts!; p5k.Dm's first line too)
    "klass:conflict-via" ["silent-link" "SlQ16=Ia.dm"]
+   ;; javaklass: the JDK's interfaces not weighed beside the program's, the program's default answered (mixed)
+   "klass:mixed" ["silent-mixed" "0 ZmS"]
+   ;; javaklass: an abstract method of a JDK superclass does not hide a program interface's default (world-class-method?)
+   "klass:world-abstract" ["silent-mixed" "21 9"]
    ;; javaklass: no AbstractMethodError of an interface that makes a default abstract again, the default answered (conflicts!)
    "klass:reabstract" ["silent-link" "SlQ62=Iq.dq"]
    ;; javaklass: a superclass's abstract method gives way to an interface's default (vtable!)

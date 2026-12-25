@@ -1,0 +1,17 @@
+;; component-ish system: records, lifecycle, dependency start order, config merge
+(ns cdiff.o78)
+
+(defprotocol Lifecycle (start [c]) (stop [c]))
+(defrecord Database [url conn] Lifecycle (start [this] (println "db up" url) (assoc this :conn {:to url})) (stop [this] (println "db down") (assoc this :conn nil)))
+(defrecord Handler [db routes] Lifecycle (start [this] (println "handler over" (:to (:conn db))) this) (stop [this] (println "handler down") this))
+(defrecord Server [port handler running?] Lifecycle (start [{:keys [handler] :as this}] (println "server on" port "routes" (count (:routes handler))) (assoc this :running? true)) (stop [this] (println "server down") (assoc this :running? false)))
+(def wiring {:db [] :handler [:db] :server [:handler]})
+(defn system [{:keys [url port]}] {:db (map->Database {:url url}) :handler (map->Handler {:routes {"/" (fn [_] {:status 200})}}) :server (map->Server {:port port})})
+(defn start-all [sys] (reduce (fn [s k] (assoc s k (start (reduce (fn [c d] (assoc c d (s d))) (s k) (wiring k))))) sys [:db :handler :server]))
+(defn stop-all [sys] (reduce (fn [s k] (update s k stop)) sys [:server :handler :db]))
+(defn handle [sys uri] (if-let [h (get-in sys [:server :handler :routes uri])] (h {}) {:status 404}))
+
+(defn -main [& args]
+  (let [s (start-all (system (merge {:url "mem:" :port 80} {:port 8080})))]
+    (prn (handle s "/") (handle s "/x") (get-in s [:server :running?]) (get-in s [:server :handler :db :conn :to]))
+    (let [s (stop-all s)] (prn (:db s) (get-in s [:server :running?])))))

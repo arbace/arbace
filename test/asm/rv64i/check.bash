@@ -61,6 +61,8 @@ tmp_confined() { # NAME TAG
 }
 while IFS=$'\t' read -r n c _; do
   [ "$c" = built ] || continue
+  # executable, as a link leaves them on Linux (crt-dirfd-1225: the linux-exec programs execve themselves, EACCES else)
+  chmod +x "$work/$n"; if [ -f "$work/$n.eval" ]; then chmod +x "$work/$n.eval"; fi
   run "$n" aot GOMAXPROCS=1 timeout 60 "$exe" run --coverage "$n.cov" "./$n"
   if [ -f "$work/$n.forms" ]; then
     run "$n" eval GOMAXPROCS=1 timeout 60 "$exe" run --forms "$n.forms" "./$n.eval"

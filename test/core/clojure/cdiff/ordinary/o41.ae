@@ -1,0 +1,27 @@
+;; an LRU cache as a deftype over persistent maps, and one over atoms
+(ns cdiff.o41)
+
+(defprotocol Cache (lookup [c k]) (store [c k v]) (hit [c k]))
+(deftype LRU [cap cache order tick]
+  Cache
+  (lookup [_ k] (get cache k))
+  (hit [this k] (if (contains? cache k) (LRU. cap cache (assoc order k tick) (inc tick)) this))
+  (store [_ k v]
+    (let [full? (and (>= (count cache) cap) (not (contains? cache k)))
+          old (when full? (key (apply min-key val order)))
+          cache (if full? (dissoc cache old) cache) order (if full? (dissoc order old) order)]
+      (LRU. cap (assoc cache k v) (assoc order k tick) (inc tick))))
+  Object (toString [_] (str (sort-by first cache))))
+(defn lru [n] (LRU. n {} {} 0))
+
+(defn memo-lru [n f]
+  (let [c (atom (lru n)) misses (atom 0)]
+    [(fn [k] (if-some [v (lookup @c k)] (do (swap! c hit k) v) (let [v (f k)] (swap! misses inc) (swap! c store k v) v))) misses]))
+
+(defn -main [& args]
+  (let [c (-> (lru 2) (store :a 1) (store :b 2) (hit :a) (store :c 3))]
+    (println (str c)) (prn (map #(lookup c %) [:a :b :c])))
+  (let [[f misses] (memo-lru 3 #(* % %))]
+    (prn (map f [1 2 3 1 4 2 1 1]) @misses))
+  (let [q (into arbace.lang.PersistentQueue/EMPTY [1 2 3])]
+    (prn (peek q) (seq (pop q)) (seq (conj q 4)) (count q) (empty? (pop (pop (pop q)))))))

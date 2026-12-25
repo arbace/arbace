@@ -665,6 +665,9 @@
   ^arbace.lang.Compiler$CF$Meth [^arbace.lang.Compiler$CF$Klass k key]
   (when k
     (or (loop [^arbace.lang.Compiler$CF$Klass c k] (when c (or (.declared c key) (recur (.-sup c)))))
+        ;; an interface's default beside the world's: the error, k's own method in its table (mixed!)
+        (let [^arbace.lang.Compiler$CF$Meth m (.get (.-vtable k) key)]
+          (when (and m (identical? (.-k m) k) (has? (.-flags m) 0x40000000)) m))
         (when-not (and (not (.-iface k)) (world-hides? (.worldSuper k) key))
           (select-default k key true)))))
 
@@ -1204,7 +1207,7 @@
 
 (defn- iface-methods
   "The methods of key that x and its supertypes' interfaces declare, neither static nor private, in HotSpot's order: the interface, its
-  superclass's, its interfaces'. Interfaces of the world are not weighed."
+  superclass's, its interfaces'. Interfaces of the world are not weighed here: a key that they declare too is mixed!'s."
   [^arbace.lang.Compiler$CF$Klass x ^String key acc]
   (let [m (when (.-iface x) (.declared x key))
         acc (if (and m (not (has? (.-flags m) (bit-or ACC_STATIC ACC_PRIVATE))) (not (some #(identical? m %) acc))) (conj acc m) acc)
@@ -1240,6 +1243,21 @@
           (let [^arbace.lang.Compiler$CF$Meth m (first top)]
             (throwing k m AbstractMethodError (str "Method " (.-iname k) "." (.key m) " is abstract")))
           :else (first top))))
+
+(defn- mixed!
+  "Class k's methods of the keys that an interface of the program and one of the world both declare, no class of k's chain (env/mixed-defaults:
+  classes compiled apart), put in its table: the default that is left, or a method that throws the selection's error."
+  [^arbace.lang.Compiler$CF$Klass k]
+  (doseq [[key r] (env/klass-mixed-defaults k (fn [^arbace.lang.Compiler$CF$Klass x] (:interfaces (env/info (.-iname x)))))]
+    (.put (.-vtable k) key
+          (if (vector? r)
+            (let [i (.indexOf ^String key "(")
+                  [ps ret] (t/parse-method-desc (subs key i))
+                  m (arbace.lang.Compiler$CF$Meth. k (subs key 0 i) (subs key i) (int 1))]
+              (set! (.-ptypes m) (char-array (map tc ps)))
+              (set! (.-ret m) (char (tc ret)))
+              (throwing k m (r 0) (r 1)))
+            r))))
 
 (defn- vtable!
   "The virtual methods of k: its superclass's, its interfaces' defaults (when nothing else
@@ -1281,7 +1299,8 @@
       (doseq [[key ^arbace.lang.Compiler$CF$Meth m] (vec vt)
               :when (or (and (.-iface (.-k m)) (has? (.-flags m) ACC_ABSTRACT))
                         (and (has? (.-flags m) 0x40000000) (not (identical? (.-k m) k))))]
-        (.put vt key (select-default k key))))))
+        (.put vt key (select-default k key))))
+    (mixed! k)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; method bodies
