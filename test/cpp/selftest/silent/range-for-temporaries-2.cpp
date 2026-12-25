@@ -1,0 +1,7 @@
+// cpp-right-1225: the temporaries of a range initializer with members, default arguments, arms, break, return, an exception; clang++ 23's output (g++ 15.2 keeps a by-value parameter too, against the text)
+extern "C" int printf(const char*,...);
+struct T{int n;T(int n):n(n){printf("T%d ",n);}T(const T&o):n(o.n+100){printf("T%d ",n);}~T(){printf("~T%d ",n);}};struct R{int a[2];int*b;R(int k):a{k,k+1},b(a){printf("R%d ",k);}~R(){printf("~R%d ",a[0]);}int*begin()const{return const_cast<int*>(a);}int*end()const{return const_cast<int*>(a)+2;}const R&self(const T&)const{return*this;}const R&val(T)const{return*this;}const int(&arr()const)[2]{return a;}};
+R mk(int k,const T&d=T(7)){return R(k);}const R&id(const R&r){return r;}bool yes=true;template<class X>int tm(X x){int s=0;for(auto v:id(mk(x)))s+=v;return s;}
+struct Ex{};const R&thr(const R&,const T&){throw Ex{};}
+int f(){for(int x:id(R(40)).self(T(41))){printf("[%d] ",x);return x;}return 0;}
+int main(){for(int x:mk(1).self(T(2)))printf("[%d] ",x);printf("|\n");for(int x:mk(3).val(T(4)).arr())printf("[%d] ",x);printf("|\n");for(int x:yes?id(R(5)):id(R(6)))printf("[%d] ",x);printf("|\n");for(int i=0;i<2;i++){for(int x:id(R(10*i+10))){if(x%2)continue;if(i)break;printf("[%d] ",x);}printf("|\n");}printf("%d|\n",f());printf("%d|\n",tm(8));for(T t(70);int x:R(71))printf("[%d] ",x+t.n);printf("|\n");for(int x:(T(80),id(R(81))))printf("[%d] ",x);printf("|\n");}

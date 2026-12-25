@@ -2563,10 +2563,33 @@
             (subs qt 0 i)
             :else (recur (inc i) d)))))))
 
-(defn- method-const? [^String qt] (boolean (re-find #"\)\s*const(\s|$|&)" (before-exception-spec qt))))
+(defn- past-nested-name
+  "The index in `s` after a nested-name-specifier at its start, `A<int, B>::C::`, 0 without one: the class of a pointer to member's declarator,
+  not the `int C::` a first parameter begins with."
+  ^long [^String s]
+  (loop [at 0]
+    (let [m (re-find #"^\s*(?:::\s*)?[A-Za-z_]\w*\s*" (subs s at))
+          i (when m (+ at (count m)))
+          i (if (and i (< (long i) (count s)) (= \< (.charAt s i)))
+              (loop [j (long i) d 0] (when (< j (count s)) (let [c (.charAt s j) d (long (case c \< (inc d) \> (dec d) d))] (if (zero? d) (inc j) (recur (inc j) d)))))
+              i)
+          e (when i (count (re-find #"^\s*(?:::)?" (subs s i))))]
+      (if (and e (pos? (long e)) (str/ends-with? (subs s 0 (+ (long i) (long e))) "::")) (recur (+ (long i) (long e))) at))))
+
+(defn- own-declarator
+  "cpp-right-1225: a function type's text whose own parameters stand in its return type's parentheses, `const int (&() const)[2]` or
+  `int (*(int) const)(int)`, reduced to them, `() const`; else as it is. The qualifiers there were not seen: a const member function
+  returning a reference to an array was none for a const object."
+  ^String [^String qt]
+  (let [i (.indexOf qt "(")
+        e (when (nat-int? i) (loop [j i d 0] (when (< j (count qt)) (let [c (.charAt qt j) d (case c \( (inc d) \) (dec d) d)] (if (zero? d) j (recur (inc j) d))))))
+        in (when e (subs qt (inc i) e))
+        [_ in] (when e (re-matches #"(?s)\s*[*&](?:[*&\s]|const\b|volatile\b)*(\(.*)" (subs in (past-nested-name in))))]
+    (if in (recur (str "r " in)) qt)))
+(defn- method-const? [^String qt] (boolean (re-find #"\)\s*const(\s|$|&)" (before-exception-spec (own-declarator qt)))))
 (defn- this-type-of "The type of `this` in a member function of the class `cid`, const or volatile, [expr.prim.this]/1." [cid cq vq]
   (abi/ptr (cond-> {:k :class :id cid} cq (assoc :c true) vq (assoc :v true))))
-(defn method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (before-exception-spec qt))))
+(defn method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (before-exception-spec (own-declarator qt)))))
 (declare method-const?)
 (defn- scope-this
   "cpp-words-1224 (the code generator): the type of `this` where an unevaluated operand in `scope` names a member of a class whose id `cls?` takes:
@@ -2598,7 +2621,7 @@
 (defn method-refq
   "A member function's ref-qualifier from its type's spelling: \"&\", \"&&\" or nil ([dcl.fct]/4)."
   [^String qt]
-  (second (re-find #"\)\s*(?:const\s*)?(?:volatile\s*)?(&&|&)(?:\s|$)" (before-exception-spec (or qt "")))))
+  (second (re-find #"\)\s*(?:const\s*)?(?:volatile\s*)?(&&|&)(?:\s|$)" (before-exception-spec (own-declarator (or qt ""))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The main file's text: qualifiers the tree does not keep
@@ -3465,7 +3488,7 @@
   ;; (review N2e: strict for a lambda-declarator's own call alone, ::own, any nested one -- another declaration's specifier
   ;; met while the operand is analyzed -- not)
   (binding [*nx-strict* (if (identical? ::own *nx-strict*) ::own false)]
-  (let [qt (or qt "")
+  (let [qt (own-declarator (or qt "")) ; (cpp-right-1225: `int (*a() const noexcept)(int)`'s own is within its return type's parentheses)
         m (re-matcher #"\bnoexcept\b" qt)
         ;; (review N3: the function's own noexcept-specifier, at parenthesis depth 0 -- a parameter's `void (*)() noexcept`
         ;; is none: a generic lambda's pattern `auto (void (*)() noexcept, T) const` had made its specializations noexcept)
@@ -3583,7 +3606,7 @@
   noexcept(e) of a constant e false), nil when not known here -- an operand no constant in `scope` (a dependent one), a dynamic
   exception specification naming types ([except.spec]/1-3)."
   [scope ^String qt]
-  (let [qt (or qt "")
+  (let [qt (own-declarator (or qt ""))
         m (re-matcher #"\bnoexcept\b" qt)]
     (if-not (.find m)
       (cond (re-find #"\bthrow\s*\(\s*\)" qt) true
@@ -4866,7 +4889,7 @@
           ;; trailing return type dropped; before, `std::strong_ordering operator<=>(...) = default` declared an == returning
           ;; strong_ordering, deleted by [class.compare.default]/1; cpp2a/spaceship-synth9.C; cpp-diff-1223: the code generator's too)
           (when (and cid (:explicitlyDefaulted n) (= "operator<=>" nm)
-                     (not (and (checking?) (:cx-decl-eq (abi/cls cid))))
+                     (not (:cx-decl-eq (abi/cls cid)))
                      (not (some #(= :fn (:e %)) (.get ^java.util.HashMap (:names home) "operator=="))))
             (declare-fn! scope (assoc n :name "operator==" :type {:qualType (-> (str qt)
                                                                                  (str/replace #"^\s*(?:decltype\s*\(\s*auto\s*\)|auto)\b" "bool")
@@ -6182,14 +6205,14 @@
       ;; (cpp-last-d, the checker: [class.compare.default]/5, whether the class definition explicitly declares an == operator
       ;; function -- a member or a friend, not a template ([over.oper]/1) --, anywhere in it: a defaulted <=> declares one
       ;; implicitly only when it does not; before, any operator== already in the class's scope or, for a friend, in the
-      ;; namespace -- another class's -- decided)
-      (when (checking?)
-        (abi/update-cls! id assoc :cx-decl-eq
-                         (boolean (some (fn [k] (case (:kind k)
-                                                  "CXXMethodDecl" (= "operator==" (:name k))
-                                                  "FriendDecl" (some #(and (#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (= "operator==" (:name %))) (:inner k))
-                                                  false))
-                                        (:inner n)))))
+      ;; namespace -- another class's -- decided; cpp-right-1225: the code generator too, an == written after the <=> had come second to an
+      ;; implicit one)
+      (abi/update-cls! id assoc :cx-decl-eq
+                       (boolean (some (fn [k] (case (:kind k)
+                                                "CXXMethodDecl" (= "operator==" (:name k))
+                                                "FriendDecl" (some #(and (#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (= "operator==" (:name %))) (:inner k))
+                                                false))
+                                      (:inner n))))
       (cx-base-type-access! scope id n) ; (queue 506: a base-specifier's names in the derived class's context)
       ;; (round 54, the checker: [class.mi]/3, a class named twice as a direct base: reported at the class, the later one dropped)
       (when (checking?)
@@ -12628,16 +12651,31 @@
                                       :else false)))
                      fields))))))
 
+(def ^:private ^:dynamic *cmp-asked* "The defaulted comparisons comparison-deleted? is asking about." #{})
+(declare defaulted-comparison!)
+(defn- comparison? [f] (and (:defaulted f) (#{"==" "<=>" "!=" "<" ">" "<=" ">="} (:op f))))
+(defn- comparison-deleted?
+  "cpp-right-1225, the code generator: whether the defaulted comparison `f` is defined as deleted, [class.compare.default]/2, [class.eq]/2,
+  [class.spaceship]/2, [class.compare.secondary]/2: a subobject without a usable one, a reference or a variant member. nil while its class is not
+  complete, or while it is asked already (a member that holds its own class)."
+  [f]
+  (let [c (some-> (or (:cls f) (class-id (abi/non-ref (first (:ps (:ty f)))))) abi/cls)]
+    (when (and (:id f) (not (checking?)) (:complete c) (not (*cmp-asked* (:id f))))
+      (binding [*cmp-asked* (conj *cmp-asked* (:id f)) *in-requirement* true *unevaluated* true
+                *asker* {:scope (:scope c)} *asker-fn* nil] ; (what the class itself, or a friend, may name)
+        (try (defaulted-comparison! (:id f) true) false
+             (catch arbace.lang.ExceptionInfo e (when-not (:codegen/refused (ex-data e)) (throw e)) (own-error? e)))))))
+
 (defn- gone?
   "Whether the function `f` is deleted: by the program ([dcl.fct.def.delete]/1), or defined so (defined-deleted?), kept in its record
   once its class is complete: a class of members nested N deep had been asked 2^N times."
   [f]
   (boolean (or (and (:deleted f) (map? (:node f)) (:explicitlyDeleted (:node f)))
-               (and (or (:implicit f) (and (:defaulted f) (not (:ool-defaulted f)) (not (:out-of-line-default f)))) (:cls f)
+               (and (or (:implicit f) (and (:defaulted f) (not (:ool-defaulted f)) (not (:out-of-line-default f)))) (or (:cls f) (comparison? f))
                     (let [g (when (:id f) (fnd (:id f))) k (:defined-deleted g)]
                       (if (some? k) k
-                          (let [v (defined-deleted? f (:cls f))]
-                            (when (and g (:complete (abi/cls (:cls f)))) (upd-fn! (:id f) assoc :defined-deleted v))
+                          (let [v (if (comparison? f) (comparison-deleted? f) (defined-deleted? f (:cls f)))]
+                            (when (and g (if (comparison? f) (some? v) (:complete (abi/cls (:cls f))))) (upd-fn! (:id f) assoc :defined-deleted v))
                             v)))))))
 
 ;; cpp-implicit-copies-1224: what the type traits ask of a class ([class.prop]/1, [class.copy.ctor]/11, [class.copy.assign]/9): each asked by
@@ -22789,7 +22827,16 @@
                    :chr [{:kind "CharacterLiteral" :value (:value u) :type {:qualType (:ty u)} :valueCategory "prvalue"}]
                    :int [{:kind "IntegerLiteral" :value (str (:value u)) :type {:qualType "unsigned long long"} :valueCategory "prvalue"}]
                    :float [{:kind "FloatingLiteral" :value (str (:value u)) :type {:qualType "long double"} :valueCategory "prvalue"}])
+            ;; (cpp-right-1225, the code generator: [lex.ext]/5, a string literal operator template with a non-type parameter that the literal is an
+            ;; argument for, `template <Fixed S> operator""_f()`: `"abc"_f` is operator""_f<"abc">(), before a literal operator of (str, len))
+            tmpl-str (when (and (= :str (:k u)) (:text u) (not (checking?)))
+                       (let [es (try (lookup (:scope ctx) opname) (catch arbace.lang.ExceptionInfo _ nil))]
+                         (when (some #(and (= :tmpl (:e %)) ((resolve 'arbace.cpp.template/udl-str-template?) (:id %))) es)
+                           (let [call {:kind "CallExpr" :inner [(assoc callee :_wn true :explicitTemplateArgs [(:text u)])] :range (:range n)}]
+                             (when (or (not-any? #(= :fn (:e %)) es) (try (analyze ctx call) true (catch arbace.lang.ExceptionInfo _ false)))
+                               call)))))
             [callee args] (cond
+                            tmpl-str [(first (:inner tmpl-str)) []]
                             (:raw numeric)
                             [callee [{:kind "StringLiteral" :value (pr-str (:text u)) :type {:qualType (str "const char[" (inc (count (:text u))) "]")}
                                       :valueCategory "lvalue" :range (:range n)}]]
@@ -25765,7 +25812,8 @@
                       linit (init-for lt de ic :copy)]
                   (enter! (:scope ic) (:name loopd) {:e :var :id lid})
                   [{:s :decl :var lid :init linit}]))]
-    {:s :block :items [{:s :decl :var rid :init rinit} {:s :decl :var bid :init binit} {:s :decl :var eid :init einit}
+    ;; (cpp-right-1225: P2718R0, from C++23 on every temporary of the range's initializer lives to the loop's end)
+    {:s :block :items [{:s :decl :var rid :init rinit :extend-all (>= (long *cxx-year*) 23)} {:s :decl :var bid :init binit} {:s :decl :var eid :init einit}
                        {:s :for :cond cnd :inc inc :body {:s :block :items (conj (mapv #(dissoc % :cx-seen) decls) (stmt ic body))}}]}))
 
 (defn- constexpr-if-value
@@ -26173,7 +26221,7 @@
             rid (when-not (or (checking?) (idle-expr? range-e)) (next-id))
             rt (when rid (if (= :lv (:cat range-e)) (abi/lref at) (abi/rref at)))
             _ (when rid (swap! *vars* assoc rid {:id rid :name "__range" :ty rt :storage :local :fn (:fn-id ctx)}))
-            rdecl (when rid {:s :decl :var rid :init (init-for rt range-e c :copy)})
+            rdecl (when rid {:s :decl :var rid :init (init-for rt range-e c :copy) :extend-all (>= (long *cxx-year*) 23)})
             range-e (if rid (var-node rid) range-e)
             bid (next-id) eid (next-id)
             _ (swap! *vars* assoc bid {:id bid :name "__begin" :ty pt :storage :local :fn (:fn-id ctx)} eid {:id eid :name "__end" :ty pt :storage :local :fn (:fn-id ctx)})
@@ -26943,11 +26991,34 @@
           (when (and (checking?) body *on-refusal* (#{:ptr :ref :rref} (:k rt)) (= :auto (:k (:to rt))) (not @(:saw-return ctx)) (:node f))
             (*on-refusal* (ex-info "codegen: no return statements in function returning a deduced pointer or reference" {:codegen/refused :deduce :cx/node (:node f)}) (:node f))))))))
 
+(declare array-elem)
+
+(defn- compared-elements
+  "cpp-right-1225: the glvalues x and y a defaulted comparison compares: of an array member its elements, in order, down to the arrays' own
+  ([class.compare.default]/6), a loop's variable for each array, ::loops [[variable count] ...]. Before, the arrays were compared as pointers:
+  `struct Q { int a[3]; bool operator==(const Q &) const = default; };` was never equal to a copy."
+  [fid [x y :as sub]]
+  (if-not (abi/arr? (abi/unq (:ty x)))
+    sub
+    (let [n (:n (abi/unq (:ty x))) id (next-id) v {:op :var :id id :ty abi/long* :cat :lv}]
+      (when-not n (fail :overload "a defaulted comparison of an array of unknown bound"))
+      (swap! *vars* assoc id {:id id :name nil :ty abi/long* :storage :local :fn fid})
+      (compared-elements fid (with-meta [(array-elem x (rv v)) (array-elem y (rv v))] (update (meta sub) ::loops (fnil conj []) [v n]))))))
+
+(defn- in-loops
+  "The statements `items` in the loops compared-elements gave `sub`."
+  [sub items]
+  (reduce (fn [items [v n]]
+            [{:s :decl :var (:id v) :init {:i :expr :e {:op :int :v 0 :ty abi/long* :cat :pr}}}
+             {:s :for :cond {:op :cmp :o "<" :l (rv v) :r {:op :int :v n :ty abi/long* :cat :pr} :ct abi/long* :ty abi/bool* :cat :pr}
+              :inc {:op :incdec :o "++" :post false :e v :ty abi/long* :cat :lv} :body {:s :block :items (vec items)}}])
+          items (rseq (or (::loops (meta sub)) []))))
+
 (defn- defaulted-comparison!
   "A defaulted == or <=> ([class.compare.default], [class.eq], [class.spaceship]): the bases' and members' comparisons
   in order -- == their conjunction, <=> the first that is not equal (the common comparison category's, deduced for an
-  auto return type) or equal."
-  [fid]
+  auto return type) or equal. With `ask?` nothing is defined: the refusal of a subobject's comparison that is not usable (comparison-deleted?)."
+  [fid & [ask?]]
   (let [f (fnd fid)
         ps (:ps (:ty f))
         member? (and (:cls f) (not (:static f)) (= 1 (count ps)))
@@ -26959,7 +27030,14 @@
         c (abi/cls cls)
         subs (concat (for [bb (:bases c)] (with-meta [(subobject-lv a (:cls bb)) (subobject-lv b (:cls bb))] {::where (:cx-node c) ::what (:name (abi/cls (:cls bb)))}))
                      (for [fl (:fields c)] (with-meta [(field-node a cls (:i fl)) (field-node b cls (:i fl))] {::where (:node fl) ::what (str (:name c) "::" (:name fl))})))
-        bin0 (fn [o x y] (or (when (or (class-operand? x) (class-operand? y)) (operator-call ctx o [x y]))
+        flexible? (some #(and (not (:static %)) (abi/arr? (:ty %)) (nil? (:n (:ty %)))) (:fields c))
+        subs (if (and (checking?) flexible?) subs (mapv #(compared-elements fid %) subs))
+        loops? (some (comp ::loops meta) subs)
+        ;; (what is asked: the operator chosen, `y == x`'s or `!(x == y)`'s within, is one the class may name too)
+        nameable! (fn [r x] (when-let [g (when (and ask? r) (some #(when (= :call (:op %)) (some-> (:fn %) fnd)) (take-while map? (iterate :e r))))]
+                            (when (and (:cls g) (:access g)) (cx-access! ctx (:cls g) (:name g) (:access g) nil (class-id (:ty x))))) ; (a base's protected one: not of a base object, [class.protected])
+                    r)
+        bin0 (fn [o x y] (or (when (or (class-operand? x) (class-operand? y)) (nameable! (operator-call ctx o [x y]) x))
                              (let [x (class->scalar ctx x) y (class->scalar ctx y)]
                                ;; (cpp-sweep, the checker: no operator function and an operand of class type still, no conversion
                                ;; to a built-in operand: no match, sure)
@@ -26967,7 +27045,20 @@
                                ;; the built-in one takes it too, [over.match.oper]/1, [expr.spaceship]/5)
                                (when (and (checking?) (or (abi/class? (abi/unq (:ty x))) (abi/class? (abi/unq (:ty y)))))
                                  (fail :nomatch "no match for 'operator" o "' (no operator function, no conversion)"))
+                               ;; (cpp-right-1225, the code generator: the operator is defined as deleted then, no refusal of the program)
+                               (when (and (not (checking?)) (or (abi/class? (abi/unq (:ty x))) (abi/class? (abi/unq (:ty y)))))
+                                 (fail :overload "no match for 'operator" o "' (no operator function, no conversion)"))
                                (builtin-binop o x y))))
+        ;; ([class.spaceship]/1, a declared comparison category's: a subobject without <=> compared by its == and <, P1186R3)
+        by-less (fn [x y]
+                  (let [r (abi/unq (abi/non-ref (:ret (:ty f)))) nm (when (abi/class? r) (:name (abi/cls (:id r))))]
+                    (when (#{"partial_ordering" "weak_ordering" "strong_ordering"} nm)
+                      (let [k (fn [v] {:op :ord :v v :ty r :cat :pr}) less (fn [p q] (to-bool (bin0 "<" p q)))
+                            sel (fn [c t e] {:op :cond :c c :then t :else e :ty r :cat :pr})]
+                        (sel (to-bool (bin0 "==" x y)) (k 0) (sel (less x y) (k -1) (if (= "partial_ordering" nm) (sel (less y x) (k 1) (k 2)) (k 1))))))))
+        three (fn [x y] (try (bin0 "<=>" x y)
+                             (catch arbace.lang.ExceptionInfo ex
+                               (if-let [e (and (re-find #"^codegen: no (match for 'operator<=>'|viable function)" (str (ex-message ex))) (by-less x y))] e (throw ex)))))
         ;; (cpp-sweep, the checker: [class.compare.default]/1 with [class.eq]/2 and [class.spaceship]/2, a subobject whose
         ;; comparison is surely not usable -- no operator found, no conversion -- defines the operator as deleted, each such
         ;; subobject GCC's explanation at it when the deleted operator is used ("no match for 'operator=='"), cx-cmp-explain;
@@ -26993,12 +27084,21 @@
                               (not (some #(try (bin0 % x y) false (catch arbace.lang.ExceptionInfo ex2 (sure-fail? ex2))) ["==" "<"])))
                          (do (swap! synth #(or % ex)) nil)
                          :else (do (swap! explain conj {:msg (str "no match for 'operator" o "' (operand types are '" (::what (meta sub)) "')") :node where}) nil))))
-                (bin0 o x y)))
+                (if (and (= "<=>" o) sub (not (checking?))) (three x y) (bin0 o x y))))
         ;; (queue 510, the checker: a defaulted == or <=> defined as deleted, not refused, so a use of it is the error,
         ;; resolve-overload*'s CX12 rule: GCC's "use of deleted function" at the use)
         deleted! (fn [why] (upd-fn! fid assoc :deleted true :deleted-sure true :deleted-why why) fid)]
     (binding [*cutoff* Long/MAX_VALUE]
       (cond
+        ask?
+        (let [o (:op f)]
+          (when (or (and (:union c) (seq (:fields c))) (some #(or (abi/ref? (:ty %)) (and (:anon %) (:union (abi/cls-of (:ty %))))) (:fields c)))
+            (fail :overload "no match for 'operator" o "' (a reference or variant member)"))
+          (case o
+            ("==" "<=>") (doseq [[x y] subs] (if (= "==" o) (to-bool (bin0 o x y)) (three x y)))
+            "!=" (when-not (operator-call ctx "==" [a b]) (fail :overload "no match for 'operator=='"))
+            (when-not (rewritten-relational ctx o [a b]) (fail :overload "no match for 'operator<=>'"))))
+        (and (not (checking?)) (gone? f)) (deleted! "a subobject's comparison not usable")
         ;; (a flexible array member, GNU's extension: GCC's "cannot default compare flexible array member";
         ;; cpp2a/spaceship-synth-neg5.C)
         (and (checking?) (#{"==" "<=>"} (:op f)) (some #(and (not (:static %)) (abi/arr? (:ty %)) (nil? (:n (:ty %)))) (:fields c)))
@@ -27026,7 +27126,12 @@
                  (deleted! "a subobject's comparison not usable")
                  (let [e (reduce (fn [acc t] (let [t (to-bool t)] (if acc {:op :land :l acc :r t :ty abi/bool* :cat :pr} t))) nil ts)
                        e (or e {:op :int :v 1 :ty abi/bool* :cat :pr})]
-                   (upd-fn! fid assoc :params pids :tbody {:s :return :init {:i :expr :e e}})))))
+                   (upd-fn! fid assoc :params pids
+                            :tbody (if loops?
+                                     (let [ret (fn [k] {:s :return :init {:i :expr :e {:op :int :v k :ty abi/bool* :cat :pr}}})]
+                                       {:s :block :items (vec (concat (mapcat (fn [t sub] (in-loops sub [{:s :if :cond {:op :not :e (to-bool t) :ty abi/bool* :cat :pr} :then (ret 0)}])) ts subs)
+                                                                      [(ret 1)]))})
+                                     {:s :return :init {:i :expr :e e}}))))))
         "<=>" (let [cs (vec (for [[x y :as sub] subs] (bin "<=>" x y sub)))
                     declared0 (:ret (:ty f))
                     category? (fn [t] (let [t (abi/unq (abi/non-ref t))]
@@ -27085,13 +27190,13 @@
                               {:op :ord :v 0 :ty rt :cat :pr} (reverse cs))
                     ;; (cpp-requires-1224, the code generator: [class.spaceship]/3, each x <=> y evaluated once: a user's operator<=> had been
                     ;; called for the test and again for the result)
-                    once (when (and (not (checking?)) (some #(= :call (:op %)) cs))
-                           (conj (vec (mapcat (fn [x]
+                    once (when (or loops? (and (not (checking?)) (some #(#{:call :cond} (:op %)) cs)))
+                           (conj (vec (mapcat (fn [x sub]
                                                 (let [vt (abi/unq (abi/non-ref (:ty x))) vid (next-id) v {:op :var :id vid :ty vt :cat :lv}]
                                                   (swap! *vars* assoc vid {:id vid :name nil :ty vt :storage :local :fn fid})
-                                                  [{:s :decl :var vid :init (init-for vt x ctx :copy)}
-                                                   {:s :if :cond (to-bool (bin "!=" v zero)) :then {:s :return :init (init-for rt [v] ctx :copy)}}]))
-                                              cs))
+                                                  (in-loops sub [{:s :decl :var vid :init (init-for vt x ctx :copy)}
+                                                                 {:s :if :cond (to-bool (bin "!=" v zero)) :then {:s :return :init (init-for rt [v] ctx :copy)}}])))
+                                              cs subs))
                                  {:s :return :init {:i :expr :e {:op :ord :v 0 :ty rt :cat :pr}}}))]
                 (upd-fn! fid #(-> % (assoc-in [:ty :ret] rt) (assoc :params pids :tbody (if once {:s :block :items once} {:s :return :init {:i :expr :e e}}))))))))))
     (when (seq @explain) (upd-fn! fid assoc :cx-cmp-explain @explain))
@@ -27103,10 +27208,10 @@
 (defn- array-elem-class [t] (let [b (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))] (when (abi/class? b) (:id b))))
 
 (defn- array-elem
-  "The element `i` of the array glvalue `src`, an xvalue of an xvalue."
+  "The element `i`, a number or an index expression, of the array glvalue `src`, an xvalue of an xvalue."
   [src i]
   (let [el (:of (abi/unq (:ty src))) el (cond-> el (:c (:ty src)) (assoc :c true) (:v (:ty src)) (assoc :v true)) pt (abi/ptr el)]
-    {:op :deref :e {:op :ptradd :o "+" :p (assoc (rv (assoc src :cat :lv)) :ty pt) :n {:op :int :v i :ty abi/long* :cat :pr} :ty pt :cat :pr}
+    {:op :deref :e {:op :ptradd :o "+" :p (assoc (rv (assoc src :cat :lv)) :ty pt) :n (if (map? i) i {:op :int :v i :ty abi/long* :cat :pr}) :ty pt :cat :pr}
      :ty el :cat (if (= :lv (:cat src)) :lv :xv) :subscript true}))
 
 (defn- array-copy-init

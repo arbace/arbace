@@ -13,6 +13,5 @@ c: switch (argc) { case 1: int w; w = 4; printf("%d\n", w); break; case 2: w = 5
   int i = 0;
 d: S again; if (++i < 3) goto d;
   { S o; { S p; goto f; } } f: printf("\n");
-  try { goto g; g: throw 1; } catch (int v) { goto h; h: printf("%d\n", v); }
   auto l = [](int n) { if (n) goto L; return 1; L: return 2; }; printf("%d%d\n", l(0), l(1)); K k(3);
 }

@@ -1,0 +1,5 @@
+// cpp-right-1225: the qualifiers of a member function whose declarator stands in its return type's parentheses, const int (&arr() const)[2]
+extern "C" int printf(const char*,...);
+int g(int x){return x+1;}struct R{int a[2]{3,4};const int(&arr()const)[2]{return a;}int(&arr())[2]{return a;}int(*pf()const)(int){return g;}int rr(){return 1;}int(&q()&)[2]{return a;}int(&q()&&)[2]{a[0]=50;return a;}int(R::*mf()const)(){return&R::rr;}int(&v()volatile)[2]{return const_cast<R*>(this)->a;}int(*(*pp(int)const)(int))(int);void cb(int(R::*p)()const){}void cb2(int(*(*)(int))(int)){}};
+int(*pg(int))(int){return g;}int(*(*R::pp(int)const)(int))(int){return pg;}template<class T>struct U{T t[3]{};const T(&d()const noexcept)[3]{return t;}T(&d()noexcept)[3]{t[2]=6;return t;}};
+int main(){const R r;R s;volatile R w;printf("%d %d %d\n",r.arr()[1],(s.arr()[0]=9,s.a[0]),r.pf()(5));printf("%d %d %d %d %d\n",s.q()[0],R().q()[0],(s.*r.mf())(),w.v()[1],r.pp(0)(0)(7));const U<int>u;U<int>t;printf("%d %d\n",u.d()[2],t.d()[2]);s.cb(nullptr);s.cb2(nullptr);}
