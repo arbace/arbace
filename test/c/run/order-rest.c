@@ -200,6 +200,8 @@ static void r130(void) {
   { reset(); long long v = fi () - (fb () | 1); printf("146 %lld %s\n", v, tr); }
   { reset(); long long v = fi () - (fb () | 7); printf("147 %lld %s\n", v, tr); }
   { reset(); long long v = fi () - ((fuc () & 3) & 4); printf("148 %lld %s\n", v, tr); }
+  { reset(); auto v = B.w + 1 + fi (); printf("149 %lld %s\n", (long long)v, tr); }
+  { reset(); long long t = 0; for (auto v = fl () - (B.f - 1 - fi ()); v < 30; v += 9) t += v; printf("150 %lld %s\n", t, tr); }
 }
 int main(void) {
   r0();

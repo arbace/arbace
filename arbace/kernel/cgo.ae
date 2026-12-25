@@ -1497,7 +1497,13 @@
         id (when name (get (:fn-ids *ctx*) name))
         _ (when name (swap! *f* update :calls conj name))
         ;; through ci, a Go struct crosses as bytes in crt's memory (ci-agg-arg)
-        args (if (or nf plain?) args (mapv ci-agg-arg args))
+        ;; a complex or a vector value is read in its own turn: with an effect left of it, evaluated after it, its bytes are copied, and the
+        ;; object's own address passed for a structure alone, which is read at the call
+        args (if (or nf plain?) args
+               (mapv (fn [i v] (ci-agg-arg (if (and (agg-named (:g v)) (not (struct-g? (:g v)))
+                                                    (some #(or (:call? %) (:memw? %) (seq (:writes %)) (seq (:s %))) (cond->> (take i args) callee (cons callee))))
+                                             (dissoc v ::place ::again) v)))
+                     (range) args))
         sret (when (and (not (or nf plain?)) (agg-named ret-g)) (scratch! (:size (agg-named ret-g)) (agg-align (agg-named ret-g))))
         ;; a call through a pointer: the callee after the arguments
         args (if callee (conj (vec args) callee) args)
@@ -2196,7 +2202,7 @@
                                        (let [p (place-with v es)] (if (= :mem (:place p)) (assoc-in p [:addr :s] s) (machine! "a place held before another's effect")))))
                         ;; an object's is read at the operation; a call's, a conditional's and a statement expression's are values of their own
                         (and (struct-g? (:g v)) (not (:agg-size v)) (or (::again v) (::place v))) (if (= 'place.member (op-nm op)) v (read-late v false))
-                        :else (merge v (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
+                        :else (merge (dissoc v ::place ::again) (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
           vs)
       (and (next vs) (#{'core.call 'core.call-indirect} (op-nm op)) (some #(and (struct-g? (:g %)) (or (::again %) (::place %))) vs)) (held-first op))
     vs))
