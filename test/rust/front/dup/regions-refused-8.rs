@@ -47,4 +47,8 @@ fn i1() { let mut s = vec![String::new()]; let l = s.iter().filter_map(|x| Some(
 fn i2() { let mut s = vec![String::new()]; let l = s.iter().map_while(|x| Some(x)).next(); s.clear(); eat(l); } //~ E0502
 fn i3() { let mut s = vec![String::new()]; let l = s.iter().scan(0, |n, x| { *n += 1; Some(x) }).nth(0); s.clear(); eat(l); } //~ E0502
 fn i4() { let mut s = vec![String::new()]; let l = std::iter::from_fn(|| s.first()).next(); s.clear(); eat(l); } //~ E0502
+// (rust-regions-3's) a function whose signature lends, given to a library's; a clause of the function's within its closure
+fn first(s: &str) -> &str { s }
+fn v5<'a, 'b>(v: &[&'b str], x: &'a str) -> Vec<&'a str> { v.iter().copied().map(first).collect() } //~ codeless
+fn i5<'a, F: Fn(&'a str) -> bool>(f: F, s: &str) { let g = || f(s); g(); } //~ E0621
 fn main() {}

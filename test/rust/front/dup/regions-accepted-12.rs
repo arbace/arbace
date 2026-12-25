@@ -62,8 +62,10 @@ fn h4<'a, I: Iterator + 'a>(i: I) -> Box<dyn FnOnce() -> Box<dyn Iterator<Item =
 fn h5(f: for<'x> fn(&'x u8) -> &'x u8) { let g = |k: u8| { let h: fn(&'static u8) -> &'static u8 = f; let i: for<'x> fn(&'x u8) -> &'x u8 = f; *i(&k) }; g(1); }
 fn h6<'a>(m: &HashMap<&'a str, for<'x> fn(&'x [&'a str]) -> Option<&'x &'a str>>, a: &[&'a str]) -> Option<&'a str> { m.get("k").and_then(|f| f(a)).copied() }
 fn h7<'a>(m: Option<fn(&&'a str) -> &'a str>, a: &&'a str) -> &'a str { let g = |f: for<'x> fn(&'x &'a str) -> &'x &'a str| *f(a); g(|x| x); m.map(|f| f(a)).unwrap() }
-fn h8<'a>(v: &'a [i32]) -> Vec<Box<dyn Debug + 'a>> { let b = Box::new(1) as Box<dyn Debug + 'static>; let c = Box::new(&b) as Box<dyn Debug + '_>; eat(c); let mut l: Vec<_> = v.iter().map(|x| Box::new(x) as Box<dyn Debug + 'a>).collect(); l.push(b); l }
+fn h8<'a>(v: &'a [i32]) -> Vec<Box<dyn Debug + 'a>> { let b = Box::new(1) as Box<dyn Debug + 'static>; let c = Box::new(&b) as Box<dyn Debug + '_>; eat(c); let l: Vec<_> = v.iter().map(|x| Box::new(x) as Box<dyn Debug + 'a>).collect(); eat(b); l }
 trait Oa { fn a(&self) -> u8; }
+fn i3<'a>(v: &[&'a str], w: &'a [String]) -> Vec<&'a str> { let mut l: Vec<&'a str> = v.iter().copied().map(first).collect(); l.extend(w.iter().map(|s| first(s))); l } fn first(s: &str) -> &str { s }
+fn i4<'a, F: Fn(&'a str) -> bool + 'a>(v: &'a [String], f: F) -> impl Iterator<Item = &'a str> + 'a { v.iter().map(|s| s.as_str()).filter(move |s| f(s)) }
 fn h9(x: &(dyn Oa + 'static)) -> u8 { let g: for<'a> fn(&'a (dyn Oa + 'static)) -> u8 = <dyn Oa as Oa>::a; let h: fn(&dyn Oa) -> u8 = |x| x.a(); g(x) + h(x) }
 fn i1<'a>(v: &'a [String], m: &HashMap<&str, usize>) -> Vec<&'a str> { let mut s = vec![1i32]; let n = s.iter().filter_map(|x| x.checked_add(1)).max(); s.push(2); let k: Vec<usize> = v.iter().filter_map(|x| m.get(x.as_str()).copied()).collect(); let mut l = v.iter().filter_map(|x| x.strip_prefix("a")).collect::<Vec<_>>(); { let t = String::from("b"); l.extend(v.iter().map_while(|x| x.strip_prefix(t.as_str()))); } l }
 fn i2(mut s: Vec<String>) -> Vec<String> { let c = s.iter().scan(0, |n, x| { *n += x.len(); Some((*n, x)) }).filter_map(|(n, x)| if n > 1 { Some(x.clone()) } else { None }).collect::<Vec<_>>(); s.clear(); let mut i = 0; s.extend(std::iter::from_fn(|| { i += 1; c.get(i).map(|x| x.clone()) })); s }
