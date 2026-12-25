@@ -34289,6 +34289,11 @@ ones leave them), and the flags beyond the seven.
 The head, the stay and the tail of a block are encoded once, a state's 256 bytes are kept as an array, and a record's corners go when it is done: 95 records
 without x87's took 37 s before, with 1,216 states, and 39 s after, with 1,684, on a host loaded to 50.
 
+The whole step at 2c0aaae742 (2026-12-25 06:01:06-06:15:47 UTC, 1 4 1, under the big-job lock at 4 GiB): 1,261 records, 5,123 instructions in 20,492 states
+and 700 that trap, 0 differ on the processor or x86i, no corner unmet and not pinned, 881 s. One of its 87 controls failed, `bit offset`: since 0feeb88399 (2026-12-24)
+`bit-word` takes the parts of the address, and that fault still named the address whole, so it judged nothing. It changes the one shift now, and 82 of 176 states
+differ; it alone was run again.
+
 **The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
 the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
 
