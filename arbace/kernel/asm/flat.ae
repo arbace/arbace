@@ -1250,9 +1250,15 @@
             (let [clear (eff (list 'st "u64" (state :resv-size) '(i 0)))
                   held (list 'bin "and" "u64" (list 'cmp "eq" "u64" (list 'ld "u64" (state :resv)) (raw c))
                              (list 'cmp (if (= *mutant* :any-size) "ne" "eq") "u64" (list 'ld "u64" (state :resv-size)) (list 'i (if (= *mutant* :any-size) 0 (first (m/types a))))))]
-              (let [sc (list 'if (if (= *mutant* :always-reserved) '(i 1) held)
-                             (list 'seq (if (wide-type? a) [libatomic (wide-store (holed c 16 1) (raw d)) clear] [(eff (list 'ast t (holed c (type-bytes ty) 1) (as a d) (name b))) clear]) '(i 0))
-                             (list 'seq [clear] '(i 1)))]
+              (let [held (if (= *mutant* :always-reserved) '(i 1) held)
+                    store (fn [at] (list 'seq (if (wide-type? a) [libatomic (wide-store at (raw d)) clear] [(eff (list 'ast t at (as a d) (name b))) clear]) '(i 0)))
+                    fails (list 'seq [clear] '(i 1))
+                    ;; mach$holes is a call, where ci may let another thread run (§44.11): the reservation asked again after it, by the mark at its entry
+                    sc (list 'if held
+                             (if (and (:threads *g*) (get (:fn *g*) :holes) (not= *mutant* :held-once))
+                               (list 'seq [(eff (holed c (type-bytes ty) 1))] (list 'if held (store (raw c)) fails))
+                               (store (holed c (type-bytes ty) 1)))
+                             fails)]
                 ;; among threads a store-conditional counts down the budget: spent, the thread lets the others run and the store fails (§44.11)
                 [(if (:threads *g*) (list 'sx (list 'do (tick)) sc) sc) 'u1])))))
         (refuse :word "no node for " (k/pr-data e))))))

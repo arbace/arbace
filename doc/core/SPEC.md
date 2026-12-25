@@ -34015,7 +34015,9 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
     looks, the iovecs' in `mach$ecall` end in its mark, and amd64's rows' (`rep`) are in programs that have no reservation;
   - preemption at a call: ci preempts else only in `Call` and `Enter` of an interpreted or compiled function, natives never (`__syscall6`, `__clone`, the
     copy and fence nodes); the callee's body begins with the mark, before its cells are taken back and before any statement: every lowered function, a
-    tail call by `b` included (an `ecall` of its target), `mach$at`, the fma and soft helpers;
+    tail call by `b` included (an `ecall` of its target), `mach$at`, the fma and soft helpers. `mach$holes` is such a call within an instruction, between a
+    store-conditional's look at its reservation and its store, in every program with threads that installs a signal's handler: the look is taken again after it
+    (mach-thread-controls-1226's review; before, `mach-*-threads-sigpair` lost what the other thread had added, on the evaluator);
   - the futex wait, or any system call that blocks: the mark at `mach$ecall`'s entry and as the first statement after the call's return;
   - the yield: `mach$yield` marks before and after its sched_yield;
   - clone's child start: `mach$thread` marks right after it copies the state, before the start's call; the parent marks after `__clone` returns;
@@ -34072,7 +34074,7 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
     seen, so no mark in the function called) with 4. `mach-arm64-threads-loop` and `mach-riscv64-threads-loop`: the loop alone, in one function with no call between
     any pair; `:edge-kept` and `:reserved-calls` (no mark where the pair is one function's own) end with 1. `mach-*-threads-store`: the same with a child that waits by a loop
     of no call and only stores. With the text's yield off (`:no-yield`) it must still be right (`:holds true`, a control's entry that is a row), and with the marks
-    at the parent's places alone besides (`:edge-own`) it ends with 1. In 24 copies of each of arm64's two with 37 to 20,898 calls and
+    at the parent's places alone besides (`:edge-own`) it ends with 1. `mach-*-threads-sigpair`: `:held-once` (the reservation not asked again after `mach$holes`) ends with 1. In 24 copies of each of arm64's two with 37 to 20,898 calls and
     as many branches more before the loops (by hand, 2026-12-25) the right program ended with 0 and `:switch-kept` and `:edge-kept` as above, so the answers don't hang on
     where ci's count stands.
   - No yield at a backward branch (`:no-yield`, on the three `mach-*-threads`: the child waits for ping with no bound). With ci's count on, ci lets the parent run
