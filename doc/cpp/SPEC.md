@@ -1608,9 +1608,10 @@ its cv- and ref-qualifiers (`int c() const;` beside `int c();`); a constructor's
 taken by the code generator too, refused or misread before; an argument's type may name the parameters before it (`template <class T, T V>`). The same one defined twice is refused by the
 checker ("redefinition"); the code generator, as elsewhere, does not look for it. Rows: `silent/spec-keys.cpp`, which the checker takes too, and `narrow-targs/t03-spec-twice.C`.
 
-**`-ftrapv`: a named limit** (limits-five-1224; C's is doc/c/SPEC.md §13.2). The option table takes it for C++ too and the code generator reads it nowhere, so signed
-overflow wraps without a word, where g++'s program aborts (134). `bin/cppi check`'s list of options kept (`cppi_opts`) leaves it out for both routes; `bin/cppi run` gives it to
-clang, whose IR has the checks and stops at a trap, not an abort.
+**`-ftrapv`** (ftrapv-1224, the user's decision of 2026-12-24; a named limit before it; doc/c/SPEC.md §13.2 has the rule and what stays apart from gcc). The code
+generator ends the program by `abort` (134) where a signed `+`, `-`, `*` or unary `-` of the program overflows, as g++'s code does, never in its own arithmetic
+(`arith!`, `trapv!`); of `-ftrapv`, `-fwrapv` and `-fno-strict-overflow` the last given wins (`cppi_opts`). A GNU complex integer's arithmetic is refused, with the option
+or without. A program that our generator refuses and clang takes ends as clang's code ends, at a trap, not an abort. Rows: `bin/cppi ftrapv` (test/cpp/ftrapv).
 
 ## 16. Coverage
 
