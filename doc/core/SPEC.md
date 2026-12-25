@@ -3936,6 +3936,11 @@ out, both refused by gcc's output; in cgo, the call's value not taken first (`s 
 **Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record`;
 `bin/core-kernel cgo --jobs 4 --record`; `bin/ci check` and `bin/ci check --aot` (every nested function's code changed).
 
+**What a body holds that states nothing** (c2r-vla-params-1225; three of 80 ordinary programs, §15.29): a `static_assert` in a function,
+and an attribute declaration (`[[fallthrough]];`), sent the function to the machine rung. They emit nothing. The rest of the kind was
+plain already: an empty statement, a block's typedef, tag or extern declaration, `__extension__`, a pragma, a label at a body's end.
+Fixture cgo-says-nothing.c, all seven functions plain; fault `body-said`, by two functions fewer.
+
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
 K2 of doc/core/PLAN.md §5 (D2: written over CR4a's structured dialect from its first line, as core passes, CRS14 (c)), the
