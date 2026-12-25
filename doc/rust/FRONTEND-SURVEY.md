@@ -9889,6 +9889,11 @@ planted fault that the control in dup_check.ae shows (`operators-told?`); the pr
   own clauses (rf-object-operators).
 
 The asks: a grep of typeck.ae's `(first T)` on a type's head was read; the others there ask a type already made shallow, and build.ae's the types of
-the facts, which are normalized. The judge of right programs: 36 of rust-run-takes-1224's, joined by modules (456 of them), 32 accepted and 4 stopped by
+the facts, which are normalized. The judge of right programs: 36 of rust-run-takes-1224's, joined by modules, 32 accepted and 4 stopped by
 name as before; they found one wrong refusal of the first cure, `*const {integer} == *mut {integer}`.
 Left: an index of another type (`x["a"]` of a `dyn Index<u8>`) stops without rustc's code; a method not found on a built-in type too.
+
+A function without a body (the coordinator's request, 2026-12-25): back/check.ae's emit-mono gave every function a no_std module calls and nothing
+defines a stub that aborted in silence. It writes `rust: PATH has no body here` on standard error first, the path as the callee has it, else the
+symbol; status 134 as before (named-stubs; rf-stub-unnamed, t65 and t66). A module with a `write` of its own keeps the bare abort, since the stub
+would call that. A std program is refused at the link by the symbol, and the core's and the native emission write "was not emitted".
