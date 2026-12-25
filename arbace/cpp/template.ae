@@ -7483,12 +7483,15 @@
     (let [pat (first (filter #(= "FunctionDecl" (:kind %)) (kids k)))
           ns (loop [s fs] (if (or (nil? s) (= :ns (:kind s))) s (recur (:parent s))))
           tid (next-id)
-          ps (fn [id] (try (when-let [g (sym-sig (tmpl id))] (unspelled (canonical (:ps g)))) (catch arbace.lang.ExceptionInfo _ nil)))
+          ;; (cx2-friend-decltype-1225: [temp.over.link]/6-7, by position: `f(T t, decltype(t) *)` defined as `f(U u, decltype(u) *)`, `W<T>`
+          ;; as `Z<Y>`, had been two templates, "ambiguous call (2 viable)")
+          sg (fn [id] (when-let [g (tmpl-sig-by-position (tmpl id))]
+                        [(unspelled (canonical g)) (try (tmpl-head-by-position (tmpl id)) (catch arbace.lang.ExceptionInfo _ nil))]))
           _ (swap! *tmpls* assoc tid (cond-> {:id tid :tk :fn :name nm :scope fs :path (:path ns) :params (tparams k) :pattern pat :pos (:_b k) :insts {} :friend-cls a}
                                        constraint (assoc :constraint constraint)))
-          mine (ps tid)
+          mine (sg tid)
           old (when mine
-                (some #(when (and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (:params (tmpl (:id %)))) (count (:params (tmpl tid)))) (= mine (ps (:id %)))) (:id %))
+                (some #(when (and (= :tmpl (:e %)) (= :fn (:tk %)) (= (count (:params (tmpl (:id %)))) (count (:params (tmpl tid)))) (= mine (sg (:id %)))) (:id %))
                       (.get ^java.util.HashMap (:names ns) nm)))]
       (if (or old (nil? mine))
         (swap! *tmpls* dissoc tid)
@@ -8318,11 +8321,15 @@
           (if-let [old (some #(when (and (= :tmpl (:e %)) (= :fn (:tk %))
                                          (let [o (tmpl (:id %))]
                                            (and (not (sema/body-of (:pattern o)))
-                                                (= (get-in pat [:type :qualType]) (get-in (:pattern o) [:type :qualType]))
-                                                (= (count (tparams k)) (count (:params o))))))
+                                                (= (count (tparams k)) (count (:params o)))
+                                                (or (= (get-in pat [:type :qualType]) (get-in (:pattern o) [:type :qualType]))
+                                                    ;; (cx2-friend-decltype-1225: its parameters named otherwise, friend-tids!'s comparison)
+                                                    (let [a (friend-tmpl-type fs k) b (when a (tmpl-sig-by-position o))]
+                                                      (and a b (= (unspelled (canonical a)) (unspelled (canonical b))))))
+                                                (= (friend-tmpl-head fs k n) (tmpl-head-by-position o)))))
                                (:id %))
                              (.get ^java.util.HashMap (:names ns) (:name k)))]
-            (do (upd-tmpl! old assoc :pattern pat :params (tparams k) :scope fs :sig nil)
+            (do (upd-tmpl! old assoc :pattern pat :params (tparams k) :scope fs :sig nil :constraint (or (:requiresClause k) (:requiresClause n)))
                 (when (:cls scope) (abi/update-cls! (:cls scope) update :friend-tids (fnil conj #{}) old)))
             (let [tid (next-id)]
               (swap! *tmpls* assoc tid (cond-> {:id tid :tk :fn :name (:name k) :scope fs :path (:path ns) :params (tparams k) :pattern pat
