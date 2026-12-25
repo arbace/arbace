@@ -987,7 +987,7 @@
         (or (some #(some pk? (:elems (es %))) bound) (nil? (:pack-scopes @hooks))) :mixed
         :else {:expand (vec ((:pack-scopes @hooks) scope bound))}))))
 
-(declare dt-operand-dependent? analyze fnd)
+(declare dt-operand-dependent? analyze fnd sized)
 (def ^:dynamic ^:private *dt-resolving* "The calls dt-resolved-callee is asking, by identity." nil)
 
 (defn- dt-resolved-callee
@@ -1002,7 +1002,18 @@
                (not-any? #(= "PackExpansionExpr" (:kind %)) as)
                (every? #(let [t (try (dt-targ scope %) (catch arbace.lang.ExceptionInfo _ nil))] (and t (not (:x t)) (not (dt-dependent? t)))) (:explicitTemplateArgs c)))
       (binding [*dt-resolving* (cons n *dt-resolving*) *unevaluated* true *decltype-failed* nil]
-        (let [ask #(try (analyze {:scope scope :statics (atom [])} %) (catch arbace.lang.ExceptionInfo _ nil))]
+        ;; (cpp-owed-3-1225: sizeof(T) is of no dependent type, whatever T, [temp.dep.expr]/4: a value of its type stands for it)
+        (let [typed (fn typed [k] (case (:kind k)
+                                    ("UnaryExprOrTypeTraitExpr" "SizeOfPackExpr") {:kind "IntegerLiteral" :value "1" :type {:qualType "unsigned long"} :valueCategory "prvalue"}
+                                    "CXXNoexceptExpr" {:kind "CXXBoolLiteralExpr" :value true :type {:qualType "bool"} :valueCategory "prvalue"}
+                                    ;; (and a value parameter of a known type: `id(N)`, clL_Z2idiET_E)
+                                    "DeclRefExpr" (let [e (when (and (empty? (:qualifier k)) (empty? (:explicitTemplateArgs k))) (first (try (lookup scope (get-in k [:referencedDecl :name])) (catch arbace.lang.ExceptionInfo _ nil))))
+                                                        t (when (and (= :nttp (:e e)) (not (:pack e))) (:ty e))]
+                                                    (if (and (map? t) (not (dt-dependent? t)) (or (abi/integral? (abi/unq t)) (abi/enum? (abi/unq t)))) {:kind "ArbaceTypedValue" :_ty (abi/unq t)} k))
+                                    (if (:inner k) (assoc k :inner (mapv #(if (map? %) (typed %) %) (:inner k))) k)))
+              n (assoc n :inner (into [c] (map #(if (map? %) (typed %) %) (rest (filter map? (:inner n))))))
+              as (rest (:inner n))
+              ask #(try (analyze {:scope scope :statics (atom [])} %) (catch arbace.lang.ExceptionInfo _ nil))]
           (when (every? #(let [x (ask %)] (and x (map? (:ty x)) (not (dt-dependent? (:ty x))) (not (dt-operand-dependent? x)))) as)
             (let [r (ask n) f (when (= :call (:op r)) (some-> (:fn r) fnd))]
               (when (and f (not (dt-dependent? (:ty r))) (or (nil? (:cls f)) (:static f))) (:id f)))))))))
@@ -1014,6 +1025,22 @@
   [v]
   (select-keys v [:id :name :path :tinst :linkage :internal-l :static-l :asm-label :storage :abi-tags]))
 
+(defn- dt-resolved-var
+  "cpp-owed-3-1225, the code generator: the variable that the template-id `n` names, `n::vt<int>` in a dependent expression, none of its
+  arguments dependent, else nil."
+  [scope n]
+  (when (and (not (checking?)) (seq (:explicitTemplateArgs n)) (not (:_this n)) (not-any? #(identical? n %) *dt-resolving*)
+             (every? #(let [t (try (dt-targ scope %) (catch arbace.lang.ExceptionInfo _ nil))] (and t (not (:x t)) (not (dt-dependent? t)))) (:explicitTemplateArgs n))
+             (some #(and (= :tmpl (:e %)) (= :var (:tk %)))
+                   (try (if (or (seq (:qualifier n)) (:globalQualifier n))
+                          (lookup-qualified scope (conj (mapv str/trim (:qualifier n)) (get-in n [:referencedDecl :name])) (boolean (:globalQualifier n)))
+                          (lookup scope (get-in n [:referencedDecl :name])))
+                        (catch arbace.lang.ExceptionInfo _ nil))))
+    (binding [*dt-resolving* (cons n *dt-resolving*) *unevaluated* true *decltype-failed* nil]
+      (let [x (try (analyze {:scope scope :statics (atom [])} n) (catch arbace.lang.ExceptionInfo _ nil))
+            v (when (and (= :var (:op x)) (not (dt-dependent? (:ty x)))) (var* (:id x)))]
+        (when (#{:global :member-static} (:storage v)) v)))))
+
 (defn- dt-ir
   "The operand `n` (the native parser's node) of a dependent decltype as the mangler's data, its names resolved in `scope`."
   [scope n]
@@ -1022,6 +1049,8 @@
         targs (fn [n] (when-let [as (:explicitTemplateArgs n)] (mapv #(dt-targ scope %) as)))
         simple (fn [nm] (if (or (empty? nm) (str/starts-with? nm "~") (str/starts-with? nm "operator"))
                           {:x :fail :what (str "name " nm)} nm))
+        ;; (cpp-owed-3-1225: an enumerator, or an enclosing template's parameter bound to a value: LN1n1EE7E)
+        literal (fn [e] (when (integer? (:val e)) {:x :lit :t (dt-strip (or (:ty e) abi/int*)) :v (:val e)}))
         member (fn [n base]
                  (let [nm (simple (or (:member n) (:name n) (get-in n [:referencedDecl :name])))]
                    (cond (map? nm) nm
@@ -1035,19 +1064,30 @@
       ("MemberExpr" "CXXDependentScopeMemberExpr") (member n (first in))
       "UnresolvedMemberExpr" (member n (first in))
       ("DeclRefExpr" "UnresolvedLookupExpr")
-      (let [nm (get-in n [:referencedDecl :name]) q (:qualifier n)
+      (let [nm (get-in n [:referencedDecl :name]) q (vec (:qualifier n))
             ;; (cpp-owed-2-1225: a variable, or a static member, that a qualified name of no template parameter names: L <mangled> E as an
             ;; unqualified one's, both compilers' `DTplfp_L_ZN1a1bL1lEE` of `decltype(t + b::l)`; it had been the unresolved name sr1bE1l,
             ;; another symbol)
             qv (when (and (or (seq q) (:globalQualifier n)) (string? nm) (not (:_this n)) (empty? (:explicitTemplateArgs n))
-                          (every? #(re-matches #"\s*[A-Za-z_]\w*\s*" (str %)) q)
+                          (every? (fn [i] (or (re-matches #"\s*[A-Za-z_]\w*\s*" (str (nth q i)))
+                                              ;; (cpp-owed-3-1225: a class template's specialization of no dependent argument, L_ZN1n1SIiE1vEE)
+                                              (and (not (checking?)) (str/includes? (str (nth q i)) "<")
+                                                   (let [t (dt-type scope (str (when (:globalQualifier n) "::") (str/join "::" (map str/trim (take (inc (long i)) q)))))]
+                                                     (and (map? t) (= :class (:k t)) (not (dt-dependent? t))))))) (range (count q)))
                           (not (and (seq q) (not (:globalQualifier n)) (dt-dependent? (:ty (type-entity (lookup scope (str/trim (first q)))))))))
                  (let [es (try (lookup-qualified scope (conj (mapv str/trim q) nm) (boolean (:globalQualifier n))) (catch arbace.lang.ExceptionInfo _ nil))
-                       v (when (= :var (:e (first es))) (var* (:id (first es))))]
-                   (when (#{:global :member-static} (:storage v)) v)))]
+                       v (when (= :var (:e (first es))) (var* (:id (first es))))
+                       f (when (and (= :fn (:e (first es))) (empty? (rest es))) (fnd (:id (first es))))]
+                   (cond (#{:global :member-static} (:storage v)) {:x :var :v (dt-var v)}
+                         (= :enumerator (:e (first es))) (literal (first es))
+                         ;; (cpp-owed-3-1225: the one function a qualified name finds, whatever its call's arguments, clang++'s: `clL_ZN1n2zzEiEfp_E`;
+                         ;; g++ 15.2 writes 2zz for a dependent argument)
+                         (and f (or (nil? (:cls f)) (:static f)) (not (checking?))) {:x :fnl :fn (:id f)})))
+            tv (when (and (nil? qv) (string? nm)) (dt-resolved-var scope n))]
         (cond
           (:_this n) (member n nil)
-          qv {:x :var :v (dt-var qv)}
+          qv qv
+          tv {:x :var :v (dt-var tv)}
           (:globalQualifier n) {:x :fail :what "a ::-qualified name"}
           (map? (simple nm)) (simple nm)
           (seq q)
@@ -1056,6 +1096,9 @@
             (cond
               ;; T::f, a template parameter's member: sr <unresolved-type> <base-unresolved-name>
               (= :tparam (:k qt)) {:x :name :qt (dt-strip qt) :n nm :targs (targs n)}
+              ;; (cpp-owed-3-1225: a dependent specialization's, `n::S<T>::v`: sr1n1SIT_EE1v)
+              (and (not (checking?)) (str/includes? (str (peek q)) "<") (= :tspec (:k (dt-type scope (str/join "::" (map str/trim q))))))
+              {:x :name :qt (dt-type scope (str/join "::" (map str/trim q))) :n nm :targs (targs n)}
               (some #(not (re-matches #"\s*[A-Za-z_]\w*\s*" (str %))) q) {:x :fail :what (str "a qualifier " (pr-str q))}
               :else {:x :name :q (mapv str/trim q) :n nm :targs (targs n)}))
           :else
@@ -1067,6 +1110,7 @@
               (:fpi v) {:x :fp :i (:fpi v) :c (boolean (:c (:ty v))) :v (boolean (:v (:ty v)))}
               (:fpi pv) {:x :fp :i (:fpi pv) :c (boolean (:c (:ty pv))) :v (boolean (:v (:ty pv))) :pack true}
               (= :nttp (:e e)) (cond-> {:x :tpv :i (:i e)} (:pack e) (assoc :pack true))
+              (and (= :enumerator (:e e)) (literal e)) (literal e)
               ;; (cpp-rt-own2: a non-static data member of the enclosing class named alone, an implicit this's member access,
               ;; clang's dtdefpT <name>: <bits/refwrap.h>'s _Mem_fn_base<_MemObjPtr, false>::operator()'s
               ;; decltype(std::__invoke(_M_pm, ...)), fs_ops' and exp ops' _Mem_fn_base<long stat::*>, had been sr-less 5_M_pm)
@@ -1115,17 +1159,25 @@
       "IntegerLiteral" (let [v (str (:value n))]
                          (if (re-matches #"\d+" v) {:x :lit :t (dt-type scope (or (get-in n [:type :qualType]) "int")) :v v} {:x :fail :what (str "literal " v)}))
       "CXXBoolLiteralExpr" {:x :raw :s (if (:value n) "Lb1E" "Lb0E")}
+      "CharacterLiteral" (let [x (analyze {:scope scope} n)] {:x :lit :t (:ty x) :v (:v x)})
       "CXXNullPtrLiteralExpr" {:x :raw :s "LDnE"}
       "UnaryExprOrTypeTraitExpr"
       (let [k (get {"sizeof" ["st" "sz"] "alignof" ["at" "az"] "_Alignof" ["at" "az"] "__alignof" ["at" "az"]} (:name n))]
         (cond (nil? k) {:x :fail :what (:name n)}
-              (:argType n) {:x :tyop :code (first k) :t (dt-type scope (get-in n [:argType :qualType]))}
+              (:argType n) (let [t (dt-type scope (get-in n [:argType :qualType]))
+                                 ;; (cpp-owed-3-1225: of a type known here, its value, clang++'s Lm4E; g++ 15.2 writes sti)
+                                 v (when (and (map? t) (:k t) (not (:x t)) (not (checking?)) (not (dt-dependent? t)))
+                                     (try (if (= "sizeof" (:name n)) (abi/size-of (sized t "sizeof")) (abi/align-of (sized t "alignof"))) (catch arbace.lang.ExceptionInfo _ nil)))]
+                             (if v {:x :lit :t (abi/b :ulong) :v v} {:x :tyop :code (first k) :t t}))
               :else {:x :op :code (second k) :args [(ir (first in))]}))
       ;; sizeof...(P): sZ <template-param> or sZ <function-param>
       "SizeOfPackExpr" (let [es (lookup scope (:name n)) te (type-entity es) e (first es)
                              v (when (= :var (:e e)) (var* (:id e)))]
                          (cond (= :tparam (:k (:ty te))) {:x :sz :i (:i (:ty te))}
                                (= :nttp (:e e)) {:x :sz :i (:i e)}
+                               ;; (cpp-owed-3-1225: an enclosing template's pack bound here, its count, g++'s Lm1E; clang++ 23.1.5 writes sZT0_,
+                               ;; the enclosing template's own parameter)
+                               (and (= :pack (:e e)) (not (checking?)) (or (:elems e) (:ids e) (:ents e))) {:x :lit :t (abi/b :ulong) :v (count (or (:elems e) (:ids e) (:ents e)))}
                                (:fpi v) {:x :op :code "sZ" :args [{:x :fp :i (:fpi v) :c false :v false}]}
                                :else {:x :fail :what "sizeof..."}))
       ("CXXUnresolvedConstructExpr" "CXXTemporaryObjectExpr" "CXXFunctionalCastExpr")
@@ -2604,10 +2656,34 @@
         in (when e (subs qt (inc i) e))
         [_ in] (when e (re-matches #"(?s)\s*[*&](?:[*&\s]|const\b|volatile\b)*(\(.*)" (subs in (past-nested-name in))))]
     (if in (recur (str "r " in)) qt)))
-(defn- method-const? [^String qt] (boolean (re-find #"\)\s*const(\s|$|&)" (before-exception-spec (own-declarator qt)))))
+(defn- outside-targs
+  "cpp-owed-3-1225: a function type's text without the template arguments outside its parentheses, whose own `)` and `&&` are none of the
+  function's: `ei_t<hf<U>(0) && hf<T>(0), int> (U)` had been read as a member function with the ref-qualifier &&, _ZNO1M..."
+  ^String [^String qt]
+  (if-not (and (str/includes? qt "<") (re-find #"\)[^)]*>" qt)) qt
+    (let [n (count qt)
+          end (fn [i] ; (the index past the `>` of the `<` at `i`, or nil)
+                (loop [j (long i) a 0 p 0]
+                  (when (< j n)
+                    (let [c (.charAt qt j)]
+                      (case c
+                        \( (recur (inc j) a (inc p))
+                        \) (when (pos? p) (recur (inc j) a (dec p)))
+                        \< (recur (inc j) (if (zero? p) (inc a) a) p)
+                        \> (cond (or (pos? p) (= \- (.charAt qt (dec j)))) (recur (inc j) a p) (= 1 a) (inc j) :else (recur (inc j) (dec a) p))
+                        (recur (inc j) a p))))))
+          sb (StringBuilder.)]
+      (loop [i 0 p 0]
+        (if (>= i n) (str sb)
+          (let [c (.charAt qt i)
+                e (when (and (= c \<) (zero? p) (pos? i) (Character/isJavaIdentifierPart (.charAt qt (dec i))) (not (re-find #"operator$" (subs qt 0 i)))) (end i))]
+            (if e (recur (long e) p)
+              (do (.append sb c) (recur (inc i) (long (case c \( (inc p) \) (dec p) p)))))))))))
+(defn- qualifiers-text "The function type's text where its cv- and ref-qualifiers are read." ^String [^String qt] (before-exception-spec (own-declarator (outside-targs qt))))
+(defn- method-const? [^String qt] (boolean (re-find #"\)\s*const(\s|$|&)" (qualifiers-text qt))))
 (defn- this-type-of "The type of `this` in a member function of the class `cid`, const or volatile, [expr.prim.this]/1." [cid cq vq]
   (abi/ptr (cond-> {:k :class :id cid} cq (assoc :c true) vq (assoc :v true))))
-(defn method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (before-exception-spec (own-declarator qt)))))
+(defn method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (qualifiers-text qt))))
 (declare method-const?)
 (defn- scope-this
   "cpp-words-1224 (the code generator): the type of `this` where an unevaluated operand in `scope` names a member of a class whose id `cls?` takes:
@@ -2639,7 +2715,7 @@
 (defn method-refq
   "A member function's ref-qualifier from its type's spelling: \"&\", \"&&\" or nil ([dcl.fct]/4)."
   [^String qt]
-  (second (re-find #"\)\s*(?:const\s*)?(?:volatile\s*)?(&&|&)(?:\s|$)" (before-exception-spec (own-declarator (or qt ""))))))
+  (second (re-find #"\)\s*(?:const\s*)?(?:volatile\s*)?(&&|&)(?:\s|$)" (qualifiers-text (or qt "")))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The main file's text: qualifiers the tree does not keep
@@ -4117,14 +4193,24 @@
       (constraint-satisfied? ps rc))
     true))
 
+(defn- names-its-param?
+  "cpp-owed-3-1225: whether the function type's text `qt` of the declaration `n` names one of its parameters in a template argument or an
+  array's bound, `h(T t, I<sizeof(t)> *)`: a word of it that names no type in `rs` (`stat(const char *, struct stat *stat)`)."
+  [rs n ^String qt]
+  (and (or (str/includes? qt "<") (str/includes? qt "["))
+       (some (fn [pn] (when-let [nm (:name pn)]
+                        (and (str/includes? qt nm) (re-find (re-pattern (str "(?<![\\w$:])" (java.util.regex.Pattern/quote nm) "(?![\\w$])")) qt)
+                             (not-any? #(#{:type :tmpl :ttp :ns} (:e %)) (lookup rs nm)))))
+             (param-nodes n))))
+
 (defn fn-type-scope
-  "The scope a function declaration's type is resolved in: `rs`, or when its spelling has a decltype or a noexcept(e), a
+  "The scope a function declaration's type is resolved in: `rs`, or when its spelling has a decltype or a noexcept(e) or names one of its parameters, a
   block scope over it with the parameters ([basic.scope.param]: a trailing return type's decltype names them, `->
   decltype(make_move_iterator(__it.base()))`, G4), each with its index (:fpi, a dependent decltype's fp_ in the mangling,
   CP391 (a))."
   [rs n & [always?]]
   (let [qt (get-in n [:type :qualType])]
-    (if (and qt (or always? (str/includes? qt "decltype") (str/includes? qt "noexcept(")))
+    (if (and qt (or always? (str/includes? qt "decltype") (str/includes? qt "noexcept(") (names-its-param? rs n qt)))
       (let [ps (new-scope :block rs :fn-type true :sig-name (:name n))
             pns (vec (param-nodes n))
             packed (mapv #(boolean (re-find #"\.\.\.\s*$" (or (get-in % [:type :qualType]) ""))) pns)
@@ -22895,6 +22981,7 @@
     ;; or char32_t -- so L'\0' is no integer literal and no null pointer constant since C++11, cpp0x/nullptr37.C; the code
     ;; generator's int kept)
     ;; (fault-classes-1223: the dump's value is the 32 bits without a sign: a char's, an int's and a wchar_t's has one, '\xff' -1)
+    "ArbaceTypedValue" {:op :int :v 1 :ty (:_ty n) :cat :pr} ; (a value of the type alone, dt-resolved-callee's)
     "CharacterLiteral" {:op :int :v (let [v (long (:value n))]
                                       (case (get-in n [:type :qualType] "char") "char" (long (unchecked-byte v)) ("int" "wchar_t") (long (unchecked-int v)) v))
                         :ty (let [qt (get-in n [:type :qualType] "char")]
