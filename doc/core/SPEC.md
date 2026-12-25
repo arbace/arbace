@@ -5092,7 +5092,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
   **Left, each taken in silence unless it says otherwise**: *of the lifetimes, some kinds, so the check is not complete*: a closure's tail given to a type known before (`Box::new(|| b)` as `Box<dyn Fn() -> &'a str>`: rustc borrows the variable `b`, typeck
   here what it points to; `dup/taken-loans.rs`: 1 function, E0373); a projection
-  that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: Tr<'x>`), or that has a bound and holds a lifetime, and
+  that has a bound and holds a lifetime, and
   what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
   an array of functions of one lifetime given where another is wanted (E0308 of `&[tr, |x| x]` for `&[fn(&'a str) -> &'a str]`);
   the result of a function given to a library's, whose signature lends

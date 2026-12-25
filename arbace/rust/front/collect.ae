@@ -1453,6 +1453,25 @@
     (try (let [[v t] (binding [*ct-fuel* (or *ct-fuel* (atom 200000))] (ct-eval x nil (atom {})))] (when (and (string? t) (not= "bool" t)) v))
          (catch arbace.lang.ExceptionInfo e (if (:ct (ex-data e)) nil (throw e))))))
 
+(defn- const-array-len
+  "rust-small-consts-1225: the length of the array that X, a constant's or a static's path, holds or borrows (`A.len()`), by the type written, or the
+  literal where that is a slice's; nil when it is neither"
+  [x]
+  (case (:kind x)
+    (:paren :group) (some-> (:expr x) const-array-len)
+    :addr-of (some-> (:expr x) const-array-len)
+    :array (when (:exprs x) (count (:exprs x)))
+    :path (when (< (long *const-depth*) 16)
+            (let [r (try (res-def (:path x)) (catch Throwable _ nil)) d (when (and (= :local (first r)) (re-matches #"(?:Const|Static)( \{.*\})?" (str (nth r 2)))) (def-of (second r)))
+                  t (loop [t (:ty (:node d))] (if (= :ref (:kind t)) (recur (:ty (:mt t))) t))]
+              (when (and d (not= *fault* "rf-array-len"))
+                (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id d)) *module* (module-of (:id d)) *body* nil]
+                  (case (:kind t)
+                    :array (binding [*int-ty* "usize" *int-place* false] (eval-int* (:len t)))
+                    :slice (some-> (:expr (:node d)) const-array-len)
+                    nil)))))
+    nil))
+
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
   when it is anything else"
@@ -1558,7 +1577,7 @@
                   (when (and v b (pos? v) (>= b 2))
                     (loop [k 0N p (bigint b)] (if (> p v) k (recur (inc k) (* p b))))))
                 (and (= "len" m) (empty? (:args x)))
-                (some-> (byte-str-len (:receiver x)) bigint)
+                (some-> (or (byte-str-len (:receiver x)) (const-array-len (:receiver x))) bigint)
                 ;; rust-takes-1224: core's other const methods of an integer whose type the expression says (`2usize.pow(3)`)
                 (int-methods m)
                 (let [rt (int-ty-of (:receiver x)) [n ret] (int-methods m)]
