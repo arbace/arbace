@@ -4797,7 +4797,7 @@
           ;; trailing return type dropped; before, `std::strong_ordering operator<=>(...) = default` declared an == returning
           ;; strong_ordering, deleted by [class.compare.default]/1; cpp2a/spaceship-synth9.C; cpp-diff-1223: the code generator's too)
           (when (and cid (:explicitlyDefaulted n) (= "operator<=>" nm)
-                     (not (and (checking?) (:cx-decl-eq (abi/cls cid))))
+                     (not (:cx-decl-eq (abi/cls cid)))
                      (not (some #(= :fn (:e %)) (.get ^java.util.HashMap (:names home) "operator=="))))
             (declare-fn! scope (assoc n :name "operator==" :type {:qualType (-> (str qt)
                                                                                  (str/replace #"^\s*(?:decltype\s*\(\s*auto\s*\)|auto)\b" "bool")
@@ -6031,14 +6031,14 @@
       ;; (cpp-last-d, the checker: [class.compare.default]/5, whether the class definition explicitly declares an == operator
       ;; function -- a member or a friend, not a template ([over.oper]/1) --, anywhere in it: a defaulted <=> declares one
       ;; implicitly only when it does not; before, any operator== already in the class's scope or, for a friend, in the
-      ;; namespace -- another class's -- decided)
-      (when (checking?)
-        (abi/update-cls! id assoc :cx-decl-eq
-                         (boolean (some (fn [k] (case (:kind k)
-                                                  "CXXMethodDecl" (= "operator==" (:name k))
-                                                  "FriendDecl" (some #(and (#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (= "operator==" (:name %))) (:inner k))
-                                                  false))
-                                        (:inner n)))))
+      ;; namespace -- another class's -- decided; cpp-right-1225: the code generator too, an == written after the <=> had come second to an
+      ;; implicit one)
+      (abi/update-cls! id assoc :cx-decl-eq
+                       (boolean (some (fn [k] (case (:kind k)
+                                                "CXXMethodDecl" (= "operator==" (:name k))
+                                                "FriendDecl" (some #(and (#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (= "operator==" (:name %))) (:inner k))
+                                                false))
+                                      (:inner n))))
       (cx-base-type-access! scope id n) ; (queue 506: a base-specifier's names in the derived class's context)
       ;; (round 54, the checker: [class.mi]/3, a class named twice as a direct base: reported at the class, the later one dropped)
       (when (checking?)
@@ -26538,10 +26538,10 @@
         subs (if (and (checking?) flexible?) subs (mapv #(compared-elements fid %) subs))
         loops? (some (comp ::loops meta) subs)
         ;; (what is asked: the operator chosen, `y == x`'s or `!(x == y)`'s within, is one the class may name too)
-        nameable! (fn [r] (when-let [g (when (and ask? r) (some #(when (= :call (:op %)) (some-> (:fn %) fnd)) (take-while map? (iterate :e r))))]
-                            (when (and (:cls g) (:access g)) (cx-access! ctx (:cls g) (:name g) (:access g) nil nil)))
+        nameable! (fn [r x] (when-let [g (when (and ask? r) (some #(when (= :call (:op %)) (some-> (:fn %) fnd)) (take-while map? (iterate :e r))))]
+                            (when (and (:cls g) (:access g)) (cx-access! ctx (:cls g) (:name g) (:access g) nil (class-id (:ty x))))) ; (a base's protected one: not of a base object, [class.protected])
                     r)
-        bin0 (fn [o x y] (or (when (or (class-operand? x) (class-operand? y)) (nameable! (operator-call ctx o [x y])))
+        bin0 (fn [o x y] (or (when (or (class-operand? x) (class-operand? y)) (nameable! (operator-call ctx o [x y]) x))
                              (let [x (class->scalar ctx x) y (class->scalar ctx y)]
                                ;; (cpp-sweep, the checker: no operator function and an operand of class type still, no conversion
                                ;; to a built-in operand: no match, sure)
