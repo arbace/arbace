@@ -6020,6 +6020,36 @@ into the executable, and no build was made to try a cure):
 - **A compiled value of an unexported type** (`*errors.joinError`, `*fmt.wrapError`) **asserted to an interpreted interface**
   (`err.(interface{ Unwrap() []error })`) fails: `compiledHas` finds a compiled type's methods among the table's members, which list no
   unexported type. Its exported methods are reflect's (`reflect.Type.MethodByName`, the signature compared after the receiver): one place,
-  method.ae's `compiledHas`, for the next build.
+  method.ae's `compiledHas`. Cured for the next build: "Since v1: a compiled type the table does not list", below.
 
 The third, iter.Pull, is refused as gotable.edn's `:bodyless` says (`:foreign-code`).
+
+## Since v1: a compiled type the table does not list (2026-12-25, branch `goi-unlisted-methods-1225`)
+
+A compiled value of a type the table lists no member of, an unexported one above all (`*errors.joinError` of `errors.Join`,
+`*fmt.wrapError` of `fmt.Errorf("%w")`), held in an interpreted interface (`interface{ Unwrap() []error }`): its assertion and the
+type switch's case were false (so that its call through such an interface and its method value, which would have panicked with `goi cannot call Unwrap on
+*errors.joinError: the type is not in the table`, were never reached). Its exported methods are reflect's now, after the table's members, the listed
+interfaces of its package and error's and Stringer's (go/arbace/goi/method.ae):
+
+- `reflectSig`: the method value of the type's zero value by reflect's own `Value.MethodByName` through a func value (reflect.ae's
+  `valueMethodByName`, so the linker keeps no method for it, GR8b's rule); its type is the signature without the receiver. An unexported
+  key (`path.name`) is none: a compiled type has no method of another package's unexported name.
+- `reflectHas` (in `compiledHas`, for an assertion, a type switch's case, `missingMethod`'s message): the name and the signature, its
+  parameters and results each the same type, the variadic flag the same.
+- `reflectMethodExpr` (in `compiledMethodCall`, a call through an interpreted interface, and `IfaceMethodValue`, a method value): a Go
+  func of the receiver first (an `any`) and the method's parameters (`reflect.MakeFunc`), which calls the receiver's method value; given
+  to `CallCompiledValue` as the table's method expressions are.
+
+What it does not reach: a method the linker dropped, one no compiled interface of its signature names and no compiled code calls. Its
+entry is still reflect's, so the assertion is true, and its call ends the run with Go's fatal error (`runtime.unreachableMethod`): loud,
+never silent. The standard library's error types are kept by its own assertions (errors' `Unwrap() []error`, `Unwrap() error`, `Is`,
+`As`).
+
+**The proofs, without a build of the executable** (no go-build was made): the package printed (`bin/repr-go print --layout gofmt
+go/arbace/goi.ae`) and parsed by the pinned toolchain's `gofmt -e -l` (no file named); the printed `compiledHas`, `reflectSig`,
+`reflectHas` and `reflectMethodExpr`, with stubs of what they use of goi's own, type-checked by the pinned `go vet` and run by `go test`
+beside the printed method_test.go: both tests pass, and `TestReflectHas` fails with `compiledHas`'s old `return false`. The package's
+own test, `go/arbace/goi/method_test.ae` (`:test-files`), and the interpreter's row `test/goi/run/go/t/unlisted.ae` (gc's output
+beside it) are the back end's: **their run is owed at the proofs' build**. On stage 0's back end the row differs from its first line
+(`join as multi: false`).

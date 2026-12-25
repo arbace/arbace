@@ -24139,7 +24139,8 @@ Before the cures, core had 76 (the JSON parser refused, iter.Pull a crash): two 
 - A compiled package's value of an unexported type (`*errors.joinError`, `*fmt.wrapError`) asserted to an interpreted interface
   (`err.(interface{ Unwrap() []error })`): false. `compiledHas` (go/arbace/goi/method.ae) knows a compiled type's methods by
   the table's members alone, which list no unexported type; its exported methods are reflect's (`MethodByName`). One place,
-  for the next build.
+  for the next build: cured so on branch goi-unlisted-methods-1225 (doc/go/GOI-SPEC.md, "Since v1: a compiled type the table does
+  not list"; test/goi/run/go/t/unlisted.ae, its run owed at the proofs' build).
 - iter.Pull refused (status 125), as the table says (GR6: its coroutines are the runtime's). The refusal's word "assembly" is
   not this function's case (a go:linkname of the runtime), but the class is test/goi/divergences.edn's `:foreign-code`, by design.
 

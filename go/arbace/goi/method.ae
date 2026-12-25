@@ -313,6 +313,10 @@ else error's Error and fmt.Stringer's String.\n"
     (return (conv S (fn ^string [^{:tag (* Frame)} fr] (.Error (assert error (x fr)))))))
   (when (and (== name "String") (.Implements rt stringerType))
     (return (conv S (fn ^string [^{:tag (* Frame)} fr] (.String (assert fmt/Stringer (x fr)))))))
+  ;; a type the table does not list (an unexported one's exported method): reflect's (reflectMethodExpr)
+  (let [(values g ok) (reflectMethodExpr rt name)]
+    (when ok
+      (return (CallCompiledValue g (append (lit (slice any) (conv any x)) (spread args)) rs))))
   (panic (fmt/Sprintf "goi cannot call %s on %s: the type is not in the table" name (.String rt))))
 
 (go/type cdispatch "cdispatch is a call site's compiled method calls by dynamic type.\n"
@@ -430,6 +434,10 @@ type when nil) bound to the content.\n"
                 (let [(values ipath iname ok) (ifaceOfPkg rt name)]
                   (when ok
                     (set! g (MemberValue ipath (+ iname "." name))))))
+              (when (and (== g nil) (!= name "Error") (!= name "String"))
+                (let [(values rg ok) (reflectMethodExpr rt name)]
+                  (when ok
+                    (set! g rg))))
               (when (== g nil)
                 (cond
                   (== name "Error") (set! g (method-expr error Error))
@@ -514,7 +522,8 @@ its reflect type, else the compiled type's; nil for nil.\n"
 
 (go/func compiledHas
   "compiledHas says whether compiled type rt has method m (the table's method of that name and
-signature; Error and String by the compiled interfaces).\n"
+signature; Error and String by the compiled interfaces; a type or method the table leaves out,
+an unexported type's exported method among them, by reflect: reflectHas).\n"
   ^bool [^{:tag reflect/Type} rt ^IMethod m]
   (let [sig (.mem (.-Sig m))]
     (when (and (== (.NumIn sig) 0) (== (.NumOut sig) 1) (== (.Out sig 0) ((inst reflect/TypeFor string))))
@@ -523,10 +532,10 @@ signature; Error and String by the compiled interfaces).\n"
         (== (.-Key m) "String") (return (.Implements rt stringerType))))
     (let [(values path tname ok) (tableTypeOf rt)]
       (when (not ok)
-        (return false))
+        (return (reflectHas rt m)))
       (let [(values mb ok2) (member path (+ tname "." (.-Key m)))]
         (when (not ok2)
-          (return false))
+          (return (reflectHas rt m)))
         (let [mt (reflect/TypeOf (.-Value mb))
               r0 (.In mt 0)]
           (when (and (!= r0 rt) (not (and (== (.Kind rt) reflect/Pointer) (== r0 (.Elem rt)))))
@@ -540,6 +549,65 @@ signature; Error and String by the compiled interfaces).\n"
             (when (!= (.Out mt i) (.Out sig i))
               (return false)))
           true)))))
+
+;; A compiled type the table does not list (errors' joinError, fmt's wrapError: unexported, so no member of the table) or a method
+;; it leaves out: its exported methods are reflect's (go-ordinary-1225). Only reflect's own MethodByName through a func value
+;; (reflect.ae's valueMethodByName), so that the linker keeps no method for it; a method it dropped (no compiled interface of its
+;; signature, no direct call) is no method here: Go's runtime gives its call to runtime.unreachableMethod, a fatal error.
+
+(go/func reflectSig
+  "reflectSig is the signature (no receiver) of exported method name of compiled type rt by reflect, ok false when rt has none
+or the name is unexported (a key path.name).\n"
+  [^{:tag reflect/Type} rt ^string name] :results [^{:tag reflect/Type} sig ^bool ok]
+  (when (or (== name "") (strings/Contains name ".") (== (.Kind rt) reflect/Interface))
+    (return nil false))
+  (let [mv (valueMethodByName (reflect/Zero rt) name)]
+    (when (not (.IsValid mv))
+      (return nil false))
+    (return (.Type mv) true)))
+
+(go/func reflectHas
+  "reflectHas says whether compiled type rt has interface method m by reflect: an exported method of its name and signature.\n"
+  ^bool [^{:tag reflect/Type} rt ^IMethod m]
+  (let [(values st ok) (reflectSig rt (.-Key m))
+        sig (.mem (.-Sig m))]
+    (when (not ok)
+      (return false))
+    (when (or (!= (.NumIn st) (.NumIn sig)) (!= (.NumOut st) (.NumOut sig)) (!= (.IsVariadic st) (.IsVariadic sig)))
+      (return false))
+    (for [i 0] (< i (.NumIn sig)) (inc! i)
+      (when (!= (.In st i) (.In sig i))
+        (return false)))
+    (for [i 0] (< i (.NumOut sig)) (inc! i)
+      (when (!= (.Out st i) (.Out sig i))
+        (return false)))
+    true))
+
+(go/func reflectMethodExpr
+  "reflectMethodExpr is exported method name of compiled type rt by reflect as a method expression: a Go func of its receiver
+first (as an any) and its parameters, calling reflect's method value of the receiver; ok false when rt has none.\n"
+  [^{:tag reflect/Type} rt ^string name] :results [^any gofn ^bool ok]
+  (let [(values st found) (reflectSig rt name)]
+    (when (not found)
+      (return nil false))
+    (let [ins (make (slice reflect/Type) 0 (+ (.NumIn st) 1))
+          outs (make (slice reflect/Type) (.NumOut st))
+          va (.IsVariadic st)]
+      (set! ins (append ins anyType))
+      (for [i 0] (< i (.NumIn st)) (inc! i)
+        (set! ins (append ins (.In st i))))
+      (for [i 0] (< i (.NumOut st)) (inc! i)
+        (aset outs i (.Out st i)))
+      (let [ft (reflect/FuncOf ins outs va)
+            f (reflect/MakeFunc ft (fn ^{:tag (slice reflect/Value)} [^{:tag (slice reflect/Value)} in]
+                                     (let [r (aget in 0)]
+                                       (when (== (.Kind r) reflect/Interface)
+                                         (set! r (.Elem r)))
+                                       (let [mv (valueMethodByName r name)]
+                                         (when va
+                                           (return (.CallSlice mv (subslice in 1))))
+                                         (.Call mv (subslice in 1))))))]
+        (return (.Interface f) true)))))
 
 (go/func missingMethod
   "missingMethod is the first method of interface type it that content v's dynamic type lacks
