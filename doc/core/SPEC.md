@@ -28939,6 +28939,32 @@ The other two routes' plants:
   mutate semantic@k`: on arm64 the first mul is made an add, on amd64 the first add a sub). The image's output must then
   run to status 0 and print another output than the evaluator's; a crash or a refused load is not counted as told (a656's R5).
 
+### 35.15 The words both roads refuse (mlir-words-1224)
+
+Built as main ruled, not ruled by the user. Three attributes were read and dropped in silence on both roads. mlirflat now refuses
+each by name, in the same words as mliri (doc/mlir/MLIRI.md §19), so the census classes them together:
+- **a memory space that is not an integer** (`#gpu.address_space<workgroup>`). MLIR's lowering to LLVM has no address space for
+  it (TypeConverter.cpp:498-506). `memspace!`, called by `strides-of`, refuses it: `memory-space: a memref in the memory space S,
+  not an integer`. An integer space (`memref<10x3xf32, 0>`) lowers as before.
+- **a layout of no kind the lowering knows** (the test dialect's `#test.memref_layout<"hello">`, TestMemRefLayoutAttr, the one
+  MemRefLayoutAttrInterface besides affine_map and strided that the reader takes: arbace.repr.mlir.builtin-checked's attr-role).
+  MLIR takes its strides from the interface (BuiltinAttributeInterfaces.cpp:161-200); `strides-of` took it as the identity's, a
+  silent wrong answer. It is now refused, `layout: a memref of the layout L`, first in the list or alone; `test-layout?` keeps
+  `memspace!` from calling it, alone and so last, a memory space.
+- **a store to a constant memref.global** (MemRefOps.td:1170-1173, 1202-1204). The store is undefined, and in the lowered program
+  it writes read-only memory. `symbols` records the global's `:constant`; memref.get_global's value then carries `:const-global`.
+  `writable!` refuses a memref.store, memref.copy, memref.atomic_rmw, vector.store, vector.maskedstore or vector.transfer_write
+  into that value: `global: a store to the constant global @NAME`. A store through a subview, cast or call of the global is not
+  seen; there mliri faults at run time (§19 of MLIRI.md), and mlirflat writes its copy. The attribute table reads `constant`
+  (attrs.ae).
+
+The fixtures are refused-memspace.mlir and refused-constglobal.mlir, rows of mlir-flat-sample.list with the classes `memory-space`
+and `global`. Both lower at the base 24090a23af. Their controls in mlir-flat-controls.list, the mutants `:memory-space` and
+`:const-store`, leave the refusal out, and the judge must report the program lowered. refused-layout-test.mlir (the layout
+before a memory space) and refused-layout-alone.mlir, class `layout`: at 7f46602985 the first lowers and the second is refused as
+a memory space; their control is `:unknown-layout`. Since this branch, `mlir-flat sample` judges
+every control that has a fourth column this way, as it judged `attr`'s alone before.
+
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
 §20's boundary stands between a managed world and a flat one: §20.4's adapters lower an interface value to bytes and words, §20.5's
@@ -33164,9 +33190,11 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   places of its own function that something names: a symbol, the assembler's own among them, `asm/entered`'s, one of the added addresses.
   Each is a successor, so what it reads is wanted at the jump. The table itself is not read: whatever it holds, differences or
   addresses, the value is compared where it is used, and one that is no such place traps. A linked file without its local symbols has no such
-  names; its switches trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
+  names; its switches find their cases by the judge's reading of their tables (amd64's and arm64's, and riscv64's: 32-bit distances from an
+  address that auipc and addi make, in data or in .text, and that address itself, `riscv64-differences` and `taken` of arbace.kernel.asm.run), or trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
   another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
-  places without a name of their own, and only when the program calls nothing through a register.
+  places without a name of their own or that a table read leads to (the judge's `:tables`; jt-a's plain labels, `mach-arm64-switch-plain.s`),
+  and only when the program calls nothing through a register.
   Where its own block has made the register as a sum of two numbers, neither one known, and the function has such places, the jump is a table's and goes
   to no other function (CRS23-A7-C6; a sum made before a call of that block is not looked at: the register is then what the call has left, `mach-ISA-switch-call.s`; the cases may be in the function's cold part, `NAME.cold`, by whichever of its names, and be that part's first address, `mach-ISA-switch-cold.s`): what a function reached through a register reads, writes or leaves without a value does not count there, and a value
   that is none of its places traps by name. riscv64's twin of the fixtures is `mach-riscv64-switch.s`, by the length of its text (`:lines`).
@@ -33186,6 +33214,10 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   (amd64's `movl $60, %eax`), or every amd64 program would be such a one. In every other program the unit is what it was, byte for byte. Code made while the program runs
   (written into a page that `mprotect` then lets run) is no function: a jump to it traps as at any address that is none.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
+  One through a register that is not the frame's link (riscv64's `jr t0`, t0 the manual's other link register, by which millicode returns) is a
+  return when it holds the call's address, and else a jump to one of its function's places, as a switch's (above): `mach-riscv64-jr-data.s`,
+  `-jr-diff.s` and `-jr-shift.s` run, `-jr-untaken.s` traps by name, "the return address is not the call's, nor a case of its switch's"
+  (asm-indirect-1225; the controls' `:other-link-returns`, a return alone).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 bytes of an exclusive pair or a casp are the wide nodes after `(fence "libatomic")` (§47.8,
   CRS23-A8c-B1), and another of 16 is refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
@@ -33345,7 +33377,8 @@ threads are involved: one thread's state, the threads a program makes are §44.1
   and taken back after it (a call's cost), and the address after the call is kept in the state (`:pc`).
 - **rt_sigaction**: the judge keeps the program's handler, flags, restorer and mask of each signal in a table of its own, and tells crt one handler
   for all, `mach$signal`, by rt_sigaction's struct as crt takes it (riscv64's has no restorer and its mask at 16). The old action is the program's,
-  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
+  in its instruction set's struct, its flags those Linux keeps (since 5.11, `UAPI_SA_FLAGS`: SA_RESTORER only where the instruction set defines it, not on
+  riscv64; never SA_UNSUPPORTED), as a program that asks which it has finds them (riscv-ordinary-1225: `mach-riscv64-sigflags`, control `:signal-flags-unknown`). `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
   `prlimit64` (for `RLIMIT_SIGPENDING`) are handed on besides; `rt_sigreturn` itself traps by
   name, since only a handler's return to its restorer makes it here.
 - **When**: crt calls `mach$signal` where it delivers (CS11): inside a system call, before its result. `mach$signal` keeps the signal and its

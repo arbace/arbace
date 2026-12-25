@@ -425,7 +425,8 @@ oi's are (AXS51 (a)), out of every key (`arbace_crop_paths`): no Arbace build re
   fpstate's MXCSR and XMM, the rest of it (the host's XSAVE components) copied.
   A signal that ends the process is an end both must meet (the control `signal:end`). What the lockstep does not compare: a program whose
   ITIMER_REAL signal comes while it computes (the native's comes at an instruction of its own) or that reads the time left of a wait: a
-  difference it reports. External signals to the driver, threads, ITIMER_VIRTUAL and ITIMER_PROF are not x86i's (crt's named refusals).
+  difference it reports. A wait nothing in the program can end ends it by name, 134 (`wait-forever`), where Linux waits for a signal from
+  outside. External signals to the driver, threads, ITIMER_VIRTUAL and ITIMER_PROF are not x86i's (crt's named refusals).
 - **The synthetic programs** (`test/asm/x86i/gen.ae`, AXS60 (a)): `bin/repr-asm x86i synth DIR [--record]` writes one program a family
   (bit, rotc, shiftd, cond: every setcc and cmovcc over the 32 combinations of CF PF ZF SF OF and after the lazily computed producers,
   misc: enter, xlatb, movbe, bswap, cmpxchg, xadd), seeded, into `.tmp`; their digests in `test/asm/x86i/synth-digests.edn`. x86i-check

@@ -328,6 +328,12 @@ matches (the order of the patterns is LLVM's), then fixups for symbolic operands
 `RISCVMatInt` (the stated encodings fix its choices; gas's choices, P2, are not the reference), `call`/`tail`/`la`/`lla` by the
 psABI's sequences, branch relaxation for far or unknown targets as llvm-mc does (P2).
 
+- **`li` follows llvm-mc, not gas** (measured 2026-12-25, riscv-ordinary-1225): ours expands it as `RISCVMatInt` does, closing with
+  `addi`, or with a shorter `lui`/`slli` pair where one exists; gas 16.2 closes with `addiw` (or `c.addiw`). The values are the same.
+  On the probe's 80 ordinary programs (its `.tmp/for-main-gas/`, `li` of every width among them) main's llvm-mc 23.1.5 gave the same
+  bytes and relocations as ours for all 80, plain and with `+relax`; gas 16.2 gave the same linked image for 59 of the 80 built
+  `--no-relax`, and the other 19 differ only by `li`'s expansion.
+
 ### 5.2 Objects
 
 The ELF writer gains RISC-V's relocations (58 standard), RELA addends with zero in-place bits (P2), `R_RISCV_RELAX` and
