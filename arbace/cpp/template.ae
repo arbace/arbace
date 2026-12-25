@@ -3443,11 +3443,6 @@
                     :else
                     (value-arg (binding [sema/*cutoff* Long/MAX_VALUE]
                                  (cx-placeholder-default-check! s p d t)
-                                 (when (map? d) (cx-cce-node! s d (#'sema/node-text d) (param-type ts p)))
-                                 ;; (cpp-tpl2, the checker: an integer literal default of a pointer parameter, decl-arg's rule)
-                                 (when (and (sema/checking?) (map? d) (= "IntegerLiteral" (:kind d)) (abi/ptr? (abi/unq (param-type ts p))))
-                                   (throw (ex-info "codegen: could not convert an expression of type int to a pointer in a converted constant expression"
-                                                   {:codegen/refused :conversion :cx/sure-drop true})))
                                  ;; (cpp-read-tail, the checker: in a substitution, a default of a class type with no conversion
                                  ;; function to a scalar type for a parameter of a scalar type, [temp.arg.nontype]/1's converted constant expression
                                  ;; ([expr.const]/12: implicit conversions alone): a substitution failure at the parameter, GCC's
@@ -3460,6 +3455,11 @@
                                                 (not-any? #(abi/scalar? (abi/unq (abi/non-ref (:ret (:ty (sema/fnd %)))))) (sema/conv-fns (:id dt)))
                                                 (empty? (sema/conv-tmpls (:id dt))))
                                        (sema/cx-subst-fail! "could not convert an expression of class type '" (:name (abi/cls (:id dt))) "' to a scalar type in a converted constant expression"))))
+                                 (when (map? d) (cx-cce-node! s d (#'sema/node-text d) (param-type ts p)))
+                                 ;; (cpp-tpl2, the checker: an integer literal default of a pointer parameter, decl-arg's rule)
+                                 (when (and (sema/checking?) (map? d) (= "IntegerLiteral" (:kind d)) (abi/ptr? (abi/unq (param-type ts p))))
+                                   (throw (ex-info "codegen: could not convert an expression of type int to a pointer in a converted constant expression"
+                                                   {:codegen/refused :conversion :cx/sure-drop true})))
                                  (try (binding [sema/*ce-strict* (not (sema/checking?))] (sema/const-int s d))
                                       (catch arbace.lang.ExceptionInfo e
                                         ;; (cpp-s8: a default that names the parameters before it, given dependent
@@ -5794,6 +5794,16 @@
       r)
     (f)))
 
+(defn- holding-class
+  "The checker: `f`, the definition of the class `cid`'s instantiation (nil: the class it returns), its errors held on the class too while a noexcept-specifier is read, sema's cx-held!."
+  [cid f]
+  (if (and (sema/checking?) (or sema/*cx-holders* sema/*cx-nx-hold*))
+    (let [a (atom []) c (binding [sema/*cx-holders* (when sema/*cx-holders* (conj sema/*cx-holders* a)) sema/*cx-nx-hold* nil] (f))
+          id (or cid (if (map? c) (:id c) c))]
+      (when (and (seq @a) (integer? id)) (abi/update-cls! id assoc :cx-held a))
+      c)
+    (f)))
+
 (defn instantiate-class
   "The class of the class template `tid` for the complete arguments `args`: an explicit specialization's, the most
   specialized matching partial specialization's, or the primary template's ([temp.spec.partial.match]). CP368 (a): at
@@ -5876,7 +5886,7 @@
 (defn- instantiate-class*
   [tid args]
   (sema/tick!)
-  (binding [sema/*cx-partial-asked* false sema/*cx-requirement* false sema/*sig-default* nil sema/*decltype-failed* nil sema/*dt-own* nil ; (a class's own members' dependent decltypes are not its user's failure)
+  (binding [sema/*on-refusal* (sema/loud) sema/*cx-quiet* nil sema/*cx-partial-asked* false sema/*cx-requirement* false sema/*sig-default* nil sema/*decltype-failed* nil sema/*dt-own* nil ; (a class's own members' dependent decltypes are not its user's failure)
             ;; (nor is a class a question asks about the question: its own error is the program's, `sizeof(X<int>)` of `struct X : T`)
             sema/*in-requirement* false sema/*asker* nil sema/*asker-fn* nil ; (nor what it declares the asked expression: cpp-diff-3-1223)
             ;; (cpp-sema-inst: a specialization a substitution asks for, its member's error the candidate's sure drop, not
@@ -5885,6 +5895,7 @@
             sema/*lazy-typedef* (if (= :friend sema/*lazy-typedef*) :friend (and sema/*lazy-typedef* (= tid (peek *inst-stack*))))
             sema/*cx-subst* false] ; (cpp-tpl2: nor its errors a substitution failure of the signature that asks for it)
   (or (when-let [cid (get-in @*tmpls* [tid :insts args])]
+        (when (sema/checking?) (sema/cx-held! (:cx-held (abi/cls-peek cid)))) ; (its errors, met first while a noexcept-specifier was read)
         ;; (cpp-rt-own4: one named lazily, named again outside any class's instantiation and any member function's type, a use
         ;; of the unit's own code: instantiated now, in place; inside one it stays named only, its layout refused if needed)
         (when (and (:lazy-inst (abi/cls-peek cid)) (not sema/*in-signature*) (empty? *inst-stack*))
@@ -5957,7 +5968,7 @@
                  (or (= :friend sema/*lazy-typedef*) (>= (count (filter #(= tid %) *inst-stack*)) 2)))
             (cx-lazy-instance! t args)
             :else
-            (binding [*inst-stack* (conj *inst-stack* tid) sema/*lazy-typedef* false] (prof-call (str "inst " (:name t) " " (pr-str args)) (fn [] (chain-members! #(select-instance! t args nil))))))))))))
+            (binding [*inst-stack* (conj *inst-stack* tid) sema/*lazy-typedef* false] (prof-call (str "inst " (:name t) " " (pr-str args)) (fn [] (holding-class nil (fn [] (chain-members! #(select-instance! t args nil))))))))))))))
 
 (defn- cx-sure-ambiguous?
   "cpp-last-e (the checker): whether the matches `ms` ([pt bindings] pairs, more than one, none more specialized than the others) of
@@ -6145,9 +6156,9 @@
         (println "cx-lazy instance" (:name t) cid "instantiated")
         (when (= "stack" (System/getenv "CPP_LAZY_TRACE"))
           (doseq [f (take 25 (.getStackTrace (Throwable.)))] (when (re-find #"cpp" (str f)) (println "    at" (str f)))))))
-    (binding [sema/*cx-partial-asked* false sema/*cx-requirement* false sema/*cx-lazy-name* false sema/*lazy-typedef* false sema/*sig-default* nil sema/*decltype-failed* nil sema/*dt-own* nil sema/*cx-subst* false
+    (binding [sema/*on-refusal* (sema/loud) sema/*cx-quiet* nil sema/*cx-partial-asked* false sema/*cx-requirement* false sema/*cx-lazy-name* false sema/*lazy-typedef* false sema/*sig-default* nil sema/*decltype-failed* nil sema/*dt-own* nil sema/*cx-subst* false
               *inst-depth* (inc (long *inst-depth*)) *inst-stack* (conj *inst-stack* (:id t))]
-      (prof-call (str "lazy " (:name t) " " (pr-str args)) (fn [] (chain-members! #(select-instance! t args cid)))))
+      (prof-call (str "lazy " (:name t) " " (pr-str args)) (fn [] (holding-class cid (fn [] (chain-members! #(select-instance! t args cid)))))))
     (when-not (sema/checking?) (drop-layouts!))
     nil)))
 
@@ -7089,9 +7100,9 @@
   ;; it guards are no candidates, cpp2a/concepts-recursive-sat2.C, -sat5.C, concepts-pr88395.C)
   (if (and (sema/checking?) (contains? *cx-concepts-entered* k))
     (let [at (last (filter #(and (map? %) (:range %) (not (#{"ConceptSpecializationExpr" "DeclRefExpr"} (:kind %)))) sema/*constraint-node*))]
-      (when-let [h sema/*on-refusal*]
-        (when (and at (not (sema/header-node? at)))
-          (h (ex-info (str "codegen: satisfaction of atomic constraint depends on itself (concept '" (:name c) "')")
+      (when sema/*on-refusal*
+        (when (and at (not (sema/header-node? at)) (not (some deref sema/*cx-self-doubt*)))
+          (sema/report-outside! (ex-info (str "codegen: satisfaction of atomic constraint depends on itself (concept '" (:name c) "')")
                       {:codegen/refused :constraint :cx/node at})
              at)))
       false)
@@ -7818,6 +7829,20 @@
   [t]
   (boolean (:isExplicitObjectParameter (first (filter #(= "ParmVarDecl" (:kind %)) (:inner (:pattern t)))))))
 
+(defn- cx-self-doubt?
+  "sema's *cx-self-doubt* for the function template `t` called with `args`, the functions `plain` beside it (the checker)."
+  [t plain args]
+  (let [ty #(abi/unq (abi/non-ref (:ty %)))]
+    (try (binding [sema/*cx-quiet* (or sema/*cx-quiet* [sema/*on-refusal*]) sema/*on-refusal* (fn [& _] nil)]
+      (or (some (fn [fid] (let [ps (:ps (:ty (sema/fnd fid)))]
+                            (and (<= (count args) (count ps)) (every? true? (map (fn [p a] (= (abi/unq (abi/non-ref p)) (ty a))) ps args)))))
+                plain)
+          (some (fn [[p a]] (and (map? p) (not= :pack-exp (:k p)) (not (dependent? p))
+                                 ;; (one to or from a class is tried after the constraints, CWG 2369 as g++ has it: cpp2a/concepts-recursive-sat4.C)
+                                 (not (abi/class? (abi/unq (abi/non-ref p)))) (not (abi/class? (ty a))) (nil? (sema/ics a p))))
+                (map vector (take-while #(not= :pack-exp (:k %)) (:ps (sym-sig t))) args))))
+      (catch arbace.lang.ExceptionInfo _ true))))
+
 (defn call-candidates
   "The specializations the function templates of a call's overload set deduce from its arguments (a template whose
   deduction or substitution fails is not a candidate: [temp.deduct]/8, SFINAE)."
@@ -7836,6 +7861,8 @@
                (every? #(when-let [f (sema/fnd %)] (not (#'sema/friend-visible? acls f))) (:fns callee)))
       (throw (ex-info (str "codegen: use of undeclared identifier '" (:name callee) "' (only hidden friends declare it)") {:codegen/refused :undecl})))
     (let [sure (atom 0) doubt (atom 0)
+          plain (delay (concat (:fns callee) (:cx-plain callee)
+                               (when (and (not (:obj callee)) (not (:qualified callee)) (:name callee)) (#'sema/adl-fns args (:name callee)))))
           ;; (cpp-tpl2, the checker: each sure drop's substitution failure, cx-subst-fail!'s, with the node the analysis was at:
           ;; GCC's explanation, an error there, when the call finds no viable function; sema's resolve-overload)
           explain (atom [])
@@ -7873,7 +7900,9 @@
                                                  (when (and (sema/checking?) (some #(and (map? %) (sema/cx-vm? %)) a))
                                                    (throw (ex-info (str "codegen: a variably modified type is not a valid template argument of " (:name t))
                                                                    {:codegen/refused :template :cx/sure-drop true})))
-                                                 (binding [*cx-call-conv* [tid a args]] (instantiate-fn tid a)))
+                                                 (binding [*cx-call-conv* [tid a args]
+                                                           sema/*cx-self-doubt* (when (sema/checking?) (cons (delay (cx-self-doubt? t @plain args)) sema/*cx-self-doubt*))]
+                                                   (instantiate-fn tid a)))
                                                (do
                                                  ;; (cpp-small, G1, the checker: the explicit arguments substituted into the signature first)
                                                  (when (sema/checking?) (cx-explicit-subst! t ex))
@@ -12037,7 +12066,11 @@
                                                   (try (let [a (deduce-call (tmpl tid) [] args)]
                                                         (when (and (nil? a) (System/getenv "CPP_TMPL_TRACE"))
                                                           (binding [*out* *err*] (println "constructor template of" (:name (abi/cls cid)) "does not deduce")))
-                                                        (when a (instantiate-fn tid a)))
+                                                        (when a (binding [sema/*cx-self-doubt* (when (sema/checking?)
+                                                                                         (cons (delay (or (and (= 1 (count args)) (= {:k :class :id cid} (abi/unq (abi/non-ref (:ty (first args))))))
+                                                                                                          (cx-self-doubt? (tmpl tid) (:ctors (abi/cls cid)) args)))
+                                                                                               sema/*cx-self-doubt*))]
+                                                                  (instantiate-fn tid a))))
                                                       (catch arbace.lang.ExceptionInfo e
                                                         (when (System/getenv "CPP_TMPL_TRACE")
                                                           (binding [*out* *err*] (println "constructor template of" (:name (abi/cls cid)) "drops out:" (.getMessage e))))
