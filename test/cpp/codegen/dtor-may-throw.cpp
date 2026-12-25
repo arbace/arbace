@@ -1,3 +1,4 @@
+// cpp-vector-order-1225: a destructor that may throw, its own, a member's, a base's and a template's: what it throws is caught, noexcept says so. From selftest/silent.
 extern "C" int printf(const char *, ...);
 struct Thd { bool on; ~Thd() noexcept(false) { if (on) throw 5; } }; struct Q { ~Q() {} };
 struct H1 { Thd t; ~H1() {} }; struct H2 { Thd t; }; struct H3 : Thd { Q q; H3(bool b) : Thd{b} {} ~H3() {} }; struct H4 { Thd t[2]; }; struct H5 { Thd t; ~H5() noexcept(true && noexcept(Q().~Q())); }; H5::~H5() noexcept(true && noexcept(Q().~Q())) { t.on = false; }

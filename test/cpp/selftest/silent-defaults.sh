@@ -16,7 +16,7 @@
 # class parameter by value handed on as the same object, N's without a virtual base too), -dropped (the arguments a base's call drops),
 # -vbvb, -vbvb-nodef and -two (a58e's reading: a virtual base's virtual base, a double diamond).
 # A program that throws at run time belongs to test/cpp/codegen, not here: the stub's __cxa_throw is abort() (cpp-goto-1224's three went there
-# as goto-throw-*, what does not throw stayed).
+# as goto-throw-*, what does not throw stayed; cpp-vector-order-1225's dtor-may-throw, noexcept-dtor-value and noexcept-late-specifier too).
 # NAME.std: the standard the program is generated at (default c++23); one that defines operator new itself runs without the stub's
 # (options-silent-1224: std-alloc-*, the allocation functions a standard has).
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low

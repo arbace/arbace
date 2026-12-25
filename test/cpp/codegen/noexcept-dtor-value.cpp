@@ -1,3 +1,4 @@
+// cpp-vector-order-1225: noexcept(E) of copies, moves, destructors and calls by the value of E, and what is thrown is caught. From selftest/silent.
 extern "C" int printf(const char *, ...);
 template <class T> T &&dv() noexcept; struct Cp { int k; Cp(int k) : k(k) {} Cp(const Cp &o) : k(o.k) { if (k == 3) throw k; } };
 template <class T> struct A { T t; A(int k) : t(k) {} A(const A &o) noexcept(noexcept(T(o.t))) : t(o.t) {} A(A &&o) noexcept(noexcept(T((T &&)o.t))) : t((T &&)o.t) {} };
