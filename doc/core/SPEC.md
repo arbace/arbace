@@ -27847,7 +27847,9 @@ Java's collections, a bank, an interpreter, a tokenizer, ...) and 13 more on wha
    the fn c2j makes of the method (`qualified-method-expr`). Kept program `methodvalues`, two mutants.
 2. *A fn's value where the interface's method answers a boolean* (Predicate, BooleanSupplier): compiled code on the JVM casts it to Boolean, so
    `(.removeIf l #{1})` throws; every road of ours took its truth, as the JVM does in a call by reflection only. Cured in `Evaluator.fiAdapt`
-   (`FIBoolean`), with the words of its cast of an object that is no fn. Kept program `fibool`; known.edn has stage 0's lines until a seed.
+   (`FIFn`), with the words of its cast of an object that is no fn. The JVM calls the fn's `invoke`, so a `reify` of IFn with an invoke alone will do; ours called
+   `applyTo`, an AbstractMethodError (the reader's find). Cured there too, for a site compiled code or the evaluator resolves; a call by reflection
+   still goes by `applyTo` (arbace.j2g.fromfn). Kept program `fibool`; known.edn has stage 0's lines until a seed.
 3. *A let local hinted by a class that is not imported, the hint never needed* (`(let [^Comparator c >] (sort c xs))`): the JVM and the evaluator take it; c2j,
    the core and the emitter stopped, for `AST/node` asked for the binding's class, which nothing read. It asks no more. `ordinary/o93`, not kept:
    a road that throws cannot be a known difference, so it is to be kept with the seed that has the cure.
