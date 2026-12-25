@@ -3051,7 +3051,7 @@ Each control breaks a rule at emission and must change its own line of native-ld
 | `--x87-tiny-before`, `--x87-nan-first` (cr12-merge-1222: crt's former rules of §24.2 put back) | tiny, nans |
 | `--ldcmp-nan-key`, `--ldcmp-quiet`, `--ldcmp-eq-invalid` | compare |
 | `--ldcvt-trunc`, `--ldcvt-no-inexact` | narrow |
-| `--ldext-nan-quiet`, `--f32-fcvt` | widen |
+| `--ldext-nan-quiet`, `--f32-fcvt` | widen (on the text without `unit.fp-flags`, since fp-flags-1224) |
 | `--wide-nocarry` | int200 |
 | `--wdiv-nosign`, `--wdiv-nofix` (new: the quotient's correction left out) | div128 |
 | `--ldtest-unsup-quiet` (CR12-P72's, shared with arm64) | native-x87u2's nflag lines |
