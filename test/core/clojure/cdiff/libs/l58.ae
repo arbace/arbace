@@ -1,0 +1,23 @@
+;; refs: commute, ensure, history, what a transaction refuses
+(ns cdiff.l58)
+
+(defmacro t "Prints each form's value or what it throws." [& es] `(do ~@(map (fn [e] `(try (prn ~e) (catch Throwable e# (println "!" (.getName (class e#)) (if (instance? NullPointerException e#) "" (ex-message e#)))))) es)))
+(def a (ref 100 :validator #(<= 0 %)))
+(def b (ref 0))
+(def log (ref []))
+(defn move [n] (dosync (alter a - n) (commute b + n) (commute log conj n) [@a @b]))
+
+(defn step1 []
+  (t (move 30) (move 100) [@a @b @log] (dosync (ref-set b 5) (ensure a) (+ @a @b)) (alter a inc) (ref-set b 1) (commute b inc) (ensure b) (dosync (io! "no io here" 1)) (io! "fine" 2) (dosync (dosync (alter b inc)) (alter b inc)) (dosync (commute b inc) (alter b inc)) (ref-min-history b) (ref-max-history b) (ref-history-count b) (ref-max-history (ref-max-history b 3)) (try (dosync (ref-set b 99) (throw (ex-info "undo" {}))) (catch Exception e [(ex-message e) @b])) (set-validator! b neg?) (let [w (atom [])] (add-watch b :w (fn [_ _ o n] (swap! w conj [o n]))) (dosync (alter b inc) (alter b inc)) @w) (meta (ref 1 :meta {:a 1})) (sync nil (alter b inc)) (dosync (commute b str) (commute b str "x")) (deref b)))
+(def counter (ref 0))
+(def tries (atom 0))
+
+(defn step2 []
+  (run! deref (doall (for [_ (range 8)] (future (dotimes [_ 200] (dosync (swap! tries inc) (alter counter inc))))))))
+(def comm (ref 0))
+
+(defn step3 []
+  (run! deref (doall (for [_ (range 8)] (future (dotimes [_ 200] (dosync (commute comm inc)))))))
+  (t @counter @comm (>= @tries 1600) (dosync [(ref-set counter 1) (do @(future @counter))]) (dosync (alter counter (fn [_] (throw (Exception. "in alter"))))) @counter (ref 5 :min-history 2 :max-history 4) (ref -1 :validator pos?)))
+
+(defn -main [& args] (step1) (step2) (step3))

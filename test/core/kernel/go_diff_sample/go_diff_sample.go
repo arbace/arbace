@@ -1,6 +1,7 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
-// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225): for-ever, errors-as.
+// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225, core-go-locals-1225):
+// for-ever, errors-as, two-types, index-value, local-names, var-lines; go-ordinary-2-1225: shadow-true.
 package main
 
 import (
@@ -186,6 +187,12 @@ func main() {
 	fmt.Println(forEver(0))
 	fmt.Println(forEver(-1))
 	errorsAs()
+	litTypes()
+	indexValue()
+	localNames()
+	localIfaces()
+	shadowTrue()
+	varLines()
 }
 
 // a loop of no condition (for { }), its true the reader's, which no node of the checker's keys: the view of another literal true
@@ -244,4 +251,153 @@ func errorsAs() {
 	defer func() { fmt.Println("nil target:", recover()) }()
 	var np *temporary
 	errors.As(plainErr{}, np)
+}
+
+// one literal twice in a statement at two types (a return's values, an assignment's), where the checker keeps no node of the
+// statement's form: each occurrence its own node, by its order among the statement's equal literals
+func twoTypes() (any, float64, bool, any) {
+	return 1, 1, true, true
+}
+
+func showTypes(a any, b float64) string { return fmt.Sprintf("%T %T", a, b) }
+
+type mixed struct {
+	a any
+	b float64
+}
+
+func litTypes() {
+	a, b, c, d := twoTypes()
+	fmt.Printf("%T %T %T %T\n", a, b, c, d)
+	var x any
+	var y float64
+	x, y = 1, 1
+	fmt.Printf("%T %T\n", x, y)
+	y, x = 2, 2
+	fmt.Printf("%T %T\n", x, y)
+	fmt.Println(showTypes(1, 1))
+	m := mixed{1, 1}
+	fmt.Printf("%T %T\n", m.a, m.b)
+	var e error
+	var q *int
+	fmt.Println(e == nil, q == nil)
+}
+
+// an element's store whose index and value are one literal at two types (the checker's (set! (aget A I) V) keeps the
+// statement's metadata on its aget alone), and the other statements of one literal twice
+type putter struct{ v any }
+
+func (p putter) put(x int8) any { return x }
+
+func indexValue() {
+	m := map[any]int{}
+	m[1] = 1
+	m[1] += 1
+	mb := map[any]bool{}
+	mb[true] = true
+	mf := map[float64]int{}
+	mf[1] = 1
+	var a [2]any
+	a[1] = 1
+	fs := []float64{0, 0}
+	fs[1] = 1
+	m8 := map[int8]any{}
+	m8[1] = 1
+	var h [4]int16
+	h[3] = 3
+	g := [][2]any{{}, {}}
+	g[1][1] = 1
+	var p, q [2]any
+	p[1], q[0] = 0, 1
+	for k, v := range m {
+		fmt.Printf("%T %T %d\n", k, v, v)
+	}
+	for k, v := range mb {
+		fmt.Printf("%T %T\n", k, v)
+	}
+	for k, v := range mf {
+		fmt.Printf("%T %T\n", k, v)
+	}
+	for k, v := range m8 {
+		fmt.Printf("%T %T\n", k, v)
+	}
+	fmt.Printf("%T %T %T %T %T %T %v\n", a[1], fs[1], h[3], g[1][1], p[1], q[0], h)
+	ml := map[int8]any{1: 1}
+	sl := []any{2: 2}
+	for k, v := range ml {
+		fmt.Printf("%T %T %T %d\n", k, v, sl[2], len(sl))
+	}
+	fmt.Printf("%T\n", putter{1}.put(1))
+}
+
+// two function-scoped types of one name in one function's blocks: two types, Go's name main.named for both (%T, the failed
+// assertion's message), told apart as map keys and by an assertion
+func localNames() {
+	var a, b any
+	{
+		type named struct{ n int }
+		a = named{1}
+	}
+	{
+		type named struct{ n int }
+		b = named{1}
+		m := map[any]string{a: "first", b: "second"}
+		_, ok := a.(named)
+		fmt.Printf("%T %T %v %d %s %s %v\n", a, b, a == b, len(m), m[a], m[b], ok)
+		defer func() { fmt.Println("recovered:", recover()) }()
+		_ = a.(named)
+	}
+}
+
+func localIfaces() {
+	var x any = 3
+	{
+		type named interface{ A() int }
+		_, ok := x.(named)
+		fmt.Println("int as A:", ok)
+	}
+	{
+		type named interface{ String() string }
+		_, ok := x.(named)
+		var s any = fmt.Stringer(nil)
+		_, ok2 := s.(named)
+		fmt.Println("int as String:", ok, ok2)
+	}
+}
+
+// a local spelled as the predeclared name it shadows (true := false, (go/id "true") in the forms): bound and read as a local
+func shadowTrue() {
+	true := false
+	false := !true
+	nil := 3
+	fmt.Println(true, false, nil, true == false)
+	{
+		true := "inner"
+		fmt.Println(true)
+	}
+	fmt.Println(true)
+}
+
+// one literal in consecutive var lines of two types, the same literal earlier in the function (the lines one let of the
+// forms), beside := lines and a var block of typed constants
+type small int8
+
+func varLines() {
+	var x any
+	x = 1
+	var v, w any = 1, 1
+	var c, d small = 1, 1
+	fmt.Printf("%T %T %T %T %T\n", x, v, w, c, d)
+	k1, k2 := 1, 1
+	var k3, k4 float64 = 1, 1
+	k5, k6 := any(1), int8(1)
+	fmt.Printf("%T %T %T %T %T %T\n", k1, k2, k3, k4, k5, k6)
+	const one = 1
+	var (
+		a1 int16 = one
+		b1 any   = one
+		c1 small = 1
+		d1       = 1
+	)
+	fmt.Printf("%T %T %T %T %v\n", a1, b1, c1, d1, a1+int16(c1))
 }
