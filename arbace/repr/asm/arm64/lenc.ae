@@ -85,6 +85,41 @@
         implies? (fn [f] (some removed (feature-closure [f])))]
     (set (remove implies? enabled))))
 
+(defn- extend-features
+  "AArch64AsmParser's extension list of .arch and .cpu (`+crc+nofp`, the text after the first `+`, split) and .arch_extension's
+  name over the features `fs`: each name, `no` before it to clear, enabled with all it implies (SetFeatureBitsTransitively) or
+  cleared with every feature implying it (ClearFeatureBitsTransitively); an unknown name refused in LLVM's words."
+  [fs names]
+  (let [exts (into {} (:extensions @table))]
+    (reduce (fn [fs ^String n]
+              (let [no? (str/starts-with? (str/lower-case n) "no")
+                    nm (str/lower-case (if no? (subs n 2) n))
+                    feats (or (get exts nm) (refuse :directive (str "unsupported architectural extension: " n)))]
+                (if no?
+                  (let [gone (set feats)] (set (remove #(some gone (feature-closure [%])) fs)))
+                  (into fs (feature-closure feats)))))
+            fs names)))
+
+(defn directive-features
+  "The features after an AArch64 target directive (asm-refuse-1225; AArch64AsmParser::parseDirectiveArch, parseDirectiveCPU,
+  parseDirectiveArchExtension): `kind` \"arch\", \"cpu\" or \"arch_extension\", `text` its operand, `cur` the features before
+  (nil: every feature, -mattr=+all). .arch resets them to the generic CPU's with the architecture's feature (`armv8.1-a`:
+  v8.1a) and all it implies, the v9 architectures' default SVE2 beside (their ArchInfo's DefaultExts), then its extensions;
+  .cpu to the processor's, then its extensions; .arch_extension changes the current ones."
+  [cur ^String kind ^String text]
+  (let [[base & exts] (str/split (str/trim text) #"\+")]
+    (case kind
+      "arch" (let [f (@feature-by-name (str/replace (str/lower-case (str/replace base #"^arm" "")) "-" ""))
+                   _ (when-not (and f (re-find #"^HasV\d" f)) (refuse :directive (str "unknown arch name")))
+                   fs (features-of nil [(str "+" (:name ((:features @table) f)))])
+                   fs (if (re-find #"^HasV9" f) (into fs (feature-closure ["FeatureSVE2"])) fs)]
+               (extend-features fs exts))
+      "cpu" (do (when-not (get (:processors @table) (str/lower-case base)) (refuse :directive "unknown CPU name"))
+                (extend-features (features-of (str/lower-case base) []) exts))
+      ;; from -mattr=+all, FeatureAll stays: every predicate still holds (main's llvm-mc answer: `.arch_extension nocrc`
+      ;; leaves crc32b taken), the name checked
+      "arch_extension" (if cur (extend-features cur [(str/trim text)]) (do (extend-features #{} [(str/trim text)]) nil)))))
+
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; registers
 
