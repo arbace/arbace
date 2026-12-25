@@ -209,6 +209,7 @@ chldInfo is the pending SIGCHLD's SigInfo.
     ^{:tag (* Task) :doc "chldTo is the thread whose child's end the pending SIGCHLD tells (firstFor).\n"} chldTo
     ^{:tag (chan bool) :doc "ioWake is told each host op's end that a thread waits for (awaitIO): the scheduler's wait ends (napTo).\n"} ioWake
     ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL and the children's ends (hostWake: ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
+    ^{:tag bool :doc "IntrIO says a machine's Wake is to end a host read or write that may block (opIO): a64i's, when a child's end has SIGCHLD's handler\nto run (emu's WakeOn; crt-sigchld-1225: a pipe's read its handler wrote to never returned).\n"} IntrIO
     ^{:tag (map int (* childProc))} procs
     ^{:tag (slice int) :doc "kids is procs's pids in the order they were made (child), as Linux's children list (wait-both-ended-run).\n"} kids
     ^{:tag (chan bool) :doc "reaped is closed when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (under endMu).\n"} reaped
@@ -1484,9 +1485,9 @@ before.
 (go/method opIO "opIO is whether a host read or write that may block goes on a goroutine of its own (an ioOp) while the thread waits
 interruptibly: with several threads, with a child alive and a handler of SIGCHLD, or with ITIMER_REAL armed (its signal then
 interrupts the wait: rv-crt-four-2's ctl-intr1 and
-fw-intr1, a write into a full pipe that alarm's handler interrupts).
+fw-intr1, a write into a full pipe that alarm's handler interrupts), or when the machine asks it (IntrIO).
 " ^bool [^{:tag (* Sys)} s]
-  (or (.threaded s) (not (.IsZero (.-itEnd s))) (and (> (len (.-procs s)) 0) (> (aget (aget (.-actions s) SIGCHLD) 0) 1))))
+  (or (.threaded s) (not (.IsZero (.-itEnd s))) (and (> (len (.-procs s)) 0) (> (aget (aget (.-actions s) SIGCHLD) 0) 1)) (.-IntrIO s)))
 
 
 (go/method mayBlock "mayBlock is whether a host read or write of the description may block (RV7, review 612 F1): its host file (a standard
@@ -4639,9 +4640,14 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
               (case [(== t 0)]
                 (set! (.-typ d) 8)))
 
-            (when [(values fi err) (.Info e)] (== err nil)
-              (when [(values st ok) (assert (* syscall/Stat_t) (.Sys fi))] ok
-                (set! (.-ino d) (conv uint64 (.-Ino st)))))
+            ;; the entry's inode by the directory's own place, not the name it was opened by (crt-sigchld-1225: another directory there
+            ;; gave its file's); the program's own descriptors their own Info
+            (let [(values fi err) (os/Lstat (+ (.at s of) "/" (.Name e)))]
+              (when [(values _ own) (assert fdEntry e)] own
+                (set! (values fi err) (.Info e)))
+              (when (== err nil)
+                (when [(values st ok) (assert (* syscall/Stat_t) (.Sys fi))] ok
+                  (set! (.-ino d) (conv uint64 (.-Ino st))))))
 
 
             (set! (.-ents of) (append (.-ents of) d))))
