@@ -775,7 +775,8 @@
 
 ;; (fault-classes-1223: in the code generator judged as a requirement's expression: `__is_constructible(D, double)` of a deleted D(double)
 ;; had been true; cpp-checker-shared-1224: and in the checker as one, *cx-requirement*: a deleted or an abstract answer is "no", and no error)
-(defn- works? [f] (try (binding [sema/*in-requirement* (not (sema/checking?)) sema/*cx-requirement* (sema/checking?) sema/*on-refusal* (sema/asked-refusal sema/*on-refusal*) sema/*asker* nil sema/*asker-fn* {}] (f)) true (catch arbace.lang.ExceptionInfo _ false)))
+(defn- works-value [f] (try (binding [sema/*in-requirement* (not (sema/checking?)) sema/*cx-requirement* (sema/checking?) sema/*on-refusal* (sema/asked-refusal sema/*on-refusal*) sema/*asker* nil sema/*asker-fn* {}] (f)) (catch arbace.lang.ExceptionInfo _ nil)))
+(defn- works? [f] (some? (works-value #(do (f) true))))
 
 (defn- complete-class? [t] (and (abi/class? (abi/unq t)) (seq (:fields (abi/cls (:id (abi/unq t))))) true))
 
@@ -803,6 +804,12 @@
     ;; (fault-classes-1223: no object of an abstract class, [class.abstract]/3)
     (and (not (sema/checking?)) (sema/cx-abstract-type t)) false
     (not (dtor-usable? t)) false
+    ;; (cpp-small-loud-1225: a reference to the same class or a base, or to the same type, takes no qualifier away and binds no copy
+    ;; instead, [dcl.init.ref]/5.4.4: `A &&` of a `const A &&` had been a temporary's)
+    (and (not (sema/checking?)) (abi/ref? t) (= 1 (count args))
+         (let [a (:to t) b (abi/non-ref (first args)) ca (abi/unq a) cb (abi/unq b)]
+           (and (or (= ca cb) (and (abi/class? ca) (abi/class? cb) (abi/derived-from? (:id cb) (:id ca))))
+                (or (and (:c b) (not (:c a))) (and (:v b) (not (:v a))))))) false
     :else (binding [*constructing* (conj *constructing* [t args])]
            (works? #(sema/init-for t (cond (empty? args) nil
                                          (= 1 (count args)) (if (or (abi/class? (abi/unq t)) (abi/arr? t)) [(declval-node (first args))] (declval-node (first args)))
@@ -925,9 +932,63 @@
            (every? #(and (= :public (:access %)) (not (:virtual %))) (:bases c))
            (or (>= y 17) (empty? (:bases c)))
            (empty? (:inherits-ctors c))
+           (or (sema/checking?) (and (empty? (:ctor-tmpls c)) (not (:cx-ctor-dropped c)))) ; (cpp-small-loud-1225: a template's, or one its constraints drop, is user-declared too)
            (cond (>= y 20) (empty? user)
                  (>= y 17) (not-any? #(or (provided? %) (:explicit (sema/fnd %))) user)
                  :else (not-any? provided? user))))))
+
+(defn- unique-bits
+  "cpp-small-loud-1225: the value bits of an object of type `t` when any two with the same value have the same bytes
+  ([meta.unary.prop]/10), else nil: false for every class before. No reference member and no [[no_unique_address]] empty one, as g++ (clang++: unique)."
+  [t]
+  (let [u (abi/unq t) c (when (abi/class? u) (abi/cls (:id u)))]
+    (cond
+      (abi/arr? u) (when-let [b (unique-bits (:of u))] (* (long b) (long (or (:n u) 1))))
+      (= :vec (:k u)) (when (unique-bits (:of u)) (* 8 (long (abi/size-of u))))
+      (or (contains? abi/int-ranks (abi/bn u)) (abi/ptr? u) (abi/enum? u) (abi/mptr? u)) (* 8 (long (abi/size-of u)))
+      (and c (or (:complete c) (:lambda c)) (sema/trivially-copyable? (:id u)) (not (abi/dynamic? (:id u))))
+      (let [size (* 8 (long (abi/size-of u)))
+            bits (concat (when-not (:union c) (map #(if (abi/empty-class? (:cls %)) 0 (unique-bits {:k :class :id (:cls %)})) (:bases c)))
+                         (map (fn [f] (cond (and (:bits f) (nil? (:name f))) (when (zero? (long (:bits f))) 0)
+                                            (:bits f) (when (<= (long (:bits f)) (* 8 (long (abi/size-of (:ty f))))) (:bits f))
+                                            (abi/ref? (:ty f)) nil
+                                            :else (unique-bits (:ty f))))
+                              (remove :static (:fields c))))]
+        (when (and (seq bits) (every? some? bits)
+                   (if (:union c) (every? #(= size (long %)) bits) (= size (long (reduce + 0 bits)))))
+          size))
+      :else nil)))
+
+(defn- literal-type?
+  "cpp-small-loud-1225: [basic.types.general]/10: every class with a trivial destructor had been one."
+  [t]
+  (let [u (abi/unq t) c (when (abi/class? u) (abi/cls (:id u)))]
+    (cond
+      (abi/arr? u) (literal-type? (:of u))
+      (or (abi/void? u) (abi/scalar? u) (abi/ref? u) (#{:vec :complex} (:k u))) true
+      (nil? c) false
+      :else
+      (let [id (:id u) fs (remove :static (:fields c)) d (some-> (:dtor c) sema/fnd)
+            ok (fn [f] (and (not (:v (loop [t (:ty f)] (if (abi/arr? t) (recur (:of t)) t)))) (literal-type? (:ty f))))]
+        (boolean
+          (and (if (and d (>= (long sema/*cxx-year*) 20)) (or (:constexpr d) (:implicit d) (:defaulted d)) (sema/trivial-dtor? id))
+               (every? #(and (not (:virtual %)) (literal-type? {:k :class :id (:cls %)})) (:bases c))
+               (if (and (:union c) (seq fs)) (some ok fs) (every? ok fs))
+               (or (:lambda c) (sema/aggregate? u)
+                   (some #(let [f (sema/fnd %)] (and (not (#'sema/copy-ctor? f id)) (not (#'sema/move-ctor? f id))
+                                                     (or (:constexpr f) (:consteval f) (and (empty? (:ps (:ty f))) (or (:implicit f) (:defaulted f) (:deleted f))))))
+                         (:ctors c))
+                   (some #(boolean (re-find #"\bconst(expr|eval)\b" (str (heads-text (:pattern (tmpl %))) " " (when (or (:constexpr (:pattern (tmpl %))) (:consteval (:pattern (tmpl %)))) "constexpr"))))
+                         (:ctor-tmpls c)))))))))
+
+(defn- binds-temporary?
+  "[meta.unary.prop]'s reference_constructs_from_temporary and reference_converts_from_temporary (one answer:
+  an explicit conversion function binds none, as g++): whether the reference `t` initialized by an expression of type `u`, a prvalue when that is no reference, binds a temporary."
+  [scope t u]
+  (boolean
+    (and (abi/ref? t) (not (abi/void? (abi/unq u))) (or (not (abi/arr? u)) (abi/ptr? (abi/unq (:to t)))) (not (abi/fn? u))
+         (let [e (if (abi/ref? u) (declval-node u) {:op :declval :ty u :cat :pr})]
+           (= :bind-temp (:i (works-value #(sema/init-for t e {:scope scope :statics (atom [])} :direct))))))))
 
 (def ^:private value-traits
   {"__is_same" (fn [_ [a b]] (= a b))
@@ -982,7 +1043,8 @@
      (and (trait-constructible? scope t as)
           (let [u (abi/unq (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))]
             (cond (not (abi/class? u)) true
-                  (empty? as) (trivially-default? (:id u))
+                  ;; (cpp-small-loud-1225: and its destructor's, [meta.unary.prop]/9's variable: true of `struct B { ~B() {} }` before)
+                  (empty? as) (and (trivially-default? (:id u)) (sema/trivial-dtor? (:id u)))
                   ;; (cpp-implicit-copies-2-1224: a constructor template the better match, `template <class T> Tm(T &&)` for a Tm &, is no
                   ;; trivial one)
                   (and (= 1 (count as)) (seq (:ctor-tmpls (abi/cls (:id u))))
@@ -1014,7 +1076,15 @@
    ;; (cpp-tzdb: GNU's, a trivial default constructor, clang's HasTrivialDefaultConstructor: <bits/stl_tempbuf.h>'s
    ;; __uninitialized_construct_buf_dispatch<__has_trivial_constructor(_Tp)>, tzdb.cc's ranges::stable_sort)
    "__has_trivial_constructor" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
-                                             (or (abi/scalar? u) (and (abi/class? u) (boolean (trivially-default? (:id u)))))))
+                                             (or (abi/scalar? u) (and (abi/class? u) (boolean (or (trivially-default? (:id u))
+                                                                                                  ;; (cpp-small-loud-1225: a deleted one is trivial for it)
+                                                                                                  (and (some #(let [f (sema/fnd %)] (and (empty? (:ps (:ty f))) (map? (:node f)) (:explicitlyDeleted (:node f)))) (:ctors (abi/cls (:id u))))
+                                                                                                       (not-any? #'sema/default-ctor-nontrivial? (#'sema/class-like-members (:id u))))))))))
+   ;; (cpp-small-loud-1225: GNU's older two, asked by code before C++11: a deleted one is trivial)
+   "__has_trivial_copy" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
+                                      (or (abi/ref? a) (abi/scalar? u) (and (abi/class? u) (not (sema/nontrivial-member? :copy (:id u)))))))
+   "__has_trivial_assign" (fn [_ [a]] (let [e (loop [t a] (if (abi/arr? t) (recur (:of t)) t)) u (abi/unq e)]
+                                        (and (not (:c e)) (or (abi/scalar? u) (and (abi/class? u) (not (sema/nontrivial-member? :assign (:id u))))))))
    "__is_trivially_copyable" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
                                            (or (abi/scalar? u) (and (abi/class? u) (sema/trivially-copyable? (:id u))))))
    "__is_trivial" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
@@ -1027,13 +1097,12 @@
    "__is_pod" (fn [_ [a]] (let [u (abi/unq (loop [t a] (if (abi/arr? t) (recur (:of t)) t)))]
                             (or (abi/scalar? u) (and (abi/class? u) (standard-layout? (:id u)) (default-usable? (:id u)) (sema/trivially-copyable? (:id u))
                                                      (trivially-default? (:id u))))))
-   "__is_literal_type" (fn [_ [a]] (let [u (abi/unq a)] (or (abi/scalar? u) (abi/ref? a) (abi/void? u) (and (abi/class? u) (sema/trivial-dtor? (:id u))))))
-   "__has_unique_object_representations" (fn [_ [a]] (let [u (abi/unq a)] (or (contains? abi/int-ranks (abi/bn u)) (abi/ptr? u) (abi/enum? u))))
-   "__reference_binds_to_temporary" (fn [_ _] false)
-   "__reference_constructs_from_temporary"
-   (fn [_ [t u]] (and (abi/ref? t) (not (abi/ref? u)) (or (= :rref (:k t)) (:c (:to t))) (= (abi/unq (:to t)) (abi/unq u))))
-   "__reference_converts_from_temporary"
-   (fn [_ [t u]] (and (abi/ref? t) (not (abi/ref? u)) (or (= :rref (:k t)) (:c (:to t))) (= (abi/unq (:to t)) (abi/unq u))))})
+   "__is_literal_type" (fn [_ [a]] (literal-type? a))
+   "__has_unique_object_representations" (fn [_ [a]] (some? (unique-bits a)))
+   ;; (cpp-small-loud-1225: by the initialization itself; a temporary only of the referred type before, `const int &` from a long false)
+   "__reference_binds_to_temporary" (fn [scope [t u]] (binds-temporary? scope t u))
+   "__reference_constructs_from_temporary" (fn [scope [t u]] (binds-temporary? scope t u))
+   "__reference_converts_from_temporary" (fn [scope [t u]] (binds-temporary? scope t u))})
 
 (defn- decay [t]
   (let [t (abi/non-ref t)]
@@ -3329,10 +3398,11 @@
 (defn- param-scope
   "The scope the type of the template `t`'s `i`th parameter is read in for an explicit specialization's argument: that of the arguments
   before it, `out`, when the type names their parameters (cpp-spec-key-1224: `template <class T, T V>`, `template <> int v<int, 3>()`
-  refused before), else nil, the specialization's own."
+  refused before), else the template's own (cpp-small-loud-1225: `template <> struct std::tuple_element<0, T>` outside std, whose size_t was
+  looked up at the specialization)."
   [t i out]
   (let [ps (subvec (vec (:params t)) 0 (min (long i) (count out))) p (nth (:params t) i nil) ws (when (string? (:qt p)) (set (re-seq #"[A-Za-z_]\w*" (:qt p))))]
-    (when (some #(contains? ws (:name %)) ps) (bind-scope (:scope t) ps (subvec (vec out) 0 (count ps)) nil))))
+    (if (some #(contains? ws (:name %)) ps) (bind-scope (:scope t) ps (subvec (vec out) 0 (count ps)) nil) (:scope t))))
 
 (defn- inherit-default
   "The parameter `p` (the `i`th of the declaration `to`) with the default argument of the `i`th of the declaration `from`;
@@ -4991,7 +5061,7 @@
                        p2s p1s))
     (every? #(contains? @b %) nd)))))
 
-(declare concept-of)
+(declare concept-of tc-args)
 
 ;; ---------------------------------------------------------------------------------------------
 ;; CP300 (a): constraints' normal forms and their partial ordering ([temp.constr.normal], [temp.constr.order]; clang's
@@ -5013,7 +5083,7 @@
         (let [c (tmpl (:id e))
               args (try (complete-args c (or (explicit-args c (sema/written-targs n (:name c)) scope) []))
                         (catch arbace.lang.ExceptionInfo _ nil))]
-          (when (and args (not-any? #(and (map? %) (contains? % :pack)) args)) [c args]))))))
+          (when args [c args]))))))
 
 (defn- normal-form
   "The normal form of the constraint expression `n` in `scope` ([temp.constr.normal]/1): [:and P Q], [:or P Q], or an atomic
@@ -5042,8 +5112,8 @@
                   :when (and (:tc p) (not (:tc-args p)) (not (:pack p)))
                   :let [c (concept-of t p)]
                   :when c]
-              (normal-form (bind-scope (:scope c) (:params c) [(:ty (first (sema/lookup ss (:name p))))] nil) (:expr c)
-                           (canonical [(:ty (first (sema/lookup ss (:name p))))]) 1))
+              (normal-form (bind-scope (:scope c) (:params c) (tc-args c (:ty (first (sema/lookup ss (:name p))))) nil) (:expr c)
+                           (canonical (tc-args c (:ty (first (sema/lookup ss (:name p)))))) 1))
         ;; (cpp-shared-ptr-1223: a constrained pack's fold, an atom of its own declaration as identity-constraints's: `g(Small auto... x)`
         ;; more constrained than `g(auto... x)`, ambiguous before)
         tcs (concat tcs (for [[i p] (map-indexed vector (:params t)) :when (and (:tc p) (:pack p))] [:atom [:pack-tc (:id t) i]]))
@@ -5056,11 +5126,12 @@
                           :when (and (:tc p) (:tc-args p) (:tc-forms p) (not (:pack p)))
                           :let [c (concept-of t p)
                                 T (when c (:ty (first (sema/lookup ss (:name p)))))
-                                as (when (and c T) (resolve-args ss (assoc c :params (vec (rest (:params c)))) (:tc-forms p) false))]
+                                all? (and c (:pack (first (:params c)))) ; (cpp-small-loud-1225: a concept of one pack, the whole of it)
+                                as (when (and c T) (if all? (tc-args c T ss (:tc-forms p)) (resolve-args ss (assoc c :params (vec (rest (:params c)))) (:tc-forms p) false)))]
                           :when as
                           ;; (cpp-headers-2-1224: a concept's own pack parameter given its arguments as one pack, `OneOf<int, char> T` of
                           ;; `template <class A, class... B> concept OneOf`, a crash before)
-                          :let [args (vec (cons T (if (some :pack (rest (:params c))) as (mapcat #(if (and (map? %) (contains? % :pack) (nil? (:k %))) (:pack %) [%]) as))))
+                          :let [args (if all? as (vec (cons T (if (some :pack (rest (:params c))) as (mapcat #(if (and (map? %) (contains? % :pack) (nil? (:k %))) (:pack %) [%]) as)))))
                                 ;; (the concept's defaulted parameters, three_way_comparable_with's _Cat = partial_ordering)
                                 args (try (or (complete-args c args) args) (catch arbace.lang.ExceptionInfo _ args))]
                           :when (= (count args) (count (:params c)))]
@@ -5071,24 +5142,41 @@
     (when (seq parts) (reduce (fn [a b] [:and a b]) parts))))
 
 (defn- clauses
-  "The clauses of the normal form `f`, sets of atoms: disjunctive for `sum` :or, conjunctive for :and; nil for more than 64 (cpp-slow-1225:
-  known before they are made, their number no less than a part's)."
+  "The clauses of the normal form `f`, a set of sets of atoms: disjunctive for `sum` :or, conjunctive for :and; nil for more than 1024, a
+  product's pairs counted before they are made (cpp-slow-1225). (cpp-small-loud-1225: 64 before, and equal ones counted: <ranges>'s
+  random_access_range is a conjunction of more atoms, so filter_view's _CachedPosition was ambiguous.)"
   [sum f]
-  (if (= :atom (first f)) [#{(second f)}]
+  (if (= :atom (first f)) #{#{(second f)}}
       (when-let [a (clauses sum (nth f 1))]
         (when-let [b (clauses sum (nth f 2))]
-          (if (= sum (first f))
-            (when (<= (+ (count a) (count b)) 64) (into a b))
-            (when (<= (* (count a) (count b)) 64) (vec (for [x a y b] (into x y)))))))))
+          (when (<= (if (= sum (first f)) (+ (count a) (count b)) (* (count a) (count b))) 1024)
+            (if (= sum (first f)) (into a b) (set (for [x a y b] (into x y)))))))))
+
+(defn- holds?
+  "Whether the normal form `f` holds when the atoms do that `atom?` says."
+  [f atom?]
+  (case (first f)
+    :atom (boolean (atom? (second f)))
+    :and (and (holds? (nth f 1) atom?) (holds? (nth f 2) atom?))
+    :or (or (holds? (nth f 1) atom?) (holds? (nth f 2) atom?))))
 
 (defn- subsumes?
   "[temp.constr.order]/1: P subsumes Q when every disjunctive clause of P's disjunctive normal form subsumes every
   conjunctive clause of Q's conjunctive normal form, a clause subsuming another when an atom of the one is identical to
-  one of the other (clang's subsumes; a form of more than 64 clauses is not ordered)."
+  one of the other. (cpp-small-loud-1225: that is, P holds for no choice of atoms for which Q does not, no `not` in either, so the clauses of one
+  of the two forms are enough: P does not hold when the atoms of a conjunctive clause of Q alone do not. :unknown when neither has at
+  most 1024 clauses.)"
   [P Q]
-  (let [dp (clauses :or P) cq (when dp (clauses :and Q))]
-    (and dp cq
-         (every? (fn [pi] (every? (fn [qj] (some #(contains? qj %) pi)) cq)) dp))))
+  (if-let [cq (clauses :and Q)]
+    (every? (fn [qj] (not (holds? P #(not (contains? qj %))))) cq)
+    (if-let [dp (clauses :or P)]
+      (every? (fn [pi] (holds? Q #(contains? pi %))) dp)
+      :unknown)))
+
+(defn- stricter?
+  "P at least as constrained as Q and not the reverse, [temp.constr.order]/2; not when either is not known."
+  [P Q]
+  (and (true? (subsumes? P Q)) (false? (subsumes? Q P))))
 
 (defn more-constrained-fn?
   "[temp.func.order]/6.2.2, [temp.constr.order]/2: the function template tid1's associated constraints subsume tid2's
@@ -5101,7 +5189,7 @@
       (or (= ::unknown p) (= ::unknown q)) false
       (nil? p) false
       (nil? q) true
-      :else (and (subsumes? p q) (not (subsumes? q p))))))
+      :else (stricter? p q))))
 
 (declare constraint-scope)
 
@@ -5113,7 +5201,7 @@
   (cond (nil? a) false
         (nil? b) true
         :else (when-let [cs (first (constraint-scope scope nil))]
-                (let [p (normal-form cs a nil 0) q (normal-form cs b nil 0)] (and (subsumes? p q) (not (subsumes? q p)))))))
+                (let [p (normal-form cs a nil 0) q (normal-form cs b nil 0)] (stricter? p q)))))
 
 (defn more-specialized-fn?
   "getMoreSpecialized for a call with `n` arguments: tid1 at least as specialized as tid2 and not the reverse."
@@ -5497,7 +5585,7 @@
                   :let [c (concept-of pt p)]
                   :when c
                   :let [ty (:ty (first (sema/lookup ss (:name p))))]]
-              (normal-form (bind-scope (:scope c) (:params c) [ty] nil) (:expr c) (canonical [ty]) 1))
+              (normal-form (bind-scope (:scope c) (:params c) (tc-args c ty) nil) (:expr c) (canonical (tc-args c ty)) 1))
         rc (when-let [x (:constraint pt)] (normal-form ss x nil 0))
         parts (remove nil? (concat tcs [rc]))]
     (when (seq parts) (reduce (fn [a b] [:and a b]) parts))))
@@ -5514,7 +5602,7 @@
                     (:pack p) [:atom [:pack-tc (:id pt) i]]
                     :else (let [c (or (concept-of pt p) (throw (ex-info "codegen: no concept" {:codegen/refused :template})))
                                 ty (:ty (first (sema/lookup ss (:name p))))]
-                            (normal-form (bind-scope (:scope c) (:params c) [ty] nil) (:expr c) (canonical [ty]) 1))))
+                            (normal-form (bind-scope (:scope c) (:params c) (tc-args c ty) nil) (:expr c) (canonical (tc-args c ty)) 1))))
         rc (when-let [x (:constraint pt)] (normal-form ss x nil 0))
         parts (remove nil? (concat tcs [rc]))]
     (when (seq parts) (reduce (fn [a b] [:and a b]) parts))))
@@ -5569,7 +5657,7 @@
               qc (try (identity-constraints {:id (:id t) :scope (:scope t) :params (:params t) :constraint (:class-constraint t)})
                       (catch arbace.lang.ExceptionInfo _ ::unknown))]
           (when (and (not= ::unknown pc) (not= ::unknown qc)
-                     (not (and pc (or (nil? qc) (and (subsumes? pc qc) (not (subsumes? qc pc)))))))
+                     (not (and pc (or (nil? qc) (stricter? pc qc)))))
             ;; (at its name, as GCC: the class-head, not the template-head)
             (let [at (let [l (:loc n) l (if (:expansionLoc l) (:expansionLoc l) l)] (if (:offset l) {:range {:begin l}} n))]
               (h (ex-info (str "codegen: partial specialization of '" (:name t) "' does not specialize any template arguments and is not more constrained than the primary template")
@@ -5731,7 +5819,7 @@
       (or (= ::unknown p) (= ::unknown q)) false
       (nil? p) false
       (nil? q) true
-      :else (and (subsumes? p q) (not (subsumes? q p))))))
+      :else (stricter? p q))))
 
 (defn- cx-ordering-texpr-mismatch?
   "Queue 500 (the checker): in partial ordering ([temp.spec.partial.order], [temp.deduct.partial]), the arguments `ps` of the
@@ -5773,7 +5861,7 @@
   err_template_recursion_depth_exceeded)."
   0)
 
-(declare instantiate-class* select-instance! incomplete-instance! lazy-instance! cx-lazy-instance! drop-layouts!)
+(declare instantiate-class* class-constraints-check! select-instance! incomplete-instance! lazy-instance! cx-lazy-instance! drop-layouts!)
 
 (def ^:dynamic *inst-stack*
   "cpp-rt-own4: the class templates whose specializations are being instantiated, outermost first (a vector of ids)."
@@ -5819,6 +5907,10 @@
   host's thread), so the outermost one turns a StackOverflowError under it into the same refusal, a diagnostic, not a
   crash."
   [tid args]
+  ;; (cpp-small-loud-1225, the code generator: a class template's constraints, [temp.names]/7, where the answer is a value the program sees, in a
+  ;; requirement and in a function template's signature: `requires { typename D<T>; }` had been true, and f(D<T> *) chosen, for a T that D refuses)
+  (when (and (or sema/*in-requirement* sema/*asker-fn*) (not (sema/checking?)) (not (get-in @*tmpls* [tid :insts args])))
+    (class-constraints-check! (tmpl tid) args))
   (if (pos? (long *inst-depth*))
     (instantiate-class* tid args)
     (let [trig (when (and (sema/checking?) sema/*cx-depth-trigger*) (or sema/*cx-inst-trigger* (some-> sema/*at* deref)))]
@@ -5863,13 +5955,16 @@
           ex (when (sema/checking?) (atom []))
           ;; (a variable template's too, its requires-clause its :constraint: concepts/var-templ1.C)
           rc (or (:class-constraint t) (when (= :var (:tk t)) (:constraint t)))
+          ;; (as its first declaration names its parameters: a definition outside the class names them and the class's own its own way)
+          t (if-let [ps (:decl-params t)] (assoc t :params ps :scope (or (:decl-scope t) (:scope t))) t)
           ok (try (let [ps (bind-scope (:scope t) (:params t) args nil)]
                     (binding [sema/*constraint-doubt* d sema/*no-user* false sema/*cutoff* Long/MAX_VALUE sema/*cx-constraint-explain* ex
                               sema/*cx-constraint-of* (str (:name t))]
                       (and (type-constraints-satisfied? t args ps)
                            (or (nil? rc) (sema/constraint-satisfied? ps rc)))))
                   (catch arbace.lang.ExceptionInfo _ (reset! d true) true))]
-      (when (and (not ok) (not @d))
+      ;; (the code generator's no is a no in a question, as a function template's; elsewhere a doubt refuses no program)
+      (when (and (not ok) (or (not @d) (and (not (sema/checking?)) (or sema/*in-requirement* sema/*asker-fn*))))
         (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "'")
                         (cond-> {:codegen/refused :template :cx/sure-drop true}
                           ;; (cpp-tpl2: the atoms' errors, GCC's explanations, arbace.repr.cpp.diag's handler)
@@ -7054,6 +7149,16 @@
           e (first (filter #(and (= :tmpl (:e %)) (= :concept (:tk %))) es))]
       (when e (tmpl (:id e))))))
 
+(defn- tc-args
+  "cpp-small-loud-1225: the arguments of the concept `c` in the constraint that a type-constraint `C T` or `C<A...> T` (`forms` its arguments,
+  resolved in `scope`) introduces, C<T, A...>, `ty` the parameter's: one pack for a concept of a pack, `template <class... A> concept C`:
+  <ranges>'s __can_iota_view, bound to T itself before and never satisfied."
+  ([c ty] (if (:pack (first (:params c))) [{:pack [ty]}] [ty]))
+  ([c ty scope forms]
+   (if (:pack (first (:params c)))
+     [{:pack (into [ty] (:pack (first (resolve-args scope c forms true))))}]
+     (into [ty] (resolve-args scope (assoc c :params (vec (rest (:params c)))) forms true)))))
+
 (declare constraint-scope)
 
 (defn- with-constraint
@@ -7179,24 +7284,22 @@
               ;; cpp2a/concepts-pr78752-2.C's `Same<int> auto... ints` called with "")
               (and (:tc p) (:pack p) (:tc-args p) (:tc-forms p) (map? a) (vector? (:pack a)) (not (dependent? (:pack a))))
               (if-let [c (concept-of t p)]
-                (let [rest-args (try (resolve-args scope (assoc c :params (vec (rest (:params c)))) (:tc-forms p) true)
-                                     (catch arbace.lang.ExceptionInfo _ (sema/doubt!) ::unresolved))]
-                  (if (or (= ::unresolved rest-args) (:pack (first (:params c))))
+                (let [as (try (mapv #(tc-args c % scope (:tc-forms p)) (:pack a)) (catch arbace.lang.ExceptionInfo _ (sema/doubt!) ::unresolved))]
+                  (if (= ::unresolved as)
                     (or (sema/checking?) (fail :template "a constrained pack's type-constraint " (:name c) ", its arguments"))
-                    (every? #(concept-satisfied? c (into [%] rest-args)) (:pack a))))
+                    (every? #(concept-satisfied? c %) as)))
                 true)
               (or (not (:tc p)) (:pack p)) true
               ;; (C<A...> T: C<T, A...>, the arguments resolved where the parameters are bound, cpp-s2: std::tuple's
               ;; `template<__eligible_tuple_like<tuple> _UTuple>`; arguments the text does not show: not checked, as before)
               (:tc-args p) (if-let [c (when (:tc-forms p) (concept-of t p))]
-                             (let [rest-args (try (resolve-args scope (assoc c :params (vec (rest (:params c)))) (:tc-forms p) true)
-                                                  (catch arbace.lang.ExceptionInfo _ (sema/doubt!) ::unresolved))]
-                               (if (= ::unresolved rest-args) false (concept-satisfied? c (into [a] rest-args))))
+                             (let [as (try (tc-args c a scope (:tc-forms p)) (catch arbace.lang.ExceptionInfo _ (sema/doubt!) ::unresolved))]
+                               (if (= ::unresolved as) false (concept-satisfied? c as)))
                              true)
               ;; (cpp-s8: a concept of more parameters whose further arguments the parameter's text did not give: not
               ;; checked, as above, rather than bound short -- an IndexOutOfBounds, a crash of the analysis)
               :else (if-let [c (concept-of t p)]
-                      (if (> (count (remove :pack (:params c))) 1) (do (sema/doubt!) true) (concept-satisfied? c [a]))
+                      (if (> (count (remove :pack (:params c))) 1) (do (sema/doubt!) true) (concept-satisfied? c (tc-args c a)))
                       true)))
           (map vector (:params t) args))))
 
@@ -9851,7 +9954,7 @@
           (let [news (tparams n)]
             (upd-tmpl! tid update :params (fn [ps] (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))))))
         (do (swap! *tmpls* assoc tid {:id tid :tk :class :name (:name n) :scope scope :path (:path scope) :params (cx-expand-pexp scope (tparams n))
-                                      :class-constraint (:requiresClause n) :head-text (heads-text n)
+                                      :class-constraint (:requiresClause n) :decl-params (cx-expand-pexp scope (tparams n)) :head-text (heads-text n)
                                       ;; (cpp-read-tail3, the checker: a template the main file declares, incomplete-instance!'s :cx-waiting;
                                       ;; cpp-sema-inst's :main-decl the same fact, kept for its rule, cpp-int3)
                                       :cx-main (and (sema/checking?) (not (sema/header-node? n)))
@@ -11594,7 +11697,8 @@
                                               (cond v true @d (do (reset! u true) false) :else false))))]
                       ;; (cpp-guides-1225: the class template's constraint is the implicit guides' alone, [over.match.class.deduct]/1.1.3; a
                       ;; guide written has its own. Asked of it, whose scope has none of the class's parameters, it was unsure and the
-                      ;; guide dropped: the constructor's type taken, 4 bytes for 8, <ranges>'s transform_view none)
+                      ;; guide dropped: the constructor's type taken, 4 bytes for 8, <ranges>'s transform_view none; cpp-small-loud-1225: the class its result
+                      ;; names is asked its constraint there)
                       (when (and (guide-type-constraints? g cs a u) (or (= :user (:kind g)) (ok (:class-constraint (tmpl (:ctid g))))) (ok (:constraint g)) (ok-t (:trailing g)))
                         (let [;; (and a decltype of its types that fails with the arguments bound, a substitution's failure as a function template's)
                               failed (when-not (sema/checking?) (atom false))
