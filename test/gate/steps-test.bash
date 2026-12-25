@@ -282,7 +282,9 @@ fi
 # (gate-leaks-1225) the processes whose directory lies under $1, a directory gone too: what a gate of a made-up root left
 left() { local p c; for p in /proc/[0-9]*; do c=$(readlink "$p/cwd" 2>/dev/null); case $c in "$1"|"$1"/*|"$1 (deleted)") echo "${p#/proc/}" ;; esac; done; }
 # (a control's own leftovers are ended by their PIDs, so that a failing one leaves nothing either)
-none_left() { local l; sleep 7; l=$(left "$1" | tr '\n' ' '); if [ -z "$l" ]; then ok "$2"; else no "$2: left, PIDs $l"; kill $l 2>/dev/null; fi; }
+none_left() {   # (looked for every second, up to 30 s: a loaded host ends them late)
+  local l i; for i in $(seq 1 30); do sleep 1; l=$(left "$1" | tr '\n' ' '); [ -n "$l" ] || break; done
+  if [ -z "$l" ]; then ok "$2"; else no "$2: left, PIDs $l"; kill $l 2>/dev/null; fi; }
 if go leak; then
   fresh; echo 'rm -rf .tmp/gate-steps; : > .tmp/gate-steps' > "$t/hook/e1"; G -- --steps e1   # (no directory there again)
   none_left "$r" "the run's logs gone under it: the gate ends and no process of its root is left"

@@ -741,7 +741,7 @@ run_chain() {  # run_chain PHASE CHAIN: its steps one after the other (after its
   q=($(chain_steps "$1" "$2"))
   [ ${#q[@]} -gt 0 ] || return 0
   if [ "${after[${q[0]}]}" != - ]; then
-    while [ ! -f "$logs/${after[${q[0]}]}.done" ]; do [ -d "$logs" ] || return 1; sleep 5; done
+    while [ ! -f "$logs/${after[${q[0]}]}.done" ]; do { [ -d "$logs" ] && kill -0 "$$" 2>/dev/null; } || return 1; sleep 5; done
   fi
   run_queue "$1.$2" "${q[@]}"
 }
