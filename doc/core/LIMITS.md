@@ -202,7 +202,7 @@ known.edn is test/core/clojure/cdiff/known.edn, 15 rows of 9 ids; the ninth, `li
 | Haskell | `proc` (Arrows); a required type argument, `f :: forall a -> ..` (RequiredTypeArguments) | refused by name | none | none | built |
 | Haskell | `ApplicativeDo`: a `do` block whose statements GHC would rearrange into `<*>` and `join` | refused by name | none | none | built |
 | Haskell | `HasField` as a constraint a program writes, `getField @"x" r`; an own instance of it (`r.x`, `(.x)` run) | refused: "no interface for GHC.Records" | none | none | built |
-| Haskell | the patterns `:<|`, `:|>` and `Empty` of `Data.Sequence`: the recorded interface has no signature for them | refused: "no constructor type for .. `:<|`" | none | none | built |
+| Haskell | the patterns `:<|` and `:|>` of `Data.Sequence`: the recorded interface has no signature for them | refused: "no constructor type for .. `:<|`" | none | none | built |
 | Haskell | `hsi run`: what a program writes to stdout beside what it writes to stderr (`hSetBuffering stdout LineBuffering`, `hFlush`) | other: stdout is written when the program ends or 64 KiB are full (the command's own buffer) | none | none | built |
 | Haskell | a tuple (or another pattern) whose components are mutually recursive functions, bound in a `let`: `let (m, k) = (\n -> .. k .., \n -> .. m ..) in m 5` | stops: "jump to pat_6 with 0 arguments, 1 expected" | none | none | built |
 | Haskell | `(p, q) = (\x -> x + 1, show)` under NoMonomorphismRestriction (GHC-39999); `(z +, z)`, a section without its parentheses (GHC-95880); `h x = c ([x], 3 :: Int)` without a signature, with instances `C [a]` and the overlapping `C [Int]` (GHC-43085) | **unchecked**: taken where GHC refuses them | none | none | built |
