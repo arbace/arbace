@@ -1019,6 +1019,10 @@ options stay below as they were put.
   condition or _Generic chooses, whose other arm leaves nothing; a volatile structure assigned is not read again, its value what was assigned.
   In any call, held or not, a structure right of an argument with an effect is read at the call, after every argument (cgo's and c2r's
   struct-late?; the fault struct-turn reads it in its own turn).
+  A complex or a vector argument is read in its own turn: where cgo passes one through ci (a call through a pointer), its bytes are copied when
+  a write or a call stands left of it (the fault value-turn; ci-run/arg-variadic.c). A call with a complex value, a vector or a structure
+  among its variadic arguments is machine code in cgo, whatever its order: the value's C type is not known there, which va-marked asks for
+  the argument's alignment.
   Controls: C2R_FAULT `part-element`, `part-arm`, `arm-both`. An unmarked store beside a call in its place binds the place first
   where the value reads what the call may change (`late-read?`). Controls: `store-mark` (cgo_faults and c2r_faults,
   ci-run/assign-order.c), the store raised unmarked in the source's order. cstruct-order.c holds the marks of six stores
