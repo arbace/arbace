@@ -6319,7 +6319,7 @@
                                     (if one (check-init one) (do (check-init (apply list 'init els)) nil)))
                                _ (when (and one r1) (.put rs one r1))
                                _ (list-conv! t (apply list 'init els) rs)
-                               _ (when cx? (constexpr-walk! t (apply list 'init els) rs))]
+                               _ (when cx? (constexpr-walk! t (apply list 'init els) rs false))]
                            (when (vla? t) (err! "compound literal has variable size"))
                            ;; queue 884 (after-tag 271, g-complit.c): a compound literal in a block is automatic, its flexible array
                            ;; member given an initializer refused as an object's is (gcc 15.2's run)
@@ -6810,39 +6810,207 @@
         hi (.shiftLeft java.math.BigInteger/ONE (if sg (dec b) b))]
     (and (>= v lo) (< v hi))))
 
-(defn- constexpr-bad-op
-  "c-words-roads-2-1224: the first operation of a constexpr object's initializer form e, through its arithmetic alone, that gcc
-  15.2 refuses though ci's fold takes it (main's runs, -std=c23): [:overflow F] a signed +, -, * or / whose exact value its type
-  cannot hold (`2147483647 + 1`, which wrapped: gcc's \"'constexpr' integer initializer is not an integer constant expression\"),
-  [:not-constant F] a division by 0 (`1 / 0`, which faulted at run time) or a negative shift count (`1 << -1`): gcc's
-  \"initializer element is not constant\"; nil else. A shift past the width and a left shift of a negative value stay taken, as
-  gcc's (a warning alone). CI_WORDS_MUTANT=cxops: nil."
-  [e]
-  (when-not (= "cxops" (System/getenv "CI_WORDS_MUTANT"))
-    (letfn [(val [x] (let [w (if (number? x) x (:v (res-of x)))] (when (integer? w) w)))
-            (walk [f d]
-              (when (and (seq? f) (< (long d) 64) (#{'+ '- '* '/ '% '<< '>> 'conv 'bit-and 'bit-or 'bit-xor 'bit-not} (first f)))
-                (if (= 'conv (first f))
-                  (walk (nth f 2 nil) (inc (long d))) ; a cast's operand, never its type
-                  (or (some #(walk % (inc (long d))) (rest f))
-                      (when (= 3 (count f))
-                        (let [[h a b] f va (val a) vb (val b) t (unq (:t (res-of f)))]
-                          (cond
-                            (and (#{'/ '%} h) (int-type? t) vb (zero? vb)) [:not-constant f]
-                            (and (#{'<< '>>} h) vb (neg? vb)) [:not-constant f]
-                            (and (#{'+ '- '*} h) (int-type? t) (not (bool-type? t)) (second (int-bits t)) va vb
-                                 (not (int-fits? (case h + (+' va vb) - (-' va vb) * (*' va vb)) t)))
-                            [:overflow f]
-                            ;; the least value by -1, its quotient past the type (gcc 15.2 refuses the remainder with the same words)
-                            (and (#{'/ '%} h) (int-type? t) (second (int-bits t)) va (= -1 vb) (not (int-fits? (-' va) t)))
-                            [:overflow f])))))))]
-      (walk e 0))))
+(defn- constexpr-status
+  "What gcc 15.2 makes of the form f inside a constexpr object's initializer (c-words-roads-2-1224, c-constexpr-ops-2-1225: its
+  runs at -std=c23, doc/c/SPEC.md's \"A constexpr object's arithmetic\"): {:r its checker's result, :v its value, an integer known}
+  and the marks an enclosing operation passes on, drops or turns into another:
+  :err   evaluated, no constant: a division by 0, a negative shift count, a comma, a compound literal of no constexpr
+  :ov    a signed operation's value past its type, folded where it is written
+  :late  a constant gcc leaves to its later folding (a shift past the type, an overflow under a comparison, `&&`, `||` or in
+         the chosen arm of ?:): no overflow counts in what is computed from it, and no element of a brace list may be one;
+         :shift and :truth name the two whose sign or complement is :soft
+  :hard  never an integer constant expression, in an operand that isn't evaluated either: an operation on a floating value or
+         an address, a comparison of null pointers, an array's element
+  :soft  the same of a `!` over an overflow or a floating value, dropped where the value is a condition; :uneval: :hard where it
+         isn't evaluated; :narrow, of an :err: gcc may drop it under a comparison."
+  [f ^long d]
+  (let [int-t? (fn [r] (int-type? (unq (:t r))))
+        flo? (fn [r] (let [t (unq (:t r))] (or (float-type? t) (complex-type? t))))
+        rf (delay (res-of f))
+        fin (fn [r v m] (merge {:r r :v (let [w (if (some? v) v (:v r))] (when (and (integer? w) (int-t? r)) (if (some? v) (wrap v (unq (:t r))) w)))}
+                               (if (flo? r) (dissoc m :late :shift :truth) m)))
+        leaf (fn [] (fin @rf nil nil))
+        sub (fn [x] (constexpr-status x (inc d)))
+        skipped (fn [s] (when (or (:hard s) (:uneval s)) {:hard true}))
+        truth (fn [s] (if (some? (:v s)) (not (zero? (:v s))) (const-truth (:r s))))
+        ;; whether gcc may decide a comparison of a with b without a, by its unsigned type (0u > X, X <= 4294967295u): on the safe
+        ;; side, a's :err is let through
+        edge? (fn [a b]
+                (when (and (int-t? (:r a)) (int-t? (:r b)))
+                  (let [t (unq (:t (quietly #(binary '+ (:r a) (:r b)))))]
+                    (when-not (second (int-bits t)) (or (nil? (:v b)) (contains? #{0 (wrap -1 t)} (wrap (:v b) t)))))))
+        ;; one binary operation of two evaluated operands
+        op2 (fn [h a b r]
+              (let [t (unq (:t r)) ints (and (int-t? r) (int-t? (:r a)) (int-t? (:r b)))
+                    late (or (:late a) (:late b))
+                    hard (or (:hard a) (:hard b) (:soft a) (:soft b))
+                    m (cond-> {} (or (:err a) (:err b)) (assoc :err true) hard (assoc :hard true))
+                    cmp? (contains? '#{< <= > >= == !=} h)
+                    ca (when (and ints (not cmp?)) (some-> (:v a) (wrap t))) va (:v a) vb (:v b)]
+                (cond
+                  cmp? (fin r nil (cond-> (if (or (and (:err a) (or (:narrow a) (edge? a b))) (and (:err b) (or (:narrow b) (edge? b a))))
+                                            (-> (dissoc m :err) (assoc :late true))
+                                            m)
+                                    (not (and (int-t? (:r a)) (int-t? (:r b)))) (assoc :hard true)
+                                    (or late (:ov a) (:ov b)) (assoc :late true)
+                                    (or (:ov a) (:ov b)) (assoc :truth true)))
+                  (not ints) (fin r nil (cond-> (assoc m :hard true) (or (:ov a) (:ov b)) (assoc :ov true)))
+                  (contains? '#{<< >>} h)
+                  (let [[bits sg] (int-bits t) bits (long bits) i31 2147483648
+                        ;; gcc takes an int's or a shorter value's unsigned count as an int
+                        vb (if (and vb (<= bits 32) (= [32 false] (int-bits (unq (:t (:r b)))))) (wrap vb t-int) vb)
+                        ov (and (not late) (or (:ov a) (:ov b))) shift (if late {:late true} {:late true :shift true})]
+                    (cond
+                      (or (nil? va) (nil? vb)) (fin r nil (cond-> m ov (assoc :ov true) late (assoc :late true)))
+                      ;; a negative count: gcc folds 0 by any, 1 and -1 to the right, no other; one past an int's range it leaves be
+                      (or (neg? vb) (>= vb i31))
+                      (cond (or (zero? va) (and (= h '>>) (contains? #{1 -1} va))) (fin r (if (= -1 va) -1 0) (merge m shift))
+                            (or (< vb (- i31)) (>= vb i31) (and (= h '>>) (= vb (- i31)) sg (not (int-fits? (dec' va) t)))) (assoc (fin r nil (merge m shift)) :v nil)
+                            :else (fin r nil (assoc m :err true)))
+                      :else
+                      (let [past (>= vb bits)
+                            x (cond (not past) (if (= h '<<) (.shiftLeft (biginteger va) (int vb)) (.shiftRight (biginteger va) (int vb)))
+                                    (and (= h '>>) (neg? va)) -1
+                                    :else 0)
+                            left (or past late (and (= h '<<) sg (or (neg? va) (not (int-fits? x t)))))]
+                        (fin r x (cond ov (assoc m :ov true) left (merge m shift) :else m)))))
+                  (and (contains? '#{/ %} h) vb (zero? (wrap vb t))) (fin r nil (assoc m :err true))
+                  :else
+                  (let [cb (some-> vb (wrap t))
+                        x (when (and ca cb)
+                            (case h + (+' ca cb) - (-' ca cb) * (*' ca cb)
+                                    / (quot ca cb) % (if (and (= -1 cb) (not (int-fits? (-' ca) t))) (-' ca) (rem ca cb))
+                                    bit-and (.and (biginteger ca) (biginteger cb)) bit-or (.or (biginteger ca) (biginteger cb))
+                                    bit-xor (.xor (biginteger ca) (biginteger cb)) nil))
+                        x (when x (if (and (= h '/) (= -1 cb)) (-' ca) x))
+                        over (and x (not (bool-type? t)) (second (int-bits t)) (not (int-fits? x t)))]
+                    (fin r (if (and over (= h '%)) 0 x)
+                         (cond late (assoc m :late true)
+                               (or over (:ov a) (:ov b)) (assoc m :ov true)
+                               :else m))))))
+        op1 (fn [h a r]
+              (let [t (unq (:t r)) v (:v a) neg (= h '-)
+                    m (cond-> (select-keys a [:err :hard :ov]) (:soft a) (assoc :hard true) (not (int-t? (:r a))) (assoc :hard true))
+                    x (when (and v (int-t? r)) (let [v (wrap v t)] (case h + v - (-' v) (.not (biginteger v)))))]
+                (cond
+                  (and (:late a) (not (:shift a)) (not (:truth a))) (fin r x (assoc m :late true))
+                  (and x neg (second (int-bits t)) (not (int-fits? x t))) (fin r x (assoc m :ov true))
+                  (or (:shift a) (:truth a)) (fin r x (assoc m :soft true :uneval true))
+                  :else (fin r x m))))]
+    (cond
+      (or (string? f) (= :array (:k (unq (:t @rf))))) (assoc (leaf) :hard true)
+      (or (not (seq? f)) (not (symbol? (first f))) (>= d 64)) (leaf)
+      :else
+      (let [h (first f) args (rest f) n (count args) r @rf hn (name h)]
+        (case h
+          c/expr (sub (first args))
+          (+ - * / % bit-and bit-or bit-xor << >> < <= > >= == !=)
+          (if (= 1 n)
+            (op1 h (sub (first args)) r)
+            (loop [a (sub (first args)) xs (next args)]
+              (if xs
+                (let [b (sub (first xs))]
+                  (recur (op2 h a b (if (next xs) (quietly #(binary h (:r a) (:r b))) r)) (next xs)))
+                a)))
+          bit-not (op1 h (sub (first args)) r)
+          not (let [a (sub (first args)) c (truth a)
+                    ptr (contains? #{:ptr :nullptr} (:k (unq (:t (:r a)))))]
+                (fin r (when (some? c) (if c 0 1))
+                     (cond-> (select-keys a (if (int-t? (:r a)) [:err :hard :late] [:err :late]))
+                       (or (:ov a) (:soft a) (and (:hard a) (not (int-t? (:r a)))) (not (or ptr (int-t? (:r a))))) (assoc :soft true :uneval true))))
+          (and or)
+          (loop [xs (seq args) m {} known true v nil] ; v: the truth so far, known while the operands are evaluated
+            (if-not xs
+              (fin r (when (some? v) (if v 1 0)) (cond-> m (:err m) (assoc :narrow true)))
+              (let [a (sub (first xs))
+                    null? (fn [xs a] (and (not (identical? xs args)) (contains? #{:nullptr :ptr} (:k (unq (:t (:r a)))))))] ; `0 || nullptr`
+                (if (or (not known) (and (some? v) (= v (= h 'or))))
+                  (recur (next xs) (merge m (skipped a) (when (or (flo? (:r a)) (null? xs a)) {:hard true})) known v)
+                  (let [c (truth a)]
+                    (recur (next xs)
+                           (cond-> (merge m (select-keys a [:err :hard :late]))
+                             (or (:ov a) (:soft a)) (assoc :late true)
+                             (and (:soft a) (not (identical? xs args))) (assoc :hard true) ; (`0 || !O`: the last operand itself)
+                             (and (:ov a) (not (identical? xs args))) (assoc :truth true)
+                             (or (flo? (:r a)) (null? xs a)) (assoc :hard true))
+                           (some? c) c))))))
+          ? (let [c (sub (first args)) cv (truth c)
+                  m (cond-> (select-keys c [:err :hard :late]) (:soft c) (assoc :late true) (flo? (:r c)) (assoc :hard true))
+                  arm (fn [a] (cond-> (select-keys a [:err :hard :late :uneval])
+                                (:ov a) (assoc (if (or (flo? r) (flo? (:r c))) :ov :late) true)
+                                (:soft a) (assoc :hard true)))
+                  [a b] (if (= 3 n) (map sub (rest args)) [c (sub (second args))])]
+              (cond (nil? cv) (fin r nil (merge m (skipped a) (skipped b)))
+                    cv (fin r (:v a) (merge m (arm a) (skipped b)))
+                    :else (fin r (:v b) (merge m (arm b) (when (= 3 n) (skipped a))))))
+          conv (let [x (second args) a (sub x) t (unq (:t r)) it (int-type? t) m (select-keys a [:err :hard :ov :late :shift :truth :soft :uneval])]
+                 (cond
+                   (and it (int-t? (:r a)))
+                   (fin r (:v a) (cond-> m
+                                   (and (bool-type? t) (:ov a)) (-> (dissoc :ov) (assoc :late true :truth true))
+                                   (and (:err a) (< (long (first (int-bits t))) (long (first (int-bits (unq (:t (:r a)))))))) (assoc :narrow true)))
+                   ;; a floating value's own literal or object is one operand an integer constant expression may cast
+                   (and it (flo? (:r a)))
+                   (let [w (:v (:r a)) w (when (float? w) (double w))]
+                     (fin r nil (cond-> m
+                                  (or (:fixov r) (and w (or (Double/isNaN w) (Double/isInfinite w)))) (assoc :ov true)
+                                  (or (and (seq? x) (symbol? (first x)) (not (contains? '#{lit imaginary compound-lit c/id} (first x)))
+                                           (not (str/starts-with? (name (first x)) ".-")))
+                                      (and (number? x) (or (neg? x) (= "-0.0" (str x))))) ; (- 1.5), as the reader has it
+                                  (assoc :hard true))))
+                   (or it (float-type? t) (complex-type? t)) (fin r nil (assoc m :hard true))
+                   :else (fin r nil m)))
+          comma (fin r nil {:err true})
+          compound-lit (cond (not (scalar-type? (unq (:t r)))) (leaf)
+                             (not (:constexpr (meta f))) (assoc (leaf) :err true :uneval true)
+                             (and (= 2 n) (int-t? r) (not (and (seq? (second args)) (= 'init (first (second args)))))) (fin r (:v (sub (second args))) nil)
+                             :else (leaf))
+          ;; a statement expression is its one expression; with a declaration or a statement before it, no constant
+          stmt-expr (let [x (first args) l? (and (seq? x) (= 'let (first x)))
+                          x (if (and l? (= 3 (count x)) (every? #(and (seq? %) (= 'c/static-assert (first %))) (second x))) (nth x 2) x)
+                          a (when (and (= 1 n) (not (and (seq? x) (= 'let (first x))))) (sub x))]
+                      (fin r (:v a) (cond-> {:late true :uneval true} (or (nil? a) (:err a)) (assoc :err true))))
+          generic (let [c (volatile! nil)]
+                    (binding [*chosen* c] (quietly #(generic-select f)))
+                    (if-let [a @c] (sub (second a)) (leaf)))
+          aget (assoc (leaf) :hard true)
+          addr (assoc (leaf) :hard true)
+          arbace.core/deref (let [x (first args)] (if (and (seq? x) (= 'addr (first x))) (sub (second x)) (assoc (leaf) :hard true)))
+          (cond
+            (= hn "__builtin_choose_expr") (let [k (:v (sub (first args)))] (if (and k (= 3 n)) (sub (nth args (if (zero? k) 2 1))) (leaf)))
+            (#{"__builtin_constant_p" "__builtin_classify_type" "__builtin_types_compatible_p" "__builtin_has_attribute"} hn) (leaf) ; not evaluated
+            (and (str/starts-with? hn "__builtin_") (int-t? r))
+            (let [as (map #(when (int-type? (unq (:t (res-of %)))) (sub %)) args) ov (some :ov as)]
+              (fin r nil (cond-> {}
+                           (or (some :err as) (and ov (re-matches #"__builtin_(?:popcount|parity|ffs|clz|ctz|clrsb|bswap)(?:l|ll|16|32|64|128)?" hn)))
+                           (assoc :err true :narrow true)
+                           (and ov (re-matches #"__builtin_(?:expect|abs|labs|llabs)" hn)) (assoc :ov true))))
+            :else (leaf)))))))
+
+(defn- constexpr-fault
+  "gcc's message for the scalar element e (in a brace list, listed?) of a constexpr object's initializer whose type is dt, by
+  constexpr-status st; nil for none."
+  [ut e st listed?]
+  (let [int? (int-type? ut)]
+    (cond
+      (and int? (seq? e) (= 'compound-lit (first e)) (:err st)) "'constexpr' integer initializer is not an integer constant expression"
+      (:err st) "initializer element is not constant"
+      (and int? (or (:ov st) (:hard st) (:soft st) (and listed? (:late st))))
+      "'constexpr' integer initializer is not an integer constant expression"
+      (and (or (float-type? ut) (complex-type? ut)) (or (:ov st) (and listed? (:late st))))
+      "'constexpr' initializer is not an arithmetic constant expression")))
 
 (defn- constexpr-scalar!
   "c-tails: c-typeck.cc's check_constexpr_init (and digest_init's constant checks) for one scalar element `e` (its result `r`,
-  nil when unknown) of a constexpr object's initializer whose type is `dt`."
-  [dt e r]
+  nil when unknown) of a constexpr object's initializer whose type is `dt`; listed?: of a brace list. CI_WORDS_MUTANT=cxops:
+  its arithmetic unjudged."
+  [dt e r listed?]
   (let [ut (unq dt)
+        ;; (a string literal with a byte past ASCII is a form, `(byte-string ...)`: the array's own initializer in its braces)
+        st (when (and (seq? e) (or (arith-type? ut) (ptr-type? ut)) (not (and r (= :array (:k (unq (:t r))))))
+                       (not= "cxops" (System/getenv "CI_WORDS_MUTANT")))
+             (constexpr-status e 0))
+        fault (when st (constexpr-fault ut e st listed?))
         ;; a call of a function (gcc's builtins that fold to a constant, __builtin_inf and the rest, are none)
         call? (and (seq? e) (symbol? (first e)) (not (str/starts-with? (name (first e)) "__builtin_"))
                    (let [x (lookup (name (first e)))] (and x (= :fn (:kind x)))))
@@ -6850,11 +7018,8 @@
         mem (when (and (seq? e) (symbol? (first e)) (str/starts-with? (name (first e)) ".-") (= 2 (count e)) (symbol? (second e)))
               [(subs (name (first e)) 2) (lookup (name (second e)))])]
     (cond
-      ;; c-words-roads-2-1224: an overflow, a division by 0 or a negative shift count in its arithmetic (constexpr-bad-op)
-      (and (int-type? ut) (constexpr-bad-op e))
-      (err! (if (= :overflow (first (constexpr-bad-op e)))
-              "'constexpr' integer initializer is not an integer constant expression"
-              "initializer element is not constant"))
+      ;; c-words-roads-2-1224, c-constexpr-ops-2-1225: what its arithmetic evaluates
+      fault (err! fault)
       ;; an object's value (a constexpr object's is a named constant)
       (and obj (= :obj (:kind obj)) (nil? (:v obj)) (not (:constexpr (:m obj)))) (err! "initializer element is not constant")
       ;; a constexpr union's member that is not the initialized one; an array member (its address)
@@ -6882,21 +7047,28 @@
       (err! "'constexpr' integer initializer is not an integer constant expression")
       (and (int-type? ut) (not (#{:bool :enum} (:k ut))))
       (cond
+        ;; a floating element of a brace list (a lone scalar's: constexpr-check!)
+        (and listed? r (or (float-type? (unq (:t r))) (complex-type? (unq (:t r)))))
+        (err! "'constexpr' integer initializer is not an integer constant expression")
         ;; (int) (double) 1.0: a cast's operand of floating type that is not a floating constant
         (and (seq? e) (= 'conv (first e)) (seq? (nth e 2 nil)) (= 'conv (first (nth e 2)))
              (float-type? (unq (parse-type (second (nth e 2))))))
         (err! "'constexpr' integer initializer is not an integer constant expression")
-        (and r (integer? (:v r)) (int-type? (unq (:t r))) (not (int-fits? (:v r) ut)))
+        (and r (not (:late st)) (integer? (:v r)) (int-type? (unq (:t r))) (not (int-fits? (:v r) ut)))
         (err! "'constexpr' initializer not representable in type of object"))
-      (and (bool-type? ut) r (integer? (:v r)) (int-type? (unq (:t r))) (not (#{0 1} (:v r))))
+      (and (bool-type? ut) r (not (:late st)) (integer? (:v r)) (int-type? (unq (:t r))) (not (#{0 1} (:v r))))
       (err! "'constexpr' initializer not representable in type of object")
+      ;; a bool of a floating constant (gcc 15.2: c-constexpr-ops-2-1225)
+      (and (bool-type? ut) r (or (float-type? (unq (:t r))) (complex-type? (unq (:t r)))))
+      (err! "'constexpr' integer initializer is not an integer constant expression")
       (float-type? ut)
       (when (and r (complex-type? (unq (:t r)))) (err! "'constexpr' initializer for a real type is of complex type")))))
 
 (defn- constexpr-walk!
   "c-tails: the scalar elements of a constexpr object's initializer `init` for its type `t`, each against its member's or
-  element's type (designators followed; an element brace elision gives an aggregate stops the walk), `rs` check-init's results."
-  [t init ^IdentityHashMap rs]
+  element's type (designators followed; an element brace elision gives an aggregate stops the walk), `rs` check-init's results; listed?: it
+  stands in a brace list."
+  [t init ^IdentityHashMap rs listed?]
   (let [ut (unq t)]
     (if (and (seq? init) (= 'init (first init)))
       (case (:k ut)
@@ -6914,15 +7086,17 @@
                       ;; brace elision: an expression for an array of scalars initializes its first element (`{ v115.c }`)
                       (let [mt (unq (:t m))]
                         (when (and (= :array (:k mt)) (not (#{:struct :union :array} (:k (unq (:of mt))))) (not (string? e)))
-                          (constexpr-scalar! (:of mt) e (.get rs e))))
-                      (do (constexpr-walk! (field-type (:t m) (:bits m)) e rs)
+                          (constexpr-scalar! (:of mt) e (.get rs e) true)))
+                      (do (constexpr-walk! (field-type (:t m) (:bits m)) e rs true)
                           (recur (next els) (if (= :union (:k ut)) (count ms) (inc i)))))))))))
         :array
-        (when-not (#{:struct :union :array} (:k (unq (:of ut))))
+        (if-not (#{:struct :union :array} (:k (unq (:of ut))))
           (doseq [e (rest init) :when (not (keyword? e)) :when (not (and (seq? e) (#{'at 'c/embed} (first e)))) :when (not (string? e))]
-            (constexpr-walk! (:of ut) e rs)))
-        (when-let [e (second init)] (when-not (keyword? e) (constexpr-walk! t e rs))))
-      (when-not (#{:struct :union :array} (:k ut)) (constexpr-scalar! t init (.get rs init))))))
+            (constexpr-walk! (:of ut) e rs true))
+          ;; (an aggregate element's own braces: c-constexpr-ops-2-1225)
+          (doseq [e (rest init) :when (and (seq? e) (= 'init (first e)))] (constexpr-walk! (:of ut) e rs true)))
+        (when-let [e (second init)] (when-not (keyword? e) (constexpr-walk! t e rs true))))
+      (when-not (#{:struct :union :array} (:k ut)) (constexpr-scalar! t init (.get rs init) listed?)))))
 
 (def ^:dynamic *vm-scope*
   "The scopes of variably modified identifiers (an object each) that enclose the statement being checked: a goto's label in
@@ -7370,7 +7544,7 @@
                     (when (and (not (file-scope?)) (:static m) (not (:constexpr m)) (= n-errors (.size ^ArrayList (cx :errors))) (auto-complit-address? t init))
                       (err! "initializer element is not constant")))
                 _ (when (:constexpr m) (constexpr-check! t init r))
-                _ (when (:constexpr m) (when r (.put rs init r)) (constexpr-walk! t init rs))
+                _ (when (:constexpr m) (when r (.put rs init r)) (constexpr-walk! t init rs false))
                 ;; c-tails: a constexpr union's initialized member, the only one a constant expression may read
                 _ (when (and (:constexpr m) (= :union (:k (unq t))) (:rec (unq t)))
                     (let [ms (.get ^HashMap (:rec (unq t)) :members)

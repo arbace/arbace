@@ -3485,14 +3485,31 @@ modified check made it the checker's, in gcc's words, at task 892's merge; test/
 constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
 nil there, which its own rules take.
 
-**A constexpr object's arithmetic** (c-words-roads-2-1224, gcc 15.2's answers, main's runs at -std=c23): an operation of its
-initializer that a constant expression's fold may not take is refused, the checker's `constexpr-bad-op` through the initializer's
-arithmetic and casts: a signed `+`, `-`, `*`, `/` or `%` whose exact value (of `%`, whose quotient) its type cannot hold
-(`2147483647 + 1`, which ci wrapped, `(-2147483647 - 1) / -1`: "'constexpr' integer initializer is not an integer constant
-expression"), a division or remainder by 0 (`1 / 0`, which faulted
-at run time) and a negative shift count (`1 << -1`): "initializer element is not constant". gcc takes, with a warning at most, a
-left shift of a negative value (`-1 << 1`, -2), a shift past the width (`1 << 40`, `1u << 32`, `1uwb << 99`) and unsigned
-wrapping, and so does the checker. The row: test/c/refused/constexpr-ops.c (its mutant CI_WORDS_MUTANT=cxops). Not yet: an
+**A constexpr object's arithmetic** (c-words-roads-2-1224, c-constexpr-ops-2-1225; gcc 15.2's answers at -std=c23): the
+checker's `constexpr-status` evaluates the initializer once and gives each operation the marks the one around it passes on or
+drops, as gcc does:
+
+- No constant ("initializer element is not constant"), wherever it is evaluated and whatever the object's type: a division or
+  remainder by 0, a negative shift count (but 0 by any, and 1 or -1 to the right, which gcc folds: `1 >> -1` is 0), a comma, a
+  compound literal that is no constexpr. `0 && 1 / 0`, `1 ? 3 : 1 / 0`, sizeof's operand and what _Generic doesn't choose are not
+  evaluated.
+- An overflow of a signed `+`, `-`, `*`, `/` or `%` (of `%`, its quotient's; ci wrapped it): "'constexpr' integer initializer is
+  not an integer constant expression", for a floating object "'constexpr' initializer is not an arithmetic constant expression".
+- What gcc leaves to its later folding: a shift past the type (`1 << 31`, `1 << 40`, `-1 << 1`), and an overflow under a
+  comparison, `&&`, `||`, a cast to bool or in the chosen arm of `?:`. No overflow counts in what is computed from it, so
+  `(1 << 31) - 1` is taken; an element of a brace list may not be one.
+- No integer constant expression, in an operand that isn't evaluated too: an operation on a floating value or an address, a
+  comparison of null pointers, an array's element, `!` over an overflow. A floating object takes these.
+
+Beside gcc's verdicts, 19 of 1,182 initializers written for it differ and 47 of 9,500 drawn at random. Still taken though gcc
+refuses: `__builtin_strlen ("abc") + 2147483647`, an overflow from a member of a constexpr compound literal, some comparisons of
+a division by 0 in an unsigned type (gcc drops others of them: `0u > 1 / 0`), an infinity cast to an integer in a floating
+object's initializer. Refused though gcc takes: where gcc's folding drops an operand with a division by 0 or a negative shift
+count (`(4 / 0) & (1 / 9223372036854775807L)`); `9223372036854775807L >> -1` to a narrower object; and, in a brace list, a few
+conditions with a shift past the width in them. The value of a shift past the width stays the masked one of undefined behaviour's
+table (`1 << 40` is 256, gcc's constant 0), in a constexpr object too.
+
+The row: test/c/refused/constexpr-ops.c (its mutant CI_WORDS_MUTANT=cxops). Not yet: an
 enumerator `1 << 33`, which gcc takes with a warning, the checker refuses ("enumerator value for 'e' is not an integer
 constant"), loudly; so too a bit-field's width and a case label with such a shift in it (gcc 15.2 takes both, and refuses an
 array's length at file scope).
