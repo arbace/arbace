@@ -1081,6 +1081,8 @@ records by day. C's five subsets are in the tier too (C is one of the four crops
 - llvm-essential ← llvm-read-, llvm-print-, llvmi-essential, llvm-controls-test (C's ci for llvmi the union; the read and print
   are 11 s).
 - cpp-essential ← cpp-read-, cpp-print-, cpp-lower-essential (one declaration, `:cpp :c` on stage 0; the runtime's build first).
+  Since 2026-12-24 (the user) `cpp-forms-loss` stands beside it, a step of its own: `test/cpp/selftest/forms-loss.sh`, until then only
+  cpp-selftest's in the full tier.
 - si-essential ← si-essential, si-aot-essential; oi-essential ← oi-essential, oi-divergences; rust-read-essential ←
   rust-read-essential, rsi-judge-test (the same or narrower inputs).
 - Not merged: C's five (GDS10 (a) keys each level by its own records), cpp-check-essential (ci's back end, `:go`, 5 GiB),

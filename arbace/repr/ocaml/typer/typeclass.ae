@@ -27,6 +27,7 @@
             [arbace.repr.ocaml.typer.typecore :as tc]
             [arbace.repr.ocaml.typer.typemod :as tm]
             [arbace.repr.ocaml.typer.valuerec :as vr]
+            [arbace.repr.ocaml.typer.variance :as var]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* false)
@@ -265,7 +266,7 @@
         spat (:pcstr_self scstr)
         spat {:ppat_desc [:Ppat_alias spat {:txt "selfpat-*"}] :ppat_loc (:ppat_loc spat)}
         pvars (atom [])
-        self-pat (tc/type-pat val-env spat (ty/newvar) pvars)
+        self-pat (binding [tc/*no-existentials* "self patterns"] (tc/type-pat val-env spat (ty/newvar) pvars))
         _ (tc/unify! (:type self-pat) (:self @sign) "self pattern")
         done (atom {})
         ;; the names self, super and instance variables take, unbound outside of methods (Typeclass.enter_self_val, enter_ancestor_val,
@@ -326,10 +327,10 @@
                          ;; (queue 546b) a method the signature already has (an inherited one, `method! class_infos f x acc` of
                          ;; ppxlib's Attribute over Ast.fold's polymorphic method): a fresh variable, which the inherited type
                          ;; (a Tpoly) binds, as OCaml's first pass adds a variable
-                         t (cond sty (env/simple-poly-type @val-env sty)
-                                 (contains? (:meths @sign) label) (ty/newvar)
-                                 :else (let [t (ty/newvar)] (tc/type-approx @val-env ((:pexp_desc sexpr) 1) t) t))]
+                         t (if sty (env/simple-poly-type @val-env sty) (ty/newvar))]
                      (add-method! sign label priv :Concrete t)
+                     ;; the approximation against the method's own type, a polytype's body at fresh variables
+                     (tc/type-approx @val-env ((:pexp_desc sexpr) 1) (ty/instance-poly t))
                      [(conj acc [:concrete-method label priv (kind 1) (make-method cl-num sexpr)]) vars])))
                ;; Typeclass.type_constraint
                :Pcf_constraint (do (tc/unify! (env/simple-type @val-env ((d 1) 0)) (env/simple-type @val-env ((d 1) 1)) "constraint")
@@ -606,6 +607,8 @@
       :Pcl_structure (let [cs (class-structure cl-num virt false val-env met-env (d 1))]
                        (mk [:Tcl_structure cs] [:Cty_signature (:sign cs)]))
       :Pcl_fun (let [[_ l default spat scl'] d]
+                 (when (let [p (:ppat_desc spat)] (and (= :Ppat_constraint (p 0)) (= :Ptyp_poly ((:ptyp_desc (p 2)) 0))))
+                   (type-error "Class parameters cannot be polymorphic."))
                  (if default
                    ;; Typeclass: fun ?(p = default) -> cl as fun ?*opt* -> let p = match *opt* with Some *sth* -> *sth* | None -> default in cl
                    (let [loc (:pexp_loc default)
@@ -621,7 +624,7 @@
                                :pcl_loc (:pcl_loc scl)}]
                      (class-expr cl-num val-env met-env virt sfun))
                  (let [vars (atom [])
-                       pat (tc/type-pat val-env spat (ty/newvar) vars)
+                       pat (binding [tc/*no-existentials* "class arguments"] (tc/type-pat val-env spat (ty/newvar) vars))
                        _ (when (ty/is-optional l) (tc/unify! (:type pat) (ty/type-option (ty/newvar)) "pattern"))
                        pv (mapv (fn [[n id t]] [n id (ty/ident-rename id) t]) @vars)
                        val-env' (reduce (fn [e [n id _ t]] (tc/add-value e n id t)) val-env pv)
@@ -713,7 +716,7 @@
         [cl-params cl-ty] (temp-abbrev arity)
         constr-type (approx (:pci_expr scl))
         dummy {:params [] :type [:Cty_signature (new-class-signature)] :path obj-path :undefined true}]
-    (env/add-decl! obj-path {:path obj-path :params obj-params :kind [:abstract] :manifest obj-ty :arity arity :variance (repeat :inv)})
+    (env/add-decl! obj-path {:path obj-path :params obj-params :kind [:abstract] :manifest obj-ty :arity arity})
     [(conj acc {:scl scl :name n :id id :ty-id ty-id :obj-id obj-id :obj-params obj-params :obj-ty obj-ty :cl-params cl-params :cl-ty cl-ty
                 :constr-type constr-type})
      (cond-> (-> env
@@ -833,10 +836,14 @@
       (some-> (:new (:decl c)) vector generalize-all!)
       (generalize-all! (concat (:obj-params c) [(:obj-ty c)] (:params (:hash (:decl c))) [(:manifest (:hash (:decl c)))])))
     (run! #(final-decl! define-class %) res)
-    (let [env (reduce (fn [e c]
+    (let [;; Typedecl_variance.update_class_decls
+          variances (into {} (map (fn [[_ p d]] [p (:variance d)]))
+                          (var/update-decls (mapv (fn [c] [(:name c) [:Pident (:obj-id c)] {:params (:obj-params c) :kind [:abstract] :manifest (:obj-ty c)}]) res)
+                                            (mapv #(var/required-of (:pci_params (:scl %))) res) (not env/*lenient*)))
+          env (reduce (fn [e c]
                         (let [obj-path [:Pident (:obj-id c)]]
                           (env/add-decl! obj-path {:path obj-path :params (:obj-params c) :kind [:abstract] :manifest (:obj-ty c)
-                                                   :arity (count (:obj-params c)) :variance (repeat :inv) :class-ghost true
+                                                   :arity (count (:obj-params c)) :variance (variances obj-path) :class-ghost true
                                                    :hash (:hash (:decl c))})
                           (cond-> (-> e
                                       (assoc-in [:types (:name c)] obj-path)

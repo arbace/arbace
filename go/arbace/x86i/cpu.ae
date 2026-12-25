@@ -8,6 +8,7 @@
 
     ^{:line 9} [bytes "bytes"]
     ^{:line 10} [fmt "fmt"]
+    [os "os"]
     ^{:line 11} [strings "strings"]
 
     ^{:line 13} [emu "arbace/emu"]])
@@ -34,6 +35,7 @@
 
 (go/const "Signals x86i raises.\n" [^{:val 4} SIGILL 4]
   ^{:line 36} [^{:val 5} SIGTRAP 5]
+  [^{:val 7} SIGBUS 7]
   ^{:line 37} [^{:val 8} SIGFPE 8]
   ^{:line 38} [^{:val 11} SIGSEGV 11])
 
@@ -70,15 +72,18 @@
 
 
 
-    ^{:line 73 :tag (array 65 SigAction) :doc "signals (signal.go): the actions, the blocked and pending sets, the alternate stack, the raised signal's siginfo; Pid\nthe process's id in a kill's siginfo; XSave the fpstate's size in a frame; Manual: Step leaves a deliverable signal\nraised (stopSignal) for its caller to Deliver (the lockstep, which learns the host's fpstate size from the native)\n"} Act
-    ^{:line 74 :tag uint64} Mask ^uint64 Pending
+    ^{:line 73 :tag (array 65 SigAction) :doc "signals (signal.go): the actions, the blocked set (crt's, syncMask), the alternate stack, the raised signal's siginfo; Pid\nthe process's id in a kill's siginfo; XSave the fpstate's size in a frame; Manual: Step leaves a deliverable signal\nraised (stopSignal) for its caller to Deliver (the lockstep, which learns the host's fpstate size from the native)\n"} Act
+    ^{:line 74 :tag uint64} Mask
     ^{:line 75 :tag uint64} altSP ^uint64 altSize ^uint64 altFlags
     ^{:line 76 :tag sigInfo} info
     ^{:line 77 :tag trapState} trap
+    ^{:tag (map uint64 upper) :doc "uppers is, by its frame's address, the interrupted code's vector state that the frame does not hold (upper)\n"} uppers
     ^{:line 78 :tag uint64} Pid
     ^{:line 79 :tag uint64} XSave
     ^{:line 80 :tag bool} Manual
     ^{:line 81 :tag int} Delivered
+    ^{:tag (slice sigInfo) :doc "notes are the signals crt delivered whose frames are still to be made, the first the lowest frame (Framed)\n"} notes
+    ^{:tag (* emu/Exited) :doc "sigEnd is the end of the program that crt met (ended); nil: none\n"} sigEnd
 
 
     ^{:line 84 :tag (slice uint64) :doc "Cover counts each instruction ID executed (nil: not counted; the driver's run --coverage)\n"} Cover))
@@ -112,11 +117,18 @@
     (aset (.-R c) 4 sp)
     (set! (.-MXCSR c) 0x1f80)
     (set! (.-XSave c) XSaveModel)
-    (when (and (!= k nil) (!= (.-Sys k) nil)) ; a kill of the process itself: pending, delivered at the next instruction's boundary
-      (set! (.-Handler (.-Sys k)) ^{:go/breaks [3] :go/end 118} (fn ^bool [^int sig ^uint64 h]
-          (set! (.-Pending c) bit-or (bit sig))
-          true)))
-
+    ;; crt holds the signals and their masks and says which go to a handler, in which order (Framed); x86i makes the frames, at the
+    ;; instruction's end
+    (when (and (!= k nil) (!= (.-Sys k) nil))
+      (let [ks (.-Sys k)]
+        (set! (.-Framed ks) true)
+        (set! (.-Handler ks) (fn ^bool [^int sig ^uint64 h]
+            (let [w (.-SigInfo ks)
+                  own (bit-or (conv uint64 (.Pid ks)) (<< (conv uint64 (os/Getuid)) 32))]
+              (when (and (!= (.-Pid c) 0) (== (aget w 0) own)) ; the lockstep: the native's pid
+                (aset w 0 (.-Pid c)))
+              (set! (.-notes c) (append (.-notes c) (lit sigInfo :noted true :sig sig :code (.-SigCode ks) :words w :mask (.-FrameMask ks)))))
+            true))))
 
     (set! (.-raw (.-F c)) 0x202)
     (set! (.-op (.-F c)) fRaw)
@@ -198,7 +210,18 @@
         (switch r
           (case [DecOK]
             (when (> (conv int (.-Len in)) n)
-              (return nil (.pageFault c (.-FaultAddr (.-AS c)) emu/FaultFetch "fetch"))))
+              (return nil (.pageFault c (.-FaultAddr (.-AS c)) emu/FaultFetch "fetch")))
+            ;; (dropped-words-2-1224: a lock prefix on an instruction that takes none is #UD, Intel SDM vol. 2A, LOCK. LLVM's decoder
+            ;; gives an f0 at the start as an instruction of its own, LOCK_PREFIX, which famMisc ran as a nop: `f0 89 fb` (lock movl
+            ;; %edi, %ebx) was a plain mov. The instruction a run of them locks (`f0 f0 01 07` the CPU's add), decoded from the bytes
+            ;; fetched, must be lockable; one past them is left to run, as before. After 66, 67 or a segment byte the decoder keeps
+            ;; the f0 on the instruction (Lock), abf570's reading: `66 f0 89 fb` had run as the mov)
+            (let [locked ""]
+              (if (== (.-Name in) "LOCK_PREFIX")
+                (set! locked (lockedName buf n))
+                (when (.-Lock in) (set! locked (.-Name in))))
+              (when (and (!= locked "") (not (lockable locked)))
+                (return nil (.raise c SIGILL rip (fmt/Sprintf "invalid instruction % x at %#x (a lock prefix on %s)" (subslice buf _ (min n 4)) rip locked))))))
 
           (case [DecUnsupported]
             (return nil (.raise c SIGILL rip (fmt/Sprintf ":unimplemented encoding % x at %#x" (subslice buf _ (min n 4)) rip))))
@@ -251,6 +274,38 @@
 
 
 
+(go/method ended "ended is the program's end at the system call n: by a signal (crt's 128 + its number), or by exit.\n" ^int [^{:tag (* CPU)} c ^uint64 n ^{:tag (* emu/Exited)} exit]
+  (set! (.-RIP c) (.-next c))
+  (set! (.-sigEnd c) exit)
+  (when (and (> (.-Code exit) 128) (< (.-Code exit) (+ 128 65)) (!= n 60) (!= n 231))
+    (set! (values (.-Signal c) (.-Reason c)) (values (- (.-Code exit) 128) "signal"))
+    (return stopSignal))
+  (set! (.-ExitCode c) (.-Code exit))
+  stopExit)
+
+
+(go/method frames "frames makes the frames of the signals crt noted, each on the last one's handler: stopDeliver, or the process's end.\n" ^int [^{:tag (* CPU)} c]
+  (while (!= (.PendingSignal c) 0)
+    (.TakePending c)
+    (when (not (.Deliver c (.-XSave c)))
+      (return stopSignal)))
+  stopDeliver)
+
+
+(go/const "tickSteps is how many instructions run between two looks at crt's timers and signals, while one can come (Watch).\n"
+  [^{:val 4096} tickSteps 4096])
+
+
+(go/method tick "tick is a look at crt's timers and pending signals between two instructions (Watch): their frames made, or the process's end.\n" ^int [^{:tag (* CPU)} c]
+  (when [exit (.Tick (.-K c))] (!= exit nil)
+    (set! (.-next c) (.-RIP c))
+    (return (.ended c 0 exit)))
+  (if (== (.PendingSignal c) 0)
+    (return stepOK)
+    (return (.frames c)))
+  stepOK)
+
+
 ^{:go/end 275} (go/method Step "Step executes one instruction: stepOK, stopDeliver when a signal it raised (or one pending at its end) went to a\nhandler, else the process's end. Manual: a deliverable signal is left raised (stopSignal), a pending one pending.\n" ^int [^{:tag (* CPU)} c]
   (let [r (.step c)]
     (when (.-Manual c)
@@ -262,16 +317,8 @@
 
       (return stopSignal))
 
-    (when (== r stepOK)
-      (when [sig (.PendingSignal c)] (!= sig 0)
-        (.TakePending c sig)
-        (when (not (.Deliverable c)) ; its default action: crt's (the program ended at the kill)
-          (return stopSignal))
-
-        (when (.Deliver c (.-XSave c))
-          (return stopDeliver))
-
-        (return stopSignal)))
+    (when (and (== r stepOK) (!= (.PendingSignal c) 0))
+      (return (.frames c)))
     ^{:line 275} r))
 
 
@@ -306,11 +353,22 @@
 
 
 
-^{:go/end 313} (go/method Run "Run executes until the process ends: stopExit (ExitCode) or stopSignal (Signal, Reason); then the kernel's End (AR23: the shared\nfile mappings written back).\n" ^int [^{:tag (* CPU)} c]
-  (defer (.End (.-K c)))
-  (while true
-    (when [r (.Step c)] (and (!= r stepOK) (!= r stopDeliver))
-      (return r))))
+^{:go/end 313} (go/method Run "Run executes until the process ends: stopExit (ExitCode) or stopSignal (Signal, Reason); then the kernel's End (AR23: the shared\nfile mappings written back): bytes that did not reach their file end the process by SIGBUS, or are said beside the signal that ended it.\n" [^{:tag (* CPU)} c] :results [^int stop]
+  (defer ((fn []
+    (when [lost (.End (.-K c))] (!= lost "")
+      (if (== (.-Signal c) 0)
+        (set! stop (.raise c SIGBUS 0 lost))
+        (set! (.-Reason c) + (+ "; " lost)))))))
+  (let [ticks 0]
+    (while true
+      (when [r (.Step c)] (and (!= r stepOK) (!= r stopDeliver))
+        (return r))
+      (inc! ticks)
+      (when (>= ticks tickSteps)
+        (set! ticks 0)
+        (when (and (!= (.-K c) nil) (!= (.-Sys (.-K c)) nil) (.-Watch (.-Sys (.-K c))))
+          (when [r (.tick c)] (and (!= r stepOK) (!= r stopDeliver))
+            (return r)))))))
 
 
 
@@ -325,6 +383,30 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; operands
+
+(go/func lockedName "lockedName is the name of the instruction that a run of LOCK_PREFIX at buf's start locks (LLVM's decoder gives each\nf0 there as an instruction of its own: `f0 f0 01 07` locks ADD32mr), \"\" when it does not decode within the n bytes fetched.\n" ^string [^{:tag (slice byte)} buf ^int n]
+  (let [off 0]
+    (for [] (< off n) _
+      (let [(values nx r) (Decode (subslice buf off) false)]
+        (when (or (!= r DecOK) (== nx nil) (> (+ off (conv int (.-Len nx))) n)) (return ""))
+        (when (!= (.-Name nx) "LOCK_PREFIX") (return (.-Name nx)))
+        (set! off + (conv int (.-Len nx)))))
+    (return "")))
+
+(go/func lockable "lockable is whether the instruction of LLVM's name takes a lock prefix (Intel SDM vol. 2A, LOCK: ADD, ADC, AND, BTC, BTR,\nBTS, CMPXCHG, CMPXCHG8B, CMPXCHG16B, DEC, INC, NEG, NOT, OR, SBB, SUB, XOR, XADD and XCHG, their forms whose destination is\nmemory: NAMEsizem..., and the rm forms of CMPXCHG, XADD and XCHG).\n" ^bool [^string name]
+  (let [i (strings/IndexAny name "0123456789")]
+    (when (< i 0)
+      (return false))
+    (let [op (subslice name _ i)
+          form (strings/TrimLeft (subslice name i) "0123456789")]
+      (switch op
+        (case ["ADD" "ADC" "AND" "BTC" "BTR" "BTS" "DEC" "INC" "NEG" "NOT" "OR" "SBB" "SUB" "XOR"]
+          (return (strings/HasPrefix form "m")))
+        (case ["XADD" "XCHG"]
+          (return (== form "rm")))
+        (case ["CMPXCHG"]
+          (return (or (== form "rm") (== form "B")))))
+      (return false))))
 
 ^{:go/end 338} (go/func mask ^uint64 [^uint8 size]
   (switch size
@@ -473,6 +555,7 @@
 
 (go/var ^{:tag uint8 :doc "injection (X86I_INJECT=FAMILY:FLAG, the negative controls' fault): after each instruction of the family, the flag flipped\n"} injFam)
 
+(go/var ^{:tag bool :doc "injEnd (X86I_INJECT=signal:end, emu-signals-1224): the lockstep drops the end that a signal to the process itself gives x86i,\nwhich then runs on: the judge must say so.\n"} injEnd)
 (go/var ^{:tag bool :doc "LoaderInject, when set, alters x86i's own stack for the loader's judge (the negative control X86I_INJECT=loader:random).\n"} LoaderInject)
 (go/var ^uint64 injBit)
 
@@ -487,12 +570,15 @@
 
 
 
-^{:go/end 518} (go/func Inject "Inject sets the injected fault from its spec FAMILY:FLAG (FLAG one of cf pf af zf sf of df; xmm: the destination XMM\nregister's lowest bit; pe: MXCSR's precision flag; w, g, x, any family: decodeAt's faults, queue 315; rsqrt:table: a bit of\nthe recorded VRSQRTPS table flipped, sem_rsqrt.go).\n" ^error [^string spec]
+^{:go/end 518} (go/func Inject "Inject sets the injected fault from its spec FAMILY:FLAG (FLAG one of cf pf af zf sf of df; xmm: the destination XMM\nregister's lowest bit; pe: MXCSR's precision flag; w, g, x, any family: decodeAt's faults, queue 315; rsqrt:table: a bit of\nthe recorded VRSQRTPS table flipped, sem_rsqrt.go; signal:end: injEnd).\n" ^error [^string spec]
   (when (== spec "loader:random")
     (set! LoaderInject true)
     (return nil))
   (when (== spec "cpuid:model")
     (set! injCpuid true)
+    (return nil))
+  (when (== spec "signal:end")
+    (set! injEnd true)
     (return nil))
   (when (== spec "rsqrt:table")
     (set! injRsqrtTable true)

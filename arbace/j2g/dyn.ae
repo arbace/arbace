@@ -12,6 +12,7 @@
   The evaluator reaches it through the natives of Compiler$Dyn (arbace/lang/Compiler.ae):
   defineClass, setMethod, newInstance, getField, setField."
   (:require [arbace.string :as str]
+            [arbace.classes.env :as env]
             [arbace.classes.types :as t]
             [arbace.classes.analyze :as a]
             [arbace.j2g.model :as m]
@@ -153,6 +154,23 @@
                 [j (m/class-sym *pkg* (:owner impl) (str "_" (nm/method-base (first k) (second k))))])]
     (sort-by (fn [[j]] (- (count (m/all-supertypes j)))) cands)))
 
+(defn- selection
+  "Method k's declarers among ifaces, [defaults abstracts] ([owner fn-sym] and owner), when the receiver's class alone cannot be asked for
+  the most specific default it implements (defaults-for's order): an interface declares k again without a body over one's default
+  (ListIterator.remove over Iterator's), or unrelated ones have defaults (List.spliterator, Set.spliterator); nil for every other k."
+  [ifaces [name desc :as k]]
+  (let [ds (for [j ifaces
+                 :let [mm (m/find-vmethod j name desc)]
+                 :when (and mm (not (m/static? mm)) (not (m/private? mm)))]
+             [j (m/abstract-m? mm)])
+        fsym (fn [j] (m/class-sym *pkg* j (str "_" (nm/method-base name desc))))
+        ;; (a default of a jrt interface without its Go function is none, as impl-of's)
+        defaults (vec (for [[j abstract] ds :when (and (not abstract) (= j (:owner (m/impl-of j k))))] j))
+        abstracts (vec (for [[j abstract] ds :when abstract] j))]
+    (when (or (some (fn [d] (some #(env/subclass? % d) abstracts)) defaults)
+              (some (fn [d] (some #(not (or (env/subclass? d %) (env/subclass? % d))) defaults)) defaults))
+      [(mapv (fn [j] [j (fsym j)]) defaults) abstracts])))
+
 (defn- box-arg
   "A parameter of Go type for desc d as a Java object."
   [p d]
@@ -222,14 +240,25 @@
 (defn- iface-fallback
   "What a method of the interfaces does when its slot is unset (or its fn answers SUPER): the
   interface's default method, else AbstractMethodError. On a dynCore (core?) the default method
-  takes the object around it (Self) as the interface."
+  takes the object around it (Self) as the interface. A method of which several of the class's interfaces may have a say
+  (selection) is chosen by the JVM's rule, jrt's SelectDefault."
   ([ifaces k pn r] (iface-fallback ifaces k pn r false))
   ([ifaces [name desc :as k] pn r core?]
    (concat
-     (for [[j fsym] (defaults-for ifaces k)
-           :let [this (if core? (list 'assert (m/class-sym *pkg* j) '(.-Self t)) 't)]]
-       (list 'when (list '.DynImplements 't (m/class-sym *pkg* j "_class"))
-             (if (= "V" r) (list 'do (apply list fsym this pn) '(return)) (list 'return (apply list fsym this pn)))))
+     (let [this (fn [j] (if core? (list 'assert (m/class-sym *pkg* j) '(.-Self t)) 't))
+           ret (fn [j fsym] (if (= "V" r) (list 'do (apply list fsym (this j) pn) '(return)) (list 'return (apply list fsym (this j) pn))))]
+       (if-let [[defaults abstracts] (selection ifaces k)]
+         [(list 'let ['sel (list 'jrt/SelectDefault 't (list '.-Cls (list '.DynClassOf 't)) name desc (count defaults)
+                                 (apply list 'lit '(slice (* jrt/Class))
+                                        (for [j (concat (map first defaults) abstracts)] (m/class-sym *pkg* j "_class"))))]
+                (apply list 'do
+                       (map-indexed (fn [i [j fsym]] (list 'when (list '== 'sel i) (ret j fsym))) defaults)))]
+         ;; the declaring interfaces alone: one that inherits the default (SequencedMap Map's getOrDefault) says nothing of a more
+         ;; specific one beside it (ConcurrentMap's), which the class may implement too
+         (for [[j fsym] (defaults-for ifaces k)
+               :let [owner (:owner (m/impl-of j k))]
+               :when (or (= j owner) (not (some #{owner} ifaces)))]
+           (list 'when (list '.DynImplements 't (m/class-sym *pkg* j "_class")) (ret j fsym)))))
      [(list 'panic (list 'dynAbstract 't (abstract-text (or *text-ifaces* ifaces) k)))])))
 
 (defn- method-form
@@ -301,9 +330,10 @@
         :when (or (= c n) (not= "<init>" (:name mm)))]
     [c (:name mm) (:desc mm)]))
 
-(defn- object-fallback
+(defn object-fallback
   "The fallback of Object's method k (toString, hashCode, equals) in DynSub_C: C's
-  implementation, else the header's."
+  implementation, else the header's. One return statement, whose value is also what a run-time subclass's super call of k
+  answers (dyncf's super table)."
   [n k pn]
   (let [impl (m/impl-of n k)
         base (apply nm/method-base k)]
@@ -314,9 +344,25 @@
                        "hashCode" '(.HashCode__I (.Self_Object t))
                        "equals" (list '.Equals_O__Z '(.Self_Object t) (first pn))))])))
 
+(defn- subclass-says?
+  "May an interface that a subclass of n adds have the say on method k (JVMS 5.4.6: a default is of the most specific of all
+  the class's interfaces, n's and its own)? Where no class of n's chain declares k and an interface among ifaces that n lacks
+  does: ConcurrentMap's getOrDefault in a class made at run time that extends AbstractMap, which inherits Map's, and
+  implements ConcurrentMap. Then the class's interfaces are asked at the call (iface-fallback), as an interpreted class's or
+  a proxy's of Object are."
+  [n ifaces [name desc :as k]]
+  (let [supers (set (m/all-supertypes n))
+        declared (fn [j] (when-let [mm (m/find-vmethod j name desc)] (not (or (m/static? mm) (m/private? mm)))))]
+    (and (not-any? #(and (not (m/interface? %)) (m/find-vmethod % name desc)) (m/superclass-chain n))
+         ;; n's own must be among those asked
+         (some #(and (supers %) (declared %)) ifaces)
+         (every? (fn [j] (or (not (m/interface? j)) (not (declared j)) (some #{j} ifaces))) supers)
+         (boolean (some #(and (not (supers %)) (declared %)) (declarers ifaces k))))))
+
 (defn- class-fallback
   "The fallback of C's virtual method k in DynSub_C: C's implementation (the super call), else
-  AbstractMethodError."
+  AbstractMethodError. An interface's default that C inherits only where no interface of the subclass can override it
+  (subclass-says?)."
   [n [name desc :as k] pn r]
   (let [impl (m/impl-of n k)
         base (nm/method-base name desc)
@@ -464,7 +510,7 @@
                                                   ;; a support function's body (never void)
                                                   (if-let [f (sup k)]
                                                     [(list 'return (apply list (symbol "jrt" f) 't pn))]
-                                                    (class-fallback n k pn r)))
+                                                    (if (subclass-says? n ifaces k) (iface-fallback ifaces k pn r) (class-fallback n k pn r))))
                                                 (fn [pn r] (iface-fallback ifaces k pn r))))))
                     ks)
       [(ctor-infos n)])))
@@ -701,7 +747,8 @@ interfaces made at run time).\n"
                       (set! (.-Fields info)
                             (append (.-Fields info)
                                     (lit jrt/FieldInfo :Name (.String (assert (* jrt/String) x)) :Type jrt/Object_class
-                                         :Modifiers jrt/AccPublic
+                                         ;; final, as Clojure's compiler writes an immutable field (hideField's are not)
+                                         :Modifiers (bit-or jrt/AccPublic jrt/AccFinal)
                                          :Get (fn ^any [^any o] (aget (arbace.core/deref (.DynFields (dynOf o))) k))
                                          :Set (fn [^any o ^any v] (aset (arbace.core/deref (.DynFields (dynOf o))) k v))))))))
                ;; JCS383 (a), serialization's slice 8 (doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: P2 (by day)"):
@@ -1216,6 +1263,7 @@ deserialization of C (CfNew ... CfSerial, nil without the Java forms' host).\n"
               ^{:tag (map string (func [any (slice any)]))} CfCtors
               ^{:tag (map string (func [any (slice any)] [any]))} CfSupers
               ^{:tag (map string (func [any bool any] [any]))} CfFields
+              ^{:tag (map string (* jrt/Class))} CfAbstract
               ^{:tag (func [any])} CfSerial
               ^{:tag (map string int32)} slots))
    '(go/var ^{:tag (map (* jrt/Class) (* DynSubEntry))} dynSubs (make (map (* jrt/Class) (* DynSubEntry))))

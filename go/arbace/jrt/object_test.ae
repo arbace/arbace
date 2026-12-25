@@ -143,7 +143,9 @@
   [^int testA_seen]
   [^{:tag ClassInit} testB_init]
   [^{:tag ClassInit} testC_init]
-  [^int testC_runs])
+  [^int testC_runs]
+  [^{:tag ClassInit} testE_init]
+  [^{:tag ClassInit} testF_init])
 
 (go/func testA_Init [] (when (not (.Done testA_init)) (.Run testA_init testA_clinit)))
 (go/func testA_clinit []
@@ -161,26 +163,79 @@
   (inc! testC_runs)
   (panic (Thrown (AssertionError_New))))
 
-(go/func init []
-  (RegisterFrames (lit (slice FrameInfo) (lit _ "arbace/jrt.testB_clinit" "test.B" "<clinit>" 0))))
+;; test.F extends test.E: F's C_clinit runs E's C_Init first, as j2g's init-forms writes it (J2G-SPEC §6.2)
+(go/func testE_Init [] (when (not (.Done testE_init)) (.Run testE_init testE_clinit)))
+(go/func testE_clinit []
+  (panic (Thrown (IllegalStateException_New_String (Str "boom")))))
+(go/func testF_Init [] (when (not (.Done testF_init)) (.Run testF_init testF_clinit)))
+(go/func testF_clinit []
+  (testE_Init))
 
-(go/func TestClassInit [^{:tag (* testing/T)} t]
+(go/func init []
+  (RegisterFrames (lit (slice FrameInfo) (lit _ "arbace/jrt.testB_clinit" "test.B" "<clinit>" 0)
+                       (lit _ "arbace/jrt.testE_clinit" "test.E" "<clinit>" 0)
+                       (lit _ "arbace/jrt.testF_clinit" "test.F" "<clinit>" 0))))
+
+(go/func thrownText "thrownText is exText of e and of its cause, \"-\" for none; \"none\" when e is nil.\n"
+  ^string [^Throwable_I e]
+  (when (== e nil)
+    (return "none"))
+  (let [c (.GetCause__Throwable e)]
+    (when (== c nil)
+      (return (+ (exText e) " / -")))
+    (+ (exText e) " / " (exText c))))
+
+(go/func TestClassInit
+  "Class initialization's failures as HotSpot gives them (jdk26u baf63fbe4's InstanceKlass::initialize_impl,
+add_initialization_error and create_initialization_error; jrt-init-cause-1223): the failure thrown as it is when an Error, else
+in an ExceptionInInitializerError; every later use NoClassDefFoundError \"Could not initialize class C\", its cause an
+ExceptionInInitializerError \"Exception X: M [in thread \"T\"]\" (\": M\" only with a message) with the failure's stack trace;
+a superclass's failure fails the class as much (JVMS 5.5 step 7). HotSpot's line for a class whose initializer throws, from
+round 1 of class-diff-1223 (test/core/kernel/class-diff-kept.hotspot, Cdinit_0's, a throwable's class and its cause's): a first
+use !java.lang.ExceptionInInitializerError/java.lang.NullPointerException, a later use
+!java.lang.NoClassDefFoundError/java.lang.ExceptionInInitializerError.\n"
+  [^{:tag (* testing/T)} t]
   (testA_Init)
   (testA_Init)
   (when (or (!= testA_runs 1) (!= testA_seen 1) (not (.Done testA_init)))
     (.Errorf t "runs %d seen %d" testA_runs testA_seen))
-  ;; an exception: ExceptionInInitializerError, then NoClassDefFoundError with the cause
-  (let [first (res (fn ^string [] (testB_Init) "x"))
-        second (res (fn ^string [] (testB_Init) "x"))]
-    (when (!= first "!java.lang.ExceptionInInitializerError")
-      (.Errorf t "first: %q" first))
-    (when (!= second "!java.lang.NoClassDefFoundError: Could not initialize class test.B")
-      (.Errorf t "second: %q" second)))
-  ;; an Error passes through unwrapped, and the class is failed
-  (let [first (res (fn ^string [] (testC_Init) "x"))
-        second (res (fn ^string [] (testC_Init) "x"))]
-    (when (or (!= first "!java.lang.AssertionError") (not (strings/HasPrefix second "!java.lang.NoClassDefFoundError: Could not initialize class")) (!= testC_runs 1))
-      (.Errorf t "Error in clinit: %q %q %d" first second testC_runs))))
+  (let [th (+ " [in thread \"" (.String (.GetName__String (CurrentThread))) "\"]")]
+    ;; an exception: ExceptionInInitializerError, then NoClassDefFoundError, its cause the error the failure left
+    (let [boom (runCatching testB_Init)
+          first (thrownText boom)
+          second (thrownText (runCatching testB_Init))
+          third (runCatching testB_Init)]
+      (when (!= first "!java.lang.ExceptionInInitializerError / !java.lang.IllegalStateException: boom")
+        (.Errorf t "first: %q" first))
+      (when (!= second (+ "!java.lang.NoClassDefFoundError: Could not initialize class test.B / "
+                          "!java.lang.ExceptionInInitializerError: Exception java.lang.IllegalStateException: boom" th))
+        (.Errorf t "second: %q" second))
+      ;; the cause carries the failure's stack trace, its very elements
+      (when (and (!= boom nil) (!= (.GetCause__Throwable boom) nil) (!= third nil) (!= (.GetCause__Throwable third) nil))
+        (let [want (.-A (.GetStackTrace__StackTraceElement1 (.GetCause__Throwable boom)))
+              got (.-A (.GetStackTrace__StackTraceElement1 (.GetCause__Throwable third)))]
+          (when (or (== (len want) 0) (!= (len got) (len want)) (!= (aget got 0) (aget want 0)))
+            (.Errorf t "the cause's stack trace: %d elements, the failure's %d" (len got) (len want))))))
+    ;; an Error passes through unwrapped, and the class is failed
+    (let [first (thrownText (runCatching testC_Init))
+          second (thrownText (runCatching testC_Init))]
+      (when (or (!= first "!java.lang.AssertionError / -") (!= testC_runs 1)
+                (not (strings/HasPrefix second "!java.lang.NoClassDefFoundError: Could not initialize class"))
+                (not (strings/HasSuffix second (+ " / !java.lang.ExceptionInInitializerError: Exception java.lang.AssertionError" th))))
+        (.Errorf t "Error in clinit: %q %q %d" first second testC_runs)))
+    ;; the superclass's failure: the subclass's first use throws the superclass's ExceptionInInitializerError as it is, and
+    ;; the subclass is failed too, its error that ExceptionInInitializerError's (whose message is null)
+    (let [first (thrownText (runCatching testF_Init))
+          second (thrownText (runCatching testF_Init))
+          super (thrownText (runCatching testE_Init))]
+      (when (!= first "!java.lang.ExceptionInInitializerError / !java.lang.IllegalStateException: boom")
+        (.Errorf t "the subclass's first use: %q" first))
+      (when (!= second (+ "!java.lang.NoClassDefFoundError: Could not initialize class test.F / "
+                          "!java.lang.ExceptionInInitializerError: Exception java.lang.ExceptionInInitializerError" th))
+        (.Errorf t "the subclass's later use: %q" second))
+      (when (!= super (+ "!java.lang.NoClassDefFoundError: Could not initialize class test.E / "
+                         "!java.lang.ExceptionInInitializerError: Exception java.lang.IllegalStateException: boom" th))
+        (.Errorf t "the superclass's later use: %q" super)))))
 
 (go/var [^{:tag ClassInit} testD_init] [^{:tag atomic/Int32} testD_runs] [^{:tag atomic/Int32} testD_value])
 

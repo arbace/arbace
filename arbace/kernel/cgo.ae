@@ -1510,6 +1510,14 @@
                         v))
                     vs)))
 
+(defn- own-turn?
+  "Whether the argument i of args, evaluated right to left (a callee before them all), is a complex or a vector value with a write or a
+  call left of it: its bytes are copied where it is read. Any other's address may be passed, its object read at the call, as a
+  structure's always is. Fault value-turn (test/c/run/arg-variadic.c): none is."
+  [args i]
+  (let [v (nth args i)]
+    (boolean (and (agg-named (:g v)) (not (struct-g? (:g v))) (not (fault? "value-turn")) (some #(or (:call? %) (:memw? %) (seq (:writes %))) (take i args))))))
+
 (defn- call-value
   "A direct call of function name with argument values args (each already its parameter's type, or promoted): ci's order, the
   arguments right to left."
@@ -1521,15 +1529,8 @@
         id (when name (get (:fn-ids *ctx*) name))
         _ (when name (swap! *f* update :calls conj name))
         ;; through ci, a Go struct crosses as bytes in crt's memory (ci-agg-arg)
-        ;; a complex or a vector value is read in its own turn: with an effect left of it, evaluated after it, its bytes are copied, and the
-        ;; object's own address passed for a structure alone, which is read at the call
         args (if (or nf plain?) args
-               (mapv (fn [i v]
-                       (cond-> (ci-agg-arg (if (and (agg-named (:g v)) (not (struct-g? (:g v)))
-                                                    (some #(or (:call? %) (:memw? %) (seq (:writes %)) (seq (:s %))) (cond->> (take i args) callee (cons callee))))
-                                             (dissoc v ::place ::again) v))
-                         (:va-al v) (assoc :va-al (:va-al v))))
-                     (range) args))
+               (mapv (fn [i v] (cond-> (ci-agg-arg (if (own-turn? args i) (dissoc v ::place ::again) v)) (:va-al v) (assoc :va-al (:va-al v)))) (range) args))
         sret (when (and (not (or nf plain?)) (agg-named ret-g)) (scratch! (:size (agg-named ret-g)) (agg-align (agg-named ret-g))))
         ;; a call through a pointer: the callee after the arguments
         args (if callee (conj (vec args) callee) args)
@@ -2231,14 +2232,14 @@
   [op vs]
   (if (#{'core.call 'core.call-indirect 'core.builtin 'place.index 'place.member 'place.arrow 'flat.deref} (op-nm op))
     (cond->>
-    (mapv (fn [v] (cond (or (go-const? v) (and (nil? (:e v)) (not (:place v)))) v
+    (mapv (fn [i v] (cond (or (go-const? v) (and (nil? (:e v)) (not (:place v)))) v
                         (:place v) (let [[s es] (seqv (mapv bind (place-vals v)))]
                                      (if (empty? es) v
                                        (let [p (place-with v es)] (if (= :mem (:place p)) (assoc-in p [:addr :s] s) (machine! "a place held before another's effect")))))
                         ;; an object's is read at the operation; a call's, a conditional's and a statement expression's are values of their own
                         (and (struct-g? (:g v)) (not (:agg-size v)) (or (::again v) (::place v))) (if (= 'place.member (op-nm op)) v (read-late v false))
-                        :else (merge (dissoc v ::place ::again) (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
-          vs)
+                        :else (merge (if (and (#{'core.call 'core.call-indirect} (op-nm op)) (not (own-turn? (if (= 'core.call (op-nm op)) vs (assoc (vec vs) 0 nil)) i))) v (dissoc v ::place ::again)) (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
+          (range) vs)
       (and (next vs) (#{'core.call 'core.call-indirect} (op-nm op)) (some #(and (struct-g? (:g %)) (or (::again %) (::place %))) vs)) (held-first op))
     vs))
 

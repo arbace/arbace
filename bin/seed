@@ -27,7 +27,8 @@
 #                            20 s with Go's build cache warm, a few minutes cold). Kept when DIR
 #                            holds them built from the seed and Go of the pins (DIR/pins: the
 #                            seed's SHA-256, seed/goroot.sha256's, ARBACE_GOROOT, the architectures;
-#                            GTS12 (a)); --force (or ARBACE_SEED_FORCE=1) builds them anyway; then, when
+#                            GTS12 (a)) and of the sizes DIR/exes.sha256 records (each executable's
+#                            size and SHA-256, of that pins line); --force (or ARBACE_SEED_FORCE=1) builds them anyway; then, when
 #                            its runtime is the checkout's, the checkout's namespaces compiled by it
 #                            into DIR/aot with DIR/aot.key and DIR/aot.runtime (RPS95 (b): the
 #                            base of bin/arbace-go --build-program on a fresh clone; kept while
@@ -35,13 +36,13 @@
 #        bin/seed --kept DIR [--arch A[,B]]
 #                            DIR (a stage 0 built elsewhere) is one --build would keep here: its
 #                            executables of the architectures, its seed.sha256 and pins this
-#                            checkout's (exit 0, "stage 0 kept"); else why (exit 1); builds
+#                            checkout's, exes.sha256 of those pins and sizes (exit 0, "stage 0 kept"); else why (exit 1); builds
 #                            nothing (GTS83 (a))
 #        bin/seed --link FROM [-o OUT] [--arch A[,B]]
 #                            FROM (a stage 0 --kept accepts: the main checkout's target/seed, from
 #                            a linked worktree) taken into OUT (default target/seed) by hard links
 #                            of its executables (copies where a link fails) and copies of its
-#                            seed.sha256 and pins, the rest of a stale stage 0 in OUT removed
+#                            seed.sha256, exes.sha256 and pins, the rest of a stale stage 0 in OUT removed
 #                            (src/, aot/, the logs: re-review 020), checked again after linking (a
 #                            rebuild in FROM meanwhile: the links dropped, exit 1); OUT kept
 #                            already: nothing linked; builds nothing; waits for a build in FROM's
@@ -56,7 +57,7 @@
 #                            the places file's lines made the new seed's, then the commands that publish it
 #                            printed, none run (the release and the mirror: GGS9 (a), each upload the user's
 #                            word); refused on a build without the fixpoint's fixpoint.edn for this version and
-#                            executable (queue 037, CS256, CS257); ARCHIVE: packed there and pinned in
+#                            executable, or when what is packed is not its seed.list (queue 037, CS256, CS257); ARCHIVE: packed there and pinned in
 #                            ARCHIVE.sha256, any build (a warning). Refused on a checkout that is not clean
 #                            (git status --porcelain, untracked files too) or not in git
 #        bin/seed --publish-commands
@@ -68,7 +69,7 @@
 #                            origin), else the push command printed
 #        bin/seed --published
 #                            the pinned seed can be fetched: every mirror line's branch holds it and at least
-#                            one URL answers (curl -I); before a push of main to origin (GGS9 (a): bin/night
+#                            one URL serves its bytes, none other bytes (each fetched and hashed); before a push of main to origin (GGS9 (a): bin/night
 #                            runs it before a push to a GitHub remote)
 #        bin/seed --verify [REV] [--where]
 #                            print the seed again from REV (default the commit SEED.edn names), as
@@ -93,12 +94,22 @@
 #   ARBACE_GOROOT     Go's toolchain (default /root/tamago-go, TamaGo's go1.27.1): its VERSION
 #                     and the SHA-256 of its sources (VERSION and src/) must be those pinned in
 #                     seed/goroot.sha256 and named by SEED.edn (SA4)
+#   (--build, --make and --verify run from an environment written out, bin/lib/written-env.bash: no other variable of the caller's
+#                     reaches them, and --make and --verify refuse the build's switches, J2G_SPLIT, ARBACE_AOT, ...)
 #   ARBACE_SEED_LINK_WAIT  --link's longest wait for FROM's checkout's stage 0 build, in seconds
 #                     (default 1200), then the refusal
 # Exit status: 0 when the hash matches (and, for --build, the executables are built; for
 # --verify, the seed printed again is identical and its executable rebuilds itself).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
+# what is pinned, kept or compared here starts from an environment written out (bin/lib/written-env.bash): the variables of the
+# header below reach it, any other is dropped; --make and --verify refuse the build's switches. --build does not: any tool starts it
+# (bin/lib/host.bash), with whatever the tool had
+case ${1:-} in --build|--make|--verify)
+  . "$root/bin/lib/written-env.bash"
+  written_env "bin/seed $1" "ARBACE_GOROOT ARBACE_SEED_* SEED_BUILD_LOCKED ARBACE_HOST_EXE ARBACE_NARROWSPILL_PROCS $(case $1 in --make) echo ARBACE_VERSION ;; --verify) echo 'ARBACE2026_*' ;; esac)" \
+    "$([ "$1" = --build ] || echo "$written_env_build_switches")" "$root/bin/seed" "$@" ;;
+esac
 . "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
 . "$root/bin/lib/renamed-env.bash" # stops on a stale G2A_*, J2A_*, A2G_* or C2A_*
 cd "$root"
@@ -121,7 +132,7 @@ go_check() {
 }
 
 # seed_kept DIR: DIR is a stage 0 bin/seed --build would keep here ($archs' executables, seed.sha256 this
-# seed's, pins the line $pins); else prints why and returns 1 (--kept, --link)
+# seed's, pins the line $pins, exes.sha256 that line's and the executables of the sizes it says); else prints why and returns 1 (--kept, --link)
 seed_kept() {
   local d=$1 a have
   for a in ${archs//,/ }; do
@@ -131,6 +142,7 @@ seed_kept() {
     || { echo "$d's seed.sha256 is not this seed's"; return 1; }
   have=$(cat "$d/pins" 2>"$TMPDIR/seed-kept.err")
   [ "$have" = "$pins" ] || { echo "$d is built from other pins (${have:-none}; here: $pins)"; return 1; }
+  a=${archs//,/ }; seed_go_exes_check "$d" "$pins" ${a// //arbace }/arbace
 }
 
 case ${1:-} in
@@ -163,7 +175,7 @@ case ${1:-} in
       [ "$(cd "$(dirname "$goseed")" 2>"$TMPDIR/seed-make.err" && pwd -P)/$(basename "$goseed")" = "$(cd "$root" && pwd -P)/seed/arbace-seed-go.tar.xz" ] \
         && { echo "bin/seed: --make: the seed is not kept in the tree since GG1: bin/seed --make (no ARCHIVE) caches and pins it" >&2; exit 1; }
       seed_go_make "$goseed" || exit 1
-      (cd "$(dirname "$goseed")" && sha256sum "$(basename "$goseed")") > "$goseed.sha256"
+      (cd "$(dirname "$goseed")" && sha256sum "$(basename "$goseed")") > "$goseed.sha256" || exit 1
       echo "pinned in $goseed.sha256"; exit 0
     fi
     # GG1, GGS9 (a): the seed to pin, into the cache by its SHA-256, the pin and the places file written, the publishing printed
@@ -172,8 +184,8 @@ case ${1:-} in
     seed_go_make "$new" committed || { rm -f "$new"; exit 1; }
     sha=$(sha256sum < "$new" | cut -c1-64)
     mv -f "$new" "$cache/$sha.tar.xz" || exit 1
-    printf '%s  arbace-seed-go.tar.xz\n' "$sha" > "$root/seed/arbace-seed-go.tar.xz.sha256"
-    seed_go_url_write "$sha" "$root/seed/arbace-seed-go.tar.xz.url"
+    printf '%s  arbace-seed-go.tar.xz\n' "$sha" > "$root/seed/arbace-seed-go.tar.xz.sha256" \
+      && seed_go_url_write "$sha" "$root/seed/arbace-seed-go.tar.xz.url" || { echo "bin/seed: --make: the pin or its places could not be written" >&2; exit 1; }
     echo "bin/seed: the seed $sha in the cache ($cache/$sha.tar.xz), pinned in seed/arbace-seed-go.tar.xz.sha256, its places seed/arbace-seed-go.tar.xz.url (commit them)"
     seed_go_publish_commands "$sha" "$cache/$sha.tar.xz" ;;
   --publish-commands)
@@ -221,12 +233,17 @@ case ${1:-} in
           else echo "published: NOT on the mirror $2 $3: ${got:-$4 is not the pinned bytes}"; st=1; fi
           rm -f "$TMPDIR/seed-published.$$" ;;
         *) urls_n=$((urls_n + 1))
-           if curl -fsIL --connect-timeout 30 --max-time 120 -o "$TMPDIR/seed-published.head" "$1" 2>"$TMPDIR/seed-published.err"; then
-             echo "published: $1 answers"; urls_ok=$((urls_ok + 1))
-           else echo "published: $1 does not answer ($(tail -1 "$TMPDIR/seed-published.err"))"; fi ;;
+           # the bytes, not the answer alone (seed-audit-1223: a URL that served something else passed); one that serves other bytes
+           # fails whatever the others hold, one that does not answer only when none does
+           if ! curl -fsSL --connect-timeout 30 --max-time 900 -o "$TMPDIR/seed-published.$$" "$1" 2>"$TMPDIR/seed-published.err"; then
+             echo "published: $1 does not answer ($(tail -1 "$TMPDIR/seed-published.err"))"
+           elif got=$(sha256sum < "$TMPDIR/seed-published.$$" | cut -c1-64); [ "$got" = "$want" ]; then
+             echo "published: $1 holds it"; urls_ok=$((urls_ok + 1))
+           else echo "published: $1 is NOT the pinned bytes (SHA-256 $got)"; st=1; fi
+           rm -f "$TMPDIR/seed-published.$$" ;;
       esac
     done < <(seed_go_places "$(seed_go_url_file)")
-    [ $urls_n = 0 ] || [ $urls_ok -gt 0 ] || { echo "published: no URL of the seed $want answers"; st=1; }
+    [ $urls_n = 0 ] || [ $urls_ok -gt 0 ] || { echo "published: no URL holds the seed $want"; st=1; }
     [ $st = 0 ] && echo "published: the seed $want can be fetched" || echo "published: FAILED: the seed $want is not published (bin/seed --publish-commands)"
     exit $st ;;
   --build)
@@ -254,19 +271,21 @@ case ${1:-} in
     # ARBACE_SEED_FORCE=1, builds it (the clean run's)
     # GTS53 (a): and by the scripts that build it (this one and bin/lib/seed-go.bash: bin/gate's :stage0 host holds the same digest)
     pins=$(seed_go_pins "$pinf" "$archs")
-    kept=1
-    for a in ${archs//,/ }; do [ -x "$out/$a/arbace" ] || kept=; done
-    if [ -n "$kept" ] && [ -z "$force" ] && [ "${ARBACE_SEED_FORCE:-}" != 1 ] && [ -f "$out/pins" ] \
-       && [ "$(cat "$out/pins")" = "$pins" ] && [ -f "$out/seed.sha256" ]; then
+    kept=1; why=$(seed_kept "$out") || kept=
+    [ -n "$kept" ] || [ ! -f "$out/pins" ] || echo "bin/seed: not kept: $why" >&2
+    if [ -n "$kept" ] && [ -z "$force" ] && [ "${ARBACE_SEED_FORCE:-}" != 1 ]; then
       echo "bin/seed: stage 0 kept: $out ($archs), built from the seed and Go of its pins (--force builds it)"
     else
       go_check --fetch || exit 1
-      rm -f "$out/seed.sha256" "$out/pins"
+      rm -f "$out/seed.sha256" "$out/pins" "$out/exes.sha256"
       t0=$(date +%s)
       seed_go_build "$goseed" "$out" ${archs//,/ } || exit 1
+      for a in ${archs//,/ }; do seed_go_scan "$out/$a/arbace" || exit 1; done
       # what stage 0 was built from (bin/lib/host.bash rebuilds it when the seed changes)
-      seed_go_want "$pinf" > "$out/seed.sha256"
-      echo "$pins" > "$out/pins"
+      # (and the executables' digests; pins last: DIR reads as kept only once every file is in)
+      a=${archs//,/ }
+      seed_go_want "$pinf" > "$out/seed.sha256" && seed_go_exes_write "$out" "$pins" ${a// //arbace }/arbace && echo "$pins" > "$out/pins" \
+        || { rm -f "$out/pins"; echo "bin/seed: --build: $out could not be pinned" >&2; exit 1; }
       echo "bin/seed: stage 0 in $(( $(date +%s) - t0 )) s: $out ($archs)"
     fi
     # stage 0's compiled namespaces (RPS95 (b)): the host's executable compiles the checkout's
@@ -299,8 +318,8 @@ case ${1:-} in
   --link)
     # review 001's fixes (doc/GATE-SURVEY.md): FROM (the main checkout's target/seed, from a linked
     # worktree) taken into OUT (default this checkout's target/seed), when --kept FROM holds: its
-    # executables by hard links (a copy where a link fails, e.g. across filesystems), its seed.sha256 and
-    # pins copied. OUT is then this checkout's own stage 0, which FROM's rm -rf (its rebuild) cannot pull
+    # executables by hard links (a copy where a link fails, e.g. across filesystems), its seed.sha256,
+    # exes.sha256 and pins copied. OUT is then this checkout's own stage 0, which FROM's rm -rf (its rebuild) cannot pull
     # away and --build or --kept OUT keeps by itself. OUT kept already: nothing linked. Checked after
     # linking: FROM still kept and each file FROM's (a rebuild there meanwhile), else OUT's are dropped
     # (exit 1). Under the stage 0 build's lock of this checkout (SEED_BUILD_LOCKED=1: the caller holds it).
@@ -353,10 +372,10 @@ case ${1:-} in
     [ "$(cd "$from" && pwd -P)" != "$(cd "$out" && pwd -P)" ] || { echo "bin/seed: not linked: $from is $out"; exit 1; }
     files= how=
     for a in ${archs//,/ }; do files="$files $a/arbace"; done
-    files="$files seed.sha256 pins" # pins last: OUT reads as kept only once every file is in
+    files="$files seed.sha256 exes.sha256 pins" # pins last: OUT reads as kept only once every file is in
     # unlink: OUT holds no stage 0 of these pins (each placed file removed: a stale own one is gone too)
     unlink_out() { local f; for f in $files; do rm -f "$out/$f" "$out/$f.link.$$"; done; }
-    rm -f "$out/pins" "$out/seed.sha256"
+    rm -f "$out/pins" "$out/seed.sha256" "$out/exes.sha256"
     # re-review 020, finding 1: an interrupted link (killed after an executable's rename, before pins) left
     # OUT with FROM's executable and no pins, and the next link's mv of a second link of the same inode
     # over it refused ("are the same file"; busybox's rename did nothing and left the temporary): an
@@ -443,7 +462,8 @@ case ${1:-} in
     [ "$revc" = "$seedcommit" ] || seedversion=
     (export ARBACE_HOST_EXE=$s0/$h/arbace
      [ -n "$seedversion" ] && export ARBACE_VERSION=$seedversion
-     seed_go_build "$goseed" "$s0" "$h" \
+     # (its digest beside it: the fixpoint of REV hashes its host whole first)
+     seed_go_build "$goseed" "$s0" "$h" && seed_go_exes_write "$s0" "--verify $revc" "$h/arbace" \
        && cd "$wt" && bin/arbace-go --fixpoint \
        && ARBACE_SEED_GO_BUILD=$fp/g3 bin/seed --make "$again") > "$log" 2>&1
     st=$?
@@ -451,7 +471,9 @@ case ${1:-} in
     if [ $st != 0 ] || [ ! -f "$again" ]; then
       wt_remove; echo "the build failed (exit $st), see $log" >&2; exit 1
     fi
-    xz -dc "$goseed" > "$TMPDIR/seed-verify.a.tar"; xz -dc "$again" > "$TMPDIR/seed-verify.b.tar"
+    # (seed-audit-1223: two tars cut to nothing by a full disk compared equal)
+    xz -dc "$goseed" > "$TMPDIR/seed-verify.a.tar" && xz -dc "$again" > "$TMPDIR/seed-verify.b.tar" \
+      || { rm -f "$TMPDIR/seed-verify.a.tar" "$TMPDIR/seed-verify.b.tar"; wt_remove; echo "bin/seed: --verify: an archive does not unpack: nothing compared" >&2; exit 1; }
     cmp -s "$TMPDIR/seed-verify.a.tar" "$TMPDIR/seed-verify.b.tar"; same=$?
     rm -f "$TMPDIR/seed-verify.a.tar" "$TMPDIR/seed-verify.b.tar"
     if [ $same = 0 ]; then

@@ -102,7 +102,7 @@ The pack's shasum: `sha256sum -c SHA256SUMS` in this directory.
 The table's last column (`emitter`) says it for every row. emit-imm-guard-1224 puts a guard on the emitter's encoding
 (arbace.asm.amd64.fit, called by arbace.kernel.native.amd64's `encode`): an immediate, a shift's count or a displacement past
 its instruction's field is refused by name, with the instruction and the value. It is never cut to the field's width. Built as
-main ruled, not ruled by the user. Of the 100 either rows, the guard refuses 91 and the emitter encodes 9:
+main ruled, not ruled by the user. Of the 100 either rows, the guard refuses 91, the matcher 1 and the emitter encodes 8:
 
 | rows | the row                                                              | llvm-mc                          | the emitter          |
 |------|----------------------------------------------------------------------|----------------------------------|----------------------|
@@ -112,7 +112,7 @@ main ruled, not ruled by the user. Of the 100 either rows, the guard refuses 91 
 | 4    | the short forms' byte past 8 bits (`addb $-129, %al`)                  | truncated (04 7f)                | refused by the guard |
 | 36   | a shift's count past the bits the CPU keeps (64 and 255 at 64 bits, 32 at 32) | an imm8 the CPU masks     | refused by the guard |
 | 8    | `movq $imm, %reg` past imm32                                          | movabsq (MOV64ri), the value kept | encoded, the same   |
-| 1    | `lock movq %rax, (%rbx)`                                              | the prefix written (#UD on the CPU) | encoded, the same |
+| 1    | `lock movq %rax, (%rbx)`                                              | the prefix written (#UD on the CPU) | refused by the matcher, as gas |
 
 The guard's rules are by the MCInst's name:
 
@@ -122,7 +122,8 @@ The guard's rules are by the MCInst's name:
 - **A shift's or a rotate's count:** below 64 at 64 bits, below 32 under 64 bits. **A bit test's offset:** below the width.
 - **A displacement:** −2^31 ≤ d < 2^31.
 
-`lock` on a mov is no value cut. It stays the matcher's, and the emitter never writes it.
+`lock` on a mov is no value cut. The matcher refuses it in gas's words since dropped-words-2-1224 ("expecting lockable instruction
+after `lock'"), and the emitter never writes it.
 
 The guard's control (guard-off, `fit/*guard*` false): the 91 rows the guard refuses are all encoded with the guard off.
 `addl $4294967296, %eax` then gives 05 00000000, an imm32 of 0; with the guard it is refused by name.
@@ -143,17 +144,17 @@ What the guard costs, measured on the VM:
 | family  | rows | ours: bytes | ours: refused | ok   | refuse | either |
 |---------|------|-------------|---------------|------|--------|--------|
 | address | 1486 | 1477        | 9             | 1477 | 8      | 1      |
-| atomic  | 104  | 102         | 2             | 101  | 2      | 1      |
+| atomic  | 104  | 101         | 3             | 101  | 2      | 1      |
 | byte    | 612  | 494         | 118           | 494  | 116    | 2      |
 | imm     | 864  | 668         | 196           | 660  | 148    | 56     |
 | lea     | 65   | 62          | 3             | 62   | 3      | 0      |
 | shift   | 200  | 149         | 51            | 149  | 15     | 36     |
 | short   | 133  | 129         | 4             | 129  | 0      | 4      |
 | sse     | 124  | 124         | 0             | 124  | 0      | 0      |
-| all     | 3588 | 3205        | 383           | 3196 | 292    | 100    |
+| all     | 3588 | 3204        | 384           | 3196 | 292    | 100    |
 
 On this side, every `ok` row gets bytes and every `refuse` row is refused (by name). The either rows are as above. x86i's
-decode of the 3,205 words: 3,205 as the form and the matcher say, 0 faults. Before the guard there were 3,296 words; the 91
+decode of the 3,204 words: 3,204 as the form and the matcher say, 0 faults. Before the guard there were 3,296 words; the 91
 the guard now refuses were llvm-mc's own bytes in main's run (3,588 of 3,588 the same). That llvm-mc run was of 9388cbc717, and
 the pack's lines for those 91 rows now say `ours: refused`. judge.sh classes them as refused by Arbace alone: a refusal by
 name, not a fault.
