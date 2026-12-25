@@ -1664,26 +1664,27 @@
                                 offs (if (= :multiple (:kind vr)) (:offsets (nth (:vs vr) variant)) (:offsets dest-ly))
                                 tv (tag-value dest-ly variant)
                                 tag-off (when tv (nth (:offsets dest-ly) (first tv)))
+                                ;; queue 600c: OperandRefBuilder::insert_field's transmute_scalar, a field's bool (i1) into
+                                ;; a pair's scalar that is not one (`Result<u8, E>`'s payload, E a two-variant enum):
+                                ;; from_immediate's zext to i8
+                                widen (fn [v sc] (cond
+                                                   (and (= "i1" (:ty v)) (not= "i1" (:imm sc)))
+                                                   (cond (= 'true (:v v)) {:ty (:imm sc) :v 1}
+                                                         (= 'false (:v v)) {:ty (:imm sc) :v 0}
+                                                         :else (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 (:v v) (symbol (:imm sc))))) {:ty (:imm sc) :v z}))
+                                                   ;; queue 600e (slice 17e): an integer field into a pair's pointer scalar
+                                                   ;; (`Result<usize, io::Error>`'s Ok, the error's repr a pointer):
+                                                   ;; transmute_scalar's inttoptr (a value, not a constant)
+                                                   (and (= "i64" (:ty v)) (= "ptr" (:imm sc)) (symbol? (:v v)))
+                                                   (let [z (fresh!)] (emit! bb (list '= z (list 'inttoptr 'i64 (:v v) 'ptr))) {:ty "ptr" :v z})
+                                                   :else v))
                                 live (concat (remove nil? (map-indexed (fn [i v] (when v [(nth offs i) v])) vals))
                                              (when tv [[tag-off (second tv)]]))]
                             (case (:kind dest-ly)
                               :zst nil
-                              :scalar (second (first live))
+                              ;; (rust-run-takes-1224: a lone scalar widened too: `ControlFlow<bool>`'s Break, the i1 into the niche's i8)
+                              :scalar (some-> (second (first live)) (widen (:scalar dest-ly)))
                               :pair (let [[sa sb boff] (:pair dest-ly)
-                                          ;; queue 600c: OperandRefBuilder::insert_field's transmute_scalar, a field's bool (i1) into
-                                          ;; a pair's scalar that is not one (`Result<u8, E>`'s payload, E a two-variant enum):
-                                          ;; from_immediate's zext to i8
-                                          widen (fn [v sc] (cond
-                                                             (and (= "i1" (:ty v)) (not= "i1" (:imm sc)))
-                                                             (cond (= 'true (:v v)) {:ty (:imm sc) :v 1}
-                                                                   (= 'false (:v v)) {:ty (:imm sc) :v 0}
-                                                                   :else (let [z (fresh!)] (emit! bb (list '= z (list 'zext 'i1 (:v v) (symbol (:imm sc))))) {:ty (:imm sc) :v z}))
-                                                             ;; queue 600e (slice 17e): an integer field into a pair's pointer scalar
-                                                             ;; (`Result<usize, io::Error>`'s Ok, the error's repr a pointer):
-                                                             ;; transmute_scalar's inttoptr (a value, not a constant)
-                                                             (and (= "i64" (:ty v)) (= "ptr" (:imm sc)) (symbol? (:v v)))
-                                                             (let [z (fresh!)] (emit! bb (list '= z (list 'inttoptr 'i64 (:v v) 'ptr))) {:ty "ptr" :v z})
-                                                             :else v))
                                           at (fn [off sc] (if-let [v (some (fn [[o v]] (when (= o off) v)) live)] (widen v sc) {:ty (:imm sc) :v 'undef}))
                                           whole (some (fn [[_ v]] (when (:pair v) v)) live)]
                                       ;; a field that is itself the whole pair (Option<&str>'s Some); queue 600c (slice 28c): its
@@ -1911,7 +1912,9 @@
                                (.startsWith ^String kind "PointerCoercion(UnsafeFnPointer") (operand! bb o)
                                (#{"Transmute" "BoxDerefTransmute"} kind)
                                (let [fl (layout lt (ty-of o)) tl (layout lt t) v (operand! bb o)]
-                                 (cond (and (= :scalar (:kind fl)) (= :scalar (:kind tl)) (= (:imm (:scalar fl)) (:imm (:scalar tl)))) v
+                                 ;; (rust-run-takes-1224: of no size, OperandValue::ZeroSized: std::array::from_fn's `[MaybeUninit<C>; 2]` to `[C; 2]`)
+                                 (cond (and (= :zst (:kind fl)) (= :zst (:kind tl))) nil
+                                       (and (= :scalar (:kind fl)) (= :scalar (:kind tl)) (= (:imm (:scalar fl)) (:imm (:scalar tl)))) v
                                        (and (= :pair (:kind fl)) (= :pair (:kind tl))
                                             (= (map :imm (take 2 (:pair fl))) (map :imm (take 2 (:pair tl))))) v
                                        (and (= :scalar (:kind fl)) (= :scalar (:kind tl)) (= :ptr (:prim (:scalar fl))) (= :int (:prim (:scalar tl))))
@@ -1935,6 +1938,15 @@
                                          ;; a constant expression, not an instruction
                                          {:ty "ptr" :v (list 'inttoptr (symbol (:imm (:scalar fl))) (:v v) 'ptr)}
                                          (let [r (fresh!)] (emit! bb (list '= r (list 'inttoptr (symbol (:imm (:scalar fl))) (:v v) 'ptr))) {:ty "ptr" :v r}))
+                                       ;; rust-run-takes-1224: a bool and another scalar of a byte (`transmute::<u8, bool>`): transmute_scalar's from_immediate
+                                       ;; and to_immediate_scalar, a zext from i1 and a truncation to it, no bitcast of i8 to i1
+                                       (and (= :scalar (:kind fl)) (= :scalar (:kind tl)) (= "i8" (:imm (:scalar fl))) (= "i1" (:imm (:scalar tl))))
+                                       (if (number? (:v v)) {:ty "i1" :v (if (odd? (long (:v v))) 'true 'false)}
+                                           (let [r (fresh!)] (emit! bb (list '= r (list 'trunc :nuw 'i8 (:v v) 'i1))) {:ty "i1" :v r}))
+                                       (and (= :scalar (:kind fl)) (= :scalar (:kind tl)) (= "i1" (:imm (:scalar fl))) (= "i8" (:imm (:scalar tl))))
+                                       (cond (= 'true (:v v)) {:ty "i8" :v 1}
+                                             (= 'false (:v v)) {:ty "i8" :v 0}
+                                             :else (let [r (fresh!)] (emit! bb (list '= r (list 'zext 'i1 (:v v) 'i8))) {:ty "i8" :v r}))
                                        (and (= :scalar (:kind fl)) (= :scalar (:kind tl)) (= (:bits (:scalar fl)) (:bits (:scalar tl)))
                                             (#{:int :float} (:prim (:scalar fl))) (#{:int :float} (:prim (:scalar tl))))
                                        ;; the same bits in another scalar class
@@ -2363,7 +2375,7 @@
                         "unreachable" (emit! bb '(unreachable))
                         "assert" (let [[_ c expected msg target unwind loc scope] t v (operand! bb c)]
                                    (if (or (and (boolean? (:v v)) (= (:v v) expected))
-                                           (and (not *overflow-checks*)
+                                           (and (or (not *overflow-checks*) (= "0" (System/getenv "RF_OVERFLOW_CHECKS")))   ; (a program's: `i32::MIN.abs()` with the checks off)
                                                 (or (= "overflow-neg" (name (first msg)))
                                                     (and (= "overflow" (name (first msg))) (#{"Add" "Sub" "Mul" "Shl" "Shr"} (str (nth msg 1)))))))
                                      (br-or-merge bb t target)
