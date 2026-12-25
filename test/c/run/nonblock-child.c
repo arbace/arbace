@@ -1,5 +1,5 @@
 /* ci-run verdict: exit 0. O_NONBLOCK is one flag of the open file description, which a child process shares, as Linux keeps it:
-   a pipe whose write end a child holds (posix_spawn of sleep) read with O_NONBLOCK answers -1 EAGAIN at once; flock on a pipe,
+   a pipe whose write end a child holds (posix_spawn of cat) read with O_NONBLOCK answers -1 EAGAIN at once; flock on a pipe,
    then a read with O_NONBLOCK, the same; a child's cat that reads a blocking pipe while the parent waits 300 ms before it
    writes gets its bytes, no EAGAIN; the parent's O_NONBLOCK on the pipe a child's cat reads is the child's too (cat's read
    EAGAIN, its status 1), set after the child's start (fcntl's F_SETFL, ioctl's FIONBIO: the review of b291726ef9's h4) or
@@ -49,18 +49,26 @@ int main(void) {
   int p[2], q[2], r[2], st;
   char b[64], out[512];
   pid_t pid;
-  long long t0;
 
+  /* the child holds the write end until h is closed, however slow the host (a sleep of 1 s had ended before the read on a
+     loaded one: crt-wait-forever-1224) */
+  int h[2];
   pipe(p);
-  char *sl[] = {"sleep", "1", 0};
-  want("spawn sleep, the pipe's write end inherited", posix_spawn(&pid, "/bin/sleep", 0, 0, sl, environ), 0);
+  pipe2(h, O_CLOEXEC);
+  posix_spawn_file_actions_t ha;
+  posix_spawn_file_actions_init(&ha);
+  posix_spawn_file_actions_adddup2(&ha, h[0], 0);
+  char *hc[] = {"cat", 0};
+  want("spawn cat, the pipe's write end inherited", posix_spawn(&pid, "/bin/cat", &ha, 0, hc, environ), 0);
+  posix_spawn_file_actions_destroy(&ha);
+  close(h[0]);
   close(p[1]);
   fcntl(p[0], F_SETFL, O_NONBLOCK);
-  t0 = ms();
   errno = 0;
   long k = read(p[0], b, 4);
   want("its read with O_NONBLOCK: EAGAIN", k == -1 && errno == EAGAIN, 1);
-  want("at once", ms() - t0 < 500, 1);
+  want("the child still there", waitpid(pid, &st, WNOHANG), 0);
+  close(h[1]);
   waitpid(pid, &st, 0);
   want("then end of file", read(p[0], b, 4), 0);
   close(p[0]);
