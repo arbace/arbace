@@ -1,6 +1,6 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
-// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225): for-ever, errors-as.
+// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225): for-ever, errors-as, two-types.
 package main
 
 import (
@@ -186,6 +186,7 @@ func main() {
 	fmt.Println(forEver(0))
 	fmt.Println(forEver(-1))
 	errorsAs()
+	litTypes()
 }
 
 // a loop of no condition (for { }), its true the reader's, which no node of the checker's keys: the view of another literal true
@@ -244,4 +245,34 @@ func errorsAs() {
 	defer func() { fmt.Println("nil target:", recover()) }()
 	var np *temporary
 	errors.As(plainErr{}, np)
+}
+
+// one literal twice in a statement at two types (a return's values, an assignment's), where the checker keeps no node of the
+// statement's form: each occurrence its own node, by its order among the statement's equal literals
+func twoTypes() (any, float64, bool, any) {
+	return 1, 1, true, true
+}
+
+func showTypes(a any, b float64) string { return fmt.Sprintf("%T %T", a, b) }
+
+type mixed struct {
+	a any
+	b float64
+}
+
+func litTypes() {
+	a, b, c, d := twoTypes()
+	fmt.Printf("%T %T %T %T\n", a, b, c, d)
+	var x any
+	var y float64
+	x, y = 1, 1
+	fmt.Printf("%T %T\n", x, y)
+	y, x = 2, 2
+	fmt.Printf("%T %T\n", x, y)
+	fmt.Println(showTypes(1, 1))
+	m := mixed{1, 1}
+	fmt.Printf("%T %T\n", m.a, m.b)
+	var e error
+	var q *int
+	fmt.Println(e == nil, q == nil)
 }

@@ -24147,6 +24147,30 @@ Before the cures, core had 76 (the JSON parser refused, iter.Pull a crash): two 
 - iter.Pull refused (status 125), as the table says (GR6: its coroutines are the runtime's). The refusal's word "assembly" is
   not this function's case (a go:linkname of the runtime), but the class is test/goi/divergences.edn's `:foreign-code`, by design.
 
+### 28.15 As built: one literal twice in a statement (2026-12-25, branch core-go-literals-1225)
+
+A literal (true, false, nil, a small number) is one object wherever the reader puts it, so the checker's nodes of it are told
+apart by their parent form, then their line, then one parent's order (CR11-G10 (a), §25.8; `arbace.kernel.go`'s `view`). A statement
+the checker keeps no node of the form of (a return, an assignment `x, y = 0, 0`) leaves its operands' nodes with the function as
+their parent. The line then gives them all, and when their types disagree (`return n, true, true` for `(int, any, bool)`) the whole
+program was refused `typed`. Same root as `for { }` in §28.14.
+
+- **The cure:** when no node has the statement for its parent, the line's nodes of the literal are taken in the checker's order,
+  the first not lowered yet, as one parent's twins already were. This holds only when there are as many of them as the statement
+  has operands of that value, its own or a `(values ...)` operand's: one to one. Otherwise the refusal stays.
+- **What was refused:** of the shapes named, a return's values and an assignment's (`x, y = 0, 0`). A call's arguments, a method's,
+  a deferred or `go` call's, `x, y := any(0), 0`, composite literals (keyed or not, a slice's, a map's) and comparisons with nil
+  of two types lowered before; each is right on both roads now.
+- **Rows:** go_diff_sample's `twoTypes`/`litTypes` (the values' dynamic types printed, Go's answer in go_diff_sample.out). At
+  764f17f7d5 the sample does not lower: `a literal the checker types two ways at line 253: 1 (["any" "int" :const] [nil "float64"
+  :const]) in (return 1 1 true true)`. Its control `two-types-order` gives the return's first 1 the second's float64, and the
+  evaluator's run differs.
+- **Two local types of one spelling in one function** (`type named interface{...}` in two blocks): refused `type`, `two types of
+  the package spelled named` (corego's types by spelling, CR11-G19 (a)). That is not the literals' views. In two functions they are
+  each the function's own and run on the evaluator.
+- Still CR11-G10 (a): an order, not a position. (b), each literal's node by its position recorded by the checker, would be exact; a
+  change to arbace.go.check, not made here.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
