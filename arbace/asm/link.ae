@@ -1420,17 +1420,19 @@
   joined), `# with: FILE...` (the other sources linked after it: relative to the test's directory, or `musl:PATH` in musl
   1.2.6's tree), `# before: FILE...` (linked before it, as crti is), `# link-error: TEXT` (the link must fail with an error
   that holds TEXT, lld's words), `# linked: FILE SHA256` (no sources: the executable FILE, relative to the test's directory, that another
-  toolchain linked, whose bytes must have the digest SHA256; riscv-gcc-1225). {:exit N :stdout S :with [...] :before [...] :link-error TEXT
+  toolchain linked, whose bytes must have the digest SHA256; riscv-gcc-1225), `# section-start: .NAME=ADDRESS...` (the sections placed there, as
+  --section-start places them; asm-statics-1225). {:exit N :stdout S :with [...] :before [...] :link-error TEXT :section-start {NAME ADDRESS}
   :linked [FILE SHA256]}."
   [^String text]
   (reduce (fn [m l]
-            (if-let [[_ k v] (re-matches #"#\s*(exit|stdout|with|before|link-error|linked):\s*(.*)" l)]
+            (if-let [[_ k v] (re-matches #"#\s*(exit|stdout|with|before|link-error|linked|section-start):\s*(.*)" l)]
               (case k
                 "exit" (assoc m :exit (Long/parseLong (str/trim v)))
                 "stdout" (update m :stdout str (read-string v))
                 "with" (update m :with into (remove empty? (str/split (str/trim v) #"\s+")))
                 "link-error" (assoc m :link-error (str/trim v))
                 "linked" (assoc m :linked (vec (remove empty? (str/split (str/trim v) #"\s+"))))
+                "section-start" (update m :section-start merge (into {} (for [w (remove empty? (str/split (str/trim v) #"\s+")) :let [[_ s a] (re-matches #"([^=]+)=(.+)" w)]] [s (Long/decode a)])))
                 "before" (update m :before into (remove empty? (str/split (str/trim v) #"\s+"))))
               m))
           {:exit 0 :stdout "" :with [] :before []}
@@ -1454,7 +1456,7 @@
                                    mattr @(requiring-resolve 'arbace.asm.riscv64.dgen/mattr)]
                                (fn [s] (f s {:mattr (if relax (conj mattr "+relax") mattr)})))
                    (requiring-resolve 'arbace.asm.amd64.obj/assemble-file))
-        link (if relax (fn [objs] ((rv-fn "link") objs {:no-relax (= relax "no-relax")})) link)
+        link (if relax (fn [objs & [o]] ((rv-fn "link") objs (merge {:no-relax (= relax "no-relax")} o))) link)
         rows (for [l (str/split-lines (slurp lst)) :when (seq l)] (str/split l #"\t"))
         res (vec (for [[n p] rows]
                    (let [v (verdict (slurp p))
@@ -1477,7 +1479,7 @@
                                  prebuilt (do (write-bytes (str work "/" n) prebuilt) {:class :built :what ""})
                                  (map? objs) objs
                                  :else
-                               (let [l (try (link objs) (catch Throwable e {:unsupported :crash :what (str e)}))]
+                               (let [l (try (if-let [ss (:section-start v)] (link objs {:section-start ss}) (link objs)) (catch Throwable e {:unsupported :crash :what (str e)}))]
                                  (cond (and (:link-error v) (:error l) (str/includes? (:error l) (:link-error v))) {:class :pass :what (str "refused: " (:error l))}
                                        (and (:link-error v) (:bytes l)) {:class :link-accepted :what (str "linked, stated: " (:link-error v))}
                                        (:bytes l) (do (write-bytes (str work "/" n) (:bytes l)) {:class :built :what ""})
