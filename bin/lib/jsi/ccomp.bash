@@ -60,6 +60,7 @@ nodes_into() {
   local out=$1 k tb src rdir rsrc f files=() incs=()
   k=$(key)
   if [ -f "$out/$lib.nodes" ] && [ "$(cat "$out/nodes.key" 2>/dev/null)" = "$k" ]; then return 0; fi
+  mkdir -p "$(dirname "$out")"
   "$root/bin/pyi-clib" fetch "$lib" > "$out.fetch" || die "fetch"
   tb=$(cat "$out.fetch"); rm -f "$out.fetch"
   . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >/dev/null
