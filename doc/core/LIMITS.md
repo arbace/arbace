@@ -246,6 +246,10 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | an implicit `operator=` that may throw over a virtual one declared noexcept | **unchecked**: taken; both compilers refuse it ([except.spec]/8) | §51 | none | built |
 | `const int &r = j;` of a `struct J { operator E(); operator int &&() const; }`, E an enumeration | **unchecked**: the `operator int &&` is called; g++ and clang++ call `operator E` for a non-const j | §51 | none | cpp-assign-value-1225 |
 | `X &operator=(X) = default;` | **unchecked**: the checker takes it; both compilers refuse it ([dcl.fct.def.default]/2) | §51 | none | cpp-assign-value-1225 |
+| `static_cast<R *>((throw 1, &d))`, a `dynamic_cast` or the conversion to a virtual base of a pointer whose operand throws before it has its value | refused: "a phi without the edge from"; without the throw it is right | §51 | none | built |
+| the address of a member function behind a comma in a conditional, `c ? (n++, &M::f) : &M::g` | refused; right without the comma | §51 | none | built |
+| `_Complex double` from a conditional over two doubles, `return c ? a : b;` (GNU) | refused | §51 | none | built |
+| `__is_nothrow_assignable(H &, const H &)` of a class that holds, or derives from, one with `operator=(Nt) noexcept` and a copy constructor that may throw | **unchecked**: ours 0, for the copy of the argument is counted; g++ and clang++ 1 | §51 | none | built |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
