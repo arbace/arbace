@@ -3583,8 +3583,8 @@ without a word.
   between gives the address back. The address is a parameter of IR's function and none of C's, so a call's integer widths are
   paired after it (`fn-sig`): before, a C++ call `c_g(-3)` of a C function with such a result gave it 4294967293.
 - **A small result that C's builder gives at an address and clang's IR in a register** (a struct of one `long double`, of one `int`
-  aligned to 16) is refused by the same name as the next; without an aggregate among its parameters it had run, the first argument
-  read as the address.
+  aligned to 16, a union of a vector and four floats): the function between lends the definition an address in its own frame and
+  gives back what the register would hold, by name and through a pointer. Before, the first argument was read as the address.
 - **Where the shapes agree nothing is written:** the program's text is the one it had.
 - **A pair no register reconciles** (a double for a struct of two longs, an x87 value, a variable argument list) is refused by name:
   `ci link: NAME is called as (...) -> ... and defined as (...) -> ...`. A pair of scalars alone is left as it was (above).
@@ -3594,15 +3594,13 @@ without a word.
   variadic. Where the program takes the address of a function another unit defines in another shape of the same registers, the
   pointer is asked at the call: `abi$pickN` answers the function between for that address and any other address itself, so a
   callback with a small struct by value works between C and C++ or Rust in either direction, and pointers stay equal.
-- **Left as it is:** a call through a pointer whose registers are not the function's: undefined in C too, but for one kind, which
-  is C's own and stops at a bad address here, not refused: a function of our C whose result of at most 16 bytes its builder gives
-  at an address (a struct of one `long double`, of one `int` aligned to 16, a union of a vector and four floats), called through a
-  pointer from IR, which reads it in a register. Also a type without a prototype or variadic, a pointer called inside a library's own units (musl's take no such aggregate), and `build-program-direct`,
-  the builder's twin that links C's units alone.
+- **Left as it is:** a call through a pointer whose registers are not the function's (undefined in C too), a type without a
+  prototype or variadic, a pointer called inside a library's own units (musl's take no such aggregate), and
+  `build-program-direct`, the builder's twin that links C's units alone.
 - **Rows**, in `test/c/call-types/`: shape-div (the C++ program alone), shape-cx (our C units and clang's C++), shape-rs (our C units
   and rustc's), shape-ir (clang's and rustc's), shape-ptr, shape-prs and shape-pir (callbacks both
   ways: our C with clang's C++ and with rustc's Rust, clang's C with rustc's), shape-mem (the widths after a result's address),
-  shape-no and shape-x87 (refusals). `CI_SHAPES_MUTANT=apart` leaves each call as it stood; shape-mem fails without `fn-sig`'s address.
+  shape-lent (the small results at an address), shape-no (the refusal). `CI_SHAPES_MUTANT=apart` leaves each call as it stood; shape-mem fails without `fn-sig`'s address.
 
 **`-ftrapv`** (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main; before it a named limit, crops-silent-2-1223's
 review): gcc's code ends the program by `abort` (status 134, no message: libgcc's `__addvsi3` and its kin) where a signed `int`,

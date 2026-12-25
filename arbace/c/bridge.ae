@@ -104,6 +104,7 @@
        :args (vec (map-indexed (fn [i p] (param-shape (get dps i) p)) ps))
        :wide (vec (for [p ps] (when (= 'pw (first p)) (nth p 2))))
        :address (boolean (and ret (m-size ret) (not hid)))
+       :small (boolean (and ret (m-size ret) (not hid) (<= (long (m-size ret)) 16)))
        :variadic (= 1 va)})))
 
 (defn- alike? "Two shapes the engines pair as they stand." [a b]
@@ -139,6 +140,14 @@
 
 (defn- places "Each of the shapes' place, in eightbytes." [ss] (vec (reductions + 0 (map #(count (words %)) ss))))
 
+(defn- lent?
+  "Whether the definition d gives back at most 16 bytes at an address (C's builder: a struct of one long double, of one int aligned to
+  16, a union of a vector and four floats), its first argument, where the call passes none and reads a register: the function between
+  lends it an address of its own frame."
+  [call d]
+  (and (:small d) (not (:address call)) (not (#{"v" "f?"} (:ret call)))
+       (= (inc (count (mapcat words (:args call)))) (count (mapcat words (:args d))))))
+
 (defn- refuse [nm call d why]
   (let [say (fn [{:keys [ret args]}] (str "(" (str/join " " args) ") -> " (or ret "a scalar or nothing")))]
     (throw (ex-info (str "ci link: " nm " is called as " (say call) " and defined as " (say d) ": " why) {:ci/refused :abi}))))
@@ -147,7 +156,8 @@
   "The function between a call of the shape `call` and the definition d of the function nm: its code command (its own number ?f0, the
   definition's ?f1), at sig, the definition's integer widths (arbace.c.build/fn-sig)."
   [nm call d sig]
-  (let [dw (vec (mapcat words (:args d)))
+  (let [lent (lent? call d) d (if lent (update d :args (comp vec rest)) d)
+        dw (vec (mapcat words (:args d)))
         ;; a scalar the caller's unit does not record is a float where the definition takes one float in the register, else a double
         call (update call :args (fn [as] (vec (map (fn [s p] (if (= s "f?") (if (= "e" (get dw p)) "e" "f") s)) as (places as)))))
         cw (vec (mapcat words (:args call)))
@@ -175,13 +185,14 @@
         tail (into {} (for [[s p] (map vector (:args call) cp) :let [n (or (m-size s) 0) k (rem (long n) 8)] :when (pos? k)] [(+ (long p) (quot (long n) 8)) k]))
         word (fn [^long p] (let [v (list 'ld "i64" (at (* 8 p)))]
                              (if-let [k (tail p)] (list 'bin "and" "u64" v (list 'i (dec (bit-shift-left 1 (* 8 (long k)))))) v)))
-        args (vec (map-indexed (fn [i s] (let [o (* 8 (long (dp i))) w (get-in sig [1 i])]
+        args (vec (map-indexed (fn [i s] (let [o (* 8 (long (dp i))) w (get-in sig [1 (if lent (inc (long i)) i)])]
                                            (cond (m-size s) (list 'am (at o) (m-size s))
                                                  (= s "w") (list 'aw (list 'wld (nth (:wide d) i) (at o)))
                                                  (= s "i") (list 'ai (let [v (word (long (dp i)))] (if (#{"i8" "u8" "i16" "u16" "i32" "u32"} w) (list 'cv w v) v)))
                                                  (= s "e") (list 'af (list 'fld "f32" (at o)))
                                                  :else (list 'af (list 'fld "f64" (at o))))))
                                (:args d)))
+        args (if lent (into [(list 'ai (at back))] args) args)
         f '(fnref ?f1)
         cr (:ret call) crw (rw cr)
         ;; the definition's result into the frame at `back`, its registers' bytes
@@ -189,10 +200,11 @@
         _ (when (and d-hid (not c-hid) (not= cr "v"))
             (when-not (and (= 1 (count drw)) (same-word? (first drw) (if (= cr "f?") "f" cr))) (refuse nm call d "no register holds the one as the other")))
         _ (when (and d-hid c-hid (not (and (= (count drw) (count crw)) (every? identity (map same-word? crw drw))))) (refuse nm call d "no register holds the one as the other"))
-        _ (when (and c-hid (not d-hid))
+        _ (when (and c-hid (not d-hid) (not lent))
             (when-not (or (<= (count crw) 1) (= cr "m16ii")) (refuse nm call d "no register holds the one as the other")))
         e1 (first crw)
-        take-it (cond d-hid (list 'ei (list 'call f args 1 back))
+        take-it (cond lent (list 'ecall f args)
+                      d-hid (list 'ei (list 'call f args 1 back))
                       c-hid (cond (nil? e1) (list 'ecall f args)
                                   (#{"f" "e"} e1) (list 'ef (list 'fst (if (= "e" e1) "f32" "f64") (at back) (list 'fcall f args)))
                                   (= 2 (count crw)) (list 'ew (list 'wst "u128" (at back) (list 'wcall f args)))
@@ -201,6 +213,8 @@
         give (cond given '(ret (reti (ld "i64" (fp 0))))
                    c-hid (list 'ret (list 'retm (at back) 0 (m-size cr)))
                    (= cr "v") nil
+                   lent (case cr "i" (list 'ret (list 'reti (list 'ld "i64" (at back)))) "w" (list 'ret (list 'retw (list 'wld "u128" (at back))))
+                              (list 'ret (list 'retf (list 'fld (if (= "e" cr) "f32" "f64") (at back)))))
                    d-hid (if (= cr "i") (list 'ret (list 'reti (list 'ld "i64" (at back))))
                              (list 'ret (list 'retf (list 'fld (if (= "e" (first drw)) "f32" "f64") (at back)))))
                    (= cr "i") (list 'ret (list 'reti (list 'call f args)))
@@ -208,7 +222,7 @@
                    :else (list 'ret (list 'retf (list 'fcall f args))))]
     (list 'code '?f0 off 0 (* 16 (quot (+ n 16 15) 16)) 0 0 (vec ps)
           (list 'do (vec (concat ;; what an aggregate shorter than its registers leaves of them is zero
-                                 (when (or c-hid d-hid) [(list 'x (list 'ei (list 'zero (at back) 16)))])
+                                 (when (or c-hid d-hid lent) [(list 'x (list 'ei (list 'zero (at back) 16)))])
                                  (when take-it [(list 'x take-it)])
                                  (when (and (= cr "v") (not take-it)) [(list 'x (list 'ecall f args))])
                                  (when give [give])))))))
@@ -217,9 +231,10 @@
   "Whether the registers of a call of the shape `call` are those the definition d reads and gives back: the two may be one function's."
   [call d]
   (let [cw (mapcat words (:args call)) dw (mapcat words (:args d))
-        cr (:ret call) dr (:ret d) rw (if (= cr "v") [] (words cr))]
+        cr (:ret call) dr (:ret d) rw (if (= cr "v") [] (words cr))
+        lent (lent? call d) dw (if lent (rest dw) dw)]
     (and (= (count cw) (count dw)) (every? identity (map same-word? cw dw))
-         (cond (empty? rw) true
+         (cond (or lent (empty? rw)) true
                (= dr "v") false
                (nil? dr) (or (= 1 (count rw)) (= cr "m16ii"))
                :else (let [xs (words dr)] (and (= (count rw) (count xs)) (every? identity (map same-word? rw xs))))))))
