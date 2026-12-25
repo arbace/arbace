@@ -208,6 +208,25 @@
     (doseq [nm (::no-pexp (meta params))] (enter! s nm {:e :pack :kind :value :elems [] :pos -1}))
     s))
 
+(defn- member-hides!
+  "cpp-param-shadow-1224 ([temp.local]/7: \"In the definition of a member of a class template that appears outside of the class
+  template definition, the name of a member of the class template hides the name of a template-parameter of any enclosing class
+  templates\"): the scope `s` binding an enclosing class template's parameters for a member's definition outside the class, less the
+  names a member of the class whose scope is `cs` declares, or of a class it is nested in: those names are the members' there (before,
+  `template <class U> void A<U>::f() { U u = 300; }` with A's `typedef int U;` was a char for A<char>). Not a member template's own
+  parameters, which no call here binds. `s` itself. Open: a member template's definition outside the class (attach-member-template!),
+  whose one scope serves both its declaration's match and its body: hiding the names there loses the template (`template <class B>
+  template <class C> void A<B>::g(C)` with A's `typedef short B;`: no candidate for the call); it still takes the parameter."
+  [s cs]
+  (let [^java.util.HashMap m (:names s)]
+    (doseq [nm (vec (keys m))
+            :when (loop [c cs] (cond (nil? c) false
+                                     (= :class (:kind c)) (if (.get ^java.util.HashMap (:names c) nm) true (recur (:parent c)))
+                                     (= :tparams (:kind c)) (recur (:parent c))
+                                     :else false))]
+      (.remove m nm)))
+  s)
+
 (declare packs-named elementwise)
 
 (defn- cx-expand-pexp
@@ -6480,9 +6499,10 @@
         ;; (cpp-sema-misc: a member of a member class template defined outside both, attach-nested!'s :outer, the outer head's
         ;; names bound to the enclosing specialization's arguments first)
         s0 (if-let [[onames oparams oargs] (:outer o)]
-             (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) onames oparams) oargs nil)
+             (member-hides! (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) onames oparams) oargs nil) (:scope c))
              (:scope c))
-        s (bind-scope s0 (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)]
+        ;; (cpp-param-shadow-1224: less the names a member of the class hides, [temp.local]/7, member-hides!)
+        s (member-hides! (bind-scope s0 (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil) (:scope c))]
     (case (:k o)
       ;; a member class defined outside its class template (template <class T> class Out<T>::In {...}): the
       ;; specialization's member class defined from it, its members' definitions instantiated on use

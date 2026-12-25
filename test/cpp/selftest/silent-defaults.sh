@@ -33,9 +33,10 @@
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
 # cpp-param-shadow-1224: tparam-shadow-*, a template parameter's name declared again within its scope ([temp.local]/6), refused by name
-# (generated silently before); tparam-ok-*, the right neighbours ([temp.local]/7 in a block, /8, siblings, a friend's name), their .out by the
-# standard, the queue's for-main-cxx/ to be run by g++ 15.2 and clang++ 23. Not here: /7 in a member's definition outside its class whose
-# member hides the parameter of its name, which the generator gets wrong (it takes the parameter; checker-right/tparam-hidden-ool*).
+# (generated silently before; refused by both g++ 15.2 and clang++ 23, main's runs); tparam-ok-*, the right neighbours ([temp.local]/7,
+# /8, siblings, a friend's name) with their output by both compilers, and those the compilers differ on, which we take (using-nondep-base,
+# member-nondep-base, init-capture) or both take (using-block). hidden-ool and hidden-ool-class, /7 in a member's definition outside its
+# class, failed silently before (44 for 300, 8 for 3), hidden-ool-class's output by the standard (not in main's runs).
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
