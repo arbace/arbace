@@ -8,7 +8,9 @@
 ;; attribute whose length its structure does not fill is kept as bytes, both printed back byte for byte. And the symbolic layer (JV2):
 ;; a class's symbolic forms by hand, assembled with the assembler's choices and read again to the same forms, the choices checked
 ;; (wide, ldc_w past entry 255, javac's fatcode past 32 KB, every frame kind, a duplicate member reference, unreferenced entries),
-;; then the same forms with other choices stated (ldc_w, goto_w, a full frame, a method order) kept. A script:
+;; then the same forms with other choices stated (ldc_w, goto_w, a full frame, a method order) kept. And the constant pool's count
+;; (queue 770): test/jvm/fixtures/pool's class files, wide entries last, in the middle, two in a row and none, and the malformed
+;; counts the forms keep (:pool-count), each printed back byte for byte. A script:
 ;;
 ;;   EXE test/jvm/unit.ae        prints pass or FAIL a line a test, exit status 1 on a failure
 ;;
@@ -317,5 +319,34 @@
   (is "version 50 is left as it is" '[] (make (cls 50 "m" "()V" 9 0 '[T [goto T]] [] [])))
   (is "the table before the type annotations, as javac has it" '[LineNumberTable StackMapTable RuntimeVisibleTypeAnnotations]
       (mapv first (make (cls 70 "m" "()V" 9 0 '[T [goto T]] [] '[(LineNumberTable [T 1]) (RuntimeVisibleTypeAnnotations)])))))
+;; the constant pool's count (queue 770, found by review 769b: a file whose last entry is a Long and whose count leaves out
+;; that entry's second slot printed back with the count one more): test/jvm/fixtures/pool's class files, each the class T extends
+;; java/lang/Object with no member and the pool [1 (Utf8 "T")] [2 (Class 1)] [3 (Utf8 "java/lang/Object")] [4 (Class 3)] and then
+;; no-wide [5 (Integer 3)]; long-last [5 (Long 1)]; double-last [5 (Double 1.0)]; wide-middle [5 (Long 1)] [7 (Utf8 "x")];
+;; two-wide-last [5 (Long 1)] [7 (Double -0.0)]; two-wide-middle [5 (Double 2.5)] [7 (Long -1)] [9 (Utf8 "x")], their counts
+;; JVMS 4.1's and 4.4.5's (the last index plus its slots); and three malformed, their counts kept as :pool-count: long-last-short
+;; and double-last-short (769b's probe: long-last with the count 6, its Long's second slot past the pool; HotSpot's "Invalid
+;; constant pool entry 5"), count-zero (the count 0, no entry; "Illegal constant pool size 0"). Each read, printed back byte for
+;; byte and its text read back (the round trip's judge), its symbolic forms assembled byte for byte (but count-zero's: its this_class names no entry), and the format checks' verdict.
+(require '[arbace.repr.jvm.checks :as checks])
+(doseq [[f stated verdict] [["no-wide" nil "ok"] ["long-last" nil "ok"] ["double-last" nil "ok"] ["wide-middle" nil "ok"]
+                            ["two-wide-last" nil "ok"] ["two-wide-middle" nil "ok"]
+                            ["long-last-short" 6 :pool-entry] ["double-last-short" 6 :pool-entry] ["count-zero" 0 :pool-size]]]
+  (let [b (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str "test/jvm/fixtures/pool/" f ".class"))))
+        form (full/decode b)
+        what (str "the pool's count, " f)
+        v (checks/check b)]
+    (report (str what ": printed back byte for byte") (java.util.Arrays/equals b (full/encode form)) "")
+    (report (str what ": the round trip's judge") (= :pass (first (jvm/roundtrip b))) (pr-str (take 2 (jvm/roundtrip b))))
+    (report (str what ": :pool-count " stated) (= stated (:pool-count (second form))) (pr-str (second form)))
+    (when (seq (rest (nth form 2)))   ; count-zero's this_class names no entry: no symbolic forms
+      (report (str what ": symbolic, assembled byte for byte") (java.util.Arrays/equals b (jvm/assemble (jvm/symbolic form))) ""))
+    (report (str what ": the format checks, " verdict) (= verdict (if (= "ok" (:verdict v)) "ok" (:check v))) (pr-str v))))
+;; a stated count the entries cannot be read from is refused, not printed
+(doseq [n [5 8 9]]
+  (let [form (full/decode (java.nio.file.Files/readAllBytes (.toPath (java.io.File. "test/jvm/fixtures/pool/long-last.class"))))
+        bad (apply list (assoc (vec form) 1 (assoc (second form) :pool-count n)))]
+    (report (str "the pool's count, :pool-count " n " over long-last refused")
+            (try (full/encode bad) false (catch Exception e (.contains (str (.getMessage e)) "constant pool count"))) "")))
 
 (System/exit (if (zero? @failures) 0 1))
