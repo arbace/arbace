@@ -636,7 +636,9 @@
   "[[class-id entity] ...]: the members named `nm` in class `id` or, if none, in its bases ([class.member.lookup]: the
   bases' sets merged, a set found in a base of another found one's class dropped -- dominance through virtual bases;
   of the rest the first). `unqualified?`: an unqualified name in a template's specialization does not look into a base
-  that was dependent in the pattern ([temp.dep]/4: two-phase lookup's first phase; this-> and qualified names do)."
+  that was dependent in the pattern ([temp.dep]/4: two-phase lookup's first phase; this-> and qualified names do), nor into such
+  a base of the current instantiation (:current, `struct L : O` in O); the bases of any other class are all looked into, dependent or
+  not where it was written: X<int>'s B<T> is B<int> for `struct D : X<int>` (cpp-dep-bases-1225; ::v had been D's v)."
   ([id ^String nm] (class-lookup id nm false))
   ([id ^String nm unqualified?]
    (let [c (abi/cls id)
@@ -648,7 +650,7 @@
        (mapv (fn [e] [id e]) own)
        ;; (cpp-tzdb: a base whose type is no class, a pattern's dependent base without a class id, holds no member: the
        ;; lookup had recurred on nil, a crash in tzdb.cc)
-       (let [found (keep #(when (:cls %) (seq (class-lookup (:cls %) nm unqualified?))) (if unqualified? (remove :dependent (:bases c)) (:bases c)))
+       (let [found (keep #(when (:cls %) (seq (class-lookup (:cls %) nm (and unqualified? (:current %))))) (if unqualified? (remove :dependent (:bases c)) (:bases c)))
              keep? (fn [r] (not-any? (fn [o] (abi/derived-from? (ffirst o) (ffirst r))) found))
              kept (filter keep? found)]
          ;; (cpp-decl2, the checker: [class.member.lookup]/6, the sets of two bases' classes differing make the lookup
@@ -4081,13 +4083,13 @@
         (if-let [[_ nm] (re-find #"^([A-Za-z_]\w*)(?![\w:<])" t)]
           ;; unqualified: the first base, breadth first, that declares it
           (when (empty? (.get ^java.util.HashMap (:names cs) nm))
-            (loop [todo (map :cls (remove :dependent (:bases (abi/cls cid)))) seen #{}]
-              (when-let [b (first todo)]
-                (let [c (abi/cls b)]
+            (loop [todo (remove :dependent (:bases (abi/cls cid))) seen #{}]
+              (when-let [b0 (first todo)]
+                (let [b (:cls b0) c (when b (abi/cls b))]
                   (cond (or (nil? b) (nil? c) (seen b)) (recur (rest todo) (conj seen b))
                         :else (if-let [[acc] (priv c nm)]
                                 (when (and (= :private acc) (not (cx-type-friend? b acc))) (bad c nm))
-                                (recur (concat (rest todo) (map :cls (remove :dependent (:bases c)))) (conj seen b))))))))
+                                (recur (concat (rest todo) (if (:current b0) (remove :dependent (:bases c)) (:bases c))) (conj seen b))))))))
           (when-let [[_ q nm] (re-find #"^((?:[A-Za-z_]\w*::)+)([A-Za-z_]\w*)(?![\w:<])" t)]
             (let [parts (vec (remove str/blank? (str/split q #"::")))
                   ce (try (first (filter #(= :type (:e %)) (lookup-qualified cs parts))) (catch arbace.lang.ExceptionInfo _ nil))
@@ -5868,47 +5870,82 @@
       ;; (the members under instantiation now, not at the declaration's: cx-member-in-progress)
       (f *cx-members-in-progress*))))
 
+(defn- scope-head?
+  "Whether the scope `s` is of a template's specialization, one not written as an explicit specialization: its parameters' (:tparams; the
+  specialization's own name is there too, a type without :targ), its class's, its function's -- a generic closure's too."
+  [s]
+  (case (:kind s)
+    :tparams (boolean (some (fn [[_ es]] (some #(or (:targ %) (not= :type (:e %))) es)) (seq (:names s))))
+    :class (let [c (abi/cls (:cls s))] (boolean (and (:tmpl c) (not (:espec c)))))
+    :fn (boolean (some (fn [p] (and (vector? p) (= :local (first p)) (map? (second p)) (:tinst (second p)) (not (:cx-espec (some-> (:id (second p)) fnd))))) (take-last 1 (:path s))))
+    false))
+
+(defn- templated-scope?
+  "Whether what is declared in the scope `s` is a templated entity's, [temp.pre]/8: within a template's specialization (scope-head?), not
+  within an explicitly specialized member class (:espec-member)."
+  [s]
+  (loop [s s] (cond (nil? s) false (and (= :class (:kind s)) (:espec-member (abi/cls (:cls s)))) false (scope-head? s) true :else (recur (:parent s)))))
+
 (defn- enclosing-dependent-base?
-  "a80665d's d4 and main's lookup cases (cpp-friends-2-1224): whether the base specifier `qt` of a class defined in `scope` is a
-  dependent base by an enclosing template, [temp.dep.type]/9-10 with [temp.dep.general]/3 -- a member class of a class template's
-  specialization (O<int>::C), a local class of a function template's (L) --, which no class template's own instance marks
-  (template.ae's :dep-bases, its own head only). Dependent when
-  - the specifier, resolved again in `scope` with every enclosing template's parameter (each :tparams scope's bindings: a type's
-    marked :targ, not the instance's own name the scope also holds; a pack's aside) standing for itself, is dependent: B<T>,
-    O<T>::K; or
-  - it names a class nested in an enclosing class template's specialization, a member of the current instantiation and so a
-    dependent type that is not the current instantiation (g++ 15.2 and clang++ 23 alike, main's measure): K, O::K, an alias
-    `using KK = K;` -- unless the specifier names that specialization by a template-id, O<int>::K, which the first test judges.
-  B<int>, and a base naming no enclosing template's entity, stay searched."
-  [scope qt bid]
-  (let [ps (for [s (loop [s scope acc []] (if s (recur (:parent s) (if (= :tparams (:kind s)) (conj acc s) acc)) acc))
-                 [nm es] (seq (:names s)) :let [e (peek (vec es))]
-                 :when (and (map? e) (not= :pack (:e e)) (or (not= :type (:e e)) (:targ e)))]
-             [nm e])
-        ids (when (and (seq ps) qt) (set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str qt))))
-        ;; the class template specializations enclosing the class (their class scopes on the way out)
-        insts (when qt (set (for [s (iterate :parent scope) :while s :when (= :class (:kind s))
-                                  :let [c (abi/cls (:cls s))] :when (and c (:tmpl c))]
-                              (:id c))))]
-    (boolean
-      (or (when (some #(contains? ids (first %)) ps)
-            (let [ss (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope) :extern-c (:extern-c scope))]
-              (doseq [[nm e] ps]
-                (enter! ss nm (case (:e e)
-                                :type {:e :type :ty {:k :tparam :i 0 :tid -1 :name nm} :pos -1}
-                                (:tmpl :ttp) {:e :ttp :i 0 :tid -1 :pos -1}
-                                {:e :nttp :i 0 :tid -1 :ty (:ty e) :pos -1})))
-              (try ((requiring-resolve 'arbace.cpp.template/dependent?)
-                    (binding [*decltype-failed* nil *dt-own* nil *on-refusal* nil] (resolve-type ss (str qt))))
-                   (catch arbace.lang.ExceptionInfo _ false))))
-          (when (seq insts)
-            (let [outers (when bid (loop [c (abi/cls bid) out []]
-                                     (if (and c (= :class (:kind (:outer c))))
-                                       (recur (abi/cls (:cls (:outer c))) (conj out (:cls (:outer c))))
-                                       out)))
-                  in (some insts outers)]
-              (and in (not (contains? insts bid))
-                   (not (re-find (re-pattern (str "(?:^|[^A-Za-z_0-9])" (java.util.regex.Pattern/quote (str (:name (abi/cls in)))) "\\s*<")) (str qt))))))))))
+  "cpp-dep-bases-1225 (cpp-friends-2-1224's, one rule for its cases): whether the base specifier `qt` of a class declared in `scope` names
+  a dependent base by a template that encloses the class, [temp.dep.type]/9-10 with [temp.dep.general]/3: the base's type is dependent where
+  the class is written. An instance's scopes hold what the template's names became, so the specifier is resolved again in a scope where each
+  of its names that depends there stands for itself:
+  - an enclosing template's parameter, B<T>; one that is a pack, B<Ts>..., makes the specifier dependent;
+  - a member class of a class template's specialization and a class local to a templated function, K, O::K, B<K>, L2: a member of the current
+    instantiation, or a type of a templated function, dependent and not the current instantiation itself; a member class template, M<int>;
+  - an alias declared in such a scope, when the type written for it is dependent (:alias-text);
+  - a parameter of a templated function whose written type is dependent or has a placeholder, B<decltype(x)>.
+  The class's own enclosing specialization is the current instantiation: no dependent base alone (`struct L : O`), dependent in an
+  argument or a qualifier. O<int>::K, B<int> and a name declared outside of every template do not depend; nor does anything in an explicit
+  specialization, by it."
+  ([scope qt] (enclosing-dependent-base? scope qt 0))
+  ([scope qt ^long depth]
+   (let [qt (str/trim (str/replace (str qt) #"\s*\.\.\.\s*$" ""))]
+     (boolean
+       (when (and (< depth 16) (seq qt) (templated-scope? scope))
+         (let [chain (vec (take-while some? (iterate :parent scope)))
+               current (set (keep #(when (= :class (:kind %)) (:cls %)) chain))
+               ;; O::Y, a member of the current instantiation: Y, found in it by its name alone
+               qt (reduce (fn [qt id] (str/replace qt (re-pattern (str "(?<![\\w:>]|::\\s)" (java.util.regex.Pattern/quote (str (:name (abi/cls id)))) "\\s*::\\s*(?!template\\b)")) "")) qt current)
+               own (fn [nm] (some (fn [s] (when-let [es (seq (.get ^java.util.HashMap (:names s) (ucn-name nm)))] [s (peek (vec es))])) chain))
+               ph (fn [nm] {:e :type :ty {:k :tparam :i 0 :tid -1 :name nm} :pos -1})
+               ;; [NAME ENTITY], or ::dependent for the specifier whole
+               stand (fn [nm]
+                       (let [[s e] (own nm) id (some-> (:ty e) abi/unq :id)]
+                         (when (and s (map? e) (not= :ns (:kind s)) (templated-scope? s))
+                           (cond
+                             (= :pack (:e e)) ::dependent
+                             (or (:targ e) (and (= :tparams (:kind s)) (not= :type (:e e)))) [nm (case (:e e) :type (ph nm) (:tmpl :ttp) {:e :ttp :i 0 :tid -1 :pos -1} {:e :nttp :i 0 :tid -1 :ty (:ty e) :pos -1})]
+                             (and (= :tmpl (:e e)) (= :class (:tk e)) (= :class (:kind s))) [nm {:e :ttp :i 0 :tid -1 :pos -1}]
+                             (= :type (:e e))
+                             (cond (:alias-text e) (when (enclosing-dependent-base? s (:alias-text e) (inc depth)) [nm (ph nm)])
+                                   (:typedef e) nil
+                                   (contains? current id) (when-not (or (= nm qt) (re-find (re-pattern (str "(?:^|\\W)" nm "\\s*<")) qt)) [nm (ph nm)])
+                                   :else [nm (ph nm)])
+                             (and (= :var (:e e)) (= :param (:storage (var* (:id e)))))
+                             (let [f (some-> (second (peek (vec (:path s)))) :id fnd)
+                                   t (some #(when (and (= "ParmVarDecl" (:kind %)) (= nm (:name %))) (get-in % [:type :qualType])) (kids (:node f)))]
+                               (when (and t (or (re-find #"\bauto\b" t) (enclosing-dependent-base? (or (:def-scope f) (:scope f) s) (str/replace t #"[&*\s]+$" "") (inc depth))))
+                                 ::dependent))
+                             :else nil))))
+               ps (vec (keep stand (distinct (re-seq #"[A-Za-z_][A-Za-z_0-9]*" qt))))]
+           (cond (empty? ps) false
+                 (some #(= ::dependent %) ps) true
+                 :else (let [ss (new-scope :tparams scope :internal (:internal scope) :cls (:cls scope) :extern-c (:extern-c scope))]
+                         (doseq [[nm e] ps] (enter! ss nm e))
+                         (try ((requiring-resolve 'arbace.cpp.template/dependent?)
+                               (binding [*decltype-failed* nil *dt-own* nil *on-refusal* nil] (resolve-type ss qt)))
+                              (catch arbace.lang.ExceptionInfo _ false))))))))))
+
+(defn- current-instantiation?
+  "Whether the base specifier `qt` of a class declared in `scope`, the class `id`, names the current instantiation, [temp.dep.type]/1: an
+  enclosing class template's specialization by its injected-class-name, O, or with the template's own parameters, O<T>."
+  [scope qt id]
+  (boolean
+    (when (some #(and (= :class (:kind %)) (= id (:cls %))) (take-while some? (iterate :parent scope)))
+      (let [qt (str/trim (str qt)) i (.indexOf qt "<")]
+        (or (neg? i) (enclosing-dependent-base? scope qt))))))
 
 (defn- declare-class! [scope0 n]
   (or (cx-lazy-member-class! scope0 n)
@@ -6050,8 +6087,11 @@
                                          ;; a base dependent in a template's pattern (CODEGEN.md G3: [temp.dep]/4)
                                          (or (contains? (:dep-bases (abi/cls id)) bi)
                                              ;; (cpp-friends-2-1224: or on an enclosing template's parameter, a class no instance marked)
-                                             (and (not (contains? (abi/cls id) :dep-bases)) (nil? ss) (enclosing-dependent-base? scope qt (:id bt))))
-                                         (assoc :dependent true)))))
+                                             ;; (cpp-dep-bases-1225: a member class template's instance by the templates around its own head too)
+                                             (and (not (:espec-member (abi/cls id))) (or (not (contains? (abi/cls id) :dep-bases)) (templated-scope? (:parent scope))) (enclosing-dependent-base? scope qt)))
+                                         (assoc :dependent true)
+                                         ;; (the current instantiation, `struct L : O` or O<T> in O: its own dependent bases stay unsearched; O<int> is any class)
+                                         (current-instantiation? scope qt (:id bt)) (assoc :current true)))))
       ;; (queue 463, the checker: the class's definition, where an implicitly deleted special member's reason is reported)
       (when (and (checking?) (:range n)) (abi/update-cls! id assoc :cx-node {:range (:range n)}))
       ;; (cpp-last-d, the checker: [class.compare.default]/5, whether the class definition explicitly declares an == operator
@@ -6986,6 +7026,8 @@
                                                              abi/int*)
                                                          (throw x))))))))
                        :pos (long (or (:_b n) 0))}
+                ;; (cpp-dep-bases-1225: the type as written, for enclosing-dependent-base?)
+                (and (not= :ns (:kind scope)) (templated-scope? scope)) (assoc :alias-text qt)
                 ;; (CX12, the checker: a member typedef's access)
                 (and (= :class (:kind scope)) *member-access*) (assoc :access *member-access*)
                 ;; (cpp-tmpl-c, the checker: a typedef declared with GNU's noreturn attribute, its type a pointer to a
@@ -14577,17 +14619,17 @@
               ;; definition; a base's, complete before, all)
               kpos (long (or (:_b k) 0))
               before? (fn [e] (or (zero? kpos) (nil? (:pos e)) (zero? (long (:pos e))) (< (long (:pos e)) kpos)))
-              in-cls (fn in-cls [cid seen own?]
+              in-cls (fn in-cls [cid seen own? cur?]
                        (when (and cid (not (contains? seen cid)))
                          (let [c (abi/cls cid)]
                            (or (some-> (:scope c) :names (as-> ^java.util.HashMap m (.get m bare)) (as-> es (some #(when (or (not own?) (before? %)) (cls-of %)) es)))
                                ;; (a80665d's reading, q1p: a base dependent in the pattern, :dependent, never searched, at the definition or the
                                ;; instance, [temp.dep.general]/3: ::F the friend of D<T> : B<T>)
-                               (some #(in-cls (:cls %) (conj seen cid) false) (remove :dependent (:bases c)))))))]
+                               (some #(in-cls (:cls %) (conj seen cid) false (:current %)) (if cur? (remove :dependent (:bases c)) (:bases c)))))))]
           (loop [s cs]
             (cond (nil? s) nil
                   (= :ns (:kind s)) (in-ns s)
-                  (= :class (:kind s)) (or (in-cls (:cls s) #{} true)
+                  (= :class (:kind s)) (or (in-cls (:cls s) #{} true true)
                                            (recur (:parent s)))
                   (= :tparams (:kind s)) (recur (:parent s))
                   :else nil)))
@@ -21833,7 +21875,7 @@
                          (when (and (= "CXXThisExpr" (:kind o)) (:implicit o) (not (:lambda ctx)))
                            (when-let [cid (some-> (:fn-id ctx) fnd :cls)]
                              (let [nm (:name m)]
-                               (and (some :dependent (:bases (abi/cls cid)))
+                               (and (some #(or (:dependent %) (:current %)) (:bases (abi/cls cid)))
                                     (empty? (try (class-lookup cid nm true) (catch arbace.lang.ExceptionInfo _ [:x])))
                                     (seq (try (class-lookup cid nm false) (catch arbace.lang.ExceptionInfo _ nil)))
                                     (seq (filter #(#{:fn :tmpl :var :field :enumerator :declconst} (:e %))

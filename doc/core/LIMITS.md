@@ -126,6 +126,8 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | the checker's: `int (*p)(int) noexcept = M::g;` of a static member set with a template, without `&` | refused; both compilers take it, and `&M::g` is taken here | doc/cpp/SPEC.md §15.1 | none | built |
 | bit-fields in an `ms_struct` class | refused by name | doc/cpp/SPEC.md §15 | test/cpp/selftest/silent | built |
 | a class template's static member template: its partial or explicit specialization outside the class (`template <> template <> int X<int>::d<int> = 3;`), its definition when it is a member class's (`int X<T>::Y::d = 1;`) | refused by name | §51 | none | cpp-loud-1224 |
+| a static data member of a member class of an explicit specialization, defined outside, `int Q<int>::C::s = 5;` | refused by name; its functions are taken | §51 | none | built |
+| a base by an alias template that does not use its parameter, `struct D : Al<T>` of `template <class> using Al = B<int>;` | searched by unqualified names, as clang++ and CWG 1558's direction; g++ takes it for a dependent base | doc/cpp/CODEGEN.md | none | built |
 | a template's static member that a default argument alone names, `int d(int x = S<int>::v)` | initialized where the first call stands, g++ before the function; the order is not specified | §51 | none | cpp-loud-1224 |
 | `decltype(auto) r((x));`, a declaration as a `switch`'s condition | refused by name | §51 | none | cpp-loud-1224 |
 | `f(N)` with a template's N = 0 for a pointer | refused; g++ takes it, the standard does not | §51 | none | asked (to tell) |
