@@ -41,6 +41,7 @@ use.\n"
           ^{:tag any :doc "the interpreted Java frames when it was made (InterpTrace's snapshot), or nil\n"} interpTrace
           ^{:tag (* RefArray)} stackTrace
           ^{:tag string :doc "the class whose leading frames the trace leaves out when it is made (ElideTop), or \"\"\n"} elide
+          ^{:tag int32 :doc "how often the trace was filled in (ourStackTrace)\n"} fills
           ^{:tag (slice Throwable_I)} suppressed
           ^bool noSuppression
           ^bool notWritable
@@ -140,37 +141,55 @@ nothing (no JFR).\n"
 
 (go/method Impl_FillInStackTrace__Throwable ^Throwable_I [^{:tag (* Throwable)} t ^Throwable_I this]
   (when (not (.-notWritable t))
-    (set! (.-pcs t) (callers 2))
-    (set! (.-evalTrace t) (evalTrace))
-    (set! (.-goiTrace t) (goiTrace))
-    (set! (.-interpTrace t) (interpTrace))
-    (set! (.-elide t) "")
-    (set! (.-stackTrace t) nil))
+    (let [pcs (callers 2)
+          evals (evalTrace)
+          goi (goiTrace)
+          interp (interpTrace)]
+      (.Lock traceMu)
+      (set! (.-pcs t) pcs)
+      (set! (.-evalTrace t) evals)
+      (set! (.-goiTrace t) goi)
+      (set! (.-interpTrace t) interp)
+      (set! (.-elide t) "")
+      (set! (.-stackTrace t) nil)
+      (set! (.-fills t) (+ (.-fills t) 1))
+      (.Unlock traceMu)))
   this)
 
 (go/method Impl_GetStackTrace__StackTraceElement1 ^{:tag (* RefArray)} [^{:tag (* Throwable)} t ^Throwable_I this]
   (.Copy (.ourStackTrace t)))
 
 (go/var ^{:tag sync/Mutex
-          :doc "traceMu guards the stackTrace fields: a trace is made on first use, by whichever thread asks first
-(the JDK's getOurStackTrace and setStackTrace are synchronized). Not held while a trace is made, which runs
-other code (InterpTrace's).\n"}
+          :doc "traceMu guards the stackTrace fields and what a trace is made of: a trace is made on first use, by whichever
+thread asks first (the JDK's getOurStackTrace, setStackTrace and fillInStackTrace are synchronized). Not held
+while a trace is made, which runs other code (InterpTrace's), nor where a nil Throwable is found.\n"}
   traceMu)
 
 (go/method ourStackTrace
-  "ourStackTrace is Throwable.getOurStackTrace: the trace, made on first use, one array for every thread.\n"
+  "ourStackTrace is Throwable.getOurStackTrace: the trace, made on first use, one array for every thread. A trace
+filled in again while this one was made is not replaced by it: this one is the answer from before, and not kept.\n"
   ^{:tag (* RefArray)} [^{:tag (* Throwable)} t]
+  ;; a nil t panics here, not under the lock
+  (set! _ (.-fills t))
   (.Lock traceMu)
-  (let [have (.-stackTrace t)]
+  (let [have (.-stackTrace t)
+        pcs (.-pcs t)
+        evals (.-evalTrace t)
+        goi (.-goiTrace t)
+        interp (.-interpTrace t)
+        elide (.-elide t)
+        fills (.-fills t)]
     (.Unlock traceMu)
     (when (!= have nil)
-      (return have)))
-  (let [made (javaFramesFrom (.-pcs t) (.-evalTrace t) (.-goiTrace t) (.-interpTrace t) (.-elide t))]
-    (.Lock traceMu)
-    (defer (.Unlock traceMu))
-    (when (== (.-stackTrace t) nil)
-      (set! (.-stackTrace t) made))
-    (.-stackTrace t)))
+      (return have))
+    (let [made (javaFramesFrom pcs evals goi interp elide)]
+      (.Lock traceMu)
+      (defer (.Unlock traceMu))
+      (when (!= (.-stackTrace t) nil)
+        (return (.-stackTrace t)))
+      (when (== (.-fills t) fills)
+        (set! (.-stackTrace t) made))
+      made)))
 
 (go/method ElideTop
   "ElideTop has t's trace, when it is made, leave out its leading frames of the class cls: what setStackTrace of
