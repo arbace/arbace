@@ -249,6 +249,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | `static_cast<R *>((throw 1, &d))`, a `dynamic_cast` or the conversion to a virtual base of a pointer whose operand throws before it has its value | refused: "a phi without the edge from"; without the throw it is right | §51 | none | built |
 | the address of a member function behind a comma in a conditional, `c ? (n++, &M::f) : &M::g` | refused; right without the comma | §51 | none | built |
 | `_Complex double` from a conditional over two doubles, `return c ? a : b;` (GNU) | refused | §51 | none | built |
+| `__is_nothrow_assignable(H &, const H &)` of a class H that holds or derives from an `Nt` with `Nt(const Nt &); Nt &operator=(Nt) noexcept;` | **unchecked** in a trait: 0, the copy of the argument counted; 1 for both compilers, which ask the operator alone | §51 | none | cpp-assign-value-1225 |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
