@@ -3494,14 +3494,32 @@ modified check made it the checker's, in gcc's words, at task 892's merge; test/
 constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
 nil there, which its own rules take.
 
-**A constexpr object's arithmetic** (c-words-roads-2-1224, gcc 15.2's answers, main's runs at -std=c23): an operation of its
-initializer that a constant expression's fold may not take is refused, the checker's `constexpr-bad-op` through the initializer's
-arithmetic and casts: a signed `+`, `-`, `*`, `/` or `%` whose exact value (of `%`, whose quotient) its type cannot hold
-(`2147483647 + 1`, which ci wrapped, `(-2147483647 - 1) / -1`: "'constexpr' integer initializer is not an integer constant
-expression"), a division or remainder by 0 (`1 / 0`, which faulted
-at run time) and a negative shift count (`1 << -1`): "initializer element is not constant". gcc takes, with a warning at most, a
-left shift of a negative value (`-1 << 1`, -2), a shift past the width (`1 << 40`, `1u << 32`, `1uwb << 99`) and unsigned
-wrapping, and so does the checker. The row: test/c/refused/constexpr-ops.c (its mutant CI_WORDS_MUTANT=cxops). Not yet: an
+**A constexpr object's arithmetic** (c-words-roads-2-1224, c-constexpr-ops-2-1225; gcc 15.2's answers at -std=c23): the
+checker's `constexpr-status` evaluates the initializer once and gives each operation the marks the one around it passes on or
+drops, as gcc does:
+
+- No constant ("initializer element is not constant"), wherever it is evaluated and whatever the object's type: a division or
+  remainder by 0, a negative shift count (but 0 by any, and 1 or -1 to the right, which gcc folds: `1 >> -1` is 0), a comma, a
+  compound literal that is no constexpr. `0 && 1 / 0`, `1 ? 3 : 1 / 0`, sizeof's operand and what _Generic doesn't choose are not
+  evaluated.
+- An overflow of a signed `+`, `-`, `*`, `/` or `%` (of `%`, its quotient's; ci wrapped it): "'constexpr' integer initializer is
+  not an integer constant expression", for a floating object "'constexpr' initializer is not an arithmetic constant expression".
+- What gcc leaves to its later folding: a shift past the type (`1 << 31`, `1 << 40`, `-1 << 1`), and an overflow under a
+  comparison, `&&`, `||`, a cast to bool or in the chosen arm of `?:`. No overflow counts in what is computed from it, so
+  `(1 << 31) - 1` is taken; an element of a brace list may not be one.
+- No integer constant expression, in an operand that isn't evaluated too: an operation on a floating value or an address, a
+  comparison of null pointers, an array's element, `!` over an overflow. A floating object takes these.
+
+Beside gcc's verdicts, 19 of 1,182 initializers written for it differ and 47 of 9,500 drawn at random. Still taken though gcc
+refuses: `__builtin_strlen ("abc") + 2147483647`, a member read through a constexpr array's element (`constexpr int v =
+deep[1].b[0].y;`), an overflow from a member of a constexpr compound literal, some comparisons of
+a division by 0 in an unsigned type (gcc drops others of them: `0u > 1 / 0`), an infinity cast to an integer in a floating
+object's initializer. Refused though gcc takes: where gcc's folding drops an operand with a division by 0 or a negative shift
+count (`(4 / 0) & (1 / 9223372036854775807L)`); `9223372036854775807L >> -1` to a narrower object; and, in a brace list, a few
+conditions with a shift past the width in them. The value of a shift past the width stays the masked one of undefined behaviour's
+table (`1 << 40` is 256, gcc's constant 0), in a constexpr object too.
+
+The row: test/c/refused/constexpr-ops.c (its mutant CI_WORDS_MUTANT=cxops). Not yet: an
 enumerator `1 << 33`, which gcc takes with a warning, the checker refuses ("enumerator value for 'e' is not an integer
 constant"), loudly; so too a bit-field's width and a case label with such a shift in it (gcc 15.2 takes both, and refuses an
 array's length at file scope).
@@ -3579,6 +3597,43 @@ to its target as the call's own id does (fn-target), so both texts agree. An ali
   before, gcc's `-1 -1` now), r7 (gnu17, the unprototyped one, `1` before, `-1` now), `call-widths.ll` on llvmi (`0 0 1 0 -1` before,
   `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
   `call-ptr2.ll` (srand's, equal before and now), and param-width-1224's r8 and `call-ptr3.ll`. Each `.out` is lli 23.1.5's on the module without its target lines.
+
+**A call between two shapes of one aggregate** (mixed-ordinary-1225; built as recommended by main, 2026-12-25, not ruled by the
+user). A struct of at most 16 bytes goes in registers (x86-64's psABI, §3.2.3), and the crops write that in three ways: C's
+builder passes one argument, its bytes; clang's IR the registers' parts one by one (`struct {float x, y, z}` is `<2 x float>, float`,
+musl's `div_t` an `i64`); rustc's IR one value of two parts (`{ double, float }`, 16 bytes). ci's call pairs arguments with
+parameters by position, so `std::div(-17, 5)` of a C++ program reached musl's `div` with its arguments moved by one (the hidden
+address of the result) and stopped at a division by zero, and a C function given Rust's struct of floats printed `1 4 -0` for `6 4 -3`,
+without a word.
+- **Now** the link compares them. A unit records the shape of a function that takes or gives back such an aggregate (a fragment's
+  `:abis`, a definition's `:abi`: `abi-of` in arbace.c.build and in arbace.kernel.llvm.emit; the letters are arbace.c.bridge's);
+  the other side's is read off its nodes. Where the definition the link takes has another shape than the call, the call goes to a
+  small function between them (`NAME$abiN`, `bridged`), which lays the arguments out by eightbytes and reads them as the
+  definition takes them, the result likewise. Both roads link through link-text, so ci, the evaluator and the native back end have
+  it alike.
+- **A result of more than 16 bytes** goes to an address the caller gives. C's builder reads it at the address the call gives back;
+  IR's function (`sret`) is void and gives none, so a C unit that called such a C++ function stopped at address 0. The function
+  between gives the address back. The address is a parameter of IR's function and none of C's, so a call's integer widths are
+  paired after it (`fn-sig`): before, a C++ call `c_g(-3)` of a C function with such a result gave it 4294967293.
+- **A small result that C's builder gives at an address and clang's IR in a register** (a struct of one `long double`, of one `int`
+  aligned to 16, a union of a vector and four floats): the function between lends the definition an address in its own frame and
+  gives back what the register would hold, by name and through a pointer. Before, the first argument was read as the address.
+- **Where the shapes agree nothing is written:** the program's text is the one it had.
+- **A pair no register reconciles** (a double for a struct of two longs, an x87 value, a variable argument list) is refused by name:
+  `ci link: NAME is called as (...) -> ... and defined as (...) -> ...`. A pair of scalars alone is left as it was (above).
+- **A call through a pointer** names no function. Its unit records its shape (a `:convs` entry `[nil :site SHAPE]`, its pointer written
+  `(cv ?yN X)` in the fragment, which the link drops): C's builder where the type has such an aggregate, and in a unit lowered from
+  LLVM IR every one with a prototype, whose scalars may be an aggregate's registers; the direct emitter every one that is not
+  variadic. Where the program takes the address of a function another unit defines in another shape of the same registers, the
+  pointer is asked at the call: `abi$pickN` answers the function between for that address and any other address itself, so a
+  callback with a small struct by value works between C and C++ or Rust in either direction, and pointers stay equal.
+- **Left as it is:** a call through a pointer whose registers are not the function's (undefined in C too), a type without a
+  prototype or variadic, a pointer called inside a library's own units (musl's take no such aggregate), and
+  `build-program-direct`, the builder's twin that links C's units alone.
+- **Rows**, in `test/c/call-types/`: shape-div (the C++ program alone), shape-cx (our C units and clang's C++), shape-rs (our C units
+  and rustc's), shape-ir (clang's and rustc's), shape-ptr, shape-prs and shape-pir (callbacks both
+  ways: our C with clang's C++ and with rustc's Rust, clang's C with rustc's), shape-mem (the widths after a result's address),
+  shape-lent (the small results at an address), shape-no (the refusal). `CI_SHAPES_MUTANT=apart` leaves each call as it stood; shape-mem fails without `fn-sig`'s address.
 
 **`-ftrapv`** (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main; before it a named limit, crops-silent-2-1223's
 review): gcc's code ends the program by `abort` (status 134, no message: libgcc's `__addvsi3` and its kin) where a signed `int`,
