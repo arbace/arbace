@@ -539,6 +539,15 @@ fn r5<'a>(x: Rr<'a, S>) -> Rr<'a, dyn Tr> { x }
 fn r7(x: No<dyn Tr>, y: Mb<dyn Tr>) -> (No<dyn Tr>, Mb<dyn Tr>) { let z: No<dyn Tr> = x; let w: Mb<dyn Tr> = y; (z, w) }
 fn r8() -> i32 { let v: Vec<Mb<dyn Tr>> = vec![Mb(Box::new(S(1))), Mb(Box::new(S(2)))]; let m: Mb<dyn Tr> = Mb(Box::new(S(3))); let n = Mb(Box::new(S(4))); let o: Mb<dyn Tr> = n; o.n() + m.n() }
 }
+// (rust-run-takes-1224: a private trait of the library's, which the interface lacks, only bounds its own type there: no drop of the type,
+// whose fields need none; vec::IntoIter's NonDrop decides an impl and stays unanswered)
+mod privatebounds {
+fn s1(s: &str) -> usize { let mut i = s.split_whitespace(); i.next(); let j = s.split_whitespace(); 1 }
+fn s2(s: &str) { let i = s.split(|c: char| c == ' '); let j = s.split(&[' ', 'a']); let k = s.split(' '); }
+fn s3(v: &[i32]) { let i = v.splitn(2, |x| *x == 0); let j = v.split(|x| *x == 0); }
+fn s4(v: Vec<u8>, w: Vec<String>) { let z = v.into_iter().zip(w); }
+fn s5(m: &mut std::collections::HashMap<i32, i32>) { use std::collections::hash_map::Entry; match m.entry(1) { Entry::Vacant(e) => { e.insert(2); } Entry::Occupied(_) => {} } }
+}
 fn main() {
     let v = vec![1, 2];
     println!("{v:?} {:?}", vec![0; 2]);

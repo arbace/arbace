@@ -1,4 +1,4 @@
-# The corners rv64i's generated float programs leave (CRS23 A6's review, finding 1; doc/core/SPEC.md §45.6), one step each, the
+# The corners rv64i's generated float programs leave (CRS23 A6's review, finding 1; doc/core/SPEC.md §45.3), one step each, the
 # expected value written by hand from the RISC-V manual's F and D chapters: fmin and fmax of signed zeros (-0 below +0); the
 # conversions to an integer of the infinities and NaN (saturated, NaN as the greatest, NV alone), in RTZ and RNE, and a negative
 # word sign-extended; fclass of each special class; fcvt.s.d and fcvt.d.s of a sNaN (the canonical NaN and NV) and an overflow;

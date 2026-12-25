@@ -6695,6 +6695,11 @@
       (method ^:public ^:static setLine ^void [^Node n ^int line]
         (set! (.-line n) line))
 
+      ;; the package of the package-private method that virtual call n resolves to (CallV.pkg): arbace.classes.interp's, by name,
+      ;; as setLine is
+      (method ^:public ^:static setPackage ^void [^Node n ^String pkg]
+        (set! (.-pkg (cast CallV n)) pkg))
+
       ;; a frame's source file as javac names it by default: the top-level class's simple name
       (method ^:public ^:static sourceFile ^String [^String cname]
         (let [d (.lastIndexOf cname ".")
@@ -8606,6 +8611,33 @@
       (method ^:public declared ^Meth [this ^String key]
         (cast Meth (.get methods key)))
 
+      ;; the instance method of key it declares, not private, or nil
+      (method declaredVirtual ^Meth [this ^String key]
+        (let [m (.declared this key)]
+          (if (and (some? m) (== 0 (bit-and-int (.-flags m) 0x000A))) m nil)))
+
+      ;; whether the class is of package pkg (its slashes kept): no string made, a call's lookup asks it (CallV)
+      (method inPackage ^boolean [this ^String pkg]
+        (let [i (.lastIndexOf iname \/)]
+          (and (== (if (neg? i) 0 i) (.length pkg)) (.startsWith iname pkg))))
+
+      ;; whether an overrider among the class and its superclasses of the package-private method of key that a superclass of
+      ;; the world in package pkg declares is public or protected: what is declared below overrides it, whatever its package
+      (method opened ^boolean [this ^String key ^String pkg]
+        (or (and (some? sup) (.opened sup key pkg))
+            (let [m (.declaredVirtual this key)]
+              (and (some? m) (not (== 0 (bit-and-int (.-flags m) 0x0005))) (.inPackage this pkg)))))
+
+      ;; the method that the class's objects have in place of that package-private one, or nil when nothing overrides it (JVMS
+      ;; 5.4.5, java-pkg-private-1225): the last declaration of the key from its package, or below an opened one. The packages
+      ;; are compared by name
+      (method ^:public overrider ^Meth [this ^String key ^String pkg]
+        (let [m (.declaredVirtual this key)]
+          (cond
+            (and (some? m) (or (.inPackage this pkg) (and (some? sup) (.opened sup key pkg)))) m
+            (some? sup) (.overrider sup key pkg)
+            :else nil)))
+
       ;; whether the class's initialization completed (an assert's enabling: AssertOn)
       (method ^:public initDone ^boolean [this] (== state 2))
 
@@ -9040,6 +9072,9 @@
       (field ^:public ^:final ^Node target)
       (field ^:public ^:final ^Node/1 args)
       (field ^:public ^:final ^char/1 ptypes)
+      ;; the package (its slashes kept) of the package-private method the call resolves to, else nil: a receiver class's
+      ;; method of the key from another package does not override it (JVMS 5.4.5; java-interp-private-1225)
+      (field ^String pkg)
       ;; the last receiver class and its method (one object: threads read it whole)
       (field ^VCache cache)
       (field ^:final ^Cell argc)
@@ -9083,9 +9118,14 @@
           (cond
             (nil? k) nil
             (and (some? c) (identical? k (.-k c))) (.-m c)
-            :else (let [m (.virtual k key)]
+            :else (let [m (.select this k)]
                     (set! cache (VCache. k m))
                     m))))
+      ;; class k's method for the call (JVMS 5.4.6): its table's, but of a package-private method resolved the last override
+      ;; from that package or below one that opened it (Klass.overrider)
+      (method select ^Meth [this ^Klass k]
+        (let [m (.virtual k key)]
+          (if (or (nil? pkg) (nil? m) (.inPackage (.-k m) pkg)) m (.overrider k key pkg))))
       ;; a new frame for interpreted method m on receiver o: the receiver in its slot when it
       ;; has one, the captured values of a lambda's object in theirs (as Meth.invoke does: a
       ;; lambda's method has no receiver slot, self -1)
@@ -10272,7 +10312,19 @@
       (method ^:public method ^void [this ^CF$Klass k ^CF$Meth m]
         (when-not (.-fnClass k)
           (CFGo/setMethod (.-cls k) (.-name m) (.-params m) (.-retClass m) (.-flags m)
-                          (if (== 0 (bit-and-int (.-flags m) 0x0400)) (CF$MethodFn. m) nil))))
+                          (if (== 0 (bit-and-int (.-flags m) 0x0400)) (CF$MethodFn. m) nil))
+          ;; a method with the name and types of a package-private one of the nearest superclass of the world: setMethod left
+          ;; that one's slot alone, and it is given to the method that overrides it, if any does
+          (when (and (not (.-iface k)) (== 0 (bit-and-int (.-flags m) 0x000A)) (not (identical? (.worldSuper k) Object)))
+            (let [key (.key m)
+                  slots (CFGo/privateSlots (.-cls k) key)]
+              (when (some? slots)
+                (loop [^int i 0]
+                  (when (< i (alength slots))
+                    (let [o (.overrider k key (aget slots (unchecked-inc-int i)))]
+                      (when (and (some? o) (== 0 (bit-and-int (.-flags o) 0x0400)))
+                        (CFGo/setSlot (.-cls k) (aget slots i) (CF$MethodFn. o))))
+                    (recur (unchecked-add-int i 2)))))))))
 
       (method ^:public outer ^void [this ^CF$Klass k ^Class outer ^String simple]
         (CFGo/setOuter (.-cls k) outer simple))
@@ -10361,6 +10413,10 @@
     ;; receiver's method of that key)
     (method ^:public ^:static ^:native setMethod ^void [^Class c ^String name ^Class/1 params ^Class ret
                                                         ^int flags ^IFn impl])
+    ;; the package-private methods with key (name and descriptor) of c's nearest superclass of the world, whose slots
+    ;; setMethod leaves alone: [slot package ...], or nil; and a slot of them given its method (java-pkg-private-1225)
+    (method ^:public ^:static ^:native privateSlots ^String/1 [^Class c ^String key])
+    (method ^:public ^:static ^:native setSlot ^void [^Class c ^String slot ^IFn impl])
     ;; a constructor: impl makes the object from the arguments
     (method ^:public ^:static ^:native addCtor ^void [^Class c ^Class/1 params ^int flags ^IFn impl])
     ;; an object's field i (of type type), and a static field (store[i], init run first)

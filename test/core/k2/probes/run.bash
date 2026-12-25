@@ -23,7 +23,8 @@
 # TEXT` too, its run's status must be 0 and its standard output TEXT, each newline a `|` (rust-front-left-1223), its one control line. `// expect: line
 # WORDS`: the run-built line holds WORDS, whatever it says (queue 827's u23: an inline const the unsafety check passes and
 # codegen refuses, rust-front's const evaluation's gap). `// expect: ci WORDS`: ready, and ci (its checker or
-# its link) refuses it with WORDS (b92x). `// expect: status N` (rust-tools-1222's h4): it runs, and exits N.
+# its link) refuses it with WORDS (b92x). `// expect: status N` (rust-tools-1222's h4): it runs, and exits N; with
+# `// expect: says WORDS` too, its standard error holds WORDS, and with a bare `// expect: says` it is empty (rust-deref-item-1225's t65, t66).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
@@ -110,8 +111,13 @@ for n in "${names[@]}"; do
     continue
   fi
   if exp=$(sed -n 's|^// expect: status ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
-    if [ "$st" = "$exp" ]; then echo "$n	control: status $st, as it must"
-    else echo "$n	control: FAIL (status $st, not $exp: $(head -1 "$bw/$n/ci.log" | cut -c1-120))"; ctl=1; fi
+    say="" told=""
+    if grep -q '^// expect: says' "${srcs[$n]}"; then
+      w=$(sed -n 's|^// expect: says ||p' "${srcs[$n]}" | head -1); told=", and says ${w:-nothing}"
+      if [ -n "$w" ]; then grep -qF -e "$w" "$bw/$n/ci.log" || say=", nor says '$w'"; elif [ -s "$bw/$n/ci.log" ]; then say=", or says something"; fi
+    fi
+    if [ "$st" = "$exp" ] && [ -z "$say" ]; then echo "$n	control: status $st, as it must$told"
+    else echo "$n	control: FAIL (status $st, wanted $exp$say: $(head -1 "$bw/$n/ci.log" | cut -c1-120))"; ctl=1; fi
     continue
   fi
   echo "$n	ran: status $st, stdout $(wc -c < "$bw/$n/ours.out") bytes: $(head -c 80 "$bw/$n/ours.out" | tr '\n' '|')$(head -1 "$bw/$n/ci.log" | cut -c1-120 | sed 's/^./; &/')"

@@ -49,7 +49,7 @@ pins=$(sed -n '/^gate_pin_vars="/,/"$/p' "$gate" | tr -d '"' | sed 's/gate_pin_v
 want="HOME PATH TMPDIR USER TERM LANG TZ GOCACHE CGO_ENABLED ARBACE_GOROOT ARBACE_GOCACHE_KEEP_MIN JDK FROZEN_JAR
  ARBACE_HEAVY_LOCK ARBACE_HEAVY_CMD ARBACE_HEAVY_HELD ARBACE_DISK_POLICY ARBACE_MEM_FLOOR_GIB GATE_MEM_BUDGET_GIB ARBACE_FIRST_BUILD ARBACE_SEED_LINK_WAIT
  ARBACE_GATE_EXES ARBACE_GATE_CACHE GATE_CACHE GATE_EXE GATE_TESTS GATE_JAVAC GATE_JAVAC_DIR GATE_JAVAC_KEY GATE_JAVAC_KEY_ROOT GATE_JOBS GATE_JAVA_FORMS
- JAVA_CHECK_FORMS_ONLY GATE_STEP_MEM_GIB GATE_OUT GATE_OUTS GATE_LIST GATE_USES GATE_FAIL_LINES $pins"
+ JAVA_CHECK_FORMS_ONLY GATE_STEP_MEM_GIB GATE_OUT GATE_OUTS GATE_LIST GATE_SLICE GATE_USES GATE_FAIL_LINES $pins"
 x=$(comm -3 <(printf '%s\n' "$seen") <(printf '%s\n' $want | LC_ALL=C sort -u) | tr -d '\t' | tr '\n' ' ')
 [ -n "$seen" ] && [ -z "${x// /}" ] && ok "a step sees the $(wc -l <<< "$seen") names written here, none held by a key" || bad "step_env_names and this list differ: $x"
 declared=$(bash -c '. "$0"; for f in "$@"; do gate_declared_env_of "$f"; done' "$d/fns.bash" "$src/test/gate/steps.edn" "$src"/test/gate/crops/*.edn | LC_ALL=C sort -u)

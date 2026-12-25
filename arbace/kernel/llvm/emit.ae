@@ -524,6 +524,8 @@
   [v t]
   (cond
     (local? v) (read-place (slot v))
+    ;; llvm-vec-elementwise-1225: a vector operand's lane, read already (vector-stmts' lane-call, an intrinsic's scalar form a lane)
+    (and (map? v) (contains? v ::lane)) (::lane v)
     (vec-t? t) (let [[stmts off] (vconst! v t)] (list 'seq (mapv second stmts) (list 'fp off)))
     (wty t)
     (let [ty (wty t) r (fold v t)]
@@ -880,7 +882,7 @@
         (= :w (cls rt)) (let [c (list 'wcall callee args) w (int-bits rt)] (if w (wmask w c) c))
         :else (let [w (int-bits rt) c (list 'call callee args)] (if w (norm w c) c))))
 
-(declare lane-read vec-src)
+(declare lane-read lane-enode vec-src)
 
 (defn- sat-node
   "llvm.[su](add|sub).sat of x and y, wd bits up to 64 (queue 867; a vector's lanes each, llvm-direct-real-1223): the wrapped result,
@@ -918,7 +920,22 @@
                     (list 'wif (if sg (list 'wcmp gt (swty (wint w)) (wsx w acc) (wsx w x)) (list 'wcmp gt (wint w) acc x)) acc x)
                     (list 'if (if sg (list 'cmp gt (sty w) (sx w acc) (sx w x)) (list 'cmp gt (ct w) acc x)) acc x)))))]
       (when-not w (no :vector nm))
-      [:pre-value pre (reduce f (lane 0) (map lane (range 1 (vec-n t))))])
+      (if (#{"smax" "smin" "umax" "umin"} op)
+        ;; llvm-vec-elementwise-1225: the accumulator in a frame place of its own, read where it is named twice; folded as one
+        ;; node, each lane doubled it (2^15 conditionals for a <16 x i32>: arm64's -O2 of 08-reduce-uchar.c, 4.3 MB of nodes)
+        (let [at (list 'fp (frame-alloc! (max 8 (long ls)) 16)) acc (lane-read et at)]
+          [:pre-value (vec (concat pre [(list 'x (lane-enode et at (lane 0)))]
+                                   (for [i (range 1 (vec-n t))] (list 'x (lane-enode et at (f acc (lane i)))))))
+           acc])
+        [:pre-value pre (reduce f (lane 0) (map lane (range 1 (vec-n t))))]))
+    ;; llvm-vec-elementwise-1225: fadd and fmul from the start value, lane 0 first (LangRef's order unless reassoc, which allows
+    ;; any: this one too), the lowering's reduce-stmts
+    (re-matches #"llvm\.vector\.reduce\.(fadd|fmul)\.v.*" nm)
+    (let [op (symbol (nth (str/split nm #"\.") 3)) [st & sm] (nth args 0) [t v] (nth args 1) et (vec-et t)
+          [pre a] (vec-src v t) ls (lane-size et)
+          lane (fn [i] (lane-read et (if (zero? (long i)) a (list 'adds a (list 'i (* (long i) ls)) 1))))]
+      (when-not (#{'float 'double} et) (no :vector nm))
+      [:pre-value pre (reduce (fn [acc x] (float-binop op et acc x)) (opnd (last sm) st) (map lane (range (vec-n t))))])
     (re-matches #"llvm\.experimental\.cttz\.elts\.i[0-9]+\.v.*" nm)
     (let [[t v] (nth args 0) et (vec-et t) [pre a] (vec-src v t) ls (lane-size et) n (vec-n t)
           lane (fn [i] (lane-read et (if (zero? (long i)) a (list 'adds a (list 'i (* (long i) ls)) 1))))
@@ -1470,12 +1487,50 @@
       ;; llvm-direct-real-1223: the saturating add and sub of a vector (zlib's slide_hash at -O2: llvm.usub.sat.v8i32), lane by lane
       call (let [[_ _ callee cargs] x
                  gn (when (global-ref? callee) (gname callee))
-                 m (when gn (re-matches #"llvm\.([su])(add|sub)\.sat\.v[0-9]+i[0-9]+" gn))]
-             (when (and m (vt? rt))
+                 m (when gn (re-matches #"llvm\.([su])(add|sub)\.sat\.v[0-9]+i[0-9]+" gn))
+                 sc (when (and gn (not m)) (lower/lane-scalar gn))]
+             (cond
+               (not (vt? rt)) nil
+               m
                (let [[[t & ma] [_ & mb]] cargs et (vec-et t) w (int-bits et)
                      _ (when-not (and w (<= (long w) 64)) (no :vector gn))
                      [pa an] (vec-src (last ma) t) [pb bn] (vec-src (last mb) t)]
-                 (vec (concat pa pb (for [i (lanes t)] (let [j (if (= *eh-mutant* :vlane-first) 0 i)] (put et i (sat-node (nth m 1) (nth m 2) w (get t an j) (get t bn j))))))))))
+                 (vec (concat pa pb (for [i (lanes t)] (let [j (if (= *eh-mutant* :vlane-first) 0 i)] (put et i (sat-node (nth m 1) (nth m 2) w (get t an j) (get t bn j))))))))
+               ;; llvm-vec-elementwise-1225: an elementwise intrinsic (the lowering's lane-scalar, the table of both roads) lane by
+               ;; lane, each lane the scalar intrinsic's own emission over the operands' lanes (a scalar operand, abs's poison flag,
+               ;; ctlz's, the same each lane)
+               sc
+               (let [srcs (mapv (fn [[t & more :as a]] (when (vt? t) (vec-src (last more) t))) cargs)
+                     ret (vec-et rt)]
+                 (vec (concat (mapcat first (remove nil? srcs))
+                              (mapcat (fn [i]
+                                        (let [as (mapv (fn [[t :as a] s] (if s [(vec-et t) {::lane (get t (second s) i)}] a)) cargs srcs)
+                                              [kind r pv] (intrinsic sc as ret)]
+                                          (case kind
+                                            :value [(put ret i r)]
+                                            :pre-value (conj (vec r) (put ret i pv))
+                                            (no :vector gn " by " sc))))
+                                      (lanes rt)))))
+               ;; llvm-vec-elementwise-1225 (the lowering's, a06b9b4d71): lane i of a partial reduction the accumulator's plus the
+               ;; input's lanes i, i+n, i+2n, ... (LangRef leaves which input lanes go where to the implementation: this is one)
+               (re-matches #"llvm\.vector\.partial\.reduce\.add\..*" gn)
+               (let [[[at & ma] [it & mi]] cargs et (vec-et at) w (int-bits et) n (vec-n at) k (vec-n it)
+                     _ (when-not (and w (pos? n) (zero? (rem k n))) (no :vector gn))
+                     [pa an] (vec-src (last ma) at) [pb bn] (vec-src (last mi) it)]
+                 (vec (concat pa pb (for [i (range n)]
+                                      (put et i (reduce (fn [acc j] (any-int-binop 'add w acc (get it bn (+ i (* j n)))))
+                                                        (get at an i) (range (quot k n))))))))
+               ;; llvm-vec-elementwise-1225: a masked load, lane i read at the pointer plus i elements when its mask lane is set,
+               ;; else the pass-through's (an inactive lane not read: it may lie past the object); the old form's alignment skipped
+               (re-matches #"llvm\.masked\.load\.v[0-9]+.*" gn)
+               (let [[[pt & mp] [mt & mm] [st & ms]] (if (= 4 (count cargs)) [(nth cargs 0) (nth cargs 2) (nth cargs 3)] cargs)
+                     et (vec-et rt) ls (lane-size et)
+                     _ (when-not (vec-mem-same? rt) (no :vector gn " of " (pr-str rt)))
+                     p (opnd (last mp) pt) [pm mn] (vec-src (last mm) mt) [ps sn] (vec-src (last ms) st)]
+                 (vec (concat pm ps (for [i (lanes rt)]
+                                      (put et i (list (case (cls et) :f 'fif :w 'wif 'if) (get mt mn i)
+                                                      (load-node et (lane-at p i ls)) (get st sn i)))))))
+               :else nil))
       ;; llvm-direct-real-1223: a vector base or index (Lua's varinfo at -O2, a constant <16 x i64>), an address a lane: a vector
       ;; operand's lane i, a scalar one each lane's
       getelementptr (when (vt? rt)
@@ -1547,6 +1602,9 @@
 
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
+        ;; va-closures-1225: our own C++'s mark of a class aligned at 16 bytes in registers
+        args (if (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2)))
+               (lower/va-filled size-align (count (remove #{'&} (nth ty 2))) args) args)
         rt (if (and (seq? ty) (= (first ty) 'fn)) (second ty) ty)
         gn (when (global-ref? callee) (gname callee))
         wn (when (and gn (contains? wide-natives gn) (not= rt 'void)) (wide-native-call gn args rt))]

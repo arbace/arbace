@@ -50,7 +50,7 @@ The ops (the census of the families' readable programs drove the order):
 
 - builtin (`unrealized_conversion_cast`), ub (`poison`), func (`func`, `call`, `call_indirect`, `constant`, `return`), cf (`br`,
   `cond_br`, `switch`, `assert`), scf (`for` with its unsigned form, `while`, `if`, `execute_region`, `index_switch`, `parallel`
-  with `reduce`, `forall` with `in_parallel`), affine (`for`, `if`, `apply`, `min`, `max`, `load`, `store`), index (its
+  with `reduce`, `forall` with `in_parallel`), affine (`for`, `if`, `apply`, `min`, `max`, `load`, `store`; since mlir-ops-1225 `vector_load` and `vector_store` as vector.load and vector.store at the map's results, `prefetch` as nothing, `parallel` without reductions as scf.parallel in order, with reductions refused), index (its
   arithmetic, comparisons and casts);
 - arith: every integer op at every width up to 64 with two's-complement wrap (`*_extended`, the division family with their faults,
   shifts past the width as the mathematical value: poison in MLIR), the float ops with IEEE semantics (each result rounded to its

@@ -1,5 +1,5 @@
-// c-va-align-cx-1224: a union of a vector and a long is an integer eightbyte and an SSE one, two registers: after one long refused under ci, as
-// abi-va-registers-odd is; g++ and clang++ write 1342
+// c-va-align-cx-1224: a union of a vector and a long is an integer eightbyte and an SSE one, two registers: after one long at the
+// next multiple of 16 under ci, as abi-va-registers-odd is; it had been refused
 #include <stdarg.h>
 #include <stdio.h>
 typedef long v2l __attribute__((vector_size(16)));

@@ -2001,9 +2001,68 @@
                    (some #(second (re-matches #"rust_(20\d\d)" (str (seg-name %)))) (segs (fv (second (fv it :kind)) :prefix)))))
         (take 4 (fv crate :items))))
 
+;; rust-leads-1225: an attribute that is nothing's (rustc_resolve's macros.rs, "cannot find attribute `foo` in this scope", an error with no code)
+(def ^:private builtin-attributes
+  "BUILTIN_ATTRIBUTES' names, compiler/rustc_feature/src/builtin_attrs.rs of rustc 1.99.1; std's own attribute macros and the derives' helpers after them"
+  (into #{} (mapcat #(str/split % #" "))
+    ["cfg cfg_attr ignore should_panic automatically_derived macro_use macro_escape macro_export proc_macro proc_macro_derive proc_macro_attribute warn"
+     "allow expect forbid deny must_use must_not_suspend deprecated crate_name crate_type link link_name no_link repr rustc_align rustc_align_static"
+     "export_name link_section no_mangle used link_ordinal naked rustc_pass_indirectly_in_non_rustic_abis recursion_limit type_length_limit move_size_limit"
+     "no_main path no_std no_implicit_prelude non_exhaustive windows_subsystem panic_handler inline cold no_builtins target_feature track_caller"
+     "instruction_set force_target_feature sanitize coverage doc debugger_visualizer collapse_debuginfo export_stable test_runner reexport_test_harness_main"
+     "marker thread_local no_core optimize ffi_pure ffi_const register_attribute_tool register_lint_tool register_tool cfi_encoding coroutine"
+     "patchable_function_entry const_continue loop_match pin_v2 rustc_splat rustc_unroll instrument_fn feature stable unstable unstable_feature_bound"
+     "unstable_removed rustc_const_unstable rustc_const_stable rustc_default_body_unstable allow_internal_unstable allow_internal_unsafe"
+     "rustc_eii_foreign_item rustc_allowed_through_unstable_modules rustc_deprecated_safe_2024 rustc_pub_transparent fundamental may_dangle"
+     "rustc_never_type_options rustc_allocator rustc_nounwind rustc_reallocator rustc_deallocator rustc_allocator_zeroed rustc_allocator_zeroed_variant"
+     "default_lib_allocator needs_allocator panic_runtime needs_panic_runtime compiler_builtins profiler_runtime linkage rustc_std_internal_symbol"
+     "rustc_objc_class rustc_objc_selector rustc_builtin_macro rustc_proc_macro_decls rustc_macro_transparency rustc_autodiff rustc_offload_kernel"
+     "rustc_on_unimplemented rustc_confusables rustc_conversion_suggestion rustc_trivial_field_reads rustc_lint_query_instability"
+     "rustc_lint_untracked_query_information rustc_lint_opt_ty rustc_lint_opt_deny_field_access rustc_diagnostic_opaque rustc_promotable"
+     "rustc_legacy_const_generics rustc_do_not_const_check rustc_const_stable_indirect rustc_intrinsic_const_stable_indirect rustc_allow_const_fn_unstable"
+     "rustc_simd_monomorphize_lane_limit rustc_nonnull_optimization_guaranteed lang rustc_as_ptr rustc_should_not_be_called_on_const_items"
+     "rustc_pass_by_value rustc_never_returns_null_ptr rustc_no_implicit_autorefs rustc_coherence_is_core rustc_coinductive rustc_comptime"
+     "rustc_allow_incoherent_impl rustc_preserve_ub_checks rustc_deny_explicit_impl rustc_dyn_incompatible_trait rustc_has_incoherent_inherent_impls"
+     "rustc_non_const_trait_method rustc_panics_when_zero rustc_canonical_symbol rustc_diagnostic_item prelude_import rustc_paren_sugar"
+     "rustc_inherit_overflow_checks rustc_reservation_impl rustc_test_marker rustc_allow_lifetime_dependent_specialization rustc_specialization_trait"
+     "rustc_main rustc_skip_during_method_dispatch rustc_must_implement_one_of rustc_doc_primitive rustc_intrinsic rustc_no_mir_inline rustc_force_inline"
+     "rustc_scalable_vector rustc_must_match_exhaustively rustc_no_writable rustc_effective_visibility rustc_dump_inferred_outlives rustc_capture_analysis"
+     "rustc_insignificant_dtor rustc_no_implicit_bounds rustc_strict_coherence rustc_dump_variances rustc_dump_variances_of_opaques rustc_dump_generics"
+     "rustc_dump_hidden_type_of_opaques rustc_dump_layout rustc_abi rustc_regions rustc_delayed_bug_from_inside_query rustc_dump_user_args"
+     "rustc_evaluate_where_clauses rustc_if_this_changed rustc_then_this_would_need rustc_clean rustc_partition_reused rustc_partition_codegened"
+     "rustc_expected_cgu_reuse rustc_dump_symbol_name rustc_dump_def_path rustc_mir custom_mir rustc_dump_item_bounds rustc_dump_predicates"
+     "rustc_dump_def_parents rustc_dump_object_lifetime_defaults rustc_dump_vtable rustc_dummy pattern_complexity_limit"
+     "test bench test_case global_allocator cfg_accessible cfg_eval derive derive_const alloc_error_handler define_opaque type_const contracts_requires contracts_ensures"
+     "default pointee"]))
+(def ^:private attribute-tools #{"clippy" "rustfmt" "diagnostic" "miri" "rust_analyzer"})   ; macros.rs' registered tools
+
+(defn- check-attributes!
+  "Each attribute of the expanded CRATE that names no built-in one, none of std's and nothing the crate names itself (an import, a macro: which
+  one is not asked, so a wrong one may be taken), or a path whose first name is nothing's. The planted fault rf-attr-any"
+  [crate]
+  (when (and *dups* (not *crate-path*) (not= *fault* "rf-attr-any"))
+    (let [forms (tree-seq coll? seq crate)
+          named (delay (into #{"crate" "self" "super" "std" "core" "alloc" "$crate" "{{root}}"}
+                             (mapcat (fn [x] (when (seq? x)
+                                               (case (first x)
+                                                 (Mod MacroDef ExternCrate) (filter string? (map #(when (and (seq? %) (= 'id (first %))) (id-name %)) x))
+                                                 UseTree (concat (some-> (fv x :prefix) segs peek seg-name vector)
+                                                                 (when (= 'Simple (head (fv x :kind))) (some-> (second (fv x :kind)) some-val id-name vector)))
+                                                 nil))))
+                             forms))
+          tools? (some #(and (seq? %) (= 'Attribute (first %)) (= ["register_tool"] (some-> (fv % :kind) second (fv :item) (fv :path) segs (->> (mapv seg-name))))) forms)]
+      (doseq [x forms :when (and (seq? x) (= 'Attribute (first x)) (= 'Normal (head (fv x :kind))))
+              :let [path (fv (fv (second (fv x :kind)) :item) :path) ss (segs path) nm (some-> (first ss) seg-name) sp (when nm (or (fv path :span) (fv (first ss) :ident)))]
+              :when (and nm (place (fv path :span)))]
+        (if (next ss)
+          (when-not (or tools? (attribute-tools nm) (@named nm))
+            (dup! 0 "E0433" (fv (first ss) :ident) (fv path :span) (str "cannot find module or crate `" nm "` in this scope")))
+          (when-not (or (builtin-attributes nm) (@named nm))
+            (dup! 0 "error" (fv (first ss) :ident) (fv path :span) (str "cannot find attribute `" nm "` in this scope"))))))))
+
 (defn resolve-crate
   ([crate std-names] (resolve-crate crate std-names {}))
-  ([crate std-names {:keys [source dups decl-marks edition trait-scopes]}]
+  ([crate std-names {:keys [source dups decl-marks edition trait-scopes origin]}]
    (binding [*edition-2015* (and (not *crate-path*) (= "2015" (str (or edition (prelude-edition crate)))))
              *dups* dups
              *clashes* (when dups (atom {}))
@@ -2018,6 +2077,7 @@
     (binding [*extern* (atom (extern-prelude))]
      (let [root (assoc (new-module nil "Mod" *crate-path*) :no-prelude (and (not *crate-path*) (attr-on? crate "no_implicit_prelude")))]
        (binding [*root* root]
+         (binding [*origin* origin] (check-attributes! crate))   ; (a macro's text at its own place)
          (collect-items root (fv crate :items))
          ;; the imports of every module, to a fixpoint across modules
          (settle-imports! root)

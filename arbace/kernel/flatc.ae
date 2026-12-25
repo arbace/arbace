@@ -424,13 +424,25 @@
 
 (defn- ret-jump [] (if *in-sj* [(list 'set! 'retd true) (goto! *lret*)] [(goto! *lret*)]))
 
+(defn- edge-count
+  "A back edge counted in the local n, ci.BackEdge every 1024 (ci.EdgeTurns)."
+  [n]
+  [(list 'set! n (list '+ n 1)) (list 'when (list '>= n 1024) (list 'set! n 0) '(ci/BackEdge t))])
+
+(defn- jump-back
+  "llvm-loop-switch-1225: a jump that may go back, the edge of a loop made of gotos or of branches between blocks (LLVM IR's), counted as a
+  loop's turn is, in one local of the function; nothing where the program names no signal and no thread."
+  []
+  (if *watch* (edge-count (or (:edge @*fn*) (let [n (tmp! :i)] (swap! *fn* assoc :edge n) n))) []))
+
 (defn- jump [code]
   (case (long code)
     0 []
     1 (ret-jump)
     2 (if-let [b (:brk *jumps*)] [(goto! b)] (ret-jump))
     3 (if-let [c (:cont *jumps*)] [(goto! c)] (ret-jump))
-    [(goto! (code-label code))]))
+    ;; (back: its label stands before it)
+    (conj (if (contains? (:codes @*scope*) (long code)) (jump-back) []) (goto! (code-label code)))))
 
 (defn- ret-stmt [e]
   (if (empty? (:in e))
@@ -540,7 +552,7 @@
         edge (if (and *watch* (not (and c (not (turn-jumps? rc)) (passes-call? c)))
                       (not (and step (not (turn-jumps? rs)) (passes-call? (second step))))
                       (not (and (not (turn-jumps? rb)) (stmt-calls? (the-root e rb)))))
-               (let [n (tmp! :i)] [(list 'set! n (list '+ n 1)) (list 'when (list '>= n 1024) (list 'set! n 0) '(ci/BackEdge t))])
+               (edge-count (tmp! :i))
                [])]
     (-> (vec first-check)
         (conj (deflabel! top))
@@ -570,7 +582,7 @@
       cf.label (let [code (lng (:label (:attrs e)))] (swap! *scope* update :codes conj code) [(deflabel! (code-label code))])
       cf.br (jump (lng (:label (:attrs e))))
       cf.indirect-br (let [[s x] (cx ((:in e) 0)) t (tmp! :i)]
-                       (conj (vec s) (list 'set! t (list '- x 6291456)) (list 'igoto-dispatch t)))
+                       (-> (vec s) (conj (list 'set! t (list '- x 6291456))) (into (jump-back)) (conj (list 'igoto-dispatch t))))
       core.return (ret-stmt e)
       scf.switch (switch-stmt e)
       dc.capture (let [code (lng (:label (:attrs e))) sv (tmp! :i)]

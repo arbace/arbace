@@ -6,7 +6,7 @@
 # byte through each, all unmapped, the bytes of the file counted (22, 23). Before, emu kept each mapping's file by a descriptor from 0x40000000 up,
 # which crt refuses past RLIMIT_NOFILE, and dropped the refusal: no byte was written. Each line: a step's number and its value. The verdict:
 # exit 0, stdout the CPU's.
-# step-limit: 5400 (from 19 on two live mappings of the file do not show each other's stores, ARS93 (a): the sys mode compares the rest)
+# step-limit: 5400 (from 19 on two live mappings of the file, of which the lockstep has two copies, not judged: the sys mode compares the rest)
 # exit: 0
 # judge: cpu
 # with: lib/hex.s

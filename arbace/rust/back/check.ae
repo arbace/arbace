@@ -176,9 +176,37 @@
 (def datalayout "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
 (def triple "x86_64-alpine-linux-musl")
 
+(defn- stub-names
+  "The paths of the functions the record's forms ALL call, by their symbols (a call's callee has both)"
+  [all]
+  (into {} (for [x (tree-seq coll? seq (:bodies all)) :when (and (map? x) (string? (:symbol x)) (string? (:def x)))] [(:symbol x) (:def x)])))
+
+(defn- named-stubs
+  "rust-deref-item-1225: the functions REAL the module calls and nothing defines, each a stub that writes `rust: PATH has no body here` on
+  standard error and aborts (status 134, as before): [forms globals declares]. A module that has a `write` of its own (or calls one, itself
+  a stub then) keeps the bare abort. The planted fault rf-stub-unnamed: always the bare one"
+  [all real defined]
+  (let [g (fn [n] (symbol "g" n))
+        nms (mapv (comp name second) real)
+        say? (and (seq real) (not (contains? defined "write")) (not (some #{"write"} nms)) (not= cg/*fault* "rf-stub-unnamed"))
+        path (if say? (stub-names all) {})
+        msg (fn [n] (str "rust: " (get path n n) " has no body here\n"))
+        bytes-of (fn [^String m] (let [b (.getBytes m "UTF-8")] [(alength b) (apply str (map #(char (bit-and (long %) 255)) b))]))]
+    [(vec (map-indexed (fn [i f]
+                         (list 'llvm/define (second f) 'void (stub-params (nth f 3))
+                               :body [(concat (list 'block '%start)
+                                              (when say? [(list '= '%said (list 'call 'i64 (g "write") [['i32 2] ['ptr (g (str "rust.absent." i))] ['i64 (first (bytes-of (msg (nms i))))]]))])
+                                              (list (list 'call 'void (g "abort") []) '(unreachable)))]))
+                       real))
+     (when say? (map-indexed (fn [i n] (let [[c t] (bytes-of (msg n))]
+                                         (list 'llvm/global (g (str "rust.absent." i)) (list 'array c 'i8) (list 'c-string t) :linkage :private :constant true :align 1)))
+                             nms))
+     (concat (when say? [(list 'llvm/declare (g "write") 'i64 [['i32] ['ptr] ['i64]])])
+             (when (seq real) [(list 'llvm/declare (g "abort") 'void [])]))]))
+
 (defn emit-mono
   "DIR/NAME.mono.edn (the helper's --mono-mir) to DIR/NAME.ours.ll: every function instance of the program codegen'd; the
-  functions it calls but does not define stubbed to abort (`native?` false: a no_std program to run alone) or declared (the
+  functions it calls but does not define stubbed to say their name and abort (named-stubs; `native?` false: a no_std program to run alone) or declared (the
   host's std supplies them); or the first refusal: [:unsupported WHAT]."
   [dir n native? & [local-tok]]
   ;; queue 828: RF_FAULTS (`pK=FAULT,...`, c2r-controls' rf-* faults): the fault planted in codegen for this program alone
@@ -277,16 +305,14 @@
             ;; (link-section-1224: a section's bound, ld's __start_S or __stop_S, declared as a function is no function to stub: two
             ;; stubs' distance was taken for the section's size; declared, it is refused by the lowering, arbace.cpp.lower)
             kept (if native? real (filter #(re-find #"^\x01?__(?:start|stop)_" (name (second %))) real))
-            stubs (for [f (remove (set kept) real)]
-                    (list 'llvm/define (second f) 'void (stub-params (nth f 3))
-                          :body [(list 'block '%start (list 'call 'void (symbol "g" "abort") []) '(unreachable))]))
+            [stubs stub-globals stub-decls] (named-stubs all (remove (set kept) real) defined)
             forms (vec (concat [(list 'llvm/source-filename n) (list 'llvm/datalayout datalayout) (list 'llvm/triple triple)]
                                ;; queue 831 (K3-S5): the crate's global_asm! lines, `module asm` (rf-module-asm: none)
                                (when-not (= cg/*fault* "rf-module-asm") (for [l (:module-asm all)] (list 'llvm/module-asm l)))
                                (filter #(= 'llvm/type (first %)) extras)
                                (filter #(= 'llvm/global (first %)) extras)
                                (filter #(and (= 'llvm/declare (first %)) (.startsWith (name (second %)) "llvm.")) decls)
-                               (when (and (seq real) (not native?)) [(list 'llvm/declare (symbol "g" "abort") 'void [])])
+                               stub-globals stub-decls
                                kept
                                stubs fns
                                ;; RF13: the functions codegen defines for the module (catch_unwind's __rust_try)

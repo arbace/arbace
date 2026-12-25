@@ -89,6 +89,55 @@
         implies? (fn [f] (some removed (feature-closure [f])))]
     (set (remove implies? enabled))))
 
+(defn- extend-features
+  "AArch64AsmParser's extension list of .arch and .cpu (`+crc+nofp`, the text after the first `+`, split) and .arch_extension's
+  name over the features `fs`: each name, `no` before it to clear, enabled with all it implies (SetFeatureBitsTransitively) or
+  cleared with every feature implying it (ClearFeatureBitsTransitively); an unknown name refused in LLVM's words."
+  [fs names]
+  (let [exts (into {} (:extensions @table))]
+    (reduce (fn [fs ^String n]
+              (let [no? (str/starts-with? (str/lower-case n) "no")
+                    nm (str/lower-case (if no? (subs n 2) n))
+                    feats (or (get exts nm) (refuse :directive (str "unsupported architectural extension: " n)))]
+                (if no?
+                  (let [gone (set feats)] (set (remove #(some gone (feature-closure [%])) fs)))
+                  (into fs (feature-closure feats)))))
+            fs names)))
+
+(defn- crypto-extensions
+  "The extension names of .arch and .cpu with what `crypto` and `nocrypto` stand for under the features `fs` of the architecture
+  (llvm-mc 23.1.5's answers for 17 architectures and processors, asm-takes-1225): SHA2 and AES from v8.1 to v8.3, SM4 and SHA3 beside
+  them from v8.4 to v8.9 and from v9 to v9.4, set or cleared after every name written (`+crypto+nosha3` has SHA3), `nocrypto`
+  the stronger of the two; v8-r's `crypto` as v8.4's, its `nocrypto` the name alone, as both are at v8 and from v9.5 on."
+  [fs exts]
+  (let [has (set (map #(str/lower-case %) exts)) at? (fn [major minors] (some #(contains? fs (str "HasV" major "_" % "aOps")) minors))
+        four ["sm4" "sha3" "sha2" "aes"] two ["sha2" "aes"] no (fn [ns] (map #(str "no" %) ns))
+        [on off] (cond (at? 9 [5 6 7 8 9]) nil
+                       (or (at? 9 [0]) (at? 8 [4])) [four (no four)]
+                       (at? 8 [1]) [two (no two)]
+                       (contains? fs "HasV8_0rOps") [four nil])]
+    (concat exts (cond (has "nocrypto") off (has "crypto") on))))
+
+(defn directive-features
+  "The features after an AArch64 target directive (asm-refuse-1225; AArch64AsmParser::parseDirectiveArch, parseDirectiveCPU,
+  parseDirectiveArchExtension): `kind` \"arch\", \"cpu\" or \"arch_extension\", `text` its operand, `cur` the features before
+  (nil: every feature, -mattr=+all). .arch resets them to the generic CPU's with the architecture's feature (`armv8.1-a`:
+  v8.1a; `armv8` alone: v8a) and all it implies, the v9 architectures' default SVE2 beside (their ArchInfo's DefaultExts), then its extensions;
+  .cpu to the processor's, then its extensions; .arch_extension changes the current ones."
+  [cur ^String kind ^String text]
+  (let [[base & exts] (str/split (str/trim text) #"\+")]
+    (case kind
+      "arch" (let [f (when-let [[_ v p] (re-matches #"(?:arm)?(v[89](?:\.[0-9])?)(?:-?([ar]))?" base)] (when (or p (= 2 (count v))) (@feature-by-name (str v (or p "a")))))
+                   _ (when-not (and f (re-find #"^HasV\d" f)) (refuse :directive (str "unknown arch name")))
+                   fs (features-of nil [(str "+" (:name ((:features @table) f)))])
+                   fs (if (re-find #"^HasV9" f) (into fs (feature-closure ["FeatureSVE2"])) fs)]
+               (extend-features fs (crypto-extensions fs exts)))
+      "cpu" (let [_ (when-not (get (:processors @table) base) (refuse :directive "unknown CPU name")) fs (features-of base [])]
+              (extend-features fs (crypto-extensions fs exts)))
+      ;; from -mattr=+all, FeatureAll stays: every predicate still holds (main's llvm-mc answer: `.arch_extension nocrc`
+      ;; leaves crc32b taken), the name checked
+      "arch_extension" (if cur (extend-features cur [(str/trim text)]) (do (extend-features #{} [(str/trim text)]) nil)))))
+
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; registers
 

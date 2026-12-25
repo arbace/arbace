@@ -223,13 +223,19 @@
     (o/switch! ctx (.get ^java.util.ArrayList (:sections ctx) (int sec)))
     (emit-pool! ctx sec)))
 
+(def ^:dynamic *feats*
+  "asm-refuse-1225: an atom, the features the file's .arch, .cpu and .arch_extension set (arbace.repr.asm.arm64.lenc/
+  directive-features), nil until one does: the caller's lenc/*features* then (nil: every feature, -mattr=+all)."
+  nil)
+
 (defn- emit-insn! [ctx f]
   (let [f (if-let [b (cond-branch (first f))] (cons b (rest f)) f)
         f (const-subst ctx (o/resolve-expr ctx f))
         f (if (some #(= 'float (head %)) (rest f)) (optional-hash f) f)
         f (literal-form ctx f)
         refused (fn [^Exception e] (o/unsupported :instruction (str (or (:asm/message (ex-data e)) (.getMessage e)) ": " (pr-str f))))
-        r (try (lenc/encode f)
+        r (binding [lenc/*features* (if-let [fs (some-> *feats* deref)] fs lenc/*features*)]
+           (try (lenc/encode f)
                (catch arbace.lang.ExceptionInfo e
                  (if-not (:asm/refused (ex-data e))
                    (throw e)
@@ -244,7 +250,7 @@
                      ;; mov with a MOVW specifier (`mov x0, #:abs_g0_s:1b`) is movz's (AArch64AsmParser's alias)
                      (or (when (and (= 'mov (first f)) (some #(and (= 'imm (head %)) (#{'spec 'at} (head (second %)))) (rest f)))
                            (try (lenc/encode (cons 'movz (rest f))) (catch arbace.lang.ExceptionInfo _ nil)))
-                         (refused e))))))
+                         (refused e)))))))
         w (long (:word r))
         ;; emitA64MappingSymbol before the instruction's symbols are visited
         _ (mapping! ctx :code)
@@ -627,7 +633,12 @@
                           ch (o/cur-data! ctx)]
                       (o/visit-syms! ctx e)
                       (.add ^java.util.ArrayList (:fixups @ch) [(.size ^java.util.ArrayList (:bytes @ch)) 0 (list 'at e "tlsdesc") [:tlsdesc-call] false 0]))
-      ("arch" "arch_extension" "cpu") nil
+      ;; asm-refuse-1225: the features the next instructions are matched under (AArch64AsmParser's target directives)
+      ("arch" "arch_extension" "cpu")
+      (when *feats*
+        (reset! *feats* (try (lenc/directive-features (or @*feats* lenc/*features*) h (str (first args)))
+                             (catch arbace.lang.ExceptionInfo e
+                               (if (:asm/refused (ex-data e)) (o/fail (.getMessage e)) (throw e))))))
       ("ltorg" "pool") (emit-pool! ctx (:index @(o/cur-sec ctx)))
       ;; .reloc OFFSET, TYPE, EXPR (AArch64AsmBackend::getFixupKind: R_AARCH64_* by name, BFD_RELOC_NONE/16/32/64, a number)
       "reloc" (let [[off t e] args
@@ -666,7 +677,7 @@
    :keep-symbol? keep-symbol?
    :tls-specs tls-specs
    :directive directive
-   :wrap (fn [t] (binding [*attrs* (atom {:subs [] :active nil}) *pools* (atom {:order [] :pools {}})] (t)))
+   :wrap (fn [t] (binding [*attrs* (atom {:subs [] :active nil}) *pools* (atom {:order [] :pools {}}) *feats* (atom nil)] (t)))
    :finish (fn [ctx] (emit-pools! ctx) (when *implicit-mapsyms* (implicit-end! ctx)) (attributes-section! ctx))
    :cfi cfi
    ;; a macro's or a repetition's expanded body read as AArch64's GNU text (AX11's macros, ARS49 (a): macro-hex-int)
