@@ -199,6 +199,8 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 | a `byte`, `char` or `short` argument out of its range (300 as a byte) | other: narrowed to 44 | §49.2 | none | batch 12-22 |
 | a NaN's payload in 4 rows; StackWalker and stack traces see the core's frames | other | §52.7 | test/core/kernel/class-diff-2-known.edn | built |
 | writing a class: a method's code of 65,536 bytes or more, a conditional branch of more than 32 KiB (`goto` and `jsr` are lengthened), a table or a constant's text past its 16-bit count | refused by name, never cut | doc/jvm/SPEC.md | by reading (arbace/repr/jvm/full.ae, assemble.ae) | built |
+| a class without a local variable table printed as Java (the decompiler): an overload chosen by a local that is a `short`, or an Integer beside an int in one slot | **unchecked**: the class file does not hold the local's type, so the text declares another one (`byte ls = 5` for `short ls = 5; f(ls)`), and the printed program may call the `byte`'s or the `int`'s method. No remark in the text: every small constant's local has such open bounds | doc/classes/CLASSFILE-CROP-SURVEY.md, "As built: ordinary programs decompiled" | none | built |
+| the same: a component of a record pattern switched on by type; a type argument only the source had; `m += m += 3`; a class whose name a local hides | refused: by the decompiler, by name in the method's body, or by the compiler of the printed Java | the same section | none | built |
 
 ## 8. Clojure
 
