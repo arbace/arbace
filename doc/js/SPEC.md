@@ -1140,9 +1140,9 @@ controls' way).
   and `agent` (JS5's: absent), `AbstractModuleSource` (stage 3's source phase imports: absent). In JS4's scope 99 files call
   `$262.createRealm`, 31 `$262.evalScript`, 24 use `$262.IsHTMLDDA`; none `detachArrayBuffer`, `agent` or `gc` (measured).
 - **jsi run's host** (the user's ruling of 2026-12-25; `go/arbace/jsi/webhost.ae`): every realm `bin/jsi run` makes has, beside
-  test262's `print`, `$262` and `setTimeout`, `console`, `queueMicrotask`, `setInterval` and `clearInterval`; test262's runs
-  (`jsi run-batch`, the eval and AOT levels) never have them, so their global object is test262's host's alone and no verdict
-  moves (measured: the 110 runs of the 66 files that name the four or enumerate the global object, `for-in` over `this`,
+  test262's `print`, `$262` and `setTimeout`, `console`, `queueMicrotask`, `setInterval`, `clearInterval` and `clearTimeout`;
+  test262's runs (`jsi run-batch`, the eval and AOT levels) never have them, so their global object is test262's host's alone
+  and no verdict moves (measured: the 110 runs of the 66 files that name the four or enumerate the global object, `for-in` over `this`,
   `getOwnPropertyNames` of it and the like, the same verdicts before and after). Larger host things (URL, TextEncoder,
   structuredClone, ...) are `bin/jsi bun run`'s. Each global is writable, configurable and not enumerable, as the host's
   others (HTML's operations are enumerable).
@@ -1153,10 +1153,11 @@ controls' way).
   - `setInterval(f, ms, ...args)` and `setTimeout(f, ms, ...args)` are HTML's timer initialization steps: a handle a positive
     integer, each new one greater; ToNumber(ms), NaN and below 0 being 0, no clamp; the arguments passed to the callback; an
     interval armed again after its callback (so equal deadlines run in the order they were armed, setTimeout's order, rt's
-    `AfterTimer`); `clearInterval(handle)` clears an interval or a timeout (one map of active timers), from its own callback
-    too, and ignores a handle that is no timer's; a cleared timer no longer keeps the run (rt's `HostTimer.Stop`). Bun's
-    handles are Timeout objects, jsi's numbers (HTML's); `clearTimeout` is not defined (not ruled; `clearInterval` clears a
-    timeout).
+    `AfterTimer`); `clearInterval(handle)` and `clearTimeout(handle)` do the same, as Bun's do (the user's
+    word of 2026-12-25: `clearTimeout` as Bun does it): either clears an interval or a timeout (one map of active timers), from
+    its own callback too, and ignores a missing handle or one that is no timer's; a cleared timer no longer keeps the run (rt's
+    `HostTimer.Stop`). Bun's handles are Timeout objects, jsi's numbers (HTML's). `clearTimeout` came after the measurement
+    above; like the others it is defined on `jsi run`'s realms alone, never on test262's runs.
   - A run whose interval is never cleared runs on, as in Bun: the first timer takes the cluster's wall limit away (rt's
     `Cluster.Unlimited`; test262's 30 s stays for every run of theirs), each timer's callback, with the jobs after it, has a
     step limit of its own, and standard output is written a line at a time. It ends when the process is stopped (a signal; Bun's
@@ -1178,7 +1179,10 @@ controls' way).
     any run; standard error read with standard output), run by `bin/jsi check` with jsi's own run cases and not by the AOT and
     page levels (jsi.wasm's page host has its own console and no microtasks or intervals); their controls in
     test/js/controls-eval.txt (`fault=microtask-as-timer`: jsi run's `--fault`, queueMicrotask's callback a timer of no delay,
-    must fail).
+    must fail; `fault=cleared-timer-holds` on `own:host/clear-timeout`: a cleared timer's handle leaves the map but the timer
+    stays armed, holding the run with a function that runs nothing, must fail). Each own run is bounded at 10 s
+    (`bin/lib/jsi/check.bash`'s `jsi_own_bound`, the run's own wall limit lifted by its first timer): a run that outlives it is
+    ended and fails, its line naming the bound.
 - **Flags**: no flag, two runs (sloppy, then strict: the text unchanged, the strictness the front end's option, §7's `--strict`, so
   positions stay); `onlyStrict` the strict run only; `noStrict` the sloppy run only; `raw` one sloppy run of the text alone, no
   harness; `module` and `async` (JS5's) not run; `CanBlockIsFalse`, `CanBlockIsTrue` (JS5's agents) not run.
