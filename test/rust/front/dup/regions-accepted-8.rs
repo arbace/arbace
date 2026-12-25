@@ -34,4 +34,29 @@ fn q8<'a, 'b: 'a, T: Tr<'b> + Clone + 'a>(t: &'a T) -> impl Fn(usize) -> &'b str
 fn q9<'b>(s: &'b str) -> &'b str { let t = Nm(s); let f = q8(&t); f(1) }
 struct Bx<'k, K> { k: &'k [K] } impl<'k, K: PartialEq + 'k> Bx<'k, K> { fn it<'s, 'q>(&'s self, q: &'q K) -> impl Iterator<Item = (&'q K, &'k K)> + use<'s, 'q, 'k, K> { self.k.iter().filter(move |x| *x == q).map(move |x| (q, x)) } fn fst<'q>(&self, q: &'q K) -> Option<&'k K> { self.it(q).next().map(|x| x.1) } }
 fn r1(v: &mut Vec<Vec<u8>>, w: &[u8]) -> usize { let n = p8(v, w).count(); v.push(vec![]); let m = p3(v, v).count(); v.clear(); n + m }
+mod held {
+    fn ev<'a>(v: &'a [i32]) -> impl Iterator<Item = &'a i32> + Clone { v.iter() }
+    fn st(v: &[i32]) -> impl Iterator<Item = i32> + 'static { let n = v.len() as i32; 0..n }
+    fn r1(v: &[i32]) -> impl Iterator<Item = i32> + 'static { st(v) }
+    fn r2() -> usize { let w = vec![1]; let i = st(&w); drop(w); i.count() }
+    fn us(v: &[i32]) -> impl Iterator<Item = i32> + use<> { let n = v.len() as i32; 0..n }
+    fn r3() -> impl Iterator<Item = i32> { let w = vec![1]; us(&w) }
+    fn r4() -> impl Iterator<Item = i32> + 'static { let w = vec![1]; us(&w) }
+    fn bo<'a, 'b>(v: &'a [i32], w: &'b i32) -> impl Iterator<Item = &'a i32> + 'a where 'b: 'a { v.iter().chain(Some(w)) }
+    fn r5<'a>(v: &'a [i32], w: &'a i32) -> impl Iterator<Item = &'a i32> + 'a { bo(v, w) }
+    fn w5<'a, 'b>(v: &'a [i32], w: &'b i32) -> impl Iterator<Item = &'a i32> + use<'a> where 'b: 'a { bo(v, w) }
+    fn r6<'a, 'b>(v: &'a [i32], w: &'b i32) -> Box<dyn Iterator<Item = &'a i32> + 'a> where 'b: 'a { Box::new(bo(v, w)) }
+    fn r7<'b>(v: &'b [i32]) -> impl Iterator<Item = &'b i32> { let w = vec![1]; let n = ev(&w).count(); ev(v).chain(ev(v)).take(n) }
+    struct S(Vec<i32>);
+    impl S { fn i(&self) -> impl Iterator<Item = &i32> { self.0.iter() } fn b(&mut self) -> usize { let mut n = 0; for x in self.i() { n += *x as usize; } self.0.push(1); n } }
+}
+// an opaque type beside the function's own, out of its own call (acd0)
+mod own {
+    use super::both;
+    fn pipe<'a>(v: &'a [String]) -> impl Iterator<Item = &'a str> + 'a { v.iter().map(String::as_str) }
+    fn rec<'a>(v: &'a [String], n: u8) -> impl Iterator<Item = &'a str> + 'a { let mut x = pipe(v); if n > 0 { x = rec(v, n - 1); } x }
+    fn rec3<'a, 'b, T: 'b>(v: &'a [String], w: &'b [T], n: u8) -> impl Iterator<Item = (&'a str, &'b T)> { let r = both(v, w); if n > 0 { return rec3(v, w, n - 1); } r }
+    fn rec4<'a>(v: &'a [String], n: u8) -> impl Iterator<Item = &'a str> { if n > 0 { let s = vec![String::from("a")]; let c = rec4(&s, n - 1).count(); } v.iter().map(String::as_str) }
+    fn rec5<'a, 'b, T: 'b>(v: &'a [String], w: &'b [T], n: u8) -> impl Iterator<Item = (&'a str, &'b T)> { let mut x = both(v, w); if n > 0 { x = rec5(v, w, n - 1); } x }
+}
 fn main() {}

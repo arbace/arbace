@@ -34,6 +34,7 @@
    "rf-nll-opaque" "what an opaque type hides may hold any region" "rf-nll-late" "a signature's late-bound regions are one" "rf-nll-fields" "a borrow of a field is one of its base"
    "rf-nll-captured" "a closure's own borrow is a variable's"
    "rf-nll-object" "an object's lifetime in a field is invariant" "rf-nll-opaque-through" "an opaque type that another hides has its regions in the same order"
+   "rf-nll-opaque-held" "an opaque type within what another hides holds nothing there" "rf-nll-into-iter" "an opaque iterator's IntoIter has regions of its own"
    "rf-nll-clause-regions" "an opaque type's clauses count among its regions"
    "rf-nll-alias" "a projection's and an opaque type's bounds say nothing"
    "rf-nll-captures" "an opaque type holds no lifetime bound late"
@@ -334,6 +335,12 @@
          (if (= 5 (count t)) (g (nth t 4))
              (mapv g (cond sig (captured id sig) (and (number? p) (#{"Fn" "AssocFn"} (:kind (c/def-of p)))) (of-adt :captured id #(vec (captured id (c/fn-sig p)))))))])))
 
+(defn- aliases "The projections and opaque types within T, the outermost" [t]
+  (cond (map? t) (mapcat aliases (vals t))
+        (not (vector? t)) nil
+        (#{:proj :opaque :ext-opaque} (first t)) [t]
+        :else (mapcat aliases t)))
+
 (defn- alias-bounds
   "The regions that a projection or an opaque type outlives by its own bounds and by CLAUSES, the function's: [REGION ..]; :unknown for one of
   another form"
@@ -425,6 +432,7 @@
         pt (fn [bb i] (+ (long (nth base bb)) (long i)))
         n (atom 0) edges (atom #{}) universal (atom #{0}) now (atom nil) live-at (atom [])   ; region 0 is 'static
         ;; what a constraint is of (rustc's ConstraintCategory, the first that gives it), and the types that must outlive a region: [[PART R] ..]
+        clauses (when-let [d (root-fn body)] (filter #(= :type-outlives (first %)) (fn-clauses d)))
         cat (atom :boring) cats (atom {}) tests (atom []) shown (atom [])   ; SHOWN: [REGION ID], a region in what the function's opaque type ID hides
         fresh (fn [] (let [r (swap! n inc)] (when @now (swap! live-at conj [r @now])) [:rv r]))
         again (fn again [t] (cond (not (vector? t)) t (= :rv (first t)) (fresh) :else (mapv again t)))   ; T with regions of its own
@@ -452,7 +460,11 @@
                        (relate a h v)
                        (doseq [p (when-not (f? "rf-nll-opaque") (free-parts h))]
                        (when (= :rv (first p)) (swap! shown conj [(second p) (nth b 2)]) (out! p [:rv hides]))
-                       (doseq [c (second b) :when (= :type-outlives (first c))] (part! p (nth c 2)))))
+                       (doseq [c (second b) :when (= :type-outlives (first c))] (part! p (nth c 2))))
+                      ;; (an opaque type or a projection within it: whatever that holds is hidden here too, and it outlives by its own bounds)
+                      (doseq [x (when-not (f? "rf-nll-opaque-held") (aliases h))]
+                        (doseq [n (mapcat regions-in (drop (if (= :opaque (first x)) 3 2) x))] (swap! shown conj [n (nth b 2)]) (out! [:rv n] [:rv hides]))
+                        (doseq [c (second b) :when (= :type-outlives (first c)) n (live-in x clauses true)] (out! [:rv n] (nth c 2)))))
                      (not= (first a) (first b)) (when (and (seq (regions-in a)) (seq (regions-in b))) (unknown! [:shape (first a) (first b)]))
                      :else
                      (case (first a)
@@ -502,7 +514,10 @@
                              (#{:param :proj} (first (first args))) [:proj ad args]
                              :else (let [e (try (tc/normalize-deep [:proj ad (mapv plain args)]) (catch Throwable _ nil))]
                                      (when (seq (regions-in args)) (unknown! [:projection ad (first (first args)) (let [s (peek (first args))] (when (and (vector? s) (keyword? (first s))) (first s)))]))
-                                     (if (or (nil? e) (= :proj (first e))) [:proj ad args] (num e)))))
+                                     (cond (or (nil? e) (= :proj (first e))) [:proj ad args]
+                                           ;; (`for x in it` of an opaque iterator: its IntoIter is itself, core's blanket impl)
+                                           (and (= "core::iter::traits::collect::IntoIterator::IntoIter" ad) (= e (plain (first args))) (not (f? "rf-nll-into-iter"))) (first args)
+                                           :else (num e)))))
                      ;; (an opaque type's clauses are no types: `[:proj AD ARGS TERM]` among them says what a projection is)
                      (= :opaque (first t)) (into [:opaque (second t) (nth t 2)] (map #(norm % depth)) (drop 3 t))
                      (keyword? (first t)) (into [(first t)] (map #(norm % depth)) (rest t))
@@ -519,7 +534,6 @@
                                     (prove! c (fn [t] (num (by-args t names args [:rv 0]))) (inc (long depth)))))))
                      nil)))
         ;; a function's own signature: a region of its own for each lifetime it names or leaves out
-        clauses (when-let [d (root-fn body)] (filter #(= :type-outlives (first %)) (fn-clauses d)))
         own (when-let [d (own-fn body)]
               (let [names (atom {}) order (atom []) sig (c/fn-sig d)
                     reg (fn [x] (if (= [:re-static] x) [:rv 0]
@@ -666,7 +680,7 @@
           nil))
       (reset! now (pt bb (count stmts)))
       (when (= "call" (k term)) (call! (nth term 1) (nth term 2) (nth term 3))))
-    {:clauses clauses :own (when @sure (assoc own :names @(:names own) :order @(:order own))) :cats @cats :tests @tests :shown @shown :body body :blocks blocks :reach reach :base base :pt pt :n-points (peek base) :locals locals :loans @loans :edges @edges :universal @universal :live-at @live-at
+    {:clauses clauses :own (when @sure (assoc own :names @(:names own) :order @(:order own))) :cats @cats :tests @tests :shown @shown :hides hides :body body :blocks blocks :reach reach :base base :pt pt :n-points (peek base) :locals locals :loans @loans :edges @edges :universal @universal :live-at @live-at
      :n (inc (long @n)) :norm (fn [t] (norm t 0))}))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -887,7 +901,8 @@
         captured? (fn [l] (when-let [d (when-not (or (f? "rf-nll-captured") (and (:dest l) (name-of body (place (:dest l) [])))) (:dest l))]   ; (the closure's own borrow, not a variable's)
                             (some (fn [p] (let [x (code-at blocks p) r (when (= "assign" (k x)) (nth x 2))]
                                             (and (= "aggregate" (k r)) (= "closure" (k (second r))) (some #(and (seq? %) (= (second %) (place d []))) (nth r 2))))) points)))
-        outs (set (regions-in (nth locals 0)))
+        ;; (what the function's opaque type hides is returned too, where its bounds name a lifetime)
+        outs (let [rs (set (regions-in (nth locals 0)))] (if (seq rs) (conj rs (:hides s)) rs))
         gone (fn [l p]   ; the borrowed place's storage ends, by a drop of P where there is one
                (let [b (:place l) bs (proj-of b) es (ends (:region l)) nm (name-of body b) nm (when nm (str "`" nm "`"))]
                  (cond (and p (> (count bs) (count (proj-of p)))
