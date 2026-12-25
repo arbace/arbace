@@ -5136,8 +5136,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   that has a bound and holds a lifetime, and
   what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
   an array of functions of one lifetime given where another is wanted (E0308 of `&[tr, |x| x]` for `&[fn(&'a str) -> &'a str]`);
-  the result of a function given to a library's, whose signature lends
-  (`.map(first)`; 1). A coroutine's too. One that an alias among the parameters hides is not counted for the result's
+  a coroutine's. One that an alias among the parameters hides is not counted for the result's
   (`&Al<'_>`; E0106). A program that
   breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
   items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside

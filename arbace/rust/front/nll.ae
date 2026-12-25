@@ -39,6 +39,7 @@
    "rf-nll-clause-regions" "an opaque type's clauses count among its regions"
    "rf-nll-alias" "a projection's and an opaque type's bounds say nothing"
    "rf-nll-captures" "an opaque type holds no lifetime bound late"
+   "rf-nll-closure-given" "the function's clauses are not known within its closures"
    "rf-nll-closure-live" "a closure outlives a region where its signature does" "rf-nll-unbound" "a binder's region that inference left in a local is nobody's" "rf-nll-closure-item" "what an iterator gives by a closure is not known" "rf-nll-closure-hidden" "an opaque type's bound says nothing of what a closure within it gives back"
    "rf-nll-closure-sig" "a closure's parameters' own lifetimes come from outside" "rf-nll-closure-asks" "what a closure's body asks is not asked where it is made"
    "rf-nll-closure-result" "a call of a closure says nothing of what it gives back" "rf-nll-closure-own" "a closure's body may ask of its own lifetimes what it likes"
@@ -526,7 +527,7 @@
 (defn- marked
   "The closure's parameter's type P with its binder's regions as the signature that its place expects has them, E; [:unsure] where E's is of another form"
   [p e]
-  (cond (and (vector? e) (= :re-bound (first e))) (if (= :inner (nth e 2 nil)) (if (c/region? p) e [:unsure]) (if (or (= :anon (nth e 2 nil)) (and (string? (second e)) (= 2 (count e)))) p [:unsure]))
+  (cond (and (vector? e) (= :re-bound (first e))) (if (= :inner (nth e 2 nil)) (if (c/region? p) e [:unsure]) (if (or (= :anon (nth e 2 nil)) (number? (nth e 2 nil)) (= :for (nth e 2 nil)) (and (string? (second e)) (= 2 (count e)))) p [:unsure]))
         (and (map? p) (map? e)) (into {} (for [[a b] p] [a (marked b (get e a))]))
         (and (vector? p) (= :closure (first p))) p
         (and (vector? p) (vector? e) (= (count p) (count e)) (or (not (keyword? (first p))) (= (first p) (first e)))) (mapv marked p e)
@@ -797,10 +798,10 @@
                   (doseq [r (mapcat free-parts (conj (:inputs sig) (:output sig))) :when (and (c/region? r) (or (not (string? (second r))) (contains? mine (second r))))] (reg r)))
                 {:def d :sig sig :inst inst :names names :order order :raw (mapv inst (conj (:inputs sig) (:output sig)))})))
         own (when own (assoc own :tys (mapv #(norm % 0) (:raw own))))
-        _ (when (and own (not (:closure own))) (reset! given (vec (distinct (for [c (promised (fn-clauses (:def own))) :when (= :trait (first c)) :let [[tr args] (second c)]]
+        _ (when-let [d (when own (if (:closure own) (when-not (f? "rf-nll-closure-given") (:root own)) (:def own)))] (reset! given (vec (distinct (for [c (promised (fn-clauses d)) :when (= :trait (first c)) :let [[tr args] (second c)]]
                                                    [tr (mapv (fn inst [t] (if (inner? t) t (if (and (vector? t) (has-inner? t)) (mapv inst t) ((:inst own) t)))) args)]))))
                       (let [inst (fn inst [t] (if (inner? t) t (if (and (vector? t) (has-inner? t)) (mapv inst t) ((:inst own) t))))]
-                        (reset! terms (vec (distinct (for [c (fn-clauses (:def own)) :when (= :proj (first c)) :let [[_ ad args term] c]] [ad (mapv inst args) (inst term)]))))))
+                        (reset! terms (vec (distinct (for [c (fn-clauses d) :when (= :proj (first c)) :let [[_ ad args term] c]] [ad (mapv inst args) (inst term)]))))))
         ;; (an output's lifetime that no input has, left out: the elision is not known, the check says nothing)
         sure (atom (boolean (and own (or (:closure own) (let [has (fn has [t] (cond (map? t) (mapcat has (vals t)) (not (vector? t)) nil (and (= :re-bound (first t)) (= :anon (nth t 2 nil))) [t] :else (mapcat has t)))]
                                        (every? (set (has (:inputs (:sig own)))) (has (:output (:sig own)))))))))
