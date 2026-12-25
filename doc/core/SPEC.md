@@ -35346,10 +35346,6 @@ host (`bin/core-kernel asm-arm64-meaning`, 1 4 1, under the big-job lock): 1,515
 alignment faults, none differing, 36 corners unmet, all pinned, 115 controls ok; 3 min 14 s and 3.3 GiB at most (3,460,376 KB; the
 step's `:mem-gib` 4 since), against 25 min 50 s and 5.4 GiB at 061e994e66 on this host with 6,731 instructions and 26,924 states.
 
-Not built, named: the lists of two, three and four registers (ld1 and st1 of two to four, ld2 to ld4 and st2 to st4, tbl and tbx of
-two to four): the decoder's table has no class of them (`QQ`, `DD` and their kin nil); frsqrte and frecpe (the estimates' tables),
-frsqrts and frecps (their one rounding of a step that halves); sha256h, sha256h2, sha256su0, sha256su1 (their rounds, more than a few
-lines); the half-precision and rounding forms (fcvtn of 4h, rshrn, raddhn, srshr).
 The census of what a real program meets and the table lacks (arm64-lists-1225, part 2, by reading only; against the table at
 17e08299b9). Main's llc 23.1.5 at -O3 on the 60 a64 files of arm64-ordinary-1225 (`-asm-show-inst`): 413 opcodes, 33 of them without
 a row. The opcodes are the crop's decoder records by name (asm/arm64/table.edn holds LLVM 23.1.5's records), each of the 33 a record
@@ -35377,6 +35373,38 @@ FCVTHSr (5, 37), BIFv8i8 (3, 26), FCVTHDr (2, 10), BITv8i8 (2, 9), ADDv1i64 (1, 
 census`) needs a linked program: of a member it refuses the first relocated branch (1,063 of libc.a's members), so the decoder's is
 the one taken here. Measured 2026-12-25 04:51:42-04:51:52 UTC, 4.8 s and 4.5 s, under 1 GB each.
 
+
+The census's families, built (arm64-lists-1225, part 3; 233 records, the 33 and the packs' USHRd, BIFv8i8, BITv8i8 and ADDv1i64
+among them, in every arrangement):
+
+- not; rev16, rev32 and rev64 of every lane their names give; sshll, ushll and shll and their 2 forms (`vwidei`, a 2W-bit lane of a
+  lane and an immediate); ushl and sshl by register of 8- to 32-bit lanes (`e-ushl`, `e-sshl`: left below the width, else 0; right by
+  1 to the width, past it 0 or the sign); bic and orr of an immediate shifted in 16- and 32-bit lanes; bif and bit of a D; mul, mla and
+  mls by element; ld1 and st1 of one lane and their post-indexed forms; ldr and str of an H register (ui, ur, roX, roW, pre, post); the
+  float comparisons with 0 (fcmeq, fcmge, fcmgt, fcmle, fcmlt) and fsqrt of 2s, 4s and 2d; ushr and sshr of a D, add and sub of a D;
+- the register lists. The decoder's `QQ`, `DD` and kin are nil in the crop's table, so a list's operand is its first register's number;
+  the table's `:arrays {QV [Q0 ... Q31]}` names the Q registers by number and `(nth QV (qi t k))` the K-th after T, wrapping at 31 (a D
+  list's registers their low halves, a write of one clearing the rest). ld1 and st1 of two to four registers, a chunk each; ld2 to ld4
+  and st2 to st4, register R's lane G memory's element N G + R (`ldn`, `lg`; `stc`, `se`), ld2, ld4, st2 and st4 post-indexed too; tbl
+  and tbx of two to four registers (`tbn`, `tb2` to `tb4`).
+
+The judge: a list's first register any of the 32; the lists, ld1 and st1 of a lane accesses of their bytes; fcmle, fcmlt and fsqrt
+vector float records; in a directed state of ushl and sshl by register, Rm's every lane one count of eight (-1, -2, -W, -W - 1, W - 1,
+W, 1, 0), which random lanes reach seldom (four of their corners unmet without it). Controls `ld4-lanes` (ld4 taking a register's
+bytes in a row), `tbl2-wrap` (an index modulo 32) and `ushl-right-unsigned` (ushl as sshl). The 233 records alone: 0 differ on the
+processor and a64i. Of the four programs of arm64-ordinary-1225 still refused at 061e994e66, neon-ld234 (LD3Threev16b) and neon-tbl
+(LD1Twov16b) lower now and end equal on flatrun and the native emitter, 120 and 117 with the same output as the processor;
+fsqrt-newton stops at FRSQRTEv1i32 and sha256-ce at SHA256Hrrr, both not built. The whole step, measured 2026-12-25
+05:15:11-05:22:15 UTC: 1,748 records, 8,348 instructions, 33,392 states, none differing, 36 corners unmet, all pinned, 118 controls
+ok; 7 min 4 s and 3.5 GiB at most (3,631,904 KB).
+
+Not built, named (each refused by name where a program meets it): ld3 and st3's post-indexed forms and ld1 and st1's of a list; the
+ld2r to ld4r replications and ld2 to ld4 of one lane; frsqrte and frecpe (the estimates' tables; fsqrt-newton's FRSQRTEv1i32),
+frsqrts and frecps (their one rounding of a step that halves); sha256h, sha256h2, sha256su0, sha256su1 (their rounds, more than a few
+lines; sha256-ce's SHA256Hrrr); the half-precision forms, libgcc's fcvt of H to S and of S and D to H among them (the table's floats
+have no 16-bit type: §47.6's f32 and f64 alone), and the rounding forms (fcvtn of 4h, rshrn, raddhn, srshr). Main's review of
+061e994e66 names more, none of them in llc's census or the packs': smull, umull, smlal, umlal, smlsl and umlsl by element, sabal, ld1r's
+post-index of the D forms, clz, cls and rbit of vectors, shadd, uhadd, srhadd, urhadd, sri, sli, srshl, urshl and urshr.
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 

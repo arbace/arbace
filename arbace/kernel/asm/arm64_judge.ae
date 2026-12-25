@@ -113,7 +113,7 @@
 ;; the vector float records (arm64-neon-1225): their read Q registers' lanes floats of the width, at random and directed (§47.3)
 (defn- vector-float-width [insn]
   (cond (re-find #"v1i" insn) nil (re-find #"^FCVTNv" insn) 64 (re-find #"^FCVTLv" insn) 32
-        (re-find #"^F(ADD|SUB|MUL|DIV|ABD|MAX|MIN|CMEQ|CMGT|CMGE|MLA|MLS|CVTZS|CVTZU)[A-Z]*v" insn) (if (re-find #"f64|i64" insn) 64 32)))
+        (re-find #"^F(ADD|SUB|MUL|DIV|ABD|MAX|MIN|CMEQ|CMGT|CMGE|CMLE|CMLT|SQRT|MLA|MLS|CVTZS|CVTZU)[A-Z]*v" insn) (if (re-find #"f64|i64" insn) 64 32)))
 (def ^:private lane-edges
   [0 -1 (unchecked-long 0x8080808080808080) (unchecked-long 0x8000800080008000) (unchecked-long 0x8000000080000000) Long/MIN_VALUE
    0x7f7f7f7f7f7f7f7f 0x7fff7fff7fff7fff 0x7fffffff7fffffff Long/MAX_VALUE 0x0101010101010101 0x4040404040404040])
@@ -127,13 +127,21 @@
   "The I-th read vector cell's 128 bits in the directed state G: both halves one of lane-edges."
   [^long g ^long i]
   (let [k (count lane-edges) h (u64 (nth lane-edges (mod (+ g (* i (quot g k))) k)))] (.or (.shiftLeft h 64) h)))
+;; ushl and sshl by register of 8- to 32-bit lanes (arm64-lists-1225): in a directed state the shift register's every lane one count of
+;; eight by G, -1, -2, -W, -W - 1, W - 1, W, 1 and 0 (left and right, by 0 and past the width), random lanes reaching some of them seldom
+(def ^:private by-register #"^[SU]SHLv(8i8|16i8|4i16|8i16|2i32|4i32)$")
+(defn- shift-lanes [insn ^long g]
+  (let [w (long (case (second (re-find #"i(8|16|32)$" insn)) "8" 8 "16" 16 32)) b (nth [-1 -2 (- w) (- -1 w) (dec w) w 1 0] (mod g 8))
+        lane (bit-and (long b) (dec (bit-shift-left 1 w)))
+        h (u64 (reduce (fn [^long a ^long j] (bit-or a (bit-shift-left lane (* j w)))) 0 (range (quot 64 w))))]
+    (.or (.shiftLeft ^BigInteger h 64) ^BigInteger h)))
 (defn- class-of [ty]
   (let [t (d/table) o (get (:operands t) ty)]
     (cond (get (:regclasses t) ty) ty (#{:rc :regop} (:kind o)) (:rc o) :else nil)))
 (defn- registers [ty] (vec (remove #{'X28 'W28} (map symbol (get (:regclasses (d/table)) (class-of ty))))))
 
 (def ^:private memory-records
-  #"^(LDR|STR|LDUR|STUR|LDP|STP|LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS|LD1i8$|LD1One|ST1One|LD1R)")
+  #"^(LDR|STR|LDUR|STUR|LDP|STP|LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS|LD1i8$|LD1One|ST1One|LD1R|(LD|ST)1i\d+(_POST)?$|(LD|ST)[1-4](Two|Three|Four)v)")
 (defn- memory? [insn] (and (re-find memory-records insn) (not (re-find #"l$" insn))))
 (defn- literal? [insn] (boolean (re-find #"^(LDR(W|X|SW|S|D|Q)|PRFM)l$" insn)))
 (defn- to-place?
@@ -156,6 +164,10 @@
           ;; ld1 and st1 of one register (arm64-neon-1225): a D's 8 bytes or a Q's 16; ld1r one element
           (re-find #"^(LD1|ST1)One(v8b|v4h|v2s|v1d)" insn) 8 (re-find #"^(LD1|ST1)One" insn) 16
           (re-find #"^LD1Rv(8b|16b)" insn) 1 (re-find #"^LD1Rv(4h|8h)" insn) 2 (re-find #"^LD1Rv(2s|4s)" insn) 4 (re-find #"^LD1Rv" insn) 8
+          ;; one lane (arm64-lists-1225), by its bits; a list, its registers' bytes
+          (re-find #"^(LD|ST)1i(8|16|32|64)" insn) (quot (Long/parseLong (nth (re-find #"^(LD|ST)1i(8|16|32|64)" insn) 2)) 8)
+          (re-find #"^(LD|ST)[1-4](Two|Three|Four)v" insn)
+          (* ({"Two" 2 "Three" 3 "Four" 4} (nth (re-find #"^(LD|ST)[1-4](Two|Three|Four)v" insn) 2)) (if (re-find #"v(8b|4h|2s|1d)" insn) 8 16))
           :else (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(SB|SH|SW|BB|HH|W|X|Q)(W|X)?(ui|i|pre|post|roX|roW|l)$" insn)]
                   (size s)
                   (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(B|H|S|D)(ui|i|pre|post|roX|roW|l)$" insn)]
@@ -299,6 +311,8 @@
                                   ;; DIRECTED the zero register's
                                   (#{"XSeqPairsClass" "WSeqPairsClass"} (class-of type)) (pick r (if directed [0 2 4 6 8 10 12 14 16 18 20 22 24 26]
                                                                                                     [0 2 4 6 8 10 12 14 16 18 20 22 24 26 30]))
+                                  ;; a register list's first register (arm64-lists-1225): its number, any of the 32
+                                  (#{"DD" "DDD" "DDDD" "QQ" "QQQ" "QQQQ"} (class-of type)) (.nextInt r 32)
                                   (class-of type) (pick r (if directed (vec (remove '#{XZR WZR} (registers type))) (registers type)))
                                   :else (immediate r ni insn type))))
                    {} ss)]
@@ -364,6 +378,8 @@
                            (and (re-find lane-edged insn) (re-matches #"Q\d+" (str c)))
                            ;; a lane-edged record's vector cell, whatever its operand names (B H S D Q): lanes at their edges
                            (assoc rs c (directed-vector g i))
+                           (and (re-find by-register insn) (re-matches #"Q\d+" (str c)))
+                           (assoc rs c (if (= c (cell-of t (get named "Rm"))) (shift-lanes insn g) (directed-vector g i)))
                            ;; an integer vector record's first directed state (arm64-lists-1225): every lane the least of its width,
                            ;; which 256 of 525 records' random lanes never were
                            (and (= 0 k) (re-matches #"Q\d+" (str c)) (least-lanes insn))
@@ -1075,7 +1091,10 @@
      ["crc32c-poly" "crc32cx by crc32's polynomial" ["CRC32CXrr"] #(replaced % "CRC32CXrr" '[set d] '(set d (cv u32 (crc32-of x)))) nil]
      ["ld1r-4s-half" "ld1r of 4s into the lower half alone" ["LD1Rv4s"] #(replaced % "LD1Rv4s" '[set t] '(set t (join 0 v))) nil]
      ;; arm64-lists-1225: a row of its own, the post-index by the size (Xm the zero register), chosen since a row never chosen is a corner
-     ["ld1-post-size" "ld1 of 16b post-indexed by 8, not its 16 bytes" ["LD1Onev16b_POST"] #(replaced % "LD1Onev16b_POST" '[set w] '(set w (add u64 b 8))) nil]]))
+     ["ld1-post-size" "ld1 of 16b post-indexed by 8, not its 16 bytes" ["LD1Onev16b_POST"] #(replaced % "LD1Onev16b_POST" '[set w] '(set w (add u64 b 8))) nil]
+     ["ld4-lanes" "ld4 of 16b taking each register's bytes in a row, ld1's" ["LD4Fourv16b"] #(replaced % "LD4Fourv16b" '[set (nth QV (qi t 1))] '(set (nth QV (qi t 1)) a1)) nil]
+     ["tbl2-wrap" "tbl of two registers taking an index modulo 32" ["TBLv16i8Two"] #(replaced % "TBLv16i8Two" '[set d] '(set d (join (tbn f t 0 (and u64 (hi i) 0x1f1f1f1f1f1f1f1f)) (tbn f t 0 (and u64 (lo i) 0x1f1f1f1f1f1f1f1f))))) nil]
+     ["ushl-right-unsigned" "ushl of 4s shifting right in sign" ["USHLv4i32"] #(replaced % "USHLv4i32" '[set d] '(set d (vq v-two e-sshl 32 2 n m))) nil]]))
 
 (defn aimed-elsewhere
   "The statements of the records INSNS a mutant changed into another operation, T the table and T' the mutant's: [[RECORD WAS NOW] ...].
