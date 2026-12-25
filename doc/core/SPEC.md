@@ -34778,6 +34778,8 @@ neighbours that must stay as they are.
 | an executable that is ELF32, another machine's, not ET_EXEC, with PT_INTERP or program headers of another size | loaded | refused by name, `:executable` |
 | a segment of 16 MiB or more from 0x10000 or 0x400000 (riscv-gcc-1225: mini.c's 48 MiB arena under gcc) | its bytes copied from crt's read-only data at 0x1000000 after the segment was mapped over it: zeros | copied from crt's static data (0x8000000 on, a few MiB: `own-data` of arbace.kernel.asm.run follows crt's Mem.Static); a segment over that data, where the state lies, refused by name, `:executable`, one wholly above it run (`mach-riscv64-bigbss.s`, `-hugebss.s`, `-highexe.s`) |
 | the program's own mmap with MAP_FIXED, munmap or mremap over that data (asm-statics-1225) | passed on: crt replaced the state, and the run went on | a trap by name, as over the program's code (`mach-riscv64-mapown.s`) |
+| there, where the program has nothing mapped (asm-statics-2-1225): mprotect, mmap with MAP_FIXED_NOREPLACE, a call that writes into the program's memory (clock_gettime, read) | crt found its own pages: 0 for ENOMEM, EEXIST for the mapping, the state written over for EFAULT | the same trap (`mach-riscv64-ownprotect.s`, `-ownfresh.s`, `-ownwritten.s`) |
+| a segment over that data in a program that may make a thread | its state, thread-local and so not counted, could push the data into a second slab under the segment | counted (`mach-riscv64-ownthreads.s`) |
 
 A table's key that nothing reads is refused as well. The decoder of amd64 (arbace.asm.amd64.decode) is unchanged: it follows llvm-mc, which
 takes the two amd64 encodings above; the lifting's front (`arbace.kernel.asm.amd64`) is where the processor's answer stands.
