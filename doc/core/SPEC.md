@@ -24297,6 +24297,31 @@ at the other line's type, and the build ended: `goi's builder: a :R node where a
 - **Left:** `*let-line*` stays bound while a pair's initializer is lowered, a function literal's body included; there it is
   used only when a literal has no view on its own line.
 
+### 28.20 As built: a function-scoped alias of a basic type (2026-12-25, branch goi-rest-1225)
+
+`type int = string` in a function, then `var s int`: the checker spells such an alias by its name (go/types' Alias, GC157 (b): a
+keyword of its own whose actual is string). So the lowering's `:type "int"` named two types in corego's table, the universe's int
+and the alias, and the function was goi's (`type op 10 core.const: two types of the package spelled int`). Two `type A = ...` in a
+function's two blocks failed the same way (`spelled A`). scopes_shadow's main (§28.18) was this.
+
+- **The cure:** in the core's spelling, a function-scoped alias of a basic type is spelled as the type it denotes. That is what
+  %T prints, and Go's alias is no new type. t/type-str does this when `*local-names*` is bound; `local-dups` now always gives a
+  set, so the binding means the core's spelling. corego's `add-type!` indexes such an alias by its actual type
+  (`unalias-local`), the spelling it is then found by.
+  - An alias of another type keeps its name: the universe's `any` has the local flag too, and a local `type A = []int` in two
+    blocks stays refused as before. Go's own text (messages, the checker) is unchanged; nothing binds `*local-names*` there.
+- **Row:** go_diff_sample's `localAlias`: `type int = string` beside an `int` variable declared before it, and `type A = float64`
+  and `type A = bool` in two blocks, each printed with %T. With HEAD's types.ae, corego.ae and go.ae first on ARBACE_PATH, the
+  probe alias's shadowInt and twoAliases are goi's (the refusals above). With the cure they are on the evaluator, output Go's.
+  scopes_shadow is now wholly on the evaluator. No control fits: the unit's own spelling put back (`:type "int"`) names the
+  universe's int, which the evaluator then reads a string as.
+- **The sample as a whole** has 38 functions, all on the evaluator, with goi's output and the core's both Go's. With
+  bb9d3c7acc's front end, goi stops at the build: status 126 for structTag and status 125 for pullRow, each found alone with
+  that cure's file put back. No output comes out.
+  - The controls on the new unit: `two-types-order` is now `:id 1037`. `select-elem-key`'s text is now in the unit twice:
+    pullRow's `"k"` comes after selectElem's, which the first-match replacement still takes.
+  - The others were re-run, the builder-* ones included: each differs or refuses as its line says.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

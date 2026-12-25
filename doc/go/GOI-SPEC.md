@@ -2849,8 +2849,8 @@ bytes compressed against 324,205: +12,510).
    initialized). A declaration naming a package neither listed nor interpretable is left out of
    the digest with that import (`internal/race`'s two functions of `internal/abi`'s types). The
    list's `:replace` gives declarations in Go forms for those the runtime implements through
-   `go:linkname`: `maps.Clone` (through `maps.clone`), a copy by `range` (GC29). `iter.Pull` stays
-   unsupported (its coroutines are the runtime's).
+   `go:linkname`: `maps.Clone` (through `maps.clone`), a copy by `range` (GC29). `iter.Pull` stayed
+   unsupported (its coroutines are the runtime's) until goi-rest-1225 gave iter goi's own (below, "Since v1: iter.Pull").
 6. **The annotation check's records** (§11.4): `test/goi/annotations-CORPUS.edn`'s `:declarations`
    gains `:unsupported` (declarations whose code goi's checker does not check: none) and `:generic`
    counts the declarations using generics among those checked; `:generic-errors` became
@@ -6023,7 +6023,7 @@ into the executable, and no build was made to try a cure):
   unexported type. Its exported methods are reflect's (`reflect.Type.MethodByName`, the signature compared after the receiver): one place,
   method.ae's `compiledHas`. Cured for the next build: "Since v1: a compiled type the table does not list", below.
 
-The third, iter.Pull, is refused as gotable.edn's `:bodyless` says (`:foreign-code`).
+The third, iter.Pull, was refused as gotable.edn's `:bodyless` says (`:foreign-code`); since goi-rest-1225 it runs on goi's coroutine (below).
 
 ## Since v1: a compiled type the table does not list (2026-12-25, branch `goi-unlisted-methods-1225`)
 
@@ -6152,3 +6152,37 @@ reflect or a type switch, equal on goi; test/goi/repl.ae's 135 checks; test/goi/
 pinned gofmt, and `libraryAssertion` with its test (`TestLibraryAssertion`, method_test.ae) run by the pinned `go test` apart from the
 package; without the comparison of the messages it fails. **Owed at the proofs' build:** that test in the package, and the row
 `runtimeerrs.ae` (gc's output beside it), which differs on stage 0 from its second line.
+
+## Since v1: iter.Pull on goi's coroutine; a receiver of a basic kind by reflect (2026-12-25, branch `goi-rest-1225`)
+
+Two stops of ordinary programs (go-ordinary-2-1225's iter_pull and struct_tags_reflect; doc/core/SPEC.md §28.18). Both cures are in the
+front end, which stage 0 loads from the checkout. The back end and the digest are unchanged, and no build of the executable is needed.
+
+- **iter.Pull and iter.Pull2** ran on the runtime's coroutines: iter's `newcoro` and `coroswitch`, `go:linkname`, body-less in the
+  digest (gotable.edn's `:bodyless`). A call was refused as `a function without a body (assembly)`.
+  - goi now gives iter its own: arbace/go/repl.ae's `digest-replace`, applied by `digest-forms` when iter's digest forms are read.
+    So the digest's session, which checks, and the package's definition both see it. It drops the digest's `coro`, `newcoro`,
+    `coroswitch` and their two directives, and adds Go forms in their place.
+  - A `coro` holds f, two channels (wake, back), and started, inside and exited flags. A switch from outside starts f's goroutine
+    at the first switch, or wakes it. It then waits on back. A switch from inside hands control back and waits on wake. When f
+    ends, by return or by `runtime.Goexit`, the goroutine's deferred function hands control back.
+  - iter's own Pull and Pull2 run unchanged over these: next after the end and after stop; stop before next (f starts, sees done,
+    returns); a panic of seq recovered by iter and carried to next; a Goexit of seq carried to next's goroutine.
+  - `:bodyless` still names the two, since the digest keeps them. A list or table change is not needed for goi.
+- **A compiled method with no typed invoker, on a receiver of a basic kind** (`reflect.StructTag.Lookup`, a string's): the builder gives
+  a compiled method's receiver as an R, which is the typed invokers' receiver slot (§6.4, "method invokers are generic over the
+  receiver").
+  - A method with no typed invoker is called by `reflect.Value.Call` (natives.ae's `CallCompiledValue`), each argument by its
+    parameter's kind. So its R receiver was refused when the call node was built: `goi: CallCompiled: interface conversion:
+    interface {} is goi.R, not goi.S`. That happened before main ran, so the program printed nothing.
+  - build.ae's `method-call` now builds the call again with the receiver in its own kind when that build refuses the R (that
+    message only). `Get`, which has an invoker, is unchanged. The front end cannot see whether a member has an invoker, so it
+    takes the refusal as the answer. A back-end cure (CallCompiledValue taking an R receiver of a basic kind) would need a build.
+
+**The proofs** (stage 0, no build):
+- Rows in go_diff_sample: `structTag`, `pullRow` (each case above, Go's answer in go_diff_sample.out) and `localAlias`.
+- Probes pull and r3, run on goi with HEAD's repl.ae and build.ae first on ARBACE_PATH, fail as before: status 125 `a function
+  without a body (assembly)` and status 126 `CallCompiled: interface conversion`. With the cures their output is Go's on goi
+  and on the core.
+- iter_pull and struct_tags_reflect (go-ordinary-2-1225) now give Go's output on both roads. struct_tags_reflect's main stays
+  goi's on the core: `name op 274 core.fn-ref: no function reflect/TypeFor in the package`, the core's own limit, not this one.

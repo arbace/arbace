@@ -1381,10 +1381,18 @@ GR9a)."
                     (or (via-iface pkg rty (e/o m :name) (:type callee))
                         (unsupported! (str "the method " tname "." (e/o m :name) " of an unexported compiled type: no listed interface of "
                                            pkg " has it") "GR8a")))]
-        ;; the receiver as the method expression takes it: an R holding its Go value
-        (compiled-call pkg mname (sig-of (:type callee)) args
-                       (if (= :R (first rn)) (second rn) (iface-content rn rty))
-                       mode))
+        ;; the receiver as the method expression takes it: an R holding its Go value (a typed invoker's receiver slot, §6.4).
+        ;; A method of no typed invoker is called by reflect.Value.Call, each argument by its parameter's kind, so a receiver
+        ;; of a basic kind (reflect.StructTag.Lookup's string) is wanted in its own kind: the call node's build refuses the R
+        ;; and the call is built again with the receiver as it is (goi-rest-1225: struct_tags_reflect, the back end's
+        ;; CallCompiledValue unchanged)
+        (if (= :R (first rn))
+          (compiled-call pkg mname (sig-of (:type callee)) args (second rn) mode)
+          (try (compiled-call pkg mname (sig-of (:type callee)) args (iface-content rn rty) mode)
+               (catch Exception ex
+                 (if (str/includes? (str (.getMessage ex)) "CallCompiled: interface conversion: interface {} is goi.R, not goi.")
+                   (compiled-call pkg mname (sig-of (:type callee)) args (second rn) mode)
+                   (throw ex))))))
       (interp-method-call callee args mode))))
 
 (defn- error-type? [ty] (and (t/named? ty) (nil? (:pkg (t/info ty))) (= "error" (:name (t/info ty)))))
