@@ -3130,9 +3130,9 @@
                       :else (or (get *closure-sigs* (second f)) [:closure (second f) {}])))
       ;; b82 (rust-silent-1224's promoted structs ask their layout): a program closure where no *closure-form* was bound (build/ty-form's
       ;; `(other ":closure")`) by its text too, unless its function is generic: the form has lost the arguments
-      other (let [d (when (= ":closure" (second st)) (closure-def (second f)))]
+      other (let [text (c/closure-text (str (second f))) d (when (= ":closure" (second st)) (closure-def text))]
               (if (and d (not (generic-def? (enclosing-fn d))))
-                (or (get *closure-sigs* (second f)) [:closure (second f) {}])
+                (or (get *closure-sigs* text) [:closure text {}])
                 (throw (ex-info (str "mono: the type form " (pr-str f)) {:fact :layout}))))
       ;; RF15: a record's trait object (`(dyn)`: its text alone) whose principal is a local trait without parameters and no
       ;; auto trait (`dyn Animal`), as a std call's argument
@@ -3919,12 +3919,15 @@
         bodies (for [[nm b & more] bodies]
                  (into [nm (when b (try (passes/post-analysis-normalize b) (catch Throwable _ b)))] more))
         ;; RF18: each local closure's upvars' types by its type's text (its body's self: `&C`, `&mut C` or `C`)
-        upvars (into {} (for [[_ b] bodies :when (and b (:upvar-tys b))
+        upvar-pairs (vec (for [[_ b] bodies :when (and b (:upvar-tys b))
                               :let [t (some-> (nth (:locals b) 1 nil) :ty meta :tc erase-regions)
                                     cl (when (vector? t) (cond (= :closure (first t)) t
                                                                (and (= :ref (first t)) (vector? (nth t 3)) (= :closure (first (nth t 3)))) (nth t 3)))]
                               :when cl]
                           [(second cl) (:upvar-tys b)]))
+        upvars (into {} upvar-pairs)
+        ;; the texts that closures of different captures share (one macro's, in a run with a record, whose texts bear no key: c/*closure-args*)
+        twins (set (for [[t ps] (group-by first upvar-pairs) :when (next (distinct ps))] t))
         ;; queue 600e (std census): each local closure's type by its text as its built body writes its self, typeck's signature
         ;; with it (*closure-sigs*); a text two closures share and a generic function's closure (its signature names its
         ;; parameters: form->ty writes it at the record's arguments) left out
@@ -4348,7 +4351,7 @@
        :global-asm (global-asm-lines (root-source))
        ;; queue 464: the local closures' upvars and kinds by their types' texts, for the native library instances at a closure
        ;; type (build-run binds them around core-facts and the instances' layouts)
-       :closure-upvars upvars :closure-kinds @*closure-kinds* :coroutine-layouts colayouts
+       :closure-upvars upvars :closure-twins twins :closure-kinds @*closure-kinds* :coroutine-layouts colayouts
        :layouts-of (fn [forms] (binding [*local* *local* *layouts* (atom {}) *closure-upvars* upvars build/*closure-tys* (merge build/*closure-tys* upvars)
                                          *coroutine-layouts* colayouts]
                                  (tc/with-solver (solver-def) #(layout-table forms))))}))))))
