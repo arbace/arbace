@@ -33,7 +33,9 @@
    "rf-nll-predicates" "a callee's clauses say nothing" "rf-nll-kill" "an assignment ends no loan" "rf-nll-scope" "a loan's scope does not end with its region"
    "rf-nll-opaque" "what an opaque type hides may hold any region" "rf-nll-late" "a signature's late-bound regions are one" "rf-nll-fields" "a borrow of a field is one of its base"
    "rf-nll-captured" "a closure's own borrow is a variable's"
-   "rf-nll-object" "an object's lifetime in a field is invariant" "rf-nll-alias" "a projection's and an opaque type's bounds say nothing"
+   "rf-nll-object" "an object's lifetime in a field is invariant" "rf-nll-opaque-through" "an opaque type that another hides has its regions in the same order"
+   "rf-nll-clause-regions" "an opaque type's clauses count among its regions"
+   "rf-nll-alias" "a projection's and an opaque type's bounds say nothing"
    "rf-nll-captures" "an opaque type holds no lifetime bound late"
    "rf-nll-inner" "a `fn` pointer's and an object's arguments say nothing" "rf-nll-std-bounds" "the bounds std's types write say nothing"
    "rf-nll-closure" "a closure's signature asks as what it captures does" "rf-nll-upcast" "an object made another one asks its trait's arguments too" "rf-nll-tail" "a struct's last field unsizes in both directions" "rf-nll-cells" "a cell coerces its pointer in both directions" "rf-nll-member" "an opaque type may hide any lifetime" "rf-nll-promised" "a trait's own clauses say nothing" "rf-nll-promises" "a signature's lifetimes are not asked" "rf-nll-known" "a function's own clauses say nothing" "rf-nll-implied" "a signature's types say nothing of its lifetimes"})
@@ -78,6 +80,7 @@
     (into {} (if-let [ps (:params (get hashbrown d))] (map-indexed (fn [i n] [n i]) ps)
                (map-indexed (fn [i g] [(second g) i]) (:generics (or (get (:adts c/*si*) d) (get (:impls c/*si*) d))))))))
 
+(declare plain)
 (defn- by-args
   "The declared type T at ARGS, its regions too: a parameter by its index, a region written by its name (std's interface) by NAMES; 'static is ST"
   [t names args st]
@@ -87,6 +90,9 @@
           (= [:re-static] t) (or st t)
           (#{:param :re-early :cparam} (first t)) (at (second t) t)
           (and (= :re-bound (first t)) (= 2 (count t)) (contains? names (second t))) (at (names (second t)) t)
+          ;; (an opaque type's clauses have no regions of their own but a lifetime it outlives: regions-in pairs two opaque types' regions in order)
+          (and (= :opaque (first t)) (not (f? "rf-nll-clause-regions")))
+          (into [:opaque (mapv #(let [c (by-args % names args st)] (if (= :type-outlives (first %)) c (plain c))) (second t))] (map #(by-args % names args st)) (drop 2 t))
           (keyword? (first t)) (into [(first t)] (map #(by-args % names args st)) (rest t))
           :else (mapv #(by-args % names args st) t))))
 
@@ -441,7 +447,7 @@
                    (cond
                      (= :rv (first a)) (when (= :rv (first b)) (when (not= :contra v) (out! a b)) (when (not= :co v) (out! b a)))
                      ;; (in the scope that defines it, what an opaque type hides holds none but the function's own regions and 'static)
-                     (and (= :opaque (first b)) (not= :opaque (first a))) (let [h (again a)]
+                     (and (= :opaque (first b)) (or (not= :opaque (first a)) (and (not= (nth a 2 nil) (nth b 2 nil)) (not (f? "rf-nll-opaque-through"))))) (let [h (again a)]
                        ;; (what is hidden is the value's type with regions of its own, relate_opaques)
                        (relate a h v)
                        (doseq [p (when-not (f? "rf-nll-opaque") (free-parts h))]
@@ -458,7 +464,12 @@
                               (doseq [[x y w] (map vector (nth a 2) (nth b 2) (variances (second a)))] (relate x y (xform-var v w))))
                        :closure (when (= (second a) (second b)) (doseq [[x y] (map vector (ups-of a) (ups-of b))] (relate x y :inv)))
                        :dyn (relate (nth a 2 nil) (nth b 2 nil) v)
-                       (:proj :opaque :ext-opaque :fndef) (doseq [[x y] (map vector (regions-in a) (regions-in b))] (relate [:rv x] [:rv y] :inv))
+                       ;; (one projection, one function or one opaque type on both sides, its regions in order; else they say nothing of each other)
+                       (:proj :opaque :ext-opaque :fndef)
+                       (let [x (regions-in a) y (regions-in b) i (if (= :opaque (first a)) 2 1)]
+                         (if (or (and (= (nth a i nil) (nth b i nil)) (= (count x) (count y))) (f? "rf-nll-opaque-through"))
+                           (doseq [[x y] (map vector x y)] (relate [:rv x] [:rv y] :inv))
+                           (when (and (seq x) (seq y)) (unknown! [:shape-of (first a)]))))
                        nil))))
         ;; the impl a goal's trait selects, the impl's parameters with the goal's regions (typeck's own search has them erased): what its header names
         ;; twice is one type

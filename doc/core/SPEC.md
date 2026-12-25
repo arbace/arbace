@@ -5077,8 +5077,9 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   closure's own body asks (`dup/taken-loans.rs`: 14 functions that rustc refuses, all taken); a lifetime written inside a body (`let y: &'static i32 = x`,
   a turbofish, a cast; the same file: 9 functions, all taken); a projection that must outlive a lifetime (`T::O: 'static`; 2);
   the lifetimes in a `fn` pointer's type (2) and in a trait object's arguments (`dyn Ga<'a>` taken for `dyn Ga<'static>`; 7);
-  what an iterator gives, where only an opaque type's bound or a function that is an argument says it (`pipe(&v).next()`, pipe's result an
-  `impl Iterator<Item = &'a str>`, or `v.iter().map(String::as_str).next()`, returned as `Option<&'static str>`: E0515; 3). A coroutine's too. A program that
+  what only a bound says: an iterator's item by an opaque type's, or by a function that is an argument (`pipe(&v).next()`, pipe's result an
+  `impl Iterator<Item = &'a str>`, or `v.iter().map(String::as_str).next()`, returned as `Option<&'static str>`: E0515), the result of a type parameter's
+  own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 4). A coroutine's too. A program that
   breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
   items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside
   `T: Tr<'static>`'s E0283 too; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*

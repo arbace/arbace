@@ -52,8 +52,9 @@ mod dyn_args {
     fn a7(f: &mut dyn FnMut(&'static str), s: &str) { f(s) } //~ E0521
     fn a8<'a>(f: Box<dyn Fn(&'static str) + 'a>, s: &'a str) { f(s) } //~ E0521
 }
-// what an iterator gives, where only an opaque type's bound or a function item that is an argument says it
+// what only a bound says: an iterator's item by an opaque type's, or by a function item that is an argument; the result of a type parameter's own clause
 fn pipe<'a>(v: &'a [String]) -> impl Iterator<Item = &'a str> + 'a { v.iter().map(String::as_str) }
 fn v1() -> Option<&'static str> { let v = vec![String::from("a")]; pipe(&v).next() } //~ E0515
 fn v2() -> Option<&'static str> { let v = vec![String::from("a")]; v.iter().map(String::as_str).next() } //~ E0515
 fn v3<'b>(v: &[String]) -> Option<&'b str> { pipe(v).next() } //~ E0621
+fn v4<K: for<'x> Fn(&'x u8) -> &'x u8>(k: K) -> u8 { let r; { let z = 1; r = k(&z); } *r } //~ E0597

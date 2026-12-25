@@ -214,10 +214,10 @@ mod gat {
     trait Fam { type Of<T>: Clone; fn mk<T: Clone>(t: T) -> Self::Of<T>; }
     fn two<F: Fam<Of<u8> = Vec<u8>> + Fam<Of<u16> = Option<u16>>>() -> usize { F::mk(1u8).len() + F::mk(2u16).map_or(0, |x| x as usize) }
     trait Len { type It<'a>: Iterator where Self: 'a; fn it<'a>(&'a self) -> Self::It<'a>; }
-    fn n<L: for<'x> Len<It<'x> = std::slice::Iter<'x, u8>>>(l: &L) -> u8 { let mut s = 0; for x in l.it() { s += *x; } l.it().as_slice().len() as u8 + s }
+    fn sum<L: for<'x> Len<It<'x> = std::slice::Iter<'x, u8>>>(l: &L) -> u8 { let mut s = 0; for x in l.it() { s += *x; } l.it().as_slice().len() as u8 + s }
     struct W; impl Parse for W { type Out<'s> = Vec<&'s str>; fn parse<'s>(&self, s: &'s str) -> Vec<&'s str> { s.split(' ').collect() } }
     struct V(Vec<u8>); impl Len for V { type It<'a> = std::slice::Iter<'a, u8>; fn it<'a>(&'a self) -> Self::It<'a> { self.0.iter() } }
-    fn m() { count(&W); n(&V(vec![1])); }
+    fn all() { count(&W); sum(&V(vec![1])); }
 }
 mod s036 { pub trait Parse { type Out<'s>; fn parse<'s>(&self, s: &'s str) -> Self::Out<'s>; } pub struct Word; impl Parse for Word { type Out<'s> = Vec<&'s str>; fn parse<'s>(&self, s: &'s str) -> Vec<&'s str> { s.split_whitespace().collect() } } pub fn count<P>(p: &P) -> usize where P: for<'s> Parse<Out<'s> = Vec<&'s str>> { let owned = String::from("a b"); p.parse(&owned).len() } pub fn f() -> usize { count(&Word) } }
 mod t01 { pub trait L { type I<'a> where Self: 'a; fn get<'a>(&'a self) -> Self::I<'a>; } pub struct S(u32); impl L for S { type I<'a> = &'a u32; fn get<'a>(&'a self) -> &'a u32 { &self.0 } } pub fn g<T>(t: &T) -> u32 where T: for<'x> L<I<'x> = &'x u32> { *t.get() } pub fn f() -> u32 { g(&S(1)) } }
