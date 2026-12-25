@@ -8,7 +8,8 @@
     :name the binary name; :kind :class, :interface, :annotation, :enum or :record; :flags the class file's access flags;
     :super, :interfaces binary names; :fields [{:name :desc :flags :const}], static and instance, in order (:const a
     constant variable's value: an integer for I S B C Z J, the decimal text of a double for F D, a String);
-    :outer-instance the descriptor of this$0; :captures [[FIELD-NAME DESC] ...] a local or anonymous class's captured
+    :outer-instance the descriptor of the outer instance field and :outer-field its name (javac's this$N,
+    analyze/this0-name); :captures [[FIELD-NAME DESC] ...] a local or anonymous class's captured
     values; :methods [{:name :desc :flags}], constructors <init> among them; :enum-body true an enum constant's class;
     :fn true a Clojure fn's class whose objects are CF$FnObj; :member [OUTER SIMPLE-NAME] a member class; :permits a
     sealed class's subclasses; :suid the default serialVersionUID; :annotations the reflected attributes' lines
@@ -30,7 +31,8 @@
     :factory (fn [MAKE]) one of an array of captured values: MAKE of it (a serializable lambda's object);
     :replace (fn [REPLACED]) one of this: REPLACED of it (writeReplace);
     :stub (fn [MESSAGE]) one of any arguments, throwing an UnsupportedOperationException of MESSAGE."
-  (:require [arbace.string :as str])
+  (:require [arbace.string :as str]
+            [arbace.classes.env :as env])
   (:import (arbace.lang Compiler$CF$Klass Compiler$CF$Meth Compiler$CF$Node Compiler$CF$Local Compiler$CF$VarInvoke
                         Compiler$CF$Rt Compiler$CF$Host)
            (java.util HashMap HashSet)))
@@ -62,7 +64,9 @@
 ;; klass:republish a member's type a later form defines left Object, klass:permits no permitted subclasses, klass:enum-values
 ;; the enum's constants from another method, klass:serial-site a serializable lambda registered with its class, late, klass:serial-kind
 ;; registered with another kind of implementation, klass:pkg-private a package-private method overridden from any package, klass:conflict
-;; conflicting defaults not noted (one of them called), klass:forname no initialization for Class.forName
+;; conflicting defaults not noted (one of them called), klass:forname no initialization for Class.forName, klass:world-default a
+;; default a world superclass only inherits kept before a crop interface's (vtable!), klass:mixed a default of the world's not weighed
+;; beside a crop interface's (mixed), klass:world-abstract an abstract method of a world superclass hiding none (world-class-method?)
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 (defn- ctl? [what] (= control (str "klass:" what)))
 
@@ -186,15 +190,17 @@
       :else (Compiler$CF$Rt/box t (long c)))))
 
 (defn instance-fields
-  "Declaration d's instance fields in the order of an object's: the declared, this$0, the captured values' ([NAME DESC] each)."
+  "Declaration d's instance fields in the order of an object's: the declared, the outer instance's (javac's this$N,
+  :outer-field), the captured values' ([NAME DESC] each)."
   [d]
   (vec (concat (for [f (:fields d) :when (not (has? (:flags f) STATIC))] [(:name f) (:desc f)])
-               (when-let [o (:outer-instance d)] [["this$0" o]])
+               (when-let [o (:outer-instance d)] [[(or (:outer-field d) (fail "An outer instance without its field's name")) o]])
                (when-not (ctl? "capture") (:captures d)))))
 
 (defn- layout!
   "k's supertypes, fields and methods, of declaration d. Its :info what a member's lookup by name reads: :field-index
-  (NAME -> index, the superclasses' fields before), :static-index, and :fields, :statics, :base for publish!."
+  (NAME -> index, the superclasses' fields before), :static-index, :interfaces as declared, :this0 (the outer instance field's name), and :fields,
+  :statics, :base for publish!."
   [cx ^Compiler$CF$Klass k d]
   (let [sup (some-> (:super d) iname)
         sk (when sup (klass-in cx sup))
@@ -212,7 +218,7 @@
     (set! (.-defaults k) (object-array (concat (when sk (seq (.-defaults sk)))
                                                (map (fn [[_ ds]] (Compiler$CF$Rt/zero (char (tc ds)))) fs))))
     (set! (.-statics k) (object-array (map static-value statics)))
-    (set! (.-info k) {:own true :base base :fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs) :statics statics
+    (set! (.-info k) {:own true :interfaces ifs :base base :this0 (when (:outer-instance d) (:outer-field d)) :fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs) :statics statics
                       :field-index (into {} (map-indexed (fn [i [nm _]] [nm (+ base i)]) fs))
                       :static-index (into {} (map-indexed (fn [i f] [(:name f) i]) statics))})
     (doseq [m (:methods d)]
@@ -235,6 +241,25 @@
                     (own (.getSuperclass c)))))
         ^java.lang.reflect.Method m (when c (or (try (.getMethod c nm ps) (catch NoSuchMethodException _ nil)) (own c)))]
     (boolean (and m (not (java.lang.reflect.Modifier/isAbstract (.getModifiers m)))))))
+
+;; java-klass-default-1224: the classes of a world superclass's chain alone, not its interfaces. A default the world
+;; superclass only inherits does not keep its place from a crop interface's. HotSpot's default methods take a superclass's
+;; default slots as empty again (jdk26u's defaultMethods.cpp, find_empty_vtable_slots: "also any default methods in our
+;; superclasses"), and klassVtable::initialize_vtable puts the class's selected default there. WorldDefault's
+;; Dm extends Rm (over AbstractMap) implements Di: Di's getOrDefault bridge, not Map's default.
+(defn- world-class-method?
+  "Does a class of c's superclass chain declare a method of key (its name and descriptor), neither static nor private?
+  An abstract one too: it hides an interface's default (JVMS 5.4.6 step 1 before 2: AbstractCollection's size beside a
+  program's default size(), classes compiled apart; world-conflict-1224), and the call is AbstractMethodError."
+  [cx ^Class c ^String key]
+  (let [i (.indexOf key "(")
+        nm (subs key 0 i)
+        ps (into-array Class (map #(class-of cx %) (first (desc-types (subs key i)))))
+        ;; the control klass:world-abstract: an abstract one hides nothing, as before
+        out (bit-or STATIC PRIVATE (if (ctl? "world-abstract") ABSTRACT 0))
+        decl (fn [^Class x] (when-let [^java.lang.reflect.Method m (try (.getDeclaredMethod x nm ps) (catch NoSuchMethodException _ nil))]
+                              (not (has? (.getModifiers m) out))))]
+    (boolean (some decl (take-while some? (iterate #(.getSuperclass ^Class %) c))))))
 
 ;; JVMS 5.4.5 (A10's review, H3): a method overrides a package-private one only from the same run-time package, or through an
 ;; override in between that does (transitively). The table by key (vtable) holds each key's latest declaration; for a key where
@@ -339,6 +364,17 @@
     (.bindRoot ^arbace.lang.Var v (fn [& _] (throw (make))))
     (.put (.-vtable k) key mt)))
 
+(defn- mixed
+  "The keys of class k that an interface of the program and one of the world both declare, no class of k's chain, as HotSpot decides them
+  (env/mixed-defaults: classes compiled apart): {KEY MESSAGE}, conflicts!'s, or {KEY METH}, the program's default that is left. The control
+  klass:mixed: none, the program's default answered."
+  [^Compiler$CF$Klass k]
+  (when-not (or (ctl? "mixed") (ctl? "world-default"))
+    (update-vals (env/klass-mixed-defaults k (fn [^Compiler$CF$Klass x] (:interfaces (.-info x))))
+                 (fn [r] (cond (not (vector? r)) r
+                               (identical? (first r) AbstractMethodError) [:abstract (second r)]
+                               :else (second r))))))
+
 (defn- conflicts!
   "Crop class k's default methods' processing (JVMS 5.4.6; defaultMethods.cpp, MethodFamily), where one of its superinterfaces
   declares a default: for each key that a superinterface declares (neither static nor private) and no class of k's
@@ -350,7 +386,7 @@
   Each an overpass in k's table (overpass!) and in conflicts, which select asks. A conflict through an intermediate
   interface (SlQ16's shape: I3 extends I1 and I2, C implements I3) is the Java forms' too: their analyzer takes it, javac
   not. The class files carry no overpass of their own (aa590's reading of 29e0f60f8b); jvmeval's default-conflicts answers
-  invokespecial alone. Run once k's own methods are in its table (a lambda's class: aa590's 1 on 20512795f8). The
+  invokespecial alone. A key that an interface of the world declares too is mixed's. Run once k's own methods are in its table (a lambda's class: aa590's 1 on 20512795f8). The
   controls: klass:conflict none, klass:conflict-via k's direct interfaces' tables alone (as before 29e0f60f8b),
   klass:reabstract no AbstractMethodError (the default answered)."
   [cx ^Compiler$CF$Klass k]
@@ -388,7 +424,10 @@
                           :when (or (< 1 (count defaults)) (not (ctl? "reabstract")))]
                       [key (if (< 1 (count defaults))
                              (str "Conflicting default methods:" (apply str (map #(str " " (.-iname ^Compiler$CF$Klass %) "." nm) ds)))
-                             [:abstract (str "Method " (.-iname k) "." key " is abstract")])])))]
+                             [:abstract (str "Method " (.-iname k) "." key " is abstract")])])))
+          both (mixed k)
+          _ (doseq [[key m] both :when (instance? Compiler$CF$Meth m)] (.put vt key m))
+          t (into (apply dissoc t (keys both)) (remove #(instance? Compiler$CF$Meth (val %)) both))]
       (doseq [[key msg] t]
         (overpass! k key (if (vector? msg) #(AbstractMethodError. ^String (second msg)) #(IncompatibleClassChangeError. ^String msg))))
       (if (seq t)
@@ -429,7 +468,10 @@
         (when (if old
                 (or (and (has? (.-flags old) ABSTRACT) (or (.-iface (.-k old)) (ctl? "abstract-super")))
                     (and (.-iface (.-k old)) (not abs) (not (identical? (.-k old) (.-k m))) (.isSubclassOf (.-k m) (.-k old))))
-                (not (and (or abs (not (ctl? "world-first"))) (world-method? cx wc key))))
+                ;; a default: kept out by a class of the world's chain only, not by a default it inherits
+                ;; (world-class-method?); the control klass:world-default: by that too, as before
+                (not (and (or abs (not (ctl? "world-first")))
+                          (if (or abs (ctl? "world-default")) (world-method? cx wc key) (world-class-method? cx wc key)))))
           (.put vt key m))))
     (doseq [[key ^Compiler$CF$Meth m] (.-methods k)]
       (when-not (has? (.-flags m) (bit-or STATIC PRIVATE)) (.put vt key m)))
@@ -633,7 +675,7 @@
     (set! (.-nfields k) (int nf))
     (set! (.-defaults k) (object-array nf))
     (set! (.-statics k) (object-array 0))
-    (set! (.-info k) {:own true :base 0 :fields [] :field-index {} :statics [] :static-index {} :lambda true})
+    (set! (.-info k) {:own true :interfaces is :base 0 :fields [] :field-index {} :statics [] :static-index {} :lambda true})
     (set! (.-lambdaHost k) (klass-in cx (iname (:host l))))
     (when (:body l) (set! (.-lambdaName k) (:body l)))
     ;; its frame: the captured values (its object's fields, Meth's cslots), then the SAM's arguments

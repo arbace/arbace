@@ -269,6 +269,118 @@
              (= 2 (count (filter #(str/starts-with? % "E ") ls))))
            (pr-str (data "q/Impl" :members true :throws true)))))
 
+(defn test-this0-names
+  "java-bridges-1224: the outer instance field's name, javac's this$N with a $ appended while the class declares a member
+  of that name (jdk26u's Lower.outerThisName of a class); the constructor's parameter of the outer instance is this$N
+  (outerThisName of a method, which appends nothing)."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/this0n" :tree true}] :variant-files []))
+        names (fn [f] (w/with-world world (mapv #(try (f %) (catch Throwable t (str "threw " t))) ["q/Out$In" "q/Out$In$Deep" "q/Out$Plain"])))]
+    (check "this0 names: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "this0 names: a field of javac's name, a field and a method of the next"
+           (= ["this$0$" "this$1$$" "this$0"] (names a/this0-name)) (pr-str (names a/this0-name)))
+    (check "this0 names: the constructor's parameter appends nothing"
+           (= ["this$0" "this$1" "this$0"] (names a/this0-param-name)) (pr-str (names a/this0-param-name)))))
+
+(defn test-bridge-members
+  "java-bridges-1224 (aa590's reading at cd653529b6): a bridge is a member when no class of the supertypes declares a
+  method of its name and parameters that is not synthetic. jrt's StringBuilder has java 26's visibility bridges
+  (length()I, charAt(I)C ..., 0x1041) and its AbstractStringBuilder, package-private, no methods: the members of the
+  name were none (\"No accessible method substring in java.lang.StringBuilder\", in the interpreter and the core). The
+  classes here copy the table's flags: q/Sb (final, extends q/Asb, package-private, no methods) with length()I and
+  charAt(I)C as bridges and append(C) twice, Lq/Sb; and the bridge Ljava/lang/Appendable;; q/Sub2's bridge
+  length()I over q/Sup2's own."
+  []
+  (let [cls (fn [n sup flags methods]
+              {:info {:name n :flags flags :super sup :interfaces [] :interface? false :fields []
+                      :methods (vec (for [[nm desc fl] methods] {:name nm :desc desc :flags fl :throws []}))}})
+        d {"java/lang/Object" (cls "java/lang/Object" nil 1 [])
+           "q/Asb" (cls "q/Asb" "java/lang/Object" 0x420 [])
+           "q/Sb" (cls "q/Sb" "q/Asb" 0x31 [["length" "()I" 0x1041] ["charAt" "(I)C" 0x1041]
+                                            ["append" "(C)Lq/Sb;" 1] ["append" "(C)Ljava/lang/Appendable;" 0x1041]
+                                            ["lambda$x$0" "()V" 0x100a]])
+           "q/Sup2" (cls "q/Sup2" "java/lang/Object" 1 [["length" "()I" 1]])
+           "q/Sub2" (cls "q/Sub2" "q/Sup2" 1 [["length" "()I" 0x1041]])}
+        of (fn [n nm] (binding [env/*declared* d] (mapv (juxt :desc :flags) (env/member-methods n nm))))]
+    (check "bridge members: StringBuilder's visibility bridges length()I and charAt(I)C are its members"
+           (and (= [["()I" 0x1041]] (of "q/Sb" "length")) (= [["(I)C" 0x1041]] (of "q/Sb" "charAt")))
+           (pr-str (of "q/Sb" "length") (of "q/Sb" "charAt")))
+    (check "bridge members: append(C)'s bridge stays out beside append(C)Lq/Sb;"
+           (= [["(C)Lq/Sb;" 1]] (of "q/Sb" "append")) (pr-str (of "q/Sb" "append")))
+    (check "bridge members: a bridge over a superclass's own method stays out (javac's lookup finds q/Sup2's)"
+           (= [["()I" 1]] (of "q/Sub2" "length")) (pr-str (of "q/Sub2" "length")))
+    (check "bridge members: another synthetic method is no member"
+           (= [] (of "q/Sb" "lambda$x$0")) (pr-str (of "q/Sb" "lambda$x$0")))))
+
+(defn test-generics-hand-written
+  "java-bridges-1224: the world's generic signatures (generics.edn), which the analysis of the Go build reads instead of
+  getGenericInterfaces, hold a hand-written extendable class whose supertype alone is generic: Date's Comparable<Date>, from
+  which `class DateSub extends Date { compareTo(Date) }` has its bridge compareTo(Object). Without it DateSub had none."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/dyniface" :tree true}] :variant-files []))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        mw {:T (set (keys @(:compile-set world))) :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        g (w/with-world world
+            (binding [m/*w* (assoc mw :subclass-index (m/make-subclass-index mw)) env/*declared* (:classes e) edge/*edge* e]
+              (try (read-string (dyncf/generics-text [])) (catch Throwable t {:threw (str t)}))))
+        date (get g "java/util/Date")]
+    (check "generics: hand-written Date's Comparable<Date>, its own type parameters none"
+           (and (= [] (:tparams date)) (= ["java/util/Date"] (for [s (:supers date) a (:args s)] (:name a))))
+           (pr-str (or (:threw g) date)))
+    (check "generics: control: a hand-written class with neither (ReentrantLock) is not there"
+           (and (seq g) (not (:threw g)) (nil? (get g "java/util/concurrent/locks/ReentrantLock"))) (pr-str (or (:threw g) (get g "java/util/concurrent/locks/ReentrantLock"))))))
+
+(defn test-ctor-signatures
+  "java-probes-1224 (p5k.Kinds on java 26): a constructor's Signature (G C) where javac's type differs from the erasure Lower
+  gives it (jdk26u's ClassWriter.writeMemberAttrs: Lower prepends an enum's name and ordinal and appends a local or
+  anonymous class's captured values, the outer instance is the class file's alone), the declared parameters, so that
+  Constructor.toGenericString leaves those out: an enum's own constructors, the implicit one too, a local class's that
+  captures, and an anonymous class's that captures and implements an interface. None for an inner class's outer instance,
+  a local class or an interface's anonymous class without captures, or an anonymous class of a class, which javac's
+  AnonClassConstructorHelper marks ANONCONSTR (TypeEnter.getDefaultConstructorHelper): Object named, an abstract class's
+  with or without arguments, in an instance context, o.new In(1) {..}; nor an interface's by the diamond, whose
+  constructor Attr resolves. The fixture cannot hold an enum constant's body (p5k.Kinds's Op$1 is the probe's). And a
+  bridge's throws clause, the overridden method's, its E record with the members' data (javac's Exceptions attribute of
+  the bridge), which jrt's Method.toGenericString prints."
+  []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        ;; load-fixture's binding without its advance-ids! (as test-throws)
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/ctorsig" :tree true}] :variant-files []))
+        data (fn [n & opts] (w/with-world world (some-> (apply annot/class-data n opts) str/split-lines)))
+        gcs (fn [n] (set (filter #(str/starts-with? % "G C ") (data n :members true))))
+        es (fn [n & opts] (set (filter #(str/starts-with? % "E ") (apply data n opts))))]
+    (check "ctor signatures: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "ctor signatures: an enum's constructors, without the name and ordinal"
+           (= #{"G C (Ljava.lang.String;I)V ()V" "G C (Ljava.lang.String;ILjava.lang.String;)V (Ljava/lang/String;)V"}
+              (gcs "q/Nest$Op"))
+           (pr-str (gcs "q/Nest$Op")))
+    (check "ctor signatures: an enum's implicit constructor"
+           (= #{"G C (Ljava.lang.String;I)V ()V"} (gcs "q/Nest$Plain")) (pr-str (gcs "q/Nest$Plain")))
+    (check "ctor signatures: a local class's and an interface's anonymous class's that capture, without the captured values"
+           (= [#{"G C (Ljava.lang.String;I)V ()V"} #{"G C (Ljava.lang.String;I)V ()V"}] [(gcs "q/Nest$1Local") (gcs "q/Nest$2")])
+           (pr-str [(gcs "q/Nest$1Local") (gcs "q/Nest$2")]))
+    (check "ctor signatures: none for a class's anonymous class that captures: Object, Ab, Ab with an argument, Ab in an instance context, o.new In(1)"
+           (every? empty? (map gcs ["q/Nest$1" "q/Nest$3" "q/Nest$4" "q/Nest$5" "q/Nest$6"]))
+           (pr-str (map gcs ["q/Nest$1" "q/Nest$3" "q/Nest$4" "q/Nest$5" "q/Nest$6"])))
+    (check "ctor signatures: none for an outer instance, a local class without captures or an interface's anonymous class without"
+           (every? empty? [(gcs "q/Nest$Inner") (gcs "q/Nest$1Alone") (gcs "q/Nest$7")])
+           (pr-str [(gcs "q/Nest$Inner") (gcs "q/Nest$1Alone") (gcs "q/Nest$7")]))
+    (check "ctor signatures: none for an interface's anonymous class by the diamond, which captures (javac resolves its constructor)"
+           (empty? (gcs "q/Nest$8")) (pr-str (gcs "q/Nest$8")))
+    (check "bridge throws: the bridge's E record with the members' data, the overridden method's exception"
+           (= #{"E M pick ()Ljava.lang.String; java.lang.Exception" "E M pick ()Ljava.lang.Comparable; java.lang.Exception"}
+              (es "q/Nest$Sub" :members true))
+           (pr-str (es "q/Nest$Sub" :members true)))
+    (check "bridge throws: with :throws alone (j2g's call for a class without its members' data) the declared method's"
+           (= #{"E M pick ()Ljava.lang.String; java.lang.Exception"} (es "q/Nest$Sub" :throws true))
+           (pr-str (es "q/Nest$Sub" :throws true)))))
+
 (defn test-annotation-gaps
   "java-reflect-1224 (doc/classes/JAVA-FRONTEND-SURVEY.md, \"An annotation that could not be made is refused by name\"): an
   annotation that names a class outside the world is written as a gap, !NAME MISSING, in its place, the sound ones beside
@@ -2908,6 +3020,38 @@
            (let [old '(go/method CloneShallow [t] (panic (jrt/CloneNotSupported t)))]
              (not (has old '(set! (.-Self c) (addr c))))))))
 
+;; world-default-1224: a class made at run time over di.Abs, which inherits M's default get, and an interface Abs lacks that overrides
+;; it (AbstractMap and ConcurrentMap): DynSub_Abs asks the object's interfaces, the most specific first (JVMS 5.4.6), where the
+;; class declares no such method; it ran M's.
+(defn test-dynsub-iface []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/dyniface" :tree true}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        ifaces ["di/Again" "di/Cm" "di/M"]
+        keys* (into (vec dyn/object-slots) (for [n ["bare" "get" "mine" "need" "only" "redo"]] [n "()I"]))
+        fs (w/with-world world
+             (binding [m/*w* mw env/*declared* (:classes e)
+                       code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+               (try (doall (#'dyn/sub-forms "di/Abs" ifaces keys*)) (catch Throwable t [(str "threw: " t)]))))
+        method (fn [n] (first (filter #(and (seq? %) (= 'go/method (first %)) (= (symbol (str (str/capitalize n) "__I")) (second %))) fs)))
+        text (fn [n] (pr-str (method n)))
+        at (fn [n x] (str/index-of (text n) x))]
+    (check "dynsub-iface: the fixture analyzes" (and (empty? (:failed world)) (not (string? (first fs)))) (pr-str (:failed world) (take 3 fs)))
+    (check "dynsub-iface: get, M's default inherited: Cm's of a class that implements Cm, then M's; Again, which inherits M's, not asked (a class of both ran M's)"
+           (and (at "get" "Cm_J_Get__I") (at "get" "M_J_Get__I") (not (at "get" "Again_J_class")) (< (at "get" "Cm_J_Get__I") (at "get" "di_M_J_Get__I")))
+           (text "get"))
+    (check "dynsub-iface: redo, declared again without a body by Again: SelectDefault says (AbstractMethodError)"
+           (at "redo" "SelectDefault") (text "redo"))
+    (check "dynsub-iface: need, which M leaves abstract: Cm's default" (at "need" "Cm_J_Need__I") (text "need"))
+    (check "dynsub-iface: control: mine is Abs's own, no interface asked"
+           (and (at "mine" "Impl_Mine__I") (not (at "mine" "DynImplements"))) (text "mine"))
+    (check "dynsub-iface: control: only, which no other interface declares, is M's without a question"
+           (and (at "only" "M_J_Only__I") (not (at "only" "DynImplements"))) (text "only"))
+    (check "dynsub-iface: control: bare, which none has a body of, is an AbstractMethodError"
+           (and (at "bare" "dynAbstract") (not (at "bare" "DynImplements"))) (text "bare"))))
+
 ;; fault-classes-1223: two double literals of a checked `+` had been left to Go, which adds untyped constants exactly (0.3), and a `+` or
 ;; `*` of three operands had lost the third, in the Go forms and in the evaluator
 (defn test-const-arith []
@@ -3112,7 +3256,16 @@
            (and (empty? (entries "dynCfAbstract_" "da/Whole")) (contains? (entries "dynCfSupers_" "da/Whole") "a()I"))
            (pr-str (entries "dynCfAbstract_" "da/Whole")))
     (check "dynsub-abstract: control: a()I is no implementation of Part's (superHas's answer)"
-           (let [m (entries "dynCfSupers_" "da/Part")] (and (contains? m "c()I") (not (contains? m "a()I")))) (pr-str (entries "dynCfSupers_" "da/Part")))))
+           (let [m (entries "dynCfSupers_" "da/Part")] (and (contains? m "c()I") (not (contains? m "a()I")))) (pr-str (entries "dynCfSupers_" "da/Part")))
+    ;; java-right-1224: super.toString(), hashCode() and equals(Object) of a run-time subclass (ArrayList's, Enum's, an exception's
+    ;; were "is not in the Go build"): the class's implementation, else Object's
+    (check "dynsub-abstract: super.hashCode() of Hash is its own body, of Whole Object's"
+           (and (str/includes? (str (get (entries "dynCfSupers_" "da/Hash") "hashCode()I")) "Impl_HashCode__I")
+                (str/includes? (str (get (entries "dynCfSupers_" "da/Whole") "hashCode()I")) "Self_Object"))
+           (pr-str (get (entries "dynCfSupers_" "da/Hash") "hashCode()I") (get (entries "dynCfSupers_" "da/Whole") "hashCode()I")))
+    (check "dynsub-abstract: Object's three methods are among every superclass's implementations"
+           (every? #(contains? (entries "dynCfSupers_" "da/Whole") %) ["toString()Ljava/lang/String;" "hashCode()I" "equals(Ljava/lang/Object;)Z"])
+           (pr-str (keys (entries "dynCfSupers_" "da/Whole"))))))
 
 ;; java-small-1128 (doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: java-small-1128"): Outer.super.m() from an inner class
 ;; where no class of the outer class's superclass chain below Object declares m is Object's m (NonDirectSuper, t06072: Go's
@@ -4645,6 +4798,10 @@
   (test-unresolved-related)
   (test-analyze-only)
   (test-throws)
+  (test-ctor-signatures)
+  (test-bridge-members)
+  (test-this0-names)
+  (test-generics-hand-written)
   (test-mxbean-signatures)
   (test-annotation-gaps)
   (test-type-annotations)
@@ -4662,6 +4819,7 @@
   (test-properties)
   (test-super-default)
   (test-dynsub-abstract)
+  (test-dynsub-iface)
   (test-arch-collisions)
   (test-derived-name-collisions)
   (test-cut-world)

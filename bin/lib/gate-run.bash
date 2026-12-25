@@ -211,7 +211,7 @@ step_env_names="
   ARBACE_FIRST_BUILD ARBACE_SEED_LINK_WAIT
   ARBACE_GATE_EXES ARBACE_GATE_CACHE GATE_CACHE GATE_EXE GATE_TESTS GATE_JAVAC GATE_JAVAC_DIR GATE_JAVAC_KEY GATE_JAVAC_KEY_ROOT
   GATE_JOBS GATE_JAVA_FORMS JAVA_CHECK_FORMS_ONLY
-  GATE_STEP_MEM_GIB GATE_OUT GATE_OUTS GATE_LIST GATE_USES GATE_FAIL_LINES
+  GATE_STEP_MEM_GIB GATE_OUT GATE_OUTS GATE_LIST GATE_SLICE GATE_USES GATE_FAIL_LINES
   CHEZ CHIBI ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_CHIBI_BIN REPR_LLVM_BIN REPR_LLVM_AS REPR_LLVM_OPT LLVM_BIN LLI
   LLVM_TBLGEN LLVM_SPLIT_FILE REPR_ASM_MC REPR_ASM_TBLGEN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_LLVM_ROOT ARBACE_RUSTC ARBACE_GHC
   ARBACE_GCC ARBACE_GXX ARBACE_GCC_BIN ARBACE_GXX_BIN ARBACE_GCC_ROOT ARBACE_OCAMLC ARBACE_OCAMLOPT ARBACE_OCAMLC_BIN ARBACE_OCAMLOPT_BIN
@@ -465,6 +465,9 @@ build_cached() {
     *) return 1 ;;
   esac
 }
+# step_slice LOGS NAME: the slice K/N of a :spread step (test/gate/plan.ae's spread-choice, LOGS/plan/NAME.slice), for the step's
+# "$GATE_SLICE"; nothing for another step
+step_slice() { [ ! -f "$1/plan/$2.slice" ] || cat "$1/plan/$2.slice"; }
 run_one() {  # run_one NAME: a step of the plan, as decided (once: a build of the build phase is done)
   local n=$1 x st u p
   [ -f "$logs/$n.done" ] && return 0
@@ -525,7 +528,7 @@ run_one() {  # run_one NAME: a step of the plan, as decided (once: a build of th
     # unrecorded step (the runner's 1 GiB is the lane's, no tool's limit)
     gsm=; [ "${memgib[$n]:--}" = - ] || gsm=${memgib[$n]}
     GATE_STEP_MEM_GIB=$gsm step_lane=$( [ "$hv" = cached ] || { m=${memgib[$n]:--}; [ "$m" = - ] && m=1; echo "$m"; } ) \
-    audit_step=$aud GATE_OUT=$logs/out/$n GATE_OUTS=$logs/out GATE_LIST=$logs/rotation/$n.list GATE_USES="${uses[$n]}" GATE_FAIL_LINES=$logs/$n.fail-lines step "$n" "$hv" bash -c "${cmd[$n]}"; st=$?
+    audit_step=$aud GATE_OUT=$logs/out/$n GATE_OUTS=$logs/out GATE_LIST=$logs/rotation/$n.list GATE_SLICE=$(step_slice "$logs" "$n") GATE_USES="${uses[$n]}" GATE_FAIL_LINES=$logs/$n.fail-lines step "$n" "$hv" bash -c "${cmd[$n]}"; st=$?
     # GT4: strace -f aborts (ptrace(PTRACE_LISTEN): I/O error) when a traced process dies in a group
     # stop; an aborted trace is no audit and its run no run: again, twice at most
     [ -n "$aud" ] && grep -q '^strace: ptrace' "$logs/$n.log" || break
@@ -1321,7 +1324,7 @@ gate_audit() {  # gate_audit [STEP...]: the checks named, else every check
       t0=$(date +%s); rm -f "${d:?}/$n.start"
       # the clock starts once the step holds the lock (the start file, as step() does)
       "${hv[@]}" strace -f $([ -n "${GATE_AUDIT_SIGNALS:-}" ] && echo -q || echo -qq) -y -s 4096 --seccomp-bpf -e "trace=$(audit_trace_set)" -o "$fifo" \
-        env $([ "${heavy[$n]}" = yes ] && echo ARBACE_HEAVY_HELD=1) ARBACE_LOADED_LOG="$d/$n.loaded" GATE_AUDITED=1 GATE_OUT="$logs/out/$n" GATE_OUTS="$logs/out" GATE_LIST="$logs/rotation/$n.list" GATE_USES="${uses[$n]}" \
+        env $([ "${heavy[$n]}" = yes ] && echo ARBACE_HEAVY_HELD=1) ARBACE_LOADED_LOG="$d/$n.loaded" GATE_AUDITED=1 GATE_OUT="$logs/out/$n" GATE_OUTS="$logs/out" GATE_LIST="$logs/rotation/$n.list" GATE_SLICE="$(step_slice "$logs" "$n")" GATE_USES="${uses[$n]}" \
         bash -c 'date +%s > "$1"; exec bash -c "$2"' gate-audit "$d/$n.start" "$acmd_run" > "$d/$n.log" 2>&1
       echo $? > "$d/$n.status"; [ -f "$d/$n.start" ] && t0=$(cat "$d/$n.start"); echo $(( $(date +%s) - t0 )) > "$d/$n.secs"
       wait "$ap"; rm -f "${fifo:?}"

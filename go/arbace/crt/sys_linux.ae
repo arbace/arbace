@@ -132,12 +132,12 @@ one; F_SETLKW waits).
   (when [(values fd err) (syscall/Dup (hostFd f))] (== err nil)
     (syscall/Close fd)))
 
-(go/func hostGetLk "hostGetLk is fcntl's F_GETLK on f's host description (queue 550): lk struct flock's l_type, l_whence, l_start, l_len
+(go/func hostGetLk "hostGetLk is fcntl's F_GETLK (cmd 5) or F_OFD_GETLK (36, a64i-calls-1225) on f's host description (queue 550): lk struct flock's l_type, l_whence, l_start, l_len
 and l_pid in and out, as Linux answers it: F_UNLCK when no other process holds a conflicting lock (the program's own never conflict),
 else that lock's type, range and holder.
-" ^error [^{:tag (* os/File)} f ^{:tag (* (array 5 int64))} lk]
+" ^error [^{:tag (* os/File)} f ^int cmd ^{:tag (* (array 5 int64))} lk]
   (let [fl (lit syscall/Flock_t :Type (conv int16 (aget lk 0)) :Whence (conv int16 (aget lk 1)) :Start (aget lk 2) :Len (aget lk 3))]
-    (when [err (syscall/FcntlFlock (conv uintptr (hostFd f)) syscall/F_GETLK (addr fl))] (!= err nil)
+    (when [err (syscall/FcntlFlock (conv uintptr (hostFd f)) cmd (addr fl))] (!= err nil)
       (return err))
 
     (aset lk 0 (conv int64 (.-Type fl)))
@@ -267,6 +267,20 @@ b0cac56b92, F4: flock, fcntl's locks, mmap and a child's descriptors). -1 when f
     (.Control rc (fn [^uintptr fd]
                    (set! n (conv int fd))))
     n))
+
+
+(go/func hostOpenPath "hostOpenPath is the host's O_PATH file of path, a symlink's own when link.\n" [^string path ^bool link] :results [(* os/File) error]
+  (let [fl (bit-or oPath syscall/O_CLOEXEC)]
+    (when link
+      (set! fl bit-or syscall/O_NOFOLLOW))
+    (let [(values n err) (syscall/Open path fl 0)]
+      (when (!= err nil)
+        (return nil err))
+      (return (os/NewFile (conv uintptr n) path) nil))))
+
+
+(go/func HostFd "HostFd is f's own descriptor (hostFd: never Fd, which makes it a blocking one), for a child process's list (emu's); -1 when it has none.\n" ^int [^{:tag (* os/File)} f]
+  (hostFd f))
 
 
 (go/func hostNonblock "hostNonblock makes the O_NONBLOCK of f's host description the program's (on), as Linux keeps one flag on the
@@ -445,6 +459,22 @@ and true; false where the host gives no answer. A poll the host interrupted (EIN
       (return 0 0 e))
 
     (return (conv int64 (.-Sec ts)) (conv int64 (.-Nsec ts)) nil)))
+
+(go/func hostFcntl "hostFcntl is the host's fcntl cmd of f's own descriptor (RawConn) with an integer argument: its result (a64i-calls-1225:\nF_GETPIPE_SZ, F_SETPIPE_SZ, F_GETLEASE).\n" [^{:tag (* os/File)} f ^int cmd ^uintptr arg] :results [int error]
+  (let [(values rc err) (.SyscallConn f)]
+    (when (!= err nil)
+      (return 0 err))
+
+    (let [^int r 0
+          ^error res nil]
+      (when [cerr (.Control rc (fn [^uintptr fd]
+                                 (let [(values v _ e) (syscall/Syscall syscall/SYS_FCNTL fd (conv uintptr cmd) arg)]
+                                   (set! r (conv int v))
+                                   (when (!= e 0)
+                                     (set! res e)))))] (!= cerr nil)
+        (return 0 cerr))
+
+      (return r res))))
 
 (go/func hostIoctl "hostIoctl is the host's ioctl req of f's own descriptor (RawConn) with b's bytes its argument.\n" ^error [^{:tag (* os/File)} f ^uintptr req ^{:tag (slice byte)} b]
   (let [(values rc err) (.SyscallConn f)]
@@ -668,3 +698,16 @@ their own (MREMAP_DONTUNMAP), and that one made longer.
     (when (!= (syscall/Getrlimit syscall/RLIMIT_NOFILE (addr rl)) nil)
       (return 1024 4096))
     (return (.-Cur rl) (.-Max rl))))
+
+(go/func hostReadlinkFd "hostReadlinkFd is the target of the symlink f was opened as (O_PATH | O_NOFOLLOW), whatever its name is now: readlinkat(f, \"\").
+" [^{:tag (* os/File)} f ^{:tag (slice byte)} buf] :results [int error]
+  (let [^{:tag (slice byte)} none (make (slice byte) 1)
+        ^uintptr n 78]
+    (when (== runtime/GOARCH "amd64")
+      (set! n 267))
+    (when (== (len buf) 0)
+      (return 0 syscall/EINVAL))
+    (let [(values r _ e) (syscall/Syscall6 n (conv uintptr (hostFd f)) (conv uintptr (conv unsafe/Pointer (addr (aget none 0)))) (conv uintptr (conv unsafe/Pointer (addr (aget buf 0)))) (conv uintptr (len buf)) 0 0)]
+      (when (!= e 0)
+        (return 0 e))
+      (return (conv int r) nil))))

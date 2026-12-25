@@ -135,12 +135,18 @@
     (when (#{:local :anon} (:nesting dd))
       (into {} (for [b (:captures @(:state dd))] [(#'d/capture-field-name n b) b])))))
 
+(defn- outer-field
+  "The name of class n's outer instance field, javac's this$N (analyze/this0-name, as the core's unit names it:
+  java-bridges-1224, point 5), nil without one."
+  [n]
+  (when-let [dd (a/decl n)] (when (:outer-instance? dd) (a/this0-name n))))
+
 (defn- own-fields
   "The instance fields class n declares in an object's order, [NAME-IN-THE-UNIT NAME] each."
   [n]
   (when-let [dd (a/decl n)]
     (concat (for [f (:fields dd) :when (not (m/static? f))] [(:name f) (:name f)])
-            (when (:outer-instance? dd) [["this$0" "this$0"]])
+            (when-let [o (outer-field n)] [[o o]])
             (when (#{:local :anon} (:nesting dd)) (for [b (:captures @(:state dd))] [(raw-name n b) (#'d/capture-field-name n b)])))))
 
 (defn- numbered-field
@@ -167,7 +173,7 @@
   "The type of field nm of class o (desc the unit's when it has one)."
   [o nm desc]
   (cond desc desc
-        (= nm "this$0") (str "L" (:outer (a/decl o)) ";")
+        (= nm (outer-field o)) (str "L" (:outer (a/decl o)) ";")
         (str/starts-with? nm "#") (field-type o (numbered-field o nm) nil)
         :else (or (:type (get (capture-names o) nm))
                   (:desc (env/find-field o nm))
@@ -747,7 +753,7 @@
         (let [tv (first in) ty (field-type ow nm nil) ci (:ctor *e*)]
           (if (and ci (this? tv) (= ow (:class c/*f*)))
             (set-val! r {:x (or (get (:synthetic ci) nm) (refuse :field ow "." nm " in its constructor")) :t ty})
-            (let [fname (nm/field-name (if (= nm "this$0") (a/this0-name ow) nm))
+            (let [fname (nm/field-name nm)
                   x (val-of tv)
                   base (cond (this? tv) (:t c/*f*)
                              (m/leaf? ow) (:x x)
@@ -804,11 +810,11 @@
         [ec args] (if enum? [(take 2 args) (drop 2 args)] [nil args])
         caps (into {} (for [[nm b] (capture-names cn)]
                         [(:id b) (if-let [v (get sets [cn nm])] (as v (:type b)) (refuse :capture cn "." nm))]))
-        so (when (:super-outer dd) (some (fn [[[ow nm] v]] (when (and (not= ow cn) (= nm "this$0")) v)) sets))]
+        so (when (:super-outer dd) (some (fn [[[ow nm] v]] (when (and (not= ow cn) (= nm (outer-field ow))) v)) sets))]
     (when-not (= cn (first (split-member member))) (refuse :new "of " cn " by " member))
     (binding [c/*f* (update c/*f* :captured merge caps)]
       (let [x (c/expr {:op :new :class cn :type (t/internal->desc cn) :ctor {:desc desc}
-                       :outer (when-let [v (get sets [cn "this$0"])] (go v))
+                       :outer (when-let [v (get sets [cn (outer-field cn)])] (go v))
                        :super-outer (when so (assoc (go so) :type (:super-outer dd)))
                        :enum-const (when ec {:name (:str (val-of (first ec))) :ordinal (:const (val-of (second ec)))})
                        :args (mapv go args)})]
@@ -839,7 +845,7 @@
                    (concat (when (:super-outer dd) [(:super-outer ci)])
                            (when (:super-outer-is-outer dd) [(:outer ci)])
                            (when-let [p (:super-outer-path dd)] [(reduce c/outer-field (:outer ci) p)]))
-                   (when (and sd (:outer-instance? sd)) [(as (or (get @sets [cn "this$0"]) (refuse :outer cn)) (str "L" (:outer sd) ";"))]))
+                   (when (and sd (:outer-instance? sd)) [(as (or (get @sets [cn (outer-field cn)]) (refuse :outer cn)) (str "L" (:outer sd) ";"))]))
             caps (for [[nm b] (sort-by (fn [[_ b]] (.indexOf ^java.util.List (vec (map :id (:captures @(:state sd)))) (:id b))) (capture-names cn))]
                    (as (or (get @sets [cn nm]) (refuse :capture cn "." nm)) (:type b)))]
         (c/emit! (apply list (dot (nm/ctor-base (if (m/translated? cn) (d/ctor-desc cn {:desc desc}) desc)))
@@ -1404,7 +1410,7 @@
               all (vec (concat (when outer [outer]) (when so [so]) es params (map second caps)))
               called (atom false)
               ci {:outer outer :super-outer so :enum es :implicit (concat (when outer [outer]) (when so [so]) es) :captures (map second caps)
-                  :synthetic (into (if outer {"this$0" outer} {}) (map (fn [[nm s _]] [nm s]) caps)) :sets (atom {}) :called called}
+                  :synthetic (into (if outer {(outer-field n) outer} {}) (map (fn [[nm s _]] [nm s]) caps)) :sets (atom {}) :called called}
               special (fn special [rg] (mapcat (fn [o] (concat (when (and (= [this] (take 1 (:in o))) (str/ends-with? (str (:member (:at o))) "/<init>")) [o])
                                                               (mapcat special (:rg o)))) (:ops rg)))
               calls (special r)

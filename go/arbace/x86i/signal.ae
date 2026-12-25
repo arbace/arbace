@@ -41,12 +41,17 @@
 
 
 
-(go/type sigInfo "sigInfo is what the frame's siginfo says of the signal beside its number: si_code, si_addr or a kill's sender.\n" (struct
+(go/type sigInfo "sigInfo is what a frame says of its signal beside its number: si_code and si_addr of a fault; of a signal crt delivered (noted)
+its number, the siginfo's words from byte 16 on and the mask its frame gives back.\n" (struct
     ^{:line 44 :tag bool} fault ; a fault-class exception: the RFLAGS image saved with RF set (the SDM, vol. 3 §6.6)
     ^{:line 45 :tag int32} code
     ^{:line 46 :tag uint64} addr
-    ^{:line 47 :tag uint64} pid)) ; a kill's sender (si_pid, si_uid as one word)
+    ^bool noted ^int sig ^{:tag (array 4 uint64)} words ^uint64 mask))
 
+
+
+(go/type upper "upper is the vector state above the XMM registers: YMM0-15's and ZMM0-15's upper bits, ZMM16-31, the mask registers.\n" (struct
+    ^{:tag (array 16 (array 6 uint64))} xu ^{:tag (array 16 (array 8 uint64))} xz ^{:tag (array 8 uint64)} kr))
 
 
 (go/type trapState "trapState is the thread's last trap: its number, its error code, the last page fault's address (CR2).\n" (struct ^uint64 trapno ^uint64 err ^uint64 cr2))
@@ -67,28 +72,39 @@
 
 ^{:go/end 70} (go/method Deliverable "Deliverable reports whether the signal raised (Signal) goes to a handler: one installed and the signal not blocked (a\nblocked or ignored fault kills the process, as the kernel's forced signal does).\n" ^bool [^{:tag (* CPU)} c]
   (let [sig (.-Signal c)]
+    (when (!= (.-sigEnd c) nil) ; the process ended by it
+      (return false))
+    (when (.-noted (.-info c)) ; crt gave it its handler
+      (return (> sig 0)))
     (and (> sig 0) (<= sig 64) (> (.-Handler (aget (.-Act c) sig)) 1) (== (bit-and (.-Mask c) (bit sig)) 0))))
 
 
 
-^{:go/end 81} (go/method PendingSignal "PendingSignal is the lowest pending signal not blocked (0: none).\n" ^int [^{:tag (* CPU)} c]
-  (let [p (bit-and-not (.-Pending c) (.-Mask c))]
-    (when (== p 0) ; queue 315: none, the common case (Step asks after every instruction)
-      (return 0))
-
-    (for [sig 1] (<= sig 64) (inc! sig)
-      (when (!= (bit-and p (bit sig)) 0)
-        (return sig))) 0))
+^{:go/end 81} (go/method PendingSignal "PendingSignal is the first signal crt noted whose frame is still to be made (0: none).\n" ^int [^{:tag (* CPU)} c]
+  (when (== (len (.-notes c)) 0) ; queue 315: the common case (Step asks after every instruction)
+    (return 0))
+  (.-sig (aget (.-notes c) 0)))
 
 
+^{:go/end 90} (go/method TakePending "TakePending makes the first noted signal the one to deliver.\n" [^{:tag (* CPU)} c]
+  (set! (.-info c) (aget (.-notes c) 0))
+  (set! (.-notes c) (subslice (.-notes c) 1))
+  (set! (values (.-Signal c) (.-Reason c) (.-Mask c)) (values (.-sig (.-info c)) "kill" (.-mask (.-info c)))))
 
 
+(go/method syncMask "syncMask makes x86i's mask crt's, or while frames are still to be made the one the next of them gives back.\n" [^{:tag (* CPU)} c]
+  (when (or (== (.-K c) nil) (== (.-Sys (.-K c)) nil))
+    (return))
+  (if (!= (len (.-notes c)) 0)
+    (set! (.-Mask c) (.-mask (aget (.-notes c) 0)))
+    (set! (.-Mask c) (.Mask (.-Sys (.-K c))))))
 
 
-^{:go/end 90} (go/method TakePending "TakePending makes the pending signal sig the one to deliver (a kill's: its si_code, its sender's pid and uid).\n" [^{:tag (* CPU)} c ^int sig]
-  (set! (.-Pending c) bit-and-not (bit sig))
-  (set! (values (.-Signal c) (.-Reason c)) (values sig "kill"))
-  (set! (.-info c) (lit sigInfo :code (aget (.-codes c) sig) :pid (.-Pid c))))
+(go/method did "did is the end of the system call n that x86i's signal layer or the lockstep's hook answered: the mask crt's, the program's end when crt met it.\n" ^int [^{:tag (* CPU)} c ^uint64 n]
+  (when (!= (.-sigEnd c) nil)
+    (return (.ended c n (.-sigEnd c))))
+  (.syncMask c)
+  (.done c))
 
 
 ^{:go/end 93} (go/method w64 ^bool [^{:tag (* CPU)} c ^uint64 a ^uint64 v] (.Write (.-AS c) a 8 v))
@@ -117,18 +133,28 @@
     (let [fp (bit-and-not (- sp xsave) 63)
         ^{:line 117} frame (- (bit-and-not (- fp frameSize) 15) 8)]
       (when (not (.Probe (.-AS c) frame (conv int (- (+ fp xsave) frame))))
+        ;; SIGSEGV instead, forced (the kernel's force_sigsegv): to its handler, on its alternate stack maybe, but for SIGSEGV's own frame, which
+        ;; ends the process; the mask as before the handler that was not entered
+        (when (and (.-noted (.-info c)) (!= (.-K c) nil))
+          (.SetMask (.-Sys (.-K c)) (.-Mask c)))
         (set! (values (.-Signal c) (.-Reason c)) (values SIGSEGV "the signal frame cannot be written"))
+        (set! (.-info c) (lit sigInfo :code 0x80))
+        (when (and (!= sig SIGSEGV) (.Deliverable c))
+          (return (.Deliver c xsave)))
         (aset (.-Act c) SIGSEGV (lit SigAction))
         (return false))
 
       (let [log (.-Log (.-AS c))]
         (set! (.-Log (.-AS c)) false)
         (defer (^{:go/end 125} (fn [] (set! (.-Log (.-AS c)) log))))
-        ;; zero the frame and the fpstate
-        (for [p frame] (< p (+ fp xsave)) (set! p + 8)
-          (when (and (== (bit-and (.-Flags a) saSigInfo) 0) (== p (+ frame 312))) ; the siginfo not written: the stack's old bytes stay
-            (set! p + 128))
+        ;; the siginfo and the fpstate zeroed; what the kernel does not write keeps the stack's old bytes: the mcontext's eight reserved
+        ;; words, the siginfo without SA_SIGINFO, the room between the frame and the fpstate (emu-signals-1224: zeroed)
+        (when (!= (bit-and (.-Flags a) saSigInfo) 0)
+          (for [p (+ frame 312)] (< p (+ frame frameSize)) (set! p + 8)
+            (.w64 c p 0)))
+        (for [p fp] (< p (+ fp xsave)) (set! p + 8)
           (.w64 c p 0))
+        (.w64 c (+ frame 16) 0)
 
         (.w64 c frame (.-Restorer a))
         (.w64 c (+ frame 8) 7) ; UC_FP_XSTATE | UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS
@@ -146,8 +172,9 @@
             (when (!= (bit-and (.-Flags a) saSigInfo) 0) ; written for a handler that asks for it alone (emu-top-1224)
               (.Write (.-AS c) si 4 (conv uint64 sig))
               (.Write (.-AS c) (+ si 8) 4 (conv uint64 (conv uint32 (.-code (.-info c)))))
-              (if (!= (.-pid (.-info c)) 0)
-                (.w64 c (+ si 16) (.-pid (.-info c)))
+              (if (.-noted (.-info c))
+                (range [i w (.-words (.-info c))]
+                  (.w64 c (+ si 16 (* 8 (conv uint64 i))) w))
 
                 (.w64 c (+ si 16) (.-addr (.-info c)))))
 
@@ -166,22 +193,37 @@
             (.Write (.-AS c) (+ fp 480) 4 (- xsave 4))
             (.w64 c (+ fp 512) 3)
             (.Write (.-AS c) (- (+ fp xsave) 4) 4 0x46505845)
-            ;; the handler's entry
+            ;; the handler's entry, its floating point and vector state the initial one (the kernel's fpu__clear_user_states: emu-signals-1224, it
+            ;; had the interrupted code's, its rounding mode among it). The registers above XMM's 128 bits are in no frame of the model's
+            ;; (its header says so: XSTATE_BV 3; cpuid has no AVX): kept beside it for the return from it
+            (let [u (lit upper (.-XU c) (.-XZ c) (.-KR c))]
+              (if (!= u (lit upper))
+                (do
+                  (when (== (.-uppers c) nil)
+                    (set! (.-uppers c) (make (map uint64 upper))))
+                  (aset (.-uppers c) frame u))
+                (delete (.-uppers c) frame)))
+            (set! (values (.-X c) (.-XU c) (.-XZ c) (.-KR c) (.-MXCSR c)) (values (lit (array 16 (array 2 uint64))) (lit (array 16 (array 6 uint64))) (lit (array 16 (array 8 uint64))) (lit (array 8 uint64)) 0x1f80))
             (set! (values (aget (.-R c) 7) (aget (.-R c) 6) (aget (.-R c) 2) (aget (.-R c) 0)) (values (conv uint64 sig) si (+ frame 8) 0))
             (aset (.-R c) 4 frame)
             (set! (.-RIP c) (.-Handler a))
             (.Put (.-F c) (bit-and-not fl (bit-or DF TF)) (bit-or DF TF))
-            (set! (.-Mask c) bit-or (.-Mask a))
-            (when (== (bit-and (.-Flags a) saNoDefer) 0)
-              (set! (.-Mask c) bit-or (bit sig)))
+            (if (.-noted (.-info c))
+              (.syncMask c) ; crt's already, the handler's among it
 
-            (set! (.-Mask c) bit-and-not (bit-or (bit sigKill) (bit sigStop)))
-            (when (and (!= (.-K c) nil) (!= (.-Sys (.-K c)) nil)) ; crt's too, until the handler's rt_sigreturn: it holds what is sent meanwhile
-              (.SetMask (.-Sys (.-K c)) (.-Mask c)))
+              (do
+                (set! (.-Mask c) bit-or (.-Mask a))
+                (when (== (bit-and (.-Flags a) saNoDefer) 0)
+                  (set! (.-Mask c) bit-or (bit sig)))
+
+                (set! (.-Mask c) bit-and-not (bit-or (bit sigKill) (bit sigStop)))
+                (when (and (!= (.-K c) nil) (!= (.-Sys (.-K c)) nil)) ; crt's too, until the handler's rt_sigreturn: it holds what is sent meanwhile
+                  (.SetMask (.-Sys (.-K c)) (.-Mask c)))))
             (when (!= (bit-and (.-Flags a) saResetHand) 0)
-              (aset (.-Act c) sig (lit SigAction)))
+              (set! (.-Handler (aget (.-Act c) sig)) 0)) ; the handler alone, as crt: the next rt_sigaction shows its flags
 
             (set! (values (.-Signal c) (.-Reason c) (.-SigAddr c)) (values 0 "" 0))
+            (set! (.-info c) (lit sigInfo))
             (inc! (.-Delivered c))
             true))))))
 
@@ -202,7 +244,9 @@
 
       (set! (.-RIP c) (gi 16))
       (.Put (.-F c) (gi 17) (bit-or CF PF AF ZF SF TF DF OF AC))
-      (set! (.-Mask c) (bit-and-not (at 304) (bit-or (bit sigKill) (bit sigStop))))
+      (let [u (aget (.-uppers c) frame)]
+        (set! (values (.-XU c) (.-XZ c) (.-KR c)) (values (.-xu u) (.-xz u) (.-kr u)))
+        (delete (.-uppers c) frame))
       (when [fp (at 232)] (!= fp 0)
         (when [(values v ok) (.Read (.-AS c) (+ fp 24) 4)] ok
           (set! (.-MXCSR c) (conv uint32 v)))
@@ -218,73 +262,24 @@
       ;; (emu-top-1224); one whose action is the default ends the program here
       (when [(values _ exit) (.Syscall (.-K c) 14 2 (+ frame 304) 0 8 0 0)] (!= exit nil)
         (return (.ended c 15 exit)))
+      (.syncMask c)
       ^{:line 211} stepOK)))
 
 
 
 ^{:go/end 300} (go/method sigSyscall "sigSyscall answers the signal calls x86i's layer owns: handled, with the result.\n" [^{:tag (* CPU)} c ^uint64 n ^{:tag (array 6 uint64)} a] :results [int64 bool]
   (switch n
-    (case [13] ; rt_sigaction(sig, act, old, sigsetsize)
-      (let [sig (conv int (aget a 0))]
-        (when (or (< sig 1) (> sig 64) (!= (aget a 3) 8) ^:go/paren (and (!= (aget a 1) 0) ^:go/paren (or (== sig sigKill) (== sig sigStop))))
-          (return -22 true))
-
-        (let [^SigAction act (zero SigAction)]
-          (when (!= (aget a 1) 0)
-            (let [(values b ok) (.ReadBytes (.-AS c) (aget a 1) 32)]
-              (when (not ok)
-                (return -14 true))
-
-              (set! act (lit SigAction (.Uint64 binary/LittleEndian b) (.Uint64 binary/LittleEndian (subslice b 8)) (.Uint64 binary/LittleEndian (subslice b 16))
-                  (bit-and-not (.Uint64 binary/LittleEndian (subslice b 24)) (bit-or (bit sigKill) (bit sigStop)))))))
-
-          (when (!= (aget a 2) 0)
-            (let [o (aget (.-Act c) sig)]
-              (range [i v (lit (slice uint64) (.-Handler o) (.-Flags o) (.-Restorer o) (.-Mask o))]
-                (when (not (.w64 c (+ (aget a 2) (* 8 (conv uint64 i))) v))
-                  (return -14 true)))))
-
-
-
-          (when (!= (aget a 1) 0)
-            (aset (.-Act c) sig act)
-            ;; crt's table too: its kill of the program itself calls x86i's Handler hook for an installed handler
-            (.Syscall (.-K c) 13 (aget a 0) (aget a 1) 0 8 0 0))
-
-          (return 0 true))))
-    (case [14] ; rt_sigprocmask(how, set, old, sigsetsize)
-      (when (!= (aget a 3) 8)
-        (return -22 true))
-
-      (let [^uint64 set (zero uint64)]
-        (when (!= (aget a 1) 0)
-          (let [(values v ok) (.Read (.-AS c) (aget a 1) 8)]
-            (when (not ok)
-              (return -14 true))
-
-            (set! set v)
-            (when (> (aget a 0) 2)
-              (return -22 true))))
-
-
-        (when (and (!= (aget a 2) 0) (not (.w64 c (aget a 2) (.-Mask c))))
-          (return -14 true))
-
-        (when (!= (aget a 1) 0)
-          (switch (aget a 0)
-            (case [0]
-              (set! (.-Mask c) bit-or set))
-            (case [1]
-              (set! (.-Mask c) bit-and-not set))
-            (case [2]
-              (set! (.-Mask c) set)))
-
-          (set! (.-Mask c) bit-and-not (bit-or (bit sigKill) (bit sigStop)))
-          ;; crt holds the signals pending: one this unblocks may end the program (emu-top-1224: abort and raise go this way in musl, and
-          ;; their end was dropped here, the program running on)
-          (set! (values _ (.-sigEnd c)) (.Syscall (.-K c) 14 (aget a 0) (aget a 1) 0 8 0 0)))
-
-        (return 0 true)))
+    (case [13] ; rt_sigaction(sig, act, old, sigsetsize): crt's, its action kept here for the frame
+      (let [(values r _) (.Syscall (.-K c) 13 (aget a 0) (aget a 1) (aget a 2) (aget a 3) 0 0)
+            sig (conv int (aget a 0))]
+        (when (and (!= (aget a 1) 0) (>= sig 1) (<= sig 64)) ; the action set even when the old one cannot be written (EFAULT), as Linux
+          (let [w (.Action (.-Sys (.-K c)) sig)]
+            (aset (.-Act c) sig (lit SigAction (aget w 0) (aget w 1) (aget w 2) (aget w 3)))))
+        (return r true)))
+    (case [14] ; rt_sigprocmask(how, set, old, sigsetsize): crt's, its mask x86i's after it (did); a signal it unblocks may end the program
+      (let [(values r exit) (.Syscall (.-K c) 14 (aget a 0) (aget a 1) (aget a 2) (aget a 3) 0 0)]
+        (set! (.-sigEnd c) exit)
+        (return r true)))
     (case [131] ; sigaltstack(ss, old)
       (when (!= (aget a 1) 0)
         (let [fl (bit-and-not (.-altFlags c) (bit-or ssDisable ssOnStack))]

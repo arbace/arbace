@@ -1,9 +1,12 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
-// nil-assert, big-rune, type-names.
+// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225): for-ever, errors-as.
 package main
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 func tr(s string) string { fmt.Println("tr", s); return s }
 
@@ -180,4 +183,65 @@ func main() {
 	bigRune()
 	typeNames()
 	assignOrder()
+	fmt.Println(forEver(0))
+	fmt.Println(forEver(-1))
+	errorsAs()
+}
+
+// a loop of no condition (for { }), its true the reader's, which no node of the checker's keys: the view of another literal true
+// of the program, an interface's (return true, nil) or a tagless switch's, is none of its own
+func forEver(n int) (any, error) {
+	switch {
+	case n < 0:
+		return false, nil
+	}
+	for {
+		if n > 3 {
+			return true, nil
+		}
+		n++
+	}
+}
+
+// errors.As with a target of an interpreted interface's pointer type (its RT any): goi's own As, not the compiled one's
+// AssignableTo, which takes every error as one
+type temporary interface{ Temporary() bool }
+
+type tempErr struct{ msg string }
+
+func (e tempErr) Error() string   { return e.msg }
+func (e tempErr) Temporary() bool { return true }
+
+type plainErr struct{}
+
+func (plainErr) Error() string { return "plain" }
+
+type multiErr []error
+
+func (m multiErr) Error() string   { return "multi" }
+func (m multiErr) Unwrap() []error { return m }
+
+type asErr struct{}
+
+func (asErr) Error() string { return "as" }
+func (asErr) As(target any) bool {
+	if p, ok := target.(*temporary); ok {
+		*p = tempErr{"from As"}
+		return true
+	}
+	return false
+}
+
+func errorsAs() {
+	var t temporary
+	fmt.Println("plain:", errors.As(plainErr{}, &t), t == nil)
+	fmt.Println("wrapped:", errors.As(fmt.Errorf("w: %w", tempErr{"wrapped"}), &t), t)
+	t = nil
+	fmt.Println("multi:", errors.As(multiErr{plainErr{}, nil, tempErr{"in multi"}}, &t), t)
+	t = nil
+	fmt.Println("own As:", errors.As(asErr{}, &t), t)
+	fmt.Println("nil error:", errors.As(nil, &t))
+	defer func() { fmt.Println("nil target:", recover()) }()
+	var np *temporary
+	errors.As(plainErr{}, np)
 }

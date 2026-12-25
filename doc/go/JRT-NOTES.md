@@ -316,7 +316,9 @@ not thrown (the class stays failed: a first use throws `NoClassDefFoundError` wi
 **Stack traces** (§7.9.6, A4).
 
 - **Capture.** The constructor captures up to 1,024 program counters through
-  `fillInStackTrace` (64 first). `getStackTrace` maps them on first use.
+  `fillInStackTrace` (64 first). `getStackTrace` maps them on first use, one array for every thread (`traceMu`).
+- **`ElideTop`** (exinfo-lazy-1224): the trace leaves out its leading frames of one class when it is mapped: `ex-info`'s, asked for
+  by `ExceptionInfo`'s constructor (doc/VENDOR-NOTES.md, hand change 43). `setStackTrace` and `fillInStackTrace` go past it.
 - **The frame table.** j2g's `j2g_frames.go` calls `RegisterFrames([]FrameInfo{{Go, Class,
   Method, Flags}})`, where `Go` is `runtime.Frame.Function`'s name and `FrameElide` hides a
   frame.
@@ -363,7 +365,8 @@ How they are computed:
 - **Fusion.** Every fusable product goes through `fmul`, an explicit `float64` conversion.
 - **Results.** jrt equals `StrictMath` bit for bit. HotSpot's `Math.log`, `pow` and `cbrt`
   intrinsics differ from `StrictMath` by one ulp in 34, 92 and 226 of the tested cases; the
-  tests accept that and fail on a larger difference.
+  tests accept that and fail on a larger difference. `exp` differs so too (`Math.exp(1)` is
+  2.718281828459045 on HotSpot, `StrictMath`'s and jrt's 2.7182818284590455).
 - **Decided (the user, 2026-12-03):** jrt keeps `StrictMath` for `Math`. HotSpot's amd64 stubs
   (Intel LIBM's, `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp` and the rest) are GPLv2
   only, without the Classpath Exception, and arm64's HotSpot computes other bits again. A
@@ -1100,8 +1103,9 @@ implemented; the 6 others wait for classes that are cut or not written yet (Cove
 
 | path | what |
 |---|---|
-| `overlay/go/runtime.ae` | the patched runtime files as Go forms (not a package of the program): `ns go.runtime`, `go/package runtime :files [...]` naming the three |
-| `overlay/go/runtime/arbace_local.ae` | the new file `arbace_local.go`: `arbace_getLocal`, `arbace_setLocal` (one-argument `//go:linkname`, `//go:nosplit`) |
+| `overlay/go/runtime.ae` | the patched runtime files as Go forms (not a package of the program): `ns go.runtime`, `go/package runtime :files [...]` naming the four |
+| `overlay/go/runtime/arbace_local.ae` | the new file `arbace_local.go`: `arbace_getLocal`, `arbace_setLocal` (one-argument `//go:linkname`, `//go:nosplit`), and `arbaceBoundsFix` (gc for arm64's bounds records, below) |
+| `overlay/go/runtime/panic.ae` | `panic.go` of the toolchain's runtime, converted as `proc.ae` is, with one line marked `; Arbace`: `panicBounds64` calls `arbaceBoundsFix` before it panics (window-getmethod-1224). gc for arm64 (go1.27.1, `cmd/compile/internal/arm64/ssa.go`'s `LoweredPanicBoundsCR`) moves a constant index or bound outside 0..31 into a register but records it as the constant 0 (or 1), where amd64 sets `xIsReg`; where that recorded constant could not have failed the check against the length, the value is the register's. Left as recorded: an index 0 or 1 against a length 0 (or 1), a slice bound 1 against 0 (an empty array's -1 shows as 0). jrt's `TestRuntimeErrorMessages` holds the rows |
 | `overlay/go/runtime/proc.ae`, `runtime2.ae` | `proc.go` and `runtime2.go` of the toolchain's runtime, converted by `bin/repr-go read --goos linux runtime` (the same forms for amd64 and arm64), with the patch's two lines, each marked `; Arbace` |
 | `go/arbace/jrt/thread.ae` | the slot (linkname pulls), thread numbers, `Thread` (non-leaf), `CurrentThread`, start/join/sleep/yield/interrupt, handlers, `RunMain`, `Go`, `RunnableOf`, `Thread.ofVirtual()`, `header` |
 | `threadlocal.ae` | `ThreadLocal` (non-leaf), `ThreadLocal$SuppliedThreadLocal`, `InheritableThreadLocal`, `ThreadLocalRandom`'s probes |

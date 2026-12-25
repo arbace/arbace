@@ -1469,6 +1469,12 @@ the call's method symbol as `^{:type-args [...]}`), static and module imports, t
 `@Override`, unnamed variables, compact source files (an implicitly declared class is a final
 `defclass` with `:package ""` and its `main`), instance main methods, and `strictfp` leave
 nothing beyond what their translation shows.
+A run finds a program's main method as java 26's launcher does (JLS 12.1.4; java-right-1224: `test/java/run.ae`'s and
+`arbace.jvm.run`'s `main-method`): `main(String[])`, else `main()`, static or of an object that the class's no-argument
+constructor makes. It refuses what the launcher refuses, with its text and status 1, before the class is initialized
+(`launch-error`, jdk26u's `LauncherHelper.validateMainMethod`): no main method, and for an instance one an abstract class, a
+non-static member class, no or a private no-argument constructor. The method called is JNI's lookup's (`call-main!`), a
+NoSuchMethodError when it is static and the one the class was judged by is not, or the other way. A program compiled by j2g (`program-entry-main`) still needs a static `main(String[])`.
 
 A class instance creation's type arguments are recorded as the source wrote them (java-print-1129,
 2026-11-29: JFS75 (b)'s model for the class instance creation, DECISION 538-1), though they leave no
@@ -2345,12 +2351,12 @@ repr/java's `print` (`arbace.repr.java.print`, `bin/repr-java print`, since 2026
 
 6. **Mode `:full`** (`bin/repr-java read --full`, since 2026-10-18; PRINTER-NOTES.md, "Mode :full
    as built"). The forms are mode `:lines`' with a record as metadata: `:java/at [start end
-   hash]` on each top-level form and each member of a top-level or member class (javac's
-   positions, UTF-16 offsets into the file's text; the hash of the form, of a class its skeleton,
-   its positioned members as their starts), and `:java/file {:text t :at [start ...]}` on the
+   mark]` on each top-level form and each member of a top-level or member class (javac's
+   positions, UTF-16 offsets into the file's text; the mark, the SHA-256 of a canonical text of the form, of a class
+   of its skeleton, its positioned members as their starts), and `:java/file {:text t :at [start ...]}` on the
    file's first form (the Java file's text, its top-level forms' starts). Without the record
    (the `:java/` keys) they are mode `:lines`' forms. `print`'s full layout, the default for them,
-   prints a declaration that is the one recorded (its hash the recorded one) as its text, a class
+   prints a declaration that is the one recorded (its mark the recorded one) as its text, a class
    through its own text with its members in their spans, and one that is not anew: an unedited
    file is the original byte for byte, and javac compiles it to the original's class files.
 

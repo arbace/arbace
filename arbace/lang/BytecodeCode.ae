@@ -1113,7 +1113,7 @@
       (let [v (.virtual k key)]
         (cond
           (and (some? v) (Bytecode/overpass v)) v
-          (and (not (.-iface k)) (Bytecode/worldImplements (let [ws (.worldSuper k)] (if (nil? ws) Object ws)) key)) nil
+          (and (not (.-iface k)) (Bytecode/worldHides (let [ws (.worldSuper k)] (if (nil? ws) Object ws)) key)) nil
           :else (BytecodeCode/findIfaceMeth k key)))))
 
   (method ^:private ^:static findIfaceMeth ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key]
@@ -1250,7 +1250,10 @@
               (cond
                 (and (some? rm) (Modifier/isStatic (.getModifiers rm))) (do (set! (.-kind mr) 2) mr)
                 (== op 184) (throw (Bytecode/error 5 (BytecodeCode/external c name desc)))
-                (== op 183) (do (set! (.-kind mr) 3) (set! (.-c mr) wc) mr)
+                (== op 183) (do (set! (.-kind mr) 3)
+                                (set! (.-c mr) (.superOwner this (cond (.isInterface c) nil (identical? k (.-k bc)) k :else (.-sup (.-k bc)))
+                                                          wc rm name desc pcs))
+                                mr)
                 ;; invokevirtual or invokeinterface of an interpreted class's method that neither its classes nor their
                 ;; nearest superclass of the world declare: a virtual call (kind 1, JVMS 5.4.6's selection: the receiver's
                 ;; classes, then the world's superclass by the host's superCall, then a default method of a world interface
@@ -1595,6 +1598,55 @@
     (if (identical? (.getDeclaringClass rm) Class)
         (Class/forName (cast String (aget vs 0)) true (.-loader bc))
         (jdk.internal.jrt.Invokers/lookup (.-cls bc))))
+
+  ;; the interfaces of x and its superclasses that declare the public method name of parameter classes pcs, in HotSpot's order (the
+  ;; superclass's, then the interfaces', each once)
+  (method ^:private ^:static declaringIfaces ^void [^Class x ^String name ^Class/1 pcs ^java.util.ArrayList seen ^java.util.ArrayList out]
+    (when (and (some? x) (not (.contains seen x)))
+      (.add seen x)
+      (when (.isInterface x)
+        (let [m (try (.getMethod x name pcs) (catch NoSuchMethodException _ nil))]
+          (when (and (some? m) (identical? (.getDeclaringClass m) x)) (.add out m))))
+      (BytecodeCode/declaringIfaces (.getSuperclass x) name pcs seen out)
+      (let [is (.getInterfaces x)]
+        (loop [^int i 0]
+          (when (< i (alength is))
+            (BytecodeCode/declaringIfaces (aget is i) name pcs seen out)
+            (recur (unchecked-inc-int i)))))))
+
+  ;; the class to give the host's superCall for invokespecial of a method no interpreted class has, rm the one the world's
+  ;; superclass wc has or nil, k the interpreted superclass the lookup starts from (nil: wc is the superclass): wc, but where wc
+  ;; has it of an interface or not at all (Object) the most specific interface above k that declares it (JVMS 5.4.3.3; ConcurrentMap's
+  ;; getOrDefault, not Map's by AbstractMap): arbace.classes.interp's super-owner, which says the rest
+  (method ^:private superOwner ^Class [this ^Compiler$CF$Klass k ^Class wc ^Method rm ^String name ^String desc ^Class/1 pcs]
+    (when (or (nil? k) (and (some? rm) (not (.isInterface (.getDeclaringClass rm))))) (return wc))
+    (let [ms (java.util.ArrayList.)
+          sb (StringBuilder. "Conflicting default methods:")
+          ^:mutable ^Class one nil
+          ^:mutable ^int n 0
+          ^:mutable ^boolean body false]
+      (BytecodeCode/declaringIfaces (.-cls k) name pcs (java.util.ArrayList.) ms)
+      (loop [^int i 0]
+        (when (< i (.size ms))
+          (let [m (cast Method (.get ms i))
+                x (.getDeclaringClass m)
+                hidden (loop [^int j 0]
+                         (if (< j (.size ms))
+                             (let [y (.getDeclaringClass (cast Method (.get ms j)))]
+                               (if (and (not (identical? x y)) (.isAssignableFrom x y)) true (recur (unchecked-inc-int j))))
+                             false))]
+            (.append sb (java-str " " (.replace (.getName x) \. \/) "." (.getName m)))
+            (when (not (Modifier/isAbstract (.getModifiers m)))
+              (set! body true)
+              (when (not hidden)
+                (set! one x)
+                (set! n (unchecked-inc-int n)))))
+          (recur (unchecked-inc-int i))))
+      (cond
+        (> n 1) (throw (Bytecode/error 3 (.toString sb)))
+        (== n 1) (if (.isAssignableFrom one wc) wc one)
+        body (throw (Bytecode/error 9 (java-str "Method " (.-iname k) "." name desc " is abstract")))
+        :else wc)))
 
   ;; a super call of a superclass of the world's method (invokespecial): Object's toString, hashCode and equals on an
   ;; interpreted object by the host's objectMethod, clone by Rt/cloneOf, the rest by the host's superCall

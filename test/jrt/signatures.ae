@@ -1,0 +1,96 @@
+(ns jrt.signatures
+  "The Signature attributes of jrt's hand-written classes (go/arbace/jrt/classdata.ae's handSignatures) held to java 26's
+  class files, jdk/platform/java.base.decls (java-bridges-1224): for every class of jrt.manifest/hand-written whose class
+  file has one, handSignatures holds it with the interfaces cut to those its ClassInfo's :Interfaces lists (Enum's and
+  Class's Constable, Class's TypeDescriptor$OfField, StringBuilder's Appendable: jrt's classes do not implement them),
+  the type parameters and the superclass as they are; and none for a class without one. A repository reads it when the
+  program translates ReflectSupport (getGenericInterfaces: Date's Comparable<Date>, from which the analysis of a subclass
+  of Date bridges its compareTo(Date)). bin/jrt signatures runs it with its negative control (the table before
+  java-bridges-1224, without Date's), on the tools' host."
+  (:require [jrt.manifest :as m]
+            [jrt.manifest-api :as api]
+            [arbace.repr.java.platform :as pl]
+            [arbace.repr.java.classfile :as cf]
+            [arbace.string :as str]))
+
+(defn- class-sig-end
+  "The index past the class type signature of s that starts at i (an L ... ; with its type arguments)."
+  [^String s i]
+  (loop [j (inc i) depth 0]
+    (let [ch (.charAt s j)]
+      (cond
+        (= ch \<) (recur (inc j) (inc depth))
+        (= ch \>) (recur (inc j) (dec depth))
+        (and (= ch \;) (zero? depth)) (inc j)
+        :else (recur (inc j) depth)))))
+
+(defn parse
+  "A class Signature's parts: {:params \"<...>\" or \"\", :super \"L...;\", :interfaces [\"L...;\" ...]}."
+  [^String s]
+  (let [params-end (if (str/starts-with? s "<")
+                     (loop [j 1 depth 1]
+                       (if (zero? depth) j
+                           (recur (inc j) (case (.charAt s j) \< (inc depth) \> (dec depth) depth))))
+                     0)
+        sigs (loop [i params-end out []]
+               (if (>= i (count s)) out
+                   (let [e (class-sig-end s i)] (recur e (conj out (subs s i e))))))]
+    {:params (subs s 0 params-end) :super (first sigs) :interfaces (vec (rest sigs))}))
+
+(defn- erased-name [^String sig]
+  (let [i (.indexOf sig "<")]
+    (str/replace (subs sig 1 (if (neg? i) (dec (count sig)) i)) "/" ".")))
+
+(defn interfaces-of
+  "Each hand-written class's :Interfaces, by the Go names of their Class variables, from jrt's forms."
+  [forms-text]
+  (into {}
+        (for [part (rest (str/split forms-text #"\(lit ClassInfo :Name "))
+              :let [[_ n] (re-find #"^\"([^\"]+)\"" part)
+                    ;; the ClassInfo's own fields: up to its :Go, before the next ClassInfo
+                    own (let [i (.indexOf ^String part ":Go ")] (if (neg? i) part (subs part 0 i)))]
+              :when n]
+          [n (set (when-let [[_ xs] (re-find #":Interfaces \(lit \(slice \(\* Class\)\)([^)]*)\)" own)]
+                    (str/split (str/trim xs) #"\s+")))])))
+
+(defn expected
+  "The Signature handSignatures should hold for class cname: the class file's sig, its interfaces cut to ifaces."
+  [^String sig ifaces]
+  (let [{:keys [params super interfaces]} (parse sig)]
+    (apply str params super (filter #(contains? ifaces (str (m/go-type-name (erased-name %)) "_class")) interfaces))))
+
+(defn hand-signatures
+  "handSignatures' entries, from classdata.ae's text."
+  [^String text]
+  (let [i (.indexOf text "handSignatures\n  (lit (map string string)")
+        body (subs text i (.indexOf text "\n\n" i))]
+    (into {} (map (fn [[_ k v]] [k v]) (re-seq #"\[\"([^\"]+)\" \"([^\"]+)\"\]" body)))))
+
+(defn check [p ifaces hand]
+  (for [[cname] m/hand-written
+        :let [b (pl/class-bytes p "java.base" (str (str/replace cname "." "/") ".class"))
+              sig (when b (:signature (cf/parse b)))
+              want (when sig (expected sig (get ifaces cname #{})))
+              have (get hand cname)]
+        :when (not= want have)]
+    (str cname ": handSignatures " (pr-str have) ", java 26's cut to its :Interfaces " (pr-str want))))
+
+(defn -main [& _]
+  (let [p (pl/file-pack api/pack)
+        forms (apply str (for [f (sort (.listFiles (java.io.File. "go/arbace/jrt")))
+                               :let [n (.getName ^java.io.File f)]
+                               :when (and (str/ends-with? n ".ae") (not (str/ends-with? n "_test.ae")))]
+                           (slurp f)))
+        ifaces (interfaces-of forms)
+        hand (hand-signatures (slurp "go/arbace/jrt/classdata.ae"))
+        n (count (filter #(contains? hand %) (map first m/hand-written)))
+        problems (check p ifaces hand)
+        control (check p ifaces (dissoc hand "java.util.Date"))
+        fail (atom false)]
+    (if (empty? problems)
+      (println (str "ok   handSignatures against java 26's class files: " n " classes with a Signature, each as its class file's"))
+      (do (reset! fail true) (println (str "FAIL handSignatures:\n     " (str/join "\n     " problems)))))
+    (if (seq control)
+      (println (str "ok   control: without Date's entry it fails (" (first control) ")"))
+      (do (reset! fail true) (println "FAIL control: without Date's entry it passes")))
+    (when @fail (System/exit 1))))

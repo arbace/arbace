@@ -72,6 +72,12 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | ci, evaluator, image | the system is crt's: some calls, flags and process relations of Linux it does not model | stops with an errno, or by name; each written down | c/SPEC §12.1 | test/c/run | batch 12-23, some built |
 | ci, evaluator, image | sockets, `epoll`, `eventfd`, `memfd_create`; `close_range`'s `CLOSE_RANGE_UNSHARE` beside other threads | the call answers -1 with ENOSYS | c/SPEC §12.1 | the generator's family `absent` (test/core/diff) | built |
 | ci, evaluator, image | signals ignored or blocked by whoever starts the program | other: not taken over | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | a write that waits on a full pipe after the program set `O_NONBLOCK` and cleared it, or after a child started | **unchecked**: no signal ends the wait (Linux: EINTR, or the handler's restart); the host file can no longer be polled | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `futex`'s priority-inheriting operations (`FUTEX_LOCK_PI` and its kin) | stops with ENOSYS, where Linux takes the lock or answers EPERM | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `preadv2`'s `RWF_NOWAIT` on a pipe | stops with EOPNOTSUPP, where Linux answers EAGAIN or the bytes | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `open` with the access mode 3 (ioctl only) | stops with EINVAL, where Linux opens | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `mremap`'s `MREMAP_FIXED` and `MREMAP_DONTUNMAP`; `arch_prctl`'s `ARCH_SET_GS` and `ARCH_GET_GS` | stops with EINVAL | c/SPEC §12.1 | none | built |
+| ci, evaluator, image | `F_SETOWN` | other: the owner is kept for `F_GETOWN`, any number taken (Linux: ESRCH for no such process); no `SIGIO` is sent | c/SPEC §12.1 | test/c/run/calls-more.c | built |
 | executable | `pthread_cancel`; an atomic object of a size libatomic serves; a thread-local aligned past a page, with threads | refused by name | pilot §29.2, §31 | test/core/exe/cancel.c | batch 12-22 |
 | executable | decimal floating point | refused: "a decimal type's (crt's)" | pilot §29.3 | none | batch 12-22 |
 | evaluator, executable | flags and signs of NaN at the corners (a signaling NaN compared or copied, 0/0 on arm64) | other, one line each beside gcc's | §12.4 | test/core/exe/limits.c, `limits.gcc` | built |
@@ -135,6 +141,7 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 | a panic out of an `extern "C"` function | the drops run, then 134, as rustc's program at opt-level 3; unoptimized, rustc's drops nothing in some callers (other) | pilot §34.8 | class `uncaught-cleanups` | asked |
 | inline assembly, SIMD intrinsics, `f16` and `f128`, C-variadic definitions | refused by name | doc/rust/EVAL.md | test/rust/divergences-lower.edn | batch 12-22 |
 | function pointers: `f == g`; `dbl as *const ()`; that of a `#[track_caller]` function in a constant; a constant that is `add::<K>` in a generic impl, a trait's default `Self::me`, a const fn's result; a constant `&dyn Tr` or `&'static VT = &VT { .. }`; a static `RawWakerVTable::new(..)` | refused by name in a run without a record, though right | doc/rust/FRONTEND-SURVEY.md, "a tuple constructor as a function pointer" | none | built |
+| an inline const in a generic function: `fn il<const K: i32>() -> i32 { const { K + 1 } }`, a closure in it | refused by name, "no body for il::<..>", in a run without a record, though right | doc/rust/FRONTEND-SURVEY.md, "a tuple constructor as a function pointer" | none | built |
 | `RUST_BACKTRACE=1` | other: the heading and no frames | pilot §34 | none | built |
 | weak functions of its own that nothing defines | refused by its name | pilot §34.8 | none | built |
 
@@ -147,6 +154,7 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 | `go:linkname`; `/*line*/` files; two types that print alike (a function left to goi) | refused, or left to goi's own evaluator, by class | §28.12 | bin/core-kernel go-sample, `go_refuse_sample` | user (CR11-G19 (a)), batch 12-22 |
 | two variables of one name, one line and different types | refused `type` | §28.12 | the same | batch 12-22 |
 | a type made by the interpreted program: more than 16 methods of one signature; `%T` of a named interface | refused; other: shown as `interface {}` | doc/go/GOI-SPEC.md | test/goi/divergences.edn | built |
+| `errors.As` with a target `*I`, I an interpreted interface with methods, other than by a direct call: through a function value or a wrapper, with the conversion written out (`errors.As(err, any(&t))`), deferred (`defer errors.As(err, &t)`); `json.Unmarshal` into such an interface; reflect's `Set` of one; a compiled error's own `As` (the target seen as `*any`) | unchecked: true for every error or value (the interface's runtime type is `any`, GC71 (a)); a direct call is goi's own As | doc/go/GOI-SPEC.md, "Since v1: errors.As of an interpreted interface"; §28.14 | test/goi/run/go/t/errorsas.ae; go_diff_sample's `errorsAs`, control `builder-errors-as` (the direct call) | asked (GC71 (b)) |
 
 Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initialization 2).
 
@@ -156,8 +164,12 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 |---|---|---|---|---|
 | `StackOverflowError` | other: Go's program ends, no catch runs | §24.29 | none (not compared) | batch 12-22 |
 | a serializable lambda that captures | refused `serializable-lambda` | §24 | bin/core-kernel java-diff | batch 12-22 |
-| a method declared again without a body over an older default; two unrelated defaults of one name | **unchecked**: the default runs; the JVM throws | none | none | asked |
+| a default of a program's interface beside an unrelated one of the JDK's, or a JDK default declared again without a body, where no class declares the method (classes compiled apart: javac refuses the source) | the JVM's error, interpreted, on the core and by the loader (world-conflict-1224). **unchecked** in compiled classes: not run there | §49.15 | jvm-eval silent-mixed; the loader and compiled classes at a build | built |
+| a class that inherits a field named `this$0` or `this$1` from the source and has an outer instance field of that name itself (java-bridges-1224) | **unchecked**, interpreted and on the core: the name reads the outer instance, so ClassCastException where the types differ (java 26: the inherited field) | §24.13 | none | asked (to tell) |
+| the order of `Class.getInterfaces` of a class made at run time that implements the program's interfaces and the JDK's | other: the program's first, then the JDK's (java 26: as declared); getGenericInterfaces as declared | §49.15 | none | asked (to tell) |
 | `1L >>> 3L` as a constant | other: folded, as the specification says and javac does not | §24.29 | bin/core-kernel java-diff | built (CR9b-68) |
+| reflection on the bridges of jrt's hand-written JDK classes (java-bridges-1224): of the 116 that java 26's class files hold (test/jrt/bridges-java26.tsv, rows of main's javap of jdk26u's java.base), 71 public ones jrt's Go does not define, their types outside jrt's own build (jrt.tables' known-type?: StringBuilder's and StringBuffer's 34 each, 32 returning AbstractStringBuilder and chars and codePoints IntStream; Class's arrayType and componentType, TypeDescriptor$OfField; String.resolveConstantDesc(MethodHandles$Lookup)), and 5 not public (getRoot of Method, Constructor and Field, Method.getGenericInfo, StringBuffer.append(AbstractStringBuilder)), which the member tables, public members alone, leave out | other: getDeclaredMethods and getMethods do not list them; the 40 jrt defines are listed with the class file's flags | J2G-SPEC §5.11 | bin/jrt bridges (its counts) | built |
+| a class whose own interface erases to a bridge its library superclass holds: `interface CmpX<T> { int compareTo(T d); }` implemented by `enum E3` or by `class DateX extends Date` (aa590's Br, java-bridges-1224) | other: the class gets a bridge compareTo(Object) of its own, which javac does not write, so getDeclaredMethods lists it (java 26: `Br$E3 []`, `Br$DateX []`); its calls answer as java 26's (`E3 = 1 -1`, `DateX = -1`). It may go once the runtime's Enum and Date answer compareTo(Object) where the core looks a method up, which an executable of this branch shows | §24 | none (owed at a build: Br) | built |
 
 ## 7. Class files (JVM)
 
@@ -184,8 +196,6 @@ The evaluator, the core, c2j and the emitter agree with each other on each of th
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
 | a Character for a number, or a `^long`/`^double` parameter given another type | other: converted; the JVM throws ClassCastException | §33.15 | known.edn `char-as-number`, `parameter-checked` | user 12-22: match the JVM, after the goal |
-| `set!` of an immutable field of a record or a deftype | other: the field changes; the JVM throws IllegalAccessError | §33 | none | asked |
-| a deftype that leaves out a method its interface declares again | other: the older default runs | §33 | none | asked |
 | a primitive hint on a fn of more than 4 arguments; a `try` in a primitive `loop` | other: taken; the JVM refuses both | §33.15 | known.edn `prims-over-4`, `jvm-try-branch` | built |
 | the evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other | §33.16 | known.edn (four ids) | asked (to tell) |
 | a method of a primitive signature the evaluator cannot set, of a deftype, a reify or a protocol | refused by name | §24, §33 | test/core/cljemit.edn | batch 12-22 |
@@ -203,6 +213,7 @@ known.edn is test/core/clojure/cdiff/known.edn, 15 rows of 9 ids; the ninth, `li
 | Haskell | a tuple (or another pattern) whose components are mutually recursive functions, bound in a `let`: `let (m, k) = (\n -> .. k .., \n -> .. m ..) in m 5` | stops: "jump to pat_6 with 0 arguments, 1 expected" | none | none | built |
 | Haskell | `(p, q) = (\x -> x + 1, show)` under NoMonomorphismRestriction (GHC-39999); `(z +, z)`, a section without its parentheses (GHC-95880); `h x = c ([x], 3 :: Int)` without a signature, with instances `C [a]` and the overlapping `C [Int]` (GHC-43085) | **unchecked**: taken where GHC refuses them | none | none | built |
 | Haskell | a class method used where only a type variable's kind says the class's variable: `fromSing :: Sing (a :: k) -> Demote k` at `Sing 'True` | refused: "unsolved" | none | none | built |
+| Haskell | under a class constraint, `let v = case e of { I n -> return n; B b -> return b } in v` (e a GADT, the function `Monad m => ... -> m a`) | refused: "unsolved: Monad" | none | none | built |
 | Haskell | a weak or blocked thread's cycle | other: its memory stays | §36.26 | none | batch 12-22 |
 | Scheme, compiled | a side of the boundary that names `eval` | refused by name | §36.22 | bin/core-kernel bound-sample | batch 12-22 |
 | Scheme | the order of an application's operands | other than Chez: left to right, one order on every road | §32.60 | bin/core-kernel managed-diff | built (MD-1) |
@@ -251,6 +262,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | MLIR | a tensor | other: never freed | §35.7 | none | built (MLF-4) |
 | MLIR | a `transform` schedule beside the program | **unchecked**: skipped, the program runs as it stands | §35.7 | none | built (MLF-6) |
 | MLIR | the order of a sparse reduction of floats | other: the dense order | §35.10 | none | built (MLF-7) |
+| MLIR, the crop's mliri | f80 and f128: mliri holds a value in 64 bits, as a float64 | refused `float` ("the float type f80"), a module with either anywhere, as mlirflat refuses both | doc/mlir/MLIRI.md N2, §19 | test/mlir/mliri-own/words-f80.mlir, words-f128.mlir | built |
 | LLVM, both | inline and module assembly, scalable vectors, `ifunc`, an alias of a variable, operand bundles with a meaning, prefix data | refused by class | §13.9, §57 | test/core/kernel/llvm-bundle.ll and kin | batch 12-22, built |
 | LLVM, both | another target's `va_list`; pointers or indexes that are not 64 bits; a triple other than x86_64 with no data layout | refused `target`, `datalayout` | §57 | test/core/kernel/llvm-real-refused, `llvm-as270-gep.ll` | built |
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |
@@ -281,6 +293,8 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 | a store to read-only memory | stops, but with 132 where Linux gives 139 | §44.9 | none | built |
 | 16-byte atomics but for arm64's pairs; an object not linked; an executable that is ELF32, position-independent or has PT_INTERP | refused by name | §44.9, §46.10 | none | built |
 | a jump through a table the lifting cannot read | stops, by name | §47.10 | test/core/kernel/mach-arm64-switch-unknown-cross.s and kin | built |
+| arm64: a jump through a table whose cases are plain labels (symbols of the symbol table, not `.L`): each is taken for a function's start | stops at the `br`, by name: "a jump to an address that is no function's, nor a case of its switch's" (arm64-ordinary-1225: jt-a, 19 lines, `ldrsw` of `.word c0 - tab` and `br`; with `.Lc0` it runs) | §47.5, §47.10 | none | built |
+| arm64: a coroutine's switch (x30 and sp loaded from a saved context, then `ret`) | stops at the `ret`, by name: "the return address is not the call's" (arm64-ordinary-1225: coroutine, a generator resumed eight times) | §44.6, §47.5 | none | built |
 | a function or a loop of more than 1 MiB of arm64 code (`b.cond`, `cbz`: 262,143 instructions; `tbz`: 8,191) | refused by name: no branch is lengthened; an image leaves the function to the evaluator, an executable is not built | §44 | none | built |
 | an object of 65,280 sections or more (ELF, COFF), of 255 or more (Mach-O, as llvm-mc) | refused by name | §44 | bin/repr-asm limits | built |
 | an assembler's literal past 64 bits, a data directive's value past its width, `.p2align` past 31, an octal escape past 255 | refused, as llvm-mc | §44 | bin/repr-asm limits | built |

@@ -323,6 +323,11 @@ kb_row() {
   if ! { kbuild "$1" && kbuild "$1" --ensure && grep -q '^kept ' "$t/o"; }; then no "K1: $nm on the made-up root: $(tail -1 "$t/o")"; return; fi
   rm -f "$kb/.tmp/${2%/*}/rt.key" # the runtime printed again
   st=0; KB_EDIT=$kb/$3 kbuild "$1" || st=$?; said=$(tail -1 "$t/o"); echo "$old" > "$kb/$3"
+  # flat-build's new program goes to a name of its own first (bin/lib/atomic-build.bash): refused, the old one is still there, whole
+  if [ "$nm" = flat-build ]; then
+    if [ -x "$kb/.tmp/$2" ] && grep -q "^$old\$" "$kb/.tmp/$2" && [ ! -e "$kb/.tmp/${2%/*}/key" ] && [ -z "$(find "$kb/.tmp/${2%/*}" -maxdepth 1 -name '*.new.*')" ]
+    then ok "K1: $nm: refused, the old program stays whole, with no key and nothing beside it"; else no "K1: $nm: refused, and the old program is not there whole, or has a key, or a part beside it"; fi
+  fi
   kbuild "$1" --ensure; if [ $st != 0 ] && grep -q 'a source changed during the build: nothing kept' <<< "$said" && grep -q "^$old\$" "$kb/.tmp/$2" && ! grep -q '^new text$' "$kb/.tmp/$2"
   then ok "K1: $nm: $3 written during the build: refused, nothing kept"
   else no "K1: $nm: $3 written during the build: status $st ($said), then --ensure: $(tail -1 "$t/o"), the program $(grep -q '^new text$' "$kb/.tmp/$2" && echo "of the text taken back" || echo "without the source's text")"; fi
@@ -345,8 +350,10 @@ core/bound-build core-bound/boundrun go/arbace/corebound.ae
 EOF
 # and no build writes a key it has not asked again (bound-build --compiled is held by this alone: its sides need the compilers)
 for f in "$here"/bin/lib/core/*-build "$here/bin/lib/ci/cirun-build"; do
-  r=$(awk '/printf .%s\\n. "\$r?k" > "\$[a-z]+\/(rt\.)?key"/ { n++; if (last !~ /build_key_held |ab_build .*_same /) bad = bad " " NR } { last = $0 } END { print n + 0 (bad ? " bare:" bad : "") }' "$f")
-  case $r in 0|*bare*) no "K1: ${f##*/}: keys written: $r (its line before is no build_key_held, nor an ab_build with a key asked again)" ;; *) ok "K1: ${f##*/}: each key it writes ($r) asked again first" ;; esac
+  r=$(awk '/^[a-z_]+\(\) \{ build_key_held / { held[substr($1, 1, length($1) - 2)] = 1 }
+           /printf .%s\\n. "\$r?k" > "\$[a-z]+\/(rt\.)?key"/ { n++; split(last, w, " "); if (last !~ /build_key_held / && !(w[1] == "ab_build" && w[4] in held)) bad = bad " " NR }
+           { last = $0 } END { print n + 0 (bad ? " bare:" bad : "") }' "$f")
+  case $r in 0|*bare*) no "K1: ${f##*/}: keys written: $r (its line before asks no build_key_held)" ;; *) ok "K1: ${f##*/}: each key it writes ($r) asked again first" ;; esac
 done
 
 
@@ -509,6 +516,7 @@ fdfam() { # MODE FAMILY: fd_family of FAMILY, the generator's MODE none (no list
   ( eval "$(fn fd_family "$here/bin/lib/core/flat-diff")"; eval "$(fn fd_verdict "$here/bin/lib/core/flat-diff")"
     fd_tool() { case $1:$FD_MODE in gen:none) echo "flat-diff: no family $2"; return 1 ;; gen:empty) : > "$5/list.tsv" ;;
                   gen:one) printf '%s-0\ta.nodes\ta.core\t0\n' "$2" > "$5/list.tsv" ;; esac; }
+    fd_random_floor() { :; } # (its own control is in flat-diff)
     fd_make() { :; }; fd_steps() { :; }; fd_judge() { : > "$1/faults.tsv"; : > "$1/refused.tsv"; echo 8 > "$1/eval.ref"; }
     fd_roads() { awk -F'\t' 'NF == 4' "$1/g/list.tsv" > "$1/raised.tsv" 2> /dev/null; }
     base=$fdw from=0 count=1 roads=ci,eval keep=1 FD_MODE=$1; fd_family "$2" ) > "$t/fd.out" 2>&1

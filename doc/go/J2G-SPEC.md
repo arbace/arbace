@@ -1727,9 +1727,12 @@ declaration counts first, abstract or not) is chosen among its maximally specifi
 AbstractMethodError when none has one (`interface B extends A { void m(); }` over A's default; HotSpot's text `Method C.m()V is abstract`); IncompatibleClassChangeError when
 several have (`Conflicting default methods: A.m A2.m`, every declarer in HotSpot's order). `m/impl-of` answers `:abstract` or `:conflict` and the class gets a method that
 throws. An object of a class made at run time asks jrt's `SelectDefault` (go/arbace/jrt/dyn.ae) where the interfaces of the world contest the method, and only there (`dyn/selection`):
-the text of every other method is as it was. The records are the JVM's own (test/j2g/fixtures/FxSelect.ae; jrt's TestSelectDefault). Not
-covered: a class of the world inheriting an older default than its run-time subclass's interface gives, and an interface made at run time that declares a
-world default again.
+the text of every other method is as it was. The records are the JVM's own (test/j2g/fixtures/FxSelect.ae; jrt's TestSelectDefault). A run-time subclass of a class of the world that only inherits the
+default asks the same way (world-default-1224: `AbstractMap` inherits `Map`'s `computeIfAbsent`, and a class that extends it and implements `ConcurrentMap` runs
+`ConcurrentMap`'s): `DynSub_C`'s method asks the object's interfaces where no class of C's chain declares the method and an interface that C lacks does
+(`dyn/subclass-says?`), every other method is C's as it was; `super.m()` from such a class names the interface (`arbace.classes.interp/super-owner`,
+`BytecodeCode/superOwner`). Of defaults that lie on one line, only the interfaces that declare one are asked: `SequencedMap`, which inherits `Map`'s, had stood
+before `ConcurrentMap`'s. Not covered: an interface made at run time that declares a default of the world's again.
 
 ### 5.5 Interfaces
 
@@ -2217,7 +2220,9 @@ or an interpreted class that does) has DynSub_C
 objects: j2g writes for each C, in `j2g_cf.go`, its allocation without a constructor
 (`dynCfNew_C`: C's initialization, then the object), C's constructors on an allocated object
 (`dynCfCtors_C`, by descriptor: the interpreted constructor's super call) and C's implementations
-of its virtual methods (`dynCfSupers_C`, by name and descriptor: `super.m()`). The natives of
+of its virtual methods (`dynCfSupers_C`, by name and descriptor: `super.m()`; since java-right-1224
+`toString`, `hashCode` and `equals` too, `C`'s or else Object's, `dyn/object-fallback`'s value: `super.toString()` of a
+class extending ArrayList, an enum's or an exception's was "is not in the Go build"). The natives of
 `Compiler$CFGo` (`defineClass`, `alloc`, `klassOf`, `setMethod` with the members' modifiers and a
 virtual member table entry, `addCtor`, `addField`, `addStatic`, `canExtend`, `superCtor`,
 `superCall`, `setEnum`, `setOuter`; since JC4b `superField`) are `arbace.j2g.dyncf`'s. Since JC4b
@@ -3375,7 +3380,7 @@ amendment B5).
 
 **Where the patch lives** (amendment T15, accepted 2026-10-08). The patched runtime files are Go
 forms in a forms root of their own, `overlay/go/runtime/`, outside `go/` (whose package files
-`bin/build-go` collects): `overlay/go/runtime.ae` is the package file naming the three files,
+`bin/build-go` collects): `overlay/go/runtime.ae` is the package file naming the four files,
 `arbace_local.ae` is hand-written, and `proc.ae` and `runtime2.ae` are the toolchain's
 `proc.go` and `runtime2.go` as `bin/repr-go read --goos linux runtime` converts them, with the
 patch's two lines each marked `; Arbace` (the same forms serve amd64, arm64 and, having no
@@ -3384,6 +3389,15 @@ for `$ARBACE_GOROOT`; `bin/jrt overlay --check` converts the toolchain's runtime
 the forms to equal the conversion but for the marked lines, so a toolchain update shows up as a
 failure. Without the overlay jrt fails to link (`relocation target runtime.arbace_setLocal not
 defined`), so a build cannot silently miss the patch.
+
+**gc for arm64's bounds records** (window-getmethod-1224). `panic.ae` is the toolchain's `panic.go`,
+converted as `proc.ae` is, with one line marked `; Arbace`: `panicBounds64` calls `arbaceBoundsFix`
+(`arbace_local.go`) before it panics. gc for arm64 (go1.27.1) moves a constant index or slice bound
+outside 0..31 into a register when the length is in one, but records it as the constant 0 (or 1),
+so `a[-1]` with a length not known when compiling said `Index 0`; amd64's same case is right.
+Where the recorded constant could not have failed the check against the length, the record is that
+fault and the value is the register's; an index 0 or 1 against a length 0 (or 1), and a slice bound
+1 against 0, stay as recorded (JRT-NOTES.md).
 
 **The box's event goroutine** (amendment BX52, accepted 2026-10-12; BOX-NOTES.md, "Wake on
 events"). The patch also holds what lets the box's guest wait for its host without polling:
@@ -4121,7 +4135,7 @@ and T11, T13, T14 (threads and the host), accepted 2026-10-08.
 | the host | **`Host`**, **`HostFile`**, **`HostFileInfo`**, **`OSHost`**, **`SetHost`**, **`CurrentHost`**, **`Stdin`**, **`Stdout`**, **`Stderr`** (§9.4); the natives of jrt's own Java (§9.1): *`HostFiles_Open0_String_I_String1__I_native`*, *`HostFiles_Read0_I_B1_I_I__I_native`*, *`HostFiles_Write0_I_B1_I_I__V_native`*, *`HostFiles_Available0_I__I_native`*, *`HostFiles_Skip0_I_J__J_native`*, *`HostFiles_Close0_I__V_native`* |
 | run-time classes | *`Dynamic`* (`DynImplements`), *`DefineDynamic`*, *`Class.Descriptor`* (§5.12) |
 | j2g's helpers (`j2g_support.go`, written by j2g into jrt's package) | *`J2g_Missing`* (§4.1), *`J2g_NotTranslated`*, *`J2g_NotNull`*, *`J2g_Finalize`* (a call resolving to Object.finalize() on an interface-typed receiver: the receiver's own `Finalize__V` when it has one, D340-1 (a)), *`J2g_Truth`* (a `Boolean` or `Object` condition), *`J2g_Discard`* (§5.7; *`J2g_CastArray`* until JFS65 (b), §5.9), *`J2g_RefP`*, *`J2g_ObjectClone`*, *`J2g_ObjHash`*, *`J2g_ObjEquals`*, *`J2g_DoubleBits`*, *`J2g_FloatBits`* (§7.13); *`String_Format_String_O1__String`* and its `Locale` overload; jrt's members with translated values (K2, below): *`System_in`*, *`System_out`*, *`System_err`*, *`System_SetIn_InputStream__V`*, *`System_SetOut_PrintStream__V`*, *`System_SetErr_PrintStream__V`*, *`String_CASE_INSENSITIVE_ORDER`*, and `String`'s Go methods *`Split_String__String1`*, *`Split_String_I__String1`*, *`ReplaceAll_String_String__String`*, *`ReplaceFirst_String_String__String`*, *`Matches_String__Z`*; jrt's members naming translated classes (S4, below): *`String_Join_CharSequence_Iterable__String`*, `String`'s Go methods *`Formatted_O1__String`*, *`Lines__Stream`*, *`DescribeConstable__Optional`*, *`J2g_PrintStackTraceWriter`*, *`J2g_PrintStackTraceStream`*, *`J2g_SystemGetenv`*, and the default-method forwarders of §5.4 |
-| natives of `arbace.lang` and of the JDK's variants (hand-written, §9.1) | *`Reflector_AdaptFn_Class_O__O_native`*; the evaluator's (M6 and step 5): *`Compiler_Evaluator_SetTraceHook_Supplier__V_native`*, *`Compiler_Evaluator_MonitorEnter_O__V_native`*, *`Compiler_Evaluator_MonitorExit_O__V_native`*, *`Compiler_Evaluator_CheckCast_Class_O__O_native`*, *`RT_HostResource_String__B1_native`*; `UUID`'s variant's natives (M7) were removed with SC4; java.security's (SC4, SC7): *`HostRandom_Fill0_B1_I_I__V_native`*, *`MD5_GoBlocks_I1_B1_I_I__V_native`* and the other digests' (P1's `RT_HostWriter_...` and `RT_HostReader_...` natives are gone with amendment K2, §9.4) |
+| natives of `arbace.lang` and of the JDK's variants (hand-written, §9.1) | *`Reflector_AdaptFn_Class_O__O_native`*; the evaluator's (M6 and step 5): *`Compiler_Evaluator_SetTraceHook_Supplier__V_native`*, *`Compiler_Evaluator_MonitorEnter_O__V_native`*, *`Compiler_Evaluator_MonitorExit_O__V_native`*, *`Compiler_Evaluator_CheckCast_Class_O__O_native`*, *`RT_HostResource_String__B1_native`*; *`ExceptionInfo_ElideTop_Throwable_String__V_native`*; `UUID`'s variant's natives (M7) were removed with SC4; java.security's (SC4, SC7): *`HostRandom_Fill0_B1_I_I__V_native`*, *`MD5_GoBlocks_I1_B1_I_I__V_native`* and the other digests' (P1's `RT_HostWriter_...` and `RT_HostReader_...` natives are gone with amendment K2, §9.4) |
 
 The hand-written classes (`Object`, `String`, `StringBuilder`, `Class`, `Throwable`, `Enum`,
 `Record`, `Thread`, `Math`, `System`, the reflection classes, atomics, locks ...) are used through

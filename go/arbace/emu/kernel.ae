@@ -2,6 +2,7 @@
 
     ^{:line 3} [crt "arbace/crt"]
     [fmt "fmt"]
+    [os "os"]
     [syscall "syscall"]])
 
 
@@ -164,9 +165,9 @@
 
         (return (.spanned k n (lit (array 6 uint64) a1 a2 a3 a4 a5 a6) 1 2 oi))))
     (case [318] ; getrandom(buf, count, flags)
-      (return (.spanned k n (lit (array 6 uint64) a1 a2 a3 a4 a5 a6) 0 1 -1)))
-    (case [217] ; getdents64: its count cut at the buffer's first mapping (fewer entries, as Linux may give)
-      (return (.passthru k n a1 a2 (.within k a2 a3) a4 a5 a6))))
+      (return (.spanned k n (lit (array 6 uint64) a1 a2 a3 a4 a5 a6) 0 1 -1))))
+  ;; getdents64 is crt's own whole (crt-calls-1225): crt gives the entries a fault leaves room for, across adjacent mappings, so its count
+  ;; is no longer cut at the buffer's first mapping, which made one of 2^31 on the mapping's length (Linux: EINVAL)
 
   (.passthru k n a1 a2 a3 a4 a5 a6))
 
@@ -550,12 +551,16 @@
     (fmt/Sprintf ":write-back a shared mapping's bytes did not reach their file: %v" (conv syscall/Errno (- (.-lost k))))))
 
 
-^{:go/end 525} (go/method within "within is n, or less: the bytes from a that lie in a's mapping (crt's slab), so that crt sees one slab; n when a is\nunmapped (crt's EFAULT then).\n" ^uint64 [^{:tag (* Kernel)} k ^uint64 a ^uint64 n]
+^{:go/end 525} (go/method within "within is n, or less: the bytes from a that lie in a's mapping (crt's slab), so that crt sees one slab; n when a is\nunmapped (crt's EFAULT then), and n when nothing is mapped at the slab's end: crt then meets the fault itself, as Linux does by the\nfile's kind (a64i-calls-1225: a pipe's write across a fault was the mapped part's count, Linux's EFAULT).\n" ^uint64 [^{:tag (* Kernel)} k ^uint64 a ^uint64 n]
   (let [s (.Slab (.-M (.-AS k)) a)]
     (when (or (== s nil) (<= n (- (.End s) a)))
       (return n))
 
+    (when (== (.Slab (.-M (.-AS k)) (.End s)) nil)
+      (return n))
+
     (- (.End s) a)))
+
 
 
 
@@ -590,20 +595,50 @@
 
 
 
+(go/func faulted "faulted is the end a crt fault that passed its system call gives the program (a wait nothing can end, a deadlock): its words on the
+standard error, 128 and its signal the status (crt-wait-forever-1224: the driver had ended with a Go trace and status 2); nil for another panic.
+" ^{:tag (* Exited)} [^any r]
+  (when [(values f ok) (assert (* crt/Fault) r)] ok
+    (fmt/Fprintln os/Stderr (+ "crt: " (.-Msg f)))
+    (return (addr (lit Exited (+ 128 (.-Sig f))))))
+  nil)
+
 ^{:go/end 566} (go/method passthru [^{:tag (* Kernel)} k ^uint64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [^int64 ret ^{:tag (* Exited)} exit]
   (defer (^{:go/end 563} (fn []
         (when [r (recover)] (!= r nil)
           (when [(values e ok) (assert (* crt/Exit) r)] ok
             (set! (values ret exit) (values 0 (addr (lit Exited (.-Code e)))))
             (return))
+          (when [f (faulted r)] (!= f nil)
+            (set! (values ret exit) (values 0 f))
+            (return))
 
           (panic r)))))
 
 
   ;; crt's slabs changed by the call (crt's Gen): the TLB's answers emptied (emu-protect-1223)
-  (let [r (.Syscall (.-Sys k) (conv int64 n) a1 a2 a3 a4 a5 a6)]
+  (let [^int64 r 0]
+    (if (.-Framed (.-Sys k)) ; crt notes the signals and the machine makes their frames (x86i): delivered at the call's end
+      (set! r (.SyscallFramed (.-Sys k) (conv int64 n) a1 a2 a3 a4 a5 a6))
+      (set! r (.Syscall (.-Sys k) (conv int64 n) a1 a2 a3 a4 a5 a6)))
     (.Sync (.-AS k))
     (return r nil)))
+
+
+(go/method Tick "Tick is crt's look, between two instructions, for a timer that fired and the signals pending (crt's Tick): the end they gave the
+process, or nil.\n" [^{:tag (* Kernel)} k] :results [^{:tag (* Exited)} exit]
+  (defer ((fn []
+        (when [r (recover)] (!= r nil)
+          (when [(values e ok) (assert (* crt/Exit) r)] ok
+            (set! exit (addr (lit Exited (.-Code e))))
+            (return))
+          (when [f (faulted r)] (!= f nil)
+            (set! exit f)
+            (return))
+          (panic r)))))
+  (.Tick (.-Sys k))
+  (.Sync (.-AS k))
+  nil)
 
 
 
