@@ -14,9 +14,11 @@ h :: Show a => Dict (Eq a) -> Maybe a -> String
 h ~Dict ~(Just x) = show x
 k :: Dict (Show a) -> (a, a) -> String
 k d ~(x, y) = case d of Dict -> show x ++ show y
+z :: (Dict (Show a), a) -> String
+z ~(Dict, show -> s) = s
 lz :: Dict (Show a) -> Int
 lz ~Dict = 7
 main :: IO ()
 main = do
-  putStrLn (g Dict True ++ n Dict (1 :: Int, 2) ++ h Dict (Just 'c') ++ k Dict (1, 2))
+  putStrLn (z (Dict, 'z') ++ g Dict True ++ n Dict (1 :: Int, 2) ++ h Dict (Just 'c') ++ k Dict (1, 2))
   print (f (+ 1) (2, 5), p (3, (10, undefined)), lz undefined)
