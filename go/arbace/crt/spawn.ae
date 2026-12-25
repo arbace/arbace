@@ -9,8 +9,11 @@
     [os "os"]
     [filepath "path/filepath"]
     [sort "sort"]
+    [strconv "strconv"]
     [strings "strings"]
-    [syscall "syscall"]])
+    [atomic "sync/atomic"]
+    [syscall "syscall"]
+    [time "time"]])
 
 (go/type process
   "process is the state a process has of its own (Linux's files, sighand's actions, the shared pending signals, fs, the limits): the
@@ -25,6 +28,11 @@ exit was the child's). The running thread's is the one in place in Sys, exchange
     ^{:tag (array 65 int32)} sigcode
     ^{:tag (slice sigEnt)} sigents
     ^string cwd
+    ^{:tag (* os/File)} cwdf
+    ^time/Time itEnd
+    ^time/Duration itInterval
+    ^{:tag (* time/Timer)} itTimer
+    ^{:tag (* atomic/Bool)} itShot
     ^{:tag (array 16 (array 2 uint64))} rlims
     ^uint32 umask
     ^{:tag (* process)} up
@@ -121,10 +129,12 @@ start and end. The host process's umask is the one in place's.
     (when (== o p)
       (return))
     (set! (.-sigents o) (.-sigents s))
+    (set! (values (.-itEnd o) (.-itInterval o) (.-itTimer o) (.-itShot o)) (values (.-itEnd s) (.-itInterval s) (.-itTimer s) (.-itShot s)))
     (set! (values (.-fds o) (.-actions o) (.-pending o) (.-sigcode o)) (values (.-fds s) (.-actions s) (.-pending s) (.-sigcode s)))
-    (set! (values (.-cwd o) (.-rlims o) (.-umask o)) (values (.-cwd s) (.-rlims s) (.-umask s))))
+    (set! (values (.-cwd o) (.-cwdf o) (.-rlims o) (.-umask o)) (values (.-cwd s) (.-cwdf s) (.-rlims s) (.-umask s))))
   (set! (values (.-fds s) (.-actions s) (.-pending s) (.-sigcode s)) (values (.-fds p) (.-actions p) (.-pending p) (.-sigcode p)))
-  (set! (values (.-cwd s) (.-rlims s) (.-sigents s)) (values (.-cwd p) (.-rlims p) (.-sigents p)))
+  (set! (values (.-cwd s) (.-cwdf s) (.-rlims s) (.-sigents s)) (values (.-cwd p) (.-cwdf p) (.-rlims p) (.-sigents p)))
+  (set! (values (.-itEnd s) (.-itInterval s) (.-itTimer s) (.-itShot s)) (values (.-itEnd p) (.-itInterval p) (.-itTimer p) (.-itShot p)))
   (when (!= (.-umask s) (.-umask p))
     (set! (.-umask s) (.-umask p))
     (hostSetUmask (.-umask s)))
@@ -257,7 +267,7 @@ reference counted once more) and no pending signal, as copy_process: an action t
       (inc! (.-refs (.-of e)))
       (aset nf fd (addr (lit sysFd :of (.-of e) :cloexec (.-cloexec e)))))
     (set! (values @own @oents) (values 0 nil))
-    (let [c (addr (lit process :fds nf :actions (.-actions s) :cwd (.-cwd s) :rlims (.-rlims s) :umask (.-umask s) :up (.-proc s) :by st))]
+    (let [c (addr (lit process :fds nf :actions (.-actions s) :cwd (.-cwd s) :cwdf (.-cwdf s) :rlims (.-rlims s) :umask (.-umask s) :up (.-proc s) :by st))]
       (when (!= t nil)
         (set! (.-up st) (.-fork t))
         (set! (values (.-fork t) (.-proc t)) (values st c)))
@@ -272,6 +282,7 @@ and the calling thread's own state back.
       (set! fds (append fds fd)))
     (range [_ fd fds]
       (.release s fd)))
+  (.armReal s 0 0)
   (delete (.-running s) (.-pid (.-proc s)))
   (.enter s (.-of st))
   (when [t (.curTask s)] (!= t nil)
@@ -368,7 +379,9 @@ and 1 up then (hostStd).
         (!= (bit-and fl oPath) 0)
         (do
           (syscall/CloseOnExec n)
-          (set! (values (.-opath of) (.-pf of)) (values true (os/NewFile (conv uintptr n) path))))
+          (set! (values (.-opath of) (.-pf of)) (values true (os/NewFile (conv uintptr n) path)))
+          (when [(values fi err) (.Stat (.-pf of))] (== err nil) ; O_NOFOLLOW's: the link itself (crt-wait-forever-1224)
+            (set! (.-link of) (!= (bit-and (.Mode fi) os/ModeSymlink) 0))))
         :else
         (do
           (syscall/CloseOnExec n) ; a child process has it by hostStart's list, only when the program leaves it open
@@ -436,6 +449,8 @@ descriptor's is the host's own (emu-signals-1224: the image had none).
         (when (or (.IsDir fi) (== (bit-and (.Mode fi) 0111) 0))
           (return (- 13))))
       (set! exe (.resolveHost s path)))
+    (when (and (== exe path) (!= (.RealTimer s) "")) ; the host has no way to be given it (its own itimer would have to be the child's)
+      (return (- eNOSYS)))
     (let [files (.childFiles s)]
       (do
         (when [(values f ok) (assert flusher (.-Stdout s))] ok
@@ -445,7 +460,7 @@ descriptor's is the host's own (emu-signals-1224: the image had none).
         (when (!= exe path)
           (when [e (.startEnv s)] (!= e "")
             (set! envp (append (append (lit (slice string)) (spread envp)) e))))
-        (let [(values p err) (hostStart exe args (.-cwd s) envp files)] ; never Fd (F4: hostStart)
+        (let [(values p err) (hostStart exe args (.Dir s) envp files)] ; never Fd (F4: hostStart)
           (when (!= err nil)
             (return (eno err)))
           (let [c (addr (lit childProc :p p :pid (.-Pid p) :end (make (chan bool))))]
@@ -466,7 +481,7 @@ with no host file), for a child process's execve (RV9+: rv64i's and a64i's, emu'
 (go/const startSignals "ARBACE_CRT_SIGNALS")
 
 (go/method StartWith "StartWith gives the program, before it runs, the signals blocked and those ignored that it is started with: the variable that execve's startEnv
-wrote, two hexadecimal sets by number, bit n - 1, which leaves the environment here, before a runner hands it on (no argument, which could be
+wrote, two hexadecimal sets by number, bit n - 1, then ITIMER_REAL (RealTimer), which leaves the environment here, before a runner hands it on (no argument, which could be
 the program's own). One that startEnv did not write ends the run.
 " [^{:tag (* Sys)} s]
   (let [(values v ok) (os/LookupEnv startSignals)
@@ -474,31 +489,50 @@ the program's own). One that startEnv did not write ends the run.
     (when (not ok)
       (return))
     (os/Unsetenv startSignals)
-    (when [(values n err) (fmt/Sscanf v "%x,%x" (addr (.-mask s)) (addr ign))] (or (!= n 2) (!= err nil))
-      (fmt/Fprintf os/Stderr "crt: internal: %s=%q is not BLOCKED,IGNORED\n" startSignals v)
-      (os/Exit 70))
+    (let [(values sets timer _) (strings/Cut v ";")
+          (values n err) (fmt/Sscanf sets "%x,%x" (addr (.-mask s)) (addr ign))]
+      (when (and (== err nil) (!= timer ""))
+        (set! err (.StartTimer s timer)))
+      (when (or (!= n 2) (!= err nil))
+        (fmt/Fprintf os/Stderr "crt: internal: %s=%q is not BLOCKED,IGNORED;TIMER\n" startSignals v)
+        (os/Exit 70)))
     (for [i 1] (<= i 64) (inc! i)
       (when (!= (bit-and (>> ign (- i 1)) 1) 0)
         (aset (aget (.-actions s) i) 0 1)))))
 
-(go/method startEnv "startEnv is StartWith's variable for the program run again (Self): the signals the running process blocks and ignores, which an execve keeps;
+(go/method startEnv "startEnv is StartWith's variable for the program run again (Self): the signals the running process blocks and ignores and its ITIMER_REAL, which an execve keeps;
 empty when there are none. Another program starts with none blocked, Go having unblocked them: a named limit (crt-diff-1224).
 " ^string [^{:tag (* Sys)} s]
   (let [^uint64 ign 0]
     (for [i 1] (<= i 64) (inc! i)
       (when (== (aget (aget (.-actions s) i) 0) 1)
         (set! ign bit-or (<< (conv uint64 1) (- i 1)))))
-    (when (== (bit-or ign (.-mask s)) 0)
-      (return ""))
-    (fmt/Sprintf "%s=%x,%x" startSignals (.-mask s) ign)))
+    (let [timer (.RealTimer s)]
+      (when (and (== (bit-or ign (.-mask s)) 0) (== timer ""))
+        (return ""))
+      (fmt/Sprintf "%s=%x,%x;%s" startSignals (.-mask s) ign timer))))
 
-(go/method Dir "Dir is the program's working directory as the host names it (chdir's, fchdir's).\n" ^string [^{:tag (* Sys)} s]
-  (.-cwd s))
+(go/method Dir "Dir is the program's working directory as the host names it now (chdir's, fchdir's), for any process of the host's; empty while it is the
+host process's own.
+" ^string [^{:tag (* Sys)} s]
+  (when (== (.-cwdf s) nil)
+    (return (.-cwd s)))
+  (return (hostPlace (.-cwdf s))))
 
-(go/method resolveHost "resolveHost is path as the host sees it (relative to the program's directory).\n" ^string [^{:tag (* Sys)} s ^string path]
-  (when (or (strings/HasPrefix path "/") (== (.-cwd s) ""))
+(go/method resolveHost "resolveHost is path as any process of the host sees it (relative to the program's directory; a descriptor's name, fexecve's, its file's).\n" ^string [^{:tag (* Sys)} s ^string path]
+  (when (strings/HasPrefix path "/")
+    (when [(values n rest ok) (fdName path "fd")] (and ok (!= n ""))
+      (when [(values fd err) (strconv/Atoi n)] (== err nil)
+        (when [of (.get s fd)] (!= of nil)
+          (let [f (.hostFile s of)]
+            (when (== f nil)
+              (set! f (.-pf of)))
+            (when [p (hostPlace f)] (!= p "")
+              (return (+ p rest)))))))
     (return path))
-  (return (filepath/Join (.-cwd s) path)))
+  (when [d (.Dir s)] (!= d "")
+    (return (+ d "/" path)))
+  (return path))
 
 (go/method ready "ready is whether wait4 with options would take the child c now, not waiting: it has ended (its SIGCHLD then noted: end), or
 stopped or continued under WUNTRACED or WCONTINUED.
