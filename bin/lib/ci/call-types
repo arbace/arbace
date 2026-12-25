@@ -1,6 +1,7 @@
 #!/bin/bash
 # ci-call-types-1223 (doc/c/SPEC.md §12): the rows of test/c/call-types/rows.tsv, a C row by `bin/ci run` over its units, an IR row
-# by `bin/llvmi run`, each output held to NAME.out (gcc's or lli's) or, for a named limit, NAME.limit. Prints a line a row and a
+# by `bin/llvmi run`, a row of both by `bin/ci run` over its C units and its IR ones lowered to C (bin/llvmi lower), each output held
+# to NAME.out (gcc's or lli's) or, for a named limit, NAME.limit, or its error output to NAME.refused's line. Prints a line a row and a
 # total; status 1 when any row differs. Writes only under TMPDIR.
 set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -9,14 +10,24 @@ d=$root/test/c/call-types
 work=$(mktemp -d "${TMPDIR:-/tmp}/call-types.XXXXXX")
 n=0 bad=0
 while IFS=$'\t' read -r name std files; do
+  [ -z "${CI_CALL_TYPES_ONLY:-}" ] || [[ " $CI_CALL_TYPES_ONLY " == *" $name "* ]] || continue
   case $name in ''|'#'*) continue ;; esac
-  n=$((n + 1)); paths=(); for f in $files; do paths+=("$d/$f"); done
+  n=$((n + 1)); paths=(); for f in $files; do paths+=("$d/${f//,/,$d/}"); done # (IR modules with a comma between: llvmi's one program)
   case $files in
+    *.ll\ *|*\ *.ll)
+       : > "$work/$name.err"; cs=()
+       for f in $files; do
+         case $f in *.ll) (cd "$work" && "$root/bin/llvmi" lower "$d/$f" -o "$work/$name-${f%.ll}.c") >> "$work/$name.err" 2>&1; cs+=("$work/$name-${f%.ll}.c") ;; *) cs+=("$d/$f") ;; esac
+       done
+       (cd "$work" && "$root/bin/ci" run "${cs[@]}") > "$work/$name.got" 2>> "$work/$name.err" ;;
     *.ll) (cd "$work" && "$root/bin/llvmi" run "${paths[@]}") > "$work/$name.got" 2> "$work/$name.err" ;;
     *) opt=(); [ "$std" = - ] || opt=(--std "$std")
        (cd "$work" && "$root/bin/ci" run "${opt[@]}" "${paths[@]}") > "$work/$name.got" 2> "$work/$name.err" ;;
   esac
-  if cmp -s "$work/$name.got" "$d/$name.out"; then echo "pass $name"
+  if [ -f "$d/$name.refused" ]; then
+    if [ ! -s "$work/$name.got" ] && grep -qxF -f "$d/$name.refused" "$work/$name.err"; then echo "pass $name (refused)"
+    else bad=$((bad + 1)); echo "FAIL $name: not refused as $name.refused says: $(tail -1 "$work/$name.err" | cut -c1-160)"; fi
+  elif cmp -s "$work/$name.got" "$d/$name.out"; then echo "pass $name"
   elif [ -f "$d/$name.limit" ] && cmp -s "$work/$name.got" "$d/$name.limit"; then echo "limit $name"
   else bad=$((bad + 1)); echo "FAIL $name: got $(tr '\n' ' ' < "$work/$name.got" | cut -c1-120), want $(tr '\n' ' ' < "$d/$name.out")"; fi
 done < "$d/rows.tsv"

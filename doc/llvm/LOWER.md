@@ -121,9 +121,41 @@ set) and raised again after. An exception that leaves `main` calls `cx$uncaught`
 no handler is found: `__cxa_begin_catch` on it, then `std::terminate()` (libstdc++'s verbose handler: "terminate called
 after throwing an instance of 'T'", `what()`, `abort()`, status 134).
 
-What differs from the Itanium ABI, by design: there is no search phase, so an exception that no handler catches runs
-the cleanups of the frames it leaves before `std::terminate` (libstdc++ terminates first: the class
-`uncaught-cleanups` when a cleanup prints); native code that calls lowered code (musl's `qsort`, `pthread_once`, an
+**The search phase** (eh-search-1224; the user's decision of 2026-12-24, the design built as recommended, not ruled). The Itanium
+ABI unwinds in two phases: `_Unwind_RaiseException` first asks each frame whether it takes the exception, and returns to
+`__cxa_throw`, which terminates, when none does, before any cleanup has run. The frames of a lowered program cannot be walked,
+so each keeps what the search asks it: `cx$top`, thread-local, is a list of scopes, the innermost first, each in the frame of
+a function of C++'s personality that has a landing pad with a `catch` or a `filter`: the scope below it, and the table of the
+clauses active, or null. The tables are constants of the module (`cx$clauses.N`: {1, TYPE} a catch, null for every type; {2, 0}
+a filter and {3, TYPE} each of its types; {0, 0} the end). `arbace.cpp.lower/eh-scopes` writes them as IR's instructions, one
+pass for both roads (the lowering to C and `arbace.kernel.llvm.emit`):
+
+- the scope is linked at entry and unlinked before each return, before a `musttail` call, and at the returns the roads write
+  themselves while the flag is set (the function's option `:cx/above`);
+- a call that may unwind has its own landing pad's table active, stored before it only where the block's predecessors do not leave
+  it so: a loop in a `try` stores nothing in the loop;
+- after a `setjmp` (`setjmp-names`, called directly, by an `invoke` or through a file-scope pointer to one) the list is as the
+  function had it: a `longjmp` leaves the frames above it linked. C that calls `setjmp` and comes in through C's own front end has
+  no such line; no road links one with C++'s runtime.
+- the list's address is asked once a function. In compiled Go it is the thread's block plus an offset (`ci.TLSAt`; before, a closure
+  and a map a time, which `cx$pending` paid after every call too). Measured on a loaded host (ns an iteration, a call; a `try` round
+  the loop; a `try` in the function called): gcc -O2 the same with and without; Go 112, 106, 182 without the scopes, 107, 113, 257
+  with them, and 135, 137, 240 before both. So a call of a function that catches costs Go some 75 ns, its scope's stores.
+
+`_Unwind_RaiseException`, `_Unwind_Resume_or_Rethrow` and `__cxa_call_unexpected`'s own throw walk the list with
+`cx$catches`'s question (`cx$handled`); with no taker they return, as libgcc's do, and libsupc++ terminates at the throw. A
+`noexcept` function's landing pad is a `catch` of everything that calls `std::terminate`, so it is a taker, and the frames
+between it and the throw are left first, as under g++. The C library's callbacks start a list of their own where the layer has a
+trampoline: a thread by the thread-local, an `atexit` or `quick_exit` handler by `cx$top` set to null and back. A module of another
+personality (Rust's), or of none that links no C++ runtime, is as it was. Held by `test/core/kernel/llvm-rt-search.cpp` (23
+cases at clang's -O0 and -O2: rethrows, nested tries, a throw from a handler and from a destructor, inlined callees, coroutines, a
+thread, `atexit`, `longjmp`) and `llvm-rt-search-spec.cpp` (exception specifications), each against g++'s own lines.
+
+What differs from g++'s program still: in a `noexcept` function, the objects made inside a `try` none of whose handlers takes the
+exception are destroyed before `std::terminate`, as in clang's program (`try { D d; t (); } catch (char) { }`); g++'s destroys none of the
+function's own. The function's other objects neither compiler's program destroys, nor ours (our own generator's did until eh-search-1224:
+arbace.cpp.codegen's `live-cleanups`, test/cpp/codegen/noexcept-dead.cpp). The class is `uncaught-cleanups` when such a destructor
+prints. A program links C++'s runtime or Rust's, so no exception crosses from one's frames to the other's; native code that calls lowered code (musl's `qsort`, `pthread_once`, an
 `atexit` handler) does not test the flag, so an exception thrown through a native frame returns into it as if nothing were
 thrown (the class `native-callback-throw`; the C library is native until C5's musl as C forms). Two native frames are
 not such frames. Musl's thread start (CP120 (b)): the lowering renames the lowered code's `pthread_create` to the layer's
@@ -147,7 +179,7 @@ Every file of `bin/cppi lower-check` that does not pass is in a class of `test/c
 
 | class | what |
 |---|---|
-| `uncaught-cleanups` | an uncaught exception runs cleanups that print before `std::terminate` (§8; what a search phase would take: doc/core/BACKEND-PILOT.md §34.9) |
+| `uncaught-cleanups` | a `noexcept` function's own cleanups that print, inside a `try` whose handlers do not take the exception, run before `std::terminate`, as in clang's program (§8) |
 | `native-callback-throw` | an exception thrown through a native frame of the C library (§8) |
 | a refusal's class (`inline-asm`, `vector`, `intrinsic`, `coroutine`, `datalayout`, `metadata`, `callbr`, `windows-eh`, ...) | the lowering refuses the construct |
 

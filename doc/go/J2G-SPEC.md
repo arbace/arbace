@@ -1378,7 +1378,9 @@ methods and each call dispatches by Java's rule. RTA reaches, for an instantiate
 package-private implementations above its own that it does not override (`reach/pp-hidden`). A
 family j2g cannot rename stays the error: one holding an interface's method or a jrt class's
 (their Go names are fixed), or a declaration that overrides both sides (`p.T extends q.S extends
-p.A`, T's method overriding A's package-private one and S's public one). A world without a pair,
+p.A`, T's method overriding A's package-private one and S's public one). A class between them that makes the method public
+in its own package opens it: a subclass's in any package overrides both, one family, no pair and no error
+(java-interp-private-1225; refused before). A world without a pair,
 the shipped program's, names everything as before. **As built (2026-12-06, the Ghidra demo's G4: gson's
 `JsonTreeReader.locationString`, private, over `JsonReader`'s package-private one)**: a private instance
 method of a subclass in another package is a pair's other side too: it overrides nothing, and Java allows it
@@ -1586,7 +1588,7 @@ j2g's output has no Go type parameters (jrt's helpers may).
 - **A class is a struct.** Its first field embeds the superclass's struct (`jrt.Object` at the
   root), followed by its own instance fields in declaration order: `(struct APersistentVector
   ^int32 F_cnt ...)`. Superclass fields are reached through Go's promotion (`t.F_hash` for a
-  field of `ASeq` in a subclass) or, when a subclass hides them, through the embedded struct
+  field of `ASeq` in a subclass) or, when a subclass hides them, its `this$0` or `val$x` too, through the embedded struct
   (`(.-F_x (.-B t))`).
 - **The header** is `jrt.Object`, one 64-bit word holding the identity hash and the lock state
   (§5.8, §8.1). It also makes every object non-empty: Go may give distinct zero-size variables

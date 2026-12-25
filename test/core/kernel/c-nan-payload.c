@@ -1,11 +1,10 @@
 /* A NaN by its payload, in a function's body and in an initializer (c-real-1223; asked for op-fcv-1223's c-snan-conv.c):
    __builtin_nans and __builtin_nan of a string, of float, double and long double, each its exact bits; at one type copied, passed
-   and returned with them, negated by the sign alone, compared and classified as constants, no flag raised. c2r refused each by
-   name (core.builtin, "of a payload"); cgo's plain functions lost the payload in silence (qd, qf, ql). A signaling constant
+   and returned with them, negated by the sign alone, compared and classified as constants (the flags they
+   leave: test/core/fpflags, whose functions cgo and c2r refuse by name). c2r refused each by name (core.builtin, "of a payload"); cgo's plain functions lost the payload in silence (qd, qf, ql). A signaling constant
    converted is op-fcv-1223's. A program of bin/core-kernel cgo-sample and c2r-sample, the fault nan-payload of each breaks it.
    gcc 15.2.0, -O0 and -O2: the lines below.
    c2r-run: equal */
-#include <fenv.h>
 #include <stdio.h>
 #include <string.h>
 static unsigned long bd (double d) { unsigned long u; memcpy (&u, &d, 8); return u; }
@@ -21,7 +20,6 @@ static long double ql (void) { return __builtin_nanl ("0x1234"); }
 static double pick (int c) { return c ? __builtin_nans ("0xabc") : 2.0; }
 
 int main (void) {
-  feclearexcept (FE_ALL_EXCEPT);
   double d = __builtin_nans ("0x1234"), e = __builtin_nan ("0x8000000000000"), g = __builtin_nans ("0x4000000000000");
   float f = __builtin_nansf ("0x1234"), h = __builtin_nanf ("255"), k; k = f;
   printf ("%lx %lx %lx %x %x %x\n", bd (d), bd (e), bd (g), bf (&f), bf (&h), bf (&k));
@@ -37,6 +35,5 @@ int main (void) {
   printf ("%d %d %d %d\n", d != d, __builtin_isnan (__builtin_nans ("1")), __builtin_nan ("1") == 1.0, __builtin_nans ("3") < 1.0);
   printf ("%d %d %d %d %d\n", !!__builtin_signbit (-__builtin_nans ("3")), __builtin_isinf (__builtin_nansf ("1")), __builtin_isless (1.0, __builtin_nans ("1")),
           __builtin_isunordered (__builtin_nans ("1"), 2.0), __builtin_nans ("1") != __builtin_nans ("1"));
-  printf ("%d\n", fetestexcept (FE_INVALID) != 0);
   return 0;
 }

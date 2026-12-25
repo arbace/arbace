@@ -6,6 +6,8 @@
 ; with the same layer as a unit of its own); each run's status 0, its error output empty and its output its header's lines.
 ; The base (e5d00a606) refuses it (direct/intrinsic: llvm.eh.typeid.for, met before any personality).
 ; Its control: DIRECT_EH_MUTANT=filter-admits (a filter that never rejects).
+; f2's exception, which its filter admits and its cleanup only passes by, has its handler in main: with none the search phase finds
+; no taker and __cxa_throw terminates (eh-search-1224; libgcc's unwinder and libstdc++'s personality too: eh-search-fix-1225).
 ;   f-reject: filter(<0) (value 1)
 ;   f-admit2-cleanup: cleanup(0) (value 2)
 ;   f-admit-catch: type A (value 3)
@@ -252,7 +254,8 @@ lp:
 define i32 @main() personality ptr @__gxx_personality_v0 {
 entry:
   call void @f1()
-  call void @f2()
+  invoke void @f2() to label %f2ok unwind label %bad
+f2ok:
   call void @f3()
   call void @f4()
   call void @f5()
@@ -265,6 +268,10 @@ lp:
   %x = extractvalue { ptr, i32 } %p, 0
   %v = call i32 @valof(ptr %x)
   %r = call i32 (ptr, ...) @printf(ptr @.c6, ptr @.n6, i32 %v)
+  br label %done
+bad:
+  %pbad = landingpad { ptr, i32 } catch ptr null
+  %wbad = call i32 @puts(ptr @.wrong)
   br label %done
 done:
   %a = call i32 @puts(ptr @.after)

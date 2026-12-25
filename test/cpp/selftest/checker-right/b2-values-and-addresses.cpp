@@ -1,0 +1,1 @@
+enum E { x, y }; int a, b; template <auto V> int v = 0; template <> int v<x> = 1; template <> int v<y> = 2; template <> int v<&a> = 3; template <> int v<&b> = 4; template <char C> int c() { return 0; } template <> int c<41>() { return 1; } template <> int c<42>() { return 2; } int main() { return v<x> + v<y> + v<&a> + v<&b> + c<41>() + c<42>() - 13; }

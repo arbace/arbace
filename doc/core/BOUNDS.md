@@ -55,6 +55,7 @@ corpus on host A with both sides timed, except where §2 says so.
 | K3 | a kernel file to Rust | 29 s (ctype) to 15 min (vsprintf) | 6.2 GiB (printk) | none | 2026-12-22, load 25 to 30 | the report k3-boot-1222 |
 | CR4b | 123 stratified C tests to Go, judged | 952 s, 2 jobs | not measured | cf2g: not measured | V, 2026-12-16 | §14.10 |
 | CR4b | `cgo-sample --controls`, 31 programs | 618 s | 3.2 GB | cf2g: not measured | V, 2026-12-16 | §14.10 |
+| CR4b | C's `layouts-random.c` to Go: 174 functions, 544 members stored and hashed | 628, 455 and 460 s in three parts, each run ci's; whole, not done at 20 min; linear: about 3 s a member above 50 s a program | 4.9 GiB (limit 5) | cf2g: not measured | A, 2026-12-25 | the report cgo-vla-arg-1225 |
 | CR5, composed | 549 LLVM modules | about 2.5 h, 2 threads | 4.3 GB | llvmi ran beside it, not timed apart | V, 2026-12-16 | §13.8 |
 | CR5, runtimes | 28 programs native, with C++'s and Rust's libraries made (143 s and 279 s of it) | 1,593 s, 3 workers | 14.0 GB | the C path: not measured on the same input | 2026-12-23 | P §34.4 |
 | CR6, encoding | 11,802 files' forms, 126.6 MB of text | decode 72.6 s, encode 190.2 s | 1.86 GB | the text's reader: 67.6 s. **1.07 times**; the bytes 91.3% | V, 2026-12-17 | §16.12 |

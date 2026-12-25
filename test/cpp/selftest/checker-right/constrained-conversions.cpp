@@ -1,0 +1,1 @@
+template <class T> concept Bg = sizeof(T) > 1; template <class T> concept Sm = sizeof(T) < 2; template <class T> struct Out { operator int() requires Bg<T> { return 1; } operator int() { return 2; } }; int main() { Out<int> o; Out<char> c; int a = o; return a + (int)c + (o + 1); }

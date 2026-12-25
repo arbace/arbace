@@ -1,0 +1,2 @@
+// cpp-right-1225: a literal operator template named with its argument written, operator""_r<"ab">()
+extern "C" int printf(const char*,...); using size_t=decltype(sizeof 0);template<int N>struct F{char s[N];constexpr F(const char(&a)[N]){for(int i=0;i<N;++i)s[i]=a[i];}static constexpr int n=N;};template<F S>requires(S.n==3)constexpr int operator""_r(){return 33;}template<F S>constexpr int operator""_r(){return 1;}namespace a{template<F S>int operator""_u(){return printf("%s;",S.s);}} int main(){printf("%d\n",operator""_r<"ab">());}

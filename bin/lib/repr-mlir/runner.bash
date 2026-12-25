@@ -21,7 +21,8 @@ runner_work=$root/.tmp/mlir-runner
 # runner_ci WORKDIR OUT: the prepared run in WORKDIR (run.c, utils.c, jit.c) run by ci: OUT.out, OUT.err, OUT.code
 runner_ci() {
   local d=$1 o=$2 rc=0
-  timeout "${RUNNER_TIMEOUT:-300}" "$root/bin/ci" run "$d/run.c" "$d/utils.c" "$d/jit.c" > "$o.out" 2> "$o.err" || rc=$?
+  # (unbound, as the JIT links: c-words-1224's bin/ci run binds the link's rule of an unresolved name, CI_RUN_LINK_ID)
+  CI_RUN_LINK_ID= timeout "${RUNNER_TIMEOUT:-300}" "$root/bin/ci" run "$d/run.c" "$d/utils.c" "$d/jit.c" > "$o.out" 2> "$o.err" || rc=$?
   echo "$rc" > "$o.code"
 }
 
@@ -105,7 +106,7 @@ case ${1:-} in
            obj=$(cat "$d/object"); case $obj in /*) ;; *) obj=$caller/$obj ;; esac
            runner_object "$d" "$obj" || { rm -rf "$d"; exit 1; }
          fi
-         "$root/bin/ci" run "$d/run.c" "$d/utils.c" "$d/jit.c" || rc=$? ;;
+         CI_RUN_LINK_ID= "$root/bin/ci" run "$d/run.c" "$d/utils.c" "$d/jit.c" || rc=$? ;;
       4) cat "$d/result.out"; cat "$d/result.err" >&2; rc=$(cat "$d/result.code") ;;
     esac
     rm -rf "$d"; exit "$rc"

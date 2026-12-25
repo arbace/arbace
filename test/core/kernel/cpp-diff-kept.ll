@@ -1,4 +1,4 @@
-; test/cpp/codegen/core-kept.cpp, forms 55d317f44ef7ff954cd380f8cc25c9abf4fdede9883caa4e785bfadddb1be7f1
+; test/cpp/codegen/core-kept.cpp, forms 0f7cf30d0ae112066240f40310cf98586494c877c93276239014df5d044fbdeb
 source_filename = "core-kept.cpp"
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-alpine-linux-musl"
@@ -19,8 +19,8 @@ entry:
   %t95 = alloca i8, align 1
   %t3 = icmp ne i32 1, 0
   %t4 = zext i1 %t3 to i8
-  store i8 %t4, ptr %t2, align 1
-  %t6 = load i8, ptr %t2, align 1
+  store volatile i8 %t4, ptr %t2, align 1
+  %t6 = load volatile i8, ptr %t2, align 1
   %t7 = trunc i8 %t6 to i1
   %t8 = zext i1 %t7 to i8
   store i8 %t8, ptr %t5, align 1
@@ -134,7 +134,7 @@ cond.false97:
 
 cond.end98:
   %t101 = phi ptr [ %t5, %cond.true96 ], [ %t2, %cond.false97 ]
-  %t102 = load i8, ptr %t101, align 1
+  %t102 = load volatile i8, ptr %t101, align 1
   %t103 = trunc i8 %t102 to i1
   %t104 = zext i1 %t103 to i8
   store i8 %t104, ptr %t95, align 1
@@ -1219,11 +1219,11 @@ entry:
   %t1 = alloca i32, align 4
   %t3 = alloca [4 x i8], align 4
   %t5 = alloca [4 x i8], align 4
-  %t2 = call i32 @_ZN3pk91fIJEEEiDpT_()
+  %t2 = call i32 @_ZN3pk9L1fIJEEEiDpT_()
   call void @_ZN3pk91CC2Ei(ptr %t3, i32 2)
-  %t4 = call i32 @_ZN3pk91fIJiNS_1CEEEEiDpT_(i32 1, ptr %t3)
+  %t4 = call i32 @_ZN3pk9L1fIJiNS_1CEEEEiDpT_(i32 1, ptr %t3)
   call void @_ZN3pk91CC2Ei(ptr %t5, i32 5)
-  %t6 = call i32 @_ZN3pk91fIJiiNS_1CEEEEiDpT_(i32 3, i32 4, ptr %t5)
+  %t6 = call i32 @_ZN3pk9L1fIJiiNS_1CEEEEiDpT_(i32 3, i32 4, ptr %t5)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.1, i32 %t2, i32 %t4, i32 %t6)
   store i32 0, ptr %t1, align 4
   br label %return
@@ -1233,7 +1233,7 @@ return:
   ret i32 %t7
 }
 
-define internal i32 @_ZN3pk91fIJEEEiDpT_() {
+define internal i32 @_ZN3pk9L1fIJEEEiDpT_() {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca [1 x i8], align 1
@@ -1242,23 +1242,23 @@ entry:
   %t5 = alloca [1 x i8], align 1
   %t6 = alloca [4 x i8], align 4
   %t18 = alloca [1 x i8], align 1
-  call void @llvm.memcpy.p0.p0.i64(ptr %t2, ptr @__const._ZN3pk91fIJEEEiDpT_.l, i64 1, i1 false)
-  call void @llvm.memcpy.p0.p0.i64(ptr %t3, ptr @__const._ZN3pk91fIJEEEiDpT_.r, i64 1, i1 false)
-  call void @llvm.memcpy.p0.p0.i64(ptr %t4, ptr @__const._ZN3pk91fIJEEEiDpT_.a, i64 1, i1 false)
-  call void @llvm.memcpy.p0.p0.i64(ptr %t5, ptr @__const._ZN3pk91fIJEEEiDpT_.s, i64 1, i1 false)
-  call void @llvm.memcpy.p0.p0.i64(ptr %t6, ptr @__const._ZN3pk91fIJEEEiDpT_.h, i64 4, i1 false)
-  %t7 = call i32 @_ZZN3pk91fIJEEEiDpT_ENK3$_0clEi(ptr %t2, i32 1)
+  call void @llvm.memcpy.p0.p0.i64(ptr %t2, ptr @__const._ZN3pk9L1fIJEEEiDpT_.l, i64 1, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %t3, ptr @__const._ZN3pk9L1fIJEEEiDpT_.r, i64 1, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %t4, ptr @__const._ZN3pk9L1fIJEEEiDpT_.a, i64 1, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %t5, ptr @__const._ZN3pk9L1fIJEEEiDpT_.s, i64 1, i1 false)
+  call void @llvm.memcpy.p0.p0.i64(ptr %t6, ptr @__const._ZN3pk9L1fIJEEEiDpT_.h, i64 4, i1 false)
+  %t7 = call i32 @_ZZN3pk9L1fIJEEEiDpT_ENK3$_0clEi(ptr %t2, i32 1)
   %t8 = mul nsw i32 %t7, 1000
-  %t9 = call i32 @_ZZN3pk91fIJEEEiDpT_ENK3$_1clEv(ptr %t3)
+  %t9 = call i32 @_ZZN3pk9L1fIJEEEiDpT_ENK3$_1clEv(ptr %t3)
   %t10 = mul nsw i32 %t9, 100
   %t11 = add nsw i32 %t8, %t10
-  %t12 = call i32 @_ZZN3pk91fIJEEEiDpT_ENK3$_2clEv(ptr %t4)
+  %t12 = call i32 @_ZZN3pk9L1fIJEEEiDpT_ENK3$_2clEv(ptr %t4)
   %t13 = mul nsw i32 %t12, 10
   %t14 = add nsw i32 %t11, %t13
   %t15 = sext i32 %t14 to i64
-  %t16 = call i64 @_ZZN3pk91fIJEEEiDpT_EN3$_3clEv(ptr %t5)
+  %t16 = call i64 @_ZZN3pk9L1fIJEEEiDpT_EN3$_3clEv(ptr %t5)
   %t17 = add i64 %t15, %t16
-  %t19 = call i32 @_ZZN3pk91fIJEEEiDpT_ENK3$_4clIZNS0_IJEEEiS2_E3$_5EEDaS1_(ptr %t6)
+  %t19 = call i32 @_ZZN3pk9L1fIJEEEiDpT_ENK3$_4clIZNS0_IJEEEiS2_E3$_5EEDaS1_(ptr %t6)
   %t20 = sext i32 %t19 to i64
   %t21 = add i64 %t17, %t20
   %t22 = trunc i64 %t21 to i32
@@ -1270,7 +1270,7 @@ return:
   ret i32 %t23
 }
 
-define internal i32 @_ZN3pk91fIJiNS_1CEEEEiDpT_(i32 %a0, ptr %a1) {
+define internal i32 @_ZN3pk9L1fIJiNS_1CEEEEiDpT_(i32 %a0, ptr %a1) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -1302,18 +1302,18 @@ entry:
   store i32 %t16, ptr %t15, align 4
   %t17 = getelementptr inbounds i8, ptr %t14, i64 8
   call void @_ZN3pk91CC2ERKS0_(ptr %t17, ptr %a1)
-  %t18 = call i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_0clEi(ptr %t3, i32 1)
+  %t18 = call i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_0clEi(ptr %t3, i32 1)
   %t19 = mul nsw i32 %t18, 1000
-  %t20 = call i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_1clEv(ptr %t6)
+  %t20 = call i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_1clEv(ptr %t6)
   %t21 = mul nsw i32 %t20, 100
   %t22 = add nsw i32 %t19, %t21
-  %t23 = call i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_2clEv(ptr %t8)
+  %t23 = call i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_2clEv(ptr %t8)
   %t24 = mul nsw i32 %t23, 10
   %t25 = add nsw i32 %t22, %t24
   %t26 = sext i32 %t25 to i64
-  %t27 = call i64 @_ZZN3pk91fIJiNS_1CEEEEiDpT_EN3$_3clEv(ptr %t11)
+  %t27 = call i64 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_EN3$_3clEv(ptr %t11)
   %t28 = add i64 %t26, %t27
-  %t30 = call i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_4clIZNS0_IJiS1_EEEiS3_E3$_5EEDaS2_(ptr %t14)
+  %t30 = call i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_4clIZNS0_IJiS1_EEEiS3_E3$_5EEDaS2_(ptr %t14)
   %t31 = sext i32 %t30 to i64
   %t32 = add i64 %t28, %t31
   %t33 = trunc i64 %t32 to i32
@@ -1340,7 +1340,7 @@ return:
   ret void
 }
 
-define internal i32 @_ZN3pk91fIJiiNS_1CEEEEiDpT_(i32 %a0, i32 %a1, ptr %a2) {
+define internal i32 @_ZN3pk9L1fIJiiNS_1CEEEEiDpT_(i32 %a0, i32 %a1, ptr %a2) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -1388,18 +1388,18 @@ entry:
   store i32 %t26, ptr %t25, align 4
   %t27 = getelementptr inbounds i8, ptr %t22, i64 12
   call void @_ZN3pk91CC2ERKS0_(ptr %t27, ptr %a2)
-  %t28 = call i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_0clEi(ptr %t4, i32 1)
+  %t28 = call i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_0clEi(ptr %t4, i32 1)
   %t29 = mul nsw i32 %t28, 1000
-  %t30 = call i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_1clEv(ptr %t9)
+  %t30 = call i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_1clEv(ptr %t9)
   %t31 = mul nsw i32 %t30, 100
   %t32 = add nsw i32 %t29, %t31
-  %t33 = call i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_2clEv(ptr %t12)
+  %t33 = call i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_2clEv(ptr %t12)
   %t34 = mul nsw i32 %t33, 10
   %t35 = add nsw i32 %t32, %t34
   %t36 = sext i32 %t35 to i64
-  %t37 = call i64 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_EN3$_3clEv(ptr %t17)
+  %t37 = call i64 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_EN3$_3clEv(ptr %t17)
   %t38 = add i64 %t36, %t37
-  %t40 = call i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_4clIZNS0_IJiiS1_EEEiS3_E3$_5EEDaS2_(ptr %t22)
+  %t40 = call i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_4clIZNS0_IJiiS1_EEEiS3_E3$_5EEDaS2_(ptr %t22)
   %t41 = sext i32 %t40 to i64
   %t42 = add i64 %t38, %t41
   %t43 = trunc i64 %t42 to i32
@@ -1460,9 +1460,9 @@ entry:
   %t37 = alloca [16 x i8], align 8
   %t39 = alloca [16 x i8], align 8
   %t42 = alloca [16 x i8], align 8
-  store ptr @_ZN3va21fEiiiiiiiNS_1FENS_1GENS_1MENS_1LEd, ptr %t2, align 8
-  store ptr @_ZN3va21kEdddddddddNS_1LENS_1FENS_1MEi, ptr %t3, align 8
-  %t4 = load ptr, ptr %t2, align 8
+  store volatile ptr @_ZN3va2L1fEiiiiiiiNS_1FENS_1GENS_1MENS_1LEd, ptr %t2, align 8
+  store volatile ptr @_ZN3va2L1kEdddddddddNS_1LENS_1FENS_1MEi, ptr %t3, align 8
+  %t4 = load volatile ptr, ptr %t2, align 8
   store double 0x3FF8000000000000, ptr %t5, align 8
   %t6 = getelementptr inbounds i8, ptr %t5, i64 8
   store double 0x4004000000000000, ptr %t6, align 8
@@ -1485,7 +1485,7 @@ entry:
   call void @llvm.memcpy.p0.p0.i64(ptr %t20, ptr %t7, i64 8, i1 false)
   %t21 = load double, ptr %t20, align 8
   %t22 = call double %t4(i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, double %t17, double %t19, double %t21, ptr byval([16 x i8]) align 8 %t9, ptr byval([16 x i8]) align 8 %t12, double 0x4023000000000000)
-  %t23 = load ptr, ptr %t3, align 8
+  %t23 = load volatile ptr, ptr %t3, align 8
   %t24 = sitofp i32 1 to double
   %t25 = sitofp i32 2 to double
   %t26 = sitofp i32 3 to double
@@ -1521,7 +1521,7 @@ return:
   ret i32 %t47
 }
 
-define internal double @_ZN3va21fEiiiiiiiNS_1FENS_1GENS_1MENS_1LEd(i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %a4, i32 %a5, i32 %a6, double %a7, double %a8, double %a9, ptr byval([16 x i8]) align 8 %a10, ptr byval([16 x i8]) align 8 %a11, double %a12) {
+define internal double @_ZN3va2L1fEiiiiiiiNS_1FENS_1GENS_1MENS_1LEd(i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %a4, i32 %a5, i32 %a6, double %a7, double %a8, double %a9, ptr byval([16 x i8]) align 8 %a10, ptr byval([16 x i8]) align 8 %a11, double %a12) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -1605,7 +1605,7 @@ return:
   ret double %t62
 }
 
-define internal double @_ZN3va21kEdddddddddNS_1LENS_1FENS_1MEi(double %a0, double %a1, double %a2, double %a3, double %a4, double %a5, double %a6, double %a7, double %a8, i64 %a9, i64 %a10, ptr byval([16 x i8]) align 8 %a11, ptr byval([16 x i8]) align 8 %a12, i32 %a13) {
+define internal double @_ZN3va2L1kEdddddddddNS_1LENS_1FENS_1MEi(double %a0, double %a1, double %a2, double %a3, double %a4, double %a5, double %a6, double %a7, double %a8, i64 %a9, i64 %a10, ptr byval([16 x i8]) align 8 %a11, ptr byval([16 x i8]) align 8 %a12, i32 %a13) {
 entry:
   %t1 = alloca double, align 8
   %t2 = alloca double, align 8
@@ -1969,9 +1969,9 @@ return:
 define i32 @_ZN3cm23runEv() {
 entry:
   %t1 = alloca i32, align 4
-  %t2 = call i32 @_ZN3cm22foIJiiiEEEiDpT_(i32 1, i32 2, i32 3)
-  %t3 = call i32 @_ZN3cm23fo2IJiiiEEEiDpT_(i32 1, i32 2, i32 3)
-  %t4 = call i32 @_ZN3cm22c2IiiEEiT_T0_(i32 1, i32 2)
+  %t2 = call i32 @_ZN3cm2L2foIJiiiEEEiDpT_(i32 1, i32 2, i32 3)
+  %t3 = call i32 @_ZN3cm2L3fo2IJiiiEEEiDpT_(i32 1, i32 2, i32 3)
+  %t4 = call i32 @_ZN3cm2L2c2IiiEEiT_T0_(i32 1, i32 2)
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.1, i32 %t2, i32 %t3, i32 %t4)
   store i32 0, ptr %t1, align 4
   br label %return
@@ -1981,7 +1981,7 @@ return:
   ret i32 %t5
 }
 
-define internal i32 @_ZN3cm22foIJiiiEEEiDpT_(i32 %a0, i32 %a1, i32 %a2) {
+define internal i32 @_ZN3cm2L2foIJiiiEEEiDpT_(i32 %a0, i32 %a1, i32 %a2) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -1995,7 +1995,7 @@ entry:
   %t6 = load i32, ptr %t5, align 4
   %t7 = mul nsw i32 %t6, 3
   %t8 = load i32, ptr %t1, align 4
-  %t9 = call i32 @_ZN3cm22v1IiEEiT_(i32 %t8)
+  %t9 = call i32 @_ZN3cm2L2v1IiEEiT_(i32 %t8)
   %t10 = add nsw i32 %t7, %t9
   %t11 = and i32 %t10, 4095
   store i32 %t11, ptr %t5, align 4
@@ -2003,7 +2003,7 @@ entry:
   %t13 = load i32, ptr %t5, align 4
   %t14 = mul nsw i32 %t13, 3
   %t15 = load i32, ptr %t2, align 4
-  %t16 = call i32 @_ZN3cm22v1IiEEiT_(i32 %t15)
+  %t16 = call i32 @_ZN3cm2L2v1IiEEiT_(i32 %t15)
   %t17 = add nsw i32 %t14, %t16
   %t18 = and i32 %t17, 4095
   store i32 %t18, ptr %t5, align 4
@@ -2011,7 +2011,7 @@ entry:
   %t20 = load i32, ptr %t5, align 4
   %t21 = mul nsw i32 %t20, 3
   %t22 = load i32, ptr %t3, align 4
-  %t23 = call i32 @_ZN3cm22v1IiEEiT_(i32 %t22)
+  %t23 = call i32 @_ZN3cm2L2v1IiEEiT_(i32 %t22)
   %t24 = add nsw i32 %t21, %t23
   %t25 = and i32 %t24, 4095
   store i32 %t25, ptr %t5, align 4
@@ -2054,7 +2054,7 @@ return:
   ret i32 %t49
 }
 
-define internal i32 @_ZN3cm23fo2IJiiiEEEiDpT_(i32 %a0, i32 %a1, i32 %a2) {
+define internal i32 @_ZN3cm2L3fo2IJiiiEEEiDpT_(i32 %a0, i32 %a1, i32 %a2) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -2091,7 +2091,7 @@ return:
   ret i32 %t21
 }
 
-define internal i32 @_ZN3cm22c2IiiEEiT_T0_(i32 %a0, i32 %a1) {
+define internal i32 @_ZN3cm2L2c2IiiEEiT_T0_(i32 %a0, i32 %a1) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -2179,11 +2179,11 @@ entry:
   %t31 = alloca i32, align 4
   %t49 = alloca double, align 8
   %t3 = sitofp i32 5 to float
-  store float %t3, ptr %t2, align 4
+  store volatile float %t3, ptr %t2, align 4
   %t5 = sub nsw i32 0, 8
-  store i32 %t5, ptr %t4, align 4
-  %t7 = load float, ptr %t2, align 4
-  %t8 = load i32, ptr %t4, align 4
+  store volatile i32 %t5, ptr %t4, align 4
+  %t7 = load volatile float, ptr %t2, align 4
+  %t8 = load volatile i32, ptr %t4, align 4
   %t9 = uitofp i32 %t8 to float
   %t10 = fmul float %t7, %t9
   store float %t10, ptr %t6, align 4
@@ -3204,7 +3204,7 @@ return:
 define i32 @_ZN3se33runEv() {
 entry:
   %t1 = alloca i32, align 4
-  call void @_ZN3se33runIiNS_1OEEEvT_(i32 3)
+  call void @_ZN3se3L3runIiNS_1OEEEvT_(i32 3)
   store i32 0, ptr %t1, align 4
   br label %return
 
@@ -3213,7 +3213,7 @@ return:
   ret i32 %t2
 }
 
-define internal void @_ZN3se33runIiNS_1OEEEvT_(i32 %a0) {
+define internal void @_ZN3se3L3runIiNS_1OEEEvT_(i32 %a0) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -5180,7 +5180,7 @@ entry:
   %t26 = call i32 @_ZN3bd53runEv()
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.44)
   %t27 = call i32 @_ZN3nn13runEv()
-  store i64 -3750763034362895579, ptr %t28, align 8
+  store volatile i64 -3750763034362895579, ptr %t28, align 8
   store i32 0, ptr %t29, align 4
   br label %for.cond30
 
@@ -5190,12 +5190,12 @@ for.cond30:
   br i1 %t35, label %for.body31, label %for.end33
 
 for.body31:
-  %t36 = load i64, ptr %t28, align 8
+  %t36 = load volatile i64, ptr %t28, align 8
   %t37 = load i32, ptr %t29, align 4
   %t38 = zext i32 %t37 to i64
   %t39 = xor i64 %t36, %t38
   %t40 = mul i64 %t39, 1099511628211
-  store i64 %t40, ptr %t28, align 8
+  store volatile i64 %t40, ptr %t28, align 8
   br label %for.inc32
 
 for.inc32:
@@ -5205,7 +5205,7 @@ for.inc32:
   br label %for.cond30
 
 for.end33:
-  %t43 = load i64, ptr %t28, align 8
+  %t43 = load volatile i64, ptr %t28, align 8
   call void (ptr, ...) @_ZL3outPKcz(ptr @.str.45, i64 %t43)
   br label %return
 
@@ -5349,12 +5349,12 @@ return:
   ret void
 }
 
-@__const._ZN3pk91fIJEEEiDpT_.l = private unnamed_addr constant <{ [1 x i8] }> <{ [1 x i8] zeroinitializer }>, align 1
-@__const._ZN3pk91fIJEEEiDpT_.r = private unnamed_addr constant <{ [1 x i8] }> <{ [1 x i8] zeroinitializer }>, align 1
-@__const._ZN3pk91fIJEEEiDpT_.a = private unnamed_addr constant <{ [1 x i8] }> <{ [1 x i8] zeroinitializer }>, align 1
-@__const._ZN3pk91fIJEEEiDpT_.s = private unnamed_addr constant <{ [1 x i8] }> <{ [1 x i8] zeroinitializer }>, align 1
-@__const._ZN3pk91fIJEEEiDpT_.h = private unnamed_addr constant <{ i32 }> <{ i32 3 }>, align 4
-define internal i32 @_ZZN3pk91fIJEEEiDpT_ENK3$_0clEi(ptr %a0, i32 %a1) {
+@__const._ZN3pk9L1fIJEEEiDpT_.l = private unnamed_addr constant <{ [1 x i8] }> <{ [1 x i8] zeroinitializer }>, align 1
+@__const._ZN3pk9L1fIJEEEiDpT_.r = private unnamed_addr constant <{ [1 x i8] }> <{ [1 x i8] zeroinitializer }>, align 1
+@__const._ZN3pk9L1fIJEEEiDpT_.a = private unnamed_addr constant <{ [1 x i8] }> <{ [1 x i8] zeroinitializer }>, align 1
+@__const._ZN3pk9L1fIJEEEiDpT_.s = private unnamed_addr constant <{ [1 x i8] }> <{ [1 x i8] zeroinitializer }>, align 1
+@__const._ZN3pk9L1fIJEEEiDpT_.h = private unnamed_addr constant <{ i32 }> <{ i32 3 }>, align 4
+define internal i32 @_ZZN3pk9L1fIJEEEiDpT_ENK3$_0clEi(ptr %a0, i32 %a1) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5371,7 +5371,7 @@ return:
   ret i32 %t6
 }
 
-define internal i32 @_ZZN3pk91fIJEEEiDpT_ENK3$_1clEv(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJEEEiDpT_ENK3$_1clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5385,7 +5385,7 @@ return:
   ret i32 %t4
 }
 
-define internal i32 @_ZZN3pk91fIJEEEiDpT_ENK3$_2clEv(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJEEEiDpT_ENK3$_2clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5399,7 +5399,7 @@ return:
   ret i32 %t4
 }
 
-define internal i64 @_ZZN3pk91fIJEEEiDpT_EN3$_3clEv(ptr %a0) {
+define internal i64 @_ZZN3pk9L1fIJEEEiDpT_EN3$_3clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i64, align 8
@@ -5414,7 +5414,7 @@ return:
   ret i64 %t5
 }
 
-define internal i32 @_ZZN3pk91fIJEEEiDpT_ENK3$_4clIZNS0_IJEEEiS2_E3$_5EEDaS1_(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJEEEiDpT_ENK3$_4clIZNS0_IJEEEiS2_E3$_5EEDaS1_(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca [1 x i8], align 1
@@ -5448,7 +5448,7 @@ return:
   ret void
 }
 
-define internal i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_0clEi(ptr %a0, i32 %a1) {
+define internal i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_0clEi(ptr %a0, i32 %a1) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5459,11 +5459,11 @@ entry:
   %t5 = load i32, ptr %t2, align 4
   %t6 = load ptr, ptr %t1, align 8
   %t7 = load i32, ptr %t6, align 4
-  %t8 = call i32 @_ZN3pk93valEi(i32 %t7)
+  %t8 = call i32 @_ZN3pk9L3valEi(i32 %t7)
   %t9 = add nsw i32 %t5, %t8
   %t10 = load ptr, ptr %t1, align 8
   %t11 = getelementptr inbounds i8, ptr %t10, i64 4
-  %t12 = call i32 @_ZN3pk93valERKNS_1CE(ptr %t11)
+  %t12 = call i32 @_ZN3pk9L3valERKNS_1CE(ptr %t11)
   %t13 = add nsw i32 %t9, %t12
   store i32 %t13, ptr %t3, align 4
   br label %return
@@ -5473,7 +5473,7 @@ return:
   ret i32 %t14
 }
 
-define internal i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_1clEv(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_1clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5496,12 +5496,12 @@ entry:
   %t16 = load ptr, ptr %t1, align 8
   %t17 = load ptr, ptr %t16, align 8
   %t18 = load i32, ptr %t17, align 4
-  %t19 = call i32 @_ZN3pk93valEi(i32 %t18)
+  %t19 = call i32 @_ZN3pk9L3valEi(i32 %t18)
   %t20 = add nsw i32 0, %t19
   %t21 = load ptr, ptr %t1, align 8
   %t22 = getelementptr inbounds i8, ptr %t21, i64 8
   %t23 = load ptr, ptr %t22, align 8
-  %t24 = call i32 @_ZN3pk93valERKNS_1CE(ptr %t23)
+  %t24 = call i32 @_ZN3pk9L3valERKNS_1CE(ptr %t23)
   %t25 = add nsw i32 %t20, %t24
   store i32 %t25, ptr %t2, align 4
   br label %return
@@ -5511,7 +5511,7 @@ return:
   ret i32 %t26
 }
 
-define internal i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_2clEv(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_2clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5519,11 +5519,11 @@ entry:
   %t3 = load ptr, ptr %t1, align 8
   %t4 = load ptr, ptr %t1, align 8
   %t5 = load i32, ptr %t4, align 4
-  %t6 = call i32 @_ZN3pk93valEi(i32 %t5)
+  %t6 = call i32 @_ZN3pk9L3valEi(i32 %t5)
   %t7 = add nsw i32 1, %t6
   %t8 = load ptr, ptr %t1, align 8
   %t9 = getelementptr inbounds i8, ptr %t8, i64 4
-  %t10 = call i32 @_ZN3pk93valERKNS_1CE(ptr %t9)
+  %t10 = call i32 @_ZN3pk9L3valERKNS_1CE(ptr %t9)
   %t11 = add nsw i32 %t7, %t10
   store i32 %t11, ptr %t2, align 4
   br label %return
@@ -5533,7 +5533,7 @@ return:
   ret i32 %t12
 }
 
-define internal i64 @_ZZN3pk91fIJiNS_1CEEEEiDpT_EN3$_3clEv(ptr %a0) {
+define internal i64 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_EN3$_3clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i64, align 8
@@ -5548,7 +5548,7 @@ return:
   ret i64 %t5
 }
 
-define internal i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_4clIZNS0_IJiS1_EEEiS3_E3$_5EEDaS2_(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_4clIZNS0_IJiS1_EEEiS3_E3$_5EEDaS2_(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca [1 x i8], align 1
@@ -5560,13 +5560,13 @@ entry:
   %t7 = load ptr, ptr %t1, align 8
   %t8 = getelementptr inbounds i8, ptr %t7, i64 4
   %t9 = load i32, ptr %t8, align 4
-  %t10 = call i32 @_ZN3pk93valEi(i32 %t9)
-  %t11 = call i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t10)
+  %t10 = call i32 @_ZN3pk9L3valEi(i32 %t9)
+  %t11 = call i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t10)
   %t12 = add nsw i32 %t6, %t11
   %t13 = load ptr, ptr %t1, align 8
   %t14 = getelementptr inbounds i8, ptr %t13, i64 8
-  %t15 = call i32 @_ZN3pk93valERKNS_1CE(ptr %t14)
-  %t16 = call i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t15)
+  %t15 = call i32 @_ZN3pk9L3valERKNS_1CE(ptr %t14)
+  %t16 = call i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t15)
   %t17 = add nsw i32 %t12, %t16
   store i32 %t17, ptr %t3, align 4
   br label %return
@@ -5576,7 +5576,7 @@ return:
   ret i32 %t18
 }
 
-define internal i32 @_ZN3pk93valEi(i32 %a0) {
+define internal i32 @_ZN3pk9L3valEi(i32 %a0) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4
@@ -5590,7 +5590,7 @@ return:
   ret i32 %t4
 }
 
-define internal i32 @_ZN3pk93valERKNS_1CE(ptr %a0) {
+define internal i32 @_ZN3pk9L3valERKNS_1CE(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5605,7 +5605,7 @@ return:
   ret i32 %t5
 }
 
-define internal i32 @_ZZN3pk91fIJiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %a0, i32 %a1) {
+define internal i32 @_ZZN3pk9L1fIJiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %a0, i32 %a1) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5623,7 +5623,7 @@ return:
   ret i32 %t7
 }
 
-define internal i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_0clEi(ptr %a0, i32 %a1) {
+define internal i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_0clEi(ptr %a0, i32 %a1) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5634,16 +5634,16 @@ entry:
   %t5 = load i32, ptr %t2, align 4
   %t6 = load ptr, ptr %t1, align 8
   %t7 = load i32, ptr %t6, align 4
-  %t8 = call i32 @_ZN3pk93valEi(i32 %t7)
+  %t8 = call i32 @_ZN3pk9L3valEi(i32 %t7)
   %t9 = add nsw i32 %t5, %t8
   %t10 = load ptr, ptr %t1, align 8
   %t11 = getelementptr inbounds i8, ptr %t10, i64 4
   %t12 = load i32, ptr %t11, align 4
-  %t13 = call i32 @_ZN3pk93valEi(i32 %t12)
+  %t13 = call i32 @_ZN3pk9L3valEi(i32 %t12)
   %t14 = add nsw i32 %t9, %t13
   %t15 = load ptr, ptr %t1, align 8
   %t16 = getelementptr inbounds i8, ptr %t15, i64 8
-  %t17 = call i32 @_ZN3pk93valERKNS_1CE(ptr %t16)
+  %t17 = call i32 @_ZN3pk9L3valERKNS_1CE(ptr %t16)
   %t18 = add nsw i32 %t14, %t17
   store i32 %t18, ptr %t3, align 4
   br label %return
@@ -5653,7 +5653,7 @@ return:
   ret i32 %t19
 }
 
-define internal i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_1clEv(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_1clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5685,18 +5685,18 @@ entry:
   %t24 = load ptr, ptr %t1, align 8
   %t25 = load ptr, ptr %t24, align 8
   %t26 = load i32, ptr %t25, align 4
-  %t27 = call i32 @_ZN3pk93valEi(i32 %t26)
+  %t27 = call i32 @_ZN3pk9L3valEi(i32 %t26)
   %t28 = add nsw i32 0, %t27
   %t29 = load ptr, ptr %t1, align 8
   %t30 = getelementptr inbounds i8, ptr %t29, i64 8
   %t31 = load ptr, ptr %t30, align 8
   %t32 = load i32, ptr %t31, align 4
-  %t33 = call i32 @_ZN3pk93valEi(i32 %t32)
+  %t33 = call i32 @_ZN3pk9L3valEi(i32 %t32)
   %t34 = add nsw i32 %t28, %t33
   %t35 = load ptr, ptr %t1, align 8
   %t36 = getelementptr inbounds i8, ptr %t35, i64 16
   %t37 = load ptr, ptr %t36, align 8
-  %t38 = call i32 @_ZN3pk93valERKNS_1CE(ptr %t37)
+  %t38 = call i32 @_ZN3pk9L3valERKNS_1CE(ptr %t37)
   %t39 = add nsw i32 %t34, %t38
   store i32 %t39, ptr %t2, align 4
   br label %return
@@ -5706,7 +5706,7 @@ return:
   ret i32 %t40
 }
 
-define internal i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_2clEv(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_2clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5714,16 +5714,16 @@ entry:
   %t3 = load ptr, ptr %t1, align 8
   %t4 = load ptr, ptr %t1, align 8
   %t5 = load i32, ptr %t4, align 4
-  %t6 = call i32 @_ZN3pk93valEi(i32 %t5)
+  %t6 = call i32 @_ZN3pk9L3valEi(i32 %t5)
   %t7 = add nsw i32 1, %t6
   %t8 = load ptr, ptr %t1, align 8
   %t9 = getelementptr inbounds i8, ptr %t8, i64 4
   %t10 = load i32, ptr %t9, align 4
-  %t11 = call i32 @_ZN3pk93valEi(i32 %t10)
+  %t11 = call i32 @_ZN3pk9L3valEi(i32 %t10)
   %t12 = add nsw i32 %t7, %t11
   %t13 = load ptr, ptr %t1, align 8
   %t14 = getelementptr inbounds i8, ptr %t13, i64 8
-  %t15 = call i32 @_ZN3pk93valERKNS_1CE(ptr %t14)
+  %t15 = call i32 @_ZN3pk9L3valERKNS_1CE(ptr %t14)
   %t16 = add nsw i32 %t12, %t15
   store i32 %t16, ptr %t2, align 4
   br label %return
@@ -5733,7 +5733,7 @@ return:
   ret i32 %t17
 }
 
-define internal i64 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_EN3$_3clEv(ptr %a0) {
+define internal i64 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_EN3$_3clEv(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i64, align 8
@@ -5748,7 +5748,7 @@ return:
   ret i64 %t5
 }
 
-define internal i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_4clIZNS0_IJiiS1_EEEiS3_E3$_5EEDaS2_(ptr %a0) {
+define internal i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_4clIZNS0_IJiiS1_EEEiS3_E3$_5EEDaS2_(ptr %a0) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca [1 x i8], align 1
@@ -5760,19 +5760,19 @@ entry:
   %t7 = load ptr, ptr %t1, align 8
   %t8 = getelementptr inbounds i8, ptr %t7, i64 4
   %t9 = load i32, ptr %t8, align 4
-  %t10 = call i32 @_ZN3pk93valEi(i32 %t9)
-  %t11 = call i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t10)
+  %t10 = call i32 @_ZN3pk9L3valEi(i32 %t9)
+  %t11 = call i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t10)
   %t12 = add nsw i32 %t6, %t11
   %t13 = load ptr, ptr %t1, align 8
   %t14 = getelementptr inbounds i8, ptr %t13, i64 8
   %t15 = load i32, ptr %t14, align 4
-  %t16 = call i32 @_ZN3pk93valEi(i32 %t15)
-  %t17 = call i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t16)
+  %t16 = call i32 @_ZN3pk9L3valEi(i32 %t15)
+  %t17 = call i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t16)
   %t18 = add nsw i32 %t12, %t17
   %t19 = load ptr, ptr %t1, align 8
   %t20 = getelementptr inbounds i8, ptr %t19, i64 12
-  %t21 = call i32 @_ZN3pk93valERKNS_1CE(ptr %t20)
-  %t22 = call i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t21)
+  %t21 = call i32 @_ZN3pk9L3valERKNS_1CE(ptr %t20)
+  %t22 = call i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %t2, i32 %t21)
   %t23 = add nsw i32 %t18, %t22
   store i32 %t23, ptr %t3, align 4
   br label %return
@@ -5782,7 +5782,7 @@ return:
   ret i32 %t24
 }
 
-define internal i32 @_ZZN3pk91fIJiiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %a0, i32 %a1) {
+define internal i32 @_ZZN3pk9L1fIJiiNS_1CEEEEiDpT_ENK3$_5clEi(ptr %a0, i32 %a1) {
 entry:
   %t1 = alloca ptr, align 8
   %t2 = alloca i32, align 4
@@ -5801,7 +5801,7 @@ return:
 }
 
 @_ZZN3uc11PcvPNS_1DEEvE1d = linkonce_odr global [1 x i8] zeroinitializer, align 1
-define internal i32 @_ZN3cm22v1IiEEiT_(i32 %a0) {
+define internal i32 @_ZN3cm2L2v1IiEEiT_(i32 %a0) {
 entry:
   %t1 = alloca i32, align 4
   %t2 = alloca i32, align 4

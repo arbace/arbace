@@ -1996,7 +1996,7 @@ has no use for either, and must not take one:
 | psABI §3.2.3, "Returning of Values": a MEMORY-class result's storage provided by the caller, its address passed in %rdi as a hidden first argument and returned in %rax | ci's `CallSpec{SRet, SOff}`: the caller's frame base + SOff passed as the hidden first argument (the callee's integer slot 0, `RetM`'s `slot`), the result copied there by `RetM`, which returns that address (as rax); built as the plan's `:sret` entry and `return!`'s `[:m ...]` |
 | AAPCS64 (github.com/ARM-software/abi-aa, aapcs64.rst, release 2026Q3), §6.8.2 "Parameter passing rules": B.3 an HFA or HVA used unmodified; B.4 a composite larger than 16 bytes copied to memory and replaced by a pointer; C.2 an HFA/HVA in v registers when NSRN + its members ≤ 8; C.12 a composite in consecutive x registers when its double-words fit 8 - NGRN; §5.10.5 "Homogeneous Aggregates" (at most four members) | the same `Param{K: 'm'}` copy: no HFA count, no x/v registers, no copy-and-pointer for large ones (ci copies any size into the frame) |
 | AAPCS64 §6.9 "Result return": the address of the result's memory passed in x8 (§6.1.1, Table 2: r8, the indirect result location register) | ci's hidden first argument in integer slot 0, as on amd64 |
-| psABI §3.5.7 "Variable Argument Lists": va_list a structure of gp_offset, fp_offset, overflow_arg_area and reg_save_area over the register save area | ci's `__builtin_va_list` a pointer to the next argument (doc/c/SPEC.md §7.9; ci's `VaArg`, `VaStart`): the arguments past the parameters written by `writeVarArg` above the callee's frame (VA = base + the frame's size rounded to 16), 8 bytes each (an integer's, a double's bits, a wide value's limbs), an aggregate its size rounded to 8 |
+| psABI §3.5.7 "Variable Argument Lists": va_list a structure of gp_offset, fp_offset, overflow_arg_area and reg_save_area over the register save area | ci's `__builtin_va_list` a pointer to the next argument (doc/c/SPEC.md §7.9; ci's `VaArg`, `VaStart`): the arguments past the parameters written by `writeVarArg` above the callee's frame (VA = base + the frame's size rounded to 16), 8 bytes each (an integer's, a double's bits, a wide value's limbs), an aggregate its size rounded to 8; since c-va-align-1224 one aligned at 16 bytes or more at the next multiple of its alignment, VA a multiple of the greatest (`va-layout`; native-va-align.c, its controls va-unaligned and va-base16) |
 | AAPCS64 §6.8.1 "Variadic subroutines" and §14 "APPENDIX Variable argument lists" (§14.1 "Register save areas", §14.2 "The va_list type"; §10.1.5 "Definition of va_list": `__stack`, `__gr_top`, `__vr_top`, `__gr_offs`, `__vr_offs`) | the same pointer and area as on amd64 |
 
 - **Which arm64.** The native path runs on Linux only (coreflat's native_other.ae: "native code needs linux on arm64 or
@@ -3051,7 +3051,7 @@ Each control breaks a rule at emission and must change its own line of native-ld
 | `--x87-tiny-before`, `--x87-nan-first` (cr12-merge-1222: crt's former rules of §24.2 put back) | tiny, nans |
 | `--ldcmp-nan-key`, `--ldcmp-quiet`, `--ldcmp-eq-invalid` | compare |
 | `--ldcvt-trunc`, `--ldcvt-no-inexact` | narrow |
-| `--ldext-nan-quiet`, `--f32-fcvt` | widen |
+| `--ldext-nan-quiet`, `--f32-fcvt` | widen (on the text without `unit.fp-flags`, since fp-flags-1224) |
 | `--wide-nocarry` | int200 |
 | `--wdiv-nosign`, `--wdiv-nofix` (new: the quotient's correction left out) | div128 |
 | `--ldtest-unsup-quiet` (CR12-P72's, shared with arm64) | native-x87u2's nflag lines |
@@ -4849,16 +4849,8 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 
 - `native-callback-throw` (doc/llvm/LOWER.md §8), the class of an exception thrown through a frame of the C library: a comparator of qsort's that throws (caught, after all its comparisons), `call_once`'s
   function, a program's own `pthread_key_create` destructor. g++'s programs end in `std::terminate`.
-- `uncaught-cleanups` (the same): with the pending flag there is no search phase, so an exception nothing catches runs the cleanups on its way, then ends; g++'s runs none.
-  Run for limits-five-1224, clang's IR of four C++ programs with the fixtures' small ABI, alike on the evaluator and natively:
-
-  | program | g++ 15.2.0 | ours |
-  |---|---|---|
-  | no handler; objects in `f` and in `main` | nothing, 134 | both destructors, 134 |
-  | the same under a handler of another type | nothing, 134 | both destructors, 134 |
-  | the throw below a `noexcept` function | the destructor below it, 134 | the same |
-  | a handler of its type (the control) | both, 0 | the same |
-
+- `uncaught-cleanups` (the same): since eh-search-1224 a C++ exception nothing catches ends the program at the throw (§34.9, P127); a `noexcept` function's objects inside a `try` that does not take it are
+  destroyed first, as in clang's program (g++'s destroys none of the function's own). Rust's panics have no search.
   A Rust panic out of an `extern "C"` function: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop. What
   rustc 1.99.1's own program does depends on its caller's table: a `nounwind` call that no entry of the call-site table covers ends the search
   (`failed to initiate panic, error 3`), and nothing is dropped. Status 134 always:
@@ -4912,7 +4904,12 @@ cppi's own lists, llvmi's AOT, arm64.
 >
 > **CR12-P127. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
 > `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
-> both runtimes made again. Not ruled. (Before the user since 2026-12-24, limits-five-1224; for C++ alone: in the five Rust programs above ours answers as rustc's at opt-level 3.)
+> both runtimes made again. Not ruled.
+>
+> Since eh-search-1224 (2026-12-24, the user's decision to build it; how, built as recommended, not ruled): C++'s has the search, on both roads, by a scope for each function that catches and not for
+> each `invoke`, `arbace.cpp.lower/eh-scopes` (doc/llvm/LOWER.md §8). (a) A scope pushed and popped around each `invoke` with a taker: two stores of the thread-local a call, in every
+> loop with a `try`. (b) A scope a function, linked once, and the table of the call under way stored in it where it changes. (c) Tables of return addresses, as DWARF's: no frame of a lowered program
+> can be walked. Built: (b). A `nounwind` boundary needs none of its own, its landing pad being a `catch` of everything. Rust's layer and texts are as they were. (In the five Rust programs above ours answers as rustc's at opt-level 3.)
 
 ### 34.10 An absent function asked by its C name (arm64-random-1224)
 

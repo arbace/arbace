@@ -1,0 +1,140 @@
+#!/bin/bash
+# c-options-1224 (main's rulings, built as main ruled, not ruled by the user; doc/c/SPEC.md §9.1): the options every C road reads
+# as ci reads them, each family's last spelling (arbace.c.run/unit-options and run-refusal, through arbace.kernel.cstruct/read-tu
+# for c2r and cgo, c2r's tu-options), and the C90 reads. Two parts, a line a row and a total each; status 1 when any row differs.
+# Writes only under TMPDIR.
+#   bin/ci options          test/c/options/rows.tsv (NAME OPTIONS STATUS OUTPUT SOURCE; OPTIONS - for none): each program built
+#                           with its options by arbace.c.run's nodes-list (one process, the judge's -O0 -fno-stack-protector after
+#                           them) and run by tools/cirun, its status and output held to the row's (gcc 15.2's, main's runs); STATUS
+#                           error: the read or the check fails, as gcc's build does; refused: the read refuses the option, OUTPUT
+#                           the words its refusal holds
+#   bin/ci options --roads  test/c/options/roads.tsv (GROUP NAME OPTIONS): c2r's and cgo's samples of the rows (arbace.kernel.c2r
+#                           and arbace.kernel.cgo sample, through cstruct's read-tu), every row of a GROUP printed the same (c2r's
+#                           .rs; cgo's prog.go and prog.nodes), or, a GROUP named refused-*, refused by the read on both; a GROUP's
+#                           spellings are one meaning by gcc 15.2's answers (rows.tsv's); a GROUP named refused-c2r-*: c2r refuses
+#                           its rows by name (-fcommon's object of both units of a pair: arbace.kernel.c2r/translate-pair), cgo
+#                           prints them the same; a GROUP named lib-plain-* or lib-machine-* (a unit without main): cgo's plain
+#                           tier expands its abs call or leaves it to the machine tier. Then arbace.kernel.cstruct's own judge
+#                           (bin/core-kernel cstruct's) on every row but a pair's or a unit's without main: raised, lowered and
+#                           built again, the node program byte for byte the read's (the raise carries
+#                           :c.common and :c.gnu89-inline), a refused-* row read-refused
+# OPTIONS_ONLY=NAME,...: those programs' rows alone (the first part).
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+d=$root/test/c/options
+work=$(mktemp -d "${TMPDIR:-/tmp}/options.XXXXXX")
+"$root/bin/ci" musl prepare || exit 1
+optsof() { if [ "$1" = - ]; then echo ""; else echo "$1"; fi; }
+if [ "${1:-}" = --roads ]; then
+  : > "$work/list"; n=0
+  while IFS=$'\t' read -r g name o; do
+    case $g in ''|'#'*) continue ;; esac
+    n=$((n + 1)); printf '%s\t%s\tgnu23\t%s\t%s\n' "$g.$n" "$d" "$(optsof "$o")" "$name.c" >> "$work/list"
+  done < "$d/roads.tsv"
+  (cd "$root" && arbace_tool -m arbace.kernel.c2r sample "$root" "$work/c2r" "$work/list" "${OPTIONS_THREADS:-2}") > "$work/c2r.log" 2>&1 \
+    || { tail -5 "$work/c2r.log" >&2; exit 1; }
+  (cd "$root" && CGO_GOI=0 arbace_tool -m arbace.kernel.cgo sample "$root" "$work/cgo" "$work/list" "${OPTIONS_THREADS:-2}") > "$work/cgo.log" 2>&1 \
+    || { tail -5 "$work/cgo.log" >&2; exit 1; }
+  # the structured dialect's own judge (arbace.kernel.cstruct's c, bin/core-kernel cstruct's): each row raised, lowered and built
+  # again, the node program byte for byte the read's, so the raise carries what the options decided (:c.common, :c.gnu89-inline)
+  mkdir -p "$work/cs"
+  (cd "$root" && arbace_tool -m arbace.kernel.cstruct c "$root" "$work/cs" "$work/list" "${OPTIONS_THREADS:-2}") > "$work/cs.log" 2>&1
+  # a row's text on a road: its status and the digest of what it printed (c2r: rs/P.rs; cgo: P/prog.go and P/prog.nodes)
+  text() { # text ROAD ID
+    local r=$1 id=$2 p st
+    p=$(awk -F'\t' -v i="$id" '$1 == i { print $2 }' "$work/$r/$r.tsv"); st=$(awk -F'\t' -v i="$id" '$1 == i { print $3 }' "$work/$r/$r.tsv")
+    case $r in
+      c2r) if [ -f "$work/c2r/rs/$p.rs" ]; then echo "$st $(sha256sum < "$work/c2r/rs/$p.rs" | cut -c1-16)"; else echo "$st"; fi ;;
+      cgo) if [ -f "$work/cgo/$p/prog.go" ]; then echo "$st $(cat "$work/cgo/$p/prog.go" "$work/cgo/$p/prog.nodes" | sha256sum | cut -c1-16)"
+           # a unit without main: plain-only's tier, its plain functions and the machine's (the columns past STATUS, its time apart)
+           elif [ "$st" = no-main ]; then echo "$st $(awk -F'\t' -v i="$id" '$1 == i { $1 = ""; $2 = ""; $NF = ""; print }' "$work/cgo/cgo.tsv" | sha256sum | cut -c1-16)"
+           else echo "$st"; fi ;;
+    esac
+  }
+  n=0 bad=0
+  for g in $(cut -f1 "$work/list" | sed 's/\.[0-9]*$//' | awk '!s[$0]++'); do
+    for r in c2r cgo; do
+      case $g:$r in lib-*:c2r) continue ;; esac # (c2r translates a program, a unit with main: a unit without it is not-yet)
+      n=$((n + 1)); first="" ok=1 seen=""
+      for id in $(awk -F'\t' -v g="$g" '{ i = $1; sub(/\.[0-9]+$/, "", i) } i == g { print $1 }' "$work/list"); do
+        t=$(text $r "$id"); seen+="$id=$t; "
+        case $g:$r in
+          refused-c2r-*:c2r) case $t in "refused c2r-"*) ;; *) ok=0 ;; esac ;;
+          refused-c2r-*:cgo) case $t in "ok "*|"no-main"*) ;; *) ok=0 ;; esac
+             [ -z "$first" ] && first=$t
+             [ "$t" = "$first" ] || ok=0 ;;
+          # a unit without main (a1385's reading, cgo's plain-only): lib-machine-* rows' abs call left to the machine tier, a call
+          # of musl's abs (the builtins off); lib-plain-* rows' expanded (plain: f); cgo's alone
+          lib-machine-*:cgo|lib-plain-*:cgo)
+             d=$(awk -F'\t' -v i="$id" '$1 == i { print $3 "\t" $9 }' "$work/cgo/cgo.tsv")
+             case $g:$d in
+               lib-machine-*:no-main*'machine: {"f" "a call of abs'*) ;;
+               lib-plain-*:no-main*'plain: f; machine: {}') ;;
+               *) ok=0 ;;
+             esac
+             seen+="[$d] " ;;
+          refused-*) case $t in read-refused*) ;; *) ok=0 ;; esac ;;
+          *) case $t in "ok "*|"no-main"*) ;; *) ok=0 ;; esac
+             [ -z "$first" ] && first=$t
+             [ "$t" = "$first" ] || ok=0 ;;
+        esac
+      done
+      if [ $ok = 1 ]; then echo "pass $g $r"; else bad=$((bad + 1)); echo "FAIL $g $r: $seen"; fi
+    done
+  done
+  for id in $(cut -f1 "$work/list"); do
+    v=$(awk -F'\t' -v i="$id" '$1 == i { print $2 }' "$work/cs/rows.tsv")
+    case $id in
+      refused-c2r-*|lib-*) continue ;; # a pair's TU, or a unit without main: no program to link
+      refused-*) want=read-refused ;;
+      *) want=pass ;;
+    esac
+    n=$((n + 1))
+    if [ "$v" = $want ]; then echo "pass $id cstruct"
+    else bad=$((bad + 1)); echo "FAIL $id cstruct: $v, want $want: $(awk -F'\t' -v i="$id" '$1 == i { print $3 }' "$work/cs/rows.tsv" | cut -c1-200)"; fi
+  done
+  echo "options --roads: $((n - bad)) of $n groups and rows hold"
+  rm -rf "$work"
+  [ "$bad" = 0 ]; exit
+fi
+cirun=${CIRUN:-$root/.tmp/ci/cirun}
+{ [ -n "${CIRUN:-}" ] && [ -x "$cirun" ]; } || "$root/bin/ci" cirun-build --ensure > "$work/cirun-build.log" 2>&1 || { cat "$work/cirun-build.log" >&2; exit 1; }
+only=",${OPTIONS_ONLY:-},"
+: > "$work/list"; n=0
+while IFS=$'\t' read -r name o st out src; do
+  case $name in ''|'#'*) continue ;; esac
+  n=$((n + 1))
+  [ "$only" = ",," ] || case $only in *",$name,"*) ;; *) continue ;; esac
+  printf '%s\t%s\t%s\t%s\t%s\n' "$name.$n" "$d" gnu23 "$(optsof "$o")" "$name.c" >> "$work/list"
+done < "$d/rows.tsv"
+[ -s "$work/list" ] || { echo "options: FAILED: no row in $d/rows.tsv${OPTIONS_ONLY:+ for $OPTIONS_ONLY}" >&2; exit 1; }
+(cd "$root" && arbace_tool -m arbace.c.run test/c/host nodes-list "$work" "$work/list" "${OPTIONS_THREADS:-2}") > "$work/nodes.log" 2>&1 \
+  || { tail -5 "$work/nodes.log" >&2; exit 1; }
+n=0 k=0 bad=0
+while IFS=$'\t' read -r name o st out src; do
+  case $name in ''|'#'*) continue ;; esac
+  n=$((n + 1))
+  [ "$only" = ",," ] || case $only in *",$name,"*) ;; *) continue ;; esac
+  k=$((k + 1)); id=$name.$n
+  if [ -f "$work/$id.nodes" ]; then
+    "$cirun" "$work/$id.nodes" > "$work/$id.out" 2> "$work/$id.err"; gst=$?
+    got=$(tr '\n' '|' < "$work/$id.out"); got=${got%|}
+  else
+    gst=$(awk -F'\t' -v i="$id" '$1 == i { print $2 }' "$work/nodes.tsv")
+    got=$(awk -F'\t' -v i="$id" '$1 == i { print $4 }' "$work/nodes.tsv")
+    case $gst in read-error|check-error) gst=error ;; read-refused) gst=refused ;; esac
+  fi
+  good=0
+  case $st in
+    refused) [ "$gst" = refused ] && case $got in *"$out"*) good=1 ;; esac ;;
+    error) [ "$gst" = error ] && good=1 ;;
+    *) [ "$gst" = "$st" ] && [ "$got" = "$out" ] && good=1 ;;
+  esac
+  if [ $good = 1 ]; then echo "pass $id ($o)"
+  else bad=$((bad + 1)); echo "FAIL $id ($o): got $gst $(printf '%s' "$got" | cut -c1-160), want $st $out ($src)"; fi
+done < "$d/rows.tsv"
+echo "options: $((k - bad)) of $k rows hold"
+rm -rf "$work"
+[ "$bad" = 0 ]

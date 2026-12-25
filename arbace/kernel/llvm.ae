@@ -34,20 +34,23 @@
 
 (def ^:private obj-keys
   "An object candidate's keys, in the order the builder adds them; from :weak to :cx what its declarations say to the linker, each
-  there only when it holds (c-real-1223); :obj on each of C's, on none of the direct emitters'."
-  [:size :align :ro :k :init :def :weak :obj :tls :common :open :cx :item])
+  there only when it holds (c-real-1223); :obj on each of C's, on none of the direct emitters'; :section (c-words-1224: GNU's section
+  attribute, a name ld bounds with __start_ and __stop_) only on an object in one."
+  [:size :align :ro :k :init :def :weak :obj :tls :section :common :open :cx :item])
 
 (def ^:private fcand-keys
   "A function candidate's keys; :inline is there only when the builder sets it (queue 869), :unreached only when its code
   references a function from code gcc -O0 drops alone (queue 880: the fragment's numbers C's link does not count), or an object
   (queue 885: its [:o L], after the functions' numbers). A function
   with nested functions, :unreached's other source, has an item of several commands, which cmd-op refuses. :sig (ci-call-types-1223:
-  the definition's integer widths, which link-text's call-width reads) on each of C's, on none of the direct emitters'."
-  [:k :weak :sig :inline :unreached :item])
+  the definition's integer widths, which link-text's call-width reads) on each of C's, on none of the direct emitters'. :abi
+  (mixed-ordinary-1225: its shape, which arbace.c.bridge reads) only on one that takes or gives back a small aggregate. :align (the
+  definition's aligned(N) past 16, fn-align!'s) and :section (its section attribute's) only when it has them (c-words-1224)."
+  [:k :weak :sig :abi :align :section :inline :unreached :item])
 
 (def ^:private optional-keys
   "The marks a candidate may lack, by the order of its keys (an object of no initializer lacks its :item, candidate-op)."
-  {obj-keys #{:weak :obj :tls :common :open :cx} fcand-keys #{:sig :inline :unreached}})
+  {obj-keys #{:weak :obj :tls :section :common :open :cx} fcand-keys #{:sig :abi :align :section :inline :unreached}})
 
 (defn- keyed
   "The map of the keys order, KEY's value (f KEY), as the builder makes it: key by key, so in its order (an array map's up to eight
@@ -60,10 +63,14 @@
   [:k :weak :alias :fn :e :te])
 
 (defn- candidate-op
-  "A candidate's operation. Its keys are the builder's order, :item left out by an object of no initializer (no region then)."
-  [nm order m]
-  (let [ks (vec (keys m))]
-    (when-not (let [o (vec (remove #(and (contains? (optional-keys order) %) (not (contains? m %))) order))
+  "A candidate's operation. Its keys are the builder's order, :item left out by an object of no initializer (no region then).
+  CI_WORDS_MUTANT=llvmkeys: the orders without c-words-1224's :section and a function's :align."
+  [nm order0 m]
+  (let [ks (vec (keys m))
+        order (if (= "llvmkeys" (System/getenv "CI_WORDS_MUTANT"))
+                (vec (remove (if (= order0 obj-keys) #{:section} #{:section :align}) order0))
+                order0)]
+    (when-not (let [o (vec (remove #(and (contains? (optional-keys order0) %) (not (contains? m %))) order))
                     in-order (fn [o] (vec (keys (keyed identity o))))]
                 (or (= ks (in-order o)) (= ks (in-order (remove #{:item} o)))))
       (bad nm ": a candidate's keys " (pr-str ks) ", not " (pr-str order)))
@@ -74,18 +81,19 @@
 (defn fragment-raise
   "A fragment (unit-fragment's data) as a unit: unit.fn-key a function key ([KEY NAME]), unit.static-key a static's spec, unit.cdtor
   an entry of :cdtors (the unit's constructors and destructors, a key the builder adds only when there are any: queue 870), unit.weak-fn
-  the L of a weak function whose address the unit takes (:weak-fns, as :cdtors: null at a link that defines none), unit.conv an
-  entry of :convs (ci-call-types-1223: a call's [L SLOT DECLARED], whose ?yN link-text decides by call-width; there only when the
+  the L of a weak function whose address the unit takes (:weak-fns, as :cdtors: null at a link that defines none), unit.fn-shape an entry of
+  :abis ([L SHAPE]: arbace.c.bridge's), unit.conv an entry of :convs (ci-call-types-1223: a call's [L SLOT DECLARED], whose ?yN link-text decides by call-width; there only when the
   unit's calls have one), then
   unit.object and unit.function each candidate with its item's command raised by CR2; ids in creation order. source: the
   header's :source."
   [fr source]
-  (when-not (= (vec (keys fr)) (into [:fns :sts :objs :fcands] (filter #(contains? fr %)) [:convs :weak-fns :cdtors])) (bad "a fragment's keys " (pr-str (keys fr))))
+  (when-not (= (vec (keys fr)) (into [:fns :sts :objs :fcands] (filter #(contains? fr %)) [:convs :abis :weak-fns :cdtors])) (bad "a fragment's keys " (pr-str (keys fr))))
   (let [forms (concat (for [[kk n] (:fns fr)] (kc/mk-op [] 'unit.fn-key [] :attrs {:key kk :name n}))
                       (for [s (:sts fr)] (kc/mk-op [] 'unit.static-key [] :attrs {:spec s}))
                       (for [c (:cdtors fr)] (kc/mk-op [] 'unit.cdtor [] :attrs {:spec c}))
                       (for [l (:weak-fns fr)] (kc/mk-op [] 'unit.weak-fn [] :attrs {:fn l}))
                       (for [c (:convs fr)] (kc/mk-op [] 'unit.conv [] :attrs {:spec c}))
+                      (for [c (:abis fr)] (kc/mk-op [] 'unit.fn-shape [] :attrs {:spec c}))
                       (for [o (:objs fr)] (candidate-op 'unit.object obj-keys o))
                       (for [f (:fcands fr)] (candidate-op 'unit.function (if (contains? f :alias) alias-keys fcand-keys) f)))
         [fs n] (k/assign-ids (k/strip-ids (vec forms)) 1)]
@@ -116,7 +124,7 @@
   "A fragment unit lowered to the builder's fragment: the same data, its maps in the builder's order."
   [{:keys [forms]}]
   (let [by (group-by #(str (k/op-name %)) forms)
-        known #{"unit.fn-key" "unit.static-key" "unit.cdtor" "unit.weak-fn" "unit.conv" "unit.object" "unit.function"}]
+        known #{"unit.fn-key" "unit.static-key" "unit.cdtor" "unit.weak-fn" "unit.conv" "unit.fn-shape" "unit.object" "unit.function"}]
     (when-let [o (first (remove #(known (str (k/op-name %))) forms))] (bad "a fragment unit's operation " (k/op-name o)))
     (cond->
      (array-map
@@ -126,6 +134,7 @@
       :fcands (vec (for [o (by "unit.function")]
                      (candidate-of o (if (contains? (:attrs (k/op-opts o)) :alias) alias-keys fcand-keys)))))
       (by "unit.conv") (assoc :convs (vec (for [o (by "unit.conv")] (:spec (:attrs (k/op-opts o))))))
+      (by "unit.fn-shape") (assoc :abis (vec (for [o (by "unit.fn-shape")] (:spec (:attrs (k/op-opts o))))))
       (by "unit.weak-fn") (assoc :weak-fns (vec (for [o (by "unit.weak-fn")] (:fn (:attrs (k/op-opts o))))))
       (by "unit.cdtor") (assoc :cdtors (vec (for [o (by "unit.cdtor")] (:spec (:attrs (k/op-opts o)))))))))
 

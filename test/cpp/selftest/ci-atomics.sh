@@ -12,6 +12,7 @@
 d=$root/test/cpp/selftest
 cd "$root" || exit 1
 "$root/bin/ci" musl ensure > "$t/musl.log" 2>&1 || die "musl's forms: $(tail -2 "$t/musl.log")"
+. "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot > "$t/sysroot.log" 2>&1 || die "C's headers: $(tail -2 "$t/sysroot.log")" # (else <stdio.h> is the host's)
 arbace_tool "$d/ci-atomics.ae" "$d/ci-atomics.c" "$d/atomics.ll" "$t" > "$t/build.log" 2>&1 \
   || die "the build: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$t/build.log" | tail -3)"
 # each function's atomic nodes with their orders (ci-atomics.ae's ops), against ci-atomics.ops: the crops' options and C's own

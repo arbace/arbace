@@ -1,0 +1,1 @@
+template <class T> int g(T (*)[3]) { return 1; } template <class T> int g(const T (*)[3]) { return 2; } template <class T> int h(const T (&)[3]) { return 1; } int main() { int a[3]; const int c[3] = {}; return g(&a) == 1 && g(&c) == 2 && h(a) && h(c); }

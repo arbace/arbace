@@ -1,0 +1,6 @@
+// cpp-right-1225: L in the names of internal functions and variables of a namespace, none in an operator's; std's variable templates; the names as clang++ 23's
+extern "C" int printf(const char*,...);
+namespace std{struct Z{int i;};static int f(int x){return x+1;}static int g=5;namespace in{static int h(){return 2;}}inline namespace v{static int k(int){return 3;}}static int operator+(Z z,int j){return z.i+j;}template<class T>static T t(T x){return x;}}
+namespace n{static int f(int x){return x+2;}static int w=6;template<class T>static T t(T x){return x;}static const int c=8;static int operator+(std::Z,char){return 1;}}
+static int operator-(std::Z,char){return 9;}template<class T>static T gt=T(3);namespace std{template<class T>T sv=T(8);template<class T>static T sw=T(9);}int us(){return std::sv<int>+std::sw<int>;}namespace n{template<class T>static T nt=T(4);template<class T>constexpr T kt=T(6);inline const int ic=7;namespace{int an=1;static int af(){return 2;}}}
+int main(){printf("%d %d %d %d %d %d %d\n",std::Z{}-'c',gt<int>,n::nt<int>,n::kt<int>,n::ic,n::an,n::af());int*p=&std::g,*q=&n::w;const int*r=&n::c;(*p)++;printf("%d %d %d %d %d %d %d %d %d %d %d %d\n",std::f(1),*p,std::in::h(),std::v::k(1),std::Z{4}+3,std::t(5),n::f(1),*q,n::t('a'),*r,n::operator+(std::Z{},'c'),__PRETTY_FUNCTION__[0]);}

@@ -29,7 +29,7 @@ typedef long sjbuf[8];
 int setjmp(sjbuf);
 static sjbuf sj;
 static U rs(U n) { if (setjmp(sj)) return 9; return n == 0 ? 2 : rs(n - 1) + 1; }
-/* a thread by musl's __clone as ci has it (CLONE_VM | CLONE_THREAD), on a stack of its own; main waits for its flag, calling */
+/* a thread by musl's __clone as ci has it (CLONE_VM, _FS, _FILES, _SIGHAND, _THREAD), on a stack of its own; main waits for its flag, calling */
 int __clone(int (*)(void *), void *, int, void *, ...);
 static char tstack[1 << 16] __attribute__((aligned(16)));
 static volatile int tdone;
@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
   if (k == 'm') r = ra(n);
   if (k == 'p') r = rp(n);
   if (k == 't') {
-    __clone(tbody, tstack + sizeof tstack, 0x100 | 0x10000, 0);
+    __clone(tbody, tstack + sizeof tstack, 0x10f00, 0);
     while (!tdone) r += rd(1);
     r = rd(n) + tdone;
   }

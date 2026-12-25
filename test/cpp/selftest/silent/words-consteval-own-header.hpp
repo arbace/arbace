@@ -1,0 +1,2 @@
+struct Big { double d[40]; int n; constexpr Big(int k) : d{}, n(k) { for (int i = 0; i < 40; i++) d[i] = i * k; } }; constexpr int pick(int x) { if consteval { return x + 100; } else { return x; } } inline constexpr int pick2(int x) { return __builtin_is_constant_evaluated() ? x : -x; }
+struct Nd { int v; int *p; constexpr Nd(int k) : v(pick(k)), p(nullptr) { p = new int(pick2(k)); v += *p; delete p; p = nullptr; } };

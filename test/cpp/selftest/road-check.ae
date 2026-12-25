@@ -1,0 +1,41 @@
+;; test/cpp/selftest/road-check.sh's judge: each wrong program of road-check/ through arbace.cpp.codegen/gen-one, refused as :checker by
+;; the diagnosis named here; the right one generated; the same wrong program generated with the question left out
+(require 'arbace.cpp.codegen 'arbace.repr.cpp.diag '[arbace.string :as str])
+(def expected
+  {"private" "1:50: error: is a private member of" "protected" "error: is a private member of" "private-destructor" "error: is a private member of"
+   "explicit-copy" "error: conversion to non-scalar type requested" "final-base" "error: cannot derive from 'final' base"
+   "override-nothing" "error: virt-specifier rule" "return-type" "error: conflicting return type specified"
+   "return-type-header" "2:26: error: invalid covariant return type" "return-type-local" "1:78: error: conflicting return type specified" "const-member" "error: uninitialized const or reference member"
+   "reference-member" "error: uninitialized const or reference member" "return-overload" "error: ambiguating new declaration"
+   "default-twice" "error: redefinition of default argument" "static-assert" "1:1: error: static assertion failed"})
+(let [[dir out] *command-line-args* bad (atom 0) seen (atom #{})
+      say (fn [good & xs] (when-not good (swap! bad inc)) (println (if good "ok: " "BAD:") (apply str xs)))
+      gen (fn [n o] (let [d (str out "/" o) c (arbace.cpp.codegen/gen-one (str dir "/" n ".cpp") "c++23" d) f (java.io.File. (str d "/gen.refused"))]
+                      [c (when (.exists f) (str/trim (slurp f)))]))]
+  (doseq [[n want] (sort expected)]
+    (let [[c text] (gen n n)]
+      (doseq [[i [_ re]] (map-indexed vector arbace.repr.cpp.diag/road-diagnoses)] (when (and text (re-find (re-pattern (str/replace (str re) #"^\^" "error: ")) text)) (swap! seen conj i)))
+      (say (and (= :checker c) (str/includes? (str text) want)) n ": " (or text "generated"))))
+  (say (= (count @seen) (count arbace.repr.cpp.diag/road-diagnoses)) "every row of road-diagnoses has a program here: " (count @seen) " of " (count arbace.repr.cpp.diag/road-diagnoses))
+  (let [[c text] (gen "right" "right")] (say (nil? c) "right: " (or text "generated")))
+  (let [[c text] (binding [arbace.cpp.codegen/*road-check* false] (gen "private" "unchecked"))] (say (nil? c) "the question left out: " (or text "generated")))
+;; (a75a's reading: what a build says when the checker gives up on a place, refuses the file or fails itself)
+  (let [run (fn [n o] (let [w (java.io.StringWriter.) r (binding [*err* (java.io.PrintWriter. w true)] (gen n o))] (conj r (str/trim (str w)))))
+        checks (fn [f n o] (with-redefs [arbace.repr.cpp.diag/road-checks {:x f}] (run n o)))
+        ap arbace.cpp.sema/analyze-program
+        sema (fn [e n o] (with-redefs [arbace.cpp.sema/analyze-program (fn [n p s] (if (arbace.cpp.sema/checking?) (throw (e)) (ap n p s)))] (run n o)))]
+    (let [[c text err] (run "gave-up" "gave-up")]
+      (say (and (nil? c) (str/includes? err "gave-up.cpp: NOT ALL CHECKED: the checker gave up on 2 places, the first at 4:20 (")) "a place given up: " (or text "generated") "; " err))
+    (let [[c text err] (run "right" "right-2")] (say (and (nil? c) (= "" err)) "nothing said of a file wholly judged: " err))
+    (doseq [[n r] {"a check's gap" (checks (fn [u s src m] (throw (ex-info "a construct not modelled" {:cpp/gap :x}))) "right" "gap")
+                   "the unit refused" (sema #(ex-info "codegen: not built in the checker" {:codegen/refused :expr}) "right" "unit")}
+            :let [[c text err] r]]
+      (say (and (nil? c) (str/includes? err "NOT ALL CHECKED: the checker refused the file (")) n ": " (or text "generated") "; " err))
+    (doseq [[n r] {"a check's crash" (checks (fn [u s src m] (throw (NullPointerException. "nil here"))) "right" "crash")
+                   "a check's stack" (checks (fn [u s src m] (throw (StackOverflowError.))) "right" "stack")
+                   "Sema's crash" (sema #(NullPointerException. "nil here") "right" "sema-crash")
+                   "Sema's stack" (sema #(StackOverflowError.) "right" "sema-stack")}
+            :let [[c text err] r]]
+      (say (and (= :checker c) (str/includes? (str text) "the checker itself failed") (str/includes? (str text) "CPP_GEN_CHECK=0")) n ": " (or text "generated"))))
+  (println "road-check:" (if (zero? @bad) "ok" (str @bad " bad")))
+  (System/exit (if (zero? @bad) 0 1)))
