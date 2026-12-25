@@ -31,4 +31,10 @@ fn w3(s: S) { let mut x = 1; let a = (s.f)(&mut x); let b = (s.f)(&mut x); eat(a
 trait Gat { type G<'x>: Debug where Self: 'x; fn g<'x>(&'x self) -> Self::G<'x>; }
 fn q2<'a, 'b, T: Gat>(t: &'b T, x: &'a u8) -> Box<dyn Debug + 'a> { Box::new(t.g()) } //~ codeless
 fn q3<T: Gat + 'static>(t: &T) -> Box<dyn Debug> { Box::new(t.g()) } //~ codeless
+// a type that says it of another lifetime, or of none
+trait Mk { type O; fn mk(&self) -> Self::O; }
+struct Hd<'a, T: Mk> { x: &'a T::O, t: T }
+struct Hv<'a, T: Mk> { x: &'a u8, t: T }
+fn m1<'a, 'b, T: Mk>(h: Hd<'a, T>, y: &'b u8) -> Box<dyn Debug + 'b> where T::O: Debug { Box::new(h.t.mk()) } //~ E0309
+fn m2<'a, T: Mk>(h: Hv<'a, T>) -> Box<dyn Debug + 'a> where T::O: Debug { Box::new(h.t.mk()) } //~ E0309
 fn main() {}
