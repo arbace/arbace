@@ -915,6 +915,11 @@
       {:array addr :n (quot (long (abi/size-of t)) (long (abi/size-of {:k :class :id cid}))) :cls cid}
       {:addr addr :cls cid})))
 
+(defn- array-elements
+  "[T N] of the type `t`: an array of arrays' innermost element type and their count, another type itself and 1."
+  [t]
+  (loop [x t n 1] (if (abi/arr? (abi/unq x)) (recur (:of (abi/unq x)) (* n (long (or (:n (abi/unq x)) 0)))) [x n])))
+
 (defn- partial-array!
   "The entry of an array of type `et` elements at `addr` being constructed (nil when they need no destruction), and part-at! tells it
   that those before `p` are constructed."
@@ -2301,14 +2306,19 @@
                                        from (:label @*f*)]
                                    (condbr! z lend lnn) (close-block!) (start! lnn)
                                    [lend from]))
-                   p (if cookie (do (emit! (list 'store ['i64 n] ['ptr (offset! raw (- csz 8))] :align 8)) (offset! raw csz)) raw)
+                   ;; (cpp-adl-off-1225: the count of the class objects, `new E[2][2]`'s 4, as both compilers write it)
+                   per (second (array-elements et))
+                   p (if cookie
+                       (let [objs (if (= 1 per) n (val! (list 'mul 'i64 n per)))]
+                         (emit! (list 'store ['i64 objs] ['ptr (offset! raw (- csz 8))] :align 8)) (offset! raw csz))
+                       raw)
                    init (:init e)]
                ;; the elements: the list's, then the rest default-initialized (a loop)
                (let [items (when (= :list (:i init)) (:items init))
                      fill (if (= :list (:i init)) (:fill init) init)
                      d (count (:cleanups @*f*))
                      ;; (cpp-diff-1223: the storage freed, after the elements constructed, when an initialization throws, [expr.new]/26)
-                     _ (when (and (not (:placement e)) (or (:dealloc e) (nil? (:alloc e))) (or cid (seq items)))
+                     _ (when (and (not (:placement e)) (or (:dealloc e) (nil? (:alloc e))) (or (abi/class? (abi/unq (first (array-elements et)))) (seq items)))
                          (push-cleanup! {:delete raw :size bytes :dealloc (or (:dealloc e) {:sym "_ZdaPv"}) :align (abi/align-of et) :places places}))
                      part (partial-array! et p)]
                  (doseq [[i it] (map-indexed vector items)]
@@ -2442,7 +2452,9 @@
                                            (val! (list 'getelementptr :inbounds 'i8 ['ptr p] ['i64 o]))))))
                (let [p (emit-rv (:e e))] (null-guarded! p #(dyncast-call! e p))))
     :delete (let [p (emit-rv (:e e))
-                  et (:to (abi/unq (:ty (:e e))))
+                  et0 (:to (abi/unq (:ty (:e e))))
+                  ;; (cpp-adl-off-1225: delete[] of an array of arrays, its elements' elements: no destructor had run)
+                  et (if (and (:array e) (:cookie e)) (first (array-elements et0)) et0)
                   cid (when (abi/class? (abi/unq et)) (:id (abi/unq et)))
                   lnn (new-label "delete.notnull") lend (new-label "delete.end")
                   isnull (val! (list 'icmp :eq 'ptr p 'null))]
