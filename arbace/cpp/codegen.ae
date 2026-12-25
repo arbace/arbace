@@ -5231,15 +5231,33 @@
     ;; lowering into OUT (gen.ll, or gen.refused), one process for the list; STD as g++ names it (gnu++17 read as c++17)
     ;; (CP336 (a), measured: P15 (b)'s full parse cache on in gen-batch read samples/io.cpp's headers back in 557 s against
     ;; 378 s parsing them, the forms the same; so off by default, CPP_GEN_FULL_CACHE=1 on: doc/cpp/CPP-SURVEY.md, CP341)
+    ;; (runtime-gen-1224: CPP_GEN_CLAIM=NAME, several processes of the build NAME over one list, each unit made by the one that makes
+    ;; OUT/claim.NAME, in a directory of its own, OUT/claim.NAME.d, whose files are then put into OUT. The list is NAME's while LIST.claim
+    ;; says so: a process that outlived its build stops, status 3, and puts nothing into the directories of the next)
     "gen-batch" (let [[lst] args]
                   (binding [ps/*full-cache* (= "1" (System/getenv "CPP_GEN_FULL_CACHE"))]
-                  (doseq [l (str/split-lines (slurp lst)) :when (seq l)]
-                    (let [[p std out a] (str/split l #"\t")
+                  (doseq [l (str/split-lines (slurp lst)) :when (seq l)
+                          :let [out (nth (str/split l #"\t") 2)
+                                build (System/getenv "CPP_GEN_CLAIM")
+                                held! (fn [] (let [f (java.io.File. (str lst ".claim"))]
+                                               (when-not (and (.exists f) (= build (str/trim (slurp f))))
+                                                 (binding [*out* *err*] (println (str "gen-batch: " lst " is no longer the build " build "'s: stopped")))
+                                                 (System/exit 3))))]
+                          :when (or (nil? build)
+                                    (do (held!) (.mkdirs (java.io.File. ^String out)) (.createNewFile (java.io.File. (str out "/claim." build)))))]
+                    (let [[p std to a] (str/split l #"\t")
+                          out (if build (str to "/claim." build ".d") to)
                           ;; (queue 411: CPP_GEN_GNU=1, the runtime's units, bin/cppi's runtime_ours: a GNU standard kept, as the oracle's
                           ;; IR was compiled: gnu++11's __GLIBCXX_TYPE_INT_N_0, limits.cc's numeric_limits<__int128>, no __STRICT_ANSI__)
                           c (gen-one p (if (= "1" (System/getenv "CPP_GEN_GNU")) (or std "c++23") (str/replace (or std "c++23") #"^gnu" "c"))
                                      out (vec (remove str/blank? (str/split (or a "") #"\s+"))))]
-                      (println (str out "\t" (if c (name c) "ok")))
+                      (when build
+                        (held!)
+                        (doseq [^java.io.File f (.listFiles (java.io.File. ^String out))]
+                          (when-not (.renameTo f (java.io.File. ^String to (.getName f)))
+                            (throw (java.io.IOException. (str f " is not put into " to)))))
+                        (.delete (java.io.File. ^String out)))
+                      (println (str to "\t" (if c (name c) "ok")))
                       (flush))))
                   (shutdown-agents) (System/exit 0))
     "judge" (let [[work known] args] (judge work known))

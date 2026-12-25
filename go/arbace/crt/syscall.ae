@@ -82,6 +82,7 @@
     ^{:line 57 :tag int} refs
     ^{:line 58 :tag int} flags ; O_* status flags and the access mode
     ^{:line 59 :tag bool} dir
+    ^{:tag (* os/File) :doc "pf is an O_PATH descriptor's own host file, for a child process alone (childFiles).\n"} pf
     ^{:tag bool :doc "opath is an O_PATH descriptor's (queue 309): no host file, its I/O EBADF; link when it is a symlink's own (O_NOFOLLOW).\n"} opath
     ^{:tag bool} link
     ^{:line 60 :tag string} path
@@ -302,8 +303,11 @@ no descriptor has then closed.
       (inc! fd))
 
     (when (not (.fdRoom s fd))
-      (when (and (== (.-refs of) 0) (!= (.-f of) nil))
-        (.Close (.-f of)))
+      (when (== (.-refs of) 0)
+        (when (!= (.-f of) nil)
+          (.Close (.-f of)))
+        (when (!= (.-pf of) nil)
+          (.Close (.-pf of))))
       (return (- eMFILE)))
 
     (inc! (.-refs of))
@@ -331,6 +335,8 @@ one for its length (Linux's fget: crt-wait-1224), so that another thread's close
 its host descriptor's number to another file.
 " ^int64 [^{:tag (* sysFile)} of]
   (dec! (.-refs of))
+  (when (and (== (.-refs of) 0) (!= (.-pf of) nil))
+    (.Close (.-pf of)))
   (when (and (== (.-refs of) 0) (!= (.-f of) nil))
     (when [err (.Close (.-f of))] (!= err nil)
       (return (eno err))))
@@ -361,12 +367,13 @@ its host descriptor's number to another file.
   (return 0 syscall/EBADF))
 
 
-;; no user address space is larger than 2^48 bytes (arm64's and riscv64's sv48's), and crt places nothing above x86-64's 2^47
-(go/func userRange "userRange is whether a count n of bytes at a can be the program's: not one that wraps, nor larger than any address space
+(go/method UserRange "UserRange is whether a count n of bytes at a can be the program's: not one that wraps, nor larger than any address space
 (access_ok, looked at before the count is cut to MAX_RW_COUNT: crt-silent-1224: write(fd, b, -1) wrote all that was mapped after b), nor one
-that ends past the program's address space, 0 bytes too (crt-diff-1224: write(fd, (void *)-4096, 0) was 0).
-" ^bool [^uint64 a ^uint64 n]
-  (and (<= n userTop) (>= (+ a n) a) (<= (+ a n) userTop)))
+that ends past the program's address space, 0 bytes too (crt-diff-1224: write(fd, (void *)-4096, 0) was 0). The end is the
+machine's own (TaskSize): held to x86-64's, an arm64 program's stack was no buffer of its own (emu-top-1224).
+" ^bool [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (let [top (.TaskSize m)]
+    (and (<= n top) (<= a (- top n)))))
 
 (go/method unplaced "unplaced is whether the description has no places to read or write at (a pipe, a terminal, a stream in memory; /dev/zero has).\n" ^bool [^{:tag (* sysFile)} of]
   (when (== (.-f of) nil)
@@ -491,7 +498,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (or (== of nil) (not (.opened of true)))
             (return (- eBADF)))
 
-          (when (not (userRange a2 a3))
+          (when (not (.UserRange m a2 a3))
             (return (- eFAULT)))
 
           (return (.readInto s of a2 (clampCount a3)))))
@@ -500,7 +507,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (or (== of nil) (not (.opened of false)))
             (return (- eBADF)))
 
-          (when (not (userRange a2 a3))
+          (when (not (.UserRange m a2 a3))
             (return (- eFAULT)))
 
           (let [n (clampCount a3)
@@ -608,7 +615,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
         (return 0))
       (case [11] ; munmap
-        (when (or (!= (% a1 PageSize) 0) (== a2 0) (> a1 (- userTop PageSize)) (> a2 (- userTop PageSize a1))) ; past the address space nothing is unmapped
+        (when (or (!= (% a1 PageSize) 0) (== a2 0) (> a1 (.TaskSize m)) (> a2 (- (.TaskSize m) a1))) ; past the address space nothing is unmapped
           (return (- eINVAL)))
 
         (.Unmap m a1 (pageUp a2))
@@ -667,7 +674,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (not (.opened of true))
             (return (- eBADF)))
 
-          (when (not (userRange a2 a3))
+          (when (not (.UserRange m a2 a3))
             (return (- eFAULT)))
 
           (when (.-dir of)
@@ -695,7 +702,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (not (.opened of false))
             (return (- eBADF)))
 
-          (when (not (userRange a2 a3))
+          (when (not (.UserRange m a2 a3))
             (return (- eFAULT)))
 
           (let [(values b ok) (.outOf s a2 (clampCount a3))]
@@ -1229,7 +1236,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [318] ; getrandom: GRND_NONBLOCK, GRND_RANDOM and GRND_INSECURE, the last two not together
         (when (or (!= (bit-and-not (conv uint32 a3) 7) 0) (== (bit-and a3 6) 6))
           (return (- eINVAL)))
-        (when (not (userRange a1 a2)) ; (0 bytes too)
+        (when (not (.UserRange m a1 a2)) ; (0 bytes too)
           (return (- eFAULT)))
 
         (return (.fillTo s a1 (clampCount a2)
@@ -1897,7 +1904,7 @@ EINVAL, a range no program has EFAULT (one iovec's length cut to MAX_RW_COUNT fi
         (when (== cnt 1)
           (set! n (clampCount n)))
         (set! all bit-or n)
-        (when (not (userRange (.Load64 (.-M s) (+ iov (* 16 i))) n))
+        (when (not (.UserRange (.-M s) (.Load64 (.-M s) (+ iov (* 16 i))) n))
           (return false (- eFAULT)))))
     (return (!= all 0) 0)))
 
@@ -2160,7 +2167,10 @@ after the wait with several threads, as readInto), put across them in order (Mem
           (case [(!= (bit-and flags oDirectory) 0)]
             (return (- eNOTDIR)))
           (case [(!= (bit-and flags oPath) 0)]
-            (return (.alloc s (addr (lit sysFile :opath true :link true :flags (bit-and-not flags oCloexec) :path (filepath/Clean path))) 0 cx)))
+            (let [(values pf err) (hostOpenPath path true)]
+              (when (!= err nil)
+                (return (eno err)))
+              (return (.alloc s (addr (lit sysFile :opath true :link true :pf pf :flags (bit-and-not flags oCloexec) :path (filepath/Clean path))) 0 cx))))
           (case [(== (bit-and flags (bit-or oCreat oExcl)) (bit-or oCreat oExcl))]
             (return (- eEXIST))))
 
@@ -2174,7 +2184,10 @@ after the wait with several threads, as readInto), put across them in order (Mem
         (when (and (!= (bit-and flags oDirectory) 0) (not (.IsDir fi)))
           (return (- eNOTDIR)))
 
-        (return (.alloc s (addr (lit sysFile :opath true :flags (bit-and-not flags oCloexec) :dir (.IsDir fi) :path (filepath/Clean path))) 0 cx))))
+        (let [(values pf err) (hostOpenPath path false)]
+          (when (!= err nil)
+            (return (eno err)))
+          (return (.alloc s (addr (lit sysFile :opath true :pf pf :flags (bit-and-not flags oCloexec) :dir (.IsDir fi) :path (filepath/Clean path))) 0 cx)))))
 
     (when (!= (bit-and flags oTmpfile) 0) ; a file with no name in the directory path, as the host makes it (crt-diff-1224: EISDIR)
       (when (not (.room s))
@@ -2729,10 +2742,10 @@ not). n past RLIMIT_NOFILE is EINVAL.
       cnt)))
 
 
-(go/method fdsMax "fdsMax is Linux's descriptor table's size (max_fds) for the open descriptors below 1<<20 (nr_open's default: emu's own descriptors\nabove it are not the program's): 64 (NR_OPEN_DEFAULT), else 128 times a power of two that holds the highest (alloc_fdtable's\nrounding; Linux's table never shrinks, this one follows the open descriptors).\n" ^int [^{:tag (* Sys)} s]
+(go/method fdsMax "fdsMax is Linux's descriptor table's size (max_fds) for the open descriptors: 64 (NR_OPEN_DEFAULT), else 128 times a power of two that holds the highest (alloc_fdtable's\nrounding; Linux's table never shrinks, this one follows the open descriptors).\n" ^int [^{:tag (* Sys)} s]
   (let [hi -1]
     (range [fd _ (.-fds s)]
-      (when (and (> fd hi) (< fd (<< 1 20)))
+      (when (> fd hi)
         (set! hi fd)))
 
     (when (< hi 64)
@@ -2756,7 +2769,7 @@ not). n past RLIMIT_NOFILE is EINVAL.
   (when (== (bit-and flags 0x20) 0) ; not MAP_ANONYMOUS: a file's mapping (queue 550)
     (return (.mmapFile s addr length prot flags fd off)))
 
-  (when [e (.mapRoom s addr length flags)] (!= e 0)
+  (when [e (.MapRoom s addr length flags)] (!= e 0)
     (return e))
 
   (when (and (!= (bit-and flags 0xf) 1) (!= (bit-and flags 0xf) 2)) ; MAP_SHARED or MAP_PRIVATE (MAP_DROPPABLE is not built)
@@ -2798,15 +2811,15 @@ not). n past RLIMIT_NOFILE is EINVAL.
     (.Protect (.-M s) a size prot)))
 
 
-(go/method mapRoom "mapRoom is do_mmap's answer to a length and a fixed place before the kind is looked at: EINVAL for 0, ENOMEM past the address space,
+(go/method MapRoom "MapRoom is do_mmap's answer to a length and a fixed place before the kind is looked at: EINVAL for 0, ENOMEM past the address space,
 EINVAL inside a page, EEXIST for MAP_FIXED_NOREPLACE where something is mapped; 0 else.
 " ^int64 [^{:tag (* Sys)} s ^uint64 addr ^uint64 length ^uint64 flags]
   (when (== length 0)
     (return (- eINVAL)))
-  (when (> length (- userTop PageSize)) ; TASK_SIZE
+  (when (> length (.TaskSize (.-M s)))
     (return (- eNOMEM)))
   (when (!= (bit-and flags 0x100010) 0)
-    (when (> addr (- userTop PageSize (pageUp length)))
+    (when (> addr (- (.TaskSize (.-M s)) (pageUp length)))
       (return (- eNOMEM)))
     (when (!= (% addr PageSize) 0)
       (return (- eINVAL)))
@@ -2818,7 +2831,8 @@ EINVAL inside a page, EEXIST for MAP_FIXED_NOREPLACE where something is mapped; 
 maps it: an offset not page-aligned EINVAL, a closed descriptor EBADF, no mapping type EINVAL, then the host's mapping of the file
 (hostMapFile: the file's own pages, a shared mapping's writes the file's, a private one copy-on-write; the host's errno, ENODEV for no
 regular file, EACCES for the descriptor's mode) at the guest's address (MAP_FIXED's, else Mem.Place's), read-only without PROT_WRITE.
-Where the host has no file mapping (TamaGo) the file's bytes from off are copied in, to its end (the rest zero): a private copy.
+Where the host has no file mapping (TamaGo) the file's bytes from off are copied in, to its end (the rest zero): a private copy; ENODEV for a
+shared mapping of a descriptor open for reading and writing.
 " ^int64 [^{:tag (* Sys)} s ^uint64 addr ^uint64 length ^uint64 prot ^uint64 flags ^int fd ^uint64 off]
   (when (!= (% off PageSize) 0)
     (return (- eINVAL)))
@@ -2831,7 +2845,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
           write (!= (bit-and prot 2) 0)
           fixed (!= (bit-and flags 0x100010) 0)
           size (pageUp length)]
-      (when [e (.mapRoom s addr length flags)] (!= e 0)
+      (when [e (.MapRoom s addr length flags)] (!= e 0)
         (return e))
 
       (when (or (== (bit-and flags 0xf) 0) (> (bit-and flags 0xf) 3))
@@ -2868,7 +2882,10 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
         (when (!= err syscall/ENOSYS)
           (return (eno err))))
 
-      ;; no host mapping: a copy of the file's bytes
+      ;; no host mapping: a copy of the file's bytes, none for a shared mapping that may be written: what is written there would never be the
+      ;; file's (emu-shared-map-1224), so it is refused with the errno of a file system that maps none
+      (when (and (!= kind 2) (== (bit-and (.-flags of) syscall/O_ACCMODE) syscall/O_RDWR))
+        (return (- eNODEV)))
       (let [a (.mmap s addr length 3 (bit-or (bit-and flags 0x100050) 0x22) -1 0)]
         (when (< a 0)
           (return a))
@@ -2908,7 +2925,6 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
     (.advise (.-M s) a (+ a (pageUp length)) drop)))
 
 
-(go/const ^{:tag uint64 :val 140737488355328 :doc "userTop is the end of x86-64's user address space (47 bits, Linux's TASK_SIZE rounded up).\n"} userTop 0x800000000000)
 
 
 ^{:go/end 897} (go/method mremap ^int64 [^{:tag (* Sys)} s ^uint64 old ^uint64 oldsz ^uint64 newsz ^int flags]
@@ -2917,10 +2933,11 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
 
   (set! (values oldsz newsz) (values (pageUp oldsz) (pageUp newsz)))
   ;; the lengths' edges, as Linux's raw mremap answers them (main's mremap-raw.c, Linux 7.3.9): a length that rounds to 0 (an old
-  ;; one of 0: only a shared mapping's, which crt has not) or past the user address space (x86-64's 47 bits), EINVAL, nothing
+  ;; one of 0: only a shared mapping's, which crt has not) or past the user address space, EINVAL, nothing
   ;; unmapped (the review of 2dc6514e3e: old + oldsz wrapped)
-  (when (or (== newsz 0) (== oldsz 0) (> newsz (- userTop PageSize)) (> oldsz (- userTop PageSize)) (> (+ old oldsz) (- userTop PageSize)))
-    (return (- eINVAL)))
+  (let [top (.TaskSize (.-M s))]
+    (when (or (== newsz 0) (== oldsz 0) (> newsz top) (> oldsz top) (> (+ old oldsz) top))
+      (return (- eINVAL))))
 
   (when (<= newsz oldsz)
     (when (< newsz oldsz)
@@ -3307,20 +3324,26 @@ the flags were not read).
     (return (- eINVAL)))
 
   (let [name (.CString (.-M s) p)
-      (values path e) (.resolve s dirfd name)]
+      (values path e) (.resolve s dirfd name)
+      ^{:tag (* os/File)} pf nil]
     (when (and (== name "") (!= dirfd sysAtFDCWD))
       (let [of (.get s dirfd)]
         (when (== of nil)
           (return (- eBADF)))
 
         (when (.-link of)
+          (set! pf (.-pf of))
           (set! (values path e) (values (.-path of) 0)))))
 
     (when (!= e 0)
       (return e))
 
     (let [tmp (make (slice byte) (min (conv uint64 (conv int32 size)) (<< 1 16)))
-        (values k err) (syscall/Readlink path tmp)]
+          ^int k 0
+          ^error err (zero error)]
+      (if (!= pf nil)
+        (set! (values k err) (hostReadlinkFd pf tmp))
+        (set! (values k err) (syscall/Readlink path tmp)))
       (when (!= err nil)
         (return (eno err)))
 
@@ -3353,6 +3376,21 @@ signal it does not block is pending for it: one delivered already interrupts not
         (return r))
       (when (and (.-ran c) (.-norestart c))
         (return (- eINTR)))))
+  0)
+
+
+(go/method SyscallFramed "SyscallFramed is SyscallSig for a machine that sets the handlers' frames up itself (Framed: x86i): no handler has run when it
+returns, so a wait to be made again once they have (SA_RESTART) answers -ERestartSys, and the machine takes its instruction back, as
+handle_signal does, before the frames.
+" ^int64 [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6]
+  (while true
+    (let [(values r c) (.syscallIn s n a1 a2 a3 a4 a5 a6)]
+      (when (and (!= r (- ERestartSys)) (!= r (- eRestartNoHand)))
+        (return r))
+      (when (.-ran c)
+        (when (or (.-norestart c) (== r (- eRestartNoHand)))
+          (return (- eINTR)))
+        (return r))))
   0)
 
 
@@ -3655,7 +3693,7 @@ as timeval_valid (EINVAL), armed, and the old one written (its value the time le
 (go/method waitRound "waitRound is one turn of a wait for a signal (pause, sigsuspend, sigtimedwait; to deadline when timed): with several threads
 the thread blocks until Interrupt or its deadline; with one, a real wait to the deadline or ITIMER_REAL's expiry (a child alive:
 10 ms at most). A wait nothing can end is the deadlock fault (SIGABRT, 134): one thread, no deadline, no timer armed, no child;
-several, the scheduler's.
+several, the scheduler's. Named limit: Linux waits on, for a signal from outside the program, which crt never sees.
 " [^{:tag (* Sys)} s ^bool timed ^time/Time deadline]
   (if (.threaded s)
     (let [cur (.-Cur (.-Sched s))]
@@ -3669,7 +3707,8 @@ several, the scheduler's.
     (let [armed (not (.IsZero (.-itEnd s)))
           ^time/Duration d (* 10 time/Millisecond)]
       (when (and (not timed) (not armed) (== (len (.-procs s)) 0))
-        (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)"))))
+        ;; the program's end by name: bare, Syscall's recovery made it the call's EFAULT (crt-wait-forever-1224)
+        (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg "deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)")))))
       (when timed
         (set! d (time/Until deadline)))
       (when (and armed (or (not timed) (.Before (.-itEnd s) deadline)))
@@ -3830,6 +3869,10 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
 
 
   0)
+
+
+(go/method Action "Action is the action of sig (1 to 64) as rt_sigaction left it: handler, flags, restorer, mask (x86i's frames).\n" ^{:tag (array 4 uint64)} [^{:tag (* Sys)} s ^int sig]
+  (aget (.-actions s) sig))
 
 
 (go/method curTask "curTask is the running thread's task, nil before the first clone.
@@ -4181,13 +4224,15 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
         (.putStat s buf nil)
         (return 0))
 
-      ;; queue 309: an O_PATH descriptor's file by its path (a symlink's own, O_NOFOLLOW's)
+      ;; queue 309: an O_PATH descriptor's file (a symlink's own, O_NOFOLLOW's): the host's descriptor's, which a removed name keeps
+      ;; (crt-wait-forever-1224), by its path where the host has none
       (when (.-opath of)
         (let [^os/FileInfo fi (zero os/FileInfo)
               ^error err (zero error)]
-          (if (.-link of)
-            (set! (values fi err) (os/Lstat (.-path of)))
-            (set! (values fi err) (os/Stat (.-path of))))
+          (cond
+            (!= (.-pf of) nil) (set! (values fi err) (.Stat (.-pf of)))
+            (.-link of) (set! (values fi err) (os/Lstat (.-path of)))
+            :else (set! (values fi err) (os/Stat (.-path of))))
           (when (!= err nil)
             (return (eno err)))
 
@@ -4355,21 +4400,50 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
       (conv int64 off))))
 
 
-(go/method WriteBack "WriteBack writes b to fd's file at off, whatever the description's O_APPEND (emu's shared file mappings' write-back,
-queue 310: Linux's page cache writes a mapped page in place): the bytes written, or -errno (EBADF, a pipe's ESPIPE, a directory's EISDIR, the host's).
-" ^int64 [^{:tag (* Sys)} s ^int fd ^{:tag (slice byte)} b ^int64 off]
-  (let [of (.get s fd)]
+(go/type Held "Held is an open file description kept for a mapping of its file (emu's shared file mappings; emu-shared-map-1224), as Linux's mapping
+keeps its struct file: no descriptor of the program's, so RLIMIT_NOFILE does not count it, no dup gives its number, no execve passes it on
+and no close of the program's ends it. Drop lets it go; its host file is closed with the last descriptor and the last Held of it.
+" (struct
+    ^{:tag (* sysFile)} of))
+
+(go/method Hold "Hold keeps the description of the program's descriptor fd: nil and -EBADF for none, -ENODEV for one with no host file (a pipe's end in memory, a
+directory).\n" [^{:tag (* Sys)} s ^int fd] :results [(* Held) int64]
+  (let [of (.getIO s fd)]
     (when (== of nil)
-      (return (- eBADF)))
+      (return nil (- eBADF)))
+    (when (or (== (.-f of) nil) (.-dir of))
+      (return nil (- eNODEV)))
+    (inc! (.-refs of))
+    (return (addr (lit Held :of of)) 0)))
 
-    (when (== (.-f of) nil)
-      (return (- eSPIPE)))
+(go/method Again "Again is the description kept once more, for the other part of a mapping cut in two.\n" ^{:tag (* Held)} [^{:tag (* Held)} h]
+  (inc! (.-refs (.-of h)))
+  (addr (lit Held :of (.-of h))))
 
-    (when (.-dir of)
-      (return (- eISDIR)))
+(go/method Drop "Drop lets the description go: 0, or the -errno of its host file's close when nothing else keeps it.\n" ^int64 [^{:tag (* Held)} h]
+  (.drop (.-of h)))
 
-    (let [(values k err) (pwriteInPlace (.-f of) b off)]
-      (when (and (!= err nil) (== k 0))
+(go/method Size "Size is the size of the file, or -errno: a regular file's by stat, another's (a block device's) by its end, the description's place put back.\n" ^int64 [^{:tag (* Held)} h]
+  (let [f (.-f (.-of h))
+        (values fi err) (.Stat f)]
+    (when (!= err nil)
+      (return (eno err)))
+    (when (.IsRegular (.Mode fi))
+      (return (.Size fi)))
+    (let [(values cur ^:assign err) (.Seek f 0 1)]
+      (when (!= err nil)
         (return (eno err)))
+      (let [(values end ^:assign err) (.Seek f 0 2)]
+        (when (!= err nil)
+          (return (eno err)))
+        (when [(values _ err) (.Seek f cur 0)] (!= err nil)
+          (return (eno err)))
+        end))))
 
-      (conv int64 k))))
+(go/method WriteBack "WriteBack writes b to the file at off, whatever the description's O_APPEND (a shared mapping's write-back, queue 310: Linux's page cache
+writes a mapped page in place): the bytes written, or -errno.
+" ^int64 [^{:tag (* Held)} h ^{:tag (slice byte)} b ^int64 off]
+  (let [(values k err) (pwriteInPlace (.-f (.-of h)) b off)]
+    (when (and (!= err nil) (== k 0))
+      (return (eno err)))
+    (conv int64 k)))

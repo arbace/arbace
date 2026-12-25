@@ -29,7 +29,7 @@ the round trip passes `jdk/forms`.
 |---|---|---|
 | `arbace/repr/java/print.ae` | `arbace.repr.java.print` | the printer: reading converted files, names and imports, the declarations index and the expressions' types, types, annotations, code, declarations, files, the CLI |
 | `arbace/repr/java/roundtrip.ae` | `arbace.repr.java.roundtrip` | the round trip's comparator: forms, text and class files, results, references, known differences with their reasons; the text level (`text`) |
-| `arbace/repr/java/full.ae` | `arbace.repr.java.full` | mode `:full`'s record: spans, the canonical text and hash of a form, `record-hashes` (the reader's), `strip` (below, "Mode :full as built") |
+| `arbace/repr/java/full.ae` | `arbace.repr.java.full` | mode `:full`'s record: spans, the canonical text and mark of a form, `record-marks` (the reader's), `strip` (below, "Mode :full as built") |
 | `arbace/repr/java/layout.ae` | `arbace.repr.java.layout` | the converter's writer of `.ae` text (until 2026-10-17 `arbace.repr.java.print`, renamed by R1) |
 | `bin/repr-java` | | the verbs `print` (on the tools' host, `bin/lib/tools.bash`'s `arbace_tool`) and `roundtrip` |
 | `bin/lib/repr-java/roundtrip` | | the round trip's driver (its header) |
@@ -292,17 +292,18 @@ bin/repr-java roundtrip [--corpus ...] --text | --text-only [--record]
 **What the reader records** (`arbace.repr.java.full`; SPEC §14, 6). The forms are mode `:lines`'
 with two metadata keys more, written on lines of their own before the form:
 
-- `:java/at [start end hash]` on every declaration of javac's tree that a form stands for whole:
+- `:java/at [start end mark]` on every declaration of javac's tree that a form stands for whole:
   each top-level class, module and package declaration, and each member of a top-level or member
   class (field, method, constructor, initializer, member class; an enum's constants as one, their
   `constants` form). `start` and `end` are javac's positions (`TreeInfo.getStartPos`, `getEndPos`
   with the unit's `EndPosTable`, which javac keeps since repr/java passes it a diagnostic
   listener): UTF-16 offsets into the file's text, from the first modifier or annotation to the
-  closing brace or semicolon. `hash` is the form's: of a member the whole form, of a class its
-  skeleton (the class with its positioned members as their starts), a 32-bit `String.hashCode`
+  closing brace or semicolon. `mark` is the form's: of a member the whole form, of a class its
+  skeleton (the class with its positioned members as their starts), the SHA-256
+  (`"sha256:HEX"`; a 32-bit `String.hashCode`, a number, until 2026-12-24, read as no mark)
   of a canonical text of the forms as the core's reader reads them (metadata included, but the
   `:java/` keys; maps and sets sorted), the same on the frozen JVM and on the tools' host. The
-  reader writes each file with the forms numbered, reads it back and writes the hashes in.
+  reader writes each file with the forms numbered, reads it back and writes the marks in.
 - `:java/file {:text t :at [start ...]}` on the file's first form: the Java file's text (as javac
   read it: `getCharContent`) and the starts of its top-level forms in their order.
 
@@ -314,7 +315,7 @@ they are in. Positions below a member (statements, expressions) are not recorded
 
 **What the printer does** (`java-text-full`, `class-text-full`). A file whose top-level forms are
 the ones its record names (their starts, in order) is its text, with each positioned form in its
-span: a form that is the one recorded (its hash the recorded one) is the text of its span, a
+span: a form that is the one recorded (its mark the recorded one) is the text of its span, a
 class through its own text (between its members' spans) with each member in turn; a form that
 is not is printed anew by the lines layout's code, as the text at its span (its lines indented
 as the line it starts on), its own members that are the ones recorded again their text.
@@ -456,7 +457,10 @@ All as recommended:
 **Decided (2026-10-18, the user): JF1-JF5** as built: unedited declarations printed as their
 recorded text, edited ones anew (JF1); the declaration the unit printed anew (JF2); source choices
 held as text only (JF3); the text level in `bin/gate --full` (JF4); a 32-bit `String.hashCode` of
-a canonical text for edits (JF5).
+a canonical text for edits (JF5 (a)).
+
+**Decided again (2026-12-24, the user): JF5 (b)**, a SHA-256: `Aa` and `BB` have one `hashCode`, so a
+member edited from the one to the other printed as its old text (java-marks-1224).
 
 ## The conformance corpus's syntax (REAP5b, 2026-10-25)
 

@@ -30,8 +30,8 @@ link_flags() {
 # aot_key: what the compiled namespaces' tree is a function of (standalone S6, SA144, SA157):
 # the runtime key (bin/lib/version.bash; the program that compiles them has that runtime) and
 # Arbace's sources (the namespaces compiled and the back end, arbace.c2j, which compiles them):
-# bin/lib/version.bash's arbace_aot_key, the embedded ones since GT2 (doc/GATE-SURVEY.md, GTS5 (a))
-aot_key() { arbace_aot_key "$root"; }
+# bin/lib/version.bash's arbace_aot_key, the embedded ones since GT2 (doc/GATE-SURVEY.md, GTS5 (a)); and c2j's switches when one is set
+aot_key() { arbace_switched "$(arbace_aot_key "$root")" aot; }
 
 # aot_key_write DIR: records the key of the tree DIR just made, in DIR.key, and beside it the runtime
 # key it was made with, in DIR.runtime (JCS76 (a): aot_key hashes the runtime with Arbace's
@@ -173,6 +173,9 @@ host_arch() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; 
 # first whose compiled namespaces' key is the checkout's (aot_key: the runtime and Arbace's
 # sources) and whose executable's runtime is the checkout's; else stage 0's compiled again when its
 # runtime is the checkout's (seed_aot), else a --build for the host's architecture first
+# (the build made when there is none is the sourcing script's own function build; bin/arbace-go's, which builds in this process, under
+# the lock of target/arbace-go: the others start bin/arbace-go --build, which takes it)
+program_build=build
 program_base() {
   local k rk c e
   k=$(aot_key); rk=$(arbace_runtime_key "$root")
@@ -196,7 +199,7 @@ program_base() {
     fi
   fi
   echo "== no shipped build of the checkout's compiled namespaces (key ${k:0:12}): --build for $(host_arch) first" >&2
-  (arches=$(host_arch) build) || return 1
+  (arches=$(host_arch) $program_build) || return 1
   base_exe=$dir/$(host_arch)/arbace base_aot=$dir/aot
 }
 

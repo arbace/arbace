@@ -47,7 +47,29 @@
 
 
 
-(go/type ChildAttr "ChildAttr is what a vfork child asked of its process before its execve, which the host process takes at its start: a new\nsession (setsid), a process group (setpgid's pgid, 0 its own), and the signals it ignores (execve keeps SIG_IGN; bit sig-1).\n" (struct ^bool Setsid ^bool Setpgid ^int Pgid ^uint64 Ignored))
+(go/type ChildAttr "ChildAttr is what a vfork child asked of its process before its execve, which the host process takes at its start: a new\nsession (setsid), a process group (setpgid's pgid, 0 its own), and the signals it ignores (execve keeps SIG_IGN; bit sig-1); its signal mask,\nand the signals pending (PendText), which execve keeps too.\n" (struct ^bool Setsid ^bool Setpgid ^int Pgid ^uint64 Ignored ^uint64 Mask ^string Pending))
+
+
+(go/type Pending "Pending is a signal pending over an execve: its number, si_code and sender.\n" (struct ^int Sig ^int32 Code ^int32 Pid ^uint32 Uid))
+
+
+(go/func PendText "PendText is ps as Exec's --sigpend, which ReadPend reads: SIG:CODE:PID:UID, a comma between two.\n" ^string [^{:tag (slice Pending)} ps]
+  (let [b (addr (lit strings/Builder))]
+    (range [i p ps]
+      (when (> i 0)
+        (.WriteByte b (conv byte \,)))
+      (fmt/Fprintf b "%d:%d:%d:%d" (.-Sig p) (.-Code p) (.-Pid p) (.-Uid p)))
+    (.String b)))
+
+
+(go/func ReadPend "ReadPend is PendText's signals.\n" [^string s] :results [(slice Pending) error]
+  (let [^{:tag (slice Pending)} out nil]
+    (range [_ w (strings/Split s ",")]
+      (let [p (lit Pending)]
+        (when [(values n err) (fmt/Sscanf w "%d:%d:%d:%d" (addr (.-Sig p)) (addr (.-Code p)) (addr (.-Pid p)) (addr (.-Uid p)))] (or (!= n 4) (!= err nil) (< (.-Sig p) 1) (> (.-Sig p) 64))
+          (return nil (fmt/Errorf "--sigpend %q: not SIG:CODE:PID:UID" w)))
+        (set! out (append out p))))
+    (return out nil)))
 
 
 
@@ -167,6 +189,10 @@
       (when (!= (.-TmpDir ps) "")
         (set! args (append args "--tmpdir" (.-TmpDir ps))))
 
+      (when (!= (.-Mask attr) 0)
+        (set! args (append args "--sigmask" (fmt/Sprintf "%#x" (.-Mask attr)))))
+      (when (!= (.-Pending attr) "")
+        (set! args (append args "--sigpend" (.-Pending attr))))
       (set! args (append args "--sigign" (fmt/Sprintf "%#x" (.-Ignored attr)) "--exec" host))
       (when (== (len argv) 0)
         (set! argv (lit (slice string) path)))
@@ -407,7 +433,17 @@
     (when (== env nil)
       (set! env (lit (slice string))))
 
-    (os/StartProcess self args (addr (lit os/ProcAttr :Dir dir :Env env :Files files :Sys sp)))))
+    ;; the files by their own descriptors: os.StartProcess asks Fd, which makes a pipe blocking for all who share it (emu-signals-1224)
+    (let [fds (make (slice uintptr) (len files))]
+      (range [i f files]
+        (aset fds i (bit-not (conv uintptr 0)))
+        (when (!= f nil)
+          (when [n (crt/HostFd f)] (>= n 0)
+            (aset fds i (conv uintptr n)))))
+      (let [(values pid err) (syscall/ForkExec self args (addr (lit syscall/ProcAttr :Dir dir :Env env :Files fds :Sys sp)))]
+        (when (!= err nil)
+          (return nil (addr (lit os/PathError :Op "fork/exec" :Path self :Err err))))
+        (os/FindProcess pid)))))
 
 
 ^{:go/end 439} (go/func hostPoll "hostPoll is one look at the host child p (WNOHANG; WNOWAIT when keep, by waitid): whether it ended, its wait status and its\nusage (struct rusage's 144 bytes; nil with keep).\n" [^{:tag (* os/Process)} p ^bool keep] :results [bool int
@@ -485,6 +521,6 @@
 
 
 
-(go/var ^{:tag string :doc "injEmu, from EMU_INJECT, is the address space's injected fault (the negative controls of rv64i's linux programs,\nemu-protect-1223): hole makes mprotect over a range with a hole change nothing (AS.Protect), unchecked makes the kernel's own\naccess to a buffer ask only that its pages be mapped, not that they permit it (AS.User).\n"} injEmu
+(go/var ^{:tag string :doc "injEmu, from EMU_INJECT, is the address space's injected fault (the negative controls of rv64i's linux programs,\nemu-protect-1223): hole makes mprotect over a range with a hole change nothing (AS.Protect), unchecked makes the kernel's own\naccess to a buffer ask only that its pages be mapped, not that they permit it (AS.User); eio fails every write-back of a shared file\nmapping (writeBack).\n"} injEmu
 
   (os/Getenv "EMU_INJECT"))

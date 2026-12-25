@@ -624,6 +624,18 @@ attribute, written like an element value (§4.4).
 permitted subclasses are those declared in the same top-level Java form or source file.
 `^:non-sealed` is accepted and has no trace in the class file.
 
+A class whose direct superclass or superinterface is sealed and does not permit it is refused when it is defined, as the
+JVM refuses to derive it at load (JVMS 5.3.5): `java.lang.IncompatibleClassChangeError` with java 26's words,
+"Failed listed permitted subclass check: class C is not a permitted subclass of S" (the superclass first, then the
+interfaces from the last), on the interpreter and on the core
+(`arbace.classes.interp/check-sealed!`, js-java-words-1224); j2g refuses it as an error of its run
+(`arbace.j2g.checks/sealed-violations`). javac refuses such a source, so the forms come only from a read that assumes
+compiling code (`read --no-javac`, JFS127 (a)) or from classes read apart. The permitted classes are the permits
+clause's, else those inferred in the sealed class's own compilation; j2g looks at a permits clause alone (its world does
+not record a compilation unit), and neither looks at a sealed class of jrt's, nor at the JVM's other
+check, a class that is not public in another package than the sealed one that names it. Class files are asked by the loader
+(`arbace.lang.Bytecode/permittedBy`), b2j by the same, and the core (doc/core/SPEC.md §49.12) alone: `check-sealed!` is not on their roads.
+
 ### 4.14 Modules and packages
 
 ```clojure
@@ -963,6 +975,10 @@ where Arbace converts exactly as javac does, and are explicit elsewhere.
   the constant, as in javac (it does not initialize the field's class). For classes loaded
   from class files the compiler reads their `ConstantValue` attributes, which reflection cannot
   see.
+  The constant is the one of the forms defined when the reading class is analyzed: Arbace compiles from sources, so a
+  class whose constant changes is read again and every class that reads it sees the new value. The JVM keeps the value a
+  class file was compiled with (JLS 13.4.9) until that class is compiled again (js-java-words-1224: ConstLib recompiled
+  alone, java 26 prints the old values, the interpreter the new; Arbace is not binary compatible with Java, CLAUDE.md).
 - **Arrays.** `(.clone a)` on an array type is the public array `clone()` returning the array
   type, as in Java (JLS 10.7): the compiler calls `clone()` on the array class and follows it
   with a `checkcast` to the array type, as javac does. `getClass()` has its usual erased type
@@ -1453,6 +1469,12 @@ the call's method symbol as `^{:type-args [...]}`), static and module imports, t
 `@Override`, unnamed variables, compact source files (an implicitly declared class is a final
 `defclass` with `:package ""` and its `main`), instance main methods, and `strictfp` leave
 nothing beyond what their translation shows.
+A run finds a program's main method as java 26's launcher does (JLS 12.1.4; java-right-1224: `test/java/run.ae`'s and
+`arbace.jvm.run`'s `main-method`): `main(String[])`, else `main()`, static or of an object that the class's no-argument
+constructor makes. It refuses what the launcher refuses, with its text and status 1, before the class is initialized
+(`launch-error`, jdk26u's `LauncherHelper.validateMainMethod`): no main method, and for an instance one an abstract class, a
+non-static member class, no or a private no-argument constructor. The method called is JNI's lookup's (`call-main!`), a
+NoSuchMethodError when it is static and the one the class was judged by is not, or the other way. A program compiled by j2g (`program-entry-main`) still needs a static `main(String[])`.
 
 A class instance creation's type arguments are recorded as the source wrote them (java-print-1129,
 2026-11-29: JFS75 (b)'s model for the class instance creation, DECISION 538-1), though they leave no
@@ -2329,12 +2351,12 @@ repr/java's `print` (`arbace.repr.java.print`, `bin/repr-java print`, since 2026
 
 6. **Mode `:full`** (`bin/repr-java read --full`, since 2026-10-18; PRINTER-NOTES.md, "Mode :full
    as built"). The forms are mode `:lines`' with a record as metadata: `:java/at [start end
-   hash]` on each top-level form and each member of a top-level or member class (javac's
-   positions, UTF-16 offsets into the file's text; the hash of the form, of a class its skeleton,
-   its positioned members as their starts), and `:java/file {:text t :at [start ...]}` on the
+   mark]` on each top-level form and each member of a top-level or member class (javac's
+   positions, UTF-16 offsets into the file's text; the mark, the SHA-256 of a canonical text of the form, of a class
+   of its skeleton, its positioned members as their starts), and `:java/file {:text t :at [start ...]}` on the
    file's first form (the Java file's text, its top-level forms' starts). Without the record
    (the `:java/` keys) they are mode `:lines`' forms. `print`'s full layout, the default for them,
-   prints a declaration that is the one recorded (its hash the recorded one) as its text, a class
+   prints a declaration that is the one recorded (its mark the recorded one) as its text, a class
    through its own text with its members in their spans, and one that is not anew: an unedited
    file is the original byte for byte, and javac compiles it to the original's class files.
 

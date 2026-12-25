@@ -455,11 +455,31 @@
 
 (def expected-refusals
   "The namespaces whose refusals the check requires, by namespace a set of [HEAD CLASS]: any other refusal, or one of these
-  missing, fails it. cr9.classes, CR9-9 (a)'s fixture: none (its forms were refused as new-instance, their vars then the
-  runtime's, every probe equal). cr9.final: its deftype's set! of a field not mutable, which the JVM's compiler refuses
-  (\"Cannot assign to non-mutable\", the review's F4)."
+  missing, fails it. cr9.classes, CR9-9 (a)'s fixture, and cr9.final: none (cr9.classes' forms were refused as new-instance,
+  their vars then the runtime's, every probe equal)."
   {"cr9.classes" #{}
-   "cr9.final" #{["deftype Fin" "set!-of-a-field-not-mutable"]}})
+   "cr9.final" #{}})
+
+(def ^:private field-set-form
+  "cr9.final's refused form (the review's F4): a set! of a deftype's field not mutable."
+  "(deftype Fin [a] Pf (fa [_] (set! a 9) a) (fb [_ x] [a x]))")
+
+(defn- field-set-refusal
+  "Who refuses field-set-form, evaluated in cr9.final: [:compiler MESSAGE], the closure compiler's analysis (the JVM's
+  refusal, since clj-left-1222: stage 0 from the seed of 2026-12-24 on), or, of a stage 0 from an older seed, which takes
+  it, [:lowering MESSAGE]; [:taken nil] when neither does. On a stage 0 whose compiler refuses the form nothing reaches
+  the lowering's own refusal (set!-of-a-field-not-mutable)."
+  [ns-sym]
+  (binding [*ns* (the-ns ns-sym)]
+    (let [f (read-string field-set-form)]
+      (try (eval f)
+           (binding [cl/*n* (volatile! -1)]
+             (try (cl/lower-form (cl/analyze ns-sym f) false)
+                  [:taken nil]
+                  (catch arbace.lang.ExceptionInfo e [:lowering (.getMessage e)])))
+           (catch Throwable t
+             [:compiler (some (fn [^Throwable c] (re-find #"Cannot assign to non-mutable: a" (str (.getMessage c))))
+                              (take-while some? (iterate (fn [^Throwable c] (.getCause c)) t)))])))))
 
 (def code-controls
   "By namespace, the controls of the lowering's and the evaluator's code (CR9-9, SPEC §24.28): [NAME WHAT WHERE], WHERE :load
@@ -1582,6 +1602,10 @@
         (say (= got ex) (str "the refusals as expected (CR9-9 (a)): " (count refused) " refused"
                              (if (seq ex) (str ", " (pr-str (sort ex))) "")
                              (when (not= got ex) (str "; got " (pr-str (sort got))))))))
+    (when (= "cr9.final" (str ns-sym))
+      (let [r (field-set-refusal ns-sym)]
+        (say (contains? #{[:compiler "Cannot assign to non-mutable: a"] [:lowering "lower: set! of a field not mutable: a"]} r)
+             (str "a set! of a field not mutable refused (the review's F4): " (pr-str r)))))
     (when (seq jvm)
       (println (str "        the JVM's answers (test/core/clojure/cr9/jvm-answers.edn): " n-jvm " probes of "
                     (count jvm) " targets judged by them, not by " refn "; " refn " own differs on " n-jvm-wrong

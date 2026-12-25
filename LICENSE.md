@@ -74,9 +74,9 @@ the Go distribution with TamaGo's changes; the GOROOT pinned by `seed/goroot.sha
 rights reserved. Use of this source code is governed by a BSD-style license that can be found in the LICENSE file.") is kept in
 the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
 
-- `overlay/go/runtime/proc.ae` and `overlay/go/runtime/runtime2.ae`: `src/runtime/proc.go` and `runtime2.go`, converted by
-  `bin/repr-go read` and patched (doc/go/JRT-NOTES.md). `overlay/go/runtime/arbace_local.ae` and `overlay/go/runtime.ae` are
-  Arbace's own (EPL 1.0).
+- `overlay/go/runtime/proc.ae`, `overlay/go/runtime/runtime2.ae` and `overlay/go/runtime/panic.ae`: `src/runtime/proc.go`,
+  `runtime2.go` and `panic.go`, converted by `bin/repr-go read` and patched (doc/go/JRT-NOTES.md).
+  `overlay/go/runtime/arbace_local.ae` and `overlay/go/runtime.ae` are Arbace's own (EPL 1.0).
 - `overlay/go/reflect/arbace_named.ae` (goi's run-time named types, doc/go/GOI-SPEC.md): Arbace's addition to package `reflect`,
   written on `src/reflect/type.go`'s own types and helpers; under this license for the parts it adapts. `overlay/go/reflect.ae` is
   Arbace's own.
