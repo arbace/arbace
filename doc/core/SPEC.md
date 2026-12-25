@@ -34761,6 +34761,8 @@ neighbours that must stay as they are.
 | arm64, a weak symbol nobody defines, relative to the place | address 0, or out of range | BL, B, CBZ, TBZ and MOVW_PREL count from the next instruction; ADR, LDR (literal), PREL and ADRP give the place, but ADRP of a hidden or internal one address 0's page: ld.lld's bytes |
 | the system call's number (amd64, arm64), rt_sigaction's signal | 64 bits looked at | 32, as Linux does; riscv64's a7 stays whole (`mach-{amd64,arm64}-number-high.s`) |
 | an executable that is ELF32, another machine's, not ET_EXEC, with PT_INTERP or program headers of another size | loaded | refused by name, `:executable` |
+| a segment of 16 MiB or more from 0x10000 or 0x400000 (riscv-gcc-1225: mini.c's 48 MiB arena under gcc) | its bytes copied from crt's read-only data at 0x1000000 after the segment was mapped over it: zeros | copied from crt's static data (0x8000000 on, a few MiB: `own-data` of arbace.kernel.asm.run follows crt's Mem.Static); a segment over that data, where the state lies, refused by name, `:executable`, one wholly above it run (`mach-riscv64-bigbss.s`, `-hugebss.s`, `-highexe.s`) |
+| the program's own mmap with MAP_FIXED, munmap or mremap over that data (asm-statics-1225) | passed on: crt replaced the state, and the run went on | a trap by name, as over the program's code (`mach-riscv64-mapown.s`) |
 
 A table's key that nothing reads is refused as well. The decoder of amd64 (arbace.asm.amd64.decode) is unchanged: it follows llvm-mc, which
 takes the two amd64 encodings above; the lifting's front (`arbace.kernel.asm.amd64`) is where the processor's answer stands.
