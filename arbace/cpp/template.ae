@@ -6315,9 +6315,29 @@
             (#{">" ")" "]"} t) (recur (inc i) (dec d) (conj seg (get ts i)) out)
             :else (recur (inc i) d (conj seg (get ts i)) out)))))))
 
+(defn- requires-end
+  "The index of the token after the requires-clause at `i` of the tokens `ts`, primaries joined by && and || ([temp.pre]/1), or nil."
+  [ts i]
+  (let [tx (fn [i] (nth (get ts i) 1 nil))
+        id? (fn [i] (and (tx i) (re-matches #"[A-Za-z_]\w*" (tx i))))
+        bal (fn [i o c] (loop [i (inc i) d 1] (let [t (tx i)] (cond (nil? t) i (= t o) (recur (inc i) (inc d)) (= t c) (if (= d 1) (inc i) (recur (inc i) (dec d))) :else (recur (inc i) d)))))
+        ;; (`>>` closes two)
+        angle (fn [i] (loop [i (inc i) d 1] (let [t (tx i)] (cond (nil? t) i (= t "(") (recur (bal i "(" ")") d) (= t "<") (recur (inc i) (inc d))
+                                                                  (= t ">") (if (= d 1) (inc i) (recur (inc i) (dec d))) (= t ">>") (if (<= d 2) (inc i) (recur (inc i) (- d 2)))
+                                                                  :else (recur (inc i) d)))))
+        prim (fn [i] (cond (= "(" (tx i)) (bal i "(" ")")
+                           (= "requires" (tx i)) (let [i (if (= "(" (tx (inc i))) (bal (inc i) "(" ")") (inc i))] (when (= "{" (tx i)) (bal i "{" "}")))
+                           (or (id? i) (= "::" (tx i)))
+                           (loop [i (if (= "::" (tx i)) (inc i) i)]
+                             (let [i (inc i) i (if (= "<" (tx i)) (angle i) i)]
+                               (cond (and (= "::" (tx i)) (= "template" (tx (inc i)))) (recur (+ i 2)) (and (= "::" (tx i)) (id? (inc i))) (recur (inc i)) :else i)))
+                           (tx i) (inc i)))]
+    (loop [i (inc i)] (when-let [e (prim i)] (if (#{"&&" "||" "and" "or"} (tx e)) (recur (inc e)) e)))))
+
 (defn- header-param-lists
   "cpp-sema-misc: the parameter names of each of the text's leading template-heads, `template<class T> template<class U>`
-  [[T] [U]] (requires-clauses between them not read: nil after one)."
+  [[T] [U]]; a requires-clause between them ends them in the checker (cpp-slow-1225, the code generator: passed over, <ranges>'s
+  zip_view<_Vs...>::_Iterator)."
   [^String text]
   (let [ts (vec (ct/tokens (or text "")))]
     (loop [i 0 out []]
@@ -6326,7 +6346,7 @@
                                         (cond (nil? t) nil (= t "<") (recur (inc j) (inc d)) (= t ">") (if (= d 1) (inc j) (recur (inc j) (dec d)))
                                               (= t ">>") (if (<= d 2) (inc j) (recur (inc j) (- d 2))) :else (recur (inc j) d))))]
           (if j
-            (recur j (conj out (header-params (str/join " " (map second (subvec ts i j))))))
+            (recur (or (when (and (= "requires" (nth (get ts j) 1 nil)) (not (sema/checking?))) (requires-end ts j)) j) (conj out (header-params (str/join " " (map second (subvec ts i j))))))
             out))
         out))))
 

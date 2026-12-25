@@ -1,5 +1,5 @@
-// atoms: 2 -- a concept asked of a class while another one, an associated class of its arguments, is being defined (std::span<T>'s own iterators):
-// the answer is kept until the class changes; 256 before, 513 with the second question. A member declared between the two is a change.
+// atoms: 17 -- a concept asked of a type while a class associated with it is being defined, `S` of It<S>: each concept-id is an atom, asked once,
+// the two in C1 to C8, and kept until the class changes, for the second question too: 3064 before (cpp-slow-1225).
 template <class T> concept C0 = requires(T a) { f(a); };
 template <class T> concept C1 = C0<T> && C0<T>; template <class T> concept C2 = C1<T> && C1<T>;
 template <class T> concept C3 = C2<T> && C2<T>; template <class T> concept C4 = C3<T> && C3<T>;
