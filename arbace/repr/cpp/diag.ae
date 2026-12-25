@@ -10602,9 +10602,14 @@
                   "ClassTemplateDecl" (region! path (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)))
                   "EnumDecl" (when (and (string? (:name n)) (seq (:name n)) (= main (get-in n [:loc :file])))
                                (let [q (:_equal n)
-                                     k (if q
-                                         (let [nested (str path (str/join "::" q) "::" (:name n))
-                                               glob (str (str/join "::" q) "::" (:name n))]
+                                     ;; (cpp-macro-heads-1225: `enum V<A>::E : int {...}`, V's E, not a namespace's; its header's parameters by place,
+                                     ;; `<$0, $1>`, the class template's own, left out; "multiple definition of 'enum E'" for two templates' before)
+                                     tq (when-let [t (:_tqual n)]
+                                          (let [nms (vec (:_tnames n)) at (zipmap nms (map #(str "$" %) (range)))
+                                                t (str/replace (str/replace (str t) #"[A-Za-z_]\w*" (fn [w] (get at w w))) #"\s+" "")]
+                                            (if (seq nms) (str/replace t (str "<" (str/join "," (map at nms)) ">") "") t)))
+                                     k (if (or q tq)
+                                         (let [qs (or tq (str/join "::" q)) nested (str path qs "::" (:name n)) glob (str qs "::" (:name n))]
                                            (cond (.containsKey seen nested) nested
                                                  (.containsKey seen glob) glob
                                                  :else nested))
@@ -10621,7 +10626,9 @@
                                      (cond
                                        (not= (boolean (:scopedEnumTag o)) (boolean (:scopedEnumTag n)))
                                        (report! n (str "scoped/unscoped mismatch in enum '" (:name n) "'"))
-                                       (and (ut o) (ut n) (not= (ut o) (ut n)))
+                                       (and (ut o) (ut n) (not= (ut o) (ut n))
+                                            ;; (a type of the header's parameters is written with other names)
+                                            (not-any? (set (:_tnames n)) (re-seq #"[A-Za-z_]\w*" (ut n))))
                                        (report! n (str "different underlying type in enum '" (:name n) "'"))
                                        (and (:_body o) (:_body n) (or (not q) (str/starts-with? k path)))
                                        (report! n (str "multiple definition of 'enum " (:name n) "'"))

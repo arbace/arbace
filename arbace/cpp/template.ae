@@ -53,6 +53,15 @@
 (defn- kids [n] (filter #(and (map? %) (:kind %)) (:inner n)))
 (defn- node-text ^String [n] (#'sema/node-text n))
 
+(defn- heads-text
+  "The text a declaration's template-heads begin: the source's, or, the code generator's, the heads alone after macro expansion where a macro
+  writes them (the parser's :_heads, on the declaration a template's node holds). cpp-macro-heads-1225: <valarray>'s operators, whose
+  `template<class _Tp>` a macro writes, had been left out as members of no template."
+  ^String [n]
+  (or (when-not (sema/checking?)
+        (or (:_heads n) (when (str/ends-with? (str (:kind n)) "TemplateDecl") (some :_heads (:inner n)))))
+      (node-text n)))
+
 ;; ---------------------------------------------------------------------------------------------
 ;; State: the templates by id
 ;;  {:id :tk :fn|:class :name :scope (the declaring scope) :path :params [{:name :kind :type|:value :qt :default}]
@@ -3302,10 +3311,10 @@
         (if (:pack p)
           (recur (inc i) (conj args {:pack []}))
         (when d
-          (let [s (bind-scope (:scope t) (or (:dparams p) (subvec (:params t) 0 i)) args nil)
+          (let [s (bind-scope (or (when (:decl-default p) (:decl-scope t)) (:scope t)) (or (:dparams p) (subvec (:params t) 0 i)) args nil)
                 ;; (cpp-shared-ptr-1223: the parameter's own type in its declaration's names, not the default's: `en_t<sizeof(Q) == 1, int>`
                 ;; of the definition with the declaration's `= 0`, "unknown type Q" before)
-                ts (if (:dparams p) (bind-scope (:scope t) (subvec (:params t) 0 i) args nil) s)
+                ts (if (or (:dparams p) (:decl-default p)) (bind-scope (:scope t) (subvec (:params t) 0 i) args nil) s)
                 ;; (cpp-tzdb: a type's default with the names its template's declaration sees, not only the caller's, as
                 ;; queue 392's signatures: weak_ptr's `template<typename _Yp, typename = _Constructible<const
                 ;; shared_ptr<_Yp>&>> weak_ptr(const shared_ptr<_Yp>&)`, asked from make_unique's body in <bits/unique_ptr.h>,
@@ -6474,7 +6483,10 @@
   <vector>'s `hash<_GLIBCXX_STD_C::vector<bool, _Alloc>>::operator()` named no partial specialization by its text, and the primary template's
   instances were given it (cpp-headers-2-1224); `int NS A<T>::f()`, `int BP::g()` of macros named none at all (cpp-headers-3-1224)."
   [n]
-  (or (when (and (or (not (sema/checking?)) (macro-qualifier? n)) (:_qual n)) (ool-qualifier* n (:_qual n)))
+  (or (when (and (= "ClassTemplateDecl" (:kind n)) (not (sema/checking?)))
+        ;; (cpp-macro-heads-1225: a member class a macro defines, its qualifier on the record)
+        (when-let [r (first (filter #(and (= "CXXRecordDecl" (:kind %)) (:_rqual %)) (kids n)))] (ool-qualifier* r (:_rqual r))))
+      (when (and (or (not (sema/checking?)) (macro-qualifier? n)) (:_qual n)) (ool-qualifier* n (:_qual n)))
       (ool-qualifier* n (sema/text-before-name n))))
 
 (defn- class-key-scope
@@ -6516,6 +6528,35 @@
                 (try (sema/lookup-qualified scope parts) (catch arbace.lang.ExceptionInfo _ nil)))))
       (fail :template "no class template " cn)))
 
+(defn- decl-default
+  "cpp-macro-heads-1225, the code generator: the parameter `p` whose default argument is that of the declaration in the class, in whose scope it
+  is read, the template's :decl-scope (complete-args*)."
+  [p]
+  (if (sema/checking?) p (assoc p :decl-default true)))
+
+(defn- header-scope
+  "cpp-macro-heads-1225, the code generator: the scope of a definition outside its class template, `sc` its class's in an instance, when its
+  template-heads name the parameters otherwise than the templates do; else nil. `heads` are its heads, the innermost first, [names params args]:
+  the scope of each template's own names around the class is replaced by one of the head's, so that `template <class A> int V<A>::f() { return
+  sizeof(T); }` asks the program's T, not V's, and a member's name hides a parameter's ([temp.local]/7). The names had been added within the
+  class: 8 for g++'s 40, without a word."
+  [sc heads & [checker?]]
+  (let [names (fn [ps] (mapv (comp str :name) ps))]
+    (when (and (or checker? (not (sema/checking?))) (some (fn [[nms ps _]] (not= (mapv str nms) (names ps))) heads))
+      (letfn [(up [s hs]
+                (cond (empty? hs) s
+                      (nil? s) (fail :template "a definition outside its class template under more template-heads than its class has")
+                      (= :tparams (:kind s))
+                      (let [[nms ps args] (first hs)
+                            t (bind-scope (up (:parent s) (rest hs)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) nms ps) args nil)
+                            ^java.util.HashMap m (:names t)]
+                        ;; (the class's own name, which declare-instance! enters beside the parameters)
+                        (doseq [[k es] (:names s) :let [own (filter #(and (= :type (:e %)) (not (:targ %)) (abi/class? (:ty %))) es)] :when (and (seq own) (not (.containsKey m k)))]
+                          (.put m k (vec own)))
+                        (assoc s :names m :parent (:parent t)))
+                      :else (assoc s :parent (up (:parent s) hs))))]
+        (assoc (up sc heads) :header-scoped true)))))
+
 (defn- attach-one!
   "An out-of-line member definition `o` given to the class `cid`, made from the primary (its arguments bound to the
   header's names) or from a partial specialization (its deduced arguments, `pb` [params args])."
@@ -6533,7 +6574,9 @@
         s0 (if-let [[onames oparams oargs] (:outer o)]
              (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) onames oparams) oargs nil)
              (:scope c))
-        s (bind-scope s0 (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)]
+        heads (cond-> [[(:pnames o) params bargs]] (:outer o) (conj (:outer o)))
+        s (or (header-scope (:scope c) heads)
+              (bind-scope s0 (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil))]
     (when-not (:espec-member c) ; (an explicitly specialized member class has none of the template's member's members)
     (case (:k o)
       ;; a member class defined outside its class template (template <class T> class Out<T>::In {...}): the
@@ -6545,12 +6588,14 @@
                ;; parameters the definition's, the declaration's defaults kept ([temp.param]/12), in a scope binding the outer
                ;; head's names to the specialization's arguments; its instances named before completed, template-defined!)
                (when-not (:pattern (tmpl mt))
-                 (let [ms (bind-scope (:scope (tmpl mt)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)
+                 (let [ms (or (header-scope (:scope (tmpl mt)) heads)
+                                (bind-scope (:scope (tmpl mt)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil))
                        olds (:params (tmpl mt)) news (member-tparams ms (:tdecl o))]
                    (when (= (count olds) (count news))
                      (upd-tmpl! mt assoc :pattern n
                                 :scope ms
-                                :params (with-meta (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds news i) p)) news)) (meta news)))
+                                :decl-scope (when-not (sema/checking?) (:scope (tmpl mt)))
+                                :params (with-meta (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (decl-default (inherit-default p olds news i)) p)) news)) (meta news)))
                      (template-defined! mt))))
              (let [ncid (or (nested-id icid (:name n)) (fail :template "no member class " (:name n) " of " (:name c) " to define"))
                    first-fn (inc (long @sema/*ids*))]
@@ -6558,12 +6603,15 @@
                  ;; (cpp-read-tail4: defined here, not lazily, sema's cx-lazy-member-class!: its errors the instantiation's)
                  (binding [sema/*cutoff* Long/MAX_VALUE *instance* ncid sema/*cx-no-lazy-member* true]
                    ;; (cpp-dep-bases-1225: the parameters by the definition's own names, `template <class A> struct O<A>::C : B<A>` of a
-                   ;; template <class T> struct O: "unknown type A" before; the class then stands in the scope that binds them)
-                   (sema/declare-node! (if (= (:pnames o) (mapv :name params))
-                                         (:scope c)
-                                         (do (enter! s (:name n) {:e :type :ty {:k :class :id ncid} :pos -1})
-                                             (abi/update-cls! ncid update :scope assoc :parent s)
-                                             s))
+                   ;; template <class T> struct O: "unknown type A" before; the class then stands in the scope that binds them;
+                   ;; cpp-macro-heads-1225, the code generator: in the header's names alone, header-scope's)
+                   (sema/declare-node! (if-let [hs (header-scope (:scope c) heads)]
+                                         (do (abi/update-cls! ncid update :scope assoc :parent hs) hs)
+                                         (if (= (:pnames o) (mapv :name params))
+                                           (:scope c)
+                                           (do (enter! s (:name n) {:e :type :ty {:k :class :id ncid} :pos -1})
+                                               (abi/update-cls! ncid update :scope assoc :parent s)
+                                               s)))
                                        (assoc (strip-tparam-kids n) :kind "CXXRecordDecl")))
                  (doseq [[id f] (fns-since first-fn) :when (and (= ncid (:cls f)) (:body f) (not (:implicit f)))]
                    (upd-fn! id assoc :lazy true :inline true)))))
@@ -6573,7 +6621,7 @@
       :enum (if (contains? (:cx-espec-enums (abi/cls-peek icid)) (:name n))
               (abi/update-cls! icid update :cx-undeclared-names (fnil into #{})
                                (keep #(when (= "EnumConstantDecl" (:kind %)) (:name %)) (kids n)))
-              (binding [sema/*cutoff* Long/MAX_VALUE] (sema/declare-node! (:scope c) n)))
+              (binding [sema/*cutoff* Long/MAX_VALUE] (sema/declare-node! (or (header-scope (:scope c) heads true) (:scope c)) n)))
       :fn (let [k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor "CXXConversionDecl" (if (sema/checking?) :method :conv) :method)
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
@@ -6664,7 +6712,7 @@
              (let [t (tmpl mt)
                    t (if (sema/checking?) t
                          (assoc t :scope (bind-scope (:scope t) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:outer-pnames o) oparams) oargs nil)))]
-               (ool-partial t (:pnames o) pforms (or (:text o) (node-text (:node o)) ""))))
+               (ool-partial t (:pnames o) pforms (or (:text o) (heads-text (:node o)) ""))))
         _ (when (and pt (:tmpl? o)) (fail :template "a member template of a partial specialization of the member template " (:mt o) ", defined outside"))]
     (if (or pt (:pforms o))
       ;; (cpp-checker-own-1224: a member of a partial specialization of the member template, `A<T>::M<U *>::g`)
@@ -7139,10 +7187,11 @@
 
 (defn- decl-names-scope
   "cpp-headers-2-1224: the scope of the function template `t`'s arguments `args` under the parameter names `ps` of another of its
-  declarations, or nil when the names are its own."
+  declarations, or nil when the names are its own. (:decl-scope, the class's own around its declaration, where the definition's outside it
+  has other names: cpp-macro-heads-1225.)"
   [t ps args]
-  (when (and (= (count ps) (count (:params t))) (not= (map :name ps) (map :name (:params t))))
-    (bind-scope (:scope t) ps args nil)))
+  (when (and (= (count ps) (count (:params t))) (or (:decl-scope t) (not= (map :name ps) (map :name (:params t)))))
+    (bind-scope (or (:decl-scope t) (:scope t)) ps args nil)))
 
 (defn- instantiate-fn*
   [tid args]
@@ -8208,7 +8257,7 @@
                (string? (:name n)) (:tmpl c) (:main-decl (tmpl (:tmpl c)))
                (if (:espec c)
                  (or (not-any? #(= :tmpl (:e %)) (sema/lookup (:scope c) (:name n)))
-                     (re-find #"^\s*template\s*<\s*>\s*template\s*<\s*>" (or (node-text n) "")))
+                     (re-find #"^\s*template\s*<\s*>\s*template\s*<\s*>" (or (heads-text n) "")))
                  ;; (and a member that is only a member template in the primary's definition, specialized by one `template <>`,
                  ;; which specializes the class alone: [temp.expl.spec]/17 of C++17; template/spec15.C's A<int>::f(int))
                  (let [ks (kids (:pattern (tmpl (:tmpl c))))]
@@ -8411,11 +8460,12 @@
         ;; (cpp-headers-3-1224: of a member class template, the enclosing class template's names bound first, attach-nested!'s :outer)
         in (if-let [[onames oparams oargs] (:outer o)] (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) onames oparams) oargs nil) (:scope c))
         outer-scope (fn [] (if (seq (:pnames o))
+                             (or (header-scope (:scope c) (cond-> [[(:pnames o) outer-params (or bargs (:targs c))]] (:outer o) (conj (:outer o))))
                              ;; (cpp-read-tail2: a partial specialization's member template bound to the partial's deduced
                              ;; arguments `bargs`, not the instance's own, ool-member-template!)
                              (if bargs
                                (bind-scope in (mapv (fn [nm p] (cond-> {:name nm :kind (:kind p)} (:pack p) (assoc :pack true))) (:pnames o) outer-params) bargs nil)
-                               (bind-scope in (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c) nil))
+                               (bind-scope in (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c) nil)))
                              in))
         svar (when-not (sema/checking?) (first (filter #(= "VarDecl" (:kind %)) (kids n))))
         pat (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))
@@ -8483,10 +8533,11 @@
                ;; _CharT, typename _Traits = std::char_traits<_CharT>, typename _Allocator = std::allocator<_CharT>> string(...)`
                ;; defined outside the class without them, so `string<char>()` deduced nothing)
                :params (let [olds (:params (tmpl mid))]
-                         (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (inherit-default p olds params i) p)) params)))
+                         (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get olds i))) (decl-default (inherit-default p olds params i)) p)) params)))
                ;; (the requires-clause of the definition, whose parameters' names it has: the declaration's may be other names)
                :constraint (or (:requiresClause n) (:constraint (tmpl mid)))
                :sig nil
+               :decl-scope (let [t (tmpl mid)] (or (:decl-scope t) (when-not (sema/checking?) (:scope t))))
                :scope (outer-scope)))))))
 
 (defn- cx-member-tmpl-spec-miss!
@@ -8552,7 +8603,7 @@
                     (and qa (= qa (ool-args t (:params t) (:id t) pnames (ool-own-forms t pnames))))))]
     (if (and (or own? (next ps)) (not (sema/checking?)))
       (let [h (outer-head text)
-            hit (filter #(= h (outer-head (or (node-text (:node %)) ""))) ps)]
+            hit (filter #(= h (outer-head (or (heads-text (:node %)) ""))) ps)]
         (cond
           (and h (= 1 (count hit))) (first hit)
           (and h own? (empty? hit) (= h (outer-head (or (:head-text t) "")))) nil
@@ -8577,7 +8628,7 @@
   of the primary; template <> template <class U> R A<int>::f(U): for that specialization only."
   [scope n [cn qt]]
   ;; the pattern's range starts at the outer template header (the FunctionTemplateDecl's at the inner one)
-  (let [text (or (node-text (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl" "VarDecl"} (:kind %)) (kids n)))) "")]
+  (let [text (or (heads-text (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl" "VarDecl"} (:kind %)) (kids n)))) "")]
     (if (and (not (sema/checking?)) (re-find #"^\s*template\s*<\s*[^>\s]" text) (split-qualifier qt))
       (ool-nested-def! scope n text (ool-qualifier (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl" "VarDecl"} (:kind %)) (kids n)))) true)
       (do
@@ -9258,6 +9309,37 @@
         (some #(re-find #"\[[^\[\]]*\]\s*(?:\(|\{|mutable\b|->|<)" (str %))
               (cons qt (mapcat (fn [p] [(:qt p) (when (string? (:default p)) (:default p))]) ps))))))
 
+(defn- qualified-partial
+  "The partial specialization of the class template `tid` that the qualifier `qt` of its member `o`, defined outside, names, or nil: the
+  primary; a qualifier of neither is refused (ool-unmatched!)."
+  [tid o cn qt text]
+  (let [t (tmpl tid) forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
+        pt (ool-partial t (:pnames o) forms text)]
+    (ool-unmatched! t pt (:pnames o) forms cn qt)
+    pt))
+
+(defn- keep-member!
+  "The member `o` defined outside the class template `tid` kept with it, or with its partial specialization `pt`, and given to the
+  specializations already made."
+  [tid o pt]
+  (if pt
+    (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o) %) ps)))
+        (doseq [[_ cid] (:insts (tmpl tid))]
+          (when-let [pb (:from-partial (abi/cls cid))] (when (= (:id pt) (first pb)) (attach-one! tid cid o (rest pb))))))
+    (do (upd-tmpl! tid update :ool (fnil conj []) o)
+        (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-one! tid cid o))))))
+
+(defn- member-enum!
+  "cpp-macro-heads-1225, [temp.mem.enum]: `template <class A> enum V<A>::E : int {...};`, a member enumeration of a class
+  template, or of its member class or partial specialization, defined outside it: \"unknown type A\" before. :template when taken, else nil."
+  [scope n]
+  (when (and (:_tnames n) (:_body n))
+    (when-let [[cn qt nested] (ool-qualifier* n (str (:_tqual n) "::"))]
+      (let [tid (ool-class-template scope cn qt)
+            o {:k :enum :node (dissoc n :_tqual :_tnames :_tps :_tbegin :_treq) :pnames (vec (:_tnames n)) :nested nested}]
+        (keep-member! tid o (qualified-partial tid o cn qt (or (node-text n) "")))
+        :template))))
+
 (defn- cx-member-enum!
   "cpp-read-tail4 (the checker), [temp.mem.enum]: `template <typename T> enum S<T>::E : int { b };` (the parser's :_tnames), an
   out-of-line definition of a member enumeration of the class template S, kept among S's out-of-line members and given to each
@@ -9271,10 +9353,7 @@
           tid (when cn (find-template scope cn :class))]
       (cond
         (and tid (:_tnames n) (:_body n))
-        (let [o {:k :enum :node (dissoc n :_tqual :_tnames :_tps :_tbegin :_treq) :pnames (vec (:_tnames n))}]
-          (upd-tmpl! tid update :ool (fnil conj []) o)
-          (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls-peek cid)) (try (attach-one! tid cid o) (catch arbace.lang.ExceptionInfo _ nil))))
-          :template)
+        (do (try (member-enum! scope n) (catch arbace.lang.ExceptionInfo _ nil)) :template)
         (and tid (nil? (:_tnames n)) (not (:_body n)) (:name n))
         (let [ty (try (abi/unq (sema/resolve-type scope (str (:_tqual n)))) (catch arbace.lang.ExceptionInfo _ nil))]
           (when (and (map? ty) (abi/class? ty) (not (dependent? ty)) (= tid (:tmpl (abi/cls-peek (:id ty)))))
@@ -9335,7 +9414,7 @@
   (case (let [k (:kind n)]
           ;; (cpp-headers-3-1224, the code generator: a conversion function of a class template defined outside it, `template <class T>
           ;; A<T>::operator int()`, as its other members: "unknown type T" before)
-          (if (and (= "CXXConversionDecl" k) (not (sema/checking?)) (re-find #"^\s*template\s*<\s*[^>\s]" (or (node-text n) "")) (ool-class-name n))
+          (if (and (= "CXXConversionDecl" k) (not (sema/checking?)) (re-find #"^\s*template\s*<\s*[^>\s]" (or (heads-text n) "")) (ool-class-name n))
             "CXXMethodDecl"
             k))
     "ClassTemplateDecl"
@@ -9367,12 +9446,14 @@
             ;; (cpp-sema-misc, the checker: a member class template defined outside its class template, `template<class B>
             ;; template<class U> struct C<B>::D {...}`, [temp.mem]/1: the record's text holds both heads, the outer one's
             ;; names the class template's, the ClassTemplateDecl's own parameters the member template's; attach-one!'s :tdecl)
-            hs (header-param-lists (node-text rec))
+            hs (header-param-lists (heads-text rec))
             o (if (and (= 2 (count hs)) (= (vec (second hs)) (mapv :name (tparams n))))
                 {:k :class :node rec :pnames (vec (first hs)) :nested nested :tdecl n}
-                {:k :class :node rec :pnames (mapv :name (tparams n)) :nested nested})]
-        (upd-tmpl! tid update :ool (fnil conj []) o)
-        (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-one! tid cid o)))
+                {:k :class :node rec :pnames (mapv :name (tparams n)) :nested nested})
+            ;; (cpp-macro-heads-1225, the code generator: a member class of a partial specialization, `template <class A> struct V<A *>::In {...}`,
+            ;; as its other members: it had gone to the primary's)
+            pt (when-not (sema/checking?) (qualified-partial tid o cn qt (or (heads-text rec) "")))]
+        (keep-member! tid o pt)
         :template)
     (let [pattern (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))
           scope0 (class-key-scope scope n)
@@ -9419,7 +9500,7 @@
           (let [news (tparams n)]
             (upd-tmpl! tid update :params (fn [ps] (vec (map-indexed (fn [i p] (if (and (nil? (:default p)) (:default (get news i))) (inherit-default p news ps i) p)) ps))))))
         (do (swap! *tmpls* assoc tid {:id tid :tk :class :name (:name n) :scope scope :path (:path scope) :params (cx-expand-pexp scope (tparams n))
-                                      :class-constraint (:requiresClause n) :head-text (node-text n)
+                                      :class-constraint (:requiresClause n) :head-text (heads-text n)
                                       ;; (cpp-read-tail3, the checker: a template the main file declares, incomplete-instance!'s :cx-waiting;
                                       ;; cpp-sema-inst's :main-decl the same fact, kept for its rule, cpp-int3)
                                       :cx-main (and (sema/checking?) (not (sema/header-node? n)))
@@ -10086,7 +10167,7 @@
         (when-not (get-in (tmpl tid) [:insts args]) (upd-tmpl! tid assoc-in [:spec-decls args] true)))
       :template))
     ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "VarDecl")
-    (let [text (or (node-text n) "")]
+    (let [text (or (heads-text n) "")]
       (cond
         ;; an explicit specialization of a function template
         ;; (cpp-spec-key-1224: a constructor template's too, `template <> S::S(int *) {...}`, refused before)
@@ -10288,12 +10369,12 @@
         ;; an explicit specialization of a member of a class template's specialization (template <> int Box<int>::get())
         (re-find #"^\s*template\s*<\s*>" text) (explicit-member-spec! scope n)
         :else nil))
-    "EnumDecl" (cx-member-enum! scope n)
+    "EnumDecl" (if (sema/checking?) (cx-member-enum! scope n) (member-enum! scope n))
     ;; (cpp-sema-inst (4), the checker: an explicit specialization of a conversion function template of a class named by a plain
     ;; qualifier, `template <> A::operator D&();` ([temp.expl.spec]/1), the template's specialization, as a member function
     ;; template's above: before, a member declared anew, a candidate of its own (cpp0x/fntmpdefarg2a.C))
     "CXXConversionDecl"
-    (let [text (or (node-text n) "")]
+    (let [text (or (heads-text n) "")]
       ;; (cpp-spec-key-1224: the code generator's too)
       (when (and (re-find #"^\s*template\s*<\s*>" text) (not (re-find #"^\s*template\s*<\s*>\s*template" text))
                  (not (ool-class-name n)))

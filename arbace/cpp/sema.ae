@@ -2787,6 +2787,13 @@
             m (re-find #"((?:[A-Za-z_][A-Za-z_0-9]*\s*::\s*)+)(~\s*)?$" t)]
         (when m (vec (map str/trim (remove str/blank? (str/split (second m) #"::")))))))))
 
+(defn- header-scoped?
+  "cpp-macro-heads-1225, the code generator: whether `scope` is a definition's outside its class template whose class is known, the scope of
+  template.ae's header-scope: its qualifier, `A<B>::` of `template <class B> ... A<B>::g`, is not asked for again there, where a member B hides
+  the parameter."
+  [scope]
+  (loop [s scope] (cond (nil? s) false (= :tparams (:kind s)) (recur (:parent s)) :else (boolean (:header-scoped s)))))
+
 (defn- qualifier-tid-before
   "cpp-s13: qualifier-before's parts when the nested-name-specifier names a template-id (`bool ctype<char>::is(...)`, a member
   of an explicit specialization defined outside it, [temp.expl.spec]/5: no template<> before it): each part a name or a
@@ -4284,7 +4291,7 @@
         (when (= :class (:kind scope))
           (abi/update-cls! (:cls scope) update :dropped-trc (fnil conj #{}) [(:name n) (trc-text rc)]))
         nil)
-  (let [q (when (#{"CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "FunctionDecl" "CXXConversionDecl"} (:kind n))
+  (let [q (when (and (#{"CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "FunctionDecl" "CXXConversionDecl"} (:kind n)) (not (header-scoped? scope)))
             (or (when-let [q (expanded-qualifier n)] (when (some #(str/includes? % "<") q) q))
                 (qualifier-before n) (qualifier-tid-before n)
                 ;; (cpp-rt-own: a declaration a macro writes has no source text before its name, so the parser's tokens:
@@ -5170,7 +5177,7 @@
   (when (and (not (checking?)) (#{"VarDecl" "FieldDecl"} (:kind n)) (string? (:name n)) (seq (:name n)) (not (:isBitfield n))
              (nil? (init-kid n)) (not (header-node? n))
              (not (re-find #"[*&\]]\s*$" (str (get-in n [:type :qualType])))))
-    (let [q (or (qualifier-before n) (qualifier-tid-before n) (expanded-qualifier n))
+    (let [q (when-not (header-scoped? scope) (or (qualifier-before n) (qualifier-tid-before n) (expanded-qualifier n)))
           ;; (as declare-var!'s home: the qualifier's namespace or class, and the scope its type is resolved in)
           e (when (seq q) (first (filter #(#{:ns :type} (:e %)) (lookup-qualified scope q))))
           home (cond (empty? q) scope
@@ -5511,17 +5518,29 @@
 (defn- declare-enum!* [scope n]
   (let [;; (queue 492, the checker: an enumeration defined by a qualified name is the named class's or namespace's member,
         ;; its enumerators too, [dcl.enum]/1, [class.mem]: `enum A::B : int { x };` then A::x)
-        scope (or (when-let [q (and (checking?) (seq (:_equal n)))]
+        ;; (cpp-macro-heads-1225: the code generator's too, and `enum V<int>::E : int { a };` of an explicit specialization)
+        scope (or (when-let [q (seq (:_equal n))]
                     (let [e (try (first (lookup-qualified scope (vec q))) (catch arbace.lang.ExceptionInfo _ nil))]
                       (cond (= :ns (:e e)) (:scope e)
                             (= :type (:e e)) (when-let [cid (try (class-id (:ty e)) (catch arbace.lang.ExceptionInfo _ nil))] (:scope (abi/cls cid)))
                             :else nil)))
+                  (when (and (:_tqual n) (not (checking?)))
+                    (let [c (abi/cls (class-id (resolve-type scope (str (:_tqual n)))))]
+                      ;; (with `template <>`, [temp.expl.spec]/1 (1.5): the implicit specialization's own, which keeps the template's from it)
+                      (when (or (:from-primary c) (:from-partial c))
+                        (when-not (:_espec n)
+                          (fail :template "a member enumeration of an implicit specialization defined without template <>: " (:_tqual n) "::" (:name n)))
+                        (when (some #(and (= :type (:e %)) (= :enum (:k (:ty %))) (not (.isEmpty ^java.util.HashMap (:names (:scope (abi/enm (:id (:ty %))))))))
+                                    (.get ^java.util.HashMap (:names (:scope c)) (:name n)))
+                          (fail :template "a member enumeration explicitly specialized after its definition: " (:_tqual n) "::" (:name n)))
+                        (abi/update-cls! (:id c) update :cx-espec-enums (fnil conj #{}) (:name n)))
+                      (:scope c)))
                   scope)
         nm (:name n)
         ;; (cpp-decl2, the checker: a redeclaration of an enumeration declared in the same scope, `enum class E : int;` then its
         ;; definition, declares the same entity, [dcl.enum]/3 (C++23 [dcl.enum]/4): its id kept, so its name finds one type, not
         ;; two ("reference to 'E6' is ambiguous" before: cpp0x/forw_enum6.C)
-        old-id (when (and (checking?) nm)
+        old-id (when nm
                  (some #(when (and (= :type (:e %)) (= :enum (:k (:ty %)))
                                    (= (:path (abi/enm (:id (:ty %)))) (:path scope)))
                           (:id (:ty %)))
@@ -5538,6 +5557,11 @@
                                   n)
                     abi/int*)
                 under)
+        ;; ([dcl.enum]/3: the redeclaration's underlying type and kind are the first's)
+        _ (when (and old-id (not (checking?)))
+            (let [o (abi/enm old-id)]
+              (when (or (not (abi/same-type? under (:under o))) (not= scoped (boolean (:scoped o))))
+                (fail :redecl "an enumeration declared again with another underlying type or kind: " nm))))
         ;; (fault-classes-1223: an enumeration's own alignment, which GCC takes and clang refuses, was dropped)
         _ (when-let [a (when-not (checking?) (attr-align scope n))]
             (when (> (long a) (long (try (abi/align-of under) (catch arbace.lang.ExceptionInfo _ a))))
@@ -6681,6 +6705,19 @@
   [n]
   [(System/identityHashCode n) (get-in n [:range :begin]) (:kind n) (:name n)])
 
+(defn- qualifier-class
+  "The class's name that a declarator's text before its name ends with, `V<int (*)(T)>::` its V, or nil."
+  [^String t]
+  (let [t (str/trim (str/replace t #"~\s*$" ""))]
+    (when (str/ends-with? t "::")
+      (let [t (str/trim (subs t 0 (- (count t) 2)))
+            t (if (str/ends-with? t ">")
+                (loop [i (dec (count t)) d 0]
+                  (when (>= i 0)
+                    (let [d (long (case (.charAt t i) (\> \)) (inc d) (\< \() (dec d) d))] (if (zero? d) (subs t 0 i) (recur (dec i) d)))))
+                t)]
+        (when t (second (re-find #"([A-Za-z_]\w*)\s*$" t)))))))
+
 (defn- drop-record
   "cpp-headers-8-1224: what the drops of a header declaration keep of it for its later uses: [class kind name message {:cls the class it is a
   member of, :ns its namespace's scope, :lo :hi the arguments a function takes (nil: any number)}]."
@@ -6690,6 +6727,17 @@
         pack? (some #(str/includes? (str (get-in % [:type :qualType])) "...") ps)]
     [(or (:codegen/refused (ex-data e)) :not-constant) (:kind n) (:name n) (.getMessage ^Throwable e)
      {:cls (:cls scope) :ns (when-not (:cls scope) scope)
+      ;; (cpp-macro-heads-1225: a member defined outside its class, the class its qualifier names, without its arguments)
+      :of (when-not (:cls scope)
+            (let [d (or f (if (= "VarTemplateDecl" (:kind n)) (first (filter #(= "VarDecl" (:kind %)) (kids n))) n))]
+              (when (re-find #"^(Var|Function|CXX(Method|Constructor|Destructor|Conversion))Decl$" (str (:kind d)))
+                (some-> (or (:_qual d) (text-before-name d)) qualifier-class))))
+      ;; (and its outermost class template, `n::A<T>::M<U>::` the A of n)
+      :of-tmpl (when-not (:cls scope)
+                 (when-let [[_ q] (some->> (or (:_qual f) (:_qual n) (text-before-name (or f n))) (re-find #"((?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*<[^<]*(?:<.*)?::\s*~?\s*$"))]
+                   (let [ps (mapv str/trim (str/split q #"::"))]
+                     (some #(when (= :tmpl (:e %)) (:id %))
+                           (try (if (next ps) (lookup-qualified scope ps) (lookup scope (first ps))) (catch arbace.lang.ExceptionInfo _ nil))))))
       :fn (boolean (and f (re-find #"^(Function|CXXMethod|CXXConstructor|CXXConversion)Decl$" (str (:kind f)))))
       :lo (count (remove #(or (:init %) (str/includes? (str (get-in % [:type :qualType])) "...")) ps))
       :hi (when-not (or pack? (:variadic f) (re-find #"\.\.\.\s*\)[^()]*$" (str (get-in f [:type :qualType])))) (count ps))}]))
@@ -6705,6 +6753,32 @@
        (when d
          (let [c (some-> (:cls (nth d 4 nil)) abi/cls :name) m (str/replace-first (str (nth d 3)) "codegen: " "")]
            (str " (the header's declaration of " (when c (str c "::")) nm " was dropped: " (if (> (count m) 900) (str (subs m 0 300) " ... " (subs m (- (count m) 580))) m) ")")))))))
+
+(defn- outermost-template
+  "The class template whose instance is the class `cid` or holds it, the outermost."
+  [cid]
+  (loop [c cid at nil]
+    (if (nil? c) at
+      (let [k (abi/cls c)]
+        (recur (loop [s (:outer k)] (cond (nil? s) nil (= :fn (:kind s)) nil (:cls s) (:cls s) :else (recur (:parent s)))) (or (:tmpl k) at))))))
+
+(defn dropped-member-definition
+  "cpp-macro-heads-1225: the reason why the definition of `nm`, a member of the class template's specialization `cid` that the unit declares and
+  does not define, is missing: a header defines it outside the class, and the parser could not read that or the analysis dropped it
+  (cpp-headers-8-1224's drops); nil when there is none. The program had been left to the linker, \"undefined reference\"."
+  [cid nm]
+  (when (and *header-drops* cid (seq @*header-drops*)
+             ;; (an instance of a template, or a class within one; the members of an explicit specialization the library may define)
+             (loop [c cid]
+               (when c
+                 (let [k (abi/cls c)]
+                   (or (:from-primary k) (:from-partial k)
+                       (when-not (:targs k) (recur (loop [s (:outer k)] (cond (nil? s) nil (= :fn (:kind s)) nil (:cls s) (:cls s) :else (recur (:parent s)))))))))))
+    (some (fn [[_ k n m x]] (when (and (= n nm) (= (if (= "Declined" k) (:qual x) (:of x)) (:name (abi/cls cid)))
+                                       ;; (another class of the name, defined in another unit, is not refused: a99929's reading)
+                                       (or (nil? (:of-tmpl x)) (= (:of-tmpl x) (outermost-template cid))))
+                              (str/replace-first (str m) "codegen: " "")))
+          (vals @*header-drops*))))
 
 (defn fail-note
   "cpp-headers-8-1224: abi/*fail-note* in the code generator: a refusal of an unknown type, name or member that a header declares, whose
@@ -26337,7 +26411,7 @@
                                           ;; declaration, an implicit one's class), [expr.const]/16-18: prop6's SS::SS(), X() = default)
                                           (init-for (:ty fl) (let [own (and (cx-p2564?) (cx-main-fn? f) (not (header-node? dn)))
                                                                    at (when own (or (some-> (if (and (:defaulted f) (not (:implicit f))) (:node f) (or (when-not (:implicit f) (:node f)) (:cx-node c))) :range)))
-                                                                   d (binding [*cx-no-imm* (not own) *cx-at-override* (if own (or *cx-at-override* at) *cx-at-override*)] (nsdmi-guard cid fl #(analyze (cond-> ctx (not (checking?)) (assoc :closure-home (member-init-home cid fl))) dn)))] (if (= :init-list (:op d)) d d)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
+                                                                   d (binding [*cx-no-imm* (not own) *cx-at-override* (if own (or *cx-at-override* at) *cx-at-override*)] (nsdmi-guard cid fl #(analyze (cond-> (assoc ctx :scope (:scope c)) (not (checking?)) (assoc :closure-home (member-init-home cid fl))) dn)))] (if (= :init-list (:op d)) d d)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
                                         (catch arbace.lang.ExceptionInfo e
                                           (if (and (checking?) *on-refusal* (map? dn) (:range dn)
                                                    (or (:cx/conv-explicit (ex-data e)) (re-find #"from initializer list would use explicit constructor" (str (.getMessage e)))
