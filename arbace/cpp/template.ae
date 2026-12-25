@@ -103,6 +103,19 @@
     (sequential? x) (some dependent? x)
     :else false))
 
+(defn- written-at
+  "Where the template or partial specialization `t` is declared, sema/*cutoff*'s: its names mean what was declared before it, wherever it is
+  asked from (cpp-tuple-point-1225: a template written earlier that asks tuple_size<G<T>>, whose partial specialization names G, had been
+  given the primary's answer); of a definition after its declaration, the definition, whose text the pattern is."
+  [t]
+  (let [a (or (:pos t) (:_b (:node t))) b (:_b (:pattern t))]
+    (if a (if b (max (long a) (long b)) (long a)) Long/MAX_VALUE)))
+
+(defn- seen-at
+  "The place that the names of the signature and defaults of the template `t` are looked up from: the asker's, or its own when that is later."
+  [t]
+  (max (long sema/*cutoff*) (long (if (:pos t) (written-at t) 0))))
+
 ;; ---------------------------------------------------------------------------------------------
 ;; Template parameter lists
 
@@ -189,7 +202,9 @@
 (defn- param-type [scope p]
   (if-let [t (:pexp-ty p)]
     (abi/unq t)
-    (abi/unq (try (binding [sema/*nttp-type* true] (sema/resolve-type scope (:qt p)))
+    ;; (cpp-tuple-point-1225: its names as declared before the parameter, wherever its template is asked from: `typename tx<int>::type M` after
+    ;; the asking template had been refused)
+    (abi/unq (try (binding [sema/*nttp-type* true sema/*cutoff* (long (or (:_b (:node (meta p))) Long/MAX_VALUE))] (sema/resolve-type scope (:qt p)))
                   (catch arbace.lang.ExceptionInfo e
                     (or (cx-ctad-placeholder scope (:qt p)) (throw e)))))))
 
@@ -3485,7 +3500,7 @@
                     ;; an operand refused for another reason: no match in the code generator, as in a signature (CP332), and a doubt
                     ;; in the checker, which leaves a static_assert that rests on it unjudged, and named)
                     (let [failed (when-not (some dependent? args) (atom false))
-                          ty (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))
+                          ty (binding [sema/*cutoff* (seen-at t)
                                        sema/*asker-fn* (when-not (sema/checking?) (if (= :fn (:tk t)) {:name (:name t) :tid (:id t)} {}))
                                        sema/*decltype-failed* (or failed sema/*decltype-failed*)]
                                (sema/resolve-type s d))
@@ -4232,6 +4247,7 @@
                          (deduce-by-type-match b tid (:to P) (:to A) (set (filter #{:ignore-qualifiers} tdf)) down)
                          (let [c (:cls P)]
                            (cond (and (map? c) (= :tparam (:k c)) (= tid (:tid c))) (bind-arg! b (:i c) {:k :class :id (:cls A)})
+                                 (= :tspec (:k c)) (deduce-by-type-match b tid c (if (map? (:cls A)) (:cls A) {:k :class :id (:cls A)}) #{} down)
                                  (map? c) (unsure!)
                                  (nil? c) false
                                  (= c (:cls A)) true
@@ -4302,7 +4318,7 @@
           ;; dependent, no failure of whoever asks first: a constraint's atom, `{ s - i } -> same_as<D>`, had been false for the
           ;; first iterator asked, by std::move_iterator's operator- beside its own, and stayed so: string::iterator no
           ;; contiguous_iterator, since a22d5a5575)
-          (let [s (try (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0))) sema/*decltype-failed* nil sema/*dt-own* nil
+          (let [s (try (binding [sema/*cutoff* (seen-at t) sema/*decltype-failed* nil sema/*dt-own* nil
                                          ;; (cpp-headers-7-1224: an alias template's decltype met here dependent too, sema's *sig-decltype*)
                                          sema/*sig-decltype* true]
                          (sema/resolve-type (sema/fn-type-scope (sym-scope t) (:pattern t)) (get-in (:pattern t) [:type :qualType])))
@@ -5076,12 +5092,14 @@
           ;; (cpp-s8: a qualified concept-id, `__detail::__has_member_element_type<_Tp>` in a requires-clause, looked up
           ;; by its qualifier: before, an atom of its own, so no partial specialization subsumed another through it)
           [_ q] (#'sema/ref-qualifier n)
-          es (when (string? nm) (try (if (seq q) (sema/lookup-qualified scope (conj (vec q) nm)) (sema/lookup scope nm))
+          ;; (cpp-tuple-point-1225: as declared before the constraint, wherever the ordering is asked from; ambiguous from a template earlier)
+          at (long (or (:_b n) Long/MAX_VALUE))
+          es (when (string? nm) (try (binding [sema/*cutoff* at] (if (seq q) (sema/lookup-qualified scope (conj (vec q) nm)) (sema/lookup scope nm)))
                                      (catch arbace.lang.ExceptionInfo _ nil)))
           e (first (filter #(and (= :tmpl (:e %)) (= :concept (:tk %))) es))]
       (when e
         (let [c (tmpl (:id e))
-              args (try (complete-args c (or (explicit-args c (sema/written-targs n (:name c)) scope) []))
+              args (try (binding [sema/*cutoff* at] (complete-args c (or (explicit-args c (sema/written-targs n (:name c)) scope) [])))
                         (catch arbace.lang.ExceptionInfo _ nil))]
           (when args [c args]))))))
 
@@ -5182,8 +5200,8 @@
   "[temp.func.order]/6.2.2, [temp.constr.order]/2: the function template tid1's associated constraints subsume tid2's
   and not the reverse (no constraints are subsumed by any)."
   [tid1 tid2]
-  (let [p (try (associated-constraints (tmpl tid1)) (catch arbace.lang.ExceptionInfo _ ::unknown))
-        q (try (associated-constraints (tmpl tid2)) (catch arbace.lang.ExceptionInfo _ ::unknown))]
+  (let [of (fn [t] (try (binding [sema/*cutoff* (written-at t)] (associated-constraints t)) (catch arbace.lang.ExceptionInfo _ ::unknown)))
+        p (of (tmpl tid1)) q (of (tmpl tid2))]
     (when (System/getenv "CPP_CONSTRAINT_TRACE") (binding [*out* *err*] (println "more-constrained" tid1 tid2 (pr-str p) (pr-str q))))
     (cond
       (or (= ::unknown p) (= ::unknown q)) false
@@ -5445,6 +5463,12 @@
 (defn- partial-subst [pt args]
   {:ctmpl (:id (:tmpl pt)) :same? (fn [targs] (= (canonical targs) (canonical args)))})
 
+(defn- partial-args-of
+  "The arguments of the partial specialization `pt` with its parameters' `ded` substituted, its names as declared before it (written-at)."
+  [pt ded]
+  (binding [sema/*cutoff* (written-at pt)]
+    (partial-args (bind-scope (:scope pt) (:params pt) ded nil) (:tmpl pt) (:forms pt))))
+
 (defn- partial-match
   "The partial specialization `pt`'s parameters deduced from the arguments, or nil ([temp.class.spec.match])."
   [pt args]
@@ -5488,7 +5512,7 @@
                          ;; though an alias like __void_t drops it: sema/*decltype-failed*, cpp-s2)
                          (let [failed (atom false)]
                            (when-let [sub (try (binding [sema/*decltype-failed* failed sema/*cx-partial-asked* (sema/checking?) sema/*cx-subst* (when (sema/checking?) (partial-subst pt args)) sema/*asker-fn* (when-not (sema/checking?) (partial-subst pt args))]
-                                                 (partial-args (bind-scope (:scope pt) (:params pt) ded nil) (:tmpl pt) (:forms pt)))
+                                                 (partial-args-of pt ded))
                                                (catch arbace.lang.ExceptionInfo _ nil))]
                              (and (or (not @failed) (dependent? ded)) (= (canonical sub) (canonical args)))))))
             ded))))))
@@ -5519,7 +5543,7 @@
                 sfail (atom false)
                 sub (when-not (dependent? ded)
                       (try (binding [sema/*decltype-failed* failed sema/*cx-partial-asked* (sema/checking?) sema/*cx-subst* (when (sema/checking?) (partial-subst pt args))]
-                             (partial-args (bind-scope (:scope pt) (:params pt) ded nil) (:tmpl pt) (:forms pt)))
+                             (partial-args-of pt ded))
                            (catch arbace.lang.ExceptionInfo e
                              (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "partial sure-miss? substitution:" (ex-message e))))
                              ;; (cpp-last-d: a substitution failing by the program's own sure error, [temp.spec.partial.match]/2 with
@@ -5812,8 +5836,9 @@
 
 (defn- more-constrained-partial?
   [p1 p2]
-  (let [p (try (partial-constraints p1) (catch arbace.lang.ExceptionInfo _ ::unknown))
-        q (try (partial-constraints p2) (catch arbace.lang.ExceptionInfo e (when (System/getenv "CPP_CONSTRAINT_TRACE") (binding [*out* *err*] (println "partial-constraints" (.getMessage e)))) ::unknown))]
+  (let [of (fn [pt] (try (binding [sema/*cutoff* (written-at pt)] (partial-constraints pt))
+                         (catch arbace.lang.ExceptionInfo e (when (System/getenv "CPP_CONSTRAINT_TRACE") (binding [*out* *err*] (println "partial-constraints" (.getMessage e)))) ::unknown)))
+        p (of p1) q (of p2)]
     (when (System/getenv "CPP_CONSTRAINT_TRACE") (binding [*out* *err*] (println "more-constrained-partial" (:id p1) (:id p2) (pr-str p) (pr-str q))))
     (cond
       (or (= ::unknown p) (= ::unknown q)) false
@@ -7141,10 +7166,10 @@
 ;; Function templates: specializations
 
 (defn- concept-of
-  "The concept a type-constraint names (its template entry), looked up in the template's scope, or nil."
+  "The concept a type-constraint names (its template entry), looked up in the template's scope where the template is declared, or nil."
   [t p]
   (when-let [parts (:tc p)]
-    (let [es (try (if (= 1 (count parts)) (sema/lookup (:scope t) (first parts)) (sema/lookup-qualified (:scope t) parts))
+    (let [es (try (binding [sema/*cutoff* (written-at t)] (if (= 1 (count parts)) (sema/lookup (:scope t) (first parts)) (sema/lookup-qualified (:scope t) parts)))
                   (catch arbace.lang.ExceptionInfo _ nil))
           e (first (filter #(and (= :tmpl (:e %)) (= :concept (:tk %))) es))]
       (when e (tmpl (:id e))))))
@@ -7181,6 +7206,7 @@
   string_view's `template<contiguous_iterator _It, sized_sentinel_for<_It> _End>`, TkSt18sized_sentinel_forITL0__E; one whose
   arguments do not resolve no Tk, as before.)"
   [t & [cs]]
+  (binding [sema/*cutoff* (written-at t)] ; (its concepts' arguments')
   (let [ss (sym-scope t)]
     (mapv (fn [p] (case (:kind p)
                     ;; (cpp-diff-3-1223, the code generator: a placeholder's too, TnDa, its type-constraint in it)
@@ -7197,7 +7223,7 @@
                                       :args (vec (mapcat #(if (and (map? %) (contains? % :pack) (nil? (:k %))) (:pack %) [%]) as))}
                                  :pack (:pack p)})))
                     nil))
-          (:params t))))
+          (:params t)))))
 
 
 (defn- concept-satisfied?
@@ -7688,6 +7714,7 @@
         ;; (cpp-rt-own3, DECISION cpp-rt-own2-2 (a): the constraints as clang 23 mangles them, their types resolved in the
         ;; constraint scope: the template head's requires-clause in the template arguments, Q ... E, and a trailing one after the
         ;; parameters, :tq)
+        (binding [sema/*cutoff* (written-at t)]
         (let [cs (when (and (not (sema/checking?)) (or (:constraint t) (some :tc-args (:params t)) (:trailingRequiresClause (:pattern t))))
                    (try (constraint-scope (:scope t) t) (catch Exception _ nil)))
               pidx (into {} (map-indexed (fn [i p] [(:name p) i]) (:params t)))
@@ -7707,7 +7734,7 @@
                             (assoc :tq (assoc (constraint-q (:trailingRequiresClause (:pattern t))
                                                             [(some-> (first cs) (sema/fn-type-scope (:pattern t) true)) (second cs)] pidx depth)
                                               :fparams (into {} (map-indexed (fn [i p] [(:name p) i]) fps))
-                                              :packs (into tpacks (keep #(when (re-find #"\.\.\.\s*$" (or (get-in % [:type :qualType]) "")) (:name %))) fps))))))
+                                              :packs (into tpacks (keep #(when (re-find #"\.\.\.\s*$" (or (get-in % [:type :qualType]) "")) (:name %))) fps)))))))
         ;; a constructor template's specialization is a candidate through its template (the :ctor-candidates hook),
         ;; not one of the class's constructors (never a copy constructor: [class.copy.ctor]/5)
         (let [f (sema/fnd fid)]
@@ -7919,7 +7946,7 @@
                                  :type {:e :type :ty {:k :tparam :i i :tid (:id t) :name (:name p)} :pos -1}
                                  :template (cond-> {:e :ttp :i i :tid (:id t) :pos -1} (:kinds p) (assoc :kinds (:kinds p)))
                                  {:e :nttp :i i :tid (:id t) :ty (param-type s p) :pos -1}))))
-                   (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))]
+                   (binding [sema/*cutoff* (seen-at t)]
                      (sema/resolve-type (sema/fn-type-scope s (:pattern t)) qt)))
                  (catch arbace.lang.ExceptionInfo e
                    (when (:cx/reported (ex-data e)) (throw e))
@@ -9487,7 +9514,7 @@
   (when-let [h (when (sema/checking?) sema/*on-refusal*)]
     (let [p (:pattern t) qt (str (get-in p [:type :qualType]))]
       (when (and p (not (sema/header-node? p)) (re-find #"\w\s*\.\.\.\s*>" qt))
-        (try (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))]
+        (try (binding [sema/*cutoff* (seen-at t)]
                (sema/resolve-type (sema/fn-type-scope (sym-scope t) p) qt))
              (catch arbace.lang.ExceptionInfo e
                (when (re-find #"^codegen: pack expansion argument for non-pack parameter of alias template" (str (ex-message e)))
