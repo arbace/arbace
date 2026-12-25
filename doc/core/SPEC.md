@@ -24322,6 +24322,15 @@ function's two blocks failed the same way (`spelled A`). scopes_shadow's main (�
     pullRow's `"k"` comes after selectElem's, which the first-match replacement still takes.
   - The others were re-run, the builder-* ones included: each differs or refuses as its line says.
 
+- **Go's own test tree nearest these families** (goi-rest-1225; the pinned toolchain's test/, its `// run` programs): the ones
+  with the most function-scoped types, aliases or predeclared names spelled as locals, and iter.Seq. They are bigmap, append,
+  closure2, const8, fixedbugs/bug285, issue23017, issue23814, issue50190, issue69434, makeslice, rename, switch, typeparam/nested
+  and zerodivide, 14 in all.
+  - Read, lowered, then run on goi and on the evaluator: all 14 give gc's output and status on both, every function on the
+    evaluator. The core refuses none of them now.
+  - bigmap, refused `type` in §28.11 and §28.12 and left "may now be taken" by §28.17, is taken.
+  - By a grep of the run tests, none calls iter.Pull (the struct-tag family was not searched to the end).
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
