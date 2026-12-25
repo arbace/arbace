@@ -5045,8 +5045,9 @@ leftovers. The prelude's console lays out arrays by Bun's estimated line: a comm
 characters without quotes, "... N more items" takes a line of its own, and a multi-line item keeps lines of its own. `console.dir`
 takes a BigInt depth as the number. A group indents an inspected value's every line, but not a string's own breaks; `formatArgs`
 takes the group's indentation, so `util.format` is unaffected. `timeLog` and `timeEnd` write to standard error, `[Nms]` alone for
-the empty label, `timeLog`'s values each as `console.log` prints one. `%d` and `%i` of a number in exponent form give the exact
-value's leading digit. Request (`08-fetch.ts`): a present `signal: null` detaches from the input's signal (the standard's step
+the empty label, `timeLog`'s values each as `console.log` prints one. `%d` and `%i` of a number from 1e21 or below 1e-6 give one
+digit: the number divided or multiplied by 10 until it has one, floored, as Bun's `src/jsc/ConsoleObject.rs` (5e-7 gives 5, 5e-324
+4). Request (`08-fetch.ts`): a present `signal: null` detaches from the input's signal (the standard's step
 27). On the Bun host `new Request(request)` copies the input's body, the input left readable and a used one still refused, and a
 subclass's request is read through its own `url`, `method` and `headers`, the headers checked as a Headers' are. The parked: the
 Bun host's global `Worker` (`99-install.ts`) and `Bun.build` (the prelude's `parkedFunc`) throw ERR_BUILTIN_NOT_PROVIDED naming
