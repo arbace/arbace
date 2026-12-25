@@ -34239,7 +34239,7 @@ this only F and D records were tracked; the integer rows were judged through the
 rv64i has (the synthetic ones among them, 2026-12-25) left these unseen: an atomic access at an address that is not its size's, an address cut to 32 bits,
 `beq` and `bne` of the low words, `c.addi16sp` of the low word, bit 0 kept by `c.jr`, a W quotient without its sign.
 
-- **The edges** (`test/core/mach/riscv64-edges.edn`, judged by `arbace.kernel.asm.riscv64-edges`): 6,117 cases of the 271 records, written by hand
+- **The edges** (`test/core/mach/riscv64-edges.edn`, judged by `arbace.kernel.asm.riscv64-edges`): 6,262 cases of the 271 records, written by hand
   from the unprivileged ISA manual, none taken from the table or from rv64i. The W forms with upper halves set; div and rem by 0 and of the least by −1; mulhsu's
   signs; shift counts at 31, 32, 63 and past them; `lw` against `lwu` and every load and store above 4 GiB; the atomics' W forms with upper halves, each order,
   and every address that is not the size's; sc's success and failure; `fcvt` at its bounds and NaN; `fmin` and `fmax` with NaN and −0; `fclass`'s ten; a single not boxed; the
@@ -34261,15 +34261,18 @@ rv64i has (the synthetic ones among them, 2026-12-25) left these unseen: an atom
   Inside the set another address or size stays refused, since the manual leaves it to the implementation.
 
 **A third judge of the same cases**: `arbace.kernel.asm.fpsample edges-program ROOT FILE.s` writes them as an assembly program, without the jumps, branches,
-stops and reservations, `auipc` and the records rv64i has not (Zcb, Zicbop): 3,283 cases. rv64i runs it, "ok" and 0 (2026-12-25); with one expected value changed it ends with 1 and
-the case's number. Not in the gate: rv64i's build is not the step's.
+stops and reservations, `auipc` and the records rv64i has not (Zcb, Zicbop): 5,658 cases. rv64i runs it, "ok" and 0 (2026-12-25); with one expected value changed it ends with 1 and
+the case's number. An earlier 3,283 of them, as twelve programs, were lowered (§44) and run on the evaluator too, each "ok" (a lowering takes
+about 30 s a program, and as one program did not end in 2.5 GiB). Neither is in the gate: rv64i's and the evaluator's builds are not the step's.
 
 **What stays unseen.** Both readings of a case the manual words loosely are mine alone. Several harts, an sc that may fail for no reason, a fault taken in the middle
 of an access, and misaligned loads and stores (done here; a processor may trap) are not compared. The lowering's use of the rows is §44.7's.
 
 Controls (`fpsample/controls`, program `edges`, each a change of the table that the edges of its records must fail): `amo-anywhere`, `address-word`, `beq-word`, `beqz-word`, `jr-odd`,
-`divuw-unsigned`, `stack-word` and `move-flag`, seen by none of the older programs; `amo-old-unsigned`, `mulhsu-swapped`, `fcvt-wu-unsigned`. Of the judge: `edge-altered` (an
-expected value changed), `row-unchosen`, `record-unrun`, `reservation-arm`. MEASUREDHERE
+`divuw-unsigned` and `stack-word`, seen by none of the older programs; `move-flag`, `amo-old-unsigned`, `mulhsu-swapped`, `fcvt-wu-unsigned`. Of the judge: `edge-altered` (an
+expected value changed), `row-unchosen`, `record-unrun`, `reservation-arm`. The step: 85 rows, 0 failed, 4 min 15 s, 1.6 GiB (the VM, GOMAXPROCS=4,
+2026-12-25). A census of 5,749 changes to the rows and definitions, on the edges alone, leaves none that is not the same meaning, a reserved mode's (`illegal` and the `fp-frm-reserved` programs
+have those) or, of a definition many records share, seen by another of them.
 
 Built as recommended, not ruled:
 
