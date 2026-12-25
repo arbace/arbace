@@ -4,8 +4,7 @@
    name (core.builtin, "of a payload"); cgo's plain functions lost the payload in silence (qd, qf, ql). A signaling constant
    converted is op-fcv-1223's. A program of bin/core-kernel cgo-sample and c2r-sample, the fault nan-payload of each breaks it.
    gcc 15.2.0, -O0 and -O2: the lines below.
-   C to Rust refuses it by name since fp-flags-1224, for its last line; c-nan-payload-c2r.c is it without that line.
-   c2r-expect: main c2r-symbol fetestexcept, which asks for the floating exceptions */
+   c2r-run: equal */
 #include <fenv.h>
 #include <stdio.h>
 #include <string.h>
@@ -38,8 +37,6 @@ int main (void) {
   printf ("%d %d %d %d\n", d != d, __builtin_isnan (__builtin_nans ("1")), __builtin_nan ("1") == 1.0, __builtin_nans ("3") < 1.0);
   printf ("%d %d %d %d %d\n", !!__builtin_signbit (-__builtin_nans ("3")), __builtin_isinf (__builtin_nansf ("1")), __builtin_isless (1.0, __builtin_nans ("1")),
           __builtin_isunordered (__builtin_nans ("1"), 2.0), __builtin_nans ("1") != __builtin_nans ("1"));
-#ifndef NO_FLAGS
   printf ("%d\n", fetestexcept (FE_INVALID) != 0);
-#endif
   return 0;
 }

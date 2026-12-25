@@ -8443,9 +8443,8 @@ the left operand itself; it now looks at the operand's right end too (`cast-edge
 refused, and the pointer's type passes a long double's bits as a `u128`. The address of a C function of long double (or of any value a
 call by name refuses) is now refused c2r-wide. Fixture c2r-ldouble-refusals.c's `pointed`, control `wide-address`.
 
-**Two pins gone stale.** c-nan-payload.c and c-snan-conv.c were pinned equal in C to Rust, and since fp-flags-1224 (97f2c86063) both read the
-flags, so they are refused c2r-symbol, as ruled; C to Go refuses the first too. They are pinned so now, and each has a sibling with no flag
-read, pinned equal: c-nan-payload-c2r.c, which both translators' fault `nan-payload` breaks and cgo-sample runs, and c-snan-conv-c2r.c.
+**A pin gone stale.** c-snan-conv.c was pinned equal, and since fp-flags-1224 (97f2c86063) it reads the flags, so it is refused c2r-symbol, as
+ruled. It is pinned so now; c-snan-conv-c2r.c, the same with no flag read, is pinned equal.
 
 The others are the limits stated above, met by plain programs: `setjmp`; a matrix parameter `double a[n][m]` and `int (*t)[n + 1]`
 (c2r-vla); `printf ("%Lf", x)` and `cabs (z)` (c2r-wide). The last was tried here. A complex value of double or float parts is passed as
