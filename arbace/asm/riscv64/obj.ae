@@ -245,9 +245,9 @@
             x (some (fn [[_ y]] (:expr y)) (:v mc))
             off (long (second (second (:parts l))))]
         {:bytes (word-bytes (:word l) (:size l))
-         :fixups [[off 4 (o/resolve-expr ctx (fixup-expr x)) [:jal (enc/has? (:st e) "FeatureRelax")] true 0]]})
+         :fixups [[off 4 (o/expr-now ctx (fixup-expr x)) [:jal (enc/has? (:st e) "FeatureRelax")] true 0]]})
       {:bytes (word-bytes (:word e) (:size e))
-       :fixups (mapv (fn [[off size x k p a :as f]] (with-meta [off size (o/resolve-expr ctx x) k p a]
+       :fixups (mapv (fn [[off size x k p a :as f]] (with-meta [off size (o/expr-now ctx x) k p a]
                                                          (update (meta f) :diag #(when % (local-diag ctx %)))))
                      (insn-fixups e))})))
 
@@ -260,14 +260,14 @@
     :rvc-imm true
     false))
 
-(declare leb-bytes leb-value local-diag)
+(declare leb-value local-diag)
 
 (defn- needs-relax? [ctx c ^long stretch]
   (let [m @c]
     (if (:leb m)
       ;; relaxLEB: the LEB's size by its value at this layout, never smaller than before
       (let [v (leb-value ctx c)
-            bs (leb-bytes (:leb m) v (count (:bytes (:enc m))))]
+            bs (o/leb-bytes (:leb m) v (count (:bytes (:enc m))))]
         (when-not (= bs (:bytes (:enc m))) (swap! c assoc-in [:enc :bytes] bs))
         false)
     (and (may-relax? (:e m))
@@ -405,18 +405,6 @@
               fx (first (filter #(= (long (first %)) (long off)) fxs))]
           (when (and fx (hi-kinds (first (nth fx 3)))) [c fx]))))))
 
-(defn leb-bytes
-  "encodeULEB128/encodeSLEB128 of V (KIND :uleb or :sleb) padded to PAD bytes at least."
-  [kind ^long v ^long pad]
-  (loop [v v n 1 out []]
-    (let [b (bit-and v 0x7f)
-          v2 (if (= kind :uleb) (unsigned-bit-shift-right v 7) (bit-shift-right v 7))
-          more (if (= kind :uleb) (not (zero? v2)) (not (or (and (zero? v2) (zero? (bit-and b 0x40))) (and (= v2 -1) (pos? (bit-and b 0x40))))))]
-      (if (or more (< n pad))
-        (recur v2 (inc n) (conj out (bit-or b 0x80)))
-        ;; (past the value's own bytes the padding: 0x80, or 0xff for a negative signed one, the last 0x00 or 0x7f)
-        (conj out b)))))
-
 (defn leb-value
   "The LEB chunk's value at this layout (evaluateKnownAbsolute: a difference folded across linker relaxation), or 0."
   ^long [ctx c]
@@ -528,7 +516,7 @@
     (cond
       reloc? nil
       ;; a LEB whose difference folds: its value, padded to the fragment's size (relaxLEB's evaluateAsAbsolute)
-      (= :leb (first kind)) (let [n (.size bs) b (leb-bytes (nth kind 2) x n)] (.clear bs) (.addAll bs ^java.util.Collection b))
+      (= :leb (first kind)) (let [n (.size bs) b (o/leb-bytes (nth kind 2) x n)] (.clear bs) (.addAll bs ^java.util.Collection b))
       (zero? x) nil
       (nil? kind) (do (when (and (< (long size) 8)
                                  (not (<= (- (bit-shift-left 1 (dec (* 8 (long size))))) x (dec (bit-shift-left 1 (* 8 (long size)))))))
@@ -650,7 +638,7 @@
         (doseq [x (word-bytes (:word e) (:size e))] (.add b x))
         (doseq [[off size x k p a :as f] fxs]
           (.add ^java.util.ArrayList (:fixups @ch)
-                (vary-meta (o/with-pos ctx [(+ base (long off)) size (o/resolve-expr ctx x) k p a]) merge
+                (vary-meta (o/with-pos ctx [(+ base (long off)) size (o/expr-now ctx x) k p a]) merge
                            (when-let [d (:diag (meta f))] {:diag (local-diag ctx d)}))))
         (when (lr? fxs)
           (let [sec (o/cur-sec ctx)]
@@ -792,7 +780,7 @@
             nil))
       ("uleb128" "sleb128")
       (doseq [e args]
-        (let [e (o/resolve-expr ctx e) k (if (= h "uleb128") :uleb :sleb)]
+        (let [e (o/expr-now ctx e) k (if (= h "uleb128") :uleb :sleb)]
           (if-let [c (or (o/const-value e @(:syms ctx)) (emit-fold ctx e))]
             (do (o/data! ctx) (o/bytes! ctx ((if (= k :uleb) uleb-bytes sleb-bytes) (long c))))
             ;; an LEB fragment (MCObjectStreamer::emitULEB128Value): its size the value's at the layout, its pair of
@@ -832,17 +820,6 @@
                 (o/visit-syms! ctx e)
                 (.add ^java.util.ArrayList (:reloc-directives ctx) [off type e @(:pos ctx) (:index @(o/cur-sec ctx))])
                 nil)
-      ;; .float/.single and .double: IEEE binary32 and binary64, little-endian (emitValue of the constant's bits)
-      ("single" "float" "double")
-      (let [n (if (= h "double") 8 4)]
-        (o/data! ctx)
-        (doseq [x args]
-          (let [dv (cond (number? x) (double x)
-                         (= 'float (head x)) (Double/parseDouble (str (second x)))
-                         (and (= '- (head x)) (= 2 (count x)) (= 'float (head (second x)))) (- (Double/parseDouble (str (second (second x)))))
-                         :else (o/unsupported :expression (str "." h " " (pr-str x))))
-                bits (if (= n 8) (Double/doubleToRawLongBits dv) (bit-and (long (Float/floatToRawIntBits (float dv))) 0xffffffff))]
-            (o/bytes! ctx (for [i (range n)] (bit-shift-right bits (* 8 i)))))))
       :unhandled)))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -896,6 +873,7 @@
    ;; RV9: numbered subsections (MCSection's Subsections) and a frame's advances under linker relaxation (relaxDwarfCFA)
    :subsections true
    :cfi-relax cfa-advance
+   :fold emit-fold
    ;; 613's F2: the line table's advances under linker relaxation (relaxDwarfLineAddr)
    :line-relax true
    ;; (and the line entry's label registered after the mapping symbol and the operands' symbols, as MC registers them)

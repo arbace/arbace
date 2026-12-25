@@ -962,14 +962,25 @@
   [tn]
   (:roles (get @*tycons* tn)))
 
+(defn- con-args-result
+  "A constructor's type: [its arguments its result]"
+  [ct]
+  (loop [t (if (= :forall (first ct)) (nth ct 3) ct) as []]
+    (if (and (= :tc (first t)) (= fun-tc (second t)))
+      (recur (second (nth t 2)) (conj as (first (nth t 2))))
+      [as t])))
+
 (defn- infer-roles
-  "GHC.Tc.TyCl.Utils' inferRoles over the module's own data and newtype declarations tns (none of GADT syntax): from phantom
-  (or the annotation) up, to a fixpoint. Under a constructor whose roles are not known nothing is raised: a role is never
-  stronger here than GHC's"
+  "GHC.Tc.TyCl.Utils' inferRoles over the module's own data and newtype declarations tns: from phantom (or the annotation) up,
+  to a fixpoint. Under a constructor whose roles are not known nothing is raised: a role is never stronger here than GHC's.
+  (haskell-right-1224) A constructor of GADT syntax that says what a parameter is, by its result (GI :: G Int, T :: a -> T a a)
+  or an equality, makes it nominal: rejigConRes' equalities; coerce GI :: G Age was taken (a1dc)"
   [tns annots]
   (let [env (atom (into {} (for [tn tns]
                              [tn (mapv (fn [i] (let [a (nth (get annots tn) i nil)] (if (role-rank a) a "phantom")))
-                                       (range (count (:tvs (get @*tycons* tn)))))])))
+                                       (range (apply max (count (:tvs (get @*tycons* tn)))
+                                                     ;; (data G :: Type -> Type where: its constructors' results say how many)
+                                                     (for [c (:cons (get @*tycons* tn))] (count (nth (second (con-args-result (get @*genv* c))) 2 nil))))))])))
         changed (atom true)
         roles (fn [tn] (or (get @env tn) (role-of tn)))]
     (letfn [(mark [tn pos v role]
@@ -1002,25 +1013,23 @@
         (doseq [tn tns
                 c (:cons (get @*tycons* tn))
                 :let [ct (get @*genv* c)]
-                :when (= :forall (first ct))]
-          (let [[_ _ ctx body] ct
-                [args res] (loop [t body as []]
-                             (if (and (= :tc (first t)) (= fun-tc (second t)))
-                               (recur (second (nth t 2)) (conj as (first (nth t 2))))
-                               [as t]))
+                :when ct]
+          (let [ctx (when (= :forall (first ct)) (nth ct 2))
+                [args res] (con-args-result ct)
+                once (frequencies (map second (filter #(= :tv (first %)) (nth res 2))))
                 pos (into {} (for [[i r] (map-indexed vector (nth res 2)) :when (= :tv (first r))] [(second r) i]))]
+            (doseq [[i r] (map-indexed vector (nth res 2)) :when (not (and (= :tv (first r)) (= 1 (once (second r)))))]
+              (mark tn {i i} i "nominal")
+              (nominal tn pos r))
             (doseq [a args] (walk tn pos a))
-            (doseq [[_ ts] ctx t ts] (nominal tn pos t))))))
+            ;; (a constraint variable's application as a type's: irType)
+            (doseq [[k ts] ctx t ts] (if (= :cvar k) (walk tn pos t) (nominal tn pos t)))))))
     @env))
 
 (defn- roles!
   "The own declarations' roles into *tycons*, their annotations checked against what is inferred (checkValidRoles)"
   [tycl annots]
-  (let [decls (for [t tycl
-                    :when (= 'DataDecl (con t))
-                    :let [cs (arg (arg t 5) 5)
-                          conlist (case (con cs) DataTypeCons (arg cs 2) NewTypeCon [(arg cs 1)] [])]
-                    :when (not-any? #(= 'ConDeclGADT (con (lval %))) conlist)]
+  (let [decls (for [t tycl :when (= 'DataDecl (con t))]
                 (nm (arg t 2)))
         _ (some-> *own-tycons* (reset! (set decls)))
         bare (infer-roles decls {})
@@ -1052,6 +1061,8 @@
              (and (known (second a)) (boolean (some true? (map apart? (nth a 2) (nth b 2)))))
              (and (known (second a)) (known (second b))))))))
 
+(declare known-kinds annotated-kinds)
+
 (defn- judge-coercible
   "Is a representationally equal to b: :no only when surely not (GHC.Tc.Solver.Equality's decomposition by roles and its
   unwrapping of the newtypes in scope), :ok, or :unknown (a variable, a family, a constructor whose roles are not known)"
@@ -1076,7 +1087,8 @@
                    (let [rs (if (= c fun-tc) ["representational" "representational"] (role-of c))
                          xs (for [[i x y] (map vector (range) (nth a 2) (nth b 2))]
                               (case (nth rs i nil)
-                                "phantom" :ok
+                                ;; (its kind is an invisible argument, a nominal one: Proxy Int is not Proxy Maybe)
+                                "phantom" (let [[k l] (known-kinds [x y] (annotated-kinds [x y]))] (if (and k l (not= k l)) :no :ok))
                                 "representational" (judge-coercible x y (inc depth))
                                 "nominal" (if (apart? x y) :no (if (= (expand (zonk x)) (expand (zonk y))) :ok :unknown))
                                 (if (= (expand (zonk x)) (expand (zonk y))) :ok :unknown)))]
@@ -5154,8 +5166,9 @@
       ;; (queue 369, 352's leftover: its failure's text "SPAN|PAT" as mkSelectorBinds writes it, tidy1's LazyPat: the span of
       ;; the pattern under ~, the pattern printed with its outer bangs and parentheses stripped, strip_bangs; dsrun008)
       LazyPat (let [p (arg v 2)
-                    ;; (haskell-right-1224: its dictionaries are not given to what is around it, GHC's Note [Hopping the LIE in lazy patterns])
-                    [env1 pc] (binding [*skolem-givens* (some-> *skolem-givens* deref atom)] (tc-pat env p t))
+                    ;; (haskell-right-1224: its dictionaries are not given to what is around it, GHC's Note [Hopping the LIE in lazy patterns];
+                    ;; the rest of the same pattern has them: a scope of its own)
+                    [env1 pc] (binding [*given-eqs* (scope-givens)] (tc-pat env p t))
                     sp (when (L? p) (lsp p))
                     q (loop [q p] (if (contains? '#{ParPat BangPat} (con (lval q))) (recur (arg (lval q) 2)) q))]
                 [env1 (if sp
