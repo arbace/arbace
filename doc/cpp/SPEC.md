@@ -1133,9 +1133,8 @@ that generates: programs, the corpora and the runtime's own units (the user, 202
 It is a second semantic analysis: 31 % more processor time over four programs with large headers, the sources interpreted on stage 0
 (15algorithm 331 s to 472 s, 17memory 637 to 694, 21map 537 to 751, hdr-functional 230 to 354), the same code byte for byte; the file is read
 once for both. That was before a build stopped asking for the undeclared and the ambiguous names, which it refuses no program for
-(`sema/*cx-lookup-diags*`), and before the covariant check left the headers alone where the main file derives from no class; 15algorithm
-then took 368 s without and 483 s with it (42 % more had become 31 %), the host busier, and hdr-functional 167 s and 203 s (54 % had become
-22 %).
+(`sema/*cx-lookup-diags*`), and before the covariant check left the headers alone where the main file derives from no class; the four
+then took, on a busier host, 368 s to 483 s, 468 to 591, 423 to 589 and 167 to 204: from 22 % to 39 % by program, together 31 % again.
 `CPP_GEN_CHECK=0` (`bin/cppi codegen --no-check`) leaves the checker out; the output then says `NOT CHECKED` for each file. Held by
 `test/cpp/selftest/road-check.sh`. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
 The checker does not judge everything: where it gives up on a place of the program's own file, or refuses the file whole, the build goes on
