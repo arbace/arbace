@@ -36905,6 +36905,11 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   undecided. A member static_assert is judged at its own place: its class, the enclosing ones and those defined later are incomplete there
   ([class.mem.general]/7), so `static_assert(!Complete<Later>)` holds and `static_assert(sizeof(M) == 4)` within M is refused. Known undecided:
   a specialization whose failing assertion only its static member's use reaches (`Never<int>::v`). Rows: silent/static-assert*, silent/constant-*.
+  A requirement in a static_assert is false only when it surely fails, so what the generator had taken wrongly made `static_assert(!K<A>)`
+  fail. Refused by name since: a dynamic_cast that [expr.dynamic.cast]/1-6 does not allow (a downcast from a class without a virtual
+  function had ended with 139), a member or a destructor named by a class that is no base of the object's, and a non-static member function
+  called by its qualified name with no object. Rows: `dynamic-cast-*.cpp`, `member-of-unrelated-class.cpp`,
+  `destructor-of-unrelated-class.cpp`, `method-without-object.cpp`.
 - **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
   where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
   read 0. Names in a closure written there, in a default member initializer and in a block's static's initializer count; those in a specialization's body do not, its statics then follow, as in

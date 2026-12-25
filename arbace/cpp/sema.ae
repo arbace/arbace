@@ -3500,7 +3500,7 @@
                       (= :arrow-op (:codegen/refused (ex-data e)))
                       ;; (fault-classes-1223: asked-type!'s, and operands of void or of no object type)
                       (re-find #"^codegen: (not well-formed: |void value not ignored as it ought to be|no size for :void|cannot delete a function|invalid cast from type .*: casts away qualifiers|conversion from \{.*\} to \{:k :fn,)" m)
-                      (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor|invalid use of incomplete type)" m))
+                      (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|'[^']*' is not a base of|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor|invalid use of incomplete type)" m))
                       (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|(assignment|increment|decrement) of read-only (location|variable|member|parameter)|invalid array assignment|wrong type argument to (in|de)crement \(a pointer to member\)|ISO C\+\+ forbids comparison between pointer and integer|cannot convert between distinct pointer types implicitly|pointer to a function used in arithmetic|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|invalid operands of types '[^']*' and '[^']*' to binary 'operator|cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|too few arguments to function '__builtin_speculation_safe_value'|operand type '[^']*' is incompatible with argument 1 of '__builtin_speculation_safe_value')" m))
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
@@ -3524,6 +3524,28 @@
   (and (or (checking?) *sassert-judging*) (own-error? e)))
 
 (declare const-int analyze)
+
+(defn- dyncast-wellformed!
+  "cpp-static-assert-1224, the code generator: [expr.dynamic.cast]/1-6 of `dynamic_cast<t>(src)`, `ref` when t is a reference: the target a
+  pointer or a reference to a complete class or a pointer to void, the operand a pointer to a complete class or a glvalue of one, no
+  qualifier cast away, and the operand's class polymorphic unless the cast is to it or to a base. A downcast from a class without a virtual
+  function had ended in the runtime, and a requirement with one was true."
+  [t ref src]
+  (let [bad (fn [& why] (fail :named-cast "not well-formed: dynamic_cast " (apply str why)))
+        tu (abi/unq t) su (abi/unq (abi/non-ref (:ty src)))
+        dt (cond ref (:to t) (abi/ptr? tu) (:to tu) :else (bad "to a type that is no pointer nor reference"))
+        st (cond ref (abi/non-ref (:ty src)) (abi/ptr? su) (:to su) :else (bad "to a pointer of an operand that is no pointer"))
+        poly? (fn poly? [id] (let [c (abi/cls id)] (or (seq (:virtuals c)) (some #(poly? (:cls %)) (:bases c)))))
+        dc (class-id dt) sc (class-id st)]
+    (cond
+      (not (or dc (and (not ref) (abi/void? (abi/unq dt))))) (bad "to a type that is no class")
+      (nil? sc) (bad "of an operand of no class type")
+      (cx-incomplete-cls dt) (bad "to the incomplete class '" (:name (abi/cls dc)) "'")
+      (cx-incomplete-cls st) (bad "of the incomplete class '" (:name (abi/cls sc)) "'")
+      (and ref (not= :lv (:cat src)) (not= :rref (:k t))) (bad "of an rvalue to an lvalue reference")
+      (or (and (:c st) (not (:c dt))) (and (:v st) (not (:v dt)))) (bad "casts away qualifiers")
+      (not (or (= dc sc) (and dc (abi/derived-from? sc dc)) (poly? sc))) (bad "of '" (:name (abi/cls sc)) "', a class that is not polymorphic")
+      :else nil)))
 
 (defn- atom-types-check
   "n-cpp-concepts (the checker), [temp.constr.atomic]/3: each atomic constraint satisfaction reaches (the operands of the
@@ -17784,6 +17806,14 @@
                           ;; destroyed, whose _BigBlock the unit never defines, `__p->~_Up()` in allocator_traits<
                           ;; polymorphic_allocator<_Tp>>::destroy, analyzed by the lazy round though clang never instantiates it)
                           (let [k (or qcid cid) c (abi/cls k) d (:dtor c)]
+                            ;; (cpp-static-assert-1224, the code generator: [expr.prim.id.dtor]/2, the name after ~ denotes the
+                            ;; object's class, looked up in it or where the call is written: `i.~Ar()` of an Inc had destroyed the Inc)
+                            (when-not (checking?)
+                              (let [w (subs (str nm) 1)
+                                    ks (when (re-matches #"[A-Za-z_]\w*" w)
+                                         (keep (fn [sc] (when sc (try (class-id (resolve-type sc w)) (catch arbace.lang.ExceptionInfo _ nil)))) [(:scope c) (:scope ctx)]))]
+                                (when (and (seq ks) (not-any? #(= k %) ks))
+                                  (fail :member "not well-formed: ~" w " of an object of '" (:name c) "'"))))
                             ;; (cpp-sema-inst (5), the checker: in a requirement, an implicit destructor not yet defined whose class
                             ;; has a member of class type with a destructor inaccessible from it or deleted is defined as deleted
                             ;; ([class.dtor]/7.2), its call a use of a deleted function -- the requirement false, [expr.prim.req]/5;
@@ -17823,7 +17853,8 @@
         en {:op :comma :l obj :r en :ty (:ty en) :cat (:cat en)}
         ;; (cpp-def, the checker: [class.access.base]/6, a non-static member named o.C::m is reached through a conversion of o to
         ;; the naming class C: a C that is not o's class nor a base of it is GCC's "'C' is not a base of 'B'"; parse/crash40.C)
-        (and (checking?) qcid cid (not= qcid cid) (not (abi/derived-from? cid qcid))
+        ;; (cpp-static-assert-1224: the code generator's too, `i.Ar::b` had read Ar's offset in an Inc)
+        (and qcid cid (not= qcid cid) (not (abi/derived-from? cid qcid))
              (let [c (abi/cls cid)] (and (:complete c) (not (:tmpl c)) (not (:targs c)) (not (:defining c))))
              (or (= :field (:e e)) (and (seq fids) (every? #(let [f (fnd %)] (and f (not (:static f)))) fids))
                  ;; (a member function template not declared static, its pattern's storage class)
@@ -18672,7 +18703,8 @@
                  ;; from it is (no member function, a static one, an unrelated class's), unevaluated operands too -- only a
                  ;; non-static data member may appear there: GCC's "cannot call member function ... without object";
                  ;; cpp0x/decltype39.C's decltype(T::fun()) of T = test in a static member template's signature)
-                 _ (when (and (checking?) (:qualified callee) (nil? obj) (not (:member-access callee)) (:cls f) (not (:static f)) (= :method (:kind f))
+                 ;; (cpp-static-assert-1224: the code generator's too, `Dyn::f();` in main had called it with no object)
+                 _ (when (and (:qualified callee) (nil? obj) (not (:member-access callee)) (:cls f) (not (:static f)) (= :method (:kind f))
                               (not (header-node? (:node f)))
                               (nil? (:this-type ctx))
                               ;; (no class enclosing the use that is the member's or derives from it: decltype-of's operand
@@ -23454,6 +23486,7 @@
               (fail :expr "invalid use of non-static member function '" (:name (fnd (first (:fns e)))) "'"))
           ref (abi/ref? t)
           src (if ref e (rv e))
+          _ (when-not (checking?) (dyncast-wellformed! t ref src))
           sc (if ref (class-id (:ty src)) (class-id (:to (abi/unq (:ty src)))))
           dt (if ref (abi/unq (:to t)) (:to (abi/unq t)))
           dc (class-id dt)]
