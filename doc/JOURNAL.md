@@ -4683,3 +4683,25 @@ After ad027's reading of b61c3896bd (dbd16567c7, merged as 1eefcf3ec3): a progra
 method (`interface Neg extends Predicate<String>` with `test` given a body, `negate()` abstract) was AbstractMethodError on the core: `env/klass-mixed-defaults` walks a lambda's
 interfaces, its class not defined yet, and did not ask the lambda's own methods. The probe p738.WorldLambda holds ad027's two programs and a dozen such interfaces, java 26's 18 lines
 on interp, the core and b2j; without the cure `java-klass judge p738` names three of its lambdas.
+
+## 2026-12-25 01:47 UTC: MLIR's words read and dropped in silence, the second and third part; ordinary Scheme and Go programs
+
+- **mlir-words-1224 (e165ac2110, 7f46602985, ae110251e2; a656 on the Mac; readers: another agent there, and the main session for the last commit):** a word of the text that mliri or mlirflat had read and not used is taken as MLIR 23.1.5's lowering takes it, or refused by its name. In the last two commits: `arith.truncf` to a narrow float with a rounding mode had the wrong neighbour of zero (downward from 0 it gave the smallest positive value); a memref of the test dialect's layout had been taken as the identity's strides and is refused, alone in the list too. Checked: 3,360 rounding cases against gcc 15.2's exact arithmetic, none different; 5,040 random ones at eval, three programs ahead of time; the mlir-flat sample 80 of 80 with every control; the compile check 0 failed.
+- **scheme-ordinary-1225 (08e7205f54, 9a7f6a20cb; the Mac's agent and a7ac, each the other's reader):** 80 Scheme programs as people write them, over R6RS and Chez's own library, against Chez 10.3.0: all 80 equal in output and status on five roads (scminterp, si, `bin/si aot`, the core's evaluator and its compiled road). One thing found beside them and cured: `write` and `display` of a syntax object printed psyntax's whole record (20 KB for one identifier); they write `#<syntax DATUM>` as Chez does. The reading found four faults in that cure (a circular datum ended si by a stack overflow; a program's own record of the same name and shape taken for one; an inner object stripped; a level not counted in a condition's text), cured with rows si/syntax-print and si/syntax-print-2, whose goldens are Chez's. Left: Chez adds the source position; under `bin/si aot` a macro's output while it expands appears at the compilation, by design.
+- **test/j2g/order-known.edn:** `bin/j2g-check order` had been red on main since cbbb6d8b7f (12-24 14:41), six of FxDefaultHidden's eleven steps: the program of those fixtures alone has no JDK form of HashSet, Function and of the classes that extend ArrayList. Found by the Mac's order check of java-right-1224, the same six at main 0ec1259d53. Entered as known with their exact texts; they are order-interp's steps, owed at the next build (stage 0 cannot load the fixtures). 568 steps, 16 known, 0 failures.
+
+## 2026-12-25 01:47 UTC: crt-wait-forever-1224: a wait nothing can end ends the program by name; an O_PATH descriptor keeps its own file
+
+Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows that emu-signals-1224's reading left. Reader: abf570: yes (87 steps beside Linux).
+- pause, sigsuspend, sigwait, sigwaitinfo with no other thread, timer or child: crt's deadlock fault had been recovered as the call's EFAULT, and the
+  program went on. It passes the call now: crt's words, 134. In emu (x86i, rv64i, a64i) it is the program's end as well.
+- Named limit: Linux waits there for a signal from outside the program, which crt never sees (doc/c/SPEC.md, doc/asm/AMD64.md).
+- fstat and readlinkat(fd, "") of an O_PATH descriptor ask the host's descriptor, not the path: right for a symlink opened O_NOFOLLOW and for a
+  removed name, over an execve too.
+- Rows: test/c/run/wait-forever.c (four children, 134 each), test/asm/x86i/wait-forever.s, steps 5, 46, 47 of test/asm/rv64i/linux-exec-signals.s.
+- Results: rv64i's linux rows 8 of 8 with their controls; x86i's four wait and signal rows 4 of 4; ci's 40 rows that spawn, exec or wait 39 and
+  nonblock-child.c, whose fault was its own timing (a stall of 1.5 s fails it on 997d8b48ae too): reworked, 30 of 30 under the stall. Ahead of time: 3 of 3.
+- The new rows' records were added by hand from these runs, not by a whole recording. Not run: a64i, macOS (no such descriptor there: EOPNOTSUPP).
+- Left, found by the reader, all older than this branch: an open of /proc/self/fd/N of an O_PATH file renamed since reads the NEW file at the old name,
+  silently; openat and its kin through a directory descriptor whose directory was renamed: ENOENT; an ITIMER_REAL and the children are not kept over an
+  execve, so `alarm (1); execve (..); pause ()` ends by 134 where Linux ends it by SIGALRM (from the code, not run).
