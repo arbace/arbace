@@ -226,7 +226,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | compiled: a trace function set in the middle of an expression | other: the events of that line are missed | §32.20 | none | built |
 | an abandoned generator, a `__del__` | other: run when the collector comes, not at once | §32.60 | none | batch 12-22 |
 
-123 classes against CPython 3.15 in that file, 113 in test/python/divergences.edn; they are pyi's and the core inherits them.
+123 classes in test/python/divergences-315.edn (against CPython 3.15), 113 in test/python/divergences.edn (3.14); they are pyi's and the core inherits them.
 
 ## 11. JavaScript
 
