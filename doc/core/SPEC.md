@@ -33427,8 +33427,10 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   places of its own function that something names: a symbol, the assembler's own among them, `asm/entered`'s, one of the added addresses.
   Each is a successor, so what it reads is wanted at the jump. The table itself is not read: whatever it holds, differences or
   addresses, the value is compared where it is used, and one that is no such place traps. A linked file without its local symbols has no such
-  names; its switches find their cases by the judge's reading of their tables (amd64's and arm64's, and riscv64's: 32-bit distances from an
-  address that auipc and addi make, in data or in .text, and that address itself, `riscv64-differences` and `taken` of arbace.kernel.asm.run), or trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
+  names; its switches find their cases by the judge's reading of their tables (amd64's and arm64's, and riscv64's: 32-bit distances from, or
+  32-bit addresses at, an address that auipc, lui or c.lui and an addi up to 8 instructions on make (gcc's medlow tables, `mach-riscv64-gcc-medlow.s`,
+  an executable gcc and GNU ld made, kept as bytes), in data or in .text, and that address itself, `riscv64-differences` and `taken` of
+  arbace.kernel.asm.run), or trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
   another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
   places without a name of their own or that a table read leads to (the judge's `:tables`; jt-a's plain labels, `mach-arm64-switch-plain.s`),
   and only when the program calls nothing through a register.
