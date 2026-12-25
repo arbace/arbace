@@ -3501,8 +3501,8 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   for every binary operator, after STRIP_NOPS, and fold_unary through a conversion), is evaluated before a variable on the
   left whatever the operator and the mode (`g + sizeof (int[f ()])`, g an int: 112, `g - sizeof (int[f ()])` 88, `g - (f (),
   0)` 100, `g / (f (), 1)` 100; build.ae's `hoisted-form?`; size-order.c, operand-order.c); a real operand added to or
-  subtracted from a complex variable is evaluated last (`gd () + z` reads z first: 4, `gd () - z` 2; `gd () * z` and `gd () ==
-  z` keep the source's order; operand-order.c); an assignment takes
+  subtracted from a complex variable is evaluated last where the real part alone is taken (`double d = gd () + z` reads z first: 4, `gd () -
+  z` 2; a complex object given the same is 104 and -98; `gd () * z` and `gd () == z` keep the source's order; operand-order.c); an assignment takes
   its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
   updates arr[2]; place-order.c).
 - **An assignment's order is gcc's** (c-assign-order-1224, of the same ruling; build.ae's `store-order`, asked by ci's `assign` and by
@@ -3534,59 +3534,10 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   **Named limits**: a local that a nested function changes and whose address nothing takes is a register to gcc, read when it
   is needed, so `a[x] = nest ()` stores to the element nest chose (ci takes the place first); a structure of variable size is
   assigned the place first. Those the random assignments found (order-random-1224; test/core/diff/order.py leaves them out): **a
-  compound assignment through a pointer variable that its own place changes**, `gp[P ()] += 1`, where gcc reads gp twice and stores
+  compound assignment through a pointer or an index variable that its own place changes**, `gp[P ()] += 1`, `(p + g)[P ()] += 1`, where gcc reads gp twice and stores
   into another object than it read, and ci into the one it read (C 6.5.17.3: the place is evaluated once, so gcc's is not
   followed); and what gcc's fold makes of an operation before it orders it: `x | x` and `c ? x : x` are x (the second after c),
   `f () % 1` is a 0 after f's call, a comparison that its operands' types decide is a constant.
-- **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
-  expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
-  operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
-  call), and so do cgo and c2r. C leaves the order open and the user's ruling speaks of plain operands: not built. gcc 15.2's
-  answers against ci's (g, gu, gl set to 1 and the call setting them to 100 and returning 3; z to 1, g1 returning 3):
-
-  | expression | gcc 15.2 | ci |
-  |---|---|---|
-  | `g * 2 * f ()` | 600 | 6 |
-  | `2 * g * f ()` | 600 | 6 |
-  | `gu + 1u + fu ()` | 104 | 5 |
-  | `1u + gu + fu ()` | 104 | 5 |
-  | `gu * 2u * fu ()` | 600 | 6 |
-  | `gu - 1u + fu ()` | 102 | 3 |
-  | `(gu ^ 1u) ^ fu ()` | 102 | 3 |
-  | `(gu \| 4u) \| fu ()` | 103 | 7 |
-  | `gl * 2 * fl ()` | 600 | 6 |
-  | `-g + f ()` | -97 | 2 |
-  | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
-  | `-(g - f ())` (`f () - g`) | -97 | 2 |
-
-  Not among them since c-order-narrow-1224: an operation computed in a narrower type (below).
-
-  The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
-  pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
-  `a OP (x, y)` is `x, a OP y` for every binary operator, whatever a is (a call, an operation, a pointer, a complex value) and
-  whatever y, applied from the inside out. Not built, a named limit: it needs the comma's left part between the right operand
-  and the left one, which the core's unit cannot order (an `scf.comma` is one operation: a mark of its own and a split in
-  cgo's and c2r's printers, c2r's comma being one Rust block, and in ci's builder). gcc 15.2's answers (the cure round's
-  order-ask2.gcc152.txt; f sets g to 100, p to a + 2 and z to 100 and returns 3, h sets g to 7 and returns 5):
-
-  | expression | gcc 15.2 | ci |
-  |---|---|---|
-  | `p + (f (), 1) - a` (p was a) | 3 | 1 |
-  | `h () + (f (), g)` | 12 | 105 |
-  | `g - (h (), f ())` | 4 | -2 |
-  | `g + 1 - (f (), 0)` | 101 | 2 |
-  | `g * 2 - (f (), 0)` | 200 | 2 |
-  | `__real__ (z - (f (), 1.0))` | 99 | 0 |
-
-  To gcc a comma, and so hoisted by the same rule and no more built, is also a compound assignment of a value with an effect
-  (`g + (a[1] += f ())` calls f, then reads g), an assignment of a constant that is converted (`h () < (sh[L ()] = 5)`: L first),
-  and an operation on any of them (`(f (), x) % 3`); and a comma on the left of a value with an effect, `(h (), g) | f ()`, is
-  `h (), g | f ()`, g read after f's call (order-random-1224).
-
-  Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
-  `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
-  the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
-  `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3).
 - **An operation gcc computes in a narrower type is ordered in that type** (c-order-narrow-1224, of the same ruling;
   order-random-1224's seed 1189). `int i = g + fl ()`, g an int and fl a long's: convert.cc computes the sum as an int's, so g
   has the sum's own type and is read last (103); `long l = g + fl ()` reads g first (4). The checker marks the operations a
@@ -3613,7 +3564,7 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   (`i += g + fl ()` reads g first) or a statement expression of several statements.
   An _Atomic variable is read by a call, in the source's order. What gcc rewrites before it orders is the next rule's.
 - **An expression gcc rewrites is evaluated in the rewritten one's order** (c-order-rest-1224, the user's ruling of 2026-12-24).
-  gcc folds a tree of integer operations first, then orders the operands of what is left: `gu + 1 + fu ()`, unsigned, is
+  gcc folds a tree of operations first, then orders the operands of what is left: `gu + 1 + fu ()`, unsigned, is
   `(fu () + gu) + 1` and reads gu last; `gu - (fu () - hu ())` is `gu + (hu () - fu ())` and calls hu first. arbace.c.order is a
   model of those rewrites, pure: from the typed tree to the order of its leaves. arbace.c.reorder, called once by check-read, above
   ci, cgo, c2r and the core, evaluates the leaves in that order into temporaries and then the expression AS WRITTEN:
@@ -3623,7 +3574,7 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   | gcc's rewrite | seen in |
   |---|---|
   | constants and variables brought together, where the type wraps or one variable is left | `gu + 1 + fu ()` |
-  | a difference taken apart, a negation or a complement moved | `gu - (fu () - hu ())`, `-gu + fu ()`, `~g ^ f ()`, `~(g - f ())` |
+  | a difference taken apart, a negation or a complement moved; but no term taken out of a difference whose sign is changed around it | `gu - (fu () - hu ())`, `-gu + fu ()`, `~g ^ f ()`, `~(g - f ())`; `(unsigned) (f () - g) + g` stays |
   | a common factor, term or operand taken out, both reads made one | `a * f () + a * g ()`, `(a & x) ^ (a & y)`, `(a - x) - (a - y)` |
   | a constant factor taken out | `(gu * 2) * fu ()` |
   | a comma's left part put before the whole operation | `g + (h (), f ())` calls h, f, then reads g |
@@ -3632,15 +3583,26 @@ it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on th
   | an operation with a constant, a sign or a complement put into a conditional's arms | `-(c ? 7 : gu) + ((fu (), a) ^ b)` |
   | what the bits a value can have decide | `(f () == h ()) \| 3` is `f () == h (), 3` |
   | `x & -b` made `b * x`, b a value of one bit, not of two effects | `f () & -(g == 1)` |
+  | `f () ? x : x`, x of no effect, made `f (), x` | `g () * (f () ? 2 : 2)` calls f first |
+  | a conditional one arm of which repeats the other operand | `x - (c () ? x : f ())` is `c () ? 0 : x - f ()`: c, x, f |
+  | a floating negation moved, constants not brought together | `-d + fd ()` is `fd () - d`; `d + 1 + fd ()` stays as written |
+  | an index's constant added to the pointer first; two sums' common pointer or index dropped | `p + (i - 3)` is `(p - 3) + i`; `(p + i) - (p + f ())` is `i - f ()` |
+  | an element of what a pointer points to is `*(p + i)`, its sum ordered as any; an array's takes the array first | `(p + g)[f ()]` reads g last |
+  | a comma out of an index, the pointer read after it, also before a comma of the arm a constant chooses | `p + (f (), 1) - a`; `(1 ? (f (), p) : q) + (h (), i)` calls h first |
+  | a complex and a real operand's result made of parts, the complex one evaluated once | `double d = gd () + z` reads z first |
+  | a real part taken of an operation, of its operands alone | `__real__ (z + g1 ())` reads z last |
 
-  Only an operation (`+ - * & | ^ ~`, a sign, a comparison, `<<`) of integers whose new order can be SEEN is rewritten: another
-  sequence of effects, or a read of what an effect may change on another side of one. Every other form stays as it was read, and
-  so does one with a volatile or an _Atomic operand (the rules above order it). Measured beside gcc 15.2, -O0 and -O2
+  Only an operation (`+ - * / & | ^ ~`, a sign, a comparison, `<<`, a pointer's sum or difference, `__real__`, `__imag__`) of integers,
+  floating, complex or pointer operands whose new order can be SEEN is rewritten: another sequence of effects, or a read of what an effect
+  may change on another side of one. Every other form stays as it was read, and so does one with a volatile or an _Atomic operand (the
+  rules above order it), and one of more than 256 leaves, those of its conditionals' arms counted: the model's time grows with their
+  square. To gcc a comma, and so moved alike, is also a compound assignment of a value with an effect (`g + (a[1] += f ())` calls f, then
+  reads g), an assignment of a constant that is converted (`h () < (sh[L ()] = 5)`: L first), and an operation on any of them (`(f (), x)
+  % 3`). A variable array's length in its declarator is ordered like any expression; one in a function's parameter is not. Measured beside gcc 15.2, -O0 and -O2
   alike, on rows of test/core/diff/order_rest.py that no rule was made from: 1,004 random expressions one to three operations deep
-  (constants, signs, commas, casts, conditionals) with none in another order than gcc's, 1,007 with _BitInts among them with one, 600 of
-  the shapes the integer expressions with a call of our C corpora have with none.
-  **Named limits**: `f () ? x : x`, which gcc reads as `f (), x`; and an operation of floating, complex or pointer operands (`-d + f ()`
-  calls f first, `h () - (f (), d)` too), read in the source's order but for what the rules above say of one operation.
+  (constants, signs, commas, casts, conditionals), 1,007 with _BitInts among them, 600 of the shapes the integer expressions with a call
+  of our C corpora have, FLT with floating operands, PTR with pointers, CPLX with complex ones and MIX with all three: none in another order
+  than gcc's.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:

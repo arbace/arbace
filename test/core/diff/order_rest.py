@@ -64,6 +64,7 @@ def main():
         return f'({expr(d - 1)} {R.choice("++*&|^--")} {expr(d - 1)})'
 
     small = lambda: R.choice(['1', '2', '3', 'gi', 'gl', 'gu', 'gsh', 'fi ()', 'fl ()', 'fu ()', 'fi ()', 'fsh ()'])
+    signed = lambda: small().replace('u', 'l')
     comma = lambda x: f'({call() if R.random() < .6 else f"say ({small()} + {small()})"}, {x})'
 
     def flt(d):
@@ -92,7 +93,7 @@ def main():
             return f'({small()} ? {ptr(d - 1)} : {ptr(d - 1)})'
         if r < .3:
             return f'(&{ptr(d - 1)}[{small()}])' if r < .27 else f'({small()} + {ptr(d - 1)})'
-        i = lambda: R.choice([small, small, lambda: comma(small()), lambda: f'({small()} {R.choice("+-*")} {small()})', lambda: f'(int) ({ptr(d - 1)} - {ptr(d - 1)})'])()
+        i = lambda: R.choice([small, small, lambda: comma(small()), lambda: f'({signed()} {R.choice("+-*")} {signed()})', lambda: f'(int) ({ptr(d - 1)} - {ptr(d - 1)})'])()
         return f'({ptr(d - 1)} {R.choice("+++-")} {i()})'
 
     def ptrs(d):
@@ -130,31 +131,32 @@ def main():
     C = {'flt': ['d', 'f', 'L'], 'ptr': ['P'], 'cx': ['z', 'zf', 'zi', 'd', 'f']}
     X = {'d': 'double', 'f': 'float', 'L': 'long double', 'P': 'int *', 'z': '_Complex double', 'zf': '_Complex float', 'zi': '_Complex int'}
     if other:
-        out[1:1] = ['static int mem[999], *hP, *fQ(void);'] + [f'static {X[k]} g{k}; static {X[k]} f{k}(void);' for k in C[other[0]]]
-        out += [G[other[0]]]
+        out[1:1] = ['static int mem[999], *hP, *fQ(void);'] + [f'static {X[k]} g{k}; static {X[k]} f{k}(void);' for k in dict.fromkeys(k for m in other for k in C[m])]
+        out += [G[m] for m in other]
     out += ['  B.f = B.n = B.m = B.w = B.c = B.s = v;', '}', 'static int say(long long x) { tr[tn++] = (char)(65 + (x & 15)); tr[tn] = 0; return 1; }',
             "static void reset(void) { tick = -1; tn = 0; bump('.'); tick = 0; tn = 0; tr[0] = 0; }"]
     out += [f"static {t} f{k}(void) {{ bump('{k[0]}'); return tick & 3; }} static {t} (*q{k})(void) = f{k}; "
             f"static {t} id{k}({t} x) {{ return x; }}" for k, t in T.items()]
     if other:
-        out += [f"static {X[k]} f{k}(void) {{ bump('{k[0]}'); return {'mem + ' if k == 'P' else ''}(tick & 3); }}" for k in C[other[0]]]
-        out += ["static int *fQ(void) { bump('Q'); return mem + 7; }"] if other == ['ptr'] else []
+        out += [f"static {X[k]} f{k}(void) {{ bump('{k[0]}'); return {'mem + ' if k == 'P' else ''}(tick & 3); }}" for k in dict.fromkeys(k for m in other for k in C[m])]
+        out += ["static int *fQ(void) { bump('Q'); return mem + 7; }"] if 'ptr' in other else []
     rows = []
     for j in range(n):
         fcx = R.random() < .8
+        o = other and (R.choice(other) if len(other) > 1 else other[0])
         while other:
             d = R.choice([1, 2, 2, 3])
-            e = {'flt': flt, 'ptr': ptrs, 'cx': cx}[other[0]](d)
+            e = {'flt': flt, 'ptr': ptrs, 'cx': cx}[o](d)
             if ' ()' in e:
                 break
         if other:
             r = R.random()
-            if other == ['cx']:
+            if o == 'cx':
                 t = '_Complex double' if fcx else '_Complex int'
                 rows.append(f'  {{ reset(); {t} v = {e}; printf("{j} %.9g %.9g %s\\n", (double)__real__ v, (double)__imag__ v, tr); }}' if r < .7 else
                             f'  {{ reset(); double v = __real__ ({e}) {R.choice("+-*")} {R.choice(["gd", "fd ()", "gi", "fi ()"])}; printf("{j} %.9g %s\\n", v, tr); }}')
             else:
-                t = 'long' if other == ['ptr'] else R.choice(['double', 'double', 'float', 'long double', 'int'])
+                t = 'long' if o == 'ptr' else R.choice(['double', 'double', 'float', 'long double', 'int'])
                 rows.append(f'  {{ reset(); {t} v = {e}; printf("{j} %.9g %s\\n", (double)v, tr); }}')
             continue
         while True:
