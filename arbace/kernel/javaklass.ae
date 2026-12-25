@@ -8,7 +8,8 @@
     :name the binary name; :kind :class, :interface, :annotation, :enum or :record; :flags the class file's access flags;
     :super, :interfaces binary names; :fields [{:name :desc :flags :const}], static and instance, in order (:const a
     constant variable's value: an integer for I S B C Z J, the decimal text of a double for F D, a String);
-    :outer-instance the descriptor of this$0; :captures [[FIELD-NAME DESC] ...] a local or anonymous class's captured
+    :outer-instance the descriptor of the outer instance field and :outer-field its name (javac's this$N,
+    analyze/this0-name); :captures [[FIELD-NAME DESC] ...] a local or anonymous class's captured
     values; :methods [{:name :desc :flags}], constructors <init> among them; :enum-body true an enum constant's class;
     :fn true a Clojure fn's class whose objects are CF$FnObj; :member [OUTER SIMPLE-NAME] a member class; :permits a
     sealed class's subclasses; :suid the default serialVersionUID; :annotations the reflected attributes' lines
@@ -62,7 +63,8 @@
 ;; klass:republish a member's type a later form defines left Object, klass:permits no permitted subclasses, klass:enum-values
 ;; the enum's constants from another method, klass:serial-site a serializable lambda registered with its class, late, klass:serial-kind
 ;; registered with another kind of implementation, klass:pkg-private a package-private method overridden from any package, klass:conflict
-;; conflicting defaults not noted (one of them called), klass:forname no initialization for Class.forName
+;; conflicting defaults not noted (one of them called), klass:forname no initialization for Class.forName, klass:world-default a
+;; default a world superclass only inherits kept before a crop interface's (vtable!)
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 (defn- ctl? [what] (= control (str "klass:" what)))
 
@@ -186,15 +188,17 @@
       :else (Compiler$CF$Rt/box t (long c)))))
 
 (defn instance-fields
-  "Declaration d's instance fields in the order of an object's: the declared, this$0, the captured values' ([NAME DESC] each)."
+  "Declaration d's instance fields in the order of an object's: the declared, the outer instance's (javac's this$N,
+  :outer-field), the captured values' ([NAME DESC] each)."
   [d]
   (vec (concat (for [f (:fields d) :when (not (has? (:flags f) STATIC))] [(:name f) (:desc f)])
-               (when-let [o (:outer-instance d)] [["this$0" o]])
+               (when-let [o (:outer-instance d)] [[(or (:outer-field d) (fail "An outer instance without its field's name")) o]])
                (when-not (ctl? "capture") (:captures d)))))
 
 (defn- layout!
   "k's supertypes, fields and methods, of declaration d. Its :info what a member's lookup by name reads: :field-index
-  (NAME -> index, the superclasses' fields before), :static-index, and :fields, :statics, :base for publish!."
+  (NAME -> index, the superclasses' fields before), :static-index, :this0 (the outer instance field's name), and :fields,
+  :statics, :base for publish!."
   [cx ^Compiler$CF$Klass k d]
   (let [sup (some-> (:super d) iname)
         sk (when sup (klass-in cx sup))
@@ -212,7 +216,7 @@
     (set! (.-defaults k) (object-array (concat (when sk (seq (.-defaults sk)))
                                                (map (fn [[_ ds]] (Compiler$CF$Rt/zero (char (tc ds)))) fs))))
     (set! (.-statics k) (object-array (map static-value statics)))
-    (set! (.-info k) {:own true :base base :fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs) :statics statics
+    (set! (.-info k) {:own true :base base :this0 (when (:outer-instance d) (:outer-field d)) :fields (mapv (fn [[nm ds]] {:name nm :desc ds}) fs) :statics statics
                       :field-index (into {} (map-indexed (fn [i [nm _]] [nm (+ base i)]) fs))
                       :static-index (into {} (map-indexed (fn [i f] [(:name f) i]) statics))})
     (doseq [m (:methods d)]
@@ -234,6 +238,23 @@
                     (some own (.getInterfaces c))
                     (own (.getSuperclass c)))))
         ^java.lang.reflect.Method m (when c (or (try (.getMethod c nm ps) (catch NoSuchMethodException _ nil)) (own c)))]
+    (boolean (and m (not (java.lang.reflect.Modifier/isAbstract (.getModifiers m)))))))
+
+;; java-klass-default-1224: the classes of a world superclass's chain alone, not its interfaces. A default the world
+;; superclass only inherits does not keep its place from a crop interface's. HotSpot's default methods take a superclass's
+;; default slots as empty again (jdk26u's defaultMethods.cpp, find_empty_vtable_slots: "also any default methods in our
+;; superclasses"), and klassVtable::initialize_vtable puts the class's selected default there. WorldDefault's
+;; Dm extends Rm (over AbstractMap) implements Di: Di's getOrDefault bridge, not Map's default.
+(defn- world-class-method?
+  "Does a class of c's superclass chain declare a method of key (its name and descriptor), neither static nor private,
+  that is not abstract? The chain is searched from c up, and the first declaration decides."
+  [cx ^Class c ^String key]
+  (let [i (.indexOf key "(")
+        nm (subs key 0 i)
+        ps (into-array Class (map #(class-of cx %) (first (desc-types (subs key i)))))
+        decl (fn [^Class x] (when-let [^java.lang.reflect.Method m (try (.getDeclaredMethod x nm ps) (catch NoSuchMethodException _ nil))]
+                              (when-not (has? (.getModifiers m) (bit-or STATIC PRIVATE)) m)))
+        ^java.lang.reflect.Method m (some decl (take-while some? (iterate #(.getSuperclass ^Class %) c)))]
     (boolean (and m (not (java.lang.reflect.Modifier/isAbstract (.getModifiers m)))))))
 
 ;; JVMS 5.4.5 (A10's review, H3): a method overrides a package-private one only from the same run-time package, or through an
@@ -429,7 +450,10 @@
         (when (if old
                 (or (and (has? (.-flags old) ABSTRACT) (or (.-iface (.-k old)) (ctl? "abstract-super")))
                     (and (.-iface (.-k old)) (not abs) (not (identical? (.-k old) (.-k m))) (.isSubclassOf (.-k m) (.-k old))))
-                (not (and (or abs (not (ctl? "world-first"))) (world-method? cx wc key))))
+                ;; a default: kept out by a class of the world's chain only, not by a default it inherits
+                ;; (world-class-method?); the control klass:world-default: by that too, as before
+                (not (and (or abs (not (ctl? "world-first")))
+                          (if (or abs (ctl? "world-default")) (world-method? cx wc key) (world-class-method? cx wc key)))))
           (.put vt key m))))
     (doseq [[key ^Compiler$CF$Meth m] (.-methods k)]
       (when-not (has? (.-flags m) (bit-or STATIC PRIVATE)) (.put vt key m)))

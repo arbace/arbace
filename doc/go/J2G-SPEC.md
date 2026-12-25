@@ -1727,9 +1727,12 @@ declaration counts first, abstract or not) is chosen among its maximally specifi
 AbstractMethodError when none has one (`interface B extends A { void m(); }` over A's default; HotSpot's text `Method C.m()V is abstract`); IncompatibleClassChangeError when
 several have (`Conflicting default methods: A.m A2.m`, every declarer in HotSpot's order). `m/impl-of` answers `:abstract` or `:conflict` and the class gets a method that
 throws. An object of a class made at run time asks jrt's `SelectDefault` (go/arbace/jrt/dyn.ae) where the interfaces of the world contest the method, and only there (`dyn/selection`):
-the text of every other method is as it was. The records are the JVM's own (test/j2g/fixtures/FxSelect.ae; jrt's TestSelectDefault). Not
-covered: a class of the world inheriting an older default than its run-time subclass's interface gives, and an interface made at run time that declares a
-world default again.
+the text of every other method is as it was. The records are the JVM's own (test/j2g/fixtures/FxSelect.ae; jrt's TestSelectDefault). A run-time subclass of a class of the world that only inherits the
+default asks the same way (world-default-1224: `AbstractMap` inherits `Map`'s `computeIfAbsent`, and a class that extends it and implements `ConcurrentMap` runs
+`ConcurrentMap`'s): `DynSub_C`'s method asks the object's interfaces where no class of C's chain declares the method and an interface that C lacks does
+(`dyn/subclass-says?`), every other method is C's as it was; `super.m()` from such a class names the interface (`arbace.classes.interp/super-owner`,
+`BytecodeCode/superOwner`). Of defaults that lie on one line, only the interfaces that declare one are asked: `SequencedMap`, which inherits `Map`'s, had stood
+before `ConcurrentMap`'s. Not covered: an interface made at run time that declares a default of the world's again.
 
 ### 5.5 Interfaces
 

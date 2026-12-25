@@ -155,8 +155,10 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 |---|---|---|---|---|
 | `StackOverflowError` | other: Go's program ends, no catch runs | §24.29 | none (not compared) | batch 12-22 |
 | a serializable lambda that captures | refused `serializable-lambda` | §24 | bin/core-kernel java-diff | batch 12-22 |
-| a method declared again without a body over an older default; two unrelated defaults of one name | **unchecked**: the default runs; the JVM throws | none | none | asked |
+| a program interface declares a JDK interface's default again without a body, or has one of its own beside it, and the class does not declare the method (classes compiled apart: javac refuses the source) | **unchecked**, interpreted and on the core: a default runs, or an error with another text; the JVM throws. Among the program's interfaces, among the JDK's and in compiled classes: as the JVM (§24.13, §49.15) | §24.13 | none | asked |
 | `1L >>> 3L` as a constant | other: folded, as the specification says and javac does not | §24.29 | bin/core-kernel java-diff | built (CR9b-68) |
+| reflection on the bridges of jrt's hand-written JDK classes (java-bridges-1224): of the 116 that java 26's class files hold (test/jrt/bridges-java26.tsv, rows of main's javap of jdk26u's java.base), 71 public ones jrt's Go does not define, their types outside jrt's own build (jrt.tables' known-type?: StringBuilder's and StringBuffer's 34 each, 32 returning AbstractStringBuilder and chars and codePoints IntStream; Class's arrayType and componentType, TypeDescriptor$OfField; String.resolveConstantDesc(MethodHandles$Lookup)), and 5 not public (getRoot of Method, Constructor and Field, Method.getGenericInfo, StringBuffer.append(AbstractStringBuilder)), which the member tables, public members alone, leave out | other: getDeclaredMethods and getMethods do not list them; the 40 jrt defines are listed with the class file's flags | J2G-SPEC §5.11 | bin/jrt bridges (its counts) | built |
+| a class whose own interface erases to a bridge its library superclass holds: `interface CmpX<T> { int compareTo(T d); }` implemented by `enum E3` or by `class DateX extends Date` (aa590's Br, java-bridges-1224) | other: the class gets a bridge compareTo(Object) of its own, which javac does not write, so getDeclaredMethods lists it (java 26: `Br$E3 []`, `Br$DateX []`); its calls answer as java 26's (`E3 = 1 -1`, `DateX = -1`). It may go once the runtime's Enum and Date answer compareTo(Object) where the core looks a method up, which an executable of this branch shows | §24 | none (owed at a build: Br) | built |
 
 ## 7. Class files (JVM)
 
@@ -183,8 +185,6 @@ The evaluator, the core, c2j and the emitter agree with each other on each of th
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
 | a Character for a number, or a `^long`/`^double` parameter given another type | other: converted; the JVM throws ClassCastException | §33.15 | known.edn `char-as-number`, `parameter-checked` | user 12-22: match the JVM, after the goal |
-| `set!` of an immutable field of a record or a deftype | other: the field changes; the JVM throws IllegalAccessError | §33 | none | asked |
-| a deftype that leaves out a method its interface declares again | other: the older default runs | §33 | none | asked |
 | a primitive hint on a fn of more than 4 arguments; a `try` in a primitive `loop` | other: taken; the JVM refuses both | §33.15 | known.edn `prims-over-4`, `jvm-try-branch` | built |
 | the evaluator alone: `map->R` converts a `^long` field, some `recur` and return types are taken, a sorted map in a quoted symbol's metadata stays one | other | §33.16 | known.edn (four ids) | asked (to tell) |
 | a method of a primitive signature the evaluator cannot set, of a deftype, a reify or a protocol | refused by name | §24, §33 | test/core/cljemit.edn | batch 12-22 |
@@ -202,6 +202,7 @@ known.edn is test/core/clojure/cdiff/known.edn, 15 rows of 9 ids; the ninth, `li
 | Haskell | a tuple (or another pattern) whose components are mutually recursive functions, bound in a `let`: `let (m, k) = (\n -> .. k .., \n -> .. m ..) in m 5` | stops: "jump to pat_6 with 0 arguments, 1 expected" | none | none | built |
 | Haskell | `(p, q) = (\x -> x + 1, show)` under NoMonomorphismRestriction (GHC-39999); `(z +, z)`, a section without its parentheses (GHC-95880); `h x = c ([x], 3 :: Int)` without a signature, with instances `C [a]` and the overlapping `C [Int]` (GHC-43085) | **unchecked**: taken where GHC refuses them | none | none | built |
 | Haskell | a class method used where only a type variable's kind says the class's variable: `fromSing :: Sing (a :: k) -> Demote k` at `Sing 'True` | refused: "unsolved" | none | none | built |
+| Haskell | under a class constraint, `let v = case e of { I n -> return n; B b -> return b } in v` (e a GADT, the function `Monad m => ... -> m a`) | refused: "unsolved: Monad" | none | none | built |
 | Haskell | a weak or blocked thread's cycle | other: its memory stays | §36.26 | none | batch 12-22 |
 | Scheme, compiled | a side of the boundary that names `eval` | refused by name | §36.22 | bin/core-kernel bound-sample | batch 12-22 |
 | Scheme | the order of an application's operands | other than Chez: left to right, one order on every road | §32.60 | bin/core-kernel managed-diff | built (MD-1) |
