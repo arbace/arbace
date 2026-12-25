@@ -37338,6 +37338,8 @@ passed by address; the same for operator=, and for the copy of a mutable member.
 a member has its move deleted and ignored, so its copy stands, trivial, and it is passed in a register. Row silent/template-move.
 An implicit or defaulted move that is defined as deleted, a base's or member's being deleted, inaccessible or a variant's not trivial, is no
 candidate: the class is copied and passed as its copy says. A move assignment is trivial by each member's own, at any depth. Row silent/deleted-move.
+So is one for which a member's deleted constructor or assignment template is the better match, `template <class T> X(T &&) = delete;`: row
+silent/deleted-move-template.
 
 **A constexpr variable is constant-initialized, or initialized first, or refused** (cpp-concepts-table-1223; built as
 recommended, not ruled by the user). A long double literal converted to `double` or `float` folds as clang folds it,

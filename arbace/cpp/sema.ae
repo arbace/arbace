@@ -7391,22 +7391,28 @@
 ;; constructor, so an implicit move of its owner calls the template, and the owner's move is not trivial (/11). The bytes had been copied.
 (declare ctor-candidates resolve-overload operator-call)
 
-(defn by-template?
-  "Whether an object of class `k` is initialized (`op` :ctor) or assigned (:assign) from an expression of type `ty` and category `cat` by a
-  template's specialization. The code generator's alone."
+(defn- template-for
+  "The template's specialization that initializes an object of class `k` (`op` :ctor) or assigns it (:assign) from an expression of type
+  `ty` and category `cat`: its id, :deleted when a deleted function is chosen, or nil. The code generator's alone."
   [op k ty cat]
-  (let [src {:op :int :v 1 :ty ty :cat cat}]
-    (boolean
-      (when-not (or (checking?) (not (:complete (abi/cls k))))
-        (case op
-          :ctor (when-let [h (and (seq (:ctor-tmpls (abi/cls k))) (:ctor-candidates @hooks))]
-                  (try (let [hc (set (h k [src]))]
-                         (and (seq hc) (hc (resolve-overload (concat (ctor-candidates k) hc) [src] nil))))
-                       (catch arbace.lang.ExceptionInfo _ nil)))
-          :assign (when (some (fn [[_ x]] (= :tmpl (:e x))) (class-lookup k "operator="))
-                    (try (let [x (operator-call {:scope (:scope (abi/cls k))} "=" [{:op :int :v 1 :ty {:k :class :id k} :cat :lv} src])]
-                           (some #(and (map? %) (:fn %) (tmpl-spec? (fnd (:fn %)))) [x (:e x) (:l x) (:r x)]))
-                         (catch arbace.lang.ExceptionInfo _ nil))))))))
+  (let [src {:op :int :v 1 :ty ty :cat cat}
+        no (fn [e] (when (re-find #"call to a deleted function" (str (ex-message e))) :deleted))]
+    (when-not (or (checking?) (not (:complete (abi/cls k))))
+      (case op
+        :ctor (when-let [h (and (seq (:ctor-tmpls (abi/cls k))) (:ctor-candidates @hooks))]
+                (try (let [hc (set (h k [src]))]
+                       (when-let [g (when (seq hc) (hc (resolve-overload (concat (ctor-candidates k) hc) [src] nil)))] (if (:deleted (fnd g)) :deleted g)))
+                     (catch arbace.lang.ExceptionInfo e (no e))))
+        :assign (when (some (fn [[_ x]] (= :tmpl (:e x))) (class-lookup k "operator="))
+                  (try (let [x (operator-call {:scope (:scope (abi/cls k))} "=" [{:op :int :v 1 :ty {:k :class :id k} :cat :lv} src])]
+                         (some #(when-let [f (when (map? %) (some-> (:fn %) fnd))] (when (tmpl-spec? f) (if (:deleted f) :deleted (:fn %))))
+                               [x (:e x) (:l x) (:r x)]))
+                       (catch arbace.lang.ExceptionInfo e (no e))))))))
+
+(defn by-template?
+  "Whether template-for finds one that is not deleted: a deleted one leaves the owner's implicit move deleted and ignored."
+  [op k ty cat]
+  (integer? (template-for op k ty cat)))
 
 (defn- moved-by-template?
   "Whether the implicit or defaulted move (`op` :ctor or :assign) of class `id` calls a template's specialization for a base or a member.
@@ -12286,9 +12292,11 @@
         no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?))) (every? dead? ms))))
         no-default? (fn [k] (let [cs (filter #(<= (count (:ps (:ty %))) (count (filter some? (:defaults %)))) (ctors k))]
                               (if (seq cs) (every? dead? cs) (and (seq (ctors k)) (empty? (:ctor-tmpls (abi/cls k))) (empty? (:inherits-ctors (abi/cls k)))))))
+        ;; (cpp-implicit-move-1224: `template <class T> Tt(T &&) = delete;` beside the copy alone takes the member's move)
+        no-template? (fn [k ctor?] (= :deleted (template-for (if ctor? :ctor :assign) k {:k :class :id k} :xv)))
         sub-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (boolean (when-let [d (dtor k)] (if dtor-ok? (gone? d) (dead? d)))))
-                             (case kind :default (no-default? k) :copy (no-copy? k true) :move (no-move? k true)
-                                   :assign (no-copy? k false) :massign (no-move? k false) false)))
+                             (case kind :default (no-default? k) :copy (no-copy? k true) :move (or (no-move? k true) (no-template? k true))
+                                   :assign (no-copy? k false) :massign (or (no-move? k false) (no-template? k false)) false)))
         ;; a variant member whose own special member is not trivial ([class.copy.ctor]/10.3 and the others')
         variant-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (not (trivial-dtor? k)))
                                  (case kind :default (not-any? #(and (empty? (:ps (:ty %))) (:trivial %)) (ctors k))
