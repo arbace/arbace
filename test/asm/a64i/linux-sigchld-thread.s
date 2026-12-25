@@ -1,15 +1,13 @@
 # a64i's program (crt-sigchld-1225): SIGCHLD is the process's, not the thread's that looks. SIGCHLD blocked; a thread waits for it in
-# rt_sigtimedwait({SIGCHLD}, info, {5, 0}); the main thread starts a child that execve's the program itself again and ends
-# after 100 ms (3), and reaps it by wait4: the thread takes SIGCHLD (17, CLD_EXITED, si_status 3, si_pid the child's). a64i made it pending in
-# the main thread alone, and the thread's wait timed out (EAGAIN).
+# rt_sigtimedwait({SIGCHLD}, info, {1, 0}); the main thread starts a child that execve's the program itself again and ends
+# after 20 ms (3), and reaps it by wait4: the thread takes SIGCHLD (17, CLD_EXITED, si_status 3, si_pid the child's). Eight rounds of it, as
+# a64i made it pending in the thread that looked first, the main one in most, and the thread's wait timed out (EAGAIN): 2 to 6 of the 8
+# were right, and one round alone passed now and then (crt-sigchld-2-1225).
 # with: lib/out.s
 # lockstep: first-thread
 # exit: 0
-# stdout: "0000000000000300\n"
-# stdout: "0000000000000011\n"
-# stdout: "0000000000000001\n"
-# stdout: "0000000000000003\n"
-# stdout: "0000000000000001\n"
+# stdout: "0000000000000008\n"
+# stdout: "0000000000000008\n"
 # stdout: "done.\n"
 	.text
 	.globl	_start
@@ -42,10 +40,14 @@ _start:
 	mov	x8, #220
 	svc	#0
 	cbz	x0, thread
+	mov	x20, #0 // the rounds wait4 was right in, and the thread's wait
+	mov	x22, #0
+	mov	x24, #8
 	// until the thread waits; then 20 ms more
 1:	adrp	x9, state
 	ldr	x0, [x9, :lo12:state]
-	cbnz	x0, 2f
+	cmp	x0, #1
+	b.eq	2f
 	mov	x8, #124
 	svc	#0
 	b	1b
@@ -67,8 +69,11 @@ _start:
 	mov	x3, #0
 	mov	x8, #260
 	svc	#0
+	cmp	x0, x23
 	ldr	w0, [x21]
-	bl	put_hex
+	mov	w1, #0x300
+	ccmp	w0, w1, #0, eq
+	cinc	x20, x20, eq
 	// until the thread's wait ended
 3:	adrp	x9, state
 	ldr	x0, [x9, :lo12:state]
@@ -81,21 +86,29 @@ _start:
 4:	adrp	x9, res
 	add	x9, x9, :lo12:res
 	ldr	x0, [x9]
+	cmp	x0, #17
+	ldr	w0, [x9, #16]
+	ccmp	w0, #1, #0, eq
+	ldr	w0, [x9, #32]
+	ccmp	w0, #3, #0, eq
+	ldr	w0, [x9, #24]
+	ccmp	w0, w23, #0, eq
+	cinc	x22, x22, eq
+	// the next round: the thread waits again
+	adrp	x9, state
+	str	xzr, [x9, :lo12:state]
+	subs	x24, x24, #1
+	b.ne	1b
+	mov	x0, x20
 	bl	put_hex
-	ldrsw	x0, [x9, #16]
-	bl	put_hex
-	ldrsw	x0, [x9, #32]
-	bl	put_hex
-	ldrsw	x0, [x9, #24]
-	cmp	x0, x23
-	cset	x0, eq
+	mov	x0, x22
 	bl	put_hex
 	add	sp, sp, #256
 	adr	x0, msg
 	mov	x1, #6
 	bl	put_str
 	b	exit0
-	// the thread: rt_sigtimedwait({SIGCHLD}, res+8, {5, 0}, 8), its answer at res, then state 2 and the thread's end
+	// the thread: rt_sigtimedwait({SIGCHLD}, res+8, {1, 0}, 8), its answer at res, then state 2, and again once it is 0
 thread:	adrp	x9, state
 	add	x9, x9, :lo12:state
 	mov	x0, #1
@@ -105,8 +118,8 @@ thread:	adrp	x9, state
 	adrp	x1, res
 	add	x1, x1, :lo12:res
 	add	x1, x1, #8
-	adrp	x2, t5
-	add	x2, x2, :lo12:t5
+	adrp	x2, t1
+	add	x2, x2, :lo12:t1
 	mov	x3, #8
 	mov	x8, #137
 	svc	#0
@@ -116,9 +129,11 @@ thread:	adrp	x9, state
 	add	x9, x9, :lo12:state
 	mov	x0, #2
 	str	x0, [x9]
-	mov	x0, #0
-	mov	x8, #93
+5:	mov	x8, #124
 	svc	#0
+	ldr	x0, [x9]
+	cbnz	x0, 5b
+	b	thread
 child:	mov	x0, x19
 	adrp	x1, av2
 	add	x1, x1, :lo12:av2
@@ -131,8 +146,8 @@ child:	mov	x0, x19
 	svc	#0
 quick:	sub	sp, sp, #16
 	str	xzr, [sp]
-	movz	x1, #0xe100
-	movk	x1, #0x5f5, lsl #16
+	movz	x1, #0x2d00
+	movk	x1, #0x131, lsl #16
 	str	x1, [sp, #8]
 	mov	x0, sp
 	mov	x1, sp
@@ -155,7 +170,7 @@ msg:	.ascii	"done.\n"
 	.balign	16
 state:	.quad	0
 set:	.quad	0x10000
-t5:	.quad	5, 0
+t1:	.quad	1, 0
 av2:	.quad	0, arg, 0
 ev:	.quad	0
 res:	.space	136
