@@ -44,6 +44,7 @@
   ^{:line 44} [^{:val 38} eNOSYS 38]
   ^{:line 45} [^{:val 9} sigKILL 9]
   ^{:line 46} [^{:val 19} sigSTOP 19]
+  [^{:val 17} sigCHLD 17]
   ^{:line 47} [^{:val 2} ssDisable 2]
   ^{:line 48} [^{:val 1} ssOnstack 1]
   ^{:line 49} [^{:tag uint64 :val 2147483648} ssAutodisarm 0x80000000] ; SS_AUTODISARM: musl's include/signal.h:260 (SS_FLAG_BITS)
@@ -101,7 +102,9 @@
       ;; it) discards it where it is pending, in every thread, as Linux's do_sigaction flushes it (sig_handler_ignored)
       (when (or (== (aget nw 0) 1) ^:go/paren (and (== (aget nw 0) 0) (kernelIgnored (conv int sig))))
         (set! (.-Pending c) bit-and-not (sigBit (conv int sig)))
+        (aset (.-rtq c) sig nil)
         (range [_ o (.-cpus p)]
+          (aset (.-rtq o) sig nil)
           (set! (.-Pending o) bit-and-not (sigBit (conv int sig))))))
 
     (when (!= oact 0)
@@ -157,11 +160,11 @@
   (.-SigMask c))
 
 
-(go/method sigWait "sigWait is a wait's turn for a signal: the host's and the timers' signals sent, the other threads run, a short real wait; true\nwhen nothing can end the wait (one thread, no timer armed, no child, no host signal watched), after which the program has ended as\ncrt's deadlock fault ends it under emu (crt-wait-forever-1224), 134 with crt's words (a64i-signals-1225).\n" ^bool [^{:tag (* CPU)} c ^bool timed]
+(go/method sigWait "sigWait is a wait's turn for a signal: the host's and the timers' signals sent, the other threads run, a short real wait; true\nwhen nothing can end the wait (one thread, the others ended too, crt-dirfd-1225; no timer armed, no child running, no host signal watched), after which the program has ended as\ncrt's deadlock fault ends it under emu (crt-wait-forever-1224), 134 with crt's words (a64i-signals-1225).\n" ^bool [^{:tag (* CPU)} c ^bool timed]
   (.hostSignals c)
   (when (and (!= (.-P c) nil) (!= (.-timers (.-P c)) nil))
     (.timerTick c))
-  (when (and (not timed) (not (.-threaded c)) ^:go/paren (or (== (.-P c) nil) (== (.-timers (.-P c)) nil) (not (.Active (.-timers (.-P c)))))
+  (when (and (not timed) ^:go/paren (or (not (.-threaded c)) (<= (len (.-cpus (.-P c))) 1)) ^:go/paren (or (== (.-P c) nil) (== (.-timers (.-P c)) nil) (not (.Active (.-timers (.-P c)))))
              ^:go/paren (or (== (.-Procs (.-K c)) nil) (== (.Kids (.-Procs (.-K c))) 0)) (== (.-Wake (.-Sys (.-K c))) nil) (not (.interrupted c)))
     (fmt/Fprintln os/Stderr "crt: deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)")
     (set! (values (.-Done c) (.-Code c)) (values true 134))
@@ -200,22 +203,24 @@
           (return (- eFAULT)))
         (when (or (< (conv int64 sec) 0) (>= ns 1000000000))
           (return (- eINVAL)))
+        (when (> sec (<< 1 32)) ; as crt's timespecs: 136 years, never the nanoseconds' overflow (crt-dirfd-1225: INT64_MAX's EAGAIN at once)
+          (set! sec (<< 1 32)))
         (set! deadline (.Add deadline (+ (* (conv time/Duration sec) time/Second) (conv time/Duration ns))))))
     (set! v bit-and-not (bit-or (sigBit sigKILL) (sigBit sigSTOP)))
     (while true
-      (for [sig 1] (<= sig 64) (inc! sig)
-        (when (!= (bit-and (.-Pending c) v (sigBit sig)) 0)
-          (set! (.-Pending c) bit-and-not (sigBit sig))
-          (let [i (aget (.-pendInfo c) sig)
-                ^bool w true]
-            (when (!= info 0)
-              (for [o (conv uint64 0)] (< o 128) (set! o + 8)
-                (set! w (and (.Write (.-AS c) (+ info o) 8 0) w)))
-              (set! w (and w (.Write (.-AS c) info 4 (conv uint64 sig)) (.Write (.-AS c) (+ info 8) 4 (conv uint64 (conv uint32 (.-code i))))
-                           (.Write (.-AS c) (+ info 16) 4 (conv uint64 (conv uint32 (.-pid i)))) (.Write (.-AS c) (+ info 20) 4 (conv uint64 (.-uid i))))))
-            (when (not w)
-              (return (- eFAULT)))
-            (return (conv int64 sig)))))
+      (when [d (bit-and (.-Pending c) v)] (!= d 0)
+        (let [sig (.nextSig c d)
+              i (.take c sig)
+              ^bool w true]
+          (when (!= info 0)
+            (for [o (conv uint64 0)] (< o 128) (set! o + 8)
+              (set! w (and (.Write (.-AS c) (+ info o) 8 0) w)))
+            (set! w (and w (.Write (.-AS c) info 4 (conv uint64 sig)) (.Write (.-AS c) (+ info 8) 4 (conv uint64 (conv uint32 (.-code i))))
+                         (.Write (.-AS c) (+ info 16) 4 (conv uint64 (conv uint32 (.-pid i)))) (.Write (.-AS c) (+ info 20) 4 (conv uint64 (.-uid i)))
+                         (.Write (.-AS c) (+ info 24) 4 (conv uint64 (conv uint32 (.-status i)))))))
+          (when (not w)
+            (return (- eFAULT)))
+          (return (conv int64 sig))))
       (when (and (!= ts 0) (not (.Before (time/Now) deadline)))
         (return (- eAGAIN)))
       (when (.interrupted c)
@@ -328,7 +333,7 @@
           (when [o (aget (.-cpus (.-P c)) target)] (!= o nil)
             (set! x o)))
 
-        (.pend c x sig (lit sigInfo code (conv int32 (.-Pid c)) (conv uint32 (os/Getuid)))) 0))))
+        (.pend c x sig (lit sigInfo :code code :pid (conv int32 (.-Pid c)) :uid (conv uint32 (os/Getuid)))) 0))))
 
 
 
@@ -336,8 +341,11 @@
 
 
 
-  (when (== (bit-and (.-Pending x) (sigBit sig)) 0) ; one pending already is kept as it was sent (legacy_queue)
-    (aset (.-pendInfo x) sig info))
+  (cond
+    (== (bit-and (.-Pending x) (sigBit sig)) 0) ; one pending already is kept as it was sent (legacy_queue)
+    (aset (.-pendInfo x) sig info)
+    (>= sig 32) ; a real-time one's each sending queued behind it (crt-dirfd-1225: kept once)
+    (aset (.-rtq x) sig (append (aget (.-rtq x) sig) info)))
   (set! (.-Pending x) bit-or (sigBit sig))
   (when strace
     (fmt/Fprintf os/Stderr "a64i: [%d] signal %d pending in thread %d\n" (.tid c) sig (.tid x)))
@@ -426,6 +434,7 @@
       (set! (values (.-Tid n) (.-task n) (.-Last n) (.-Steps n) (.-SysHook n) (.-AltSP n) (.-AltSize n)) (values (.-Tid task) task nil 0 nil 0 0))
       ;; AR20: a new thread's alternate stack is disabled, nothing pending (Linux's sas_ss_reset)
       (set! (values (.-AltFlags n) (.-Pending n) (.-Delivered n)) (values ssDisable 0 nil))
+      (set! (.-rtq n) (lit (array 65 (slice sigInfo))))
       (aset (.-X n) 0 0)
       (when (!= stack 0)
         (aset (.-X n) 31 stack))

@@ -96,7 +96,8 @@ file, a directory, a stream in memory), 2 yes (a pipe, a terminal, a socket: may
 given to the next read.
 "} kind
     ^{:tag (* ioOp)} pend
-    ^{:tag int :doc "owner is fcntl's F_SETOWN (a64i-calls-1225): kept and answered by F_GETOWN; no SIGIO is sent.\n"} owner))
+    ^{:tag int :doc "owner is fcntl's F_SETOWN (a64i-calls-1225): kept and answered by F_GETOWN; no SIGIO is sent.\n"} owner
+    ^{:tag uint32 :doc "ownerType is the owner's F_GETOWN_EX type: F_SETOWN_EX's, F_SETOWN's F_OWNER_PID or F_OWNER_PGRP, none 0 (crt-dirfd-1225).\n"} ownerType))
 
 
 (go/type ioOp "ioOp is a host read or write that may block, done on a goroutine of its own while the thread that asked for it waits as
@@ -416,7 +417,7 @@ what follows it in p; ok false for any other path.
         i 0
         at (fn ^bool []
              (let [own (fn ^bool [^string c]
-                         (or (== c "self") (== c "thread-self") (== c (strconv/Itoa (os/Getpid)))))]
+                         (or (== c "self") (== c "thread-self") (== c (strconv/Itoa (os/Getpid))) (== c (strconv/Itoa sysPid))))] ; the program's getpid too (ci's 1000)
                (switch (len st)
                  (case [2]
                    (return (and (== (aget st 0) "dev") (== dir "fd") (== (aget st 1) "fd"))))
@@ -1739,6 +1740,15 @@ writable byte is readNoRoom's (0 at end of file).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
   (when [e (.readyRead s of n)] (!= e 0)
     (return e))
+  ;; a buffer whose end is not writable takes a pipe's bytes whole or not at all: EFAULT, the bytes left where they were (Linux's pipe_read
+  ;; copies a chunk or nothing; crt-dirfd-1225: the writable part's count, the rest of the chunk lost to the next read)
+  (when [w (.Writable (.-M s) a n)] (and (> w 0) (< w n) (.mayBlock of))
+    (when (== (.-pend of) nil)
+      (let [b (make (slice byte) (min n readTurn))
+            (values k err) (.read of b)]
+        (set! (.-pend of) (doneOp b k err))))
+    (when [op (.-pend of)] (and (ioDone op) (> (- (.-n op) (.-off op)) (conv int w)))
+      (return (- eFAULT))))
   (when (and (!= n 0) (== (.Writable (.-M s) a n) 0))
     (return (.readNoRoom s of n)))
   (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
@@ -1857,7 +1867,7 @@ read takes as many as it asks (emu-protect-1223's reading: the next read gave th
 
 (go/method askHost "askHost is ioctl's FIONREAD (the bytes a read would find: a pipe's, a file's after its offset), FIGETBSZ (the file system's block size, an int) and TIOCGWINSZ (a terminal's
 struct winsize) as the host answers them for the description's file, the bytes of a read a signal interrupted (pend) counted with
-the pipe's; ENOTTY for a directory and for a stream in memory (crt-silent-1223: ENOTTY for every one).
+the pipe's; ENOTTY for a directory (but FIGETBSZ) and for a stream in memory (crt-silent-1223: ENOTTY for every one).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 req ^uint64 a]
   (let [f (.hostFile s of)]
     (when (== f nil) ; a standard stream the runner gave no host file for (mayBlock)
@@ -1865,7 +1875,7 @@ the pipe's; ENOTTY for a directory and for a stream in memory (crt-silent-1223: 
         (set! f x))
       (when [(values x ok) (assert (* os/File) (.-wr of))] ok
         (set! f x)))
-    (when (or (== f nil) (.-dir of))
+    (when (or (== f nil) (and (.-dir of) (!= req 2))) ; a directory's FIGETBSZ its file system's (crt-dirfd-1225: ENOTTY)
       (return (- eNOTTY)))
 
     (let [b (make (slice byte) 8)]
@@ -2593,6 +2603,8 @@ another thread closed or gave another file while the call waited gets no lock, E
               (when [err (hostGetLk f cmd (addr lk))] (!= err nil)
                 (return (eno err)))
               (aset lk 0 2))
+            (when (== (aget lk 4) (conv int64 (os/Getpid))) ; the program's own lock, F_OFD_GETLK's: its pid the program's (crt-dirfd-1225: the host's)
+              (aset lk 4 (conv int64 (.Pid s))))
             (.Store16 m arg (conv uint16 (aget lk 0)))
             (when (!= (aget lk 0) 2)
               (.Store16 m (+ arg 2) (conv uint16 (aget lk 1)))
@@ -2613,17 +2625,36 @@ another thread closed or gave another file while the call waited gets no lock, E
               (return (.setLk s fd (.-of e) f (addr lk) (== cmd 7))))))
 
         (return 0))
-      ;; a64i-calls-1225 (EINVAL before): F_SETOWN and F_GETOWN, F_SETPIPE_SZ and F_GETPIPE_SZ, F_GETLEASE, as Linux answers them
-      (case [8 9 1025 1031 1032]
+      ;; a64i-calls-1225 (EINVAL before): F_SETOWN and F_GETOWN (their _EX forms since crt-dirfd-1225), F_SETPIPE_SZ and F_GETPIPE_SZ, F_GETLEASE, as Linux answers them
+      (case [8 9 15 16 1025 1031 1032]
         (when (.-opath (.-of e)) ; O_PATH's: EBADF, as Linux's fcntl
           (return (- eBADF)))
 
         (switch cmd
           (case [8] ; F_SETOWN: the owner kept (no SIGIO is sent, a named limit)
             (set! (.-owner (.-of e)) (conv int (conv int32 arg)))
+            (set! (.-ownerType (.-of e)) 1)
+            (when (< (.-owner (.-of e)) 0)
+              (set! (.-ownerType (.-of e)) 2))
             (return 0))
           (case [9] ; F_GETOWN
-            (return (conv int64 (.-owner (.-of e))))))
+            (return (conv int64 (.-owner (.-of e)))))
+          (case [15] ; F_SETOWN_EX: struct f_owner_ex's type (F_OWNER_TID, F_OWNER_PID, F_OWNER_PGRP) and pid, kept as F_SETOWN's (crt-dirfd-1225: EINVAL)
+            (let [t (.Load32 (.-M s) arg)
+                  pid (conv int (conv int32 (.Load32 (.-M s) (+ arg 4))))]
+              (when (> t 2)
+                (return (- eINVAL)))
+              (when (== t 2)
+                (set! pid (- pid)))
+              (set! (values (.-owner (.-of e)) (.-ownerType (.-of e))) (values pid t))
+              (return 0)))
+          (case [16] ; F_GETOWN_EX, which musl's F_GETOWN asks first: the type kept, the pid a group's too above 0
+            (let [o (.-owner (.-of e))]
+              (when (< o 0)
+                (set! o (- o)))
+              (.Store32 (.-M s) arg (.-ownerType (.-of e)))
+              (.Store32 (.-M s) (+ arg 4) (conv uint32 o))
+              (return 0))))
 
         ;; a pipe's size, a lease: the host file's; F_UNLCK where crt holds none, and a pipe's size EBADF on any other file
         (when [f (.hostFile (.-of e))] (!= f nil)
@@ -3080,13 +3111,15 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
   ;; one of 0: only a shared mapping's, which crt has not) or past the user address space, EINVAL, nothing
   ;; unmapped (the review of 2dc6514e3e: old + oldsz wrapped)
   (let [top (.TaskSize (.-M s))]
-    (when (or (== newsz 0) (== oldsz 0) (> newsz top) (> oldsz top) (> (+ old oldsz) top))
+    (when (or (== newsz 0) (> newsz top) (> oldsz top) (> (+ old oldsz) top))
       (return (- eINVAL))))
 
   ;; no mapping at old EFAULT before any length is weighed, a shrink or the same size too (Linux 7.3's do_mremap looks the mapping up
   ;; first; crt-calls-1225: crt answered old itself, as if a mapping were there)
   (when (== (.Slab (.-M s) old) nil)
     (return (- eFAULT)))
+  (when (== oldsz 0) ; an old length of 0 (a shared mapping's, which crt has not) EINVAL after the lookup (crt-dirfd-1225: before it)
+    (return (- eINVAL)))
 
   (when (<= newsz oldsz)
     (when (< newsz oldsz)
@@ -3383,7 +3416,7 @@ searched, which Linux asks of it.
       (return 0))
     (when [err (sysAccess p 1)] (!= err nil)
       (return (eno err)))
-    (let [(values f err) (hostOpenPath p false)]
+    (let [(values f ^:assign err) (hostOpenPath p false)]
       (when (!= err nil)
         (return (eno err)))
       (when (not (strings/HasPrefix name "/")) ; the first, from the host process's own

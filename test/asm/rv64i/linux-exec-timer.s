@@ -1,7 +1,7 @@
 # rv64i's program (crt-dirfd-1225): execve keeps ITIMER_REAL. SIGALRM blocked, the timer armed for 0.2 s and every 0.05 s after, and the program
-# starts itself again with an argument: the image finds 40 the timer armed with its interval, 41 SIGALRM by sigtimedwait within 5 s and 42 the
-# next one. Before, the new image had no timer and 40 failed: an alarm set for a program was never sent. The exit status 0, or the number of the
-# failing step.
+# starts itself again with an argument: the image finds 40 the timer armed with its interval, 41 SIGALRM pending within 5 s (rt_sigpending
+# polled) and 42 the next one. Before, the new image had no timer and 40 failed: an alarm set for a program was never sent. The exit status 0,
+# or the number of the failing step.
 # exit: 0
 	.text
 	.globl	_start
@@ -60,19 +60,53 @@ image:
 fail:	mv	a0, s4
 out:	li	a7, 93
 	ecall
-wait:	la	a0, alrm
-	li	a1, 0
-	la	a2, five
-	li	a3, 8
-	li	a7, 137
+	# wait: SIGALRM pending within 5 s, its bit of rt_sigpending polled (rv64i has no rt_sigtimedwait), then discarded by SIG_IGN and
+	# SIG_DFL again (blocked, the next expiry pends anew): a0 14, else 0 at the deadline; t0 14
+wait:	addi	sp, sp, -32
+	li	a0, 1
+	addi	a1, sp, 8
+	li	a7, 113
 	ecall
-	li	t0, 14
+	ld	s5, 8(sp)
+	addi	s5, s5, 5
+1:	mv	a0, sp
+	li	a1, 8
+	li	a7, 136
+	ecall
+	ld	t1, 0(sp)
+	li	t2, 0x2000
+	and	t1, t1, t2
+	bnez	t1, 2f
+	li	a0, 1
+	addi	a1, sp, 8
+	li	a7, 113
+	ecall
+	ld	t1, 8(sp)
+	blt	t1, s5, 1b
+	li	a0, 0
+	j	3f
+2:	li	a0, 14
+	la	a1, ign
+	li	a2, 0
+	li	a3, 8
+	li	a7, 134
+	ecall
+	li	a0, 14
+	la	a1, dfl
+	li	a2, 0
+	li	a3, 8
+	li	a7, 134
+	ecall
+	li	a0, 14
+3:	li	t0, 14
+	addi	sp, sp, 32
 	ret
 	.data
 	.align	3
 alrm:	.quad	0x2000
 timer:	.quad	0, 50000, 0, 200000
 now:	.quad	0, 0, 0, 0
-five:	.quad	5, 0
+ign:	.quad	1, 0, 0
+dfl:	.quad	0, 0, 0
 args:	.quad	0, 0, 0
 again:	.asciz	"again"

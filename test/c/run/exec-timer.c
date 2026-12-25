@@ -2,6 +2,7 @@
    program the child starts ends by SIGALRM though it never set one (timeout(1)'s way); a child without one starts with none, its parent's
    still running. crt armed the parent, whom SIGALRM then ended, and the child waited for good (crt-dirfd-1225). */
 #define _GNU_SOURCE
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <sys/time.h>
@@ -10,15 +11,19 @@
 extern char **environ;
 static volatile int rang;
 static void h(int s) { rang++; }
-static int run(char *arg, int secs) {
-  char *av[] = {"self", arg, 0};
+static char *carg;
+static int csecs;
+static char stack[65536];
+static int child(void *x) {
+  char *av[] = {"self", carg, 0};
+  if (csecs) alarm(csecs);
+  execve("/proc/self/exe", av, environ);
+  _exit(99);
+}
+static int run(char *arg, int secs) { /* a vfork child, as ci makes one (clone's CLONE_VM | CLONE_VFORK) */
   int st = -1;
-  pid_t p = vfork();
-  if (!p) {
-    if (secs) alarm(secs);
-    execve("/proc/self/exe", av, environ);
-    _exit(99);
-  }
+  carg = arg, csecs = secs;
+  pid_t p = clone(child, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, 0);
   while (waitpid(p, &st, 0) != p) ;
   return st;
 }
@@ -33,7 +38,7 @@ int main(int argc, char **argv) {
   }
   signal(SIGALRM, h);
   int st = run("p", 1);
-  if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGALRM) return printf("status %x\n", st), 1;
+  if (WIFSIGNALED(st) ? WTERMSIG(st) != SIGALRM : WEXITSTATUS(st) != 128 + SIGALRM) return printf("status %x\n", st), 1; /* ci's child without --signals: its status */
   if (rang) return 2;
   setitimer(ITIMER_REAL, &two, 0);
   st = run("n", 0);

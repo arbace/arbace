@@ -8,6 +8,7 @@
     ^{:line 8} [os "os"]
     ^{:line 9} [filepath "path/filepath"]
     ^{:line 10} [strings "strings"]
+    [sync "sync"]
 
     ^{:line 12} [signal "os/signal"]
     ^{:line 13} [atomic "sync/atomic"]
@@ -29,7 +30,7 @@
 ;; machine's own architecture (Machine: EM_RISCV for rv64i, EM_AARCH64 for a64i), and always on the machine: any other file (an
 ;; amd64 executable, a script with #!, a shared object, a file too short to be an ELF) is ENOEXEC, never handed to the host. The only
 ;; host program this file ever starts is Self, the machine's own driver.
-(go/type Procs "Procs is a machine process's children (RV9+): the executables it may run (Machine), the command that runs one (Self, then\nArgs, then --exec PATH and the program's argv), the guest's /tmp confinement passed on (TmpDir), and the children by pid: a host\nprocess, or a vfork child that ended before its execve (done, its wait status).\n" (struct ^uint16 Machine ^string Self ^{:tag (slice string)} Args ^string TmpDir ^{:tag (map int (* kid))} kids ^int fake))
+(go/type Procs "Procs is a machine process's children (RV9+): the executables it may run (Machine), the command that runs one (Self, then\nArgs, then --exec PATH and the program's argv), the guest's /tmp confinement passed on (TmpDir), the forms of an eval run (Forms) passed on to\nan execve of the image they are for (FormsExe), and the children by pid: a host\nprocess, or a vfork child that ended before its execve (done, its wait status); the host children that ended since the last take (ends,\nnends whether there are any; watch).\n" (struct ^uint16 Machine ^string Self ^{:tag (slice string)} Args ^string TmpDir ^string Forms ^string FormsExe ^{:tag (map int (* kid))} kids ^int fake ^sync/Mutex mu ^{:tag (slice End)} ends ^atomic/Bool nends))
 
 
 
@@ -47,7 +48,7 @@
 
 
 
-(go/type ChildAttr "ChildAttr is what a vfork child asked of its process before its execve, which the host process takes at its start: a new\nsession (setsid), a process group (setpgid's pgid, 0 its own), and the signals it ignores (execve keeps SIG_IGN; bit sig-1); its signal mask,\nthe signals pending (PendText) and ITIMER_REAL (crt's RealTimer), which execve keeps too.\n" (struct ^bool Setsid ^bool Setpgid ^int Pgid ^uint64 Ignored ^uint64 Mask ^string Pending ^string Timer))
+(go/type ChildAttr "ChildAttr is what a vfork child asked of its process before its execve, which the host process takes at its start: a new\nsession (setsid), a process group (setpgid's pgid, 0 its own), and the signals it ignores (execve keeps SIG_IGN; bit sig-1); its signal mask,\nthe signals pending (PendText) and ITIMER_REAL (crt's RealTimer, the machines' Timers.RealTimer), which execve keeps too.\n" (struct ^bool Setsid ^bool Setpgid ^int Pgid ^uint64 Ignored ^uint64 Mask ^string Pending ^string Timer))
 
 
 (go/type Pending "Pending is a signal pending over an execve: its number, si_code and sender.\n" (struct ^int Sig ^int32 Code ^int32 Pid ^uint32 Uid))
@@ -174,6 +175,11 @@
 
 
 
+(go/func sameFile "sameFile is whether the host paths a and b name one file.\n" ^bool [^string a ^string b]
+  (let [(values fa e1) (os/Stat a)
+        (values fb e2) (os/Stat b)]
+    (and (== e1 nil) (== e2 nil) (os/SameFile fa fb))))
+
 ^{:go/end 184} (go/method Exec "Exec starts the process of a vfork child's execve (or of a process's own, ExecWait): path (the guest's name, already\nmapped under the /tmp confinement) resolved against sys's directory, checked by Runnable, then Self run on it with argv and envp,\nthe descriptors of sys that are not close-on-exec, its directory and attr. The host process's pid, or the errno.\n" [^{:tag (* Procs)} ps ^{:tag (* crt/Sys)} sys ^string path ^{:tag (slice string)} argv ^{:tag (slice string)} envp ^ChildAttr attr] :results [int int]
 
 
@@ -195,6 +201,8 @@
         (set! args (append args "--sigpend" (.-Pending attr))))
       (when (!= (.-Timer attr) "")
         (set! args (append args "--timer" (.-Timer attr))))
+      (when (and (!= (.-Forms ps) "") (sameFile host (.-FormsExe ps)))
+        (set! args (append args "--forms" (.-Forms ps))))
       (set! args (append args "--sigign" (fmt/Sprintf "%#x" (.-Ignored attr)) "--exec" host))
       (when (== (len argv) 0)
         (set! argv (lit (slice string) path)))
@@ -216,6 +224,7 @@
           (return 0 eNOEXEC))
 
         (aset (.-kids ps) (.-Pid p) (addr (lit kid :p p)))
+        (go (.watch ps (.-Pid p)))
         (return (.-Pid p) 0)))))
 
 
@@ -231,8 +240,53 @@
 ^{:go/end 198} (go/method Has "Has is whether pid is one of the children not yet waited for.\n" ^bool [^{:tag (* Procs)} ps ^int pid]
   (!= (aget (.-kids ps) pid) nil))
 
-(go/method Kids "Kids is how many children are not yet waited for (a64i-signals-1225: a wait for a signal one can end).\n" ^int [^{:tag (* Procs)} ps]
-  (len (.-kids ps)))
+(go/method Kids "Kids is how many children still run (a64i-signals-1225: a wait for a signal one can end; crt-dirfd-1225: not a vfork child that\nended, its SIGCHLD sent, which was counted).\n" ^int [^{:tag (* Procs)} ps]
+  (let [n 0]
+    (range [_ c (.-kids ps)]
+      (when (not (.-done c))
+        (inc! n)))
+    n))
+
+
+(go/type End "End is a host child's end: its pid and wait status (Linux's: code<<8, or the signal), for its parent's SIGCHLD (TakeEnded).\n" (struct ^int Pid ^int Status))
+
+
+(go/method watch "watch waits for the host child pid's end on a goroutine of its own, not reaping it (waitid's WNOWAIT), and keeps it for TakeEnded
+(crt-dirfd-1225: no SIGCHLD was sent). A child reaped first is none.
+" [^{:tag (* Procs)} ps ^int pid]
+  (let [^{:tag (array 128 byte)} info (zero (array 128 byte))]
+    (while true
+      (let [(values _ _ e) (syscall/Syscall6 syscall/SYS_WAITID 1 (conv uintptr pid) (conv uintptr (conv unsafe/Pointer (addr (aget info 0)))) (conv uintptr (bit-or 4 0x1000000)) 0 0)]
+        (when (== e syscall/EINTR)
+          (continue))
+        (when (!= e 0)
+          (return))
+        (break)))
+    (let [code (.Uint32 binary/LittleEndian (subslice info 8))
+          st (conv int (.Uint32 binary/LittleEndian (subslice info 24)))
+          ws (bit-and st 0x7f)]
+      (cond
+        (== code 1) (set! ws (<< (bit-and st 0xff) 8))
+        (== code 3) (set! ws (bit-or ws 0x80)))
+      (.Lock (.-mu ps))
+      (set! (.-ends ps) (append (.-ends ps) (lit End :Pid pid :Status ws)))
+      (.Store (.-nends ps) true)
+      (.Unlock (.-mu ps)))))
+
+
+(go/method TakeEnded "TakeEnded is the host children's ends since the last take (watch's), nil when none (one atomic load: the machines take them at every\nsystem call's end).\n" ^{:tag (slice End)} [^{:tag (* Procs)} ps]
+  (when (not (.Load (.-nends ps)))
+    (return nil))
+  (.Lock (.-mu ps))
+  (defer (.Unlock (.-mu ps)))
+  (let [es (.-ends ps)]
+    (set! (.-ends ps) nil)
+    (.Store (.-nends ps) false)
+    es))
+
+
+(go/method Reap "Reap reaps the child pid that ended, as Linux reaps one whose SIGCHLD is SIG_IGN or SA_NOCLDWAIT's (crt-dirfd-1225).\n" [^{:tag (* Procs)} ps ^int pid]
+  (.poll ps pid false))
 
 
 ^{:go/end 216} (go/method pick "pick is the child pid names (wait4's and waitid's: pid > 0 that one, else any), 0 when there is none.\n" ^int [^{:tag (* Procs)} ps ^int pid]
