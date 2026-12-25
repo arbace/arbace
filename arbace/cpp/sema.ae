@@ -7542,7 +7542,10 @@
                                                              (assoc :ucls (:cls scope) :uaccess (or *member-access* :public))
                                                              ;; (queue 602: a namespace's or a block's synonym marked, declare-fn!'s rule)
                                                              (and (checking?) (not (:cls scope)) (or (#{:fn :var :type} (:e e)) (and (= :tmpl (:e e)) (= :fn (:tk e)))))
-                                                             (assoc :cx-using true))))
+                                                             (assoc :cx-using true)
+                                                             ;; (cpp-adl-off-1225, the code generator: a block's, adl-off?)
+                                                             (and (not (checking?)) (= :fn (:e e)) (#{:block :fn} (:kind scope)))
+                                                             (assoc :block-using true))))
                   ;; (queue 602, the checker: [namespace.udecl]/11 (C++20 /12), a function the using-declaration introduces with the
                   ;; name and parameter-type-list of another function the scope declares itself -- not a using-declaration's, not the
                   ;; same function -- is ill-formed: GCC's "'void a::f(int)' conflicts with a previous declaration", at the
@@ -19710,6 +19713,25 @@
 
 (declare cast-expr)
 
+(defn- adl-off?
+  "cpp-adl-off-1225: whether the call of the overload set `callee` makes no argument-dependent lookup ([basic.lookup.argdep]/1, /3): its name in
+  parentheses, or the ordinary lookup found a class's member, or a block's declaration of a function that is no using-declaration (the innermost
+  scope declaring the name a block's; `extern void f(char); using M::f; f (s);`, lookup/koenig15.C)."
+  [ctx callee]
+  (let [nm (:name callee) tm @(requiring-resolve 'arbace.cpp.template/tmpl)]
+    (boolean
+     (and nm (not (:qualified callee)) (not (:obj callee))
+          (or (:paren callee)
+              (some #(:cls (fnd %)) (:fns callee))
+              (some #(let [t (tm %)] (and (:cls (:scope t)) (not (:friend-cls t)))) (:tmpls callee))
+              (loop [sc (:scope ctx)]
+                (when sc
+                  (let [es (some-> ^java.util.HashMap (:names sc) (.get nm))]
+                    (if (seq es)
+                      (and (#{:block :fn} (:kind sc))
+                           (some #(and (= :fn (:e %)) (not (:cx-using %)) (not (:block-using %)) (not (:ucls %))) es))
+                      (recur (:parent sc)))))))))))
+
 (defn- analyze-call* [ctx callee args]
   (case (:op callee)
     ;; (cpp-rt-own4: an explicit destructor call of a class not complete where analyzed, member-expr's :late-dtor; the
@@ -19741,6 +19763,8 @@
                  ;; the function templates' specializations their deduction from the arguments declares
                  ;; (cpp-loud-1224, the code generator: an unqualified call in a member function gives a template with an explicit object
                  ;; parameter `*this` to deduce from, [over.call.func]/3)
+                 no-adl (adl-off? ctx callee)
+                 callee (if no-adl (assoc callee :no-adl true) callee)
                  tcands (when-let [h (:call-candidates @hooks)]
                           (h (if (and (not (checking?)) (:implicit-this callee) (not (:obj callee)) (:this-type ctx) (seq (:tmpls callee)))
                                (assoc ctx :xobj-obj (fn [] (deref-node (this-expr ctx)))) ctx)
@@ -19770,20 +19794,8 @@
                  ;; the std::chars_format argument, a better match than the template, from_chars(double&) calling itself)
                  ;; (queue 602, the checker: a qualified name finds no function a friend declaration alone declared,
                  ;; [namespace.memdef]/3: lookup/friend19.C's ::foo (X()))
-                 ;; (cpp-sema-ovl, the checker: [basic.lookup.argdep]/3.2, unqualified lookup finding a block-scope declaration of a
-                 ;; function that is no using-declaration -- the innermost scope declaring the name a block's -- performs no
-                 ;; argument-dependent lookup: lookup/koenig15.C's `extern void f(char); using M::f; f (s);`)
-                 no-adl (and (checking?) (not (:qualified callee)) (:name callee)
-                             (let [nm (:name callee)]
-                               (loop [sc (:scope ctx)]
-                                 (when sc
-                                   (let [es (some-> ^java.util.HashMap (:names sc) (.get nm))]
-                                     (if (seq es)
-                                       (and (#{:block :fn} (:kind sc))
-                                            (some #(and (= :fn (:e %)) (not (:cx-using %)) (not (:ucls %))) es))
-                                       (recur (:parent sc))))))))
-                 _ (when-not (or no-adl (:qualified callee) (:obj callee) (:cx-paren callee) any-method) (cx-adl-needed! args))
-                 cands (concat (let [acls (if (and (checking?) (or no-adl (:qualified callee))) #{} (adl-classes args))] (filter #(friend-visible? acls (fnd %)) own-fns)) tcands (when (and (not (:obj callee)) (not any-method) (not (and (:qualified callee) (not (checking?)))))
+                 _ (when-not (or no-adl (:qualified callee) (:obj callee) any-method) (cx-adl-needed! args))
+                 cands (concat (let [acls (if (or no-adl (and (checking?) (:qualified callee))) #{} (adl-classes args))] (filter #(friend-visible? acls (fnd %)) own-fns)) tcands (when (and (not (:obj callee)) (not any-method) (not (and (:qualified callee) (not (checking?)))))
                                  (cond->> (if no-adl [] (adl-fns args (or (:name callee) (:name (first ms)))))
                                    (and (checking?) (:qualified callee)) (remove #(:friend-cls (fnd %)))
                                    ;; (cpp-sema-rest (2), the checker: argument-dependent lookup's functions that are no templates
@@ -23374,8 +23386,8 @@
     "AddrLabelExpr" (if (checking?) {:op :addr-label :label (:_label n) :ty (abi/ptr abi/void) :cat :pr} (fail :expr "expression AddrLabelExpr"))
     "ImaginaryLiteral" (if (checking?) {:op :imag-lit :ty {:k :complex :of abi/double*} :cat :pr} (fail :expr "expression ImaginaryLiteral"))
     "GNUNullExpr" {:op :int :v 0 :ty abi/long* :cat :pr}
-    ;; (cx2-assert-1225: a function's name in parentheses, which no argument-dependent lookup follows, [basic.lookup.argdep]/1: cx-adl-needed!)
-    "ParenExpr" (let [x (analyze ctx (first (kids n)))] (if (and (checking?) (= :fnset (:op x))) (assoc x :cx-paren true) x))
+    ;; (cpp-adl-off-1225: a function's name in parentheses, which no argument-dependent lookup follows, adl-off?)
+    "ParenExpr" (let [x (analyze ctx (first (kids n)))] (if (= :fnset (:op x)) (assoc x :paren true) x))
     "DeclRefExpr" (let [x (name-expr ctx n)]
                     ;; (cpp-sema-types, the checker: [class.access]/1-2 with [temp.arg.type], a template-id's type argument in a
                     ;; qualified name's nested-name-specifier names its member types where it appears: `A<B::X>::i` with B's X
