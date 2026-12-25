@@ -260,8 +260,13 @@ names are kept, clang's IR the oracle.
     (`-Wpsabi`), so ours calls g++'s code there and not clang++'s. Not ruled by the user.
   - An empty class through `...` takes no register and no slot, and a variadic lambda is called (silent row `abi-va-complex-lambda`); its conversion to a
     pointer to function stays refused by name, as clang and gcc refuse it (`abi-va-lambda-pointer`).
-  - Refused by name, not built: a vector's subscript (`v[1]`) and its braced functional cast (`v2l{3, 4}`; the compound literal `(v2l){3, 4}` is taken),
-    and an imaginary literal (`4.5Li`).
+  - GNU's vectors as values, since va-closures-1225 (silent rows `vector-ops`, sample `throw-vector`), lane by lane in the generator: a subscript as an
+    lvalue, `+ - * / % & | ^ << >>` and their assignments, the comparisons (lanes 0 or -1, signed integers of the lanes' size), unary `- + ~`, the
+    braced cast `v2l{3, 4}`, a scalar beside a vector where its conversion loses nothing (else g++'s own error, "involves truncation"), and a
+    vector's type_info, `__fundamental_type_info` in its own unit, as g++ and clang++ write it.
+  - A variadic closure's `...` is the parser's mark (`:variadic` on its operator()), generic closures' too; it had been looked for in the type's text
+    before its first `->`, which a parameter `decltype(p->x)` holds (silent row `abi-va-closures`).
+  - Refused by name, not built: `!v`, `a && b`, `++v` and `v ? a : b` of vectors, and an imaginary literal (`4.5Li`).
   - Only SysV x86-64 is classified. The target is x86_64-alpine-linux-musl on every host, and AAPCS64 is not modelled.
   - Where clang++ and g++ differ, ours follows g++ (a7ac's review of b91a39bce2), so "as clang does" does not hold there:
     - unnamed bit-fields are INTEGER, where clang ignores them;
