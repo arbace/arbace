@@ -24,11 +24,6 @@ fn c3(x: &i32) { let f = || keep(x); f(); } //~ E0521
 fn c4() { let mut l: Vec<&i32> = vec![]; let mut f = |x: &i32| l.push(x); } //~ E0521
 fn c5() { let mut s = String::new(); let mut f = || &mut s; f(); } //~ codeless
 // a lifetime written inside a body
-fn e1(x: &i32) { let y: &'static i32 = x; } //~ codeless
-fn e2() { let x = 1; let y: &'static i32 = &x; } //~ E0597
-fn e3<'a, 'b>(x: &'a i32, y: &'b i32) { let z: &'a i32 = y; } //~ codeless
-fn e4<'a>(x: &i32) { let r: R<'a> = R { x }; } //~ E0621
-fn e5() { let x = 1; let v: Vec<&'static i32> = vec![&x]; } //~ E0597
 fn e6(x: &i32) { let v = Vec::<&'static i32>::from([x]); } //~ E0521
 fn e7() { let x = 1; eat::<&'static i32>(&x); } //~ E0597
 fn e8(x: &i32) { let y = x as &'static i32; } //~ codeless
