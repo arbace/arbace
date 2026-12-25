@@ -1,7 +1,7 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
-// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225): for-ever, errors-as, two-types,
-// index-value.
+// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225, core-go-locals-1225):
+// for-ever, errors-as, two-types, index-value, local-names.
 package main
 
 import (
@@ -189,6 +189,8 @@ func main() {
 	errorsAs()
 	litTypes()
 	indexValue()
+	localNames()
+	localIfaces()
 }
 
 // a loop of no condition (for { }), its true the reader's, which no node of the checker's keys: the view of another literal true
@@ -324,4 +326,39 @@ func indexValue() {
 		fmt.Printf("%T %T %T %d\n", k, v, sl[2], len(sl))
 	}
 	fmt.Printf("%T\n", putter{1}.put(1))
+}
+
+// two function-scoped types of one name in one function's blocks: two types, Go's name main.named for both (%T, the failed
+// assertion's message), told apart as map keys and by an assertion
+func localNames() {
+	var a, b any
+	{
+		type named struct{ n int }
+		a = named{1}
+	}
+	{
+		type named struct{ n int }
+		b = named{1}
+		m := map[any]string{a: "first", b: "second"}
+		_, ok := a.(named)
+		fmt.Printf("%T %T %v %d %s %s %v\n", a, b, a == b, len(m), m[a], m[b], ok)
+		defer func() { fmt.Println("recovered:", recover()) }()
+		_ = a.(named)
+	}
+}
+
+func localIfaces() {
+	var x any = 3
+	{
+		type named interface{ A() int }
+		_, ok := x.(named)
+		fmt.Println("int as A:", ok)
+	}
+	{
+		type named interface{ String() string }
+		_, ok := x.(named)
+		var s any = fmt.Stringer(nil)
+		_, ok2 := s.(named)
+		fmt.Println("int as String:", ok, ok2)
+	}
 }

@@ -24169,7 +24169,7 @@ program was refused `typed`. Same root as `for { }` in §28.14.
   evaluator's run differs.
 - **Two local types of one spelling in one function** (`type named interface{...}` in two blocks): refused `type`, `two types of
   the package spelled named` (corego's types by spelling, CR11-G19 (a)). That is not the literals' views. In two functions they are
-  each the function's own and run on the evaluator.
+  each the function's own and run on the evaluator. Taken since: §28.17.
 - Still CR11-G10 (a): an order, not a position. (b), each literal's node by its position recorded by the checker, would be exact; a
   change to arbace.go.check, not made here.
 
@@ -24199,10 +24199,33 @@ was there before §28.15 (764f17f7d5 fails on the same programs).
 - **Rows:** go_diff_sample's `indexValue` (each pair's dynamic types printed, Go's answer in go_diff_sample.out). At 558fe6e5d8,
   `indexValue` is left to goi (`goi indexValue 288 build goi's builder: a :R node where a :I is wanted`), its output still Go's.
   Now the sample's 31 functions are all on the evaluator. Its control `refused-index-value-order` gives `m[1] = 1`'s value the
-  index's interface, as the old view did, and the builder refuses `indexValue` again. `two-types-order` moved to `:id 1030`.
+  index's interface, as the old view did, and the builder refuses `indexValue` again. `two-types-order` moved to `:id 1030` (`:id 1032` since §28.17's rows).
 - **Still refused, loud, by the rule (no row runs them yet):** two such stores on one line whose values' views disagree (the
   refusal `typed` above), and a closure's `return 1, 1` on the line of its outer function's return (§28.15's one to one fails).
   Positions recorded by the checker, CR11-G10 (b), would be exact; not made.
+
+### 28.17 As built: two function-scoped types of one name (2026-12-25, branch core-go-locals-1225)
+
+Two blocks of one function may each declare `type named struct{ n int }` (or an interface). They are two types: Go prints
+`main.named` for both, and an assertion of one's value to the other fails (`interface {} is main.named, not main.named (types
+from different scopes)`). corego's table of types by spelling (CR11-G19 (a)) had one spelling for both. It made it
+`::ambiguous`, and the function was refused `type`, `two types of the package spelled named`. In two functions each was the
+function's own and ran.
+
+- **The cure:** the core spells such a type by its number, `named·N`, N being the `:goi/vargen` goi's checker gives every
+  function-scoped defined type (gc's noder's order, GR9c).
+  - It applies only to a name two of the package's local types share: `kg/local-dups` over the checked trees, as
+    `arbace.go.check.types/*local-names*`, which `named-str` honours.
+  - The lowering binds it around the unit's spelling, and corego's `tstr` around its tables, from the same trees, so the unit and
+    the evaluator agree.
+  - Go's own text (`%T`, the assertion's message, reflection) never sees the binding and stays `main.named`.
+- **Row:** go_diff_sample's `localNames` holds two `named` structs as one map's keys of `any`, plus an assertion that must fail
+  (recovered, Go's message). `localIfaces` holds two `named` interfaces of different methods. Without the cure (aafb5e8659's
+  lowering and evaluator, the same forms) both are goi's: `goi localNames 333 type op 1351 obj.new: two types of the package
+  spelled named`, and `obj.cast` for `localIfaces`. Now the sample's 33 functions are all on the evaluator, output Go's.
+- **Not changed here:** a local type and a package type of one name (a name no two local types share keeps Go's spelling). Go's
+  test `bigmap` (`map[T]V` of local types of two blocks, left refused `type` in §28.11 and §28.12) may now be taken; it is not
+  rerun on this branch.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
