@@ -4,15 +4,15 @@ Where the work stands (2026-12-25). This file is rewritten as things change. The
 [JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
 (the end of this file).
 
-## Now: the core plan is built, its final proofs wait for the user's word
+## Now: the core plan is built, its final proofs run
 
 The user's goal of 2026-12-22, **all the engineering done for the core plan** (doc/core/PLAN.md, CR0 to CR12 with CR4b and CR9b, K2 and
 K3), is reached with the last C++ round (doc/JOURNAL.md, 2026-12-25): every slice built, read by someone other than its author, its
 findings fixed, and merged. What a program can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was measured
 at in [core/BOUNDS.md](core/BOUNDS.md). The whole corpora, the gate's build and `bin/gate` haven't run on it yet.
 
-**Next, on the user's word alone** ("Wait for me", 2026-12-24): the final proofs, reduced on 2026-12-25 to 120 jobs, 116 hours of them, about
-34 hours of this host (an upper bound; two thirds are estimates) beside about 6 of the Mac. In order:
+**Under way, allowed by the user on 2026-12-25** (in place of "Wait for me", 2026-12-24): the final proofs, reduced to 120 jobs, 116 hours of them,
+about 34 hours of this host (an upper bound; two thirds are estimates) beside about 6 of the Mac's arm64. In order:
 
 1. **Block A**, about 12 hours: records renewed, the quick checks, the program built from main's tree, the essential gate on it, the fixpoint.
    **The user decides on a tag here** (2026-12-25, in place of "after stage 3"): with one, the gate's full steps run only inside its clean run.
@@ -36,8 +36,8 @@ generated headers from this host. No kernel source enters this repository.
 
 **Where it goes (the user, 2026-12-25):** the minimal configuration was for simplicity; the aim is a copy, as identical as possible, of the Alpine kernel this host
 runs (linux-virt 7.3.11: 1,724 options built in for the demo's 499, 889 modules, about ten times its functions; 449 of the 499 are Alpine's too). In steps, Alpine's
-whole configuration built and booted in C early as the map: (1) the minimal's 516 files; (2) what lets programs run, the second reference boot with it; (3) PCI, ACPI,
-virtio, block, ext4, modules, the network; (4) SMP, the mitigations, EFI and the rest. The pin moves from 7.3.8 to 7.3.11 first, with Alpine's patches (aports'
+whole configuration built on both hosts and booted here in C on 2026-12-25 as the map (every text symbol under Alpine's name): (1) the minimal's 516 files; (2) what lets programs run, the second reference boot with it; (3) PCI, ACPI,
+virtio, block, ext4, modules, the network; (4) SMP, the mitigations, EFI and the rest. The pin is 7.3.11 since 2026-12-25, with Alpine's patches (aports'
 main/linux-lts at b7f209a994). arm64's variant comes later: the Mac can't boot a guest.
 
 **What it is for (the user, 2026-12-25):** two purposes in one. The kernel in Rust exercises one of Arbace's translators. The longer aim is Alpine, the kernel and some
@@ -49,7 +49,8 @@ the platform. So the same forms serve both, and each step is counted twice: as R
 1. **What the tag waits for or allows**: Go's compile-only full prints in gofmt's layout (after the tag); the oracle run that records
    Haskell's 128 interfaces.
 2. **The box's resolution** (BX1-BX10 (a), the user 2026-12-17; decision 92, "Remove them all"): golang/std and cmd for
-   `tamago/goroot/` and `tamago/cmd/`, goi's tamago configurations dropped, `arbace.store` for the store and spawn.
+   `tamago/goroot/` and `tamago/cmd/`, goi's tamago configurations dropped, `arbace.store` for the store and spawn. Built on
+   2026-12-20 and 12-21 as one chain of branches (box-b0 to box-b7-1220, db6e7f2617); it is merged anew onto main after the new seed.
 3. **The extensions the user put after the goal** (2026-12-24, 12-25): Java to Go made idiomatic, with Rust's ownership design; C's inline
    assembly (a dozen shapes on amd64); sockets for C programs, off unless a run allows them; position-independent executables; units
    shared in memory; java.xml; C++'s headers read faster, the preprocessor first; one command that runs a person's own files across languages;
