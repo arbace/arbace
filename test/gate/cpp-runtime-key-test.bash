@@ -47,6 +47,21 @@ echo ';; changed' >> "$d/ns/demo.ae"
 # no closure recorded: stale
 rm -f "$out/loaded"
 [ "$(st)" = stale ] && ok "no closure recorded: stale" || bad "no closure recorded: $(st)"
+# W9: the headers pinned in both lists, C's and C++'s, that are nowhere here are the key's lines (a runtime made with such a hole is stale
+# once they are found): runtime_key itself, c_lib_holes a stand-in that finds one in each list named in HOLES; a mutant that asks one list
+# alone must be seen, C's as C++'s
+holes() { # holes HOLES [LIST]: the key's lines of c_lib_holes; LIST: that list taken out of runtime_key's text
+  ( root=$src rt_kind=own rt=$out; cpr_live() { return 1; }; cpr_gcc() { return 1; }; cpr_clang_line() { echo clang; }; rt_route() { echo auto; }; rt_ours_glob() { echo all; }
+    GCC_FLAGS=; H=$1; c_lib_holes() { local l; for l in "$@"; do l=${l#"$root"/}; case " $H " in *" $l "*) echo "nowhere-0	$l" ;; esac; done; }
+    f=$(sed -n '/^runtime_key() {/,/^}/p' "$src/bin/cppi")
+    if [ -n "${2:-}" ]; then t=' "$root/'$2'"' g=$f; f=${f/"$t"/}; [ "$g" != "$f" ] || { echo "no $2 in runtime_key"; exit; }; fi
+    eval "$f"; runtime_key "$out" 2> "$d/holes.err" | sed -n 's/^nowhere-0\t//p; /^unread  /p' | tr '\n' ' ' )
+}
+c1=c/target/libraries.txt c2=cpp/target/libraries.sha256
+[ -z "$(holes none)" ] && [ "$(holes "$c1")" = "$c1 " ] && [ "$(holes "$c2")" = "$c2 " ] && [ "$(holes "$c1 $c2")" = "$c1 $c2 " ] \
+  && ok "the key names the pinned headers that are nowhere, of C's list and of C++'s" || bad "the key's holes: $(holes "$c1 $c2") $(tail -1 "$d/holes.err")"
+[ "$(holes "$c1 $c2" "$c1")" = "$c2 " ] && [ "$(holes "$c1 $c2" "$c2")" = "$c1 " ] && ok "a key that leaves one list out is seen, C's as C++'s" \
+  || bad "a list left out of the key: $(holes "$c1 $c2" "$c1"), $(holes "$c1 $c2" "$c2")"
 # the edited-during-the-build line: a closure file newer than the build's start key
 printf '%s\n' "$rel/ns/demo.ae" > "$d/l2"; touch -d '2000-01-01' "$d/since"
 rt_closure_lines "$d/l2" "$d/since" | grep -q '^edited during the build  ' && ok "a file edited during the build: a line no checkout matches" \
