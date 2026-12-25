@@ -4825,6 +4825,9 @@
                                 (coll? x) (doseq [v x] (walk v in))))]
                (walk (vec p2s) nil)
                @out))]
+    ;; (cpp-guides-1225: an argument list's pack expansion against a parameter that is none, [temp.deduct.type]/9: f(L<A, B...>) is more
+    ;; specialized than f(L<A...>), and f(L<A, B>) than it; "ambiguous call" before)
+    (binding [*partial-ordering* true]
     (and
     ;; (cpp-s4: a function parameter pack's pattern against each parameter it stands for, [temp.deduct.partial]/8 and /11:
     ;; deduced apart; a pack against a non-pack fails -- any's `_S_create(_Storage&, _Up&&)` over its
@@ -4842,7 +4845,7 @@
                                  (deduce-by-type-match b tid2 (abi/unq (abi/non-ref p2)) (abi/unq (abi/non-ref p1)) #{} :call)
                                  :else (deduce-by-type-match b tid2 p2 p1 #{} :call))))
                        p2s p1s))
-    (every? #(contains? @b %) nd))))
+    (every? #(contains? @b %) nd)))))
 
 (declare concept-of)
 
@@ -5648,7 +5651,7 @@
 (declare type-constraints-satisfied?)
 
 (defn- class-constraints-check!
-  "n-cpp-concepts (the checker), [temp.names]/7: a simple-template-id naming a constrained class template with non-dependent
+  "n-cpp-concepts, [temp.names]/7: a simple-template-id naming a constrained class template with non-dependent
   arguments satisfies the template's associated constraints (its parameters' type-constraints, then its requires-clause,
   [temp.constr.decl]/3); not satisfied with no doubt, GCC's \"template constraint failure\" (a substitution failure where a
   deduction names it: a sure drop)."
@@ -5666,9 +5669,11 @@
         (when (false? (try ((:type-constraint @sema/hooks) @ps (str/trim (str (:tc pt))) (abi/unq (:ty x))) (catch arbace.lang.ExceptionInfo _ nil)))
           (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "' (placeholder constraints not satisfied)")
                           {:codegen/refused :template :cx/sure-drop true}))))))
-  (when (and (sema/checking?) (or (:class-constraint t) (and (= :var (:tk t)) (:constraint t)) (some :tc (:params t))) (not (dependent? args)))
+  ;; (cpp-guides-1225: the code generator's too: `requires { typename B<int>; }` of a B that takes classes alone had been true, an overload
+  ;; with a B<R> * parameter viable for int, a guide's B<R> formed)
+  (when (and (or (:class-constraint t) (and (= :var (:tk t)) (:constraint t)) (some :tc (:params t))) (not (dependent? args)))
     (let [d (atom false)
-          ex (atom [])
+          ex (when (sema/checking?) (atom []))
           ;; (a variable template's too, its requires-clause its :constraint: concepts/var-templ1.C)
           rc (or (:class-constraint t) (when (= :var (:tk t)) (:constraint t)))
           ok (try (let [ps (bind-scope (:scope t) (:params t) args nil)]
@@ -5681,7 +5686,7 @@
         (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "'")
                         (cond-> {:codegen/refused :template :cx/sure-drop true}
                           ;; (cpp-tpl2: the atoms' errors, GCC's explanations, arbace.repr.cpp.diag's handler)
-                          (seq @ex) (assoc :cx/explain (sema/distinct-explain @ex)))))))))
+                          (seq (some-> ex deref)) (assoc :cx/explain (sema/distinct-explain @ex)))))))))
 
 (defn- chain-members!
   "cpp-small (G1), the checker: `f` (a class's instantiation) called, the member functions it gives a definition to analyze
@@ -6235,7 +6240,8 @@
                   ;; (cpp-sema-tmpl, the checker: [temp.names]/7 with [temp.constr.decl]/3, an alias template's parameters'
                   ;; type-constraints are associated constraints too: `template <int_type T> using intA = A<T>;` named intA<char>
                   ;; in B<char>'s member, GCC's "template constraint failure"; cpp2a/concepts-alias4.C, concepts-alias3.C)
-                  _ (when (and (sema/checking?) (some :tc (:params t)) (not (dependent? args)))
+                  ;; (cpp-guides-1225: the code generator's too, `requires { typename A<int>; }` had been true)
+                  _ (when (and (some :tc (:params t)) (not (dependent? args)))
                       (class-constraints-check! t args))
                   _ (when-let [rc (:constraint t)]
                       (when-not (dependent? args)
@@ -10044,7 +10050,10 @@
             ;; (cpp-diff-3-1223: the non-type parameters' types too, `T C::*M` and `R (*F)(A...)` of <M> and <F>)
             vtypes (fn [ps] (partial-value-types t ps))
             same (first (filter #(and (= (canonical (:args %)) (canonical args)) (= (vtypes (:params %)) (vtypes params)) (= (cspell (:constraint %)) (cspell (:requiresClause n)))
-                                      (= (tcs (:params %)) (tcs params)))
+                                      (= (tcs (:params %)) (tcs params))
+                                      ;; (cpp-guides-1225: `I<a, b...>` and `I<a, b>` of values are two; the second had replaced the first,
+                                      ;; and I<1> was the primary template's)
+                                      (= (mapv (comp boolean :pack) (:params %)) (mapv (comp boolean :pack) params)))
                                 (:partials t)))
             ;; (cpp-s14, CP390 (b): a bool parameter the arguments name only as a function type's noexcept(B) -- <refwrap.h>'s
             ;; `_Weak_result_type_impl<_Res(_ArgTypes...) noexcept(_NE)>` -- is deduced false: the slice's function types
@@ -11149,8 +11158,15 @@
                                                   v (binding [sema/*cutoff* Long/MAX_VALUE sema/*constraint-doubt* d] (sema/constraint-satisfied? tfs rc))]
                                               (when (System/getenv "CPP_TMPL_TRACE") (binding [*out* *err*] (println "guide trailing" (:kind g) (identical? tfs fs) (pr-str (:pnames g)) (pr-str (:ppacks g)) v @d)))
                                               (cond v true @d (do (reset! u true) false) :else false))))]
-                      (when (and (ok (:class-constraint (tmpl (:ctid g)))) (ok (:constraint g)) (ok-t (:trailing g)))
-                        (let [ft (binding [sema/*cutoff* Long/MAX_VALUE] ((:mk g) cs))
+                      ;; (cpp-guides-1225: the class template's constraint is the implicit guides' alone, [over.match.class.deduct]/1.1.3; a
+                      ;; guide written has its own. Asked of it, whose scope has none of the class's parameters, it was unsure and the
+                      ;; guide dropped: the constructor's type taken, 4 bytes for 8, <ranges>'s transform_view none)
+                      (when (and (or (= :user (:kind g)) (ok (:class-constraint (tmpl (:ctid g))))) (ok (:constraint g)) (ok-t (:trailing g)))
+                        (let [;; (and a decltype of its types that fails with the arguments bound, a substitution's failure as a function template's)
+                              failed (when-not (sema/checking?) (atom false))
+                              ft (binding [sema/*cutoff* Long/MAX_VALUE sema/*decltype-failed* (or failed sema/*decltype-failed*)] ((:mk g) cs))
+                              _ (when (and failed (not (dependent? a)) (or @failed (decltype-failed? ft)))
+                                  (throw (ex-info "codegen: a deduction guide's substitution" {:codegen/refused :template :cx/sure-drop true})))
                               cls (if (= :user (:kind g))
                                     (abi/unq (:ret ft))
                                     (let [ct (tmpl (:ctid g))]
