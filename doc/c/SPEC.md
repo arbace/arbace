@@ -3715,6 +3715,9 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   than gcc's.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
+- **A declarator's variable sizes are evaluated from the elements outwards** (c-order-rest-1224; vla-order.c, 38 rows): `int a[f ()][g ()]`
+  calls g, then f, and so do a parameter's, a cast's, `sizeof (T)`'s and a member's; `typeof (int[f ()]) a[g ()], b` calls f, once for the
+  declaration, then g. `typeof (e)` of a variably modified type is evaluated for each declarator, as gcc does.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their
