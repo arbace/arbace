@@ -6186,3 +6186,27 @@ front end, which stage 0 loads from the checkout. The back end and the digest ar
   and on the core.
 - iter_pull and struct_tags_reflect (go-ordinary-2-1225) now give Go's output on both roads. struct_tags_reflect's main stays
   goi's on the core: `name op 274 core.fn-ref: no function reflect/TypeFor in the package`, the core's own limit, not this one.
+
+## Since v1: the back end says whether a member has an invoker (2026-12-25, branch `goi-invoker-query-1225`)
+
+goi-rest-1225's `method-call` learned whether a compiled method has a typed invoker from a refusal's text. This branch adds the
+direct question.
+
+- **The back end:** natives.ae's `HasInvoker` (path, name): true when the listed member has a typed invoker, false when it has
+  none or is not listed. It is registered as the factory `HasInvoker` (test/goi/gen_nodes.ae's table, registry.ae regenerated).
+  - The table also gains `SetPanicNil`, which go-words-1224 had added to registry.ae by hand. The generator's output now
+  equals the committed registry.ae and ops.ae byte for byte.
+- **The front end:** build.ae's `has-invoker` asks the factory once whether it exists (`has-factory`). For a receiver that is not
+  an R, an answer of true gives the R receiver and false gives the receiver in its own kind. With no factory, the answer is nil:
+  stage 0's back end predates it, and the call falls back to goi-rest-1225's refusal-text path, unchanged.
+
+**The proofs without a build** (stage 0):
+- The fallback path: go_diff_sample's structTag and probes r3, r4 and r6 give Go's output on goi and on the core. The sample's
+  38 functions run on the evaluator.
+- The branches, with `has-invoker` replaced by a stand-in answering true except for `StructTag.Lookup`: Go's output. It is
+  asked only for basic-kind receivers: Get once, Lookup twice.
+- A stand-in answering true everywhere fails loudly: status 126, `CallCompiled: interface conversion`.
+- The generator's output equals the committed files.
+
+**Only the next build shows** that `HasInvoker` compiles and answers right: its Go, j2g's translation, and Lookup false beside
+Get true. goi's checker was not run over go/arbace/goi here: the arbace corpus needs a std forms tree this worktree does not have.
