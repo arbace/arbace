@@ -13358,7 +13358,11 @@
                                       (and (not (oc? obj-c)) (not (:cq x)) (:cq y))
                                       (< (long (conv-obj-rank (fnd (:fid x)) obj-c obj-cat)) (long (conv-obj-rank (fnd (:fid y)) obj-c obj-cat)))))))))
         best (filter (fn [x] (every? #(or (= % x) (better? x %)) cands)) cands)]
-    (cond (empty? cands) nil
+    (cond (empty? cands)
+          ;; (cpp-small-loud-1225, the code generator: a const lvalue reference binds the xvalue of `operator T &&()` too, [dcl.init.ref]/5.3.2:
+          ;; `const T &r = c;` had bound a copy)
+          (when (and (not (checking?)) (= :ref (:k t)) (:c (arr-cv pt)) (not (:v (arr-cv pt))))
+            (ref-conv-for id (assoc t :k :rref) obj-c obj-cat))
           (= 1 (count best)) (:fid (first best))
           :else :ambiguous)))
 
@@ -13712,7 +13716,9 @@
                                ;; (cpp-diff-1223, the code generator: the conversion's lvalue of the type itself binds no rvalue reference,
                                ;; [dcl.init.ref]/5.4.1: f(const int &) alone of f(int &&) beside it for an object of `operator int &`)
                                (when-not (and (:by r) (not (checking?)) (= :rref (:k p))
-                                              (let [rt (:ret (:ty (fnd (:by r))))] (and (= :ref (:k rt)) (or (= (arr-unq (:to rt)) (arr-unq pt))
+                                              (let [rt (:ret (:ty (fnd (:by r))))] (and (or (= :ref (:k rt))
+                                                                                                         ;; (cpp-small-loud-1225: nor its xvalue of more qualifiers, `operator const T &&()`)
+                                                                                                         (and (= :rref (:k rt)) (or (and (:c (arr-cv (:to rt))) (not (:c (arr-cv pt)))) (and (:v (arr-cv (:to rt))) (not (:v (arr-cv pt))))))) (or (= (arr-unq (:to rt)) (arr-unq pt))
                                                                                 (let [rc (class-id (:to rt)) pc (class-id pt)] (and rc pc (abi/derived-from? rc pc)))))))
                                  r))]
                   (cond-> (assoc r :sub (if (= :rref (:k p)) -1 (inc (long (or (:sub r) 0)))))
@@ -16775,7 +16781,7 @@
           (let [u (ref-derived-conv (class-id at) t (obj-q at) (gen-cat e))]
             (when (= :ambiguous u) (fail :init "reference initialization is ambiguous (two conversion functions bind it, neither better)"))
             (init-for t (method-call ctx u (if (= :pr (:cat e)) (materialize e) e) [] true) ctx :copy))
-          (or (and (:c pt) (not (and (checking?) (:v pt)))) (= :rref (:k t)))
+          (or (and (:c pt) (not (and (or (checking?) *in-requirement*) (:v pt)))) (= :rref (:k t)))
           {:i :bind-temp :init (if (and (checking?) (vector? src) (>= (long *cxx-year*) 20) (abi/class? (abi/unq pt)) (aggregate? (abi/unq pt))
                                         (not (class-id at)))
                                  ;; (cpp-decl2, the checker: a reference direct-initialized by a parenthesized expression of

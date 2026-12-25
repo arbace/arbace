@@ -768,7 +768,8 @@
 
 ;; (fault-classes-1223: in the code generator judged as a requirement's expression: `__is_constructible(D, double)` of a deleted D(double)
 ;; had been true; cpp-checker-shared-1224: and in the checker as one, *cx-requirement*: a deleted or an abstract answer is "no", and no error)
-(defn- works? [f] (try (binding [sema/*in-requirement* (not (sema/checking?)) sema/*cx-requirement* (sema/checking?) sema/*on-refusal* (sema/asked-refusal sema/*on-refusal*) sema/*asker* nil sema/*asker-fn* {}] (f)) true (catch arbace.lang.ExceptionInfo _ false)))
+(defn- works-value [f] (try (binding [sema/*in-requirement* (not (sema/checking?)) sema/*cx-requirement* (sema/checking?) sema/*on-refusal* (sema/asked-refusal sema/*on-refusal*) sema/*asker* nil sema/*asker-fn* {}] (f)) (catch arbace.lang.ExceptionInfo _ nil)))
+(defn- works? [f] (some? (works-value #(do (f) true))))
 
 (defn- complete-class? [t] (and (abi/class? (abi/unq t)) (seq (:fields (abi/cls (:id (abi/unq t))))) true))
 
@@ -966,6 +967,15 @@
                    (some #(boolean (re-find #"\bconst(expr|eval)\b" (str (heads-text (:pattern (tmpl %))) " " (when (or (:constexpr (:pattern (tmpl %))) (:consteval (:pattern (tmpl %)))) "constexpr"))))
                          (:ctor-tmpls c)))))))))
 
+(defn- binds-temporary?
+  "[meta.unary.prop]'s reference_constructs_from_temporary and reference_converts_from_temporary (one answer:
+  an explicit conversion function binds none, as g++): whether the reference `t` initialized by an expression of type `u`, a prvalue when that is no reference, binds a temporary."
+  [scope t u]
+  (boolean
+    (and (abi/ref? t) (not (abi/void? (abi/unq u))) (not (abi/arr? u)) (not (abi/fn? u))
+         (let [e (if (abi/ref? u) (declval-node u) {:op :declval :ty u :cat :pr})]
+           (= :bind-temp (:i (works-value #(sema/init-for t e {:scope scope :statics (atom [])} :direct))))))))
+
 (def ^:private value-traits
   {"__is_same" (fn [_ [a b]] (= a b))
    ;; (clang's alias of __is_same, TokenKinds.def's ALIAS("__is_same_as", __is_same, KEYCXX))
@@ -1075,11 +1085,10 @@
                                                      (trivially-default? (:id u))))))
    "__is_literal_type" (fn [_ [a]] (literal-type? a))
    "__has_unique_object_representations" (fn [_ [a]] (some? (unique-bits a)))
-   "__reference_binds_to_temporary" (fn [_ _] false)
-   "__reference_constructs_from_temporary"
-   (fn [_ [t u]] (and (abi/ref? t) (not (abi/ref? u)) (or (= :rref (:k t)) (:c (:to t))) (= (abi/unq (:to t)) (abi/unq u))))
-   "__reference_converts_from_temporary"
-   (fn [_ [t u]] (and (abi/ref? t) (not (abi/ref? u)) (or (= :rref (:k t)) (:c (:to t))) (= (abi/unq (:to t)) (abi/unq u))))})
+   ;; (cpp-small-loud-1225: by the initialization itself; a temporary only of the referred type before, `const int &` from a long false)
+   "__reference_binds_to_temporary" (fn [scope [t u]] (binds-temporary? scope t u))
+   "__reference_constructs_from_temporary" (fn [scope [t u]] (binds-temporary? scope t u))
+   "__reference_converts_from_temporary" (fn [scope [t u]] (binds-temporary? scope t u))})
 
 (defn- decay [t]
   (let [t (abi/non-ref t)]
