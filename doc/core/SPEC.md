@@ -5055,10 +5055,37 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   *The borrow checker without regions* (`arbace.rust.front.borrowck`, over the MIR as built): a move out of what cannot be moved from
   (E0507, E0508, E0509), a use after a move (E0382), a second assignment (E0384), a write through a `&`, a `*const` or what is not
   `mut`, a closure's captures too (E0594, E0596: `*x = 3` with `x: &i32` ran before), a reference to a packed field (E0793).
+  *The loans* (`arbace.rust.front.nll`, rust-regions-1224): each place's regions numbered afresh over the MIR of the check, as rustc renumbers them;
+  what an assignment, a borrow, a call's signature and its clauses say of them, by variance; a region is the points where a local that holds
+  it is live, and those of the regions it outlives; a loan is in scope through its region's points until its place is assigned; an access that
+  conflicts with one is E0499, E0500 to E0503, E0505, E0506, E0510, E0515, E0524, E0597, E0373, E0713 or E0716. **What is not known says nothing**: a type
+  no interface tells, a projection none of the impls gives, what a closure gives back, a lifetime written inside a body. A projection or an opaque
+  type is live by its bounds: by nothing where one is `'static`. So a loan may be found shorter
+  than rustc's, and a wrong program taken, but none longer, and no right program refused. Judged by rustc's own dump of its loans
+  (`bin/rust-front nll-check`: the record is `-Zdump-mir=nll`'s of the pinned rustc; none may be longer, the shorter ones are named in
+  `test/rust/front/nll/known.txt`; each rule left out is seen) and by `dup-check`'s regions-refused and regions-accepted.
+  *What a signature promises* (the same solve): the regions that a function's signature names, and what its clauses, its traits' and its types' implied
+  bounds say of them; one that reaches another without a promise is E0621, E0521 or rustc's "lifetime may not live long enough" (no code), a type
+  parameter that must outlive one is E0310, E0309 or E0311, and before edition 2024 a lifetime that an opaque type hides and its bounds do not name is
+  E0700. A signature that holds what is not known is not asked. A closure's own body is not asked.
+  The bounds that std's types write (`Ref<'b, T: 'b>`) are a table, `nll/std-bounds`, since std's interface does not tell them; nll-check holds it to the pinned rust-src.
+  What an impl's associated type asks (`type O = &'a X`: `X: 'a`) must come from the impl's clauses, its own, or what its header's types imply: E0309, E0310,
+  E0491, E0478 (`nll/unpromised`, `dup/assoc-outlives.rs`); a header or a value with a projection is not asked.
+  *The lifetimes' names* (rust-lifetime-names-1224, no region): one not declared or not to be named there (E0261, E0262, E0401, E0496, E0637, E0770), a binder's
+  (E0316, E0581, E0582), one left out where none is lent (E0106, E0726), a path's and an impl's (E0107, E0207, E0794), an object's (E0226 to E0228); E0195.
   What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
-  **Left, each taken in silence unless it says otherwise**: *all that asks regions* (E0499, E0502, E0503, E0505, E0506, E0510, E0515, E0521, E0597,
-  E0621, E0716, E0373, E0310, E0195, E0261, E0582, E0637): a program that breaks only these has the meaning its text says, but may read
-  freed memory; *inference* (E0282, E0283, E0790: a type nothing tells; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
+  **Left, each taken in silence unless it says otherwise**: *of the lifetimes, six kinds, so the check is not complete*: a loan that only a closure's result keeps, and what a
+  closure's own body asks (`dup/taken-loans.rs`: 14 functions that rustc refuses, all taken); a lifetime written inside a body (`let y: &'static i32 = x`,
+  a turbofish, a cast; the same file: 9 functions, all taken); a projection that must outlive a lifetime (`T::O: 'static`; 2),
+  or that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: Tr<'x>`), and
+  what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
+  the lifetimes in a `fn` pointer's type (2) and in a trait object's arguments (`dyn Ga<'a>` taken for `dyn Ga<'static>`; 7);
+  what only a bound says: an iterator's item by an opaque type's, or by a function that is an argument (`pipe(&v).next()`, pipe's result an
+  `impl Iterator<Item = &'a str>`, or `v.iter().map(String::as_str).next()`, returned as `Option<&'static str>`: E0515), the result of a type parameter's
+  own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 4). A coroutine's too. A program that
+  breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
+  items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside
+  `T: Tr<'static>`'s E0283 too; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
   (E0492, E0493, E0764; E0010); E0080 is told where the constant is evaluated, not where it is unused; E0091, E0130, E0221, E0308 between two
   closures or of a literal under a reference, E0446, E0565, E0569, E0697, E0720, E0735, E0795; E0658 of `default fn`, `#[lang]`,
   `#[thread_local]`, `#[rustc_*]`; the lints that deny by default (`static_mut_refs`), an `extern` block not `unsafe`, a macro's fragment
