@@ -41,6 +41,7 @@
    "rf-nll-captures" "an opaque type holds no lifetime bound late"
    "rf-nll-let" "a type that a `let` writes says nothing of its lifetimes"
    "rf-nll-path" "a path's written arguments say nothing of their lifetimes" "rf-nll-alias-outlives" "a projection is not asked to outlive a region"
+   "rf-nll-alias-parts" "a projection that holds a lifetime asks nothing of its arguments"
    "rf-nll-up-args" "an object made its supertrait's says nothing of the trait's arguments" "rf-nll-higher" "a `fn` pointer's own lifetimes are nobody's"
    "rf-nll-given-term" "what a type parameter's clause gives back says nothing"
    "rf-nll-inner" "a `fn` pointer's and an object's arguments say nothing" "rf-nll-std-bounds" "the bounds std's types write say nothing"
@@ -533,8 +534,14 @@
         places (atom #{}) asked (atom #{}) quiet (fn [] [:rv (swap! n inc)]) place! (fn [] (let [r (swap! n inc)] (swap! places conj r) [:rv r]))
         out! (fn [a b] (when (and (= :rv (first a)) (= :rv (first b)) (not= a b)) (let [e [(second a) (second b)]] (if (or (@places (first e)) (@places (second e))) (swap! asked conj e) (do (swap! edges conj e) (swap! cats #(if (contains? % e) % (assoc % e [(count %) @cat]))))))))
         same (atom nil) below (atom nil)   ; two types that are one, and one a subtype of the other: relate's own, :inv and :co
-        part! (fn [p r] (case (first p) :rv (out! p r) (:param :proj) (when (= :rv (first r)) (swap! tests conj [p r])) nil))
         parts (fn [t] (if (f? "rf-nll-alias-outlives") (free-parts t) (binding [*aliases* true] (doall (free-parts t)))))
+        ;; (a projection that holds a region and has no bound outlives by its arguments, which are then asked, `T::G<'r>: 'a`; with a bound it isn't asked)
+        part! (fn part! [p r]
+                (case (first p)
+                  :rv (out! p r) :param (when (= :rv (first r)) (swap! tests conj [p r]))
+                  :proj (cond (not= :rv (first r)) nil (empty? (regions-in p)) (swap! tests conj [p r])
+                              (and (not (f? "rf-nll-alias-parts")) (empty? (alias-bounds p clauses))) (doseq [q (parts (nth p 2))] (part! q r)))
+                  nil))
         ;; two objects of one trait: its arguments and its associated types' values are the same (relate's ExistentialPredicate, invariant)
         object (fn [a b]
                  (let [[{[ta as] :principal pa :projections} {[tb bs] :principal pb :projections}] [(second a) (second b)] terms (into {} (map (juxt first peek)) pb)]
@@ -1205,7 +1212,7 @@
   [{:keys [clauses own]} p es regions params nm]
   (let [over? (fn [b] (every? #(contains? regions [b %]) es)) bs (alias-bounds p clauses)
         parts (fn [x] (binding [*aliases* true] (doall (free-parts (nth x 2)))))
-        held? (fn held? [x] (case (first x) :rv (over? (second x)) :param (boolean (some over? (get params x)))
+        held? (fn held? [x] (case (first x) :param (boolean (some over? (get params x)))
                                   :proj (or (some (fn [[k v]] (and (= :proj (first k)) (= (bare k) (bare x)) (some over? v))) params) (every? held? (parts x))) true))]
     (when-not (or (empty? es) (some #{:unknown} bs) (some #(over? (second %)) bs) (held? p)
                   (some #(and (= :proj (first %)) (= (second p) (second %))) (fn-clauses (:def own))))

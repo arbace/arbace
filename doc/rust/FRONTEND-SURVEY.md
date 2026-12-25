@@ -9964,7 +9964,7 @@ and 15 adapters, option, result, pin, ops::arith and deref; 1,850 bodies) the ty
 core-check judges a module at a time, where the crate's own Iterator is a number and the one behind DoubleEndedIterator a path, so the bound's
 `Item = &mut T` is not found; no program has a trait under two names.
 Left: a method not found on a built-in type stops without rustc's code; `x *= y` of a u32 and a u8 is told once, E0308, where rustc adds E0277; and
-`unify` normalizes a projection before it compares, so a clause within two opaque types could lose its term there (by reading; no program showed it, and rust-leads-1225 has the answer).
+`unify` normalizes a projection before it compares, so a clause within two opaque types could lose its term there (by reading; three programs tried in rust-leads-1225 and none shows it, so it is left).
 
 ### Attributes, preludes and features (rust-leads-1225, 2026-12-25)
 
@@ -9991,3 +9991,25 @@ defines a stub that aborted in silence. It writes `rust: PATH has no body here` 
 symbol; status 134 as before (named-stubs; rf-stub-unnamed, t65 and t66). A module with a `write` of its own keeps the bare abort, since the stub
 would call that; so a module with a stub needs `write` beside `abort` at its link, which a freestanding program without a libc has not. A std program is
 refused at the link by the symbol, and the core's and the native emission write "was not emitted".
+
+### Written lifetimes, projections, binders of `fn` pointers (rust-regions-4-1225, 2026-12-25)
+
+After rust-let-types-1225, on which it is built. Of the wrong programs in dup/taken-loans.rs that are not a closure's, ten are refused with rustc 1.99.1's codes and
+moved to dup/regions-refused-9.rs; the right programs beside them are regions-accepted-13 to -15. Each rule has its planted fault, seen by nll-check
+or, for the reader's, by dup/fault-ptr-names.rs.
+
+- *Lifetimes that a path, a cast or a struct's name writes.* typeck keeps what is written (user-path!, `:user-args`; the cast's and the struct's
+  `:decl-ty`), build carries it as metadata of the function's type and of the aggregate, and nll relates it to the arguments (`written`; rf-nll-path).
+- *A projection that must outlive a lifetime* (alias-short; rf-nll-alias-outlives): the three ways of rustc's alias_ty_must_outlive, the trait's bounds,
+  the function's own clauses, all that the arguments hold. It is silent where one of them is not known. A projection that holds a lifetime
+  (`T::G<'r>`) asks its arguments (rf-nll-alias-parts): judged afterwards like the others, `Box::new(t.g()) as Box<dyn Debug + 'a>` was refused though right.
+- *A `fn` pointer's `for<'x>`* (collect's `*ptr-names*`; rf-ptr-names): typeck's erasure had lost the mark, so a crate that writes one had none of its
+  pointers asked. The names are the binder's now, and an output that leaves out its lifetime has the inputs' only one. nll opens the wanted
+  type's binder with lifetimes that nothing is known of, and the given type's with free ones (rf-nll-higher): E0308 where one of the former must outlive another, 'static or
+  the function's own. Only a pointer or object within another's binder still turns the asking off (rf-nll-binders).
+- *An object made its trait's supertrait's* has the arguments that the trait's clauses say (rf-nll-up-args).
+- *A type parameter's own clause* says what a call of it gives back (given-term; rf-nll-given-term), where exactly one clause is of that parameter.
+
+No unit of the library writes `for<'x> fn(..)` or `fn(&T) -> &T`, so the change of what is printed can touch no library MIR.
+
+DECISION, not ruled: one error a function is told, as before, where rustc may tell several. Left: LIMITS.md's row and SPEC.md §15.5's list.
