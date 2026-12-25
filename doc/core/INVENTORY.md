@@ -61,31 +61,31 @@ The universe shapes, in the end: `:def`, `:edn`, `:calls`, `:fields`, `:case`, `
 
 Every count here is summed from §9's generated tables, the entries counted from test/core/inventory/; regenerate §9, then this.
 
-Eighteen crops, 115 levels, **40,378 heads**: 37,200 core (92%), 1,221 front, 937 syntax, 1,020 library. They take about 3,070
+Eighteen crops, 115 levels, **40,456 heads**: 37,246 core (92%), 1,221 front, 956 syntax, 1,033 library. They take about 3,070
 entries; the large levels are tables classified by family patterns (LLVM's 16,423 intrinsics, arm64's 7,484 instruction records,
 MLIR's 3,460 operations, RISC-V's 3,122 records, x86-64's 2,591 mnemonics). Only 276 heads (0.7%) come from explicit lists, each
 with its reason; three entries are catch-all patterns (§6).
 
 | crop | levels | heads | core | front | syntax | library | the survey's estimate (§1.1), for the forms |
 |---|---:|---:|---:|---:|---:|---:|---|
-| Clojure | 5 | 763 | 320 | 51 | 3 | 389 | 25 special forms: 24 measured (`analyze.ae`'s `clojure-specials`) |
+| Clojure | 5 | 762 | 320 | 51 | 3 | 388 | 25 special forms: 24 measured (`analyze.ae`'s `clojure-specials`) |
 | Java | 5 | 197 | 167 | 29 | 1 | | 13 special forms, 19 macros: 16 and 20 |
-| Go | 8 | 835 | 786 | 13 | 30 | 6 | about 107: 123 (declarations, statements, expressions, builtins, types), with goi's 51 node kinds and 661 operations |
-| C | 5 | 267 | 229 | 26 | 11 | 1 | about 115: 147, with the node program's 120 |
-| C++ | 8 | 372 | 296 | 59 | 16 | 1 | C's plus about 70: 203 (its printer takes C's heads too), sema's 111 |
+| Go | 8 | 837 | 786 | 13 | 31 | 7 | about 107: 123 (declarations, statements, expressions, builtins, types), with goi's 51 node kinds and 663 operations |
+| C | 5 | 270 | 232 | 26 | 11 | 1 | about 115: 148, with the node program's 122 |
+| C++ | 8 | 382 | 306 | 59 | 16 | 1 | C's plus about 70: 203 (its printer takes C's heads too), sema's 114 |
 | LLVM IR | 8 | 16,825 | 16,640 | 43 | 80 | 62 | about 85: 76 instructions and 17 items |
 | Rust | 17 | 350 | 297 | 35 | 18 | | about 65: 139, with MIR's 130 and 81 intrinsics |
-| Scheme | 2 | 482 | 255 | 5 | | 222 | 10 core forms: 10, and 472 primitives |
+| Scheme | 2 | 514 | 274 | 5 | | 235 | 10 core forms: 10, and 504 primitives |
 | OCaml | 9 | 331 | 257 | 53 | 7 | 14 | about 108: 118, Lambda's 22, 191 primitives and externals |
 | Python | 4 | 392 | 257 | 5 | 9 | 121 | 112 ASDL nodes, about 80 IR operations: 88 and 100 |
 | Haskell | 8 | 962 | 824 | 81 | 26 | 31 | about 30 top heads, STG about 36: 124, STG's 38, 762 primops |
 | WebAssembly | 4 | 601 | 592 | 4 | 5 | | 15 items, 493 instructions: 23 and 567 |
-| x86-64 asm | 4 | 2,744 | 2,706 | 11 | 27 | | open: 2,591 mnemonics |
-| arm64 asm | 4 | 7,702 | 7,660 | 11 | 31 | | open: 7,484 records, a64i's 128 operations |
-| RISC-V asm | 4 | 3,284 | 3,068 | 194 | 22 | | open: 3,122 records, 72 pseudo-instructions |
+| x86-64 asm | 4 | 2,757 | 2,713 | 11 | 33 | | open: 2,591 mnemonics |
+| arm64 asm | 4 | 7,712 | 7,664 | 11 | 37 | | open: 7,484 records, a64i's 128 operations |
+| RISC-V asm | 4 | 3,292 | 3,070 | 194 | 28 | | open: 3,122 records, 72 pseudo-instructions |
 | MLIR | 6 | 3,523 | 2,370 | 441 | 603 | 109 | per dialect: 3,460 operations |
 | JVM class files | 5 | 278 | 164 | 77 | 37 | | the opcodes: 202 |
-| JavaScript | 9 | 470 | 312 | 83 | 11 | 64 | about 70 node kinds: 73, TypeScript's 77, the IR's 125 |
+| JavaScript | 9 | 471 | 313 | 83 | 11 | 64 | about 70 node kinds: 73, TypeScript's 77, the IR's 125 |
 
 **The vocabulary.** 140 candidates and the 32 proposed (§3, adopted by D1): 172. `core/const` serves all eighteen crops; `num/int`, `num/float`,
 `num/conv` and `core/call-indirect` seventeen; 26 candidates serve one crop, and three serve none (`bound/lift`, `bound/lower`,
@@ -204,7 +204,7 @@ them honest), and CR1 starts from it.
 
 ## 9. The tables (generated)
 
-`bin/core-inventory report` as regenerated on 2026-12-23 (main at 73e95e0f8); §2's counts are summed from them, the counts of
+`bin/core-inventory report` as regenerated on 2026-12-25 (main at 5f8cae372e); §2's counts are summed from them, the counts of
 §1 and §3 to §8 are left as written.
 
 <!-- generated: bin/core-inventory report (test/core/inventory.ae); regenerate, do not edit -->
@@ -217,7 +217,7 @@ them honest), and CR1 starts from it.
 | clojure | exprs | case | 40 | 39 | 0 | 0 | 1 |
 | clojure | code | calls | 43 | 42 | 0 | 1 | 0 |
 | clojure | core-macros | calls | 80 | 32 | 47 | 0 | 1 |
-| clojure | core-fns | calls | 576 | 185 | 4 | 0 | 387 |
+| clojure | core-fns | calls | 575 | 185 | 4 | 0 | 386 |
 | java | members | case | 7 | 7 | 0 | 0 | 0 |
 | java | code | case | 36 | 27 | 9 | 0 | 0 |
 | java | macros | calls | 20 | 0 | 19 | 1 | 0 |
@@ -230,20 +230,20 @@ them honest), and CR1 starts from it.
 | go | types | case, list | 13 | 8 | 4 | 1 | 0 |
 | go | nodes-expr | case | 28 | 23 | 1 | 4 | 0 |
 | go | nodes-stmt | case | 23 | 20 | 1 | 2 | 0 |
-| go | ops | calls | 661 | 641 | 0 | 16 | 4 |
-| c | expressions | case, list | 56 | 48 | 7 | 1 | 0 |
+| go | ops | calls | 663 | 641 | 0 | 17 | 5 |
+| c | expressions | case, list | 57 | 49 | 7 | 1 | 0 |
 | c | statements | case | 20 | 19 | 0 | 1 | 0 |
 | c | declarations | case | 18 | 8 | 9 | 1 | 0 |
 | c | types | case, def, list | 53 | 47 | 6 | 0 | 0 |
-| c | nodes | switch | 120 | 107 | 4 | 8 | 1 |
+| c | nodes | switch | 122 | 109 | 4 | 8 | 1 |
 | cpp | expressions | case, list | 83 | 60 | 19 | 4 | 0 |
 | cpp | statements | case, list | 26 | 21 | 4 | 1 | 0 |
 | cpp | declarations | case, list | 41 | 17 | 21 | 3 | 0 |
 | cpp | types | case, def, list | 53 | 37 | 15 | 1 | 0 |
-| cpp | sema-expressions | case | 78 | 73 | 0 | 5 | 0 |
+| cpp | sema-expressions | case | 81 | 76 | 0 | 5 | 0 |
 | cpp | sema-statements | case | 20 | 19 | 0 | 1 | 0 |
 | cpp | sema-initializers | case | 13 | 12 | 0 | 1 | 0 |
-| cpp | runtime | calls | 58 | 57 | 0 | 0 | 1 |
+| cpp | runtime | calls | 65 | 64 | 0 | 0 | 1 |
 | ocaml | expressions | case | 34 | 28 | 6 | 0 | 0 |
 | ocaml | patterns | case | 19 | 13 | 5 | 1 | 0 |
 | ocaml | types | case | 14 | 0 | 14 | 0 | 0 |
@@ -254,7 +254,7 @@ them honest), and CR1 starts from it.
 | ocaml | primitives | switch, calls | 128 | 123 | 2 | 1 | 2 |
 | ocaml | externals | calls | 63 | 51 | 0 | 0 | 12 |
 | scheme | core-forms | spec-table | 10 | 10 | 0 | 0 | 0 |
-| scheme | primitives | calls, fields | 472 | 245 | 5 | 0 | 222 |
+| scheme | primitives | calls, fields | 504 | 264 | 5 | 0 | 235 |
 | haskell | decls | case | 44 | 5 | 28 | 11 | 0 |
 | haskell | expressions | case, list | 41 | 16 | 23 | 2 | 0 |
 | haskell | patterns | case | 19 | 6 | 12 | 1 | 0 |
@@ -293,16 +293,16 @@ them honest), and CR1 starts from it.
 | python | builtin-functions | calls | 46 | 31 | 0 | 0 | 15 |
 | python | builtin-types | calls | 158 | 52 | 0 | 0 | 106 |
 | asm-amd64 | instructions | edn | 2591 | 2591 | 0 | 0 | 0 |
-| asm-amd64 | directives | case | 65 | 41 | 0 | 24 | 0 |
+| asm-amd64 | directives | case | 78 | 48 | 0 | 30 | 0 |
 | asm-amd64 | items | list, def | 17 | 3 | 11 | 3 | 0 |
 | asm-amd64 | x86i-families | calls | 71 | 71 | 0 | 0 | 0 |
 | asm-arm64 | instructions | edn | 7484 | 7484 | 0 | 0 | 0 |
 | asm-arm64 | a64i-operations | consts | 128 | 124 | 0 | 4 | 0 |
-| asm-arm64 | directives | case | 73 | 49 | 0 | 24 | 0 |
+| asm-arm64 | directives | case | 83 | 53 | 0 | 30 | 0 |
 | asm-arm64 | items | list, def | 17 | 3 | 11 | 3 | 0 |
 | asm-riscv64 | instructions | edn | 3122 | 3011 | 111 | 0 | 0 |
 | asm-riscv64 | pseudos | edn | 72 | 0 | 72 | 0 | 0 |
-| asm-riscv64 | directives | case | 73 | 54 | 0 | 19 | 0 |
+| asm-riscv64 | directives | case | 81 | 56 | 0 | 25 | 0 |
 | asm-riscv64 | items | list, def | 17 | 3 | 11 | 3 | 0 |
 | wasm | items | spec-table | 23 | 20 | 0 | 3 | 0 |
 | wasm | structured | def | 4 | 4 | 0 | 0 | 0 |
@@ -326,11 +326,11 @@ them honest), and CR1 starts from it.
 | js | completions | consts | 8 | 6 | 0 | 2 | 0 |
 | js | values | consts | 8 | 8 | 0 | 0 | 0 |
 | js | object-protocol | list | 13 | 13 | 0 | 0 | 0 |
-| js | jobs | consts | 3 | 3 | 0 | 0 | 0 |
+| js | jobs | consts | 4 | 4 | 0 | 0 | 0 |
 | js | intrinsics | consts | 141 | 76 | 0 | 1 | 64 |
-| all | 115 levels | | 40378 | 37200 | 1221 | 937 | 1020 |
+| all | 115 levels | | 40456 | 37246 | 1221 | 956 | 1033 |
 
-Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakest kind), 276 of 40378, by level: java operators 18 of 81, go decls 5 of 10, go statements 2 of 28, go expressions 4 of 46, go types 1 of 13, c expressions 4 of 56, c types 4 of 53, cpp expressions 4 of 83, cpp statements 2 of 26, cpp declarations 4 of 41, cpp types 12 of 53, haskell expressions 1 of 41, rust items 1 of 20, rust mir-unwind 1 of 4, rust mir-operators 20 of 46, rust mir-callees 11 of 11, llvm instructions 5 of 76, llvm constants 25 of 57, llvm types 2 of 23, llvm items 1 of 17, llvm properties 54 of 87, asm-amd64 items 11 of 17, asm-arm64 items 11 of 17, asm-riscv64 items 11 of 17, mlir structure 2 of 2, mlir types 24 of 32, mlir attributes 6 of 21, jvm items 16 of 16, js forms 1 of 73, js object-protocol 13 of 13.
+Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakest kind), 276 of 40456, by level: java operators 18 of 81, go decls 5 of 10, go statements 2 of 28, go expressions 4 of 46, go types 1 of 13, c expressions 4 of 57, c types 4 of 53, cpp expressions 4 of 83, cpp statements 2 of 26, cpp declarations 4 of 41, cpp types 12 of 53, haskell expressions 1 of 41, rust items 1 of 20, rust mir-unwind 1 of 4, rust mir-operators 20 of 46, rust mir-callees 11 of 11, llvm instructions 5 of 76, llvm constants 25 of 57, llvm types 2 of 23, llvm items 1 of 17, llvm properties 54 of 87, asm-amd64 items 11 of 17, asm-arm64 items 11 of 17, asm-riscv64 items 11 of 17, mlir structure 2 of 2, mlir types 24 of 32, mlir attributes 6 of 21, jvm items 16 of 16, js forms 1 of 73, js object-protocol 13 of 13.
 
 ### The candidates and the crops whose heads lower to them
 
@@ -349,7 +349,7 @@ Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakes
 | `conc/chan` | 2 | go (20), haskell (9) |
 | `conc/fence` | 9 | asm-riscv64 (29), mlir (15), asm-arm64 (6), asm-amd64 (5), c (1), cpp (1), rust (1), llvm (1), wasm (1) |
 | `conc/interrupt` | 1 | haskell (6) |
-| `conc/job` | 1 | js (11) |
+| `conc/job` | 1 | js (12) |
 | `conc/kernel` | 1 | mlir (81) |
 | `conc/lock` | 1 | mlir (4) |
 | `conc/monitor` | 3 | clojure (5), java (2), jvm (2) |
@@ -361,7 +361,7 @@ Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakes
 | `conc/yield` | 2 | ocaml (2), haskell (1) |
 | `core/call` | 16 | llvm (18), cpp (17), rust (14), clojure (11), go (10), asm-amd64 (9), mlir (9), c (6), java (5), jvm (5), asm-arm64 (2), haskell (1), python (1), asm-riscv64 (1), wasm (1), js (1) |
 | `core/call-indirect` | 17 | clojure (24), js (21), asm-amd64 (12), go (8), python (7), c (6), ocaml (6), asm-arm64 (6), haskell (4), cpp (3), scheme (3), rust (3), wasm (2), java (1), llvm (1), asm-riscv64 (1), mlir (1) |
-| `core/const` | 18 | asm-arm64 (35), asm-riscv64 (34), mlir (33), jvm (26), asm-amd64 (24), haskell (17), cpp (14), llvm (14), python (11), go (10), clojure (9), c (8), scheme (8), rust (8), wasm (8), js (7), java (5), ocaml (5) |
+| `core/const` | 18 | asm-arm64 (39), asm-riscv64 (36), mlir (33), asm-amd64 (31), jvm (26), haskell (17), cpp (14), llvm (14), python (11), go (10), clojure (9), c (8), scheme (8), rust (8), wasm (8), js (7), java (5), ocaml (5) |
 | `core/eval` | 6 | js (10), ocaml (6), clojure (5), python (3), scheme (1), haskell (1) |
 | `core/fn-ref` | 11 | go (4), haskell (2), rust (2), clojure (1), c (1), cpp (1), scheme (1), python (1), wasm (1), mlir (1), jvm (1) |
 | `core/freeze` | 2 | llvm (1), mlir (1) |
@@ -371,41 +371,41 @@ Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakes
 | `core/return` | 14 | asm-amd64 (17), asm-arm64 (12), mlir (9), c (6), jvm (6), rust (5), cpp (4), js (4), java (2), go (2), python (2), llvm (1), asm-riscv64 (1), wasm (1) |
 | `core/select` | 12 | asm-amd64 (111), asm-riscv64 (36), asm-arm64 (16), c (5), go (4), mlir (3), cpp (2), scheme (1), rust (1), llvm (1), python (1), wasm (1) |
 | `core/tail-call` | 7 | wasm (3), ocaml (2), rust (2), js (2), scheme (1), haskell (1), llvm (1) |
-| `core/trap` | 11 | asm-amd64 (9), asm-arm64 (8), mlir (8), rust (7), cpp (5), llvm (5), asm-riscv64 (5), c (1), ocaml (1), wasm (1), js (1) |
+| `core/trap` | 11 | asm-amd64 (9), asm-arm64 (8), mlir (8), cpp (7), rust (7), llvm (5), asm-riscv64 (5), c (1), ocaml (1), wasm (1), js (1) |
 | `core/tuple` | 10 | rust (16), llvm (12), go (6), python (6), cpp (5), scheme (5), haskell (5), mlir (5), wasm (4), c (2) |
 | `core/undef` | 3 | mlir (4), llvm (2), haskell (1) |
 | `core/varargs` | 10 | c (6), rust (4), llvm (4), mlir (4), cpp (3), js (3), clojure (2), go (2), python (2), scheme (1) |
 | `dc/abort` | 4 | c (2), llvm (2), go (1), haskell (1) |
 | `dc/capture` | 4 | ocaml (2), scheme (2), cpp (1), haskell (1) |
-| `dc/finally` | 9 | cpp (30), js (12), python (7), clojure (6), java (5), go (3), scheme (1), rust (1), llvm (1) |
+| `dc/finally` | 9 | cpp (31), js (12), python (7), clojure (6), java (5), go (3), scheme (1), rust (1), llvm (1) |
 | `dc/perform` | 2 | ocaml (2), scheme (2) |
 | `dc/prompt` | 7 | js (8), python (7), ocaml (4), haskell (4), llvm (3), c (2), scheme (1) |
 | `dc/recover` | 1 | go (3) |
 | `dc/resume` | 3 | js (4), ocaml (3), cpp (1) |
 | `dc/suspend` | 5 | python (20), mlir (16), js (6), cpp (5), rust (5) |
-| `dc/throw` | 11 | rust (12), cpp (8), js (7), python (6), java (5), go (5), haskell (5), ocaml (4), clojure (2), wasm (2), jvm (1) |
-| `dc/try` | 12 | cpp (16), python (15), ocaml (4), haskell (4), java (3), clojure (2), llvm (2), wasm (2), js (2), rust (1), mlir (1), jvm (1) |
+| `dc/throw` | 11 | rust (12), cpp (9), js (7), python (6), java (5), go (5), haskell (5), ocaml (4), clojure (2), wasm (2), jvm (1) |
+| `dc/try` | 12 | cpp (17), python (15), ocaml (4), haskell (4), java (3), clojure (2), llvm (2), wasm (2), js (2), rust (1), mlir (1), jvm (1) |
 | `dc/unwind-check` | 4 | llvm (21), cpp (8), rust (4), mlir (3) |
 | `disp/by-type` | 4 | clojure (21), go (8), java (4), jvm (1) |
 | `disp/link` | 2 | jvm (4), clojure (2) |
 | `disp/multi` | 1 | clojure (8) |
 | `disp/table` | 6 | cpp (15), rust (7), clojure (6), ocaml (3), java (2), jvm (2) |
 | `flat/alloc` | 2 | mlir (15), cpp (7) |
-| `flat/copy` | 10 | asm-arm64 (128), asm-amd64 (25), mlir (13), cpp (9), llvm (9), c (6), rust (4), asm-riscv64 (4), wasm (4), haskell (3) |
+| `flat/copy` | 10 | asm-arm64 (128), asm-amd64 (25), mlir (13), cpp (10), llvm (9), c (6), rust (4), asm-riscv64 (4), wasm (4), haskell (3) |
 | `flat/discriminant` | 1 | rust (8) |
 | `flat/global` | 9 | mlir (11), cpp (10), c (8), llvm (4), haskell (3), rust (1), asm-amd64 (1), asm-arm64 (1), asm-riscv64 (1) |
 | `flat/grow` | 1 | wasm (2) |
 | `flat/int-ptr` | 8 | go (4), cpp (3), rust (3), llvm (2), c (1), ocaml (1), haskell (1), mlir (1) |
-| `flat/load` | 10 | asm-arm64 (715), asm-riscv64 (306), asm-amd64 (229), haskell (60), wasm (31), mlir (28), cpp (21), c (19), llvm (15), rust (5) |
+| `flat/load` | 10 | asm-arm64 (715), asm-riscv64 (306), asm-amd64 (229), haskell (60), wasm (31), mlir (28), cpp (22), c (19), llvm (15), rust (5) |
 | `flat/memory` | 3 | llvm (1), wasm (1), mlir (1) |
-| `flat/offset` | 11 | cpp (33), mlir (23), c (18), llvm (12), rust (11), go (6), asm-amd64 (5), asm-arm64 (4), haskell (3), ocaml (1), asm-riscv64 (1) |
+| `flat/offset` | 11 | cpp (35), mlir (23), c (18), llvm (12), rust (11), go (6), asm-amd64 (5), asm-arm64 (4), haskell (3), ocaml (1), asm-riscv64 (1) |
 | `flat/ptr-int` | 7 | llvm (6), cpp (4), mlir (4), rust (3), go (2), c (2), haskell (1) |
 | `flat/stack-alloc` | 4 | cpp (15), c (9), llvm (9), mlir (6) |
-| `flat/store` | 10 | asm-arm64 (447), asm-riscv64 (222), asm-amd64 (205), haskell (30), mlir (28), wasm (14), c (13), llvm (13), cpp (12), rust (2) |
+| `flat/store` | 10 | asm-arm64 (447), asm-riscv64 (222), asm-amd64 (205), haskell (30), mlir (28), wasm (14), c (13), cpp (13), llvm (13), rust (2) |
 | `lazy/force` | 4 | haskell (11), ocaml (4), clojure (3), scheme (1) |
 | `lazy/thunk` | 5 | haskell (10), python (5), ocaml (4), clojure (3), scheme (1) |
 | `mach/capability` | 1 | asm-riscv64 (21) |
-| `mach/fetch` | 3 | c (1), asm-amd64 (1), asm-riscv64 (1) |
+| `mach/fetch` | 3 | c (2), asm-amd64 (1), asm-riscv64 (1) |
 | `mach/flags` | 2 | asm-amd64 (597), asm-arm64 (431) |
 | `mach/inline-asm` | 5 | llvm (4), c (2), cpp (1), rust (1), mlir (1) |
 | `mach/intrinsic` | 2 | llvm (15905), mlir (885) |
@@ -417,21 +417,21 @@ Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakes
 | `num/bits` | 10 | asm-amd64 (128), asm-riscv64 (109), asm-arm64 (39), haskell (34), mlir (18), rust (11), llvm (11), wasm (10), cpp (2), ocaml (2) |
 | `num/cmp` | 16 | asm-arm64 (442), asm-amd64 (439), asm-riscv64 (119), haskell (86), llvm (80), go (61), mlir (58), wasm (34), rust (27), ocaml (23), jvm (17), c (13), java (12), cpp (12), python (3), scheme (2) |
 | `num/complex` | 6 | go (30), mlir (30), cpp (6), scheme (6), c (2), python (2) |
-| `num/conv` | 17 | asm-amd64 (250), asm-arm64 (185), asm-riscv64 (113), llvm (80), mlir (51), haskell (49), go (47), wasm (38), java (16), jvm (15), clojure (14), rust (14), c (12), scheme (8), cpp (7), ocaml (4), js (4) |
+| `num/conv` | 17 | asm-amd64 (250), asm-arm64 (185), asm-riscv64 (113), llvm (80), mlir (51), haskell (49), go (47), wasm (38), java (16), jvm (15), clojure (14), rust (14), c (13), scheme (8), cpp (7), ocaml (4), js (4) |
 | `num/crypto` | 3 | asm-arm64 (96), asm-amd64 (65), asm-riscv64 (56) |
 | `num/float` | 17 | asm-arm64 (1118), asm-amd64 (293), llvm (154), asm-riscv64 (140), mlir (55), go (30), rust (29), scheme (23), java (22), c (17), cpp (13), haskell (12), jvm (10), wasm (8), ocaml (6), python (2), js (2) |
 | `num/fp-env` | 5 | asm-arm64 (1339), asm-riscv64 (251), asm-amd64 (93), llvm (59), mlir (12) |
 | `num/generic` | 4 | scheme (55), clojure (25), js (24), python (6) |
-| `num/int` | 17 | asm-arm64 (2845), asm-riscv64 (1012), asm-amd64 (408), go (290), llvm (151), mlir (138), haskell (121), rust (54), java (41), scheme (31), wasm (30), ocaml (28), clojure (26), jvm (25), c (24), cpp (23), js (7) |
+| `num/int` | 17 | asm-arm64 (2845), asm-riscv64 (1012), asm-amd64 (408), go (290), llvm (151), mlir (138), haskell (121), rust (54), java (41), scheme (31), wasm (30), ocaml (28), clojure (26), cpp (25), jvm (25), c (24), js (7) |
 | `num/math` | 12 | asm-amd64 (282), mlir (125), asm-riscv64 (104), llvm (72), asm-arm64 (65), wasm (20), haskell (18), rust (5), go (4), cpp (2), jvm (2), js (1) |
 | `num/ratio` | 1 | clojure (4) |
 | `num/transcendental` | 7 | mlir (75), asm-amd64 (72), haskell (34), llvm (20), scheme (11), rust (3), js (1) |
-| `num/vector` | 9 | asm-arm64 (5959), asm-riscv64 (1837), asm-amd64 (1251), wasm (255), llvm (164), mlir (128), rust (31), haskell (23), cpp (2) |
-| `obj/array-copy` | 6 | haskell (19), go (9), wasm (8), scheme (4), ocaml (2), clojure (1) |
-| `obj/array-get` | 8 | go (8), jvm (8), haskell (4), wasm (4), ocaml (3), scheme (3), java (2), clojure (1) |
-| `obj/array-len` | 9 | haskell (8), ocaml (3), java (2), go (2), scheme (2), wasm (2), clojure (1), rust (1), jvm (1) |
-| `obj/array-new` | 11 | js (8), haskell (7), wasm (7), scheme (6), python (6), ocaml (5), clojure (4), java (3), go (3), jvm (3), mlir (1) |
-| `obj/array-set` | 9 | jvm (8), scheme (4), js (4), java (2), ocaml (2), haskell (2), wasm (2), clojure (1), go (1) |
+| `num/vector` | 10 | asm-arm64 (5959), asm-riscv64 (1837), asm-amd64 (1251), wasm (255), llvm (164), mlir (128), rust (31), haskell (23), cpp (2), c (1) |
+| `obj/array-copy` | 6 | haskell (19), go (9), wasm (8), scheme (6), ocaml (2), clojure (1) |
+| `obj/array-get` | 8 | go (8), jvm (8), scheme (5), haskell (4), wasm (4), ocaml (3), java (2), clojure (1) |
+| `obj/array-len` | 9 | haskell (8), scheme (4), ocaml (3), java (2), go (2), wasm (2), clojure (1), rust (1), jvm (1) |
+| `obj/array-new` | 11 | scheme (10), js (8), haskell (7), wasm (7), python (6), ocaml (5), clojure (4), java (3), go (3), jvm (3), mlir (1) |
+| `obj/array-set` | 9 | scheme (9), jvm (8), js (4), java (2), ocaml (2), haskell (2), wasm (2), clojure (1), go (1) |
 | `obj/box` | 4 | ocaml (10), go (6), wasm (3), java (1) |
 | `obj/bytes-get` | 4 | haskell (60), js (32), ocaml (14), scheme (8) |
 | `obj/bytes-set` | 4 | js (32), haskell (30), ocaml (8), scheme (8) |
@@ -442,17 +442,17 @@ Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakes
 | `obj/eq` | 8 | java (6), scheme (4), jvm (4), clojure (2), ocaml (2), haskell (2), python (2), wasm (1) |
 | `obj/equal` | 5 | js (8), go (6), clojure (3), java (2), ocaml (2) |
 | `obj/finalize` | 2 | haskell (4), js (3) |
-| `obj/get` | 8 | ocaml (19), clojure (6), java (6), scheme (5), wasm (3), go (2), jvm (2), js (2) |
+| `obj/get` | 8 | ocaml (19), clojure (6), java (6), scheme (6), wasm (3), go (2), jvm (2), js (2) |
 | `obj/hash` | 1 | ocaml (2) |
 | `obj/identity-hash` | 3 | haskell (3), ocaml (2), python (1) |
-| `obj/is` | 10 | scheme (37), python (20), go (11), js (11), wasm (10), java (6), ocaml (5), rust (3), clojure (2), jvm (1) |
+| `obj/is` | 10 | scheme (39), python (20), go (11), js (11), wasm (10), java (6), ocaml (5), rust (3), clojure (2), jvm (1) |
 | `obj/map` | 2 | go (27), js (8) |
 | `obj/new` | 9 | python (30), ocaml (26), js (19), haskell (7), clojure (6), wasm (6), java (4), scheme (3), jvm (1) |
 | `obj/persistent` | 1 | clojure (37) |
 | `obj/property` | 1 | js (27) |
 | `obj/proto` | 1 | js (20) |
 | `obj/send` | 5 | python (89), js (29), ocaml (3), clojure (2), java (1) |
-| `obj/set` | 7 | ocaml (12), js (5), java (4), scheme (3), clojure (2), wasm (1), jvm (1) |
+| `obj/set` | 7 | ocaml (12), js (5), java (4), scheme (4), clojure (2), wasm (1), jvm (1) |
 | `obj/slice` | 1 | go (35) |
 | `obj/tag` | 9 | haskell (6), cpp (3), ocaml (3), js (3), clojure (2), java (2), wasm (2), scheme (1), python (1) |
 | `obj/tensor` | 1 | mlir (304) |
@@ -498,7 +498,7 @@ Crops with an inventory: 18 of 18. Heads taken from an explicit list (the weakes
 | `type/vector` | 2 | llvm (3), mlir (1) |
 | `unit/export` | 6 | ocaml (4), js (4), cpp (1), haskell (1), wasm (1), jvm (1) |
 | `unit/import` | 12 | clojure (10), python (8), js (7), mlir (4), ocaml (3), cpp (2), c (1), haskell (1), rust (1), llvm (1), wasm (1), jvm (1) |
-| `unit/init` | 11 | ocaml (15), python (7), clojure (5), java (4), js (4), c (3), mlir (2), jvm (2), go (1), cpp (1), wasm (1) |
+| `unit/init` | 11 | ocaml (15), python (7), clojure (5), java (4), c (4), js (4), mlir (2), jvm (2), go (1), cpp (1), wasm (1) |
 | `unit/macro` | 3 | haskell (7), clojure (2), rust (1) |
 | `unit/module` | 11 | clojure (5), jvm (3), go (2), mlir (2), js (2), cpp (1), ocaml (1), haskell (1), rust (1), llvm (1), python (1) |
 | `unit/reloc` | 3 | asm-arm64 (2), asm-amd64 (1), asm-riscv64 (1) |
@@ -515,13 +515,13 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | evaluation | strict | 2 | python (3), ocaml (2) |
 | evaluation | explicit-laziness | 4 | python (48), ocaml (7), clojure (6), scheme (2) |
 | evaluation | call-by-need | 2 | haskell (21), ocaml (1) |
-| evaluation | order-specified | 10 | go (37), c (11), cpp (8), python (7), java (6), clojure (2), ocaml (2), scheme (2), rust (1), js (1) |
+| evaluation | order-specified | 10 | go (37), c (11), cpp (9), python (7), java (6), clojure (2), ocaml (2), scheme (2), rust (1), js (1) |
 | evaluation | order-unspecified | 2 | ocaml (2), scheme (2) |
 | evaluation | unsequenced | 2 | c (17), cpp (15) |
 | control | structured | 14 | mlir (134), go (45), js (34), cpp (32), ocaml (28), java (27), c (27), python (27), clojure (21), wasm (18), rust (15), haskell (13), llvm (7), scheme (3) |
 | control | unstructured | 13 | asm-arm64 (66), asm-amd64 (42), asm-riscv64 (33), jvm (23), mlir (11), c (10), cpp (8), llvm (6), python (5), rust (4), go (3), haskell (1), wasm (1) |
-| control | exceptions | 14 | python (87), jvm (36), js (27), cpp (24), haskell (15), rust (13), ocaml (9), java (8), go (8), clojure (6), scheme (5), wasm (4), llvm (2), mlir (1) |
-| control | flat-unwinding | 4 | cpp (29), llvm (24), rust (9), mlir (4) |
+| control | exceptions | 14 | python (87), jvm (36), js (27), cpp (26), haskell (15), rust (13), ocaml (9), java (8), go (8), scheme (8), clojure (6), wasm (4), llvm (2), mlir (1) |
+| control | flat-unwinding | 4 | cpp (31), llvm (24), rust (9), mlir (4) |
 | control | nonlocal-jump | 4 | llvm (3), c (2), go (1), haskell (1) |
 | control | multi-shot | 2 | haskell (4), scheme (3) |
 | control | one-shot | 6 | ocaml (9), scheme (3), llvm (3), c (2), haskell (1), js (1) |
@@ -529,17 +529,17 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | control | green-threads | 3 | haskell (6), mlir (3), ocaml (2) |
 | control | threads | 8 | llvm (4417), mlir (104), clojure (8), go (7), cpp (2), haskell (2), jvm (2), ocaml (1) |
 | control | tail-calls | 8 | llvm (6), wasm (3), clojure (2), ocaml (2), rust (2), js (2), scheme (1), haskell (1) |
-| control | defer | 9 | cpp (30), js (12), python (7), clojure (6), java (5), rust (4), go (3), scheme (1), llvm (1) |
-| control | trap | 11 | asm-amd64 (28), wasm (17), asm-arm64 (8), mlir (8), rust (7), cpp (5), llvm (5), asm-riscv64 (5), c (1), ocaml (1), js (1) |
-| memory | managed | 14 | go (130), js (76), clojure (64), ocaml (56), python (54), llvm (48), haskell (43), jvm (29), wasm (27), java (16), scheme (15), rust (9), cpp (2), mlir (1) |
-| memory | flat | 13 | asm-arm64 (1773), asm-riscv64 (812), asm-amd64 (311), haskell (121), mlir (113), llvm (89), cpp (67), rust (47), go (35), c (34), wasm (30), ocaml (6), js (1) |
+| control | defer | 9 | cpp (31), js (12), python (7), clojure (6), java (5), rust (4), go (3), scheme (1), llvm (1) |
+| control | trap | 11 | asm-amd64 (28), wasm (17), asm-arm64 (8), mlir (8), cpp (7), rust (7), llvm (5), asm-riscv64 (5), c (1), ocaml (1), js (1) |
+| memory | managed | 14 | go (130), js (76), clojure (64), ocaml (56), python (54), llvm (48), haskell (43), jvm (29), wasm (27), scheme (21), java (16), rust (9), cpp (2), mlir (1) |
+| memory | flat | 13 | asm-arm64 (1773), asm-riscv64 (812), asm-amd64 (311), haskell (121), mlir (113), llvm (89), cpp (70), rust (47), go (35), c (35), wasm (30), ocaml (6), js (1) |
 | memory | ownership | 1 | rust (15) |
 | memory | pointer-into-managed | 3 | haskell (11), go (2), wasm (2) |
 | memory | manual-in-managed | 2 | go (12), ocaml (10) |
-| memory | layout | 10 | asm-riscv64 (24), cpp (21), rust (21), asm-arm64 (21), asm-amd64 (15), mlir (13), c (11), go (9), llvm (8), wasm (3) |
+| memory | layout | 10 | asm-riscv64 (25), asm-arm64 (24), cpp (22), rust (21), asm-amd64 (21), mlir (13), c (11), go (9), llvm (8), wasm (3) |
 | memory | stack | 8 | asm-amd64 (30), cpp (15), asm-arm64 (10), c (9), llvm (9), mlir (6), asm-riscv64 (3), rust (2) |
 | memory | finalization | 2 | haskell (10), js (9) |
-| typing | dynamic | 12 | scheme (71), js (45), clojure (30), python (27), go (12), wasm (12), java (8), haskell (7), ocaml (6), cpp (3), rust (3), jvm (1) |
+| typing | dynamic | 12 | scheme (73), js (45), clojure (30), python (27), go (12), wasm (12), java (8), haskell (7), ocaml (6), cpp (3), rust (3), jvm (1) |
 | typing | nominal-erased | 6 | jvm (11), java (8), go (7), wasm (5), cpp (3), clojure (1) |
 | typing | structural | 2 | go (39), wasm (3) |
 | typing | layout-bearing | 2 | llvm (15940), mlir (900) |
@@ -547,7 +547,7 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | typing | type-classes | 1 | haskell (34) |
 | typing | templates | 1 | cpp (24) |
 | typing | traits | 1 | rust (7) |
-| typing | untyped | 8 | asm-amd64 (474), asm-arm64 (75), asm-riscv64 (65), llvm (21), c (5), cpp (1), rust (1), mlir (1) |
+| typing | untyped | 8 | asm-amd64 (474), asm-arm64 (75), asm-riscv64 (65), llvm (21), c (6), cpp (1), rust (1), mlir (1) |
 | typing | erased-gradual | 1 | js (54) |
 | dispatch | direct | 16 | go (30), llvm (19), cpp (17), rust (15), clojure (12), asm-amd64 (9), mlir (9), java (6), c (6), jvm (6), haskell (4), asm-arm64 (2), python (1), asm-riscv64 (1), wasm (1), js (1) |
 | dispatch | indirect | 18 | clojure (25), js (21), asm-amd64 (17), asm-arm64 (12), go (8), python (7), c (6), ocaml (6), rust (6), haskell (4), cpp (3), scheme (3), asm-riscv64 (3), llvm (2), wasm (2), mlir (2), java (1), jvm (1) |
@@ -560,36 +560,36 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | dispatch | method-table | 1 | ocaml (10) |
 | linking | late-bound | 7 | clojure (33), jvm (20), python (12), go (5), js (5), scheme (4), java (2) |
 | linking | closed-world | 2 | go (5), java (4) |
-| linking | symbols | 9 | asm-riscv64 (30), llvm (29), asm-arm64 (28), asm-amd64 (26), cpp (5), mlir (5), rust (4), c (3), haskell (3) |
+| linking | symbols | 9 | asm-riscv64 (31), llvm (29), asm-arm64 (29), asm-amd64 (27), cpp (5), mlir (5), rust (4), c (3), haskell (3) |
 | linking | phases | 3 | haskell (7), clojure (4), rust (1) |
 | linking | functors | 1 | ocaml (26) |
 | linking | lazy-modules | 1 | haskell (4) |
-| linking | executed-imports | 11 | ocaml (15), js (13), python (9), clojure (5), java (4), c (3), mlir (2), jvm (2), go (1), cpp (1), wasm (1) |
+| linking | executed-imports | 11 | ocaml (15), js (13), python (9), clojure (5), java (4), c (4), mlir (2), jvm (2), go (1), cpp (1), wasm (1) |
 | linking | instantiation | 2 | mlir (4), wasm (2) |
 | linking | run-time-code | 6 | js (10), clojure (8), ocaml (6), python (5), scheme (1), haskell (1) |
-| numerics | wrap | 17 | asm-arm64 (2958), asm-riscv64 (1068), asm-amd64 (522), go (334), llvm (173), mlir (142), haskell (121), rust (54), java (49), jvm (44), clojure (31), scheme (31), wasm (30), ocaml (28), c (24), cpp (23), js (7) |
+| numerics | wrap | 17 | asm-arm64 (2958), asm-riscv64 (1068), asm-amd64 (522), go (334), llvm (173), mlir (142), haskell (121), rust (54), java (49), jvm (44), clojure (31), scheme (31), wasm (30), ocaml (28), cpp (25), c (24), js (7) |
 | numerics | assume-no-overflow | 5 | llvm (36), c (14), cpp (13), mlir (13), rust (8) |
 | numerics | checked | 4 | scheme (28), clojure (16), java (15), rust (13) |
-| numerics | overflow-flag | 7 | asm-amd64 (597), asm-arm64 (431), mlir (10), haskell (9), llvm (6), rust (4), scheme (3) |
+| numerics | overflow-flag | 8 | asm-amd64 (597), asm-arm64 (431), mlir (10), haskell (9), llvm (6), rust (4), scheme (3), cpp (2) |
 | numerics | arbitrary-precision | 5 | scheme (46), js (18), python (15), clojure (7), haskell (1) |
 | numerics | rational | 2 | scheme (29), clojure (4) |
-| numerics | ieee | 18 | asm-arm64 (1385), asm-amd64 (545), asm-riscv64 (369), mlir (273), llvm (248), go (90), haskell (64), scheme (53), rust (36), jvm (36), c (34), java (31), wasm (28), cpp (26), ocaml (19), js (16), clojure (3), python (2) |
+| numerics | ieee | 18 | asm-arm64 (1385), asm-amd64 (545), asm-riscv64 (369), mlir (273), llvm (248), go (90), haskell (64), scheme (53), rust (36), jvm (36), c (35), java (31), wasm (28), cpp (26), ocaml (19), js (16), clojure (3), python (2) |
 | numerics | ieee-strict | 5 | asm-arm64 (1339), asm-riscv64 (251), asm-amd64 (207), llvm (59), mlir (12) |
 | numerics | complex | 6 | scheme (35), go (30), mlir (30), cpp (6), c (3), python (2) |
-| numerics | vector | 9 | asm-arm64 (5959), llvm (4915), asm-riscv64 (1899), asm-amd64 (1361), mlir (1014), wasm (256), rust (31), haskell (23), cpp (2) |
+| numerics | vector | 10 | asm-arm64 (5959), llvm (4915), asm-riscv64 (1899), asm-amd64 (1361), mlir (1014), wasm (256), rust (31), haskell (23), cpp (2), c (1) |
 | numerics | saturating | 2 | llvm (23), wasm (8) |
 | numerics | scalable-vector | 3 | asm-arm64 (3280), asm-riscv64 (759), llvm (53) |
 | strings | utf-16 | 5 | js (14), scheme (6), clojure (4), java (2), jvm (1) |
 | strings | utf-8 | 3 | go (22), scheme (6), rust (1) |
 | strings | code-points | 2 | scheme (13), python (11) |
-| strings | bytes | 10 | ocaml (30), asm-riscv64 (22), asm-arm64 (19), asm-amd64 (14), python (6), cpp (3), haskell (3), scheme (2), c (1), llvm (1) |
+| strings | bytes | 10 | ocaml (30), asm-riscv64 (23), asm-arm64 (22), asm-amd64 (20), python (6), cpp (3), haskell (3), scheme (2), c (1), llvm (1) |
 | strings | char-list | 1 | haskell (1) |
 | concurrency | go-mm | 1 | go (28) |
 | concurrency | jmm | 3 | clojure (13), java (2), jvm (2) |
 | concurrency | c11 | 11 | wasm (67), mlir (53), llvm (36), haskell (34), c (6), cpp (6), ocaml (5), js (3), rust (2), asm-riscv64 (2), clojure (1) |
 | concurrency | stm | 3 | haskell (21), clojure (8), asm-amd64 (4) |
 | concurrency | single-thread | 1 | js (5) |
-| concurrency | event-loop | 1 | js (6) |
+| concurrency | event-loop | 1 | js (7) |
 | concurrency | ocaml5 | 1 | ocaml (14) |
 | concurrency | x86-tso | 1 | asm-amd64 (57) |
 | concurrency | arm64-mca | 1 | asm-arm64 (516) |
@@ -598,11 +598,11 @@ Candidates no head lowers to: `bound/lift`, `bound/lower`, `type/handle`.
 | undefined | defined-or-trap | 4 | go (216), wasm (20), rust (7), java (4) |
 | undefined | modelled-bits | 1 | asm-amd64 (173) |
 | undefined | defined-result | 2 | asm-riscv64 (8), asm-arm64 (4) |
-| state | value | 18 | asm-amd64 (466), mlir (346), haskell (173), asm-riscv64 (131), rust (112), go (97), asm-arm64 (87), llvm (73), clojure (70), jvm (70), ocaml (62), python (46), scheme (31), cpp (26), js (26), java (22), wasm (17), c (16) |
-| state | place-read | 18 | asm-arm64 (715), asm-riscv64 (314), asm-amd64 (229), haskell (127), js (49), ocaml (40), wasm (39), mlir (37), go (34), rust (32), python (28), cpp (21), c (19), scheme (18), llvm (15), clojure (12), jvm (11), java (9) |
-| state | place-write | 18 | asm-arm64 (448), asm-riscv64 (222), asm-amd64 (205), haskell (68), js (64), go (43), python (43), mlir (41), clojure (33), wasm (28), scheme (27), ocaml (25), rust (21), c (13), llvm (13), cpp (12), jvm (11), java (10) |
+| state | value | 18 | asm-amd64 (473), mlir (346), haskell (173), asm-riscv64 (133), rust (112), go (97), asm-arm64 (91), llvm (73), clojure (70), jvm (70), ocaml (62), python (46), scheme (33), cpp (26), js (26), java (22), wasm (17), c (16) |
+| state | place-read | 18 | asm-arm64 (715), asm-riscv64 (314), asm-amd64 (229), haskell (127), js (49), ocaml (40), wasm (39), mlir (37), go (34), rust (32), python (28), cpp (22), scheme (21), c (19), llvm (15), clojure (12), jvm (11), java (9) |
+| state | place-write | 18 | asm-arm64 (448), asm-riscv64 (222), asm-amd64 (205), haskell (68), js (64), go (43), python (43), mlir (41), scheme (35), clojure (33), wasm (28), ocaml (25), rust (21), c (13), cpp (13), llvm (13), jvm (11), java (10) |
 | state | place-rmw | 13 | asm-arm64 (523), asm-riscv64 (268), asm-amd64 (50), haskell (35), llvm (31), mlir (30), clojure (11), cpp (8), ocaml (6), c (5), rust (2), js (2), python (1) |
-| state | io | 10 | scheme (102), asm-amd64 (20), llvm (16), python (5), clojure (4), asm-arm64 (4), go (3), haskell (3), mlir (3), asm-riscv64 (1) |
+| state | io | 10 | scheme (104), asm-amd64 (20), llvm (16), python (5), clojure (4), asm-arm64 (4), go (3), haskell (3), mlir (3), asm-riscv64 (1) |
 | state | token | 1 | haskell (34) |
 
 Values no head touches: concurrency global-lock, undefined no-ub.
