@@ -359,6 +359,9 @@ every floating operation (§12.4).
 | a value the other side cannot hold: OCaml's 63 bits, JavaScript's 2^53, a NaN's payload | stops: "no Number of js's holds it exactly" and kin | §53.2 | bin/core-kernel bound-sample | batch 12-22 |
 | types without a form: an option of an option in JavaScript and Python; Haskell's lists of chars and tuples of more than 4; a handle inside a function's type | refused when the program is checked | §36.19, §53.2 | test/core/bound/bdiff | batch 12-22 |
 | a cycle through two languages' own handles | other: never collected | §36.4 | test/core/bound/duo.expect | batch 12-22 |
+| C++ and Rust in one program, each needing its own runtime (exceptions, the library) | refused at the link: it takes one runtime, and each has its own exception protocol under the same names. One of the two without its runtime links | §13, §34 | none | built as recommended by main 12-25, not ruled |
+| an assembly file beside C, C++ or Rust units | no road that joins them; the whole executable as machine code is one | §47 | none | built as recommended by main 12-25, not ruled |
+| a Rust module that unwinds, by the composed road (`bin/llvmi`) | refused: "llvmi links C++'s runtime alone"; the direct road takes it | §13 | none | built as recommended by main 12-25, not ruled |
 
 ## 17. What the reading found
 

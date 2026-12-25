@@ -3571,6 +3571,43 @@ to its target as the call's own id does (fn-target), so both texts agree. An ali
   `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
   `call-ptr2.ll` (srand's, equal before and now), and param-width-1224's r8 and `call-ptr3.ll`. Each `.out` is lli 23.1.5's on the module without its target lines.
 
+**A call between two shapes of one aggregate** (mixed-ordinary-1225; built as recommended by main, 2026-12-25, not ruled by the
+user). A struct of at most 16 bytes goes in registers (x86-64's psABI, §3.2.3), and the crops write that in three ways: C's
+builder passes one argument, its bytes; clang's IR the registers' parts one by one (`struct {float x, y, z}` is `<2 x float>, float`,
+musl's `div_t` an `i64`); rustc's IR one value of two parts (`{ double, float }`, 16 bytes). ci's call pairs arguments with
+parameters by position, so `std::div(-17, 5)` of a C++ program reached musl's `div` with its arguments moved by one (the hidden
+address of the result) and stopped at a division by zero, and a C function given Rust's struct of floats printed `1 4 -0` for `6 4 -3`,
+without a word.
+- **Now** the link compares them. A unit records the shape of a function that takes or gives back such an aggregate (a fragment's
+  `:abis`, a definition's `:abi`: `abi-of` in arbace.c.build and in arbace.kernel.llvm.emit; the letters are arbace.c.bridge's);
+  the other side's is read off its nodes. Where the definition the link takes has another shape than the call, the call goes to a
+  small function between them (`NAME$abiN`, `bridged`), which lays the arguments out by eightbytes and reads them as the
+  definition takes them, the result likewise. Both roads link through link-text, so ci, the evaluator and the native back end have
+  it alike.
+- **A result of more than 16 bytes** goes to an address the caller gives. C's builder reads it at the address the call gives back;
+  IR's function (`sret`) is void and gives none, so a C unit that called such a C++ function stopped at address 0. The function
+  between gives the address back. The address is a parameter of IR's function and none of C's, so a call's integer widths are
+  paired after it (`fn-sig`): before, a C++ call `c_g(-3)` of a C function with such a result gave it 4294967293.
+- **A small result that C's builder gives at an address and clang's IR in a register** (a struct of one `long double`, of one `int`
+  aligned to 16, a union of a vector and four floats): the function between lends the definition an address in its own frame and
+  gives back what the register would hold, by name and through a pointer. Before, the first argument was read as the address.
+- **Where the shapes agree nothing is written:** the program's text is the one it had.
+- **A pair no register reconciles** (a double for a struct of two longs, an x87 value, a variable argument list) is refused by name:
+  `ci link: NAME is called as (...) -> ... and defined as (...) -> ...`. A pair of scalars alone is left as it was (above).
+- **A call through a pointer** names no function. Its unit records its shape (a `:convs` entry `[nil :site SHAPE]`, its pointer written
+  `(cv ?yN X)` in the fragment, which the link drops): C's builder where the type has such an aggregate, and in a unit lowered from
+  LLVM IR every one with a prototype, whose scalars may be an aggregate's registers; the direct emitter every one that is not
+  variadic. Where the program takes the address of a function another unit defines in another shape of the same registers, the
+  pointer is asked at the call: `abi$pickN` answers the function between for that address and any other address itself, so a
+  callback with a small struct by value works between C and C++ or Rust in either direction, and pointers stay equal.
+- **Left as it is:** a call through a pointer whose registers are not the function's (undefined in C too), a type without a
+  prototype or variadic, a pointer called inside a library's own units (musl's take no such aggregate), and
+  `build-program-direct`, the builder's twin that links C's units alone.
+- **Rows**, in `test/c/call-types/`: shape-div (the C++ program alone), shape-cx (our C units and clang's C++), shape-rs (our C units
+  and rustc's), shape-ir (clang's and rustc's), shape-ptr, shape-prs and shape-pir (callbacks both
+  ways: our C with clang's C++ and with rustc's Rust, clang's C with rustc's), shape-mem (the widths after a result's address),
+  shape-lent (the small results at an address), shape-no (the refusal). `CI_SHAPES_MUTANT=apart` leaves each call as it stood; shape-mem fails without `fn-sig`'s address.
+
 **`-ftrapv`** (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main; before it a named limit, crops-silent-2-1223's
 review): gcc's code ends the program by `abort` (status 134, no message: libgcc's `__addvsi3` and its kin) where a signed `int`,
 `long`, `long long` or `__int128` `+`, `-`, `*` or unary `-` overflows, `++`, `--` and the compound assignments included, at the
