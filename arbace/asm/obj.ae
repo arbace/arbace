@@ -91,6 +91,7 @@
    :tmp (volatile! 0)
    :ltmp (volatile! -1)                   ; RV5: MCContext's "tmp" temporary symbols' numbers (:llvm-temp-names)
    :relax-steps (volatile! 0)             ; MCAssembler's RelaxationSteps statistic (llvm-mc --stats; x86-print)
+   :again (volatile! #{})                 ; asm-ordinary-1225: the symbols assigned again after a use
    :syms (volatile! {})                   ; assignments for the matcher (name -> expression)
    :files (java.util.ArrayList.) :sec-names (java.util.HashMap.)
    :frames (java.util.ArrayList.) :frame (volatile! nil)
@@ -101,7 +102,7 @@
    ;; AX11: the conditionals' stack ({:parent IGNORE :met :ignore :else}), the macros (name -> {:params :body :count}) and their
    ;; instantiations, the DWARF line table's files (number -> [DIR-INDEX NAME]) and directories, a .loc seen; AX12: the current
    ;; .loc (MCContext's CurrentDwarfLoc) and the line entries by section, in the order of each section's first (MCLineSection)
-   :conds (volatile! []) :macros (java.util.HashMap.) :macro-n (volatile! 0) :depth (volatile! 0)
+   :conds (volatile! []) :macros (java.util.HashMap.) :macro-n (volatile! 0) :alt (volatile! false) :local-n (volatile! 0) :depth (volatile! 0)
    ;; review 1111 (1): the instantiations being run, outermost first ({:buf TEXT :at PLACE}: AsmParser's ActiveMacros, each
    ;; expansion's text its `<instantiation>` buffer and the invoking item's place), and the parse over (AsmParser::Run's end: an
    ;; error after it, at the layout, has no instantiation notes)
@@ -325,9 +326,13 @@
 (defn local-name [ctx n ^long k] (str ".Lloc" n "\u0000" k))
 
 (defn resolve-expr
-  "The expression with `.` a temporary label at the current position and `1f`/`1b` their labels' symbols."
+  "The expression with `.` a temporary label at the current position and `1f`/`1b` their labels' symbols; a symbol assigned
+  again after a use, its value of now (asm-ordinary-1225: what stands before the second assignment keeps the first, as in gas
+  and llvm-mc's MCContext::cloneSymbol: `.set p, f; call p; .set p, g; call p` calls f, then g)."
   [ctx e]
   (cond
+    (and (seq @(:again ctx)) (or (symbol? e) (and (seq? e) (= 'sym (first e)))) (@(:again ctx) (sym-name e))) (get @(:syms ctx) (sym-name e))
+    (and (seq? e) (= 'at (first e)) (or (symbol? (second e)) (seq? (second e)))) (list* 'at (resolve-expr ctx (second e)) (nnext e))
     (and (seq? e) (= 'asm/dot (first e))) (let [n (tmp! ctx)] (label! ctx n) (symbol n))
     ;; COFF's names with `@` (x86-objs): a symbol's reference
     (and (seq? e) (= 'at (first e)) (= 3 (count e)) (:at-name? *fmt*) ((:at-name? *fmt*) (nth e 2)))
@@ -335,10 +340,70 @@
     (and (seq? e) (= 'local (first e)))
     (let [[_ n d] e k (long (or (.get ^java.util.HashMap (:locals ctx) n) 0))]
       (let [nm (local-name ctx n (if (= d :f) (inc k) k))] (llvm-temp! ctx nm true) (symbol nm)))
+    (and (seq? e) (symbol? (first e))) (apply list (first e) (map #(resolve-expr ctx %) (rest e)))
     (seq? e) (apply list (map #(resolve-expr ctx %) e))
     (vector? e) (mapv #(resolve-expr ctx %) e)
     (map? e) (into {} (map (fn [[k v]] [k (resolve-expr ctx v)]) e))
     :else e))
+
+;; asm-ordinary-1225: a symbol assigned a constant stands for it from where it is read (AsmParser::parsePrimaryExpr, "substitute it now
+;; to preserve semantics in the face of reassignment"; gas's symbol_clone_if_forward_ref). Beside a label it had been looked up at the
+;; layout: each of `.set i, 0; .quad t+8*i; .set i, 1; .quad t+8*i` had the last i.
+(defn subst-consts [ctx e]
+  (let [syms @(:syms ctx)]
+    ((fn walk [e]
+       (let [s (cond (symbol? e) (name e) (and (seq? e) (= 'sym (first e))) (str (second e)))]
+         (cond s (let [v (get syms s)] (if (integer? v) v e))
+               (and (seq? e) (= 'at (first e))) e
+               (seq? e) (apply list (first e) (map walk (rest e)))
+               :else e)))
+     e)))
+
+(defn expr-now "resolve-expr, the constants of now in it." [ctx e] (subst-consts ctx (resolve-expr ctx e)))
+
+(declare code-section? unquote-arg)
+
+;; asm-ordinary-1225
+(defn- absolute
+  "The expression's value now, before the layout, or nil: a constant, or one of labels whose distances are known already
+  (`.if .-start == 8`, `.rept (b-a)/2`), one section's with only data and fills of a constant size between them
+  (MCExpr's AttemptToFoldSymbolOffsetDifference). RISC-V's has its own (:fold): its linker may shorten what stands between."
+  [ctx e]
+  (let [syms @(:syms ctx)]
+    (or (const-value e syms)
+        (when-let [f (:fold *arch*)]
+          (const-value ((fn walk [e] (if (seq? e) (or (f ctx e) (apply list (first e) (map walk (rest e)))) e)) e) syms))
+        (when (nil? *fmt*)
+          (let [labels (java.util.HashMap.) known? (volatile! true)
+                walk (fn walk [e seen]
+                       (cond (or (symbol? e) (and (seq? e) (= 'sym (first e))))
+                             (let [n (if (symbol? e) (name e) (str (second e))) v (get syms n)]
+                               (cond (seen n) (vreset! known? false)
+                                     (some? v) (walk v (conj seen n))
+                                     :else (let [s (.get ^java.util.LinkedHashMap (:symbols ctx) (canon-name ctx n))]
+                                             (if (and s (:chunk @s)) (.put labels n s) (vreset! known? false)))))
+                             (seq? e) (doseq [x (rest e)] (walk x seen))))
+                _ (walk e #{})
+                chunks (set (map (fn [s] (:chunk @s)) (vals labels)))]
+            (when (and @known? (seq chunks) (apply = (map (fn [c] [(:sec @c) (:sub @c 0)]) chunks)))
+              (let [c0 (first chunks)
+                    sec (nth (:sections ctx) (:sec @c0))
+                    ^java.util.TreeMap subs (:subs @sec)
+                    ^java.util.ArrayList cs (if (= (long (:sub @c0 0)) (cur-sub sec)) (:chunks @sec) (.get subs (long (:sub @c0 0))))
+                    ks (map (fn [c] (long (:order @c))) chunks) lo (long (apply min ks)) hi (long (apply max ks))
+                    size (fn [c] (let [m @c]
+                                   (case (:kind m)
+                                     :data (long (.size ^java.util.ArrayList (:bytes m)))
+                                     :fill (let [k (const-value (:count m) syms)] (when (and k (not (neg? (long k)))) (* (long k) (long (:vsize m)))))
+                                     nil)))
+                    at (loop [k lo pos 0 out {}]
+                         (cond (= k hi) (assoc out k pos)
+                               :else (when-let [z (size (.get cs k))] (recur (inc k) (+ pos (long z)) (assoc out k pos)))))]
+                (when (and at (not (and (:cfi-relax *arch*) (code-section? sec))))
+                  (let [value (fn [base] (const-value e (into syms (for [[n s] labels] [n (+ (long base) (long (at (long (:order @(:chunk @s))))) (long (:off @s)))]))))
+                        a (value 0)]
+                    ;; (a distance does not change with the place of the first)
+                    (when (and a (= a (value 4096) (value 1048583))) a))))))))))
 
 (defn- uses-sym?
   "Whether the expression `e` names the symbol `n`, directly or through a variable's value (MCExpr's isSymbolUsedInExpression, for
@@ -372,10 +437,9 @@
     (if-let [v (const-value e2 @(:syms ctx))] v e2)))
 
 (defn visit-syms!
-  "Registers the symbols an expression names, left to right (MCStreamer::visitUsedExpr)."
+  "Registers the symbols an expression names, left to right (MCStreamer::visitUsedExpr), each marked as used (:ref)."
   [ctx e]
-  (cond (symbol? e) (register! ctx (name e))
-        (and (seq? e) (= 'sym (first e))) (register! ctx (str (second e)))
+  (cond (or (symbol? e) (and (seq? e) (= 'sym (first e)))) (let [n (sym-name e)] (register! ctx n) (swap! (symbol! ctx n) assoc :ref true))
         (and (seq? e) (= 'at (first e))) (visit-syms! ctx (second e))
         (seq? e) (doseq [a (rest e)] (visit-syms! ctx a))
         :else nil))
@@ -496,7 +560,7 @@
   ;; (the arch's :mc-line-order, RISC-V's: RISCVELFStreamer::emitValueImpl's mapping symbol, MCStreamer::emitValueImpl's used
   ;; symbols, then MCObjectStreamer's line entry, the symbol table's order)
   (if (:mc-line-order *arch*) (data-only! ctx) (data! ctx))
-  (let [e (resolve-expr ctx e)
+  (let [e (expr-now ctx e)
         _ (visit-syms! ctx e)
         _ (when (:mc-line-order *arch*) (line-entry! ctx))
         c (const-value e @(:syms ctx))]
@@ -506,6 +570,54 @@
       (let [ch (cur-data! ctx) ^java.util.ArrayList b (:bytes @ch)]
         (.add ^java.util.ArrayList (:fixups @ch) (with-pos ctx [(.size b) size e nil false 0]))
         (dotimes [_ size] (.add b 0))))))
+
+;; asm-ordinary-1225: `.float`, `.single` and `.double` (AsmParser's parseDirectiveRealValue: a literal, one sign, inf, infinity or
+;; nan in either case) and `.octa` (parseDirectiveOctaValue), refused by name until then. A decimal is rounded to the nearest, a half to
+;; even, as llvm-mc's and IEEE 754's (GNU as 2.45.1 is one off at some halves, `.double 9007199254740993`), a NaN all ones, as both.
+(defn- real-bits
+  "The bits, as a long, of a real directive's argument `a`, a `size`-byte IEEE number."
+  ^long [a ^long size]
+  (let [bad (fn [] (fail "invalid floating point literal"))
+        single? (= 4 size)
+        [neg x] (cond (and (integer? a) (neg? a)) [true (- (bigint a))]
+                      (and (seq? a) (= 2 (count a)) (= '- (first a))) [true (second a)]
+                      (and (seq? a) (= 2 (count a)) (= '+ (first a))) [false (second a)]
+                      :else [false a])
+        text (cond (and (integer? x) (not (neg? x))) (str x)
+                   (and (seq? x) (= 'float (first x))) (str (second x))
+                   (symbol? x) (str/lower-case (name x))
+                   :else (bad))
+        bits (long (case text
+                     ("inf" "infinity") (if single? 0x7f800000 0x7ff0000000000000)
+                     "nan" (if single? 0x7fffffff 0x7fffffffffffffff)
+                     (let [text (str/replace text #"^0[rRfFdDeE]" "")
+                           ;; (GNU as's prefix with nothing after it is 0; a sign after a prefix is the number's)
+                           [_ sg d] (re-matches #"([+-]?)(.*)" text)
+                           d (cond (and (= "" d) (not= "" text)) (bad)
+                                   (= "" d) "0"
+                                   (re-matches #"0[xX](?:[0-9a-fA-F]+\.?[0-9a-fA-F]*|\.[0-9a-fA-F]+)[pP][+-]?[0-9]+" d) d
+                                   (re-matches #"(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?" d) d
+                                   ;; an exponent with no digits is none, as both take it
+                                   :else (if-let [[_ m] (re-matches #"([0-9]+\.?[0-9]*|\.[0-9]+)[eE][+-]?" d)] m (bad)))
+                           v (str (when (= "-" sg) "-") d)]
+                       (if single?
+                         (bit-and 0xffffffff (long (Float/floatToRawIntBits (Float/parseFloat v))))
+                         (Double/doubleToRawLongBits (Double/parseDouble v))))))]
+    (if neg (bit-xor bits (if single? 0x80000000 Long/MIN_VALUE)) bits)))
+
+(defn- real! [ctx args ^long size]
+  (doseq [a args]
+    (let [b (real-bits a size)]
+      (data! ctx) (bytes! ctx (for [i (range size)] (bit-shift-right b (* 8 (long i))))))))
+
+(defn- octa!
+  "`.octa`'s argument: an integer of 128 bits, signed or not (llvm-mc takes no sign, GNU as does)."
+  [ctx a]
+  (when-not (integer? a) (fail "unknown token in expression"))
+  (let [b (biginteger a)]
+    (when-not (if (neg? (.signum b)) (<= (.bitLength b) 127) (<= (.bitLength b) 128)) (fail "out of range literal value"))
+    (data! ctx)
+    (bytes! ctx (for [i (range 16)] (bit-and 0xff (.intValue (.shiftRight b (int (* 8 (long i))))))))))
 
 (defn align! [ctx ^long a fill ^long fsize max nops?]
   (let [sec (cur-sec ctx)]
@@ -517,14 +629,14 @@
 ;; emitFill: a fill fragment of its own (MCFillFragment), its count evaluated at the layout
 (defn fill! [ctx n ^long vsize v & [no-mapping?]]
   (when-not no-mapping? (data-only! ctx))
-  (let [n (resolve-expr ctx n)]
+  (let [n (expr-now ctx n)]
     (visit-syms! ctx n)
     (add-chunk! (cur-sec ctx) (new-chunk :fill {:count n :vsize vsize :value (long v) :size 0 :pos @(:pos ctx)}))))
 
 ;; emitValueToOffset (.org, ARS47 (a)): an org fragment (MCOrgFragment), its size the target's offset less its own at the layout,
 ;; its bytes the fill value's
 (defn org! [ctx target v]
-  (let [target (resolve-expr ctx target)]
+  (let [target (expr-now ctx target)]
     (visit-syms! ctx target)
     (add-chunk! (cur-sec ctx) (new-chunk :org {:target target :value (long v) :size 0 :pos @(:pos ctx)}))))
 
@@ -606,6 +718,18 @@
 (defn sleb [^long v] (loop [v v out []] (let [b (bit-and v 0x7f) v (bit-shift-right v 7)
                                                done (or (and (zero? v) (zero? (bit-and b 0x40))) (and (= v -1) (pos? (bit-and b 0x40))))]
                                            (if done (conj out b) (recur v (conj out (bit-or b 0x80)))))))
+
+(defn leb-bytes
+  "encodeULEB128/encodeSLEB128 of V (KIND :uleb or :sleb) padded to PAD bytes at least."
+  [kind ^long v ^long pad]
+  (loop [v v n 1 out []]
+    (let [b (bit-and v 0x7f)
+          v2 (if (= kind :uleb) (unsigned-bit-shift-right v 7) (bit-shift-right v 7))
+          more (if (= kind :uleb) (not (zero? v2)) (not (or (and (zero? v2) (zero? (bit-and b 0x40))) (and (= v2 -1) (pos? (bit-and b 0x40))))))]
+      (if (or more (< n pad))
+        (recur v2 (inc n) (conj out (bit-or b 0x80)))
+        ;; (past the value's own bytes the padding: 0x80, or 0xff for a negative signed one, the last 0x00 or 0x7f)
+        (conj out b)))))
 
 (defn enc-size ^long [^long enc] (case (bit-and enc 0x0f) (0 8) 8 (2 10) 2 (3 11) 4 (4 12) 8 (fail "unknown encoding")))
 
@@ -970,13 +1094,13 @@
     ;; `.8byte`)
     (directive! ctx (cons (symbol "asm" (str/replace (second f) #"^\." "")) (nnext f)))
   (let [h (name (first f)) args (rest f)
-        cv (fn [e] (let [e (resolve-expr ctx e)] (or (const-value e @(:syms ctx)) (unsupported :expression (str "." h " " (pr-str e))))))
+        cv (fn [e] (let [e (resolve-expr ctx e)] (or (absolute ctx e) (unsupported :expression (str "." h " " (pr-str e))))))
         ;; the format's directives first (DarwinAsmParser's, COFFAsmParser's; x86-objs: COFF's .reloc names), then the arch's,
         ;; then the generic ones
         own (if-let [d (:directive *fmt*)] (d ctx h args) :unhandled)
         own (if (= own :unhandled) (if-let [d (:directive *arch*)] (d ctx h args) :unhandled) own)
         ;; RV9: a subsection's number (MCStreamer::switchSection's evaluateAsAbsolute and its range), with the arch's :subsections
-        subn (fn [e] (let [e (resolve-expr ctx e) v (const-value e @(:syms ctx))]
+        subn (fn [e] (let [e (resolve-expr ctx e) v (absolute ctx e)]
                        (when-not v (fail "cannot evaluate subsection number" e))
                        (when-not (<= 0 (long v) 2147483647) (fail (str "subsection number " v " is not within [0,2147483647]") e))
                        (long v)))
@@ -987,7 +1111,7 @@
       "data" (binding [*subsection* (sub-of args)] (section! ctx ".data" elf/SHT_PROGBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false))
       "bss" (binding [*subsection* (sub-of args)] (section! ctx ".bss" elf/SHT_NOBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false))
       ;; RV9: ELFAsmParser's parseDirectiveSubsection, the current section's subsection N (0 when none is given)
-      "subsection" (if (:subsections *arch*)
+      "subsection" (if (and (:subsections *arch*) (nil? *fmt*))
                      (switch! ctx (cur-sec ctx) (if (seq args) (subn (first args)) 0))
                      (unsupported :directive ".subsection"))
       ("section" "pushsection")
@@ -1048,11 +1172,25 @@
                  ;; (MCELFStreamer::emitSymbolAttribute's MCSA_ELF_TypeIndFunction: markGnuAbi, 613's F4)
                  (when (= 10 (long ty)) (vreset! (:gnu-abi ctx) true))
                  (register! ctx n) (swap! (symbol! ctx n) update :type #(combine-type % ty))))
-      "size" (let [[s e] args] (swap! (symbol! ctx (sym-name s)) assoc :size-expr (resolve-expr ctx e)))
+      "size" (let [[s e] args] (swap! (symbol! ctx (sym-name s)) assoc :size-expr (value-now ctx (expr-now ctx e))))
       ("byte") (doseq [e args] (emit-value! ctx e 1))
       ("short" "value" "2byte" "word" "hword") (doseq [e args] (emit-value! ctx e 2))
       ("long" "int" "4byte") (doseq [e args] (emit-value! ctx e 4))
       ("quad" "8byte") (doseq [e args] (emit-value! ctx e 8))
+      ("float" "single") (real! ctx args 4)
+      "double" (real! ctx args 8)
+      "octa" (doseq [a args] (octa! ctx a))
+      ;; asm-ordinary-1225: a constant's bytes, or a chunk whose size the layout finds (gcc's exception tables)
+      ("uleb128" "sleb128")
+      (let [k (if (= h "uleb128") :uleb :sleb)]
+        (doseq [e args]
+          (let [e (expr-now ctx e) _ (visit-syms! ctx e) c (const-value e @(:syms ctx))]
+            (if c
+              (do (data! ctx) (bytes! ctx (leb-bytes k (unchecked-long c) 1)))
+              (add-chunk! (cur-sec ctx) (new-chunk :leb {:leb k :e e :pos @(:pos ctx) :bytes [0]}))))))
+      ;; asm-ordinary-1225: the alternate macro syntax, in force where a macro is used (expand-body, alt-args)
+      ("altmacro" "noaltmacro") (do (when (seq args) (fail (str "unexpected token in '." h "' directive")))
+                                    (vreset! (:alt ctx) (= h "altmacro")) nil)
       "ascii" (doseq [s args] (data! ctx) (bytes! ctx (string-bytes s)))
       ("asciz" "string") (doseq [s args] (data! ctx) (bytes! ctx (concat (string-bytes s) [0])))
       ("zero" "skip" "space") (let [[n v] args] (fill! ctx n 1 (if v (cv v) 0)))
@@ -1113,9 +1251,14 @@
         (when (uses-sym? ctx e n) (fail (str "cyclic dependency detected for symbol '" n "'")))
         (when (or (:equiv @sym) (and (= "equiv" h) (or (:chunk @sym) (some? (:var @sym))))) (fail (str "redefinition of '" n "'")))
         (when (:chunk @sym) (fail "redefinition of a label"))
-        (visit-syms! ctx e0)
-        (register! ctx n)
-        (swap! sym assoc :var e :var-pos @(:pos ctx) :equiv (= "equiv" h))
+        ;; asm-ordinary-1225: assigned again, the symbol takes the table's last place; used before, it keeps its first value for
+        ;; what is written already (:var), the table's is the last (:var-last), and resolve-expr gives the one of now
+        (when (some? (:var @sym))
+          (let [^java.util.ArrayList o (:order ctx) c (canon-name ctx n)] (.remove o ^Object c) (.add o c)))
+        (let [used (:ref @sym)] (visit-syms! ctx e0) (register! ctx n) (when-not used (swap! sym dissoc :ref)))
+        (if (and (some? (:var @sym)) (:ref @sym))
+          (do (vswap! (:again ctx) conj n) (swap! sym assoc :var-last e :var-pos @(:pos ctx)))
+          (swap! sym assoc :var e :var-pos @(:pos ctx) :equiv (= "equiv" h)))
         (vswap! (:syms ctx) assoc n e))
       "file" (cond (and (= 1 (count args)) (string? (first args)))
                    (.add ^java.util.ArrayList (:files ctx) [(first args) (.size ^java.util.ArrayList (:order ctx))])
@@ -1157,6 +1300,11 @@
             (vreset! (:addrsig ctx) true)
             (let [n (sym-name (first args))] (symbol! ctx n) (.add ^java.util.ArrayList (:addrsig-syms ctx) n)))
           nil)
+      ;; asm-ordinary-1225: a program's own words, printed as both assemblers print them
+      "print" (println (unquote-arg (str/trim (str (first args)))))
+      "warning" (binding [*out* *err*] (println (str "warning: " (or (first args) ".warning directive invoked in source file"))))
+      "error" (fail (str (or (first args) ".error directive invoked in source file")))
+      "err" (fail ".err encountered")
       "loc" (loc! ctx (let [a (first args)] (if (vector? a) a (vec args))))
       "cfi_sections" (when-not (= ['.eh_frame] (vec args)) (unsupported :cfi (str ".cfi_sections " (pr-str args))))
       (if (.startsWith h "cfi_")
@@ -1171,6 +1319,7 @@
     (case (:kind m)
       :data (.size ^java.util.ArrayList (:bytes m))
       :relax (count (:bytes (:enc m)))
+      :leb (count (:bytes m))
       (:align :fill :nops :org :boundary :prefalign) (long (:size m 0)))))
 
 (defn relax-align! [c ^long offset]
@@ -1278,6 +1427,20 @@
                    (and (nil? (:add v)) (nil? (:sub v))))]
     [val resolved v])))
 
+(defn leb-place
+  "The value of the :leb chunk C's expression at this layout, a constant or the distance of two places of one section; nil for any other."
+  [ctx c]
+  (let [v (binding [*in-set* false] (value ctx (:e @c) 0)) a (:add v) b (:sub v)
+        oa (when a (sym-offset ctx a 0)) ob (when b (sym-offset ctx b 0))]
+    (cond (:spec v) nil
+          (not (or a b)) (long (:c v))
+          (and oa ob (not= :abs (first oa)) (= (first oa) (first ob))) (+ (long (:c v)) (- (long (second oa)) (long (second ob)))))))
+
+(defn relax-leb!
+  "MCAssembler::relaxLEB: the bytes of the value at this layout, never fewer than before (so that the layout ends)."
+  [ctx c]
+  (swap! c assoc :bytes (leb-bytes (:leb @c) (or (leb-place ctx c) 0) (count (:bytes @c)))))
+
 (defn layout-section!
   "MCAssembler::layoutSection: each chunk's offset, the alignments' padding at it."
   [ctx sec]
@@ -1304,6 +1467,7 @@
                 :prefalign (relax-prefalign! ctx cs c o)
                 :fill (relax-fill! ctx c)
                 :org (relax-org! ctx c o)
+                :leb (relax-leb! ctx c)
                 nil)
               (recur (+ o (chunk-size c)) (inc i)))))
         (if (and @changed (< iters (+ 2 (.size cs))))
@@ -1339,7 +1503,9 @@
                            (if moved (recur (inc i) n i (max mx (long iters))) (recur (inc i) fs res (max mx (long iters)))))
                          [res mx]))]
         (vswap! (:relax-steps ctx) + (long mx))
-        (when (and (pos? (long res)) (< passes (+ 2 n))) (recur (long res) (inc passes)))))))
+        (when (and (pos? (long res)) (< passes (+ 2 n))) (recur (long res) (inc passes))))))
+  (doseq [sec (:sections ctx) c (:chunks @sec) :let [m @c] :when (and (= :leb (:kind m)) (nil? (leb-place ctx c)))]
+    (report! ctx (:pos m) (str "." (name (:leb m)) "128 expression is not absolute") (:e m))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the relocations (X86ELFObjectWriter::getRelocType, ELFObjectWriter::recordRelocation); REX2's fixups give the CODE_4
@@ -1486,6 +1652,7 @@
       (case (:kind m)
         :data (doseq [b (:bytes m)] (.write o (int b)))
         :relax (doseq [b (:final m)] (.write o (int b)))
+        :leb (doseq [b (:bytes m)] (.write o (int b)))
         :nops (let [mx (long ((:nops-max *arch*) (:mode m))) ctl (long (:ctl m)) ctl (if (pos? ctl) (min ctl mx) mx)]
                 (loop [n (long (:size m))] (when (pos? n) (let [k (min n ctl)] (doseq [b ((:nops *arch*) k (:mode m))] (.write o (int b))) (recur (- n k))))))
         :fill (let [n (quot (long (:size m)) (long (:vsize m)))]
@@ -1567,7 +1734,7 @@
   "The condition of the conditional directive `h` with `args`."
   [ctx ^String h args]
   (let [cv (fn [e] (let [e (resolve-expr ctx e)]
-                     (long (or (const-value e @(:syms ctx)) (unsupported :expression (str "." h " " (pr-str e)))))))
+                     (long (or (absolute ctx e) (unsupported :expression (str "." h " " (pr-str e)))))))
         ;; ifdef: the symbol is known and not undefined (a label, a section, an assignment)
         defined (fn [s] (let [a (.get ^java.util.LinkedHashMap (:symbols ctx) (canon-name ctx (sym-name s)))]
                           (boolean (when a (let [m @a] (or (:chunk m) (:var m) (some? (:section-sym m))))))))
@@ -1634,8 +1801,9 @@
 (defn expand-body
   "expandMacro at a GNU target (not Darwin): a backslash and NAME a parameter's argument (a NAME no parameter has is kept),
   backslash-at the instantiations so far (`at`, nil when not enabled), backslash-plus the macro's own count, backslash-()
-  nothing."
-  ^String [^String body params ^java.util.Map vals at ^long count & [darwin]]
+  nothing. With `alt` (.altmacro) a parameter's name is its argument with no backslash too, a name's whole word, an `&` beside
+  it dropped, as GNU as (llvm-mc 23 the same but for the `&`)."
+  ^String [^String body params ^java.util.Map vals at ^long count & [darwin alt]]
   (let [sb (StringBuilder.) n (.length body)]
     (loop [i 0]
       (if (>= i n)
@@ -1659,45 +1827,140 @@
                 :else (let [j (long (loop [j (inc i)] (if (and (< j n) (ident-char? (.charAt body j))) (recur (inc j)) j)))
                             nm (subs body (inc i) j)]
                         (if (some #{nm} params) (.append sb (str (.get vals nm))) (.append sb (str "\\" nm)))
-                        (recur j))))
+                        (recur (if (and alt (some #{nm} params) (< j n) (= \& (.charAt body j))) (inc j) j)))))
+            (and alt (or (and (= c \&) (< (inc i) n) (ident-char? (.charAt body (inc i))) (not (Character/isDigit (.charAt body (inc i)))))
+                         (and (ident-char? c) (not (Character/isDigit c)))))
+            (let [s (if (= c \&) (inc i) i)
+                  j (long (loop [j s] (if (and (< j n) (ident-char? (.charAt body j))) (recur (inc j)) j)))
+                  nm (subs body s j) p? (some #{nm} params)]
+              (.append sb (if p? (str (.get vals nm)) (subs body i j)))
+              (recur (if (and p? (< j n) (= \& (.charAt body j))) (inc j) j)))
+            ;; (a number's letters are its own: `0xa`, `1b`)
+            (and alt (Character/isDigit c))
+            (let [j (long (loop [j i] (if (and (< j n) (ident-char? (.charAt body j))) (recur (inc j)) j)))]
+              (.append sb (subs body i j)) (recur j))
             :else (do (.append sb c) (recur (inc i)))))))))
+
+(defn- blank? [c] (or (= c \space) (= c \tab) (= c \return) (= c \newline)))
+
+(defn- quoted-end
+  "The place after the string that starts at `i` of `t` (a backslash keeps the character after it)."
+  ^long [^String t ^long i]
+  (let [n (.length t)]
+    (loop [j (inc i)] (cond (>= j n) n (= \\ (.charAt t j)) (recur (+ j 2)) (= \" (.charAt t j)) (inc j) :else (recur (inc j))))))
+
+(defn- one-arg
+  "parseMacroArgument: the place after the argument that starts at `i` of `t`: a comma outside parentheses ends it, and so
+  does a blank, but beside an operator (`1 - 2`); a string is whole (asm-ordinary-1225: a blank or a comma inside one had ended it)."
+  ^long [^String t ^long i]
+  (let [n (.length t)
+        skip (fn [^long j] (loop [j j] (if (and (< j n) (blank? (.charAt t j))) (recur (inc j)) j)))
+        op? #{\+ \* \/ \| \& \^ \< \> \= \! \~}]
+    (loop [j i depth 0]
+      (if (>= j n)
+        n
+        (let [c (.charAt t j)]
+          (cond
+            (= c \") (recur (quoted-end t j) depth)
+            (#{\( \[} c) (recur (inc j) (inc depth))
+            (#{\) \]} c) (recur (inc j) (max 0 (dec depth)))
+            (pos? depth) (recur (inc j) depth)
+            (= c \,) j
+            (blank? c)
+            (let [k (long (skip j)) d (when (< k n) (.charAt t k)) after (when (< (inc k) n) (.charAt t (inc k)))
+                  l (when (> j i) (.charAt t (dec j)))]
+              (cond (nil? d) j
+                    ;; an operator before the blank, or after it; `-` and `%` only with a blank after them too (`1 -2` and
+                    ;; `%eax %ebx` are two arguments, as GNU as reads them)
+                    (or (op? l) (= \- l) (op? d) (and (#{\- \%} d) after (blank? after))) (recur k depth)
+                    :else j))
+            :else (recur (inc j) depth)))))))
+
+(defn- split-args
+  "parseMacroArguments: the arguments' texts, and from each to the end what a vararg takes: [[ARG REST]...]."
+  [^String t]
+  (let [t (str/trim t) n (.length t)
+        skip (fn [^long j] (loop [j j] (if (and (< j n) (blank? (.charAt t j))) (recur (inc j)) j)))]
+    (if (zero? n)
+      []
+      (loop [i 0 out []]
+        (let [i (long (skip i)) e (one-arg t i) out (conj out [(str/trim (subs t i e)) (subs t i)]) k (long (skip e))]
+          (cond (>= k n) out
+                (= \, (.charAt t k)) (if (>= (long (skip (inc k))) n) (conj out ["" ""]) (recur (inc k) out))
+                :else (recur k out)))))))
+
+(defn- unquote-arg
+  "An argument's text without its strings' quotes (expandMacro's getStringContents; a vararg's keeps them)."
+  ^String [^String a]
+  (if (neg? (.indexOf a (int \")))
+    a
+    (let [sb (StringBuilder.) n (.length a)]
+      (loop [i 0]
+        (if (>= i n)
+          (str sb)
+          (if (= \" (.charAt a i))
+            (let [e (quoted-end a i)] (.append sb (subs a (inc i) (max (inc i) (dec e)))) (recur e))
+            (do (.append sb (.charAt a i)) (recur (inc i)))))))))
 
 (defn- macro-params
   "A .macro's head: [NAME [{:name :default :req :vararg}...]], parameters separated by commas or blanks."
   [^String head]
   (let [h (str/trim head)
-        [_ nm rest] (or (re-matches #"(?s)([^\s,]+)[\s,]*(.*)" h) (fail "expected identifier in '.macro' directive"))
-        ps (if (str/includes? rest ",") (str/split rest #",") (str/split rest #"\s+"))]
-    [nm (vec (for [p ps :let [p (str/trim p)] :when (seq p)]
-               (let [[_ pn q dflt] (or (re-matches #"(?s)([^\s:=]+)\s*(?::\s*(\w+))?\s*(?:=\s*(.*))?" p) (fail (str "bad macro parameter " p)))]
-                 {:name pn :default (when dflt (str/trim dflt)) :req (= q "req") :vararg (= q "vararg")})))]))
+        [_ nm rest] (or (re-matches #"(?s)([^\s,]+)[\s,]*(.*)" h) (fail "expected identifier in '.macro' directive"))]
+    [nm (loop [t (str/trim rest) out []]
+          (if (= "" t)
+            out
+            (let [[_ pn q eq r] (or (re-matches #"(?s)([^\s:=,]+)\s*(?::\s*(\w+))?\s*(=?)\s*(.*)" t) (fail (str "bad macro parameter " t)))
+                  r (str r) e (if (= "=" eq) (one-arg r 0) 0)]
+              (recur (str/replace (subs r e) #"^[\s,]+" "")
+                     (conj out {:name pn :default (when (= "=" eq) (str/trim (subs r 0 e))) :req (= q "req") :vararg (= q "vararg")})))))]))
 
-(defn- split-args
-  "parseMacroArguments: the arguments' text split at the commas outside parentheses; with no comma, at the blanks between
-  operands (a blank before or after an operator does not separate)."
-  [^String t]
-  (let [t (str/trim t)
-        parts (loop [i 0 depth 0 start 0 out []]
-                (if (>= i (count t))
-                  (conj out (subs t start))
-                  (let [c (.charAt t i)]
-                    (cond (#{\( \[} c) (recur (inc i) (inc depth) start out)
-                          (#{\) \]} c) (recur (inc i) (dec depth) start out)
-                          (and (= c \,) (zero? depth)) (recur (inc i) depth (inc i) (conj out (subs t start i)))
-                          (= c \") (let [j (long (loop [j (inc i)] (cond (>= j (count t)) j (= \\ (.charAt t j)) (recur (+ j 2))
-                                                                   (= \" (.charAt t j)) (inc j) :else (recur (inc j)))))]
-                                     (recur j depth start out))
-                          :else (recur (inc i) depth start out)))))]
-    (if (and (= 1 (count parts)) (re-find #"\s" (first parts)))
-      (let [ws (str/split (first parts) #"\s+")
-            op? (fn [^String w] (boolean (re-matches #"[-+*/|&^<>=%!~]+" w)))
-            joined (reduce (fn [out w] (if (and (seq out) (or (op? w) (op? (peek out)) (re-find #"[-+*/|&^<>=%!~]$" (peek out))
-                                                             (re-find #"^[+*/|&^<>=%!~]" w)))
-                                         (conj (pop out) (str (peek out) " " w))
-                                         (conj out w)))
-                           [] ws)]
-        joined)
-      (mapv str/trim (if (= [""] parts) [] parts)))))
+(defn- alt-args
+  "split-args in the alternate macro syntax, where an argument `<TEXT>` is TEXT (a `!` before a character keeps it, inner
+  brackets counted as GNU as counts them) and `%EXPR` the value of EXPR, up to the next comma."
+  [ctx ^String t]
+  (let [n (.length t) held (java.util.ArrayList.) sb (StringBuilder.)
+        hold! (fn [v] (.append sb (str "\u0001" (.size held) "\u0002")) (.add held v))]
+    (loop [i 0 start? true]
+      (when (< i n)
+        (let [c (.charAt t i)]
+          (cond
+            (and start? (= c \<))
+            (let [v (StringBuilder.)
+                  j (long (loop [j (inc i) d 0]
+                            (when (>= j n) (fail "expected '>' at the end of the argument"))
+                            (let [x (.charAt t j)]
+                              (cond (and (= x \!) (< (inc j) n)) (do (.append v (.charAt t (inc j))) (recur (+ j 2) d))
+                                    (and (= x \>) (zero? d)) (inc j)
+                                    :else (do (.append v x) (recur (inc j) (case x \< (inc d) \> (dec d) d)))))))]
+              (hold! (str v)) (recur j false))
+            (and start? (= c \%))
+            (let [j (long (loop [j (inc i) d 0]
+                            (if (>= j n) j
+                              (let [x (.charAt t j)]
+                                (if (and (= x \,) (zero? d)) j (recur (inc j) (case x \( (inc d) \) (dec d) d)))))))]
+              (hold! (str (or (absolute ctx (resolve-expr ctx (head-expr ctx (subs t (inc i) j))))
+                              (fail "expected absolute expression"))))
+              (recur j true))
+            (= c \") (let [j (min n (quoted-end t i))] (.append sb (subs t i j)) (recur j false))
+            :else (do (.append sb c) (recur (inc i) (boolean (or (#{\, \=} c) (Character/isWhitespace c)))))))))
+    (mapv (fn [as] (mapv (fn [a] (str/replace a #"\u0001(\d+)\u0002" (fn [[_ k]] (str (.get held (Integer/parseInt k)))))) as))
+          (split-args (str sb)))))
+
+(defn- alt-locals
+  "A body in the alternate macro syntax without its `LOCAL NAME, ...` lines, each name a parameter whose argument is new at
+  each expansion (GNU as's `.LL0000`, a temporary label): [BODY PARAMS VALS]."
+  [ctx ^String body params ^java.util.Map vals]
+  (let [ls (str/split body #"\n" -1)
+        names (atom [])
+        out (mapv (fn [l] (if-let [[_ ns] (re-matches #"(?i)\s*local\s+([^#]*?)\s*(?:#.*)?" l)]
+                            (do (swap! names into (map str/trim (str/split ns #","))) "")
+                            l)) ls)]
+    (doseq [nm @names]
+      (when-not (re-matches #"[A-Za-z_.$][\w.$]*" nm) (fail "expected identifier in 'local' directive"))
+      (when (some #{nm} params) (fail (str "'" nm "' is already a parameter of the macro")))
+      (.put vals nm (format ".LL%04x" @(:local-n ctx))) (vswap! (:local-n ctx) inc))
+    [(str/join "\n" out) (into (vec params) @names) vals]))
 
 (declare run-items!)
 
@@ -1714,33 +1977,41 @@
   ([ctx text] (instantiate! ctx text true))
   ([ctx ^String text check-depth]
    (when (and check-depth (>= (long @(:depth ctx)) 20)) (fail "macros cannot be nested more than 20 levels deep"))
-   (let [at @(:pos ctx)]
+   (let [at @(:pos ctx) conds @(:conds ctx)]
      (vswap! (:depth ctx) inc)
      (vswap! (:inst ctx) conj {:buf text :at (when at (subvec at 0 (min 3 (count at))))})
      (try (run-items! ctx (read-body ctx text))
+          ;; an .exitm: the conditionals opened in the instantiation closed
+          (catch arbace.lang.ExceptionInfo ex (if (:obj/exitm (ex-data ex)) (vreset! (:conds ctx) conds) (throw ex)))
           (finally (vswap! (:inst ctx) pop) (vswap! (:depth ctx) dec) (vreset! (:pos ctx) at))))))
 
 (defn- invoke-macro! [ctx ^String nm ^String argt]
   (let [m (or (.get ^java.util.HashMap (:macros ctx) nm) (fail (str "unknown macro " nm)))
         ps (:params @m)
-        args (split-args (or argt ""))
+        alt @(:alt ctx)
+        args (if alt (alt-args ctx (or argt "")) (split-args (or argt "")))
         ;; a Darwin macro without parameters takes its arguments by position, `$0`.. (x86-objs)
-        darwin (when (and (= :macho (:id *fmt*)) (empty? ps)) (vec (map str/trim args)))
+        darwin (when (and (= :macho (:id *fmt*)) (empty? ps)) (mapv first args))
         ;; keyword arguments NAME=VALUE, the rest by position; a vararg takes the rest joined by commas
         vals (java.util.HashMap.)
         _ (loop [as (if darwin [] args) k 0]
             (when (seq as)
-              (let [a (first as) [_ kn kv] (re-matches #"(?s)\s*([A-Za-z_.$][\w.$]*)\s*=(?!=)(.*)" a)]
+              (let [[a more] (first as) [_ kn kv] (re-matches #"(?s)\s*([A-Za-z_.$][\w.$]*)\s*=(?!=)(.*)" a)]
                 (cond
-                  (and kn (some #(= kn (:name %)) ps)) (do (.put vals kn (str/trim kv)) (recur (rest as) k))
+                  (and kn (some #(= kn (:name %)) ps)) (do (.put vals kn (unquote-arg (str/trim kv))) (recur (rest as) k))
                   (>= k (count ps)) (fail "too many positional arguments")
-                  (:vararg (nth ps k)) (.put vals (:name (nth ps k)) (str/join "," as))
-                  :else (do (.put vals (:name (nth ps k)) a) (recur (rest as) (inc k)))))))]
+                  (:vararg (nth ps k)) (.put vals (:name (nth ps k)) more)
+                  ;; (an empty argument is the parameter's default)
+                  (= "" a) (recur (rest as) (inc k))
+                  :else (do (.put vals (:name (nth ps k)) (unquote-arg a)) (recur (rest as) (inc k)))))))]
     (doseq [p ps :when (not (.containsKey vals (:name p)))]
       (when (:req p) (fail (str "missing value for required parameter '" (:name p) "' in macro '" nm "'")))
-      (.put vals (:name p) (or (:default p) "")))
+      (.put vals (:name p) (let [d (or (:default p) "")] (cond (and alt (re-find #"^[<%]" d)) (ffirst (alt-args ctx d))
+                                              (:vararg p) d
+                                              :else (unquote-arg d)))))
     (let [n @(:macro-n ctx)
-          text (expand-body (:body @m) (mapv :name ps) vals n (:count @m) darwin)]
+          [body names vals] (if alt (alt-locals ctx (:body @m) (mapv :name ps) vals) [(:body @m) (mapv :name ps) vals])
+          text (expand-body body names vals n (:count @m) darwin alt)]
       (swap! m update :count inc)
       (vswap! (:macro-n ctx) inc)
       (instantiate! ctx text))))
@@ -1768,6 +2039,10 @@
                          (.put ^java.util.HashMap (:macros ctx) nm (atom {:params ps :body (body-of (nth f 2)) :count 0})))
         (= hn "purgem") (let [nm (str/trim (str (second f)))]
                           (when-not (.remove ^java.util.HashMap (:macros ctx) nm) (fail (str "macro '" nm "' is not defined"))))
+        ;; asm-ordinary-1225: parseDirectiveExitMacro, the innermost instantiation left (a repetition is one)
+        (= hn "exitm") (if (seq @(:inst ctx))
+                         (throw (ex-info ".exitm" {:obj/exitm true}))
+                         (fail "unexpected '.exitm' in file, no current macro definition"))
         (= hn "invoke") (invoke-macro! ctx (sym-name (second f)) (when (> (count f) 2) (str (nth f 2))))
         ;; a macro defined by an expansion, which the file's reader took for an instruction: its text printed back (AsmParser
         ;; looks a statement's name up among the macros before the instructions)
@@ -1775,16 +2050,21 @@
         (let [t (str/trim ((:insn-text *arch*) ctx f))]
           (invoke-macro! ctx (name h) (str/trim (subs t (min (count t) (count (name h)))))))
         (#{"rept" "rep"} hn)
-        (let [c (or (const-value (resolve-expr ctx (head-expr ctx (second f))) @(:syms ctx)) (fail "unexpected token in '.rept' directive"))
+        (let [c (or (absolute ctx (resolve-expr ctx (head-expr ctx (second f)))) (fail "unexpected token in '.rept' directive"))
               body (body-of (nth f 2))]
           (when (neg? (long c)) (fail "Count is negative"))
           ;; the copies one instantiation, as parseDirectiveRept's buffer, a body with no backslash too (review 1111 (1): its
           ;; items' places and its count toward the nesting limit)
           (instantiate! ctx (apply str (for [k (range c)] (if (str/includes? body "\\") (expand-body body [] {} nil k) body))) false))
         (#{"irp" "irpc"} hn)
-        (let [[p & vs] (split-args (second f))
-              vs (if (= hn "irpc") (map str (apply str vs)) (if (seq vs) vs [""]))]
-          (instantiate! ctx (apply str (for [v vs] (expand-body (body-of (nth f 2)) [p] (doto (java.util.HashMap.) (.put p v)) nil 0))) false))
+        (let [alt @(:alt ctx)
+              [p & vs] (if alt (alt-args ctx (second f)) (split-args (second f)))
+              p (first p)
+              ;; (an .irpc's text is the rest of the line, its quotes off, its blanks no characters: GNU as's)
+              vs (if (= hn "irpc")
+                   (map str (remove blank? (unquote-arg (str (second (first vs))))))
+                   (if (seq vs) (map (comp unquote-arg first) vs) [""]))]
+          (instantiate! ctx (apply str (for [v vs] (expand-body (body-of (nth f 2)) [p] (doto (java.util.HashMap.) (.put p v)) nil 0 nil alt))) false))
         :else (item! ctx f)))
       (catch arbace.lang.ExceptionInfo ex
         (if (:obj/error (ex-data ex)) (report! ctx @(:pos ctx) (:obj/error (ex-data ex)) (:obj/expr (ex-data ex))) (throw ex))))))
@@ -1840,6 +2120,10 @@
                   (let [mx (long ((:nops-max *arch*) (:mode m)))]
                     (when (> (long (:ctl m)) mx)
                       (report! ctx (:pos m) (str "illegal NOP size " (:ctl m) ". (expected within [0, " mx "])") nil))))
+              _ (doseq [n (:order ctx) :let [s (symbol! ctx n)] :when (some? (:var-last @s))]
+                  ;; (a global one's uses are relocations by its name, and llvm-mc writes the name twice; gas refuses it)
+                  (when-not (or (contains? #{nil elf/STB_LOCAL} (:bind @s)) (and (integer? (:var @s)) (integer? (:var-last @s)))) (unsupported :symbol (str "the global symbol " n " is assigned again after a use")))
+                  (swap! s assoc :var (:var-last @s)))
               ;; the symbol table's evaluation of the assignments (ELFObjectWriter, MCAssembler::getSymbolOffset's errors), each
               ;; at its .set
               _ (doseq [n (:order ctx) :let [m @(symbol! ctx n)] :when (and (:var m) (not (:chunk m)) (not (:section-sym m)))]

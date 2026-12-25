@@ -6119,3 +6119,36 @@ error, a nil error with a target and with a nil target, the nil target's panic r
 repl.ae first on ARBACE_PATH it fails (`plain: true false` ... then `panic: goi cannot call Code on *fmt.wrapError`). go_diff_sample's
 `errorsAs` (Go's answer from /root/tamago-go in go_diff_sample.out) on goi and on the evaluator, `bin/core-kernel go-run-sample`; its
 control `builder-errors-as` (go-diff-controls.txt: `errors-as-target` never asked) makes goi's run differ.
+
+## Since v1: an interpreted interface's own runtime type (2026-12-25, branch `goi-iface-names-1225`)
+
+An interpreted interface's RT was `any` itself (GC71 (a)), so compiled code could not tell one from another: `%T` of a `[]Sh` was
+`[]interface {}`, and `[]Sh`, `[]any` and `[]interface{ M() }` were one runtime type, so that a type switch over a `[]Sh` took `case
+[]any`, silently. Now each has a runtime type of its own with **any's layout and no methods**, its name or its text (built as recommended, not ruled; arbace/go/build.ae's
+`any-named`: `TNamed` of kind interface, then `TSetUnder` of `any`; ops every back end has, so stage 0 runs it, no build needed).
+
+- **What it cures:** `%T`, `%#v`, reflect's `String`, `Name`, `PkgPath`, `==` and struct fields' types, for a named, generic, local or
+  literal interface, itself or within any composite (`map[string]Sh`, `*Sh`, `func(Sh) Sh`, `chan Sh`, `[2]Sh`); assertions and type
+  switches between composites of different interfaces.
+- **What stays GC71's:** compiled code sees no methods. `NumMethod` is 0, `Implements` and `AssignableTo` hold for every type, so
+  errors.As through a wrapper, json.Unmarshal into such an interface and reflect's `Set` are as before (doc/core/LIMITS.md §5), and
+  `reflect.TypeFor` of one is nil still. An interface literal's `Name()` is its text where Go's is empty: `ArbaceNamed` makes named types
+  only.
+- **The cost:** none measured. `fastKind` takes an interface RT without methods as `any`'s two words (`fastEface`); `LoadR` and
+  `StoreR` ask it too, from the next build.
+- **GC71 (b)** (interface types with methods, values as itab pairs) would cure what stays. By the reading it is much larger: every
+  load, store, call and closure frame that holds an interface converts between the two forms, since frames hold an `any`. It stays
+  the user's question.
+
+**A failed assertion as Go's own error.** goi panicked with a type of its own (`goi.TypeAssertionError`): its text and `runtime.Error` were
+right, but `errors.As(e, &t)`, `t` a `*runtime.TypeAssertionError`, an assertion or a type switch to it were false. `assertFail` now raises a
+`*runtime.TypeAssertionError` (method.ae's `libraryAssertion`: its words written by the pinned toolchain's layout) whenever the message
+the runtime then writes is goi's very message; else goi's own, as before. **The back end's: from the next build on.** With it, an
+interpreted `interface{ RuntimeError() }` is satisfied by every run-time error (goi-unlisted-methods-1225's `reflectHas`; false on stage 0).
+
+**The proofs.** Without a build, on stage 0: the row `test/goi/run/go/t/ifacenames.ae` and two programs of 60 and 12 lines over the
+family, on goi and on the core's evaluator, each Go's output (/root/tamago-go); 47 of Go's own test programs with interfaces and `%T`,
+reflect or a type switch, equal on goi; test/goi/repl.ae's 135 checks; test/goi/run's other rows as without the change. For the back end: the package printed, parsed by the
+pinned gofmt, and `libraryAssertion` with its test (`TestLibraryAssertion`, method_test.ae) run by the pinned `go test` apart from the
+package; without the comparison of the messages it fails. **Owed at the proofs' build:** that test in the package, and the row
+`runtimeerrs.ae` (gc's output beside it), which differs on stage 0 from its second line.

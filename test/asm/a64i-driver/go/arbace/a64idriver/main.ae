@@ -21,6 +21,7 @@
 
 (go/var ^{:tag uint64 :doc "startMask and startPend are the signal mask and the pending signals an execve left its new image (--sigmask, --sigpend).\n"} startMask)
 (go/var ^{:tag (slice emu/Pending)} startPend)
+(go/var ^{:tag string :doc "startTimer is the ITIMER_REAL an execve left its new image (--timer; the CPU's StartTimer).\n"} startTimer)
 
 
 ^{:go/end 24} (go/func usage []
@@ -40,7 +41,8 @@
       (let [args (subslice os/Args 2)
           (values stats cover forms) (values false "" "")
           ;; RV9+: an execve's new image (emu's Procs.Exec): --exec PATH (the executable; the arguments that follow are its whole
-          ;; argv), --sigign MASK (the signals it starts ignoring), --sigmask MASK, --sigpend LIST
+          ;; argv), --sigign MASK (the signals it starts ignoring), --sigmask MASK, --sigpend LIST,
+          ;; --timer END:INTERVAL (ITIMER_REAL kept)
           exec ""]
         (while (and (> (len args) 0) (strings/HasPrefix (aget args 0) "--"))
           (switch
@@ -65,6 +67,8 @@
                   (usage))
                 (set! startPend v))
               (set! args (subslice args 2)))
+            (case [(and (== (aget args 0) "--timer") (> (len args) 1))]
+              (set! (values startTimer args) (values (aget args 1) (subslice args 2))))
             (case [(and (== (aget args 0) "--sigign") (> (len args) 1))]
               (let [(values m err) (strconv/ParseUint (aget args 1) 0 64)]
                 (when (!= err nil)
@@ -168,14 +172,22 @@
               (set! (.-Pid c) (os/Getpid))
               (.StartWith c startMask startPend)
               (set! (.-Wake sys) (make (chan bool) 1))
-              (emu/WatchSignals (.-Wake sys)))
+              (emu/WatchSignals (.-Wake sys))
+              (when (!= startTimer "")
+                (when [err (.StartTimer c startTimer)] (!= err nil)
+                  (fmt/Fprintln os/Stderr err)
+                  (return 2))))
             (when (!= forms "")
               (let [(values fm errs _ err) (readForms forms)]
                 (when (!= err nil)
                   (fmt/Fprintln os/Stderr "a64i:" err)
                   (return 2))
 
-                (set! (values (.-Forms c) (.-FormErr c)) (values fm errs))))
+                (set! (values (.-Forms c) (.-FormErr c)) (values fm errs))
+                ;; an execve of this image again keeps its forms (emu's Exec; crt-dirfd-1225: the linux-exec programs' eval runs)
+                (when [(values fa e) (filepath/Abs forms)] (== e nil)
+                  (when [(values pa e2) (filepath/Abs path)] (== e2 nil)
+                    (set! (values (.-Forms (.-Procs k)) (.-FormsExe (.-Procs k))) (values fa pa))))))
 
             (when (!= cover "")
               (set! (.-Cover c) (lit (map string uint64))))
