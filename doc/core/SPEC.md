@@ -1613,8 +1613,9 @@ reads both assemblies, five functions of one access and one, its control, that r
 riscv64 gcc's own code reads by bytes, as rustc's.
 A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
 (`int *q = &p.v; *q`, READ_ONCE(p.v)'s cast) is neither refused nor split, volatile or plain: its type says it is aligned. C leaves the
-pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). **A gap, older than this:** a pointer to a type GNU's `aligned`
-lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C, and c2r prints it as an aligned one's access, plain or volatile.
+pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). A pointer to a type GNU's `aligned`
+lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C: since c2r's `una?` it goes through the same
+`c2r_rt::Unaligned<T>` (test/core/kernel/c2r-lowered.c).
 
 **Go (cf2g, cgo).** A plain access: Go has no volatile. ci's programs run one goroutine at a time and take no asynchronous signal, so
 no run can tell; CR4b-Q16 (a) keeps a volatile Go variable's read where C names it alone. A program of two OS threads would need
@@ -3316,7 +3317,7 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
   fixtures); `cgo-resume-test.bash`.
 - In `arbace/c/build.ae`, C's crop: `fn-frames` (312497513, Q10 (b)) and seven helpers made public (a5e6d7541, Q13 (a)), with no
   output changed.
-- The gate steps, in `test/gate/steps.edn` beside `core-kernel-cstruct-sample`'s: `core-kernel-cgo-sample` (full tier, 2.5 GiB:
+- The gate steps, in `test/gate/steps.edn` beside `core-kernel-cstruct-sample`'s: `core-kernel-cgo-sample` (full tier, 8 GiB, an estimate:
   `bin/core-kernel cgo-sample --controls`) and `core-kernel-cgo` (full tier, heavy, 6 GiB: `bin/core-kernel cgo --jobs 4`,
   against `test/core/kernel/cgo-results-ARCH.edn` once recorded).
 
@@ -15567,7 +15568,7 @@ arbace.math runs on the evaluator over jrt's machine with the same verdicts. Wha
   (`Compiler$AOT/strConcat`), fn (multiple arities, a rest parameter, its own name), and the top-level forms that are no def
   (their values yielded). A def's metadata is lowered with it (CR9-23). It refuses, naming the kind: case, letfn, set! of a
   field, monitor-enter and -exit, new-instance (deftype, reify), qualified-method, import, a def inside a fn, a fn argument
-  adapted to a functional interface; none of them is in these namespaces. The order in which compiled code checks things is
+  adapted to a functional interface (the last and qualified-method lowered since §33.17); none of them is in these namespaces. The order in which compiled code checks things is
   kept (CR9-19): a receiver, an argument of a reference type and an invoked fn are cast before a later argument's code runs
   (`obj.cast`), as c2j's code does.
 - **The tables** (dialect versions raised by `bin/core-kernel enc`'s SHA-256): managed.edn gains `obj.call`, `obj.cast`,
@@ -15848,7 +15849,7 @@ arbace.instant, arbace.uuid, arbace.java.io, arbace.template, arbace.stacktrace,
   default, the default when no key is the value's (arbace.test's do-report).
 - A form it refuses is left out of the unit, its var the runtime's, and recorded in `unit.clojure`'s `:refused` as [INDEX HEAD
   CLASS] (CR9-32): the class the kind not lowered (`case`, `letfn`, `monitor-enter`, `new-instance`, ...) or what cannot be kept
-  (`fi-adapt`, `constant`, `reflective-field`). None of the seven namespaces has one.
+  (`constant`, `reflective-field`; `fi-adapt` until §33.17). None of the seven namespaces has one.
 - A member c2j's code reaches by reflection (CR9-36): a class the program does not register by name (java.net.URLClassLoader's,
   java.sql's), or a method jrt has not in Go (arbace.c2j.emit's `registered?` and `jrt-lacks?`, its scan of go/arbace/jrt), is
   lowered as c2j emits it: `Reflector.invokeInstanceMethodOfClass` (a method resolved), `invokeStaticMethod`, `invokeConstructor`,
@@ -19646,6 +19647,8 @@ output on the core and fails under its control):
 |---|---|---|---|---|
 | serializable lambdas and method references written by serialization | 9: t04763 t04769 t04775 t05964 t06159 t06200 t06256 t06257 t06258 | made as interp makes them (CR9b-24 (b), recommended by phase 2 "when a program of the record serializes one"): the lambda class's fields are the captured values (the receiver first), its SAM's method takes them into its frame and calls the implementation, a region of the unit whose block arguments are the captured values and the SAM's arguments (javac's `lambda$m$N`); the object `obj.new {:class}` of a class the world knows by a name of its own (`C$$SerialLambdaN`), its fields set by `obj.set` (`C/#I`); interp's `serial-lambda!` registers it with SerialLambdas and gives it the SerializedLambda's `writeReplace` | `serial-refuse` (phase 2's making): the nine core-refused at run time; `serializable` (the pilot's): those and t04764 t06199 refused at lowering | Serial |
 | a protected method of the world, called on a program's subclass | 6: t04334 t04341 t04383 t04418 t04436 t04437 (AbstractMethodError) | interp's CallV order when no method of the receiver's class is found: the world superclass's `superCall`, then the receiver's method, then a Proxy's handler, then AbstractMethodError (`world-method-of`). Whether the superclass has the method is asked before the call (`world-super-has?`: the host's `superHas`, a probe on an executable older than it), so that an UnsupportedOperationException of the method's own is the call's (jvm-super-unsupported-1224) | `world-super`: the six fail; `super-unsupported`: Unsup and b2j's fixture protected-world | Protected, Unsup |
+| a protected method a world superclass leaves abstract (`RecursiveAction.compute`), called by a program's abstract subclass | none | resolved (JVMS 5.4.3.3: `world-abstract`, from the world's signatures, `arbace.classes.go/protected-members`; the loader's `superAbstract`), selected from the receiver's class; without a body there, AbstractMethodError, HotSpot's text (interp-super-default-1224) | `world-abstract`: b2j's fixture abstract-world, NoSuchMethodError at each call | the fixture |
+| `super.m()` of an interface's default | none | the method resolved as JVMS 5.4.3.3 has it (`arbace.classes.interp/method-of`, b2j's too): the superclasses' own, a superclass of the world's (`ArrayList.size` before an interface's default `size()`), then the most specific of all superinterfaces' defaults, not the first interface's that has one (interp-super-default-1224); where the world's superclass itself has the method only of an interface, or not at all, the most specific interface of the world above the program's superclass (`super-owner`: `ConcurrentMap`'s `getOrDefault`, not the `Map`'s that `AbstractMap` inherits; world-default-1224). A virtual call's is the class's `DynSub`'s, J2G-SPEC "A default method declared again": built, so owed on a stage 0 without it | `super-default`: SuperDefault; `super-owner`: WorldDefault | SuperDefault, WorldDefault |
 | `super.clone()` of Object | 2: t03253 t03255 | `:special` Object.clone as interp's ObjectCall: Rt's `cloneOf` (an interpreted object's fields copied), else the world's superCall | `super-clone`: both fail | Clone |
 | a lambda reading a pattern binding of the method it is made in | 2: t06349 t06357 (core-refused `local`) | the function's pattern bindings are an outer chain a lambda's body looks up (`pat-of`, `:outer-pats`) | `outer-pats`: both core-refused | PatLambda |
 | a captured field no name finds | 1: t05950 (core-refused `local`) | the field read and written by its index, `C/#I` (`field-at`), interp's own address of it | `field-by-name`: core-refused | Multi |
@@ -20937,8 +20940,10 @@ none, at the end of the run: no program runs).
 
 **Controls** (`java-klass controls`, on p5k and p748): 17 faults of the maker (`klass:vtable const capture implicit dispatch
 bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind`), each found, its
-first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`; and
-`klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
+first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`;
+`klass:world-default` on p738 (WorldDefault$Dm's getOrDefault: a default its world superclass AbstractMap only inherits kept
+before its own interface Di's bridge, as before java-klass-default-1224; HotSpot's defaultMethods.cpp takes a superclass's
+default slots as empty again; `mixed`, §49.15, which decides the same keys, off too); and `klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
 lambda of an interface with two erased descriptors, and a form between two `defclass`es. The list is held to the maker's
 `ctl?` calls both ways, with the three `jvm-eval` runs (`klass:pkg-private conflict forname`, its controls map's), each of its
 own to a result (§37.6; `java-klass --controls-list-only` alone).
@@ -20949,11 +20954,11 @@ p5k.Kinds (Java text read natively) holds one class of each kind with the consta
 annotations and default serialVersionUIDs that tell a wrong class from a right one, printed through reflection; p5k.Sib (forms
 by hand) a `do` of siblings and item 467. Their `.out` files are the core's with `ARBACE_CORE_KLASS=interp`, not a JVM's.
 p5k.Dm (forms by hand, jvm-handle-link-1224) holds conflicting defaults, two of them through an intermediate interface, which
-javac refuses. Its `.out` follows JVMS 5.4.6: interp calls one of the defaults, the core throws. Controls `klass:conflict` and
+javac refuses. Its `.out` follows JVMS 5.4.6, both evaluators' answer since java-join-1224. Controls `klass:conflict` and
 `klass:conflict-via` (§49.15).
 
 - At `core` on stage 0, the output equal to the probe's `.out`: p5k.Kinds, p5k.Sib, p738.Clone, Serial, Multi, PatLambda,
-  Protected, Unsup, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
+  Protected, SuperDefault, Unsup, p725.Counter, Dflt, ThisVsMethod, p776.DeepAgain (its `.core.out`), a10fi.FiFn, a10var.VarCall.
 - p802.Frames and Refl differ from their `.out` (interp's level) on stage 0, whose jrt predates CR9b-45; their output is the
   one interp's classes give, line for line. At first Frames was not: an entry fn made in arbace.kernel.javaklass is a frame
   of a namespace jrt does not drop, so those fns are made in arbace.kernel.java.
@@ -21422,8 +21427,11 @@ different; cr9.sample and cr9.unchecked unchanged (5721, 1269). arbace.core is i
   new-interfaces, arbace.core.reducers'). Each is found by the probes (the test files' verdicts reported, not required:
   reducers' tests miss new-interfaces). `ARBACE_CORE_CONTROL` still sets either by hand.
 - **F4: a `set!` of a field not mutable** is refused by name, `set!-of-a-field-not-mutable`, as the JVM's compiler refuses it
-  ("Cannot assign to non-mutable"). The sample cr9.final holds it (deftype Fin) beside a mutable one; the check requires that
-  refusal and no other (`expected-refusals`, which replaces `must-lower`: cr9.classes requires none). The census over the 36
+  ("Cannot assign to non-mutable"). The sample cr9.final held it (deftype Fin) beside a mutable one; the check required that
+  refusal and no other (`expected-refusals`, which replaces `must-lower`: cr9.classes requires none). Since window-1224
+  the closure compiler refuses the form at its analysis too (clj-left-1222), so it is no longer in the file, which would not
+  load: the check evaluates it itself and requires the compiler's refusal, or, on a stage 0 of an older seed, the lowering's
+  (`field-set-refusal`); cr9.final is then 3 forms lowered, none refused. The census over the 36
   namespaces after the change: no form refused, so no namespace of Arbace relies on such a `set!`.
 - **F5: D12 extended to multimethods.** `capture!` keeps each multimethod effect's multimethod and dispatch value; the
   check adds to the runtime's multimethod the methods a run made for its classes (a namespace's own `print-method` of its
@@ -24122,6 +24130,175 @@ did. Its cost in the executable's size is not measured.
 
 **GD2 (the same answer): the wide run stays by hand**, with a new seed range when goi, repr/go or the lowering changes; not a night
 step.
+
+### 28.14 As built: ordinary Go programs over the roads (2026-12-25, branch go-ordinary-1225)
+
+Eighty Go programs as people write them, no edge cases (goroutines and channels, select over a closed channel, sync's WaitGroup,
+Mutex, RWMutex, Once and atomics, an errgroup and a context by hand and context itself, generics with constraints and generic
+receivers, ranges over integers and functions, the per-iteration loop variables, defer with named results, recover and re-panic,
+errors.Is, As and Join, embedding, method values and expressions, type switches, labels, maps of struct keys, strings.Builder and
+runes, slices, maps and cmp, sort, bufio.Scanner, bytes.Buffer, fmt's verbs and widths, strconv, math/bits, iota and big untyped
+constants, arrays by value, append's aliasing, math and math/big, an LRU cache by container/list, a trie, container/heap, a
+tokenizer, a small VM, JSON by hand and by encoding/json, encoding/csv, text/tabwriter, time's durations and dates), each run by
+the toolchain at its pin for its answer and then on the four roads of §28.13 (the programs are not committed: they were the
+probe, `.tmp/go-ordinary` of the branch's worktree; `go-diff files` takes such a directory, by hand, with Python).
+
+| road | right | not |
+| --- | --- | --- |
+| goi | 77 | `errors.As` into an interpreted interface; a compiled error asserted to an interpreted interface; iter.Pull refused |
+| core | 77 (every function on the evaluator) | the same three, goi's |
+| print, lines | 80 | |
+
+Before the cures, core had 76 (the JSON parser refused, iter.Pull a crash): two faults of its own, both cured here and held by
+`bin/core-kernel go-run-sample`:
+
+- **`for { }` beside a literal `true` of another view** (a JSON parser's `return true, nil`; a tagless switch): the loop's
+  condition is the reader's `true`, which no node of the checker's keys, so the lowering looked it up among the program's other
+  `true`s. One of an interface's view gave it a box (`goi's builder: a :R node where a :B is wanted`, the function goi's); two
+  views that disagree refused the whole program (`typed`). The condition is a boolean constant of its own now
+  (`arbace.kernel.go`'s `loop-stmt`). go_diff_sample's `forEver` (both shapes); at 59e4f6a653 the sample does not lower.
+- **A bodyless function reached on the evaluator's run** (iter.Pull's `runtime.newcoro`, go/arbace/gotable.edn's `:bodyless`): its
+  tree nil, `core-build` read its object off it, a NullPointerException, status 2, where goi ends with its refusal. goi's own
+  build answers now: `goi: unsupported: a function without a body (assembly)`, status 125 on both roads. go_pull_sample
+  (`go_unsupported_run`): at 59e4f6a653 the evaluator's run panics.
+
+**Left, goi's runtime (go/arbace/goi, compiled into the executable: no cure without a build to try it):**
+
+- `errors.As(err, &t)`, t of an interpreted interface type with methods (`interface{ Temporary() bool }`): true for every error,
+  then the method's call panics, `goi: the type main.V has no method Temporary`. An interpreted interface's runtime type is `any`
+  (GC71 (a), doc/go/GOI-SPEC.md), so compiled reflectlite's `AssignableTo` takes any value. goi's own assertions are right. A direct
+  call is now goi's own As on both roads (branch goi-errors-as-1225, arbace/go/build.ae's `errors-as-target`, light: the builder
+  is stage 0's source; doc/go/GOI-SPEC.md, "Since v1: errors.As of an interpreted interface"; go_diff_sample's `errorsAs`, its
+  control `builder-errors-as`); what it misses is doc/core/LIMITS.md §5's. GC71 (b), interface types the overlay makes, stays the
+  user's to decide.
+- A compiled package's value of an unexported type (`*errors.joinError`, `*fmt.wrapError`) asserted to an interpreted interface
+  (`err.(interface{ Unwrap() []error })`): false. `compiledHas` (go/arbace/goi/method.ae) knows a compiled type's methods by
+  the table's members alone, which list no unexported type; its exported methods are reflect's (`MethodByName`). One place,
+  for the next build: cured so on branch goi-unlisted-methods-1225 (doc/go/GOI-SPEC.md, "Since v1: a compiled type the table does
+  not list"; test/goi/run/go/t/unlisted.ae, its run owed at the proofs' build).
+- iter.Pull refused (status 125), as the table says (GR6: its coroutines are the runtime's). The refusal's word "assembly" is
+  not this function's case (a go:linkname of the runtime), but the class is test/goi/divergences.edn's `:foreign-code`, by design.
+
+### 28.15 As built: one literal twice in a statement (2026-12-25, branch core-go-literals-1225)
+
+A literal (true, false, nil, a small number) is one object wherever the reader puts it, so the checker's nodes of it are told
+apart by their parent form, then their line, then one parent's order (CR11-G10 (a), §25.8; `arbace.kernel.go`'s `view`). A statement
+the checker keeps no node of the form of (a return, an assignment `x, y = 0, 0`) leaves its operands' nodes with the function as
+their parent. The line then gives them all, and when their types disagree (`return n, true, true` for `(int, any, bool)`) the whole
+program was refused `typed`. Same root as `for { }` in §28.14.
+
+- **The cure:** when no node has the statement for its parent, the line's nodes of the literal are taken in the checker's order,
+  the first not lowered yet, as one parent's twins already were. This holds only when there are as many of them as the statement
+  has operands of that value, its own or a `(values ...)` operand's: one to one. Otherwise the refusal stays.
+- **What was refused:** of the shapes named, a return's values and an assignment's (`x, y = 0, 0`). A call's arguments, a method's,
+  a deferred or `go` call's, `x, y := any(0), 0`, composite literals (keyed or not, a slice's, a map's) and comparisons with nil
+  of two types lowered before; each is right on both roads now.
+- **Rows:** go_diff_sample's `twoTypes`/`litTypes` (the values' dynamic types printed, Go's answer in go_diff_sample.out). At
+  764f17f7d5 the sample does not lower: `a literal the checker types two ways at line 253: 1 (["any" "int" :const] [nil "float64"
+  :const]) in (return 1 1 true true)`. Its control `two-types-order` gives the return's first 1 the second's float64, and the
+  evaluator's run differs.
+- **Two local types of one spelling in one function** (`type named interface{...}` in two blocks): refused `type`, `two types of
+  the package spelled named` (corego's types by spelling, CR11-G19 (a)). That is not the literals' views. In two functions they are
+  each the function's own and run on the evaluator. Taken since: §28.17.
+- Still CR11-G10 (a): an order, not a position. (b), each literal's node by its position recorded by the checker, would be exact; a
+  change to arbace.go.check, not made here.
+
+### 28.16 As built: an element's store whose index and value are one literal (2026-12-25, branch core-go-literals-1225)
+
+In `m[1] = 1` (a `map[any]int`), `a[0] = 0` (a `[2]any`), `m[true] = true` or `h[3] = 3` (a `[4]int16`), the index and the value
+are one literal at two types. The checker checks `(aset A I V)` as `(set! (aget A I) V)` of its own. The statement's metadata is on
+its `aget`, so the index's node has a parent the lowering finds by that metadata. The assignment keeps no form, so the value's node
+has the function or block for its parent. `view` found the index's node by the metadata for the value too: the value was lowered at
+the index's type. On the core that ended the build (`goi's builder: a :R node where a :I is wanted`, or the reverse). Where the
+two types lower alike it was silent: `[4]int16` with an int index, `map[int8]any`. goi, the printer and the lines were right. It
+was there before §28.15 (764f17f7d5 fails on the same programs).
+
+- **The cure:** the parent forms tell them apart, which is option (a). When the lowered parent is an `aset` whose index and value
+  are both the literal, and the views found by the metadata (the index's) are lowered already, the value takes the line's other
+  view. The lowering lowers the index first (`lower-values [i v]`). Two such views on the line that disagree are refused `typed`.
+- **The other statement kinds, by how they are told:**
+  - `op=` (`m[1] += 1`): the `aget` is the source's own form, its parent; the value is the line's other.
+  - `x[i], y[j] = a, b`: the `aget`s are the source's forms.
+  - An index inside an index (`g[1][1] = 1`): the outer store is an `aset`, the cure.
+  - A method's receiver and its argument (`putter{1}.put(1)`): two parents.
+  - A map literal's key and value (`map[int8]any{1: 1}`): one parent, the checker's order the text's (`{:key :value}`).
+  - A slice's keyed element (`[]any{2: 2}`): the lowering asks only the value's view, which the checker's node holds first.
+  - A return's values and `x, y = 0, 0`: §28.15's order.
+  - `case` lists (`case int8(3), 3`): a conversion is their own parent; `case 1, 1` is a duplicate Go refuses.
+  - A send has one operand of a value, and `:=` and `var` with two types need a conversion, the literal's own parent.
+- **Rows:** go_diff_sample's `indexValue` (each pair's dynamic types printed, Go's answer in go_diff_sample.out). At 558fe6e5d8,
+  `indexValue` is left to goi (`goi indexValue 288 build goi's builder: a :R node where a :I is wanted`), its output still Go's.
+  Now the sample's 31 functions are all on the evaluator. Its control `refused-index-value-order` gives `m[1] = 1`'s value the
+  index's interface, as the old view did, and the builder refuses `indexValue` again. `two-types-order` moved to `:id 1030` (`:id 1032` since §28.17's rows).
+- **Still refused, loud, by the rule (no row runs them yet):** two such stores on one line whose values' views disagree (the
+  refusal `typed` above), and a closure's `return 1, 1` on the line of its outer function's return (§28.15's one to one fails).
+  Positions recorded by the checker, CR11-G10 (b), would be exact; not made.
+
+### 28.17 As built: two function-scoped types of one name (2026-12-25, branch core-go-locals-1225)
+
+Two blocks of one function may each declare `type named struct{ n int }` (or an interface). They are two types: Go prints
+`main.named` for both, and an assertion of one's value to the other fails (`interface {} is main.named, not main.named (types
+from different scopes)`). corego's table of types by spelling (CR11-G19 (a)) had one spelling for both. It made it
+`::ambiguous`, and the function was refused `type`, `two types of the package spelled named`. In two functions each was the
+function's own and ran.
+
+- **The cure:** the core spells such a type by its number, `named·N`, N being the `:goi/vargen` goi's checker gives every
+  function-scoped defined type (gc's noder's order, GR9c).
+  - It applies only to a name two of the package's local types share: `kg/local-dups` over the checked trees, as
+    `arbace.go.check.types/*local-names*`, which `named-str` honours.
+  - The lowering binds it around the unit's spelling, and corego's `tstr` around its tables, from the same trees, so the unit and
+    the evaluator agree.
+  - Go's own text (`%T`, the assertion's message, reflection) never sees the binding and stays `main.named`.
+- **Row:** go_diff_sample's `localNames` holds two `named` structs as one map's keys of `any`, plus an assertion that must fail
+  (recovered, Go's message). `localIfaces` holds two `named` interfaces of different methods. Without the cure (aafb5e8659's
+  lowering and evaluator, the same forms) both are goi's: `goi localNames 333 type op 1351 obj.new: two types of the package
+  spelled named`, and `obj.cast` for `localIfaces`. Now the sample's 33 functions are all on the evaluator, output Go's.
+- **Not changed here:** a local type and a package type of one name (a name no two local types share keeps Go's spelling). Go's
+  test `bigmap` (`map[T]V` of local types of two blocks, left refused `type` in §28.11 and §28.12) may now be taken; it is not
+  rerun on this branch.
+
+### 28.18 As built: a local spelled as a predeclared name (2026-12-25, branch go-ordinary-2-1225)
+
+`true := false`, `nil := 3`: the forms name such a local `(go/id "true")` (doc/go/SPEC.md §4.4). §28.11 took the package-level
+ones. A local was refused where it was bound (`shape`, `a binding target of no name: (go/id "true")`), and that refusal is the
+whole program's. go-ordinary-2-1225's scopes_shadow found it.
+
+- **The cure:** a binding target `(go/id S)` binds the local named S (`place.cell :name S`), and `local` looks such a form up by S.
+  So a read of it is the local's `place.cell-get`, as a symbol's is. The checker's node gives its type.
+- **Row:** go_diff_sample's `shadowTrue` (`true := false`, `false := !true`, `nil := 3`, an inner block's `true := "inner"`).
+  - The merged sample, lowered by 8b9d5e9b26's go.ae (no cure): `shape a binding target of no name: (go/id "true")`, the whole
+    sample refused.
+  - With the cure, its 35 functions are all on the evaluator and the output is Go's.
+  - Control `shadow-true-cell` reads the local `false`'s cell for a read of `true`; the output differs (`true true 3 false`).
+  - With shadowTrue before varLines in the unit, `two-types-order` is at `:id 1034` and `refused-var-lines-order` at `%1136`.
+- **Still refused:** a parameter named by go/id (§28.11). Not tried here: an assignment to such a local (`true = x`), whose place
+  the lowering looks up for symbols.
+- **Found beside it:** scopes_shadow now lowers. Its main stays goi's, with the right output, for a local alias spelled as
+  a predeclared type (`type int = string`; `var s int`): `type op 43 core.const: two types of the package spelled int`. The
+  alias prints as its name, and the core's table finds both types under that name. Not cured here.
+
+### 28.19 As built: a let's binding pairs of several lines (2026-12-25, branch core-go-locals-1225)
+
+The forms make consecutive declarations one `let`: `var v, w any = 1, 1` then `var c, d small = 1, 1`, and the specs of a
+`var ( ... )` block. The lowering bound `*line*` to the let's line for every pair. So a later line's literals were looked up
+among the first line's views, wherever the function had the same literal before (a1dc's six lines). The value was then lowered
+at the other line's type, and the build ended: `goi's builder: a :R node where a :I is wanted`.
+
+- **The cure, option (a):** each pair is lowered at its own line, its target's `:name-pos` (`pair-line`), with the let's line
+  as `*let-line*`. A literal no view of its own line has (a var block's specs, whose nodes the checker gives the block's line)
+  is looked up at the let's line, in the checker's order among them. Views that disagree there are still refused `typed`.
+- **Row:** go_diff_sample's `varLines`, each value printed with %T:
+  - `var x any; x = 1`, then the two var lines;
+  - `k1, k2 := 1, 1` beside `var k3, k4 float64 = 1, 1` and `any(1), int8(1)`;
+  - a var block of a typed constant and literals (`a1 int16 = one`, `b1 any = one`, `c1 small = 1`, `d1 = 1`).
+  - At f77c6ded74 (the same forms) `goi varLines 371 build goi's builder: a :R node where a :I is wanted`. With `pair-line`
+    alone the var block still failed (its literals were looked up on their own lines, where the checker has none). Now the
+    sample's 34 functions are all on the evaluator, output Go's.
+- **Mutant:** control `refused-var-lines-order` binds `c` to the line before's boxed 1, as the let's one line did; the builder
+  refuses `varLines`. Giving `c` an `int` 1 instead is silent (an `int8` cell either way), the harmless kind. `two-types-order`
+  now `:id 1033`.
+- **Left:** `*let-line*` stays bound while a pair's initializer is lowered, a function literal's body included; there it is
+  used only when a literal has no view on its own line.
 
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
@@ -27276,7 +27453,7 @@ keeps them, as §5's locations and as attributes `:clojure.*`:
 | `:clojure.leaves` | the box of a branch's, a loop's or a try's value: made at its leaves |
 | `:clojure.proto [MEMBER DESC]` | a call the analysis found a protocol fn's: the interface's method. A var called before its protocol is defined has none |
 | `:clojure.args N` | the N operations before a protocol fn's call, or an interface method's, are its arguments' code, run after the look at its target |
-| `:clojure.renamed`, `:clojure.boxed`, `:clojure.within`, `:clojure.prims` | names, boxes, places and types c2j reads that no value tells (CLJE-18) |
+| `:clojure.renamed`, `:clojure.boxed`, `:clojure.converted`, `:clojure.within`, `:clojure.prims` | names, boxes, places and types c2j reads that no value tells (CLJE-18) |
 
 With the facts two operations also exist, a region a method:
 
@@ -27423,7 +27600,7 @@ and seven mutants of what the emitter gives (`mutants`), each over a form of cr9
 exchanged, -0.0 written 0.0, an overloaded method's types not said, a record's hash kept in an Object, a long's conversion to double lost.
 
 With clj-class-1222's fixtures (2026-12-22, evening): cr9.classes 34 of 34, cr9.final 4 of 5 (a `set!` of a field not mutable refused by
-name). In cr9.classes' `M` c2j writes a long field's `(set! ...)` as an array's element, which Java boxes, and the core the box: N5's rule
+name; since window-1224 4 of 4, the form in the check). In cr9.classes' `M` c2j writes a long field's `(set! ...)` as an array's element, which Java boxes, and the core the box: N5's rule
 for a field's new value now knows the fields of the deftype being read. An eighth mutant, `set-in-another-box`, puts that long in a Double.
 
 With them the census: every form equal, once the emitter was cured of what they showed: **a record's `hasheq` and `hashCode` kept their
@@ -27545,12 +27722,14 @@ numbers and the logs its store reads. For a source `*unit-code*` takes, the code
   leave; the `ns` form that opens arbace/core.ae.
 
 The judge (§33.3) now runs both sides with sites and with the form's real line, and compares the var, the arguments, the guard and
-the conversion of each site, the kinds of a def's constants and the base of every constant and class. Four controls more:
+the conversion of each site, the kinds of a def's constants and the base of every constant and class. Six controls more (two of them window-1224's):
 
 | control | the unit made wrong | found as |
 |---|---|---|
 | `link-lost` | a called root read for more than the call | `new: call ...Var/getRawRoot \| cast arbace.lang.IFn` |
-| `argument-boxed` | a long for a primitive fn boxed where it is made | `link: nothing \| static ...RT/longCast` |
+| `argument-boxed` | a long for a primitive fn boxed where it is made | `new: link \| cast java.lang.Number` |
+| `argument-conversion-other` | a primitive fn's argument converted unchecked | `static ...RT/longCast: "longCast" \| "uncheckedLongCast"` |
+| `argument-conversion-unsaid` | a call's own conversion of its argument taken for the source's | `new: {1 [true]} \| nothing` |
 | `conversion-other` | a primitive fn's value converted unchecked | `link: :unbox \| :unbox-unchecked` |
 | `line-as-number` | the line of metadata made by code a plain number | `static ...RT/map: const \| const` |
 
@@ -27708,17 +27887,18 @@ emitter leaves to c2j is a refusal of the program, whose answer would be c2j's),
 load, is counted and no road is said to have judged it. A known difference (known.edn) has a name, is counted, and is no "equal". Its own mutants:
 one row made a crash, every row of a road made a refusal, one row missing, each line of a program with a known difference changed by a character, a fifth of the programs not loaded (§33.16); each must fail on each road.
 A known difference covers its own line and no other (`known-line?`): the road's line is one of those written down for the program, whole, or it is the
-reference's but for a part both of whose texts are given. `cdiff/rows.edn` has 25 rows made up for the general ones, each with another fault beside it. The first harness wrote every error of
+reference's but for a part both of whose texts are given. `cdiff/rows.edn` has 26 rows made up for the general ones, each with another fault beside it. The first harness wrote every error of
 c2j's run as a refusal, and hid the emitter's throw below.
 
 **A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
 roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
 
-**The kept programs**: 60, by the JVM's 60 recorded rows (`--record`), 12 of them written by hand from what was found, 32 of the generator's small
-ones and 16 of the second's (§33.16), none of them refused on any road (there a refusal is a fault); then the judge's controls, eight on each road (a ninth on eval and on core, by k10 and k8), the rows made up and the seeding's, and twelve mutants of the roads
-(`cdiff.mutants`), six of them the cured faults put back, each held to the difference it must make. h2, h3 and h4 show two differences known on every
-road, each held there to its whole line, k8 one on the core's, k10 one on the evaluator's; the other 55 are equal. Two processes one after the other, 2 min 26 s on the
-loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
+**The kept programs**: 75, by the JVM's 75 recorded rows (`--record`), 27 of them written by hand from what was found, 32 of the generator's small
+ones and 16 of the second's (§33.16); a refusal is a fault there, but for x1 to x4, whose recur the JVM's compiler refuses and each road by that name. Then the
+judge's controls, five on each road and one more for each program with a known difference there, the rows made up and the seeding's, and eighteen mutants of the roads (`cdiff.mutants`), cured faults put back
+among them, each held to the difference it must make. The core's road, c2j's and emit's are equal on 69 and stage 0's evaluator on 57; the others' differences are known,
+each held to its whole line: until a seed holds the cures, but for k8 on the core (`line-a-long`) and p3 on c2j and emit, both below. Two processes one after the other,
+7 min 19 s on a host with a load of about 40. The gate's step is `core-clojure-diff`.
 
 **What was found and cured**, each with the fixture that differed before:
 
@@ -27732,31 +27912,69 @@ loaded host, 1.74 GiB at most. The gate's step is `core-clojure-diff`.
    analysis's reify is in the unit's events and in no code, and c2j emitted it as a deftype, its `create` calling a constructor it has not: a compile
    error of the whole build. A reify's event is none of a deftype now.
 
-5. *A box inside a constant* (k8, clj-constants-1224; core): an Integer, Short, Byte, Float or BigInteger was what the reader makes of its text
+5. *A Character given for a number* (h2, h3, h4, p1; every road): RT's `longCast` takes one as its code point; the JVM casts to Number first
+   (HostExpr.emitUnboxArg) and throws ClassCastException. The cast is there now for a ^long or ^double parameter, a primitive field and a host member's
+   parameter; `(long \a)` is 97 as before. Ruled (doc/JOURNAL.md, 2026-12-22 19:50 UTC) to be matched in the three together; c2j's text moves.
+6. *A parameter under `*unchecked-math*`* (h2, p1; every road) was converted by the checked cast; it is truncated, as by the JVM.
+7. *A recur of another type into a primitive local* (x1 to x4; the evaluator), which the JVM's compiler refuses and the evaluator ran.
+8. *A box inside a constant* (k8, clj-constants-1224; core): an Integer, Short, Byte, Float or BigInteger was what the reader makes of its text
    (§21.4, CR9-21), also as a map's key or value, in a set, a record or metadata; a constant holding a BigInteger beyond a long was refused.
-6. *A Float constant that is an infinity* (k8; emit): the emitter read `:datum "-Infinity"` by `float`, which refuses it; by Float's own parse now.
+9. *A Float constant that is an infinity* (k8; emit): the emitter read `:datum "-Infinity"` by `float`, which refuses it; by Float's own parse now.
+10. *An empty constant collection's metadata* (k9, clj-empty-meta-1224; c2j and emit): `'^{:a 1} []` was the class's `EMPTY`, its metadata lost in a
+   build in silence (c2j's `lift`, which the emitter shares); a constant of the pool now, and so is a record
+   without fields, `#my.Rec{}`, which was an empty map there (quoted it is one on the JVM too). The evaluators had both right. c2j's text moves only where
+   such a constant is quoted by itself. arbace/'s sources have none: of 1,041 read, 8 have an empty collection with metadata within a larger quoted form,
+   which the pool wrote rightly before; and none of the 74 sources of a compile with a log at the place took it (arbace.core and c2j's own in them).
+   One that a macro makes in another namespace would not have been seen.
+
+11. *A default method that a more specific interface declares again without a body* (`defaults`; every road): `(.remove (LI.))` of a deftype of ListIterator without a
+   `remove` gave Iterator's older default, and two unrelated defaults of one name gave the first. The JVM selects by JVMS 5.4.6: AbstractMethodError, and
+   IncompatibleClassChangeError. One rule in the Java forms' three evaluators and in j2g (`arbace.classes.interp`, `arbace.kernel.javaklass`, `arbace.j2g.model/impl-of`,
+   jrt's `SelectDefault` for a class made at run time; doc/go/J2G-SPEC.md, "A default method declared again").
+12. *A set! of a field that is final* (`finals`, `finalfields`; every road): an immutable field of a deftype or record was written, `(set! java.io.File/separator "x")` gave
+   IllegalAccessException. The target is evaluated and cast, the value evaluated and converted, then IllegalAccessError, as HotSpot's putfield and putstatic; an untyped
+   target is reflection's own IllegalAccessException. Such a field's modifiers are public and final (they were public alone).
+13. *`map->R` of a value that is not a primitive field's own box* (`creates`; the evaluator), which it converted: ClassCastException, as the three others gave.
+14. *A primitive return of another primitive class* (`fnreturns`, `methodreturns`; the evaluator): `(fn ^long [x] (char 98))` ran; it is refused by ObjMethod.emitBody's text. The JVM takes
+   the class itself, an int as a long, a float as a double, a long as an int, a double as a float, and what is not primitive.
+15. *A quoted symbol's metadata* (k10, `creates`; the evaluator) kept a sorted map sorted; it is rebuilt as every constant's.
+16. *The annotations of java.base's own classes* (`annotations`; every road): `(.getAnnotations Integer)` was empty, and since java-reflect-1224 refused by name, for
+   its type jdk.internal.ValueBased was in no executable. It, AOTSafeClassInitializer and Contended are in jdk/forms now and every annotation type of
+   the world is linked (`arbace.j2g.main`'s roots): 25 KB in a small program.
 
 The generator asks no `identical?` of numbers: a box is a value here (§33.3), and the core's evaluator gives one where the JVM makes two.
 
-c2j's emitted text of thirteen namespaces (arbace.math, string, set, walk, zip, instant, java.io, cr9.sample, records, unchecked, and the kept h2, h3
-and h4) is main's at 14da86f34d, byte for byte: 1,862,696 bytes.
+**DECISION CLJE-19 (not ruled by the user): the caller's unit decides how a call converts its arguments**, as on the JVM, the reference here. A call of a var
+whose arglist of that arity has a ^long or ^double parameter converts each such argument at the call, before the next one's code runs, by the caller's
+`*unchecked-math*` (the JVM's `.invokePrim`), linked or not (`arbace.c2j.emit/var-prims`; the lowering's `call-args`; the evaluator's
+`InvokeExpr.converted`). Where the caller is not known (`apply`, a higher-order fn, a fn in a local) the callee's entry converts by its own unit's. So a link
+needs no flag of the callee's, and its key and facts are as they were.
+
+What the call converts is `:clojure.converted` in the unit (window-1224): the box of a value the call itself unboxed, `(i32? (quot x 3))` with a ^long
+parameter. c2j decides by the argument as the source gives it whether the caller gets a worker (`invokeSpec`), and the emitter reads through this
+conversion to that argument; before, such a caller lost its worker and its code differed from c2j's, its answers not (`matint/seq-of`, and `prim-of-op`
+of cr9.sample). The conversion itself is the JVM's on both sides: the frozen compiler on HotSpot 26 writes `checkcast Number`, `RT.longCast(Object)`,
+`invokePrim` at the call, and gives a long expression as it is.
+
+**What proves the evaluator's side.** No stage 0 was built with it. Its source, arbace/lang/Compiler.ae with arbace/lang/go/'s halves, was run as a class of
+another name on the interpreter of the Java forms, its natives stage 0's, and gave the JVM's row for each of the 52 programs of cures 1 to 10, the ten that stage 0's own
+evaluator differs on among them, and for `creates`, `fnreturns`, `methodreturns`, k10 and `finalfields`. `finals` differs in three rows, where the class is stage 0's Dyn's: the field's
+modifiers, reflection's set by them, and the loader's name in a cast's text. `defaults` is not run so: its selection is j2g's and jrt's, in a program built anew. Not run: the evaluator compiled to Go, the class files' natives (`CFGo`), its speed.
 
 **What differs still**, by name in known.edn:
 
-- `recur-accepted` (eval): a recur of a value that does not match a boolean, char, byte or short loop local is refused by the JVM's compiler and, by
-  name, by c2j, the core and the emitter; the evaluator runs it (`arbace.lang.Compiler`'s compileRecur has no check).
-- `char-as-number` (every road): a Character given for a ^long parameter, a number's field or a static method's number is its code point, for RT's
-  `longCast` takes one; the JVM casts to Number first (HostExpr.emitUnboxArg) and throws ClassCastException.
-- `parameter-checked` (every road): a ^long or ^double parameter under `*unchecked-math*` is converted by the checked cast; the JVM truncates.
+- `call-before-def` (c2j and emit; p3): a call written before its fn's `defn` (after a `declare`). The JVM's compiler knows no arglist there, so the call is the boxed one and
+  the callee converts, after all the arguments. c2j writes a unit when every one is loaded and knows the parameters: the caller's rule is
+  applied. It shows only when the two units' `*unchecked-math*` differ, or in what a later argument did before a throw. The evaluator and the core match.
+- `char-as-number`, `parameter-checked`, `recur-accepted`, `record-create-converted`, `return-mismatch-taken`, `symbol-metadata-live` (eval): the evaluator of the seed, until one holds
+  the cures 5 to 7 and 13 to 15; on every road where the program calls `eval` itself.
+- `default-selected`, `final-set`, `annotation-unlinked` (cures 11, 12 and 16): the seed's jrt, classes made at run time, evaluator and world, on every road until a seed holds them.
 - `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
   test/c2j/prim_fns.ae's f5).
 - `line-a-long` (core; k8, and in a seed the line in a compile error's data): `(class (:line (meta '(1 2))))`, and a def's, is Integer on the JVM and Long there (CR9-21).
 - `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
-
-`char-as-number` and `parameter-checked` are cured in c2j, the core and the evaluator together on the branch clj-long-1223, after the goal and before the next seed, since c2j's text
-moves (doc/JOURNAL.md, 2026-12-22 19:50 UTC, the Character; the conversion under `*unchecked-math*` is of the same places). `recur-accepted` is there too.
-
-**DECISION CLJE-19: under which `*unchecked-math*` a linked call converts an argument** is clj-long-1223's, with the conversion.
+- In no kept program: a fn with a primitive parameter redefined (`with-redefs`) by one without. The JVM's `.invokePrim` throws ClassCastException; every road here
+  calls the new fn, now with the converted argument.
 
 **DECISION CLJE-20 (as recommended, 2026-12-23): the kept programs' place in the gate.** (a) **A step of its own**, `core-clojure-diff`, because the core road reads
 the core's tables (`:core-tables`), which core-clojure-emit does not declare. (b) At the end of core-clojure-emit, its inputs extended.
@@ -27809,13 +28027,54 @@ refused it by another error, a later form's: named by itself now.
 
 **What was found.**
 
-1. *The core's road and c2j's, in constants*: the boxes of §33.15's 5; an empty collection's metadata lost in a build (clj-empty-meta-1224).
+1. *The core's road and c2j's, in constants*: the boxes of §33.15's 8; an empty collection's metadata lost in a build (clj-empty-meta-1224).
 2. *The evaluator alone* (known.edn; each is cured with a new seed only): `record-create-converted`, `(map->R {:n 1.5})` of a ^long field converted, where the
    JVM and the other roads throw; `return-mismatch-taken`, a ^long fn whose body is a char or a byte, which the JVM's compiler, c2j and the core
    refuse; `symbol-metadata-live` (k10), a sorted map or a map entry in a quoted symbol's metadata kept as it is.
 3. *The harness*: the core's lowering names no evalN, so `fn--N` was cut from its names where the JVM's kept it; every unnamed fn before the first name is
    cut on each road now (`cdiff.rt/clean`). An AbstractMethodError's and a module's wording are the host's. `Math/cbrt` and `Math/pow` are HotSpot's
    intrinsics on amd64, whose last digit is not `StrictMath`'s, which jrt gives (doc/go/JRT-NOTES.md): the generator draws `StrictMath`'s.
+
+### 33.17 Programs as people write them (clojure-ordinary-1225)
+
+93 programs in `test/core/clojure/cdiff/ordinary/`, 80 by a list of what people use (sequences, transducers, multimethods, protocols, refs, agents, macros,
+Java's collections, a bank, an interpreter, a tokenizer, ...) and 13 more on what the 80 brought up. Each prints what it finds. By hand:
+`bin/core-kernel clojure-diff --programs DIR [NAME ...]`, the reference the frozen jar on Java 26. What the four roads and the JVM differed in:
+
+1. *The core refused two things people write*: a fn given where Java wants a functional interface (`(.filter s even?)`, a let local hinted by one) and a
+   method as a value (`(map String/.trim xs)`). Both are lowered now, as c2j has them: `Evaluator.fiAdapt` called with the interface's class, and
+   the fn c2j makes of the method (`qualified-method-expr`). Kept program `methodvalues`, two mutants.
+2. *A fn's value where the interface's method answers a boolean* (Predicate, BooleanSupplier): compiled code on the JVM casts it to Boolean, so
+   `(.removeIf l #{1})` throws; every road of ours took its truth, as the JVM does in a call by reflection only. Cured in `Evaluator.fiAdapt`
+   (`FIFn`), with the words of its cast of an object that is no fn. The JVM calls the fn's `invoke`, so a `reify` of IFn with an invoke alone will do; ours called
+   `applyTo`, an AbstractMethodError (the reader's find). Cured there too, for a site compiled code or the evaluator resolves; a call by reflection
+   still goes by `applyTo` (arbace.j2g.fromfn). Kept program `fibool`; known.edn has stage 0's lines until a seed.
+3. *A let local hinted by a class that is not imported, the hint never needed* (`(let [^Comparator c >] (sort c xs))`): the JVM and the evaluator take it; c2j,
+   the core and the emitter stopped, for `AST/node` asked for the binding's class, which nothing read. It asks no more. `ordinary/o93`, not kept:
+   a road that throws cannot be a known difference, so it is to be kept with the seed that has the cure.
+4. *Not cured*: `proxy` of a class the Go build has no proxy of is refused by name (`java.io.FilterReader`; doc/go/EVAL-NOTES.md); `Math/exp`'s last
+   digit, as `Math/cbrt`'s above.
+
+### 33.18 The libraries, and the core's less used parts (clojure-libs-1225)
+
+80 programs in `test/core/clojure/cdiff/libs/`, about 2,700 forms, each printed with its value or its exception's class and message: 53 over the vendored
+libraries (string, set, walk, zip, edn, pprint with cl-format, test with tap and junit, data, stacktrace, template, inspector's text side, instant,
+spec.alpha, java.io, java.process, java.shell, reducers, datafy, main, repl, reflect, the core protocols, server's prepl, xml's elements, math) and 27 over
+transducers, iteration, tap>, agents, refs, delays, vars, hierarchies, records, `ns`, reader conditionals, tagged literals, the reader, the printer, how much a lazy
+sequence computes, chunks, macros, arities, numbers, order, names, arrays, transients, Java's collections, the compiler's errors. By hand, as §33.17's. What
+the four roads and the JVM differed in:
+
+1. *A field given twice* (`(deftype T [a a])`, `(defrecord R [a b a])`, `[x-y x_y]`): the JVM refuses the class, every road of ours made it, the last field's
+   value under the name. `NewInstanceExpr.compileStub` refuses it with the JVM's error now, by name and class of value as the JVM has them (a `^long a`
+   beside an `a` is two fields). Kept program `twofields`; known.edn has stage 0's lines until a seed. A method given twice was refused already; one given twice
+   to `definterface` is still taken.
+2. *A macro called with a wrong number of arguments, on the core's road*: `Wrong number of args (2)` for none, the two hidden arguments counted.
+   `macroexpand1` knows a macro's own error by the fn's name, and corejrt's ArityException had it demunged. Kept program `arities`.
+3. *By design, not judged*: `arbace.xml/parse` (RPS56: the Go build has no SAX; `emit` and the elements are judged); `:line` in a constant's metadata a long on the
+   core's road (known.edn's `line-a-long`); more than four primitive parameters taken (`prims-over-4`); a file of `.ae` in what a load looked for.
+
+The check itself had two faults: c2j's road refused a deftype of a core protocol (`arbace.core.protocols/IKVReduce`), whose interface is evaluated here and a
+class of the program in a build (`arbace.lang`'s interfaces, `IProxy` among them, keep the emitter's own answer), and its stand-in of `AOTRestFn` computed one element more of `apply`'s sequence than AOTRestFn does.
 
 ## 34. The passes over the flat dialect
 
@@ -28919,6 +29178,32 @@ The other two routes' plants:
 - **native**: core-mlir-native's list has the seed. emit-sample gives its image a wrong template in `@k` (`arbace.kernel.native
   mutate semantic@k`: on arm64 the first mul is made an add, on amd64 the first add a sub). The image's output must then
   run to status 0 and print another output than the evaluator's; a crash or a refused load is not counted as told (a656's R5).
+
+### 35.15 The words both roads refuse (mlir-words-1224)
+
+Built as main ruled, not ruled by the user. Three attributes were read and dropped in silence on both roads. mlirflat now refuses
+each by name, in the same words as mliri (doc/mlir/MLIRI.md §19), so the census classes them together:
+- **a memory space that is not an integer** (`#gpu.address_space<workgroup>`). MLIR's lowering to LLVM has no address space for
+  it (TypeConverter.cpp:498-506). `memspace!`, called by `strides-of`, refuses it: `memory-space: a memref in the memory space S,
+  not an integer`. An integer space (`memref<10x3xf32, 0>`) lowers as before.
+- **a layout of no kind the lowering knows** (the test dialect's `#test.memref_layout<"hello">`, TestMemRefLayoutAttr, the one
+  MemRefLayoutAttrInterface besides affine_map and strided that the reader takes: arbace.repr.mlir.builtin-checked's attr-role).
+  MLIR takes its strides from the interface (BuiltinAttributeInterfaces.cpp:161-200); `strides-of` took it as the identity's, a
+  silent wrong answer. It is now refused, `layout: a memref of the layout L`, first in the list or alone; `test-layout?` keeps
+  `memspace!` from calling it, alone and so last, a memory space.
+- **a store to a constant memref.global** (MemRefOps.td:1170-1173, 1202-1204). The store is undefined, and in the lowered program
+  it writes read-only memory. `symbols` records the global's `:constant`; memref.get_global's value then carries `:const-global`.
+  `writable!` refuses a memref.store, memref.copy, memref.atomic_rmw, vector.store, vector.maskedstore or vector.transfer_write
+  into that value: `global: a store to the constant global @NAME`. A store through a subview, cast or call of the global is not
+  seen; there mliri faults at run time (§19 of MLIRI.md), and mlirflat writes its copy. The attribute table reads `constant`
+  (attrs.ae).
+
+The fixtures are refused-memspace.mlir and refused-constglobal.mlir, rows of mlir-flat-sample.list with the classes `memory-space`
+and `global`. Both lower at the base 24090a23af. Their controls in mlir-flat-controls.list, the mutants `:memory-space` and
+`:const-store`, leave the refusal out, and the judge must report the program lowered. refused-layout-test.mlir (the layout
+before a memory space) and refused-layout-alone.mlir, class `layout`: at 7f46602985 the first lowers and the second is refused as
+a memory space; their control is `:unknown-layout`. Since this branch, `mlir-flat sample` judges
+every control that has a fourth column this way, as it judged `attr`'s alone before.
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
@@ -31287,7 +31572,7 @@ source completes at run time) is held by any listed member and holds them.
 
 | verb | its list | the source's controls, read so | the results |
 |---|---|---|---|
-| java-klass | `klass_ctls` (17), `klass:permits`, `klass-refuse:enum`, and the `klass:` keys of `arbace.kernel.jvmeval`'s `controls` map (`pkg-private conflict forname`: jvm-eval runs them, its own list held to that map there) | `(ctl? "WHAT")` of arbace/kernel/javaklass.ae, `klass:WHAT`; java.ae's `(ctl? (str "klass-refuse:" KIND))`, the family `klass-refuse:*`: 22 with the family | `controls`: each of its own reached its verdict |
+| java-klass | `klass_ctls` (17), `klass:permits`, `klass:world-default`, `klass-refuse:enum`, and the `klass:` keys of `arbace.kernel.jvmeval`'s `controls` map (`pkg-private conflict forname`: jvm-eval runs them, its own list held to that map there) | `(ctl? "WHAT")` of arbace/kernel/javaklass.ae, `klass:WHAT`; java.ae's `(ctl? (str "klass-refuse:" KIND))`, the family `klass-refuse:*`: 22 with the family | `controls`: each of its own reached its verdict |
 | java-emit | `emit_controls` (controls' table, 12), `emit_world` (3) and `emit_world_store` (`store door store-name`), `emit_run_faults` (`late-read widen new-init`), `emit_compiled_fault`: 18 | `(ctl? "WHAT")` of javaemit.ae, `(= "WHAT" je/*control*)` of javaemit_j2g.ae, `(= je/*control* "WHAT")` of javaemit_check.ae: 18 | `controls` and `world` each theirs; `run` and `compiled` as before (a fault not found is a FAIL by name) |
 | bound-sample | `bound_ctls_PART` for cross, duo, trio, quartet, quintet and compiled; the parts' loops take their lists from them | tools/boundrun's Go: `VAR == "NAME"` and `!=` (ctl, c, s.what, the variable's `os.Getenv`), the case labels of a `switch ctl`, the families `os.Getenv(...) == "skip-"+side` and `strings.CutPrefix(ctl, "depth-")`: 23 with 2 families | each part's controls a verdict (`control NAME: ...`) |
 | managed-sample | `managed_ctls` (9) | tools/managedrun's `switch c := os.Getenv("MANAGEDRUN_CONTROL")`, its case labels: 9 | each a run (mrun, grid and the re-entrant force's write it down: they run in subshells) |
@@ -33023,7 +33308,7 @@ arm64's `adds` of a shifted register; `W0 [X0 0 32 :zero]`, `WZR :zero`:
 | a memory operand's five parts | five names of the pattern and a definition `(ea base scale index disp)`, which cuts an address of 32-bit registers by `width`. A segment is matched by its name, with its base's cell, or by `nil` |
 | `lock add` | a row of its own with `{:mods [lock]}` and `rmw` |
 | `mul`, `div` through RDX:RAX | the cells by name, `(join RDX RAX)`; the division's error a `trap` before it |
-| `rep movs` | `while` over `let` names, the cells set after |
+| `rep movs` | `while` over `let` names, the cells set after (a name the loop makes again is no known number after it: mach-amd64-rep-known) |
 | `push`, `call`, `ret` | the stack's cell set, `st` and `ld`; `(ret (ld u64 RSP))` |
 | `movsd` | from a register `(join (hi a) (lo b))`, from memory `(wide u64 (ld u64 p))` |
 | an extended register, option and amount in one number | a `case` over `cv`: `(cv i8 x)` is a negative number for a byte's upper half, whatever reads it |
@@ -33326,7 +33611,8 @@ threads are involved: one thread's state, the threads a program makes are §44.1
   and taken back after it (a call's cost), and the address after the call is kept in the state (`:pc`).
 - **rt_sigaction**: the judge keeps the program's handler, flags, restorer and mask of each signal in a table of its own, and tells crt one handler
   for all, `mach$signal`, by rt_sigaction's struct as crt takes it (riscv64's has no restorer and its mask at 16). The old action is the program's,
-  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
+  in its instruction set's struct, its flags those Linux keeps (since 5.11, `UAPI_SA_FLAGS`: SA_RESTORER only where the instruction set defines it, not on
+  riscv64; never SA_UNSUPPORTED), as a program that asks which it has finds them (riscv-ordinary-1225: `mach-riscv64-sigflags`, control `:signal-flags-unknown`). `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
   `prlimit64` (for `RLIMIT_SIGPENDING`) are handed on besides; `rt_sigreturn` itself traps by
   name, since only a handler's return to its restorer makes it here.
 - **When**: crt calls `mach$signal` where it delivers (CS11): inside a system call, before its result. `mach$signal` keeps the signal and its
@@ -35264,6 +35550,46 @@ Built as recommended, not ruled by the user (main's five points of 2026-12-23). 
 |---|---|---|---|
 | CRS23-A8-B24 | FPCR's rounding mode a cell where a program or a handler's frame may write it, folded to to-nearest elsewhere; MSR of any other control a trap by name | every FPCR field a cell; FPCR a cell in every program | `fesetround` writes the mode alone; a cell nothing writes would change every unit's state and every float row's text |
 
+### 47.14 The vector families (arm64-neon-1225)
+
+Built as recommended, not ruled by the user (main's list of 2026-12-25, from the 14 programs of arm64-ordinary-1225 the core refused for
+a missing row). 600 records in families, each lane by one rule, `:defs`' `v-` helpers over `q-each` (§47.12): a lane J of W bits of a
+64-bit half (`vl`), a lane's operation F of W and two lanes (`e-` for integers, `fv-` for floats with S 0 the lane and 1 its exceptions),
+and a Q form's halves (`vq`, `vq1`, `vqi`), widened (`vwide`), narrowed (`vnar`, `vnari`), pairwise (`v-pair`, `vpq`, `v-pl`) and across
+(`red` of `r2`, `r4`, `r8`). The families:
+
+- integers, every arrangement: mul, mla, mls, neg, abs, cmeq, cmgt, cmge, cmhi, cmhs, cmtst and the comparisons with 0, smax, smin,
+  umax, umin, sabd, uabd, saba, uaba; addp and the max and min pairs; addv, saddlv, uaddlv, smaxv, sminv, umaxv, uminv;
+- widened and narrowed: umull, smull, uaddl, saddl, usubl, ssubl, uabdl, sabdl and their 2 forms, umlal, smlal, umlsl, smlsl, uabal,
+  uaddw, saddw, usubw, ssubw, uaddlp, saddlp, uadalp, sadalp; xtn, addhn, subhn, shrn and their 2 forms; ushr, sshr, shl of 8- and
+  16-bit lanes, usra, ssra;
+- zip1, zip2, uzp1, uzp2, trn1, trn2 of every arrangement; ext; tbl and tbx of one register; umov, smov, ins of a general register, dup
+  of a lane; udot and sdot, by vector and by element;
+- floats of 2s, 4s and 2d: fadd, fsub, fmul, fdiv, fabd, fmax, fmin, fmaxnm, fminnm, fcmeq, fcmgt, fcmge, fmla, fmls, the pairwise
+  forms and the scalar pairs, fmaxv, fminv, fmaxnmv, fminnmv; scvtf, ucvtf, fcvtzs, fcvtzu, fcvtn, fcvtn2, fcvtl, fcvtl2; fmov's
+  immediate. Max and min take `nan2m` and `nan2nm`, nan2 without its default NaN, which two numbers never give (the scalar rows' pinned
+  corner);
+- ld1 and st1 of one register, post-indexed by the register's size (Xm the zero register, a row of its own first) or by Xm; ld1r and
+  its post-index; ldr of Q by a register (the str of X was a row), str of Q by W;
+- crc32 and crc32c of B, H, W and X, by linearity: the remainder of 64 bits is the xor of one constant a bit, each bit's own remainder
+  computed once by the bitwise rule; K bits are the top K of 64 (`crc32-of`, `crc32c-of`); fabd of S and D; fcvtns and fcvtnu.
+
+The judge (§47.3): a vector float record's read Q registers hold a float of its width in every lane, drawn as an S or D float is, and in
+a directed state lane K of the I-th read cell is the directed float (L I + K); the comparisons, greater and less of every arrangement are
+lane-edged (§47.12: equal lanes, which random ones never give); ld1, st1 and ld1r are accesses of their bytes; ext's and fmov's
+immediates are drawn. Nine controls: cmgt unsigned, umull2 of the lower halves, addv of 16b's lower half, smov zero-extended, udot of
+signed bytes, tbx zeroing out of the table, fmaxnm as fmax, crc32cx by crc32's polynomial, ld1r of 4s into the lower half: each differs
+from the processor. Measured 2026-12-25 on this host (the whole step, `bin/core-kernel asm-arm64-meaning`, 1 4 1): 1,515 records, 6,731
+instructions, 26,924 states, 707 alignment faults, none differing, every corner met but the 36 pinned before, 114 controls ok; 25 min 50
+s and 5.4 GiB at most (the step's `:mem-gib` 6 since). The first run of the new records found sabdl's widened lanes wrong: the
+difference of the lanes zero-extended, not of their values (65 states of 6 records, the processor and a64i alike); `e-sabd` takes
+both with their sign since.
+
+Not built, named: the lists of two, three and four registers (ld1 and st1 of two to four, ld2 to ld4 and st2 to st4, tbl and tbx of
+two to four): the decoder's table has no class of them (`QQ`, `DD` and their kin nil); frsqrte and frecpe (the estimates' tables),
+frsqrts and frecps (their one rounding of a step that halves); sha256h, sha256h2, sha256su0, sha256su1 (their rounds, more than a few
+lines); the half-precision and rounding forms (fcvtn of 4h, rshrn, raddhn, srshr).
+
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
 The core's native back end (`arbace.kernel.native`, its amd64 and arm64 emitters) writes a fixed sequence of instructions, a template, for
@@ -35512,7 +35838,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 
 - **resolution before selection** (JVMS 5.4.3.3, 5.4.3.4): a call whose owner is one of the program's classes is resolved from that
   owner (its superclasses and superinterfaces; an interface's, Object's; a class of the world's by reflection, or, for a method its
-  reflection does not list, the host's `superHas` as the JVM crop's runner asks, arbace.kernel.java's `world-super-has?`); unresolved, NoSuchMethodError at the call with
+  reflection does not list, the host's `superHas` as the JVM crop's runner asks, arbace.kernel.java's `world-super-has?`, or one it leaves abstract, `world-abstract`); unresolved, NoSuchMethodError at the call with
   HotSpot's message (`'void Prot.nope()'`), never a subclass's method selected;
 - **invokespecial of a superclass's method** selects from the current class's direct superclass (ACC_SUPER, taken as set since SE 8);
 - **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);
@@ -35655,7 +35981,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
 | `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
 | `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
-| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `the operands are a vector of value names: [nil]` |
+| `jvm-lambda-validate` | LambdaMetafactory's validation undone, every lambda lowered as before (§49.11) | silent-lambda | `core-refused: method: a lambda of arity 1 for (II)I` |
 | `jvm-lambda-number` | a reference no box returned as a primitive unboxed with no cast to Number (§49.11) | silent-lambda | `retObjToIntBad=java.lang.ClassCastException: class java.lang.String cannot be unboxed to a primitive` |
 | `jvm-lambda-alt-args` | altMetafactory's arguments read as before: a negative count none, past the bridges refused by name (§49.11) | silent-lambda | `core-refused: method: altMetafactory's arguments past its bridges` |
 | `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
@@ -35689,20 +36015,28 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-site-again` | a lambda site's absent class asked again at every execution, its cause each time (§49.12, G5) | silent-lambda | `absentHandleDescAgain=java.lang.NoClassDefFoundError: Nope; cause java.lang.ClassNotFoundException` |
 | `jvm-k7-named` | kind 7's class the declaring one from the reference, the caller's own whenever the reference names it (§49.13) | silent-kind7 | `Kh=G1.m` |
 | `jvm-handle-link` | a LambdaMetafactory site's handle linked by no check, as before (§49.14) | silent-handle | `corejrt: no method HlC.nope()` |
-| `jvm-iface-statics` | an interface's static or private method found through a subinterface or a class, as before (§49.15, H1) | silent-link | `Sl06=I.is` |
+| `jvm-iface-statics` | an interface's static or private method found through a subinterface or a class, as before (§49.15, H1) | silent-link | `corejrt: no method SlJ.is()Ljava/lang/String;` |
 | `jvm-class-ref` | a handle's and a class constant's class not checked for its access, as before (§49.15, H2) | silent-link | `SlQ30=class sp.SlH` |
 | `jvm-protected-ref` | a protected member's access without its reference's class, as before (§49.15, H3) | silent-link | `SlC01=A1.pr` |
 | `jvm-ctor-access` | a constructor's access not checked at invokespecial `<init>`, as before (§49.15, H3) | silent-link | `SlPb=P0` |
-| `jvm-default-conflict` | invokespecial's selection of conflicting or re-abstracted defaults not asked, as before (§49.15) | silent-link | `SlQs=Ia.dm` |
+| `jvm-default-conflict` | invokespecial's selection of conflicting or re-abstracted defaults not asked, as before (§49.15) | silent-select | `9a java.lang.AbstractMethodError: 'java.lang.String Zsel$Mo.b()'` |
 | `jvm-site-order` | a site's absent classes all asked before its handle's own linkage, as before (§49.15, H4) | silent-link | `SlX1=java.lang.NoClassDefFoundError: Nope` |
 | `jvm-field-handle` | a field's handle not resolved as a field before the metafactory, as before (§49.15, H5) | silent-link | `SlF1=java.lang.LinkageError` |
 | `klass:world-first` | javaklass: an interface's default in place of a world superclass's method, as before (§49.15) | silent-link | `SlL1=42` |
 | `klass:conflict-via` | javaklass: the defaults' walk through the class's direct interfaces alone (§49.15) | silent-link | `SlQ16=Ia.dm` |
+| `klass:mixed` | javaklass: an interface of the JDK's not weighed beside the program's, the program's default answered (§49.15) | silent-mixed | `0 ZmS` |
+| `klass:world-abstract` | javaklass: an abstract method of a JDK superclass hides no interface's default, as before (§49.15) | silent-mixed | `21 9` |
 | `klass:reabstract` | javaklass: no AbstractMethodError of an interface that makes a default abstract again (§49.15) | silent-link | `SlQ62=Iq.dq` |
 | `klass:abstract-super` | javaklass: a superclass's abstract method gives way to an interface's default (§49.15) | silent-link | `SlH5=Ia.dm` |
 | `jvm-get-method` | Class.getMethod of a program class the host's alone: of two unrelated defaults the last (§49.15) | silent-link | `SlR4=public default java.lang.String SlIb.dm()` |
 | `jvm-site-type` | the method type of a call of MethodHandle's or VarHandle's signature-polymorphic methods not looked at for an absent class | absent-types | `null=java.lang.TypeNotPresentException: Type Gone not present` |
 | `jvm-site-handle` | a lambda site's handle linked after all its classes, as `jvm-site-order` (jvm-resources-1224's name; §49.15) | site-order | `0 java.lang.NoClassDefFoundError: Nope` |
+| `jvm-world-result` | a world method found by its name and parameters alone, as before (§49.17) | silent-select | `19a 1` |
+| `jvm-world-absent` | a world method's or constructor's absent parameter class not asked, the whole program refused, as before (§49.17) | silent-select | `Class not found: Nope` |
+| `jvm-special-abstract` | invokespecial's abstract selection by javaklass alone, as before (§49.17) | silent-select | `8a java.lang.AbstractMethodError: Zsel$Mid.m()Ljava/lang/String;` |
+| `jvm-iface-public` | an invokeinterface's selection not asked whether it is public, as before (§49.17) | silent-select | `10a Low.zm` |
+| `jvm-lambda-crack` | a static handle's declaring class not asked for its access, as before (§49.17) | silent-select | `16a Hs.hs` |
+| `klass:abstract-text` | javaklass: an abstract method selected named `C.KEY`, as before (§49.17) | silent-select | `0a java.lang.AbstractMethodError: Zsel$Ab.ab()Ljava/lang/String;` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -36647,7 +36981,23 @@ name the rest. The resolution's parts, each asked by every instruction and handl
   GetMethod replaces on an equal return type too; window-getmethod-1224 cures jrt). Control `jvm-get-method`.
 - javaklass's `vtable!` (JVMS 5.4.6, the superclass chain first): a world superclass's method that is not abstract keeps its
   slot from an interface's default, not only from an abstract method (aa590's find on jvm-link-loader-1224: `class L extends
-  ArrayList implements I`, I's default size(), answered the default). Control `klass:world-first`.
+  ArrayList implements I`, I's default size(), answered the default). Control `klass:world-first`. An abstract one keeps it too
+  (AbstractCollection's size: AbstractMethodError, where the default ran; world-conflict-1224). Control `klass:world-abstract`.
+- *A world interface's default beside a program's* (world-conflict-1224), no class of the chain declaring the method, on classes compiled
+  apart: `class K extends AbstractList implements S`, S given a default stream() after K was compiled. The program's default ran without
+  a word on every road. HotSpot weighs all interfaces alike: "Conflicting default methods: java/util/Collection.stream S.stream", and
+  "Method K.KEY is abstract" where the program's interface declares the JDK's default again without a body.
+  - `arbace.classes.env/mixed-defaults` decides it once for the interpreter (`mixed!`) and javaklass (`mixed`, noted with `conflicts!`),
+    from the class objects and the JDK's reflection; only a key that both a program's and a world's interface declare is asked, so a
+    class without both pays one look at its interfaces. The loader has its own (`arbace.lang.Bytecode/mixedMethod`, `worldHides`).
+  - The error is a method of the class's table, so a call from the JDK's code (Collections.unmodifiableCollection's stream) and
+    Method.invoke meet it as a plain call does. The names are in the order the class declares its interfaces, which getInterfaces
+    of a class made at run time does not give (the program's first).
+  - b2j's overpass names HotSpot's text for the re-abstracted default (`link/world-default?`).
+  - An interface of the program's that inherits both defaults has the error for `I.super.m()` alone (`default-conflicts` on the core, which
+    takes the world's classes by reflection beside the class files'); a class that implements it and declares the method is not touched.
+  - Program silent-mixed (test/core/kernel/jvm_eval/sil-mixed.ae, class Zmx, 25 rows): java 26's lines on the core and b2j; the loader's
+    by a copy of it evaluated from the checkout, on the executable owed at a build. Control `klass:mixed`.
 - `lambda!`'s order (H4): the classes before the handle (the site's type, the interface method's, the handle's owner), then the
   handle's own linkage, then the handle's descriptor's, the dynamic type's and the rest; an absent class in the third argument no
   longer hides the handle's NoSuchMethodError. Control `jvm-site-order` (and `jvm-site-handle`, jvm-resources-1224's name of the
@@ -36663,24 +37013,20 @@ name the rest. The resolution's parts, each asked by every instruction and handl
   host's reading; SlR1 to SlR4 the reflection of SlCq and SlCd, SlR3 and SlR4 the core's until java answers hotspot-link-3).
   Main's 243 rows on the cured core: 14 silent where there were 34.
 - **Not cured, named**:
-  - *The Lookup's own checks after the VM's* (A23, B03, C02): a handle on a public static method of a public class declared in
-    a package-private superclass ("is not direct or cannot be cracked"), a protected constructor by kind 8 and a protected
+  - *The Lookup's own checks after the VM's* (B03, C02; A23, a public static method declared in a package-private superclass,
+    is cured in §49.17): a protected constructor by kind 8 and a protected
     static through a sibling by kind 6 ("member is protected: ..., from class C (unnamed module @...)"). The texts hold a module's
     hash.
   - *World classes* (A55, B04, B21, B22, P8, Q46, Q50, Q51, F30): List.of by a Methodref, ArrayList.of, ArrayList.size by an
     InterfaceMethodref, Object.clone on a Cloneable program class from another class, and their plain twins. The core asks a
     world class's members by reflection only where it must; a missing world method ends in core-refused (A49, Q47), a static
     handle on String.length in NullPointerException (A50, Q48).
-  - *A package-private method behind invokeinterface* (Q63: java's IllegalAccessError at the selection; the core calls it).
   - *Selection's receiver check of kind 7* (X8: java's ClassCastException at the invocation, the core's
     WrongMethodTypeException).
   - *An overpass's frame* (the pack hotspot-link-3's SlT1 and SlT2, not in the fixture): java 26's first frame of the
     AbstractMethodError and of the IncompatibleClassChangeError is the overpass's own, `SlCq.dq:-1` and `SlCd.dm:-1`, since
     classFileParser.cpp marks a method hidden only for @Hidden. On the core every throw's frames are the host's.
   - *The verifier's invokespecial of an interface that is no direct superinterface* (Q68: VerifyError; the core answers).
-  - *AbstractMethodError's texts* (Q36, Q37, Q65): the core's runtime names `C.KEY`; java names the method or the receiver.
-  - *A world interface's default beside a program's*: not asked by `default-conflicts`.
-
 
 ### 49.16 The class verifier (core-verify-1224)
 
@@ -36738,6 +37084,40 @@ rest ran. `String f(Object o)` returning o printed 7 where HotSpot and the loade
   class the host cannot define is not verified: a line on stderr, and the count line's `verifier` as refused.
 - The rows found a fault in the loader, cured: `Bytecode/link` linked the superclass and not the superinterfaces (JVMS 5.4;
   HotSpot's InstanceKlass::link_class_impl), so a class ran whose superinterface the verifier refuses.
+
+### 49.17 What a call selects (jvm-core-link-1224)
+
+The rows of b2j's fixtures world-result, link-errors, link-site and package-lines (jvm-link-loader-1224's and
+jvm-resources-1224's, java 26's lines) that the core still answered otherwise once §49.14 and §49.15 were in:
+
+- **A world method by its whole descriptor** (`world-no-method?`; JVMS 5.4.3.3): `Math.abs(int)` as a long's was called, the
+  host's method found by its name and its parameters. It is NoSuchMethodError when methods of that name and those parameters are
+  found and none has the descriptor's result, nor one that the descriptor's class, but Object, is a supertype of: there the
+  JDK has a bridge, which jrt's reflection does not list, or no method, and which is not known here, so the call is made (the
+  loader's rule and b2j's). A parameter's class that is absent is NoSuchMethodError too, a constructor's also: HotSpot compares
+  descriptors and loads no class for it. A LambdaMetafactory handle on a world method asks the same. No method found by the name
+  and parameters: the call as before. Controls `jvm-world-result` and `jvm-world-absent`.
+- **An abstract method selected** (linkResolver.cpp's throw_abstract_method_error): "Receiver class R does not define or inherit an
+  implementation of the resolved method 'abstract T m(P)' of interface I.", and "Selected method is ..." where a class declares
+  another than the one resolved (`javaklass`'s abstract-text, on the Java forms' road too). Control `klass:abstract-text`.
+  invokespecial's (`special-abstract`, linkResolver.cpp:1277 and :1327): "'T C.m(P)'", C the class named, or the interface that
+  declares it when no class does; where an interface above declares a default, `default-conflicts`' text. Control
+  `jvm-special-abstract`.
+- **An interface's selection that is not public** (`jvm-iface-public`; JVMS 6.5 invokeinterface): IllegalAccessError naming the
+  receiver's class and the method, asked at run time, and only where a class of the program declares the key neither public nor
+  private (javac makes none). A lambda's body that calls through an interface asks it too. Control `jvm-iface-public`.
+- **A static handle whose declaring class is out of reach** (o/Vis.hs of the package-private o/Hs): LambdaConversionException
+  "MethodHandle()String is not direct or cannot be cracked", from the metafactory's constructor. Control `jvm-lambda-crack`.
+
+**One selection on every road** (java-join-1224; the fixture `default-select`, java 26's 17 rows, on the core, b2j and the loader):
+the forms' interpreter weighs an interface's method by one function (`arbace.classes.interp/select-default`: the vtable's, and
+super.m()'s by `method-of`), the core by `conflicts!`, the loader by `Bytecode/defaultMethod`, b2j by `link/overpasses`, jrt by
+`SelectDefault`. HotSpot gives each class, an abstract one too, a method of its own for what its interfaces leave abstract as soon as one
+of them declares any default, so the AbstractMethodError has the name of the class asked, with slashes ("Method p/C.m()V is abstract").
+
+Program silent-select (test/core/kernel/jvm_eval/sil-select.ae, class Zsel, 29 rows, each twice): java 26's lines, on stage 0
+host-seed for its two BootstrapMethodError rows. b2j's known list keeps link-errors, link-site and package-lines as the host's:
+stage 0's Bytecode/error has no NoSuchFieldError and no BootstrapMethodError, and its frames are its own.
 
 ## 50. Random C programs over the core's roads (core-diff-1223)
 

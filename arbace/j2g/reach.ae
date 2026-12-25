@@ -188,9 +188,14 @@
                                     ix))]
     (.get ix k)))
 
+(defn- hides?
+  "Is method mm (or nil) of class c an abstract one that hides the interfaces' (m/impl-of's :abstract; not a jrt class's)?"
+  [c mm]
+  (and mm (not (zero? (bit-and (long (or (:flags mm) 0)) Opcodes/ACC_ABSTRACT))) (not (m/hand-written? c))))
+
 (defn- super-impl
   "The implementation [c name desc] of method k ([name desc]) in the superclass chain from class
-  s: the first class c with a body of it that is not private, or nil (cached per class and key,
+  s: the first class c with a body of it that is not private, :abstract when an abstract one comes first, or nil (cached per class and key,
   the vector too: the chains of many classes share their superclasses)."
   [^Cx cx s k]
   (when s
@@ -202,29 +207,33 @@
             :else (let [mm (find-method-of cx s k)
                         v (if (and (body? mm) (not (private? mm)))
                             [s (nth k 0) (nth k 1)]
-                            (super-impl cx (super-of cx s) k))]
+                            (if (hides? s mm) :abstract (super-impl cx (super-of cx s) k)))]
                     (.put hs k (if (nil? v) none v))
                     v)))))
 
 (defn- default-impl
-  "The first, in env/all-supertypes' order, of the most specific interfaces of class n with a
-  default method k ([name desc]), as [c name desc], or nil."
+  "The default method k ([name desc]) selected for class n (JVMS 5.4.6): the one with a body among the most specific of n's interfaces
+  that declare k, as [c name desc], or nil (none, or several: m/impl-of's :conflict)."
   [^Cx cx n k]
   (let [cands (java.util.ArrayList.)]
     (doseq [c (all-supers cx n)]
       (when (and (not= c n) (interface? cx c)
-                 (let [mm (find-method-of cx c k)] (and (body? mm) (not (private? mm)))))
+                 (let [mm (find-method-of cx c k)] (and mm (not (m/static? mm)) (not (private? mm)))))
         (.add cands c)))
-    (when-let [c (some (fn [x] (when-not (some #(and (not= % x) (subclass? cx % x)) cands) x)) cands)]
-      [c (nth k 0) (nth k 1)])))
+    (let [top (filterv (fn [x] (and (body? (find-method-of cx x k)) (not (some #(and (not= % x) (subclass? cx % x)) cands)))) cands)]
+      (when (= 1 (count top))
+        [(nth top 0) (nth k 0) (nth k 1)]))))
 
 (defn- impl-of
   "java-impl-of with the caches cx."
   [^Cx cx n k]
-  (if (body? (find-method-of cx n k))
-    [n (nth k 0) (nth k 1)]
-    (or (super-impl cx (super-of cx n) k)
-        (default-impl cx n k))))
+  (let [mm (find-method-of cx n k)]
+    (cond (body? mm) [n (nth k 0) (nth k 1)]
+          (and (hides? n mm) (not (interface? cx n))) nil
+          :else (let [s (super-impl cx (super-of cx n) k)]
+                  (cond (identical? s :abstract) nil
+                        (some? s) s
+                        :else (default-impl cx n k))))))
 
 (defn- java-pkg [^String n] (let [i (.lastIndexOf n "/")] (if (neg? i) "" (subs n 0 i))))
 
@@ -254,8 +263,8 @@
 (defn java-impl-of
   "The [class name desc] implementing virtual method [name desc] for class n (a body in n or a
   superclass, else an interface's default), by Java's rules on the class environment: the first
-  class of n's superclass chain with a body of it (private only in n itself), else the first,
-  in env/all-supertypes' order, of the most specific interfaces of n with a default."
+  class of n's superclass chain that declares it (private only in n itself), nil when abstract, else the
+  default selected among n's interfaces (default-impl)."
   [n [name desc :as k]]
   (impl-of (if *st* (.-cx ^State *st*) (new-cx)) n [name desc]))
 

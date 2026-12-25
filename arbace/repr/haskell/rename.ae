@@ -181,6 +181,7 @@
 ;;; ------------------------------------------------------------------------------------------
 ;;; Interfaces
 
+(def ^:dynamic *extensions* nil) ; the module's extensions on, the language's among them (effective-extensions)
 (def ^:dynamic *boot* false)         ; the module is an hs-boot file (rename-file of a NAME.hs-boot.edn dump)
 ;; HF10-P59 (a): GHC's -main-is FN (mainFunIs, an unqualified FN of the main module Main): the implicit header
 ;; `module Main (FN) where` (GHC.Tc.Gen.Export's rnExports, default_main) and the entry FN resolved in Main's scope
@@ -320,7 +321,11 @@
         (lookup-global ns occ q)
         (wired-name ns occ)
         ;; DataKinds: a type-level occurrence of a data constructor
-        (when (and (= ns "tc") (not (lookup-local env "tc" occ))) (lookup-global "data" occ q))
+        (when (and (= ns "tc") (not (lookup-local env "tc" occ)))
+          (when-let [n (lookup-global "data" occ q)]
+            (when (and *extensions* (not (*extensions* "DataKinds")) (not (*extensions* "TypeData")))
+              (error! "a data constructor in a type needs the extension DataKinds"))
+            n))
         (do (if (and hole? (nil? q) (str/starts-with? occ "_"))
               (error! "typed hole: " occ)
               (error! "not in scope: " ns " " (when q (str q ".")) occ))
@@ -358,6 +363,29 @@
         (and (= d1 "l") (= d2 "l")) [false false]
         :else [true false]))
 
+(defn- fixity-str [n [p d]]
+  (str (if (= n :negate) "prefix ‘-’" (str "‘" (name-occ n) "’")) " [infix" ({"l" "l" "r" "r"} d "") " " p "]"))
+
+(defn- precedence-error!
+  "GHC.Rename.Utils' precedenceParseError (GHC-88747; haskell-wrong-2-1224: the operators were read left to right in silence);
+  none where an operator did not resolve (an error of its own)"
+  [n1 f1 n2 f2]
+  (when (and n1 n2 (not (and (or (= :negate n1) (= :negate n2)) *extensions* (*extensions* "LexicalNegation"))))
+    (error! "cannot mix " (fixity-str n1 f1) " and " (fixity-str n2 f2) " in the same infix expression")))
+
+(defn- check-section!
+  "GHC.Rename.Expr's checkSectionPrec (GHC-46878): direction \"l\" a left section (e op), \"r\" a right one (op e)"
+  [n direction s]
+  (let [[an [ap _ :as af]] (case (:t s)
+                             :opapp [(:name (:op s)) (:fix s)]
+                             :neg [:negate negate-fixity]
+                             nil)]
+    (when (and n an (not (and (= :negate an) *extensions* (*extensions* "LexicalNegation"))))
+      (let [[p d :as f] (lookup-fixity n)]
+        (when-not (or (< p ap) (and (= p ap) (= direction d)))
+          (error! "the operator " (fixity-str n f) " of a section must have lower precedence than that of the operand, namely "
+                  (fixity-str an af)))))))
+
 ;;; ------------------------------------------------------------------------------------------
 ;;; Operator trees (mkOpAppRn, mkNegAppRn, mkConOpPatRn, mkHsOpTyRn)
 
@@ -387,18 +415,23 @@
   (let [default {:t :opapp :fix fix2 :l e1 :op op :r e2}]
     (case (:t e1)
       :opapp (let [fix1 (:fix e1) [nofix assoc-r] (compare-fixity fix1 fix2)]
+               (when nofix (precedence-error! (:name (:op e1)) fix1 (:name op) fix2))
                (if (and (not nofix) assoc-r)
                  (let [new (mk-opapp (:r e1) op fix2 e2)
                        loc' (combine (:sp (:r e1)) (:sp e2))]
                    {:t :opapp :fix fix1 :l (:l e1) :op (:op e1) :r (assoc new :sp loc')})
                  default))
       :neg (let [[nofix assoc-r] (compare-fixity negate-fixity fix2)]
+             (when nofix (precedence-error! :negate negate-fixity (:name op) fix2))
              (if (and (not nofix) assoc-r)
                (let [new (mk-opapp (:arg e1) op fix2 e2)
                      loc' (combine (:sp (:arg e1)) (:sp e2))]
-                 {:t :neg :arg (assoc new :sp loc')})
+                 {:t :neg :arg (assoc new :sp loc') :neg (:neg e1)})
                default))
-      default)))
+      (do (when (= :neg (:t e2))
+            (when-not (second (compare-fixity fix2 negate-fixity))
+              (precedence-error! (:name op) fix2 :negate negate-fixity)))
+          default))))
 
 (defn- mk-conop
   "mkConOpPatRn: p1 `op2` p2; shapes with :con the span of the constructor, :cfix its fixity"
@@ -406,6 +439,7 @@
   (let [default {:t :conop :con con2 :con-name cname :cfix fix2 :l p1 :r p2}]
     (if (= (:t p1) :conop)
       (let [[nofix assoc-r] (compare-fixity (:cfix p1) fix2)]
+        (when nofix (precedence-error! (second (:con-name p1)) (:cfix p1) (second cname) fix2))
         (if (and (not nofix) assoc-r)
           (let [new (mk-conop con2 fix2 (:r p1) p2 cname)]
             {:t :conop :con (:con p1) :con-name (:con-name p1) :cfix (:cfix p1) :l (:l p1) :r (assoc new :sp (:sp p1))})
@@ -417,6 +451,7 @@
   [op1 fix1 ty1 ty2]
   (if (= (:t ty2) :tyop)
     (let [fix2 (:ofix ty2) [nofix assoc-r] (compare-fixity fix1 fix2)]
+      (when nofix (precedence-error! (:name op1) fix1 (:name (:op ty2)) fix2))
       (if (or nofix assoc-r)
         {:t :tyop :op op1 :ofix fix1 :l ty1 :r ty2}
         (let [new (mk-tyop op1 fix1 ty1 (:l ty2))]
@@ -553,16 +588,37 @@
         (when (zero? (.signum ^java.math.BigInteger r))
           (if (or (true? neg) (= 'True neg)) (.negate ^java.math.BigInteger q) q))))))
 
-(defn- lit-name [env val]
-  (when-not (contains? *exts* "RebindableSyntax")
-    (case (con val)
-      HsIntegral (ext-name "var" "GHC.Internal.Num" "fromInteger")
-      ;; NumDecimals: an integral fractional literal is an integral one (generalizeOverLitVal)
-      HsFractional (if (and (contains? *exts* "NumDecimals") (integral-fl (arg val 1)))
-                     (ext-name "var" "GHC.Internal.Num" "fromInteger")
-                     (ext-name "var" "GHC.Internal.Real" "fromRational"))
-      HsIsString (ext-name "var" "GHC.Internal.Data.String" "fromString")
-      nil)))
+(defn- syntax-name!
+  "haskell-words-1224: the name node v's syntax stands for, emitted on it: MODULE's OCC, or under RebindableSyntax the unqualified
+  OCC in scope (GHC.Rename.Env's lookupSyntaxName), a use of it; not in scope, an error"
+  [env v sp module occ]
+  (if (contains? *exts* "RebindableSyntax")
+    (when-let [n (resolve-rdr env (list 'unqual 'var occ))] (use! n) (emit-on! v sp n) n)
+    (let [n (ext-name "var" module occ)] (emit-on! v sp n) n)))
+
+(defn neg-zero-lit?
+  "Whether an overloaded literal's value (HsIntegral IL, HsFractional FL) is a negative zero, lexed as one literal under
+  NegativeLiterals or LexicalNegation (isNegativeZeroOverLit: its value 0 and its neg flag set)"
+  [val]
+  (let [x (when (seq? val) (arg val 1)) zero? (fn [n] (and (number? n) (== 0 n)))]
+    (boolean (and (seq? x) (true? (nth x 2 nil))
+                  (case (con val)
+                    HsIntegral (let [n (nth x 3 nil)] (or (zero? n) (and (string? n) (re-matches #"-?0+" n))))
+                    HsFractional (let [r (nth x 3 nil)] (and (seq? r) (zero? (nth r 1 nil))))
+                    false)))))
+
+(defn- lit-name!
+  "The conversion of an overloaded literal's value val, emitted on node v (rnOverLit); a rebound negative zero's negate too"
+  [env v sp val]
+  (case (con val)
+    HsIntegral (syntax-name! env v sp "GHC.Internal.Num" "fromInteger")
+    ;; NumDecimals: an integral fractional literal is an integral one (generalizeOverLitVal)
+    HsFractional (if (and (contains? *exts* "NumDecimals") (integral-fl (arg val 1)))
+                   (syntax-name! env v sp "GHC.Internal.Num" "fromInteger")
+                   (syntax-name! env v sp "GHC.Internal.Real" "fromRational"))
+    HsIsString (syntax-name! env v sp "GHC.Internal.Data.String" "fromString")
+    nil)
+  (when (and (contains? *exts* "RebindableSyntax") (neg-zero-lit? val)) (syntax-name! env v nil nil "negate")))
 
 (declare rn-pat-shape rn-expr-shape)
 
@@ -571,6 +627,22 @@
 (defn- label-rdr "The RdrName of a field binding f's label" [f]
   (let [lbl (arg (if (L? f) (lval f) f) 2) nl (arg (if (L? lbl) (lval lbl) lbl) 2)]
     (when (and (L? nl) (rdr? (lval nl))) (lval nl))))
+
+(defn- label-occ [f]
+  (some-> (label-rdr f) rdr-occ))
+
+(defn- check-fields!
+  "A record's construction, pattern or update (what): no label twice (GHC.Rename.Pat's dupFieldErr, GHC-85524), and for a
+  constructor cn every label a field of its own (GHC-53822); haskell-wrong-2-1224: each was taken in silence"
+  [what fields cn]
+  (let [labels (keep label-occ fields)]
+    (doseq [[l n] (frequencies labels) :when (> (long n) 1)]
+      (error! "duplicate field name ‘" l "’ in record " what))
+    (when-let [fs (and cn (seq (con-fields cn)))]
+      (let [own (set (map name-occ fs))]
+        ;; (a label in no one's scope is an error of its own, not in scope)
+        (doseq [l (distinct labels) :when (and (not (contains? own l)) (some (fn [[_ o]] (= o l)) (keys @*genv*)))]
+          (error! "constructor ‘" (name-occ cn) "’ does not have field ‘" l "’"))))))
 
 (defn- con-field-pick
   "The choice of a label's field in a construction or pattern of constructor n: n's own field of that name, in scope, under
@@ -662,21 +734,19 @@
                  (rn env2 body)
                  [env2 (leaf sp)])
       LitPat (do (when (and (contains? *exts* "OverloadedStrings") (= 'HsString (con (arg v 2))))
-                   (emit-on! v sp (ext-name "var" "GHC.Internal.Data.String" "fromString"))
-                   (emit-on! v nil (ext-name "var" "GHC.Internal.Classes" "==")))
+                   (syntax-name! env v sp "GHC.Internal.Data.String" "fromString")
+                   (syntax-name! env v nil "GHC.Internal.Classes" "=="))
                  [env (leaf sp)])
-      NPat (do (when-let [n (lit-name env (arg (lval (arg v 2)) 2))] (emit-on! v sp n))
-               (when-not (contains? *exts* "RebindableSyntax")
-                 (emit-on! v nil (ext-name "var" "GHC.Internal.Classes" "=="))
-                 (when (just? (arg v 3)) (emit-on! v nil (ext-name "var" "GHC.Internal.Num" "negate"))))
+      NPat (do (lit-name! env v sp (arg (lval (arg v 2)) 2))
+               (syntax-name! env v nil "GHC.Internal.Classes" "==")
+               (when (just? (arg v 3)) (syntax-name! env v nil "GHC.Internal.Num" "negate"))
                [env (leaf sp)])
       ;; HF10-P50 (a): NPlusKPatterns' n+k (GHC.Rename.Pat's NPlusKPat): n bound, the literal's fromInteger, (>=) and (-)
       NPlusKPat (let [nl (arg v 2) nsp (lsp nl) occ (rdr-occ (lval nl))]
                   (when-not (:patmode env) (pat-binds! occ))
-                  (when-let [n (lit-name env (arg (lval (arg v 3)) 2))] (emit-on! v sp n))
-                  (when-not (contains? *exts* "RebindableSyntax")
-                    (emit-on! v nil (ext-name "var" "GHC.Internal.Classes" ">="))
-                    (emit-on! v nil (ext-name "var" "GHC.Internal.Num" "-")))
+                  (lit-name! env v sp (arg (lval (arg v 3)) 2))
+                  (syntax-name! env v nil "GHC.Internal.Classes" ">=")
+                  (syntax-name! env v nil "GHC.Internal.Num" "-")
                   (case (:patmode env)
                     :lookup (let [n (get (:l env) [:v occ])] (when n (emit-l! nl n)) [env (leaf sp)])
                     :top (let [n (lookup-binder "var" occ)] (when n (emit-l! nl n)) [env (leaf sp)])
@@ -695,6 +765,7 @@
           RecCon
           (let [n (resolve-con env csp crdr)
                 rf (arg det 1) fields (arg rf 2) dd (just-val (arg rf 3))
+                _ (check-fields! "pattern" fields n)
                 env1 (reduce (fn [e f]
                                (let [fb (lval f)]
                                  (field-label! e (arg fb 2) (con-field-pick n))
@@ -781,14 +852,16 @@
                   opl (arg v 3)]
               (assoc (mk-opapp s1 (assoc (leaf (lsp opl)) :x opl :name n) fix s2) :sp sp))
       NegApp (let [s (rn-expr-shape env (arg v 2))]
-               (when-not (contains? *exts* "RebindableSyntax") (emit-on! v nil (ext-name "var" "GHC.Internal.Num" "negate")))
-               {:t :neg :sp sp :arg s})
+               {:t :neg :sp sp :arg s :neg (syntax-name! env v nil "GHC.Internal.Num" "negate")})
       (do (rn-node env sp v) (leaf sp)))))
 
-(defn rn-expr [env e]
+(defn rn-expr
+  "An expression renamed; its operator tree"
+  [env e]
   (let [s (rn-expr-shape env e)]
     (emit-tree! s)
-    (when-not (= :leaf (:t s)) (note-node! (lval e) :shape (constantly s)))))
+    (when-not (= :leaf (:t s)) (note-node! (lval e) :shape (constantly s)))
+    s))
 
 (defn- irrefutable?
   "isIrrefutableHsPat: the pattern cannot fail (variables, wildcards, lazy patterns, tuples and constructors of
@@ -905,13 +978,20 @@
   [env sp v]
   (case (con v)
     (OpApp NegApp) (rn-expr (assoc env :sp sp) (list 'L sp v))
-    OverLit (when-let [n (lit-name env (arg v 2))] (emit-on! v (:sp env) n))
-    SectionL (let [e (arg v 2) op (arg v 3)]
-               (rn-expr env e) (op-name env op)
+    OverLit (lit-name! env v (:sp env) (arg v 2))
+    ;; haskell-words-1224: an if under RebindableSyntax is the ifThenElse in scope; without one, GHC-76037 (GHC 9.14.1's run)
+    HsIf (do (when (contains? *exts* "RebindableSyntax") (syntax-name! env v nil nil "ifThenElse"))
+             (doseq [c (rest v)] (rn env c)))
+    SectionL (let [e (arg v 2) op (arg v 3)
+                   es (rn-expr env e)]
+               (check-section! (op-name env op) "l" es)
                (emit-op! sp (str "(secl " (span-str sp) " " (span-str (lsp e)) " " (span-str (lsp op)) ")")))
-    SectionR (let [op (arg v 2) e (arg v 3)]
-               (op-name env op) (rn-expr env e)
+    SectionR (let [op (arg v 2) e (arg v 3)
+                   n (op-name env op)]
+               (check-section! n "r" (rn-expr env e))
                (emit-op! sp (str "(secr " (span-str sp) " " (span-str (lsp op)) " " (span-str (lsp e)) ")")))
+    ;; (haskell-right-1224: refused by its name; its commands' variables were "not in scope")
+    HsProc (error! "arrow notation is not supported: proc")
     HsLam (rn-mg env (arg v 3))
     HsCase (do (rn env (arg v 2)) (rn-mg env (arg v 3)))
     HsLet (rn (rn-local-binds env (arg v 2)) (arg v 3))
@@ -949,6 +1029,7 @@
     RecordCon (let [cn (occ-at! env (lsp (arg v 2)) (lval (arg v 2))) rf (arg v 3)
                     dd (just-val (arg rf 3))
                     mentioned (set (keep (fn [f] (some-> (arg (lval f) 2) lval (arg 2) lval rdr-occ)) (arg rf 2)))]
+                (check-fields! "construction" (arg rf 2) cn)
                 (doseq [f (arg rf 2)] (rn-fieldbind env f (con-field-pick cn)))
                 ;; {..}: each field not mentioned whose name is a variable in scope that is not a field
                 (when dd
@@ -959,6 +1040,7 @@
                       (when (and var (not (contains? mentioned occ)))
                         (use! var) (emit-l! dd fname) (emit-l! dd var))))))
     RecordUpd (do (rn env (arg v 2))
+                  (check-fields! "update" (arg (arg v 3) 2) nil)
                   (let [u (arg v 3) pick (update-field-pick (keep label-rdr (arg u 2)))]
                     (doseq [f (arg u 2)] (rn-fieldbind env f pick))))
     ;; (a field's declaration; a label's is rn-fieldbind's)
@@ -977,7 +1059,11 @@
     SynDecl (let [env1 (rn-qtvs env (arg v 3))]
               (binding [*binder* true] (rn-tc-name env (arg v 2))) (rn env1 (arg v 5)))
     ClassDecl (rn-class env v)
-    FamilyDecl (let [env1 (rn-qtvs env (arg v 5))]
+    ;; (haskell-join-1224: the result's kind variables are bound by the declaration too, type family F :: k)
+    FamilyDecl (let [env1 (rn-qtvs env (arg v 5))
+                     env1 (reduce (fn [e o] (assoc-in e [:l [:t o]] (loc-name "tv" o (:sp env)))) env1
+                                  (let [r (arg v 7) rv (if (L? r) (lval r) r)]
+                                    (free-tvs env1 [(if (= 'TyVarSig (con rv)) (arg (lval (arg rv 2)) 4) r)])))]
                  (binding [*binder* true] (rn-tc-name env (arg v 4)))
                  (let [r (arg v 7) rv (if (L? r) (lval r) r)
                        env2 (if (= 'TyVarSig (con rv)) (rn-tvbs env1 [(arg rv 2)]) (do (rn env1 r) env1))]
@@ -1025,7 +1111,7 @@
                                      (let [g (lookup-binder ns occ)] (when (and g (= (name-mod g) *mod*)) g)))]
                       (emit-l! nl n)))))
     HsLit (when (and (contains? *exts* "OverloadedStrings") (= 'HsString (con (arg v 2))))
-            (emit-on! v sp (ext-name "var" "GHC.Internal.Data.String" "fromString")))
+            (syntax-name! env v sp "GHC.Internal.Data.String" "fromString"))
     ;; a field binding outside patterns
     HsFieldBind (rn-fieldbind env v)
     ;; default: the children
@@ -1086,7 +1172,9 @@
   "(HsDataDefn ext ctx ctype ksig cons derivs); env1 has the declaration's type variables, which a GADT
   constructor's signature does not see"
   [env0 env d]
-  (rn env (arg d 2)) (rn env (arg d 4))
+  ;; (haskell-join-1224: the result kind's variables, data T :: k -> Type, are bound by the declaration)
+  (rn env (arg d 2))
+  (rn (reduce (fn [e o] (assoc-in e [:l [:t o]] (loc-name "tv" o (:sp env)))) env (free-tvs env [(arg d 4)])) (arg d 4))
   (let [cs (arg d 5)
         cenv (fn [c] (if (= 'ConDeclGADT (con (lval c))) env0 env))]
     (case (con cs)
@@ -1631,9 +1719,7 @@
     :leaf (rtree (:x s))
     :opapp (list 'L (:sp s) (list 'OpApp (list 'rn/fixity (first (:fix s)) (second (:fix s)))
                                   (build-shape (:l s)) (rtree (:x (:op s))) (build-shape (:r s))))
-    :neg (list 'L (:sp s) (list 'NegApp (if (contains? *exts* "RebindableSyntax")
-                                          (list 'rn/implicit [] [])
-                                          (list 'rn/implicit [(ext-name "var" "GHC.Internal.Num" "negate")] [nil]))
+    :neg (list 'L (:sp s) (list 'NegApp (if-let [n (:neg s)] (list 'rn/implicit [n] [nil]) (list 'rn/implicit [] []))
                                 (build-shape (:arg s))))
     :conop (list 'L (:sp s) (list 'ConPat (list 'rn/fixity (first (:cfix s)) (second (:cfix s)))
                                   (list 'L (:con s) (:con-name s))
@@ -1709,6 +1795,315 @@
   (reduce (fn [on f] (case f ("-fdefer-typed-holes" "-fdefer-type-errors") true ("-fno-defer-typed-holes" "-fno-defer-type-errors") false on))
           false ff))
 
+;;; ------------------------------------------------------------------------------------------
+;;; The extensions a construct needs (haskell-wrong-2-1224: each was taken without it)
+
+(defn- effective-extensions
+  "The extensions on in a module: its language's set, GHC's implied ones and the flags' and pragmas' -X (header's
+  dyn-flags); nil under -fglasgow-exts, where nothing is judged"
+  [cfg given named]
+  (when-not (some #{"-fglasgow-exts"} given)
+    (header/extensions (header/dyn-flags (concat (when-let [l (:language cfg)] [(str "-X" l)])
+                                                 (map #(str "-X" %) (:extensions cfg))
+                                                 (filter string? given)
+                                                 (map #(str "-X" %) named))))))
+
+(defn- unparen [t]
+  (let [t (if (L? t) (lval t) t)]
+    (case (con t) (HsParTy HsKindSig) (unparen (arg t 2)) t)))
+
+(defn- type-spine
+  "An applied type as [head args], the parentheses and infix operators opened"
+  [t]
+  (let [t (unparen t)]
+    (case (con t)
+      HsAppKindTy (type-spine (arg t 2))
+      HsAppTy (let [[h as] (type-spine (arg t 2))] [h (conj as (arg t 3))])
+      HsOpTy [(arg t 4) [(arg t 3) (arg t 5)]]
+      [t []])))
+
+(defn- tyvar-name
+  "The name of a type that is a type variable, else nil"
+  [t]
+  (let [t (unparen t)]
+    (when (= 'HsTyVar (con t))
+      (let [l (arg t 3) r (if (L? l) (lval l) l)]
+        (when (and (rdr? r) (= 'tv (nth r 1))) (rdr-occ r))))))
+
+(defn- simple-instance-arg?
+  "Haskell 98's instance head argument: a type constructor applied to distinct type variables"
+  [t]
+  (let [t (unparen t)
+        vars (fn [ts] (let [vs (map tyvar-name ts)] (and (every? some? vs) (or (empty? vs) (apply distinct? vs)))))]
+    (case (con t)
+      HsListTy (vars [(arg t 2)])
+      HsFunTy (vars [(arg t 3) (arg t 4)])
+      HsTupleTy (vars (arg t 3))
+      (let [[h as] (type-spine t)] (and (nil? (tyvar-name h)) (vars as))))))
+
+(defn- simple-constraint?
+  "Haskell 98's context: a class of type variables, or of a variable applied; an equality is no class constraint"
+  [c]
+  (let [t (unparen c)
+        o (when (= 'HsOpTy (con t)) (let [o (arg t 4)] (if (L? o) (lval o) o)))]
+    (or (boolean (and o (rdr? o) (#{"~" "~~"} (rdr-occ o))))
+        (every? (fn [a] (or (tyvar-name a) (tyvar-name (first (type-spine a))))) (second (type-spine c))))))
+
+(defn- sig-body
+  "A HsSig's context (a vector) and body"
+  [sig]
+  (let [t (unparen (arg (lval sig) 3))
+        t (if (= 'HsForAllTy (con t)) (unparen (arg t 3)) t)]
+    (if (= 'HsQualTy (con t)) [(lval (arg t 2)) (unparen (arg t 3))] [[] t])))
+
+(defn- nodes [x]
+  (filter #(and (seq? %) (symbol? (first %))) (tree-seq coll? seq x)))
+
+(defn- check-extensions!
+  "The constructs of the declarations that need an extension the module has not (GHC's refusals: its parser's and renamer's
+  and, for the shapes of instances and contexts, its validity checker's)"
+  [decls on]
+  (let [need (fn [what & es] (when-not (some on es) (error! what " needs the extension " (first es))))
+        wildcards (fn [sig]
+                    (when (some (fn [x] (or (= 'HsWildCardTy (first x))
+                                            (and (on "NamedWildCards") (= 'HsTyVar (first x))
+                                                 (some-> (tyvar-name x) (str/starts-with? "_")))))
+                                (nodes sig))
+                      (need "a type wildcard in a signature" "PartialTypeSignatures")))]
+    (doseq [x (nodes decls)]
+      (case (first x)
+        ConDeclGADT (need "GADT syntax" "GADTSyntax" "GADTs")
+        ConDeclH98 (when (or (true? (arg x 3)) (just-val (arg x 5)))
+                     (need "an existential constructor or a constructor's context" "ExistentialQuantification" "GADTs"))
+        HsDerivingClause (when (just-val (arg x 2)) (need "a deriving strategy" "DerivingStrategies" "DerivingVia"))
+        ExplicitTuple (when (some #(and (seq? %) (= 'Missing (first %))) (arg x 2)) (need "a tuple section" "TupleSections"))
+        HsAppType (need "a type application" "TypeApplications")
+        SigPat (need "a pattern signature" "ScopedTypeVariables" "PatternSignatures")
+        ViewPat (need "a view pattern" "ViewPatterns")
+        HsRecFields (when (just-val (arg x 3)) (need "a record wildcard" "RecordWildCards"))
+        (HsListTy HsAppTy) (when (and (not (on "LiberalTypeSynonyms")) (= 'HsForAllTy (con (unparen (if (= 'HsListTy (first x)) (arg x 2) (arg x 3))))))
+                             (need "a polymorphic type as a type's argument" "ImpredicativeTypes"))
+        TypeSig (let [sig (arg (arg x 3) 2)]
+                  ;; (haskell-right-1224: refused by its name; the argument, a type, was a data constructor "not in scope")
+                  (when (some #(and (seq? %) (= 'HsForAllVis (first %))) (tree-seq coll? seq sig))
+                    (error! "a required type argument is not supported: forall a -> (RequiredTypeArguments)"))
+                  (wildcards sig)
+                  (when-not (or (on "FlexibleContexts") (every? simple-constraint? (first (sig-body sig))))
+                    (need "a context beyond a class of type variables" "FlexibleContexts")))
+        ClassDecl (let [vs (arg (arg x 4) 2)]
+                    (when (not= 1 (count vs)) (need "a class without exactly one parameter" "MultiParamTypeClasses" "NullaryTypeClasses")))
+        ClsInstDecl (let [[ctx head] (sig-body (arg x 2))]
+                      (when-not (or (on "FlexibleInstances") (every? simple-instance-arg? (second (type-spine head))))
+                        (need "an instance head that is no constructor of distinct variables" "FlexibleInstances"))
+                      (when-not (or (on "FlexibleContexts") (every? simple-constraint? ctx))
+                        (need "a context beyond a class of type variables" "FlexibleContexts"))
+                      (when (some #(= 'ClassOpSig (con (lval %))) (arg x 4))
+                        (need "a signature in an instance" "InstanceSigs")))
+        nil))))
+
+;;; ------------------------------------------------------------------------------------------
+;;; The declarations' own checks (haskell-wrong-2-1224: each program was taken, GHC refuses it)
+
+(defn- tycon-occ
+  "The name of a type that is an unqualified constructor or operator, else nil"
+  [t]
+  (let [t (unparen t)]
+    (when (= 'HsTyVar (con t))
+      (let [l (arg t 3) r (if (L? l) (lval l) l)]
+        (when (and (rdr? r) (= 'unqual (first r)) (= 'tc (nth r 1))) (rdr-occ r))))))
+
+(defn- cycle-in
+  "A key of graph (name -> names) that reaches itself, or nil"
+  [graph]
+  (first (for [k (sort (keys graph))
+               :when (loop [seen #{} todo (vec (graph k))]
+                       (cond (empty? todo) false
+                             (= k (peek todo)) true
+                             (seen (peek todo)) (recur seen (pop todo))
+                             :else (recur (conj seen (peek todo)) (into (pop todo) (graph (peek todo))))))]
+           k)))
+
+(defn- dups [xs]
+  (first (for [[x n] (frequencies xs) :when (> n 1)] x)))
+
+(defn- sig-names
+  "The names a signature in a binding group or a class gives, else nil"
+  [x]
+  (when (L? x)
+    (let [v (lval x)
+          v (if (and (seq? v) (= 'SigD (con v))) (arg v 2) v)]
+      (when (seq? v)
+        (let [ns (case (con v) TypeSig (arg v 2) ClassOpSig (when-not (true? (arg v 2)) (arg v 3)) nil)]
+          (seq (map (comp rdr-occ lval) ns)))))))
+
+(defn- con-fields-of
+  "A data constructor declaration's field types (CDF forms) in order"
+  [cv]
+  (let [det (arg cv 6)]
+    (case (con det)
+      PrefixCon (vec (last (rest det)))
+      InfixCon [(arg det 1) (arg det 2)]
+      RecCon (vec (mapcat (fn [f] (let [fv (lval f)] (repeat (count (arg fv 2)) (arg fv 3)))) (lval (arg det 1))))
+      [])))
+
+;; (haskell-wrong-2-1224: a derivation GHC refuses was taken, its instance made wrong or left empty)
+
+(def ^:private stock-classes
+  #{"Eq" "Ord" "Show" "Read" "Enum" "Bounded" "Ix" "Data" "Typeable" "Generic" "Generic1" "Functor" "Foldable" "Traversable" "Lift"})
+
+(defn- contravariant?
+  "Does the variable occur in t at a contravariant place (flip? so far), or, with any-arrow?, under an arrow at all"
+  [t v flip? any-arrow?]
+  (let [t (unparen t)
+        occurs? (fn [t] (some #(= v (tyvar-name %)) (nodes t)))]
+    (if (= 'HsFunTy (con t))
+      (if any-arrow?
+        (boolean (or (occurs? (arg t 3)) (occurs? (arg t 4))))
+        (or (contravariant? (arg t 3) v (not flip?) any-arrow?) (contravariant? (arg t 4) v flip? any-arrow?)))
+      (let [[h as] (type-spine t)]
+        (cond (seq as) (boolean (some #(contravariant? % v flip? any-arrow?) as))
+              (= 'HsTyVar (con (unparen t))) (and flip? (= v (tyvar-name t)))
+              (= 'HsListTy (con t)) (contravariant? (arg t 2) v flip? any-arrow?)
+              (= 'HsTupleTy (con t)) (boolean (some #(contravariant? % v flip? any-arrow?) (arg t 3)))
+              :else false)))))
+
+(defn- check-deriving!
+  "A data declaration's deriving clauses (GHC.Tc.Deriv's conditions on the stock classes)"
+  [t on]
+  (let [defn* (arg t 5) cs (arg defn* 5)
+        newtype? (= 'NewTypeCon (con cs))
+        cons (map lval (case (con cs) DataTypeCons (arg cs 2) NewTypeCon [(arg cs 1)] []))
+        h98 (filter #(= 'ConDeclH98 (con %)) cons)
+        plain? (= (count h98) (count cons))
+        nullary? (and plain? (seq cons) (every? #(empty? (con-fields-of %)) h98))
+        single? (and plain? (= 1 (count cons)))
+        v (when-let [b (last (arg (arg t 3) 2))]
+            (let [bv (arg (lval b) 3)] (when (= 'HsBndrVar (con bv)) (rdr-occ (lval (arg bv 2))))))]
+    (doseq [cl (arg defn* 6) :let [cv (lval cl)] :when (= 'HsDerivingClause (con cv))
+            :let [strat (when-let [s (just-val (arg cv 2))] (con (lval s)))]
+            :when (contains? #{nil 'StockStrategy} strat)
+            :let [dct (lval (arg cv 3))]
+            sg (case (con dct) DctMulti (arg dct 2) DctSingle [(arg dct 2)] [])]
+      (let [body (loop [b (unparen (arg (lval sg) 3))] (if (= 'HsDocTy (con b)) (recur (unparen (arg b 2))) b))
+            cls (tycon-occ body)]
+        (when cls
+          (cond
+            (and (not (stock-classes cls)) (not (on "DeriveAnyClass"))
+                 (not (and newtype? (nil? strat) (on "GeneralizedNewtypeDeriving"))))
+            (error! "can't make a derived instance of ‘" cls "’: it is no stock derivable class")
+            (and (= cls "Enum") plain? (not nullary?) (not (and newtype? (on "GeneralizedNewtypeDeriving"))))
+            (error! "can't make a derived instance of ‘Enum’: the type is not an enumeration")
+            (and (#{"Bounded" "Ix"} cls) plain? (not nullary?) (not single?))
+            (error! "can't make a derived instance of ‘" cls "’: the type is neither an enumeration nor has one constructor")
+            (and v (#{"Functor" "Foldable" "Traversable"} cls)
+                 (some (fn [c] (some (fn [f] (contravariant? (last (butlast (if (L? f) (lval f) f))) v false (not= cls "Functor")))
+                                     (con-fields-of c)))
+                       h98))
+            (error! "can't make a derived instance of ‘" cls "’: the type's last variable is used in a function argument")))))))
+
+(defn- check-decls!
+  [decls tops on]
+  (let [vs (map lval decls)
+        tycls (for [v vs :when (= 'TyClD (con v))] (arg v 2))
+        bound (set (map (fn [{:keys [name]}] (nth name 3)) tops))
+        fixity-names (fn [sig] (when (= 'FixSig (con sig)) (map (comp rdr-occ lval) (arg (arg sig 2) 2))))
+        classes (filter #(= 'ClassDecl (con %)) tycls)
+        ;; (and, without LiberalTypeSynonyms, a type synonym)
+        families (into (if (and on (on "LiberalTypeSynonyms"))
+                         {}
+                         (into {} (for [t tycls :when (= 'SynDecl (con t))]
+                                    [(rdr-occ (lval (arg t 2))) (count (arg (arg t 3) 2))])))
+                       (for [x (nodes decls) :when (= 'FamilyDecl (first x)) :when (not= 'DataFamily (arg x 2))]
+                         [(rdr-occ (lval (arg x 4))) (count (arg (arg x 5) 2))]))]
+    ;; signatures and fixities
+    (doseq [c (tree-seq coll? seq decls) :when (vector? c)]
+      (when-let [n (dups (mapcat sig-names c))] (error! "duplicate type signatures for ‘" n "’")))
+    (doseq [v vs :when (= 'SigD (con v)) n (fixity-names (arg v 2))]
+      (when-not (bound n) (error! "the fixity signature for ‘" n "’ lacks an accompanying binding")))
+    (doseq [c classes]
+      (let [methods (set (mapcat sig-names [(vec (arg c 7))]))
+            methods (into methods (mapcat sig-names (arg c 7)))
+            methods (into methods (for [x (nodes c) :when (= 'FamilyDecl (first x))] (rdr-occ (lval (arg x 4)))))]
+        (doseq [s (arg c 7) n (fixity-names (lval s))]
+          (when-not (methods n) (error! "the fixity signature for ‘" n "’ lacks an accompanying binding")))))
+    ;; clauses
+    (doseq [x (nodes decls) :when (= 'FunBind (first x))]
+      (let [arities (distinct (for [m (lval (arg (arg x 3) 2))] (count (remove #(= 'InvisPat (con (lval %))) (lval (arg (lval m) 3))))))]
+        (when (next arities)
+          (error! "equations for ‘" (rdr-occ (lval (arg x 2))) "’ have different numbers of arguments"))))
+    ;; default declarations: one a class
+    (when (dups (for [v vs :when (= 'DefD (con v))] (str (arg (arg v 2) 2))))
+      (error! "multiple default declarations"))
+    ;; type declarations
+    (doseq [t tycls]
+      (let [[nl qtvs] (case (con t)
+                        (DataDecl SynDecl) [(arg t 2) (arg t 3)]
+                        ClassDecl [(arg t 3) (arg t 4)]
+                        [nil nil])]
+        (when qtvs
+          (when-let [a (dups (for [b (arg qtvs 2) :let [bv (arg (lval b) 3)] :when (= 'HsBndrVar (con bv))]
+                               (rdr-occ (lval (arg bv 2)))))]
+            (error! "conflicting definitions for ‘" a "’ in the declaration of ‘" (rdr-occ (lval nl)) "’"))))
+      (when (#{'DataDecl 'SynDecl} (con t))
+        (when (some #(= 'HsWildCardTy (first %)) (nodes t)) (error! "a wildcard is not allowed in a type declaration")))
+      (when (and on (= 'DataDecl (con t)))
+        (check-deriving! t on))
+      (when (= 'DataDecl (con t))
+        ;; a GADT constructor's result is the type being declared
+        (let [tn (rdr-occ (lval (arg t 2)))
+              syns (set (for [t tycls :when (= 'SynDecl (con t))] (rdr-occ (lval (arg t 2)))))]
+          (doseq [x (nodes (arg t 5)) :when (= 'ConDeclGADT (first x))]
+            (when-let [h (tycon-occ (first (type-spine (arg x 7))))]
+              (when (and (not= h tn) (not (syns h)))
+                (error! "the constructor's result type is not the declared ‘" tn "’")))))
+        (let [cs (arg (arg t 5) 5)]
+          (when (= 'NewTypeCon (con cs))
+            (let [cv (lval (arg cs 1))]
+              (when (= 'ConDeclH98 (con cv))
+                (let [fs (con-fields-of cv)]
+                  (when (not= 1 (count fs)) (error! "a newtype constructor must have exactly one field"))
+                  (when (some #(= 'SrcStrict (nth (if (L? %) (lval %) %) 3 nil)) fs)
+                    (error! "a newtype constructor cannot have a strictness annotation")))))))))
+    ;; synonyms and superclasses may not be cyclic
+    (let [syns (for [t tycls :when (= 'SynDecl (con t))] t)
+          names (set (map #(rdr-occ (lval (arg % 2))) syns))]
+      (when-let [n (cycle-in (into {} (for [t syns]
+                                        [(rdr-occ (lval (arg t 2))) (keep (fn [x] (names (tycon-occ x))) (nodes (arg t 5)))])))]
+        (error! "cycle in type synonym declarations: ‘" n "’")))
+    (when-not (and on (on "UndecidableSuperClasses"))
+      (let [names (set (map #(rdr-occ (lval (arg % 3))) classes))]
+        (when-let [n (cycle-in (into {} (for [t classes]
+                                          [(rdr-occ (lval (arg t 3)))
+                                           (keep (fn [c] (names (tycon-occ (first (type-spine c))))) (lval (or (just-val (arg t 2)) (list 'L nil []))))])))]
+          (error! "superclass cycle for ‘" n "’"))))
+    ;; a type family takes all its arguments
+    (when (seq families)
+      (letfn [(walk [x]
+                (cond
+                  (and (seq? x) (#{'HsAppTy 'HsTyVar} (first x)))
+                  (let [[h as] (type-spine x)
+                        n (tycon-occ h)]
+                    (if-let [ar (families n)]
+                      (when (< (count as) ar) (error! "the type family or synonym ‘" n "’ should have " ar " arguments, but has been given " (count as)))
+                      (when (= 'HsAppTy (first x)) (walk (seq (list h)))))
+                    (when (= 'HsAppTy (first x)) (doseq [a as] (walk a))))
+                  (coll? x) (doseq [y x] (walk y))))]
+        (walk decls)))))
+
+(defn- module-exts
+  "haskell-words-1224: the extensions named in the module (GIVEN), with the two the elaborator asks for as GHC's flags have them
+  (ON, else GIVEN's names alone): StrictData, which Strict implies, and NoMonomorphismRestriction"
+  [given on]
+  (let [on (or on (cond-> (disj given "MonomorphismRestriction")
+                    (not (contains? given "NoMonomorphismRestriction")) (conj "MonomorphismRestriction")
+                    (and (contains? given "Strict") (not (contains? given "NoStrictData"))) (conj "StrictData")))]
+    (cond-> (disj given "StrictData" "NoMonomorphismRestriction")
+      (contains? on "StrictData") (conj "StrictData")
+      (not (contains? on "MonomorphismRestriction")) (conj "NoMonomorphismRestriction"))))
+
+(def ^:private unsafe-modules
+  #{"System.IO.Unsafe" "Unsafe.Coerce" "GHC.Base" "GHC.Exts" "GHC.Prim" "GHC.IO" "GHC.IO.Unsafe"})
+
 (defn rename-module
   "Rename a module's parse tree (the dump's forms): the output as a map of strings"
   [forms]
@@ -1734,9 +2129,22 @@
     (binding [*mod* m *exts* exts
               *genv* (atom {}) *fixities* (atom {}) *children* (atom {}) *fields* (atom {})
               *occs* (atom #{}) *ops* (atom #{}) *groups* (atom []) *errors* (atom [])
+              *extensions* nil
               *uses* nil *rnames* (java.util.IdentityHashMap.) *rnodes* (java.util.IdentityHashMap.)]
       (let [{:keys [tops cons-fields]} (phase :collect-tops (collect-tops m decls))
             _ (reset! *fields* cons-fields)
+            _ (when-not *boot*
+                (when-let [on (effective-extensions cfg given (for [p prag :when (= 'language (first p)) n (nth p 2)] (str n)))]
+                  (set! *extensions* on)
+                  (check-extensions! decls on)))
+            _ (when-not *boot*
+                (check-decls! decls tops (cond-> (or *extensions* (set exts))
+                                           ;; Safe Haskell ignores GeneralizedNewtypeDeriving
+                                           (or (some #{"-XSafe"} given) (contains? exts "Safe")) (disj "GeneralizedNewtypeDeriving"))))
+            ;; (haskell-wrong-2-1224: Safe Haskell's refusals: the modules known unsafe and newtype deriving)
+            _ (when (or (some #{"-XSafe"} given) (contains? exts "Safe"))
+                (doseq [i imports :let [im (modname (lval (arg (lval i) 2)))] :when (unsafe-modules im)]
+                  (error! "‘" im "’ can't be safely imported: the module is unsafe")))
             _ (when-not *boot* (declared-once! tops))
             _ (doseq [{:keys [name parent]} tops] (add-gre! name #{m} true parent))
             _ (doseq [{:keys [name parent]} tops] (when parent (note-children! parent [name])))
@@ -1785,6 +2193,12 @@
                        (mk-avails (map (fn [{:keys [name parent]}] [name parent]) tops))
                        (let [mn (lookup-global "var" *main-fn* nil)] (when mn (emit! nil mn)) (if mn [[mn #{}]] []))))
             avails (if (map? avails) (vec avails) avails)
+            ;; (haskell-wrong-2-1224: a program without a main was taken, and died at its start: GHC.Tc.Module's checkMain)
+            _ (when (and (= m "Main") (not *boot*))
+                (let [mn (lookup-global "var" *main-fn* nil)]
+                  (cond (not mn) (error! "the IO action ‘" *main-fn* "’ is not defined in module ‘Main’")
+                        (and export-l (not-any? (fn [[n k]] (or (= n mn) (contains? (set k) mn))) avails))
+                        (error! "the IO action ‘" *main-fn* "’ is not exported by module ‘Main’"))))
             avails (mapv (fn [[n k]] [n (set k)]) avails)
             sorted (fn [xs] (vec (sort xs)))]
         {:module m
@@ -1796,7 +2210,11 @@
                       :export-list (when export-l (rtree export-l))
                       :exports avails
                       :imports (mapv #(dissoc % :names) imp-infos)
-                      :exts (vec (sort exts))
+                      :exts (vec (sort (module-exts exts *extensions*)))
+                      ;; (the extensions in effect, the flags' and the language's among them; nil: not judged)
+                      :on (some-> *extensions* sort vec)
+                      ;; (the data constructors in scope: coerce opens only a newtype whose constructor is)
+                      :datacons (set (for [[_ es] @*genv* e es :when (= "data" (name-ns (:name e)))] (:name e)))
                       ;; queue 369: the -f flags of the command line and of the OPTIONS_GHC pragmas, in order (the elaborator's
                       ;; -fdefer-type-errors)
                       ;; (options-silent-1224: and the others the elaborator refuses by name, typecheck.ae's unmodelled-flag)

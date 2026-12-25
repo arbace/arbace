@@ -74,9 +74,9 @@ the Go distribution with TamaGo's changes; the GOROOT pinned by `seed/goroot.sha
 rights reserved. Use of this source code is governed by a BSD-style license that can be found in the LICENSE file.") is kept in
 the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
 
-- `overlay/go/runtime/proc.ae` and `overlay/go/runtime/runtime2.ae`: `src/runtime/proc.go` and `runtime2.go`, converted by
-  `bin/repr-go read` and patched (doc/go/JRT-NOTES.md). `overlay/go/runtime/arbace_local.ae` and `overlay/go/runtime.ae` are
-  Arbace's own (EPL 1.0).
+- `overlay/go/runtime/proc.ae`, `overlay/go/runtime/runtime2.ae` and `overlay/go/runtime/panic.ae`: `src/runtime/proc.go`,
+  `runtime2.go` and `panic.go`, converted by `bin/repr-go read` and patched (doc/go/JRT-NOTES.md).
+  `overlay/go/runtime/arbace_local.ae` and `overlay/go/runtime.ae` are Arbace's own (EPL 1.0).
 - `overlay/go/reflect/arbace_named.ae` (goi's run-time named types, doc/go/GOI-SPEC.md): Arbace's addition to package `reflect`,
   written on `src/reflect/type.go`'s own types and helpers; under this license for the parts it adapts. `overlay/go/reflect.ae` is
   Arbace's own.
@@ -844,6 +844,8 @@ carry the notice where they port code):
     `tools/rsdump/mirdata.rs`: `rustc_middle/src/mir/{pretty,syntax,terminator,consts,statement,traversal,mod}.rs`,
     `rustc_codegen_ssa/src/mir/`, `rustc_mir_transform/src/remove_noop_landing_pads.rs`, `rustc_monomorphize/src/collector.rs`,
     `rustc_codegen_llvm/src/{intrinsic,consts}.rs`; `bin/rust-front`.
+  - `arbace/rust/front/cfg.ae` (the gated cfgs and their features): `rustc_feature/src/builtin_attrs.rs`;
+    `test/rust/front/cfg-rustc-1.99.1.txt` is what rustc prints.
   - `arbace/rust/front/expand.ae`, `expand_format.ae`, `expand_derive.ae`, `resolve.ae`, `tools/rsdump/front.rs`:
     `rustc_expand/src/{expand,config}.rs` and `mbe/`, `rustc_builtin_macros/src/` and `deriving/`,
     `rustc_parse_format/src/lib.rs`, `rustc_resolve/src/{build_reduced_graph,imports,ident,late}.rs`,
