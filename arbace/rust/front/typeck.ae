@@ -619,8 +619,12 @@
   [vid args]
   (if (string? vid)
     (let [a (get (:adts c/*si*) vid)
-          v (if a (first (:variants a)) (some #(when (= vid (:path %)) %) (:variants (get (:adts c/*si*) (c/path-parent vid)))))]
-      (vec (for [[n t] (:fields v)] [n (erase (c/subst (c/sty->ty t) (vec args)))])))
+          e (or a (get (:adts c/*si*) (c/path-parent vid)))
+          v (if a (first (:variants a)) (some #(when (= vid (:path %)) %) (:variants e)))
+          ;; (rust-regions-4-1225: the type's own lifetimes at ARGS too: Cow's `&'a B` was the caller's `'a` by its name)
+          own (when-not (= *fault* "rf-std-field-regions") (into {} (for [[i g] (map-indexed vector (:generics e)) :when (and (seq? g) (= 'lifetime (first g)) (c/region? (nth args i nil)))] [[:re-bound (second g)] (nth args i)])))
+          at (fn at [t] (cond (contains? own t) (own t) (vector? t) (mapv at t) (map? t) (into {} (for [[k x] t] [k (at x)])) :else t))]
+      (vec (for [[n t] (:fields v)] [n (erase (c/subst (let [t (c/sty->ty t)] (if (seq own) (at t) t)) (vec args)))])))
   (let [fs (filter #(and (= vid (:parent %)) (= "Field" (:kind %))) (c/defs))]
     (vec (for [f fs] [(second (:data f)) (erase (c/subst (c/type-of (:id f)) (vec args)))])))))
 
@@ -4963,7 +4967,8 @@
                           (str/starts-with? (str k) "Ctor") (if (:variant d) (:variant d) (or (:adt d) id))
                           :else id)
                 adt (or (:adt (c/def-of vid)) vid)
-                args (if (and (= :adt (first ex)) (= adt (second ex))) (nth ex 2) (let [a (fresh-args adt)] (unify ex [:adt adt a]) a))
+                ;; (rust-regions-4-1225: its lifetimes the pattern's own: `let P(r): P<'a> = ..; r` is reborrowed for `&'a str`)
+                args (if (and (= :adt (first ex)) (= adt (second ex))) (if (= *fault* "rf-pattern-regions") (nth ex 2) (mapv #(if (c/region? %) [:re-erased] %) (nth ex 2))) (let [a (fresh-args adt)] (unify ex [:adt adt a]) a))
                 ;; queue 600 H4: the path's written type arguments (`let Foo::<i32>(a, b) = Default::default()`, issue-22546.rs)
                 _ (when-not at (unify-written-args! (:path p) adt args))
                 fs (adt-fields vid args)]

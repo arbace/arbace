@@ -184,6 +184,9 @@ fn b6(x: Option<&str>) -> i32 { const K: Option<&str> = Some("k"); match x { K =
 fn b7(x: char) -> i32 { match x { char::MAX => 1, _ => 2 } }
 fn raw() -> i32 { let r#y = 1; let mut r#abc = 2; abc += y; y + abc }
 fn twice(g: &Box<dyn Fn(i32) -> i32>, x: &mut i32) -> i32 { let mut inc = || { *x += 1; }; inc(); (&&g)(4) + (&&*g)(5) }
+// rust-regions-4-1225: a pattern's lifetimes are its own
+struct Pr<'s>(&'s str, u8); fn e1<'a>(x: Pr<'a>) -> &'a str { let Pr(r, _): Pr<'a> = x; r } fn e2<'b>(x: std::borrow::Cow<'b, str>) -> &'b str { match x { std::borrow::Cow::Borrowed(b) => b, _ => "" } }
+fn e3<'a>(x: std::borrow::Cow<'a, str>) -> &'a str { match x { std::borrow::Cow::Borrowed(b) => b, _ => "" } }
 }
 
 // a call through the first step with a Fn trait (a29f's nw.rs, br.rs), and which of a loop's references is reborrowed
