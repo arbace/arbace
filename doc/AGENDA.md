@@ -112,7 +112,8 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
   box: its remnants removed after the re-seed (above).
 - **No new crops** beyond MLIR, class files and JavaScript for a while (the user, 2026-12-08).
 - **Long-long-term crop ideas** (the user, 2026-12-12; ideas, not plans): Swift, Lean 4, Mojo; Unison
-  (2026-12-13); Objective-C (2026-12-16); Metal and Rattle (2026-12-18).
+  (2026-12-13); Objective-C (2026-12-16); Metal and Rattle (2026-12-18); Prolog
+  and Erlang (2026-12-25).
 
 ## History (pointers)
 

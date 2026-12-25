@@ -9818,8 +9818,8 @@ as a shim (build_ctor), instantiated where it is used. Ours had that shim for a 
 
 The judge: t53, fifteen checks, t56, eleven, t59, fourteen, t60, ten, and t62, fifteen, each check its own status; rustc 1.99.1's programs end in 0 (t53's at -O0 and at -O3).
 
-Refused by name although right: doc/core/LIMITS.md §4's row of function pointers (a1dc's programs). A static that reads another (`static X: &&i32 = &V;`) too. And an inline
-const in a generic function (acd00 and a1dc; older).
+Refused by name although right: doc/core/LIMITS.md §4's row of function pointers (a1dc's programs). A static that reads another and an inline const in a generic function
+were too, until rust-small-consts-1225 (below).
 
 Left: a run with rustc's record adds the constructors' shims, but neither follows the constants' pointers nor stops for one without a body.
 
@@ -10024,3 +10024,26 @@ rustc's MIR (`bin/rust-front mir-diff`): 15 of 19 bodies equal, 13 before; of th
 where rustc copies it, one a trait's default argument that rustc leaves out.
 
 DECISION, not ruled: one error a function is told, as before, where rustc may tell several. Left: LIMITS.md's row and SPEC.md §15.5's list.
+
+## As built: a static that reads another, an inline const of a generic function, a length by an item's `len()` (rust-small-consts-1225)
+
+Three right programs were refused by name in a run without a record, each for one missing case. Judged beside rustc 1.99.1's output: probes b220, b221 and b222, each with
+its fault planted (b220x, b221x, b222x).
+
+- **A static that reads another** (`static B: i32 = A[1];`; rf-static-read). The initializer's MIR reads `(*_1)[_2]` through a pointer whose relocation names the other static;
+  eval-promoted had no bytes for it. It now asks for that static's own value (`*static-read*`) and follows the place from there: fields, elements, a pointer that the
+  static holds (`S.len()` of a `&str`), a borrow into it (`&A[2]`). A static that needs itself has no value, so rustc's E0391 is refused by name (b223), and so is a read past
+  the end, E0080 (b224). A `static mut` is read as it was at the start, as rustc does: no initializer may write it. Still refused by name though right: a static that copies out of
+  another a pointer to a third (`static R: &i32 = &A[0]; static Q: &i32 = R;`), because that pointer's number is of the other's body.
+- **An inline const of a generic function** (`const { size_of::<T>() }`; rf-inline-generic). Its body was built, but was looked up by its text at the instance's arguments, which
+  no body has. The operand now carries its owner, its place there and the owner's arguments (`:own-inline`), mono substitutes them, and the body is evaluated at them. A closure's own
+  three parameters are no arguments. One that panics at an instance is refused by name (b227; rustc: E0080).
+- **A length by an item's `len()`** (`[u8; K.len()]`; rf-array-len): the written length of the constant's or static's array type, or the literal's count where the type is a slice's.
+  A length by a parameter's constant (`X::A.len()`, `Self::K.len()` in a generic impl) has none, as before (b225, b226; rustc refuses both).
+
+Left, refused by name: a function pointer as an inline const's value (`const { ip::<T> as fn(i32) -> i32 }`: "no body for ip::<u64>, which a constant points to", LIMITS.md's row of
+function pointers); a static read through a cast of an atomic's address, since `AtomicI32::new(3)` has no body here (the row of core's const functions); `const W: usize = { let c = |x: i32| x; 2 };`
+as a length.
+
+A projection that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: for<'x> Tr<'x>`) is refused since rust-regions-4-1225: regions-refused-11.rs.
+Where two returns differ, `if c { s } else { r }`, the code is E0515 where rustc says E0597.

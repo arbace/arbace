@@ -69,6 +69,18 @@
 (defn- function-open [toks]
   (some-> (first (keep-indexed (fn [i t] (when (= (:k t) :gname) i)) toks)) inc))
 
+(def ^:private callee-words
+  "The words a call's callee may start with other than a name: inline assembly and the constants a pointer callee can be."
+  #{"asm" "bitcast" "addrspacecast" "inttoptr" "getelementptr" "dso_local_equivalent" "no_cfi" "blockaddress" "null" "undef"
+    "poison" "ptrauth"})
+
+(defn- callee-start
+  "llvm-verify-3-1224: the first token of a call's callee, the first name or callee word after the opcode (a written function
+  type's tokens before it are types, no word of these)."
+  [toks]
+  (let [b (body-start toks)]
+    (first (keep-indexed (fn [i t] (when (and (> i b) (or (#{:gname :lname} (:k t)) (contains? callee-words (:t t)))) i)) toks))))
+
 (defn- call-open
   "The `(` of a call's arguments: after its callee, the first name after the opcode (a function type's `(` is before it);
   for inline asm after its last string."
@@ -179,7 +191,9 @@
         ;; token before its callee), the `(` of a function type after its return type W, the token after the Nth comma
         ;; outside every bracket (an alias's aliasee)
         :ret-type (at (type-back toks (some-> (first (keep-indexed (fn [i t] (when (= (:k t) :gname) i)) toks)) dec)))
-        :before-callee (at (some-> (call-open toks) (- 2)))
+        ;; llvm-verify-3-1224: RetTypeLoc, the first token of the type that ends before the callee (a name, inline assembly or a
+        ;; constant expression)
+        :before-callee (at (type-back toks (some-> (callee-start toks) dec)))
         :paren-after (at (first (keep-indexed (fn [i t] (when (and (= (:t t) "(") (pos? i) (= (:t (nth toks (dec i))) (second hint)) (>= i (body-start toks))) i)) toks)))
         :top-comma (at (top-comma toks (long (second hint))))
         :linkage (at (first (keep-indexed (fn [i t] (when (#{"private" "internal" "available_externally" "linkonce" "linkonce_odr" "weak" "weak_odr"

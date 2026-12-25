@@ -6,8 +6,9 @@
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/pragmas
 cd "$root" || exit 1
+cpp_tree
 for f in "$d"/*.cpp; do n=$(basename "$f" .cpp); mkdir -p "$t/$n"; printf '%s\tc++20\t%s\n' "$f" "$t/$n"; done > "$t/list"
-arbace_tool -m arbace.cpp.codegen gen-batch "$t/list" > "$t/log" 2>&1 || die "gen-batch: $(tail -2 "$t/log")"
+cpp_gen gen-batch "$t/list" > "$t/log" 2>&1 || die "gen-batch: $(tail -2 "$t/log")"
 while IFS=$'\t' read -r _ _ o; do
   n=$(basename "$o"); if [ -s "$o/gen.refused" ]; then printf '%s\t%s\n' "$n" "$(tr '\t\n' '  ' < "$o/gen.refused")"; elif [ -s "$o/gen.ll" ]; then printf '%s\tok\n' "$n"; else printf '%s\tnothing\n' "$n"; fi
 done < "$t/list" | sed 's/ *$//' > "$t/got"

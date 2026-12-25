@@ -10,6 +10,8 @@
 ;; type is a pointer, then the clause's type_info's own __do_catch, virtual slot 4; __is_pointer_p is slot 2) and records the
 ;; adjusted pointer in the exception's header, where __cxa_begin_catch reads it. Per thread since CP103 (b): the pending flag and the in-flight exception are _Thread_local, as libsupc++'s exception globals are;
 ;; since CP120 (b) a thread's start is a trampoline of this layer's (cx$pthread_create).
+;; Since eh-search-1224 _Unwind_RaiseException searches first, as libgcc's first phase: the functions that catch keep a list of scopes (cx$top, below), and
+;; an exception none of them takes is not raised: its thrower, libsupc++'s, terminates.
 ;;
 ;; The header (libsupc++/unwind-cxx.h, x86-64, not ARM EABI): __cxa_exception and __cxa_dependent_exception are 112 bytes,
 ;; their _Unwind_Exception (32 bytes, 16-aligned) at offset 80, adjustedPtr at 72 (so 8 bytes before the _Unwind_Exception),
@@ -32,15 +34,52 @@
 (c/var ^{:tag (* void)} cx$va_rs)
 (c/var ^:static ^:thread_local ^{:tag (* (struct cx$ue))} cx$cur)
 
+;; the search phase (eh-search-1224; doc/llvm/LOWER.md §8): the thread's list of scopes, the innermost first. The lowering
+;; (arbace.cpp.lower's eh-scopes) links one in the frame of each function that catches, its clauses those of the call under way: a
+;; table of {1, TYPE} a catch, {2, 0} a filter and {3, TYPE} each of its types after it, {0, 0} its end
+(c/struct cx$clause [^long kind ^{:tag (* void)} ti])
+(c/struct cx$scope [^{:tag (* (struct cx$scope))} below ^{:tag (* (const (struct cx$clause)))} active])
+(c/var ^:thread_local ^{:tag (* (struct cx$scope))} cx$top 0)
+(c/declare ^:static cx$match ^int [(* void)])
+
+;; whether a scope takes the in-flight exception, as __gxx_personality_v0's search asks each frame's actions: a catch of its type, or a
+;; filter none of whose types it is (the frame's landing pad then calls __cxa_call_unexpected). A noexcept function's landing pad
+;; has a catch of everything, which calls std::terminate: a handler too, as g++'s (the frames between are left first)
+(c/defn ^:static cx$handled ^int [void]
+  (let [^{:tag (* (struct cx$scope))} s cx$top]
+    (while (!= s 0)
+      (let [^{:tag (* (const (struct cx$clause)))} c (-> s active)]
+        (when (!= c 0)
+          (while (!= (-> c kind) 0)
+            (if (== (-> c kind) 2)
+              (let [^int admits 0]
+                (pre-inc! c)
+                (while (== (-> c kind) 3)
+                  (when (not admits) (set! admits (cx$match (-> c ti))))
+                  (pre-inc! c))
+                (when (not admits) (return 1)))
+              (do
+                (when (cx$match (-> c ti)) (return 1))
+                (pre-inc! c))))))
+      (set! s (-> s below)))
+    (return 0)))
+
 (c/defn ^:static cx$raise ^int [^{:tag (* (struct cx$ue))} ue]
   (set! cx$cur ue)
   (set! cx$pending 1)
   (return 5))
 
-;; the unwinder's entry points libsupc++ calls (unwind.h's): each one only raises the flag (_URC_END_OF_STACK is never
-;; reached: the lowered frames return while the flag is set, to a landing pad or out of main)
-(c/defn _Unwind_RaiseException ^int [^{:tag (* (struct cx$ue))} ue] (return (cx$raise ue)))
-(c/defn _Unwind_Resume_or_Rethrow ^int [^{:tag (* (struct cx$ue))} ue] (return (cx$raise ue)))
+;; an exception raised: the flag, when a scope takes it. When none does, _URC_END_OF_STACK with the flag down and every frame as it
+;; was: __cxa_throw, __cxa_rethrow and std::rethrow_exception then call __cxa_begin_catch and std::terminate where they stand
+(c/defn ^:static cx$throw ^int [^{:tag (* (struct cx$ue))} ue]
+  (set! cx$cur ue)
+  (when (not (cx$handled)) (return 5))
+  (return (cx$raise ue)))
+
+;; the unwinder's entry points libsupc++ calls (unwind.h's): the first two search, then raise the flag, and the lowered frames return
+;; while it is set, to a landing pad; _Unwind_Resume goes on to the handler the search found
+(c/defn _Unwind_RaiseException ^int [^{:tag (* (struct cx$ue))} ue] (return (cx$throw ue)))
+(c/defn _Unwind_Resume_or_Rethrow ^int [^{:tag (* (struct cx$ue))} ue] (return (cx$throw ue)))
 (c/defn _Unwind_Resume ^void [^{:tag (* (struct cx$ue))} ue] (cx$raise ue))
 (c/defn _Unwind_DeleteException ^void [^{:tag (* (struct cx$ue))} ue]
   (when (-> ue cleanup) ((-> ue cleanup) 1 ue)))
@@ -136,6 +175,7 @@
 (c/declare __cxa_atexit ^int [(* (fn [(* void)] void)) (* void) (* void)])
 (c/declare at_quick_exit ^int [(* (fn [void] void))])
 
+;; (eh-search-1224: a handler runs with no scope above it, g++'s exit has none the search could pass: `try { exit (0); }` takes nothing)
 (c/struct cx$exit [^{:tag (* (fn [(* void)] void))} f ^{:tag (* (fn [void] void))} f0 ^{:tag (* void)} a ^{:tag (* (struct cx$exit))} next])
 
 (c/defn ^:static cx$exit_run ^void [^{:tag (* void)} p]
@@ -144,7 +184,10 @@
         ^{:tag (* (fn [void] void))} f0 (-> s f0)
         ^{:tag (* void)} a (-> s a)]
     (free p)
-    (if f (f a) (f0))
+    (let [^{:tag (* (struct cx$scope))} top cx$top]
+      (set! cx$top 0)
+      (if f (f a) (f0))
+      (set! cx$top top))
     (when cx$pending (cx$uncaught))))
 
 (c/defn ^:static cx$exit_new ^{:tag (* (struct cx$exit))} [^{:tag (* (fn [(* void)] void))} f ^{:tag (* (fn [void] void))} f0 ^{:tag (* void)} a]
@@ -214,7 +257,10 @@
       (free s)
       (if (!= cx$quick 0) (at_quick_exit cx$quick_run) (set! cx$qreg 0))
       (cx$qgive)
-      (f0)
+      (let [^{:tag (* (struct cx$scope))} top cx$top]
+        (set! cx$top 0)
+        (f0)
+        (set! cx$top top))
       (when cx$pending (cx$uncaught)))))
 
 (c/defn cx$at_quick_exit ^int [^{:tag (* (fn [void] void))} f]
@@ -263,16 +309,22 @@
 ;; __cxa_call_unexpected. The exception is caught, the unexpected handler called (std::unexpected: it terminates when the handler
 ;; returns); the handler's new exception, in flight when it returns here, goes on when the specification admits it, else a
 ;; std::bad_exception when the specification admits that, else std::terminate; the original exception's catch ends either way
+(c/var ^:static ^{:tag (array 2 (const (struct cx$clause)))} cx$any (init (init 1 0) (init 0 0)))
+
 (c/defn __cxa_call_unexpected ^void [^{:tag (* void)} ue]
   (let [^{:tag (array 32 (* void))} specs (init 0)
         ^int n cx$nspecs
+        ;; the handler's own exception is taken here (eh_personality.cc's try block around std::unexpected)
+        ^{:tag (struct cx$scope)} here (init cx$top cx$any)
         ^int i 0]
     (while (< i n)
       (set! (aget specs i) (aget cx$specs i))
       (set! i (+ i 1)))
     (set! cx$pending 0)
     (__cxa_begin_catch ue)
+    (set! cx$top (addr here))
     (_ZSt10unexpectedv)
+    (set! cx$top (.-below here))
     (when (not cx$pending) (_ZSt9terminatev))
     (set! cx$pending 0)
     (let [^int ok 0]
@@ -283,8 +335,10 @@
       (when ok
         (let [^{:tag (* (struct cx$ue))} cur cx$cur]
           (__cxa_end_catch)
-          (set! cx$cur cur)
-          (set! cx$pending 1)
+          (when (cx$throw cur)
+            (when (not cx$pending)
+              (__cxa_begin_catch cur)
+              (_ZSt9terminatev)))
           (return))))
     (let [^int bad 0
           ^{:tag (* void)} p0 0]

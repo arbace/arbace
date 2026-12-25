@@ -1,0 +1,11 @@
+// cpp-owed-2-1225: a generic lambda's body and a lambda whose parameters expand the enclosing template's pack
+extern "C" int printf(const char *, ...); template <class T> T &&dv(); template <class R, class... A> using Fg = R (*)(A...); struct K { int v; K(int v) : v(v) { ++n; } K(const K &o) : v(o.v) { ++n; } ~K() { --n; } static int n; }; int K::n = 0;
+template <class... A> int s1(A... a) { auto f = [](A... b, int k) { return (k + ... + b); }; auto g = [&](A &...b) { (++b, ...); return sizeof...(b); }; int n = g(a...); return f(a..., n); }
+template <class... A> int s2(const A... a) { return [](const A &...b) { return [=] { return (0 + ... + b.v); }(); }(a...); }
+template <class R, class... A> struct Fn { R (*c)(void *, A...); void *o; template <class F> Fn(F *f) : c([](void *o, A... a) -> R { return (*static_cast<F *>(o))(static_cast<A &&>(a)...); }), o(f) {} R operator()(A... a) { return c(o, static_cast<A &&>(a)...); } };
+template <class... A, class... B> int s3(int (*)(A...), B... b) { return [](A... x, B... y) { return sizeof...(x) * 10 + sizeof...(y) + (0 + ... + y); }(A()..., b...); }
+template <class... A> auto s4() { return [](A...) noexcept { return sizeof...(A); }; } template <int... N> int s5(int (&...a)[N]) { return [](int (&...b)[N]) { return (0 + ... + (b[0] * N)); }(a...); }
+template <class... A> int s6(A... a) { return [](A... b, auto... c) { return (0 + ... + b) * 100 + (0 + ... + c); }(a..., a..., 1); }
+template <class... A> int s7(A... a) { int t = 0; ([&](A b) { t = t * 10 + b; }(a), ...); return t; } template <class... A> int s8() { return noexcept([](A...) noexcept(sizeof...(A) > 1) {}(dv<A>()...)); }
+template <class T> struct M { template <class... A> static int m(T t, A... a) { return [t](T u, A... b) mutable -> int { t += u; return (t + ... + b); }(t, a...); } }; int ft(int, char) { return 0; }
+int main() { printf("%d %d %d ", s1(1, 2L, 'a'), s1(), s2(K(3), K(4))); printf("%d ", K::n); auto q = [](K a, int b) { return a.v * b; }; Fn<int, K, int> f(&q); printf("%d ", f(K(6), 7)); printf("%d ", K::n); int a[2] = {5}, b[3] = {6}; printf("%d %d %d ", s3(ft, 1, 2), (int)s4<int, K>()(1, 2), s5(a, b)); printf("%d %d %d %d %d %d\n", s6(1, 2), s7(4, 5, 6), s8<int>(), s8<int, int>(), M<int>::m(1, 2, 'a'), M<long>::m(1)); }

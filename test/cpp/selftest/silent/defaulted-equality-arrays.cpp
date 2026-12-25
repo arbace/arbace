@@ -1,0 +1,7 @@
+// cpp-right-1225: a defaulted == compares the elements of an array member in order, [class.compare.default]/6; it had compared pointers
+extern "C" int printf(const char*,...);
+struct B{int v;bool operator==(const B&o)const{printf("b%d%d ",v,o.v);return v==o.v;}};struct Q{int a[2][3];B b[2];double d[1];char s[20];bool operator==(const Q&)const=default;};
+struct K{int z;int a[4];friend constexpr bool operator==(const K&,const K&)=default;};constexpr K k1{1,{1,2,3,4}},k2{1,{1,2,3,4}},k3{1,{1,2,3,5}};static_assert(k1==k2&&k1!=k3);
+struct E{int a[2];};template<class T,int N>struct Ar{T e[N];bool operator==(const Ar&)const=default;};struct P{int*p[2];enum X{q,r}x[2];bool operator==(const P&)const=default;};struct D:K{long l[2];bool operator==(const D&)const=default;};struct V{int*a;float f[2];friend bool operator==(V,V)=default;};struct S{int a[3];bool operator==(const S&)const=default;bool operator!=(const S&)const=default;};
+int main(){Q a{{{1,2,3},{4,5,6}},{{7},{8}},{1.5},"abc"},b=a,c=a,d=a;c.a[1][2]=0;d.b[0].v=9;printf("%d ",a==b);printf("%d ",a==c);printf("%d ",a==d);printf("%d\n",a!=b);b.s[15]='x';printf("%d\n",a==b);
+printf("%d%d%d\n",k1==k2,k1==k3,k1!=k3);Ar<Ar<int,2>,2>x{{{{1,2}},{{3,4}}}},y=x;printf("%d",x==y);y.e[1].e[1]=5;printf("%d\n",x==y);int i,j;P p{{&i,&j},{P::q,P::r}},p2=p;printf("%d",p==p2);p2.x[1]=P::q;printf("%d\n",p==p2);D m{{1,{1,2,3,4}},{5,6}},n=m;printf("%d",m==n);n.l[1]=0;printf("%d",m==n);n=m;n.a[0]=0;printf("%d\n",m==n);V v{&i,{1,0.0f/0.0f}};printf("%d\n",v==v);S s{1,2,3},t{1,2,4};printf("%d%d\n",s==t,s!=t);}

@@ -2319,11 +2319,14 @@
   on any check's failure, the call's evaluator step at slow, nothing changed), the context made the callee's (its wide
   registers' area after its float slots, CR12-P36 (b)), the jump (RCX: CR12-A9's fixed template); the callee's return comes
   back here with the value in RAX (a wide one's limbs in RAX and R8, its count in R9)."
-  [{:keys [NI NF NW wstride frame plan va wret pack vn pack-arg]} fid res args slow]
+  [{:keys [NI NF NW wstride frame plan va va-align wret pack vn pack-arg]} fid res args slow]
   (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
         size (* 8 (+ record-words NI NF (* NW wstride)))
         va (or va 0)
-        vbase (+ (bit-and-not (+ frame 15) 15) (if (:va-skew *abi-mutants*) 8 0))]
+        ;; an area aligned past 16 (c-va-align-1224, ci's frameBase): its start at a multiple, the frame below it. Emit --va-base16, a control: at 16's
+        wide-al (when (and (> (long (or va-align 16)) 16) (not (:va-base16 *abi-mutants*))) (long va-align))
+        room (bit-and-not (+ frame 15) 15)
+        vbase (+ room (if (:va-skew *abi-mutants*) 8 0))]
     ;; the arena: t1 the callee's top
     (ins! (list 'leaq (R t1) (M 'r12 size)))
     (ins! (list 'cmpq (R t1) (ctx env-arena-lim)))
@@ -2337,11 +2340,12 @@
     (ins! (list 'movq (R t2) (csp)))
     (ins! (list 'movq (R t3) (R t2)))
     (when-not (<= (+ frame va 16) 2147483647) (refuse "native" nil "a frame too large"))
-    (ins! (list 'subq (R t3) (imm (+ frame va 16))))
+    (ins! (list 'subq (R t3) (imm (if wide-al (+ va 16) (+ frame va 16)))))
     (jcc! "b" slow)
     ;; the caller's pack (§29.4): its bytes, the low half of its own record's word 3
     (when (and *exe* pack-arg) (ins! (list 'movl (R32 'rax) (M 'rsi (- 24 (* 8 record-words))))) (ins! (list 'subq (R t3) (R 'rax))) (jcc! "b" slow))
-    (ins! (list 'andq (R t3) (imm -16)))
+    (ins! (list 'andq (R t3) (imm (- (or wide-al 16)))))
+    (when wide-al (ins! (list 'subq (R t3) (imm room))) (jcc! "b" slow))
     (ins! (list 'cmpq (R t3) (ctx env-lo)))
     (jcc! "b" slow)
     ;; an executable's, before the arguments are written below the caller's: a signal's frame goes below the pointer (§29.1)

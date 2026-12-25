@@ -183,14 +183,14 @@
         (cond
           (= (.-ch t) :eof) (persistent! acc)
           (= (.-ch t) \newline) (recur acc)
-          :else (let [;; clang places a token at the line splices that touch it from the left
-                      po (loop [o (.-po t)]
-                           (cond
-                             (and (>= o 2) (= (aget bs (dec o)) 10) (= (aget bs (- o 2)) 92)) (recur (- o 2))
-                             (and (>= o 3) (= (aget bs (dec o)) 10) (= (aget bs (- o 2)) 13) (= (aget bs (- o 3)) 92)) (recur (- o 3))
-                             :else o))
+          :else (let [;; clang places a token at the line splices that touch it from the left (read-print-diff-5b-1224, L2:
+                      ;; white space between the backslash and the LF or CRLF too, lex/splice-at's rule read backwards)
+                      po (loop [o (long (.-po t))]
+                           (let [j (if (and (>= o 2) (= (aget bs (dec o)) 10)) (if (= (aget bs (- o 2)) 13) (- o 3) (- o 2)) -1)
+                                 j (loop [j (long j)] (if (and (>= j 0) (#{32 9 12 11} (long (aget bs j)))) (recur (dec j)) j))]
+                             (if (and (>= j 0) (= (aget bs j) 92)) (recur (long j)) o)))
                       [_ l c] (lex/position f po)]
-                  (recur (conj! acc (str l ":" c "\t" (-> ^String (.-src t) (.replace "\\\n" "") (.replace "\\\r\n" "")))))))))))
+                  (recur (conj! acc (str l ":" c "\t" (lex/unsplice (.-src t)))))))))))
 
 (defn- unescape
   "clang's escaping of a token's text (\\\" \\\\ \\n \\t and octal bytes) undone."
@@ -216,7 +216,7 @@
   white space and the end-of-file token left out, splices taken out of the texts."
   [^String text]
   (vec (for [[_ kind t line col] (re-seq #"(?m)^([a-z_0-9]+) +'((?:.|\n)*?)' +Loc=<[^>]*?:(\d+):(\d+)>" text)
-             :let [t (-> ^String (unescape t) (.replace "\\\n" "") (.replace "\\\r\n" ""))]
+             :let [t (lex/unsplice (unescape t))]
              :when (not (or (= kind "comment") (= kind "eof")
                             (and (= kind "unknown") (str/blank? t))))]
          (str line ":" col "\t" t))))

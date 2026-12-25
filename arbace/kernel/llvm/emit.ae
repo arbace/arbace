@@ -20,6 +20,7 @@
   (:require [arbace.string :as str]
             [arbace.kernel :as k]
             [arbace.kernel.llvm :as kl]
+            [arbace.c.bridge :as bridge]
             [arbace.cpp.lower :as lower])
   (:import (java.util ArrayList HashMap HashSet)))
 
@@ -33,7 +34,7 @@
 (def ^:dynamic *fr* nil)     ; {:fkeys HashMap :fns ArrayList :skeys HashMap :sts ArrayList :weak-fns TreeSet}
 (def ^:dynamic *item* nil)   ; {:ev ArrayList :seen HashSet}: the item's references in the order first made
 
-(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.) :weak-fns (java.util.TreeSet.)})
+(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.) :convs (ArrayList.) :weak-fns (java.util.TreeSet.)})
 
 (defn- ref! [seen-key entry]
   (when-let [{:keys [^ArrayList ev ^HashSet seen]} *item*]
@@ -156,6 +157,33 @@
       offs
       (let [[s a] (size-align (first ts)) a (if packed 1 a) off (* a (quot (+ off a -1) a))]
         (recur (next ts) (+ off s) (conj offs off))))))
+
+(defn- leaves-of
+  "The scalar parts of the type t from the offset off, [KIND OFFSET SIZE] each, as arbace.c.bridge/classes takes them."
+  [t ^long off]
+  (let [r (resolve-t t) n (long (first (size-align t)))]
+    (cond
+      (vec-t? t) (if (= n 16) [[:x off 16]] (let [et (vec-et t) z (long (first (size-align et)))] (vec (mapcat #(leaves-of et (+ off (* (long %) z))) (range (vec-n t))))))
+      (not (agg? t)) [(cond (= r 'float) [:e off 4] (= r 'double) [:f off 8] (= r 'half) [:f off 2] (ptr-t? t) [:i off 8]
+                            (int-bits t) (cond (<= n 8) [:i off n] (= n 16) [:i2 off 16] :else [:m off 1])
+                            :else [:m off 1])]
+      (= 'array (first r)) (let [et (nth r 2) z (long (first (size-align et)))] (vec (mapcat #(leaves-of et (+ off (* (long %) z))) (range (nth r 1)))))
+      :else (vec (mapcat (fn [ft o] (leaves-of ft (+ off (long o)))) (rest r) (struct-offs (rest r) (= 'packed (first r))))))))
+
+(defn- shape-of
+  "The shape (arbace.c.bridge's) of a function of the result rt and the parameters or arguments ps, each its type and attributes."
+  [rt ps]
+  (let [bv (fn [p] (some #(when (and (seq? %) (= :byval (first %))) (second %)) p))
+        sh (fn [t] (cond (= t 'void) "v" (= t 'float) "e"
+                         (or (agg? t) (vec-t? t)) (let [n (long (first (size-align t)))] (str "m" n (if (> n 16) "M" (bridge/classes (leaves-of t 0) n))))
+                         (or (ptr-t? t) (some-> (int-bits t) long (<= 64))) "i"
+                         (= 'double t) "f" :else "w"))]
+    [(sh rt) (mapv (fn [p] (if-let [t (bv p)] (str "m" (first (size-align t)) "M") (sh (first p)))) ps)]))
+
+(defn- abi-of
+  "The shape of a declared or defined function's form, when it gives back an aggregate or takes one that registers may hold, else nil."
+  [[_ _ rt ps]]
+  (let [[ret as] (shape-of rt (remove #{'&} ps))] (bridge/shape ret as)))
 
 (def ^:private two64 (.shiftLeft BigInteger/ONE 64))
 
@@ -861,13 +889,22 @@
         (when-not (and w (<= (long w) 64)) (no :const "the constant " (pr-str v)))
         (int-binop h w (opnd a t1) (opnd b t1))))))
 
+(defn- vec-as-bytes? "Whether the vector type t's value is its memory's bytes, held as an aggregate's are." [t]
+  (and (vec-t? t) (vec-mem-same? t) (= (vsize t) (long (first (size-align t))))))
+
+(defn- vec-passed?
+  "Whether a call passes and returns the vector type t here, as the aggregate of its lanes (mixed-ordinary-1225: clang's
+  `<2 x float>` of a C struct of floats): one of at most 16 bytes whose value has its memory's layout."
+  [t]
+  (and (vec-as-bytes? t) (<= (vsize t) 16)))
+
 (defn- arg-node [[t & more]]
   (let [v (last more)]
     (if-let [bt (byval-type more)]
       ;; byval (queue 800): the pointee's bytes passed as an aggregate is, the callee's copy (the lowering's: a C struct by
       ;; value)
       (list 'am (opnd v t) (first (size-align bt)))
-      (do (when (vec-t? t) (no :vector "a vector argument"))
+      (do (when (and (vec-t? t) (not (vec-passed? t))) (no :vector "a vector argument"))
           (case (kind t)
             :f (list 'af (opnd v t))
             :w (list 'aw (opnd v t))
@@ -1250,7 +1287,8 @@
 ;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
 ;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll; llvm-direct-cures-1223's :fpclass-quiets (a float stored for
 ;; is.fpclass through crt's FConv32, which quiets a signaling NaN, the old store's answer), on llvm-intrin.ll; llvm-silent-1224's
-;; :sext-held (a variadic argument marked signext passed as held, zero-extended), on llvm-sext-va.ll; x87-inf-1224's
+;; :sext-held (a variadic argument marked signext passed as held, zero-extended), on llvm-sext-va.ll;
+;; :va-float-double (a variadic float left to ci's slot of a double, c-va-align-cx-1224), on llvm-va-float.ll; x87-inf-1224's
 ;; :wide-native-as-is (a classification native given an x86_fp80 called as before, reading its double), on llvm-fp80-classify.ll
 (def ^:dynamic *eh-mutant* nil)
 
@@ -1280,7 +1318,8 @@
   "The statements of the lowering's dummy return (cx$z, a zero of the result's type) while the flag is set."
   []
   (let [rt (:rt @*fn*)]
-    (into (if-let [d (:dyn @*fn*)] [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))] [])
+    (into (into (if-let [d (:dyn @*fn*)] [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))] [])
+              (if-let [a (:above @*fn*)] [(list 'x (list 'ei (list 'st "p" (obj-node "cx$top" 0) (opnd a 'ptr))))] []))
     (if (= rt 'void)
       ['(ret)]
       (case (kind rt)
@@ -1549,41 +1588,11 @@
   [res e c]
   (if res (set-stmt res e) (list 'x (enode c e))))
 
-;; llvm-direct-real-1223: the functions ci's setjmp statement names (go/arbace/ci/natives.ae's setjmp names; C's builder's
-;; setjmp-names), called directly, through a load of a file-scope object initialized with one (C's builder's setjmp-aliases:
-;; `static int (*sj)(jmp_buf) = setjmp;`, the reader's SJ2), or by an invoke (SJ3)
-(def ^:private setjmp-names #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp"})
-
-(def ^:dynamic *sj-aliases* #{}) ; the module's globals initialized with a setjmp-names function, by name
-
-(declare global-parts)
-
-(defn- sj-aliases
-  "The names of FORMS' globals whose initializer is a function of setjmp-names (C's builder's setjmp-aliases)."
-  [forms]
-  (set (for [f forms :when (= (first f) 'llvm/global)
-             :let [[_ init] (global-parts f) init (if (vector? init) (peek init) init)]
-             :when (and (global-ref? init) (contains? setjmp-names (gname init)))]
-         (gname (second f)))))
-
-(defn- sj-regs
-  "The locals of BLOCKS loaded from a global of *sj-aliases*: a call through one is a setjmp's."
-  [blocks]
-  (if (empty? *sj-aliases*)
-    #{}
-    (set (for [b blocks x (nnext b)
-               :when (and (seq? x) (= (first x) '=))
-               :let [[_ r i] x]
-               :when (and (seq? i) (= 'load (first i)))
-               :let [a (first (filter vector? (rest i))) g (when a (peek a))]
-               :when (and (global-ref? g) (contains? *sj-aliases* (gname g)))]
-           r))))
+;; llvm-direct-real-1223: the module's globals initialized with a setjmp function (arbace.cpp.lower's setjmp-globals), by name
+(def ^:dynamic *sj-aliases* #{})
 
 (defn- setjmp-call? [inst]
-  (and (seq? inst) ('#{call invoke} (first inst))
-       (let [callee (nth inst 2 nil)]
-         (or (and (global-ref? callee) (contains? setjmp-names (gname callee)))
-             (and (symbol? callee) (contains? (:sj-regs @*fn*) callee))))))
+  (and (seq? inst) ('#{call invoke} (first inst)) (lower/setjmp-callee? (:sj-regs @*fn*) (nth inst 2 nil))))
 
 (declare inst-opts)
 
@@ -1630,6 +1639,9 @@
 
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
+        ;; va-closures-1225: our own C++'s mark of a class aligned at 16 bytes in registers
+        args (if (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2)))
+               (lower/va-filled size-align (count (remove #{'&} (nth ty 2))) args) args)
         rt (if (and (seq? ty) (= (first ty) 'fn)) (second ty) ty)
         gn (when (global-ref? callee) (gname callee))
         wn (when (and gn (contains? wide-natives gn) (not= rt 'void)) (wide-native-call gn args rt))]
@@ -1658,7 +1670,13 @@
       (let [cn (cond gn (let [info (get *globals* gn)]
                           (when-not (= :fn (:kind info)) (no :call "a call of the object " gn))
                           (list 'fnref (fn-ref gn)))
-                     (local? callee) (ival callee 'ptr)
+                     ;; a pointer: the call's shape beside it (:convs, `(cv ?yN X)`), by which the link asks it whether it holds a function
+                     ;; of another unit in another shape (arbace.c.bridge's picks); elsewhere the link drops the cv
+                     (local? callee) (let [ps args ^ArrayList cs (:convs *fr*) n (.size cs)]
+                                       (if (or (empty? ps) (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2))))
+                                         (ival callee 'ptr)
+                                         (do (.add cs [nil :site (shape-of rt ps)])
+                                             (list 'cv (symbol (str "?y" n)) (ival callee 'ptr)))))
                      :else (let [r (fold callee 'ptr)]
                              (if (= :fn (first r)) (list 'fnref (fn-ref (second r))) (no :call "a call of " (pr-str callee)))))
             as (mapv arg-node args)
@@ -1666,11 +1684,25 @@
             ;; asks the caller (LangRef's "Parameter Attributes"; x86-64's ABI: to 32 bits) and the lowering's does; held
             ;; zero-extended, a printf's %d of i8 signext -1 had read 255
             fixed (when (and (seq? ty) (= 'fn (first ty)) (some #{'&} (nth ty 2))) (count (remove #{'&} (nth ty 2))))
+            ;; c-va-align-1224: a variadic argument aligned at 16 bytes or more has that beside it, where ci starts it (its vaPlace)
+            as (if (and fixed (not= *eh-mutant* :va-unaligned))
+                 (vec (map-indexed (fn [i an] (if-let [al (when (and (>= (long i) (long fixed)) (#{'aw 'am} (first an))) (lower/va-boundary size-align (nth args i)))]
+                                                (apply list (concat an [al]))
+                                                an))
+                                   as))
+                 as)
             as (if (and fixed (not= *eh-mutant* :sext-held))
                  (vec (map-indexed (fn [i an] (let [a (nth args i) w (int-bits (first a))]
                                                 (if (and (>= (long i) (long fixed)) w (< (long w) 32) (some #{:signext} a) (= 'ai (first an)))
                                                   (list 'ai (sx w (second an)))
                                                   an)))
+                                   as))
+                 as)
+            ;; c-va-align-cx-1224: a variadic float is its four bytes (a class's eightbyte), where ci's slot of an F argument holds a double
+            as (if (and fixed (not= *eh-mutant* :va-float-double))
+                 (vec (map-indexed (fn [i an] (if (and (>= (long i) (long fixed)) (= 'af (first an)) (= 'float (first (nth args i))))
+                                                (list 'ai (list 'ld "u32" (list 'seq [(list 'ef (list 'fst "f32" (list 'fp (scratch!)) (second an)))] (list 'fp (scratch!)))))
+                                                an))
                                    as))
                  as)
             ;; a va_list passed to libc's v* functions is its address, ci's va_list being x86-64's struct since after-tag 276, as the
@@ -1681,7 +1713,7 @@
                  (let [[t & more] (nth args vi)] (assoc as vi (list 'ai (list 'ld "p" (list 'adds (opnd (last more) t) '(i 8) 1)))))
                  as)]
         (cond
-          (and (not= rt 'void) (agg? rt))
+          (and (not= rt 'void) (or (agg? rt) (and (vec-t? rt) (vec-passed? rt))))
           ;; an aggregate result: the callee copies it to the caller's place (ci's sret, its frame offset)
           (let [[_ off] (if res (slot res) (new-place! rt))] [(list 'x (list 'ei (list 'call cn as 1 off)))])
           :else
@@ -1830,11 +1862,11 @@
       fence [(list 'x (list 'fence (if (= "singlethread" (:syncscope o)) "signal" (atomic-order (second x)))))]
       extractvalue (let [[[t a] & is] (rest x) [off ft] (field-at t is) p (opnd a t)
                          addr (if (zero? (long off)) p (list 'adds p (list 'i off) 1))]
-                     (setv (if (agg? ft) addr (load-node ft addr))))
+                     (setv (if (or (agg? ft) (vec-as-bytes? ft)) addr (load-node ft addr))))
       insertvalue (let [[[t a] [vt v] & is] (rest x) [off] (field-at t is) [_ roff n] (slot res)
                         dst (if (zero? (long off)) (list 'fp roff) (list 'fp (+ (long roff) (long off))))]
                     [(if (zero-sym? a) (list 'x (list 'ei (list 'zero (list 'fp roff) n))) (set-stmt res (opnd a t)))
-                     (if (agg? vt)
+                     (if (or (agg? vt) (vec-as-bytes? vt))
                        (list 'x (list 'ei (list 'copy dst (opnd v vt) (first (size-align vt)))))
                        (store-stmt vt dst (opnd v vt)))])
       cmpxchg (let [[pv [vt c] [_ nv] so fo] (rest x) w (int-bits vt) [_ roff] (if res (slot res) (new-place! (list 'struct vt 'i1)))]
@@ -1847,9 +1879,11 @@
       landingpad (landingpad-stmts res x)
       (extractelement insertelement shufflevector) (no :vector (str h))
       ;; va_arg (queue 867, the lowering's LL6 for ci): from the IR's SysV va_list's overflow_arg_area (ci's va_list, at 8), the
-      ;; next slot, the area advanced by the size rounded to 8 (ci's vaarg)
-      va_arg (let [[_ [pt p] t] x a (list 'vaarg (list 'adds (opnd p pt) '(i 8) 1) (if (agg? t) (first (size-align t)) (max 8 (long (first (size-align t))))))]
-               (setv (if (agg? t) a (load-node t a))))
+      ;; next slot, the area advanced by the size rounded to 8 (ci's vaarg), first to a multiple of an alignment of 16 or more (c-va-align-1224)
+      va_arg (let [[_ [pt p] t] x at (list 'adds (opnd p pt) '(i 8) 1) a (list 'vaarg at (if (agg? t) (first (size-align t)) (max 8 (long (first (size-align t))))))
+                   up (when-let [al (lower/va-boundary size-align [t])]
+                        [(list 'x (list 'ei (list 'st "p" at (list 'bin "and" "u64" (list 'adds (list 'ld "p" at) (list 'i (dec (long al))) 1) (list 'i (- (long al)))))))])]
+               (into (vec up) (setv (if (agg? t) a (load-node t a)))))
       (no :instruction "the instruction " h)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1876,7 +1910,7 @@
                   [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))]
                   [])
                 (if (= (second x) 'void) ['(ret)]
-                    (let [t (second x) _ (when (vec-t? t) (no :vector "a vector result")) v (opnd (nth x 2) t)]
+                    (let [t (second x) _ (when (and (vec-t? t) (not (vec-passed? t))) (no :vector "a vector result")) v (opnd (nth x 2) t)]
                       (case (kind t)
                         :m [(list 'ret (list 'retm v 0 (first (size-align t))))]
                         :f [(list 'ret (list 'retf v))]
@@ -1961,9 +1995,9 @@
                                  (map dbg-free (:body o))))
         variadic (boolean (some #{'&} ps))
         params (vec (remove #{'&} ps))]
-    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :rt rt :name (gname (second f))
+    (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :above (:cx/above o) :rt rt :name (gname (second f))
                           ;; the locals a call through which is a setjmp's (llvm-direct-real-1223, SJ2)
-                          :sj-regs (sj-regs blocks)
+                          :sj-regs (lower/setjmp-regs *sj-aliases* blocks)
                           ;; the locals passed to llvm.va_start or llvm.va_copy (queue 867)
                           :va-areas (set (for [b blocks x (nnext b)
                                                :let [x (if (= (first x) '=) (nth x 2) x)]
@@ -2199,6 +2233,9 @@
                 (try (mapv @#'lower/target-types-out forms)
                      (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :type (.getMessage e)) (throw e))))
                 forms)
+        ;; the search phase's scopes, the lowering's (eh-search-1224): instructions and tables as any other
+        forms (try (binding [lower/*fault* (if *eh-mutant* (name *eh-mutant*) lower/*fault*)] (lower/eh-scopes forms))
+                   (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) (no :unwind (.getMessage e)) (throw e))))
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
         ;; the last `target datalayout`, as LLParser keeps it (llvm-silent-1224, W3)
         dl (last (keep #(when (= (first %) 'llvm/datalayout) (second %)) forms))
@@ -2238,9 +2275,9 @@
                                   [c asm] (c-name s (not= 'llvm/declare (first f)) unw)
                                   key (if static [:self c] (or asm c))]
                               [s (if var?
-                                   (let [[t] (global-parts f) [sz al] (size-align t)]
+                                   (let [[t init] (global-parts f) [sz] (size-align t)]
                                      {:kind :var :key key :name c :type t :size (max 1 (long sz))
-                                      :align (max (long al) (long (or (:align o) 1))) :tls (boolean (:thread-local o)) :form f})
+                                      :align (binding [lower/*types* *types*] (lower/global-align t (:align o) (some? init))) :tls (boolean (:thread-local o)) :form f})
                                    {:kind :fn :key key :name (if static c key) :form f
                                     :extern-weak (and (= 'llvm/declare (first f)) (= :extern_weak (:linkage o)))
                                     :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))})])))
@@ -2261,7 +2298,7 @@
             ;; the protocol's entry points (arbace/cpp/rt/eh.c.ae's, queue 820)
             globals (into globals (for [s ["cx$exception" "cx$catches" "cx$spec_catches" "cx$resume"]] [s {:kind :fn :key s :name s}]))]
         (binding [*globals* globals
-                  *sj-aliases* (sj-aliases forms)
+                  *sj-aliases* (lower/setjmp-globals forms)
                   *eh* unw
                   *typeids* (atom {})
                   *groups* (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))]
@@ -2283,8 +2320,9 @@
                                 (let [g (if (vector? p) (peek p) p) pn (when (global-ref? g) (gname g))]
                                   (when-not (*personalities* pn)
                                     (no :personality "the personality " (pr-str p)))))
-                              {:k key :weak weak
-                               :item (or-absent :function s (fn [] (when-let [w (get *left-out* s)] (no :left-out w)) (item #(code-cmd f (fn-ref s)))) (fn [c why] (item #(absent-cmd f s (fn-ref s) c why))))})))
+                              (conj {:k key :weak weak}
+                               (when-let [a (abi-of f)] [:abi a])
+                               [:item (or-absent :function s (fn [] (when-let [w (get *left-out* s)] (no :left-out w)) (item #(code-cmd f (fn-ref s)))) (fn [c why] (item #(absent-cmd f s (fn-ref s) c why))))]))))
                 pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
                                         (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref "cx$uncaught")) []))])))
                 wrapper (fn [{nm :name s :fn}]
@@ -2313,12 +2351,17 @@
                                              (list 'code id 4 0 0 0 0 '[(pi 0) (pi 1) (pi 2)]
                                                    (list 'do [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
                                                               (pend-check)
-                                                              '(ret (reti (il 3)))]))))}))]
+                                                              '(ret (reti (il 3)))]))))}))
+                ;; the shapes of the external functions it names (arbace.c.bridge)
+                shapes (let [by (into {} (for [[_ {:keys [kind key form]}] globals :when (and (= :fn kind) (string? key) form (#{'llvm/declare 'llvm/define} (first form)))] [key form]))]
+                         (vec (for [[l [k _]] (map-indexed vector (:fns *fr*)) :let [f (by k) a (when f (abi-of f))] :when a] [l a])))]
             ;; an external name is keyed by its symbol, the asm name, as C's builder keys it by its asm label (680b1a8fba)
             ;; the metadata's :extern-weak: the symbols the module declares extern_weak, which a link need not define
             (with-meta
               (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
                                  :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
+                (pos? (.size ^ArrayList (:convs *fr*))) (assoc :convs (vec (:convs *fr*)))
+                (seq shapes) (assoc :abis shapes)
                 (seq (:weak-fns *fr*)) (assoc :weak-fns (vec (:weak-fns *fr*)))
                 (seq cdtors) (assoc :cdtors cdtors))
               {:extern-weak (set (for [[_ {:keys [key extern-weak]}] globals :when extern-weak] key))})))))))

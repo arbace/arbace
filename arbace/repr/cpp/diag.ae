@@ -23,7 +23,9 @@
   (:pp, :syntax, or a Sema rule's keyword)."
   (:require [arbace.repr.cpp.lit :as lit]
             [arbace.repr.cpp.native :as native]
+            [arbace.repr.cpp.convert :as convert]
             [arbace.repr.cpp.parse :as ps]
+            [arbace.repr.cpp.sema :as rsema]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -59,6 +61,13 @@
   #{})
 
 (def ^:dynamic *unjudged* "diagnose's atom: the static_asserts the checker does not judge, arbace.cpp.sema's *unjudged* (fault-classes-1223)." nil)
+;; (cpp-checker-road-1224, a75a's reading: an atom of the message with which Sema refused the unit whole, its errors found before that lost)
+(def ^:dynamic *unit-refusal* nil)
+(def ^:dynamic *unmatched*
+  "cpp-checker-cond-1224 (review): diagnose's atom, the refusals of the analysis no rule of sema-rules names ([node message]): each one
+  the checker drops in silence, so a program whose error moved to such words is taken with nothing said; diagnose's :unmatched
+  shows them, the main file's, beside :unjudged."
+  nil)
 
 (def ^:dynamic *walk-cache*
   "queue 567: an atom diagnose binds for a unit, {:root the unit's :nodes, :list its walk once made}: each node with its parent
@@ -508,9 +517,43 @@
                          (when (and (fn-kinds (:kind f)) (or (nil? rq) rt))
                            [:fn-tmpl (fn-def? f) (when (and (every? some? pt) (not (reqs? f)) (not (some #(str/includes? % "requires") pt)))
                                                    (str (str/join "," pt) "|" (get-in f [:type :qualType]) (when rt (str "|requires " rt))))]))))
+        ;; the names the unit's namespaces declare functions by and nothing else
+        fn-only (delay (let [tops (letfn [(tl [ns] (mapcat #(if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind %)) (tl (:inner %)) [%]) ns))] (tl (:nodes u)))
+                             names (fn [f] (set (keep #(when (f (:kind %)) (:name %)) tops)))]
+                         (reduce disj (names #{"FunctionDecl"}) (names #{"VarDecl" "FunctionTemplateDecl"}))))
+        ;; whether a variable's node may be a function's declaration by a type named: a typedef of a function type or of such a
+        ;; decltype, or a type this check does not know, an alias template's or a member's ([dcl.fct]/16; cpp-checker-own-1224)
+        named-types (delay (let [tops (letfn [(tl [ns] (mapcat #(if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind %)) (tl (:inner %)) [%]) ns))] (tl (:nodes u)))]
+                             {:aliases (into {} (keep #(when (and (#{"TypedefDecl" "TypeAliasDecl"} (:kind %)) (:name %)) [(:name %) (str (get-in % [:type :qualType]))]) tops))
+                              :tags (set (keep #(when (#{"ClassTemplateDecl" "CXXRecordDecl" "EnumDecl"} (:kind %)) (:name %)) tops))}))
+        maybe-fn? (fn [n] (when (and (= "VarDecl" (:kind n)) (not (contains? n :init)))
+                            (loop [t (str/trim (str (get-in n [:type :qualType]))) k 0]
+                              (let [plain (second (re-matches #"(?:\w+\s*::\s*)*([A-Za-z_]\w*)" t))]
+                                (cond
+                                  (> k 16) false
+                                  (re-matches #"(?s)[^()]+\([^*&]*\)[^()]*(?:noexcept.*)?" t) (if-let [[_ f] (re-matches #"(?:decltype|__typeof__|typeof) ?\(([A-Za-z_]\w*)\)" t)] (contains? @fn-only f) true)
+                                  (contains? (:tags @named-types) plain) false
+                                  (contains? (:aliases @named-types) plain) (recur (str/trim (get (:aliases @named-types) plain)) (inc k))
+                                  (str/includes? t "<") (not (contains? (:tags @named-types) (second (re-matches #"(?s)(?:\w+\s*::\s*)*([A-Za-z_]\w*)\s*<.*>" t))))
+                                  :else (boolean (and plain (str/includes? t "::"))))))))
         dclass (fn [n] (if (= "FunctionTemplateDecl" (:kind n))
                          (tmpl-class n)
-                         (let [dc (decl-class n)] (if (and (= :fn (first dc)) (reqs? n)) (assoc dc 2 nil) dc))))
+                         (let [dc (decl-class n)]
+                           (cond (and (= :fn (first dc)) (reqs? n)) (assoc dc 2 nil)
+                                 ;; (cpp-spec-key-1224: an explicit specialization of a function template by its arguments, not its type alone,
+                                 ;; `template <> int S::n<bool>() {}` after `S::n<int>`: explicit-spec-redefinitions')
+                                 (and (= :fn (first dc)) (some #(and (map? %) (= "TemplateArgument" (:kind %))) (:inner n))) (assoc dc 2 nil)
+                                 ;; (cpp-checker-five-1224: nor is one whose arguments are deduced a function of its type, `template <> int S::p(int) {}` beside `int p(int) {}`)
+                                 (and (= :fn (first dc)) (nth dc 2 nil) (mine? n)
+                                      (when-let [b (get-in n [:range :begin :offset])] (re-find #"^template\s*<\s*>" (subs src (long b) (min (count src) (+ (long b) 24))))))
+                                 (assoc dc 2 [:spec (nth dc 2)])
+                                 ;; (cpp-checker-own-1224: `decltype(f) g;` of a function f declares a function, [dcl.fct]/16, a
+                                 ;; variable's node in the parser's tree; its type, a text, is compared with no other)
+                                 (and (= :var (first dc)) (not (contains? n :init))
+                                      (when-let [[_ f] (re-matches #"(?:decltype|__typeof__|typeof) ?\(([A-Za-z_]\w*)\)" (str (get-in n [:type :qualType])))]
+                                        (contains? @fn-only f)))
+                                 [:fn false nil]
+                                 :else dc))))
         ;; a definition by its path: [path sig-or-kind]
         qdef! (fn [n path]
                 (let [[c def sig] (dclass n)]
@@ -537,8 +580,10 @@
               (let [nm (:name n) off (loff n) dc (when (and off (mine? n)) (dclass n))]
                 (when (and nm (not= "" nm) dc)
                   (if (qualified-name? src (long off))
-                    (if-let [q (qualifier src (long off))]
-                      (qdef! n (str path q "::" nm))
+                    (if-let [q (or (qualifier src (long off)) (:_qpath (if (= "FunctionTemplateDecl" (:kind n)) (last (:inner n)) n)))]
+                      ;; (cpp-checker-own-1224: a class template's member's class by the parser's reading, a partial specialization's
+                      ;; apart from the primary's, every class of the qualifier in it)
+                      (qdef! n (str path q (when-not (str/ends-with? q "::") "::") nm))
                       ;; (cpp-decl2: a class template's member defined out of its class, `template <int N> int Z<N>::var37;`,
                       ;; its template-head non-empty and its arguments identifiers: the pattern's member, "(template)::Z::var37",
                       ;; the class walk's path for the template's own members; cpp1z/inline-var2.C)
@@ -566,7 +611,9 @@
                                                   (or (and (= rk :block) (= "VarDecl" (:kind n)) (nil? (:storageClass n)) (not (:tls n)))
                                                       (and (= rk :class) (= "FieldDecl" (:kind n))))
                                                   (or (re-find #"(?:26|2c)$" (str (:std u))) (not (some #{"-pedantic-errors"} (:args u)))))
-                                     (conflict rk o dc n))]
+                                     (when-not (or (and (= [:var :fn] [(:cls o) (first dc)]) (maybe-fn? (:node o)))
+                                                   (and (= [:fn :var] [(:cls o) (first dc)]) (maybe-fn? n)))
+                                       (conflict rk o dc n)))]
                           (do (report! n m)
                               ;; (cpp-singles: GCC's note at the earlier declaration, which a dg-error's later branch may take,
                               ;; arbace.repr.cpp.dg/alt-hits: cpp0x/override2.C's `has a previous declaration|previously declared
@@ -1103,6 +1150,12 @@
 
 (declare declined-name)
 
+(def ^:dynamic *only-checks*
+  "cpp-checker-road-1224: the checks to make beside Sema's, or nil for all of `checks`: a build asks for its list's alone (road-error).
+  The unit's tree is not indexed for so few, *walk-cache* (over <functional> the index took a fifth of the checker's time), and what
+  GCC leaves unsaid after a declined declaration or a first undeclared name, no diagnosis of the list's, is not looked for."
+  nil)
+
 (defn sema-errors
   "The code generator's Sema's errors over the unit `u` (parsed with the headers in full) of the text `src`."
   [u starts ^String src ^String main]
@@ -1122,6 +1175,7 @@
         ice (resolve 'arbace.cpp.sema/*invalid-constexpr-error*)
         icw (resolve 'arbace.cpp.sema/*invalid-constexpr-warned*)
         pd (resolve 'arbace.cpp.sema/*pedantic*)
+        lkd (resolve 'arbace.cpp.sema/*cx-lookup-diags*)
         nrt (resolve 'arbace.cpp.sema/*no-rtti*)
         nw (resolve 'arbace.cpp.sema/*narrowing*)
         fre (resolve 'arbace.cpp.sema/*fp-rank-error*)
@@ -1191,6 +1245,8 @@
                       (assoc-in n [:range :begin] (get-in n [:range :begin :expansionLoc]))
                       n)
                   off (get-in n [:range :begin :offset])]
+              ;; (cpp-checker-cond-1224, review: a refusal no rule names, kept for :unmatched; not a refusal over an undeduced type)
+              (when (and (nil? rule) *unmatched* (not (re-find #":k :(auto|dep|tparam)" m))) (swap! *unmatched* conj [n m]))
               (when *sema-log* (swap! *sema-log* conj [cls (subs m 0 (min (if (System/getenv "LOGFULL") 600 120) (count m))) (boolean rule)]))
               ;; (cpp-tpl2: a call with no viable function reported with its candidates' substitution failures, each an error at its
               ;; construct in the template's declaration, as GCC's explanations; arbace.cpp.template/call-candidates)
@@ -1257,7 +1313,7 @@
                       ;; (cpp-extfloat: GCC's pedwarn on a floating conversion to a lesser conversion rank, -Wnarrowing's, an error)
                       fre (boolean (and (some #{"-pedantic-errors" "-Werror=narrowing" "-Werror"} (concat (:args u) *driver-args*))
                                         (not (some #{"-Wno-narrowing" "-Wno-error=narrowing"} (concat (:args u) *driver-args*)))))
-                      dl (long *deadline*) ad (long-array 1) cd cdn cll clln col coln md* tdn cdd cddn
+                      dl (long *deadline*) ad (long-array 1) cd cdn cll clln col coln md* tdn cdd cddn lkd (nil? *only-checks*)
                       ;; (cpp-sema-const: -Wno-pedantic, which turns the pedantic errors off)
                       wnp (boolean (some #{"-Wno-pedantic"} (concat (:args u) *driver-args*)))
                       ;; (queue 518: GCC's -fnew-ttp-matching and -fno-new-ttp-matching, the last given)
@@ -1268,7 +1324,8 @@
         (timed-out!)
         (let [d (ex-data e)]
           (if (or (:codegen/refused d) (:codegen/not-constant d) (:cpp/gap d))
-            (when *sema-log* (swap! *sema-log* conj [(or (:codegen/refused d) :other) (str "unit: " (subs (str (ex-message e)) 0 (min 100 (count (str (ex-message e))))))  false]))
+            (do (when *unit-refusal* (reset! *unit-refusal* (str (ex-message e))))
+            (when *sema-log* (swap! *sema-log* conj [(or (:codegen/refused d) :other) (str "unit: " (subs (str (ex-message e)) 0 (min 100 (count (str (ex-message e))))))  false])))
             (do (when (System/getenv "CX12_TRACE") (.printStackTrace e))
                 (throw (ex-info (str "Sema crashed: " (ex-message e)) {:cpp/crash true}))))))
       (catch Throwable e
@@ -1635,8 +1692,11 @@
                                         "CompoundStmt" (do (seqw kids prot) prot)
                                         "StmtExpr" (do (seqw kids (conj prot (region "enters a statement expression"))) prot)
                                         "DeclStmt" (reduce (fn [p v]
-                                                             (w (:inner v) p sw)
-                                                             (if (counts? v) (conj p (region (str "bypasses the initialization of '" (:name v) "'"))) p))
+                                                             ;; (cpp-goto-1224: a variable's own initializer is in its scope: a goto
+                                                             ;; out of a statement expression there may pass it, as g++ and clang++ have it)
+                                                             (let [q (if (counts? v) (conj p (region (str "bypasses the initialization of '" (:name v) "'"))) p)]
+                                                               (w (:inner v) q sw)
+                                                               q))
                                                            prot kids)
                                         "LabelStmt" (do (when (string? (:name x)) (.put labels (:name x) [x prot])) (seqw kids prot))
                                         ("CaseStmt" "DefaultStmt") (do (when sw (.add cases [x prot sw]))
@@ -2358,14 +2418,17 @@
          (let [ps (filter #(tparam-kinds (:kind %)) (:inner n))
                d (last (:inner n))]
            (when (and d (not (tparam-kinds (:kind d))) (:name d) (some #(= (:name d) (:name %)) ps)
+                      (not (:_ohidden d)) ; (cpp-checker-share-1224: `template <class U> struct B<U>::U { };` declares B's member, not in this scope)
                       (= main (get-in d [:loc :file])) (get-in d [:loc :offset]))
              (let [[l c] (line-col starts (long (get-in d [:loc :offset])))]
                (.add out {:line l :col c :kind :error :rule :tparam-shadow
                           :msg (str "declaration of '" (:name d) "' shadows template parameter")})))))
        (when (= "ClassTemplateDecl" (:kind n))
          (let [ps (filter #(tparam-kinds (:kind %)) (:inner n))
-               names (set (keep :name ps))
-               rec (last (:inner n))]
+               rec (last (:inner n))
+               ;; (cpp-checker-share-1224: [temp.local]/7; cpp-param-shadow-1224: and /8, a non-dependent base's member hiding it,
+               ;; the parser's :_bhidden, where g++ takes the member and clang++ refuses it)
+               names (reduce disj (set (keep :name ps)) (concat (:_ohidden rec) (:_bhidden rec)))]
            (when (and (seq names) (= "CXXRecordDecl" (:kind rec)) (= main (get-in rec [:loc :file])))
              (let [head (str (:name rec) "<" (str/join ", " (map #(or (:name %) "") ps)) ">")]
                (doseq [m (:inner rec)
@@ -2381,6 +2444,22 @@
                               :msg (str "declaration of '" (str/trim what) "' shadows template parameter")}))))))))
      (:nodes u) nil)
     (vec out)))
+
+;; cpp-checker-share-1224 (A25): the same rule in the rest of the parameter's scope, the main file's declarations alone; since
+;; cpp-param-shadow-1224 the rule is arbace.repr.cpp.sema's tparam-redeclarations, which the code generator refuses by too (its
+;; docstring: what it judges and what it leaves alone, [temp.local]/7 and /8), and here also a using-declaration, a namespace alias
+;; and an inner header's type parameter the parser did not report itself ("declaration of template parameter 'T' shadows template
+;; parameter", the parser's word at the same name, is not said twice).
+(defn tparam-shadows-within
+  "tparam-shadows of the declarations inside a template's scope (see above), those it reports itself left out."
+  [u starts ^String src ^String main]
+  (let [done (into #{} (map (juxt :line :col)) (tparam-shadows u starts src main))
+        said (into #{} (keep (fn [[off why]] (when (str/includes? (str why) "shadows template") (long off)))) (:syntax u))]
+    (vec (for [{:keys [off name]} (rsema/tparam-redeclarations (:nodes u) main)
+               :when (not (said off))
+               :let [[l c] (line-col starts (long off))]
+               :when (not (done [l c]))]
+           {:line l :col c :kind :error :rule :tparam-shadow :msg (str "declaration of '" name "' shadows template parameter")}))))
 
 ;; (round 54, fifth pass) [dcl.spec.auto.general]/11 (C++14 [dcl.spec.auto]/11): a function whose declared return type
 ;; holds an undeduced placeholder cannot be named by an expression until a return statement of its definition deduced it:
@@ -3999,7 +4078,7 @@
                         :let [in (vec (:inner cs))
                               range? (and (= 3 (count in)) (lit (nth in 1)))
                               lo (lit (first in)) hi (if range? (lit (nth in 1)) lo)]
-                        :when (and lo hi)]
+                        :when (and lo hi (<= (long lo) (long hi)))] ; (an empty range, `5 ... 4`, holds no value: g++ warns)
                   (when (some (fn [[a z]] (and (<= (long a) (long hi)) (<= (long lo) (long z)))) seen)
                     (when-let [o (get-in cs [:range :begin :offset])]
                       (when (= main (or (get-in cs [:range :begin :file]) main))
@@ -4850,7 +4929,11 @@
                 (not (reach? x)) nil
                 (map? x)
                 (let [k (:kind x)
-                      vars (cond (#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "LambdaExpr"} k)
+                      vars (cond (#{"FunctionTemplateDecl" "ClassTemplateDecl" "ClassTemplatePartialSpecializationDecl"} k) (assoc vars ::tmpl true)
+                                 ;; (cpp-checker-own-1224: in a template a requirement whose expression is ill-formed answers false,
+                                 ;; [expr.prim.req.general]/5: `requires { y = 1; }` of a const y)
+                                 (and (= "RequiresExpr" k) (::tmpl vars)) {}
+                                 (#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "LambdaExpr"} k)
                                  (into vars (for [pv (:inner x) :when (and (= "ParmVarDecl" (:kind pv)) (string? (:name pv)))] [(:name pv) pv]))
                                  ;; (a for, if, while or switch statement's own variables, its init-statement's or condition's)
                                  (#{"ForStmt" "IfStmt" "WhileStmt" "SwitchStmt" "CXXForRangeStmt" "CXXCatchStmt"} k)
@@ -5720,7 +5803,7 @@
           (scope (:nodes u)))))
     (vec out)))
 
-(def checks (atom [type-exprs undeclared redefinitions gnu-attrs constexpr-bodies constexpr-redecls jumps coroutines template-heads exception-specs unions nsdmi-uses linkage-conflicts alloc-templates tparam-shadows undeduced-uses friend-default-targs auto-void-returns unexpanded-packs builtin-fp-args reinterpret-prvalues gnu-rules changes-meaning eh-runtime musttail flexible-arrays unavailable trait-signatures pragmas labels-as-values case-values stmt-expr-constexpr gnu-asm gnu-packed gnu-interface object-sizes vla-types operand-types fixed-point-literals gnu-inline-and-abi va-arg-pack read-only-modify constexpr-options satisfaction-changes old-inheriting-ctors builtin-operator-new invocable-traits error-attr-calls builtin-values builtin-launder coroutine-handle-interface integer-pack atomic-builtin-args abi-vector-manglings]))
+(def checks (atom [type-exprs undeclared redefinitions gnu-attrs constexpr-bodies constexpr-redecls jumps coroutines template-heads exception-specs unions nsdmi-uses linkage-conflicts alloc-templates tparam-shadows tparam-shadows-within undeduced-uses friend-default-targs auto-void-returns unexpanded-packs builtin-fp-args reinterpret-prvalues gnu-rules changes-meaning eh-runtime musttail flexible-arrays unavailable trait-signatures pragmas labels-as-values case-values stmt-expr-constexpr gnu-asm gnu-packed gnu-interface object-sizes vla-types operand-types fixed-point-literals gnu-inline-and-abi va-arg-pack read-only-modify constexpr-options satisfaction-changes old-inheriting-ctors builtin-operator-new invocable-traits error-attr-calls builtin-values builtin-launder coroutine-handle-interface integer-pack atomic-builtin-args abi-vector-manglings]))
 (swap! checks conj no-dangling-args) ; cpp-read-tail3
 
 
@@ -5810,7 +5893,7 @@
             (when (contains? tmpls x)
               (if-not (defined? x)
                 (at! o (str "invalid use of incomplete type '" x "<" (str/trim args) ">'"))
-                (when-let [r (when (seq parts) (pattern x))]
+                (when-let [r (when (and (seq parts) (not (:_pspec d))) (pattern x))] ; (cpp-checker-own-1224: a partial specialization's member no)
                   (let [nm (first parts)
                         mem (some #(when (= nm (:name %)) %) (:inner r))]
                     (cond
@@ -6019,7 +6102,9 @@
                    "ClassTemplatePartialSpecializationDecl"
                    (when (and (:completeDefinition n) (= main (get-in n [:loc :file])) (get-in n [:loc :offset]) (:_targtext n)
                               (not (:requiresClause n)) (not (some #(= "ConceptSpecializationExpr" (:kind %)) (mapcat :inner (:inner n)))))
-                     (let [ps (mapv (juxt :kind :name :isParameterPack) (filter #(str/ends-with? (str (:kind %)) "ParmDecl") (:inner n)))
+                     ;; (and its values' types, cpp-checker-own-1224: `template <class R, class C, R (C::*M)()> struct X<M>` beside one of const members)
+                     (let [ps (mapv (juxt :kind :name :isParameterPack #(when (= "NonTypeTemplateParmDecl" (:kind %)) (get-in % [:type :qualType])))
+                                    (filter #(str/ends-with? (str (:kind %)) "ParmDecl") (:inner n)))
                            k [path (:name n) (str/replace (str (:_targtext n)) #"\s+" "") ps]]
                        (if (.containsKey seen k)
                          (let [[l c] (line-col starts (long (get-in n [:loc :offset])))]
@@ -6525,6 +6610,16 @@
 ;; (cpp's parser judges a first declaration alone): GCC's "default argument missing for parameter 2 of 'void f3(int, int)'",
 ;; other/default3.C, default5.C. A function is its scope (the namespaces and classes enclosing it, an out-of-class definition's
 ;; qualifier's class), name, template head's length and parameter types; a pack's not judged.
+;; (cpp-checker-share-1224: the qualifier's namespaces and classes, `int N::A::f(int a = 8, int b)`, from the scope the definition stands
+;; in; one whose earlier declaration is not found so -- an inline namespace's, a type spelled otherwise -- has no default argument missing)
+(defn- qualifier-names
+  "The names of the qualifier before the declarator-id at `off`, `[N A]` of `N::A<T>::f`, `::` first for a global one; nil for none."
+  [^String src ^long off]
+  (let [t (subs src (max 0 (- off 400)) off)]
+    (when-let [q (re-find #"(?:::\s*)?(?:[A-Za-z_][A-Za-z_0-9]*\s*(?:<[^<>]*>\s*)?::\s*)+$" t)]
+      (cond->> (mapv second (re-seq #"([A-Za-z_][A-Za-z_0-9]*)\s*(?:<[^<>]*>\s*)?::" q))
+        (str/starts-with? q "::") (into ["::"])))))
+
 (defn default-arg-order
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)
@@ -6535,13 +6630,13 @@
                 (let [ps (filterv #(= "ParmVarDecl" (:kind %)) (:inner n))
                       own (set (keep-indexed (fn [i x] (when (some map? (:inner x)) i)) ps))
                       o (long (mine-at n main))
-                      q (when-let [[cls] (out-of-class src o)] cls)
-                      k [(if q (conj (vec (remove #(str/starts-with? % "ns:") path)) q) path) (:name n) tn (str (get-in n [:type :qualType]))]]
-                  (.add decls [k own (count ps) n]))))
+                      q (qualifier-names src o)
+                      k [(if (= "::" (first q)) (vec (rest q)) (into path q)) (:name n) tn (str (get-in n [:type :qualType]))]]
+                  (.add decls [k own (count ps) n (some? q)]))))
             (walk! [path xs]
               (doseq [x xs :when (map? x)]
                 (case (:kind x)
-                  "NamespaceDecl" (walk! (conj path (str "ns:" (:name x))) (:inner x))
+                  "NamespaceDecl" (walk! (conj path (str (:name x))) (:inner x))
                   "LinkageSpecDecl" (walk! path (:inner x))
                   "CXXRecordDecl" (when (:name x) (walk! (conj path (:name x)) (:inner x)))
                   "ClassTemplateDecl" (when-let [r (some #(when (= "CXXRecordDecl" (:kind %)) %) (:inner x))] (walk! (conj path (:name x)) (:inner r)))
@@ -6550,8 +6645,9 @@
                                            (when (map? f) (fn! path f (count (remove #(#{"FunctionDecl" "CXXMethodDecl"} (:kind %)) (:inner x))))))
                   nil)))]
       (walk! [] (:nodes u)))
-    (doseq [[k own np n] (sort-by #(long (mine-at (nth % 3) main)) decls)]
-      (let [prev (or (.get acc k) #{})
+    (doseq [[k own np n q?] (sort-by #(long (mine-at (nth % 3) main)) decls)]
+      (let [known? (.containsKey acc k)
+            prev (or (.get acc k) #{})
             u (into prev own)]
         (.put acc k u)
         ;; (cpp-sema-rest (2): [dcl.fct.default]/4, "a default argument shall not be redefined by a later declaration (not even
@@ -6560,7 +6656,7 @@
           (let [[l c] (line-col starts (long (mine-at n main)))]
             (.add out {:line l :col c :kind :error :rule :default-arg
                        :msg (str "redefinition of default argument of '" (:name n) "'")})))
-        (when (seq own)
+        (when (and (seq own) (or known? (not q?)))
           (let [i (reduce min u)]
             (when (some #(not (contains? u %)) (range i np))
               (let [[l c] (line-col starts (long (mine-at n main)))]
@@ -6811,25 +6907,43 @@
 
 (def ^:private fund-words #{"void" "bool" "char" "signed" "unsigned" "short" "int" "long" "float" "double" "wchar_t" "char8_t" "char16_t" "char32_t" "__int128"})
 
+(defn- in-main?
+  "Whether the top-level node `n` begins or ends in the main file."
+  [n ^String main]
+  (some (fn [e] (let [l (get-in n [:range e]) f (or (:file l) (get-in l [:expansionLoc :file]))] (or (nil? f) (= f main)))) [:begin :end]))
+
+(defn- main-derived-class?
+  "cpp-light-throw-1224: whether the main file has a class with a base: covariant-returns judges the overriders of such a class alone, and
+  without one the headers' trees need no walk."
+  [nodes ^String main]
+  (letfn [(w [x] (cond (map? x) (or (and (= "CXXRecordDecl" (:kind x)) (seq (:bases x)))
+                                    (reduce-kv (fn [_ k v] (if (and (not (identical? k :_ent)) (coll? v) (w v)) (reduced true) false)) false x))
+                       (coll? x) (some w x)
+                       :else false))]
+    (boolean (some #(and (in-main? % main) (w %)) nodes))))
+
 (defn covariant-returns
   [u starts ^String src ^String main]
+ (if-not (main-derived-class? (:nodes u) main) []
   (let [out (java.util.ArrayList.)
         recs (java.util.HashMap.)
         dup (java.util.HashSet.)
         ;; (queue 580: the classes taken; a subtree without one skipped)
         reach? (reaches-fn #{"CXXRecordDecl"})
-        _ (letfn [(w [x in-tmpl]
+        _ (letfn [(w [x in-tmpl hdr?]
                     (cond (not (reach? x)) nil
+                          ;; (cpp-light-throw-1224: a class local to a header's function is no base of the main file's)
+                          (and hdr? (map? x) (= "CompoundStmt" (:kind x))) nil
                           (map? x) (let [k (:kind x)
                                          in-tmpl (or in-tmpl (#{"ClassTemplateDecl" "FunctionTemplateDecl" "ClassTemplatePartialSpecializationDecl"} k))]
                                      (when (and (= "CXXRecordDecl" k) (string? (:name x)) (seq (:name x)))
                                        (if (or (.containsKey recs (:name x)) in-tmpl)
                                          (when (or in-tmpl (:completeDefinition x) (:completeDefinition (.get recs (:name x)))) (.add dup (:name x)))
                                          (.put recs (:name x) x)))
-                                     (doseq [[kk v] x :when (and (not= kk :_ent) (or (map? v) (vector? v)))] (w v in-tmpl)))
-                          (vector? x) (doseq [y x] (w y in-tmpl))
+                                     (reduce-kv (fn [_ kk v] (when (and (not (identical? kk :_ent)) (or (map? v) (vector? v))) (w v in-tmpl hdr?)) nil) nil x))
+                          (vector? x) (doseq [y x] (w y in-tmpl hdr?))
                           :else nil))]
-            (w (:nodes u) false))
+            (doseq [n (:nodes u)] (w n false (not (in-main? n main)))))
         rec (fn [nm] (let [r (.get recs nm)] (when (and r (:completeDefinition r) (not (.contains dup nm))) r)))
         known-rec (fn [nm] (and (.containsKey recs nm) (not (.contains dup nm))))
         strip-key (fn [^String s] (str/trim (str/replace (str s) #"^(struct|class|union|enum)\s+" "")))
@@ -6904,7 +7018,7 @@
                        :msg (if cls-ptr?
                               (str "invalid covariant return type for '" (:name m) "'")
                               (str "conflicting return type specified for '" (:name m) "'"))})))))
-    (vec out)))
+    (vec out))))
 
 (swap! checks conj covariant-returns)
 
@@ -7327,7 +7441,16 @@
                                                      (= c \() (recur (inc j) a (inc d))
                                                      (= c \)) (recur (inc j) a (max 0 (dec d)))
                                                      :else (recur (inc j) a d)))))]
-                                 (when (pos? i) [(str/replace (subs qt 0 i) #"\s+" "") (str/replace (subs qt i) #"\s+" "")])))]
+                                 (when (pos? i) [(str/replace (subs qt 0 i) #"\s+" "") (str/replace (subs qt i) #"\s+" "")])))
+        ;; (cpp-checker-own-1224: a member function's trailing requires-clause, a part of its signature, [defns.signature.member])
+        req (fn [n] (when-let [b (mine-at n main)]
+                      (let [e (long (loop [i (long b) d 0]
+                                      (if (>= i (count src)) i
+                                          (let [c (.charAt src (int i))]
+                                            (cond (= c \() (recur (inc i) (inc d)) (= c \)) (recur (inc i) (dec d))
+                                                  (and (<= d 0) (or (= c \;) (= c \{))) i
+                                                  :else (recur (inc i) d))))))]
+                        (some-> (re-find #"(?s)\brequires\b.*" (subs src (long b) e)) (str/replace #"\s+" "")))))]
     (walk-kinds #{"CXXRecordDecl"} (fn [n _]
                   (when (and (= "CXXRecordDecl" (:kind n)) (:completeDefinition n))
                     (let [ms (:inner n)
@@ -7339,7 +7462,7 @@
                           "UsingDecl" (when-let [t (some-> (:_text m) (str/replace #"\s+" ""))]
                                         (when-not (.add seen-u t) (report! m (str "redeclaration of '" (:_text m) "'"))))
                           "CXXMethodDecl" (when-let [[r sg] (and (string? (:name m)) (split (str (get-in m [:type :qualType]))))]
-                                            (let [k [(:name m) sg]]
+                                            (let [k [(:name m) sg (req m)]]
                                               (if-let [r0 (.get seen-f k)]
                                                 (when (and (not= r0 r) (not (re-find #"auto|decltype" (str r0 r))))
                                                   (report! m (str "'" (:name m) "' cannot be overloaded with a function differing only in its return type")))
@@ -7619,6 +7742,8 @@
    [:pseudo-dtor #"^codegen: invalid use of member function '" "invalid use of member function"]
    [:default-arg #"^codegen: invalid use of non-static data member in a default argument" "invalid use of non-static data member"]
    [:enum #"^codegen: invalid conversion to incomplete type '.*' in the initializer of its enumerator" "invalid conversion to incomplete type"]
+   ;; (cpp-goto-1224: a jump past `S s;`, sema's check-jumps!; the ones past an initializer are `jumps`' above)
+   [:jump #"^codegen: jump to (label|case label) " "jump bypasses an initialization"]
    [:var-fn-type #"^codegen: variable '.*' has function type" "variable has function type"]
    [:call-object #"^codegen: no match for call to an object of class" "no matching function for call to object"]
    [:overload-addr #"^codegen: statement cannot resolve address of overloaded function" "reference to overloaded function could not be resolved"]
@@ -8346,6 +8471,10 @@
                 (let [[l c] (line-col starts (long o))]
                   (.add out {:line l :col c :kind :error :rule :decl-spec :msg msg}))))
         n-src (count src)
+        ;; (cpp-checker-own-1224: the specifiers are read off the text without its comments: `// a consteval constructor` before a class was
+        ;; one of its specifiers)
+        ^String src (if (and (or (str/includes? src "consteval") (str/includes? src "constinit")) (or (str/includes? src "//") (str/includes? src "/*")))
+                      (convert/decomment src) src)
         ;; (the decl-specifier's own place, where GCC reports these: the keyword in the declaration's specifiers)
         kw-at! (fn [n ^String w msg]
                  (let [b (get-in n [:range :begin :offset]) e (get-in n [:loc :offset])
@@ -9267,7 +9396,7 @@
                      (when (or (some #(= "TemplateArgument" (:kind %)) (:inner p))
                                (and (= "NonTypeTemplateParmDecl" (:kind p)) (seq (remove #(#{"ConceptSpecializationExpr" "NativeAttr"} (:kind %)) (:inner p)))))
                        (at! p "template parameter pack cannot have a default argument"))))]
-    (letfn [(scope! [nodes cls? enclosing]
+    (letfn [(scope! [nodes cls? enclosing nsm]
               (let [seen (java.util.HashMap.)]
                 (doseq [n nodes :when (map? n)]
                   (case (:kind n)
@@ -9287,10 +9416,14 @@
                     "CXXRecordDecl" (do (when (and (:name n) (:completeDefinition n) (not (:isImplicit n)))
                                           (when (#{:concept :vartmpl} (.get seen (:name n))) (at! n (str "'" (:name n) "' redeclared as different kind of entity")))
                                           (when-not (.containsKey seen (:name n)) (.put seen (:name n) :class)))
-                                        (scope! (:inner n) true enclosing))
-                    ("NamespaceDecl" "LinkageSpecDecl") (scope! (:inner n) false enclosing)
+                                        (scope! (:inner n) true enclosing nsm))
+                    "NamespaceDecl" (scope! (:inner n) false enclosing (java.util.HashMap.))
+                    "LinkageSpecDecl" (scope! (:inner n) false enclosing nsm)
                     "ClassTemplateDecl" (do (tparams! n)
-                                            (scope! (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)) cls? (into enclosing (tparam-names n))))
+                                            (when (and nsm (not cls?) (string? (:name n)) (mine? n))
+                                              (when (= :friend-fn (.get nsm (:name n))) (at! n (str "'" (:name n) "' redeclared as different kind of entity")))
+                                              (.put nsm (:name n) :class-template))
+                                            (scope! (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)) cls? (into enclosing (tparam-names n)) nil))
                     ("FunctionTemplateDecl" "TypeAliasTemplateDecl") (tparams! n)
                     ;; (cpp-sema-tmpl: [basic.scope.scope]/4 (C++23 /4.2), a variable template and a class of one name in one
                     ;; scope, GCC's "redeclared as different kind of entity", at the later; cpp1y/var-templ66.C)
@@ -9306,15 +9439,29 @@
                                    (case (:kind f)
                                      ;; (cpp-last-d: [dcl.fct.def.general]/1, `= default;` and `= delete;` are function-bodies, the
                                      ;; declaration a definition; cpp2a/spaceship-synth9.C's defaulted friend operator<=>)
-                                     "FunctionDecl" (when (and (:trailingRequiresClause f) (not (fn-def? f)))
-                                                      (at! f (str "non-template friend '" (:name f) "' with a requires-clause must be a definition")))
+                                     "FunctionDecl" (do (when (and (:trailingRequiresClause f) (not (fn-def? f)))
+                                                          (at! f (str "non-template friend '" (:name f) "' with a requires-clause must be a definition")))
+                                                        ;; (cpp-checker-right-2-1224: [basic.scope.scope]/4 with [namespace.memdef]/3, an
+                                                        ;; unqualified friend function of a class that is no template's, its name no
+                                                        ;; template-id, declares a function of the innermost enclosing namespace, which a
+                                                        ;; class template of that name there conflicts with: GCC's "redeclared as different
+                                                        ;; kind of entity", at the later; `friend int has(int);` beside `template <class T,
+                                                        ;; class> struct has`, main's g++ and clang++ of the eighth pack)
+                                                        (when (and nsm (string? (:name f)) (re-matches #"[A-Za-z_]\w*" (:name f)) (mine? f))
+                                                          (let [b (get-in f [:range :begin :offset]) o (get-in f [:loc :offset])]
+                                                            (when (and b o (< (long b) (long o) n-src)
+                                                                       (not (re-find #"::\s*$" (subs src (long b) (long o))))
+                                                                       (not (re-find #"^\s*<" (subs src (min n-src (+ (long o) (count (:name f)))) (min n-src (+ (long o) (count (:name f)) 40))))))
+                                                              (if (= :class-template (.get nsm (:name f)))
+                                                                (at! f (str "'" (:name f) "' redeclared as different kind of entity"))
+                                                                (when-not (.containsKey nsm (:name f)) (.put nsm (:name f) :friend-fn)))))))
                                      "FunctionTemplateDecl" (when-let [fd (some #(when (= "FunctionDecl" (:kind %)) %) (:inner f))]
                                                               (when (and (:trailingRequiresClause fd) (not (fn-def? fd))
                                                                          (some (set enclosing) (names-in (:trailingRequiresClause fd))))
                                                                 (at! fd (str "friend '" (:name fd) "' with a requires-clause that depends on an enclosing template parameter must be a definition"))))
                                      nil))
                     nil))))]
-      (scope! (:nodes u) false #{}))
+      (scope! (:nodes u) false #{} (java.util.HashMap.)))
     (walk-kinds #{"RequiresExpr"} (fn [n _]
                   (when (= "RequiresExpr" (:kind n))
                     (let [seen (java.util.HashSet.)]
@@ -10078,19 +10225,22 @@
 (defn diagnose
   "The diagnostics of the C++ file at `path` (named `main`, as the oracle names it), read at the standard `std` with the
   options `args`: {:diags [...] :other n (errors outside the main file) :declines n :unjudged [{:line :col :msg} ...]} or
-  {:refused why :message m}; :unjudged, the static_asserts it does not judge, each with its reason (fault-classes-1223)."
-  [^String path ^String main ^String std args]
+  {:refused why :message m}; :unjudged, the static_asserts it does not judge, each with its reason (fault-classes-1223).
+  `parsed`, when given, is the file as arbace.repr.cpp.native/parse-file read it with the headers in full, not read again
+  (cpp-checker-road-1224: the code generator's own parse)."
+  ([path main std args] (diagnose path main std args nil))
+  ([^String path ^String main ^String std args parsed]
   (try
-    (binding [*walk-cache* (atom nil) *unjudged* (atom [])]
+    (binding [*walk-cache* (when-not *only-checks* (atom nil)) *unjudged* (atom []) *unmatched* (atom [])]
     (let [sema? (not= "0" (System/getenv "REPR_CPP_DIAG_SEMA"))
-          u (assoc (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
+          u (assoc (or parsed (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
                              ;; (queue 577: the tokens' spellings, for atomic-builtin-args, in a file that calls an __atomic built-in)
                              native/*spellings* (str/includes? (latin1 path) "__atomic_")]
                      (let [t0 (System/nanoTime) r (native/parse-file path main std args)]
                        (when (System/getenv "CPP_DIAG_PROF") (binding [*out* *err*] (println "DPROF parse" (quot (- (System/nanoTime) t0) 1000000))))
-                       r))
+                       r)))
                    :dir (.getParent (.getAbsoluteFile (java.io.File. path))) :std std :args (vec args))
-          _ (reset! *walk-cache* {:root (:nodes u)})
+          _ (when *walk-cache* (reset! *walk-cache* {:root (:nodes u)}))
           src (latin1 path)
           starts (line-starts src)
           pps (keep #(pp-diag main (str %)) (:pp-errors u))
@@ -10121,7 +10271,7 @@
           sema (concat lms (mapcat (fn [f] (if (System/getenv "CPP_DIAG_PROF")
                                              (let [t0 (System/nanoTime) r (vec (f u starts src main)) ms (quot (- (System/nanoTime) t0) 1000000)]
                                                (when (> ms 200) (binding [*out* *err*] (println "DPROF check" ms f))) r)
-                                             (f u starts src main))) @checks)
+                                             (f u starts src main))) (or *only-checks* @checks))
                        ;; (cpp-def2: a unit the parser declined a construct of is analyzed too, as GCC goes on past a syntax error
                        ;; (the GCC manual's error recovery: the rest of the file checked, a declaration that failed to parse left
                        ;; out), the declined declarations' names dropped from the start, sema-errors' *cx-dropped-seed*; before,
@@ -10175,12 +10325,12 @@
           ;; cpp-read (2026-11-22): an undeclared name is GCC's error once in a block: unqualified_name_lookup_error declares it in
           ;; the innermost local scope, error_mark_node its type, so its later uses there and in the blocks nested in it are silent
           ;; (cp/lex.cc); the parser's and Sema's errors for such a later use on another line dropped (conversion/const3.C)
-          blocks (let [out (java.util.ArrayList.)]
+          blocks (if *only-checks* [] (let [out (java.util.ArrayList.)]
                    (walk-kinds #{"CompoundStmt"} (fn [x _] (when (= "CompoundStmt" (:kind x))
                                            (let [b (get-in x [:range :begin :offset]) e (get-in x [:range :end :offset])]
                                              (when (and b e (= main (or (get-in x [:range :begin :file]) main))) (.add out [(long b) (long e)])))))
                                (:nodes u) nil)
-                   (vec out))
+                   (vec out)))
           given (java.util.ArrayList.)
           ds (vec (remove (fn [d]
                             (when-let [[_ nm] (and (#{:undeclared :sema} (:rule d))
@@ -10203,12 +10353,16 @@
                                     (do (.add given [nm (:line d) inner]) false))))))
                           ds))]
       ;; (cpp-gnu: a check's error with no line, :line 0, an implicit declaration's, counted with those outside the main file)
-      (let [ds (incomplete-qualifier-bodies-silent (declined-names-silent ds u src starts main) src starts)]
+      (let [ds (incomplete-qualifier-bodies-silent (if *only-checks* ds (declined-names-silent ds u src starts main)) src starts)]
       {:diags (vec (remove #(= 0 (:line %)) ds))
        :other (+ (long other) (count (driver-errors *driver-args*)) (count (filter #(= 0 (:line %)) ds))) :declines (:declines u)
        :unjudged (vec (distinct (for [[n why] @*unjudged* :let [o (get-in n [:range :begin :offset])] :when (and o (= main (or (get-in n [:range :begin :file]) main)))
                                       :let [[l c] (line-col starts (long o))]]
-                                  {:line l :col c :msg (str "static assertion not judged: " why)})))})))
+                                  {:line l :col c :msg (str "static assertion not judged: " why)})))
+       ;; (cpp-checker-cond-1224, review: the main file's refusals no rule names, dropped from :diags)
+       :unmatched (vec (distinct (for [[n m] @*unmatched* :let [o (get-in n [:range :begin :offset])] :when (and o (= main (or (get-in n [:range :begin :file]) main)))
+                                       :let [[l c] (line-col starts (long o))]]
+                                   {:line l :col c :msg (subs (str m) 0 (min 160 (count (str m))))})))})))
     (catch arbace.lang.ExceptionInfo e
       (if-let [g (or (:cpp/gap (ex-data e)) (when (:cpp/parse (ex-data e)) :parse))]
         {:refused g :message (ex-message e)}
@@ -10216,7 +10370,46 @@
     ;; (843's review, M1: the parse's nesting bound refused by name, as read-cpp-native refuses it, where the Error went on
     ;; to the dg check's catch as a crash; the evaluator's own StackOverflowError stays one)
     (catch StackOverflowError e
-      (or (ps/nest-refusal e) (throw e)))))
+      (or (ps/nest-refusal e) (throw e))))))
+;; cpp-checker-road-1224: the diagnoses for which a C++ build refuses a program (arbace.cpp.codegen/gen-file, the roads `bin/cppi codegen` and
+;; Arbace's own IR route). The code generator does not make them, and built such a program without a word. The checker also refuses right
+;; programs (doc/cpp/SPEC.md §15.1, "The checker's part in a build"), so a diagnosis stands here only when it
+;; was measured and never wrong over the right programs; every other error of the checker is `repr-cpp check`'s alone. A new row comes with
+;; that measurement. A row: the diagnosis's :rule and its text.
+(def road-diagnoses
+  [[:sema #"^is a private member of \("]                                    ; [class.access]: private and protected members, destructors
+   [:sema #"^conversion to non-scalar type requested \("]                   ; [over.match.copy]: an explicit constructor in copy-initialization
+   [:sema #"^cannot derive from 'final' base \("]                           ; [class.pre]/5
+   [:sema #"^virt-specifier rule \("]                                       ; [class.virtual]/4-5: override, final
+   [:covariant #"^"]                                                        ; [class.virtual]/8: an overrider's return type
+   [:sema #"^uninitialized const or reference member in a constructor \("]  ; [class.base.init]/9.1
+   [:sema #"^ambiguating new declaration \("]                               ; [over.dcl]: functions that differ in their return type alone
+   [:default-arg #"^redefinition of default argument of "]                  ; [dcl.fct.default]/4
+   [:sema #"^static assertion failed \("]])                                 ; [dcl.pre]/10
+
+;; The checks that make the list's diagnoses of a rule other than :sema. The others, about 130, took two fifths of the checker's time over
+;; <functional> and could name nothing a build refuses.
+(def road-checks {:covariant covariant-returns, :default-arg default-arg-order})
+
+(defn road-error
+  "What the checker says of the C++ file at `path`, read as `parsed`, for a build: {:error LINE}, its first error that road-diagnoses holds,
+  as a line for the user; else {:unchecked TEXT} when it did not judge the whole file -- it refused the unit, or gave up on some places
+  (:unmatched; about a fifth of the samples without a header have one), errors in which it does not see --; else nil. A refusal of the
+  checker's (a construct it does not judge) is no error."
+  [^String path ^String main ^String std args parsed]
+  (binding [*unit-refusal* (atom nil)]
+    (let [r (binding [*only-checks* (vec (vals road-checks))] (diagnose path main std args parsed))
+          us (sort-by (juxt :line :col) (:unmatched r)) bare (fn [m] (str/replace (str m) #"^codegen: " ""))]
+      (if-let [e (some (fn [{:keys [line col kind rule msg]}]
+                         (when (and (= :error kind) (some (fn [[r re]] (and (= r rule) (re-find re (str msg)))) road-diagnoses))
+                           (str main ":" line ":" col ": error: " msg)))
+                       (:diags r))]
+        {:error e}
+        (when-let [t (cond (:refused r) (str "the checker refused the file (" (bare (:message r)) ")")
+                           @*unit-refusal* (str "the checker refused the file (" (bare @*unit-refusal*) ")")
+                           (seq us) (let [{:keys [line col msg]} (first us)]
+                                      (str "the checker gave up on " (count us) (if (= 1 (count us)) " place, at " " places, the first at ") line ":" col " (" (bare msg) ")")))]
+          {:unchecked t})))))
 
 (defn format-diag ^String [^String main {:keys [line col kind msg rule]}]
   (str main ":" line ":" col ": " (name kind) ": " msg " [" (name rule) "]"))
@@ -10409,9 +10602,14 @@
                   "ClassTemplateDecl" (region! path (filter #(= "CXXRecordDecl" (:kind %)) (:inner n)))
                   "EnumDecl" (when (and (string? (:name n)) (seq (:name n)) (= main (get-in n [:loc :file])))
                                (let [q (:_equal n)
-                                     k (if q
-                                         (let [nested (str path (str/join "::" q) "::" (:name n))
-                                               glob (str (str/join "::" q) "::" (:name n))]
+                                     ;; (cpp-macro-heads-1225: `enum V<A>::E : int {...}`, V's E, not a namespace's; its header's parameters by place,
+                                     ;; `<$0, $1>`, the class template's own, left out; "multiple definition of 'enum E'" for two templates' before)
+                                     tq (when-let [t (:_tqual n)]
+                                          (let [nms (vec (:_tnames n)) at (zipmap nms (map #(str "$" %) (range)))
+                                                t (str/replace (str/replace (str t) #"[A-Za-z_]\w*" (fn [w] (get at w w))) #"\s+" "")]
+                                            (if (seq nms) (str/replace t (str "<" (str/join "," (map at nms)) ">") "") t)))
+                                     k (if (or q tq)
+                                         (let [qs (or tq (str/join "::" q)) nested (str path qs "::" (:name n)) glob (str qs "::" (:name n))]
                                            (cond (.containsKey seen nested) nested
                                                  (.containsKey seen glob) glob
                                                  :else nested))
@@ -10428,7 +10626,9 @@
                                      (cond
                                        (not= (boolean (:scopedEnumTag o)) (boolean (:scopedEnumTag n)))
                                        (report! n (str "scoped/unscoped mismatch in enum '" (:name n) "'"))
-                                       (and (ut o) (ut n) (not= (ut o) (ut n)))
+                                       (and (ut o) (ut n) (not= (ut o) (ut n))
+                                            ;; (a type of the header's parameters is written with other names)
+                                            (not-any? (set (:_tnames n)) (re-seq #"[A-Za-z_]\w*" (ut n))))
                                        (report! n (str "different underlying type in enum '" (:name n) "'"))
                                        (and (:_body o) (:_body n) (or (not q) (str/starts-with? k path)))
                                        (report! n (str "multiple definition of 'enum " (:name n) "'"))
@@ -11150,18 +11350,43 @@
 
 ;; cpp-rind (2026-11-24): [basic.def.odr]/1 with [temp.expl.spec]: an explicit specialization of a function template is defined once
 ;; (a body, or = delete / = default): a second definition of one with the same written template arguments and type is GCC's
-;; "redefinition of 'void foo<int>(int)'", at the second (cpp0x/pr79361-1.C, pr79361-2.C). Namespace-scope specializations whose
-;; arguments are written.
+;; "redefinition of 'void foo<int>(int)'", at the second (cpp0x/pr79361-1.C, pr79361-2.C). Specializations at namespace scope, a member
+;; template's too (cpp-spec-key-1224), whose arguments are written.
 (defn explicit-spec-redefinitions
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)
         seen (java.util.HashSet.)
-        targ-text (fn [a] (or (get-in a [:type :qualType]) (pr-str (mapv #(or (:value %) (:kind %)) (filter map? (:inner a))))))]
+        ;; (cpp-checker-own-1224: an argument by its type, by its value where the parameter's type is a fundamental one written in its
+        ;; template's head, else by its text: `f<1>` and `f<1u>` of `template <auto V> int f()` are two specializations, and so are
+        ;; `f<x>` and `f<y>` of two enumerators, `f<&a>` and `f<&b>`, which had been one, as `g<-1>` and `g<-2>`)
+        own-type (let [hs (java.util.HashSet.)]
+                   (walk-kinds #{"FunctionTemplateDecl" "VarTemplateDecl"}
+                               (fn [t _] (when (some #(and (= "NonTypeTemplateParmDecl" (:kind %))
+                                                           (not (re-matches #"(?:(?:const|unsigned|signed|char|short|int|long|bool|char8_t|char16_t|char32_t|wchar_t)\s*)+" (str (get-in % [:type :qualType])))))
+                                                     (:inner t))
+                                           (.add hs (:name t))))
+                               (:nodes u) nil)
+                   hs)
+        written (fn [n] ; the template arguments' text after the declarator-id's name
+                  (let [o (long (mine-at n main)) i (+ o (count (str (:name n))))]
+                    (when (and (<= i (count src)) (re-find #"^\s*<" (subs src i)))
+                      (loop [j i a 0 d 0]
+                        (if (>= j (count src)) nil
+                            (let [c (.charAt src (int j))]
+                              (cond (and (= c \<) (zero? d)) (recur (inc j) (inc a) d)
+                                    (and (= c \>) (zero? d)) (if (= a 1) (str/replace (subs src i (inc j)) #"\s+" "") (recur (inc j) (dec a) d))
+                                    (#{\( \[ \{} c) (recur (inc j) a (inc d))
+                                    (#{\) \] \}} c) (recur (inc j) a (dec d))
+                                    :else (recur (inc j) a d))))))))
+        targ-text (fn [a] (or (get-in a [:type :qualType]) (some-> (:value a) str)))
+        targs-key (fn [n targs] (let [ts (mapv targ-text targs)]
+                                  (if (and (every? some? ts) (not (.contains own-type (:name n)))) ts
+                                      (or (written n) [ts (pr-str (mapv #(mapv :kind (filter map? (:inner %))) targs))]))))]
     (letfn [(w [nodes path]
               (doseq [n nodes :when (map? n)]
                 (case (:kind n)
                   ("NamespaceDecl" "LinkageSpecDecl") (w (:inner n) (conj path (str (:name n))))
-                  ("FunctionDecl" "VarDecl")
+                  ("FunctionDecl" "VarDecl" "CXXMethodDecl")
                   (let [targs (filter #(and (map? %) (= "TemplateArgument" (:kind %))) (:inner n))]
                     (when (and (seq targs) (string? (:name n)) (mine-at n main)
                                (if (= "VarDecl" (:kind n))
@@ -11173,7 +11398,7 @@
                       (let [b (get-in n [:range :begin :offset]) e (mine-at n main)
                             qual (when (and (integer? b) (integer? e) (<= 0 (long b) (long e) (count src)))
                                    (str/replace (subs src b e) #"\s+" ""))
-                            k [path (:name n) (str (get-in n [:type :qualType])) (mapv targ-text targs) qual]]
+                            k [path (:name n) (str (get-in n [:type :qualType])) (targs-key n targs) qual]]
                         (if (.contains seen k)
                           (let [[l c] (line-col starts (long (mine-at n main)))]
                             (.add out {:line l :col c :kind :error :rule :redefinition :msg (str "redefinition of the explicit specialization '" (:name n) "'")}))

@@ -238,7 +238,7 @@
       $wconst (wconst! (wtype! (a (nth h 1))) (nm (a (nth h 2))))
       ;; a thread-local static the running thread's own (cf2g's g: a library unit's knows them once Bind ran, its gs)
       $global (let [x (a (second h)) r (ref-expr x)]
-                (cond (contains? (:tls @*pkg*) r) (list (list 'ci/IStatic 'P r) 'fr)
+                (cond (contains? (:tls @*pkg*) r) (list 'ci/TLSAt 'P r 'fr)
                       (= \s (first (placeholder x))) (list 'gs 't (second (placeholder x)))
                       :else (list 'aget 'G r)))
       $slot (symbol (str (name (second h)) (lng (a (nth h 2)))))
@@ -352,13 +352,14 @@
         vs (if direct? in (rest in))
         cls (if direct? (:ocls e) (rest (:ocls e)))
         marks (or (:args as) (vec (repeat (count vs) nil)))
-        ;; the arguments [KIND EXPR SIZE], as the node program's ai af aw am apack
+        ;; the arguments [KIND EXPR SIZE ALIGN], as the node program's ai af aw am apack
         args (loop [ms (seq marks) vs (seq vs) cls (seq cls) out []]
                (if-not ms
                  out
                  (let [m (first ms)]
                    (cond (= :pack m) (recur (next ms) vs cls (conj out [:apack]))
-                         (vector? m) (recur (next ms) (next vs) (next cls) (conj out [:am (first vs) (second m)]))
+                         (vector? m) (recur (next ms) (next vs) (next cls)
+                                             (conj out (if (= :w (first m)) [:aw (first vs) nil (second m)] [:am (first vs) (second m) (nth m 2 nil)])))
                          :else (recur (next ms) (next vs) (next cls) (conj out [({:i :ai :f :af :w :aw} (first cls)) (first vs)]))))))
         pack (and (seq args) (= :apack (first (peek args))))
         args (if pack (pop args) args)
@@ -370,12 +371,12 @@
                        :am [:i (cx x)])))
         [sa exprs] (seqx parts)
         exprs (vec (rseq exprs))
-        lits (vec (for [[[k _ size] x] (map vector args exprs)]
+        lits (vec (for [[[k _ size al] x] (map vector args exprs)]
                     (case k
                       :ai (list 'lit '_ :K \i :I x)
                       :af (list 'lit '_ :K \f :F x)
-                      :aw (list 'lit '_ :K \w :W x)
-                      :am (list 'lit '_ :K \m :Addr (list 'conv 'uint64 x) :Size (lng size)))))
+                      :aw (concat (list 'lit '_ :K \w :W x) (when al [:Align (lng al)]))
+                      :am (concat (list 'lit '_ :K \m :Addr (list 'conv 'uint64 x) :Size (lng size)) (when al [:Align (lng al)])))))
         [sret soff] (:sret as)
         lits (if (and sret (not= 0 (lng sret)))
                (into [(list 'lit '_ :K \i :I (list '+ 'base (lng soff)))] lits)
@@ -423,13 +424,25 @@
 
 (defn- ret-jump [] (if *in-sj* [(list 'set! 'retd true) (goto! *lret*)] [(goto! *lret*)]))
 
+(defn- edge-count
+  "A back edge counted in the local n, ci.BackEdge every 1024 (ci.EdgeTurns)."
+  [n]
+  [(list 'set! n (list '+ n 1)) (list 'when (list '>= n 1024) (list 'set! n 0) '(ci/BackEdge t))])
+
+(defn- jump-back
+  "llvm-loop-switch-1225: a jump that may go back, the edge of a loop made of gotos or of branches between blocks (LLVM IR's), counted as a
+  loop's turn is, in one local of the function; nothing where the program names no signal and no thread."
+  []
+  (if *watch* (edge-count (or (:edge @*fn*) (let [n (tmp! :i)] (swap! *fn* assoc :edge n) n))) []))
+
 (defn- jump [code]
   (case (long code)
     0 []
     1 (ret-jump)
     2 (if-let [b (:brk *jumps*)] [(goto! b)] (ret-jump))
     3 (if-let [c (:cont *jumps*)] [(goto! c)] (ret-jump))
-    [(goto! (code-label code))]))
+    ;; (back: its label stands before it)
+    (conj (if (contains? (:codes @*scope*) (long code)) (jump-back) []) (goto! (code-label code)))))
 
 (defn- ret-stmt [e]
   (if (empty? (:in e))
@@ -539,7 +552,7 @@
         edge (if (and *watch* (not (and c (not (turn-jumps? rc)) (passes-call? c)))
                       (not (and step (not (turn-jumps? rs)) (passes-call? (second step))))
                       (not (and (not (turn-jumps? rb)) (stmt-calls? (the-root e rb)))))
-               (let [n (tmp! :i)] [(list 'set! n (list '+ n 1)) (list 'when (list '>= n 1024) (list 'set! n 0) '(ci/BackEdge t))])
+               (edge-count (tmp! :i))
                [])]
     (-> (vec first-check)
         (conj (deflabel! top))
@@ -569,7 +582,7 @@
       cf.label (let [code (lng (:label (:attrs e)))] (swap! *scope* update :codes conj code) [(deflabel! (code-label code))])
       cf.br (jump (lng (:label (:attrs e))))
       cf.indirect-br (let [[s x] (cx ((:in e) 0)) t (tmp! :i)]
-                       (conj (vec s) (list 'set! t (list '- x 6291456)) (list 'igoto-dispatch t)))
+                       (-> (vec s) (conj (list 'set! t (list '- x 6291456))) (into (jump-back)) (conj (list 'igoto-dispatch t))))
       core.return (ret-stmt e)
       scf.switch (switch-stmt e)
       dc.capture (let [code (lng (:label (:attrs e))) sv (tmp! :i)]

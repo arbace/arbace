@@ -1,0 +1,8 @@
+// cpp-this-param-1224: a prvalue object is the by-value object parameter itself; clang++ 23's output (g++ 15.2 orders the object after the arguments)
+extern "C" int printf(const char *, ...);
+struct T { int v; T(int v) : v(v) { printf("(%d", v); } T(const T &o) : v(o.v + 10) { printf("c%d", v); } T(T &&o) : v(o.v + 20) { printf("m%d", v); } ~T() { printf(")%d", v); } operator int(this T s) { return s.v; } int operator-(this T s) { return -s.v; } int operator+(this T s, T o) { return s.v + o.v; }
+  template <class S> int d(this S s, int k) { return s.v + k; } template <class S> int dr(this S &&s) { return s.v; } int operator()(this T s, int k) { return s.v * k; } T *operator->(this T &&s) { return &s; } int ov(this T s) { return s.v; } int ov(this T s, int k) { return s.v - k; } explicit operator bool(this T s) { return s.v; } T operator++(this T s) { s.v++; return s; } bool operator==(this T a, T b) { return a.v == b.v; } };
+struct A { T t; int k; int by(this A a) { return a.t.v + a.k; } }; struct D : T { int e = 1; D(int k) : T(k) {} }; T mk(int k) { return T(k); } A ma(int k) { return A{T(k), 1}; }
+int take(int x) { return x; }
+#define P(e) { int r = e; printf(" =%d\n", r); }
+int main() { P(mk(1)) P(-mk(2)) P(mk(3) + mk(4)) P(mk(5).d(1)) P(T(6).d(1)) P(mk(7).dr()) P(mk(8)(2)) P(mk(9).ov()) P(mk(10).ov(1)) P(take(T(11))) P(ma(12).by()) P((A{T(13), 1}).by()) P(D(14).ov()) P((mk(15)).ov()) P((1, mk(16)).ov()) P((T &&)mk(17)); P(static_cast<T &&>(mk(18)).ov()) P((true ? mk(19) : mk(20)).ov()) if (mk(21)) printf("y"); P((++mk(22)).v) P(mk(23) == mk(24)) P(mk(25)->v) P(mk(26).v) T a(1); P(a.ov()) P((true ? a : a).ov()) P((mk(27).ov() + mk(28).ov())) return 0; }

@@ -14,8 +14,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 #include <sys/syscall.h>
 static int bad;
+static char big[5000];
 static void want(const char *what, long long got, long long exp) {
   if (got != exp) { printf("BAD %s: %lld, want %lld\n", what, got, exp); bad = 1; } else printf("%s: %lld\n", what, got);
 }
@@ -92,6 +94,19 @@ int main(void) {
   want("write(2) from a PROT_NONE page", write(fd[1], no + 4096, 8), -1);
   want("its errno EFAULT", errno, EFAULT);
   want("read(2) across a writable and a read-only mapping: the writable prefix", read(z, ro + 4092, 8), 4);
+  want("the same of /dev/urandom", read(open("/dev/urandom", O_RDONLY), ro + 4092, 8), 4);
+  /* a pipe's chunk whole or not at all (Linux's pipe_read), its bytes left for the next read (crt-devread-1225) */
+  struct iovec iv[2] = { { big, 4 }, { ro + 4092, 8 } };
+  char *w2 = mmap(0, 12288, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); mprotect(w2 + 8192, 4096, PROT_READ);
+  write(fd[1], big, 8); errno = 0;
+  want("8 bytes of a pipe into 4 writable: EFAULT", read(fd[0], ro + 4092, 8) == -1 && errno == EFAULT, 1);
+  want("the 8 left", read(fd[0], big, 100), 8);
+  write(fd[1], big, 12); errno = 0;
+  want("12 by readv, 8 writable: EFAULT", readv(fd[0], iv, 2) == -1 && errno == EFAULT, 1);
+  want("the 12 left", read(fd[0], big, 100), 12);
+  write(fd[1], big, 5000);
+  want("5000 into 4096: the first page", read(fd[0], w2 + 4096, 5000), 4096);
+  want("the rest", read(fd[0], big, 5000), 904);
   want("no SIGSEGV from the calls", hits, 0);
   return bad;
 }

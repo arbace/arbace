@@ -24,7 +24,7 @@
         "|\"([^\"]*)\":(?!:)"                                   ; 8 a quoted label
         "|\"([^\"]*)\""                                         ; 9 a string
         "|([%@])([-a-zA-Z$._0-9]+)"                             ; 10 11 a name
-        "|\\$([-a-zA-Z$._0-9]+)"                                ; 12 a comdat
+        "|\\$([-a-zA-Z$._0-9]+)(?![-a-zA-Z$._0-9:])"            ; 12 a comdat (`$N:` is a label, LLLexer::LexDollar)
         "|!([-a-zA-Z$._0-9\\\\]+)"                              ; 13 a metadata name
         "|#([0-9]+)"                                            ; 14 an attribute group
         "|([-a-zA-Z$._0-9]+):(?![:=])"                          ; 15 a label (and a field's key: line: 3)
@@ -331,6 +331,22 @@
     (symbol (str "%" s))
     (list '% s)))
 
+(declare unescape)
+(defn- md-name
+  "llvm-module-asm-1224: a metadata node's or named metadata's name by its text after the `!`: the symbol !NAME, or the string \"!NAME\"
+  for one a symbol cannot hold. `\\XX` is a byte of a named one's (LLLexer::LexExclaim's UnEscapeLexed): `!named\\5C` had been a
+  symbol the reader does not take back."
+  [^String s]
+  (let [n (if (str/includes? s "\\") (unescape s) s)]
+    (if (and (re-matches #"[-a-zA-Z$._0-9]+" n) (not (str/ends-with? n ".")) (or (= n s) (not (re-matches #"[0-9].*" n)))) (symbol (str "!" n)) (str "!" n))))
+
+(defn- module-asm-lines
+  "llvm-module-asm-1224: the strings of a `module asm`, each ended by a new line (LLParser::parseModuleAsm), as the lines AssemblyWriter
+  prints (AsmWriter.cpp:3148-3159)."
+  [strs]
+  (loop [^String s (apply str (map #(str % "\n") strs)) out []]
+    (let [i (.indexOf s "\n") out (conj out (subs s 0 i)) r (subs s (inc i))] (if (= r "") out (recur r out)))))
+
 (defn global-name
   "A global's form: g/NAME, (g N) for a numbered one, (g \"NAME\") for any other."
   [^String s]
@@ -340,20 +356,68 @@
     (symbol "g" s)
     :else (list 'g s)))
 
+;; llvm-module-asm-1224: a quoted name of digits is a name, no number (LLLexer's GlobalVar beside GlobalID): `@"7"` is (g "7") beside
+;; `@7`'s (g 7), `%"0"` (% "0") beside %0. The two had been one form.
+(defn- tok-quoted?
+  "Whether the next token, a sigil and a name, has its name in quotes."
+  []
+  (let [i (inc (tok-start)) ^String src (.src ^Toks *t*)] (and (< i (count src)) (= \" (.charAt src (int i))))))
+
+(defn- quoted-local "A quoted local name's form." [^String s] (if (re-matches #"[0-9]+" s) (list '% s) (local-name s)))
+(defn- tok-local "The next token's local name." [] (if (tok-quoted?) (quoted-local (text)) (local-name (text))))
+(defn- tok-key "The next token's name as a table's key, a quoted name of digits in quotes." ^String []
+  (if (and (tok-quoted?) (re-matches #"[0-9]+" (text))) (str "\"" (text) "\"") (text)))
+(defn- tok-global "The next token's global name." [] (if (and (tok-quoted?) (re-matches #"[0-9]+" (text))) (list 'g (text)) (global-name (text))))
+
+(def ^:dynamic ^:private *gnext*
+  "llvm-verify-3-1224: the module's next number of an unnamed global (NumberedVals.getNext()), a long-array of two: the number, and
+  the one it had before the last quoted empty alias (unnumbered-alias)."
+  nil)
+
+(defn- def-global-name
+  "A defined global's, function's, alias's or ifunc's name: global-name's, `@\"\"` (a name written, semantically missing) the
+  next number as LLParser gives it (LLParser.cpp:1474-1478, 7227-7228; Assembler/skip-value-numbers-globals.ll)."
+  []
+  (let [^longs a *gnext* s (text)]
+    (cond
+      (nil? a) (tok-global)
+      (= s "") (let [k (aget a 0)]
+                 (aset a 0 (inc k)) (list 'g k))
+      (and (re-matches #"[0-9]{1,18}" s) (not (tok-quoted?))) (do (aset a 0 (max (aget a 0) (inc (Long/parseLong s)))) (global-name s))
+      :else (tok-global))))
+
+(defn- fresh-number!
+  "Refuses a quoted empty name's number that LLParser would give a second time, after a quoted empty alias (unnumbered-alias): `nm` its
+  form, nil when the name was not empty."
+  [nm]
+  (when-let [^longs a (when nm *gnext*)]
+    (when (< (long (second nm)) (aget a 1)) (refuse :name "a quoted empty name after a quoted empty alias: LLParser counts from 0 again"))))
+
+(defn- unnumbered-alias
+  "llvm-module-asm-1224: an alias or ifunc named `@\"\"`, form `f`, its name (g \"\"): parseNamedGlobal gives it no number
+  (LLParser.cpp:934, 1347), so nothing refers to it, and the next number is 0 again (NumberedValues::add of -1)."
+  [f]
+  (when-let [^longs a *gnext*] (aset a 1 (max (aget a 1) (dec (aget a 0)))) (aset a 0 0))
+  (apply list (first f) '(g "") (drop 2 f)))
+
+(defn- hex-digit? [c] (boolean (#{\0 \1 \2 \3 \4 \5 \6 \7 \8 \9 \a \b \c \d \e \f \A \B \C \D \E \F} c)))
+
 (defn unescape
-  "An LLVM string's bytes as a string of chars 0-255: \\\\ and \\XX (also a quoted name's, unescaped by the lexer)."
+  "An LLVM string's bytes as a string of chars 0-255: \\\\ and \\XX (also a quoted name's, unescaped by the lexer); a
+  backslash before anything else kept, as UnEscapeLexed keeps it (llvm/lib/AsmParser/LLLexer.cpp:126-144; llvm-verify-3-1224: CodeGen/RISCV/inline-asm-mem-constraint-2.ll's
+  `\\n` in an asm string)."
   ^String [^String s]
   (if-not (str/includes? s "\\")
     s
-    (let [b (StringBuilder.)]
+    (let [b (StringBuilder.) n (count s)]
       (loop [i 0]
-        (when (< i (count s))
+        (when (< i n)
           (let [c (.charAt s (int i))]
-            (if (and (= c \\) (< (inc i) (count s)))
-              (if (= (.charAt s (int (inc i))) \\)
-                (do (.append b \\) (recur (+ i 2)))
-                (do (.append b (char (Integer/parseInt (subs s (inc i) (+ i 3)) 16))) (recur (+ i 3))))
-              (do (.append b c) (recur (inc i)))))))
+            (cond
+              (and (= c \\) (< (inc i) n) (= (.charAt s (int (inc i))) \\)) (do (.append b \\) (recur (+ i 2)))
+              (and (= c \\) (< (+ i 2) n) (hex-digit? (.charAt s (int (inc i)))) (hex-digit? (.charAt s (int (+ i 2)))))
+              (do (.append b (char (Integer/parseInt (subs s (inc i) (+ i 3)) 16))) (recur (+ i 3)))
+              :else (do (.append b c) (recur (inc i)))))))
       (str b))))
 
 (defn- take-str! ^String [] (if (= (kind) :str) (let [s (unescape (text))] (adv!) s) (refuse "expected a string")))
@@ -441,7 +505,7 @@
                                    (llerr "target extension type amdgpu.stridemark should have no type parameters and at most one integer parameter")))
                                (apply list 'target nm args))
               :else (symbol w)))
-    :lname (let [s (text) o (tok-start) n (local-name s)] (adv!) (type-use! s o) n)
+    :lname (let [s (tok-key) o (tok-start) n (tok-local)] (adv!) (type-use! s o) n)
     :punct (case (text)
              "[" (do (adv!) (count-u64!) (let [n (take-num!)] (expect! "x")
                               (let [t0 (tok-start) t (parse-type)]
@@ -486,7 +550,11 @@
   (nested
   (loop [t (parse-base-type)]
     (cond
-      (punct? "(") (do (adv!)
+      ;; llvm-verify-3-1224: parseFunctionType's isValidReturnType at its `(` (LLParser.cpp:3684-3685), in every type: a type
+      ;; definition's, an alias's, a call's written type whose return type is itself a function type
+      (punct? "(") (do (when (and (not (off? :parser/fn-type-return)) (or ('#{label metadata} t) (and (seq? t) (= 'fn (first t)))))
+                         (llerr "invalid function return type" (tok-start) :parser/fn-type-return))
+                       (adv!)
                        (let [ps (loop [out []]
                                   (cond
                                     (accept! ")") out
@@ -791,8 +859,8 @@
   [t]
   (nested
   (case (kind)
-    :lname (let [n (local-name (text))] (adv!) n)
-    :gname (let [n (global-name (text))] (adv!) n)
+    :lname (let [n (tok-local)] (adv!) n)
+    :gname (let [n (tok-global)] (adv!) n)
     :int (take-num!)
     :hexint (let [s (text)] (adv!) (list 'int s))
     :float (let [s (text)] (adv!) (list 'fp s))
@@ -1063,7 +1131,7 @@
   []
   (loop [out []]
     (if (and (punct? ",") (= (kind 1) :meta))
-      (do (adv!) (let [k (symbol (str "!" (text)))] (adv!) (recur (conj out k (parse-md-value)))))
+      (do (adv!) (let [k (md-name (text))] (adv!) (recur (conj out k (parse-md-value)))))
       out)))
 
 (defn- parse-fn-md
@@ -1071,7 +1139,7 @@
   []
   (loop [out []]
     (if (and (= (kind) :meta) (not (punct-at? 1 "=")))
-      (let [k (symbol (str "!" (text)))] (adv!) (recur (conj out k (parse-md-value))))
+      (let [k (md-name (text))] (adv!) (recur (conj out k (parse-md-value))))
       out)))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1233,7 +1301,8 @@
       (#{"tail" "musttail" "notail"} op) (do (expect! "call") (let [c (binding [*musttail* (= op "musttail")] (parse-call-like))]
                                                                 (with-opts ['call (:type c) (:callee c) (:args c)]
                                                                   (cons [:tail (keyword op)] (call-opts c)))))
-      (= op "ret") (if (word? "void") (do (adv!) (list 'ret 'void)) (let [[t v] (parse-typed)] (list 'ret t v)))
+      ;; (llvm-verify-3-1224: parseRet reads a whole type, void allowed: `void ()*` a typed pointer, Bitcode/dso_location.ll)
+      (= op "ret") (if (and (word? "void") (not (punct-at? 1 "("))) (do (adv!) (list 'ret 'void)) (let [[t v] (parse-typed)] (list 'ret t v)))
       (= op "br") (if (= (kind) :word)
                     (if (word? "label")
                       (do (adv!) (list 'br (parse-value 'label)))
@@ -1287,7 +1356,7 @@
 
 (defn- parse-inst []
   (let [res (when (and (= (kind) :lname) (punct-at? 1 "="))
-              (let [n (local-name (text))] (adv!) (adv!) n))
+              (let [n (tok-local)] (adv!) (adv!) n))
         body (parse-inst-body)
         md (parse-md-attachments)
         _ (when (and (punct? ",") (not (#{"align" "addrspace" "!"} (text 1)))) (adv!) (llerr "expected metadata after comma"))
@@ -1338,7 +1407,7 @@
       (cond
         (punct? "}") (do (adv!) (item! s) [(close) []])
         (= (kind) :label) (let [l (local-name (text))] (adv!) (item! s) (recur (close) l [] false))
-        (= (kind) :qlabel) (let [l (local-name (unescape (text)))] (adv!) (item! s) (recur (close) l [] false))
+        (= (kind) :qlabel) (let [l (quoted-local (unescape (text)))] (adv!) (item! s) (recur (close) l [] false))
         (word? "uselistorder") (let [os (loop [out []]
                                           (let [s (tok-start)]
                                             (if (accept! "}")
@@ -1432,7 +1501,7 @@
     (if (punct? ",")
       (let [w (text 1)]
         (cond
-          (= (kind 1) :meta) (do (adv!) (let [k (symbol (str "!" (text)))] (adv!) (recur m (conj md k (parse-md-value)))))
+          (= (kind 1) :meta) (do (adv!) (let [k (md-name (text))] (adv!) (recur m (conj md k (parse-md-value)))))
           (not= (kind 1) :word) (refuse "expected a global's property")
           (= w "section") (do (adv!) (adv!) (recur (conj m [:section (take-str!)]) md))
           (= w "partition") (do (adv!) (adv!) (recur (conj m [:partition (take-str!)]) md))
@@ -1468,7 +1537,7 @@
                  (if (accept! "...")
                    (conj out '&)
                    (let [t (parse-type) as (parse-param-attrs)
-                         nm (when (= (kind) :lname) (let [n (local-name (text))] (adv!) n))
+                         nm (when (= (kind) :lname) (let [n (tok-local)] (adv!) n))
                          out (conj out (vec (concat [t] as (when nm [nm]))))]
                      (if (accept! ",") (recur out) out))))]
         (expect! ")") xs)))
@@ -1480,7 +1549,7 @@
         cc (parse-cconv)
         ra (parse-param-attrs)
         rt (parse-type)
-        nm (if (= (kind) :gname) (let [n (global-name (text))] (adv!) n) (refuse "expected the function's name"))
+        nm (if (= (kind) :gname) (let [e (= "" (text)) n (def-global-name)] (when e (fresh-number! n)) (adv!) n) (refuse "expected the function's name"))
         ps (parse-params)
         o2 (parse-global-prefix)
         fa (parse-fn-attrs true)
@@ -1524,22 +1593,28 @@
                                                                        :else (recur (conj out (parse-attr false)))))]
                                            (list 'llvm/attributes n as))))
             "module" (do (adv!) (expect! "asm")
+                         ;; llvm-module-asm-1224: one string or more, and the two properties of Module::GlobalAsmProperties, a repeated one's
+                         ;; last value taken, an empty one none, in getAsStrings' order (Module.cpp:981-999): clang writes both, and a
+                         ;; string a line; every module of a file with file-scope asm had been refused
                          (let [props (when (accept! "(")
-                                       (loop [out []]
+                                       (loop [out {}]
                                          (when-not (= (kind) :label) (llerr "expected property name followed by ':'"))
                                          (let [k0 (tok-start) k (text)]
                                            (adv!)
                                            ;; D1120-3: the value is parseStringConstant's (llvm-project 23.1.5 llvm/lib/AsmParser/LLParser.cpp:666, 1958-1963)
                                            (when-not (= (kind) :str) (llerr "expected string constant"))
                                            (let [v (take-str!)]
-                                             (when-not (#{"target_features"} k) (llerr "unknown property name" k0))
-                                             (cond (accept! ")") (conj out [k v])
-                                                   (accept! ",") (recur (conj out [k v]))
-                                                   :else (llerr "expected ',' or ')'"))))))]
-                           (if props (list 'llvm/module-asm (take-str!) :props props) (list 'llvm/module-asm (take-str!)))))
+                                             (when-not (#{"target_features" "target_cpu"} k) (llerr "unknown property name" k0))
+                                             (cond (accept! ")") (assoc out k v)
+                                                   (accept! ",") (recur (assoc out k v))
+                                                   :else (llerr "expected ',' or ')'"))))))
+                               props (vec (for [k ["target_features" "target_cpu"] :let [v (get props k "")] :when (not= v "")] [k v]))
+                               _ (when-not (= (kind) :str) (llerr "expected string constant"))
+                               strs (loop [out [(take-str!)]] (if (= (kind) :str) (recur (conj out (take-str!))) out))]
+                           (apply list 'llvm/module-asm (concat (module-asm-lines strs) (when (seq props) [:props props])))))
             "uselistorder" (apply list 'llvm/uselistorder (parse-uselistorder))
             (llerr "expected top-level entity"))
-    :lname (let [s (text) o (tok-start) n (local-name s) _ (adv!) _ (expect! "=") _ (expect! "type")
+    :lname (let [s (tok-key) o (tok-start) n (tok-local) _ (adv!) _ (expect! "=") _ (expect! "type")
                  st (when *tydefs* (.get *tydefs* s))]
              ;; llvm-verify-1224: parseStructDefinition's and parseNamedType's errors (LLParser.cpp:3720-3750, 760-778), noted
              (when (= st :defined) (note! o "redefinition of type" :parser/type-redefinition))
@@ -1553,10 +1628,12 @@
                  (when (and (not struct?) (second @d) (not (vector? st))) (note! o "non-struct types may not be recursive" :parser/type-recursive))
                  (when *tydefs* (.put *tydefs* s :defined))
                  (list 'llvm/type n t))))
-    :gname (let [n (global-name (text))] (adv!) (when-not (punct? "=") (llerr "expected '=' in global variable")) (adv!) (parse-global n))
+    :gname (let [empty (= "" (text)) n (def-global-name)]
+             (adv!) (when-not (punct? "=") (llerr "expected '=' in global variable")) (adv!)
+             (let [f (parse-global n)] (cond (not empty) f ('#{llvm/alias llvm/ifunc} (first f)) (unnumbered-alias f) :else (do (fresh-number! n) f))))
     :comdat (let [n (text)] (adv!) (expect! "=") (expect! "comdat") (list 'llvm/comdat n (keyword (take-word!))))
-    :meta (let [n (symbol (str "!" (text)))] (uint32! :parser/md-number-32) (adv!) (expect! "=")
-            (if (re-matches #"![0-9]+" (str n))
+    :meta (let [n (md-name (text))] (uint32! :parser/md-number-32) (adv!) (expect! "=")
+            (if (and (symbol? n) (re-matches #"![0-9]+" (str n)))
               (let [d (accept! "distinct") _ (when (word? "metadata") (llerr "unexpected type in metadata definition")) v (parse-md-value)]
                 (with-opts ['llvm/meta n v] [[:distinct d]]))
               (do (expect! "!") (expect! "{")
@@ -1594,7 +1671,7 @@
 (defn read-tokens
   "read-module on the tokens `t` (`lex`'s), lexed as the parse asks for them: `tokens-lexed` tells how far."
   [^Toks t]
-  (binding [*t* t *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.)]
+  (binding [*t* t *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.) *gnext* (long-array 2)]
     (loop [out []]
       (if (= (kind) :eof) (with-notes out) (recur (conj out (parse-top)))))))
 
@@ -1610,7 +1687,7 @@
   ;; partial?: [forms spans error], an LLParser error (llerr) ending the reading with the forms read before it (a function
   ;; cut at the failing instruction), so that the checks of what LLParser parsed before the error can run first
   (binding [*t* (lex src) *items* (java.util.ArrayList.) *top* (long-array 1) *pending* (when partial? (volatile! nil)) *past-header* (volatile! false)
-            *dl* (volatile! "") *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.)]
+            *dl* (volatile! "") *notes* (java.util.ArrayList.) *tydefs* (java.util.HashMap.) *gnext* (long-array 2)]
     (loop [out [] spans []]
       (if (= (kind) :eof)
         [(with-notes out) spans nil]

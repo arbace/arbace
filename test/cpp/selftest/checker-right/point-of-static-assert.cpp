@@ -1,0 +1,6 @@
+// A class completed after a static_assert is incomplete there: at namespace scope, in a class, a nested one, a function, its local class, a closure
+template <class T> concept Complete = requires { sizeof(T); };
+struct A1; struct M1 { static_assert(!Complete<A1>); static_assert(sizeof(int) == 4); int x; struct In { static_assert(!Complete<A1>); }; static constexpr int k = 3; static_assert(k == 3); int g() { static_assert(!Complete<A1>); static_assert(sizeof(M1) == 4); return 1; } }; struct A1 { int i; };
+struct A2; static_assert(!Complete<A2>); struct A2 { int i; }; template <class T> struct Tm { static_assert(sizeof(T) > 0); int f() { static_assert(sizeof(T) == 8); return 1; } }; struct B2 { int i, j; }; Tm<B2> ta; int ii = ta.f();
+struct A3; int f3() { static_assert(!Complete<A3>); struct L { static_assert(!Complete<A3>); }; return [] { static_assert(!Complete<A3>); return 1; }(); } struct A3 { int i; }; static_assert(sizeof(A3) == 4); int f4() { static_assert(sizeof(A3) == 4); struct L { int a; }; static_assert(sizeof(L) == 4); return 1; }
+template <class T> int ft(T) { static_assert(sizeof(T) == 4); return [](auto x) { static_assert(sizeof(x) == 4); return 1; }(1); } struct Fw; int uf(Fw *); struct Fw { int i; int m() { return ft(*this); } }; int vv = ft(Fw()); 

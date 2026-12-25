@@ -47,7 +47,9 @@
 #   bin/cppi codegen FILE OUT   FILE compiled without clang (doc/cpp/CODEGEN.md): the native parser, arbace.cpp.sema and
 #                               arbace.cpp.codegen into LLVM forms (OUT/forms.ae, printed as OUT/gen.ll), lowered (OUT/gen.c),
 #                               gcc -O0 with the lowered runtime (--runtime DIR, default .tmp/cppi/runtime) and run: OUT/gen.out,
-#                               OUT/gen.status
+#                               OUT/gen.status. CPP_GEN_CHECK=1, for any verb that generates (here --check too), asks
+#                               Arbace's checker first (arbace.repr.cpp.diag/road-diagnoses) and refuses what it finds wrong. Without
+#                               it, the default (the user, 2026-12-25), a wrong program the generator does not see is built without a word
 #   bin/cppi runtime-swap REF OURS CGWORK OUT [--units PREFIX] [--per-unit REGEX]
 #                               CP240 (c), CODEGEN.md G5c: the runtime by our route proved unit by unit: REF a runtime built by clang's
 #                               IR (runtime-build with CPPI_GCC=1), OURS one built with CPPI_RUNTIME_ROUTE=ours|auto, CGWORK a codegen-check's
@@ -92,6 +94,12 @@
 #   bin/cppi record-ir [--corpus C,...] [--every N,M] [--runtime] [--verify [--sample N]]
 #                               the IR packs (test/cpp/records/; test/oracle-records/cpp.bash), by hand with clang++ and g++: the run
 #                               corpora's programs (--every: the samplings, ORS26 (b); libstdcxx with its util library's IR) or the runtime's units
+#   bin/cppi ftrapv [--list | --judge DIR | --controls]
+#                               -ftrapv (ftrapv-1224; doc/c/SPEC.md §13.2): test/cpp/ftrapv/rows.tsv's programs by our route's code
+#                               generator with their options, built with the lowered runtime and run by tools/cirun, each status
+#                               and output held to g++ 15.2's (a refused program by test/cpp/ftrapv/refused.tsv); refused without
+#                               a built runtime; --list: the plan; --judge DIR: a run's directory judged; --controls: the
+#                               judge's controls on stubs (bin/lib/cppi/ftrapv)
 #   bin/cppi run [--std S] [OPTION...] FILE.cpp [-- ARG...]
 #                               FILE (one translation unit) compiled to IR by the oracle, lowered, read and built by ci with the
 #                               lowered runtime and musl (arbace.cpp.run), run by ci's back end with ARG...; its status the command's
@@ -1047,7 +1055,7 @@ runtime_swap() { # CP240 (c): see the usage
 codegen_one() {
   local f=$1 out=$2 rtdir=$root/.tmp/cppi/runtime
   shift 2
-  while [ $# -gt 0 ]; do case $1 in --runtime) rtdir=$2; shift 2 ;; *) echo "codegen: unknown option $1" >&2; exit 2 ;; esac; done
+  while [ $# -gt 0 ]; do case $1 in --runtime) rtdir=$2; shift 2 ;; --check) export CPP_GEN_CHECK=1; shift ;; *) echo "codegen: unknown option $1" >&2; exit 2 ;; esac; done
   rtdir=$(cg_runtime "$rtdir")
   mkdir -p "$out"; out=$(cd "$out" && pwd); f=$(cd "$(dirname "$f")" && pwd)/$(basename "$f")
   rm -f "$out"/gen.*
@@ -1076,6 +1084,8 @@ codegen_check() {
   while IFS=$'\t' read -r n p; do
     mkdir -p "$work/files/$n"
     ( cd "$work/files/$n" && timeout 300 clang++ -x c++ -std=c++23 -O0 -S -emit-llvm "$p" -o x.ll ) 2>&1 | cap "$work/files/$n/ir.log"
+    # a program clang++ refuses: its reference is NAME.out beside it, g++'s output (cpp-right-1225: goto-throw-returned)
+    if [ ! -s "$work/files/$n/x.ll" ] && [ -f "${p%.cpp}.out" ]; then cp "${p%.cpp}.out" "$work/files/$n/ref.out"; echo 0 > "$work/files/$n/ref.status"; fi
   done < "$work/list.tsv"
   while IFS=$'\t' read -r n p; do printf '%s\t%s\t%s\n' "$n" "$p" "$work/files/$n"; done < "$work/list.tsv" > "$work/gen.tsv"
   . "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_sysroot || exit 1
@@ -1106,7 +1116,8 @@ codegen_gen() { # CP302 (a): gen-list over test/cpp/codegen's samples, judged ag
   while IFS=$'\t' read -r n f; do mkdir -p "$work/files/$n"; printf '%s\t%s\t%s\n' "$n" "$f" "$work/files/$n"; done < "$work/list.tsv" > "$work/gen.tsv"
   . "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_sysroot || exit 1
   local t0; t0=$(date +%s)
-  arbace_tool -m arbace.cpp.codegen gen-list "$work/gen.tsv" || exit $?
+  # (cpp-checker-off-1225: with the checker, off by default: that it refuses none of these right programs is judged here alone)
+  CPP_GEN_CHECK=1 arbace_tool -m arbace.cpp.codegen gen-list "$work/gen.tsv" || exit $?
   echo "codegen-gen: generated in $(( $(date +%s) - t0 )) s"
   arbace_tool -m arbace.cpp.codegen gen-judge "$work" "$root/test/cpp/codegen/refusals.edn" "$root/test/cpp/codegen/forms.sha256" \
     "$root/test/cpp/controls.edn" $rec
@@ -1262,6 +1273,7 @@ case ${1:-} in
           arbace_tool -m arbace.cpp.check inputs "$w" "$lvl" "$@" ;;
   divergences) shift; lvl=eval; n=; [ "${1:-}" = --aot ] && { lvl=aot; shift; }; [ "${1:-}" = --sample ] && n=${2:?--sample N}
                 arbace_tool -m arbace.cpp.check divergences "$lvl" $n ;;
+  ftrapv) shift; exec "$root/bin/lib/cppi/ftrapv" "$@" ;;
   run) shift; exec "$root/bin/lib/cppi/run" "$@" ;;
   lower-corpus) shift; k=${1:?lower-corpus KEY [WORK] [--only-list FILE]: samples or libstdcxx-every-15th}; shift; w=$root/.tmp/cppi/lower-$k
                 case ${1:-} in ""|--*) ;; *) w=$1; shift ;; esac

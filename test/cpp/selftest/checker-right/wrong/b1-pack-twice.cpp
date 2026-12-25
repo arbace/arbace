@@ -1,0 +1,1 @@
+template <class T, class... A> struct R { int f(); }; template <class T, class... A> int R<T, A...>::f() { return 1; } template <class T, class... A> int R<T, A...>::f() { return 2; } int main() { } // error: redefinition of 'f'

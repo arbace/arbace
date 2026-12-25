@@ -154,16 +154,18 @@
 
 (defn read-tu
   "The C file `path` (relative to `base`) read and checked for ci: {:read the reader's rd, :unit the checked unit (check-read's,
-  with :no-builtin), :status}, or {:status :read-error|:read-refused|:check-error :message}."
+  with run/unit-options': :no-builtin, :common), :status}, or {:status :read-error|:read-refused|:check-error :message}. The
+  options read as ci's read-unit reads them, each family's last spelling (file-config's :args), and refused where its run refuses
+  them (run/run-refusal: -fexec-charset=), so c2r and cgo take them as ci (c-options-1224)."
   [h opts ^String base ^String path]
   (let [fc (host/file-config opts "gnu23")
-        rd (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true]
-             (rc/read-c (host/config h fc base) fc path false))]
+        rd (or (run/run-refusal fc)
+               (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true]
+                 (rc/read-c (host/config h fc base) fc path false)))]
     (cond
       (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
       (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
-      :else (let [u (run/check-read h fc rd)
-                  u (assoc u :no-builtin (boolean (some #(or (= % "-fno-builtin") (= % "-ffreestanding")) opts)))
+      :else (let [u (merge (run/check-read h fc rd) (run/unit-options fc))
                   u (update u :errors (fn [es] (vec (remove #(re-find #"implicit declaration of function" %) es))))]
               (if (seq (:errors u))
                 {:status :check-error :message (str/join "; " (take 3 (:errors u)))}
@@ -325,7 +327,7 @@
 (defn- region [f]
   (region-of (fn [^ArrayList ops] (binding [*ops* ops] (f)))))
 
-(declare raise-e raise-s raise-def raise-items rv conv-to)
+(declare raise-e raise-s raise-def raise-items rv conv-to vla-sizes)
 
 (defn- vregion
   "A region holding x's operations, its value yielded; converted to t where t is a bit-field's own type (a branch of `c ? s.b : -1`)."
@@ -519,14 +521,14 @@
   read after a right operand of an effect (arbace.c.build/reads-after?, `g + f ()`; for every operator a right operand that
   begins with an evaluation of its own, `g - (f (), 0)`, build/hoisted-form?), or a right variable read before a left operand
   of an effect (build/reads-before?, `gd () + z`, `gd () - z`). Its right operand raised first, the step marked :c.late, which cgo and c2r follow."
-  [h xs]
+  [f h xs]
   (boolean
     (and (>= (count xs) 2)
          (let [a (first xs) b (second xs) ta (:t (raw-of a)) tb (:t (raw-of b))
                ot #(chk/usual (promoted a) (promoted b))]
            (and ta tb
-                (or (and (name-form? a) (not (name-form? b)) (effects-form? b)
-                         (build/reads-after? h ta tb ot (build/hoisted-form? *raw* b)))
+                (or (and (build/variable-form? *raw* a) (not (name-form? b)) (effects-form? b)
+                         (build/reads-after? h ta tb ot (build/hoisted-form? *raw* b) (build/order-facts *raw* f)))
                     (and (name-form? b) (not (name-form? a)) (effects-form? a)
                          (build/reads-before? h ta tb ot))))))))
 
@@ -535,7 +537,7 @@
   gcc reads x0 last (reads-late?)."
   [f]
   (let [h (first f) xs (rest f) t (or (own-type f) chk/t-int)
-        late? (reads-late? h xs)
+        late? (reads-late? f h xs)
         vals (if (and late? *gcc-order*)
                (let [b (value-of (second xs)) a (value-of (first xs))]
                  (into [a b] (map value-of (drop 2 xs))))
@@ -579,6 +581,11 @@
         [(emit! 'flat.store [p (first v)] (assoc (form-attrs f kids) :c.order (if (= :value (:how o)) :value :late)) t) :value t])
       (let [p (place) v (conv-to (value-of x) ct)]
         [(emit! 'flat.store [p (first v)] (form-attrs f kids) t) :value t]))))
+
+(def ^:private ^:dynamic *params*
+  "While a parameter's array sizes are raised (raise-def): the places of the parameters before it, by name. The checker gives a
+  parameter named in another's type an entry of the prototype's, with no name (arbace.c.build's :param-names)."
+  nil)
 
 (defn- place-of
   "x raised as a place where C wants one (an lvalue), or as a value (a struct returned, a compound literal's ...)."
@@ -663,7 +670,7 @@
           (and (nil? e) (not (:builtin r)) (not (:lv r)) (contains? r :v))
           [(emit! 'core.enum-ref [] (leaf-attrs f) t) :value t]
           (:builtin r) [(emit! 'core.lit [] (assoc (leaf-attrs f) :c.builtin true) t) :value t]
-          :else (let [d (when e (.get *env* (:id e)))]
+          :else (let [d (when e (or (.get *env* (:id e)) (when-not (:file-scope e) (get *params* (str (if (symbol? f) f (second f)))))))]
                   ;; an identifier the checker gave neither an entry nor an lvalue is no place: counted, to be seen
                   (when-not (or e (:lv r)) (count! :ref-no-entry))
                   [(emit! 'place.ref (if d [d] []) (leaf-attrs f) :place) :place t])))
@@ -724,7 +731,9 @@
           (sizeof alignof) (if (data-pos? (nth f 1))
                              [(emit! 'core.query [] (leaf-attrs f) t) :value t]
                              [(emit! 'core.query [] (form-attrs f [1]) t #(vector (vregion (nth f 1)))) :value t])
-          (sizeof-type alignof-type offsetof types-compatible?) [(emit! 'core.query [] (leaf-attrs f) t) :value t]
+          sizeof-type (let [ty (nth f 1) zs (when (and (nil? (:v (raw-of f))) (:tt (raw-of f))) (vla-sizes ty (:tt (raw-of f))))]
+                        [(emit! 'core.query [] (leaf-attrs f) t (when (seq zs) #(mapv vregion zs))) :value t])
+          (alignof-type offsetof types-compatible?) [(emit! 'core.query [] (leaf-attrs f) t) :value t]
           label-addr [(emit! 'core.label-addr [] (leaf-attrs f) t) :value t]
           (real imag) (let [[v kind] (raise-e (nth f 1))]
                         [(emit! 'num.part [v] (form-attrs f [1]) (if (= kind :place) :place t)) kind t])
@@ -819,13 +828,21 @@
   "A variable length array's sizes as its declarator writes them (queue 799): the size form of its tag (array SIZE ELEM) at each
   level its type is variable (:vla, no :n), outermost first; none when the declarator's tag does not spell the type (a typedef
   of a VLA's: its size evaluated at the typedef)."
-  [sym t]
-  (loop [tag (:tag (meta sym)) t (some-> t chk/unq) out []]
+  [tag t]
+  (loop [tag tag t (some-> t chk/unq) out []]
     (cond
       (not (and (map? t) (= :array (:k t)))) out
       (and (seq? tag) (= 'array (first tag)) (= 3 (count tag)))
       (recur (nth tag 2) (some-> (:of t) chk/unq) (if (and (:vla t) (nil? (:n t))) (conj out (second tag)) out))
       :else [])))
+
+(defn- row-sizes
+  "The sizes of the variable length array a pointer leads to, as its declarator writes them (c2r-vla-params-1225): a parameter's
+  `double a[n][m]`, whose first size is no part of its type, an object's `int (*t)[n + 1]`; none for any other."
+  [sym t]
+  (let [tag (:tag (meta sym)) t (some-> t chk/unq) to (when (= :ptr (:k t)) (some-> (:to t) chk/unq))]
+    (when (and (= :array (:k to)) (:vla to) (seq? tag) (or (and (= 'array (first tag)) (<= 2 (count tag) 3)) (and (= '* (first tag)) (= 2 (count tag)))))
+      (vla-sizes (last tag) to))))
 
 (defn- local!
   "A block's object: place.local for its declarator (a pair's symbol, or a c/var's), its initializer stored after it. A
@@ -839,7 +856,7 @@
                 (:cleanup r) (update :c.res dissoc :cleanup)
                 wrapper (assoc :c.var (form-attrs wrapper (if has-init [1 2] [1])))
                 (not wrapper) (assoc :c.pair true))
-        sizes (when (and r (:t r) (:vla (chk/unq (:t r)))) (vla-sizes sym (:t r)))
+        sizes (when (and r (:t r)) (if (:vla (chk/unq (:t r))) (vla-sizes (:tag (meta sym)) (:t r)) (row-sizes sym (:t r))))
         p (emit! 'place.local [] attrs :place (when (seq sizes) #(mapv vregion sizes)))]
     (when (and e (:id e)) (.put *env* (:id e) p))
     (when has-init
@@ -866,8 +883,15 @@
                           outer (java.util.HashSet. (.keySet *env*))]
                       (emit! 'unit.defn [] (form-attrs f (range 3 (count f))) nil
                              #(vector (region (fn []
-                                                (doseq [p ps :when (symbol? p) :let [e (res-of p)] :when (and e (:id e))]
-                                                  (.put *env* (:id e) (emit! 'place.param [] {:c.name (name p) :c.type (enc (:t e))} :place)))
+                                                (reduce (fn [seen p]
+                                                          (let [e (when (symbol? p) (res-of p))]
+                                                            (if-not (and e (:id e)) seen
+                                                              (let [zs (seq (row-sizes p (:t e)))
+                                                                    v (emit! 'place.param [] {:c.name (name p) :c.type (enc (:t e))} :place
+                                                                             (when zs (fn [] (binding [*params* seen] (mapv vregion zs)))))]
+                                                                (.put *env* (:id e) v)
+                                                                (assoc seen (name p) v)))))
+                                                        {} ps)
                                                 (binding [*ret* rt
                                                           *scope* (assoc (build/order-scope body)
                                                                          :outer (if *scope* outer (java.util.HashSet.)))]
@@ -1038,7 +1062,13 @@
                                (cond-> {:c.std (:std unit) :c.unsigned-char (boolean (:unsigned-char unit))
                                         :c.no-builtin (boolean (:no-builtin unit))
                                         :c.ns (enc (:ns rd)) :c.file (enc (:file-form rd))}
-                                 cds (assoc :c.cdtors (enc (vec cds)))))
+                                 cds (assoc :c.cdtors (enc (vec cds)))
+                                 ;; -ftrapv (ftrapv-1224), there alone when the unit asks for it
+                                 (:trapv unit) (assoc :c.trapv true)
+                                 ;; c-options-1224: -fcommon and -fgnu89-inline or -fno-gnu89-inline (run/unit-options, check-read), there
+                                 ;; alone when the unit has them, so a unit without them raises as before
+                                 (:common unit) (assoc :c.common true)
+                                 (some? (:gnu89-inline unit)) (assoc :c.gnu89-inline (:gnu89-inline unit))))
                      (:forms rd) (:forms read)))))
         ;; the records, each a type.layout (SPEC.md §11.2): their contents may name more records, so until none is new
         (loop [i 0]
@@ -1196,6 +1226,8 @@
                       (and (= 'scf.for nm) (= 'for (undatum (:c.head a))))
                       (build a (concat [(vec-of a (entries (ritems 0)))] (ritems 1) (ritems 2) (ritems 3)))
                       (= 'scf.for nm) (build a (concat (ritems 1) (ritems 3)))
+                      ;; a type's sizes (sizeof (int[n][m])) are in its form
+                      (and (= 'core.query nm) (contains? a :c.form)) (build a [])
                       :else (build a (concat (when-not (= 'place.ref nm) (args 0)) (all-ritems))))
                   _ (when-not (or (:implicit a) (part? f)) (made-by! f op))
                   f (wrap a f)
@@ -1232,10 +1264,13 @@
                                       [(undatum (:c.unit ha)) (assoc (undatum (:c.unit-data ha)) :forms (body h))]))
                      forms (body main)]
                  (when-let [cds (:c.cdtors a)] (.put *rs* chk/cdtors-key (undatum cds)))
-                 {:rd {:forms forms :units units :ns (undatum (:c.ns a)) :file-form (undatum (:c.file a))}
-                  :read {:forms (read-body main)
-                         :units (into {} (for [h heads] [(undatum (:c.unit (attrs-of h))) {:forms (read-body h)}]))}
-                  :results *rs* :std (:c.std a) :unsigned-char (:c.unsigned-char a) :no-builtin (:c.no-builtin a)})))))))
+                 (cond-> {:rd {:forms forms :units units :ns (undatum (:c.ns a)) :file-form (undatum (:c.file a))}
+                          :read {:forms (read-body main)
+                                 :units (into {} (for [h heads] [(undatum (:c.unit (attrs-of h))) {:forms (read-body h)}]))}
+                          :results *rs* :std (:c.std a) :unsigned-char (:c.unsigned-char a) :no-builtin (:c.no-builtin a)}
+                   (:c.trapv a) (assoc :trapv true)
+                   (:c.common a) (assoc :common true)
+                   (contains? a :c.gnu89-inline) (assoc :gnu89-inline (:c.gnu89-inline a))))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judges (SPEC.md §11.5)

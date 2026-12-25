@@ -22,7 +22,8 @@
 # front must leave it ready (`control: ready, as it must`, then run as any probe), else FAIL and the exit 1; with `// expect: prints
 # TEXT` too, its run's status must be 0 and its standard output TEXT, each newline a `|` (rust-front-left-1223), its one control line. `// expect: line
 # WORDS`: the run-built line holds WORDS, whatever it says (queue 827's u23: an inline const the unsafety check passes and
-# codegen refuses, rust-front's const evaluation's gap). `// expect: status N` (rust-tools-1222's h4): it runs, and exits N; with
+# codegen refuses, rust-front's const evaluation's gap). `// expect: ci WORDS`: ready, and ci (its checker or
+# its link) refuses it with WORDS (b92x). `// expect: status N` (rust-tools-1222's h4): it runs, and exits N; with
 # `// expect: says WORDS` too, its standard error holds WORDS, and with a bare `// expect: says` it is empty (rust-deref-item-1225's t65, t66).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
@@ -86,6 +87,12 @@ for n in "${names[@]}"; do
     got=$(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)
     if [[ $got == *"$exp"* ]]; then echo "$n	control: as it must: ${got#run-built: $n: }"
     else echo "$n	control: FAIL (no line with $exp: ${got:-no line})"; ctl=1; fi
+    continue
+  fi
+  if exp=$(sed -n 's|^// expect: ci ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
+    got=$(grep -hE "^ci-batch: $n " "$bw/ci-batch.log" 2>/dev/null | head -1)
+    if [[ $got != *" ok" && $got == *"$exp"* ]]; then echo "$n	control: refused by ci, as it must: ${got#ci-batch: $n }"
+    else echo "$n	control: FAIL (ci did not refuse it with $exp: ${got:-$(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)})"; ctl=1; fi
     continue
   fi
   if grep -q '^// expect: ready$' "${srcs[$n]}"; then

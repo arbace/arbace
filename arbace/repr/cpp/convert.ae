@@ -10,7 +10,7 @@
   conditional groups are placed between the items of the top level, the namespaces and the linkage blocks."
   (:require [arbace.repr.cpp.print :as print]
             [arbace.repr.cpp.types :as ty] [arbace.repr.cpp.stack :as stk]
-            [arbace.string :as str])
+            [arbace.repr.c.lex :as lex] [arbace.string :as str])
   (:import [java.util HashMap]))
 
 (set! *warn-on-reflection* true)
@@ -119,11 +119,11 @@
   "The replacement list of macro `name`'s last definition in the main file before offset `before`, its continuations joined, its
   comments and literals blanked (unbalanced-opens' reading), or nil for a macro the main file does not define."
   ^String [^String s ^String name ^long before]
-  (let [m (re-matcher (re-pattern (str "(?m)^[ \\t]*#[ \\t]*define[ \\t]+" (java.util.regex.Pattern/quote name) "(\\([^)]*\\))?((?:[^\\n\\\\]|\\\\.)*(?:\\\\\\n(?:[^\\n\\\\]|\\\\.)*)*)"))
+  (let [m (re-matcher (re-pattern (str "(?m)^[ \\t]*#[ \\t]*define[ \\t]+" (java.util.regex.Pattern/quote name) "(\\([^)]*\\))?((?:" (.pattern ^java.util.regex.Pattern lex/splice-re) "|[^\\n\\\\]|\\\\.)*)"))
                       (subs s 0 (int before)))
         body (loop [b nil] (if (.find m) (recur (.group m 2)) b))]
     (when body
-      (-> ^String body (str/replace #"\\\n" " ") (str/replace #"/\*.*?\*/" " ") (str/replace #"//.*" "")
+      (-> ^String body (str/replace lex/splice-re " ") (str/replace #"/\*.*?\*/" " ") (str/replace #"//.*" "")
           (str/replace #"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'" "\"\"")))))
 
 (defn- closes-outer?
@@ -144,12 +144,12 @@
   arguments, so the macro's extent runs on to the `)` that closes them: `#define a z(` then `a\\u{})`). 0 for a macro the main
   file does not define (a header's: the shared preprocessor's expansion would know it) or one that balances."
   ^long [^String s ^String name ^long before]
-  (let [m (re-matcher (re-pattern (str "(?m)^[ \\t]*#[ \\t]*define[ \\t]+" (java.util.regex.Pattern/quote name) "(\\([^)]*\\))?((?:[^\\n\\\\]|\\\\.)*(?:\\\\\\n(?:[^\\n\\\\]|\\\\.)*)*)"))
+  (let [m (re-matcher (re-pattern (str "(?m)^[ \\t]*#[ \\t]*define[ \\t]+" (java.util.regex.Pattern/quote name) "(\\([^)]*\\))?((?:" (.pattern ^java.util.regex.Pattern lex/splice-re) "|[^\\n\\\\]|\\\\.)*)"))
                       (subs s 0 (int before)))
         body (loop [b nil] (if (.find m) (recur (.group m 2)) b))]
     (if-not body
       0
-      (let [t (-> ^String body (str/replace #"\\\n" " ") (str/replace #"/\*.*?\*/" " ") (str/replace #"//.*" "")
+      (let [t (-> ^String body (str/replace lex/splice-re " ") (str/replace #"/\*.*?\*/" " ") (str/replace #"//.*" "")
                   (str/replace #"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'" "\"\""))
             d (- (count (filter #(= \( %) t)) (count (filter #(= \) %) t)))]
         (max 0 d)))))
@@ -281,6 +281,35 @@
 (def ^:dynamic *all-directives* "the main file's active directives by offset, a sorted map (active-directives)" (sorted-map))
 (def ^:dynamic *conditionals* "the main file's conditional directives by offset, a sorted map (directive-lines)" (sorted-map))
 
+(defn- kept-name?
+  "c-pp-context-1224: whether token `i` is a function-like macro's name the preprocessor left a name (*toks*'s :kept) and a `(` follows it:
+  a directive stood between them (`W`, `#if 1`, `(4)` on three lines). Written without the directive it is parenthesized, as repr/c's
+  (CS82 (b))."
+  [^long i]
+  (boolean (and (seq (:kept *toks*)) (= "(" (tk (inc i))) (contains? (:kept *toks*) [(tok-off i) (tk i)]))))
+
+(def ^:dynamic *in-macro* "true while a macro node's own AST is converted (CP41 (b)): its nodes are not macro texts again" false)
+(def ^:dynamic *kept-done* "the kept names (kept-name?) a form or a kept text writes so that no macro takes them, a HashSet of [offset name]; nil: none in the file" nil)
+
+(defn- kept-done! [k] (when-let [^java.util.HashSet s *kept-done*] (.add s k)))
+
+(defn- kept-callee!
+  "Whether the last name of the callee `f` is one (kept-name?): the whole callee is parenthesized then, `(a.op)(4)`, `(n::f)(4)`."
+  [f]
+  (when *kept-done*
+    (when-let [[_ e] (rng f)]
+      (let [i (dec (long (tok-at e)))]
+        (when (and (>= i 0) (tk i) (kept-name? i)) (kept-done! [(tok-off i) (tk i)]) true)))))
+
+(defn- kept-open!
+  "A gap when a kept name in `b` to `e` stands in no form that says so (a class's `T`, `#if 1`, `(7)`; a declarator's, an attribute's): its
+  text says it."
+  [b e]
+  (when (and *kept-done* b e (not *in-macro*))
+    (doseq [[o _ :as k] (:kept *toks*)
+            :when (and (<= (long b) (long o)) (< (long o) (long e)) (not (.contains ^java.util.HashSet *kept-done* k)) (kept-name? (tok-at o)))]
+      (gap :kept-name "a macro's name left a name by a directive"))))
+
 (defn- text-cut
   "The text from `b` to `e`, counted under `why`; one that holds an #if without its #endif, or the reverse, is cut, as the print has no
   conditional: without its conditional lines and the groups not taken, the parts between them that have a token the parser read or an active
@@ -293,12 +322,19 @@
                                                       (zero? d) -1 ; an #else or #endif of one before
                                                       (= "endif" (:verb c)) (dec d)
                                                       :else d))) 0 cs)))]
+    (when *kept-done* (doseq [[o _ :as k] (:kept *toks*) :when (and (<= b (long o)) (< (long o) e))] (kept-done! k)))
     (when *texts* (swap! *texts* update (if whole? (keyword why) (keyword (str kind "/conditional-cut"))) (fnil inc 0)))
     (if whole? (text-at b e)
-      (let [cuts (concat [[b b]] (map (fn [c] [(:off c) (:end c)]) cs) [[e e]])]
+      (let [cuts (concat [[b b]] (map (fn [c] [(:off c) (:end c)]) cs) [[e e]])
+            ;; the name before a cut line whose `(` stands after it, with its invocation: `(G)` (kept-name?)
+            closed (fn [^long x ^long y]
+                     (let [i (dec (tok-at y)) o (if (tk i) (tok-off i) -1)]
+                       (if (and (<= x o) (< o y) (< y e) (kept-name? i))
+                         (let [t ^String (text-at o y) n (count (str/trimr t))] (str (text-at x o) "(" (subs t 0 n) ")" (subs t n)))
+                         (text-at x y))))]
         (str/join "" (for [[[_ x] [y _]] (partition 2 1 cuts) :let [x (long x) y (long y)]
                            :when (and (< x y) (or (let [i (tok-at x)] (and (tk i) (< (tok-off i) y))) (seq (subseq *all-directives* >= x < y))))]
-                       (text-at x y)))))))
+                       (closed x y)))))))
 
 (def ^:dynamic *text-ends* "the end of each kept text, by the text itself (an IdentityHashMap)" nil)
 (defn- note-end! [f e] (when-let [^java.util.IdentityHashMap m *text-ends*] (.put m f e)) f)
@@ -413,7 +449,6 @@
   [n]
   (boolean (some #(= "<scratch space>" (get-in % [:range :begin :spellingLoc :file])) (tree-seq #(seq (:inner %)) :inner n))))
 
-(def ^:dynamic *in-macro* "true while a macro node's own AST is converted (CP41 (b)): its nodes are not macro texts again" false)
 
 (declare mk macro-form*)
 
@@ -621,6 +656,7 @@
   [f i]
   (let [j (inc (long i)) x (f j)]
     (cond (nil? x) j
+          (= "::" x) j ; (cpp-owed-1224: `operator ::T()`, a conversion to a qualified type)
           (#{"(" "["} x) (+ j 2)
           (#{"new" "delete"} x) (if (= "[" (f (inc j))) (+ j 3) (inc j))
           (= "co_await" x) (inc j)
@@ -990,9 +1026,12 @@
             (= c \newline) (recur (inc i) true)
             (Character/isWhitespace c) (recur (inc i) bol)
             (and bol (= c \#)) (recur (loop [j i] (cond (>= j e) j
-                                                       (and (= (.charAt s j) \newline) (not (and (pos? j) (= (.charAt s (dec j)) \\)))) j
+                                                       (and (= (.charAt s j) \newline) (not (lex/splice-ends? s j))) j
                                                        :else (recur (inc j)))) true)
-            (and (= c \/) (< (inc i) e) (= (.charAt s (inc i)) \/)) (recur (loop [j i] (if (or (>= j e) (= (.charAt s j) \newline)) j (recur (inc j)))) bol)
+            ;; (read-print-diff-5b-1224, S4: a line comment runs on past a splice, as the directive's line above)
+            (and (= c \/) (< (inc i) e) (= (.charAt s (inc i)) \/)) (recur (loop [j i] (cond (>= j e) j
+                                                                                             (and (= (.charAt s j) \newline) (not (lex/splice-ends? s j))) j
+                                                                                             :else (recur (inc j)))) bol)
             (and (= c \/) (< (inc i) e) (= (.charAt s (inc i)) \*)) (recur (let [k (.indexOf s "*/" (int (+ i 2)))] (if (neg? k) e (+ k 2))) false)
             :else (recur (inc i) false)))))))
 
@@ -1162,44 +1201,55 @@
   (let [j (loop [j i] (if (and (pos? j) (let [p (.charAt t (int (dec j)))] (or (Character/isLetterOrDigit p) (= p \_) (= p \.) (= p \')))) (recur (dec j)) j))]
     (and (< j i) (let [c (.charAt t (int j))] (or (Character/isDigit c) (and (= c \.) (< (inc j) i) (Character/isDigit (.charAt t (int (inc j))))))))))
 
-(defn- decomment
+(def ^:dynamic *modules*
+  "read-print-diff-5-1224: whether the main file is read with -fmodules-ts (arbace.repr.cpp.native's :modules, the lexer's
+  F-MODULES); false without it, and then the file has no module lines (module-lines, read-print-diff-5b-1224: g++'s rule); nil
+  when the reader does not say (the clang dump's read), the standard's rule: module lines, as with the flag."
+  nil)
+
+(defn decomment
   "A text with its comments as white space of their length (offsets in it are the text's), outside
   literals (an escaped character in a literal skipped): lambda-form's text, whose captures and the text between them and the
   body it reads (read-print-diff-1224, L5: `[] /**/ (int k) /**/ { ... }` is a lambda, as without the comments). A `'` inside a
   number is a digit separator (`1'000`), no literal's start, and a raw string runs to its delimiter (`R\"(\")\"`, raw-end).
   A literal not closed on its line ends at the line's end, as the lexer ends it (`#warning it's`; read-print-diff-3-1224,
-  a656's reading). `headers`: module-lines', an import's header-name (`import <a;b>`, `import <a/*b>`) masked, x's of its
+  a656's reading), a line splice (arbace.repr.c.lex's splice-at) being no line's end in it or in a line comment
+  (read-print-diff-4-1224, gap 4; read-print-diff-5-1224: white space between the backslash and the new-line as well).
+  `headers`: module-lines', an import's header-name (`import <a;b>`, `import <a/*b>`, `import \"a;b\"`) masked, x's of its
   length, outside comments and literals, so that neither its ; nor a /* in it is read (read-print-diff-3-1224: masked in the
-  text before, `import a; /* import < */ // >` masked the */ and the comment ran on); since read-print-diff-4-1224 a \"...\"
-  header-name too, block comments and splices before it white space, a splice elsewhere in that mode white space, and a line
-  comment run on past a splice before LF or CRLF."
+  text before, `import a; /* import < */ // >` masked the */ and the comment ran on); block comments before it white space
+  (read-print-diff-4-1224, gap 1). Since read-print-diff-5-1224 (a806's reading of read-print-diff-4-1224) the text is phase 2's
+  (module-lines reads the file with its splices taken out), and the `import` begins its line (after an `export`; `x = import < y`
+  is none: p6). (Without -fmodules-ts no header-name was read where it holds /* or //, read-print-diff-5-1224's p5; since
+  read-print-diff-5b-1224 such a file has no module lines at all, so the rule went.)"
   (^String [^String t] (decomment t false))
   (^String [^String t headers]
   (let [n (.length t) b (StringBuilder.)
         id-char? (fn [c] (or (Character/isLetterOrDigit (char c)) (= c \_)))
-        splice (fn ^long [^long i] (cond (.startsWith t "\\\n" (int i)) 2 (.startsWith t "\\\r\n" (int i)) 3 :else 0))
         header-at (fn [^long i]
-                    ;; after an `import` at i (a word of its own): [its header-name's opener, the closer] or nil, the white
-                    ;; space before the opener spaces, tabs, block comments (read-print-diff-4-1224, gap 1: `import /* c */
-                    ;; <a;b>;`) and splices (gap 3: `import \` + `<good>;`); its name <...> or "..." (gap 2: `import "a;b";`)
-                    (when (and headers (.startsWith t "import" (int i)) (or (zero? i) (not (id-char? (.charAt t (int (dec i)))))))
+                    ;; after an `import` at i (a word of its own at its line's beginning, an `export` before it alone, the
+                    ;; comments before it already white space in b): [its header-name's opener, the closer] or nil, the white
+                    ;; space before the opener spaces, tabs and block comments; its name <...> or "..."
+                    (when (and headers (.startsWith t "import" (int i)) (or (zero? i) (not (id-char? (.charAt t (int (dec i))))))
+                               (re-matches #"[ \t]*(?:export[ \t]+)?" (.substring b (inc (.lastIndexOf b "\n")))))
                       (let [j (loop [j (+ i 6)]
                                 (cond (>= j n) j
                                       (#{\space \tab} (.charAt t (int j))) (recur (inc j))
                                       (and (.startsWith t "/*" (int j)) (pos? (.indexOf t "*/" (int (+ j 2))))) (recur (+ (.indexOf t "*/" (int (+ j 2))) 2))
-                                      (pos? (long (splice j))) (recur (+ j (long (splice j))))
                                       :else j))
                             cl (when (< j n) (case (.charAt t (int j)) \< \> \" \" nil))]
                         (when cl
                           (let [z (loop [z (inc j)] (cond (>= z n) nil (= \newline (.charAt t (int z))) nil (= cl (.charAt t (int z))) z :else (recur (inc z))))]
-                            (when z [j z]))))))]
+                            (when z
+                              [j z]))))))]
     (loop [i 0 q nil]
       (if (>= i n)
         (str b)
         (let [c (.charAt t i) c2 (when (< (inc i) n) (.charAt t (inc i)))]
           (cond
             q (do (.append b c)
-                  (cond (and (= c \\) c2) (do (.append b c2) (recur (+ i 2) q))
+                  (cond (pos? (lex/splice-at t i)) (do (.append b (subs t (inc i) (+ i (lex/splice-at t i)))) (recur (+ i (lex/splice-at t i)) q))
+                        (and (= c \\) c2) (do (.append b c2) (recur (+ i 2) q))
                         (= c (char q)) (recur (inc i) nil)
                         (= c \newline) (recur (inc i) nil)
                         :else (recur (inc i) q)))
@@ -1209,11 +1259,10 @@
             (and (= c \') (digit-separator? t i)) (do (.append b c) (recur (inc i) nil))
             (= c \') (do (.append b c) (recur (inc i) c))
             (and (= c \/) (= c2 \*)) (let [e (.indexOf t "*/" (int (+ i 2))) e (if (neg? e) n (+ e 2))] (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
-            ;; (read-print-diff-4-1224, gap 4: a line comment runs on past a splice, before LF or CRLF, as GCC's phase 2 has it)
+            ;; (read-print-diff-4-1224, gap 4: a line comment runs on past a splice, as GCC's phase 2 has it)
             (and (= c \/) (= c2 \/)) (let [e (loop [e (.indexOf t "\n" (int i))]
                                                (cond (neg? e) n
-                                                     (or (= \\ (.charAt t (int (dec e)))) (and (= \return (.charAt t (int (dec e)))) (= \\ (.charAt t (int (- e 2))))))
-                                                     (recur (.indexOf t "\n" (int (inc e))))
+                                                     (lex/splice-ends? t e) (recur (.indexOf t "\n" (int (inc e))))
                                                      :else e))]
                                        (dotimes [_ (- e i)] (.append b \space)) (recur e nil))
             ;; `import`, the white space before the opener as spaces, the opener, x's, the closer
@@ -1221,8 +1270,6 @@
                             (.append b "import") (dotimes [_ (- (long o) (+ i 6))] (.append b \space))
                             (.append b (.charAt t (int o))) (dotimes [_ (- (long z) (inc (long o)))] (.append b \x)) (.append b (.charAt t (int z)))
                             (recur (inc (long z)) nil))
-            ;; (gap 3: a splice is no line's end)
-            (and headers (pos? (long (splice i)))) (do (dotimes [_ (splice i)] (.append b \space)) (recur (+ i (long (splice i))) nil))
             :else (do (.append b c) (recur (inc i) nil)))))))))
 
 (defn- conv-instance
@@ -1375,7 +1422,9 @@
                      (= (get-in sf [:range :end :offset]) (get-in (first (kids sf)) [:range :end :offset])))
               ;; an implicit conversion through a conversion function: the object as written
               (ex (first (kids sf)))
-              (callee-form (binding [*call-end* (when-not (macro-node? n) (second (rng n)))] (ex f)) (exs (args-of as)))))
+              (callee-form (let [x (binding [*call-end* (when-not (macro-node? n) (second (rng n)))] (ex f))]
+                             (if (and (kept-callee! f) (instance? arbace.lang.IObj x)) (vary-meta x assoc :c/paren true) x))
+                           (exs (args-of as)))))
           "CXXOperatorCallExpr"
           (let [op (operator-of n)
                 as (vec (args-of (rest (kids n))))
@@ -1660,7 +1709,7 @@
                       (apply list 'cpp/catch pv (compound-forms body)))))])
         "DeclStmt" (gap :decl "a declaration as a statement")
         (if (or (.endsWith k "Expr") (.endsWith k "Operator") (.endsWith k "Literal") (contains? transparent k))
-          [(expr-stmt (ex n))]
+          (let [x (ex n) [b e] (rng n)] (kept-open! b e) [(expr-stmt x)])
           [(text-form n k true)])))
       (catch arbace.lang.ExceptionInfo e
         (when (and *texts* (:cpp/gap (ex-data e))) (reset! *texts* t0)) ; the texts inside it are in its own
@@ -2985,6 +3034,7 @@
   "The forms `fs` of the declaration `n`, when its head says the same in the source and in the print (the accounting rule); else a gap."
   [n covered fs d0]
   (let [r (head-accounted n covered fs)]
+    (when (and *kept-done* (not (#{"NamespaceDecl" "LinkageSpecDecl" "ExportDecl"} (kind n)))) (let [b (decl-begin n) e (decl-end n)] (when (and b e) (kept-open! (tok-off b) (inc (tok-off (dec (long e))))))))
     (when-not (or covered *in-macro* (#{"NamespaceDecl" "LinkageSpecDecl" "ExportDecl"} (kind n))) (attrs-accounted n r d0))
     r))
 
@@ -3507,6 +3557,7 @@
           (loop [j (inc i)]
             (cond (>= j n) n
                   (= \newline (.charAt s j)) j
+                  (pos? (lex/splice-at s j)) (recur (+ j (lex/splice-at s j)))
                   (= \\ (.charAt s j)) (recur (+ j 2))
                   (= q (.charAt s j)) (inc j)
                   :else (recur (inc j))))))))
@@ -3516,7 +3567,7 @@
   ^long [^String s ^long i]
   (let [n (.length s)]
     (loop [j i] (cond (>= j n) j
-                      (and (= \\ (.charAt s j)) (< (inc j) n) (= \newline (.charAt s (inc j)))) (recur (+ j 2))
+                      (pos? (lex/splice-at s j)) (recur (+ j (lex/splice-at s j)))
                       (= \newline (.charAt s j)) j
                       :else (recur (inc j))))))
 
@@ -3544,8 +3595,7 @@
                                       (and (= \/ (.charAt s j)) (< (inc j) n) (= \* (.charAt s (inc j)))) (let [z (.indexOf s "*/" (int (+ j 2)))] (recur (if (neg? z) n (+ z 2))))
                                       (and (= \/ (.charAt s j)) (< (inc j) n) (= \/ (.charAt s (inc j)))) (recur (line-end s j))
                                       (or (= \" (.charAt s j)) (= \' (.charAt s j))) (recur (long (or (literal-end s j) (inc j))))
-                                      (and (= \\ (.charAt s j)) (< (inc j) n) (= \newline (.charAt s (inc j)))) (recur (+ j 2))
-                                      (and (= \\ (.charAt s j)) (< (+ j 2) n) (= \return (.charAt s (inc j))) (= \newline (.charAt s (+ j 2)))) (recur (+ j 3))
+                                      (pos? (lex/splice-at s j)) (recur (+ j (lex/splice-at s j)))
                                       (= \newline (.charAt s j)) j :else (recur (inc j))))
                   t (subs s i e)
                   verb (second (re-find #"^(?:#|%:)\s*([A-Za-z_]*)" t))
@@ -3565,10 +3615,46 @@
       (= v "pragma") (list 'c/pragma (str/trim (subs t (+ (.indexOf t "pragma") 6))))
       :else (list 'c/directive (utf8 t)))))
 
+(defn- phase-2
+  "read-print-diff-5-1224: the text `s` with its line splices taken out (arbace.repr.c.lex's splice-at, one rule with the
+  lexer's) and, for each of its offsets and its end, the offset in `s` (a long array), or [s nil] when it has none (the text
+  searched for one first, lex/splice-re: read-print-diff-5b-1224, a backslash elsewhere no reason to copy it)."
+  [^String s]
+  (if-not (.find (.matcher ^java.util.regex.Pattern lex/splice-re s))
+    [s nil]
+    (let [n (.length s) b (StringBuilder.) at (java.util.ArrayList.)]
+      (loop [i 0]
+        (when (< i n)
+          (let [k (lex/splice-at s i)]
+            (if (pos? k)
+              (recur (+ i k))
+              (do (.append b (.charAt s (int i))) (.add at i) (recur (inc i)))))))
+      (.add at n)
+      [(str b) (long-array at)])))
+
+(declare module-lines-2)
+
 (defn module-lines
   "CX9 (SPEC §15): the main file's module declarations and imports (`export module a.b:p;`, `module;`, `module :private;`,
   `export import a.b;`, `import :p;`, `import <h>;`), each a line of its own outside comments: [{:off :end :form}], placed
-  between the items as the directives are. One the forms do not spell is a text form."
+  between the items as the directives are. One the forms do not spell is a text form, the line's text the file's. The lines are
+  read in phase 2's text (read-print-diff-5-1224, a806's reading of read-print-diff-4-1224: `im\\` + `port <a;b>;` an import,
+  `import <a\\` + `;b>;` one of `<a;b>`, as g++ 15.2 -fmodules-ts reads them), their offsets the file's. Read-print-diff-5b-1224
+  (main's ruling on a806's S3: g++'s rule throughout): with *modules* false, a file read without -fmodules-ts, there are none, as
+  g++ 15.2 reads none (`import k;`, `module m;`, `import<int> x;` are declarations); true and nil (the clang dump's read, the
+  standard's rule) read them."
+  [^String s0]
+  (if (false? *modules*)
+    []
+    (let [[s ^longs at] (phase-2 s0)
+          o (fn ^long [^long k] (if at (aget at k) k))]
+      (mapv (fn [{:keys [off end form] :as l}]
+              (let [b (o off) e (inc (o (dec (long end))))]
+                (assoc l :off b :end e :form (if (= 'cpp/text (first form)) (list 'cpp/text (utf8 (subs s0 (int b) (int e)))) form))))
+            (module-lines-2 s)))))
+
+(defn- module-lines-2
+  "module-lines in phase 2's text `s`, its offsets and text forms that text's."
   [^String s]
   ;; a line whose ; a macro writes (`module :private SEMI`, pmp-6.C) is matched to its end and kept as a text form
   (let [;; (read-print-diff-1224: the lines found in the text with its comments as white space (decomment, header-names kept from it:
@@ -3594,18 +3680,18 @@
                v)
         in-cmt? (fn [o] (some (fn [[b e]] (and (<= (long b) (long o)) (< (long o) (long e)))) cmts))
         ;; review 196, finding 6: a line inside a conditional group (whether its group is taken is the preprocessor's, which
-        ;; the dump does not say for a line that is no directive) or continuing a directive is not read
+        ;; the dump does not say for a line that is no directive) is not read; one continuing a directive is none in phase 2's text,
+        ;; where it stands inside the directive's line
         conds (vec (keep (fn [d] (case (:verb d) ("if" "ifdef" "ifndef") [(:off d) 1] "endif" [(:off d) -1] nil)) (directive-lines s)))
-        in-cond? (fn [o] (pos? (long (reduce (fn [n [d k]] (if (< (long d) (long o)) (+ (long n) (long k)) n)) 0 conds))))
-        continued? (fn [o] (let [i (.lastIndexOf s "\n" (int (dec (long o))))] (and (pos? i) (= \\ (.charAt s (dec i))))))]
+        in-cond? (fn [o] (pos? (long (reduce (fn [n [d k]] (if (< (long d) (long o)) (+ (long n) (long k)) n)) 0 conds))))]
     (loop [out []]
       (if (.find m)
         (let [b (.start m 1) e (.end m 1) t (subs s b e)
               ex (boolean (.group m 2))
-              ;; a block comment on the line is white space (read-print-diff-1224, L5: `export /* c */ module /* c */ a;`), a
-              ;; splice nothing (read-print-diff-4-1224, gap 3: `import \` + `<good>;` is `import <good>;`)
+              ;; a block comment on the line is white space (read-print-diff-1224, L5: `export /* c */ module /* c */ a;`; the
+              ;; splices out before, read-print-diff-4-1224's gap 3 and -5's p2 to p4: `import \` + `<good>;` is `import <good>;`)
               body (str/trim (str/replace (subs t (+ (if ex (.length (.group m 2)) 0) (count (.group m 3))) (dec (count t)))
-                                          #"(?s)\"[^\"]*\"|<[^>]*>|/\*.*?\*/|\\\r?\n" #(cond (str/starts-with? % "/*") " " (str/starts-with? % "\\") "" :else %)))
+                                          #"(?s)\"[^\"]*\"|<[^>]*>|/\*.*?\*/" #(if (str/starts-with? % "/*") " " %)))
               id #"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*"
               f (if (= (.group m 3) "module")
                   (cond
@@ -3622,8 +3708,11 @@
               f (cond (nil? f) (list 'cpp/text (utf8 t))
                       ex (vary-meta f assoc :export true)
                       :else f)]
-          ;; (a line that begins inside a block comment, `export /* c` + `d */ import baz;`, is none, as before the comments were blanked)
-          (recur (if (or (in-cmt? b) (let [ls (inc (.lastIndexOf s "\n" (int (dec b))))] (some (fn [[cb ce]] (and (< (long cb) ls) (< ls (long ce)))) cmts)) (in-cond? b) (continued? b)) out (conj out {:off b :end e :form f :module true}))))
+          ;; (read-print-diff-5b-1224, a806's L4: a line that begins inside a block comment is one when nothing but comments and
+          ;; white space stands before its keyword since the last new-line outside a comment, GCC's first token of a line:
+          ;; `/* c` + ` */ import <a;b>;` with -fmodules-ts is g++'s and clang's import of `a;b`; decomment's text, its comments
+          ;; white space and their new-lines too, makes the regex's line that line. Before, such a line was none.)
+          (recur (if (or (in-cmt? b) (in-cond? b)) out (conj out {:off b :end e :form f :module true}))))
         out))))
 
 (def ^:dynamic *pragma-ops*
@@ -3698,6 +3787,7 @@
                                      :let [m (re-find #"^#\s*line\s+(\d[\d']*)" (:text d))] :when m]
                                  [(:end d) (Long/parseLong (str/replace (second m) "'" ""))]))]
       (binding [*text-ends* (java.util.IdentityHashMap.)
+                *kept-done* (when (seq (:kept *toks*)) (java.util.HashSet.))
                 *head-scans* (HashMap.)
                 *module-lines* (filter :module *directives*)
                 *all-directives* (into (sorted-map) (map (juxt :off identity) (remove :module *directives*)))

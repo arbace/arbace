@@ -1,0 +1,1 @@
+template <class T> struct A { template <class U> void f(U); void g(); int h(int); template <T t> void j(); }; class C { template <class U> friend int A<U>::h(int U); }; int main() { } // error: declaration of 'U' shadows template parameter

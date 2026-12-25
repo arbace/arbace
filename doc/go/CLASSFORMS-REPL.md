@@ -107,13 +107,16 @@ node trees as on the JVM.
   static, private or super call of an interpreted method calls it directly, the arguments
   evaluated typed into the callee's frame; a virtual or interface call looks the receiver's class
   up (`klassOf`, inline-cached) and its vtable by name and descriptor, else calls by reflection
-  (a method of the world on any object, or inherited from `Object`). Calls of the world's classes
+  (a method of the world on any object, or inherited from `Object`). A call resolved to a package-private method has its package
+  (`CF$CallV.pkg`, set by `CF$Rt.setPackage`, which the builder looks up by name: a host's runtime may have none), and the
+  receiver's class gives the last override from that package, or below a public or protected one of it (`CF$Klass.overrider`;
+  JVMS 5.4.5, java-interp-private-1225). Calls of the world's classes
   are reflective (`java.lang.reflect.Method.invoke` over jrt's member tables), resolved once,
   when the node is built.
 - **Classes** are `CF$Klass`: the interpreted superclass (else the world's), interfaces, the
   instance field layout (the superclass's fields first, then its own, then `this$0` and the
   captured values `val$x` of inner, local and anonymous classes, stored before the constructor
-  runs), static fields, the methods it declares, its vtable (inherited, interface defaults, its
+  runs; a field the source names is found by its descriptor too, so that these hide none of a superclass's), static fields, the methods it declares, its vtable (inherited, interface defaults, its
   own), constructors, the static initializer, run on first use as JLS 12.4.2 says (superclass
   first; a failed one is `ExceptionInInitializerError`, then `NoClassDefFoundError`).
 - **Lambdas and method references** are objects of a class per site (named as the JVM names its

@@ -5,12 +5,23 @@
   offset 0, a non-POD base's tail padding reused) and the Itanium mangling of names (§5.1: nested names, the
   substitutions S_ S0_ ..., the special members' C1 C2 D0 D1 D2, operators, local statics). Written from the ABI's text
   (itanium-cxx-abi.github.io/cxx-abi/abi.html) and checked against clang 23's output on the samples; no code ported."
-  (:refer-clojure :exclude [class? fn?])
+  (:refer-clojure :exclude [class? ex-info fn?])
   (:require [arbace.string :as str]))
+
+;; cpp-light-throw-1224: a refusal is control flow here: a substitution, an overload's trial, a constant evaluation throw and catch hundreds
+;; of them. arbace.core/ex-info maps each stack trace to its elements only to drop its own frame, some 3 ms in the interpreter; this one
+;; leaves the trace as it was captured, mapped when somebody prints it.
+;; It may go once a seed has the runtime's cure (exinfo-lazy-1224).
+(defn ex-info
+  "arbace.core/ex-info, its own frame left in the stack trace."
+  ([msg data] (arbace.lang.ExceptionInfo. msg data))
+  ([msg data cause] (arbace.lang.ExceptionInfo. msg data cause)))
 
 (set! *warn-on-reflection* true)
 
-(defn fail [cls & msg] (when-let [s (System/getenv "CPP_FAIL_STACK")] (when (str/includes? (apply str msg) s) (.printStackTrace (Exception. ^String (apply str msg))))) (throw (ex-info (str "codegen: " (apply str msg)) {:codegen/refused cls})))
+(def ^:dynamic *fail-note* nil) ; cpp-headers-8-1224: (fn [message] text-or-nil), the code generator's: what a refusal's message says after it
+
+(defn fail [cls & msg0] (let [msg (if-let [n (when *fail-note* (*fail-note* (apply str msg0)))] [(apply str msg0) n] msg0)] (when-let [s (System/getenv "CPP_FAIL_STACK")] (when (str/includes? (apply str msg) s) (.printStackTrace (Exception. ^String (apply str msg))))) (throw (ex-info (str "codegen: " (apply str msg)) {:codegen/refused cls}))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Types: {:k :b :n :int}, {:k :ptr :to T}, {:k :ref :to T}, {:k :rref :to T}, {:k :arr :n N :of T},
@@ -87,18 +98,56 @@
 ;; instantiation).
 (def cx-lazy-hook (atom nil))
 (def ^:dynamic *peek* false)
-(def ^:dynamic *unstable* nil) ; an atom set when a judgement looks at a class not finished yet (sema's remembered keeps no such answer)
+(def ^:dynamic *unstable* nil) ; an atom where a judgement's looks at classes not finished yet are noted (sema's remembered): true in the
+;; checker, in the code generator {id look-state}, the first look at each (cpp-slow-1225)
+;; cpp-late-init-1224 (the code generator): function bodies and initializers are analyzed after the file's declarations; *point* is the
+;; position of the one under way, and a class whose definition ends after it (:done-at) is only declared there, [basic.types.general]/5,
+;; or, begun before it (:begun-at), being defined: a static member's initializer in the class, `static inline int b = a + 1;`, incomplete too
+;; but with its bases and members.
+;; nil: no position, a template's instance, whose point of instantiation is the end of the file too.
+(def ^:dynamic *point* nil)
+(defn- only-declared
+  "The record of the class `c` at the point of evaluation, before its definition or within it."
+  [c]
+  (if (<= (long (:begun-at c)) (long *point*))
+    (dissoc c :complete :finished)
+    (assoc (select-keys c [:id :name :path :outer :union :header :mname :abi-tags :mangle-path-after :internal])
+           :fields [] :bases [] :scope (assoc (:scope c) :names (java.util.HashMap.)))))
+(defn- later?
+  "Whether the definition of the class `c` ends after the point of evaluation."
+  [c]
+  (let [p *point*] (boolean (and p (:done-at c) (<= (long p) (long (:done-at c)))))))
+(defn being-defined?
+  "Whether the point of evaluation lies within the definition of the class `c`."
+  [c]
+  (let [p *point*] (boolean (and p (:done-at c) (<= (long (:begun-at c)) (long p) (long (:done-at c)))))))
 (defn- cls* [id]
   (let [c (get @*classes* id)]
     (if (and (:cx-lazy c) (not *peek*))
       (if-let [h @cx-lazy-hook] (do (h id) (get @*classes* id)) c)
       c)))
+(defn look-state
+  "cpp-slow-1225: what an answer that looked at the class `id`, not finished yet, depends on: its record, which every member declared changes
+  (step!), and whether the point of evaluation is before its definition's end, or within it."
+  [id]
+  (let [c (get @*classes* id)] [c (later? c) (being-defined? c)]))
+(defn same-state? [[a la ba] [b lb bb]] (and (identical? a b) (= la lb) (= ba bb)))
+(defn look!
+  "Notes in the judgement under way the look at the class `id`, not finished yet."
+  [id]
+  (when-let [u *unstable*]
+    (let [v @u]
+      (cond (nil? v) nil (map? v) (when-not (contains? v id) (swap! u assoc id (look-state id))) :else (reset! u true)))))
+(defn step!
+  "cpp-slow-1225: a member, or a friend, is declared in the class `id`: an answer that depended on it, unfinished, is asked again."
+  [id]
+  (let [c (get @*classes* id)] (when (and c (not (:finished c))) (swap! *classes* assoc id (update c :steps (fnil inc 0))))))
 (defn cls
   "The class `id`. A look at one not finished yet, from anywhere, marks the judgement under way, *unstable*: its answer may change with
   the class's definition (cpp-atom-memo-1224)."
   [id]
-  (let [c (cls* id)]
-    (when (and c (not (:finished c))) (when-let [u *unstable*] (reset! u true)))
+  (let [c0 (cls* id) c (if (later? c0) (only-declared c0) c0)]
+    (when (and c (not (:finished c))) (look! id))
     c))
 (defn cls-peek [id] (get @*classes* id))
 (defn cls-of [t] (cls (:id (unq t))))
@@ -116,6 +165,51 @@
 
 (declare layout)
 
+(def ^:dynamic *complete-at*
+  "cpp-static-assert-1224: while sema evaluates a static_assert, its place: a class not defined, or defined after it (:cx-def-b), is
+  incomplete there and has no size. The analysis reaches a static_assert once every declaration is read."
+  nil)
+
+(def ^:dynamic *unfinished*
+  "cpp-static-assert-1224: the ids of the classes a member static_assert sema evaluates is within: each is incomplete there,
+  [class.mem.general]/7 with [basic.types.general]/5, a class template's specialization too."
+  #{})
+
+(def ^:dynamic *in-layout*
+  "cpp-static-assert-1224: true while a class is laid out: a member's size asked then is no use of the member's class of its own (:sized, a
+  class template's specialization with a false static_assert, sema's late-sasserts!)."
+  false)
+
+(defn of-template?
+  "Whether the class `id` is a class template's specialization or a member class of one."
+  [id]
+  (loop [c (cls id) k 0]
+    (cond (or (nil? c) (> k 64)) false
+          (:tmpl c) true
+          :else (let [s (loop [s (:outer c)] (if (= :tparams (:kind s)) (recur (:parent s)) s))] (if (= :class (:kind s)) (recur (cls (:cls s)) (inc k)) false)))))
+
+(defn implicit-inst?
+  "Whether the class `id` is made by an implicit instantiation: a specialization of the primary template or of a partial one, or a member
+  class of such a one; an explicit specialization is none (cx2-assert-1225)."
+  [id]
+  (loop [c (cls id) k 0]
+    (cond (or (nil? c) (> k 64)) false
+          (:tmpl c) (boolean (or (:from-primary c) (:from-partial c)))
+          :else (let [s (loop [s (:outer c)] (if (= :tparams (:kind s)) (recur (:parent s)) s))] (if (= :class (:kind s)) (recur (cls (:cls s)) (inc k)) false)))))
+
+(defn needed!
+  "The definition of the class `id` is needed: :sized, read of one of a template (of-template?)."
+  [id]
+  (when-not *in-layout* (let [c (cls id)] (when (and c (not (:sized c))) (update-cls! id assoc :sized true)))))
+
+(defn- incomplete-at?
+  "Whether the class `id` is incomplete at *complete-at*: one of *unfinished*, or of the main file and of no template."
+  [id]
+  (or (contains? *unfinished* id)
+      (let [c (cls id)]
+        (and c (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)) (not (:defining c))
+             (or (not (:complete c)) (and (:cx-def-b c) (> (long (:cx-def-b c)) (long *complete-at*))))))))
+
 (defn size-align
   "[size align] of a complete object type."
   [t]
@@ -126,7 +220,10 @@
     ;; (cpp-rt-own4: a VLA, the code generator's sema's vla-local, has no size the layout knows: sizeof of one refused)
     :arr (if (:vla t) (fail :type "the size of a variable-length array") (let [[s a] (size-align (:of t))] [(* (long s) (long (or (:n t) 0))) a]))
     ;; (sizes-1224: a class template's specialization whose alignment no class has, judged where its size is asked, sema's *align-late*)
-    :class (let [_ (when-let [e (:layout-refusal (cls (:id t)))] (throw e)) l (layout (:id t))] [(:size l) (:align l)])
+    :class (let [_ (when-let [e (:layout-refusal (cls (:id t)))] (throw e))
+                 _ (when (and *complete-at* (incomplete-at? (:id t))) (fail :incomplete "invalid use of incomplete type '" (:name (cls (:id t))) "'"))
+                 _ (needed! (:id t))
+                 l (layout (:id t))] [(:size l) (:align l)])
     :fn [1 1]
     :mptr (if (= :fn (:k (:to t))) [16 8] [8 8])
     ;; GNU's complex types (cpp-s3): {T, T}, the element's alignment (the psABI's complex T, §3.1.2)
@@ -314,7 +411,7 @@
   (or (:layout (cls id))
       ;; (cpp-s6: a class whose size in bits passes a long, template/array32.C's char a[SIZE_MAX / 2]: a refusal, not the
       ;; arithmetic's crash; GCC's limit is PTRDIFF_MAX bytes, the layout's 2^63 bits)
-      (try (layout* id)
+      (try (binding [*in-layout* true] (layout* id))
            (catch ArithmeticException _ (fail :type "the class " (:name (cls id)) " is too large for its layout")))))
 
 (defn- layout*
@@ -322,6 +419,8 @@
   (do
       ;; (cpp-rt-own4: a specialization named lazily, template.ae's lazy-instance!, never instantiated: no layout, so no code
       ;; written from a class not defined)
+      ;; (cpp-late-init-1224: a class defined later in the file has none: a header's, whose sizeof is asked without a check, had recursed)
+      (when (later? (cls-peek id)) (fail :incomplete "the layout of " (:name (cls-peek id)) ", which is defined after this place"))
       (when (:lazy-inst (cls id)) (fail :type "the layout of " (:name (cls id)) ", a specialization only named (never instantiated)"))
       ;; (cpp-silent-1224: GNU's ms_struct with bit-fields, the Microsoft layout not modelled: refused by name, not laid out as GCC's own)
       (when (and (:ms-struct (cls id)) (some :bits (:fields (cls id))))
@@ -496,7 +595,7 @@
           (update-cls! id dissoc :layout))
         l)))
 
-(defn field-offset ^long [id ^long i] (long (nth (:fields (layout id)) i)))
+(defn field-offset ^long [id ^long i] (needed! id) (long (nth (:fields (layout id)) i)))
 
 (defn base-path
   "The way from class `from` to its base `to`: [steps offset vbase] -- the [class-id base-index] steps, and the offset of
@@ -617,26 +716,31 @@
   purposes: ios_base's `enum { _S_local_word_size = 8 }` as a template argument, std::__exchange<int, ios_base::Ut_>;
   before, an empty source name, 0."
   ^String [path id]
-  (let [unnamed (fn [m] (for [[i x] m :when (and (nil? (:name x)) (nil? (:mname x)) (not (:lambda x)) (not (:dollar-key x))
+  (let [in-fn (= :local (ffirst path)) ; (cpp-list-elision-1224: in a function one with a typedef's name counts too, as g++ and clang++ do)
+        unnamed (fn [m] (for [[i x] m :when (and (or (nil? (:name x)) (and in-fn (:typedef-named x))) (nil? (:mname x)) (not (:lambda x)) (not (:dollar-key x))
                                                  (= (vec (:path x)) (vec path)) (< (long i) (long id)))] i))
         k (+ (count (unnamed @*classes*)) (count (unnamed @*enums*)))]
     (str "Ut" (if (zero? k) "" (dec k)) "_")))
 
 (declare bare-params)
 
+(declare template-prefix template-args)
 (defn- part-name ^String [p]
   (case (first p)
     :ns (source-name (second p))
     :anon "12_GLOBAL__N_1"
+    ;; (cpp-closure-names-1224: Itanium §5.1.8's <closure-prefix>, the variable or member whose initializer a closure stands in: `2v5M`; a
+    ;; variable template's specialization's with its arguments, `2vtIiEM`, as clang; g++ 15 leaves that M out)
+    :of (let [{:keys [name tid args]} (second p)] (str (if tid (str (template-prefix "" tid name) (template-args args)) (source-name name)) "M"))
     ;; (cpp-rt-own2: a closure's Ul <parameters> E [n] _ mangled in the enclosing name's substitutions, its parameters' types
     ;; candidates as any (clang's mangleLambda): text_encoding.cc's __charset_alias_match's `[](char, bool&)`,
     ;; ...ENKUlcRbE_clEcS4_, the call operator's bool& the closure name's S4_; a fresh table had written clEcRb)
-    :cls (let [c (cls (second p))] (or (when-let [[ps k] (and *subs* (:ul c))] (str "Ul" (bare-params ps false) "E" (if (zero? (long k)) "" (dec (long k))) "_"))
+    :cls (let [c (cls (second p))] (or (when-let [[ps k va] (and *subs* (:ul c))] (str "Ul" (bare-params ps va) "E" (if (zero? (long k)) "" (dec (long k))) "_"))
                                        (:mname c) (when (:dollar-key c) (dollar-name! c))
                                        (if (and (nil? (:name c)) (not (:lambda c))) (unnamed-type-name (:path c) (second p)) (source-name (:name c)))))
     :enum (let [e (enm (second p))] (if (nil? (:name e)) (unnamed-type-name (:path e) (second p)) (source-name (:name e))))))
 
-(declare mangle-type* template-args mangle-var template-arg decl-name)
+(declare mangle-type* template-args mangle-var template-arg decl-name mangle-dt-expr)
 (def fn-of "cpp-diff-3-1223: an atom, sema's fnd, a function's entry by its id." (atom nil))
 (def var-of "cpp-diff-3-1223: an atom, sema's var*, a variable's entry by its id, for an address in a template argument's object." (atom nil))
 (defn mangle-object
@@ -750,18 +854,38 @@
 (declare local-encoding)
 (defn- local-enc ^String [x] (if (string? x) x (local-encoding x)))
 
+(defn- discriminator
+  "Itanium §5.1.6's <discriminator> of a local entity, the `d`th before it of its name in its function (nil or 0: the first, none)."
+  ^String [d]
+  (let [d (long (or d 0))] (cond (zero? d) "" (< d 11) (str "_" (dec d)) :else (str "__" (dec d) "_"))))
+
+(defn- local-darg
+  "Itanium §5.1.6's `d [<number>] _` of an entity in the default argument of a function's parameter, the `d`th from the last; else empty."
+  ^String [[_ _ d]]
+  (if d (str "d" (if (zero? (long d)) "" (dec (long d))) "_") ""))
+
+(defn- local-disc
+  "The discriminator's number, :ldisc, of the class or enumeration that the path `r` within a function begins with."
+  [r]
+  (let [[k id] (first r)] (case k :cls (:ldisc (cls-peek id)) :enum (:ldisc (enm id)) nil)))
+
 (defn- mangle-named
   "A class or enumeration type's name: a source name at the global scope, else N prefix E; a substitution candidate."
   ^String [t]
   (let [parts (path-of-type t)
-        k [:prefix parts]
+        ;; (cpp-this-param-1224: a local class's without its function, as encoding* and mangle-prefix note it, clang's one declaration: a closure
+        ;; that its own operator() takes, `f(f, 1)`, ...ENKUlOT_iE_clIRS1_EEDaS0_i; before, the closure written out again)
+        k [:prefix (if (= :local (ffirst parts)) (vec (rest parts)) parts)]
         i (.indexOf ^java.util.List @*subs* k)]
     (cond
       (not (neg? i)) (seq-id i)
       ;; a local class: Z encoding E name ([local-name], §5.1.6)
       (= :local (ffirst parts)) (let [r (vec (rest parts))
-                                      s (str "Z" (local-enc (second (first parts))) "E" (if (= 1 (count r)) (part-name (first r)) (str "N" (mangle-prefix r) "E")))]
-                                  (swap! *subs* conj k) s)
+                                      s (str "Z" (local-enc (second (first parts))) "E" (local-darg (first parts)) (if (= 1 (count r)) (part-name (first r)) (str "N" (mangle-prefix r) "E"))
+                                             ;; (cpp-list-elision-1224: the second of a name in a function: `Z1fvE1Q_0`)
+                                             (discriminator (local-disc r)))]
+                                  ;; (of a class in a local class mangle-prefix noted it)
+                                  (when (= 1 (count r)) (swap! *subs* conj k)) s)
       ;; at the global scope or ::std (St, no N ... E): mangle-prefix writes a template specialization's arguments
       (= 1 (count parts)) (mangle-prefix parts)
       (and (= 2 (count parts)) (= [:ns "std"] (first parts))) (mangle-prefix parts)
@@ -855,6 +979,8 @@
                 (str (if left? "fl" "fr") c (mangle-expr p))))
       ;; (cpp-diff-6-1224: a call of a function with arguments of no dependent type, cl L <mangled-name> E <expression>* E)
       :call (str "clL" (decl-name {:decl [:fn (:fn x)]}) "E" (apply str (map mangle-expr (:args x))) "E")
+      ;; (cpp-owed-2-1225: any other dependent expression, template.ae's dependent-arg, a dependent decltype's operand's data)
+      :expr (mangle-dt-expr (:dt x))
       "sizeof" (str "st" (mangle-type* (:type x)))
       "alignof" (str "at" (mangle-type* (:type x)))
       ;; (cpp-s13: sizeof...(P) of a template parameter pack P, Itanium 5.1.6's sZ <template-param>; <bits/stl_iterator_base_funcs.h>'s
@@ -872,6 +998,12 @@
        (source-name (:n x))
        (when (:targs x) (str "I" (apply str (map template-arg (:targs x))) "E"))))
 
+(def ^:dynamic *dt-in-params*
+  "cpp-headers-7-1224: true while a function template's parameters are mangled: a function parameter named in a parameter's
+  dependent decltype is fL0p <cv> <index> _ there (Itanium 5.1.6, the parameter one level out: clang's mangleFunctionParam,
+  its nesting depth 1 outside the result type; g++ 15.2's `PDTfrplfL0p_E` of `decltype((t + ...)) *p`), fp_ in the return type."
+  false)
+
 (defn- mangle-dt-expr
   "The <expression> of a dependent decltype (sema's dt-ir data; Itanium 5.1.6, as clang's mangleExpression writes it):
   calls cl ... E, function parameters fp_ (fpK_, fp0_ ...), this fpT, members dt/pt (an implicit this dtdefpT, as gcc
@@ -879,13 +1011,16 @@
   ^String [x]
   (case (:x x)
     :fail (fail :mangle "a dependent decltype's " (:what x))
-    :fp (str "fp" (when (:v x) "V") (when (:c x) "K") (when (pos? (long (:i x))) (dec (long (:i x)))) "_")
+    :fp (str (if *dt-in-params* "fL0p" "fp") (when (:v x) "V") (when (:c x) "K") (when (pos? (long (:i x))) (dec (long (:i x)))) "_")
     :tpv (template-param (:i x))
     ;; (a namespace-scope or static member variable: L <mangled-name> E, clang's mangleDeclRefExpr, `_Z` before a global's plain name)
-    :var (let [m (mangle-var (:v x))] (str "L" (if (str/starts-with? m "_Z") m (str "_Z" (source-name m))) "E"))
+    ;; (cpp-owed-2-1225: its place in the substitutions of the name around it, `DTplfp_L_ZNS_1eEE` within a namespace's function, as both compilers)
+    :var (let [v (:v x) m (or (when-not (:asm-label v) (decl-name {:decl [:var (:id v)]})) (mangle-var v))]
+           (str "L" (if (str/starts-with? m "_Z") m (str "_Z" (source-name m))) "E"))
     :sz (str "sZ" (template-param (:i x)))
     :raw (:s x)
     :name (dt-unresolved x)
+    :fnl (str "L" (decl-name {:decl [:fn (:fn x)]}) "E") ; (a function found at the definition, sema's dt-resolved-callee: cpp-owed-2-1225)
     :call (str "cl" (mangle-dt-expr (:f x)) (apply str (map mangle-dt-expr (:args x))) "E")
     :mem (str (if (:implicit x) "dtdefpT" (str (if (:arrow x) "pt" "dt") (mangle-dt-expr (:base x)))) (dt-unresolved x))
     :op (str (:code x) (apply str (map mangle-dt-expr (:args x))))
@@ -1135,8 +1270,8 @@
 (defn- bare-params ^String [ps va]
   (if (and (empty? ps) (not va)) "v" (str (apply str (map mangle-type* ps)) (when va "z"))))
 
-(defn mangle-params "A parameter list's mangling (v when empty), its own substitutions." ^String [ps]
-  (binding [*subs* (atom [])] (bare-params ps false)))
+(defn mangle-params "A parameter list's mangling (v when empty; `va`: with an ellipsis), its own substitutions." ^String [ps & [va]]
+  (binding [*subs* (atom [])] (bare-params ps va)))
 
 (declare unqualified-name*)
 
@@ -1215,7 +1350,8 @@
           ;; a literal operator: li <source-name> (Itanium §5.1.3)
           (when-let [[_ sfx] (re-matches #"\"\"\s*([A-Za-z_][A-Za-z0-9_]*)" op)] (str "li" (source-name sfx)))
           (fail :mangle "operator " op))
-      (source-name (:name f)))))
+      ;; (cpp-right-1225: L of an internal name in a namespace too, `_ZStL10to_integer...`; none before an operator's)
+      (str (when (:internal-l f) "L") (source-name (:name f))))))
 
 (defn- q-param
   "A template parameter of depth `depth` in a constraint ([temp.param]; ItaniumMangle.cpp's mangleTemplateParameter:
@@ -1249,7 +1385,16 @@
   {name [depth index kind]} of the parameters that scope binds; the old texts' rules for the rest.)"
   ^String [q]
   (let [n (:node q) pidx (:pidx q) depth (long (or (:depth q) 0)) types (:types q) pnames (:pnames q)]
-  (letfn [(ty [^String a]
+  (letfn [(fparam [nm]
+            ;; (cpp-tzdb: a function parameter, fp_ for the first, fp <n-2> _ for the nth: clang's mangleFunctionParam)
+            (let [i (long (get (:fparams q) nm))] (if (zero? i) "fp_" (str "fp" (dec i) "_"))))
+          (names-pack? [x]
+            ;; (cpp-headers-7-1224: whether the operand names one of :packs unexpanded, as written: not inside an expansion or a sizeof...)
+            (boolean (some #(and (map? %) (#{"DeclRefExpr" "UnresolvedLookupExpr"} (:kind %)) (empty? (:qualifier %))
+                                 (contains? (:packs q) (get-in % [:referencedDecl :name])))
+                           (tree-seq #(and (coll? %) (not (and (map? %) (#{"PackExpansionExpr" "SizeOfPackExpr"} (:kind %)))))
+                                     #(if (map? %) (vals %) (seq %)) x))))
+          (ty [^String a]
             ;; a type as written in a constraint: the template's parameters, builtins, pointers, references, cv
             (let [a (str/trim a)]
               (cond
@@ -1308,11 +1453,24 @@
               "PackExpansionExpr" (str "sp" (ex (first (:inner n))))
               ;; (cpp-tzdb: a unary fold, clang's fl/fr <operator> <pattern>: tuple's `requires (is_default_constructible_v<_Elements>
               ;; && ...)`, Qfraa26is_default_constructible_vIT_E)
+              ;; (cpp-headers-7-1224: a binary fold, fR of the pack on the left and fL on the right, both operands as written, clang's
+              ;; isRightFold: `requires { (x + ... + k); }`, rqXfRplfp0_fp_E; the pack by `q`'s :packs, the template's and the function's)
               "CXXFoldExpr" (let [{:keys [op l r]} (:_fold n)
                                   oc (or (expr-op-codes op) (fail :mangle "a fold's operator " op))]
                               (cond (and l (nil? r)) (str "fr" oc (ex l))
                                     (and r (nil? l)) (str "fl" oc (ex r))
+                                    (names-pack? l) (str "fR" oc (ex l) (ex r))
+                                    (names-pack? r) (str "fL" oc (ex l) (ex r))
                                     :else (fail :mangle "a binary fold in a constraint")))
+              ;; (cpp-headers-7-1224: sizeof... of a pack, sZ <template-param> or <function-param>, clang's SizeOfPackExpr:
+              ;; `requires (sizeof...(x) > 1)`, QgtsZfp_Li1E)
+              ;; (the template parameter written as mangleTemplateParameter writes it, no substitution candidate: q1's sZT_ after DpT_)
+              "SizeOfPackExpr" (let [nm (:name n)
+                                     raw (fn [^long d ^long i] (str "T" (when (pos? d) (str "L" (dec d) "_")) (when (pos? i) (dec i)) "_"))]
+                                 (str "sZ" (cond (contains? (:fparams q) nm) (fparam nm)
+                                                 (get pnames nm) (let [[d i] (get pnames nm)] (raw d i))
+                                                 (get pidx nm) (raw depth (get pidx nm))
+                                                 :else (fail :mangle "sizeof... of " nm))))
               "BinaryOperator" (str (or (expr-op-codes (:opcode n)) (fail :mangle "operator " (:opcode n))) (ex (first (:inner n))) (ex (second (:inner n))))
               "UnaryOperator" (str (case (:opcode n) "!" "nt" "-" "ng" "~" "co" (fail :mangle "operator " (:opcode n))) (ex (first (:inner n))))
               "CallExpr" (str "cl" (apply str (map ex (:inner n))) "E")
@@ -1341,9 +1499,8 @@
                                                                  (:qualifier n)))
                                             "E" (source-name nm) targs)
                   (and (get pnames nm) (nil? targs)) (let [[d i] (get pnames nm)] (q-param d i))
-                  ;; (cpp-tzdb: a function parameter, fp_ for the first, fp <n-2> _ for the nth: clang's mangleFunctionParam)
-                  (and (nil? targs) (contains? (:fparams q) nm))
-                  (let [i (long (get (:fparams q) nm))] (if (zero? i) "fp_" (str "fp" (dec i) "_")))
+                  ;; (cpp-tzdb: a function parameter, fparam's)
+                  (and (nil? targs) (contains? (:fparams q) nm)) (fparam nm)
                   (get pidx nm) (q-param depth (get pidx nm))
                   ;; (cpp-tzdb: a static data member of the enclosing class template, template.ae's constraint-q :members:
                   ;; L _Z <its name in the pattern> E, clang's mangleDeclRefExpr of a resolved declaration)
@@ -1362,6 +1519,8 @@
   (^String [f] (mangle-fn f nil))
   (^String [f variant]
    (cond
+     ;; (cpp-words-2-1224: the symbol an asm label or weakref gives it, arbace.cpp.sema/link-name)
+     (:asm-label f) (:asm-label f)
      (= :c (:linkage f)) (:name f)
      (and (= "main" (:name f)) (empty? (:path f)) (not (:cls f))) "main"
      :else (with-redef :name #(binding [*subs* (atom []) *mangle-id* (:id f)] (str "_Z" (encoding* f variant)))))))
@@ -1372,7 +1531,7 @@
   ^String [f variant]
   (cond
      ;; a member of a local class (a closure's operator()): Z encoding E, then the name as if at namespace scope
-     (= :local (ffirst (:path f))) (str "Z" (local-enc (second (first (:path f)))) "E" (encoding* (assoc f :path (vec (rest (:path f)))) variant))
+     (= :local (ffirst (:path f))) (str "Z" (local-enc (second (first (:path f)))) "E" (local-darg (first (:path f))) (encoding* (assoc f :path (vec (rest (:path f))) :ldisc (local-disc (rest (:path f)))) variant))
      :else
        (let [path (vec (:path f))
              ;; (cpp-rt-own3: a member of a class defined by a qualified name over its declaration in an inline namespace, its
@@ -1408,15 +1567,16 @@
                             "E"))
                        (str out (unqualified-name f variant))))
              enc (cond
-                   (empty? path) (str (when (:internal-l f) "L") (uname ""))
+                   (empty? path) (uname "")
                    (and (= [[:ns "std"]] path) (not (:cq f)) (not (:vq f))) (uname "St")
                    :else (let [pre (mangle-prefix path)]
-                           (str "N" (if (:xobj f) "H" (str (when (:vq f) "V") (when (:cq f) "K") (case (:refq f) "&" "R" "&&" "O" nil))) (uname pre) "E")))
+                           (str "N" (if (or (:xobj f) (:xobj-static f)) "H" (str (when (:vq f) "V") (when (:cq f) "K") (case (:refq f) "&" "R" "&&" "O" nil))) (uname pre) "E")))
              sig (if ti (:tsig ti) (:ty f))]
-         (str enc
+         (str enc (discriminator (:ldisc f)) ; (a member of a local class: `_ZZ1fvEN1Q1gE_0v`)
               (when (and ti (not (#{:ctor :dtor :conv} (:kind f)))) (mangle-type* (:ret sig)))
               ;; (an explicit object parameter first among the parameters, cpp-s3)
-              (bare-params (if (:xobj f) (into [(:xobj f)] (:ps sig)) (:ps sig)) (:va sig))
+              ;; (cpp-headers-7-1224: a parameter's dependent decltype naming a parameter, fL0p_, mangle-dt-expr's)
+              (binding [*dt-in-params* true] (bare-params (if (:xobj f) (into [(:xobj f)] (:ps sig)) (:ps sig)) (:va sig)))
               ;; (cpp-rt-own3, DECISION cpp-rt-own2-2 (a): a trailing requires-clause after the parameters, clang 23's Q <expression>
               ;; of a template's (sema's :tq of its :tinst) or of a templated member function's (:tq): basic_string's
               ;; `basic_string() requires is_default_constructible_v<_Alloc>`, ...C2EvQ26is_default_constructible_vIT1_E; one this does
@@ -1431,7 +1591,7 @@
 (defn mangle-var
   "A variable's mangled name at namespace or class scope (a global in the global namespace keeps its name; static: L)."
   ^String [v]
-  (with-redef :name #(mangle-var* v)))
+  (if-let [l (:asm-label v)] l (with-redef :name #(mangle-var* v))))
 
 (defn- mangle-var*
   ^String [v]
@@ -1441,17 +1601,18 @@
     (cond
       ;; a variable template's specialization: its name with the template arguments
       ti (binding [*subs* (if *keep-subs* *subs* (atom [])) *keep-subs* false]
-           (if (empty? path)
-             (str "_Z" (template-prefix "" (:tid ti) (:name v)) (template-args (:args ti)))
-             (str "_ZN" (template-prefix (mangle-prefix path) (:tid ti) (:name v)) (template-args (:args ti)) "E")))
+           ;; (cpp-right-1225: ::std::x<...> is an unscoped name too, St x I...E, no nested one)
+           (if (or (empty? path) (= [[:ns "std"]] path))
+             (str "_Z" (template-prefix (str (when (seq path) "St") (when (:static-l v) "L")) (:tid ti) (:name v)) (template-args (:args ti)))
+             (str "_ZN" (template-prefix (str (mangle-prefix path) (when (:static-l v) "L")) (:tid ti) (:name v)) (template-args (:args ti)) "E")))
       (= :c (:linkage v)) (:name v)
       (and (empty? path) (not (:internal-l v))) (:name v)
       :else (binding [*subs* (if *keep-subs* *subs* (atom [])) *keep-subs* false]
               (cond
                 (empty? path) (str "_ZL" (source-name (:name v)))
                 ;; ::std::x: an unscoped name, St x (§5.1.2)
-                (= [[:ns "std"]] path) (str "_ZSt" (source-name (:name v)))
-                :else (str "_ZN" (mangle-prefix path) (source-name (:name v)) "E")))))))
+                (= [[:ns "std"]] path) (str "_ZSt" (when (:internal-l v) "L") (source-name (:name v)))
+                :else (str "_ZN" (mangle-prefix path) (when (:internal-l v) "L") (source-name (:name v)) "E")))))))
 
 (defn local-encoding
   "A function's encoding as a local name's prefix: its mangled name without _Z (main's: 4main), in the current
@@ -1469,7 +1630,7 @@
   ^String [f ^String nm ^long disc]
   (with-redef :name
     #(let [enc (binding [*subs* (atom [])] (local-encoding f))]
-       (str "_ZZ" enc "E" (source-name nm) (cond (zero? disc) "" (< disc 11) (str "_" (dec disc)) :else (str "__" (dec disc) "_"))))))
+       (str "_ZZ" enc "E" (source-name nm) (discriminator disc)))))
 
 (defn mangle-type-name
   "The mangling of a class type alone (for _ZTV, _ZTI, _ZTS)."
@@ -1551,8 +1712,14 @@
       ;; (a GNU complex member: its two parts, cpp-s3)
       (= :complex (:k t))
       (let [et (:of t)] (classify-into! acc et off) (classify-into! acc et (+ off (size-of et))))
-      ;; (a GNU vector member: the psABI's __m64/__m128 classes are not modelled, n-cpp-eval)
-      (= :vec (:k t)) (fail :type "a GNU vector type passed by value in a class")
+      ;; (c-va-align-cx-1224: a GNU vector as clang's X86_64ABIInfo::classify has it and gcc passes it: of up to four bytes INTEGER, of
+      ;; eight SSE but one double's, MEMORY, of sixteen SSE and SSEUP; a longer one is in a class of more than two eightbytes)
+      (= :vec (:k t))
+      (let [e (quot off 8) n (long (size-of t))]
+        (cond (<= n 4) (mark! acc e :integer (- (+ off n) (* 8 e)))
+              (and (= n 8) (not (and (= 1 (long (:n t))) (= :double (bn (unq (:of t))))))) (mark! acc e :sse 8)
+              (= n 16) (do (mark! acc e :sse 8) (mark! acc (inc e) :sseup 8))
+              :else (do (mark! acc 0 :memory 8) (mark! acc 1 :memory 8))))
       ;; (a32a3ed's review, g7/i128: a 128-bit integer member is INTEGER in both its eightbytes, the psABI's __int128; it had marked
       ;; the first alone, the class passed as one i64 and its upper half lost, between two objects of ours too)
       (and (= 16 (size-of t)) (integral? t))
@@ -1616,11 +1783,12 @@
   "cpp-abi-2-1224: how a GNU complex value of type `t` passes (`ret?`: is returned) by the SysV psABI (§3.2.3): its parts as a
   class of two members of its element type has them -- _Complex float one SSE eightbyte, _Complex double two -- but
   _Complex long double, COMPLEX_X87, in memory as an argument and in %st0 and %st1 as a result, [[:x87 16] [:x87 16]]; one
-  of more than 16 bytes (_Complex __float128) in memory. Before, an array of bytes, its parts in integer registers."
+  of more than 16 bytes (_Complex __float128) in memory. Before, an array of bytes, its parts in integer registers. And of a GNU
+  vector (c-va-align-cx-1224), by its class in classify-into!."
   [t ret?]
   (let [t (unq t) sz (size-of t)]
     (cond
-      (= :x87 (fp-format (bn (unq (:of t))))) (if ret? [[:x87 16] [:x87 16]] :memory)
+      (and (= :complex (:k t)) (= :x87 (fp-format (bn (unq (:of t)))))) (if ret? [[:x87 16] [:x87 16]] :memory)
       (> sz 16) :memory
       :else (let [acc (atom [:none :none 0 0])]
               (classify-into! acc t 0)

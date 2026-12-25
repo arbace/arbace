@@ -1,0 +1,1 @@
+template <class T> struct A { struct B { char c[3]; }; typedef char C; template <class U> int g(U); }; template <class B> template <class C> int A<B>::g(C) { return sizeof(B) + sizeof(C); } int main() { return A<double>().g(1L) - 11; } // clang++ 23 takes it and g++ 15.2 refuses it ("no declaration matches"): judged by clang++ (main's runs)

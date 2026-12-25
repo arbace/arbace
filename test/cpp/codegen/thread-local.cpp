@@ -1,0 +1,7 @@
+// cpp-thread-local-1224: a thread's own objects are destroyed at its end, on each of two threads
+extern "C" int printf(const char*,...);extern "C" int pthread_create(unsigned long*,const void*,void*(*)(void*),void*);extern "C" int pthread_join(unsigned long,void**);
+struct F{int k;~F(){printf("~F%d ",k);}};struct D{int k;D(int k):k(k){printf("D%d ",k);}~D(){printf("~D%d ",k);}};struct C{int k;constexpr C(int k):k(k){}~C(){printf("~C%d ",k);}};struct T{int k;T(int k):k(k){if(k<0)throw k;}~T(){printf("~T%d ",k);}};
+F&f(){thread_local F v;return v;}D&d(int n){thread_local D v(n);return v;}int&i(int n){thread_local int v=n*2;return v;}int c(){thread_local int n;return ++n;}inline D&in(int n){static thread_local D v(n);return v;}template<class X>X&t(int n){thread_local X a[2]={n,n+1};return a[1];}T&th(int n){thread_local T v(n);return v;}const C&cc(){thread_local const C v(9);return v;}int&rr(int&x){thread_local int&r=x;return r;}
+thread_local F gf;thread_local D gd(40);thread_local C gc(41);static int g1,g2;
+void*run(void*p){int n=*(int*)p;f().k=n;d(n+1);d(n+2).k+=100;i(n)++;c();c();in(n+3);t<D>(n+4);try{th(-n);}catch(int e){printf("c%d ",e);}th(n+6);cc();gf.k=n+7;gd.k+=n;gc.k+=n;rr(n==10?g1:g2)=n;printf("| %d %d %d | ",i(0),c(),rr(g1));return 0;}
+int main(){int a=10,b=20;unsigned long h;pthread_create(&h,0,run,&a);pthread_join(h,0);printf("\n");pthread_create(&h,0,run,&b);pthread_join(h,0);printf("\n");int m=30;run(&m);printf("main\n");}
