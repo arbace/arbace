@@ -3701,6 +3701,11 @@
 (defn- dv! [b] (when *dv* (reset! *dv* (boolean b))))
 (defn- dv [] (boolean (some-> *dv* deref)))
 
+(defn- written-regions
+  "The type T of a body as it is written where it writes a lifetime, else nil (rust-let-types-1225)" [t]
+  (let [w (binding [c/*object-unwritten* [:re-erased]] (erase (c/lower-ty t)))]   ; (body-ty's objects have a region of their own, a written one's too)
+    (when (some #(or (= [:re-static] %) (and (c/region? %) (some string? %))) (tree-seq coll? seq w)) w)))
+
 (declare check-coroutine)
 (defn- check-closure [e expected]
   (if (:coroutine e) (check-coroutine e expected)
@@ -3715,6 +3720,12 @@
         ;; are), which erasure keeps: std's Context::with `|cx: &Context| -> R { .. }`, `for<'a> extern "rust-call"
         ;; fn((&'a Context,)) -> R` in its type. With one, the expected signature binds them, as before)
         binder (atom 0)
+        ;; (rust-closure-regions-1225: the deduced signature, whose binder's regions an annotated parameter's type leaves out)
+        _ (when (and ins *extra* *refuse-calls*) (note! e :closure-ins {:ins (vec ins) :out out :fnptr (= :fnptr (first (shallow expected)))}))
+        ;; (and its written types that write a lifetime, by the locals that have them in its body)
+        _ (when (and *extra* *refuse-calls*)
+            (when-let [ws (seq (for [[l t] (cons [0 (:output e)] (map-indexed (fn [i p] [(+ 2 (long i)) (:ty p)]) (:params e))) :when (and t (not= :infer (:kind t))) :let [w (written-regions t)] :when w] [l w]))]
+              (note! e :closure-decl (into {} ws))))
         ptys (vec (map-indexed (fn [i p] (if (and (:ty p) (not= :infer (:kind (:ty p))))
                                            (if ins
                                              (body-ty (:ty p))
@@ -4609,9 +4620,7 @@
                ;; RF10: the let's user type annotation, `Ty(T)` canonicalized before any unification
                _ (when (and decl *extra*) (note! s :user-ty-text (canonical-user-ty-of decl)))
                ;; (rust-let-types-1225: and the type itself where it writes a lifetime, for the lifetimes' check)
-               _ (when (and decl *extra* *refuse-calls*)
-                   (let [w (binding [c/*object-unwritten* [:re-erased]] (erase (c/lower-ty (:ty s))))]   ; (body-ty's objects have a region of their own, a written one's too)
-                     (when (some #(or (= [:re-static] %) (and (c/region? %) (some string? %))) (tree-seq coll? seq w)) (note! s :decl-ty w))))
+               _ (when-let [w (when (and decl *extra* *refuse-calls*) (written-regions (:ty s)))] (note! s :decl-ty w))
                ;; check_decl_initializer: the initializer coerced to the local's type (a fresh variable without a type
                ;; annotation, which a block initializer takes as its coercion target)
                t (if-let [init (:init s)]
@@ -5043,6 +5052,8 @@
                                             [id (cond-> x
                                                   (:ty x) (update :ty rt)
                                                   (:decl-ty x) (update :decl-ty deep-normalize)
+                                                  (:closure-decl x) (update :closure-decl (fn [m] (into {} (for [[l t] m] [l (deep-normalize t)]))))
+                                                  (:closure-ins x) (update :closure-ins (fn [{:keys [ins out] :as m}] (assoc m :ins (mapv deep-normalize ins) :out (some-> out deep-normalize))))
                                                   ;; (queue 600g: a Deref's mutability, deref-mut!'s third element, kept; queue 600h:
                                                   ;; and a Borrow's two-phase mark, the adjustment's metadata)
                                                   (:adj x) (update :adj (fn [as] (mapv (fn [[k t & more :as a]] (with-meta (into [k (rt t)] more) (meta a))) as)))
