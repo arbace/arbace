@@ -1170,8 +1170,14 @@ A constant object's initializer is evaluated with class objects assigned by thei
 that a table of functions made by a constexpr function is a constant, std::visit's among them (`constexpr-function-table.cpp`, `hdr-visit.cpp`). An implicit copy or move of
 a class whose subobjects have operators of their own runs them (`constexpr-implicit-copies.cpp`).
 A judgement kept for the next question -- a concept's satisfaction, a partial specialization's constraints, a conversion through a
-constructor or conversion template -- is final: one about a class not finished yet is given and asked again, and a template's own signature
-that does not analyze is no failure of whoever asks first (`asked-early.cpp`, `hdr-iterator-concepts.cpp` and its questions reversed).
+constructor or conversion template -- is final, and a template's own signature that does not analyze is no failure of whoever asks first
+(`asked-early.cpp`, `hdr-iterator-concepts.cpp` and its questions reversed). One that looked at a class not finished yet does not outlive
+the class's completion (cpp-slow-1225): the checker gives it and asks again; the code generator keeps it with every unfinished class it
+looked at, each with its record and with whether the point of evaluation stands before the class, within it or after it. A member or a
+friend declared and the completion each make another record, and an answer holds only while every record and place is the same. An answer
+that looked at a specialization only named is not kept: its template's definition further on does not change its record. Before,
+`std::span`'s iterator, which names a member class never defined, had 8984 questions evaluated 3274 times for 309 answers
+(test/cpp/selftest/constraint-atoms-count.sh counts them).
 `CPP_NO_MEMO=1` keeps none, the control: the forms are the same with and without. `sizeof` and `alignof` of a class not defined yet are
 ill-formed, a substitution's failure.
 An array declared without a bound has the one its completing declaration, its definition outside the class template or its explicit
