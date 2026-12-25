@@ -783,7 +783,7 @@ make program DIR=...
 ```
 DIR/
   program.edn     {:main hello.core}         a Clojure program: the namespace whose -main runs
-                  {:main-class hello.Main}   a Java forms program: the class whose static main runs
+                  {:main-class hello.Main}   a Java forms program: the class whose main runs
                   {}, or no file             a Go program (go/ alone)
                   :name "hello"              the executable's name (default: DIR's name)
                   :module, :go               a Go program's go.mod lines (the build's program.edn)
@@ -822,9 +822,10 @@ DIR/
   The sample `prune` of `test/programs/` shows it.
 
 - **The entry.** `:main NS` runs `NS/-main` with the command line (the program's main package puts
-  `-m NS` before it: j2g's `--entry-arg`); `:main-class CLASS` calls `CLASS.main(String[])` directly,
-  as `java CLASS` does (j2g's `--entry`, which makes it a root). Neither starts rlwrap: the command
-  line is the program's own. Without either, `go/` must hold a main package and `src/` and `java/`
+  `-m NS` before it: j2g's `--entry-arg`); `:main-class CLASS` starts CLASS as `java CLASS` does (j2g's `--entry`, which roots
+  what it calls): its `main(String[])`, else its `main()`, static or on an instance the constructor without parameters makes, its
+  own or inherited; a class the launcher refuses gives a program that prints the launcher's text and exits 1 (doc/go/J2G-SPEC.md
+  §10.6). Neither starts rlwrap: the command line is the program's own. Without either, `go/` must hold a main package and `src/` and `java/`
   must be absent: the program is `bin/build-go DIR`'s.
 - **Clojure.** Every namespace of `src/` (a file whose line begins `(ns`) is required on the shipped
   build's executable (the runtime's namespaces from their compiled loaders; the program's sources
