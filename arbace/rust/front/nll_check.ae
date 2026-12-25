@@ -2,7 +2,7 @@
   "rust-regions-1224: the judge of arbace.rust.front.nll, loan by loan. Each program's loans (where each is issued, and the points of its region)
   against rustc's own, and which of a function's own regions outlive which by its signature, recorded from the pinned rustc's -Zdump-mir=nll (test/rust/front/nll/NAME.loans; made again by --rustc, the oracle tier).
   A loan LONGER than rustc's could refuse a right program: one is a failure. A shorter one is what the check does not know yet, by name in
-  known.txt, `NAME BODY bwN`: another, or one named there that is as rustc's now, is a failure too. Then each of nll/faults, a rule left out, must
+  known.txt, `NAME BODY bwN` (a closure whose own line is not all there, `NAME BODY own`): another, or one named there that is as rustc's now, is a failure too. Then each of nll/faults, a rule left out, must
   change a loan or an answer of these programs.
 
     STD-DIR RECORD-DIR FILE.rs..   a line a program, a line a fault, the count; exit 1 on a failure
@@ -29,10 +29,14 @@
           :let [ls (str/split-lines (slurp f)) sig (first (remove #(or (str/blank? %) (str/starts-with? % "//") (str/starts-with? % "|")) ls))
                 nm (or (second (re-find #"^fn (.*?)\((?:_1: |\) ->)" sig)) (second (re-find #"^(?:const|static mut|static) ((?:<impl at [^>]*>|.)*?): " sig)))
                 regions (into {} (keep #(let [[_ r v] (re-find #"^\| ('\?\d+) \| U\d+ \| (\{.*\})" %)] (when r [r (str/replace (str/replace v #"(, )?'\?\d+" "") "{, " "{")])) ls))
-                ;; a function's own regions, but for the last, the body's; a closure's are its function's
-                own (when (and (str/starts-with? (str sig) "fn ") (not (str/includes? nm "{")))
-                      (let [m (into (sorted-map) (keep #(when-let [[_ r l] (re-find #"^\| '\?(\d+) \| Local \| \[(.*)\]" %)] [(parse-long r) (map parse-long (re-seq #"\d+" l))]) ls)) m (dissoc m (last (keys m)))]
-                        (str "own " (count m) (str/join "" (for [[r l] m x (sort l) :when (and (not= x r) (or (zero? (long x)) (contains? m x)))] (str " " r ">" x))))))]
+                ;; a function's own regions, but for the last, the body's; a closure's, `own OUTER+OWN`, those that are not its own first, and what
+                ;; its body asks of them, `asks A>B ..` (one within another closure has that one's too: left out)
+                closure? (= 1 (count (re-seq #"\{closure#" (str nm))))
+                own (when (and (str/starts-with? (str sig) "fn ") (or closure? (not (str/includes? nm "{"))))
+                      (let [m (into (sorted-map) (keep #(when-let [[_ r _ l] (re-find (if closure? #"^\| '\?(\d+) \| (Local|External) \| \[(.*)\]" #"^\| '\?(\d+) \| (Local) \| \[(.*)\]") %)] [(parse-long r) (map parse-long (re-seq #"\d+" l))]) ls)) m (dissoc m (last (keys m)))
+                            outer (count (filter #(re-find #"^\| '\?\d+ \| External" %) ls))
+                            asks (when closure? (sort (distinct (keep #(when-let [[_ a b] (re-find #"^\| where (.*): '\?(\d+)" %)] (str " " (nll/part-text (str/replace a "'?" "")) ">" b)) ls))))]
+                        (str "own " (if closure? (str outer "+" (- (count m) outer)) (count m)) (str/join "" (for [[r l] m x (sort l) :when (and (not= x r) (or (zero? (long x)) (contains? m x)))] (str " " r ">" x))) (when closure? (str " asks" (str/join "" asks))))))]
           :when nm]
       [(str/replace nm #"<impl at \S*/" "<impl at ")
        (into (if own [own] []) (map-indexed (fn [i [bb j r]] (str "bw" i " bb" bb "[" j "] " (get regions r)))
@@ -57,21 +61,32 @@
                                 [key b] (tc/with-solver (if (map? (:def b)) (:def b) (collect/def-of (:def b))) #(second (last (passes/stages b "SimplifyCfg-promote-consts"))))
                                 :when (not (or (:promoted b) (:error b)))]
                             [(str/replace (str/replace (str key) #"<impl at \S*/" "<impl at ") #">\{\d+\}" ">") b]))]
-          (let [ask (fn [fault [key b]] (binding [tc/*fault* fault] [key (tc/with-solver (if (map? (:def b)) (:def b) (collect/def-of (:def b))) #(vector (into (if-let [o (nll/own b)] [o] []) (nll/loans b)) (nll/check b)))]))
-                right (binding [nll/*decls* (atom {})] (into {} (map #(ask nil %)) bodies))]
+          (let [ask (fn [fault [key b]] (binding [tc/*fault* fault] [key (tc/with-solver (if (map? (:def b)) (:def b) (collect/def-of (:def b))) #(let [e (nll/check b)] (vector (into (if-let [o (nll/own b)] [o] []) (nll/loans b)) e)))]))
+                ;; (a closure before the body it is made in, whose loans its body's answer changes)
+                told (fn [f] (binding [nll/*decls* (atom {})] (nll/telling (map second bodies) (fn [order] (f (map #(nth bodies %) order))))))
+                right (told (fn [bs] (into {} (map #(ask nil %)) bs)))]
             (doseq [fault (sort (keys nll/faults)) :when (not (contains? @seen fault))]
-              (binding [nll/*decls* (atom {})]
+              (told (fn [bs]
                 (some (fn [body]
                         (let [[key [ls e]] (ask fault body) [ls0 e0] (get right key)]
                           (when (or (not= ls ls0) (not= (code e) (code e0)))
                             (swap! seen assoc fault (str (name-of f) " " key " " (if (= (code e) (code e0)) "another loan" (str (or (code e0) "taken") " -> " (or (code e) "taken"))))))))
-                      bodies)))
+                      bs))))
             right))))))
+
+(defn- all-of
+  "What an `own` line says, [REGIONS PAIRS], the pairs of a closure's asks among them and those that follow (rustc leaves some of them out, and so do we)"
+  [l]
+  (let [[h & ps] (remove #{"asks"} (rest (str/split l #" "))) ps (set (map #(str/split % #">") ps)) rs (set (cons "0" (mapcat identity ps)))]
+    [h (if-not (str/includes? l " asks") ps
+         (loop [m (into ps (for [r rs] ["0" r]))] (let [m2 (into m (for [[a b] m [c d] m :when (and (= b c) (not= a d))] [a d]))] (if (= m m2) m (recur m2)))))]))
 
 (defn- against "Our loans of a body against rustc's: [[bwN :longer|:shorter|:missing] ..]" [ours theirs]
   (let [own? #(str/starts-with? % "own ") [o] (filter own? ours) [t] (filter own? theirs) ours (remove own? ours) theirs (remove own? theirs)
         at (fn [l] (second (str/split l #" " 3))) by (into {} (map (juxt at identity)) ours)]
-    (concat (when (and t (not= o t)) [["own" (if o (if (set/subset? (set (rest (rest (str/split t #" ")))) (set (rest (rest (str/split o #" "))))) :more-known :less-known) :missing)]])
+    (concat (when (and t (not= (some-> o all-of) (all-of t)))
+              [["own" (cond (nil? o) :missing (str/includes? t " asks") (cond (not= (first (all-of o)) (first (all-of t))) :other-regions (set/subset? (peek (all-of o)) (peek (all-of t))) :less-asked :else :more-asked)
+                            (set/subset? (peek (all-of t)) (peek (all-of o))) :more-known :else :less-known)]])   ; (a closure's: more asked, less asked)
             (for [[i t] (map-indexed vector theirs) :let [o (get by (at t))] :when (not= (some-> o (str/split #" " 3) last) (last (str/split t #" " 3)))]
               [(str "bw" i) (cond (nil? o) :missing (set/subset? (points (last (str/split o #" " 3))) (points (last (str/split t #" " 3)))) :shorter :else :longer)])
             (for [o ours :when (not-any? #(= (at o) (at %)) theirs)] [(at o) :longer]))))
@@ -138,7 +153,7 @@
                                 named (fn [b] (filter #(str/ends-with? % (str "::" b)) (keys by)))
                                 ours (into by (for [b (keys theirs) :when (not (contains? by b)) :let [ks (named b)] :when (= 1 (count ks))] [b (get by (first ks))]))
                                 ds (vec (for [[b ls] (sort theirs) [w what] (if (contains? ours b) (against (first (get ours b)) ls) [["body" :missing]])] [(str n " " b " " w) what]))
-                                bad (remove (fn [[w what]] (and (not (#{:longer :less-known} what)) (contains? known w))) ds)]
+                                bad (remove (fn [[w what]] (and (not (#{:longer :less-known :more-asked} what)) (contains? known w))) ds)]
                             (println (str "   " (if (seq bad) "FAIL" "ok  ") " nll " n ": " (- (long (reduce + (map count (vals theirs)))) (count ds)) " of " (reduce + (map count (vals theirs)))
                                           " loans and signatures as rustc's, " (count (keep (comp second val) ours)) " of " (count ours) " bodies refused"))
                             (doseq [[w what] (take 12 bad)] (println (str "        " (name what) ": " w)))
