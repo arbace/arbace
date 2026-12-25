@@ -8430,7 +8430,7 @@ the left operand itself; it now looks at the operand's right end too (`cast-edge
 ### 15.29 Refusals of ordinary programs, and one wrong answer (c-ordinary-1224)
 
 80 small programs as people write them (a hash table, a tokenizer, SHA-1, a JSON printer, ...), gcc 15.2.0's answers beside c2r's at
-058ad3813b: 73 translated and equal, 7 refused by name. Three of the seven are cured:
+058ad3813b: 73 translated and equal, 7 refused by name. Two of the seven are cured:
 
 - **The arm that is never evaluated.** musl's `isnan`, `isinf`, `isfinite`, `isnormal`, `signbit` and `fpclassify` choose by `sizeof (x)`, and
   the last arm calls a `long double` function. So every program that asked `isnan` of a double was refused c2r-wide, for `__fpclassifyl`.
@@ -8438,17 +8438,16 @@ the left operand itself; it now looks at the operand's right end too (`cast-edge
   C to Go leaves out a constant condition's (`const-branch`). Any other constant condition is printed with both arms, as before; so is
   one whose dropped arm holds a label. A long double's own `isnan` is still refused. Fixture c2r-dead-arm.c, control `dead-arm`.
 - **C23's `nullptr`** had no type (not yet). It is a void pointer's null. Fixture c2r-nullptr.c, control `nullptr`.
-- **A complex value to or from a C function** (`cabs (z)`), of double or float parts. 818-D2 refused all, their classes "no struct's in
-  every case"; of these two the psABI (§3.2.3) says that they are passed as the structure of their two parts, and AAPCS64 says it
-  too. That structure is c2r's type of them, so the call is printed as any other. *Built as recommended, not ruled.* Long double parts,
-  integer parts and a complex value through `...` are refused as before. Fixture c2r-complex-lib.c, control `cplx-call`.
 
 **The wrong answer.** `long double (*g) (long double) = sqrtl; g (16)` was translated and answered garbage: only the call by name was
 refused, and the pointer's type passes a long double's bits as a `u128`. The address of a C function of long double (or of any value a
 call by name refuses) is now refused c2r-wide. Fixture c2r-ldouble-refusals.c's `pointed`, control `wide-address`.
 
 The others are the limits stated above, met by plain programs: `setjmp`; a matrix parameter `double a[n][m]` and `int (*t)[n + 1]`
-(c2r-vla); `printf ("%Lf", x)` (c2r-wide).
+(c2r-vla); `printf ("%Lf", x)` and `cabs (z)` (c2r-wide). The last was tried here. A complex value of double or float parts is passed as
+the structure of its two parts (the psABI §3.2.3), c2r's own type of it, and rustc's build of such a program is gcc's equal; but
+c2r's route, Arbace's Rust front linked with ci's musl, faulted on it, its extern ABI being SysV's where ci passes the structure (§15.12's
+817's M6). So it waits for that ABI and stays refused.
 
 ## 16. CR6: the binary encoding and keys per unit
 
