@@ -786,12 +786,21 @@
           (when (and (seq more) (contains? (get resolve/crate-deps (resolve/crate-root)) f))
             (when-let [p (std-path-def names)] [:ext p])))))))
 
+(def ^:dynamic *fault* "A fault planted for a control (RF_FAULTS): rf-len-default, a length's <T as Tr>::N the trait's default" nil)
+
+(defn- no-prelude? "Whether #![no_implicit_prelude] stands on the crate, on MODULE or on a module around it" [module]
+  (let [on? (fn [as] (some #(= "no_implicit_prelude" (or (:unparsed %) (:parsed %))) as))]
+    (and (nil? resolve/*crate-path*) (not= *fault* "rf-implicit-prelude")
+         (or (on? *crate-attrs*) (some #(on? (:attrs (:node %))) (take-while some? (iterate #(some-> (:parent %) def-of) (def-of module))))))))
+
 (defn lookup-name
   "An unresolved name in a module (an expansion's path, whose resolution the oracle's data omits): the module's items,
   its imports and glob imports, then (USE-PRELUDE) the edition's prelude"
   [nm module use-prelude]
   (let [d (def-of module)
-        k [nm module]]
+        k [nm module]
+        ;; (rust-leads-1225: no prelude under #![no_implicit_prelude], the module's or one's around it: `Option` there was std's)
+        bare? (no-prelude? module) use-prelude (and use-prelude (not bare?))]
     (when-not (contains? *looking* k)
      (binding [*looking* (conj *looking* k)]
     (or (some (fn [x] (when (and (= module (:parent x)) (#{[:type nm] [:value nm]} (:data x)) (not (str/starts-with? (str (:kind x)) "Ctor"))) [:local (:id x)])) @*defs*)
@@ -814,7 +823,7 @@
                             :local (walk-written m [nm])
                             nil))))
               (let [prelude? (fn [u] (some #(= "PreludeImport" (:parsed %)) (:attrs u)))]
-                (concat (remove prelude? (:uses d)) (filter prelude? (:uses d)))))
+                (concat (remove prelude? (:uses d)) (when-not bare? (filter prelude? (:uses d))))))
         (when (#{"std" "core" "alloc"} nm) [:ext nm])
         ;; a function body's items, then its module's names
         (when-not (or (:module d) (= :crate (first (:data d)))) (when-let [m (module-parent module)] (lookup-name nm m false)))
@@ -992,7 +1001,6 @@
 ;; rustc's const evaluation gives them; gated on the backtrace crates by 572 (core-check's binding), ungated by queue 581
 ;; (572-1 (a))
 (def ^:dynamic *int-bitops* true)
-(def ^:dynamic *fault* "A fault planted for a control (RF_FAULTS): rf-len-default, a length's <T as Tr>::N the trait's default" nil)
 (def ^:dynamic *any-self* false)   ; rust-diff-1223: a control's fault (RF_FAULTS, rf-self-const): `Self::N` any inherent impl's constant N
 
 ;; queue 600c (C6, core): a byte string literal's length, through a path to the crate's constant (fmt::num's DIG_TAB), or nil
@@ -2973,8 +2981,8 @@
 (defn impl-header [id] (or (get @*impl-cache* id) (let [h (impl-header* id)] (swap! *impl-cache* assoc id h) h)))
 
 (defn- input-regions
-  "The lifetime positions of a signature's inputs, in order (a fn pointer's and a trait object's own binders, and an
-  object lifetime default, are not among them; nor the regions of a `Self` written in them: round 52, the path `Self` has
+  "The lifetimes that a signature's input names or leaves out, in order, each once (resolve_fn_params' distinct; a fn pointer's, Fn sugar's and a
+  trait object's own binders, and an object lifetime default, are not among them; nor the regions of a `Self` written in them: round 52, the path `Self` has
   no lifetime of its own in resolve's elision candidates, though the impl's self type may be a reference, `impl Pattern
   for &'b String`: lower-ty gives a `Self` the very object *self-ty* is)"
   [x]
@@ -2982,12 +2990,17 @@
     (letfn [(walk [x] (cond (and (some? st) (identical? x st)) nil
                             (region? x) (.add acc x)
                             (and (vector? x) (= :fnptr (first x))) nil
-                            (and (vector? x) (= :dyn (first x))) nil
+                            ;; (`Box<dyn Ga<'_>>`, `Box<dyn Tr + 'a>`: an object's arguments and its bound, but its binder's and 'static)
+                            (and (vector? x) (= :dyn (first x)))
+                            (let [{[tr as] :principal ps :projections} (second x)]
+                              (doseq [y (concat (when-not (and (string? tr) (str/starts-with? tr "core::ops::function::")) [as (map #(nth % 2) ps)]) [(peek x)])
+                                      z (filter region? (tree-seq coll? seq y)) :when (and (not (#{:re-static :re-erased} (first z))) (or (= 2 (count z)) (= :re-early (first z)) (= :anon (nth z 2))))]
+                                (walk z)))
                             (vector? x) (doseq [y x] (walk y))
                             (map? x) (doseq [y (vals x)] (walk y))
                             :else nil))]
       (walk x))
-    (vec acc)))
+    (vec (distinct acc))))
 
 (defn written-self "Whether a function's first parameter is a `self` with its type written out" [f]
   (and (nil? (:self f)) (let [p (:pat (first (:params f)))] (and (= :binding (:kind p)) (= "self" (str (:name p)))))))
@@ -3008,7 +3021,8 @@
               ;; receiver's, else the inputs' one lifetime position's
               ;; round 52: a by-value `self` (its type the implicit Self) has no elision candidates (resolve_fn_params:
               ;; find_lifetime_for_self empty), though Self may stand for a reference (`impl Pattern for &'b String`)
-              rs (input-regions (if (#{:imm :mut} (:self f)) (vec (rest inputs)) inputs))
+              ;; (one input alone has lifetimes, and it one: `(x: &'a T, y: &'a T) -> &U` is E0106)
+              per (remove empty? (map input-regions (if (#{:imm :mut} (:self f)) (rest inputs) inputs))) rs (when (= 1 (count per)) (first per))
               fixed (cond (and (#{:ref-imm :ref-mut} (:self f)) (= :ref (first (first inputs)))) (second (first inputs))
                           ;; (a receiver's type written out, `self: &Self`, `self: Pin<&mut Self>`: the lifetime of its one reference to Self,
                           ;; find_lifetime_for_self)
@@ -3063,6 +3077,32 @@
                           (map? x) (into {} (for [[k v] x] [k (f v)]))
                           :else x))]
     (f sig)))
+
+;; rust-leads-1225: #[target_feature] (RFC 2396). X86_FEATURES' stable names that imply others, rustc_target/src/target_features.rs of rustc 1.99.1
+(def ^:private feature-implies
+  {"aes" ["sse2"] "avx" ["sse4.2"] "avx2" ["avx"] "avx512bf16" ["avx512bw"] "avx512bitalg" ["avx512bw"] "avx512bw" ["avx512f"] "avx512cd" ["avx512f"]
+   "avx512dq" ["avx512f"] "avx512f" ["avx2" "fma" "f16c"] "avx512fp16" ["avx512bw"] "avx512ifma" ["avx512f"] "avx512vbmi" ["avx512bw"]
+   "avx512vbmi2" ["avx512bw"] "avx512vl" ["avx512f"] "avx512vnni" ["avx512f"] "avx512vp2intersect" ["avx512f"] "avx512vpopcntdq" ["avx512f"]
+   "avxifma" ["avx2"] "avxneconvert" ["avx2"] "avxvnni" ["avx2"] "avxvnniint8" ["avx2"] "avxvnniint16" ["avx2"] "f16c" ["avx"] "fma" ["avx"]
+   "gfni" ["sse2"] "kl" ["sse2"] "pclmulqdq" ["sse2"] "sha" ["sse2"] "sha512" ["avx2"] "sm3" ["avx"] "sm4" ["avx2"] "sse2" ["sse"] "sse3" ["sse2"]
+   "sse4.1" ["ssse3"] "sse4.2" ["sse4.1"] "sse4a" ["sse3"] "ssse3" ["sse3"] "vaes" ["avx2" "aes"] "vpclmulqdq" ["avx" "pclmulqdq"] "widekl" ["kl"]
+   "xsavec" ["xsave"] "xsaveopt" ["xsave"] "xsaves" ["xsave"]})
+
+(defn target-features
+  "The names that the #[target_feature] attributes of the crate's function D enable, with what they imply; nil for none (another crate's: its
+  interface has none). The planted fault rf-target-feature"
+  [d]
+  (when (and (number? d) (not= *fault* "rf-target-feature"))
+    (let [ns (for [a (:attrs (:node (def-of d))) :let [u (:unparsed a)] :when (and u (str/starts-with? u "target_feature("))
+                   ;; (the attribute's text has its literals without quotes: `target_feature(enable = avx2,bmi1)`)
+                   n (str/split (subs u 15 (dec (count u))) #",") :let [n (str/trim (str/replace n "enable =" ""))] :when (seq n)] n)]
+      (loop [todo (seq ns) out #{}]
+        (if-let [[n & more] todo] (recur (if (out n) (seq more) (seq (concat more (feature-implies n)))) (conj out n)) (not-empty out))))))
+
+(defn features-lent?
+  "is_target_feature_call_safe: whether the body of the function BODY has every feature of the function D"
+  [d body]
+  (let [fs (target-features d)] (or (nil? fs) (every? (or (target-features body) #{}) fs))))
 
 (defn fndef-sig
   "A function item's signature (a local definition's, or std's from its interface)"

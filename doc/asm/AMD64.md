@@ -219,12 +219,22 @@ the rows' `:cross`, the classes `test/asm/divergences-cross.edn`, the controls `
 - **`. = . + 3`** moves the place as `.org` does.
 - In Intel's syntax a symbol set to a distance not known yet (`.set len, end - msg` before both labels) is memory in `mov eax, len`, read
   at the value, as llvm-mc has it; gas takes the constant.
+- **AT&T's register symbols** (asm-takes-1225): after `.set r, %rbx`, `r` is the register, `(r)` and `8(%rcx, r, 2)` the memory at it, the form
+  of a name alone in parentheses marked `:paren`; the name is no symbol of the object's. `.quad r` is refused, as in llvm-mc (gas takes it for a
+  symbol of the register's name), and so is `r = %st(1)`, which both take.
+- **Quoted names** as values (`.quad "a b"`, `.set x, "a b"`), and `.ascii "a" "b"`, the strings joined; `.asciz "a" "b"` is refused, as in
+  llvm-mc, where gas joins them. arm64's `.arch` and `.cpu` with `+crypto` and `+nocrypto` as llvm-mc's: SHA3 and SM4 with them from v8.4 on.
 
 Refused by name, as llvm-mc refuses them: gas's own `.struct`, `.tfloat`, `.string16`, the character without a closing quote (`$'-`),
 `\e` in a string, `&a` in an ordinary macro, a macro called in another case than it was defined; in Intel's syntax `[QWORD PTR x]`,
 `OFFSET (a-b)/4` and a symbol set to a register (`.set r, rbx`, which gas takes). An Intel jump or call through an immediate with a size (`jmp QWORD PTR 5`) is refused; elsewhere the size before a
 constant says nothing (`mov eax, DWORD PTR 5`), as llvm-mc has it. In arm64's assembler a symbol assigned a constant and named as a
 condition or a barrier (`.set eq, 5`) is refused where it stands as one; llvm-mc takes the condition.
+
+Refused though gas and llvm-mc take them, no program being known that means them (asm-refuse-1225's 1,455 faulty lines): a load of a pair into
+one register or into its own base (`ldnp x0, x0, [x1]`, "unpredictable"; llvm-mc warns), a negative `.fill` or `.p2align`, a label or a
+`.comm` of a name that has an assigned value (`foo = 1; foo:`), and arm64's `cbz`, `tbz` and the literal `ldr` with `:lo12:`, where llvm-mc drops
+the specifier and relocates the branch as if it were not written.
 
 Not yet: APX (the encoder's), `.symver`, `.weakref`, COMDAT groups beyond the one tested, x32 and i386 objects.
 

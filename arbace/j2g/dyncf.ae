@@ -51,10 +51,11 @@
         :else (list (list 'inst 'jrt/As (m/go-type dyn/*pkg* d)) x)))
 
 (defn- sub-forms
-  "dynCfNew_G, dynCfCtors_G, dynCfSupers_G, dynCfAbstract_G, dynCfFields_G of class n."
+  "dynCfNew_G, dynCfCtors_G, dynCfSupers_G, dynCfAbstract_G, dynCfPrivate_G, dynCfFields_G of class n."
   [n]
   (let [g (sub-name n)
-        recv (list '* (symbol g))]
+        recv (list '* (symbol g))
+        private-type (if (= dyn/*pkg* :lang) 'DynPrivate 'lang/DynPrivate)]
     (binding [c/*f* {:pkg dyn/*pkg*}]
       [(list 'go/func (symbol (str "dynCfNew_" g)) (with-meta [(tag 'dc (list '* (if (= dyn/*pkg* :lang) 'DynClass 'lang/DynClass))) (tag 'f '(slice any))] {:tag 'any})
              (if (or (m/hand-written? n) (m/trivial-init? n))
@@ -95,6 +96,7 @@
                                 call (case (:kind impl)
                                        (:class :jrt-impl) (apply list (symbol (str ".Impl_" base)) 't 't pn)
                                        :default (apply list (m/class-sym dyn/*pkg* (:owner impl) (str "_" base)) 't pn)
+                                       :support (apply list (symbol "jrt" (:fn impl)) 't pn)
                                        :promoted (apply list (symbol (str "." base)) (list (symbol (str ".-" (m/go-name n))) 't) pn)
                                        nil)]
                           :when call]
@@ -104,15 +106,18 @@
                                    (if (= "V" r)
                                      (list 'do call '(return nil))
                                      (list 'return (list 'jrt/Box call)))))])
-                    ;; a loader's super.getResource(name) and the rest: ClassLoader's body, j2g's support function
+                    ;; a loader's super.getResource(name) and the rest: ClassLoader's body, j2g's support function; an
+                    ;; exception's super.printStackTrace(s): Throwable's
                     (for [[[name desc] f] (sort (m/support-virtuals n))
-                          :let [[ps] (t/parse-method-desc desc)
+                          :let [[ps r] (t/parse-method-desc desc)
                                 x (apply list (symbol "jrt" f) 't (map-indexed (fn [i p] (from-object p (list 'aget 'args i))) ps))]]
                       [(str name desc)
                        (list 'fn (with-meta [(tag 'o 'any) (tag 'args '(slice any))] {:tag 'any})
                              (list 'let ['t (list 'assert recv 'o)]
-                                   ;; a nil pointer is a null, not a non-nil any
-                                   (list 'let ['v x] '(when (== v nil) (return nil)) '(return v))))])
+                                   (if (= "V" r)
+                                     (list 'do x '(return nil))
+                                     ;; a nil pointer is a null, not a non-nil any
+                                     (list 'let ['v x] '(when (== v nil) (return nil)) '(return v)))))])
                     ;; super.toString(), hashCode() and equals(Object): vmethods leaves Object's keys out, so that a run-time class's
                     ;; call of its superclass's (ArrayList's, an exception's, Enum's) had no entry (java-right-1224)
                     (for [[name desc :as k] dyn/object-slots
@@ -134,6 +139,17 @@
                     (for [[[name desc :as k] mm] (sort-by first (m/vmethods n))
                           :when (and (m/mdesc-in-world? desc) (= 0x0404 (bit-and (or (:flags mm) 0) 0x0404)) (nil? (m/impl-of n k)))]
                       [(str name desc) (m/class-sym dyn/*pkg* (:owner mm) "_class")])))
+       ;; n's package-private virtual methods (java-pkg-private-1225): a method of the same name and descriptor in a class of
+       ;; another package overrides none of them (JVMS 5.4.5), so it takes no slot of theirs (setMethod, privateSlots). The slot
+       ;; is the dispatch key's: a family renamed apart (m/pp-families) has its own
+       (list 'go/var (tag (symbol (str "dynCfPrivate_" g)) (list 'slice private-type))
+             (apply list 'lit (list 'slice private-type)
+                    (for [[[name desc :as k] mm] (sort-by first (m/vmethods n))
+                          :when (m/pp-method? mm)
+                          :let [is (dyn/declaring-interfaces k)]]
+                      (concat (list 'lit private-type :Key (str (:name mm) desc) :Slot (str name desc) :Pkg (m/java-pkg (:owner mm)))
+                              (when (seq is)
+                                [:Ifaces (apply list 'lit '(slice (* jrt/Class)) (map #(m/class-sym dyn/*pkg* % "_class") is))])))))
        ;; the protected instance fields of n and its superclasses (Host.superField, JC4b)
        (list 'go/var (tag (symbol (str "dynCfFields_" g)) '(map string (func [any bool any] [any])))
              (apply list 'lit '(map string (func [any bool any] [any]))
@@ -192,6 +208,7 @@
   [T]
   (let [cs (dyn/proxy-classes T)]
     (concat
+      [dyn/private-form]
       (mapcat sub-forms cs)
       [(list 'go/func 'cfSubFor
              "cfSubFor: the allocation, constructors and implementations of superclass c of the world
@@ -239,6 +256,14 @@ descriptor, with the class that declares each (nil: c has no DynSub type).\n"
                     (for [p cs :let [g (sub-name p)]]
                       (list 'case [(m/class-sym dyn/*pkg* p "_class")]
                             (list 'return (symbol (str "dynCfAbstract_" g))))))
+             '(return nil))
+       (list 'go/func 'cfPrivateFor
+             "cfPrivateFor: the package-private methods of superclass c of the world (nil: c has no DynSub type).\n"
+             (with-meta [(tag 'c '(* jrt/Class))] {:tag '(slice DynPrivate)})
+             (apply list 'switch 'c
+                    (for [p cs :let [g (sub-name p)]]
+                      (list 'case [(m/class-sym dyn/*pkg* p "_class")]
+                            (list 'return (symbol (str "dynCfPrivate_" g))))))
              '(return nil))])))
 
 (defn cf-entry
@@ -250,11 +275,12 @@ descriptor, with the class that declares each (nil: c has no DynSub type).\n"
     [(vec (sub-forms n))
      (concat [:CfNew (symbol (str "dynCfNew_" g)) :CfCtors (symbol (str "dynCfCtors_" g))
               :CfSupers (symbol (str "dynCfSupers_" g)) :CfFields (symbol (str "dynCfFields_" g))
-              :CfAbstract (symbol (str "dynCfAbstract_" g))]
+              :CfAbstract (symbol (str "dynCfAbstract_" g)) :CfPrivate (symbol (str "dynCfPrivate_" g))]
              (when body [:CfSerial (list* 'fn [(tag 'o 'any)] body)]))]))
 
 (defn- split-subs-forms
-  "cfSubFor, cfSerialFor, cfFieldsFor and cfAbstractFor of a split program: the registry's (DynSubRegister: the shards')."
+  "cfSubFor, cfSerialFor, cfFieldsFor, cfAbstractFor and cfPrivateFor of a split program: the registry's (DynSubRegister:
+  the shards')."
   []
   ['(go/func cfSubFor
       "cfSubFor: the allocation, constructors and implementations of superclass c of the world
@@ -285,7 +311,14 @@ with the class that declares each, from the split program's registry (nil: c has
       ^{:tag (map string (* jrt/Class))} [^{:tag (* jrt/Class)} c]
       (let [e (aget dynSubs c)]
         (when (== e nil) (return nil))
-        (.-CfAbstract e)))])
+        (.-CfAbstract e)))
+   '(go/func cfPrivateFor
+      "cfPrivateFor: the package-private methods of superclass c of the world, from the split program's registry (nil: c has
+no DynSub type).\n"
+      ^{:tag (slice DynPrivate)} [^{:tag (* jrt/Class)} c]
+      (let [e (aget dynSubs c)]
+        (when (== e nil) (return nil))
+        (.-CfPrivate e)))])
 
 (def ^:private split-define-class
   "defineClass's last statements in a split program: the class marked for DynP first (dyn's dynDefine)."
@@ -402,6 +435,26 @@ or CF$FnObj, whose getClass is their class).\n"
       ^bool [^{:tag (* jrt/Class)} c]
       (let [(values dc ok) (assert (* DynClass) (.-Dyn (.Info c)))]
         (and ok (!= (.-CF dc) nil))))
+   '(go/func cfPrivates
+      "cfPrivates: the package-private methods of the nearest superclass of the world of c, an interpreted class.\n"
+      ^{:tag (slice DynPrivate)} [^{:tag (* jrt/Class)} c]
+      (while (cfInterpreted c) (set! c (.-Super (.Info c))))
+      (cfPrivateFor c))
+   '(go/func cfOwnSlot
+      "cfOwnSlot: whether p's slot is the superclass's method's alone in class dc. An interface of dc's that declares a method of
+the key shares it: Go has one method for both, the class's then, as before java-pkg-private-1225 (TreeMap.compare in a class
+that implements Comparator).\n"
+      ^bool [^{:tag (* DynClass)} dc ^DynPrivate p]
+      (range [_ i (.-Ifaces p)]
+        (when (aget (.-Ifaces dc) i) (return false)))
+      true)
+   '(go/func cfPrivateSlot
+      "cfPrivateSlot: whether slot key of dc is a package-private method's of a superclass of the world, which the class's
+method of the key need not override: the host fills it (privateSlots, setSlot).\n"
+      ^bool [^{:tag (* DynClass)} dc ^string key]
+      (range [_ p (cfPrivates (.-Cls dc))]
+        (when (== (.-Slot p) key) (return (cfOwnSlot dc p))))
+      false)
    (list 'go/func (native-name "alloc" "(Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;")
          (with-meta [(tag 'c '(* jrt/Class)) (tag 'values '(* jrt/RefArray))] {:tag 'any})
          '(let [dc (dynClassOf c)
@@ -560,7 +613,8 @@ or CF$FnObj, whose getClass is their class).\n"
               (let [(values dc ok) (assert (* DynClass) (.-Dyn (.Info c)))]
                 (when (and ok (!= impl nil) (== (bit-and flags jrt/AccPrivate) 0))
                   (let [(values i ok) (aget (.-SlotMap dc) key)]
-                    (when ok (aset (.-Slots dc) i impl)))
+                    ;; not a package-private method's of a superclass of the world, which the host decides (privateSlots)
+                    (when (and ok (not (cfPrivateSlot dc key))) (aset (.-Slots dc) i impl)))
                   (aset (.-ByKey dc) key impl)))
               ;; bit 30 (not the JVM's): for dispatch only, no member table entry (a lambda's
               ;; inherited default methods, arbace.classes.interp/dispatch-only; JC4c)
@@ -607,6 +661,24 @@ or CF$FnObj, whose getClass is their class).\n"
                                                    (panic (dynAbstract d (+ "'" (.String name) "' of " (.-Name (.Info c))))))
                                                  (return (dynConvert ret (dynCall impl d args))))
                                                (dynConvert ret r))))))))))
+   ;; the package-private methods with key of c's nearest superclass of the world, [slot package ...], or null when there is none
+   ;; (nearly always): which of c's classes overrides it is the host's to say (JVMS 5.4.5: Compiler$CF$Klass.overrider)
+   (list 'go/func (native-name "privateSlots" "(Ljava/lang/Class;Ljava/lang/String;)[Ljava/lang/String;")
+         (with-meta [(tag 'c '(* jrt/Class)) (tag 'key '(* jrt/String))] {:tag '(* jrt/RefArray)})
+         '(let [(values dc ok) (assert (* DynClass) (.-Dyn (.Info c)))
+                k (.String (jrt/NN key))
+                ^{:tag (slice any)} r nil]
+            (when (not ok) (return nil))
+            (range [_ p (cfPrivates c)]
+              (when (and (== (.-Key p) k) (cfOwnSlot dc p))
+                (set! r (append r (jrt/Str (.-Slot p)) (jrt/Str (.-Pkg p))))))
+            (when (== (len r) 0) (return nil))
+            (jrt/RefArrayOf jrt/String_class (spread r))))
+   (list 'go/func (native-name "setSlot" "(Ljava/lang/Class;Ljava/lang/String;Larbace/lang/IFn;)V")
+         [(tag 'c '(* jrt/Class)) (tag 'slot '(* jrt/String)) (tag 'impl 'IFn)]
+         '(let [dc (dynClassOf c)
+                (values i ok) (aget (.-SlotMap dc) (.String (jrt/NN slot)))]
+            (when ok (aset (.-Slots dc) i impl))))
    (list 'go/func (native-name "addCtor" "(Ljava/lang/Class;[Ljava/lang/Class;ILarbace/lang/IFn;)V")
          [(tag 'c '(* jrt/Class)) (tag 'params '(* jrt/RefArray)) (tag 'flags 'int32) (tag 'impl 'IFn)]
          '(let [info (.Info c)]

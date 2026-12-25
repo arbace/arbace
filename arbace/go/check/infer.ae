@@ -213,15 +213,17 @@
 
 (defn rename-tparams
   "go/types' renameTParams: [new type parameters, ty with them] (the bounds renamed too), so
-  that recursive instantiations do not confuse inference."
-  [tparams ty]
-  (if (empty? tparams)
-    [tparams ty]
-    (let [tps2 (mapv (fn [tp] (let [i (t/info tp)] (t/new-tparam (select-keys i [:name :index :obj])))) tparams)
-          m (zipmap tparams tps2)]
-      (doseq [[tp tp2] (map vector tparams tps2)]
-        (t/update-info! tp2 assoc :bound (*subst* (:bound (t/info tp)) m) :renamed-from tp))
-      [tps2 (*subst* ty m)])))
+  that recursive instantiations do not confuse inference; rmap: a generic method's receiver type parameters by the
+  receiver's type arguments (a node's :rmap), which its own type parameters' bounds may name (go1.27)."
+  ([tparams ty] (rename-tparams tparams ty nil))
+  ([tparams ty rmap]
+   (if (empty? tparams)
+     [tparams ty]
+     (let [tps2 (mapv (fn [tp] (let [i (t/info tp)] (t/new-tparam (select-keys i [:name :index :obj])))) tparams)
+           m (zipmap tparams tps2)]
+       (doseq [[tp tp2] (map vector tparams tps2)]
+         (t/update-info! tp2 assoc :bound (*subst* (:bound (t/info tp)) (merge rmap m)) :renamed-from tp))
+       [tps2 (*subst* ty m)]))))
 
 (defn- core-term
   "go/types' coreTerm: [term single?] of type parameter tp's constraint."
@@ -290,7 +292,7 @@
       (let [known (into {} (keep (fn [[tp ta]] (when ta [tp ta])) (map vector tparams targs)))
             params (if (seq known) (mapv #(*subst* % known) params) params)
             tps (set tparams)
-            u (new-unifier tparams targs true)
+            u (new-unifier tparams targs (>= (long (or (:lang e/*gofile*) 27)) 21))
             fail (fn [tpar targ arg]
                    (let [inf (u-inferred u tparams)]
                      (if (and (nil? (first inf)) (every? nil? inf))

@@ -28,7 +28,7 @@
   A call of a deprecated-safe function (std's `#[rustc_deprecated_safe_2024]`: deprecated-safe below) before edition 2024 is
   the lint deprecated_safe_2024's (allow-by-default), never an error (emit_deprecated_safe_fn_call).
 
-  Left out (rustc's rules this crate needs none of): unsafe fields (unstable), #[target_feature] calls, explicit Drop::drop
+  Left out (rustc's rules this crate needs none of): unsafe fields (unstable), #[target_feature] calls of another crate's functions, explicit Drop::drop
   calls, unsafe binders, layout-constrained fields (rustc_layout_scalar_valid_range), and the unused_unsafe lint."
   (:require [arbace.rust.front.collect :as c] [arbace.string :as str]))
 
@@ -47,6 +47,7 @@
 
 (defn- op-what [[op nm]]
   (case op
+    :feature-call (str "call to function `" nm "` with `#[target_feature]`")
     :call (if nm (str "call to unsafe function `" nm "`") "call to unsafe function")
     :asm "use of inline assembly"
     :static-mut "use of mutable static"
@@ -118,6 +119,8 @@
   [d]
   (try (binding [c/*in-value* true] (c/print-def-path d [])) (catch Throwable _ (str d))))
 
+(def ^:dynamic *body-fn* "The function whose body is checked, a closure's outermost one, for its #[target_feature] (build's)" nil)
+
 (defn- callee-unsafety
   "Of a callee's type FT: [:call NAME] when the call is unsafe (a function item whose signature is unsafe, NAME its path; an
   unsafe fn pointer, NAME nil), else nil. A signature collect cannot give is refused by name (rust-silent-1224: it was taken as safe)."
@@ -127,7 +130,8 @@
       :fndef (let [sig (c/fndef-sig (second ft)) out (:output sig)]
                (when (and (= :err (first out)) (re-find #"^no sig " (str (second out))) (not (fault? "no-signature")))
                  (let [w (str "the signature of `" (def-name (second ft)) "`, which its call's safety asks")] (throw (ex-info w {:what w}))))
-               (when (= :unsafe (:safety sig)) [:call (def-name (second ft))]))
+               (cond (= :unsafe (:safety sig)) [:call (def-name (second ft))]
+                     (not (c/features-lent? (second ft) *body-fn*)) [:feature-call (def-name (second ft))]))
       :fnptr (let [m (second ft)] (when (and (map? m) (= :unsafe (:safety m)) (not (fault? "fnptr"))) [:call nil]))
       nil)))
 

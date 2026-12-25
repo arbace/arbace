@@ -134,32 +134,46 @@
 ^{:go/end 91} (go/method labels ^labelSet [^{:tag (* Seq)} s] (.-labs s))
 ^{:go/end 92} (go/method Has ^bool [^{:tag (* Seq)} s ^Ctl l] (.has (.-labs s) l))
 
-(go/method resume "resume goes on at the label c, and at each label of this list that a jump out of a statement of it then names (a goto loop's back\nedge): in one frame, as by recursion through Enter each turn of the loop took two Go frames (a spin loop of millions of turns overflowed\nthe stack). CNext and the index of the statement to go on at; else the Ctl that leaves the list, c itself where no statement here has it.\n" [^{:tag (* Seq)} s ^{:tag (* Frame)} fr ^Ctl c] :results [Ctl int]
+(go/func jumpBack "jumpBack counts a jump back to a label, the edge of a loop made of gotos or of branches between blocks (LLVM IR's), as a structured\nLoop counts its turns: n the jumps counted so far in a local of the statement that takes them, the new count its result; every\nEdgeTurns of them go against the preemption budget (llvm-loop-switch-1225: such a loop with no call, waiting for a flag that a\nhandler or another thread sets, never ended).\n" ^int [^{:tag (* Frame)} fr ^int n]
+  (inc! n)
+  (when (>= n EdgeTurns)
+    (BackEdge (.-T fr))
+    (return 0))
+  (return n))
+
+
+(go/method resume "resume goes on at the label c, and at each label of this list that a jump out of a statement of it then names (a goto loop's back\nedge): in one frame, as by recursion through Enter each turn of the loop took two Go frames (a spin loop of millions of turns overflowed\nthe stack). CNext and the index of the statement to go on at; else the Ctl that leaves the list, c itself where no statement here has it.\nat is the statement the jump leaves (-1: it comes from outside), n the jumps back counted (jumpBack), the new count the last result.\n" [^{:tag (* Seq)} s ^{:tag (* Frame)} fr ^Ctl c ^int at ^int n] :results [Ctl int int]
   (while true
     (let [(values i ok) (aget (.-labs s) c)]
       (when (not ok)
-        (return c 0))
+        (return c 0 n))
 
+      ;; every loop has a jump to a statement not after the one it leaves
+      (when (<= (conv int i) at)
+        (set! n (jumpBack fr n)))
+      (set! at (conv int i))
       (set! c (.Enter (aget (.-L s) i) fr c))
       (when (== c CNext)
-        (return CNext (+ (conv int i) 1)))
+        (return CNext (+ (conv int i) 1) n))
 
       (when (< c CLabel)
-        (return c 0)))))
+        (return c 0 n)))))
 
 
 ^{:go/end 107} (go/method from ^Ctl [^{:tag (* Seq)} s ^{:tag (* Frame)} fr ^int i]
-  (while (< i (len (.-L s)))
+  (let [n 0]
+   (while (< i (len (.-L s)))
     (let [c (.Run (aget (.-L s) i) fr)]
       (inc! i)
       (when (== c CNext)
         (continue))
       (when (< c CLabel)
         (return c))
-      (let [(values d at) (.resume s fr c)]
+      (let [(values d at m) (.resume s fr c (- i 1) n)]
         (when (!= d CNext)
           (return d))
-        (set! i at))))
+        (set! n m)
+        (set! i at)))))
 
   ^{:line 106} CNext)
 
@@ -167,7 +181,7 @@
 ^{:go/end 109} (go/method Run ^Ctl [^{:tag (* Seq)} s ^{:tag (* Frame)} fr] (.from s fr 0))
 
 ^{:go/end 132} (go/method Enter ^Ctl [^{:tag (* Seq)} s ^{:tag (* Frame)} fr ^Ctl l]
-  (let [(values c i) (.resume s fr l)]
+  (let [(values c i _) (.resume s fr l -1 0)]
     (when (!= c CNext)
       (return c))
 
@@ -220,17 +234,19 @@
 
 
 ^{:go/end 191} (go/method after "body runs the body (from a label when l is one) and says whether to stop, and with what.\n" [^{:tag (* Loop)} s ^{:tag (* Frame)} fr ^Ctl c] :results [Ctl bool]
-  (while true
+  (let [n 0]
+   (while true
     (switch
       (case [(or (== c CNext) (== c CContinue))]
         (return CNext false))
       (case [(== c CBreak)]
         (return CNext true))
       (case [(and (>= c CLabel) (.has (.-labs s) c))]
+        (set! n (jumpBack fr n))
         (set! c (.Enter (.-Body s) fr c))
         (continue)))
 
-    (return c true)))
+    (return c true))))
 
 
 
@@ -324,15 +340,17 @@
 
 
 ^{:go/end 288} (go/method finish ^Ctl [^{:tag (* Switch)} s ^{:tag (* Frame)} fr ^Ctl c]
-  (while true
+  (let [n 0]
+   (while true
     (switch
       (case [(== c CBreak)]
         (return CNext))
       (case [(and (>= c CLabel) (.has (.-labs s) c))]
+        (set! n (jumpBack fr n))
         (set! c (.Enter (.-Body s) fr c))
         (continue)))
 
-    (return c)))
+    (return c))))
 
 
 

@@ -271,6 +271,10 @@
 (defn- adt-def [t] (when (= :adt (first t)) (second t)))
 
 (def ^:dynamic *needs-drop-stack* #{})
+(defn- private-fields
+  "rust-run-takes-1224: a std ADT's fields' types from the library's sources where the interface lacks the ADT (mono's), nil where not known"
+  [d args]
+  ((requiring-resolve 'arbace.rust.front.mono/private-fields) d args))
 
 (def ^:private export-opaques-cache (atom nil))
 
@@ -345,6 +349,11 @@
                                    (boolean (some (fn [[_ ft]] (needs-drop? ft)) (tc/std-all-fields d (nth t 2))))))
                              ;; a private std ADT the interface lacks (FlattenCompat, FloatErrorKind, JoinInner): assumed to
                              ;; need drop until the interface carries their fields (RFP28)
+                             ;; (rust-run-takes-1224: by the fields the library's sources give it, MultiCharEqSearcher in a str::Split; its Drop
+                             ;; impl is in the interface, whose impls keep a module's private types)
+                             (and (not (tc/std-drop-adt? d)) (not (contains? *needs-drop-stack* t))
+                                  (not= tc/*fault* "rf-private-drops") (some? (private-fields d (nth t 2))))
+                             (binding [*needs-drop-stack* (conj *needs-drop-stack* t)] (boolean (some needs-drop? (private-fields d (nth t 2)))))
                              :else (do (some-> *needs-drop-unknown* (swap! conj [(if (contains? *needs-drop-stack* t) :cycle :adt) d])) true)))
                 (do (some-> *needs-drop-unknown* (swap! conj [:other (first t)])) true))))
 
@@ -757,18 +766,34 @@
   ;; (no impl gives it: E0369's kin; a type of the crate or a parameter's alone, a derive's too)
   (when (and *refuse-unresolved* *unsafety-unit* (some #(or (#{:param :float :bool :char :ref} (first %)) (and (= :adt (first %)) (number? (second %)))) targs)
              (not (tc/clause-may-hold? [tr (vec targs)])))
-    (refuse-own! [{:code (cond (re-find #"Assign$" tr) "E0368" (= 1 (count targs)) "E0600"
-                               ;; (a number has the operator, of another right side: E0277)
-                               (#{:int :uint :float} (ffirst targs)) "E0277" :else "E0369") :span (:span e)
+    (refuse-own! [{:code (cond (= 1 (count targs)) "E0600"
+                               ;; (a number has the operator, of another right side: E0277; a float no bit's)
+                               (and (#{:int :uint :float} (ffirst targs)) (not (and (= :float (ffirst targs)) (re-find #"::bit::" tr)))) "E0277"
+                               (re-find #"Assign$" tr) "E0368" :else "E0369") :span (:span e)
                    :words (str "no `" m "` of " (str/join " and " (map #(str "`" (c/print-ty %) "`") targs)))}]))
   (mk e :call ty :fun {:k :zst-literal :ty [:fndef (str tr "::" m) targs] :span (:span e) :tsi (:hir-id e)}
       :args args :from-hir false :fn-span (:span e)))
+
+(defn- shared-place
+  "rust-deref-item-1225: convert_place_op_to_mutable: the operand X, borrowed mutably, of an overloaded place whose types TARGS have no TR
+  (DerefMut, IndexMut): borrowed shared, so that the place stays Deref's or Index's and the borrow checker refuses the write (E0594,
+  E0596); `*x = 5` of an `impl Deref` and `m[&k] = 1` of a HashMap were calls of a method that is not there. The planted fault rf-place-mut"
+  [x tr targs]
+  (if (and *refuse-unresolved* *unsafety-unit* (nth (:ty x) 2 false) (not= tc/*fault* "rf-place-mut") (not (tc/clause-may-hold? [tr targs])))
+    ((fn shared [x]
+       (case (:k x)
+         :scope (let [v (shared (:value x))] (assoc x :value v :ty (:ty v)))
+         :borrow (assoc x :bk :shared :ty (assoc (:ty x) 2 false))
+         x))
+     x)
+    x))
 
 (defn- overloaded-place
   "overloaded_place: `*Deref::deref(arg)` (deref_mut when the receiver's borrow is mutable), its call's type a reference to
   the place's"
   [e place-ty arg-x callee-self span]
-  (let [mutbl (boolean (nth (:ty arg-x) 2 false))
+  (let [arg-x (shared-place arg-x "core::ops::deref::DerefMut" [callee-self])
+        mutbl (boolean (nth (:ty arg-x) 2 false))
         [tr m] (if mutbl ["core::ops::deref::DerefMut" "deref_mut"] ["core::ops::deref::Deref" "deref"])
         call {:k :call :ty [:ref [:re-erased] mutbl place-ty] :span span :tsi (:hir-id e)
               :fun {:k :zst-literal :ty [:fndef (str tr "::" m) [callee-self]] :span span :tsi (:hir-id e)}
@@ -799,8 +824,12 @@
         [sl sc l2 c2]))))
 
 (defn- method-ident-span
-  "A method call's segment's span (method_callee's span: the method's name after the receiver's `.`), from the root's text"
+  "A method call's segment's span (method_callee's span: the method's name after the receiver's `.`): the parser's
+  (lower's :mspan, from the name to the call's end), else from the root's text after the receiver, which misses a receiver a
+  macro made (rust-run-takes-1224: `vec![1].remove(3)`'s ends in the macro's text, another call's place)"
   [e]
+  (if-let [ms (when (and (vector? (:mspan e)) (not= tc/*fault* "rf-method-span")) (:mspan e))]
+    [(ms 0) (ms 1) (ms 0) (+ (long (ms 1)) (count (str (:ident (:seg e)))))]
   (let [rs (:span (:receiver e)) src c/*src* nm (str (:ident (:seg e)))]
     (when (and (vector? rs) src)
       (let [{:keys [^ints cps lines n]} src
@@ -811,7 +840,7 @@
             i (when i (loop [i i] (if (and (< i n) (Character/isWhitespace (char (at i)))) (recur (inc i)) i)))
             lc (fn [o] (let [li (loop [a 0 b (dec (count lines))] (if (>= a b) a (let [m (quot (+ a b 1) 2)] (if (<= (long (nth lines m)) o) (recur m b) (recur a (dec m))))))]
                          [(inc li) (inc (- o (long (nth lines li))))]))]
-        (when i (let [[l1 c1] (lc i) [l2 c2] (lc (+ i (count nm)))] [l1 c1 l2 c2]))))))
+        (when i (let [[l1 c1] (lc i) [l2 c2] (lc (+ i (count nm)))] [l1 c1 l2 c2])))))))
 
 (defn- capture-upvar
   "capture_upvar with convert_captured_hir_place: the captured place as THIR over the variable (an upvar of the current
@@ -952,6 +981,7 @@
                ;; an overloaded index: `*Index::index(&base, idx)` (IndexMut::index_mut for a mutable autoref)
                (let [ax (mirror-expr (:expr e)) ix (mirror-expr (:index e))
                      _ (when-not (= :ref (first (:ty ax))) (unsupported "an overloaded index without its autoref"))
+                     ax (shared-place ax "core::ops::index::IndexMut" [(nth (:ty ax) 3) (adjusted-ty (:index e))])
                      mutbl (boolean (nth (:ty ax) 2)) st (nth (:ty ax) 3)
                      [tr m] (if mutbl ["core::ops::index::IndexMut" "index_mut"] ["core::ops::index::Index" "index"])
                      call {:k :call :ty [:ref [:re-erased] mutbl ty] :span (:span e) :tsi (:hir-id e)
@@ -4602,7 +4632,8 @@
             ;; queue 827: the unsafety check, a fn in its signature's context, a closure in its owner's at the closure
             (check-types! thir-body (when-not co ret))
             (check-body! thir-body params (and (not closure?) (= :const (get-in n [:header :constness]))))
-            (check-unsafety! thir-body params (if closure? (hir-safety-at root (:hir-id n)) (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe)))
+            (binding [unsafety/*body-fn* (:id root)]
+            (check-unsafety! thir-body params (if closure? (hir-safety-at root (:hir-id n)) (if (= :unsafe (get-in n [:header :safety])) :unsafe-fn :safe))))
             ;; item 312: the mutability of the places borrowed mutably or assigned (rustc's borrowck, E0596 and E0594)
             (check-mutability! thir-body params)
             (check-typed!)
@@ -4633,7 +4664,9 @@
                                              (and (= :binding (:k pat)) (= :no (:by-ref pat)) (nil? (:sub pat)))
                                              (do (upd! assoc-in [:locals l :mut] (:mutbl pat))
                                                  (upd! assoc-in [:var-indices (:var pat)] l))
-                                             :else (do (when-let [v (declare-bindings @scope pat)] (reset! scope v))
+                                             ;; (a pattern's own local is a mutable one, LocalDecl::with_source_info's: `ref mut p: P` was E0596)
+                                             :else (do (when-not (= tc/*fault* "rf-param-mut") (upd! assoc-in [:locals l :mut] true))
+                                                       (when-let [v (declare-bindings @scope pat)] (reset! scope v))
                                                        (reset! bb (place-into-pattern @bb pat (place l)))))))
                                    (when @scope (upd! assoc :source-scope @scope))
                                    (blk (expr-into-dest (place 0) @bb thir-body)))))))]

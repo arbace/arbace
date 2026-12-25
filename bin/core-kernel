@@ -543,8 +543,9 @@
 #                                         operands and N states each (default 1 4 1), by the statements, this processor and x86i (x87: the processor alone); the traps;
 #                                         the controls. An amd64 host's; x86i's light driver is built when missing
 #        bin/core-kernel asm-fp-sample    CRS23 A6 (SPEC.md §45, arbace.kernel.asm.fpsample): rv64i's generated float programs, each loop's
-#                                         vectors run on RISC-V's meaning table, result bits and fflags, NaNs included; the controls
-#                                         (about 2 min, one core)
+#                                         vectors run on RISC-V's meaning table, result bits and fflags, NaNs included; its synthetic
+#                                         programs whole; every instruction's edges by hand from the manual (§45.5); the controls
+#                                         (about 4 min, one core)
 #        bin/core-kernel asm-flat-sample  CRS23 A5 (SPEC.md §44.6, arbace.kernel.asm.flat): riscv64 programs lowered by the meaning table to
 #                                         the flat dialect and run by CR3's evaluator: registers and memory after each function
 #                                         against rv64i's record, floats, programs, the controls (about 1 min)
@@ -2953,12 +2954,16 @@ ldext-special-sign widen
 EOF8
   else
   # amd64's (cr12-x87-1222, §24), over native-ldrand: a row an image with several rules broken, each FLAG:LINE's flag changing
-  # its own line and no other flag of the row changing it
+  # its own line and no other flag of the row changing it. A row that begins with `unmarked` runs on the text without unit.fp-flags:
+  # with the mark (fp-flags-1224) the program's flags are the processor's too, and there a widening's own instructions raise a
+  # signaling NaN's FE_INVALID, so the two flags that drop crt's change nothing; without it crt's are the only ones
+  grep -v '^(op \[\] unit\.fp-flags ' "$dir/native-ldrand.core" > "$nw/ldrand-unmarked.core"
   while read -r cf; do
+    ldc=$dir/native-ldrand.core; case $cf in unmarked\ *) ldc=$nw/ldrand-unmarked.core; cf=${cf#unmarked } ;; esac
     cm=; for ctl in $cf; do cm="$cm --${ctl%%:*}"; done
-    arbace_tool -m arbace.kernel.native emit "$dir/native-ldrand.core" "$nw/ldrand-ctl.img" --isa $isa $cm || return 1
+    arbace_tool -m arbace.kernel.native emit "$ldc" "$nw/ldrand-ctl.img" --isa $isa $cm || return 1
     rd=$(mktemp -d "$TMPDIR/nat.XXXXXX")
-    (cd "$rd" && timeout 60 "$flat_exe" --native "$nw/ldrand-ctl.img" --native-report rep "$dir/native-ldrand.core" < /dev/null > out 2> err)
+    (cd "$rd" && timeout 60 "$flat_exe" --native "$nw/ldrand-ctl.img" --native-report rep "$ldc" < /dev/null > out 2> err)
     for ctl in $cf; do
       cl=${ctl##*:}; cm=${ctl%%:*}; n=$((n + 1))
       ol=$(grep "^$cl " "$dir/native-ldrand.out"); nl=$(grep "^$cl " "$rd/out")
@@ -2967,10 +2972,12 @@ EOF8
     done
     rm -rf "$rd"
   done <<'EOF9'
-x87-no-inexact:add ldcmp-quiet:compare ldcvt-trunc:narrow ldext-nan-quiet:widen wdiv-nofix:div128
+x87-no-inexact:add ldcmp-quiet:compare ldcvt-trunc:narrow wdiv-nofix:div128
 x87-nan-first:nans x87-tiny-before:tiny ldcmp-nan-key:compare wdiv-nosign:div128
-x87-any-mode:mul ldcmp-eq-invalid:compare wide-nocarry:int200 f32-fcvt:widen
+x87-any-mode:mul ldcmp-eq-invalid:compare wide-nocarry:int200
 x87-trunc:div ldcvt-no-inexact:narrow
+unmarked ldext-nan-quiet:widen
+unmarked f32-fcvt:widen
 EOF9
   # the loader's x87 discipline (corecheck/check_x86.ae's x87Check): a control word left changed, Go's written over where fnstcw kept it, a value left on the x87's stack
   for ctl in 'x87-cw-left:control word in two states' "x87-cw-store:reaches the control word's place" "x87-stack-left:values on the x87's stack"; do
@@ -3546,7 +3553,12 @@ case ${1:-} in
   flat-diff) shift; "$root/bin/lib/core/flat-diff" "$@" ;;
   asm-flat-real) shift; "$root/bin/lib/core/mach-real" "$@" ;;
   c-real) shift; "$root/bin/lib/core/c-real" "$@" ;;
-  asm-fp-sample) arbace_tool -m arbace.kernel.asm.fpsample sample "$root" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) ;;
+  asm-fp-sample)
+       # rv64i's synthetic programs, written by their generator (its model audited, their digests the recorded ones), then judged on the table
+       w=$work/asm-fp-sample; mkdir -p "$w"
+       arbace_tool -e "(do (load-file \"$root/test/asm/rv64i/gen.ae\") nil)" -e "(asm.rv64i-gen/main \"$w\" \"$root/test/asm/rv64i/synth-digests.edn\" \"\")" > "$w/gen.out" 2>&1 ||
+         { echo "   FAIL rv64i's synthetic programs: $(grep -m1 FAIL "$w/gen.out" || tail -1 "$w/gen.out")"; exit 1; }
+       arbace_tool -m arbace.kernel.asm.fpsample sample "$root" "$w" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) ;;
   asm-arm64-meaning) shift
        [ "$(uname -m)" = aarch64 ] || { echo "core-kernel asm-arm64-meaning: the processor is one of its judges, and this host's is no arm64" >&2; exit 2; }
        "$root/bin/repr-asm" --arch arm64 a64i claimed > /dev/null || { echo "core-kernel asm-arm64-meaning: no a64i" >&2; exit 1; }

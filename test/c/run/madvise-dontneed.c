@@ -1,7 +1,8 @@
 /* ci-run verdict: exit 0. madvise(MADV_DONTNEED) of private anonymous pages: they read as zeros afterwards, the pages beside them
    keep their bytes, a length counts whole pages; its errors are Linux's (EINVAL for an address inside a page and for an advice
    it does not know, ENOMEM for a range with a hole, the pages before and after the hole zeroed all the same). A shared mapping
-   keeps its bytes and a file's private one reads the file again. crt answered 0 to every call and kept the bytes. Checks itself. */
+   keeps its bytes and a file's private one reads the file again. MADV_REMOVE makes a hole in a shared mapping's file; MADV_FREE is refused
+   (EINVAL) for all but private anonymous pages. crt answered 0 to every call and kept the bytes. Checks itself. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdio.h>
@@ -69,5 +70,23 @@ int main(void) {
   p[0] = 7;
   want("the heap", adv(p, P, MADV_DONTNEED), 0);
   want("reads zero", p[0], 0);
+  /* MADV_REMOVE, a hole in a shared file's; MADV_FREE, for private anonymous pages alone (emu-shared-atomics-1225) */
+  unsigned char *q = mmap(0, P, PROT_READ | PROT_WRITE, MAP_PRIVATE, f, 0);
+  p = mmap(0, P, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+  want("free, a file's", adv(p, P, MADV_FREE) == EINVAL && adv(q, P, MADV_FREE) == EINVAL, 1);
+  want("remove, a private file's", adv(q, P, MADV_REMOVE) == EACCES, 1);
+  want("keeps the bytes", p[1], 'b');
+  char c = 1;
+  want("remove, a shared file's", adv(p, P, MADV_REMOVE), 0);
+  want("reads zero", p[1], 0);
+  want("in the file too", pread(f, &c, 1, 1) == 1 && c == 0, 1);
+  p = mmap(0, P, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  p[0] = 7;
+  want("free, a shared one", adv(p, P, MADV_FREE) == EINVAL, 1);
+  want("remove", adv(p, P, MADV_REMOVE), 0);
+  want("reads zero", p[0], 0);
+  p = mmap(0, P, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  want("remove, a private one", adv(p, P, MADV_REMOVE) == EINVAL, 1);
+  want("free", adv(p, P, MADV_FREE), 0);
   return bad;
 }

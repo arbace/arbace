@@ -7,6 +7,8 @@
 
     ^{:line 8} [binary "encoding/binary"]
     ^{:line 9} [sort "sort"]
+    [atomic "sync/atomic"]
+    [unsafe "unsafe"]
 
     ^{:line 11} [crt "arbace/crt"]])
 
@@ -57,6 +59,7 @@
     ^{:line 57 :tag bool :doc "Log, when set, records each store's address and size in Stores (the lockstep's step mode compares the bytes stored)\n"} Log
     ^{:line 58 :tag (slice uint64)} Stores
 
+    ^{:tag bool :doc "files is whether a shared file mapping was ever made (hostMap): Swap asks for no other's sake.\n"} files
     ^{:tag uint64 :doc "mgen is crt's Gen the TLB was emptied at (Sync).\n"} mgen))
 
 
@@ -70,6 +73,12 @@
   (set! (.-mgen a) (.-Gen (.-M a)))
   (range [i (.-tlb a)]
     (aset (.-tlb a) i (lit tlbEntry))))
+
+
+(go/method Bus "Bus is whether the fault at addr, a write's or not, is a page past the end of the file mapped there, which the mapping's protection
+allows: SIGBUS, BUS_ADRERR, where every other is SIGSEGV (emu-host-map-1225).
+" ^bool [^{:tag (* AS)} a ^uint64 addr ^bool write]
+  (.PastFile (.-M a) addr write))
 
 
 (go/method Sync "Sync empties the TLB when crt's slabs changed since it was last emptied (crt's Gen: a system call passed on to crt that\nmapped, unmapped or protected; emu-protect-1223), so that its answers stay crt's.\n" [^{:tag (* AS)} a]
@@ -262,6 +271,8 @@
 
 ^{:go/end 223} (go/method Allow "Allow makes [base, base+size) (page-aligned) the machine's over the bytes M already holds there, nothing reserved or\nzeroed, their permissions M's slabs' (queue 522c: ci's machine-code calls, cix86, over ci's own memory: a page M has no slab for\nstays unmapped to the machine; emu-protect-1223: crt's protection, read-only data read-only, what the C program protected so);\nthe decoded instructions there dropped and the TLB flushed (M's slabs may have moved since).\n" [^{:tag (* AS)} a ^uint64 base ^uint64 size]
   (range [_ p (.codeIn a base (+ base size))]
+    (when (!= (.-OnCode a) nil) ; what lay there may have been code (hostMap's MAP_FIXED)
+      ((.-OnCode a) p))
     (delete (.-code a) p))
   (.set a base (+ base size))
   (.flush a))
@@ -317,6 +328,10 @@
 
 (go/method fill "fill makes e the TLB entry of the page p from crt's slab (slab: its bytes and its permissions), nil when unmapped.\n" ^{:tag (* tlbEntry)} [^{:tag (* AS)} a ^uint64 p ^{:tag (* tlbEntry)} e]
   (let [(values s pr) (.slab a p)]
+    (when (and (!= s nil) (.-Bus s)) ; past its file's end, unless the file has the page by now: no entry kept, each access looks (emu-host-map-1225)
+      (when (.PastFile (.-M a) p false)
+        (return nil))
+      (set! (values s pr) (.slab a p)))
     (when (== s nil)
       (return nil))
 
@@ -384,6 +399,36 @@
 
 
 
+
+
+(go/method Swap "Swap is an atomic instruction's store: v written at addr if the size bytes there are still old, which the instruction read; done is whether
+they were, ok false for a page not writable (Probe's fault). On a shared file mapping (hostMap) another process's store may come between,
+so there it is the host's compare-and-swap of the aligned 8 bytes that hold them; elsewhere one thread runs at a time and nothing does: Write.
+Values are compared, not stores: one that another process changed and changed back (ABA) passes for unchanged, as in every emulation of a
+load-exclusive and store-exclusive by a compare-and-swap. More than 8 bytes, or a value across two such words, is Write's, not atomic
+between processes (doc/core/LIMITS.md).
+" [^{:tag (* AS)} a ^uint64 addr ^int size ^uint64 old ^uint64 v] :results [^bool done ^bool ok]
+  (let [at (bit-and addr 7)]
+    (when (or (not (.-files a)) (> (+ at (conv uint64 size)) 8) (== injEmu "torn") (not (.FileAt (.-M a) addr)))
+      (return true (.Write a addr size v)))
+    (when (not (.Probe a addr size))
+      (return false false))
+    (when (.-Log a)
+      (set! (.-Stores a) (append (.-Stores a) addr (conv uint64 size))))
+    (let [e (.entry a addr)]
+      (when (and (!= (bit-and (.-perm e) PermCode) 0) (!= (.-OnCode a) nil))
+        ((.-OnCode a) (bit-and-not addr pageMask))
+        (set! e (.entry a addr)))
+      (let [p (conv (* uint64) (conv unsafe/Pointer (addr (aget (.-b e) (- (bit-and addr pageMask) at)))))
+            sh (* 8 at)
+            m (<< (>> (bit-not (conv uint64 0)) (- 64 (* 8 (conv uint64 size)))) sh)
+            was (bit-and (<< old sh) m)]
+        (while true
+          (let [w (atomic/LoadUint64 p)]
+            (when (!= (bit-and w m) was)
+              (return false true))
+            (when (atomic/CompareAndSwapUint64 p w (bit-or (bit-and-not w m) (bit-and (<< v sh) m)))
+              (return true true))))))))
 
 
 ^{:go/end 387} (go/method Write "Write writes size bytes of v little-endian at addr; false (FaultAddr set, nothing written) when a byte is not writable.\n" ^bool [^{:tag (* AS)} a ^uint64 addr ^int size ^uint64 v]

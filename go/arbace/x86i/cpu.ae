@@ -158,14 +158,21 @@
 ^{:go/end 159} (go/method pageFault "pageFault raises SIGSEGV for an access at addr of the kind (emu's FaultRead, FaultWrite, FaultFetch): #PF, si_code\nSEGV_MAPERR for an unmapped page, SEGV_ACCERR for a protected one; the error code's present, write, user and fetch bits.\n" ^int [^{:tag (* CPU)} c ^uint64 addr ^uint8 kind ^string reason]
   (set! (values (.-Signal c) (.-SigAddr c) (.-Reason c)) (values SIGSEGV addr reason))
   (let [(values code e) (values (conv int32 1) (conv uint64 4))]
+    (when (.Mapped (.-AS c) addr 1) ; SEGV_ACCERR by the mapping, PROT_NONE's too; #PF's P bit by the page
+      (set! code 2))
     (when (!= (bit-and (.Perm (.-AS c) addr) 7) 0)
-      (set! (values code e) (values 2 (bit-or e 1))))
+      (set! e bit-or 1))
 
     (switch kind
       (case [emu/FaultWrite]
         (set! e bit-or 2))
       (case [emu/FaultFetch]
         (set! e bit-or 16)))
+
+    ;; past the end of the file mapped there: SIGBUS, BUS_ADRERR (emu-host-map-1225)
+    (when (.Bus (.-AS c) addr (== kind emu/FaultWrite))
+      (set! (.-Signal c) SIGBUS)
+      (set! (values code e) (values 2 (bit-and-not e 1))))
 
     (.setInfo c code addr 14 e addr)
     ^{:line 159} stopSignal))
@@ -353,12 +360,7 @@
 
 
 
-^{:go/end 313} (go/method Run "Run executes until the process ends: stopExit (ExitCode) or stopSignal (Signal, Reason); then the kernel's End (AR23: the shared\nfile mappings written back): bytes that did not reach their file end the process by SIGBUS, or are said beside the signal that ended it.\n" [^{:tag (* CPU)} c] :results [^int stop]
-  (defer ((fn []
-    (when [lost (.End (.-K c))] (!= lost "")
-      (if (== (.-Signal c) 0)
-        (set! stop (.raise c SIGBUS 0 lost))
-        (set! (.-Reason c) + (+ "; " lost)))))))
+^{:go/end 313} (go/method Run "Run executes until the process ends: stopExit (ExitCode) or stopSignal (Signal, Reason).\n" ^int [^{:tag (* CPU)} c]
   (let [ticks 0]
     (while true
       (when [r (.Step c)] (and (!= r stepOK) (!= r stopDeliver))

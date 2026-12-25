@@ -1877,13 +1877,25 @@
 (defn lib-fn-loc
   "queue 558 (C3): a library function's def_span start (its item's span, the visibility's start) at the def path P
   (`core::ptr::drop_glue`), as a shim's caller location takes it: [FILE LINE COL], FILE the module file below library/
-  (`core/src/ptr/mod.rs`), or nil"
+  (`core/src/ptr/mod.rs`), or nil. (rust-run-takes-1224: an impl's method too, `core::option::{impl#0}::unwrap`, by the impl's
+  header as the interface has it, and a trait's, each only when one item fits)"
   [^String p]
   (try
-    (let [[crate & segs] (str/split p #"::")]
+    (let [[crate & segs] (str/split p #"::") segs (vec segs) own (peek (pop (into [""] segs)))
+          named (fn [its] (filter #(and (= (peek segs) (fn-item-name %)) (attr-cfg-ok? %)) its))
+          only (fn [xs] (when (= 1 (count xs)) (first xs)))
+          assoc-items (fn [im] (fget (second (fget im :kind)) :items))
+          member (fn [items]
+                   (if (re-matches #"\{impl#\d+\}" own)
+                     (when-let [want (si-header-names (str/join "::" (butlast (str/split p #"::"))))]
+                       (only (for [im items :when (and (= 'Impl (item-kind im)) (attr-cfg-ok? im) (contains? want (src-header-names im)))
+                                   f (named (assoc-items im))] f)))
+                     (only (for [tr items :when (and (= 'Trait (item-kind tr)) (= own (second (fget (second (fget tr :kind)) :ident))))
+                                 f (named (assoc-items tr))] f))))]
       (when-let [root (lib-crate-root crate)]
-        (when-let [[items _ f] (module-items root (vec (butlast segs)))]
-          (when-let [it (some #(when (and (= (last segs) (fn-item-name %)) (attr-cfg-ok? %)) %) items)]
+        (when-let [[items _ f member?] (or (when-not (str/starts-with? own "{") (module-items root (pop segs)))
+                                           (when (> (count segs) 1) (some-> (module-items root (pop (pop segs))) (conj true))))]
+          (when-let [it (if member? (member items) (first (named items)))]
             (let [sp (fget it :span) i (.lastIndexOf ^String f "/library/")]
               (when (and (vector? sp) (number? (first sp)))
                 [(if (neg? i) f (subs f (+ i 9))) (first sp) (second sp)]))))))
@@ -2105,6 +2117,31 @@
               (catch Throwable _ nil))]
       (swap! src-adt-cache assoc p r)
       r)))
+
+(def ^:private drop-impls-of
+  "rust-run-takes-1224: the names a crate's sources write `Drop for NAME` of, by its root file, `$` where a macro writes one: its Drop impls,
+  where std's interface lacks them (hashbrown's RawTable)"
+  (memoize (fn [root]
+             (set (for [^File f (file-seq (.getParentFile (File. ^String root))) :when (str/ends-with? (.getName f) ".rs")
+                        [_ nm] (re-seq #"\bDrop\s+for\s+(?:[\w:]+::)?(\$|\w+)" (slurp f))]
+                    nm)))))
+
+;; (rust-run-takes-1224: a module's own type alone: one within a function or an impl's method, `drop::DropGuard`, has its Drop impl beside it,
+;; which the interface lacks; a union drops nothing of itself, left as it was)
+(defn private-fields
+  "rust-run-takes-1224: the types of the fields of a std ADT the interface lacks, at ARGS, by the library's sources; nil where not known, or
+  where it is another crate's and has a Drop impl there: by its fields alone a RawTable would need no drop, and no HashMap be freed"
+  [adt args]
+  ;; (the sources' place by the environment where a body is built outside mono's own run: build-check, std-rows)
+  (binding [*lib-dir* (or *lib-dir* (System/getenv "RF_MONO_LIB"))]
+    (try (let [[crate & segs] (str/split adt #"::")]
+           (when-not (str/includes? adt "{")
+             (when-let [root (lib-crate-root crate)]
+               (when (and (module-items root (butlast segs)) (not (:union (src-adt adt)))
+                          (or (#{"core" "alloc" "std"} crate) (= tc/*fault* "rf-crate-drops")
+                              (not-any? (drop-impls-of root) ["$" (last segs)])))
+                 (vec (apply concat (variant-fields adt args)))))))
+         (catch Throwable _ nil))))
 
 (def ^:private src-prelude
   "queue 524 (C3): the prelude's types a library field names unqualified (core's and std's prelude, rust_2021)"
@@ -2872,7 +2909,9 @@
             {:keys [names]} (attrs-of d) abi (fn-abi d)]
         {:kind "virtual" :symbol "" :def (print-path d)
          :can-unwind (and (not (names "rustc_nounwind")) (boolean (or (#{"Rust" "rust-call" "rust-cold" ""} abi) (re-find #"unwind" abi))))
-         :track-caller false :slot slot}))))
+         ;; rust-run-takes-1224: a virtual call passes its place when the trait's own method is #[track_caller]
+         ;; (InstanceKind::requires_caller_location's Virtual); without it the impl's method read an argument never passed
+         :track-caller (and (not= "rf-virtual-place" tc/*fault*) (contains? (:names (attrs-of d)) "track_caller")) :slot slot}))))
 
 (defn- trait-method? [d]
   (if (number? d) (= "Trait" (:kind (c/def-of (:parent (c/def-of d))))) (= "Trait" (get (:kinds c/*std*) (c/path-parent d)))))
@@ -3538,6 +3577,14 @@
          :when (and ps pt (not= [(first ps) (vec (second ps))] [(first pt) (vec (second pt))]))]
      [(second src) (second tgt) (first ps) (vec (second ps)) (first pt) (vec (second pt))])))
 
+(defn- vtable-reified
+  "rust-run-takes-1224: a vtable's entry for the trait's method M resolved to the item D at ARGS that expects its caller's place
+  when M's own declaration says nothing of it (`#[track_caller]` on the impl's method alone): Instance::resolve_for_vtable's
+  ReifyShim, [def args symbol], for a call through the object passes none; else nil"
+  [m d args]
+  (when (and (not= "rf-reify-vtable" tc/*fault*) (contains? (:names (attrs-of d)) "track_caller") (not (contains? (:names (attrs-of m)) "track_caller")))
+    [d (vec (erase-regions args)) (reify-mangle d args)]))
+
 (defn- local-impl-method
   "The local impl of trait TR for the type C: its associated function named NM, or nil; queue 600 H6: with SARGS (the trait's
   arguments after Self), an impl of the trait at those arguments (`impl Bar<i32> for S2`, not `impl Bar<bool> for S2`)"
@@ -3641,7 +3688,7 @@
                                    (let [sig (c/fn-sig im) recv (first (:inputs sig))]
                                      (when-not (#{:ref :ptr} (first recv))
                                        (throw (ex-info "mono: a by-value receiver's vtable shim" {:fact :vtable}))))
-                                   [:fn (instance-symbol {:def im :args []})])
+                                   [:fn (or (nth (vtable-reified m im []) 2 nil) (instance-symbol {:def im :args []}))])
                                  ;; RF14: the entry's instance by trait resolution (an impl's method, std's or a generic one, or the
                                  ;; trait's default body), the method's trait the object's principal or one without parameters of
                                  ;; its own (its arguments C alone)
@@ -3649,13 +3696,26 @@
                                    ;; (rust-unsize-run-1224: as a callee's: `<i32 as Debug>::fmt` was named without the program's crate, a symbol no one defines)
                                    ;; (an instance of type arguments is the program's own whatever its attributes are: `<&str as Debug>::fmt`)
                                    (when-not (or (:shim i) (some type-arg? (:args i)) (= tc/*fault* "rf-vtable-attrs")) (attrs-told! (:def i) :vtable))
-                                   [:fn (if (= :vtable (:shim i)) (vtable-shim-mangle (:def i) (:args i)) (instance-symbol i))])))))}))
+                                   [:fn (if (= :vtable (:shim i)) (vtable-shim-mangle (:def i) (:args i)) (or (nth (vtable-reified m (:def i) (:args i)) 2 nil) (instance-symbol i)))])))))}))
 
-(declare closure-fnptr-casts)
+(declare closure-fnptr-casts virtual-call?)
 
 ;; queue 600e (the host's review batch B, 4): true in rsi-build's native run, where unit-refs takes an `#[inline(always)]` function
 ;; taken by reference (a reified pointer, a vtable's method) as rustc's collector does; C6's L2 (lib-unit) leaves them out
 (def ^:dynamic *refs-inline-always* false)
+
+;; rust-run-takes-1224: true in a run's rounds, where unit-refs names the ReifyShim a reified #[track_caller] function's pointer is
+(def ^:dynamic *reify-shims* false)
+
+(defn- reify-shim-of
+  "rust-run-takes-1224: the ReifyShim the function item [D ARGS] is as a pointer (Instance::resolve_for_fn_ptr, call-fsym's rule):
+  a virtual instance's (a trait method on its trait object), a #[track_caller] item's; [def args symbol \"reify-shim\"], else nil"
+  [d args]
+  (let [args (erase-regions args)
+        [cd cargs] (if (and (trait-method? d) (virtual-call? d args)) [d args]
+                       (let [[cd ca shim] (try (resolve-instance d args) (catch Throwable _ nil))]
+                         (when (and cd (nil? shim) ((:names (attrs-of cd)) "track_caller")) [cd (erase-regions ca)])))]
+    (when cd [cd cargs (reify-mangle cd cargs) "reify-shim"])))
 
 (defn unit-refs
   "queue 600 (C6 L2 over the closure): within build-program's bindings, the instances BODIES take by reference rather than by a
@@ -3689,6 +3749,15 @@
                        (when-let [sym (try (instance-symbol (cond-> {:def def :args (erase-regions args)} (and fp? shim) (assoc :shim shim))) (catch Throwable _ nil))]
                          (cond-> [def (erase-regions args) sym] fp? (conj "fnptr-shim"))))))]
         (vec (distinct (concat
+                        (when (and *reify-shims* (not= "rf-reify-shim" tc/*fault*))
+                          (for [b bodies blk (:blocks b) st (:stmts blk)
+                                :when (and (seq? st) (= 'assign (first st)))
+                                :let [rv (nth st 2 nil)]
+                                :when (and (seq? rv) (= 'cast (first rv)) (str/starts-with? (str (second rv)) "PointerCoercion(ReifyFnPointer"))
+                                :let [[_ ft] (reified-item b rv)]
+                                :when (and (vector? ft) (= :fndef (first ft)) (not (intrinsic? (second ft))))
+                                :let [x (reify-shim-of (second ft) (nth ft 2))] :when x]
+                            x))
                         (for [b bodies [d0 args0] (distinct (fnconsts b))
                               :let [r (try (resolve-instance d0 (erase-regions args0)) (catch Throwable _ nil))]
                               :when r
@@ -3702,7 +3771,7 @@
                                     x (if (and i (= :vtable (:shim i)) (= "core::ops::function::FnOnce::call_once" (:def i)))
                                         (when-let [sym (try (vtable-shim-mangle (:def i) (:args i)) (catch Throwable _ nil))]
                                           [(:def i) (erase-regions (:args i)) sym "vtable-shim"])
-                                        (when i (inst i)))]
+                                        (when i (or (when *reify-shims* (when-let [r (when (nil? (:shim i)) (vtable-reified m (:def i) (:args i)))] (conj r "reify-shim"))) (inst i))))]
                               :when x]
                           x)
                         ;; (queue 600g: and each closure a body reifies as a function pointer, ClosureFnPointer: its ClosureOnceShim,
@@ -3907,7 +3976,6 @@
                                                 blocks)))))
          (catch Throwable _ b))))
 
-(declare virtual-call?)   ; queue 600l: program-facts' reified trait methods, below
 (defn program-facts
   "Within build-program's bindings: the program's native facts over its built BODIES ([[name body err] ...]); STD-CALLS (RFP49
   (a)): the record's std bodies' function constants [PATH ARG-FORMS], whose local instances the collector adds"
@@ -3996,6 +4064,8 @@
                               (let [f (first forms) st (when (seq? f) (nth f 2 nil))]
                                 (when (and (seq? st) (= 'closure (first st)))
                                   (let [d (get closure-by-name (str (second st)))] (when (and d (local-instance? d [])) d))))))
+          ;; (a path of several, two blocks' functions of one name, names none)
+          fn-by-path (into {} (for [[p ds] (group-by #(try (print-path (:id %)) (catch Throwable _ nil)) fn-defs) :when (and p (= 1 (count ds)))] [p (:id (first ds))]))
           std-roots (distinct (for [[path forms] std-calls
                                     :let [r (try (let [[d args] (std-call path forms)] (resolve-instance d args)) (catch Throwable _ nil))
                                           k (if r
@@ -4005,9 +4075,14 @@
                                                       ;; thread_local!'s `__rust_std_internal_init_fn` passed to std's
                                                       ;; LazyStorage::get_or_init): the shim calls the function, so it is collected
                                                       (= shim "fnptr-shim")
-                                                      (let [self (first (filter type-arg? rargs))]
-                                                        (when (and (vector? self) (= :fndef (first self)) (number? (second self)))
-                                                          (local-key (second self) (vec (nth self 2 []))))) 
+                                                      (let [self (first (filter type-arg? rargs)) st (let [f (first forms)] (when (seq? f) (nth f 2 nil)))
+                                                            ;; (rust-run-takes-1224: the record's form gives the item's path, no def: a generic one's
+                                                            ;; instance, `it.map(seen)` of `fn seen<T>`, was called and defined nowhere)
+                                                            id (when (and (vector? self) (= :fndef (first self)))
+                                                                 (or (when (number? (second self)) (second self))
+                                                                     (when (and (seq? st) (= 'fndef (first st)) (not= tc/*fault* "rf-item-instance"))
+                                                                       (get fn-by-path (str/replace (str (second st)) #"::<.*$" "")))))]
+                                                        (when id (local-key id (vec (nth self 2 [])))))
                                                       :else nil))
                                               (fn-call-closure path forms))]
                                     :when k]
@@ -4460,6 +4535,23 @@
           (when-not (and kind (#{:fndef :fnptr} (first f)) (= :tuple (first tup)) out (not= :err (first out)))
             (throw (ex-info "mono: a FnPtrShim's types" {:what (str "fnptr shim of " (pr-str f))})))
           {:body (passes/fnptr-shim kind f tup out)})))))
+
+(defn reify-shim-instance
+  "rust-run-takes-1224: within build-program's bindings, the ReifyShim of the item D at ARGS (passes/reify-shim), its call placed at
+  D's own span (build_call_shim's def_span: what Location::caller() says of a call through the pointer), as core-instance gives
+  an instance: {:body BODY}; a library item whose place its sources do not show is refused, never placed at 0:0"
+  [n d args]
+  (binding [*local* (local-crate n) *layouts* (atom {}) *def-order* (atom nil)]
+    (tc/with-solver (solver-def)
+      (fn []
+        (let [args (vec (erase-regions args)) {:keys [inputs output]} (c/fndef-sig d)
+              ty (fn [t] (let [t (c/subst t args)] (erase-regions (try (tc/normalize-deep t) (catch Throwable _ t)))))
+              sp (when (number? d) (:span (:node (c/def-of d))))
+              loc (cond (vector? sp) {:call-span (vec (take 2 (build/root-place sp)))}
+                        (string? d) (when-let [[f l col] (lib-fn-loc d)]
+                                      {:call-loc [(str @(requiring-resolve 'arbace.rust.front.core-check/rustc-src-prefix) "library/" f) l col]}))]
+          (when-not (and loc inputs output) (throw (ex-info (str "mono: a ReifyShim of " d " without its place") {:fact :callee})))
+          {:body (passes/reify-shim [:fndef d args] (mapv ty inputs) (ty output) loc)})))))
 
 (defn fnptr-shim-of
   "rust-tools-1222: within build-program's bindings, the FnPtrShim the call of D at ARGS resolves to (a Fn trait's method on a
