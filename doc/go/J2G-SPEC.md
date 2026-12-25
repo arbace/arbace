@@ -1586,7 +1586,7 @@ j2g's output has no Go type parameters (jrt's helpers may).
 - **A class is a struct.** Its first field embeds the superclass's struct (`jrt.Object` at the
   root), followed by its own instance fields in declaration order: `(struct APersistentVector
   ^int32 F_cnt ...)`. Superclass fields are reached through Go's promotion (`t.F_hash` for a
-  field of `ASeq` in a subclass) or, when a subclass hides them, through the embedded struct
+  field of `ASeq` in a subclass) or, when a subclass hides them, its `this$0` or `val$x` too, through the embedded struct
   (`(.-F_x (.-B t))`).
 - **The header** is `jrt.Object`, one 64-bit word holding the identity hash and the lock state
   (§5.8, §8.1). It also makes every object non-empty: Go may give distinct zero-size variables
