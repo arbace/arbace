@@ -607,8 +607,10 @@
   reflection makes them itself, of the argument the source gives, whose own conversions stay."
   [r]
   (let [ops (:ops r) defs (into {} (for [o ops :when (:r o)] [(:r o) o])) y (peek ops)
-        gone (set (filter #(:clojure.placed (:a (defs %))) (:in y)))]
-    (assoc r :ops (conj (vec (remove #(contains? gone (:r %)) (pop ops))) (assoc y :in (mapv #(if (gone %) (first (:in (defs %))) %) (:in y)))))))
+        placed? #(:clojure.placed (:a (defs %))) from #(first (:in (defs %)))
+        gone (set (mapcat #(take-while placed? (iterate from %)) (:in y)))
+        source #(first (drop-while gone (iterate from %)))]
+    (assoc r :ops (conj (vec (remove #(contains? gone (:r %)) (pop ops))) (assoc y :in (mapv source (:in y)))))))
 
 (declare emit-op)
 
@@ -739,6 +741,8 @@
         ;; an operation's arguments, a parameter under another name none
         named (fn [o] (let [xs (case (:op o) core.call-indirect (subvec (:in o) 1) clj.proto (:args (:a o)) (:in o)) re (set (:clojure.renamed (:a o)))]
                         (if (empty? re) xs (vec (map-indexed (fn [i v] (when-not (re i) v)) xs)))))
+        ;; an argument as the source gives it, before the call's own conversion of it (CLJE-19): the box's operand, RT's cast of a cast to Number
+        given (fn [v] (let [from (fn [v] (first (:in ((:def ctx) v))))] (if (:clojure.converted (:a ((:def ctx) v))) (from (from (from v))) v)))
         w (fn w [r]
             (doseq [o (:ops r)]
               (when-let [sig (probe o)]
@@ -747,7 +751,7 @@
                          (some (fn [v] (or (idx v)
                                            (let [d ((:def ctx) v)]
                                              (and d (probe d) (contains? long-valued (second (split-member (:member (:a d))))) (some idx (named d))))))
-                               (named o)))
+                               (map given (named o))))
                 (reset! passes true))
               (when-not (#{'obj.closure 'obj.object 'unit.class 'clj.letfn} (:op o)) (run! w (:rs o)))))]
     (when (and (not rest?) (<= 1 n 4))
@@ -778,21 +782,27 @@
 
 (defn- psig-classes [{:keys [params ret]}] (let [c (fn [t] (if (= t "L") Object (prim-of t)))] {:params (mapv c params) :ret (c ret)}))
 
+(def ^:private out-convs
+  "The conversions of a call's value its unboxed entry spares (c2j's consumer-conv), by member: [REPRESENTATION CONVERSION]."
+  {"arbace.lang.RT/longCast" ["J" :unbox] "arbace.lang.RT/doubleCast" ["D" :unbox]
+   "arbace.lang.RT/uncheckedLongCast" ["J" :unbox-unchecked] "arbace.lang.RT/uncheckedDoubleCast" ["D" :unbox-unchecked]})
+
 (defn- param-casts
   "A clause's region without its first operations, RT's casts of its primitive parameters (method-body's, one a J or D of the
-  signature's), and the values they give: [REGION [VALUE-OR-nil ...]]."
+  signature's, each of the parameter cast to Number), and the values they give: [REGION [VALUE-OR-nil ...]]."
   [region params]
   (loop [ps (map vector (:args region) params) ops (:ops region) vs []]
     (if-let [[[v t] & more] (seq ps)]
       (if (= t "L")
         (recur more ops (conj vs nil))
-        (let [o (first ops)]
-          (when-not (and (= 'obj.call (:op o)) (= [v] (:in o)) (#{"arbace.lang.RT/longCast" "arbace.lang.RT/doubleCast"} (:member (:a o))))
+        (let [[c o] ops]
+          (when-not (and (= 'obj.cast (:op c)) (= [v] (:in c)) (= "java.lang.Number" (:class (:a c)))
+                         (= 'obj.call (:op o)) (= [(:r c)] (:in o)) (out-convs (:member (:a o))))
             (refuse :sig "a primitive parameter not converted on entry"))
-          (recur more (subvec ops 1) (conj vs (:r o)))))
+          (recur more (subvec ops 2) (conj vs (:r o)))))
       [(assoc region :ops ops) vs])))
 
-(defn- cast-arg [t f] (if (= t "L") f (list (with-meta (if (= t "D") 'arbace.lang.RT/doubleCast 'arbace.lang.RT/longCast) (tagm '[java.lang.Object])) f)))
+(defn- cast-arg [ctx t f] (if (= t "L") f (e/number-cast f (prim-of t) (:unchecked-math ctx))))
 
 (defn- clause-methods
   "A clause's methods as c2j's emit-fn-class! makes them: invoke or doInvoke; beside them invokePrim of a primitive signature,
@@ -824,7 +834,7 @@
         [(list 'method (public 'invokePrim) (ret eps (:ret sig))
                (body (concat (map (fn [v s] [v {:form s}]) args psyms) (for [[v s] (map vector vs psyms) :when v] [v {:form s}])) r))
          (list 'method (public 'invoke) (into this psyms)
-               (box (list* '.invokePrim 'this 'self (map (fn [s t] (cast-arg t s)) psyms (:params sig))) (:ret sig)))])
+               (box (list* '.invokePrim 'this 'self (map (fn [s t] (cast-arg ctx t s)) psyms (:params sig))) (:ret sig)))])
       mask
       (let [infos (mapv (fn [s k] (when k {:l (symbol (str s "_l")) :b (symbol (str s "_b"))})) psyms mask)
             wps (into this (mapcat (fn [s i] (if i [(tag (:l i) "J") (vary-meta (tag (:b i) "L") assoc :mutable true)] [s])) psyms infos))
@@ -1073,22 +1083,17 @@
     (push ctx st o (list 'label lbl (if number (list 'when (list 'instance? 'java.lang.Number (:form x)) sw) sw) (region-form ctx (first rs)))
           (if r ((:types ctx) r) "L") true)))
 
-(defn- cast-of "RT's cast of reference f to a long or a double, class p (an entry's parameter, F6)." [^Class p f]
-  (list (with-meta (if (= p Double/TYPE) 'arbace.lang.RT/doubleCast 'arbace.lang.RT/longCast) (tagm '[java.lang.Object])) f))
-
 (defn- prim-arg
   "Argument x of a call of an unboxed entry, for its parameter of class p, in temporary t (c2j's prim-arg): {:binds :gen, its boxed
-  value, :pri, its value as the entry takes it}: a box of p's type gives what it boxes."
-  [x ^Class p t]
+  value, :pri, its value as the entry takes it}: a box of p's type gives what it boxes, any other value is converted here."
+  [ctx x ^Class p t]
   (let [rt ({Long/TYPE "J" Double/TYPE "D"} p) c (:const x)]
     (cond
       (= p Object) {:binds [(tag t "L") (:form x)] :gen t :pri t}
-      (number? c) {:binds [] :gen (:form x)
-                   :pri (cond (and (= rt "J") (instance? Long c)) (long c)
-                              (and (= rt "D") (instance? Double c)) (@#'e/double-form c)
-                              :else (cast-of p (:form x)))}
+      (and (= rt "J") (instance? Long c)) {:binds [] :gen (:form x) :pri (long c)}
+      (and (= rt "D") (instance? Double c)) {:binds [] :gen (:form x) :pri (@#'e/double-form c)}
       (= rt (:raw-ty x)) {:binds [(tag t rt) (:raw x)] :gen (box t rt) :pri t}
-      :else {:binds [(tag t "L") (:form x)] :gen t :pri (cast-of p t)})))
+      :else {:binds [(tag t rt) (e/number-cast (:form x) p (:unchecked-math ctx))] :gen (box t rt) :pri t})))
 
 (defn- spec-arg
   "Argument x of a call of a worker, for its parameter taken as a long when k, in temporary t (c2j's spec-arg): {:binds :gen :pass,
@@ -1103,15 +1108,10 @@
               {:binds [(tag t "L") (:form x)] :gen t :guard (list 'instance? 'java.lang.Long t)
                :pass [(list '.longValue (list 'cast 'java.lang.Long t)) t]})))
 
-(def ^:private out-convs
-  "The conversions of a call's value its unboxed entry spares (c2j's consumer-conv), by member: [REPRESENTATION CONVERSION]."
-  {"arbace.lang.RT/longCast" ["J" :unbox] "arbace.lang.RT/doubleCast" ["D" :unbox]
-   "arbace.lang.RT/uncheckedLongCast" ["J" :unbox-unchecked] "arbace.lang.RT/uncheckedDoubleCast" ["D" :unbox-unchecked]})
-
 (defn- call-out
   "The conversion the one use of a call's value v makes of it, [REPRESENTATION CONVERSION], or nil: one the place makes, not the source."
   [ctx v]
-  (let [u ((:user ctx) v)]
+  (let [u ((:user ctx) v) u (if (and (= 'obj.cast (:op u)) (= "java.lang.Number" (:class (:a u)))) ((:user ctx) (:r u)) u)]
     (when (and (= 'obj.call (:op u)) (:clojure.taken (:a u))) (out-convs (:member (:a u))))))
 
 (defn- linked-var
@@ -1133,7 +1133,7 @@
   (let [deep @#'e/deep
         [psig mask] (e/site-facts v (count xs))
         syms {:r (gs ctx "root-") :w (gs ctx "linked-") :f (gs ctx "ifn-") :as (mapv (fn [_] (gs ctx "arg-")) xs)}
-        ps (cond psig (mapv prim-arg xs (:params psig) (:as syms))
+        ps (cond psig (mapv #(prim-arg ctx %1 %2 %3) xs (:params psig) (:as syms))
                  mask (mapv #(spec-arg ctx %1 %2 %3) xs mask (:as syms)))
         [t conv] (when psig (call-out ctx (:r o)))
         out (= t ({Long/TYPE "J" Double/TYPE "D"} (:ret psig) :none))

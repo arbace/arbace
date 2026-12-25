@@ -104,4 +104,4 @@ lock cmpxchg8b (%rbp)	# ok ours: [0xf0,0x0f,0xc7,0x4d,0x00]
 lock cmpxchgb %ah, (%r8)	# refuse ours: refused
 lock xaddb %ah, (%r8)	# refuse ours: refused
 mfence	# ok ours: [0x0f,0xae,0xf0]
-lock movq %rax, (%rbx)	# either ours: [0xf0,0x48,0x89,0x03]
+lock movq %rax, (%rbx)	# either ours: refused

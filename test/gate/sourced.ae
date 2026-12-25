@@ -1,0 +1,182 @@
+;; What the shell scripts of a checkout source, read from their text (planner-source-1224; decided as recommended, not the
+;; user's ruling): the planner (test/gate/plan.ae) keys a step over the files its scripts source, transitively, beside those
+;; its inputs name, so that a changed library moves the key of every step that can load it.
+;;
+;; Seen: `.` or `source` at a command's start, its path
+;;   - written out, after $root or after any variable ($r/bin/lib/X: the part from bin/, test/ or tools/ on);
+;;   - beside the script ($(dirname "$0")/X, ${BASH_SOURCE%/*}/X, their `cd ... && pwd`);
+;;   - through a variable the same file assigns, or a `for` over words (each value taken);
+;;   - with a part unknown after a written directory of bin/, test/ or tools/: every file of that pattern.
+;; Over-read, never under: a line in a here-document or a string that looks like a source counts.
+;; Unread: anything else (`. "$1"`, a file of a scratch directory). Never dropped: (reading) gives it, and the planner fails
+;; on one that test/gate/source-judged.edn does not list.
+(ns gate.sourced
+  (:require [arbace.string :as str]))
+
+(def ^:private top #"^(?:bin|test|tools)/")
+
+(defn- normalize
+  "PATH without its . and .. parts; nil when it leaves the checkout"
+  [^String path]
+  (loop [[s & more :as ps] (seq (str/split path #"/")), acc []]
+    (cond (nil? ps) (str/join "/" acc)
+          (or (= s "") (= s ".")) (recur more acc)
+          (= s "..") (when (seq acc) (recur more (pop acc)))
+          :else (recur more (conj acc s)))))
+
+(defn- here-forms
+  "LINE with the forms that name the script's own directory written @DIR"
+  [^String line]
+  (-> line
+      ;; a default is what the text says: ${V:-path}
+      (str/replace #"\$\{[A-Za-z_0-9]+:-((?:[^{}]|\$\{[^}]*\})*)\}" "$1")
+      (str/replace #"\$\(dirname (?:-- )?(?:\"[^\"]*\"|\$\([^()]*\)|[^()\"$]+|\"\$\([^()]*\)\")\)" "@DIR")
+      (str/replace #"\$\{(?:BASH_SOURCE(?:\[0\])?|0)%/\*\}" "@DIR")
+      (str/replace #"\$\((?:CDPATH= )?cd (?:-P )?(?:-- )?\"?(@DIR[^\"$) ]*)\"?(?: 2>/dev/null)? && pwd(?: -P)?\)" "$1")))
+
+(def ^:private command #"(?:^|[;&|({!]|\bthen|\bdo|\belse|\bif)\s*(?:\.|source)\s+(\"[^\"]*\"|'[^']*'|[^\s;&|()<>]+)")
+;; (a source inside a quoted command, bash -c '. bin/lib/x': the path written out alone, so no program's text is read as one)
+(def ^:private quoted #"['\"]\s*(?:\.|source)\s+((?:\$\{?root\}?/)?bin/lib/[A-Za-z0-9_./-]+)")
+
+(defn- args
+  "the arguments of TEXT's source commands"
+  [^String text]
+  (distinct
+;; (split and includes? first: a third of a regular expression's time over the checkout's scripts)
+   (for [l (str/split-lines text)
+         :when (and (or (str/includes? l ". ") (str/includes? l "source ") (str/includes? l ".\t")) (not (re-find #"^\s*#" l)) (or (re-find command l) (re-find quoted l)))
+         :let [l (here-forms l)]
+         re [command quoted]
+         [_ a] (re-seq re l)
+         :let [a (str/replace a #"^(?:\\?[\"'])+|(?:\\?[\"'])+$|\\$" "")]
+         :when (seq a)]
+     a)))
+
+(defn- values
+  "what TEXT assigns to the variable V: each right side of V=, and each word of a `for V in`"
+  [^String text v]
+  (let [assigned (for [[_ a] (re-seq (re-pattern (str "(?m)(?:^|[;&|({]|\\blocal|\\bexport|\\breadonly)[ \\t]*(?:[A-Za-z_][A-Za-z0-9_]*=\\S*[ \\t]+)*\\b" v "=(\"[^\"\\n]*\"|[^\\s;&|()\"']*)"))
+                                     text)
+                       :let [a (str/replace a #"^\"|\"$" "")]
+                       :when (seq a)]
+                   a)
+        looped (for [[_ ws] (re-seq (re-pattern (str "\\bfor[ \\t]+" v "[ \\t]+in[ \\t]+([^\\n;]+)")) text)
+                     w (str/split (str/trim ws) #"[ \t]+")]
+                 (str/replace w #"[\"']" ""))]
+    (distinct (concat assigned looped))))
+
+(defn- resolve-arg
+  "the paths ARG of the script P (its text TEXT) names: {:paths [...]} of the checkout (none when it names a file outside
+  it), or {:unread true}; :missing [path] beside no paths for one written out under bin/, test/ or tools/ that is no file"
+  [files ^String p ^String text ^String arg depth]
+  (let [dir (if (str/includes? p "/") (subs p 0 (.lastIndexOf p "/")) "")
+        a (-> arg (str/replace "@DIR" dir) (str/replace #"^\$\{?(?:root|ROOT|main)\}?/" ""))
+        a (if (and (str/starts-with? a "/") (str/starts-with? arg "@DIR")) (subs a 1) a)
+        ;; after any variable, the part from bin/, test/ or tools/ on, written out
+        tail (second (re-find #"(?:\$[A-Za-z_0-9]+|\$\{[^}]*\})/((?:bin|test|tools)/[^$*]*)$" a))]
+    (cond
+      (not (str/includes? a "$"))
+      (let [q (normalize a)]
+        (cond (and q (contains? files q)) {:paths [q]}
+              ;; (written out and no file of the checkout: another tree's, or made at run time under .tmp)
+              (and (str/includes? a "/") (or (str/starts-with? a "/") (re-find top a)))
+              ;; (of this checkout by its own text, so a library the script cannot load: an input missing, said by the plan)
+              (cond-> {:paths []} (and (zero? depth) q (not (str/starts-with? a "/")) (re-find top q)) (assoc :missing [q]))
+              :else {:unread true}))
+      (and tail (contains? files tail)) {:paths [tail]}
+      :else
+      (let [[_ v] (re-find #"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?" a)
+            found (when (and v (< depth 3))
+                    (for [value (values text v)
+                          :let [value (here-forms value)]
+                          :when (not (str/includes? value (str "$" v)))]
+                      (resolve-arg files p text (str/replace arg (re-pattern (str "\\$\\{" v "\\}|\\$" v "(?![A-Za-z0-9_])")) (fn [_] value))
+                                   (inc depth))))]
+        (if (and (seq found) (not-any? :unread found))
+          {:paths (vec (distinct (mapcat :paths found)))}
+          ;; a written directory and an unknown part: every file of the pattern
+          (let [g (str/replace a #"\$\{[^}]*\}|\$\([^)]*\)|\$[A-Za-z_0-9@*]+" "*")]
+            (if (and (re-find #"^(?:bin|test|tools)/(?:[^/*]+/)*[^/]*\*" g) (not (re-find #"/\*$|[${}()]" g)))
+              (let [re (re-pattern (str "^" (str/join "[^/]*" (map #(java.util.regex.Pattern/quote %) (str/split g #"\*" -1))) "$"))
+                    ms (filterv #(re-find re %) (keys files))]
+                (if (seq ms) {:paths ms} {:unread true}))
+              {:unread true})))))))
+
+(defn- shell?
+  "is the file P of the checkout at ROOT a shell script (or a library one sources)"
+  [root ^String p]
+  (and (boolean (re-find top p))
+       (or (str/ends-with? p ".bash") (str/ends-with? p ".sh")
+           (let [f (java.io.File. (str root "/" p))]
+             (and (not (str/includes? (.getName f) "."))
+                  (.isFile f)
+                  (with-open [r (arbace.java.io/reader f)]
+                    (boolean (re-find #"^#!.*\b(?:ba)?sh\b" (str (.readLine r))))))))))
+
+(defn reader
+  "a memoized reading of the checkout at ROOT, FILES a map or set of its files: (read P) {:paths [sourced file ...]
+  :unread [argument ...]} of the shell script P, nil for any other file. A library sourced is read the same, its name
+  whatever it is"
+  [root files]
+  (let [memo (atom {})
+        parse (fn [p]
+                (let [text (slurp (str root "/" p))
+                      rs (for [a (args text)] [a (resolve-arg files p text a 0)])]
+                  {:paths (vec (distinct (mapcat (comp :paths second) rs)))
+                   :unread (vec (for [[a r] rs :when (:unread r)] a))
+                   :missing (vec (for [[a r] rs, q (:missing r)] [a q]))}))]
+    (fn [p & [sourced?]]
+      (if-let [e (find @memo [p sourced?])]
+        (val e)
+        (let [v (when (and (contains? files p) (or sourced? (shell? root p))) (parse p))]
+          (swap! memo assoc [p sourced?] v)
+          v)))))
+
+(defn- each
+  "(map f COLL), a thread a processor, on a pool of its own shut down after: pmap's pool held the plan's process a minute after
+  its end"
+  [f coll]
+  (let [pool (java.util.concurrent.Executors/newFixedThreadPool (.availableProcessors (Runtime/getRuntime)))]
+    (try (mapv (fn [^java.util.concurrent.Future r] (.get r)) (.invokeAll pool (mapv (fn [x] (fn [] (f x))) coll)))
+         (finally (.shutdown pool)))))
+
+(defn- sourcing
+  "the files of FILES that are shell scripts with a source command"
+  [read files]
+  (let [maybe (filterv #(and (re-find top %) (re-find #"(?:\.bash|\.sh|/[^./]+)$" %)) (keys files))]
+    (into #{} (keep identity) (each #(let [r (read %)] (when (or (seq (:paths r)) (seq (:unread r)) (seq (:missing r))) %)) maybe))))
+
+(defn judged-files
+  "JUDGED (test/gate/source-judged.edn) with its files written out, a directory's (ending in /) every file of FILES below:
+  {script {argument [file ...]}}, closure's JUDGED (once: a directory is a walk of FILES)"
+  [files judged]
+  (into {} (for [[p by] judged]
+             [p (into {} (for [[a [_ & fs]] by]
+                           [a (vec (for [f fs
+                                         q (if (str/ends-with? f "/") (filter #(str/starts-with? % f) (keys files)) [f])
+                                         :when (contains? files q)]
+                                     q))]))])))
+
+(defn closure
+  "what the scripts of SEL source, transitively, by READ (reader): {:paths the files sourced, :unread the set of [script
+  argument] that JUDGED (judged-files) does not list, :missing the set of [script argument path] of a path written out that is
+  no file, but a listed one}; a listed argument's files are sourced too"
+  [read judged sel]
+  (loop [todo (vec (for [p sel] [p false])), seen #{}, paths #{}, unread #{}, missing #{}]
+    (if-let [[p sourced?] (peek todo)]
+      (if (seen p)
+        (recur (pop todo) seen paths unread missing)
+        (if-let [{ps :paths us :unread ms :missing} (read p sourced?)]
+          (let [by (get judged p)
+                ps (reduce #(into %1 (get by %2)) ps us)]
+            (recur (into (pop todo) (for [q ps] [q true])) (conj seen p) (into paths ps)
+                   (into unread (for [a us :when (not (contains? by a))] [p a]))
+                   (into missing (for [[a q] ms :when (not (contains? by a))] [p a q]))))
+          (recur (pop todo) (conj seen p) paths unread missing)))
+      {:paths paths, :unread unread, :missing missing})))
+
+(defn reach
+  "{script closure} for every shell script of FILES with a source command, by READ and JUDGED (judged-files): a step's
+  sourced files are the union over its own scripts. Walked once a plan; in parallel (each)"
+  [read files judged]
+  (into {} (each (fn [p] [p (closure read judged [p])]) (sourcing read files))))

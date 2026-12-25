@@ -340,6 +340,37 @@
     (map? e) (into {} (map (fn [[k v]] [k (resolve-expr ctx v)]) e))
     :else e))
 
+(defn- uses-sym?
+  "Whether the expression `e` names the symbol `n`, directly or through a variable's value (MCExpr's isSymbolUsedInExpression, for
+  parseAssignmentExpression's cyclic dependency)."
+  [ctx e ^String n]
+  (let [n (canon-name ctx n)
+        walk (fn walk [e seen]
+               (let [s (cond (symbol? e) (name e) (and (seq? e) (= 'sym (first e))) (str (second e)))]
+                 (cond s (let [c (canon-name ctx s)]
+                           (or (= c n)
+                               (and (not (seen c))
+                                    (when-let [a (.get ^java.util.LinkedHashMap (:symbols ctx) c)]
+                                      (some-> (:var @a) (walk (conj seen c)))))))
+                       (and (seq? e) (= 'at (first e))) (walk (second e) seen)
+                       (seq? e) (some #(walk % seen) (rest e))
+                       :else false)))]
+    (boolean (walk e #{}))))
+
+(defn- value-now
+  "The value of an assignment's expression `e` at the assignment (asm-set-self-1224): each variable it names replaced by its value
+  then (already so taken), the whole folded to a number when it is absolute; a label's or an undefined symbol's name kept."
+  [ctx e]
+  (let [^java.util.LinkedHashMap m (:symbols ctx)
+        walk (fn walk [e]
+               (let [s (cond (symbol? e) (name e) (and (seq? e) (= 'sym (first e))) (str (second e)))]
+                 (cond s (let [a (.get m (canon-name ctx s))] (if (and a (some? (:var @a))) (:var @a) e))
+                       (and (seq? e) (= 'at (first e))) e
+                       (seq? e) (apply list (first e) (map walk (rest e)))
+                       :else e)))
+        e2 (walk e)]
+    (if-let [v (const-value e2 @(:syms ctx))] v e2)))
+
 (defn visit-syms!
   "Registers the symbols an expression names, left to right (MCStreamer::visitUsedExpr)."
   [ctx e]
@@ -1061,12 +1092,30 @@
             ;; (RV9: popSection's changeSection back, a new fragment)
             (when (and cur (:subsections *arch*)) (new-fragment! cur 1)))
           (swap! sym assoc :common [size al])))
-      ("set" "equ" "=")
-      (let [[s e] args n (sym-name s) e (resolve-expr ctx e) sym (symbol! ctx n)]
+      ;; (dropped-words-2-1224: `.equiv` is `.equ` of a symbol not defined before, an error when it is, a label or a
+      ;; variable (AsmParser's parseDirectiveSet with allow_redef false, MCParserUtils::parseAssignmentExpression's "redefinition
+      ;; of 'NAME'"; gas's `.equiv` likewise): it had been refused by name, `directive: .equiv`. Main's word of 2026-12-24, against
+      ;; gas 2.45.1 and llvm-mc 23: a symbol `.equiv` defined is not defined again by `.set`, `.equ` or `=` (both refuse; ours
+      ;; had taken the new value), and a missing value is parseComma's "expected comma".)
+      ;; (asm-set-self-1224: the value is taken at the assignment, as gas and llvm-mc take it: each variable it names stands for its
+      ;; value then, folded to a number when that is absolute (`.set i, 1; .set i, i+1` is 2, a `.rept` counter counts, `.set b, a`
+      ;; keeps a's value of then when a is set again); a label's or an undefined symbol's expression stays one. It had been
+      ;; looked up at each use: a variable defined from itself overflowed the stack, `.set b, a` followed a later `.set a`, and a
+      ;; chain naming its last link more than once took exponential time. A value that still names its own symbol, one with no
+      ;; value yet, is llvm-mc 23.1.5's "cyclic dependency detected for symbol 'NAME'" (gas: "symbol definition loop
+      ;; encountered"); an empty value, `.equiv a,`, is parsePrimaryExpr's "unknown token in expression", and a second one,
+      ;; `.equiv a, 1, 2`, parseEOL's "expected newline": both had been taken. Built as main ruled, not ruled by the user.)
+      ("set" "equ" "=" "equiv")
+      (let [_ (cond (< (count args) 2) (fail "expected comma")
+                    (nil? (second args)) (fail "unknown token in expression")
+                    (> (count args) 2) (fail "expected newline"))
+            [s e0] args n (sym-name s) e0 (resolve-expr ctx e0) e (value-now ctx e0) sym (symbol! ctx n)]
+        (when (uses-sym? ctx e n) (fail (str "cyclic dependency detected for symbol '" n "'")))
+        (when (or (:equiv @sym) (and (= "equiv" h) (or (:chunk @sym) (some? (:var @sym))))) (fail (str "redefinition of '" n "'")))
         (when (:chunk @sym) (fail "redefinition of a label"))
-        (visit-syms! ctx e)
+        (visit-syms! ctx e0)
         (register! ctx n)
-        (swap! sym assoc :var e :var-pos @(:pos ctx))
+        (swap! sym assoc :var e :var-pos @(:pos ctx) :equiv (= "equiv" h))
         (vswap! (:syms ctx) assoc n e))
       "file" (cond (and (= 1 (count args)) (string? (first args)))
                    (.add ^java.util.ArrayList (:files ctx) [(first args) (.size ^java.util.ArrayList (:order ctx))])

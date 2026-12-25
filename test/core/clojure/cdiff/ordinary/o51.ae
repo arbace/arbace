@@ -1,0 +1,38 @@
+;; a JSON reader and writer by hand
+(ns cdiff.o51
+  (:require [arbace.string :as str])
+  (:import (java.io PushbackReader StringReader)))
+
+(declare read-value)
+(defn peek-ch [^PushbackReader r] (let [c (.read r)] (when-not (neg? c) (.unread r c) (char c))))
+(defn skip [^PushbackReader r] (loop [] (let [c (.read r)] (cond (neg? c) nil (Character/isWhitespace c) (recur) :else (.unread r c)))))
+(defn expect [^PushbackReader r s] (doseq [e s] (let [c (.read r)] (when (not= c (int e)) (throw (ex-info "unexpected" {:want e :got (if (neg? c) :eof (char c))}))))))
+(defn read-str [^PushbackReader r]
+  (.read r)
+  (let [sb (StringBuilder.)]
+    (loop [] (let [c (char (.read r))]
+      (case c \" (str sb)
+        \\ (do (let [e (char (.read r))] (.append sb (case e \n \newline \t \tab \u (char (Integer/parseInt (apply str (repeatedly 4 #(char (.read r)))) 16)) e))) (recur))
+        (do (.append sb c) (recur)))))))
+(defn read-num [^PushbackReader r]
+  (let [sb (StringBuilder.)] (loop [] (let [c (.read r)] (if (and (pos? c) (or (Character/isDigit c) (#{\- \+ \. \e \E} (char c)))) (do (.append sb (char c)) (recur)) (when (pos? c) (.unread r c)))))
+    (let [s (str sb)] (if (re-find #"[.eE]" s) (Double/parseDouble s) (Long/parseLong s)))))
+(defn read-items [^PushbackReader r close item]
+  (.read r) (skip r)
+  (if (= close (peek-ch r)) (do (.read r) [])
+    (loop [out []] (let [out (conj out (item r))] (skip r) (let [c (char (.read r))] (cond (= c \,) (do (skip r) (recur out)) (= c close) out :else (throw (ex-info "expected , or close" {:got c}))))))))
+(defn read-value [r]
+  (skip r)
+  (let [c (peek-ch r)]
+    (case c \{ (into {} (read-items r \} (fn [r] (skip r) (let [k (read-str r)] (skip r) (expect r ":") [(keyword k) (read-value r)]))))
+      \[ (read-items r \] read-value) \" (read-str r) \t (do (expect r "true") true) \f (do (expect r "false") false) \n (do (expect r "null") nil)
+      nil (throw (ex-info "eof" {})) (read-num r))))
+(defn parse [s] (read-value (PushbackReader. (StringReader. s))))
+(defn write [x]
+  (cond (nil? x) "null" (string? x) (str \" (str/escape x {\" "\\\"" \\ "\\\\" \newline "\\n"}) \") (keyword? x) (write (name x))
+        (map? x) (str "{" (str/join "," (map (fn [[k v]] (str (write k) ":" (write v))) x)) "}") (coll? x) (str "[" (str/join "," (map write x)) "]") :else (str x)))
+
+(defn -main [& args]
+  (let [s "{\"a\": [1, 2.5, -3e2, true, null], \"b\": {\"c\": \"x\\ny \\u0041 \\\"q\\\"\"}, \"e\": [], \"f\": {}}" v (parse s)]
+    (prn v) (println (write v)) (prn (= v (parse (write v)))))
+  (doseq [bad ["[1 2]" "{\"a\" 1}" "" "tru"]] (prn (try (parse bad) (catch arbace.lang.ExceptionInfo e [(ex-message e) (ex-data e)])))))

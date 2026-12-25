@@ -516,7 +516,7 @@
                                     (or (Bytecode/overpass m) (== 0 (bit-and-int (.-flags old) 0x0400))
                                         (== 0 (bit-and-int (.-flags m) 0x0400))))))
                   (.add again key))
-                (when (or (and (nil? old) (not (Bytecode/worldImplements ws key)))
+                (when (or (and (nil? old) (not (if (== 0 (bit-and-int (.-flags m) 0x0400)) (Bytecode/worldHides ws key) (Bytecode/worldImplements ws key))))
                           (and (some? old) (.-iface (.-k old)) (not (== 0 (bit-and-int (.-flags old) 0x0400))))
                           (and (some? old) (.-iface (.-k old)) (== 0 (bit-and-int (.-flags m) 0x0400))
                                (not (identical? (.-k old) (.-k m)))
@@ -532,7 +532,15 @@
           (let [e (cast java.util.Map$Entry (.next it))
                 m (cast Compiler$CF$Meth (.getValue e))]
             (when (== 0 (bit-and-int (.-flags m) 0x000A))
-              (.put vt (.getKey e) m)))))))
+              (.put vt (.getKey e) m)))))
+      ;; what an interface of the program gives, beside the world's; of an interface a conflict alone (I.super.m())
+      (let [it (.iterator (java.util.ArrayList. (.entrySet vt)))]
+        (while (.hasNext it)
+          (let [e (cast java.util.Map$Entry (.next it))
+                m (cast Compiler$CF$Meth (.getValue e))]
+            (when (or (.-iface (.-k m)) (Bytecode/overpass m))
+              (let [key (cast String (.getKey e)) r (Bytecode/mixedMethod k key m)]
+                (when (not (identical? r m)) (.put vt key r)))))))))
 
   ;; ---------------------------------------------------------------------------------------------
   ;; publishing (arbace.classes.interp/publish!): the members to the host (Dyn's slots, reflection's member tables)
@@ -588,6 +596,16 @@
         (.put IMPLEMENTED c ks))
       (.contains ks key)))
 
+  ;; whether class c of the world (nil: none) or a superclass of it declares the public method of key, an abstract one too, which hides
+  ;; an interface's default (JVMS 5.4.6 step 1 before 2, 5.4.3.3: AbstractCollection's size beside a program's default size(), classes
+  ;; compiled apart: AbstractMethodError)
+  (method ^:public ^:static worldHides ^boolean [^Class c ^String key]
+    (when (Bytecode/worldImplements c key) (return true))
+    (loop [^Class x c]
+      (cond (nil? x) false
+            (let [f (Bytecode/declaredFlags x key)] (and (>= f 0) (not (== 0 (bit-and-int f 1))))) true
+            :else (recur (.getSuperclass x)))))
+
   ;; whether vtable entry m is no method of the class file but the error a call of it throws (defaultMethod's)
   (method ^:public ^:static overpass ^boolean [^Compiler$CF$Meth m] (not (== 0 (bit-and-int (.-flags m) 0x40000000))))
 
@@ -638,9 +656,117 @@
         (== n 1) one
         (== n 0) (if (.-iface k)
                      first
-                     (Bytecode/throwing k first 9 (java-str "Method " (.replace (.-iname k) \/ \.) "." (.-name first) (.-desc first)
+                     (Bytecode/throwing k first 9 (java-str "Method " (.-iname k) "." (.-name first) (.-desc first)
                                                             " is abstract")))
         :else (Bytecode/throwing k first 3 (.toString sb)))))
+
+  ;; the modifiers of the instance methods, neither static nor private, that a class of the world declares, by key
+  (field ^:private ^:static ^:final ^java.util.concurrent.ConcurrentHashMap DECLARED (java.util.concurrent.ConcurrentHashMap.))
+
+  ;; the modifiers of the method of key that class or interface x declares, neither static nor private, -1 without one: of a class
+  ;; of the program its Klass's, of the world its reflection's
+  (method ^:private ^:static declaredFlags ^int [^Class x ^String key]
+    (let [xk (Bytecode/klassOf x)]
+      (if (some? xk)
+          (let [m (.declared xk key)]
+            (if (and (some? m) (== 0 (bit-and-int (.-flags m) 0x000A))) (.-flags m) -1))
+          (let [^:mutable ^java.util.HashMap ms (cast java.util.HashMap (.get DECLARED x))]
+            (when (nil? ms)
+              (set! ms (java.util.HashMap.))
+              (let [a (.getDeclaredMethods x)]
+                (loop [^int i 0]
+                  (when (< i (alength a))
+                    (let [m (aget a i)]
+                      (when (== 0 (bit-and-int (.getModifiers m) 0x000A))
+                        (.put ms (java-str (.getName m)
+                                           (.descriptorString (java.lang.invoke.MethodType/methodType (.getReturnType m) (.getParameterTypes m))))
+                              (Integer/valueOf (.getModifiers m)))))
+                    (recur (unchecked-inc-int i)))))
+              (.put DECLARED x ms))
+            (let [f (cast Integer (.get ms key))] (if (nil? f) -1 (.intValue f)))))))
+
+  ;; the interfaces of x and its supertypes that declare the method of key, in HotSpot's order (a class, its superclass's, then its
+  ;; interfaces' as declared, each once); false when a class of x's superclass chain declares it, abstract or not
+  (method ^:private ^:static declarers ^boolean [^Class x ^String key ^java.util.ArrayList seen ^java.util.ArrayList out]
+    (when (or (nil? x) (.contains seen x)) (return true))
+    (.add seen x)
+    (when (>= (Bytecode/declaredFlags x key) 0)
+      (when (not (.isInterface x)) (return false))
+      (.add out x))
+    (when (not (Bytecode/declarers (.getSuperclass x) key seen out)) (return false))
+    (let [is (.getInterfaces x)
+          xk (Bytecode/klassOf x)
+          bc (if (some? xk) (Bytecode/ofKlass xk) nil)
+          ns (if (some? bc) (.-interfaces (.-cf bc)) nil)]
+      (loop [^int i 0]
+        (when (< i (alength is))
+          ;; a run-time class's getInterfaces has the program's first: the class file's order
+          (let [c (if (nil? ns)
+                      (aget is i)
+                      (loop [^int j 0]
+                        (cond (>= j (alength is)) (aget is i)
+                              (.equals (.replace (.getName (aget is j)) \. \/) (aget ns i)) (aget is j)
+                              :else (recur (unchecked-inc-int j)))))]
+            (Bytecode/declarers c key seen out))
+          (recur (unchecked-inc-int i)))))
+    true)
+
+  ;; class k's method of key when an interface of the program and one of the world both declare it and no class of k's chain does
+  ;; (classes compiled apart, world-conflict-1224): the program's default that is left, or a method that throws the selection's error, its
+  ;; texts as defaultMethod's; m, the table's, when no interface of the world declares it. arbace.classes.env's mixed-defaults
+  (method ^:private ^:static mixedMethod ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key ^Compiler$CF$Meth m]
+    (let [ds (java.util.ArrayList.)
+          sb (StringBuilder. "Conflicting default methods:")
+          ^:mutable ^Class one nil
+          ^:mutable ^int n 0
+          ^:mutable ^boolean world false
+          ^:mutable ^boolean body false]
+      (when (not (Bytecode/declarers (.-cls k) key (java.util.ArrayList.) ds)) (return m))
+      (loop [^int i 0]
+        (when (< i (.size ds))
+          (let [x (cast Class (.get ds i))]
+            (.append sb (java-str " " (.replace (.getName x) \. \/) "." (.-name m)))
+            (when (nil? (Bytecode/klassOf x)) (set! world true))
+            (when (== 0 (bit-and-int (Bytecode/declaredFlags x key) 0x0400))
+              (set! body true)
+              (when (not (loop [^int j 0]
+                           (if (< j (.size ds))
+                               (let [y (cast Class (.get ds j))]
+                                 (if (and (not (identical? x y)) (.isAssignableFrom x y)) true (recur (unchecked-inc-int j))))
+                               false)))
+                (set! one x)
+                (set! n (unchecked-inc-int n)))))
+          (recur (unchecked-inc-int i))))
+      (cond
+        (or (not world) (not body)) m
+        (> n 1) (Bytecode/throwing k m 3 (.toString sb))
+        (.-iface k) m
+        (== n 0) (Bytecode/throwing k m 9 (java-str "Method " (.-iname k) "." key " is abstract"))
+        :else (let [ik (Bytecode/klassOf one)] (if (nil? ik) m (.declared ik key))))))
+
+  ;; whether an interface of the program's above x declares a default: HotSpot then processes x's defaults
+  (method ^:private ^:static aDefault ^boolean [^Compiler$CF$Klass x]
+    (when (nil? x) (return false))
+    (when (.-iface x)
+      (let [it (.iterator (.values (.-methods x)))]
+        (while (.hasNext it)
+          (when (== 0 (bit-and-int (.-flags (cast Compiler$CF$Meth (.next it))) 0x040A)) (return true)))))
+    (when (some? (.-ifaces x))
+      (loop [^int i 0]
+        (when (< i (alength (.-ifaces x)))
+          (when (Bytecode/aDefault (aget (.-ifaces x) i)) (return true))
+          (recur (unchecked-inc-int i)))))
+    (Bytecode/aDefault (.-sup x)))
+
+  ;; HotSpot's message of the method of key that it gives class k, no class of k's declaring it, when the defaults above k leave
+  ;; it abstract (defaultMethods.cpp's create_defaults_and_exceptions): k's name, an abstract class's too; nil when there is none
+  (method ^:static reabstracted ^String [^Compiler$CF$Klass k ^String key]
+    (when (or (nil? k) (.-iface k) (not (Bytecode/aDefault k))) (return nil))
+    (loop [^Compiler$CF$Klass x k]
+      (when (some? x)
+        (when (some? (.declared x key)) (return nil))
+        (recur (.-sup x))))
+    (java-str "Method " (.-iname k) "." key " is abstract"))
 
   ;; a method of k like m (its name, descriptor and parameters) that throws the error of kind and message msg
   (method ^:private ^:static throwing ^Compiler$CF$Meth [^Compiler$CF$Klass k ^Compiler$CF$Meth m ^int kind ^String msg]

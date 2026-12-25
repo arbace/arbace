@@ -423,6 +423,17 @@ review's T1 and T2).
 A box of (chezscheme) is written `#&v`, `equal?` and `equal-hash` go by what it holds, and `record?` is `#f` of it (it is a record of
 si's underneath: `record-rtd` of one names it `not a non-opaque record instance`, Chez `not a record`). The reader takes no `#&`, by name.
 
+A syntax object (psyntax's `stx` record) is written and displayed `#<syntax DATUM>`, its expression as `syntax->datum` strips it, written
+or displayed as the printer was asked (scheme-ordinary-1225, row `si/syntax-print`, Chez's output), not as the record with its marks
+and substitutions. Named limits: Chez adds the source position of a datum it read from a file (`#<syntax 1 [line 20, char 26 of
+f.sps]>`), si keeps none (its reader makes no annotations); and psyntax's own reports keep their wording, `not an identifier with
+irritant #<syntax 7>` where Chez says `#<syntax 7> is not an identifier` (one kind of error to the check, `:not-an-identifier`).
+The review's cures (row `si/syntax-print-2`, Chez's output): DATUM is what `syntax->datum` gives, so under the top mark a syntax object
+a program put inside a datum stays one, `#<syntax (1 #<syntax y>)>`; in a condition's text a syntax object is one level of the cut, as
+Chez's records are, written `#[...]` past the third; a circular expression is a circular datum, cut there as any other (outside a
+condition's text R6RS's `write` of one does not end, as of any circular list); and the printer knows psyntax's type by its identity
+(`syntaxRTDs`), so a program's own record named `rtd:stx` with four fields is written as a record.
+
 The parameters of the reader, `eval` and `gensym` (row `si/chez-reader-eval-params`, Chez's output): under `(case-sensitive #f)` `read` and
 `get-datum` fold a port's data as `#!fold-case` does (`#!no-fold-case` in the text wins; printing does not change); `eval` calls
 `current-eval`'s procedure with its own arguments; `(gensym)` is named by `gensym-prefix` (any value, displayed) and `gensym-count`,

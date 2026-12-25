@@ -68,6 +68,23 @@ bin/lib/host.bash"
 # the canary is declared for the audit (the fake-strace cases of gate-tests-test read it under bin/gate --audit's trace),
 # never here: it must stay undeclared for this check
 inputs=$(echo "$inputs" | grep -vx "LICENSE.md")
+# planner-source-1224: what the scripts of those inputs source is in the step's key too (gate.plan/sourced, as the planner
+# and the audit), so it is declared
+git -C "$src" ls-files > "$trace.tracked" || { echo "FAIL: git ls-files"; exit 1; }
+printf '%s\n' "$inputs" > "$trace.inputs"
+cat > "$trace.sourced.ae" <<'F'
+(require '[gate.plan :as p] '[arbace.string :as str])
+(let [[root tracked inputs] *command-line-args*
+      lines (fn [f] (remove str/blank? (str/split-lines (slurp f))))
+      cache (atom {:gate.plan/sources (p/source-reading root (into {} (map (fn [f] [f ""]) (lines tracked))))})]
+  (doseq [f (p/sourced {:name "gate-tests"} (mapv (fn [s] (if (str/starts-with? s "!") [false (subs s 1)] [true s])) (lines inputs)) cache)] (println f)))
+F
+sourced=$(root=$src; . "$src/bin/lib/tools.bash"; unset GATE_STEPS GATE_LOADS; arbace_tool -p "$src/test" "$trace.sourced.ae" "$src" "$trace.tracked" "$trace.inputs") \
+  || { echo "FAIL: what the inputs' scripts source is not read"; exit 1; }
+# (the control: the chain is there, or the list was not looked at)
+grep -qx "bin/lib/root-guard.bash" <<< "$sourced" || { echo "FAIL: bin/lib/root-guard.bash is not among the files the inputs' scripts source"; exit 1; }
+inputs="$inputs
+$sourced"
 undeclared=$(awk -F'\t' '$1 == "R" || $1 == "X" || $1 == "H" { print $2 }' "$trace.paths" | grep "^$src/" | sed "s|^$src/||" \
   | grep -v '^\.tmp/\|^\.git\|^target/' | LC_ALL=C sort -u | while read -r f; do
     ok=
@@ -94,13 +111,12 @@ control=arbace/gate_reads_control.ae
 { awk -F'\t' '$1 == "R" || $1 == "X" || $1 == "H" { print $2 }' "$trace.paths" | grep "^$src/arbace/" | sed "s|^$src/||" \
     | LC_ALL=C sort -u | while read -r f; do [ -f "$src/$f" ] && echo "$f"; done
   echo "$control"; } > "$trace.arbace"
-git -C "$src" ls-files > "$trace.tracked" || { echo "FAIL: git ls-files"; exit 1; }
 root=$src; . "$src/bin/lib/tools.bash"
 unkeyed=$(unset GATE_STEPS GATE_LOADS; arbace_tool -p "$src/test" "$trace.ae" "$src" "$trace.tracked" "$trace.arbace" 2>&1) \
   || { echo "FAIL: the load closure not read: $(tail -1 <<< "$unkeyed")"; exit 1; }
 grep -qx "$control" <<< "$unkeyed" || { echo "FAIL: the control $control is not named outside the load closure: $(head -3 <<< "$unkeyed")"; exit 1; }
 unkeyed=$(grep -vx "$control" <<< "$unkeyed")
-rm -f "$trace" "$trace.ok" "$trace.paths" "$trace.ae" "$trace.arbace" "$trace.tracked" "$TMPDIR/gate-reads.$$.out"
+rm -f "$trace" "$trace.ok" "$trace.paths" "$trace.ae" "$trace.arbace" "$trace.tracked" "$trace.inputs" "$trace.sourced.ae" "$TMPDIR/gate-reads.$$.out"
 # (what was found, whole)
 [ -z "$undeclared$unkeyed" ] || { sed 's/^/undeclared /' <<< "$undeclared"; sed 's/^/unkeyed /' <<< "$unkeyed"; } | grep ' .' > "$trace.found"
 [ -z "$unkeyed" ] || echo "FAIL: files of arbace/ the step reads outside its load closure (test/gate/loads.edn's gate-tests), so in no key: $(wc -l <<< "$unkeyed"), e.g. $(head -5 <<< "$unkeyed" | tr '\n' ' ')(all: $trace.found)"

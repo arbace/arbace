@@ -1,0 +1,64 @@
+;; goi's interpreter tests: errors.As with a target of type *I, I an interpreted interface with methods (GC71 (a): I's RT is
+;; any, so the compiled errors.As took every error as one, true and then a call of a method the error lacks), by goi's own
+;; As (arbace.go.repl's goi:errors, arbace.go.build's errors-as-target; doc/go/GOI-SPEC.md, "Since v1: errors.As of an
+;; interpreted interface"): goi's assertion, the error's own As, Unwrap's chain and tree, a nil error, Go's panic for a nil
+;; target. Found by an ordinary program (doc/core/SPEC.md §28.14, errors_is_as). The tree is an interpreted type's: errors.Join's,
+;; unlisted, is reached by goi-unlisted-methods-1225's reflect view from the next build of the executable on.
+(ns go.t.errorsas (:require [arbace.go :as go]))
+(go/package main :path "main")
+(go/file "errorsas.go" :imports [[errors "errors"] [fmt "fmt"]])
+
+(go/type temporary (interface (Temporary ^bool [])))
+
+(go/type tempErr (struct ^string msg))
+(go/method Error ^string [^tempErr e] (.-msg e))
+(go/method Temporary ^bool [^tempErr e] true)
+
+(go/type plainErr (struct))
+(go/method Error ^string [^plainErr _] "plain")
+
+(go/type asErr (struct))
+(go/method Error ^string [^asErr _] "as")
+(go/method As ^bool [^asErr _ ^any target]
+  (let [(values p ok) (assert (* temporary) target)]
+    (when ok
+      (set! @p (lit tempErr "from As"))
+      (return true)))
+  false)
+
+(go/type multiErr (slice error))
+(go/method Error ^string [^multiErr m] "multi")
+(go/method Unwrap ^{:tag (slice error)} [^multiErr m] m)
+
+(go/type coder (interface error (Code ^int [])))
+
+(go/type codeErr int)
+(go/method Error ^string [^codeErr c] (fmt/Sprintf "code %d" (conv int c)))
+(go/method Code ^int [^codeErr c] (conv int c))
+
+(go/func nilTarget []
+  (defer ((fn [] (fmt/Println "nil target:" (recover)))))
+  (let [^{:tag (* temporary)} np nil]
+    (errors/As (lit tempErr "n") np)))
+
+(go/func main []
+  (let [^temporary t nil]
+    (fmt/Println "plain:" (errors/As (lit plainErr) (addr t)) (== t nil))
+    (fmt/Println "direct:" (errors/As (lit tempErr "d") (addr t)) t)
+    (set! t nil)
+    (let [w (fmt/Errorf "wrap: %w" (lit tempErr "wrapped"))]
+      (fmt/Println "wrapped:" (errors/As w (addr t)) t)
+      (set! t nil)
+      (let [j (lit multiErr (lit plainErr) nil (fmt/Errorf "x: %w" (lit tempErr "joined")))]
+        (fmt/Println "joined:" (errors/As j (addr t)) t))
+      (set! t nil)
+      (fmt/Println "joined plain:" (errors/As (lit multiErr (lit plainErr) nil (lit plainErr)) (addr t)) (== t nil))
+      (fmt/Println "own As:" (errors/As (fmt/Errorf "y: %w" (lit asErr)) (addr t)) t)
+      (let [^coder c nil]
+        (fmt/Println "coder:" (errors/As (fmt/Errorf "z: %w" (conv codeErr 7)) (addr c)) (.Code c)))
+      (fmt/Println "nil error:" (errors/As nil (addr t)))
+      (let [^{:tag (* temporary)} nt nil]
+        (fmt/Println "nil error, nil target:" (errors/As nil nt)))
+      (nilTarget)
+      (when (errors/As w (addr t))
+        (fmt/Println "temporary:" (.Temporary t))))))

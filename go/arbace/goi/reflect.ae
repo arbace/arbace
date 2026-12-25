@@ -18,6 +18,26 @@
 ;; of a name is asked of it, never its call)
 (go/var valueMethodByName (method-expr reflect/Value MethodByName))
 
+;; A method the linker dropped whose func type it did not link either: cmd/link writes -1 for each of the method entry's
+;; offsets whose symbol is unreachable (cmd/link/internal/ld/data.go, R_METHODOFF), the runtime resolves the type's -1 to nil,
+;; and reflect's MethodByName dereferences it (a runtime error of the user's own program, were it let through)
+(go/func methodValueOf
+  "methodValueOf is valueMethodByName(v, name), reflect's method value of v's exported method name (not valid when it has
+none), or goi's refusal by name (lostMethod) where reflect's lookup panics: the method's entry the linker left without its
+type.\n"
+  ^{:tag reflect/Value} [^{:tag reflect/Value} v ^string name]
+  (defer ((fn []
+            (when (!= (recover) nil)
+              (lostMethod name (.Type v))))))
+  (valueMethodByName v name))
+
+(go/func lostMethod
+  "lostMethod panics for method name of compiled type t that the linker dropped with its func type (goi's unsupported).\n"
+  [^string name ^{:tag reflect/Type} t]
+  (panic (jrt/IllegalArgumentException_New_String
+           (jrt/Str (fmt/Sprintf "not supported by goi yet: the method %s of %s: the linker dropped it and its type (no compiled code calls it or names its signature), so reflect cannot look it up (GR8b)"
+                                 name (.String t))))))
+
 (go/func notInTable
   "notInTable panics for reflect's member what asked of compiled type t whose methods the table
 does not hold (goi's unsupported).\n"
@@ -330,7 +350,7 @@ method name bound to v, the zero Value when it has none.\n"
           (return (ValueMethodByName (.Elem v) name)))
         (return (compiledMethodValue v (aget cms i))))
       ;; not in the table: reflect's own says whether it is a method (its call is never made)
-      (when (or all (not (.IsValid (valueMethodByName v name))))
+      (when (or all (not (.IsValid (methodValueOf v name))))
         (return (lit reflect/Value)))
       (notInTable "reflect.Value.MethodByName" rt)
       (lit reflect/Value))))
@@ -379,7 +399,7 @@ linker keep every exported method: §4.2): t's exported method i, reflect's orde
         i (findMethod cms name)]
     (when (>= i 0)
       (return (compiledTypeMethod t i (aget cms i)) true))
-    (when (or all (== (.Kind t) reflect/Interface) (not (.IsValid (valueMethodByName (reflect/Zero t) name))))
+    (when (or all (== (.Kind t) reflect/Interface) (not (.IsValid (methodValueOf (reflect/Zero t) name))))
       (return m false))
     (notInTable "reflect.Type.MethodByName" t)
     (return m false)))

@@ -81,6 +81,7 @@
     (return (- eINVAL)))
 
   ^{:go/breaks [5]} (let [p (.p c)
+      was (aget (.-actions p) sig)
       ^{:line 84 :tag (array 4 uint64)} nw (zero (array 4 uint64))]
     (when (!= act 0)
       (for [i 0] (< i 4) (inc! i)
@@ -90,14 +91,11 @@
 
           (aset nw i v))))
 
-    (when (!= oact 0)
-      (for [i 0] (< i 4) (inc! i)
-        (when (not (.Write (.-AS c) (+ oact (conv uint64 (* 8 i))) 8 (aget (aget (.-actions p) sig) i)))
-          (return (- eFAULT)))))
-
     (when (!= act 0)
       ;; the mask never holds SIGKILL or SIGSTOP
       (aset nw 3 (bit-and-not (aget nw 3) (bit-or (<< 1 (- sigKILL 1)) (<< 1 (- sigSTOP 1)))))
+      ;; the flags Linux knows alone (UAPI_SA_FLAGS), as crt's (emu-signals-1224: a flag kept that the kernel drops)
+      (aset nw 1 (bit-and (aget nw 1) 0xdc000807))
       (aset (.-actions p) sig nw)
       ;; queue 311 (review 306 F7): a disposition that ignores the signal (SIG_IGN, or SIG_DFL of one whose default is to ignore
       ;; it) discards it where it is pending, in every thread, as Linux's do_sigaction flushes it (sig_handler_ignored)
@@ -105,6 +103,11 @@
         (set! (.-Pending c) bit-and-not (sigBit (conv int sig)))
         (range [_ o (.-cpus p)]
           (set! (.-Pending o) bit-and-not (sigBit (conv int sig))))))
+
+    (when (!= oact 0)
+      (for [i 0] (< i 4) (inc! i)
+        (when (not (.Write (.-AS c) (+ oact (conv uint64 (* 8 i))) 8 (aget was i)))
+          (return (- eFAULT)))))
     0))
 
 
@@ -117,20 +120,17 @@
   (when (!= setsize 8)
     (return (- eINVAL)))
 
-  ^{:go/breaks [[5 146]]} (let [^uint64 v 0]
+  ^{:go/breaks [[5 146]]} (let [^uint64 v 0
+                                    was (.-SigMask c)]
     (when (!= set 0)
-      (when (> how 2)
-        (return (- eINVAL)))
-
       (let [(values w ok) (.Read (.-AS c) set 8)]
         (when (not ok)
           (return (- eFAULT)))
 
-        (set! v w)))
+        (set! v w))
 
-    (when (!= oset 0)
-      (when (not (.Write (.-AS c) oset 8 (.-SigMask c)))
-        (return (- eFAULT))))
+      (when (> how 2)
+        (return (- eINVAL))))
 
     (when (!= set 0)
       (switch how
@@ -143,7 +143,19 @@
 
       (set! (.-SigMask c) bit-and-not (bit-or (<< 1 (- sigKILL 1)) (<< 1 (- sigSTOP 1)))))
 
+    (when (!= oset 0) ; last, as the kernel copies it: the new mask stands when it cannot be written
+      (when (not (.Write (.-AS c) oset 8 was))
+        (return (- eFAULT))))
+
     0))
+
+
+(go/method sigpending "sigpending is rt_sigpending(set, sigsetsize): the signals pending for the thread that it blocks, the set's first sigsetsize\nbytes (a size above 8 EINVAL, 0 none written), as Linux's do_sigpending (a64i-calls-1225: the call was ENOSYS).\n" ^int64 [^{:tag (* CPU)} c ^uint64 set ^uint64 setsize]
+  (when (> setsize 8)
+    (return (- eINVAL)))
+  (when (and (> setsize 0) (not (.Write (.-AS c) set (conv int setsize) (bit-and (.-Pending c) (.-SigMask c)))))
+    (return (- eFAULT)))
+  0)
 
 
 ^{:go/breaks [6] :go/end 187} (go/method sigaltstack "sigaltstack is sigaltstack(ss, old_ss) for the thread (stack_t: ss_sp, ss_flags, ss_size): SS_ONSTACK reported while\nthe thread runs on it, and no change made then (EPERM), as Linux (AR20).\n" ^int64 [^{:tag (* CPU)} c ^uint64 ss ^uint64 old]
@@ -190,6 +202,10 @@
 
 ^{:go/end 240} (go/method kill "kill is kill(pid, sig), tkill(tid, sig) and tgkill(tgid, tid, sig) within the process: a signal blocked by the calling\nthread, ignored (SIG_IGN, or by default: SIGCHLD, SIGCONT, SIGURG, SIGWINCH and the stop signals, which have no job control\nhere) or with a handler is dropped; the others end the process. Any other process: ESRCH.\n" ^int64 [^{:tag (* CPU)} c ^string name ^{:tag (array 6 uint64)} args]
   (let [(values target sig) (values (conv int (conv int32 (aget args 0))) (conv int (aget args 1)))]
+    ;; a thread id (and a group id) not above 0 is EINVAL before any lookup, as Linux's tkill and tgkill (a64i-calls-1225: ESRCH)
+    (when (and (!= name "kill") ^:go/paren (or (<= target 0) (and (== name "tgkill") (<= (conv int (conv int32 (aget args 1))) 0))))
+      (return (- eINVAL)))
+
     (when (== name "tgkill")
       (when (!= target (.-Pid c))
         (return (- eSRCH)))
@@ -245,8 +261,9 @@
 
 
 
+  (when (== (bit-and (.-Pending x) (sigBit sig)) 0) ; one pending already is kept as it was sent (legacy_queue)
+    (aset (.-pendInfo x) sig info))
   (set! (.-Pending x) bit-or (sigBit sig))
-  (aset (.-pendInfo x) sig info)
   (when strace
     (fmt/Fprintf os/Stderr "a64i: [%d] signal %d pending in thread %d\n" (.tid c) sig (.tid x)))
 

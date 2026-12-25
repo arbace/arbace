@@ -27,11 +27,20 @@
           "cntvctss_el0" "dit" "ssbs" "zva" "cvac" "cvau" "civac" "cvap" "cvadp" "ivau"}
         (for [t ["pld" "pli" "pst"] l ["l1" "l2" "l3"] p ["keep" "strm"]] (str t l p))))
 
+;; arm64-ordinary-1225: the mnemonics that take such a word, as AArch64AsmParser takes one: a condition where the instruction
+;; has a condition operand, a barrier option for the barriers, a system register for mrs and msr, a prefetch operation for the
+;; prefetches, a cache operation for dc and ic. Elsewhere the word is a label (`adrp x9, hs` of a table named hs), as llvm-mc
+;; and the AOT assembler read it; the eval had kept it bare, and a64i stopped at it ("not a value: hs").
+(def ^:private word-mnemonics
+  #{"csel" "csinc" "csinv" "csneg" "cset" "csetm" "cinc" "cinv" "cneg" "ccmp" "ccmn" "fcsel" "fccmp" "fccmpe"
+    "dmb" "dsb" "isb" "mrs" "msr" "prfm" "prfum" "dc" "ic"})
+
 (defn- non-label?
   "A bare word that is not a label: non-labels' or a system register by its encoding (s3_3_c14_c0_6: op0, op1, CRn, CRm, op2;
-  AR19)."
-  [x]
+  AR19), as an operand of the mnemonic M (word-mnemonics')."
+  [x m]
   (and (symbol? x)
+       (contains? word-mnemonics m)
        (let [s (str/lower-case (name x))]
          (or (contains? non-labels s) (some? (re-matches #"s[0-3]_[0-7]_c[0-9]+_c[0-9]+_[0-7]" s))))))
 
@@ -63,19 +72,19 @@
         :else f))
 
 (defn- operand
-  "The operand with its expressions folded (fold's placeholders); `acc` [VALS LATE]."
-  [ctx acc x]
+  "The operand of the mnemonic M (lower case) with its expressions folded (fold's placeholders); `acc` [VALS LATE]."
+  [ctx acc m x]
   (let [h (head x)]
     (cond
       ;; a floating-point constant (fmov's, fcmp's #0.0) is its text, lowered by a64i (AR6)
       (or (#{'reg 'rlist 'elt 'float} h) (and (= '- h) (= 2 (count x)) (= 'float (head (second x))))) x
-      (= 'shift h) (if (> (count x) 2) (list 'shift (second x) (operand ctx acc (nth x 2))) x)
-      (= 'imm h) (list 'imm (operand ctx acc (second x)))
-      (#{'mem 'wb} h) (apply list h (map #(operand ctx acc %) (rest x)))
+      (= 'shift h) (if (> (count x) 2) (list 'shift (second x) (operand ctx acc m (nth x 2))) x)
+      (= 'imm h) (list 'imm (operand ctx acc m (second x)))
+      (#{'mem 'wb} h) (apply list h (map #(operand ctx acc m %) (rest x)))
       (= 'spec h) (let [sp (str/lower-case (str (second x)))]
                     (when (str/starts-with? sp "tlsdesc") (o/unsupported :tls-model (pr-str x)))
                     (list 'spec (second x) (fold ctx acc (nth x 2))))
-      (non-label? x) x
+      (non-label? x m) x
       :else (fold ctx acc x))))
 
 (defn- got-fixups
@@ -110,7 +119,8 @@
                        (let [f (a64/literal-form ctx (#'a64/const-subst ctx (o/resolve-expr ctx f)))
                              vals (volatile! []) late (volatile! [])
                              fxs (got-fixups ctx f)
-                             f (apply list (first f) (map #(operand ctx [vals late] %) (rest f)))]
+                             m (str/lower-case (name (first f)))
+                             f (apply list (first f) (map #(operand ctx [vals late] m %) (rest f)))]
                          ;; the symbols the operands name registered, as the fixups' are (the object's symbol table names
                          ;; the undefined ones, which the linker resolves)
                          (doseq [v @vals s [(:add v) (:sub v)] :when s] (o/register! ctx (:name @s)))
