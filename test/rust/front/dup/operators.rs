@@ -148,6 +148,28 @@ fn a() -> i32 { (W(1) + W(2)).0 } fn b() { let w = W(1) + W(2); let x = w.0; } f
 fn e() -> u8 { (-W(1i8)).0 as u8 } fn f() -> i32 { *(W(1) + W(2)) } fn g() -> i32 { (W(2) * 3)[0] } fn g2() -> i32 { (-(W(1) + W(2))).0 } fn g3() -> usize { (W(2) * 3).len() } fn h() -> f64 { (W(1.5) + W(2.5)).0 * 2.0 }
 fn i(v: &[u8]) -> u32 { let s = v.iter().map(|&x| W(x as u32)).fold(W(0), |a, b| a + b); s.0 }
 }
+mod subtrait_items {
+fn sw<T>(a: &mut T, b: &mut T) {}
+trait It { type Item; fn nx(&mut self) -> Option<Self::Item>;
+  fn a<'a, T: 'a>(mut self) where Self: Sized + De<Item = &'a mut T> { while let Some(h) = self.nx() { if let Some(t) = self.nb() { sw(h, t); } } }
+  fn b<'a, T: 'a>(mut self) where Self: Sized + It<Item = &'a mut T> { while let Some(h) = self.nx() { if let Some(t) = self.nx() { sw(h, t); } } }
+  fn c(mut self) -> i32 where Self: Sized + De<Item = i32> { let x: i32 = self.nx().unwrap(); x + self.nb().unwrap() }
+  fn d(mut self) -> i32 where Self: Sized, Self: It<Item = i32> { let x: i32 = self.nx().unwrap(); x } }
+trait De: It { fn nb(&mut self) -> Option<Self::Item>; }
+fn e<'a, T: 'a, I: DoubleEndedIterator<Item = &'a mut T>>(mut i: I) { while let Some(h) = i.next() { if let Some(t) = i.next_back() { sw(h, t); } } }
+fn f<I: ExactSizeIterator<Item = i32>>(mut i: I) -> i32 { let x: i32 = i.next().unwrap(); x + i.next().unwrap() }
+trait Sub: Iterator<Item = u8> { fn g(&mut self) -> u8 { let x: u8 = self.next().unwrap(); x } } fn h<S: Sub>(mut s: S) -> u8 { s.next().unwrap() }
+trait P { type O; fn o(&self) -> Self::O; } trait Q: P<O = i32> {} fn i<X: Q>(x: X) -> i32 { x.o() } fn j<X>(x: X) -> i32 where X: P, X::O: Into<i32> { x.o().into() }
+struct W<I>(I); impl<I: DoubleEndedIterator<Item = u8>> W<I> { fn k(&mut self) -> u8 { let x: Option<u8> = self.0.next(); x.or(self.0.next_back()).unwrap() } }
+}
+mod ref_mut_params {
+fn a<P: FnMut(&i32) -> bool>(ref mut p: P) -> bool { fn g(p: &mut impl FnMut(&i32) -> bool) -> bool { p(&1) } g(p) && g(p) }
+fn b<P: FnMut(&i32) -> bool>(ref mut p: P) -> bool { p(&1) }
+fn c(ref mut p: i32) { *p += 1; let q = &mut *p; *q = 2; }
+fn d<'a>(p: &'a mut impl FnMut(&i32) -> bool, n: &'a mut usize) -> impl FnMut(&i32) -> bool + 'a { move |x| { let r = p(x); *n += r as usize; !r } }
+fn e(p: &mut impl FnMut(&i32) -> bool) -> impl FnMut(&i32) -> bool + '_ { move |x| p(x) }
+fn f<P: FnMut(&i32) -> bool>(ref mut p: P) { let mut n = 0; fn h<'a>(p: &'a mut impl FnMut(&i32) -> bool, n: &'a mut usize) -> impl FnMut(&i32) -> bool + 'a { move |x| { *n += 1; p(x) } } while h(p, &mut n)(&2) { n += 1; } }
+}
 fn main() {}
 //# operators-refused
 // rf: bodies
