@@ -2194,7 +2194,7 @@ application loader, the one that defines the program's classes. JVS24 (a) had `a
   method there): jls/Lambdas passes and ModuleLayers runs.
   The combined build proves ModuleLayers, t03295, compiler/c1/TestClassConstantPatching and the jvmi corpora.
 
-## As built: ordinary programs decompiled, patches 0047-0049 (2026-12-25, branch `class-ordinary-1225`)
+## As built: ordinary programs decompiled, patches 0047-0053 (2026-12-25, branch `class-ordinary-1225`)
 
 91 ordinary Java programs (java 26's output their answer), compiled by javac 26, their classes decompiled, the printed Java compiled
 again and run, by the stand-in of the series on the JDK's JVM. Until now the decompiler was judged by whether the same code comes
@@ -2214,11 +2214,39 @@ and boxes as values; casts before an overload (`print((int)c)`, `List.remove((Ob
 beside a double's), division under a cast, narrowed values compared; chars in conditionals, switch expressions and `append`; strings of
 equal hash in a switch; `finally` over returns.
 
-**Open, without a local variable table** (javac's default flags, and `-g:none`): the class file does not say a local's type, and a
-short whose value fits a byte is taken for a byte; `f(t ? a : b)` of two such locals may then choose `f(byte)` where the program
-chose `f(short)`. The call's descriptor says which; the cure belongs to a call's arguments and is not made.
+**Open, without a local variable table** (javac's default flags, and `-g:none`), and silent: the class file does not say a local's
+type, and a short whose value fits a byte is taken for a byte; `f(t ? a : b)` of two such locals may then choose `f(byte)` where the
+program chose `f(short)`. The same where an Integer and an int share a slot: `o(box.f++)` may choose `o(int)` and not `o(Object)`. The call's descriptor says which; the cure belongs to a call's arguments and is not made.
 
 Repros, each with its control and each failing without its own patch: `NarrowElementStep`, `AssertDeclaredMessage`, `LambdaAssert`, and
 `RecipeDeclaredType` on the route's way. The 281 sources are their own decompilation; the text of seven JDK modules is unchanged by
 the three patches (java.compiler, jdk.internal.opt, jdk.jartool, jdk.jdeps, jdk.jlink, jdk.unsupported, jdk.zipfs: 411 files).
 All of this on the stand-in; the decompiler built by Arbace has not run this series.
+
+**The second series, patches 0050-0053** (the same day). The review of 0047-0049 gave three programs that still compiled and answered
+something else; probes of record patterns gave two more, and the 91 programs one:
+- `t ? (Object)i : (Object)d` of an Integer and a Double: both unboxed to one number (0050).
+- `"" + (int)c[0]++` and `"" + (int)(c[0] = 'q')` of a `char[]` parameter: printed as chars (0050).
+- `case P(var a, var b) when COND` in a switch: the guard lost, the case taken always (0051). A restart of the switch that is left over
+  after the guards are found now refuses the method by name.
+- `while (o instanceof Q(var a, var b))`: the component cast to the record, a ClassCastException at the run (0051).
+- `((A)this).n` with an `n` in the class between: printed `super.n`, the other field (0052).
+- Texts that javac refused (0053): a static field set from another constant's field, a lambda that reads the static field it sets,
+  `@Override` over a private method, an enum's constant as a case of a sealed interface, `case null` beside an exhaustive switch.
+
+The 91 programs now: with `-g` 78 right, 13 refused by javac, none that answers something else; with `-g:none` 67 right, 24 refused,
+none that answers something else. The 281 sources are their own decompilation, and the seven modules' text is unchanged. Repros, each
+with its control and each failing without its own patch: `BoxedConditionalArms`, `RecordPatternGuard`, `RecordPatternInLoop`,
+`RecordPatternPrimitives`, `HiddenField`, `EnumSiblingField`, and `ElementStepType` on the route's way.
+
+**What is left, by cause** (with `-g`; nothing of it compiles to another answer):
+- a record pattern whose component is itself switched on by type (several cases of one record that differ in a component's type): the
+  inner `typeSwitch` stays, or the method is refused (4 programs of the 91);
+- a type argument that the class file does not hold and inference does not find again: a raw `new`, a method reference through a
+  wildcard, a raw cast in the source (5: `Optional::stream`, `new Outer<>(1).new In<>("two")`, `(List)List.of("s")`,
+  `() -> new EnumMap<>(K.class)`, `Stream.<UnaryOperator<Integer>>of`);
+- `m += m += m += 3` (1); a class whose simple name a local variable hides (1); a statement `null;` from an unused unboxing (1); a
+  local record used before its place in an implicit class's `main` (1).
+
+With `-g:none` 13 others are refused (and two of these are not): 11 for a local whose type, or its type argument, only the variable
+table held, and 2 for a local the decompiler finds no type for and writes `<unknown>` (a closed resource, a pattern's binding).

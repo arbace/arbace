@@ -10,7 +10,7 @@ public class NarrowElementStep {
     }
 
     static String chars(char[] c, int i) {
-        return new StringBuilder().append("<").append((char)(c[i]++)).append(c[i]).append(">").toString();
+        return new StringBuilder().append("<").append(c[i]++).append(c[i]).append(">").toString();
     }
 
     static int before(byte[] b, int i) {
