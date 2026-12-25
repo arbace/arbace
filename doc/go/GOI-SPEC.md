@@ -599,7 +599,7 @@ makes the final forms. A source whose `:answers` is a HashMap is checked so
   `:val`, shifts without `:tag`, `^any T` constraints and a `go/package` without `:init-order` are
   computed as ever. Raw expressions where a type is wanted (an instantiation's type arguments,
   make's operand) are types (`typexpr`). The invalid programs' marks (`go/type-guard`,
-  `go/define`, `go/literal`) are errors.
+  `go/define`, `go/literal`, `go/tilde`) are errors.
 - **Nothing is verified.** The annotations raw forms lack are not missing (`:annotated` false):
   no `:val`, `:tag`, `^:assign`, `:inst`, `:go/via` or `conv` disagreement is reported.
 - **The answers, by position.** Raw forms carry each node's positions; the checker reads them in

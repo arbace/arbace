@@ -239,6 +239,7 @@
         (= h "go/select") (str (expr-str (second f)) "." (expr-str (nth f 2)))
         (= h "go/index") (str (expr-str (second f)) "[" (str/join ", " (map expr-str (nnext f))) "]")
         (= h "go/star") (str "*" (expr-str (second f)))
+        (= h "go/tilde") (str "~" (expr-str (second f)))
         (= h "go/type-guard") (str (expr-str (second f)) ".(type)")
         (and h (str/starts-with? h ".-")) (str (expr-str (first args)) "." (subs h 2))
         (and h (str/starts-with? h ".") (not= h "...")) (str (expr-str (first args)) "." (subs h 1) "("
@@ -607,7 +608,7 @@
       (if (and (not final) (t/untyped? ty))
         (assoc n :type ty)
         (cond
-          (and (:shift-lhs n) (not (t/integer-type? ty)))
+          (and (:shift-lhs n) (not (t/all-integer? ty)))
           (do (err! (:form n) :InvalidShiftOperand "invalid operation: shifted operand %s (type %s) must be integer"
                     (expr-str (:form n)) (t/type-str ty))
               ;; go/types records no type for it (updateExprType: invalidOp, the operand deleted)
@@ -812,6 +813,7 @@
             ;; instantiation from its constraints alone
             (let [sig (when T (call-sig T))]
               (cond
+                (and T (not (t/valid? T))) (assoc n :mode :invalid :type :invalid) ; the variable's error
                 sig (func-inst-target cx n sig context)
                 (:ptargs n) (func-inst-target cx n nil context)
                 :else (do (err! (:form n) :WrongTypeArgCount "cannot use generic function %s without instantiation" (expr-str (:form n)))
@@ -901,10 +903,24 @@
   "T(x): node n converted to type T (go/types' conversion; its errors at x, as go/types reports
   them)."
   [cx f n T]
-  (let [const-arg (= :constant (:mode n))
+  (let [;; a generic function: its type arguments inferred from T's signature (go/types' newTarget, "conversion")
+        n (if (generic-fn? n)
+            (let [sig (call-sig T)]
+              (if (or sig (:ptargs n))
+                (func-inst-target cx n sig "conversion")
+                (do (err! (:form n) :WrongTypeArgCount "cannot use generic function %s without instantiation" (expr-str (:form n)))
+                    (assoc n :mode :invalid :type :invalid))))
+            n)
+        const-arg (= :constant (:mode n))
         u (t/basic T)]
     (cond
       (invalid? n) n
+      (not (complete? T)) (invalid f)
+      ;; go/types' callExpr: a constraint interface is no type of values
+      (and (t/interface? T) (not (t/tparam? T)) (not (t/method-set-iface? (t/under T))))
+      (do (err! f :MisplacedConstraintIface "cannot use interface %s in conversion (contains specific type constraints or is comparable)"
+                (t/type-str T))
+          (invalid f))
       (and const-arg (t/const-type? T))
       (let [[v code] (representation (:val n) (:type n) u)
             v (cond
