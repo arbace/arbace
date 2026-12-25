@@ -1,6 +1,7 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
-// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225): for-ever, errors-as, two-types.
+// nil-assert, big-rune, type-names; and ordinary programs' (go-ordinary-1225, core-go-literals-1225): for-ever, errors-as, two-types,
+// index-value.
 package main
 
 import (
@@ -187,6 +188,7 @@ func main() {
 	fmt.Println(forEver(-1))
 	errorsAs()
 	litTypes()
+	indexValue()
 }
 
 // a loop of no condition (for { }), its true the reader's, which no node of the checker's keys: the view of another literal true
@@ -275,4 +277,51 @@ func litTypes() {
 	var e error
 	var q *int
 	fmt.Println(e == nil, q == nil)
+}
+
+// an element's store whose index and value are one literal at two types (the checker's (set! (aget A I) V) keeps the
+// statement's metadata on its aget alone), and the other statements of one literal twice
+type putter struct{ v any }
+
+func (p putter) put(x int8) any { return x }
+
+func indexValue() {
+	m := map[any]int{}
+	m[1] = 1
+	m[1] += 1
+	mb := map[any]bool{}
+	mb[true] = true
+	mf := map[float64]int{}
+	mf[1] = 1
+	var a [2]any
+	a[1] = 1
+	fs := []float64{0, 0}
+	fs[1] = 1
+	m8 := map[int8]any{}
+	m8[1] = 1
+	var h [4]int16
+	h[3] = 3
+	g := [][2]any{{}, {}}
+	g[1][1] = 1
+	var p, q [2]any
+	p[1], q[0] = 0, 1
+	for k, v := range m {
+		fmt.Printf("%T %T %d\n", k, v, v)
+	}
+	for k, v := range mb {
+		fmt.Printf("%T %T\n", k, v)
+	}
+	for k, v := range mf {
+		fmt.Printf("%T %T\n", k, v)
+	}
+	for k, v := range m8 {
+		fmt.Printf("%T %T\n", k, v)
+	}
+	fmt.Printf("%T %T %T %T %T %T %v\n", a[1], fs[1], h[3], g[1][1], p[1], q[0], h)
+	ml := map[int8]any{1: 1}
+	sl := []any{2: 2}
+	for k, v := range ml {
+		fmt.Printf("%T %T %T %d\n", k, v, sl[2], len(sl))
+	}
+	fmt.Printf("%T\n", putter{1}.put(1))
 }
