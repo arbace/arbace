@@ -27,6 +27,10 @@
   "A function checking a package-level object's declaration (go/types' objDecl)."
   nil)
 
+(def ^:dynamic *declare-named*
+  "A function declaring a defined type where it is named; bound by the checker."
+  nil)
+
 (def ^:dynamic *on-path*
   "A function [x]: when package-level object x is being declared (on go/types' objPath), its
   cycle reported (types2's isComplete) and true; bound by the checker."
@@ -169,6 +173,8 @@
 ;; typeDecl), run after the bodies (before the declarations' other laters)
 (def ^:dynamic *valid-types* "The package's queue of validType checks (a volatile vector of fns)." nil)
 
+(def ^:dynamic *via* "The types between the one being declared and the one complete? is asked of (sized?), for the cycle's text." [])
+
 (defn complete?
   "go/types' isComplete (cycles.go): false, the cycle reported, when ty or a type its name stands for is being declared: no
   value of it can be made or used yet, as in type T [unsafe.Sizeof(T{})]int."
@@ -198,11 +204,11 @@
 (defn sized?
   "Whether the size of ty may be asked for: false, the cycle reported, when it holds a value of a type being declared, as in
   type A [unsafe.Sizeof(S{})]byte; type S struct { a A } (go/types declares A again from S, and reports it by validType)."
-  ([ty] (sized? ty #{}))
+  ([ty] (sized? ty []))
   ([ty seen]
    (cond
-     (or (keyword? ty) (t/tparam? ty) (contains? seen ty)) true
-     (t/named? ty) (and (complete? ty) (sized? (t/under ty) (conj seen ty)))
+     (or (keyword? ty) (t/tparam? ty) (some #(identical? % ty) seen)) true
+     (t/named? ty) (and (binding [*via* (vec (keep #(:obj (t/info %)) seen))] (complete? ty)) (sized? (t/under ty) (conj seen ty)))
      :else (case (nth ty 0)
              :array (sized? (nth ty 2) seen)
              :struct (every? #(sized? (:type %) seen) (nth ty 1))
@@ -498,8 +504,9 @@
       ;; go/types' ident
       (and (o x :universe) (#{"any" "comparable"} (o x :name)) (not (verify-version! cx f 18 (str "predeclared " (o x :name)))))
       :invalid
-      ;; a defined type whose own declaration is in progress: go/types' validCycle (one through a constant or a variable is none)
-      (and (o x :pkg-level) *obj-decl* (not (o x :alias)) (= :grey (o x :color)) (do (*obj-decl* x) (= :invalid (o x :type))))
+      ;; one whose own declaration is in progress: validCycle
+      (and (o x :pkg-level) *declare-named* (not (o x :alias)) (not= :black (o x :color))
+           (do (*declare-named* x) (= :invalid (o x :type))))
       :invalid
       :else
       (do (note-ref! x)

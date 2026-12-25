@@ -6152,3 +6152,46 @@ reflect or a type switch, equal on goi; test/goi/repl.ae's 135 checks; test/goi/
 pinned gofmt, and `libraryAssertion` with its test (`TestLibraryAssertion`, method_test.ae) run by the pinned `go test` apart from the
 package; without the comparison of the messages it fails. **Owed at the proofs' build:** that test in the package, and the row
 `runtimeerrs.ae` (gc's output beside it), which differs on stage 0 from its second line.
+
+## Since v1: the wrong programs our checker took (2026-12-25, branch `go-refuse-1225`)
+
+The question asked on purpose: does `arbace.go.check` refuse what gc refuses? The pinned gc (`go tool compile -e`, /root/tamago-go,
+go1.27.1) and the checker, line by line, over 330 wrong programs of our own, a fault each, along the Go specification (assignability,
+calls, constants, comparison, duplicates, generics, labels and goto, method sets, packages, range, recursive types, returns, shifts,
+unused), and over the 365 files of Go's `src/internal/types/testdata` that the harness takes, which no check here had run. Go's
+`test/` errorcheck files are goi-check's and were not run again.
+
+| | wrong programs taken | right programs refused | lines gc reports and we do not |
+|---|---|---|---|
+| our 330, before | 8 | 0 | 15 |
+| our 330, now | 0 | 0 | 2 |
+| Go's 365, before | 17 | 3 | 829 |
+| Go's 365, now | 0 | 0 | 210 |
+
+Of the 210, about 160 are of check/expr3.go: its slices of two colons are syntax errors here, which end the file (with those lines
+taken out the two agree); 32 are spec/range.go's, likewise; 11 go1_12.go's literals (the reader's, not the checker's). The rest are
+in doc/core/LIMITS.md §5.
+
+**Wrong programs taken** (an interface that is a constraint as a type, silently, was the common one):
+- a constraint interface, or `comparable`, as the type of a variable, field, parameter, element, assertion, conversion or type
+  argument (go/types' varType); a union's overlapping terms, terms with methods, `comparable` in one, more than 100 terms;
+- a type parameter embedded, asserted from, alone on a declaration's right side, or a map's key without `comparable`;
+- a receiver on an instantiated type or a generic alias, one name twice among the receiver, the type parameters and the parameters;
+- `const a, b = 1, 2, 3`, also inherited; a local `var` or `const` with too many or too few values;
+- a type that needs its own size or members while it is declared, through a constant, a variable or a function literal
+  (`type A [unsafe.Sizeof(S{})]byte; type S struct{ a A }`), and two forms of it that ended the process by stack overflow;
+- what a file's language version does not have: `any` and `comparable`, instantiation, aliases, generic aliases, inference of a
+  function argument, interface inference, generic methods, an interface satisfying `comparable`.
+
+**Right programs refused, or on which the checker failed:** `1 << n` at a type parameter's type; `unsafe.Slice` and `SliceData`
+over a type set; `F(same)` of a generic function (its type arguments from F); `(*Foo[R])(b)` in a method of `Bar[R]`; a constraint
+`interface{ func(int) T }` read as a method; a generic method's bound that names the receiver's parameter (go1.27);
+`unsafe.Offsetof(p.f)`, p of a named pointer type. A method on an alias of a pointer type was taken for one of the value.
+
+**How it is built.** As types2 does it: `var-typexpr` (varType), `check-later!` (check.later), `complete?`, `sized?` and the grey
+branch of an identifier (objDecl's cycles), `verify-version!`. An instance is not kept as invalid while its declaration is in
+progress. repr/go writes a raw `~x` as `(go/tilde x)`, and a declaration with zero values as `(values)`, so that the checker
+sees them (doc/go/CONVERTER-NOTES.md).
+
+**Held by** `test/goi/errors/constraints.ae` and `incomplete.ae` (their messages gc's, `bin/goi test --gc`) and
+`test/goi/run/go/t/typesets.ae`, the right programs, its output gc's. The 695 programs are not in git: Go's are the pinned tree's.
