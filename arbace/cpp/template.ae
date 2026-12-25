@@ -959,7 +959,7 @@
    "__is_base_of" (fn [_ [b d]] (let [b (abi/unq b) d (abi/unq d)]
                                   ;; (cpp-s8: a class whose definition is under way has not all its bases yet: the answer
                                   ;; may change, so a concept's satisfaction that asked it is not kept, *unstable*)
-                                  (when (and (abi/class? d) (not (:finished (abi/cls (:id d))))) (some-> abi/*unstable* (reset! true)))
+                                  (when (and (abi/class? d) (not (:finished (abi/cls (:id d))))) (abi/look! (:id d)))
                                   (and (abi/class? b) (abi/class? d) (or (= b d) (boolean (abi/derived-from? (:id d) (:id b)))))))
    "__is_convertible" (fn [scope [f t]] (trait-convertible? scope f t))
    "__is_convertible_to" (fn [scope [f t]] (trait-convertible? scope f t))
@@ -3817,8 +3817,9 @@
         (and (>= (count as) n)
              ;; (cpp-last-e, the checker: [temp.deduct.type]/9, in partial ordering an argument Ai that was a pack expansion
              ;; against a parameter Pi that is none fails the deduction: cpp0x/variadic20.C's metatuple<First, Second,
-             ;; Metafunctions...> from metatuple<add_pointer, Metafunctions...>, neither more specialized)
-             (not (and *partial-ordering* (sema/checking?) (some pack-expansion-arg? (subvec as 0 n))))
+             ;; Metafunctions...> from metatuple<add_pointer, Metafunctions...>, neither more specialized; cpp-slow-1225: the code generator's
+             ;; too, `P<A *, As...>` against `P<A *, X>`, <ranges>'s _Partial, "ambiguous partial specializations" before)
+             (not (and *partial-ordering* (some pack-expansion-arg? (subvec as 0 n))))
              (every? true? (map #(match-arg b tid %1 %2) (subvec ps 0 n) (subvec as 0 n)))
              (if (= :pack-exp (:k lastp))
                (let [pat (:of lastp)
@@ -3839,7 +3840,7 @@
                  (and (every? #(value-type! b tid lastp %) (subvec as n))
                       (bind-arg! b (:i lastp) {:pack (subvec as n)}))))))
       (and (= (count ps) (count as))
-           (not (and *partial-ordering* (sema/checking?) (some pack-expansion-arg? as)))
+           (not (and *partial-ordering* (some pack-expansion-arg? as)))
            (every? true? (map #(match-arg b tid %1 %2) ps as))))))
 
 (defn- ttp-takes?
@@ -4929,25 +4930,24 @@
         parts (remove nil? (concat tcs [rc trc]))]
     (when (seq parts) (reduce (fn [a b] [:and a b]) parts))))
 
-(defn- dnf [f]
-  (case (first f)
-    :atom [#{(second f)}]
-    :or (into (dnf (nth f 1)) (dnf (nth f 2)))
-    :and (vec (for [a (dnf (nth f 1)) b (dnf (nth f 2))] (into a b)))))
-
-(defn- cnf [f]
-  (case (first f)
-    :atom [#{(second f)}]
-    :and (into (cnf (nth f 1)) (cnf (nth f 2)))
-    :or (vec (for [a (cnf (nth f 1)) b (cnf (nth f 2))] (into a b)))))
+(defn- clauses
+  "The clauses of the normal form `f`, sets of atoms: disjunctive for `sum` :or, conjunctive for :and; nil for more than 64 (cpp-slow-1225:
+  known before they are made, their number no less than a part's)."
+  [sum f]
+  (if (= :atom (first f)) [#{(second f)}]
+      (when-let [a (clauses sum (nth f 1))]
+        (when-let [b (clauses sum (nth f 2))]
+          (if (= sum (first f))
+            (when (<= (+ (count a) (count b)) 64) (into a b))
+            (when (<= (* (count a) (count b)) 64) (vec (for [x a y b] (into x y)))))))))
 
 (defn- subsumes?
   "[temp.constr.order]/1: P subsumes Q when every disjunctive clause of P's disjunctive normal form subsumes every
   conjunctive clause of Q's conjunctive normal form, a clause subsuming another when an atom of the one is identical to
   one of the other (clang's subsumes; a form of more than 64 clauses is not ordered)."
   [P Q]
-  (let [dp (dnf P) cq (cnf Q)]
-    (and (<= (count dp) 64) (<= (count cq) 64)
+  (let [dp (clauses :or P) cq (when dp (clauses :and Q))]
+    (and dp cq
          (every? (fn [pi] (every? (fn [qj] (some #(contains? qj %) pi)) cq)) dp))))
 
 (defn more-constrained-fn?
@@ -6325,9 +6325,29 @@
             (#{">" ")" "]"} t) (recur (inc i) (dec d) (conj seg (get ts i)) out)
             :else (recur (inc i) d (conj seg (get ts i)) out)))))))
 
+(defn- requires-end
+  "The index of the token after the requires-clause at `i` of the tokens `ts`, primaries joined by && and || ([temp.pre]/1), or nil."
+  [ts i]
+  (let [tx (fn [i] (nth (get ts i) 1 nil))
+        id? (fn [i] (and (tx i) (re-matches #"[A-Za-z_]\w*" (tx i))))
+        bal (fn [i o c] (loop [i (inc i) d 1] (let [t (tx i)] (cond (nil? t) i (= t o) (recur (inc i) (inc d)) (= t c) (if (= d 1) (inc i) (recur (inc i) (dec d))) :else (recur (inc i) d)))))
+        ;; (`>>` closes two)
+        angle (fn [i] (loop [i (inc i) d 1] (let [t (tx i)] (cond (nil? t) i (= t "(") (recur (bal i "(" ")") d) (= t "<") (recur (inc i) (inc d))
+                                                                  (= t ">") (if (= d 1) (inc i) (recur (inc i) (dec d))) (= t ">>") (if (<= d 2) (inc i) (recur (inc i) (- d 2)))
+                                                                  :else (recur (inc i) d)))))
+        prim (fn [i] (cond (= "(" (tx i)) (bal i "(" ")")
+                           (= "requires" (tx i)) (let [i (if (= "(" (tx (inc i))) (bal (inc i) "(" ")") (inc i))] (when (= "{" (tx i)) (bal i "{" "}")))
+                           (or (id? i) (= "::" (tx i)))
+                           (loop [i (if (= "::" (tx i)) (inc i) i)]
+                             (let [i (inc i) i (if (= "<" (tx i)) (angle i) i)]
+                               (cond (and (= "::" (tx i)) (= "template" (tx (inc i)))) (recur (+ i 2)) (and (= "::" (tx i)) (id? (inc i))) (recur (inc i)) :else i)))
+                           (tx i) (inc i)))]
+    (loop [i (inc i)] (when-let [e (prim i)] (if (#{"&&" "||" "and" "or"} (tx e)) (recur (inc e)) e)))))
+
 (defn- header-param-lists
   "cpp-sema-misc: the parameter names of each of the text's leading template-heads, `template<class T> template<class U>`
-  [[T] [U]] (requires-clauses between them not read: nil after one)."
+  [[T] [U]]; a requires-clause between them ends them in the checker (cpp-slow-1225, the code generator: passed over, <ranges>'s
+  zip_view<_Vs...>::_Iterator)."
   [^String text]
   (let [ts (vec (ct/tokens (or text "")))]
     (loop [i 0 out []]
@@ -6336,7 +6356,7 @@
                                         (cond (nil? t) nil (= t "<") (recur (inc j) (inc d)) (= t ">") (if (= d 1) (inc j) (recur (inc j) (dec d)))
                                               (= t ">>") (if (<= d 2) (inc j) (recur (inc j) (- d 2))) :else (recur (inc j) d))))]
           (if j
-            (recur j (conj out (header-params (str/join " " (map second (subvec ts i j))))))
+            (recur (or (when (and (= "requires" (nth (get ts j) 1 nil)) (not (sema/checking?))) (requires-end ts j)) j) (conj out (header-params (str/join " " (map second (subvec ts i j))))))
             out))
         out))))
 

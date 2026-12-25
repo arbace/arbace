@@ -305,7 +305,8 @@
 (defn- enter! [scope ^String nm e]
   (when nm
     (let [^java.util.HashMap m (:names scope) nm (ucn-name nm)]
-      (.put m nm (conj (or (.get m nm) []) e))))
+      (.put m nm (conj (or (.get m nm) []) e)))
+    (when-let [c (when-not (checking?) (or (:friend-cls e) (when (= :class (:kind scope)) (:cls scope))))] (abi/step! c)))
   e)
 
 (def ^:dynamic *cutoff* Long/MAX_VALUE)
@@ -1035,7 +1036,9 @@
               (= :field (:e e)) (member n nil)
               ;; (a variable not a parameter: clang's L <mangled> E, a namespace-scope or static member's alone -- cpp-null-const-1224:
               ;; `-> decltype(p == N, 1)` of a constexpr N, refused before; a local's still not written)
-              (and v (#{:global :member-static} (:storage v))) {:x :var :v v}
+              ;; (cpp-slow-1225: of its record what its name is made of alone, mangle-var's; with its scope in the type, a print of the
+              ;; type, cx-formed!'s, printed all of std and did not end: <ranges>'s `views::all(declval<_Range>())`)
+              (and v (#{:global :member-static} (:storage v))) {:x :var :v (select-keys v [:id :name :path :linkage :internal-l :asm-label :tinst :abi-tags])}
               v {:x :fail :what (str "variable " nm)}
               ;; a function's or template's name, or nothing found: an unresolved name (the call's ADL)
               :else {:x :name :n nm :targs (targs n)}))))
@@ -6260,6 +6263,7 @@
                     ;; had chosen tx<B>'s partial specialization with B not complete)
                     *cx-lazy-name* (if (and (checking?) (= "FriendDecl" (:kind k)) (get-in k [:type :qualType])) (not (System/getenv "CPP_NO_LAZY")) *cx-lazy-name*)
                     *lazy-typedef* (if (and (not (checking?)) (= "FriendDecl" (:kind k)) (get-in k [:type :qualType])) :friend *lazy-typedef*)]
+          (when-not (checking?) (abi/step! id)) ; (cpp-slow-1225)
           (cx-member-recover! cs id k (fn []
           (when (and (checking?) (#{"FieldDecl" "TypedefDecl" "TypeAliasDecl"} (:kind k)))
            (binding [*cx-lazy-name* (and (not= "FieldDecl" (:kind k)) (not (System/getenv "CPP_NO_LAZY")))]
@@ -13148,11 +13152,45 @@
   []
   (when-not (System/getenv "CPP_NO_MEMO") (atom {})))
 
+(defn- lasting-look?
+  "cpp-slow-1225: whether an answer that looked at the unfinished class `c` may be kept with its state: its definition, wherever it stands,
+  changes the class's record. Not a specialization only named: its template, defined or specialized further on, does not change it."
+  [c]
+  (or (:defining c) (and (nil? (:targs c)) (nil? (:tmpl c)))))
+
+(defn- remembered-gen
+  "cpp-slow-1225, the code generator's `remembered`: an answer that depends on classes not finished yet is kept with their states and holds as
+  long as none has changed. It was asked anew at each use: `movable` of an iterator 140 times in one class, since argument-dependent lookup
+  looks at the iterator's template arguments, one of them unfinished (std::span<T>'s __normal_iterator<T *, __iter_tag>, a member class
+  never defined), 45 s of <span>'s. A class begun and finished within the judgement is no reason to ask again.
+  Such an answer does not outlive the class's completion: it holds while every class it looked at has the same record (a member or a
+  friend declared, and the completion, make another, abi/step!) and the point of evaluation stands on the same side of its definition
+  (abi/look-state); one that looked at a specialization only named is not kept, its template's definition changing no record of its own
+  (lasting-look?). answers-across-completion.cpp."
+  [m k about f]
+  (let [e (if m (get @m k ::none) ::none) ds (when (map? e) (::deps e))]
+    (cond (and ds (every? (fn [[id st]] (abi/same-state? st (abi/look-state id))) ds))
+          (do (doseq [[id _] ds] (abi/look! id)) (::answer e))
+          (and (nil? ds) (not= ::none e)) e
+          :else
+          (let [u (atom {}) from (long @*ids*)
+                up (fn [] (when-let [o abi/*unstable*]
+                            (doseq [[id st] @u :when (not (and (> (long id) from) (:finished (abi/cls-peek id))))]
+                              (when-not (contains? @o id) (swap! o assoc id st)))))]
+            (try (let [r (binding [abi/*unstable* u]
+                           (let [r (f)] (unfinished? about) r))
+                       deps (into {} (remove (fn [[id _]] (and (> (long id) from) (:finished (abi/cls-peek id))))) @u)]
+                   (when (and m (every? (fn [[id st]] (and (abi/same-state? st (abi/look-state id)) (lasting-look? (first st)))) deps))
+                     (swap! m assoc k (if (empty? deps) r {::deps deps ::answer r})))
+                   r)
+                 (finally (up)))))))
+
 (defn remembered
   "cpp-atom-memo-1224: the judgement (f), kept in the atom `m` under the key `k` when it is final. One about a class not finished
   yet (`about`, or looked at on the way, abi's *unstable*) may change with the class's definition: it is given, and asked again next time;
   the judgement that asked for it is not kept either. A no taken before `struct B`'s definition had stayed the answer after it."
   [m k about f]
+  (if-not (checking?) (remembered-gen m k about f)
   (let [v (if m (get @m k ::none) ::none)]
     (if (not= ::none v) v
       (let [u (atom false)]
@@ -13161,7 +13199,7 @@
                (when (unfinished? about) (reset! u true))
                (when (and m (not @u)) (swap! m assoc k r))
                r)
-             (finally (when @u (some-> abi/*unstable* (reset! true)))))))))
+             (finally (when @u (some-> abi/*unstable* (reset! true))))))))))
 
 (def ^:dynamic *no-user* false) ; inside a user-defined conversion: standard conversions only ([over.best.ics]/4)
 (def ^:dynamic *conv-tmpl-cache* nil) ; atom {[class arg-type cat value op set] bool}: a converting constructor template converts
