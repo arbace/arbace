@@ -217,6 +217,8 @@ the rows' `:cross`, the classes `test/asm/divergences-cross.edn`, the controls `
   string and `local` on its own line are gas's, which llvm-mc has not. Blanks beside an operator are dropped (`m 1 + 2` gives 1+2); `m 5 -2` is two
   arguments, as in gas; llvm-mc takes 5-2.
 - **`. = . + 3`** moves the place as `.org` does.
+- In Intel's syntax a symbol set to a distance not known yet (`.set len, end - msg` before both labels) is memory in `mov eax, len`, read
+  at the value, as llvm-mc has it; gas takes the constant.
 
 Refused by name, as llvm-mc refuses them: gas's own `.struct`, `.tfloat`, `.string16`, the character without a closing quote (`$'-`),
 `\e` in a string, `&a` in an ordinary macro, a macro called in another case than it was defined; in Intel's syntax `[QWORD PTR x]`,
