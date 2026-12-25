@@ -1,4 +1,4 @@
-// t60 (rust-ctor-cast-1224): the closures of a macro_rules' body, expanded twice, have one place and one text: each is called, laid out,
+// t60 (rust-ctor-cast-1224): the closures of a macro_rules' body, expanded twice, have one place in rustc's text: each is called, laid out,
 // dropped and reified by its own definition. rustc 1.99.1's program ends in 0
 // expect: status 0
 #![no_std]
