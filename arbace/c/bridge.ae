@@ -112,7 +112,11 @@
 
 (defn- agree? [call d]
   (and (= (hidden? (:ret call)) (hidden? (:ret d)))
-       (or (not (:address call)) (:address d))
+       ;; a result at an address: the address an argument of both, a call that says none (IR's void one, sret its first argument) passing
+       ;; as many; one that reads the result in registers (clang's x86_fp80 for a struct of a long double) goes on to be refused
+       (or (= (boolean (:address call)) (boolean (:address d)))
+           (and (:address d) (#{"v" "i"} (:ret call))
+                ((if (:variadic d) >= =) (count (:args call)) (count (:args d)))))
        (or (not (hidden? (:ret call))) (= (m-size (:ret call)) (m-size (:ret d))))
        (or (not (or (some m-size (:args call)) (some m-size (:args d))))
            (and (or (= (count (:args call)) (count (:args d))) (and (:variadic d) (> (count (:args call)) (count (:args d)))))
@@ -171,7 +175,7 @@
         tail (into {} (for [[s p] (map vector (:args call) cp) :let [n (or (m-size s) 0) k (rem (long n) 8)] :when (pos? k)] [(+ (long p) (quot (long n) 8)) k]))
         word (fn [^long p] (let [v (list 'ld "i64" (at (* 8 p)))]
                              (if-let [k (tail p)] (list 'bin "and" "u64" v (list 'i (dec (bit-shift-left 1 (* 8 (long k)))))) v)))
-        args (vec (map-indexed (fn [i s] (let [o (* 8 (long (dp i))) w (get-in sig [1 (- (long i) (count (when (:address d) [1])))])]
+        args (vec (map-indexed (fn [i s] (let [o (* 8 (long (dp i))) w (get-in sig [1 i])]
                                            (cond (m-size s) (list 'am (at o) (m-size s))
                                                  (= s "w") (list 'aw (list 'wld (nth (:wide d) i) (at o)))
                                                  (= s "i") (list 'ai (let [v (word (long (dp i)))] (if (#{"i8" "u8" "i16" "u16" "i32" "u32"} w) (list 'cv w v) v)))
@@ -333,11 +337,14 @@
                         fr (range (count (:fcands fr)))))
                      fr ls)))
             out (vec (map-indexed fix frags))
+            ;; a call's shape beside a definition's: few of either in a program of thousands of calls and functions
+            other? (memoize (fn [call d] (and (not (agree? call d)) (fits? call d))))
             tk (when (seq sites) (vec (for [[i c] (taken frags own? defs) :let [d (def-shape c)] :when d] [i c d])))
             ;; one answer a list of functions, whatever sites ask it
+            held (memoize (fn [call] (filterv (fn [[_ _ d]] (other? call d)) tk)))
             picks (into {} (for [[i n sh] sites
                                  :let [call (site-shape sh)
-                                       xs (vec (for [[j c d] tk :when (and (not= i j) (not (agree? call d)) (fits? call d))]
+                                       xs (vec (for [[j c d] (held call) :when (not= i j)]
                                                  (let [key (if (string? (:k c)) (:k c) [j (second (:k c))]) nm (if (string? key) key (str (second key)))]
                                                    [[key nm] (put key nm call c d)])))]
                                  :when (seq xs)]

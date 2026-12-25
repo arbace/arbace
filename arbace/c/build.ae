@@ -4440,19 +4440,25 @@
 
 (def ^:private narrow-itys #{"i8" "u8" "i16" "u16" "i32" "u32"})
 
+(defn- by-address?
+  "Whether a result of the type t is written at an address the caller passes as the first argument (the psABI's MEMORY class), which
+  a unit lowered from LLVM IR declares as a parameter of its own (sret) and C's as the result."
+  [t]
+  (boolean (when (and t (= :m (kind t)) (not (var-size? t))) (let [n (long (size-of t))] (or (> n 16) (= "M" (bridge/classes (leaves-of t 0) n)))))))
+
 (defn fn-sig
   "ci-call-types-1223: a function type's integer widths, as a call between units holds them: [RET [PARAM ...]], each the ity of an
-  integer type that is no pointer, else nil."
+  integer type that is no pointer, else nil; the address of a result in memory (by-address?) is the first parameter, nil."
   [ft]
   (let [ft (under ft)
         it (fn [t] (when (and t (= :i (kind t)) (not (ptr? t))) (let [s (ity t)] (when (or (narrow-itys s) (#{"i64" "u64"} s)) s))))]
-    [(it (:ret ft)) (mapv it (:params ft))]))
+    [(it (:ret ft)) (into (if (by-address? (:ret ft)) [nil] []) (map it) (:params ft))]))
 
 (defn call-width
   "ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): ci's call holds a value's width as the
   x86-64 ABI does. A unit may declare a function with other integer types than the one that defines it (an IR module's i32 lowered
   as unsigned, a library's int signed): the caller reads a narrow result at its own type (gcc reads eax at the declared type), and
-  the callee a narrow parameter at its own. SLOT :ret or a parameter's index, DECL the caller's ity there, SIG the definition's
+  the callee a narrow parameter at its own. SLOT :ret or a parameter's index in fn-sig's (after a result's address), DECL the caller's ity there, SIG the definition's
   fn-sig (link-sig: nil when the link takes no C definition: a native, an undefined function). The width the call converts to:
   the caller's for a narrow result the definition does not return as it, the definition's for a narrow parameter the caller does
   not pass as it, else \"i64\": no conversion (call-conv and conv-widths leave the call as it was). A native's widths are not
@@ -4831,6 +4837,7 @@
             fid (when cc (second direct))
             ;; without a prototype (an unprototyped or implicit declaration, a variadic tail) an argument is passed at its
             ;; promoted type, which the definition's own parameter may differ from (arg-node's promotion)
+            hid (if (and cc (by-address? t)) 1 0) ; the result's address, a slot of its own to the definition (fn-sig)
             argns (if cc
                     (vec (map-indexed (fn [i a]
                                         (let [pt (if (and (:proto ft) (< i np))
@@ -4840,7 +4847,7 @@
                                                        (when (and at (= :i (kind at)) (not (ptr? at))) (with-types (chk/promote at (:bits ra)))))))
                                               d (when (and pt (= :i (kind pt)) (not (ptr? pt))) (ity pt))]
                                           (if (and d (seq? a) (= 'ai (first a)) (or (narrow-itys d) (#{"i64" "u64"} d)))
-                                            (if-let [w (call-conv ckey fid i d)] (list 'ai (list 'cv w (second a))) a)
+                                            (if-let [w (call-conv ckey fid (+ (long i) (long hid)) d)] (list 'ai (list 'cv w (second a))) a)
                                             a)))
                                       argns))
                     argns)
