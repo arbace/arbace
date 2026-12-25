@@ -3,7 +3,7 @@
    with an old action that cannot be written answered EFAULT and left the signal pending (Linux discards it first), and rt_sigprocmask
    with an old mask that cannot be written answered EFAULT and left the signals it unblocked pending (Linux delivers them at its
    return). The answers are Linux 7.3.9's on arm64 (this VM, by a native probe of the same calls, 2026-12-25); gcc's run on x86-64 to
-   confirm. Checks itself: the lines that differ, exit 1. */
+   confirm. Then the reader's points of crt-dirfd-1225 (below). Checks itself: the lines that differ, exit 1. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #define F "ci-calls-more.tmp"
@@ -55,6 +56,26 @@ int main(void) {
   /* SIGUSR2 unblocked with an old mask that faults: EFAULT, and delivered */
   ERR(syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &usr2, (void *)8, 8), EFAULT), IS(ran, SIGUSR2);
   IS(syscall(SYS_rt_sigpending, &set, 8), 0), IS(set, 0);
+
+  /* crt-dirfd-1225: F_SETOWN_EX and F_GETOWN_EX (musl's F_GETOWN asks the latter first; EINVAL before), EBADF on an O_PATH descriptor;
+     FIGETBSZ of a directory (ENOTTY before); F_OFD_GETLK of the program's own lock its pid (the host's before); mremap of no mapping
+     with an old size of 0 EFAULT (EINVAL before); a pipe's read into a buffer that ends at a hole EFAULT, its bytes left (the
+     writable part's count before) */
+  struct f_owner_ex ox = {F_OWNER_PID, getpid()};
+  IS(fcntl(p[1], F_SETOWN_EX, &ox), 0), ox.type = 9, ox.pid = 0;
+  IS(fcntl(p[1], F_GETOWN_EX, &ox), 0), IS(ox.type, F_OWNER_PID), IS(ox.pid, getpid());
+  ox.type = 5;
+  ERR(fcntl(p[1], F_SETOWN_EX, &ox), EINVAL);
+  int o = open(F, O_PATH), d = open(".", O_RDONLY | O_DIRECTORY), g = open(F, O_RDWR);
+  ERR(fcntl(o, F_GETOWN_EX, &ox), EBADF), ERR(fcntl(o, F_GETOWN), EBADF);
+  bsz = 0, IS(ioctl(d, FIGETBSZ, &bsz), 0), IS(bsz > 0, 1);
+  lk = (struct flock){.l_type = F_WRLCK, .l_whence = SEEK_SET}, IS(fcntl(f, F_SETLK, &lk), 0);
+  lk = (struct flock){.l_type = F_RDLCK, .l_whence = SEEK_SET}, IS(fcntl(g, F_OFD_GETLK, &lk), 0), IS(lk.l_type, F_WRLCK), IS(lk.l_pid, getpid());
+  char *m = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), buf[300] = {0};
+  munmap(m + 4096, 4096);
+  ERR(syscall(SYS_mremap, m + 4096, 0, 4096, 0), EFAULT);
+  IS(write(p[1], buf, 300), 300), ERR(read(p[0], m + 4096 - 96, 300), EFAULT), IS(ioctl(p[0], FIONREAD, &bsz), 0), IS(bsz, 300);
+  IS(read(p[0], buf, 300), 300);
   unlink(F);
   return bad;
 }

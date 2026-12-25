@@ -65,6 +65,7 @@
 
     ^{:line 66 :tag uint64 :doc "the thread's pending signals and their siginfo (AR20, signal.go)\n"} Pending
     ^{:line 67 :tag (array 65 sigInfo)} pendInfo
+    ^{:tag (array 65 (slice sigInfo)) :doc "rtq is each real-time signal's sendings pending behind pendInfo's, in their order (crt-dirfd-1225).\n"} rtq
 
     ^{:line 69 :tag uint64 :doc "faultISS is the faulting access's ESR bits beyond the fault status: WnR (a write), CM (cache maintenance) (AR20)\n"} faultISS
 
@@ -89,6 +90,9 @@
 
     ^{:line 90 :tag bool :doc "restart is a system call a signal interrupted (-ERESTARTSYS, RV7 review 612 F2) whose signal is pending: its delivery\nrestarts it (the handler's SA_RESTART: pc back at the svc, x0 restartX0, the call's first argument) or makes it -EINTR\n"} restart
     ^{:line 91 :tag uint64} restartX0
+    ^{:tag uint64 :doc "suspMask is the mask rt_sigsuspend replaced while suspended: the first handler's frame's, else back at the delivery's end (a64i-signals-1225)\n"} suspMask
+    ^bool suspended
+    ^{:tag bool :doc "nohand is a restart's -ERESTARTNOHAND (rt_sigsuspend's): EINTR after a handler whatever SA_RESTART (a64i-signals-1225)\n"} nohand
 
     ^{:line 93 :tag (* vforkChild) :doc "child is the vfork child's state while this CPU is one (proc.go; RV9+), else nil\n"} child))
 (go/type cached (struct ^uint32 w ^Inst in ^string r))
@@ -495,6 +499,12 @@
         (case ["rt_sigpending"]
           (aset (.-X c) 0 (conv uint64 (.sigpending c (aget args 0) (aget args 1))))
           (return))
+        (case ["rt_sigsuspend"]
+          (aset (.-X c) 0 (conv uint64 (.sigsuspend c (aget args 0) (aget args 1))))
+          (return))
+        (case ["rt_sigtimedwait"]
+          (aset (.-X c) 0 (conv uint64 (.sigtimedwait c (aget args 0) (aget args 1) (aget args 2) (aget args 3))))
+          (return))
         (case ["sigaltstack"]
           (aset (.-X c) 0 (conv uint64 (.sigaltstack c (aget args 0) (aget args 1))))
           (return))
@@ -582,7 +592,8 @@
 ^{:go/end 580} (go/method restartable "restartable is a system call's end where a signal interrupted its wait (RV7, review 612 F2): crt's -ERESTARTSYS in\nx0 (never rt_sigreturn's, whose x0 is the frame's) restarts the call at once when no signal the thread does not block is pending\n(Linux's restart with no handler run), else waits for the delivery (restart: deliver restarts it or makes it -EINTR).\n" [^{:tag (* CPU)} c ^uint64 x0]
 
 
-  (when (or (!= (conv int64 (aget (.-X c) 0)) (- crt/ERestartSys)) (== (.-LastSys c) sysRtSigreturn) (.-Done c))
+  (set! (.-nohand c) (== (conv int64 (aget (.-X c) 0)) -514)) ; -ERESTARTNOHAND (a64i-signals-1225)
+  (when (or (and (!= (conv int64 (aget (.-X c) 0)) (- crt/ERestartSys)) (not (.-nohand c))) (== (.-LastSys c) sysRtSigreturn) (.-Done c))
     (return))
 
   (if (== (bit-and-not (.-Pending c) (.-SigMask c)) 0)
