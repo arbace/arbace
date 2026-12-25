@@ -646,6 +646,7 @@
 
 (def ^:dynamic *temps* nil)  ; atom [cleanup ...] of the current full-expression, or nil
 (def ^:dynamic *cond* 0)     ; > 0 inside a conditional branch of the full-expression
+(def ^:dynamic *extended* nil)
 (def ^:dynamic *extend* nil) ; atom: a reference's temporary is lifetime-extended into these cleanups
 
 (def ^:dynamic *this-val* nil) ; an aggregate's default member initializer: [*f* the aggregate's address], its `this` in that function
@@ -672,7 +673,7 @@
 ;; cpp-diff-1223: the temporaries a declaration extends ([class.temporary]/6, [dcl.init.list]/6: a reference's, those bound by the
 ;; reference members of an aggregate initialized from a list, an initializer_list's array, and theirs), the initializer's and
 ;; expressions' maps by identity: no temporary of another full-expression, `int x = f(A{K(1)})`'s, which had lived as long as x
-(def ^:dynamic *extended* nil)
+;; (cpp-right-1225: :all, every temporary but a parameter's object: a range-based for's __range from C++23 on, [class.temporary]/6.10)
 
 ;; (cpp-small-1224: a parenthesized list extends nothing, the braced lists in it neither, as g++ and clang++ have it: `RR q(D0{5}, 6);`)
 (defn- extended-set [init]
@@ -697,7 +698,7 @@
       (walk init))
     m))
 
-(defn- extended? [x] (and *extend* (some? *extended*) (.containsKey ^java.util.IdentityHashMap *extended* x)))
+(defn- extended? [x] (and *extend* (some? *extended*) (or (= :all *extended*) (.containsKey ^java.util.IdentityHashMap *extended* x))))
 
 ;; cpp-diff-1223: of a variable of static storage duration, the temporaries it extends have it too ([class.temporary]/6), objects
 ;; named _ZGR... (Itanium §5.1.4.6): {:name the variable's mangled name :n atom :linkage :tls}. Before, they were the initializing
@@ -812,7 +813,7 @@
   "Emits a full-expression: its temporaries destroyed at its end, in reverse."
   [& body]
   `(let [ts# (atom [])
-         r# (binding [*temps* ts# *cond* 0] ~@body)]
+         r# (binding [*temps* ts# *cond* 0 *extended* nil] ~@body)]
      (doseq [c# (reverse @ts#)] (run-cleanup! c#))
      r#))
 
@@ -1118,7 +1119,7 @@
                                    :bind (emit-lv (:e init))
                                    :bind-temp (let [t (slot! (:ty init))]
                                                 (emit-init t (:ty init) (:init init))
-                                                (push-temp-cleanup! (temp-key (:ty init)) t)
+                                                (push-temp-cleanup! (temp-key (:ty init)) t init)
                                                 (if (:to init) (base-addr! t (:id (:ty init)) (:to init)) t)))]
               (= :param-obj (:op (:e init))) ['ptr (emit-lv (:e (:e init)))] ; (a lambda's invoker: its own parameter, destroyed by its caller)
               (abi/class? (abi/unq p)) (let [t (slot! p)]
@@ -2796,7 +2797,7 @@
     (when-not (and (not nrvo) (const-local! (:var s) addr t (:init s)))
       (constexpr-check! v (:init s))
       (let [ext (atom [])]
-        (with-full (binding [*extend* ext *extended* (extended-set (:init s)) *static* nil] (emit-init addr t (:init s))))
+        (with-full (binding [*extend* ext *extended* (if (:extend-all s) :all (extended-set (:init s))) *static* nil] (emit-init addr t (:init s))))
         (doseq [c @ext] (push-cleanup! c))))
     (when dtor?
       (cond
@@ -5050,7 +5051,7 @@
 (defn judge
   "Each sample of WORK/list.tsv: the code generator's lowered run against clang's IR lowered (status and stdout
   equal), its IR run natively against the same, and the names it defines among clang's; the known file's names are
-  expected not to pass (their class given). Writes WORK/results.tsv and WORK/summary.edn; exit 1 on a failure."
+  expected not to pass (their class given); where clang gives no IR, the output kept beside the sample. Writes WORK/results.tsv and WORK/summary.edn; exit 1 on a failure."
   [^String work ^String known-path]
   (let [known (or (some-> (slurp? known-path) read-string) {})
         rows (for [l (str/split-lines (slurp (str work "/list.tsv"))) :when (seq l)] (str/split l #"\t"))
@@ -5062,7 +5063,7 @@
                          [rs ro] (run "ref") [gs go] (run "gen") [ns no] (run "nat")
                          missing (when (and ref-ll gen-ll) (sort (remove (defined-names ref-ll) (defined-names gen-ll))))
                          verdict (cond
-                                   (nil? ref-ll) "no-reference"
+                                   (and (nil? ref-ll) (nil? rs)) "no-reference" ; (a sample clang++ refuses has g++'s output, NAME.out, as its reference: ref.out)
                                    (nil? rs) "reference-failed"
                                    refused (str "refused:" (first (str/split refused #"\t")))
                                    (nil? gs) "gen-build-failed"

@@ -2516,10 +2516,19 @@
             (subs qt 0 i)
             :else (recur (inc i) d)))))))
 
-(defn- method-const? [^String qt] (boolean (re-find #"\)\s*const(\s|$|&)" (before-exception-spec qt))))
+(defn- own-declarator
+  "cpp-right-1225: a function type's text whose own parameters stand in its return type's parentheses, `const int (&() const)[2]` or
+  `int (*(int) const)(int)`, reduced to them, `() const`; else as it is. The qualifiers there were not seen: a const member function
+  returning a reference to an array was none for a const object."
+  ^String [^String qt]
+  (let [i (.indexOf qt "(")
+        e (when (nat-int? i) (loop [j i d 0] (when (< j (count qt)) (let [c (.charAt qt j) d (case c \( (inc d) \) (dec d) d)] (if (zero? d) j (recur (inc j) d))))))
+        [_ in] (when e (re-matches #"(?s)\s*(?:[A-Za-z_][\w:<>, ]*::\s*)?[*&](?:[*&\s]|const\b|volatile\b|noexcept\b)*(\(.*)" (subs qt (inc i) e)))]
+    (if in (recur (str "r " in)) qt)))
+(defn- method-const? [^String qt] (boolean (re-find #"\)\s*const(\s|$|&)" (before-exception-spec (own-declarator qt)))))
 (defn- this-type-of "The type of `this` in a member function of the class `cid`, const or volatile, [expr.prim.this]/1." [cid cq vq]
   (abi/ptr (cond-> {:k :class :id cid} cq (assoc :c true) vq (assoc :v true))))
-(defn method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (before-exception-spec qt))))
+(defn method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (before-exception-spec (own-declarator qt)))))
 (declare method-const?)
 (defn- scope-this
   "cpp-words-1224 (the code generator): the type of `this` where an unevaluated operand in `scope` names a member of a class whose id `cls?` takes:
@@ -2551,7 +2560,7 @@
 (defn method-refq
   "A member function's ref-qualifier from its type's spelling: \"&\", \"&&\" or nil ([dcl.fct]/4)."
   [^String qt]
-  (second (re-find #"\)\s*(?:const\s*)?(?:volatile\s*)?(&&|&)(?:\s|$)" (before-exception-spec (or qt "")))))
+  (second (re-find #"\)\s*(?:const\s*)?(?:volatile\s*)?(&&|&)(?:\s|$)" (before-exception-spec (own-declarator (or qt ""))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The main file's text: qualifiers the tree does not keep
@@ -22317,7 +22326,16 @@
                    :chr [{:kind "CharacterLiteral" :value (:value u) :type {:qualType (:ty u)} :valueCategory "prvalue"}]
                    :int [{:kind "IntegerLiteral" :value (str (:value u)) :type {:qualType "unsigned long long"} :valueCategory "prvalue"}]
                    :float [{:kind "FloatingLiteral" :value (str (:value u)) :type {:qualType "long double"} :valueCategory "prvalue"}])
+            ;; (cpp-right-1225, the code generator: [lex.ext]/5, a string literal operator template with a non-type parameter that the literal is an
+            ;; argument for, `template <Fixed S> operator""_f()`: `"abc"_f` is operator""_f<"abc">(), before a literal operator of (str, len))
+            tmpl-str (when (and (= :str (:k u)) (:text u) (not (checking?)))
+                       (let [es (try (lookup (:scope ctx) opname) (catch arbace.lang.ExceptionInfo _ nil))]
+                         (when (some #(and (= :tmpl (:e %)) ((resolve 'arbace.cpp.template/udl-str-template?) (:id %))) es)
+                           (let [call {:kind "CallExpr" :inner [(assoc callee :_wn true :explicitTemplateArgs [(:text u)])] :range (:range n)}]
+                             (when (or (not-any? #(= :fn (:e %)) es) (try (analyze ctx call) true (catch arbace.lang.ExceptionInfo _ false)))
+                               call)))))
             [callee args] (cond
+                            tmpl-str [(first (:inner tmpl-str)) []]
                             (:raw numeric)
                             [callee [{:kind "StringLiteral" :value (pr-str (:text u)) :type {:qualType (str "const char[" (inc (count (:text u))) "]")}
                                       :valueCategory "lvalue" :range (:range n)}]]
@@ -25269,7 +25287,8 @@
                       linit (init-for lt de ic :copy)]
                   (enter! (:scope ic) (:name loopd) {:e :var :id lid})
                   [{:s :decl :var lid :init linit}]))]
-    {:s :block :items [{:s :decl :var rid :init rinit} {:s :decl :var bid :init binit} {:s :decl :var eid :init einit}
+    ;; (cpp-right-1225: P2718R0, from C++23 on every temporary of the range's initializer lives to the loop's end)
+    {:s :block :items [{:s :decl :var rid :init rinit :extend-all (>= (long *cxx-year*) 23)} {:s :decl :var bid :init binit} {:s :decl :var eid :init einit}
                        {:s :for :cond cnd :inc inc :body {:s :block :items (conj (mapv #(dissoc % :cx-seen) decls) (stmt ic body))}}]}))
 
 (defn- constexpr-if-value
@@ -25677,7 +25696,7 @@
             rid (when-not (or (checking?) (idle-expr? range-e)) (next-id))
             rt (when rid (if (= :lv (:cat range-e)) (abi/lref at) (abi/rref at)))
             _ (when rid (swap! *vars* assoc rid {:id rid :name "__range" :ty rt :storage :local :fn (:fn-id ctx)}))
-            rdecl (when rid {:s :decl :var rid :init (init-for rt range-e c :copy)})
+            rdecl (when rid {:s :decl :var rid :init (init-for rt range-e c :copy) :extend-all (>= (long *cxx-year*) 23)})
             range-e (if rid (var-node rid) range-e)
             bid (next-id) eid (next-id)
             _ (swap! *vars* assoc bid {:id bid :name "__begin" :ty pt :storage :local :fn (:fn-id ctx)} eid {:id eid :name "__end" :ty pt :storage :local :fn (:fn-id ctx)})
@@ -26447,6 +26466,29 @@
           (when (and (checking?) body *on-refusal* (#{:ptr :ref :rref} (:k rt)) (= :auto (:k (:to rt))) (not @(:saw-return ctx)) (:node f))
             (*on-refusal* (ex-info "codegen: no return statements in function returning a deduced pointer or reference" {:codegen/refused :deduce :cx/node (:node f)}) (:node f))))))))
 
+(declare array-elem)
+
+(defn- compared-elements
+  "cpp-right-1225: the glvalues x and y a defaulted comparison compares: of an array member its elements, in order, down to the arrays' own
+  ([class.compare.default]/6), a loop's variable for each array, ::loops [[variable count] ...]. Before, the arrays were compared as pointers:
+  `struct Q { int a[3]; bool operator==(const Q &) const = default; };` was never equal to a copy."
+  [fid [x y :as sub]]
+  (if-not (abi/arr? (abi/unq (:ty x)))
+    sub
+    (let [n (:n (abi/unq (:ty x))) id (next-id) v {:op :var :id id :ty abi/long* :cat :lv}]
+      (when-not n (fail :overload "a defaulted comparison of an array of unknown bound"))
+      (swap! *vars* assoc id {:id id :name nil :ty abi/long* :storage :local :fn fid})
+      (compared-elements fid (with-meta [(array-elem x (rv v)) (array-elem y (rv v))] (update (meta sub) ::loops (fnil conj []) [v n]))))))
+
+(defn- in-loops
+  "The statements `items` in the loops compared-elements gave `sub`."
+  [sub items]
+  (reduce (fn [items [v n]]
+            [{:s :decl :var (:id v) :init {:i :expr :e {:op :int :v 0 :ty abi/long* :cat :pr}}}
+             {:s :for :cond {:op :cmp :o "<" :l (rv v) :r {:op :int :v n :ty abi/long* :cat :pr} :ct abi/long* :ty abi/bool* :cat :pr}
+              :inc {:op :incdec :o "++" :post false :e v :ty abi/long* :cat :lv} :body {:s :block :items (vec items)}}])
+          items (rseq (or (::loops (meta sub)) []))))
+
 (defn- defaulted-comparison!
   "A defaulted == or <=> ([class.compare.default], [class.eq], [class.spaceship]): the bases' and members' comparisons
   in order -- == their conjunction, <=> the first that is not equal (the common comparison category's, deduced for an
@@ -26463,6 +26505,9 @@
         c (abi/cls cls)
         subs (concat (for [bb (:bases c)] (with-meta [(subobject-lv a (:cls bb)) (subobject-lv b (:cls bb))] {::where (:cx-node c) ::what (:name (abi/cls (:cls bb)))}))
                      (for [fl (:fields c)] (with-meta [(field-node a cls (:i fl)) (field-node b cls (:i fl))] {::where (:node fl) ::what (str (:name c) "::" (:name fl))})))
+        flexible? (some #(and (not (:static %)) (abi/arr? (:ty %)) (nil? (:n (:ty %)))) (:fields c))
+        subs (if (and (checking?) flexible?) subs (mapv #(compared-elements fid %) subs))
+        loops? (some (comp ::loops meta) subs)
         bin0 (fn [o x y] (or (when (or (class-operand? x) (class-operand? y)) (operator-call ctx o [x y]))
                              (let [x (class->scalar ctx x) y (class->scalar ctx y)]
                                ;; (cpp-sweep, the checker: no operator function and an operand of class type still, no conversion
@@ -26530,7 +26575,12 @@
                  (deleted! "a subobject's comparison not usable")
                  (let [e (reduce (fn [acc t] (let [t (to-bool t)] (if acc {:op :land :l acc :r t :ty abi/bool* :cat :pr} t))) nil ts)
                        e (or e {:op :int :v 1 :ty abi/bool* :cat :pr})]
-                   (upd-fn! fid assoc :params pids :tbody {:s :return :init {:i :expr :e e}})))))
+                   (upd-fn! fid assoc :params pids
+                            :tbody (if loops?
+                                     (let [ret (fn [k] {:s :return :init {:i :expr :e {:op :int :v k :ty abi/bool* :cat :pr}}})]
+                                       {:s :block :items (vec (concat (mapcat (fn [t sub] (in-loops sub [{:s :if :cond {:op :not :e (to-bool t) :ty abi/bool* :cat :pr} :then (ret 0)}])) ts subs)
+                                                                      [(ret 1)]))})
+                                     {:s :return :init {:i :expr :e e}}))))))
         "<=>" (let [cs (vec (for [[x y :as sub] subs] (bin "<=>" x y sub)))
                     declared0 (:ret (:ty f))
                     category? (fn [t] (let [t (abi/unq (abi/non-ref t))]
@@ -26589,13 +26639,13 @@
                               {:op :ord :v 0 :ty rt :cat :pr} (reverse cs))
                     ;; (cpp-requires-1224, the code generator: [class.spaceship]/3, each x <=> y evaluated once: a user's operator<=> had been
                     ;; called for the test and again for the result)
-                    once (when (and (not (checking?)) (some #(= :call (:op %)) cs))
-                           (conj (vec (mapcat (fn [x]
+                    once (when (or loops? (and (not (checking?)) (some #(= :call (:op %)) cs)))
+                           (conj (vec (mapcat (fn [x sub]
                                                 (let [vt (abi/unq (abi/non-ref (:ty x))) vid (next-id) v {:op :var :id vid :ty vt :cat :lv}]
                                                   (swap! *vars* assoc vid {:id vid :name nil :ty vt :storage :local :fn fid})
-                                                  [{:s :decl :var vid :init (init-for vt x ctx :copy)}
-                                                   {:s :if :cond (to-bool (bin "!=" v zero)) :then {:s :return :init (init-for rt [v] ctx :copy)}}]))
-                                              cs))
+                                                  (in-loops sub [{:s :decl :var vid :init (init-for vt x ctx :copy)}
+                                                                 {:s :if :cond (to-bool (bin "!=" v zero)) :then {:s :return :init (init-for rt [v] ctx :copy)}}])))
+                                              cs subs))
                                  {:s :return :init {:i :expr :e {:op :ord :v 0 :ty rt :cat :pr}}}))]
                 (upd-fn! fid #(-> % (assoc-in [:ty :ret] rt) (assoc :params pids :tbody (if once {:s :block :items once} {:s :return :init {:i :expr :e e}}))))))))))
     (when (seq @explain) (upd-fn! fid assoc :cx-cmp-explain @explain))
@@ -26607,10 +26657,10 @@
 (defn- array-elem-class [t] (let [b (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))] (when (abi/class? b) (:id b))))
 
 (defn- array-elem
-  "The element `i` of the array glvalue `src`, an xvalue of an xvalue."
+  "The element `i`, a number or an index expression, of the array glvalue `src`, an xvalue of an xvalue."
   [src i]
   (let [el (:of (abi/unq (:ty src))) el (cond-> el (:c (:ty src)) (assoc :c true) (:v (:ty src)) (assoc :v true)) pt (abi/ptr el)]
-    {:op :deref :e {:op :ptradd :o "+" :p (assoc (rv (assoc src :cat :lv)) :ty pt) :n {:op :int :v i :ty abi/long* :cat :pr} :ty pt :cat :pr}
+    {:op :deref :e {:op :ptradd :o "+" :p (assoc (rv (assoc src :cat :lv)) :ty pt) :n (if (map? i) i {:op :int :v i :ty abi/long* :cat :pr}) :ty pt :cat :pr}
      :ty el :cat (if (= :lv (:cat src)) :lv :xv) :subscript true}))
 
 (defn- array-copy-init

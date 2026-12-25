@@ -1271,7 +1271,8 @@
           ;; a literal operator: li <source-name> (Itanium §5.1.3)
           (when-let [[_ sfx] (re-matches #"\"\"\s*([A-Za-z_][A-Za-z0-9_]*)" op)] (str "li" (source-name sfx)))
           (fail :mangle "operator " op))
-      (source-name (:name f)))))
+      ;; (cpp-right-1225: L of an internal name in a namespace too, `_ZStL10to_integer...`; none before an operator's)
+      (str (when (:internal-l f) "L") (source-name (:name f))))))
 
 (defn- q-param
   "A template parameter of depth `depth` in a constraint ([temp.param]; ItaniumMangle.cpp's mangleTemplateParameter:
@@ -1487,7 +1488,7 @@
                             "E"))
                        (str out (unqualified-name f variant))))
              enc (cond
-                   (empty? path) (str (when (:internal-l f) "L") (uname ""))
+                   (empty? path) (uname "")
                    (and (= [[:ns "std"]] path) (not (:cq f)) (not (:vq f))) (uname "St")
                    :else (let [pre (mangle-prefix path)]
                            (str "N" (if (or (:xobj f) (:xobj-static f)) "H" (str (when (:vq f) "V") (when (:cq f) "K") (case (:refq f) "&" "R" "&&" "O" nil))) (uname pre) "E")))
@@ -1521,17 +1522,18 @@
     (cond
       ;; a variable template's specialization: its name with the template arguments
       ti (binding [*subs* (if *keep-subs* *subs* (atom [])) *keep-subs* false]
-           (if (empty? path)
-             (str "_Z" (template-prefix "" (:tid ti) (:name v)) (template-args (:args ti)))
-             (str "_ZN" (template-prefix (mangle-prefix path) (:tid ti) (:name v)) (template-args (:args ti)) "E")))
+           ;; (cpp-right-1225: ::std::x<...> is an unscoped name too, St x I...E, no nested one)
+           (if (or (empty? path) (= [[:ns "std"]] path))
+             (str "_Z" (template-prefix (str (when (seq path) "St") (when (:static-l v) "L")) (:tid ti) (:name v)) (template-args (:args ti)))
+             (str "_ZN" (template-prefix (str (mangle-prefix path) (when (:static-l v) "L")) (:tid ti) (:name v)) (template-args (:args ti)) "E")))
       (= :c (:linkage v)) (:name v)
       (and (empty? path) (not (:internal-l v))) (:name v)
       :else (binding [*subs* (if *keep-subs* *subs* (atom [])) *keep-subs* false]
               (cond
                 (empty? path) (str "_ZL" (source-name (:name v)))
                 ;; ::std::x: an unscoped name, St x (§5.1.2)
-                (= [[:ns "std"]] path) (str "_ZSt" (source-name (:name v)))
-                :else (str "_ZN" (mangle-prefix path) (source-name (:name v)) "E")))))))
+                (= [[:ns "std"]] path) (str "_ZSt" (when (:internal-l v) "L") (source-name (:name v)))
+                :else (str "_ZN" (mangle-prefix path) (when (:internal-l v) "L") (source-name (:name v)) "E")))))))
 
 (defn local-encoding
   "A function's encoding as a local name's prefix: its mangled name without _Z (main's: 4main), in the current
