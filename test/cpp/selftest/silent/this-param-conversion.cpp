@@ -1,0 +1,5 @@
+// cpp-this-param-1224: conversion functions with an explicit object parameter defined outside their class template, explicitly instantiated
+extern "C" int printf(const char *, ...);
+template <class T> struct Q { T t; operator T(this Q &q); operator T *(this const Q &q); operator long() const; operator long(); operator T &() &&; explicit operator bool(this Q q); operator char(this Q &&q); };
+template <class T> Q<T>::operator T(this Q &q) { return q.t + 1; } template <class T> Q<T>::operator T *(this const Q &q) { return const_cast<T *>(&q.t); } template <class T> Q<T>::operator long() const { return 7; } template <class T> Q<T>::operator long() { return 8; } template <class T> Q<T>::operator T &() && { return t; } template <class T> Q<T>::operator bool(this Q q) { return q.t; } template <class T> Q<T>::operator char(this Q &&q) { return 'c'; }
+template struct Q<int>; int main() { Q<int> q{4}; const Q<int> c{5}; int a = q; int *p = c; long l = q, m = c; char h = Q<int>{1}; printf("%d %d %ld %ld %c %d\n", a, *p, l, m, h, q ? 1 : 0); }

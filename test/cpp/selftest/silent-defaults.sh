@@ -20,6 +20,9 @@
 # cpp-enum-bool-1224: enum-bool, `enum E : bool` ((E)256 was 0, a constant one 1): clang++ 23.1.5's output, the standard's; g++ 15.2 keeps the low
 # bit, its header says so. cpp-enum-bool-2-1224: enum-bool-consts, the same for constants read from the text; array-desig-index refused by name.
 # cpp-headers-8-1224: dropped-overload, a call decided without a header's overload that was dropped, refused by name; -unused, the same header, taken.
+# cpp-this-param-1224: this-param-qualified and -override, an explicit object parameter where none may be, refused by name.
+# cpp-this-param-1224: param-dtor, a by-value parameter's destructor where the argument is a braced list, its class from a header.
+# cpp-this-param-1224: local-names and -2, names of entities local to qualified functions, NAME.names as g++ 15.2 and clang++ 23 write them.
 # cpp-ref-cast-1224: ref-cast-ambiguous, a C-style cast to a reference that two conversion functions bind, refused by name.
 # cpp-ref-cast-2-1224: ref-cast-unbound, a static_cast to a reference that only an explicit constructor could make a temporary for, refused.
 # cpp-headers-7-1224: hdr7-fold-* (folds in a dependent decltype of a function template's signature) with NAME.names, the mangled names
@@ -27,19 +30,35 @@
 # could link to is silent here, the program's own calls naming it alike.
 # cpp-loud-1224: NAME.ci-refused, a program generated whose lowered C, right through gcc, ci's build refuses naming that text (abi-int128-va).
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
+# cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
+# dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
 # cpp-checker-five-1224: partial-friends, a friend class template's partial specializations, whose arguments name private members.
 # cpp-checker-road-1224: noexcept-class-operand, a noexcept-specifier's operand of class type.
+# cpp-explicit-inst-1224: explicit-inst, -2, -3 with NAME.names and NAME.vars, what explicit instantiations define; explicit-inst-no-*, one that
+# defines nothing; static-local-dtor, static-scope-dtor.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
 cd "$root" || exit 1
 "$root/bin/cppi" runtime "$t/rt.c" > "$t/rt.log" 2>&1 || die "the runtime's C: $(tail -2 "$t/rt.log")"
+cpp_tree
+# the control: the tree answers, not the host's /usr/include: with <compare> or <stdio.h> made an #error in a copy of the tree, the
+# program that includes it is refused by that text (cpp-silent-sysroot-1224: both were read from the host, unseen where g++ is installed)
+rm -rf "$t/planted"; cp -al "$cpp_gen_tree" "$t/planted" || die "no copy of the tree"
+for h in c++/15.2.0/compare stdio.h; do
+  p=$t/planted/usr/include/$h; [ -f "$p" ] || { bad "the control: the tree has no $h"; continue; }
+  mv "$p" "$t/kept"; echo "#error planted ${h##*/}" > "$p"; echo "#include <${h##*/}>" > "$t/planted.cpp"; echo "int main() { return 0; }" >> "$t/planted.cpp"
+  if cpp_gen_tree=$t/planted cpp_gen gen "$t/planted.cpp" "$t/planted.gen" --std c++23 > "$t/planted.log" 2>&1 || ! grep -qF "planted ${h##*/}" "$t/planted.log"
+  then bad "the control: <${h##*/}> is not read from the tree"; else ok "the control: <${h##*/}> is the tree's"; fi
+  rm "$p"; mv "$t/kept" "$p"
+done
+rm -rf "$t/planted"
 names=${SILENT_ONLY:-$(cd "$d" && ls *.cpp | sed 's/\.cpp$//')}
 for n in $names; do
   w=$t/$n; mkdir -p "$w"
   std=c++23; [ -f "$d/$n.std" ] && std=$(cat "$d/$n.std")
   own=(); grep -q '^void \*operator new' "$d/$n.cpp" && own=(-DOWN_ALLOC=1)
-  arbace_tool -m arbace.cpp.codegen gen "$d/$n.cpp" "$w/gen" --std "$std" > "$w/gen.log" 2>&1; gst=$?
+  cpp_gen gen "$d/$n.cpp" "$w/gen" --std "$std" > "$w/gen.log" 2>&1; gst=$?
   if [ -f "$d/$n.refused" ]; then
     if [ "$gst" != 0 ] && grep -qF "$(cat "$d/$n.refused")" "$w/gen.log"; then ok "$n: refused by name ($(cat "$d/$n.refused"))"
     else bad "$n: not refused as $(cat "$d/$n.refused") (gen exits $gst)"; fi
@@ -68,6 +87,13 @@ for n in $names; do
     then ok "$n: clang's calls of the inheriting constructors"
     else bad "$n: the inheriting constructors' calls differ from clang's: $(diff <(calls_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.calls" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
+  # (cpp-explicit-inst-1224) NAME.vars: the variables defined, each with its linkage in the IR
+  vars_of() { grep -E '^@_Z' "$1" | grep -vE '= (external|extern_weak|available_externally) ' | sed -E 's/^@([^ ]*) = ((weak_odr|linkonce_odr|internal) )?.*/\1 \3/' | sort -u; }
+  if [ -f "$d/$n.vars" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(vars_of "$w/gen/gen.ll") "$d/$n.vars"
+    then ok "$n: the variables defined"
+    else bad "$n: the variables differ: $(diff <(vars_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.vars" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+  fi
   names_of() { grep '^define' "$1" | sed -E 's/^[^@]*@(_Z[A-Za-z0-9_]*)\(.*/\1/; t; d' | sort -u; }
   if [ -f "$d/$n.names" ]; then
     if [ -f "$w/gen/gen.ll" ] && cmp -s <(names_of "$w/gen/gen.ll") "$d/$n.names"
@@ -75,7 +101,13 @@ for n in $names; do
     else bad "$n: the mangled names differ from the compilers': $([ -f "$w/gen/gen.ll" ] && diff <(names_of "$w/gen/gen.ll") "$d/$n.names" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
   [ -f "$w/gen/gen.c" ] || { bad "$n: no lowered C (gen exits $gst: $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen.log" | tail -2 | tr '\n' ' '))"; continue; }
-  "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
+  two=()
+  if [ -f "$d/unit2/$n.cpp" ]; then
+    cpp_gen gen "$d/unit2/$n.cpp" "$w/gen2" --std "$std" > "$w/gen2.log" 2>&1
+    [ -f "$w/gen2/gen.c" ] || { bad "$n: no lowered C of its second unit ($(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/gen2.log" | tail -2 | tr '\n' ' '))"; continue; }
+    two=("$w/gen2/gen.c")
+  fi
+  "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" ${two[@]+"${two[@]}"} "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
   if [ -f "$d/$n.ci-refused" ]; then
     if [ "$st" != 0 ] && [ ! -s "$w/out" ] && grep -qF "$(cat "$d/$n.ci-refused")" "$w/err"; then ok "$n: generated, and refused by name by ci ($(cat "$d/$n.ci-refused"))"
     else bad "$n: ci does not refuse it as $(cat "$d/$n.ci-refused") (status $st)"; fi

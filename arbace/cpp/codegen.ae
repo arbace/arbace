@@ -139,6 +139,18 @@
     (when-not (contains? (:slots @*top*) skey)
       (swap! *top* (fn [t] (-> t (assoc-in [:slots skey] (count (:forms t))) (update :forms conj [::slot skey])))))))
 
+(defn- fn-align-cast!
+  "cpp-words-2-1224 (ab0c's j3): GNU's aligned(N) on a function is seen only when a function's address becomes an integer or an
+  object pointer, which the core's run (ci) places at no N: such a conversion of a function pointer, `from` to `to`, refused by
+  name in a unit that aligns a function; its address given to qsort, kept in a pointer and called, compiled (the IR's `align N`
+  and gcc's attribute right, ci's run the same values)."
+  [from to]
+  (let [fnp? #(and (abi/ptr? %) (abi/fn? (abi/unq (:to %))))]
+    (when (and (fnp? from) (not (fnp? to)) (not (abi/void? to)) (not= 'i1 (abi/llvm-type to true)))
+      (when-let [f (some (fn [[_ f]] (when (:fn-align f) f)) (sort-by key @sema/*fns*))]
+        (fail :attr "a function pointer converted to " (if (abi/ptr? to) "an object pointer" "an integer") " in a unit that aligns '"
+              (:name f) "' by GNU's aligned(" (:fn-align f) ") (the core's run places no function at it)")))))
+
 (defn- declare! [^String nm ret ps & {:keys [va nounwind pattrs weak]}]
   (when-not (contains? (:declared @*top*) nm)
     (swap! *top* update :declared conj nm)
@@ -257,8 +269,8 @@
 (defn- bf-pair!
   "The two bytes a packed bit-field of a char's type crosses (c-silent-3-1223: `char a:3; char b:7` packed lost b's bits past the first
   byte; a wider type's is refused, a member less aligned than its type), as an i32, and the second's address."
-  [bf]
-  (let [hi (offset! bf 1) b (fn [p] (val! (list 'zext 'i8 (val! (list 'load 'i8 ['ptr p] :align 1)) 'i32)))
+  [bf vol]
+  (let [hi (offset! bf 1) b (fn [p] (val! (list 'zext 'i8 (val! (apply list 'load 'i8 ['ptr p] :align 1 vol)) 'i32)))
         lo (b bf)]
     [(val! (list 'or 'i32 lo (val! (list 'shl 'i32 (b hi) 8)))) hi]))
 
@@ -267,52 +279,64 @@
     (when-not (= 1 (abi/size-of ty)) (fail :packed "a packed bit-field across its type's unit"))
     true))
 
+(defn- bf-signed? [ty]
+  ;; (cpp-s13: an enumeration of no negative enumerator and no fixed type: unsigned, as clang's integer type of it)
+  (and (abi/signed? ty) (not (let [u (abi/unq ty)] (and (abi/enum? u) (:nonneg (abi/enm (:id u))))))))
+
+(defn- bf-value "The value `v` of type `lt` as the bit-field `f` holds it." [lt v {:keys [w ty]}]
+  (let [n (* 8 (abi/size-of ty)) d (- n (long w))]
+    (if (pos? d) (val! (list (if (bf-signed? ty) 'ashr 'lshr) lt (val! (list 'shl lt v d)) d)) v)))
+
 (defn- bf-load!
   "A bit-field's value from its storage unit (a marker {:bf addr :shift :w :ty}): the unit loaded, the field's bits
   extracted, sign-extended for a signed type."
-  [{:keys [bf shift w ty] :as f}]
+  [{:keys [bf shift w ty vol] :as f}]
   (let [lt (abi/llvm-type ty) n (* 8 (abi/size-of ty)) shift (long shift) w (long w)
-        v (when-not (crosses? f) (val! (list 'load lt ['ptr bf] :align (abi/align-of ty))))
-        ;; (cpp-s13: an enumeration of no negative enumerator and no fixed type: unsigned, as clang's integer type of it)
-        sgn (and (abi/signed? ty) (not (let [u (abi/unq ty)] (and (abi/enum? u) (:nonneg (abi/enm (:id u)))))))
+        v (when-not (crosses? f) (val! (apply list 'load lt ['ptr bf] :align (abi/align-of ty) vol)))
+        sgn (bf-signed? ty)
         r (if (crosses? f)
-            (let [v (val! (list 'shl 'i32 (first (bf-pair! bf)) (- 32 w shift)))]
+            (let [v (val! (list 'shl 'i32 (first (bf-pair! bf vol)) (- 32 w shift)))]
               (val! (list 'trunc 'i32 (val! (list (if sgn 'ashr 'lshr) 'i32 v (- 32 w))) 'i8)))
           (if sgn
             (let [hi (- n w shift) v (if (pos? hi) (val! (list 'shl lt v hi)) v)] (if (< w n) (val! (list 'ashr lt v (- n w))) v))
             (let [v (if (pos? shift) (val! (list 'lshr lt v shift)) v)] (if (< w n) (val! (list 'and lt v (unchecked-dec (bit-shift-left 1 w)))) v))))]
     (if (= :bool (abi/bn (abi/underlying (abi/unq ty)))) (val! (list 'trunc lt r 'i1)) r)))
 
-(defn- bf-store! [{:keys [bf shift w ty] :as f} v]
+(defn- bf-store! [{:keys [bf shift w ty vol] :as f} v]
   (if (crosses? f)
-    (let [[old hi] (bf-pair! bf) m (dec (bit-shift-left 1 (long w))) shift (long shift)
+    (let [[old hi] (bf-pair! bf vol) m (dec (bit-shift-left 1 (long w))) shift (long shift)
           x (val! (list 'shl 'i32 (val! (list 'and 'i32 (val! (list 'zext 'i8 v 'i32)) m)) shift))
           x (val! (list 'or 'i32 (val! (list 'and 'i32 old (- 65535 (bit-shift-left m shift)))) x))]
-      (emit! (list 'store ['i8 (val! (list 'trunc 'i32 x 'i8))] ['ptr bf] :align 1))
-      (emit! (list 'store ['i8 (val! (list 'trunc 'i32 (val! (list 'lshr 'i32 x 8)) 'i8))] ['ptr hi] :align 1)))
+      (emit! (apply list 'store ['i8 (val! (list 'trunc 'i32 x 'i8))] ['ptr bf] :align 1 vol))
+      (emit! (apply list 'store ['i8 (val! (list 'trunc 'i32 (val! (list 'lshr 'i32 x 8)) 'i8))] ['ptr hi] :align 1 vol)))
   (let [lt (abi/llvm-type ty) n (* 8 (abi/size-of ty)) shift (long shift) w (long w)
         ;; (queue 756: unchecked, a 63-bit field's 1 << 63 less one overflowed; bf-load!'s too)
         m (if (>= w 64) -1 (unchecked-dec (bit-shift-left 1 w)))
         v (if (= :bool (abi/bn (abi/underlying (abi/unq ty)))) (if (boolean? v) (if v 1 0) (val! (list 'zext 'i1 v lt))) v)
-        old (val! (list 'load lt ['ptr bf] :align (abi/align-of ty)))
+        old (val! (apply list 'load lt ['ptr bf] :align (abi/align-of ty) vol))
         keep (bit-not (bit-shift-left m shift))
         keep (if (< n 64) (let [x (bit-and keep (dec (bit-shift-left 1 n)))] (if (>= x (bit-shift-left 1 (dec n))) (- x (bit-shift-left 1 n)) x)) keep)
         vm (val! (list 'and lt v (if (< n 64) (let [x m] (if (>= x (bit-shift-left 1 (dec n))) (- x (bit-shift-left 1 n)) x)) m)))
         vs (if (pos? shift) (val! (list 'shl lt vm shift)) vm)
         cl (val! (list 'and lt old keep))]
-    (emit! (list 'store [lt (val! (list 'or lt cl vs))] ['ptr bf] :align (abi/align-of ty))))))
+    (emit! (apply list 'store [lt (val! (list 'or lt cl vs))] ['ptr bf] :align (abi/align-of ty) vol)))))
+
+;; cpp-words-1224: an access of a volatile object is one volatile load or store, as in C (doc/core/SPEC.md 12.11): the type `ty` says so, the
+;; glvalue's own, not its value's
+(defn- vol-attr [ty] (when (:v ty) [:volatile true]))
+(defn- as-vol "The type `t`, volatile when the glvalue `e` is." [t e] (if (:v (:ty e)) (assoc t :v true) t))
 
 (defn- load! [ty addr]
-  (if (map? addr) (bf-load! addr)
+  (if (map? addr) (bf-load! (assoc addr :vol (vol-attr ty)))
   (let [t (abi/llvm-type ty) a (abi/align-of ty)
-        v (val! (list 'load t ['ptr addr] :align a))]
+        v (val! (apply list 'load t ['ptr addr] :align a (vol-attr ty)))]
     (if (= :bool (abi/bn (abi/underlying (abi/unq ty)))) (val! (list 'trunc 'i8 v 'i1)) v))))
 
 (defn- store! [ty v addr]
-  (if (map? addr) (bf-store! addr v)
+  (if (map? addr) (bf-store! (assoc addr :vol (vol-attr ty)) v)
   (let [t (abi/llvm-type ty) a (abi/align-of ty)
         v (if (= :bool (abi/bn (abi/underlying (abi/unq ty)))) (if (boolean? v) (if v 1 0) (val! (list 'zext 'i1 v 'i8))) v)]
-    (emit! (list 'store [t v] ['ptr addr] :align a)))))
+    (emit! (apply list 'store [t v] ['ptr addr] :align a (vol-attr ty))))))
 
 (declare offset!)
 
@@ -320,7 +344,7 @@
   "The place of field `i` of class `cid` in the object at `base`: its address, or a bit-field's marker."
   [base cid i]
   (let [f (or (get (:fields (abi/cls cid)) i) (fail :codegen "no field " i " of " (:name (abi/cls cid))))
-        l (abi/layout cid)
+        l (do (abi/needed! cid) (abi/layout cid))
         uoff (long (or (get (:fields l) i) (fail :codegen "no laid-out field " i " of " (:name (abi/cls cid)) " (" (count (:fields l)) " laid out)")))]
     (if (:bits f)
       {:bf (offset! base uoff) :shift (- (long (nth (:bitoffs l) i)) (* 8 uoff)) :w (:bits f) :ty (:ty f)}
@@ -329,9 +353,19 @@
 (defn- offset! [addr ^long off]
   (if (zero? off) addr (val! (list 'getelementptr :inbounds 'i8 ['ptr addr] ['i64 off]))))
 
-(defn- memcpy! [dst src ^long n]
+(defn- vol-type "The member type `t` in a volatile object." [t] (cond (abi/ref? t) t (abi/arr? t) (assoc t :of (vol-type (:of t))) :else (assoc t :v true)))
+(defn- vol-obj?
+  "Whether copying an object of type `t` accesses a volatile one: itself or, memberwise, a member ([class.copy.ctor]/14)."
+  [t]
+  (or (:v t)
+      (case (:k t)
+        :arr (vol-obj? (:of t))
+        :class (let [c (abi/cls (:id t))] (boolean (or (some #(vol-obj? (:ty %)) (:fields c)) (some #(vol-obj? {:k :class :id (:cls %)}) (:bases c)))))
+        false)))
+
+(defn- memcpy! [dst src ^long n & [vol]]
   (declare! "llvm.memcpy.p0.p0.i64" 'void '[ptr ptr i64 i1])
-  (emit! (list 'call 'void (gsym "llvm.memcpy.p0.p0.i64") [['ptr dst] ['ptr src] ['i64 n] ['i1 false]])))
+  (emit! (list 'call 'void (gsym "llvm.memcpy.p0.p0.i64") [['ptr dst] ['ptr src] ['i64 n] ['i1 (boolean vol)]])))
 
 (defn- empty-rec?
   "Whether `t` is an empty class, whose zero-initialization and copies clang leaves out (CodeGenFunction's
@@ -340,9 +374,9 @@
   [t]
   (let [t (abi/unq t)] (and (abi/class? t) (abi/empty-class? (:id t)))))
 
-(defn- memset! [dst ^long n & [b]]
+(defn- memset! [dst ^long n & [b vol]]
   (declare! "llvm.memset.p0.i64" 'void '[ptr i8 i64 i1])
-  (emit! (list 'call 'void (gsym "llvm.memset.p0.i64") [['ptr dst] ['i8 (or b 0)] ['i64 n] ['i1 false]])))
+  (emit! (list 'call 'void (gsym "llvm.memset.p0.i64") [['ptr dst] ['i8 (or b 0)] ['i64 n] ['i1 (boolean vol)]])))
 
 (defn- elem-type [t] (let [t (abi/unq t)] (if (or (abi/scalar? t) (abi/ref? t)) (abi/llvm-type t) (list 'array (abi/size-of t) 'i8))))
 
@@ -380,13 +414,13 @@
   "Zero-initializes the object of type `t` at `dst`."
   [dst t]
   (let [zs (null-slots t) n (long (abi/size-of t))]
-    (cond (empty? zs) (memset! dst n)
+    (cond (empty? zs) (memset! dst n 0 (vol-obj? t))
           (= n (* 8 (count zs))) (memset! dst n -1)
           (> (count zs) 16) (let [nm (loop [i 0] (let [n (str "__null." i)] (if (contains? (:const-locals @*top*) n) (recur (inc i)) n))) ; (copied from a constant)
                                   [ct cv] (zero-constant t n)]
                               (swap! *top* update :const-locals (fnil conj #{}) nm)
                               (add-top! (list 'llvm/global (gsym nm) ct cv :linkage :private :unnamed-addr :unnamed_addr :constant true :align (abi/align-of t)))
-                              (memcpy! dst (gsym nm) n))
+                              (memcpy! dst (gsym nm) n (vol-obj? t)))
           :else (do (memset! dst n)
                     (doseq [z zs] (emit! (list 'store ['i64 -1] ['ptr (offset! dst (long z))] :align 8)))))))
 
@@ -617,20 +651,23 @@
 (def ^:dynamic *this-val* nil) ; an aggregate's default member initializer: [*f* the aggregate's address], its `this` in that function
 (def ^:dynamic *opaque* {})  ; GNU's x ?: y: the opaque values bound ({id operand}: a glvalue's address or a scalar's value)
 
-(defn- extend-root
-  "The expression whose temporary a reference bound to the glvalue `e` extends: `e` itself, or the object whose
-  subobject (a member, a base, an element of an array member) `e` designates."
+(defn- extend-roots
+  "The expressions whose temporaries a reference bound to the glvalue `e` extends: `e` itself, or the object whose
+  subobject (a member, a base, an element of an array member) `e` designates; of ?: each arm's (cpp-cond-temporary-1224)."
   [e]
   (loop [e e]
     (case (:op e)
-      :field (recur (:obj e))
+      ;; ([class.temporary]/6.8, `const T &k = n ? static_cast<const T &>(mk()) : c;`: the arm that ran left a temporary, which had
+      ;; ended with the declaration)
+      :cond (into (extend-roots (:then e)) (extend-roots (:else e)))
+      (:field :mfield) (recur (:obj e)) ; (:mfield, `mk().*p`: /6.4)
       ;; a cast without a user-defined conversion to a glvalue of the operand's object ([class.temporary]/6.6, CWG1376: g++.dg's
       ;; cpp0x/rv-life.C, static_cast<T&&>(T()) extends the temporary; cpp-90)
       (:base-lv :derived-lv :reinterpret-lv) (recur (:e e))
-      :deref (let [p (:e e)] (if (= :ptradd (:op p)) (recur (:p p)) e))
+      :deref (let [p (:e e)] (if (= :ptradd (:op p)) (recur (:p p)) [e]))
       :decay (recur (:e e))
       :comma (recur (:r e))
-      e)))
+      [e])))
 
 ;; cpp-diff-1223: the temporaries a declaration extends ([class.temporary]/6, [dcl.init.list]/6: a reference's, those bound by the
 ;; reference members of an aggregate initialized from a list, an initializer_list's array, and theirs), the initializer's and
@@ -645,12 +682,13 @@
               (case (:op e)
                 (:temp-obj :temp) (walk (:init e))
                 :comma (object (:r e))
+                :cond (do (object (:then e)) (object (:else e)))
                 :std-init-list (do (add! e) (run! walk (:items e)))
                 nil))
             (walk [i]
               (when (map? i)
                 (case (:i i)
-                  :bind (let [e (extend-root (:e i))] (add! e) (object e))
+                  :bind (doseq [e (extend-roots (:e i))] (add! e) (object e))
                   :bind-temp (do (add! i) (walk (:init i)))
                   :list (when-not (:parens i) (run! walk (:items i)))
                   :zero-then (walk (:then i))
@@ -684,10 +722,10 @@
     (let [k (long @(:n *static*)) [s a] (abi/size-align ty)
           nm (str "_ZGR" (let [n (str (:name *static*))] (if (str/starts-with? n "_Z") (subs n 2) (str (count n) n)))
                   (when (pos? k) (str/upper-case (Long/toString (dec k) 36))) "_")]
-      (when (:tls *static*) (fail :tls "a temporary a thread-local variable extends"))
       (swap! (:n *static*) inc)
-      (add-top! (list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (first (zero-constant ty s)))
-                      (if (abi/scalar? (abi/unq ty)) (zero-mem ty) (second (zero-constant ty s))) :linkage (:linkage *static*) :align a))
+      (add-top! (apply list 'llvm/global (gsym nm) (if (abi/scalar? (abi/unq ty)) (abi/llvm-type ty) (first (zero-constant ty s)))
+                       (if (abi/scalar? (abi/unq ty)) (zero-mem ty) (second (zero-constant ty s))) :linkage (:linkage *static*) :align a
+                       (when (:tls *static*) [:thread-local true]))) ; (cpp-thread-local-1224)
       (gsym nm))))
 
 (declare emit-rv emit-lv emit-into emit-init call-dtor! eh-typeinfo! dealloc-call!)
@@ -733,6 +771,24 @@
         (doseq [i (range (dec n) -1 -1)] (call-dtor! cid (offset! (:array c) (* i sz)))))
       (call-dtor! (:cls c) (:addr c) (:vtt c)))))))
 
+(defn- flagged!
+  "The cleanup `c` of a temporary that a conditional branch makes, run only where the branch ran."
+  [c]
+  (let [fl (alloca! 'i8 1)]
+    (swap! *f* update :entry-stores conj (list 'store ['i8 0] ['ptr fl] :align 1))
+    (emit! (list 'store ['i8 1] ['ptr fl] :align 1))
+    (assoc c :flag fl)))
+
+(declare at-exit!)
+
+(defn- extend-cleanup!
+  "The cleanup `c` of a temporary extended to its reference's life; one that an arm of ?: makes under its flag, or, a static reference's,
+  registered in the arm (cpp-cond-temporary-1224)."
+  [c]
+  (cond (zero? (long *cond*)) (swap! *extend* conj c)
+        *static* (at-exit! c (:tls *static*))
+        :else (swap! *extend* conj (flagged! c))))
+
 (defn- push-temp-cleanup!
   "A temporary's destruction at the full-expression's end (a lifetime-extended one's at its reference's, a conditional one's under
   its flag): `cid` a class id, or (cpp-headers-6-1224) an array type, whose innermost elements of a class with a destructor that does
@@ -744,12 +800,8 @@
                  (when-let [k (elem-class cid)] {:array addr :n (quot (long (abi/size-of cid)) (long (abi/size-of {:k :class :id k}))) :cls k})
                  (when (nontrivial-dtor? cid) {:addr addr :cls cid}))]
     (cond
-      (and x (extended? x)) (swap! *extend* conj c)
-      (pos? (long *cond*))
-      (let [fl (alloca! 'i8 1)]
-        (swap! *f* update :entry-stores conj (list 'store ['i8 0] ['ptr fl] :align 1))
-        (emit! (list 'store ['i8 1] ['ptr fl] :align 1))
-        (swap! *temps* conj (assoc c :flag fl)))
+      (and x (extended? x)) (extend-cleanup! c)
+      (pos? (long *cond*)) (swap! *temps* conj (flagged! c))
       :else (swap! *temps* conj c))))
 
 (defn- temp-key
@@ -784,17 +836,26 @@
   ;; for it, none run while unwinding)
   (vec (remove :stackrestore (concat (:cleanups @*f*) (when *extend* @*extend*) (when *temps* @*temps*)))))
 
+(defn- live-cleanups
+  "The cleanup entries `cs` (innermost first) without those an exception never runs: the ones between the call and the
+  std::terminate of a function that does not let it out, no try and no specification between ([except.terminate]/2 leaves it
+  open; g++ and clang 23 run none: clang's one terminate pad, a bare catch of everything). A try between keeps the ones
+  inside it, as clang's does: they are run before its handlers are asked (eh-search-1224)."
+  [cs]
+  (let [out (drop-while #(not (or (:try %) (:filter %) (:terminate %))) cs)]
+    (if (:terminate (first out)) out cs)))
+
 (defn- pad-plan
   "[clauses cleanup? filter?] of a landing pad for the cleanup stack `state` (clauses: type_info symbols, nil for catch-all;
   filter?: a `throw()` function's empty filter ends the list, clang's EmitLandingPad's hasFilter)."
   [state]
-  (loop [cs (rseq state) clauses [] cleanup false]
+  (loop [cs (live-cleanups (rseq state)) clauses [] cleanup false]
     (if-let [c (first cs)]
       (cond
         (:try c) (let [hs (:handlers c)
                        all (some #(nil? (:ti %)) hs)
                        cl (into clauses (map :ti (if all (concat (take-while :ti hs) [nil]) hs)))]
-                   (if all [cl cleanup] (recur (rest cs) cl cleanup)))
+                   (if all [cl cleanup] (recur (live-cleanups (rest cs)) cl cleanup)))
         (:terminate c) [(conj clauses nil) cleanup]
         (:filter c) [clauses cleanup true]
         :else (recur (rest cs) clauses true))
@@ -918,7 +979,7 @@
 (defn- eh-walk!
   "The landing pad's code from the cleanup entries `cs` (innermost first)."
   [cs es ss]
-  (if-let [c (first cs)]
+  (if-let [[c :as cs] (seq (live-cleanups cs))]
     (cond
       (:try c)
       ((fn hs! [[h & more]]
@@ -959,7 +1020,8 @@
   "The label of the landing pad for the cleanup stack `state` (written out of line once per state), or nil when no
   handler or cleanup is active."
   [state]
-  (let [[clauses cleanup flt] (pad-plan state)]
+  (let [state (vec (reverse (live-cleanups (rseq state))))
+        [clauses cleanup flt] (pad-plan state)]
     (when (or (seq clauses) cleanup flt)
       (or (get-in @*f* [:pads state])
           (let [l (new-label "lpad")
@@ -1146,7 +1208,7 @@
       ;; the trivial special members: a copy of bytes, nothing
       (and (:trivial f) (= "=" (:op f)))
       (let [src (second (first (arg-values (:ps (:ty f)) inits)))]
-        (when-not (abi/empty-class? (:cls f)) (memcpy! obj src (abi/size-of {:k :class :id (:cls f)})))
+        (when-not (abi/empty-class? (:cls f)) (memcpy! obj src (abi/size-of {:k :class :id (:cls f)}) (vol-obj? {:k :class :id (:cls f)})))
         obj)
       (and (:trivial f) (= :dtor (:kind f))) nil
       (and (:trivial f) (= :ctor (:kind f)) (empty? (:ps (:ty f)))) nil
@@ -1155,7 +1217,7 @@
       (and (:trivial f) (= :ctor (:kind f)) (= 1 (count (:ps (:ty f))))
            (let [p (first (:ps (:ty f)))] (and (#{:ref :rref} (:k p)) (= (:cls f) (:id (abi/unq (:to p)))))))
       (let [src (second (first (arg-values (:ps (:ty f)) inits)))]
-        (when-not (abi/empty-class? (:cls f)) (memcpy! obj src (abi/size-of {:k :class :id (:cls f)})))
+        (when-not (abi/empty-class? (:cls f)) (memcpy! obj src (abi/size-of {:k :class :id (:cls f)}) (vol-obj? {:k :class :id (:cls f)})))
         obj)
       :else
       (let [;; (cpp-inherit-virtual-1224: a CI2 that drops its arguments called with them, a base's mem-initializer `V2(x)`:
@@ -1359,7 +1421,8 @@
     (let [form (list 'llvm/global (gsym nm) (cond (abi/ref? (abi/unq (:ty v))) 'ptr
                                                   (abi/scalar? (abi/unq (:ty v))) (abi/llvm-type (:ty v))
                                                   :else (list 'array (abi/size-of (:ty v)) 'i8))
-                     :linkage :external :align (abi/var-align v))]
+                     ;; (cpp-words-2-1224: a weak one extern_weak, its address null when nothing defines it)
+                     :linkage (if (:weak v) :extern_weak :external) :align (abi/var-align v))]
       ;; (cpp-loud-1224: while the unit's variables are written, kept until all are: `extern int m; int *p = &m; int m = 2;` had declared m and
       ;; defined it, which LLVM refuses)
       (if (:late-extern @*top*)
@@ -1526,14 +1589,19 @@
   (declare! "__dynamic_cast" 'ptr '[ptr ptr ptr i64] :nounwind true)
   (call-insn! 'ptr 'ptr (gsym "__dynamic_cast") [['ptr p] ['ptr (eh-typeinfo! {:k :class :id (:from e)})] ['ptr (eh-typeinfo! {:k :class :id (:to e)})] ['i64 (:hint e)]] true))
 
+(defn- discard! "Evaluates `e` for its effects: a volatile glvalue is not read, sema having written the read where there is one." [e]
+  (if (and (#{:lv :xv} (:cat e)) (map? (:ty e)) (:v (:ty e))) (emit-lv e) (emit-rv e)))
+
 (defn- cast! [e]
   (let [from (abi/unq (:ty (:e e))) to (abi/unq (:ty e))]
+    ;; (cpp-words-2-1224, ab0c's j3)
+    (fn-align-cast! from to)
     (case (:ck e)
       ;; (cpp-headers-7-1224: an array prvalue discarded, `(void)AS{S(3), S(4)}`, materialized, its elements destroyed at the
       ;; full-expression's end)
       :void (do (cond (abi/class? from) (if (= :pr (:cat (:e e))) (let [t (slot! from)] (emit-into (:e e) t) (push-temp-cleanup! (:id from) t)) (emit-lv (:e e)))
                       (and (abi/arr? from) (= :temp-obj (:op (:e e)))) (emit-lv (:e e))
-                      :else (when-not (abi/void? from) (emit-rv (:e e)))) nil)
+                      :else (when-not (abi/void? from) (discard! (:e e)))) nil)
       :noop (emit-rv (:e e))
       :int (int-cast! from to (emit-rv (:e e)))
       :to-bool (let [v (emit-rv (:e e))]
@@ -1777,15 +1845,18 @@
       :coro-promise (let [al (max 1 (long (:align e))) off (* al (quot (+ 16 al -1) al))]
                       (val! (list 'getelementptr :inbounds 'i8 ['ptr p] ['i64 (if (:from e) (- off) off)]))))))
 
-(defn- incdec! [e]
-  (let [t (abi/unq (:ty e)) a (emit-lv (:e e)) old (load! t a)
+(defn- incdec! [e & [value?]]
+  (let [t (abi/unq (:ty e)) a (emit-lv (:e e)) vt (as-vol t (:e e)) old (load! vt a)
         nv (cond
              (abi/ptr? t) (val! (list 'getelementptr :inbounds (elem-type (:to t)) ['ptr old] ['i64 (if (= "++" (:o e)) 1 -1)]))
              (abi/floating? t) (val! (list (if (= "++" (:o e)) 'fadd 'fsub) (abi/llvm-type t true) old (fp-const t 1.0)))
              (= :bool (abi/bn t)) true
              :else (arith! (if (= "++" (:o e)) "+" "-") (abi/underlying t) old 1))]
-    (store! t nv a)
-    (if (:post e) old a)))
+    (store! vt nv a)
+    ;; (cpp-words-1224: the value of ++v of a volatile v is the one stored, v not read again, as g++ and clang++ have it)
+    (cond (:post e) old
+          (and value? (:v vt)) (if (and (map? a) (not= true nv)) (bf-value (abi/llvm-type t) nv a) nv)
+          :else a)))
 
 (declare emit-rv linkage-of)
 
@@ -1925,6 +1996,7 @@
   (let [vt (:vt e) lt (abi/llvm-type vt) a (abi/size-of vt)
         p (emit-rv (:p e))
         which (:which e)
+        vol (vol-attr (:to (abi/unq (:ty (:p e)))))
         res (when-not (abi/void? (:ty e)) (slot! (:ty e)))
         val-of (fn [] (if-let [v (:v e)] (mem-val vt (emit-rv v)) (val! (list 'load lt ['ptr (emit-rv (:vp e))] :align a))))
         out! (fn [v] (cond (:rp e) (emit! (list 'store [lt v] ['ptr (emit-rv (:rp e))] :align a))
@@ -1933,22 +2005,22 @@
     (case which
       :load (let [rp (when (:rp e) (emit-rv (:rp e)))]
               (by-order! (:oc e) (:o e) true false
-                         (fn [o] (let [v (val! (list 'load lt ['ptr p] :atomic o :align a))]
+                         (fn [o] (let [v (val! (apply list 'load lt ['ptr p] :atomic o :align a vol))]
                                    (emit! (list 'store [lt v] ['ptr (or rp res)] :align a))))))
-      :store (let [v (val-of)] (by-order! (:oc e) (:o e) false true (fn [o] (emit! (list 'store [lt v] ['ptr p] :atomic o :align a)))))
-      :clear (by-order! (:oc e) (:o e) false true (fn [o] (emit! (list 'store ['i8 0] ['ptr p] :atomic o :align 1))))
+      :store (let [v (val-of)] (by-order! (:oc e) (:o e) false true (fn [o] (emit! (apply list 'store [lt v] ['ptr p] :atomic o :align a vol)))))
+      :clear (by-order! (:oc e) (:o e) false true (fn [o] (emit! (apply list 'store ['i8 0] ['ptr p] :atomic o :align 1 vol))))
       :tas (by-order! (:oc e) (:o e) false false
-                      (fn [o] (let [r (val! (list 'atomicrmw :xchg ['ptr p] ['i8 1] o :align 1))
+                      (fn [o] (let [r (val! (apply list 'atomicrmw :xchg ['ptr p] ['i8 1] o :align 1 vol))
                                     b (val! (list 'icmp :ne 'i8 r 0))]
                                 (store! abi/bool* b res))))
       :xchg (let [v (val-of) rp (when (:rp e) (emit-rv (:rp e)))]
               (by-order! (:oc e) (:o e) false false
-                         (fn [o] (let [r (val! (list 'atomicrmw :xchg ['ptr p] [lt v] o :align a))]
+                         (fn [o] (let [r (val! (apply list 'atomicrmw :xchg ['ptr p] [lt v] o :align a vol))]
                                    (emit! (list 'store [lt r] ['ptr (or rp res)] :align a))))))
       :rmw (let [v (val-of)
                  op (case (:rmw e) :min (if signed :min :umin) :max (if signed :max :umax) (:rmw e))]
              (by-order! (:oc e) (:o e) false false
-                        (fn [o] (let [r (val! (list 'atomicrmw op ['ptr p] [lt v] o :align a))
+                        (fn [o] (let [r (val! (apply list 'atomicrmw op ['ptr p] [lt v] o :align a vol))
                                       r (if-not (:post e) r
                                                 (case (:rmw e)
                                                   :add (val! (list 'add lt r v)) :sub (val! (list 'sub lt r v))
@@ -1968,7 +2040,7 @@
                      one* (fn [s f]
                            (let [weak @wk]
                            (let [c (val! (list 'load lt ['ptr ep] :align a))
-                                 pr (val! (apply list (cond-> ['cmpxchg ['ptr p] [lt c] [lt v] s f] weak (conj :weak true) true (conj :align a))))
+                                 pr (val! (apply list (cond-> ['cmpxchg ['ptr p] [lt c] [lt v] s f] weak (conj :weak true) true (conj :align a) vol (into vol))))
                                  old (val! (list 'extractvalue [(list 'struct lt 'i1) pr] 0))
                                  ok (val! (list 'extractvalue [(list 'struct lt 'i1) pr] 1))
                                  ls (new-label "cmpxchg.store_expected") lc (new-label "cmpxchg.continue")]
@@ -2055,19 +2127,20 @@
                 ;; definition unless its address is taken)
                 cv (when (= :var (:op x))
                      (let [v (sema/var* (:id x)) gi (:ginit v)]
-                       (when (and (#{:global :member-static} (:storage v)) (:c (:ty v)) (not (abi/ref? (:ty v)))
+                       (when (and (#{:global :member-static} (:storage v)) (:c (:ty v)) (not (:v (:ty v))) (not (abi/ref? (:ty v)))
                                   (abi/scalar? (abi/unq (:ty v))) (= :expr (:i gi)) (#{:int :float} (:op (:e gi))))
                          (:e gi))))]
             (cond
               cv (emit-rv (assoc cv :ty (:ty e)))
+              (and (= :incdec (:op x)) (:v (:ty (:e x)))) (emit-rv x)
               ;; CP371 (a): a thread-local reference read through its wrapper, which returns the referent's address
               (and (:raw x) (= :var (:op x))
                    (let [v (sema/var* (:id x))]
                      (and (abi/ref? (:ty v)) (#{:global :member-static} (:storage v)) (tls-via-wrapper? v (abi/mangle-var v)))))
               (var-addr (:id x))
               (:raw x)
-              (val! (list 'load 'ptr ['ptr (if (= :var (:op x)) (var-addr (:id x)) (emit-lv x))] :align 8))
-              :else (load! (:ty e) (emit-lv x))))
+              (val! (apply list 'load 'ptr ['ptr (if (= :var (:op x)) (var-addr (:id x)) (emit-lv x))] :align 8 (when (= :field (:op x)) (vol-attr (:ty x)))))
+              :else (load! (as-vol (:ty e) x) (emit-lv x))))
     :cast (cast! e)
     :decay (emit-lv (:e e))
     ;; (cpp-s14: a function glvalue's decay, a reference to function's value: the reference's own address)
@@ -2110,8 +2183,8 @@
                (if (= 1 sz) d (val! (list 'sdiv :exact 'i64 d sz))))
     :assign (let [a (emit-lv e)] (load! (:ty e) a))
     :cassign (load! (:ty e) (emit-lv e))
-    :incdec (let [r (incdec! e)] (if (:post e) r (load! (:ty e) r)))
-    :comma (do (emit-rv (:l e)) (emit-rv (:r e)))
+    :incdec (let [r (incdec! e true)] (if (or (:post e) (:v (:ty (:e e)))) r (load! (:ty e) r)))
+    :comma (do (discard! (:l e)) (emit-rv (:r e)))
     ;; (cpp-silent-1224: an overflow builtin, sema's :overflow: the operands, then the result's address, as clang evaluates them; a
     ;; op b in i128, exact for operands of 64 bits at most (a product of two below 2^127 in magnitude, or of two unsigned 64-bit
     ;; ones, which wraps to a value no 64-bit type holds), stored truncated to the result's type, true when the stored value
@@ -2123,7 +2196,7 @@
                     t (abi/unq (:ty (:e e)))
                     x (val! (list ({"+" 'add "-" 'sub "*" 'mul} (:o e)) 'i128 a b))
                     s (int-cast! w t x)]
-                (store! t s p)
+                (store! (as-vol t (:e e)) s p)
                 (val! (list 'icmp :ne 'i128 (int-cast! t w s) x)))
     :bind-opaque (bind-opaque! e emit-rv)
     :co-await (co-await! e emit-rv)
@@ -2418,11 +2491,11 @@
                r)
     :temp (let [t (extended-slot! e (:ty e))] (emit-init t (:ty e) (:init e))
                 (push-temp-cleanup! (temp-key (:ty e)) t e) t)
-    :assign (let [v (emit-rv (:r e)) a (emit-lv (:l e))] (store! (:ty e) v a) a)
+    :assign (let [v (emit-rv (:r e)) a (emit-lv (:l e))] (store! (as-vol (:ty e) (:l e)) v a) a)
     ;; GNU complex (cpp-s3): a part's address, a compound assignment by a real value
     :cpart (offset! (emit-lv (:e e)) (* (long (:part e)) (abi/size-of (:ty e))))
     :ccompound (let [v (emit-rv (:r e))
-                     a (emit-lv (:l e)) et (:of (abi/unq (:ty e))) es (abi/size-of et)
+                     a (emit-lv (:l e)) et (as-vol (:of (abi/unq (:ty e))) (:l e)) es (abi/size-of et)
                      re (load! et a) im (load! et (offset! a es))
                      both (#{"*" "/"} (:o e))
                      re2 (arith! (:o e) et re v)
@@ -2432,7 +2505,7 @@
                  a)
     ;; (the right operand first, [expr.assign]/1 from C++17, and E1's value read after it: cpp-diff-1223)
     :cassign (let [r (emit-rv (:r e))
-                   a (emit-lv (:l e)) t (abi/unq (:ty e)) old (load! t a)
+                   a (emit-lv (:l e)) t (abi/unq (:ty e)) vt (as-vol t (:l e)) old (load! vt a)
                    nv (if (:ptr e)
                         (val! (list 'getelementptr :inbounds (elem-type (:to t)) ['ptr old] ['i64 (if (= "-" (:o e)) (val! (list 'sub 'i64 0 r)) r)]))
                         (let [ct (:ct e)
@@ -2450,10 +2523,10 @@
                                                         (and (abi/floating? t) (abi/floating? ct)) :fp
                                                         :else :int->fp)
                                     :e {:op :raw :v res :ty ct} :ty t})))]
-               (store! t nv a)
+               (store! vt nv a)
                a)
     :incdec (if (:post e) (fail :codegen "postfix as an lvalue") (incdec! e))
-    :comma (do (emit-rv (:l e)) (emit-lv (:r e)))
+    :comma (do (discard! (:l e)) (emit-lv (:r e)))
     :bind-opaque (bind-opaque! e emit-lv)
     :co-await (co-await! e emit-lv)
     :opaque (if (#{:lv :xv} (:cat e)) (opaque-of e) (fail :codegen "an opaque prvalue as a glvalue"))
@@ -2480,7 +2553,7 @@
     :icall (icall! e addr)
     :mcall (mcall! e addr)
     :cond (cond-branches! e #(emit-into % addr) nil)
-    :comma (do (emit-rv (:l e)) (emit-into (:r e) addr))
+    :comma (do (discard! (:l e)) (emit-into (:r e) addr))
     :bind-opaque (bind-opaque! e #(emit-into % addr))
     :co-await (co-await! e #(emit-into % addr))
     :va-arg (memcpy! addr (va-arg-class! e) (abi/size-of (:ty e)))
@@ -2510,11 +2583,14 @@
         (when (and (pos? n) (nontrivial-dtor? cid))
           (let [c {:array arr :n n :cls cid}]
             ;; a declared std::initializer_list's array lives as long as it ([dcl.init.list]/6)
-            (if (extended? e) (swap! *extend* conj c) (swap! *temps* conj c)))))
+            (cond (extended? e) (extend-cleanup! c)
+                  ;; (cpp-cond-temporary-1224: an arm's array, under its flag; before, destroyed though the arm had not run)
+                  (pos? (long *cond*)) (swap! *temps* conj (flagged! c))
+                  :else (swap! *temps* conj c)))))
       (emit! (list 'store ['ptr arr] ['ptr addr] :align 8))
       (emit! (list 'store ['i64 n] ['ptr (offset! addr 8)] :align 8)))
     (if (#{:lv :xv} (:cat e))
-      (let [src (emit-lv e)] (when-not (empty-rec? (:ty e)) (memcpy! addr src (abi/size-of (:ty e)))))
+      (let [src (emit-lv e)] (when-not (empty-rec? (:ty e)) (memcpy! addr src (abi/size-of (:ty e)) (vol-obj? (:ty e)))))
       (fail :codegen "class prvalue " (:op e)))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -2526,13 +2602,13 @@
   (let [tu (abi/unq t)]
     (case (:i init)
       :none nil
-      :zero (cond (abi/scalar? tu) (store! tu (zero-of tu) addr) (empty-rec? tu) nil :else (zero-object! addr tu))
-      :zero-then (do (when-not (empty-rec? tu) (zero-object! addr tu)) (emit-init addr t (:then init)))
-      :expr (if (abi/class? tu) (emit-into (:e init) addr) (store! tu (emit-rv (:e init)) addr))
+      :zero (cond (abi/scalar? tu) (store! t (zero-of tu) addr) (empty-rec? tu) nil :else (zero-object! addr t))
+      :zero-then (do (when-not (empty-rec? tu) (zero-object! addr t)) (emit-init addr t (:then init)))
+      :expr (if (abi/class? tu) (emit-into (:e init) addr) (store! t (emit-rv (:e init)) addr))
       :ctor (call! (:fn init) addr (:args init) nil false)
-      (:copy :copy-bytes) (let [src (emit-lv (:e init))] (when-not (empty-rec? tu) (memcpy! addr src (abi/size-of tu))))
+      (:copy :copy-bytes) (let [src (emit-lv (:e init))] (when-not (empty-rec? tu) (memcpy! addr src (abi/size-of tu) (or (vol-obj? t) (vol-obj? (:ty (:e init)))))))
       ;; a complex object's parts (cpp-s3); one not written zero
-      :complex (let [et (:of tu) es (abi/size-of et) [a b] (:items init)]
+      :complex (let [et (cond-> (:of tu) (:v t) (assoc :v true)) es (abi/size-of et) [a b] (:items init)]
                  (store! et (if a (emit-rv a) (zero-of et)) addr)
                  (store! et (if b (emit-rv b) (zero-of et)) (offset! addr es)))
       ;; a GNU vector's lanes (n-cpp-eval), those not written zero
@@ -2541,9 +2617,9 @@
                (store! et (if-let [x (get items i)] (emit-rv x) (zero-of et)) (offset! addr (* i es)))))
       :string (if-let [us (:units (:e init))]
                 (let [w (long (:w (:e init))) n (long (or (:n init) (inc (count us))))]
-                  (memcpy! addr (gsym (wide-global (vec (take (dec n) (concat us (repeat 0)))) w)) (* n w)))
+                  (memcpy! addr (gsym (wide-global (vec (take (dec n) (concat us (repeat 0)))) w)) (* n w) (vol-obj? t)))
                 (let [s (:s (:e init)) n (long (or (:n init) (inc (count s))))]
-                  (memcpy! addr (gsym (string-global (subs (str s (apply str (repeat n (char 0)))) 0 (dec n)))) n)))
+                  (memcpy! addr (gsym (string-global (subs (str s (apply str (repeat n (char 0)))) 0 (dec n)))) n (vol-obj? t))))
       :bind (store! (abi/ptr abi/void) (emit-lv (:e init)) addr)
       :bind-temp (let [tt (:ty init) tmpa (extended-slot! init tt)]
                    (emit-init tmpa tt (:init init))
@@ -2564,8 +2640,8 @@
                         :else (doseq [i (range (count (:items init)) n)] (item! i fill)))))
                   (partial-done! part)))
               (let [cid (:id tu) c (abi/cls cid) l (abi/layout cid)
-                    subs (concat (map-indexed (fn [i b] [#(offset! addr (nth (:bases l) i)) {:k :class :id (:cls b)}]) (:bases c))
-                                 (map (fn [i] [#(field-place addr cid i) (:ty (nth (:fields c) i))]) (or (:fields-used init) (range (count (:fields c))))))]
+                    subs (concat (map-indexed (fn [i b] [#(offset! addr (nth (:bases l) i)) (cond-> {:k :class :id (:cls b)} (:v t) (assoc :v true))]) (:bases c))
+                                 (map (fn [i] [#(field-place addr cid i) (let [ft (:ty (nth (:fields c) i))] (if (:v t) (vol-type ft) ft))]) (or (:fields-used init) (range (count (:fields c))))))]
                 (when (abi/dynamic? cid) (fail :codegen "an aggregate with a vptr"))
                 (let [its (count (:items init)) parts (atom [])]
                   (doseq [[k [[place st] it]] (map-indexed vector (map vector subs (:items init)))]
@@ -2596,7 +2672,7 @@
 
 (declare emit-stmt emit-d0! emit-try! emit-if-branches! gotos-into! flags-off! goto-scope!)
 
-(declare const-leaves leaves-constant array-constant)
+(declare const-leaves leaves-constant array-constant reaches-consteval?)
 (def ^:private ^:dynamic *const-top* true) ; the complete object's constant (its vptrs written), not a base's
 
 (defn- pod-default?
@@ -2619,14 +2695,27 @@
   text_encoding.cc's range-for `auto __end = __range.end();`, its _Sentinel copied from a constant, aliases_view::end() never
   called (written before). True when it initialized the object."
   [vid addr t init]
-  (let [u (abi/unq t) v (sema/var* vid)]
+  (let [u (abi/unq t) v (sema/var* vid)
+        ;; (cpp-words-2-1224: a constexpr local's initializer is manifestly constant-evaluated, [expr.const]/20 -- the variable
+        ;; is usable in constant expressions, [expr.const]/4 -- so `if consteval` and __builtin_is_constant_evaluated() answer
+        ;; true in it, its constructor's body too: `constexpr T t(1);` of `if consteval { v = 100; }` is 100, as clang's
+        ;; EmitAutoVarInit stores the variable's evaluated value. One whose initializer reaches either is constant-initialized
+        ;; whatever its class or array, or refused by name: the run-time branch would give another value)
+        cx (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))
+        ;; (ab0c's review: by the program's own functions alone, reaches-consteval?'s own-only; the library's two answers compute one
+        ;; value, `constexpr std::string_view s = "abc";` and std::sort's, which today's code keeps)
+        forced (and cx (reaches-consteval? init true))]
     ;; (cpp-rt-own4: a constructor's direct-initialization too, `year_month_day d{y, m, d}`, as clang's isConstantInitializer
     ;; evaluates a CXXConstructExpr)
-    (when (and (abi/class? u) (#{:expr :list :ctor} (:i init))
-               (let [cid (:id u) c (abi/cls cid)]
-                 (and (not (:union c)) (not (abi/dynamic? cid)) (not (vb-class? cid)) (not-any? :bits (:fields c))
-                      (sema/trivial-copy? cid) (sema/trivial-dtor? cid) (pod-default? cid))))
-      (when-let [leaves (binding [*const-top* true sema/*ce-object-manifest* false] (const-leaves t init 0))]
+    (when (or forced
+              (and (abi/class? u) (#{:expr :list :ctor} (:i init))
+                   (let [cid (:id u) c (abi/cls cid)]
+                     (and (not (:union c)) (not (abi/dynamic? cid)) (not (vb-class? cid)) (not-any? :bits (:fields c))
+                          (sema/trivial-copy? cid) (sema/trivial-dtor? cid) (pod-default? cid)))))
+      (when-let [leaves (or (binding [*const-top* true sema/*ce-object-manifest* (boolean cx)] (const-leaves t init 0))
+                            ;; (not folded: refused, a function of the program's own answering otherwise at run time)
+                            (when forced
+                              (fail :constexpr "a constexpr local's initializer that reaches `if consteval` or __builtin_is_constant_evaluated() not folded (" (:name v) ")")))]
         (let [size (abi/size-of t)
               zero-leaf? (fn [[_ _ x]] (or (and (number? x) (zero? (double x))) (= 'null x) (= 'zeroinitializer x) (= (list 'fp "0.000000e+00") x)))
               nz (remove zero-leaf? leaves)
@@ -2636,12 +2725,12 @@
                               [ct cv] (leaves-constant leaves size)]
                           (swap! *top* update :const-locals (fnil conj #{}) nm)
                           (add-top! (list 'llvm/global (gsym nm) ct cv :linkage :private :unnamed-addr :unnamed_addr :constant true :align (abi/align-of t)))
-                          (memcpy! addr (gsym nm) size)))]
+                          (memcpy! addr (gsym nm) size (vol-obj? t))))]
           (cond
             (abi/empty-class? (:id u)) (global!)
-            (empty? nz) (memset! addr size)
+            (empty? nz) (memset! addr size 0 (vol-obj? t))
             (<= size 32) (global!)
-            (<= (count nz) 6) (do (memset! addr size)
+            (and (<= (count nz) 6) (not (vol-obj? t))) (do (memset! addr size)
                                   ;; (each at its offset's alignment within the object's, as clang's GEPs into the alloca)
                                   (doseq [[o lt x] nz]
                                     (emit! (list 'store [lt x] ['ptr (offset! addr (long o))]
@@ -2679,7 +2768,8 @@
       a)))
 
 (defn- constexpr-check!
-  "cpp-goto-1224: a constexpr variable whose initializer nothing folded, refused when it surely is no constant expression."
+  "cpp-goto-1224: a constexpr variable's initializer, refused when it surely is no constant expression; one the folds below take too
+  (cpp-static-assert-1224: `constexpr int a = 2147483647 + 1;` had been the wrapped sum)."
   [v init]
   (when (and (or (:constexpr v) (:cg-constexpr v)) init (not (:tls v))
              (not (and (= :expr (:i init)) (#{:int :float :null} (:op (:e init))))))
@@ -2704,8 +2794,8 @@
                 (swap! *f* assoc :nrvo-flag fl)
                 fl))]
     (swap! *f* assoc-in [:addr (:var s)] addr)
+    (constexpr-check! v (:init s))
     (when-not (and (not nrvo) (const-local! (:var s) addr t (:init s)))
-      (constexpr-check! v (:init s))
       (let [ext (atom [])]
         (with-full (binding [*extend* ext *extended* (extended-set (:init s)) *static* nil] (emit-init addr t (:init s))))
         (doseq [c @ext] (push-cleanup! c))))
@@ -2739,12 +2829,13 @@
     (gsym nm)))
 
 (defn- at-exit!
-  "Has __cxa_atexit destroy the cleanup `c`'s object of static storage duration, [basic.start.term]/1."
-  [c]
-  (declare! "__cxa_atexit" 'i32 '[ptr ptr ptr])
+  "Has __cxa_atexit destroy the cleanup `c`'s object of static storage duration, [basic.start.term]/1; __cxa_thread_atexit a thread-local
+  one's, `tls`, at its thread's end (cpp-thread-local-1224)."
+  [c & [tls]]
+  (declare! (if tls "__cxa_thread_atexit" "__cxa_atexit") 'i32 '[ptr ptr ptr])
   (swap! *top* assoc :dso true)
   (let [[f a] (if (:array c) [(array-dtor! (:array c) (:n c) (:cls c)) 'null] [(want-fn! (:dtor (abi/cls (:cls c))) 1) (:addr c)])]
-    (val! (list 'call 'i32 (gsym "__cxa_atexit") [['ptr f] ['ptr a] ['ptr (gsym "__dso_handle")]]))))
+    (val! (list 'call 'i32 (gsym (if tls "__cxa_thread_atexit" "__cxa_atexit")) [['ptr f] ['ptr a] ['ptr (gsym "__dso_handle")]]))))
 
 (defn- static-cleanup
   "The cleanup of the variable of type `t` at `addr`, a class's or an array's of classes (cpp-diff-1223: static arrays were never
@@ -2762,7 +2853,7 @@
   (let [ext (atom [])]
     (with-full (binding [*extend* ext *extended* (extended-set init) *static* {:name nm :n (atom 0) :linkage linkage :tls tls}]
                  (emit-init (gsym nm) t init)))
-    (run! at-exit! @ext)))
+    (run! #(at-exit! % tls) @ext)))
 
 (defn- ref-constant
   "cpp-loud-1224: the constant that the reference `nm` of static storage duration is initialized with, or nil: the address of a static object, a
@@ -2796,7 +2887,10 @@
         t (:ty v)
         [s _] (abi/size-align t) a (abi/var-align v)
         init (:sinit v)
-        cinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s))))
+        zinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s))))
+        ;; (cpp-explicit-inst-1224: one with a non-trivial destructor keeps its guard, which registers it: `static F f;` of a class with a trivial
+        ;; constructor was never destroyed, libstdc++'s mt_allocator.cc's freelist)
+        cinit (when-not (static-cleanup t nm) zinit)
         cexpr (if (abi/ref? t) (ref-constant nm init (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal) (:tls v))
                (when (and (= :expr (:i init)) (abi/scalar? (abi/unq t))) (let [e (:e init)] (when (#{:int :float :null} (:op e)) (emit-rv e)))))
         ;; (cpp-s14: another constant initializer -- an array's or a class's elements constants, `static unsigned short
@@ -2817,11 +2911,21 @@
         ;; linkage, GVA_StrongODR downgraded to GVA_DiscardableODR); of any other function, internal: <ext/bitmap_allocator.h>'s
         ;; free_list::_M_get_mutex()'s _S_mutex, bitmap_allocator.cc's _ZZN9__gnu_cxx9free_list12_M_get_mutexEvE8_S_mutex
         lk (if (#{[:linkage :linkonce_odr] [:linkage :weak_odr]} (linkage-of f)) :linkonce_odr :internal)]
-    (when (and (:constinit v) (not (or cinit cexpr))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
-    (when (and (:tls v) (not (or cinit cexpr))) (fail :tls "a thread-local static with dynamic initialization (" (:name v) ")"))
+    (when (and (:constinit v) (not (or zinit cexpr (and (not (abi/ref? t)) (const-leaves t init 0))))) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
     (add-top! (list 'llvm/global (gsym nm) ltype (or cinit cexpr (if (abi/scalar? (abi/unq t)) (zero-mem t) (second (zero-constant t s)))) :linkage lk :align a))
-    (when-not (or cinit cexpr)
-      (constexpr-check! v init)
+    (constexpr-check! v init)
+    ;; (cpp-thread-local-1224: a thread's own object, its guard the thread's too and no lock, set after the initialization, so that one that
+    ;; throws runs again, [stmt.dcl]/3; destroyed at the thread's end)
+    (when (and (:tls v) (not (or cinit cexpr)))
+      (let [g (str "_ZGV" (subs nm 2)) l1 (new-label "init") l2 (new-label "init.end") al (if (= lk :internal) 1 8)]
+        (add-top! (list 'llvm/global (gsym g) (if (= lk :internal) 'i8 'i64) 0 :linkage lk :thread-local true :align al))
+        (condbr! (val! (list 'icmp :eq 'i8 (val! (list 'load 'i8 ['ptr (gsym g)] :align al)) 0)) l1 l2)
+        (begin! l1)
+        (static-init! nm t init lk true)
+        (some-> (static-cleanup t (gsym nm)) (at-exit! true))
+        (emit! (list 'store ['i8 1] ['ptr (gsym g)] :align al))
+        (begin! l2)))
+    (when-not (or cinit cexpr (:tls v))
       ;; the guard ([stmt.dcl]/3, Itanium §3.3.2)
       (let [g (str "_ZGV" (subs nm 2))
             l1 (new-label "init.check") l2 (new-label "init") l3 (new-label "init.end")]
@@ -2899,7 +3003,7 @@
                          (#{:lv :xv} (:cat e)) (emit-lv e)
                          :else (emit-rv e))))
     :try (emit-try! s)
-    :copy-bytes (let [d (emit-lv (:dst s)) r (emit-lv (:src s))] (when-not (empty-rec? (:ty (:dst s))) (memcpy! d r (abi/size-of (:ty (:dst s))))))
+    :copy-bytes (let [d (emit-lv (:dst s)) r (emit-lv (:src s))] (when-not (empty-rec? (:ty (:dst s))) (memcpy! d r (abi/size-of (:ty (:dst s))) (or (vol-obj? (:ty (:dst s))) (vol-obj? (:ty (:src s)))))))
     :while (let [lc (new-label "while.cond") lb (new-label "while.body") le (new-label "while.end") d (cleanup-depth)]
              (begin! lc)
              (condbr! (with-full (emit-rv (:cond s))) lb le)
@@ -3814,6 +3918,8 @@
                                  (when (or (nothrow-fn? f) (:always-inline f))
                                    [:attrs (vec (concat (when (:always-inline f) [:alwaysinline]) (when (nothrow-fn? f) [:nounwind])))])
                                  (when (:personality s) [:personality ['ptr (gsym "__gxx_personality_v0")]])
+                                 ;; (cpp-words-2-1224: GNU's aligned(N) on the function, sema's :fn-align)
+                                 (when-let [a (:fn-align f)] [:align a])
                                  [:body body])))
         ;; the complete object's constructor and destructor: aliases of the base ones for a strong definition
         ;; (queue 367: and for a weak_odr one, an explicit instantiation's, the alias weak_odr: clang's getCodegenToUse, Alias)
@@ -4225,7 +4331,7 @@
                                                                       (or (global-addr-const (:id (:e e)) 0)
                                                                           (let [nm (static-name v)] (declare-extern-var! v nm) (gsym nm)))))))
                                     :fnaddr (want-fn! (:fn e))
-                                    :cast (case (:ck e)
+                                    :cast (case (do (fn-align-cast! (abi/unq (:ty (:e e))) (abi/unq (:ty e))) (:ck e))  ; (cpp-words-2-1224, ab0c's j3)
                                             (:int :noop) (when-let [x (cv (:e e))] (if (number? x)
                                                                                      (let [bits (* 8 (abi/size-of tu))]
                                                                                        ;; (cpp-s14: the mask only below 64 bits: 1 << 63 less one overflowed, an int to
@@ -4415,8 +4521,11 @@
   "Review CT3 (cpp-concepts-table-1223): whether an initializer run at run time reaches `__builtin_is_constant_evaluated()`
   (sema's :int marked :ice) or `if consteval` (a statement with its constant evaluation's branch, ::ce-alt), in itself or in
   the bodies of the functions it calls, by their ids (:fn): a constexpr variable's answer there would be the run time's, not
-  the constant evaluation's [basic.start.static]/2 gives it."
-  [x]
+  the constant evaluation's [basic.start.static]/2 gives it. With `own-only` (cpp-words-2-1224), the bodies of the program's
+  own functions alone, its own headers' too (ab0c's j5), a system header's (sema's system-header-node?: the library's, whose two
+  answers compute one value: char_traits' length, std::sort's constant-evaluated path) not followed."
+  ([x] (reaches-consteval? x false))
+  ([x own-only]
   (let [seen (atom #{})]
     (letfn [(walk [x]
               (cond
@@ -4425,11 +4534,13 @@
                              (when-let [f (:fn x)]
                                (when (and (integer? f) (not (@seen f)))
                                  (swap! seen conj f)
-                                 (let [d (sema/fnd f)] (or (walk (:tbody d)) (walk (:tinits d))))))
+                                 (let [d (sema/fnd f)]
+                                   (when-not (and own-only (sema/system-header-node? (:node d)))
+                                     (or (walk (:tbody d)) (walk (:tinits d)))))))
                              (some walk (vals x)))
                 (or (vector? x) (seq? x) (set? x)) (some walk x)
                 :else false))]
-      (boolean (walk x)))))
+      (boolean (walk x))))))
 
 (defn- spec-fn? "Whether the function `f` is a specialization or a member of one." [f]
   (boolean (or (:tinst f) (loop [c (some-> (:cls f) abi/cls)]
@@ -4493,9 +4604,14 @@
                 leaves (if (abi/ref? t)
                          (when-let [c (ref-constant nm init (if (:linkonce v) :linkonce_odr :internal) (:tls v) #(swap! dyn conj [:dtor-temp id nil %]))] [[0 'ptr c]])
                          (const-leaves t init 0))
-                link (cond (:internal v) [:linkage :internal] (:explicit-inst v) [:linkage :weak_odr] (:linkonce v) [:linkage :linkonce_odr] :else [])]
+                link (cond (:internal v) [:linkage :internal] (:explicit-inst v) [:linkage :weak_odr] (:linkonce v) [:linkage :linkonce_odr]
+                           (:weak v) [:linkage :weak] :else [])]
             ;; a use through an earlier `extern` declaration of the same object needs no declaration of its own
             (swap! *top* update :declared conj nm)
+            ;; (cpp-words-2-1224: and one declared before under the symbol, another declaration's -- `extern "C" int bar_real;` beside
+            ;; `int foo asm("bar_real") = 5;` -- is this definition)
+            (swap! *top* update :forms (fn [fs] (filterv #(not (and (seq? %) (= 'llvm/global (first %)) (= (gsym nm) (second %))
+                                                                     (#{:external :extern_weak} (:linkage (apply hash-map (drop-while (complement keyword?) (drop 3 %))))))) fs)))
             (cond
               (and leaves (or (abi/ref? t) (abi/scalar? (abi/unq t))) (<= (count leaves) 1))
               ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!)
@@ -4505,15 +4621,16 @@
                     bt (abi/unq t)]
                 ;; a constant object with a destructor: registered with __cxa_atexit by the global constructor
                 (if (static-cleanup t (gsym nm))
-                  (do (when (:tls v) (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
-                      (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a]))) (swap! dyn conj [:dtor id]))
+                  (do (when (and (:tls v) (:constinit v)) (fail :tls "a constinit thread-local variable with a destructor (" (:name v) ")"))
+                      (add-top! (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))
+                      ;; (cpp-thread-local-1224: its destructor registered by __tls_init)
+                      (if (:tls v) (swap! *top* update :tls-dyn (fnil conj []) [id nm :dtor]) (swap! dyn conj [:dtor id])))
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
-              (let [_ (constexpr-check! v (:ginit v))
-                    early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
+              (let [early (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))]
                   ;; (cpp-loud-1224: [dcl.constinit]/2, as the checker; had been filled at the program's start)
                   (when (:constinit v) (fail :constexpr "a constinit variable's initializer is not constant (" (:name v) ")"))
-                  (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
+                  (when (and (:tls v) (:linkonce v) (or (:tinst v) (:of-cls v) (some-> (:cx-cls v) abi/cls :targs))) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
                   ;; (cpp-concepts-table-1223, built as recommended, not ruled by the user: a constexpr variable is constant-
                   ;; initialized, [basic.start.static]/2. One whose initializer is not folded here is refused by name when its
                   ;; dynamic initialization would be unordered or partially ordered, [basic.start.dynamic]/1 -- a template's
@@ -4530,9 +4647,7 @@
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
                   ;; wrapper _ZTW (clang's ItaniumCXXABI::EmitThreadLocalInitFuncs), not by the global constructor
                   (if (:tls v)
-                    (do (when (static-cleanup t (gsym nm))
-                          (fail :tls "a thread-local variable with a destructor (" (:name v) ")"))
-                        (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
+                    (do (swap! *top* update :tls-dyn (fnil conj []) [id nm]))
                     (if early (swap! dyn conj [:init-early id :early] [:dtor id]) (swap! dyn conj [:init id]))))))))))
     (let [late (:late-extern @*top*)]
       (swap! *top* dissoc :late-extern)
@@ -4602,8 +4717,20 @@
              (condbr! c l1 l2)
              (begin! l1)
              (emit! (list 'store ['i8 1] ['ptr (gsym "__tls_guard")] :align 1))
-             (doseq [[id nm] tv]
-               (let [v (sema/var* id)] (static-init! nm (:ty v) (:ginit v) :internal true)))
+             (doseq [[id nm how] tv]
+               ;; (cpp-inline-vars-1224: an inline one is every unit's that has it, each with its __tls_init: once a thread, behind its own
+               ;; thread-local guard, as clang)
+               (let [v (sema/var* id)
+                     done (when (:linkonce v)
+                            (let [g (str "_ZGV" (if (str/starts-with? nm "_Z") (subs nm 2) (str (count nm) nm))) l1 (new-label "init") l2 (new-label "init.done")]
+                              (add-top! (list 'llvm/global (gsym g) 'i64 0 :linkage :linkonce_odr :thread-local true :align 8))
+                              (condbr! (val! (list 'icmp :eq 'i8 (val! (list 'load 'i8 ['ptr (gsym g)] :align 8)) 0)) l1 l2)
+                              (begin! l1)
+                              (emit! (list 'store ['i8 1] ['ptr (gsym g)] :align 8))
+                              l2))]
+                 (when-not (= how :dtor) (static-init! nm (:ty v) (:ginit v) (if (:linkonce v) :linkonce_odr :internal) true))
+                 (some-> (static-cleanup (:ty v) (gsym nm)) (at-exit! true))
+                 (when done (begin! done))))
              (begin! l2))
            (emit! '(ret void))
            (close-block!))
@@ -4618,7 +4745,8 @@
        ;; `static thread_local int x = f();` each keep their own, neither a duplicate _ZTHL1x nor one merged _ZTWL1x)
        (doseq [[id nm] tv]
          (add-top! (apply list 'llvm/alias (gsym (str "_ZTH" (subs (tls-wrapper-name nm) 4))) '(fn void []) ['ptr (gsym "__tls_init")]
-                          (when (tls-internal? (sema/var* id)) [:linkage :internal]))))
+                          (cond (tls-internal? (sema/var* id)) [:linkage :internal]
+                                (:linkonce (sema/var* id)) [:linkage :linkonce_odr]))))
        (declare! "llvm.threadlocal.address.p0" 'ptr '[ptr])
        (doseq [[id nm] tv]
          (let [w (tls-wrapper-name nm)]
@@ -4792,6 +4920,7 @@
                      (gsym (if (= :static-local (:storage v)) (abi/mangle-local-static (sema/fnd (:fn-of v)) (:name v) (long (:disc v 0))) (abi/mangle-var v)))))]
       (when (seq tls)
         (swap! *top* update :forms (fn [fs] (mapv #(if (and (seq? %) (= 'llvm/global (first %)) (tls (second %))) (apply list (concat % [:thread-local true])) %) fs)))))
+    (sema/late-sasserts! (map first (:wanted @*top*)))
     ;; clang's -O0 pipeline: the always-inline functions inlined and erased (LLVM's AlwaysInliner, P16 (a))
     (swap! *top* update :forms inl/always-inline)
     (vec (concat [(list 'llvm/source-filename file)
@@ -4837,7 +4966,9 @@
   "The LLVM forms of the C++ file at `path` (read by the native parser at `std`, with the preprocessor's options `args`: -I, -D ...)."
   ([^String path ^String std] (gen-file path std []))
   ([^String path ^String std args]
-  (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true]
+  (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true
+            ;; (cpp-words-2-1224, ab0c's review: a unit that names a section's bounds, the linker's __start_s and __stop_s)
+            sema/*section-bounds* (boolean (re-find #"\b__(?:start|stop)_\w" (slurp path :encoding "ISO-8859-1")))]
     (let [;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention (C's read refuses them by
           ;; name, arbace.repr.c.host/unmodelled-options, its rows for :cpp) are refused here too: the native parser would drop them, and the program's
           ;; IR be laid out by x86-64's psABI without a word (the auto route gives such a program to clang, whose IR carries them).
@@ -4858,6 +4989,8 @@
                    (if-let [r (ps/nest-refusal e)] (fail :nest-limit (:message r)) (throw e))))
           _ (when (pos? (long (:declines u 0))) (fail :parse "the native parser declined " (:declines u) " constructs"
                                                            (when (seq (:reasons u)) (str ": " (str/join "; " (for [[w n] (sort-by key (:reasons u))] (str w " x" n)))))))
+          ;; (cpp-words-2-1224: a construct the native parser reads and the code generator would drop the meaning of, by name)
+          _ (when-let [w (first (:gen-refusals u))] (fail :unsupported w))
           ;; G5c: a preprocessor error (an #error, an include not found) is the compile's failure, as clang's: a header
           ;; that is not read left the declarations after it unparsed (libsupc++'s eh_*.cc through unwind-cxx.h's
           ;; "unwind.h" emitted nothing)
@@ -4896,9 +5029,20 @@
                          (str (count ds) "\t" (name c) "\t" m "\t"
                               (str/join " " (take 3 (distinct (for [[_ k n] (sort-by #(str (nth % 2)) ds)] (str k ":" (or n "-")))))) "\n"))))))))
 
+(defn- write-sasserts
+  "cpp-static-assert-1224: OUT/sasserts.tsv, the number of static_asserts found true, and a line for each left undecided: its file and
+  line, the reason, its text; nothing when there was none."
+  [^String path {:keys [held open]}]
+  (let [f (java.io.File. path) flat #(let [t (str/replace (str %) #"\s+" " ")] (subs t 0 (min 200 (count t))))]
+    (if (and (nil? held) (empty? open))
+      (when (.exists f) (.delete f))
+      (spit f (apply str "held\t" (or held 0) "\n"
+                     (for [[file line why text] open] (str "open\t" file ":" (or line "-") "\t" (flat why) "\t" (flat text) "\n")))))))
+
 (defn gen-one
   "Writes OUT/forms.ae (the LLVM forms), OUT/gen.ll (their IR text) and OUT/gen.c (lowered by arbace.cpp.lower), or
-  OUT/gen.refused (the class and the message), and OUT/drops.tsv (the header declarations dropped, CP364 (a)); the class or nil."
+  OUT/gen.refused (the class and the message), and OUT/drops.tsv (the header declarations dropped, CP364 (a)) and
+  OUT/sasserts.tsv (the static_asserts, write-sasserts); the class or nil."
   [^String path ^String std ^String out & [args]]
   (.mkdirs (java.io.File. out))
   (when-not *road-check*
@@ -4911,7 +5055,9 @@
             sema/*header-drops* (atom {})
             abi/*fail-note* sema/fail-note
             sema/*drop-choices* (atom {})
-            sema/*explicit-unknown* (atom {})]
+            sema/*explicit-unknown* (atom {})
+            ;; (cpp-static-assert-1224: the static_asserts found true and those left undecided, into OUT/sasserts.tsv)
+            sema/*sasserts* (atom {})]
   (try
    (try
     (let [forms (gen-file path std (or args []))]
@@ -4922,13 +5068,14 @@
           (do (spit (str out "/gen.refused") (str "lower-" (name (:refused r)) "\t" (str/replace (str (:message r)) #"[\t\n]" " ") "\n")) (:refused r))
           (do (llvm/spit-latin1 (str out "/gen.c") (:c r)) nil))))
     (catch Throwable e
-      (let [c (or (:codegen/refused (ex-data e)) :crash)]
+      (let [c (or (:codegen/refused (ex-data e)) (when (:codegen/not-constant (ex-data e)) :constexpr) :crash)]
         (spit (str out "/gen.refused") (str (name c) "\t" (str/replace (str (.getMessage e)) #"[\t\n]" " ") "\n"))
         (when (= c :crash) (binding [*out* *err*] (println path) (.printStackTrace e)))
         (when-let [a sema/*at*] (binding [*out* *err*] (println "refused at" (pr-str (:range @a)) (:kind @a))
                                                      (when (= "2" (System/getenv "CPP_GEN_WHERE")) (.printStackTrace e))))
         c)))
    (finally (write-drops (str out "/drops.tsv") @sema/*header-drops*)
+            (write-sasserts (str out "/sasserts.tsv") @sema/*sasserts*)
             (let [f (java.io.File. (str out "/explicit.tsv")) u @sema/*explicit-unknown*]
               (if (empty? u)
                 (when (.exists f) (.delete f))
