@@ -1134,9 +1134,14 @@ It is a second semantic analysis: 31 % more processor time over four programs wi
 (15algorithm 331 s to 472 s, 17memory 637 to 694, 21map 537 to 751, hdr-functional 230 to 354), the same code byte for byte; the file is read
 once for both. That was before a build stopped asking for the undeclared and the ambiguous names, which it refuses no program for
 (`sema/*cx-lookup-diags*`), and before the covariant check left the headers alone where the main file derives from no class; 15algorithm
-then took 368 s without and 483 s with it (42 % more had become 31 %), the host busier.
+then took 368 s without and 483 s with it (42 % more had become 31 %), the host busier, and hdr-functional 167 s and 203 s (54 % had become
+22 %).
 `CPP_GEN_CHECK=0` (`bin/cppi codegen --no-check`) leaves the checker out; the output then says `NOT CHECKED` for each file. Held by
 `test/cpp/selftest/road-check.sh`. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
+The checker does not judge everything: where it gives up on a place of the program's own file, or refuses the file whole, the build goes on
+and says so in one line, `NOT ALL CHECKED`, with the count, the first place and the reason (40 of 184 samples without a header have such a
+place). Where the checker itself fails, the build fails too, and the message says that it was the checker, not the program, and names the
+switch.
 
 *Left, a proposal: one analysis for both.* The checker and the code generator run the same `analyze-program` over the same tree, one after
 the other; 1916 places in `sema.ae` and `template.ae` ask `(checking?)`, which of the two is running.

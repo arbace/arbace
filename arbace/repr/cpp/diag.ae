@@ -60,6 +60,8 @@
   #{})
 
 (def ^:dynamic *unjudged* "diagnose's atom: the static_asserts the checker does not judge, arbace.cpp.sema's *unjudged* (fault-classes-1223)." nil)
+;; (cpp-checker-road-1224, a75a's reading: an atom of the message with which Sema refused the unit whole, its errors found before that lost)
+(def ^:dynamic *unit-refusal* nil)
 (def ^:dynamic *unmatched*
   "cpp-checker-cond-1224 (review): diagnose's atom, the refusals of the analysis no rule of sema-rules names ([node message]): each one
   the checker drops in silence, so a program whose error moved to such words is taken with nothing said; diagnose's :unmatched
@@ -1321,7 +1323,8 @@
         (timed-out!)
         (let [d (ex-data e)]
           (if (or (:codegen/refused d) (:codegen/not-constant d) (:cpp/gap d))
-            (when *sema-log* (swap! *sema-log* conj [(or (:codegen/refused d) :other) (str "unit: " (subs (str (ex-message e)) 0 (min 100 (count (str (ex-message e))))))  false]))
+            (do (when *unit-refusal* (reset! *unit-refusal* (str (ex-message e))))
+            (when *sema-log* (swap! *sema-log* conj [(or (:codegen/refused d) :other) (str "unit: " (subs (str (ex-message e)) 0 (min 100 (count (str (ex-message e))))))  false])))
             (do (when (System/getenv "CX12_TRACE") (.printStackTrace e))
                 (throw (ex-info (str "Sema crashed: " (ex-message e)) {:cpp/crash true}))))))
       (catch Throwable e
@@ -10428,13 +10431,24 @@
 (def road-checks {:covariant covariant-returns, :default-arg default-arg-order})
 
 (defn road-error
-  "The first error of the C++ file at `path`, read as `parsed`, that road-diagnoses holds, as a line for the user, or nil. A
-  refusal of the checker's (a construct it does not judge) is no error."
+  "What the checker says of the C++ file at `path`, read as `parsed`, for a build: {:error LINE}, its first error that road-diagnoses holds,
+  as a line for the user; else {:unchecked TEXT} when it did not judge the whole file -- it refused the unit, or gave up on some places
+  (:unmatched; about a fifth of the samples without a header have one), errors in which it does not see --; else nil. A refusal of the
+  checker's (a construct it does not judge) is no error."
   [^String path ^String main ^String std args parsed]
-  (some (fn [{:keys [line col kind rule msg]}]
-          (when (and (= :error kind) (some (fn [[r re]] (and (= r rule) (re-find re (str msg)))) road-diagnoses))
-            (str main ":" line ":" col ": error: " msg)))
-        (:diags (binding [*only-checks* (vec (vals road-checks))] (diagnose path main std args parsed)))))
+  (binding [*unit-refusal* (atom nil)]
+    (let [r (binding [*only-checks* (vec (vals road-checks))] (diagnose path main std args parsed))
+          us (sort-by (juxt :line :col) (:unmatched r)) bare (fn [m] (str/replace (str m) #"^codegen: " ""))]
+      (if-let [e (some (fn [{:keys [line col kind rule msg]}]
+                         (when (and (= :error kind) (some (fn [[r re]] (and (= r rule) (re-find re (str msg)))) road-diagnoses))
+                           (str main ":" line ":" col ": error: " msg)))
+                       (:diags r))]
+        {:error e}
+        (when-let [t (cond (:refused r) (str "the checker refused the file (" (bare (:message r)) ")")
+                           @*unit-refusal* (str "the checker refused the file (" (bare @*unit-refusal*) ")")
+                           (seq us) (let [{:keys [line col msg]} (first us)]
+                                      (str "the checker gave up on " (count us) (if (= 1 (count us)) " place, at " " places, the first at ") line ":" col " (" (bare msg) ")")))]
+          {:unchecked t})))))
 
 (defn format-diag ^String [^String main {:keys [line col kind msg rule]}]
   (str main ":" line ":" col ": " (name kind) ": " msg " [" (name rule) "]"))
