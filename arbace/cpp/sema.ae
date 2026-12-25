@@ -3621,6 +3621,13 @@
   (and (= (:name f) (:name g)) (= (:kind f) (:kind g)) (= (boolean (:cq f)) (boolean (:cq g))) (same-vq? f g) (= (:refq f) (:refq g))
        (= (mapv abi/unq (:ps (:ty f))) (mapv abi/unq (:ps (:ty g))))))
 
+(defn overrides?
+  "Whether the member function `f` of a class overrides the virtual function `g` of a base: the same name, parameters, cv-qualifiers and
+  ref-qualifier, or both without one, [class.virtual]/2; a destructor a destructor. cpp-override-ref-1225: asked in six places, five of them
+  without the ref-qualifier, so `int r() &&` had taken the slot of `virtual int r() &`."
+  [f g]
+  (and (= (:kind f) (:kind g)) (or (= :dtor (:kind f)) (same-sig? f g))))
+
 ;; queue 367-2 (a): the function template specialization being declared ({:tid :args}, template.ae's instantiate-fn): another
 ;; specialization of the same template with other arguments is no redeclaration of it though their types are equal
 ;; ([temp.over.link]: the template arguments are part of a specialization's identity; string-inst.cc's S::_M_construct<false>
@@ -8352,14 +8359,14 @@
         ;; overriders: a method of a base's virtual function's name and parameters is virtual
         base-virtuals (fn self [bid] (let [b (abi/cls bid)] (concat (:virtuals b) (mapcat #(self (:cls %)) (:bases b)))))
         bv (mapcat #(base-virtuals (:cls %)) (:bases c))
-        overridden (fn [f] (filter #(let [g (fnd %)] (and (= (:kind g) (:kind f)) (= (:name g) (:name f)) (same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f))) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))) bv))]
+        overridden (fn [f] (filter #(overrides? f (fnd %)) bv))]
     (doseq [mid (:methods c)]
       (let [f (fnd mid)]
         (when (and (not (checking?)) (:xobj-static f)
                    (some #(let [g (fnd %)] (and (= (:name g) (:name f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (rest (:ps (:ty f))))))) bv))
           (fail :xobj "'" (:name f) "' with an explicit object parameter overrides a virtual function"))
         (when (and (not (:virtual f)) (#{:method :dtor} (:kind f))
-                   (some #(let [g (fnd %)] (and (= (:kind g) (:kind f)) (or (= :dtor (:kind f)) (and (= (:name g) (:name f)) (same-vq? f g) (= (:cq g) (:cq f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))) bv))
+                   (seq (overridden f)))
           (upd-fn! mid assoc :virtual true)
           (abi/update-cls! id update :virtuals (fnil conj []) mid))))
     ;; (cpp-sema-rest (2), the checker: [class.virtual]/2, in a class each virtual member function has a unique final overrider:
@@ -8368,9 +8375,7 @@
     ;; overrider for 'virtual void B::foo()' in 'D'", at the class; warn/pr21983.C's D of D1 and D2, each overriding B::foo of
     ;; their virtual base B. A destructor aside, every class having its own; a class template's pattern not judged)
     (when (and (checking?) *on-refusal* (:cx-node c) (not (header-node? (:cx-node c))) (not (:tmpl c)) (empty? (:targs c)))
-      (let [same? (fn [g f] (and (= (:kind g) (:kind f)) (= (:name g) (:name f)) (same-vq? f g) (= (:cq g) (:cq f))
-                                 (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f))))))
-            own (fn [x g] (some #(let [f (fnd %)] (and f (#{:method} (:kind f)) (same? g f))) (:methods (abi/cls x))))
+      (let [own (fn [x g] (some #(let [f (fnd %)] (and f (#{:method} (:kind f)) (overrides? f g))) (:methods (abi/cls x))))
             all-bases (distinct ((fn walk [x] (mapcat #(cons (:cls %) (walk (:cls %))) (:bases (abi/cls x)))) id))]
         (when-let [[g ovs] (first (for [v (abi/vbases id)
                                         gid (:virtuals (abi/cls v))
@@ -8391,10 +8396,7 @@
       (doseq [mid (:methods c)
               :let [f (fnd mid)]
               :when (and (= :method (:kind f)) (:node f) (not (:implicit f)) (not (header-node? (:node f))))
-              :let [g (some #(let [g (fnd %)] (when (and (= :method (:kind g)) (= (:name g) (:name f)) (same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f)))
-                                                         (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))
-                                                g))
-                            bv)]
+              :let [g (some-> (first (overridden f)) fnd)]
               :when (and g (not= (boolean (:deleted-sure f)) (boolean (:deleted-sure g))) (= (boolean (:deleted f)) (boolean (:deleted-sure f)))
                          (= (boolean (:deleted g)) (boolean (:deleted-sure g))))]
         (*on-refusal* (ex-info (str "codegen: " (if (:deleted-sure f) "deleted" "non-deleted") " function '" (:name f) "' overriding "
@@ -8413,12 +8415,7 @@
               :when (and (#{:method :dtor} (:kind f)) (map? nd) (not (:implicit f)) (not (header-node? nd)))
               :let [ks (set (keep #(when (map? %) (:kind %)) (:inner nd)))
                     ov (contains? ks "OverrideAttr") fi (contains? ks "FinalAttr")
-                    g (some #(let [g (fnd %)] (when (and (= (:kind g) (:kind f))
-                                                         (or (= :dtor (:kind f))
-                                                             (and (= (:name g) (:name f)) (same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f)))
-                                                                  (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))
-                                                g))
-                            bv)
+                    g (some-> (first (overridden f)) fnd)
                     report (fn [m] (*on-refusal* (ex-info (str "codegen: " m) {:codegen/refused :virtual :cx/node nd}) nd))]]
         (when fi (upd-fn! mid assoc :cx-final true))
         ;; (cpp-sema-types: [class.virtual]/8-9, an overrider's return type is the overridden function's or covariant with it --
@@ -8704,10 +8701,6 @@
             ;; ones, the copy assignment, the move assignment, the destructor: the Itanium C++ ABI 2.5.2, clang's order)
             at (zipmap (:methods (abi/cls id)) (range))
             mine (sort-by (fn [f] [(cond (not (:implicit f)) 0 (copy-assign? f id) 1 (move-assign? f id) 2 :else 3) (at (:id f) -1)]) (map fnd (:virtuals (abi/cls id))))
-            overrides? (fn [f slot] (let [g (fnd (:fn slot))]
-                                      (and (= (:kind g) (:kind f))
-                                           (or (= :dtor (:kind f))
-                                               (and (= (:name g) (:name f)) (same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f))) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))))
             ;; a covariant return that needs an adjustment (the base's offset is not 0 or is virtual) does not reuse the slot
             ;; of the nearest overridden function: the overrider gets a slot of its own and the old slot holds a thunk
             ;; (clang's AddMethods, ComputeReturnAdjustmentBaseOffset)
@@ -8717,7 +8710,7 @@
                                                (let [[_ off vb] (abi/base-path d b)] (or vb (not (zero? (long off)))))))))
             vt0 (vec inherited)
             vt (reduce (fn [vt f]
-                         (let [idxs (keep-indexed (fn [i slot] (when (overrides? f slot) i)) vt)]
+                         (let [idxs (keep-indexed (fn [i slot] (when (overrides? f (fnd (:fn slot))) i)) vt)]
                            (cond
                              (empty? idxs) vt
                              (= :dtor (:kind f)) (reduce #(assoc-in %1 [%2 :fn] (:id f)) vt idxs)

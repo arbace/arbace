@@ -67,6 +67,7 @@
 # cpp-implicit-three-1225: throw-moves, -years, -17, -20 (g++'s output, clang++'s too at C++23), throw-parenthesized (clang++'s), what a throw's operand is
 # copied or moved by; virtual-implicit-assign, virtual-assign-* (refused), an implicit operator= over a virtual one; virtual-slots (clang++'s, the ABI's
 # order); defaulted-const-copy, a `const X &` copy defaulted where the implicit one takes `X &`.
+# cpp-override-ref-1225: override-ref and -none (g++'s alone), which virtual function one with a ref-qualifier overrides.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
