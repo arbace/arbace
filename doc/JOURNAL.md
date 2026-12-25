@@ -4644,3 +4644,21 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **window-1224 (6c2f9f62d2; CLJE-19):** the core's Clojure keeps the worker of a caller whose argument the call converts, as c2j does; answers were right before, the code differed.
 - **core-cures-test was red on main since d0b7fba831** (N6: flat-diff's random floor had no stub): cured by ee6c0b9b03.
 - **Owed to the final proofs:** the builds themselves, gate-reads-test, jrt's Go tests on both machines, the Java provenance's four writers.
+
+## 2026-12-25 01:37 UTC: arm64's eval reads a label named like a condition as a label (arm64-ordinary-1225)
+
+- **Found by a probe of 80 ordinary arm64 programs** (main's task: a main that prints by write, a function or two; branch
+  arm64-ordinary-1225 from 0ec1259d53), each run by Arbace's assembler and linker natively, on a64i from its bytes and from its
+  forms, in the lockstep, and lowered to the core. A table named `hs` (halfwords) reached by `adrp x9, hs` was kept bare in the
+  eval's forms (`(adrp (reg x9) hs)`): arbace.asm.arm64.eval took every word of its `non-labels` (the conditions, barrier options,
+  system registers, prefetch and cache operations) for one in any instruction, and a64i stopped with SIGILL ("not a value: hs").
+  The AOT road, llvm-mc and this CPU read it as the label.
+- **The cure** (arbace/asm/arm64/eval.ae): such a word is one only as an operand of the mnemonics that take it, as
+  AArch64AsmParser parses one (the conditional selects and compares, dmb, dsb and isb, mrs and msr, prfm and prfum, dc and ic);
+  elsewhere it is folded as a label. Considered: deciding by whether the file defines the symbol (wrong for `csel ..., eq` beside a
+  label `eq`, which LLVM reads as the condition).
+- **Rows:** test/asm/a64i/label-cond-names.s (hs, lo, eq, ge, ish and nzcv as labels of adrp/add, adr, a literal ldr, bl, cbz and
+  b, beside cset, csel, dmb and mrs), its seven rows :pass in test/asm/a64i-results-arm64.edn, controls ao1225-verdict-1 and
+  ao1225-forms-1. Failing first at 0ec1259d53: eval/ and forms/label-cond-names (unsupported-form, 6 of 90 forms not lowered);
+  the cure reverted with the rows (the mutant): both fail again. `bin/a64i check` whole: 141 programs, every row but
+  linux-mmap-reserve's under the 4 GiB ulimit (it passes without one), 177 controls; object-roundtrip 16 of 16, 9 controls.
