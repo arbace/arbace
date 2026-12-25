@@ -39,7 +39,7 @@
    "rf-nll-clause-regions" "an opaque type's clauses count among its regions"
    "rf-nll-alias" "a projection's and an opaque type's bounds say nothing"
    "rf-nll-captures" "an opaque type holds no lifetime bound late"
-   "rf-nll-unbound" "a binder's region that inference left in a local is nobody's" "rf-nll-closure-item" "what an iterator gives by a closure is not known" "rf-nll-closure-hidden" "an opaque type's bound says nothing of what a closure within it gives back"
+   "rf-nll-closure-live" "a closure outlives a region where its signature does" "rf-nll-unbound" "a binder's region that inference left in a local is nobody's" "rf-nll-closure-item" "what an iterator gives by a closure is not known" "rf-nll-closure-hidden" "an opaque type's bound says nothing of what a closure within it gives back"
    "rf-nll-closure-sig" "a closure's parameters' own lifetimes come from outside" "rf-nll-closure-asks" "what a closure's body asks is not asked where it is made"
    "rf-nll-closure-result" "a call of a closure says nothing of what it gives back" "rf-nll-closure-own" "a closure's body may ask of its own lifetimes what it likes"
    "rf-nll-let" "a type that a `let` writes says nothing of its lifetimes"
@@ -465,6 +465,8 @@
                              (some #{[:rv 0]} bs) nil
                              (= 1 (count bs)) [(second (first bs))]
                              :else (mapcat go (drop (if (= :opaque (first t)) 3 2) t)))))
+                   ;; (a closure outlives a region where what it captures does: `Box<dyn Fn(&'b str)>` of a closure that captures none is 'static)
+                   (and outlives? (= :closure (first t)) (not (f? "rf-nll-closure-live"))) (mapcat go (ups-of t))
                    :else (mapcat go t)))]
     (go t)))
 
@@ -522,7 +524,7 @@
 (defn- marked
   "The closure's parameter's type P with its binder's regions as the signature that its place expects has them, E; [:unsure] where E's is of another form"
   [p e]
-  (cond (and (vector? e) (= :re-bound (first e))) (if (= :inner (nth e 2 nil)) (if (c/region? p) e [:unsure]) (if (and (string? (second e)) (= 2 (count e))) p [:unsure]))
+  (cond (and (vector? e) (= :re-bound (first e))) (if (= :inner (nth e 2 nil)) (if (c/region? p) e [:unsure]) (if (or (= :anon (nth e 2 nil)) (and (string? (second e)) (= 2 (count e)))) p [:unsure]))
         (and (map? p) (map? e)) (into {} (for [[a b] p] [a (marked b (get e a))]))
         (and (vector? p) (= :closure (first p))) p
         (and (vector? p) (vector? e) (= (count p) (count e)) (or (not (keyword? (first p))) (= (first p) (first e)))) (mapv marked p e)
@@ -532,6 +534,7 @@
   "The signature of the closure's body BODY, its binder's regions `:inner` and the others erased, or nil where that is not known"
   [body]
   (let [t (nth (:local-tys body) 1) [_ _ sig] (if (= :ref (first t)) (nth t 3) t) {:keys [ins out fnptr]} (:closure-ins body)
+        ;; (a name that is none of the function's, a clause's `for<'x>`'s or one that a library's type kept: from outside, which asks the least)
         plain (fn plain [x] (cond (map? x) (into {} (for [[a b] x] [a (plain b)])) (not (vector? x)) x (= :re-var (first x)) [:re-erased] :else (mapv plain x)))
         out (if fnptr (:output (second (elided [:fnptr {:inputs ins :output (plain out)}]))) out)
         ;; (a region that inference carried from a parameter into another's type or the result's is none of the binder's there)
@@ -1322,7 +1325,8 @@
         found (for [a order b (sort (filter mine (reach a))) :when (not (or (= a b) (over? a b)))] [a b])
         up (for [[a b] found :let [ps (for [x (below a) y (above b)] [x y]) near (filter (fn [[x y]] (contains? (reach x) y)) ps)] p (if (seq near) near ps)] (conj p (blamed s a b)))
         held (fn [r] (or (some (fn [t] (some #{r} (regions-in t))) (butlast (:raw own)))))
-        types (for [[p r] tests b (sort (filter mine (reach (second r)))) :when (not-any? #(over? % b) (get params p)) y (above b)] [p y :predicate])]
+        ;; (what is known of a type parameter counts by the regions as they came to be, eval_verify_bound)
+        types (for [[p r] tests b (sort (filter mine (reach (second r)))) :when (not-any? #(or (over? % b) (contains? (reach %) b)) (get params p)) y (above b)] [p y :predicate])]
     {:asks (vec (distinct (concat (for [[a b c] up :when (not= a b)] [(at a) (at b) c]) (for [[p b c] types] [p (at b) c]))))
      :error (some (fn [[a b]] (when (empty? (below a))
                                 (if (and (#{:assign :call-arg} (blamed s a b)) (contains? outer b) (or (held a) (held b)))
