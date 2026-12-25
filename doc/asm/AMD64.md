@@ -199,8 +199,28 @@ the rows' `:cross`, the classes `test/asm/divergences-cross.edn`, the controls `
   symbols and relocations compared (`:canonical` when only the layout differs); rows `test/asm/object-results-amd64.edn`, classes
   `test/asm/divergences-object.edn`, controls `test/asm/controls-object.txt` (a file's object against another's record).
 
-Not yet: `.debug_line` (`.loc`), `.reloc`, macros and conditional assembly (AXS32), APX (the encoder's), `.symver`, `.weakref`,
-COMDAT groups beyond the one tested, x32 and i386 objects, the decoder (AX4's next slice; the linker is §8).
+### 7.1 What ordinary programs use (asm-ordinary-1225)
+
+80 programs of ordinary amd64 assembly, 40 in AT&T's syntax and 40 in Intel's, held to GNU as 2.45.1 and to llvm-mc 23.1.5; the rows are
+`test/asm/limits/data.tsv`'s, the run test `test/asm/run/assigned-again.s`. The shared assembler's, so arm64's and RISC-V's too:
+
+- **A symbol means the assignment in force where it is written.** `.set p, f; call p; .set p, g; call p` calls f, then g; a use before
+  any assignment takes the first; so does a constant beside a label (`.quad t+8*i` in a `.rept`). Before, every use had the last. A
+  symbol that is `.globl` or `.weak`, used and then assigned again is refused by name: gas refuses it, llvm-mc writes its name twice.
+- **Real numbers**: `.float`, `.single`, `.double` (decimal, `0x1.8p3`, `inf`, `nan`; a half rounded to even, where gas 2.45.1 is one off at
+  some) and `.octa`. `0x10` and `0b11` without an exponent are refused, as llvm-mc does; gas reads them as decimal and says nothing.
+- **`.uleb128` and `.sleb128`** of constants and of the distance of two labels of one section, the size found by the layout.
+- **`.subsection N`, `.text N`** for amd64 and arm64 (RVS76). **`.org`, `.skip`, `.rept`, `.if`** of a distance known before the layout.
+- **Macros**: `.altmacro` (`local`, `<...>`, `%expr`, `&name`), `.exitm`, `.print`, `.warning`, `.error`, `.err`. Under `.altmacro` `"&a"` in a
+  string and `local` on its own line are gas's, which llvm-mc has not.
+
+Refused by name, as llvm-mc refuses them: gas's own `.struct`, `.tfloat`, `.string16`, the character without a closing quote (`$'-`),
+`\e` in a string, `&a` in an ordinary macro, a macro called in another case than it was defined; in Intel's syntax `[QWORD PTR x]` and
+`OFFSET (a-b)/4`. An Intel jump or call through an immediate with a size (`jmp QWORD PTR 5`) is refused; elsewhere the size before a
+constant says nothing (`mov eax, DWORD PTR 5`), as llvm-mc has it. In arm64's assembler a symbol assigned a constant and named as a
+condition or a barrier (`.set eq, 5`) is refused where it stands as one; llvm-mc takes the condition.
+
+Not yet: APX (the encoder's), `.symver`, `.weakref`, COMDAT groups beyond the one tested, x32 and i386 objects.
 
 ## 8. The static linker and the runs (AX4, second slice)
 

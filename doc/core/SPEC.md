@@ -33427,9 +33427,11 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   places of its own function that something names: a symbol, the assembler's own among them, `asm/entered`'s, one of the added addresses.
   Each is a successor, so what it reads is wanted at the jump. The table itself is not read: whatever it holds, differences or
   addresses, the value is compared where it is used, and one that is no such place traps. A linked file without its local symbols has no such
-  names; its switches trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
+  names; its switches find their cases by the judge's reading of their tables (amd64's and arm64's, and riscv64's: 32-bit distances from an
+  address that auipc and addi make, in data or in .text, and that address itself, `riscv64-differences` and `taken` of arbace.kernel.asm.run), or trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
   another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
-  places without a name of their own, and only when the program calls nothing through a register.
+  places without a name of their own or that a table read leads to (the judge's `:tables`; jt-a's plain labels, `mach-arm64-switch-plain.s`),
+  and only when the program calls nothing through a register.
   Where its own block has made the register as a sum of two numbers, neither one known, and the function has such places, the jump is a table's and goes
   to no other function (CRS23-A7-C6; a sum made before a call of that block is not looked at: the register is then what the call has left, `mach-ISA-switch-call.s`; the cases may be in the function's cold part, `NAME.cold`, by whichever of its names, and be that part's first address, `mach-ISA-switch-cold.s`): what a function reached through a register reads, writes or leaves without a value does not count there, and a value
   that is none of its places traps by name. riscv64's twin of the fixtures is `mach-riscv64-switch.s`, by the length of its text (`:lines`).
@@ -33449,6 +33451,10 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   (amd64's `movl $60, %eax`), or every amd64 program would be such a one. In every other program the unit is what it was, byte for byte. Code made while the program runs
   (written into a page that `mprotect` then lets run) is no function: a jump to it traps as at any address that is none.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
+  One through a register that is not the frame's link (riscv64's `jr t0`, t0 the manual's other link register, by which millicode returns) is a
+  return when it holds the call's address, and else a jump to one of its function's places, as a switch's (above): `mach-riscv64-jr-data.s`,
+  `-jr-diff.s` and `-jr-shift.s` run, `-jr-untaken.s` traps by name, "the return address is not the call's, nor a case of its switch's"
+  (asm-indirect-1225; the controls' `:other-link-returns`, a return alone).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 bytes of an exclusive pair or a casp are the wide nodes after `(fence "libatomic")` (§47.8,
   CRS23-A8c-B1), and another of 16 is refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
