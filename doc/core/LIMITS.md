@@ -247,6 +247,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | `const int &r = j;` of a `struct J { operator E(); operator int &&() const; }`, E an enumeration | **unchecked**: the `operator int &&` is called; g++ and clang++ call `operator E` for a non-const j | §51 | none | cpp-assign-value-1225 |
 | `X &operator=(X) = default;` | **unchecked**: the checker takes it; both compilers refuse it ([dcl.fct.def.default]/2) | §51 | none | cpp-assign-value-1225 |
 | `static_cast<R *>((throw 1, &d))`, a `dynamic_cast` or the conversion to a virtual base of a pointer whose operand throws before it has its value | refused: "a phi without the edge from"; without the throw it is right | §51 | none | built |
+| `template <> template <> constexpr int C<int>::k<short> = 2;`, an explicit specialization of a class template's member variable template | refused: "no template for the explicit specialization" | §51 | none | built |
 | the address of a member function behind a comma in a conditional, `c ? (n++, &M::f) : &M::g` | refused; right without the comma | §51 | none | built |
 | `_Complex double` from a conditional over two doubles, `return c ? a : b;` (GNU) | refused | §51 | none | built |
 | `__is_nothrow_assignable(H &, const H &)` of a class H that holds or derives from an `Nt` with `Nt(const Nt &); Nt &operator=(Nt) noexcept;` | **unchecked** in a trait: 0, the copy of the argument counted; 1 for both compilers, which ask the operator alone | §51 | none | cpp-assign-value-1225 |
