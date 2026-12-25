@@ -3,7 +3,8 @@
    was 240 and g3 % 1024 272 (c-words-1224, adfca's align-fn.c and align-fn-ptr.c: gcc's answers 0 0 256 and 0 64). The alignment
    from a declaration before the definition, from a typedef'd declaration, the largest of several, and a function of none beside
    them; one from a declaration after the definition, a function's and an object's (mutant CI_WORDS_MUTANT=alignlate); one from a
-   block's extern declaration (c-words-roads-2-1224, abf570's la.c: gcc raises the object to 1024, ci kept 64; mutant alignblock).
+   block's extern declaration (c-words-roads-2-1224, abf570's la.c: gcc raises the object to 1024, ci kept 64; mutant alignblock), which
+   __alignof__ of the name says too (c-vla-anon-1225).
    Checks itself. */
 int printf (const char *, ...);
 typedef int F (void);
@@ -36,7 +37,7 @@ int main (void)
   if (g1 () + g2 () + g3 () + g4 () + g5 () + g6 () != 21) bad |= 64;
   if ((unsigned long) g7 % 2048 || __alignof__ (g7) != 2048 || g7 () != 7) bad |= 128;
   if ((unsigned long) &late % 64 || c1 + late != 3) bad |= 128;
-  if ((unsigned long) &ob % 1024 || useb () + pb != 4) bad |= 128;
+  if ((unsigned long) &ob % 1024 || __alignof__ (ob) != 1024 || useb () + pb != 4) bad |= 128;
   if (bad) printf ("fn-aligned: %d\n", bad);
   return bad;
 }

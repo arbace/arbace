@@ -1842,6 +1842,19 @@
         slot! (fn [n] (let [s (new-slot! :i)] (.add out (list 'x (list 'ei (list 'is s n)))) (list 'il s)))
         nd (fn [x] (if (number? x) (list 'i (long x)) x))
         up (fn [x ^long a] (if (<= a 1) x (list 'bin "and" "u64" (list 'bin "add" "u64" (nd x) (list 'i (dec a))) (list 'i (- a)))))
+        ;; the members of an anonymous member m of rtt mrt laid at off, by name: the record's own (chk/member finds them there), their
+        ;; offsets off and theirs in m (c-vla-anon-1225)
+        inner (fn [m mrt off]
+                (when (and (nil? (:name m)) (#{:struct :union} (:k (unq (:t m)))))
+                  (let [plus (fn [a b] (cond (and (number? a) (number? b)) (+ (long a) (long b))
+                                             (and (number? b) (zero? (long b))) a
+                                             :else (list 'bin "add" "u64" (nd a) (nd b))))
+                        names (fn names [t] (mapcat (fn [x] (if (:name x) [(:name x)] (when (#{:struct :union} (:k (unq (:t x)))) (names (unq (:t x))))))
+                                                    (.get ^HashMap (:rec t) :members)))]
+                    (into {} (if-let [vm (:vmem mrt)]
+                               (for [[n e] vm] [n (update e :off #(plus off %))])
+                               (for [n (names (unq (:t m))) :let [x (with-types (#'chk/member (unq (:t m)) n))]]
+                                 [n {:off (plus off (:off x)) :rt (:t x)}]))))))
         rec! (fn rec! [go kind ^HashMap r body t]
                ;; the definition run: each member's type elaborated (its sizes evaluated in order), its offset and the
                ;; record's size computed where they are the run time's
@@ -1858,7 +1871,7 @@
                                     (or (:vsize mrt) (refuse :vla "the size of a member of variable size"))
                                     (or (with-types (chk/size-of (unq mt))) 0))]
                            (if (= kind :union)
-                             [(cond-> vmem (:name m) (assoc (:name m) {:off 0 :rt mrt}))
+                             [(cond-> (into vmem (inner m mrt 0)) (:name m) (assoc (:name m) {:off 0 :rt mrt}))
                               nil
                               (if (or (not (number? sz)) (not (number? vsz)))
                                 (slot! (list 'if (list 'cmp "lt" "u64" (nd vsz) (nd sz)) (nd sz) (nd vsz)))
@@ -1868,7 +1881,7 @@
                                          (slot! (up end (long (with-types (#'chk/member-align m packed max-align)))))
                                          (:off m))
                                    end (if (or (:voff m) (var-size? mt)) (slot! (list 'bin "add" "u64" (nd off) (nd sz))) end)]
-                               [(cond-> vmem (:name m) (assoc (:name m) {:off off :rt mrt})) end nil]))))
+                               [(cond-> (into vmem (inner m mrt off)) (:name m) (assoc (:name m) {:off off :rt mrt})) end nil]))))
                        [{} nil 0]
                        (map vector ms tfs))
                      al (long (.get r :align))
