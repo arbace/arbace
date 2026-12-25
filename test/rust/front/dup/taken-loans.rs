@@ -46,3 +46,5 @@ fn u2<'a>(f: fn(&'a u8)) -> for<'x> fn(&'x u8) { f } //~ E0308
 fn u3(f: for<'x, 'y> fn(&'x u8, &'y u8) -> &'x u8) -> for<'x, 'y> fn(&'x u8, &'y u8) -> &'y u8 { f } //~ E0308
 // what a `fn` pointer with a binder of its own gives back
 fn u4(f: fn(&u8) -> &u8) { let r; { let x = 1; r = f(&x); } eat(r); } //~ E0597
+// the result of a type parameter's own clause
+fn v4<K: for<'x> Fn(&'x u8) -> &'x u8>(k: K) -> u8 { let r; { let z = 1; r = k(&z); } *r } //~ E0597

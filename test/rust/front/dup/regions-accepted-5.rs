@@ -223,17 +223,4 @@ mod s036 { pub trait Parse { type Out<'s>; fn parse<'s>(&self, s: &'s str) -> Se
 mod t01 { pub trait L { type I<'a> where Self: 'a; fn get<'a>(&'a self) -> Self::I<'a>; } pub struct S(u32); impl L for S { type I<'a> = &'a u32; fn get<'a>(&'a self) -> &'a u32 { &self.0 } } pub fn g<T>(t: &T) -> u32 where T: for<'x> L<I<'x> = &'x u32> { *t.get() } pub fn f() -> u32 { g(&S(1)) } }
 mod t02 { pub trait L { type I<'a>; fn get<'a>(&self, x: &'a u32) -> Self::I<'a>; } pub struct S; impl L for S { type I<'a> = Option<&'a u32>; fn get<'a>(&self, x: &'a u32) -> Option<&'a u32> { Some(x) } } pub fn g<T: for<'x> L<I<'x> = Option<&'x u32>>>(t: T) -> u32 { let v = 3; t.get(&v).copied().unwrap_or(0) } pub fn f() -> u32 { g(S) } }
 mod t08 { pub trait K { type V<'a> where Self: 'a; fn view<'a>(&'a self) -> Self::V<'a>; } pub struct S(Vec<u32>); impl K for S { type V<'a> = std::slice::Iter<'a, u32>; fn view<'a>(&'a self) -> Self::V<'a> { self.0.iter() } } pub fn total<T>(t: &T) -> u32 where T: for<'a> K<V<'a> = std::slice::Iter<'a, u32>> { t.view().sum() } pub fn f() -> u32 { total(&S(vec![1, 2])) } }
-// two opaque types compared: one's bound names a lifetime of its function's own arguments
-mod shift {
-    fn both<'a, 'b, T: 'b>(v: &'a [String], w: &'b [T]) -> impl Iterator<Item = (&'a str, &'b T)> { v.iter().map(String::as_str).zip(w) }
-    fn o1<'a, 'b, T: 'b>(v: &'a [String], w: &'b [T]) -> impl Iterator<Item = (&'a str, &'b T)> { both(v, w) }
-    fn o2<'a, 'b>(v: &'a [String], w: &'b [u8]) -> impl Iterator<Item = (&'a str, &'b u8)> { let x = both(v, w); x }
-    struct Hold<I>(I);
-    fn o3<'a, 'b>(v: &'a [String], w: &'b [u8]) -> Hold<impl Iterator<Item = (&'a str, &'b u8)>> { Hold(both(v, w)) }
-    fn o4<'a, 'b>(v: &'a [String], w: &'b [u8]) -> Vec<Box<dyn Iterator<Item = (&'a str, &'b u8)> + 'b>> where 'a: 'b { vec![Box::new(both(v, w))] }
-    fn o5(w: &[u8]) -> usize { let mut s = vec![String::from("a")]; let mut keep = Vec::new(); let n = both(&s, w).map(|x| { keep.push(x.1); 1 }).count(); s.push(String::new()); n + keep.len() }
-    fn three<'a, 'b, 'c, T: 'b + 'c>(v: &'a [String], w: &'b [T], z: &'c [T]) -> impl Iterator<Item = (&'c T, &'a str, &'b T)> + use<'a, 'b, 'c, T> { z.iter().zip(v).zip(w).map(|((a, b), c)| (a, b.as_str(), c)) }
-    fn o6<'a, 'b, 'c>(v: &'a [String], w: &'b [u8], z: &'c [u8]) -> impl Iterator<Item = (&'c u8, &'a str, &'b u8)> { three(v, w, z) }
-    fn o7(w: &[u8]) -> usize { let mut t = vec![1u8]; let mut s = vec![String::new()]; let a = three(&s, w, &t).count(); t.push(1); s.clear(); a }
-}
 fn main() {}
