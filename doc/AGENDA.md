@@ -40,6 +40,10 @@ whole configuration built and booted in C early as the map: (1) the minimal's 51
 virtio, block, ext4, modules, the network; (4) SMP, the mitigations, EFI and the rest. The pin moves from 7.3.8 to 7.3.11 first, with Alpine's patches (aports'
 main/linux-lts at b7f209a994). arm64's variant comes later: the Mac can't boot a guest.
 
+**What it is for (the user, 2026-12-25):** two purposes in one. The kernel in Rust exercises one of Arbace's translators. The longer aim is Alpine, the kernel and some
+of its user programs, represented in Arbace alone from the ground up: a contemporary Lisp machine whose whole software stack is of one kind. Both show the language and
+the platform. So the same forms serve both, and each step is counted twice: as Rust, and as Arbace's forms built by Arbace's own tools.
+
 ## After the proofs, in rough order
 
 1. **What the tag waits for or allows**: Go's compile-only full prints in gofmt's layout (after the tag); the oracle run that records
