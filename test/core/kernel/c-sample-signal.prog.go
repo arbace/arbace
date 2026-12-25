@@ -57,6 +57,7 @@ func cf0(t *ci.Thread, args []ci.Arg) ci.Arg {
 	if len(args) > 0 {
 		i0 = args[0].I
 	}
+	i0 = int64(int32(i0))
 	ret = ci.Arg{K: 'i', I: int64(int32(i0 * 2))}
 	goto Lret
 Lret:

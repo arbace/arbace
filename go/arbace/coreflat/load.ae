@@ -629,7 +629,7 @@
       (return (lit step :S (addr (lit ci/Jump :C (conv ci/Ctl (attrI o "label"))))))))
   (return (lit step :S (addr (lit ci/IGoto :E (.ri c (aget (.-Args o) 0)))))))
 
-(go/method call "call is a call's step: ci's call node over the operands' registers (the callee first when indirect), the\narguments marked by :args (an aggregate [:m SIZE], the variadic pack :pack), the hidden result by :sret [SRET SOFF].\n" ^step [^{:tag (* cmd)} c ^{:tag (* Op)} o]
+(go/method call "call is a call's step: ci's call node over the operands' registers (the callee first when indirect), the\narguments marked by :args (an aggregate [:m SIZE], a variadic one\nof 16 bytes' alignment or more [:m SIZE ALIGN], such a wide one [:w ALIGN], the variadic pack :pack), the hidden result by :sret [SRET SOFF].\n" ^step [^{:tag (* cmd)} c ^{:tag (* Op)} o]
   (let [cs (addr (lit ci/CallSpec))
         args (.-Args o)
         cls (.-Ops o)]
@@ -656,9 +656,16 @@
                 (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \p))))
               (case [(!= m nil)]
                 (let [(values v ok) (assert Vec m)]
-                  (when (or (not ok) (!= (len v) 2) (!= (aget v 0) (conv any (conv Kw "m"))))
-                    (fail "%s: an argument's mark of no kind %v" (.-Name o) m))
-                  (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \m :I (.ri c (aget args j)) :Size (conv uint64 (assert int64 (aget v 1))))))
+                  (switch
+                    (case [(and ok (== (len v) 2) (== (aget v 0) (conv any (conv Kw "w"))) (== (aget cls j) \w))]
+                      (set! (.-Args cs) (append (.-Args cs) (lit ci/ArgNode :K \w :W (.rw c (aget args j)) :Align (conv uint32 (assert int64 (aget v 1)))))))
+                    (case [(and ok (or (== (len v) 2) (== (len v) 3)) (== (aget v 0) (conv any (conv Kw "m"))))]
+                      (let [a (lit ci/ArgNode :K \m :I (.ri c (aget args j)) :Size (conv uint64 (assert int64 (aget v 1))))]
+                        (when (== (len v) 3)
+                          (set! (.-Align a) (conv uint32 (assert int64 (aget v 2)))))
+                        (set! (.-Args cs) (append (.-Args cs) a))))
+                    (default
+                      (fail "%s: an argument's mark of no kind %v" (.-Name o) m)))
                   (inc! j)))
               (default
                 (switch (aget cls j)
