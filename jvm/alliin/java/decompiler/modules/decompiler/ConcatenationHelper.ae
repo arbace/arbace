@@ -1,8 +1,9 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/ConcatenationHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0002-compound-concat-inline.patch jvm/alliin/patches/0024-concat-object-operand.patch jvm/alliin/patches/0028-folded-recipe.patch by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/ConcatenationHelper.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0002-compound-concat-inline.patch jvm/alliin/patches/0024-concat-object-operand.patch jvm/alliin/patches/0028-folded-recipe.patch jvm/alliin/patches/0048-declared-operand-types.patch jvm/alliin/patches/0050-boxed-arms-and-element-types.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
-(import '(decompiler.modules.decompiler.exps ConstExprent
+(import '(decompiler.modules.decompiler.exps AssignmentExprent
+                                             ConstExprent
                                              Exprent
                                              FunctionExprent
                                              FunctionExprent$FunctionType
@@ -10,8 +11,9 @@
                                              InvocationExprent$InvocationType
                                              NewExprent)
         '(decompiler.modules.decompiler.stats RootStatement Statement)
+        '(decompiler.modules.decompiler.vars CheckTypesResult)
         '(decompiler.struct.consts PooledConstant PrimitiveConstant)
-        '(decompiler.struct.gen CodeType VarType)
+        '(decompiler.struct.gen CodeType TypeFamily VarType)
         '(java.util ArrayList Arrays BitSet List))
 
 (defclass ^:public ^:final ConcatenationHelper
@@ -118,7 +120,11 @@
                 INVOCATION
                   (let [iex (cast InvocationExprent exprTmp)]
                     (when (ConcatenationHelper/isAppendConcat iex cltype)
-                      (.add lstOperands 0 (cast Exprent (.get (.getLstParameters iex) 0)))
+                      (.add lstOperands
+                            0
+                            (ConcatenationHelper/declared
+                              (cast Exprent (.get (.getLstParameters iex) 0))
+                              (aget (.-params (.getDescriptor iex)) 0)))
                       (set! exprTmp (.getInstance iex))
                       (set! found 1)))
                 NEW
@@ -167,7 +173,11 @@
                   ^:mutable exprTmp (.getInstance iex)]
               (while (ConcatenationHelper/isInlineAppend exprTmp)
                 (let [append (cast InvocationExprent exprTmp)]
-                  (.add operands 0 (cast Exprent (.get (.getLstParameters append) 0)))
+                  (.add operands
+                        0
+                        (ConcatenationHelper/declared
+                          (cast Exprent (.get (.getLstParameters append) 0))
+                          (aget (.-params (.getDescriptor append)) 0)))
                   (set! exprTmp (.getInstance append))))
               (when-not (.isEmpty operands)
                 (when-instance [^NewExprent nex exprTmp]
@@ -228,6 +238,9 @@
                               ^VarType (if (.equals VarType/VARTYPE_STRING (.getExprType func))
                                            (.getExprType oper)
                                            (.getExprType func)))
+            (.setDeclaredTypes tmp
+                               ^VarType (when (== i 1) (.-declaredType func))
+                               (.-declaredType oper))
             (set! func tmp)
             (recur (unchecked-inc-int i)))))
       func))
@@ -236,7 +249,7 @@
                                                                        ^{:tag (List PooledConstant)} bootstrapArguments
                                                                        ^InvocationExprent expr]
     (let [^{:tag (List Exprent)} parameters (.getLstParameters expr)]
-      (ConcatenationHelper/castWidenedParameters expr parameters)
+      (ConcatenationHelper/declareParameters expr parameters)
       (let [declared (.-params (.getDescriptor expr))]
         (loop [^int i 0]
           (when (< i (.size parameters))
@@ -312,27 +325,108 @@
                 (return res)))))
         (^:diamond ArrayList. parameters))))
 
-  (method ^:private ^:static castWidenedParameters ^void [^InvocationExprent expr
-                                                          ^{:tag (List Exprent)} parameters]
+  (method ^:private ^:static declareParameters ^void [^InvocationExprent expr
+                                                      ^{:tag (List Exprent)} parameters]
     (let [declared (.-params (.getDescriptor expr))]
       (when-not (not (== (alength declared) (.size parameters)))
         (loop [^int i 0]
           (when (< i (.size parameters))
-            (let [operand (cast Exprent (.get parameters i))]
-              (if (and (not (instance? ConstExprent operand))
-                       (ConcatenationHelper/widensWithoutInstruction
-                         (.getExprType operand)
-                         (aget declared i)))
-                  (do
-                    (.set parameters
-                          i
-                          (FunctionExprent.
-                            FunctionExprent$FunctionType/CAST
-                            (Arrays/asList
-                              (new Exprent/1 [operand (ConstExprent. (aget declared i) nil nil)]))
-                            (.-bytecode operand)))
-                    (recur (unchecked-inc-int i)))
-                  (recur (unchecked-inc-int i)))))))))
+            (.set parameters
+                  i
+                  (ConcatenationHelper/declared (cast Exprent (.get parameters i))
+                                                (aget declared i)))
+            (recur (unchecked-inc-int i)))))))
+
+  (method ^:private ^:static declared ^Exprent [^Exprent operand ^VarType type]
+    (set! (.-declaredType operand) type)
+    operand)
+
+  (method ^:public ^:static addDeclaredBounds ^boolean [^CheckTypesResult result ^Exprent operand
+                                                        ^VarType declared]
+    (if (and (and (some? declared) (== (.-arrayDim declared) 0))
+             (or (identical? (.-typeFamily declared) TypeFamily/INTEGER)
+                 (identical? (.-typeFamily declared) TypeFamily/BOOLEAN)))
+        (do
+          (.addExprLowerBound result operand (VarType/findFamilyBottom (.-typeFamily declared)))
+          (.addExprUpperBound result operand declared)
+          true)
+        false))
+
+  (method ^:public ^:static asDeclared ^Exprent [^Exprent operand ^VarType declared]
+    (if (nil? declared)
+        operand
+        (do
+          (when (or (.equals declared VarType/VARTYPE_CHAR)
+                    (.equals declared VarType/VARTYPE_BOOLEAN))
+            (ConcatenationHelper/typeConstants operand declared))
+          (when-instance [^FunctionExprent widened operand]
+            (when (some? (.getSimpleCastType widened))
+              (when-not (.doesCast widened)
+                (when (.equals (.getExprType widened) declared) (.setNeedsCast widened true)))))
+          (if (not (instance? ConstExprent operand))
+              (cond
+                (ConcatenationHelper/widensWithoutInstruction
+                  ^VarType (if-instance [^AssignmentExprent stored operand]
+                             (.getExprType (.getLeft stored))
+                             (.getExprType operand))
+                  declared)
+                  (FunctionExprent. FunctionExprent$FunctionType/CAST
+                                    (Arrays/asList
+                                      (new Exprent/1 [operand (ConstExprent. declared nil nil)]))
+                                    (.-bytecode operand))
+                (and (.equals declared VarType/VARTYPE_INT)
+                     (ConcatenationHelper/narrowsToArm operand))
+                  (FunctionExprent. FunctionExprent$FunctionType/CAST
+                                    (Arrays/asList
+                                      (new Exprent/1 [operand (ConstExprent. declared nil nil)]))
+                                    (.-bytecode operand))
+                (and (.equals declared VarType/VARTYPE_CHAR)
+                     (ConcatenationHelper/isPastChar operand))
+                  (FunctionExprent. FunctionExprent$FunctionType/CAST
+                                    (Arrays/asList
+                                      (new Exprent/1 [operand (ConstExprent. declared nil nil)]))
+                                    (.-bytecode operand))
+                :else operand)
+              operand))))
+
+  (method ^:private ^:static isPastChar ^boolean [^Exprent operand]
+    (if (instance? ConstExprent operand)
+        false
+        (if-instance [^FunctionExprent function operand]
+          (if (identical? (.getFuncType function) FunctionExprent$FunctionType/TERNARY)
+              (or (ConcatenationHelper/isPastChar
+                    (cast Exprent (.get (.getLstOperands function) 1)))
+                  (ConcatenationHelper/isPastChar
+                    (cast Exprent (.get (.getLstOperands function) 2))))
+              (and (identical? (.-typeFamily (.getExprType operand)) TypeFamily/INTEGER)
+                   (not (.equals (.getExprType operand) VarType/VARTYPE_CHAR))))
+          (and (identical? (.-typeFamily (.getExprType operand)) TypeFamily/INTEGER)
+               (not (.equals (.getExprType operand) VarType/VARTYPE_CHAR))))))
+
+  (method ^:private ^:static narrowsToArm ^boolean [^Exprent operand]
+    (if-instance [^FunctionExprent function operand]
+      (if (identical? (.getFuncType function) FunctionExprent$FunctionType/TERNARY)
+          (let [whenTrue (cast Exprent (.get (.getLstOperands function) 1))
+                whenFalse (cast Exprent (.get (.getLstOperands function) 2))]
+            (or (ConcatenationHelper/narrowBeside whenTrue whenFalse)
+                (ConcatenationHelper/narrowBeside whenFalse whenTrue)))
+          false)
+      false))
+
+  (method ^:private ^:static narrowBeside ^boolean [^Exprent arm ^Exprent constant]
+    (and (and (instance? ConstExprent constant) (not (instance? ConstExprent arm)))
+         (ConcatenationHelper/widensWithoutInstruction (.getExprType arm) VarType/VARTYPE_INT)))
+
+  (method ^:private ^:static typeConstants ^void [^Exprent operand ^VarType declared]
+    (if-instance [^ConstExprent constant operand]
+      (when (identical? (.-typeFamily (.getConstType constant)) TypeFamily/INTEGER)
+        (.setConstType constant declared))
+      (when-instance [^FunctionExprent function operand]
+        (when (identical? (.getFuncType function) FunctionExprent$FunctionType/TERNARY)
+          (ConcatenationHelper/typeConstants (cast Exprent (.get (.getLstOperands function) 1))
+                                             declared)
+          (ConcatenationHelper/typeConstants (cast Exprent (.get (.getLstOperands function) 2))
+                                             declared)))))
 
   (method ^:private ^:static widensWithoutInstruction ^boolean [^VarType from ^VarType to]
     (if (and (and (and (some? from) (some? to)) (== (.-arrayDim from) 0)) (== (.-arrayDim to) 0))
@@ -382,7 +476,9 @@
               (let [param (aget (.-params md) 0)]
                 (switch (.-type param)
                   (CHAR BOOLEAN DOUBLE FLOAT INT LONG)
-                    (return (cast Exprent (.get (.getLstParameters iex) 0)))
+                    (return (ConcatenationHelper/declared
+                              (cast Exprent (.get (.getLstParameters iex) 0))
+                              param))
                   OBJECT
                     (when (.equals param VarType/VARTYPE_OBJECT)
                       (let [operand (cast Exprent (.get (.getLstParameters iex) 0))]
