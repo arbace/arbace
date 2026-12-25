@@ -837,8 +837,54 @@
     (cond
       (nil? t) form
       ;; cc's Builtin's own macros the printer writes as gcc's builtins (va-arg, offsetof, ...)
-      (re-find #"^__builtin_(va_arg|offsetof|types_compatible_p)\b" t) form
+      ;; (c-print-macros-1225: unless its member path holds a name no invocation spells, `__builtin_offsetof(struct s, h)` under
+      ;; `#define h u.h`, whose arguments' tokens took the invocation's place: then the invocation as written)
+      (and (re-find #"^__builtin_(va_arg|offsetof|types_compatible_p)\b" t) (not (:c/unprintable (meta form)))) form
       :else (addm form {:c/macro t}))))
+
+;; c-print-macros-1225: a member reached through an object-like macro whose expansion names members (musl's `#define sa_handler
+;; __sa_handler.sa_handler`, si_pid, st_atime; `#define h u.h`). The expansion is no node of the tree (`v.h` is `v.u.h`, the
+;; selection of u and then of h), so recovered leaves it expanded; the :lines print of the expansion, read again where the
+;; #define still stands, expands the name it ends with once more (`v.u.u.h`), a text that grows. The invocation is recorded as
+;; a literal's is (:c/amacro): on the selection the expansion ends with, :c/mmacro [K TEXT], its last K member names TEXT's
+;; expansion; on a designation (at ...), :c/dmacro {I [J TEXT]}, designators I to J TEXT's; the print writes TEXT for them
+
+(defn- selection? [n] (#{:PostfixExpressionSelect :PostfixExpressionPSelect} (cs n)))
+
+(defn- macro-run
+  "The invocation whose expansion is exactly the tokens of sequence numbers `lo` to `hi`, when one is unclaimed: its text, claimed."
+  [^long lo ^long hi]
+  (when-let [^HashMap groups (cx :groups)]
+    (let [gr (.get groups lo) ^HashSet claimed (cx :claimed)]
+      (when (and gr (= (long (:max gr)) hi) (not (.contains claimed lo)))
+        (.add claimed lo)
+        (:text gr)))))
+
+(defn- member-macro
+  "[K TEXT]: the last K member names of the selections ending at `n` (a Select or a PSelect) one invocation's expansion, TEXT's
+  (the first name's token the expansion's first, the last name's its last), or nil."
+  [n]
+  (let [hi (.-seq ^PTok (g n :Token2))]
+    (loop [x n k 1]
+      (if-let [t (macro-run (.-seq ^PTok (g x :Token2)) hi)]
+        [k t]
+        (when (selection? (g x :PostfixExpression)) (recur (g x :PostfixExpression) (inc k)))))))
+
+(defn- self-named?
+  "Whether the main file's member name `t` came from the expansion of a macro of its own name (painted: it stays a name): printed
+  as the expansion, read again where the #define stands, it would expand again."
+  [t]
+  (when-let [m (when (instance? PTok t) (.-m ^PTok t))]
+    (when-let [nt (:name m)] (= (.-src ^PTok t) (.-src ^Tok nt)))))
+
+(defn- member-mark
+  "The metadata of the selection or offsetof `n` ends: :c/mmacro (member-macro's), else :c/unprintable when its last name is
+  self-named? (an expansion the print cannot spell back: the :lines print refuses it by name, never a text that grows)."
+  [n]
+  (if-let [mm (member-macro n)]
+    {:c/mmacro mm}
+    (when (self-named? (g n :Token2))
+      {:c/unprintable (str "the member " (tsrc (g n :Token2)) " came from an expansion of its own name that no invocation spells")})))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Attributes (§5.6): a vector of C23 attributes and GNU specifiers (__attribute__ attr...)
@@ -1447,18 +1493,20 @@
   (when (and (= (cs inner) :CastExpressionCast) (= (cs (g inner :CastExpression)) :UnaryExpressionAddrof))
     (let [p0 (g (g inner :CastExpression) :CastExpression)
           p (when (= (cs p0) :PrimaryExpressionExpr) (g p0 :ExpressionList))]
-      (loop [x p path ()]
-        (case (cs x)
-          :PostfixExpressionSelect (recur (g x :PostfixExpression) (conj path (keyword (tsrc (g x :Token2)))))
-          :PostfixExpressionIndex (recur (g x :PostfixExpression) (conj path (expr (g x :ExpressionList))))
-          :PostfixExpressionPSelect
-          (let [root (g x :PostfixExpression)
-                cast (when (= (cs root) :PrimaryExpressionExpr) (g root :ExpressionList))]
-            (when (and (= (cs cast) :CastExpressionCast) (= "0" (tsrc (g (g cast :CastExpression) :Token))))
-              (let [t (type-name-form (g cast :TypeName))]
-                (when (and (seq? t) (= (first t) '*))
-                  (Lv (concat ['offsetof (second t) (keyword (tsrc (g x :Token2)))] path))))))
-          nil)))))
+      (when-let [r (loop [x p path ()]
+                    (case (cs x)
+                      :PostfixExpressionSelect (recur (g x :PostfixExpression) (conj path (keyword (tsrc (g x :Token2)))))
+                      :PostfixExpressionIndex (recur (g x :PostfixExpression) (conj path (expr (g x :ExpressionList))))
+                      :PostfixExpressionPSelect
+                      (let [root (g x :PostfixExpression)
+                            cast (when (= (cs root) :PrimaryExpressionExpr) (g root :ExpressionList))]
+                        (when (and (= (cs cast) :CastExpressionCast) (= "0" (tsrc (g (g cast :CastExpression) :Token))))
+                          (let [t (type-name-form (g cast :TypeName))]
+                            (when (and (seq? t) (= (first t) '*))
+                              (Lv (concat ['offsetof (second t) (keyword (tsrc (g x :Token2)))] path))))))
+                      nil))]
+        ;; c-print-macros-1225: the path's last names one invocation's expansion (`__builtin_offsetof(struct stat, st_atime)`)
+        (addm r (when (selection? p) (member-mark p)))))))
 
 (defn- types-compatible-pattern [callee args]
   (when (and (= "__ccgo__types_compatible_p" (tsrc (g callee :Token))) (= 2 (count args))
@@ -1559,13 +1607,14 @@
                           (if (and (symbol? (value f)) (reserved-heads (value f)) (not (instance? Lit f)))
                             (Lv (list* 'c/call f as))
                             (Lv (cons f as))))))
-                  :PostfixExpressionSelect (L (sym (str ".-" (tsrc (g n :Token2)))) (expr (g n :PostfixExpression)))
+                  :PostfixExpressionSelect (addm (L (sym (str ".-" (tsrc (g n :Token2)))) (expr (g n :PostfixExpression))) (member-mark n))
                   :PostfixExpressionPSelect
                   (let [inner (expr (g n :PostfixExpression))
                         m (sym (tsrc (g n :Token2)))]
-                    (if (and (seq? inner) (= (first inner) '->) (empty? (dissoc (meta inner) :line)))
-                      (Lv (concat inner [m]))
-                      (L '-> inner m)))
+                    (addm (if (and (seq? inner) (= (first inner) '->) (empty? (dissoc (meta inner) :line)))
+                            (Lv (concat inner [m]))
+                            (L '-> inner m))
+                          (member-mark n)))
                   :PostfixExpressionInc (L 'inc! (expr (g n :PostfixExpression)))
                   :PostfixExpressionDec (L 'dec! (expr (g n :PostfixExpression)))
                   :PostfixExpressionComplit
@@ -1620,6 +1669,26 @@
               :DesignatorField2 (keyword (tsrc (g d :Token))))))
         (chain dl :DesignatorList)))
 
+(defn- designator-marks
+  "c-print-macros-1225: a designation's metadata (designators' :c/dmacro {I [J TEXT]}, the designators I to J the member names an
+  invocation's expansion made, `.h` that is `.u.h`; else :c/unprintable for a member name self-named?), nil for none."
+  [dl]
+  (let [ds (vec (map #(g % :Designator) (chain dl :DesignatorList)))
+        field (fn [i] (let [d (ds i)] (when (= (cs d) :DesignatorField) (g d :Token2))))
+        n (count ds)]
+    (loop [i 0 dm {} bad nil]
+      (if (< i n)
+        (if-let [t (field i)]
+          (if-let [[j text] (loop [j i]
+                              (when (< j n)
+                                (when-let [tj (field j)]
+                                  (if-let [s (macro-run (.-seq ^PTok t) (.-seq ^PTok tj))] [j s] (recur (inc j))))))]
+            (recur (inc (long j)) (assoc dm i [j text]) bad)
+            (recur (inc i) dm (or bad (when (self-named? t)
+                                        (str "the member " (tsrc t) " came from an expansion of its own name that no invocation spells")))))
+          (recur (inc i) dm bad))
+        (cond-> nil (seq dm) (assoc :c/dmacro dm) bad (assoc :c/unprintable bad))))))
+
 (declare initializer placed-at directive-lines straddles?)
 
 ;; CS329 (a): the directives inside an initializer list or an enumerator list (quickjs's `#define DEF(id, size) { #id, size },`
@@ -1665,7 +1734,14 @@
                                     (concat (map #(g % :Token) ls) [trail]))))
             comma-in? (fn [^long lo ^long hi] (boolean (some #(and (<= lo (long %)) (< (long %) hi)) commas)))
             out (ArrayList.)
-            n (count ls)]
+            n (count ls)
+            ;; c-print-macros-1225: the comma after element i-1 (link i's, the trailing one after the last) when an invocation
+            ;; whose expansion made that element made it too (an x-macro's `X(n) n,`): its place is the invocation's, inside the
+            ;; element's extent and before a directive that follows, where comma-in? does not look
+            sep-in? (fn [^long i ^long lo ^long hi]
+                      (let [s (if (< i n) (g (nth ls i) :Token) trail)]
+                        (boolean (when (and (instance? PTok s) (main-tok? s))
+                                   (let [po (.-po ^PTok s)] (and (<= lo po) (< po hi)))))))]
         (loop [i 0 prev nil prev-end -1 last-dir -1]
           (let [ds (placed-at owner i)
                 [prev prev-end last-dir]
@@ -1673,7 +1749,7 @@
                           (let [off (long off)]
                             (when (>= (long last-dir) 0)
                               (when (comma-in? prev-end off) (.set out (int last-dir) (vary-meta (.get out (int last-dir)) assoc :c/comma-after true))))
-                            (.add out (if (and (= prev :el) (comma-in? prev-end off)) (vary-meta df assoc :c/comma-before true) df))
+                            (.add out (if (and (= prev :el) (or (comma-in? prev-end off) (sep-in? i 0 prev-end))) (vary-meta df assoc :c/comma-before true) df))
                             [:dir off (dec (.size out))]))
                         [prev prev-end last-dir] ds)]
             (if (< i n)
@@ -1698,10 +1774,11 @@
                   (fn [l]
                     (let [v (initializer (g l :Initializer))]
                       (if-let [dn (g l :Designation)]
-                        (let [ds (designators (g dn :DesignatorList))]
-                          (if (and (= 1 (count ds)) (keyword? (first ds)))
+                        (let [ds (designators (g dn :DesignatorList))
+                              dm (designator-marks (g dn :DesignatorList))]
+                          (if (and (= 1 (count ds)) (keyword? (first ds)) (nil? dm))
                             [(first ds) v]
-                            [(Lv (cons 'at ds)) v]))
+                            [(addm (Lv (cons 'at ds)) dm) v]))
                         [v])))))
 
 (defn initializer [n]
