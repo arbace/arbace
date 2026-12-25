@@ -714,6 +714,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (!= (bit-and a3 (bit-not (conv uint64 0xf))) 0)
             (return (- eINVAL)))
 
+          (when (.Pinned m a1 n)
+            (return (- eOPNOTSUPP)))
+
           (let [upto n
                 ^error err nil]
             (when (!= (bit-and a3 2) 0)
@@ -730,6 +733,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (when (or (!= (% a1 PageSize) 0) (== a2 0) (> a1 (.TaskSize m)) (> a2 (- (.TaskSize m) a1))) ; past the address space nothing is unmapped
           (return (- eINVAL)))
 
+        (when (.Pinned m a1 (pageUp a2))
+          (return (- eOPNOTSUPP)))
         (.Unmap m a1 (pageUp a2))
         (return 0))
       (case [12] ; brk
@@ -2987,7 +2992,7 @@ not). n past RLIMIT_NOFILE is EINVAL, n Linux's unsigned int (crt-calls-1225: it
 
 
 (go/method MapRoom "MapRoom is do_mmap's answer to a length and a fixed place before the kind is looked at: EINVAL for 0, ENOMEM past the address space,
-EINVAL inside a page, EEXIST for MAP_FIXED_NOREPLACE where something is mapped; 0 else.
+EINVAL inside a page, EEXIST for MAP_FIXED_NOREPLACE where something is mapped, EOPNOTSUPP for MAP_FIXED over Go's bytes (Mem.Pinned); 0 else.
 " ^int64 [^{:tag (* Sys)} s ^uint64 addr ^uint64 length ^uint64 flags]
   (when (== length 0)
     (return (- eINVAL)))
@@ -2999,7 +3004,9 @@ EINVAL inside a page, EEXIST for MAP_FIXED_NOREPLACE where something is mapped; 
     (when (!= (% addr PageSize) 0)
       (return (- eINVAL)))
     (when (and (!= (bit-and flags 0x100000) 0) (.overlaps (.-M s) addr (pageUp length)))
-      (return (- eEXIST))))
+      (return (- eEXIST)))
+    (when (.Pinned (.-M s) addr (pageUp length)) ; what is mapped there would go, and Go uses it (crt-pin-1225)
+      (return (- eOPNOTSUPP))))
   0)
 
 (go/method mmapFile "mmapFile is mmap of the file open as fd (queue 550: SQLite's WAL index, its -shm file mapped MAP_SHARED), as Linux
@@ -3070,7 +3077,8 @@ shared mapping of a descriptor open for reading and writing.
           (.Unmap (.-M s) (conv uint64 a) size)
           (return (eno err)))
 
-        (set! (.-Name (.find (.-M s) (conv uint64 a) 1)) "copy") ; no anonymous mapping for madvise (advise)
+        ;; no anonymous mapping for madvise (advise): these pages alone, whatever Join put them beside (crt-pin-1225)
+        (.rename (.-M s) (.find (.-M s) (conv uint64 a) 1) (conv uint64 a) (+ (conv uint64 a) size) "copy")
         (.protect s (conv uint64 a) size prot)
         a))))
 
@@ -3120,6 +3128,9 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
     (return (- eFAULT)))
   (when (== oldsz 0) ; an old length of 0 (a shared mapping's, which crt has not) EINVAL after the lookup (crt-dirfd-1225: before it)
     (return (- eINVAL)))
+
+  (when (.Pinned (.-M s) old oldsz)
+    (return (- eOPNOTSUPP)))
 
   (when (<= newsz oldsz)
     (when (< newsz oldsz)

@@ -6015,14 +6015,30 @@
                 {:params ps :types tys :names nms :va false})
               :else (perr p "a parameter list")))))))))
 
+(declare dependent-arg?)
+(defn- few-heads?
+  "cpp-partial-back-1225: whether the class defined by the name `qn` under `depth` template-heads has too few of them, [temp.mem]/1 with
+  [temp.expl.spec]/16: one for each class template its qualifier names by a template-id, a member of an explicit specialization's class
+  excepted, and one for itself when it is a template. A closed template-id is counted only when the file has no explicit
+  specialization of its template, whose member the class may be."
+  [^P p qn depth]
+  (let [parts (:parts qn) lp (peek parts)]
+    (loop [ps (butlast parts) e nil top true n 0]
+      (if-let [part (first ps)]
+        (let [e (if top (lookup (scope p) (:s part)) (when (map? e) (find-member e (:s part))))
+              one? (and (:args part)
+                        (or (some #(dependent-arg? p %) (:args part))
+                            (and (map? e) (:tmpl e) (:class e) (not (:tparam e)) (not (class-specialized? p (:s part))))))]
+          (recur (next ps) e false (if one? (inc n) n)))
+        (let [m (when (map? e) (find-member e (:s lp)))]
+          (< (long depth) (if (or (:args lp) (and (map? m) (:tmpl m) (:class m) (not (:tparam m)) (not (:inj m)) (not (:inj-full m)))) (inc n) n)))))))
+
 (defn declare-params!
   ([^P p names] (declare-params! p names nil))
   ([^P p names types] (doseq [[nm t] (map vector names (concat types (repeat nil))) :when nm] (sc/declare! (scope p) (cond-> {:k :var :name nm} t (assoc :ty t))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Classes (clang's ParseClassSpecifier, ParseCXXMemberSpecification)
-
-(declare dependent-arg?)
 
 (defn- parse-bases
   "A base-clause after its :, the class scope `cs` given the bases' scopes: the :bases entries; each base's name (its
@@ -6463,6 +6479,11 @@
                   (when-let [te (get (sc/names-of (:scope qent)) nm)]
                     (when (and (:class te) (:tmpl te) (not (:tparam te)) (not (:inj te)) (not (:inj-full te)))
                       (soft-diag! p (long (:i lp)) (str "template argument required for '" kw " " (name-str p qn) "'")))))
+              ;; (cpp-partial-back-1225: GCC's "too few template-parameter-lists", at the name; template/partial-specialization2.C, whose
+              ;; `template <class T> struct A<T*>::B<T*> { };` had been a syntax error until the parser read it)
+              _ (when (and hdr qn (> (count (:parts qn)) 1) (some :args (butlast (:parts qn))) (= ctx :top) (not (:g qn)) (not (skim? p))
+                           (not (:friend ds)) (main-tok? p (long (:i lp))) (few-heads? p qn (or (:depth hdr) 1)))
+                  (soft-diag! p (long (:i lp)) "too few template-parameter-lists"))
               ;; (round 54, sixth pass: [temp.expl.spec]/1, an explicit specialization's class-head-name is a simple-template-id:
               ;; `template<> struct X { };` of a class template X is GCC's "template specifiers not specified in declaration
               ;; of 'X'", at the name)
@@ -6944,23 +6965,23 @@
                                                   (.get byargs (mapv #(arg-str p %) (:args part)))))))))))
                    (range (count ps))))))
 
-(declare dependent-arg?)
-
 (defn- outer-tparam-names
   "cpp-checker-share-1224 (A25, the checker's [temp.local]/6): the names of the template parameters of the headers a qualified
   declarator-id's qualifier takes (qtmpl-count), which wrap-template leaves out of the tree, less those a member of the class it names
   hides ([temp.local]/7): what the definition's parameters and block declarations may not declare again. (cpp-param-shadow-1224: no
   more headers than the qualifier has template-ids of dependent arguments: a friend's `template <class T> friend bool M<int>::ok(T);`
-  names a member of a specialization, its header ok's own, not one of M's.)"
-  [^P p qn]
+  names a member of a specialization, its header ok's own, not one of M's.) (cpp-partial-back-1225: and of a friend's headers never the
+  innermost, which the tree keeps whatever it is for: `template <class U> friend void A<U>::g();`, whose U had shadowed itself.)"
+  [^P p qn friend?]
   (let [k (min (long (qtmpl-count p qn))
                (long (count (filter (fn [part] (some #(dependent-arg? p %) (:args part))) (butlast (:parts qn))))))]
     (when (and (pos? k) *full-headers* (not (skim? p)))
       (let [cs (:scope (:q qn))
             tss (loop [s (scope p) out ()] (cond (or (nil? s) (= :ns (sc/kind-of s))) out
                                                  (= :tparams (sc/kind-of s)) (recur (sc/parent-of s) (conj out s))
+                                                 (and friend? (seq out) (= :class (sc/kind-of s))) out
                                                  :else (recur (sc/parent-of s) out)))]
-        (vec (for [s (take k tss) [nm e] (sc/names-of s)
+        (vec (for [s (take k (if friend? (butlast tss) tss)) [nm e] (sc/names-of s)
                    :when (and (:tparam e) (not (sc/member-of-class? cs nm)))]
                nm))))))
 
@@ -8601,7 +8622,7 @@
                   n (node p kind (:b ds) e
                           (cond-> (with-outer-tparams {:name (fn-name p lp ctor guide) :loc (loc p ni) :type {:qualType fqt}
                                    :inner (vec (concat (:params fs) inits (when body [body]) (:attrs ds) (:attrs d) (remove #(type-attr-ignored? p %) (:attrs (:m fs))) as1 virts as2))
-                                   :_qtmpl (qtmpl-count p qn)} (outer-tparam-names p qn))
+                                   :_qtmpl (qtmpl-count p qn)} (outer-tparam-names p qn (:friend ds)))
                             (> (count (:parts qn)) 1) (qualified-marks p qn)
                             (#{"static" "extern"} (:storage ds)) (assoc :storageClass (:storage ds))
                             (:inline ds) (assoc :inline true)

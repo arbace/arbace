@@ -209,14 +209,20 @@ the rows' `:cross`, the classes `test/asm/divergences-cross.edn`, the controls `
   symbol that is `.globl` or `.weak`, used and then assigned again is refused by name: gas refuses it, llvm-mc writes its name twice.
 - **Real numbers**: `.float`, `.single`, `.double` (decimal, `0x1.8p3`, `inf`, `nan`; a half rounded to even, where gas 2.45.1 is one off at
   some) and `.octa`. `0x10` and `0b11` without an exponent are refused, as llvm-mc does; gas reads them as decimal and says nothing.
-- **`.uleb128` and `.sleb128`** of constants and of the distance of two labels of one section, the size found by the layout.
+- **`.uleb128` and `.sleb128`** of constants and of the distance of two labels of one section, the size found by the layout; a layout whose
+  sizes chase each other (`a: .fill 4-(b-a); b:`) is refused by name, as gas does. `.sleb128 0xffffffffffffffff` is -1, one byte, as
+  llvm-mc has it; gas writes ten.
 - **`.subsection N`, `.text N`** for amd64 and arm64 (RVS76). **`.org`, `.skip`, `.rept`, `.if`** of a distance known before the layout.
 - **Macros**: `.altmacro` (`local`, `<...>`, `%expr`, `&name`), `.exitm`, `.print`, `.warning`, `.error`, `.err`. Under `.altmacro` `"&a"` in a
-  string and `local` on its own line are gas's, which llvm-mc has not.
+  string and `local` on its own line are gas's, which llvm-mc has not. Blanks beside an operator are dropped (`m 1 + 2` gives 1+2); `m 5 -2` is two
+  arguments, as in gas; llvm-mc takes 5-2.
+- **`. = . + 3`** moves the place as `.org` does.
+- In Intel's syntax a symbol set to a distance not known yet (`.set len, end - msg` before both labels) is memory in `mov eax, len`, read
+  at the value, as llvm-mc has it; gas takes the constant.
 
 Refused by name, as llvm-mc refuses them: gas's own `.struct`, `.tfloat`, `.string16`, the character without a closing quote (`$'-`),
-`\e` in a string, `&a` in an ordinary macro, a macro called in another case than it was defined; in Intel's syntax `[QWORD PTR x]` and
-`OFFSET (a-b)/4`. An Intel jump or call through an immediate with a size (`jmp QWORD PTR 5`) is refused; elsewhere the size before a
+`\e` in a string, `&a` in an ordinary macro, a macro called in another case than it was defined; in Intel's syntax `[QWORD PTR x]`,
+`OFFSET (a-b)/4` and a symbol set to a register (`.set r, rbx`, which gas takes). An Intel jump or call through an immediate with a size (`jmp QWORD PTR 5`) is refused; elsewhere the size before a
 constant says nothing (`mov eax, DWORD PTR 5`), as llvm-mc has it. In arm64's assembler a symbol assigned a constant and named as a
 condition or a barrier (`.set eq, 5`) is refused where it stands as one; llvm-mc takes the condition.
 

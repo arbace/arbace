@@ -1,0 +1,43 @@
+;; newer parts: Gatherers, ScopedValue, StackWalker, HttpClient, records and the rest
+(ns cdiff.j39 (:require [cdiff.rt :as rt] [arbace.string :as str])
+  (:import java.lang.ScopedValue java.util.stream.Gatherers java.util.stream.Stream java.util.stream.Collectors java.util.function.Function java.util.function.BiFunction java.util.function.Supplier java.net.http.HttpRequest java.net.http.HttpClient java.util.concurrent.SubmissionPublisher java.sql.Timestamp java.util.jar.Manifest java.util.jar.JarFile java.util.jar.Attributes java.lang.management.ManagementFactory java.lang.foreign.Arena java.lang.foreign.ValueLayout))
+(defn sh "Value x as text: a Java object by its class and its toString, a Java collection by its elements in order." [x]
+  (cond
+    (nil? x) "nil"
+    (or (string? x) (number? x) (char? x) (class? x) (boolean? x) (keyword? x) (symbol? x) (instance? Throwable x)) (rt/canon x)
+    (instance? java.util.Map$Entry x) (str "<" (sh (key x)) " " (sh (val x)) ">")
+    (record? x) (rt/canon x)
+    (map? x) (str "{" (apply str (interpose ", " (sort (map (fn [e] (str (sh (key e)) " " (sh (val e)))) x)))) "}")
+    (set? x) (str "#{" (apply str (interpose " " (sort (map sh x)))) "}")
+    (vector? x) (str "[" (apply str (interpose " " (map sh x))) "]")
+    (sequential? x) (str "(" (apply str (interpose " " (map sh x))) ")")
+    (instance? java.util.Map x) (str (.getSimpleName (class x)) "{" (apply str (interpose ", " (map sh (seq (.entrySet ^java.util.Map x))))) "}")
+    (instance? java.util.Collection x) (str (.getSimpleName (class x)) "[" (apply str (interpose " " (map sh (seq x)))) "]")
+    (.isArray (class x)) (str (.getSimpleName (class x)) "<" (apply str (interpose " " (map sh (seq x)))) ">")
+    (fn? x) "fn"
+    :else (let [s (str x)] (str (.getSimpleName (class x)) ":" (if (.contains s (str "@" (Integer/toHexString (System/identityHashCode x)))) "" s)))))
+(defn obs [k f] (println k (let [o (java.io.StringWriter.) v (binding [*out* o] (try (sh (f)) (catch Throwable e (rt/fault e))))] (if (= "" (str o)) v (str v " out " (pr-str (str o)))))))
+(defn s [& xs] (.stream ^java.util.Collection (vec xs)))
+(defn vs [s] (vec (.toArray ^Stream s)))
+(defn- g0 []
+  (obs 0 (fn [] (vs (.gather (s 1 2 3 4 5) (Gatherers/windowFixed 2)))))
+  (obs 1 (fn [] (vs (.gather (s 1 2 3 4) (Gatherers/windowSliding 2)))))
+  (obs 2 (fn [] (vs (.gather (s 1 2 3) (Gatherers/scan (reify Supplier (get [_] 0)) (reify BiFunction (apply [_ a b] (+ a b))))))))
+  (obs 3 (fn [] (vs (.gather (s 1 2 3) (Gatherers/fold (reify Supplier (get [_] 0)) (reify BiFunction (apply [_ a b] (+ a b))))))))
+  (obs 4 (fn [] (vs (.gather (s 1 2 3) (Gatherers/mapConcurrent 2 (reify Function (apply [_ a] (* a 2))))))))
+  (obs 5 (fn [] (Gatherers/windowFixed 0)))
+  (obs 6 (fn [] (let [v (ScopedValue/newInstance) r (atom nil)] (.run (ScopedValue/where v 5) (fn [] (reset! r (.get v)))) [@r (.isBound v)])))
+  (obs 7 (fn [] (.get (ScopedValue/newInstance))))
+  (obs 8 (fn [] (string? (.getMethodName (.get (.walk (StackWalker/getInstance) (reify Function (apply [_ s] (.findFirst s)))))))))
+  (obs 9 (fn [] (str (.uri (.build (HttpRequest/newBuilder (java.net.URI. "http://h/a")))))))
+  (obs 10 (fn [] (HttpRequest/newBuilder (java.net.URI. "a"))))
+  (obs 11 (fn [] (.method (.build (HttpRequest/newBuilder (java.net.URI. "http://h/a")))))))
+(defn- g1 []
+  (obs 12 (fn [] (str (Timestamp. 0))))
+  (obs 13 (fn [] (Timestamp/valueOf "2024-01-01 10:00:00.5")))
+  (obs 14 (fn [] (eval '(.getAttribute (.getDocumentElement (.parse (.newDocumentBuilder (javax.xml.parsers.DocumentBuilderFactory/newInstance)) (java.io.ByteArrayInputStream. (.getBytes "<a b='c'><d/></a>")))) "b"))))
+  (obs 15 (fn [] (let [m (Manifest. (java.io.ByteArrayInputStream. (.getBytes "Manifest-Version: 1.0\nMain-Class: x.Y\n\n")))] (.getValue (.getMainAttributes m) "Main-Class"))))
+  (obs 16 (fn [] (pos? (.getUptime (ManagementFactory/getRuntimeMXBean)))))
+  (obs 17 (fn [] (with-open [a (Arena/ofConfined)] (.byteSize (.allocate a 16)))))
+  (obs 18 (fn [] (.getName (.getModule Timestamp)))))
+(defn -main [] (g0) (g1))

@@ -1117,8 +1117,8 @@ Read and printed (the whole language but named-module interfaces, CP1) and not e
 ### 15.1 Answered wrongly in compiled C++, without a word
 
 **The checker's part in a build** (cpp-checker-road-1224). The code generator does not make every diagnosis: of 24 small wrong programs (g++ 15.2
-refuses all) it built 16 without a word. Before it generates, a build now asks Arbace's checker (`arbace.repr.cpp.diag`), over the same
-parse, for the diagnoses of one list, `road-diagnoses`, and an error among them refuses the program, class `:checker`, with its place:
+refuses all) it built 16 without a word. With `CPP_GEN_CHECK=1` a build asks Arbace's checker (`arbace.repr.cpp.diag`) before it
+generates, over the same parse, for the diagnoses of one list, `road-diagnoses`, and an error among them refuses the program, class `:checker`, with its place:
 a private or protected member or destructor, an explicit constructor in copy-initialization, a final base, `override` and `final` that do
 not hold, an overrider's other return type, a const or reference member left without an initializer, functions that differ in their return
 type alone, a default argument given twice, a static assertion that fails.
@@ -1128,15 +1128,17 @@ programs measured; the others, "cannot convert", "call is ambiguous", an abstrac
 `bin/repr-cpp check`'s alone, and a program wrong in that way alone may still be built. That whole check refuses 8 of the 136 oldest samples
 without a header (37 of 139 on main `feb96a3116`); the build's list refused none of 214 without a header and of 421 with
 headers or a silent row, once the three it had were cured (2026-12-25).
-A build runs the semantic analysis and the two tree checks its list needs, not the 130 others. The check is on by default, for every verb
-that generates: programs, the corpora and the runtime's own units (the user, 2026-12-24). A false refusal is therefore a build that fails.
-It is a second semantic analysis: 31 % more processor time over four programs with large headers, the sources interpreted on stage 0
+It runs the semantic analysis and the two tree checks its list needs, not the 130 others. **The check is off by default** (the user, 2026-12-25; for
+one day it had been on), for every verb that generates: programs, the corpora and the runtime's own units. `CPP_GEN_CHECK=1` turns it on for any of them, and
+`bin/cppi codegen --check` is the same. Without it a wrong program may be built without a message; what the reader and the code generator refuse
+themselves, by name, they refuse either way. The cost, which was in the question: it is a second semantic analysis, 31 % more processor time over four programs with large headers, the sources interpreted on stage 0
 (15algorithm 331 s to 472 s, 17memory 637 to 694, 21map 537 to 751, hdr-functional 230 to 354), the same code byte for byte; the file is read
 once for both. That was before a build stopped asking for the undeclared and the ambiguous names, which it refuses no program for
 (`sema/*cx-lookup-diags*`), and before the covariant check left the headers alone where the main file derives from no class; the four
 then took, on a busier host, 368 s to 483 s, 468 to 591, 423 to 589 and 167 to 204: from 22 % to 39 % by program, together 31 % again.
-`CPP_GEN_CHECK=0` (`bin/cppi codegen --no-check`) leaves the checker out; the output then says `NOT CHECKED` for each file. Held by
-`test/cpp/selftest/road-check.sh`. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
+The checks that judge refusals ask for the checker by that name, whatever the default: `test/cpp/selftest/road-check.sh`, which holds the
+list and the default itself, `silent-defaults.sh` (through `lib.bash`'s `cpp_gen`) and `bin/cppi codegen-gen`, whose right samples hold the checker to
+no false refusal. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
 The checker does not judge everything: where it gives up on a place of the program's own file, or refuses the file whole, the build goes on
 and says so in one line, `NOT ALL CHECKED`, with the count, the first place and the reason (40 of 184 samples without a header have such a
 place). Where the checker itself fails, the build fails too, and the message says that it was the checker, not the program, and names the
