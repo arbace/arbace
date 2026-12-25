@@ -2193,3 +2193,32 @@ application loader, the one that defines the program's classes. JVS24 (a) had `a
   `vet` 0 refused, j2g's analysis 0 failures and 0 stubs. The runner on the window's build `daebbff0` (its fallback, no such
   method there): jls/Lambdas passes and ModuleLayers runs.
   The combined build proves ModuleLayers, t03295, compiler/c1/TestClassConstantPatching and the jvmi corpora.
+
+## As built: ordinary programs decompiled, patches 0047-0049 (2026-12-25, branch `class-ordinary-1225`)
+
+91 ordinary Java programs (java 26's output their answer), compiled by javac 26, their classes decompiled, the printed Java compiled
+again and run, by the stand-in of the series on the JDK's JVM. Until now the decompiler was judged by whether the same code comes
+back on the JDK's own classes, which hold few of these shapes. On the series 0001-0046, classes with `-g`: 73 right, 17 refused by
+javac, 1 compiling and printing something else; with `-g:none`: 63 right, 28 refused. Every class file written back is the same bytes
+(1,296 of 1,296, and as many through the symbolic forms).
+
+The programs that compile and answer something else come first. Probes around the one found made them these:
+- `b[i]++` as a value on a byte, short or char array: the element was read after the step (patch 0047).
+- `"" + (double)n`, `(float)`, and the same after `+=`: the cast lost (0048).
+- `"" + (t ? 'a' : 'b')`: printed as 97 (0048). `"" + (t ? (int)c : 1)`: printed as a char (0048).
+- `assert t : 'c'`: the error's message 99 (0048).
+- One refused by javac, found beside them: a lambda whose only statement is an `assert`, its braces left out (0049).
+
+Beside them, probed and right with `-g` and with `-XDstringConcat=inline`: compound assignment and steps of fields, elements, locals
+and boxes as values; casts before an overload (`print((int)c)`, `List.remove((Object)i)`, `String.valueOf((char)x)`, `(float)d`
+beside a double's), division under a cast, narrowed values compared; chars in conditionals, switch expressions and `append`; strings of
+equal hash in a switch; `finally` over returns.
+
+**Open, without a local variable table** (javac's default flags, and `-g:none`): the class file does not say a local's type, and a
+short whose value fits a byte is taken for a byte; `f(t ? a : b)` of two such locals may then choose `f(byte)` where the program
+chose `f(short)`. The call's descriptor says which; the cure belongs to a call's arguments and is not made.
+
+Repros, each with its control and each failing without its own patch: `NarrowElementStep`, `AssertDeclaredMessage`, `LambdaAssert`, and
+`RecipeDeclaredType` on the route's way. The 281 sources are their own decompilation; the text of seven JDK modules is unchanged by
+the three patches (java.compiler, jdk.internal.opt, jdk.jartool, jdk.jdeps, jdk.jlink, jdk.unsupported, jdk.zipfs: 411 files).
+All of this on the stand-in; the decompiler built by Arbace has not run this series.
