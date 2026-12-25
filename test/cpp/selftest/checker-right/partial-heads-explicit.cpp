@@ -1,0 +1,1 @@
+template <class T, int N> struct A { template <int M> struct B; }; template <class T, int N> template <int M> struct A<T, N>::B { }; template <> template <> struct A<int, 1>::B<2> { }; template <> template <int M> struct A<int, 2>::B { }; int main() { }

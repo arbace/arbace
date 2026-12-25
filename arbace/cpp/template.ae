@@ -5537,6 +5537,32 @@
              n))
         true))))
 
+;; cpp-partial-back-1225 (the checker): [temp.spec.partial.general]/9.2 with [temp.deduct.type]/14: a non-type argument that is a parameter of
+;; the specialization whose type names another one, named by no argument, `template <class T, class U, U v> struct Y<T, v>` of `template <class T,
+;; typename T::foo V> struct Y`: since C++17 the type is deduced from the value, but it is the type of no parameter of the primary template except
+;; a placeholder's. GCC's pedwarn "partial specialization ... is not more specialized than", an error under -pedantic-errors;
+;; template/partial5.C. (Before C++17 the parameter is not deducible, cx-partial-undeducible!.)
+(defn- cx-partial-value-type!
+  [t forms params n]
+  (when-let [h (when (and (sema/checking?) sema/*pedantic-errors* (>= (long sema/*cxx-year*) 17) (not (sema/header-node? n))) sema/*on-refusal*)]
+    (let [tps (vec (:params t)) forms (vec forms)
+          words (fn [x] (set (re-seq #"[A-Za-z_][A-Za-z_0-9]*" (str x))))
+          pack? (fn [f] (and (seq? f) (= 'pack-expand (first f))))
+          nm (fn [f] (cond (symbol? f) (str f) (and (pack? f) (symbol? (second f))) (str (second f))))
+          named (reduce into #{} (map (comp words pr-str) forms))
+          free (set (remove named (keep #(when (= :type (:kind %)) (not-empty (str (:name %)))) params)))
+          bad (when (and (seq tps) (seq free) (not-any? pack? (butlast forms)))
+                (some (fn [[i f]]
+                        (let [q (get tps i (when (:pack (peek tps)) (peek tps)))
+                              v (when-let [s (nm f)] (first (filter #(and (= :value (:kind %)) (= s (str (:name %)))) params)))]
+                          (and q v (= :value (:kind q)) (not (some #{"auto"} (words (:qt q)))) (some free (words (:qt v))))))
+                      (map-indexed vector forms)))]
+      (when bad
+        (let [at (let [l (:loc n) l (if (:expansionLoc l) (:expansionLoc l) l)] (if (:offset l) {:range {:begin l}} n))]
+          (h (ex-info (str "codegen: partial specialization of '" (:name t) "' is not more specialized than primary template")
+                      {:codegen/refused :template :cx/node at}) n))
+        true))))
+
 (declare partial-match)
 
 (defn- cx-partial-after-instantiation!
@@ -10120,7 +10146,7 @@
           forms (var-text-args n)
           ;; (cpp-indep3: a variable template's partial specialization whose arguments name a parameter nowhere is as a class
           ;; template's, [temp.spec.partial.match]/3: cpp1y/var-templ32.C's `template<typename T> bool V1<int>`, var-templ35.C)
-          _ (when (sema/checking?) (cx-partial-undeducible! t {:params params :forms forms} n))
+          _ (when (sema/checking?) (or (cx-partial-undeducible! t {:params params :forms forms} n) (cx-partial-value-type! t forms params n)))
           args (resolve-args ss t forms true)
           pt {:id pid :params params :args args :node n :constraint (:requiresClause n) :scope (:scope t) :forms forms :tmpl t}]
       ;; (cpp-def3, the checker: a variable template's partial specialization judged as a class template's, [temp.spec.partial]:
@@ -10255,7 +10281,7 @@
         (let [bad (and (not same) (cx-partial-pack-checks! t (:forms pt) n))]
         (when-not (or same bad) (identity-partial-check! t pt n) (cx-partial-nontype-involves! t (:forms pt) params n)
                        (cx-partial-nontype-type-dependent! t (:forms pt) params n)
-                       (cx-partial-after-instantiation! t pt n))
+                       (cx-partial-value-type! t (:forms pt) params n) (cx-partial-after-instantiation! t pt n))
         (let [pt (if (and (not same) (not bad) (cx-partial-undeducible! t pt n)) (assoc pt :node (dissoc n :completeDefinition) :cx-undeducible true) pt)]
         (cond
           (= :drop bad) nil
