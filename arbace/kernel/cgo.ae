@@ -2095,7 +2095,10 @@
                  (let [ms (:members (or (rec-of (chk/unq t)) (machine! "an arrow's step through no struct")))]
                    (or (some #(when (= nm (:name %)) %) ms)
                        (some (fn [m] (when (and (nil? (:name m)) (#{:struct :union} (:k (chk/unq (:t m)))))
-                                       (when-let [x (member (:t m) nm)] (update x :off + (:off m))))) ms))))
+                                       (when-let [x (member (:t m) nm)]
+                                         ;; one after a member of variable size as the checker's: its :off alone is over the array,
+                                         ;; a stray pointer read (c-vla-anon-2-1225)
+                                         (cond-> (update x :off + (:off m)) (:voff m) (assoc :voff true))))) ms))))
         steps (butlast names)]
     (when (empty? names) (machine! "an arrow of no member"))
     (reduce (fn [v nm]
@@ -3161,7 +3164,7 @@
                            (reduce
                              (fn [[offs vds end] [m tf]]
                                (when (and (:bits m) (:voff m)) (machine! "a bit-field after a member of variable size"))
-                               (let [d (if (:bits m) {:size 0} (go tf (:t m) (str tag "_" (:name m))))
+                               (let [d (if (:bits m) {:size (if union? (quot (+ (long (:bits m)) 7) 8) 0)} (go tf (:t m) (str tag "_" (:name m))))
                                      al (let [b (if (or (:packed r) (:mpacked m)) 1 (calign (:t m))) a (max b (long (or (:align m) 1)))]
                                           (if (:max-align r) (min a (long (:max-align r))) a))
                                      off (cond union? 0
@@ -3665,6 +3668,8 @@
       unit.declare (nested-declare op)
       type.tag (type-defs op)
       (unit.directive type.layout) []
+      ;; a static_assert and an attribute declaration (`[[fallthrough]];`) state nothing at run time (c2r-vla-params-1225). Fault: body-said
+      (unit.static-assert core.hint) (if (fault? "body-said") (machine! "a statement " nm) [])
       ;; a block's typedef names a type (queue 863); a variably modified one's sizes are evaluated where it stands (6.7.9p3)
       type.typedef (if (vm-type? (get-in (:c.sub a) [[1] :t])) (machine! "a block's typedef of a variable type") [])
       ;; what cstruct leaves as C's form (§11.2's core.form): __label__'s declaration emits nothing (queue 863, CR4b-Q28 (a)),

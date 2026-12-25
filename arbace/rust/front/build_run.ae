@@ -630,6 +630,17 @@
                                       (cond (nil? lf) (if (zero? (offset v)) {:bytes bs :align 1} (no "a read within an allocation without a layout" o))
                                             (or (not (integer? (:size lf))) (> (long (:size lf)) (count bs))) (no "a read past the allocation" o)
                                             :else {:bytes (subvec bs 0 (:size lf)) :align (:align lf) :ty pt}))
+                                  ;; c2r-vla-params-1225: and of a borrowed local whose value holds addresses itself (`let x: *mut u8 = f as *mut
+                                  ;; u8; *(&raw const x as *const Option<fn(i32)>)`): its bytes and its relocations, read whole
+                                  (and layout-of (seq? p) (= 3 (count p)) (= '(deref) (nth p 2))
+                                       (let [v (get @env (second p)) [[o0 a] :as rs] (:relocs v)]
+                                         (and (= 8 (count (:bytes v))) (= 1 (count rs)) (= 0 o0) (zero? (offset v)) (map? a) (vector? (:bytes a)) (seq (:relocs a)))))
+                                  (let [a (second (first (:relocs (get @env (second p)))))
+                                        tf (local-ty (second p)) r (when (seq? tf) (nth tf 2 nil))
+                                        pt (when (and (seq? r) (#{"ref" "ptr"} (name (first r)))) (second r))
+                                        lf (or (when pt (try (layout-of pt) (catch Throwable _ nil))) (no "a pointee without its layout" o))]
+                                    (when (not= (:size lf) (count (:bytes a))) (no "a read of a part of the pointee" o))
+                                    {:bytes (:bytes a) :align (:align lf) :relocs (:relocs a) :ty pt})
                                   ;; queue 600k: a field of that pointee (`(*_1).0`, Layout::size's `self.size` under
                                   ;; TableLayout::new::<T>, under hashbrown's `RawTable::<T, A>::TABLE_LAYOUT`): its bytes at the
                                   ;; field's offset in the pointee's layout, as CTFE reads the place
@@ -809,7 +820,8 @@
                        sym (or (when (and src *closure-fnptr*) (*closure-fnptr* src)) (no "a closure's reified pointer without its shim" rv))
                        fa (or (when *fn-alloc* (*fn-alloc* sym)) (no "a function's allocation outside a promoted" rv))]
                    {:ty tyf :align 8 :bytes (vec (repeat 8 0)) :relocs [[0 fa]]})
-               (if (= "PtrToPtr" (str (second rv)))
+               ;; (and c2r-vla-params-1225: a function pointer to a pointer, `f as *mut u8` in a static's initializer)
+               (if (#{"PtrToPtr" "FnPtrToPtr"} (str (second rv)))
                  ;; queue 600: a pointer to a pointer of another pointee (`m as *const _ as *mut ()`, repr_bitpacked's
                  ;; new_simple_message under io::const_error!): the same address, its provenance kept; a fat pointer to a thin
                  ;; one keeps its first word

@@ -97,6 +97,7 @@
         text (with-bindings {(requiring-resolve 'arbace.c.build/*numbers*) nums}
                ((requiring-resolve 'arbace.c.build/link-text) (into (vec frs) lfs) :libc-start true :prune prune :roots ["main" "_init" "__libc_start_main"]))
         [undef defd] (text-names text)
+        weak (into #{} (mapcat (comp :extern-weak meta)) frs)
         units (vec (for [[lib u] linked :when (:kind lib)] u))
         asked (into pr (mapcat (fn [[lib u]] (when (:kind lib) (:refs (get (:index lib) u))))) linked)
         nothing-defines (fn [names] (vec (concat ((requiring-resolve 'arbace.c.build/unresolved-fns) (filter names undef) defd #{})
@@ -106,7 +107,7 @@
       (binding [*out* *err*] (println (format "rtlib: %d units of the runtime, %d in all; fragments %.1f s, link %.1f s, %d bytes, %d functions" (count units) (count linked)
                                               (/ (- t1 t0) 1e9) (/ (- (System/nanoTime) t1) 1e9) (count text) (count defd)))))
     {:nodes text :units units
-     :undefined (nothing-defines pr) :open (vec (remove pr (nothing-defines asked)))
+     :undefined (vec (remove weak (nothing-defines pr))) :open (vec (remove pr (nothing-defines asked)))
      ;; (an absent function is the runtime's own, defined there, so c-name's flags true and false: its two flags came at
      ;; c2ecc70205, llvm-composed-1223, and this call of one argument threw for every program a runtime with absent functions links)
      :absent (vec (for [u units [kind nm :as a] (get (:absent rt) u)
@@ -132,7 +133,9 @@
           names (map frag-names frs)
           pd (reduce into #{} (map first names)) pr (reduce into #{} (map second names))
           fks (set (for [fr frs [key] (:fns fr) :when (string? key)] key))
-          left (vec (filter fks (unresolved ctx [pd pr] layer-defs)))
+          ;; (an extern_weak function nothing defines is null, no name to resolve: clang's _ZTH of a thread_local a C unit defines)
+          weak (into #{} (mapcat (comp :extern-weak meta)) frs)
+          left (vec (remove weak (filter fks (unresolved ctx [pd pr] layer-defs))))
           srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
           lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
           kind (when (seq left) (let [ks (set (map runtime-class left))] (cond (ks "rust") :rust (ks "cxx") :cxx)))

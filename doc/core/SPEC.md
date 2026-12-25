@@ -2276,6 +2276,13 @@ The constructs:
   invoke of a nounwind callee while the flag is set, an empty inline asm, and a throw whose raise is an external call.
 - **rets:** the dummy return of every result class (a struct, a small struct, an array, i128, i256, double, float, ptr,
   x86_fp80, i1, i16), each seen through a call site marked nounwind.
+- **A handler above each throw** (eh-search-fix-1225). Since eh-search-1224 a raise nothing takes returns, and `__cxa_throw` terminates,
+  as with libgcc's unwinder; four of the eight had thrown with no taker and read the one-phase protocol. filter's f2 and
+  clauses' m(D), each let through by its clauses to a cleanup, are now invoked by main with a catch-all; calls and rets, whose throws at
+  nounwind call sites leave the flag set, run in `body`, invoked by main with one. Judged by llc 23.1.5 with libstdc++ 15.2's
+  `__gxx_personality_v0` and libgcc: the four's former texts print `terminate`, status 3, where ours did, and filter and clauses now their
+  headers' lines, `report` and `early` inlined first (LLVM's `llvm.eh.typeid.for` numbers are a function's own; ours are a
+  module's). calls and rets now have no such judge: an exception thrown at a nounwind call is undefined, their lines are the protocol's.
 
 How they are run and judged:
 - `llvm-direct` runs each on ci, on CR3's evaluator and by the composed path. Each run's status is 0, its error output empty,
@@ -3949,6 +3956,11 @@ out, both refused by gcc's output; in cgo, the call's value not taken first (`s 
 **Owed at the merged head** (x86_64): `bin/core-kernel cgo-sample --controls`; `bin/core-kernel cgo-census --record`;
 `bin/core-kernel cgo --jobs 4 --record`; `bin/ci check` and `bin/ci check --aot` (every nested function's code changed).
 
+**What a body holds that states nothing** (c2r-vla-params-1225; three of 80 ordinary programs, §15.29): a `static_assert` in a function,
+and an attribute declaration (`[[fallthrough]];`), sent the function to the machine rung. They emit nothing. The rest of the kind was
+plain already: an empty statement, a block's typedef, tag or extern declaration, `__extension__`, a pragma, a label at a body's end.
+Fixture cgo-says-nothing.c, all seven functions plain; fault `body-said`, by two functions fewer.
+
 ## 15. C → Rust from the structured dialect (K2, c2r)
 
 K2 of doc/core/PLAN.md §5 (D2: written over CR4a's structured dialect from its first line, as core passes, CRS14 (c)), the
@@ -4044,7 +4056,7 @@ unchanged. The rungs, top down:
   confirmed by the user, 2026-12-18);
   rustc -O's behaviour there is the oracle tier's, 777's L4), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin other than
   `__builtin_alloca` (`__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack`;
-  alloca is printed since queue 767, §15.3), a VLA c2r does not print yet (one of more than one variable length, or in a
+  alloca is printed since queue 767, §15.3), a VLA c2r does not print yet (one in a
   struct, a typedef's or a static: §15.3's variable length arrays, printed since queue 799), the wide types Rust lacks
   (§15.3), and a GNU nested function needing a frame per activation of its enclosing function or jumping
   to its label (`c2r-nested`, §15.3's nested functions). **K2-Q4, taken.**
@@ -4420,9 +4432,9 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   the declaration, the length's variable changed after or not); the sizeof's operand is the `core.query`'s region, a
   reference to the array, read by c2r (no operation added). A recursive activation's arrays are its own (`c2r_vbN` a local),
   the dispatch tier hoists the pointer as any declaration (vla-dealloc-1, 20040811-1: a goto back before it). Not yet (refused
-  `c2r-vla`): more than one variable length, or a fixed length of a variable element (`int a[2][n]`: pr22061-4); a VLA in a
+  `c2r-vla`): ~~more than one variable length, or a fixed length of a variable element~~ (printed since §15.30); a VLA in a
   struct (GNU's), a VLA a nested function names, a typedef's VLA (its length evaluated at the typedef: no region), a static
-  VLA, a pointer to a VLA type (pr22061-1's parameter), and an element aligned above 16 (`_Alignas(32)`: malloc's block and
+  VLA, a pointer to a VLA whose sizes no declaration gives (§15.30), and an element aligned above 16 (`_Alignas(32)`: malloc's block and
   its header give 16, 799's review, M1). A VLA's pointer returned by its function is refused
   `c2r-escape`; its address stored (vla-dealloc-1's `p = x`) stays printed, defined while it is not read after the array's
   scope. Fixture: test/core/kernel/c2r-vla.c; control `vla-leak` (every block kept: 2000 passes at 2000 addresses).
@@ -7183,7 +7195,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    - *c2r-vla:* a VLA parameter or a pointer to a VLA (pr22061-1, -3, -4: the stride a length evaluated at the function's
      entry; cstruct's place.param keeps the length only in the declarator's tag, so cstruct must raise it as place.local's
      regions first, a change of its own commit whose judges are cstruct's (the lowered node programs byte for byte), cgo's
-     (cgo-sample's packages byte for byte) and c2r's (every print), not made this round); a typedef's VLA (its length
+     (cgo-sample's packages byte for byte) and c2r's (every print), not made this round; *built since, §15.30*); a typedef's VLA (its length
      evaluated at the typedef: type.typedef's region, cstruct's likewise); a VLA member of a structure (20020412-1).
    - *c2r-va:* a va_list in a structure, a static or the heap (stdarg-1, va-arg-13, -14, -21, va-arg-trap-1): 818-D4's (a),
      the VaList's bytes kept in the object, needs VaList's layout pinned.
@@ -8506,6 +8518,37 @@ The others are the limits stated above, met by plain programs: `setjmp`; a matri
 the structure of its two parts (the psABI §3.2.3), c2r's own type of it, and rustc's build of such a program is gcc's equal; but
 c2r's route, Arbace's Rust front linked with ci's musl, faulted on it, its extern ABI being SysV's where ci passes the structure (§15.12's
 817's M6). So it waits for that ABI and stays refused.
+
+### 15.30 Pointers to variable length arrays (c2r-vla-params-1225)
+
+`double a[n][m]` as a parameter, `int (*t)[n + 1]` and an array of two variable lengths were refused c2r-vla: 2 of 80 plain programs
+(§15.29) met it. They are printed now.
+
+- **The sizes.** cstruct raised a variable array object's sizes only. It raises them for a parameter and an object that points to such an
+  array too, and for `sizeof (int[n][m])`, as the operation's regions. (In a parameter's sizes the checker gives the parameters before
+  it entries of the prototype, with no name; cstruct finds them by the name written, as ci's builder does.) A parameter's first size is
+  no part of its type and is not raised; one with an effect is refused, as before (§15.25).
+- **The type.** The pointer is a `*mut T` to the first element, T the element below every variable level. c2r's own type for it,
+  `{:ptr {:vrow T :dims [M ...]}}`, holds the sizes: a constant, or the usize that `let c2r_dN = m as usize;` binds where the declaration
+  stands. So a later change of `m` moves nothing, as in C. In the dispatch tier (§15.2) the binding is at the function's head.
+- **The order.** Several sizes are evaluated from the elements outwards, as gcc 15.2 does (C leaves it open): `int a[f (2)][f (3)]` calls
+  `f (3)` first. ci does so since c-order-rest-b-1224 (doc/c/SPEC.md). Fixture c2r-vla-size-order.c, control `vla-outer`.
+- **The steps.** `a[i]` is `a.wrapping_add ((i as usize).wrapping_mul (c2r_dN))`; `+`, `-`, `++`, `*`, `&a[i]`, a difference of two
+  pointers and `sizeof *t` go by the same count (`row-count`).
+- **No size guessed.** A C type says only that a size varies. Where no declaration gives it (a cast's pointer stepped at once, a
+  conditional's, a pointer to such a pointer, one that a nested function names) the pointer has no sizes, and its step or size is
+  refused c2r-vla by name. A conversion to a declared object takes that object's sizes.
+
+An array of several variable lengths is one block of c2r_rt::vla, its length their product. Fixture c2r-vla-rows.c; controls `vla-stride`
+(a row taken for one element) and `vla-rows` (no such type); c2r-vla-refusals.c's `stride` is a cast's now. cstruct's judge over the 25 corpus programs
+and fixtures that hold such types: every lowered node program byte for byte as before; cgo's packages of five of them unchanged.
+
+**Two rows of the review of §15.29.** A function that never returns, as a function pointer (`void (*p) (void) = abort;`), was printed by
+its name, and Rust's `fn () -> !` is no `fn ()`: rustc's E0308, while c2r counted the program as translated. It is taken by its address
+now (`f as *mut u8`, read as the pointer's type), which any function item has. And a static function pointer whose initializer is
+`nullptr` or `(void *) 0` was refused as no constant: it is `None`. Fixture c2r-fn-never.c; controls `fn-never`, `null-fn`.
+Arbace's Rust front refused that in a static's initializer ("no value for static"), the cast and the read of a value that holds an address: it does both now
+(arbace.rust.front.build-run). Still loud, not cured: an extern function whose noreturn attribute stands on a later declaration alone.
 
 ## 16. CR6: the binary encoding and keys per unit
 
