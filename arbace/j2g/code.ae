@@ -1512,6 +1512,22 @@
     (list (jsym "NN") (:x tv))
     (list (list 'inst (jsym "J2g_NotNull") (gotype (:t tv))) (:x tv))))
 
+(defn- super-fault
+  "The error, [class HotSpot's-text], of a super call, super.m() or I.super.m(), whose class or interface has no most specific
+  default of m: unrelated ones, or one declared again without a body (classes compiled apart: javac refuses the source); or nil.
+  The analysis names one declaration, whose body ran without a word (java-throwable-1225)."
+  [{:keys [kind owner name desc method]}]
+  (when (and (= kind :special) owner (m/interface? (or (:owner method) owner)))
+    (let [impl (m/impl-of owner [name desc])]
+      (cond
+        (= :conflict (:kind impl)) ['IncompatibleClassChangeError (m/conflict-text name (:owners impl))]
+        (and (nil? impl) method (m/abstract-m? method))
+        ['AbstractMethodError
+         (if (m/interface? owner)
+           (let [[ps r] (t/parse-method-desc desc)]
+             (str "'" (m/java-type-name r) " " (str/replace owner "/" ".") "." name "(" (str/join ", " (map m/java-type-name ps)) ")'"))
+           (m/abstract-method-error-text owner nil [name desc]))]))))
+
 (defn invoke-val [node]
   (let [{:keys [kind owner name desc]} node
         mm (:method node)
@@ -1578,6 +1594,13 @@
                               (m/class-sym (pkg) mowner (str "_" base "_NoInit"))
                               :else (m/class-sym (pkg) mowner (str "_" base)))
                    (map :x args))))
+
+      ;; a super call with no most specific default: the JVM's error, once the arguments are evaluated
+      (super-fault node)
+      (let [[_ args] (args-for desc (:args node))
+            [c text] (super-fault node)]
+        (rv (apply list (list 'inst (jsym "J2g_Throw") (if (= r "V") 'bool (gotype r)))
+                   (list (jsym (str c "_New_String")) (list (jsym "Str") text)) (map :x args))))
 
       ;; Outer.super.m() (javac's access$N01 holds an invokespecial on the outer instance):
       ;; the super call with the outer instance as the receiver, through its class's struct
