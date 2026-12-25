@@ -1431,6 +1431,19 @@
              (:conv part) (str "operator " (qt (:conv part))))
        (when-let [as (:args part)] (str "<" (str/join ", " (map #(arg-str p %) as)) ">"))))
 
+(def ^:private ^:dynamic *head-names*
+  "cpp-macro-heads-1225: the parameters' names of each template-head before the declaration being parsed, the outermost first (*heads*' names)." [])
+
+(defn- renamed-head?
+  "cpp-macro-heads-1225, in the code generator's mode (*vector-specs*): whether the injected class name of the entity `e` stands in a definition
+  outside its class template whose head names the parameters otherwise, `template <class A> V<A> &V<A>::f() { V v; ...}` of V<T>. Its arguments by
+  the class's own names are no names there: it is written alone, which is the injected class name in the definition's scope."
+  [^P p e]
+  (when (and *vector-specs* (seq *head-names*) (:inj e) (:scope e)
+             (not-any? #(identical? (:scope e) (:scope (:ent %))) (stv p CLS)))
+    (let [level (loop [s (sc/parent-of (:scope e)) n -1] (if (nil? s) n (recur (sc/parent-of s) (if (= :tparams (sc/kind-of s)) (inc n) n))))]
+      (not= (mapv str (or (:inj-own e) (:inj e))) (mapv str (get *head-names* level))))))
+
 (defn name-str
   "A name as clang prints it in a type: its written qualifiers and template arguments (an integer literal in clang's
   spelling); the injected class name of a class template with the template's parameters."
@@ -1440,7 +1453,8 @@
     (cond
       (and (= 1 (count parts)) (not (:g qn)) (:inj-full e) (nil? (:args (first parts)))) (:inj-full e)
       (and (= 1 (count parts)) (not (:g qn)) (:inj e) (nil? (:args (first parts))))
-      (str (:s (first parts)) "<" (str/join ", " (:inj e)) ">")
+      (if (renamed-head? p e) (:s (first parts))
+      (str (:s (first parts)) "<" (str/join ", " (:inj e)) ">"))
       :else
       (str (when (:g qn) "::") (str/join "::" (map #(part-str p %) parts))))))
 
@@ -6523,7 +6537,7 @@
                                           ;; argument list to spell it by, so the class's bare name, which the code generator
                                           ;; finds as the injected class name; `bs<T2>` named another specialization, pr77550.C)
                                           (and tmpl (not= (count (:names hdr)) (:n hdr))) (assoc :inj-full nm)
-                                          (:args lp) (assoc :tmpl true :inj (mapv #(arg-str p %) (:args lp))))))
+                                          (:args lp) (assoc :tmpl true :inj (mapv #(arg-str p %) (:args lp)) :inj-own (:names hdr)))))
               ;; (cpp-sema-inst (4): a class defined by a qualified class-head-name, a member of the class its qualifier nominates,
               ;; looks the names of its base-clause up in that class too ([basic.lookup.unqual]/? of C++17's /7, [class.member.lookup]):
               ;; `template <class T> struct A<T>::C : A`'s A is A<T>'s injected-class-name, no "expected class-name"; template/using22.C)
@@ -9414,7 +9428,7 @@
                              (not (or (is-at? p (inc j) "::") (is-at? p (inc j) "<") (is-at? p j "::")))))
                   (soft-diag! p (ix p) "template declaration of an enumeration"))]
           (cond
-            (is? p "template") (binding [*heads* (conj (if (= depth 1) [] *heads*) [hb (last-ix p)])] (parse-template-decl p ctx ob (inc depth)))
+            (is? p "template") (binding [*heads* (conj (if (= depth 1) [] *heads*) [hb (last-ix p)]) *head-names* (conj (if (= depth 1) [] *head-names*) (vec (remove nil? names)))] (parse-template-decl p ctx ob (inc depth)))
             (is? p "concept")
             (do (adv! p)
                 (let [nm (ts (cur p)) ni (ix p)]
@@ -9454,7 +9468,7 @@
             :else
             (do (st! p THDR {:names (vec (remove nil? names)) :n (count names) :params ps :depth depth :hb hb :he (ix p)})
                 (let [hd (last-ix p)
-                      ns (try (binding [*heads* (conj (if (= depth 1) [] *heads*) [hb (last-ix p)])]
+                      ns (try (binding [*heads* (conj (if (= depth 1) [] *heads*) [hb (last-ix p)]) *head-names* (conj (if (= depth 1) [] *head-names*) (vec (remove nil? names)))]
                                 (parse-external-decl p (if (= ctx :member) :member :top)))
                               (finally (st! p THDR nil)))
                       ns (if-let [h (when *full-headers* (macro-heads p (conj (if (= depth 1) [] *heads*) [hb hd])))]

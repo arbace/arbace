@@ -2767,6 +2767,13 @@
             m (re-find #"((?:[A-Za-z_][A-Za-z_0-9]*\s*::\s*)+)(~\s*)?$" t)]
         (when m (vec (map str/trim (remove str/blank? (str/split (second m) #"::")))))))))
 
+(defn- header-scoped?
+  "cpp-macro-heads-1225, the code generator: whether `scope` is a definition's outside its class template whose class is known, the scope of
+  template.ae's header-scope: its qualifier, `A<B>::` of `template <class B> ... A<B>::g`, is not asked for again there, where a member B hides
+  the parameter."
+  [scope]
+  (loop [s scope] (cond (nil? s) false (= :tparams (:kind s)) (recur (:parent s)) :else (boolean (:header-scoped s)))))
+
 (defn- qualifier-tid-before
   "cpp-s13: qualifier-before's parts when the nested-name-specifier names a template-id (`bool ctype<char>::is(...)`, a member
   of an explicit specialization defined outside it, [temp.expl.spec]/5: no template<> before it): each part a name or a
@@ -4232,7 +4239,7 @@
         (when (= :class (:kind scope))
           (abi/update-cls! (:cls scope) update :dropped-trc (fnil conj #{}) [(:name n) (trc-text rc)]))
         nil)
-  (let [q (when (#{"CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "FunctionDecl" "CXXConversionDecl"} (:kind n))
+  (let [q (when (and (#{"CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "FunctionDecl" "CXXConversionDecl"} (:kind n)) (not (header-scoped? scope)))
             (or (when-let [q (expanded-qualifier n)] (when (some #(str/includes? % "<") q) q))
                 (qualifier-before n) (qualifier-tid-before n)
                 ;; (cpp-rt-own: a declaration a macro writes has no source text before its name, so the parser's tokens:
@@ -5118,7 +5125,7 @@
   (when (and (not (checking?)) (#{"VarDecl" "FieldDecl"} (:kind n)) (string? (:name n)) (seq (:name n)) (not (:isBitfield n))
              (nil? (init-kid n)) (not (header-node? n))
              (not (re-find #"[*&\]]\s*$" (str (get-in n [:type :qualType])))))
-    (let [q (or (qualifier-before n) (qualifier-tid-before n) (expanded-qualifier n))
+    (let [q (when-not (header-scoped? scope) (or (qualifier-before n) (qualifier-tid-before n) (expanded-qualifier n)))
           ;; (as declare-var!'s home: the qualifier's namespace or class, and the scope its type is resolved in)
           e (when (seq q) (first (filter #(#{:ns :type} (:e %)) (lookup-qualified scope q))))
           home (cond (empty? q) scope
@@ -6589,6 +6596,12 @@
             (let [d (or f (if (= "VarTemplateDecl" (:kind n)) (first (filter #(= "VarDecl" (:kind %)) (kids n))) n))]
               (when (re-find #"^(Var|Function|CXX(Method|Constructor|Destructor|Conversion))Decl$" (str (:kind d)))
                 (some-> (or (:_qual d) (text-before-name d)) qualifier-class))))
+      ;; (and its outermost class template, `n::A<T>::M<U>::` the A of n)
+      :of-tmpl (when-not (:cls scope)
+                 (when-let [[_ q] (some->> (or (:_qual f) (:_qual n) (text-before-name (or f n))) (re-find #"((?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*)\s*<[^<]*(?:<.*)?::\s*~?\s*$"))]
+                   (let [ps (mapv str/trim (str/split q #"::"))]
+                     (some #(when (= :tmpl (:e %)) (:id %))
+                           (try (if (next ps) (lookup-qualified scope ps) (lookup scope (first ps))) (catch arbace.lang.ExceptionInfo _ nil))))))
       :fn (boolean (and f (re-find #"^(Function|CXXMethod|CXXConstructor|CXXConversion)Decl$" (str (:kind f)))))
       :lo (count (remove #(or (:init %) (str/includes? (str (get-in % [:type :qualType])) "...")) ps))
       :hi (when-not (or pack? (:variadic f) (re-find #"\.\.\.\s*\)[^()]*$" (str (get-in f [:type :qualType])))) (count ps))}]))
@@ -6605,6 +6618,14 @@
          (let [c (some-> (:cls (nth d 4 nil)) abi/cls :name) m (str/replace-first (str (nth d 3)) "codegen: " "")]
            (str " (the header's declaration of " (when c (str c "::")) nm " was dropped: " (if (> (count m) 900) (str (subs m 0 300) " ... " (subs m (- (count m) 580))) m) ")")))))))
 
+(defn- outermost-template
+  "The class template whose instance is the class `cid` or holds it, the outermost."
+  [cid]
+  (loop [c cid at nil]
+    (if (nil? c) at
+      (let [k (abi/cls c)]
+        (recur (loop [s (:outer k)] (cond (nil? s) nil (= :fn (:kind s)) nil (:cls s) (:cls s) :else (recur (:parent s)))) (or (:tmpl k) at))))))
+
 (defn dropped-member-definition
   "cpp-macro-heads-1225: the reason why the definition of `nm`, a member of the class template's specialization `cid` that the unit declares and
   does not define, is missing: a header defines it outside the class, and the parser could not read that or the analysis dropped it
@@ -6617,7 +6638,10 @@
                  (let [k (abi/cls c)]
                    (or (:from-primary k) (:from-partial k)
                        (when-not (:targs k) (recur (loop [s (:outer k)] (cond (nil? s) nil (= :fn (:kind s)) nil (:cls s) (:cls s) :else (recur (:parent s)))))))))))
-    (some (fn [[_ k n m x]] (when (and (= n nm) (= (if (= "Declined" k) (:qual x) (:of x)) (:name (abi/cls cid)))) (str/replace-first (str m) "codegen: " "")))
+    (some (fn [[_ k n m x]] (when (and (= n nm) (= (if (= "Declined" k) (:qual x) (:of x)) (:name (abi/cls cid)))
+                                       ;; (another class of the name, defined in another unit, is not refused: a99929's reading)
+                                       (or (nil? (:of-tmpl x)) (= (:of-tmpl x) (outermost-template cid))))
+                              (str/replace-first (str m) "codegen: " "")))
           (vals @*header-drops*))))
 
 (defn fail-note

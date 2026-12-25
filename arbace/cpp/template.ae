@@ -6522,6 +6522,29 @@
                 (try (sema/lookup-qualified scope parts) (catch arbace.lang.ExceptionInfo _ nil)))))
       (fail :template "no class template " cn)))
 
+(defn- header-scope
+  "cpp-macro-heads-1225, the code generator: the scope of a definition outside its class template, `sc` its class's in an instance, when its
+  template-heads name the parameters otherwise than the templates do; else nil. `heads` are its heads, the innermost first, [names params args]:
+  the scope of each template's own names around the class is replaced by one of the head's, so that `template <class A> int V<A>::f() { return
+  sizeof(T); }` asks the program's T, not V's, and a member's name hides a parameter's ([temp.local]/7). The names had been added within the
+  class: 8 for g++'s 40, without a word."
+  [sc heads]
+  (let [names (fn [ps] (mapv (comp str :name) ps))]
+    (when (and (not (sema/checking?)) (some (fn [[nms ps _]] (not= (mapv str nms) (names ps))) heads))
+      (letfn [(up [s hs]
+                (cond (empty? hs) s
+                      (nil? s) (fail :template "a definition outside its class template under more template-heads than its class has")
+                      (= :tparams (:kind s))
+                      (let [[nms ps args] (first hs)
+                            t (bind-scope (up (:parent s) (rest hs)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) nms ps) args nil)
+                            ^java.util.HashMap m (:names t)]
+                        ;; (the class's own name, which declare-instance! enters beside the parameters)
+                        (doseq [[k es] (:names s) :let [own (filter #(and (= :type (:e %)) (not (:targ %)) (abi/class? (:ty %))) es)] :when (and (seq own) (not (.containsKey m k)))]
+                          (.put m k (vec own)))
+                        (assoc s :names m :parent (:parent t)))
+                      :else (assoc s :parent (up (:parent s) hs))))]
+        (assoc (up sc heads) :header-scoped true)))))
+
 (defn- attach-one!
   "An out-of-line member definition `o` given to the class `cid`, made from the primary (its arguments bound to the
   header's names) or from a partial specialization (its deduced arguments, `pb` [params args])."
@@ -6539,7 +6562,9 @@
         s0 (if-let [[onames oparams oargs] (:outer o)]
              (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) onames oparams) oargs nil)
              (:scope c))
-        s (bind-scope s0 (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)]
+        heads (cond-> [[(:pnames o) params bargs]] (:outer o) (conj (:outer o)))
+        s (or (header-scope (:scope c) heads)
+              (bind-scope s0 (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil))]
     (case (:k o)
       ;; a member class defined outside its class template (template <class T> class Out<T>::In {...}): the
       ;; specialization's member class defined from it, its members' definitions instantiated on use
@@ -6550,7 +6575,8 @@
                ;; parameters the definition's, the declaration's defaults kept ([temp.param]/12), in a scope binding the outer
                ;; head's names to the specialization's arguments; its instances named before completed, template-defined!)
                (when-not (:pattern (tmpl mt))
-                 (let [ms (bind-scope (:scope (tmpl mt)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)
+                 (let [ms (or (header-scope (:scope (tmpl mt)) heads)
+                                (bind-scope (:scope (tmpl mt)) (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil))
                        olds (:params (tmpl mt)) news (member-tparams ms (:tdecl o))]
                    (when (= (count olds) (count news))
                      (upd-tmpl! mt assoc :pattern n
@@ -6562,11 +6588,8 @@
                (when-not (:complete (abi/cls ncid))
                  ;; (cpp-read-tail4: defined here, not lazily, sema's cx-lazy-member-class!: its errors the instantiation's)
                  (binding [sema/*cutoff* Long/MAX_VALUE *instance* ncid sema/*cx-no-lazy-member* true]
-                   ;; (cpp-macro-heads-1225, the code generator: the definition's header names the parameters otherwise, `template <class U> struct
-                   ;; V<U>::In {...}` of V<T>: its names around the class's members, which hide them ([temp.local]/7); "unknown type U" before)
-                   (when-not (or (sema/checking?) (= (mapv str (:pnames o)) (mapv (comp str :name) params)))
-                     (let [out (:scope c) ps (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params)]
-                       (abi/update-cls! ncid update :scope assoc :parent (assoc out :parent (bind-scope (:parent out) ps bargs nil)))))
+                   ;; (cpp-macro-heads-1225, the code generator: `template <class U> struct V<U>::In {...}` of V<T>, "unknown type U" before)
+                   (when-let [hs (header-scope (:scope c) heads)] (abi/update-cls! ncid update :scope assoc :parent hs))
                    (sema/declare-node! (:scope c) (assoc (strip-tparam-kids n) :kind "CXXRecordDecl")))
                  (doseq [[id f] (fns-since first-fn) :when (and (= ncid (:cls f)) (:body f) (not (:implicit f)))]
                    (upd-fn! id assoc :lazy true :inline true)))))
@@ -8414,11 +8437,12 @@
         ;; (cpp-headers-3-1224: of a member class template, the enclosing class template's names bound first, attach-nested!'s :outer)
         in (if-let [[onames oparams oargs] (:outer o)] (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) onames oparams) oargs nil) (:scope c))
         outer-scope (fn [] (if (seq (:pnames o))
+                             (or (header-scope (:scope c) (cond-> [[(:pnames o) outer-params (or bargs (:targs c))]] (:outer o) (conj (:outer o))))
                              ;; (cpp-read-tail2: a partial specialization's member template bound to the partial's deduced
                              ;; arguments `bargs`, not the instance's own, ool-member-template!)
                              (if bargs
                                (bind-scope in (mapv (fn [nm p] (cond-> {:name nm :kind (:kind p)} (:pack p) (assoc :pack true))) (:pnames o) outer-params) bargs nil)
-                               (bind-scope in (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c) nil))
+                               (bind-scope in (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) outer-params) (:targs c) nil)))
                              in))
         svar (when-not (sema/checking?) (first (filter #(= "VarDecl" (:kind %)) (kids n))))
         pat (first (filter #(#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXConversionDecl"} (:kind %)) (kids n)))
