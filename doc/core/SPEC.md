@@ -36923,6 +36923,11 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   function had ended with 139), a member or a destructor named by a class that is no base of the object's, and a non-static member function
   called by its qualified name with no object. Rows: `dynamic-cast-*.cpp`, `member-of-unrelated-class.cpp`,
   `destructor-of-unrelated-class.cpp`, `method-without-object.cpp`.
+- **A constant scalar initialized by an object of a class** (cpp-variant-visit-1224): `constexpr size_t j = i;` of an `integral_constant<size_t, 0>` i is read by the class's conversion
+  function, [dcl.init.general]/16.7, in the evaluator, as a template argument (`__get<j>(*this)`) and in a closure that names it without a capture. It had been refused, and inside a
+  `decltype` the refusal had dropped the function: every move of a `std::variant` with a non-trivial alternative was "no viable function among 0" in `<variant>`'s visitors. Rows:
+  `class-initialized-constant.cpp`, `class-initialized-argument.cpp`, `hdr-variant-move.cpp`. In `int j(e)` and `int j{e}` an explicit conversion function takes part ([over.match.conv]/1),
+  in `int j = e` and `int j = {e}` it does not (`class-initialized-form.cpp`, each form at each place that reads one).
 - **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
   where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
   read 0. Names in a closure written there, in a default member initializer and in a block's static's initializer count; those in a specialization's body do not, its statics then follow, as in
