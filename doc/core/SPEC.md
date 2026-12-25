@@ -34260,7 +34260,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 74 faults put in the table, 23 of them in x87's rows and 8 in MXCSR's, each of which the processor must contradict, in the cell named where one is; seven more in the lists by
+- **Controls**: 79 faults put in the table, 23 of them in x87's rows and 8 in MXCSR's, each of which the processor must contradict, in the cell named where one is; eight more in the lists by
   name (a record and a corner left out, a record and a corner listed wrongly, a record named whose row is taken out, another vendor's processor), in the gate's own command. **Each means of the judge
   was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
   fault of the table shows, since every such register is read through its 32-bit view.
@@ -34272,6 +34272,36 @@ which only trap; 3,146 instructions in 12,584 states, and 147 that trap; neither
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
 their signals on both.
 The gate step's run was 4,800 states with the controls then, 78 s and 2.2 GiB; now 813 s on a host loaded to 30, 2.4 GiB.
+
+**What the draws seldom met is ruled** (amd64-meaning-1225; arm64-lists-1225's three questions asked here). Beside its choices at random every record
+but x87's, whose draws §46.4 tells, has (`ruled`):
+
+- one choice with every register, and the memory operand, at one edge: each lane the least of its width, all ones, 0, the greatest, a state each
+  (SSE's floats: -0, NaN, 0, NaN); its immediate negative. The least in every lane was drawn never: `pmaddwd` of it is the one sum past 2 to the 31st;
+- 723 choices for the 191 records that a number or a count decides: scalar shifts and rotations by 0, 1, W - 1, W, W + 1, 31 or 63 and one more;
+  `bt` and its like by W - 1, W and 255; lanes shifted by 0, 1, W - 1, W, W + 1 and 255; shuffles by 0xE4, 0x1B, 0x4E and 0xB1, which give each of
+  the four choosers each of its four; `pextrw` and `pinsrw` by 0 to 7; and a register's counts the same, in CL or in the lower half of the last operand.
+  Before, an immediate was one number a record, drawn, unless a condition of the row asked for another.
+
+**A row that no choice has the operands for fails the step** by name, as a corner's side that is not met (`rows-unmet`). Only `pop` to memory has more
+than one row of the same modifiers (RSP, ESP and any other base), and all three were judged before; nothing would have said so if not.
+Five controls: of `a whole turn`, `the last count`, `least products` and `a bit's place` the judge without `ruled` sees nothing (at 1 choice and 4 states);
+`a chooser` it saw by a lucky number. A list's control, `a row alone`: a row put before `add`'s own.
+
+What the comparison holds, asked again: the 16 registers whole, so the upper half that a 32-bit write clears; the 16 XMM registers whole; seven flags; the 256
+bytes that every address points into, and a byte the statements store elsewhere is a difference. A flag is left out only where the statements say it is undefined, and they say so
+of these, as Intel's manual does: AF after `and`, `or`, `xor`, `test`; SF, ZF, AF, PF after a multiplication; all six after a division; all but ZF after `bsf`
+and `bsr`; OF, SF, AF, PF after `bt` and its like, `lzcnt` and `tzcnt`; AF after a shift by other than 0, OF by other than 1, CF after `shl` and `shr` by the width or
+more; OF after a rotation by other than 1. Not held, so not compared: the upper halves of the YMM registers (the table has no VEX record; the legacy
+ones leave them), and the flags beyond the seven.
+
+The head, the stay and the tail of a block are encoded once, a state's 256 bytes are kept as an array, and a record's corners go when it is done: 95 records
+without x87's took 37 s before, with 1,216 states, and 39 s after, with 1,684, on a host loaded to 50.
+
+The whole step at 2c0aaae742 (2026-12-25 06:01:06-06:15:47 UTC, 1 4 1, under the big-job lock at 4 GiB): 1,261 records, 5,123 instructions in 20,492 states
+and 700 that trap, 0 differ on the processor or x86i, no corner unmet and not pinned, 881 s. One of its 87 controls failed, `bit offset`: since 0feeb88399 (2026-12-24)
+`bit-word` takes the parts of the address, and that fault still named the address whole, so it judged nothing. It changes the one shift now, and 82 of 176 states
+differ; it alone was run again.
 
 **The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
 the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
