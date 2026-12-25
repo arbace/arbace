@@ -210,8 +210,12 @@ stand-ins.
 **Class initialization.** `ClassInit.Run` follows JVMS 5.5 with the current thread's number:
 
 - An exception gives `ExceptionInInitializerError`; an `Error` passes through unwrapped.
-- Later uses throw `NoClassDefFoundError: Could not initialize class X`, with the first
-  exception as its cause.
+- Later uses throw `NoClassDefFoundError: Could not initialize class X`, its cause the error the
+  failure left, as HotSpot keeps it (jdk26u's `add_initialization_error`; jrt-init-cause-1223,
+  `initError`): an `ExceptionInInitializerError` "Exception C: M [in thread "T"]" (": M" only when
+  the failure's detail message is not null) carrying the failure's stack trace. A superclass's
+  failure (`C_clinit` runs its superclass's `C_Init` first) fails the class as much, its error
+  "Exception java.lang.ExceptionInInitializerError [in thread "T"]".
 - The class name comes from the Go name of `C_clinit` through the frame table (or the Go name
   itself), so `Run(clinit)` keeps §6.2's signature.
 - Concurrent first uses wait for the initializing thread (tested with 32 goroutines).
@@ -312,7 +316,9 @@ not thrown (the class stays failed: a first use throws `NoClassDefFoundError` wi
 **Stack traces** (§7.9.6, A4).
 
 - **Capture.** The constructor captures up to 1,024 program counters through
-  `fillInStackTrace` (64 first). `getStackTrace` maps them on first use.
+  `fillInStackTrace` (64 first). `getStackTrace` maps them on first use, one array for every thread (`traceMu`).
+- **`ElideTop`** (exinfo-lazy-1224): the trace leaves out its leading frames of one class when it is mapped: `ex-info`'s, asked for
+  by `ExceptionInfo`'s constructor (doc/VENDOR-NOTES.md, hand change 43). `setStackTrace` and `fillInStackTrace` go past it.
 - **The frame table.** j2g's `j2g_frames.go` calls `RegisterFrames([]FrameInfo{{Go, Class,
   Method, Flags}})`, where `Go` is `runtime.Frame.Function`'s name and `FrameElide` hides a
   frame.
@@ -359,7 +365,8 @@ How they are computed:
 - **Fusion.** Every fusable product goes through `fmul`, an explicit `float64` conversion.
 - **Results.** jrt equals `StrictMath` bit for bit. HotSpot's `Math.log`, `pow` and `cbrt`
   intrinsics differ from `StrictMath` by one ulp in 34, 92 and 226 of the tested cases; the
-  tests accept that and fail on a larger difference.
+  tests accept that and fail on a larger difference. `exp` differs so too (`Math.exp(1)` is
+  2.718281828459045 on HotSpot, `StrictMath`'s and jrt's 2.7182818284590455).
 - **Decided (the user, 2026-12-03):** jrt keeps `StrictMath` for `Math`. HotSpot's amd64 stubs
   (Intel LIBM's, `src/hotspot/cpu/x86/stubGenerator_x86_64_log.cpp` and the rest) are GPLv2
   only, without the Classpath Exception, and arm64's HotSpot computes other bits again. A
@@ -1096,8 +1103,9 @@ implemented; the 6 others wait for classes that are cut or not written yet (Cove
 
 | path | what |
 |---|---|
-| `overlay/go/runtime.ae` | the patched runtime files as Go forms (not a package of the program): `ns go.runtime`, `go/package runtime :files [...]` naming the three |
-| `overlay/go/runtime/arbace_local.ae` | the new file `arbace_local.go`: `arbace_getLocal`, `arbace_setLocal` (one-argument `//go:linkname`, `//go:nosplit`) |
+| `overlay/go/runtime.ae` | the patched runtime files as Go forms (not a package of the program): `ns go.runtime`, `go/package runtime :files [...]` naming the four |
+| `overlay/go/runtime/arbace_local.ae` | the new file `arbace_local.go`: `arbace_getLocal`, `arbace_setLocal` (one-argument `//go:linkname`, `//go:nosplit`), and `arbaceBoundsFix` (gc for arm64's bounds records, below) |
+| `overlay/go/runtime/panic.ae` | `panic.go` of the toolchain's runtime, converted as `proc.ae` is, with one line marked `; Arbace`: `panicBounds64` calls `arbaceBoundsFix` before it panics (window-getmethod-1224). gc for arm64 (go1.27.1, `cmd/compile/internal/arm64/ssa.go`'s `LoweredPanicBoundsCR`) moves a constant index or bound outside 0..31 into a register but records it as the constant 0 (or 1), where amd64 sets `xIsReg`; where that recorded constant could not have failed the check against the length, the value is the register's. Left as recorded: an index 0 or 1 against a length 0 (or 1), a slice bound 1 against 0 (an empty array's -1 shows as 0). jrt's `TestRuntimeErrorMessages` holds the rows |
 | `overlay/go/runtime/proc.ae`, `runtime2.ae` | `proc.go` and `runtime2.go` of the toolchain's runtime, converted by `bin/repr-go read --goos linux runtime` (the same forms for amd64 and arm64), with the patch's two lines, each marked `; Arbace` |
 | `go/arbace/jrt/thread.ae` | the slot (linkname pulls), thread numbers, `Thread` (non-leaf), `CurrentThread`, start/join/sleep/yield/interrupt, handlers, `RunMain`, `Go`, `RunnableOf`, `Thread.ofVirtual()`, `header` |
 | `threadlocal.ae` | `ThreadLocal` (non-leaf), `ThreadLocal$SuppliedThreadLocal`, `InheritableThreadLocal`, `ThreadLocalRandom`'s probes |
@@ -1852,7 +1860,8 @@ class passes the class's captured variables in capture order, javac in reverse
   S3). Left: the functional ones (`updateAndGet`, `accumulateAndGet` ...).
 - **`Class`**: `asSubclass`, `componentType`, `arrayType`, `descriptorString`,
   `forPrimitiveName`, `getNestHost`, `newInstance` (the deprecated one), `isAnonymousClass`,
-  `isLocalClass`, `isHidden`, `isSealed` (false), `getEnclosingMethod`,
+  `isLocalClass`, `isHidden`, `isSealed` (false then; the sealed classes' own since JBS54, a
+  class file's since bcc93652e8), `getEnclosingMethod`,
   `getEnclosingConstructor` (null).
 - **j2g-written table entries** (`support-table-forms`): `Throwable.printStackTrace(PrintStream)`
   and `(PrintWriter)` (the trace's text printed), `System.getenv()` (the host's environment,
@@ -3024,7 +3033,11 @@ the world (J2G-SPEC §4.1, §7.8).
   answer to a program whose non-daemon threads never end (`send` without `shutdown-agents`), and
   a crash with Go's goroutine dump was the Go build's own. The keep-alive ticker is started by
   `RunMain` only, so jrt's Go tests still see Go's deadlock check.
-- **Not done**: the field updaters (`AtomicIntegerFieldUpdater` and its kin: reflection on a
+- **The field updaters check their caller's access** (jvm-resources-1224): `newUpdater`'s caller is the program's nearest
+  frame (`Invokers.programCaller`, by the stack jrt's frames show, compiled and interpreted), its access the JDK's
+  `ReflectUtil.ensureMemberAccess`. `MethodHandles.lookup()` reached through a method handle or `Method.invoke` gives the
+  lookup of that same caller, where it gave the public one; `findStatic` and `unreflect` of `lookup` bind the lookup's class.
+- **Not done** (then; done since): the field updaters (`AtomicIntegerFieldUpdater` and its kin: reflection on a
   class's declared fields and `Unsafe.objectFieldOffset(Field)`; Clojure code reaches them only
   with a Java class of its own, whose fields on Go are a `deftype`'s or a `defclass`'s at the
   REPL, which have no Go struct fields); `StructuredTaskScope` (a preview API over
@@ -3430,7 +3443,8 @@ optional host interface `HostExecutable` (as `HostFS`), which B1a's `OSHost` imp
 **`ClassLoader.getResource` and `getResources`** of the built-in loaders are j2g's member table
 entries (as `getResourceAsStream` was): the application loader's are `ClassPathResources`'
 (`getResources` was an empty enumeration); the platform loader and the bootstrap loader find
-none. `(io/resource "arbace/core.ae")` is a URL now, and `slurp` reads it.
+none (since jvm-resources-1224 `getResourceAsStream`, `Class.getResource` and `Class.getResourceAsStream` go the same way,
+J2G-SPEC §10.3). `(io/resource "arbace/core.ae")` is a URL now, and `slurp` reads it.
 
 **`java.net.URLClassLoader`** (overlay/jdk, jrt's own Java, translated): jdk26u's public API,
 finding resources as the JDK's does, the parent first, then its URLs in order, a `file:` URL
@@ -4756,6 +4770,16 @@ run's (jrt's default is en_US whatever the host's; the JDK's follows the host's,
 sets another, and `bin/jrt rbprops` runs the cases under fr_FR as a third negative control, which must fail (8 of 9 pass: the fallback
 locale's case). The form is the overlay read alone as before (`read-jdk --check --no-javac --origins`; HEAD's overlay so read gives HEAD's
 form byte for byte); the only change is `(Class/forName name false nil)`.
+
+**jvm-lookup-1224 (2026-12-24).** The loader first. `newBundle(name, loader, cause)` is the default Control's `newBundle0` of the two formats
+through the loader given, else the caller's (`callerLoader`, by `StackWalker`; the overloads with a Control too, which passed the system
+loader); what it fails with is kept and is the `MissingResourceException`'s cause, as the JDK's (`CacheKey.setCause`). Only what the loader
+does not find is asked of the runtime: a class of the registry whose loader is the bootstrap one, then `Class.getResourceAsStream`'s resource.
+The registry was asked first, so of two loaders each with a class `Msg` the second got the first one's bundle, in silence. Four cases more in
+`test/jrt/rbprops.ae`: a loader's own class of a name another has defined, another loader's class asked of one that does not find it (both fail on an
+executable built before), and, `--copy` alone, the two overloads with a Control by their caller's loader. `--copy` now takes `getBundle0`,
+`newBundle`, `keepCause` and `throwMissingResourceException` from the forms, and passes 13 of 13. javac's tool world has `StackWalker` (its executable holds the class: `com.sun.org.slf4j.internal.Logger`
+uses it); its variant of `newBundle` takes the cause and still asks the registry.
 
 # The Ghidra demo's G2: three gaps of jrt closed or refused (branch `jrt-lacks-1206`, 2026-12-06)
 

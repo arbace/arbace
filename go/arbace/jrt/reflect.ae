@@ -624,6 +624,28 @@ interpreted ones among them).\n"
         :else (return (.-k f))))
     nil))
 
+(go/func Invokers_ProgramCaller0__Class_native
+  "Invokers_ProgramCaller0__Class_native is jrt's Invokers.programCaller0 (overlay/jdk/java.base/jdk/internal/jrt/
+Invokers.java; jvm-resources-1224): the class of the program's code that called the caller-sensitive method
+of the JDK calling it, by the Java frames (stackFrames): the first that is no reflection, hidden or
+java.lang.invoke frame nor the method's own class's (the field updaters'); nil when that is not the
+program's (the run time's or the JDK's code), or has no class known.\n"
+  ^{:tag (* Class)} []
+  (range [_ f (stackFrames (rawFrames (callersAll 1)) (evalTrace) (goiTrace) (interpFrames (interpTrace)) true)]
+    (cond
+      (or (.-refl f) (.-hidden f) (strings/HasPrefix (.-cls f) "jdk.internal.jrt.")
+          (and (strings/HasPrefix (.-cls f) "java.util.concurrent.atomic.Atomic") (strings/Contains (.-cls f) "FieldUpdater")))
+      (do)
+      (or (== (.-k f) nil) (not (programClassName (.-cls f)))) (return nil)
+      :else (return (.-k f))))
+  nil)
+
+(go/func Invokers_CanAccess0_Class_Class_I__Z_native
+  "Invokers_CanAccess0_Class_Class_I__Z_native is jrt's Invokers.canAccess0: Reflection.verifyMemberAccess of code
+of class caller to a member of class member with modifiers mods, no target.\n"
+  ^bool [^{:tag (* Class)} caller ^{:tag (* Class)} member ^int32 mods]
+  (verifyMemberAccess caller member nil mods))
+
 (go/func goCaller
   "goCaller: reflectCaller's walk of the Go frames fs (innermost first, from the reflective call's
 own): the class of the first Java frame past jrt's own, when it is the program's (else nil), or walk
@@ -734,10 +756,11 @@ IllegalAccessException with Reflection.newIllegalAccessException's message.\n"
   (let [c (reflectCaller)]
     (when (or (== c nil) (verifyMemberAccess c member target mods))
       (return))
-    (let [ms (modifierString mods)
-          msg (+ (.String (.ToString__String c)) " cannot access a member of " (.String (.ToString__String member)))]
-      (when (!= ms "")
-        (set! msg (+ msg " with modifiers \"" ms "\"")))
+    (let [msg (+ (.String (.ToString__String c)) " cannot access a member of " (.String (.ToString__String member)))]
+      ;; Reflection.msgSuffix: a member of its package's says so, whatever its other modifiers (jvm-resources-1224)
+      (if (== (bit-and mods (bit-or AccPublic AccProtected AccPrivate)) 0)
+        (set! msg (+ msg " with package access"))
+        (set! msg (+ msg " with modifiers \"" (modifierString mods) "\"")))
       (panic (IllegalAccessException_New_String (Str msg))))))
 
 ;; ---------------------------------------------------------------------------------------
@@ -1324,15 +1347,19 @@ parameter list.\n"
     (append out e)))
 
 (go/method declaredMethodInfo
-  "declaredMethodInfo: the entry of the method name(params) in c's own table, nil if none.\n"
+  "declaredMethodInfo: the entry of the method name(params) in c's own table, nil if none; of several, the one whose
+return type is most specific, whatever their order in the table (Class.searchMethods; java-bridges-1224: j2g's tables
+order a bridge get()Object before get()String, by descriptor).\n"
   ^{:tag (* MethodInfo)} [^{:tag (* Class)} c ^string name ^{:tag (slice (* Class))} params ^bool publicOnly]
   (EnsureMembers (.-info c))
-  (range [i _ (.-Methods (.-info c))]
-    (let [m (addr (aget (.-Methods (.-info c)) i))]
-      (when (and (== (.-Name m) name) (sameParams (.-Params m) params)
-                 (or (not publicOnly) (!= (bit-and (.-Modifiers m) AccPublic) 0)))
-        (return m))))
-  nil)
+  (let [^{:tag (* MethodInfo)} best nil]
+    (range [i _ (.-Methods (.-info c))]
+      (let [m (addr (aget (.-Methods (.-info c)) i))]
+        (when (and (== (.-Name m) name) (sameParams (.-Params m) params)
+                   (or (not publicOnly) (!= (bit-and (.-Modifiers m) AccPublic) 0))
+                   (or (== best nil) (and (!= (.-Return best) (.-Return m)) (.assignableFrom (.-Return best) (.-Return m)))))
+          (set! best m))))
+    best))
 
 (go/method GetMethods__Method1
   "GetMethods__Method1 is Class.getMethods: a new Method per member.\n"
@@ -1387,7 +1414,9 @@ specific; NoSuchMethodException otherwise.\n"
         ^{:tag (* reflMember)} best nil]
     (range [i e (.publicMethods c)]
       (when (and (== (.-Name (.-m e)) n) (sameParams (.-Params (.-m e)) ps))
-        (when (or (== best nil) (.assignableFrom (.-Return (.-m best)) (.-Return (.-m e))))
+        ;; a return type more specific replaces, not an equal one: of two unrelated interfaces' defaults the first
+        ;; (PublicMethods.MethodList.getMostSpecific; java 26's SlIa.dm of jvm-handle-link-1224's SlR4, jrt the last)
+        (when (or (== best nil) (and (!= (.-Return (.-m best)) (.-Return (.-m e))) (.assignableFrom (.-Return (.-m best)) (.-Return (.-m e)))))
           (set! best (addr (aget (.publicMethods c) i))))))
     (when (== best nil)
       (panic (NoSuchMethodException_New_String (.methodToString c n ps))))
@@ -1669,7 +1698,10 @@ package-private writeReplace or readResolve inherited, EnumSet's, was not found)
     (Intern (subslice n _ i))))
 
 
-(go/method IsSynthetic__Z ^bool [^{:tag (* Class)} c] (!= (bit-and (.-Modifiers (.-info c)) AccSynthetic) 0))
+(go/method IsSynthetic__Z
+  "IsSynthetic__Z is Class.isSynthetic: getModifiers() & SYNTHETIC (jdk26u baf63fbe4's Class.java:887), a nested class's the
+InnerClasses entry's flags (GetModifiers__I), not its own (a51b's F2 (b), class-diff-1223).\n"
+  ^bool [^{:tag (* Class)} c] (!= (bit-and (.GetModifiers__I c) AccSynthetic) 0))
 
 
 

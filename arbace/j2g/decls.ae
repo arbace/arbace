@@ -498,10 +498,16 @@
 ;; ---------------------------------------------------------------------------------------
 ;; methods (§5.4)
 
+(defn- last-component-first?
+  "Does record n's equals test its last component first (ObjectMethods.makeEquals: its guards nest from the first outward)?"
+  [_n]
+  true)
+
 (defn- record-object-body
   "A record's derived toString, hashCode or equals, as java.lang.runtime.ObjectMethods makes
-  them: Name[c=v, ...]; 31 * h + the component's hash, in order; the same class and equal
-  components (wrapper compare for primitives, Objects.equals for references)."
+  them: Name[c=v, ...]; 31 * h + the component's hash, in order; the same object, or the same class and
+  equal components, the last first (wrapper compare for primitives; a null reference equal to a null alone,
+  another's equals called)."
   [pkg n mm ps]
   (let [d (a/decl n)
         ;; a component whose type is outside the closed world has no field (class-fields): its
@@ -564,7 +570,7 @@
                                                  (list (js "J2g_ObjEquals") (c/coerce a (:desc cm) "Ljava/lang/Object;" false)
                                                        (c/coerce b (:desc cm) "Ljava/lang/Object;" false)))]
                                          (if (true? acc) e (list 'and acc e))))
-                                     true comps))]
+                                     true (if (last-component-first? n) (reverse comps) comps)))]
            ;; every component's type outside the world (J2g_Missing for each): other is read by none,
            ;; gc's declared and not used (F19's ObjectFactoriesFilter$ValidFilter), so it is used once
            (if (some #{'other} (tree-seq coll? seq ret))
@@ -842,15 +848,18 @@
           :let [impl (m/impl-of n k)]
           :when (not (and leaf (contains? own k) (= n (:owner impl))))
           :let [f (cond
-                    (nil? impl)
+                    (or (nil? impl) (= :conflict (:kind impl)))
                     (let [[name desc] k
                           [ps r] (t/parse-method-desc desc)
                           pn (vec (for [i (range (count ps))] (symbol (str "p" i))))]
                       (list* 'go/method (symbol (nm/method-base name desc))
                              (with-ret (vec (cons (tag 't (list '* (symbol (m/go-name n)))) (param-list pkg ps pn))) pkg r)
                              ;; F2.3: as the JVM (and the evaluator's classes) throw
+                             (if impl
+                               [(list 'panic (list (m/jrt-sym pkg "IncompatibleClassChangeError_New_String")
+                                                   (list (m/jrt-sym pkg "Str") (m/conflict-text name (:owners impl)))))]
                              [(list 'panic (list (m/jrt-sym pkg "AbstractMethodError_New_String")
-                                                 (list (m/jrt-sym pkg "Str") (m/abstract-method-error-text n (:owner mm) k))))]))
+                                                 (list (m/jrt-sym pkg "Str") (m/abstract-method-error-text n (:owner mm) k))))])))
                     (#{:promoted :object} (:kind impl)) nil
                     :else (forwarder pkg n k impl))]
           :when f]

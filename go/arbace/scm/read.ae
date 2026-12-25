@@ -219,6 +219,12 @@ items, else padded with the last element), each element checked as Chez's reader
     (return "unexpected close bracket"))
   "unexpected close parenthesis")
 
+(go/method refused "refused raises the refusal of the one character at the reader, the port left after it as Chez's token reader leaves it.\n"
+  ^any [^{:tag (* reader)} r ^string what]
+  (let [at (.-pos r)]
+    (.next r)
+    (.readFailAt r at "~a syntax is not allowed in #!r6rs mode" (lit (slice any) (Str what)))))
+
 (go/method readFailAt
   "readFailAt raises Chez's read error at position at, its parts in Chez's order: from a port &i/o-port, &lexical, &i/o-read,
 &format, &who read, the port the last irritant (format-indirect.chez, fmt-edges.chez; scheme-format-1223); from text &lexical and
@@ -248,6 +254,10 @@ items, else padded with the last element), each element checked as Chez's reader
 
 (go/func isDelim "isDelim is whether c ends a token (whitespace, ( ) [ ] \" ; and #).\n" ^bool [^rune c]
   (or (isWS c) (== c \() (== c \)) (== c \[) (== c \]) (== c \") (== c 59) (== c \#)))
+
+(go/func isPrefix "isPrefix is whether c, no delimiter of the report's, ends a token in Chez's lexical mode all the same: ' ` , { } (a'b is a, 'b).\n"
+  ^bool [^rune c]
+  (or (== c \') (== c \`) (== c \,) (== c \{) (== c \})))
 
 (go/func isHex ^bool [^rune c]
   (or (and (>= c \0) (<= c \9)) (and (>= c \a) (<= c \f)) (and (>= c \A) (<= c \F))))
@@ -296,6 +306,8 @@ items, else padded with the last element), each element checked as Chez's reader
           (break))
         (when (and (isDelim c) (not (and hashOK (== c \#))))
           (break))
+        (when (and (.-r7rs r) (isPrefix c))
+          (break))
         (when (and (== (len out) 1) (== (aget out 0) \.) (or (== c \') (== c \`) (== c \,)))
           (break))
         (.next r)
@@ -317,6 +329,17 @@ items, else padded with the last element), each element checked as Chez's reader
                   (when (and (> n 0) ok4 (== sc 59))
                     (.next r)
                     (set! out (append out sc))))))))))
+    out))
+
+(go/method plainToken "plainToken reads the characters up to the next delimiter or backslash (R7RS's mode).\n"
+  ^{:tag (slice rune)} [^{:tag (* reader)} r]
+  (let [^{:tag (slice rune)} out nil]
+    (while true
+      (let [(values c ok) (.peek r)]
+        (when (or (not ok) (isDelim c) (isPrefix c) (== c \\))
+          (break))
+        (.next r)
+        (set! out (append out c))))
     out))
 
 (go/method skipAtmosphere "skipAtmosphere skips whitespace, comments, directives and datum comments.\n" [^{:tag (* reader)} r]
@@ -533,13 +556,69 @@ items, else padded with the last element), each element checked as Chez's reader
         (set! name (FoldCase name)))
       (Intern name))))
 
+(go/method symbol "symbol is the symbol at the reader in R7RS's mode, in parts as Chez reads it: |...| anywhere in it, each character of it
+itself (a|b c|d is ab cd), \\x41; and a backslash before any other character outside the bars; one that begins with a bar has R7RS's
+escapes in that part (readBar). A symbol with a bar, or a backslash before another character than x, is not folded
+(scheme-reader-port-1224). out: its characters read before.\n"
+  ^any [^{:tag (* reader)} r ^{:tag (slice rune)} out]
+  (let [bars false
+        asis false]
+    (while true
+      (let [(values c ok) (.peek r)]
+        (when (or (not ok) (isDelim c) (isPrefix c))
+          (break))
+        (.next r)
+        (cond
+          (and (== c \|) (not bars) (== (len out) 0))
+          (do (set! out (.readBar r)) (set! bars true))
+          (== c \|)
+          (do
+            (set! bars true)
+            (while true
+              (let [(values d ok2) (.next r)]
+                (when (not ok2)
+                  (return (.readEof r "symbol")))
+                (when (== d \|)
+                  (break))
+                (set! out (append out d)))))
+          (== c \\)
+          (let [(values d ok2) (.next r)]
+            (when (not ok2)
+              (return (.readEof r "symbol")))
+            (if (== d \x)
+              (set! out (append out (.hexEscape r (- (.-pos r) 2))))
+              (do (set! asis true) (set! out (append out d)))))
+          :else (set! out (append out c)))))
+    (let [name (conv string out)]
+      (when (and (.-fold r) (not bars) (not asis))
+        (set! name (FoldCase name)))
+      (Intern name))))
+
+(go/method hexEscape "hexEscape is the character of a symbol's \\x41; escape that began at at, the x consumed.\n" ^rune [^{:tag (* reader)} r ^int at]
+  (let [^{:tag (slice rune)} hx nil]
+    (while true
+      (let [(values e ok) (.peek r)]
+        (when (not ok)
+          (.readEof r "symbol"))
+        (when (and (== e 59) (> (len hx) 0))
+          (.next r)
+          (break))
+        (when (not (isHex e))
+          (.readFailAt r at "invalid character ~c in symbol hex escape" (lit (slice any) (conv Char e))))
+        (.next r)
+        (set! hx (append hx e))))
+    (let [(values v good) (hexValue hx)]
+      (when (not good)
+        (.readFail r "invalid code point in symbol hex escape"))
+      (conv rune v))))
+
 ;; R7RS's |...| identifier: the bar consumed; \x41; and \a \b \t \n \r \\ \| escapes, no case folding.
-(go/method readBarSymbol ^any [^{:tag (* reader)} r]
+(go/method readBar ^{:tag (slice rune)} [^{:tag (* reader)} r]
   (let [^{:tag (slice rune)} out nil]
     (while true
       (let [(values c ok) (.next r)]
         (when (not ok)
-          (return (.readEof r "symbol")))
+          (.readEof r "symbol"))
         (when (== c \|)
           (break))
         (when (!= c \\)
@@ -547,28 +626,16 @@ items, else padded with the last element), each element checked as Chez's reader
           (continue))
         (let [(values d ok2) (.next r)]
           (when (not ok2)
-            (return (.readEof r "symbol")))
+            (.readEof r "symbol"))
           (switch d
             (case [\a] (set! out (append out 7)))
             (case [\b] (set! out (append out 8)))
             (case [\t] (set! out (append out 9)))
             (case [\n] (set! out (append out 10)))
             (case [\r] (set! out (append out 13)))
-            (case [\x]
-              (let [^{:tag (slice rune)} hx nil]
-                (while true
-                  (let [(values e ok3) (.next r)]
-                    (when (not ok3)
-                      (return (.readEof r "symbol")))
-                    (when (== e 59)
-                      (break))
-                    (set! hx (append hx e))))
-                (let [(values v good) (hexValue hx)]
-                  (when (not good)
-                    (return (.readFail r "invalid code point in symbol hex escape")))
-                  (set! out (append out (conv rune v))))))
+            (case [\x] (set! out (append out (.hexEscape r (- (.-pos r) 2)))))
             (default (set! out (append out d)))))))
-    (Intern (conv string out))))
+    out))
 
 (go/func R6RSRefused "R6RSRefused is whether the number token tok, which string->number reads (and, since SCS19 (b), string->number itself), is past R6RS 4.2.1's grammar in R6RS's syntax (SCS18 (b): the report, not Chez): a <naninf> not in lower case (+INF.0) or a <mantissa width> after a radix other than 10 (#x1|53). Neither with R7RS's syntax or ChezLex.\n"
   ^bool [^bool r7rs ^string tok]
@@ -876,6 +943,11 @@ position, sfmt-review.chez).\n"
             (set! c (aget rs 0))
             (let [(values p ok2) (.peek r)]
               (when ok2 (set! c p))))
+          ;; scheme-reader-port-1224: Chez's box syntax under #!r6rs, in its words
+          (when (and (== c \&) (not (.-r7rs r)) (not ChezLex))
+            (when (== (len rs) 0)
+              (.next r))
+            (return (.readFailAt r (.-start r) "~a syntax is not allowed in #!r6rs mode" (lit (slice any) (Str "#& box")))))
           (.readFailAt r (.-start r) "invalid sharp-sign prefix #~c" (lit (slice any) (conv Char c))))))))
 
 (go/method datum "datum reads one datum, end of text an error (reading what).\n" ^any [^{:tag (* reader)} r ^string what]
@@ -919,16 +991,27 @@ position, sfmt-review.chez).\n"
             (return (.prefixed r "unquote-splicing" 2)))
           (return (.prefixed r "unquote" 1))))
       (case [\{]
-        (return (.readFail r "~a syntax is not allowed in #!r6rs mode" (Str "open brace"))))
+        (return (.refused r "open brace")))
       (case [\}]
-        (return (.readFail r "~a syntax is not allowed in #!r6rs mode" (Str "close brace"))))
+        (return (.refused r "close brace")))
       (case [\|]
         (when (.-r7rs r)
-          (.next r)
-          (return (.readBarSymbol r)))
-        (return (.readFail r "~a syntax is not allowed in #!r6rs mode" (Str "|...| symbol escape"))))
+          (return (.symbol r nil)))
+        (return (.refused r "|...| symbol escape")))
       (case [\#]
         (return (.hash r))))
+    ;; (what begins as a number does, +a or 1+, is a token, its bars its own characters, up to a backslash; -> and .. begin a symbol)
+    (when (.-r7rs r)
+      (let [parts (not (or (isDigit c) (== c \+)))]
+        (when (or (== c \-) (== c \.))
+          (let [(values d ok2) (.peek2 r)]
+            (set! parts (and ok2 (or (and (== c \-) (== d \>)) (and (== c \.) (== d \.)))))))
+        (when parts
+          (return (.symbol r nil))))
+      (let [tok (.plainToken r) (values p more) (.peek r)]
+        (when (and more (== p \\))
+          (return (.symbol r tok)))
+        (return (.classify r tok))))
     (let [tok (.token r false)
           (values _ more) (.peek r)]
       (when (not more)
@@ -947,6 +1030,8 @@ position, sfmt-review.chez).\n"
   ^any [^CharSource src]
   (ReadDatumBy src "read"))
 
+(go/var ^{:tag bool :doc "ReadFold is whether (case-sensitive) is #f: a datum read from a port is folded unless it says #!no-fold-case (scheme-params-1224).\n"} ReadFold false)
+
 (go/func ReadDatumBy "ReadDatumBy is ReadDatum, the errors' &who who when src is a port (get-datum's own, sfmt-review.chez).\n"
   ^any [^CharSource src ^string who]
   (let [r (addr (lit reader :src src :who who))
@@ -957,6 +1042,8 @@ position, sfmt-review.chez).\n"
     ;; SF2: a port's positions count from its start, as Chez's (the characters read before this read)
     (let [(values p isPort) (assert (* Port) src)]
       (when isPort
+        (when ReadFold
+          (set! (.-fold r) true))
         (set! (.-pos r) (.-nch p))))
     (set! (.-r7rs r) R7RS)
     (let [(values ms ok2) (assert ModeState src)]

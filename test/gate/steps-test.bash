@@ -34,7 +34,7 @@ ok() { n=$((n + 1)); echo "ok   $*"; }
 no() { n=$((n + 1)); bad=$((bad + 1)); echo "FAIL $*"; }
 r=$t/root; mkdir -p "$r"/{bin,test/gate,test/oracle,test/c/host,seed,jdk/javac,arbace,go,overlay,x509roots,tamago/goroot,tools/godump,core,.tmp/tmp,target/seed} "$t"/{goroot/{src,test,bin},jdk}
 cp -r "$here/bin/lib" "$r/bin/"; cp "$gate" "$r/bin/gate"; cp "$here/bin/gate-lane" "$here/bin/heavy-lock" "$r/bin/"; chmod +x "$r/bin/gate"
-for f in plan crops lanes clean; do cp "$here/test/gate/$f.ae" "$r/test/gate/"; done
+for f in plan sourced crops lanes clean; do cp "$here/test/gate/$f.ae" "$r/test/gate/"; done
 if [ -n "${STEPS_TEST_SED:-}" ]; then
   f=${STEPS_TEST_SED%%:::*}; cp "$r/$f" "$t/unedited"; sed -i -E "${STEPS_TEST_SED#*:::}" "$r/$f"
   cmp -s "$r/$f" "$t/unedited" && { echo "STEPS_TEST_SED changes nothing in $f"; exit 0; }   # (a pass here is a mutant that survives)
@@ -61,6 +61,8 @@ fake javac-vendor 'echo built'
 # the steps' tool: notes that it ran; hook/NAME a script run in the step (a failure, an edit while it runs); the paths in its text, since the
 # gate drops a variable a tool reads
 fake tool 'echo "ran $1"; echo "$1" >> "'"$t"'/ran/log"; [ ! -f "'"$t"'/hook/$1" ] || . "'"$t"'/hook/$1"'
+# (the fake tool sources a hook the control writes: a path no text gives, so judged, as the planner asks of this checkout's own)
+printf '{"bin/tool" {"%s/hook/$1" ["a hook a control writes under the test scratch"]}}\n' "$t" > "$r/test/gate/source-judged.edn"
 printf 'check-makefile:\n\t@true\n' > "$r/Makefile"; printf '/.tmp/\n/target/\n*.o\n' > "$r/.gitignore"
 echo c > "$r/core/z"; echo o > "$r/core/other"; echo d > "$r/doc.txt"
 cat > "$r/test/gate/steps.edn" <<'EOT'

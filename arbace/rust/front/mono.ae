@@ -245,7 +245,6 @@
       ;; (queue 600b: not an ADT the interface holds, a unit struct named in upper case: alloc's btree `marker::KV`, a type)
       (and (nil? (get (:kinds c/*std*) p)) (not (contains? (:adts c/*si*) p)) (some? (re-matches #"_*[A-Z][A-Z0-9_]*" (peek (str/split p #"::")))))))))
 
-(declare rustc-def-index)
 (def ^:dynamic *def-order* nil)   ; atom: {id rustc-index}
 
 (defn def-key
@@ -256,14 +255,7 @@
     (number? d) (let [x (c/def-of d)]
                   {:data (let [[k n] (:data x)] (if (= k :crate) [:crate] [k (some-> n str)]))
                    :parent (let [p (:parent x)] (if (= 0 p) [:crate (:name *local*) :local] p))
-                   ;; RF14: an impl's disambiguator is its place among its parent's impls in rustc's order of definitions (a
-                   ;; derive's impls after the crate's other items: rustc-def-index), not the source's
-                   :dis (if (and (= :impl (first (:data x))) *def-order*)
-                          (let [i (rustc-def-index d)]
-                            (count (filter #(and (= (:parent x) (:parent %)) (= :impl (first (:data %))) (not= d (:id %))
-                                                 (< (long (rustc-def-index (:id %))) (long i)))
-                                           (c/defs))))
-                          (or (:disamb x) 0))})
+                   :dis (or (:disamb x) 0)})
     :else (let [segs (str/split d #"::") last-seg (peek segs)
                 parent (if (= 2 (count segs)) [:crate (first segs)] (str/join "::" (pop segs)))]
             (if (= 1 (count segs))
@@ -1079,13 +1071,15 @@
 (defn- tail-field "The struct ADT's last field's type at ARGS, normalized; nil without a field" [adt args]
   (some-> (peek (vec (first (variant-fields adt args)))) erase-regions normal))
 
+(declare trait-implies-sized?)
 (defn- declared-unsized?
   "Whether the struct ADT's last field is of a type that is not Sized where the struct is declared (StructKind::MaybeUnsized): its struct tail there a
-  slice, str or a trait object, a parameter or an associated type without a Sized bound"
+  slice, str or a trait object, a parameter or an associated type without a bound that makes it Sized (rust-numbering-1224: Clone, Copy or a
+  trait of the program's under one: rustc asks the declaration's own bounds, elaborated)"
   [adt args]
   (let [std (when-not (number? adt) (try (src-adt adt) (catch Throwable _ nil)))
         marks (vec (map-indexed (fn [i a] (if (type-arg? a) [:param i (str "#" i)] a)) args))
-        sized-tr? (fn [tr] (= (c/lang "sized") (or (c/ext-of-local tr) tr)))
+        sized-tr? (fn [tr] (or (= (c/lang "sized") (or (c/ext-of-local tr) tr)) (and (not= tc/*fault* "rf-sized-alone") (trait-implies-sized? tr))))
         env (delay (if (number? adt) (vec (for [cl (c/explicit-clauses adt) :when (and (= :trait (first cl)) (sized-tr? (first (second cl))))]
                                             (erase-regions (first (second (second (c/subst cl marks)))))))
                        []))
@@ -2630,43 +2624,13 @@
                (when-let [r (System/getenv "RF_SRC_ROOT")] (let [g (File. ^String r f)] (when (.exists g) (.getPath g))))
                f))))
 
-;; rust-unsize-run-1224: a function's own types too (rustc collects a derive's item, wherever it stands, when it expands it: after every item with
-;; none), several items on one line told apart by what stands before the item: its attributes, or another item
-(defn- derive-item? [d]
-  (when (and (or (= 0 (:parent d)) (not= tc/*fault* "rf-derive-order")) (#{"Struct" "Enum" "Union"} (:kind d)) (vector? (:span (:node d))))
-    (let [lines (or (c/source-lines) (vec (str/split-lines (root-source))))
-          l (dec (long (first (:span (:node d)))))
-          line (nth lines l "")
-          before (subs line 0 (min (count line) (max 0 (dec (long (second (:span (:node d))))))))
-          ;; (the item's attributes, wherever its lines break; comments left out)
-          text (-> (str/join "\n" (conj (vec (map #(nth lines % "") (range (max 0 (- l 30)) l))) before))
-                   (str/replace #"(?s)/\*.*?\*/" " ") (str/replace #"//[^\n]*\n" "\n"))
-          own (subs line (count before))]
-      (or (some? (re-find #"#\[(derive\(|cfg_attr\([^\]]*derive\()[^\]]*\]\s*(#\[[^\]]*\]\s*)*$" text))
-          (and (str/starts-with? own "#[") (str/includes? own "#[derive("))))))
-
-(defn- subtree? [ds root id] (loop [x id] (cond (nil? x) false (= x root) true :else (recur (:parent (nth ds x))))))
-
-
 (defn rustc-def-index
-  "The DefIndex rustc gives a local definition: the def collector's order with what our collection does not keep (the
-  injected `extern crate` and prelude import, a variant's explicit discriminant's anonymous constant after its children),
-  an item with `#[derive]` (and the impls its derives make, which follow it) collected after the crate's other items"
+  "The DefIndex rustc gives a local definition: the def collector's order (collect's number-defs!: by fragment, then the
+  text's) with what our collection does not keep (the injected `extern crate` and prelude import, a variant's explicit
+  discriminant's anonymous constant after its children)"
   [id]
   (when-not @*def-order*
-    (let [ds (vec (c/defs))
-          derived (set (for [d ds :when (derive-item? d)
-                             :let [end-line (nth (:span (:node d)) 2) end-col (nth (:span (:node d)) 3)
-                                   ;; the impls its derives make follow it, their spans within the item's lines
-                                   derived-impl? (fn [x] (and (str/starts-with? (str (:kind x)) "Impl")
-                                                              (let [sp (:span (:node x))] (or (not (vector? sp)) (< (long (first sp)) (long end-line))
-                                                                                              (and (= (long (first sp)) (long end-line)) (< (long (second sp)) (long end-col)))))))
-                                   nxt (some #(when (and (> (:id %) (:id d)) (= (:parent d) (:parent %)) (not (derived-impl? %))) (:id %)) ds)
-                                   ;; (the last of its function: its own children, and its impls')
-                                   nxt (or nxt (when (not= 0 (:parent d)) (some #(when (and (> (:id %) (:id d)) (not (subtree? ds (:parent d) (:id %)))) (:id %)) ds)))]
-                             x ds :when (and (>= (:id x) (:id d)) (or (nil? nxt) (< (:id x) nxt)))]
-                         (:id x)))
-          order (concat (remove #(derived (:id %)) (rest ds)) (filter #(derived (:id %)) (rest ds)))
+    (let [order (c/by-fragment)
           idx (loop [ds order i 3 acc {}]
                 (if-let [d (first ds)]
                   (let [acc (assoc acc (:id d) i)
@@ -3096,13 +3060,15 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; the record's type forms as types (for the layouts of the types core's bodies use), and the types' texts
 
-(defn- local-adt-by-path
+(defn local-adt-by-path
   "(rust-front-diff-2-1223: a DefId's path writes a raw name without its `r#`, a printed path with it; rust-front-diff-4-1224: and a type of
-  another block of the same name with its disambiguator, `main::A#2`, *distinct-paths*' `main::A{2}`)"
+  another block of the same name with its disambiguator, `main::A#2`, *distinct-paths*' `main::A{2}`; rust-numbering-1224: the DefId's own path
+  first, `{impl#0}::go::A#2` of a method's block, which is printed `S::go::A{2}`)"
   [^String p]
+  (or (when-not (= tc/*fault* "rf-raw-path") (let [q (str/replace p "r#" "")] (some #(when (and (#{"Struct" "Enum" "Union"} (:kind %)) (= q (str/replace (c/raw-path %) "r#" ""))) (:id %)) (c/defs))))
   (let [bare #(str/replace % "r#" "") p (str/replace (bare p) #"([^#{}:])#(\d+)(?=::|$)" "$1{$2}")]
     (binding [c/*distinct-paths* (or c/*distinct-paths* (atom nil))]
-      (some #(when (and (#{"Struct" "Enum" "Union"} (:kind %)) (= p (bare (binding [c/*in-value* false] (c/print-def-path (:id %) []))))) (:id %)) (c/defs)))))
+      (some #(when (and (#{"Struct" "Enum" "Union"} (:kind %)) (= p (bare (binding [c/*in-value* false] (c/print-def-path (:id %) []))))) (:id %)) (c/defs))))))
 
 (defn- split-top
   "TEXT's comma-separated parts at depth 0 of (), <> and []"

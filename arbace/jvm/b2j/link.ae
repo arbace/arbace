@@ -1,0 +1,554 @@
+;; b2j's linkage of members (doc/jvm/B2J.md §7, "One resolution"): what the resolution of a class, a
+;; field, a method or a method handle's reference fails with, by data alone, in the order and with the texts of jdk26u's
+;; LinkResolver (interpreter/linkResolver.cpp, runtime/reflection.cpp, classfile/defaultMethods.cpp), as the .class loader has
+;; it over the classes it defined (arbace/lang/BytecodeCode.ae's resolveMethod, resolveField, checkTag, checkMember;
+;; Bytecode.ae's defaultMethod). b2j has every class of the class path at hand when it lifts one, so a fault found here is
+;; certain, and is thrown where the instruction runs. A crop's namespace (arbace_crop_paths), evaluated from the checkout.
+;;
+;; The classes are read through a function look of an internal name, giving a view or nil (not known):
+;;   {:name N :access FLAGS :itf BOOLEAN :super N-or-nil :interfaces [N ...]
+;;    :method (fn [name desc] FLAGS-or-nil) :field (fn [name desc] FLAGS-or-nil)      ; the members it declares
+;;    :methods [[NAME DESC FLAGS] ...]                                                ; of a lifted class alone
+;;    :host N                                                                         ; its nest's host
+;;    :world (fn [kind name desc] [HOLDER FLAGS]-or-nil)}                             ; a class of the world's: the whole search
+;;                                                                                    ; from it (kind :method, :ctor, :field)
+;; A fault is [KIND MESSAGE], KIND the error's simple name (arbace.jvm.b2j.Rt/link's); in a message {loader} is the lifted class's
+;; loader and {module} its module, known when it runs.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.jvm.b2j.link
+  (:require [arbace.string :as str]
+            [arbace.jvm.b2j.types :as t]))
+
+(defn ctl?
+  "Whether negative control n runs (doc/core/SPEC.md §49's table; core.jvm-eval)."
+  [n]
+  (= n (System/getenv "ARBACE_CORE_CONTROL")))
+
+(defn- has? [flags bit] (pos? (bit-and (long (or flags 0)) (long bit))))
+
+(defn dotted ^String [^String n] (str/replace n "/" "."))
+
+(defn java-type
+  "Descriptor d as the messages write a type."
+  ^String [^String d]
+  (case (.charAt d 0)
+    \I "int" \J "long" \F "float" \D "double" \Z "boolean" \B "byte" \C "char" \S "short" \V "void"
+    \[ (str (java-type (subs d 1)) "[]")
+    (dotted (subs d 1 (dec (count d))))))
+
+(defn method-text
+  "The method as HotSpot's linkage errors name it (Method::external_name): 'RESULT OWNER.NAME(PARAMETERS)'."
+  [owner name desc]
+  (let [[ps ret] (t/method-desc desc)]
+    (str "'" (java-type ret) " " (dotted owner) "." name "(" (str/join ", " (map java-type ps)) ")'")))
+
+(defn- package [^String n] (let [i (.lastIndexOf n "/")] (if (neg? i) "" (subs n 0 i))))
+
+(defn- world? [v] (some? (:world v)))
+
+(defn- below?
+  "Whether class a is b or has it above it."
+  [look a b]
+  (loop [todo [a] seen #{}]
+    (if-let [x (peek todo)]
+      (cond (= x b) true
+            (seen x) (recur (pop todo) seen)
+            :else (let [v (look x)] (recur (into (pop todo) (remove nil? (cons (:super v) (:interfaces v)))) (conj seen x))))
+      false)))
+
+(defn assignable?
+  "Whether a value of reference type (a descriptor) d is one of type to; nil when a class above d's is not known."
+  [look ^String d ^String to]
+  (let [arr? (fn [^String x] (str/starts-with? x "["))
+        n (fn [^String x] (subs x 1 (dec (count x))))]
+    (cond (or (= d to) (= to "Ljava/lang/Object;")) true
+          (and (arr? d) (arr? to)) (if (and (#{\L \[} (.charAt d 1)) (#{\L \[} (.charAt to 1))) (assignable? look (subs d 1) (subs to 1)) false)
+          (arr? d) (contains? #{"Ljava/lang/Cloneable;" "Ljava/io/Serializable;"} to)
+          (not (str/starts-with? d "L")) false
+          (arr? to) false
+          (below? look (n d) (n to)) true
+          :else (let [known? (fn known? [x] (or (nil? x) (when-let [v (look x)] (and (known? (:super v)) (every? known? (:interfaces v))))))]
+                  (when (known? (n d)) false)))))
+
+(defn class-text
+  "Class.toString of the class of descriptor d."
+  [look ^String d]
+  (cond (str/starts-with? d "[") (str "class " (dotted d))
+        (str/starts-with? d "L") (let [n (subs d 1 (dec (count d)))] (str (if (:itf (look n)) "interface " "class ") (dotted n)))
+        :else (java-type d)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; access (JVMS 5.4.4)
+
+(defn- where [look n]
+  (let [v (look n)] (if (world? v) (:module v) "unnamed module of loader {loader}")))
+
+(defn- modules [look a b]
+  (let [x (where look a) y (where look b)]
+    (if (= x y)
+      (str " (" (dotted a) " and " (dotted b) " are in " x ")")
+      (str " (" (dotted a) " is in " x "; " (dotted b) " is in " y ")"))))
+
+(defn class-ok?
+  "Whether class me may name class n (one not known: yes, its own failure comes first)."
+  [look me n]
+  (let [v (look n)]
+    (or (nil? v) (= n me) (has? (:access v) 1) (= (package me) (package n)) (ctl? "b2j-class-access"))))
+
+(defn class-fault
+  "The IllegalAccessError of class me naming class n (internal; an array's its element), or nil."
+  [look me ^String n]
+  (let [e (str/replace n #"^\[+" "")
+        e (cond (= e n) n (str/starts-with? e "L") (subs e 1 (dec (count e))) :else nil)]
+    (when (and e (not (class-ok? look me e)))
+      ["IllegalAccessError" (str "failed to access class " (dotted e) " from class " (dotted me) (modules look e me))])))
+
+(defn new-fault
+  "What new of class n in class me fails with: its access, then the InstantiationError of an interface or an abstract class."
+  [look me n]
+  (or (class-fault look me n)
+      (when (has? (:access (look n)) 0x0600) ["InstantiationError" (dotted n)])))
+
+(defn- host [look n] (or (:host (look n)) n))
+
+(defn- member-ok?
+  "Whether class me may use a member of access flags fl declared by holder through a reference to class c (verify_member_access)."
+  [look me c holder fl]
+  (cond (or (= me holder) (has? fl 1)) true
+        (has? fl 2) (= (host look me) (host look holder))
+        (= (package me) (package holder)) true
+        (ctl? "b2j-member-access") true
+        :else (and (has? fl 4) (not (:itf (look me))) (below? look me holder)
+                   (or (has? fl 8) (= c holder) (below? look me c) (below? look c me)))))
+
+(defn foreign-protected?
+  "Whether the member found ([HOLDER FLAGS]) is protected in another package than class me's."
+  [me [h f]]
+  (and (= 4 (bit-and (long (or f 0)) 7)) (not= (package me) (package h))))
+
+(defn- lookup-ok?
+  "The same as MethodHandles.Lookup asks it, which wants a static protected member too through a class above or below me."
+  [look me c holder fl]
+  (and (member-ok? look me c holder fl)
+       (or (not (foreign-protected? me [holder fl])) (not (has? fl 8))
+           (below? look me c) (below? look c me))))
+
+(defn- tried [look me holder fl what]
+  ["IllegalAccessError" (str "class " (dotted me) " tried to access " (when (has? fl 0x0400) "abstract ") (when (has? fl 4) "protected ")
+                             (when (has? fl 2) "private ") what (modules look me holder))])
+
+(defn- refused
+  "MethodHandles.Lookup's refusal of a handle constant: an IllegalAccessError, its cause the IllegalAccessException."
+  [me why what]
+  ["IllegalAccessException" (str why ": " what ", from class " (dotted me) " ({module})")])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; lookup (JVMS 5.4.3.2 to 5.4.3.4)
+
+(defn find-method
+  "The method name desc resolves to from class or interface owner: [HOLDER FLAGS], :none, or nil when a class above it is not
+  known. A constructor is its class's own. Of a superinterface neither a static nor a private one is found, and of Object, for
+  an interface, a public one alone."
+  [look owner name desc]
+  (if (= name "<init>")
+    (let [v (look owner)]
+      (cond (nil? v) nil
+            (world? v) (or ((:world v) :ctor name desc) :none)
+            :else (if-let [f ((:method v) name desc)] [owner f] :none)))
+    (let [itf (:itf (look owner))
+          unknown (volatile! false)
+          seen (volatile! #{})]
+      (letfn [(in [n]
+                (when (and n (not (@seen n)))
+                  (vswap! seen conj n)
+                  (let [v (look n)]
+                    (cond
+                      (nil? v) (do (vreset! unknown true) nil)
+                      (world? v) (when-let [[h f :as hit] ((:world v) :method name desc)]
+                                   (when-not (or (and itf (= h "java/lang/Object") (not (and (has? f 1) (not (has? f 8)))))
+                                                 (and (not= h owner) (has? f 0x000A) (:itf (look h))))
+                                     hit))
+                      :else (or (when-let [f ((:method v) name desc)]
+                                  (when (or (= n owner) (not (:itf v)) (not (has? f 0x000A))) [n f]))
+                                (in (:super v))
+                                (some in (:interfaces v)))))))]
+        (or (in owner) (when-not @unknown :none))))))
+
+(defn find-field
+  "The field name of type desc from class owner: [HOLDER FLAGS], :none or nil, as find-method."
+  [look owner name desc]
+  (let [unknown (volatile! false)
+        seen (volatile! #{})]
+    (letfn [(in [n]
+              (when (and n (not (@seen n)))
+                (vswap! seen conj n)
+                (let [v (look n)]
+                  (cond (nil? v) (do (vreset! unknown true) nil)
+                        (world? v) ((:world v) :field name desc)
+                        :else (or (when-let [f ((:field v) name desc)] [n f])
+                                  (some in (:interfaces v))
+                                  (in (:super v)))))))]
+      (or (in owner) (when-not @unknown :none)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the superinterfaces' methods (JVMS 5.4.3.3's maximally specific ones, 5.4.6 step 2)
+
+(defn- interface-methods
+  "The methods name desc that n and the interfaces above it declare, neither static nor private, [[HOLDER FLAGS] ...], in
+  HotSpot's order; the world's interfaces not weighed."
+  [look n name desc]
+  (let [out (volatile! [])]
+    ((fn in [n]
+       (when-let [v (when n (look n))]
+         (when-not (world? v)
+           (when (:itf v)
+             (when-let [f ((:method v) name desc)]
+               (when-not (or (has? f 0x000A) (some #(= n (first %)) @out)) (vswap! out conj [n f]))))
+           (in (:super v))
+           (run! in (:interfaces v)))))
+     n)
+    @out))
+
+(defn default-method
+  "Which of the interfaces' methods name desc class or interface n has: [:one HOLDER], [:conflict MESSAGE] of two or more
+  defaults, [:abstract HOLDER], or nil when there is none."
+  [look n name desc]
+  (let [ms (interface-methods look n name desc)
+        top (remove (fn [[h]] (some (fn [[o]] (and (not= o h) (below? look o h))) ms)) ms)
+        defaults (remove (fn [[_ f]] (has? f 0x0400)) top)]
+    (cond (empty? ms) nil
+          (= 1 (count defaults)) [:one (first (first defaults))]
+          (seq defaults) [:conflict (str "Conflicting default methods:" (apply str (map (fn [[h]] (str " " h "." name)) ms)))]
+          :else [:abstract (first (first top))])))
+
+(defn- a-default?
+  "Whether an interface of the program's above class n declares a default: HotSpot then processes the defaults of n, and each
+  method they leave abstract is \"Method N.KEY is abstract\" (defaultMethods.cpp's create_defaults_and_exceptions)."
+  [look n]
+  (loop [todo [n] seen #{}]
+    (when-let [x (peek todo)]
+      (let [v (when-not (seen x) (look x))]
+        (cond (or (nil? v) (world? v)) (recur (pop todo) (conj seen x))
+              (and (:itf v) (some (fn [[nm _ f]] (not (or (has? f 0x040A) (= nm "<clinit>")))) (:methods v))) true
+              :else (recur (into (pop todo) (remove nil? (cons (:super v) (:interfaces v)))) (conj seen x)))))))
+
+(defn- world-default?
+  "Whether class n has method name desc of an interface of the world with a body, by its superclasses or interfaces: a program's
+  interface that declares it again without one then leaves it abstract as a-default?'s do (world-conflict-1224)."
+  [look n name desc]
+  (loop [todo [n] seen #{}]
+    (when-let [x (peek todo)]
+      (let [v (when-not (seen x) (look x))]
+        (cond (nil? v) (recur (pop todo) (conj seen x))
+              (world? v) (let [[h f] ((:world v) :method name desc)]
+                           (if (and h (not (has? f 0x040A)) (:itf (look h))) true (recur (pop todo) (conj seen x))))
+              :else (recur (into (pop todo) (remove nil? (cons (:super v) (:interfaces v)))) (conj seen x)))))))
+
+(defn- abstract-text [n nm d] ["AbstractMethodError" (str "Method " n "." nm d " is abstract")])
+
+(defn- by-class
+  "The nearest of class n and its superclasses that has an instance method name desc not private: [HOLDER FLAGS], or nil."
+  [look n name desc]
+  (loop [n n]
+    (when-let [v (when n (look n))]
+      (if (world? v)
+        (let [[h f :as hit] ((:world v) :method name desc)] (when (and hit (not (has? f 0x000A)) (not (:itf (look h)))) hit))
+        (let [f ((:method v) name desc)] (if (and f (not (has? f 0x000A))) [n f] (recur (:super v))))))))
+
+;; the method a call runs, chosen by the receiver's class (JVMS 5.4.5, 5.4.6), where the forms choose by name and descriptor
+;; alone: a package-private method is overridden in its package only, and an interface's method that a class has no public
+;; one of is out of reach through the interface (6.5 invokeinterface). Such a method has another name in the forms, the class's
+;; own by reflection (arbace.jvm.b2j's define-lifted)
+
+(defn- interface-gives?
+  "Whether an interface above class n, the world's too, has an instance method name desc."
+  [look n name desc]
+  (loop [todo [n] seen #{}]
+    (when-let [x (peek todo)]
+      (let [v (when-not (seen x) (look x))]
+        (cond (nil? v) (recur (pop todo) (conj seen x))
+              (and (:itf v) (if (world? v)
+                              (when-let [[h f] ((:world v) :method name desc)] (and (not= h "java/lang/Object") (not (has? f 0x000A))))
+                              (when-let [f ((:method v) name desc)] (not (has? f 0x000A)))))
+              true
+              :else (recur (into (pop todo) (remove nil? (cons (:super v) (:interfaces v)))) (conj seen x)))))))
+
+(defn- open? [f] (has? f 5))
+
+(def ^:dynamic *lines*
+  "The methods [NAME DESC] some class has beside a package-private one of a superclass of another package, when every class of
+  the program is known (b2j lift -o: lines); nil when a class may come later (b2j run): any may be one."
+  nil)
+
+(defn lines
+  "*lines* of the classes cs, {CLASS [SUPER [[NAME DESC FLAGS] ...]]}."
+  [cs]
+  (let [open (into {} (for [[c [_ ms]] cs] [c (set (for [[nm d f] ms :when (not (has? f 0x000F))] [nm d]))]))]
+    (set (for [[c [super ms]] cs
+               [nm d f] ms
+               :when (not (or (has? f 0x000A) (= nm "<init>") (= nm "<clinit>")))
+               :when (some #(and (not= (package c) (package %)) (contains? (open %) [nm d])) (take-while cs (iterate #(first (cs %)) super)))]
+           [nm d]))))
+
+(defn method-names
+  "The names in the forms of lifted class h's own method name desc: name alone, or, for each line of overriding methods it is
+  of (JVMS 5.4.5), name or NAME$b2j$N, N the place of the line's first class among those above h that have the method, from the
+  top: a line that starts with a package-private method, but in a final class or where *lines* has none (a class below, of another package, may have a
+  method of the name that does not override it and is an interface's; no class above it can tell), or with one not public that
+  an interface of its class gives. The line of a public or protected method, one at most, keeps the name, as the interfaces'
+  callers have it. The method has the first name, the plain one if it is of that line; the others are of lines it overrides too."
+  [look h name desc]
+  (let [own (when-let [m (:method (look h))] (m name desc))]
+    (if (or (nil? own) (ctl? "b2j-lines") (has? own 0x000A) (:itf (look h)) (= name "<init>") (= name "<clinit>"))
+      [name]
+      (let [ds (loop [n h out ()]
+                 (let [v (when n (look n))]
+                   (if (:method v)
+                     (let [f ((:method v) name desc)] (recur (:super v) (if (and f (not (has? f 0x000A))) (cons [n f] out) out)))
+                     (vec out))))]
+        (if (every? (fn [[_ f]] (has? f 5)) (if (some (fn [[c f]] (and (not (has? f 1)) (interface-gives? look c name desc))) (take 1 ds)) [[nil 0]] ds))
+          [name]
+          (let [;; the classes above ds i whose method its overrides: directly, or through one it overrides
+                over (reduce (fn [over i]
+                               (conj over (reduce (fn [o j]
+                                                    (let [[d f] (ds j)]
+                                                      (if (or (has? f 5) (= (package (first (ds i))) (package d)) (some #(contains? (over %) j) o))
+                                                        (conj o j)
+                                                        o)))
+                                                  #{} (range (dec i) -1 -1))))
+                             [] (range (count ds)))
+                lines (reduce (fn [ls i] (conj ls (if (empty? (over i)) #{i} (reduce into #{} (map ls (over i)))))) [] (range (count ds)))]
+            (vec (sort-by #(not= name %)
+                          (for [r (sort (peek lines)) :let [[c f] (ds r)]]
+                            (if (or (and (not (has? f 5)) (not (has? (:access (look c)) 0x0010)) (or (nil? *lines*) (*lines* [name desc])))
+                                    (and (not (has? f 1)) (interface-gives? look c name desc)))
+                              (str name "$b2j$" r)
+                              name))))))))))
+
+(defn- narrowed
+  "The methods class n gains for its methods' other names (method-names), and for those of its interfaces that the forms have under
+  another name or that are not public: [NAME DESC FLAGS WHAT], WHAT [:forward NAME], the IllegalAccessError of a call through
+  the interface, or [:refused], one not public of a protected method's line, which has the plain name."
+  [look n]
+  (let [ms (loop [c n out []]
+             (let [v (when c (look c))]
+               (if (:methods v)
+                 (recur (:super v) (into out (for [[nm d f] (:methods v) :when (not (or (has? f 0x000A) (= nm "<init>") (= nm "<clinit>")))] [nm d])))
+                 (distinct out))))]
+    (concat
+      (for [[nm d f] (:methods (look n))
+            :let [[to & more] (method-names look n nm d)]
+            other more]
+        [other d (bit-and (long f) 0x0085) [:forward to] nm])
+      (for [[nm d] ms
+            :let [[h f] (by-class look n nm d)]
+            ;; an abstract one runs nothing; one of a superclass that has the interface too gained it there, but for the error,
+            ;; which names this class
+            :when (and h (not (has? f 0x0400)) (or (= h n) (not (has? f 1)) (not (interface-gives? look (:super (look n)) nm d))))
+            :let [[to :as names] (method-names look h nm d)]
+            :when (and (or (not (has? f 1)) (not (some #{nm} names))) (interface-gives? look n nm d))]
+        [nm d (bit-or 1 (bit-and (long f) 0x0080))
+         (cond (some #{nm} names) [:refused]
+               (has? f 1) [:forward to]
+               :else ["IllegalAccessError" (method-text n nm d)])]))))
+
+(defn overpasses
+  "The methods class n gains because its interfaces' methods of a name and descriptor do not decide one (HotSpot's overpass
+  methods), or decide another than the superclass's, and, of a class not abstract, those it leaves abstract, whose call names
+  the receiver's class: [[NAME DESC FLAGS WHAT] ...], WHAT a fault, or [:one HOLDER], the default to run where a superclass has
+  an overpass, and narrowed's."
+  [look n]
+  (let [v (look n)]
+    (when (and v (not (world? v)) (not (:itf v)) (not (ctl? "b2j-overpass")))
+      (let [concrete? (not (has? (:access v) 0x0400))
+            lacking (fn [h nm d]
+                      ["AbstractMethodError"
+                       (let [[ps ret] (t/method-desc d)]
+                         (str "Receiver class " (dotted n) " does not define or inherit an implementation of the resolved method 'abstract "
+                              (java-type ret) " " nm "(" (str/join ", " (map java-type ps)) ")' of "
+                              (if (:itf (look h)) "interface " "abstract class ") (dotted h) "."))])
+            keys-of (fn [n]
+                      (let [out (volatile! []) seen (volatile! #{})]
+                        ((fn in [n]
+                           (let [v (when (and n (not (@seen n))) (look n))]
+                             (when (and v (not (world? v)))
+                               (vswap! seen conj n)
+                               (doseq [[nm d f] (:methods v) :when (and (not (has? f 0x000A)) (not= nm "<clinit>"))] (vswap! out conj [nm d f]))
+                               (run! in (:interfaces v)))))
+                         n)
+                        @out))
+            ;; the interfaces of n's superclasses up to one that is not abstract, when each class above n is known
+            above (fn [n]
+                    (when (loop [c (:super (look n))] (let [x (when c (look c))] (cond (nil? c) true (nil? x) false (world? x) true :else (recur (:super x)))))
+                      (mapcat :interfaces (take-while #(and % (not (world? %)) (has? (:access %) 0x0400))
+                                                      (rest (iterate #(some-> (:super %) look) (look n)))))))
+            weigh (fn weigh [n nm d]
+                    ;; an overpass of n's, or of the nearest superclass with interfaces that give the method
+                    (let [v (look n)]
+                      (when (and v (not (world? v)))
+                        (if (some #(seq (interface-methods look % nm d)) (:interfaces v))
+                          (let [ms (interface-methods look n nm d)
+                                [k x :as r] (default-method look n nm d)]
+                            (cond (= k :conflict) ["IncompatibleClassChangeError" x]
+                                  (and (= k :abstract) (some (fn [[_ f]] (not (has? f 0x0400))) ms))
+                                  (abstract-text n nm d)
+                                  :else r))
+                          (when (:super v) (weigh (:super v) nm d))))))]
+        (concat
+          (when-not (ctl? "b2j-lines") (narrowed look n))
+          (when concrete?
+            (for [[nm d f] (distinct (mapcat (fn [c] (for [[nm d f] (:methods (look c)) :when (has? f 0x0400)] [nm d f]))
+                                             (take-while #(and % (:methods (look %))) (iterate #(:super (look %)) (:super v)))))
+                  :let [[h hf] (by-class look n nm d)]
+                  :when (and (has? hf 0x0400) (:methods (look h)) (= hf f))]
+              [(first (method-names look h nm d)) d (bit-and (long f) 0x0085) (lacking h nm d)]))
+          (for [[nm d f] (vals (reduce (fn [m [nm d f]] (if (m [nm d]) m (assoc m [nm d] [nm d f]))) (array-map)
+                                           (mapcat keys-of (concat (:interfaces v)
+                                                                   ;; what its superclasses, abstract, left to it (jvm-core-link-1224:
+                                                                   ;; the class had no such method, and the forms none to call)
+                                                                   (when (and concrete? (not (ctl? "b2j-above")))
+                                                                     (above n))))))
+                    :when (nil? (by-class look n nm d))
+                    :let [w (weigh n nm d)
+                          w (cond (not (and concrete? (#{:abstract "AbstractMethodError"} (first w)))) w
+                                  (or (string? (first w)) (a-default? look n) (world-default? look n nm d)) (abstract-text n nm d)
+                                  :else (lacking (second w) nm d))
+                          up (when (:super v) (weigh (:super v) nm d))]
+                    :when (or (string? (first w)) (and (= :one (first w)) (string? (first up))))]
+                [nm d (bit-and (long f) 0x0085) w]))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the instructions
+
+(defn method-fault
+  "What instruction op (invokevirtual, invokespecial, invokestatic, invokeinterface) of class me fails with on method name desc of
+  owner, its constant an InterfaceMethodref when itf-tag?, or nil; [:unknown] when a class above owner is not known."
+  [look me op itf-tag? ^String owner name desc]
+  (or
+    (class-fault look me owner)
+    (if (str/starts-with? owner "[")
+      ;; an array has Object's methods, its clone public (JLS 10.7)
+      (when-not (= name "clone")
+        (let [r (find-method look "java/lang/Object" name desc)
+              [h f] (when (vector? r) r)]
+          (cond (= r :none) ["NoSuchMethodError" (method-text owner name desc)]
+                (and f (not (member-ok? look me owner h f))) (tried look me h f (str "method " (method-text h name desc))))))
+      (when-let [v (look owner)]
+        (let [itf (boolean (:itf v)) ctor? (= name "<init>")]
+          (cond
+            (and itf (= op 'invokevirtual)) ["IncompatibleClassChangeError" (str "Found interface " (dotted owner) ", but class was expected")]
+            (and (not itf) (= op 'invokeinterface)) ["IncompatibleClassChangeError" (str "Found class " (dotted owner) ", but interface was expected")]
+            (not= itf (boolean itf-tag?))
+            ["IncompatibleClassChangeError" (str "Method " (method-text owner name desc) " must be " (if itf "InterfaceMethodref" "Methodref") " constant")]
+            :else
+            (let [r (find-method look owner name desc)
+                  [h f] (when (vector? r) r)]
+              (cond
+                (nil? r) nil
+                (= r :none) ["NoSuchMethodError" (method-text owner name desc)]
+                (nil? f) nil
+                (not (member-ok? look me owner h f)) (tried look me h f (str "method " (method-text h name desc)))
+                ctor? nil
+                (and (= op 'invokestatic) (not (has? f 8))) ["IncompatibleClassChangeError" (str "Expected static method " (method-text h name desc))]
+                (= op 'invokestatic) nil
+                (and itf (has? f 8)) ["IncompatibleClassChangeError" (str "Expected instance not static method " (method-text owner name desc))]
+                (and itf (= op 'invokespecial) (not= owner me) (not (some #{owner} (:interfaces (look me)))))
+                ["IncompatibleClassChangeError" (str "Interface method reference: " (method-text h name desc) ", is not in a direct superinterface of " (dotted me))]
+                (has? f 8) ["IncompatibleClassChangeError" (str "Expecting non-static method " (method-text h name desc))]
+                (= op 'invokespecial)
+                ;; the method selected: from me's superclass when owner is above me, an interface's by its defaults (JVMS 6.5)
+                (let [up? (and (not itf) (not= owner me) (below? look me owner))
+                      s (if up? (by-class look (:super (look me)) name desc) (when-not itf [h f]))
+                      [sh sf] s
+                      [k x] (when (nil? s) (default-method look (if up? (:super (look me)) owner) name desc))]
+                  (cond (= k :conflict) ["IncompatibleClassChangeError" x]
+                        ;; none of a class's: the defaults' error of the superclass, or the interface's method by its name
+                        (and (= k :abstract) up? (not (ctl? "b2j-above")))
+                        (if (or (a-default? look (:super (look me))) (world-default? look (:super (look me)) name desc)) (abstract-text (:super (look me)) name desc) ["AbstractMethodError" (method-text x name desc)])
+                        (or (= k :abstract) (and s sf (has? sf 0x0400) (not (world? (look sh)))))
+                        ["AbstractMethodError" (method-text owner name desc)]))))))))))
+
+(defn field-fault
+  "What instruction op (getstatic, putstatic, getfield, putfield) of method meth of class me (class file version major) fails with on
+  field name of type desc of owner, or nil."
+  [look me op ^String owner name desc meth major]
+  (let [static? (contains? #{'getstatic 'putstatic} op) put? (contains? #{'putstatic 'putfield} op)
+        r (when-not (class-fault look me owner) (find-field look owner name desc))
+        [h f] (when (vector? r) r)
+        o (dotted owner)]
+    (or (class-fault look me owner)
+        (cond
+          (nil? r) nil
+          (= r :none) ["NoSuchFieldError" (str "Class " o " does not have member field '" (java-type desc) " " name "'")]
+          (nil? f) nil
+          (not (member-ok? look me owner h f)) (tried look me h (bit-and (long f) 0xF) (str "field " (dotted h) "." name))
+          (not= static? (has? f 8)) ["IncompatibleClassChangeError" (str "Expected " (if static? "static" "non-static") " field " o "." name)]
+          (and put? (has? f 0x0010))
+          (let [head (str "Update to " (if static? "static" "non-static") " final field " o "." name)
+                init (if static? "<clinit>" "<init>")]
+            (cond (not= h me) ["IllegalAccessError" (str head " attempted from a different class (" (dotted me) ") than the field's declaring class")]
+                  (and (>= (long major) 53) (not= meth init))
+                  ["IllegalAccessError" (str head " attempted from a different method (" meth ") than the initializer method " init " ")]))))))
+
+(defn method-type
+  "Method descriptor desc as MethodType.toString writes it."
+  [desc]
+  (let [[ps r] (t/method-desc desc)
+        simple (fn [d] (let [n (java-type d)] (subs n (inc (max (.lastIndexOf n ".") (.lastIndexOf n "$"))))))]
+    (str "(" (str/join "," (map simple ps)) ")" (simple r))))
+
+(defn handle-fault
+  "What the resolution of a method handle constant of class me fails with (JVMS 5.4.3.5): kind 1 to 9, the reference's constant
+  an InterfaceMethodref when itf-tag?, index the constant's in me's pool (the message of a wrong tag names it), or nil."
+  [look me kind itf-tag? ^String owner0 name desc index]
+  (let [kind (long kind)
+        ;; an array's class stands for Object
+        owner (if (str/starts-with? owner0 "[") "java/lang/Object" owner0)
+        v (look owner)
+        icce (fn [& ss] ["IncompatibleClassChangeError" (apply str ss)])]
+    (or
+      (class-fault look me owner0)
+      (cond
+        (nil? v) nil
+        (<= kind 4)
+        (let [r (find-field look owner name desc) [h f] (when (vector? r) r)
+              static? (contains? #{2 4} kind) put? (> kind 2)
+              what (when f (str (dotted h) "." name "/" (java-type desc) (if put? "/put" "/get") (if (has? f 8) "Static" "Field")))]
+          (cond
+            (= r :none) ["NoSuchFieldError" (str "Class " (dotted owner) " does not have member field '" (java-type desc) " " name "'")]
+            (nil? f) nil
+            (not= static? (has? f 8)) (refused me (if static? "expected a static field" "expected a non-static field") what)
+            (and put? (has? f 0x0010)) (refused me "unexpected set of a final field" what)
+            (not (lookup-ok? look me owner h f))
+            (refused me (cond (not (class-ok? look me h)) "class is not public" (has? f 2) "member is private" (has? f 4) "member is protected"
+                              :else "member is private to package")
+                     what)))
+        :else
+        (let [itf (boolean (:itf v))]
+          (if (and (not= itf (boolean itf-tag?)) (not (str/starts-with? owner0 "[")))
+            (let [[ps ret] (t/method-desc desc)]
+              (icce "Inconsistent constant pool data in classfile for class " owner ". Method '" (java-type ret) " " name "("
+                    (str/join ", " (map java-type ps)) ")' at index " index " is " (if itf "CONSTANT_MethodRef" "CONSTANT_InterfaceMethodRef")
+                    " and should be " (if itf "CONSTANT_InterfaceMethodRef" "CONSTANT_MethodRef")))
+            (let [r (find-method look owner name desc) [h f] (when (vector? r) r)]
+              (cond
+                (= r :none) ["NoSuchMethodError" (method-text owner name desc)]
+                (nil? f) nil
+                (not (or (member-ok? look me owner h f) (and (str/starts-with? owner0 "[") (= name "clone"))))
+                (tried look me h f (str "method " (method-text h name desc)))
+                (and (foreign-protected? me r)
+                     (or (= kind 8) (and (= kind 6) (not (lookup-ok? look me owner h f)))))
+                (refused me "member is protected" (str (dotted h) "." name (method-type desc) (if (= kind 8) "/invokeSpecial" "/invokeStatic")))
+                (= kind 8) nil
+                (and (= kind 6) (not (has? f 8))) (icce "Expected static method " (method-text h name desc))
+                (= kind 6) nil
+                (and itf (has? f 8)) (icce "Expected instance not static method " (method-text owner name desc))
+                (and (= kind 7) itf (not= owner me) (not (some #{owner} (:interfaces (look me)))))
+                (icce "Interface method reference: " (method-text h name desc) ", is not in a direct superinterface of " (dotted me))
+                (has? f 8) (icce "Expecting non-static method " (method-text h name desc))
+                (and (= kind 7) (not itf) (not= owner me) (below? look me owner))
+                (let [up (:super (look me))
+                      [sh sf :as s] (by-class look up name desc)]
+                  (cond (and s sf (has? sf 0x0400) (not (world? (look sh)))) ["AbstractMethodError" (method-text owner name desc)]
+                        (and (nil? s) (= :abstract (first (default-method look up name desc)))) ["AbstractMethodError" (method-text h name desc)]))))))))))

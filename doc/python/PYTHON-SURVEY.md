@@ -9859,3 +9859,11 @@ last digits in silence. pyi now computes it as CPython does. The choice is the c
 - **Its kin** needed no change. By reading, `math.fsum`, `hypot`, `dist` (`vector_norm`) and `sumprod` follow Modules/mathmodule.c step by step, and
   `round(x, n)` rounds the exact decimal value half to even, as dtoa does; `statistics` is CPython's own Lib over them. 300 drawn lists through
   all of them (`f-sum.py`'s last lines) give CPython's digits.
+
+### As built: the caller's future features (2026-12-24, branch `python-future-1224`)
+
+`exec`, `eval` and `compile()` of a text take the future features of the code that calls them (`PyEval_MergeCompilerFlags`): under
+`from __future__ import annotations` an `exec`'d function's annotations are strings, and a code object's `co_flags` say so. They were dropped in
+silence. `compile()`'s `dont_inherit` was tested for its truth's exceptions and then not used; it stops the inheritance now. The runtime reads the
+features from the calling frame's code (`callerFutures`, go/arbace/py/code.ae). Row: `test/python/pyi/f-future-inherit.py`, CPython 3.14.10's
+answers recorded. Left: `compile(.., optimize=1)`'s `__debug__` is `False` in `co_consts`, where CPython's has none.

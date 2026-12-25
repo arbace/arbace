@@ -404,8 +404,8 @@ is a symbol the unit has (alias-chain.c): it is refused, if at all, as that alia
 | `__int128`, `unsigned __int128` (GNU) | `__int128`, `unsigned-__int128` |
 | `T *` | `(* T)` |
 | `const T`, `volatile T`, `restrict T` (on pointers) | `(const T)`, `(volatile T)`, `(restrict T)`; nested in written order, outermost first: `T *const volatile` is `(const (volatile (* T)))` |
-| `_Atomic(T)`, `_Atomic T` | `(atomic T)` (6.2.5: the same type) |
-| `T[10]`, `T[]`, `T[n]`, `T[*]` | `(array 10 T)`, `(array T)`, `(array n T)` (a VLA when `n` is not a constant expression, derived), `(array * T)` |
+| `_Atomic(T)`, `_Atomic T` | `(atomic T)` (6.2.5: the same type), the specifier `_Atomic(T)` marked `:c/of`: its T has no qualifiers (6.7.3.5; the checker's), and the print writes each as it stood (silent-left-1224: `_Atomic CI` of a typedef of `const int` was printed `_Atomic(CI)`, which is wrong C) |
+| `T[10]`, `T[]`, `T[n]`, `T[*]` | `(array 10 T)`, `(array T)`, `(array n T)` (a VLA when `n` is not a constant expression, derived), `(array * T)`; `T[nullptr]` is `(array nil T)`, refused by the checker |
 | array parameter `T a[static 3]`, `T a[const 3]`, `T a[restrict static n]` | `^:c/static (array 3 T)`, `^{:c/quals [const]} (array 3 T)`, `^{:c/quals [restrict] :c/static true} (array n T)` |
 | `R(int, char *, ...)`, `R(...)`, `R(void)`, `R()` | `(fn [int (* char) &] R)`, `(fn [&] R)` (C23), `(fn [void] R)`, `(fn [] R)` (§5.3) |
 | `struct s`, `union u`, `enum e` | `(struct s)`, `(union u)`, `(enum e)` |
@@ -655,6 +655,8 @@ stood). The place decides the key, so the print puts each back where it stood:
 | alone in a parameter list (queue 873): `int f(__attribute__((x)));` | `:c/lone-attrs`, on the parameter vector `[]`: no parameter (gcc ignores them) |
 | after the comma before a later declarator | `:c/list-attrs` on its name where the declarators stay one declaration (`c/group`), else it is that declaration's `:c/decl-attrs`. Before a later member's declarator it is refused, as gcc 15.2 does |
 | with a nameless bit-field's specifiers; with a type name's in `va_arg` (queue 873) | `:c/decl-attrs` and `:c/type-attrs` on the `c/bits` form; `:c/spec` on the type form, as every type name's |
+| specifiers that do not go together, `short float`, `long struct S` (c-pp-dg-1224): on the declared name, a member's, a parameter's, or a type name's `:c/spec` | `:c/bad-specs`, the vector of the specifiers' words as written (a tag's, `typeof`'s or `_Atomic(T)`'s text one word); the type is the one the reader takes, the checker refuses it, the print writes the words |
+| a parameter, or a function's definition, whose specifiers have `typedef` (c-pp-dg-1224) | `:typedef true`, for the checker to refuse |
 | before a label; after its `:` | `:c/attrs`, on the `label` form: C23's print before it, GNU's after the colon (GNU's there are the label's, whatever follows; before `case`'s and `default`'s statements only an attribute statement, below) |
 | an attribute and a `;` where a statement stands | the statement `(c/attr-decl attribute...)`, also `__attribute__((fallthrough));`; GNU's before an expression statement that is no block item is refused (gcc reads a null statement there and leaves the expression outside the `if`) |
 | the first parameter of a function without a name: `int (__attribute__((x)) int a)` | the parameter's own, `:c/decl-attrs` (queue 873: it was dropped) |
@@ -695,7 +697,9 @@ of all, before c-silent-4-1223); in a type name none beside an enumeration's `pa
 nothing (test/c/run/aligned-places.c). A
 union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
 that an `aligned` precedes (`aligned(8), packed`) is dropped, as in gcc, which warns; before the `aligned` it packs. A type name may begin with an attribute wherever
-one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. ci also accepts two programs gcc refuses: an array element
+one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. A compound literal's type name may have alignment
+specifiers (6.5.3.6; c-pp-dg-1224): the object is laid out at them, `alignof` of it is its type's, as gcc 15.2 answers; any other type name with
+one is refused in gcc's words. ci also accepts two programs gcc refuses: an array element
 aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
@@ -2052,7 +2056,12 @@ whose type is not its default is `(lit T v)` (CS7 (a)). The spelling a value doe
 A constant gcc's lexer rejects (CS291 (a)) is `(c/bad-lit T "spelling" "message")`: a binary-prefixed constant libcpp's
 cpp_classify_number refuses (`0b`, `0B2`, `0B02`, `0b1.1`, `0B0p0`: an invalid suffix, digit or prefix) and a `u8` character
 constant that is empty, multi-character, wider than a byte or with an escape out of range. The checker reports the message at its
-line (the value is 0 of type T); the printer writes the spelling back.
+line (the value is 0 of type T); the printer writes the spelling back. Since c-pp-dg-1224 also: every suffix no constant of its kind has
+(`1w`, `1.0dff`, `0x1p0dd`; the constant had been read without it), an exponent without digits, a digit past the base, an empty character
+constant of any prefix, an escape that is none (`\x` without a digit, an unfinished or surrogate `\u`, an empty or open `\x{`), a
+character no unit of a `u` or `u8` constant holds, and string literals of two different prefixes side by side (the first's was taken). An
+escape is asked where the constant is read: a macro never used, a skipped group and the operand of `#` may hold any. A named universal
+character, `\N{...}`, is refused by name.
 
 ### 8.2 Character constants
 
@@ -2124,9 +2133,9 @@ line (the value is 0 of type T); the printer writes the spelling back.
   above 6200 or below -6250, beyond _Decimal128's range (its largest 9.99e6144, its least subnormal 1e-6176), is written `1E+6200`
   or `1E-6250`, the type's infinity or zero (`1e3000000000DD` had thrown in BigDecimal's reading), and a zero one whose exponent
   lies beyond those bounds `0E+6200` or `0E-6250` by the exponent's sign, a zero of the quantum's side; within them the constant
-  and its quantum are kept. A decimal floating suffix on a hexadecimal constant, which C has not (gcc's error), is refused by
-  name (it had thrown in BigDecimal's reading, or been clamped). The row: test/c/float-huge-read.bash, the forms and the reprint of
-  test/c/float-huge-read.c and the refusal of test/c/float-huge-refused.c.
+  and its quantum are kept. A decimal floating suffix on a hexadecimal constant, which C has not, is a `c/bad-lit` (§8.1; it had
+  thrown in BigDecimal's reading, or been clamped). The row: test/c/float-huge-read.bash, the forms and the reprint of
+  test/c/float-huge-read.c.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
@@ -2219,6 +2228,7 @@ of a call) is a form there:
 | `#define N 10` | `(c/define N "10")` |
 | `#define MAX(a, b) ((a) > (b) ? (a) : (b))` | `(c/define MAX [a b] "((a) > (b) ? (a) : (b))")` |
 | `#define F(a, ...) f(a __VA_OPT__(,) __VA_ARGS__)`, GNU's `#define G(a, rest...) ...` | `(c/define F [a &] "...")`, `(c/define G [a & rest] "...")` |
+| `#define g\u00e9(\u00e9) 1`: a name spelled with a universal character name | `(c/define "g\\u00e9" ["\\u00e9"] "1")`, the name a string: a symbol cannot hold the backslash |
 | `#undef N` | `(c/undef N)` |
 | `#if X > 1`, `#ifdef X`, `#elifdef Y`, `#else`, `#endif` (and the rest of the conditional family) | `(c/directive "#if X > 1")`, ...: the line's text after the `#`'s white space is normalized to one space |
 | `#pragma pack(1)`, `_Pragma("pack(1)")` | `(c/pragma "pack(1)")`, `^:c/operator (c/pragma "pack(1)")` |
@@ -2844,7 +2854,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
   (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
-  armed and no child; several, the scheduler's), and with a child it waits on. `wait4`
+  armed and no child; several, the scheduler's; wait-forever-run: until crt-wait-forever-1224 the call answered `EFAULT` and the program ran on),
+  where Linux waits for a signal from outside, and with a child it waits on. `wait4`
   without `WNOHANG` waits for the host's wait on a goroutine of its own, as a pipe's read does: the other threads run, a
   signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made again), the host's wait kept for the restarted
   call, and `wait4(-1)` waits for whichever child ends first, as do_wait does, the eldest of those already ended, as do_wait
@@ -2908,7 +2919,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `AT_REMOVEDIR` is `EINVAL` (it removed the file); a count of bytes that wraps the address space is `EFAULT` and an iovec's length below 0 `EINVAL`, before any
   byte moves (`write(fd, b, -1)` wrote all that was mapped after `b`); `rt_sigprocmask` and `rt_sigaction` read the new set and action before they write the
   old, which may be the same object; `POLLRDNORM` and `POLLWRNORM` are ready where a description always is. A directory's `lseek` goes to the place `d_off`
-  gave, and at 0 the directory is read again; `SEEK_END` there is `EINVAL`, a named limit where the file system knows its end. `wait4` refuses an option Linux has not (`EINVAL`), knows
+  gave, and at 0 the directory is read again; `SEEK_END` there is `EINVAL`, a named limit where the file system knows its end. `getdents64` puts each entry as filldir64 does (its fields and its name's NUL, not the padding): one the buffer cannot hold ends the call, the entries before it given, `EFAULT` when it is the first, the rest left to be read; its count is an unsigned int held in an int (`EINVAL` from 2^31 on while entries remain), and "." and ".." have the directory's inode and its parent's; `mremap` with no mapping at the old place is `EFAULT` before the lengths are weighed, a shrink's and the same size's too (Linux 7.3); `rt_sigpending` writes a size below 8 that many bytes; `poll`'s and `ppoll`'s nfds and `getrlimit`'s and `setrlimit`'s resource are unsigned ints; an `F_SETFL` or `FIONBIO` that leaves `O_NONBLOCK` as it was touches no host flag, so the host file stays one whose waiting write a signal ends (crt-calls-1225, calls-answers-run, test/asm/a64i/linux-getdents.s). `wait4` refuses an option Linux has not (`EINVAL`), knows
   `__WALL`, `__WCLONE` (no child: every one's exit signal is `SIGCHLD`) and `__WNOTHREAD`, matches pid 0 and below -1 by process group, and gives the
   child's `struct rusage` (zeros for a vfork child that ended before its `execve`). `getpgrp` and `getpgid` are the host's. `kill` of the program's group or of a child's reaches the program
   and its children there; a child's own children, and other processes of the group, are not told, a named limit, and any other group is `ESRCH`. A close of any descriptor of a file ends the process's record locks on it, a `dup`'s too, which here shares its host descriptor: once the program has asked for a lock, such a close makes one more of the host's and closes it (crt-lock-close-1224, `test/c/run/lock-close.c`); a child's closes are its own. A named limit: a locked file that a child's file actions

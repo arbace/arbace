@@ -21,6 +21,7 @@
             [arbace.jvm.b2j.types :as t]
             [arbace.jvm.b2j.code :as code]
             [arbace.jvm.b2j.klass :as klass]
+            [arbace.jvm.b2j.link :as link]
             [arbace.jvm.b2j.attrs :as attrs]
             [arbace.jvm.b2j.rt]
             [arbace.jvm.run :as run])
@@ -28,6 +29,18 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; one class
+
+(defn- symbolic
+  "Class file bytes b, symbolic; its metadata's :mh-index the pool's indexes of its method handles of methods, {[KIND TAG OWNER
+  NAME DESC] INDEX} (the message of a reference of the wrong tag names it: arbace.jvm.b2j.link/handle-fault)."
+  [^bytes b]
+  (let [f (full/decode b)
+        pool (into {} (rest (some #(when (and (seq? %) (= 'pool (first %))) %) f)))
+        utf (fn [i] (str (second (pool i))))]
+    (vary-meta (sym/lift f) assoc :mh-index
+               (delay (into {} (for [[i [t kind r]] pool :when (= 'MethodHandle t)
+                                     :let [[rt c nt] (pool r) [_ cn] (pool c) [_ nn dn] (pool nt)]]
+                                 [[(long kind) (if (= 'InterfaceMethodref rt) :imethod :method) (utf cn) (utf nn) (utf dn)] i]))))))
 
 (defn- refusal-of [e cls]
   (if-let [r (t/refusal e)]
@@ -47,10 +60,13 @@
   [c]
   (let [{:keys [super interfaces access]} (second c)
         world (fn [n] (try (Class/forName (str/replace n "/" ".")) (catch Throwable _ nil)))]
-    (loop [s super]
+    ;; a superclass met again on the chain refused by name: the chain is circular (jvm-load-checks-1224's silent-load: the walk
+    ;; never ended), the JVM's ClassCircularityError at the load
+    (loop [s super seen #{(:this (second c))}]
       (when s
+        (when (seen s) (t/refuse :world "its superclass chain is circular at " (str/replace s "/" ".")))
         (if-let [p (code/peer s)]
-          (recur (:super (second p)))
+          (recur (:super (second p)) (conj seen s))
           (let [^Class w (world s)]
             (cond
               (nil? w) (t/refuse :world "its superclass " (str/replace s "/" ".") " is in neither the class path nor the world")
@@ -70,6 +86,7 @@
               t/*absent?* (when code/*peers* code/absent?)]
       (try (let [_ (world-check c)
                  r (update (klass/lift-class c) :form code/realize)]
+             ;; the methods by the class file's names, as reflection has them (publish-own!; j2g's member table by :jvm/name)
              (assoc r :data (try (attrs/class-data c) (catch Throwable _ nil))))
            (catch Throwable e (refusal-of e cls))))))
 
@@ -77,7 +94,7 @@
   "Class file bytes b as its Java form (a defclass, its member classes not nested: assemble nests them), or {:refused KIND
   :class C :method M :why S}."
   [^bytes b]
-  (let [c (try (sym/lift (full/decode b)) (catch Throwable e e))]
+  (let [c (try (symbolic b) (catch Throwable e e))]
     (if (instance? Throwable c)
       {:refused :format :class nil :method nil :why (str (.getMessage ^Throwable c))}
       (let [r (lift-symbolic c)] (if (:refused r) r (:form r))))))
@@ -148,14 +165,21 @@
                    (if (contains? out n)
                      (recur todo out)
                      (if-let [b (find n)]
-                       (let [c (try (sym/lift (full/decode b)) (catch Throwable e e))]
+                       (let [c (try (symbolic b) (catch Throwable e e))]
                          (if (instance? Throwable c)
                            (recur todo (assoc out n {:refused :format :class n :why (str (.getMessage ^Throwable c))}))
                            (let [more (remove #(contains? out %) (names-in c))]
                              (recur (into todo (filter find more)) (assoc out n c)))))
                        (recur todo out))))
                  out))]
-    (binding [code/*peers* (into {} (remove (comp map? val)) syms)]
+    (binding [code/*peers* (into {} (remove (comp map? val)) syms)
+              link/*lines* (when *compiled*
+                             (link/lines (into {} (for [[n c] syms
+                                                        :when (not (map? c))
+                                                        :let [{:keys [super access]} (second c)]
+                                                        :when (zero? (bit-and (long access) 0x0200))]
+                                                    [n [super (for [[_ {:keys [name desc access]}] (rest (some #(when (and (seq? %) (= 'methods (first %))) %) c))]
+                                                                [name desc access])]]))))]
       (into {} (for [[n c] syms] [n (if (map? c) c (lift-symbolic c))])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -169,27 +193,36 @@
 ;; nodes' 3.8 KB (a measured synthetic method of 20,000 statements: 171 MB, 79 MB without its analyzed body). b2j drops a
 ;; method's analyzed body once it is built (eagerly at the definition, or on its first call through its builder).
 
+(defn- forms-name
+  "Method m's name in the forms: of its key in a class's tables, its own the class file's (hide-gained!)."
+  ^String [^String key ^arbace.lang.Compiler$CF$Meth m]
+  (if (.endsWith key (.-desc m)) (subs key 0 (- (count key) (count (.-desc m)))) (.-name m)))
+
+(defn- built-methods
+  "Klass k's methods and constructors: [[[NAME DESC] METH] ...], by the forms' names."
+  [^arbace.lang.Compiler$CF$Klass k]
+  (concat (for [[key ^arbace.lang.Compiler$CF$Meth m] (.-methods k)] [[(forms-name key m) (.-desc m)] m])
+          (for [[_ ^arbace.lang.Compiler$CF$Meth m] (.-ctors k)] [[(.-name m) (.-desc m)] m])))
+
 (defn- release-built!
   "Drops the analyzed body of each built method of class n (Klass k) from its declaration's state."
   [^String n ^arbace.lang.Compiler$CF$Klass k]
   (when-let [st (some-> k .-info :compile-set (get n) :state)]
-    (let [built (for [[_ ^arbace.lang.Compiler$CF$Meth m] (concat (.-methods k) (.-ctors k))
-                      :when (some? (.-body m))]
-                  [(.-name m) (.-desc m)])]
+    (let [built (for [[nd ^arbace.lang.Compiler$CF$Meth m] (built-methods k) :when (some? (.-body m))] nd)]
       (when (seq built)
         (swap! st update :bodies #(apply dissoc % built))))))
 
 (defn- release-on-build!
   "Each of class n's (Klass k) methods left to be built on its first call drops its analyzed body once built."
   [^String n ^arbace.lang.Compiler$CF$Klass k]
-  (doseq [[_ ^arbace.lang.Compiler$CF$Meth m] (concat (.-methods k) (.-ctors k))
+  (doseq [[nd ^arbace.lang.Compiler$CF$Meth m] (built-methods k)
           :when (and (nil? (.-body m)) (some? (.-builder m)))]
     (let [^arbace.lang.IFn b (.-builder m)]
       (set! (.-builder m)
             (fn [mt]
               (.invoke b mt)
               (when-let [st (some-> k .-info :compile-set (get n) :state)]
-                (swap! st update :bodies dissoc [(.-name ^arbace.lang.Compiler$CF$Meth mt) (.-desc ^arbace.lang.Compiler$CF$Meth mt)])))))))
+                (swap! st update :bodies dissoc nd)))))))
 
 (def ^:private host-permits?
   "Whether the interpreter's host records a sealed class's permitted subclasses (JBS54): the seed's runtime does not."
@@ -203,6 +236,44 @@
     {:refused :sealed :class (:name (:info r))
      :why "a sealed class, which this executable's runtime cannot record (its Class.isSealed would answer false): owed at a build"}
     r))
+
+(defn- publish-own!
+  "Klass k's members handed to the host again, its own methods by their class file's names. The host's calls choose by name: a
+  method k inherits is given by its name in the forms, or it would answer for k's own of the same name (JVMS 5.4.5)."
+  [^arbace.lang.Compiler$CF$Klass k ks]
+  (let [inherited (vec (for [[key ^arbace.lang.Compiler$CF$Meth m] (.-vtable k)
+                             :let [n (forms-name key m)]
+                             :when (and (not (identical? (.-k m) k)) (not= n (.-name m)))]
+                         [m n (.-name m)]))]
+    (doseq [[^arbace.lang.Compiler$CF$Meth m n _] inherited] (set! (.-name m) n))
+    (try
+      (binding [env/*compile-set* (atom (:compile-set (.-info k)))
+                interp/*klasses* (merge (:klasses (.-info k)) ks)]
+        (.clearMembers (interp/host) k)
+        (interp/publish! k))
+      (finally (doseq [[^arbace.lang.Compiler$CF$Meth m _ own] inherited] (set! (.-name m) own))))))
+
+(defn- renamed-inherited?
+  "Whether Klass k has a method of a superclass under another name in the forms."
+  [^arbace.lang.Compiler$CF$Klass k]
+  (boolean (some (fn [[key ^arbace.lang.Compiler$CF$Meth m]] (and (not (identical? (.-k m) k)) (not= (forms-name key m) (.-name m))))
+                 (.-vtable k))))
+
+(defn- hide-gained!
+  "Class k (its name in the forms n) for reflection and stack traces as its class file has it (info, lift-class's): the methods b2j
+  gave it (:gained) are for dispatch alone, as an inherited default is (arbace.classes.interp/publish-members!, bit 30), a
+  method under another name in the forms (:renamed) has its own, its key in the class's tables, which the calls name, the
+  forms'; the lambdas the interpreter lists as javac's methods are the forms', the class file's own being among its methods."
+  [^String n ^arbace.lang.Compiler$CF$Klass k {:keys [gained renamed]} ks]
+  (let [st (some-> k .-info :compile-set (get n) :state)
+        lambdas (and st (seq (:lambda-nodes @st)))]
+    (when (and (or (seq gained) (seq renamed) lambdas (renamed-inherited? k)) (not (link/ctl? "b2j-gained")))
+      (when lambdas (swap! st dissoc :lambda-nodes))
+      (doseq [[nm desc] gained :let [^arbace.lang.Compiler$CF$Meth m (.get (.-methods k) (str nm desc))] :when m]
+        (set! (.-flags m) (int (bit-or (.-flags m) 0x40000000))))
+      (doseq [[[nm desc] own] renamed :let [^arbace.lang.Compiler$CF$Meth m (.get (.-methods k) (str nm desc))] :when m]
+        (set! (.-name m) own))
+      (publish-own! k ks))))
 
 (defn define-lifted
   "Defines lifted classes (lift-closure's, no refusal among them) in the Java forms' interpreter as one compilation:
@@ -225,12 +296,19 @@
                                :when (and (str/includes? s "$") (str/includes? s ".") (not (str/starts-with? s ".")))]
                            (let [s (if (str/ends-with? s ".") (subs s 0 (dec (count s))) s)] [(symbol s) (str/replace s "." "/")])))]
       (swap! env/source-imports assoc (ns-name ns) names))
-    (binding [*ns* ns]
-      (refer (quote arbace.core))
-      (interp/define! ns (map rest forms) (seq (map rest sibs))))
-    (let [reg @interp/registry
+    (let [waited (vec (distinct (mapcat @@#'interp/waiting (keys lifted))))
+          _ (binding [*ns* ns]
+              (refer (quote arbace.core))
+              ;; (a sealed class's permits were asked of the class files: verify!)
+              (binding [interp/*check-sealed* false] (interp/define! ns (map rest forms) (seq (map rest sibs)))))
+          reg @interp/registry
           host (interp/host)
           classes (into {} (for [n (keys lifted) :let [k (get reg n)] :when k] [n (.-cls ^arbace.lang.Compiler$CF$Klass k)]))]
+      (doseq [[n {:keys [info]}] lifted :let [k (get reg n)] :when k]
+        (hide-gained! n k info (select-keys reg (keys lifted))))
+      ;; those that waited for one of these classes, published again by define! (republish!)
+      (doseq [^arbace.lang.Compiler$CF$Klass k waited :when (renamed-inherited? k)]
+        (publish-own! k (select-keys reg (keys lifted))))
       ;; enum classes (javac's shape lifted as a class of Enum): Class.isEnum and Enum.valueOf's constants
       (doseq [[n {:keys [info]}] lifted
               :when (:enum? info)
@@ -308,7 +386,7 @@
     (if (not= s ::unread)
       s
       (let [b (.find (finder-of l) (str n ".class"))
-            s (when b (try (sym/lift (full/decode b))
+            s (when b (try (symbolic b)
                            (catch Throwable e {:refused :format :class n :why (str (.getMessage e))})))]
         (swap! st assoc-in [:syms n] s)
         s))))
@@ -822,7 +900,7 @@
       (if (str/ends-with? p ".class")
         (let [b (java.nio.file.Files/readAllBytes (.toPath (File. ^String p)))
               r (lift-class b)]
-          (one (try (:this (second (sym/lift (full/decode b)))) (catch Throwable _ p)) (if (map? r) r {:form r})))
+          (one (try (:this (second (symbolic b))) (catch Throwable _ p)) (if (map? r) r {:form r})))
         (let [lifted (lift-closure (path-bytes p) (path-classes p))]
           (if-not out
             (doseq [nm (sort (keys lifted))] (one nm (lifted nm)))

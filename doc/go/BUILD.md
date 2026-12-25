@@ -54,7 +54,9 @@ DIR/
   program.
 - **The module.** `program.edn` (read with the Clojure reader) gives go.mod's `module` path
   (`:module`) and `go` line (`:go`). Without it, or without a key, the module path is the main
-  package's path and the go line the toolchain's language version (`go1.27.1` → `1.27`). Every
+  package's path and the go line the version the module's packages carry (their `:config`'s `:lang`, their own `go.mod`'s
+  as read; two versions in one module are refused by name), else the toolchain's language version (`go1.27.1` → `1.27`).
+  Another root's module (`_modules/`) has its own packages' version. Every
   package's path is the module path or below it; its directory in the module is the rest of
   the path (`example.com/multi/internal/wc` → `internal/wc`). Local packages import each other
   by these paths, as in any module (`[wc "example.com/multi/internal/wc"]`); Go's `internal`
@@ -116,6 +118,51 @@ toolchain of the rest of repr/go (the round trip); it builds `linux` targets lik
 Alpine's own go1.27.1 (`/usr/lib/go`, `ARBACE_GOROOT=/usr/lib/go`) works too and passes the same
 tests, but its executables differ from TamaGo's (code and data, not only the build ID: the two
 trees differ in `cmd/` and std, TamaGo's additions and Alpine's patches); each is reproducible.
+`seed/goroot.sha256` pins the toolchain's sources (`VERSION` and `src/`). What runs is `bin/go` and
+`pkg/tool/` (the compiler, the assembler, the linker), built from those sources on this host, so git
+cannot pin them: their digest (and `pkg/include/`'s and `go.env`'s) is recorded in the main checkout's `.tmp/seeds/`,
+one file per pin and `GOROOT`, the first time the pin is checked on a host (`bin/lib/seed-go.bash`,
+`seed_go_tools_check`: `bin/seed`'s builds, `--make` and `--verify`, `bin/arbace-go --fixpoint`, a miss of
+`--gate-build`), and a change of them without a change of the pin is refused, naming the record to
+remove after a rebuild that was meant. This vouches for "unchanged on this host since then", not for
+"what the sources give": a compiler already changed when it was first seen is recorded as it is.
+A link among them is refused (its target is in no record), and so is a `go.env` that sets anything but
+`GOPROXY`, `GOSUMDB` and `GOTOOLCHAIN`: the go command reads it whatever `GOENV` says, and an empty
+`GOFLAGS=` in the environment leaves its value standing. (2026-12-23)
+
+**The caller's environment.** The build's environment is the one of step 2 and nothing else of Go's:
+the caller's other `GO*` and `CGO_*` variables (`GOFIPS140`, `GOCACHEPROG`, `GODEBUG`, `GOTMPDIR`, and
+whatever a later Go adds) are taken away, but for `GOCACHE`, `GOMODCACHE`, `GOPATH`, `GOMAXPROCS`,
+`GOMEMLIMIT` and `GOGC`, which change no byte (`seed_go_env_clear`; `bin/seed`, `bin/arbace-go`,
+`bin/build-go` and `bin/jrt` use it; the crops' own calls of `go`, some seventy lines of `bin/`, do
+not). (2026-12-23)
+
+What is kept for others or vouched for goes further: `bin/seed --build`, `--make` and `--verify` and
+`bin/arbace-go --gate-build`, `--gate` and `--fixpoint` start themselves again from an environment
+written out (`bin/lib/written-env.bash`, `env -i`): where things are, how much is used, the big lock's,
+the host, the seed and the version map; the locale, the time zone and cgo's switch are fixed. The build's
+switches for work by hand (`J2G_SPLIT`, `ARBACE_AOT`, `ARBACE_PATH`, `JRT_CONV`, ...) end these verbs with
+status 2, but `bin/seed --build`, which any tool may start, drops them; whatever else the caller has
+(`TAR_OPTIONS`, `BASH_ENV`, an exported function) is dropped, Arbace's and Go's own names with a line.
+`PATH` stays the caller's. (2026-12-23)
+
+**The digests.** A stage 0 and a gate build keep `exes.sha256` beside their `pins` or `key`: that line,
+each file's SHA-256, size and name, and their number. A stage 0's are its executables; a gate build's
+all of `amd64/`, a directory (`aot/`, `j2g/`, `j2g-tests/`) by the digest of its list. Each use compares the
+line and the executables' sizes, which catches a cut one; the whole is hashed once at the start of
+`--gate-build` and `--fixpoint` (the build's host, and the gate's build when it is given or kept) and of
+`bin/seed --make` when a host is named. `ARBACE_HOST_EXE` naming a stage 0 or a gate build without its
+digest is used, with a line. (2026-12-23)
+
+**What the fixpoint vouches for.** `--fixpoint` keeps beside G3 the overlay it was compiled with
+(`g3/overlay/`) and writes `g3/seed.list`: every directory and file that goes into the seed, with its mode
+and SHA-256, a link refused by name. `fixpoint.edn` holds the list's digest; `bin/seed --make` takes the
+list again of what it is to pack, and once more of the archive it made, unpacked: a difference packs and
+pins nothing. (2026-12-23)
+
+**One build at a time.** Every verb that builds in `target/arbace-go` holds `.tmp/arbace-go.lock`, a gate
+build until it is copied out; a second one waits, saying so. An input edited and put back while a build
+runs is not seen (the key is taken before and after). (2026-12-23)
 
 **Host.** `bin/build-go` (and `bin/repr-go print`) runs on the native Go executable
 (`REPR_GO_EXE`, else the tools' host: `ARBACE_HOST_EXE`, else stage 0 built from the Go seed),
@@ -150,7 +197,8 @@ is J2G-SPEC §16 Q19's amendment of this file, accepted with the spec. The build
 reproducible: the overlay's files are inputs of gc's build IDs like any source. The patch's
 forms are `overlay/go/runtime/` (jrt phase 2a, JRT-NOTES.md; J2G-SPEC §9.3, amendment T15);
 `bin/jrt overlay` prints them and writes the overlay file for `$ARBACE_GOROOT`, and `bin/jrt
-overlay --check` compares them with the toolchain's runtime. Since goi's GR9a (GOI-SPEC.md, "As
+overlay --check` compares them with the toolchain's runtime. The printed files are kept by their inputs'
+key and by their own SHA-256 (`overlay.key`): one changed since is printed again, and that is said. Since goi's GR9a (GOI-SPEC.md, "As
 built: GR9a-c"; GC65 (a)) the overlay also adds one file to package `reflect`,
 `arbace_named.go` (`overlay/go/reflect/`): goi's interpreted named types made at run time as
 runtime types of their own. The seed carries it as `overlay/reflect/` beside
@@ -178,6 +226,13 @@ collected only if it must be printed (its printed files not in the cache), and m
 the index's. Reading the forms was most of repr/go's time on the Go executable: a build whose
 packages are all in the cache reads none. The printed files of a cached package are copied as
 they are. Indexes are trimmed with the entries (by mtime, set when read).
+
+An entry holds each printed file's SHA-256, and the SHA-256 of that list (`names`); a collect index
+begins with the SHA-256 of the rest. They are compared whenever an entry or an index is taken, and a
+damaged one is not: `build-go: the print cache's ... is damaged` on stderr, and the package is printed
+(or collected) again. Until 2026-12-23 a damaged file went into the module in silence, and G2 and G3 of
+the fixpoint, which share the cache, would have shared it. (`bin/build-go print-cache-test`. No gate
+step runs it, about 90 s on stage 0: run it after a change to the print cache.)
 
 Checked (2026-10-08) with the experiment's overlay of `.tmp/j2g-exp/gls/` (J2G-SPEC §13.3): a
 program of Go forms pulling `runtime.arbace_getLocal` with `//go:linkname` fails to link
@@ -389,7 +444,11 @@ DHS7 (b)). arbace.c2j.units, bound by arbace.c2j.main to emit's `*unit-store*`; 
   (the collection's second text replaced the first, which alone held it), so an edit of its body alone kept the unit; and an entry's
   class constant was restored as the store's own marker when two classes had the name, which the check, comparing entries, did not see.
 - **Known costs in precision** (kept sound): a unit whose code holds a line of elsewhere (a macro's fn from its own file; a
-  top-level vector, map or set, whose own line is another form's; a form given a line of 0 or less, whose lines stay absolute) is emitted again when the two move apart.
+  top-level vector, map or set, whose own line is another form's; a form given a line of 0 or less, whose lines stay absolute) is emitted again when the two move apart. `for` is such a form:
+  its `longCast` has no line. One line inserted at the head of four of Arbace's sources emits 100 of their 1,495 units again, all of them with a `for`.
+- **A fn's captured values** are its class's fields in the order they are bound (`arbace.c2j.emit/closed-over`: the index in the method, then the name),
+  not in that of the analyzer's map. A binding hashes by its name, and a gensym's name holds an id: an edit above a fn moved its fields (`held-twelve`;
+  42 of the 847 units of three sources, by an edit that moves no line).
 - **Numbers** (arbace.walk's and c2j's own closure by `--host-compile-check`, stage 0, one run each, one after another, 2026-12-22;
   34 sources, 2,797 units, 3,882 classes; the three trees equal, 144 files): the units 29.3 s without a store, 28.7 s cold (the keys 2.6 s,
   the entries written 2.3 s, within them), **6.0 s warm** (the keys 2.9 s, the entries read 1.4 s); c2j's whole run (`the emission` of the log) 53.4, 50.1
@@ -622,6 +681,8 @@ dirty tree, so builds compare only from the same clean commit.
 
 - `test/build/go/hello/`: one package, `main.go`: prints `hello, world`, then each argument
   (`arg N: "..."`), and exits with the number of arguments.
+- `test/build/go/oldlang/`: a package read from a module without a `go` line (`:lang "go1.16"`), no `program.edn`: one variable
+  a loop, and `panic(nil)` recovered as nil.
 - `test/build/go/multi/`: the module `example.com/multi` (`program.edn`), three packages: the
   main package, `greet` (strings, a `//go:embed`ded banner, a panic on request) and
   `internal/wc` (counts lines, words and bytes of an `io.Reader` with `bufio.Scanner`; a type

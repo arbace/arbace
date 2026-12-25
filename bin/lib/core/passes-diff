@@ -7,12 +7,18 @@
 # executables, c-diff's kept programs); no generator.
 # Usage: bin/core-kernel passes-diff LIST [--routes R,...] [--native|--no-native] [--mutate M] [--judge-mutant M]
 #                                    [--traps] [--plants FILE [--plant-status N] [--regress M]] [--require-acts]
-#                                    [--keep] | --judge-check LIST
+#                                    [--floor NAME] [--keep] | --judge-check LIST
 #   LIST: lines ID<tab>UNIT[<tab>ARG...[<tab>WANT]] (UNIT a .core, absolute or under the checkout; ARG - for none); # begins a
 #     comment. WANT, STATUS:OUTPUT (printf's escapes) or STATUS:sha256=HEX (the output's digest): the reference must end so,
 #     whatever --traps allows
 #   --routes: the evaluator's routes by name (default: every pass alone, all, lla); none is always run (the empty list, its text the
 #     unit's byte for byte)
+#   --floor NAME: each native route's runs (native-none, native-all, native-all-regs) summed and held to the kinds line
+#     ["random passes-diff NAME" :ISA ...] of test/core/native-floor.edn (bin/lib/core/native-floor, SPEC.md §58: a kind not
+#     recorded, a function not native, none entered: a fault), the run's line in $CORE_KERNEL_WORK/native-floor.observed (a
+#     name with no record: the line it would record, read before it is recorded); with its control, the first text's image of
+#     an emptied template set, its run the reference's, its floor caught by a kind not recorded (arm64-random-1224, built as
+#     recommended, not ruled by the user)
 #   --traps: a reference that ends in a fault is no fault (the samples' runs that trap on purpose)
 #   --mutate M: arbace.kernel.passes's rule M broken (a plant: the set must catch it)
 #   --plants FILE: lines MUTANT PASS (PASS all: the default list): a route a plant, PASS under MUTANT, which must differ on one text
@@ -35,13 +41,14 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/budget-run.bash"
+. "$root/bin/lib/core/native-floor"   # nf_count, nf_allow, nf_kinds, nf_all_kinds: --floor (SPEC.md §58)
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
 w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/passes-diff} flat_exe=$root/.tmp/core-flat/flatrun
 pipeline='fold forward dead promote inline dead forward fold dead promote forward fold dead cse sink forward fold dead sink'
 singles='fold forward sink dead inline inline-untraced promote cse'
-list= routes= native=1 mutate= judge= keep= jcheck= traps= plants= racts= pst= regress=
+list= routes= native=1 mutate= judge= keep= jcheck= traps= plants= racts= pst= regress= floor=
 while [ $# -gt 0 ]; do
   case $1 in
     --routes) routes=$(tr , ' ' <<< "$2"); shift 2 ;;
@@ -51,6 +58,7 @@ while [ $# -gt 0 ]; do
     --regress) regress=$2 mutate=$2; shift 2 ;;
     --judge-mutant) judge=$2; shift 2 ;;
     --keep) keep=1; shift ;;
+    --floor) floor=$2; shift 2 ;;
     --require-acts) racts=1; shift ;;
     --plant-status) pst=$2; shift 2 ;;
     --traps) traps=1; shift ;;
@@ -179,6 +187,19 @@ while IFS=$'\t' read -r id unit args want; do
     # natively: the unit as it is and after all, registers off; after all, the registers' loop mode
     nd=$d/native; mkdir -p "$nd"; cp "$unit" "$nd/none.core"; [ ! -f "$d/all.core" ] || cp "$d/all.core" "$nd/all.core"
     printf 'none\nall\n' > "$nd/ids"; [ -f "$nd/all.core" ] || printf 'none\n' > "$nd/ids"
+    [ -z "$floor" ] || mkdir -p "$w/floor/native-none" "$w/floor/native-all" "$w/floor/native-all-regs"
+    # the floor's control, on the first text alone: its image of an emptied template set, run as the reference, its floor caught
+    if [ -n "$floor" ] && [ ! -e "$w/floor/control" ]; then
+      mkdir -p "$w/floor/control"; : > "$w/floor/control/ran"
+      if arbace_tool -m arbace.kernel.native emit "$nd/none.core" "$w/floor/control/$id.img" --isa $isa --regs off --without "$(nf_all_kinds)" > "$w/floor/control/emit.log" 2>&1 < /dev/null; then
+        # shellcheck disable=SC2086
+        got=$(run1 --native "$w/floor/control/$id.img" --native-report "$w/floor/control/$id.report" "$nd/none.core" $args); rm -f "$w/floor/control/$id.img"
+        l=$(nf_count "$w/floor/control/$id.report"); v=$(nf_allow "passes-diff $floor" "$l")
+        if [ "$got" != "$ref" ]; then row fault "$id" floor-control "the emptied table's run is not the reference's: $(cut -f1,3,4 <<< "$got" | tr '\t' ' ')"
+        elif [[ $v == "a kind not recorded"* ]]; then echo "   ok   floor control $id: the reference's output, the floor caught: ${v:0:160}"
+        else row fault "$id" floor-control "the emptied table's floor not caught: $l: $v"; fi
+      else row fault "$id" floor-control "no image: $(tail -1 "$w/floor/control/emit.log" | cut -c1-200)"; fi
+    fi
     for rm_ in off loop; do
       [ $rm_ = off ] || { [ -f "$nd/all.core" ] && printf 'all\n' > "$nd/ids"; } || continue
       (ARBACE_CODE_STAMP=$(. "$root/bin/lib/code-stamp.bash"; arbace_code_stamp "$root") arbace_tool -m arbace.kernel.native emit-list "$nd" "$nd/ids" --isa $isa --regs $rm_) > "$nd/emit-$rm_.log" 2>&1 ||
@@ -187,7 +208,7 @@ while IFS=$'\t' read -r id unit args want; do
         nm=native-$b; [ $rm_ = off ] || nm=native-$b-regs
         [ -f "$nd/$b.img" ] || { row fault "$id" "$nm" "no image"; continue; }
         # shellcheck disable=SC2086
-        got=$(run1 --native "$nd/$b.img" "$nd/$b.core" $args)
+        got=$(run1 --native "$nd/$b.img" ${floor:+--native-report "$w/floor/$nm/$id.report"} "$nd/$b.core" $args)
         if [ "$got" = "$ref" ]; then row equal "$id" "$nm" "-"; else row differs "$id" "$nm" "$(cut -f1,3,4 <<< "$got" | tr '\t' ' '), not $(cut -f1,3,4 <<< "$ref" | tr '\t' ' ')"; fi
         rm -f "$nd/$b.img"
       done < "$nd/ids"
@@ -223,6 +244,22 @@ if [ -n "$plants" ]; then
   grep -E '^(differs|fault)	[^	]*	(reference|routes|none)	' "$w/rows.tsv" | sed 's/^/   /'
   echo "core.passes diff: $n texts, $bad plants missed or faults"
   [ "$bad" = 0 ]; exit
+fi
+if [ -n "$floor" ]; then
+  # each native route's floor, its texts' reports summed
+  all=()
+  for r in native-none native-all native-all-regs; do
+    reps=(); for p in "$w/floor/$r"/*.report; do [ -s "$p" ] && reps+=("$p"); done
+    [ ${#reps[@]} -gt 0 ] || { [ ! -d "$w/floor/$r" ] || row fault - "floor-$r" "no report of any run"; continue; }
+    all+=("${reps[@]}")
+    if ! l=$(nf_count "${reps[@]}"); then row fault - "floor-$r" "$l"
+    elif v=$(nf_allow "passes-diff $floor" "$l" "$w/native-floor.observed"); then echo "   ok   floor $r: $l: $v"
+    else row fault - "floor-$r" "$l: $v"; fi
+  done
+  if [ ${#all[@]} -gt 0 ] && [[ $(nf_allow "passes-diff $floor" "$(nf_count "${all[@]}")") == "no record"* ]]; then
+    nf_observed "passes-diff $floor" "$(nf_count "${all[@]}")" >> "$w/native-floor.observed"
+  fi
+  [ -e "$w/floor/control/ran" ] || row fault - floor-control "not run: no text ran natively"
 fi
 faults='^(differs|fault)'
 grep -E "$faults|^note" "$w/rows.tsv" | sed 's/^/   /'
