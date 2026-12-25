@@ -657,52 +657,6 @@
 (def ^:dynamic *this-val* nil) ; an aggregate's default member initializer: [*f* the aggregate's address], its `this` in that function
 (def ^:dynamic *opaque* {})  ; GNU's x ?: y: the opaque values bound ({id operand}: a glvalue's address or a scalar's value)
 
-(defn- extend-roots
-  "The expressions whose temporaries a reference bound to the glvalue `e` extends: `e` itself, or the object whose
-  subobject (a member, a base, an element of an array member) `e` designates; of ?: each arm's (cpp-cond-temporary-1224)."
-  [e]
-  (loop [e e]
-    (case (:op e)
-      ;; ([class.temporary]/6.8, `const T &k = n ? static_cast<const T &>(mk()) : c;`: the arm that ran left a temporary, which had
-      ;; ended with the declaration)
-      :cond (into (extend-roots (:then e)) (extend-roots (:else e)))
-      (:field :mfield) (recur (:obj e)) ; (:mfield, `mk().*p`: /6.4)
-      ;; a cast without a user-defined conversion to a glvalue of the operand's object ([class.temporary]/6.6, CWG1376: g++.dg's
-      ;; cpp0x/rv-life.C, static_cast<T&&>(T()) extends the temporary; cpp-90)
-      (:base-lv :derived-lv :reinterpret-lv) (recur (:e e))
-      :deref (let [p (:e e)] (if (= :ptradd (:op p)) (recur (:p p)) [e]))
-      :decay (recur (:e e))
-      :comma (recur (:r e))
-      [e])))
-
-;; cpp-diff-1223: the temporaries a declaration extends ([class.temporary]/6, [dcl.init.list]/6: a reference's, those bound by the
-;; reference members of an aggregate initialized from a list, an initializer_list's array, and theirs), the initializer's and
-;; expressions' maps by identity: no temporary of another full-expression, `int x = f(A{K(1)})`'s, which had lived as long as x
-;; (cpp-right-1225: :all, every temporary but a parameter's object: a range-based for's __range from C++23 on, [class.temporary]/6.10)
-
-;; (cpp-small-1224: a parenthesized list extends nothing, the braced lists in it neither, as g++ and clang++ have it: `RR q(D0{5}, 6);`)
-(defn- extended-set [init]
-  (let [m (java.util.IdentityHashMap.)
-        add! (fn [x] (.put m x true))]
-    (letfn [(object [e] ; a prvalue initializing an object that lives as long
-              (case (:op e)
-                (:temp-obj :temp) (walk (:init e))
-                :comma (object (:r e))
-                :cond (do (object (:then e)) (object (:else e)))
-                :std-init-list (do (add! e) (run! walk (:items e)))
-                nil))
-            (walk [i]
-              (when (map? i)
-                (case (:i i)
-                  :bind (doseq [e (extend-roots (:e i))] (add! e) (object e))
-                  :bind-temp (do (add! i) (walk (:init i)))
-                  :list (when-not (:parens i) (run! walk (:items i)))
-                  :zero-then (walk (:then i))
-                  :expr (object (:e i))
-                  nil)))]
-      (walk init))
-    m))
-
 (defn- extended? [x] (and *extend* (some? *extended*) (or (= :all *extended*) (.containsKey ^java.util.IdentityHashMap *extended* x))))
 
 ;; cpp-diff-1223: of a variable of static storage duration, the temporaries it extends have it too ([class.temporary]/6), objects
@@ -914,6 +868,11 @@
     (if (abi/arr? (abi/unq t))
       {:array addr :n (quot (long (abi/size-of t)) (long (abi/size-of {:k :class :id cid}))) :cls cid}
       {:addr addr :cls cid})))
+
+(defn- array-elements
+  "[T N] of the type `t`: an array of arrays' innermost element type and their count, another type itself and 1."
+  [t]
+  (loop [x t n 1] (if (abi/arr? (abi/unq x)) (recur (:of (abi/unq x)) (* n (long (or (:n (abi/unq x)) 0)))) [x n])))
 
 (defn- partial-array!
   "The entry of an array of type `et` elements at `addr` being constructed (nil when they need no destruction), and part-at! tells it
@@ -2301,14 +2260,19 @@
                                        from (:label @*f*)]
                                    (condbr! z lend lnn) (close-block!) (start! lnn)
                                    [lend from]))
-                   p (if cookie (do (emit! (list 'store ['i64 n] ['ptr (offset! raw (- csz 8))] :align 8)) (offset! raw csz)) raw)
+                   ;; (cpp-adl-off-1225: the count of the class objects, `new E[2][2]`'s 4, as both compilers write it)
+                   per (second (array-elements et))
+                   p (if cookie
+                       (let [objs (if (= 1 per) n (val! (list 'mul 'i64 n per)))]
+                         (emit! (list 'store ['i64 objs] ['ptr (offset! raw (- csz 8))] :align 8)) (offset! raw csz))
+                       raw)
                    init (:init e)]
                ;; the elements: the list's, then the rest default-initialized (a loop)
                (let [items (when (= :list (:i init)) (:items init))
                      fill (if (= :list (:i init)) (:fill init) init)
                      d (count (:cleanups @*f*))
                      ;; (cpp-diff-1223: the storage freed, after the elements constructed, when an initialization throws, [expr.new]/26)
-                     _ (when (and (not (:placement e)) (or (:dealloc e) (nil? (:alloc e))) (or cid (seq items)))
+                     _ (when (and (not (:placement e)) (or (:dealloc e) (nil? (:alloc e))) (or (abi/class? (abi/unq (first (array-elements et)))) (seq items)))
                          (push-cleanup! {:delete raw :size bytes :dealloc (or (:dealloc e) {:sym "_ZdaPv"}) :align (abi/align-of et) :places places}))
                      part (partial-array! et p)]
                  (doseq [[i it] (map-indexed vector items)]
@@ -2442,7 +2406,9 @@
                                            (val! (list 'getelementptr :inbounds 'i8 ['ptr p] ['i64 o]))))))
                (let [p (emit-rv (:e e))] (null-guarded! p #(dyncast-call! e p))))
     :delete (let [p (emit-rv (:e e))
-                  et (:to (abi/unq (:ty (:e e))))
+                  et0 (:to (abi/unq (:ty (:e e))))
+                  ;; (cpp-adl-off-1225: delete[] of an array of arrays, its elements' elements: no destructor had run)
+                  et (if (and (:array e) (:cookie e)) (first (array-elements et0)) et0)
                   cid (when (abi/class? (abi/unq et)) (:id (abi/unq et)))
                   lnn (new-label "delete.notnull") lend (new-label "delete.end")
                   isnull (val! (list 'icmp :eq 'ptr p 'null))]
@@ -2871,7 +2837,7 @@
     (constexpr-check! v (:init s))
     (when-not (and (not nrvo) (const-local! (:var s) addr t (:init s)))
       (let [ext (atom [])]
-        (with-full (binding [*extend* ext *extended* (if (:extend-all s) :all (extended-set (:init s))) *static* nil] (emit-init addr t (:init s))))
+        (with-full (binding [*extend* ext *extended* (if (:extend-all s) :all (sema/extended-set (:init s))) *static* nil] (emit-init addr t (:init s))))
         (doseq [c @ext] (push-cleanup! c))))
     (when dtor?
       (cond
@@ -2925,7 +2891,7 @@
   "Initializes the static or namespace-scope variable `nm` of type `t`, and registers the destructors of the temporaries it extends."
   [nm t init linkage & [tls]]
   (let [ext (atom [])]
-    (with-full (binding [*extend* ext *extended* (extended-set init) *static* {:name nm :n (atom 0) :linkage linkage :tls tls}]
+    (with-full (binding [*extend* ext *extended* (sema/extended-set init) *static* {:name nm :n (atom 0) :linkage linkage :tls tls}]
                  (emit-init (gsym nm) t init)))
     (run! #(at-exit! % tls) @ext)))
 
@@ -4606,9 +4572,9 @@
   [t init nm tls linkage & [at-end!]]
   (or (when-not (abi/ref? t) (const-leaves t init 0))
       (when-not (#{:none :zero nil} (:i init))
-        (let [tmps (atom {}) ext (extended-set init)
+        (let [tmps (atom {})
               ls (binding [*self-name* (when-not tls nm) *static-tmps* tmps *static-tmps-linkage* linkage]
-                   (sema/static-object t init (fn [x] (.containsKey ^java.util.IdentityHashMap ext x)) (fn [v] (object-leaves t v 0))))]
+                   (sema/static-object t init (fn [v] (object-leaves t v 0))))]
           (when (and ls (or at-end! (empty? (:ends @tmps))))
             (run! add-top! (:forms @tmps))
             (doseq [[_ e] (sort-by first (:ends @tmps))] (at-end! e))

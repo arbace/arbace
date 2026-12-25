@@ -64,6 +64,8 @@
 # cpp-owed-4-1225: mutable-members (1 for the 7 written since), mutable-read, -copy, -part and -assert, refused; operand-enumerations (-ambiguous, refused);
 # constant-long-double, what follows one in a constant (6 bytes on before); constant-named-results, right before too.
 # And constant-extended-both, a static object's temporaries beside those of a constexpr function's references; friend-declared-late, a friend's declaration seen before its namespace's.
+# cpp-adl-off-1225: adl-off-*, where argument-dependent lookup is off ([basic.lookup.argdep]/1, /3): a name in parentheses, a class's member, a
+# block's declaration (the associated namespace's function was called, 1 for 2); -wrong-*, a name nothing else finds, refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
