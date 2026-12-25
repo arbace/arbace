@@ -5059,7 +5059,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   what an assignment, a borrow, a call's signature and its clauses say of them, by variance; a region is the points where a local that holds
   it is live, and those of the regions it outlives; a loan is in scope through its region's points until its place is assigned; an access that
   conflicts with one is E0499, E0500 to E0503, E0505, E0506, E0510, E0515, E0524, E0597, E0373, E0713 or E0716. **What is not known says nothing**: a type
-  no interface tells, a projection none of the impls gives, what a closure gives back. A projection or an opaque
+  no interface tells, a projection none of the impls gives. A projection or an opaque
   type is live by its bounds: by nothing where one is `'static`. So a loan may be found shorter
   than rustc's, and a wrong program taken, but none longer, and no right program refused. Judged by rustc's own dump of its loans
   (`bin/rust-front nll-check`: the record is `-Zdump-mir=nll`'s of the pinned rustc; none may be longer, the shorter ones are named in
@@ -5067,7 +5067,12 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   *What a signature promises* (the same solve): the regions that a function's signature names, and what its clauses, its traits' and its types' implied
   bounds say of them; one that reaches another without a promise is E0621, E0521 or rustc's "lifetime may not live long enough" (no code), a type
   parameter that must outlive one is E0310, E0309 or E0311, and before edition 2024 a lifetime that an opaque type hides and its bounds do not name is
-  E0700. A signature that holds what is not known is not asked. A closure's own body is not asked.
+  E0700. A signature that holds what is not known is not asked.
+  *Closures* (rust-closure-regions-1225; the shape of rustc's ClosureRegionRequirements, no text copied): a closure's body is solved before the function that makes
+  it. Its regions are its own (its parameters', a new one at each call, and its own borrow's) or from outside (its result's and its captures' types, the function's lifetimes). What the body
+  asks between two from outside is asked where the closure is made; what it asks of its own that nothing from outside can answer for is its error (no code, or
+  E0521). So a call's result holds what the closure captured, and so does what an iterator over it gives, an `impl Fn() -> &'a str` that hides it and a `fn` pointer made of it. A closure whose signature typeck does not
+  tell surely, or whose type's text two closures share (a macro's), asks nothing.
   The bounds that std's types write (`Ref<'b, T: 'b>`) are a table, `nll/std-bounds`, since std's interface does not tell them; nll-check holds it to the pinned rust-src.
   *Trait objects and `fn` pointers* (rust-regions-3-1224): two objects of one trait have the same arguments and associated types (invariant), an object says them where
   its own trait is asked, and the impl by which a type becomes an object says them too; of two `fn` pointers the parameters outlive the other way, and a function
@@ -5085,8 +5090,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   *The lifetimes' names* (rust-lifetime-names-1224, no region): one not declared or not to be named there (E0261, E0262, E0401, E0496, E0637, E0770), a binder's
   (E0316, E0581, E0582), one left out where none is lent (E0106, E0726), a path's and an impl's (E0107, E0207, E0794), an object's (E0226 to E0228); E0195.
   What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
-  **Left, each taken in silence unless it says otherwise**: *of the lifetimes, some kinds, so the check is not complete*: a loan that only a closure's result keeps, and what a
-  closure's own body asks (`dup/taken-loans.rs`: 14 functions that rustc refuses, all taken); a projection
+  **Left, each taken in silence unless it says otherwise**: *of the lifetimes, some kinds, so the check is not complete*: a closure's tail given to a type known before (`Box::new(|| b)` as `Box<dyn Fn() -> &'a str>`: rustc borrows the variable `b`, typeck
+  here what it points to; `dup/taken-loans.rs`: 1 function, E0373); a projection
   that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: Tr<'x>`), or that has a bound and holds a lifetime, and
   what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
   an array of functions of one lifetime given where another is wanted (E0308 of `&[tr, |x| x]` for `&[fn(&'a str) -> &'a str]`);
