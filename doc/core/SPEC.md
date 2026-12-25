@@ -24099,6 +24099,50 @@ did. Its cost in the executable's size is not measured.
 **GD2 (the same answer): the wide run stays by hand**, with a new seed range when goi, repr/go or the lowering changes; not a night
 step.
 
+### 28.14 As built: ordinary Go programs over the roads (2026-12-25, branch go-ordinary-1225)
+
+Eighty Go programs as people write them, no edge cases (goroutines and channels, select over a closed channel, sync's WaitGroup,
+Mutex, RWMutex, Once and atomics, an errgroup and a context by hand and context itself, generics with constraints and generic
+receivers, ranges over integers and functions, the per-iteration loop variables, defer with named results, recover and re-panic,
+errors.Is, As and Join, embedding, method values and expressions, type switches, labels, maps of struct keys, strings.Builder and
+runes, slices, maps and cmp, sort, bufio.Scanner, bytes.Buffer, fmt's verbs and widths, strconv, math/bits, iota and big untyped
+constants, arrays by value, append's aliasing, math and math/big, an LRU cache by container/list, a trie, container/heap, a
+tokenizer, a small VM, JSON by hand and by encoding/json, encoding/csv, text/tabwriter, time's durations and dates), each run by
+the toolchain at its pin for its answer and then on the four roads of §28.13 (the programs are not committed: they were the
+probe, `.tmp/go-ordinary` of the branch's worktree; `go-diff files` takes such a directory, by hand, with Python).
+
+| road | right | not |
+| --- | --- | --- |
+| goi | 77 | `errors.As` into an interpreted interface; a compiled error asserted to an interpreted interface; iter.Pull refused |
+| core | 77 (every function on the evaluator) | the same three, goi's |
+| print, lines | 80 | |
+
+Before the cures, core had 76 (the JSON parser refused, iter.Pull a crash): two faults of its own, both cured here and held by
+`bin/core-kernel go-run-sample`:
+
+- **`for { }` beside a literal `true` of another view** (a JSON parser's `return true, nil`; a tagless switch): the loop's
+  condition is the reader's `true`, which no node of the checker's keys, so the lowering looked it up among the program's other
+  `true`s. One of an interface's view gave it a box (`goi's builder: a :R node where a :B is wanted`, the function goi's); two
+  views that disagree refused the whole program (`typed`). The condition is a boolean constant of its own now
+  (`arbace.kernel.go`'s `loop-stmt`). go_diff_sample's `forEver` (both shapes); at 59e4f6a653 the sample does not lower.
+- **A bodyless function reached on the evaluator's run** (iter.Pull's `runtime.newcoro`, go/arbace/gotable.edn's `:bodyless`): its
+  tree nil, `core-build` read its object off it, a NullPointerException, status 2, where goi ends with its refusal. goi's own
+  build answers now: `goi: unsupported: a function without a body (assembly)`, status 125 on both roads. go_pull_sample
+  (`go_unsupported_run`): at 59e4f6a653 the evaluator's run panics.
+
+**Left, goi's runtime (go/arbace/goi, compiled into the executable: no cure without a build to try it):**
+
+- `errors.As(err, &t)`, t of an interpreted interface type with methods (`interface{ Temporary() bool }`): true for every error,
+  then the method's call panics, `goi: the type main.V has no method Temporary`. An interpreted interface's runtime type is `any`
+  (GC71 (a), doc/go/GOI-SPEC.md), so compiled reflectlite's `AssignableTo` takes any value. goi's own assertions are right. The
+  cure is GC71 (b), interface types the overlay makes, the user's to decide.
+- A compiled package's value of an unexported type (`*errors.joinError`, `*fmt.wrapError`) asserted to an interpreted interface
+  (`err.(interface{ Unwrap() []error })`): false. `compiledHas` (go/arbace/goi/method.ae) knows a compiled type's methods by
+  the table's members alone, which list no unexported type; its exported methods are reflect's (`MethodByName`). One place,
+  for the next build.
+- iter.Pull refused (status 125), as the table says (GR6: its coroutines are the runtime's). The refusal's word "assembly" is
+  not this function's case (a go:linkname of the runtime), but the class is test/goi/divergences.edn's `:foreign-code`, by design.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

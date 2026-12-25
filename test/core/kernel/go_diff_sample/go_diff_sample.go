@@ -1,6 +1,6 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
-// nil-assert, big-rune, type-names.
+// nil-assert, big-rune, type-names; and an ordinary program's (go-ordinary-1225): for-ever.
 package main
 
 import "fmt"
@@ -180,4 +180,21 @@ func main() {
 	bigRune()
 	typeNames()
 	assignOrder()
+	fmt.Println(forEver(0))
+	fmt.Println(forEver(-1))
+}
+
+// a loop of no condition (for { }), its true the reader's, which no node of the checker's keys: the view of another literal true
+// of the program, an interface's (return true, nil) or a tagless switch's, is none of its own
+func forEver(n int) (any, error) {
+	switch {
+	case n < 0:
+		return false, nil
+	}
+	for {
+		if n > 3 {
+			return true, nil
+		}
+		n++
+	}
 }

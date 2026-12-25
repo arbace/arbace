@@ -6007,3 +6007,19 @@ Words of a program's `go.mod` and files that goi took and did not follow:
 
 `test/goi/run/go/t/oldloop.ae`, `nogoline.ae` and `panicnil.ae` have a `go.mod` in the directory beside them, which gc's reference is built with. `SetPanicNil` and
 a named type's `PkgPath` are the back end's: true from the next build of the executable. An older one refuses a `panicnil=1` that is asked for by name.
+
+## Since v1: two limits ordinary programs meet (2026-12-25, branch `go-ordinary-1225`; doc/core/SPEC.md §28.14)
+
+Eighty ordinary programs, 77 right on goi. Two of the three others are the runtime's, left for the next build (go/arbace/goi is compiled
+into the executable, and no build was made to try a cure):
+
+- **`errors.As` into an interpreted interface with methods** (`var t interface{ Temporary() bool }; errors.As(err, &t)`) is true for every
+  error, and the call of `t.Temporary()` then panics (`goi: the type main.V has no method Temporary`). The interface's runtime type is `any`
+  (GC71 (a)), and compiled reflectlite's `AssignableTo` takes any value as one. A known difference of GC71, here with a wrong answer and a
+  panic, not a name: its cure is GC71 (b). goi's own assertions and type switches are right.
+- **A compiled value of an unexported type** (`*errors.joinError`, `*fmt.wrapError`) **asserted to an interpreted interface**
+  (`err.(interface{ Unwrap() []error })`) fails: `compiledHas` finds a compiled type's methods among the table's members, which list no
+  unexported type. Its exported methods are reflect's (`reflect.Type.MethodByName`, the signature compared after the receiver): one place,
+  method.ae's `compiledHas`, for the next build.
+
+The third, iter.Pull, is refused as gotable.edn's `:bodyless` says (`:foreign-code`).
