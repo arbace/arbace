@@ -1,0 +1,80 @@
+;; gen.ae CASES OUT.wast: the script of cases.edn's modules (wasm-refuse-1225), each judged by its expectation's assertion,
+;; for bin/repr-wasm wast: :malformed assert_malformed (a binary module's bytes, a text module quoted), :invalid assert_invalid,
+;; :valid a module that must read; the :beyond cases are left out (doc/core/LIMITS.md §12: profile nil's choice). Each assertion's
+;; message is our reader's or validator's words at the record (a prefix, the msg/ rows), its verdict the expectation's.
+;; Run: arbace_tool test/wasm/refuse/gen.ae test/wasm/refuse/cases.edn test/wasm/refuse/wasm-refuse.wast
+(require '[arbace.string :as str] '[arbace.repr.wasm.binary :as bin] '[arbace.repr.wasm.text :as text] '[arbace.wasm.valid :as valid])
+
+(def hexf (java.util.HexFormat/of))
+(defn hx ^bytes [^String s] (.parseHex ^java.util.HexFormat hexf ^CharSequence (str/replace s " " "")))
+
+(defn uleb ^bytes [^long n]
+  (let [o (java.io.ByteArrayOutputStream.)]
+    (loop [n n]
+      (let [b (bit-and n 0x7f) n2 (unsigned-bit-shift-right n 7)]
+        (if (zero? n2) (.write o (int b)) (do (.write o (int (bit-or b 0x80))) (recur n2)))))
+    (.toByteArray o)))
+
+(defn cat-bytes ^bytes [parts]
+  (let [o (java.io.ByteArrayOutputStream.)]
+    (doseq [^bytes p parts] (.write o p 0 (alength p)))
+    (.toByteArray o)))
+
+(defn sized ^bytes [^bytes b] (cat-bytes [(uleb (alength b)) b]))
+
+(def shorthand
+  {:T0 [:sec 1 "01 60 00 00"] :F1 [:sec 3 "01 00"] :M1 [:sec 5 "01 00 01"] :TAB [:sec 4 "01 70 00 01"]})
+
+(defn part
+  "A part of a binary module: [:sec ID HEX] (its size computed), [:code ENTRY...] (the count and each entry's size computed),
+  [:raw HEX], or a shorthand."
+  ^bytes [p]
+  (let [p (get shorthand p p)]
+    (case (first p)
+      :sec (cat-bytes [(byte-array [(unchecked-byte (second p))]) (sized (hx (nth p 2)))])
+      :code (let [es (rest p)]
+              (cat-bytes [(byte-array [(unchecked-byte 10)])
+                          (sized (cat-bytes (cons (uleb (count es)) (map #(sized (hx %)) es))))]))
+      :raw (hx (second p)))))
+
+(defn module-bytes ^bytes [parts] (cat-bytes (cons (hx "0061736d01000000") (map part parts))))
+
+(defn words
+  "Our words on a module: the reader's or the validator's message, nil when it is valid."
+  [f m]
+  (try (:message (valid/explain (if (= f :wasm) (:items (bin/decode (module-bytes m))) (text/read-module m))))
+       (catch Throwable e (or (:wasm/malformed (ex-data e)) (throw e)))))
+
+(defn wstr
+  "A .wast string: bytes as \\XX escapes."
+  [^bytes b]
+  (str "\"" (apply str (map #(format "\\%02x" (bit-and 0xff (long %))) b)) "\""))
+
+(defn tstr
+  "A .wast string of text: its backslashes and quotes escaped."
+  [^String s]
+  (str "\"" (-> s (str/replace "\\" "\\\\") (str/replace "\"" "\\\"")) "\""))
+
+(defn fields
+  "A text module's fields: the text without its `(module ` and last `)`."
+  [^String s]
+  (subs s (count "(module ") (dec (count s))))
+
+(defn command [{:keys [f expect m]}]
+  (let [mod (if (= f :wasm) (str "(module binary " (wstr (module-bytes m)) ")")
+                (if (= expect :malformed) (str "(module quote " (tstr (fields m)) ")") m))
+        ;; enc-16's: the spec's malformed, ours invalid (test/wasm/divergences-wast.edn); the message the reader would give
+        w (or (words f m) "")]
+    (case expect
+      :malformed (str "(assert_malformed " mod " " (tstr (if (= "offset out of range" w) "integer too large" w)) ")")
+      :invalid (str "(assert_invalid " mod " " (tstr w) ")")
+      :valid mod)))
+
+(let [[cases-path out] *command-line-args*
+      cases (remove #(= :beyond (:fam %)) (read-string (slurp cases-path)))]
+  (spit out
+        (str ";; wasm-refuse-1225: 150 faulty modules and 10 controls (test/wasm/refuse/cases.edn: each one's fault, its expectation\n"
+             ";; and the clause at the spec's pin spec-wg-3.0), written by test/wasm/refuse/gen.ae; judged by bin/repr-wasm wast.\n"
+             ";; Chromium 159's WebAssembly.validate agreed on each that has bytes (2026-12-25).\n"
+             (apply str (for [c cases]
+                          (str "\n;; " (:n c) ": " (:fault c) " (" (:clause c) ")\n" (command c) "\n"))))))

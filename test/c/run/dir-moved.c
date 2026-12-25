@@ -1,9 +1,10 @@
 /* ci-run verdict: exit 0. A directory is a descriptor's and the process's own by itself, not by the name it was opened by: renamed, with
    another in its place, openat, fstatat, faccessat, mkdirat, unlinkat, renameat, linkat, symlinkat, readlinkat, fchmodat and utimensat
    beneath a descriptor of it, O_RDONLY's and O_PATH's, reach the directory opened; so do fchdir, a relative name after chdir or fchdir,
-   a child's directory and getdents' "." and "..", and getcwd tells the new name, ENOENT once the directory is removed. The calls of an open
-   file itself (futimens, fchmod, AT_EMPTY_PATH) keep to that file, whatever has its name now. crt kept names: each of these was ENOENT, or
-   the other directory's (crt-dirfd-1225). Prints the steps that fail; its status is their number. */
+   a child's directory, getdents' "." and ".." and its entries' inodes, and getcwd tells the new name, ENOENT once the directory is
+   removed. The calls of an open file itself (futimens, fchmod, AT_EMPTY_PATH) keep to that file, whatever has its name now. crt kept
+   names: each of these was ENOENT, or the other directory's (crt-dirfd-1225; the entries' inodes crt-sigchld-1225). Prints the steps
+   that fail; its status is their number. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -35,6 +36,14 @@ int main(void) {
     put(i ? "k3/in" : "k/in", "wrong one");
     ck(n + 3, is(k, "in", "right"));
     ck(n + 4, !fstatat(k, "in", &c, 0) && c.st_size == 5);
+    if (!i) { /* getdents' entry of the directory opened, not of the one that took its name (crt-sigchld-1225) */
+      struct stat w;
+      DIR *E = fdopendir(dup(k));
+      int ok = 0;
+      stat("k3/in", &w);
+      for (struct dirent *e; E && (e = readdir(E));) ok += !strcmp(e->d_name, "in") && e->d_ino == w.st_ino;
+      ck(19, ok == 1), E && closedir(E);
+    }
     ck(n + 5, !faccessat(k, "old", R_OK, 0));
     ck(n + 6, !mkdirat(k, "sub", 0700) && !access(i ? "k2/sub" : "k3/sub", F_OK));
     ck(n + 7, !unlinkat(k, "sub", AT_REMOVEDIR));

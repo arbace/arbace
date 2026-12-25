@@ -726,6 +726,7 @@
 
 ^{:go/end 745} (go/method exclLoad "exclLoad is LDXR, LDXP, LDAR, LDAPR and LDAPUR (AR18: a method, so that its faults return to exec, which puts PC back).\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
   (let [n (<< (conv uint64 1) (.-Size in))
+      ^uint64 hi 0
       ^{:line 729} total n]
     (when (.-Pair in)
       (set! total (* 2 n)))
@@ -739,9 +740,11 @@
           (let [(values v2 ok) (.load c (+ addr n) (.-Size in))]
             (when (not ok)
               (return))
-            (.set c (.-Ra in) v2 true false)))
+            (.set c (.-Ra in) v2 true false)
+            (set! hi (<< v2 (* 8 n))))) ; a pair's 8 bytes one value; of 16, the first 8
         (.set c (.-Rd in) (.loadValue c in v1) true false)
         (when (== (.-Op in) OpLDXR)
+          (set! (.-exclVal c) (bit-or v1 hi))
           (set! (values (.-exclValid c) (.-exclAddr c) (.-exclSize c)) (values true addr total)))))))
 
 ^{:go/end 769} (go/method exclStore "exclStore is STXR, STXP, STLR and STLUR (AR18: a method, as exclLoad).\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
@@ -760,7 +763,18 @@
             (return))
           (when (not (.Probe (.-AS c) addr (conv int total)))
             (.segvW c (.-FaultAddr (.-AS c)))
-            (return))))
+            (return))
+          (when (<= total 8) ; the value LDXR read still there, else the status is 1, as when the monitor was lost
+            (let [m (ones (conv uint (* 8 n)))
+                  v (bit-and (.reg c (.-Rd in) false) m)]
+              (when (.-Pair in)
+                (set! v bit-or (<< (bit-and (.reg c (.-Ra in) false) m) 32)))
+              (let [(values done ok) (.swap c addr total (.-exclVal c) v)]
+                (when ok
+                  (if done
+                    (.set c (.-Rm in) 0 false false)
+                    (.set c (.-Rm in) 1 false false))))
+              (return)))))
       (when (not (.store c addr (.-Size in) (.reg c (.-Rd in) false)))
         (return))
       (when (.-Pair in)
@@ -804,8 +818,13 @@
                 (case [AtomUMIN]
                   (set! nw (min old s))))
               (set! nw bit-and m))))
-        (when (and write (not (.store c addr (.-Size in) nw)))
-          (return))
+        (when write
+          (let [(values done ok) (.swap c addr ^uint64 (<< 1 (.-Size in)) old nw)]
+            (when (not ok)
+              (return))
+            (when (not done) ; another process's store came between: again
+              (.atomic c in)
+              (return))))
         (if (== (.-Op in) OpCAS)
           (.set c (.-Rm in) old (== (.-Size in) 3) false)
           (.set c (.-Rd in) old (== (.-Size in) 3) false))))))
@@ -823,6 +842,13 @@
         (when (and (== o1 (bit-and (.reg c (.-Rm in) false) m)) (== o2 (bit-and (.reg c (+ (.-Rm in) 1) false) m)))
           (when (not (.Probe (.-AS c) addr (conv int (* 2 n))))
             (.segvW c (.-FaultAddr (.-AS c)))
+            (return))
+          (when (== n 4) ; two words of 4 bytes: one value of 8
+            (when [(values done _) (.swap c addr 8 (bit-or o1 (<< o2 32)) (bit-or (bit-and (.reg c (.-Rd in) false) m) (<< (.reg c (+ (.-Rd in) 1) false) 32)))] (not done)
+              (.atomicPair c in)
+              (return))
+            (.set c (.-Rm in) o1 false false)
+            (.set c (+ (.-Rm in) 1) o2 false false)
             (return))
           (.store c addr (.-Size in) (.reg c (.-Rd in) false))
           (.store c (+ addr n) (.-Size in) (.reg c (+ (.-Rd in) 1) false)))

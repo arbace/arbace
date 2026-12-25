@@ -59,8 +59,9 @@
 
 
 
-(go/type Arg "Arg is a value passed to a function or returned: I for the integer kinds and pointers, F for the\nfloating ones, W for the wide ones, and for an aggregate the address and size of its bytes.\n" (struct
+(go/type Arg "Arg is a value passed to a function or returned: I for the integer kinds and pointers, F for the\nfloating ones, W for the wide ones, and for an aggregate the address and size of its bytes. Align is\nthe alignment of a variadic one of 16 bytes or more, 0 for 8 (vaPlace).\n" (struct
     ^{:line 56 :tag byte} K ; 'i', 'f', 'w', 'm' (memory: an aggregate), 0 for none
+    ^{:tag uint32} Align
     ^{:line 57 :tag int64} I
     ^{:line 58 :tag float64} F
     ^{:line 59 :tag crt/Wide} W
@@ -364,14 +365,8 @@
         (set! (.-F fr) (make (slice float64) (.-NF c))))
 
       (let [sp (.-SP t)
-          ^{:line 218} np (len (.-Params c))
-          ^{:line 219 :tag uint64} va (zero uint64)]
-        (when (.-Variadic c)
-          (range [_ a (subslice args (min np (len args)))]
-            (set! va + (argSize a))))
-
-
-        (let [nsp (bit-and-not (- sp (.-FrameSize c) va 16) 15)]
+          ^{:line 218} np (len (.-Params c))]
+        (let [nsp (frameBase c sp args)]
           (when (or (< nsp (.-Lo t)) (> nsp sp))
             (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Addr nsp :Msg "stack overflow"))))
 
@@ -407,9 +402,7 @@
               ;; a copy: storing args itself makes every caller's argument slice escape to the heap (night 12: each compiled
               ;; call allocated, spectral-norm 15 s against its 10 s budget)
               (set! (.-VArgs fr) (append (lit (slice Arg)) (spread (subslice args (min np (len args))))))
-              (let [at (.-VA fr)]
-                (range [_ a (subslice args (min np (len args)))]
-                  (set! at (writeVarArg m at a)))))
+              (writeVarArgs m (.-VA fr) (subslice args (min np (len args)))))
 
 
             (let [saved (.-Top t)]
@@ -435,7 +428,36 @@
   8)
 
 
-^{:go/end 300} (go/func writeVarArg ^uint64 [^{:tag (* crt/Mem)} m ^uint64 at ^Arg a]
+;; c-va-align-1224: the layout of a variadic function's further arguments, decided here alone: Call's and Enter's frame
+;; (frameBase) and the arguments' stores (writeVarArgs) ask vaPlace, and va_arg's reader rounds its cursor alike (the builder's
+;; va-slot). x86-64's psABI 3.5.7: each in slots of 8 bytes, one aligned at 16 bytes or more at the next multiple of it. The
+;; native code's: arbace.kernel.native/va-layout.
+(go/func vaPlace "vaPlace is the offset in the area of the variadic argument a, the ones before it ending at at, and its end.\n" [^uint64 at ^{:tag (* Arg)} a] :results [uint64 uint64]
+  (when (> (.-Align a) 8)
+    (let [n (conv uint64 (.-Align a))]
+      (set! at (bit-and-not (- (+ at n) 1) (- n 1)))))
+  (return at (+ at (argSize @a))))
+
+(go/func frameBase "frameBase is the frame's address of a call of c with args below the stack pointer sp: 16-aligned, the variadic area\nabove the frame's bytes, at a multiple of its most aligned argument's alignment.\n" ^uint64 [^{:tag (* Code)} c ^uint64 sp ^{:tag (slice Arg)} args]
+  (let [^uint64 va (zero uint64)
+        ^uint64 al 16]
+    (when (.-Variadic c)
+      (let [np (min (len (.-Params c)) (len args))]
+        (for [i np] (< i (len args)) (inc! i)
+          (set! (values _ va) (vaPlace va (addr (aget args i))))
+          (set! al (max al (conv uint64 (.-Align (aget args i))))))))
+    (when (> al 16)
+      (return (- (bit-and-not (- sp va 16) (- al 1)) (bit-and-not (+ (.-FrameSize c) 15) 15))))
+    (bit-and-not (- sp (.-FrameSize c) va 16) 15)))
+
+(go/func writeVarArgs "writeVarArgs stores the variadic arguments in the area at base.\n" [^{:tag (* crt/Mem)} m ^uint64 base ^{:tag (slice Arg)} args]
+  (let [^uint64 at (zero uint64)
+        ^uint64 end (zero uint64)]
+    (for [i 0] (< i (len args)) (inc! i)
+      (set! (values at end) (vaPlace end (addr (aget args i))))
+      (writeVarArg m (+ base at) (aget args i)))))
+
+^{:go/end 300} (go/func writeVarArg [^{:tag (* crt/Mem)} m ^uint64 at ^Arg a]
   (switch (.-K a)
     (case [\f]
       (.StoreF64 m at (.-F a)))
@@ -446,9 +468,7 @@
     (case [\m]
       (.Move m at (.-Addr a) (.-Size a)))
     (default
-      (.Store64 m at (conv uint64 (.-I a)))))
-
-  (+ at (argSize a)))
+      (.Store64 m at (conv uint64 (.-I a))))))
 
 
 ^{:go/end 311} (go/func storeArg [^{:tag (* crt/Mem)} m ^string t ^uint64 at ^{:tag (* Arg)} a]

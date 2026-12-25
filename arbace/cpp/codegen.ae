@@ -381,7 +381,7 @@
 
 (defn- elem-type [t] (let [t (abi/unq t)] (if (or (abi/scalar? t) (abi/ref? t)) (abi/llvm-type t) (list 'array (abi/size-of t) 'i8))))
 
-(defn- zero-of [t] (let [l (abi/llvm-type t true)] (cond (abi/mfn-ptr? (abi/unq t)) 'zeroinitializer (abi/mptr? (abi/unq t)) -1 (= l 'ptr) 'null (#{'float 'double 'x86_fp80} l) (list 'fp "0.000000e+00") (= l 'i1) false :else 0)))
+(defn- zero-of [t] (let [l (abi/llvm-type t true)] (cond (or (abi/mfn-ptr? (abi/unq t)) (= :vec (:k (abi/unq t)))) 'zeroinitializer (abi/mptr? (abi/unq t)) -1 (= l 'ptr) 'null (#{'float 'double 'x86_fp80} l) (list 'fp "0.000000e+00") (= l 'i1) false :else 0)))
 
 ;; (cpp-diff-5-1224: a zero-initialized object ([dcl.init.general]/6) that holds pointers to data members: each one null, -1 and not
 ;; zero, Itanium 2.3. `S s;` at namespace scope, `S s = {1};`, `new S()`, `DP a[3] = {0}`: `s.d == 0` had been false, without a word)
@@ -485,19 +485,25 @@
       (let [c (if (sema/call-memory? id) :memory (abi/classify-class id ret?))] (if (= :memory c) :ind c))
       :ind)))
 
+(defn- parts-value?
+  "Whether a value of type `t`, no class, passes by classify-complex's parts: GNU's complex, and (c-va-align-cx-1224) GNU's vectors, which
+  had been arrays of bytes, `[16 x i8]`: sixteen integer arguments of a byte each, where g++ and clang++ pass one in %xmm0."
+  [t]
+  (contains? #{:complex :vec} (:k (abi/unq t))))
+
 (defn- byval-class? [t] (let [id (:id (abi/unq t))] (sema/trivial-for-call? id)))
 
 (defn sig-plan
   "{:ret llvm-type :ret-k :sret|:regs|:ignore|:direct :ret-parts :ps [llvm-types] :params [{:k :direct|:regs|:ind|:ignore
   :parts}]} of a function type (`this?`: a method's object first; `vtt?`: a VTT after it)."
   [ret-t ps-t this? & [vtt?]]
-  (let [cx-ret (= :complex (:k (abi/unq ret-t)))
+  (let [cx-ret (parts-value? ret-t)
         rc (cond (abi/class? (abi/unq ret-t)) (class-pass ret-t true)
                  ;; (cpp-abi-2-1224: a GNU complex result in its registers, abi/classify-complex; before, an array of bytes. One
-                 ;; of the psABI's MEMORY, _Complex __float128, is refused)
-                 cx-ret (let [c (abi/classify-complex ret-t true)]
-                          (when (= :memory c) (fail :type "a _Complex of more than 16 bytes returned by value"))
-                          c))
+                 ;; of the psABI's MEMORY -- _Complex __float128, a vector of 32 bytes or more or of one double -- by a hidden address
+                 ;; aligned as its type (c-va-align-cx-1224), as gcc returns it, which writes there with movaps; it had been refused,
+                 ;; or an array of bytes, its hidden address aligned at one)
+                 cx-ret (let [c (abi/classify-complex ret-t true)] (if (= :memory c) :ind c)))
         ret-k (cond (nil? rc) :direct (= :ind rc) :sret (= :ignore rc) :ignore :else :regs)
         ints (atom (- 6 (if (= ret-k :sret) 1 0) (if this? 1 0) (if vtt? 1 0)))
         sses (atom 8)
@@ -521,7 +527,7 @@
                         ;; (cpp-abi-2-1224: a GNU complex value as a class of its two parts passes, abi/classify-complex: _Complex float
                         ;; one SSE register, _Complex double two, _Complex long double on the stack (byval); before, an array of
                         ;; bytes, its parts in integer registers one byte each)
-                        (= :complex (:k (abi/unq t)))
+                        (parts-value? t)
                         (let [c (abi/classify-complex t false)
                               mem {:k :ind :t 'ptr :cx true :attrs [(list :byval (list 'array (abi/size-of t) 'i8)) (list :align (max 8 (abi/align-of t)))]}]
                           (if (= :memory c)
@@ -1140,6 +1146,15 @@
         slot (val! (list 'getelementptr :inbounds 'ptr ['ptr vp] ['i64 (vtable-index cid fid variant)]))]
     (val! (list 'load 'ptr ['ptr slot] :align 8))))
 
+(defn- va-class?
+  "Whether the variadic argument of the type `t`, passed as `p` (sig-plan's), is a class aligned at 16 bytes that travels in registers,
+  `struct alignas(16) E { long a, b; }`: va_arg finds it in the register save area, or in memory at a multiple of 16, all of its size. Its parts
+  are plain i64s and doubles to the IR, which does not say that they belong together, and ci has no save area, so the first one is marked with
+  their number (arbace.cpp.lower/va-class; va-closures-1225: c-va-align-1224 refused a call where the place would not have been right by itself).
+  One part of 16 bytes, a vector or an __int128, stands there by its own type."
+  [p t]
+  (and (= :regs (:k p)) (= 16 (abi/align-of t)) (not (#{'i128 'fp128 'x86_fp80} (part-ltype (first (:parts p)))))))
+
 (defn- emit-call!
   "A call by the plan (sig-plan) of the function type `ft`: the parameters' initializers' operands coerced, the object
   `obj`, the result's (a class's into `dest`)."
@@ -1150,18 +1165,20 @@
         xs (drop (count (:ps ft)) inits)
         ;; (cpp-abi-2-1224, a32a's and a7ac's reviews: and a GNU complex value, classified as a fixed parameter of its type is,
         ;; abi/classify-complex -- `f(1, c, 3, 4.0)` of a _Complex double c two doubles, as clang's; it had passed [16 x i8])
-        cx? (fn [x] (= :complex (some-> x :e :ty abi/unq :k)))
+        cx? (fn [x] (some-> x :e :ty parts-value?))
         aplan (if (some #(or (:va-ty %) (cx? %)) xs)
                 (sig-plan (:ret ft) (concat (:ps ft) (map #(or (:va-ty %) (:ty (:e %))) xs)) (some? obj) (some? vtt))
                 plan)
         aps (vec (concat (:ps ft) (map #(or (:va-ty %) (when (cx? %) (:ty (:e %)))) xs)))
+        cx-dest (when (and (:cx-ret plan) (= :sret (:ret-k plan))) (slot! (abi/unq (:ret ft))))
+        dest (or cx-dest dest)
         vals (arg-values aps inits)
         plan* plan
         plan aplan
         args (vec (apply concat
                          (map-indexed (fn [i [t v]]
                                         (let [pp (nth (:params plan) i nil)]
-                                          (case (:k pp)
+                                          (cond-> (case (:k pp)
                                             ;; (cpp-abi-2-1224: a complex value spilled to a slot, its parts read from there or the slot passed byval)
                                             :regs (coerce-out! (if (:cx pp) (let [s (slot! (abi/unq (nth aps i)))] (store! (nth aps i) v s) s) v) (:parts pp) (abi/size-of (nth aps i)))
                                             :ignore []
@@ -1173,7 +1190,9 @@
                                               (let [s (alloca! '(struct i64 i64) 8)]
                                                 (emit! (list 'store ['(struct i64 i64) v] ['ptr s] :align 8))
                                                 [(vec (concat ['ptr] (:attrs pp) [s]))])
-                                              :else [(vec (concat [t] (:attrs pp) [v]))]))))
+                                              :else [(vec (concat [t] (:attrs pp) [v]))]))
+                                            (and (>= (long i) (count (:ps ft))) (va-class? pp (nth aps i nil)))
+                                            (as-> os (assoc (vec os) 0 (into [(ffirst os) (lower/va-class (count os))] (rest (first os))))))))
                                       vals)))
         plan plan*
         args (vec (concat (when (= :sret (:ret-k plan)) [['ptr dest]]) (when obj [['ptr obj]]) (when vtt [['ptr vtt]]) args))
@@ -1188,7 +1207,7 @@
                 (let [s (slot! (abi/unq (:ret ft)))] (coerce-in! vs parts s (abi/size-of (:ret ft))) (load! (:ret ft) s))
                 (do (coerce-in! vs parts dest (abi/size-of (:ret ft))) nil)))
       :ignore nil
-      r)))
+      (if cx-dest (load! (:ret ft) cx-dest) r))))
 
 ;; (cpp-silent-1224) whether the code being written is one no execution reaches though clang writes it (a while (false)'s body)
 (def ^:dynamic *dead-code* false)
@@ -1481,12 +1500,43 @@
         "<<" 'shl ">>" (if signed 'ashr 'lshr)))
 (defn- fp-op [o] (case o "+" 'fadd "-" 'fsub "*" 'fmul "/" 'fdiv "%" 'frem))
 
-(defn- arith! [o t a b]
+(def ^:dynamic *trapv*
+  "-ftrapv (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main): the program's own signed + - * and unary - of
+  an int, long, long long or __int128 checked as g++'s code checks them (trapv!), bound by gen-file from the program's options."
+  false)
+
+(defn- trapv!
+  "The program's signed operation op (add, sub, mul) at LLVM type lt (i32, i64, i128) over a and b under -ftrapv, as clang's
+  -ftrapv IR has it but ending in abort, as g++'s code ends (status 134, libgcc's __addvsi3 and its kin): llvm.sOP.with.overflow,
+  and a call of abort where its flag is set. The value is the result's."
+  [op lt a b]
+  (let [nm (str "llvm.s" op ".with.overflow." lt)
+        st (list 'struct lt 'i1)
+        _ (declare! nm st [lt lt])
+        r (val! (list 'call st (gsym nm) [[lt a] [lt b]]))
+        v (val! (list 'extractvalue [st r] 0))
+        o (val! (list 'extractvalue [st r] 1))
+        bad (new-label "trapv") ok (new-label "trapv.cont")]
+    (condbr! o bad ok)
+    (begin! bad)
+    (declare! "abort" 'void [] :nounwind true)
+    (emit! (list 'call 'void (gsym "abort") []))
+    (emit! '(unreachable))
+    (begin! ok)
+    v))
+
+(defn- arith!
+  "C++'s arithmetic operator o at type t over a and b. CHECKED: the program's own operation (its binary operator, unary -, ++,
+  -- or compound assignment, a GNU complex's parts in a compound assignment too: main's g++ run of ftrapv-1224), which -ftrapv
+  checks (trapv!)."
+  [o t a b & [checked]]
   (let [lt (abi/llvm-type t true)]
     (if (abi/floating? t)
       (val! (list (fp-op o) lt a b))
       (let [s (abi/signed? t) op (int-op o s)]
-        (val! (if (and s (#{'add 'sub 'mul 'shl} op)) (list op :nsw lt a b) (list op lt a b)))))))
+        (if (and checked *trapv* s ('#{add sub mul} op) ('#{i32 i64 i128} lt) (not (and (number? a) (number? b))))
+          (trapv! op lt a b)
+          (val! (if (and s (#{'add 'sub 'mul 'shl} op)) (list op :nsw lt a b) (list op lt a b))))))))
 
 (defn- cmp! [o t a b]
   (let [lt (abi/llvm-type t true)]
@@ -1703,9 +1753,9 @@
   from the overflow area, which advances by its size rounded to eight."
   [e]
   (let [t (:ty e)
-        c (class-pass t)
-        _ (when (= :ignore c) (fail :va "va_arg of an empty class"))
-        _ (when (or (= :ind c) (> (long (abi/align-of t)) 8))
+        pv? (parts-value? t)
+        c (if pv? (let [c (abi/classify-complex t false)] (if (= :memory c) :ind c)) (class-pass t))
+        _ (when (and (not pv?) (or (= :ind c) (> (long (abi/align-of t)) 8)))
             (when-not (byval-class? t) (fail :va "va_arg of a non-trivial class")))
         ap (emit-rv (:e e))
         mem! (fn []
@@ -1720,8 +1770,10 @@
                      n (* 8 (quot (+ (long (abi/size-of t)) 7) 8))]
                  (emit! (list 'store ['ptr (val! (list 'getelementptr 'i8 ['ptr ov] ['i32 n]))] ['ptr oa] :align 8))
                  ov))]
-    (if (= :ind c)
-      (mem!)
+    (case c
+      :ind (mem!)
+      ;; (c-va-align-cx-1224: an empty class takes no register and no slot: nothing read, as clang's AI.isIgnore() and gcc)
+      :ignore (slot! t)
       (let [ni (count (filter #(= :integer (first %)) c)) ns (- (count c) ni)
             gpa (when (pos? ni) (va-field! ap 0))
             gp (when gpa (val! (list 'load 'i32 ['ptr gpa] :align 4)))
@@ -1853,7 +1905,7 @@
              (abi/ptr? t) (val! (list 'getelementptr :inbounds (elem-type (:to t)) ['ptr old] ['i64 (if (= "++" (:o e)) 1 -1)]))
              (abi/floating? t) (val! (list (if (= "++" (:o e)) 'fadd 'fsub) (abi/llvm-type t true) old (fp-const t 1.0)))
              (= :bool (abi/bn t)) true
-             :else (arith! (if (= "++" (:o e)) "+" "-") (abi/underlying t) old 1))]
+             :else (arith! (if (= "++" (:o e)) "+" "-") (abi/underlying t) old 1 true))]
     (store! vt nv a)
     ;; (cpp-words-1224: the value of ++v of a volatile v is the one stored, v not read again, as g++ and clang++ have it)
     (cond (:post e) old
@@ -2101,6 +2153,16 @@
     (declare! nm lt [lt] :nounwind true)
     (val! (list 'call lt (gsym nm) [[lt x]]))))
 
+(declare emit-lv emit-into emit-rv)
+
+(defn- bit-cast-src!
+  "cpp-ordinary-cures-1225: the address of the bytes of `x`, the operand of __builtin_bit_cast (std::bit_cast, [bit.cast]): a glvalue's
+  object, a class prvalue made in a temporary, a scalar's value stored in one. The code generator had refused it."
+  [x]
+  (cond (#{:lv :xv} (:cat x)) (emit-lv x)
+        (abi/class? (abi/unq (:ty x))) (let [s (slot! (:ty x))] (emit-into x s) s)
+        :else (let [s (slot! (:ty x))] (store! (:ty x) (emit-rv x) s) s)))
+
 (defn emit-rv
   "The operand of the scalar prvalue `e`."
   [e]
@@ -2123,6 +2185,8 @@
                     (val! (list 'select ['i1 isnull] ['i64 -1] ['i64 a])))))
     :mcall (if (= :pr (:cat e)) (mcall! e nil) (load! (:ty e) (emit-lv e)))
     :zero-val (zero-of (:ty e))
+    ;; (cpp-ordinary-cures-1225: __builtin_bit_cast, the operand's bytes read as the type, through a slot of it: memcpy, as clang's CGExprScalar)
+    :bit-cast (let [d (slot! (:ty e))] (memcpy! d (bit-cast-src! (:e e)) (abi/size-of (:ty e))) (load! (:ty e) d))
     :load (let [x (:e e)
                 ;; a const scalar variable of static storage whose initializer folded (sema's global-init): its value, as clang's
                 ;; tryEmitAsConstant emits a DeclRefExpr to a constant-emittable variable (cpp-90; the variable then needs no
@@ -2152,10 +2216,10 @@
     :unop (let [v (emit-rv (:e e)) t (:ty e)]
             (case (:o e)
               "+" v
-              "-" (if (abi/floating? t) (val! (list 'fneg (abi/llvm-type t true) v)) (arith! "-" t 0 v))
+              "-" (if (abi/floating? t) (val! (list 'fneg (abi/llvm-type t true) v)) (arith! "-" t 0 v true))
               "~" (val! (list 'xor (abi/llvm-type t true) v -1))))
     :not (val! (list 'xor 'i1 (emit-rv (:e e)) true))
-    :binop (let [a (emit-rv (:l e)) b (emit-rv (:r e))] (arith! (:o e) (:ty e) a b))
+    :binop (let [a (emit-rv (:l e)) b (emit-rv (:r e))] (arith! (:o e) (:ty e) a b true))
     :cmp (let [a (emit-rv (:l e)) b (emit-rv (:r e))]
            (cond
              (abi/mfn-ptr? (:ct e))
@@ -2336,12 +2400,15 @@
     :bitop (emit-bitop! e)
     :fmath (emit-fmath! e)
     ;; va_arg as clang's X86_64ABIInfo::EmitVAArg writes it for one INTEGER or SSE eightbyte: from the register save
-    ;; area while gp_offset <= 40 (fp_offset <= 160), else from the overflow area. (cpp-abi-2-1224, a7ac's review: a GNU complex
-    ;; refused by name, its parts in two eightbytes or one SSE one; `va_arg(ap, _Complex float)` had read the integer area)
-    :va-arg (let [t (:ty e)
+    ;; area while gp_offset <= 40 (fp_offset <= 160), else from the overflow area. (cpp-abi-2-1224, a7ac's review: `va_arg(ap,
+    ;; _Complex float)` had read the integer area)
+    :va-arg (if (parts-value? (:ty e))
+              ;; (c-va-align-cx-1224: a complex value or a vector where its class says)
+              (load! (:ty e) (va-arg-class! e))
+              (let [t (:ty e)
                   _ (when (abi/class? t) (fail :va "va_arg of a class as a scalar"))
                   sse (abi/floating? t)
-                  _ (when (or (abi/class? t) (= :ldouble (abi/bn t)) (= :complex (:k (abi/unq t))) (> (long (abi/size-of t)) 8)) (fail :va "va_arg of " (pr-str t)))
+                  _ (when (or (abi/class? t) (= :ldouble (abi/bn t)) (> (long (abi/size-of t)) 8)) (fail :va "va_arg of " (pr-str t)))
                   ap (emit-rv (:e e))
                   op (va-field! ap (if sse 1 0))
                   o (val! (list 'load 'i32 ['ptr op] :align 4))
@@ -2360,7 +2427,7 @@
                       fm (:label @*f*)]
                   (begin! le)
                   (let [a (val! (list 'phi 'ptr [ar fr] [ov fm]))]
-                    (load! t a)))))
+                    (load! t a))))))
     :va (let [nm (case (:which e) :va-start "llvm.va_start.p0" :va-end "llvm.va_end.p0" :va-copy "llvm.va_copy.p0")
               as (mapv (fn [a] ['ptr (emit-rv a)]) (:args e))]
           (declare! nm 'void (mapv first as) :nounwind true)
@@ -2496,12 +2563,16 @@
     :assign (let [v (emit-rv (:r e)) a (emit-lv (:l e))] (store! (as-vol (:ty e) (:l e)) v a) a)
     ;; GNU complex (cpp-s3): a part's address, a compound assignment by a real value
     :cpart (offset! (emit-lv (:e e)) (* (long (:part e)) (abi/size-of (:ty e))))
+    ;; a GNU vector's lane (va-closures-1225)
+    :vec-elem (let [a (emit-lv (:e e)) es (abi/size-of (:ty e)) n (:n e)]
+                (if (= :int (:op n)) (offset! a (* (long (:v n)) es))
+                  (let [i (emit-rv n)] (val! (list 'getelementptr :inbounds (elem-type (:ty e)) ['ptr a] ['i64 i])))))
     :ccompound (let [v (emit-rv (:r e))
                      a (emit-lv (:l e)) et (as-vol (:of (abi/unq (:ty e))) (:l e)) es (abi/size-of et)
                      re (load! et a) im (load! et (offset! a es))
                      both (#{"*" "/"} (:o e))
-                     re2 (arith! (:o e) et re v)
-                     im2 (when both (arith! (:o e) et im v))]
+                     re2 (arith! (:o e) et re v true)
+                     im2 (when both (arith! (:o e) et im v true))]
                  (store! et re2 a)
                  (when both (store! et im2 (offset! a es)))
                  a)
@@ -2517,7 +2588,7 @@
                                                               (and (abi/floating? t) (abi/floating? ct)) :fp
                                                               :else :fp->int)
                                           :e {:op :raw :v old :ty t} :ty ct})
-                              res (arith! (:o e) (abi/underlying ct) o r)]
+                              res (arith! (:o e) (abi/underlying ct) o r true)]
                           (emit-rv {:op :cast :ck (cond (= (abi/unq t) ct) :noop
                                                         (= :bool (abi/bn t)) :to-bool
                                                         (and (abi/integral? t) (abi/integral? ct)) :int
@@ -2559,6 +2630,7 @@
     :bind-opaque (bind-opaque! e #(emit-into % addr))
     :co-await (co-await! e #(emit-into % addr))
     :va-arg (memcpy! addr (va-arg-class! e) (abi/size-of (:ty e)))
+    :bit-cast (memcpy! addr (bit-cast-src! (:e e)) (abi/size-of (:ty e)))
     ;; <compare>'s orderings: one signed char ([cmp.categories]: libstdc++'s _M_value), a built-in three-way
     ;; comparison's -1, 0, 1 (partial_ordering's unordered 2) or a constant
     :ord (emit! (list 'store ['i8 (:v e)] ['ptr addr] :align 1))
@@ -3805,7 +3877,7 @@
               (:mptr pp) (swap! *f* assoc-in [:addr pid] p)
               :else (let [s (slot! t)] (store! t p s) (swap! *f* assoc-in [:addr pid] s)))))
         ;; (cpp-abi-2-1224: a complex result in registers returned through its slot, the return statement's store there)
-        (when (and (:cx-ret plan) (= :regs (:ret-k plan))) (swap! *f* assoc :ret-slot sret :ret-ty (:ret (:ty f))))
+        (when (:cx-ret plan) (swap! *f* assoc :ret-slot sret :ret-ty (:ret (:ty f))))
         (when-not (or (= 'void ret) sret (= :regs (:ret-k plan)))
           (let [rt (if (abi/ref? (:ret (:ty f))) (abi/ptr abi/void) (:ret (:ty f)))]
             (swap! *f* assoc :ret-slot (slot! rt) :ret-ty rt)))
@@ -4189,6 +4261,10 @@
             (add-top! (list 'llvm/global (gsym nm) '(struct ptr ptr) (list 'struct (abi-class-global! "_ZTVN10__cxxabiv116__enum_type_infoE") ['ptr (gsym ts)])
                             :linkage :linkonce_odr :constant true :align 8))
             ;; arrays and functions: __array_type_info, __function_type_info, a name alone (Itanium §2.9.5)
+            ;; and GNU's vectors, __fundamental_type_info, as g++ and clang++ write it (va-closures-1225)
+            (= :vec (:k t))
+            (add-top! (list 'llvm/global (gsym nm) '(struct ptr ptr) (list 'struct (abi-class-global! "_ZTVN10__cxxabiv123__fundamental_type_infoE") ['ptr (gsym ts)])
+                            :linkage :linkonce_odr :constant true :align 8))
             (or (abi/arr? t) (abi/fn? t))
             (add-top! (list 'llvm/global (gsym nm) '(struct ptr ptr)
                             (list 'struct (abi-class-global! (if (abi/arr? t) "_ZTVN10__cxxabiv117__array_type_infoE" "_ZTVN10__cxxabiv120__function_type_infoE")) ['ptr (gsym ts)])
@@ -4946,8 +5022,9 @@
                  ns)))
 
 ;; cpp-checker-road-1224: whether a build asks Arbace's C++ checker first (arbace.repr.cpp.diag/road-diagnoses, the wrong programs the
-;; generator builds without a word). CPP_GEN_CHECK=0 leaves the question out, and gen-one says so in the output.
-(def ^:dynamic *road-check* (not= "0" (System/getenv "CPP_GEN_CHECK")))
+;; generator builds without a word). Off unless CPP_GEN_CHECK=1 asks for it (the user, 2026-12-25; on by default the day before): any
+;; value but 0 and the empty one does, so that a misspelt one checks.
+(def ^:dynamic *road-check* (not (contains? #{nil "" "0"} (System/getenv "CPP_GEN_CHECK"))))
 
 (defn- road-check!
   "Fails, class :checker, when the checker finds an error of its road's list in the file parsed as `u`, or fails itself, which the message
@@ -4961,7 +5038,7 @@
                    ((requiring-resolve 'arbace.repr.cpp.diag/road-error) path main std (vec args) u))
                  (catch Throwable e
                    {:error (str main ": the checker itself failed, which says nothing of the program: " (or (.getMessage e) (.getName (class e)))
-                                " (CPP_GEN_CHECK=0 builds it without the checker)")}))]
+                                " (CPP_GEN_CHECK=0, the default, builds it without the checker)")}))]
         (when error (fail :checker error))
         (when unchecked
           (binding [*out* *err*] (println (str path ": NOT ALL CHECKED: " unchecked ": a wrong program the code generator does not see there is built without a word"))))))))
@@ -4972,7 +5049,9 @@
   ([^String path ^String std args]
   (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true
             ;; (cpp-words-2-1224, ab0c's review: a unit that names a section's bounds, the linker's __start_s and __stop_s)
-            sema/*section-bounds* (boolean (re-find #"\b__(?:start|stop)_\w" (slurp path :encoding "ISO-8859-1")))]
+            sema/*section-bounds* (boolean (re-find #"\b__(?:start|stop)_\w" (slurp path :encoding "ISO-8859-1")))
+            ;; -ftrapv (ftrapv-1224): its last spelling kept against -fwrapv's (read-options, a300's D3)
+            *trapv* (boolean (some #{"-ftrapv"} (:opts ((requiring-resolve (quote arbace.repr.cpp.host/read-options)) args std :run))))]
     (let [;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention (C's read refuses them by
           ;; name, arbace.repr.c.host/unmodelled-options, its rows for :cpp) are refused here too: the native parser would drop them, and the program's
           ;; IR be laid out by x86-64's psABI without a word (the auto route gives such a program to clang, whose IR carries them).
@@ -5057,8 +5136,6 @@
   OUT/sasserts.tsv (the static_asserts, write-sasserts); the class or nil."
   [^String path ^String std ^String out & [args]]
   (.mkdirs (java.io.File. out))
-  (when-not *road-check*
-    (binding [*out* *err*] (println (str path ": NOT CHECKED (CPP_GEN_CHECK=0): a wrong program the code generator does not see is built without a word"))))
   ;; (CPP_GEN_WHERE=1: a refusal's last analyzed node's place on stderr, sema's *at* bound for it)
   ;; (CP364 (a): the header declarations dropped, by cause, into OUT/drops.tsv)
   ;; (cpp-explicit-1216: the function template specializations' explicit-specifiers not evaluated after the substitution, counted

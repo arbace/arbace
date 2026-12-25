@@ -40,7 +40,10 @@
     ^{:tag bool :doc "shared is a MAP_SHARED anonymous mapping's: madvise's MADV_DONTNEED keeps its bytes (advise)\n"} shared
     ^{:tag bool :doc "nores is MAP_NORESERVE's: a growth of it is not held to the host's overcommit (mremap)\n"} nores
     ^{:tag bool :doc "Bus is a file's mapping past the file's last page (a shared anonymous one's past its object's): an access the protection prot\nallows is a SIGBUS there (grown, which looks at the file again); NA and RO are set with it, so that every reader's slow way comes by\n"} Bus
-    ^{:tag uint64 :doc "prot is a Bus slab's own protection (Protect's prot)\n"} prot))
+    ^{:tag uint64 :doc "prot is a Bus slab's own protection (Protect's prot)\n"} prot
+    ^{:tag (* hostKeep) :doc "keep, when set, holds the host's memory of the bytes, freed once no slab holds it (Rodata; piece hands it on)\n"} keep))
+
+(go/type hostKeep "hostKeep is the host's memory that Go's collector frees, with the last slab that holds it.\n" (struct ^{:tag (slice byte)} b))
 
 
 (go/type hostMem "hostMem is a host's mapping that backs a reservation's slabs (Reserve, queue 311): its bytes B from the guest's address Base,\nlive the bytes of it still mapped in the guest; the host's mapping is returned when none is.\n" (struct
@@ -525,6 +528,53 @@ bytes from base on lie before the one refused (Linux changes the mappings before
     a))
 
 
+(go/const "PinBase is where MapGo puts Go's bytes, in the 1 TiB below MapBase: no reservation of Mmap's lies there (mapNear), and no function's
+address (ci's closures, far below). A mapping of 1 GiB and more may (PlaceLarge): MapGo passes it by.\n"
+  [^{:tag uint64 :val 138538465099776} PinBase 0x00007e0000000000])
+
+(go/method MapGo "MapGo maps Go's bytes b, no copy, at a free address of their own region, a page nothing is mapped in before and after them (corebound's
+pins, pyctypes' buffers): a slab Join leaves apart, since what it makes of two is crt's bytes, not b's (crt-pin-1225: both took Mmap's slab and put b in
+it, and a neighbour's mmap took b out again, so C wrote elsewhere and Go read zeros). UnmapGo removes it; a system call that would change it is refused
+(Pinned).\n" ^uint64 [^{:tag (* Mem)} m ^{:tag (slice byte)} b]
+  (when (== (len b) 0)
+    (set! b (make (slice byte) 1)))
+  (let [size (pageUp (conv uint64 (len b)))
+        ^uint64 a PinBase]
+    (range [_ s (subslice (.-slabs m) (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (> (.End (aget (.-slabs m) i)) PinBase))))] ; by address
+      (when (>= (.-Base s) (+ a size PageSize))
+        (break))
+      (set! a (+ (pageUp (.End s)) PageSize)))
+    (when (> (+ a size PageSize) MapBase)
+      (panic "crt: no room for Go's bytes in the program's memory"))
+    (.insert m (addr (lit Slab :Base a :B (subslice b _ (len b) (len b)) :Name pinName)))
+    (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
+    a))
+
+(go/const "pinName is the name of MapGo's slabs.\n" [^{:val "go"} pinName "go"])
+
+(go/method UnmapGo "UnmapGo removes the mapping MapGo made at a, that one alone.\n" [^{:tag (* Mem)} m ^uint64 a]
+  (let [i (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (>= (.-Base (aget (.-slabs m) i)) a)))]
+    (when (or (== i (len (.-slabs m))) (!= (.-Base (aget (.-slabs m) i)) a) (!= (.-Name (aget (.-slabs m) i)) pinName))
+      (panic "crt: UnmapGo of an address MapGo did not give"))
+    (set! (.-slabs m) (append (subslice (.-slabs m) _ i) (spread (subslice (.-slabs m) (+ i 1)))))
+    (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))))
+
+(go/method Kept "Kept is the slab at a as it is now, for one who keeps a mapping of its own: the program's slab may take a neighbour's bytes in (Join), and hs gave
+out the C heap's as its arena's (crt-pin-1225).\n" ^{:tag (* Slab)} [^{:tag (* Mem)} m ^uint64 a]
+  (let [s @(.Slab m a)]
+    (return (addr s))))
+
+(go/method Pinned "Pinned is whether the pages [a, a+n) hold bytes of Go's (MapGo): munmap, mremap, mprotect, a mapping at a fixed place and an
+madvise that drops pages answer EOPNOTSUPP there, by name, since Go goes on using the bytes.\n" ^bool [^{:tag (* Mem)} m ^uint64 a ^uint64 n]
+  (range [_ s (subslice (.-slabs m) (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (> (pageUp (.End (aget (.-slabs m) i))) a))))]
+    (when (>= (.-Base s) (+ a n))
+      (break))
+    (when (== (.-Name s) pinName)
+      (return true)))
+  false)
+
 (go/method release "release gives the host the bytes [lo, hi) of s's host mapping that the guest no longer maps (Unmap): its whole host pages\nthere zeroed and freed (hostZero), the mapping itself returned when nothing of it is mapped.\n" [^{:tag (* Mem)} m ^{:tag (* Slab)} s ^uint64 lo ^uint64 hi]
   (let [h (.-host s)]
     (when (or (== h nil) (>= lo hi))
@@ -575,7 +625,9 @@ bytes from base on lie before the one refused (Linux changes the mappings before
 it: a private anonymous one's (mmap's, the heap's, the stack's) read as zeros (Zero), a shared one's are kept, a file's are the host's
 own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range has bytes crt cannot give back as they first were
 (static data, a file's mapping where the host has none (mmapFile's copy), a file's page that is no whole page of the host's); -ENOMEM when it has a hole.
-" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool drop]
+MADV_REMOVE (punch) makes a hole in the file of a shared mapping, a shared anonymous one's bytes zeros, a private anonymous one is -EINVAL; MADV_FREE
+(free), a hint, is -EINVAL for a file's or a shared mapping (emu-shared-atomics-1225: both answered 0 or, by crt, EOPNOTSUPP).
+" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool drop ^bool punch ^bool free]
   (let [^uint64 mapped 0]
     (for [pass 0] (< pass 2) (inc! pass) ; what cannot be dropped is found before anything is
       (range [_ s (.-slabs m)]
@@ -589,10 +641,19 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
           (when (== pass 0)
             (set! mapped + (- hi lo)))
 
-          (when (or (not drop) (.-shared s))
+          (when (and (or free punch) (== pass 0))
+            (cond
+              (and punch (not file) (!= (.-Name s) "mmap") (!= (.-Name s) "heap") (!= (.-Name s) "stack") (!= (.-Name s) "brk")) ; static data: Linux answers by what maps it
+              (return (- eOPNOTSUPP))
+              (== free (or file (.-shared s))) ; MADV_FREE of one, MADV_REMOVE of none
+              (return (- eINVAL))))
+          (when (and (not punch) (or (not drop) (.-shared s)))
             (continue))
 
           (cond
+            (and (== pass 1) file punch)
+            (when [err (hostPunch (subslice (.-B h) (- lo (.-Base h)) (- hi (.-Base h))))] (!= err nil)
+              (return (eno err)))
             (and (== pass 1) file)
             (hostZero (.-B h) (- lo (.-Base h)) (- hi (.-Base h)))
             (== pass 1)
@@ -600,7 +661,7 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
             file
             (when (!= (% (bit-or (- lo (.-Base h)) (- hi (.-Base h))) hostPage) 0)
               (return (- eOPNOTSUPP)))
-            (and (!= (.-Name s) "mmap") (!= (.-Name s) "heap") (!= (.-Name s) "stack"))
+            (and (!= (.-Name s) "mmap") (!= (.-Name s) "heap") (!= (.-Name s) "stack") (!= (.-Name s) "brk"))
             (return (- eOPNOTSUPP))))))
 
     (when (< mapped (- end a))
@@ -639,7 +700,22 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
   (let [b (subslice (.-B s) (- lo (.-Base s)))]
     (when (< hi (.End s))
       (set! b (subslice (.-B s) (- lo (.-Base s)) (- hi (.-Base s)) (- hi (.-Base s)))))
-    (addr (lit Slab :Base lo :B b :RO ro :NA na :X x :Name (.-Name s) :host (.-host s) :shared (.-shared s) :nores (.-nores s) :Bus (.-Bus s) :prot (.-prot s)))))
+    (addr (lit Slab :Base lo :B b :RO ro :NA na :X x :Name (.-Name s) :host (.-host s) :shared (.-shared s) :nores (.-nores s) :Bus (.-Bus s) :prot (.-prot s) :keep (.-keep s)))))
+
+(go/method rename "rename makes [lo, hi), within the slab s, a slab of its own of the name given: s may be a neighbour's too (Join).\n"
+  [^{:tag (* Mem)} m ^{:tag (* Slab)} s ^uint64 lo ^uint64 hi ^string name]
+  (let [i (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (>= (.-Base (aget (.-slabs m) i)) (.-Base s))))
+        ps (make (slice (* Slab)) 0 3)
+        mid (.piece s lo hi (.-RO s) (.-NA s) (.-X s))]
+    (set! (.-Name mid) name)
+    (when (< (.-Base s) lo)
+      (set! ps (append ps (.piece s (.-Base s) lo (.-RO s) (.-NA s) (.-X s)))))
+    (set! ps (append ps mid))
+    (when (< hi (.End s))
+      (set! ps (append ps (.piece s hi (.End s) (.-RO s) (.-NA s) (.-X s)))))
+    (set! (.-slabs m) (append (append (append (make (slice (* Slab)) 0 (+ (len (.-slabs m)) 2)) (spread (subslice (.-slabs m) _ i))) (spread ps)) (spread (subslice (.-slabs m) (+ i 1)))))
+    (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))))
 
 (go/method protOf "protOf is the slab's protection as mmap spells it, a Bus slab's own.\n" ^uint64 [^{:tag (* Slab)} s]
   (when (.-Bus s)
@@ -723,6 +799,24 @@ access reach it (Linux looks at the mapping's protection first: SEGV_ACCERR).\n"
     (return true false))
   (return false true))
 
+(go/method PastFile "PastFile is whether an access at a, a write's (w) or not, is a SIGBUS: past the end of the file mapped there, the mapping's protection
+allowing it. A page the file has by now is the program's again (grown). For the machine emulators, whose own look at a slab finds NA and RO there.
+" ^bool [^{:tag (* Mem)} m ^uint64 a ^bool w]
+  (let [(values _ bus) (.reach m (.find m a 1) a w)]
+    bus))
+
+(go/method FileAt "FileAt is whether a file's mapping (MapFile) holds the byte at a.\n" ^bool [^{:tag (* Mem)} m ^uint64 a]
+  (let [s (.find m a 1)]
+    (and (!= s nil) (!= (.-host s) nil) (.-file (.-host s)))))
+
+(go/method Share "Share marks the mapping just made at a as MAP_SHARED's, for a machine emulator's own: madvise keeps its bytes.\n" [^{:tag (* Mem)} m ^uint64 a]
+  (when [s (.find m a 1)] (!= s nil)
+    (set! (.-shared s) true)))
+
+(go/method MayWrite "MayWrite is writable, for the machine emulators' mprotect: the host asked to let the files' mappings of [base, base+size) be written, how many
+bytes from base on lie before the one it refused, and its answer.\n" [^{:tag (* Mem)} m ^uint64 base ^uint64 size] :results [uint64 error]
+  (.writable m base size))
+
 (go/method Msync "Msync is msync's walk of the mapped pages of [a, end): with sync a file's shared pages written to the file (the host's msync); -ENOMEM when the
 range has a hole, once the rest is done.\n" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool sync]
   (let [^uint64 mapped 0]
@@ -801,7 +895,7 @@ range has a hole, once the rest is done.\n" ^int64 [^{:tag (* Mem)} m ^uint64 a 
         (break))
       (when (and (> (.-Base s) at) (>= (- (.-Base s) at) size))
         (return at))
-      (set! at (.End s)))
+      (set! at (pageUp (.End s)))) ; a mapping starts on a page, whatever length the slab before it has
     (when (and (< at end) (>= (- end at) size))
       (return at))
     (return 0)))
@@ -947,8 +1041,10 @@ range has a hole, once the rest is done.\n" ^int64 [^{:tag (* Mem)} m ^uint64 a 
       (if (!= b nil)
         (do
           (set! (.-B (.-RO m)) (subslice b _ 0))
-          ;; the host's mapping returned with the slab (a dropped program's)
-          (runtime/SetFinalizer (.-RO m) (fn [^{:tag (* Slab)} s] (hostFree b))))
+          ;; the host's mapping returned with the last slab of its bytes (a dropped program's): an mprotect cuts the slab into pieces, and
+          ;; what held the first alone took the memory from under them (crt-pin-1225)
+          (set! (.-keep (.-RO m)) (addr (lit hostKeep :b b)))
+          (runtime/SetFinalizer (.-keep (.-RO m)) (fn [^{:tag (* hostKeep)} k] (hostFree (.-b k)))))
         (set! (.-B (.-RO m)) (make (slice byte) 0 (<< 64 20)))))
     (set! (.-roNext m) (.-Base (.-RO m))))
 

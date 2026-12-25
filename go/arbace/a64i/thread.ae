@@ -98,6 +98,8 @@
       ;; the flags Linux knows alone (UAPI_SA_FLAGS), as crt's (emu-signals-1224: a flag kept that the kernel drops)
       (aset nw 1 (bit-and (aget nw 1) 0xdc000807))
       (aset (.-actions p) sig nw)
+      (when (== sig sigCHLD)
+        (.childWake c))
       ;; queue 311 (review 306 F7): a disposition that ignores the signal (SIG_IGN, or SIG_DFL of one whose default is to ignore
       ;; it) discards it where it is pending, in every thread, as Linux's do_sigaction flushes it (sig_handler_ignored)
       (when (or (== (aget nw 0) 1) ^:go/paren (and (== (aget nw 0) 0) (kernelIgnored (conv int sig))))
@@ -145,6 +147,7 @@
           (set! (.-SigMask c) v)))
 
       (set! (.-SigMask c) bit-and-not (bit-or (<< 1 (- sigKILL 1)) (<< 1 (- sigSTOP 1)))))
+    (.childWake c)
 
     (when (!= oset 0) ; last, as the kernel copies it: the new mask stands when it cannot be written
       (when (not (.Write (.-AS c) oset 8 was))
@@ -165,7 +168,9 @@
   (when (and (!= (.-P c) nil) (!= (.-timers (.-P c)) nil))
     (.timerTick c))
   (when (and (not timed) ^:go/paren (or (not (.-threaded c)) (<= (len (.-cpus (.-P c))) 1)) ^:go/paren (or (== (.-P c) nil) (== (.-timers (.-P c)) nil) (not (.Active (.-timers (.-P c)))))
-             ^:go/paren (or (== (.-Procs (.-K c)) nil) (== (.Kids (.-Procs (.-K c))) 0)) (== (.-Wake (.-Sys (.-K c))) nil) (not (.interrupted c)))
+             ^:go/paren (or (== (.-Procs (.-K c)) nil) (== (.Kids (.-Procs (.-K c))) 0)) (not (emu/Watching)) (not (.interrupted c))
+             ;; the last source's signal has come, blocked as rt_sigtimedwait's are: the wait takes it (crt-sigchld-2-1225: 134)
+             (== (bit-and (.-Pending c) (.-waitSet c)) 0))
     (fmt/Fprintln os/Stderr "crt: deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)")
     (set! (values (.-Done c) (.-Code c)) (values true 134))
     (return true))
@@ -207,6 +212,8 @@
           (set! sec (<< 1 32)))
         (set! deadline (.Add deadline (+ (* (conv time/Duration sec) time/Second) (conv time/Duration ns))))))
     (set! v bit-and-not (bit-or (sigBit sigKILL) (sigBit sigSTOP)))
+    (set! (.-waitSet c) v) ; what a process signal every thread blocks may come to (childEnded; crt-sigchld-1225)
+    (defer ((fn [] (set! (.-waitSet c) 0))))
     (while true
       (when [d (bit-and (.-Pending c) v)] (!= d 0)
         (let [sig (.nextSig c d)
@@ -392,6 +399,26 @@
 
     (.-timers p)))
 
+
+
+(go/method timerLook "timerLook gives crt the machine's look at its timers while a host read or write waits (crt's Look; crt-dir-share-1225): with
+a timer armed, the wait looks at the host's signals and the timers' (timerTick) as a quantum would, and ends when the thread
+then has a signal it does not block (a write into a full pipe that alarm's handler ends: it waited for good, no thread running
+to look at the timers). nil when none is armed. Set at each timer call and when an execve's image starts its ITIMER_REAL.
+" [^{:tag (* CPU)} c]
+  (let [sys (.-Sys (.-K c))]
+    (when (not (.Active (.timers c)))
+      (set! (.-Look sys) nil)
+      (return))
+    (set! (.-Look sys) (fn ^bool []
+                         (let [x c]
+                           (when (and (.-Done x) (!= (.-P c) nil)) ; the thread that armed it ended: the one left
+                             (range [_ o (.-cpus (.-P c))]
+                               (when (not (.-Done o))
+                                 (set! x o))))
+                           (.hostSignals x)
+                           (.timerTick x)
+                           (.interrupted x))))))
 
 
 ^{:go/end 314} (go/method timerTick "timerTick sends the signals of the timers that expired (emu's Due), at the running thread's quantum: a thread's\n(SIGEV_THREAD_ID) to it, the process's to the running thread unless it blocks the signal, else to the lowest thread that does not\n(kill's rule).\n" [^{:tag (* CPU)} c]

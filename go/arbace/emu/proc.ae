@@ -30,7 +30,7 @@
 ;; machine's own architecture (Machine: EM_RISCV for rv64i, EM_AARCH64 for a64i), and always on the machine: any other file (an
 ;; amd64 executable, a script with #!, a shared object, a file too short to be an ELF) is ENOEXEC, never handed to the host. The only
 ;; host program this file ever starts is Self, the machine's own driver.
-(go/type Procs "Procs is a machine process's children (RV9+): the executables it may run (Machine), the command that runs one (Self, then\nArgs, then --exec PATH and the program's argv), the guest's /tmp confinement passed on (TmpDir), the forms of an eval run (Forms) passed on to\nan execve of the image they are for (FormsExe), and the children by pid: a host\nprocess, or a vfork child that ended before its execve (done, its wait status); the host children that ended since the last take (ends,\nnends whether there are any; watch).\n" (struct ^uint16 Machine ^string Self ^{:tag (slice string)} Args ^string TmpDir ^string Forms ^string FormsExe ^{:tag (map int (* kid))} kids ^int fake ^sync/Mutex mu ^{:tag (slice End)} ends ^atomic/Bool nends))
+(go/type Procs "Procs is a machine process's children (RV9+): the executables it may run (Machine), the command that runs one (Self, then\nArgs, then --exec PATH and the program's argv), the guest's /tmp confinement passed on (TmpDir), the forms of an eval run (Forms) passed on to\nan execve of the image they are for (FormsExe), and the children by pid: a host\nprocess, or a vfork child that ended before its execve (done, its wait status); the host children that ended since the last take (ends,\nnends whether there are any; watch, or poll's reap first: note, noted those kept), and the wait their end ends when SIGCHLD has a\nhandler the thread does not block (wake, sys's Wake, and WakeOnEnd: WakeOn; crt-sigchld-1225).\n" (struct ^uint16 Machine ^string Self ^{:tag (slice string)} Args ^string TmpDir ^string Forms ^string FormsExe ^{:tag (map int (* kid))} kids ^int fake ^sync/Mutex mu ^{:tag (slice End)} ends ^atomic/Bool nends ^{:tag (map int bool)} noted ^{:tag (chan bool)} wake ^atomic/Bool WakeOnEnd))
 
 
 
@@ -91,7 +91,7 @@
 
 
 ^{:go/end 72} (go/func NewProcs "NewProcs is the children of a machine for executables of machine (EM_RISCV, EM_AARCH64), run by self with args.\n" ^{:tag (* Procs)} [^uint16 machine ^string self ^{:tag (slice string)} args ^string tmp]
-  (addr (lit Procs :Machine machine :Self self :Args args :TmpDir tmp :kids (lit (map int (* kid))))))
+  (addr (lit Procs :Machine machine :Self self :Args args :TmpDir tmp :kids (lit (map int (* kid))) :noted (lit (map int bool)))))
 
 
 ^{:go/end 94} (go/func CStrings "CStrings is the NULL-terminated array of string pointers at a in the address space (argv, envp); false on a bad address.\n" [^{:tag (* AS)} as ^uint64 a] :results [(slice string) bool]
@@ -224,6 +224,9 @@
           (return 0 eNOEXEC))
 
         (aset (.-kids ps) (.-Pid p) (addr (lit kid :p p)))
+        (.Lock (.-mu ps)) ; a pid the host gives again is a new child's, its end not noted yet
+        (delete (.-noted ps) (.-Pid p))
+        (.Unlock (.-mu ps))
         (go (.watch ps (.-Pid p)))
         (return (.-Pid p) 0)))))
 
@@ -252,7 +255,7 @@
 
 
 (go/method watch "watch waits for the host child pid's end on a goroutine of its own, not reaping it (waitid's WNOWAIT), and keeps it for TakeEnded
-(crt-dirfd-1225: no SIGCHLD was sent). A child reaped first is none.
+(crt-dirfd-1225: no SIGCHLD was sent), and when SIGCHLD has a handler ends the wait it ends (wake). A child poll reaped first is noted there.
 " [^{:tag (* Procs)} ps ^int pid]
   (let [^{:tag (array 128 byte)} info (zero (array 128 byte))]
     (while true
@@ -268,10 +271,35 @@
       (cond
         (== code 1) (set! ws (<< (bit-and st 0xff) 8))
         (== code 3) (set! ws (bit-or ws 0x80)))
-      (.Lock (.-mu ps))
-      (set! (.-ends ps) (append (.-ends ps) (lit End :Pid pid :Status ws)))
-      (.Store (.-nends ps) true)
-      (.Unlock (.-mu ps)))))
+      (.note ps pid ws))))
+
+
+(go/method note "note keeps the end of the host child pid for TakeEnded, once (watch's, or poll's that reaped it first: crt-sigchld-1225, its SIGCHLD
+was lost then), and pokes wake when the end is to end a wait (WakeOn), under mu so the take that follows sees the end.
+" [^{:tag (* Procs)} ps ^int pid ^int ws]
+  (.Lock (.-mu ps))
+  (defer (.Unlock (.-mu ps)))
+  (when (aget (.-noted ps) pid)
+    (return))
+  (aset (.-noted ps) pid true)
+  (set! (.-ends ps) (append (.-ends ps) (lit End :Pid pid :Status ws)))
+  (.Store (.-nends ps) true)
+  (when (and (.Load (.-WakeOnEnd ps)) (!= (.-wake ps) nil))
+    (select
+      (case (>! (.-wake ps) true))
+      (default))))
+
+
+(go/method WakeOn "WakeOn says whether a host child's end ends a wait of sys's (SIGCHLD has a handler the thread does not block; crt-sigchld-1225:
+nanosleep, ppoll, a timed futex and a pipe's read ran on): sys's Wake then made when there is none.
+" [^{:tag (* Procs)} ps ^{:tag (* crt/Sys)} sys ^bool on]
+  (.Lock (.-mu ps))
+  (defer (.Unlock (.-mu ps)))
+  (when (and on (== (.-Wake sys) nil))
+    (set! (.-Wake sys) (make (chan bool) 1)))
+  (set! (.-wake ps) (.-Wake sys))
+  (set! (.-IntrIO sys) on) ; a pipe's read too, its handler's self-pipe
+  (.Store (.-WakeOnEnd ps) on))
 
 
 (go/method TakeEnded "TakeEnded is the host children's ends since the last take (watch's), nil when none (one atomic load: the machines take them at every\nsystem call's end).\n" ^{:tag (slice End)} [^{:tag (* Procs)} ps]
@@ -332,6 +360,7 @@
           (let [(values ended st ru) (hostPoll (.-p c) keep)]
             (when ended
               (when (not keep)
+                (.note ps k st) ; its SIGCHLD, though watch had not seen the end (crt-sigchld-1225: lost)
                 (delete (.-kids ps) k))
 
               (return k st ru)))))
@@ -464,6 +493,13 @@
 (go/var ^{:tag atomic/Uint64 :doc "hostSigs is the host signals received and not yet taken (bit sig-1).\n"} hostSigs)
 
 
+(go/var ^{:tag atomic/Bool :doc "watching is whether WatchSignals was called: a host signal may end a wait (a64i's deadlock, which looked at Wake before\ncrt-sigchld-1225 made one for SIGCHLD's handler).\n"} watching)
+
+
+(go/func Watching "Watching is whether the host signals are watched (WatchSignals).\n" ^bool []
+  (.Load watching))
+
+
 ^{:go/end 375} (go/func TakeHostSignals "TakeHostSignals is the host signals received since the last take (bit sig-1), 0 when none (one atomic load: the\nmachines call it at every system call's end).\n" ^uint64 []
 
 
@@ -484,6 +520,7 @@
 ^{:go/end 393} (go/func WatchSignals "WatchSignals makes the host signals a child's driver receives (SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGUSR2, SIGALRM,\nSIGTERM, SIGWINCH and SIGCONT) its guest's (TakeHostSignals), wake poked at each; the rest keep the host's default (SIGKILL and SIGSTOP\ncannot be caught, SIGPIPE and SIGCHLD are the driver's own).\n" [^{:tag (chan bool)} wake]
 
 
+  (.Store watching true)
   (let [ch (make (chan os/Signal) 16)]
     (signal/Notify ch syscall/SIGHUP syscall/SIGINT syscall/SIGQUIT syscall/SIGUSR1 syscall/SIGUSR2 syscall/SIGALRM syscall/SIGTERM syscall/SIGWINCH syscall/SIGCONT)
     (go (^{:go/end 393} (fn []
@@ -587,6 +624,6 @@
 
 
 
-(go/var ^{:tag string :doc "injEmu, from EMU_INJECT, is the address space's injected fault (the negative controls of rv64i's linux programs,\nemu-protect-1223): hole makes mprotect over a range with a hole change nothing (AS.Protect), unchecked makes the kernel's own\naccess to a buffer ask only that its pages be mapped, not that they permit it (AS.User); eio fails every write-back of a shared file\nmapping (writeBack).\n"} injEmu
+(go/var ^{:tag string :doc "injEmu, from EMU_INJECT, is the address space's injected fault (the negative controls of rv64i's linux programs,\nemu-protect-1223): hole makes mprotect over a range with a hole change nothing (AS.Protect), unchecked makes the kernel's own\naccess to a buffer ask only that its pages be mapped, not that they permit it (AS.User); private makes a shared mapping of a file\nMAP_PRIVATE (hostMap, emu-host-map-1225), torn an atomic instruction on one a load and a store (AS.Swap).\n"} injEmu
 
   (os/Getenv "EMU_INJECT"))

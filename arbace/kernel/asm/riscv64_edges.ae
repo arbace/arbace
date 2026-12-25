@@ -1,0 +1,215 @@
+(ns arbace.kernel.asm.riscv64-edges
+  "RISC-V's meaning table at the edges of its instructions, against what the manual says there (doc/core/SPEC.md §45.5): the cases of
+  test/core/mach/riscv64-edges.edn, written by hand, each an instruction the crop encodes and decodes, run on the table's interpreter
+  (arbace.kernel.asm.meaning/run) from a state whose every cell holds a number of its own. What a case names must be as it says, and every other cell and
+  byte as it was. The same cases as an assembly program, for rv64i and the lowering (`program`)."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.asm :as asm]
+            [arbace.kernel.asm.meaning :as m]
+            [arbace.repr.asm.riscv64.enc :as enc]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private place "The doubleword in memory a case is about: above 4 GiB, so that an address cut to 32 bits is another." 0x180000100)
+(def ^:private pc "The instruction's address." 0x180001000)
+(def ^:private to "The place a branch or a jump names." 0x180001040)
+(def ^:private arch "RV64GC, and what else the table has records of." "rv64_m_a_f_d_c_zcb_zicbop")
+
+(def reservation-set "What the profiles allow a load-reserved's reservation set at most (Za128rs), meaning/*reservation-set*." 128)
+(defn row-met
+  "{[:row \"I: OPERANDS\"] #{:chosen}} for each row of the record INSN that has several, the set empty for all but the row that the operands OPS choose."
+  [t insn ops]
+  (let [rs (get (:rows t) insn)]
+    (when (next rs)
+      (let [hit (first (keep-indexed (fn [i r] (when (@#'m/matches t (:ops r) ops) i)) rs))]
+        (into {} (map-indexed (fn [i r] [[:row (str i ": " (k/pr-data (:ops r)))] (if (= i hit) #{:chosen} #{})]) rs))))))
+
+(defn- word ^long [v] (long (m/norm 'u64 v)))
+(defn- mask "FFLAGS' five cells." [^long f] (zipmap '[NV DZ OF UF NX] (map #(bit-and 1 (bit-shift-right f (long %))) [4 3 2 1 0])))
+(defn- seeded "A state whose every cell holds a number of its own, but FRM and the flags." [t ^long frm ^long flags]
+  (merge (zipmap (:order t) (map #(unchecked-multiply 0x0102040810204081 (long %)) (iterate inc 3))) {'FRM frm} (mask flags)))
+(defn- bytes-at [^long a v] (let [v (word v)] (into {} (for [i (range 8)] [(+ a (long i)) (bit-and 255 (bit-shift-right v (* 8 (long i))))]))))
+(defn- memory "V the doubleword at `place`, its neighbours and one 256 bytes on numbers of their own." [v]
+  (merge (bytes-at (- (long place) 8) 0x1122334455667788) (bytes-at place v) (bytes-at (+ (long place) 8) -0x1122334455667788) (bytes-at (+ (long place) 256) 0x0f1e2d3c4b5a6978)))
+
+(defn- record [insn] (or (get (:insns @enc/table) insn) (throw (ex-info (str "edges: " insn " is no record") {:asm/class :table}))))
+(defn- register "A register of the operand class C, the Ith of them; nil for a number's." [^String c i]
+  (cond (str/starts-with? c "FPR64") (symbol (str "F" (+ 10 (long i)) "_D")) (str/starts-with? c "FPR32") (symbol (str "F" (+ 10 (long i)) "_F"))
+        (str/starts-with? c "SP") 'X2 (or (str/starts-with? c "GPR") (str/starts-with? c "BasePtr")) (symbol (str "X" (+ 10 (long i))))))
+(defn- cell [t r] (let [v (get (:views t) r)] (cond (= v :zero) nil (vector? v) (first v) :else r)))
+(defn- held "What the register R's cell holds for the operand V: a single is boxed, [:raw N] the whole cell." [r v]
+  (cond (vector? v) (word (second v)) (str/ends-with? (str r) "_F") (bit-or (bit-shift-left -1 32) (word v)) :else (word v)))
+
+(defn- real
+  "nil, or why the instruction is none: encoded by the crop and decoded again it is another."
+  [insn ops target]
+  (let [isa @(:asm-riscv64 asm/isas) p (:pc ((:flow isa) {:insn insn :ops ops})) ops (if p (update ops p #(- (long %) (long pc))) ops)]
+    (try (let [bs (vec ((:encode isa) {:insn insn :ops ops})) d ((:decode isa) {:arch arch :bytes bs :off 0 :addr pc})]
+           (when-not (= [insn ops] [(:insn d) (:ops d)]) (str "is decoded as " (k/pr-data [(:insn d) (:ops d)]))))
+         (catch arbace.lang.ExceptionInfo e (str "is not encoded: " (.getMessage e))))))
+
+(defn- left
+  "The state the instruction leaves of ST, or the words that refuse it. CM: the corners it meets, an atom or nil."
+  [t cm insn ops st]
+  (try (binding [m/*corners* cm m/*reservation-set* reservation-set]
+         (let [ss (m/instance t insn ops nil {:pc pc :next (+ (long pc) (long (:size (record insn))))})]
+           (if (= 'refuse (first (peek ss))) (second (peek ss)) (let [r (m/run ss st)] (or (:trap r) r)))))
+       (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e)))))
+
+(defn- differs "nil, or how the state R (or the words of a refusal) is not the state WANT: the first cell, a byte, where it goes." [t r want]
+  (if (string? r) (str "refused: " r)
+      (or (first (for [c (:order t) :when (not= (get r c) (get want c))] (str c " " (get r c) ", not " (get want c))))
+          (when-not (= (:goes r) (:goes want)) (str "goes to " (:goes r) ", not " (:goes want)))
+          (first (for [[a b] (sort (:bytes want)) :when (not= b (get (:bytes r) a))] (str "the byte at " a " " (get (:bytes r) a) ", not " b)))
+          (when-not (= (count (:bytes r)) (count (:bytes want))) "a byte more in memory"))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the cases: {:insn :ops :state :want} each, :want a state or the words of a refusal; :part and :case say where it stands
+
+(defn- operands-of "The operand registers of INSN: [OUTS INS], an INS entry nil for a number." [insn]
+  (let [{:keys [outs ins constraints]} (record insn)
+        os (vec (map-indexed (fn [i [n c]] [n (register c i)]) outs))
+        same (into {} (for [[_ a b] (re-seq #"\$(\w+) = \$(\w+)" (or constraints ""))] {a b, b a}))]
+    [(mapv second os)
+     (vec (map-indexed (fn [i [n c]] (or (some (fn [[o r]] (when (= (get same n) o) r)) os) (register c (inc i)))) ins))]))
+
+(defn- values [t [insns & cases]]
+  (for [insn insns [i [in out]] (map-indexed vector (partition 2 cases))
+        :let [[outs ins] (operands-of insn) rm? (str/starts-with? (str (second (last (:ins (record insn))))) "frmarg")
+              o (first outs) tied (some #{o} ins) regs (filterv #(nth ins %) (range (count ins)))
+              kind (fn [r] (when r (subs (str r) 0 1)))
+              ;; the result over an operand (`ori x0` of a multiple of 32 is a prefetch, no ORI), over the zero register, one register for two operands that are equal
+              shapes (concat [[o ins]]
+                             (when-not (or tied (nil? o) (= 2 (:size (record insn))))
+                               (concat (for [i regs :when (and (= (kind o) (kind (ins i))) (= (str/ends-with? (str o) "_F") (str/ends-with? (str (ins i)) "_F")))] [(ins i) ins])
+                                       (when (and (= "X" (kind o)) (not= insn "ORI")) [['X0 ins]])))
+                             (when (and (not tied) (>= (count regs) 2) (= (nth in (regs 0)) (nth in (regs 1))))
+                               [[o (assoc ins (regs 1) (ins (regs 0)))]]))]
+        [j [o ins]] (map-indexed vector shapes)
+        [in frm] (if rm? (let [rm (long (peek in))] [[in (mod (inc rm) 5)] [(conj (pop in) 7) rm]]) [[in 0]])
+        ;; the flags before: none, all, and one alone, another for each case and shape
+        flags (if (vector? out) (if (= :pc (first out)) [0] [0 31 (bit-shift-left 1 (long (mod (+ (long i) (long j)) 5)))]) [0])
+        :let [ops (into (if o [o] []) (map (fn [r v] (or r v)) ins in))
+              st (into (seeded t frm flags) (for [[r v] (map vector ins in) :when r] [(cell t r) (held r v)]))
+              v (cond (not (vector? out)) out (= :pc (first out)) (+ (long pc) (long (second out))) :else (first out))
+              f (if (and (vector? out) (not= :pc (first out))) (bit-or (long flags) (long (second out))) flags)]]
+    {:part :values :insn insn :case in :ops ops :state st
+     :want (cond-> (merge st (mask f)) (and o (cell t o)) (assoc (cell t o) (held o v)))}))
+
+(defn- places [t kind [insns & cases]]
+  (for [insn insns [in out] (partition 2 cases)
+        :let [[outs ins] (operands-of insn) o (first outs) load? (= kind :loads)
+              [v old at off] (if load? (cons nil in) in) base (if load? (ins 0) (ins 1)) r (if load? o (ins 0))
+              st (cond-> (assoc (seeded t 0 0) base (- (+ (long place) (long at)) (long off)) :bytes (memory old)) (not load?) (assoc (cell t r) (held r v)))]]
+    {:part kind :insn insn :case in :ops [r base off] :state st
+     :want (if load? (assoc st (cell t r) (held r out)) (assoc st :bytes (memory out)))}))
+
+(def ^:private orders ["" "_AQ" "_RL" "_AQRL"])
+(defn- atomics [t [insn & cases]]
+  (for [suffix orders [in [rd new]] (partition 2 cases) [d s] '[[X10 X11] [X11 X11] [X0 X11]]
+        :let [[v old at] in st (assoc (seeded t 0 0) 'X12 (+ (long place) (long at)) 'X11 (word v) :bytes (memory old))]]
+    {:part :atomics :insn (str insn suffix) :case in :ops [d s 'X12] :state st :want (cond-> (assoc st :bytes (memory new)) (not= d 'X0) (assoc d (word rd)))}))
+(defn- misaligned "Every atomic record at each address that is not its size's." [t]
+  (for [insn (sort (map str (keys (:rows t)))) :let [[_ kind size] (re-matches #"(AMO[A-Z]+|LR|SC)_(W|D).*" insn)] :when kind
+        at (range 1 (if (= size "W") 4 8))]
+    {:part :misaligned :insn insn :case [at] :ops (if (= kind "LR") '[X10 X12] '[X10 X11 X12]) :want "misaligned atomic access"
+     :state (assoc (seeded t 0 0) 'X12 (+ (long place) (long at)) :bytes (memory 5))}))
+
+(defn- branches [t [insns & cases]]
+  (for [insn insns [in taken] (partition 2 cases)
+        :let [rs (subvec '[X10 X11] 0 (count in)) st (into (seeded t 0 0) (map (fn [r v] [r (word v)]) rs in))]]
+    {:part :branches :insn insn :case in :ops (conj rs to) :state st :want (cond-> st taken (assoc :goes to))}))
+(defn- jumps [t [insn os link goes]]
+  (let [st (into (seeded t 0 0) (filter vector? os)) go (if (= goes :to) to goes)]
+    [{:part :jumps :insn insn :case os :ops (mapv #(cond (= % :to) to (vector? %) (first %) :else %) os) :state st
+      :want (cond-> (assoc st :goes go) link (assoc link (+ (long pc) (long (:size (record insn))))))}]))
+(defn- csrs [t [insns & cases]]
+  (for [insn insns [[csr before v] [rd after]] (partition 2 cases) d '[X10 X0]
+        :let [f (fn [st ^long x] (merge st {'FRM (bit-shift-right x 5)} (mask (bit-and x 31)))) i? (str/ends-with? insn "I")
+              st (f (cond-> (seeded t 0 0) (not i?) (assoc 'X11 (word v))) before)]]
+    {:part :csrs :insn insn :case [csr before v] :ops [d csr (if i? v 'X11)] :state st :want (cond-> (f st after) (not= d 'X0) (assoc d rd))}))
+(defn- stops [t [insn ops words]] [{:part :stops :insn insn :case ops :ops ops :state (seeded t 0 0) :want words}])
+
+(defn- reserved
+  "A load-reserved and the store-conditionals after it, in each of their orders, a case an instruction: its state is what the one before it left."
+  [t cm [lr mem at got scs after]]
+  (for [suffix orders
+        :let [x (+ (long place) (long at)) st0 (assoc (seeded t 0 0) 'X12 x :bytes (memory mem))
+              s1 (if lr (left t (cm (str lr suffix)) (str lr suffix) '[X10 X12] st0) st0)
+              w1 (if lr (differs t s1 (assoc st0 'X10 (word got))) nil)]
+        c (cons {:part :reserved :insn (str lr suffix) :case [mem at] :ops '[X10 X12] :why w1 :skip (nil? lr)}
+                (when-not w1
+                  (loop [[[sc v at status] & more] scs s s1 out []]
+                    (if-not sc
+                      (conj out {:part :reserved :insn (str lr " and what follows") :case [mem at] :none true
+                                 :why (when-not (= (select-keys (:bytes s) (keys (bytes-at place 0))) (bytes-at place after)) "what memory holds after them")})
+                      (let [i (str sc suffix) s (assoc s 'X11 (word v) 'X13 (+ (long place) (long at))) r (left t (cm i) i '[X14 X11 X13] s)
+                            why (if (string? r) (str "refused: " r)
+                                    (or (differs t (dissoc r :bytes) (assoc (dissoc s :bytes) 'X14 status))
+                                        (when-not (or (= 0 status) (= (:bytes r) (:bytes s))) "memory changed by one that failed")))
+                            out (conj out {:part :reserved :insn i :case [v at] :ops '[X14 X11 X13] :why why})]
+                        (if why out (recur more r out)))))))
+        :when (not (:skip c))]
+    c))
+
+(defn text "The edges' file under ROOT." [^String root] (slurp (str root "/test/core/mach/riscv64-edges.edn")))
+(defn- cases "Every case of the file's form E but the reserved ones'." [t e]
+  (concat (mapcat #(values t %) (:values e)) (mapcat #(places t :loads %) (:loads e)) (mapcat #(places t :stores %) (:stores e)) (mapcat #(atomics t %) (:atomics e))
+          (misaligned t) (mapcat #(branches t %) (:branches e)) (mapcat #(jumps t %) (:jumps e)) (mapcat #(csrs t %) (:csrs e)) (mapcat #(stops t %) (:stops e))))
+
+(defn judge
+  "The cases of E (the file's form, `text` read) on the table T: [{:part :insn :case :ops :why} ...], :why nil where the instruction leaves what the case says. ACC, an atom or
+  nil: {RECORD CORNERS} (fpsample's), merged in. ONLY, a set of records or nil. ENCODED: whether each instruction is held to the crop's encoder too."
+  [e t acc only encoded]
+  (let [cms (atom {})
+        cm (fn [insn] (when acc (or (get @cms insn) (get (swap! cms assoc insn (atom {})) insn))))
+        rs (vec (concat
+                 (for [{:keys [insn ops state want] :as c} (cases t e) :when (or (nil? only) (only insn))
+                       :let [r (left t (cm insn) insn ops state) _ (when acc (swap! (cm insn) #(merge-with into (or % {}) (row-met t insn ops))))]]
+                   (assoc (dissoc c :state :want)
+                          :why (or (when encoded (real insn ops to))
+                                   (if (string? want) (when-not (= want r) (str (if (string? r) r "runs") ", not: " want)) (differs t r want)))))
+                 (when (or (nil? only) (some #(re-find #"^(LR|SC)_" %) only)) (mapcat #(reserved t cm %) (:reserved e)))))]
+    (when acc (doseq [[insn c] @cms] (swap! acc update insn #(merge-with into % @c))))
+    rs))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the same cases for another judge
+
+(defn- lines-of "One case, the Nth, as assembly: its cells and memory set, its bytes, what it leaves compared; T5 and T6 and S11, the case's number, are the program's." [t n {:keys [insn ops state want]}]
+  (let [isa @(:asm-riscv64 asm/isas) bs ((:encode isa) {:insn insn :ops ops})
+        fcsr (fn [st] (reduce #(+ (* 2 (long %1)) (long (get st %2))) (get st 'FRM) '[NV DZ OF UF NX]))
+        cs (distinct (keep #(when (symbol? %) (cell t %)) ops)) f? #(str/starts-with? (str %) "F")
+        name-of #(str/lower-case (first (str/split (str %) #"_")))
+        ;; an address of the state's is the program's own
+        near? (fn [v] (and (:bytes state) (< -4096 (unchecked-subtract (long v) (long place)) 4096)))
+        at (fn [r v] [(str "la " r ", place") (str "li t5, " (- (long v) (long place))) (str "add " r ", " r ", t5")])
+        dword (fn [m] (reduce #(bit-or (bit-shift-left (long %1) 8) (long (get m (+ (long place) (long %2))))) 0 [7 6 5 4 3 2 1 0]))]
+    (concat [(str "li s11, " n)]
+            (when (:bytes state) ["la t6, place" (str "li t5, " (dword (:bytes state))) "sd t5, 0(t6)"])
+            (mapcat #(when (f? %) [(str "li t5, " (get state %)) (str "fmv.d.x " (name-of %) ", t5")]) cs)
+            (mapcat #(when-not (f? %) (if (near? (get state %)) (at (name-of %) (get state %)) [(str "li " (name-of %) ", " (get state %))])) cs)
+            [(str "li t5, " (fcsr state)) "csrw fcsr, t5" (str ".insn 0x" (str/join (map #(format "%02x" %) (reverse bs)))) "csrr t6, fcsr" (str "li t5, " (fcsr want)) "bne t6, t5, bad"]
+            (mapcat (fn [c] (if (f? c)
+                              [(str "fmv.x.d t6, " (name-of c)) (str "li t5, " (get want c)) "bne t6, t5, bad"]
+                              (if (near? (get want c)) (concat (at "t6" (get want c)) [(str "bne t6, " (name-of c) ", bad")])
+                                  [(str "li t5, " (get want c)) (str "bne " (name-of c) ", t5, bad")]))) cs)
+            (when (some #{'X2} cs) ["mv sp, s10"])
+            (when (:bytes want) ["la t6, place" "ld t6, 0(t6)" (str "li t5, " (dword (:bytes want))) "bne t6, t5, bad"]))))
+
+(defn program
+  "ROOT's cases as one RV64GC program of rv64i's kind, [TEXT CASES]: status 0 and \"ok\", or 1 and the failing case's number in hexadecimal. Without the records
+  of other extensions, and without what a program of one stream does not show here: jumps, branches, what depends on its own address, stops, reservations."
+  [^String root]
+  (let [t (m/read-table (str root "/test/core/mach/riscv64.edn")) more #"C_LBU|C_LHU?|C_S[BH]|PREFETCH.*|C_NOP_HINT"
+        cs (vec (for [c (cases t (read-string (text root))) :when (and (not (string? (:want c))) (not (#{:jumps :branches :misaligned :stops} (:part c)))
+                                                               (not (re-matches more (:insn c))) (not= "AUIPC" (:insn c)))] c))]
+    [(str "# RISC-V's instructions at their edges (test/core/mach/riscv64-edges.edn), made by arbace.kernel.asm.riscv64-edges/program\n"
+          "# exit: 0\n# stdout: \"ok\\n\"\n# with: lib/check.s\n\t.text\n\t.globl\t_start\n_start:\n\tmv s10, sp\n"
+          ;; 40 cases a function: the lowering takes a function whole
+          (str/join (for [i (range (count (partition-all 40 cs)))] (str "\tjal\tpart" i "\n"))) "\tj pass\n"
+          (str/join (for [[i part] (map-indexed vector (partition-all 40 (map-indexed vector cs)))]
+                      (str "part" i ":\n" (str/join (for [[n c] part l (lines-of t n c)] (str "\t" l "\n"))) "\tret\n")))
+          "bad:\tmv sp, s10\n\tmv a0, s11\n\tjal put_hex\n\tli a0, 1\n\tli a7, 94\n\tecall\n\t.data\n\t.p2align 3\n\t.dword 0\nplace:\t.dword 0, 0\n")
+     cs]))

@@ -264,17 +264,38 @@ jsi_check() {
   if [ -s "$work/ctl-runs.tsv" ]; then
     (ulimit -v 4194304; "$exe" run-batch --harness "$t262/harness" "$work/ctl-runs.tsv") > "$work/ctl-out.tsv" || rc=1
   else : > "$work/ctl-out.tsv"; fi
-  # jsi's own run cases: each file's output (print's lines and the outcome) against its .out
+  # jsi's own run cases: each file's output (print's lines and the outcome) against its .out; with them jsi run's own host's
+  # cases (test/js/jsi/run/host/NAME.js, ID own:host/NAME, doc/js/SPEC.md §11.7.1's "jsi run's host": console, queueMicrotask,
+  # setInterval and clearInterval, standard error read with standard output, in order), which the AOT and page levels leave out
   : > "$work/own.tsv"
-  for f in "$root"/test/js/jsi/run/*.js; do
+  for f in "$root"/test/js/jsi/run/*.js "$root"/test/js/jsi/run/host/*.js; do
     [ -f "$f" ] || continue
     local name got
-    name=$(basename "$f" .js)
+    name=${f#"$root"/test/js/jsi/run/}; name=${name%.js}
     [ -z "$essential" ] || grep -qx "own:$name" "$work/essential.txt" || continue
     got=$( (cd "$root" && ulimit -v 4194304 && "$exe" run --zone utc "test/js/jsi/run/$name.js") 2>&1 || true)
     if [ "$got" = "$(cat "${f%.js}.out")" ]; then printf 'own:%s\tpass\t\n' "$name"
     else printf 'own:%s\tfail\tgot %s\n' "$name" "$(printf '%s' "$got" | tr '\n\t' '| ' | cut -c1-300)"; fi >> "$work/own.tsv"
   done
+  # the own cases' negative controls (test/js/controls-eval.txt's lines whose subject is own:NAME): self, the case's run must
+  # equal its .out; fault=NAME, its run with jsi run's --fault NAME (go/arbace/jsi/webhost.ae), must differ; WORK/own-ctl.tsv
+  # (ID HELD REASON), judged by arbace.js.check with the others
+  : > "$work/own-ctl.tsv"
+  local cid csubj cmode cwant cgot cn
+  local -a cflags
+  while read -r cid csubj cmode; do
+    case $csubj in own:*) ;; *) continue ;; esac
+    cn=${csubj#own:}; cwant=pass; case $cid in _control/*) cwant=fail ;; esac
+    case $cmode in
+      self) cflags=() ;;
+      fault=*) cflags=(--fault "${cmode#fault=}") ;;
+      *) printf '%s\tno\t%s: unknown mode %s\n' "$cid" "$csubj" "$cmode" >> "$work/own-ctl.tsv"; continue ;;
+    esac
+    if [ ! -f "$root/test/js/jsi/run/$cn.js" ]; then printf '%s\tno\t%s: no such case\n' "$cid" "$csubj" >> "$work/own-ctl.tsv"; continue; fi
+    got=$( (cd "$root" && ulimit -v 4194304 && "$exe" run --zone utc "${cflags[@]}" "test/js/jsi/run/$cn.js") 2>&1 || true)
+    cgot=fail; [ "$got" = "$(cat "$root/test/js/jsi/run/$cn.out")" ] && cgot=pass
+    printf '%s\t%s\t%s %s judged %s, must %s\n' "$cid" "$([ $cgot = $cwant ] && echo yes || echo no)" "$csubj" "$cmode" "$cgot" "$cwant" >> "$work/own-ctl.tsv"
+  done < <(grep -v '^#' "$root/test/js/controls-eval.txt" | awk 'NF >= 3')
   # the judgment on stage 0
   local mode=check
   [ $record = 1 ] && mode=record

@@ -22,7 +22,9 @@
 # front must leave it ready (`control: ready, as it must`, then run as any probe), else FAIL and the exit 1; with `// expect: prints
 # TEXT` too, its run's status must be 0 and its standard output TEXT, each newline a `|` (rust-front-left-1223), its one control line. `// expect: line
 # WORDS`: the run-built line holds WORDS, whatever it says (queue 827's u23: an inline const the unsafety check passes and
-# codegen refuses, rust-front's const evaluation's gap). `// expect: status N` (rust-tools-1222's h4): it runs, and exits N.
+# codegen refuses, rust-front's const evaluation's gap). `// expect: ci WORDS`: ready, and ci (its checker or
+# its link) refuses it with WORDS (b92x). `// expect: status N` (rust-tools-1222's h4): it runs, and exits N; with
+# `// expect: says WORDS` too, its standard error holds WORDS, and with a bare `// expect: says` it is empty (rust-deref-item-1225's t65, t66).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../../.." && pwd)
 cd "$root"
@@ -87,6 +89,12 @@ for n in "${names[@]}"; do
     else echo "$n	control: FAIL (no line with $exp: ${got:-no line})"; ctl=1; fi
     continue
   fi
+  if exp=$(sed -n 's|^// expect: ci ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
+    got=$(grep -hE "^ci-batch: $n " "$bw/ci-batch.log" 2>/dev/null | head -1)
+    if [[ $got != *" ok" && $got == *"$exp"* ]]; then echo "$n	control: refused by ci, as it must: ${got#ci-batch: $n }"
+    else echo "$n	control: FAIL (ci did not refuse it with $exp: ${got:-$(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)})"; ctl=1; fi
+    continue
+  fi
   if grep -q '^// expect: ready$' "${srcs[$n]}"; then
     if grep -q "^run-built: $n: ready$" "$bw/batch.log"; then grep -q '^// expect: prints ' "${srcs[$n]}" || echo "$n	control: ready, as it must"   # (one line a probe)
     else echo "$n	control: FAIL (not ready: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1))"; ctl=1; continue; fi
@@ -103,8 +111,13 @@ for n in "${names[@]}"; do
     continue
   fi
   if exp=$(sed -n 's|^// expect: status ||p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
-    if [ "$st" = "$exp" ]; then echo "$n	control: status $st, as it must"
-    else echo "$n	control: FAIL (status $st, not $exp: $(head -1 "$bw/$n/ci.log" | cut -c1-120))"; ctl=1; fi
+    say="" told=""
+    if grep -q '^// expect: says' "${srcs[$n]}"; then
+      w=$(sed -n 's|^// expect: says ||p' "${srcs[$n]}" | head -1); told=", and says ${w:-nothing}"
+      if [ -n "$w" ]; then grep -qF -e "$w" "$bw/$n/ci.log" || say=", nor says '$w'"; elif [ -s "$bw/$n/ci.log" ]; then say=", or says something"; fi
+    fi
+    if [ "$st" = "$exp" ] && [ -z "$say" ]; then echo "$n	control: status $st, as it must$told"
+    else echo "$n	control: FAIL (status $st, wanted $exp$say: $(head -1 "$bw/$n/ci.log" | cut -c1-120))"; ctl=1; fi
     continue
   fi
   echo "$n	ran: status $st, stdout $(wc -c < "$bw/$n/ours.out") bytes: $(head -c 80 "$bw/$n/ours.out" | tr '\n' '|')$(head -1 "$bw/$n/ci.log" | cut -c1-120 | sed 's/^./; &/')"

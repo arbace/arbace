@@ -28,7 +28,9 @@ cpp_tree() {
   cpp_gen_tree=$(unset ARBACE_C_SYSROOT ARBACE_C_HOST ARBACE_C_TARGET; . "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_full_sysroot 2> "$t/sysroot.log") \
     && [ -f "$cpp_gen_tree/roots.txt" ] || die "C++'s headers: $(tail -2 "$t/sysroot.log")"
 }
-cpp_gen() { ARBACE_C_SYSROOT=${cpp_gen_tree:?cpp_tree first} arbace_tool -m arbace.cpp.codegen "$@"; }
+# With Arbace's checker, which a build does not ask unless CPP_GEN_CHECK=1 says so (cpp-checker-off-1225): a wrong program's refusal, and that a
+# right one is refused by neither, are judged of both
+cpp_gen() { CPP_GEN_CHECK=1 ARBACE_C_SYSROOT=${cpp_gen_tree:?cpp_tree first} arbace_tool -m arbace.cpp.codegen "$@"; }
 
 # tree_copy DIR PATH...: a stand-in checkout in DIR, for a test that changes the checkout's files: each PATH (of the checkout, what the
 # test changes or a tool may write) copied, every other entry of the checkout a link to it, so that no list here goes stale when a

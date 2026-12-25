@@ -599,7 +599,7 @@ makes the final forms. A source whose `:answers` is a HashMap is checked so
   `:val`, shifts without `:tag`, `^any T` constraints and a `go/package` without `:init-order` are
   computed as ever. Raw expressions where a type is wanted (an instantiation's type arguments,
   make's operand) are types (`typexpr`). The invalid programs' marks (`go/type-guard`,
-  `go/define`, `go/literal`) are errors.
+  `go/define`, `go/literal`, `go/tilde`) are errors.
 - **Nothing is verified.** The annotations raw forms lack are not missing (`:annotated` false):
   no `:val`, `:tag`, `^:assign`, `:inst`, `:go/via` or `conv` disagreement is reported.
 - **The answers, by position.** Raw forms carry each node's positions; the checker reads them in
@@ -2849,8 +2849,8 @@ bytes compressed against 324,205: +12,510).
    initialized). A declaration naming a package neither listed nor interpretable is left out of
    the digest with that import (`internal/race`'s two functions of `internal/abi`'s types). The
    list's `:replace` gives declarations in Go forms for those the runtime implements through
-   `go:linkname`: `maps.Clone` (through `maps.clone`), a copy by `range` (GC29). `iter.Pull` stays
-   unsupported (its coroutines are the runtime's).
+   `go:linkname`: `maps.Clone` (through `maps.clone`), a copy by `range` (GC29). `iter.Pull` stayed
+   unsupported (its coroutines are the runtime's) until goi-rest-1225 gave iter goi's own (below, "Since v1: iter.Pull").
 6. **The annotation check's records** (§11.4): `test/goi/annotations-CORPUS.edn`'s `:declarations`
    gains `:unsupported` (declarations whose code goi's checker does not check: none) and `:generic`
    counts the declarations using generics among those checked; `:generic-errors` became
@@ -6023,7 +6023,7 @@ into the executable, and no build was made to try a cure):
   unexported type. Its exported methods are reflect's (`reflect.Type.MethodByName`, the signature compared after the receiver): one place,
   method.ae's `compiledHas`. Cured for the next build: "Since v1: a compiled type the table does not list", below.
 
-The third, iter.Pull, is refused as gotable.edn's `:bodyless` says (`:foreign-code`).
+The third, iter.Pull, was refused as gotable.edn's `:bodyless` says (`:foreign-code`); since goi-rest-1225 it runs on goi's coroutine (below).
 
 ## Since v1: a compiled type the table does not list (2026-12-25, branch `goi-unlisted-methods-1225`)
 
@@ -6152,3 +6152,117 @@ reflect or a type switch, equal on goi; test/goi/repl.ae's 135 checks; test/goi/
 pinned gofmt, and `libraryAssertion` with its test (`TestLibraryAssertion`, method_test.ae) run by the pinned `go test` apart from the
 package; without the comparison of the messages it fails. **Owed at the proofs' build:** that test in the package, and the row
 `runtimeerrs.ae` (gc's output beside it), which differs on stage 0 from its second line.
+
+## Since v1: iter.Pull on goi's coroutine; a receiver of a basic kind by reflect (2026-12-25, branch `goi-rest-1225`)
+
+Two stops of ordinary programs (go-ordinary-2-1225's iter_pull and struct_tags_reflect; doc/core/SPEC.md §28.18). Both cures are in the
+front end, which stage 0 loads from the checkout. The back end and the digest are unchanged, and no build of the executable is needed.
+
+- **iter.Pull and iter.Pull2** ran on the runtime's coroutines: iter's `newcoro` and `coroswitch`, `go:linkname`, body-less in the
+  digest (gotable.edn's `:bodyless`). A call was refused as `a function without a body (assembly)`.
+  - goi now gives iter its own: arbace/go/repl.ae's `digest-replace`, applied by `digest-forms` when iter's digest forms are read.
+    So the digest's session, which checks, and the package's definition both see it. It drops the digest's `coro`, `newcoro`,
+    `coroswitch` and their two directives, and adds Go forms in their place.
+  - A `coro` holds f, two channels (wake, back), and started, inside and exited flags. A switch from outside starts f's goroutine
+    at the first switch, or wakes it. It then waits on back. A switch from inside hands control back and waits on wake. When f
+    ends, by return or by `runtime.Goexit`, the goroutine's deferred function hands control back.
+  - iter's own Pull and Pull2 run unchanged over these: next after the end and after stop; stop before next (f starts, sees done,
+    returns); a panic of seq recovered by iter and carried to next; a Goexit of seq carried to next's goroutine.
+  - `:bodyless` still names the two, since the digest keeps them. A list or table change is not needed for goi.
+- **A compiled method with no typed invoker, on a receiver of a basic kind** (`reflect.StructTag.Lookup`, a string's): the builder gives
+  a compiled method's receiver as an R, which is the typed invokers' receiver slot (§6.4, "method invokers are generic over the
+  receiver").
+  - A method with no typed invoker is called by `reflect.Value.Call` (natives.ae's `CallCompiledValue`), each argument by its
+    parameter's kind. So its R receiver was refused when the call node was built: `goi: CallCompiled: interface conversion:
+    interface {} is goi.R, not goi.S`. That happened before main ran, so the program printed nothing.
+  - build.ae's `method-call` now builds the call again with the receiver in its own kind when that build refuses the R (that
+    message only). `Get`, which has an invoker, is unchanged. The front end cannot see whether a member has an invoker, so it
+    takes the refusal as the answer. A back-end cure (CallCompiledValue taking an R receiver of a basic kind) would need a build.
+
+**The proofs** (stage 0, no build):
+- Rows in go_diff_sample: `structTag`, `pullRow` (each case above, Go's answer in go_diff_sample.out) and `localAlias`.
+- Probes pull and r3, run on goi with HEAD's repl.ae and build.ae first on ARBACE_PATH, fail as before: status 125 `a function
+  without a body (assembly)` and status 126 `CallCompiled: interface conversion`. With the cures their output is Go's on goi
+  and on the core.
+- iter_pull and struct_tags_reflect (go-ordinary-2-1225) now give Go's output on both roads. struct_tags_reflect's main stays
+  goi's on the core: `name op 274 core.fn-ref: no function reflect/TypeFor in the package`, the core's own limit, not this one.
+
+## Since v1: the back end says whether a member has an invoker (2026-12-25, branch `goi-invoker-query-1225`)
+
+goi-rest-1225's `method-call` learned whether a compiled method has a typed invoker from a refusal's text. This branch adds the
+direct question.
+
+- **The back end:** natives.ae's `HasInvoker` (path, name): true when the listed member has a typed invoker, false when it has
+  none or is not listed. It is registered as the factory `HasInvoker` (test/goi/gen_nodes.ae's table, registry.ae regenerated).
+  - The table also gains `SetPanicNil`, which go-words-1224 had added to registry.ae by hand. The generator's output now
+  equals the committed registry.ae and ops.ae byte for byte.
+- **The front end:** build.ae's `has-invoker` asks the factory once whether it exists (`has-factory`). For a receiver that is not
+  an R, an answer of true gives the R receiver and false gives the receiver in its own kind. With no factory, the answer is nil:
+  stage 0's back end predates it, and the call falls back to goi-rest-1225's refusal-text path, unchanged.
+
+**The proofs without a build** (stage 0):
+- The fallback path: go_diff_sample's structTag and probes r3, r4 and r6 give Go's output on goi and on the core. The sample's
+  38 functions run on the evaluator.
+- The branches, with `has-invoker` replaced by a stand-in answering true except for `StructTag.Lookup`: Go's output. It is
+  asked only for basic-kind receivers: Get once, Lookup twice.
+- A stand-in answering true everywhere fails loudly: status 126, `CallCompiled: interface conversion`.
+- The generator's output equals the committed files.
+
+**Only the next build shows** that `HasInvoker` compiles and answers right: its Go, j2g's translation, and Lookup false beside
+Get true. goi's checker was not run over go/arbace/goi here: the arbace corpus needs a std forms tree this worktree does not have.
+## Since v1: the wrong programs our checker took (2026-12-25, branch `go-refuse-1225`)
+
+The question asked on purpose: does `arbace.go.check` refuse what gc refuses? The pinned gc (`go tool compile -e`, /root/tamago-go,
+go1.27.1) and the checker, line by line, over 330 wrong programs of our own, a fault each, along the Go specification (assignability,
+calls, constants, comparison, duplicates, generics, labels and goto, method sets, packages, range, recursive types, returns, shifts,
+unused), and over the 365 files of Go's `src/internal/types/testdata` that the harness takes, which no check here had run. Go's
+`test/` errorcheck files are goi-check's and were not run again.
+
+| | wrong programs taken | right programs refused | lines gc reports and we do not |
+|---|---|---|---|
+| our 330, before | 8 | 0 | 15 |
+| our 330, now | 0 | 0 | 2 |
+| Go's 365, before | 17 | 3 | 829 |
+| Go's 365, now | 0 | 0 | 209 |
+
+Of the 209, 161 are of check/expr3.go: its slices of two colons are syntax errors here, which end the file (with those lines taken
+out the two agree); 16 are spec/range.go's, likewise; 12 go1_12.go's literals (the reader's, not the checker's); 7 literals alone on a
+line, reported at the line of the form around them. The other 13, and 40 lines that only we report, are of the classes in
+doc/core/LIMITS.md §5, or of the harness (a package it does not list, a file it excludes).
+
+"0 taken" is of these files, and most of Go's have many faults, so a missed line can hide a program we would take. Eight shapes from them
+were asked again alone: three were taken. One (an instantiated alias inside an alias chain) is cured; two are in LIMITS.
+
+**Wrong programs taken** (an interface that is a constraint as a type, silently, was the common one):
+- a constraint interface, or `comparable`, as the type of a variable, field, parameter, element, assertion, conversion or type
+  argument (go/types' varType); a union's overlapping terms, terms with methods, `comparable` in one, more than 100 terms;
+- a type parameter embedded, asserted from, alone on a declaration's right side, or a map's key without `comparable`;
+- a receiver on an instantiated type or a generic alias, also met through another alias; one name twice among the receiver, the type
+  parameters and the parameters;
+- `const a, b = 1, 2, 3`, also inherited; a local `var` or `const` with too many or too few values;
+- a type that needs its own size or members while it is declared, through a constant, a variable or a function literal
+  (`type A [unsafe.Sizeof(S{})]byte; type S struct{ a A }`), and two forms of it that ended the process by stack overflow;
+- what a file's language version does not have: `any` and `comparable`, instantiation, aliases, generic aliases, inference of a
+  function argument, interface inference, generic methods, an interface satisfying `comparable`.
+
+**Right programs refused, or on which the checker failed:** `1 << n` at a type parameter's type; `unsafe.Slice` and `SliceData`
+over a type set; `F(same)` of a generic function (its type arguments from F); `(*Foo[R])(b)` in a method of `Bar[R]`; a constraint
+`interface{ func(int) T }` read as a method; a generic method's bound that names the receiver's parameter (go1.27);
+`unsafe.Offsetof(p.f)`, p of a named pointer type. A method on an alias of a pointer type was taken for one of the value.
+
+**How it is built.** As types2 does it: `var-typexpr` (varType), `check-later!` (check.later), `complete?`, `sized?` and the grey
+branch of an identifier (objDecl's cycles), `verify-version!`. An instance is not kept as invalid while its declaration is in
+progress. repr/go writes a raw `~x` as `(go/tilde x)`, and a declaration with zero values as `(values)`, so that the checker
+sees them (doc/go/CONVERTER-NOTES.md).
+
+One thing is not as types2 does it: it declares a type where it is first named and makes aliases and type sets later; we make them at
+once. So only a struct that a struct names is declared there (`declare-named!`): declared later, runtime's `traceRegionAllocBlock`
+was a cycle that is none; every type declared there, `type A = *T; type T struct{ a A }` lost A's type, and `type t interface{ f(u) }; type u
+interface{ t }` u's methods. The library's packages found the first; the last two are right
+programs refused that no library package showed.
+
+**Held by** `test/goi/errors/constraints.ae` and `incomplete.ae` (their messages gc's, `bin/goi test --gc`) and
+`test/goi/run/go/t/typesets.ae`, the right programs, its output gc's. No right program lost: 20 packages of Go's library
+(runtime, reflect, net/http, go/types, crypto/tls and others) check without an error; test/goi/run's rows are as the parent's on
+stage 0, repl.ae's 135 checks pass. Of Go's test/, 687 right programs (typeparam/, chan/, interface/, ken/, the directory itself, a quarter of
+fixedbugs/) give no error, and the errors of 518 errorcheck files are the parent's, line for line. The 695 programs are not in git: Go's are the pinned tree's.

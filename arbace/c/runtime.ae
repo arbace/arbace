@@ -8,6 +8,7 @@
   arbace.c.musl so that the libc's forms cache, keyed by musl.ae, is not read again when the linker changes."
   (:require [arbace.c.build :as build]
             [arbace.c.musl :as musl]
+            [arbace.datafile :as df]
             [arbace.string :as str])
   (:import (java.io File)))
 
@@ -32,7 +33,7 @@
 (def runtime-sources
   "The sources a library unit's fragment is made by: the checker, its builtins' declarations, the builder, check-read and
   the libc's reader (with the forms cache's key: repr/c, the host, configure's headers)."
-  ["arbace/c/check.ae" "arbace/c/build.ae" "arbace/c/run.ae" "arbace/c/musl.ae" "arbace/c/runtime.ae" "arbace/repr/c/annot.ae"])
+  ["arbace/c/check.ae" "arbace/c/build.ae" "arbace/c/order.ae" "arbace/c/reorder.ae" "arbace/c/run.ae" "arbace/c/musl.ae" "arbace/c/runtime.ae" "arbace/repr/c/annot.ae"])
 
 (defn- embedded-bytes
   "The embedded copy of the source f (the executable's), or nil."
@@ -149,18 +150,50 @@
 
 (def ^:dynamic *no-cache* (some? (System/getenv "CI_RUNTIME_NO_DISK")))
 
+(defn fragment-text
+  "A fragment's file (reader-guard-1224): its header `ci-fragment VERSION UNIT SHA-256` (the fragments' format, the unit's name and the
+  digest of the rest), then the fragment printed."
+  ^String [^String src fr]
+  (let [^String body (binding [*print-length* nil *print-level* nil] (pr-str fr))]
+    (str "ci-fragment " build/fragment-version " " src " " (sha256-hex (.getBytes body "UTF-8")) "\n" body)))
+
+(def broken-fragments "The fragments' files found broken and built again in this process, counted (reader-guard-1224)." (atom 0))
+
+(defn read-fragment
+  "The fragment of the unit src from the file at `path`, or nil when the file is broken (its header not the unit's, the format's or its
+  rest's, or its rest unreadable: then said on stderr and counted, the fragment built again). A file whose header holds and whose value
+  is not a fragment's map is refused by its name. *read-eval* false (arbace.datafile)."
+  [^String path ^String src]
+  (if-not df/*guard*
+    (try (read-string (slurp path)) (catch Exception _ nil)) ; the mutant: the reader before reader-guard-1224
+    (let [s (df/text-of path)
+          a (.indexOf s "\n")
+          head (when (pos? a) (subs s 0 a))
+          body (when (pos? a) (subs s (inc a)))
+          why (cond (nil? head) "no header"
+                    (not= head (str "ci-fragment " build/fragment-version " " src " " (sha256-hex (.getBytes ^String body "UTF-8"))))
+                    (str "its header " (pr-str (subs head 0 (min 120 (count head)))) " not the unit's, the format's or its rest's")
+                    :else nil)
+          v (when-not why (try (df/read-text body path) (catch arbace.lang.ExceptionInfo x x)))
+          why (or why (when (instance? Throwable v) (.getMessage ^Throwable v)))]
+      (cond why (do (swap! broken-fragments inc)
+                    (binding [*out* *err*] (println (str "ci runtime: the fragment " path " is broken (" why "): built again")))
+                    nil)
+            (map? v) v
+            :else (df/refuse path :unreadable (str "not a fragment: a " (if (nil? v) "nil" (.getName (class v))) ", not a map"))))))
+
 (defn- make-fragment
   [lib ^String src]
   (let [f (File. (str (:frag-dir lib) "/" src ".frag"))]
     (or (when (and (not *no-cache*) (.exists f))
-          (try (read-string (slurp f)) (catch Exception _ nil)))
+          (read-fragment (.getPath f) src))
         (let [u ((:check lib) src)
               ;; a lowered C++ unit's constructors (arbace.cpp.run's renaming), which its program's _init calls
               fr (cond-> (build/unit-fragment u) (seq (:ctors (:rd u))) (assoc :ctors (:ctors (:rd u))))]
           (when-not *no-cache*
             ;; review 187: a failed write (a full disk, a directory pruned by another process) is no build's failure: the
             ;; fragment built in memory serves, the next build makes it again
-            (try (write-atomic f (binding [*print-length* nil *print-level* nil] (pr-str fr)))
+            (try (write-atomic f (fragment-text src fr))
                  (catch Exception x
                    (binding [*out* *err*]
                      (println "ci runtime: the fragment" (.getPath f) "not written (" (str (.getName (class x)) ": " (.getMessage x))
@@ -342,6 +375,8 @@
         prefs (set (mapcat #(musl/refs (concat (:forms (:rd %)) (mapcat :forms (vals (:units (:rd %)))))) units))
         ;; a builtin's library function (__builtin_memset is memset's call)
         prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (build/builtin-lib %)) prefs))
+        ;; -ftrapv's abort (ftrapv-1224: arbace.c.build/trapv-node calls it by its symbol, no form of the unit names it)
+        prefs (cond-> prefs (some :trapv units) (conj "abort"))
         srcs (musl/closure lib pdefs prefs)
         _ (when (System/getenv "CI_TRACE") (binding [*out* *err*] (println "musl: linked" (count srcs) srcs)))
         pfrags (delay (mapv build/unit-fragment units))
@@ -373,6 +408,8 @@
   (let [pdefs (set (mapcat unit-names units))
         prefs (set (mapcat #(musl/refs (concat (:forms (:rd %)) (mapcat :forms (vals (:units (:rd %)))))) units))
         prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (build/builtin-lib %)) prefs))
+        ;; -ftrapv's abort (ftrapv-1224: arbace.c.build/trapv-node calls it by its symbol, no form of the unit names it)
+        prefs (cond-> prefs (some :trapv units) (conj "abort"))
         srcs (musl/closure lib pdefs prefs)
         tr (atom nil)
         pfrags (mapv build/unit-fragment units)

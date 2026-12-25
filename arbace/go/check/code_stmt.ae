@@ -200,7 +200,7 @@
   "A local constant (^:const binding): its node."
   [cx tf init iota]
   (let [nm (ident-name tf)
-        T (when (:tag (meta tf)) (typexpr cx (:tag (meta tf))))
+        T (when (:tag (meta tf)) (var-typexpr cx (:tag (meta tf))))
         cxi (assoc cx :iota iota)
         n (expr cxi init)
         n (cond
@@ -284,7 +284,7 @@
   "var x T = e, var x T, var x = e, var a, b = f(): the declaration node."
   [cx f tf rf]
   (let [targets (target-names tf)
-        T (some #(when (:tag (meta %)) (typexpr cx (:tag (meta %)))) targets)
+        T (some #(when (:tag (meta %)) (var-typexpr cx (:tag (meta %)))) targets)
         objs (mapv (fn [x] (new-local cx (ident-name x) T x)) targets)
         no-init (zero-form? rf)
         nodes (if no-init
@@ -315,6 +315,7 @@
   (let [nm (ident-name nf)
         alias (:alias (meta nf))
         tps (:type-params (meta nf))]
+    (when alias (and (or (nil? tps) (verify-version! cx nf 23 "generic type alias")) (verify-version! cx nf 9 "type alias")))
     (when tps (e/generic!))
     (if alias
       ;; its scope begins at its name (the spec): declared first, in its declaration until typed
@@ -323,7 +324,10 @@
             _ (declare! cx nm x nf)
             [tcx tys] (if tps (tparam-scope cx tps) [cx nil])
             _ (when tys (oset! x :tparams tys))
-            ty (typexpr (if tys (assoc cx :scope tcx) cx) tf)]
+            ty (typexpr (if tys (assoc cx :scope tcx) cx) tf)
+            ty (if (some #(= % ty) tys)
+                 (do (err! tf :MisplacedTypeParam "cannot use type parameter declared in alias declaration as RHS") :invalid)
+                 ty)]
         (oset! x :type ty)
         (oset! x :in-decl false)
         {:op :local-type :obj x :type ty :line (fline nf)})
@@ -338,7 +342,10 @@
             _ (t/update-info! nt assoc :obj x :resolving true)
             _ (declare! cx nm x nf)
             [tcx tys] (if tps (tparam-scope cx tps nil #(t/update-info! nt assoc :tparams %)) [cx nil])
-            u (typexpr (if tys (assoc cx :scope tcx) cx) tf)]
+            u (typexpr (if tys (assoc cx :scope tcx) cx) tf)
+            u (if (t/tparam? u)
+                (do (err! tf :MisplacedTypeParam "cannot use a type parameter as RHS in type declaration") :invalid)
+                u)]
         (t/update-info! nt assoc :underlying (if (t/named? u) u u) :resolving false)
         (valid-type-later! nt)
         {:op :local-type :obj x :type nt :underlying u :line (fline nf)}))))
@@ -365,12 +372,12 @@
                               (or (:const m) (and (= "values" (head-name tf)) (:const (meta (second tf)))))
                               (let [iota (if (:go/grouped m) (inc iota) 0)
                                     names (target-names tf)
-                                    inits (if (= 1 (count names)) [rf] (values-forms rf))
+                                    inits (values-forms rf)
                                     _ (cond
                                         (< (count inits) (count names))
                                         (err! tf :WrongAssignCount "missing init expr for %s" (ident-name (nth names (count inits))))
                                         (> (count inits) (count names))
-                                        (err! tf :WrongAssignCount "extra init expr"))
+                                        (err! tf :WrongAssignCount "extra init expr %s" (expr-str (nth inits (count names)))))
                                     xs (vec (for [[i nf] (map-indexed vector names) :when (< i (count inits))]
                                               (with-line nf (let [[x n] (local-const cx nf (nth inits i) iota)] [nf x n]))))]
                                 ;; the resolve mode: each definition (go/types records none for a
@@ -549,7 +556,7 @@
                                       (do (when (contains? @seen :nil) (err! cl :DuplicateCase "multiple nil cases in type switch (first at line ?)"))
                                           (vswap! seen conj :nil)
                                           :untyped-nil)
-                                      (let [T (typexpr icx tf)]
+                                      (let [T (var-typexpr icx tf)]
                                         (when (and ok (t/valid? T))
                                           (when (contains? @seen (t/canon T))
                                             (err! tf :DuplicateCase "duplicate case %s in type switch" (expr-str tf)))
@@ -714,6 +721,9 @@
                            (:type (lhs-place lcx (first targets))))]
                 (convert-untyped x (or want (t/default-type (:type x)))))
               x)
+          ;; go/types: an untyped count takes the variable's type, which must be an integer's (go.dev/issue/67027)
+          _ (when (and assign (= kind :int) (seq targets) (not (invalid? x)) (not (t/all-integer? (:type x))))
+              (err! (first targets) :InvalidRangeExpr "cannot use iteration variable of type %s" (t/type-str (:type x))))
           kt (if (and (= kind :int) rt) (:type x) kt)
           types [kt vt]]
       (if assign
@@ -743,7 +753,7 @@
   (let [rs (:results cx)
         vals (rest f)
         want (mapv :type rs)
-        want-str (fn [] (str "(" (str/join ", " (map t/type-str want)) ")"))]
+        want-str (fn [] (str "(" (str/join ", " (map type-summary want)) ")"))]
     (cond
       (and (empty? vals) (seq rs) (:named-results cx))
       ;; a naked return: the named results must be in scope

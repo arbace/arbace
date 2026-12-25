@@ -1,0 +1,95 @@
+alliin 6b82f937's decompiler, Arbace's patch 0053 (2026-12-25: four texts that javac refuses, in ordinary programs; bin/javad applies the
+series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+- InitializerProcessor: a static field set from another constant's instance field (SUM = LOW.w + HIGH.w) is an initializer, so a final
+  one keeps its place; a static field's lambda that reads the field itself names it with its class (JLS 8.3.3).
+- ClassWriter.searchForMethod: a private method is not overridden, so its namesake in a subclass gets no @Override.
+- SwitchExprent: a constant of an enum that is one of several classes of the selector's sealed interface is written with its class,
+  as SwitchStatement did.
+- SwitchStatement.synthesizedMatchException: javac's own throw of MatchException is left out also beside case null.
+  Its repro is EnumSiblingField (the first three lines), its control what an initializer may read unqualified.
+
+The series' text is in the decompiler's normal form (as patch 0046's note says): the tree it makes is the patched decompiler's own
+output for that tree's class files (javac -g).
+--- a/decompiler/main/ClassWriter.java
++++ b/decompiler/main/ClassWriter.java
+@@ -2780,7 +2780,7 @@
+         VBStyleCollection<StructMethod, String> methods = cl.getMethods();
+         if (search) {
+             for (StructMethod method : methods) {
+-                if (md.equals(MethodDescriptor.parseDescriptor(method.getDescriptor())) && name.equals(method.getName()) && !method.hasModifier(8) && (!publicOnly || method.hasModifier(1)) && ((method.getAccessFlags() & 5) != 0 || packageOf(cl.qualifiedName).equals(origin))) {
++                if (md.equals(MethodDescriptor.parseDescriptor(method.getDescriptor())) && name.equals(method.getName()) && !method.hasModifier(8) && !method.hasModifier(2) && (!publicOnly || method.hasModifier(1)) && ((method.getAccessFlags() & 5) != 0 || packageOf(cl.qualifiedName).equals(origin))) {
+                     return true;
+                 }
+             }
+--- a/decompiler/modules/decompiler/InitializerProcessor.java
++++ b/decompiler/modules/decompiler/InitializerProcessor.java
+@@ -846,10 +846,10 @@
+                             }
+ 
+                             if (!fexpr.isStatic()) {
+-                                return false;
+-                            }
+-
+-                            if (cl.getFields().getIndexByKey(key) >= fidx) {
++                                if (fexpr.getInstance() == null) {
++                                    return false;
++                                }
++                            } else if (cl.getFields().getIndexByKey(key) >= fidx) {
+                                 fexpr.forceQualified(true);
+                             }
+                             break;
+@@ -897,7 +897,7 @@
+                         FieldExprent fe = (FieldExprent)e;
+                         if (cl.qualifiedName.equals(fe.getClassname()) && fe.isStatic() && cl.hasField(fe.getName(), fe.getDescriptor().descriptorString)) {
+                             String key = InterpreterUtil.makeUniqueKey(fe.getName(), fe.getDescriptor().descriptorString);
+-                            if (fe.getInstance() == null && cl.getFields().getIndexByKey(key) > fidx) {
++                            if (fe.getInstance() == null && cl.getFields().getIndexByKey(key) >= fidx) {
+                                 fe.forceQualified(true);
+                             }
+                         }
+--- a/decompiler/modules/decompiler/exps/SwitchExprent.java
++++ b/decompiler/modules/decompiler/exps/SwitchExprent.java
+@@ -76,8 +76,7 @@
+                         ((ConstExprent)value).setConstType(switchType);
+                     }
+ 
+-                    if (value instanceof FieldExprent && ((FieldExprent)value).isStatic()) {
+-                        FieldExprent field = (FieldExprent)value;
++                    if (value instanceof FieldExprent field && field.isStatic() && !SwitchStatement.qualifiesCaseValue(field, switchType)) {
+                         buf.appendField(field.getName(), false, field.getClassname(), field.getName(), field.getDescriptor());
+                     } else if (value instanceof FunctionExprent && ((FunctionExprent)value).getFuncType() == FunctionExprent.FunctionType.INSTANCEOF) {
+                         Pattern pattern = (Pattern)value.getAllExprents().get(Exprent.SIDE_EFFECTS_FREE);
+--- a/decompiler/modules/decompiler/stats/SwitchStatement.java
++++ b/decompiler/modules/decompiler/stats/SwitchStatement.java
+@@ -265,7 +265,7 @@
+         }
+     }
+ 
+-    private static boolean qualifiesCaseValue(FieldExprent field, VarType switchType) {
++    public static boolean qualifiesCaseValue(FieldExprent field, VarType switchType) {
+         return switchType != null && switchType.type == CodeType.OBJECT && !field.getClassname().equals(switchType.value);
+     }
+ 
+@@ -396,8 +396,20 @@
+         return true;
+     }
+ 
++    private boolean labelsNull() {
++        for (List<Exprent> values : this.caseValues) {
++            for (Exprent value : values) {
++                if (value instanceof ConstExprent && VarType.VARTYPE_NULL.equals(value.getExprType())) {
++                    return true;
++                }
++            }
++        }
++
++        return false;
++    }
++
+     public boolean synthesizedMatchException(Statement stat, List<StatEdge> edges) {
+-        if (!this.isPattern() || edges.size() != 1 || edges.get(0) != this.defaultEdge || stat.getExprents() == null || stat.getExprents().size() != 1) {
++        if (!this.isPattern() && !this.labelsNull() || edges.size() != 1 || edges.get(0) != this.defaultEdge || stat.getExprents() == null || stat.getExprents().size() != 1) {
+             return false;
+         } else if (!(stat.getExprents().get(0) instanceof ExitExprent exit && exit.getExitType() == ExitExprent.Type.THROW && exit.getValue() instanceof NewExprent thrown)) {
+             return false;

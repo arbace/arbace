@@ -11,7 +11,8 @@
   A value is a map {:k KIND :t TYPE ...}: constants (:int :fp :null :undef :poison :zero :none :global :array :struct
   :vector :expr :blockaddress :dso-equiv :no-cfi), and the function-local values (:local, an argument, an instruction or a
   block, its :id an object the writer numbers)."
-  (:require [arbace.string :as str]))
+  (:require [arbace.string :as str]
+            [arbace.kernel.asm.float :as fl]))
 
 (set! *warn-on-reflection* true)
 
@@ -758,10 +759,99 @@
     (every? #(or (null-value? %) (= :undef (:k %)) (= :zero (:k %))) idxs) base
     :else (evaluate-gep (gep-expr src base idxs (nw-set flags) t))))
 
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The folding of floating-point constants (mlir-ops-1225): ConstantFoldBinaryInstruction's APFloat arithmetic (add,
+;; subtract, multiply, divide, mod, each to nearest, ties to even), ConstantFoldUnaryInstruction's fneg,
+;; ConstantFoldCompareInstruction's fcmp and ConstantFoldCastInstruction's casts, every scalar type LLVM's IR has but
+;; ppc_fp128, exact: by arbace.kernel.asm.float, IEEE 754's operations on a value's bits. A NaN operand or a NaN result is
+;; refused by name: which NaN APFloat gives (its payload and sign) is APFloat's, not IEEE's; fneg and fcmp, which a NaN's
+;; payload does not change, fold every operand.
+
+(def ^:private fl-formats '{half f16 bfloat bf16 float f32 double f64 x86_fp80 f80 fp128 f128})
+(defn- fl-format [t] (or (fl-formats t) (refuse (str "folding a constant of " t))))
+(defn- fl-nan? [f bits] (= :nan (:cls (fl/unpack f bits))))
+(defn- fp-scalar-bits "A scalar float constant's bits, nil for another constant." [c]
+  (when (and (fp-type? (:t c)) (not (vec-type? (:t c)))) (case (:k c) :fp (big (:bits c)) :zero java.math.BigInteger/ZERO nil)))
+
+(defn fold-fp-binop
+  "fadd, fsub, fmul, fdiv or frem of two float constants: poison when either is, the IEEE result when neither is a NaN
+  and it is none (frem LLVM's fmod: a - b * trunc(a / b), exact, of a's sign), else refused."
+  [op a b]
+  (let [t (:t a) x (fp-scalar-bits a) y (fp-scalar-bits b)]
+    (cond
+      (or (= :poison (:k a)) (= :poison (:k b))) (c-poison t)
+      (not (and x y)) (refuse (str "folding " op " of the constants " (:k a) " and " (:k b)))
+      :else
+      (let [f (fl-format t)]
+        (when (or (fl-nan? f x) (fl-nan? f y)) (refuse (str "folding " op " of a NaN")))
+        (let [r (binding [fl/*mode* (if (*broken* :fp-folding) 1 0)] (fl/bits-of f (first (fl/op ('{fadd fadd fsub fsub fmul fmul fdiv fdiv frem frem} op) [f] [x y]))))]
+          (when (fl-nan? f r) (refuse (str "folding " op " to a NaN")))
+          (c-fp t r))))))
+
+(defn fold-fneg
+  "fneg of a float constant: its sign flipped (APFloat's changeSign), a NaN's too."
+  [a]
+  (let [x (fp-scalar-bits a)]
+    (cond (= :poison (:k a)) a
+          x (let [f (fl-format (:t a)) w (long (fp-bits (:t a)))] (c-fp (:t a) (.flipBit ^java.math.BigInteger x (int (dec w)))))
+          :else (refuse (str "folding fneg of " (:k a))))))
+
+(defn fold-fcmp
+  "fcmp of two float constants by IEEE's order: unordered when either is a NaN."
+  [pred a b]
+  (let [x (fp-scalar-bits a) y (fp-scalar-bits b)]
+    (cond
+      (or (= :poison (:k a)) (= :poison (:k b))) (c-poison 'i1)
+      (not (and x y)) (refuse (str "folding fcmp of " (:k a) " and " (:k b)))
+      :else
+      (let [f (fl-format (:t a)) uno (or (fl-nan? f x) (fl-nan? f y))
+            word (fn [w p q] (= 1 (long (first (fl/op w [f] [p q])))))
+            eq (and (not uno) (word 'feq x y)) lt (and (not uno) (word 'flt x y)) gt (and (not uno) (word 'flt y x))
+            r (case pred
+                "false" false "true" true "oeq" eq "ogt" gt "oge" (or gt eq) "olt" lt "ole" (or lt eq) "one" (or lt gt) "ord" (not uno)
+                "ueq" (or uno eq) "ugt" (or uno gt) "uge" (or uno gt eq) "ult" (or uno lt) "ule" (or uno lt eq) "une" (or uno lt gt) "uno" uno)]
+        (c-int 'i1 (if r 1 0))))))
+
+(defn- fold-fp-cast
+  "ConstantFoldCastInstruction's casts of a scalar float or to one: fpext and fptrunc to nearest (a NaN refused); fptosi and
+  fptoui toward zero, poison out of the type's range or for a NaN or an infinity (convertToInteger's opInvalidOp); sitofp and
+  uitofp to nearest; bitcast between an integer and a float, or two floats, of one width, its bits. nil: no such cast."
+  [op c to]
+  (binding [fl/*mode* (if (*broken* :fp-folding) 1 0)]
+  (let [x (fp-scalar-bits c)]
+    (cond
+      (or (vec-type? to) (vec-type? (:t c))) nil
+      (and x (#{'fpext 'fptrunc} op) (fp-type? to))
+      (let [g (fl-format (:t c)) f (fl-format to)]
+        (when (fl-nan? g x) (refuse (str "folding the cast " op " of a NaN")))
+        (c-fp to (fl/bits-of f (first (fl/op 'fcv [f g] [x])))))
+      (and x (#{'fptosi 'fptoui} op) (int-width to))
+      (let [u (fl/unpack (fl-format (:t c)) x) w (long (int-width to))
+            n (case (:cls u)
+                :zero java.math.BigInteger/ZERO
+                :fin (let [m ^java.math.BigInteger (:m u) q (long (:q u)) n (if (>= q 0) (.shiftLeft m (int q)) (.shiftRight m (int (- q))))]
+                       (if (= 1 (:s u)) (.negate n) n))
+                nil)
+            [lo hi] (if (= op 'fptosi)
+                      [(.negate (.shiftLeft java.math.BigInteger/ONE (int (dec w)))) (.subtract (.shiftLeft java.math.BigInteger/ONE (int (dec w))) java.math.BigInteger/ONE)]
+                      [java.math.BigInteger/ZERO (.subtract (.shiftLeft java.math.BigInteger/ONE (int w)) java.math.BigInteger/ONE)])]
+        (if (and n (<= (.compareTo ^java.math.BigInteger lo n) 0) (<= (.compareTo n ^java.math.BigInteger hi) 0)) (c-int to n) (c-poison to)))
+      (and (= :int (:k c)) (#{'sitofp 'uitofp} op) (fp-type? to))
+      (let [f (fl-format to) w (long (int-width (:t c))) n (if (= op 'uitofp) (unsigned-of (ci c) w) (ci c))]
+        (c-fp to (if (zero? (.signum n)) java.math.BigInteger/ZERO
+                     (fl/bits-of f (first (fl/round f (if (neg? (.signum n)) 1 0) (.abs n) java.math.BigInteger/ONE 0))))))
+      (and (= op 'bitcast) (= :int (:k c)) (fp-type? to) (= (int-width (:t c)) (fp-bits to))) (c-fp to (unsigned-of (ci c) (fp-bits to)))
+      (and (= op 'bitcast) x (int-width to) (= (int-width to) (fp-bits (:t c)))) (c-int to x)
+      (and (= op 'bitcast) x (fp-type? to) (= (fp-bits to) (fp-bits (:t c)))) (c-fp to x)
+      :else nil))))
+
 (defn fold-cast
   "A cast of a constant: an integer's trunc, zext and sext computed; a pointer's ptrtoint, inttoptr, bitcast and
   addrspacecast kept as the constant expression (ConstantExpr::getCast); bitcast to the same type the value."
   [op c to]
+  (if-let [r (when-not (or (= :poison (:k c)) (and (= op 'bitcast) (= (:t c) to))) (fold-fp-cast op c to))]
+    r
   (cond
     (= :poison (:k c)) (c-poison to)
     (and (= op 'bitcast) (= (:t c) to)) c
@@ -796,7 +886,7 @@
       (and (= op 'addrspacecast) (= :null (:k c))) (refuse "addrspacecast of null")
       :else {:k :expr :t to :op op :args [c] :to to :flags []})
     (and (= op 'trunc) (= :expr (:k c))) {:k :expr :t to :op op :args [c] :to to :flags []}
-    :else (refuse (str "folding the cast " op " of " (:k c)))))
+    :else (refuse (str "folding the cast " op " of " (:k c))))))
 
 (defn fold-icmp
   "ICmp of two integer constants."

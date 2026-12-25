@@ -13,7 +13,9 @@
             [arbace.asm.amd64.asm :as x]
             [arbace.asm.amd64.lfi :as lfi]
             [arbace.asm.obj :as o]
+            [arbace.repr.asm.amd64.intel :as intel]
             [arbace.asm.elf :as elf]
+            [arbace.datafile :as df]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -79,7 +81,7 @@
   ;; asm/amd64/backend.edn beside the table (REPR_ASM_TABLE's directory, else the working directory's asm/amd64)
   (delay (let [t (System/getenv "REPR_ASM_TABLE")
                f (if t (str (.getParentFile (.getAbsoluteFile (java.io.File. ^String t))) "/backend.edn") "asm/amd64/backend.edn")]
-           (read-string (slurp f)))))
+           (df/shaped f (df/read-file f) [:cpus :insns])))) ; reader-guard-1224: a cut or empty file refused by its name
 
 (defn cpu-features
   "The processor's features X86AsmBackend reads (asm/amd64/backend.edn), nil for a name X86.td does not define."
@@ -520,6 +522,14 @@
       "code64" (do (vreset! (:mode ctx) 64) (swap! *st* assoc :gcc false))
       ;; .code16gcc: 16-bit mode, the instructions matched as 32-bit (X86AsmParser's Code16GCC; queue 337)
       "code16gcc" (do (vreset! (:mode ctx) 16) (swap! *st* assoc :gcc true))
+      ;; a register's name in Intel syntax: GNU as takes the symbol for the register, llvm-mc refuses it where it is used; it had been
+      ;; a symbol of the register's name, silently (asm-subsections-1225)
+      ("set" "equ" "=" "equiv")
+      (if (and @(:intel ctx) (some (fn [e] (and (symbol? e) (intel/reg-name? (name e)) (not (#{"flags" "mxcsr"} (str/lower-case (name e))))))
+                                 (tree-seq seq? rest (second args))))
+        (o/unsupported :expression (str "." h " of a register: " (pr-str (second args))))
+        (do (when-let [r (and (seq? (second args)) (= 'pct (first (second args))) (= 2 (count (second args))) (second (second args)))] (x/reg-of (list 'reg r)))
+            :unhandled))
       "intel_syntax" (vreset! (:intel ctx) true) "att_syntax" (vreset! (:intel ctx) false)
       ;; .reloc OFFSET, TYPE[, EXPR] (AX11; X86AsmBackend::getFixupKind at ELF: R_X86_64_* by name, BFD_RELOC_NONE/8/16/32/64)
       "reloc" (let [[off t e] args
@@ -545,6 +555,8 @@
    :subsections true
    :wrap (fn [t] (binding [x/*t* (obj-table)] (t)))
    :emit-insn! emit-insn!
+   ;; asm-takes-1225: `.set r, %rbx` names a register
+   :reg-values true
    :needs-relax? needs-relax?
    :relax! relax!
    ;; X86's fixups are relative to the field's end (the immediate's size, 4 for a 64-bit field)

@@ -413,6 +413,7 @@ programs the final conversion cannot represent (GC47's 64 of `$GOROOT/test`'s er
 | `x.(type)` outside a type switch | `(go/type-guard x)` | `:type-guard` |
 | `:=` where no declaration may stand (a `for`'s post statement) | `(go/define targets init)` | `:define-stmt` |
 | a literal the forms cannot hold (`6e5518446744`) | `(go/literal "FLOAT" "6e5518446744")` | `:literal` |
+| `~x` outside a constraint | `(go/tilde x)` | `:tilde` |
 | a non-name where a name is required (`(x) := 0`, `switch main() := ...`) | the expression's raw form | |
 | a case of a type switch that is not a type's syntax (`case 0:`) | the expression's raw form | |
 
