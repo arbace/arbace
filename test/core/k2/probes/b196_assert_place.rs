@@ -20,7 +20,7 @@ fn panic(i: &core::panic::PanicInfo) -> ! {
 struct S(u32);
 impl S {
     #[track_caller]
-    fn seen(&self) -> u32 { let l = core::panic::Location::caller(); l.line() * 100 + l.column() + self.0 }
+    fn seen(&self) -> u32 { let l = core::panic::Location::caller() as *const _ as *const [u32; 6]; unsafe { (*l)[4] * 100 + (*l)[5] + self.0 } }
 }
 macro_rules! made { ($e:expr) => { S($e) }; }
 

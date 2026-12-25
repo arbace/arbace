@@ -31,7 +31,7 @@ pub fn run() { println!("{} {} {} {} {}", 1e21, 1.0e-7, f64::NAN, -0.0, f32::MAX
 }
 mod c347 { // Y08
 use std::rc::*; struct D(&'static str); impl Drop for D { fn drop(&mut self) { print!("{} ", self.0); } } fn mk(s: &'static str) -> D { D(s) }
-pub fn run() { let _a = mk("a"); { let _b = mk("b"); let _ = mk("c"); mk("d"); } match (mk("e"), mk("f")) { (x, _) => { print!("in "); drop(x); } } println!(); let r = Rc::new(D("rc")); let w = Rc::downgrade(&r); let r2 = r.clone(); drop(r); print!("{} ", w.upgrade().is_some()); drop(r2); println!("{}", w.upgrade().is_none()); let mut o = Some(D("o1")); o = None; print!("n "); o.replace(D("o2")); println!(); }
+pub fn run() { { let _a = mk("a"); { let _b = mk("b"); let _ = mk("c"); mk("d"); } match (mk("e"), mk("f")) { (x, _) => { print!("in "); drop(x); } } println!(); let r = Rc::new(D("rc")); let w = Rc::downgrade(&r); let r2 = r.clone(); drop(r); print!("{} ", w.upgrade().is_some()); drop(r2); println!("{}", w.upgrade().is_none()); let mut o = Some(D("o1")); o = None; print!("n "); o.replace(D("o2")); println!(); } println!(); }
 }
 mod c348 { // Y09
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)] enum E { #[default] A, B = 5, C } #[derive(Debug)] enum F { X { a: u8, b: Box<F> }, Y(E, i64), Z }
