@@ -55,12 +55,63 @@
       (let [nl (.indexOf s "\n")]
         {:index (read-string (subs s 0 nl)) :text s :start (inc nl)}))))
 
+;; iter.Pull and iter.Pull2 run on the runtime's coroutines (runtime.newcoro, runtime.coroswitch: go:linkname, body-less in
+;; the digest, the list's :bodyless). goi gives iter its own (goi-rest-1225, GOI-SPEC §9.3): a coroutine is a goroutine,
+;; started at the first switch, control handed over and back on two channels. iter's own Pull and Pull2 run unchanged
+;; over them: next after stop, stop before next, a panic of seq carried to next, a runtime.Goexit of seq to next's
+;; goroutine (iter's deferred function sees it; the coroutine's goroutine exits, its own deferred function hands control
+;; back). The digest's declarations of coro, newcoro and coroswitch and their two directives are replaced when its forms
+;; are read.
+(def ^:private digest-replace
+  {"iter" {:drop #{"coro" "newcoro" "coroswitch"}
+           :drop-directives #{"//go:linknamestd newcoro runtime.newcoro" "//go:linknamestd coroswitch runtime.coroswitch"}
+           :forms "(go/type coro \"coro is goi's coroutine: f run by a goroutine at the first switch, control handed to it on wake and back on back.\\n\"
+  (struct ^{:tag (func [(* coro)])} f ^{:tag (chan (struct))} wake ^{:tag (chan (struct))} back ^bool started ^bool inside ^bool exited))
+(go/func newcoro ^{:tag (* coro)} [^{:tag (func [(* coro)])} f]
+  (addr (lit coro :f f :wake (make (chan (struct))) :back (make (chan (struct))))))
+(go/func coroswitch [^{:tag (* coro)} c]
+  (when (.-inside c)
+    (set! (.-inside c) false)
+    (>! (.-back c) (lit (struct)))
+    (<! (.-wake c))
+    (return))
+  (when (.-exited c)
+    (panic \"coroswitch on exited coro\"))
+  (set! (.-inside c) true)
+  (if (.-started c)
+    (>! (.-wake c) (lit (struct)))
+    (do
+      (set! (.-started c) true)
+      (go ((fn []
+             (defer ((fn []
+                       (set! (.-inside c) false)
+                       (set! (.-exited c) true)
+                       (>! (.-back c) (lit (struct))))))
+             ((.-f c) c))))))
+  (<! (.-back c)))
+"}})
+
+(defn- replace-digest-forms
+  "Package p's digest forms fs with goi's replacements (digest-replace): the declarations named dropped, goi's forms
+  added after the first go/file."
+  [p fs]
+  (if-let [{:keys [drop drop-directives forms]} (get digest-replace p)]
+    (let [decl? (fn [f] (and (seq? f) (#{'go/type 'go/func} (first f)) (contains? drop (str (second f)))))
+          dir? (fn [f] (and (seq? f) (= 'go/directive (first f)) (contains? drop-directives (second f))))
+          kept (vec (remove #(or (decl? %) (dir? %)) fs))
+          i (inc (or (first (keep-indexed (fn [i f] (when (and (seq? f) (= 'go/file (first f))) i)) kept))
+                     (throw (ex-info (str "goi: no go/file in the digest's forms of " p) {:path p}))))]
+      (when-not (= (count drop) (count (filter decl? fs)))
+        (throw (ex-info (str "goi: the digest's forms of " p " do not declare " (pr-str drop)) {:path p})))
+      (into (into (subvec kept 0 i) (ck/read-string-forms forms)) (subvec kept i)))
+    fs))
+
 (defn digest-forms
   "The digest's forms of listed package p (§6.5), read with line numbers, or nil."
   [p]
   (when-let [{:keys [index ^String text start]} @digest-index]
     (when-let [[a b] (get index p)]
-      (ck/read-string-forms (subs text (+ start a) (+ start b))))))
+      (replace-digest-forms p (ck/read-string-forms (subs text (+ start a) (+ start b)))))))
 
 (def host-config
   "The executable's own configuration (:goos, :goarch), as the digest's packages say it: its compiled packages'."
@@ -1000,6 +1051,61 @@
             (catch java.io.FileNotFoundException _ nil))
           (when-let [st (get @packages path)]
             (when-not (:loading @st) st))))))
+
+;;; goi's own Go (GOI-SPEC.md, "Since v1: errors.As of an interpreted interface")
+
+(def ^:private goi-errors-text
+  "goi's own package goi:errors (an import path no program can name), Go forms that goi checks, defines and builds as a
+  user's: As, which the builder calls in place of the compiled errors.As for a target of type *I, I an interpreted interface
+  with methods (arbace.go.build's errors-as-target; GC71 (a): I's RT is any, so the compiled reflectlite's AssignableTo would
+  take every error as one). Go's errors.As (the pinned toolchain's src/errors/wrap.go) with goi's own assertion to I."
+  "(go/func As \"As is errors.As for target of type *T, T an interpreted interface with methods: false for a nil error, Go's
+panic for a nil target, else as.\\n\"
+  :type-params [T] ^bool [^error err ^{:tag (* T)} target]
+  (when (== err nil)
+    (return false))
+  (when (== target nil)
+    (panic \"errors: target must be a non-nil pointer\"))
+  ((inst as T) err target))
+
+(go/func as \"as is errors' as, depth first: goi's own assertion of err to T (set in *target), then err's As(any) bool, then
+each of its Unwrap() []error, or its Unwrap() error by the compiled errors.Unwrap (a type has one method of a name, so the
+order of the last two is Go's).\\n\"
+  :type-params [T] ^bool [^error err ^{:tag (* T)} target]
+  (while true
+    (let [(values x ok) (assert T (conv any err))]
+      (when ok
+        (set! @target x)
+        (return true)))
+    (let [(values x ok) (assert (interface (As ^bool [^any target])) err)]
+      (when (and ok (.As x target))
+        (return true)))
+    (let [(values x ok) (assert (interface (Unwrap ^{:tag (slice error)} [])) err)]
+      (when ok
+        (range [_ e (.Unwrap x)]
+          (when (and (!= e nil) ((inst as T) e target))
+            (return true)))
+        (return false)))
+    (set! err (errors/Unwrap err))
+    (when (== err nil)
+      (return false))))
+")
+
+(def ^:private goi-errors
+  (delay
+    (let [path "goi:errors"
+          st (new-state path "errors" 'go.goi.errors)]
+      (swap! st assoc :current "goi_errors.go"
+             :files [{:name "goi_errors.go" :opts {} :imports [[(quote errors) "errors"]] :decls (vec (ck/read-string-forms goi-errors-text))}])
+      (swap! packages assoc path st)
+      (let [r (check-source (source-of st) nil)]
+        (when (seq (:errors r))
+          (swap! packages dissoc path)
+          (throw (ex-info (str "Go check errors in goi's own package " path ":\n" (error-text (:errors r))) {:go/errors (:errors r)})))
+        (define! st r {:vars? false})
+        (into {} (for [d (:decl-infos r) :when (= :func (:kind d))] [(e/o (:obj d) :name) (:obj d)]))))))
+
+(reset! b/goi-helper (fn [nm] (get @goi-errors nm)))
 
 ;;; Declaring at the REPL (§2.5)
 

@@ -80,6 +80,10 @@
 
 (defonce ^{:doc "Program mode (bin/goi run, §2.7): set by arbace.go.run."} program-mode (atom false))
 
+(defonce ^{:doc "goi's own Go functions by name (arbace.go.repl's, set when it loads): a function of a name, the checker's
+  object of goi's own generic function of that name (GOI-SPEC.md, \"Since v1: errors.As of an interpreted interface\")."}
+  goi-helper (atom (fn [nm] nil)))
+
 (def depth-limits
   "goi's interpreted call depth (S23, GC42 (b); GOI-SPEC.md \"Since v1: the depth limit\"): the REPL's default (the back end's
   DepthLimit), program mode's (peano.go's 362,881 frames and more: gc's 1 GB stack holds about a million small frames),
@@ -373,6 +377,16 @@
         (.put ^java.util.concurrent.ConcurrentHashMap desc-types d ty)))
     d))
 
+(defn- any-named
+  "The descriptor of an interpreted interface type, its methods not given yet: its RT a runtime type of its own of any's
+  layout and no methods, its text nm (goi-iface-names-1225; GC71 (a) stands: compiled code asks it for none of its methods). So
+  []main.Sh is not []any: %T and reflect name it, a type switch tells the two apart. An interface literal's too, whose
+  reflect Name() is then its text, not empty."
+  [nm pkg gen]
+  (let [d (op "TNamed" nm pkg (long gen) 20 0 0 0)]
+    (op "TSetUnder" d (op "TBasic" "any") (oa []) (oa []) (oa []) (oa []) (oa []))
+    d))
+
 (defn- named-desc1 [ty]
   (let [i (t/info ty)
         pkg (:pkg i)
@@ -395,7 +409,7 @@
         d)
       (t/interface? ty)
       (let [gen (cond inst (inst-gen ty) (:local i) (local-gen-of ty) :else ((:gen *ctx*) ty))
-            d (op "TNamedIface" (inst-type-name ty) pkg (long gen))]
+            d (any-named (inst-type-name ty) pkg gen)]
         (.put types ty d)
         (set-iface-methods! d ty)
         d)
@@ -483,7 +497,7 @@
                     :struct (let [[ns ds ts ps es] (struct-parts ty)] (op "TStruct" ns ds ts ps es))
                     :interface (if (and (empty? (nth ty 1)) (nil? (nth ty 2)))
                                  (op "TBasic" "any")
-                                 (let [d (op "TIface" (iface-text ty))]
+                                 (let [d (any-named (iface-text ty) "" 0)]
                                    (.put types ty d)
                                    (set-iface-methods! d ty)
                                    d))
@@ -1190,9 +1204,33 @@ GR9a)."
       (let [temps (or temps (mapv (fn [r] [(kind r) (temp! (kind r))]) rs))]
         {:t (op "CallCompiled" path nm (oa nodes) (oa (map (comp long second) temps))) :temps temps}))))
 
+(declare interp-iface? isubst instance-cell static-call)
+
+(defn- errors-as-target
+  "The type I of errors.As's target when the call's second argument has the static type *I, I an interpreted interface
+  with methods, else nil: its RT is any (§5.2, GC71 (a)), so the compiled errors.As (reflectlite's AssignableTo) would
+  take every error as one."
+  [path nm args recv]
+  (when (and (= "errors" path) (= "As" nm) (nil? recv) (= 2 (count args)))
+    (let [a (second args)
+          u (t/under (:type (if (= :convert-iface (:op a)) (:x a) a)))]
+      (when (and (vector? u) (= :pointer (nth u 0)) (interp-iface? (nth u 1)))
+        (nth u 1)))))
+
+(defn- errors-as-call
+  "errors.As(err, target) of a target of type *I, I an interpreted interface with methods (errors-as-target): goi's own
+  generic As[I] (arbace.go.repl's goi:errors), interpreted, in place of the compiled errors.As."
+  [it args mode]
+  (let [x (or (@goi-helper "As") (unsupported! "errors.As of an interpreted interface: goi's own As is not loaded" "GC71"))
+        a (second args)
+        sig (sig-of (isubst (e/o x :type) {(first (e/o x :tparams)) it}))]
+    (static-call (instance-cell x [it]) sig [(first args) (if (= :convert-iface (:op a)) (:x a) a)] mode)))
+
 (defn- compiled-call [path nm sig args recv mode]
-  (compiled-call-node path nm sig (vec (concat (when recv [recv]) (arg-nodes sig args true)))
-                      mode nil))
+  (if-let [it (errors-as-target path nm args recv)]
+    (errors-as-call it args mode)
+    (compiled-call-node path nm sig (vec (concat (when recv [recv]) (arg-nodes sig args true)))
+                        mode nil)))
 
 ;;; Methods (§4.6, GR4)
 
@@ -1343,10 +1381,18 @@ GR9a)."
                     (or (via-iface pkg rty (e/o m :name) (:type callee))
                         (unsupported! (str "the method " tname "." (e/o m :name) " of an unexported compiled type: no listed interface of "
                                            pkg " has it") "GR8a")))]
-        ;; the receiver as the method expression takes it: an R holding its Go value
-        (compiled-call pkg mname (sig-of (:type callee)) args
-                       (if (= :R (first rn)) (second rn) (iface-content rn rty))
-                       mode))
+        ;; the receiver as the method expression takes it: an R holding its Go value (a typed invoker's receiver slot, §6.4).
+        ;; A method of no typed invoker is called by reflect.Value.Call, each argument by its parameter's kind, so a receiver
+        ;; of a basic kind (reflect.StructTag.Lookup's string) is wanted in its own kind: the call node's build refuses the R
+        ;; and the call is built again with the receiver as it is (goi-rest-1225: struct_tags_reflect, the back end's
+        ;; CallCompiledValue unchanged)
+        (if (= :R (first rn))
+          (compiled-call pkg mname (sig-of (:type callee)) args (second rn) mode)
+          (try (compiled-call pkg mname (sig-of (:type callee)) args (iface-content rn rty) mode)
+               (catch Exception ex
+                 (if (str/includes? (str (.getMessage ex)) "CallCompiled: interface conversion: interface {} is goi.R, not goi.")
+                   (compiled-call pkg mname (sig-of (:type callee)) args (second rn) mode)
+                   (throw ex))))))
       (interp-method-call callee args mode))))
 
 (defn- error-type? [ty] (and (t/named? ty) (nil? (:pkg (t/info ty))) (= "error" (:name (t/info ty)))))
@@ -3532,17 +3578,25 @@ GR9a)."
            (instance-cell* nx targs)
            (throw ex)))))
 
+(defn- interp-iface?
+  "Whether ty is an interpreted interface type with methods: its RT is any (§5.2, GC71 (a)), so that compiled code's
+  reflect takes every value as one (reflect.TypeFor's Implements, errors.As's AssignableTo). error and a compiled
+  package's exported interface are compiled; a generic interface's instance, a compiled package's too, interpreted (§9.3)."
+  [ty]
+  (boolean
+   (and (t/interface? ty)
+        (not (and (t/named? ty) (let [i (t/info ty)]
+                                  (or (and (nil? (:pkg i)) (= "error" (:name i)))
+                                      (and (compiled? (:pkg i)) (t/exported? (:name i)) (not (inst-type? ty)))))))
+        (seq (nth (t/under ty) 1)))))
+
 (defn- instance-cell*
   [x targs]
   ;; reflect.TypeFor of an interpreted interface (GR8a, GC62 (a)): its reflect type would be any
   ;; (§5.2), so Implements would hold for every type
   (when (and (= "reflect" (e/o x :pkg)) (= "TypeFor" (e/o x :name)))
     (let [ty (first targs)]
-      (when (and (t/interface? ty)
-                 (not (and (t/named? ty) (let [i (t/info ty)]
-                                           (or (and (nil? (:pkg i)) (= "error" (:name i)))
-                                               (and (compiled? (:pkg i)) (t/exported? (:name i)) (not (inst-type? ty)))))))
-                 (seq (nth (t/under ty) 1)))
+      (when (interp-iface? ty)
         ;; nil: Implements(nil) panics where it is asked, never true for every type; the
         ;; reflect forms' goiNilType (the list's :replace) of the same signature
         (if-let [nx (some-> (:pkg-scope *ctx*) (apply ["reflect"]) (get "goiNilType"))]

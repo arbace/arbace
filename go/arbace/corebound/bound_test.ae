@@ -3,7 +3,7 @@
 (in-ns 'go.arbace.corebound)
 
 (go/file "bound_test.go"
-  :imports [[bytes "bytes"] [fmt "fmt"] [testing "testing"] [clib "arbace/clib"] [crt "arbace/crt"]])
+  :imports [[bytes "bytes"] [fmt "fmt"] [os "os"] [runtime "runtime"] [testing "testing"] [time "time"] [clib "arbace/clib"] [crt "arbace/crt"]])
 
 (go/func adjacent "adjacent is an address space with two adjacent writable mappings of a page each, two slabs, and the address
 of their seam.\n"
@@ -73,3 +73,81 @@ cell's).\n"
             (.Errorf t "a cell past its last generation used again: %#x %#x" (conv uint64 h3) (conv uint64 h4)))
           (when (or (!= (use early) "trap") (!= (use h2) "trap") (!= (use h3) ""))
             (.Errorf t "a stale handle taken: early %q, last %q, new %q" (use early) (use h2) (use h3))))))))
+
+(go/func TestPinBesideMappings "TestPinBesideMappings: Go's bytes pinned into the program's memory (World.Pin) are its own bytes whatever C maps beside them, before and
+after: what C writes Go reads and the reverse, each mapping keeps its bytes, a system call that would change the pin is refused by name, and the
+unpin takes the pin alone. crt's Join made one mapping of a pin and its neighbour, so C wrote elsewhere and Go read zeros, and a pin that ended
+inside a page gave the next mapping an address inside a page (crt-pin-1225's control: it fails at d7aadf3603).\n"
+  [^{:tag (* testing/T)} t]
+  (range [_ n (lit (slice int) 1 4096 5000 32768 70000)]
+    (let [m (crt/NewMem)
+          w (addr (lit World :M m))
+          s (crt/NewSys m nil os/Stdout os/Stderr)
+          fill (fn ^{:tag (slice byte)} [^int k ^byte c] (bytes/Repeat (lit (slice byte) c) k))
+          is (fn [^string what ^uint64 a ^int k ^byte c]
+               (when (not (bytes/Equal (.R m a (conv uint64 k)) (fill k c)))
+                 (.Errorf t "a pin of %d bytes: %s is not all %q" n what c)))
+          mmap (fn ^uint64 [^uint64 size ^byte c]
+                 (let [a (.Syscall s 9 0 size 3 0x22 (bit-not (conv uint64 0)) 0)]
+                   (when (or (< a 0) (!= (% a 4096) 0))
+                     (.Fatalf t "a pin of %d bytes: mmap gave %#x" n a))
+                   (.Put m (conv uint64 a) (fill (conv int size) c))
+                   (conv uint64 a)))
+          before (mmap 8192 \a)
+          g (fill n \g)
+          p (.Pin w g)
+          after (mmap 12288 \b)
+          g2 (fill n \h)
+          p2 (.Pin w g2)
+          last (mmap 8192 \c)]
+      (.Put m p (fill n \C))
+      (.Put m p2 (fill n \D))
+      (when (or (not (bytes/Equal g (fill n \C))) (not (bytes/Equal g2 (fill n \D))))
+        (.Errorf t "a pin of %d bytes: Go does not read what C wrote" n))
+      (copy g (fill n \G))
+      (is "what C reads of Go's bytes" p n \G)
+      (range [_ c (lit (slice (slice uint64)) (lit (slice uint64) 11 p 4096 0 0) (lit (slice uint64) 25 p 4096 65536 1) (lit (slice uint64) 25 p 65536 4096 1)
+                       (lit (slice uint64) 10 p 4096 1 0) (lit (slice uint64) 28 p 4096 4 0) (lit (slice uint64) 9 p 4096 3 0x32))]
+        (when [r (.Syscall s (conv int64 (aget c 0)) (aget c 1) (aget c 2) (aget c 3) (aget c 4) (bit-not (conv uint64 0)) 0)] (!= r -95)
+          (.Errorf t "a pin of %d bytes: system call %d over it gave %d, not EOPNOTSUPP" n (aget c 0) r)))
+      (when [r (.Syscall s 11 after 4096 0 0 0 0)] (!= r 0)
+        (.Errorf t "munmap beside a pin gave %d" r))
+      (let [again (mmap 4096 \d)]
+        (is "a hole's new mapping" again 4096 \d))
+      (.Unpin w p)
+      (when (!= (.Slab m p) nil)
+        (.Errorf t "a pin of %d bytes is mapped after its unpin" n))
+      (is "the mapping before" before 8192 \a)
+      (is "the rest of the mapping after" (+ after 4096) 8192 \b)
+      (is "the last mapping" last 8192 \c)
+      (is "the other pin" p2 n \D)
+      (when (not (bytes/Equal g (fill n \G)))
+        (.Errorf t "a pin of %d bytes: its bytes changed" n)))))
+
+(go/func TestKeptSlab "TestKeptSlab: a mapping someone keeps (Mem.Kept, hs's arena) does not grow into its neighbour when Join makes one slab of both.\n"
+  [^{:tag (* testing/T)} t]
+  (let [m (crt/NewMem)
+        s (crt/NewSys m nil os/Stdout os/Stderr)
+        a (.Mmap m 0 8192)
+        k (.Kept m a)]
+    (.Syscall s 9 0 8192 3 0x22 (bit-not (conv uint64 0)) 0)
+    (when (!= (len (.-B (.Slab m a))) 16384)
+      (.Skip t "no neighbour joined"))
+    (when (or (!= (len (.-B k)) 8192) (!= (.-Base k) a))
+      (.Errorf t "the slab kept has %d bytes, not 8192" (len (.-B k))))))
+
+(go/func TestRodataPieces "TestRodataPieces: read-only data cut by an mprotect outlives the slab it was: its host memory was freed with the first slab, and the next
+read was Go's own fault (crt-pin-1225).\n"
+  [^{:tag (* testing/T)} t]
+  (let [m (crt/NewMem)
+        s (crt/NewSys m nil os/Stdout os/Stderr)
+        a (.Rodata m 12288 4096)]
+    (.Put m a (bytes/Repeat (lit (slice byte) \r) 12288))
+    (.Seal m)
+    (when [r (.Syscall s 10 (+ a 4096) 4096 3 0 0 0)] (!= r 0)
+      (.Fatalf t "mprotect of read-only data gave %d" r))
+    (for [i 0] (< i 3) (inc! i)
+      (runtime/GC)
+      (time/Sleep (* 10 time/Millisecond)))
+    (when (not (bytes/Equal (.R m a 12288) (bytes/Repeat (lit (slice byte) \r) 12288)))
+      (.Errorf t "the read-only data changed"))))

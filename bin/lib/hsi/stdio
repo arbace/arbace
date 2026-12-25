@@ -1,0 +1,74 @@
+#!/bin/bash
+# bin/hsi stdio [--ref PROGDIR] (haskell-right-1224): when a program's output is written by `hsi run`. The program's handles do the
+# buffering, as compiled: hFlush and a full LineBuffering or NoBuffering write at once, so what goes to stdout stands before what goes
+# to stderr after it, and a prompt stands before its answer is read. test/haskell/stdio/ holds three programs, their STG (Arbace's
+# front end, -O0) and GHC 9.14.1's run of each (ghc/PROG.txt, --ref's own output on the same harness):
+#   Order     stdout and stderr one pipe: the order of the lines, and status 3
+#   Prompt    its input is written only after its prompt was read, within 20 seconds; then the same again for the second line
+#   Terminal  under a terminal of its own (util-linux's script): isatty, LineBuffering by itself, C's puts at each newline, the echo
+#             taken off and, at the end, put back (the RTS's resetTerminalSettings; stty after the program)
+# --ref PROGDIR: PROGDIR/PROG, a compiled program each, run in hsi's place and written to ghc/ (by hand, at GHC's pin). The control: Order's
+# expected lines with two exchanged, and Prompt with its runner's output held to the end, must fail. The outputs stay in .tmp/hsi/stdio.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/hsi/records.bash"
+ref=""
+case ${1:-} in "") ;; --ref) ref=$(cd "$2" && pwd) ;; *) echo "usage: bin/hsi stdio [--ref PROGDIR]" >&2; exit 2 ;; esac
+dir=$root/test/haskell/stdio work=$root/.tmp/hsi/stdio
+rm -rf "${work:?}"; mkdir -p "$work"
+if [ -z "$ref" ]; then
+  hsi=$("$root/bin/hsi" build)
+  libs=$(hsi_libs) || exit 1
+  la=(); IFS=: read -r -a dirs <<< "$libs"
+  for l in "${dirs[@]}"; do [ -d "$l" ] && la+=(--lib "$l"); done
+  images=${HSI_IMAGE:-$root/.tmp/hsi/image}
+  "$hsi" image --out "$images" "${la[@]}" >&2 || { echo "hsi stdio: hsi image failed" >&2; exit 1; }
+  la+=(--image "$images")
+fi
+# runner PROG: a script that is the program
+runner() {
+  if [ -n "$ref" ]; then printf '#!/bin/sh\nexec %q\n' "$ref/$1"
+  else printf '#!/bin/bash\nexec '; printf '%q ' "$hsi" run "${la[@]}" --prog "$dir/stg/$1" --name Main; echo; fi > "$work/$1.sh"
+  chmod +x "$work/$1.sh"
+}
+order() { local st=0; "$1" < /dev/null 2>&1 | cat > "$2" || st=${PIPESTATUS[0]}; echo "status $st" >> "$2"; }
+# prompt EXE OUT: what each read finds before the next line is written; a prompt that does not come within 20 seconds says so
+prompt() {
+  local p st=0
+  coproc PROG { "$1" 2>&1; }
+  local pid=$PROG_PID in=${PROG[1]} from=${PROG[0]}
+  {
+    p=""; read -r -t 20 -d ' ' -u "$from" p || true
+    if [ "$p" = "name?" ]; then echo "read: $p"; else echo "no prompt within 20 seconds"; fi
+    echo Ada >&"$in"
+    p=""; read -r -t 20 -u "$from" p || true
+    if [ -n "$p" ]; then echo "read: $p"; else echo "no answer within 20 seconds"; fi
+    echo Bob >&"$in"
+    p=""; read -r -t 20 -u "$from" p || true; echo "read: $p"
+    wait "$pid" || st=$?
+    echo "status $st"
+  } > "$2"
+}
+terminal() {
+  script -q -e -c "$1; echo status \$?; stty -a | grep -o -- '-*echo\\b\\|-*icanon\\b' | sort" "$work/typescript" < /dev/null > "$work/script.out" 2>&1 || true
+  tr -d '\r' < "$work/typescript" | grep -v '^Script \|^$' > "$2" || true
+}
+fail=0
+for p in Order Prompt Terminal; do
+  runner "$p"
+  case $p in Order) order "$work/$p.sh" "$work/$p.txt" ;; Prompt) prompt "$work/$p.sh" "$work/$p.txt" ;; Terminal) terminal "$work/$p.sh" "$work/$p.txt" ;; esac
+  if [ -n "$ref" ]; then cp "$work/$p.txt" "$dir/ghc/$p.txt"; echo "recorded $p"; continue; fi
+  if diff "$dir/ghc/$p.txt" "$work/$p.txt" > "$work/$p.diff"; then echo "pass $p"
+  else echo "FAIL $p"; head -12 "$work/$p.diff"; fail=1; fi
+done
+[ -z "$ref" ] || exit 0
+c=0
+awk 'NR == 1 { a = $0; next } NR == 2 { print; print a; next } { print }' "$dir/ghc/Order.txt" > "$work/control.txt"
+if cmp -s "$work/control.txt" "$work/Order.txt" || cmp -s "$work/control.txt" "$dir/ghc/Order.txt"; then echo "control FAIL: Order's lines exchanged pass"; else c=$((c + 1)); fi
+# (its output kept until the end: what hsi run did)
+printf '#!/bin/bash\no=$(%q); printf "%%s\\n" "$o"\n' "$work/Prompt.sh" > "$work/held.sh"; chmod +x "$work/held.sh"
+prompt "$work/held.sh" "$work/held.txt"
+if cmp -s "$work/held.txt" "$dir/ghc/Prompt.txt"; then echo "control FAIL: Prompt passes with its output held to the end"; else c=$((c + 1)); fi
+echo "hsi stdio: $([ $fail = 0 ] && echo "3 programs as GHC's" || echo FAILED), controls $c of 2 failing as they must"
+[ $fail = 0 ] && [ $c = 2 ]

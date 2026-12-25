@@ -253,9 +253,18 @@
                   :else (case-text id file line text copy))))
        "(diffcheck.driver/done " (count cases) ")\n"))
 
+(defn in-slice?
+  "is the corpus FILE in the slice [K N]: its name's SHA-256, the first 8 hex digits, mod N (test/gate/plan.ae's slice-of,
+  bin/lib/slice.bash): a corpus added or removed moves no other"
+  [[k n] ^String file]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes file "UTF-8"))
+        h (reduce (fn [a i] (+ (* 256 a) (bit-and 255 (long (aget ^bytes d i))))) 0 (range 4))]
+    (= k (mod h n))))
+
 (defn generate
-  "Writes OUT (see the namespace's doc); returns the corpora (without their forms)."
-  [out]
+  "Writes OUT (see the namespace's doc); returns the corpora (without their forms). With SLICE, [K N], the corpora of the Java
+  forms' pair and those of Clojure's pair in the K-th of N parts (in-slice?): bin/diffcheck --slice."
+  [out slice]
   (let [out (io/file out)
         oracle (concat (for [f (sort-by str (.listFiles (io/file "test/oracle/forms")))
                              :when (str/ends-with? (str f) ".ae")
@@ -279,7 +288,9 @@
         counts (frequencies (for [c corpora, k (:cases c), n (:classes k)] n))
         compiled? (fn [names] (and (seq names) (every? #(and (= 1 (counts %)) (not (excluded %))) names)))
         corpora (for [c corpora]
-                  (update c :cases (fn [cs] (mapv #(if (compiled? (:classes %)) (assoc % :jcompiled true) %) cs))))]
+                  (update c :cases (fn [cs] (mapv #(if (compiled? (:classes %)) (assoc % :jcompiled true) %) cs))))
+        corpora (cond->> corpora slice (filter #(or (:java %) (in-slice? slice (:file %)))))]
+    (when (and slice (not-any? :compiled corpora)) (throw (ex-info (str "slice " slice ": no corpus of Clojure's pair") {})))
     (doseq [f (reverse (file-seq out))] (io/delete-file f true))
     (doseq [{:keys [stem java fixtures cases] :as c} corpora]
       (write! (io/file out "src" "dcf" (str stem ".ae")) (source-text c false excluded-cases))
@@ -314,8 +325,12 @@
       (spit (io/file out "compiled.txt") (apply str (for [c index :when (:compiled c)] (str (:src c) "\n"))))
       index)))
 
-(defn -main [out]
-  (let [cs (generate out)]
+(defn -main [out & [slice]]
+  (let [kn (when slice (mapv #(Long/parseLong %) (str/split slice #"/")))
+        cs (generate out kn)]
+    (when kn
+      (println (str "diffcheck gen: slice " slice " of Clojure's pair, " (count (filter :compiled cs)) " corpora: "
+                    (str/join " " (map #(str/replace (:file %) "test/oracle/forms/" "") (filter :compiled cs))))))
     (println "diffcheck gen:" (count cs) "corpora," (reduce + (map :count cs)) "cases;"
              (count (filter :compiled cs)) "compiled by the back end,"
              (reduce + (map :jcompiled cs)) "Java forms cases compiled by j2g")))

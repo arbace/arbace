@@ -565,6 +565,12 @@
   package's name."
   nil)
 
+(def ^:dynamic *local-names*
+  "The names of function-scoped defined types the core spells by their number, NAME·N (gc's link name, :goi/vargen), so that two
+  of one name in one function are two spellings: a set, or nil (Go's spelling). Bound by the core's lowering and evaluator
+  (arbace.kernel.go, arbace.kernel.corego) alone, around their own spelling of types; Go's text (%T, messages) never sees it."
+  nil)
+
 (declare type-str)
 
 (defn terms-str [terms]
@@ -597,9 +603,10 @@
 
 (defn named-str [t]
   (let [i (info t)
-        base (if (and (:pkg i) (not= (:pkg i) *qualify*) (not (:local i)))
-               (str (:pkg-name i) "." (:name i))
-               (:name i))]
+        base (cond
+               (and (:pkg i) (not= (:pkg i) *qualify*) (not (:local i))) (str (:pkg-name i) "." (:name i))
+               (and *local-names* (:local i) (:goi/vargen i) (contains? *local-names* (:name i))) (str (:name i) "·" (:goi/vargen i))
+               :else (:name i))]
     (if (seq (:targs i))
       (str base "[" (str/join "," (map type-str (:targs i))) "]")
       base)))
@@ -612,10 +619,15 @@
     (:name a)))
 
 (defn type-str
-  "Go's text of a type (an alias by its name, byte and rune as such)."
+  "Go's text of a type (an alias by its name, byte and rune as such). In the core's spelling (*local-names* bound) a
+  function-scoped alias of a basic type is spelled as the type it denotes, as %T prints it: type int = string in a function
+  is string there, never the universe's int (goi-rest-1225). An alias of another type keeps its name (the universe's any
+  among them, whose metadata says local)."
   [t]
   (cond
-    (keyword? t) (or (get basic-names t) (some-> (kw-alias-info t) alias-str) (name t))
+    (keyword? t) (or (get basic-names t)
+                     (some-> (kw-alias-info t) (#(if (and *local-names* (:local %)) (type-str (:actual %)) (alias-str %))))
+                     (name t))
     (::alias (meta t)) (alias-str (::alias (meta t)))
     (named? t) (named-str t)
     (tparam? t) (:name (info t))

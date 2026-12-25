@@ -405,6 +405,8 @@ sig_case() {  # sig_case HEAVY-LOCK SIGNAL NAME: prints "STATUS GROUP-LEFT(0/1)"
   echo "$st $left"
 }
 for sg in TERM HUP; do
+  # a signal ignored at a shell's start stays so (nohup's SIGHUP): neither this test nor heavy-lock can take it, the job runs to its end
+  if [ $sg = HUP ] && [ $(( 0x$(awk '/^SigIgn/ {print $2}' /proc/self/status) & 1 )) = 1 ]; then echo "skip 16: SIGHUP: this test was started with it ignored (nohup)"; continue; fi
   r=$(sig_case "$HL" "$sg" "$sg")
   [ "$r" = "143 0" ] && ok "16: SIG$sg to the job's group: heavy-lock exits 143, its group removed" || bad "16: SIG$sg: status and group left: $r ($(cat "$T/sig-$sg/stderr.S"))"
 done
