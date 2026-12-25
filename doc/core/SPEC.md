@@ -37044,7 +37044,10 @@ operator templates, members by their qualifiers, and static members and variable
 specialization it does nothing. One that matches no template is refused by name in the program's own text (silent/explicit-inst-no-*).
 
 **A defaulted comparison over an array member** (cpp-right-1225; silent/defaulted-equality-arrays, `defaulted-spaceship-arrays.cpp`) compares the elements
-in order, arrays of arrays and of classes too, [class.compare.default]/6: a loop for each array. Before, the arrays were compared as pointers, silently.
+in order, arrays of arrays and of classes too, [class.compare.default]/6: a loop for each array. Before, the arrays were compared as pointers, silently. It is defined as
+deleted where a subobject has no usable comparison (none, deleted or not accessible), or for a reference or variant member, and a requirement that asks
+for it is not satisfied (silent/comparison-deleted, `defaulted-comparison-deleted.cpp`). A declared comparison category compares a subobject without a
+<=> by its == and < ([class.spaceship]/1, `spaceship-from-less.cpp`).
 
 **The temporaries of a range-based for's initializer** (cpp-right-1225; silent/range-for-temporaries, -2) live to the loop's end from C++23 on (P2718R0), all but
 a by-value parameter's object, as clang++ has it (g++ 15.2 keeps that one too); before C++23 only the bound one does (silent/range-for-temporaries-20).
