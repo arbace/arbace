@@ -718,8 +718,11 @@
     :impl-fresh (let [i (swap! *binder-counter* inc)] [:re-early (dec (long i)) "'_"])
     [:re-erased]))
 
+(def ^:dynamic *ptr-names* "rust-regions-4-1225: the lifetimes that the `fn` pointer type being lowered binds, `for<'x> fn(&'x u8)`, none of one around it" #{})
+
 (defn- lower-region [nm]
   (cond (= "'static" nm) [:re-static]
+        (contains? *ptr-names* nm) [:re-bound nm :inner]   ; (bound within the type, as an elided one is: `:fn-binder`)
         (or (nil? nm) (= "'_" nm)) (elided-region)
         (contains? *for-names* nm) [:re-bound nm :for]
         (contains? *late* nm) [:re-bound nm]
@@ -2071,6 +2074,23 @@
            :autos (vec (map (comp first :tr) autos))}
      (if static? [:re-static] (object-region t *object-default*))]))
 
+(defn- ptr-names [t] (if (= *fault* "rf-ptr-names") #{} (set (map str (:bound-names t)))))
+
+(defn- lone-region "The only region that a `fn` pointer's parameters INS write or leave out, or nil; with a trait object among them, nil" [ins]
+  (let [rs (fn rs [x] (cond (map? x) (mapcat rs (vals x)) (not (vector? x)) nil (region? x) [x] (= :fnptr (first x)) nil (#{:dyn :opaque} (first x)) [:none] :else (mapcat rs x)))
+        d (distinct (rs ins))]
+    (when (and (= 1 (count d)) (vector? (first d))) (first d))))
+
+(defn nested-ptr-name?
+  "Whether the HIR X has a `fn` pointer whose own `for<'x>` names a lifetime of another pointer or a trait object within it, `for<'x> fn(fn(&'x u8))`:
+  that one is not marked as bound"
+  [x]
+  (letfn [(uses [y names inside] (cond (map? y) (let [in (or inside (contains? #{:fnptr :dyn} (:kind y)))]
+                                                  (or (and inside (contains? names (:lifetime y))) (some (fn [[k v]] (when (and (coll? v) (not (#{:span :attrs :res} k))) (uses v names in))) y)))
+                                       (coll? y) (some #(uses % names inside) y)))]
+    (boolean (some (fn [y] (and (map? y) (= :fnptr (:kind y)) (seq (:bound-names y)) (uses [(:inputs y) (:output y)] (ptr-names y) false)))
+                   (tree-seq coll? (fn [y] (if (map? y) (vals (dissoc y :span :attrs)) (seq y))) x)))))
+
 (defn lower-ty [t]
   (case (:kind t)
     :path (let [r (res-def (:path t))]
@@ -2136,7 +2156,7 @@
     :tup [:tuple (mapv lower-ty (:elts t))]
     :never [:never]
     :infer [:err "_"]
-    :dyn (lower-dyn t)
+    :dyn (binding [*ptr-names* #{}] (lower-dyn t))
     :impl (let [self [:param -2 "impl"]
                 ;; RFP33 (a): the opaque type's identity, its OpaqueTy definition (collect-opaques!, by its node's span)
                 id (when (vector? (:span t))
@@ -2151,13 +2171,15 @@
                        p (or (some (fn [g] (some #(when (and (= nm (:name %)) (= (:bounds t) (:synthetic (:hir %)))) %) (all-params g))) *scope*) (scope-param nm))]
                    (if p [:param (:index p) nm] [:err nm]))
     ;; a fn pointer's elided lifetimes are its own binder's variables
-    :fnptr [:fnptr {:inputs (binding [*elided* :fn-binder *binder-counter* (atom 0)] (mapv lower-ty (:inputs t)))
+    :fnptr [:fnptr (let [ins (binding [*elided* :fn-binder *binder-counter* (atom 0) *ptr-names* (ptr-names t)] (mapv lower-ty (:inputs t)))]
+                   {:inputs ins
                     :c-variadic (true? (:c-variadic t))
-                    :output (binding [*elided* :erased] (if (:output t) (lower-ty (:output t)) unit))
+                    ;; (rust-regions-4-1225: a result that leaves out its lifetime has the parameters' only one, `fn(&u8) -> &u8`)
+                    :output (binding [*elided* (or (when-not (= *fault* "rf-ptr-names") (lone-region ins)) :erased) *ptr-names* (ptr-names t)] (if (:output t) (lower-ty (:output t)) unit))
                     :safety (when (and (seq? (:safety t)) (= 'Unsafe (first (:safety t)))) :unsafe)
                     :abi (let [x (:ext t)] (cond (= 'Implicit (head x)) "C"
                                                  (= 'Explicit (head x)) (let [l (second x)] (str (second (drop-while #(not= :symbol_unescaped %) l))))
-                                                 (= 'Implicit x) "C" :else nil))}]
+                                                 (= 'Implicit x) "C" :else nil))})]
     [:err (str "ty " (:kind t))]))
 
 ;; ---------------------------------------------------------------------------------------------
