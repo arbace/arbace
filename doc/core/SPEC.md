@@ -24092,8 +24092,8 @@ before 180 s).
 generic types, embedded, renamed, tagged, unexported and empty ones; each by reflect's `String`, `%T`, the asserted and the found
 type of a failed assertion, and an instance's name; print equal to Go throughout). goi's and core's agree with Go in every
 assertion's asserted type, but for the third row above until the next build, and in every instance's name. What stays is
-reflect's own view, recorded in doc/go/GOI-SPEC.md: an interpreted interface type is `interface {}` (GC71), so `%T` of a
-`[]interface{ Q() }` is `[]interface {}`; an unnamed struct's embedded field is a plain field, `struct { T main.T }` (GC127). The
+reflect's own view, recorded in doc/go/GOI-SPEC.md: an interpreted interface type was `interface {}` (GC71), so `%T` of a
+`[]interface{ Q() }` was `[]interface {}` (named since goi-iface-names-1225); an unnamed struct's embedded field is a plain field, `struct { T main.T }` (GC127). The
 found type of a message comes from there too. The core's lowering refuses, by its class `type`, a package with two types it spells
 the same (the two `rand.Rand`).
 
