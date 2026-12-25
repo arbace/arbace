@@ -11,15 +11,15 @@ K3), is reached with the last C++ round (doc/JOURNAL.md, 2026-12-25): every slic
 findings fixed, and merged. What a program can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was measured
 at in [core/BOUNDS.md](core/BOUNDS.md). The whole corpora, the gate's build and `bin/gate` haven't run on it yet.
 
-**Next, on the user's word alone** ("Wait for me", 2026-12-24): the final proofs, 123 jobs in four stages, about 36 hours of this host
-beside about 6 of the Mac (an upper bound, counted 2026-12-24):
+**Next, on the user's word alone** ("Wait for me", 2026-12-24): the final proofs, reduced on 2026-12-25 to 120 jobs, 116 hours of them, about
+34 hours of this host (an upper bound; two thirds are estimates) beside about 6 of the Mac. In order:
 
-1. **Stage 1**: the cheap checks that are likeliest to fail, on stage 0.
-2. **Stage 2**: the program built from main's tree (the re-seed's fixpoint), and the essential gate on it. After it the new seed; its
-   release is asked first.
-3. **Stage 3**: the core over whole corpora. After it the user decides on a tag.
-4. **Stage 4**: the other crops, whole. Python's whole Lib/test and OCaml's opam libraries wait for the next weekly run (the user,
-   2026-12-24).
+1. **Block A**, about 12 hours: records renewed, the quick checks, the program built from main's tree, the essential gate on it, the fixpoint.
+   **The user decides on a tag here** (2026-12-25, in place of "after stage 3"): with one, the gate's full steps run only inside its clean run.
+2. **The new seed**, on the user's word; its release is asked again. C's corpora wait for it: its stage 0 reads C faster.
+3. **Block B**, about 6 hours: what no gate step runs, the plan's exit proofs among them.
+4. **Block C**, about 14 hours: the gate's full steps, once, or the tag's clean run. Python's whole Lib/test and OCaml's opam libraries wait
+   for the next weekly run (the user, 2026-12-24).
 
 After them, as ruled: the hand-run checks enter the full, weekly and oracle tiers (the branch gate-steps-2-1224), each crop's own machine
 leaves the hot path crop by crop, from the records and speeds.
@@ -29,8 +29,10 @@ leaves the hot path crop by crop, from the records and speeds.
 The user, 2026-12-25: the next goal, once the core plan's engineering is done. 23 of the minimal Linux 7.3.8's 539 C files are in Rust and
 boot to the transcript's end (2026-12-22; doc/core/K3-BRIEF.md, doc/KERNEL-DEMO-SURVEY.md). Proposed: a survey run of c2r over every file,
 its refusals counted by kind; cures by kind in the general translator; batches (lib, kernel, mm, fs, drivers, arch/x86), each booted; Rust's
-functions compared with C's; inline assembly, the 27 `.S` files and the wrapper's 30 C files last. To be decided: a second reference boot
-with a small init program that makes system calls.
+functions compared with C's; inline assembly, the 27 `.S` files and the wrapper's 30 C files last. Ruled by the user, 2026-12-25: a second
+reference boot, with a small init program that makes system calls; one of this host's six job places for it beside the smaller proofs, its
+changes on a branch of their own until the proofs end; the Mac fetches the pinned archive again and gets the configuration and the
+generated headers from this host. No kernel source enters this repository.
 
 ## After the proofs, in rough order
 
@@ -40,7 +42,8 @@ with a small init program that makes system calls.
    `tamago/goroot/` and `tamago/cmd/`, goi's tamago configurations dropped, `arbace.store` for the store and spawn.
 3. **The extensions the user put after the goal** (2026-12-24, 12-25): Java to Go made idiomatic, with Rust's ownership design; C's inline
    assembly (a dozen shapes on amd64); sockets for C programs, off unless a run allows them; position-independent executables; units
-   shared in memory; java.xml.
+   shared in memory; java.xml; C++'s headers read faster, the preprocessor first; one command that runs a person's own files across languages;
+   faster native code, floating point first; an encoder for arm64's SVE and SME.
 4. **World code reflecting on a program's private member**: the JDK's rule (doc/classes/JAVA-CONFORMANCE-SURVEY.md); **j2g's refusal of a
    class absent from the world** (doc/DECISION-j2g-absent-class.md, decided 2026-12-12).
 5. **The nine modules on Arbace** and java.base's completion (doc/go/JAVA-BASE-SURVEY.md), in spare capacity; java.sql's rest and java.prefs
@@ -71,8 +74,9 @@ with a small init program that makes system calls.
 
 - **The final proofs' start**, then the seed's release and the tag, as above.
 - **The parts of the nine modules that make no sense on Arbace**, as they are measured.
-- Limits not ruled yet: the rows "not ruled" and "asked" of [core/LIMITS.md](core/LIMITS.md) (SVE and SME in arm64's assembler, a futex
-  between two processes on one mapping, C's shift past a type's width, and smaller ones).
+- Limits not ruled yet: the rows "not ruled" and "asked" of [core/LIMITS.md](core/LIMITS.md) that this list doesn't name. The user kept as
+  limits, 2026-12-25: C's shift past a type's width, programs refused under -pedantic-errors alone, struct members of variable length, copies
+  in constants of objects with a mutable member, x86's 16-byte atomics in the emulators, a futex between two processes on one mapping.
 
 ## Standing rules
 
