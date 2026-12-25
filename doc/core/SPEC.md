@@ -8454,7 +8454,7 @@ the left operand itself; it now looks at the operand's right end too (`cast-edge
 
 An array of several variable lengths is one block of c2r_rt::vla, its length their product. Fixture c2r-vla-rows.c; controls `vla-stride`
 (a row taken for one element) and `vla-rows` (no such type); c2r-vla-refusals.c's `stride` is a cast's now. cstruct's judge over the 25 corpus programs
-and fixtures that hold such types: every lowered node program byte for byte as before; cgo's packages of six of them unchanged.
+and fixtures that hold such types: every lowered node program byte for byte as before; cgo's packages of five of them unchanged.
 
 ## 16. CR6: the binary encoding and keys per unit
 
