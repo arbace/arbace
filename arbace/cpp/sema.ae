@@ -1463,8 +1463,8 @@
         ;; (cpp-diff-3-1223, the code generator's too: and a class parameter's, its object const but the type not, [temp.param]/8)
         (and (= "DeclRefExpr" (:kind n)) (:cx-nttp-ty x)) (:cx-nttp-ty x)
         ;; (cpp-diff-1223, the code generator: an unparenthesized structured binding, its referenced type, [dcl.struct.bind]/3 and /5: the
-        ;; member's declared type when that is a reference, else the lvalue's own, qualifiers with it)
-        (and (not (checking?)) (= "DeclRefExpr" (:kind n)) (empty? (:qualifier n))
+        ;; member's declared type when that is a reference, else the lvalue's own, qualifiers with it; cpp-native-ordinary-1225: the checker's too)
+        (and (= "DeclRefExpr" (:kind n)) (empty? (:qualifier n))
              (= :binding (:e (first (lookup scope (str (get-in n [:referencedDecl :name])))))))
         (let [mt (:mty (first (lookup scope (str (get-in n [:referencedDecl :name])))))] (if (abi/ref? mt) mt (abi/non-ref (:ty x))))
         (and (= "DeclRefExpr" (:kind n)) (= :var (:op x))) (decl-ty (:id x))
@@ -12608,7 +12608,7 @@
 (defn- arr-unq "A type without its cv-qualifiers, an array's at its elements ([basic.type.qualifier]/3)." [t]
   (if (abi/arr? t) (assoc (abi/unq t) :of (arr-unq (:of t))) (abi/unq t)))
 (defn- arr-push-cv "An array type's own cv-qualifiers put at its elements ([basic.type.qualifier]/3); another type as it is." [t]
-  (if (and (abi/arr? t) (or (:c t) (:v t)) (not (checking?)))
+  (if (and (abi/arr? t) (or (:c t) (:v t)))
     (assoc (abi/unq t) :of (arr-push-cv (cond-> (:of t) (:c t) (assoc :c true) (:v t) (assoc :v true))))
     t))
 (defn- arr-cv "The type whose qualifiers are the type's (an array's elements')." [t] (if (abi/arr? t) (arr-cv (:of t)) t))
@@ -16989,7 +16989,7 @@
                              (or *unevaluated* (not (#{:local :param} (:sto e)))) (:expr e)
                              :else (capture-field ctx e))]
                  ;; (cpp-loud-1224: its referenced type beside it, [dcl.struct.bind], member-decl-type's)
-                 (if (checking?) x (assoc x :binding-ty (if (abi/ref? (:mty e)) (:mty e) (abi/non-ref (:ty (:expr e)))))))
+                 (assoc x :binding-ty (if (abi/ref? (:mty e)) (:mty e) (abi/non-ref (:ty (:expr e))))))
       ;; (cpp-headers-7-1224, the code generator: an enclosing lambda's init-capture, named in a nested lambda, is an entity of
       ;; the enclosing call operator's body ([expr.prim.lambda.capture]/6), so the nested lambda captures it, by its default or
       ;; explicitly, as a variable of that body: capture-field, its initializer the enclosing closure's member; before, its field
@@ -24790,6 +24790,8 @@
                (= :var (get-in x [:e :e :op])) (get-in x [:e :e :raw]))
           (decl-ty (get-in x [:e :e :id]))
           (member-decl-type e x) (member-decl-type e x)
+          ;; (cpp-native-ordinary-1225, the checker's too: a structured binding's referenced type)
+          (and (= "DeclRefExpr" (:kind e)) (:binding-ty x)) (:binding-ty x)
           (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (:ty x)
           (= :lv (:cat x)) (abi/lref (:ty x))
           (= :xv (:cat x)) (abi/rref (:ty x))
@@ -24848,11 +24850,13 @@
                     e)
                 et (if (abi/class? (abi/unq (:ty e))) (abi/unq (:ty e)) (abi/unq (:ty (rv e))))]
             (cond-> et (:c t) (assoc :c true) (:v t) (assoc :v true)))
-    :ref (let [e (cx-fnset-lv e)] (assoc t :to (if (= :auto (:k (:to t))) (cond-> (:ty e) (:c (:to t)) (assoc :c true)) (deduce-auto (:to t) e))))
+    ;; (cpp-native-ordinary-1225: `const auto &r = a` and `const auto *p = &a` of an `int a[2]`: the elements const, [basic.type.qualifier]/3;
+    ;; k(r) had chosen k(int *) beside k(const int *))
+    :ref (let [e (cx-fnset-lv e)] (assoc t :to (if (= :auto (:k (:to t))) (arr-push-cv (cond-> (:ty e) (:c (:to t)) (assoc :c true) (:v (:to t)) (assoc :v true))) (deduce-auto (:to t) e))))
     :rref (if-let [e (when (and (= :auto (:k (:to t))) (= :fnset (:op e))) (let [x (cx-fnset-lv e)] (when (not= x e) x)))]
             (abi/lref (:ty e))
           (if (and (= :auto (:k (:to t))) (= :lv (:cat e))) (abi/lref (:ty e)) (assoc t :to (if (= :auto (:k (:to t))) (:ty e) (deduce-auto (:to t) e)))))
-    :ptr (assoc t :to (let [pt (:to (abi/unq (:ty (rv e))))] (if (= :auto (:k (:to t))) (cond-> pt (:c (:to t)) (assoc :c true)) (deduce-auto (:to t) {:op :deref :ty pt :cat :lv}))))
+    :ptr (assoc t :to (let [pt (:to (abi/unq (:ty (rv e))))] (if (= :auto (:k (:to t))) (arr-push-cv (cond-> pt (:c (:to t)) (assoc :c true) (:v (:to t)) (assoc :v true))) (deduce-auto (:to t) {:op :deref :ty pt :cat :lv}))))
     ;; (cpp-sema-rest3, the checker: CWG 2397, an array of a placeholder type under a pointer or reference declarator, `auto (*p)[3]`,
     ;; `auto (&r)[3]`: its elements' type deduced from the initializer's array of the same bound, [temp.deduct.call]/3 with
     ;; [dcl.type.auto.deduct]/4; cpp23/auto-array2.C)
@@ -25141,7 +25145,7 @@
                               (swap! *vars* assoc bid (cond-> {:id bid :name (:name b) :ty bt :storage :local :fn (:fn-id ctx)}
                                                         ;; (cpp-loud-1224: Ti, the binding's referenced type, [dcl.struct.bind]/7, decl-ty's: `auto [k, v] =
                                                         ;; pair<int, int>(1, 2);`, `decltype(k)` had been int &)
-                                                        (not (checking?))
+                                                        true
                                                         (assoc :binding-ty (binding [*cutoff* Long/MAX_VALUE]
                                                                              (resolve-type (:scope ctx) (str "std::tuple_element<" i ", __bindingE" eid ">::type"))))))
                               (enter! (:scope ctx) (:name b) {:e :var :id bid})
