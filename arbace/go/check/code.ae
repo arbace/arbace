@@ -27,6 +27,10 @@
   "A function checking a package-level object's declaration (go/types' objDecl)."
   nil)
 
+(def ^:dynamic *declare-named*
+  "A function declaring a defined type where it is named; bound by the checker."
+  nil)
+
 (def ^:dynamic *on-path*
   "A function [x]: when package-level object x is being declared (on go/types' objPath), its
   cycle reported (types2's isComplete) and true; bound by the checker."
@@ -49,6 +53,43 @@
   "A function [form tparams targs] verifying (later) that the type arguments satisfy their
   constraints (go/types' verify), bound by the checker."
   nil)
+
+;;; Delayed checks
+
+(declare fline)
+
+(defn check-later!
+  "Queues f, a check at form x's line, for after the current declaration (go/types' later: the types it reads may not be
+  complete yet); run at once outside a declaration."
+  [x f]
+  (if e/*decl*
+    (let [l (or (fline x) (e/current-line)) fi e/*gofile*]
+      (vswap! e/*decl* update :later (fnil conj []) (fn [] (binding [e/*line* l e/*gofile* (or e/*gofile* fi)] (f)))))
+    (f)))
+
+(defn valid-var-type!
+  "go/types' validVarType: ty, written as form x, is the type of values (a variable's, an element's, a type argument, ...), which a
+  constraint interface is not. Returns ty."
+  [x ty]
+  (when (cond (t/named? ty) (let [u (:underlying (t/info ty))] (or (nil? u) (t/named? u) (and (vector? u) (= :interface (nth u 0)))))
+              (t/tparam? ty) false
+              :else (and (vector? ty) (= :interface (nth ty 0)) (not (t/method-set-iface? ty))))
+    (check-later! x
+      (fn [] (let [u (t/under ty)]
+               (when (and (vector? u) (= :interface (nth u 0)) (not (t/method-set-iface? u)))
+                 (err! x :MisplacedConstraintIface
+                       (if (:comparable (t/iface-tset u))
+                         "cannot use type %s outside a type constraint: interface is (or embeds) comparable"
+                         "cannot use type %s outside a type constraint: interface contains type constraints")
+                       (t/type-str ty)))))))
+  ty)
+
+(declare typexpr)
+
+(defn var-typexpr
+  "go/types' varType: the type of values a type form denotes."
+  [cx f]
+  (valid-var-type! f (typexpr cx f)))
 
 ;;; Cycles (GR7c: decl.go's cycleError, validtype.go)
 
@@ -131,6 +172,47 @@
 ;; go/types' later of validType, in the order the type declarations began (at the start of
 ;; typeDecl), run after the bodies (before the declarations' other laters)
 (def ^:dynamic *valid-types* "The package's queue of validType checks (a volatile vector of fns)." nil)
+
+(def ^:dynamic *via* "The types between the one being declared and the one complete? is asked of (sized?), for the cycle's text." [])
+
+(defn complete?
+  "go/types' isComplete (cycles.go): false, the cycle reported, when ty or a type its name stands for is being declared: no
+  value of it can be made or used yet, as in type T [unsafe.Sizeof(T{})]int."
+  [ty]
+  (cond
+    (keyword? ty) true
+    (t/named? ty)
+    (let [x (:obj (t/info ty))
+          ;; declared now when it is not yet
+          _ (when (nil? (:underlying (t/info ty))) (t/under ty))
+          i (t/info ty) u (:underlying i)]
+      (cond
+        (and x *on-path* (*on-path* x)) false
+        ;; a local type's own declaration
+        (and x (:resolving i) (not (o x :pkg-level)) (nil? (:origin i))) (do (cycle-error! [(obj-entry x)] 0 true) false)
+        :else (or (not (t/named? u)) (complete? u))))
+    :else (let [x (:obj (:arbace.go.check.types/alias (meta ty)))]
+            (not (and x *on-path* (*on-path* x))))))
+
+(defn complete-deref?
+  "complete? of ty and of the type a pointer of type ty points to (an operand dereferenced implicitly)."
+  [ty]
+  (and (complete? ty)
+       (let [u (when-not (t/tparam? ty) (t/under ty))]
+         (or (not (and (vector? u) (= :pointer (nth u 0)))) (complete? (nth u 1))))))
+
+(defn sized?
+  "Whether the size of ty may be asked for: false, the cycle reported, when it holds a value of a type being declared, as in
+  type A [unsafe.Sizeof(S{})]byte; type S struct { a A } (go/types declares A again from S, and reports it by validType)."
+  ([ty] (sized? ty []))
+  ([ty seen]
+   (cond
+     (or (keyword? ty) (t/tparam? ty) (some #(identical? % ty) seen)) true
+     (t/named? ty) (and (binding [*via* (vec (keep #(:obj (t/info %)) seen))] (complete? ty)) (sized? (t/under ty) (conj seen ty)))
+     :else (case (nth ty 0)
+             :array (sized? (nth ty 2) seen)
+             :struct (every? #(sized? (:type %) seen) (nth ty 1))
+             true))))
 
 (defn valid-type-later!
   "Queues validType of named type nt (a declaration of the package or a local one)."
@@ -251,6 +333,12 @@
     27))
 
 (defn allow-version? [cx minor] (>= (long (:lang cx 27)) (long minor)))
+
+(defn verify-version!
+  "go/types' verifyVersionf: whether the file's Go is go1.minor or later, else false after an error at form f saying what needs it."
+  [cx f minor what]
+  (or (allow-version? cx minor)
+      (do (err! f :UnsupportedFeature "%s requires go1.%d or later" what minor) false)))
 
 ;;; Names
 
@@ -413,6 +501,13 @@
       ;; a local alias named in its own declaration (go/types' objPath: a cycle of one alias)
       (o x :in-decl)
       (do (cycle-error! [(obj-entry x)] 0 true) :invalid)
+      ;; go/types' ident
+      (and (o x :universe) (#{"any" "comparable"} (o x :name)) (not (verify-version! cx f 18 (str "predeclared " (o x :name)))))
+      :invalid
+      ;; one whose own declaration is in progress: validCycle
+      (and (o x :pkg-level) *declare-named* (not (o x :alias)) (not= :black (o x :color))
+           (do (*declare-named* x) (= :invalid (o x :type))))
+      :invalid
       :else
       (do (note-ref! x)
           (when (o x :generic-invalid) (e/generic!))
@@ -423,7 +518,7 @@
   "The type of a declared name: its :tag (a symbol or a type form)."
   [cx sym]
   (when-let [tg (:tag (meta sym))]
-    (typexpr cx tg)))
+    (var-typexpr cx tg)))
 
 (defn- struct-field-type? [x] (not (and (or (symbol? x) (go-id? x)) (:tag (meta x)))))
 
@@ -447,7 +542,7 @@
                   (with-line x
                   (if (struct-field-type? x)
                     ;; an embedded field
-                    (let [ty (typexpr cx x)
+                    (let [ty (var-typexpr cx x)
                           n (embedded-name x)]
                       ;; embedded: a type name or a pointer to a non-interface type name
                       ;; go/types: checked later (the embedded type may not be complete yet)
@@ -457,6 +552,8 @@
                                         u (t/under base)]
                                     (when (t/valid? ty)
                                       (cond
+                                        (t/tparam? base)
+                                        (e/error! line :MisplacedTypeParam "embedded field type cannot be a (pointer to a) type parameter")
                                         (= :unsafe-pointer u)
                                         (e/error! line :InvalidPtrEmbed "embedded field type cannot be unsafe.Pointer")
                                         (t/pointer? u)
@@ -481,33 +578,74 @@
 
 (declare signature dup-params!)
 
-(defn- method-elem? [x] (and (seq? x) (or (and (symbol? (first x)) (nil? (namespace (first x)))) (go-id? (first x))) (vector? (second x))))
+(defn- method-elem?
+  "Whether interface element x is a method, (name [params] ...); (func [params] ...) is a function type, a constraint's term."
+  [x]
+  (and (seq? x) (not= 'func (first x)) (or (and (symbol? (first x)) (nil? (namespace (first x)))) (go-id? (first x))) (vector? (second x))))
+
+(def ^:private max-term-count "go/types' maxTermCount." 100)
+
+(defn- term-type-str
+  "A union's term's type as types2's Term prints it: a named type with its package's name, its own package's too."
+  [ty]
+  (binding [t/*qualify* nil] (t/type-str ty)))
+
+(defn- term-str [[_ tilde ty]] (str (if tilde "~" "") (term-type-str ty)))
+
+(defn- union-terms!
+  "go/types' parseUnion: the terms [form tilde? type] of one union, none an interface, that overlap an earlier one."
+  [terms]
+  (check-later! (ffirst terms)
+    (fn []
+      (doseq [[i [x tilde ty :as y]] (map-indexed vector terms)]
+        (when-let [z (some (fn [[_ tl zt :as z]] (when-not (t/term-disjoint? [tl zt] [tilde ty]) z)) (take i terms))]
+          (err! x :InvalidUnion "overlapping terms %s and %s" (term-str y) (term-str z)))))))
+
+(defn- union-iface!
+  "go/types' parseUnion: the interface type ty, a term (form x) of a union of several, has neither methods nor comparable."
+  [x ty]
+  (check-later! x
+    (fn []
+      (let [ts (t/iface-tset (t/under ty)) s (term-type-str ty)]
+        (cond
+          (seq (:methods ts)) (err! x :InvalidUnion "cannot use %s in union (%s contains methods)" s s)
+          (and (= "comparable" s) (:comparable ts)) (err! x :InvalidUnion "cannot use comparable in union")
+          (:comparable ts) (err! x :InvalidUnion "cannot use %s in union (%s embeds comparable)" s s))))))
 
 (defn union-type
   "A union or a term of a constraint ((| A (tilde B) ...), (tilde B)): [:union terms], the terms
   normalized (go/types' parseUnion, computeUnionTypeSet): an interface term contributes its type
   set's terms."
   [cx f]
-  (let [elems (if (= '| (first f)) (rest f) [f])
+  (let [elems (vec (if (= '| (first f)) (rest f) [f]))
+        seen (volatile! [])
         terms (for [x elems]
                 (with-line x
                   (if (and (seq? x) (= 'tilde (first x)))
                     (let [ty (typexpr cx (second x))]
                       (cond
                         (not (t/valid? ty)) nil
+                        (t/tparam? ty) (do (err! (second x) :MisplacedTypeParam "type in term %s cannot be a type parameter" (expr-str x)) nil)
                         (t/interface? ty)
                         (do (err! x :InvalidUnion "invalid use of ~ (%s is an interface)" (t/type-str ty)) nil)
                         (not (t/same? ty (t/under ty)))
                         (do (err! x :InvalidUnion "invalid use of ~ (underlying type of %s is %s)" (t/type-str ty) (t/type-str (t/under ty))) nil)
-                        :else #{[true (t/canon ty)]}))
+                        :else (do (vswap! seen conj [x true ty]) #{[true (t/canon ty)]})))
                     (let [ty (typexpr cx x)
                           u (t/under ty)]
                       (cond
                         (not (t/valid? ty)) nil
                         (t/tparam? ty) (do (err! x :MisplacedTypeParam "term cannot be a type parameter") nil)
-                        (and (vector? u) (= :interface (nth u 0))) (:terms (t/iface-tset u))
+                        (and (vector? u) (= :interface (nth u 0)))
+                        (do (when (next elems) (union-iface! x ty)) (:terms (t/iface-tset u)))
                         (t/union? u) (nth u 1)
-                        :else #{[false (t/canon ty)]})))))]
+                        :else (do (vswap! seen conj [x false ty]) #{[false (t/canon ty)]}))))))
+        terms (doall (take max-term-count terms))]
+    (when (> (count elems) max-term-count)
+      (err! (nth elems max-term-count) :InvalidUnion "cannot handle more than %d union terms (implementation limitation)" max-term-count))
+    (when (> (reduce + 0 (map #(if (set? %) (count %) 0) terms)) max-term-count)
+      (err! f :InvalidUnion "cannot handle more than %d union terms (implementation limitation)" max-term-count))
+    (union-terms! @seen)
     [:union (reduce t/terms-union #{} (remove nil? terms))]))
 
 (defn- intersect-term-lists
@@ -597,6 +735,11 @@
 
 (declare array-length*)
 
+(def ^:dynamic *in-length*
+  "Whether an array type's length is being checked: a function literal in it (func() { ... } as unsafe.Sizeof's operand) has its body
+  checked later, as go/types checks every function literal's, since the type may be named in it."
+  false)
+
 (defn array-length
   "The length of an array type: a constant expression of integer value, representable as int."
   [cx n]
@@ -615,7 +758,7 @@
 
 (defn- array-length*
   [cx n]
-  (let [x (const-expr cx n)
+  (let [x (binding [*in-length* true] (const-expr cx n))
         ;; go/constant's ToInt: a complex constant with a zero imaginary part is its real part
         x (let [v (:val x)]
             (if (and (c/complex? v) (c/fzero? (c/float-val (c/im-part v)))) (assoc x :val (c/re-part v)) x))]
@@ -638,9 +781,9 @@
 (defn chan-type [cx f]
   (let [[_ a b] f]
     (case a
-      :recv [:chan :recv (typexpr cx b)]
-      :send [:chan :send (typexpr cx b)]
-      [:chan :both (typexpr cx a)])))
+      :recv [:chan :recv (var-typexpr cx b)]
+      :send [:chan :send (var-typexpr cx b)]
+      [:chan :both (var-typexpr cx a)])))
 
 (declare typexpr*)
 
@@ -664,7 +807,7 @@
     "go/index" (let [n (raw-index cx f)]
                  (if (= :typexpr (:mode n)) (:type n)
                      (do (when-not (= :invalid (:mode n)) (err! f :NotAType "%s is not a type" (expr-str f))) :invalid)))
-    "go/star" [:pointer (typexpr cx (second f))]
+    "go/star" [:pointer (var-typexpr cx (second f))]
     nil))
 
 (defn- typexpr*
@@ -677,21 +820,22 @@
       (seq? f)
       (let [h (first f)]
         (cond
-          (= '* h) [:pointer (typexpr cx (second f))]
-          (= 'slice h) [:slice (typexpr cx (second f))]
+          (= '* h) [:pointer (var-typexpr cx (second f))]
+          (= 'slice h) [:slice (var-typexpr cx (second f))]
           (= 'array h) (let [[_ n el] f
-                             el (typexpr cx el)]
+                             el (var-typexpr cx el)]
                          (if (= '... n)
                            (do (err! f :BadDotDotDotSyntax "invalid use of [...] array (outside a composite literal)") :invalid)
                            (let [len (array-length cx n)]
                              (if (neg? len) :invalid (e/size-type! f [:array len el])))))
-          (= 'map h) (let [k (typexpr cx (nth f 1)) v (typexpr cx (nth f 2))]
-                       (when (and (t/valid? k) (not (t/tparam? k)))
+          (= 'map h) (let [k (var-typexpr cx (nth f 1)) v (var-typexpr cx (nth f 2))]
+                       (when (t/valid? k)
                          ;; checked later: the key type may not be complete yet (go/types' later)
                          (vswap! e/*decl* update :later (fnil conj [])
                                  (fn []
                                    (when-not (t/comparable? k)
-                                     (err! f :IncomparableMapKey "invalid map key type %s" (t/type-str k))))))
+                                     (err! f :IncomparableMapKey "invalid map key type %s%s" (t/type-str k)
+                                           (if (t/tparam? k) " (missing comparable constraint)" ""))))))
                        (e/size-type! f [:map k v]))
           (= 'chan h) (e/size-type! f (chan-type cx f))
           (= 'func h) (let [[_ ps rs] f
@@ -716,7 +860,8 @@
             (resolve-name cx (ident-name f)))]
     (cond
       (nil? x) (do (err! f :UndeclaredName "undefined: %s" (expr-str f)) nil)
-      (not= :type (o x :kind)) (do (err! f :NotAType "%s is not a type" (expr-str f)) nil)
+      ;; go/types: what is no type is used
+      (not= :type (o x :kind)) (do (when (= :var (o x :kind)) (use-var! cx x)) (err! f :NotAType "%s is not a type" (expr-str f)) nil)
       :else (do (note-ref! x)
                 (when-not (and (symbol? f) (namespace f)) (e/answer! f {:obj x}))
                 x))))
@@ -731,7 +876,8 @@
   with the type arguments substituted)."
   [cx f gf targ-forms]
   (let [x (generic-type-obj cx gf)
-        targs (mapv #(typexpr cx %) targ-forms)]
+        targs (mapv #(var-typexpr cx %) targ-forms)]
+    (when x (verify-version! cx f 18 "type instantiation"))
     (cond
       (nil? x) :invalid
       (some #(not (t/valid? %)) targs) :invalid
@@ -739,6 +885,7 @@
       (let [_ (when (and (o x :pkg-level) *obj-decl*) (*obj-decl* x))
             tps (o x :tparams)]
         (cond
+          (and (empty? tps) (= :invalid (o x :type))) :invalid ; its declaration's error
           (empty? tps) (do (err! f :NotAGenericType "%s is not a generic type" (o x :name)) :invalid)
           (not= (count tps) (count targs))
           (do (err! f :WrongTypeArgCount "%s type arguments for type %s: have %d, want %d"
@@ -803,7 +950,7 @@
     [(vec (for [x xs]
             (if (param-name? x)
               {:name (ident-name x) :type (tag-type cx x) :form x}
-              {:name nil :type (typexpr cx x) :form x})))
+              {:name nil :type (var-typexpr cx x) :form x})))
      variadic]))
 
 (defn dup-params!
@@ -831,7 +978,7 @@
         [ps variadic] (params-of cx (if recv (vec (rest pv)) pv))
         rs (cond
              results-v (first (params-of cx results-v))
-             (:tag (meta pv)) [{:name nil :type (typexpr cx (:tag (meta pv))) :form nil}]
+             (:tag (meta pv)) [{:name nil :type (var-typexpr cx (:tag (meta pv))) :form nil}]
              :else [])]
     (when variadic
       (let [lt (:type (peek ps))]

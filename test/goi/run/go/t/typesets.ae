@@ -1,0 +1,106 @@
+;; goi's interpreter tests: right programs our checker once refused or could not check (go-refuse-1225; doc/go/GOI-SPEC.md, "Since
+;; v1: the wrong programs our checker took"), found by Go's own test data for go/types: a constant shifted to a type parameter's
+;; type, unsafe.Slice and SliceData over type sets, a conversion of a generic function, of a generic type's instance in a method,
+;; a function type as a type parameter's constraint, a generic method's bound that names the receiver's parameter, methods on an
+;; alias of a pointer type, unsafe.Offsetof through a named pointer type, an array length that names its own interface.
+(ns go.t.typesets (:require [arbace.go :as go]))
+(go/package main :path "main")
+(go/file "typesets.go" :imports [[fmt "fmt"] [unsafe "unsafe"]])
+
+(go/type Integer (interface (| (tilde int) (tilde int8) (tilde uint16))))
+
+(go/func shl :type-params [^Integer I] ^I [^int n] ^I (<< 1 n))
+
+(go/func sliceData :type-params [E ^{:tag (tilde (slice E))} S] ^{:tag (* E)} [^S s] (unsafe/SliceData s))
+(go/func slice :type-params [E ^{:tag (tilde (* E))} S] ^{:tag (slice E)} [^S p ^int n] (unsafe/Slice p n))
+
+(go/func same :type-params [T] ^T [^T x] x)
+
+(go/type F (func [int] [int]))
+
+(go/type Foo :type-params [P] (struct
+    ^{:tag (* (Bar P))} next
+    ^{:tag P} v))
+
+(go/type Bar :type-params [Q] (Foo Q))
+
+(go/method foo ^{:tag (* (Foo R))} [^{:tag (* (Bar R))} b] (conv (* (Foo R)) b))
+
+(go/func again :type-params [^{:tag (interface (tilde (func [int] [Src])))} Src] ^Src [^Src x] ((x 1) 2))
+
+(go/type rec (func [int] [rec]))
+
+(go/type G :type-params [E] (struct ^E f))
+
+(go/method at :type-params [^{:tag (* E)} P] ^E [^{:tag (G E)} g ^P p] @p)
+(go/method conv :type-params [^{:tag (interface (from ^H [E]))} H] ^H [^{:tag (G E)} g ^H h] (.from h (.-f g)))
+
+(go/type name string)
+
+(go/method from ^name [^name n ^int i] (+ n (conv name (fmt/Sprint i))))
+
+(go/type T (struct ^int n))
+(go/type ^:alias P (* T))
+(go/type ^:alias Q P)
+
+(go/method inc [^P p] (inc! (.-n p)))
+(go/method add [^Q p ^int k] (set! (.-n p) + k))
+
+(go/type adder (interface (add [int])))
+
+(go/type L (struct ^int32 a ^int32 b))
+(go/type LP (* L))
+
+(go/type sizer (interface
+    (m ^int [(array (unsafe/Sizeof (fn [] ((method-expr sizer m) nil (lit (array 8 byte))))) byte)])))
+
+(go/type sz (struct))
+
+(go/method m ^int [sz ^{:tag (array 8 byte)} x] (len x))
+
+;; the order types are declared in: an alias named by its own type's fields, a constant that needs the size of a struct
+;; embedded before it (runtime's traceRegionAllocBlock), an interface that embeds the one being declared
+(go/type holder (struct ^node x))
+(go/type ^:alias node (* cell))
+(go/type cell (struct ^int n ^node a))
+(go/type blk (struct hdr ^{:tag (array blkData byte)} data))
+(go/type hdr (struct ^{:tag (* blk)} next))
+(go/const blkData (- 64 (unsafe/Sizeof (lit hdr))))
+(go/type ti (interface (f ^int [ui])))
+(go/type ui (interface ti))
+(go/type impl int)
+(go/method f ^int [^impl i ^ui u] (when (> i 0) (return (.f u u))) 11)
+
+(go/func main []
+  (fmt/Println ((inst shl int) 5) ((inst shl int8) 7) ((inst shl uint16) 15))
+  (let [s (lit (slice string) "a" "b")]
+    (fmt/Println @(^{:inst [string (slice string)]} sliceData s) (go/call ^{:inst [string (* string)]} slice (addr (aget s 0)) 2))
+    (fmt/Println ((conv F ^{:inst [int]} same) 3) ((conv F (inst same int)) 4))
+    (let [b (addr (lit (Bar int) :v 7))]
+      (set! (.-next b) b)
+      (fmt/Println (.-v (.-next (.foo b))))
+      (let [^rec r (zero rec)
+          n 0]
+        (set! r (fn ^rec [^int i] (set! n (+ (* n 10) i)) r))
+        (^{:inst [rec]} again r)
+        (fmt/Println n)
+        (let [x 9
+            g (lit (G int) 4)]
+          (fmt/Println (^{:inst [(* int)]} .at g (addr x))
+            ((inst (method-expr (inst G int) at) (* int)) g (addr x))
+            (^{:inst [name]} .conv g (conv name "n")))
+          (let [^T t (zero T)]
+            (.inc t)
+            (.add (addr t) 4)
+            (let [^adder i (addr t)]
+              (.add i 5)
+              ((method-expr (* T) add) (addr t) 1)
+              (let [h (.-inc t)]
+                (h)
+                (let [(values _ ok) (assert adder (conv any t))]
+                  (fmt/Println (.-n t) ok)
+                  (let [^L l (zero L)
+                      ^{:tag LP} lp (addr l)]
+                    (fmt/Println (unsafe/Offsetof (.-b lp)) (.m (conv sizer (lit sz)) (lit (array 8 byte))))
+                    (fmt/Println (.-n (.-a (.-x (lit holder (addr (lit cell 1 (addr (lit cell 2 nil))))))))
+                      (unsafe/Sizeof (lit blk)) (.f (conv ui (conv impl 1)) (conv impl 0)))))))))))))

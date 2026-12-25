@@ -93,7 +93,7 @@
   (case h
     "rune" (const-node f :untyped-rune (second f))
     "imaginary" (let [x (literal (second f))]
-                  (const-node f :untyped-complex (c/cplx 0 (c/float-val (:val x)))))
+                  (if (invalid? x) (invalid f) (const-node f :untyped-complex (c/cplx 0 (c/float-val (:val x))))))
     "byte-string" (const-node f :untyped-string (byte-string-value (rest f)))))
 
 ;;; Selectors (selector in call.go)
@@ -175,6 +175,9 @@
       (= :typexpr (:mode x))
       (do (err! f :MissingFieldOrMethod "%s.%s undefined (use method-expr for a method expression)" (expr-str x-form) nm)
           (invalid f))
+      (= :builtin (:mode x))
+      (do (err! f :UncalledBuiltin "invalid use of %s in selector expression" (expr-str x-form)) (invalid f))
+      (not (complete-deref? (:type x))) (invalid f)
       :else
       (let [ty (:type x)
             _ (when (t/tparam? ty) (e/generic!))
@@ -252,7 +255,7 @@
   answers recorded."
   [cx f tf T mf raw]
   (let [nm (ident-name mf)]
-    (if-not (t/valid? T)
+    (if-not (and (t/valid? T) (complete? T))
       (invalid f)
       (let [r (t/lookup T false nm (pkg-path))]
         (cond
@@ -313,6 +316,8 @@
           (= :constant (:mode x))
           (let [v (:val x)]
             (cond
+              ;; an overflowed constant, reported where it was made (go/constant's Unknown)
+              (= :unknown v) [x nil]
               (and (neg? (compare v 0)) (not allow-negative))
               (do (err! f :InvalidIndex "invalid argument: %s %s must not be negative" what (operand-str x)) [(invalid f) nil])
               (and max-len (>= (compare v max-len) 0))
@@ -351,7 +356,7 @@
             (if (invalid? i) (invalid f)
                 {:op :index :x x :index i :mode mode :type e :form f :line (fline f)})))))))
 
-(declare index-expr*)
+(declare index-expr* use-args!)
 
 (defn index-expr
   "(aget x i)."
@@ -368,7 +373,9 @@
       (= :typexpr (:mode x))
       (do (err! f :NotAnExpr "%s is not an expression (an instantiation is (inst %s ...))" (expr-str xf) (expr-str xf)) (invalid f))
       (= :func (:op x))
-      (do (err! f :NonIndexableOperand "cannot index %s" (operand-str x)) (invalid f))
+      (do (err! f :NonIndexableOperand "cannot index %s" (operand-str x)) (use-args! cx [if*]) (invalid f))
+      (not (and (complete-deref? (:type x)) (let [u (t/under (:type x))] (or (not (and (vector? u) (= :map (nth u 0)))) (complete? (nth u 2))))))
+      (invalid f)
       :else
       (let [ty (:type x)
             u (t/under ty)
@@ -399,14 +406,14 @@
             (do
                 {:op :map-index :x x :key k :mode :mapindex :type (nth u 2) :form f :line (fline f)}))
           :else
-          (do (err! f :NonIndexableOperand "cannot index %s" (operand-str x)) (invalid f)))))))
+          (do (err! f :NonIndexableOperand "cannot index %s" (operand-str x)) (use-args! cx [if*]) (invalid f)))))))
 
 (defn slice-expr
   "(subslice x lo? hi? max?)."
   [cx f]
   (let [[_ xf & idx] f
         x (expr cx xf)]
-    (if (invalid? x)
+    (if (or (invalid? x) (not (complete-deref? (:type x))))
       (invalid f)
       (let [ty (:type x)
             ;; a type parameter's: the common underlying type of its type set, strings as []byte
@@ -458,11 +465,15 @@
         x (expr cx xf)]
     (if (invalid? x)
       (invalid f)
-      (if-not (t/interface? (:type x))
-        (do (err! f :InvalidAssert "invalid operation: %s is not an interface" (operand-str x)) (invalid f))
-        (let [T (typexpr cx tf)]
+      (if (or (t/tparam? (:type x)) (not (t/interface? (:type x))))
+        (do (err! f :InvalidAssert (if (t/tparam? (:type x))
+                                     "invalid operation: cannot use type assertion on type parameter value %s"
+                                     "invalid operation: %s is not an interface")
+                  (operand-str x))
+            (invalid f))
+        (let [T (var-typexpr cx tf)]
           (cond
-            (not (t/valid? T)) (invalid f)
+            (or (not (t/valid? T)) (not (complete? T))) (invalid f)
             (and (not (t/interface? T)) (t/missing-method T (:type x) false))
             (let [mm (t/missing-method T (:type x) false)]
               (err! f :ImpossibleAssert "impossible type assertion: %s\n\t%s does not implement %s %s"
@@ -482,6 +493,7 @@
           (do (err! f :InvalidReceive "invalid operation: cannot receive from non-channel %s" (operand-str x)) (invalid f))
           (= :send (nth u 1))
           (do (err! f :InvalidReceive "invalid operation: cannot receive from send-only channel %s" (operand-str x)) (invalid f))
+          (not (complete? (nth u 2))) (invalid f)
           :else {:op :recv :x x :mode :commaok :type (nth u 2) :form f :line (fline f)})))))
 
 (defn mark-addressed!
@@ -508,13 +520,16 @@
   (let [x (expr-or-type cx (second f))]
     (cond
       (invalid? x) (invalid f)
-      (= :typexpr (:mode x)) {:op :type :mode :typexpr :type [:pointer (:type x)] :form f :line (fline f)}
+      (= :typexpr (:mode x))
+      {:op :type :mode :typexpr :type [:pointer (valid-var-type! (second f) (:type x))] :form f :line (fline f)}
       (= :untyped-nil (:type x))
       (do (err! f :InvalidIndirection "invalid operation: cannot indirect nil") (invalid f))
       :else
       (let [u (if (t/tparam? (:type x)) (t/core-type (:type x)) (t/under (:type x)))]
         (if (and (vector? u) (= :pointer (nth u 0)))
-          {:op :deref :x x :mode :variable :type (nth u 1) :form f :line (fline f)}
+          (if (complete? (nth u 1))
+            {:op :deref :x x :mode :variable :type (nth u 1) :form f :line (fline f)}
+            (invalid f))
           (do (err! f :InvalidIndirection "invalid operation: cannot indirect %s" (operand-str x)) (invalid f)))))))
 
 ;;; Composite literals (literals.go)
@@ -592,10 +607,10 @@
                 (elided? tf) hint
                 (and (seq? tf) (= 'array (first tf)) (= '... (second tf)))
                 ;; [...]T: the length from the elements
-                (let [el (typexpr cx (nth tf 2))]
+                (let [el (var-typexpr cx (nth tf 2))]
                   [:array-open el])
                 :else (typexpr cx tf))]
-        (if-not (t/valid? T)
+        (if-not (and (t/valid? T) (complete? T))
           (invalid f)
           (let [open (and (vector? T) (= :array-open (nth T 0)))
                 u (cond open T (t/tparam? T) (or (t/core-type T) :none) :else (t/under T))]
@@ -695,6 +710,19 @@
                                       seen)
                                   (conj seen k))))
                             #{} (remove nil? nodes))
+                    ;; go/types: a promoted field and an embedded field that holds it (go1.27)
+                    (reduce (fn [seen n]
+                              (let [p (:path n)]
+                                (when-let [a (some (fn [a] (let [q (:path a) k (min (count p) (count q))]
+                                                             (when (and (not= (count p) (count q)) (= (take k p) (take k q))) a)))
+                                                   seen)]
+                                  (with-elem fv (dec (:pos n))
+                                    (err! nil :DuplicateLitField (if (< (count (:path a)) (count p))
+                                                                   "cannot specify promoted field %s and enclosing embedded field %s"
+                                                                   "cannot specify embedded field %s and enclosed promoted field %s")
+                                          (:name (:field n)) (:name (:field a)))))
+                                (conj seen n)))
+                            [] (remove nil? nodes))
                     {:op :lit :kind :struct :to T :fields (vec (map #(dissoc % :pos) (remove nil? nodes))) :mode :value :type T :form f :line (fline f)})
                   (do
                     (let [nodes (vec (map-indexed
@@ -821,8 +849,11 @@
   type sig (reverse inference, go1.21), instantiated, or invalid after an error."
   [cx n sig context]
   (let [tps (:tparams n)
+        _ (when sig
+            (verify-version! cx (:form n) 21 (if (seq (:ptargs n)) "partially instantiated function in assignment"
+                                               "implicitly instantiated function in assignment")))
         [_ ps rs v] (:gtype n)
-        [tps2 params] (rename-tparams tps (into [:tuple] (when sig [[:func ps rs v]])))
+        [tps2 params] (rename-tparams tps (into [:tuple] (when sig [[:func ps rs v]])) (:rmap n))
         targs (infer tps2 (vec (:ptargs n)) (vec (rest params))
                      (if sig [{:op :target :type sig :mode :value :form (symbol (str context))}] []) (some? sig)
                      (fn [ef msg] (err! (or ef (:form n)) :CannotInferTypeArgs "%s" msg)))]
@@ -831,6 +862,11 @@
       (assoc n :mode :invalid :type :invalid))))
 
 (defn- spread? [a] (= "spread" (head-name a)))
+
+(defn- use-args!
+  "go/types' use: the arguments of a call that is wrong already checked alone, what they name used."
+  [cx arg-forms]
+  (doseq [a arg-forms] (expr-internal cx (if (spread? a) (second a) a) nil)))
 
 (defn call-args
   "The arguments of a call of callee node (its signature sig: [:func ps rs variadic]), checked
@@ -856,6 +892,10 @@
                                         (expr cx a))))
                              arg-forms))
            last-spread])
+        ;; before go1.21 a generic function is no argument, a partial instantiation is completed by its constraints alone
+        args (if (or (allow-version? cx 21) (not-any? #(and (generic-fn? %) (:ptargs %)) args))
+               args
+               (mapv #(if (and (generic-fn? %) (:ptargs %)) (func-inst-target cx % nil "argument") %) args))
         nargs (count args)
         nparams (count ps)
         fail (fn [few?]
@@ -897,13 +937,16 @@
         (if (and (empty? ctps) (empty? gen))
           {:args (assign args (params-of ps)) :callee callee}
           ;; inference: the callee's type parameters and the generic arguments', renamed
-          (let [[tps0 sp] (rename-tparams (vec ctps) (into [:tuple] (params-of ps)))
+          (let [_ (when (and (seq ctps) (not (allow-version? cx 18)))
+                    (verify-version! cx f 18 (if (:ptargs callee) "function instantiation" "implicit function instantiation")))
+                _ (when (seq gen) (verify-version! cx (:form (nth args (first gen))) 21 "implicitly instantiated function as argument"))
+                [tps0 sp] (rename-tparams (vec ctps) (into [:tuple] (params-of ps)) (:rmap callee))
                 sparams (vec (rest sp))
                 cpt (vec (:ptargs callee))
                 ctargs (vec (take (count ctps) (concat cpt (repeat nil))))
                 ginfo (vec (for [i gen]
                              (let [a (nth args i)
-                                   [atps aty] (rename-tparams (vec (:tparams a)) (:gtype a))]
+                                   [atps aty] (rename-tparams (vec (:tparams a)) (:gtype a) (:rmap a))]
                                {:i i :tps atps :type aty
                                 :targs (vec (take (count atps) (concat (:ptargs a) (repeat nil))))})))
                 all-tps (vec (concat tps0 (mapcat :tps ginfo)))
@@ -947,23 +990,27 @@
   "The call node of callee (instantiated) and args."
   [f callee args]
   (let [u (call-sig (:type callee))
-        rt (results-type (nth u 2))]
+        rt (results-type (nth u 2))
+        ;; go/types: no value of an incomplete type is returned
+        bad (and rt (not (complete? rt)))]
+    (if bad
+      (invalid f)
     {:op :call :kind (call-kind callee) :callee callee :args args
-     :mode (if rt :value :novalue) :type (or rt :invalid) :form f :line (fline f)}))
+     :mode (if rt :value :novalue) :type (or rt :invalid) :form f :line (fline f)})))
 
 (defn call
   "A call form: callee form cf, arguments arg-forms."
   [cx f cf arg-forms]
   (let [callee (expr-or-type cx cf)]
     (cond
-      (invalid? callee) (do (doseq [a arg-forms] (when-not (spread? a) (expr cx a))) (invalid f))
+      (invalid? callee) (do (use-args! cx arg-forms) (invalid f))
       (= :typexpr (:mode callee))
       (do (when-not (:resolve cx-flags) (e/annotation-error! f "conv" (expr-str f) "a call" "a conversion"))
           (case (count arg-forms)
             1 (conversion cx f (expr cx (first arg-forms)) (:type callee))
             ;; types2's callExpr: the arity of a conversion
             0 (do (err! f :WrongArgCount "missing argument in conversion to %s" (t/type-str (:type callee))) (invalid f))
-            (do (doseq [a arg-forms] (when-not (spread? a) (expr cx a)))
+            (do (use-args! cx arg-forms)
                 (err! (last arg-forms) :WrongArgCount "too many arguments in conversion to %s" (t/type-str (:type callee)))
                 (invalid f))))
       (= :builtin (:mode callee)) (builtin-call cx f (:builtin callee) arg-forms (:unsafe callee))
@@ -971,7 +1018,7 @@
       (let [u (call-sig (:type callee))]
         (if-not u
           (do (err! f :InvalidCall "invalid operation: cannot call %s: %s is not a function" (operand-str callee) (t/type-str (:type callee)))
-              (doseq [a arg-forms] (when-not (spread? a) (expr cx a)))
+              (use-args! cx arg-forms)
               (invalid f))
           (let [r (call-args cx f (expr-str cf) callee u arg-forms)]
             (if (or (nil? r) (generic-fn? (:callee r)))
@@ -983,7 +1030,7 @@
   [cx f nm xf arg-forms]
   (let [callee (select-expr cx f xf nm true)]
     (if (invalid? callee)
-      (do (doseq [a arg-forms] (when-not (spread? a) (expr cx a))) (invalid f))
+      (do (use-args! cx arg-forms) (invalid f))
       (let [u (call-sig (:type callee))]
         (if-not u
           (do (err! f :InvalidCall "invalid operation: cannot call non-function %s" (expr-str (list (symbol (str ".-" nm)) xf)))
@@ -1018,16 +1065,17 @@
          (some #(and (some? %) (t/string-type? %)) us))))
 
 (defn has-var-size?
-  "go/types' hasVarSize: whether the size of ty depends on type parameters."
-  [ty]
-  (cond
-    (keyword? ty) false
-    (t/tparam? ty) true
-    (t/named? ty) (has-var-size? (t/under ty))
-    :else (case (nth ty 0)
-            :array (has-var-size? (nth ty 2))
-            :struct (boolean (some #(has-var-size? (:type %)) (nth ty 1)))
-            false)))
+  "go/types' hasVarSize: whether the size of ty depends on type parameters (or is none: a type that contains itself)."
+  ([ty] (has-var-size? ty #{}))
+  ([ty seen]
+   (cond
+     (keyword? ty) false
+     (t/tparam? ty) true
+     (t/named? ty) (or (contains? seen ty) (has-var-size? (t/under ty) (conj seen ty)))
+     :else (case (nth ty 0)
+             :array (has-var-size? (nth ty 2) seen)
+             :struct (boolean (some #(has-var-size? (:type %) seen) (nth ty 1)))
+             false))))
 
 (defn offsetof-value
   "unsafe.Offsetof's value of the field at path (an embedded path, field indexes) of struct type
@@ -1114,13 +1162,13 @@
             (cond
               (invalid? s) (do (doseq [a (rest arg-forms)] (expr cx (if (spread? a) (second a) a))) (invalid f))
               ;; go/types' sliceElem
-              (= :untyped-nil (:type s)) (bad "invalid append: argument must be a slice; have untyped nil")
+              (= :untyped-nil (:type s)) (do (use-args! cx (rest arg-forms)) (bad "invalid append: argument must be a slice; have untyped nil"))
               :else
               (let [S (:type s)
                     el (slice-elem S)]
                 (cond
                   (nil? el)
-                  (bad "invalid append: argument must be a slice; have %s" (operand-str s))
+                  (do (use-args! cx (rest arg-forms)) (bad "invalid append: argument must be a slice; have %s" (operand-str s)))
                   :else
                   (let [more (rest arg-forms)
                         last-spread (and (seq more) (spread? (last more)))]
@@ -1250,7 +1298,7 @@
         "make"
         (if (zero? nargs)
           (bad "invalid operation: not enough arguments for %s (expected 1, found 0)" (expr-str f))
-          (let [T (typexpr cx (first arg-forms))
+          (let [T (var-typexpr cx (first arg-forms))
                 u (if (t/tparam? T)
                     (let [[cu] (t/common-under T (fn [_ u] (when-not (and (vector? u) (#{:slice :map :chan} (nth u 0))) "no")))] (or cu :none))
                     (t/under T))
@@ -1279,7 +1327,7 @@
           (let [x (exclude (expr-or-type cx (first arg-forms)) #{:novalue :builtin})]
             (cond
               (invalid? x) (invalid f)
-              (= :typexpr (:mode x)) (node {:args [x] :mode :value :type [:pointer (:type x)]})
+              (= :typexpr (:mode x)) (do (valid-var-type! (first arg-forms) (:type x)) (node {:args [x] :mode :value :type [:pointer (:type x)]}))
               (not (allow-version? cx 26)) (bad "new(expr) requires go1.26 or later")
               :else
               (let [x (assignment cx x nil "argument to new")]
@@ -1338,7 +1386,7 @@
           (invalid f)
           (let [x (assignment cx (expr cx (first arg-forms)) nil (str "argument to unsafe." nm))]
             (cond
-              (invalid? x) (invalid f)
+              (or (invalid? x) (not (sized? (:type x)))) (invalid f)
               (has-var-size? (:type x)) (node {:args [x] :mode :value :type :uintptr})
               ;; go/types: a size beyond int64 (GR7c)
               (and (= nm "Sizeof") (neg? (t/sizeof (:type x))))
@@ -1353,7 +1401,7 @@
                 ;; the resolve mode: raw forms' (go/select x f)
                 raw (and (:resolve cx-flags) (= "go/select" h))]
             (if-not (and h (or raw (str/starts-with? h ".-")))
-              (bad "invalid argument: %s is not a selector expression" (expr-str af))
+              (do (use-args! cx arg-forms) (bad "invalid argument: %s is not a selector expression" (expr-str af)))
               (let [x (if raw
                         (let [n (raw-select cx af)]
                           (e/answer! af {:mode (:mode n) :type (:type n)})
@@ -1366,9 +1414,12 @@
                   (not= :field (:op x)) (do (when raw (e/unanswer! af [:sel])) (bad "invalid argument: %s is a method value" (expr-str af)))
                   :else
                   ;; the offset along the embedded path, without crossing a pointer
-                  (let [base (first (t/deref-type (:type (:x x))))
+                  (let [;; go/types' derefStructPtr: through a named pointer type too
+                        base (let [ty (:type (:x x)) u (when-not (t/tparam? ty) (t/under ty))]
+                               (if (and (vector? u) (= :pointer (nth u 0))) (nth u 1) ty))
                         off (offsetof-value base (:path x))]
                     (cond
+                      (not (sized? base)) (invalid f)
                       (nil? off) (do (when raw (e/unanswer! af [:sel]))
                                      (bad "invalid argument: field %s is embedded via a pointer in %s" (subs h 2) (t/type-str base)))
                       ;; a size depending on type parameters: not constant (each instance's)
@@ -1391,12 +1442,13 @@
                     (need 2 2))
           (invalid f)
           (let [p (expr cx (first arg-forms))
-                [n] (index-value cx (second arg-forms) nil "length")]
+                [n] (index-value cx (second arg-forms) nil "length")
+                ;; go/types' commonUnder: a type parameter's pointer type
+                u (when-not (invalid? p) (t/core-type (:type p)))]
             (cond
               (or (invalid? p) (invalid? n)) (invalid f)
-              (not (and (vector? (t/under (:type p))) (= :pointer (nth (t/under (:type p)) 0))))
-              (bad "invalid argument: %s is not a pointer" (operand-str p))
-              :else (node {:args [p n] :mode :value :type [:slice (nth (t/under (:type p)) 1)]}))))
+              (not (and (vector? u) (= :pointer (nth u 0)))) (bad "invalid argument: %s is not a pointer" (operand-str p))
+              :else (node {:args [p n] :mode :value :type [:slice (nth u 1)]}))))
         "SliceData"
         (if-not (do (when-not (allow-version? cx 20)
                       ;; types2: an error, the call checked on (verifyVersionf)
@@ -1404,7 +1456,7 @@
                     (need 1 1))
           (invalid f)
           (let [s (expr cx (first arg-forms))
-                u (t/under (:type s))]
+                u (when-not (invalid? s) (t/core-type (:type s)))]
             (cond
               (invalid? s) (invalid f)
               (not (and (vector? u) (= :slice (nth u 0)))) (bad "invalid argument: %s is not a slice" (operand-str s))
@@ -1446,12 +1498,13 @@
           (= :typexpr (:mode g)) {:op :type :mode :typexpr :type (typexpr cx f) :form f}
           (generic-fn? g)
           (let [tps (:tparams g)
-                targs (mapv #(typexpr cx %) tfs)]
+                targs (mapv #(var-typexpr cx %) tfs)]
             (cond
               (some #(not (t/valid? %)) targs) (invalid f)
               (> (count targs) (count tps))
               (do (err! f :WrongTypeArgCount "got %d type arguments but want %d" (count targs) (count tps)) (invalid f))
-              (= (count targs) (count tps)) (assoc (instantiate-fn g targs false) :form f :line (fline f))
+              (= (count targs) (count tps))
+              (do (verify-version! cx f 18 "function instantiation") (assoc (instantiate-fn g targs false) :form f :line (fline f)))
               :else (assoc g :ptargs targs :form f :line (fline f))))
           :else (do (err! f :NotAGenericType "invalid operation: cannot index %s" (operand-str g)) (invalid f)))))))
 
@@ -1461,11 +1514,14 @@
   "(fn params results? body*)."
   [cx f]
   (let [[sig ps rs body named] (signature cx (rest f) nil)]
-    (func-body cx f sig ps rs body named)))
+    (if (and *in-length* e/*decl*)
+      (do (check-later! f (fn [] (binding [*in-length* false] (func-body cx f sig ps rs body named))))
+          {:op :fn :sig sig :mode :value :type sig :form f :line (fline f)})
+      (func-body cx f sig ps rs body named))))
 
 ;;; Raw forms (the resolve mode, doc/go/GO-PARSER-SURVEY.md GP4; doc/go/CONVERTER-NOTES.md "Raw forms")
 
-(def raw-heads #{"go/select" "go/index" "go/star" "go/type-guard" "go/define" "go/literal"})
+(def raw-heads #{"go/select" "go/index" "go/star" "go/type-guard" "go/define" "go/literal" "go/tilde"})
 
 (def raw-builtin-names
   #{"append" "cap" "clear" "close" "complex" "copy" "delete" "imag" "len" "make" "max" "min" "new"
@@ -1534,13 +1590,14 @@
           (invalid? g) (invalid f)
           (generic-fn? g)
           (let [tps (:tparams g)
-                targs (mapv #(typexpr cx %) ifs)]
+                targs (mapv #(var-typexpr cx %) ifs)]
             (e/generic!)
             (cond
               (some #(not (t/valid? %)) targs) (invalid f)
               (> (count targs) (count tps))
               (do (err! f :WrongTypeArgCount "got %d type arguments but want %d" (count targs) (count tps)) (invalid f))
-              (= (count targs) (count tps)) (assoc (instantiate-fn g targs false) :form f :line (fline f))
+              (= (count targs) (count tps))
+              (do (verify-version! cx f 18 "function instantiation") (assoc (instantiate-fn g targs false) :form f :line (fline f)))
               :else (assoc g :ptargs targs :form f :line (fline f))))
           (= :typexpr (:mode g))
           (do (err! f :NotAGenericType "%s is not a generic type" (expr-str xf)) (invalid f))
@@ -1557,6 +1614,9 @@
     "go/star" (indirect cx f)
     "go/type-guard" (do (err! f :BadTypeKeyword "invalid syntax tree: use of .(type) outside type switch") (invalid f))
     "go/define" (do (err! f :InvalidSyntaxTree "invalid syntax tree: := outside a declaration") (invalid f))
+    "go/tilde" (do (expr cx (second f))
+                   (err! f :UndefinedOp "cannot use ~ outside of interface or type constraint (use ^ for bitwise complement)")
+                   (invalid f))
     "go/literal" (do (err! f :InvalidConstVal "malformed constant: %s" (nth f 2)) (invalid f))))
 
 ;;; The expression dispatch
