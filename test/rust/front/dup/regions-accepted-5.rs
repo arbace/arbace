@@ -207,4 +207,20 @@ mod opaque_dropped {
     fn o1() -> usize { let v = vec![String::from("a")]; let mut p = pipe(&v).peekable(); let n = p.peek().map_or(0, |s| s.len()); n + p.count() }
     fn o2(v: &[String]) -> Vec<&str> { let mut a = Some(Box::new(pipe(v))); let b = pipe(v).chain(a.take().unwrap()); b.fuse().collect() }
 }
+// a generic associated type's own arguments in a bound, `Parse<Out<'s> = Vec<&'s str>>` (the four modules after it are adb464's)
+mod gat {
+    pub trait Parse { type Out<'s>; fn parse<'s>(&self, s: &'s str) -> Self::Out<'s>; }
+    pub fn count<P>(p: &P) -> usize where P: for<'s> Parse<Out<'s> = Vec<&'s str>> { p.parse("a b").len() }
+    trait Fam { type Of<T>: Clone; fn mk<T: Clone>(t: T) -> Self::Of<T>; }
+    fn two<F: Fam<Of<u8> = Vec<u8>> + Fam<Of<u16> = Option<u16>>>() -> usize { F::mk(1u8).len() + F::mk(2u16).map_or(0, |x| x as usize) }
+    trait Len { type It<'a>: Iterator where Self: 'a; fn it<'a>(&'a self) -> Self::It<'a>; }
+    fn n<L: for<'x> Len<It<'x> = std::slice::Iter<'x, u8>>>(l: &L) -> u8 { let mut s = 0; for x in l.it() { s += *x; } l.it().as_slice().len() as u8 + s }
+    struct W; impl Parse for W { type Out<'s> = Vec<&'s str>; fn parse<'s>(&self, s: &'s str) -> Vec<&'s str> { s.split(' ').collect() } }
+    struct V(Vec<u8>); impl Len for V { type It<'a> = std::slice::Iter<'a, u8>; fn it<'a>(&'a self) -> Self::It<'a> { self.0.iter() } }
+    fn m() { count(&W); n(&V(vec![1])); }
+}
+mod s036 { pub trait Parse { type Out<'s>; fn parse<'s>(&self, s: &'s str) -> Self::Out<'s>; } pub struct Word; impl Parse for Word { type Out<'s> = Vec<&'s str>; fn parse<'s>(&self, s: &'s str) -> Vec<&'s str> { s.split_whitespace().collect() } } pub fn count<P>(p: &P) -> usize where P: for<'s> Parse<Out<'s> = Vec<&'s str>> { let owned = String::from("a b"); p.parse(&owned).len() } pub fn f() -> usize { count(&Word) } }
+mod t01 { pub trait L { type I<'a> where Self: 'a; fn get<'a>(&'a self) -> Self::I<'a>; } pub struct S(u32); impl L for S { type I<'a> = &'a u32; fn get<'a>(&'a self) -> &'a u32 { &self.0 } } pub fn g<T>(t: &T) -> u32 where T: for<'x> L<I<'x> = &'x u32> { *t.get() } pub fn f() -> u32 { g(&S(1)) } }
+mod t02 { pub trait L { type I<'a>; fn get<'a>(&self, x: &'a u32) -> Self::I<'a>; } pub struct S; impl L for S { type I<'a> = Option<&'a u32>; fn get<'a>(&self, x: &'a u32) -> Option<&'a u32> { Some(x) } } pub fn g<T: for<'x> L<I<'x> = Option<&'x u32>>>(t: T) -> u32 { let v = 3; t.get(&v).copied().unwrap_or(0) } pub fn f() -> u32 { g(S) } }
+mod t08 { pub trait K { type V<'a> where Self: 'a; fn view<'a>(&'a self) -> Self::V<'a>; } pub struct S(Vec<u32>); impl K for S { type V<'a> = std::slice::Iter<'a, u32>; fn view<'a>(&'a self) -> Self::V<'a> { self.0.iter() } } pub fn total<T>(t: &T) -> u32 where T: for<'a> K<V<'a> = std::slice::Iter<'a, u32>> { t.view().sum() } pub fn f() -> u32 { total(&S(vec![1, 2])) } }
 fn main() {}
