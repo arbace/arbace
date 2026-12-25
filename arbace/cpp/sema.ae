@@ -78,6 +78,8 @@
   must capture (capture-field)."
   nil)
 
+;; cpp-static-init-1225: whether a static member's initializer is evaluated where it stands, static-init-here!; :requires in a requires-expression
+(def ^:dynamic *static-here* false)
 (def ^:dynamic *in-requirement*
   "cpp-diff-1223, the code generator: true in a requirement's expression, and in a decltype's operand (fault-classes-1223), where an
   ill-formed expression is a value the program sees, not only an error; judging?."
@@ -5229,6 +5231,14 @@
                 (assoc :kind (if (= :class (:kind scope)) "CXXMethodDecl" "FunctionDecl"))
                 (dissoc :init :_args :_ctad :_vla :constexpr :tls :_constinit :mutable :hasInClassInitializer))))))))
 
+(declare static-init-here!)
+(defn- class-extent!
+  "Where the definition `n` of the class `id`, no function's, begins and ends, abi/*point*'s."
+  [id n]
+  (when (and (:_b n)
+             ;; (by its scopes: a closure at namespace scope has no function in its path)
+             (not (loop [s (or (:outer (abi/cls-peek id)) (:parent (:scope (abi/cls-peek id))))] (and s (or (#{:fn :block} (:kind s)) (recur (:parent s)))))))
+    (abi/update-cls! id assoc :begun-at (long (:_b n)) :done-at (reduce max (long (:_b n)) (keep :_b (tree-seq map? :inner (last (filter map? (:inner n)))))))))
 (defn- declare-var!
   [scope n storage]
   (link-refusals! n :var)
@@ -5483,6 +5493,7 @@
         (enter! home (:name n) {:e :var :id id :pos (:pos v)})
         (when (:cls home) (abi/update-cls! (:cls home) update :statics (fnil conj []) id))
         (swap! *order* conj [:var id])
+        (when (and (:cls home) (empty? q) init) (static-init-here! id home))
         ;; (cpp-sema-inst, the checker: [temp.inst]/3 with [dcl.type.auto.deduct]/1 (a variable's placeholder deduced from its
         ;; initializer, part of its declaration's type): a static data
         ;; member of a main file's class template's specialization declared with a placeholder type is declared with the class,
@@ -6116,6 +6127,8 @@
     (when (:completeDefinition n)
       (when nm (.put ^java.util.HashMap (:names cs) nm [{:e :type :ty t :pos -1}])) ; the injected-class-name
       (when (and (:_b n) (or (checking?) (not (header-node? n)))) (abi/update-cls! id assoc :cx-def-b (long (:_b n))))
+      ;; (cpp-static-init-1225: known from its start, for an initializer within it, static-init-here!)
+      (when-not (checking?) (class-extent! id n))
       (abi/update-cls! id assoc :complete true :defining true
                        :bases (vec (for [[bi bs] (map-indexed vector (:bases n))
                                          ;; (cpp-s4: a pack expansion among the bases, [temp.variadic]/5's base-specifier-list:
@@ -6452,7 +6465,7 @@
                                                                      ;; (another type's takes no less, but its class is no POD for the layout, abi's pod-for-layout?)
                                                                      (assoc (if (abi/class? (abi/unq ft)) :nua :nua-scalar) true)))
                           (if (:name k)
-                            (enter! cs (:name k) {:e :field :cls id :i i :pos -1})
+                            (enter! cs (:name k) {:e :field :cls id :i i :pos (if (checking?) -1 (long (or (:_b k) -1)))}) ; (its place: class-lookup's)
                             ;; an anonymous union or struct member: its members named in the class ([class.union.anon])
                             (when (and (not bits) (abi/class? ft))
                               (doseq [[mn es] (.entrySet ^java.util.HashMap (:names (:scope (abi/cls-of ft))))
@@ -6639,10 +6652,7 @@
              (throw e)))
       ;; (cpp-late-init-1224: where the definition ends, its last member's last position; a local class's is within its function's body)
       ;; (cpp-checker-road-1224: the checker too, for the point of a static_assert at namespace scope)
-      (when (and (:_b n)
-                 ;; (by its scopes: a closure at namespace scope has no function in its path)
-                 (not (loop [s (or (:outer (abi/cls-peek id)) (:parent (:scope (abi/cls-peek id))))] (and s (or (#{:fn :block} (:kind s)) (recur (:parent s)))))))
-        (abi/update-cls! id assoc :begun-at (long (:_b n)) :done-at (reduce max (long (:_b n)) (keep :_b (tree-seq map? :inner (last (filter map? (:inner n))))))))
+      (class-extent! id n)
       ;; (cpp-sema-rest, the checker: [class.mem.general]/7, a member function's noexcept-specifier is a complete-class context, its
       ;; operand's names looked up once the class is complete -- the class's own members among them -- and, the class no
       ;; template, its sure error the program's then, used or not: cpp0x/noexcept54.C's `noexcept(noexcept(swap(get(), get())))`
@@ -8442,15 +8452,37 @@
       (and (not (:v (:ty v)))
            (or (:constexpr v) (:cg-constexpr v) (abi/ref? (:ty v)) (abi/integral? (abi/unq (:ty v))) (abi/enum? (abi/unq (:ty v)))))))
 
-(defn- init-point
+(defn init-point
   "cpp-late-init-1224, the code generator: the point of evaluation of the initializer of the variable `v`, not a block's, written in the scope
-  `sc`: its own place; a template's, none."
+  `sc`: its own place; a template's, none, but the asking static member's own place where one is evaluated there (*static-here*)."
   [v sc]
   (let [init (:init v)]
-    (when-not (or (checking?) (not (map? init)) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
+    (if (or (checking?) (not (map? init)) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
                   ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
                   (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
+      (when *static-here* abi/*point*)
       (:_b init))))
+
+(defn- literal-init?
+  "Whether the initializer `n` names nothing: literals and operators alone."
+  [n]
+  (every? #(re-find #"Literal|Operator$|^ParenExpr$|^ImplicitCastExpr$|^ConstantExpr$|^InitListExpr$" (str (:kind %))) (filter :kind (tree-seq map? #(filter map? (:inner %)) n))))
+
+(declare global-init const-int var-const-int has-auto? constexpr-refusal)
+(defn- static-init-here!
+  "cpp-static-init-1225: the static member `id`, declared in the class of the scope `home` with an initializer: evaluated where it stands, the class as it is
+  there, no complete-class context ([class.mem.general]/7), and kept: `static constexpr int x = D<A>::v; int m;`, where D asks whether A has m, had been
+  answered with m. A class template's instance's, only one of placeholder type, whose declaration's type needs it ([temp.inst]/3): the others are
+  instantiated when used. One that cannot be evaluated here is left to its later place, whose errors are the program's."
+  [id home]
+  (let [v (var* id) init (:init v)
+        inst? (loop [s home] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s)))))]
+    (when (and (map? init) (not (literal-init? init)) (if inst? (has-auto? (:ty v)) (not (some-> (:cls home) abi/cls-peek :tmpl))))
+      (if (checking?)
+        (when (and (map? (:ty v)) (not (has-auto? (:ty v))) (:c (:ty v)) (or (abi/integral? (abi/unq (:ty v))) (abi/enum? (abi/unq (:ty v)))))
+          (try (binding [*on-refusal* nil *static-here* true] (var-const-int id)) (catch arbace.lang.ExceptionInfo _ nil)))
+        (try (let [i (binding [*static-here* true] (global-init id))] (when-not (and (:constexpr v) (constexpr-refusal (var* id) i)) (upd-var! id assoc :ginit i)))
+             (catch arbace.lang.ExceptionInfo _ nil))))))
 
 (defn- var-const-int
   "A const integral variable's value, its initializer's constant (const-int in its definition's scope), kept on the variable
@@ -9627,7 +9659,10 @@
                                                ;; (cpp-diff-5-1224, the code generator: a constexpr pointer or floating variable of namespace or class scope)
                                                (and (:cg-constexpr v) *ce-manifest* (not *ce-gaddr*) (not (checking?)))))
                      ;; (its initializer manifestly constant-evaluated: the variable is usable in constant expressions, CP378 (a))
-                     (ce-wrap (:ty v) (let [ix (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))]
+                     (ce-wrap (:ty v) (let [ix (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))
+                                                       ;; (cpp-static-init-1225: at the variable's own place, as var-const-int)
+                                                       abi/*point* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) abi/*point*
+                                                                       (init-point v (or (:def-scope v) (:scope v))))]
                                               (let [sc (or (:def-scope v) *root*)] (converted-init sc (:ty v) (:init-style v) (rv (analyze {:scope sc} init)))))]
                                         ;; (cpp-small, H: a const variable, not constexpr, whose initializer is surely not constant:
                                         ;; the value not usable, at the read, [expr.const]/4 and /5.9, as g++ places it, not at the
@@ -17584,11 +17619,19 @@
 (defn- incomplete-type? "Whether `t` is a class declared and not defined yet, or an array of unknown bound." [t]
   (let [t (abi/unq t)] (boolean (or (and (abi/arr? t) (nil? (:n t)) (not (:vla t))) (cx-incomplete-cls t)))))
 
+(defn- defined-here?
+  "cpp-static-init-1225: whether the class `cid` is being defined at the place evaluated: at hand, or by its position."
+  [cid]
+  (let [c (abi/cls-peek cid)] (boolean (or (and *static-here* (:defining c)) (abi/being-defined? c)))))
+
 (defn sized
   "cpp-atom-memo-1224, the code generator: the type `t` a sizeof or alignof (`what`) asks about, [expr.sizeof]/1, [expr.alignof]/1: an
   incomplete class's is ill-formed, a substitution's failure. It had answered 1, as `sizeof(T) > 0` does of a class never defined."
   [t what]
-  (when (and (not (checking?)) (map? t) (incomplete-type? (loop [t t] (if (and (abi/arr? t) (or (:n t) (= "alignof" what))) (recur (:of t)) t))))
+  (when (and (or *static-here* (not (checking?))) (map? t)
+             (let [u (loop [t t] (if (and (abi/arr? t) (or (:n t) (= "alignof" what))) (recur (:of t)) t))]
+               ;; (cpp-static-init-1225: a class being defined at the point too, in its static member's initializer)
+               (or (incomplete-type? u) (and (abi/class? (abi/unq u)) (defined-here? (:id (abi/unq u)))))))
     (fail :incomplete "invalid application of " what " to an incomplete type"))
   ;; (cpp-requires-1224: GNU's sizeof of void or of a function type is 1 in a program, no answer to whether it is well-formed)
   (when (and *in-requirement* (not (checking?)) (map? t) (or (abi/void? (abi/unq t)) (and (= "sizeof" what) (abi/fn? (abi/unq t)))))
@@ -18529,6 +18572,11 @@
     ;; partial specialization had been dropped as surely ill-formed, or its operand reported when a macro wrote it)
     (when (and (not cid) (checking?) (dt-dependent? (abi/non-ref (:ty obj)))) (fail :member "member of an operand of a dependent type"))
     (when-not cid (fail :member "member of a non-class"))
+    ;; (cpp-static-init-1225: [expr.ref]/4, the object's class complete: asked in its own static member's initializer whether it
+    ;; has m, by a template's substitution, no, m declared before or after; in a requires-expression g++ and clang++ see the one before)
+    (when (and (true? *static-here*) (defined-here? cid)
+               (not (loop [s (:scope ctx)] (and s (or (= cid (:cls s)) (recur (:parent s)))))))
+      (fail :incomplete "invalid use of incomplete type '" (:name (abi/cls cid)) "'"))
     ;; (cpp-read-tail3: o._ of a class with name-independent members _, cx-name-independent-ambiguous!)
     (cx-name-independent-ambiguous! (or qcid cid) nm)
     (if capf
@@ -22868,7 +22916,7 @@
                                                                                           (re-find #"^codegen: a scope of a non-class" (str (ex-message e)))))
                                                                    false (throw e))))
                                         "NestedRequirement" (constraint-satisfied? (:scope c) (first (:inner r)))
-                                        (let [x (binding [*cx-requirement* (checking?) *in-requirement* true *asker* c *on-refusal* (asked-refusal *on-refusal*)] (analyze c (first (:inner r))))
+                                        (let [x (binding [*cx-requirement* (checking?) *in-requirement* true *asker* c *on-refusal* (asked-refusal *on-refusal*) *static-here* (when *static-here* :requires)] (analyze c (first (:inner r))))
                                               ;; (cpp-implicit-copies-2-1224: a class prvalue is a temporary, destroyed at the expression's
                                               ;; end, [class.temporary]/4: `T(t);` of a private ~T is no valid expression)
                                               _ (when (and (map? x) (= :pr (:cat x))) (binding [*in-requirement* true] (asked-dtor! c (:ty x))))]
