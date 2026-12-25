@@ -6207,4 +6207,5 @@ programs refused that no library package showed.
 **Held by** `test/goi/errors/constraints.ae` and `incomplete.ae` (their messages gc's, `bin/goi test --gc`) and
 `test/goi/run/go/t/typesets.ae`, the right programs, its output gc's. No right program lost: 20 packages of Go's library
 (runtime, reflect, net/http, go/types, crypto/tls and others) check without an error; test/goi/run's rows are as the parent's on
-stage 0, repl.ae's 135 checks pass. The 695 programs are not in git: Go's are the pinned tree's.
+stage 0, repl.ae's 135 checks pass. Of Go's test/, 687 right programs (typeparam/, chan/, interface/, ken/, the directory itself, a quarter of
+fixedbugs/) give no error, and the errors of 518 errorcheck files are the parent's, line for line. The 695 programs are not in git: Go's are the pinned tree's.
