@@ -36933,6 +36933,9 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   with it. Rows: `auto-parenthesized.cpp`, `auto-direct.cpp`.
 - **A thread_local constexpr variable is judged as another** (cpp-deleted-move-1224), [dcl.constexpr]/6, at block, namespace and class scope: it had been left out of the check, and its
   initializer ran in silence. The address of a thread's object is no constant, [expr.const]/13. Rows: `thread-constexpr-*.cpp`, `thread-address-constexpr.cpp`, `thread-constinit.cpp`.
+- **An address in a constexpr variable's value** (cpp-part-address-1225), [expr.const]/13: one of an automatic or a thread's object, of a part of it, or held by a member, an element or through a
+  constructor, refuses the variable; compared or subtracted within the evaluation it is right. Rows: `constexpr-address*.cpp`. The declarators of one `auto` declaration deduce one type,
+  [dcl.spec.auto.general]/9: `auto a(1), b(2.5);` is refused, in a template's specialization too, as clang++ does (g++ takes a dependent one). Rows: `auto-two-types.cpp`, `auto-several.cpp`.
 - **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
   where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
   read 0. Names in a closure written there, in a default member initializer and in a block's static's initializer count; those in a specialization's body do not, its statics then follow, as in

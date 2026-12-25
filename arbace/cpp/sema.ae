@@ -8311,6 +8311,7 @@
 ;; (cpp-rt-own2: an atom while ce-object evaluates a namespace-scope object's initializer, which may then take the address of an
 ;; object of static storage duration, [expr.const]/13's address constant: ce-global-addr; it holds true once one was taken)
 (def ^:dynamic *ce-gaddr* nil)
+(def ^:dynamic *ce-refusing* false) ; constexpr-refusal's evaluation (cpp-part-address-1225)
 
 (def ^:dynamic *vci-active*
   "cpp-indep: the variables whose initializers var-const-int is evaluating, nested."
@@ -9156,7 +9157,11 @@
                               ;; had never called ~D(), which prints)
                               (if (checking?) (ce-eval e {}) (ce-full-expr (ce-eval e {}))))]
           (when top (ce-heap-end! v))
-          (if (or (ce-ptr? v) (map? v)) (not-constant (if (ce-ptr? v) "a pointer's value" "an object's value")) (if w v (narrow-out v))))))
+          (if (or (ce-ptr? v) (map? v))
+            (if (and *ce-refusing* top) ; (constexpr-refusal looks into it: cpp-part-address-1225)
+              (throw (ex-info "not a constant: an address" {:codegen/not-constant true ::value v}))
+              (not-constant (if (ce-ptr? v) "a pointer's value" "an object's value")))
+            (if w v (narrow-out v))))))
   ([e env]
    ;; (cpp-ce3: the checker's budget above -fconstexpr-loop-limit's iterations of a loop of a few steps, so that its error comes first)
    (when (> (long (swap! *ce-steps* inc)) (if (checking?) 3000000 1000000)) (not-constant "too many steps"))
@@ -9835,6 +9840,10 @@
                        (let [v (var* (:id a))] (and v (not (abi/ref? (:ty v))) (abi/arr? (abi/unq (:ty v))) (#{:global :member-static} (:storage v)))))
                   (let [n (long (or (:n (abi/unq (:ty (var* (:id a))))) 0))]
                     {::base (assoc (ce-unknown-loc [:var (:id a)]) ::uvar (:id a) ::arr-n n) ::i 0 ::n n})
+                  ;; (cpp-part-address-1225: an automatic or a thread's array of known bound, marked as ce-lv's, for constexpr-refusal alone)
+                  (and *ce-refusing* (= :var (:op a)) (not (contains? env (:id a)))
+                       (let [v (var* (:id a))] (and v (:n (abi/unq (:ty v))) (or (:tls v) (#{:local :param} (:storage v))))))
+                  {::base (ce-lv a env) ::i 0 ::n (long (:n (abi/unq (:ty (var* (:id a))))))}
                   ;; (h-cpp-consteval: an array subobject, a member's, an element's: its location)
                   (#{:field :deref :base-lv :reinterpret-lv} (:op a))
                   (let [l (ce-lv a env) n (:n (abi/unq (abi/non-ref (:ty a))))]
@@ -10553,7 +10562,8 @@
 
                ;; (cpp-rt-own3: an object of a variable outside the evaluation, its lvalue alone, *ce-unknown*'s)
                (and (not (checking?)) (not (abi/ref? (:ty v))) (#{:local :param :global :static-local :member-static} (:storage v)))
-               (ce-unknown-loc [:var (:id e)])
+               ;; (cpp-part-address-1225: an automatic or a thread's object marked, for constexpr-refusal's permitted results)
+               (cond-> (ce-unknown-loc [:var (:id e)]) (or (:tls v) (#{:local :param} (:storage v))) (assoc ::lvar (:id e)))
                :else (not-constant "a variable's object"))))
     :deref (let [p (ce-eval (:e e) env)]
              (cond (ce-loc? p) (ce-res p)
@@ -11254,6 +11264,8 @@
          (cond (abi/floating? t) {:op :float :v (double v) :ty t :cat :pr}
                (wide-value? v) {:op :int :v (wide-literal v) :ty t :cat :pr}
                (not (number? v)) nil ; (a pointer into an object: no literal)
+               ;; (cpp-part-address-1225: `false ? &x : nullptr`, had been "store ptr 0", no LLVM IR)
+               (and (abi/ptr? t) (not (checking?))) (when (zero? (long v)) {:op :null :ty t :cat :pr})
                :else {:op :int :v (long v) :ty t :cat :pr}))
        (catch arbace.lang.ExceptionInfo x (when-not (:codegen/not-constant (ex-data x)) (when-not (:codegen/refused (ex-data x)) (throw x))) nil))))
 
@@ -11262,7 +11274,7 @@
   expression ([dcl.constexpr]/6): the evaluation met a throw-expression or another operation of [expr.const]/5's
   (surely-not-constant); nil when it did not, or the evaluator does not do it."
   [v i]
-  (try (binding [*ce-manifest* true *ce-steps* (atom 0) *ce-wide* true]
+  (try (binding [*ce-manifest* true *ce-steps* (atom 0) *ce-wide* true *ce-refusing* true *ce-unknown* (atom {})]
          ;; (a run-time variable's value, [expr.const]/5.9)
          (when-let [w (when (= :expr (:i i))
                         (loop [e (:e i)] (cond (and (= :load (:op e)) (= :var (:op (:e e)))) (var* (:id (:e e)))
@@ -11272,11 +11284,16 @@
          ;; (cpp-static-assert-1224: a type surely not literal, [dcl.constexpr]/6; the address of an automatic or a thread's object no permitted
          ;; result, [expr.const]/13)
          (when-let [m (when-not (abi/ref? (:ty v)) (cx-non-literal (:ty v)))] (surely-not-constant i m))
-         (let [auto (fn [x] (when (and (= :var (:op x)) (not (abi/ref? (:ty (var* (:id x))))) (or (:tls (var* (:id x))) (#{:local :param} (:storage (var* (:id x)))))) (var* (:id x))))]
+         (let [auto (fn [x] (when (and (= :var (:op x)) (not (abi/ref? (:ty (var* (:id x))))) (or (:tls (var* (:id x))) (#{:local :param} (:storage (var* (:id x)))))) (var* (:id x))))
+               bad (fn [w] (surely-not-constant i "'" (:name w) (if (:tls w) "' is a thread-local variable, its address no constant" "' is an automatic variable, its address no constant")))]
            (when-let [w (cond (abi/ref? (:ty v)) (when (= :bind (:i i)) (auto (:e i)))
                               (abi/ptr? (abi/unq (:ty v))) (loop [e (:e i)] (cond (= :addr (:op e)) (auto (:e e)) (= :decay (:op e)) (auto (:e e)) (= :cast (:op e)) (recur (:e e)))))]
-             (surely-not-constant i "'" (:name w) (if (:tls w) "' is a thread-local variable, its address no constant" "' is an automatic variable, its address no constant"))))
-         (if (and (= :expr (:i i)) (abi/scalar? (abi/unq (:ty v)))) (ce-eval (:e i)) (ce-init (:ty v) i {}))
+             (bad w))
+           ;; (cpp-part-address-1225: and such an address anywhere in the value, a part's or a member's: `&q.a`, `H h{&t}`)
+           (let [r (if (and (= :expr (:i i)) (abi/scalar? (abi/unq (:ty v))))
+                     (try (ce-eval (:e i)) (catch arbace.lang.ExceptionInfo x (or (::value (ex-data x)) (throw x))))
+                     (ce-init (:ty v) i {}))]
+             (when-let [w (some ::lvar (filter map? (tree-seq coll? #(if (map? %) (vals %) (seq %)) r)))] (bad (var* w)))))
          nil)
        (catch arbace.lang.ExceptionInfo x
          (when (System/getenv "CPP_CX_PROBE") (binding [*out* *err*] (println "CXP" (:name v) (ex-message x))))
@@ -24833,7 +24850,8 @@
         ;; 'auto': 'int' and then 'double'", cpp0x/auto3.C's `auto i = 42, j = 42.0;` -- `auto`, `auto&` and `auto*` declarators, the
         ;; type the placeholder stands for compared)
         _ (when-let [[m n] (let [n (if (get-in n [:range :begin :offset]) n (or (:cx-decl (var* id)) n))]
-                             (when (and (checking?) (has-auto? t0) (not (has-auto? t)) (not (header-node? n))
+                             ;; (cpp-part-address-1225: the code generator's too, `auto a(1), b(2.5);`)
+                             (when (and (has-auto? t0) (not (has-auto? t)) (not (header-node? n))
                                         (get-in n [:range :begin :offset]) (string? (:name (var* id))) *cx-auto-decls*)
                                [*cx-auto-decls* n]))]
             (let [ph (fn ph [a b] (cond (and (= :auto (:k a)) (map? b)) (abi/unq b)
@@ -28400,7 +28418,7 @@ protected:
             *fatal* (when (checking?) (atom false))
             ;; (cpp-p2564: P2564's escalation judged in a unit that names consteval)
             *cx-consteval-unit* (boolean (and (checking?) (re-find #"\bconsteval\b" src)))
-            *cx-auto-decls* (when (checking?) (atom {}))
+            *cx-auto-decls* (atom {})
             *cx-odr-fns* (when (checking?) (atom #{}))
             *cx-odr-vars* (when (checking?) (atom #{}))]
     (do
