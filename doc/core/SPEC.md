@@ -5080,10 +5080,37 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   *The borrow checker without regions* (`arbace.rust.front.borrowck`, over the MIR as built): a move out of what cannot be moved from
   (E0507, E0508, E0509), a use after a move (E0382), a second assignment (E0384), a write through a `&`, a `*const` or what is not
   `mut`, a closure's captures too (E0594, E0596: `*x = 3` with `x: &i32` ran before), a reference to a packed field (E0793).
+  *The loans* (`arbace.rust.front.nll`, rust-regions-1224): each place's regions numbered afresh over the MIR of the check, as rustc renumbers them;
+  what an assignment, a borrow, a call's signature and its clauses say of them, by variance; a region is the points where a local that holds
+  it is live, and those of the regions it outlives; a loan is in scope through its region's points until its place is assigned; an access that
+  conflicts with one is E0499, E0500 to E0503, E0505, E0506, E0510, E0515, E0524, E0597, E0373, E0713 or E0716. **What is not known says nothing**: a type
+  no interface tells, a projection none of the impls gives, what a closure gives back, a lifetime written inside a body. A projection or an opaque
+  type is live by its bounds: by nothing where one is `'static`. So a loan may be found shorter
+  than rustc's, and a wrong program taken, but none longer, and no right program refused. Judged by rustc's own dump of its loans
+  (`bin/rust-front nll-check`: the record is `-Zdump-mir=nll`'s of the pinned rustc; none may be longer, the shorter ones are named in
+  `test/rust/front/nll/known.txt`; each rule left out is seen) and by `dup-check`'s regions-refused and regions-accepted.
+  *What a signature promises* (the same solve): the regions that a function's signature names, and what its clauses, its traits' and its types' implied
+  bounds say of them; one that reaches another without a promise is E0621, E0521 or rustc's "lifetime may not live long enough" (no code), a type
+  parameter that must outlive one is E0310, E0309 or E0311, and before edition 2024 a lifetime that an opaque type hides and its bounds do not name is
+  E0700. A signature that holds what is not known is not asked. A closure's own body is not asked.
+  The bounds that std's types write (`Ref<'b, T: 'b>`) are a table, `nll/std-bounds`, since std's interface does not tell them; nll-check holds it to the pinned rust-src.
+  What an impl's associated type asks (`type O = &'a X`: `X: 'a`) must come from the impl's clauses, its own, or what its header's types imply: E0309, E0310,
+  E0491, E0478 (`nll/unpromised`, `dup/assoc-outlives.rs`); a header or a value with a projection is not asked.
+  *The lifetimes' names* (rust-lifetime-names-1224, no region): one not declared or not to be named there (E0261, E0262, E0401, E0496, E0637, E0770), a binder's
+  (E0316, E0581, E0582), one left out where none is lent (E0106, E0726), a path's and an impl's (E0107, E0207, E0794), an object's (E0226 to E0228); E0195.
   What is not surely wrong is let through: an unknown or opaque type, a macro's expansion, a goal the front does not decide.
-  **Left, each taken in silence unless it says otherwise**: *all that asks regions* (E0499, E0502, E0503, E0505, E0506, E0510, E0515, E0521, E0597,
-  E0621, E0716, E0373, E0310, E0195, E0261, E0582, E0637): a program that breaks only these has the meaning its text says, but may read
-  freed memory; *inference* (E0282, E0283, E0790: a type nothing tells; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
+  **Left, each taken in silence unless it says otherwise**: *of the lifetimes, six kinds, so the check is not complete*: a loan that only a closure's result keeps, and what a
+  closure's own body asks (`dup/taken-loans.rs`: 14 functions that rustc refuses, all taken); a lifetime written inside a body (`let y: &'static i32 = x`,
+  a turbofish, a cast; the same file: 9 functions, all taken); a projection that must outlive a lifetime (`T::O: 'static`; 2),
+  or that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: Tr<'x>`), and
+  what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
+  the lifetimes in a `fn` pointer's type (2) and in a trait object's arguments (`dyn Ga<'a>` taken for `dyn Ga<'static>`; 7);
+  what only a bound says: an iterator's item by an opaque type's, or by a function that is an argument (`pipe(&v).next()`, pipe's result an
+  `impl Iterator<Item = &'a str>`, or `v.iter().map(String::as_str).next()`, returned as `Option<&'static str>`: E0515), the result of a type parameter's
+  own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 4). A coroutine's too. A program that
+  breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
+  items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside
+  `T: Tr<'static>`'s E0283 too; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*
   (E0492, E0493, E0764; E0010); E0080 is told where the constant is evaluated, not where it is unused; E0091, E0130, E0221, E0308 between two
   closures or of a literal under a reference, E0446, E0565, E0569, E0697, E0720, E0735, E0795; E0658 of `default fn`, `#[lang]`,
   `#[thread_local]`, `#[rustc_*]`; the lints that deny by default (`static_mut_refs`), an `extern` block not `unsafe`, a macro's fragment
@@ -33254,7 +33281,7 @@ arm64's `adds` of a shifted register; `W0 [X0 0 32 :zero]`, `WZR :zero`:
 | a memory operand's five parts | five names of the pattern and a definition `(ea base scale index disp)`, which cuts an address of 32-bit registers by `width`. A segment is matched by its name, with its base's cell, or by `nil` |
 | `lock add` | a row of its own with `{:mods [lock]}` and `rmw` |
 | `mul`, `div` through RDX:RAX | the cells by name, `(join RDX RAX)`; the division's error a `trap` before it |
-| `rep movs` | `while` over `let` names, the cells set after |
+| `rep movs` | `while` over `let` names, the cells set after (a name the loop makes again is no known number after it: mach-amd64-rep-known) |
 | `push`, `call`, `ret` | the stack's cell set, `st` and `ld`; `(ret (ld u64 RSP))` |
 | `movsd` | from a register `(join (hi a) (lo b))`, from memory `(wide u64 (ld u64 p))` |
 | an extended register, option and amount in one number | a `case` over `cv`: `(cv i8 x)` is a negative number for a byte's upper half, whatever reads it |
@@ -33557,7 +33584,8 @@ threads are involved: one thread's state, the threads a program makes are §44.1
   and taken back after it (a call's cost), and the address after the call is kept in the state (`:pc`).
 - **rt_sigaction**: the judge keeps the program's handler, flags, restorer and mask of each signal in a table of its own, and tells crt one handler
   for all, `mach$signal`, by rt_sigaction's struct as crt takes it (riscv64's has no restorer and its mask at 16). The old action is the program's,
-  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
+  in its instruction set's struct, its flags those Linux keeps (since 5.11, `UAPI_SA_FLAGS`: SA_RESTORER only where the instruction set defines it, not on
+  riscv64; never SA_UNSUPPORTED), as a program that asks which it has finds them (riscv-ordinary-1225: `mach-riscv64-sigflags`, control `:signal-flags-unknown`). `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
   `prlimit64` (for `RLIMIT_SIGPENDING`) are handed on besides; `rt_sigreturn` itself traps by
   name, since only a handler's return to its restorer makes it here.
 - **When**: crt calls `mach$signal` where it delivers (CS11): inside a system call, before its result. `mach$signal` keeps the signal and its
@@ -35494,6 +35522,46 @@ Built as recommended, not ruled by the user (main's five points of 2026-12-23). 
 | | decision | instead of | why |
 |---|---|---|---|
 | CRS23-A8-B24 | FPCR's rounding mode a cell where a program or a handler's frame may write it, folded to to-nearest elsewhere; MSR of any other control a trap by name | every FPCR field a cell; FPCR a cell in every program | `fesetround` writes the mode alone; a cell nothing writes would change every unit's state and every float row's text |
+
+### 47.14 The vector families (arm64-neon-1225)
+
+Built as recommended, not ruled by the user (main's list of 2026-12-25, from the 14 programs of arm64-ordinary-1225 the core refused for
+a missing row). 600 records in families, each lane by one rule, `:defs`' `v-` helpers over `q-each` (§47.12): a lane J of W bits of a
+64-bit half (`vl`), a lane's operation F of W and two lanes (`e-` for integers, `fv-` for floats with S 0 the lane and 1 its exceptions),
+and a Q form's halves (`vq`, `vq1`, `vqi`), widened (`vwide`), narrowed (`vnar`, `vnari`), pairwise (`v-pair`, `vpq`, `v-pl`) and across
+(`red` of `r2`, `r4`, `r8`). The families:
+
+- integers, every arrangement: mul, mla, mls, neg, abs, cmeq, cmgt, cmge, cmhi, cmhs, cmtst and the comparisons with 0, smax, smin,
+  umax, umin, sabd, uabd, saba, uaba; addp and the max and min pairs; addv, saddlv, uaddlv, smaxv, sminv, umaxv, uminv;
+- widened and narrowed: umull, smull, uaddl, saddl, usubl, ssubl, uabdl, sabdl and their 2 forms, umlal, smlal, umlsl, smlsl, uabal,
+  uaddw, saddw, usubw, ssubw, uaddlp, saddlp, uadalp, sadalp; xtn, addhn, subhn, shrn and their 2 forms; ushr, sshr, shl of 8- and
+  16-bit lanes, usra, ssra;
+- zip1, zip2, uzp1, uzp2, trn1, trn2 of every arrangement; ext; tbl and tbx of one register; umov, smov, ins of a general register, dup
+  of a lane; udot and sdot, by vector and by element;
+- floats of 2s, 4s and 2d: fadd, fsub, fmul, fdiv, fabd, fmax, fmin, fmaxnm, fminnm, fcmeq, fcmgt, fcmge, fmla, fmls, the pairwise
+  forms and the scalar pairs, fmaxv, fminv, fmaxnmv, fminnmv; scvtf, ucvtf, fcvtzs, fcvtzu, fcvtn, fcvtn2, fcvtl, fcvtl2; fmov's
+  immediate. Max and min take `nan2m` and `nan2nm`, nan2 without its default NaN, which two numbers never give (the scalar rows' pinned
+  corner);
+- ld1 and st1 of one register, post-indexed by the register's size (Xm the zero register, a row of its own first) or by Xm; ld1r and
+  its post-index; ldr of Q by a register (the str of X was a row), str of Q by W;
+- crc32 and crc32c of B, H, W and X, by linearity: the remainder of 64 bits is the xor of one constant a bit, each bit's own remainder
+  computed once by the bitwise rule; K bits are the top K of 64 (`crc32-of`, `crc32c-of`); fabd of S and D; fcvtns and fcvtnu.
+
+The judge (§47.3): a vector float record's read Q registers hold a float of its width in every lane, drawn as an S or D float is, and in
+a directed state lane K of the I-th read cell is the directed float (L I + K); the comparisons, greater and less of every arrangement are
+lane-edged (§47.12: equal lanes, which random ones never give); ld1, st1 and ld1r are accesses of their bytes; ext's and fmov's
+immediates are drawn. Nine controls: cmgt unsigned, umull2 of the lower halves, addv of 16b's lower half, smov zero-extended, udot of
+signed bytes, tbx zeroing out of the table, fmaxnm as fmax, crc32cx by crc32's polynomial, ld1r of 4s into the lower half: each differs
+from the processor. Measured 2026-12-25 on this host (the whole step, `bin/core-kernel asm-arm64-meaning`, 1 4 1): 1,515 records, 6,731
+instructions, 26,924 states, 707 alignment faults, none differing, every corner met but the 36 pinned before, 114 controls ok; 25 min 50
+s and 5.4 GiB at most (the step's `:mem-gib` 6 since). The first run of the new records found sabdl's widened lanes wrong: the
+difference of the lanes zero-extended, not of their values (65 states of 6 records, the processor and a64i alike); `e-sabd` takes
+both with their sign since.
+
+Not built, named: the lists of two, three and four registers (ld1 and st1 of two to four, ld2 to ld4 and st2 to st4, tbl and tbx of
+two to four): the decoder's table has no class of them (`QQ`, `DD` and their kin nil); frsqrte and frecpe (the estimates' tables),
+frsqrts and frecps (their one rounding of a step that halves); sha256h, sha256h2, sha256su0, sha256su1 (their rounds, more than a few
+lines); the half-precision and rounding forms (fcvtn of 4h, rshrn, raddhn, srshr).
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
