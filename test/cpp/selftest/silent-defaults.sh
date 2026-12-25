@@ -72,6 +72,8 @@
 # cpp-override-ref-1225: override-ref and -none (g++'s alone), which virtual function one with a ref-qualifier overrides.
 # cpp-assign-value-1225: assign-by-value, `X &operator=(X)` is a copy assignment, the copies counted, and which copy of a member a defaulted one calls;
 # conv-virtual, a conversion function that overrides; conv-memptr, its pointer to member; abstract-bases, __is_abstract by the final overriders of every base.
+# cpp-owed-4-1225: throw-in-operand, an operand that throws before it has its value; and in every row's gen.ll each phi's entries are the blocks that branch
+# to its own (phis_wrong), as LLVM asks of the text: our lowering copies on the edges, so an entry too many was not seen in the output.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
@@ -89,6 +91,19 @@ for h in c++/15.2.0/compare stdio.h; do
   rm "$p"; mv "$t/kept" "$p"
 done
 rm -rf "$t/planted"
+# the first phi of the .ll $1 whose entries' blocks are not the ones that branch to its own, as LLVM's verifier asks; nothing where each is right
+phis_wrong() {
+  awk '/^define/ { split("", e); split("", p); np = 0 }
+    /^[-$._a-zA-Z0-9]+:/ { b = $1; sub(/:.*/, "", b); next }
+    / = phi / { x = $0; while (match(x, /, %[-$._a-zA-Z0-9]+ \]/)) { np++; at[np] = b; from[np] = substr(x, RSTART + 3, RLENGTH - 5); line[np] = $0; x = substr(x, RSTART + RLENGTH) }; h[b] = $0; next }
+    { x = $0; while (match(x, /label %[-$._a-zA-Z0-9]+/)) { e[substr(x, RSTART + 7, RLENGTH - 7), b] = 1; x = substr(x, RSTART + RLENGTH) } }
+    /^}/ { for (i = 1; i <= np; i++) { p[at[i], from[i]] = 1; if (!((at[i], from[i]) in e)) { print line[i]; exit } }
+      for (k in e) { split(k, q, SUBSEP); if (q[1] in h && !((q[1], q[2]) in p)) { print h[q[1]] " lacks %" q[2]; exit } }; split("", h) }' "$1"
+}
+# its controls: an entry of no predecessor, a predecessor without its entry, neither
+phi_control() { printf 'define i32 @f(i1 %%c) {\nentry:\n  br i1 %%c, label %%a, label %%b\n\na:\n  br label %%e\n\nb:\n  %s\n\ne:\n  %%r = phi i32 [ 1, %%a ]%s\n  ret i32 %%r\n}\n' "$1" "$2" > "$t/phi.ll"; phis_wrong "$t/phi.ll"; }
+if [ -n "$(phi_control unreachable ', [ 2, %b ]')" ] && [ -n "$(phi_control 'br label %e' '')" ] && [ -z "$(phi_control 'br label %e' ', [ 2, %b ]')" ] && [ -z "$(phi_control unreachable '')" ]
+then ok "the control: a phi's entries are its predecessors"; else bad "the control: a phi's wrong entries are not found"; fi
 names=${SILENT_ONLY:-$(cd "$d" && ls *.cpp | sed 's/\.cpp$//')}
 for n in $names; do
   w=$t/$n; mkdir -p "$w"
@@ -100,6 +115,7 @@ for n in $names; do
     else bad "$n: not refused as $(cat "$d/$n.refused") (gen exits $gst)"; fi
     continue
   fi
+  r=$([ ! -f "$w/gen/gen.ll" ] || phis_wrong "$w/gen/gen.ll"); [ -z "$r" ] || { bad "$n: a phi whose entries are not its predecessors:$r"; continue; }
   # NAME.sig: the program's definitions but main's, as clang++ -O0 -S -emit-llvm writes them (the queue's), their names, linkage
   # words, parameter names and attribute groups dropped: the psABI's calling convention of each
   if [ -f "$d/$n.sig" ]; then
