@@ -333,6 +333,37 @@
       (binding [e/*next* (let [t (get ts (inc i))] (if (integer? t) t e/*next*))]
         (print-one (nth xs i))))))
 
+(defn- composite-lit-like?
+  "go/printer's isCompositeLitLike: a composite literal, or & of one."
+  [x]
+  (and (seq? x)
+       (or (= "lit" (op x))
+           (and (= "addr" (op x)) (seq? (second x)) (= "lit" (op (second x)))))))
+
+(defn- indent-list?
+  "go/printer's indentList (go/printer/nodes.go of the pinned toolchain, /root/tamago-go/src/go/printer/nodes.go, used by
+  stmt's *ast.ReturnStmt case): whether a return's results are indented wholesale. At least two, spanning lines, and an
+  element starting on a later line than the one before it ended, or more than one element of many lines that is not a
+  composite literal. The lines are the ones the results take as printed here (e/dry-run): the source's in mode :lines,
+  in gofmt's layout the printed text's own, which gofmt then reads (go-print-lines-1225). print! prints the results,
+  calling (each thunk) for each, the thunk printing the element."
+  [print! xs]
+  (and (>= (count xs) 2)
+       (let [spans (e/dry-run (fn []
+                                (let [acc (volatile! [])]
+                                  (print! (fn [thunk] (let [b (e/line)] (thunk) (vswap! acc conj [b (e/line)]))))
+                                  @acc)))
+             b (long (first (first spans)))
+             end (long (second (peek spans)))]
+         (and (< b end)
+              (loop [[[xb xe] & more] spans [x & xs] (seq xs) line b n 0]
+                (if (nil? xb)
+                  (> n 1)
+                  (let [xb (long xb) xe (long xe)]
+                    (if (< line xb)
+                      true
+                      (recur more xs xe (if (and (< xb xe) (not (composite-lit-like? x))) (inc n) n))))))))))
+
 ;; ---------------------------------------------------------------------------------------
 ;; Names and literals
 
@@ -709,7 +740,9 @@
               (field-body g struct? sep))))
         (e/pop-open!)
         (if (e/lines?)
-          (when-not (e/close-break! nil true true indent) (sp))
+          ;; the type records no closing line: its brace takes the next line when the token after it is there or later
+          ;; (go-print-lines-1225: `}{x, 2}` of a struct literal's type, room? 1 put the brace after the last field)
+          (if (e/room? 0) (e/nl indent) (sp))
           (e/nl indent true))
         (when (e/full?) (sp))
         (ptok "}" (fp f :rbrace))))))
@@ -1476,7 +1509,15 @@
       "return" (do (ptok "return" (fp f :return))
                    (when (seq (rest f))
                      (sp)
-                     (comma-list f 1 (rest f) #(expr0 % 1))))
+                     (let [print! (fn [each] (comma-list f 1 (rest f) #(each (fn [] (expr0 % 1)))))]
+                       (if (and (not (e/full?)) (indent-list? print! (rest f)))
+                         ;; go/printer's stmt, *ast.ReturnStmt: p.print(indent) around the results (noIndent: the
+                         ;; continuation lines as without it); here the lines started by what the results open
+                         (let [l (e/line) ci (e/cur-indent)]
+                           (vswap! (:cur-indent e/*p*) inc)
+                           (print! #(%))
+                           (when (= l (e/line)) (vreset! (:cur-indent e/*p*) ci)))
+                         (print! #(%))))))
       "break" (do (ptok "break" (fp f :tok-pos)) (when-let [l (second f)] (sp) (ptok (label-name l) (fp f :label))))
       "continue" (do (ptok "continue" (fp f :tok-pos)) (when-let [l (second f)] (sp) (ptok (label-name l) (fp f :label))))
       "goto" (do (ptok "goto" (fp f :tok-pos)) (sp) (ptok (label-name (second f)) (fp f :label)))
