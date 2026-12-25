@@ -4531,6 +4531,12 @@ each instruction's registers as the decoder reads them (amd64) or as the checked
   and nothing else (142 images of earlier emitters unread, 45 gone); arm64's and amd64's templates' enumerations (6,529 and 1,326 functions) refuse
   the 30 and 5 they refused before. The share mutant's values are still run by a road's own judge with the rule left out (`flatrun --native-two-slots off`,
   c-diff-kept's control-native-share-unchecked, cpp-diff-kept's control-native-unchecked on arm64).
+  Its one false refusal (native-arm64-ordinary-1225): c-ordinary's events.c (`counter`'s `(void)e; (void)ev;`), vlamat.c and editdist.c (a
+  variably modified parameter's bounds, read and unused) under `--regs loop` on arm64 (regs-sample's `e` on amd64 under `block` too): a frame
+  slot's value nothing reads was loaded into the temporary all the same, and two such loads in a row are a run that loads one register from two
+  slots. No value was lost (the first load is dead), but the rule cannot tell. The emitter now emits nothing for a `place.get` of a slot whose value
+  is dead under the allocator (table-op!); regs-sample's letter `e` (`unused`, `bounds`) holds it native, and `--regs-dead-loads`, the old
+  emission, is its control, refused by the loader. regs' `control share` now takes the loader's refusal and the values with the rule off.
 - **What it does not see**: a register never stored, or stored too late, a jump past a transition's moves, a copy read after its
   variable changed. Those are still the runs' (`no-store`, `no-step`, `jump`, `alias`, `cc`). To see them the image would have to say which slot
   each register holds.

@@ -144,7 +144,9 @@ The natives of `Compiler$CFGo` (`arbace.j2g.dyncf`):
 - `setMethod(class, name, params, ret, flags, impl)`: a static method's member table entry, or for
   an instance method `Dyn`'s slot of its name and descriptor (translated code's interface calls)
   and the class's method by key, and a member table entry that calls the receiver's own method of
-  that key (virtual, as `Method.invoke`).
+  that key (virtual, as `Method.invoke`). The slot of a package-private method of a superclass of the world is not taken:
+  `privateSlots(class, key)` names such slots with their packages, and `setSlot(class, slot, impl)` gives one its method when the
+  host finds that the class or a superclass overrides it (JVMS 5.4.5; java-pkg-private-1225).
 - `addCtor`, `addField`, `addStatic`: constructors, fields with their types and modifiers (`Field.get`
   and `set` convert as the member tables' convention says), static fields (their class
   initialized first).

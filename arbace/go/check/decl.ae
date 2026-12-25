@@ -68,7 +68,12 @@
       (if (< i (count tps))
         (let [tp (nth tps i)
               b (subst (or (:bound (t/info tp)) [:interface [] nil]) m)]
-          (if-let [cause (t/satisfies-cause (nth targs i) b)]
+          (if-let [cause (or (t/satisfies-cause (nth targs i) b)
+                             ;; go/types' implements: an interface satisfies comparable since go1.20
+                             (when (and (< (long (or (:lang e/*gofile*) 27)) 20)
+                                        (let [u (t/under b)] (and (vector? u) (= :interface (nth u 0)) (:comparable (t/iface-tset u))))
+                                        (not (t/strictly-comparable? (nth targs i))))
+                               (str (t/type-str (nth targs i)) " to satisfy comparable requires go1.20 or later")))]
             (do (err! f :InvalidTypeArg "%s" cause) false)
             (recur (inc i))))
         true))))
@@ -240,12 +245,20 @@
                 (t/update-info! nt assoc :subst m :lazy-under (fn [] (subst (t/under g) m)))
                 (or (.putIfAbsent insts k nt) nt))))))))
 
+(def ^:dynamic *path* "The objects being declared (go/types' objPath)." [])
+
 (defn instance-under!
-  "Completes an instance's underlying type (lazily: its origin may be in progress)."
+  "Completes an instance's underlying type (lazily: its origin may be in progress; asked for meanwhile it is not known yet, and is
+  asked for again later: type Foo[P any] struct { b *Bar[P] }; type Bar[Q any] Foo[Q])."
   [nt]
   (let [i (t/info nt)]
     (when-let [lu (:lazy-under i)]
-      (t/update-info! nt assoc :underlying (lu) :lazy-under nil))))
+      ;; unknown while it is computed (a cycle of instances ends)
+      (t/update-info! nt assoc :lazy-under nil)
+      (let [u (try (lu) (catch Throwable x (t/update-info! nt assoc :lazy-under lu) (throw x)))]
+        (if (and (= :invalid u) (seq *path*))
+          (t/update-info! nt assoc :lazy-under lu)
+          (t/update-info! nt assoc :underlying u))))))
 
 ;;; Methods of instances
 
@@ -353,9 +366,16 @@
               (declare-pkg! x nm nf)))
           (when (and has-init (< (count inits) (count names)))
             (err! tf :WrongAssignCount "missing init expr for %s" (code/ident-name (nth names (count inits)))))
-          (when (and has-init (> (count inits) (count names)))
-            (err! tf :WrongAssignCount "extra init expr"))
-          (recur (rest specs) (inc iota) (if has-init {:tag tag :inits inits} prev)))))))
+          ;; go/types' arity: an inherited list's too, at this constant
+          (when (and (not has-init) (seq inits) (< (count inits) (count names)))
+            (err! tf :WrongAssignCount "missing init expr for %s" (code/ident-name (nth names (count inits)))))
+          (when (> (count inits) (count names))
+            (if has-init
+              (err! tf :WrongAssignCount "extra init expr %s" (code/expr-str (nth inits (count names))))
+              (let [l (code/fline (first specs))]
+                (e/error! (or l e/*line*) :WrongAssignCount
+                          (str "extra init expr at " (:name fi) ":" (or (:init-line prev) "?"))))))
+          (recur (rest specs) (inc iota) (if has-init {:tag tag :inits inits :init-line (code/fline (first specs))} (if typed-alone nil prev))))))))
 
 (defn- collect-var [f fi]
   (let [args (rest f)
@@ -399,9 +419,10 @@
             x (pkg-obj :type nm nf fi d :alias (boolean (:alias (meta nf))) :tparams-count (when tps (count tps))
                        :pkg-name (o e/*pkg* :name))]
         (vswap! d assoc :obj x)
-        ;; types2's typeDecl: type parameters from go1.18
-        (when (and tps (< (long (or (:lang fi) 27)) 18))
-          (err! nf :UnsupportedFeature "type parameter requires go1.18 or later"))
+        ;; types2's typeDecl: an alias's and a type parameter's Go
+        (if (:alias (meta nf))
+          (and (or (nil? tps) (code/verify-version! fi nf 23 "generic type alias")) (code/verify-version! fi nf 9 "type alias"))
+          (when tps (code/verify-version! fi nf 18 "type parameter")))
         ;; a defined type's named type exists at once, its underlying completed lazily (go/types'
         ;; Named), so that references to it never wait for its declaration
         (when-not (:alias (meta nf))
@@ -460,6 +481,7 @@
                         :uintptrescapes (boolean (:go/uintptrescapes (meta nf))))]
         (vswap! d assoc :obj x)
         (vswap! (:objs *ctx*) conj x)
+        (when tps (code/verify-version! fi nf 27 "generic method"))
         (cond
           qual nil
           (nil? base) (err! rf :InvalidRecv "invalid receiver type %s" (code/expr-str (or (:tag (meta rf)) rf)))
@@ -503,22 +525,40 @@
   []
   (let [ms @(:methods *ctx*)
         s (o e/*pkg* :scope)
-        base (fn [n]
-               (loop [n n seen #{}]
-                 (let [x (e/scope-get s n)]
-                   (if (and x (= :type (o x :kind)) (o x :alias) (not (contains? seen n)))
-                     (let [tf (:type-form @(o x :decl))
-                           tf (if (and (seq? tf) (= '* (first tf))) (second tf) tf)]
-                       (if (and (symbol? tf) (nil? (namespace tf))) (recur (name tf) (conj seen n)) n))
-                     n))))]
+        ptr-form? (fn [tf] (and (seq? tf) (or (= '* (first tf)) (= "go/star" (code/head-name tf)))))
+        ;; [the name the chain ends at, the pointers on the way]
+        chain (fn [n]
+                (loop [n n seen #{} ptrs 0]
+                  (let [x (e/scope-get s n)]
+                    (if (and x (= :type (o x :kind)) (o x :alias) (not (contains? seen n)))
+                      (let [tf (:type-form @(o x :decl))
+                            p (ptr-form? tf)
+                            tf (if p (second tf) tf)]
+                        (if (and (code/go-ident? tf) (not (and (symbol? tf) (namespace tf))))
+                          (recur (code/ident-name tf) (conj seen n) (if p (inc ptrs) ptrs))
+                          [n ptrs]))
+                      [n ptrs]))))
+        base (fn [n] (first (chain n)))
+        ;; a chain of two pointers names no type a method can have (func-sig!'s error)
+        ms (into {} (keep (fn [[n xs]] (let [[_ p] (chain n)
+                                             xs (filterv #(<= (+ (long p) (if (:ptr @(o % :decl)) 1 0)) 1) xs)]
+                                         (when (seq xs) [n xs]))))
+                 ms)]
+    ;; a receiver type that is an alias of a pointer type: type P = *T; func (p P) m() is a method of *T
+    (doseq [[n xs] ms :let [[_ ptrs] (chain n)] :when (pos? ptrs) x xs]
+      (oset! x :ptr-recv true))
     (vreset! (:methods *ctx*)
-             (reduce (fn [acc [n xs]] (update acc (base n) (fnil into []) xs)) {} ms))))
+             (if (every? (fn [[n _]] (= n (base n))) ms)
+               ms
+               ;; a type's methods in the order of the source, whatever names they were declared by
+               (let [at (java.util.IdentityHashMap.)]
+                 (doseq [[i x] (map-indexed vector @(:objs *ctx*))] (.put at x i))
+                 (update-vals (reduce (fn [acc [n xs]] (update acc (base n) (fnil into []) xs)) {} ms)
+                              (fn [xs] (vec (sort-by #(or (.get at %) 0) xs)))))))))
 
 ;;; objDecl (decl.go)
 
 (declare obj-decl!)
-
-(def ^:dynamic *path* "The objects being declared (go/types' objPath)." [])
 
 (defn- first-in-src
   "go/types' firstInSrc: the index of the object of path first in the source."
@@ -543,7 +583,7 @@
   "types2's isComplete: when x is being declared (on *path*), its cycle reported; true then."
   [x]
   (let [i (.indexOf ^java.util.List *path* x)]
-    (when (>= i 0) (cycle-error! (subvec *path* i)) true)))
+    (when (>= i 0) (cycle-error! (into (subvec *path* i) code/*via*)) true)))
 
 (defn- with-decl
   "Runs f with the declaration's context bound (its file, the decl for records)."
@@ -582,7 +622,7 @@
   (binding [e/*errpos* (when (:inherited @d) (o x :line))]
   (let [{:keys [file tag init iota form]} @d
         cx (assoc (file-cx file) :iota iota)
-        T (when tag (code/typexpr cx tag))
+        T (when tag (code/var-typexpr cx tag))
         ;; go/types' constDecl keeps a valid declared type whatever its initialization
         ;; (initConst: the value unknown), as the helper's :t records it (GPS30; both modes since
         ;; GPS36 (b))
@@ -626,7 +666,7 @@
 (defn- var-decl! [x d]
   (let [{:keys [file tag init form lhs multi has-init]} @d
         cx (file-cx file)
-        T (when tag (code/typexpr cx tag))
+        T (when tag (code/var-typexpr cx tag))
         objs (or lhs [x])]
     (doseq [v objs] (when T (oset! v :type T)))
     (cond
@@ -654,7 +694,11 @@
             (let [[sc tys] (code/tparam-scope cx tparams)]
               (e/generic!)
               (oset! x :tparams tys)
-              (oset! x :type (code/typexpr (assoc cx :scope sc) type-form)))
+              (let [ty (code/typexpr (assoc cx :scope sc) type-form)]
+                (oset! x :type (if (some #(= % ty) tys)
+                                 (do (err! type-form :MisplacedTypeParam "cannot use type parameter declared in alias declaration as RHS")
+                                     :invalid)
+                                 ty))))
             (let [ty (code/typexpr cx type-form)]
               (oset! x :type ty))))
       (let [nt (o x :type)
@@ -664,7 +708,10 @@
                        [cx nil])
             _ (when tps (e/generic!))
             _ (t/update-info! nt assoc :resolving true)
-            rhs (code/typexpr cx type-form)]
+            rhs (code/typexpr cx type-form)
+            rhs (if (t/tparam? rhs)
+                  (do (err! type-form :MisplacedTypeParam "cannot use a type parameter as RHS in type declaration") :invalid)
+                  rhs)]
         (t/update-info! nt assoc :underlying (if (t/named? rhs) rhs rhs) :resolving false)
         (when (t/named? rhs) (t/under nt))
         (vswap! d assoc :tree {:op :type :obj x :type nt :underlying (t/under nt) :line (o x :line)
@@ -699,6 +746,23 @@
                                 (e/error! (o m :line) :DuplicateFieldAndMethod
                                           (str "field and method with the same name " (o m :name))))))))))))))))
 
+(defn- instantiated-alias
+  "The text of the generic alias's instance that the receiver type's chain of aliases goes through, or nil."
+  [cx recv-form]
+  (let [s (o e/*pkg* :scope)
+        strip (fn [tf] (if (and (seq? tf) (or (= '* (first tf)) (= "go/star" (code/head-name tf)))) (second tf) tf))
+        alias (fn [tf] (when (and (code/go-ident? tf) (not (and (symbol? tf) (namespace tf))))
+                         (let [x (e/scope-get s (code/ident-name tf))]
+                           (when (and x (= :type (o x :kind)) (o x :alias) (o x :decl)) x))))]
+    (loop [tf (strip (or (:tag (meta recv-form)) recv-form)) n 0]
+      (when (< n 100)
+        (if-let [x (alias tf)]
+          (recur (strip (:type-form @(o x :decl))) (inc n))
+          (when (and (seq? tf) (pos? n))
+            (let [[g & targs] (if (= "inst" (code/head-name tf)) (rest tf) tf)]
+              (when (alias g)
+                (str (code/ident-name g) "[" (str/join "," (map #(t/type-str (code/typexpr cx %)) targs)) "]")))))))))
+
 (defn- func-sig!
   "A function's or method's signature (funcDecl): its type set, the body queued."
   [x d]
@@ -713,7 +777,12 @@
         [cx rtps] (if generic-recv
                     (let [ty (or (:tag (meta recv-form)) recv-form)
                           ty (if (and (seq? ty) (= '* (first ty))) (second ty) ty)
-                          rnames (vec (rest ty))
+                          ;; go/types' unpackRecv: names, else _ after the error
+                          rnames (mapv (fn [r] (if (or (symbol? r) (code/go-id? r))
+                                                 r
+                                                 (do (err! (if (code/fline r) r recv-form) :BadDecl "receiver type parameter %s must be an identifier" (code/expr-str r))
+                                                     '_)))
+                                       (rest ty))
                           [s tys] (code/tparam-scope cx rnames (vec (repeat (count rnames) nil)))]
                       ;; the bounds: the type's, its type parameters renamed to the receiver's
                       (when (= (count gtps) (count tys))
@@ -742,14 +811,42 @@
                  {:name (when (and (or (symbol? recv-form) (code/go-id? recv-form)) (:tag (meta recv-form)))
                           (code/ident-name recv-form))
                   :type rt :form recv-form}))
-        [sig ps rs body named] (code/signature cx sig-forms method)]
+        deps (:deps @d)
+        [sig ps rs body named] (code/signature cx sig-forms method)
+        ;; go/types' funcDecl: what a signature's array lengths name is no dependency of the initialization
+        _ (vswap! d assoc :deps deps)
+        _ (when generic-recv (code/verify-version! cx recv-form 18 "type instantiation"))
+        ;; go/types' collectRecv: no methods on an instantiated type or a generic alias
+        recv (if (and method (t/valid? (:type recv)))
+               (let [[b] (t/deref-type (:type recv))]
+                 (cond
+                   (and generic-recv bx (= :type (o bx :kind)) (o bx :alias))
+                   (do (when (t/valid? (o bx :type)) (err! recv-form :InvalidRecv "cannot define new methods on generic alias type %s" (o bx :name))) (assoc recv :type :invalid))
+                   (and (not generic-recv) (t/named? b) (:origin (t/info b)))
+                   (do (err! recv-form :InvalidRecv "cannot define new methods on instantiated type %s" (t/type-str (t/unalias b))) (assoc recv :type :invalid))
+                   ;; a generic alias's instance in the middle of a chain of aliases: type C1[P any] = C0; type C2 = *C1[int]
+                   (and (not generic-recv) (instantiated-alias cx recv-form))
+                   (do (err! recv-form :InvalidRecv "cannot define new methods on instantiated type %s" (instantiated-alias cx recv-form))
+                       (assoc recv :type :invalid))
+                   :else recv))
+               recv)]
+    ;; go/types' collectTypeParams and declareParams: the receiver, its type parameters, the function's and the parameters are
+    ;; of one scope (the parameters among themselves: at the body)
+    (when (or tps rtps)
+      (let [named (fn [tys] (into {} (for [tp tys :let [i (t/info tp)] :when (not= "_" (:name i))] [(:name i) (:obj i)])))
+            rn (named rtps) all (merge rn (named tps))]
+        (doseq [tp tps :let [i (t/info tp)] :when (contains? rn (:name i))]
+          (e/error! (or (o (:obj i) :line) (e/current-line)) :DuplicateDecl (str (:name i) " redeclared in this block")))
+        (doseq [{nm :name pf :form} (concat (when recv [recv]) ps rs) :when (and nm (contains? all nm))]
+          (err! pf :DuplicateDecl "%s redeclared in this block" nm))))
     (when method
       (let [[b] (t/deref-type (:type recv))]
         ;; go/types' validRecv
         (when (and (t/valid? b) (not (and (t/named? b) (= (:pkg (t/info b)) (o e/*pkg* :path)))))
           (if (or (t/named? b) (keyword? b))
             (err! recv-form :InvalidRecv "cannot define new methods on non-local type %s" (t/type-str b))
-            (err! recv-form :InvalidRecv "invalid receiver type %s" (t/type-str (:type recv)))))))
+            (err! recv-form :InvalidRecv "invalid receiver type %s"
+                  (let [tf (or (:tag (meta recv-form)) recv-form)] (if (code/go-ident? tf) (code/ident-name tf) (t/type-str (:type recv)))))))))
     (when (and (= "init" (o x :name)) (not method) (or (seq (nth sig 1)) (seq (nth sig 2))))
       (err! form :InvalidInitSig "func init must have no arguments and no return values"))
     (when (and (= "main" (o x :name)) (not method) (= "main" (o e/*pkg* :name)) (or (seq (nth sig 1)) (seq (nth sig 2))))
@@ -793,6 +890,16 @@
           (oset! x :generic-invalid true))
         (when-let [lhs (:lhs @d)] (doseq [v lhs] (oset! v :color :black)))
         (oset! x :color :black)))))
+
+(defn declare-named!
+  "Declares struct type x where a struct type's declaration first names it, as go/types does every type: a constant that a
+  later field needs may need x's size, and a cycle would be found from there that is none (runtime's traceRegionAllocBlock).
+  Any other type waits until it is needed: go/types makes aliases and type sets later, we at once, so that type A = *T;
+  type T struct { a A } would find no type in A, and type t interface { f(u) }; type u interface { t } no f in u."
+  [x]
+  (let [struct? (fn [x] (and (= :type (o x :kind)) (not (o x :alias)) (o x :decl) (= "struct" (code/head-name (:type-form @(o x :decl))))))]
+    (when (or (= :grey (o x :color)) (every? struct? (cons x *path*)))
+      (obj-decl! x))))
 
 (defn direct-cycles!
   "go/types' directCycles (cycles.go, go1.27): before the declarations are checked, a cycle of

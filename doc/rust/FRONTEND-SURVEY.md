@@ -9487,6 +9487,54 @@ printer, `arbace/rust/front/ast_pretty.ae`; an item in a block and inline assemb
 no written type merge to the first; a path of core's in MIR's text is `std::rt::panic_fmt` where rustc, in a program that names `core::`
 itself, writes core's.
 
+**The front's own IR run: the road `clang` (rust-run-takes-1224).** rust-takes-1224 compared the 294 smallest right programs' MIR and ran nothing. This road
+gives the front's IR to the pinned clang, at -O0 and at -O2 (its rows `clang2`), in the place of rustc's own codegen unit, linked by rustc with its std: seconds
+a program after the front's batch, and the front and codegen judged without our lowering. An undefined name links as 0 and fails the run
+(`undefined.txt`); what a program took from rustc's record is counted (`facts.txt`; the judge's line `equal with every fact ours`). Kept
+cases, whose output is what the 294 mostly do not print (drop order, addresses' equality, sizes, panics' messages and places, overflow, floats, slices past
+their end, size hints): `test/rust/diff/runs1.rs` to `runs4.rs`, 57 cases, `bin/rust-front rust-diff --roads clang --files test/rust/diff/runs*.rs`. Under
+a ticket: about 2 minutes to start and 2 to 3 a program at 5 GiB.
+
+The 294, in 21 programs (2026-12-25, overflow checks on): **274 print rustc's lines** at -O0 and at -O2, 20 do not, none of them silently. Every program still takes some
+facts of rustc's record (layouts mostly), so "equal" says that the bodies and the values are right, not that nothing was rustc's.
+- 15 refused by a name: a constant whose value needs a body or a value of core's (c01, c04, c07, i15, q03, w13, z11), an array constant
+  that calls the program's own const fn (i16), the length of an array by a
+  const fn (h09), `mpsc` (k05, Bc8), `Box<dyn Error>` (h05), async (e18, h01, h02);
+- 5 with a name nobody defines, which fails the link of every other road: a static whose type's length is itself computed (i02, c06), k01, k02 and k08 (below).
+
+Through our own lowering and gcc -O0 beside it, 13 of the 21 programs' IR: 11 programs print rustc's lines whole (152 cases); one asks for the drop glue that nobody
+builds (k01, below); in one a single case differs (Bc2), and it is the road's, not the front's: `front` and `lower` link the host's native std, whose unwinder passes our C frames without running
+their landing pads (arbace/rust/rt/native.c.ae says so), so **a value dropped by a panic on its way to `catch_unwind` prints nothing there**. rustc's own IR by the road `lower`
+loses it alike (three cases of `D(10)` before a `panic!`, 2026-12-25), and `clang` prints it, the front's IR being right. Judge such a case by `clang`.
+
+A case whose text began in the line the case before had not ended was judged within that case and counted nowhere (Bc3): now a fault (`headless`, a control).
+
+What it found, silent first:
+
+| kind | what was wrong | row, fault |
+|---|---|---|
+| silent | a panic's place 0:0 where a pass renumbers the locals an assert's message names (`a[0] += x`) | probe b196, runs1's P05 and runs2's O03; rf-assert-place |
+| silent | the place a `#[track_caller]` function called by a pointer or through a vtable sees: no reify shim, the wrong argument read, or a crash | probe b195, runs3's X03, X10, X11; rf-reify-shim, rf-virtual-place, rf-reify-vtable |
+| silent, the record's road alone | a vtable mono refuses came from rustc's record in the order of the casts, so the second cast had the first one's: a u8 printed by another type's Debug. Now by the types of the cast, and a refusal by name where they do not decide | runs4's Y09, where mono gives both vtables itself since main's merge of 2026-12-25: with the fault rf-record-vtable all 12 cases stay equal, so no kept case holds this rule |
+| wrong answer, with the overflow checks off | `i32::MIN.abs()` panicked: a `#[rustc_inherit_overflow_checks]` body kept its assert in a program built without them | the 294's P02 with `RF_OVERFLOW_CHECKS=0`; no row, for no check of ours builds with them off |
+| loud | `transmute::<u8, bool>` was a bitcast of i8 to i1; a transmute of no size, a lone scalar `ControlFlow<bool>` returned as i1 | runs4's Y01, Y02, Y03 |
+| loud | drop glue asked for of a std type that needs none (`SplitWhitespace`, `str::Split`, hash_map's `Entry`): its private fields read from the sources | std-rows' privatebounds; rf-private-bounds, rf-private-drops |
+| loud | an instance of the program's generic function that only std's bodies call (`it.map(seen)`) | runs3's X12; rf-item-instance |
+| loud | a constant's fields and elements in its own evaluation (`P { x, ..P::O }`, `T[i].0`) | the 294's c03, c05; rf-ctfe-place |
+
+A std type's fields say it needs no drop only where its Drop impl would be seen: hashbrown's impls are not in std's interface, and the first cure left every HashMap
+undropped, in silence; std-rows' `nums::b5` caught it (now the fault rf-crate-drops). The impls are looked for by name in the crate's sources.
+
+What this road lacks, data and not a rule, each refused by name:
+- the bodies of core's const functions, which a program's own constant may call (`const E: Option<u8> = 200u8.checked_add(100)`: the 294's c01; `S.as_bytes()`:
+  c04; `1..=3`: q03; `static M: Mutex<Vec<_>> = Mutex::new(Vec::new())`: w13; a `thread_local!`'s first value: k08), and the value of one of core's constants (`f64::consts::PI`: c07): the road gives no RF_CTFE_NATIVE, the exports rsi-build has;
+- the symbol of std's `mpmc::context::CONTEXT`, a thread-local within a method of a private type's own impl, which std's interface has not: every program with
+  `std::sync::mpsc` (k05, Bc8);
+- the fields of hashbrown's `BitMaskIter`, reached by a re-export, `cfg_if!` and a type alias: a `HashMap`'s `Iter` dropped as it stands (`h.iter().next()`)
+  asks for a drop glue that nobody builds (k01);
+- the shim of a tuple constructor that only a body of alloc's names (btree's `Peeked::A`: `BTreeSet`'s intersection, k02), where rustc's record is used;
+- `Box<dyn Error>::downcast` (h05), async and gen (e18, h01, h02), as §15.5 of doc/core/SPEC.md has them.
+
 ## As built: what a static's initializer reads through a pointer (rust-const-stale-1225)
 
 `eval-promoted` keeps values, not places: a borrow's allocation is a copy of the local's value. Two reads were wrong in silence:
@@ -9883,3 +9931,44 @@ Left: a length, a count and a discriminant are no definitions of ours, so an ite
 its function's child; it is evaluated and never linked. An inline const within one is not built. typeck's facts and MIR's texts number the lengths and counts
 of a body apart from its inline consts (`body-const-order`, build-check's `anon-consts`).
 `#[default]` on a variant is an invocation too: it moves DefIndexes, no path. `#[test]`, `#[global_allocator]` and `#[derive]` on what is no item are not measured.
+
+## The types operators, indexing and `*` see (rust-deref-item-1225, 2026-12-25)
+
+`for x in i(v) { t += *x; }` with `i` an `impl IntoIterator<Item = &i32>`, a right program, threw while its MIR was built. Twelve causes, each with a
+planted fault that the control in dup_check.ae shows (`operators-told?`); the programs are test/rust/front/dup/operators.rs, rustc 1.99.1's answers.
+
+- An opaque type holds its bounds as clauses, `[:proj AD ARGS TERM]`, and `shallow`, `deep` and `deep-normalize` took one for a type: `<impl as
+  IntoIterator>::Item` went through the blanket impl of iterators and lost its term. A clause is no type (`clause?`, rf-clause-type).
+- `*` was overloaded for an ADT and a parameter alone: an opaque type and a projection too now, as autoderef had it (rf-deref-param); acd00's
+  `*A::mk(3u8)`, of `type P<T>: Deref<Target = T>`, is one. What gives no Deref::Target is E0614, where it threw.
+- `T::O::nm()` of `T: V<O = S>`: the path asked its prefix for a projection after the bound had told it (rf-prefix-proj).
+- An operator without its impl was taken in silence where its left side is an integer, a library's type, an opaque type or a projection: `t += x` of
+  an `I::Item`, `s += 1` of a String. It is owed by the body's end: E0277, E0369, E0368, or E0308 where the left side leaves one type (rf-operator-any).
+- A write through a type without DerefMut or IndexMut called a method that is not there: `*x = 5` of an Rc, `m[&1] = 1` of a HashMap. The place stays
+  Deref's or Index's, as rustc's does, and the borrow checker gives E0594 or E0596 (rf-place-mut).
+- A bound was judged by its trait alone: `T: PartialEq<u8>` met `T: PartialEq<u16>` (rf-param-args). And a function pointer is FnPtr, by which it is
+  PartialEq, Ord, Hash and Debug.
+- A trait object neither dereferenced nor indexed: `**x` of a `&dyn Deref<Target = i32>`, `b[1] = 2` of a `Box<dyn IndexMut<u8, Output = u8>>`; it does by its
+  own clauses (rf-object-operators).
+- acd00's reading: a parameter's associated type was any type to the types check, `fn f<T: Add>(x: T, y: T) -> T { x + y }` taken in silence; where no
+  bound tells it, it is itself alone, as the solver had it (alias-differs?, rf-alias-any).
+- `*p = 1` of a `Pin<Rc<i32>>`: Pin's DerefMut goes through a private helper trait, which the solver left undecided (pin-clauses, rf-pin-helper).
+- An index no impl takes stopped by name: E0277, E0308 where one impl leaves one type, E0608 (rf-index-any).
+- `(W(1) + W(2)).0`: the base's type waits for its obligations, and an output's inner projection is a variable (resolved!, waiting-parts, rf-base-open).
+- `fn f(ref mut p: i32)`, on main since the borrow checker too: E0596, though the local of a parameter with a pattern is a mutable one
+  (LocalDecl::with_source_info; rf-param-mut).
+
+The asks: a grep of typeck.ae's `(first T)` on a type's head was read; the others there ask a type already made shallow, and build.ae's the types of
+the facts, which are normalized. The judge of right programs: 36 of rust-run-takes-1224's, joined by modules, 32 accepted and 4 stopped by
+name as before; they found one wrong refusal of the first cure, `*const {integer} == *mut {integer}`. Over core (core-check with RF_TYPES_REPORT: iter's traits
+and 15 adapters, option, result, pin, ops::arith and deref; 1,850 bodies) the types check reports one call, two arguments, in `partition_in_place`:
+core-check judges a module at a time, where the crate's own Iterator is a number and the one behind DoubleEndedIterator a path, so the bound's
+`Item = &mut T` is not found; no program has a trait under two names.
+Left: a method not found on a built-in type stops without rustc's code; `x *= y` of a u32 and a u8 is told once, E0308, where rustc adds E0277; and
+`unify` normalizes a projection before it compares, so a clause within two opaque types could lose its term there (by reading; no program shows it).
+
+A function without a body (the coordinator's request, 2026-12-25): back/check.ae's emit-mono gave every function a no_std module calls and nothing
+defines a stub that aborted in silence. It writes `rust: PATH has no body here` on standard error first, the path as the callee has it, else the
+symbol; status 134 as before (named-stubs; rf-stub-unnamed, t65 and t66). A module with a `write` of its own keeps the bare abort, since the stub
+would call that; so a module with a stub needs `write` beside `abort` at its link, which a freestanding program without a libc has not. A std program is
+refused at the link by the symbol, and the core's and the native emission write "was not emitted".

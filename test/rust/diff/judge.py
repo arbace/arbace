@@ -85,6 +85,12 @@ def verdicts(want, opt, got, ref):
     return rows
 
 
+def headless(src, want):
+    """The cases of the program SRC that rustc's own output has no line `== N NAME` of (the case before ended without a newline): else they
+    were judged within that case and counted nowhere (the 294's Bc3)."""
+    return [(c, fam, "missing", "no header of its own in rustc's output") for c, fam in re.findall(r"^mod c(\d+) \{ // (\w+)", src, re.M) if c not in want]
+
+
 def tell(road, rows):
     n = Counter(r[2] for r in rows)
     bad = n["differs"] + n["missing"]
@@ -103,6 +109,9 @@ def read(p):
     return open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else ""
 
 
+FRONT = ("front", "clang", "clang2")  # the roads of the front's own IR
+
+
 def judge(w, roads):
     st, out = 0, open(f"{w}/rows.tsv", "w")
     names = sorted((f[:-3] for f in os.listdir(w) if re.fullmatch(r"rd\d+\.rs", f)), key=lambda n: int(n[2:]))
@@ -110,7 +119,7 @@ def judge(w, roads):
         rows, whys, facts = [], Counter(), {}
         for n in names:
             d = f"{w}/{n}"
-            ref = refusals(read(f"{d}/build-run.log"), read(f"{d}/{n}.codegen-fallback.txt")) if road == "front" else {}
+            ref = refusals(read(f"{d}/build-run.log"), read(f"{d}/{n}.codegen-fallback.txt")) if road in FRONT else {}
             main = ref.pop("main", [])
             facts[n] = borrowed(read(f"{d}/build-run.log"), main)
             for x in main:
@@ -125,8 +134,9 @@ def judge(w, roads):
                 for x in c:
                     m = re.search(r"\((.*)\)$", x)
                     whys[re.sub(r"c\d+::|\d+", "N", m.group(1) if m else x)[:170]] += 1
+            rows += [r + (n,) for r in headless(read(f"{w}/{n}.rs"), cases(read(f"{d}/D.out")))]
             rows += [r[:2] + ("refused", why) + (n,) if named and r[2] == "missing" else r + (n,) for r in verdicts(cases(read(f"{d}/D.out")), cases(read(f"{d}/O.out")), cases(read(f"{d}/{road}.out")), ref)]
-        rows, rest = rests(rows, facts) if road == "front" else (rows, None)
+        rows, rest = rests(rows, facts) if road in FRONT else (rows, None)
         for r in rows:
             out.write("\t".join((road, r[4], r[0], r[1], r[2], r[3])) + "\n")
             if r[2] in ("differs", "missing"):
@@ -153,8 +163,9 @@ def controls():
     sys.stdout = open(os.devnull, "w")
     t = (tell("x", [("1", "a", v, "") for v in a]), tell("x", [("1", "a", v, "") for v in b]), tell("x", [("1", "a", "equal", "")]), tell("x", [("1", "a", "equal", "")] * 8 + [("1", "a", "dropped", "")]))
     sys.stdout = sys.__stdout__
-    ok = a == ["equal", "missing"] and b == ["refused", "refused"] and c == ["equal", "differs"] and t == (True, True, False, True) and f
-    print("rust-diff: the judge's controls: a crash is a fault, a wrong line of a refused case too, a road of refusals alone fails the run, and so does one case in nine dropped; facts of rustc's are told apart, a log without its facts is a fault" if ok else f"rust-diff: THE JUDGE'S CONTROLS FAILED {a} {b} {c} {t}")
+    h = [r[0] for r in headless("mod c1 { // a\n}\nmod c2 { // b\n}\n", cases("== 1 a\nx== 2 b\ny\n== end\n"))]
+    ok = h == ["2"] and a == ["equal", "missing"] and b == ["refused", "refused"] and c == ["equal", "differs"] and t == (True, True, False, True) and f
+    print("rust-diff: the judge's controls: a crash is a fault, a wrong line of a refused case too, a road of refusals alone fails the run, and so does one case in nine dropped; facts of rustc's are told apart, a log without its facts is a fault, and so is a case without a header of its own" if ok else f"rust-diff: THE JUDGE'S CONTROLS FAILED {a} {b} {c} {t}")
     return 0 if ok else 1
 
 

@@ -831,3 +831,87 @@ frames; the core's frames with no Java frame after them (the core's Clojure unit
         n (frameNames (stackFrames raw evals nil nil false))]
     (when (!= n "arbace.kernel.corejrt$run_block$fn__3.invoke arbace.corejrt.blk.run user$f.invoke")
       (.Errorf t "the core's Clojure frames: %s" n))))
+
+;; ---------------------------------------------------------------------------------------
+;; printStackTrace over exceptions with methods of their own (java-throwable-1225), as Java 26 printed the same classes
+
+(go/type traceMsg
+  "traceMsg is `class P.Msg extends RuntimeException` with its own getMessage, getLocalizedMessage, getCause and getStackTrace.\n"
+  (struct RuntimeException ^Throwable_I c))
+(go/var traceMsg_class
+  (Define (addr (lit ClassInfo :Name "P$Msg" :Kind KindClass :Super RuntimeException_class :Go "arbace/jrt.traceMsg"))))
+(go/method GetClass__Class ^{:tag (* Class)} [^{:tag (* traceMsg)} t] traceMsg_class)
+(go/method GetMessage__String ^{:tag (* String)} [^{:tag (* traceMsg)} t] (Str "mine"))
+(go/method GetLocalizedMessage__String ^{:tag (* String)} [^{:tag (* traceMsg)} t]
+  (Concat (Str "local ") (.GetMessage__String t)))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* traceMsg)} t] (.Impl_ToString__String t t))
+(go/method GetCause__Throwable ^Throwable_I [^{:tag (* traceMsg)} t] (.-c t))
+(go/method GetStackTrace__StackTraceElement1 ^{:tag (* RefArray)} [^{:tag (* traceMsg)} t] (traceAt "asked"))
+(go/method PrintStackTrace__V [^{:tag (* traceMsg)} t] (.Impl_PrintStackTrace__V t t))
+(go/func newTraceMsg ^{:tag (* traceMsg)} [^Throwable_I c]
+  (let [t (addr (lit traceMsg :c c))]
+    (.Ctor_String (.-RuntimeException t) t (Str "field"))
+    (.SetStackTrace_StackTraceElement1__V t (traceAt "msg"))
+    t))
+
+(go/type traceBad "traceBad is `class P.Bad extends RuntimeException`, whose toString throws.\n" (struct RuntimeException))
+(go/method ToString__String ^{:tag (* String)} [^{:tag (* traceBad)} t]
+  (panic (Thrown (IllegalStateException_New_String (Str "no text")))))
+(go/method PrintStackTrace__V [^{:tag (* traceBad)} t] (.Impl_PrintStackTrace__V t t))
+(go/func newTraceBad ^{:tag (* traceBad)} []
+  (let [t (addr (lit traceBad))]
+    (.Ctor_String (.-RuntimeException t) t (Str "bad"))
+    (.SetStackTrace_StackTraceElement1__V t (traceAt "bad"))
+    t))
+
+(go/func traceAt "a trace of one frame, t.C's method m\n" ^{:tag (* RefArray)} [^string m]
+  (RefArrayOf StackTraceElement_class (StackTraceElement_New_String_String_String_I (Str "t.C") (Str m) (Str "C.java") 1)))
+
+(go/func TestPrintStackTraceOverrides
+  "getMessage, getLocalizedMessage, getCause and toString are the exception's own, of a cause's too; getStackTrace is not asked;
+what toString throws leaves the lines before it printed.\n"
+  [^{:tag (* testing/T)} t]
+  (let [sup (newTraceMsg (newTraceMsg nil))]
+    (.AddSuppressed_Throwable__V sup (newTraceMsg nil))
+    (range [_ c (lit (slice (struct ^string name ^Throwable_I e ^string want))
+                     (lit _ "msg" (newTraceMsg (newTraceMsg nil))
+                          "P$Msg: local mine\n\tat t.C.msg(C.java:1)\nCaused by: P$Msg: local mine\n\t... 1 more\n")
+                     (lit _ "null cause" (newTraceMsg nil) "P$Msg: local mine\n\tat t.C.msg(C.java:1)\n")
+                     (lit _ "suppressed" sup
+                          "P$Msg: local mine\n\tat t.C.msg(C.java:1)\n\tSuppressed: P$Msg: local mine\n\t\t... 1 more\nCaused by: P$Msg: local mine\n\t... 1 more\n")
+                     (lit _ "a cause without text" (newTraceMsg (newTraceBad)) "P$Msg: local mine\n\tat t.C.msg(C.java:1)\n"))]
+      (let [(values out _) (withCapturedHost
+                             (fn []
+                               (defer ((fn [] (recover))))
+                               (.PrintStackTrace__V (.-e c))))]
+        (when (!= out (.-want c))
+          (.Errorf t "%s: %q" (.-name c) out))))))
+
+(go/func TestUncaughtOverrides
+  "An uncaught exception's heading, then its printStackTrace(System.err), the hook's; what that throws is the JVM's one line.\n"
+  [^{:tag (* testing/T)} t]
+  (let [run (fn ^string [^Throwable_I e]
+              (let [th (Thread_New_Runnable_String (RunnableOf (fn [] (panic (Thrown e)))) (Str "w"))
+                    (values out _) (withCapturedHost (fn [] (.Start__V th) (.Join__V th)))]
+                (return out)))
+        threw "\nException: java.lang.IllegalStateException thrown from the UncaughtExceptionHandler in thread \"w\"\n"]
+    (range [_ c (lit (slice (struct ^Throwable_I e ^string want))
+                     (lit _ (newTraceMsg (newTraceMsg nil))
+                          "Exception in thread \"w\" P$Msg: local mine\n\tat t.C.msg(C.java:1)\nCaused by: P$Msg: local mine\n\t... 1 more\n")
+                     (lit _ (newTraceBad) (+ "Exception in thread \"w\" " threw))
+                     (lit _ (newTraceMsg (newTraceBad)) (+ "Exception in thread \"w\" P$Msg: local mine\n\tat t.C.msg(C.java:1)\n" threw)))]
+      (let [out (run (.-e c))]
+        (when (!= out (.-want c))
+          (.Errorf t "uncaught: %q" out))))
+    ;; the hook j2g's support sets: the exception's own printStackTrace(PrintStream)
+    (let [saved PrintStackTraceErr
+          ^{:tag (slice Throwable_I)} asked nil
+          e (newTraceMsg nil)]
+      (set! PrintStackTraceErr (fn [^Throwable_I x] (set! asked (append asked x)) (StderrPrint "own print\n")))
+      (defer ((fn [] (set! PrintStackTraceErr saved))))
+      (let [out (run e)]
+        (when (!= out "Exception in thread \"w\" own print\n")
+          (.Errorf t "uncaught, the hook set: %q" out)))
+      (let [(values out _) (withCapturedHost (fn [] (.PrintStackTrace__V e)))]
+        (when (or (!= out "own print\n") (!= (len asked) 2) (!= (aget asked 0) (conv Throwable_I e)) (!= (aget asked 1) (conv Throwable_I e)))
+          (.Errorf t "printStackTrace(), the hook set: %q, %d" out (len asked)))))))

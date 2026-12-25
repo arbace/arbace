@@ -34,27 +34,27 @@ fn e7() { let x = 1; eat::<&'static i32>(&x); } //~ E0597
 fn e8(x: &i32) { let y = x as &'static i32; } //~ codeless
 fn e9<'a>(x: &i32) -> R<'a> { let r = R::<'a> { x }; panic!() } //~ E0621
 fn main() {}
-// a projection that must outlive a lifetime, the lifetimes in a `fn` pointer's type
+// a projection that must outlive a lifetime
 trait Tr { type O; fn mk(&self) -> Self::O; }
 fn p1<T: Tr>(t: T) -> Box<dyn std::any::Any> { let o = t.mk(); Box::new(o) } //~ E0310
 fn p2<'a, T: Tr>(t: T, x: &'a u8) -> Box<dyn Debug + 'a> where T::O: Debug { Box::new(t.mk()) } //~ E0309
-fn q1<'a, 'b>(x: fn(&'a u8), y: &'b u8) -> fn(&'b u8) { x } //~ codeless
-fn q2<'a>(x: fn() -> &'a u8) -> fn() -> &'static u8 { x } //~ codeless
-// the lifetimes in a trait object's arguments
-mod dyn_args {
-    use std::fmt::Debug;
-    trait Ga<'a> { fn n(&self) -> &'a str; } trait Ev<E> { fn e(&self, e: E); fn g(&self) -> E; }
-    fn a1<'a, 'b>(x: Box<dyn Ga<'a>>) -> Box<dyn Ga<'b>> { x } //~ codeless codeless
-    fn a2<'a>(x: &'a dyn Ga<'a>) -> &'a dyn Ga<'static> { x } //~ codeless
-    fn a3<'a>(x: Box<dyn Ev<&'a str>>) -> Box<dyn Ev<&'static str>> { x } //~ codeless
-    fn a4<'a>(x: &dyn Ga<'a>) -> &'static str { x.n() } //~ codeless
-    fn a5<'a>(x: &dyn Ev<&'static str>, s: &'a str) { x.e(s) } //~ E0521
-    fn a7(f: &mut dyn FnMut(&'static str), s: &str) { f(s) } //~ E0521
-    fn a8<'a>(f: Box<dyn Fn(&'static str) + 'a>, s: &'a str) { f(s) } //~ E0521
-}
-// what only a bound says: an iterator's item by an opaque type's, or by a function item that is an argument; the result of a type parameter's own clause
-fn pipe<'a>(v: &'a [String]) -> impl Iterator<Item = &'a str> + 'a { v.iter().map(String::as_str) }
-fn v1() -> Option<&'static str> { let v = vec![String::from("a")]; pipe(&v).next() } //~ E0515
-fn v2() -> Option<&'static str> { let v = vec![String::from("a")]; v.iter().map(String::as_str).next() } //~ E0515
-fn v3<'b>(v: &[String]) -> Option<&'b str> { pipe(v).next() } //~ E0621
+// an object made one of its trait's own trait; a `fn` pointer whose own binder must hold
+trait Ev<E> { fn g(&self) -> E; }
+trait Su<E>: Ev<E> {}
+fn u1<'a>(x: Box<dyn Su<&'a u8>>) -> Box<dyn Ev<&'static u8>> { x } //~ codeless
+fn u2<'a>(f: fn(&'a u8)) -> for<'x> fn(&'x u8) { f } //~ E0308
+fn u3(f: for<'x, 'y> fn(&'x u8, &'y u8) -> &'x u8) -> for<'x, 'y> fn(&'x u8, &'y u8) -> &'y u8 { f } //~ E0308
+// what a `fn` pointer with a binder of its own gives back
+fn u4(f: fn(&u8) -> &u8) { let r; { let x = 1; r = f(&x); } eat(r); } //~ E0597
+// the result of a type parameter's own clause
 fn v4<K: for<'x> Fn(&'x u8) -> &'x u8>(k: K) -> u8 { let r; { let z = 1; r = k(&z); } *r } //~ E0597
+// a function whose signature lends, given to a library's: what it gives back is known by a projection of its type
+fn first(s: &str) -> &str { s }
+fn v5<'a, 'b>(v: &[&'b str], x: &'a str) -> Vec<&'a str> { v.iter().copied().map(first).collect() } //~ codeless
+//# taken-elided-object
+// rf: lines
+// rf: taken
+trait Ga<'a, T> { fn g(&self) -> &'a str; }
+fn b(x: Box<dyn Ga<'_, i32> + '_>) -> &str { x.g() } //~ E0106
+fn c(x: &dyn Ga<'_, i32>) -> &str { x.g() } //~ E0106
+fn main() {}

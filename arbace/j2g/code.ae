@@ -220,6 +220,19 @@
     :else (do (swap! (:ups *pkgstate*) conj [from to])
               (list (symbol (str "Up_" (nm/desc-code from) "_" (nm/desc-code to))) x))))
 
+(defn- as-embedded-leaf?
+  "Is `to` a hand-written leaf of jrt (its values *C, m/leaf?) and `from` a class that extends it? Its struct is embedded, so
+  an object of the class is no *C: neither jrt's Go nor a field of type C can hold it (java-throwable-1225: a program's
+  ThreadGroup)."
+  [from to]
+  (and (t/class-desc? from) (t/class-desc? to)
+       (let [f (t/desc->internal from) c (t/desc->internal to)]
+         (and (not= f c) (m/translated? f) (m/hand-written? c) (m/leaf? c) (boolean (some #{c} (m/superclass-chain f)))))))
+
+(defn- refuse-embedded-leaf [from to]
+  (fail (str (t/desc->class-name from) " extends " (t/desc->class-name to) ", and compiled code cannot use an object of a program's subclass as "
+             (t/desc->class-name to) " yet")))
+
 (defn coerce
   "Converts Go expression x of Java static type from (a descriptor, :null) to Java type `to`
   as an assignment conversion that the analyzer left implicit (reference widening): pointer
@@ -242,6 +255,7 @@
     (t/prim? to) (fail (str "unexpected primitive coercion " from " -> " to
                             (when-let [mn (:method-name *f*)] (str " in method " mn))))
     (and (m/pointer-desc? from) (m/iface-desc? to)) (if nn x (up-sym x from to))
+    (and (string? from) (string? to) (m/pointer-desc? to) (as-embedded-leaf? from to)) (refuse-embedded-leaf from to)
     (and (m/pointer-desc? from) (m/pointer-desc? to))
     (if (= (gotype from) (gotype to)) x
         ;; arrays are all *RefArray (references) or one Go type per primitive element
@@ -1498,6 +1512,22 @@
     (list (jsym "NN") (:x tv))
     (list (list 'inst (jsym "J2g_NotNull") (gotype (:t tv))) (:x tv))))
 
+(defn- super-fault
+  "The error, [class HotSpot's-text], of a super call, super.m() or I.super.m(), whose class or interface has no most specific
+  default of m: unrelated ones, or one declared again without a body (classes compiled apart: javac refuses the source); or nil.
+  The analysis names one declaration, whose body ran without a word (java-throwable-1225)."
+  [{:keys [kind owner name desc method]}]
+  (when (and (= kind :special) owner (m/interface? (or (:owner method) owner)))
+    (let [impl (m/impl-of owner [name desc])]
+      (cond
+        (= :conflict (:kind impl)) ['IncompatibleClassChangeError (m/conflict-text name (:owners impl))]
+        (and (nil? impl) method (m/abstract-m? method))
+        ['AbstractMethodError
+         (if (m/interface? owner)
+           (let [[ps r] (t/parse-method-desc desc)]
+             (str "'" (m/java-type-name r) " " (str/replace owner "/" ".") "." name "(" (str/join ", " (map m/java-type-name ps)) ")'"))
+           (m/abstract-method-error-text owner nil [name desc]))]))))
+
 (defn invoke-val [node]
   (let [{:keys [kind owner name desc]} node
         mm (:method node)
@@ -1565,6 +1595,13 @@
                               :else (m/class-sym (pkg) mowner (str "_" base)))
                    (map :x args))))
 
+      ;; a super call with no most specific default: the JVM's error, once the arguments are evaluated
+      (super-fault node)
+      (let [[_ args] (args-for desc (:args node))
+            [c text] (super-fault node)]
+        (rv (apply list (list 'inst (jsym "J2g_Throw") (if (= r "V") 'bool (gotype r)))
+                   (list (jsym (str c "_New_String")) (list (jsym "Str") text)) (map :x args))))
+
       ;; Outer.super.m() (javac's access$N01 holds an invokespecial on the outer instance):
       ;; the super call with the outer instance as the receiver, through its class's struct
       ;; (JC4b)
@@ -1594,9 +1631,12 @@
       (let [[_ args] (args-for desc (:args node))
             thisx (:x (this-val))]
         (cond
-          ;; Interface.super.m(): the default method's function
+          ;; Interface.super.m(): the default method's function; where the analysis names an abstract declaration beside
+          ;; an unrelated default (classes compiled apart), the default's
           (m/interface? mowner)
-          (rv (apply list (m/class-sym (pkg) mowner (str "_" base)) thisx (map :x args)))
+          (let [impl (when (and mm (m/abstract-m? mm)) (m/impl-of owner [name desc]))
+                o (if (= :default (:kind impl)) (:owner impl) mowner)]
+            (rv (apply list (m/class-sym (pkg) o (str "_" base)) thisx (map :x args))))
           (= mowner "java/lang/Object")
           (case name
             "toString" (rv (list (jsym "Object_toString") thisx))

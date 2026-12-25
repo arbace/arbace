@@ -105,9 +105,14 @@
                         fm (if (= ec "built") (judge-forms (str work "/" n ".fc")) [(keyword ec) ed])]
                     (concat [(into [(str "eval/" n)] ev) (into [(str "aot/" n)] ao) (into [(str "forms/" n)] fm)]
                             (when native
-                              (let [[sy ld] (judge-trace n "sys" (str work "/" n ".sys"))
-                                    [st] (judge-trace n "step" (str work "/" n ".step"))]
-                                [(into [(str "cpu/" n)] (judge-cpu (run-of work n "aot.") (run-of work n ""))) sy st ld])))))))))
+                              (let [cpu (into [(str "cpu/" n)] (judge-cpu (run-of work n "aot.") (run-of work n "")))]
+                                ;; `# lockstep: none (WHY)` (emu-host-map-1225): what the program proves is a shared file mapping's, of which
+                                ;; a64i's lockstep has a copy, not judged: no row of it (none-problems)
+                                (if (= "none" (str/trim (slurp-or (str work "/" n ".lockstep") "")))
+                                  [cpu]
+                                  (let [[sy ld] (judge-trace n "sys" (str work "/" n ".sys"))
+                                        [st] (judge-trace n "step" (str work "/" n ".step"))]
+                                    [cpu sy st ld])))))))))))
 
 (defn- ended
   "Control KIND's result R (a class, :pass, or nil: nothing to judge) as its verdict: `differs` when it is one of the KIND's own
@@ -200,6 +205,19 @@
                  (for [[i] old :when (and (not (ran i)) (or native (not (some #(str/starts-with? i %) native-prefixes))))]
                    (str "recorded, not run: " i))))))
 
+(defn none-problems
+  "What is wrong with the statements `# lockstep: none` of the programs NONE (emu-shared-atomics-1225: a header could hide any program from the
+  lockstep): each one's sys mode, WORK/NAMESUFFIX's first line, must say that it copied a shared file mapping at least once. The control: the
+  same question of a program of OTHERS whose lockstep copied none must fail; nil when there is none here."
+  [work suffix none others]
+  (let [line (fn [n] (first (str/split-lines (slurp-or (str work "/" n suffix) "(no trace)\n"))))
+        copied? (fn [n] (boolean (re-find #"; [1-9]\d* shared file mappings copied, not judged" (or (line n) ""))))
+        plain (first (filter #(not (str/includes? (or (line %) "(no trace)") "(no trace)")) (remove copied? (sort others))))]
+    (when (and (seq none) plain)
+      (println (str "control lockstep-none: fails as it must (" plain "'s lockstep copied no shared file mapping)")))
+    (vec (for [n (sort none) :when (not (copied? n))]
+           (str n " states `# lockstep: none`, and its lockstep copied no shared file mapping: " (line n))))))
+
 (defn main
   "The judgment. PARTIAL (non-empty: --only's run, ARS46 (b), as x86i's AXS89 (a)): judged on what it ran, the recorded rows cut
   to the programs of the list LST, and the slice-foreign control: the same run held to the recorded rows of the programs it did
@@ -229,6 +247,10 @@
         (spit results (str header "[\n" (apply str (map (fn [r] (str (pr-str r) "\n")) (sort-by first (concat run kept)))) "]\n"))
         (println (str "a64i-check: recorded " (+ (count run) (count kept)) " rows into " results)))
       (swap! problems into (compare-problems run old native)))
+    (when native
+      (let [built (for [[n [c]] (read-tsv (str work "/build.tsv")) :when (= c "built")] n)
+            none (filter #(= "none" (str/trim (slurp-or (str work "/" % ".lockstep") ""))) built)]
+        (swap! problems into (none-problems work ".sys" none (remove (set none) built)))))
     (when partial?
       ;; the negative control of a partial run: the same run judged against the other programs' recorded rows must fail
       (let [foreign (filterv (fn [[i]] (not (names (row-name i)))) all-old)
