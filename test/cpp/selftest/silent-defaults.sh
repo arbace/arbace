@@ -37,6 +37,9 @@
 # /8, siblings, a friend's name) with their output by both compilers, and those the compilers differ on, which we take (using-nondep-base,
 # member-nondep-base, init-capture) or both take (using-block). hidden-ool and hidden-ool-class, /7 in a member's definition outside its
 # class, failed silently before (44 for 300, 8 for 3), hidden-ool-class's output by the standard (not in main's runs).
+# cpp-checker-five-1224: partial-friends, a friend class template's partial specializations, whose arguments name private members.
+# cpp-explicit-inst-1224: explicit-inst, -2, -3 with NAME.names and NAME.vars, what explicit instantiations define; explicit-inst-no-*, one that
+# defines nothing; static-local-dtor, static-scope-dtor.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
@@ -87,6 +90,13 @@ for n in $names; do
     if [ -f "$w/gen/gen.ll" ] && cmp -s <(calls_of "$w/gen/gen.ll") "$d/$n.calls"
     then ok "$n: clang's calls of the inheriting constructors"
     else bad "$n: the inheriting constructors' calls differ from clang's: $(diff <(calls_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.calls" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
+  fi
+  # (cpp-explicit-inst-1224) NAME.vars: the variables defined, each with its linkage in the IR
+  vars_of() { grep -E '^@_Z' "$1" | grep -vE '= (external|extern_weak|available_externally) ' | sed -E 's/^@([^ ]*) = ((weak_odr|linkonce_odr|internal) )?.*/\1 \3/' | sort -u; }
+  if [ -f "$d/$n.vars" ]; then
+    if [ -f "$w/gen/gen.ll" ] && cmp -s <(vars_of "$w/gen/gen.ll") "$d/$n.vars"
+    then ok "$n: the variables defined"
+    else bad "$n: the variables differ: $(diff <(vars_of "$w/gen/gen.ll" 2>/dev/null) "$d/$n.vars" | grep '^[<>]' | head -3 | tr '\n' ' ')"; fi
   fi
   names_of() { grep '^define' "$1" | sed -E 's/^[^@]*@(_Z[A-Za-z0-9_]*)\(.*/\1/; t; d' | sort -u; }
   if [ -f "$d/$n.names" ]; then
