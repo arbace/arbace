@@ -171,6 +171,8 @@
             fits? (and (>= w (bits ta)) (>= w (bits tb)) (or (= ua ub) (k? a) (k? b)))
             address? (fn [n] (= :p (get (type-of (unwidened n)) 2)))]
         (cond
+          ;; a shift by 0 is what it shifts
+          (and ('#{<< >>} o) (kval? (x 4) 0)) (narrowed t (x 3) fold?)
           ;; the difference of two addresses is an integer's, computed whole
           (and (= o '-) (address? a) (address? b)) (cv t x)
           (or ('#{+ - bit-and bit-or bit-xor} o) (and (= o '*) fits?))
@@ -256,12 +258,16 @@
       (and ('#{bit-and bit-or} o) (u? (nop x) 'bit-not)) (fold2 (if (= o 'bit-and) 'bit-or 'bit-and) t (c ((nop x) 3)) (fold1 op t (c y)))
       (and ('#{bit-and bit-or} o) (u? (nop y) 'bit-not)) (fold2 (if (= o 'bit-and) 'bit-or 'bit-and) t (fold1 op t (c x)) (c ((nop y) 3)))
       (and (= o 'bit-xor) (k? y)) (fold2 'bit-xor t (c x) (konst (.not (biginteger (y 2))) t))
-      ;; into the operand whose complement is simpler, which keeps its side
+      ;; into the operand whose complement is simpler, the left one first, which keeps its side
       (= o 'bit-xor)
-      (let [simpler (fn [z] (let [n (nop z) in (fn [i] (nop (n i)))]
-                              (when (or (= :u (n 0)) (b? n '#{-}) (and (b? n '#{+}) (or (k? (n 4)) (u? (in 3) 'bit-not) (u? (in 4) 'bit-not))))
-                                (let [r (fold1 op t (c z))] (when-not (u? (nop r) 'bit-not) r)))))]
-        (if-let [r (simpler y)] (fold2 'bit-xor t (c x) r) (if-let [r (simpler x)] (fold2 'bit-xor t r (c y)) [:u op t a])))
+      (let [simpler (fn [z] (let [n (nop z) in (fn [i] (nop (n i))) from (when (= :x (z 0)) (type-of (z 2)))]
+                              (if from
+                                ;; a converted value: of a signed one no wider only - goes under the conversion
+                                (when (and (u? (z 2) '-) (nil? (kind from)) (not (unsigned? from)) (<= (bits from) (bits t)))
+                                  (convert t (fold1 op from (z 2))))
+                                (when (or (= :u (n 0)) (b? n '#{-}) (and (b? n '#{+}) (or (k? (n 4)) (u? (in 3) 'bit-not) (u? (in 4) 'bit-not))))
+                                  (let [r (fold1 op t (c z))] (when-not (u? (nop r) 'bit-not) r))))))]
+        (if-let [r (simpler x)] (fold2 'bit-xor t r (c y)) (if-let [r (simpler y)] (fold2 'bit-xor t (c x) r) [:u op t a])))
       (and (compares o) (= t t-bool)) (assoc m 1 (negation o))
       :else [:u op t a]))))
 
@@ -460,11 +466,19 @@
   of another type of this width, whose product a negative constant is not brought into."
   [op t a b converted?]
   (if-let [[x k] (when (and (unsigned? t) (not (kind t))) (cond (and (k? b) (b? a '#{*}) (k? (a 4))) [a b] (and (k? a) (b? b '#{*}) (k? (b 4))) [b a]))]
-    ;; x * 8 + 12 is (x * 2 + 3) * 4
-    (let [m (biginteger ((x 4) 2)) c (biginteger (k 2)) c (if (and (= 64 (bits t)) (.testBit c 63) (not converted?)) (.subtract c (.shiftLeft java.math.BigInteger/ONE 64)) c) a (.abs c) f (.min m a)]
-      (when (and (< 1 f) (= 1 (.bitCount f)) (zero? (.signum (.mod (.max m a) f))) (> (dec (bits t)) (.bitLength (.max m a))))
-        (let [y (fold2 '* t (convert t (x 3)) (konst (.divide m f) t)) z (konst (.divide c f) t)]
-          (fold2 '* t (if (= x a) (fold2 op t y z) (fold2 op t z y)) (konst f t)))))
+    ;; x * 8 + 16 is (x + 2) * 8, 16 - x * 8 is (2 - x) * 8: the product's constant a power of two, the other its multiple; x * 6 + 6 is
+    ;; (x + 1) * 6, x * -8 - 8 is (x + 1) * -8, -8 - x * -8 is (x - 1) * 8: the two of one size. A constant of half the range or more
+    ;; counts as negative, but in K - x * 8 it is itself, in 32 bits, and in 64 nothing is brought together
+    (let [two (.shiftLeft java.math.BigInteger/ONE (int (bits t))) half (.shiftRight two 1)
+          signed (fn [v] (let [v (biginteger v)] (if (>= (compare v half) 0) (.subtract v two) v)))
+          m (signed ((x 4) 2)) c (signed (k 2)) c (if (and (= op '-) (= x a)) (.negate c) c) n (.abs m) whole? (and (= 1 (.bitCount n)) (zero? (.signum (.remainder c n))))
+          sum (fn [q f] (fold2 '* t (let [y (convert t (x 3)) z (konst q t)] (if (= x a) (fold2 '+ t y z) (fold2 '+ t z y))) (konst f t)))]
+      (when (and (< 1 n) (not (zero? (.signum c))))
+        (if (and (= op '-) (= x b))
+          (cond (neg? (.signum m)) (when (= c m) (sum -1 n))
+                (and whole? (or (pos? (.signum c)) (< (bits t) 64))) (fold2 '* t (fold2 '- t (konst (.divide (.mod c two) m) t) (convert t (x 3))) (konst m t)))
+          (cond (= c m) (sum 1 m)
+                (and whole? (pos? (.signum m)) (not (and converted? (neg? (.signum c)) (= 64 (bits t))))) (sum (.divide c m) m)))))
   (when (and (not (kind t)) (or (b? a '#{*}) (b? b '#{*})))
     (let [c #(convert t %) un? (unsigned? t) parts (fn [n] (if (b? n '#{*}) (kids n) [n (konst 1 t)]))
           [p q cf cg] (when (and (not (k? a)) (not (k? b)) (= un? (unsigned? (type-of a)) (unsigned? (type-of b))))
@@ -567,6 +581,7 @@
            (not (#{1 8 16 32 64 128} (bits t))))
       (convert t (fold2 op (type-of (a 2)) (a 2) (b 2)))
       ('#{then pair difference} op) [:b op t a b]
+      (and ('#{<< >>} op) (kval? B 0)) (convert t a)
       (= op 'after) (if (fx? a) [:comma t a b] b)
       (and (= op 'exact) (k? A)) (konst (.divide (biginteger (A 2)) (biginteger (B 2))) t)
       (or (real? (type-of a)) (real? (type-of b)) (not= (kind (type-of a)) (kind (type-of b)))) (real-fold2 op t a b)
