@@ -266,7 +266,7 @@ jsi_check() {
   else : > "$work/ctl-out.tsv"; fi
   # jsi's own run cases: each file's output (print's lines and the outcome) against its .out; with them jsi run's own host's
   # cases (test/js/jsi/run/host/NAME.js, ID own:host/NAME, doc/js/SPEC.md §11.7.1's "jsi run's host": console, queueMicrotask,
-  # setInterval and clearInterval, standard error read with standard output, in order), which the AOT and page levels leave out
+  # setInterval, clearInterval and clearTimeout, standard error read with standard output, in order), which the AOT and page levels leave out
   : > "$work/own.tsv"
   for f in "$root"/test/js/jsi/run/*.js "$root"/test/js/jsi/run/host/*.js; do
     [ -f "$f" ] || continue
