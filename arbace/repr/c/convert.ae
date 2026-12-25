@@ -847,7 +847,7 @@
 ;; selection of u and then of h), so recovered leaves it expanded; the :lines print of the expansion, read again where the
 ;; #define still stands, expands the name it ends with once more (`v.u.u.h`), a text that grows. The invocation is recorded as
 ;; a literal's is (:c/amacro): on the selection the expansion ends with, :c/mmacro [K TEXT], its last K member names TEXT's
-;; expansion; on a designation (at ...), :c/dmacro {I [J TEXT]}, designators I to J TEXT's; the print writes TEXT for them
+;; expansion; on a designation (at ...) and an offsetof's path, :c/dmacro {I [J TEXT]}, names I to J TEXT's; the print writes TEXT for them
 
 (defn- selection? [n] (#{:PostfixExpressionSelect :PostfixExpressionPSelect} (cs n)))
 
@@ -870,15 +870,42 @@
         [k t]
         (when (selection? (g x :PostfixExpression)) (recur (g x :PostfixExpression) (inc k)))))))
 
+(defn- unkept-define?
+  "Whether the last #define of `nm` before the main file's offset `po` is one the print has no place for ((cx :unplaced): inside a
+  struct's or union's member list, a declaration or an expression): there `nm` is no macro when the print is read again."
+  [^String nm ^long po]
+  (when-let [^HashSet un (cx :unplaced)]
+    (when-let [^java.util.TreeMap t (some-> ^HashMap (cx :fn-macros) (.get nm))]
+      (when-let [e (.lowerEntry t (Long/valueOf po))] (.contains un (.getKey e))))))
+
 (defn- self-named?
-  "Whether the main file's member name `t` came from the expansion of a macro of its own name (painted: it stays a name): printed
-  as the expansion, read again where the #define stands, it would expand again."
+  "Whether the main file's member name `t` came from the expansion of a macro of its own name (painted: it stays a name), its
+  #define one the print keeps: printed as the expansion, read again where the #define stands, it would expand again."
   [t]
   (when-let [m (when (instance? PTok t) (.-m ^PTok t))]
-    (when-let [nt (:name m)] (= (.-src ^PTok t) (.-src ^Tok nt)))))
+    (when-let [nt (:name m)] (and (= (.-src ^PTok t) (.-src ^Tok nt)) (not (unkept-define? (.-src ^PTok t) (.-po ^PTok t)))))))
+
+(defn- field-marks
+  "The metadata of a path of member names (`ts`, a designation's or an offsetof's: each name's token, nil an index): :c/dmacro
+  {I [J TEXT]}, the names I to J an invocation's expansion made, `.h` that is `.u.h`; else :c/unprintable for a name
+  self-named?; nil for none."
+  [ts]
+  (let [n (count ts)]
+    (loop [i 0 dm {} bad nil]
+      (if (< i n)
+        (if-let [t (ts i)]
+          (if-let [[j text] (loop [j i]
+                              (when (< j n)
+                                (when-let [tj (ts j)]
+                                  (if-let [s (macro-run (.-seq ^PTok t) (.-seq ^PTok tj))] [j s] (recur (inc j))))))]
+            (recur (inc (long j)) (assoc dm i [j text]) bad)
+            (recur (inc i) dm (or bad (when (self-named? t)
+                                        (str "the member " (tsrc t) " came from an expansion of its own name that no invocation spells")))))
+          (recur (inc i) dm bad))
+        (cond-> nil (seq dm) (assoc :c/dmacro dm) bad (assoc :c/unprintable bad))))))
 
 (defn- member-mark
-  "The metadata of the selection or offsetof `n` ends: :c/mmacro (member-macro's), else :c/unprintable when its last name is
+  "The metadata of the selection `n`: :c/mmacro (member-macro's), else :c/unprintable when its last name is
   self-named? (an expansion the print cannot spell back: the :lines print refuses it by name, never a text that grows)."
   [n]
   (if-let [mm (member-macro n)]
@@ -1493,20 +1520,20 @@
   (when (and (= (cs inner) :CastExpressionCast) (= (cs (g inner :CastExpression)) :UnaryExpressionAddrof))
     (let [p0 (g (g inner :CastExpression) :CastExpression)
           p (when (= (cs p0) :PrimaryExpressionExpr) (g p0 :ExpressionList))]
-      (when-let [r (loop [x p path ()]
-                    (case (cs x)
-                      :PostfixExpressionSelect (recur (g x :PostfixExpression) (conj path (keyword (tsrc (g x :Token2)))))
-                      :PostfixExpressionIndex (recur (g x :PostfixExpression) (conj path (expr (g x :ExpressionList))))
-                      :PostfixExpressionPSelect
-                      (let [root (g x :PostfixExpression)
-                            cast (when (= (cs root) :PrimaryExpressionExpr) (g root :ExpressionList))]
-                        (when (and (= (cs cast) :CastExpressionCast) (= "0" (tsrc (g (g cast :CastExpression) :Token))))
-                          (let [t (type-name-form (g cast :TypeName))]
-                            (when (and (seq? t) (= (first t) '*))
-                              (Lv (concat ['offsetof (second t) (keyword (tsrc (g x :Token2)))] path))))))
-                      nil))]
-        ;; c-print-macros-1225: the path's last names one invocation's expansion (`__builtin_offsetof(struct stat, st_atime)`)
-        (addm r (when (selection? p) (member-mark p)))))))
+      (loop [x p path () ts ()] ; ts: the path's names' tokens (field-marks), nil an index
+        (case (cs x)
+          :PostfixExpressionSelect (recur (g x :PostfixExpression) (conj path (keyword (tsrc (g x :Token2)))) (conj ts (g x :Token2)))
+          :PostfixExpressionIndex (recur (g x :PostfixExpression) (conj path (expr (g x :ExpressionList))) (conj ts nil))
+          :PostfixExpressionPSelect
+          (let [root (g x :PostfixExpression)
+                cast (when (= (cs root) :PrimaryExpressionExpr) (g root :ExpressionList))]
+            (when (and (= (cs cast) :CastExpressionCast) (= "0" (tsrc (g (g cast :CastExpression) :Token))))
+              (let [t (type-name-form (g cast :TypeName))]
+                (when (and (seq? t) (= (first t) '*))
+                  ;; c-print-macros-1225: the names an invocation's expansion made (`__builtin_offsetof(struct stat, st_atime)`)
+                  (addm (Lv (concat ['offsetof (second t) (keyword (tsrc (g x :Token2)))] path))
+                        (field-marks (vec (conj ts (g x :Token2)))))))))
+          nil)))))
 
 (defn- types-compatible-pattern [callee args]
   (when (and (= "__ccgo__types_compatible_p" (tsrc (g callee :Token))) (= 2 (count args))
@@ -1670,24 +1697,9 @@
         (chain dl :DesignatorList)))
 
 (defn- designator-marks
-  "c-print-macros-1225: a designation's metadata (designators' :c/dmacro {I [J TEXT]}, the designators I to J the member names an
-  invocation's expansion made, `.h` that is `.u.h`; else :c/unprintable for a member name self-named?), nil for none."
+  "c-print-macros-1225: a designation's metadata (field-marks over its member names, nil an index), nil for none."
   [dl]
-  (let [ds (vec (map #(g % :Designator) (chain dl :DesignatorList)))
-        field (fn [i] (let [d (ds i)] (when (= (cs d) :DesignatorField) (g d :Token2))))
-        n (count ds)]
-    (loop [i 0 dm {} bad nil]
-      (if (< i n)
-        (if-let [t (field i)]
-          (if-let [[j text] (loop [j i]
-                              (when (< j n)
-                                (when-let [tj (field j)]
-                                  (if-let [s (macro-run (.-seq ^PTok t) (.-seq ^PTok tj))] [j s] (recur (inc j))))))]
-            (recur (inc (long j)) (assoc dm i [j text]) bad)
-            (recur (inc i) dm (or bad (when (self-named? t)
-                                        (str "the member " (tsrc t) " came from an expansion of its own name that no invocation spells")))))
-          (recur (inc i) dm bad))
-        (cond-> nil (seq dm) (assoc :c/dmacro dm) bad (assoc :c/unprintable bad))))))
+  (field-marks (mapv (fn [l] (let [d (g l :Designator)] (when (= (cs d) :DesignatorField) (g d :Token2)))) (chain dl :DesignatorList))))
 
 (declare initializer placed-at directive-lines straddles?)
 
@@ -2881,6 +2893,19 @@
         (when-let [b (.floorEntry bodies (Long/valueOf d))]
           (< d (long (.getValue b))))))))
 
+(defn- unkept!
+  "c-print-macros-1225: queue 540c's rule for every #define the print has no place for, those inside a declaration or an expression
+  too (`= / #define y b.y / { .y = 1 }`), once place-directives! has placed the others (`placed-offs`): (cx :unplaced) their
+  offsets, and the invocations that name one left out of the groups, printed expanded. An invocation with directives among its
+  arguments keeps its group (its text holds them)."
+  [^HashMap groups placed-offs]
+  (let [un (HashSet.)]
+    (doseq [^java.util.TreeMap t (vals (cx :fn-macros)) off (.keySet t) :when (not (contains? placed-offs off))] (.add un off))
+    (when-not (.isEmpty un)
+      (binding [*cx* (assoc *cx* :unplaced un)]
+        (doseq [[k gr] (vec groups) :when (and (not (:dirs gr)) (some #(unkept-define? % (:po gr)) (:names gr)))] (.remove groups k))))
+    un))
+
 (defn- compute-groups!
   "The invocations' token groups of the main file: (cx :groups) maps a group's first sequence number to
   {:max last-seq :text invocation-text}. Queue 371: an invocation whose arguments hold a directive line (#if ... #endif inside
@@ -2974,6 +2999,8 @@
                                    ;; member list) would not expand in the print: the invocation is printed expanded
                                    (not (some (fn [^Tok x] (and (= (.-ch x) :IDENTIFIER) (dropped-define? bodies (.-src x) po))) toks)))
                           (.put groups (.-seq t) {:max (.-seq ^PTok (ts (dec j)))
+                                                  :po po :dirs dirs? ; unkept!'s
+                                                  :names (into [] (comp (filter #(= (.-ch ^Tok %) :IDENTIFIER)) (map #(.-src ^Tok %))) toks)
                                                   ;; the next token's (CS82 (b): a run of groups over a concatenated literal)
                                                   :next (when (< j cnt) (.-seq ^PTok (ts j)))
                                                   :text (str (when line? (str "\n#line " ln " /*arbace*/\n")) (group-text toks dline nls))})))))))))
@@ -3248,6 +3275,7 @@
                       (refuse :pragma-operator (str "_Pragma (\"" (pragma-operator-text e) "\") where the forms hold no place for it"
                                                     " (a macro's expansion, or inside a declaration)")))]
               (binding [*cx* (assoc *cx* :placed placed
+                                    :unplaced (when groups (unkept! groups placed-offs))
                                     ;; D342-1 (a): the offsets of the main file's #include lines placed between a list's elements
                                     ;; or a body's items (straddles?)
                                     :placed-incs (let [t (java.util.TreeSet.)]

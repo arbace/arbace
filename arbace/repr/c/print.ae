@@ -503,6 +503,17 @@
       (let [[b2 op2] (peel-member b)] (recur b2 op2 (dec k)))
       (let [[s p] (expr b)] (str (if (> (long p) 1) (str "(" s ")") s) op text)))))
 
+(defn- path-str
+  "A designation's or an offsetof's path `ds`: each member (SEG j d), the members j to E an invocation's expansion made
+  (`dm`, :c/dmacro's {j [E TEXT]}) as (MACRO j TEXT)."
+  ^String [ds dm seg macro]
+  (loop [j 0 b (StringBuilder.)]
+    (if (< j (count ds))
+      (if-let [[e text] (get dm j)]
+        (recur (inc (long e)) (.append b ^String (macro j text)))
+        (recur (inc j) (.append b ^String (seg j (ds j)))))
+      (str b))))
+
 (defn- designation-str [d]
   (cond
     (keyword? d) (str "." (name d))
@@ -523,12 +534,7 @@
             (let [xm (meta x) dm (:c/dmacro xm) ds (vec (rest x))]
               (unprintable! x xm)
               ;; c-print-macros-1225: designators I to J an invocation's expansion made (:c/dmacro {I [J TEXT]}): `.TEXT`
-              (recur (+ i 2) (conj out [:el (str (loop [j 0 b (StringBuilder.)]
-                                                   (if (< j (count ds))
-                                                     (if-let [[e text] (get dm j)]
-                                                       (recur (inc (long e)) (.append b (str "." text)))
-                                                       (recur (inc j) (.append b (designation-str (ds j)))))
-                                                     (str b)))
+              (recur (+ i 2) (conj out [:el (str (path-str ds dm (fn [_ d] (designation-str d)) (fn [_ text] (str "." text)))
                                                  " = " (expr-str (els (inc i)) 15 pm (+ off i 1)))])))
             (and (seq? x) (= (first x) 'c/embed)) (fail "#embed in an initializer" x)
             (list-directive? x) (recur (inc i) (conj out [:dir x]))
@@ -545,7 +551,7 @@
       (and m (:c/macro m)) [(:c/macro m) 0]
       (and m (:c/paren m)) [(str "(" (first (expr (vary-meta x dissoc :c/paren))) ")") 0]
       (and m (:c/unprintable m)) (unprintable! x m)
-      (and m (:c/mmacro m) (seq? x) (not= 'offsetof (first x))) [(member-macro-str x (:c/mmacro m)) 1]
+      (and m (:c/mmacro m)) [(member-macro-str x (:c/mmacro m)) 1]
       :else
       (or (literal-text x)
           (cond
@@ -601,16 +607,12 @@
                                                   (drop 2 x)))
                               ")") 0]
                 va-arg [(str "__builtin_va_arg(" (a 1 15) ", " (type-name (nth x 2)) ")") 0]
-                offsetof (let [path (vec (drop 2 x))
-                               [k text] (:c/mmacro m)
-                               k (long (or k 0))
-                               kept (subvec path 0 (- (count path) k))
-                               seg (fn [j d] (cond (zero? j) (name d) (keyword? d) (str "." (name d)) :else (str "[" (expr-str d 16 nil nil) "]")))]
-                           ;; c-print-macros-1225: the path's last K names TEXT's expansion (:c/mmacro)
-                           [(str "__builtin_offsetof(" (type-name (nth x 1)) ", "
-                                 (apply str (map-indexed seg kept))
-                                 (when text (str (when (seq kept) ".") text))
-                                 ")") 0])
+                ;; c-print-macros-1225: the names I to J of the path TEXT's expansion (:c/dmacro {I [J TEXT]})
+                offsetof [(str "__builtin_offsetof(" (type-name (nth x 1)) ", "
+                               (path-str (vec (drop 2 x)) (:c/dmacro m)
+                                         (fn [j d] (if (keyword? d) (str (when (pos? (long j)) ".") (name d)) (str "[" (expr-str d 16 nil nil) "]")))
+                                         (fn [j text] (str (when (pos? (long j)) ".") text)))
+                               ")") 0]
                 types-compatible? [(str "__builtin_types_compatible_p(" (type-name (nth x 1)) ", " (type-name (nth x 2)) ")") 0]
                 convertvector [(str "__builtin_convertvector(" (a 1 15) ", " (type-name (nth x 2)) ")") 0]
                 bit-cast [(str "__builtin_bit_cast(" (type-name (nth x 1)) ", " (a 2 15) ")") 0]
