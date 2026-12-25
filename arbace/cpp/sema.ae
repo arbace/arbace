@@ -5518,17 +5518,29 @@
 (defn- declare-enum!* [scope n]
   (let [;; (queue 492, the checker: an enumeration defined by a qualified name is the named class's or namespace's member,
         ;; its enumerators too, [dcl.enum]/1, [class.mem]: `enum A::B : int { x };` then A::x)
-        scope (or (when-let [q (and (checking?) (seq (:_equal n)))]
+        ;; (cpp-macro-heads-1225: the code generator's too, and `enum V<int>::E : int { a };` of an explicit specialization)
+        scope (or (when-let [q (seq (:_equal n))]
                     (let [e (try (first (lookup-qualified scope (vec q))) (catch arbace.lang.ExceptionInfo _ nil))]
                       (cond (= :ns (:e e)) (:scope e)
                             (= :type (:e e)) (when-let [cid (try (class-id (:ty e)) (catch arbace.lang.ExceptionInfo _ nil))] (:scope (abi/cls cid)))
                             :else nil)))
+                  (when (and (:_tqual n) (not (checking?)))
+                    (let [c (abi/cls (class-id (resolve-type scope (str (:_tqual n)))))]
+                      ;; (with `template <>`, [temp.expl.spec]/1 (1.5): the implicit specialization's own, which keeps the template's from it)
+                      (when (or (:from-primary c) (:from-partial c))
+                        (when-not (:_espec n)
+                          (fail :template "a member enumeration of an implicit specialization defined without template <>: " (:_tqual n) "::" (:name n)))
+                        (when (some #(and (= :type (:e %)) (= :enum (:k (:ty %))) (not (.isEmpty ^java.util.HashMap (:names (:scope (abi/enm (:id (:ty %))))))))
+                                    (.get ^java.util.HashMap (:names (:scope c)) (:name n)))
+                          (fail :template "a member enumeration explicitly specialized after its definition: " (:_tqual n) "::" (:name n)))
+                        (abi/update-cls! (:id c) update :cx-espec-enums (fnil conj #{}) (:name n)))
+                      (:scope c)))
                   scope)
         nm (:name n)
         ;; (cpp-decl2, the checker: a redeclaration of an enumeration declared in the same scope, `enum class E : int;` then its
         ;; definition, declares the same entity, [dcl.enum]/3 (C++23 [dcl.enum]/4): its id kept, so its name finds one type, not
         ;; two ("reference to 'E6' is ambiguous" before: cpp0x/forw_enum6.C)
-        old-id (when (and (checking?) nm)
+        old-id (when nm
                  (some #(when (and (= :type (:e %)) (= :enum (:k (:ty %)))
                                    (= (:path (abi/enm (:id (:ty %)))) (:path scope)))
                           (:id (:ty %)))
@@ -5545,6 +5557,11 @@
                                   n)
                     abi/int*)
                 under)
+        ;; ([dcl.enum]/3: the redeclaration's underlying type and kind are the first's)
+        _ (when (and old-id (not (checking?)))
+            (let [o (abi/enm old-id)]
+              (when (or (not (abi/same-type? under (:under o))) (not= scoped (boolean (:scoped o))))
+                (fail :redecl "an enumeration declared again with another underlying type or kind: " nm))))
         ;; (fault-classes-1223: an enumeration's own alignment, which GCC takes and clang refuses, was dropped)
         _ (when-let [a (when-not (checking?) (attr-align scope n))]
             (when (> (long a) (long (try (abi/align-of under) (catch arbace.lang.ExceptionInfo _ a))))
@@ -26367,7 +26384,7 @@
                                           ;; declaration, an implicit one's class), [expr.const]/16-18: prop6's SS::SS(), X() = default)
                                           (init-for (:ty fl) (let [own (and (cx-p2564?) (cx-main-fn? f) (not (header-node? dn)))
                                                                    at (when own (or (some-> (if (and (:defaulted f) (not (:implicit f))) (:node f) (or (when-not (:implicit f) (:node f)) (:cx-node c))) :range)))
-                                                                   d (binding [*cx-no-imm* (not own) *cx-at-override* (if own (or *cx-at-override* at) *cx-at-override*)] (nsdmi-guard cid fl #(analyze (cond-> ctx (not (checking?)) (assoc :closure-home (member-init-home cid fl) :scope (:scope c))) dn)))] (if (= :init-list (:op d)) d d)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
+                                                                   d (binding [*cx-no-imm* (not own) *cx-at-override* (if own (or *cx-at-override* at) *cx-at-override*)] (nsdmi-guard cid fl #(analyze (cond-> (assoc ctx :scope (:scope c)) (not (checking?)) (assoc :closure-home (member-init-home cid fl))) dn)))] (if (= :init-list (:op d)) d d)) ctx (if (= "InitListExpr" (:kind dn)) :list :copy)))
                                         (catch arbace.lang.ExceptionInfo e
                                           (if (and (checking?) *on-refusal* (map? dn) (:range dn)
                                                    (or (:cx/conv-explicit (ex-data e)) (re-find #"from initializer list would use explicit constructor" (str (.getMessage e)))

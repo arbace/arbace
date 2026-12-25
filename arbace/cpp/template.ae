@@ -6540,9 +6540,9 @@
   the scope of each template's own names around the class is replaced by one of the head's, so that `template <class A> int V<A>::f() { return
   sizeof(T); }` asks the program's T, not V's, and a member's name hides a parameter's ([temp.local]/7). The names had been added within the
   class: 8 for g++'s 40, without a word."
-  [sc heads]
+  [sc heads & [checker?]]
   (let [names (fn [ps] (mapv (comp str :name) ps))]
-    (when (and (not (sema/checking?)) (some (fn [[nms ps _]] (not= (mapv str nms) (names ps))) heads))
+    (when (and (or checker? (not (sema/checking?))) (some (fn [[nms ps _]] (not= (mapv str nms) (names ps))) heads))
       (letfn [(up [s hs]
                 (cond (empty? hs) s
                       (nil? s) (fail :template "a definition outside its class template under more template-heads than its class has")
@@ -6621,7 +6621,7 @@
       :enum (if (contains? (:cx-espec-enums (abi/cls-peek icid)) (:name n))
               (abi/update-cls! icid update :cx-undeclared-names (fnil into #{})
                                (keep #(when (= "EnumConstantDecl" (:kind %)) (:name %)) (kids n)))
-              (binding [sema/*cutoff* Long/MAX_VALUE] (sema/declare-node! (or (header-scope (:scope c) heads) (:scope c)) n)))
+              (binding [sema/*cutoff* Long/MAX_VALUE] (sema/declare-node! (or (header-scope (:scope c) heads true) (:scope c)) n)))
       :fn (let [k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor "CXXConversionDecl" (if (sema/checking?) :method :conv) :method)
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
@@ -9309,6 +9309,37 @@
         (some #(re-find #"\[[^\[\]]*\]\s*(?:\(|\{|mutable\b|->|<)" (str %))
               (cons qt (mapcat (fn [p] [(:qt p) (when (string? (:default p)) (:default p))]) ps))))))
 
+(defn- qualified-partial
+  "The partial specialization of the class template `tid` that the qualifier `qt` of its member `o`, defined outside, names, or nil: the
+  primary; a qualifier of neither is refused (ool-unmatched!)."
+  [tid o cn qt text]
+  (let [t (tmpl tid) forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
+        pt (ool-partial t (:pnames o) forms text)]
+    (ool-unmatched! t pt (:pnames o) forms cn qt)
+    pt))
+
+(defn- keep-member!
+  "The member `o` defined outside the class template `tid` kept with it, or with its partial specialization `pt`, and given to the
+  specializations already made."
+  [tid o pt]
+  (if pt
+    (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o) %) ps)))
+        (doseq [[_ cid] (:insts (tmpl tid))]
+          (when-let [pb (:from-partial (abi/cls cid))] (when (= (:id pt) (first pb)) (attach-one! tid cid o (rest pb))))))
+    (do (upd-tmpl! tid update :ool (fnil conj []) o)
+        (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-one! tid cid o))))))
+
+(defn- member-enum!
+  "cpp-macro-heads-1225, [temp.mem.enum]: `template <class A> enum V<A>::E : int {...};`, a member enumeration of a class
+  template, or of its member class or partial specialization, defined outside it: \"unknown type A\" before. :template when taken, else nil."
+  [scope n]
+  (when (and (:_tnames n) (:_body n))
+    (when-let [[cn qt nested] (ool-qualifier* n (str (:_tqual n) "::"))]
+      (let [tid (ool-class-template scope cn qt)
+            o {:k :enum :node (dissoc n :_tqual :_tnames :_tps :_tbegin :_treq) :pnames (vec (:_tnames n)) :nested nested}]
+        (keep-member! tid o (qualified-partial tid o cn qt (or (node-text n) "")))
+        :template))))
+
 (defn- cx-member-enum!
   "cpp-read-tail4 (the checker), [temp.mem.enum]: `template <typename T> enum S<T>::E : int { b };` (the parser's :_tnames), an
   out-of-line definition of a member enumeration of the class template S, kept among S's out-of-line members and given to each
@@ -9322,10 +9353,7 @@
           tid (when cn (find-template scope cn :class))]
       (cond
         (and tid (:_tnames n) (:_body n))
-        (let [o {:k :enum :node (dissoc n :_tqual :_tnames :_tps :_tbegin :_treq) :pnames (vec (:_tnames n))}]
-          (upd-tmpl! tid update :ool (fnil conj []) o)
-          (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls-peek cid)) (try (attach-one! tid cid o) (catch arbace.lang.ExceptionInfo _ nil))))
-          :template)
+        (do (try (member-enum! scope n) (catch arbace.lang.ExceptionInfo _ nil)) :template)
         (and tid (nil? (:_tnames n)) (not (:_body n)) (:name n))
         (let [ty (try (abi/unq (sema/resolve-type scope (str (:_tqual n)))) (catch arbace.lang.ExceptionInfo _ nil))]
           (when (and (map? ty) (abi/class? ty) (not (dependent? ty)) (= tid (:tmpl (abi/cls-peek (:id ty)))))
@@ -9424,18 +9452,8 @@
                 {:k :class :node rec :pnames (mapv :name (tparams n)) :nested nested})
             ;; (cpp-macro-heads-1225, the code generator: a member class of a partial specialization, `template <class A> struct V<A *>::In {...}`,
             ;; as its other members: it had gone to the primary's)
-            pt (when-not (sema/checking?)
-                 (let [t (tmpl tid) text (or (heads-text rec) "")
-                       forms (let [f (ct/parse-type qt)] (when (and (seq? f) (= '<> (first f))) (nnext f)))
-                       pt (ool-partial t (:pnames o) forms text)]
-                   (ool-unmatched! t pt (:pnames o) forms cn qt)
-                   pt))]
-        (if pt
-          (do (upd-tmpl! tid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o) %) ps)))
-              (doseq [[_ cid] (:insts (tmpl tid))]
-                (when-let [pb (:from-partial (abi/cls cid))] (when (= (:id pt) (first pb)) (attach-one! tid cid o (rest pb))))))
-          (do (upd-tmpl! tid update :ool (fnil conj []) o)
-              (doseq [[_ cid] (:insts (tmpl tid))] (when (:from-primary (abi/cls cid)) (attach-one! tid cid o)))))
+            pt (when-not (sema/checking?) (qualified-partial tid o cn qt (or (heads-text rec) "")))]
+        (keep-member! tid o pt)
         :template)
     (let [pattern (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))
           scope0 (class-key-scope scope n)
@@ -10351,7 +10369,7 @@
         ;; an explicit specialization of a member of a class template's specialization (template <> int Box<int>::get())
         (re-find #"^\s*template\s*<\s*>" text) (explicit-member-spec! scope n)
         :else nil))
-    "EnumDecl" (cx-member-enum! scope n)
+    "EnumDecl" (if (sema/checking?) (cx-member-enum! scope n) (member-enum! scope n))
     ;; (cpp-sema-inst (4), the checker: an explicit specialization of a conversion function template of a class named by a plain
     ;; qualifier, `template <> A::operator D&();` ([temp.expl.spec]/1), the template's specialization, as a member function
     ;; template's above: before, a member declared anew, a candidate of its own (cpp0x/fntmpdefarg2a.C))
