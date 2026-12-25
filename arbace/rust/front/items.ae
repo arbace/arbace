@@ -490,7 +490,7 @@
   predicate's bounded type of the kind (late.rs' AnonymousReportError of the bounds): any item's parameters' bounds and its where predicates
   (a function's, a type's, an impl's, a trait's, a generic associated type's), a trait's supertraits and its associated types' bounds;
   E0658 of each argument `impl Trait` of a function, with a body or without, not async, that leaves out a lifetime: a reference without one
-  or with `'_`, a path's `'_` or the lifetimes it leaves out, a trait object's trait's, not within an Fn sugar or a fn pointer
+  or with `'_`, a path's `'_` or the lifetimes it leaves out, a trait object's trait's, a `'_` bound, not within an Fn sugar or a fn pointer
   (anonymous lifetimes in `impl Trait` are unstable). rustc 1.99.1's answers of 2026-12-24 (rust-lifetime-names-1224); fault
   rf-bound-lifetimes"
   [d]
@@ -511,44 +511,56 @@
           impls (when (and fns? (not (:async (:header n))))
                   (let [acc (atom [])] (hir-walk (fn [t own] (when (and (not own) (= :impl-param (:kind t))) (swap! acc conj t)) false) (mapv :ty (:params n)) false) @acc))]
       (concat (map #(at d % "E0106" "missing lifetime specifier") (distinct ts))
-              (for [ip impls :when (or (hidden-object? d ip) (some #(and (map? (:trait %)) (under? (:trait %))) (:bounds ip)) (found anon (:bounds ip)))]
+              (for [ip impls :when (or (hidden-object? d ip) (some #(or (= "'_" (:lifetime %)) (and (map? (:trait %)) (under? (:trait %)))) (:bounds ip)) (found anon (:bounds ip)))]
                 (at d ip "E0658" "anonymous lifetimes in `impl Trait` are unstable"))))))
 
 (defn- binder-elision-errors
-  "E0106 of a fn pointer's or an Fn sugar's (`Fn(..) -> ..`) output that elides a lifetime where its inputs elide none or more than one
-  (a reference's without one or with `'_`, a path's `'_` or the lifetimes it leaves out, a trait object's trait's): anywhere in D's
-  signature, its body's types left out. A type whose lifetimes are not known here (`Self`, an alias, a library's type of lifetimes) makes it
-  taken. a29f's finding and rustc 1.99.1's answers of 2026-12-24 (rust-lifetime-names-1224); fault rf-binder-elision"
+  "E0106 of a fn pointer's or an Fn sugar's (`Fn(..) -> ..`) output that elides a lifetime where its inputs do not give exactly one
+  (resolve_fn_signature's elision candidates): taken when exactly one input has lifetimes and they are one, counted by input first, each
+  elided one its own (a reference's without one or with `'_`, a path's `'_` or the lifetimes its type, alias or trait leaves out) and a
+  named one or 'static by its name, a trait object's written bound too; `Self` has none; a nested fn pointer's or Fn sugar's are its own.
+  Anywhere in D's signature, its body's types left out (a gap: SPEC.md §15.5). A type whose lifetimes are not known here (a projection,
+  a path not resolved) makes it taken. a29f's findings and rustc 1.99.1's answers of 2026-12-24 and 25 (rust-lifetime-names-1224); fault
+  rf-binder-elision"
   [d]
   (when (not= tc/*fault* "rf-binder-elision")
     (let [out (atom [])
           lts (fn [p] (count (filter #(and (= :lifetime (:kind %)) (not (:fresh %))) (:params (c/generics-any p)))))
           res (fn [path] (try (c/in-def (:id d) (c/res-def path)) (catch Exception _ nil)))
-          known? (fn [[k _ kd :as r]] (or (#{:prim :param} k) (and (= :local k) (not= "TyAlias" (str kd)))
-                                          (and (= :ext k) (#{"Struct" "Enum" "Union" "Trait"} (str kd)) (zero? (long (lts (second r)))))))
-          path-elided (fn [path] (let [r (res path) as (:args (:args (peek (vec (:segs path))))) under (count (filter #(= "'_" (:lifetime %)) as))]
-                                   (cond (not (known? r)) nil
-                                         (and (not-any? :lifetime as) (#{:local :ext} (first r)) (not (:paren (:args (peek (vec (:segs path))))))) (+ under (long (lts (second r))))
-                                         :else under)))
-          ;; the inputs' elided lifetimes, nil when one of them is not known (a reference outside a signature has no lifetime written in: nil)
-          count-in (fn [ins] (let [n (atom 0) bad (atom false)]
+          one (fn [l] (if (contains? #{nil "'_"} l) (gensym "elided") l))
+          ;; a path's lifetimes ([NAME-OR-FRESH...]), nil when not known
+          path-lts (fn [path] (let [as (mapcat #(:args (:args %)) (:segs path)) ls (keep #(when (contains? % :lifetime) (one (:lifetime %))) as)
+                                    [k p kd :as r] (res path)]
+                                (cond (seq ls) ls
+                                      (:paren (:args (peek (vec (:segs path))))) []
+                                      (or (#{:prim :param :self-alias} k)) []
+                                      (and (#{:local :ext} k) (#{"Struct" "Enum" "Union" "TyAlias" "Trait"} (str kd))) (repeatedly (lts p) #(gensym "elided"))
+                                      :else nil)))
+          ;; an input's lifetimes, a set, or :bad when one is not known
+          input-lts (fn [in] (let [s (atom #{}) bad (atom false)]
                                (hir-walk (fn [t own]
                                            (when-not own
                                              (case (:kind t)
-                                               :ref (when (or (:unwritten t) (contains? #{nil "'_"} (:lifetime t))) (swap! n inc))
-                                               :path (if-let [c (path-elided (:path t))] (swap! n + c) (reset! bad true))
-                                               :dyn (doseq [b (:bounds t) :when (map? (:trait b))] (if-let [c (path-elided (:trait b))] (swap! n + c) (reset! bad true)))
+                                               :ref (swap! s conj (if (:unwritten t) (gensym "elided") (one (:lifetime t))))
+                                               :path (if-let [ls (path-lts (:path t))] (swap! s into ls) (reset! bad true))
+                                               :dyn (doseq [b (:bounds t)]
+                                                      (cond (map? (:trait b)) (if-let [ls (path-lts (:trait b))] (swap! s into ls) (reset! bad true))
+                                                            (contains? b :lifetime) (swap! s conj (one (:lifetime b)))))
                                                (:tup :slice :array :ptr :never :infer :fnptr) nil
                                                (reset! bad true)))
                                            false)
-                                         ins false)
-                               (when-not @bad @n)))
+                                         in false)
+                               (if @bad :bad @s)))
           elided-out (fn [o] (found (fn [t own] (and (not own) (or (and (= :ref (:kind t)) (or (:unwritten t) (contains? #{nil "'_"} (:lifetime t))))
                                                                     (and (= :path (:kind t)) (some #(= "'_" (:lifetime %)) (:args (:args (peek (vec (:segs (:path t))))))))
                                                                     (hidden-path? d t) (hidden-object? d t))))
                                     o))
           check! (fn [ins o] (when-let [t (when (map? o) (elided-out o))]
-                               (let [c (count-in (vec ins))] (when (and c (not= 1 c)) (swap! out conj (at d t "E0106" "missing lifetime specifier"))))))]
+                               (let [ss (mapv input-lts ins)]
+                                 (when-not (some #{:bad} ss)
+                                   (let [given (filter seq ss)]
+                                     (when-not (and (= 1 (count given)) (= 1 (count (first given))))
+                                       (swap! out conj (at d t "E0106" "missing lifetime specifier"))))))))]
       ((fn walk [x]
          (cond (map? x) (when-not (or (= :expr (:node x)) (and (#{:item :assoc} (:node x)) (not (identical? x (:node d)))))
                           (cond (= :fnptr (:kind x)) (check! (:inputs x) (:output x))

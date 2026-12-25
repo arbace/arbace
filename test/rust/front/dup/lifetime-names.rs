@@ -1105,3 +1105,199 @@ pub trait Parse { type Out<'s>; fn parse<'s>(&self, s: &'s str) -> Self::Out<'s>
 pub fn count<P>(p: &P) -> usize where P: for<'s> Parse<Out<'s> = Vec<&'s str>> { p.parse("a b").len() }
 trait P2 { type Out; } fn main() {}
 fn w<P: for<'s> P2<Out = &'s str>>(p: P) {} //~ E0582
+//# lt-ok-elide-named-struct
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+struct A<'a>(fn(&'a u8) -> &u8);
+//# lt-ok-elide-named-sugar
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a<'a>(g: &dyn Fn(Foo<'a>) -> &u8) {}
+//# lt-ok-elide-static-bound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn b<T: Fn(&'static str) -> &str>(t: T) {}
+//# lt-ok-elide-static-alias
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+type B = fn(&'static u8) -> &u8;
+//# lt-ok-elide-for
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+type C = for<'x> fn(&'x u8, u8) -> &u8;
+//# lt-ok-elide-object-named
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn c<'a>(h: Box<dyn Fn(Box<dyn Tr<'a>>) -> Foo>) {}
+//# lt-ok-elide-two-same
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn c<'a>(i: impl Fn(Two<'a, 'a>) -> &u8) {}
+//# lt-x-e0106-elide-named-mix
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a<'a>(f: fn(&'a u8, &u8) -> &u8) {} //~ E0106
+//# lt-x-e0106-elide-static-mix
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a(f: fn(&'static u8, &u8) -> &u8) {} //~ E0106
+//# lt-x-e0106-elide-object-bound
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a(g: fn(Box<dyn Tr + '_>) -> &u8) {} //~ E0106
+//# lt-x-e0106-elide-object-static
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a(i: fn(&(dyn No + 'static)) -> &u8) {} //~ E0106
+//# lt-x-e0106-elide-named-two-params
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a<'a>(f: fn(&'a u8, &'a u8) -> &u8) {} //~ E0106
+//# lt-x-e0658-impl-bound-anon
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn c(w: impl No + '_) {} //~ E0658
+//# lt-x-e0106-elide-self
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+struct S<'a>(&'a u8); impl<'a> S<'a> { fn a(&self, f: fn(Self) -> &u8) {} } //~ E0106
+//# lt-ok-elide-self-ref
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+struct S<'a>(&'a u8); impl<'a> S<'a> { fn a(&self, g: fn(&Self) -> &u8) {} } struct P; impl P { fn b(f: fn(&Self) -> &u8) {} }
+//# a29f3-r-alias
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+type A = fn(Al) -> &u8; type B = fn(Ap, &u8) -> &u8; fn a(f: fn(Al) -> Foo, g: fn(Al<'_>) -> Al<'_>, h: &dyn Fn(Al) -> Al) {}
+//# a29f3-r-generic
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a<T, F: Fn(&T) -> &T>(f: F) {} fn b<T: Copy>(f: fn(Gl<T>) -> &T, g: impl Fn(&G<T>) -> Option<&T>, h: fn(G<&T>) -> &T, i: fn(&[T; 3]) -> &[T], j: fn((&T, u8)) -> &T, k: fn(*const T, &T) -> &T) {} fn c(f: fn(std::slice::Iter<u8>) -> &u8, g: fn(std::str::Chars<'_>) -> &str, h: fn(&std::cell::Ref<u8>), i: fn(std::borrow::Cow<str>) -> &str) {} fn d<I: Iterator>(f: impl Fn(&I::Item) -> &u8) where for<'x> I: Tr<'x> {}
+fn e<T>(f: T) where T: Fn(&str) -> &str, T: Wa<fn(&u8) -> &u8> {} struct F<T: Fn(&str) -> &str>(T); impl<T: Fn(&str) -> &str> F<T> { fn m(&self) -> &dyn Fn(&str) -> &str { &self.0 } } const K: fn(&u8) -> &u8 = |x| x; static L: &[fn(&str) -> &str] = &[];
+//# a29f3-r-impl
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+const fn a<'a>(x: &'a u8) {} async fn b(x: impl Tr<'_>, y: impl Iterator<Item = &u8>, z: impl Fn(&u8) -> &u8) {} fn c(x: impl Fn(&u8), y: impl for<'x> Fn(&'x u8) -> &'x u8, z: &impl No, w: impl No + '_, v: impl Into<Option<fn(&u8) -> &u8>>) {} fn d(x: impl Iterator<Item = &'static u8>, y: impl Iterator<Item = Box<dyn Fn(&u8) -> Foo>>) {} fn e<'a>(x: impl Tr<'a>, y: impl Wa<Foo<'a>>, z: impl Wa<dyn No>) {} const fn f(x: &(impl No + ?Sized)) {} extern "C" fn g(x: &impl No) {} //~ E0658
+//# a29f3-r-named
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+struct A<'a>(fn(&'a u8) -> &u8); fn a<'a>(f: fn(&'a u8, &'a u8) -> &u8, g: &dyn Fn(Foo<'a>) -> &u8) {} fn b<T: Fn(&'static str) -> &str>(t: T) {} type B = fn(&'static u8) -> &u8; type C = for<'x> fn(&'x u8, u8) -> &u8; fn c<'a>(h: Box<dyn Fn(Box<dyn Tr<'a>>) -> Foo>, i: impl Fn(Two<'a, 'a>) -> &u8) {} //~ E0106
+//# a29f3-r-objects
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a(f: fn(Box<dyn Tr>) -> &u8, g: fn(Box<dyn Tr + '_>) -> &u8, h: &dyn Fn(&dyn No) -> &u8, i: fn(&(dyn No + 'static)) -> &u8) {} type A = fn(&dyn Fn(&u8) -> &u8) -> &u8; type B = fn(&fn(&u8, u8) -> &u8, u8) -> &u8; type C = Box<dyn Fn(&dyn Fn(Foo, Foo)) -> &u8>; //~ E0106 E0106
+//# a29f3-r-self
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+struct S<'a>(&'a u8); impl<'a> S<'a> { fn a(&self, f: fn(Self) -> &u8, g: fn(&Self) -> &u8) {} fn b(f: &dyn Fn(&Self) -> &u8) -> Self { panic!() } } struct P; impl P { fn a(f: fn(&Self) -> &u8, g: impl Fn(&mut Self) -> &Self) {} } trait X { type I; fn a(f: fn(&Self) -> &Self::I) where Self: Sized; fn b(f: fn(&Self::I) -> &u8, g: &dyn Fn(<Self as X>::I, &u8) -> &u8); } //~ E0106
+//# a29f3-w-alias2
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+type A = fn(Al, Al) -> &u8; //~ E0106
+//# a29f3-w-foo2
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+type A = fn(Two) -> &u8; //~ E0106
+//# a29f3-w-mix
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a<'a>(f: fn(&'a u8, &u8) -> &u8) {} //~ E0106
+//# a29f3-w-named2
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a<'a, 'b>(f: fn(&'a u8, &'b u8) -> &u8) {} //~ E0106
+//# a29f3-w-none
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+type A = fn(u8) -> &u8; //~ E0106
+//# a29f3-w-static2
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+fn a(f: fn(&'static u8, &u8) -> &u8) {} //~ E0106
+//# a29f3-w-two
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+trait Tr<'a> { fn t(&self) {} } trait Tq<'a, T> {} trait No { } trait Wa<T: ?Sized> {} struct Foo<'a>(&'a u8); struct Two<'a, 'b>(&'a u8, &'b u8); type Al<'a> = Foo<'a>; type Ap = u8; struct G<T>(T); struct Gl<'a, T>(&'a T);
+fn main() {}
+type A = fn(&u8, &u8) -> &u8; //~ E0106
