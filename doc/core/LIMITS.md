@@ -46,6 +46,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
 | an object, structure or union of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused in gcc's words | c/SPEC §13.1 | test/c/refused/sizes.c | built |
+| a structure's member without a type, `struct S { const x; }` | **unchecked**: an int, as C89 had it; gcc 15.2 refuses it from C99 on | none | none | built |
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
 | `<immintrin.h>`'s `_mm_rcp_ps`, `_mm_rsqrt_ps`, `_mm256_rsqrt_ps` (a processor's own table) | declared only: a call is refused, or stops: "undefined function _mm_rsqrt_ps"; other names not in c/include are not declared | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
 | C23's `roundeven`, `roundevenf`, `roundevenl` of a value that is no constant | the link refuses it by name, as gcc's does here: musl 1.2.6 neither declares nor defines it (gcc has it in line only with `-msse4.1`); a constant is folded | c/SPEC §7.9 | the link | built (gcc's answer) |
@@ -58,7 +59,6 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
 | `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
-| a 32-bit parameter of a function called through a pointer of another type | **unchecked**: keeps the caller's 64 bits | c/SPEC §13.2 | test/c/call-types/r4a.c, `r4.limit` | asked |
 | other undefined behaviour: uninitialized objects, bounds, races, `i++ + i++` | **unchecked**: ci's memory decides; the checked mode reports bad addresses | c/SPEC §13.2 | class `ub` | batch 12-22 |
 | arithmetic of two NaN constants | other: the default NaN, gcc gives the first operand's payload | §61 | none | built |
 
@@ -105,6 +105,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
+| a wrong program, on the way to an executable | **unchecked**: neither road asks the front end's checker (arbace.repr.cpp.dg, the conformance tests'), only the generator refuses. Of 22 one-line programs g++ 15.2 and clang++ both refuse, 16 are built; the checker refuses 13 of the 16 | none | none | built (silent-left-1224; its wiring is cpp-checker-road-1224's) |
 | a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class template's specialization's alignment where the class is needed complete | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
 | the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
 | an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
@@ -278,6 +279,8 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 
 | road | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|---|
+| LLVM, both, and C++ by clang's IR | a class aligned at 16 bytes that travels in registers, `struct alignas(16) E { long a, b; }`, given to a variadic function at an odd slot, or one of a single double | **unchecked**: va_arg reads the wrong bytes (1340 for 1234). The IR passes plain i64s and doubles, and the callee places its cursor by the very code it has for `struct { __int128 v; }` (the two differ only in how a member is then loaded), which is right, so a refusal there would take right programs. Our own C++ generator refuses the call, `va-align` | §51 | test/cpp/selftest/silent/abi-va-registers-odd.cpp (ours) | built (c-va-align-1224) |
+| native executable | `__builtin_va_arg_pack ()` behind own arguments whose size is no multiple of the greatest alignment, 16 or more, of any variadic argument of the program | refused by name | c/SPEC §7.9 | none | built (c-va-align-1224) |
 | MLIR | the target's own operations (AMX, AVX-512, `llvm.inline_asm`), variadic calls | refused `amx`, `lli-x86`, `asm`, `varargs` | §35.12 | test/core/kernel/mlir-flat-census.edn | built |
 | MLIR | about 50 shapes of ops: a scalable vector whose length changes under a condition, unranked memrefs in loops, an i128 as a number, sparse kernels' rarer forms | refused by the class's name | §35.2 to §35.12 | the same, 19 of 1,240 runs | built |
 | MLIR | a tensor | other: never freed | §35.7 | none | built (MLF-4) |
@@ -286,7 +289,6 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | inline and module assembly, scalable vectors, `ifunc`, an alias of a variable, operand bundles with a meaning, prefix data | refused by class | §13.9, §57 | test/core/kernel/llvm-bundle.ll and kin | batch 12-22, built |
 | LLVM, both | another target's `va_list`; pointers or indexes that are not 64 bits; a triple other than x86_64 with no data layout | refused `target`, `datalayout` | §57 | test/core/kernel/llvm-real-refused, `llvm-as270-gep.ll` | built |
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |
-| LLVM, both, and C++ | a variadic argument aligned at 16 bytes or more (a long double, an `__int128`, an over-aligned class) at a place that is not a multiple of its alignment, to a callee of the module or through a pointer | refused `va-align`: ci lays them every 8 bytes, unpadded (c-va-align-1224 to cure) | §51 | test/core/kernel/llvm-va-align.ll | main, 12-24 |
 | evaluator, on LLVM's IR, so C++ and Rust | a loop without a call that waits for a signal's handler, `while (!flag) ;` of a volatile flag | **never ends**: no switch point on a branch between blocks, the handler never runs; native code ends it | c/SPEC §12.1 | none (test/cpp/codegen/volatile-reads.cpp, 60 s) | asked |
 | LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
@@ -372,5 +374,5 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
 - §44.10 against §44.9 and §44.11, on threads: corrected, above.
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
-- The journal's batch confirmations against four rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile,
-  x86's order): the batch covers them by its words, and no one put them to the user singly. Open.
+- The journal's batch confirmations against three rows marked "asked" (`-ftrapv`, the packed volatile, x86's order): the
+  batch covers them by its words, and no one put them to the user singly. Open.

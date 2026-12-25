@@ -145,18 +145,36 @@
 (defn decay-to-index? [^HashMap us o]
   (every? (fn [[o2 i2]] (and (= "place.index" (oname o2)) (= 0 i2))) (.get us (first (results o)))))
 
+(defn- array-in? "Whether a structure or union of type t holds an array." [recs t]
+  (let [t (un t)]
+    (and (#{:struct :union} (:k t)) (boolean (some #(or (= :array (:k (un (:t %)))) (array-in? recs (:t %))) (:members (rec-of recs t)))))))
+
+(def ^:private array-part-fault? (= "array-part" (System/getenv "CGO_FAULT")))
+
+(defn- array-part?
+  "Whether the use [o i] of a place reads or assigns a structure holding an array whose value a comma, an arm or a member takes:
+  `a[P ()] = (V (), e).v[1]` reads e's element after P, and a Go variable has no address to hold for it (cgo copied it before P).
+  Fault (test/c/run/assign-order.c): array-part, no such use seen."
+  [recs ^HashMap us [o i]]
+  (and (or (= "flat.load" (oname o)) (and (= "flat.store" (oname o)) (= 0 i))) (not array-part-fault?)
+       (seq (results o))
+       (some (fn [[o2]] (#{"scf.yield" "place.member"} (oname o2))) (.get us (first (results o))))
+       (array-in? recs (:c.type (attrs o)))))
+
 (defn place-fate
   "A place value v's fate under the uses us: :ok, or [:escape CONSUMER] (its address taken, decayed into anything but an
-  index, given to va_start or va_arg, yielded by a region, passed as a place)."
-  [^HashMap us v]
+  index, given to va_start or va_arg, yielded by a region, passed as a place, a part of an array in it read of its value: array-part?)."
+  ([us v] (place-fate (:recs *ctx*) us v))
+  ([recs ^HashMap us v]
   (loop [todo [v]]
     (if (empty? todo)
       :ok
       (let [x (peek todo) todo (pop todo)
             cs (.get us x)
-            bad (first (remove (fn [[o]]
+            bad (first (remove (fn [[o :as use]]
                                  (case (oname o)
-                                   ("flat.load" "flat.store" "flat.update" "place.init" "place.member" "num.part" "place.ref") true
+                                   ("flat.load" "flat.store") (not (array-part? recs us use))
+                                   ("flat.update" "place.init" "place.member" "num.part" "place.ref") true
                                    "flat.decay" (decay-to-index? us o)
                                    false))
                                cs))]
@@ -170,7 +188,7 @@
                                         ("place.member" "num.part" "place.ref") (results o)
                                         "flat.decay" (mapcat (fn [[o2]] (results o2)) (.get us (first (results o))))
                                         []))
-                                    cs))))))))
+                                    cs)))))))))
 
 (defn fate-cause [fate]
   (when (vector? fate)
@@ -327,7 +345,7 @@
                   ;; or an empty one reading a volatile object in an input operand, which the builder does not evaluate
                   ;; (queue 822, CR4b-Q17 (a): left machine, ci's own deviation from gcc)
                   (some (fn [[o]] (and (= "mach.asm" (oname o))
-                                       (or (not (build/empty-asm? (cs/undatum (:c.form (attrs o))))) (contains? vasm o))))
+                                       (or (not (build/empty-asm? (cs/undatum (:c.form (attrs o))))) (build/asm-effect-inputs? (cs/undatum (:c.form (attrs o)))) (contains? vasm o))))
                         ops)
                   (conj :asm)
                   ;; labels as values (queue 822, CR4b-Q22 (a)): the raiser takes them (ci's addresses, goto * a switch) but
@@ -343,7 +361,7 @@
                   (goto-into-block? ops) (conj :goto-into-block)
                   (jump-out-of-stmt-expr? ops) (conj :jump-out-of-stmt-expr))
         objs (local-objects ops)
-        obj-fates (vec (for [[o kind t] objs] [o kind t (place-fate us (first (results o)))]))
+        obj-fates (vec (for [[o kind t] objs] [o kind t (place-fate recs us (first (results o)))]))
         own (remove (fn [[_ kind]] (= kind :static)) obj-fates)
         p2 (cond-> (set (keep (fn [[_ _ _ f]] (fate-cause f)) own))
              ;; a varargs definition's frame holds its arguments past its parameters (ci's VA area): P1 (queue 803; machine
@@ -360,7 +378,7 @@
                    ops) (conj :union-value))
         srefs (vec (for [[o] ops :let [e (get-in (attrs o) [:c.res :entry])]
                          :when (and (= "place.ref" (oname o)) (empty? (operands o)) (:file-scope e) (= :obj (:kind e)))]
-                     [(skey tu e) (place-fate us (first (results o)))]))
+                     [(skey tu e) (place-fate recs us (first (results o)))]))
         p3 (cond-> #{}
              (some (fn [[o]] (and (ptr-result? o) (not (and (= "flat.decay" (oname o)) (decay-to-index? us o))))) ops) (conj :pointer)
              (some (fn [[o]] (#{"flat.deref" "place.arrow"} (oname o))) ops) (conj :pointer)
@@ -492,7 +510,7 @@
         init-fates (for [v vars :let [us (uses (:init v))] [x] (:init v)
                          :let [e (get-in (attrs x) [:c.res :entry])]
                          :when (and (= "place.ref" (oname x)) (empty? (operands x)) (:file-scope e) (= :obj (:kind e)))]
-                     [(static-key (:tu v) e) (place-fate us (first (results x)))])
+                     [(static-key (:tu v) e) (place-fate recs us (first (results x)))])
         defined (set (map :name facts))
         ;; a static is a Go variable when no reference lets its address out, its initializer holds no address, no machine
         ;; function names it, and its type has no union; one the unit does not define is libc's data

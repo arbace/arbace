@@ -199,7 +199,7 @@
   (try (f) (catch arbace.lang.ExceptionInfo e
              (if (:cgo/machine (ex-data e)) (machine! cause (.getMessage e)) (throw e)))))
 
-(def ^:dynamic *p* nil)   ; the program's: :recs {N rec} :uchar :defined #{C name} :rname {C name sym} :externs (atom {name type})
+(def ^:dynamic *p* nil)   ; the program's: :recs {N rec} :uchar :trapv :defined #{C name} :rname {C name sym} :externs (atom {name type})
 (def ^:dynamic *f* nil)   ; the function's (an atom): :names {place-value sym} :mut #{place-value} :n :labels :used #{label} :unsafe
 (def ^:dynamic *uses* nil) ; value -> number of uses (HashMap), over the function
 (def ^:dynamic *cons* nil) ; value -> [[consumer-op-name operand-position] ...], over the function
@@ -242,7 +242,7 @@
 (defn- cplx-t? "A complex type's Rust type ({:cplx PART :name S}, cplx-type!: 818-D2)." [t] (and (map? t) (contains? t :cplx)))
 (defn- f80-t? "long double's Rust type (818-D1): x87's 80 bits in a u128, c2r_rt's f80_* its arithmetic." [t] (= 'f80 t))
 
-(declare conv-ptr conv-vec str-ptr null-form in-unsafe rust-name bare part-name own-name ext-name lit-form to-int binary negate conv fresh! str-type zero-form has-ptr?)
+(declare conv-ptr conv-vec str-ptr null-form in-unsafe rust-name bare part-name own-name ext-name lit-form to-int binary negate trapv-binary trapv-negate conv fresh! str-type zero-form has-ptr?)
 (defn- ptr-t? [t] (and (map? t) (contains? t :ptr)))
 (defn- fnp-t? [t] (and (map? t) (contains? t :fnp)))
 (defn- struct-t? [t] (and (map? t) (contains? t :struct)))
@@ -469,6 +469,21 @@
         :else (quot (long (first (get int-info r [8]))) 8)))
 
 (declare rsize)
+(defn- seen-align
+  "c-align16-1224 (SPEC §15.20): the alignment that an object of the entries ES and the Rust type R has from its size, the builder's
+  (arbace.c.build's room-align, gcc's on x86-64; the psABI's 16 for an array of 16 bytes or more), when a function reads its
+  address as an integer (:seen, seen-objects); else 1, since nothing in the unit sees it. A static's own `aligned` puts it out
+  of force. C2R_FAULT seen-align: 1."
+  ^long [es r]
+  (if (or (fault? "seen-align") (nil? (:seen *p*)) (not-any? #(.containsKey ^java.util.IdentityHashMap (:seen *p*) %) es)
+          (not (or (vector? r) (struct-t? r))))
+    1
+    (let [e (first es) n (long (rsize r)) static (or (:file-scope e) (:static (:m e)))]
+      (cond (and static (some #(or (:dalign %) (:c/declared-align (:m %))) es)) 1
+            (and static (not (:thread_local (:m e))) (>= n 32)) 32
+            (>= n 16) 16
+            (and static (>= n 8)) 8
+            :else 1))))
 ;; An object aligned over its type (GNU's `aligned`, _Alignas, a typedef's; SPEC §15.20): Rust gives an object no alignment but
 ;; its type's, so its type is `c2r_rt::AlignN<T>` (`#[repr(C, align(N))] pub struct AlignN<T>(pub T)`), the object its one field,
 ;; `x.0`, wherever it is named: its name in *p* and *f* is that symbol, its declaration (align-type, align-init) the wrapper's.
@@ -476,9 +491,10 @@
 ;; alignment puts it either way.
 (defn- over-align
   "The alignment N of the declaration entries ES (a name's, a local's) of an object of C type T and Rust type R when over R's,
-  else nil. C2R_FAULT over-align: nil, the alignment lost."
+  else nil: GNU's `aligned`, and the one an object has from its size (seen-align) where its address is read as an integer.
+  C2R_FAULT over-align: nil, the alignment lost."
   [es t r]
-  (let [n (reduce max 1 (map long (keep identity (cons (:talign (un t)) (map :dalign es)))))]
+  (let [n (reduce max (seen-align es r) (map long (keep identity (cons (:talign (un t)) (map :dalign es)))))]
     (when (and (not (fault? "over-align")) (not (va-t? r)) (> (long n) (long (ralign r)))) n)))
 (defn- field-0 "The wrapped object's name, `S.0`." [s] (symbol (str s ".0")))
 (declare rsize)
@@ -1248,7 +1264,8 @@
   its imaginary part 0 (818-D2's rule before item 481)."
   [h x y r]
   (let [P (:cplx r)
-        bn (fn [o p q] (binary o p q P))]
+        ;; (-ftrapv: an integer part's + - * checked, trapv-binary; gcc's lowered parts are, main's g++ run of ftrapv-1224)
+        bn (fn [o p q] (if (int-t? P) (trapv-binary o p q P nil) (binary o p q P)))]
     (if (or (int-t? P) (fault? "cx-real-complex"))
       (cplx-bound [(conv x r) (conv y r)]
         (fn [A B C D]
@@ -1298,7 +1315,8 @@
   [h x r]
   (case h
     + x
-    (cplx-bound [x] (fn [A B] (cplx-lit r (if (= h '-) (negate A (:cplx r)) A) (negate B (:cplx r)))))))
+    (let [ng (fn [v P] (if (and (:trapv *p*) (int-t? P)) (trapv-negate v P nil) (negate v P)))] ; (-ftrapv, ftrapv-1224)
+      (cplx-bound [x] (fn [A B] (cplx-lit r (if (= h '-) (ng A (:cplx r)) A) (ng B (:cplx r))))))))
 
 (defn- cplx-cmp
   "== or != of two complex values at Rust type r: both parts equal (ci's part-eq: a NaN part unequal)."
@@ -1594,6 +1612,28 @@
     (float-t? t) {:e (list '- (:e v)) :t t :fx (:fx v)}
     (= :method *wrap*) {:e (list '.wrapping_neg (typed-lit v)) :t t :fx (:fx v)}
     :else {:e (list 'as (list '- (:e (conv v (widen t '+)))) t) :t t :fx (:fx v)}))
+
+;; -ftrapv (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main; SPEC §15.3): the program's own + - * and unary - of a
+;; signed int, long, long long or __int128 (Rust's i32, i64, i128), ++, -- and the compound assignments, through c2r_rt's
+;; addv_T, subv_T, mulv_T and negv_T, abort where gcc's code aborts (libgcc's __addvsi3 and its kin); a constant's fold, an
+;; atomic's arithmetic and a bit-field's own type wrap as before
+(defn- trapv-binary
+  "binary h over x and y at t, as -ftrapv's (the program's *p* :trapv) where op's operation is one gcc checks."
+  [h x y t op]
+  (let [a (when (and (:trapv *p*) (#{'+ '- '*} h) (#{'i32 'i64 'i128} t) (nil? (when op (own-op op)))) (to-int x t))
+        b (when a (to-int y t))]
+    (if (and a (not (and (some? (:c a)) (some? (:c b)))))
+      {:e (list (rt! (str ({'+ "addv" '- "subv" '* "mulv"} h) "_" t)) (:e a) (:e b)) :t t :fx (fx a b)}
+      (binary h x y t))))
+
+(defn- trapv-negate
+  "negate x (an integer at t), as -ftrapv's where gcc checks it (trapv-binary)."
+  [x t op]
+  (let [v (to-int x t)]
+    (if (and (:trapv *p*) (#{'i32 'i64 'i128} t) (nil? (when op (own-op op))) (not (some? (:c v))))
+      {:e (list (rt! (str "negv_" t)) (:e v)) :t t :fx (:fx v)}
+      (negate v t))))
+
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; GNU vectors (§15.3; ci's builder's CS320 (a), arbace.c.build's vec-binary, vec-unary, vec-shuffle): each operator a helper
@@ -1971,8 +2011,13 @@
   reference, whose address rustc takes for never null (:weak-refs; SPEC §15.20). C2R_FAULT weak-ref: a strong one. And of a name
   whose symbol is not its own (:labels, an asm label's): the text would name another symbol, one no object has or, worse,
   another's. C2R_FAULT asm-label: the C name's. And of the four functions that let a program see a floating exception
-  (fp-flags-1224): Rust's arithmetic keeps none, so their answer would be a silent 0."
+  (fp-flags-1224): Rust's arithmetic keeps none, so their answer would be a silent 0. And (c-words-roads-1224) of a section's
+  bound the unit does not define, __start_SEC or __stop_SEC (GNU ld's, which ci's link places since c-words-1224): the judge's
+  route lowers the crate's LLVM IR to C without its globals' sections (arbace.cpp.lower), so the bounds bound nothing there
+  (sections.c's copy without weak bounds printed 55 where ci and gcc give 0). C2R_FAULT section-bound: printed."
   [nm]
+  (when (and (re-matches #"__(start|stop)_[A-Za-z_][A-Za-z0-9_]*" (str nm)) (not (fault? "section-bound")))
+    (machine! :symbol (str nm ", a section's bound: the judge's route lays out no section of the crate's")))
   (when (contains? build/flag-askers nm)
     (machine! :symbol (str nm ", which asks for the floating exceptions: Rust's arithmetic does not keep them")))
   (when-let [l (and (not (fault? "asm-label")) (get (:labels *p*) nm))]
@@ -2023,7 +2068,7 @@
   (every? (fn [[_ o]] (or (not= "mach.asm" (oname o)) (barrier-asm? o))) (k/all-ops [op])))
 
 
-(declare enclose read-place block-stmts value-of-region value-of-region* effect-region stmt-forms init-value op-value* fold-heads function-uses call-value*
+(declare enclose read-place part-value taken-later fixed-place-form? block-stmts value-of-region value-of-region* effect-region stmt-forms init-value op-value* fold-heads function-uses call-value*
          const-init? bare-addrs compound-lit)
 
 (declare place-of)
@@ -2315,7 +2360,13 @@
                           ;; item 481's last commit: an element of a value's array (:rvalue) a value too; no place op
                           ;; consuming it, read
                           (if (:rvalue (:arr arr))
-                            (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
+                            (let [e (assoc e :rvalue true)
+                                  ;; the element's place of the object read whole and what stands before it, as a member's (place.member)
+                                  of (fn [w] (when (and (seq (:chains @*f*)) (:p w) (vector? (place-r w)) (not (fault? "part-element"))) (op-value* op [{:arr w :fx (:fx w)} i])))
+                                  own (of (:from (:arr arr)))
+                                  after (when-let [[ls w] (:after (:arr arr))] (when-let [w (of w)] [ls (part-value w)]))
+                                  more #(cond-> % own (assoc :from own) after (assoc :after after))]
+                              (more (if (some place-cons (get *cons* (first (results op)))) e (read-place e))))
                             e)))
                       (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 0)) (:ptr (:t arr))))
                       (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 1)) (:ptr (:t i))))
@@ -2332,7 +2383,10 @@
                          mr (or (:r bit) mr)
                          ;; the C side's own reading (c-union-member): a member through a union, for the S check
                          um? (= :union (c-union-member (:t v) (get-in (attrs op) [:c.res :name] (get-in (attrs op) [:c.res :member :name]))))
-                         _ (when um? (swap! *f* update :union-member (fnil conj []) (dot '_ f)))]
+                         _ (when um? (swap! *f* update :union-member (fnil conj []) (dot '_ f)))
+                         ;; a structure's member of what a comma or an assignment gives, `(f (), t).in`: taken apart by a held call (hold-args)
+                         after (when (and (seq (:chains @*f*)) (let [r (place-r {:r mr :t t})] (or (struct-t? r) (vector? r))))
+                                 (when-let [[ls w] (taken-later v)] [ls (part-value (op-value* op [w]))]))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
                        (let [m (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr :cap (cap-of (:cap v) cap)) :sbase :bit)
@@ -2340,20 +2394,22 @@
                                         union (assoc :unsafe true :union true :uw (boolean (or (:uw v) (not (:unsafe v)))))
                                         um? (update :um (fnil conj []) (dot '_ f))
                                         bit (assoc :bit bit)
+                                        true (dissoc :after) after (assoc :after after)
                                         (:from v) (assoc :from (op-value* op [(:from v)])))]
                          ;; item 481's last commit: a member of a value's member (`mk(a).p.x`) no place op consumes: read, as
                          ;; a value's member is below (a place given as a value had no form: the printer's nil). C2R_FAULT
                          ;; rvalue-member: the place as the value
                          (if (and (:rvalue v) (not (fault? "rvalue-member")) (not (some place-cons (get *cons* (first (results op))))))
-                           (cond-> (read-place m) (:from m) (assoc :from (:from m)))
+                           (cond-> (read-place m) (:from m) (assoc :from (:from m)) after (assoc :after after))
                            m))
                        (let [m (cond-> {:p (dot (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit)
                                  ;; the member's place of the object read whole, for a held one (held-value)
-                                 (and (:from v) (seq (:chains @*f*))) (assoc :from (op-value* op [(:from v)])))]
+                                 (and (:from v) (seq (:chains @*f*))) (assoc :from (op-value* op [(:from v)]))
+                                 after (assoc :after after))]
                          ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
                          (if (some place-cons (get *cons* (first (results op))))
                            m
-                           (cond-> (read-place m) (:from m) (assoc :from (:from m)))))))
+                           (cond-> (read-place m) (:from m) (assoc :from (:from m)) after (assoc :after after))))))
     "place.arrow" (let [[v] args
                         ;; a chain p->a->b (cstruct's one operation, its members' names its data in order: pr41750): each
                         ;; member but the last read through its pointer, a pointer itself
@@ -2501,7 +2557,9 @@
       {:p (apply list 'do (concat stmts [(:e r)])) :e (apply list 'do (concat stmts [nil])) :t (:t v) :r (place-r v) :fx true
        :rvalue true})
     :else
-    (let [v (if (and (:str v) (nil? (:e v))) (str-ptr v (str-type v)) v)
+    ;; (the block's value is no object to read again: a statement may stand between)
+    (let [v (dissoc v :from :stored :after)
+          v (if (and (:str v) (nil? (:e v))) (str-ptr v (str-type v)) v)
           e (if (and (some? (:c v)) (or (int-t? (:t v)) (float-t? (:t v)))) (typed-lit v) (:e v))]
       ;; no constant of any kind: a fold would lose the statements. C2R_FAULT (test/core/kernel/c2r-effects.c) const-effect: a long
       ;; double's and a complex's kept
@@ -2578,7 +2636,13 @@
           (part [v] (when-let [o (get *prod* v)]
                       (case (oname o)
                         ("place.member" "place.index") (part (first (operands o)))
+                        ;; (an array member's element, C2R_FAULT part-element: not)
+                        "flat.decay" (when-not (fault? "part-element") (part (first (operands o))))
                         "scf.comma" (cons (:id (k/op-opts o)) (part (yielded (last (regions o)))))
+                        ;; the arm a constant condition or _Generic chooses, `(1 ? (f (), t) : u).x`; C2R_FAULT part-arm: not
+                        ("scf.if" "core.generic" "scf.stmt-expr") (when-not (fault? "part-arm") (mapcat #(part (yielded %)) (regions o)))
+                        ;; a structure assigned, `(t = u).x`: made before the place, its object read again
+                        "flat.store" (when-not (fault? "store-part") [(:id (k/op-opts o))])
                         nil)))
           (yielded [r] (when-let [y (peek (region-ops r))]
                          (case (oname y) "scf.yield" (first (operands y)) "scf.scope" (yielded (first (regions y))) nil)))
@@ -2671,6 +2735,9 @@
           {:e (list 'do (list 'let tmp (fn-e v)) (set-form p tmp) (stored-value p tmp)) :t rt :fx true}))
       :else {:stmt (set-form p (:e v))}))))
 
+(defn- cell-place "The place p, a Cell's (SPEC §15.7.2), by a reference made now, `let q = &c[i];`: [binding place]." [p]
+  (let [q (fresh! "q")] [(list 'let q (list '& (:p p))) (assoc p :p q :fx false)]))
+
 (defn- bind-place
   "A place with effects (`*--p`, `a[i++]`) evaluated once, as ci evaluates an update's place: [binding place], its address
   bound first (`let q = &raw mut PLACE;`, in an unsafe block when the place is reached through one) and the place `*q` after,
@@ -2680,6 +2747,7 @@
   (if-not (or (:fx p) force)
     [nil p]
     (or (when (:refs *p*) (refs/bind-place (refs-env) p))
+        (when (:cell p) (cell-place p))
     (let [q (fresh! "q")
           ;; a plain dereference `*E` of a pointer's value (:pe, flat.deref's and a pointer's index): its address is E itself,
           ;; bound with no `&raw mut *` and no unsafe block (E's own blocks its own; rustc's unused_unsafe otherwise, idiom-ops-1223);
@@ -2704,13 +2772,34 @@
           [(list 'let t (untyped-e ro)) (assoc cv :real-op ro2 :real-e (:e cv))])
         [(list 'let t (untyped-e v)) (-> v (dissoc :real-op :real-e) (assoc :e t :fx false))]))))
 
+(defn- taken-later
+  "[statements value] of the structure's value v that a held call takes apart (hold-args), or nil when nothing stands before it: its
+  commas' statements (:after) and a structure assigned (:stored, `f (t = u)`: assigned now, t read at the call)."
+  [v]
+  (loop [ls [] v v]
+    (if-let [[more w] (:after v)]
+      (recur (into ls more) w)
+      (if-let [p (and (struct-t? (:t v)) (not (fault? "store-part")) (:stored v))]
+        (do (when-not (fixed-place-form? (:p p)) (machine! :shape "a structure assigned at a computed place, a held call's argument"))
+            [(conj ls (list 'let '_ (untyped-e v))) (assoc (read-place p) :from p)])
+        (when (seq ls) [ls v])))))
+
+(defn- part-value
+  "A part w (op-value*'s) of an object a held call takes later (:after's): a value as it is, an array's place its object's, another place read,
+  its place kept (:from)."
+  [w]
+  (let [p (or (:from w) w)]
+    (cond (:e w) w
+          (vector? (place-r p)) p
+          :else (cond-> (read-place p) (not (:rvalue p)) (assoc :from p)))))
+
 (defn- hold-place
   "The place p with its address computed now and bound, to be read later: [bindings place]. A value's member (`f ().x`) is a value
   bound. A place whose form reads nothing is itself."
   [p]
   (cond (fixed-place-form? (:p p)) [nil p]
         (:rvalue p) (let [s (fresh! "v")] [[(list 'let s (:p p))] (assoc p :p s :fx false)])
-        (:cell p) (machine! :reference "a reference's place held before another place")
+        (:cell p) (let [[l p] (cell-place p)] [[l] p])
         :else (let [q (fresh! "q")
                     pe? (and (:pe p) (= (:p p) (list '* (:pe p))))
                     f (if pe? (:pe p) (list '&raw 'const (:p p)))]
@@ -2724,17 +2813,44 @@
   [op args callee?]
   (let [n (count args) out (java.util.ArrayList.) xs (object-array args)
         hold (fn [i]
-               (let [x (nth args i)]
+               (let [x (nth args i) x (if-let [[ls v] (taken-later x)] (do (doseq [l ls] (.add out l)) v) x)]
+                 (aset xs i x)
                  (cond (or (some? (:c x)) (:str x) (:caddr x)) nil
                        ;; a function a pointer names (`(*fp) ()`): the pointer's value
                        (:fnval x) (let [[l v] (bind-value (dissoc x :fnval) true)] (.add out l) (aset xs i v))
                        (nil? (:e x)) (let [[ls p] (if (:p x) (hold-place x) (machine! :shape "a held operand of no value"))]
                                        (doseq [l ls] (.add out l)) (aset xs i p))
-                       (and (struct-t? (:t x)) (:from x) (not (:vol (:from x))))
+                       (and (struct-t? (:t x)) (:from x) (not (and (:vol (:from x)) (fault? "volatile-early"))))
                        (let [[ls p] (hold-place (:from x))] (doseq [l ls] (.add out l)) (aset xs i (read-place p)))
                        :else (let [[l v] (bind-value x true)] (.add out l) (aset xs i v)))))]
     (doseq [i (if callee? (cons 0 (reverse (range 1 n))) (reverse (range n)))] (hold i))
     [(vec out) (vec xs)]))
+
+(defn- arg-writes? "Whether the value v has an effect a structure read after it could show." [v]
+  (boolean (or (:fx v) (some #(and (seq? %) (= '= (first %))) (tree-seq coll? seq (:e v))))))
+
+(defn- struct-late?
+  "Whether a structure read from its place stands right of an argument (or the callee) with an effect: gcc evaluates the arguments right
+  to left and reads a structure at the call, after them all (c-volatile-struct-1224; build.ae's volatile-late?). C2R_FAULT struct-turn
+  (test/c/run/volatile-struct.c): read in its own turn."
+  [args]
+  (and (not (fault? "struct-turn"))
+       (loop [xs (seq args) w? false]
+         (when xs
+           (let [v (first xs)] (if (and w? (struct-t? (:t v)) (:from v)) true (recur (next xs) (or w? (arg-writes? v)))))))))
+
+(defn- assign-first
+  "The assignment op (a store, an update) made as statements, its place computed once: [statements place], the place read again after."
+  [op args]
+  (let [[p v] args order (:c.order (attrs op))
+        pend (when (= :late order) (take-pend! (:id (k/op-opts op))))
+        _ (mark-mut! p)
+        ;; its own value before its place, unless the unit says otherwise
+        [v0 v] (if (and v (nil? (:c v)) (or (= :value order) (and (= (oname op) "flat.update") (:fx v)))) (bind-value (if (= (oname op) "flat.store") (conv v (place-r p) (and (:t p) (bool-c? (:t p)))) v) true) [nil v])
+        [b p] (if (fixed-place-form? (:p p)) [nil p] (bind-place p true))
+        r (if (= (oname op) "flat.store") (store p v false (when (= :late order) :late)) (update-place op p v false))]
+    (when-not (:stmt r) (machine! :shape "an assignment assigned of no statement"))
+    [(vec (remove nil? (concat pend [v0 b (:stmt r)]))) p]))
 
 (defn- held-value
   "The value of an operation marked :c.hold (cstruct's store!), whose store is sid: what it needs left to the store (pend!), before its
@@ -2747,20 +2863,23 @@
       (let [[ls xs] (hold-args op args (= n "core.call-indirect"))] (pend! sid ls) (op-value* op xs))
       ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow")
       ;; (a value's part, `f ().x`, is a value; a part of an object read whole, `(f (), t).x`, is the object's)
-      (let [args (if (and (= n "place.index") (:p (:from (first args)))) (assoc (vec args) 0 (:from (first args))) args)
+      (let [own-a (when (= n "place.index") (:from (first args)))
+            args (if (:p own-a) (assoc (vec args) 0 (if (vector? (place-r own-a)) {:arr own-a :fx (:fx own-a)} own-a)) args)
             p0 (op-value* op args) own (when (:p (:from p0)) (:from p0)) p (or own p0) [ls p] (if (:p p) (hold-place p) (let [[l v] (bind-value p true)] [[l] v]))] (pend! sid ls) (if (and own (:e p0)) (read-place p) p))
       ("flat.store" "flat.update")
-      (let [[p v] args order (:c.order (attrs op))
-            pend (when (= :late order) (take-pend! (:id (k/op-opts op))))
-            _ (when (or (:cell p) (:refs p)) (machine! :reference "an assignment through a reference assigned"))
-            _ (mark-mut! p)
-            ;; its own value before its place, unless the unit says otherwise
-            [v0 v] (if (and v (nil? (:c v)) (or (= :value order) (and (= n "flat.update") (:fx v)))) (bind-value (if (= n "flat.store") (conv v (place-r p) (and (:t p) (bool-c? (:t p)))) v) true) [nil v])
-            [b p] (if (fixed-place-form? (:p p)) [nil p] (bind-place p true))
-            r (if (= n "flat.store") (store p v false (when (= :late order) :late)) (update-place op p v false))]
-        (when-not (:stmt r) (machine! :shape "an assignment assigned of no statement"))
-        (pend! sid (concat pend [v0 b (:stmt r)]))
-        (read-place p))
+      (if (and (= n "flat.store") (:p (first args)) (struct-t? (place-r (first args))) (:vol (first args)))
+        ;; a volatile structure is not read again: its value is what was assigned
+        (let [[p v] args at (fn [p] (if (fixed-place-form? (:p p)) [nil p] (bind-place p true)))
+              fx (:fx v)
+              [b p] (if fx [nil p] (at p))
+              [l v] (bind-value v true)
+              [b2 p] (if fx (at p) [nil p])
+              [ls _] (assign-first op [p v])]
+          (pend! sid (into [b l b2] ls))
+          (dissoc v :from :stored :after))
+        (let [[ls p] (assign-first op args)]
+          (pend! sid ls)
+          (cond-> (read-place p) (struct-t? (place-r p)) (assoc :from p))))
       (let [[l v] (bind-value (op-value* op args) true)] (pend! sid [l]) v))))
 
 (defn- fixed-place-form?
@@ -2830,7 +2949,9 @@
                     v (if v (if (#{'<< '>>} oh) v (conv v ot)) one)]
                 ;; (at a bit-field's own type / and % alone show it, and a _Bool's test: the store keeps the low bits of any other)
                 (let [w (own-op op :c.op-own)
-                      n (binary oh (nbit-wrap (conv cur ot) ot (when (#{'/ '%} oh) w)) v ot)]
+                      n (if w
+                          (binary oh (nbit-wrap (conv cur ot) ot (when (#{'/ '%} oh) w)) v ot)
+                          (trapv-binary oh (conv cur ot) v ot op))]
                   ;; (an object of a bit-field's own type, `typeof (s.b + 0) x`: its low bits)
                   (nbit-wrap (conv (if bool? (nbit-wrap n ot w) n) rt bool?) rt (when-not (:bit p) (own-op op))))))]
     (if-not used
@@ -3353,6 +3474,75 @@
         f (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE w) BigInteger/ONE))]
     (nan-const t false (if (str/starts-with? b "__builtin_nans") (.clearBit f (dec w)) (.setBit f (dec w))))))
 
+(declare os-unknown?)
+
+(defn- os-varying?
+  "c-words-roads-1224: whether the integer value V is surely no integer constant expression to ci's builder (int-value): a load, a
+  call, or arithmetic of one."
+  [v n]
+  (let [o (get *prod* v)]
+    (boolean (and o (< (long n) 64)
+                  (or (#{"flat.load" "core.call" "core.call-indirect"} (oname o))
+                      (and (str/starts-with? (oname o) "num.") (some #(os-varying? % (inc (long n))) (operands o))))))))
+
+(defn- os-place-unknown?
+  "c-words-roads-1224: whether the bytes from the place PL to its object's end are surely unknown to ci's builder (os-place): a
+  member's or an element's place through a pointer os-unknown? names (`sp->a`, `&gp[3]`), or an element at a varying index
+  (`&ga[n]`). A declared object's place, a string's, a compound literal's is known."
+  [pl n]
+  (let [o (get *prod* pl) os (when o (operands o)) n (inc (long n))]
+    (boolean (and o (< n 64)
+                  (case (oname o)
+                    "place.member" (os-place-unknown? (first os) n)
+                    "place.index" (let [ao (get *prod* (first os))]
+                                    (or (os-varying? (second os) n)
+                                        (if (and ao (= "flat.decay" (oname ao))) (os-place-unknown? (first (operands ao)) n) (os-unknown? (first os) n))))
+                    ("place.arrow" "flat.deref") (os-unknown? (first os) n)
+                    false)))))
+
+(defn- os-unknown?
+  "c-words-roads-1224: whether ci's builder surely answers the unknown for the pointer value V (arbace.c.build's os-pointer follows
+  no pointer loaded from a place or returned by a call, no varying offset, and no place through such a pointer): a load, a call,
+  a conversion or a constant offset of one, a varying offset of any pointer, or the address of a place os-place-unknown? names."
+  [v n]
+  (let [o (get *prod* v) os (when o (operands o)) n (inc (long n))]
+    (boolean (and o (< n 64)
+                  (case (oname o)
+                    ("flat.load" "core.call" "core.call-indirect") true
+                    ("num.conv" "core.cast") (os-unknown? (first os) n)
+                    ("flat.offset" "num.arith") (or (some #(os-varying? % n) os) (some #(os-unknown? % n) os))
+                    ("flat.addr" "flat.decay") (os-place-unknown? (first os) n)
+                    false)))))
+
+(def ^:private os-effect-ops #{"flat.update" "flat.store" "core.call" "core.call-indirect"})
+
+(defn- os-effect?
+  "c-words-roads-1224: whether the operand V holds a side effect anywhere: an update, a store or a call, an operand's or one in a
+  comma's or a statement expression's regions (`(k++, a)`, `&a[k++]`, `({ k++; a; })`). gcc's fold_builtin_object_size answers
+  the unknown for it, unevaluated, and so does ci's builder since c-words-1224's 90c31e87da; c2r's literal evaluates nothing.
+  C2R_FAULT objsize-effect: no effect seen."
+  [v]
+  (letfn [(op? [o n] (and (< (long n) 64)
+                          (or (contains? os-effect-ops (oname o))
+                              (some #(val? % (inc (long n))) (operands o))
+                              (some (fn [r] (some #(op? % (inc (long n))) (region-ops r))) (regions o)))))
+          (val? [x n] (when-let [o (get *prod* x)] (op? o n)))]
+    (boolean (and (not (fault? "objsize-effect")) (val? v 0)))))
+
+(defn- os-folded!
+  "c-words-roads-1224: refuses __builtin_object_size (or the dynamic one, B) of the operand V unless its answer is surely the
+  unknown (os-unknown?, or an operand with a side effect: os-effect?): ci's builder folds since c-words-1224 what gcc -O0 knows
+  (arbace.c.build's object-size, os-pointer: an object's address, `&x.m`, `&a[2]`, an array that decays, a string literal, a
+  pointer conversion of one, one plus a constant), where c2r's unknown would contradict it. C2R_FAULT objsize: the unknown
+  printed always; objsize-narrow: only a pointer loaded or returned, conversions and offsets set aside (d819dcce80's rule)."
+  [b v]
+  (let [narrow (fn [] (let [base (loop [v v n 0]
+                                   (let [o (get *prod* v)]
+                                     (if (and o (< n 64) (#{"num.conv" "num.arith" "flat.offset"} (oname o))) (recur (first (operands o)) (inc n)) o)))]
+                        (boolean (and base (#{"flat.load" "core.call"} (oname base))))))]
+    (when-not (or (if (fault? "objsize-narrow") (narrow) (or (os-unknown? v 0) (os-effect? v))) (fault? "objsize"))
+      (machine! :builtin (str b " of an operand whose object ci may know, which ci folds as gcc -O0 does: not yet")))))
+
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
     (case b
@@ -3386,10 +3576,13 @@
       "__builtin_constant_p"
       (let [v (:value (attrs op))] (lit (if (and (number? v) (not (fault? "constant-p-zero"))) (long v) 0) 'i32))
       ;; ci's builder's answer (FORTIFY off: gcc's "unknown", KDS §4.7): (size_t)-1 for the maximum's types 0 and 1, 0 for
-      ;; the minimum's 2 and 3; the dynamic one -1; the pointer never evaluated
+      ;; the minimum's 2 and 3, the dynamic one's too (gcc's; ci's since c-words-1224's 79d071fad7, C2R_FAULT dyn-unknown: -1
+      ;; for its every type, as before); the pointer never evaluated. c-words-roads-1224: of an operand whose object ci's
+      ;; builder may know and fold (since c-words-1224), refused by name (os-folded!)
       ("__builtin_object_size" "__builtin_dynamic_object_size")
       (let [ty (:c (second args)) m (biginteger "18446744073709551615")]
-        (lit (if (or (= b "__builtin_dynamic_object_size") (contains? #{0 1} (some-> ty long))) m 0) 'u64))
+        (os-folded! b (first (operands op)))
+        (lit (if (or (and (= b "__builtin_dynamic_object_size") (fault? "dyn-unknown")) (contains? #{0 1} (some-> ty long))) m 0) 'u64))
       ;; the bit builtins as the integer methods (§15.3), on the operand's unsigned type
       ("__builtin_clz" "__builtin_clzl" "__builtin_clzll" "__builtin_ctz" "__builtin_ctzl" "__builtin_ctzll"
        "__builtin_popcount" "__builtin_popcountl" "__builtin_popcountll")
@@ -3704,7 +3897,7 @@
   [op]
   (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))
         y (second args)]
-    (if-let [sid (when (:c.hold a) (or (chain-of op) (machine! :shape (str "a held " n " on no assignment's way"))))]
+    (if-let [sid (when (or (:c.hold a) (and (= n "flat.store") (chain-of op))) (or (chain-of op) (machine! :shape (str "a held " n " on no assignment's way"))))]
      (held-value op args sid)
     (if (and (#{"num.arith" "num.cmp"} n) (:c.late a) (= 2 (count args)) (or (:fx y) (:fx (first args))) (nil? (:c y))
              ;; (SPEC §15.7.2: a reference has no value to name; one compared with null is not read late)
@@ -3807,7 +4000,7 @@
                         (if (and (:lstate x) (:lstate y))
                           (lit (quot (- (long (:lstate x)) (long (:lstate y))) sz) t)
                           {:e (let [q (if (= 1 sz) d (list '/ d sz))] (if (= t 'i64) q (list 'as q t))) :t t :fx (fx x y)}))
-      "core.call-indirect" (call-indirect op args)
+      "core.call-indirect" (if (struct-late? args) (let [[ls xs] (hold-args op args true)] (block-expr ls (call-indirect op xs))) (call-indirect op args))
       "place.compound-lit" (compound-lit op args)
       "flat.string" (string-value op)
       "flat.load" (let [p (first args)]
@@ -3818,7 +4011,7 @@
                                (let [cs (get *cons* (first (results op)))] (and (seq cs) (every? #(= ["place.index" 0] %) cs))))
                           {:vplace p}
                           ;; (an aggregate's place kept for a held argument: hold-args)
-                          (:p p) (cond-> (read-place p) (and (struct-t? (place-r p)) (not (:rvalue p))) (assoc :from p))
+                          (:p p) (cond-> (read-place p) (and (struct-t? (place-r p)) (not (:rvalue p))) (assoc :from p) (:after p) (assoc :after (:after p)))
                           :else (machine! :pointer "a load of no place"))))
       "num.conv" (let [v (first args)]
                    (cond
@@ -3855,14 +4048,14 @@
                           ;; C2R_FAULT nan-static: the run time's)
                           (let [v (cs/undatum (:value a))] (and (float-t? t) (float? v) (Double/isNaN (double v)) (not (fault? "nan-static"))))
                           (lit (cs/undatum (:value a)) t)
-                          :else (nbit-wrap (binary h x y t) t (when-not (#{'% '>>} h) (own-op op)))))
+                          :else (nbit-wrap (trapv-binary h x y t op) t (when-not (#{'% '>>} h) (own-op op)))))
       "num.unary" (let [[x] args h (un (:c.head a)) t (scalar-t (:c.type a))]
                     (if (cplx-t? t)
                       (cplx-unary h (conv x t) t)
                     (case (if (vec-t? t) [:vec h] h)
                       ([:vec -] [:vec bit-not]) (vec-unary h (vec-operand x t))
                       [:vec +] (vec-operand x t)
-                      - (nbit-wrap (negate (to-int x t) t) t (own-op op))
+                      - (nbit-wrap (trapv-negate x t op) t (own-op op))
                       + x
                       bit-not (nbit-wrap (if (some? (:c x)) (lit (wrap-n (.not (biginteger (:c x))) t) t) {:e (list '! (:e (to-int x t))) :t t :fx (:fx x)}) t (own-op op))
                       (machine! :operator (str "unary " h)))))
@@ -3900,8 +4093,23 @@
                                     {:e (cnd x) :t 'bool :fx (:fx x)}
                                     (regions op)))
       "scf.if" (let [[c] args t (scalar-t (:c.type a))
-                     [s1 v1] (value-of-region (first (regions op)))
-                     [s2 v2] (value-of-region (second (regions op)))
+                     ;; an arm that leaves its statements to a store (chain-of) is the one a constant condition chooses: the other, never
+                     ;; evaluated, leaves none. C2R_FAULT arm-both: both do
+                     chains (:chains @*f*)
+                     k (if (some? (:c c)) (:c c) (let [k (some-> (get *prod* (first (operands op))) attrs :value cs/undatum)] (when (number? k) k)))
+                     arm-of (fn [i] (let [out? (and (seq chains) (some? k) (= (= i 0) (zero? (compare k 0))) (not (fault? "arm-both")))
+                                          _ (when out? (swap! *f* assoc :chains nil))
+                                          r (value-of-region (nth (regions op) i))]
+                                      (when out? (swap! *f* assoc :chains chains))
+                                      r))
+                     _ (when (and (seq chains) (nil? k)
+                                  ;; (to a store outside this conditional, that is)
+                                  (let [in (set (map #(:id (k/op-opts (first %))) (facts/walk op)))] (some #(and (contains? chains %) (not (contains? in (get chains %)))) in)))
+                         (machine! :shape "a comma in the arm of a condition of no constant, left to a store"))
+                     [s1 v1] (arm-of 0)
+                     [s2 v2] (arm-of 1)
+                     ;; a structure's of a constant condition: the arm it chooses, for a held call (hold-args)
+                     arm (when (and (struct-t? t) (some? k)) (let [[s v] (if (zero? (compare k 0)) [s2 v2] [s1 v1])] (if (seq s) {:after [s v]} (select-keys v [:from :stored :after]))))
                      v1 (block-expr s1 (conv v1 t)) v2 (block-expr s2 (conv v2 t))
                      ;; two arms, one a function's name at least (c2r-left-2-1223): of no one type in Rust; beside None it is
                      [v1 v2] (if (and (fnp-t? t) (not= 'None (:e v1)) (not= 'None (:e v2))) [(assoc v1 :e (fn-e v1)) (assoc v2 :e (fn-e v2))] [v1 v2])
@@ -3909,7 +4117,7 @@
                  ;; (K3-S7) a constant one in a static's initializer (`= IS_ENABLED(X) ? 1 << 17 : 0`): the checker's value
                  (if (and (nil? (:cname @*f*)) (integer? k) (int-t? t) (not (fault? "static-cond")))
                    (lit k t)
-                 {:e (list 'if (cnd c) (:e v1) (list 'else (:e v2))) :t t :fx (fx c v1 v2)}))
+                 (merge {:e (list 'if (cnd c) (:e v1) (list 'else (:e v2))) :t t :fx (fx c v1 v2)} arm)))
       "scf.elvis" (let [[x] args t (scalar-t (:c.type a))
                         [s2 v2] (value-of-region (first (regions op)))
                         tmp (fresh! "t")
@@ -3921,8 +4129,11 @@
                         effs (vec (mapcat effect-region (butlast rs)))]
                     (if (seq (results op))
                       (let [sid (chain-of op) _ (when sid (pend! sid effs))
-                            [s v] (value-of-region (last rs))]
-                        (if sid (do (pend! sid s) v) (block-expr (into effs s) v)))
+                            [s v] (value-of-region (last rs))
+                            pre (into effs s)]
+                        ;; (:after: a structure's, taken apart by a held call it is an argument of, hold-args. C2R_FAULT block-from: the
+                        ;; object alone, read again without what stands before it)
+                        (if sid (do (pend! sid s) v) (cond-> (block-expr pre v) (and (seq pre) (struct-t? (:t v))) (merge (if (fault? "block-from") (select-keys v [:from]) {:after [pre v]})))))
                       {:stmts (into effs (effect-region (last rs))) :void true}))
       ;; _Generic: the association the checker chose, the others never evaluated (SPEC §15.20)
       "core.generic" (let [rs (regions op) as (:c.assoc a)
@@ -3949,10 +4160,17 @@
                                     (read-place v) v)]
                             (block-expr (into stmts s) v))
                           {:stmts (enclose (into stmts (effect-region (last rs)))) :void true}))
-      "core.call" (call-value op args)
+      "core.call" (if (struct-late? args) (let [[ls xs] (hold-args op args false)] (block-expr ls (call-value op xs))) (call-value op args))
       "core.builtin" (builtin-value op args)
       "core.va-arg" (va-arg-place op (first args))
-      "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place")) (store-op op p v true))
+      "flat.store" (let [[p v] args] (when-not (:p p) (machine! :pointer "a store of no place"))
+                                       ;; a structure's as a call's argument: the object is read again by a held call (hold-args), a computed place's address kept
+                                       (if (and (struct-t? (place-r p)) (not (:vol p)) (seq (:chains @*f*)) (not (fixed-place-form? (:p p))) (not (:rvalue p))
+                                                (seq (get *cons* (first (results op)))))
+                                         (let [[ls p] (assign-first op args) v (assoc (read-place p) :from p)] (assoc (block-expr ls v) :after [ls v]))
+                                         (let [r (store-op op p v true)]
+                                           ;; (a volatile one is not read again: gcc's value is what was assigned)
+                                           (if (and (struct-t? (place-r p)) (or (not (:vol p)) (and (fault? "volatile-again") (fixed-place-form? (:p p))))) (assoc r :stored p) r))))
       "flat.update" (let [[p v] args] (when-not (:p p) (machine! :pointer "an update of no place")) (update-place op p v true))
       ;; a label's address (§15.2's D): its state number as a pointer, constant (a static's initializer may hold it)
       "core.label-addr" (let [l (name (second (un (:c.form a))))
@@ -5451,6 +5669,12 @@
           top (get (:ftop *p*) (:id (k/op-opts op)))
           caps (get (:fcaps *p*) top)
           _ (when-let [[c w] (get (:fbad *p*) top)] (machine! c w))
+          ;; c-words-roads-1224: GNU's aligned(N) on a function over 16 bytes (the checker's :dalign, gcc's DECL_ALIGN), which ci's
+          ;; link gives (arbace.c.build's fn-id) and Rust cannot: no attribute of stable Rust aligns a function, rustc's and ci's
+          ;; place it at 16. Refused by name, not printed at an address gcc's program tests. C2R_FAULT fn-align: printed
+          _ (let [al (get-in (attrs op) [:c.sub [1] :dalign])]
+              (when (and (number? al) (> (long al) 16) (not (fault? "fn-align")))
+                (machine! :symbol (str "the function " name " aligned to " al " bytes: Rust aligns a function to no more than 16"))))
           ;; a parameter's array size with an effect: evaluated at entry by gcc and ci, no operation of the body's (§15.25)
           _ (when-let [p (and (not (fault? "param-size")) (facts/param-size-effect op))]
               (machine! :vla (str "an effect in the array size of parameter " p ", evaluated at the function's entry: not yet")))
@@ -5603,6 +5827,38 @@
              :when (and (= "place.ref" (oname o)) (empty? (operands o)) (= :fn (:kind e))
                         (not-any? #(= "core.query" (oname %)) ps))]
          (:name e))))
+
+(defn- seen-objects
+  "c-align16-1224: the declaration entries, by identity, of the objects this unit defines whose address a function of TUS casts to an
+  integer: `(uintptr_t)a`, `(long)&s.m`, `(unsigned long)(a + n)`. An address first kept in a pointer, or given to a function,
+  is not followed; an object whose address a static's initializer casts is left out (static-word's, whose name is bare)."
+  [tus vars]
+  (let [seen (java.util.IdentityHashMap.)
+        cast-objs (fn [ops] ; the file-scope names and the local declarations under each cast of a pointer to an integer
+                    (let [prod (facts/producers ops)
+                          root (fn root [v ptr] ; ptr: v is a pointer's value, not a place's
+                                 (when-let [o (.get ^HashMap prod v)]
+                                   (case (oname o)
+                                     ("flat.decay" "flat.addr") (root (first (operands o)) false)
+                                     ("num.conv" "core.cast" "num.arith")
+                                     (when (and ptr (= :ptr (:k (ct (:c.type (attrs o)))))) (some #(root % true) (operands o)))
+                                     ("place.index" "place.member" "num.part") (when-not ptr (root (first (operands o)) false))
+                                     "place.ref" (when-not ptr
+                                                   (let [e (entry-of o)]
+                                                     (cond (extern-obj? e) (:name e)
+                                                           (seq (operands o)) (.get ^HashMap prod (first (operands o)))
+                                                           (= :obj (:kind e)) (:name e))))
+                                     nil)))]
+                      (for [[o] ops :when (and (#{"num.conv" "core.cast"} (oname o)) (chk/int-type? (ct (:c.type (attrs o)))))
+                            :let [x (root (first (operands o)) true)] :when x] x)))
+        walks (fn [n] (for [t tus [o ps] (facts/walk t) :when (and (= n (oname o)) (empty? (filter #(= "unit.defn" (oname %)) ps)))] (facts/walk o)))
+        kept (set (filter string? (mapcat cast-objs (walks "unit.var"))))]
+    (doseq [x (mapcat cast-objs (walks "unit.defn"))]
+      (if (string? x)
+        (let [es (map #(get-in (attrs %) [:c.sub [1]]) (get vars x))]
+          (when (and (seq es) (not (kept x)) (some #(not (:extern (:m %))) es)) (doseq [e es] (.put seen e true))))
+        (when-let [e (:c.res (attrs x))] (.put seen e true))))
+    seen))
 
 (defn- obj-refs
   "The file-scope objects an operation's tree names (a block-scope extern's too), none under an unevaluated operand."
@@ -5813,6 +6069,22 @@
           nm! (fn [] (loop [] (let [b (str "__anon_" @n)] (swap! n inc) (if (contains? taken b) (recur) b))))]
       (assoc rec :members (mapv #(if (and (nil? (:name %)) (not (:bits %))) (assoc % :name (nm!) :anon true) %) (:members rec))))))
 
+(defn- emitted-defns
+  "The TU T without a function's inline definition that gcc emits no body of where another defines it: `extern inline` of the gnu_inline
+  attribute, then the function itself (`extern inline __attribute__ ((gnu_inline)) int c (void) { return 3; } int c (void) { return 4; }`):
+  the name's two Rust functions did not build. C2R_FAULT inline-twice: both printed (test/c/run/inline-kinds.c)."
+  [t]
+  (let [ent (fn [o] (get-in (attrs o) [:c.sub [1]])) defn? (fn [o] (and (k/op? o) (= "unit.defn" (oname o))))
+        spare? (fn [o] (let [m (:m (ent o))] (and (:inline m) (:extern m) (contains? (gnu-attrs m) "gnu_inline"))))
+        ops (when (seq (regions t)) (region-ops (first (regions t))))
+        spare (set (for [[nm os] (group-by (comp :name ent) (filter defn? ops)) :when (and nm (next os) (some (complement spare?) os)) o os :when (spare? o)] (:id (k/op-opts o))))]
+    (if (or (empty? spare) (fault? "inline-twice"))
+      t
+      (apply list (map (fn [x] (if (and (vector? x) (seq? (first x)) (= 'region (ffirst x)))
+                                 (update x 0 (fn [r] (apply list (first r) (map (fn [b] (if (seq? b) (apply list (remove #(and (defn? %) (contains? spare (:id (k/op-opts %)))) b)) b)) (rest r)))))
+                                 x))
+                       t)))))
+
 (defn- units-of [unit]
   (let [forms (:forms unit)
         raw (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
@@ -5826,7 +6098,7 @@
                                       (assoc m (second r) (str n))
                                       m)))
                         {} (for [[_ o] (k/all-ops forms) :when (= "type.typedef" (oname o))] o))
-        tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
+        tus (map emitted-defns (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms))
         fns (vec (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.defn" (oname o))] (fn-info o)))
         ;; the file-scope objects the unit defines (an extern declaration of none is libc's data)
         vs (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.var" (oname o))] o)
@@ -6291,6 +6563,13 @@
 (defn- rt-helper
   "c2r_rt's helper H's item (§15.1: where C as ci runs it and Rust differ)."
   [^String h]
+  (if-let [[_ op t] (re-matches #"(addv|subv|mulv|negv)_(i32|i64|i128)" h)]
+    ;; -ftrapv's (trapv-binary): abort where the result does not fit, as libgcc's __addvsi3 and its kin
+    (let [t (symbol t) m (symbol ({"addv" "add" "subv" "sub" "mulv" "mul" "negv" "neg"} op))
+          chk (symbol (str ".checked_" m)) wr (symbol (str ".wrapping_" m))]
+      (if (= op "negv")
+        (list 'pub 'fn (symbol h) ['a t] '-> t (list 'if (list '.is_none (list chk 'a)) '(unsafe (abort))) (list wr 'a))
+        (list 'pub 'fn (symbol h) ['a t 'b t] '-> t (list 'if (list '.is_none (list chk 'a 'b)) '(unsafe (abort))) (list wr 'a 'b))))
   (let [[_ op t] (re-matches #"(sdiv|srem|udiv|urem|f2i)_(\w+)" h)
         t (symbol t)
         [bits] (int-info t)
@@ -6321,7 +6600,7 @@
         "f2i"
         (let [lim (Math/pow 2.0 (double (dec (long bits))))]
           (list 'pub 'fn (symbol h) ['x 'f64] '-> t
-                (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t)))))))))
+                (list 'if (list '|| '(!= x x) (list '>= 'x lim) (list '< 'x (- lim))) (mn t) (list 'else (list 'as 'x t))))))))))
 
 (defn- trap
   "Where C ends the program (a trap, a division by zero in the kernel's profile): a panic, the crate's handler's; in an object
@@ -6777,6 +7056,8 @@
   :reached [names] :unsafe N :raw N}."
   [unit id uchar & [no-builtin shape link]]
   (let [{:keys [recs fns vars tus tdnames]} (units-of unit)
+        ;; -ftrapv (ftrapv-1224): a TU the unit raised with it (cstruct's :c.trapv on its unit.tu)
+        trapv (boolean (some #(:c.trapv (attrs %)) tus))
         c (facts/census unit)
         facts (:functions c)
         crung (into {} (for [f facts] [(:name f) f]))
@@ -7160,8 +7441,8 @@
                                                                     (and (contains? ga "weak") (not (contains? ga "alias"))
                                                                          (not (contains? vars nm)) (not-any? #(= nm (:name %)) all-fns)))]
                                        nm)))
-                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
-                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
+                   :gattrs gattrs :reg-vars reg-vars :object (:object link) :pic (:pic link) :recs recs :tdnames tdnames :shape shape :shims shims :ext-vars ext-vars :uchar uchar :no-builtin no-builtin :trapv trapv :defined (into #{} (remove #(weak-own? shape (or (:object link) (:alone link)) (get gattrs %))) defined) :rname rname :externs externs :vars vars :statics statics :rt rt
+                   :snames (atom {}) :made (atom {}) :slast (atom nil) :smembers (atom {}) :smut (into (into (static-muts unit (:shared rplan)) ext-vars) asm-objs) :taken (atom (set (remove ext-fns asm-fns))) :overs (atom {}) :seen (seen-objects tus vars) :mstatics (atom nil) :bstatics (atom []) :strs (atom [])
                    :sbits (atom {}) :vbits (atom #{}) :saligns (atom {}) :spacked (atom {}) :vtypes (atom {}) :vops (atom {})
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
@@ -7671,6 +7952,17 @@
     (into (set (for [f fns :when (= :x (:linkage f))] (:name f)))
           (for [[nm os] vars :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm))))
 
+(defn- common-unit?
+  "c-options-1224: whether UNIT's main unit.tu was raised from a unit read with -fcommon (arbace.kernel.cstruct's :c.common)."
+  [unit]
+  (boolean (some #(and (k/op? %) (= "unit.tu" (oname %)) (:c.common (attrs %))) (:forms unit))))
+
+(defn- common-objects
+  "c-options-1224: the objects both UNIT and OTHER define with external linkage."
+  [unit other]
+  (let [objs (fn [u] (set (for [[nm os] (:vars (units-of u)) :when (some #(= :x (get-in (attrs %) [:c.sub [1] :linkage])) os)] nm)))]
+    (filter (objs other) (objs unit))))
+
 (defn- weak-elsewhere
   "The functions UNIT defines weak that OTHER defines strong. In a pair's one crate a unit's uses of its weak function are its own
   body's, where C's link gives them the other's (weak-own? cures an object alone); two definitions of one symbol, one of them
@@ -7703,7 +7995,12 @@
         r1 (translate-program tu-unit id uchar no-builtin :module {:from 'super :structs (:snames r2) :path tu-path :others (external-names harness-unit)
                                                                    :cdtors (when-not (fault? "pair-cdtors") tu-cds)})
         pre (fn [m] (into {} (for [[k v] m] [(str "tu/" k) v])))
-        weak-why (into {} (concat (for [n (weak-elsewhere tu-unit harness-unit)] [(str "tu/" n) [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
+        weak-why (into {} (concat ;; c-options-1224: under -fcommon (the raise's :c.common) an object both units define is one
+                                  ;; object, as ci links them; the crate would hold two statics of it, so the pair is refused by name
+                                  (when (some common-unit? [tu-unit harness-unit])
+                                    (for [n (sort (common-objects tu-unit harness-unit))]
+                                      [n [(refusals :symbol) (str "the object " n " defined in both units under -fcommon: one object in C, two statics in the crate")]]))
+                                  (for [n (weak-elsewhere tu-unit harness-unit)] [(str "tu/" n) [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
                                   (for [n (weak-elsewhere harness-unit tu-unit)] [n [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
                                   ;; item 226: entries in both units, one crate's: the order of the module's statics against the
                                   ;; root's is rustc's, not ci's link order of the two units (cdtor-forms)
@@ -8110,6 +8407,13 @@
     (let [u (update unit :forms #(mapv (fn [t] (if (and (k/op? t) (= "unit.tu" (oname t))) (block-map t (fn [ops] (doall (map (fn [o] (if (= "unit.defn" (oname o)) (one o) o)) ops)))) t)) %))]
       (assoc u :assert-folds @folds :assert-undecided @undecided))))
 
+(defn tu-options
+  "c-options-1224: a read TU's (cs/read-tu's) plain char's signedness and its builtins off, [UCHAR NOB], as its checked unit holds
+  them: arbace.c.run's check-read and unit-options, each family's last spelling (file-config's :args), the one reading of every
+  road, so -fno-signed-char is -funsigned-char's and -funsigned-char -fsigned-char signed, -fno-builtin -fbuiltin builtins on."
+  [tu]
+  [(boolean (:unsigned-char (:unit tu))) (boolean (:no-builtin (:unit tu)))])
+
 (defn object-unit*
   "K3-S7: one C unit, its read TU (read-tu's) and its raised UNIT, as its own object (translate-program's :module shape in a
   library crate, as translate-pair's :tu-forms): OUT/ID.rs, OUT/ID.shim.c, OUT/ID.fns.tsv; objects' row but its ID and time.
@@ -8118,8 +8422,7 @@
   [tu unit ^String root ^String out ^String id rdn opts]
   (let [rs (java.io.File. (str out "/" id ".rs")) sf (java.io.File. (str out "/" id ".shim.c"))
         _ (do (.delete rs) (.delete sf))
-        uchar (boolean (some #(= % "-funsigned-char") opts))
-        nob (boolean (some #{"-fno-builtin" "-ffreestanding"} opts))
+        [uchar nob] (tu-options tu)
         plain (loosen (own-part unit (:forms (:read tu))) uchar)
         r (translate-program plain id uchar nob :module {:path rdn :object true :pic (boolean (some #{"-fPIC"} opts)) :cdtors (tu-cdtors tu)
                                                          :undecided (:assert-undecided plain)})
@@ -8172,15 +8475,14 @@
                                  _ (when (= id (System/getenv "C2R_CRASH")) (let [d #(loop [a nil i 0] (if (< i 3000000) (recur (conj () a) (inc i)) a))] (= (d) (d))))
                                  n (str "p" i)
                                  opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
-                                 uchar (boolean (some #(= % "-funsigned-char") opts))
-                                 nob (boolean (some #{"-fno-builtin" "-ffreestanding"} opts))
                                  t0 (System/currentTimeMillis)
                                  row (try
                                        (let [tu (cs/read-tu h opts base rdn)
                                              ;; K3-S1: X.c with X.main.c beside it, a TU and its hosted harness (translate-pair)
                                              hn (str/replace rdn #"\.c$" ".main.c")
                                              tu2 (when (and (not= hn rdn) (.exists (java.io.File. (str base "/" hn)))) (cs/read-tu h opts base hn))
-                                             tu (if (and tu2 (not= :ok (:status tu2))) tu2 tu)]
+                                             tu (if (and tu2 (not= :ok (:status tu2))) tu2 tu)
+                                             [uchar nob] (tu-options tu)]
                                          ;; ID N STATUS S V TOTAL UNSAFE RAW DET RT CENSUS RUNGS GAPS DETAIL
                                          (if (not= :ok (:status tu))
                                            [(name (:status tu)) "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (:message tu)]
@@ -8205,17 +8507,25 @@
                                                  ;; statement's or a shimmed function's, `pause`, an asm goto with an output) leaves
                                                  ;; the program no verdict, classed c2r-asm as 3ffb56fff refused such a function
                                                  ;; (before queue 865's outlining), never an error row
+                                                 ;; c-words-roads-1224: linked under the program's id, as ci's check and cgo's road link
+                                                 ;; it (arbace.c.runtime's check-unresolved): an object or a function nothing defines is
+                                                 ;; refused by name, as gcc's link refuses it, not left at 0 on both sides (a hollow
+                                                 ;; both-fault). C2R_FAULT link-unbound: unbound, as before
                                                  cn (when (:ok r)
-                                                      (try (link-text lib (if tu2 [(:unit tu) (:unit tu2)] [(:unit tu)]))
+                                                      (try (with-bindings (if (fault? "link-unbound") {} {(requiring-resolve 'arbace.c.runtime/*link-id*) id})
+                                                             (link-text lib (if tu2 [(:unit tu) (:unit tu2)] [(:unit tu)])))
                                                            (catch arbace.lang.ExceptionInfo e
                                                              (let [m (str (.getMessage e))]
-                                                               (if (and (:ci/refused (ex-data e)) (str/includes? m "inline assembly"))
-                                                                 {:asm m}
-                                                                 (throw e))))))]
+                                                               (cond (and (:ci/refused (ex-data e)) (str/includes? m "inline assembly")) {:asm m}
+                                                                     (= :link-unresolved (:ci/refused (ex-data e))) {:link m}
+                                                                     :else (throw e))))))]
                                              (cond
                                                (not (:ok r))
                                                [(if refused (str "refused " refused) "not-yet") (get sv :S 0) (get sv :V 0) (count reached)
                                                 "-" "-" "-" "-" census rr "-" why]
+                                               (:link cn)
+                                               ["refused c2r-symbol" (get sv :S 0) (get sv :V 0) (count reached) "-" "-" "-" "-" census rr "-"
+                                                (pr-str {"(program)" (str "c2r-symbol (" (:link cn) ")")})]
                                                (map? cn)
                                                (let [fname (second (re-find #"^([^:]+): " (:asm cn)))]
                                                  ["refused c2r-asm" (get sv :S 0) (get sv :V 0) (count reached) "-" "-" "-" "-" census rr "-"

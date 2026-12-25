@@ -1015,7 +1015,11 @@ options stay below as they were put.
   place) is evaluated whole before the place. cgo binds what `:c.hold` names (`held-operands`) and follows the order in `flat.store`; what it cannot
   hold (an aggregate argument that is Go's own value) is machine. c2r, whose value is one Rust expression, leaves what comes before the
   place to the store as statements (`pend!`): a `:late` value's commas (`value-chain`) and what `:c.hold` needs, an aggregate argument's
-  address among it. An unmarked store beside a call in its place binds the place first
+  address among it. The commas are found below the members and elements of what they leave (`(V (), d).in.q[1].y`) and in the arm a constant
+  condition or _Generic chooses, whose other arm leaves nothing; a volatile structure assigned is not read again, its value what was assigned.
+  In any call, held or not, a structure right of an argument with an effect is read at the call, after every argument (cgo's and c2r's
+  struct-late?; the fault struct-turn reads it in its own turn).
+  Controls: C2R_FAULT `part-element`, `part-arm`, `arm-both`. An unmarked store beside a call in its place binds the place first
   where the value reads what the call may change (`late-read?`). Controls: `store-mark` (cgo_faults and c2r_faults,
   ci-run/assign-order.c), the store raised unmarked in the source's order. cstruct-order.c holds the marks of six stores
   in the kept unit, a bit-field's among them, whose lowering builds the store again and asks the rule of the unit's results.
@@ -2906,7 +2910,8 @@ the checker's types (`:c.type`) and results (`:c.res`), and the tags' layouts.
 - **The escape rule (an object's fate).** An object's place (`place.local`, `place.param`, a static's `place.ref`) is followed
   through `place.ref`, `place.member` and `num.part` to its uses. It is a Go value when every use is `flat.load`, `flat.store`,
   `flat.update` or `place.init`, or a `flat.decay` whose every use is a `place.index` on it (an array indexed). Any other use lets
-  its address out: `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
+  its address out: a structure holding an array read or assigned as a value whose part is taken (`(V (), e).v[1]`: the element is read
+  after an assignment's place, and a Go variable has no address to hold; `array-part?`); `flat.addr` (address-taken), a decay into anything but an index (array-decayed: passed, assigned, offset),
   `core.va-arg` or a builtin (a `va_list`), a region's yield.
 - **M, machine** (cf2g's function), when the function holds any of: `core.form` (unraised; since queue 863, CR4b-Q28, not a
   `__label__` declaration, whose labels are a cause, `:local-label`, only when a nested function jumps to one or two blocks label
@@ -3169,7 +3174,11 @@ Raised by queue 803 (the machine-only functions, §14.11), taken as recommended 
     operands of no effect. **Fixed (review 803's M1 and M2, 2026-12-18):** the rule is any call expression, whatever its
     callee's spelling (`asm-callee?`: an identifier, a `]` or a `)` before the `(`, a cast to a type of keywords aside), and
     operands `asm-operands` cannot parse (a statement expression printed over lines) count as an effect. It was fixed once on
-    the K2 line (k2-round13-799-1218, 685ef3627, with ci's judge test `asm-effects`) and taken here word for word.
+    the K2 line (k2-round13-799-1218, 685ef3627, with ci's judge test `asm-effects`) and taken here word for word. **Since cgo-alias-1224**: the
+    ruling of 2026-12-21 ("inputs as gcc") had made such a statement a barrier for `empty-asm?` while the raised unit held no
+    evaluation of its inputs, so cgo dropped the call without a word. ci's lowering makes the inputs C statements now
+    (`build/lower-inputs`), plain Go; one it leaves (`build/asm-effect-inputs?`) is M (`:asm`) and machine by name. The
+    control `asm-effect` and its fixture went; the fault `asm-inputs` (none lowered) must part `asm-inputs.c`'s run from ci's.
 
 Raised by queue 822 (review 803's L1 and L2, and the census of the torture lists, §14.12), taken as recommended until the user
 rules:
@@ -7720,8 +7729,12 @@ of which (`c2r-asm-shim.c`, `c2r-tu-shim.c`, `c2r-tu-shim-obj.c`) pinned nothing
   - `c2r-asm-outline-by-value.c` runs `by_value`'s outlined statement: a struct parameter's members in an expression
     operand.
   - `c2r-asm-input-effect.c`: an empty template whose input has an effect. ci's builder evaluates such an input since the
-    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` still keeps such a
-    statement from the barriers, since a barrier prints nothing, so the shim holds the function.
+    user's ruling 2026-12-21, so `build/empty-asm?` asks the outputs alone. c2r's `barrier-asm?` kept such a
+    statement from the barriers, and the shim held the function; since cgo-alias-1224 the input is a statement beside the asm
+    (ci's `lower-inputs`), plain Rust, and `barrier-asm?`'s rule is for what that lowering leaves.
+    A volatile read a cast spells (`"r" (*(volatile int *) p)`) is such a statement too, a `read_volatile`. Named limit: the read of an
+    object declared volatile, named as the operand (`"r" (g)`), is not made by c2r, where gcc and ci make it (the lowering stands before
+    the checker and knows no types); cgo leaves such a function to ci's machine (CR4b-Q17).
 
 ### 15.20 K3-S7: the files the boot runs through (k3-path-1222)
 
@@ -7741,6 +7754,10 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
 1. *A cleanup* (`cleanup`, `cleanup-scope`, `cleanup-exit`): K3-D20.
 2. *An object aligned over its type*, a static or a local (a static was refused by name; a local's alignment was dropped without a
    word) (`over-align`): K3-D21.
+   *Aligned by its size* (c-align16-1224; `seen-align`): an array, structure or union of 16 bytes or more that the unit defines and whose
+   address a function casts to an integer (`(uintptr_t)a`, `(long)&s.m`, `(long)(a + n)`) has the builder's alignment, gcc's on x86-64
+   (doc/c/SPEC.md §14): the wrapper, as an `aligned` one's. An address first kept in a pointer, given to a function or cast in a
+   static's initializer is not followed, and the object keeps its type's alignment.
 3. *A designated initializer whose values have effects* : K3-D22.
 4. *An asm operand that is a constant under a register's constraint* (`"r" (3 * 8)`, an enumerator): written by the shim, of its own
    type (`asm-const`).
@@ -32339,6 +32356,34 @@ samples keep short; an edit of one unit of a program makes that one again (39.12
 - **The keys' switches** (unit-stores' cure): `:known` names are qualified (`known-of`: the compiler's namespaces' vars of those names, and
   emit's `*mutant*`). The store's own `*mutant*` is a switch.
 
+### 39.13 Files the checkout did not write (reader-guard-1224)
+
+Built as main ruled, not ruled by the user. **The rule:** a file that is not the checkout's own text (what a store, a cache, a pack or
+a download holds, what another host or another run wrote into a work directory, a path an environment variable names) is read with
+`*read-eval*` false, one value and nothing after it, its name in every refusal (empty, cut short, more than one value, `#=` or a record
+literal, unreadable), by `arbace.datafile` alone; a file tracked in git is trusted as the `.ae` beside it is, and read as it was.
+**The readers it covers:** the code tables (asm/amd64/table.edn and backend.edn, asm/arm64/table.edn, asm/riscv64/table.edn; one an
+environment variable names says so in one line on stderr), ci's prebuilt fragments (the header `ci-fragment VERSION UNIT SHA-256`; one
+whose header does not hold or whose rest does not read is said, counted and built again; a value not a map refused), musl's forms
+cache and cppi's and rsi's libraries of read units (DIR/forms/, arbace.cpp.run and arbace.rust.run; each file's header `ci-forms 1 REL
+SHA-256`; load-forms and load-unit refuse one that does not hold by name, read-all and read-lib read its unit again, counted), the LLVM runtime's library files (arbace.kernel.llvm.rtlib), the units' store (an entry whose parts or value do not parse is
+`:broken`, counted and made again), and the gate's store of passes and a work directory's hosts.edn (test/gate/plan.ae). The oracle
+packs' members are checked by their pinned sha256 at each unpack and stand as git's files. The binary native image is the native
+emitter's (§58): binImage checks each table word against its part, by the column's name, and a function's index twice, once per word
+at load. The code a run enters is held too (aa3f's review): each instruction's length is 4 on arm64, and the instructions' bytes end
+where the function's code ends, on both processors (one fewer left a word no check judged, mapped); the body's offset and the native
+entry's (-1: none) are inside the function's code; a sealed load holds each function's place in the unit's text to the text (place and
+length, the head inside it). Each code table read (riscv64's, arm64's, amd64's table and backend.edn) is a map with its own keys, else
+refused by its name (`{}`, `nil`, `5`, NUL bytes). The forms caches, cppi's and rsi's index.edn and ci aot's manifest.edn are read by
+`arbace.datafile` (`*read-eval*` false), and the caches' files and the indexes written whole: a temporary file renamed over the old.
+Left as they are: a resealed image whose exit's resume word is a well-formed lie (17: the run leaves to the evaluator,
+`--native-check` refuses the function), a native store's entry resealed over another function's value (s6: taken;
+ARBACE_NATIVE_STORE_CHECK=1 refuses it), and a body's or native entry's offset changed to another place inside the function's code (a
+well-formed lie: the run enters there; `--native-check` judges the words, not where a run starts). The rows: `bin/core-kernel
+reader-guard` (test/core/reader_guard.ae, 46 rows, its mutant `arbace.datafile/*guard*` false: every row but its control fails; then
+arm64's table and backend.edn, a process a row, 8 rows each with its mutant) and core-kernel's seal rows "control words" and "control
+code" (its mutant flatrun's `--native-bin-guard off`).
+
 ## 40. The machine level: the assembly crops' instructions on the core (CRS23)
 
 doc/core/CRS23-DESIGN.md is the plan (approved by the user with D1 to D5 as recommended, 2026-12-22) and this section what is built. The
@@ -36750,6 +36795,15 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   run with the loader's rule of two slots in one register left out, `flatrun --native-two-slots off`; with it in, the loader
   refuses the functions the mutant changed and the floor rises, native-check-share-1224). No Python and no compiler of C: a step
   of the gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
+- **Random assignments** (`test/core/diff/order.py`, `c-diff --family order`; order-random-1224): a program is 40 assignments, each a
+  function of its own on objects set afresh, whose place and value see each other's effects: calls that change what is read, in
+  callee, arguments, subscripts and conditions, inner assignments and `++`, compound ones, members of returned structures,
+  bit-fields, volatile objects; seeds over 1000 add parts of nested structures and arrays, and arms that a constant condition or
+  `_Generic` chooses. It prints the calls in the order they ran and every object. The order is gcc's choice (doc/c/SPEC.md
+  §13.3, whose named limits the generator leaves out), so the oracle is -O0 and -O2; the sanitizer's build orders otherwise and need
+  only end with 0. The unit of judgement is an assignment: one the two disagree on, or a road refuses by name, is left out and
+  counted, and a run lists each that differs with gcc's line and the road's. No part of `all`. Five programs are kept:
+  test/c/run/assign-random.c, on ci, cf2g, cgo and c2r, `store-mark` its planted fault.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once

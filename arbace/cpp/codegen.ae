@@ -1479,12 +1479,43 @@
         "<<" 'shl ">>" (if signed 'ashr 'lshr)))
 (defn- fp-op [o] (case o "+" 'fadd "-" 'fsub "*" 'fmul "/" 'fdiv "%" 'frem))
 
-(defn- arith! [o t a b]
+(def ^:dynamic *trapv*
+  "-ftrapv (ftrapv-1224, the user's decision of 16:05 UTC, relayed by main): the program's own signed + - * and unary - of
+  an int, long, long long or __int128 checked as g++'s code checks them (trapv!), bound by gen-file from the program's options."
+  false)
+
+(defn- trapv!
+  "The program's signed operation op (add, sub, mul) at LLVM type lt (i32, i64, i128) over a and b under -ftrapv, as clang's
+  -ftrapv IR has it but ending in abort, as g++'s code ends (status 134, libgcc's __addvsi3 and its kin): llvm.sOP.with.overflow,
+  and a call of abort where its flag is set. The value is the result's."
+  [op lt a b]
+  (let [nm (str "llvm.s" op ".with.overflow." lt)
+        st (list 'struct lt 'i1)
+        _ (declare! nm st [lt lt])
+        r (val! (list 'call st (gsym nm) [[lt a] [lt b]]))
+        v (val! (list 'extractvalue [st r] 0))
+        o (val! (list 'extractvalue [st r] 1))
+        bad (new-label "trapv") ok (new-label "trapv.cont")]
+    (condbr! o bad ok)
+    (begin! bad)
+    (declare! "abort" 'void [] :nounwind true)
+    (emit! (list 'call 'void (gsym "abort") []))
+    (emit! '(unreachable))
+    (begin! ok)
+    v))
+
+(defn- arith!
+  "C++'s arithmetic operator o at type t over a and b. CHECKED: the program's own operation (its binary operator, unary -, ++,
+  -- or compound assignment, a GNU complex's parts in a compound assignment too: main's g++ run of ftrapv-1224), which -ftrapv
+  checks (trapv!)."
+  [o t a b & [checked]]
   (let [lt (abi/llvm-type t true)]
     (if (abi/floating? t)
       (val! (list (fp-op o) lt a b))
       (let [s (abi/signed? t) op (int-op o s)]
-        (val! (if (and s (#{'add 'sub 'mul 'shl} op)) (list op :nsw lt a b) (list op lt a b)))))))
+        (if (and checked *trapv* s ('#{add sub mul} op) ('#{i32 i64 i128} lt) (not (and (number? a) (number? b))))
+          (trapv! op lt a b)
+          (val! (if (and s (#{'add 'sub 'mul 'shl} op)) (list op :nsw lt a b) (list op lt a b))))))))
 
 (defn- cmp! [o t a b]
   (let [lt (abi/llvm-type t true)]
@@ -1851,7 +1882,7 @@
              (abi/ptr? t) (val! (list 'getelementptr :inbounds (elem-type (:to t)) ['ptr old] ['i64 (if (= "++" (:o e)) 1 -1)]))
              (abi/floating? t) (val! (list (if (= "++" (:o e)) 'fadd 'fsub) (abi/llvm-type t true) old (fp-const t 1.0)))
              (= :bool (abi/bn t)) true
-             :else (arith! (if (= "++" (:o e)) "+" "-") (abi/underlying t) old 1))]
+             :else (arith! (if (= "++" (:o e)) "+" "-") (abi/underlying t) old 1 true))]
     (store! vt nv a)
     ;; (cpp-words-1224: the value of ++v of a volatile v is the one stored, v not read again, as g++ and clang++ have it)
     (cond (:post e) old
@@ -2150,10 +2181,10 @@
     :unop (let [v (emit-rv (:e e)) t (:ty e)]
             (case (:o e)
               "+" v
-              "-" (if (abi/floating? t) (val! (list 'fneg (abi/llvm-type t true) v)) (arith! "-" t 0 v))
+              "-" (if (abi/floating? t) (val! (list 'fneg (abi/llvm-type t true) v)) (arith! "-" t 0 v true))
               "~" (val! (list 'xor (abi/llvm-type t true) v -1))))
     :not (val! (list 'xor 'i1 (emit-rv (:e e)) true))
-    :binop (let [a (emit-rv (:l e)) b (emit-rv (:r e))] (arith! (:o e) (:ty e) a b))
+    :binop (let [a (emit-rv (:l e)) b (emit-rv (:r e))] (arith! (:o e) (:ty e) a b true))
     :cmp (let [a (emit-rv (:l e)) b (emit-rv (:r e))]
            (cond
              (abi/mfn-ptr? (:ct e))
@@ -2498,8 +2529,8 @@
                      a (emit-lv (:l e)) et (as-vol (:of (abi/unq (:ty e))) (:l e)) es (abi/size-of et)
                      re (load! et a) im (load! et (offset! a es))
                      both (#{"*" "/"} (:o e))
-                     re2 (arith! (:o e) et re v)
-                     im2 (when both (arith! (:o e) et im v))]
+                     re2 (arith! (:o e) et re v true)
+                     im2 (when both (arith! (:o e) et im v true))]
                  (store! et re2 a)
                  (when both (store! et im2 (offset! a es)))
                  a)
@@ -2515,7 +2546,7 @@
                                                               (and (abi/floating? t) (abi/floating? ct)) :fp
                                                               :else :fp->int)
                                           :e {:op :raw :v old :ty t} :ty ct})
-                              res (arith! (:o e) (abi/underlying ct) o r)]
+                              res (arith! (:o e) (abi/underlying ct) o r true)]
                           (emit-rv {:op :cast :ck (cond (= (abi/unq t) ct) :noop
                                                         (= :bool (abi/bn t)) :to-bool
                                                         (and (abi/integral? t) (abi/integral? ct)) :int
@@ -4933,6 +4964,8 @@
   ([^String path ^String std] (gen-file path std []))
   ([^String path ^String std args]
   (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true
+            ;; -ftrapv (ftrapv-1224): its last spelling kept against -fwrapv's (read-options, a300's D3)
+            *trapv* (boolean (some #{"-ftrapv"} (:opts ((requiring-resolve (quote arbace.repr.cpp.host/read-options)) args std :run))))
             ;; (cpp-words-2-1224, ab0c's review: a unit that names a section's bounds, the linker's __start_s and __stop_s)
             sema/*section-bounds* (boolean (re-find #"\b__(?:start|stop)_\w" (slurp path :encoding "ISO-8859-1")))]
     (let [;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention (C's read refuses them by
