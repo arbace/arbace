@@ -326,12 +326,13 @@
                         {:codegen/refused :template :cx/sure-drop true}))))))
 
 (defn- init-const-int
-  "The constant of a variable's initializer `init`, folded (sema/var-const-int's)."
-  [scope init]
+  "The constant of a variable's initializer `init`, folded (sema/var-const-int's); `vt` its type, which one of class type is converted to
+  by the variable's `form` (cpp-variant-visit-1224, the code generator)."
+  [scope init vt form]
   ;; (cpp-checker-five-1224: the variable asks for itself, not the partial specialization's arguments or the function whose signature names it)
   (binding [sema/*ce-strict* false sema/*cx-subst* (if (map? sema/*cx-subst*) {} sema/*cx-subst*)
             sema/*asker-fn* (if (or (sema/checking?) (= :block (:kind scope))) sema/*asker-fn* {})]
-    (sema/const-int scope init)))
+    (if (sema/checking?) (sema/const-int scope init) (sema/const-int scope init vt form))))
 
 (defn- sym-parts
   "The parts of a qualified name's symbol, a/b/c for a::b::c: cpp-headers-8-1224, a symbol's namespace is the text before its first `/`
@@ -374,7 +375,7 @@
                        (fail :template "not a constant: " (first parts)))
                    (and (:c (:ty v)) (:init v) (sema/ce-usable? v))
                    (let [at sema/*at* saved (some-> at deref)]
-                     (try (typed-read v (var-value v (init-const-int (or (:def-scope v) scope) (:init v))))
+                     (try (typed-read v (var-value v (init-const-int (or (:def-scope v) scope) (:init v) (:ty v) (:init-style v))))
                           (catch arbace.lang.ExceptionInfo x
                             ;; (cpp-tmpl-c: a class object whose conversion functions are surely not constexpr, cx-class-init-not-constant!,
                             ;; reported at the argument, the analysis' position before the initializer's; parse/constant4.C's Y<J>)
@@ -436,7 +437,7 @@
         (let [e (first (map second (sema/class-lookup (:id t) nm false)))]
           (if (= :var (:e e))
             (let [v (sema/var* (:id e))]
-              (if (and (:c (:ty v)) (:init v) (sema/ce-usable? v)) (typed-read v (var-value v (init-const-int (or (:def-scope v) (:scope (abi/cls (:id t)))) (:init v))))
+              (if (and (:c (:ty v)) (:init v) (sema/ce-usable? v)) (typed-read v (var-value v (init-const-int (or (:def-scope v) (:scope (abi/cls (:id t)))) (:init v) (:ty v) (:init-style v))))
                   ;; (cpp-tmpl-b: a static data member with no initializer yet, const-entity's rule)
                   (if (sema/checking?) (const-entity (:scope (abi/cls (:id t))) [nm]) (fail :template "not a constant: " nm))))
             (const-entity (:scope (abi/cls (:id t))) [nm]))))))
@@ -1949,7 +1950,7 @@
       (if dep?
         {:k :texpr :o :vt :name (:name t) :args args}
         (let [v (sema/var* (var-template-inst t args))]
-          (if (and (:c (:ty v)) (:init v) (sema/ce-usable? v)) (var-value v (init-const-int (or (:def-scope v) scope) (:init v))) (fail :template "not a constant: " (pr-str f))))))
+          (if (and (:c (:ty v)) (:init v) (sema/ce-usable? v)) (var-value v (init-const-int (or (:def-scope v) scope) (:init v) (:ty v) (:init-style v))) (fail :template "not a constant: " (pr-str f))))))
     ;; (cpp-s8: a concept-id, [temp.names]/8: true when its concept is satisfied, a prvalue of type bool; with dependent
     ;; arguments, in a template's symbolic signature, the expression standing for it -- <ranges_base.h>'s
     ;; borrowed_iterator_t<_Range> = __conditional_t<borrowed_range<_Range>, iterator_t<_Range>, dangling>, whose refusal
@@ -10638,7 +10639,7 @@
         ;; a constant integral variable's initializer folded, as clang emits it (a constant, no guard)
         (let [t (:ty v)]
           (when (and (:c t) (abi/integral? (abi/unq t)) (:init v))
-            (when-let [c (try (binding [sema/*cutoff* Long/MAX_VALUE] (sema/const-int (:def-scope v) (:init v))) (catch arbace.lang.ExceptionInfo _ nil))]
+            (when-let [c (try (binding [sema/*cutoff* Long/MAX_VALUE] (sema/const-int (:def-scope v) (:init v) (when-not (sema/checking?) t) (:init-style v))) (catch arbace.lang.ExceptionInfo _ nil))]
               (upd-var! id assoc :ginit {:i :expr :e {:op :int :v c :ty (abi/unq t) :cat :pr}}))))
         (swap! out conj [:var id]))
       ;; (cpp-sema-body: nothing else pending, the uninstantiated templates' definitions checked, cx-definition-checks!)

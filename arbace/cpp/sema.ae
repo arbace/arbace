@@ -8293,8 +8293,8 @@
                        abi/*point* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) abi/*point*
                                        (init-point v (or (:def-scope v) (:scope v))))]
                 (if-not inst-member?
-                  (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
-                  (try (const-int (or (:def-scope v) *root*) (:init v) (:ty v))
+                  (const-int (or (:def-scope v) *root*) (:init v) (:ty v) (:init-style v))
+                  (try (const-int (or (:def-scope v) *root*) (:init v) (:ty v) (:init-style v))
                        (catch arbace.lang.ExceptionInfo e
                          (when (and (cx-inst-member-error? (ex-info (ex-message e) (assoc (ex-data e) :cx/node (:init v))))
                                     (not (:cx-inst-reported (var* id))))
@@ -8366,10 +8366,21 @@
 ;; (fault-classes-1223: and, in the code generator, the floating operands of an integral constant, const-int's)
 (def ^:dynamic *ce-fold* false)
 
+(defn- converted-init
+  "cpp-variant-visit-1224, the code generator: the analyzed initializer `e` of a scalar variable of type `vt`; one of class type by its
+  conversion function, [dcl.init.general]/16.7: `constexpr size_t j = i;` of an integral_constant i, <variant>'s visitors', had been \"not a
+  constant: the expression :var\", and an enumeration's or a double's the evaluator's crash. `form` is the variable's :init-style: in
+  `int j(e);` and `int j{e};`, \"call\" and \"list\", an explicit conversion function takes part, [over.match.conv]/1."
+  [scope vt form e]
+  (if (and (not (checking?)) (:ty e) (abi/class? (abi/unq (abi/non-ref (:ty e)))) (abi/scalar? (abi/unq vt)))
+    (let [i (init-for (abi/unq vt) e {:scope scope :statics (atom [])} (if (#{"call" "list"} form) :direct :copy))] (if (= :expr (:i i)) (rv (:e i)) e))
+    e))
+
 (defn const-int
   "The value of the integral constant expression `n`; with a variable's type `vt`, its initializer's converted to it ([dcl.init]:
-  fault-classes-1223, `const unsigned char c = 300;` had been read as 300, `const unsigned u = -1;` as -1)."
-  [scope n & [vt]]
+  fault-classes-1223, `const unsigned char c = 300;` had been read as 300, `const unsigned u = -1;` as -1), by the variable's `form`,
+  converted-init's."
+  [scope n & [vt form]]
   (tick!)
   ;; (queue 588: a main file's concept's constraint at its definition's cutoff, the scope's :cx-cutoff, template.ae's
   ;; concept-satisfied?)
@@ -8377,7 +8388,10 @@
         ;; (queue 518: a variable's braced initializer of one element, the scalar it initializes, [dcl.init.list]/3.9:
         ;; integral_constant's `static constexpr T value {Value};` read by var-const-int in a constraint, cpp2a/concepts-pr67148.C's,
         ;; had been "not a constant: the expression :init-list")
-        e (if (and (= :init-list (:op e)) (= 1 (count (:items e)))) (rv (first (:items e))) e)]
+        e (if (and (= :init-list (:op e)) (= 1 (count (:items e)))) (rv (first (:items e))) e)
+        ;; (cpp-variant-visit-1224, the code generator: `static const int z{};`, zero, [dcl.init.list]/3.11: the linker had missed Q<int>::z)
+        e (if (and vt (not (checking?)) (= :init-list (:op e)) (empty? (:items e)) (abi/scalar? (abi/unq vt))) {:op :int :v 0 :ty (abi/unq vt) :cat :pr} e)
+        e (if vt (converted-init scope vt form e) e)]
     ;; (fault-classes-1223: an operation on floating operands is the constant evaluator's, ce-eval; the cases below compute on integers)
     (letfn [(fp-op? [e] (and (#{:unop :binop :cmp :cond :land :lor :not} (:op e))
                              (some #(when-let [t (:ty (get e %))] (abi/floating? (abi/unq t))) [:e :l :r :c :then :else])))
@@ -9418,7 +9432,8 @@
                                                ;; (cpp-diff-5-1224, the code generator: a constexpr pointer or floating variable of namespace or class scope)
                                                (and (:cg-constexpr v) *ce-manifest* (not *ce-gaddr*) (not (checking?)))))
                      ;; (its initializer manifestly constant-evaluated: the variable is usable in constant expressions, CP378 (a))
-                     (ce-wrap (:ty v) (let [ix (rv (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))] (analyze {:scope (or (:def-scope v) *root*)} init)))]
+                     (ce-wrap (:ty v) (let [ix (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))]
+                                              (let [sc (or (:def-scope v) *root*)] (converted-init sc (:ty v) (:init-style v) (rv (analyze {:scope sc} init)))))]
                                         ;; (cpp-small, H: a const variable, not constexpr, whose initializer is surely not constant:
                                         ;; the value not usable, at the read, [expr.const]/4 and /5.9, as g++ places it, not at the
                                         ;; initializer's operation: cpp23/constexpr-nonlit4.C's `return v;`)
@@ -20573,7 +20588,7 @@
           (nil? mode)
           (let [t (:ty v)
                 at0 (when (checking?) (some-> *at* deref))]
-            (if-let [c (when (and (:c t) (abi/integral? t) (:init-node v)) (try (const-int (:scope encl) (:init-node v)) (catch arbace.lang.ExceptionInfo _ nil)))]
+            (if-let [c (when (and (:c t) (abi/integral? t) (:init-node v)) (try (const-int (:scope encl) (:init-node v) (when-not (checking?) t) (:init-style v)) (catch arbace.lang.ExceptionInfo _ nil)))]
               ;; (cpp-sema-rest3, the checker: marked with the variable, init-for's odr-use by a reference bound to it)
               (cond-> {:op :int :v c :ty (abi/unq t) :cat :pr}
                 (and (checking?) (string? (:name v)) (seq (:name v))) (assoc :cx-odr {:name (:name v) :node at0}))
@@ -20827,13 +20842,16 @@
   "The node of the constant that the variable `v` captured by a lambda is, when naming it for its value is no odr-use ([basic.def.odr]/5 with
   [expr.const]/4): of an integral or enumeration type const with a constant initializer, a constexpr one of another scalar type; else nil."
   [encl v]
-  (let [t (:ty v) u (when (map? t) (abi/unq t))]
+  (let [t (:ty v) u (when (map? t) (abi/unq t)) form (if (#{"call" "list"} (:init-style v)) :direct :copy)]
     (when (and u (:c t) (not (:v t)) (not (abi/ref? t)) (:init-node v))
       (try (if (abi/class? u)
              ;; (a constexpr object, for a member of it named for its value, `c.v`)
-             (when (:constexpr v) (when-let [o (ce-object t (init-for u (analyze encl (:init-node v)) encl :copy))] {:object o}))
+             (when (:constexpr v) (when-let [o (ce-object t (init-for u (analyze encl (:init-node v)) encl form))] {:object o}))
              (when (or (abi/integral? u) (abi/enum? u) (:constexpr v))
-             (let [i (init-for u (analyze encl (:init-node v)) encl :copy)
+             (let [e (analyze encl (:init-node v))
+                   ;; (cpp-variant-visit-1224: `int j{e}`, its one element, by an explicit conversion function too)
+                   e (if (and (= "list" (:init-style v)) (= :init-list (:op e)) (= 1 (count (:items e)))) (first (:items e)) e)
+                   i (init-for u e encl form)
                    x (when (= :expr (:i i)) (:e i))]
                (cond (nil? x) nil
                      (abi/ptr? u) (when (= [:null] (static-address x)) {:op :null :ty u :cat :pr})
@@ -24365,7 +24383,7 @@
         id (next-id)
         ;; (thread_local at block scope implies static, [dcl.stc]/4)
         st (if (or (= "static" (:storageClass n)) (:tls n)) :static-local storage)
-        v (cond-> {:id id :name (:name n) :ty ty :storage st :fn (:fn-id ctx) :init-node (init-kid n) :constexpr (boolean (:constexpr n)) :tls (boolean (:tls n))}
+        v (cond-> {:id id :name (:name n) :ty ty :storage st :fn (:fn-id ctx) :init-node (init-kid n) :init-style (when-not (checking?) (:init n)) :constexpr (boolean (:constexpr n)) :tls (boolean (:tls n))}
             cv (assoc :ctad-init (:ctad-init cv) :ctad-error (:ctad-error cv))
             @vla (assoc :vla-n @vla)
             (and (checking?) (unavailable-node? n)) (assoc :unavailable true)
