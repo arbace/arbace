@@ -236,6 +236,17 @@
               (not-any? #(= nm (nth % 2)) kinds) "no operation of the flat dialect"
               :else (str "no node kind has this operation's name, classes and attributes (" (k/pr-data ty) ", " (said ks) ")"))))))
 
+(defn- arg-mark?
+  "Whether m is the mark of a call's argument with one: [:m SIZE] or [:m SIZE ALIGN] an aggregate's, [:w ALIGN] a wide one's; ALIGN a
+  power of two of 16 or more, of a variadic argument (c-va-align-1224: ci's vaPlace)."
+  [m]
+  (and (vector? m) (every? integer? (rest m))
+       (let [al? (fn [a] (and (>= (long a) 16) (zero? (bit-and (long a) (dec (long a))))))]
+         (case (first m)
+           :m (case (count m) 2 true 3 (al? (nth m 2)) false)
+           :w (and (= 2 (count m)) (al? (nth m 1)))
+           false))))
+
 (defn flat-problems
   "What a flat unit (its forms) says that the dialect's tables do not know, each by its name: an operation, its classes, an attribute, a
   type or an operator an attribute names, a key of the operation, the regions and their blocks, a jump to a label its code has not. The first MAX of them, or 20."
@@ -245,9 +256,10 @@
         no! (fn [op & why] (.add out (str (k/op-name op) (when-let [i (:id (k/op-opts op))] (str " (id " i ")")) ": " (apply str why))))
         ;; 2 is a break, 3 a continue: a loop's, and 2 a switch's; no other code but a label's is a jump's
         jump! (fn [op code in] (when-not (or (and (= 2 code) in) (and (= 3 code) (= :loop in))) (.add jumps [op code])))
-        ;; a call's marks, each of an argument: nil, [:m SIZE] an aggregate's, or :pack, which takes no operand
+        ;; a call's marks, each of an argument: nil, [:m SIZE] an aggregate's (a variadic one of 16 bytes' alignment or more
+        ;; [:m SIZE ALIGN]), [:w ALIGN] a variadic wide one's of such an alignment, or :pack, which takes no operand
         marks! (fn [op nm ms n]
-                 (doseq [m ms :when (not (or (nil? m) (= :pack m) (and (vector? m) (= 2 (count m)) (= :m (first m)) (integer? (second m)))))]
+                 (doseq [m ms :when (not (or (nil? m) (= :pack m) (arg-mark? m)))]
                    (no! op "an argument's mark of no kind " (k/pr-data m)))
                  (when (and ms (not= n (count (remove #{:pack} ms)))) (no! op n " operands, " (count (remove #{:pack} ms)) " arguments")))
         walk (fn walk [op top? in]
@@ -393,12 +405,13 @@
                           (case (first a)
                             ai (do (shape! a 2) (assoc m i (raise-v :i (nth a 1))))
                             af (do (shape! a 2) (assoc m i (raise-v :f (nth a 1))))
-                            aw (do (shape! a 2) (assoc m i (raise-v :w (nth a 1))))
-                            am (do (shape! a 3) (assoc m i (raise-v :i (nth a 1))))
+                            aw (do (when-not (= 3 (count a)) (shape! a 2)) (assoc m i (raise-v :w (nth a 1))))
+                            am (do (when-not (= 4 (count a)) (shape! a 3)) (assoc m i (raise-v :i (nth a 1))))
                             apack (do (shape! a 1) m)
                             (refuse "a call's argument of no kind: " (k/pr-data a)))))
                       {} (reverse (range (count args))))
-        marks (mapv (fn [a] (case (first a) am [:m (nth a 2)] apack :pack nil)) args)
+        marks (mapv (fn [a] (case (first a) am (into [:m] (drop 2 a)) aw (when-let [al (nth a 2 nil)] [:w al]) apack :pack nil)) args)
+        _ (doseq [m marks :when (vector? m)] (when-not (arg-mark? m) (refuse "a call's argument of no shape: " (k/pr-data m))))
         attrs (cond-> {}
                 direct? (assoc :fn (second callee))
                 (some some? marks) (assoc :args marks)
@@ -782,9 +795,12 @@
                    (cond
                      (= :pack m) (recur (rest ms) vs ts (conj out (list 'apack)))
                      (empty? vs) (bad (k/op-name op) " (id " (:id (opts op)) "): fewer operands than arguments")
-                     (and (vector? m) (= :m (first m)) (= 2 (count m)))
+                     (and (arg-mark? m) (= :m (first m)))
                      (do (when-not (= I (first ts)) (bad (k/op-name op) ": a memory argument not of class i"))
-                         (recur (rest ms) (rest vs) (rest ts) (conj out (list 'am (first vs) (second m)))))
+                         (recur (rest ms) (rest vs) (rest ts) (conj out (list* 'am (first vs) (rest m)))))
+                     (arg-mark? m)
+                     (do (when-not (= :w (type-class (first ts))) (bad (k/op-name op) ": a wide argument's mark not of class w"))
+                         (recur (rest ms) (rest vs) (rest ts) (conj out (list 'aw (first vs) (second m)))))
                      (nil? m) (recur (rest ms) (rest vs) (rest ts)
                                      (conj out (list ({:i 'ai :f 'af :w 'aw} (type-class (first ts))) (first vs))))
                      :else (bad (k/op-name op) ": an argument's mark of no kind " (k/pr-data m))))))

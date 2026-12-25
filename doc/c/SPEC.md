@@ -1791,10 +1791,21 @@ caller's `va_list`, not on a copy. The builtins take the operand's decayed value
   overflow path, which is what ci's cursor is) and the frame's first variadic slot at A+8, overflow_arg_area (the node `vastart`);
   reg_save_area is left as it was (no path reads it once gp_offset is 48 and fp_offset 176);
 - `va_arg (ap, T)` reads the slot at the cursor at A+8 and advances it (the node `vaarg`, a slot of 8 bytes or the type's size
-  rounded to 8, as before);
+  rounded to 8, as before), the cursor first moved to the next multiple of T's alignment when that is 16 or more (c-va-align-1224);
 - `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`
   (data/879/review/va4.c: gcc 0, ci 139 before the model, 0 since; gcc's va-arg-14.c, `va_copy (param, local)`, stays a pass);
 - `va_end (ap)` evaluates its operand.
+
+**The places of the variadic arguments** (c-va-align-1224) are the x86-64 psABI's in memory (3.5.7): each in slots of 8 bytes, one aligned at 16 bytes
+or more (long double, `__int128`, `_Float128`, a structure of such a member or of `_Alignas(16)` and more, a vector) at the next multiple of its
+alignment, the area's start at a multiple of the greatest. A typedef's `aligned` attribute does not count, as in gcc. The rule is
+`arbace.c.build/va-boundary`; the builder writes the alignment beside the argument (`(aw X ALIGN)`, `(am ADDR SIZE ALIGN)`, absent for 8) and ci's
+`vaPlace` alone turns it into an offset, for cirun, the AOT, cgo's `ci.Arg` and the flat evaluator; the native templates' is `va-layout`
+(arbace.kernel.native), which the templates' judge holds to the evaluator's. `__builtin_va_arg_pack ()` passes the caller's own area on as it
+lies; behind own arguments whose size is no multiple of the program's greatest variadic alignment, the native executable refuses the call by
+name, and ci lays each argument again. Until then every argument followed the last at 8 bytes, for the caller and va_arg alike: a program saw it
+only by an address, or where another compiler's va_arg read the area (clang's IR, C++). `test/c/run/va-align.c`, `test/core/kernel/cgo-va-align.c`,
+`native-va-align.c`: gcc 15.2's output.
 
 The nodes are those of the cursor model with their address operand moved to A+8, so cirun and AOT (cf2g) are unchanged. musl's
 `va_list` is the same type (its `<stdarg.h>`: `__builtin_va_list`), so its `vfprintf`'s `va_copy (ap2, ap)` and `printf_core (…,
@@ -3467,6 +3478,18 @@ modified check made it the checker's, in gcc's words, at task 892's merge; test/
 constant expressions (a bit-field's width, `_Static_assert`, `alignas`) are not given gcc's refusal: the checker's value is
 nil there, which its own rules take.
 
+**A constexpr object's arithmetic** (c-words-roads-2-1224, gcc 15.2's answers, main's runs at -std=c23): an operation of its
+initializer that a constant expression's fold may not take is refused, the checker's `constexpr-bad-op` through the initializer's
+arithmetic and casts: a signed `+`, `-`, `*`, `/` or `%` whose exact value (of `%`, whose quotient) its type cannot hold
+(`2147483647 + 1`, which ci wrapped, `(-2147483647 - 1) / -1`: "'constexpr' integer initializer is not an integer constant
+expression"), a division or remainder by 0 (`1 / 0`, which faulted
+at run time) and a negative shift count (`1 << -1`): "initializer element is not constant". gcc takes, with a warning at most, a
+left shift of a negative value (`-1 << 1`, -2), a shift past the width (`1 << 40`, `1u << 32`, `1uwb << 99`) and unsigned
+wrapping, and so does the checker. The row: test/c/refused/constexpr-ops.c (its mutant CI_WORDS_MUTANT=cxops). Not yet: an
+enumerator `1 << 33`, which gcc takes with a warning, the checker refuses ("enumerator value for 'e' is not an integer
+constant"), loudly; so too a bit-field's width and a case label with such a shift in it (gcc 15.2 takes both, and refuses an
+array's length at file scope).
+
 **A bit-field** converts at run time through its declared type's column, a known difference (review 814's L1): gcc gives a bit-field
 the narrow type of its width (gcc/c/c-decl.cc:9734-9736), so `expand_fix` picks the mode of that width. `unsigned u:12`
 (HImode) from 3e9L is x87's `fistp` to 32 bits, the indefinite value's low 12 bits 0, and from the double 3e9
@@ -3604,6 +3627,7 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   | a comma, `a[P ()] = (V (), W ())` | V P W | its left parts, then as its last part alone |
   | a volatile structure passed by value, `a[P ()] = h (v)` | P, then v read, h | read once, at the call, what a comma puts before it first; `(V (), v).x` is an access to x alone, after the place |
   | a volatile structure right of an argument with an effect, `f (g (), v)` | g, then v read, f | the same rule in any call: every argument evaluated right to left, then the structures read (the fault volatile-turn reads it in its own turn) |
+  | a complex or a vector value, or an aggregate gcc copies (a conditional's, a statement expression's of several statements), as an argument | in its own turn, right to left | a register's value or a copy, never the object at the call (arg-turn.c). An argument that assigns a local another argument reads, `f (z, z = E (), z)`, is undefined (C23 6.5.1) and not followed: gcc reads a local in a register at the call, ci in its turn |
   | a volatile structure assigned as a value, `a[P ()] = h (v = t)` | t read, v stored, P, h | v is not read again: the value is what was assigned (c-volatile-struct-1224; volatile-struct.c) |
   | a structure's `?:` or compound literal | the place first | assigned part by part; `?:` of a constant is the arm it chooses |
   | a member of a structure's `?:` or of a statement expression of several statements, `a[P ()] = (c ? s : t).x` | all of the value, the place | gcc copies the structure chosen; `(V (), s).x` is a read of s |
@@ -3876,7 +3900,8 @@ bit for bit. What stays apart:
 - GNU's mode on an enumeration's definition is its precision: the integer type of the mode's bits, unsigned when no value is negative
   (enum-mode-type). Values the mode cannot hold get gcc's "specified mode too small for enumerated values".
 - aligned(N) on a function puts it at a multiple of N: the link gives it an id that is a multiple of N/16, the ids before it gaps. Past 4 MiB
-  is refused by name. A declaration after the definition that raises it, a function's or an object's, counts too (check.ae's late-aligns!).
+  is refused by name. A declaration after the definition that raises it, a function's or an object's, counts too (check.ae's late-aligns!), and so does a
+  block's declaration of the name (`extern int o __attribute__ ((aligned (1024)));` in a function: gcc merges it into the symbol).
 - `__builtin_return_address (0)` is crt.LabelBase - 1, a place in the text that no function or label begins at. It is not 0, but it is not
   a return address: ci keeps none. A level above 0 is refused by name.
 - `__builtin_object_size` and `__builtin_dynamic_object_size` of an object's address (`&x`, `&x.m`, `&a[2]`, an array that decays) are folded
@@ -3885,7 +3910,12 @@ bit for bit. What stays apart:
   or a static local, stays unknown). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
   string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). So are an address through an integer of its
   size and a comma's last operand. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
-  object stays unknown: ci follows -O0, where gcc -O2 may know it.
+  object stays unknown: ci follows -O0, where gcc -O2 may know it. Where gcc -O0 knows more, ci gives the unknown, which never stops a
+  right program: a member through a pointer conversion of a known pointer (`&((struct s *) ga)->b`, `((struct s *) ga)->a`), an index
+  gcc folds that the checker does not (`&ga[n * 0]`), a conditional whose condition is a constant (`1 ? ga : lb`), a statement
+  expression's value (`({ ga; })`), a parameter's object for types 0 and 1 (`&argc`), and the dynamic builtin of a null pointer for
+  type 0 (gcc's 0). Where ci knows more: a constexpr object is a constant to ci, so `&ga[kx]` of `constexpr int kx = 2` is 14, the
+  true size, which gcc -O0 leaves unknown (it knows `ga + kx`, 14 too); ours (c-words-roads-2-1224, abf570's ow.c).
   An argument with a side effect anywhere (`effects?`, a volatile read too: `(row++, buf)`, `&buf[row++]`) has the unknown, and nothing of it is
   evaluated, as gcc's (ab9aa's a.c).
 - The checker refuses, in gcc's words, a mode on a pointer (other than its own), on a function or on an array; an asm operand's or goto
@@ -3905,8 +3935,10 @@ bit for bit. What stays apart:
     (c2r-fn-aligned.c; translate-fn), an alignment a declaration after the definition gives too (the checker's late-aligns!).
   - `__builtin_object_size` of an operand whose object ci may know: c2r printed the unknown where ci folds, so it is not yet,
     unless ci surely answers the unknown (os-unknown?): a pointer loaded or returned, a conversion or a constant offset of one,
-    a varying offset or index, a place through such a pointer (`sp->a`, FORTIFY's shape, `&gp[3]`), or an operand with a side
-    effect anywhere (os-effect?: `(k++, a)`, `&a[k++]`, gcc's unknown, nothing evaluated). c2r does not fold it itself while
+    a varying offset or index (a constexpr object's load is no varying one, os-const?, nor an offset's integer operand an
+    unknown pointer, os-pointer-val?: ci folds `ga + kx`), a place through such
+    a pointer (`sp->a`, FORTIFY's shape, `&gp[3]`), or an operand with a side effect anywhere (os-effect?: `(k++, a)`,
+    `&a[k++]`, gcc's unknown, nothing evaluated). c2r does not fold it itself while
     ci's fold is still settling (c2r-object-size.c, c2r-object-size-unknown.c; builtin-value, os-folded!).
     c2r-constant-p.c asks pointers' objects, which are the unknown on every road. The dynamic one's unknown is gcc's and ci's,
     0 for types 2 and 3.

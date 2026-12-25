@@ -2177,6 +2177,13 @@ composed run. The review's fixes (800-vec-2's clamp, byval's alignment) move no 
 39 emit the same fragments as 39eebd08d's emitter, printed form for printed form (no variable or out-of-range vector index,
 no byval aligned past 16 among them), so their runs stand; only the fixtures moved.
 
+**A global's alignment** (c-align16-1224, as main ruled, not ruled by the user). Both roads give a global LLVM's own alignment
+(`arbace.cpp.lower/global-align`, DataLayout::getPreferredAlign's rule): the `align` the IR states, no less than the type's; none stated,
+the type's preferred one (a structure's at least 8, an array's its element's), and 16 for a defined global of more than 128 bits. The
+lowered C states it (`_Alignas`) only where C's builder would give another from the object's size, so a constant of 40 bytes at `align 1`
+is `_Alignas (1)` and stands at 1, where C's own array of 40 bytes stands at 32. `llvm-align.ll` holds 17 globals to what the pinned
+llc 23.1.5 writes; its controls are LOWER_ALIGN_MUTANT's `size` (the bar refuses it) and `preferred` (the fixture's `align` lines).
+
 ### 13.10 As built: the exception protocol in the direct emission (queue 820, 2026-12-19, branch cr5-eh-820-1219)
 
 CR5-Q4 (a), as ruled (the user, 2026-12-16): the pending-flag protocol emitted as the lowering writes it, so that the modules

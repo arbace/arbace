@@ -1458,7 +1458,7 @@
         (wide-const (gtype ct) v (cs/undatum (:ld (:c.res a))))
         (lit-of a)))))
 
-(declare scratch! read-place agg-align ci-agg-arg frame-addr solid literal-value)
+(declare scratch! read-place agg-align ci-agg-arg struct-g? frame-addr solid literal-value)
 
 (defn- union-args
   "The arguments vs of a call of a function of type ft, each scalar one for a union parameter made that union, the member's bytes and
@@ -1499,6 +1499,17 @@
                       :else (conv v g))))
             vs (:params ft)))))
 
+;; c-va-align-1224: the alignment of the arguments past the parameters of a variadic callee, of type ft, in the area of the variadic ones, beside each value
+;; (:va-al, ci.Arg's Align: vaPlace), the builder's va-align of a type as this dialect has it (its tags in :recs). Fault (test/c/run/va-align.c): va-align, none given.
+(defn- va-align-of [t]
+  (let [t (dissoc (chk/unq t) :talign)] (build/va-boundary (if (or (dyn-type? t) (zero? (long (csize t)))) 8 (calign t)))))
+(defn- va-marked [vs ft]
+  (vec (map-indexed (fn [i v]
+                      (if (and (:variadic ft) (>= i (count (:params ft))) (map? v) (or (wide-g? (:g v)) (agg-named (:g v))) (not (fault? "va-align")))
+                        (if-let [al (va-align-of (or (:ct v) (machine! "a variadic argument of no type")))] (assoc v :va-al al) v)
+                        v))
+                    vs)))
+
 (defn- call-value
   "A direct call of function name with argument values args (each already its parameter's type, or promoted): ci's order, the
   arguments right to left."
@@ -1510,7 +1521,15 @@
         id (when name (get (:fn-ids *ctx*) name))
         _ (when name (swap! *f* update :calls conj name))
         ;; through ci, a Go struct crosses as bytes in crt's memory (ci-agg-arg)
-        args (if (or nf plain?) args (mapv ci-agg-arg args))
+        ;; a complex or a vector value is read in its own turn: with an effect left of it, evaluated after it, its bytes are copied, and the
+        ;; object's own address passed for a structure alone, which is read at the call
+        args (if (or nf plain?) args
+               (mapv (fn [i v]
+                       (cond-> (ci-agg-arg (if (and (agg-named (:g v)) (not (struct-g? (:g v)))
+                                                    (some #(or (:call? %) (:memw? %) (seq (:writes %)) (seq (:s %))) (cond->> (take i args) callee (cons callee))))
+                                             (dissoc v ::place ::again) v))
+                         (:va-al v) (assoc :va-al (:va-al v))))
+                     (range) args))
         sret (when (and (not (or nf plain?)) (agg-named ret-g)) (scratch! (:size (agg-named ret-g)) (agg-align (agg-named ret-g))))
         ;; a call through a pointer: the callee after the arguments
         args (if callee (conj (vec args) callee) args)
@@ -1538,9 +1557,9 @@
                          ;; an aggregate result: the caller's place, its hidden first argument (the builder's convention)
                          (when sret [(list 'lit '_ :K \i :I (frame-addr sret))])
                          (for [[v e] (map vector args es)]
-                          (cond (:agg-size v) (list 'lit '_ :K \m :Addr (addr-u e) :Size (:agg-size v))
+                          (cond (:agg-size v) (concat (list 'lit '_ :K \m :Addr (addr-u e) :Size (:agg-size v)) (when-let [al (:va-al v)] [:Align al]))
                                 (float-g? (:g v)) (list 'lit '_ :K \f :F (if (= 'float64 (:g v)) e (list 'conv 'float64 e)))
-                                (wide-g? (:g v)) (list 'lit '_ :K \w :W e)
+                                (wide-g? (:g v)) (concat (list 'lit '_ :K \w :W e) (when-let [al (:va-al v)] [:Align al]))
                                 (= 'int64 (:g v)) (list 'lit '_ :K \i :I e)
                                 (go-const? v) (list 'lit '_ :K \i :I (wrap-int (:c v) 'int64))
                                 :else (list 'lit '_ :K \i :I (list 'conv 'int64 e))))))
@@ -1879,6 +1898,15 @@
   [v what]
   (let [[s p] (va-tag v what)] [s (assoc (va-field p "overflow_arg_area") :g 'int64)]))
 
+(defn- va-aligned
+  "[statements place] of the va_list at place p advanced to a multiple of al, where the caller laid an argument of that alignment
+  (c-va-align-1224, ci's vaPlace), its address bound; al nil, p itself."
+  [p al]
+  (if-not al
+    [[] p]
+    (let [a (when (= :mem (:place p)) (bind (:addr p))) p (if a (assoc p :addr (assoc a :s [])) p)]
+      [(conj (vec (:s a)) (place-write p (list 'bit-and-not (list '+ (:e (place-read p)) (dec (long al))) (dec (long al))))) p])))
+
 (defn- va-next
   "The va_list at place p advanced past a slot of size bytes (ci.VaArgAt's rule, rounded to 8): the slot's address, bound,
   read and written once: in crt memory ci.VaArgAt itself, a Go local read into a temporary then advanced."
@@ -2043,7 +2071,7 @@
             ft (let [t (get-in a [:c.sub [0] :t])] (when (= :fn (:k t)) t))
             ps (when (:proto ft) (:params ft))]
         (when (some :init-list vs) (machine! "an aggregate argument"))
-        (call-value lib (vec (map-indexed (fn [i v] (if (< i (count ps)) (conv v (gtype (nth ps i))) (promoted v))) vs)) g))
+        (call-value lib (vec (map-indexed (fn [i v] (if (< i (count ps)) (conv v (gtype (nth ps i))) (promoted v))) (va-marked vs ft))) g))
       ;; its other arguments evaluated too (pr85156; assume_aligned's offset, c2r-silent-1224), right after the first's value.
       ;; Fault (test/c/run/builtin-operands.c): assume-offset, the offset dropped
       (#{"__builtin_expect" "__builtin_expect_with_probability" "__builtin_assume_aligned"} nm)
@@ -2169,6 +2197,9 @@
 
 (declare op-value*)
 
+(defn- struct-g? "Whether g is a structure's or a union's Go type: a complex and a vector are values, held in their turn." [g]
+  (let [i (agg-named g)] (boolean (and i (not (:cx i)) (not (:vec i)) (not (:lane i))))))
+
 (defn- read-late
   "The aggregate value v, an object's, for an operation marked :c.hold: what computes it now, its address held, and the object read at
   the operation, as gcc reads it; part?: the object's place, for a member of it. An assignment's (::again) is read again."
@@ -2205,10 +2236,10 @@
                                      (if (empty? es) v
                                        (let [p (place-with v es)] (if (= :mem (:place p)) (assoc-in p [:addr :s] s) (machine! "a place held before another's effect")))))
                         ;; an object's is read at the operation; a call's, a conditional's and a statement expression's are values of their own
-                        (and (agg-named (:g v)) (not (:agg-size v)) (or (::again v) (::place v))) (if (= 'place.member (op-nm op)) v (read-late v false))
-                        :else (merge v (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
+                        (and (struct-g? (:g v)) (not (:agg-size v)) (or (::again v) (::place v))) (if (= 'place.member (op-nm op)) v (read-late v false))
+                        :else (merge (dissoc v ::place ::again) (select-keys (bind v) [:e :s :reads]) {:mem? false :call? false})))
           vs)
-      (and (next vs) (#{'core.call 'core.call-indirect} (op-nm op)) (some #(and (agg-named (:g %)) (or (::again %) (::place %))) vs)) (held-first op))
+      (and (next vs) (#{'core.call 'core.call-indirect} (op-nm op)) (some #(and (struct-g? (:g %)) (or (::again %) (::place %))) vs)) (held-first op))
     vs))
 
 (defn- struct-late?
@@ -2220,8 +2251,8 @@
        (loop [xs (seq vs) w? false]
          (when xs
            (let [v (first xs)]
-             (if (and w? (agg-named (:g v)) (not (:agg-size v)) (or (::again v) (::place v))) true
-               (recur (next xs) (or w? (boolean (or (:call? v) (:memw? v) (seq (:writes v))))))))))))
+             (if (and w? (struct-g? (:g v)) (not (:agg-size v)) (or (::again v) (::place v))) true
+               (recur (next xs) (or w? (boolean (or (:call? v) (:memw? v) (seq (:writes v)) (seq (:s v))))))))))))
 
 (defn- held-value
   "The value v of the operation op marked :c.hold: where op is no call made at the store (a builtin computed), place or assignment,
@@ -2459,7 +2490,9 @@
       core.va-arg (let [u (chk/unq ct)]
                     (when (or (:vla u) (and (= :array (:k u)) (not (integer? (:n u))))) (machine! "va_arg of a type of variable size"))
                     (let [size (if (#{:struct :union :array :complex} (:k u)) (csize ct) (max 8 (long (csize ct))))
-                          [ps p] (va-place (first vs) "va_arg")]
+                          [ps p] (va-place (first vs) "va_arg")
+                          [as p] (va-aligned p (when-not (fault? "va-align") (va-align-of ct)))
+                          ps (into (vec ps) as)]
                       (if *used*
                         {:place :mem :addr (let [a (va-next p size)] (assoc a :s (into ps (:s a)))) :ct ct :g (place-g ct)}
                         ;; va_arg(ap, T); for its effect alone: the va_list advanced, no slot named
@@ -2598,7 +2631,7 @@
                                ft (:to (ctype (:ct c)))
                                ret (:ret ft)]
                            (when (some #(:init-list %) as) (machine! "an aggregate argument"))
-                           (call-value nil (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) as))
+                           (call-value nil (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked as ft)))
                                        (when-not (= :void (:k (chk/unq ret))) (value-g ret)) c))
       core.call (let [bn (get-in a [:c.sub [0] :builtin])
                       nm (if bn
@@ -2617,7 +2650,7 @@
                       rg (when-not (= :void (:k (chk/unq ret))) (value-g ret))]
                   (cond
                     ;; a varargs one takes its arguments as ci.Args: through its address
-                    (and nf (:variadic (:t nf))) (call-value nil (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs) rg (fn-addr {:nested nf}))
+                    (and nf (:variadic (:t nf))) (call-value nil (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked vs (:t nf))) rg (fn-addr {:nested nf}))
                     nf (do (when (not= (count vs) (count (:params (:t nf)))) (machine! "a call of " nm " with another number of arguments"))
                            (call-value nm (as-params nm (:t nf) (union-args (:t nf) (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs))) rg nil nf))
                     ;; alloca declared (alloca.h, a prototype): the builder's builtin all the same (build.ae's call-node)
@@ -2633,7 +2666,7 @@
                     (do
                   (when (and (contains? (:plain *ctx*) nm) (not (:variadic ft)) (not= (count vs) (count (:params ft))))
                     (machine! "a call of " nm " with another number of arguments"))
-                  (call-value nm (let [vs (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) vs))
+                  (call-value nm (let [vs (union-args ft (mapv #(if (= :bool (:g %)) (conv % 'int32) %) (va-marked vs ft)))
                                        vs (if (:refs *ctx*) (ref-args nm vs) vs)]
                                    (if (contains? (:plain *ctx*) nm) (as-params nm ft vs) vs)) rg))))
       flat.store (let [[p v] vs]
@@ -4681,8 +4714,8 @@
        (catch arbace.lang.ExceptionInfo e
          (if (or (:cgo/machine (ex-data e)) (:cgo/guard (ex-data e)))
            {:machine (.getMessage e)}
-           {:machine (str "the raiser failed: " (.getMessage e))}))
-       (catch Exception e {:machine (str "the raiser failed: " (.getName (class e)) ": " (.getMessage e))})))
+           (do (when (System/getenv "CGO_DEBUG") (.printStackTrace e)) {:machine (str "the raiser failed: " (.getMessage e))})))
+       (catch Exception e (do (when (System/getenv "CGO_DEBUG") (.printStackTrace e)) {:machine (str "the raiser failed: " (.getName (class e)) ": " (.getMessage e))}))))
 
 (def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.cgostore): (f RAISE DEFN NEEDS-T?), raise-fn's value
 

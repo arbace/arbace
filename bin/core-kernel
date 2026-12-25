@@ -100,7 +100,8 @@
 #                                         function's name, linkage and arity) byte for byte with the composed path's fragment; a
 #                                         refused module counted by its class; a run that differs only by its row in
 #                                         test/core/kernel/llvm-direct-differs.edn; then the fixtures llvm-wide.ll and
-#                                         llvm-vidx.ll (SPEC.md §13.9), the exception protocol's llvm-eh-*.ll and its
+#                                         llvm-vidx.ll (SPEC.md §13.9), llvm-align.ll (§13.9: a global's alignment, llc's, with
+#                                         its two controls), the exception protocol's llvm-eh-*.ll and its
 #                                         controls (§13.10), llvm-dotted.ll, llvm-donothing.ll and llvm-weak*.ll (§13.11), llvm-intrin.ll,
 #                                         llvm-va.ll, llvm-misc.ll, llvm-dl32.ll and llvm-dl32-ptr.ll's refusal with their
 #                                         controls (§13.13) (bin/lib/core/llvm-direct;
@@ -221,7 +222,7 @@
 #                                         c2r's reference rungs (SPEC.md §15.7.2; C2R_REFS=1): its fixtures printed, built by rustc
 #                                         at its pin, and by rust-front, and run against ci, then the rungs' mutants (bin/lib/core/c2r-refs);
 #                                         --no-rustc: rust-front's runs alone; --no-front too: the pins and texts, nothing run (the full gate's)
-#        bin/core-kernel c2r-controls     K2's negative controls (bin/lib/core/c2r's c2r_faults): the raiser's C2R_FAULT faults,
+#        bin/core-kernel c2r-controls [NAME...]  K2's negative controls, or those named alone (bin/lib/core/c2r's c2r_faults): the raiser's C2R_FAULT faults,
 #                                         each raised into test/core/kernel/c2r-controls.c or the fixture it names and refused
 #                                         by the judge it names, rust-front's rf-* faults (RF_FAULTS) and the is-* fixtures as
 #                                         they are likewise, the fixture unfaulted passing every judge; the address rule's and
@@ -2374,7 +2375,7 @@ emitters-x16-address|ok|w 08dffe09 (ldarb (reg w9) (mem (reg x16)));$ret"
 # The 23 records kernel-records-1223 renewed (c-static-order-1223's ruling), each by the builder's changes since it was made,
 # read in its diff after the statics and functions were renumbered by name (the link's order) and each `vol` taken away: a
 # record whose .nodes differ in anything else is a finding to rule, not a renewal.
-nat_records="c-sample native-ldconv native-shape native-yield native-many native-oob native-wheld native-wlstack native-wlimbs native-agg native-cut native-known atomic-sample fcv-flags param-mem native-smem native-depth native-map native-x87a native-x87fix native-x87u native-x87u2 pass-sample native-wframes native-sample native-entry native-wcalls native-big native-wret native-va native-temps volatile-sample regs-bench regs-sample native-ldrand native-null native-ro native-fptr native-fenv"
+nat_records="c-sample native-ldconv native-shape native-yield native-many native-oob native-wheld native-wlstack native-wlimbs native-agg native-cut native-known atomic-sample fcv-flags param-mem native-smem native-depth native-map native-x87a native-x87fix native-x87u native-x87u2 pass-sample native-wframes native-sample native-entry native-wcalls native-big native-wret native-va native-va-align native-temps volatile-sample regs-bench regs-sample native-ldrand native-null native-ro native-fptr native-fenv"
 nat_records_rows() {
   local dir=$1 d=$2/records f e="" built=""
   nat_rec_n=0; nat_rec_bad=0
@@ -2702,7 +2703,7 @@ EOF2
   # FILE.out's (the evaluator's when committed), and natively as the evaluator; native-wheld's with --native-nwide off must
   # differ (P37's control on a value Go holds across nested native calls)
   local pa pst wev pev pnat
-  for f in native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape; do
+  for f in native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-va-align native-shape; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
   done
   while read -r f pst pa; do
@@ -2720,6 +2721,7 @@ native-wlimbs 52 -
 native-agg 45 -
 native-fptr 27 -
 native-va 8 -
+native-va-align 54 -
 native-shape 7 -
 EOF3
   # queue 832 (BACKEND-PILOT.md §21, ci's convention): aggregates by value and returned (native-agg: deep's recursion with an
@@ -2739,7 +2741,8 @@ EOF3
   # fixture's run: an aggregate copied 8 bytes past its offset (a wrong stack slot), its address stored in place of its bytes
   # (a wrong class), its last 8 bytes left out (a wrong size), the hidden result's address the frame's base, an aggregate
   # return's copy left out, the varargs 8 bytes past their area's start (a wrong va_list offset), every call through a
-  # pointer its first candidate's
+  # pointer its first candidate's; c-va-align-1224's: each variadic argument at the next 8 bytes whatever its alignment, and the area's start
+  # at a multiple of 16 alone
   local cf cm cev
   while read -r cm cf sp; do
     arbace_tool -m arbace.kernel.native emit "$dir/$cf.core" "$nw/$cf-$cm.img" --isa $isa --$cm || return 1
@@ -2751,6 +2754,8 @@ agg-short native-agg line:ints,floats
 sret-off native-agg line:live
 ret-nocopy native-agg line:rets,live
 va-skew native-va fault:segmentation fault at .* in dmix
+va-unaligned native-va-align line:A,B,C,X,q,T,one,deep
+va-base16 native-va-align line:deep
 icall-first native-fptr line:table,fold
 EOF4
   # queue 832's review (BACKEND-PILOT.md §21.5): native-shape's calls through pointers by their shape: mk3's and twist's
@@ -2827,6 +2832,7 @@ EOF5
   # native-calls-1223 (SPEC.md §60): native-calls, a float parameter in memory called with NaNs natively (before it 21 more
   # calls stepped, core.call 25), and native-deep, a recursion 200,000 deep past the arena of 8 MiB (before it core.call 166179
   # and core.call-indirect 173787)
+  # c-va-align-1224: native-wlimbs, unprototyped calls with wide arguments, 25 of its calls steps (85 when they had a variadic one's alignment)
   local pk kd km kl why862
   while read -r f pst pk pa; do
     [ -f "$nw/$f.img" ] || arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
@@ -2844,6 +2850,7 @@ EOF5
 native-ro 53 flat.load:10 -
 native-ro 139 - 4093
 native-wret 19 core.call:170,core.call-indirect:110,wcopy:20 -
+native-wlimbs 52 core.call:40 -
 native-big 22 core.call:110,flat.copy:40-70,flat.zero:40-60 -
 native-big 22 - 0
 native-big 139 - 3797
@@ -3209,7 +3216,7 @@ run_native_decode() {
   case $isa in amd64|arm64) ;; *) echo "core-kernel native-sample --decode-only: amd64 or arm64" >&2; return 2 ;; esac
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv native-ldrand native-wlstack native-x87u native-x87fix native-x87a native-x87u2 native-entry native-map native-calls native-deep native-churn; do
+  for f in c-sample native-sample native-oob native-fenv native-wcalls native-wframes native-wheld native-wlimbs native-agg native-fptr native-va native-va-align native-shape native-ro native-wret native-big native-many native-smem native-cut native-null native-ldconv native-ldrand native-wlstack native-x87u native-x87fix native-x87a native-x87u2 native-entry native-map native-calls native-deep native-churn; do
     arbace_tool -m arbace.kernel.native emit "$dir/$f.core" "$nw/$f.img" --isa $isa || return 1
     r=$("$flat_exe" --native-check "$nw/$f.img"); st=$?; n=$((n + 1))
     if [ $st = 0 ] && ! grep -q $'\trefused\t' <<< "$r"; then echo "   ok   $f: ${r##*$'\n'}"
@@ -3636,7 +3643,7 @@ case ${1:-} in
   cpp-diff) shift; case ${1:-} in --kept|--record) "$root/bin/lib/core/cpp-diff-kept" "$1" ;; *) "$root/bin/lib/core/cpp-diff" "$@" ;; esac ;;
   c2r-refs) shift; . "$root/bin/lib/core/c2r-refs"; run_c2r_refs "$@" ;;
   c2r-sample) shift; . "$root/bin/lib/core/c2r"; run_c2r_sample "$@" ;;
-  c2r-controls) . "$root/bin/lib/core/c2r"; run_c2r_controls ;;
+  c2r-controls) shift; . "$root/bin/lib/core/c2r"; run_c2r_controls "$@" ;;
   c2r) shift; . "$root/bin/lib/core/c2r"; run_c2r "$@" ;;
   c2r-list) c2r_list idiom; c2r_list_check ;;
   c2r-idiom) shift; . "$root/bin/lib/core/c2r-idiom"; run_c2r_idiom "$@" ;;

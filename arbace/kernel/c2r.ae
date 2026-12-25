@@ -2609,11 +2609,11 @@
         f (if (and (:sbase p) (fault? "static-write")) (list 'let '_ e) f)   ; C2R_FAULT: a static mut's write dropped
         ;; a whole assignment to a member of a union, through members alone, is safe in Rust (the Reference, "Unions": no read, and
         ;; a c2r type has no drop): no block of its own, unless its value has one. C2R_FAULT union-block: a block still
-        safe? (and (:uw p) (not (:vol p)) (not (:bit p)) (not (fault? "union-block"))
+        safe? (and (:uw p) (not (:vol p)) (not (:bit p))
                    (not-any? unsafe-block? (tree-seq coll? seq e)))]
     (when safe?
       (swap! *f* update :union-member (fn [ms] (reduce (fn [ms m] (let [[a b] (split-with #(not= m %) ms)] (vec (concat a (rest b))))) ms (:um p)))))
-    (if (and (or (:unsafe p) (:vol p)) (not safe?)) (in-unsafe f) f)))
+    (if (and (or (:unsafe p) (:vol p)) (or (not safe?) (fault? "union-block"))) (in-unsafe f) f)))
 
 (defn- stored-value
   "The value of an assignment to place p whose value is TMP: TMP, a bit-field's the field's after the store, its low bits read
@@ -2852,7 +2852,7 @@
   (and (not (fault? "struct-turn"))
        (loop [xs (seq args) w? false]
          (when xs
-           (let [v (first xs)] (if (and w? (struct-t? (:t v)) (:from v)) true (recur (next xs) (or w? (arg-writes? v)))))))))
+           (let [v (first xs)] (if (and w? (struct-t? (:t v)) (or (:from v) (:after v) (:stored v))) true (recur (next xs) (or w? (arg-writes? v)))))))))
 
 (defn- assign-first
   "The assignment op (a store, an update) made as statements, its place computed once: [statements place], the place read again after."
@@ -3491,12 +3491,23 @@
 
 (declare os-unknown?)
 
+(defn- os-const?
+  "c-words-roads-2-1224: whether the op O's value is the checker's constant (its :value), or O loads an object whose entry holds one:
+  a constexpr object's :v, which ci's builder folds (int-value: `ga + kx` of `constexpr int kx = 2`, gcc's and ci's 14, abf570).
+  C2R_FAULT objsize-const: never."
+  [o]
+  (let [num? (fn [x] (and (some? x) (number? (if (number? x) x (un x)))))
+        p (when (= "flat.load" (oname o)) (get *prod* (first (operands o))))
+        e (when p (some-> (get-in (attrs p) [:c.res :entry]) un))]
+    (boolean (and (not (fault? "objsize-const"))
+                  (or (num? (:value (attrs o))) (and p (num? (:value (attrs p)))) (and (map? e) (num? (:v e))))))))
+
 (defn- os-varying?
   "c-words-roads-1224: whether the integer value V is surely no integer constant expression to ci's builder (int-value): a load, a
-  call, or arithmetic of one."
+  call, or arithmetic of one; not a constant of the checker's or a constexpr object's load (os-const?)."
   [v n]
   (let [o (get *prod* v)]
-    (boolean (and o (< (long n) 64)
+    (boolean (and o (< (long n) 64) (not (os-const? o))
                   (or (#{"flat.load" "core.call" "core.call-indirect"} (oname o))
                       (and (str/starts-with? (oname o) "num.") (some #(os-varying? % (inc (long n))) (operands o))))))))
 
@@ -3515,6 +3526,14 @@
                     ("place.arrow" "flat.deref") (os-unknown? (first os) n)
                     false)))))
 
+(defn- os-pointer-val?
+  "c-words-roads-2-1224: whether the value V is a pointer's or an array's (its producer's :c.type): an offset's pointer operand, which
+  os-unknown? asks of, never its integer one (a constexpr's load in `ga + kx` was taken for an unknown pointer, abf570). C2R_FAULT
+  objsize-int: every value."
+  [v]
+  (let [o (get *prod* v) t (when o (:c.type (attrs o))) t (if (or (nil? t) (map? t)) t (un t))]
+    (boolean (or (fault? "objsize-int") (#{:ptr :array} (:k t))))))
+
 (defn- os-unknown?
   "c-words-roads-1224: whether ci's builder surely answers the unknown for the pointer value V (arbace.c.build's os-pointer follows
   no pointer loaded from a place or returned by a call, no varying offset, and no place through such a pointer): a load, a call,
@@ -3525,7 +3544,7 @@
                   (case (oname o)
                     ("flat.load" "core.call" "core.call-indirect") true
                     ("num.conv" "core.cast") (os-unknown? (first os) n)
-                    ("flat.offset" "num.arith") (or (some #(os-varying? % n) os) (some #(os-unknown? % n) os))
+                    ("flat.offset" "num.arith") (or (some #(os-varying? % n) os) (some #(and (os-pointer-val? %) (os-unknown? % n)) os))
                     ("flat.addr" "flat.decay") (os-place-unknown? (first os) n)
                     false)))))
 

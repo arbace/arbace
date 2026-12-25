@@ -1,7 +1,6 @@
-// b92x (rust-diff-1223): b92's fault planted (RF_FAULTS, rf-same-names): paths as rustc prints them, one for both. The output is the wrong
-// one, rustc's being 120 11 12, and it must show
-// expect: ready
-// expect: prints 220 12 12 
+// b92x (rust-diff-1223): b92's fault planted (RF_FAULTS, rf-same-names): paths as rustc prints them, one for both. Two definitions
+// of one symbol, which ci's checker refuses (merged when the probe was made: 220 12 12 for rustc's 120 11 12)
+// expect: ci redefinition of
 #![no_std]
 #![no_main]
 #![allow(warnings)]
