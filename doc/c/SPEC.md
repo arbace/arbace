@@ -3469,13 +3469,15 @@ nil there, which its own rules take.
 
 **A constexpr object's arithmetic** (c-words-roads-2-1224, gcc 15.2's answers, main's runs at -std=c23): an operation of its
 initializer that a constant expression's fold may not take is refused, the checker's `constexpr-bad-op` through the initializer's
-arithmetic and casts: a signed `+`, `-` or `*` whose exact value its type cannot hold (`2147483647 + 1`, which ci wrapped:
-"'constexpr' integer initializer is not an integer constant expression"), a division or remainder by 0 (`1 / 0`, which faulted
+arithmetic and casts: a signed `+`, `-`, `*`, `/` or `%` whose exact value (of `%`, whose quotient) its type cannot hold
+(`2147483647 + 1`, which ci wrapped, `(-2147483647 - 1) / -1`: "'constexpr' integer initializer is not an integer constant
+expression"), a division or remainder by 0 (`1 / 0`, which faulted
 at run time) and a negative shift count (`1 << -1`): "initializer element is not constant". gcc takes, with a warning at most, a
 left shift of a negative value (`-1 << 1`, -2), a shift past the width (`1 << 40`, `1u << 32`, `1uwb << 99`) and unsigned
 wrapping, and so does the checker. The row: test/c/refused/constexpr-ops.c (its mutant CI_WORDS_MUTANT=cxops). Not yet: an
 enumerator `1 << 33`, which gcc takes with a warning, the checker refuses ("enumerator value for 'e' is not an integer
-constant"), a loud refusal of a right program; a signed division's overflow (`(-2147483647 - 1) / -1`) is not asked.
+constant"), loudly; so too a bit-field's width and a case label with such a shift in it (gcc 15.2 takes both, and refuses an
+array's length at file scope).
 
 **A bit-field** converts at run time through its declared type's column, a known difference (review 814's L1): gcc gives a bit-field
 the narrow type of its width (gcc/c/c-decl.cc:9734-9736), so `expand_fix` picks the mode of that width. `unsigned u:12`
