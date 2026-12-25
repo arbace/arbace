@@ -1438,6 +1438,14 @@ step 4 (2026-10-07); the others came with later work, as each says:
     divergences"). An instance method of a non-public class keeps upstream's rule: called through an accessible base's
     method, else refused (`Can't call public method of non-public class`). The check: `bin/arbace-go`'s smoke (the
     step go-smoke), "Java forms: public static methods of non-public classes, called directly".
+43. **`ex-info`'s stack trace is made when it is asked for** (2026-12-24, branch `exinfo-lazy-1224`). Upstream's `ex-info` takes its
+    own frames off the new exception's trace by `elide-top-frames` (`getStackTrace`, `drop-while`, `setStackTrace`), which makes
+    the whole trace of every exception; on jrt that was about nine tenths of an `ex-info`'s time (0.8 ms at 25 frames, 3 ms at 112, where the
+    exception alone takes 0.08 and 0.2), paid by every front that throws one as control flow. Now `arbace/lang/ExceptionInfo.ae`'s
+    constructor asks jrt (`elideTop`, a private native; `Throwable.ElideTop`) to leave the leading frames of `arbace.core$ex_info`
+    out of the trace when it is made, on first use; `elide-top-frames` is gone. The trace is the same frame for frame, however it is
+    asked for (test/clojure/ex-info-trace.ae, in `bin/arbace-go`'s smoke). The one difference: a direct `(ExceptionInfo. ...)` asks for
+    it too, which has no such leading frames.
 
 ## Dialect divergences
 

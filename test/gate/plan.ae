@@ -30,7 +30,8 @@
       after a plan: the step's material, its passes, and what changed since the latest one"
   (:require [arbace.datafile :as df]
             [arbace.string :as str]
-            [arbace.java.io :as io])
+            [arbace.java.io :as io]
+            [gate.sourced])
   (:import (java.io File PushbackReader)
            (java.security MessageDigest)))
 
@@ -335,6 +336,40 @@
   (let [cl (:closure step)]
     (or (nil? cl) (not (str/starts-with? p "arbace/")) (contains? cl p))))
 
+(def ^:private keyed-by-epoch
+  "the gate's logic a script may source: the key holds the epoch for it, never its text (GDS11 (a))"
+  #{"bin/lib/gate-run.bash" "bin/lib/gate-cache.bash"})
+
+(defn source-reading
+  "gate.sourced's reading of the checkout at ROOT, of FILES, for sourced (below) and gate.audit: walked when first asked"
+  [root files]
+  (let [j (File. (str root "/test/gate/source-judged.edn"))
+        rd (gate.sourced/reader root files)
+        judged (gate.sourced/judged-files files (if (.isFile j) (read-file (.getPath j)) {}))
+        reach (delay (gate.sourced/reach rd files judged))]
+    {:reach reach, :starts (delay (set (keys @reach))), :matched (atom {})}))
+
+(defn sourced
+  "what the shell scripts of STEP's files (RULES, expanded) source, transitively (planner-source-1224: gate.sourced, CACHE's
+  reading of the checkout), to be added to them; an argument no one can read and no one judged is noted in CACHE for the
+  plan to fail on (::unread)"
+  [step rules cache]
+  (when-let [{:keys [reach starts matched]} (get @cache ::sources)]
+    ;; (the rules asked of the scripts that source alone, not of the step's thousands of files)
+    (loop [[p & more :as roots] (seq (distinct (mapcat #(matching matched @starts %)
+                                                       [(into (vec rules) (never-rules (:never-loads step)))
+                                                        (:also-changed step) (:crop-rules step)])))
+           paths (transient #{})]
+      (if-not roots
+        (persistent! paths)
+        (let [{ps :paths us :unread ms :missing} (get @reach p)]
+          (when (seq us)
+            (swap! cache update ::unread (fnil into (sorted-map)) (for [u us] [u (str (:name step))])))
+          (when (seq ms)
+            (swap! cache update ::missing (fnil into (sorted-map)) (for [m ms] [m (str (:name step))])))
+          ;; (a missing one is the step's input too: its line says so, and its appearing moves the key)
+          (recur more (reduce (fn [t q] (if (keyed-by-epoch q) t (conj! t q))) paths (concat ps (map peek ms)))))))))
+
 (defn- material
   "the lines a step's key is the hash of (but its :uses lines, use-lines'); a host whose identity is
   pending gives the line host NAME pending"
@@ -344,13 +379,14 @@
         decl (into (sorted-map) (apply dissoc (merge step (:keyed step)) unkeyed))
         ;; GDS11 (a), GD3: the logic's one line, the epoch (bin/lib/gate-run.bash, bin/lib/gate-cache.bash and this file before)
         logic [epoch-file]
-        sel (sort (distinct (concat (filter #(in-closure? step %) (matching cache (keys files) (into (vec rules) (never-rules (:never-loads step)))))
+        named (concat (filter #(in-closure? step %) (matching cache (keys files) (into (vec rules) (never-rules (:never-loads step)))))
                                     ;; GD3: a weekly step's :also-changed files (expanded rules) are its key's too, so that its
                                     ;; latest pass's material names them (also-why)
                                     (when-let [a (:also-changed step)] (matching cache (keys files) a))
                                     ;; the crops tier: the crop's own paths (its :crop-paths rules) are its key's too, so that its
                                     ;; latest pass's material names them (crop-why)
-                                    (when-let [c (:crop-rules step)] (matching cache (keys files) c)))))]
+                                    (when-let [c (:crop-rules step)] (matching cache (keys files) c)))
+        sel (sort (distinct (concat named (sourced step rules cache))))]
     (concat
      [(str "step " (:name step))
       (str "decl " (pr-str decl))]
@@ -363,7 +399,7 @@
        [(str "pin " (get files "bin/lib/jdk26u.bash" "missing") " bin/lib/jdk26u.bash")])
      (for [e (:env step)] (let [v (System/getenv (str e))] (str "env " e (if v (str "=" v) " unset"))))
      (when-let [l (:list step)] [(str "list " (list-sha l) " " (count l))])
-     (for [f sel] (str "file " (get files f) " " f)))))
+     (for [f sel] (str "file " (get files f "missing") " " f)))))
 
 ;; 2026-12-23 (the seed audit's finding 1): the rules material's files are chosen by, for the runner, which looks after a step for a file
 ;; the plan did not see (bin/lib/gate-run.bash's inputs_unchanged): GROUP <TAB> + or - <TAB> dir, name or re <TAB> TEXT, one a line, in
@@ -486,6 +522,16 @@
                  [(str nm ": :essential-when-changed on a step that is not an essential check")])
                (when-not (contains? crop-paths c) [(str nm ": :essential-when-changed " c " names no :crop-paths entry")])))
             (when-not (contains? #{nil :check :build :always} (:kind s)) [(str nm ": unknown :kind " (:kind s))])
+            ;; gate-budget-2-1224: :spread N, the essential gate's rotation (spread-choice, below): N of 2 or more, on a check whose
+            ;; command takes the slice ("$GATE_SLICE", K/N); not on a step whose outputs another judges, nor on parts (theirs is :rotate)
+            (when (contains? s :spread)
+              (concat
+               (when-not (and (integer? (:spread s)) (> (:spread s) 1)) [(str nm ": :spread is an integer of 2 or more, not " (pr-str (:spread s)))])
+               (when-not (str/includes? (str (:cmd s)) "$GATE_SLICE") [(str nm ": :spread without \"$GATE_SLICE\" in its :cmd")])
+               (when-not (contains? #{nil :check} (:kind s)) [(str nm ": :spread on a step that is not a check")])
+               (for [k [:uses :outputs :part :rotate] :when (get s k)] (str nm ": :spread beside " k))))
+            (when (and (not (contains? s :spread)) (str/includes? (str (:cmd s)) "$GATE_SLICE"))
+              [(str nm ": \"$GATE_SLICE\" in the :cmd of a step without :spread")])
             ;; the cover: :subsumes [STEP ...] on a full-tier check, each STEP a check of a lower tier (the 11-20 audit: an
             ;; essential check, or a :full one under a :weekly subsumer) without :outputs
             (when-let [xs (:subsumes s)]
@@ -887,6 +933,42 @@
              (:uses s) (update :uses fix-uses)
              (:start-after s) (update :start-after #(if-let [n (get renamed (str %))] (last n) %)))))))
 
+;; ---- gate-budget-2-1224 (the user, 2026-12-24: the essential gate's four changes): :spread N, an essential check that runs a
+;; N-th of its cases, the whole a step of the full tier. Its material (material's lines) names every case, whatever the slice; the
+;; slice is one more line of it, spread K/N, so that a pass holds for the slice that ran and says which. A tree is held by a pass
+;; of any slice at its material: the gate asks one N-th of each tree, and the next tree's another.
+
+(defn spread-line [k n] (str "spread " k "/" n))
+
+(defn spread-key
+  "the key of the material LINES with slice K of N"
+  [lines k n]
+  (sha256 (str (str/join "\n" (concat lines [(spread-line k n)])) "\n")))
+
+(defn spread-choice
+  "the slice K (0 to N-1) step NM runs at the material LINES, as [K WHY]: the one that passed at this material, PS its passes (the
+  latest first); else, by its runs that count (runs-of: an ancestor's, from a clean tree; the runner notes the slice as the run's list),
+  one whose latest run failed, the longest ago first; else one that never ran; else the one whose latest run is the oldest. Ties by the
+  material's hash, which alone chooses in an empty store. So N runs that pass, at N keys, are the N slices, the whole"
+  [store nm lines n ps]
+  (let [ks (range n)
+        h (mod (Long/parseLong (subs (sha256 (str/join "\n" lines)) 0 8) 16) n)
+        tie #(mod (- % h) n)
+        at (into {} (for [k ks] [(spread-key lines k n) k]))
+        runs (runs-of store nm)
+        latest (into {} (for [r runs] [(:list-sha r) r]))
+        run-of #(get latest (str % "/" n))
+        failed (filter #(= "fail" (:status (run-of %))) ks)
+        never (remove run-of ks)
+        oldest (fn [xs] (first (sort-by (fn [k] [(:seq (run-of k)) (:epoch (run-of k)) (tie k)]) xs)))]
+    (if-let [p (first (filter #(contains? at (:key %)) ps))]
+      [(at (:key p)) "passed at these inputs"]
+      (cond
+        (seq failed) (let [k (oldest failed)] [k (str "its latest run failed, " (:date (run-of k)))])
+        (seq never) [(first (sort-by tie never))
+                     (if (= n (count never)) "none has run, chosen by the key" (str (count never) " of " n " not run yet"))]
+        :else (let [k (oldest ks)] [k (str "the least recently run, " (:date (run-of k)))])))))
+
 (defn- also-why
   "GD3 (GDS4 (b), the user's (2) of 2026-11-13): why a :weekly step with :also-changed runs on a night that is not the weekly
   one, or nil: the files its :also-changed rules select among its key's files changed since its latest pass (any file
@@ -1104,7 +1186,7 @@
         phases (cond-> (case mode ("full" "nightly" "full-oracle") #{:pre :build :essential :full} "oracle" #{:pre :build} #{:pre :build :essential})
                  (#{"oracle" "full-oracle"} mode) (conj :oracle))
         full? (#{"full" "nightly" "full-oracle"} mode)
-        cache (atom {})
+        cache (atom {::sources (source-reading root files)})
         problems (validate groups steps files hosts cache crop-paths)
         _ (when (seq problems)
             (println (str "gate plan: " root "/test/gate/steps.edn has " (count problems) " problem(s):"))
@@ -1210,13 +1292,18 @@
                              lines
                              (into lines (for [u (:uses s) :let [h (:hit (by (producer u)))]]
                                            (use-line (str u) (File. (str store "/" (producer u) "/" (:key h) ".out"))))))
+                     ps (passes store nm)
+                     ;; gate-budget-2-1224: a :spread step's slice, a line of its key
+                     spread (:spread s)
+                     [slice slice-why] (when spread (spread-choice store nm lines spread ps))
+                     lines (if spread (conj (vec lines) (spread-line slice spread)) lines)
                      text (str (str/join "\n" lines) "\n")
                      key (sha256 text)
+                     _ (when spread (spit (str logs "/plan/" nm ".slice") (str slice "/" spread "\n")))
                      _ (spit (str logs "/plan/" nm ".inputs") text)
                      _ (spit (str logs "/plan/" nm ".rules") (apply str (map #(str % "\n") (rule-lines s (expand groups (:inputs s))))))
                      ;; the names the step declares, which bin/lib/gate-run.bash's step_env gives it beside its one list
                      _ (spit (str logs "/plan/" nm ".env") (apply str (map #(str % "\n") (:env s))))
-                     ps (passes store nm)
                      bud (budget ps)
                      hit (first (filter #(= (:key %) key) ps))
                      bad-out (when (and hit (not (out-whole? s hit))) hit)   ; MUTANT:out-plan
@@ -1249,6 +1336,13 @@
                                                      (short-list (changes lines then)))
                                                 (str "no pass at this key (the latest " (subs (str (:key p)) 0 12) ")")))))})
                      d (merge {:step s :name nm :kind kind :budget bud :admit (admission (:mem-gib s) ps)} d)
+                     d (if spread (update d :why #(str "slice " slice "/" spread " (" slice-why "); " %)) d)
+                     ;; its run noted by the runner (rotation_note), the slice as its list; a slice that is not to run is not
+                     _ (when spread
+                         (let [f (File. (str rdir "/" nm ".rot"))]
+                           (if (= "run" (:decision d))
+                             (spit (.getPath f) (str "part\t" nm "\nslice\t" slice "/" spread "\nruns\t" nm "\nlist-sha\t" slice "/" spread "\n"))
+                             (.delete f))))
                      d (if-let [w (:weekly-why s)] (update d :why #(str w "; " %)) d)
                      ;; queue 649: a mark whose pin exists now (every awaited pin a file here)
                      d (if-let [ex (seq (:awaits-pins s))] (update d :why #(str "awaited pin " (str/join ", " ex) " exists: drop :awaits-pins; " %)) d)
@@ -1325,6 +1419,15 @@
                          d)))]
     ;; the memory budget (the user's ruling of 2026-12-15): a step that may run and declares more than the budget is refused
     ;; here, at plan time, before anything runs (no plan.tsv: bin/gate fails with this plan's output)
+    ;; planner-source-1224: a `source` no one can read is a file no key may hold: named, with a step, never dropped
+    (when-let [us (seq (::unread @cache))]
+      (println (str "gate plan: REFUSED: " (count us) " source command(s) whose path the script's text does not give and"
+                    " test/gate/source-judged.edn does not list (SCRIPT ARGUMENT, a step that holds the script):"))
+      (doseq [[[script a] step] us] (println (str "   REFUSED  " script "  " a "  " step)))
+      (System/exit 1))
+    ;; (said, not refused: the step that holds the script is keyed with the file missing, and fails where it sources it unguarded)
+    (doseq [[[script _ q] step] (::missing @cache)]
+      (println (str "gate plan: MISSING: " q ", sourced by " script ", an input of " step ": no such file")))
     (let [budget (mem-budget)
           over (over-budget decided budget)]
       (when (seq over)

@@ -14,7 +14,7 @@
 # A case without a record in both runs disagrees; the Java forms' pair's lines count its cases
 # whose classes ran compiled (the others' classes stay interpreted in both runs: gen.ae).
 #
-# Usage: bin/diffcheck [-j JOBS] [--timeout S] [--write-expected] [--only FILE] [SEL...]
+# Usage: bin/diffcheck [-j JOBS] [--timeout S] [--write-expected] [--only FILE] [--slice K/N] [SEL...]
 #        bin/diffcheck --ids
 #   SEL      parts of corpus paths (forms/numbers, harvest/, fixtures); default all (a SEL that
 #            selects no corpus, or a selection of nothing, fails the check)
@@ -28,6 +28,9 @@
 #            when both are listed, else printed "left", not failed; no key changes (the build is the same).
 #            Refused with --write-expected. The failure lines: "   new mismatch: ID" and "   result changed:
 #            ID recorded ..." (with the reference; without it "  ID text", the first five of a corpus)
+#   --slice K/N  (gate-budget-2-1224, the essential gate's rotation) a program of the Java forms' pair whole and of the
+#            K-th of N parts of Clojure's pair's corpora (gen.ae: a file's part is its name's SHA-256, its first 8 hex
+#            digits, mod N), so that N slices are the whole check; the part's corpora named; not with --write-expected
 #   --ids    print every case's id, one a line (the corpora's: gen.ae's, FILE:LINE; the Clojure pair's are
 #            bin/oracle ids' forms ids, the Java forms' pair's are test/j2g/fixtures, defclass.ae, ...), from
 #            a fresh gen.ae run (.tmp/diffcheck/gen-ids; seconds beside the executable); no build
@@ -55,11 +58,12 @@ cd "$root"
 work=$root/.tmp/diffcheck
 . "$root/bin/lib/gate-cache.bash" # arbace_gate_cache: the gate's builds, ARBACE_GATE_EXES/KEY20
 known=$root/test/diffcheck/known.edn
-args=() write= ids=
+args=() write= ids= slice=
 while [ $# -gt 0 ]; do
   case $1 in
     --write-expected) write=1; shift ;;
     --ids) ids=1; shift ;;
+    --slice) slice=${2:-}; . "$root/bin/lib/slice.bash" && slice_check diffcheck "$slice" || exit 2; shift 2 ;;
     --only) [ -f "${2:-}" ] || { echo "diffcheck: --only FILE: no such file: ${2:-}" >&2; exit 2; }
             args+=("--only" "$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift 2 ;;
     -j|--timeout) args+=("$1" "$2"); shift 2 ;;
@@ -67,6 +71,7 @@ while [ $# -gt 0 ]; do
     *) args+=("$1"); shift ;;
   esac
 done
+[ -z "$slice" ] || [ -z "$write" ] || { echo "diffcheck: --slice is a part of the check: not with --write-expected" >&2; exit 2; }
 since() { echo "$(( $(date +%s) - $1 )) s"; }
 t00=$(date +%s)
 mkdir -p "$work"
@@ -87,18 +92,19 @@ fi
 key=$( { sha256sum < "$exe"
          find test/diffcheck/driver.ae test/diffcheck/gen.ae test/diffcheck/excluded.edn test/diffcheck/jforms-excluded.edn test/oracle/forms test/oracle/driver.ae test/oracle/runner.ae test/j2g/fixtures \
               test/j2g/fixtures.edn -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
-         sha256sum bin/diffcheck
+         sha256sum bin/diffcheck; echo "slice $slice"
          # what the executable is built from, which j2g's and the build's steps read too (gate_key:
          # bin/j2g, bin/build-go, bin/jrt, overlay/, go/, jdk/, x509roots, Go's version), whether or
          # not it changed the executable's bytes
          bin/arbace-go --gate-key; } | sha256sum | cut -c1-64)
 if [ -x "$work/arbace-diff" ] && [ "$(cat "$work/key" 2> "$work/cat.err")" = "$key" ]; then
   echo "diffcheck: the cached diff build (key ${key:0:12})"
+  [ -z "$slice" ] || grep '^diffcheck gen: slice' "$work/gen.log"
 else
   rm -f "$work/key" "$work/arbace-diff"
   # 2. the corpora's sources
   t0=$(date +%s)
-  ARBACE_PATH=$root/test "$exe" -m diffcheck.gen "$work/gen" > "$work/gen.log" 2>&1 \
+  ARBACE_PATH=$root/test "$exe" -m diffcheck.gen "$work/gen" ${slice:+"$slice"} > "$work/gen.log" 2>&1 \
     || { tail -20 "$work/gen.log"; echo "diffcheck: test/diffcheck/gen.ae failed" >&2; exit 1; }
   cat "$work/gen.log"
   # 3. compiled by the back end, with the runtime's namespaces (as the build compiles them: one

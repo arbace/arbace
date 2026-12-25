@@ -25,6 +25,7 @@
             [arbace.repr.ocaml.typer.env :as env]
             [arbace.repr.ocaml.typer.typecore :as tc]
             [arbace.repr.ocaml.typer.parmatch :as pm]
+            [arbace.repr.ocaml.typer.includecore :as ic]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* false)
@@ -82,6 +83,7 @@
                             item))
                         (reverse items))))))
 
+(declare item-types bind-modules!)
 (defn- check-names
   "Typemod.Signature_names.check: a structure's or signature's type, module, module type, extension constructor, class or class type may
   not have the name of an earlier one of its kind, but for an include's (`Shadowable). names {[kind name] :exported or :shadowable},
@@ -111,6 +113,11 @@
 
 (declare transl-modtype)
 
+(defn- approx-with
+  "approx_modtype's Pmty_with: a type constraint that replaces no type adds nothing to the skeleton"
+  [d approx smty]
+  (assoc smty :pmty_desc (-> d (assoc 1 (approx (d 1))) (assoc 2 (vec (remove #(= :Pwith_type (% 0)) (d 2)))))))
+
 (defn- approx-sig-ast
   "Typemod.approx_sig, on the Parsetree: the types abstract (Typedecl.approx_type_decl), the modules and module types
   approximated, opens and includes kept, the rest left out"
@@ -121,18 +128,22 @@
                 :Pmty_signature (assoc smty :pmty_desc [:Pmty_signature (approx-sig-ast (d 1))])
                 :Pmty_functor (assoc smty :pmty_desc [:Pmty_functor (if (= :Unit (d 1)) :Unit (update (d 1) 2 approx-mty))
                                                       (approx-mty (d 2))])
-                :Pmty_with (assoc smty :pmty_desc (assoc d 1 (approx-mty (d 1))))
+                :Pmty_with (approx-with d approx-mty smty)
                 smty)))]
     (vec (keep (fn [item]
                  (let [d (:psig_desc item)
                        re (fn [d'] (assoc item :psig_desc d'))]
                    (case (d 0)
                      :Psig_type (re (assoc d 2 (mapv #(assoc % :ptype_kind :Ptype_abstract :ptype_manifest nil :ptype_constraints []
-                                                             :ptype_private :Public)
+                                                             :ptype_private :Public
+                                                             ;; abstract_type_decl ~injective
+                                                             :ptype_params (if (env/fixed-type? %) (:ptype_params %)
+                                                                             (mapv (fn [[t _]] [t [:NoVariance :Injective]]) (:ptype_params %))))
                                                      (d 2))))
                      :Psig_module (when (:txt (:pmd_name (d 1))) (re [:Psig_module (update (d 1) :pmd_type approx-mty)]))
                      :Psig_recmodule (re [:Psig_recmodule (mapv #(update % :pmd_type approx-mty) (d 1))])
-                     :Psig_modtype (re [:Psig_modtype (update (d 1) :pmtd_type #(some-> % approx-mty))])
+                     (:Psig_modtype :Psig_modtypesubst) (re [(d 0) (update (d 1) :pmtd_type #(some-> % approx-mty))])
+                     :Psig_modsubst item
                      :Psig_open item
                      :Psig_include (re [:Psig_include (update (d 1) :pincl_mod approx-mty)])
                      nil)))
@@ -144,7 +155,7 @@
       :Pmty_signature (assoc smty :pmty_desc [:Pmty_signature (approx-sig-ast (d 1))])
       :Pmty_functor (assoc smty :pmty_desc [:Pmty_functor (if (= :Unit (d 1)) :Unit (update (d 1) 2 approx-modtype-ast))
                                             (approx-modtype-ast (d 2))])
-      :Pmty_with (assoc smty :pmty_desc (assoc d 1 (approx-modtype-ast (d 1))))
+      :Pmty_with (approx-with d approx-modtype-ast smty)
       smty)))
 
 (defn transl-recmodule-modtypes
@@ -153,10 +164,17 @@
   translations; [env ids mtys]"
   [env decls]
   (let [ids (mapv (fn [[n _]] (ty/ident-create (or n "_"))) decls)
-        make-env (fn [mtys] (reduce (fn [e [[n _] id mty]] (if n (add-item e [:module n id mty]) e))
+        ;; not aliasable within the recursive definition (~arg:true)
+        make-env (fn [mtys] (reduce (fn [e [[n _] id mty]]
+                                      (if n
+                                        (let [e (add-item e [:module n id mty])]
+                                          (update-in e [:modules n] (fn [x] (let [x (assoc x :functor-arg true)] (env/add-module! id x) x))))
+                                        e))
                                     env (map vector decls ids mtys)))
         env0 (make-env (mapv (fn [[_ smty]] (transl-modtype env (approx-modtype-ast smty))) decls))
-        env1 (make-env (mapv (fn [[_ smty]] (transl-modtype env0 smty)) decls))
+        dcl1 (mapv (fn [[_ smty]] (transl-modtype env0 smty)) decls)
+        env1 (make-env dcl1)
+        _ (env/check-recmod-typedecls! (set ids) (keep (fn [[[n _] id m]] (when n [id m])) (map vector decls ids dcl1)))
         dcl2 (mapv (fn [[_ smty]] (transl-modtype env1 smty)) decls)]
     [(make-env dcl2) ids dcl2]))
 
@@ -174,7 +192,56 @@
       [(when n id) mty (if n (assoc-in env [:modules n] entry) env)])))
 
 
-(declare rewrite-items)
+(declare rewrite-items equal-modtypes! type-module)
+
+(defn- value-types
+  "The types of the values of a module of type mty, its modules' and functors' too"
+  [mty]
+  (case (mty 0)
+    :Mty_functor (recur (mty 2))
+    :Mty_signature (mapcat (fn [item] (case (item 0) :val [(item 3)] :module (value-types (item 3)) nil)) (mty 1))
+    nil))
+(defn check-nongen!
+  "Typemod.check_nongen_modtype: no value of a module of type mty has a weak variable in its type"
+  [what mty]
+  (doseq [t (value-types mty)]
+    (when-let [vs (seq (ty/nongen-variables [t]))]
+      (type-error (str "The type of this " what ", " (ty/type-scheme-text t) ", contains the non-generalizable type variable(s): "
+                       (str/join ", " (map ty/type-scheme-text vs)) ".")))))
+
+(defn- type-module-type-of
+  "Typemod.type_module_type_of: `module type of me`, a path's module type as it is declared (not strengthened, but an alias's target);
+  with [@remove_aliases] its modules' aliases expanded (Mtype.scrape_for_type_of)"
+  [env me]
+  (let [d (:pmod_desc me)
+        remove? (some #(#{"remove_aliases" "ocaml.remove_aliases"} (:txt (:attr_name %))) (:pmod_attributes me))
+        ;; Mtype.collect_arg_paths: an alias that an applicative path has for its functor's argument stays
+        args (fn [items]
+               (set (mapcat (fn go [p] (case (p 0) :Papply (concat (go (p 1)) (go (p 2)) (when-not (= :Papply ((p 2) 0)) [(ty/path-head (p 2))])) :Pdot (recur (p 1)) nil))
+                            (keep (fn [t] (let [d (ty/desc t)] (when (= :Tconstr (d 0)) (d 1)))) (item-types items)))))
+        expand (fn expand [mty kept]
+                 (case (mty 0)
+                   :Mty_alias (recur (:mty (env/find-module (mty 1))) kept)
+                   :Mty_signature [:Mty_signature (mapv #(if (and (= :module (% 0)) (not (and (= :Mty_alias ((% 3) 0)) (kept (% 2)))))
+                                                           (assoc (assoc % 3 (expand (% 3) kept)) 4 nil) %) (mty 1))]
+                   mty))
+        mty (if (= :Pmod_ident (d 0))
+              (let [e (env/lookup-module env (:txt (d 1)))]
+                (or (:mty e) (:mty (env/find-module (:path e)))))
+              (:mty (type-module env me false nil)))
+        ;; (PR#5036)
+        _ (check-nongen! "module" mty)]
+    (if remove?
+      (expand mty (let [m (env/scrape mty)] (if (= :Mty_signature (m 0)) (args (m 1)) #{})))
+      ((fn absent [mty] ; Mtype.make_aliases_absent
+         (if (= :Mty_signature (mty 0))
+           [:Mty_signature (mapv #(if (= :module (% 0)) (if (= :Mty_alias ((% 3) 0)) (assoc % 4 :absent) (assoc % 3 (absent (% 3)))) %) (mty 1))]
+           mty))
+       (loop [mty mty path nil]
+         (if (= :Mty_alias (mty 0))
+           (recur (:mty (env/find-module (mty 1))) (mty 1))
+           (if path (env/strengthen false mty path) mty)))))))
+
 
 (defn- rewrite-mty
   "A module's type rewritten by rw (rewrite-items'), nil when it is left as it is: a signature's items, and (queue 547) a
@@ -220,104 +287,202 @@
                                (item 1))]
             :exn (assoc item 3 (update (item 3) :args #(mapv rw %)))
             :module (if-let [m' (rewrite-mty rw (item 3))] (assoc item 3 m') item)
+            ;; a module type's own types too, its name's definition with them (find-modtype)
+            :modtype (if-let [m' (when (item 3) (rewrite-mty rw (item 3) true))]
+                       (do (env/add-modtype! [:Pident (item 2)] m') (assoc item 3 m'))
+                       item)
             item))
         items))
 
-(defn- lid-below-first
-  "A Longident M.rest as rest (the path inside the first module it names)"
-  [lid]
-  (let [q (:txt (lid 1))]
-    (if (= :Lident (q 0)) [:Lident (:txt (lid 2))] [:Ldot {:txt (lid-below-first q)} (lid 2)])))
+(defn- mismatch-with [parts why]
+  (type-error (str "In this with constraint, the new definition of " (str/join "." parts)
+                   " does not match its original definition in the constrained signature: " why)))
+
+(defn- subst-type-function
+  "Subst.add_type_function: the signature's types with the constructors of paths replaced by body, a type of the parameters params"
+  [paths params body items]
+  (let [memo (atom {})
+        rw (fn rw [t]
+             (let [t (ty/repr t)]
+               (or (get @memo t)
+                   (let [d (ty/desc t)]
+                     (cond
+                       (= :Tvar (d 0)) t
+                       (and (= :Tconstr (d 0)) (contains? paths (d 1))) (env/make-generic! (ty/subst params (mapv rw (d 2)) body))
+                       :else (let [x (ty/newty2 (ty/level t) [:Tvar nil])]
+                               (swap! memo assoc t x)
+                               (swap! x assoc :desc (ty/map-desc rw d))
+                               x))))))]
+    (rewrite-items rw items)))
+
+(defn- params-constrained? "Typemod.params_are_constrained: the parameters are not distinct variables" [params]
+  (not (and (every? ty/tvar? params) (= (count params) (count (distinct (map ty/repr params)))))))
+(def ^:private constrained-subst-text
+  "Destructive substitutions are not supported for constrained types (other than when replacing a type constructor with a type constructor with the same arguments).")
+
+(defn- decl-alias?
+  "Typemod.type_decl_is_alias: a constraint's declaration is another constructor at its own parameters"
+  [sd]
+  (let [d (some-> (:ptype_manifest sd) :ptyp_desc) var-of (fn [t] (let [d (:ptyp_desc t)] (when (= :Ptyp_var (d 0)) (d 1))))]
+    (and d (= :Ptyp_constr (d 0)) (= (count (d 2)) (count (:ptype_params sd)))
+         (every? (fn [[a [b _]]] (and (var-of a) (= (var-of a) (var-of b)))) (map vector (d 2) (:ptype_params sd))))))
+
+(defn- aliasable?
+  "Env.is_aliasable: a module that is no functor's parameter, nor one's component, nor an application"
+  [e]
+  (let [p (:path e)]
+    (not (or (:functor-arg e) (= :Papply (p 0)) (nil? (ty/path-head p))
+             (and (= :Pdot (p 0)) (:functor-arg (env/find-module [:Pident (ty/path-head p)])))))))
+
+(defn- path-prefix? "Whether path q is p or below it" [p q] (or (= p q) (and (= :Pdot (q 0)) (recur p (q 1)))))
+
+(defn- item-types
+  "Every node of the types of a signature's items, nested modules' too"
+  [items]
+  (let [seen (java.util.IdentityHashMap.)]
+    (letfn [(go [t] (let [t (ty/repr t)] (when-not (.containsKey seen t) (.put seen t true) (run! go (ty/children (ty/desc t))))))]
+      (rewrite-items (fn [t] (go t) t) items))
+    (vec (.keySet seen))))
+
+(defn- check-aliases!
+  "Typemod.check_usage_after_substitution: a destructive constraint on the component of the paths may not change the target of a module
+  alias of items (outer?: the component is below them), nor give one the target into, which can have no alias"
+  [items paths outer? into name]
+  (letfn [(sig [items] (doseq [item items] (when (and (#{:module :modtype} (item 0)) (item 3)) (mty (item 3) (item 1)))))
+          (mty [m n]
+            (case (m 0)
+              :Mty_alias (doseq [p paths]
+                           (when (and outer? (not= p (m 1)) (path-prefix? (m 1) p))
+                             (type-error (str "This with constraint on " name " changes " (ty/*path-name* (m 1)) ", which is aliased in the constrained signature (as " n ").")))
+                           (when (and into (path-prefix? p (m 1)))
+                             (type-error (str "In this with constraint, replacing " (ty/*path-name* (m 1)) " by " (ty/*path-name* into) " would introduce an invalid alias at " n))))
+              :Mty_signature (sig (m 1))
+              :Mty_functor (do (when-let [[_ a] (m 1)] (mty a "_")) (mty (m 2) "_"))
+              nil))
+          (applications [p] (case (p 0) :Papply (cons p (concat (applications (p 1)) (applications (p 2)))) :Pdot (recur (p 1)) nil))]
+    (sig items)
+    ;; the applicative paths F(M).t with M changed by the constraint on a component of it: F's parameter still M's type
+    (when outer?
+      (bind-modules! items true)
+      (doseq [t (item-types items) :let [d (ty/desc t)] :when (= :Tconstr (d 0))
+              [_ f a] (applications (d 1)) :when (some #(and (not= a %) (path-prefix? a %)) paths)]
+        (when-let [why (env/application-error f a)]
+          (type-error (str "This with constraint on " name " makes the applicative functor type " (ty/*path-name* (d 1))
+                           " ill-typed in the constrained signature: " why)))))))
+
+(defn- merge-item
+  "Typemod.Merge's patch of the constrained item, the names' last n, of the signature items: [items' replace], replace a function of the
+  paths that named it, for a destructive constraint; parts the whole name"
+  [env items c n parts]
+  (let [found (fn [kind] (or (some (fn [item] (if (= :type kind)
+                                                (when (= :type (item 0)) (some (fn [[tn _ _ :as x]] (when (= tn n) x)) (item 1)))
+                                                (when (and (= kind (item 0)) (= n (item 1))) item)))
+                                   items)
+                             (type-error (str "The signature constrained by with has no component named " (str/join "." parts)))))
+        without (fn [kind] (if (= :type kind)
+                             (vec (keep (fn [item] (if (= :type (item 0))
+                                                     (let [ds (vec (remove (fn [[tn _ _]] (or (= tn n) (= tn (str n "#row")))) (item 1)))] (when (seq ds) [:type ds]))
+                                                     item))
+                                        items))
+                             (vec (remove #(and (= kind (% 0)) (= n (% 1))) items))))
+        included (fn [f] (try (f) (catch arbace.lang.ExceptionInfo e (if-let [m (:ocaml-type-error (ex-data e))] (mismatch-with parts m) (throw e)))))]
+    (case (c 0)
+      (:Pwith_type :Pwith_typesubst)
+      (let [[_ p d] (found :type)
+            row (some (fn [item] (when (= :type (item 0)) (some (fn [[tn rp _]] (when (= tn (str n "#row")) rp)) (item 1)))) items)
+            ;; Typedecl.transl_with_constraint: the declaration translated in the outer environment, which does not bind the constrained
+            ;; type (`with type t = t`: the outer t, not a cycle), then merged with the signature's
+            out (env/transl-with-constraint env (c 2) p d)
+            [_ _ d'] (peek out)]
+        ;; the old row is t itself in the original declaration
+        (when-let [why (ic/type-declarations d' p (if row (env/subst-decl {(row 1) p} p d) d))] (mismatch-with parts why))
+        (env/check-coherence! p d')
+        (if (= :Pwith_type (c 0))
+          [(mapv (fn [item]
+                   (if (and (= :type (item 0)) (some #(= n (first %)) (item 1)))
+                     [:type (vec (mapcat (fn [[tn _ _ :as x]] (cond (= tn n) out (= tn (str n "#row")) nil :else [x])) (item 1)))]
+                     item))
+                 items)
+           nil]
+          (let [{:keys [params manifest]} d']
+            (when (and (params-constrained? params) (not (decl-alias? (c 2)))) (type-error constrained-subst-text))
+            [(without :type) (fn [paths items] (subst-type-function paths params manifest items))])))
+      (:Pwith_module :Pwith_modsubst)
+      (let [[_ _ id mty] (found :module) e (env/lookup-module env (:txt (c 2)))
+            ;; a destructive one's module as it is named, an alias when it may be one; the other's as it is declared, strengthened
+            strong (if (and (= :Pwith_modsubst (c 0)) (aliasable? e))
+                     [:Mty_alias (:path e)]
+                     (env/strengthen false (:mty (env/find-module (env/normalize-module-path (:path e)))) (:path e)))]
+        (included #(include-mty env strong mty))
+        (if (= :Pwith_module (c 0))
+          [(mapv (fn [item] (if (and (= :module (item 0)) (= n (item 1))) (assoc item 3 strong) item)) items) nil]
+          [(without :module) (fn [paths items] (env/subst-items (into {} (map (fn [p] [(if (= :Pident (p 0)) (p 1) p) (:path e)]) paths)) items))]))
+      (:Pwith_modtype :Pwith_modtypesubst)
+      ;; Typemod's With_modtype (queue 450): the module type declaration given the definition, translated in the outer
+      ;; environment (merge_constraint's Sig_modtype case, the original's identifier kept)
+      (let [[_ _ id old] (found :modtype) mty (transl-modtype env (c 2))]
+        (when old (included #(equal-modtypes! env old mty)))
+        (if (= :Pwith_modtype (c 0))
+          [(mapv (fn [item] (if (and (= :modtype (item 0)) (= n (item 1))) (assoc item 3 mty) item)) items) nil]
+          (let [target (if (= :Mty_ident (mty 0)) (mty 1) (let [q [:Pident (ty/ident-create n)]] (env/add-modtype! q mty) q))]
+            [(without :modtype) (fn [paths items]
+                                  (when-not (= :Mty_ident (mty 0))
+                                    (when (some (fn [t] (let [d (ty/desc t)] (and (#{:Tpackage :Tfunctor} (d 0)) (paths (d (if (= :Tpackage (d 0)) 1 3)))))) (item-types items))
+                                      (type-error (str "This with constraint " n " := makes a packed module ill-formed."))))
+                                  (env/subst-items (into {} (map (fn [p] [(if (= :Pident (p 0)) (p 1) p) target]) paths)) items))]))))))
+
+(defn- bind-modules!
+  "Env.add_signature, of the modules and module types of a signature's items: bound for what names them (a type of a later item); again,
+  those bound already too (a with-constraint has replaced one)"
+  [items & [again]]
+  (doseq [item items]
+    (case (item 0)
+      :module (when (or again (not (env/module-bound? (item 2))))
+                (env/add-module! (item 2) {:path [:Pident (item 2)] :mty (item 3) :addr [:var (item 2)]}))
+      :modtype (when (item 3) (env/add-modtype! [:Pident (item 2)] (item 3)))
+      nil)))
+
+(defn- rest-names
+  "The names of a path below its identifier's own: [:Pdot [:Pident M] t] gives (M t)"
+  [p] (case (p 0) :Pident [(:name (p 1))] :Pdot (conj (rest-names (p 1)) (p 2)) []))
+
+(defn- with-constraint*
+  "Typemod.Merge.merge_signature: the constraint c on the component of the signature that names (its path below items) give, through the
+  submodules; a destructive one's component replaced at every level by the paths it has there"
+  [env items c names]
+  (let [replaced (atom nil) name (str/join "." names)
+        target (when (= :Pwith_modsubst (c 0)) (let [e (env/lookup-module env (:txt (c 2)))] (when-not (aliasable? e) (:path e))))
+        below (fn below [items names]
+                ;; [items' ids-path]: the path of the component in items
+                (bind-modules! items true)
+                (if (= 1 (count names))
+                  (let [n (first names) kind ({:Pwith_type :type :Pwith_typesubst :type :Pwith_module :module :Pwith_modsubst :module} (c 0) :modtype)
+                        p (some (fn [item] (cond (and (= :type kind) (= :type (item 0))) (some (fn [[tn tp _]] (when (= tn n) tp)) (item 1))
+                                                 (and (= kind (item 0)) (not= :type kind) (= n (item 1))) [:Pident (item 2)]))
+                                items)
+                        [items' replace] (merge-item env items c n (env/lid-parts (:txt (c 1))))]
+                    (reset! replaced replace)
+                    (when replace (check-aliases! items' [p] false target name))
+                    [(if replace (replace #{p} items') items') [p]])
+                  (let [m (first names) paths (atom nil)
+                        items' (mapv (fn [item]
+                                       (if (and (= :module (item 0)) (= (item 1) m))
+                                         (let [sm (env/scrape (item 3)) alias? (= :Mty_alias ((item 3) 0))]
+                                           (when-not (= :Mty_signature (sm 0)) (type-error (str "The module " m " is not a signature")))
+                                           (let [[sig ps] (below (if alias? (env/rename-items (sm 1)) (sm 1)) (rest names))]
+                                             (reset! paths (mapv (fn [p] (reduce (fn [q n] [:Pdot q n]) [:Pident (item 2)] (rest-names p))) ps))
+                                             (if (and alias? (nil? @replaced)) item (-> (vec (take 4 (concat item [nil]))) (assoc 3 [:Mty_signature sig]) (into (cons nil (drop 5 item)))))))
+                                         item))
+                                     items)]
+                    (when (nil? @paths) (type-error (str "The signature constrained by with has no component named " (str/join "." (env/lid-parts (:txt (c 1)))))))
+                    (when @replaced (check-aliases! items' @paths true target name))
+                    [(if-let [r @replaced] (r (set @paths) items') items') @paths])))]
+    (first (below items (vec names)))))
 
 (defn- with-constraint [env items c]
   (case (c 0)
-    :Pwith_type
-    (let [parts (env/lid-parts (:txt (c 1)))]
-      (if (> (count parts) 1)
-        ;; (queue 547) Typemod.merge_constraint through a submodule (`with type 'a IO.t = 'a`, ppx_expect's Expect_test_config): the
-        ;; submodule's signature constrained, its module type that signature
-        (let [c' (assoc c 1 (assoc (c 1) :txt (lid-below-first (:txt (c 1)))))
-              m (first parts)]
-          (when-not (some #(and (= :module (% 0)) (= m (% 1))) items) (type-error (str "The signature has no module " m)))
-          (mapv (fn [item]
-                  (if (and (= :module (item 0)) (= (item 1) m))
-                    (let [sm (env/scrape (item 3))]
-                      (when-not (= :Mty_signature (sm 0)) (type-error (str "The module " m " is not a signature")))
-                      (assoc item 3 [:Mty_signature (with-constraint env (sm 1) c')]))
-                    item))
-                items))
-      (mapv (fn [item]
-              (if (and (= :type (item 0)) (some #(= (first parts) (first %)) (item 1)))
-                [:type (mapv (fn [[n p d]]
-                               (if (= n (first parts))
-                                 ;; Typedecl.transl_with_constraint: the declaration translated in the outer environment, which
-                                 ;; does not bind the constrained type (`with type t = t`: the outer t, not a cycle)
-                                 (let [[_ [[_ _ d']]] (env/transl-type-decls env [(c 2)] (fn [_] p) :Nonrecursive)
-                                       d' (if (and (= :abstract ((:kind d') 0)) (not= :abstract ((:kind d) 0)))
-                                            (assoc d :manifest (:manifest d'))
-                                            d')]
-                                   (env/add-decl! p (assoc d' :path p))
-                                   [n p (assoc d' :path p)])
-                                 [n p d]))
-                             (item 1))]
-                item))
-            items)))
-    :Pwith_module
-    (let [parts (env/lid-parts (:txt (c 1)))
-          e (env/lookup-module env (:txt (c 2)))]
-      (when (> (count parts) 1) (type-error "with-constraints on a submodule's module are outside the slice"))
-      (mapv (fn [item]
-              (if (and (= :module (item 0)) (= (item 1) (first parts)))
-                (assoc item 3 (env/strengthen (not (:functor-arg e)) (:mty e) (:path e)))
-                item))
-            items))
-    :Pwith_typesubst
-    ;; destructive substitution: the type taken out, its uses replaced by the definition
-    (let [parts (env/lid-parts (:txt (c 1)))
-          _ (when (> (count parts) 1) (type-error "destructive substitutions in a submodule are outside the slice"))
-          n (first parts)
-          tp (some (fn [item] (when (= :type (item 0)) (some (fn [[tn p _]] (when (= tn n) p)) (item 1)))) items)
-          _ (when-not tp (type-error (str "The signature has no type " n)))
-          ;; (non-recursive, as transl_with_constraint: `with type t := t` names the outer t)
-          [_ [[_ _ d']]] (env/transl-type-decls env [(c 2)] (fn [_] [:Pident (ty/ident-create n)]) :Nonrecursive)
-          params (:params d') body (:manifest d')
-          memo (atom {})
-          rw (fn rw [t]
-               (let [t (ty/repr t)]
-                 (or (get @memo t)
-                     (let [d (ty/desc t)]
-                       (cond
-                         (= :Tvar (d 0)) t
-                         (and (= :Tconstr (d 0)) (= (d 1) tp)) (env/make-generic! (ty/subst params (mapv rw (d 2)) body))
-                         :else (let [x (ty/newty2 (ty/level t) [:Tvar nil])]
-                                 (swap! memo assoc t x)
-                                 (swap! x assoc :desc (ty/map-desc rw d))
-                                 x))))))]
-      (rewrite-items rw (vec (keep (fn [item]
-                                     (if (= :type (item 0))
-                                       (let [ds (vec (remove (fn [[tn _ _]] (= tn n)) (item 1)))] (when (seq ds) [:type ds]))
-                                       item))
-                                   items))))
-    :Pwith_modsubst
-    ;; Typemod's destructive module substitution (with module M := P): M taken out of the signature, the paths through it
-    ;; replaced by P's (Subst.add_module), as transl_with_constraint's With_modsubst
-    (let [parts (env/lid-parts (:txt (c 1)))
-          _ (when (> (count parts) 1) (type-error "destructive module substitutions in a submodule are outside the slice"))
-          n (first parts)
-          id (some (fn [item] (when (and (= :module (item 0)) (= (item 1) n)) (item 2))) items)
-          _ (when-not id (type-error (str "The signature has no module " n)))
-          e (env/lookup-module env (:txt (c 2)))]
-      (env/subst-items {id (:path e)} (vec (remove (fn [item] (and (= :module (item 0)) (= (item 1) n))) items))))
-    :Pwith_modtype
-    ;; Typemod's With_modtype (queue 450): the module type declaration given the definition, translated in the outer
-    ;; environment (merge_constraint's Sig_modtype case, the original's identifier kept)
-    (let [parts (env/lid-parts (:txt (c 1)))
-          _ (when (> (count parts) 1) (type-error "with-constraints on a submodule's module type are outside the slice"))
-          n (first parts)
-          _ (when-not (some (fn [item] (and (= :modtype (item 0)) (= (item 1) n))) items)
-              (type-error (str "The signature has no module type " n)))
-          mty (transl-modtype env (c 2))]
-      (mapv (fn [item] (if (and (= :modtype (item 0)) (= (item 1) n)) (assoc item 3 mty) item)) items))
+    (:Pwith_type :Pwith_typesubst :Pwith_modtype :Pwith_modtypesubst :Pwith_modsubst :Pwith_module)
+    (with-constraint* env items c (env/lid-parts (:txt (c 1))))
     (type-error (str "the with-constraint " (c 0) " is outside the slice"))))
 
 (defn transl-modtype
@@ -337,8 +502,10 @@
                       [:Mty_functor nil (transl-modtype env (d 2))])
       :Pmty_with (let [mty (env/scrape (transl-modtype env (d 1)))]
                    (when-not (= :Mty_signature (mty 0)) (type-error "with-constraints on a functor type"))
-                   [:Mty_signature (reduce #(with-constraint env %1 %2) (env/rename-items (mty 1)) (d 2))])
-      :Pmty_typeof (:mty (type-module env (d 1) false nil))
+                   (let [mty [:Mty_signature (reduce #(with-constraint env %1 %2) (env/rename-items (mty 1)) (d 2))]]
+                     (@env/check-well-formed "this instantiated signature" mty)
+                     mty))
+      :Pmty_typeof (type-module-type-of env (d 1))
       (type-error (str "module type " (d 0) " outside the slice")))))
 
 (defn- substitute-away
@@ -363,10 +530,30 @@
                                  x))))))]
       (rewrite-items rw items))))
 
+(def ^:dynamic ^:private *opened* "The types, no abbreviations, that a structure's `open struct ... end` made (path to name)" nil)
+(defn- check-shadowed!
+  "Typemod.Signature_names.simplify's Illegal_shadowing: a type that a later one of its name shadows (an include's) is named by no item
+  left, but where it is an abbreviation of another"
+  [items & [opened]]
+  (let [ts (for [item items :when (= :type (item 0)) x (item 1)] x)
+        last-of (into {} (map (fn [[n p _]] [n p]) ts))
+        hidden (into (or opened {}) (for [[n p d] ts :when (and (not= p (last-of n)) (not (ty/row-name? n)) (not (:manifest d)))] [p n]))]
+    (when (seq hidden)
+      (when-let [n (some (fn [t] (let [d (ty/desc t)] (when (= :Tconstr (d 0)) (hidden (d 1)))))
+                         (item-types (keep (fn [item] (if (= :type (item 0))
+                                                        (let [ds (vec (remove (fn [[n p _]] (not= p (last-of n))) (item 1)))] (when (seq ds) [:type ds]))
+                                                        item))
+                                           items)))]
+        (when (some #(= n %) (vals opened)) (type-error (str "The type " n " introduced by this open appears in the signature.")))
+        (type-error (str "Illegal shadowing of included type " n " by " n ": an item of the signature has no valid type if it is shadowed."))))))
+
 (defn transl-signature
   "[items env'] of a Parsetree signature"
   [env sitems]
   (let [seen (atom [{} 0 false])
+        put-away (atom #{})
+        put-away-error (fn [t] (type-error (str "The module type " (ty/*path-name* t) " is not a valid type for a packed module: it is defined as a local "
+                                                "substitution (temporary name) for an anonymous module type.")))
         ;; the names of the items the signature item before this one added (Signature_names)
         note! (fn [items sitem]
                 (let [[names n include?] @seen]
@@ -374,20 +561,32 @@
                                 (and sitem (= :Psig_include ((:psig_desc sitem) 0)))])))]
   (loop [sitems sitems env env items [] substs []]
     (note! items (first sitems))
+    (when (and (empty? sitems) (seq @put-away))
+      (when-let [t (letfn [(in-items [items]
+                             (or (some (fn [t] (let [d (ty/desc t)] (when (and (= :Tpackage (d 0)) (@put-away (d 1))) (d 1)))) (item-types items))
+                                 (some (fn [item] (when (and (#{:module :modtype} (item 0)) (item 3)) (in-mty (item 3)))) items)))
+                           (in-mty [m]
+                             (case (m 0)
+                               :Mty_ident (when (@put-away (m 1)) (in-mty (env/find-modtype (m 1))))
+                               :Mty_signature (in-items (m 1))
+                               :Mty_functor (or (when-let [[_ a] (m 1)] (in-mty a)) (in-mty (m 2)))
+                               nil))]
+                     (in-items (drop-shadowed items true)))]
+        (put-away-error t)))
     (if (empty? sitems)
       ;; Typemod.transl_signature's Signature_names.simplify: an item a later one of its kind and name shadows is dropped
       ;; (astring.mli's String.Set: Set.S's min_elt included, then its own min_elt : set -> string option); a local
       ;; substitution's types (Psig_typesubst, `type arg := t`) substituted away (Subst's type functions)
-      [(drop-shadowed (substitute-away substs items) true) env]
+      (let [its (drop-shadowed (substitute-away substs items) true)] (when-not env/*lenient* (check-shadowed! its)) [its env])
       (let [d (:psig_desc (first sitems))
             more (rest sitems)]
         (case (d 0)
           :Psig_value (let [v (d 1) n (:txt (:pval_name v))
                             t (env/make-generic! (binding [ty/*find-type* env/find-decl]
+                                                   (env/check-scheme! env (:pval_type v))
                                                    (env/transl-type env (atom {}) (:pval_type v))))
                             prims (vec (:pval_prim v))
-                            k (when (seq prims) [:prim {:name (or (env/prim-native prims (:pval_type v) (:pval_attributes v)) (first prims))
-                                                       :arity (env/prim-arity (:pval_type v)) :names prims}])
+                            k (when (seq prims) [:prim (env/primitive v t)])
                             item [:val n (ty/ident-create n) t k]]
                         (recur more (add-item env item) (conj items item) substs))
           :Psig_type (let [[env' out]
@@ -402,15 +601,26 @@
           ;; Typemod's Psig_typesubst (a signature's local substitution, `type arg := t`): the declarations translated
           ;; non-recursively and seen by the later items, then substituted away at the signature's end (no item of their own)
           :Psig_typesubst (let [[env' out] (env/transl-type-decls env (d 1) #(ty/pident (ty/ident-create %)) :Nonrecursive)]
+                            (doseq [[_ _ decl] out]
+                              (when (or (not= :abstract ((:kind decl) 0)) (nil? (:manifest decl)) (:private decl))
+                                (type-error "Only type synonyms are allowed on the right of :="))
+                              (when (params-constrained? (:params decl))
+                                (type-error constrained-subst-text))
+                              ;; the substitution composed with the module types' own (Subst.compose): no package of one put away
+                              (when-let [t (letfn [(named [t] (let [d (ty/desc t)] (if (and (= :Tpackage (d 0)) (@put-away (d 1))) (d 1) (some named (ty/children d)))))]
+                                             (named (:manifest decl)))]
+                                (put-away-error t)))
                             (recur more env' items (into substs (map (fn [[_ p decl]] [p decl]) out))))
-          :Psig_exception (let [ec (:ptyexn_constructor (d 1)) n (:txt (:pext_name ec)) k (:pext_kind ec)
-                                id (ty/ident-create n)
-                                item [:exn n id (env/exn-constructor env n (k 2) (ty/pident id))]]
+          :Psig_exception (let [ec (:ptyexn_constructor (d 1)) n (:txt (:pext_name ec)) id (ty/ident-create n)
+                                item [:exn n id (first (env/exn-constructor env ec id))]]
                             (recur more (add-item env item) (conj items item) substs))
           :Psig_module (let [md (d 1) n (:txt (:pmd_name md))
                              mty (try (transl-modtype env (:pmd_type md))
                                       (catch arbace.lang.ExceptionInfo e
                                         (if (and env/*lenient* (:ocaml-type-error (ex-data e))) nil (throw e))))]
+                         (when (and (= :Pmty_alias ((:pmty_desc (:pmd_type md)) 0)) (= :Mty_alias (first mty)) (not (:alias-prefix env)))
+                           (when-not (aliasable? (env/lookup-module env (:txt ((:pmty_desc (:pmd_type md)) 1))))
+                             (type-error (str "Functor arguments and recursive modules (within the recursive definition), such as " (ty/*path-name* (mty 1)) ", cannot be aliased"))))
                          (if mty
                            (let [item [:module n (ty/ident-create (or n "_")) mty (when (= :Mty_alias (mty 0)) :absent)]]
                              (recur more (add-item env item) (conj items item) substs))
@@ -436,9 +646,10 @@
                                 (try
                                   (let [decls (mapv (fn [md] [(:txt (:pmd_name md)) (:pmd_type md)]) (d 1))
                                         [env' ids mtys] (transl-recmodule-modtypes env decls)]
-                                    [env' (vec (keep-indexed (fn [i [[n _] id mty]]
-                                                               (when n [:module n id mty nil (if (zero? i) :rec-first :rec-next)]))
-                                                             (map vector decls ids mtys)))])
+                                    (let [its (vec (keep-indexed (fn [i [[n _] id mty]]
+                                                                   (when n [:module n id mty nil (if (zero? i) :rec-first :rec-next)]))
+                                                                 (map vector decls ids mtys)))]
+                                      [(reduce add-item env' its) its]))
                                   (catch arbace.lang.ExceptionInfo e
                                     (if (and env/*lenient* (:ocaml-type-error (ex-data e))) nil (throw e))))]
                             (if env'
@@ -464,8 +675,9 @@
           ;; printtyp.mli, queue 480): bound for the later items, no item of its own; a later `S` names it through the
           ;; module types' registry (add-modtype!), so its expansion is S's definition, as Subst's substitution gives
           :Psig_modtypesubst (let [mtd (d 1) n (:txt (:pmtd_name mtd))
-                                   mty (some->> (:pmtd_type mtd) (transl-modtype env))]
-                               (recur more (add-item env [:modtype n (ty/ident-create n) mty]) items substs))
+                                   mty (some->> (:pmtd_type mtd) (transl-modtype env)) id (ty/ident-create n)]
+                               (when (and mty (or (not= :Mty_ident (mty 0)) (@put-away (mty 1)))) (swap! put-away conj [:Pident id]))
+                               (recur more (add-item env [:modtype n id mty]) items substs))
           :Psig_include (let [mty (env/scrape (transl-modtype env (:pincl_mod (d 1))))
                               _ (when-not (= :Mty_signature (mty 0)) (type-error "include of a functor type"))
                               its (env/rename-items (mty 1))]
@@ -482,53 +694,15 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Inclusion (includemod.ml): the check that a module type is included in another, and its coercion
 
-(defn- row-states
-  "A type's variant rows, each with the tags it has (their field's state: present or undecided, with an argument or none) and
-  whether it is closed"
-  [t]
-  (let [seen (atom #{}) rows (atom [])
-        state (fn [row] [(boolean (ty/row-closed row))
-                         (into {} (keep (fn [[l f]] (let [v (ty/field-view f)]
-                                                      (when-not (= :Rabsent (v 0))
-                                                        [l (if (= :Rpresent (v 0)) [:Rpresent (some? (v 1))] [:Reither (v 1)])])))
-                                        (ty/row-fields row)))])]
-    (letfn [(go [t] (let [t (ty/repr t)]
-                      (when-not (@seen t)
-                        (swap! seen conj t)
-                        (let [d (ty/desc t)]
-                          (when (= :Tvariant (d 0)) (swap! rows conj [t #(let [d (ty/desc (ty/expand-head t))]
-                                                                           (when (= :Tvariant (d 0)) (state (d 1))))
-                                                                      (state (d 1))]))
-                          (run! go (ty/children d))))))]
-      (go t))
-    @rows))
-
 (defn- more-general?
-  "Ctype.moregeneral: the implementation's type an instance of the specification's, the specification's variables
-  kept apart (a variable may not be bound twice nor to a non-variable) and its rows as they are (moregen_row: no tag more, none
-  undecided made present, none open closed): nil, else :mismatch or :less-general"
+  "Ctype.moregeneral: nil when the implementation's type can be instantiated to the specification's, else :mismatch, or :less-general
+  when the two unify"
   [t-impl t-spec]
-  (let [spec (ty/instance t-spec)
-        vars (atom []) seen (atom #{})
-        _ (letfn [(go [t] (let [t (ty/repr t)]
-                            (when-not (@seen t)
-                              (swap! seen conj t)
-                              (if (ty/tvar? t) (swap! vars conj t) (run! go (ty/children (ty/desc t)))))))]
-            (go spec))
-        before (distinct @vars)
-        rows (row-states spec)
-        unified (try (ty/unify (ty/instance t-impl) spec) true
-                     (catch arbace.lang.ExceptionInfo e (if (:unify (ex-data e)) false (throw e))))]
-    (if-not unified
-      :mismatch
-      (let [;; a row variable of the specification linked to the rest of its row: that row's own variable
-            ;; (queue 547) its abbreviations expanded, as Ctype.moregen expands the head before it compares (base's Map.Poly.empty:
-            ;; the specification's 'k bound to 'a Comparator.Poly.t = 'a)
-            row-end (fn [t] (let [t (ty/expand-head (ty/repr t)) d (ty/desc t)] (if (= :Tvariant (d 0)) (ty/repr (ty/row-more (d 1))) t)))
-            after (map row-end before)]
-        (when-not (and (every? ty/tvar? after) (= (count (distinct after)) (count after))
-                       (every? (fn [[_ now was]] (= (now) was)) rows))
-          :less-general)))))
+  (when-not (ty/moregeneral? t-impl t-spec)
+    (let [trail (atom ())]
+      (try (binding [ty/*trail* trail] (ty/unify (ty/instance t-impl) (ty/instance t-spec))) :less-general
+           (catch arbace.lang.ExceptionInfo e (if (:unify (ex-data e)) :mismatch (throw e)))
+           (finally (doseq [[a v] @trail] (reset! a v)))))))
 
 (defn- moregeneral! [n t-impl t-spec]
   (case (more-general? t-impl t-spec)
@@ -638,12 +812,7 @@
   ;; Includemod.signatures' Env.add_signature sig1: the implementation's modules and module types bound, so a type of a
   ;; later item that names an earlier module of the same signature (Identifiable.Make_map's `keys : 'a t -> T_set.t`)
   ;; expands while it is compared
-  (doseq [item sig1]
-    (case (item 0)
-      :module (when-not (env/module-bound? (item 2))
-                (env/add-module! (item 2) {:path [:Pident (item 2)] :mty (item 3) :addr nil}))
-      :modtype (when (item 3) (env/add-modtype! [:Pident (item 2)] (item 3)))
-      nil))
+  (bind-modules! sig1)
   ;; and its types' declarations as sig1 has them (Env.add_signature): an alias's target's signature comes substituted by its
   ;; path (Def.Ac's `type 'a t = 'a c` as `'a Def.c`), which the comparison must expand by (cmdliner_arg's Conv = Cmdliner_def.Arg_conv)
   (env/register-items! sig1)
@@ -652,7 +821,8 @@
         s (into {} (keep (fn [[id n]]
                            (let [k (if (some #(and (= :type (% 0)) (some (fn [[tn tp _]] (= (tp 1) id)) (% 1))) sig2) :type
                                      (first (keep #(when (= id (% 2)) (% 0)) (filter #(#{:module :modtype} (% 0)) sig2))))
-                                 x (get by1 [k n])]
+                                 ;; a private row type's t#row is the implementation's t, when it has none (Includemod.signature_components)
+                                 x (or (get by1 [k n]) (when (and (= :type k) (ty/row-name? n)) (get by1 [k (subs n 0 (- (count n) 4))])))]
                              (when x
                                (case k
                                  :type [id (second x)]
@@ -667,6 +837,8 @@
                                       :let [x (if (= :class-type (item 0)) (assoc x 2 (x (if (= :class (x 0)) 5 2))) x)] :when (and (get item i) (get x i))] [(item i) [:Pident (x i)]]))))
                           sig2))
         sig2 (env/subst-items s sig2)
+        ;; a type shadowed by a later one (an include's), which Signature_names.simplify takes out, is not compared
+        named (into {} (for [item sig2 :when (= :type (item 0)) [n p _] (item 1)] [n p]))
         pairs (vec
                (mapcat
                 (fn [item]
@@ -675,27 +847,46 @@
                                impl (or (get by1 [:val n]) (type-error (str "The value " n " is required but not provided")))]
                            (moregeneral! n (impl 3) t)
                            (cond
-                             (= :prim (first k)) []
+                             (= :prim (first k))
+                             (do (when-not (= :prim (first (impl 4))) (type-error (str "Signature mismatch: the implementation of " n " is not a primitive.")))
+                                 (when-let [why (env/primitive-mismatch ((impl 4) 1) (k 1))] (type-error (str "Signature mismatch: " n ": " why)))
+                                 [])
                              (= :prim (first (impl 4))) [[-1 [:primitive {:type (impl 3) :kind (impl 4)} t]]]
                              :else [[(get pos1 [:val n]) nil]]))
-                    :exn (do (or (get by1 [:exn (item 1)]) (type-error (str "The exception " (item 1) " is required but not provided")))
-                             [[(get pos1 [:exn (item 1)]) nil]])
+                    :exn (let [impl (or (get by1 [:exn (item 1)]) (type-error (str "The exception " (item 1) " is required but not provided")))]
+                           (when-let [why (ic/extension-constructors (impl 3) (item 3))]
+                             (type-error (str "Signature mismatch: extension declarations do not match: " (item 1) ": " why)))
+                           [[(get pos1 [:exn (item 1)]) nil]])
                     :module (let [impl (or (get by1 [:module (item 1)])
                                            (type-error (str "The module " (item 1) " is required but not provided")))]
                               (cond
-                                (= :absent (get item 4)) []
+                                (= :absent (get item 4))
+                                (let [alias #(when (= :Mty_alias ((% 3) 0)) (env/normalize-module-path ((% 3) 1)))]
+                                  (when-not (and (alias impl) (= (alias impl) (alias item)))
+                                    (type-error (str "Signature mismatch: in module " (item 1) ": the implementation is not an alias for module "
+                                                     (ty/*path-name* ((item 3) 1)))))
+                                  [])
                                 (= :absent (get impl 4))
                                 (let [p ((impl 3) 1)]
-                                  [[-1 [:alias p (include-mty env (:mty (env/find-module p)) (item 3))]]])
+                                  [[-1 [:alias p (include-mty env (impl 3) (item 3))]]])
                                 ;; Includemod.module_declarations' strengthened_modtypes: the implementation's module type strengthened by its path,
                                 ;; aliasable (a type of it equal to M.t, a submodule an alias of M.N), so a specification naming M.t
                                 ;; through an outer type (gprinttyp's `type decoration = Decoration.r`, Decoration.make's `-> decoration`)
                                 ;; matches the module's own r (queue 480)
                                 :else [[(get pos1 [:module (item 1)]) (include-mty env (env/strengthen true (impl 3) [:Pident (impl 2)]) (item 3))]]))
-                    :type (do (doseq [[n _ _] (item 1)]
-                                (when-not (get by1 [:type n]) (type-error (str "The type " n " is required but not provided"))))
+                    :type (do (doseq [[n p2 d2] (item 1) :when (and (not (ty/row-name? n)) (= p2 (named n)))]
+                                (let [[_ p1 d1] (or (get by1 [:type n]) (type-error (str "The type " n " is required but not provided")))]
+                                  (when-let [why (ic/type-declarations d1 p1 d2)]
+                                    (type-error (str "Signature mismatch: type declarations do not match: " n ": " why)))))
+                              (doseq [[n _ d2] (item 1) :when (ty/row-name? n)]
+                                (when-let [[_ p1 d1] (or (get by1 [:type n]) (get by1 [:type (subs n 0 (- (count n) 4))]))]
+                                  (when-let [why (ic/type-declarations d1 p1 d2)]
+                                    (type-error (str "Signature mismatch: type declarations do not match: " n ": " why)))))
                               [])
-                    :modtype []
+                    ;; Includemod.modtype_infos: a module type named the same in both directions
+                    :modtype (let [impl (or (get by1 [:modtype (item 1)]) (type-error (str "The module type " (item 1) " is required but not provided")))]
+                               (when (item 3) (equal-modtypes! env (or (impl 3) [:Mty_ident [:Pident (impl 2)]]) (item 3)))
+                               [])
                     ;; a class type: no runtime component (Includemod's class type declarations, by name)
                     :class-type (let [impl (or (get by1 [:class-type (item 1)]) (type-error (str "The class type " (item 1) " is required but not provided")))]
                                   (match-class! "class type" (item 1) (impl 3) (item 3))
@@ -717,35 +908,89 @@
       nil
       [:structure pairs (vec ids)])))
 
+(defn- equal-modtypes!
+  "Includemod.check_modtype_equiv: two module types included in each other, without a coercion"
+  [env mty1 mty2]
+  (when (or (include-mty env mty1 mty2) (include-mty env mty2 mty1)) (type-error "Signature mismatch: Illegal permutation of runtime components in a module type.")))
+
+(def ^:dynamic ^:private *functor-params* "The parameters of the functors about the results compared" #{})
 (defn include-mty
   "Includemod.modtypes: the coercion of a module of type mty1 to mty2"
   [env mty1 mty2]
-  (let [m1 (env/scrape mty1) m2 (env/scrape mty2)]
+  (let [;; expand_module_alias ~strengthen: an alias's module strengthened by its path
+        m1 (loop [m mty1]
+             (case (m 0)
+               :Mty_ident (if-let [d (env/find-modtype (m 1))] (recur d) m)
+               :Mty_alias (let [p (env/normalize-module-path (m 1))] (env/strengthen true (:mty (env/find-module p)) p))
+               m))
+        m2 (env/scrape mty2)]
     (cond
-      (= :Mty_alias (m2 0)) nil
+      (= :Mty_alias (mty2 0))
+      (when-not (and (= :Mty_alias (mty1 0)) (= (env/normalize-module-path (mty1 1)) (env/normalize-module-path (mty2 1))))
+        (type-error (str "Signature mismatch: modules do not match: the first is not an alias for module " (ty/*path-name* (mty2 1)))))
       (and (= :Mty_signature (m1 0)) (= :Mty_signature (m2 0))) (signatures env (m1 1) (m2 1))
       (and (= :Mty_functor (m1 0)) (= :Mty_functor (m2 0)))
       (let [[p1 p2] [(m1 1) (m2 1)]]
+        (when-not (= (nil? p1) (nil? p2)) (type-error "Signature mismatch: modules do not match: one of the functors is generative"))
         (if (and p1 p2)
-          (let [;; Includemod.functor_params: the implementation's parameter bound (to the specification's argument type) while the
+          (let [;; two types of one functor type nested in each other bind one identifier twice: a fresh one, no capture (#10693)
+                [p1 res1] (if (and (first p1) (contains? *functor-params* (first p1)))
+                            (let [id (ty/ident-rename (first p1))]
+                              [[id (second p1)] (env/subst-mty {(first p1) [:Pident id]} (m1 2))])
+                            [p1 (m1 2)])
+                ;; Includemod.functor_params: the implementation's parameter bound (to the specification's argument type) while the
                 ;; results are compared (queue 531: alcotest's Core.Make against MAKER, both read from an interface, their
                 ;; parameter registered by no typing)
                 _ (when (and (first p1) (not (env/module-bound? (first p1))))
                     (env/add-module! (first p1) {:path [:Pident (first p1)] :mty (second p2) :addr nil}))
                 cc-arg (include-mty env (second p2) (second p1))
                 res2 (if (and (first p1) (first p2)) (env/subst-mty {(first p2) [:Pident (first p1)]} (m2 2)) (m2 2))
-                cc-res (include-mty env (m1 2) res2)]
+                cc-res (binding [*functor-params* (into *functor-params* (keep first [p1 p2]))] (include-mty env res1 res2))]
             (if (and (nil? cc-arg) (nil? cc-res)) nil [:functor cc-arg cc-res]))
           (let [cc-res (include-mty env (m1 2) (m2 2))] (if cc-res [:functor nil cc-res] nil))))
-      (and (= :Mty_ident (m1 0)) (= :Mty_ident (m2 0)) (= (m1 1) (m2 1))) nil
+      (and (= :Mty_ident (m1 0)) (= :Mty_ident (m2 0)) (or (= (m1 1) (m2 1)) (= (env/normalize-modtype-path (m1 1)) (env/normalize-modtype-path (m2 1))))) nil
       :else (type-error "Signature mismatch: modules do not match"))))
 
 ;; (queue 547) Typemod.package_subtype for Ctype.unify_package: the first package's module type (its constraints manifest)
 ;; included in the second's
+;; Includemod.check_functor_application_in_path: the module of path a against the parameter's type
+(reset! env/check-application
+        (fn [a param]
+          (let [e (env/find-module a)]
+            (try (include-mty nil (env/strengthen (aliasable? (assoc e :path a)) (:mty e) a) param) nil
+                 (catch arbace.lang.ExceptionInfo x (or (:ocaml-type-error (ex-data x)) (throw x)))))))
+
+(defn- check-well-formed!
+  "Typemod.check_well_formed_module: the types of each group of recursive modules in the module type mty, which a functor's application or a
+  constraint gave its components, are no cycles"
+  [what mty]
+  (case (mty 0)
+    :Mty_functor (do (when-let [[id a] (mty 1)]
+                       (check-well-formed! what a)
+                       (when (and id (not (env/module-bound? id))) (env/add-module! id {:path [:Pident id] :mty a :addr nil})))
+                     (check-well-formed! what (mty 2)))
+    :Mty_signature
+    (let [nested? #(and (#{:module :modtype} (% 0)) (% 3) (#{:Mty_signature :Mty_functor} ((% 3) 0)))]
+      (when-let [items (when (some nested? (mty 1)) (env/rename-items (mty 1)))]
+        (bind-modules! items true)
+        (loop [ms (filter #(= :module (% 0)) items)]
+          (when-let [[m & more] (seq ms)]
+            (if (= :rec-first (get m 5))
+              (let [[next rest] (split-with #(= :rec-next (get % 5)) more) group (cons m next)]
+                (try (env/check-recmod-typedecls! (set (map #(% 2) group)) (map (fn [x] [(x 2) (x 3)]) group))
+                     (catch arbace.lang.ExceptionInfo e
+                       (if-let [t (:ocaml-type-error (ex-data e))] (type-error (str "In " what ": " t)) (throw e))))
+                (recur rest))
+              (recur more))))
+        (run! #(check-well-formed! what (% 3)) (filter nested? items))))
+    nil))
+(reset! env/check-well-formed check-well-formed!)
+
 (reset! ty/package-subtype
         (fn [p1 cs1 p2 cs2]
-          (try (include-mty nil (env/modtype-of-package (ty/newty [:Tpackage p1 cs1])) (env/modtype-of-package (ty/newty [:Tpackage p2 cs2])))
-               true
+          ;; with no coercion: the package is used as it is
+          (try (nil? (let [closed (fn [cs] (vec (remove #(ty/free-vars? (second %)) cs)))]
+                       (include-mty nil (env/modtype-of-package (ty/newty [:Tpackage p1 (closed cs1)])) (env/modtype-of-package (ty/newty [:Tpackage p2 (closed cs2)])))))
                (catch arbace.lang.ExceptionInfo _ false))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -767,15 +1012,13 @@
         mty (env/subst-mty {pid [:Pident id]} mty)]
     (letfn [(mention? [p] (case (p 0) :Pident (= (p 1) id) :Pdot (mention? (p 1)) :Papply (or (mention? (p 1)) (mention? (p 2)))))
             (expand [t priv]
-              ;; Ctype.try_expand_safe (priv: try_expand_safe_opt): the head's abbreviations expanded, a private
-              ;; abstract one's only with priv (Env.find_type_expansion's condition); nil when none expands
-              (loop [t (ty/repr t) n 0]
-                (let [d (ty/desc t)
-                      decl (when (= :Tconstr (d 0)) (env/find-decl (d 1)))]
-                  (if-let [e (when (and decl (:manifest decl) (or priv (not (:private decl)) (not= :abstract ((:kind decl) 0))))
-                               (ty/try-expand-decl decl (d 2) (ty/level t)))]
-                    (recur (ty/repr e) (inc n))
-                    (when (pos? n) t)))))
+              ;; Ctype.try_expand_safe (priv: try_expand_safe_opt): the head's abbreviation expanded, once (a type recursive through
+              ;; the parameter, `type t = [`A of t X.t]` with X.t the identity, is that type again), a private abstract one's only
+              ;; with priv (Env.find_type_expansion's condition); nil when it does not expand
+              (let [t (ty/repr t) d (ty/desc t)
+                    decl (when (= :Tconstr (d 0)) (env/find-decl (d 1)))]
+                (when (and decl (:manifest decl) (or priv (not (:private decl)) (not= :abstract ((:kind decl) 0))))
+                  (some-> (ty/try-expand-decl decl (d 2) (ty/level t)) ty/repr))))
             (nd-type
               ([memo t] (nd-type memo false t))
               ([memo priv t]
@@ -789,7 +1032,15 @@
                            ;; (queue 546b) the expansion of a generic node (a declaration's: a GADT constructor's argument `'b C.t`)
                            ;; made generic too: its nodes (made at the current level) would be shared by every instance, and the
                            ;; instance's variables under them not copied (ppxlib's Extension.M.Payload_parser)
-                           (nd-type memo priv (if (= ty/generic-level (ty/level t)) (env/make-generic! e) e))
+                           ;; the expansion of a recursive one ([`Foo of F(X).t]) names it again: the same node (the abbreviations'
+                           ;; memo, Ctype.expand_abbrev)
+                           (let [k [(d 1) (mapv ty/repr (d 2))]]
+                             (or (get @memo k)
+                                 (let [n (ty/newty2 (ty/level t) [:Tvar nil])]
+                                   (swap! memo assoc k n)
+                                   (let [r (ty/repr (nd-type memo priv (if (= ty/generic-level (ty/level t)) (env/make-generic! e) e)))]
+                                     (swap! n assoc :desc [:Tlink r])
+                                     r))))
                            (type-error (str "This functor application's result has a type of its anonymous argument: "
                                             (env/path-name (d 1)))
                                        {::cannot-erase true}))
@@ -869,11 +1120,44 @@
       :Tmod_apply (let [f (path-of-module (d 1)) a (path-of-module (d 2))] (when (and f a) [:Papply f a]))
       nil)))
 
+(def ^:dynamic *anchor* "The path of the recursive module whose body is typed (type_module's anchor), or nil" nil)
+
+(def ^:dynamic *funct-body* "type_module's funct_body: the body of an applicative functor is typed, which may create no fresh type" false)
+
+(defn- contains-type?
+  "Mtype.contains_type: whether a module of type mty brings a type that is no abbreviation of one outside"
+  [mty]
+  (case (mty 0)
+    :Mty_ident (if-let [m (env/find-modtype (mty 1))] (recur m) true)
+    :Mty_functor (recur (mty 2))
+    :Mty_alias false
+    (boolean (some (fn [item]
+                     (case (item 0)
+                       :type (some (fn [[_ _ d]] (or (nil? (:manifest d)) (and (:private d) (= :abstract ((:kind d) 0))))) (item 1))
+                       :modtype true
+                       :exn (:inlined (item 3))
+                       :module (contains-type? (item 3))
+                       false))
+                   (mty 1)))))
+(defn- check-funct-body! [mty]
+  (when (and *funct-body* (contains-type? mty))
+    (type-error "This expression creates fresh types. It is not allowed inside applicative functors.")))
+
+(defn- lower-nongen!
+  "Mtype.lower_nongen: the weak variables of a module's values lowered to the level outside of it, so that none takes a type
+  made after the module, nor one of the module's own"
+  [lv mty]
+  (doseq [v (ty/nongen-variables (value-types mty))] (when (> (long (ty/level v)) (long lv)) (ty/update-level lv v))))
+(declare type-module*)
 (defn type-module
   "Typemod.type_module: {:desc :mty}; alias for a module bound by `module M = P`, sttn (default true) for a path's
   type strengthened"
   ([env smod alias rootpath] (type-module env smod alias rootpath true))
   ([env smod alias rootpath sttn]
+   (binding [*anchor* (when (#{:Pmod_structure :Pmod_constraint} ((:pmod_desc smod) 0)) *anchor*)]
+     (type-module* env smod alias rootpath sttn))))
+
+(defn- type-module* [env smod alias rootpath sttn]
   (let [d (:pmod_desc smod)]
     (case (d 0)
       :Pmod_ident (let [e (binding [env/*alias-lookup* alias] (env/lookup-module env (:txt (d 1))))
@@ -896,12 +1180,15 @@
       :Pmod_structure (let [[items sig _] (type-structure env (d 1) rootpath)
                             sig' (drop-shadowed sig)]
                         {:desc [:Tmod_structure items sig'] :mty [:Mty_signature sig']})
-      :Pmod_functor (if-let [[id mty env'] (functor-param env (d 1))]
-                      (let [body (type-module env' (d 2) false (functor-root rootpath (or id {:name "_"})))]
+      :Pmod_functor (if-let [[id mty env'] (do (ty/create-scope!) (functor-param env (d 1)))]
+                      (let [body (binding [*funct-body* true] (type-module env' (d 2) false (functor-root rootpath (or id {:name "_"}))))]
                         {:desc [:Tmod_functor (or id (ty/ident-create "_")) mty body] :mty [:Mty_functor [id mty] (:mty body)]})
-                      (let [body (type-module env (d 2) false rootpath)]
+                      (let [body (binding [*funct-body* false] (type-module env (d 2) false rootpath))]
                         {:desc [:Tmod_functor nil nil body] :mty [:Mty_functor nil (:mty body)]}))
-      :Pmod_apply (let [a (type-module env (d 2) false nil)
+      ;; a generative functor applied to `struct end` (warning 73)
+      :Pmod_apply (if (and (= [:Pmod_structure []] (:pmod_desc (d 2))) (let [m (env/scrape (:mty (type-module env (d 1) false nil)))] (and (= :Mty_functor (m 0)) (nil? (m 1)))))
+                    (type-module env (assoc smod :pmod_desc [:Pmod_apply_unit (d 1)]) alias rootpath sttn)
+                  (let [a (type-module env (d 2) false nil)
                         ;; type_application: the functor strengthened only when every argument of the chain is a path
                         f (type-module env (d 1) false nil (and sttn (= :Pmod_ident ((:pmod_desc (d 2)) 0))))
                         fm (env/scrape (:mty f))
@@ -916,20 +1203,25 @@
                         ;; Subst.modtype (Rescope scope): the result's bound identifiers fresh, their declarations (the
                         ;; argument substituted) registered under them, not over the functor's own
                         res (if (and pid (= :Mty_signature (res 0))) [:Mty_signature (env/rename-items (res 1))] res)]
-                    {:desc [:Tmod_apply f a cc] :mty res})
+                    (check-well-formed! "the signature of this functor application" res)
+                    {:desc [:Tmod_apply f a cc] :mty res}))
       :Pmod_apply_unit (let [f (type-module env (d 1) false nil)
                              fm (env/scrape (:mty f))]
                          (when-not (and (= :Mty_functor (fm 0)) (nil? (fm 1))) (type-error "This functor is not generative"))
+                         (check-funct-body! fm)
                          {:desc [:Tmod_apply_unit f] :mty (fm 2)})
       :Pmod_unpack (let [e (tc/type-exp env (d 1))
                          t (ty/expand-head (:type e)) td (ty/desc t)]
                      (when-not (= :Tpackage (td 0)) (type-error "This expression is not a packed module"))
+                     (when (some (fn [[_ ct]] (seq (ty/variables ct))) (td 2))
+                       (type-error (str "The type of this packed module contains variables: " (ty/type-scheme-text t))))
                      (let [mty (env/modtype-of-package t)]
+                       (check-funct-body! mty)
                        {:desc [:Tmod_unpack e mty] :mty mty}))
       :Pmod_constraint (let [m (type-module env (d 1) alias rootpath)
                              mty (transl-modtype env (d 2))]
                          {:desc [:Tmod_constraint m mty (include-mty env (:mty m) mty)] :mty mty})
-      (type-error (str "module expression " (d 0) " outside the slice"))))))
+      (type-error (str "module expression " (d 0) " outside the slice")))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Structures (Typemod.type_structure)
@@ -937,6 +1229,21 @@
 (defn- sub-root [rootpath n] (when rootpath (str rootpath "." n)))
 
 (declare type-struct-item*)
+
+(defn- check-recmodule-inclusion
+  "Typemod.check_recmodule_inclusion: the coercions of the modules ids, of the types actual, to their declared types decls; the circularities
+  through manifest types unrolled as many times as there are modules, each time with fresh names of the actual types"
+  [env ids decls actual]
+  (let [subst (fn [s id mty] (let [m (env/subst-mty s mty)
+                                   m (if (= :Mty_signature (m 0)) [:Mty_signature (env/rename-items (m 1))] m)]
+                               (env/strengthen false m (env/subst-path s [:Pident id]))))]
+    (loop [n (count ids) s {} first? true]
+      (if (pos? n)
+        (let [ids' (mapv ty/ident-rename ids)]
+          (doseq [[id' id m] (map vector ids' ids actual)]
+            (env/add-module! id' {:path [:Pident id'] :mty (if first? m (subst s id m)) :addr nil}))
+          (recur (dec n) (into {} (map (fn [id id'] [id [:Pident id']]) ids ids')) false))
+        (mapv (fn [id decl m] (include-mty env (subst s id m) (env/subst-mty s decl))) ids decls actual)))))
 (defn type-struct-item
   "[titem sig-items env'] of one structure item, its named type variables its own: a definition's and an expression's fresh
   (type_let's and type_expression's TyVarEnv.reset, the first at the let's level), another item's in a scope of theirs"
@@ -949,7 +1256,9 @@
 
 (defn- type-struct-item*
   [env sitem rootpath]
-  (let [d (:pstr_desc sitem)]
+  (let [d (:pstr_desc sitem) anchor *anchor*]
+   (binding [*anchor* nil]
+    (when (#{:Pstr_type :Pstr_exception :Pstr_typext :Pstr_recmodule :Pstr_modtype :Pstr_class :Pstr_class_type} (d 0)) (ty/create-scope!))
     (case (d 0)
       :Pstr_value (let [[vbs env'] (tc/type-let env (d 1) (d 2))
                         vars (mapcat #(pm/bound-idents-full (:pat %)) vbs)]
@@ -957,30 +1266,30 @@
       :Pstr_eval [[:Tstr_eval (tc/type-statement env (d 1))] [] env]
       :Pstr_primitive (let [v (d 1) n (:txt (:pval_name v))
                             t (env/make-generic! (binding [ty/*find-type* env/find-decl]
+                                                   (env/check-scheme! env (:pval_type v))
                                                    (env/transl-type env (atom {}) (:pval_type v))))
                             item [:val n (ty/ident-create n) t
-                                  [:prim {:name (or (env/prim-native (:pval_prim v) (:pval_type v) (:pval_attributes v)) (first (:pval_prim v)))
-                                          :arity (env/prim-arity (:pval_type v)) :names (vec (:pval_prim v))}]]]
+                                  [:prim (env/primitive v t)]]]
                         [[:Tstr_primitive] [item] (add-item env item)])
       :Pstr_type (let [[env' out] (env/transl-type-decls env (d 2) #(ty/pident (ty/ident-create %)) (d 1))]
-                   [[:Tstr_type] [[:type out]] env'])
+                   [[:Tstr_type]
+                    [[:type (if anchor
+                              (mapv (fn [[n p d]] (let [d' (env/enrich-decl [:Pdot anchor n] p d)] (when-not (identical? d d') (env/add-decl! p d')) [n p d'])) out)
+                              out)]]
+                    env'])
       :Pstr_exception
-      (let [ec (:ptyexn_constructor (d 1)) n (:txt (:pext_name ec)) k (:pext_kind ec)
-            id (ty/ident-create n)
-            [c rebind] (if (= :Pext_rebind (k 0))
-                         ;; Typedecl.transl_extension_constructor's rebinding: the original's arguments, a new path
-                         (let [orig (or (first (env/lookup env :constrs (:txt (k 1))))
-                                        (type-error (str "Unbound constructor " (str/join "." (env/lid-parts (:txt (k 1)))))))]
-                           [(assoc orig :name n :tag [:Cstr_extension (ty/pident id) (empty? (:args orig))]) (second (:tag orig))])
-                         [(env/exn-constructor env n (k 2) (ty/pident id)) nil])
+      (let [ec (:ptyexn_constructor (d 1)) n (:txt (:pext_name ec)) id (ty/ident-create n)
+            [c rebind] (env/exn-constructor env ec id)
             item [:exn n id c]]
         [[:Tstr_exception id c (if rootpath (str rootpath "." n) n) rebind] [item] (add-item env item)])
-      :Pstr_typext (let [cs (env/type-extension-constructors env (d 1) ty/ident-create)
+      :Pstr_typext (let [cs (env/type-extension-constructors env (d 1) ty/ident-create true)
                          its (vec (map-indexed (fn [i [n id c]] [:exn n id (assoc c :ext-first (zero? i))]) cs))]
                      [[:Tstr_typext (mapv (fn [[n id c rebind]] [id (if rootpath (str rootpath "." n) n) rebind]) cs)]
                       its (reduce add-item env its)])
-      :Pstr_module (let [mb (d 1) n (:txt (:pmb_name mb))
-                         tm (type-module env (:pmb_expr mb) true (when n (sub-root rootpath n)))
+      :Pstr_module (let [mb (d 1) n (:txt (:pmb_name mb)) outer @ty/current-level _ (ty/create-scope!)
+                         tm (binding [*anchor* (when (and n anchor) [:Pdot anchor n])] (type-module env (:pmb_expr mb) true (when n (sub-root rootpath n))))
+                         tm (if (and n anchor) (update tm :mty #(env/enrich-mty [:Pdot anchor n] %)) tm)
+                         _ (lower-nongen! outer (:mty tm))
                          id (ty/ident-create (or n "_"))
                          absent (when (= :Mty_alias ((:mty tm) 0)) :absent)
                          item [:module n id (:mty tm) absent]]
@@ -994,19 +1303,18 @@
             decls (mapv (fn [mb id mty] (let [me (:pmod_desc (:pmb_expr mb))]
                                           [(:txt (:pmb_name mb)) id mty (me 1) (:pmod_loc (me 1))]))
                         bs ids mtys)
-            tbs (mapv (fn [[n id mty sme loc]]
-                        (let [tm (type-module env1 sme false (when n (sub-root rootpath n)))]
-                          [id {:desc [:Tmod_constraint tm mty (include-mty env1 (:mty tm) mty)] :mty mty} loc]))
-                      decls)]
-        [[:Tstr_recmodule tbs]
-         (vec (keep-indexed (fn [i [n id mty]] (when n [:module n id mty nil (if (zero? i) :rec-first :rec-next)])) decls))
-         env1])
+            tms (mapv (fn [[n id _ sme _]] (binding [*anchor* (when n [:Pident id])] (type-module env1 sme false (when n (sub-root rootpath n))))) decls)
+            coercions (check-recmodule-inclusion env1 ids mtys
+                                                 (mapv (fn [tm [n id]] (if (and n anchor) (env/enrich-mty [:Pdot anchor n] (:mty tm)) (:mty tm))) tms decls))
+            tbs (mapv (fn [tm cc [_ id mty _ loc]] [id {:desc [:Tmod_constraint tm mty cc] :mty mty} loc]) tms coercions decls)]
+        (let [its (vec (keep-indexed (fn [i [n id mty]] (when n [:module n id mty nil (if (zero? i) :rec-first :rec-next)])) decls))]
+          [[:Tstr_recmodule tbs] its (reduce add-item env1 its)]))
       :Pstr_modtype (let [mtd (d 1) n (:txt (:pmtd_name mtd))
                           item [:modtype n (ty/ident-create n) (some->> (:pmtd_type mtd) (transl-modtype env))]]
                       [[:Tstr_modtype] [item] (add-item env item)])
       :Pstr_open (let [od (d 1) me (:popen_expr od)]
                    (if (= :Pmod_ident ((:pmod_desc me) 0))
-                     (let [e (env/lookup-module env (:txt ((:pmod_desc me) 1)))]
+                     (let [e (env/lookup-structure env (:txt ((:pmod_desc me) 1)))]
                        [[:Tstr_open] [] (env/open-components env (env/entry-components e))])
                      ;; Typemod.type_open_decl_aux of a module expression: typed (strengthened), its signature entered
                      ;; with fresh identifiers (Env.enter_signature) and hidden (Signature_names: From_open), so the items
@@ -1014,11 +1322,15 @@
                      (let [tm (type-module env me false nil)
                            mty (env/scrape (:mty tm))
                            _ (when-not (= :Mty_signature (mty 0)) (type-error "This module is not a structure; it is a functor"))
+                           _ (ty/create-scope!)
                            its (env/rename-items (mty 1))]
+                       (when *opened*
+                         (swap! *opened* into (for [item its :when (= :type (item 0)) [n p d] (item 1) :when (and (nil? (:manifest d)) (not (ty/row-name? n)))] [p n])))
                        [[:Tstr_open tm (runtime-ids its)] [] (reduce add-item env its)])))
       :Pstr_include (let [tm (type-module env (:pincl_mod (d 1)) false nil)
                           mty (env/scrape (:mty tm))
                           _ (when-not (= :Mty_signature (mty 0)) (type-error "include of a functor"))
+                          _ (ty/create-scope!)
                           its (env/rename-items (mty 1))]
                       [[:Tstr_include tm (runtime-ids its)] its (reduce add-item env its)])
       :Pstr_attribute [nil [] env]
@@ -1028,19 +1340,20 @@
       :Pstr_class_type (let [[infos env'] (*class-type-declarations* env (d 1))
                              items (vec (map-indexed (fn [i c] [:class-type (:name c) (:ty-id c) (:decl c) (:obj-id c) nil (if (pos? i) :next :first)]) infos))]
                          [[:Tstr_class_type] items env'])
-      (type-error (str "structure item " (d 0) " outside the slice")))))
+      (type-error (str "structure item " (d 0) " outside the slice"))))))
 
 (defn type-structure
   "[items sig env]: the typed items and the signature's items in order (shadowed ones kept: the caller simplifies)"
   [env sitems rootpath]
-  (loop [sitems sitems env env items [] sig [] names {}]
+  (binding [*opened* (atom {})]
+  (loop [sitems sitems env env items [] sig [] names {} scopes (count @ty/scope-windows)]
     (if (empty? sitems)
-      [items sig env]
+      (do (ty/close-scopes! scopes) (check-shadowed! (drop-shadowed sig) @*opened*) [items sig env])
       (let [_ (when (System/getenv "TYPER_TRACE")
                 (binding [*out* *err*] (println "item" (some-> (:pstr_loc (first sitems)) first str))))
             [ti its env'] (type-struct-item env (first sitems) rootpath)]
         (recur (rest sitems) env' (if ti (conj items ti) items) (into sig its)
-               (check-names names its (= :Pstr_include ((:pstr_desc (first sitems)) 0)) ["class" "class type" "type"]))))))
+               (check-names names its (= :Pstr_include ((:pstr_desc (first sitems)) 0)) ["class" "class type" "type"]) scopes))))))
 
 (defn- unit-root
   "The root path's name of a unit (Out_type.rewrite_double_underscore_paths: Stdlib__List is Stdlib.List; queue 547, any A__b is A.B
@@ -1085,13 +1398,33 @@
   "[items sig env full-sig] of a compilation unit: its signature simplified (the toplevel's shadowed names dropped)
   and whole"
   [env sitems uname]
-  (binding [tc/*type-struct-item* (fn [env sitem] (let [[ti _ env'] (type-struct-item env sitem nil)] [ti env']))
+  (binding [tc/*type-struct-item* (fn [env sitem] (let [[ti _ env'] (binding [*funct-body* false] (type-struct-item env sitem nil))] [ti env']))
             tc/*type-package* (fn [env smod t]
-                                (let [m (type-module env smod false nil)
-                                      mty (env/modtype-of-package t)
+                                ;; Typemod.type_package: the package's constraints are the module's own types
+                                (let [m (binding [*funct-body* false] (type-module env smod false nil))
+                                      [_ p cs] (ty/desc t)
+                                      items (when (seq cs) (let [s (env/scrape (:mty m))] (when (= :Mty_signature (s 0)) (s 1))))
+                                      mpath (when (= :Tmod_ident ((:desc m) 0)) ((:desc m) 1))
+                                      find-path (fn [names]
+                                                  (if mpath
+                                                    (reduce (fn [q n] [:Pdot q n]) mpath names)
+                                                    (let [n (first names)]
+                                                      (reduce (fn [q n] [:Pdot q n])
+                                                              (some (fn [item] (case (item 0)
+                                                                                 :type (when-not (next names) (some (fn [[tn tp _]] (when (= tn n) tp)) (item 1)))
+                                                                                 :module (when (and (next names) (= n (item 1))) [:Pident (item 2)])
+                                                                                 nil))
+                                                                    (reverse items))
+                                                              (rest names)))))
+                                      _ (when items (bind-modules! items) (env/register-items! items))
+                                      cs' (vec (keep (fn [[names _]]
+                                                       (let [q (find-path names) d (when q (env/find-decl q))]
+                                                         (when (and d (empty? (:params d))) [names (ty/newgenty [:Tconstr q []])])))
+                                                     cs))
+                                      mty (env/modtype-of-package (ty/newty [:Tpackage p cs']))
                                       cc (include-mty env (:mty m) mty)]
                                   (expand-escaping! (:mty m))
-                                  {:desc [:Tmod_constraint m mty cc] :mty mty}))]
+                                  {:desc [:Tmod_constraint m mty cc] :mty mty :constraints cs'}))]
     (let [[items sig env'] (type-structure env sitems (unit-root uname))]
       [items (drop-shadowed sig) env' sig])))
 

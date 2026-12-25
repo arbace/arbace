@@ -8,7 +8,8 @@
 #   discarded (the negative control) and the next place's taken; only tampered places: refused, nothing cached; the mirror's
 #   orphan branch (ARBACE_SEED_MIRROR) serves an empty cache; ARBACE_SEED_GO's file is taken into the cache;
 #   --kept accepts a stage 0 of the pins with no archive anywhere (a kept stage 0 never downloads);
-#   --published passes when the mirror holds it and a URL answers, fails when the mirror lacks it;
+#   --published passes when the mirror holds it and a URL serves its bytes, fails when the mirror lacks it, when no URL answers and
+#   when one serves other bytes (seed-audit-1223: it asked only whether the URL answers);
 #   --publish-commands prints the release and the mirror's commands, runs none; --make refuses the tree's old path.
 # Usage: test/gate/seed-fetch-test.bash
 set -uo pipefail
@@ -80,6 +81,7 @@ rm -rf "$T/cache"; urls "file://$T/none/seed-$id/x"
 h=$(root=$P bash -c ". '$P/bin/lib/seed-go.bash'; seed_go_host_arch")
 mkdir -p "$T/s0/$h"; printf '#!/bin/sh\n' > "$T/s0/$h/arbace"; chmod +x "$T/s0/$h/arbace"; echo "$sha" > "$T/s0/seed.sha256"
 (root=$P bash -c ". '$P/bin/lib/seed-go.bash'; seed_go_pins '$P/seed/arbace-seed-go.tar.xz.sha256' $h") > "$T/s0/pins"
+root=$P bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$1" "$(cat "$1/pins")" "$2"' d "$T/s0" "$h/arbace"
 ARBACE_SEED_OFFLINE=1 seed --kept "$T/s0" && ok "--kept with no archive anywhere (a kept stage 0 never downloads)" || bad "--kept: $(cat "$T/out")"
 ARBACE_SEED_OFFLINE=1 seed --build -o "$T/s0" --arch "$h" --no-aot && grep -q 'stage 0 kept' "$T/out" && ok "--build keeps a stage 0 of its pins with no archive" || bad "--build kept: $(cat "$T/out")"
 # --published: the mirror holds it and a URL answers; the mirror lacking it fails
@@ -88,6 +90,10 @@ mirror=$T/mirror.git seed --published && grep -q 'can be fetched' "$T/out" && ok
 mirror=$T/empty.git seed --published && bad "--published passed with the mirror lacking it" || ok "--published fails when the mirror lacks it"
 urls "mirror mac seeds arbace-seed-go/$sha.tar.xz" "file://$T/none/seed-$id/arbace-seed-go.tar.xz"
 mirror=$T/mirror.git seed --published && bad "--published passed with no URL answering" || ok "--published fails when no URL answers"
+urls "mirror mac seeds arbace-seed-go/$sha.tar.xz" "$badu"
+mirror=$T/mirror.git seed --published && bad "--published passed with a URL that serves other bytes" || { grep -q 'NOT the pinned bytes' "$T/out" && ok "--published fails when a URL serves other bytes" || bad "for another reason: $(cat "$T/out")"; }
+urls "mirror mac seeds arbace-seed-go/$sha.tar.xz" "$badu" "$good"
+mirror=$T/mirror.git seed --published && bad "--published passed with one URL of two serving other bytes" || ok "--published fails when one URL of two serves other bytes"
 # --publish-commands: printed, none run (no gh here is fine)
 urls "mirror mac seeds arbace-seed-go/$sha.tar.xz" "https://github.com/arbace/arbace/releases/download/seed-$id/arbace-seed-go.tar.xz"
 mkdir -p "$T/cache"; cp "$T/seed.tar.xz" "$T/cache/$sha.tar.xz"

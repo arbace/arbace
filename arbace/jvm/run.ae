@@ -6,7 +6,7 @@
 ;; A class path of directories and jars, the application class loader's (jrt's, go/arbace/jrt/classpath.ae: each entry
 ;; appended as the JVM's launcher's -cp, java.class.path set; the user's ruling of 2026-12-11), so that the system class
 ;; loader is the loader that defines the program's classes, as `java -cp` has it: the main class loaded through it and
-;; initialized, its public static main(String[]) called by reflection. The frozen jar's corpus (--child-first, --init) keeps a
+;; initialized, its main method, as the launcher finds it (main-method), called by reflection. The frozen jar's corpus (--child-first, --init) keeps a
 ;; Loader of its own (a ClassLoader whose findClass reads NAME.class, or a jar's entry, and defines it), its parent the system
 ;; class loader. jtreg's main action's rules, as test/java/run.ae gives them to the Java forms' run (the own verdict,
 ;; doc/classes/JAVA-CONFORMANCE-SURVEY.md, "As built: JCV1"): an uncaught exception printed as the JVM's launcher prints it,
@@ -154,9 +154,75 @@
           (identical? g top) true
           :else (recur (.getParent g)))))
 
+(defn main-method
+  "Class c's main method as the java launcher finds it, [M CALLED] (JLS 12.1.4). M, by which the launcher judges the class
+  (jdk26u's jdk.internal.misc.MethodFinder): main(String[]), else main(), the class's own, its superclass's or an interface's default,
+  void and not private, static or not. CALLED, the nearest of M's name and parameters whatever its access (java.c's JNI lookup).
+  nil when there is none."
+  [^Class c]
+  (let [find (fn find [^Class x ps public? static?]
+               (when x
+                 (or (some (fn [^java.lang.reflect.Method m]
+                             (when (and (= "main" (.getName m)) (= ps (vec (.getParameterTypes m)))
+                                        (or static? (not (java.lang.reflect.Modifier/isStatic (.getModifiers m))))
+                                        (or (not public?) (java.lang.reflect.Modifier/isPublic (.getModifiers m))))
+                               m))
+                           (.getDeclaredMethods x))
+                     (find (.getSuperclass x) ps public? static?)
+                     (some #(find % ps public? false) (.getInterfaces x)))))
+        ok (fn [^java.lang.reflect.Method m]
+             (when (and m (= Void/TYPE (.getReturnType m)) (not (java.lang.reflect.Modifier/isPrivate (.getModifiers m)))) m))
+        strings [(class (into-array String []))]]
+    (if-let [m (ok (or (find c strings true true) (find c strings false true)))]
+      [m (find c strings false true)]
+      (when-let [m (ok (find c [] false true))] [m m]))))
+
+(defn launch-error
+  "What the java launcher prints, its status 1, instead of launching class c, m its main method (main-method's M or nil): jdk26u's
+  LauncherHelper.validateMainMethod, with the texts of its launcher.properties (cls.error2, 8, 7 and 6), before c is initialized; nil when it launches c."
+  [^Class c ^java.lang.reflect.Method m]
+  (let [in (when m (.getName (.getDeclaringClass m)))
+        lines (fn [& ls] (apply str (interpose "\n" ls)))]
+    (cond
+      (nil? m) (lines (str "Error: Main method not found in class " (.getName c) ", please define the main method as:")
+                      "   public static void main(String[] args)"
+                      "or a JavaFX application class must extend javafx.application.Application")
+      (java.lang.reflect.Modifier/isStatic (.getModifiers m)) nil
+      (java.lang.reflect.Modifier/isAbstract (.getModifiers c))
+      (lines (str "Error: abstract class " in " can not be instantiated") "please use a concrete class")
+      (and (.isMemberClass c) (not (java.lang.reflect.Modifier/isStatic (.getModifiers c))))
+      (lines (str "Error: non-static inner class " in " constructor can not be invoked ")
+             "make inner class static or move inner class out to separate source file")
+      (try (java.lang.reflect.Modifier/isPrivate (.getModifiers (.getDeclaredConstructor c (into-array Class []))))
+           (catch Throwable _ true))
+      (lines (str "Error: no non-private zero argument constructor found in class " in)
+             "remove private from existing constructor or define as:"
+             (str "   public " in "()")))))
+
+(defn call-main!
+  "Calls class c's main method, [m called] main-method's, with args, as java.c does: an instance one of an object that c's no-argument
+  constructor makes; then JNI's NoSuchMethodError when the method to call is not static as m is, or the other way. What the program
+  throws comes out as it is."
+  [^Class c [^java.lang.reflect.Method m ^java.lang.reflect.Method called] args]
+  (let [static? #(java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Method %))
+        strings? (= 1 (.getParameterCount m))]
+    (try
+      ;; JNI's lookup initializes c, also when the static main it finds is a superclass's
+      (Class/forName (.getName c) true (.getClassLoader c))
+      ;; JNI asks for no access: a constructor that is not public (a private one was refused, launch-error), a main that is not
+      (let [o (when-not (static? m)
+                (.newInstance (doto (.getDeclaredConstructor c (into-array Class [])) (.setAccessible true)) (object-array 0)))]
+        (when-not (= (static? m) (static? called))
+          (throw (doto (NoSuchMethodError. (str (when (static? m) "static ") "L" (.replace (.getName c) "." "/") ";.main"
+                                                (if strings? "([Ljava/lang/String;)V" "()V")))
+                   (.setStackTrace (make-array StackTraceElement 0)))))
+        (.setAccessible called true)
+        (.invoke called o (object-array (when strings? [(into-array String args)]))))
+      (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e))))))
+
 (defn run-main
-  "Loads class main through loader l, initializes it and calls its main(String[]) with args, under jtreg's rules; exits the
-  process with the run's status."
+  "Loads class main through loader l, initializes it and calls its main method (main-method; an instance one of an object that the
+  class's no-argument constructor makes) with args, under jtreg's rules; exits the process with the run's status."
   [^ClassLoader l ^String main args]
   (let [group (.getThreadGroup (Thread/currentThread))
         died (fn [^Throwable e]
@@ -166,15 +232,19 @@
                (.flush System/err)
                (System/exit 1))
         ;; the main class loaded and linked (the loader's verification, JVMS 5.4.1: Bytecode/link, as Klass.init would run it),
-        ;; its main method found, not yet initialized: a failure here is the class's load failure, status 126
-        m (try
+        ;; its main method found, not yet initialized: a failure here is the class's load failure, status 126; a class that the
+        ;; launcher refuses, its text and status 1
+        [c m]
+          (try
             (let [c (Class/forName main false l)
                   bc (arbace.lang.Bytecode/ofClass c)
                   _ (when (some? bc) (arbace.lang.Bytecode/link bc))
-                  m (.getMethod c "main" (into-array Class [(class (into-array String []))]))]
-              (when-not (java.lang.reflect.Modifier/isStatic (.getModifiers m))
-                (throw (NoSuchMethodException. (str main ".main(String[]) is not static"))))
-              m)
+                  m (main-method c)]
+              (when-let [e (launch-error c (first m))]
+                (.println System/err ^String e)
+                (.flush System/err)
+                (System/exit 1))
+              [c m])
             (catch Throwable e
               (let [c (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e))))]
                 (.println System/err (str "jvmi: load-failed: " main ": " (one-line (str (.getName (class c)) (when-let [s (.getMessage ^Throwable c)] (str ": " s))))))
@@ -199,9 +269,7 @@
              (.printStackTrace ^Throwable e)
              (.flush System/err))))))
     (try
-      (.setAccessible ^java.lang.reflect.Method m true)
-      (.invoke ^java.lang.reflect.Method m nil (object-array [(into-array String args)]))
-      (catch java.lang.reflect.InvocationTargetException e (died (.getCause e)))
+      (call-main! c m args)
       (catch Throwable e (died e)))
     (.flush System/out)
     (when-let [[tn ^Throwable e] @uncaught]

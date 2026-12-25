@@ -1,0 +1,219 @@
+;; Ported from OCaml 5.5.0 (the release tarball, SHA-256 fcc6ae665d1ec51d52510eaac7834a86a9806bf5a258bb7cca78733fccf015ba):
+;; typing/includecore.ml (the inclusion of type declarations and extension constructors), for what doc/ocaml/TYPER.md's section 36 names, whose
+;; notices follow (LICENSE.md, "The OCaml Core System"):
+;;
+;;                                 OCaml
+;;
+;;             Xavier Leroy, projet Cristal, INRIA Rocquencourt
+;;
+;;   Copyright 1996 Institut National de Recherche en Informatique et
+;;     en Automatique.
+;;
+;;   All rights reserved.  This file is distributed under the terms of
+;;   the GNU Lesser General Public License version 2.1, with the
+;;   special exception on linking described in the file LICENSE.
+
+(ns arbace.repr.ocaml.typer.includecore
+  "Includecore (doc/ocaml/TYPER.md, section 36): whether a structure's type declaration, extension constructor or primitive serves its
+  signature's; each function answers nil or, as text, why not. A declaration is env's {:params :kind :manifest :private ...}"
+  (:require [arbace.repr.ocaml.typer.types :as ty]
+            [arbace.repr.ocaml.typer.variance :as var]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* false)
+
+(defn- not-equal [t1 t2]
+  (let [[a b] (ty/types-text [t1 t2])] (str "The type " a " is not equal to the type " b)))
+
+(defn- labels-mismatch
+  "Record_diffing.compare: the first label that differs. Each label's type is compared with the earlier ones' and the parameters
+  (an inline record's existentials; PR#7378)"
+  [ps1 ps2 ls1 ls2]
+  (loop [ps1 ps1 ps2 ps2 ls1 ls1 ls2 ls2]
+    (let [[l1] ls1 [l2] ls2]
+      (cond
+        (and (nil? l1) (nil? l2)) nil
+        (nil? l2) (str "An extra field, " (:name l1) ", is provided in the first declaration.")
+        (nil? l1) (str "A field, " (:name l2) ", is missing in the first declaration.")
+        (not= (:name l1) (:name l2)) (str "Fields have different names, " (:name l1) " and " (:name l2) ".")
+        (not= (boolean (:mut l1)) (boolean (:mut l2)))
+        (str "Fields do not match: " (:name l1) ". The " (if (:mut l1) "first" "second") " is mutable and the " (if (:mut l1) "second" "first") " is not.")
+        (not= (boolean (:atomic l1)) (boolean (:atomic l2)))
+        (str "Fields do not match: " (:name l1) ". The " (if (:atomic l1) "first" "second") " is atomic and the " (if (:atomic l1) "second" "first") " is not.")
+        (not (ty/equal? true (conj ps1 (:type l1)) (conj ps2 (:type l2))))
+        (str "Fields do not match: " (:name l1) ". " (not-equal (:type l1) (:type l2)))
+        :else (recur (conj ps1 (:type l1)) (conj ps2 (:type l2)) (rest ls1) (rest ls2))))))
+
+(defn- arguments-mismatch
+  "Variant_diffing.compare_constructor_arguments"
+  [ps1 ps2 c1 c2]
+  (cond
+    (and (:inlined c1) (:inlined c2)) (labels-mismatch ps1 ps2 (:inlined c1) (:inlined c2))
+    (or (:inlined c1) (:inlined c2)) (str "The " (if (:inlined c1) "first" "second") " uses inline records and the " (if (:inlined c1) "second" "first") " doesn't.")
+    (not= (count (:args c1)) (count (:args c2))) "They have different arities."
+    ;; all the arguments at once (PR#7378)
+    (not (ty/equal? true (into ps1 (:args c1)) (into ps2 (:args c2))))
+    (or (some (fn [[a b]] (when-not (ty/equal? true (conj ps1 a) (conj ps2 b)) (not-equal a b))) (map vector (:args c1) (:args c2)))
+        (not-equal (ty/newty [:Ttuple (mapv #(vector nil %) (:args c1))]) (ty/newty [:Ttuple (mapv #(vector nil %) (:args c2))])))))
+
+(defn constructors-mismatch
+  "Variant_diffing.compare_constructors: two constructors (or extension constructors) of one name"
+  [ps1 ps2 c1 c2]
+  (let [r1 (:res c1) r2 (:res c2)]
+    (cond
+      (and r1 r2) (if (ty/equal? true [r1] [r2]) (arguments-mismatch [r1] [r2] c1 c2) (not-equal r1 r2))
+      (or r1 r2) (str "The " (if r1 "first" "second") " has explicit return type and the " (if r1 "second" "first") " doesn't.")
+      :else (arguments-mismatch ps1 ps2 c1 c2))))
+
+(defn- unboxed-mismatch [u1 u2]
+  (when-not (= (boolean u1) (boolean u2))
+    (str "Their internal representations differ: the " (if u1 "first" "second") " declaration uses unboxed representation.")))
+
+(defn- variants-mismatch
+  "Variant_diffing.compare_with_representation"
+  [ps1 ps2 cs1 cs2 u1 u2]
+  (or (loop [cs1 cs1 cs2 cs2]
+        (let [[c1] cs1 [c2] cs2]
+          (cond
+            (and (nil? c1) (nil? c2)) nil
+            (nil? c2) (str "An extra constructor, " (:name c1) ", is provided in the first declaration.")
+            (nil? c1) (str "A constructor, " (:name c2) ", is missing in the first declaration.")
+            (not= (:name c1) (:name c2)) (str "Constructors have different names, " (:name c1) " and " (:name c2) ".")
+            :else (if-let [why (constructors-mismatch ps1 ps2 c1 c2)]
+                    (str "Constructors do not match: " (:name c1) ". " why)
+                    (recur (rest cs1) (rest cs2))))))
+      (unboxed-mismatch u1 u2)))
+
+(defn- absrow?
+  "Includecore.is_absrow: the specification's row `t#row`, which the inclusion names by the implementation's t itself"
+  [t]
+  (let [d (ty/desc t)]
+    (and (= :Tconstr (d 0)) (= :Pident ((d 1) 0)) (contains? #{:Tobject :Tvariant} ((ty/desc (ty/expand-head t)) 0)))))
+
+(defn- private-variant
+  "Includecore.private_variant"
+  [row1 ps1 row2 ps2]
+  (let [[r1 r2 pairs] (ty/merge-row-fields (ty/row-fields row1) (ty/row-fields row2)) c1 (ty/row-closed row1) c2 (ty/row-closed row2)
+        present? (fn [[_ f]] (= :Rpresent ((ty/field-view f) 0)))
+        missing (fn [ord s] (str "The " ord " declaration has no tag `" s))
+        differ (fn [s] (str "Types for tag `" s " are incompatible"))]
+    (cond
+      (and c2 (not c1)) "The second is closed and the first is not."
+      (and c2 (seq (ty/filter-row-fields false r1))) (missing "second" (ffirst (ty/filter-row-fields false r1)))
+      (some present? r2) (missing "first" (ffirst (filter present? r2)))
+      :else
+      (loop [tl1 ps1 tl2 ps2 pairs pairs]
+        (if (empty? pairs)
+          (when-not (ty/equal? true tl1 tl2) "The types of their tags are not equal.")
+          (let [[[s f1 f2] & more] pairs [k1 a1 ts1] (ty/field-view f1) [k2 a2 ts2] (ty/field-view f2)]
+            (case [k1 k2]
+              [:Rpresent :Rpresent] (cond (and a1 a2) (recur (conj tl1 a1) (conj tl2 a2) more)
+                                          (or a1 a2) (differ s)
+                                          :else (recur tl1 tl2 more))
+              [:Rpresent :Reither] (cond (and a1 (not a2) (= 1 (count ts2))) (recur (conj tl1 a1) (conj tl2 (first ts2)) more)
+                                         (and (nil? a1) a2 (empty? ts2)) (recur tl1 tl2 more)
+                                         :else (differ s))
+              [:Reither :Reither] (if (and (= (boolean a1) (boolean a2)) (= (count ts1) (count ts2)))
+                                    (recur (into tl1 ts1) (into tl2 ts2) more)
+                                    (differ s))
+              ([:Rpresent :Rabsent] [:Reither :Rabsent]) (missing "second" s)
+              [:Reither :Rpresent] (str "The tag `" s " is present in the second declaration, but might not be in the first")
+              [:Rabsent :Rpresent] (missing "first" s)
+              (recur tl1 tl2 more))))))))
+
+(defn- private-object
+  "Includecore.private_object"
+  [fi1 ps1 fi2 ps2]
+  (let [[pairs _ miss2] (ty/associate-fields (first (ty/flatten-fields fi1)) (first (ty/flatten-fields fi2)))]
+    (cond (seq miss2) (str "The implementation is missing the method " (ffirst miss2))
+          (not (ty/equal? true (into ps1 (map #(nth % 2) pairs)) (into ps2 (map #(nth % 4) pairs)))) "The types of their methods are not equal.")))
+
+(defn- manifest-mismatch
+  "Includecore.type_manifest"
+  [t1 ps1 t2 ps2 private-abstract2?]
+  (let [t1' (ty/expand-head t1) t2' (ty/expand-head t2) d1 (ty/desc t1') d2 (ty/desc t2')
+        row2 (case (d2 0) :Tvariant (ty/row-more (d2 1)) :Tobject (second (ty/flatten-fields (d2 1))) nil)
+        wrap (fn [why] (when why (str (not-equal t1 t2) ". " why)))]
+    (cond
+      (and (= :Tvariant (d1 0) (d2 0)) (absrow? row2)) (wrap (private-variant (d1 1) ps1 (d2 1) ps2))
+      (and (= :Tobject (d1 0) (d2 0)) (absrow? row2)) (wrap (private-object (d1 1) ps1 (d2 1) ps2))
+      (if (and private-abstract2? (not (and row2 (absrow? row2))))
+        (ty/equal-private? ps1 t1 ps2 t2)
+        (ty/equal? true (conj ps1 t1) (conj ps2 t2))) nil
+      :else (not-equal t1 t2))))
+
+(defn- privacy-mismatch
+  "Includecore.privacy_mismatch"
+  [d1 d2]
+  (when (and (:private d1) (not (:private d2)))
+    (let [k ((:kind d1) 0)]
+      (when (= k ((:kind d2) 0))
+        (case k
+          :record "A private record constructor would be revealed."
+          :variant "Private variant constructor(s) would be revealed."
+          :open "A private extensible variant would be revealed."
+          :abstract (when (and (:manifest d2) (:manifest d1))
+                      (let [t (ty/expand-head (:manifest d1))]
+                        (if (and (#{:Tvariant :Tobject} ((ty/desc t) 0)) (ty/has-constr-row? t))
+                          "A private row type would be revealed."
+                          "A private type abbreviation would be revealed.")))
+          nil)))))
+
+(def ^:private kind-text {:abstract "abstract" :variant "a variant type" :record "a record type" :open "an extensible variant type" :external "an external type"})
+
+(defn- constraint-mismatch [ps1 ps2]
+  (when-not (ty/equal? true ps1 ps2)
+    (str "Their parameters differ: "
+         (or (some (fn [[a b]] (when-not (ty/equal? true [a] [b]) (not-equal a b))) (map vector ps1 ps2)) "their constraints are not the same."))))
+
+(defn- variance-mismatch
+  "Includecore.type_declarations' comparison of the internal and exported variances"
+  [d1 d2]
+  (let [abstr (and (= :abstract ((:kind d2) 0)) (nil? (:manifest d2)))
+        abstr' (or abstr (:private d2))]
+    (when (or abstr' (:private d1) (= :open ((:kind d1) 0)))
+      (let [opn (and (= :open ((:kind d2) 0)) (nil? (:manifest d2)))
+            imp (fn [a b] (or (not a) b))]
+        (when-not (every? (fn [[t v1 v2]]
+                            (let [[co1 cn1] (var/upper v1) [co2 cn2] (var/upper v2) [p1 n1 j1] (var/lower v1) [p2 n2 j2] (var/lower v2)]
+                              (and (cond abstr' (and (imp co1 co2) (imp cn1 cn2))
+                                         (or opn (not (ty/tvar? t))) (and (= co1 co2) (= cn1 cn2))
+                                         :else true)
+                                   (imp abstr (and (imp p2 p1) (imp n2 n1) (imp j2 j1))))))
+                          (map vector (:params d2) (var/of-decl d1) (var/of-decl d2)))
+          "Their variances do not agree.")))))
+
+(defn type-declarations
+  "Includecore.type_declarations: why the declaration d1, of path p1, does not serve d2; nil when it does"
+  [d1 p1 d2]
+  (let [ps1 (vec (:params d1)) ps2 (vec (:params d2)) m1 (:manifest d1) m2 (:manifest d2) k1 ((:kind d1) 0) k2 ((:kind d2) 0)
+        abstract2? (= :abstract k2)]
+    (or (when-not (= (count ps1) (count ps2)) "They have different arities.")
+        (privacy-mismatch d1 d2)
+        (cond
+          (nil? m2) (constraint-mismatch ps1 ps2)
+          m1 (manifest-mismatch m1 ps1 m2 ps2 (and (:private d2) abstract2?))
+          :else (or (constraint-mismatch ps1 ps2)
+                    (let [t1 (ty/newgenty [:Tconstr p1 ps2])] (when-not (ty/equal? false [t1] [m2]) (not-equal t1 m2)))))
+        (cond
+          abstract2? nil
+          (= :variant k1 k2) (variants-mismatch ps1 ps2 ((:kind d1) 1) ((:kind d2) 1) (:unboxed d1) (:unboxed d2))
+          (= :record k1 k2) (or (labels-mismatch ps1 ps2 ((:kind d1) 1) ((:kind d2) 1))
+                                (unboxed-mismatch (:unboxed d1) (:unboxed d2))
+                                (let [[f1 f2] (map #(or (= :float ((:kind %) 2)) (boolean (:float-record %))) [d1 d2])]
+                                  (when-not (= f1 f2)
+                                    (str "Their internal representations differ: the " (if f1 "first" "second") " declaration uses unboxed float representation."))))
+          (= :open k1 k2) nil
+          (and (= :external k1 k2) (= ((:kind d1) 1) ((:kind d2) 1))) nil
+          :else (str "The first is " (kind-text k1) ", but the second is " (kind-text k2) "."))
+        (when (and abstract2? (nil? m2) (< (ty/declared-immediacy d1) (ty/attr-immediacy (:immediate-attr d2)))) "The first is not an immediate type.")
+        (variance-mismatch d1 d2))))
+
+(defn extension-constructors
+  "Includecore.extension_constructors: two extension constructors (exceptions too), each of the type {:path :params}, exn's by default"
+  [c1 c2]
+  (let [head (fn [c] (let [{:keys [path params]} (or (:typext c) {:path (:res-path c) :params []})] (cons (ty/newgenty [:Tconstr path (vec params)]) params)))
+        h1 (vec (head c1)) h2 (vec (head c2))]
+    (or (when-not (ty/equal? true h1 h2) (not-equal (first h1) (first h2)))
+        (constructors-mismatch (subvec h1 1) (subvec h2 1) c1 c2)
+        (when (and (:private c1) (not (:private c2))) "Private extension constructor(s) would be revealed."))))

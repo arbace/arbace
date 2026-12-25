@@ -1106,35 +1106,71 @@ other words than `ocamlc`'s first type. (In `cycle_constructor` `ocamlc` goes on
 
 Named limits:
 
-- **unsound, a wrong program typed without a word that could crash compiled; open:**
-  - the inclusion of type declarations (Includecore.type_declarations) is not checked: `module M : sig type t = int val x : t end = struct type
-    t = string let x = "s" end`, and any difference of fields, constructors or parameters; nor is a declaration that re-exports another held to it (`type d = { x : int }
-    type e = d = { x : string }`, then a `d` taken as an `e`; `type u = t = B | A` over `A | B`; typing-misc's records.ml, phrases 017, another
-    arity, 020, `mutable` added, 023, `[@@unboxed]` added);
-  - a private row (`type t = private < x : int; .. >`, `private [> `A ]`) is unified through its manifest, where OCaml has an abstract row
-    `t#row`: a method or a tag that the type does not have is taken (`M.v#z`), and `(x : t) = (y : u)` is accepted (abstract_rows.000);
-  - variance: an annotation (`type +'a t = { mutable x : 'a }`, a class's, a signature's) is never checked, and a record or variant without a
-    mutable field is taken covariant whatever its fields' types, so a weak variable is generalized (`type 'a r = { c : 'a list ref }`, `let x = g ()
-    in x.c := [ 1 ]; x.c := [ "s" ]`);
-  - an existential type leaves its match: `type p = P : 'a -> p  let bad p = match p with P x -> x`, also by a `let`, an inline record's field or a
-    record's (its abstract type has no scope: a case is to be typed at a level of its own);
-- wrong programs accepted that were not seen to crash (the phrases of OCaml's typing-misc tests by number, counted from 001): a `'a.` annotation
-  whose variable the definition binds to a closed or a larger row (`let f : 'a. ([> `A ] as 'a) -> [ `A ] = fun x -> x`, error_messages.ml 006 to
-  009: `f `B` is then refused); a universal variable that leaves its scope in a comparison (`< a : 'a; b : 'a. 'a >` against
-  `< a : 'a; b : 'a >`, 003); a function not yet known applied with `?x:` and then with `~x:` (labels.ml 006,
-  007; the Lambda not looked at); a private record or constructor built (`type u = private { u : int }  let v = { u = 3 }`, records.ml 003); a polymorphic parameter taken as a monomorphic one, for its definition and its arguments alike (`let p : ('a. 'a -> 'a) -> int =
-  fun id -> id 3`, `p (fun x -> x + 1)`); a private abbreviation used as its manifest without a coercion (`private int` as an `int`,
-  `type t = private < x : int >  let f (x : t) = x#x`); a method whose whole type is a variable against `'a. 'a` (`(object method m = x end : < m :
-  'a. 'a >)`: the variable is bound to the polytype, and its uses are then refused); two equal polymorphic methods over an abbreviation with a constraint, which OCaml itself calls a known problem
-  (typing-poly/pr9603); a class's parameter that only its class type's own arguments name
-  (`class type ['a] s = object method t : 'a s end  class ['a] l = object (self) method t = (self :> 'a s) end`: OCaml, which unifies the two `s`
-  expanded, finds `'b s` with `'b` unbound);
-- right programs refused: a recursive module that names a class type or a class of its own group (`B.t` in A's class type, `new M.c` in M: "Unbound
-  type constructor"); two class types or rows that expand without end in different steps (`class type ['a] t = object method m : 'a t t end`, coerced;
-  a GADT's match on `(< m : 'a > as 'a)` against `(< m : < m : 'b > > as 'b)`), the typer's limit; from OCaml's typing-poly tests, a class whose
-  self has the type `#c`, `c`'s method polymorphic (`class d = object (_ : #c) method id x = x end`), a function's parameter of a polymorphic type
-  (`fun id -> id 3, id "three"` at `('a. 'a -> 'a) -> int * string`), and a match on a
-  tag its row does not have, which OCaml only warns of;
+- (the wrong programs accepted that were listed here, unsound ones among them, and the right ones refused: section 36, but for a class's
+  parameter that only its class type's own arguments name, `class type ['a] s = object method t : 'a s end  class ['a] l = object (self)
+  method t = (self :> 'a s) end`, which OCaml refuses for an unbound `'b`);
 - pr7284_bad is refused for a warning made an error by an attribute, not by the typer;
 - the printed signature names some types by another of their names than `ocamlc -i`, and prints a type an `include` hid (six rows of
   `classes.tsv`).
+
+## 36. As built: what a type system must refuse (2026-12-24, branch `oi-sound-1224`)
+
+Until here the typer took wrong programs that crash or print a wrong value. OCaml's own tests of types (`testsuite/tests`: typing-misc,
+typing-gadts, typing-modules, typing-poly, typing-signatures, typing-unboxed-types, typing-extensions, typing-modular-explicits and others),
+cut into 1,583 programs with the verdict of `ocamlc` 5.5.0 on each. Before, 431 of the
+1,331 wrong ones were taken or crashed the typer, and 41 of the 251 right ones were refused or crashed; now 22 are taken, one right one
+refused, and two have no end (below).
+
+- **Declarations** (includecore.ae: Includecore, Includemod): a signature's types against the structure's: arity, parameters, manifest,
+  private, kind, constructors, labels, mutability, representation, immediacy; also a re-export (`type u = t = B | A`), exceptions and
+  extensions, module types both ways, functors contravariant, `with` constraints, packed and recursive modules.
+- **Variance** (variance.ae: Typedecl_variance): annotations checked, the rest inferred to a fixpoint, injectivity too; the relaxed value
+  restriction rests on it (`let x = { c = ref [] }` had been generalized).
+- **Existential types and equations** (typecore.ae): a constructor's abstract type may not leave its match; a GADT's row is fixed, so that
+  a function on fewer tags does not take it (pr5948); an abstract type's parameter is no equation unless it is injective.
+- **Polymorphic definitions**: `let f : 'a. 'a -> 'a = fun x -> x + 1`; `'a. 'a -> 'd` whose body gives its argument back (`'d` then named
+  `'a`, and `foo 3` was a string); a variable that names a row, fixed in the definition; a polymorphic parameter that kept no polytype
+  (`poly1 (fun x -> x + 1)`); a universal variable taken for the parameter of a class of its own recursive definition.
+- **Private types and rows**: a private row is an abstract type `t#row`; a private abbreviation, record or constructor is not built.
+- **Modules** (typemod.ae, env.ae): a module's weak variables are lowered out of it; `F(X).t` wants X of F's parameter, and its recursive
+  modules no cycle; two functors of one name nested bind it twice; a generative functor's or an unpacked module's types stay in it;
+  a type shadowed by an `include` or an `open` is not taken for the later one; destructive constraints, deep ones and module types' too.
+- **Attributes**: `[@@unboxed]`, `[@@immediate]`, `[@unboxed]`, `[@untagged]`, `[@@noalloc]`, `[@atomic]` refused where OCaml refuses them.
+
+- **Functions** (oi-sound-2-1224): a function of a GADT's pattern has as many arrows as parameters outside of the equations
+  (`enforce_syntactic_arity`): `let ok (type a) ?opt:((Eq : (a, int -> int) eq) = ..) () : a = function x -> ..`, one function of three
+  parameters, gave `ok () : string`, a closure printed as a string. A function whose type is not known takes its labelled arguments in one
+  order (`Types.commutable`, the arrow's fifth element: `f ~x:0 ~y:0; f ~y:0 ~x:0`).
+- A record of floats through `[@@unboxed]` types is not one of the same type made abstract (OCaml's representations differ, ours do not:
+  `:float-record`); a dependent function's module does not leave its type through `as 'a`; a type recursive through a functor's parameter is
+  expanded once (`type t = [ `A of t X.t ]`, X.t the identity, had no end).
+- Dependent functions (typing-modular-explicits' general, refused before): a coercion between two, or with an arrow from a package
+  (`subtype_functor`, `build_subtype`'s Tfunctor), their packages unified as packages are (`unify_package`), the results where the parameter
+  is a module of the package; its module argument omitted (`f ~y:3`). A variable outside may not become a type of the parameter, nor may an
+  application's result leave the module it is applied to (`r := Some (f (module T) x)`, taken before), nor an equation of a GADT's branch
+  give a type of it to a type outside. A name first given within the arrow (`(module M : T) -> (M.t as 'a)`) is the arrow's own where M.t has
+  no meaning outside, and a later `'a` another variable (`globalize!`).
+- A definition's recursive uses are unified with an instance of it (`update_type`): its own variables are not bound by that, so one that is
+  no parameter's is unbound (`type 'a t = 'a * 'b constraint _ * 'a = 'b t`). A parameter constrained to a type of the definition applied to it
+  is a cycle, below an object or an abbreviation a use that is not regular (`constraint 'a = 'a list t`, `constraint 'a = < m : 'a > t`).
+- `rewrite-items` goes into module types: a local substitution (`type 'a e := 'a t`) or a destructive constraint left its type in a nested
+  `module type L = sig val v : int e end`, a right program refused.
+
+Rows: `test/ocaml/typer-repros/sound.txt` and `sound.tsv`, small programs of our own, wrong ones and right ones beside them, as
+`classes.txt`'s, and `ends.txt`, definitions that had no end here, under a time limit; `run.bash` compares the three.
+
+Named limits; none of these was seen to crash or to print a wrong value:
+
+- **wrong programs taken**, 22 of the 1,331: 21 where a branch's equation makes two types equal and OCaml asks for an annotation
+  (`This instance of a is ambiguous`: the values do have the type given; gadts' ambiguity, test, principality-and-gadts, or_patterns, pr7618,
+  misc's printing, inclusion_errors); pr9603, which OCaml calls a known problem; besides these, a conjunction that no value meets
+  (`type 'a r = [< `X of int & 'a ] as 'a`, `fun x -> x` at `'a. 'a r -> 'a r`);
+- a unit's own weak variables without an interface are not refused (`ocamlc -i` does not either; `ocamlc -c` does);
+- without an end here: a program that `ocamlc -i` itself ends with a stack overflow on (typing-modules' merge_constraint.009), and a right one
+  of many matches (typing-warnings' fragile_matching, over the 40 s given here as it was before);
+- **right programs refused**: an abbreviation that is its own argument without a constructor between (typing-misc's occur_check: a hole of
+  OCaml's by its own comment); a refutation case (`_ -> .`) of an equation between two dependent functions, `(module M : T) -> M.t` and
+  `(module M : T) -> a`, which OCaml finds impossible;
+- printed otherwise than `ocamlc -i`, the verdicts right: the variable of a polytype in a type declaration (`'_`), the `!` of a private row's
+  parameter, and `[> `A ] -> int` for `M.t -> int` of a match on a private row's tag;
+- a record of floats or a constructor marked `[@@unboxed]` is a block all the same: only `Obj.tag` and `Obj.size` see it.

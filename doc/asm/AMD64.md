@@ -388,17 +388,25 @@ oi's are (AXS51 (a)), out of every key (`arbace_crop_paths`): no Arbace build re
   APM's choice), tzcnt lzcnt popcnt; enter with its nesting levels; xlatb; movbe; rdtscp. cpuid answers x86i's model (AXS59): leaf 0 the
   vendor "ArbaceX86iVM" and the highest leaf 1, leaf 1's EDX `0x178bfbff` (AT_HWCAP) and ECX POPCNT and MOVBE, 0x80000001's LZCNT,
   SYSCALL, NX and LM; tzcnt runs as BMI1's though the model claims BMI1 only with its VEX forms (AX5.5).
-- **Signals with handlers** (`signal`): rt_sigaction, rt_sigprocmask and sigaltstack are x86i's own (crt's table and mask kept in step
-  through it, so crt's kill of the process itself reaches x86i's hook: pending, delivered at the next instruction's boundary);
+- **Signals with handlers** (`signal`; the split since emu-signals-1224): the actions, the masks, the queues and the order of delivery are
+  crt's (`Sys.Framed`: crt says which signal goes to its handler, with which siginfo and saved mask), the frames x86i's, made at the
+  call's end, one on the other when several come at once; a wait that a handler interrupts answers EINTR, or is made again after the handler
+  (SA_RESTART: the instruction taken back); while ITIMER_REAL runs, crt is looked at every 4,096 instructions (`tickSteps`). sigaltstack is
+  x86i's own;
   a fault with a handler, or a pending signal, gets the frame Linux builds on x86-64 (the restorer, the ucontext with uc_stack, the
   mcontext's 23 registers with ERR, TRAPNO, OLDMASK and CR2 (the thread's last trap's, CR2 the last page fault's: a later frame shows
   them stale, as Linux's), the fpstate's address, the mask, the siginfo with si_code and si_addr or a kill's sender, the fpstate an
   XSAVE image of the model's size, `XSaveModel`; RFLAGS saved with RF for a fault), below the red zone or on the alternate stack
   (SA_ONSTACK), 16-aligned less 8; RDI, RSI, RDX the signal, siginfo and ucontext, RAX 0, DF and TF cleared, the mask with sa_mask and
-  the signal (SA_NODEFER, SA_RESETHAND); rt_sigreturn restores the registers, the user flags, the mask, MXCSR and XMM, the alternate
+  the signal (SA_NODEFER, SA_RESETHAND), MXCSR 0x1f80 and the vector registers zero; the registers above XMM's 128 bits are in no frame of
+  the model's (its XSTATE_BV is 3) but come back at the return; rt_sigreturn restores the registers, the user flags, the mask, MXCSR and XMM, the alternate
   stack. A fault blocked or with no handler kills the process. The lockstep delivers the native first (single-stepped into the
   handler: its fpstate's address gives the host's XSAVE size, which x86i's frame then takes) and compares the frame byte for byte, the
   fpstate's MXCSR and XMM, the rest of it (the host's XSAVE components) copied.
+  A signal that ends the process is an end both must meet (the control `signal:end`). What the lockstep does not compare: a program whose
+  ITIMER_REAL signal comes while it computes (the native's comes at an instruction of its own) or that reads the time left of a wait: a
+  difference it reports. A wait nothing in the program can end ends it by name, 134 (`wait-forever`), where Linux waits for a signal from
+  outside. External signals to the driver, threads, ITIMER_VIRTUAL and ITIMER_PROF are not x86i's (crt's named refusals).
 - **The synthetic programs** (`test/asm/x86i/gen.ae`, AXS60 (a)): `bin/repr-asm x86i synth DIR [--record]` writes one program a family
   (bit, rotc, shiftd, cond: every setcc and cmovcc over the 32 combinations of CF PF ZF SF OF and after the lazily computed producers,
   misc: enter, xlatb, movbe, bswap, cmpxchg, xadd), seeded, into `.tmp`; their digests in `test/asm/x86i/synth-digests.edn`. x86i-check

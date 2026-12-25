@@ -42,6 +42,14 @@
 #            java.properties format cut, as jrt before the change: must fail); then the comparison's negative control
 #            (each case held to the next case's answer: must fail) and the default locale's (the cases run with the
 #            default locale fr_FR in place of the pinned en_US, the JDK run's: must fail; review-1206). Seconds, about 0.5 GB
+#        bin/jrt bridges
+#            the bridges of the hand-written classes in manifest.edn held to java 26's class files,
+#            test/jrt/bridges-java26.tsv, with its negative controls (test/jrt/bridges.ae, java-bridges-1224), on the
+#            tools' host; seconds
+#        bin/jrt signatures
+#            the Signature attributes of the hand-written classes (classdata.ae's handSignatures) held to java 26's
+#            class files in jdk/platform/java.base.decls, cut to each ClassInfo's :Interfaces, with its negative
+#            control (test/jrt/signatures.ae, java-bridges-1224), on the tools' host; seconds
 #        bin/jrt standins
 #            regenerate go/arbace/jrt/standin_lang.ae, standin_character.ae and
 #            standin_reflect.ae, the stand-ins for JDK classes j2g will translate
@@ -88,7 +96,7 @@
 #            $ARBACE_GOROOT (build and test use it; give it to bin/build-go --overlay for a
 #            program using jrt); prints the overlay's path.
 #            --check also converts $ARBACE_GOROOT's runtime again (bin/repr-go read) and requires
-#            the forms of proc.go and runtime2.go to equal it but for the lines marked "; Arbace"
+#            the forms of panic.go, proc.go and runtime2.go to equal it but for the lines marked "; Arbace"
 # Environment: ARBACE_GOROOT (default /root/tamago-go, go1.27.1), JRT_WORK (default .tmp/jrt-go).
 # build, test, print and overlay run repr/go on Arbace's Go executable (bin/repr-go, bin/lib/repr-go-host.bash:
 # the tools' host); testdata, standins and manifest (but manifest --api) generate data on a JVM Arbace.
@@ -190,6 +198,8 @@ overlay_pkgs="runtime reflect"
 overlay_key() {
   local exe
   exe=${REPR_GO_EXE:-$(. "$root/bin/lib/host.bash" && arbace_host_exe)} || return 1
+  local odd; odd=$(find overlay/go arbace/repr/go ! -type f ! -type d -print -quit)
+  [ -z "$odd" ] || { echo "jrt overlay: $odd is neither a file nor a directory: in no key" >&2; return 1; }
   {
     echo "packages $overlay_pkgs layout gofmt goroot $goroot"
     echo "goroot-version $(sha256sum < "$goroot/VERSION" | cut -c1-64)"
@@ -200,14 +210,26 @@ overlay_key() {
   } | sha256sum | cut -c1-64
 }
 
-# make_overlay: the patched runtime and reflect printed from overlay/go (when missing or when overlay.key
-# differs from overlay_key) and the overlay file naming them; prints the overlay file's path
+# overlay_files DIR: sha256sum's lines of every file of the printed overlay DIR but its key, and what is there that is neither a file
+# nor a directory (a print makes none: such an overlay is printed again)
+overlay_files() {
+  (cd "$1" && { find . ! -type f ! -type d -printf 'odd %p %l\n'; find . -type f ! -name 'overlay.key*' | LC_ALL=C sort | xargs -d '\n' sha256sum; })
+}
+
+# make_overlay: the patched runtime and reflect printed from overlay/go (when missing, when overlay.key's first line
+# differs from overlay_key, or when the files are not those its other lines name: until seed-audit-1223 a printed file
+# edited or cut under its key went into every executable) and the overlay file naming them; prints the overlay file's path
 make_overlay() {
   local dir=$work/overlay
   local json=$dir/overlay.json
   local key
   key=$(overlay_key) || return 1
-  if [ ! -f "$json" ] || [ "$(cat "$dir/overlay.key" 2>/dev/null)" != "$key" ]; then
+  local kept=
+  if [ -f "$json" ] && [ -f "$dir/overlay.key" ] && [ "$(head -1 "$dir/overlay.key")" = "$key" ]; then
+    if [ "$(tail -n +2 "$dir/overlay.key")" = "$(overlay_files "$dir")" ]; then kept=1
+    else echo "== the printed overlay $dir is not what was printed there: printed again" >&2; fi
+  fi
+  if [ -z "$kept" ]; then
     echo "== the patched runtime and reflect (overlay/go/runtime.ae, reflect.ae)" >&2
     rm -rf "$dir"; mkdir -p "$dir"
     local pkg
@@ -229,7 +251,7 @@ make_overlay() {
     } > "$json.new"
     mv "$json.new" "$json"
     # the key last, through a temporary name: an interrupted print is redone
-    echo "$key" > "$dir/overlay.key.new" && mv "$dir/overlay.key.new" "$dir/overlay.key"
+    { echo "$key" && overlay_files "$dir"; } > "$dir/overlay.key.new" && mv "$dir/overlay.key.new" "$dir/overlay.key"
   fi
   echo "$json"
 }
@@ -241,7 +263,7 @@ check_overlay() {
   rm -rf "$out"
   ARBACE_GOROOT=$goroot bin/repr-go read --goos linux --goarch amd64 --out "$out" runtime >&2
   local status=0 f
-  for f in proc runtime2; do
+  for f in panic proc runtime2; do
     grep -v '; Arbace' "overlay/go/runtime/$f.ae" > "$out/$f.unpatched" || true
     if diff "$out/$f.unpatched" "$out/go/runtime/$f.ae" > "$out/$f.diff"; then
       echo "overlay: runtime/$f.ae is the conversion of $goroot/src/runtime/$f.go plus the patch" >&2
@@ -257,7 +279,8 @@ goenv() {
   local arch=$1
   local level
   case $arch in amd64) level=GOAMD64=v1 ;; arm64) level=GOARM64=v8.0 ;; esac
-  echo GOROOT="$goroot" GOENV=off GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off \
+  # (the caller's other GO* variables taken away: bin/lib/seed-go.bash's seed_go_env_clear)
+  echo $(. "$root/bin/lib/seed-go.bash" && seed_go_env_clear) GOROOT="$goroot" GOENV=off GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off \
     CGO_ENABLED=0 GOEXPERIMENT= GOOS=linux GOARCH="$arch" "$level"
 }
 
@@ -433,6 +456,10 @@ case $cmd in
     else
       frozen -m jrt.manifest-jvm "$root/.tmp/jrt/edge.edn"
     fi ;;
+  bridges)
+    (. "$root/bin/lib/tools.bash" && arbace_tool -p "$root/test" -m jrt.bridges) ;;
+  signatures)
+    (. "$root/bin/lib/tools.bash" && arbace_tool -p "$root/test" -m jrt.signatures) ;;
   standins)
     JDK=$(. "$root/bin/lib/jdk26u.bash" && jdk26u_root) || exit 1
     export JDK
