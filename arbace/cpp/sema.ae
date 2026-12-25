@@ -15369,6 +15369,13 @@
   (when (and *in-requirement* (not (checking?)) d b (not= d b) (abi/derived-from? d b))
     (cx-access! nil b (:name (abi/cls b)) :public d nil)))
 
+(defn- cx-one-base!
+  "cpp-owed-3-1225: a reference to the class `b` bound to an object of the derived class `d`, which has one subobject of it ([dcl.init.ref]/4 with
+  [conv.ptr]/3): the checker took `P p = am;`, `Pu(am)` and a P parameter's am of two P's without a word."
+  [d b]
+  (when (> (count (base-subobjects d b)) 1)
+    (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls d)) "' to base class '" (:name (abi/cls b)) "'")))
+
 (defn- base-bound!
   "cpp-diff-3-1223, the code generator: an object of class `d` taken as its base `b`, copied or bound: one base subobject, accessible."
   [d b]
@@ -16164,7 +16171,7 @@
               ;; object's first, `A a(d)` of `struct D : X, A` reading X)
               (cond-> {:i :copy :cls id
                        :e (let [x (first args) c (class-id (:ty x))]
-                            (if (and c (not= c id) (abi/derived-from? c id))
+                            (if (and c (not= c id) (abi/derived-from? c id) (do (cx-one-base! c id) true))
                               {:op :base-lv :e x :to id :ty (cv-of {:k :class :id id} (:ty x)) :cat (:cat x)}
                               x))} (or (asks?) (and (checking?) (not @#'*unevaluated*))) (assoc :cx-ctor fid)))
           ;; an immediate function's constructor of an empty class: evaluated, nothing at run time ([expr.const]/16;
@@ -16729,9 +16736,9 @@
               ;; conversion of the binding needs the base accessible where it is (an invented public member of the base
               ;; accessible as a member of the derived class): GCC's "'P' is an inaccessible base of 'B'", conversion/access1.C's
               ;; P(b))
+              (when derived (cx-one-base! (class-id at) (class-id pt)))
               (when (and (judging?) derived)
                 (cx-access! ctx (class-id pt) (:name (abi/cls (class-id pt))) :public (class-id at) nil))
-              (when (and derived (not (checking?)) (> (count (base-subobjects (class-id at) (class-id pt))) 1)) (fail :init "a reference to an ambiguous base"))
               {:i :bind :e (if derived {:op :base-lv :e e :to (class-id pt) :ty (cv-of (abi/unq pt) at) :cat (:cat e)} e)})
           ;; (cpp-headers-7-1224, the code generator: an array prvalue, an array's braced functional cast or compound literal, bound
           ;; by a const or an rvalue reference to its type, [dcl.init.ref]/5.3.1: that temporary, lifetime-extended by a variable,
@@ -16753,7 +16760,7 @@
               ;; non-volatile type: GCC's "cannot bind non-const lvalue reference of type 'bar&' to an rvalue of type 'bar'")
               (when (and (checking?) (= :ref (:k t)) (or (not (:c pt)) (:v pt)))
                 (fail :init "a non-const reference to a temporary"))
-              (when (and derived (not (checking?))) (base-bound! (class-id at) (class-id pt)))
+              (when derived (if (checking?) (cx-one-base! (class-id at) (class-id pt)) (base-bound! (class-id at) (class-id pt))))
               {:i :bind-temp :init {:i :expr :e e} :ty (abi/unq at) :to (when derived (class-id pt))})
           ;; (cpp-s14: bound directly to a conversion function's lvalue (an lvalue reference) or xvalue (an rvalue
           ;; reference), [dcl.init.ref]/5.1.2, /5.3.2 with [over.match.ref]; a conversion function template's
