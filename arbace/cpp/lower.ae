@@ -1575,19 +1575,14 @@
   [bundles]
   (some (fn [b] (let [t (first b)] (when-not (harmless-bundles t) t))) bundles))
 
-(defn va-misplaced
-  "cpp-loud-1224: the alignment of the first of `args`, a call's arguments past its named parameters, that ci misplaces, else nil. The IR's va_arg
-  finds an argument aligned at 16 bytes or more at the next multiple of its alignment (x86-64 psABI 3.5.7); ci lays them one after another every 8
-  bytes, from a multiple of 16. None where `form`, the callee's definition or declaration (nil: through a pointer), is outside the module (musl's,
-  whose C reads ci's own layout) or of a function that is not variadic. `size-align`: this one's, or the direct emission's."
-  [size-align form args]
-  (loop [args (when-not (or (= 'llvm/declare (first form)) (and (= 'llvm/define (first form)) (not (nth (fn-sig form) 2)))) (seq args)) at 0]
-    (when args
-      (let [a (first args) bt (param-attr a :byval) [n al] (size-align (or bt (first a)))
-            al (max (long al) (long (if bt (or (param-attr a :align) 1) 1)))]
-        (if (and (>= al 16) (or (> al 16) (not (zero? (rem at 16)))))
-          al
-          (recur (next args) (+ at (* 8 (quot (+ (long n) 7) 8)))))))))
+(defn va-boundary
+  "What a variadic argument of the IR starts at a multiple of among the others, nil for the 8 bytes of a slot (c-va-align-1224; x86-64's psABI
+  3.5.7; arbace.c.build/va-boundary for C's types): from 16 bytes on, its type's alignment by `size-align` (this one's, or the direct emission's),
+  or its byval's own. `a` is an argument, [TYPE ATTRIBUTE... VALUE], or [TYPE], va_arg's."
+  [size-align a]
+  (let [bt (param-attr a :byval) [_ al] (size-align (or bt (first a)))
+        al (if bt (max (long al) (long (or (param-attr a :align) 1))) (long al))]
+    (when (>= al 16) al)))
 
 (defn- call-stmts
   "A call's or an invoke's statements."
@@ -1648,9 +1643,6 @@
                                                         (if (and (>= i fixed) w (< (long w) 32) (some #{:signext} a)) (list 'conv 'int (sval e w)) e)))
                                             arg-exprs)))
                         arg-exprs)
-            _ (when (and *ci* variadic)
-                (when-let [al (va-misplaced size-align (:form info) (drop (count (remove #{'&} (nth ty 2))) args))]
-                  (refuse :va-align "a variadic argument aligned at " al " bytes (ci lays them every 8)")))
             fexpr (if direct
                     (:c info)
                     (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))
@@ -1960,11 +1952,13 @@
                  (refuse :callbr "callbr (asm goto) of " (pr-str callee))))
       ;; Windows EH's funclets: the target is x86-64 Linux, whose clang writes landingpads only
       (catchswitch catchpad cleanuppad catchret cleanupret) (refuse :windows-eh "Windows EH's " h)
-      ;; va_arg (LL6): from the overflow area, the next slot of size rounded to 8 (ci's layout, no 16-byte alignment); natively gcc's
+      ;; va_arg (LL6): from the overflow area, the next slot of size rounded to 8, one aligned at 16 bytes or more at the next multiple of
+      ;; it (c-va-align-1224, ci's vaPlace); natively gcc's
       va_arg (let [[_ [pt p] t] x]
                (if *ci*
-                 (let [ap (value p pt) [s _] (size-align t)]
-                   (set (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$vp {:tag '(* void)}) (va-overflow ap))]
+                 (let [ap (value p pt) [s _] (size-align t) al (va-boundary size-align [t])
+                       at (if al (list 'conv '(* void) (list 'bit-and (list '+ (list 'conv 'unsigned-long (va-overflow ap)) (dec (long al))) (- (long al)))) (va-overflow ap))]
+                   (set (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$vp {:tag '(* void)}) at)]
                                                (list 'set! (va-overflow ap) (list 'conv '(* void) (list '+ '(conv (* char) cx$vp) (* 8 (quot (+ (long s) 7) 8)))))
                                                (list 'deref (list 'conv (list '* (ctype t)) 'cx$vp))))))
                  (set (list 'va-arg (list 'deref (list 'conv '(* __builtin_va_list) (value p pt))) (ctype t)))))

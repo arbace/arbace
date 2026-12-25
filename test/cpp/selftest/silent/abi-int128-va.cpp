@@ -1,8 +1,7 @@
 // va_arg of `struct S1 { __int128 v; }` (main's clang++ answer on abi-review, queue 967ade8a2e): clang's code reads it from the
 // overflow area rounded up to 16, where its caller put it (`ptr byval([16 x i8]) align 16`, abi-int128-stack.cpp). The IR does the
 // same, and its lowered C keeps a byval's alignment since cpp-loud-1224, so gcc's build is right too (test/cpp/codegen/va-arg-overaligned.cpp).
-// ci lays variadic arguments every 8 bytes, unpadded: va(5, ...)'s two would be read from the wrong slot there, so ci's build refuses the call by
-// name (class va-align, arbace.c.build; the evaluators' and the direct roads' the same) until ci rounds by the type's alignment
+// ci starts such an argument at the next multiple of its alignment since c-va-align-1224, as the caller's stack has it
 #include <stdarg.h>
 #include <stdio.h>
 struct S1 { __int128 v; };

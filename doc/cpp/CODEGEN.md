@@ -251,8 +251,8 @@ names are kept, clang's IR the oracle.
     (base.a+clang.b printed `f 255120336 0 512 6`, and clang.a+base.b segfaulted).
   - va_arg of these types stays refused by name, and is left for a later pack. Every `_Complex` gives "va_arg of" the type
     (`_Complex float` too, which had read the integer save area: row `sysvabi-va-arg-complex-float`), and
-    the classes aligned to 16 give "va_arg of an over-aligned class". Under ci, the lowered C reads its overflow area in slots
-    of 8 (arbace/c/lower.ae), as csil found for `struct { __int128 }`.
+    the classes aligned to 16 gave "va_arg of an over-aligned class" until cpp-loud-1224; ci lays them as the psABI's memory since
+    c-va-align-1224, and a call that passes one in registers at a place ci cannot give it is refused by name (`va-registers!`).
   - Only SysV x86-64 is classified. The target is x86_64-alpine-linux-musl on every host, and AAPCS64 is not modelled.
   - Where clang++ and g++ differ, ours follows g++ (a7ac's review of b91a39bce2), so "as clang does" does not hold there:
     - unnamed bit-fields are INTEGER, where clang ignores them;

@@ -3347,10 +3347,8 @@ functions' too. A compound literal, a VLA and `__builtin_alloca_with_align`'s bl
 An aggregate above 16 bytes stands 8-aligned as a parameter, whatever its type (SysV's stack slot). Not aligned above 16, and seen only
 by an address: the temporary of a call's result (`&f ().a[0]`) and va_arg's storage. C++: a class the IR passes `byval` with an
 alignment above 8 is copied at entry to an object of that alignment (`arbace.cpp.lower`), its C type being a structure of bytes.
-A named limit (main's word, 2026-12-24): such a byval passed to a variadic function is a structure of bytes, aligned to 8 at most
-(`arbace.cpp.lower`'s byval argument), and `va_arg`'s overflow slots round to 8, never 16 (its `va_arg` under ci), so the IR's read of a class
-aligned to 16 from the overflow area, right natively, would take the wrong slot here: C++'s va_arg of one is refused by name, "va_arg of
-an over-aligned class" (`test/cpp/selftest/silent/abi-int128-va.cpp`).
+Such a byval passed to a variadic function keeps its alignment (cpp-loud-1224's `byval-ctype`) and stands at a multiple of it, where the
+IR's va_arg looks (c-va-align-1224, §7.9; `test/cpp/selftest/silent/abi-int128-va.cpp`, `abi-va-aligned.cpp`).
 
 ### 12.4 Values crossing into Arbace
 

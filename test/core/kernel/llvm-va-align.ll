@@ -1,6 +1,7 @@
-; A variadic argument aligned at 16 bytes after one int (cpp-loud-1224; clang 23.1.5's -O1, its llvm.ptrmask written as an and): the callee finds the long double at the next
-; multiple of 16 (x86-64 psABI 3.5.7), ci lays variadic arguments every 8 bytes, unpadded, and both roads had printed 100 for 139. Refused
-; by name until ci pads them: direct/va-align, and va-align by the composed path's lowering.
+; A variadic argument aligned at 16 bytes after one int (cpp-loud-1224; clang 23.1.5's -O1, its llvm.ptrmask written as an and): the callee finds the long double at the
+; next multiple of 16 (x86-64 psABI 3.5.7). ci laid variadic arguments every 8 bytes, unpadded, and both roads had printed 100, then refused it by name;
+; since c-va-align-1224 ci starts each at the next multiple of its alignment. Its output (lli 23.1.5's)
+;   139
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 

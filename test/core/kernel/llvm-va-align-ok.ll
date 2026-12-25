@@ -1,5 +1,5 @@
-; Variadic arguments aligned at 16 bytes where ci lays them right (cpp-loud-1224): a long double, an __int128 and a class of a long double
-; whose place among the 8-byte slots is a multiple of 16 already, and a long double for musl's printf, whose C reads ci's own layout.
+; Variadic arguments aligned at 16 bytes at a multiple of 16 without padding (cpp-loud-1224): a long double, an __int128 and a class of a long double
+; whose place among the 8-byte slots is a multiple of 16 already, and a long double for musl's printf.
 ; clang 23.1.5's -O1, its llvm.ptrmask written as an and; its output (lli 23.1.5's)
 ;   239 439 239
 ;   1 2.5

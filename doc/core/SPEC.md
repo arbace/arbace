@@ -2708,7 +2708,7 @@ arbace.cpp.lower lowers it for ci (llvmi's `*ci*`), its node program the same co
   ci: gp_offset 48 and fp_offset 176 (every register used, so clang's inline va_arg code takes the overflow path),
   overflow_arg_area ci's own va_list (`vastart` at offset 8: the frame's first variadic slot) and reg_save_area none;
   `llvm.va_copy` copies its 24 bytes; `llvm.va_end` is nothing. The `va_arg` instruction is `vaarg` at the overflow area (the
-  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions
+  next slot, at the next multiple of an alignment of 16 or more, the area advanced by the size rounded to 8). A va_list given to libc's v* functions
   is passed as its address, ci's va_list being the same struct since after-tag 276 (native-runtime-1222; its overflow area was
   passed before, which C's `vsnprintf` then read as the struct). A place given to va_start or va_copy takes at least 24 bytes
   aligned 8 (the lowering's small-tails: IR written for lli's interpreter allocates one pointer).
@@ -37006,9 +37006,10 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
 - **A member of a member template's partial specialization** is defined outside its class by the arguments it writes (`partial-specialization-members.cpp`); an inline static member without
   an initializer is defined and default-initialized, and one defined `inline` outside its class is one object over the files,
   `inline constexpr partial_ordering partial_ordering::less(...)`, where two files that name it had not linked (`inline-static-members.cpp`); `va_arg` of a class aligned over 16 rounds the overflow area up (`va-arg-aligned.cpp`), and
-  the C that the IR is lowered to gives an argument on the stack its alignment and keeps one of 16 bytes or less there (`va-arg-overaligned.cpp`, right through gcc; ci lays
-  variadic arguments every 8 bytes from a multiple of 16, unpadded, so the core's roads refuse one that this misplaces, class `va-align`: a long double, an `__int128` or a class
-  aligned at 16 or more, in LLVM's IR and in that C; `llvm-va-align.ll`, and `llvm-va-align-ok.ll` of ones laid right. C's own `va_arg` reads ci's layout); a class
+  the C that the IR is lowered to gives an argument on the stack its alignment and keeps one of 16 bytes or less there (`va-arg-overaligned.cpp`, right through gcc and,
+  since c-va-align-1224, on the core's roads, which lay a variadic argument aligned at 16 bytes or more at the next multiple of it, c/SPEC §7.9: `llvm-va-align.ll`, `llvm-va-align-ok.ll`,
+  `llvm-va-arg-align.ll`. A class aligned at 16 that travels in registers, `struct alignas(16) E { long a, b; }`, is plain i64s in the IR: ci has no register save area, so the code generator
+  refuses by name, class `va-align`, a call that would lay it at an odd slot or by less than its size, silent/abi-va-registers; clang's IR of one is taken, LIMITS); a class
   with a reference member has a deleted assignment operator, a reference to a function's too (`function-references.cpp`).
 
 Limits, each refused by name: a virtual call in a demanded constant; a member template of such a partial specialization defined outside; a template argument of class type that
