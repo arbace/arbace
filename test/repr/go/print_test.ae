@@ -277,6 +277,15 @@
   (concat (when (and (instance? arbace.lang.IObj x) (:go/pos (meta x))) [p])
           (when (or (seq? x) (vector? x)) (mapcat (fn [i c] (positioned-paths c (conj p i))) (range) x))))
 
+(defn- get-in-form [x p] (reduce (fn [x i] (nth x i)) x p))
+
+(defn- put-in-form
+  "The form x with v at the path p, each form's metadata kept."
+  [x p v]
+  (if (empty? p) v
+      (let [c (map-indexed (fn [i y] (if (= i (first p)) (put-in-form y (rest p) v) y)) x)]
+        (with-meta (if (vector? x) (vec c) (apply list c)) (meta x)))))
+
 (deftest hand-added
   ;; print-semicolon-1224: in the layout :full a form without positions among positioned ones (one added or changed by hand:
   ;; a statement, a declaration, an import, a spec, a field, a method, a case clause, an element, an operand) is separated
@@ -322,6 +331,27 @@
           (is (= (str/replace (show all) #"[ \t]+" "")
                  (str/replace (show (mapv (fn [f] (if (= 'go/file (first f)) (vary-meta f update :go/semis (fn [ss] (vec (remove #{s} ss)))) f)) all)) #"[ \t]+" ""))
               (str "no semicolon recorded at " s))))
+      ;; each name in turn another one, without a position, as long, by one longer and by more: a word of its own, the other words the
+      ;; file's (`if n > 0 {` was `ifzz > 0 {`: the blank of the longer name's line taken from between it and the keyword)
+      (let [words (fn [s] (re-seq #"\w+|[^\s\w;,]" (str/replace s #"//[^\n]*" "")))
+            whole (words (show all))
+            names (for [[i f] (map-indexed vector all) :when (not (#{'ns 'go/package 'go/file} (first f)))
+                        p (tree-seq (fn [p] (let [x (get-in-form f p)] (or (seq? x) (vector? x))))
+                                    (fn [p] (map #(conj p %) (range (count (get-in-form f p))))) [])
+                        :let [x (get-in-form f p)]
+                        :when (and (symbol? x) (nil? (namespace x)) (:name-pos (:go/pos (meta x))) (re-matches #"\w+" (name x))
+                                   ;; (the type of a (zero T) is printed from its name's tag)
+                                   (not= 'zero (first (get-in-form f (pop p)))))]
+                    [i p x])]
+        (is (< 80 (count names)))
+        (doseq [[k [i p x]] (map-indexed vector names) more ["" "z" "zzzz"]]
+          (let [nm (str "q" (subs (name x) 1) more)
+                text (show (update all i (fn [f] (put-in-form f p (with-meta (symbol nm) (dissoc (meta x) :go/pos))))))
+                ws (words text)]
+            (spit (File. out (str "name" k more ".go")) text)
+            (is (and (= (count ws) (count whole))
+                     (= [[(name x) nm]] (distinct (remove (fn [[a b]] (= a b)) (map vector whole ws)))))
+                (str "name" k more " " nm)))))
       (is (empty? (for [^File f (.listFiles out) l (str/split-lines (slurp f)) :when (re-find #",[)\]}]" l)] [(.getName f) l])))
       (let [[s o] (run (concat [(str goroot "/bin/gofmt") "-e" "-l"] (map #(.getPath ^File %) (.listFiles out))) {})]
         (is (zero? s) (str "gofmt: " o))))))
