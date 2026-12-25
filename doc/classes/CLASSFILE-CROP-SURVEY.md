@@ -2194,7 +2194,7 @@ application loader, the one that defines the program's classes. JVS24 (a) had `a
   method there): jls/Lambdas passes and ModuleLayers runs.
   The combined build proves ModuleLayers, t03295, compiler/c1/TestClassConstantPatching and the jvmi corpora.
 
-## As built: ordinary programs decompiled, patches 0047-0053 (2026-12-25, branch `class-ordinary-1225`)
+## As built: ordinary programs decompiled, patches 0047-0054 (2026-12-25, branch `class-ordinary-1225`)
 
 91 ordinary Java programs (java 26's output their answer), compiled by javac 26, their classes decompiled, the printed Java compiled
 again and run, by the stand-in of the series on the JDK's JVM. Until now the decompiler was judged by whether the same code comes
@@ -2223,7 +2223,7 @@ Repros, each with its control and each failing without its own patch: `NarrowEle
 the three patches (java.compiler, jdk.internal.opt, jdk.jartool, jdk.jdeps, jdk.jlink, jdk.unsupported, jdk.zipfs: 411 files).
 All of this on the stand-in; the decompiler built by Arbace has not run this series.
 
-**The second series, patches 0050-0053** (the same day). The review of 0047-0049 gave three programs that still compiled and answered
+**The second series, patches 0050-0054** (the same day). The review of 0047-0049 gave three programs that still compiled and answered
 something else; probes of record patterns gave two more, and the 91 programs one:
 - `t ? (Object)i : (Object)d` of an Integer and a Double: both unboxed to one number (0050).
 - `"" + (int)c[0]++` and `"" + (int)(c[0] = 'q')` of a `char[]` parameter: printed as chars (0050).
@@ -2231,13 +2231,15 @@ something else; probes of record patterns gave two more, and the 91 programs one
   after the guards are found now refuses the method by name.
 - `while (o instanceof Q(var a, var b))`: the component cast to the record, a ClassCastException at the run (0051).
 - `((A)this).n` with an `n` in the class between: printed `super.n`, the other field (0052).
+- An arm that is a field of a generic class, `t ? (Object)i.v : (Object)d` with an `i` of `Cell<Integer>`, or such a field under a
+  cast that is not printed; and a static field reached through an instance, `((A)this).s` (0054, both from the second review).
 - Texts that javac refused (0053): a static field set from another constant's field, a lambda that reads the static field it sets,
   `@Override` over a private method, an enum's constant as a case of a sealed interface, `case null` beside an exhaustive switch.
 
 The 91 programs now: with `-g` 78 right, 13 refused by javac, none that answers something else; with `-g:none` 67 right, 24 refused,
 none that answers something else. The 281 sources are their own decompilation, and the seven modules' text is unchanged. Repros, each
 with its control and each failing without its own patch: `BoxedConditionalArms`, `RecordPatternGuard`, `RecordPatternInLoop`,
-`RecordPatternPrimitives`, `HiddenField`, `EnumSiblingField`, and `ElementStepType` on the route's way.
+`RecordPatternPrimitives`, `HiddenField`, `EnumSiblingField`, `GenericFieldArms`, `HiddenStaticField`, and `ElementStepType` on the route's way.
 
 **What is left, by cause** (with `-g`; nothing of it compiles to another answer):
 - a record pattern whose component is itself switched on by type (several cases of one record that differ in a component's type): the
@@ -2248,5 +2250,20 @@ with its control and each failing without its own patch: `BoxedConditionalArms`,
 - `m += m += m += 3` (1); a class whose simple name a local variable hides (1); a statement `null;` from an unused unboxing (1); a
   local record used before its place in an implicit class's `main` (1).
 
+The second review's own programs add, refused: a guard on a record with a boolean or char component; a guard on a nested record pattern,
+several cases of one record; `C.super.n` inside an anonymous class (printed as `C.access$001(C.this)`); `case 1` beside
+`case Integer i when ...` on an Integer; with `-g:none`, `case Integer i` beside `case null`.
+
 With `-g:none` 13 others are refused (and two of these are not): 11 for a local whose type, or its type argument, only the variable
 table held, and 2 for a local the decompiler finds no type for and writes `<unknown>` (a closed resource, a pattern's binding).
+
+**The same 91 sources through repr/java** (read without javac on stage 0, printed). 86 are read; five need javac's tool, by name (a
+compact source file and a module import, whose imported classes the native reader does not find; three by its own refusals), and are
+read by it. In the full layout all 91 come back byte for byte, one of them only since a cure made here: a case's guard with a
+pattern keeps its value for the case's body, and the printer, taking that holder away, took the member for an edited one and printed it
+anew (`Guard.java` in test/repr/java/layout). Printed anew (the lines layout) and compiled by javac 26, of 86: 58 compile and every one
+prints the program's output; 28 are refused, 27 for type arguments the forms do not hold (doc/classes/PRINTER-NOTES.md, JP4) and one
+for the same guard with a further condition, cured in the same place. Of these 86, 64 are read again
+without javac; 56 give the same forms, and eight others that mean the same: a number's radix (`0xff`, 255), a constant's type or a
+box written out (`1`, `1.0` where a double is wanted), a method reference's type arguments, a local's scope. The second print is the
+first's but for three of the eight.
