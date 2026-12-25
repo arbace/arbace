@@ -2250,6 +2250,8 @@
   (let [en (analyze actx e)
         thr "Ljava/lang/Throwable;"
         en (cond
+             ;; the throw of a throw: the inner one
+             (= :none (:type en)) en
              (and (t/ref? (:type en)) (or (= :null (:type en)) (env/assignable? (:type en) thr))) en
              ;; Clojure throws any expression, checked at run time
              (and (t/class-desc? (value-type (:type en)))
@@ -2257,7 +2259,7 @@
                       (env/interface? (t/desc->internal (value-type (:type en))))))
              {:op :cast :class thr :expr en :type thr}
              :else (fail (str "throw of a non-Throwable: " (pr-str (:type en)))))]
-    {:op :throw :expr en :type :none}))
+    (if (= :none (:type en)) en {:op :throw :expr en :type :none})))
 
 (defn- analyze-try [actx [_ & forms]]
   (let [catch? #(and (seq? %) (= 'catch (first %)))
@@ -2851,8 +2853,10 @@
       :else {:op :cast :class ret :expr node :type ret})))
 
 (defn analyze-method-call
-  "(.name target args) where target is a node of static type `tt`."
+  "(.name target args) where target is a node of static type `tt`. A target that does not return (a throw) is the whole call."
   [actx target mname args & {:keys [special param-tags owner-override ret-tag type-args] :as opts}]
+  (if (= :none (:type target))
+    target
   (if type-args
     (let [node (apply analyze-method-call actx target mname args (mapcat identity (dissoc opts :type-args)))]
       (cond-> node (= :invoke (:op node)) (assoc :type-arg-anns (type-arg-anns actx type-args))))
@@ -2863,7 +2867,7 @@
                                          :ret-tag ret-tag :arg-nodes arg-nodes)
                   #(reflective-call actx target mname arg-nodes %)))
     (analyze-method-call* actx target mname args :special special :param-tags param-tags
-                          :owner-override owner-override :ret-tag ret-tag))))
+                          :owner-override owner-override :ret-tag ret-tag)))))
 
 (defn analyze-method-call*
   [actx target mname args & {:keys [special param-tags owner-override ret-tag arg-nodes]}]
@@ -3260,8 +3264,10 @@
   (let [cd (actx-desc actx cls)
         xn (analyze actx x)]
     (when-not (t/ref? cd) (fail "instance? needs a class"))
-    (when-not (t/ref? (value-type (:type xn))) (fail "instance? of a primitive"))
-    {:op :instance? :class cd :expr xn :type "Z" :type-anns (code-type-anns actx cls)}))
+    (if (= :none (:type xn))
+      xn ; a throw: nothing is asked of its value
+      (do (when-not (t/ref? (value-type (:type xn))) (fail "instance? of a primitive"))
+          {:op :instance? :class cd :expr xn :type "Z" :type-anns (code-type-anns actx cls)}))))
 
 (defn- analyze-cast [actx [_ cls x]]
   (let [xn (analyze actx x)
