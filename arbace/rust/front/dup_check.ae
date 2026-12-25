@@ -73,10 +73,11 @@
   [^String file ^String std-file]
   (let [ls (vec (str/split-lines (slurp file))) nm (str/replace (.getName (java.io.File. file)) #"\.rs$" "")
         at-line (fn [re from] (first (keep-indexed (fn [i l] (when (and (>= (long i) (long from)) (re-find re l)) (inc (long i)))) ls)))
-        ;; a body's line: its `fn` at or after the line of its module, when it has one
+        ;; a body's line: its `fn` at or after the line of its module, when it has one; the module's where that has none (a derive's method)
         line-of (fn [n] (let [ss (str/split (str n) #"::") f (last (remove #(re-find #"[{<>]" %) ss))
-                              m (when (re-matches #"\w+" (first ss)) (at-line (re-pattern (str "^mod " (first ss) "\\b")) 0))]
-                          (or (at-line (re-pattern (str "fn " f "\\b")) (dec (long (or m 1)))) m 0)))]
+                              m (when-let [w (re-find #"^<?(\w+)::" (str n))] (at-line (re-pattern (str "^mod " (second w) "\\b")) 0))
+                              l (at-line (re-pattern (str "fn " f "\\b")) (dec (long (or m 1)))) end (when m (at-line #"^mod " m))]
+                          (or (when-not (and l end (>= (long l) (long end))) l) m 0)))]
     (try
       (binding [tc/*refuse-calls* true build/*refuse-unresolved* true build-check/*file-name* file build-check/*virtual-spans* true
                 collect/*distinct-paths* (atom nil) build-check/*fn-inline-consts* true]
@@ -166,6 +167,46 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
            ok)
          (finally (.delete f)))))
 
+(def ^:private operators-program
+  "#![allow(warnings)]
+use std::ops::*;
+fn it(v: &[i32]) -> impl IntoIterator<Item = &i32> { v } trait N { fn nm() -> u8; } trait V { type O: N; } impl N for u8 { fn nm() -> u8 { 1 } }
+fn a(v: &[i32]) -> i32 { let mut t = 0; for x in it(v) { t += *x; } t }
+fn de(v: &i32) -> impl Deref<Target = i32> { v } fn b(v: &i32) -> i32 { *de(v) }
+fn c<I: Iterator>(mut i: I) { let mut t = 0; t += i.next().unwrap(); }
+fn d(v: &i32) { let mut x = de(v); *x = 5; }
+fn p<T: PartialEq<u16>>(x: T) {} fn e<T: PartialEq<u8>>(x: T) { p(x) }
+fn f<T: V<O = u8>>() -> u8 { T::O::nm() }
+fn g(x: &dyn Deref<Target = i32>) -> i32 { **x }
+fn h<T: Add>(x: T, y: T) -> T { x + y }
+fn i(mut p: std::pin::Pin<&i32>) { *p = 1; }
+fn j(v: &[i32], i: u8) -> i32 { v[i] }
+struct W<T>(T); impl<T: Add<U>, U> Add<W<U>> for W<T> { type Output = W<T::Output>; fn add(self, o: W<U>) -> Self::Output { W(self.0 + o.0) } } fn k() -> i32 { (W(1) + W(2)).0 }
+fn l(ref mut p: i32) { *p = 1; }
+fn main() {}
+")
+
+(defn- operators-told?
+  "The control of the types operators see (rust-deref-item-1225): the refusals of this program, and with each planted fault its own: a clause taken
+  for a type, `*` of a parameter alone, an operator without its impl, a place mutable through any type, a bound's trait alone, a path's prefix
+  asked for its head after a bound told it, a trait object without operators, a parameter's associated type as any type, Pin's helper trait
+  unread, an index of any type, a place's base whose type still waits, a parameter's pattern not mutable"
+  [std-file]
+  (let [f (java.io.File. (str (System/getenv "RF_SRC_DIR") "/operators-control.rs"))
+        said (fn [fault] (binding [tc/*fault* fault]
+                           (try (mapv #(str (first (:at %)) " " (:code %)) (first (body-errors (str f) std-file)))
+                                (catch arbace.lang.ExceptionInfo e (str "stops: " (first (str/split (str (.getMessage e)) #" ")))))))]
+    (try (spit f operators-program)
+         (let [all ["6 E0277" "7 E0594" "8 E0277" "11 E0308" "12 E0594" "13 E0277"] but (fn [& xs] (vec (remove (set xs) all)))
+               want {nil all "rf-clause-type" (into ["4 E0614"] all) "rf-deref-param" "stops: b:" "rf-operator-any" (but "6 E0277")
+                     "rf-place-mut" (but "7 E0594" "12 E0594") "rf-param-args" (but "8 E0277") "rf-prefix-proj" "stops: f:" "rf-object-operators" "stops: g:"
+                     "rf-alias-any" (but "11 E0308") "rf-pin-helper" (but "12 E0594") "rf-index-any" "stops: j:" "rf-base-open" "stops: k:" "rf-param-mut" (conj all "15 E0596")}
+               got (into {} (for [k (keys want)] [k (said k)]))
+               ok (= got want)]
+           (println (str "   " (if ok "ok  " "FAIL") " the types operators see, and with each planted fault: " (pr-str got)))
+           ok)
+         (finally (.delete f)))))
+
 ;; rust-cfg-1224: every attribute a stage of the front reads, by hand from lower, expand, resolve, items, typeck, build and mono
 (def ^:private attributes
   ["inline" "inline(never)" "inline(always)" "unsafe(no_mangle)" "unsafe(export_name = \"x\")" "unsafe(link_section = \".x\")" "link_name = \"x\""
@@ -214,6 +255,7 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
         formats (formats-told? macros names (:generics iface))
         numbers (names-told? std-file)
         attrs (attrs-told? macros)
+        operators (operators-told? std-file)
         base (fn [f] (.getName (java.io.File. ^String f)))
         rs (doall (for [f files]
                     (let [r (try (binding [tc/*fault* (second (re-find #"(?m)^// rf: fault (\S+)$" (slurp f)))]
@@ -240,4 +282,4 @@ fn main() { #[derive(Debug)] struct C; impl T for C {} two!(1); (|| 2)(); }
     (when out
       (spit out (str/join "" (for [[f _ got] rs d got] (str (base f) " " (str/join ":" (:at d)) " " (:code d) " " (:words d) "\n")))))
     (println (str "dup-check: " (count (filter second rs)) " of " (count rs) " files as annotated"))
-    (System/exit (if (and pin formats numbers attrs (every? second rs)) 0 1)))))
+    (System/exit (if (and pin formats numbers attrs operators (every? second rs)) 0 1)))))
