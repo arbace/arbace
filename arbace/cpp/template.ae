@@ -32,7 +32,8 @@
   SemaTemplateDeduction.cpp, SemaTemplateInstantiate.cpp and SemaTemplateInstantiateDecl.cpp at llvmorg-23.1.4 (read
   as the model; their functions' names are kept where the parts correspond; CODEGEN.md §G3 says what is ported and
   what written). Refusals as in sema: {:codegen/refused :template ...}."
-  (:require [arbace.cpp.abi :as abi]
+  (:refer-clojure :exclude [ex-info])
+  (:require [arbace.cpp.abi :as abi :refer [ex-info]]
             [arbace.cpp.sema :as sema]
             [arbace.repr.cpp.lit :as lit]
             [arbace.repr.cpp.parse :as ps]
@@ -6530,6 +6531,7 @@
              (bind-scope (:scope c) (mapv (fn [nm p] {:name nm :kind (:kind p)}) onames oparams) oargs nil)
              (:scope c))
         s (bind-scope s0 (mapv (fn [nm p] {:name nm :kind (:kind p)}) (:pnames o) params) bargs nil)]
+    (when-not (:espec-member c) ; (an explicitly specialized member class has none of the template's member's members)
     (case (:k o)
       ;; a member class defined outside its class template (template <class T> class Out<T>::In {...}): the
       ;; specialization's member class defined from it, its members' definitions instantiated on use
@@ -6552,7 +6554,14 @@
                (when-not (:complete (abi/cls ncid))
                  ;; (cpp-read-tail4: defined here, not lazily, sema's cx-lazy-member-class!: its errors the instantiation's)
                  (binding [sema/*cutoff* Long/MAX_VALUE *instance* ncid sema/*cx-no-lazy-member* true]
-                   (sema/declare-node! (:scope c) (assoc (strip-tparam-kids n) :kind "CXXRecordDecl")))
+                   ;; (cpp-dep-bases-1225: the parameters by the definition's own names, `template <class A> struct O<A>::C : B<A>` of a
+                   ;; template <class T> struct O: "unknown type A" before; the class then stands in the scope that binds them)
+                   (sema/declare-node! (if (= (:pnames o) (mapv :name params))
+                                         (:scope c)
+                                         (do (enter! s (:name n) {:e :type :ty {:k :class :id ncid} :pos -1})
+                                             (abi/update-cls! ncid update :scope assoc :parent s)
+                                             s))
+                                       (assoc (strip-tparam-kids n) :kind "CXXRecordDecl")))
                  (doseq [[id f] (fns-since first-fn) :when (and (= ncid (:cls f)) (:body f) (not (:implicit f)))]
                    (upd-fn! id assoc :lazy true :inline true)))))
       ;; (cpp-read-tail4: a member enumeration defined outside its class template, [temp.mem.enum]: the specialization's own
@@ -6631,7 +6640,7 @@
                  (when-let [dt (try (#'sema/complete-by-init (sema/resolve-type s (get-in n [:type :qualType])) n s) (catch arbace.lang.ExceptionInfo _ nil))]
                    (when (and (abi/arr? dt) (number? (:n dt))) (upd-var! vid assoc :ty dt)))))
              ;; (cpp-rt-own2: internal with its class, an instance's over a type of internal linkage too)
-             (upd-var! vid assoc :pending-def true :linkonce true :internal (boolean (or (:internal (:outer c)) (:internal (:scope c)))) :internal-l false :of-cls icid))))))
+             (upd-var! vid assoc :pending-def true :linkonce true :internal (boolean (or (:internal (:outer c)) (:internal (:scope c)))) :internal-l false :of-cls icid)))))))
 
 (declare attach-member-template! ool-partial ool-unmatched!)
 
@@ -9270,6 +9279,37 @@
             :template))
         :else nil))))
 
+(defn- espec-member-class!
+  "cpp-dep-bases-1225, the code generator: `template <> struct Q<int>::C : B<int> {...};`, [temp.expl.spec]/1 (1.4), a member class of a class
+  template explicitly specialized: \"no primary template C\" before. Q<int> is instantiated ([temp.expl.spec]/17) and its C made from `n`; a C the
+  template defines is made again in place, unless something needed it complete: a member, a base or a variable of its type, an
+  implicit instantiation then, ill-formed ([temp.expl.spec]/7), refused as both compilers do (its size asked for before is not seen, as an
+  earlier use of any specialization is not, doc/core/LIMITS.md). True when `n` is one."
+  [scope n]
+  (when-not (or (sema/checking?) (some #(= "TemplateArgument" (:kind %)) (kids n)))
+    (when-let [[_ qt nested] (ool-qualifier n)]
+      (let [ty (abi/unq (sema/resolve-type scope qt))
+            member (fn [k nm] (some #(when (and (= :type (:e %)) (not (:typedef %)) (abi/class? (:ty %))) (:id (:ty %)))
+                                    (.get ^java.util.HashMap (:names (:scope (abi/cls k))) nm)))
+            q (when (abi/class? ty) (reduce (fn [k nm] (when k (member k nm))) (:id ty) nested))
+            id (when q (member q (:name n)))]
+        (when id
+          (let [c (abi/cls id)
+                its? (fn [t] (let [t (abi/unq t)] (if (abi/arr? t) (recur (:of t)) (and (abi/class? t) (= id (:id t))))))]
+            (when (:complete c)
+              (when (or (:espec-member c)
+                        (some (fn [[_ k]] (or (some #(= id (:cls %)) (:bases k)) (some #(and (:ty %) (its? (:ty %))) (:fields k)))) @abi/*classes*)
+                        (some (fn [[_ v]] (and (map? (:ty v)) (its? (:ty v)))) @sema/*vars*))
+                (fail :template "specialization of '" (:name c) "' after instantiation"))
+              (swap! abi/*classes* assoc id (assoc (select-keys c [:id :name :path :outer :union :ldisc])
+                                                   :scope (new-scope :class (:outer c) :cls id :path (conj (vec (:path c)) [:cls id])) :fields [] :bases []))
+              (drop-layouts!)))
+          (abi/update-cls! id assoc :espec-member true)
+          (when (:completeDefinition n)
+            (binding [sema/*cutoff* Long/MAX_VALUE]
+              (sema/declare-node! (:scope (abi/cls q)) (assoc (strip-tparam-kids n) :kind "CXXRecordDecl"))))
+          true)))))
+
 (def ^:dynamic *cx-espec-member* false)
 (defn- cx-espec-member-class
   "cpp-read-tail4 (the checker): the class a ClassTemplateDecl `n` defined outside its class names by a qualifier of
@@ -9997,6 +10037,7 @@
           (upd-tmpl! tid update :partials conj pt))))))
       :template)
     "ClassTemplateSpecializationDecl"
+    (if (espec-member-class! scope n) :template
     (let [tid (or (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (sema/lookup (class-key-scope scope n) (:name n))) (fail :template "no primary template " (:name n)))
           t (tmpl tid)
           ;; (cpp-s14: the parser gives the parameters with no written argument their defaults as written, in the
@@ -10040,7 +10081,7 @@
                         (drop-layouts!)))))
         ;; (cpp-rt-own: declared alone, `template<> class complex<double>;`: marked, its uses wait for its definition)
         (when-not (get-in (tmpl tid) [:insts args]) (upd-tmpl! tid assoc-in [:spec-decls args] true)))
-      :template)
+      :template))
     ("FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "VarDecl")
     (let [text (or (node-text n) "")]
       (cond
