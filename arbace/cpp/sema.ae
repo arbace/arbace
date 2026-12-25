@@ -1308,7 +1308,10 @@
                                :else {:x :fail :what "sizeof..."}))
       ("CXXUnresolvedConstructExpr" "CXXTemporaryObjectExpr" "CXXFunctionalCastExpr")
       (let [li (and (= 1 (count in)) (= "InitListExpr" (:kind (first in))))]
-        {:x :construct :t (dt-type scope (dt-written-type n)) :list li
+        {:x :construct :list li
+         ;; (cpp-guides-1225: a class template's name without arguments, `decltype(U1(t))`, a placeholder for a deduced class, [dcl.type.class.deduct]/1:
+         ;; mangled as the template's name)
+         :t (let [w (dt-written-type n)] (or (when-not (checking?) ((:ctad-placeholder @hooks) scope w)) (dt-type scope w)))
          :args (mapv ir (if li (filter map? (:inner (first in))) in))})
       (if-let [c (dt-casts (:kind n))]
         {:x :cast :code c :t (dt-type scope (dt-written-type n)) :args [(ir (first in))]}
@@ -3147,6 +3150,13 @@
   "cx2-assert-1225, the checker's: the class template's specialization whose implicit member function is analyzed (the analysis makes them all,
   [class.default.ctor]/4 one that is used), or nil."
   nil)
+
+(defn- cx-addressed!
+  "cpp-adl-off-1225 (the checker): the address of the function `fid` is taken, :cx-addressed: a template's is instantiated ([temp.inst]/4)."
+  [fid]
+  (when (and fid (checking?) (not *unevaluated*)) (let [f (fnd fid)] (when (and f (not (:cx-addressed f))) (upd-fn! fid assoc :cx-addressed true)))))
+
+(defn- fnaddr-node "The pointer to the function `f`." [f] (cx-addressed! f) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
 
 (defn- cx-needed!
   "cx2-assert-1225 (the checker): the definition of the class `id` is needed here, :cx-needed, read of an implicit instantiation (sassert-needed?);
@@ -7959,7 +7969,10 @@
                                                              (assoc :ucls (:cls scope) :uaccess (or *member-access* :public))
                                                              ;; (queue 602: a namespace's or a block's synonym marked, declare-fn!'s rule)
                                                              (and (checking?) (not (:cls scope)) (or (#{:fn :var :type} (:e e)) (and (= :tmpl (:e e)) (= :fn (:tk e)))))
-                                                             (assoc :cx-using true))))
+                                                             (assoc :cx-using true)
+                                                             ;; (cpp-adl-off-1225, the code generator: a block's, adl-off?)
+                                                             (and (not (checking?)) (= :fn (:e e)) (#{:block :fn} (:kind scope)))
+                                                             (assoc :block-using true))))
                   ;; (queue 602, the checker: [namespace.udecl]/11 (C++20 /12), a function the using-declaration introduces with the
                   ;; name and parameter-type-list of another function the scope declares itself -- not a using-declaration's, not the
                   ;; same function -- is ill-formed: GCC's "'void a::f(int)' conflicts with a previous declaration", at the
@@ -9308,12 +9321,61 @@
 
 (defn- ce-kill! [cells] (when (and *ce-dead* (seq cells)) (swap! *ce-dead* into cells)))
 
+(defn- extend-roots
+  "The expressions whose temporaries a reference bound to the glvalue `e` extends: `e` itself, or the object whose
+  subobject (a member, a base, an element of an array member) `e` designates; of ?: each arm's (cpp-cond-temporary-1224)."
+  [e]
+  (loop [e e]
+    (case (:op e)
+      ;; ([class.temporary]/6.8, `const T &k = n ? static_cast<const T &>(mk()) : c;`: the arm that ran left a temporary, which had
+      ;; ended with the declaration)
+      :cond (into (extend-roots (:then e)) (extend-roots (:else e)))
+      (:field :mfield) (recur (:obj e)) ; (:mfield, `mk().*p`: /6.4)
+      ;; a cast without a user-defined conversion to a glvalue of the operand's object ([class.temporary]/6.6, CWG1376: g++.dg's
+      ;; cpp0x/rv-life.C, static_cast<T&&>(T()) extends the temporary; cpp-90)
+      (:base-lv :derived-lv :reinterpret-lv) (recur (:e e))
+      :deref (let [p (:e e)] (if (= :ptradd (:op p)) (recur (:p p)) [e]))
+      :decay (recur (:e e))
+      :comma (recur (:r e))
+      [e])))
+
+;; cpp-diff-1223: the temporaries a declaration extends ([class.temporary]/6, [dcl.init.list]/6: a reference's, those bound by the
+;; reference members of an aggregate initialized from a list, an initializer_list's array, and theirs), the initializer's and
+;; expressions' maps by identity: no temporary of another full-expression, `int x = f(A{K(1)})`'s, which had lived as long as x
+;; (cpp-right-1225: :all, every temporary but a parameter's object: a range-based for's __range from C++23 on, [class.temporary]/6.10)
+
+;; (cpp-small-1224: a parenthesized list extends nothing, the braced lists in it neither, as g++ and clang++ have it: `RR q(D0{5}, 6);`)
+(defn extended-set [init]
+  (let [m (java.util.IdentityHashMap.)
+        add! (fn [x] (.put m x true))]
+    (letfn [(object [e] ; a prvalue initializing an object that lives as long
+              (case (:op e)
+                (:temp-obj :temp) (walk (:init e))
+                :comma (object (:r e))
+                :cond (do (object (:then e)) (object (:else e)))
+                :std-init-list (do (add! e) (run! walk (:items e)))
+                nil))
+            (walk [i]
+              (when (map? i)
+                (case (:i i)
+                  :bind (doseq [e (extend-roots (:e i))] (add! e) (object e))
+                  :bind-temp (do (add! i) (walk (:init i)))
+                  :list (when-not (:parens i) (run! walk (:items i)))
+                  :zero-then (walk (:then i))
+                  :expr (object (:e i))
+                  nil)))]
+      (walk init))
+    m))
+
 (def ^:dynamic *ce-extends*
-  "The temporaries that the declaration whose initializer is evaluated extends, [class.temporary]/6: {:in? a predicate of their nodes} with
-  :made, a local reference's (cx2-assert-1225), an atom of the cell that the one that ran made, which the block destroys; or :n, static-object's
-  variable's (cpp-owed-3-1225), a counter, their cells marked ::tmp, objects of static storage duration that nothing here destroys; or nil.
-  ce-temporary reads it."
+  "The temporaries that the variable whose initializer is evaluated extends, [class.temporary]/6: {:in? a predicate of the initializers and
+  expressions that make them} (extending, the code generator's own set) with :made, an atom of the cells of those that ran, in order, a block's
+  local's, which the block destroys (cx2-assert-1225), or a static variable's read in another evaluation; or :n, static-object's variable's
+  (cpp-owed-3-1225), a counter, their cells marked ::tmp, objects of static storage duration that nothing here destroys; or nil. ce-temporary
+  reads it."
   nil)
+
+(defn- extending [init] (let [^java.util.IdentityHashMap m (extended-set init)] {:in? (fn [x] (.containsKey m x))}))
 
 (defn- ce-temp! "The cell `c` a temporary of the full-expression." [c] (when *ce-temps* (swap! *ce-temps* conj c)) c)
 
@@ -9421,31 +9483,12 @@
     (if at (ub! at "destroying an object outside its lifetime") (ce-sure! "destroying an object outside its lifetime")))
   (ce-kill! cells))
 
-(defn- ce-extended-temp?
-  "n-review-b: whether the glvalue `e` is a temporary object or a member or base subobject of one, by member access and
-  base conversions alone ([class.temporary]/6: a reference bound to it extends the temporary's lifetime)."
-  [e]
-  (case (:op e)
-    (:temp :temp-obj) true
-    :field (recur (:obj e))
-    :base-lv (recur (:e e))
-    ;; (cpp-packed-ref-1224: and a cast without a user-defined conversion to a glvalue of the operand's object, [class.temporary]/6.6
-    ;; (CWG 1376), as the code generator's extend-roots: `const int &r = static_cast<const int &>(s.i);` of a packed field, whose
-    ;; operand is a temporary of its value, a99929's c1.C's f18 and f5)
-    (:derived-lv :reinterpret-lv) (recur (:e e))
-    false))
-(defn- ce-extend-roots
-  "cx2-assert-1225: the expressions whose temporaries a reference bound to the glvalue `e` extends ([class.temporary]/6), codegen's extend-roots:
-  the arms of ?:, the right operand of a comma, the array of an element: `const T &k = b ? static_cast<const T &>(T(2)) : c;`, whose T(2) had ended
-  with the declaration. The one that runs makes the temporary (*ce-extends*), or none: `b ? id(T(1)) : ...`'s T(1) is the call's argument."
-  [e]
-  (case (:op e)
-    :cond (into (ce-extend-roots (:then e)) (ce-extend-roots (:else e)))
-    :comma (recur (:r e))
-    (:field :mfield) (recur (:obj e))
-    (:base-lv :derived-lv :reinterpret-lv :decay) (recur (:e e))
-    :deref (let [p (:e e)] (if (= :ptradd (:op p)) (recur (:p p)) [e]))
-    [e]))
+(declare ce-init)
+(defn- ce-global-init
+  "cpp-adl-off-1225: the value of a variable of static storage duration of type `t` by its initializer `i`, read in another evaluation: the
+  temporaries it extends live as long, none of that evaluation's."
+  [t i]
+  (binding [*ce-extends* (assoc (extending i) :made (atom []))] (ce-init t i {})))
 
 (defmacro ^:private ce-full-expr
   "The body evaluated as a full-expression: the temporaries it makes die at its end."
@@ -9808,7 +9851,7 @@
   "The location of a temporary of type `t` and value `v`, extended as `k`, ce-extends!'s of its node, asked before its value is evaluated."
   [k t v]
   (let [l (ce-cell-loc v) c (::cell l)]
-    (if (integer? k) (alter-meta! c assoc ::tmp {:n k :ty t}) (do (when k (reset! (:made *ce-extends*) c)) (ce-temp! c)))
+    (cond (integer? k) (alter-meta! c assoc ::tmp {:n k :ty t}) k (swap! (:made *ce-extends*) conj c) :else (ce-temp! c))
     l))
 (defn ce-extended "Its {:n :ty :v}, of its cell." [c] (assoc (::tmp (meta c)) :v @c))
 
@@ -10912,7 +10955,11 @@
                            _ (when (and (abi/class? at) (not emp?) (not (trivial-dtor? (:id at)))
                                         (not (and (or (checking?) *ce-manifest*) (>= (long *cxx-year*) 20)))) ; (the code generator's: cpp-loud-1224)
                                (not-constant "a local with a destructor (" (:name v) ")"))
-                           val (ce-full-expr (cond
+                           ;; (n-review-b, cpp-adl-off-1225: the temporaries the variable extends, a reference's or those bound by an
+                           ;; aggregate's reference members, are none of the full-expression's and end among the block's locals,
+                           ;; [class.temporary]/6; from C++23 a range-based for's all, /6.10)
+                           made (atom []) mark (count (some-> *ce-temps* deref))
+                           val (ce-full-expr (let [value (binding [*ce-extends* (when init (assoc (extending init) :made made))] (cond
                                  ;; (cpp-sweep, the checker: an empty class's user-provided constructor still run, its errors the
                                  ;; evaluation's: cpp1y/constexpr-diag1.C's `Jam j;` whose Jam() calls a function not constexpr)
                                  emp? (do (when (and (checking?) (= :ctor (:i init)) (:body (fnd (:fn init))))
@@ -10936,27 +10983,17 @@
                                                                     ;; its value indeterminate, [basic.indet], nil)
                                                                     (case (:i init) :expr (ce-init (:ty v) init @env) :none (if (and (checking?) (abi/scalar? at)) nil 0) 0))
                                  (and init (or (abi/class? at) (abi/ref? (:ty v))))
-                                 (try (let [ext? (and (abi/ref? (:ty v)) (= :bind (:i init)))
-                                            made (atom nil)
-                                            r (binding [*ce-extends* (when ext? {:in? (let [xs (ce-extend-roots (:e init))] (fn [x] (some #(identical? x %) xs))) :made made})]
-                                                (ce-init (:ty v) init @env))]
-                                        ;; (n-review-b: a reference bound to a temporary's member or base subobject extends the
-                                        ;; temporary's lifetime to the reference's, [class.temporary]/6, `const int& r = S{}.x;`:
-                                        ;; its cell kept out of the full-expression's temporaries; not through a call's result)
-                                        (when (and *ce-temps* (abi/ref? (:ty v)) (or (and (= :bind (:i init)) (ce-extended-temp? (:e init)))
-                                                                                     (and (or (checking?) *ce-manifest*) (= :bind-temp (:i init)))
-                                                                                     (and ext? (ce-loc? r) @made (identical? (::cell r) @made)))
-                                                   (ce-loc? r))
-                                          (let [c (::cell r)]
-                                            (swap! *ce-temps* (fn [ts] (filterv #(not (identical? % c)) ts)))
-                                            ;; (cpp-ce2: an extended temporary ends its life with the block, [class.temporary]/6)
-                                            (when (or (checking?) *ce-manifest*) (swap! ext conj c) (swap! order conj [::ext c]))))
-                                        r)
+                                 (try (ce-init (:ty v) init @env)
                                       (catch arbace.lang.ExceptionInfo x
                                         (if (:codegen/not-constant (ex-data x))
                                           (throw (ex-info (str (.getMessage x) " (in a local's initializer (" (:i init) " of " (:name v) "))") (ex-data x)))
                                           (throw x))))
                                  :else (not-constant "a local's initializer (" (:i init) " of " (:name v) ")")))]
+                                               (when (and (:extend-all x) *ce-temps*)
+                                                 (swap! made into (subvec @*ce-temps* mark)) (swap! *ce-temps* subvec 0 mark))
+                                               (when (or (checking?) *ce-manifest*)
+                                                 (doseq [c @made] (swap! ext conj c) (swap! order conj [::ext c])))
+                                               value))]
                        (let [c (atom (if (or arr? emp? (nil? val)) val (ce-store (:ty v) val)))]
                          (ce-adopt! c [] @c)
                          ;; (h-cpp-consteval: a const or constexpr object, const once initialized)
@@ -10994,17 +11031,18 @@
                                       (ce-full-expr (ce-init (::ret env) (:init s) env)))]
                   :else [:ret 0])
     :expr (do (ce-full-expr (ce-discard (:e s) env)) [:normal])
-    :if (if (zero? (ce-num (ce-eval (:cond s) env))) (if (:else s) (ce-exec (:else s) env) [:normal]) (ce-exec (:then s) env))
+    ;; (cpp-adl-off-1225: a condition, a loop's step and a switch's value are full-expressions, [intro.execution]/5: their temporaries end there)
+    :if (if (zero? (ce-full-expr (ce-num (ce-eval (:cond s) env)))) (if (:else s) (ce-exec (:else s) env) [:normal]) (ce-exec (:then s) env))
     ;; (cpp-ce3, the checker: a loop's iterations bounded by GCC's -fconstexpr-loop-limit, [implimits]: past it GCC's error at the loop)
-    :while (loop [k 0] (if (zero? (ce-num (ce-eval (:cond s) env))) [:normal]
+    :while (loop [k 0] (if (zero? (ce-full-expr (ce-num (ce-eval (:cond s) env)))) [:normal]
                            (let [_ (ce-loop-limit! s k) r (ce-exec (:body s) env)] (case (first r) :ret r :break [:normal] (recur (inc k))))))
     :do (loop [k 0] (let [_ (ce-loop-limit! s k) r (ce-exec (:body s) env)]
                       (case (first r) :ret r :break [:normal]
-                            (if (zero? (ce-num (ce-eval (:cond s) env))) [:normal] (recur (inc k))))))
-    :for (loop [k 0] (if (and (:cond s) (zero? (ce-num (ce-eval (:cond s) env)))) [:normal]
+                            (if (zero? (ce-full-expr (ce-num (ce-eval (:cond s) env)))) [:normal] (recur (inc k))))))
+    :for (loop [k 0] (if (and (:cond s) (zero? (ce-full-expr (ce-num (ce-eval (:cond s) env))))) [:normal]
                          (let [_ (ce-loop-limit! s k) r (ce-exec (:body s) env)]
                            (case (first r) :ret r :break [:normal]
-                                 (do (when (:inc s) (ce-eval (:inc s) env)) (recur (inc k)))))))
+                                 (do (when (:inc s) (ce-full-expr (ce-discard (:inc s) env))) (recur (inc k)))))))
     :break [:break]
     :continue [:continue]
     ;; (cpp-ce3: a statement expression's value, ce-eval's :stmt-expr)
@@ -11019,7 +11057,7 @@
                   ;; the label scan: not a constant rather than a wrong branch)
                   _ (when (some #(ce-has-label? (loop [x %] (if (#{:case :default} (:s x)) (recur (:body x)) x))) items)
                       (not-constant "a switch's label inside a nested statement"))
-                  v (ce-num (ce-eval (:e s) env))
+                  v (ce-full-expr (ce-num (ce-eval (:e s) env)))
                   ;; (cpp-silent-1224: a case label's [LO HI], HI LO's but for a GNU case range)
                   labels (fn [x] (loop [x x ls []] (if (#{:case :default} (:s x)) (recur (:body x) (conj ls (if (= :case (:s x)) [(:v x) (if (contains? x :hi) (:hi x) (:v x))] :default))) ls)))
                   hit (or (first (keep-indexed (fn [i x] (when (some #(and (vector? %) (every? number? %) (<= (ce-num (first %)) v (ce-num (second %)))) (labels x)) i)) items))
@@ -11397,7 +11435,7 @@
               c (or (get v ck)
                     (let [i (binding [*vci-active* (conj *vci-active* id)] (or (:ce-linit v) (:sinit v) (:ginit v) (global-init id)))
                           mv (if *ce-static* (atom {}) *ce-moved*)
-                          x (binding [*ce-in-call* true *vci-active* (conj *vci-active* id) *ce-moved* mv] (ce-init (:ty (var* id)) i {}))
+                          x (binding [*ce-in-call* true *vci-active* (conj *vci-active* id) *ce-moved* mv] (ce-global-init (:ty (var* id)) i))
                           c (atom x :meta (cond-> {::shared true} (not (:tls v)) (assoc ::var id)))]
                       (when *ce-static* (reset! c (binding [*ce-moved* mv] (ce-adopt! c [] x) (ce-settled x))))
                       (upd-var! id assoc ck c)
@@ -11439,7 +11477,7 @@
                ;; (cpp-ce2: one cell a variable in an evaluation, so that two of its lvalues are one location: `&g == &g`)
                (if-let [c (some-> *ce-unknown* deref (get [:global (:id e)]))]
                  {::cell c ::path []}
-                 (let [c (atom (ce-keep-pos #(binding [*ce-in-call* true] (ce-init (:ty v) (or (:ginit v) (:sinit v) (:cx-linit v)) {}))) :meta {::outer true})]
+                 (let [c (atom (ce-keep-pos #(binding [*ce-in-call* true] (ce-global-init (:ty v) (or (:ginit v) (:sinit v) (:cx-linit v))))) :meta {::outer true})]
                    (ce-adopt! c [] @c)
                    (when *ce-const* (swap! *ce-const* conj c))
                    (when *ce-unknown* (swap! *ce-unknown* assoc [:global (:id e)] c))
@@ -11451,7 +11489,7 @@
                (and (not (checking?)) (:cg-constexpr v) (#{:global :member-static} (:storage v)) (map? (:ginit v)) (not= :none (:i (:ginit v)))
                     (not (abi/ref? (:ty v))) (abi/class? (abi/unq (:ty v))))
                ;; (cpp-owed-4-1225: ::shared too: `int r = n.m;` of a mutable m had been the initializer's 1, not the 7 written since)
-               (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (:ginit v) {})) :meta {::shared true})]
+               (let [c (atom (binding [*ce-in-call* true] (ce-global-init (:ty v) (:ginit v))) :meta {::shared true})]
                  (when *ce-const* (swap! *ce-const* conj c))
                  {::cell c ::path []})
                ;; (cpp-ce, the checker: a scalar variable usable in constant expressions outside the evaluation -- constexpr,
@@ -11726,8 +11764,6 @@
                                                  (catch arbace.lang.ExceptionInfo x (when (:cx/sure (ex-data x)) (throw x)))))
                                           ::empty)
                                         (let [x (ce-init pt i env)]
-                                          ;; (cpp-loud-1224: a reference parameter's temporary, destroyed at the call's full-expression's end)
-                                          (when (and (not (checking?)) (= :bind-temp (:i i)) (ce-loc? x)) (ce-temp! (::cell x)))
                                           (ce-store pt x))))]
                            (ce-adopt! c [] @c)
                            c)]))
@@ -11896,15 +11932,16 @@
       ;; "'constexpr Jam::Jam()' called in a constant expression" at the construction too, as for a call; cpp1y/constexpr-diag1.C)
       (try
       (binding [*ce-in-call* true *ce-mi-at* nil]
+        ;; (cpp-adl-off-1225: each mem-initializer a full-expression, [class.base.init]/7: its temporaries had ended with the constructor)
         (if-let [d (:delegate ti)]
-          (reset! cell (ce-adopt! cell [] (ce-init {:k :class :id cid} d env2)))
+          (reset! cell (ce-adopt! cell [] (ce-full-expr (ce-init {:k :class :id cid} d env2))))
           (do (binding [*ce-bases* (if (checking?) (conj *ce-bases* cell) *ce-bases*)]
                 (doseq [b (:bases ti)]
-                  (swap! cell assoc [:b (:base b)] (ce-adopt! cell [[:b (:base b)]] (binding [*ce-mi-at* (:at b)] (ce-init {:k :class :id (:base b)} (:init b) env2))))))
+                  (swap! cell assoc [:b (:base b)] (ce-adopt! cell [[:b (:base b)]] (binding [*ce-mi-at* (:at b)] (ce-full-expr (ce-init {:k :class :id (:base b)} (:init b) env2)))))))
               (doseq [fl (:fields ti)]
                 (let [ft (:ty (nth (:fields c) (:field fl)))]
                   (when-not (and (= :none (:i (:init fl))) (not (abi/class? (abi/unq ft))))
-                    (swap! cell assoc (:field fl) (ce-adopt! cell [(:field fl)] (bf-wrap (nth (:fields c) (:field fl)) (ce-store ft (binding [*ce-mi-at* (:at fl)] (ce-init ft (:init fl) env2)))))))))))
+                    (swap! cell assoc (:field fl) (ce-adopt! cell [(:field fl)] (bf-wrap (nth (:fields c) (:field fl)) (ce-store ft (binding [*ce-mi-at* (:at fl)] (ce-full-expr (ce-init ft (:init fl) env2))))))))))))
         (ce-exec (:tbody f) env2))
       (catch arbace.lang.ExceptionInfo x
         (let [d (ex-data x)]
@@ -11982,8 +12019,8 @@
       :bind (ce-lv (:e i) env)
       ;; (cpp-ce2, the checker: the temporary a full-expression's, [class.temporary]/4 -- a reference variable's declaration takes it
       ;; out, ce-exec's lifetime extension; a return statement's dies at its end, [class.temporary]/6.11)
-      :bind-temp (let [n (ce-extends! i) v (ce-init (:ty i) (:init i) env)
-                       l (if (or n (checking?)) (ce-temporary n (:ty i) v) (ce-cell-loc v))]
+      ;; (cpp-loud-1224: a reference parameter's too, destroyed at the call's full-expression's end)
+      :bind-temp (let [k (ce-extends! i) l (ce-temporary k (:ty i) (ce-init (:ty i) (:init i) env))]
                    (if (:to i) (update l ::path into (or (ce-base-path (:id (abi/unq (:ty i))) (:to i)) (not-constant "a base subobject"))) l))
       :ctor (if cls? (ce-construct (:id u) (:fn i) (:args i) env nil) (not-constant "a constructor's call for " (pr-str t)))
       :zero-then (if cls? (ce-construct (:id u) (:fn (:then i)) (:args (:then i)) env (ce-zero-of u)) (not-constant "an initializer :zero-then"))
@@ -12112,13 +12149,13 @@
 (defn static-object
   "cpp-owed-3-1225, the code generator: `f` of the value that the initializer `i` gives an object of static storage duration or a reference, of type
   `t`, when it is a constant initializer, [basic.start.static]/2, else nil. The addresses in it are locations, ce-place's, the object's own too: a
-  constexpr function's result `S{&g[1]}`, `L(int n) : self(this)`, a literal's character, a temporary that it extends (`extended?` of its node).
+  constexpr function's result `S{&g[1]}`, `L(int n) : self(this)`, a literal's character, a temporary that it extends (extending).
   `f` is called within the evaluation."
-  [t i extended? f]
+  [t i f]
   (when-not (checking?)
     (try (binding [*ce-static* true *ce-gaddr* nil *ce-manifest* true *ce-fnptr* true *ce-steps* (atom 0) *ce-const* (atom #{}) *ce-pos* (atom nil) *ce-dead* (atom #{})
                    *ce-temps* (atom []) *ce-unknown* (atom {}) *ce-heap* (atom {}) *ce-moved* (atom {}) *ce-heap-top* nil
-                   *ce-extends* {:in? extended? :n (atom 0)}]
+                   *ce-extends* (assoc (extending i) :n (atom 0))]
            ;; (`N g;` of `struct N { int x = 1; int y; }`: y left without a value, no constant for g++ 15.2 and clang++ 23, nor, as g++ has it, `N g = N();`)
            (let [i ((fn own [i] (cond (= :zero-then (:i i)) (:then i) (and (= :list (:i i)) (empty? (:items i)) (:fill i)) (update i :fill own) :else i)) i)
                  v (binding [*ce-heap-top* true] (ce-full-expr (ce-init t i {}))) c (atom v)]
@@ -12325,10 +12362,11 @@
                                      (if (abi/mptr? mt) (let [to (:to (:ty (mptr-fn-node %)))] (or (= to (:to mt)) (= (dissoc to :nx) (:to mt)))) (= (:ty g) ft))))]
     (when-let [f (or (first (filter same? (concat (:fns e) (:cx-statics e))))
                      (when-let [h (and (:tset e) (:fnaddr-specs @hooks))] (first (filter same? (h (:tset e) ft)))))]
-      (if (abi/mptr? mt) (mptr-fn-node f) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}))))
+      (if (abi/mptr? mt) (mptr-fn-node f) (fnaddr-node f)))))
 
 (defn mptr-fn-node [fid]
   (let [f (fnd (nx-typed fid))]
+    (cx-addressed! fid)
     {:op :mptr-fn :fn fid :ty {:k :mptr :cls (:cls f) :to (cond-> (:ty f) (:cq f) (assoc :cq true) (:vq f) (assoc :vq true)
                                                               (:refq f) (assoc :refq (:refq f))
                                                               ;; (cpp-rt-own4, the code generator: a noexcept member function's type is
@@ -12451,7 +12489,7 @@
       ;; (cpp-diff-6-1224, the code generator: the set kept beside its function for the target type to choose from: `int (*p)(int) = s` of
       ;; `int s(char)` and `template <class T> int s(T)` was s(char); cpp-checker-right-2-1224: the checker's too, which had refused it)
       (= :fnset (:op e)) (if-let [f (when-let [f (fn-matching e nil)] (cx-nx-needed! (fnd f)) f)] ; (the one function selected: its specifier needed)
-                           (after-object (:obj e) (cond-> {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+                           (after-object (:obj e) (cond-> (fnaddr-node f)
                              (and (seq (:tmpls e)) (not (:obj e))) (assoc :set e)))
                            e)
       (= :mptr-fnset (:op e)) (if (and (= 1 (count (:fns e))) (not (:open e)))
@@ -13178,7 +13216,7 @@
   (let [e (if (and (= :fnset (:op e)) (abi/ptr? (abi/unq t)) (abi/fn? (:to (abi/unq t))))
             (if-let [f (fn-matching e (:to (abi/unq t)))]
               ;; (cpp-owed-3-1225: `int (*f)(int) = mk().s;` of two s evaluates mk() too, as of one, rv's)
-              (after-object (:obj e) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
+              (after-object (:obj e) (fnaddr-node f))
               (do (cx-fnaddr-sure-miss! e (:to (abi/unq t)))
                   ;; (cpp-tmpl-c, the checker: a template-id whose written arguments surely fail every template of the set,
                   ;; [temp.arg.explicit]/2-3 with [over.over]/2: GCC's "no matches converting function 'bar' to type ...", its
@@ -13211,7 +13249,7 @@
                                           (when-let [h (:fnaddr-sure-none? @hooks)] (h (:set e) (:to (abi/unq t)))))
                                  (fail :overload "no matches converting function '" (or (:name (:set e)) "") "' to the pointer's function type"))
                                nil)))]
-            {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}
+            (fnaddr-node f)
             e)
         ;; (cpp-sema-inst (5): `&f<int>` of templates alone, its specializations all surely without the target's type or their
         ;; constraints satisfied: GCC's "no matches converting function", [over.over]/2 and /5; cpp2a/concepts-fn1.C's
@@ -17397,7 +17435,7 @@
           ;; [over.over]: `int (&f)(int) = twice;`, a conversion function template's `return twice;`)
           (and (= :fnset (:op e)) (abi/fn? (abi/unq pt)))
           (if-let [f (fn-matching e (abi/unq pt))]
-            {:i :bind :e {:op :deref :e (after-object (:obj e) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr}) :ty (:ty (fnd f)) :cat :lv}}
+            {:i :bind :e {:op :deref :e (after-object (:obj e) (fnaddr-node f)) :ty (:ty (fnd f)) :cat :lv}}
             (fail :init "no function of the set matches the reference"))
           ;; (cpp-packed-ref-1224: a packed field, packed-lv?, bound directly only by a reference to a packed class; another
           ;; reference refused or bound to a temporary of its value, as g++ 15.2 makes it, in both modes: packed-bind)
@@ -20610,6 +20648,27 @@
 
 (declare cast-expr)
 
+(def ^:private tmpl-of "arbace.cpp.template's tmpl, which requires this namespace." (delay (deref (requiring-resolve 'arbace.cpp.template/tmpl))))
+
+(defn- adl-off?
+  "cpp-adl-off-1225: whether the call of the overload set `callee` makes no argument-dependent lookup ([basic.lookup.argdep]/1, /3): its name in
+  parentheses, or the ordinary lookup found a class's member, or a block's declaration of a function that is no using-declaration (the innermost
+  scope declaring the name a block's; `extern void f(char); using M::f; f (s);`, lookup/koenig15.C)."
+  [ctx callee]
+  (let [nm (:name callee)]
+    (boolean
+     (and nm (not (:qualified callee)) (not (:obj callee))
+          (or (:paren callee)
+              (some #(:cls (fnd %)) (:fns callee))
+              (some #(let [t (@tmpl-of %)] (and (:cls (:scope t)) (not (:friend-cls t)))) (:tmpls callee))
+              (loop [sc (:scope ctx)]
+                (when sc
+                  (let [es (some-> ^java.util.HashMap (:names sc) (.get nm))]
+                    (if (seq es)
+                      (and (#{:block :fn} (:kind sc))
+                           (some #(and (= :fn (:e %)) (not (:cx-using %)) (not (:block-using %)) (not (:ucls %))) es))
+                      (recur (:parent sc)))))))))))
+
 (defn- analyze-call* [ctx callee args]
   (case (:op callee)
     ;; (cpp-rt-own4: an explicit destructor call of a class not complete where analyzed, member-expr's :late-dtor; the
@@ -20641,6 +20700,8 @@
                  ;; the function templates' specializations their deduction from the arguments declares
                  ;; (cpp-loud-1224, the code generator: an unqualified call in a member function gives a template with an explicit object
                  ;; parameter `*this` to deduce from, [over.call.func]/3)
+                 no-adl (adl-off? ctx callee)
+                 callee (if no-adl (assoc callee :no-adl true) callee)
                  tcands (when-let [h (:call-candidates @hooks)]
                           (h (if (and (not (checking?)) (:implicit-this callee) (not (:obj callee)) (:this-type ctx) (seq (:tmpls callee)))
                                (assoc ctx :xobj-obj (fn [] (deref-node (this-expr ctx)))) ctx)
@@ -20670,20 +20731,8 @@
                  ;; the std::chars_format argument, a better match than the template, from_chars(double&) calling itself)
                  ;; (queue 602, the checker: a qualified name finds no function a friend declaration alone declared,
                  ;; [namespace.memdef]/3: lookup/friend19.C's ::foo (X()))
-                 ;; (cpp-sema-ovl, the checker: [basic.lookup.argdep]/3.2, unqualified lookup finding a block-scope declaration of a
-                 ;; function that is no using-declaration -- the innermost scope declaring the name a block's -- performs no
-                 ;; argument-dependent lookup: lookup/koenig15.C's `extern void f(char); using M::f; f (s);`)
-                 no-adl (and (checking?) (not (:qualified callee)) (:name callee)
-                             (let [nm (:name callee)]
-                               (loop [sc (:scope ctx)]
-                                 (when sc
-                                   (let [es (some-> ^java.util.HashMap (:names sc) (.get nm))]
-                                     (if (seq es)
-                                       (and (#{:block :fn} (:kind sc))
-                                            (some #(and (= :fn (:e %)) (not (:cx-using %)) (not (:ucls %))) es))
-                                       (recur (:parent sc))))))))
-                 _ (when-not (or no-adl (:qualified callee) (:obj callee) (:cx-paren callee) any-method) (cx-adl-needed! args))
-                 cands (concat (let [acls (if (and (checking?) (or no-adl (:qualified callee))) #{} (adl-classes args))] (filter #(friend-visible? acls (fnd %)) own-fns)) tcands (when (and (not (:obj callee)) (not any-method) (not (and (:qualified callee) (not (checking?)))))
+                 _ (when-not (or no-adl (:qualified callee) (:obj callee) any-method) (cx-adl-needed! args))
+                 cands (concat (let [acls (if (or no-adl (and (checking?) (:qualified callee))) #{} (adl-classes args))] (filter #(friend-visible? acls (fnd %)) own-fns)) tcands (when (and (not (:obj callee)) (not any-method) (not (and (:qualified callee) (not (checking?)))))
                                  (cond->> (if no-adl [] (adl-fns args (or (:name callee) (:name (first ms)))))
                                    (and (checking?) (:qualified callee)) (remove #(:friend-cls (fnd %)))
                                    ;; (cpp-sema-rest (2), the checker: argument-dependent lookup's functions that are no templates
@@ -21890,7 +21939,8 @@
                                      (throw (ex-info (ex-message f) (assoc (ex-data f) :cx/node nexpr))))
                                    (convert-scalar (class->scalar ctx x) abi/ulong* false)))
      :init (if nexpr
-             (cond (nil? initn) (init-for et nil ctx :default)
+             ;; (cpp-adl-off-1225: `new E[2][3]`'s, each row's a list itself: the array's fill, not its list, which constructed each row's first alone)
+             (cond (nil? initn) (let [i (init-for et nil ctx :default)] (if (= :list (:i i)) {:i :list :items [] :fill i} i))
                    ;; (cpp-diff-5-1224, the code generator: an array of characters from a string literal, `new char[8]("abc")` or in
                    ;; braces, [dcl.init.string]: its code units, the terminating null and zeros; and C++20's `new int[3](1, 2)`,
                    ;; [dcl.init.general]/16.5: each expression its element, the others value-initialized -- all had been zeros)
@@ -24321,8 +24371,8 @@
     "AddrLabelExpr" (if (checking?) {:op :addr-label :label (:_label n) :ty (abi/ptr abi/void) :cat :pr} (fail :expr "expression AddrLabelExpr"))
     "ImaginaryLiteral" (if (checking?) {:op :imag-lit :ty {:k :complex :of abi/double*} :cat :pr} (fail :expr "expression ImaginaryLiteral"))
     "GNUNullExpr" {:op :int :v 0 :ty abi/long* :cat :pr}
-    ;; (cx2-assert-1225: a function's name in parentheses, which no argument-dependent lookup follows, [basic.lookup.argdep]/1: cx-adl-needed!)
-    "ParenExpr" (let [x (analyze ctx (first (kids n)))] (if (and (checking?) (= :fnset (:op x))) (assoc x :cx-paren true) x))
+    ;; (cpp-adl-off-1225: a function's name in parentheses, which no argument-dependent lookup follows, adl-off?)
+    "ParenExpr" (let [x (analyze ctx (first (kids n)))] (if (= :fnset (:op x)) (assoc x :paren true) x))
     "DeclRefExpr" (let [x (name-expr ctx n)]
                     ;; (cpp-sema-types, the checker: [class.access]/1-2 with [temp.arg.type], a template-id's type argument in a
                     ;; qualified name's nested-name-specifier names its member types where it appears: `A<B::X>::i` with B's X
@@ -24454,7 +24504,7 @@
                                            ;; (queue 514, the checker: the address of a name that is one function and no template
                                            ;; is typed by it exactly, :one, so a deduction from it may fail surely)
                                            ;; (cpp-requires-1224, the code generator: the object expression evaluated, `&gr().g<3>`)
-                                           (cond->> (cond-> (do (cx-nx-needed! (fnd f)) {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
+                                           (cond->> (cond-> (do (cx-nx-needed! (fnd f)) (fnaddr-node f))
                                              (and (empty? (:tmpls e)) (< 1 (count (distinct (:fns e))))) (assoc :set e)
                                              ;; (cpp-diff-6-1224, the code generator: a set with function templates, `&s` for an int (*)(int);
                                              ;; cpp-checker-right-2-1224: the checker's too)
@@ -26130,7 +26180,7 @@
                    (let [f (first (:fns e)) g (fnd f)] (when (and g (not (and (:cls g) (not (:static g))))) f)))
                  (when (and (not (checking?)) (= :fnset (:op e)) (empty? (:fns e)) (not (:obj e))) ; (cpp-loud-1224: `auto &r = tf<short>;`)
                    (when-let [h (:single-spec @hooks)] (h e))))]
-    {:op :deref :e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr} :ty (:ty (fnd f)) :cat :lv}
+    {:op :deref :e (fnaddr-node f) :ty (:ty (fnd f)) :cat :lv}
     e))
 
 (defn implicit-inst?
@@ -26238,7 +26288,7 @@
                 ;; (an overload set's type before))
                 e (if-let [f (when (and (= :fnset (:op e)) (nil? (fn-matching e nil)) (empty? (:fns e)))
                                (when-let [h (:single-spec @hooks)] (h e)))]
-                    (if (and (:cls (fnd f)) (not (:static (fnd f)))) e {:op :fnaddr :fn f :ty (abi/ptr (:ty (fnd f))) :cat :pr})
+                    (if (and (:cls (fnd f)) (not (:static (fnd f)))) e (fnaddr-node f))
                     e)
                 et (if (abi/class? (abi/unq (:ty e))) (abi/unq (:ty e)) (abi/unq (:ty (rv e))))]
             (cond-> et (:c t) (assoc :c true) (:v t) (assoc :v true)))
@@ -29020,7 +29070,8 @@
                             (some #(and (map? %) (= :var (:op %)) (= (:id v) (:id %))) (tree-seq coll? (fn [c] (if (map? c) (vals c) (seq c))) i)))
                      ;; (cpp-last-f: an initializer reading the variable itself, ce-init-self: cpp0x/constexpr-array12.C)
                      (ce-init-self (:ty v) i (:id v))
-                     (ce-init (:ty v) i {}))]
+                     ;; (cpp-adl-off-1225: the temporaries it extends no full-expression's: `constexpr G g{7};` of `const int &r`, static as g is)
+                     (ce-global-init (:ty v) i))]
              ;; (cpp-sweep: [expr.const]/13-14, a constant expression's object has no indeterminate subobject: a scalar member
              ;; of a non-union class a constexpr constructor left uninitialized makes the variable's initializer no constant
              ;; expression, GCC's error at the variable; cpp2a/constexpr-init1.C's s2)
@@ -29444,10 +29495,15 @@
   []
   (when-let [late (seq (some-> *cx-late-sasserts* deref))]
     (let [bare (fn [t] (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t)))
+          ;; (cpp-adl-off-1225, a32a's y4.cpp: a function's definition; a template's that nothing calls is not instantiated, [temp.inst]/4-5:
+          ;; `Never<T> body() { throw 1; }` of a class template; a virtual one may be, and g++ and clang++ do)
+          defined? (fn [f] (and (:body f)
+                                (or (not (or (:tinst f) (and (:cls f) (abi/implicit-inst? (:cls f))))) (:virtual f)
+                                    (:cx-addressed f) (contains? (some-> *cx-odr-fns* deref) (:id f)) (some-> (:cls f) abi/cls :explicit-inst-def))))
           ;; (an object of it: a variable defined, a parameter or a result by value of a function defined)
           objs (into #{} (keep (fn [t] (when (map? t) (let [u (bare t)] (when (abi/class? u) (:id u))))))
-                     (concat (for [[_ v] @*vars* :when (or (:defined v) (and (:fn v) (not (:cx-block-extern v)) (contains? #{:local :param :static-local} (:storage v)) (:body (fnd (:fn v)))))] (:ty v))
-                             (for [[_ f] @*fns* :when (:body f) t (cons (:ret (:ty f)) (:ps (:ty f)))] t)))]
+                     (concat (for [[_ v] @*vars* :when (or (:defined v) (and (:fn v) (not (:cx-block-extern v)) (contains? #{:local :param :static-local} (:storage v)) (defined? (fnd (:fn v)))))] (:ty v))
+                             (for [[_ f] @*fns* :when (defined? f) t (cons (:ret (:ty f)) (:ps (:ty f)))] t)))]
       (doseq [[cid e n] late]
         (if (sassert-needed? objs cid)
           (*on-refusal* e n)

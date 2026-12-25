@@ -1,0 +1,4 @@
+// A guide written `explicit` in direct and in copy initialization, where the constructor's is taken (cpp-guides-1225).
+extern "C" int printf(const char *, ...); template <class T> T &&dv(); struct No {}; struct Z { template <class T> Z(const T &) { } }; template <class T> struct Own { T *p = 0; Own() { } Own(T &t) : p(&t) { } }; template <class V> concept cls = __is_class(V); template <class V> concept big = sizeof(V) > 4; template <class V> concept bigi = big<V> && __is_same(V, long); template <class A, class B> concept same = __is_same(A, B);
+template <class V> struct E { E(V) { } E(V, int) { } E(Z) { } }; template <class R> explicit E(R *) -> E<No>; 
+int main() { int k = 0; E a(&k); E b = &k; E c{&k}; printf("%d %d %d\n", same<decltype(a), E<No>>, same<decltype(b), E<int *>>, same<decltype(c), E<No>>); }

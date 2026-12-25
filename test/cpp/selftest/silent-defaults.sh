@@ -67,6 +67,8 @@
 # cpp-implicit-three-1225: throw-moves, -years, -17, -20 (g++'s output, clang++'s too at C++23), throw-parenthesized (clang++'s), what a throw's operand is
 # copied or moved by; virtual-implicit-assign, virtual-assign-* (refused), an implicit operator= over a virtual one; virtual-slots (clang++'s, the ABI's
 # order); defaulted-const-copy, a `const X &` copy defaulted where the implicit one takes `X &`.
+# cpp-adl-off-1225: adl-off-*, where argument-dependent lookup is off ([basic.lookup.argdep]/1, /3): a name in parentheses, a class's member, a
+# block's declaration (the associated namespace's function was called, 1 for 2); -wrong-*, a name nothing else finds, refused by name.
 # SILENT_ONLY="NAME..." runs those alone. No compiler.
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
