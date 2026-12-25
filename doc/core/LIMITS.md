@@ -49,19 +49,19 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | an object, structure or union of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused in gcc's words | c/SPEC §13.1 | test/c/refused/sizes.c | built |
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
 | `<immintrin.h>`'s `_mm_rcp_ps`, `_mm_rsqrt_ps`, `_mm256_rsqrt_ps` (a processor's own table) | declared only: a call is refused, or stops: "undefined function _mm_rsqrt_ps"; other names not in c/include are not declared | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
-| C23's `roundeven`, `roundevenf`, `roundevenl` of a value that is no constant | the link refuses it by name, as gcc's does here: musl 1.2.6 neither declares nor defines it (gcc has it in line only with `-msse4.1`); a constant is folded | c/SPEC §7.9 | the link | built (gcc's answer) |
+| C23's `roundeven`, `roundevenf`, `roundevenl` of a value that is no constant | ci stops at the call, "undefined function roundeven"; an executable's link refuses it by name, as gcc's does here: musl 1.2.6 neither declares nor defines it (gcc has it in line only with `-msse4.1`); a constant is folded | c/SPEC §7.9 | the link | built (gcc's answer) |
 | `scalar_storage_order` big-endian, attribute or pragma | refused by name | c/SPEC §7.9, §14 | class `scalar-storage-order` | user 12-22 |
 | `ms_abi` and other calling conventions; address spaces; `weakref`, `ifunc`; `#pragma weak`, `redefine_extname`; options that change the layout | refused by name | c/SPEC §5.6, §14 | classes `by-design`, `abi`, `refused-option` | batch 12-22 |
 | `__bf16`, `_Float128x` arithmetic; integers of complex type past what gcc's tests use | refused by name | c/SPEC §14 | classes `by-design`, `complex-int` | batch 12-22 |
 | a builtin ci lacks | refused: "not implemented by ci" | c/SPEC §14 | class `missing-builtin` | built |
-| variable length arrays inside structures, a bit-field after one, `sizeof` of some | refused: "sizeof of a variably modified type" and its kin | c/SPEC §6.2 | class `vla` | batch 12-22 |
-| `__builtin_apply` and `__builtin_apply_args` beyond plain integer and double arguments; `#embed` inside an initializer; file-scope assembly with data or relocations | refused: "(not built)" | c/SPEC §14 (not `#embed`) | none | built |
+| a variable length array inside a structure works (CS106); not the offset of a member after one inside an anonymous member, a parameter of such a structure type, or a bit-field after one (refused from c-vla-bits-1225; before it, laid over the array in silence) | refused: "the offset of a member after one of variable size", "a parameter's place", "a bit-field after a member of variable size" | c/SPEC §6.2 | class `vla` | batch 12-22 |
+| `__builtin_apply` and `__builtin_apply_args` with an aggregate, a wide or a `long double`; file-scope assembly with data or relocations | refused: "(not built)" | c/SPEC §14 | none | built |
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
 | `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
 | a 32-bit parameter of a function called through a pointer of another type | **unchecked**: keeps the caller's 64 bits | c/SPEC §13.2 | test/c/call-types/r4a.c, `r4.limit` | asked |
 | other undefined behaviour: uninitialized objects, bounds, races, `i++ + i++` | **unchecked**: ci's memory decides; the checked mode reports bad addresses | c/SPEC §13.2 | class `ub` | batch 12-22 |
-| arithmetic of two NaN constants | other: the default NaN, gcc gives the first operand's payload | §61 | none | built |
+| arithmetic of two NaN constants in cgo and c2r | other: the default NaN, gcc gives the first operand's payload (ci gives gcc's) | §61 | none | built |
 
 ### By road
 
