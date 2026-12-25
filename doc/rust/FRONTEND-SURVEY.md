@@ -9535,6 +9535,21 @@ What this road lacks, data and not a rule, each refused by name:
 - the shim of a tuple constructor that only a body of alloc's names (btree's `Peeked::A`: `BTreeSet`'s intersection, k02), where rustc's record is used;
 - `Box<dyn Error>::downcast` (h05), async and gen (e18, h01, h02), as §15.5 of doc/core/SPEC.md has them.
 
+## As built: what a static's initializer reads through a pointer (rust-const-stale-1225)
+
+`eval-promoted` keeps values, not places: a borrow's allocation is a copy of the local's value. Two reads were wrong in silence:
+- **a local written again after its borrow**: `static A: i32 = { let mut x = 1; let p = &raw const x; x = 2; unsafe { *p } }` was 1 (rustc: 2). A write to a
+  lent local is now refused where a local that is read later (MaybeLiveLocals, passes' `live-after`) holds a pointer that reaches the copy, whatever kind of
+  pointer it is: a `transmute` or another function cuts a reference's lifetime from its local's, and the borrow checker takes the write (b216, b217; the
+  first rule let plain references by, and was wrong there). To write the copy too would want places instead of values, a machine of its own;
+- **a pointer into an allocation**: `let r = &s.1; *r` gave all of `s`, so `static A: i32` was 8 bytes long and read `s.0`. A read now starts at the pointer's
+  offset and takes as much as its type says.
+
+What else a body may do, each asked of rustc 1.99.1. Right: a local borrowed anew at each turn of a loop, by a reference or by a call; one written again
+with no pointer to it read later, though one be in scope (b218); an element or a whole array by a cast pointer. Refused by name: every write through a reference or a pointer, a field's, `mem::swap`
+and `mem::replace`, a const fn's `&mut`, `Cell::replace` (doc/core/LIMITS.md §4). None of these wrong.
+In a `const`, a run without a record refuses any borrow. Probes b214 to b218; the faults rf-const-offset and rf-const-stale.
+
 ## As built: where the front went on without knowing (rust-silent-1224)
 
 A reading of `arbace/rust/front/` and the lowering for each place where the front met something it did not know, or knew wrong, and went on

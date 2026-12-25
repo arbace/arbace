@@ -3,7 +3,7 @@
 (in-ns 'go.arbace.jrt)
 
 (go/file "thread_test.go"
-  :imports [[io "io"] [strconv "strconv"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [testing "testing"] [time "time"]])
+  :imports [[io "io"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [testing "testing"] [time "time"]])
 
 (go/func TestCurrentThreadPerGoroutine
   "Each goroutine has its own Thread, found again on every call; Go's goroutines get adopted
@@ -331,6 +331,80 @@ non-daemon threads, not for daemons.\n"
     (when (not (strings/HasPrefix out "Exception in thread \"main\" java.lang.RuntimeException: main failed\n"))
       (.Errorf t "main's message: %q" out))))
 
+(go/func TestRunMainEnd
+  "The end of main (java-main-aot-1225; Java 26's answers): a thread that joins main goes on once main returned, main then
+terminated, without a group or a handler; the thread that runs the shutdown is DestroyJavaVM; a main without a handler of its
+own answers its group; what a handler throws is one line of the JVM's.\n"
+  [^{:tag (* testing/T)} t]
+  (let [^string seen ""
+        run (fn [^{:tag (func [])} body]
+              (let [done (make (chan (struct)))]
+                (go ((fn []
+                       (defer (close done))
+                       (RunMain body)
+                       (set! seen (+ seen " by " (.String (.GetName__String (CurrentThread))))))))
+                (<! done)))]
+    (run (fn []
+           (let [m (CurrentThread)
+                 th (Thread_New_Runnable
+                      (RunnableOf (fn []
+                                    (.Join__V m)
+                                    (set! seen (+ seen (.String (StrOfObj (.GetState__Thread_State m)))))
+                                    (when (and (== (.GetThreadGroup__ThreadGroup m) nil)
+                                               (== (.GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler m) nil))
+                                      (set! seen (+ seen ", no group"))))))]
+             (when (!= (.GetUncaughtExceptionHandler__Thread_UncaughtExceptionHandler m)
+                       (conv Thread_UncaughtExceptionHandler (.GetThreadGroup__ThreadGroup m)))
+               (.Error t "main's handler is not its group"))
+             (.SetDaemon_Z__V th false)
+             (.Start__V th))))
+    (when (!= seen "TERMINATED, no group by DestroyJavaVM")
+      (.Errorf t "main's end: %s" seen)))
+  ;; the program's start, Go's package main, is no Java frame
+  (when (or (not (.-elide (demangle "main.main"))) (not (.-elide (demangle "main.main.func1"))) (.-elide (demangle "tq.main")))
+    (.Error t "main.main's frame")))
+
+(go/func TestMainNumberFreedOnce
+  "main's thread number is freed when main ends, not again when its Thread is collected, by when DestroyJavaVM has the
+number (the review of java-main-aot-1225): two threads of one number would share their monitors.\n"
+  [^{:tag (* testing/T)} t]
+  (let [done (make (chan (struct)))]
+    (go ((fn []
+           (defer (close done))
+           (RunMain (fn []))
+           (let [d (CurrentThread)
+                 mine (.Load (.-num d))]
+             (for [i 0] (< i 20) (inc! i)
+               (runtime/GC)
+               (time/Sleep (* 5 time/Millisecond)))
+             (when (!= (threadByNum mine) d)
+               (.Errorf t "number %d is not DestroyJavaVM's" mine))
+             (.Lock numMu)
+             (defer (.Unlock numMu))
+             (let [seen (make (map uint64 int))]
+               (range [_ n numFree] (inc! (aget seen n)))
+               (range [n c seen]
+                 (when (> c 1)
+                   (.Errorf t "number %d is free %d times" n c)))
+               (when (!= (aget seen mine) 0)
+                 (.Errorf t "number %d of the running thread DestroyJavaVM is free" mine)))
+             (runtime/KeepAlive d)))))
+    (<! done)))
+
+(go/func TestHandlerThrows
+  "An exception a handler throws: the JVM's one line, its class alone.\n"
+  [^{:tag (* testing/T)} t]
+  (let [h (addr (lit testHandler :f (fn [^Thread_I _ ^Throwable_I _]
+                                      (panic (Thrown (IllegalStateException_New_String (Str "ignored")))))))
+        th (Thread_New_Runnable_String (RunnableOf (fn [] (panic (Thrown (RuntimeException_New_String (Str "x")))))) (Str "tn"))
+        (values out _) (withCapturedHost
+                         (fn []
+                           (.SetUncaughtExceptionHandler_Thread_UncaughtExceptionHandler__V th h)
+                           (.Start__V th)
+                           (.Join__V th)))]
+    (when (!= out "\nException: java.lang.IllegalStateException thrown from the UncaughtExceptionHandler in thread \"tn\"\n")
+      (.Errorf t "a throwing handler: %q" out))))
+
 (go/func TestThreadNumbersRecycled
   "Thread numbers stay small however many threads come and go (the lock word's 22 bits).\n"
   [^{:tag (* testing/T)} t]
@@ -384,6 +458,8 @@ non-daemon threads, not for daemons.\n"
 null once terminated; activeCount and enumerate over the live platform threads; subgroups; the priority within the
 group's maximum; toString; Thread(group, task, name, 0, false) inherits no inheritable thread locals.\n"
   [^{:tag (* testing/T)} t]
+  ;; a subgroup is held weakly: the earlier tests' (jb5_test.go's) are counted below until they are collected
+  (runtime/GC)
   (let [me (CurrentThread)
         mg (.GetThreadGroup__ThreadGroup me)]
     (when (or (!= mg mainThreadGroup) (!= (.GetParent__ThreadGroup mg) systemThreadGroup)

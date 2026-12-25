@@ -115,7 +115,26 @@ none, and a wait for it never ended).
       (when (!= (bit-and st 0x80) 0)
         (set! (.-code info) 3)))
     (when (and (!= (aget act 0) 1) ^:go/paren (or (!= (aget act 0) 0) (!= (bit-and (.-SigMask c) (sigBit sigCHLD)) 0)))
-      (.pend c c sigCHLD info))
+      ;; the process's signal: the thread that looks, else (it blocks SIGCHLD) the lowest that does not, else one that waits for it in
+      ;; rt_sigtimedwait (crt-sigchld-1225: the looking thread's alone, another's wait timed out)
+      (let [x c]
+        (when (and (!= (bit-and (.-SigMask c) (sigBit sigCHLD)) 0) (!= (.-P c) nil))
+          (let [^int best 0
+                ^int waiting 0]
+            (range [tid o (.-cpus (.-P c))]
+              (when (and (not (.-Done o)) (== (bit-and (.-SigMask o) (sigBit sigCHLD)) 0) ^:go/paren (or (== best 0) (< tid best)))
+                (set! (values best x) (values tid o))))
+            (when (== best 0)
+              (range [tid o (.-cpus (.-P c))]
+                (when (and (not (.-Done o)) (!= (bit-and (.-waitSet o) (sigBit sigCHLD)) 0) ^:go/paren (or (== waiting 0) (< tid waiting)))
+                  (set! (values waiting x) (values tid o)))))))
+        (.pend c x sigCHLD info)))
+    (.autoReaps c)))
+
+
+(go/method autoReaps "autoReaps is whether Linux reaps a child at its end, no wait's to have: SIGCHLD SIG_IGN, or SA_NOCLDWAIT.
+" ^bool [^{:tag (* CPU)} c]
+  (let [act (.handler c sigCHLD)]
     (or (== (aget act 0) 1) (!= (bit-and (aget act 1) saNocldwait) 0))))
 
 
@@ -210,12 +229,30 @@ to the process (kill's).\n" ^string [^{:tag (* CPU)} c]
             (.interrupted c))
           ^{:line 162} yield ^{:go/end 164} (fn []
             (when (.-threaded c)
-              (.Yield (.-Sys (.-K c)))))]
+              (.Yield (.-Sys (.-K c)))))
+          ;; under SIG_IGN or SA_NOCLDWAIT Linux reaps each child at its end, so the wait goes on until none is left (ECHILD) or a signal
+          ;; ends it (crt-sigchld-1225: an execve'd child's pid was returned); 0 with WNOHANG and one running
+          reapEach (fn ^int64 [^int pid ^int opts]
+            (while true
+              (let [r (.Wait4 ps (.-AS c) pid 0 opts 0 intr yield)]
+                (when (<= r 0)
+                  (return r)))))]
         (switch name
           (case ["wait4"]
+            (when (.autoReaps c)
+              (return (reapEach (conv int (conv int32 (aget args 0))) (conv int (conv int32 (aget args 2)))) true))
             (return (.Wait4 ps (.-AS c) (conv int (conv int32 (aget args 0))) (aget args 1) (conv int (conv int32 (aget args 2))) (aget args 3) intr yield) true))
           (case ["waitid"]
-            (return (.Waitid ps (.-AS c) (conv int (conv int32 (aget args 0))) (conv int (conv int32 (aget args 1))) (aget args 2) (conv int (conv int32 (aget args 3))) intr yield) true))
+            ;; P_ALL and P_PID with WEXITED, the options Linux knows: the ended children are none for it, then ECHILD or, with WNOHANG, 0
+            (let [id (conv int (conv int32 (aget args 1)))
+                  opts (conv int (conv int32 (aget args 3)))]
+              (when (and (.autoReaps c) (== (bit-and-not (conv uint32 opts) 0xe100000f) 0) (!= (bit-and opts 4) 0)
+                         (or (== (conv int32 (aget args 0)) 0) (and (== (conv int32 (aget args 0)) 1) (> id 0))))
+                (when (== (conv int32 (aget args 0)) 0)
+                  (set! id -1))
+                (when [r (reapEach id (bit-and opts 1))] (< r 0)
+                  (return r true)))
+              (return (.Waitid ps (.-AS c) (conv int (conv int32 (aget args 0))) (conv int (conv int32 (aget args 1))) (aget args 2) opts intr yield) true)))
           (case ["kill"]
             (return (.Kill ps (conv int (conv int32 (aget args 0))) (conv int (aget args 1))))))))
 
@@ -250,9 +287,15 @@ to the process (kill's).\n" ^string [^{:tag (* CPU)} c]
 
   ;; the host children's ends since the last look: each its SIGCHLD (crt-dirfd-1225), a vfork child's left to its parent
   (when [ps (.-Procs (.-K c))] (and (!= ps nil) (== (.-child c) nil))
-    (range [_ e (.TakeEnded ps)]
-      (when (.childEnded c (.-Pid e) (.-Status e))
-        (.Reap ps (.-Pid e)))))
+    (let [es (.TakeEnded ps)
+          w (.-Wake (.-Sys (.-K c)))]
+      (when (and (> (len es) 0) (!= w nil)) ; their wake spent here, never a later wait's EINTR (crt-sigchld-1225)
+        (select
+          (case (<! w))
+          (default)))
+      (range [_ e es]
+        (when (.childEnded c (.-Pid e) (.-Status e))
+          (.Reap ps (.-Pid e))))))
   (let [m (emu/TakeHostSignals)]
     (when (== m 0)
       (return))
@@ -336,3 +379,10 @@ to the process (kill's).\n" ^string [^{:tag (* CPU)} c]
     ^{:go/end 286} (fn []
       (range [_ u undo]
         (u)))))
+
+
+(go/method childWake "childWake tells emu's Procs whether a host child's end is to end the thread's waits (WakeOn): SIGCHLD has a handler and the thread
+does not block it (crt-sigchld-1225); at sigaction of SIGCHLD and at rt_sigprocmask.
+" [^{:tag (* CPU)} c]
+  (when [ps (.-Procs (.-K c))] (!= ps nil)
+    (.WakeOn ps (.-Sys (.-K c)) (and (> (aget (.handler c sigCHLD) 0) 1) (== (bit-and (.-SigMask c) (sigBit sigCHLD)) 0)))))
