@@ -7227,9 +7227,8 @@
                       ;; (cpp-sema-rest (2): a conversion-function-id's conversion-type-id is one name however many `::` it
                       ;; holds, `using S<T>::operator typename S<T>::I*;`: the qualifier's parts and the whole id; not a pack expansion's,
                       ;; whose packs the parts name, cpp1z/using-variadic2.C)
-                      parts (if-let [[_ qs tt] (and (not pack?) (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s*((?:\s[A-Za-z_]|::).*?)\s*" (str target)))
-                                         ;; (cpp-owed-2-1225: and one that begins at the global scope, `using A::operator ::n::ec;`)
-                                         ]
+                      ;; (cpp-owed-2-1225: and one that begins at the global scope, `using A::operator ::n::ec;`)
+                      parts (if-let [[_ qs tt] (and (not pack?) (re-matches #"(?s)\s*(.*?)\s*::\s*operator\s*((?:\s[A-Za-z_]|::).*?)\s*" (str target)))]
                               (conj (vec (map str/trim (remove str/blank? (split-scope qs)))) (str "operator " (str/trim tt)))
                               parts)
                       ;; (cpp-read-tail3, kept beside cpp-sema-rest (2)'s rule above, cpp-int2-1129: an operator function's name as the declarations spell it, `operator !=` of the tokens'
@@ -11844,18 +11843,29 @@
 
 (declare cx-tyname cx-qual-levels cx-mptr-base! base-subobjects mptr-fn-node)
 
-(declare conv-tmpls ics similar-types?)
+(declare conv-tmpls ics similar-types? conv-fns cx-incomplete-cls base-subobjects)
+(defn- cx-static-ptr!
+  "cpp-owed-2-1225 (the checker): the conversion of a pointer of type `f` to `to`, a base's or its member's, whose base is ambiguous, a
+  pointer to member's virtual or inaccessible too ([conv.ptr]/3, [conv.mem]/2)."
+  [to f]
+  (when (and (abi/mptr? to) (abi/mptr? f) (integer? (:cls to)) (integer? (:cls f)) (abi/derived-from? (:cls to) (:cls f)))
+    (cx-mptr-base! (:cls to) (:cls f) true))
+  (let [[d b] (cond (and (abi/ptr? to) (abi/ptr? f)) [(class-id (:to f)) (class-id (:to to))]
+                    (and (abi/mptr? to) (abi/mptr? f)) [(:cls to) (:cls f)])]
+    (when (and (integer? d) (integer? b) (not= d b) (abi/derived-from? d b) (< 1 (count (base-subobjects d b))))
+      (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls d)) "' to base class '" (:name (abi/cls b)) "'"))))
+
 (defn- cx-static-ref!
   "cpp-owed-2-1225 (the checker): a static_cast of `e` to the reference type `t` that no paragraph of [expr.static.cast] gives a meaning: an
   rvalue to an lvalue reference to non-const, or to a base's derived class by one (/2, /3); a qualifier cast away; an object of an unrelated
   type that `T r(e);` does not bind (/4 with [dcl.init.ref]/5). It had been taken as a reinterpret_cast without a word, and a substitution
-  that asks answered yes. Nothing is said of a dependent type, of a function, of two arrays or two classes of which one is incomplete, nor
-  where a conversion of the program's was not weighed."
+  that asks answered yes. Nothing is said of a dependent type, of a function, of two arrays, of a class still being defined, nor where a
+  conversion of the program's was not weighed."
   [t e]
   (when (and (checking?) (abi/ref? t) (map? (:ty e)) (not (#{:fnset :mptr-fnset :init-list} (:op e))))
     (let [pt (:to t) pu (abi/unq pt) ft (abi/non-ref (:ty e)) f (abi/unq ft) tc (class-id pu) fc (class-id f)
           one? (fn [x] (and (map? x) (not (dt-dependent? x)) (not= :auto (:k x)) (not (abi/fn? x)) (not (abi/void? x))))
-          whole? (fn [x] (and (one? x) (or (not (abi/class? x)) (let [c (abi/cls (class-id x))] (and (:complete c) (not (:defining c)) (empty? (:dep-bases c)))))))
+          whole? (fn [x] (and (one? x) (or (not (abi/class? x)) (cx-incomplete-cls x) (let [c (abi/cls (class-id x))] (and (:complete c) (not (:defining c)) (empty? (:dep-bases c)))))))
           bad (fn [why] (fail :named-cast "invalid cast from type " (cx-tyname ft) " to type " (cx-tyname t) " (static_cast: " why ")"))
           down? (and tc fc (not= tc fc) (abi/derived-from? tc fc))
           related? (if (and tc fc) (or (= tc fc) down? (abi/derived-from? fc tc)) (= pu f))
@@ -11865,12 +11875,22 @@
           (and related? rvalue? lref? plain?) (bad "an rvalue to an lvalue reference")
           (and related? (not= :pr (:cat e)) (or (and (:c ft) (not (:c pt))) (and (:v ft) (not (:v pt))))) (bad "casts away qualifiers")
           (and related? (not (and down? rvalue? lref?))) nil
+          ;; (a pointer to const, reference-related since CWG 2352, [dcl.init.ref]/5.4: `static_cast<const int *&&>(p)` of an int *)
+          (and (= :rref (:k t)) (not (:c pt)) (similar-types? pu f)) (bad "a similar type, no compatible one")
+          ;; (an lvalue conversion functions alone give, [dcl.init.ref]/5.4.1: `static_cast<int &&>(x)` of an `operator int &`)
+          (and fc (= :rref (:k t)) (empty? (conv-tmpls fc)) (seq (conv-fns fc))
+               (every? #(let [r (:ret (:ty (fnd %))) c (class-id (abi/non-ref r))]
+                          (and (= :ref (:k r)) (or (= pu (abi/unq (:to r))) (and c tc (or (= c tc) (abi/derived-from? c tc)))))) (conv-fns fc))
+               (or (abi/scalar? pu) (and tc (not (abi/derived-from? fc tc)))))
+          (bad "an lvalue to an rvalue reference")
           (and fc (or (seq (conv-tmpls fc))
                       (some #(let [g (fnd %) r (abi/unq (abi/non-ref (:ret (:ty g)))) rc (class-id r)]
                                (and (:explicit g) (or (= r pu) (and rc tc (abi/derived-from? rc tc)))))
                             (conv-fns fc)))) nil
           :else (let [r (try (or (ics e t) ::none) (catch arbace.lang.ExceptionInfo x (when (sure-failure? x) ::none)))]
-                  (when (= ::none r) (bad "nothing binds the reference"))))))))
+                  (when (= ::none r) (bad "nothing binds the reference"))
+                  ;; (a temporary of a pointer, its own conversion's rules: `static_cast<P *const &>(p)` of an ambiguous base)
+                  (when (and (not fc) (abi/scalar? pu)) (cx-static-ptr! pu f))))))))
 
 (defn- cx-static-scalar!
   "cpp-owed-2-1225 (the checker): a static_cast of `e` to the scalar type `t` that is neither an initialization `T x(e);` ([expr.static.cast]/4)
@@ -11882,12 +11902,16 @@
           num? #(or (abi/arith? %) (abi/enum? %)) null? #(= % (abi/unq abi/nullptr-t))
           scalar? #(or (num? %) (abi/ptr? %) (abi/mptr? %) (null? %)) obj? #(not (abi/fn? (abi/unq (:to %))))]
       (when (and (scalar? tu) (not (dt-dependent? tu)) (not (dt-dependent? f))
-                 (if fc (let [c (abi/cls fc)] (and (:complete c) (not (:defining c)) (empty? (:dep-bases c)) (not (:glam-conv c)) (empty? (conv-tmpls fc)))) (scalar? f))
+                 (if fc
+                   (or (cx-incomplete-cls f) (let [c (abi/cls fc)] (and (:complete c) (not (:defining c)) (empty? (:dep-bases c)) (not (:glam-conv c)) (empty? (conv-tmpls fc)))))
+                   (scalar? f))
                  (not (and (null? tu) (null-constant? e)))
                  (not (and (num? tu) (num? f) (or (abi/enum? tu) (abi/enum? f))))
                  (not (and (abi/ptr? tu) (abi/ptr? f) (obj? tu) (obj? f)
-                           (or (abi/void? (abi/unq (:to f))) (and (class-id (abi/unq (:to tu))) (class-id (abi/unq (:to f)))))))
-                 (not (and (abi/mptr? tu) (abi/mptr? f) (= (abi/unq (:to tu)) (abi/unq (:to f))) (not= (:cls tu) (:cls f))))
+                           (or (and (abi/void? (abi/unq (:to f))) (not (abi/void? (abi/unq (:to tu))))) (and (class-id (abi/unq (:to tu))) (class-id (abi/unq (:to f)))))))
+                 (not (and (abi/mptr? tu) (abi/mptr? f) (= (abi/unq (:to tu)) (abi/unq (:to f)))
+                           (or (not (integer? (:cls tu))) (not (integer? (:cls f))) (abi/derived-from? (:cls tu) (:cls f)) (abi/derived-from? (:cls f) (:cls tu)))
+                           (not= (:cls tu) (:cls f))))
                  ;; (an explicit conversion function's result, direct-initialization's, [over.match.conv]/1)
                  (not (and fc (some #(let [g (fnd %) r (abi/unq (abi/non-ref (:ret (:ty g))))]
                                        (and (:explicit g) (or (= r tu) (std-rank {:op :call :ty r :cat :pr} r tu)))) (conv-fns fc)))))
@@ -11963,6 +11987,12 @@
                     (empty? (conv-fns (class-id f))) (empty? (conv-tmpls (class-id f))))))
         (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname tu) " (static_cast: no conversion function)")
         :else nil)))
+  ;; (cpp-owed-2-1225: a class's own object from one with several of it, [class.member.lookup]: `static_cast<P>(am)`)
+  (when (and (checking?) (= "CXXStaticCastExpr" kind) (abi/class? (abi/unq t)))
+    (let [b (class-id t) d (class-id (abi/non-ref (:ty e)))]
+      (when (and b d (not= b d) (abi/derived-from? d b) (empty? (conv-fns d)) (empty? (conv-tmpls d)) (every? #(let [f (fnd %)] (or (empty? (:ps (:ty f))) (copy-ctor? f b) (move-ctor? f b))) (:ctors (abi/cls b)))
+                 (empty? (:ctor-tmpls (abi/cls b))) (< 1 (count (base-subobjects d b))))
+        (fail :conversion "ambiguous conversion from derived class '" (:name (abi/cls d)) "' to base class '" (:name (abi/cls b)) "'"))))
   (when (= "CXXStaticCastExpr" kind) (if (abi/ref? t) (cx-static-ref! t e) (cx-static-scalar! t e)))
   (when (and (checking?) (#{"CXXStaticCastExpr" "CStyleCastExpr"} kind) (some? (:ty e)))
     ;; ([expr.static.cast]/11: a pointer or reference to a base cast to its derived class's, the base neither virtual nor ambiguous:
@@ -15538,7 +15568,9 @@
       ;; (an element of several from a braced list too, `A a({1}, 2)`, cpp-small-1224)
       (and (= style :direct) (seq args) (>= (long *cxx-year*) 20) (aggregate? (abi/unq t))
            (or (next args) (not= :init-list (:op (first args)))))
-      (try (ctor-init id args ctx)
+      ;; (cpp-owed-2-1225, the checker: from one argument of another class its explicit conversion functions too, as below: `P(oe)` of an
+      ;; aggregate P by `explicit operator P &()` had been the list's int from oe)
+      (try (binding [*cx-direct-conv* (if (and (checking?) (= 1 (count args)) (cx-other-class-arg? id (first args))) id *cx-direct-conv*)] (ctor-init id args ctx))
            (catch arbace.lang.ExceptionInfo x
              (if (and (= :overload (:codegen/refused (ex-data x))) (re-find #"no viable" (str (.getMessage x))))
                (let [subs (aggr-subs (abi/unq t) (count args))]
@@ -18018,13 +18050,16 @@
       :reinterpret-lv (unrelated? (:ty r) (abi/non-ref (:ty (:e r))))
       false)))
 
-(defn- similar-types?
-  "[conv.qual]/2: the types `a` and `b` the same but for the cv-qualifiers at every level of pointers and arrays."
+(defn- same-but-cv?
+  "[conv.qual]/2: the types `a` and `b` the same but for the cv-qualifiers at every level of pointers, pointers to members and arrays.
+  (cpp-owed-2-1225: it had been a second similar-types?, which took the first's place for its callers above, any two pointers to members
+  the same to it.)"
   [a b]
   (let [a (abi/unq a) b (abi/unq b)]
     (cond (and (abi/ptr? a) (abi/ptr? b)) (recur (:to a) (:to b))
+          (and (abi/mptr? a) (abi/mptr? b) (= (:cls a) (:cls b))) (recur (:to a) (:to b))
           (and (abi/arr? a) (abi/arr? b)) (recur (:of a) (:of b))
-          :else (or (= a b) (and (abi/mptr? a) (abi/mptr? b))))))
+          :else (= a b))))
 
 (defn- cast-ref-operand
   "cpp-implicit-copies-1224: what a static_cast or a C-style cast of `e` to the reference type `t` binds, when that is not the object of `e`:
@@ -18038,7 +18073,7 @@
       (when (and (or (= :rref (:k t)) (and (:c pt) (not (:v pt))))
                  (or (abi/scalar? pu) tc) (or (abi/scalar? at) (abi/arr? at) ac)
                  (if (and tc ac) (not (or (= tc ac) (abi/derived-from? tc ac) (abi/derived-from? ac tc)))
-                     (or (not (similar-types? pt (:ty e))) (and (not (checking?)) (lv? e) (cx-bitfield-lv? e)))))
+                     (or (not (same-but-cv? pt (:ty e))) (and (not (checking?)) (lv? e) (cx-bitfield-lv? e)))))
         (when-let [b (try (when (ics e t) (init-for t e ctx :copy)) (catch arbace.lang.ExceptionInfo _ nil))]
           (case (:i b)
             :bind-temp (when-not (:to b) {:op :temp :init (:init b) :ty (:ty b) :cat :xv})
@@ -21248,16 +21283,19 @@
         mutable (boolean (if (checking?) (re-find #"\)\s*mutable\b" head) (re-find #"\bmutable\b" specs)))
         ;; (cpp-loud-1224, the code generator: a static call operator, [expr.prim.lambda.closure]/5 of C++23, has no object)
         static? (boolean (and specs (re-find #"\bstatic\b" specs)))
-        ;; (cpp-owed-2-1225, the code generator: a parameter pack of the enclosing template, `[](A... a)`, its parameters by the expanded
-        ;; parameter list, its name standing for them below, as a function's :param-packs; refused before, "type A...")
+        ;; (cpp-owed-2-1225: a parameter pack of the enclosing template, `[](A... a)`, its parameters by the expanded parameter list, its name
+        ;; standing for them below, as a function's :param-packs; refused before, "type A...")
         [pn packs] (reduce (fn [[out packs] p]
-                             (let [qt (str (get-in p [:type :qualType]))]
-                               (if (and (not (checking?)) (re-find #"\.\.\.\s*$" qt) (not (re-find #"\bauto\b" qt)))
-                                 (let [fty (resolve-type (:scope ctx) (str "void (" qt ")"))]
-                                   (when-not (and (= :fn (:k fty)) (not (:va fty)) (not-any? #(= :pack-exp (:k %)) (:ps fty)))
-                                     (fail :lambda "a lambda's parameter pack " qt " that is not expanded"))
-                                   [(into out (map (fn [t] {:kind "ParmVarDecl" :_pty t :_const (:_const p)}) (:ps fty)))
-                                    (cond-> packs (:name p) (conj [(:name p) (range (count out) (+ (count out) (count (:ps fty))))]))])
+                             (let [qt (str (get-in p [:type :qualType]))
+                                   fty (when (and (re-find #"\.\.\.\s*$" qt) (not (re-find #"\bauto\b" qt)))
+                                         (try (resolve-type (:scope ctx) (str "void (" qt ")"))
+                                              (catch arbace.lang.ExceptionInfo x (when-not (and (checking?) (not (own-error? x))) (throw x)))))
+                                   whole? (and (= :fn (:k fty)) (not (:va fty)) (not-any? #(= :pack-exp (:k %)) (:ps fty)) (not (and (checking?) (dt-dependent? fty))))]
+                               (when (and fty (not whole?) (not (checking?)))
+                                 (fail :lambda "a lambda's parameter pack " qt " that is not expanded"))
+                               (if (and fty whole?)
+                                 [(into out (map (fn [t] (if (checking?) (assoc (dissoc p :name) :_pty t) {:kind "ParmVarDecl" :_pty t :_const (:_const p)})) (:ps fty)))
+                                  (cond-> packs (:name p) (conj [(:name p) (range (count out) (+ (count out) (count (:ps fty))))]))]
                                  [(conj out p) packs])))
                            [[] []] (param-nodes md))
         _ (when (some #(re-find #"\bauto\b" (get-in % [:type :qualType] "")) pn) (fail :generic-lambda "a generic lambda"))

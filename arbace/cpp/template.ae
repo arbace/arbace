@@ -3803,11 +3803,11 @@
   (and (map? p) (or (and (:pack p) (#{:tparam :tparam-v :ttp} (:k p)) (= tid (:tid p)) (not (::abi/element (meta p)))) (= :pack-exp (:k p)))))
 
 (defn- keep-deduced!
-  "cpp-diff-5-1224 (the code generator): the arguments `m` deduced for one element of a pack expansion, those of the parameters that are none
+  "cpp-diff-5-1224: the arguments `m` deduced for one element of a pack expansion, those of the parameters that are none
   of its `packs` kept in `b`: the A of `k(w<A, T>...)`, deduced from every element alike ([temp.deduct.type]/2, /9); it had been
-  lost, and the template dropped out beside `k(...)`."
+  lost, and the template dropped out beside `k(...)`. (cpp-owed-2-1225: the checker's too: `struct id<T[N]...>` of one T had matched nothing)"
   [b m packs]
-  (when-not (sema/checking?) (swap! b merge (apply dissoc m packs)))
+  (swap! b merge (apply dissoc m packs))
   m)
 
 (def ^:dynamic *partial-ordering*
@@ -4214,6 +4214,17 @@
 (defn tmpl-sig-by-position "cpp-friends-1224: sym-sig of the template `t` by position (sig-by-position), nil when it does not resolve." [t]
   (try (sig-by-position (sym-sig t)) (catch arbace.lang.ExceptionInfo _ nil)))
 
+(defn- bound-type
+  "cpp-owed-2-1225: the type of the `i`th parameter of `t`, an array bound's value deduced for it, one written with an earlier parameter by
+  the arguments `args`: `template <class T, T... N> f(const T (&...a)[N])`, whose N had the type T itself."
+  [t i args]
+  (let [p (nth (:params t) i) ty (param-type (sym-scope t) p)]
+    (if (and (dependent? ty) (<= (long i) (count args)))
+      (or (try (let [r (param-type (bind-scope (:scope t) (subvec (vec (:params t)) 0 i) (subvec (vec args) 0 i) nil) p)] (when-not (dependent? r) r))
+               (catch arbace.lang.ExceptionInfo _ nil))
+          ty)
+      ty)))
+
 (defn- finish-deduction
   "The bindings as the template's argument list: the deduced bound of an array ({:bound}) typed by its parameter,
   defaults for the rest; nil when a parameter stays undeduced. (cpp-tpl2, the checker: the defaults substituted are the
@@ -4233,7 +4244,7 @@
                   (= i n) out
                   (contains? b i)
                   (let [a (get b i)
-                        ty (fn [a] (if (:bound a) (value-arg (:val a) (:name (nth ps i)) (param-type (sym-scope t) (nth ps i))) a))
+                        ty (fn [a] (if (:bound a) (value-arg (:val a) (:name (nth ps i)) (bound-type t i out)) a))
                         ;; (cpp-owed-2-1225: a pack's each, `template <int... N> f(int (&...a)[N])`: N of no type, `a[0] * N` refused)
                         a (if (and (map? a) (vector? (:pack a)) (some #(and (map? %) (:bound %)) (:pack a))) (update a :pack #(mapv ty %)) (ty a))]
                     (recur (inc i) (conj out a)))
@@ -5248,9 +5259,10 @@
         (let [ded (mapv #(get @b %) (range (count (:params pt))))
               ;; (cpp-diff-1223, the code generator: an array's bound typed by its parameter, as finish-deduction's, [temp.deduct.type]/18:
               ;; `struct id<T[N]> { static constexpr int v = N * 100; }` had been refused, N of no type)
-              ded (if (sema/checking?) ded
-                      (mapv (fn [p a] (let [ty (fn [a] (if (and (map? a) (:bound a)) (value-arg (:val a) (:name p) (let [t (param-type (sym-scope pt) p)] (if (= :auto (:k t)) (abi/b :ulong) t))) a))]
-                                        (if (and (map? a) (vector? (:pack a))) (update a :pack #(mapv ty %)) (ty a)))) (:params pt) ded))]
+              ;; (cpp-owed-2-1225: a pack's each, the checker's too)
+              ded (if (and (sema/checking?) (not-any? #(and (map? %) (vector? (:pack %)) (some :bound (filter map? (:pack %)))) ded)) ded
+                      (mapv (fn [i p a] (let [ty (fn [a] (if (and (map? a) (:bound a)) (value-arg (:val a) (:name p) (let [t (bound-type pt i ded)] (if (= :auto (:k t)) (abi/b :ulong) t))) a))]
+                                        (if (and (map? a) (vector? (:pack a))) (update a :pack #(mapv ty %)) (ty a)))) (range) (:params pt) ded))]
           ;; its associated constraints satisfied ([temp.spec.partial.match]/2; G4)
           (when (and ;; (cpp-sema-inst (5), the checker: a template template parameter's deduced class template matching it,
                      ;; [temp.arg.template]/3 (C++11's rule without P0522, cx-ttp-arg-mismatch?): a mismatch is no match of the
@@ -9485,7 +9497,8 @@
                 {:k :class :node rec :pnames (mapv :name (tparams n)) :nested nested})
             ;; (cpp-macro-heads-1225, the code generator: a member class of a partial specialization, `template <class A> struct V<A *>::In {...}`,
             ;; as its other members: it had gone to the primary's)
-            pt (when-not (sema/checking?) (qualified-partial tid o cn qt (or (heads-text rec) "")))]
+            ;; (cpp-owed-2-1225: the checker's too, `A<char *, 2>::K<int>` incomplete before)
+            pt (qualified-partial tid o cn qt (or (heads-text rec) ""))]
         (keep-member! tid o pt)
         :template)
     (let [pattern (first (filter #(= "CXXRecordDecl" (:kind %)) (kids n)))
