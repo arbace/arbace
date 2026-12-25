@@ -1791,10 +1791,21 @@ caller's `va_list`, not on a copy. The builtins take the operand's decayed value
   overflow path, which is what ci's cursor is) and the frame's first variadic slot at A+8, overflow_arg_area (the node `vastart`);
   reg_save_area is left as it was (no path reads it once gp_offset is 48 and fp_offset 176);
 - `va_arg (ap, T)` reads the slot at the cursor at A+8 and advances it (the node `vaarg`, a slot of 8 bytes or the type's size
-  rounded to 8, as before);
+  rounded to 8, as before), the cursor first moved to the next multiple of T's alignment when that is 16 or more (c-va-align-1224);
 - `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`
   (data/879/review/va4.c: gcc 0, ci 139 before the model, 0 since; gcc's va-arg-14.c, `va_copy (param, local)`, stays a pass);
 - `va_end (ap)` evaluates its operand.
+
+**The places of the variadic arguments** (c-va-align-1224) are the x86-64 psABI's in memory (3.5.7): each in slots of 8 bytes, one aligned at 16 bytes
+or more (long double, `__int128`, `_Float128`, a structure of such a member or of `_Alignas(16)` and more, a vector) at the next multiple of its
+alignment, the area's start at a multiple of the greatest. A typedef's `aligned` attribute does not count, as in gcc. The rule is
+`arbace.c.build/va-boundary`; the builder writes the alignment beside the argument (`(aw X ALIGN)`, `(am ADDR SIZE ALIGN)`, absent for 8) and ci's
+`vaPlace` alone turns it into an offset, for cirun, the AOT, cgo's `ci.Arg` and the flat evaluator; the native templates' is `va-layout`
+(arbace.kernel.native), which the templates' judge holds to the evaluator's. `__builtin_va_arg_pack ()` passes the caller's own area on as it
+lies; behind own arguments whose size is no multiple of the program's greatest variadic alignment, the native executable refuses the call by
+name, and ci lays each argument again. Until then every argument followed the last at 8 bytes, for the caller and va_arg alike: a program saw it
+only by an address, or where another compiler's va_arg read the area (clang's IR, C++). `test/c/run/va-align.c`, `test/core/kernel/cgo-va-align.c`,
+`native-va-align.c`: gcc 15.2's output.
 
 The nodes are those of the cursor model with their address operand moved to A+8, so cirun and AOT (cf2g) are unchanged. musl's
 `va_list` is the same type (its `<stdarg.h>`: `__builtin_va_list`), so its `vfprintf`'s `va_copy (ap2, ap)` and `printf_core (…,

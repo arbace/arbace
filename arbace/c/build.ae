@@ -1209,6 +1209,18 @@
   overflow path, the cursor ci's va_start sets."
   (bit-or 48 (bit-shift-left 176 32)))
 
+(defn va-boundary
+  "What an argument of the alignment A starts at a multiple of among the variadic ones, nil for the 8 bytes of a slot: its alignment, from 16 on."
+  [a]
+  (when (>= (long a) 16) a))
+
+(defn va-align
+  "The alignment of an argument of type t in the area of the variadic arguments, nil for the 8 bytes of most (c-va-align-1224; x86-64's
+  psABI 3.5.7): 16 for long double, __int128 and __float128, an aggregate's or a vector's own when 16 or more; a typedef's aligned attribute
+  does not count (gcc's ix86_function_arg_boundary asks the main variant). One of no size takes no slot and moves nothing."
+  [t]
+  (let [t (dissoc (unq t) :talign)] (va-boundary (if (or (var-size? t) (zero? (size-of t))) 8 (align-of t)))))
+
 (defn- va-cursor
   "The address of a va_list's cursor, its tag's overflow_arg_area, given the tag's address node (after-tag 276)."
   [a]
@@ -3178,7 +3190,13 @@
             va-arg (let [[ap tf] args
                          aa (va-cursor (:n (ex-as ap :i)))
                          vs (var-size? t)
-                         slot {:k :i :t t :n (list 'vaarg aa (cond vs 8 (= :m (kind t)) (size-of t) :else (max 8 (size-of t))))}]
+                         size (cond vs 8 (= :m (kind t)) (size-of t) :else (max 8 (size-of t)))
+                         ;; c-va-align-1224: past a place not of its alignment, as the caller lays it (ci's vaPlace)
+                         slot {:k :i :t t :n (if-let [al (va-align t)]
+                                               (let [s (temp-i) up (list 'adds (list 'ld "p" (list 'il s)) (list 'i (dec (long al))) 1)]
+                                                 (list 'seq [(list 'ei (list 'is s aa)) (list 'ei (list 'st "p" (list 'il s) (list 'bin "and" "u64" up (list 'i (- (long al))))))]
+                                                       (list 'vaarg (list 'il s) size)))
+                                               (list 'vaarg aa size))}]
                      ;; a type of variable size arrives by reference (arg-node, CS106)
                      (place-load {:mode :mem :a (if vs (list 'ld "u64" (:n slot)) (:n slot)) :t t}))
             label-addr (let [l (first args)
@@ -3350,8 +3368,9 @@
 
 (defn- arg-node
   "An argument converted to the parameter type pt, or default-promoted (pt nil); early (a volatile), its evaluation left there, to be
-  made before the call (store-split); turn?: an argument to its left has an effect, so that the turn it is read in can be seen."
-  [a pt & [early turn?]]
+  made before the call (store-split); turn?: an argument to its left has an effect, so that the turn it is read in can be seen.
+  va?: a variadic callee's, its alignment beside it when past the named ones (c-va-align-1224)."
+  [a pt & [early turn? va?]]
   (let [ra (res-of a)
         x (ex a)
         x (if (= :array (:k (unq (:t x)))) (assoc x :k :i :t (chk/decay (unq (:t x)))) x)
@@ -3371,8 +3390,8 @@
             (list 'ai (dyn-copy (list 'alloca vs) (:n x) vs)))
       :i (list 'ai (:n x))
       :f (list 'af (:n x))
-      :w (list 'aw (:n x))
-      :m (list 'am (:n x) (size-of (:t x))))))
+      :w (if-let [al (when (and va? (nil? pt)) (va-align (:t x)))] (list 'aw (:n x) al) (list 'aw (:n x)))
+      :m (if-let [al (when (and va? (nil? pt)) (va-align (:t x)))] (list 'am (:n x) (size-of (:t x)) al) (list 'am (:n x) (size-of (:t x)))))))
 
 ;; __builtin_clear_padding (gcc 11; queue 126): the padding bits of the object p points to set to zero, as gcc's
 ;; clear_padding_type finds them in the pointed-to type's layout (the checker's, gcc 15.2's on x86-64)
@@ -4725,7 +4744,7 @@
             lefts (if split (mapv (fn [_] false) args) (vec (reductions #(or %1 %2) false (map #(boolean (effects? %)) args))))
             argns (vec (map-indexed (fn [i a] (if (and (= i (dec (count args))) (pack? a))
                                                 '(apack)
-                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)) (nth lefts i))))
+                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)) (nth lefts i) (:variadic ft))))
                                     args))
             callee (or direct (list 'ei (:n (ex-as h :i))))
             callee (if direct callee (:n (ex-as h :i)))

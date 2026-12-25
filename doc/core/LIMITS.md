@@ -243,6 +243,7 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 
 | road | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|---|
+| native executable | `__builtin_va_arg_pack ()` behind own arguments whose size is no multiple of the greatest alignment, 16 or more, of any variadic argument of the program | refused by name | c/SPEC §7.9 | none | built (c-va-align-1224) |
 | MLIR | the target's own operations (AMX, AVX-512, `llvm.inline_asm`), variadic calls | refused `amx`, `lli-x86`, `asm`, `varargs` | §35.12 | test/core/kernel/mlir-flat-census.edn | built |
 | MLIR | about 50 shapes of ops: a scalable vector whose length changes under a condition, unranked memrefs in loops, an i128 as a number, sparse kernels' rarer forms | refused by the class's name | §35.2 to §35.12 | the same, 19 of 1,240 runs | built |
 | MLIR | a tensor | other: never freed | §35.7 | none | built (MLF-4) |
