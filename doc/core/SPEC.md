@@ -36906,6 +36906,23 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   structured binding's the referenced type, [dcl.struct.bind]/5 and /7 (`reference-address-compare.cpp`): `auto [k, v] = pair<int, int>(1, 2); decltype(k)` had been int &. In a
   closure that captures one by reference g++ 15.2 has int & for a tuple-like int, and int for a member int &; the text and clang++ not, nor we. A reference binds an object of a similar type directly, `const int *const &c = pi;`
   (`reference-similar-types.cpp`).
+- **The generator judges what must be a constant expression** (cpp-static-assert-1224; built as recommended, not ruled by the user). It had
+  never evaluated a static_assert, and it had folded or run at the start what no constant expression is: `constexpr int a = 2147483647 + 1;`
+  was the wrapped sum. Now a static_assert, a constexpr variable, an array bound, a case label, an enumerator, a bit-field's width, a
+  template argument and a noexcept operand are judged by one evaluator ([expr.const]/4, /13; [dcl.constexpr]/6). It refuses by name what is
+  surely false or surely no constant: an undefined operation, a local's value or address, a constructor or destructor that is not
+  constexpr. An unused inline variable, a header's too, is judged at the unit's end. A static_assert in a template is judged in each
+  specialization that is used, a class's when its definition is needed ([temp.inst]/2); `static_assert(false)` in a template never
+  instantiated is taken in every -std=, as g++ 15.2 takes it (CWG 2518).
+  What the evaluator cannot tell is no refusal: OUT/sasserts.tsv has the number found true and a line, with the reason, for each one left
+  undecided. A member static_assert is judged at its own place: its class, the enclosing ones and those defined later are incomplete there
+  ([class.mem.general]/7), so `static_assert(!Complete<Later>)` holds and `static_assert(sizeof(M) == 4)` within M is refused. Known undecided:
+  a specialization whose failing assertion only its static member's use reaches (`Never<int>::v`). Rows: silent/static-assert*, silent/constant-*.
+  A requirement in a static_assert is false only when it surely fails, so what the generator had taken wrongly made `static_assert(!K<A>)`
+  fail. Refused by name since: a dynamic_cast that [expr.dynamic.cast]/1-6 does not allow (a downcast from a class without a virtual
+  function had ended with 139), a member or a destructor named by a class that is no base of the object's, and a non-static member function
+  called by its qualified name with no object. Rows: `dynamic-cast-*.cpp`, `member-of-unrelated-class.cpp`,
+  `destructor-of-unrelated-class.cpp`, `method-without-object.cpp`.
 - **The order of a unit's initializations** (cpp-loud-1224), [basic.start.dynamic]. A static member or a variable of a template's specialization has none, but g++ and clang++ both have it ready
   where an initializer names it; it is initialized before the first variable whose initializer names it or that follows a function naming it, g++'s place: `int u = S<int>::v;` had
   read 0. Names in a closure written there, in a default member initializer and in a block's static's initializer count; those in a specialization's body do not, its statics then follow, as in
