@@ -1241,7 +1241,7 @@
 
 (declare mptr-fn-node)
 
-(declare member-decl-type scope-this)
+(declare member-decl-type scope-this arr-push-cv)
 
 (defn- decl-ty
   "The type decltype has of the variable `id` named: its declared one, or a structured binding's referenced type."
@@ -1466,7 +1466,7 @@
         ;; member's declared type when that is a reference, else the lvalue's own, qualifiers with it; cpp-native-ordinary-1225: the checker's too)
         (and (= "DeclRefExpr" (:kind n)) (empty? (:qualifier n))
              (= :binding (:e (first (lookup scope (str (get-in n [:referencedDecl :name])))))))
-        (let [mt (:mty (first (lookup scope (str (get-in n [:referencedDecl :name])))))] (if (abi/ref? mt) mt (abi/non-ref (:ty x))))
+        (let [mt (:mty (first (lookup scope (str (get-in n [:referencedDecl :name])))))] (if (abi/ref? mt) mt (arr-push-cv (abi/non-ref (:ty x)))))
         (and (= "DeclRefExpr" (:kind n)) (= :var (:op x))) (decl-ty (:id x))
         ;; (cpp-tzdb: and a reference's, its declared reference type, not the referred object's -- var-node's deref of the
         ;; raw reference: a generic lambda's `auto&& __lhs` deduced from an lvalue, ranges' __make_comp_proj, `using _TL =
@@ -1509,8 +1509,8 @@
         (#{"DeclRefExpr" "MemberExpr"} (:kind n)) (:ty x)
         (and (checking?) (cx-decltype-closure-type scope n)) (cx-decltype-closure-type scope n)
         (and (not (checking?)) (decltype-captured scope n)) (decltype-captured scope n)
-        (= :lv (:cat x)) (abi/lref (:ty x))
-        (= :xv (:cat x)) (abi/rref (:ty x))
+        (= :lv (:cat x)) (abi/lref (arr-push-cv (:ty x)))
+        (= :xv (:cat x)) (abi/rref (arr-push-cv (:ty x)))
         ;; (cpp-read-tail3, the checker: [expr.type]/2, a prvalue of cv T, T neither a class nor an array type, has type T:
         ;; decltype(f4()) of `const int f4()` is int; cpp2a/concepts-decltype.C; cpp-words-1224: the code generator's too)
         (and (map? (:ty x)) (or (:c (:ty x)) (:v (:ty x))) (not (abi/class? (abi/unq (:ty x)))) (not (abi/arr? (:ty x)))
@@ -16453,10 +16453,11 @@
           ;; (queue 602, the checker: [dcl.init.ref]/5.4.4, an rvalue reference to a type reference-related to the initializer's
           ;; -- the same, a base, or a similar pointer type (CWG 2352) -- binds no lvalue, the temporary not made: GCC's
           ;; "cannot bind rvalue reference of type 'const int*&&' to an lvalue of type 'int*'", cpp0x/ref-bind2.C)
-          (and (checking?) (= :rref (:k t)) (= :lv (:cat e)) (not (vector? src)) (not (abi/fn? (abi/unq pt)))
+          ;; (cpp-native-ordinary-1225: the code generator too, the same type or a base: `const int &&r = i;` had been taken)
+          (and (= :rref (:k t)) (= :lv (:cat e)) (not (vector? src)) (not (abi/fn? (abi/unq pt)))
                (let [au (abi/unq at) pu (abi/unq pt)]
                  (or same derived
-                     (and (abi/ptr? au) (abi/ptr? pu) (= (abi/unq (:to au)) (abi/unq (:to pu)))))))
+                     (and (checking?) (abi/ptr? au) (abi/ptr? pu) (= (abi/unq (:to au)) (abi/unq (:to pu)))))))
           (fail :init "cannot bind rvalue reference to an lvalue")
           ;; (cpp-sema-rest (2), the checker: [dcl.init.ref]/5.4.1 (CWG 1604, 1571, 1572), a reference to T1 from an object of
           ;; an unrelated class whose conversion functions to T1 (or a class derived from it) bind it directly none of them --
@@ -16990,7 +16991,7 @@
                              (or *unevaluated* (not (#{:local :param} (:sto e)))) (:expr e)
                              :else (capture-field ctx e))]
                  ;; (cpp-loud-1224: its referenced type beside it, [dcl.struct.bind], member-decl-type's)
-                 (assoc x :binding-ty (if (abi/ref? (:mty e)) (:mty e) (abi/non-ref (:ty (:expr e))))))
+                 (assoc x :binding-ty (if (abi/ref? (:mty e)) (:mty e) (arr-push-cv (abi/non-ref (:ty (:expr e)))))))
       ;; (cpp-headers-7-1224, the code generator: an enclosing lambda's init-capture, named in a nested lambda, is an entity of
       ;; the enclosing call operator's body ([expr.prim.lambda.capture]/6), so the nested lambda captures it, by its default or
       ;; explicitly, as a variable of that body: capture-field, its initializer the enclosing closure's member; before, its field
@@ -24737,11 +24738,11 @@
                                 (cond-> {:codegen/refused :placeholder} at (assoc :cx/node at))))))))))))
 
 (defn- cx-fnset-lv
-  "cpp-sema-rest (the checker): an overload set of one non-member function and no template as the lvalue of that function
+  "cpp-sema-rest (cpp-native-ordinary-1225: the code generator too): an overload set of one non-member function and no template as the lvalue of that function
   ([over.over]/1-2: a reference to function's initializer selects it, [dcl.type.auto.deduct]/4 deducing auto& and auto&& from it,
   `auto& a = g;`, an init-capture `[&w = g]`); any other node as it is."
   [e]
-  (if-let [f (or (when (and (checking?) (= :fnset (:op e)) (empty? (:tmpls e)) (not (:obj e)) (= 1 (count (distinct (:fns e)))))
+  (if-let [f (or (when (and (= :fnset (:op e)) (empty? (:tmpls e)) (not (:obj e)) (= 1 (count (distinct (:fns e)))))
                    (let [f (first (:fns e)) g (fnd f)] (when (and g (not (and (:cls g) (not (:static g))))) f)))
                  (when (and (not (checking?)) (= :fnset (:op e)) (empty? (:fns e)) (not (:obj e))) ; (cpp-loud-1224: `auto &r = tf<short>;`)
                    (when-let [h (:single-spec @hooks)] (h e))))]
@@ -24764,7 +24765,8 @@
   with `int &m`, and int of an `int k` whatever the object's const; the captured variable's of a capture, `[&x] { decltype(auto) r = x; }`, a structured
   binding's referenced type; or nil."
   [e x]
-  (when (and (not (checking?)) (#{"DeclRefExpr" "MemberExpr" "CXXDependentScopeMemberExpr"} (:kind e)))
+  ;; (cpp-native-ordinary-1225: a member access in the checker too, `decltype(q.n)` of a const q had been const int)
+  (when (if (checking?) (and (#{"DeclRefExpr" "MemberExpr"} (:kind e)) (#{:field :deref} (:op x)) (not (:binding-ty x)) (not (:cap-of x))) (#{"DeclRefExpr" "MemberExpr" "CXXDependentScopeMemberExpr"} (:kind e)))
    (cond (and (= :comma (:op x)) (not= "DeclRefExpr" (:kind e))) (recur e (:r x)) ; (its object evaluated first)
          (:cap-of x) (decl-ty (:cap-of x))
          (:binding-ty x) (:binding-ty x)
@@ -24797,6 +24799,11 @@
           (= :lv (:cat x)) (abi/lref (:ty x))
           (= :xv (:cat x)) (abi/rref (:ty x))
           :else (abi/unq (:ty x)))))
+
+(defn- auto-cv
+  "The deduced type `ty` with the qualifiers written on its placeholder `a`: an array's at its elements, a function's none ([dcl.fct]/7)."
+  [ty a]
+  (if (abi/fn? (abi/unq ty)) ty (arr-push-cv (cond-> ty (:c a) (assoc :c true) (:v a) (assoc :v true)))))
 
 (defn deduce-auto
   "The type `t` with its auto deduced from the initializer `e` ([dcl.type.auto.deduct]: a plain auto drops references,
@@ -24853,11 +24860,13 @@
             (cond-> et (:c t) (assoc :c true) (:v t) (assoc :v true)))
     ;; (cpp-native-ordinary-1225: `const auto &r = a` and `const auto *p = &a` of an `int a[2]`: the elements const, [basic.type.qualifier]/3;
     ;; k(r) had chosen k(int *) beside k(const int *))
-    :ref (let [e (cx-fnset-lv e)] (assoc t :to (if (= :auto (:k (:to t))) (arr-push-cv (cond-> (:ty e) (:c (:to t)) (assoc :c true) (:v (:to t)) (assoc :v true))) (deduce-auto (:to t) e))))
+    :ref (let [e (cx-fnset-lv e)] (assoc t :to (if (= :auto (:k (:to t))) (auto-cv (:ty e) (:to t)) (deduce-auto (:to t) e))))
     :rref (if-let [e (when (and (= :auto (:k (:to t))) (= :fnset (:op e))) (let [x (cx-fnset-lv e)] (when (not= x e) x)))]
             (abi/lref (:ty e))
-          (if (and (= :auto (:k (:to t))) (= :lv (:cat e))) (abi/lref (:ty e)) (assoc t :to (if (= :auto (:k (:to t))) (:ty e) (deduce-auto (:to t) e)))))
-    :ptr (assoc t :to (let [pt (:to (abi/unq (:ty (rv e))))] (if (= :auto (:k (:to t))) (arr-push-cv (cond-> pt (:c (:to t)) (assoc :c true) (:v (:to t)) (assoc :v true))) (deduce-auto (:to t) {:op :deref :ty pt :cat :lv}))))
+          ;; (ab604: `const auto &&` keeps its qualifiers, and is no forwarding reference, [temp.deduct.call]/3: a lvalue but a function's binds to none)
+          (if (and (= :auto (:k (:to t))) (= :lv (:cat e)) (not (:c (:to t))) (not (:v (:to t)))) (abi/lref (:ty e))
+              (assoc t :to (if (= :auto (:k (:to t))) (auto-cv (:ty e) (:to t)) (deduce-auto (:to t) e)))))
+    :ptr (assoc t :to (let [pt (:to (abi/unq (:ty (rv e))))] (if (= :auto (:k (:to t))) (auto-cv pt (:to t)) (deduce-auto (:to t) {:op :deref :ty pt :cat :lv}))))
     ;; (cpp-sema-rest3, the checker: CWG 2397, an array of a placeholder type under a pointer or reference declarator, `auto (*p)[3]`,
     ;; `auto (&r)[3]`: its elements' type deduced from the initializer's array of the same bound, [temp.deduct.call]/3 with
     ;; [dcl.type.auto.deduct]/4; cpp23/auto-array2.C)
