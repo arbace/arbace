@@ -6016,7 +6016,8 @@ into the executable, and no build was made to try a cure):
 - **`errors.As` into an interpreted interface with methods** (`var t interface{ Temporary() bool }; errors.As(err, &t)`) is true for every
   error, and the call of `t.Temporary()` then panics (`goi: the type main.V has no method Temporary`). The interface's runtime type is `any`
   (GC71 (a)), and compiled reflectlite's `AssignableTo` takes any value as one. A known difference of GC71, here with a wrong answer and a
-  panic, not a name: its cure is GC71 (b). goi's own assertions and type switches are right.
+  panic, not a name. goi's own assertions and type switches are right. A direct call is goi's own As now, in the builder: "Since v1:
+  errors.As of an interpreted interface", below; GC71 (b) stays the user's question.
 - **A compiled value of an unexported type** (`*errors.joinError`, `*fmt.wrapError`) **asserted to an interpreted interface**
   (`err.(interface{ Unwrap() []error })`) fails: `compiledHas` finds a compiled type's methods among the table's members, which list no
   unexported type. Its exported methods are reflect's (`reflect.Type.MethodByName`, the signature compared after the receiver): one place,
@@ -6076,3 +6077,45 @@ once: `panic: runtime error: invalid memory address or nil pointer dereference` 
 `go/arbace/goi/method_test.ae` (`:test-files`), and the interpreter's row `test/goi/run/go/t/unlisted.ae` (gc's output beside it) are
 the back end's: **their run is owed at the proofs' build**. On stage 0's back end the row differs from its first line
 (`join as multi: false`).
+
+## Since v1: errors.As of an interpreted interface (2026-12-25, branch `goi-errors-as-1225`)
+
+`errors.As(err, &t)`, `t` of an interpreted interface type with methods (`interface{ Temporary() bool }`), was true for every error:
+the interface's RT is `any` (§5.2, GC71 (a)), so the compiled errors.As's reflectlite `AssignableTo` took any error as one, and the
+call of `t.Temporary()` then panicked (`goi cannot call Temporary on ...`, or `the type main.V has no method Temporary`). Main's word:
+the handling, not a refusal. In the builder, light (arbace/go/build.ae is stage 0's source; no build of the executable):
+
+- `compiled-call` asks `errors-as-target`: a direct call of the compiled `errors.As` whose second argument has the static type `*I`
+  (before its conversion to `any`), `I` an interpreted interface with methods (`interp-iface?`, the predicate reflect.TypeFor's
+  goiNilType already used: not error, not a compiled package's exported interface, a generic interface's instance included). Such a
+  call is `errors-as-call`: a static call of `As[I]` with the target unconverted.
+- `As` and `as` are goi's own, Go forms in arbace/go/repl.ae (`goi-errors-text`), checked, defined and built as a user's package once
+  per process, under the import path `goi:errors`, which no program can name (`goi-errors`, reached through `b/goi-helper`). They are
+  Go's errors.As and as (the pinned toolchain's src/errors/wrap.go): false for a nil error; for a nil target Go's panic,
+  `errors: target must be a non-nil pointer` (a non-pointer target cannot reach it: its static type is `*I`; Go's `target cannot be
+  nil`, an untyped nil, is not rerouted); then, depth first, goi's own assertion `any(err).(I)` (the value set in `*target`), the
+  error's `As(any) bool` given the target, each error of its `Unwrap() []error` (nil skipped), or its `Unwrap() error` by the
+  compiled `errors.Unwrap` (a type has one method of a name, so Go's order of the two holds). The compiled `errors.Unwrap` serves a
+  compiled `*fmt.wrapError` on stage 0's back end too; a compiled `Unwrap() []error` (errors.Join's, fmt.Errorf's of several `%w`)
+  is goi's assertion of an unlisted type, goi-unlisted-methods-1225's (merged here): from the next build of the executable on.
+
+On the core the call is the same node: the evaluator's tree goes through goi's builder, and `errorsAs` of go_diff_sample is logged
+`core`. **What it misses** (doc/core/LIMITS.md §5; by the reading, not run here), each still the compiled errors.As or reflect's view of `any`, true for every
+error or value:
+
+- errors.As **through a function value or a wrapper** (`f := errors.As`, a function of `target any` that calls it): the static type
+  the builder sees is not `*I`;
+- **json.Unmarshal into such an interface** (`var t I; json.Unmarshal(b, &t)`): encoding/json's reflect takes `any`, a map or a
+  value where Go refuses;
+- **reflect's `Set`** of a value into such an interface (`reflect.ValueOf(&t).Elem().Set(v)`): no `Implements` check;
+- **a compiled type's own As**: given the target, a compiled error's `As(any) bool` sees it as `*any`.
+
+GC71 (b), interface types the overlay makes (their RT with methods, `TypeFor` then theirs), would cure all of them; it stays the user's
+question, not decided here.
+
+**The proofs** (light, stage 0, the back end unchanged): the interpreter's row `test/goi/run/go/t/errorsas.ae` (gc's output beside
+it: the plain error, a wrapped one, an interpreted `Unwrap() []error` tree with a nil, the error's own As, an interface embedding
+error, a nil error with a target and with a nil target, the nil target's panic recovered) passes; with cfe1665f79's build.ae and
+repl.ae first on ARBACE_PATH it fails (`plain: true false` ... then `panic: goi cannot call Code on *fmt.wrapError`). go_diff_sample's
+`errorsAs` (Go's answer from /root/tamago-go in go_diff_sample.out) on goi and on the evaluator, `bin/core-kernel go-run-sample`; its
+control `builder-errors-as` (go-diff-controls.txt: `errors-as-target` never asked) makes goi's run differ.

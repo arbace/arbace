@@ -24134,8 +24134,11 @@ Before the cures, core had 76 (the JSON parser refused, iter.Pull a crash): two 
 
 - `errors.As(err, &t)`, t of an interpreted interface type with methods (`interface{ Temporary() bool }`): true for every error,
   then the method's call panics, `goi: the type main.V has no method Temporary`. An interpreted interface's runtime type is `any`
-  (GC71 (a), doc/go/GOI-SPEC.md), so compiled reflectlite's `AssignableTo` takes any value. goi's own assertions are right. The
-  cure is GC71 (b), interface types the overlay makes, the user's to decide.
+  (GC71 (a), doc/go/GOI-SPEC.md), so compiled reflectlite's `AssignableTo` takes any value. goi's own assertions are right. A direct
+  call is now goi's own As on both roads (branch goi-errors-as-1225, arbace/go/build.ae's `errors-as-target`, light: the builder
+  is stage 0's source; doc/go/GOI-SPEC.md, "Since v1: errors.As of an interpreted interface"; go_diff_sample's `errorsAs`, its
+  control `builder-errors-as`); what it misses is doc/core/LIMITS.md §5's. GC71 (b), interface types the overlay makes, stays the
+  user's to decide.
 - A compiled package's value of an unexported type (`*errors.joinError`, `*fmt.wrapError`) asserted to an interpreted interface
   (`err.(interface{ Unwrap() []error })`): false. `compiledHas` (go/arbace/goi/method.ae) knows a compiled type's methods by
   the table's members alone, which list no unexported type; its exported methods are reflect's (`MethodByName`). One place,
