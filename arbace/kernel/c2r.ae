@@ -2252,6 +2252,16 @@
                 :else (list :semi (:e v)))]
     (if s (block-expr [s] z) z)))
 
+(defn- unpassed?
+  "Whether a C function of type ft takes or gives a value no Rust type passes as C does: a long double (x87's class), or a complex value of
+  parts that are neither double nor float. One of those is passed as the structure of its two parts, which is c2r's type of it (the
+  x86-64 psABI §3.2.3, AAPCS64's homogeneous aggregate; c-ordinary-1224). C2R_FAULT cplx-call: refused, as all others."
+  [ft]
+  (boolean (some (fn [t] (let [t (ct t)]
+                           (or (#{:ldouble :float64x} (:k t))
+                               (and (= :complex (:k t)) (or (fault? "cplx-call") (not (#{:double :float} (:k (ct (:of t))))))))))
+                 (cons (:ret ft) (:params ft)))))
+
 (defn- place-of*
   "A place value's Rust place: {:p FORM :t C-TYPE :local PLACE-VALUE :unsafe (through a raw pointer or a static mut)}."
   [op args]
@@ -2312,6 +2322,9 @@
                                 va? (some #(or (va-tag? %) (va-ptr-tag? %)) (va-proto ft))]
                             (when (and (:variadic ft) (or (:cname @*f*) (fault? "static-variadic"))) (machine! :fn-pointer "a variadic function's address"))
                             (when (and va? (:cname @*f*)) (machine! :va "the address of a function with a va_list or va_list pointer parameter"))
+                            ;; (c-ordinary-1224) called through a pointer, a C function would read x87 values Rust never passed. C2R_FAULT wide-address: taken
+                            (when (and (not own) (unpassed? ft) (not (fault? "wide-address")))
+                              (machine! :wide (str "the address of the C function " nm ", of long double or complex values")))
                             (when-not own (weak-ref! nm))
                             (if own
                               (swap! (:taken *p*) conj nm)
@@ -3178,7 +3191,7 @@
         _ (when (and (not var?) (not= (count params) (count args))) (machine! :call (str "a call of " cname " with " (count args) " arguments")))
         _ (when (and (not own) (= cname "main")) (machine! :call "main called"))
         ;; 818-D1: a C function's long double parameter or result is x87's in the psABI's classes, no Rust type's
-        _ (when (and (not own) (some #(#{:ldouble :float64x :complex} (:k (ct %))) (cons (:ret ft) (:params ft))))
+        _ (when (and (not own) (unpassed? ft))
             (machine! :wide (str "a long double or complex value to or from the C function " cname)))
         [forms binds bound] (or (when (:refs *p*) (refs/call (refs-env) op args (fn [i v] (arg-for v (get params i) own))))
                                 (bound-args args params nil own))
@@ -3925,7 +3938,7 @@
           wide? (fn [o] (when (= "core.call" (oname o))
                           (let [s (get-in (attrs o) [:c.sub [0]]) nm (:name (:entry s)) ft (ct (or (:t (:entry s)) (:t s)))]
                             (and nm (= :fn (:k ft)) (not (contains? (:defined *p*) nm)) (not (get f80-lib nm)) (not (get cplx-lib nm))
-                                 (some #(#{:ldouble :float64x :complex} (:k (ct %))) (cons (:ret ft) (:params ft)))))))]
+                                 (unpassed? ft)))))]
       (when (and (some wide? os) (not-any? #(#{"cf.label" "scf.case" "scf.default"} (oname %)) os)) i))))
 
 (defn- op-value*
