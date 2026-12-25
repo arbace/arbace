@@ -85,6 +85,8 @@
   [r]
   (and (vector? r) (= :re-bound (first r)) (or (number? (nth r 2 nil)) (= :for (nth r 2 nil)))))
 
+(declare dyn-binder)
+
 (defn- generalize
   "A type variable's value as generalization makes it (generalize.rs): each free region a fresh region variable, so two
   values of one written type are not the same type (the reborrows CoerceMany's LUB adds); bound regions kept"
@@ -102,6 +104,8 @@
                                 (map? y) (into {} (for [[k v] y] [k (g v)]))
                                 :else y))]
           (into [:opaque (g (second t))] (map #(if (vector? %) (generalize %) %) (drop 2 t))))
+        ;; (rust-regions-3-1224: a trait object keeps the regions it binds: the local of `let c = c`, c a `&dyn Fn(&mut i32)`, had one region for all its calls)
+        (and (vector? t) (= :dyn (first t)) (map? (second t)) (not= *fault* "rf-generalize-dyn")) (dyn-binder generalize t)
         ;; RF13e: a body's late-bound region (ReLateParam: the signature's `&[T]` liberated) is free too; one bound inside
         ;; the type (a fn pointer's binder) kept
         (and (vector? t) (= :re-bound (first t)) (not= :inner (nth t 2 nil))) [:re-var (swap! *next-var* inc)]
@@ -180,6 +184,8 @@
                  (and (map? x) (map? y) (= (fn-quals x) (fn-quals y)) (unify-all (:inputs x) (:inputs y)) (unify (:output x) (:output y))))
         :fndef (and (= (second a) (second b)) (unify-all (nth a 2) (nth b 2)))
         :proj (and (= (second a) (second b)) (unify-all (nth a 2) (nth b 2)))
+        ;; (one opaque type at one set of arguments: its clauses name lifetimes, `+ 'a`, which are no part of the question; E0271 of `v.iter().map(mk)`)
+        :opaque (if (= *fault* "rf-unify-opaque") (= a b) (and (= (nth a 2) (nth b 2)) (unify-all (nth a 3) (nth b 3))))
         ;; a trait object: its principal's and projections' arguments, its auto traits; its region ignored
         :dyn (let [x (second a) y (second b)]
                (and (= (first (:principal x)) (first (:principal y)))
