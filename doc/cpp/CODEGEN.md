@@ -252,7 +252,9 @@ names are kept, clang's IR the oracle.
   - va_arg of a `long double`, a `__float128` or an `__int128` alone stays refused by name. Every `_Complex` was, until
     c-va-align-cx-1224 (`_Complex float` had read the integer save area: row `sysvabi-va-arg-complex-float`), and
     the classes aligned to 16 gave "va_arg of an over-aligned class" until cpp-loud-1224; ci lays them as the psABI's memory since
-    c-va-align-1224, and a call that passes one in registers at a place ci cannot give it is refused by name (`va-registers!`).
+    c-va-align-1224, and a class aligned at 16 that travels in registers starts there under ci too (va-closures-1225): the generator marks its first part
+    with their number (`va-class?`, the string attribute `"arbace-va-class"="2"`). The lowering passes the parts as one C struct aligned at 16, which gcc puts in
+    the same registers and ci at its place (`va-class-ctype`); the direct emission leaves the slots empty (`va-filled`). c-va-align-cx-1224 had refused such a call.
   - GNU's vectors, since c-va-align-cx-1224 (silent rows `abi-va-vector`, `abi-vector-result`): classified as clang and gcc do, INTEGER up to four
     bytes, SSE at eight (but one double's, MEMORY), SSE with SSEUP at sixteen, longer ones byval at their own alignment, alone and as members of
     classes (which had been refused). They had been `[N x i8]`, an integer argument a byte. A result of 32 bytes or more, or of one double, comes

@@ -1584,6 +1584,57 @@
         al (if bt (max (long al) (long (or (param-attr a :align) 1))) (long al))]
     (when (>= al 16) al)))
 
+(defn va-class
+  "The mark of the first of the n arguments, 1 or 2, that are one class aligned at 16 bytes in registers, in our own C++'s variadic call
+  (arbace.cpp.codegen/va-class?): a string attribute, which means nothing to LLVM."
+  [n]
+  ["arbace-va-class" (str n)])
+
+(defn- va-class-n "The n of an argument's va-class mark, else nil." [a]
+  (some (fn [x] (when (and (vector? x) (= "arbace-va-class" (first x))) (Long/parseLong (second x)))) (butlast (rest a))))
+
+(defn va-filled
+  "The arguments of a variadic call of `fixed` parameters as the direct emission lays them, slot after slot, with a zero of eight bytes before a
+  va-class at an odd slot and after one of a single part (va-closures-1225): ci and the native code read them all as memory."
+  [size-align fixed args]
+  (if-not (some va-class-n args)
+    args
+    (loop [as (seq (drop fixed args)) q 0 out (vec (take fixed args))]
+      (if-not as
+        out
+        (let [a (first as)]
+          (if-let [n (va-class-n a)]
+            (let [odd? (= 8 (rem q 16)) out (into (if odd? (conj out ['i64 0]) out) (take n as))]
+              (recur (seq (drop n as)) (+ q (if odd? 24 16)) (if (= 1 (long n)) (conj out ['i64 0]) out)))
+            (let [al (long (or (va-boundary size-align a) 8)) n (long (first (size-align (or (param-attr a :byval) (first a)))))]
+              (recur (next as) (+ (* al (quot (+ q (dec al)) al)) (* 8 (quot (+ n 7) 8))) (conj out a)))))))))
+
+(defn- va-class-ctype
+  "The C struct of a va-class of parts of the LLVM types ts, its first member aligned at 16 bytes, the second in the second eightbyte: gcc passes it
+  in the registers of its parts, ci at a multiple of 16, all of its size (its vaPlace)."
+  [ts]
+  (let [cts (mapv ctype ts) tag (symbol (str "vc$" (str/join "$" (map #(str/replace (pr-str %) #"[^A-Za-z0-9]" "_") ts))))]
+    (when-not (get-in @*structs* [:unions tag])
+      (swap! *structs* assoc-in [:unions tag] true)
+      (swap! *structs* update :defs conj
+             (list 'c/struct tag (vec (map-indexed (fn [i t] (with-meta (symbol (str "f" i)) {:tag t :c/alignas (if (= 0 (long i)) 16 8)})) cts)))
+             (list 'c/static-assert (list '== (list 'sizeof-type (list 'struct tag)) 16))))
+    (list 'struct tag)))
+
+(defn- va-classes
+  "The C arguments `es` of a call's `args`, the parts of each va-class one struct (va-class-ctype)."
+  [args es]
+  (if-not (some va-class-n args)
+    es
+    (loop [as (seq args) es (seq es) out []]
+      (if-not as
+        out
+        (if-let [n (va-class-n (first as))]
+          (let [ps (take n as)]
+            (recur (seq (drop n as)) (seq (drop n es))
+                   (conj out (apply list 'compound-lit (va-class-ctype (map first ps)) (map (fn [a] (typed-value [(first a) (peek a)])) ps)))))
+          (recur (next as) (next es) (conj out (first es))))))))
+
 (defn- call-stmts
   "A call's or an invoke's statements."
   [x res]
@@ -1655,6 +1706,7 @@
                           pts (if (seq sx) (vec (map-indexed (fn [i p] (if (sx i) 'int p)) pts)) pts)
                           fty (list 'fn (if (empty? pts) (if variadic ['&] ['void]) (if variadic (conj pts '&) pts)) (ctype rt))]
                       (list 'conv (list '* fty) (value callee 'ptr))))
+            arg-exprs (if variadic (va-classes args arg-exprs) arg-exprs)
             reserved '#{init lit conv at sizeof alignof generic real imag comma addr aget aset not and or label-addr bit-cast offsetof deref}
             call (if (and (symbol? fexpr) (reserved fexpr)) (apply list 'c/call fexpr arg-exprs) (apply list fexpr arg-exprs))
             stmt (if cres (list 'set! cres call) call)
