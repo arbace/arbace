@@ -24225,6 +24225,29 @@ function's own and ran.
   test `bigmap` (`map[T]V` of local types of two blocks, left refused `type` in §28.11 and §28.12) may now be taken; it is not
   rerun on this branch.
 
+### 28.19 As built: a let's binding pairs of several lines (2026-12-25, branch core-go-locals-1225)
+
+The forms make consecutive declarations one `let`: `var v, w any = 1, 1` then `var c, d small = 1, 1`, and the specs of a
+`var ( ... )` block. The lowering bound `*line*` to the let's line for every pair. So a later line's literals were looked up
+among the first line's views, wherever the function had the same literal before (a1dc's six lines). The value was then lowered
+at the other line's type, and the build ended: `goi's builder: a :R node where a :I is wanted`.
+
+- **The cure, option (a):** each pair is lowered at its own line, its target's `:name-pos` (`pair-line`), with the let's line
+  as `*let-line*`. A literal no view of its own line has (a var block's specs, whose nodes the checker gives the block's line)
+  is looked up at the let's line, in the checker's order among them. Views that disagree there are still refused `typed`.
+- **Row:** go_diff_sample's `varLines`, each value printed with %T:
+  - `var x any; x = 1`, then the two var lines;
+  - `k1, k2 := 1, 1` beside `var k3, k4 float64 = 1, 1` and `any(1), int8(1)`;
+  - a var block of a typed constant and literals (`a1 int16 = one`, `b1 any = one`, `c1 small = 1`, `d1 = 1`).
+  - At f77c6ded74 (the same forms) `goi varLines 371 build goi's builder: a :R node where a :I is wanted`. With `pair-line`
+    alone the var block still failed (its literals were looked up on their own lines, where the checker has none). Now the
+    sample's 34 functions are all on the evaluator, output Go's.
+- **Mutant:** control `refused-var-lines-order` binds `c` to the line before's boxed 1, as the let's one line did; the builder
+  refuses `varLines`. Giving `c` an `int` 1 instead is silent (an `int8` cell either way), the harmless kind. `two-types-order`
+  now `:id 1033`.
+- **Left:** `*let-line*` stays bound while a pair's initializer is lowered, a function literal's body included; there it is
+  used only when a literal has no view on its own line.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
