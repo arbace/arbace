@@ -540,12 +540,23 @@
         cur (volatile! [1 1])
         last-s (volatile! "")
         prev-item (volatile! nil)
+        last-tok (volatile! "") ; the token before, no comment
         write-at!
         (fn [it [l c]]
           (let [[cl cc] @cur
                 l (long l) c (long c) cl (long cl) cc (long cc)
                 joined? (and (= l cl) (= c cc) (not (:comment @prev-item)) (may-combine? @last-s (:s it)))]
             (cond
+              ;; a line comment put before a token of its line by hand would take the token into it: the line goes on on the next one,
+              ;; as indented; where that line's end would end a statement within itself the comment becomes a general one
+              (and (<= l cl) (line-comment? @prev-item))
+              (let [s0 (.lastIndexOf sb "\n") line (subs (str sb) (inc s0))
+                    n (count (re-find #"^[ \t]*" line))]
+                (if (or (str/starts-with? (subs line n) "//") (not (semi-after? @last-tok)))
+                  (.append sb (str "\n" (subs line 0 n)))
+                  (let [^String c (:s @prev-item)]
+                    (.setLength sb (- (.length sb) (.length c)))
+                    (.append sb (str "/*" (str/replace (subs c 2) "*/" "* /") " */ ")))))
               (> l cl)
               (do (when-let [w (space [cl cc])] (.append sb ^String w))
                   (loop [k cl]
@@ -566,9 +577,11 @@
               ;; a position that cannot be reached: the token follows as gofmt spaces it
               :else (when (or (:sp it) (may-combine? @last-s (:s it))) (.append sb \space)))
             (.append sb ^String (:s it))
-            (vreset! cur (if (or (> l cl) (and (= l cl) (>= c cc) (not joined?)))
-                           (end-of [l c] (:s it))
-                           (end-of @cur (str " " (:s it)))))
+            (vreset! cur (cond
+                           (or (> l cl) (and (= l cl) (>= c cc) (not joined?)) (and (= l cl) (line-comment? @prev-item))) (end-of [l c] (:s it))
+                           (line-comment? @prev-item) (end-of [cl 1] (:s it))
+                           :else (end-of @cur (str " " (:s it)))))
+            (when-not (:comment it) (vreset! last-tok (:s it)))
             (vreset! last-s (:s it))
             (vreset! prev-item it)))]
     (loop [i 0]

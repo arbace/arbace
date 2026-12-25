@@ -331,6 +331,28 @@
           (is (= (str/replace (show all) #"[ \t]+" "")
                  (str/replace (show (mapv (fn [f] (if (= 'go/file (first f)) (vary-meta f update :go/semis (fn [ss] (vec (remove #{s} ss)))) f)) all)) #"[ \t]+" ""))
               (str "no semicolon recorded at " s))))
+      ;; a line comment put by hand at the beginning of a line that has code, and in the middle of it (after its first token): on lines of
+      ;; its own the file's tokens stay, `// c` never takes the rest of its line
+      (let [words (fn [s] (re-seq #"\w+|[^\s\w;,]" (-> s (str/replace #"//[^\n]*" "") (str/replace #"/\*.*?\*/" ""))))
+            whole (words (show all))
+            lines (vec (str/split-lines (slurp (str src ".go"))))
+            put (fn [l c] (show (mapv (fn [f] (if (= 'go/file (first f))
+                                                (vary-meta f update :go/comments (fn [cs] (vec (sort-by (fn [[l c]] [l c]) (conj (vec cs) [l c "// added by hand"])))))
+                                                f)) all)))]
+        (doseq [[i s] (map-indexed vector lines) :let [l (inc i) [_ ind tok] (re-find #"^(\t*)(\w+|[^\s\w])" s)] :when (and tok (< 1 l))
+                [at c] {"begin" (inc (count ind)) "after" (+ 1 (count ind) (count tok))}
+                :when (or (= at "begin") (< (+ (count ind) (count tok)) (count s)))]
+          (let [text (put l c)]
+            (spit (File. out (str "comment" l at ".go")) text)
+            (is (and (= whole (words text)) (re-find #"added by hand" text)) (str "comment" l at)))))
+      ;; a final expression written by hand is the function's result; one read from the text without its `return` is not
+      (let [fns (for [[i f] (map-indexed vector all) :when (:return (:go/pos (meta f)))] i)
+            put (fn [i v] (show (update all i (fn [f] (put-in-form (vary-meta f update :go/pos dissoc :return) [(dec (count f))] v)))))]
+        (is (seq fns))
+        (doseq [i fns :let [v (peek (vec (nth all i))) text (put i '(zz 7))]]
+          (spit (File. out (str "result" i ".go")) text)
+          (is (re-find #"return zz\(7\)" text) (str "result" i))
+          (is (= (dec (count (re-seq #"\breturn\b" (show all)))) (count (re-seq #"\breturn\b" (put i v)))) (str "no result" i))))
       ;; each name in turn another one, without a position, as long, by one longer and by more: a word of its own, the other words the
       ;; file's (`if n > 0 {` was `ifzz > 0 {`: the blank of the longer name's line taken from between it and the keyword)
       (let [words (fn [s] (re-seq #"\w+|[^\s\w;,]" (str/replace s #"//[^\n]*" "")))
