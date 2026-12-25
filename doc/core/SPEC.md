@@ -24149,6 +24149,61 @@ Before the cures, core had 76 (the JSON parser refused, iter.Pull a crash): two 
 - iter.Pull refused (status 125), as the table says (GR6: its coroutines are the runtime's). The refusal's word "assembly" is
   not this function's case (a go:linkname of the runtime), but the class is test/goi/divergences.edn's `:foreign-code`, by design.
 
+### 28.15 As built: one literal twice in a statement (2026-12-25, branch core-go-literals-1225)
+
+A literal (true, false, nil, a small number) is one object wherever the reader puts it, so the checker's nodes of it are told
+apart by their parent form, then their line, then one parent's order (CR11-G10 (a), §25.8; `arbace.kernel.go`'s `view`). A statement
+the checker keeps no node of the form of (a return, an assignment `x, y = 0, 0`) leaves its operands' nodes with the function as
+their parent. The line then gives them all, and when their types disagree (`return n, true, true` for `(int, any, bool)`) the whole
+program was refused `typed`. Same root as `for { }` in §28.14.
+
+- **The cure:** when no node has the statement for its parent, the line's nodes of the literal are taken in the checker's order,
+  the first not lowered yet, as one parent's twins already were. This holds only when there are as many of them as the statement
+  has operands of that value, its own or a `(values ...)` operand's: one to one. Otherwise the refusal stays.
+- **What was refused:** of the shapes named, a return's values and an assignment's (`x, y = 0, 0`). A call's arguments, a method's,
+  a deferred or `go` call's, `x, y := any(0), 0`, composite literals (keyed or not, a slice's, a map's) and comparisons with nil
+  of two types lowered before; each is right on both roads now.
+- **Rows:** go_diff_sample's `twoTypes`/`litTypes` (the values' dynamic types printed, Go's answer in go_diff_sample.out). At
+  764f17f7d5 the sample does not lower: `a literal the checker types two ways at line 253: 1 (["any" "int" :const] [nil "float64"
+  :const]) in (return 1 1 true true)`. Its control `two-types-order` gives the return's first 1 the second's float64, and the
+  evaluator's run differs.
+- **Two local types of one spelling in one function** (`type named interface{...}` in two blocks): refused `type`, `two types of
+  the package spelled named` (corego's types by spelling, CR11-G19 (a)). That is not the literals' views. In two functions they are
+  each the function's own and run on the evaluator.
+- Still CR11-G10 (a): an order, not a position. (b), each literal's node by its position recorded by the checker, would be exact; a
+  change to arbace.go.check, not made here.
+
+### 28.16 As built: an element's store whose index and value are one literal (2026-12-25, branch core-go-literals-1225)
+
+In `m[1] = 1` (a `map[any]int`), `a[0] = 0` (a `[2]any`), `m[true] = true` or `h[3] = 3` (a `[4]int16`), the index and the value
+are one literal at two types. The checker checks `(aset A I V)` as `(set! (aget A I) V)` of its own. The statement's metadata is on
+its `aget`, so the index's node has a parent the lowering finds by that metadata. The assignment keeps no form, so the value's node
+has the function or block for its parent. `view` found the index's node by the metadata for the value too: the value was lowered at
+the index's type. On the core that ended the build (`goi's builder: a :R node where a :I is wanted`, or the reverse). Where the
+two types lower alike it was silent: `[4]int16` with an int index, `map[int8]any`. goi, the printer and the lines were right. It
+was there before §28.15 (764f17f7d5 fails on the same programs).
+
+- **The cure:** the parent forms tell them apart, which is option (a). When the lowered parent is an `aset` whose index and value
+  are both the literal, and the views found by the metadata (the index's) are lowered already, the value takes the line's other
+  view. The lowering lowers the index first (`lower-values [i v]`). Two such views on the line that disagree are refused `typed`.
+- **The other statement kinds, by how they are told:**
+  - `op=` (`m[1] += 1`): the `aget` is the source's own form, its parent; the value is the line's other.
+  - `x[i], y[j] = a, b`: the `aget`s are the source's forms.
+  - An index inside an index (`g[1][1] = 1`): the outer store is an `aset`, the cure.
+  - A method's receiver and its argument (`putter{1}.put(1)`): two parents.
+  - A map literal's key and value (`map[int8]any{1: 1}`): one parent, the checker's order the text's (`{:key :value}`).
+  - A slice's keyed element (`[]any{2: 2}`): the lowering asks only the value's view, which the checker's node holds first.
+  - A return's values and `x, y = 0, 0`: §28.15's order.
+  - `case` lists (`case int8(3), 3`): a conversion is their own parent; `case 1, 1` is a duplicate Go refuses.
+  - A send has one operand of a value, and `:=` and `var` with two types need a conversion, the literal's own parent.
+- **Rows:** go_diff_sample's `indexValue` (each pair's dynamic types printed, Go's answer in go_diff_sample.out). At 558fe6e5d8,
+  `indexValue` is left to goi (`goi indexValue 288 build goi's builder: a :R node where a :I is wanted`), its output still Go's.
+  Now the sample's 31 functions are all on the evaluator. Its control `refused-index-value-order` gives `m[1] = 1`'s value the
+  index's interface, as the old view did, and the builder refuses `indexValue` again. `two-types-order` moved to `:id 1030`.
+- **Still refused, loud, by the rule (no row runs them yet):** two such stores on one line whose values' views disagree (the
+  refusal `typed` above), and a closure's `return 1, 1` on the line of its outer function's return (§28.15's one to one fails).
+  Positions recorded by the checker, CR11-G10 (b), would be exact; not made.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice

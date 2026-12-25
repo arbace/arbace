@@ -195,12 +195,36 @@
               ;; the checker's own forms (aset's set! and aget) keep the statement's metadata
               byp (into (sorted-map) (concat (.get by-parent *parent*) (when (string? *parent*) (by-name *parent*))
                                              (when-let [m (meta *parent*)] (.get by-meta m))))
+              ;; m[1] = 1, a[0] = 0 (aset A I V, I and V one literal): the checker's (set! (aget A I) V) keeps the statement's
+              ;; metadata on its aget, whose view is the index's, and no form of the assignment, so the value's view is the
+              ;; line's other; the index is lowered first (core-go-literals-1225)
+              aset-v (when (and (seq byp) *used* (seq? *parent*) (symbol? (first *parent*)) (= "aset" (name (first *parent*)))
+                                (> (count *parent*) 3) (identical? f (nth *parent* 2)) (identical? f (nth *parent* 3))
+                                (every? #(.containsKey ^IdentityHashMap *used* (:outer %)) (vals byp)))
+                       (let [ix (IdentityHashMap.)
+                             _ (doseq [v (vals byp)] (.put ix (:outer v) true))
+                             ws0 (remove #(.containsKey ix (:outer %)) (rest-line *line*))
+                             ws (or (seq (remove #(.containsKey ^IdentityHashMap *used* (:outer %)) ws0)) ws0)]
+                         (if (and (seq ws) (apply = (map view-sig ws)))
+                           (first ws)
+                           (refuse :typed "an element's store whose index and value are one literal, its value's view not one at line "
+                                   *line* ": " (pr-str f)))))
               vs (if (seq byp) (vals byp) rest-vs)
               at (if (seq byp) (filter #(= *line* (first (.get ^IdentityHashMap *alines* (:outer %)))) vs) (rest-line *line*))
               vs (if (seq at) at vs)
               ;; the same value twice among one parent's operands (Int64{0, 0}): the checker's in order, the first not lowered yet
-              fresh-vs (when (and (next vs) (seq byp) *used*) (remove #(.containsKey ^IdentityHashMap *used* (:outer %)) vs))]
+              ;; none by its parent (a statement the checker keeps no form of: return n, true, true; x, y = 0, 0), the line's
+              ;; own: as many as the parent has operands of the value (its own, a (values ...) operand's), one to one in their
+              ;; order (core-go-literals-1225)
+              fresh-vs (when (and (next vs) *used*
+                                  (or (seq byp)
+                                      (and (seq at) (coll? *parent*)
+                                           (= (count vs) (count (filter #(identical? f %)
+                                                                        (mapcat #(if (and (seq? %) (= 'values (first %))) (rest %) [%])
+                                                                                *parent*)))))))
+                         (remove #(.containsKey ^IdentityHashMap *used* (:outer %)) vs))]
           (cond
+            aset-v aset-v
             (if (identical? vs rest-vs) rest-same (apply = (map view-sig vs))) (first vs)
             (seq fresh-vs) (first fresh-vs)
             :else
