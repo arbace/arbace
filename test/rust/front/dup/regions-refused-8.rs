@@ -35,4 +35,8 @@ fn g2(x: &i32) { let f = || { let g = || keep(x); g() }; f(); } //~ E0521
 fn g3() { let mut c = None; let mut f = |x: &i32| c = Some(x); } //~ E0521
 fn g4() { let mut v = vec![1]; let r = v.iter().map(|x| x).max(); v.push(1); eat(r); } //~ E0502
 fn g5<'a>(m: &'a HashMap<String, i32>, d: &i32) -> impl Fn(&str) -> &'a i32 { move |k| m.get(k).unwrap_or(d) } //~ E0621
+// (rust-regions-4-1225's, within a closure) a projection that must outlive a lifetime, a pointer of one lifetime for one of any
+trait Mk { type O; fn mk(&self) -> Self::O; }
+fn h1<T: Mk>(t: T) { let f = || { let b: Box<dyn std::any::Any> = Box::new(t.mk()); }; } //~ E0310
+fn h2<'a>(f: fn(&'a u8)) { let g = || { let h: for<'x> fn(&'x u8) = f; }; } //~ E0308
 fn main() {}

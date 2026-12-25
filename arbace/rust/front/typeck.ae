@@ -3819,6 +3819,22 @@
   (let [w (binding [c/*object-unwritten* [:re-erased]] (erase (c/lower-ty t)))]   ; (body-ty's objects have a region of their own, a written one's too)
     (when (some #(or (= [:re-static] %) (and (c/region? %) (some string? %))) (tree-seq coll? seq w)) w)))
 
+(defn unbound
+  "T, a type of a value in a body, with a binder's region that inference left outside the binder (a closure's parameter's, in what a call of it is given) a
+  region as any other"
+  [x]
+  (cond (and (vector? x) (= :re-bound (first x)) (let [n (nth x 2 nil)] (or (number? n) (= :for n) (= :inner n)))) [:re-erased]
+        (map? x) (into {} (for [[a b] x] [a (unbound b)])) (not (vector? x)) x
+        (#{:fnptr :dyn} (first x)) (if (= :dyn (first x)) (into [:dyn (second x)] (map unbound) (drop 2 x)) x)
+        (= :closure (first x)) x :else (mapv unbound x)))   ; (a closure's signature has its own binder)
+
+(defn- of-binder
+  "The type T that a closure's place expects, its variables' values in it: none of those has a region of the binder around it (`m.and_then(|f| f(a))` of a
+  pointer `for<'x> fn(&'x u8) -> Option<&'x u8>`)"
+  [t]
+  (deep-normalize ((fn at [x] (cond (tvar? x) (if (= *fault* "rf-closure-var") x (let [y (deep-normalize x)] (if (tvar? y) y (unbound y))))
+                                    (map? x) (into {} (for [[k v] x] [k (at v)])) (vector? x) (mapv at x) :else x)) t)))
+
 (declare check-coroutine)
 (defn- check-closure [e expected]
   (if (:coroutine e) (check-coroutine e expected)
@@ -5196,7 +5212,7 @@
                                                   (:decl-ty x) (update :decl-ty deep-normalize)
                                                   (:user-args x) (update :ty #(if (vector? %) (vary-meta % assoc :user (let [{:keys [args self]} (:user-args x)] {:args (mapv deep-normalize args) :self (when self [(first self) (deep-normalize (second self))])})) %))
                                                   (:closure-decl x) (update :closure-decl (fn [m] (into {} (for [[l t] m] [l (deep-normalize t)]))))
-                                                  (:closure-ins x) (update :closure-ins (fn [{:keys [ins out] :as m}] (assoc m :ins (mapv deep-normalize ins) :out (some-> out deep-normalize))))
+                                                  (:closure-ins x) (update :closure-ins (fn [{:keys [ins out] :as m}] (assoc m :ins (mapv of-binder ins) :out (some-> out of-binder))))
                                                   ;; (queue 600g: a Deref's mutability, deref-mut!'s third element, kept; queue 600h:
                                                   ;; and a Borrow's two-phase mark, the adjustment's metadata)
                                                   (:adj x) (update :adj (fn [as] (mapv (fn [[k t & more :as a]] (with-meta (into [k (rt t)] more) (meta a))) as)))

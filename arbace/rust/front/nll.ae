@@ -351,14 +351,6 @@
 ;; A trait object's and a `fn` pointer's own binder: its regions, by their numbers (Fn sugar's) or their names, are no region of the body
 (defn- inner? [x] (and (vector? x) (= :re-bound (first x)) (let [n (nth x 2 nil)] (or (number? n) (= :for n) (= :inner n)))))
 (defn- has-inner? [t] (cond (inner? t) true (map? t) (some has-inner? (vals t)) (vector? t) (some has-inner? t) :else false))
-(defn- unbound
-  "T, a type of a value in a body, with a binder's region that inference left outside the binder (a closure's parameter's, in what a call of it is given) a
-  region as any other"
-  [x]
-  (cond (inner? x) [:re-erased] (map? x) (into {} (for [[a b] x] [a (unbound b)])) (not (vector? x)) x
-        (#{:fnptr :dyn} (first x)) (if (= :dyn (first x)) (into [:dyn (second x)] (map unbound) (drop 2 x)) x)
-        (= :closure (first x)) x :else (mapv unbound x)))   ; (a closure's signature has its own binder)
-
 (defn- binders?
   "Whether the crate writes a `fn` pointer whose own `for<'x>` names a lifetime of a pointer or an object within it: that one has no mark (collect's
   *ptr-names*), so a local's `fn(&u8)` may be one, and no pointer's lifetimes are asked in that crate" []
@@ -544,7 +536,7 @@
         plain (fn plain [x] (cond (map? x) (into {} (for [[a b] x] [a (plain b)])) (not (vector? x)) x (= :re-var (first x)) [:re-erased] :else (mapv plain x)))
         out (if fnptr (:output (second (elided [:fnptr {:inputs ins :output (plain out)}]))) out)
         ;; (a region that inference carried from a parameter into another's type or the result's is none of the binder's there)
-        sig {:inputs (if ins (mapv #(marked (unbound %1) %2) (:inputs sig) (concat ins (repeat nil))) (vec (:inputs sig))) :output (marked (unbound (:output sig)) out)}
+        sig {:inputs (if ins (mapv #(marked (tc/unbound %1) %2) (:inputs sig) (concat ins (repeat nil))) (vec (:inputs sig))) :output (marked (tc/unbound (:output sig)) out)}
         sure? (fn sure? [x] (cond (map? x) (every? sure? (vals x)) (vector? x) (and (not= [:unsure] x) (every? sure? x)) :else true))
         all (fn all [x] (cond (and (f? "rf-nll-closure-sig") (inner? x)) [:re-erased] (map? x) (into {} (for [[a b] x] [a (all b)])) (vector? x) (mapv all x) :else x))]
     (when (sure? sig) (all sig))))
@@ -808,7 +800,7 @@
         ;; (an output's lifetime that no input has, left out: the elision is not known, the check says nothing)
         sure (atom (boolean (and own (or (:closure own) (let [has (fn has [t] (cond (map? t) (mapcat has (vals t)) (not (vector? t)) nil (and (= :re-bound (first t)) (= :anon (nth t 2 nil))) [t] :else (mapcat has t)))]
                                        (every? (set (has (:inputs (:sig own)))) (has (:output (:sig own)))))))))
-        locals (vec (map-indexed (fn [i t] (let [t (num (if (f? "rf-nll-unbound") t (unbound t))) at (when own (if (= 0 i) (peek (:tys own)) (when (<= (long i) (long (:args body 0))) (nth (pop (:tys own)) (dec (long i)) nil))))]
+        locals (vec (map-indexed (fn [i t] (let [t (num (if (f? "rf-nll-unbound") t (tc/unbound t))) at (when own (if (= 0 i) (peek (:tys own)) (when (<= (long i) (long (:args body 0))) (nth (pop (:tys own)) (dec (long i)) nil))))]
                                              (cond (or (nil? own) (< (long (:args body 0)) (long i))) t
                                                    (and at (= (bare at) (bare t))) at
                                                    :else (do (reset! sure false) (unknown! [:own-signature (first t) (first at)]) t))))
@@ -1333,6 +1325,9 @@
           {:keys [regions params]} (known s) d (:def own) sig (:sig own) inputs (pop (:raw own)) p (:parent (c/def-of d))
           self? (:self (:node (c/def-of d)))
           form (fn [r] (get by [:rv r])) nm (fn [r] (let [x (form r) n (case (first x) :re-early (nth x 2) :re-bound (second x) nil)] (when (and (string? n) (not (str/starts-with? n "'^")) (not= "'_" n)) n)))
+          ;; (what an opaque type or a projection of the result holds isn't the result's own: rustc's collect_constrained_late_bound_regions)
+          constrained (fn constrained [t] (cond (map? t) (mapcat constrained (vals t)) (or (not (vector? t)) (#{:opaque :ext-opaque :proj} (first t))) nil
+                                                (= :rv (first t)) [(second t)] :else (mapcat constrained t)))
           arg (fn [r] (first (keep-indexed (fn [i t] (when (some #{r} (regions-in t)) i)) inputs)))
           of-param (fn [i] (str "`" (or (some (fn [d] (when (and (map? d) (= (list 'place (inc (long i))) (:value d))) (str (:name d)))) (:debug (:body s))) (str "argument " i)) "`"))]
       (or ;; (a `fn` pointer of one lifetime for one of any, `fn(&'a u8)` for `for<'x> fn(&'x u8)`: what it binds would outlive a lifetime it can't)
@@ -1346,7 +1341,7 @@
                             (when-not (or (= a b) (contains? regions [a b]))
                               (let [[named anon] (cond (and (nm a) (nil? (nm b)) (not= 0 b)) [a b] (and (nm b) (nil? (nm a))) [b a]) i (when anon (arg anon))]
                                 (cond
-                                  (and i (not (and (= 0 i) self?)) (not (and p (= "Impl { of_trait: true }" (str (:kind (c/def-of p)))))) (not (some #{anon} (regions-in (peek (:raw own))))))
+                                  (and i (not (and (= 0 i) self?)) (not (and p (= "Impl { of_trait: true }" (str (:kind (c/def-of p)))))) (not (some #{anon} (constrained (peek (:raw own))))))
                                   (str "E0621: explicit lifetime required in the type of " (of-param i))
                                   (and (= 0 b) (arg a) (= :call-arg (blamed s a b))) (str "E0521: borrowed data escapes outside of " (cond self? "method" (= "AssocFn" (:kind (c/def-of d))) "associated function" :else "function"))
                                   :else "error: lifetime may not live long enough"))))

@@ -53,4 +53,13 @@ fn e6() { let c = Cell::new(1); let f = |x: &Cell<i32>| x.set(c.get() + 1); f(&c
 fn e7(c: &mut C) { let n = &mut c.n; let mut f = |x| { n.push(x); n.len() }; f(1); f(2); let s = &c.s; let g = || s.len(); g(); c.n.push(1); }
 fn e8<'a>(v: &'a [i32]) -> impl Iterator<Item = &'a i32> + 'a { let mut last = None; v.iter().filter(move |x| { let k = last != Some(**x); last = Some(**x); k }) }
 fn e9<'a>(w: &[&'a str]) -> &'a str { let f = |a: &'a str, b: &'a str| if a.len() > b.len() { a } else { b }; let pick = |i: usize| f(w[i], w[0]); pick(1) }
+trait Mk { type O; fn mk(&self) -> Self::O; }
+trait Ms { type O: 'static; fn mk(&self) -> Self::O; }
+fn h1<T: Mk>(t: T) where T::O: 'static { let f = || { let b: Box<dyn std::any::Any> = Box::new(t.mk()); }; f(); }
+fn h2<T: Ms>(t: T) -> impl Fn() -> Box<dyn std::any::Any> { move || Box::new(t.mk()) }
+fn h3<'a, T: Mk>(t: &'a T) -> impl Fn() -> Box<dyn Debug + 'a> + 'a where T::O: Debug + 'a { move || Box::new(t.mk()) }
+fn h4<'a, I: Iterator + 'a>(i: I) -> Box<dyn FnOnce() -> Box<dyn Iterator<Item = I::Item> + 'a> + 'a> { Box::new(move || Box::new(i.fuse())) }
+fn h5(f: for<'x> fn(&'x u8) -> &'x u8) { let g = |k: u8| { let h: fn(&'static u8) -> &'static u8 = f; let i: for<'x> fn(&'x u8) -> &'x u8 = f; *i(&k) }; g(1); }
+fn h6<'a>(m: &HashMap<&'a str, for<'x> fn(&'x [&'a str]) -> Option<&'x &'a str>>, a: &[&'a str]) -> Option<&'a str> { m.get("k").and_then(|f| f(a)).copied() }
+fn h7<'a>(m: Option<fn(&&'a str) -> &'a str>, a: &&'a str) -> &'a str { let g = |f: for<'x> fn(&'x &'a str) -> &'x &'a str| *f(a); g(|x| x); m.map(|f| f(a)).unwrap() }
 fn main() {}
