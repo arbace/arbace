@@ -600,12 +600,20 @@
     (when-let [t (and (:output (:node d)) (unnamed d (:output (:node d))))]
       ;; (one named twice within one parameter is one, `x: (&'a str, &'a str)`; in two parameters it is of neither: resolve_fn_params)
       (let [n (:node d) ins (map :ty (:params n)) from (atom 0) seen (atom #{})
-            add! (fn [lt] (when-not (contains? @seen lt) (swap! from inc) (when-not (or (nil? lt) (= "'_" lt) (= tc/*fault* "rf-lend-twice")) (swap! seen conj lt))))
+            ;; (rust-leads-1225: a trait object's bound, `+ '_`, and its traits' arguments count too, not what its own `for<'x>` names)
+            objects? (not= tc/*fault* "rf-object-lends") own-names (atom #{})
+            add! (fn [lt] (when-not (or (contains? @seen lt) (contains? @own-names lt)) (swap! from inc) (when-not (or (nil? lt) (= "'_" lt) (= tc/*fault* "rf-lend-twice")) (swap! seen conj lt))))
             count! (fn [t own] (when-not own
                                  (when (= :ref (:kind t)) (add! (when-not (:unwritten t) (:lifetime t))))
                                  (when (= :path (:kind t)) (doseq [s (:segs (:path t)) a (:args (:args s)) :when (:lifetime a)] (add! (:lifetime a))))
+                                 (when (and objects? (= :dyn (:kind t)))
+                                   (swap! own-names into (map str (mapcat :bound-names (:bounds t))))
+                                   (when (hidden-object? d t) (swap! from + 1000))
+                                   (doseq [b (:bounds t)]
+                                     (when (:lifetime b) (add! (:lifetime b)))
+                                     (doseq [s (when (map? (:trait b)) (:segs (:trait b))) :when (not (:paren (:args s))) a (:args (:args s)) :when (:lifetime a)] (add! (:lifetime a)))))
                                  ;; (a kind of type whose lifetimes this does not count)
-                                 (when-not (#{:ref :path :tup :slice :array :ptr :never :infer} (:kind t)) (swap! from + 1000)))
+                                 (when-not ((if objects? #{:dyn} #{}) (:kind t)) (when-not (#{:ref :path :tup :slice :array :ptr :never :infer} (:kind t)) (swap! from + 1000))))
                      false)]
         (doseq [i ins] (reset! seen #{}) (hir-walk count! i false))
         ;; (`Self`, an alias or a library's type may hide one: not known, but of a primitive or a type of the crate without any)
