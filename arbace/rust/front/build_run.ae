@@ -330,6 +330,14 @@
   relocation names that static, `{:static-ptr ID}`, which runtime-body's static laid out points at the static's own global"
   false)
 
+(def ^:dynamic *static-read*
+  "rust-small-consts-1225: within the CTFE of a program's own static, the value of another that it reads (`static B: i32 = A[1];`): a function of the
+  relocation's {:static-ptr ..}, {:bytes :relocs}, or nil where it is not evaluated. A `static mut`'s and an atomic's too: what an
+  initializer reads is the first value, since none may write another static"
+  nil)
+
+(def ^:dynamic *statics-read* "The statics whose values are being evaluated, one for the other: one that needs itself has none (rustc: E0391)" #{})
+
 (def ^:dynamic *root-statics*
   "queue 828 (after-tag 51; doc/core/SPEC.md §15.14 D2): within the runtime-body of a run's last body with no record, the def
   paths of the crate's statics (an extern block's excepted), which rustc's collector roots every one of (collector.rs'
@@ -517,6 +525,41 @@
         local-ty (fn [l] (if (= l ::elem) @elem-ty (:ty (nth (:locals pb) l nil))))
         ;; rust-run-takes-1224: a place of fields and indices within a local's value held as bytes (`O.y` of `P { x, ..P::O }`, `T[i].0`), by the
         ;; layouts, as CTFE projects it; nil where a projection is another's or a layout is not known
+        ;; (rust-small-consts-1225: a place through a pointer to another static of the program, `(*_1)[_2]`, `*((*_1)[_2])`: {:alloc :off :meta :ty}, its
+        ;; address, or nil where the pointer is another's. A pointer that a static holds to a third one is followed, but not kept: its number is
+        ;; that of the static's own body)
+        read-at (fn [o {:keys [alloc off ty]}]
+                  (let [m (cond (and (map? alloc) (:static-ptr alloc)) (*static-read* alloc) (and (map? alloc) (vector? (:bytes alloc))) alloc
+                                :else (let [x (or (get @mem alloc) (when *alloc-store* (get @*alloc-store* alloc)))] (if (vector? x) {:bytes x} x)))
+                        ly (try (layout-of ty) (catch Throwable _ nil)) lo (long off) hi (+ lo (long (or (:size ly) (no "a static read without its layout" o))))]
+                    (when-not (vector? (:bytes m)) (no "a static's value" o))
+                    (when (> hi (count (:bytes m))) (no "a read past the static" o))
+                    (cond-> {:bytes (subvec (vec (:bytes m)) lo hi) :align (or (:align ly) 1) :ty ty :relocs (vec (for [[at x] (:relocs m) :when (and (<= lo at) (< at hi))] [(- at lo) x]))}
+                      (:init m) (assoc :init (subvec (vec (:init m)) lo hi)))))
+        pointee (fn [o v foreign]
+                  (let [[[ro a] & more] (seq (:relocs v)) tf (:ty v) r (when (seq? tf) (nth tf 2 nil))]
+                    (when-not (and a (= 0 ro) (nil? more) (seq? r) (#{"ref" "ptr"} (name (first r)))) (no "a place through a pointer of no allocation" o))
+                    {:alloc a :off (bytes->int (subvec (vec (:bytes v)) 0 8)) :meta (subvec (vec (:bytes v)) 8) :ty (second r) :foreign foreign}))
+        through (fn [o p]
+                  (let [v (when (and *static-read* layout-of (seq? p) (< 2 (count p)) (= '(deref) (nth p 2))) (get @env (second p)))]
+                    (when (some (fn [[_ a]] (and (map? a) (:static-ptr a))) (:relocs v))
+                      (loop [at (pointee o (assoc v :ty (local-ty (second p))) false) ps (drop 3 p)]
+                        (if-let [k (first ps)]
+                          (let [t (:ty at) st (when (seq? t) (nth t 2 nil)) l (delay (try (layout-of t) (catch Throwable _ nil)))]
+                            (recur (cond
+                                     (= '(deref) k) (pointee o (read-at o at) true)
+                                     (and (seq? k) (= 'field (first k)) (vector? (:fields @l)) (nth (:fields @l) (second k) nil) (nth k 2 nil))
+                                     (assoc at :off (+ (long (:off at)) (long (nth (:fields @l) (second k)))) :ty (nth k 2) :meta [])
+                                     (and (seq? k) (= 'index (first k)) (seq? st) (= "array" (name (first st))))
+                                     (assoc at :off (+ (long (:off at)) (* (long (bytes->int (:bytes (or (get @env (second k)) (no "an index not assigned" o)))))
+                                                                           (long (or (:size (try (layout-of (second st)) (catch Throwable _ nil))) (no "an element without its layout" o)))))
+                                               :ty (second st) :meta [])
+                                     :else (no "a place through a static" o))
+                                   (rest ps)))
+                          at)))))
+        no-third (fn [o v] (if (some (fn [[_ a]] (and (map? a) (:static-ptr a))) (:relocs v)) (no "another static's pointer to a third" o) v))
+        borrow-through (fn [o {:keys [alloc off meta foreign]} l]
+                         (let [v {:bytes (into (vec (le-bytes off 8)) meta) :align 8 :relocs [[0 alloc]] :ty (local-ty l)}] (if foreign (no-third o v) v)))
         by-layout (fn [o p]
                     (when (and layout-of (not= *fault* "rf-ctfe-place"))
                       (let [ly (fn [t] (try (layout-of t) (catch Throwable _ nil))) v0 (get @env (second p))]
@@ -600,6 +643,7 @@
                               :else (no "a constant's value" o)))
                     (copy move) (let [p (second o)]
                                   (cond
+                                  (through o p) (no-third o (read-at o (through o p)))
                                   ;; queue 600 (slice 16): an element of a slice or array behind a pointer into a nested
                                   ;; allocation (`copy (*_1)[_2]`, MAIN_SEPARATOR_STR = SEPARATORS_STR[0]): the element's bytes at
                                   ;; the index times its size (*type-layout*), its relocations with them, as CTFE reads memory
@@ -928,6 +972,7 @@
                        ref (let [tp (nth rv 2)
                                  deref? (and (seq? tp) (= 3 (count tp)) (= '(deref) (nth tp 2)))]
                              (cond
+                               (and (not deref?) (or (not= l 0) value?) (through rv tp)) (swap! env assoc l (borrow-through rv (through rv tp) l))
                                ;; queue 600k: a borrow of a field of a pointer's pointee (`_1 = &((*_3).1)`, hashbrown's sse2
                                ;; static_empty's `&ALIGNED_TAGS.tags` through its promoted `&ALIGNED_TAGS`): the pointer moved to the
                                ;; field's offset in the pointee's layout, its provenance kept, as CTFE projects the place
@@ -965,6 +1010,7 @@
                        rawptr (let [tp (nth rv 2)
                                     deref? (and (seq? tp) (= 3 (count tp)) (= '(deref) (nth tp 2)))]
                                 (cond
+                                  (and (not deref?) (through rv tp)) (swap! env assoc l (borrow-through rv (through rv tp) l))
                                   deref? (swap! env assoc l (assoc (or (get @env (second tp)) (no "a raw reborrow of a local not assigned" rv)) :ty (local-ty l)))
                                   (and nest-alloc (seq? tp) (= 2 (count tp)))
                                   (let [v (or (get @env (loc-of tp)) (no "a raw borrow of a local not assigned" rv))]
@@ -5570,6 +5616,8 @@
                                                                       [(str "const " nm) (:id (:def b)) b]))
                                                  :when (> (count bs) 1)]
                                              [t (into {} (for [[_ id b] bs] [id b]))]))
+                    inline-by-owner (into {} (for [[nm b _] bodies :let [id (when (and b (= :anon-const (:kind b)) (map? (:def b))) (:id (:def b))) sfx (re-find #"(?:::\{constant#\d+\})+$" (str nm))] :when (and (number? id) sfx)]
+                                               [[id sfx] b]))
                     const-vals (atom {})
                     unit-variant (fn [tyf vidx fields]
                                    (let [l (try (prog-layout tyf)
@@ -5579,7 +5627,13 @@
                                      (variant-bytes l vidx fields)))
                     local-const (fn local-const [text0 tyf v]
                                  (let [own (when-let [m (get anon-by-owner text0)] (get m *const-owner*))
-                                       text (if own [text0 *const-owner*] text0)]
+                                       ;; (rust-small-consts-1225: a generic function's inline const by its owner and its place there, at the instance's arguments)
+                                       [d0 sfx as0] (:own-inline (meta v))
+                                       ;; (a closure's three parameters of its own, its kind, signature and captures, are no argument)
+                                       as0 (vec (remove #(or (c/region? %) (and (= :param (first %)) (= "" (nth % 2 nil)))) as0))
+                                       at (when (and (seq as0) (not= *fault* "rf-inline-generic") (concrete-args? as0))
+                                            (when-let [cb (get inline-by-owner [d0 sfx])] (try (mono/instantiate-runtime n cb as0) (catch Throwable _ nil))))
+                                       text (cond own [text0 *const-owner*] at [d0 sfx as0] :else text0) own (or own at)]
                                   (if-let [[_ vp] (and (not own) (not (contains? const-bodies text)) (re-matches #"const (.+)::\{constant#\d+\}" text))]
                                     ;; a variant's explicit discriminant (`Color::Green as u8`: THIR's cast of a unit variant, its
                                     ;; anonymous constant), as eval-promoted's
@@ -5809,16 +5863,22 @@
                         ;; relocation to that static's global (*static-ptr-value*), a function's its function allocation
                         :static-value (do
                                         (let [memo (atom {})]
-                                          (fn [p]
+                                          (fn static-value [p]
                                             (if (contains? @memo p)
                                               (get @memo p)
-                                              (let [sb (some (fn [[nm b _]] (when (and b (= :static (:const-kind b))
+                                              (let [body-of (fn [p] (some (fn [[nm b _]] (when (and b (= :static (:const-kind b)) (or (= (str nm) (str p)) (= (str nm) (get-in facts [:static-defs p :body-name])))) b)) bodies))
+                                                    read (fn [{:keys [path name]}]
+                                                           (some (fn [q] (when (and q (body-of q))
+                                                                           (when (and (not= *fault* "rf-static-read") (not (contains? *statics-read* q)))
+                                                                             (static-value q))))
+                                                                 [path name]))
+                                                    sb (some (fn [[nm b _]] (when (and b (= :static (:const-kind b))
                                                                                         (or (= (str nm) (str p)) (= (str nm) (get-in facts [:static-defs p :body-name])))) b)) bodies)
                                                     v (when sb
                                                         (try (let [raw-alloc (fn [_ id] (let [bs (or (alloc-bytes sb id) (throw (ex-info (str "no bytes for allocation " id) {})))]
                                                                                           [{:bytes bs :align 1 :relocs []} (count bs)]))
                                                                    nest (fn [v] (select-keys v [:bytes :align :relocs :init]))]
-                                                               (binding [*static-ptr-value* true
+                                                               (binding [*static-ptr-value* true *static-read* read *statics-read* (conj *statics-read* p)
                                                                          *fn-alloc* (fn [sym] {:fn-symbol sym})
                                                                          *fn-ptr-symbol* (fn [ft] (let [sy (mono/fn-ptr-symbol n ft)] (when sy (swap! fn-ptrs assoc sy ft)) sy))
                                                                          *closure-fnptr* (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
