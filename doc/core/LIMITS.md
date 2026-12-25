@@ -281,6 +281,8 @@ A lifted program runs on the evaluator. A trap has status 132 whatever its reaso
 | a store to read-only memory | stops, but with 132 where Linux gives 139 | §44.9 | none | built |
 | 16-byte atomics but for arm64's pairs; an object not linked; an executable that is ELF32, position-independent or has PT_INTERP | refused by name | §44.9, §46.10 | none | built |
 | a jump through a table the lifting cannot read | stops, by name | §47.10 | test/core/kernel/mach-arm64-switch-unknown-cross.s and kin | built |
+| arm64: a jump through a table whose cases are plain labels (symbols of the symbol table, not `.L`): each is taken for a function's start | stops at the `br`, by name: "a jump to an address that is no function's, nor a case of its switch's" (arm64-ordinary-1225: jt-a, 19 lines, `ldrsw` of `.word c0 - tab` and `br`; with `.Lc0` it runs) | §47.5, §47.10 | none | built |
+| arm64: a coroutine's switch (x30 and sp loaded from a saved context, then `ret`) | stops at the `ret`, by name: "the return address is not the call's" (arm64-ordinary-1225: coroutine, a generator resumed eight times) | §44.6, §47.5 | none | built |
 | a function or a loop of more than 1 MiB of arm64 code (`b.cond`, `cbz`: 262,143 instructions; `tbz`: 8,191) | refused by name: no branch is lengthened; an image leaves the function to the evaluator, an executable is not built | §44 | none | built |
 | an object of 65,280 sections or more (ELF, COFF), of 255 or more (Mach-O, as llvm-mc) | refused by name | §44 | bin/repr-asm limits | built |
 | an assembler's literal past 64 bits, a data directive's value past its width, `.p2align` past 31, an octal escape past 255 | refused, as llvm-mc | §44 | bin/repr-asm limits | built |
