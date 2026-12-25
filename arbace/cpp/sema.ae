@@ -8836,7 +8836,7 @@
     (recur (assoc l ::cell c ::path (into p (::path l))))
     l))
 
-(declare ub! ce-sure! ce-destroy!)
+(declare ub! ce-sure! ce-destroy! ce-destroy-elements!)
 
 (defn- ce-destroy-cells!
   "cpp-ce2 (the checker, from C++20): the class objects of the cells `cells` (the temporaries of a full-expression, a call's
@@ -8849,7 +8849,12 @@
         (when (and (map? v) (::cls v) (not (and *ce-dead* (contains? @*ce-dead* c))) (not (trivial-dtor? (::cls v))))
           ;; (cpp-loud-1224: the code generator's too, where a constant is demanded: a temporary's destructor had not run)
           (when-not (or (checking?) (and *ce-manifest* (>= (long *cxx-year*) 20))) (not-constant "a temporary with a destructor"))
-          (ce-destroy! nil (::cls v) {::cell c ::path []}))))))
+          (ce-destroy! nil (::cls v) {::cell c ::path []}))
+        ;; (cx2-assert-1225: a temporary array's elements)
+        (when (and (vector? v) (not (and *ce-dead* (contains? @*ce-dead* c)))
+                   ((fn dtor? [x] (if (vector? x) (some dtor? x) (and (map? x) (::cls x) (not (trivial-dtor? (::cls x)))))) v))
+          (when-not (or (checking?) (and *ce-manifest* (>= (long *cxx-year*) 20))) (not-constant "a temporary with a destructor"))
+          (ce-destroy-elements! nil v {::cell c ::path []}))))))
 
 (defn- ce-end-lives!
   "cpp-ce2 (the checker): the objects of the cells `cells` end their lifetimes (ce-kill!); one whose lifetime already ended, by an
@@ -10300,9 +10305,7 @@
                          (ce-destroy! (or at s) (:id u) {::cell c ::path []}))
                        ;; (an array's elements in the reverse order, [class.dtor]/13)
                        (when (and (abi/arr? u) (vector? @c) (>= (long *cxx-year*) 20))
-                         (doseq [k (range (dec (count @c)) -1 -1) :let [x (nth @c k)]]
-                           (when (and (map? x) (::cls x) (not (trivial-dtor? (::cls x))))
-                             (ce-destroy! (or at s) (::cls x) {::cell c ::path [k]})))))))))
+                         (ce-destroy-elements! (or at s) @c {::cell c ::path []})))))))
              (when (seq @ext) (ce-destroy-cells! (rseq @ext)) (ce-kill! @ext))
              ;; (h-cpp-consteval: the block's locals end their lifetimes)
              (when *ce-dead* (ce-kill! (for [[k c] @env :when (and (not (contains? env0 k)) (not (keyword? k)))] c)))
@@ -10360,6 +10363,14 @@
                     (not-constant "the statement :static-local"))
     (not-constant "the statement " (:s s)))))
 
+(defn- ce-destroy-elements!
+  "cx2-assert-1225: the elements of the array `xs`, the value at location `l`, destroyed in the reverse order of their construction
+  ([class.dtor]/14), an array's of arrays too; `e` as ce-destroy!'s. A member's array had been left out: `struct A { C a[2]; };`."
+  [e xs l]
+  (doseq [k (range (dec (count xs)) -1 -1) :let [x (nth xs k) m (update l ::path conj k)]]
+    (cond (vector? x) (ce-destroy-elements! e x m)
+          (and (map? x) (::cls x)) (when-not (trivial-dtor? (::cls x)) (ce-destroy! e (::cls x) m)))))
+
 (defn- ce-destroy!
   "cpp-ce2 (the checker): the destruction of the object of class `cid` at location `l` ([class.dtor]/14): its destructor's
   body (a user-provided one: constexpr, [expr.const]/5.2, else GCC's \"call to non-'constexpr' function\"), then its non-static
@@ -10382,7 +10393,13 @@
         (doseq [f (reverse (:fields c)) :when (and (not (:static f)) (contains? v (:i f)))]
           (let [u (abi/unq (:ty f))]
             (when (and (abi/class? u) (not (trivial-dtor? (:id u))))
-              (ce-destroy! e (:id u) (update l ::path conj (:i f))))))
+              (ce-destroy! e (:id u) (update l ::path conj (:i f))))
+            ;; (cx2-assert-1225)
+            (when (abi/arr? u)
+              (let [t (loop [t u] (if (abi/arr? t) (recur (abi/unq (:of t))) t))]
+                (when (and (abi/class? t) (not (trivial-dtor? (:id t))))
+                  (when-not (vector? (get v (:i f))) (not-constant "the destruction of an array member"))
+                  (ce-destroy-elements! e (get v (:i f)) (update l ::path conj (:i f))))))))
         (doseq [b (reverse (:bases c))]
           (when-not (trivial-dtor? (:cls b))
             (ce-destroy! e (:cls b) (update l ::path conj [:b (:cls b)]))))))))
@@ -10614,10 +10631,7 @@
         (when (and *ce-dead* (contains? @*ce-dead* c)) (ub! e "deallocation of already deallocated storage"))
         (let [v @c]
           (if (:array h)
-            (when (vector? v)
-              (doseq [k (range (dec (count v)) -1 -1) :let [x (nth v k)]]
-                (when (and (map? x) (::cls x) (not (trivial-dtor? (::cls x))))
-                  (ce-destroy! e (::cls x) {::cell c ::path [k]}))))
+            (when (vector? v) (ce-destroy-elements! e v {::cell c ::path []}))
             (when (and (map? v) (::cls v) (not (trivial-dtor? (::cls v))))
               (ce-destroy! e (::cls v) {::cell c ::path []}))))
         (swap! *ce-heap* assoc-in [c :freed] true)
