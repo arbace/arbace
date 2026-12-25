@@ -1,8 +1,8 @@
 // mliri's own test (mlir-words-1224; doc/mlir/MLIRI.md §19, "The words it read and dropped"): refused by name, in mlirflat's
 // words (arbace.kernel.mlirflat's narrow, class float). The CHECK line is Arbace's own (LICENSE.md): mliri holds a value in 64
 // bits, as a float64, and held f80's as NaN: 1.0 + 2^-60 printed nan and ended 0 (entry plain). A module with an f80 anywhere (an
-// operand, a result, an argument, an element) is refused before its entry runs. Entries main and trunc carry a rounding mode,
-// which mliri refuses on f80 or f128 too (`attr: arith.addf of f80 at a rounding mode of its own`); the type is refused first.
+// operand, a result, an argument, an element) is refused before its entry runs, whatever its ops: entries main and trunc carry
+// a rounding mode (ArithOps.td:96-127), plain none.
 // RUN: mlir-opt %s -convert-to-llvm | not mlir-runner -e main -entry-point-result=void -shared-libs=%mlir_c_runner_utils 2>&1 | FileCheck %s
 // RUN: mlir-opt %s -convert-to-llvm | not mlir-runner -e trunc -entry-point-result=void -shared-libs=%mlir_c_runner_utils 2>&1 | FileCheck %s
 // RUN: mlir-opt %s -convert-to-llvm | not mlir-runner -e plain -entry-point-result=void -shared-libs=%mlir_c_runner_utils 2>&1 | FileCheck %s
