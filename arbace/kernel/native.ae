@@ -99,7 +99,7 @@
                           not loaded after a call, --regs-no-reload after a step (--regs-mutant-fns F,... any of them in those functions alone),
                           --regs-no-freload the float ones not, --regs-no-step not stored before an operation that is always its step,
                           --regs-no-lend a call given no register of its loop's (it is refused: too few temporaries),
-                          --regs-share two slots in one register, --regs-edge a yield resuming past its loads, --regs-jump a goto
+                          --regs-share two slots in one register, --regs-dead-loads a value nothing reads loaded, --regs-edge a yield resuming past its loads, --regs-jump a goto
                           out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register,
                           --regs-no-leaf and --regs-no-leaf-edge the register only a loop without calls has (it is the arena's top elsewhere)
                           not loaded after a step and after a yield, --regs-retarget-any a value still read made in the variable's register
@@ -877,7 +877,7 @@
   [res f]
   (when-let [[cc] (f)] (swap! *pending* assoc res {:cc cc}) true))
 
-(defn- table-op! [op opts]
+(defn- table-op-emit! [op opts]
   (let [opname (k/op-name op)
         as (or (:attrs opts) {})
         [ocls rcls] (op-sig opts)
@@ -914,6 +914,18 @@
           (when-not (given a) (let-go! h))
           (swap! *pending* dissoc a))
         (finish-op! op)))))
+
+(defn- table-op!
+  "table-op-emit!, but for a frame slot's value nothing reads under the allocator (native-arm64-ordinary-1225): a (void) cast's, a
+  variably modified parameter's bound. It emits nothing: loaded into a temporary, such values make a run of loads that gives one
+  register two slots, which the loader's twoSlots refuses (c-ordinary's events.c, vlamat.c, editdist.c). The control
+  --regs-dead-loads loads them as before."
+  [op opts]
+  (let [as (or (:attrs opts) {}) [res] (nth op 1)]
+    (if (and (regs?) res (dead? res) (= 'place.get (k/op-name op)) (= [:slot] (keys as)) (not (:dead-loads *regs-mutants*))
+             (let [[ocls rcls] (op-sig opts)] (*accepted* (first (kind-of 'place.get ocls rcls as)))))
+      nil
+      (table-op-emit! op opts))))
 
 (defn spill-all!
   "Every held value into its slot, its register freed: before control, a label, a call, a return."
@@ -2274,7 +2286,9 @@
    "--regs-no-freload" :no-freload "--regs-no-step" :no-step
    "--regs-no-leaf" :no-leaf "--regs-no-leaf-edge" :no-leaf-edge "--regs-retarget-any" :retarget-any "--regs-fuse-far" :fuse-far
    ;; unwind-loops-1224: the mapping's lists cut to their first register each (the premise of a row that needs a loop's registers mapped)
-   "--regs-narrow" :narrow})
+   "--regs-narrow" :narrow
+   ;; native-arm64-ordinary-1225: a frame slot's value nothing reads loaded as before (the loader's twoSlots must refuse it)
+   "--regs-dead-loads" :dead-loads})
 (def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs" "--known-out" "--regs-mutant-fns"})
 (def ^:private emit-flags (into switch-flags (mapcat keys) [control-flags abi-flags regs-flags]))
 

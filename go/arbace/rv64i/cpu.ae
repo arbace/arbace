@@ -31,6 +31,7 @@
 
 
 
+    ^{:tag uint64 :doc "the value the LR read: AS.Swap's old\n"} resVal
     ^{:line 34 :tag bool :doc "the LR/SC reservation: an address and size an LR reserved, cleared by an SC, an exception's return (a system call's,\nthe quantum's) and a signal's delivery, as Linux's trap return clears it (a dangling reservation broken by its SC)\n"} resValid
     ^{:line 35 :tag uint64} resAddr
     ^{:line 36 :tag uint64} resSize
@@ -238,6 +239,8 @@
   (let [pc (.-PC c)
       (values in sig r) (.Fetch c pc)]
     (when (== in nil)
+      (when (and (== r ":fetch") (.Bus (.-AS c) (.-FaultAddr c) false))
+        (set! (values sig r) (values SIGBUS ":bus")))
       (.raise c sig r)
       (.signalled c pc true)
       (return (not (.-Done c))))
@@ -335,8 +338,7 @@
 
 
 
-^{:go/end 345} (go/method Run "Run executes until the process ends (its threads in turn: thread.go's run; another thread's end of the process raised\nwhere the main thread waits taken by ended), then the kernel's End (the shared file mappings written back).\n" [^{:tag (* CPU)} c]
-  (defer (.end c))
+^{:go/end 345} (go/method Run "Run executes until the process ends (its threads in turn: thread.go's run; another thread's end of the process raised\nwhere the main thread waits taken by ended).\n" [^{:tag (* CPU)} c]
   (defer (^{:go/end 342} (fn []
         (when [r (recover)] (!= r nil)
           (.ended c r)))))
@@ -344,13 +346,6 @@
 
   (.run c))
 
-
-
-(go/method end "end is the kernel's End: bytes that did not reach their file end the process by SIGBUS, or are said beside the signal that ended it.\n" [^{:tag (* CPU)} c]
-  (when [lost (.End (.-K c))] (!= lost "")
-    (if (== (.-Signal c) 0)
-      (.raise c SIGBUS lost)
-      (set! (.-Reason c) + (+ "; " lost)))))
 
 
 ^{:go/breaks [6] :go/end 354} (go/method RunToSys "RunToSys executes until a system call has been made (true) or the process ended (false).\n" ^bool [^{:tag (* CPU)} c]
@@ -372,12 +367,18 @@
 
 ^{:go/end 368} (go/method segv [^{:tag (* CPU)} c ^uint64 addr]
   (set! (.-FaultAddr c) addr)
+  (when (.Bus (.-AS c) addr false) ; past the end of the file mapped there (emu-host-map-1225)
+    (.raise c SIGBUS (fmt/Sprintf ":bus %#x" addr))
+    (return))
   (.raise c SIGSEGV (fmt/Sprintf ":segv %#x" addr)))
 
 
 
 ^{:go/end 374} (go/method segvW "segvW is segv for a write (the store/AMO access fault's; signal.go's si_code tells them apart by Reason)\n" [^{:tag (* CPU)} c ^uint64 addr]
   (set! (.-FaultAddr c) addr)
+  (when (.Bus (.-AS c) addr true)
+    (.raise c SIGBUS (fmt/Sprintf ":bus %#x" addr))
+    (return))
   (.raise c SIGSEGV (fmt/Sprintf ":segv-w %#x" addr)))
 
 

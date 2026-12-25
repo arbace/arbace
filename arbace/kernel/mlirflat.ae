@@ -28,7 +28,8 @@
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
   :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread, :mulsi-hi-from-lo,
-  :memory-space, :const-store, :unknown-layout." nil)
+  :memory-space, :const-store, :unknown-layout, :foreign-attr, :affine-if-eq, :affine-vector-map, :parallel-group, :forall-step,
+  :named-elementwise, :layout-map, :alloca-count." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -217,6 +218,40 @@
       (when (and sp (not= *mutant* :memory-space) (not (or (head? 'strided sp) (head? 'affine-map sp) (head? 'attr-alias sp) (head? 'int sp) (integer? sp) (test-layout? sp))))
         (no "memory-space" "a memref in the memory space " (pr-str sp) ", not an integer")))))
 
+(defn- map-strides
+  "An affine-map layout's [OFFSET STRIDES] when it is strided, else nil: BuiltinAttributeInterfaces.cpp's getStridesAndOffset,
+  one result that is a sum of terms, each a dimension times constants or symbols, or constants and symbols alone (the offset);
+  a term with a symbol dynamic ('?), a floordiv, ceildiv or mod of a dimension not strided. Constants fold as
+  simplifyAffineExpr folds them. Mutant :layout-map: the identity's strides."
+  [m shape ident]
+  (let [[_ nd _ es] m
+        q? (fn [x] (= x '?))
+        add (fn [a b] (if (or (q? a) (q? b)) '? (+ (long a) (long b))))
+        mul (fn [a b] (cond (or (= a 0) (= b 0)) 0 (or (q? a) (q? b)) '? :else (* (long a) (long b))))
+        ;; a linear form {:c CONST :d {DIM COEF}}, or nil
+        lin (fn lin [e]
+              (cond (integer? e) {:c e :d {}}
+                    (symbol? e) (let [n (Long/parseLong (subs (name e) 1))] (if (= \d (.charAt (name e) 0)) {:c 0 :d {n 1}} {:c '? :d {}}))
+                    (seq? e)
+                    (let [[op & xs] e fs (map lin xs)]
+                      (when (every? some? fs)
+                        (let [[a b] fs const? (fn [f] (empty? (:d f)))]
+                          (case (str op)
+                            "+" {:c (add (:c a) (:c b)) :d (merge-with add (:d a) (:d b))}
+                            "-" {:c (add (:c a) (mul -1 (:c b))) :d (merge-with add (:d a) (into {} (map (fn [[k v]] [k (mul -1 v)]) (:d b))))}
+                            "neg" {:c (mul -1 (:c a)) :d (into {} (map (fn [[k v]] [k (mul -1 v)]) (:d a)))}
+                            "*" (cond (const? a) {:c (mul (:c a) (:c b)) :d (into {} (map (fn [[k v]] [k (mul (:c a) v)]) (:d b)))}
+                                      (const? b) {:c (mul (:c a) (:c b)) :d (into {} (map (fn [[k v]] [k (mul (:c b) v)]) (:d a)))}
+                                      :else nil)
+                            ("floordiv" "ceildiv" "mod")
+                            (when (and (const? a) (const? b) (integer? (:c a)) (integer? (:c b)) (pos? (long (:c b))))
+                              (let [x (long (:c a)) y (long (:c b))]
+                                {:c (case (str op) "floordiv" (Math/floorDiv x y) "ceildiv" (- (Math/floorDiv (- x) y)) (Math/floorMod x y)) :d {}}))
+                            nil))))
+                    :else nil))]
+    (when (and (= 1 (count es)) (= nd (count shape)))
+      (when-let [f (lin (first es))]
+        (if (= *mutant* :layout-map) [0 ident] [(:c f) (mapv #(get (:d f) % 0) (range nd))])))))
 (defn- strides-of
   "A ranked memref type's [OFFSET STRIDES], a dynamic one '?."
   [t]
@@ -227,6 +262,7 @@
                     (recur (dec d) (if (or (= s '?) (= '? (shape d))) '? (* (long s) (long (shape d)))) (cons s out))))]
     (cond (head? 'strided lay) [(nth lay 2 0) (vec (second lay))]
           (and (head? 'affine-map lay) (= (nth lay 3) (mapv #(symbol (str "d" %)) (range (count shape))))) [0 ident]
+          (and (head? 'affine-map lay) (map-strides lay shape ident)) (map-strides lay shape ident)
           (head? 'affine-map lay) (no "layout" "a memref of the layout " (pr-str lay))
           (and (head? 'attr-alias lay)) (no "layout" "a memref of the layout " (pr-str lay))
           ;; a layout of no kind known (the reader lets only the test dialect's through, first or alone): its strides are its
@@ -344,18 +380,22 @@
 (defn- plain "An attribute's value as the table's [:only V ...] names it: a keyword, a number's digits, a string." [a]
   (cond (or (head? 'int a) (integer? a)) (str (int-attr a)) (string? a) a (head? 'array a) (str/join " " (nth a 2)) (vector? a) (str/join " " a)
         (and (head? 'dialect-attr a) (map? (nth a 3 nil)) (= 1 (count (nth a 3)))) (str (val (first (nth a 3)))) :else (str (keyword-of a))))
+(defn- foreign? "attrs/foreign?; mutant :foreign-attr: any name with a dot, a known dialect's too (refused-unknown.mlir's test.wraps then lowered)." [nm]
+  (if (= *mutant* :foreign-attr) (pos? (.indexOf (str nm) ".")) (attrs/foreign? nm)))
 (defn- guard!
   "The attribute table's hold on one operation (arbace.kernel.mlirflat.attrs): each attribute it carries read (seen? K), dropped for
   the table's reason, or refused by name."
   [n props as seen?]
   (doseq [[k v] (concat props as) :let [r (or (get-in attrs/table [(symbol n) (symbol (name k))]) (get attrs/free (symbol (subs (str k) 1)))) at (str n "'s attribute " (subs (str k) 1))]]
     (cond (= *mutant* :attr) nil
+          ;; a discardable attribute of no dialect MLIR has: carried, never read (foreign?)
+          (and (nil? r) (foreign? (subs (str k) 1))) nil
           (nil? r) (no "attr" at ", which the lowering does not know")
           (= r :read) (when-not (seen? k) (no "attr" at " is not read here: " (pr-str v)))
           (= r :refuse) (when-not (or (nil? v) (false? v) (= [] v)) (no "attr" at " is not lowered: " (pr-str v)))
           (vector? r) (when-not (some #{(plain v)} (rest r)) (no "attr" at " is not lowered: " (pr-str v)))
           (= r :args) (doseq [d (if (head? 'array v) (nth v 2) v) [k2 v2] (when (map? d) d)]
-                        (when-not (attrs/arg-keys (symbol (subs (str k2) 1))) (no "attr" at "'s " (subs (str k2) 1) " is not lowered: " (pr-str v2)))))))
+                        (when-not (or (attrs/arg-keys (symbol (subs (str k2) 1))) (foreign? (subs (str k2) 1))) (no "attr" at "'s " (subs (str k2) 1) " is not lowered: " (pr-str v2)))))))
 (defn- rounding "arith's rounding mode of an operation: 0 to nearest even (none given), 1 downward, 2 upward, 3 toward zero, 4 to nearest away." [o]
   (if-let [a (attr o :roundingmode)]
     (or ({"to_nearest_even" 0 "downward" 1 "upward" 2 "toward_zero" 3 "to_nearest_away" 4 "0" 0 "1" 1 "2" 2 "3" 3 "4" 4} (plain a)) (no "attr" "the rounding mode " (pr-str a)))
@@ -735,6 +775,8 @@
         (symbol? e) (let [n (Long/parseLong (subs (name e) 1))] (nth (if (= \d (.charAt (name e) 0)) ds ss) n))
         (seq? e) (let [[op & xs] e xs (map #(affine-expr % ds ss) xs)]
                    (case (str op) "+" (reduce iadd xs) "*" (reduce imul xs) "-" (if (next xs) (reduce isub xs) (isub '(i 0) (first xs)))
+                     ;; the reader's -e (arbace.repr.mlir.affine: `(neg a)`)
+                     "neg" (isub '(i 0) (first xs))
                      "floordiv" (floor-div (first xs) (second xs))
                      "ceildiv" (iadd (floor-div (isub (first xs) '(i 1)) (second xs)) '(i 1))
                      "mod" (let [a (keep! (first xs)) b (second xs)] (isub a (imul (keep! (floor-div a b)) b)))
@@ -1080,7 +1122,7 @@
 
 ;; ---- func, cf
 (defop [func.return llvm.return scf.yield affine.yield linalg.yield vector.yield scf.condition scf.reduce.return memref.alloca_scope.return scf.reduce
-        tensor.yield sparse_tensor.yield] [o] (*yield* o))
+        tensor.yield sparse_tensor.yield scf.forall.in_parallel] [o] (*yield* o))
 (defop func.call [o] (call-sym! o (sym-of (attr o :callee)) (vals-of (:args o))))
 (defop llvm.call [o]
   (when (seq (second (segs o))) (no "op:llvm.call" "an llvm.call with operand bundles"))
@@ -1163,6 +1205,42 @@
     (def-results! o [{:t 'index :p (slot! :i (reduce (fn [a b] (let [a (keep! a) b (keep! b)] (list 'if (list 'cmp op "i64" a b) a b))) (eval-map (attr o :map) (nodes-of (:args o)))))}])))
 (defop affine.load [o] (let [[m & ix] (:args o) v (val-of m)] (def-results! o [(load-val! (first (:outs o)) (eaddr v (eval-map (attr o :map) (nodes-of ix))))])))
 (defop affine.store [o] (let [[x m & ix] (:args o) v (val-of m)] (store-val! (elem (:t v)) (eaddr v (eval-map (attr o :map) (nodes-of ix))) (val-of x))))
+(defn- the-set [a] (if (head? 'affine-set a) a (no "affine" "an integer set " (pr-str a))))
+(defn- set-holds
+  "Whether an integer set's constraints hold at its operands (dimensions, then symbols): each `(>= a b)`, `(<= a b)` or
+  `(== a b)` of the reader (arbace.repr.mlir.affine) a compare of a - b with 0, joined by and (LowerAffine's AffineIfLowering:
+  IntegerSet's constraints e >= 0 and e == 0, folded by and). Mutant :affine-if-eq: an equality taken as e >= 0."
+  [s xs]
+  (let [[_ nd _ cs] (the-set s) ds (vec (take nd xs)) ss (vec (drop nd xs))]
+    (reduce (fn [a c] (list 'and a c)) '(i 1)
+            (map (fn [k]
+                   (let [[op a b] k e (keep! (isub (affine-expr a ds ss) (affine-expr b ds ss)))]
+                     (list 'cmp (case (str op) ">=" "ge" "<=" "le" "==" (if (= *mutant* :affine-if-eq) "ge" "eq") (no "affine" "the constraint " (pr-str k)))
+                           "i64" e '(i 0))))
+                 cs))))
+(defn- bound-groups "affine.parallel's lowerBoundsGroups or upperBoundsGroups: the count of the map's results each dimension takes." [a n]
+  (mapv #(long (.longValue ^BigInteger (first %))) (dense-lanes a n 'i32 [n])))
+(defn- grouped "The map's results at the operands xs, split by the groups' counts gs: each dimension's." [m xs gs]
+  (first (reduce (fn [[out r] g] [(conj out (vec (take g r))) (drop g r)]) [[] (eval-map m xs)] gs)))
+(defop affine.parallel [o]
+  ;; with no reductions LowerAffine's AffineParallelLowering gives scf.parallel, whose points run one after another (as
+  ;; scf.parallel's here): each dimension from the greatest of its lower group to the least of its upper one. Mutant
+  ;; :parallel-group: an upper group's greatest.
+  (when (seq (attr o :reductions)) (no "op:affine.parallel" "an affine.parallel with reductions"))
+  (let [lm (attr o :lowerBoundsMap) um (attr o :upperBoundsMap) n (count (attr o :steps)) sts (mapv int-attr (attr o :steps))
+        k (let [[_ d s] (the-map lm)] (+ (long d) (long s))) xs (nodes-of (:args o))
+        best (fn [op xs] (reduce (fn [a b] (let [a (keep! a) b (keep! b)] (list 'if (list 'cmp op "i64" a b) a b))) xs))
+        lbs (mapv #(best "gt" %) (grouped lm (take k xs) (bound-groups (attr o :lowerBoundsGroups) n)))
+        ubs (mapv #(best (if (= *mutant* :parallel-group) "gt" "lt") %) (grouped um (drop k xs) (bound-groups (attr o :upperBoundsGroups) n)))
+        body (first (:regions o))
+        go (fn go [ls ivs]
+             (if (empty? ls) (region! body ivs (fn [_] nil) true)
+                 (let [[l u s] (first ls)] (counted! l u (i s) "i64" false (fn [c] (go (rest ls) (conj ivs {:t 'index :p [:i c]})))))))]
+    (go (map vector lbs ubs sts) [])))
+(defop affine.if [o]
+  (let [c (set-holds (attr o :condition) (nodes-of (:args o))) ds (mapv new-val (:outs o)) [a b] (:regions o)
+        go (fn [r] (fn [] (when (seq (blocks-of r)) (region! r [] (assign-yield ds) true))))]
+    (if! (keep! c) (go a) (go b)) (def-results! o ds)))
 
 ;; ---- memref
 (defop [memref.alloc memref.alloca] [o]
@@ -1177,7 +1255,7 @@
   (let [v (val-of (first (:args o))) t (first (:outs o))]
     (def-results! o [(cond (= :u (kind t)) (to-unranked! v t) (= :u (kind (:t v))) (read-desc! t (rd (nth (:p v) 2))) :else (do (strides-of t) (assoc v :t t)))])))
 (defop [memref.assume_alignment memref.memory_space_cast] [o] (when (seq (:res o)) (def-results! o [(assoc (val-of (first (:args o))) :t (first (:outs o)))])))
-(defop memref.prefetch [o] nil)
+(defop [memref.prefetch affine.prefetch] [o] nil)   ; no value changes: a hint (LowerAffine makes affine.prefetch memref.prefetch)
 (defop [memref.dim tensor.dim] [o]
   (let [[m ix] (vals-of (:args o)) x (node ix)]
     (def-results! o [{:t 'index
@@ -1279,6 +1357,22 @@
 (defop tensor.insert_slice [o]
   (let [[[s] [d] os zs ss] (segs o) x (val-of s) r (fresh! (val-of d)) [v szs] (slice-view o r os zs ss)]
     (copy-memref! x (pick-dims v (kept-dims szs (second (:t x))))) (def-results! o [r])))
+(defop scf.forall [o]
+  ;; one with no shared outputs SCFToControlFlow's ForallLowering makes scf.parallel, whose points run one after another (as
+  ;; scf.parallel's here); one with shared outputs on tensors, as one-shot bufferization leaves it, the same loop writing each
+  ;; output's buffer, a copy of its init, in place: scf.forall.in_parallel's tensor.parallel_insert_slice ops into it at each
+  ;; point (ForallOpInterface's bufferization). Mutant :forall-step: a step of 1.
+  (let [[lbs ubs sts outs] (segs o) mix (fn [k ns] (mapv #(if (const? %) % (keep! %)) (first (merge-static (int-list (attr o k)) (nodes-of ns)))))
+        ls (mix :staticLowerBound lbs) us (mix :staticUpperBound ubs) ss (let [ss (mix :staticStep sts)] (if (= *mutant* :forall-step) (mapv (constantly '(i 1)) ss) ss))
+        ds (mapv fresh! (vals-of outs)) body (first (:regions o))
+        go (fn go [bs ivs]
+             (if (empty? bs) (region! body (into ivs ds) (fn [y] (when (seq (:regions y)) (region! (first (:regions y)) [] (fn [_] nil) true))) true)
+                 (let [[l u s] (first bs)] (counted! l u s "i64" (not= s '(i 1)) (fn [c] (go (rest bs) (conj ivs {:t 'index :p [:i c]})))))))]
+    (go (map vector ls us ss) [])
+    (def-results! o ds)))
+(defop tensor.parallel_insert_slice [o]
+  (let [[[s] [d] os zs ss] (segs o) x (val-of s) r (val-of d) [v szs] (slice-view o r os zs ss)]
+    (copy-memref! x (pick-dims v (kept-dims szs (second (:t x)))))))
 (defop tensor.pad [o]
   (let [[[s] ls hs] (segs o) v (val-of s) t (first (:outs o)) f (fn [k ns] (mapv keep! (first (merge-static (int-list (attr o k)) (nodes-of ns))))) lo (f :static_low ls) hi (f :static_high hs) szs (mapv rd (:sz (mem-of v)))
         r (heap! t (map (fn [a b c] (iadd a (iadd b c))) lo szs hi) 0) et (elem t)]
@@ -1320,6 +1414,14 @@
 (defop linalg.quantized_matmul [o] (let [vs (vals-of (:args o))] (generic! o (take 4 vs) (drop 4 vs) (op-maps o))))
 (defop linalg.generic [o] (let [[ins outs] (segs o)] (generic! o (vals-of ins) (vals-of outs) (attr o :indexing_maps))))
 (defop linalg.elementwise [o] (no "op:linalg.elementwise" "linalg.elementwise"))
+;; Linalg's YAML elementwise ops (LinalgNamedStructuredOps.yaml: the ops of one shape-polymorphic output, every operand the
+;; same rank, mlir/linalg-named-maps.edn's with no iterators and maps of no dimension), each a linalg.generic of identity maps
+;; over the output's rank, its payload its own region, which the reader builds from the YAML (the region builder's).
+;; Mutant :named-elementwise: the inputs reversed.
+(defop [linalg.exp linalg.log linalg.abs linalg.ceil linalg.floor linalg.negf linalg.reciprocal linalg.round linalg.sqrt linalg.rsqrt linalg.square
+        linalg.tanh linalg.erf linalg.add linalg.sub linalg.mul linalg.div linalg.div_unsigned linalg.max linalg.min linalg.powf linalg.select] [o]
+  (let [[ins outs] (segs o) ins (vals-of ins) outs (vals-of outs) n (count (second (:t (first outs)))) id (dmap n (map d-sym (range n)))]
+    (generic! o (if (= *mutant* :named-elementwise) (vec (reverse ins)) ins) outs (repeat (+ (count ins) (count outs)) id))))
 (defop [linalg.reduce linalg.map] [o]
   (let [vs (vals-of (:args o)) k (if (= 'linalg.reduce (:name o)) (quot (count vs) 2) (dec (count vs))) [ins outs] (split-at k vs) n (count (second (:t (last vs)))) n (max n (reduce max 0 (map #(count (second (:t %))) ins)))
         red (set (int-list (attr o :dimensions))) id (dmap n (map d-sym (range n))) out (dmap n (map d-sym (remove red (range n))))]
@@ -1646,15 +1748,22 @@
     (doseq [h (if (= *mutant* :wide-half) [0] [0 8])]
       (effect! (list 'ei (list 'st "u64" (iadd to (i h)) (list 'ld "u64" (iadd from (i h)))))))
     (wr-elem! t to (rd-elem t from))))
-(defop vector.load [o]
-  (let [[m & ix] (:args o) m (val-of m) t (first (:outs o)) base (held-elems (nodes-of ix)) rs (vshape t)]
+(defn- vload! "vector.load's: o's result read from the memref m at the indices base." [o m base]
+  (let [t (first (:outs o)) rs (vshape t)]
     (if (= t (elem (:t m))) (result1! o (load-val! t (eaddr m base)))
         (let [r (new-val t)] (same-elem! m t) (nest-shape! rs (fn [ix] (copy-elem! (velem t) (lane-addr r (lin ix rs)) (vec-mem-addr m base ix)))) (result1! o r)))))
-(defop vector.store [o]
-  (let [[x m & ix] (:args o) x (val-of x) m (writable! (val-of m)) t (:t x) base (held-elems (nodes-of ix)) rs (vshape t)]
+(defn- vstore! "vector.store's: the vector x written into the memref m at the indices base." [x m base]
+  (let [t (:t x) rs (vshape t)]
     (if (= t (elem (:t m))) (store-val! t (eaddr m base) x)
         (do (same-elem! m t) (nest-shape! rs (fn [ix] (if (i128? (velem t)) (copy-elem! (velem t) (vec-mem-addr m base ix) (lane-addr x (lin ix rs)))
                                                           (wr-elem! (velem t) (vec-mem-addr m base ix) (lane x (lin ix rs))))))))))
+(defop vector.load [o] (let [[m & ix] (:args o)] (vload! o (val-of m) (held-elems (nodes-of ix)))))
+(defop vector.store [o] (let [[x m & ix] (:args o)] (vstore! (val-of x) (writable! (val-of m)) (held-elems (nodes-of ix)))))
+;; affine's: the indices the map's results (LowerAffine's AffineVectorLoadLowering and AffineVectorStoreLowering). Mutant
+;; :affine-vector-map: the map at operands of 0.
+(defn- affine-indices [o ix] (held-elems (eval-map (attr o :map) (if (= *mutant* :affine-vector-map) (map (constantly '(i 0)) ix) (nodes-of ix)))))
+(defop affine.vector_load [o] (let [[m & ix] (:args o)] (vload! o (val-of m) (affine-indices o ix))))
+(defop affine.vector_store [o] (let [[x m & ix] (:args o)] (vstore! (val-of x) (writable! (val-of m)) (affine-indices o ix))))
 (defop vector.maskedload [o]
   (let [[m & more] (:args o) m (val-of m) t (first (:outs o)) base (held-elems (nodes-of (drop-last 2 more))) [mk pt] (vals-of (take-last 2 more)) r (copied pt)]
     (same-elem! m t) (loop! (i (lanes-of t)) (fn [ix] (when! (lane mk ix) #(set-lane! r ix (rd-elem (velem t) (vec-mem-addr m base [ix])))))) (result1! o r)))
@@ -1774,9 +1883,18 @@
   (let [v (val-of (first (:args o))) t (first (:outs o)) w (long (or (int-w t) 64))]
     (when-not (= :i (kind (:t v)) (kind t)) (no "llvm.type" (:name o) " of " (pr-str (:t v))))
     (result1! o (if (= w 64) (assoc v :t t) {:t t :p (slot! :i (norm w (node v)))}))))
+(defn- llvm-size "The bytes of an element type of llvm.getelementptr or llvm.alloca: an array, a pointer, a builtin type." [t]
+  (cond (and (head? 'dialect-type t) (= "array" (nth t 2 nil))) (* (long (:numElements (nth t 3))) (long (llvm-size (:elementType (nth t 3))))) (head? 'dialect-type t) (if (ptr-t? t) 8 (foreign t)) :else (esize t)))
+;; llvm.alloca: the frame's, as memref.alloca's (zeroed, as mliri's, MLF-2), its count times the element's bytes; the pointer
+;; its aligned address (mlir-ops-1225). Mutant :alloca-count: one element whatever the count.
+(defop llvm.alloca [o]
+  (let [[n] (nodes-of (:args o)) es (long (llvm-size (attr o :elem_type)))
+        n (if (= *mutant* :alloca-count) (quote (i 1)) n)
+        m (alloc! o (list 'memref ['?] 'i8) [(imul n (i es))] false)]
+    (result1! o {:t (first (:outs o)) :p (slot! :i (rd (:al (mem-of m))))})))
 (defop llvm.getelementptr [o]
   (let [[p & ds] (nodes-of (:args o)) [ixs _] (reduce (fn [[out ds] x] (if (= (long x) -2147483648) [(conj out (first ds)) (rest ds)] [(conj out (i x)) ds])) [[] ds] (int-list (attr o :rawConstantIndices)))
-        size (fn size [t] (cond (and (head? 'dialect-type t) (= "array" (nth t 2 nil))) (* (long (:numElements (nth t 3))) (long (size (:elementType (nth t 3))))) (head? 'dialect-type t) (if (ptr-t? t) 8 (foreign t)) :else (esize t)))]
+        size llvm-size]
     (loop [a p t (attr o :elem_type) [x & more] ixs]
       (let [a (at a x (size t))]
         (if (seq more) (recur a (if (and (head? 'dialect-type t) (= "array" (nth t 2 nil))) (:elementType (nth t 3)) (foreign t)) more)
@@ -2518,13 +2636,19 @@
               (println (str "core.kernel mlir-flat judge: " (count rows) " runs, " (- (count rows) (count off)) " as recorded or refused as listed, " (count off) " not"))
               (System/exit (if (or (seq off) (empty? rows)) 1 0)))
     ;; the attribute table held to the pinned .td files (mlir/ods.edn) and to the operations lowered; its controls
-    "attrs" (let [[_ root] args ods (:ops (read-string (slurp (str root "/mlir/ods.edn")))) t attrs/table wo attrs/ops-without
+    "attrs" (let [[_ root] args all (read-string (slurp (str root "/mlir/ods.edn"))) ods (:ops all) t attrs/table wo attrs/ops-without
+                  ;; attrs/dialects, the names a discardable attribute is held to (foreign?), held to the pin's dialects
+                  dfn (fn [ds] (let [dn (set (map :name (:dialects all)))]
+                                 (concat (map #(str "the dialect " % " of mlir/ods.edn is not in attrs/dialects") (sort (remove ds dn)))
+                                         (map #(str "attrs/dialects names " % ", which mlir/ods.edn does not have") (sort (remove dn ds))))))
+                  dfs (dfn attrs/dialects)
                   low (into (sorted-set) (concat (keys @ops) (map str (concat (keys binops) (keys libm))) unop-names ["llvm.func" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors" "async.func"] (filter #(str/starts-with? % "sparse_tensor.") (keys sp-rules))))
-                  fs (table-faults low ods t wo)
+                  fs (concat (table-faults low ods t wo) dfs)
                   ctl {"an attribute left out" (table-faults low ods (update t 'arith.addf dissoc 'roundingmode) wo)
                        "an operation left out" (table-faults low ods (dissoc t 'linalg.matmul) wo)
                        "an attribute ODS does not have" (table-faults low ods (assoc-in t ['scf.for 'signedCmp] :read) wo)
-                       "an operation listed without the one it has" (table-faults low ods (dissoc t 'linalg.copy) (conj wo 'linalg.copy))}]
+                       "an operation listed without the one it has" (table-faults low ods (dissoc t 'linalg.copy) (conj wo 'linalg.copy))
+                       "a dialect left out" (dfn (disj attrs/dialects "ub"))}]
               (doseq [f fs] (println "   BAD" f))
               (doseq [[k v] ctl] (println (if (= 1 (count v)) "   ok   control" "   BAD control") (str k ": " (if (seq v) (str/join "; " v) "not found"))))
               (println (str "core.kernel mlir-flat attrs: " (count low) " operations lowered, " (reduce + (map count (vals t))) " attributes of " (count t) " of them, " (count fs) " faults"))

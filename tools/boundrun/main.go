@@ -63,6 +63,7 @@
 //	                                    composed, or compiled with the sides the batch compiled; a program with a Haskell world
 //	                                    (bound-diff --hs, §53.7) as quintet runs, over the library's STG DIR, core or composed
 //	boundrun bdiff-dump CORE SCMOUT JSOUT
+//	boundrun ocaml-externals (the externals oi implements, sorted)
 //	                                    quartet-dump's of a bound-diff program, its imports from Scheme stood in for by primitives
 //	boundrun read-control [--broken-reference] FILE...
 //	                                    each text read by the five worlds linked here, held to coreread's reading (readcontrol.go)
@@ -97,6 +98,10 @@ func main() {
 	// calls that run on Go's stack (corebound's evaluator of a C side, as flatrun's) need up to about
 	// 1.8 KB a frame to coreflat.MaxDepth (1<<18). The runtime's ceiling is twice the default (maxstackceiling), so 1 GiB is usable.
 	debug.SetMaxStack(2000000000)
+	if len(os.Args) == 2 && os.Args[1] == "ocaml-externals" {
+		printExternals()
+		return
+	}
 	if len(os.Args) < 3 {
 		fmt.Fprintln(os.Stderr, "boundrun bzip2 CORE SAMPLES [VIA] | mixed CORE VIA [--controls]")
 		os.Exit(2)

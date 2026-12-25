@@ -210,6 +210,7 @@ chldInfo is the pending SIGCHLD's SigInfo.
     ^{:tag (chan bool) :doc "ioWake is told each host op's end that a thread waits for (awaitIO): the scheduler's wait ends (napTo).\n"} ioWake
     ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL and the children's ends (hostWake: ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag bool :doc "IntrIO says a machine's Wake is to end a host read or write that may block (opIO): a64i's, when a child's end has SIGCHLD's handler\nto run (emu's WakeOn; crt-sigchld-1225: a pipe's read its handler wrote to never returned).\n"} IntrIO
+    ^{:tag (func [] [bool]) :doc "Look is a machine's look at its own sources of signals while a host op waits (awaitIO; crt-dir-share-1225): a64i's timers,\nwhich it otherwise looks at every quantum of a running thread, so a timer's signal ended no host wait. True when a signal\nthe waiting thread does not block is now pending. Not nil also makes a host read or write that may block go on an op (opIO).\n"} Look
     ^{:tag (map int (* childProc))} procs
     ^{:tag (slice int) :doc "kids is procs's pids in the order they were made (child), as Linux's children list (wait-both-ended-run).\n"} kids
     ^{:tag (chan bool) :doc "reaped is closed when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (under endMu).\n"} reaped
@@ -1490,9 +1491,9 @@ before.
 (go/method opIO "opIO is whether a host read or write that may block goes on a goroutine of its own (an ioOp) while the thread waits
 interruptibly: with several threads, with a child alive and a handler of SIGCHLD, or with ITIMER_REAL armed (its signal then
 interrupts the wait: rv-crt-four-2's ctl-intr1 and
-fw-intr1, a write into a full pipe that alarm's handler interrupts), or when the machine asks it (IntrIO).
+fw-intr1, a write into a full pipe that alarm's handler interrupts), or when the machine asks it (IntrIO, Look).
 " ^bool [^{:tag (* Sys)} s]
-  (or (.threaded s) (not (.IsZero (.-itEnd s))) (and (> (len (.-procs s)) 0) (> (aget (aget (.-actions s) SIGCHLD) 0) 1)) (.-IntrIO s)))
+  (or (.threaded s) (not (.IsZero (.-itEnd s))) (and (> (len (.-procs s)) 0) (> (aget (aget (.-actions s) SIGCHLD) 0) 1)) (.-IntrIO s) (!= (.-Look s) nil)))
 
 
 (go/method mayBlock "mayBlock is whether a host read or write of the description may block (RV7, review 612 F1): its host file (a standard
@@ -1547,6 +1548,8 @@ on the same host object (ioTail), so the host sees them in the order the threads
                (set! (values (.-n op) (.-err op)) (.read of (.-buf op)))
                (> (.-total op) 0)
                (set! (values (.-n op) (.-err op)) (hostWriteGuard (.hostFile of) (.-buf op) (.-total op) (not (.nonblock of))))
+               (and (not (.nonblock of)) (!= (.-f of) nil) (== (.-wr of) nil)) ; a blocking description's own host file: the wait Go's poller's, which waitWrite's deadline ends (crt-dir-share-1225)
+               (set! (values (.-n op) (.-err op)) (hostWriteWait (.-f of) (.-buf op)))
                :else
                (set! (values (.-n op) (.-err op)) (.write of (.-buf op))))
 
@@ -1655,7 +1658,7 @@ a thread that computed beside it stood still).
           (return true))
         (default))
 
-      (when (and intr (or (.interrupted s) (.woke s)))
+      (when (and intr (or (.interrupted s) (.woke s) (and (!= (.-Look s) nil) ((.-Look s))))) ; a machine's timer too (crt-dir-share-1225)
         (return false))
 
       (.Yield s)
@@ -2460,7 +2463,12 @@ a device EPERM, as for a process without CAP_MKNOD, whoever runs it: crt makes n
 
 (go/method seekDir "seekDir is lseek of a directory: its place among the entries getdents gives, whose d_off is the place after each (telldir's,
 seekdir's); at 0 the directory is read again (rewinddir: a file made or removed since). SEEK_END EINVAL, which is tmpfs's answer (ext4's is 2^63-1, proc's 0). crt-silent-1224: any offset was the start, and the entries those of the first read.
-" ^int64 [^{:tag (* sysFile)} of ^int64 off ^int whence]
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^int64 off ^int whence]
+  (when (.hostDir s of) ; the host's position, its getdents64's (crt-dir-share-1225): its d_off, its SEEK_END
+    (let [(values pos err) (hostDirSeek (.-f of) off whence)]
+      (when (!= err nil)
+        (return (eno err)))
+      (return pos)))
   (switch whence
     (case [0])
     (case [1]
@@ -2488,7 +2496,7 @@ seekdir's); at 0 the directory is read again (rewinddir: a file made or removed 
       (return (- eSPIPE)))
 
     (when (.-dir of)
-      (return (.seekDir of off whence)))
+      (return (.seekDir s of off whence)))
 
     (let [(values pos err) (.Seek (.-f of) off whence)]
       (when (!= err nil)
@@ -3089,16 +3097,16 @@ shared mapping of a descriptor open for reading and writing.
 (go/method madvise "madvise is madvise(2) with Linux's checks (EINVAL for an advice it does not know, an address inside a page, a length that
 wraps; ENOMEM for a range with a hole, once the rest is done). MADV_DONTNEED: private anonymous pages (mmap's, the heap's, the
 stack's) read as zeros afterwards, a shared anonymous mapping keeps its bytes, a file's mapping is the host's to answer (the file's
-bytes again for a private one). EOPNOTSUPP, which Linux never answers here, for what crt cannot do: the program's static data (its
-first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices. The others are hints, which change no byte
+bytes again for a private one). MADV_REMOVE makes a hole in a shared file's; MADV_FREE is for private anonymous pages alone. EOPNOTSUPP, which Linux never answers here, for what crt cannot do: the program's static data (its
+first bytes are not kept), the memory-failure and the guard advices. The others are hints, which change no byte
 (crt-silent-1223: every call answered 0 and kept the bytes).
 " ^int64 [^{:tag (* Sys)} s ^uint64 a ^uint64 length ^int advice]
   (let [drop false]
     (switch advice
-      (case [0 1 2 3 8 10 11 12 13 14 15 16 17 18 19 20 21 22 23 25])
+      (case [0 1 2 3 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 25])
       (case [4 24] ; MADV_DONTNEED, MADV_DONTNEED_LOCKED
         (set! drop true))
-      (case [9 100 101 102 103] ; MADV_REMOVE, MADV_HWPOISON, MADV_SOFT_OFFLINE, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE
+      (case [100 101 102 103] ; MADV_HWPOISON, MADV_SOFT_OFFLINE, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE
         (return (- eOPNOTSUPP)))
       (default
         (return (- eINVAL))))
@@ -3106,7 +3114,7 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
     (when (or (!= (% a PageSize) 0) (> length (- (bit-not (conv uint64 0)) PageSize)) (< (+ a (pageUp length)) a))
       (return (- eINVAL)))
 
-    (.advise (.-M s) a (+ a (pageUp length)) drop)))
+    (.advise (.-M s) a (+ a (pageUp length)) drop (== advice 9) (== advice 8))))
 
 
 
@@ -4597,6 +4605,62 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
 
 
 
+(go/method hostDir "hostDir is whether the directory of is read by the host's getdents64 (hostDents): one of the host's, not the process's own list
+of descriptors (fdList), which crt lists itself.
+" ^bool [^{:tag (* Sys)} s ^{:tag (* sysFile)} of]
+  (and hostDents (!= (.-f of) nil) (not (.fdList s (.-path of)))))
+
+(go/const ^{:tag int64 :val 65536 :doc "dentsMax is the most a host getdents64 reads at once for the program's.\n"} dentsMax 65536)
+
+(go/method hostDents "hostDents is getdents64 by the host's (crt-dir-share-1225: crt listed the directory whole at its first read, so a parent and a child
+that share its description each read it all, where Linux gives the one what the other has not): the host's records copied into buf as
+Linux's filldir64 writes them, the fields and the name's NUL and not the padding after. One that count cannot hold, or whose bytes
+are not all writable, ends the call there, the host's position set back before it (its d_off before, or the position the call began
+at): EINVAL when it is the first and too long, EFAULT when it is the first and cannot be written.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 buf ^uint64 count]
+  (let [room (conv int64 (conv int32 (conv uint32 count))) ; getdents64's unsigned int count, held in filldir64's int: from 2^31 on below 0
+        size room
+        m (.-M s)
+        (values start serr) (hostDirSeek (.-f of) 0 1)]
+    (when (!= serr nil)
+      (return (eno serr)))
+    (when (> size dentsMax)
+      (set! size dentsMax))
+    (when (< size 4096) ; enough for one record: whether one is there to refuse
+      (set! size 4096))
+    (let [b (make (slice byte) size)
+          (values n err) (hostGetdents (.-f of) b)]
+      (when (!= err nil)
+        (return (eno err)))
+      (let [^int off 0
+            ^int i 0
+            back start
+            ^int64 res 0]
+        (while (< i n)
+          (let [reclen (conv int (.Uint16 binary/LittleEndian (subslice b (+ i 16))))
+                ^int used 19]
+            (while (!= (aget b (+ i used)) 0)
+              (inc! used))
+            (inc! used)
+            (when (> (conv int64 (+ off reclen)) room)
+              (when (== off 0)
+                (set! res (- eINVAL)))
+              (break))
+            (when (< (.Writable m (+ buf (conv uint64 off)) (conv uint64 used)) (conv uint64 used))
+              (when (== off 0)
+                (set! res (- eFAULT)))
+              (break))
+            (.Put m (+ buf (conv uint64 off)) (subslice b i (+ i used)))
+            (set! back (conv int64 (.Uint64 binary/LittleEndian (subslice b (+ i 8)))))
+            (set! off + reclen)
+            (set! i + reclen)))
+        (when (< i n) ; records the host gave and the program not: read again from the last one given
+          (when [(values _ err) (hostDirSeek (.-f of) back 0)] (!= err nil)
+            (return (eno err))))
+        (when (< res 0)
+          (return res))
+        (conv int64 off)))))
+
 (go/method fdList "fdList is whether name is the process's own directory of descriptors (fdName), which getdents then lists itself.\n" ^bool [^{:tag (* Sys)} s ^string name]
   (range [_ dir (lit (slice string) "fd" "fdinfo")]
     (when [(values n _ ok) (fdName name dir)] (and ok (== n ""))
@@ -4617,6 +4681,10 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
 
     (when (not (.-dir of))
       (return (- eNOTDIR)))
+
+    ;; the host's own getdents64 where it has one: the position the host description's, which a child holds too (crt-dir-share-1225)
+    (when (.hostDir s of)
+      (return (.hostDents s of buf count)))
 
     (when (not (.-loaded of))
       (let [(values es err) (.ReadDir (.-f of) -1)]
@@ -4698,9 +4766,8 @@ stays its frame's, and the caller's loop goes on with what that leaves deliverab
       (conv int64 off))))
 
 
-(go/type Held "Held is an open file description kept for a mapping of its file (emu's shared file mappings; emu-shared-map-1224), as Linux's mapping
-keeps its struct file: no descriptor of the program's, so RLIMIT_NOFILE does not count it, no dup gives its number, no execve passes it on
-and no close of the program's ends it. Drop lets it go; its host file is closed with the last descriptor and the last Held of it.
+(go/type Held "Held is an open file description kept past its descriptor, for emu's fallocate (its shared file mappings' too until they were the host's,
+emu-host-map-1225): no descriptor of the program's. Drop lets it go; its host file is closed with the last descriptor and the last Held of it.
 " (struct
     ^{:tag (* sysFile)} of))
 
@@ -4713,10 +4780,6 @@ directory).\n" [^{:tag (* Sys)} s ^int fd] :results [(* Held) int64]
       (return nil (- eNODEV)))
     (inc! (.-refs of))
     (return (addr (lit Held :of of)) 0)))
-
-(go/method Again "Again is the description kept once more, for the other part of a mapping cut in two.\n" ^{:tag (* Held)} [^{:tag (* Held)} h]
-  (inc! (.-refs (.-of h)))
-  (addr (lit Held :of (.-of h))))
 
 (go/method Drop "Drop lets the description go: 0, or the -errno of its host file's close when nothing else keeps it.\n" ^int64 [^{:tag (* Held)} h]
   (.drop (.-of h)))
@@ -4737,11 +4800,3 @@ directory).\n" [^{:tag (* Sys)} s ^int fd] :results [(* Held) int64]
         (when [(values _ err) (.Seek f cur 0)] (!= err nil)
           (return (eno err)))
         end))))
-
-(go/method WriteBack "WriteBack writes b to the file at off, whatever the description's O_APPEND (a shared mapping's write-back, queue 310: Linux's page cache
-writes a mapped page in place): the bytes written, or -errno.
-" ^int64 [^{:tag (* Held)} h ^{:tag (slice byte)} b ^int64 off]
-  (let [(values k err) (pwriteInPlace (.-f (.-of h)) b off)]
-    (when (and (!= err nil) (== k 0))
-      (return (eno err)))
-    (conv int64 k)))
