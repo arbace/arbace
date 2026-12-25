@@ -1019,13 +1019,22 @@
     (when-not (= 2 type) (no (get {1 "an object" 3 "ET_DYN, a static-pie or a shared object (linked with -no-pie it is ET_EXEC)"} type (str "a file of type " type))))
     (when-not (= 56 (.getShort b 54)) (no (str "program headers of " (.getShort b 54) " bytes")))
     (when (some #(= 3 (.getInt b (int (+ (.getLong b 32) (* 56 (long %)))))) (range (.getShort b 56))) (no "PT_INTERP, a program for the dynamic linker"))
-    ;; crt's own static data begins at 0x8000000 (crt.Data: the state's, the segments' bytes before they are copied), which a segment
-    ;; mapped over would replace (riscv-gcc-1225)
-    (when-let [e (first (for [i (range (.getShort b 56)) :let [p (int (+ (.getLong b 32) (* 56 (long i))))]
-                              :when (and (= 1 (.getInt b p)) (> (+ (.getLong b (+ p 16)) (.getLong b (+ p 40))) 0x8000000))]
-                          (+ (.getLong b (+ p 16)) (.getLong b (+ p 40)))))]
-      (no (str "a segment that ends at 0x" (Long/toHexString e) ", past 0x8000000 where the evaluator keeps its own data")))
     h))
+
+(defn- own-data
+  "Where crt keeps the static data that the commands CS declare, [LOW HIGH): crt's Mem.Static of each `(static N SIZE ALIGN 0)` in N's order,
+  from crt.Data (0x8000000), each slab of 1 MiB or more, a new one a page past the last when a static does not fit (asm-statics-1225)."
+  [cs]
+  (let [page-up (fn [x] (* 4096 (quot (+ (long x) 4095) 4096))) align-up (fn [x a] (* (long a) (quot (+ (long x) (long a) -1) (long a))))]
+    (loop [[c & more] (sort-by second (filter #(and (seq? %) (= 'static (first %)) (= 0 (nth % 4))) cs)) nxt 0x8000000 end nil]
+      (if (nil? c)
+        [0x8000000 (or end 0x8000000)]
+        (let [[_ _ n al] c n (long n) al (max 1 (long al)) a (align-up nxt al)
+              [a end] (if (or (nil? end) (> (+ a n) (long end)))
+                        (let [base (if end (+ (long (page-up end)) 4096) (page-up nxt))]
+                          [(align-up base al) (+ (long base) (long (page-up (max (+ n al) 1048576))))])
+                        [a end])]
+          (recur more (+ (long a) n (if (zero? n) 1 0)) end))))))
 
 (defn commands
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
@@ -1079,19 +1088,27 @@
         passed (set (concat (vals calls) (remove nil? [(:number prctl)])))
         ws (fn [mode nrs] (written-statements crop mode (every-pred nrs passed)
                                               {:arg (if (and sv (= mode :mark)) #(list 'il (+ (long sv) (long %))) #(ld (cell (nth args %)))) :res (ld (cell result))
-                                               :keep keep :h holes :table (:table p) :k (when (or holes readv?) slots) :r r}))]
+                                               :keep keep :h holes :table (:table p) :k (when (or holes readv?) slots) :r r}))
+        ;; the segments' bytes in crt's static data (from 0x8000000), not its read-only data: that is from 0x1000000, where a
+        ;; segment of 16 MiB or more from the usual 0x10000 or 0x400000 is mapped over it before its bytes are copied, and they
+        ;; were zeros (mini.c's 48 MiB arena, riscv-gcc-1225); the controls' :statics-read-only
+        segment-statics (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 (if (= flat/*mutant* :statics-read-only) 1 0)) (list 'data i 0 (asm/hex (:data s)))]) statics)
+        signal-static (when signals [(list 'static sig (if (:alt-stack p) 5472 5440) 16 0)])
+        ;; where crt keeps those and the state: a segment over it is refused, the program's own mmap, munmap or mremap there traps
+        ;; (the review of 64d7d80eb0: crt would have replaced the state)
+        own (if (= flat/*mutant* :own-data-anywhere) [0 0] (own-data (concat (:commands p) segment-statics signal-static)))
+        _ (when-let [{:keys [from to]} (first (filter (fn [{:keys [from to]}] (and (< (long from) (long (second own))) (< (long (first own)) (long to)))) loaded))]
+            (asm/refuse :executable "a segment at [0x" (Long/toHexString from) ", 0x" (Long/toHexString to) ") over [0x" (Long/toHexString (first own)) ", 0x"
+                        (Long/toHexString (second own)) "), where the evaluator keeps its own data: not an executable this judge loads"))]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            ;; streamed (flat/*streamed*), :codes stands where the functions' code commands go, :codes of the result makes them
            (counted (sort-by (fn [c] (if (keyword? c) [2 0] (let [[h n] c] (case h (static data) [0 n] fn [1 n] [2 0])))) (concat
                  (:commands p)
-                 ;; the segments' bytes in crt's static data (from 0x8000000), not its read-only data: that is from 0x1000000, where a
-                 ;; segment of 16 MiB or more from the usual 0x10000 or 0x400000 is mapped over it before its bytes are copied, and they
-                 ;; were zeros (mini.c's 48 MiB arena, riscv-gcc-1225); the controls' :statics-read-only
-                 (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 (if (= flat/*mutant* :statics-read-only) 1 0)) (list 'data i 0 (asm/hex (:data s)))]) statics)
+                 segment-statics
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
                  (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
-                 (when signals [(list 'static sig (if (:alt-stack p) 5472 5440) 16 0) (list 'fn t-fn (if (= flat/*mutant* :signal-not-framed) "mach$ran" "mach$signal")) (list 'fn d-fn "mach$deliver")])
+                 (when signals [(first signal-static) (list 'fn t-fn (if (= flat/*mutant* :signal-not-framed) "mach$ran" "mach$signal")) (list 'fn d-fn "mach$deliver")])
                  (when (and signals (not (#{:signal-not-framed :signal-unframed} flat/*mutant*))) [(list 'framed)])
                  ;; with threads, what of the signals is a thread's own (§44.11): ci's thread-local
                  (when (and signals threads?) [(list 'static sigt (if (:alt-stack p) 5472 5440) 16 2)])
@@ -1134,7 +1151,7 @@
                                         [;; a call that would take what is kept away: mmap at a place that is fixed, munmap, mremap's old place (memory goes by whole pages; crt takes no new one)
                                          (list 'when (reduce #(list 'bin "or" "u64" %1 %2) '(i 0)
                                                              (when-not (= flat/*mutant* :calls-anywhere)
-                                                              (for [[nr at n] (cond-> [[9 0 1] [11 0 1]] (some #{25} (vals calls)) (conj [25 0 1])) [lo hi] keep
+                                                              (for [[nr at n] (cond-> [[9 0 1] [11 0 1]] (some #{25} (vals calls)) (conj [25 0 1])) [lo hi] (conj keep (if (= flat/*mutant* :own-data-mappable) [0 0] own))
                                                                    :let [[lo hi] [(down lo) (up hi)]]
                                                                    :let [arg #(ld (cell (nth args %))) and* #(reduce (fn [a b] (list 'bin "and" "u64" a b)) %&)]]
                                                                (and* (list 'cmp "eq" "i64" '(il 1) (list 'i nr))
