@@ -10015,7 +10015,9 @@ or, for the reader's, by dup/fault-ptr-names.rs.
 - *An object made its trait's supertrait's* has the arguments that the trait's clauses say (rf-nll-up-args).
 - *A type parameter's own clause* says what a call of it gives back (given-term; rf-nll-given-term), where exactly one clause is of that parameter.
 
-An opaque type's rule (rf-nll-held-projection) was seen only in programs whose projection a clause now gives; regions-accepted-13's y1 shows it again.
+What an opaque type hides holds the lifetimes of a projection in it too, as rustc's FreeRegionsVisitor has it: before, one still written so said nothing, and `wrap(r.it())` returned as another opaque type ended its loan early (rf-nll-held-projection, planted the other way round now; regions-accepted-13's y2 and y3).
+
+A struct pattern's lifetimes are the pattern's own (`let P(r, _): P<'a> = x; r`: rustc reborrows `r` for `&'a str`, ours copied it), and a std type's fields have its lifetimes at the type's arguments (Cow's `&'a B` was the caller's `'a` when both had one name). Shown by std-rows' pats::e1 and e3, faults rf-pattern-regions and rf-std-field-regions; it was regions-accepted-15's a1, one loan too few.
 
 No unit of the library writes `for<'x> fn(..)` or `fn(&T) -> &T`, so the change of what is printed can touch no library MIR. A program of seven such types against
 rustc's MIR (`bin/rust-front mir-diff`): 15 of 19 bodies equal, 13 before; of the four, two are a binder within a binder, one a closure's argument reborrowed

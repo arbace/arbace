@@ -41,4 +41,6 @@ struct Tb { f: Vec<(u8, fn(&mut Tb, &str) -> bool)> } fn x11(t: &mut Tb) { let f
 fn e11() { let x = 1; let v = Vec::<&'static i32>::new(); let mut v = v; v.push(&x); }
 trait Li { type It<'x>: Iterator<Item = u8> where Self: 'x; fn it<'x>(&'x mut self) -> Self::It<'x>; } fn wrap<I: Iterator>(i: I) -> impl Iterator<Item = I::Item> { i }
 fn y1<T: Li>(t: &mut T) -> usize { let n = { let i = wrap(t.it()); i.count() }; n + wrap(t.it()).count() }
+fn y2<'a, T: Li + 'a>(t: &'a mut T) -> impl Iterator<Item = u8> + use<'a, T> { let r = &mut *t; let i = wrap(r.it()); i }
+fn y3<'a, T: Li + 'a>(t: &'a mut T) -> impl Iterator<Item = u8> + use<'a, T> { let r = &mut *t; r.it() }
 fn main() {}
