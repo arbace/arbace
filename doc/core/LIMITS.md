@@ -36,7 +36,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | An index past an array's end panics in Go, where C reads the neighbour | C to Go | §2 |
 | Two threads on one structure are not made safe | C to Rust | §2 |
 | A `char` is taken for a number, and a `^long` parameter converts what the JVM refuses | Clojure | §8 |
-| The class verifier does not run: a class HotSpot refuses is run | class files | §7 |
+| A class whose handler covers an `<init>` and initializes the object again is run; HotSpot refuses it, the JVMS does not | class files | §7 |
 | Recursion ends earlier: 262,144 frames of C, 10,000 nestings of a class file's methods, 10,000 calls in flight between languages | all | §2, §7, §16 |
 | An unresumed continuation, a wasm exception, an MLIR tensor and a cycle across languages are never freed | OCaml, Wasm, MLIR, mixed | §9, §12, §13, §16 |
 
@@ -47,6 +47,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
 | an object, structure or union of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused in gcc's words | c/SPEC §13.1 | test/c/refused/sizes.c | built |
+| a structure's member without a type, `struct S { const x; }` | **unchecked**: an int, as C89 had it; gcc 15.2 refuses it from C99 on | none | none | built |
 | inline assembly with a template; an empty one is in | refused: "inline assembly (SPEC §14)" | c/SPEC §14 | class `by-design` | user 12-21 (empty ones) |
 | `<immintrin.h>`'s `_mm_rcp_ps`, `_mm_rsqrt_ps`, `_mm256_rsqrt_ps` (a processor's own table) | declared only: a call is refused, or stops: "undefined function _mm_rsqrt_ps"; other names not in c/include are not declared | c/SPEC §14 | class `intrinsics-declared` | batch 12-22 |
 | C23's `roundeven`, `roundevenf`, `roundevenl` of a value that is no constant | the link refuses it by name, as gcc's does here: musl 1.2.6 neither declares nor defines it (gcc has it in line only with `-msse4.1`); a constant is folded | c/SPEC §7.9 | the link | built (gcc's answer) |
@@ -59,7 +60,6 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | rounding other than to nearest: `fesetround`, `fesetenv`, `feupdateenv` | answers -1 and changes nothing (an executable has all four) | c/SPEC §12.2 | test/c/run/fesetround-refused.c | user (CS34 (a)) |
 | `longjmp` into a function that returned | stops: "longjmp to a frame that returned" | c/SPEC §13.2 | class `longjmp-returned` | batch 12-22 |
 | `-ftrapv` | **unchecked**: overflow wraps | c/SPEC §13.2 | none | asked |
-| a 32-bit parameter of a function called through a pointer of another type | **unchecked**: keeps the caller's 64 bits | c/SPEC §13.2 | test/c/call-types/r4a.c, `r4.limit` | asked |
 | other undefined behaviour: uninitialized objects, bounds, races, `i++ + i++` | **unchecked**: ci's memory decides; the checked mode reports bad addresses | c/SPEC §13.2 | class `ub` | batch 12-22 |
 | arithmetic of two NaN constants | other: the default NaN, gcc gives the first operand's payload | §61 | none | built |
 
@@ -106,6 +106,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
+| a wrong program, on the way to an executable | **unchecked**: neither road asks the front end's checker (arbace.repr.cpp.dg, the conformance tests'), only the generator refuses. Of 22 one-line programs g++ 15.2 and clang++ both refuse, 16 are built; the checker refuses 13 of the 16 | none | none | built (silent-left-1224; its wiring is cpp-checker-road-1224's) |
 | a class of more than 2^63 - 1 bytes, an alignment past 2^28 or of no power of 2 | refused, as g++ 15.2; a class template's specialization's alignment where the class is needed complete | doc/cpp/SPEC.md §15 | test/cpp/selftest/static-asserts/sizes-past.cpp | built |
 | the size of a class with bit-fields of 2^60 bytes or more, and of a class template's specialization past 2^63 - 1 bytes | the checker says nothing, the code generator refuses it; it refuses the second where a pointer alone names it too, which g++ takes | doc/cpp/SPEC.md §15 | none | built |
 | an array of more than 2^63 - 1 bytes (`int x[M / 4 + 1]`) | the checker says nothing; `sizeof(char[2][M])` ends it with an arithmetic error | doc/cpp/SPEC.md §15 | none | built |
@@ -162,7 +163,11 @@ Six rows of Go's own tests stay unjudged (`syscall.Mmap` 4, the order of initial
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| no verifier | **unchecked**: a class HotSpot refuses with VerifyError is run | §52.7 | class-diff's masked count | built |
+| a VerifyError's message | other: the loader's text, not HotSpot's with its Exception Details | §49.16 | none | built |
+| a StackMapTable whose frame does not decode | other: VerifyError (the JVMS's), HotSpot's ClassFormatError | §49.16 | none | user (JVS13 (a)) |
+| a class the host cannot define (its superclass not in the Go build) | not verified, said on stderr and counted (`verifier`) | §49.16 | none | built |
+| a class whose verification asks a JDK class the host lacks (is a class an ErrorHandler?) | not verified, said on stderr and counted (`verifier`), but where it has an error whatever the answer | §49.16 | silent-verify-jdk; `jvm-verify-gap` | built |
+| a class file of version 50 whose StackMapTable is wrong and which inference takes | that method refused by name: "no frame at instruction ..." | §49.16 | none | built |
 | a depth of 10,000 nestings (767 Java frames on stage 0, where the core is itself interpreted) | stops: StackOverflowError, earlier than HotSpot's | §49.2 | test/core/kernel/jvm_eval/md.ae | user (§49.2) |
 | a method with `jsr` or an exception table no nesting holds, in a class of version 51 or later; a native method; some bootstrap methods | that method throws UnsupportedOperationException: "core.jvm-eval refused FAMILY: ..." | §49.2, §55 | test/core/kernel/class-kept.ae | batch 12-22, built |
 | a class absent at the lowering and defined later | stops: "absent at the lowering, defined at the run" | §49 | jvm-eval's controls | built |
@@ -246,7 +251,6 @@ test/scheme, test/ocaml, test/haskell `divergences*.edn`.
 | LLVM, both | inline and module assembly, scalable vectors, `ifunc`, an alias of a variable, operand bundles with a meaning, prefix data | refused by class | §13.9, §57 | test/core/kernel/llvm-bundle.ll and kin | batch 12-22, built |
 | LLVM, both | another target's `va_list`; pointers or indexes that are not 64 bits; a triple other than x86_64 with no data layout | refused `target`, `datalayout` | §57 | test/core/kernel/llvm-real-refused, `llvm-as270-gep.ll` | built |
 | LLVM, both | a module with no data layout and no triple | **unchecked**: taken as x86-64's | §57 | none | built |
-| LLVM, both | an `i32` of 2^31 or more given to a C function through a pointer | **unchecked**: sign-extended | c/SPEC §13.2 | test/c/call-types/call-ptr2.ll | asked |
 | composed | `frem` of half, bfloat, fp128; `atomicrmw` of a vector; Windows' exceptions | refused by class | §56 | test/core/kernel/llvm-diff-refused | built |
 | direct | `callbr`, x86_fp80 vectors and subnormals, some vector constants and integers over 64 bits | refused by class; take the composed road | §13.9, §59 | none | built |
 | LLVM, both | the checks of LLVM's Verifier that ours does not make: debug info, the summary index, metadata and attributes no road reads | **unchecked**: taken, as no road lowers them; the reachable ones cured (llvm-verify-main-1224) | llvm/SPEC §6.4 | doc/llvm/VERIFY-CENSUS.md | built |
@@ -330,5 +334,5 @@ class the SPEC describes in other words. Those a program can meet, now in the ta
 - §44.10 against §44.9 and §44.11, on threads: corrected, above.
 - doc/c/SPEC.md §12.2 against its own §14, on `_Float128`: corrected, above.
 - §35.12: "23 runs", where its own classes add up to 24 (19 since async, §35.13): corrected.
-- The journal's batch confirmations against five rows marked "asked" (`-ftrapv`, the 32-bit parameter, the packed volatile, the
+- The journal's batch confirmations against four rows marked "asked" (`-ftrapv`, the packed volatile, the
   uncaught exception, x86's order): the batch covers them by its words, and no one put them to the user singly. Open.

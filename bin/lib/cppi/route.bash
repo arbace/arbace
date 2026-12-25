@@ -11,10 +11,13 @@
 # the -O0 shape is kept, a program's behaviour is its verdict). Every program by ours is given its ARGS. Queue 439 (DECISION 439-1):
 # -fstrict-enums too: clang's -O0 IR is the same with and without it (its !range metadata on enum loads is written from -O1 only,
 # CodeGenFunction::EmitLoadOfScalar), no macro follows it, and our route ignores it (gxx-dg-run's torture/pr50189.C).
+# ftrapv-1224 (the user's decision of 16:05 UTC, relayed by main): -ftrapv too, which cppi_opts keeps only where it wins over -fwrapv
+# and -fno-strict-overflow (gcc's last one wins): the code generator checks the program's signed + - * and unary - as g++'s code does,
+# abort where it overflows (arbace.cpp.codegen/trapv!). Given to clang (a program ours refuses), it ends as clang's -ftrapv code ends.
 cppi_route_modelled() { # cppi_route_modelled ARGS: 0 when every option of ARGS is one our route models
   local o
   for o in $1; do
-    case $o in -D*|-U*|-I*|-fexceptions|-fno-exceptions|-fstrict-enums) ;; *) return 1 ;; esac
+    case $o in -D*|-U*|-I*|-fexceptions|-fno-exceptions|-fstrict-enums|-ftrapv) ;; *) return 1 ;; esac
   done
   return 0
 }
@@ -43,6 +46,9 @@ cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `O
       -funsigned-bitfields|-fno-signed-bitfields) echo "$o: plain bit-fields unsigned, a layout other than x86-64's psABI (C's table refuses it, :layout)"; return ;;
       -frange-for-ext-temps|-fno-range-for-ext-temps) echo "$o: the range-based for's temporaries' lifetime other than the standard's default (on from C++23: c-family/c-opts.cc)"; return ;;
       -fstrong-eval-order|-fno-strong-eval-order|-fstrong-eval-order=*) echo "$o: an evaluation order other than the standard's default (all from C++17, some before: c-family/c-opts.cc)"; return ;;
+      -ffreestanding) echo "$o: a freestanding program (g++ 15.2's __STDC_HOSTED__ 0, kept 0 by a later -fhosted, and no builtin), which the run route does not apply"; return ;;
+      -fno-builtin) echo "$o: gcc's builtins off (a program's own printf or abs called where g++ expands or folds the builtin), which the run route does not model"; return ;;
+      -ftrapv) ;; # ftrapv-1224: our code generator checks the program's signed arithmetic as g++'s code (arbace.cpp.codegen/trapv!)
       -fsanitize*|-fno-sanitize*) echo "$o: instrumentation the program does not call (C's table, :instr): a run with no report is not the test the option asks for"; return ;;
       *) if [[ $o =~ $cppi_instr ]]; then
            echo "$o: instrumentation the program does not call, files it does not write (C's table, :instr): a run with no profile is not the test the option asks for"; return

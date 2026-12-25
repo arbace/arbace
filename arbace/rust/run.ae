@@ -18,6 +18,7 @@
             [arbace.c.musl :as musl]
             [arbace.c.run :as crun]
             [arbace.c.runtime :as rtm]
+            [arbace.datafile :as df]
             [arbace.cpp.lower :as lower]
             [arbace.repr.llvm :as llvm]
             [arbace.string :as str])
@@ -64,19 +65,22 @@
       (:refused rd) (str "read-refused: " (name (:refused rd)) ": " (:message rd))
       :else (do (doseq [[p t] (rc/unit-texts rd (.getName f))]
                   (let [out (if (str/starts-with? p "c/h/") (str dir "/forms/" p) (str dir "/forms/" nm ".ae"))]
-                    (when-not (and (str/starts-with? p "c/h/") (.exists (File. out)))
-                      (spit-mk out t))))
-                (spit-mk (str dir "/forms/" nm ".units") (pr-str (vec (map str (keys (:units rd))))))
+                    ;; (reader-guard-1224: each file with its header, arbace.c.musl's forms caches' rule)
+                    (when-not (and (str/starts-with? p "c/h/") (musl/intact? (str dir "/forms") p))
+                      (df/write-whole! out (musl/forms-file-text (if (str/starts-with? p "c/h/") p (str nm ".ae")) t)))))
+                (df/write-whole! (str dir "/forms/" nm ".units") (musl/forms-file-text (str nm ".units") (pr-str (vec (map str (keys (:units rd)))))))
                 nil))))
 
 (defn load-unit
   "A library unit's read: {:forms :units} as arbace.repr.c/read-c gives."
   [^String dir ^String nm]
-  (let [[_ forms] (rc/read-unit-text (slurp (str dir "/forms/" nm ".ae")))
-        us (read-string (slurp (str dir "/forms/" nm ".units")))]
+  ;; (reader-guard-1224: each file's header its own, else refused by its name; read with *read-eval* false)
+  (let [fr (str dir "/forms")
+        [_ forms] (musl/unit-forms fr (str nm ".ae"))
+        us (df/read-text (musl/forms-text fr (str nm ".units")) (str fr "/" nm ".units"))]
     {:forms forms
      :units (into {} (for [u us]
-                       (let [[hf hforms] (rc/read-unit-text (slurp (str dir "/forms/c/h/" (subs u 4) ".ae")))]
+                       (let [[hf hforms] (musl/unit-forms fr (str "c/h/" (subs u 4) ".ae"))]
                          [(symbol u) {:forms hforms :header (second hf)}])))}))
 
 (defn read-lib
@@ -88,7 +92,10 @@
         ;; an interrupted read's units (read-one writes NAME.units last: a unit with it was read whole), kept
         done (into done (for [[n] lines :when (and (not (contains? done n)) (.exists (File. (str dir "/forms/" n ".units"))))]
                           [n [n "ok" "" "-"]]))
-        todo (vec (remove (fn [[n]] (= "ok" (second (get done n)))) lines))
+        ;; (reader-guard-1224: a unit read.tsv says is read whose files are not whole, their headers not their own, read again, counted)
+        heads (java.util.HashMap.)
+        todo (vec (remove (fn [[n]] (and (= "ok" (second (get done n))) (musl/whole? (str dir "/forms") n heads))) lines))
+        _ (musl/broken! "rsi" (str dir "/forms") (for [[n] todo :when (= "ok" (second (get done n)))] n))
         q (ConcurrentLinkedQueue. ^java.util.Collection todo)
         res (ConcurrentHashMap.)
         k (atom 0)
@@ -111,7 +118,7 @@
                      (let [u (load-unit dir n)
                            all (concat (:forms u) (mapcat :forms (vals (:units u))))]
                        [n {:defs (musl/unit-defs (:forms u)) :refs (set (musl/refs all))}])))]
-      (spit (str dir "/index.edn") (pr-str ix))
+      (df/write-whole! (str dir "/index.edn") (pr-str ix))
       (let [bad (for [[n st e] (tsv (str dir "/read.tsv")) :when (not= st "ok")] [n e])]
         (doseq [[n e] bad] (println "rsi: not read:" n e))
         (println "rsi: read" (count ok) "units of" (count lines) "into" dir)
@@ -131,7 +138,7 @@
 (defn library
   "A library of read units: {:dir :index :by-name {name [[unit weak] ...]}}."
   [^String dir]
-  (let [ix (read-string (slurp (str dir "/index.edn")))
+  (let [ix (df/read-file (str dir "/index.edn")) ; reader-guard-1224: *read-eval* false, by name
         by (HashMap.)]
     (doseq [[s {:keys [defs]}] ix
             [n d] defs]

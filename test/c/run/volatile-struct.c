@@ -80,6 +80,11 @@ static int r3(struct s p, int i, struct s q) { return p.x * 100 + q.x + i; }
 static int r4(int i, struct s p, struct s q) { return p.x * 100 + q.x + i; }
 static struct s rs(int i, struct s p) { p.y = i; return p; }
 static int (*fr)(int, struct s) = r2;
+/* what a call gives is of every kind (c-window-1224's reading: a void one stopped ci) */
+static void rv(int i, struct s p) { a[0] = i * 100 + p.x; }
+static double rd(int i, struct s p) { return i * 100 + p.x; }
+static float rf(int i, struct s p) { return i * 100 + p.x; }
+static int *rp(int i, struct s p) { return a + (p.x & 1); }
 static void turn(void) {
   VS.x = T.x = 1; V2.x = 5;
   R(a[1], a[1] = r2(W(), VS));
@@ -96,5 +101,12 @@ static void turn(void) {
   R(a[1], a[1] = r2(W(), V2) + r2(W(), VS));
   R(a[1], a[1] = r2(W(), VS = T));
   R(a[1], a[W() & 1] = r2(W(), VS); a[1] += a[0]);
+  R(a[0], rv(W(), VS));
+  R(a[0], (rv(W(), VS), V()));
+  R(a[0], W() ? rv(W(), VS) : (void)0);
+  R(a[1], a[1] = rd(W(), VS));
+  R(a[1], a[1] = rf(W(), VS) + 1);
+  R(a[0], *rp(W(), VS) = 9);
+  R(a[1], rd(W(), VS); a[1] = VS.x);
 }
 int main(void) { g(); held(); turn(); return 0; }

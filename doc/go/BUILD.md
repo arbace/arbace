@@ -54,7 +54,9 @@ DIR/
   program.
 - **The module.** `program.edn` (read with the Clojure reader) gives go.mod's `module` path
   (`:module`) and `go` line (`:go`). Without it, or without a key, the module path is the main
-  package's path and the go line the toolchain's language version (`go1.27.1` → `1.27`). Every
+  package's path and the go line the version the module's packages carry (their `:config`'s `:lang`, their own `go.mod`'s
+  as read; two versions in one module are refused by name), else the toolchain's language version (`go1.27.1` → `1.27`).
+  Another root's module (`_modules/`) has its own packages' version. Every
   package's path is the module path or below it; its directory in the module is the rest of
   the path (`example.com/multi/internal/wc` → `internal/wc`). Local packages import each other
   by these paths, as in any module (`[wc "example.com/multi/internal/wc"]`); Go's `internal`
@@ -622,6 +624,8 @@ dirty tree, so builds compare only from the same clean commit.
 
 - `test/build/go/hello/`: one package, `main.go`: prints `hello, world`, then each argument
   (`arg N: "..."`), and exits with the number of arguments.
+- `test/build/go/oldlang/`: a package read from a module without a `go` line (`:lang "go1.16"`), no `program.edn`: one variable
+  a loop, and `panic(nil)` recovered as nil.
 - `test/build/go/multi/`: the module `example.com/multi` (`program.edn`), three packages: the
   main package, `greet` (strings, a `//go:embed`ded banner, a panic on request) and
   `internal/wc` (counts lines, words and bytes of an `io.Reader` with `bufio.Scanner`; a type

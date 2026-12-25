@@ -1852,7 +1852,8 @@ class passes the class's captured variables in capture order, javac in reverse
   S3). Left: the functional ones (`updateAndGet`, `accumulateAndGet` ...).
 - **`Class`**: `asSubclass`, `componentType`, `arrayType`, `descriptorString`,
   `forPrimitiveName`, `getNestHost`, `newInstance` (the deprecated one), `isAnonymousClass`,
-  `isLocalClass`, `isHidden`, `isSealed` (false), `getEnclosingMethod`,
+  `isLocalClass`, `isHidden`, `isSealed` (false then; the sealed classes' own since JBS54, a
+  class file's since bcc93652e8), `getEnclosingMethod`,
   `getEnclosingConstructor` (null).
 - **j2g-written table entries** (`support-table-forms`): `Throwable.printStackTrace(PrintStream)`
   and `(PrintWriter)` (the trace's text printed), `System.getenv()` (the host's environment,

@@ -293,44 +293,89 @@
 (def ^:private conflicts (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
 (def ^:private conflict-keys (volatile! #{}))
 
+(defn- overpass!
+  "HotSpot's overpass of k's key (defaultMethods.cpp's create_defaults_and_exceptions), a method of k's table alone: no method
+  of k's (flag bit 30, dispatch-only's: reflection's tables see none, aa590's reading of 29e0f60f8b), its body throwing a new
+  error of (make), so that a call by reflection (Method.invoke) meets it as a plain call does."
+  [^Compiler$CF$Klass k ^String key make]
+  (let [i (.indexOf key "(")
+        mt (new-meth k (subs key 0 i) (subs key i) (bit-or PUBLIC 0x1000 0x40000000))
+        v (install-body! mt false (cons (str "L" (.-iname k) ";") (first (desc-types (subs key i)))))]
+    (.bindRoot ^arbace.lang.Var v (fn [& _] (throw (make))))
+    (.put (.-vtable k) key mt)))
+
 (defn- conflicts!
-  "k's keys whose table's entry is an interface's default with another maximally specific one beside it (conflicts)."
-  [^Compiler$CF$Klass k]
-  (let [vt (.-vtable k)
-        srcs (cons (.-sup k) (seq (.-ifaces k)))
-        inherited (when-let [sk (.-sup k)] (.get conflicts sk))
-        t (into {} (for [[key ^Compiler$CF$Meth m] vt
-                         :when (and (.-iface (.-k m)) (not (has? (.-flags m) ABSTRACT)))
-                         :let [cs (distinct (keep (fn [^Compiler$CF$Klass src]
-                                                    (when src
-                                                      (let [^Compiler$CF$Meth x (.get (.-vtable src) key)]
-                                                        (when (and x (.-iface (.-k x)) (not (has? (.-flags x) ABSTRACT))) x))))
-                                                  srcs))
-                               ms (remove (fn [^Compiler$CF$Meth x]
-                                            (some (fn [^Compiler$CF$Meth y] (and (not (identical? (.-k x) (.-k y))) (.isSubclassOf (.-k y) (.-k x)))) cs))
-                                          cs)
-                               ks (distinct (map (fn [^Compiler$CF$Meth x] (.-name (.-k x))) ms))]
-                         :when (or (> (count ks) 1) (contains? inherited key))]
-                     [key (or (get inherited key)
-                              (str "Conflicting default methods: " (str/join " " (map #(str % "." (subs key 0 (.indexOf ^String key "("))) ks))))]))]
-    (when (seq t)
-      (.put conflicts k t)
-      (vswap! conflict-keys into (keys t)))))
+  "Crop class k's default methods' processing (JVMS 5.4.6; defaultMethods.cpp, MethodFamily), where one of its superinterfaces
+  declares a default: for each key that a superinterface declares (neither static nor private) and no class of k's
+  superclass chain implements (a crop class's method, a world superclass's not abstract: world-method?), the family's
+  maximally specific declarations in the walk (k, its superclass, then its interfaces, depth first; each interface once;
+  every superinterface, not the direct ones' tables alone: aa590's 3 and 4 on 20512795f8). One default: k's entry where
+  k's is a superclass's overpass. Two or more: IncompatibleClassChangeError \"Conflicting default methods:\" naming every
+  declaring interface in the walk's order (by its internal name); none: AbstractMethodError \"Method C.KEY is abstract\".
+  Each an overpass in k's table (overpass!) and in conflicts, which select asks. A conflict through an intermediate
+  interface (SlQ16's shape: I3 extends I1 and I2, C implements I3) is the Java forms' too: their analyzer takes it, javac
+  not. The class files carry no overpass of their own (aa590's reading of 29e0f60f8b); jvmeval's default-conflicts answers
+  invokespecial alone. Run once k's own methods are in its table (a lambda's class: aa590's 1 on 20512795f8). The
+  controls: klass:conflict none, klass:conflict-via k's direct interfaces' tables alone (as before 29e0f60f8b),
+  klass:reabstract no AbstractMethodError (the default answered)."
+  [cx ^Compiler$CF$Klass k]
+  (when-not (or (.-iface k) (ctl? "conflict"))
+    (let [vt (.-vtable k)
+          inst? (fn [^Compiler$CF$Meth m] (and m (not (has? (.-flags m) (bit-or STATIC PRIVATE)))))
+          walk (loop [todo [k] seen #{} out []]
+                 (if-let [[^Compiler$CF$Klass x & r] (seq todo)]
+                   (if (or (nil? x) (seen x))
+                     (recur r seen out)
+                     (recur (concat (when-not (.-iface x) [(.-sup x)])
+                                    (if (and (ctl? "conflict-via") (not (identical? x k))) [] (seq (.-ifaces x)))
+                                    r)
+                            (conj seen x) (if (.-iface x) (conj out x) out)))
+                   out))
+          chain (take-while some? (iterate (fn [^Compiler$CF$Klass x] (.-sup x)) k))
+          wc (or (.worldSuper k) Object)
+          own (fn [^Compiler$CF$Klass i key] (let [^Compiler$CF$Meth m (.get (.-methods i) key)] (when (inst? m) m)))
+          overpass? (fn [^Compiler$CF$Meth m] (and m (has? (.-flags m) 0x40000000) (has? (.-flags m) 0x1000) (not (.-iface (.-k m)))))
+          t (when (some (fn [^Compiler$CF$Klass i] (some (fn [[_ ^Compiler$CF$Meth m]] (and (inst? m) (not (has? (.-flags m) ABSTRACT))))
+                                                         (.-methods i)))
+                        walk)
+              (into {}
+                    (for [key (distinct (for [^Compiler$CF$Klass i walk [key m] (.-methods i) :when (inst? m)] key))
+                          :when (not (or (some #(own % key) chain) (world-method? cx wc key)))
+                          :let [ds (filterv #(own % key) walk)
+                                top (remove (fn [^Compiler$CF$Klass i]
+                                              (some (fn [^Compiler$CF$Klass d] (and (not (identical? d i)) (.isSubclassOf d i))) ds))
+                                            ds)
+                                defaults (filter #(not (has? (.-flags ^Compiler$CF$Meth (own % key)) ABSTRACT)) top)
+                                nm (subs key 0 (.indexOf key "("))]
+                          :when (or (not= 1 (count defaults))
+                                    ;; one default: k's own entry where a superclass's overpass held it (HotSpot's empty slot)
+                                    (do (when (overpass? (.get vt key)) (.put vt key (own (first defaults) key))) false))
+                          :when (or (< 1 (count defaults)) (not (ctl? "reabstract")))]
+                      [key (if (< 1 (count defaults))
+                             (str "Conflicting default methods:" (apply str (map #(str " " (.-iname ^Compiler$CF$Klass %) "." nm) ds)))
+                             [:abstract (str "Method " (.-iname k) "." key " is abstract")])])))]
+      (doseq [[key msg] t]
+        (overpass! k key (if (vector? msg) #(AbstractMethodError. ^String (second msg)) #(IncompatibleClassChangeError. ^String msg))))
+      (if (seq t)
+        (do (.put conflicts k t) (vswap! conflict-keys into (keys t)))
+        (.remove conflicts k)))))
 
 (defn select
   "Crop class k's method of key for a call resolved to r: JVMS 5.4.5's selection (selects) where k has one for r, else k's
-  table's (vtable); IncompatibleClassChangeError where k's defaults of key conflict (conflicts)."
+  table's (vtable); IncompatibleClassChangeError where k's defaults of key conflict, AbstractMethodError where one is made
+  abstract again (conflicts)."
   ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key r]
   (when (contains? @conflict-keys key)
     (when-let [msg (some-> ^java.util.Map (.get conflicts k) (get key))]
-      (throw (IncompatibleClassChangeError. ^String msg))))
+      (throw (if (vector? msg) (AbstractMethodError. ^String (second msg)) (IncompatibleClassChangeError. ^String msg)))))
   (or (when (and r (contains? @split-keys key))
         (some-> ^java.util.Map (.get selects k) (get key) (get r)))
       (.virtual k key)))
 
 (defn- vtable!
-  "k's virtual methods: its superclass's, its interfaces' where nothing better is there (an abstract method gives way to an
-  interface's, a default to a more specific interface's: JLS 8.4.8, 9.4.1.3), its own neither static nor private; and
+  "k's virtual methods: its superclass's, its interfaces' where nothing better is there (an interface's abstract method
+  gives way to an interface's, a default to a more specific interface's: JLS 8.4.8, 9.4.1.3; none to a world superclass's
+  method that is not abstract, nor to a superclass's abstract one: JVMS 5.4.6), its own neither static nor private; and
   where a package-private method is not overridden by key, the selections (selections!)."
   [cx ^Compiler$CF$Klass k]
   (let [vt (.-vtable k)
@@ -339,19 +384,24 @@
     (doseq [^Compiler$CF$Klass i (when-not (ctl? "vtable") (.-ifaces k))
             [key ^Compiler$CF$Meth m] (.-vtable i)]
       (let [^Compiler$CF$Meth old (.get vt key) abs (has? (.-flags m) ABSTRACT)]
+        ;; a world superclass's method that is not abstract keeps its place from an interface's default too (JVMS 5.4.6: the
+        ;; superclass chain first; aa590's find on jvm-link-loader-1224, ArrayList.size beside a default size() answered the
+        ;; default; the control klass:world-first: from an abstract one alone, as before)
+        ;; an interface's abstract method gives way (one that makes a default abstract again: conflicts!'s overpass), a
+        ;; superclass's not: JVMS 5.4.6 selects from the superclass chain first, an abstract method there AbstractMethodError
+        ;; (aa590's ABC on 20512795f8: AB's abstract m, compiled apart, beside I's default; the control klass:abstract-super:
+        ;; a superclass's gives way too, as before)
         (when (if old
-                (or (has? (.-flags old) ABSTRACT)
+                (or (and (has? (.-flags old) ABSTRACT) (or (.-iface (.-k old)) (ctl? "abstract-super")))
                     (and (.-iface (.-k old)) (not abs) (not (identical? (.-k old) (.-k m))) (.isSubclassOf (.-k m) (.-k old))))
-                (not (and abs (world-method? cx wc key))))
+                (not (and (or abs (not (ctl? "world-first"))) (world-method? cx wc key))))
           (.put vt key m))))
     (doseq [[key ^Compiler$CF$Meth m] (.-methods k)]
       (when-not (has? (.-flags m) (bit-or STATIC PRIVATE)) (.put vt key m)))
     ;; a Clojure fn's variadic arity, found by its name (CF$FnObj)
     (when (.-fnClass k)
       (doseq [[key m] (vec vt) :when (str/starts-with? key "doInvoke(")] (.put vt "doInvoke" m)))
-    (when-not (.-iface k)
-      (selections! k)
-      (when-not (ctl? "conflict") (conflicts! k)))))
+    (when-not (.-iface k) (selections! k))))
 
 (defn- serial!
   "The host's allocation of k's objects for deserialization (JCS167) and its default serialVersionUID (JCS168: the
@@ -473,7 +523,8 @@
     (doseq [d sorted] (layout! cx (of d) d))
     (doseq [d sorted :let [k (of d)]] (set! (.-cls k) (.define h k)))
     (doseq [d sorted] (serial! cx (of d) d))
-    (doseq [d sorted] (vtable! cx (of d)))
+    ;; each class's defaults processed once its table is made, its superclass's before it (conflicts!)
+    (doseq [d sorted] (vtable! cx (of d)) (conflicts! cx (of d)))
     (doseq [d decls :let [k (of d)]]
       (doseq [m (:methods d) :when (not (has? (:flags m) ABSTRACT))]
         (let [key (str (:name m) (:desc m)) ctor (= "<init>" (:name m))
@@ -576,6 +627,9 @@
         (set! (.-nr m) (.-nr mt)) (set! (.-np m) (.-np mt)) (set! (.-body m) (.-body mt)))
       (.put (.-methods k) (.key m) m)
       (.put (.-vtable k) (.key m) m))
+    ;; its defaults processed once its own method is in its table (conflicts!: aa590's 1 on 20512795f8, J extends I making
+    ;; I's default abstract again, the lambda of J answered AbstractMethodError)
+    (conflicts! cx k)
     (set! (.-cls k) (.define (host) k))
     (publish! cx k nil)
     (when-let [site (or site (when (and serial (ctl? "serial-site")) (register-lambda! cx l (delay k) true)))]

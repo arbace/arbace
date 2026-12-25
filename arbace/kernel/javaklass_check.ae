@@ -143,10 +143,23 @@
   (swap! counts update [verdict kind] (fnil inc 0))
   (swap! lines conj (str verdict " " (name kind) " " nm (apply str more))))
 
+(defn- overpassed
+  "a and b (interp's view and the core's) without the core's overpasses: the slots of its vtable that javaklass's conflicts!
+  holds as a conflict's or a re-abstraction's error (bit 30, HotSpot's default methods' processing) and interp leaves to
+  the default it inherits, each such slot interp's too; [a b KEYS], KEYS the slots taken out, or [a b nil] where a slot of
+  an overpass is none of interp's (the difference left for the judge)."
+  [a b]
+  (let [ks (for [[key [_ flags]] (get-in b [:klass :vtable]) :when (and (integer? flags) (bit-test flags 30))] key)]
+    (if (and (seq ks) (every? #(contains? (get-in a [:klass :vtable]) %) ks))
+      (let [out #(update-in % [:klass :vtable] (fn [vt] (apply dissoc vt ks)))] [(out a) (out b) (vec ks)])
+      [a b nil])))
+
 (defn- judge! [kind nm a b]
-  (if-let [[p x y] (difference a b)]
-    (line! "DIFFERENT" kind nm ": " (str/join " " (map pr-str p)) ": interp " (pr-str x) ", the core " (pr-str y))
-    (line! "equal" kind nm)))
+  (let [[a b ks] (overpassed a b)]
+    (when ks (line! "overpass" kind nm ": " (str/join " " ks)))
+    (if-let [[p x y] (difference a b)]
+      (line! "DIFFERENT" kind nm ": " (str/join " " (map pr-str p)) ": interp " (pr-str x) ", the core " (pr-str y))
+      (line! "equal" kind nm))))
 
 (def hooks
   "arbace.kernel.java's judge."
@@ -187,7 +200,7 @@
          (catch Throwable e
            (line! "FAILED" :package p ": " (str (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e)))))))))
   ;; the classes a later form's definition gave to the host again (SA90 (b))
-  (doseq [[kind o k] @pairs :let [d (difference (view o) (view k))] :when d]
+  (doseq [[kind o k] @pairs :let [d (apply difference (take 2 (overpassed (view o) (view k))))] :when d]
     (line! "DIFFERENT" kind (kn k) " at the end: " (pr-str d)))
   (doseq [[kind o ^Compiler$CF$Klass k] @pairs :when (.isEnum (.-cls k)) :let [d (difference (enum-view o) (enum-view k))] :when d]
     (line! "DIFFERENT" kind (kn k) " getEnumConstants: " (pr-str d)))
