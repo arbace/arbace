@@ -33605,7 +33605,7 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
   bound, `instance` wraps what the instruction does not decide in `(corner [KIND SOURCE] E)`, which `run` evaluates as E and records:
   `:if` (an `if`'s, `when`'s, `while`'s, `trap`'s or `br`'s condition), `:cmp` (a comparison's outcome), `:flag` (the value a flag cell
   is set to), `:amount` (a shift by 0), `:zero` (clz or ctz of 0), `:sign` (a sign extension's sign, `cv` to a signed type below 64 bits),
-  `:least` (neg of the least number), `:rmw` (max or min: the old value kept) and `:cas` (the compared value found), each true or false;
+  `:least` (neg of the least number), `:row` (riscv64's: a row of several, chosen by the operands, §45.5), `:rmw` (max or min: the old value kept) and `:cas` (the compared value found), each true or false;
   `:dest`, a destination operand written, `:zero` for the zero register or `:register`. What the operands decide when the instruction is
   known is `:static` (a condition folded) and `:case` (the arm taken).
 - **A record is judged when** each recorded corner was met both ways and a destination was a register at least once. `:static` corners
@@ -34137,7 +34137,7 @@ and of the modes `mode-down-up`, `dyn-default`, `exc-default`, `cvt-default`, `c
 **The corners** (A6's review, finding 1: about 21 records' corners no generated vector reached, and ten table mutants surviving).
 The sample's runs bind §44.8's hook (`meaning/*corners*`): each generated loop's instruction and every F or D instruction of the
 whole programs records the conditions, comparisons and flags it met, and `corners-row` holds what stays unmet against
-`test/core/mach/riscv64-unmet.edn`, each pin with its reason: an unmet corner not pinned fails, and so does a pin met. What the
+`test/core/mach/riscv64-unmet.edn`, each pin with its reason: an unmet corner not pinned fails, and so does a pin met (every record's since §45.5). What the
 generated programs left is met by `test/core/mach/fp-corners.s`, the table's own program (186 steps, 2,413 instructions), each
 step's value written by hand from the manual's F and D chapters, the oracle staying rv64i at its pin (its run of the program is
 the main host's): fmin and fmax of (+0, −0) and (−0, +0); the conversions to an integer of ±inf and NaN in RTZ and RNE (saturated,
@@ -34193,6 +34193,53 @@ fails the two new ones. The sample: 44 rows, 0 failed.
 | CRS23-A6-B4 | a conversion to an integer takes RTZ, its own mode | RNE alone | C's casts are `fcvt ... rtz`; `ftoi` is towards zero, and RNE is `ftoi` of `rint` |
 | CRS23-A5-B20 | **every mode in the meaning: `(round MODE E)`, its numbers RISC-V's**; B3's trap is gone, and B1's refusals of a reader of the flags and a writer of frm (§44.6) | a mode as an operand of each word; the names of the modes for numbers | one word more, and a row in the default mode, amd64's and arm64's among them, is as it was; frm is a number when the program runs |
 | CRS23-A6-B5 | the generated programs judged a loop at a time on the interpreter | the whole program on the lowering | the lowering is being written; the programs' own branches are the judge either way |
+
+### 45.5 The edges by the manual, and every record (riscv64-meaning-1225)
+
+The table's other judge is rv64i, an interpreter of ours, not a processor: what both read wrong a comparison of the two cannot show. And before
+this only F and D records were tracked; the integer rows were judged through the lowering alone (§44.7). A mutation census of the rows on the programs
+rv64i has (the synthetic ones among them, 2026-12-25) left these unseen: an atomic access at an address that is not its size's, an address cut to 32 bits,
+`beq` and `bne` of the low words, `c.addi16sp` of the low word, bit 0 kept by `c.jr`, a W quotient without its sign.
+
+- **The edges** (`test/core/mach/riscv64-edges.edn`, judged by `arbace.kernel.asm.riscv64-edges`): 6,117 cases of the 271 records, written by hand
+  from the unprivileged ISA manual, none taken from the table or from rv64i. The W forms with upper halves set; div and rem by 0 and of the least by −1; mulhsu's
+  signs; shift counts at 31, 32, 63 and past them; `lw` against `lwu` and every load and store above 4 GiB; the atomics' W forms with upper halves, each order,
+  and every address that is not the size's; sc's success and failure; `fcvt` at its bounds and NaN; `fmin` and `fmax` with NaN and −0; `fclass`'s ten; a single not boxed; the
+  static and dynamic modes; the CSR instructions; bit 0 of a jump's address; what is refused. **What a case does not name must be as it was**: every other cell, byte and flag
+  is held too, each case run with fflags 0, 31 and one flag alone, with the result over an operand, over `x0`, and with one register for two equal operands. Each
+  instruction is one the crop encodes, and decodes to the same.
+- **The synthetic programs** of every family (`test/asm/rv64i/gen.ae`, 19 programs, their expected values from a model written apart) run whole on the table too.
+- **Every record is tracked**: each of the 271 must run, each of its corners (§44.8) be met both ways, and where a record has several rows each must be
+  chosen by some instruction's operands (`[:row "I: OPERANDS"]`). 1,238 corners, none unmet, no pin.
+
+**What it found**, all in the table's judge or loud in a program; no program that ran right changes:
+
+- **`ret` and `c.jr` through `ra` or `t0` kept bit 0 of the address** where the manual clears it. The rows are `(ret (and u64 X1 -2))` now. rv64i returns; the
+  lowering refuses such a program by name, as before ("the return address is not the call's"), and its text for any program is the same byte for byte.
+- **No atomic row could run on the interpreter** ("run: no rmw"): `run` took an `rmw` only as a `let`'s value, and RISC-V's rows have it inside
+  `(set rd (sx32 (rmw ...)))` and `(do (rmw ...))`.
+- **A store-conditional to another place than its load-reserved's was refused as Arm's "constrained unpredictable"**. RISC-V says that it fails when it is outside the reservation set.
+  `meaning/*reservation-set*` is that set's size, 128 bytes, the most the profiles allow (Za128rs); nil, Arm's rules, for the other judges.
+  Inside the set another address or size stays refused, since the manual leaves it to the implementation.
+
+**A third judge of the same cases**: `arbace.kernel.asm.fpsample edges-program ROOT FILE.s` writes them as an assembly program, without the jumps, branches,
+stops and reservations, `auipc` and the records rv64i has not (Zcb, Zicbop): 3,283 cases. rv64i runs it, "ok" and 0 (2026-12-25); with one expected value changed it ends with 1 and
+the case's number. Not in the gate: rv64i's build is not the step's.
+
+**What stays unseen.** Both readings of a case the manual words loosely are mine alone. Several harts, an sc that may fail for no reason, a fault taken in the middle
+of an access, and misaligned loads and stores (done here; a processor may trap) are not compared. The lowering's use of the rows is §44.7's.
+
+Controls (`fpsample/controls`, program `edges`, each a change of the table that the edges of its records must fail): `amo-anywhere`, `address-word`, `beq-word`, `beqz-word`, `jr-odd`,
+`divuw-unsigned`, `stack-word` and `move-flag`, seen by none of the older programs; `amo-old-unsigned`, `mulhsu-swapped`, `fcvt-wu-unsigned`. Of the judge: `edge-altered` (an
+expected value changed), `row-unchosen`, `record-unrun`, `reservation-arm`. MEASUREDHERE
+
+Built as recommended, not ruled:
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A6-B6 | the expected values are constants written by hand from the manual | a third interpreter | what two of our readings share only words from outside show |
+| CRS23-A6-B7 | a reservation set of 128 bytes, the most the profiles allow | the doubleword at the address | nearer than 128 bytes the manual leaves success to the implementation, so a program that counts on either counts on one processor |
+| CRS23-A6-B8 | one step, `core-asm-fp-sample`, for the float programs, the synthetic ones and the edges | a step of its own | the corners are held over all the runs together |
 
 ## 46. What amd64's instructions do (CRS23 A7)
 

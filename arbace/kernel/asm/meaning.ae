@@ -566,6 +566,10 @@
   (fn [[r bits] [a n]]
     (let [g (bit-and (long r) -2048)] (and (< (long a) (+ g 2048)) (< g (+ (long a) (long n)))))))
 
+(def ^:dynamic *reservation-set*
+  "nil, Arm's rules, or RISC-V's: how many bytes the reservation set of a load-reserved may have at most, aligned (a power of two; the profiles' Za128rs,
+  128). A store-conditional outside it must fail (the unprivileged ISA, Zalrsc); inside it one of another address or size is left to the implementation."
+  nil)
 (defn- reserving "The first reserve access in the form X, or nil: looked for in every statement that runs, so without a sequence made." [x]
   (when (seq? x)
     (if ('#{reserve-load reserve-store} (first x)) x
@@ -607,7 +611,8 @@
            (= 'reserve-load (first e)) (-> st (assoc :reserved-size (first (types (second e)))) (dissoc :reserved-touched))
            (not (and (contains? st :reserved) (:reserved-size st))) (done st)
            :else (let [p (ev st (nth e 3)) bits (first (types (second e)))]
-                   (cond (not= p (:reserved st))
+                   (cond (and *reservation-set* (not= (quot (long p) (long *reservation-set*)) (quot (long (:reserved st)) (long *reservation-set*)))) (done st)
+                         (not= p (:reserved st))
                          (refuse :exclusive "a store-exclusive to another address than its load-exclusive's (constrained unpredictable)")
                          (not= bits (:reserved-size st))
                          (refuse :exclusive "a store-exclusive of another size than its load-exclusive (constrained unpredictable)")
@@ -633,6 +638,17 @@
     (cond (= h 'reserve-load) [(assoc st :reserved p) (fetch st t p)]
           (= p (:reserved st)) [(dissoc (store st t p (ev st x)) :reserved) 0]
           :else [(dissoc st :reserved) 1])))
+
+(defn- atomic-within "The first atomic operation or compare and swap in the expression X, or nil." [x]
+  (when (seq? x)
+    (if ('#{rmw cas} (first x)) x
+      (loop [xs (next x)] (when xs (or (atomic-within (first xs)) (recur (next xs))))))))
+(defn- atomic-first
+  "The statement S, one whose expression does the atomic operation X (RISC-V's rows: (set rd (sx32 (rmw ...))), (do (rmw ...)) for the zero register), as
+  two: X with its old value a temporary's, and S with that in its place."
+  [s x]
+  [(list 'let '(tmp ::atomic) x)
+   ((fn put [e] (cond (identical? e x) '(tmp ::atomic) (seq? e) (apply list (map put e)) :else e)) s)])
 
 (defn run
   "The state after the statements SS, from the state S: {CELL NUMBER, :mem {ADDRESS NUMBER}}; a u128 cell's number not negative. Memory
@@ -675,8 +691,10 @@
                          (wide-fold h a (ev st b) (when c (ev st c)))
                          (or (fold h a (map #(ev st %) (drop 2 e))) (refuse :run "no " h)))))))
         step (fn step [st s]
-               (let [[h a b c d] s]
-                 (if (or (:trap st) (:goes st)) st
+               (let [[h a b c d] s atomic (when ('#{set do} h) (atomic-within (if (= h 'set) b a)))]
+                 (cond (or (:trap st) (:goes st)) st
+                       atomic (reduce step st (atomic-first s atomic))
+                       :else
                      (case h
                        set (let [narrow (and (seq? b) (= 'cv (first b))) e (if narrow (nth b 2) b)]
                              (if (and (seq? e) ('#{reserve-load reserve-store} (first e)))

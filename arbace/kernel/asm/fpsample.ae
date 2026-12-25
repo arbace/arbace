@@ -1,5 +1,7 @@
 (ns arbace.kernel.asm.fpsample
-  "rv64i's float programs judged on RISC-V's meaning table (CRS23 A6; doc/core/SPEC.md §45.5). A generated program
+  "RISC-V's meaning table judged by programs (doc/core/SPEC.md §45.3, §45.5): rv64i's generated and hand-written float programs, its synthetic
+  ones of every family (test/asm/rv64i/gen.ae, whose model is its own), and the manual's edges by hand (riscv64-edges).
+  rv64i's float programs (CRS23 A6). A generated program
   (test/asm/rv64i/fp-arith-d.s and its kind) runs one instruction a loop over a table of vectors (a, b, c, result, fflags, rm), each
   checked by the program's own branches, the result's bits and fflags with them, NaN bits included. Here each loop's body, as
   Arbace's assembler gives its bytes and the crop's decoder its records, is run on the table's interpreter
@@ -13,6 +15,7 @@
             [arbace.kernel.asm :as asm]
             [arbace.kernel.asm.meaning :as m]
             [arbace.kernel.asm.float :as fl]
+            [arbace.kernel.asm.riscv64-edges :as edges]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -91,10 +94,7 @@
 (defn subject "The loop's instruction: the one after fsflags (csrrw zero, fflags, zero)." [body]
   (second (drop-while #(not (and (= "CSRRW" (:insn %)) (= '[X0 1 X0] (:ops %)))) body)))
 
-(defn judged-record? "The records whose corners are judged: F's and D's." [^String r]
-  (and (str/starts-with? r "F") (not (str/starts-with? r "FENCE"))))
-
-(defn- add-corners! [acc r cm] (when (and acc (judged-record? r) (seq cm)) (swap! acc update r #(merge-with into % cm))))
+(defn- add-corners! "The corners CM met by the record R, one that runs, to ACC." [acc r cm] (when acc (swap! acc update r #(merge-with into (or % {}) cm))))
 
 (defn judge-file
   "A generated program on the table T: [{:loop N :insn :vectors :pass :fail [[I WHY] ...]}]. ACC, an atom or nil: {RECORD CORNERS} of each loop's instruction, merged in."
@@ -106,7 +106,7 @@
            :let [subj (subject body) cm (when acc (atom {}))
                  rs (doall (map-indexed (fn [i v] [i (run-vector t body v cm)])
                                  (get vs n)))
-                 _ (when cm (add-corners! acc (:insn subj) @cm))]]
+                 _ (when cm (add-corners! acc (:insn subj) (merge @cm (edges/row-met t (:insn subj) (:ops subj)))))]]
        {:loop n :insn [(:insn subj) (:ops subj)] :vectors (count rs)
         :pass (count (filter #(= :pass (first (second %))) rs))
         :fail (vec (for [[i [r why]] rs :when (= r :fail)] [i why]))})))))
@@ -123,15 +123,15 @@
   (let [is (distinct (for [{[insn ops] :insn} loops :when (= 7 (peek ops))] [insn ops]))
         ends (fn [insn ops frm] (:trap (m/run (m/instance t insn ops nil {:pc base :next (+ (long base) 4)}) (assoc (start t []) 'FRM frm))))
         bad (vec (for [[insn ops] is :let [cm (atom {}) ts (binding [m/*corners* cm] (doall (concat (for [frm [5 6 7]] (ends insn ops frm)) (for [rm [5 6]] (ends insn (conj (pop ops) rm) 0)))))
-                                           _ (add-corners! acc insn @cm)] :when (not-every? #(= "illegal instruction" %) ts)] [insn ts]))]
+                                           _ (add-corners! acc insn (merge @cm (edges/row-met t insn ops)))] :when (not-every? #(= "illegal instruction" %) ts)] [insn ts]))]
     [(and (empty? bad) (boolean (seq is))) (str (count is) " instructions, each illegal with frm 5, 6 and 7 and as its own mode 5 and 6" (when (seq bad) (str "; not: " (k/pr-data (first bad)))))]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a whole program: rv64i's hand-written ones (fp-box, fp-csr, fp-move), linked by Arbace's linker, run from _start on the table's
 ;; interpreter, memory of bytes; exit and write are this runner's, the table refusing ecall (D4)
 
-(defn executable
-  "The program at PATH with its header's other sources (`# with:`), assembled and linked: [VERDICT ELF]."
+(defn linked
+  "The program at PATH with its header's other sources (`# with:`), assembled and linked: [VERDICT BYTES]."
   [^String path]
   (let [v (link/verdict (slurp path)) dir (.getParent (java.io.File. path))
         objs (vec (for [s (cons path (map #(str dir "/" %) (:with v)))
@@ -139,12 +139,13 @@
                     (if (:bytes o) [s (:bytes o)] (throw (ex-info (str "assemble: " s ": " (or (:error o) (:what o))) {:asm/class :assemble})))))
         l (binding [link/*arch* link/riscv64] (link/link objs))]
     (when-not (:bytes l) (throw (ex-info (str "link: " path ": " (or (:error l) (:what l))) {:asm/class :link})))
-    [v (elf/read-object (:bytes l))]))
+    [v (:bytes l)]))
+(defn executable "`linked`, the executable read: [VERDICT ELF]." [^String path] (update (linked path) 1 elf/read-object))
 
 
 (defn run-program
   "The program's run on the table T: {:exit N :stdout S :steps N} or {:refused WHY :pc PC}, at most LIMIT instructions. ACC, an atom or
-  nil: {RECORD CORNERS} of the judged records (judged-record?) run, merged in."
+  nil: {RECORD CORNERS} of the records run, merged in."
   ([t elf limit] (run-program t elf limit nil))
   ([t elf limit acc]
   (let [isa @(:asm-riscv64 asm/isas)
@@ -164,8 +165,9 @@
                     ops (if pc-op (update (:ops d) pc-op #(+ pc (long %))) (:ops d))]
                 (if (:data d)
                   [nil "no instruction"]
-                  [d (try (m/instance t (:insn d) ops nil {:pc pc :next (+ pc (long (:size d)))})
+                  [(cond-> d acc (assoc :met (edges/row-met t (:insn d) ops))) (try (m/instance t (:insn d) ops nil {:pc pc :next (+ pc (long (:size d)))})
                           (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e))))]))))]
+    (binding [m/*reservation-set* edges/reservation-set]
     (loop [pc (long entry) st (merge (zipmap (:order t) (repeat 0)) {'X2 0x7fff0000 :bytes bytes}) n 0]
       (let [cm (when acc (atom {}))
             [d ss] (binding [m/*corners* cm] (at pc))]
@@ -183,11 +185,11 @@
           (= 'refuse (first (peek ss))) {:refused (second (peek ss)) :pc pc :step (get st 'X20)}
           :else (let [st' (try (binding [m/*corners* cm] (m/run ss st))
                                (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) {:refused (.getMessage e)} (throw e))))
-                      _ (when cm (add-corners! acc (:insn d) @cm))]
+                      _ (when cm (add-corners! acc (:insn d) (merge @cm (:met d))))]
                   (cond (:refused st') {:refused (:refused st') :pc pc :step (get st 'X20)}
                         (:trap st') {:refused (:trap st') :pc pc :step (get st 'X20)}
                         (contains? st' :goes) (recur (long (:goes st')) (dissoc st' :goes) (inc n))
-                        :else (recur (+ pc (long (:size d))) st' (inc n))))))))))
+                        :else (recur (+ pc (long (:size d))) st' (inc n)))))))))))
 
 (def refused-programs
   "The hand-written programs a step of which the table refuses by name: their step (s4) and the name. test/core/mach/fp-frm-reserved-{w,wu,s}.s's 4 is an exact
@@ -216,6 +218,8 @@
                                                                                   "../../core/mach/fp-corners" "../../core/mach/fp-frm-reserved-w"
                                                                                   "../../core/mach/fp-frm-reserved-wu" "../../core/mach/fp-frm-reserved-s"
                                                                                   "../../core/mach/fp-frm-reserved-wu6" "../../core/mach/fp-frm-reserved-s7"])
+(defn synthetic "rv64i's synthetic programs' names, those of the digests' file under ROOT." [^String root]
+  (sort (keys (read-string (slurp (str root "/test/asm/rv64i/synth-digests.edn"))))))
 
 (def controls
   "[NAME WHAT PROGRAM FROM TO]: the table's text with FROM made TO, which must fail some vector of PROGRAM."
@@ -267,36 +271,66 @@
     "(trap (gt u64 FRM 3) \"illegal instruction\")"]
    ;; the A8b review's LOW: frm 6 and 7 reserved too, which a rule of 5 alone leaves legal; fp-frm-reserved-s7 (and -wu6) fails on it
    ["frm-five-only" "DYN with frm 5 alone illegal" "../../core/mach/fp-frm-reserved-s7" "(trap (gt u64 FRM 4) \"illegal instruction\")"
-    "(trap (eq u64 FRM 5) \"illegal instruction\")"]])
+    "(trap (eq u64 FRM 5) \"illegal instruction\")"]
+   ;; riscv64-meaning-1225 (SPEC §45.5): what the manual's edges hold by hand; the first eight, to stack-word, were seen by no program of rv64i's, the synthetic
+   ;; ones among them
+   ["amo-anywhere" "an atomic access whose address is not its size's done" "edges" "(trap (ne u64 (and u64 a (sub u64 n 1)) 0) \"misaligned atomic access\")" "(trap (ne u64 (and u64 a (sub u64 n n)) 0) \"misaligned atomic access\")"]
+   ["address-word" "an address cut to 32 bits" "edges" "(at base off) (add u64 base off)" "(at base off) (add u32 base off)"]
+   ["beq-word" "beq of the low words" "edges" "\"BEQ\" [eq u64]" "\"BEQ\" [eq u32]"]
+   ["beqz-word" "c.beqz and c.bnez of the low word" "edges" "(br (op u64 a 0) to)" "(br (op u32 a 0) to)"]
+   ["jr-odd" "c.jr with bit 0 of the address kept" "edges" "(row [\"C_JR\"] [a] (goto (and u64 a -2)))" "(row [\"C_JR\"] [a] (goto a))"]
+   ["divuw-unsigned" "a W quotient's or remainder's upper half zeros" "edges" "[rd a b] (set rd (sx32 (f T a b)))" "[rd a b] (set rd (cv u32 (f T a b)))"]
+   ["stack-word" "c.addi16sp and its row's others of the low words" "edges" "[rd a b] (set rd (op u64 a b))" "[rd a b] (set rd (op u32 a b))"]
+   ["move-flag" "fmv that raises NX: nothing but the result may change" "edges" "\"FMV_W_X\"] [d a] (set d a))" "\"FMV_W_X\"] [d a] (set d a) (accrue 1))"]
+   ["amo-old-unsigned" "a W atomic's old value with an upper half of zeros" "edges" "(set rd (sx32 (rmw op T order p v)))" "(set rd (cv u32 (rmw op T order p v)))"]
+   ["mulhsu-swapped" "mulhsu's first operand unsigned, its second signed" "edges" "\"MULHSU\" [i64 u64]" "\"MULHSU\" [u64 i64]"]
+   ["fcvt-wu-unsigned" "fcvt.wu.d's result with an upper half of zeros" "edges" "[rd a 1] (let x (exc (ftoi T F a))) (set rd (saturated F S lo hi a (ftoi T F a) x))" "[rd a 1] (let x (exc (ftoi T F a))) (set rd (saturated F T lo hi a (ftoi T F a) x))"]])
 
 (defn unmet
-  "The corners CM (meaning/*corners*) has not met: a condition, comparison, flag or corner of an operation not both ways (SPEC §44.8)."
+  "The corners CM (meaning/*corners*) has not met: a condition, comparison, flag or corner of an operation not both ways (SPEC §44.8); of a record with several
+  rows, each that no instruction's operands chose ([:row \"I: OPERANDS\"], riscv64-edges/row-met)."
   [cm]
-  (sort-by str (for [[[kind :as key] vs] cm :when (and (not (#{:static :case :dest} kind)) (not (and (contains? vs true) (contains? vs false))))]
+  (sort-by str (for [[[kind :as key] vs] cm :when (if (= :row kind) (empty? vs) (and (not (#{:static :case :dest} kind)) (not (and (contains? vs true) (contains? vs false)))))]
                  key)))
 
 (defn corners-row
   "[:corners NAME OK DETAIL]: the corners ACC's records ({RECORD CORNERS}, the programs' runs) leave unmet, against what ROOT's
-  test/core/mach/riscv64-unmet.edn pins, each with its reason: an unmet one not pinned fails, and so does a pin met."
+  test/core/mach/riscv64-unmet.edn pins, each with its reason: an unmet one not pinned fails, and so does a pin met. A record that nothing ran fails."
   [^String root t acc]
   (let [pins (:gaps (read-string (slurp (str root "/test/core/mach/riscv64-unmet.edn"))))
         un (into {} (for [[r cm] acc :let [u (unmet cm)] :when (seq u)] [r (set u)]))
         unpinned (sort-by str (for [[r us] un c us :when (not (get-in pins [r c]))] [r c]))
         stale (sort-by str (for [[r cs] pins [c _] cs :when (not (contains? (get un r) c))] [r c]))
-        recs (filter judged-record? (map str (keys (:rows t))))
+        recs (map str (keys (:rows t)))
         never (sort (remove (set (keys acc)) recs))]
-    [:corners "F and D" (and (empty? unpinned) (empty? stale))
+    [:corners "every record" (and (empty? unpinned) (empty? stale) (empty? never))
      (str (count acc) " of " (count recs) " records run, " (reduce + (map (comp count val) acc)) " corners, "
           (reduce + (map count (vals un))) " unmet, every one pinned but " (count unpinned)
           (when (seq unpinned) (str " " (k/pr-data (vec (take 6 unpinned)))))
           (when (seq stale) (str "; pinned but met: " (k/pr-data (vec stale))))
-          "; no corner met: " (k/pr-data (vec never)))]))
+          (when (seq never) (str "; never run: " (k/pr-data (vec never)))))]))
+
+(defn- mentions "The definitions of the table T that the form X uses, by others too." [t x]
+  (loop [todo [x] seen #{}]
+    (if (empty? todo) seen
+      (let [ds (remove seen (filter #(contains? (:defs t) %) (tree-seq coll? seq (peek todo))))]
+        (recur (into (pop todo) (map #(second (get (:defs t) %)) ds)) (into seen ds))))))
+(defn- changed "The records whose meaning a table's change from T to T' may touch: a row of theirs, a definition it uses, a cell's view." [t t']
+  (let [ds (set (for [[d x] (:defs t) :when (not= x (get (:defs t') d))] d))]
+    (set (for [[r rs] (:rows t) :when (or (not= rs (get (:rows t') r)) (not= (:views t) (:views t')) (some ds (mentions t [(map :body rs) (map :params rs)])))] (str r)))))
+
+(defn- edges-row "[:edges NAME OK DETAIL]: the edges E, their file's form, on T, the records ONLY or all." [e t acc only]
+  (let [rs (edges/judge e t acc only (some? acc)) bad (filter :why rs)]
+    [:edges "riscv64-edges.edn" (and (empty? bad) (boolean (seq rs)))
+     (str (count rs) " cases of " (count (set (map :insn (remove :none rs)))) " records, " (count bad) " not as the manual says"
+          (when-let [{:keys [insn case ops why]} (first bad)] (str "; first: " insn " " (k/pr-data ops) " of " (k/pr-data case) ": " why)))]))
 
 (defn- sample-as
-  "[[KIND NAME OK DETAIL] ...]: the programs judged on ROOT's table, the corners their runs leave against the pins, then the controls."
-  [^String root]
+  "[[KIND NAME OK DETAIL] ...]: the programs judged on ROOT's table, the synthetic ones in SYNTH, the edges, the corners their runs leave against the pins, then
+  the controls."
+  [^String root ^String synth]
   (let [tp (str root "/test/core/mach/riscv64.edn") text (slurp tp) t (m/table (read-string text))
-        path #(str root "/test/asm/rv64i/" % ".s")
+        path #(if (str/starts-with? % "synth-") (str synth "/" % ".s") (str root "/test/asm/rv64i/" % ".s"))
         acc (atom {})
         sum (fn [ls] (str (count ls) " loops, " (reduce + (map :pass ls)) " vectors equal, " (reduce + (map (comp count :fail) ls)) " failed"))
         ;; in this order: the programs, whole ones, then the corners their runs met
@@ -306,18 +340,32 @@
                    (if (seq bad) (str (sum ls) "; first: loop " (:loop (first bad)) " " (k/pr-data (first (:fail (first bad))))) (sum ls))]))
         il (into [:program "reserved modes"] (illegal t (mapcat second judged) acc))
         ws (vec (for [p whole :let [[ok d] (judge-program t (path p) acc)]] [:program (str/replace p #".*/" "") ok d]))
+        ys (vec (for [p (synthetic root) :let [[ok d] (judge-program t (path p) acc)]] [:synthetic p ok d]))
+        etext (edges/text root) edge-form (read-string etext) es (edges-row edge-form t acc nil)
         cr (corners-row root t @acc)]
     (vec
      (concat
-      ps [il] ws [cr]
+      ps [il] ws ys [es cr]
       [(let [ls (second (first judged)) one (assoc (first ls) :vectors 0) got [(unjudged ls) (unjudged [one]) (unjudged [])]]
          [:control "vectorless" (and (every? (comp empty? unjudged second) judged) (= [0 1 1] (mapv count got))) (str "a loop whose vectors are taken out, and a file with no loop: " (k/pr-data got))])]
+      ;; the judge's own: an expectation changed, a row that nothing chose, a record that nothing ran, Arm's rule for a store-conditional elsewhere
+      (let [bad (edges-row (read-string (str/replace-first etext "[[\"DIV\"] [7 0] -1" "[[\"DIV\"] [7 0] 0")) t nil #{"DIV"})
+            row1 (first (filter #(and (= :row (first %)) (str/starts-with? (second %) "1:")) (keys (get @acc "JALR"))))
+            c1 (corners-row root t (assoc-in @acc ["JALR" row1] #{})) c2 (corners-row root t (dissoc @acc "EBREAK"))
+            [ok d] (with-redefs [edges/reservation-set nil] (judge-program t (path "synth-a")))]
+        [[:control "edge-altered" (not (nth bad 2)) (str "an edge's result changed in the file: " (nth bad 3))]
+         [:control "row-unchosen" (and (some? row1) (not (nth c1 2))) (str "a row of JALR's that nothing chose: " (nth c1 3))]
+         [:control "record-unrun" (not (nth c2 2)) (str "a record that nothing ran: " (nth c2 3))]
+         [:control "reservation-arm" (and (not ok) (str/includes? d "constrained unpredictable")) (str "a store-conditional outside the reservation set taken by Arm's rule: " d)]])
       (for [[n what p from to] controls]
         (if-not (= 1 (count (re-seq (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote from)) text)))
           [:control n false (str what ": the text to change is not in the table once")]
           (let [t' (m/table (read-string (str/replace text from to)))]
-            (if (some #{p} whole)
+            (cond
+              (= p "edges") (let [[_ _ ok d] (edges-row edge-form t' nil (changed t t'))] [:control n (not ok) (str what ": " d)])
+              (or (some #{p} whole) (str/starts-with? p "synth-"))
               (let [[ok d] (judge-program t' (path p))] [:control n (and (not ok) (or (not= n "unmapped") (str/includes? d "no byte at"))) (str what ": " d)])
+              :else
               (let [ls (judge-file t' (path p)) bad (filter (comp seq :fail) ls)]
                 [:control n (boolean (seq bad))
                  (str what ": " (if (seq bad) (str "loop " (:loop (first bad)) " fails, " (k/pr-data (first (:fail (first bad))))) "no vector fails"))])))))))))
@@ -330,14 +378,20 @@
 (defn sample
   "[[KIND NAME OK DETAIL] ...]: the programs judged on ROOT's table, the corners their runs leave against the pins, then the controls; the
   words' NaN word-nan."
-  [^String root]
-  (binding [fl/*nan* word-nan] (sample-as root)))
+  [^String root synth]
+  (binding [fl/*nan* word-nan] (sample-as root synth)))
 
 (defn -main
-  "sample ROOT: rv64i's generated float programs on ROOT's table, and the controls; judge TABLE FILE...: each loop's vectors on the table."
+  "sample ROOT SYNTH: rv64i's generated float programs, its synthetic ones (written into SYNTH before) and the edges on ROOT's table, and the controls;
+  judge TABLE FILE...: each loop's vectors on the table; edges-program ROOT FILE.s: the edges as an assembly program,
+  FILE.elf its executable, for rv64i and the lowering."
   [verb table & files]
   (case verb
-    "sample" (let [rs (sample table) bad (remove #(nth % 2) rs)]
+    "edges-program" (let [[text cs] (edges/program table) ^String f (first files) lib (java.io.File. (.getParentFile (java.io.File. f)) "lib")]
+                      (spit f text) (.mkdirs lib) (spit (java.io.File. lib "check.s") (slurp (str table "/test/asm/rv64i/lib/check.s")))
+                      (with-open [o (java.io.FileOutputStream. (str/replace f #"\.s$" ".elf"))] (.write o ^bytes (second (linked f))))
+                      (println (str "core.asm edges: " (count cs) " cases in " (first files))))
+    "sample" (let [rs (sample table (first files)) bad (remove #(nth % 2) rs)]
                (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
                (println (str "core.asm fp sample: " (count rs) " judged, " (count bad) " failed"))
                (when (seq bad) (System/exit 1)))
