@@ -1518,6 +1518,32 @@
         vec-arg (some #(when (vec-type? (first %)) %) args)]
     (cond
       (re-matches #"llvm\.vector\.reduce\.[a-z]+\.v.*" nm) (reduce-stmts nm args res)
+      ;; llvm-ordinary-1225: llvm.vector.partial.reduce.add (clang's AArch64 dot products and widened sums at -O3): the input split
+      ;; into sub-vectors of the accumulator's lanes, each added to it lane by lane, as LLVM's own expansion does it (TargetLowering's
+      ;; expandPartialReduceMLA); LangRef leaves which input lane goes into which result lane open, only the whole sum is the reduction's
+      (re-matches #"llvm\.vector\.partial\.reduce\.add\..*" nm)
+      (let [[[at av] [it iv]] (map (juxt first peek) args) n (vec-n at) m (vec-n it) et (vec-et at) ea (value av at) ei (value iv it)]
+        (when (or (not (int-bits et)) (zero? n) (not (zero? (rem m n)))) (refuse :intrinsic nm))
+        (if-not res []
+          (vec (for [i (range n)]
+                 (list 'set! (lane res i) (reduce (fn [acc k] (binop 'add et acc (lane ei (+ i (* k n))))) (lane ea i) (range (quot m n))))))))
+      ;; llvm-ordinary-1225: llvm.masked.load (x86-64-v3's -O3 for an unrolled loop with a hole): each lane its mask names read at
+      ;; its offset, element i at i times the element's bytes, the others the pass-through's, never read (they may lie past the
+      ;; object); LLVM 23's three operands (the pointer, the mask, the pass-through), the alignment the pointer's attribute
+      (re-matches #"llvm\.masked\.load\.v\d+.*" nm)
+      (let [[[pt pv] [mt mv] [st sv]] (map (juxt first peek) (if (= 4 (count args)) [(nth args 0) (nth args 2) (nth args 3)] args))
+            et (vec-et rt) b (some-> (int-bits et) long (quot 8))
+            sz (cond (and (int-bits et) (#{1 2 4 8} b) (= (* 8 b) (int-bits et))) b
+                     (ptr-type? et) 8
+                     (and (symbol? et) (#{"float" "double"} (name et))) (if (= "float" (name et)) 4 8)
+                     :else (refuse :intrinsic nm " of " (pr-str et)))
+            p (value pv pt) em (value mv mt) es (value sv st)]
+        (if-not res []
+          (vec (for [i (lanes rt)]
+                 (list 'set! (lane res i)
+                       (list '? (list '!= (lane em i) 0)
+                             (list 'deref (list 'conv (list '* (ctype et)) (list '+ (list 'conv '(* char) p) (* (long i) (long sz)))))
+                             (lane es i)))))))
       ;; n-llvm-indep: llvm.experimental.cttz.elts (LangRef): the index of the first true lane, the lane count when none is
       ;; (the second argument, zero-is-poison, lets the optimizer leave that case undefined: the count is one meaning of it)
       (re-matches #"llvm\.experimental\.cttz\.elts\.i\d+\.v\d+i1" nm)
@@ -2365,6 +2391,22 @@
       (when-not (re-matches #"x86_64-.*" (str tr))
         (str "no data layout for the triple " tr " (x86-64's taken only for x86_64's)")))))
 
+(defn foreign-va-list
+  "Another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's 24 bytes
+  (gp_offset 48, fp_offset 176, the overflow area, the save area), which no type shows, so a module of another triple that starts,
+  copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads the stack pointer at 0, gr_offs
+  at 24, vr_offs at 28, inline), would read bytes nobody wrote: why it is refused, else nil. Both roads ask it (llvm-ordinary-1225:
+  the direct emission had taken such a module, and its runs faulted)."
+  [forms]
+  (let [tr (some #(when (= (first %) 'llvm/triple) (second %)) forms)]
+    (when (and tr (not (re-matches #"x86_64-.*" (str tr))))
+      (when-let [why (or (some #(when (and (= 'llvm/declare (first %)) (re-matches #"llvm\.va_(start|copy).*" (gname-str (second %))))
+                                  (gname-str (second %)))
+                               forms)
+                         (some #(when (and (seq? %) (= 'va_arg (first %))) "the va_arg instruction") (tree-seq coll? seq forms))
+                         (some #(when (and (= 'llvm/type (first %)) (= "%struct.__va_list" (str (second %)))) "its va_list type") forms))]
+        (str "a va_list of " tr " (" why "): ci's is x86-64's")))))
+
 (defn- module-asm-symbols
   "queue 831 (K3-S5): a module's `module asm` lines when each is a symbol directive an assembler applies to the module's own
   definitions (c2r's weak and alias, KDS §4.7, through Rust's global_asm!): `.weak X` X's definition weak linkage, `.globl A`
@@ -2465,19 +2507,8 @@
         ;; (llvm-composed-layout-1224: an address space's pointer size or index width, whatever the layout, clang's own included,
         ;; as the direct road asks it; the lowering had taken them, ci computing at 64 bits)
         _ (when-let [why (space-differs forms dl)] (refuse :datalayout why))
-        ;; another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's
-        ;; 24 bytes (gp_offset 48, fp_offset 176, the overflow area, the save area; above), which no type shows, so a module of another
-        ;; triple that starts, copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads
-        ;; the stack pointer at 0, gr_offs at 24, vr_offs at 28, inline), would read bytes nobody wrote: refused by name
-        _ (when *ci*
-            (let [tr (some #(when (= (first %) 'llvm/triple) (second %)) forms)]
-              (when (and tr (not (re-matches #"x86_64-.*" tr)))
-                (when-let [why (or (some #(when (and (= 'llvm/declare (first %)) (re-matches #"llvm\.va_(start|copy).*" (gname-str (second %))))
-                                            (gname-str (second %)))
-                                         forms)
-                                   (some #(when (and (seq? %) (= 'va_arg (first %))) "the va_arg instruction") (tree-seq coll? seq forms))
-                                   (some #(when (and (= 'llvm/type (first %)) (= "%struct.__va_list" (str (second %)))) "its va_list type") forms))]
-                  (refuse :target "a va_list of " tr " (" why "): ci's is x86-64's")))))
+        ;; another target's va_list, refused by name (foreign-va-list, both roads')
+        _ (when *ci* (when-let [why (foreign-va-list forms)] (refuse :target why)))
         special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"}
         globals (into {} (for [f forms
                                :when (#{'llvm/global 'llvm/declare 'llvm/define 'llvm/alias} (first f))

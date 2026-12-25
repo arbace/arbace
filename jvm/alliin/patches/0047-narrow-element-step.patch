@@ -1,0 +1,54 @@
+alliin 6b82f937's decompiler, Arbace's patch 0047 (2026-12-25: a step of a byte, short or char array's element used as a value,
+b[i]++ in an expression, decompiled to a program that compiles and reads the element after the step; bin/javad applies the
+series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+- SimplifyExprentsHelper.isPPIorMMI: javac narrows the sum before the store (i2b, i2s, i2c), and the step was sought only in a
+  store of the bare sum: the step is sought under the cast too (steppedValue), when the store itself narrows the same way
+  (ArrayExprent.storesNarrowed: bastore is held as BOOLEAN and takes i2b), so the cast is the element's and not the source's.
+  Its repro is NarrowElementStep, its control an int array's step and a narrowed sum that is no step.
+
+The series' text is in the decompiler's normal form (as patch 0046's note says): the tree it makes is the patched decompiler's own
+output for that tree's class files (javac -g).
+--- a/decompiler/modules/decompiler/SimplifyExprentsHelper.java
++++ b/decompiler/modules/decompiler/SimplifyExprentsHelper.java
+@@ -505,7 +505,7 @@
+     }
+ 
+     private static Exprent isPPIorMMI(Exprent first) {
+-        if (first instanceof AssignmentExprent as && as.getRight() instanceof FunctionExprent func && (func.getFuncType() == FunctionExprent.FunctionType.ADD || func.getFuncType() == FunctionExprent.FunctionType.SUB)) {
++        if (first instanceof AssignmentExprent as && steppedValue(as) instanceof FunctionExprent func && (func.getFuncType() == FunctionExprent.FunctionType.ADD || func.getFuncType() == FunctionExprent.FunctionType.SUB)) {
+             Exprent econd = func.getLstOperands().get(0);
+             Exprent econst = func.getLstOperands().get(1);
+             if (!(econst instanceof ConstExprent) && econd instanceof ConstExprent && func.getFuncType() == FunctionExprent.FunctionType.ADD) {
+@@ -527,6 +527,14 @@
+         return null;
+     }
+ 
++    private static Exprent steppedValue(AssignmentExprent as) {
++        if (as.getLeft() instanceof ArrayExprent element && as.getRight() instanceof FunctionExprent narrowed && narrowed.getFuncType().castType != null) {
++            return element.storesNarrowed(narrowed.getFuncType().castType) ? narrowed.getLstOperands().get(0) : null;
++        } else {
++            return as.getRight();
++        }
++    }
++
+     private static boolean isIPPorIMM(Exprent first, Exprent second) {
+         if (first instanceof AssignmentExprent as && second instanceof FunctionExprent in && (in.getFuncType() == FunctionExprent.FunctionType.MMI || in.getFuncType() == FunctionExprent.FunctionType.PPI) && in.getLstOperands().get(0).equals(as.getRight()) && steppedBeforeStore(as, in) && stepsAtValue(as, in)) {
+             if (in.getFuncType() == FunctionExprent.FunctionType.MMI) {
+--- a/decompiler/modules/decompiler/exps/ArrayExprent.java
++++ b/decompiler/modules/decompiler/exps/ArrayExprent.java
+@@ -26,6 +26,14 @@
+         return new ArrayExprent(this.array.copy(), this.index.copy(), this.hardType, this.bytecode);
+     }
+ 
++    public boolean storesNarrowed(VarType cast) {
++        if (this.hardType.equals(VarType.VARTYPE_BOOLEAN)) {
++            return cast.equals(VarType.VARTYPE_BYTE);
++        } else {
++            return this.hardType.equals(cast) && (cast.equals(VarType.VARTYPE_CHAR) || cast.equals(VarType.VARTYPE_SHORT));
++        }
++    }
++
+     @Override
+     public VarType getExprType() {
+         VarType exprType = this.array.getExprType();

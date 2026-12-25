@@ -2594,6 +2594,25 @@
                           (str/split-lines (slurp f)))]
            (and head (not (str/includes? head "^:final")) (not (str/includes? head "^:interface")))))))
 
+;; java-supers-1225: the everyday superclasses (Number, four exceptions, Random, ...): listed, and each a class that may be
+(def ^:private everyday-supers
+  ["java/lang/Number" "java/lang/UnsupportedOperationException" "java/lang/IndexOutOfBoundsException"
+   "java/lang/SecurityException" "java/util/NoSuchElementException" "java/util/Random" "java/util/Properties"
+   "java/util/EventObject" "java/util/AbstractQueue" "java/util/ArrayDeque"
+   "java/util/Spliterators$AbstractSpliterator" "java/time/Clock" "java/io/FilterReader" "java/io/FilterWriter"
+   "java/util/concurrent/AbstractExecutorService" "java/util/concurrent/CompletableFuture"])
+
+(defn test-class-supers-everyday []
+  (let [manifest (set (map str (keys (read-string (slurp "go/arbace/jrt/manifest.edn")))))
+        ok? (partial extendable-translated? manifest)
+        listed (set dyn/sub-supers)
+        nested #{"java/util/Spliterators$AbstractSpliterator"}]
+    (check "class-supers-everyday: every one is listed" (every? listed everyday-supers) (pr-str (remove listed everyday-supers)))
+    (check "class-supers-everyday: each is a translated class of jdk/forms, not final, not an interface, not jrt's"
+           (every? ok? (remove nested everyday-supers)) (pr-str (remove ok? (remove nested everyday-supers))))
+    (check "class-supers-everyday: no class is listed twice" (apply distinct? dyn/sub-supers)
+           (pr-str (keep (fn [[k n]] (when (> n 1) k)) (frequencies dyn/sub-supers))))))
+
 (defn test-class-supers-r54 []
   (let [manifest (set (map str (keys (read-string (slurp "go/arbace/jrt/manifest.edn")))))
         ok? (partial extendable-translated? manifest)
@@ -4787,6 +4806,117 @@
                (and (instance? cls x) (= want x) (= (str want) (str x)))
                (pr-str v (some-> x class)))))))
 
+;; java-main-aot-1225 (doc/go/J2G-SPEC.md §10.6): how a compiled program starts --entry's class, the java launcher's choice (JLS
+;; 12.1.4) made at translation. The fixture test/j2g/unit/launch has one class a case, and Java 26 ran each of them (its
+;; choice, or its launcher's message, is what stands here).
+(defn test-launch []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/launch" :tree true}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {"java/lang/String" {:go "String"}} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        in-world (fn [f] (w/with-world world
+                           (binding [m/*w* mw env/*declared* (:classes e)
+                                     code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                             (f))))
+        plan (fn [c] (in-world #(jm/launch-plan c)))
+        start (fn [c] (in-world #(#'jm/launch-start (str/replace c "/" "."))))
+        body (fn [c] (str/join " " (map pr-str (:body (start c)))))
+        pm @#'jm/program-main-forms
+        main-of (fn [c & args] (in-world #(pm false (str/replace c "/" ".") args nil nil (#'jm/launch-start (str/replace c "/" ".")))))
+        runs {"lm/Base" "(lang/J_lm_Base_J_Main_String1__V args)"
+              ;; the main class initialized first, also when it adds nothing but its own initializer
+              "lm/Inh" "(lang/J_lm_Inh_J_Init) (lang/J_lm_Base_J_Main_String1__V args)"
+              "lm/InhPlain" "(lang/J_lm_InhPlain_J_Init) (lang/J_lm_Base_J_Main_String1__V args)"
+              "lm/NoArg" "(lang/J_lm_NoArg_J_Main__V)"
+              "lm/Both" "(lang/J_lm_Both_J_Main_String1__V args)"
+              "lm/Inst" "(.Main_String1__V (lang/J_lm_Inst_J_New) args)"
+              "lm/InstNoArg" "(.Main__V (lang/J_lm_InstNoArg_J_New))"
+              "lm/SubMid" "(.Main__V (lang/J_lm_SubMid_J_New))"
+              "lm/OverSub" "(.Main__V (lang/J_lm_OverSub_J_New))"
+              "lm/Def" "(lang/J_lm_Def_J_Main_String1__V args)"
+              "lm/Impl" "(.Main__V (lang/J_lm_Impl_J_New))"
+              "lm/PrivThen" "(.Main__V (lang/J_lm_PrivThen_J_New))"
+              "lm/IntMain" "(lang/J_lm_IntMain_J_Main__V)"
+              "lm/AbsStatic" "(lang/J_lm_AbsStatic_J_Main__V)"
+              "lm/EnStatic" "(lang/J_lm_EnStatic_J_Main__V)"
+              "lm/Re" "(.Main__V (lang/J_lm_Re_J_New))"
+              "lm/Outer$Sn" "(.Main__V (lang/J_lm_Outer_Sn_J_New))"
+              "lm/Outer$Pn" "(lang/J_lm_Outer_Pn_J_Main_String1__V args)"
+              "lm/Outer$InStatic" "(lang/J_lm_Outer_InStatic_J_Main__V)"
+              "lm/PrivCalled" "(let [o (lang/J_lm_PrivCalled_J_New)] (.Impl_Main_String1__V (.Self_J_lm_PrivSup_J o) o args))"
+              ;; a compact source file's implicit class
+              "Compact" "(.Main__V (lang/J_Compact_J_New))"
+              "CompactArgs" "(lang/J_CompactArgs_J_Main_String1__V args)"}
+        no-main (fn [c] (str "Error: Main method not found in class " c ", please define the main method as:\n   public static void main(String[] args)\n"
+                             "or a JavaFX application class must extend javafx.application.Application"))
+        abstract-class (fn [c] (str "Error: abstract class " c " can not be instantiated\nplease use a concrete class"))
+        no-ctor (fn [c] (str "Error: no non-private zero argument constructor found in class " c
+                             "\nremove private from existing constructor or define as:\n   public " c "()"))
+        refused {"lm/NoMain" (no-main "lm.NoMain") "lm/PrivOnly" (no-main "lm.PrivOnly") "lm/PrivInst" (no-main "lm.PrivInst")
+                 "lm/Outer" (no-main "lm.Outer")
+                 "lm/Abs" (abstract-class "lm.Abs") "lm/IfInst" (abstract-class "lm.IfInst")
+                 "lm/PrivCtor" (no-ctor "lm.PrivCtor") "lm/ArgCtor" (no-ctor "lm.ArgCtor") "lm/En" (no-ctor "lm.En") "lm/ReArg" (no-ctor "lm.ReArg")
+                 ;; the class that declares main is named, not the one started
+                 "lm/SubArgCtor" (no-ctor "lm.CtorBase")
+                 "lm/Outer$In" (str "Error: non-static inner class lm.Outer$In constructor can not be invoked \n"
+                                    "make inner class static or move inner class out to separate source file")}
+        bad-runs (for [[c want] runs :let [got (body c)] :when (not= want got)] [c got])
+        bad-refused (for [[c want] refused :let [got (:refuse (plan c))] :when (not= want got)] [c got])
+        ;; every Go function and method the classes of the fixture define, their bodies translated
+        defined (in-world
+                  (fn []
+                    (into #{} (for [n (sort (:T mw))
+                                    f (binding [decls/*reached* (set (for [mm (:methods (a/decl n))] [n (:name mm) (:desc mm)]))]
+                                        (let [pkg (m/pkg n)]
+                                          (doall (concat (mapcat #(decls/method-forms pkg n %) (remove (fn [mm] (= "<init>" (:name mm))) (decls/class-methods n)))
+                                                         (when-not (or (m/interface? n) (m/abstract? n)) (decls/dispatch-forms pkg n))))))
+                                    :when (and (seq? f) ('#{go/func go/method} (first f)))]
+                                (name (second f))))))
+        called (for [c (keys runs) x (tree-seq coll? seq (:body (start c)))
+                     :when (and (symbol? x) (re-find #"(?:^\.|_)(Impl_)?Main_" (name x)))]
+                 (str/replace (name x) #"^\." ""))
+        differs (body "lm/Differs")
+        shown (fn [fs] (out/form-text (last fs)))
+        lang-import (fn [fs] (some (fn [[as p]] (when (= p "arbace/lang") as)) (nth (first fs) 3)))]
+    (check "launch: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "launch: the main method Java 26 starts, on an instance or not, inherited, a compact source file's" (empty? bad-runs) (pr-str bad-runs))
+    (check "launch: what its launcher refuses, in its words" (empty? bad-refused) (pr-str bad-refused))
+    (check "launch: the functions and methods main calls are those the classes define"
+           (and (<= (count runs) (count called)) (every? defined called)) (pr-str (remove defined called)))
+    (check "launch: a private static main beside an interface's default one is JNI's NoSuchMethodError, once the instance is made"
+           (and (str/starts-with? differs "(lang/J_lm_Differs_J_New) ")
+                (str/includes? differs "(jrt/NoSuchMethodError_New_String (jrt/Str \"Llm/Differs;.main([Ljava/lang/String;)V\"))"))
+           differs)
+    (check "launch: the roots are the class's initializer, its constructor, the method called and its class's initializer"
+           (and (= (set (jm/launch-roots (plan "lm/SubMid")))
+                   #{["lm/SubMid" "<clinit>" "()V"] ["lm/SubMid" "<init>" "()V"] ["lm/Mid" "<clinit>" "()V"] ["lm/Mid" "main" "()V"]})
+                (= (set (jm/launch-roots (plan "lm/Inh")))
+                   #{["lm/Inh" "<clinit>" "()V"] ["lm/Base" "<clinit>" "()V"] ["lm/Base" "main" "([Ljava/lang/String;)V"]})
+                (empty? (jm/launch-roots (plan "lm/NoMain"))))
+           (pr-str (jm/launch-roots (plan "lm/SubMid")) (jm/launch-roots (plan "lm/Inh"))))
+    (check "launch: a refused program prints the text and exits 1, and runs nothing"
+           (let [fs (main-of "lm/Abs") t (shown fs)]
+             (and (str/includes? t "(.WriteString os/Stderr \"Error: abstract class lm.Abs can not be instantiated\\nplease use a concrete class\\n\")")
+                  (str/includes? t "(os/Exit 1)") (not (str/includes? t "RunMain")) (= '_ (lang-import fs))))
+           (shown (main-of "lm/Abs")))
+    (check "launch: a main without parameters takes no arguments, one with them the command line's after --entry-arg's"
+           (and (not (str/includes? (shown (main-of "lm/InstNoArg" "-x")) "os/Args")) (= 'lang (lang-import (main-of "lm/InstNoArg")))
+                (str/includes? (shown (main-of "lm/Inst" "-x")) "(aset (.-A args) 0 (jrt/Str \"-x\"))"))
+           (shown (main-of "lm/Inst" "-x")))
+    (check "launch: control: a static main(String[]) of the class's own is started as before"
+           (= (map out/form-text (main-of "lm/Both" "-x")) (map out/form-text (pm false "lm.Both" ["-x"]))))
+    ;; j2g_support.go's init routes jrt's prints through System.err and System.out (out/support-forms); an init of jrt's own
+    ;; file sorted after it would undo that, as system.go's did: System.setErr moved no stack trace in any executable
+    (let [sets (for [^java.io.File f (sort (.listFiles (io/file "go/arbace/jrt")))
+                     :when (and (str/ends-with? (.getName f) ".ae") (not (str/ends-with? (.getName f) "_test.ae")))
+                     :when (re-find #"\(set! Std(err|out)Print " (slurp f))]
+                 (.getName f))]
+      (check "launch: no file of jrt's sets StderrPrint or StdoutPrint, which j2g's support routes through System's" (empty? sets) (pr-str sets)))
+    (check "launch: control: members not read are a failure of the build, not a class without a main"
+           (try (in-world #(#'jm/entry-plan "lm.NoMain" [["lm/NoMain" "members: Unknown type: X"]])) false
+                (catch Exception x (str/includes? (ex-message x) "class lm/NoMain: members: Unknown type: X"))))))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -4803,6 +4933,7 @@
   (test-pp-override)
   (test-dynsub-clone)
   (test-class-supers-r54)
+  (test-class-supers-everyday)
   (test-class-supers-q415)
   (test-class-supers-1211)
   (test-hw-abstract)
@@ -4847,6 +4978,7 @@
   (test-properties)
   (test-super-default)
   (test-none-operand)
+  (test-launch)
   (test-dynsub-abstract)
   (test-dynsub-iface)
   (test-arch-collisions)

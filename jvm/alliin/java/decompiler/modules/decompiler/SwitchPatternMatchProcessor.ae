@@ -1,4 +1,4 @@
-;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0040-shared-record-restart.patch jvm/alliin/patches/0042-primitive-component-switch.patch by arbace.repr.java. Regenerate rather than edit.
+;; Converted from github.com/arbace/alliin 6b82f937 src/alliin.decompiler/share/classes/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java (jvm/alliin/alliin-decompiler-6b82f937.tar.xz) with jvm/alliin/patches/0040-shared-record-restart.patch jvm/alliin/patches/0042-primitive-component-switch.patch jvm/alliin/patches/0051-record-pattern-restarts.patch by arbace.repr.java. Regenerate rather than edit.
 
 (in-ns 'decompiler.modules.decompiler)
 
@@ -264,7 +264,7 @@
                                                           (or
                                                             (nil? cl)
                                                             (nil? (.getRecordComponents cl)))
-                                                          (< (.size (.getRecordComponents cl)) 2))
+                                                          (.isEmpty (.getRecordComponents cl)))
                                                         (not
                                                           (.equals
                                                             (VarType. primitive false)
@@ -651,7 +651,7 @@
         (let [unnamedOk (.hasUnnamedPatterns (.getBytecodeVersion (.-mt (cast RootStatement root))))
               head (cast SwitchHeadExprent (.getHeadexprent stat))
               switchPatternMatch (SwitchPatternMatchProcessor/isSwitchPatternMatch head)]
-          (if (not switchPatternMatch)
+          (if (or (not switchPatternMatch) (SwitchPatternMatchProcessor/liftedByOuter stat))
               false
               (let [value (cast InvocationExprent (.getValue head))]
                 (SwitchPatternMatchProcessor/primitiveClassLabels (.getBootstrapArguments value))
@@ -690,6 +690,12 @@
                                   (when (instance? AssignmentExprent (.-b ref))
                                     (.remove (.getExprents (cast Statement (.-a ref))) (.-b ref))
                                     (set! guarded false))))))
+                          (when-not (.isEmpty lifted)
+                            (.removeIf references
+                                       (lambda Predicate ^boolean [^Pair referencex]
+                                         (SwitchPatternMatchProcessor/dropsUnreachedRestart
+                                           stat
+                                           referencex))))
                           (let [^:mutable ^{:tag (Map (List Exprent) Exprent)} guards
                                   (^:diamond HashMap. 0)
                                 ^{:tag (Map (List Exprent) Exprent)} recordGuards
@@ -740,7 +746,19 @@
                                       recordGuards
                                       reference
                                       false
-                                      unnamedOk)))))
+                                      unnamedOk))
+                                  (for-each [^{:tag (Pair Statement Exprent)} reference references]
+                                    (when (and (and
+                                                 (instance? AssignmentExprent (.-b reference))
+                                                 (.containsStatement
+                                                   stat
+                                                   (cast Statement (.-a reference))))
+                                               (.contains
+                                                 (.getExprents (cast Statement (.-a reference)))
+                                                 (.-b reference)))
+                                      (throw
+                                        (IllegalStateException.
+                                          "A pattern switch's restart is left in a case's body")))))))
                             (let [^:mutable ^int defaultCase -1]
                               (loop [^int i 0]
                                 (when (< i (.size (.getCaseStatements stat)))
@@ -1659,13 +1677,20 @@
               (if (.containsStatement (cast Statement (.get (.getCaseStatements stat) i))
                                       assignStat)
                   (let [patternStat (cast Statement (.get (.getCaseStatements stat) i))
+                        guardIf (SwitchPatternMatchProcessor/restartingGuard stat assignStat)
                         pattern (SwitchPatternMatchProcessor/identifySwitchRecordPatternMatch
                                   stat
                                   patternStat
                                   simulate)]
                     (when (some? pattern)
                       (when-not simulate
-                        (.put guards (cast List (.get (.getCaseValues stat) i)) pattern))
+                        (.put guards (cast List (.get (.getCaseValues stat) i)) pattern)
+                        (when (some? guardIf)
+                          (.put recordGuards
+                                (cast List (.get (.getCaseValues stat) i))
+                                (SwitchPatternMatchProcessor/detachRestartingGuard
+                                  guardIf
+                                  assignStat))))
                       (return true)))
                   (recur (unchecked-inc-int i)))
               nil))
@@ -1951,6 +1976,112 @@
                           (recur (unchecked-inc-int i)))
                       nil)))))))
     false)
+
+  (method ^:private ^:static liftedByOuter ^boolean [^SwitchStatement stat]
+    (if-instance [^DoStatement loop (.getParent stat)]
+      (if-instance [^SequenceStatement seq (.getParent loop)]
+        (if-instance [^SwitchStatement outer (.getParent seq)]
+          (if (not (.isPhantom outer))
+              (if-instance [^SwitchHeadExprent head (.getHeadexprent outer)]
+                (if (SwitchPatternMatchProcessor/isSwitchPatternMatch head)
+                    (if-instance [^VarExprent selector (.get
+                                                         (.getLstParameters
+                                                           (cast InvocationExprent (.getValue head)))
+                                                         0)]
+                      (some? (SwitchPatternMatchProcessor/componentPlan seq selector))
+                      false)
+                    false)
+                false)
+              false)
+          false)
+        false)
+      false))
+
+  (method ^:private ^:static dropsUnreachedRestart ^boolean [^SwitchStatement stat
+                                                             ^{:tag (Pair Statement Exprent)} reference]
+    (let [restart (cast Statement (.-a reference))]
+      (if (or (or (or (or (not (instance? AssignmentExprent (.-b reference)))
+                          (not (instance? BasicBlockStatement restart)))
+                      (not (== (.size (.getExprents restart)) 1)))
+                  (.containsStatement stat restart))
+              (.isEmpty (.getSuccessorEdges restart 8)))
+          false
+          (do
+            (for-each [^StatEdge edge (.getAllPredecessorEdges restart)]
+              (when (or (not (== (.getType edge) 1))
+                        (not (.containsStatement (.getSource edge) stat)))
+                (return false)))
+            (.clear (.getExprents restart))
+            (for-each [^StatEdge edge (^:diamond ArrayList. (.getSuccessorEdges restart 8))]
+              (.remove edge))
+            true))))
+
+  (method ^:private ^:static restartingGuard ^IfStatement [^SwitchStatement stat ^Statement restart]
+    (when-not (or (not (instance? BasicBlockStatement restart))
+                  (not (== (.size (.getExprents restart)) 1)))
+      (let [^:mutable ^IfStatement guard nil]
+        (if-instance [^IfStatement around (.getParent restart)]
+          (if (identical? (.getIfstat around) restart)
+              (set! guard around)
+              (if-instance [^SequenceStatement seq (.getParent restart)]
+                (cond
+                  (<= (.size (.getStats seq)) 1) (return nil)
+                  (not (identical? (.getLast (.getStats seq)) restart)) (return nil)
+                  :else
+                    (if-instance [^IfStatement before (.get
+                                                        (.getStats seq)
+                                                        (unchecked-subtract-int
+                                                          (.size (.getStats seq))
+                                                          2))]
+                      (if (nil? (.getIfstat before)) (return nil) (set! guard before))
+                      (return nil)))
+                (return nil)))
+          (if-instance [^SequenceStatement seq (.getParent restart)]
+            (cond
+              (<= (.size (.getStats seq)) 1) (return nil)
+              (not (identical? (.getLast (.getStats seq)) restart)) (return nil)
+              :else
+                (if-instance [^IfStatement before (.get
+                                                    (.getStats seq)
+                                                    (unchecked-subtract-int
+                                                      (.size (.getStats seq))
+                                                      2))]
+                  (if (nil? (.getIfstat before)) (return nil) (set! guard before))
+                  (return nil)))
+            (return nil)))
+        (let [^{:tag (List StatEdge)} edges (.getSuccessorEdges restart 8)]
+          (when (and (and (and (== (.-iftype guard) 0)
+                               (not (SwitchPatternMatchProcessor/isComponentCheck
+                                      (.getCondition (.getHeadexprent guard)))))
+                          (== (.size edges) 1))
+                     (identical? (.getDestination (cast StatEdge (.get edges 0)))
+                                 (SwitchPatternMatchProcessor/enclosingSkippingSequences stat)))
+            guard)))))
+
+  (method ^:private ^:static detachRestartingGuard ^Exprent [^IfStatement guard ^Statement restart]
+    (let [condition (.getCondition (.getHeadexprent guard))
+          ^{:tag (List Exprent)} carried (^:diamond ArrayList. (.getExprents (.getFirst guard)))]
+      (.remove (cast StatEdge (.get (.getSuccessorEdges restart 8) 0)))
+      (if (identical? (.getIfstat guard) restart)
+          (do
+            (.addAll (.getExprents (.replaceWithEmpty guard)) carried)
+            (FunctionExprent. FunctionExprent$FunctionType/BOOL_NOT
+                              condition
+                              (.-bytecode condition)))
+          (let [parent (.getParent guard)
+                body (.getIfstat guard)
+                ^{:tag (List StatEdge)} entries (^:diamond ArrayList.
+                                                  (.getPredecessorEdges guard 1))]
+            (for-each [^StatEdge edge (^:diamond ArrayList. (.getAllPredecessorEdges body))]
+              (.remove edge))
+            (for-each [^StatEdge edge entries] (.changeDestination edge body))
+            (.removeWithKey (.getStats parent) (Integer/valueOf (.-id restart)))
+            (.removeWithKey (.getStats parent) (Integer/valueOf (.-id guard)))
+            (.addWithKey (.getStats parent) body (Integer/valueOf (.-id body)))
+            (.setFirst parent (cast Statement (.get (.getStats parent) 0)))
+            (.setParent body parent)
+            (.addAll (.getExprents (.getBasichead body)) 0 carried)
+            condition))))
 
   (method ^:private ^:static isComponentCheck ^boolean [^Exprent condition]
     (if-instance [^ConstExprent constant condition]

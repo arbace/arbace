@@ -1,0 +1,420 @@
+alliin 6b82f937's decompiler, Arbace's patch 0048 (2026-12-25: a string concatenation's operand or an assertion's message printed
+with another type than the program gave it, so that the decompiled program compiles and prints something else: "" + (double)n
+without its cast, "" + (t ? 'a' : 'b') as 97, "" + (t ? (int)c : 1) as a char, assert t : 'c' as 99; bin/javad applies the series
+jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+- The type stands in the class file: in makeConcatWithConstants's descriptor, in AssertionError's constructor's, in an append's.
+  ConcatenationHelper keeps it with the operand (Exprent.declaredType), then with the joined concatenation
+  (FunctionExprent.declaredTypes), a string's += (AssignmentExprent.declaredRight, SecondaryFunctionsHelper) or the assertion
+  (AssertExprent.declaredMessage, AssertProcessor).
+- ConcatenationHelper.addDeclaredBounds: the declared type bounds the operand where the variables' types are found, so that an
+  int local is not taken for the byte its constant fits.
+- ConcatenationHelper.asDeclared, at the print: a conditional's constants take the declared char or boolean, a widening cast left
+  out is set again, and a cast is written where the operand's type is narrower than the declared one with no instruction between
+  them, or where an int conditional would take its char, byte or short arm's type beside a constant (JLS 15.25), or where a char's
+  operand is a local whose type, without a local variable table, was taken for a byte or an int (isPastChar).
+- castWidenedParameters, which did the recipe's half of this for operands other than conditionals, is replaced by it.
+  Its repros: RecipeDeclaredType on the route's way, and AssertDeclaredMessage, each with its control. A StringBuilder's chain
+  (-XDstringConcat=inline) stays a chain at the print and was never wrong; its descriptor is kept for a string's += of an array's
+  element, which patch 0002 folds, by the same rule: no program was found that needs it there.
+
+The series' text is in the decompiler's normal form (as patch 0046's note says): the tree it makes is the patched decompiler's own
+output for that tree's class files (javac -g).
+--- a/decompiler/modules/decompiler/AssertProcessor.java
++++ b/decompiler/modules/decompiler/AssertProcessor.java
+@@ -196,11 +196,13 @@
+         }
+ 
+         lstParams.add(asserted);
++        VarType declared = null;
+         if (!throwError.getLstParameters().isEmpty()) {
+             lstParams.add(throwError.getLstParameters().get(0));
++            declared = throwError.getDescriptor().params[0];
+         }
+ 
+-        AssertExprent asexpr = new AssertExprent(lstParams);
++        AssertExprent asexpr = new AssertExprent(lstParams, declared);
+         BitSet assertRange = new BitSet();
+         stat.getHeadexprent().getBytecodeRange(assertRange);
+         if (nested != null) {
+--- a/decompiler/modules/decompiler/ConcatenationHelper.java
++++ b/decompiler/modules/decompiler/ConcatenationHelper.java
+@@ -7,10 +7,12 @@
+ import decompiler.modules.decompiler.exps.NewExprent;
+ import decompiler.modules.decompiler.stats.RootStatement;
+ import decompiler.modules.decompiler.stats.Statement;
++import decompiler.modules.decompiler.vars.CheckTypesResult;
+ import decompiler.struct.consts.PooledConstant;
+ import decompiler.struct.consts.PrimitiveConstant;
+ import decompiler.struct.gen.CodeType;
+ import decompiler.struct.gen.MethodDescriptor;
++import decompiler.struct.gen.TypeFamily;
+ import decompiler.struct.gen.VarType;
+ import java.util.ArrayList;
+ import java.util.Arrays;
+@@ -119,7 +121,7 @@
+                 case INVOCATION:
+                     InvocationExprent iex = (InvocationExprent)exprTmp;
+                     if (isAppendConcat(iex, cltype)) {
+-                        lstOperands.add(0, iex.getLstParameters().get(0));
++                        lstOperands.add(0, declared(iex.getLstParameters().get(0), iex.getDescriptor().params[0]));
+                         exprTmp = iex.getInstance();
+                         found = 1;
+                     }
+@@ -179,7 +181,7 @@
+ 
+             while (isInlineAppend(exprTmp)) {
+                 InvocationExprent append = (InvocationExprent)exprTmp;
+-                operands.add(0, append.getLstParameters().get(0));
++                operands.add(0, declared(append.getLstParameters().get(0), append.getDescriptor().params[0]));
+                 exprTmp = append.getInstance();
+             }
+ 
+@@ -229,6 +231,7 @@
+             Exprent oper = lstOperands.get(i);
+             FunctionExprent tmp = new FunctionExprent(FunctionExprent.FunctionType.STR_CONCAT, Arrays.asList(func, oper), bytecode);
+             tmp.setImplicitType(VarType.VARTYPE_STRING.equals(func.getExprType()) ? oper.getExprType() : func.getExprType());
++            tmp.setDeclaredTypes(i == 1 ? func.declaredType : null, oper.declaredType);
+             func = tmp;
+         }
+ 
+@@ -237,7 +240,7 @@
+ 
+     private static List<Exprent> extractParameters(RootStatement root, List<PooledConstant> bootstrapArguments, InvocationExprent expr) {
+         List<Exprent> parameters = expr.getLstParameters();
+-        castWidenedParameters(expr, parameters);
++        declareParameters(expr, parameters);
+         VarType[] declared = expr.getDescriptor().params;
+ 
+         for (int i = 0; i < parameters.size(); i++) {
+@@ -303,17 +306,84 @@
+         return new ArrayList<>(parameters);
+     }
+ 
+-    private static void castWidenedParameters(InvocationExprent expr, List<Exprent> parameters) {
++    private static void declareParameters(InvocationExprent expr, List<Exprent> parameters) {
+         VarType[] declared = expr.getDescriptor().params;
+         if (declared.length != parameters.size()) {
+             return;
+         }
+ 
+         for (int i = 0; i < parameters.size(); i++) {
+-            Exprent operand = parameters.get(i);
+-            if (!(operand instanceof ConstExprent) && widensWithoutInstruction(operand.getExprType(), declared[i])) {
+-                parameters.set(i, new FunctionExprent(FunctionExprent.FunctionType.CAST, Arrays.asList(operand, new ConstExprent(declared[i], null, null)), operand.bytecode));
+-            }
++            parameters.set(i, declared(parameters.get(i), declared[i]));
++        }
++    }
++
++    private static Exprent declared(Exprent operand, VarType type) {
++        operand.declaredType = type;
++        return operand;
++    }
++
++    public static boolean addDeclaredBounds(CheckTypesResult result, Exprent operand, VarType declared) {
++        if (declared != null && declared.arrayDim == 0 && (declared.typeFamily == TypeFamily.INTEGER || declared.typeFamily == TypeFamily.BOOLEAN)) {
++            result.addExprLowerBound(operand, VarType.findFamilyBottom(declared.typeFamily));
++            result.addExprUpperBound(operand, declared);
++            return true;
++        } else {
++            return false;
++        }
++    }
++
++    public static Exprent asDeclared(Exprent operand, VarType declared) {
++        if (declared == null) {
++            return operand;
++        }
++
++        if (declared.equals(VarType.VARTYPE_CHAR) || declared.equals(VarType.VARTYPE_BOOLEAN)) {
++            typeConstants(operand, declared);
++        }
++
++        if (operand instanceof FunctionExprent widened && widened.getSimpleCastType() != null && !widened.doesCast() && widened.getExprType().equals(declared)) {
++            widened.setNeedsCast(true);
++        }
++
++        if (!(operand instanceof ConstExprent) && (widensWithoutInstruction(operand.getExprType(), declared) || declared.equals(VarType.VARTYPE_INT) && narrowsToArm(operand) || declared.equals(VarType.VARTYPE_CHAR) && isPastChar(operand))) {
++            return new FunctionExprent(FunctionExprent.FunctionType.CAST, Arrays.asList(operand, new ConstExprent(declared, null, null)), operand.bytecode);
++        } else {
++            return operand;
++        }
++    }
++
++    private static boolean isPastChar(Exprent operand) {
++        if (operand instanceof ConstExprent) {
++            return false;
++        } else if (operand instanceof FunctionExprent function && function.getFuncType() == FunctionExprent.FunctionType.TERNARY) {
++            return isPastChar(function.getLstOperands().get(1)) || isPastChar(function.getLstOperands().get(2));
++        } else {
++            return operand.getExprType().typeFamily == TypeFamily.INTEGER && !operand.getExprType().equals(VarType.VARTYPE_CHAR);
++        }
++    }
++
++    private static boolean narrowsToArm(Exprent operand) {
++        if (operand instanceof FunctionExprent function && function.getFuncType() == FunctionExprent.FunctionType.TERNARY) {
++            Exprent whenTrue = function.getLstOperands().get(1);
++            Exprent whenFalse = function.getLstOperands().get(2);
++            return narrowBeside(whenTrue, whenFalse) || narrowBeside(whenFalse, whenTrue);
++        } else {
++            return false;
++        }
++    }
++
++    private static boolean narrowBeside(Exprent arm, Exprent constant) {
++        return constant instanceof ConstExprent && !(arm instanceof ConstExprent) && widensWithoutInstruction(arm.getExprType(), VarType.VARTYPE_INT);
++    }
++
++    private static void typeConstants(Exprent operand, VarType declared) {
++        if (operand instanceof ConstExprent constant) {
++            if (constant.getConstType().typeFamily == TypeFamily.INTEGER) {
++                constant.setConstType(declared);
++            }
++        } else if (operand instanceof FunctionExprent function && function.getFuncType() == FunctionExprent.FunctionType.TERNARY) {
++            typeConstants(function.getLstOperands().get(1), declared);
++            typeConstants(function.getLstOperands().get(2), declared);
+         }
+     }
+ 
+@@ -387,7 +457,7 @@
+                     case FLOAT:
+                     case INT:
+                     case LONG:
+-                        return iex.getLstParameters().get(0);
++                        return declared(iex.getLstParameters().get(0), param);
+                     case OBJECT:
+                         if (param.equals(VarType.VARTYPE_OBJECT)) {
+                             Exprent operand = iex.getLstParameters().get(0);
+--- a/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
++++ b/decompiler/modules/decompiler/SecondaryFunctionsHelper.java
+@@ -3834,6 +3834,7 @@
+                 Exprent rest = strConcatRemainder(rhsField, lhsField);
+                 if (rest != null) {
+                     assignment.setCondType(FunctionExprent.FunctionType.STR_CONCAT);
++                    assignment.setDeclaredRight(rest.declaredType);
+                     assignment.setRight(rest);
+                     return true;
+                 }
+@@ -3856,6 +3857,7 @@
+                 Exprent rest = strConcatRemainder(rhsElement, lhsElement);
+                 if (rest != null) {
+                     assignment.setCondType(FunctionExprent.FunctionType.STR_CONCAT);
++                    assignment.setDeclaredRight(rest.declaredType);
+                     assignment.setRight(rest);
+                     return true;
+                 }
+@@ -3866,6 +3868,7 @@
+                 Exprent rest = ConcatenationHelper.compoundRemainder(operands, rhsBuilder.bytecode);
+                 if (rest != null) {
+                     assignment.setCondType(FunctionExprent.FunctionType.STR_CONCAT);
++                    assignment.setDeclaredRight(rest.declaredType);
+                     assignment.setRight(rest);
+                     return true;
+                 }
+@@ -3880,6 +3883,7 @@
+         Exprent left = operands.get(0);
+         Exprent right = operands.get(1);
+         if (readsWrittenTarget(written, left)) {
++            right.declaredType = concat.getDeclaredType(1);
+             return right;
+         }
+ 
+@@ -3888,6 +3892,7 @@
+             if (rest != null && VarType.VARTYPE_STRING.equals(rest.getExprType())) {
+                 FunctionExprent merged = new FunctionExprent(FunctionExprent.FunctionType.STR_CONCAT, Arrays.asList(rest, right), inner.bytecode);
+                 merged.setImplicitType(right.getExprType());
++                merged.setDeclaredTypes(rest.declaredType, concat.getDeclaredType(1));
+                 return merged;
+             }
+         }
+--- a/decompiler/modules/decompiler/exps/AssertExprent.java
++++ b/decompiler/modules/decompiler/exps/AssertExprent.java
+@@ -1,6 +1,8 @@
+ package decompiler.modules.decompiler.exps;
+ 
++import decompiler.modules.decompiler.ConcatenationHelper;
+ import decompiler.modules.decompiler.vars.CheckTypesResult;
++import decompiler.struct.gen.VarType;
+ import decompiler.util.TextBuffer;
+ import java.util.ArrayList;
+ import java.util.BitSet;
+@@ -9,10 +11,16 @@
+ 
+ public class AssertExprent extends Exprent {
+     private final List<Exprent> parameters;
++    private final VarType declaredMessage;
+ 
+     public AssertExprent(List<Exprent> parameters) {
++        this(parameters, null);
++    }
++
++    public AssertExprent(List<Exprent> parameters, VarType declaredMessage) {
+         super(Exprent.Type.ASSERT);
+         this.parameters = parameters;
++        this.declaredMessage = declaredMessage;
+     }
+ 
+     @Override
+@@ -25,7 +33,7 @@
+ 
+     @Override
+     public Exprent copy() {
+-        return new AssertExprent(new ArrayList<>(this.parameters));
++        return new AssertExprent(new ArrayList<>(this.parameters), this.declaredMessage);
+     }
+ 
+     @Override
+@@ -41,6 +49,7 @@
+ 
+         if (this.parameters.size() > 1) {
+             buffer.append(" : ");
++            this.parameters.set(1, ConcatenationHelper.asDeclared(this.parameters.get(1), this.declaredMessage));
+             buffer.append(this.parameters.get(1).toJava(indent));
+         }
+ 
+@@ -58,7 +67,12 @@
+ 
+     @Override
+     public CheckTypesResult checkExprTypeBounds() {
+-        return super.checkExprTypeBounds();
++        CheckTypesResult result = new CheckTypesResult();
++        if (this.parameters.size() > 1) {
++            ConcatenationHelper.addDeclaredBounds(result, this.parameters.get(1), this.declaredMessage);
++        }
++
++        return result;
+     }
+ 
+     @Override
+--- a/decompiler/modules/decompiler/exps/AssignmentExprent.java
++++ b/decompiler/modules/decompiler/exps/AssignmentExprent.java
+@@ -4,6 +4,7 @@
+ import decompiler.main.DecompilerContext;
+ import decompiler.main.collectors.ImportCollector;
+ import decompiler.main.rels.MethodWrapper;
++import decompiler.modules.decompiler.ConcatenationHelper;
+ import decompiler.modules.decompiler.ExprProcessor;
+ import decompiler.modules.decompiler.sforms.SFormsConstructor;
+ import decompiler.modules.decompiler.sforms.VarMapHolder;
+@@ -38,6 +39,7 @@
+     private Exprent right;
+     private FunctionExprent.FunctionType condType = null;
+     private boolean emptySwitchSelector = false;
++    private VarType declaredRight = null;
+     private VarType foldedLeftType = null;
+ 
+     public AssignmentExprent(Exprent left, Exprent right, BitSet bytecodeOffsets) {
+@@ -88,6 +90,7 @@
+             result.addExprLowerBound(this.left, this.foldedLeftType);
+         }
+ 
++        ConcatenationHelper.addDeclaredBounds(result, this.right, this.declaredRight);
+         return result;
+     }
+ 
+@@ -103,6 +106,7 @@
+         AssignmentExprent copy = new AssignmentExprent(this.left.copy(), this.right.copy(), this.condType, this.bytecode);
+         copy.foldedLeftType = this.foldedLeftType;
+         copy.emptySwitchSelector = this.emptySwitchSelector;
++        copy.declaredRight = this.declaredRight;
+         return copy;
+     }
+ 
+@@ -2736,6 +2740,7 @@
+             }
+         } else {
+             buffer.append(" ").append(this.condType.operator).append("= ");
++            this.right = ConcatenationHelper.asDeclared(this.right, this.declaredRight);
+             this.right.getInferredExprType(leftType);
+             buffer.append(this.right.toJava(indent));
+         }
+@@ -2895,4 +2900,8 @@
+     public void setCondType(FunctionExprent.FunctionType condType) {
+         this.condType = condType;
+     }
++
++    public void setDeclaredRight(VarType declaredRight) {
++        this.declaredRight = declaredRight;
++    }
+ }
+--- a/decompiler/modules/decompiler/exps/Exprent.java
++++ b/decompiler/modules/decompiler/exps/Exprent.java
+@@ -40,6 +40,7 @@
+     public final int id;
+     public BitSet bytecode = null;
+     public boolean concatAsObject = false;
++    public VarType declaredType = null;
+ 
+     protected Exprent(Exprent.Type type) {
+         this.type = type;
+--- a/decompiler/modules/decompiler/exps/FunctionExprent.java
++++ b/decompiler/modules/decompiler/exps/FunctionExprent.java
+@@ -2,6 +2,7 @@
+ 
+ import decompiler.main.DecompilerContext;
+ import decompiler.main.plugins.PluginImplementationException;
++import decompiler.modules.decompiler.ConcatenationHelper;
+ import decompiler.modules.decompiler.ExprProcessor;
+ import decompiler.modules.decompiler.IfPatternMatchProcessor;
+ import decompiler.modules.decompiler.sforms.SFormsConstructor;
+@@ -36,6 +37,7 @@
+     private static final Set<FunctionExprent.FunctionType> ASSOCIATIVITY = new HashSet<>(Arrays.asList(FunctionExprent.FunctionType.BOOLEAN_AND, FunctionExprent.FunctionType.BOOLEAN_OR, FunctionExprent.FunctionType.STR_CONCAT));
+     private FunctionExprent.FunctionType funcType;
+     private VarType implicitType;
++    private VarType[] declaredTypes = null;
+     private final List<Exprent> lstOperands;
+     private boolean needsCast = true;
+     private boolean erasedArgument = false;
+@@ -471,11 +473,13 @@
+             }
+             case STR_CONCAT:
+                 VarType type = this.implicitType == null ? VarType.VARTYPE_STRING : this.implicitType;
+-                if (type1.typeFamily == type.typeFamily && (type.typeFamily != TypeFamily.OBJECT || type.equals(type1))) {
++                boolean bound1 = ConcatenationHelper.addDeclaredBounds(result, param1, this.getDeclaredType(0));
++                boolean bound2 = ConcatenationHelper.addDeclaredBounds(result, param2, this.getDeclaredType(1));
++                if (!bound1 && type1.typeFamily == type.typeFamily && (type.typeFamily != TypeFamily.OBJECT || type.equals(type1))) {
+                     result.addExprLowerBound(param1, type);
+                 }
+ 
+-                if (type2.typeFamily == type.typeFamily && (type.typeFamily != TypeFamily.OBJECT || type.equals(type2))) {
++                if (!bound2 && type2.typeFamily == type.typeFamily && (type.typeFamily != TypeFamily.OBJECT || type.equals(type2))) {
+                     result.addExprLowerBound(param2, type);
+                 }
+                 break;
+@@ -502,6 +506,7 @@
+ 
+         FunctionExprent func = new FunctionExprent(this.funcType, lst, this.bytecode);
+         func.setImplicitType(this.implicitType);
++        func.declaredTypes = this.declaredTypes;
+         return func;
+     }
+ 
+@@ -567,6 +572,12 @@
+             throw new PluginImplementationException();
+         }
+ 
++        if (this.declaredTypes != null) {
++            for (int i = 0; i < 2; i++) {
++                this.lstOperands.set(i, ConcatenationHelper.asDeclared(this.lstOperands.get(i), this.declaredTypes[i]));
++            }
++        }
++
+         TextBuffer buf = new TextBuffer();
+         buf.addBytecodeMapping(this.bytecode);
+         if (this.funcType.isArithmeticBinaryOperation()) {
+@@ -1009,6 +1020,14 @@
+         this.implicitType = implicitType;
+     }
+ 
++    public void setDeclaredTypes(VarType left, VarType right) {
++        this.declaredTypes = new VarType[]{left, right};
++    }
++
++    public VarType getDeclaredType(int operand) {
++        return this.declaredTypes == null ? null : this.declaredTypes[operand];
++    }
++
+     public boolean doesCast() {
+         return this.needsCast;
+     }
