@@ -1,60 +1,60 @@
 # Agenda
 
-Where the work stands (2026-12-22). This file is rewritten as things change. The history is in
+Where the work stands (2026-12-25). This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
 (the end of this file).
 
-## Now: the core plan
+## Now: the core plan is built, its final proofs wait for the user's word
 
-The user's goal (2026-12-22): **all the engineering done for the core plan** (doc/core/PLAN.md, CR0 to CR12 with CR4b and CR9b, K2 and K3):
-one representation expressive enough for every crop within bounded time and space, compiled by Arbace's own back end. Done means built,
-reviewed by a non-author, its findings fixed, and merged. Heavy tests come after it (the user, 2026-12-22).
+The user's goal of 2026-12-22, **all the engineering done for the core plan** (doc/core/PLAN.md, CR0 to CR12 with CR4b and CR9b, K2 and
+K3), is reached with the last C++ round (doc/JOURNAL.md, 2026-12-25): every slice built, read by someone other than its author, its
+findings fixed, and merged. What a program can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was measured
+at in [core/BOUNDS.md](core/BOUNDS.md). The whole corpora, the gate's build and `bin/gate` haven't run on it yet.
 
-The milestone before it is the tag `arbace-reaps-18-crops-v1` (2026-12-22; the journal at the tag). The after-tag merges landed on main
-on 2026-12-22 (task 892; the journal's entry): the gate and the harness, the core through CR12, C, Wasm, JS, AOT, repr/go and the rest.
+**Next, on the user's word alone** ("Wait for me", 2026-12-24): the final proofs, 123 jobs in four stages, about 36 hours of this host
+beside about 6 of the Mac (an upper bound, counted 2026-12-24):
 
-| step | engineering still open |
-|---|---|
-| CR3, the flat evaluator and compiler | the core's passes (built, reviewed); frame memory to slots, common subexpressions, leaves that may trap |
-| CR4b, C to Go | complex values and nested functions (built, reviewed); gcc's bits for both; the last refusals by name |
-| CR5, LLVM, C++ and Rust | natively through CR12 (built, in the CR12 merge) |
-| CR6, keys | c2j's store (built, off until the whole tree is proved); j2g's cache, the count first (DH3-D2, the user 2026-12-22) |
-| CR7, managed and control | the compiler: Scheme (built), OCaml, then Python and Haskell; one-shot captures compiled |
-| CR8, the boundary | managed worlds calling each other: Scheme, OCaml and C (built); JavaScript, then Python |
-| CR9, Clojure | builds from the core (the emitter equals c2j's forms, 1990 of 1991) |
-| CR9b, Java | classes made off interp (built); the compiled level, core to Go forms |
-| CR11 | Go's generics and smaller classes; Python's instructions left to pyi (built); Wasm and MLIR on the flat dialect |
-| CR12, the own native back end | its slices' merge; emission's speed; executables with threads, signals and arm64; a register allocator |
-| K2 and K3 | va_copy and rust-front's last checks; the first ten kernel files, then the boot path to its transcript |
+1. **Stage 1**: the cheap checks that are likeliest to fail, on stage 0.
+2. **Stage 2**: the program built from main's tree (the re-seed's fixpoint), and the essential gate on it. After it the new seed; its
+   release is asked first.
+3. **Stage 3**: the core over whole corpora. After it the user decides on a tag.
+4. **Stage 4**: the other crops, whole. Python's whole Lib/test and OCaml's opam libraries wait for the next weekly run (the user,
+   2026-12-24).
 
-Beside it, in this order:
+After them, as ruled: the hand-run checks enter the full, weekly and oracle tiers (the branch gate-steps-2-1224), each crop's own machine
+leaves the hot path crop by crop, from the records and speeds.
 
-1. **The second pass of merges**: the branches finished on and after 2026-12-22, each after its review.
-2. **The heavy proofs**, once, when the goal is met, at the head that holds every slice: `.tmp/keep/MERGE-PLAN-1218.md`'s owed list, then
-   the gate's plan.
-3. **The re-seed**: stage 0 printed again from main's tree (stage 0 is still c8aea390, printed at arbace-2026 a53c2f839), a new
-   seed asset and its pins, `bin/arbace-go --fixpoint` and `bin/seed --verify` on it; its release asked first.
-4. **The box's resolution** (BX1-BX10 (a), the user 2026-12-17; decision 92, "Remove them all"): golang/std and cmd for
+## The next goal: the kernel demo's other 516 files
+
+The user, 2026-12-25: the next goal, once the core plan's engineering is done. 23 of the minimal Linux 7.3.8's 539 C files are in Rust and
+boot to the transcript's end (2026-12-22; doc/core/K3-BRIEF.md, doc/KERNEL-DEMO-SURVEY.md). Proposed: a survey run of c2r over every file,
+its refusals counted by kind; cures by kind in the general translator; batches (lib, kernel, mm, fs, drivers, arch/x86), each booted; Rust's
+functions compared with C's; inline assembly, the 27 `.S` files and the wrapper's 30 C files last. To be decided: a second reference boot
+with a small init program that makes system calls.
+
+## After the proofs, in rough order
+
+1. **What the tag waits for or allows**: Go's compile-only full prints in gofmt's layout (after the tag); the oracle run that records
+   Haskell's 128 interfaces.
+2. **The box's resolution** (BX1-BX10 (a), the user 2026-12-17; decision 92, "Remove them all"): golang/std and cmd for
    `tamago/goroot/` and `tamago/cmd/`, goi's tamago configurations dropped, `arbace.store` for the store and spawn.
-5. **The gate's memory** (the user, 2026-12-15): defaults from the 56 GiB floor, a plan refused when over budget, resumable failed
-   clean runs. javac-tool's `:mem-gib` (its peak 37.9 GiB) and rv64i-goroot's 15 undeclared reads of arbace/repr/go.
-
-## After the core plan, in rough order
-
-1. **World code reflecting on a program's private member**: the JDK's rule (doc/classes/JAVA-CONFORMANCE-SURVEY.md).
-2. **j2g's refusal of a class absent from the world** (doc/DECISION-j2g-absent-class.md, decided 2026-12-12).
-3. **The nine modules on Arbace** and java.base's completion (doc/go/JAVA-BASE-SURVEY.md), in spare capacity.
-4. **RF14a phase 3** (Rust's front compiled).
-5. **The Ghidra demo** as capacity allows (its own repo, `/root/ghidra-demo`, Ghidra pinned and never edited).
+3. **The extensions the user put after the goal** (2026-12-24, 12-25): Java to Go made idiomatic, with Rust's ownership design; C's inline
+   assembly (a dozen shapes on amd64); sockets for C programs, off unless a run allows them; position-independent executables; units
+   shared in memory; java.xml.
+4. **World code reflecting on a program's private member**: the JDK's rule (doc/classes/JAVA-CONFORMANCE-SURVEY.md); **j2g's refusal of a
+   class absent from the world** (doc/DECISION-j2g-absent-class.md, decided 2026-12-12).
+5. **The nine modules on Arbace** and java.base's completion (doc/go/JAVA-BASE-SURVEY.md), in spare capacity; java.sql's rest and java.prefs
+   stay refused (the user, 2026-12-25).
+6. **The Ghidra demo** as capacity allows (its own repo, `/root/ghidra-demo`, Ghidra pinned and never edited).
 
 ## Left by JS11.4 for after the tag
 
 - **Engine:** an ArrayBuffer past 2^28 bytes (JSS102); a parser that recovers from several errors (JSS95); a waitForPromise loop inside a
   matcher (JSS96); regular expression literals recompiled in loops; `new URL`'s cost; the start-up's (about 0.57 s of CPU); the layer's
   frames in Error.stack.
-- **Bun's layer:** React elements in Bun.inspect (the user: after the tag, then port or rewrite); proxyInternals' hooks; a snapshot's counter
-  across tests of one name; /dev/null and /dev/full as character devices; path resolution by openat; a process limit per run; RSA-PSS
-  signing with an empty salt in constant time.
+- **Bun's layer:** React elements in Bun.inspect (the user: after the tag, then port or rewrite); proxyInternals' hooks; a snapshot's
+  counter across tests of one name; /dev/null and /dev/full as character devices; path resolution by openat; a process limit per run;
+  RSA-PSS signing with an empty salt in constant time.
 - **Speed:** the 175 rows past Bun's limit (125 only with what runs beside them, on one thread); a directory listing withFileTypes in time
   and memory; the start-up's 410 to 494 ms of a child (JSS107).
 - **Memory:** the resting heap (Go's live heap of 89 to 94 MB is the layer's lowered forms), the compiled program's own pages (JSS106).
@@ -69,19 +69,20 @@ Beside it, in this order:
 
 ## Decisions pending for the user
 
+- **The final proofs' start**, then the seed's release and the tag, as above.
 - **The parts of the nine modules that make no sense on Arbace**, as they are measured.
-
-Ruled on 2026-12-22 (the user): the journal's entries of that day.
+- Limits not ruled yet: the rows "not ruled" and "asked" of [core/LIMITS.md](core/LIMITS.md) (SVE and SME in arm64's assembler, a futex
+  between two processes on one mapping, C's shift past a type's width, and smaller ones).
 
 ## Standing rules
 
 These are the user's rules that still govern the work, beyond what CLAUDE.md states.
 
-- **Priorities**: the core plan and the kernel-demo (the user, 2026-12-22). The nine modules and java.base's completion fill spare
-  capacity. The Ghidra demo as capacity allows.
+- **Priorities**: the core plan's proofs, then the kernel demo (the user, 2026-12-22, 12-25). The nine modules and java.base's completion
+  fill spare capacity. The Ghidra demo as capacity allows.
 - **Gates.** No `bin/gate` without the user's word, but for the milestone gates the user decided. A consolidation gate never holds
-  main: pass or fail, main fast-forwards and the faults are fixed in the next cycle. Day merges go to next or to an integration
-  branch first.
+  main: pass or fail, main fast-forwards and the faults are fixed in the next cycle. Day merges go to an integration branch first,
+  compiled once there.
 - **The pre-flight** (F4-3 (a), the user, 2026-12-18): before any clean run, and after every merge of a line, run every essential
   step that needs no build: makefile, markers, claude-md, records-check, provenance, caches-table, reap, crops-score (`--judge
   --strict`), repr-java-closure, jrt-derive and arm64-host (about a minute).
@@ -99,10 +100,11 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **Runs by hand** go through a cgroup with a memory and a process limit (since 2026-12-14, after a sample started itself without end).
 - **Disk:** at least 40 GB free before a night; clean the disk when needed; never trim Go's cache while a build runs; before
   removing a worktree, grep the run scripts and caches for its absolute paths.
-- **Heavy lock:** N slots (4 on this host), each job capped by cgroup at 125% of its declaration.
-- **Branches:** work branches go to `mac`; GitHub's origin holds main.
-- **Agents:** up to 13 on this host (the user, 2026-12-22), 8 on the Mac.
-- **Heavy runs** after the core plan's goal (the user, 2026-12-22 09:37 UTC); then from 19:00 to 07:00 UTC.
+- **Heavy lock:** 6 slots on this host (the user, 2026-12-23), each job capped by cgroup at 125% of its declaration.
+- **Branches:** work branches go to `mac`; GitHub's origin holds main. A branch is merged as soon as its reading closes, and its worktree
+  and branch go then (the user, 2026-12-22).
+- **Agents:** up to 18 on this host, the five above 13 for reading and light tasks alone (the user, 2026-12-23), 8 on the Mac.
+- **Heavy runs** after the core plan's goal and on the user's word (2026-12-22, 12-24); then from 19:00 to 07:00 UTC.
 - **The Mac:** reviews, its crop lines and the core's engineering. The host writes the journal, the agenda and tags.
 - **/root/alliin and /root/jdk26slim** are the user's to retire: nothing here touches them.
 
