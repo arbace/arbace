@@ -5069,6 +5069,11 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   parameter that must outlive one is E0310, E0309 or E0311, and before edition 2024 a lifetime that an opaque type hides and its bounds do not name is
   E0700. A signature that holds what is not known is not asked. A closure's own body is not asked.
   The bounds that std's types write (`Ref<'b, T: 'b>`) are a table, `nll/std-bounds`, since std's interface does not tell them; nll-check holds it to the pinned rust-src.
+  *Trait objects and `fn` pointers* (rust-regions-3-1224): two objects of one trait have the same arguments and associated types (invariant), an object says them where
+  its own trait is asked, and the impl by which a type becomes an object says them too; of two `fn` pointers the parameters outlive the other way, and a function
+  made a pointer or given as an argument says its signature. What an iterator gives (`impl Iterator<Item = &'a str>`, `v.iter().map(String::as_str)`) has the
+  lifetimes that the opaque type's bound, or the clause of the impl that alone gives the parameter, says. A binder's own regions are nobody's: they are opened afresh where the value is used, and ask nothing
+  where one is wanted. A written `for<'x>` of a pointer loses its mark in typeck's erasure, so a crate that writes one has none of its pointers' lifetimes asked.
   What an impl's associated type asks (`type O = &'a X`: `X: 'a`) must come from the impl's clauses, its own, or what its header's types imply: E0309, E0310,
   E0491, E0478 (`nll/unpromised`, `dup/assoc-outlives.rs`); a header or a value with a projection is not asked.
   *The lifetimes' names* (rust-lifetime-names-1224, no region): one not declared or not to be named there (E0261, E0262, E0401, E0496, E0637, E0770), a binder's
@@ -5079,10 +5084,9 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   a turbofish, a cast; the same file: 9 functions, all taken); a projection that must outlive a lifetime (`T::O: 'static`; 2),
   or that holds a local's lifetime within what an `impl` type hides (`T::O` returned, `T: Tr<'x>`), and
   what a `for<'a>` over one asks (`F: for<'a> FnMut(L::It<'a>)`, whose `where Self: 'a` makes `L` outlive 'static: E0716);
-  the lifetimes in a `fn` pointer's type (2) and in a trait object's arguments (`dyn Ga<'a>` taken for `dyn Ga<'static>`; 7);
-  what only a bound says: an iterator's item by an opaque type's, or by a function that is an argument (`pipe(&v).next()`, pipe's result an
-  `impl Iterator<Item = &'a str>`, or `v.iter().map(String::as_str).next()`, returned as `Option<&'static str>`: E0515), the result of a type parameter's
-  own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 4). A coroutine's too. A program that
+  an object made one of its trait's supertrait, whose arguments are not followed (1); a `fn` pointer whose own `for<'x>` must hold, or gives a loan back (3);
+  the result of a type parameter's own clause (`K: for<'x> Fn(&'x u8) -> &'x u8`; 1); that of a function given to a library's, whose signature lends
+  (`.map(first)`; 1). A coroutine's too. A lifetime left out in a trait object among the parameters is not counted for the result's (E0106; 2). A program that
   breaks only these has the meaning its text says, but may read freed memory; *a body's types* (E0106 of `let f: fn(&u8, &u8) -> &u8;`: the
   items' lifetime checks read signatures alone, rust-lifetime-names-1224); *inference* (E0282, E0283, E0790: a type nothing tells, `T: Tr<'b> + for<'a> Tr<'a>` beside
   `T: Tr<'static>`'s E0283 too; E0275); *imports* (E0364, E0365, E0432, and E0603 of a `use`); *constants*

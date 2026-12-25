@@ -28,7 +28,7 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 
 | limit | who meets it | see |
 |---|---|---|
-| Rust programs that rustc refuses are taken: no lifetime check, no "type annotations needed" | Rust | §4 |
+| Some Rust programs that rustc refuses are taken: lifetimes in closures and in types written inside a body, no "type annotations needed" | Rust | §4 |
 | Some OCaml programs that ocamlc refuses are taken, most of them where it asks for an annotation | OCaml | §9 |
 | A destructor runs before an uncaught exception ends the program | C++ | §3 |
 | Ten kinds of requirement answer yes or no wrongly | C++ | §3 |
@@ -147,7 +147,7 @@ The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and 
 
 | limit | what happens | SPEC | held by | ruled |
 |---|---|---|---|---|
-| lifetimes and borrows across regions: E0499, E0502, E0505, E0506, E0515, E0597 and ten more | **unchecked**: runs, and may read freed memory. A right program is not affected | §15.5 | test/rust/front/dup/refused-class.rs (what is refused) | asked |
+| lifetimes: a loan that only a closure's result keeps, or that a closure's body asks; a lifetime written inside a body (`let y: &'static i32 = x`); a projection that must outlive one; a `fn` pointer's own `for<'x>`; a coroutine's | **unchecked**: runs, and may read freed memory. A right program is not affected. The rest of rustc's lifetime errors are refused (E0499, E0502, E0505, E0506, E0515, E0597 and more) | §15.5 | test/rust/front/dup/taken-loans.rs (what is taken), regions-refused-1.rs to -5 (what is refused) | asked |
 | types nothing tells (E0282, E0283), some imports, unused constants, the lints that deny | **unchecked**: taken | §15.5 | the same | asked |
 | a panic out of an `extern "C"` function | the drops run, then 134, as rustc's program at opt-level 3; unoptimized, rustc's drops nothing in some callers (other) | pilot §34.8 | class `uncaught-cleanups` | asked |
 | inline assembly, SIMD intrinsics, `f16` and `f128`, C-variadic definitions | refused by name | doc/rust/EVAL.md | test/rust/divergences-lower.edn | batch 12-22 |
