@@ -136,6 +136,9 @@
     (.ClearInterrupt (.-Sys (.-K c)) (.-task c)))
 
   (defer (^{:go/end 142} (fn []
+        ;; rt_sigsuspend's mask back when no handler's frame took it (a64i-signals-1225)
+        (when (.-suspended c)
+          (set! (values (.-SigMask c) (.-suspended c)) (values (.-suspMask c) false)))
             ;; an interrupted call whose signals were all ignored, or ended the process: restarted, as Linux restarts it
         (when (and (.-restart c) (not (.-Done c)))
           (.restartCall c (.-restartX0 c))))))
@@ -167,10 +170,12 @@
 
 ^{:go/end 280} (go/method deliver "deliver builds the signal's frame and starts its handler (Linux's setup_rt_frame and setup_return on arm64); a frame that\ncannot be written ends the process with SIGSEGV (Linux's force_sigsegv).\n" [^{:tag (* CPU)} c ^int sig ^sigInfo info ^uint64 addr ^uint64 fa ^uint64 esr ^uint64 btype]
   (let [act (.handler c sig)
-      ^{:line 170} flags (aget act 1)]
+      ^{:line 170} flags (aget act 1)
+      at (.-PC c)]
     ;; RV7 (review 612 F2): the system call the signal interrupted, restarted after the handler (SA_RESTART) or -EINTR
     (when (.-restart c)
-      (if (!= (bit-and flags saRestart) 0)
+      (set! at - 4) ; the svc's own address, where Linux's arm64 do_signal stops for the signal before the restart's end (a64i-signals-1225)
+      (if (and (!= (bit-and flags saRestart) 0) (not (.-nohand c)))
         (.restartCall c (.-restartX0 c)) (do
 
           (set! (.-restart c) false)
@@ -208,7 +213,7 @@
         (w (+ ucOff 16) 8 (.-AltSP c)) ; uc_stack: ss_sp, ss_flags (the flags sigaltstack was given), ss_size
         (w (+ ucOff 24) 4 (.-AltFlags c))
         (w (+ ucOff 32) 8 (.-AltSize c))
-        (w (+ ucOff 40) 8 (.-SigMask c))
+        (w (+ ucOff 40) 8 (.frameMask c))
         (w mcOff 8 fa)
         (for [i 0] (< i 31) (inc! i)
           (w (+ mcOff 8 (conv uint64 (* 8 i))) 8 (aget (.-X c) i)))
@@ -251,7 +256,7 @@
             (when strace
               (fmt/Fprintf os/Stderr "a64i: [%d] signal %d delivered at %#x to %#x (frame %#x)\n" (.tid c) sig (.-PC c) (aget act 0) frame))
 
-            (set! (.-Delivered c) (append (.-Delivered c) (lit Delivery sig (.-PC c) frame esrAt)))))
+            (set! (.-Delivered c) (append (.-Delivered c) (lit Delivery sig at frame esrAt)))))
 
         (aset (.-X c) 0 (conv uint64 sig))
         (when (!= (bit-and flags saSiginfo) 0)

@@ -78,6 +78,10 @@ All but the depth are **unchecked** or **other**: no message will tell you.
 | ci, evaluator, image | `open` with the access mode 3 (ioctl only) | stops with EINVAL, where Linux opens | c/SPEC §12.1 | none | built |
 | ci, evaluator, image | `mremap`'s `MREMAP_FIXED` and `MREMAP_DONTUNMAP`; `arch_prctl`'s `ARCH_SET_GS` and `ARCH_GET_GS` | stops with EINVAL | c/SPEC §12.1 | none | built |
 | ci, evaluator, image | `F_SETOWN` | other: the owner is kept for `F_GETOWN`, any number taken (Linux: ESRCH for no such process); no `SIGIO` is sent | c/SPEC §12.1 | test/c/run/calls-more.c | built |
+| ci, evaluator, image | `statx` | stops with ENOSYS; musl and Go fall back to `fstatat` | c/SPEC §12.1 | none | built |
+| a64i, rv64i | `close_range` and `copy_file_range` (crt's on ci) | stop with ENOSYS: the machines' own descriptors (epoll, eventfd) would outlive `close_range`; Go's `io.Copy` falls back to read and write | doc/asm/ARM64-SURVEY.md | none | built |
+| a64i, rv64i | `rt_sigqueueinfo` and `rt_tgsigqueueinfo` (crt's on ci); on rv64i `rt_sigsuspend` and `rt_sigtimedwait` too | stop with ENOSYS: the machines hold their own signals | doc/asm/ARM64-SURVEY.md | none | built |
+| a64i | a wait for a signal (`rt_sigsuspend`, `rt_sigtimedwait` with no timeout) nothing can end: one thread, no timer, no child, no host signal watched | other: the program ends, 134 with crt's words, where Linux waits for a signal from outside | doc/asm/ARM64-SURVEY.md | none | built |
 | executable | `pthread_cancel`; an atomic object of a size libatomic serves; a thread-local aligned past a page, with threads | refused by name | pilot §29.2, §31 | test/core/exe/cancel.c | batch 12-22 |
 | executable | decimal floating point | refused: "a decimal type's (crt's)" | pilot §29.3 | none | batch 12-22 |
 | evaluator, executable | flags and signs of NaN at the corners (a signaling NaN compared or copied, 0/0 on arm64) | other, one line each beside gcc's | §12.4 | test/core/exe/limits.c, `limits.gcc` | built |
