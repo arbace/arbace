@@ -1081,7 +1081,7 @@
            ;; a qualified conversion-function-id's conversion-type-id is looked up in the qualifier's class first
            ;; ([basic.lookup.unqual]/5, [class.conv.fct]; G5c: libsupc++'s `exception_ptr::operator __safe_bool()`)
            (let [part (if (and qe (:scope qe) (:class qe)) (in-scope p (sc/new-scope :lookup (scope p) qe) (operator-part p mode)) (operator-part p mode))
-                 part (if (and (:op part) (is? p "<") (angle-close p (ix p)) (or tkw (= mode :parse)))
+                 part (if (and (or (:op part) (:lit part)) (is? p "<") (angle-close p (ix p)) (or tkw (= mode :parse))) ; (cpp-right-1225: `operator""_r<"ab">()` too)
                         (if (= mode :parse) (let [ab (ix p) as (parse-template-args p)] (assoc part :args as :ab ab :ae (last-ix p))) part)
                         part)]
              {:g g :parts (conj parts part) :b b :e (last-ix p) :ent (when first? nil) :q qe})
@@ -2651,8 +2651,14 @@
                 (when (and (> (count sfxs) 1) (not (skim? p)) (main-tok? p b))
                   (soft-diag! p b (str "inconsistent user-defined literal suffixes '" (first sfxs) "' and '" (second sfxs) "' in string literal"))))
             plain (mapv #(str/replace % #"([\"])[A-Za-z_\x80-\xff][A-Za-z0-9_\x80-\xff]*$" "$1") ss)
-            [v ty n] (try (lit/string-literal plain (.-year p)) (catch Exception _ nil))]
-        (node p "UserDefinedLiteral" b e (if v {:_udl {:k :str :suffix sfx :value v :ty ty :n n}} {})))
+            [v ty n] (try (lit/string-literal plain (.-year p)) (catch Exception _ nil))
+            ;; (cpp-right-1225: kept as a written template argument is, for `template <Fixed S> operator""_f()`, [lex.ext]/5)
+            text (str/join " " plain)
+            _ (when (and v *full-headers* (not (skim? p)))
+                (when-let [f (try (first (ct/template-args (vec (ct/tokens (str text " >"))) 0)) (catch arbace.lang.ExceptionInfo _ nil))]
+                  (when (= 1 (count f))
+                    (dt-put! p (str "ntt:" (pr-str (first f))) (node p "StringLiteral" b e {:value v :type {:qualType (str "const " ty "[" n "]")} :valueCategory "lvalue"})))))]
+        (node p "UserDefinedLiteral" b e (if v {:_udl {:k :str :suffix sfx :value v :ty ty :n n :text text}} {})))
       (let [[v ty n] (lit/string-literal ss (.-year p))]
         (node p "StringLiteral" b e {:value v :type {:qualType (str "const " ty "[" n "]")} :valueCategory "lvalue"})))))
 

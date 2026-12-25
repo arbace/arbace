@@ -37270,6 +37270,20 @@ weak_odr as clang++ writes it: a function template through its namespace, operat
 operator templates, members by their qualifiers, and static members and variable templates that are inline, constexpr or const. Of an explicit
 specialization it does nothing. One that matches no template is refused by name in the program's own text (silent/explicit-inst-no-*).
 
+**A defaulted comparison over an array member** (cpp-right-1225; silent/defaulted-equality-arrays, `defaulted-spaceship-arrays.cpp`) compares the elements
+in order, arrays of arrays and of classes too, [class.compare.default]/6: a loop for each array. Before, the arrays were compared as pointers, silently. It is defined as
+deleted where a subobject has no usable comparison (none, deleted or not accessible), or for a reference or variant member, and a requirement that asks
+for it is not satisfied (silent/comparison-deleted, `defaulted-comparison-deleted.cpp`). A declared comparison category compares a subobject without a
+<=> by its == and < ([class.spaceship]/1, `spaceship-from-less.cpp`).
+
+**The temporaries of a range-based for's initializer** (cpp-right-1225; silent/range-for-temporaries, -2) live to the loop's end from C++23 on (P2718R0), all but
+a by-value parameter's object, as clang++ has it (g++ 15.2 keeps that one too); before C++23 only the bound one does (silent/range-for-temporaries-20).
+
+**A string literal operator template** (cpp-right-1225; silent/udl-string-template): `"abc"_f` is `operator""_f<"abc">()` when a template of that name has one
+non-type parameter that the literal is an argument for, before an operator of (str, len), [lex.ext]/5 and clang++ (g++ 15.2 calls the latter).
+
+**The name of an internal entity** has its `L` in every namespace, and none before an operator's (cpp-right-1225; silent/internal-names).
+
 **A function's static of a class with a destructor** (silent/static-local-dtor) keeps its guard however it is initialized: the guard registers
 the destructor.
 

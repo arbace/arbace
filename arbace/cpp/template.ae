@@ -2721,6 +2721,12 @@
       (when (every? #(instance? arbace.lang.ExceptionInfo %) rs)
         (throw (first rs))))))
 
+(defn udl-str-template?
+  "cpp-right-1225: whether the literal operator template `tid` takes a string literal as its argument: one non-type parameter, no pack."
+  [tid]
+  (let [t (tmpl tid) ps (:params t)]
+    (and t (= :fn (:tk t)) (= 1 (count ps)) (= :value (:kind (first ps))) (not (:pack (first ps))))))
+
 (defn- cx-class-object-arg
   "cpp-sema-inst (5), the checker: C++20's non-type template parameter of class type ([temp.param]/6's structural type): the
   argument a template parameter object, a static object of type const T ([temp.param]/8) copy-initialized from it
@@ -6625,7 +6631,7 @@
       :fn (let [k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor "CXXConversionDecl" (if (sema/checking?) :method :conv) :method)
                 qt (get-in n [:type :qualType])
                 ty (sema/resolve-type s qt)
-                cq (boolean (re-find #"\)\s*const(\s|$|&)" qt))
+                cq (boolean (#'sema/method-const? (str qt)))
                 ;; (cpp-this-param-1224, the code generator: a conversion function's explicit object parameter stands for its qualifiers)
                 xo? (and (not (sema/checking?)) (= :conv k) (:isExplicitObjectParameter (first (filter #(= "ParmVarDecl" (:kind %)) (kids n)))))
                 fids (keep (fn [id] (let [f (sema/fnd id)]
@@ -7902,7 +7908,8 @@
                        (when (= :placeholder (:codegen/refused (ex-data e))) (h e pattern)))))))
           (upd-var! vid assoc :tinst {:tid (:id t) :args args :name (:name t)} :linkonce true :defined false :pending-def true
                     ;; (cpp-closure-names-1224: `template <class T> static T c = ...;` is each file's own, [basic.link]/3.1: it had been weak, one over files)
-                    :internal (boolean (or (:internal ps) (and (not (sema/checking?)) (not (:cls ps)) (= "static" (:storageClass pattern))))) :internal-l false)
+                    :internal (boolean (or (:internal ps) (and (not (sema/checking?)) (not (:cls ps)) (= "static" (:storageClass pattern))))) :internal-l false
+                    :static-l (boolean (and (not (:internal ps)) (not (:cls ps)) (= "static" (:storageClass pattern))))) ; (its name's L, cpp-right-1225)
           (when undef (upd-var! vid #(-> % (assoc :extern true :other-unit true) (dissoc :pending-def))))
           (upd-tmpl! (:id t) assoc-in [:insts args] vid)
           ;; (cpp-sema-inst (5), the checker: [dcl.spec.auto.general]/11 with [temp.inst]/7, a variable template's specialization
@@ -8325,7 +8332,7 @@
       (let [k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor :method)
             q (get-in n [:type :qualType])
             ty (sema/resolve-type (:scope c) q)
-            cq (boolean (or (re-find #"\)\s*const(\s|$|&)" q)
+            cq (boolean (or (#'sema/method-const? (str q))
                             ;; (cpp-sweep, the checker: C++11's constexpr non-static member function const, sema's declare-fn)
                             (and (sema/checking?) (= k :method) (= 11 (long sema/*cxx-year*)) (:constexpr n) (not (:_consteval n))
                                  (not= "static" (:storageClass n)))))
@@ -8838,7 +8845,7 @@
                                                  (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps ft)))
                                                  ;; (and its cv-qualifier: c++17/string-inst.cc's `template char*
                                                  ;; basic_string<char>::data() noexcept;`, not data() const)
-                                                 (or ctor? (= (boolean (:cq g)) (boolean (re-find #"\)\s*const\b[^()]*$" (str fts)))))
+                                                 (or ctor? (= (boolean (:cq g)) (boolean (#'sema/method-const? (str fts)))))
                                                  ;; (cpp-explicit-inst-1224: and its ref-qualifier, `f() &` beside `f() &&`)
                                                  (or ctor? (sema/checking?) (= (:refq g) (sema/method-refq (str fts)))))))
                                  (concat (:ctors qc) (:methods qc))))))
