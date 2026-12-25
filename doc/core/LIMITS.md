@@ -236,6 +236,7 @@ Both roads (LLVM direct and composed) and the front end; the C limits hold too.
 | an implicit `operator=` that may throw over a virtual one declared noexcept | **unchecked**: taken; both compilers refuse it ([except.spec]/8) | §51 | none | built |
 | `const int &r = j;` of a `struct J { operator E(); operator int &&() const; }`, E an enumeration | **unchecked**: the `operator int &&` is called; g++ and clang++ call `operator E` for a non-const j | §51 | none | cpp-assign-value-1225 |
 | `X &operator=(X) = default;` | **unchecked**: the checker takes it; both compilers refuse it ([dcl.fct.def.default]/2) | §51 | none | cpp-assign-value-1225 |
+| `__is_nothrow_assignable(H &, const H &)` of a class H that holds or derives from an `Nt` with `Nt(const Nt &); Nt &operator=(Nt) noexcept;` | **unchecked** in a trait: 0, the copy of the argument counted; 1 for both compilers, which ask the operator alone | §51 | none | cpp-assign-value-1225 |
 | where g++ and clang++ differ | g++'s answer, but for five named requirements where the text decides | §51 | test/cpp samples | built |
 
 The rest: test/cpp/divergences*.edn (52 classes), most of them the reader's and the printer's.
