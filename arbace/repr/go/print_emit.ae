@@ -37,7 +37,11 @@
    :mark (volatile! 0)        ; the last line a form was recorded to begin on (mode :lines)
    :min-line (volatile! 1)    ; the lowest line set-line! set (start-at!'s chunks)
    :lines? (boolean (:lines? opts))
-   :directives? (:line-directives? opts true)})
+   :directives? (:line-directives? opts true)
+   ;; go-print-lines-1225: mode :lines, the forms file's ; comments {line text} (arbace.repr.go.print/file-comments), each
+   ;; written once as a // comment when its line ends (nl): at the end of the line's code, or alone on a blank line
+   :comments (when (:lines? opts) (not-empty (:comments opts)))
+   :said (volatile! #{})})
 
 (definline lines? [] `(:lines? *p*))
 (definline full? [] `(:full *p*))
@@ -184,6 +188,24 @@
     (when (= \u000B @(:ws *p*)) (.append ^StringBuilder (:sb *p*) (char 11)))
     (vreset! (:ws *p*) (char 11)))))
 
+(defn- say-comment!
+  "go-print-lines-1225: before the line being ended, its comment of the forms file (:comments), once: after the line's code, or
+  alone at the line's indentation when the line is blank; not when the line already ends with it (a doc comment the forms
+  hold, which the converter's header also keeps as a comment)."
+  [p]
+  (when-let [cs (:comments p)]
+    (let [l @(:line p)]
+      (when-let [^String c (get cs l)]
+        (when-not (contains? @(:said p) l)
+          (vswap! (:said p) conj l)
+          (let [^StringBuilder sb (:sb p)
+                c (text/escape c)
+                cur (.substring sb (inc (.lastIndexOf sb "\n")))]
+            (cond
+              (str/ends-with? (str/trimr cur) c) nil
+              @(:bol p) (do (start-line!) (.append sb c))
+              :else (do (.append sb " ") (.append sb c)))))))))
+
 (defn nl
   "Ends the line; the next line is indented by indent. form-feed? ends the alignment
   sections too."
@@ -193,11 +215,22 @@
      (vreset! (:ws *p*) nil)
    (let [p *p* ^StringBuilder sb (:sb p)]
      (vreset! (:ws p) nil)
+     (say-comment! p)
      (.append sb (if form-feed? (char 12) (char 10)))
      (vswap! (:line p) inc)
      (vreset! (:bol p) true)
      (vreset! (:indent p) indent)
      nil))))
+
+(defn say-rest!
+  "go-print-lines-1225: at the file's end (the cursor at the start of a line), the lines up to the last comment not yet written,
+  each comment on its line."
+  []
+  (let [p *p*]
+    (when-let [cs (:comments p)]
+      (when (some (fn [[l _]] (and (>= (long l) (line)) (not (contains? @(:said p) l)))) cs)
+        (let [mx (long (apply max (keys cs)))]
+          (while (<= (line) mx) (nl 0)))))))
 
 (definline cur-indent [] `@(:cur-indent *p*))
 
@@ -266,7 +299,7 @@
     {:text (.toString ^StringBuilder (:sb p))
      :line @(:line p) :bol @(:bol p) :indent @(:indent p) :cur-indent @(:cur-indent p)
      :last @(:last p) :semi @(:semi p) :ws @(:ws p) :opens @(:opens p) :mark @(:mark p)
-     :min-line @(:min-line p)}))
+     :min-line @(:min-line p) :said @(:said p)}))
 
 (defn join!
   "Appends the chunk c (chunk-state), printed from line l (start-at!), to *p* when *p*'s state
@@ -287,6 +320,7 @@
           (vreset! (:opens p) (:opens c))
           (vswap! (:mark p) max (long (:mark c)))
           (vswap! (:min-line p) min (long (:min-line c)))
+          (vswap! (:said p) into (:said c))
           true)
       false)))
 
@@ -318,6 +352,20 @@
             *next* nil]
     (f)
     (.toString ^StringBuilder (:sb *p*))))
+
+(defn dry-run
+  "f's value, f run in a copy of *p* whose text is thrown away: the lines a construct takes as it would be printed here
+  (go-print-lines-1225: go/printer's indentList reads the lines of a return's results before it prints them)."
+  [f]
+  (let [p *p*
+        ^StringBuilder sb (:sb p)
+        cp (fn [k] (volatile! @(get p k)))]
+    (binding [*p* (assoc p
+                         :sb (StringBuilder. (.substring sb (inc (.lastIndexOf sb "\n"))))
+                         :line (cp :line) :bol (cp :bol) :indent (cp :indent) :cur-indent (cp :cur-indent)
+                         :last (cp :last) :semi (cp :semi) :ws (cp :ws) :opens (cp :opens) :mark (cp :mark)
+                         :min-line (cp :min-line) :comments nil :said (volatile! #{}))]
+      (f))))
 
 (defn break-to!
   "Inside an expression, before a form recorded at line t (or :break, a new line): line
@@ -371,7 +419,8 @@
     (full?) false
     (and (lines?) (integer? end))
     (cond
-      (> (long end) (line)) (do (while (< (line) (long end)) (nl indent)) true)
+      ;; the lines before the bracket's are inside the construct: indented one more (a comment of --comments on them)
+      (> (long end) (line)) (do (while (< (line) (long end)) (nl (if (< (inc (line)) (long end)) (inc (long indent)) indent))) true)
       (= (long end) (line)) false
       :else (do (when (:directives? *p*) (line-directive-inline end)) false))
     (lines?) (if (and (or multiline? always?) (room? 1)) (do (nl indent) true) false)
