@@ -177,9 +177,11 @@ gib() { awk -v k="${1:-0}" 'BEGIN {printf "%.1f GiB", k / 1048576}'; }
 
 # GT1: the memory sampler, every 5 s: the host's MemAvailable, the gate's processes' RSS and each
 # running step's (its process tree's, from its NAME.pid), in KiB, to mem.tsv (TIME WHAT KIB)
+# (gate-leaks-1225: it ends by itself when the gate is gone or its logs are: a gate killed with no EXIT trap, or one whose
+# checkout was removed under it, left a sampler running for ever)
 sampler() {
   local t steps f
-  while :; do
+  while kill -0 "$$" 2>/dev/null && [ -d "$logs" ]; do
     t=$(date +%s) steps=
     for f in "$logs"/*.pid; do [ -f "$f" ] && steps="$steps $(basename "$f" .pid):$(cat "$f" 2>"$logs/sampler.err")"; done
     # (through cat: busybox awk stops at a file it cannot open, and a process may end between the glob and its read,
@@ -739,7 +741,7 @@ run_chain() {  # run_chain PHASE CHAIN: its steps one after the other (after its
   q=($(chain_steps "$1" "$2"))
   [ ${#q[@]} -gt 0 ] || return 0
   if [ "${after[${q[0]}]}" != - ]; then
-    while [ ! -f "$logs/${after[${q[0]}]}.done" ]; do sleep 5; done
+    while [ ! -f "$logs/${after[${q[0]}]}.done" ]; do { [ -d "$logs" ] && kill -0 "$$" 2>/dev/null; } || return 1; sleep 5; done
   fi
   run_queue "$1.$2" "${q[@]}"
 }
@@ -787,6 +789,7 @@ need_wait() {
   echo "   $n waits for $x (runner $r)" >> "$logs/runners/waits.log"
   local why=
   while [ ! -f "$logs/$x.done" ]; do
+    [ -d "$logs" ] || { why="never run: the run's logs ($logs) are gone"; break; }
     if [ -f "$logs/runners/$r.end" ]; then
       [ -f "$logs/$x.done" ] || why="never run: its chain ($r) ended without it"; break
     fi
