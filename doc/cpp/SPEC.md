@@ -1123,13 +1123,18 @@ a private or protected member or destructor, an explicit constructor in copy-ini
 not hold, an overrider's other return type, a const or reference member left without an initializer, functions that differ in their return
 type alone, a default argument given twice, a static assertion that fails.
 
-The list is short because the checker also refuses right programs. Of 139 samples without a header it refuses 37, of 211 with headers 21
-(2026-12-24, main `feb96a3116`); most of the causes are judgements the code generator has and the checker does not get. So a diagnosis enters the
-list only when it was wrong for none of the right programs measured; the others, "cannot convert", "call is ambiguous", an abstract
-class's object, a private base among them, remain `bin/repr-cpp check`'s alone, and a program wrong in that way alone may still be built.
-The check is on by default, for every verb that generates: programs, the corpora and the runtime's own units (the user, 2026-12-24). A
-false refusal is therefore a build that fails, and the list's bar is none over the right programs measured. It costs 18 % of the time to
-generate a program (14 samples: 60.7 s with it, 51.2 s without, the same code byte for byte); the file is read once for both.
+The list is short because the checker had also refused right programs. A diagnosis enters it only when it was wrong for none of the right
+programs measured; the others, "cannot convert", "call is ambiguous", an abstract class's object, a private base among them, remain
+`bin/repr-cpp check`'s alone, and a program wrong in that way alone may still be built. That whole check refuses 8 of the 136 oldest samples
+without a header (37 of 139 on main `feb96a3116`); the build's list refused none of 214 without a header and of 421 with
+headers or a silent row, once the three it had were cured (2026-12-25).
+A build runs the semantic analysis and the two tree checks its list needs, not the 130 others. The check is on by default, for every verb
+that generates: programs, the corpora and the runtime's own units (the user, 2026-12-24). A false refusal is therefore a build that fails.
+It is a second semantic analysis: 31 % more processor time over four programs with large headers, the sources interpreted on stage 0
+(15algorithm 331 s to 472 s, 17memory 637 to 694, 21map 537 to 751, hdr-functional 230 to 354), the same code byte for byte; the file is read
+once for both. That was before a build stopped asking for the undeclared and the ambiguous names, which it refuses no program for
+(`sema/*cx-lookup-diags*`), and before the covariant check left the headers alone where the main file derives from no class; 15algorithm
+then took 368 s without and 483 s with it (42 % more had become 31 %), the host busier.
 `CPP_GEN_CHECK=0` (`bin/cppi codegen --no-check`) leaves the checker out; the output then says `NOT CHECKED` for each file. Held by
 `test/cpp/selftest/road-check.sh`. A program the reader refuses, or whose error lies in another file than its own, is not refused here.
 
