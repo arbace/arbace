@@ -10401,6 +10401,23 @@
     (mapcat (fn [b] (map (fn [[p pub]] [(into [[:b (:cls b)]] p) (and pub (= :public (:access b)))]) (ce-base-paths (:cls b) to)))
             (:bases (abi/cls from)))))
 
+(defn- public-paths
+  "cpp-owed-3-1225: every public way from the class `from` to its base `to`: the offset, or nil past a virtual base."
+  [from to]
+  (if (= from to)
+    [0]
+    (mapcat (fn [i b] (when (= :public (:access b))
+                        (map (fn [off] (when (and off (not (:virtual b))) (+ (long (nth (:bases (abi/layout from)) i)) (long off)))) (public-paths (:cls b) to))))
+            (range) (:bases (abi/cls from)))))
+
+(defn- dyncast-hint
+  "__dynamic_cast's src2dst_offset for a cast from `sc` to `dc` (the Itanium C++ ABI, 2.9.7): the offset of `sc`, a public base of `dc` once
+  and never virtual; -1 no hint, a virtual base on a public way; -2 no public base; -3 one more than once. A private base's offset had
+  been given: the runtime takes it for a public one's and answers the pointer (cpp-owed-3-1225, a58e's reading of cpp-owed-2)."
+  [dc sc]
+  (let [ps (public-paths dc sc)]
+    (cond (empty? ps) -2 (some nil? ps) -1 (next ps) -3 :else (first ps))))
+
 (defn- ce-dyncast
   "cpp-ce2 (the checker): dynamic_cast<T>(v) in a constant evaluation, [expr.dynamic.cast]/7-9 (P1327R1): the most derived object
   of v's object (its location's path less its trailing base steps; a member subobject's own class); to void*, that object; else
@@ -24574,7 +24591,7 @@
         (and (checking?) *no-rtti*) (fail :no-rtti "'dynamic_cast' not permitted with -fno-rtti")
         (and (not ref) (abi/void? dt)) {:op :dyncast :e src :void true :ty t :cat :pr}
         :else {:op :dyncast :e src :ref ref :from sc :to dc :ty (if ref dt t) :cat (if ref (if (= :rref (:k t)) :xv :lv) :pr)
-               :hint (if-let [[_ off vb] (abi/base-path dc sc)] (if vb -1 off) -2)}))
+               :hint (dyncast-hint dc sc)}))
     "CXXThrowExpr" (if-let [k (first (kids n))]
                      (let [e (analyze ctx k)
                            ;; (cpp-headers-3-1224: `throw &D::m`, the one function's pointer to member)
