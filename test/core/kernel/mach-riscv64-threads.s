@@ -82,8 +82,8 @@ fail:	mv	a0, s4
 
 	# the child: tp its block and sp its stack seen; ping awaited by a loop of no system call and no bound (a bound is a wall-clock guess on a
 	# processor: at load 21 on 8 cores, 10000000 turns ran out in 15 runs of 200 on arm64; and a cost on the evaluator: 100000000 turns took about
-	# 50 s of its 60 under :no-yield). The evaluator lets the parent run within one budget (10000 backward branches); under :no-yield nothing
-	# does, and the run ends by the judge's timeout, 124, whatever the load. Then its count, then its
+	# 50 s of its 60 under :no-yield). The evaluator lets the parent run within one budget (10000 backward branches); under :no-yield, ci's
+	# own count of them off, nothing does, and the run ends by ci's named fault, 142, whatever the load. Then its count, then its
 	# exit alone
 child:	li	t1, 9
 	la	t0, tlsblk

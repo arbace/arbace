@@ -33796,7 +33796,8 @@ mapped for writing not kept, an atomic store into `.rodata`, places taken for ca
 rounded before the addition, a shift's last bit not kept; exceptions that a call forgets, too small judged before rounding, a quotient's remainder forgotten, exceptions kept where nothing
 reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; mmap's and mprotect's permissions not handed on to crt, the code's execution taken away unasked, a call of an unknown number taken for no mprotect,
 and infinity by zero with a NaN added not invalid. Row 12's three are on the amd64 and arm64 files too, held to each program's own verdict; so are signals' three (§44.10), on all three files. Row 36's three
-(§44.11) on `mach-riscv64-threads`: a state shared by the threads, a reservation kept across a yield, a backward branch that lets no other thread run.
+(§44.11): a state shared by the threads and a backward branch that lets no other thread run on `mach-riscv64-threads`, a reservation kept across a yield, a switch
+or a switch at a backward branch on `mach-riscv64-threads-pair`.
 
 **What a run compared** (main's rule 5, mach-speed-1223): each judgment counts the reference it held its run to, the bytes and lines of output
 (a passing program's standard output, `:state's` and `:values'` words, a trap's words, a refusal's) and the statuses; one that passes having compared
@@ -33985,8 +33986,9 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   calls the function at `:after`. The instruction after such a call is the start of a function of its own (§44.6's entry in a middle), and the parent
   goes on there too. That function never comes back: its end is the thread's `exit`, and a return traps ("the thread's start came back").
 - **Where threads change hands**: crt runs one thread at a time. A thread lets the others run at a system call that waits (futex, sched_yield, a
-  read that waits), and at ci's own preemption at a call (every 20,000 calls, ci's `PreemptCalls`). A loop of no call and no system call would never
-  let them run, so every backward branch counts down a budget of **10,000** in the state. A jump to the instruction's own place or to one before it in
+  read that waits), and at ci's own preemption: at a call, and since llvm-loop-switch-1225 at a backward branch, 20,000 of the two together (ci's
+  `PreemptCalls`; the branches counted 1,024 at a time, `EdgeTurns`). The lowered text doesn't lean on ci's count of branches: a loop of no call and no system
+  call lets the others run by itself, as every backward branch counts down a budget of **10,000** in the state. A jump to the instruction's own place or to one before it in
   its function counts, and so does every store-conditional. When the budget is spent, the thread yields (`mach$yield`, crt's sched_yield) and
   takes the budget anew. **Its reservation is lost at the yield**, so a store-conditional that spent it fails; both instruction sets allow a store-conditional
   to fail so, and rv64i's `thread-atomic` holds by it ("some SC failed"). A pause-like hint yields at once: riscv64's `pause` (`fence w, 0`), arm64's
@@ -33999,7 +34001,14 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   A drop at every call was not taken: `mach-*-threads-llsccall`'s loop, a call between the pair, would then never end where Linux counts 60,000.
   **The invariant**: every place where a thread can be resumed is followed by the mark before its next memory access. The places where threads change
   hands, each with its mark (a9a3's reading, 2026-12-23):
-  - preemption at a call: ci preempts only in `Call` and `Enter` of an interpreted or compiled function, natives never (`__syscall6`, `__clone`, the
+  - preemption at a backward branch (mach-thread-controls-1226): ci counts a statement list's jumps to a label at or before the statement they leave
+    (a838730ba7; flatc's Go and the native emitter's polls count them too) and preempts between the jump and the label, so the mark stands right after the label
+    of each place gone to from itself or from after it, and of each landing (§44.14), before anything of its instruction. It stands in a program that makes a
+    reservation alone: amd64's units have none. Without it (12-25 08:19 UTC to this cure) **a store-conditional passed over another thread's store**: the reservation
+    made, a loop that waits, the other thread run at ci's count and back at the label with no mark, then the store. `mach-*-threads-pair` ended with 4 on both
+    instruction sets, and no row saw it. ci's structured loops are counted too, and need no mark: `mach$holes`' take at most 64 turns, under the 1,024 at which ci
+    looks, the iovecs' in `mach$ecall` end in its mark, and amd64's rows' (`rep`) are in programs that have no reservation;
+  - preemption at a call: ci preempts else only in `Call` and `Enter` of an interpreted or compiled function, natives never (`__syscall6`, `__clone`, the
     copy and fence nodes); the callee's body begins with the mark, before its cells are taken back and before any statement: every lowered function, a
     tail call by `b` included (an `ecall` of its target), `mach$at`, the fma and soft helpers;
   - the futex wait, or any system call that blocks: the mark at `mach$ecall`'s entry and as the first statement after the call's return;
@@ -34047,13 +34056,27 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   no system call, at most 100,000,000 times. The parent yields by `sched_yield` and then lets it go. Both count to 30,000 through a call of their own and
   add 1 to a shared word as often: by LR/SC, LDAXR/STLXR, or `lock cmpxchg`. The parent waits by `futex` on the word that the child's exit clears, then
   checks the counts and the child's id. Each passes on its processor: arm64 here, riscv64 by rv64i, amd64 on an amd64 host.
-- **Controls**, each failing first: the state not thread-local (`:state-shared`: the threads' cells through one state, a count wrong or the program hung),
-  the reservation kept across a yield and a switch of threads (`:resv-kept`: the shared word short, step 7; since F1 a yield that lets another thread run loses it by the switch's rule too, so the yield's own drop is seen only with it), no yield at a backward branch (`:no-yield`: the child, which waits for
-  ping with no bound, never lets the parent run: ended by its 10 seconds, 124, at any load (a bound
-  of 100000000 turns, the earlier step 9, was a wall-clock guess on both sides, about 50 of the 60 s at load 21 on the evaluator and past them at load 30, and
-  10000000 turns ran out on this processor in 15 runs of 200 at load 21). The three are on `mach-riscv64-threads`; arm64's file has the last two and amd64's the last. The state shared ends there by the judge's
-  timeout, so one file has it. Both controls that never end are given 10 seconds, not the judge's 60 (a control's `:seconds`, run.ae's `*seconds*`). The review's rows, each failing first: `mach-riscv64-threads-llsccall` and `mach-arm64-threads-llsccall`
-  (a call between the pair; ended with 7 before F1), with the control `:switch-kept` (the reservation kept over a switch: ended with 7) on each;
+- **Controls**, each failing first: the state not thread-local (`:state-shared`: the threads' cells through one state, a count wrong or the program hung; on
+  `mach-riscv64-threads`, given 10 seconds, not the judge's 60, a control's `:seconds`, run.ae's `*seconds*`). The others were made anew by
+  mach-thread-controls-1226, when ci's count of backward branches had hidden two of them on arm64 (the program right with the mistake in it).
+  - `mach-arm64-threads-pair` and `mach-riscv64-threads-pair`: another thread stores to the reserved word between every one of 34 pairs, so no
+    store-conditional may pass. The parent waits for that store between the pair by calls alone (32,767, more than ci's 20,000, so a switch at a call is certain), by a
+    hint, and by a loop of no call, 32 times with 8,191 calls before each, so that ci's switch at a branch comes before the text's yield in some; the exit status is the
+    sum of the ways that failed, 1, 2 and 4. Nothing is bounded and no clock is asked. `:resv-kept` (never dropped at a yield or a switch) ends with 7, `:switch-kept` (not
+    at a switch) with 5, since a yield drops it by itself, and `:edge-kept` (no mark at a backward branch's label) with 4. The same three held, and the right program
+    ended with 0, in 24 copies of arm64's with 37 to 20,898 calls and branches more before the loops (by hand, 2026-12-25), so the answers don't hang on where ci's count stands.
+  - No yield at a backward branch (`:no-yield`, on the three `mach-*-threads`: the child waits for ping with no bound). With ci's count on, ci lets the parent run
+    and the mistake doesn't show, so the control runs with it off (`:env`, `CI_BACKEDGES=off CI_BACKEDGES_FAULT=2000`) and ends by ci's named fault after 2,048,000 uncounted
+    branches (142), no clock asked. A control with an `:env` first runs the program as it is under it, which must be right.
+  - What hid `:switch-kept` on `mach-*-threads-llsccall`: a turn there is 9 calls and a branch, so ci's count, with 1,024 branches taken at once, always ran out at the
+    branch, where no reservation stands, never at a call between the pair. The two rows stay, passing: a reservation outlives calls when no other thread ran.
+  - `bin/core-kernel asm-flat[-sample|-amd64|-arm64] --only NAME,...` judges the named programs and the controls that stand on them alone.
+  - **Is the text's own yield still needed?** To let a waiting loop's other thread run, on none of today's roads while they count: the evaluator and ci's nodes, the native image run in
+    the evaluator (`--native`, `mach-arm64-threads` with `:no-yield` ends with 0), and by reading flatc's Go each count backward branches, and the native executable refuses threads. It is
+    what a road that counts none would lean on, and it keeps the text's meaning its own. Kept, as recommended, not ruled by the user; the store-conditional's count and the
+    hints' yield are apart from it. The mark at a label costs the tightest loop, 20,000,000 turns of `subs` and `b.ne` in a program with a thread and a reservation, 3.07 s
+    against 2.61 (arm64, 5 runs each in turn, load 8).
+  The review's rows, each failing first: `mach-riscv64-threads-llsccall` and `mach-arm64-threads-llsccall` (a call between the pair; ended with 7 before F1);
   `mach-arm64-threads-einval` (a thread made: 9); `mach-arm64-threads-deadlock` and `mach-arm64-threads-oneleft` (`[:aborts "deadlock: every thread waits"]`;
   124, the judge's timeout, before F3), arm64's alone: the deadlock is crt's, the instruction set's nothing.
   F4, the review's mutants that no row saw: `mach-arm64-threads-exit2` (two clone sites, each thread on at its own place; this processor and the
@@ -35272,7 +35295,7 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
   processor runs the five that pass (139 each), and by hand gave 139 for `noexec` and `noexecnum` and 0 for `jit` (a `ret` written, made executable and
   called), the statuses the headers hold.
 - **Threads** (row 36, §44.11): `mach-arm64-threads.s`, clone in arm64's order, the child's `TPIDR_EL0` and SP, the shared word by LDAXR/STLXR, with the
-  controls of a reservation kept across a yield and a backward branch that lets no other thread run; this processor runs it (exit 0, `ok`).
+  control of a backward branch that lets no other thread run, and `mach-arm64-threads-pair.s` with those of a reservation kept; this processor runs both (exit 0).
 - **Signals** (§44.10): `mach-arm64-sigread` and `mach-arm64-sigwrite`, the riscv64 programs' twins, and `sigdefer`, `sigmask`, `sigreplace`, `sigtwo`, `sigheld`, `siglater`, `sigx1`
   and `sigfpcr`, with the nine controls; this processor gives 0 for each, the status the headers hold (`sigfpcr`'s flat run trapped by name until §47.13, and passes since).
 - **Controls**, each found where it names: a number changed in the unit (`ubfx`'s, "fields x9"), a W write that keeps the upper half
