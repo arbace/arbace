@@ -11090,6 +11090,17 @@
             (if (.isInstance (aget ex i) t) true (recur (unchecked-inc-int i)))
             false))))
 
+  ;; a fn compiled code gives for a functional interface whose method answers a boolean: its value cast to Boolean and unboxed, as
+  ;; the JVM's site does (LambdaMetafactory over FnInvokers' Object result): nil is a NullPointerException, another object a
+  ;; ClassCastException. A call by reflection takes the value's truth (Reflector.coerceAdapterReturn), and so does boxArg
+  (defclass ^:public ^:static FIBoolean
+    :extends RestFn
+    (field ^:private ^:final ^IFn f)
+    (constructor ^:public [this ^IFn f] (set! (.-f this) f))
+    (method ^:public getRequiredArity ^int [this] 0)
+    (method ^:protected doInvoke [this args]
+      (Boolean/valueOf (.booleanValue (cast Boolean (.applyTo f (cast ISeq args)))))))
+
   (defclass ^:public ^:static Evaluator
     ;; what RecurExpr returns to its loop or fn method
     (field ^:public ^:static ^:final RECUR (Object.))
@@ -11105,7 +11116,12 @@
     ;; v as the adapted init stores it: a fn not already an instance of c adapted to it,
     ;; anything else cast (the checkcast after the adapter)
     (method ^:public ^:static fiAdapt [^Class c v]
-      (Reflector/boxArg c v))
+      (when (and (instance? IFn v) (not (.isInstance c v)))
+        (let [m (Compiler$FISupport/maybeFIMethod c)]
+          (when (some? m)
+            (return (Reflector/adapted c (if (identical? (.getReturnType m) Boolean/TYPE) (new FIBoolean (cast IFn v)) v))))))
+      (Evaluator/checkCast c v)
+      v)
 
     ;; the deepest nesting of evaluated fn and method calls on one thread before
     ;; StackOverflowError (EVAL-PLAN.md Q4; J2G-SPEC §10.5)
@@ -11406,7 +11422,7 @@
     ;; (MethodExpr.emitTypedArgs, HostExpr.emitUnboxArg): a primitive parameter's argument
     ;; converted (param), a reference
     ;; parameter's cast to its class (a fn passed for a functional interface adapted by
-    ;; Reflector.boxArg, as the compiled call adapts it): ClassCastException and
+    ;; fiAdapt, as the compiled call adapts it): ClassCastException and
     ;; NullPointerException as compiled code throws them; ready for the method's invoker
     (method ^:public ^:static typedArgs ^Object/1 [^Class/1 ps ^Object/1 vs ^boolean unchecked]
       (loop [^int i 0]
@@ -11419,7 +11435,7 @@
               ;; adapts it); another interface is a checkcast
               (and (instance? IFn v) (.isInterface p) (not (.isInstance p v))
                    (some? (Compiler$FISupport/maybeFIMethod p)))
-                (aset vs i (Reflector/boxArg p v))
+                (aset vs i (Evaluator/fiAdapt p v))
               :else (Evaluator/checkCast p v)))
           (recur (unchecked-inc-int i))))
       vs)
@@ -12163,7 +12179,6 @@
                                  "idx" (AST/i (.-idx e)) "name" (.-name e) "isArg" (AST/b (.-isArg e))
                                  "canBeCleared" (AST/b (.-canBeCleared e))
                                  "recurMismatch" (AST/b (.-recurMistmatch e)) "used" (AST/b (.-used e))
-                                 "bindingClass" (when (.hasJavaClass e) (.getJavaClass e))
                                  "bindingPrim" (.getPrimitiveType e)]))
               (instance? NumberExpr x)
                 (let [e (cast NumberExpr x)] (new Object/1 ["op" "number" "n" (.-n e) "id" (AST/i (.-id e))]))
