@@ -6166,17 +6166,22 @@ unused), and over the 365 files of Go's `src/internal/types/testdata` that the h
 | our 330, before | 8 | 0 | 15 |
 | our 330, now | 0 | 0 | 2 |
 | Go's 365, before | 17 | 3 | 829 |
-| Go's 365, now | 0 | 0 | 210 |
+| Go's 365, now | 0 | 0 | 209 |
 
-Of the 210, about 160 are of check/expr3.go: its slices of two colons are syntax errors here, which end the file (with those lines
-taken out the two agree); 32 are spec/range.go's, likewise; 11 go1_12.go's literals (the reader's, not the checker's). The rest are
-in doc/core/LIMITS.md §5.
+Of the 209, 161 are of check/expr3.go: its slices of two colons are syntax errors here, which end the file (with those lines taken
+out the two agree); 16 are spec/range.go's, likewise; 12 go1_12.go's literals (the reader's, not the checker's); 7 literals alone on a
+line, reported at the line of the form around them. The other 13, and 40 lines that only we report, are of the classes in
+doc/core/LIMITS.md §5, or of the harness (a package it does not list, a file it excludes).
+
+"0 taken" is of these files, and most of Go's have many faults, so a missed line can hide a program we would take. Eight shapes from them
+were asked again alone: three were taken. One (an instantiated alias inside an alias chain) is cured; two are in LIMITS.
 
 **Wrong programs taken** (an interface that is a constraint as a type, silently, was the common one):
 - a constraint interface, or `comparable`, as the type of a variable, field, parameter, element, assertion, conversion or type
   argument (go/types' varType); a union's overlapping terms, terms with methods, `comparable` in one, more than 100 terms;
 - a type parameter embedded, asserted from, alone on a declaration's right side, or a map's key without `comparable`;
-- a receiver on an instantiated type or a generic alias, one name twice among the receiver, the type parameters and the parameters;
+- a receiver on an instantiated type or a generic alias, also met through another alias; one name twice among the receiver, the type
+  parameters and the parameters;
 - `const a, b = 1, 2, 3`, also inherited; a local `var` or `const` with too many or too few values;
 - a type that needs its own size or members while it is declared, through a constant, a variable or a function literal
   (`type A [unsafe.Sizeof(S{})]byte; type S struct{ a A }`), and two forms of it that ended the process by stack overflow;
@@ -6193,5 +6198,13 @@ branch of an identifier (objDecl's cycles), `verify-version!`. An instance is no
 progress. repr/go writes a raw `~x` as `(go/tilde x)`, and a declaration with zero values as `(values)`, so that the checker
 sees them (doc/go/CONVERTER-NOTES.md).
 
+One thing is not as types2 does it: it declares a type where it is first named and makes aliases and type sets later; we make them at
+once. So only a struct that a struct names is declared there (`declare-named!`): declared later, runtime's `traceRegionAllocBlock`
+was a cycle that is none; every type declared there, `type A = *T; type T struct{ a A }` lost A's type, and `type t interface{ f(u) }; type u
+interface{ t }` u's methods. The library's packages found the first; the last two are right
+programs refused that no library package showed.
+
 **Held by** `test/goi/errors/constraints.ae` and `incomplete.ae` (their messages gc's, `bin/goi test --gc`) and
-`test/goi/run/go/t/typesets.ae`, the right programs, its output gc's. The 695 programs are not in git: Go's are the pinned tree's.
+`test/goi/run/go/t/typesets.ae`, the right programs, its output gc's. No right program lost: 20 packages of Go's library
+(runtime, reflect, net/http, go/types, crypto/tls and others) check without an error; test/goi/run's rows are as the parent's on
+stage 0, repl.ae's 135 checks pass. The 695 programs are not in git: Go's are the pinned tree's.
