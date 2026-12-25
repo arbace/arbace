@@ -11,7 +11,8 @@
 #   undoes (rv64i's runs of 2026-12-22, of 2026-12-23 for the two of emu-protect-1223): linux-signal 2 (the signal sent by kill
 #   never runs its handler), linux-clone 3 (the child's tp not the tls), linux-prot-hole 4 (the first page still writable),
 #   linux-prot-efault 6 (readlinkat writes into a read-only page), linux-shared-end 5 (its first child's byte is not in the file), linux-host-map 7 (the
-#   mapping does not show a pwrite64), linux-shared-atomic 4 (additions of two processes lost);
+#   mapping does not show a pwrite64), linux-shared-atomic 4 (additions of two processes lost),
+#   linux-file-advice, under private, 9 (MADV_REMOVE refused);
 #   any other status fails the control (a hang, a crash, another step: another fault than the one injected).
 #   linux_programs.bash ROOT RV64I_EXE
 set -uo pipefail
@@ -35,7 +36,7 @@ for s in "$root"/test/asm/rv64i/linux-*.s; do
   ok=$((ok + 1)); echo "rv64i linux-check: $p: status $st as stated ($(tail -1 "$w/$p.err" | sed 's/^rv64i: //'))"
 done
 echo "rv64i linux-check: $ok of $n programs by their stated status"
-for c in "linux-signal RV64I_LINUX_INJECT=nodeliver 2" "linux-clone RV64I_LINUX_INJECT=notls 3" "linux-prot-hole EMU_INJECT=hole 4" "linux-prot-efault EMU_INJECT=unchecked 6" "linux-shared-end EMU_INJECT=private 5" "linux-host-map EMU_INJECT=private 7" "linux-shared-atomic EMU_INJECT=torn 4"; do
+for c in "linux-signal RV64I_LINUX_INJECT=nodeliver 2" "linux-clone RV64I_LINUX_INJECT=notls 3" "linux-prot-hole EMU_INJECT=hole 4" "linux-prot-efault EMU_INJECT=unchecked 6" "linux-shared-end EMU_INJECT=private 5" "linux-host-map EMU_INJECT=private 7" "linux-shared-atomic EMU_INJECT=torn 4" "linux-file-advice EMU_INJECT=private 9"; do
   set -- $c
   [ -x "$w/$1" ] || continue
   st=0; (cd "$w" && env "$2" timeout 60 "$exe" run "./$1" > "$1.${2#*=}.out" 2> "$1.${2#*=}.err") || st=$?

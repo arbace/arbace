@@ -2696,7 +2696,8 @@ ARS93: (a), as built (round 38).
     with `fatal error: found bad pointer in Go heap` or `marked free object in span` after 50-500 M instructions, with
     GOMAXPROCS=1 and asyncpreemptoff=1 too, `gccheckmark=1` found unmarked reachable objects; issue27695, issue9321 (SIGSEGV),
     issue5291 and issue25897a failed so at times. Now `madvise`: an address not page-aligned EINVAL; MADV_DONTNEED zeroes each
-    mapped page of a private mapping (a private file mapping's too: not read again from the file, no program advises one), a shared
+    mapped page of a private mapping (a private file mapping's too: not read again from the file, no program advises one; read again since
+    emu-shared-atomics-1225, below), a shared
     one's kept (a file's, or an anonymous one's: `markAnon` records MAP_SHARED|MAP_ANONYMOUS pages, cleared at munmap and by a later
     mapping over them); other advice a hint, 0. issue22781 runs to its end, 1.2 G instructions, twice of two.
   - **mkdirat** was ENOSYS (crt has mkdir, not mkdirat): os.MkdirTemp failed (`mkdir ...: function not implemented`). At AT_FDCWD
@@ -2970,6 +2971,12 @@ instruction read are still there, on a shared file mapping by the host's compare
   compared: ABA passes, as in every emulation by a compare-and-swap. Other memory keeps its road (`AS.files`, `Mem.FileAt`).
 - `linux-shared-atomic.s` of both machines; its control EMU_INJECT=torn, the load and the store again: step 4.
 - Not so: 16-byte atomics (Go has no such compare-and-swap) and x86i's.
+- **madvise and mremap** (the Mac reader's findings on emu-host-map-1225): a private file mapping is the host's too, copy on write, so MADV_DONTNEED
+  gives the file's bytes (zeros before); emu's own madvise is gone, crt's answers (`Mem.advise`): MADV_REMOVE makes a hole in a shared mapping's file
+  (0 and nothing done before), MADV_FREE is EINVAL but for private anonymous pages, an unknown advice EINVAL, a hole ENOMEM. mremap to the same or a
+  smaller size is done in place (ENOMEM before). `linux-file-advice.s` of the three machines, its control EMU_INJECT=private.
+- **`# lockstep: none`** could hide any program: its sys mode runs all the same, and the judges fail one whose lockstep copied no shared file mapping
+  (`none-problems`; its control the same question of a program that states nothing).
 
 ## As built: queue 311 (2026-11-15; branch `311-asm-emu-uname-mmap-signals`, from eb933b551; review 306's findings 5-7, the Mac VM)
 
