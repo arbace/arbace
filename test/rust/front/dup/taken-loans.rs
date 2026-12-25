@@ -24,4 +24,9 @@ fn o7(k: &str) { let mut l = vec![k]; i6(Box::new(|s, _| l.push(s))); } //~ E052
 // (a29f's) a lifetime written in a call's turbofish is not asked
 fn g2<'a: 'a>(s: &'a str) {}
 fn o8() { let k = String::new(); g2::<'static>(&k); } //~ E0597
+// (a29f's) a closure that keeps a parameter whose type is the trait's own, with the bound's lifetime in it
+trait Lend { type Item<'q> where Self: 'q; fn each<F: for<'q> FnMut(Self::Item<'q>)>(&mut self, f: F) where Self: Sized {} }
+struct St(Vec<String>);
+impl Lend for St { type Item<'q> = &'q str; }
+fn o9(b: &mut St) { let mut l = vec![]; b.each(|s| l.push(s)); println!("{}", l.len()); } //~ E0521
 fn main() {}
