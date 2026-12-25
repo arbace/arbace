@@ -2252,7 +2252,9 @@ with its control and each failing without its own patch: `BoxedConditionalArms`,
 
 The second review's own programs add, refused: a guard on a record with a boolean or char component; a guard on a nested record pattern,
 several cases of one record; `C.super.n` inside an anonymous class (printed as `C.access$001(C.this)`); `case 1` beside
-`case Integer i when ...` on an Integer; with `-g:none`, `case Integer i` beside `case null`.
+`case Integer i when ...` on an Integer; with `-g:none`, `case Integer i` beside `case null`. And `mk().peek(x -> x)` for
+`X.<Integer>mk().peek(x -> x.intValue())`, mk a generic static method: the call's type argument is not printed. A possible gap that
+no program shows (39 arms tried): 0054 asks an arm's type of a copy, and an invocation's copy leaves out `pinnedTypeArgs`.
 
 With `-g:none` 13 others are refused (and two of these are not): 11 for a local whose type, or its type argument, only the variable
 table held, and 2 for a local the decompiler finds no type for and writes `<unknown>` (a closed resource, a pattern's binding).
