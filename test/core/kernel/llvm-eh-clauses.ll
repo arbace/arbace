@@ -6,6 +6,8 @@
 ; with the same layer as a unit of its own); each run's status 0, its error output empty and its output its header's lines.
 ; The base (e5d00a606) refuses it (direct/intrinsic: llvm.eh.typeid.for, met before any personality).
 ; Its control: DIRECT_EH_MUTANT=reverse-clauses (the clauses asked last first).
+; m(D)'s exception, which none of its clauses takes, has its handler in main: with none the search phase finds no taker and
+; __cxa_throw terminates (eh-search-1224; libgcc's unwinder and libstdc++'s personality too: eh-search-fix-1225).
 ;   m(A): type Base (value 1)
 ;   m(C): type C (value 2)
 ;   m(D): cleanup(0) (value 3)
@@ -254,7 +256,8 @@ entry:
   %e = call i32 @early()
   call void @m(ptr @.nm, ptr @ti.A, i32 1)
   call void @m(ptr @.nmc, ptr @ti.C, i32 2)
-  call void @m(ptr @.nmd, ptr @ti.D, i32 3)
+  invoke void @m(ptr @.nmd, ptr @ti.D, i32 3) to label %mdok unwind label %bad
+mdok:
   call void @mo(ptr @.no1, ptr @ti.A, i32 4)
   call void @mo2(ptr @.no2, ptr @ti.A, i32 5)
   %g = invoke i32 @g1() to label %no unwind label %lp
@@ -269,6 +272,10 @@ lp:
   %x = extractvalue { ptr, i32 } %p, 0
   %v = call i32 @valof(ptr %x)
   %r = call i32 (ptr, ...) @printf(ptr @.mc, i32 %v, ptr %sn)
+  br label %done
+bad:
+  %pbad = landingpad { ptr, i32 } catch ptr null
+  %wbad = call i32 @puts(ptr @.wrong)
   br label %done
 done:
   %a = call i32 @puts(ptr @.after)

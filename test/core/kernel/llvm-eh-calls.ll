@@ -7,6 +7,9 @@
 ; with the same layer as a unit of its own); each run's status 0, its error output empty and its output its header's lines.
 ; The base (e5d00a606) refuses it (direct/intrinsic: llvm.eh.typeid.for, met before any personality).
 ; Its control: DIRECT_EH_MUTANT=externals-nounwind (a call of a declared function taken as nounwind).
+; Everything runs in body, called by main's invoke with a catch-all: the search phase raises the flag only for an exception that
+; something takes (eh-search-1224), so liar's and five's, thrown at calls marked nounwind, need a handler above; the flag then
+; set is lowered by clear, and main's landing pad is never entered.
 ;   liar returned 0
 ;   cleared 1
 ;   site returned 0
@@ -225,7 +228,7 @@ define void @raise(i32 %v) {
   ret void
 }
 
-define i32 @main() personality ptr @__gxx_personality_v0 {
+define i32 @body() personality ptr @__gxx_personality_v0 {
 entry:
   %a = call i32 @liar()
   %pa = call i32 (ptr, ...) @printf(ptr @.l, i32 %a)
@@ -267,4 +270,15 @@ bad:
 bad2:
   %wb2 = call i32 @puts(ptr @.wrong)
   ret i32 2
+}
+
+define i32 @main() personality ptr @__gxx_personality_v0 {
+entry:
+  %r = invoke i32 @body() to label %ok unwind label %lp
+ok:
+  ret i32 %r
+lp:
+  %p = landingpad { ptr, i32 } catch ptr null
+  %w = call i32 @puts(ptr @.wrong)
+  ret i32 3
 }

@@ -2276,6 +2276,13 @@ The constructs:
   invoke of a nounwind callee while the flag is set, an empty inline asm, and a throw whose raise is an external call.
 - **rets:** the dummy return of every result class (a struct, a small struct, an array, i128, i256, double, float, ptr,
   x86_fp80, i1, i16), each seen through a call site marked nounwind.
+- **A handler above each throw** (eh-search-fix-1225). Since eh-search-1224 a raise nothing takes returns, and `__cxa_throw` terminates,
+  as with libgcc's unwinder; four of the eight had thrown with no taker and read the one-phase protocol. filter's f2 and
+  clauses' m(D), each let through by its clauses to a cleanup, are now invoked by main with a catch-all; calls and rets, whose throws at
+  nounwind call sites leave the flag set, run in `body`, invoked by main with one. Judged by llc 23.1.5 with libstdc++ 15.2's
+  `__gxx_personality_v0` and libgcc: the four's former texts print `terminate`, status 3, where ours did, and filter and clauses now their
+  headers' lines, `report` and `early` inlined first (LLVM's `llvm.eh.typeid.for` numbers are a function's own; ours are a
+  module's). calls and rets now have no such judge: an exception thrown at a nounwind call is undefined, their lines are the protocol's.
 
 How they are run and judged:
 - `llvm-direct` runs each on ci, on CR3's evaluator and by the composed path. Each run's status is 0, its error output empty,
