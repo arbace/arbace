@@ -436,11 +436,17 @@
         e2 (walk e)]
     (if-let [v (const-value e2 @(:syms ctx))] v e2)))
 
+(defn- reg-value?
+  "Whether the value `v` of an assignment is a register (`.set r, %rbx`; x86-64's AT&T syntax, asm-takes-1225)."
+  [v]
+  (and (:reg-values *arch*) (seq? v) (= 'pct (first v)) (= 2 (count v))))
+
 (defn visit-syms!
   "Registers the symbols an expression names, left to right (MCStreamer::visitUsedExpr), each marked as used (:ref)."
   [ctx e]
   (cond (or (symbol? e) (and (seq? e) (= 'sym (first e)))) (let [n (sym-name e)] (register! ctx n) (swap! (symbol! ctx n) assoc :ref true))
         (and (seq? e) (= 'at (first e))) (visit-syms! ctx (second e))
+        (reg-value? e) nil
         (seq? e) (doseq [a (rest e)] (visit-syms! ctx a))
         :else nil))
 
@@ -556,11 +562,20 @@
       (when-not (<= (- (bit-shift-left 1 (dec bits))) c (dec (bit-shift-left 1 bits)))
         (fail (if (const-value e {}) "out of range literal value" (str "value evaluated as " c " is out of range.")))))))
 
+(defn- quoted-names
+  "The expression with a quoted name the symbol it is (`.quad \"a b\"`, `.set x, \"a\"`; asm-takes-1225)."
+  [e]
+  (cond (string? e) (list 'sym e)
+        (and (seq? e) (= 'sym (first e))) e
+        (and (seq? e) (= 'at (first e))) (list* 'at (quoted-names (second e)) (nnext e))
+        (seq? e) (apply list (first e) (map quoted-names (rest e)))
+        :else e))
+
 (defn emit-value! [ctx e ^long size]
   ;; (the arch's :mc-line-order, RISC-V's: RISCVELFStreamer::emitValueImpl's mapping symbol, MCStreamer::emitValueImpl's used
   ;; symbols, then MCObjectStreamer's line entry, the symbol table's order)
   (if (:mc-line-order *arch*) (data-only! ctx) (data! ctx))
-  (let [e (expr-now ctx e)
+  (let [e (expr-now ctx (quoted-names e))
         _ (visit-syms! ctx e)
         _ (when (:mc-line-order *arch*) (line-entry! ctx))
         c (const-value e @(:syms ctx))]
@@ -664,7 +679,12 @@
   (register! ctx n)
   (swap! (symbol! ctx n) assoc :bind b))
 
-(defn string-bytes [^String s] (map #(bit-and (long (int %)) 0xff) s))
+(defn string-bytes
+  "The bytes of a string directive's argument; an argument of another kind is refused in llvm-mc's words (it had thrown a cast's
+  exception, asm-takes-1225)."
+  [s]
+  (when-not (string? s) (fail "expected string"))
+  (map #(bit-and (long (int %)) 0xff) s))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; CFI: the directives as MCCFIInstructions (MCStreamer's emitCFI*, AsmParser's parseDirectiveCFI*), each at a label
@@ -1191,7 +1211,8 @@
       ;; asm-ordinary-1225: the alternate macro syntax, in force where a macro is used (expand-body, alt-args)
       ("altmacro" "noaltmacro") (do (when (seq args) (fail (str "unexpected token in '." h "' directive")))
                                     (vreset! (:alt ctx) (= h "altmacro")) nil)
-      "ascii" (doseq [s args] (data! ctx) (bytes! ctx (string-bytes s)))
+      ;; `.ascii "a" "b"`, blanks alone between: the strings joined; .asciz and .string take none so, as in llvm-mc
+      "ascii" (doseq [s args] (data! ctx) (bytes! ctx (mapcat string-bytes (if (vector? s) s [s]))))
       ("asciz" "string") (doseq [s args] (data! ctx) (bytes! ctx (concat (string-bytes s) [0])))
       ("zero" "skip" "space") (let [[n v] args] (fill! ctx n 1 (if v (cv v) 0)))
       ;; ARS47 (a): parseDirectiveOrg, an org fragment (MCOrgFragment) whatever the target
@@ -1252,7 +1273,7 @@
        (let [_ (cond (< (count args) 2) (fail "expected comma")
                     (nil? (second args)) (fail "unknown token in expression")
                     (> (count args) 2) (fail "expected newline"))
-            [s e0] args n (sym-name s) e0 (resolve-expr ctx e0) e (value-now ctx e0) sym (symbol! ctx n)]
+            [s e0] args n (sym-name s) e0 (resolve-expr ctx (quoted-names e0)) e (value-now ctx e0) sym (symbol! ctx n)]
         (when (uses-sym? ctx e n) (fail (str "cyclic dependency detected for symbol '" n "'")))
         (when (or (:equiv @sym) (and (= "equiv" h) (or (:chunk @sym) (some? (:var @sym))))) (fail (str "redefinition of '" n "'")))
         (when (:chunk @sym) (fail "redefinition of a label"))
@@ -2154,6 +2175,8 @@
                   ;; (a global one's uses are relocations by its name, and llvm-mc writes the name twice; gas refuses it)
                   (when-not (or (contains? #{nil elf/STB_LOCAL} (:bind @s)) (and (integer? (:var @s)) (integer? (:var-last @s)))) (unsupported :symbol (str "the global symbol " n " is assigned again after a use")))
                   (swap! s assoc :var (:var-last @s)))
+              ;; a register's name is no symbol of the object's (gas and llvm-mc alike)
+              _ (.removeIf ^java.util.ArrayList (:order ctx) (reify java.util.function.Predicate (test [_ n] (boolean (reg-value? (:var @(symbol! ctx n)))))))
               ;; the symbol table's evaluation of the assignments (ELFObjectWriter, MCAssembler::getSymbolOffset's errors), each
               ;; at its .set
               _ (doseq [n (:order ctx) :let [m @(symbol! ctx n)] :when (and (:var m) (not (:chunk m)) (not (:section-sym m)))]
