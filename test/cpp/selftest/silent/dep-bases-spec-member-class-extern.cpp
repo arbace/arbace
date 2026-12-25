@@ -1,0 +1,3 @@
+// cpp-dep-bases-1225 (a99929's reading): an extern declaration of the member class's type before its specialization needs no complete type
+extern "C" int printf(const char *, ...); int v() { return 1; } template <class T> struct B { int v() { return 2; } }; template <int N> struct BN { int v() { return 20 + N; } };
+template <class T> struct Q { struct C { T t[4]; }; C *p; }; template <class T> struct W { typename Q<T>::C *c; }; W<int> w; int g(Q<int>::C *); extern Q<int>::C x; template <> struct Q<int>::C { char a; }; int g(Q<int>::C *c) { return c->a; } Q<int>::C x = {5}; int main() { printf("%d %d\n", (int)sizeof x, g(&x)); }

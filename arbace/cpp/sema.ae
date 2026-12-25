@@ -5913,8 +5913,16 @@
        (when (and (< depth 16) (seq qt) (templated-scope? scope))
          (let [chain (vec (take-while some? (iterate :parent scope)))
                current (set (keep #(when (= :class (:kind %)) (:cls %)) chain))
-               ;; O::Y, a member of the current instantiation: Y, found in it by its name alone
-               qt (reduce (fn [qt id] (str/replace qt (re-pattern (str "(?<![\\w:>]|::\\s)" (java.util.regex.Pattern/quote (str (:name (abi/cls id)))) "\\s*::\\s*(?!template\\b)")) "")) qt current)
+               ;; O::Y or O<T>::Y, a member of the current instantiation: Y, found in it by its name alone
+               qt (reduce (fn [qt id]
+                            (let [c (abi/cls id) q #(java.util.regex.Pattern/quote (str %))
+                                  ps (when-let [t (:tmpl c)] (:params ((resolve 'arbace.cpp.template/tmpl) t)))
+                                  ;; (in a partial specialization O<T *> the primary's O<T> is another class; in an explicit one its names are nobody's)
+                                  as (when (and (seq ps) (not (:espec c)) (every? :name ps)
+                                                (= id (:id (try (abi/unq (resolve-type scope (str (:name c) "<" (str/join ", " (map #(str (:name %) (when (:pack %) "...")) ps)) ">")))
+                                                                (catch arbace.lang.ExceptionInfo _ nil))))) (str "(?:\\s*<\\s*" (str/join "\\s*,\\s*" (map #(str (q (:name %)) (when (:pack %) "\\s*\\.\\.\\.")) ps)) "\\s*>)?"))]
+                              (str/replace qt (re-pattern (str "(?<![\\w:>]|::\\s)" (q (:name c)) as "\\s*::\\s*(?!template\\b)")) "")))
+                          qt current)
                own (fn [nm] (some (fn [s] (when-let [es (seq (.get ^java.util.HashMap (:names s) (ucn-name nm)))] [s (peek (vec es))])) chain))
                ph (fn [nm] {:e :type :ty {:k :tparam :i 0 :tid -1 :name nm} :pos -1})
                ;; [NAME ENTITY], or ::dependent for the specifier whole
@@ -6107,7 +6115,8 @@
                                          (or (contains? (:dep-bases (abi/cls id)) bi)
                                              ;; (cpp-friends-2-1224: or on an enclosing template's parameter, a class no instance marked)
                                              ;; (cpp-dep-bases-1225: a member class template's instance by the templates around its own head too)
-                                             (and (not (:espec-member (abi/cls id))) (or (not (contains? (abi/cls id) :dep-bases)) (templated-scope? (:parent scope))) (enclosing-dependent-base? scope qt)))
+                                             (and (not (:espec-member (abi/cls id))) (or (not (contains? (abi/cls id) :dep-bases)) (templated-scope? (:parent scope)))
+                                                  (not (current-instantiation? scope qt (:id bt))) (enclosing-dependent-base? scope qt)))
                                          (assoc :dependent true)
                                          ;; (the current instantiation, `struct L : O` or O<T> in O: its own dependent bases stay unsearched; O<int> is any class)
                                          (current-instantiation? scope qt (:id bt)) (assoc :current true)))))
