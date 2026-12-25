@@ -3832,17 +3832,21 @@
         (#{:fnptr :dyn} (first x)) (if (= :dyn (first x)) (into [:dyn (second x)] (map unbound) (drop 2 x)) x)
         (= :closure (first x)) x :else (mapv unbound x)))   ; (a closure's signature has its own binder)
 
+(defn- outer
+  "rust-closure-objects-1225: a variable's value X, its regions known to be from outside the binder (:anon), which one that erasure left is not"
+  [x] (cond (and (vector? x) (#{:re-erased :re-var} (first x))) [:re-bound nil :anon] (map? x) (into {} (for [[a b] x] [a (outer b)])) (vector? x) (mapv outer x) :else x))
+
 (defn- of-binder
   "The type T that a closure's place expects, its variables' values in it: none of those has a region of the binder around it (`m.and_then(|f| f(a))` of a
   pointer `for<'x> fn(&'x u8) -> Option<&'x u8>`)"
   [t]
-  (deep-normalize ((fn at [x] (cond (tvar? x) (if (= *fault* "rf-closure-var") x (let [y (deep-normalize x)] (if (tvar? y) y (unbound y))))
+  (deep-normalize ((fn at [x] (cond (tvar? x) (if (= *fault* "rf-closure-var") x (let [y (deep-normalize x)] (if (tvar? y) y (outer (unbound y)))))
                                     (map? x) (into {} (for [[k v] x] [k (at v)])) (vector? x) (mapv at x) :else x)) t)))
 
 (declare check-coroutine)
 (defn- check-closure [e expected]
   (if (:coroutine e) (check-coroutine e expected)
-  (let [[ins out] (or (deduce-closure-sig expected) [nil nil])
+  (let [[ins out] (or (deduce-closure-sig expected) [nil nil]) said ins
         ;; (queue 600, C6: an input a projection of the obligation's, normalized now that the other arguments decided its self
         ;; type: addr2line's find_frames' `|r| match r { Ok((Some(function), ..)) .. }` for LoopingLookup::new_lookup's
         ;; `F: FnMut(L::Output)`, L another module's opaque type, `[:ext-opaque ..]` by its bounds)
@@ -3853,8 +3857,9 @@
         ;; are), which erasure keeps: std's Context::with `|cx: &Context| -> R { .. }`, `for<'a> extern "rust-call"
         ;; fn((&'a Context,)) -> R` in its type. With one, the expected signature binds them, as before)
         binder (atom 0)
-        ;; (rust-closure-regions-1225: the deduced signature, whose binder's regions an annotated parameter's type leaves out)
-        _ (when (and ins *extra* *refuse-calls*) (note! e :closure-ins {:ins (vec ins) :out out}))
+        ;; (rust-closure-regions-1225: the deduced signature, whose binder's regions an annotated parameter's type leaves out;
+        ;; as it is said: a variable in a projection, `b.iter().map(|x| x.name())`'s Item, is one of-binder knows, what it was normalized to is not)
+        _ (when (and ins *extra* *refuse-calls*) (note! e :closure-ins {:ins (vec (if (= *fault* "rf-closure-proj") ins said)) :out out}))
         ;; (and its written types that write a lifetime, by the locals that have them in its body)
         _ (when (and *extra* *refuse-calls*)
             (when-let [ws (seq (for [[l t] (cons [0 (:output e)] (map-indexed (fn [i p] [(+ 2 (long i)) (:ty p)]) (:params e))) :when (and t (not= :infer (:kind t))) :let [w (written-regions t)] :when w] [l w]))]

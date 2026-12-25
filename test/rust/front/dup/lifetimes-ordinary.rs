@@ -40,4 +40,9 @@ fn c9<S: AsRef<str>, F: for<'x> Fn(&'x str) -> Cow<'x, str>>(v: &[S], f: F) -> V
 fn d1<T, U, F: Fn(&T) -> Option<&U>>(t: &T, f: F) -> Option<&U> { f(t) } fn d2<'a, T, U, F: Fn(&'a T) -> &'a U>(v: &'a [T], f: F) -> Vec<&'a U> { v.iter().map(|x| f(x)).collect() } fn d3<K: Ord, T, F: Fn(&T) -> K>(v: &mut [T], f: F) { v.sort_by(|a, b| f(a).cmp(&f(b))); }
 struct Pr<'a, O> { p: Box<dyn Fn(&'a str) -> Option<(O, &'a str)> + 'a> } impl<'a, O: 'a> Pr<'a, O> { fn map<N: 'a, F: Fn(O) -> N + 'a>(self, f: F) -> Pr<'a, N> { Pr { p: Box::new(move |s| (self.p)(s).map(|(o, r)| (f(o), r))) } } fn then<N: 'a>(self, n: Pr<'a, N>) -> Pr<'a, (O, N)> { Pr::<'a, (O, N)> { p: Box::new(move |s| { let (a, s) = (self.p)(s)?; let (b, s) = (n.p)(s)?; Some(((a, b), s)) }) } } }
 trait An: Debug { fn an(&self) -> &dyn Any; } trait Sub<E>: An + Tr2<E> { } trait Tr2<E> { fn e(&self) -> E; } fn e1<'a, E>(x: &'a dyn Sub<E>) -> (&'a dyn An, &'a dyn Tr2<E>, &'a dyn Debug) { (x, x, x) } fn e2<'a>(x: Arc<dyn Sub<&'a str> + 'a>) -> Arc<dyn Tr2<&'a str> + 'a> { x }
+// (rust-closure-objects-1225: beside regions-accepted-18's; the variables `b` and `k` are borrowed here where rustc borrows what they point to)
+mod captured { trait Tr { fn n(&self) -> u8; } fn hm<'a>(d: &mut (dyn Tr + 'a), l: &mut Vec<&'a str>) {}
+fn e6<F>(f: F) where F: Fn(&str) -> &str {} fn v8<'a>(f: &mut dyn FnMut(&mut (dyn Tr + 'a), &mut Vec<&'a str>)) {} fn v9<'a>(f: impl FnMut(&mut (dyn Tr + 'a), &mut Vec<&'a str>)) {}
+fn p1(o: Option<&'static str>) { e6(|b| o.map_or(b, |x| b)); }
+fn x6<'a>(k: &'a str) { v8(&mut |d, l| { l.push(k); hm(d, l) }); v9(|d, l| { l.push(k); hm(d, l) }); } }
 fn main() {}
