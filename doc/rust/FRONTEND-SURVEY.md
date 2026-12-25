@@ -9732,7 +9732,25 @@ as a shim (build_ctor), instantiated where it is used. Ours had that shim for a 
   each pointer the evaluation gave: a constructor still without a shim gets it, any other function without a body stops the run by its
   name ("no body for dbl, which a constant points to"). An item without a body's name stops by name too, no longer in an exception of the reader's.
 
-The judge: t53, fifteen checks, each its own status; rustc 1.99.1's program ends in 0, at -O0 and at -O3.
+- A generic item's constant is known at its instance alone (`impl<const K: i32> N<K> { const C: fn(i32) -> i32 = |x| x * K; }`, a trait's default
+  one): its closure had no body, and the program aborted (a1dc's finding). The collector evaluates each constant a body names at the arguments it
+  names, as rustc's does, and gives its closures' shims to the build. Fault rf-const-instances (t57). A closure without a body stops the run by name.
+- A pointer within what a static points to, `static U: &fn(i32) -> i32 = &(dbl as fn(i32) -> i32);`, a table of handlers, `&[&A, &7]`: the nested
+  allocation was laid out without bytes and the call went to the address 1. It is laid out as the static's own pointers are; what is neither a
+  function, a static nor bytes stops the run by name. Fault rf-nested-pointers (t58).
+
+- Two instances of one closure print alike, `{closure@FILE:L:C: L:C}`, and what the build kept by a text (callees, symbols, layouts, the names of
+  the instances' bodies) was the last one's: `N::<6>::C` called `N::<-3>`'s closure, in silence, and so did any closure in a generic function
+  that is reified or given to a generic function at two instances, constants apart. In a run without a record a closure's type now prints its
+  item's arguments after its text, `{closure@..}::<A>`, and the second closure that one macro_rules' body writes has its number, `{closure@..}#2`:
+  the key is the definition with its parent's arguments, whether or not a text is double (c/*closure-args*). In every run, calls and reified
+  functions take their facts by the instance's type (mono/instance-key), the text only where no type is told; a closure's upvars are at its
+  item's arguments for its drop too. A run with rustc's record keeps rustc's texts, two instances of one body's name there the record's. Fault
+  rf-callee-text (t61); t59, t60. Not ruled: the two suffixes, which no text of rustc's has; they are seen in the run's lines alone.
+
+The judge: t53, fifteen checks, t56, eleven, t59, fourteen, and t60, ten, each check its own status; rustc 1.99.1's programs end in 0 (t53's at -O0 and at -O3).
+
+Refused by name although right: doc/core/LIMITS.md §4's row of function pointers (a1dc's programs). A static that reads another (`static X: &&i32 = &V;`) too.
 
 Left: a run with rustc's record adds the constructors' shims, but neither follows the constants' pointers nor stops for one without a body.
 
@@ -9755,8 +9773,8 @@ the set of its values, under the settings of the crate (a stable or a nightly co
 
 **An attribute given by a cfg_attr lost its arguments**, but for derive's and inline's, in silence: `cfg_attr(all(), repr(align(16)))` had the size 1.
 Such an attribute is read by the parser of a plain one now, `#[..]` before an item, and a cfg or a cfg_attr among them is processed in turn. The
-control, in each dup-check: 52 attributes, all that a stage of the front reads, written plainly and within a cfg_attr (and one within
-another), give the same form; with the fault rf-attr-args 30 differ.
+control, in each dup-check: 72 attributes, those that a stage of the front was found to read, written plainly and within a cfg_attr (and one
+within another), give the same form; with the fault rf-attr-args 37 differ.
 
 The predicate has one reader for attributes, `cfg!`, cfg_if! and cfg_select!. A malformed one has rustc's code: E0805 (not one predicate), E0539
 (no list, a value that is no string), E0565 (a literal or a path for a name), or none; it was taken. A string's escapes are read.
@@ -9764,7 +9782,8 @@ The predicate has one reader for attributes, `cfg!`, cfg_if! and cfg_select!. A 
 on an expression that can't be left out is E0658 without stmt_expr_attributes, and an error if its cfg does not hold. Expansion stops at the first of
 these errors, so one is told a run.
 
-Left: an attribute that does not exist is taken, plain or by cfg_attr; an attribute on the expression a macro gives as a whole is not looked at; a
+Left: an attribute that does not exist is taken, plain or by cfg_attr (rustc: an error; E0433 for `#[nosuch::x]`); `#[no_implicit_prelude]` has no
+effect, so a name of the prelude is found in such a module (rustc: E0425); an attribute on the expression a macro gives as a whole is not looked at; a
 binary crate without `main` is no E0601; a call of a `#[target_feature]` function outside `unsafe` is taken (unsafety.ae's list).
 
 A pattern type (`pattern_type!(u32 is 1..)`) is Copy and Clone as its base is; it was refused with E0204 (21 times in core's own modules; fault
