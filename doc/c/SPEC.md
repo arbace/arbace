@@ -3709,9 +3709,9 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   square. To gcc a comma, and so moved alike, is also a compound assignment of a value with an effect (`g + (a[1] += f ())` calls f, then
   reads g), an assignment of a constant that is converted (`h () < (sh[L ()] = 5)`: L first), and an operation on any of them (`(f (), x)
   % 3`). A variable array's length in its declarator is ordered like any expression; one in a function's parameter is not. Measured beside gcc 15.2, -O0 and -O2
-  alike, on rows of test/core/diff/order_rest.py that no rule was made from: 1,004 random expressions one to three operations deep
+  alike, on rows of test/core/diff/order_rest.py that no rule was made from: 1,050 random expressions one to three operations deep
   (constants, signs, commas, casts, conditionals), 1,007 with _BitInts among them, 600 of the shapes the integer expressions with a call
-  of our C corpora have, FLT with floating operands, PTR with pointers, CPLX with complex ones and MIX with all three: none in another order
+  of our C corpora have, 1,046 with floating operands, 1,050 with pointers, 1,050 with complex ones and 1,049 with all three: none in another order
   than gcc's.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
