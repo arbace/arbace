@@ -35378,6 +35378,46 @@ Built as recommended, not ruled by the user (main's five points of 2026-12-23). 
 |---|---|---|---|
 | CRS23-A8-B24 | FPCR's rounding mode a cell where a program or a handler's frame may write it, folded to to-nearest elsewhere; MSR of any other control a trap by name | every FPCR field a cell; FPCR a cell in every program | `fesetround` writes the mode alone; a cell nothing writes would change every unit's state and every float row's text |
 
+### 47.14 The vector families (arm64-neon-1225)
+
+Built as recommended, not ruled by the user (main's list of 2026-12-25, from the 14 programs of arm64-ordinary-1225 the core refused for
+a missing row). 600 records in families, each lane by one rule, `:defs`' `v-` helpers over `q-each` (§47.12): a lane J of W bits of a
+64-bit half (`vl`), a lane's operation F of W and two lanes (`e-` for integers, `fv-` for floats with S 0 the lane and 1 its exceptions),
+and a Q form's halves (`vq`, `vq1`, `vqi`), widened (`vwide`), narrowed (`vnar`, `vnari`), pairwise (`v-pair`, `vpq`, `v-pl`) and across
+(`red` of `r2`, `r4`, `r8`). The families:
+
+- integers, every arrangement: mul, mla, mls, neg, abs, cmeq, cmgt, cmge, cmhi, cmhs, cmtst and the comparisons with 0, smax, smin,
+  umax, umin, sabd, uabd, saba, uaba; addp and the max and min pairs; addv, saddlv, uaddlv, smaxv, sminv, umaxv, uminv;
+- widened and narrowed: umull, smull, uaddl, saddl, usubl, ssubl, uabdl, sabdl and their 2 forms, umlal, smlal, umlsl, smlsl, uabal,
+  uaddw, saddw, usubw, ssubw, uaddlp, saddlp, uadalp, sadalp; xtn, addhn, subhn, shrn and their 2 forms; ushr, sshr, shl of 8- and
+  16-bit lanes, usra, ssra;
+- zip1, zip2, uzp1, uzp2, trn1, trn2 of every arrangement; ext; tbl and tbx of one register; umov, smov, ins of a general register, dup
+  of a lane; udot and sdot, by vector and by element;
+- floats of 2s, 4s and 2d: fadd, fsub, fmul, fdiv, fabd, fmax, fmin, fmaxnm, fminnm, fcmeq, fcmgt, fcmge, fmla, fmls, the pairwise
+  forms and the scalar pairs, fmaxv, fminv, fmaxnmv, fminnmv; scvtf, ucvtf, fcvtzs, fcvtzu, fcvtn, fcvtn2, fcvtl, fcvtl2; fmov's
+  immediate. Max and min take `nan2m` and `nan2nm`, nan2 without its default NaN, which two numbers never give (the scalar rows' pinned
+  corner);
+- ld1 and st1 of one register, post-indexed by the register's size (Xm the zero register, a row of its own first) or by Xm; ld1r and
+  its post-index; ldr of Q by a register (the str of X was a row), str of Q by W;
+- crc32 and crc32c of B, H, W and X, by linearity: the remainder of 64 bits is the xor of one constant a bit, each bit's own remainder
+  computed once by the bitwise rule; K bits are the top K of 64 (`crc32-of`, `crc32c-of`); fabd of S and D; fcvtns and fcvtnu.
+
+The judge (§47.3): a vector float record's read Q registers hold a float of its width in every lane, drawn as an S or D float is, and in
+a directed state lane K of the I-th read cell is the directed float (L I + K); the comparisons, greater and less of every arrangement are
+lane-edged (§47.12: equal lanes, which random ones never give); ld1, st1 and ld1r are accesses of their bytes; ext's and fmov's
+immediates are drawn. Nine controls: cmgt unsigned, umull2 of the lower halves, addv of 16b's lower half, smov zero-extended, udot of
+signed bytes, tbx zeroing out of the table, fmaxnm as fmax, crc32cx by crc32's polynomial, ld1r of 4s into the lower half: each differs
+from the processor. Measured 2026-12-25 on this host (the whole step, `bin/core-kernel asm-arm64-meaning`, 1 4 1): 1,515 records, 6,731
+instructions, 26,924 states, 707 alignment faults, none differing, every corner met but the 36 pinned before, 114 controls ok; 25 min 50
+s and 5.4 GiB at most (the step's `:mem-gib` 6 since). The first run of the new records found sabdl's widened lanes wrong: the
+difference of the lanes zero-extended, not of their values (65 states of 6 records, the processor and a64i alike); `e-sabd` takes
+both with their sign since.
+
+Not built, named: the lists of two, three and four registers (ld1 and st1 of two to four, ld2 to ld4 and st2 to st4, tbl and tbx of
+two to four): the decoder's table has no class of them (`QQ`, `DD` and their kin nil); frsqrte and frecpe (the estimates' tables),
+frsqrts and frecps (their one rounding of a step that halves); sha256h, sha256h2, sha256su0, sha256su1 (their rounds, more than a few
+lines); the half-precision and rounding forms (fcvtn of 4h, rshrn, raddhn, srshr).
+
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
 The core's native back end (`arbace.kernel.native`, its amd64 and arm64 emitters) writes a fixed sequence of instructions, a template, for
