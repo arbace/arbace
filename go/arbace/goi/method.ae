@@ -434,15 +434,15 @@ type when nil) bound to the content.\n"
                 (let [(values ipath iname ok) (ifaceOfPkg rt name)]
                   (when ok
                     (set! g (MemberValue ipath (+ iname "." name))))))
-              (when (and (== g nil) (!= name "Error") (!= name "String"))
-                (let [(values rg ok) (reflectMethodExpr rt name)]
-                  (when ok
-                    (set! g rg))))
+              ;; error's Error and Stringer's String when the type implements them, then reflect's, as compiledMethodCall asks
               (when (== g nil)
                 (cond
-                  (== name "Error") (set! g (method-expr error Error))
-                  (== name "String") (set! g (method-expr fmt/Stringer String))
-                  :else (panic (fmt/Sprintf "goi cannot take the method value %s of %s: the type is not in the table" name (.String rt)))))))
+                  (and (== name "Error") (.Implements rt errorType)) (set! g (method-expr error Error))
+                  (and (== name "String") (.Implements rt stringerType)) (set! g (method-expr fmt/Stringer String))
+                  :else (let [(values rg ok) (reflectMethodExpr rt name)]
+                          (when (not ok)
+                            (panic (fmt/Sprintf "goi cannot take the method value %s of %s: the type is not in the table" name (.String rt))))
+                          (set! g rg))))))
           (addr (lit Bound :Gofn g :Recv v)))))))
 
 (go/method callValues
@@ -520,11 +520,38 @@ its reflect type, else the compiled type's; nil for nil.\n"
   ^bool [^any v ^{:tag (* Type)} t]
   (and (!= v nil) (== (reflect/TypeOf v) (.-RT t))))
 
+(go/func namesIface
+  "namesIface says whether descriptor t names an interpreted interface: t itself, or a part of an unnamed composite (an
+interpreted named type's RT and a compiled type's are their own). Such a type's RT is any (§5.2, GC71), so a signature naming
+it would compare equal to a compiled one's of any in its place; no compiled method's signature names an interpreted type.\n"
+  ^bool [^{:tag (* Type)} t]
+  (when (or (== t nil) (.-Compiled t))
+    (return false))
+  (when (.-Iface t)
+    (return true))
+  (when (!= (.-Name t) "")
+    (return false))
+  (when (or (namesIface (.-Elem t)) (namesIface (.-Key t)))
+    (return true))
+  (range [_ p (.-Ins t)]
+    (when (namesIface p)
+      (return true)))
+  (range [_ p (.-Outs t)]
+    (when (namesIface p)
+      (return true)))
+  (range [_ f (.-Fields t)]
+    (when (namesIface (.-T f))
+      (return true)))
+  false)
+
 (go/func compiledHas
   "compiledHas says whether compiled type rt has method m (the table's method of that name and
 signature; Error and String by the compiled interfaces; a type or method the table leaves out,
-an unexported type's exported method among them, by reflect: reflectHas).\n"
+an unexported type's exported method among them, by reflect: reflectHas); never one whose signature
+names an interpreted interface (namesIface).\n"
   ^bool [^{:tag reflect/Type} rt ^IMethod m]
+  (when (namesIface (.-Sig m))
+    (return false))
   (let [sig (.mem (.-Sig m))]
     (when (and (== (.NumIn sig) 0) (== (.NumOut sig) 1) (== (.Out sig 0) ((inst reflect/TypeFor string))))
       (cond
@@ -552,8 +579,10 @@ an unexported type's exported method among them, by reflect: reflectHas).\n"
 
 ;; A compiled type the table does not list (errors' joinError, fmt's wrapError: unexported, so no member of the table) or a method
 ;; it leaves out: its exported methods are reflect's (go-ordinary-1225). Only reflect's own MethodByName through a func value
-;; (reflect.ae's valueMethodByName), so that the linker keeps no method for it; a method it dropped (no compiled interface of its
-;; signature, no direct call) is no method here: Go's runtime gives its call to runtime.unreachableMethod, a fatal error.
+;; (reflect.ae's valueMethodByName, by methodValueOf), so that the linker keeps no method for it. A method it dropped (no compiled
+;; interface of its signature, no direct call) keeps its entry while its func type is linked: the assertion is true and its call
+;; Go's runtime.unreachableMethod, a fatal error; dropped with its func type, reflect's lookup dereferences nil, and goi refuses it
+;; by name (methodValueOf's lostMethod), never false.
 
 (go/func reflectSig
   "reflectSig is the signature (no receiver) of exported method name of compiled type rt by reflect, ok false when rt has none
@@ -561,7 +590,7 @@ or the name is unexported (a key path.name).\n"
   [^{:tag reflect/Type} rt ^string name] :results [^{:tag reflect/Type} sig ^bool ok]
   (when (or (== name "") (strings/Contains name ".") (== (.Kind rt) reflect/Interface))
     (return nil false))
-  (let [mv (valueMethodByName (reflect/Zero rt) name)]
+  (let [mv (methodValueOf (reflect/Zero rt) name)]
     (when (not (.IsValid mv))
       (return nil false))
     (return (.Type mv) true)))
@@ -603,7 +632,7 @@ first (as an any) and its parameters, calling reflect's method value of the rece
                                      (let [r (aget in 0)]
                                        (when (== (.Kind r) reflect/Interface)
                                          (set! r (.Elem r)))
-                                       (let [mv (valueMethodByName r name)]
+                                       (let [mv (methodValueOf r name)]
                                          (when va
                                            (return (.CallSlice mv (subslice in 1))))
                                          (.Call mv (subslice in 1))))))]
