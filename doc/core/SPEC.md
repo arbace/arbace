@@ -35350,6 +35350,33 @@ Not built, named: the lists of two, three and four registers (ld1 and st1 of two
 two to four): the decoder's table has no class of them (`QQ`, `DD` and their kin nil); frsqrte and frecpe (the estimates' tables),
 frsqrts and frecps (their one rounding of a step that halves); sha256h, sha256h2, sha256su0, sha256su1 (their rounds, more than a few
 lines); the half-precision and rounding forms (fcvtn of 4h, rshrn, raddhn, srshr).
+The census of what a real program meets and the table lacks (arm64-lists-1225, part 2, by reading only; against the table at
+17e08299b9). Main's llc 23.1.5 at -O3 on the 60 a64 files of arm64-ordinary-1225 (`-asm-show-inst`): 413 opcodes, 33 of them without
+a row. The opcodes are the crop's decoder records by name (asm/arm64/table.edn holds LLVM 23.1.5's records), each of the 33 a record
+of the table and none of them a row's, the same 33 by this branch's own comparison:
+
+| records | files | uses |
+|---|---|---|
+| NOTv16i8; NOTv8i8 | 9; 1 | 84; 6 |
+| SSHLLv8i16_shift, SSHLLv4i16_shift, SSHLLv4i32_shift; USHLLv4i32_shift; SHLLv4i16, SHLLv8i16 | 4, 3, 1; 2; 1, 1 | 8, 7, 2; 4; 1, 1 |
+| REV64v4i32, REV64v16i8, REV64v8i16 | 3, 2, 1 | 24, 12, 4 |
+| USHLv4i32, USHLv4i16 | 2, 1 | 9, 2 |
+| LD1i32, LD1i16 (ld1 of one lane) | 2, 1 | 36, 104 |
+| MLAv4i32_indexed, MULv4i32_indexed | 1, 1 | 46, 2 |
+| LDRHui (ldr of an H register) | 1 | 24 |
+| FCMGEv2i64rz; FSQRTv2f64 | 1; 1 | 4; 4 |
+| BICv4i32, ORRv4i16 (of an immediate); BIFv8i8 | 1, 1; 1 | 1, 1; 1 |
+| LD2Twov4s, LD2Twov8b, LD2Twov16b, LD2Twov4s_POST; LD4Fourv4s, LD4Fourv16b, LD4Fourv8b; ST4Fourv16b, ST4Fourv8b | 1 each | 3, 3, 2, 1; 4, 2, 1; 1, 1 |
+| TBLv16i8Four | 1 | 2 |
+
+musl's libc.a and libgcc.a of the arm64 pack (`.tmp/musl-arm64-pack/lib/`, libc.a sha256 5fcac2cb074583d3..., the same as
+musl-dev's), every word of each member's executable sections decoded by the crop's decoder (`arbace.kernel.asm.arm64/decode-at`; a
+literal pool's words decode too, so a rare record may be data): libc.a, 1,350 members and 84,192 words, every one a record, one record
+without a row, USHRd (1 member, 2 uses); libgcc.a, 398 members and 95,915 words, seven: USHRd (12 members, 101 uses), FCVTSHr (5, 78),
+FCVTHSr (5, 37), BIFv8i8 (3, 26), FCVTHDr (2, 10), BITv8i8 (2, 9), ADDv1i64 (1, 1). The lowering's own census (`arbace.kernel.asm.real
+census`) needs a linked program: of a member it refuses the first relocated branch (1,063 of libc.a's members), so the decoder's is
+the one taken here. Measured 2026-12-25 04:51:42-04:51:52 UTC, 4.8 s and 4.5 s, under 1 GB each.
+
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
