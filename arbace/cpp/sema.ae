@@ -1037,7 +1037,10 @@
               (= :field (:e e)) (member n nil)
               ;; (a variable not a parameter: clang's L <mangled> E, a namespace-scope or static member's alone -- cpp-null-const-1224:
               ;; `-> decltype(p == N, 1)` of a constexpr N, refused before; a local's still not written)
-              (and v (#{:global :member-static} (:storage v))) {:x :var :v v}
+              ;; (cpp-static-init-1225: what mangle-var asks of it, not its scope, which holds itself: `decltype(views::all(declval<R>()))` in a
+              ;; class's type, printed, had overflowed the stack)
+              (and v (#{:global :member-static} (:storage v)))
+              {:x :var :v (select-keys v [:id :name :path :tinst :asm-label :static-l :internal-l :linkage])}
               v {:x :fail :what (str "variable " nm)}
               ;; a function's or template's name, or nothing found: an unresolved name (the call's ADL)
               :else {:x :name :n nm :targs (targs n)}))))
@@ -8452,16 +8455,24 @@
       (and (not (:v (:ty v)))
            (or (:constexpr v) (:cg-constexpr v) (abi/ref? (:ty v)) (abi/integral? (abi/unq (:ty v))) (abi/enum? (abi/unq (:ty v)))))))
 
+(defn- own-point?
+  "Whether the initializer of the variable `v`, no block's, written in the scope `sc`, is evaluated at its own place: no template's."
+  [v sc]
+  (not (or (checking?) (not (map? (:init v))) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
+           ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
+           (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))))
+
+(defn init-here
+  "*static-here* for the evaluation of the initializer of `v`, as init-point: at its own place, whether that is within its class; whoever asks,
+  and again: `A::x` read later had answered with the whole class what no table keeps, a function template chosen by its signature."
+  [v sc]
+  (if (own-point? v sc) (boolean (:static-here v)) *static-here*))
+
 (defn init-point
   "cpp-late-init-1224, the code generator: the point of evaluation of the initializer of the variable `v`, not a block's, written in the scope
   `sc`: its own place; a template's, none, but the asking static member's own place where one is evaluated there (*static-here*)."
   [v sc]
-  (let [init (:init v)]
-    (if (or (checking?) (not (map? init)) (:tinst v) (:targs v) (some-> (:cls v) abi/cls-peek :targs)
-                  ;; (a class instance's member by the scope it is written in, `static constexpr L t = f();`)
-                  (loop [s sc] (and s (or (some-> (:cls s) abi/cls-peek :targs) (recur (:parent s))))))
-      (when *static-here* abi/*point*)
-      (:_b init))))
+  (if (own-point? v sc) (:_b (:init v)) (when *static-here* abi/*point*)))
 
 (defn- literal-init?
   "Whether the initializer `n` names nothing: literals and operators alone."
@@ -8481,7 +8492,7 @@
       (if (checking?)
         (when (and (map? (:ty v)) (not (has-auto? (:ty v))) (:c (:ty v)) (or (abi/integral? (abi/unq (:ty v))) (abi/enum? (abi/unq (:ty v)))))
           (try (binding [*on-refusal* nil *static-here* true] (var-const-int id)) (catch arbace.lang.ExceptionInfo _ nil)))
-        (try (let [i (binding [*static-here* true] (global-init id))] (when-not (and (:constexpr v) (constexpr-refusal (var* id) i)) (upd-var! id assoc :ginit i)))
+        (try (let [_ (upd-var! id assoc :static-here true) i (binding [*static-here* true] (global-init id))] (when-not (and (:constexpr v) (constexpr-refusal (var* id) i)) (upd-var! id assoc :ginit i)))
              (catch arbace.lang.ExceptionInfo _ nil))))))
 
 (defn- var-const-int
@@ -8514,7 +8525,9 @@
                        ;; (cpp-loud-1224: at the variable's own place, whoever asks first, as global-init: `constexpr int kc = f((K *)0);`,
                        ;; read in a function after K's definition before it was initialized, had been f's answer for the complete K)
                        abi/*point* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) abi/*point*
-                                       (init-point v (or (:def-scope v) (:scope v))))]
+                                       (init-point v (or (:def-scope v) (:scope v))))
+                       *static-here* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) *static-here*
+                                       (init-here v (or (:def-scope v) (:scope v))))]
                 (if-not inst-member?
                   (const-int (or (:def-scope v) *root*) (:init v) (:ty v) (:init-style v))
                   (try (const-int (or (:def-scope v) *root*) (:init v) (:ty v) (:init-style v))
@@ -9662,7 +9675,9 @@
                      (ce-wrap (:ty v) (let [ix (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))
                                                        ;; (cpp-static-init-1225: at the variable's own place, as var-const-int)
                                                        abi/*point* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) abi/*point*
-                                                                       (init-point v (or (:def-scope v) (:scope v))))]
+                                                                       (init-point v (or (:def-scope v) (:scope v))))
+                                                       *static-here* (if (or (checking?) (#{:local :param} (:storage v)) (= :block (:kind (:def-scope v)))) *static-here*
+                                                                       (init-here v (or (:def-scope v) (:scope v))))]
                                               (let [sc (or (:def-scope v) *root*)] (converted-init sc (:ty v) (:init-style v) (rv (analyze {:scope sc} init)))))]
                                         ;; (cpp-small, H: a const variable, not constexpr, whose initializer is surely not constant:
                                         ;; the value not usable, at the read, [expr.const]/4 and /5.9, as g++ places it, not at the
@@ -22916,7 +22931,7 @@
                                                                                           (re-find #"^codegen: a scope of a non-class" (str (ex-message e)))))
                                                                    false (throw e))))
                                         "NestedRequirement" (constraint-satisfied? (:scope c) (first (:inner r)))
-                                        (let [x (binding [*cx-requirement* (checking?) *in-requirement* true *asker* c *on-refusal* (asked-refusal *on-refusal*) *static-here* (when *static-here* :requires)] (analyze c (first (:inner r))))
+                                        (let [x (binding [*cx-requirement* (checking?) *in-requirement* true *asker* c *on-refusal* (asked-refusal *on-refusal*)] (analyze c (first (:inner r))))
                                               ;; (cpp-implicit-copies-2-1224: a class prvalue is a temporary, destroyed at the expression's
                                               ;; end, [class.temporary]/4: `T(t);` of a private ~T is no valid expression)
                                               _ (when (and (map? x) (= :pr (:cat x))) (binding [*in-requirement* true] (asked-dtor! c (:ty x))))]
@@ -28277,7 +28292,7 @@
       (fail :type "auto deduced from a copy-list-initialization (std::initializer_list<E>)"))
     (binding [*cutoff* Long/MAX_VALUE *cx-imm-pending* (when (cx-p2564?) (atom [])) *asker-fn* (when-not (checking?) {})
               ;; (cpp-late-init-1224: at the declaration's own place, a static member's in the class too; a template's: none)
-              abi/*point* (init-point v sc)]
+              abi/*point* (init-point v sc) *static-here* (init-here v sc)]
       (let [i (cond
                 (nil? init) (init-for (:ty v) nil ctx :value)
                 :else (decl-init ctx vid (assoc (or (:node v) {}) :init (:init-style v) :inner [init] :kind "VarDecl")))
