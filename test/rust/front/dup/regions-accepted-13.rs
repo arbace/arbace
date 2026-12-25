@@ -39,4 +39,6 @@ fn x6<'a>(f: fn(&'a u8) -> &'a u8, y: &'a u8) -> &'a u8 { f(y) } fn x7<'a>(y: &'
 fn x9(f: fn(&u8) -> _2) {} type _2 = u8; fn x10() { let f: fn(&u8) -> _ = |x: &u8| "s"; let r; { let x = 1; r = f(&x); } eat(r); }
 struct Tb { f: Vec<(u8, fn(&mut Tb, &str) -> bool)> } fn x11(t: &mut Tb) { let f = t.f[0].1; f(t, "a"); t.f.push((1, |t, s| { t.f.clear(); s.is_empty() })); let n = t.f.iter().filter(|(_, f)| f as *const _ as usize != 0).count(); }
 fn e11() { let x = 1; let v = Vec::<&'static i32>::new(); let mut v = v; v.push(&x); }
+trait Li { type It<'x>: Iterator<Item = u8> where Self: 'x; fn it<'x>(&'x mut self) -> Self::It<'x>; } fn wrap<I: Iterator>(i: I) -> impl Iterator<Item = I::Item> { i }
+fn y1<T: Li>(t: &mut T) -> usize { let n = { let i = wrap(t.it()); i.count() }; n + wrap(t.it()).count() }
 fn main() {}

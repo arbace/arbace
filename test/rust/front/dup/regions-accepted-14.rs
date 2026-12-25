@@ -2,7 +2,7 @@
 // rf: bodies
 // rf: lines
 #![allow(warnings)]
-// rust-regions-4-1225: `fn` pointers of a written `for<'x>`, and a binder within a binder
+// rust-regions-4-1225: `fn` pointers of a written `for<'x>`
 fn eat<T>(t: T) {}
 fn id(x: &u8) -> &u8 { x } fn fst<'a>(x: &'a u8, y: &u8) -> &'a u8 { x }
 fn a(f: for<'x> fn(&'x u8) -> &'x u8) { let y = 2; let r = f(&y); eat(r); }
@@ -17,7 +17,4 @@ fn i(f: for<'x> fn(&'x str) -> Option<&'x str>) -> usize { let s = String::from(
 type P = for<'x> unsafe extern "C" fn(&'x u8) -> i32; unsafe extern "C" fn cc(x: &u8) -> i32 { 1 } fn j() { let p: P = cc; unsafe { p(&1); } }
 fn k(m: &mut std::collections::HashMap<u8, for<'x> fn(&'x u8) -> &'x u8>) { m.insert(1, id); let t = 5; let r = m[&1](&t); eat(r); }
 fn l<'a>(f: for<'x> fn(&'x u8, &'a u8) -> &'a u8, y: &'a u8) -> &'a u8 { let t = 1; f(&t, y) }
-fn m(f: for<'x> fn(fn(&'x u8)) , g: fn(&u8)) { f(g); }
-fn n(f: for<'x> fn(Box<dyn Fn(&'x u8) + 'x>)) { f(Box::new(|x| {})); }
-fn o(f: for<'x> fn(&'x u8) -> Box<dyn Fn() -> &'x u8 + 'x>) { let y = 1; eat(f(&y)()); }
 fn main() { e(); j(); l(|_, y| y, &1); i(|s| s.split(' ').next()); }

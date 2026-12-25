@@ -9995,7 +9995,7 @@ refused at the link by the symbol, and the core's and the native emission write 
 ### Written lifetimes, projections, binders of `fn` pointers (rust-regions-4-1225, 2026-12-25)
 
 After rust-let-types-1225, on which it is built. Of the wrong programs in dup/taken-loans.rs that are not a closure's, ten are refused with rustc 1.99.1's codes and
-moved to dup/regions-refused-9.rs; the right programs beside them are regions-accepted-13 to -15. Each rule has its planted fault, seen by nll-check
+moved to dup/regions-refused-9.rs; the right programs beside them are regions-accepted-13, -14 and -16 and lifetimes-ordinary.rs. Each rule has its planted fault, seen by nll-check
 or, for the reader's, by dup/fault-ptr-names.rs.
 
 - *Lifetimes that a path, a cast or a struct's name writes.* typeck keeps what is written (user-path!, `:user-args`; the cast's and the struct's
@@ -10003,12 +10003,16 @@ or, for the reader's, by dup/fault-ptr-names.rs.
 - *A projection that must outlive a lifetime* (alias-short; rf-nll-alias-outlives): the three ways of rustc's alias_ty_must_outlive, the trait's bounds,
   the function's own clauses, all that the arguments hold. It is silent where one of them is not known. A projection that holds a lifetime
   (`T::G<'r>`) asks its arguments (rf-nll-alias-parts): judged afterwards like the others, `Box::new(t.g()) as Box<dyn Debug + 'a>` was refused though right.
+- *A `let`'s type and what its pattern matches* (rf-nll-ascribed; regions-refused-10, regions-accepted-15): the type of `let Some(x): Option<&'a str> = ..`, of a
+  struct's pattern and of `let _: &'static u8 = ..` was asked only through tuples. rustc ascribes it to the matched place, and so does build now.
 - *A `fn` pointer's `for<'x>`* (collect's `*ptr-names*`; rf-ptr-names): typeck's erasure had lost the mark, so a crate that writes one had none of its
   pointers asked. The names are the binder's now, and an output that leaves out its lifetime has the inputs' only one. nll opens the wanted
   type's binder with lifetimes that nothing is known of, and the given type's with free ones (rf-nll-higher): E0308 where one of the former must outlive another, 'static or
   the function's own. Only a pointer or object within another's binder still turns the asking off (rf-nll-binders).
 - *An object made its trait's supertrait's* has the arguments that the trait's clauses say (rf-nll-up-args).
 - *A type parameter's own clause* says what a call of it gives back (given-term; rf-nll-given-term), where exactly one clause is of that parameter.
+
+An opaque type's rule (rf-nll-held-projection) was seen only in programs whose projection a clause now gives; regions-accepted-13's y1 shows it again.
 
 No unit of the library writes `for<'x> fn(..)` or `fn(&T) -> &T`, so the change of what is printed can touch no library MIR.
 
